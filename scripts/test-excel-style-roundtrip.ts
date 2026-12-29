@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
+import JSZip from 'jszip'
 import type { Cell, Sheet } from '@fortune-sheet/core'
 import {
   applyFortuneCellStyle,
@@ -8,6 +9,8 @@ import {
   normalizeRgb,
   resolveExcelColor,
   toFortuneStyle,
+  type FortuneCellWithXlsxStyle,
+  type FortuneInlineStringRun,
 } from '../src/lightweight-office/utils/xlsx-cell-formats'
 import { utcDateToExcelSerial } from '../src/lightweight-office/utils/xlsx-values'
 import { applyFortuneBorders } from '../src/lightweight-office/utils/xlsx-borders'
@@ -229,6 +232,7 @@ async function main() {
   verifyAlphaNormalizeAndFillFallback()
   verifySharedExportStyleIdentity()
   await verifyNumFmtDisplayAndEmptyCells()
+  await verifyExtendedStyleBorderTextAndFormulaRoundtrip()
 
   console.log('Excel style round-trip passed')
 }
@@ -555,6 +559,246 @@ async function verifyNumFmtDisplayAndEmptyCells(): Promise<void> {
   assert.equal(reloadedWs.getCell('C1').numFmt, '0.00%')
   assert.equal(reloadedWs.getCell('C3').value, null)
   assert.equal(reloadedWs.getCell('C3').numFmt, '@')
+}
+
+async function verifyExtendedStyleBorderTextAndFormulaRoundtrip(): Promise<void> {
+  // hasVisibleExplicitStyle recognizes extended alignment and font attributes.
+  assert.equal(hasVisibleExplicitStyle({ xlsxIndent: 3 }), true)
+  assert.equal(hasVisibleExplicitStyle({ xlsxShrinkToFit: true }), true)
+  assert.equal(hasVisibleExplicitStyle({ xlsxHorizontalAlign: 'justify' }), true)
+  assert.equal(hasVisibleExplicitStyle({ xlsxVerticalAlign: 'distributed' }), true)
+  assert.equal(hasVisibleExplicitStyle({ xlsxUnderline: 'double' }), true)
+  assert.equal(hasVisibleExplicitStyle({ xlsxVertAlign: 'superscript' }), true)
+
+  const wb = new ExcelJS.Workbook()
+  const ws = wb.addWorksheet('Extended')
+
+  // 1. indent + shrinkToFit
+  ws.getCell('A1').value = 'Indented Shrink'
+  ws.getCell('A1').alignment = { horizontal: 'left', indent: 3, shrinkToFit: true }
+
+  // 2. justify and distributed horizontal & vertical alignments
+  ws.getCell('A2').value = 'Justified'
+  ws.getCell('A2').alignment = { horizontal: 'justify', vertical: 'justify' }
+  ws.getCell('A3').value = 'Distributed'
+  ws.getCell('A3').alignment = { horizontal: 'distributed', vertical: 'distributed' }
+
+  // 3. Diagonal borders: up+down with box edge, up-only standalone, and one to clear via border-none
+  ws.getCell('B1').value = 'DiagBoth'
+  ws.getCell('B1').border = {
+    top: { style: 'thin', color: { argb: 'FF112233' } },
+    diagonal: { up: true, down: true, style: 'medium', color: { argb: 'FFFF0000' } },
+  }
+  ws.getCell('B2').value = 'DiagUpOnly'
+  ws.getCell('B2').border = {
+    diagonal: { up: true, down: false, style: 'dashed', color: { argb: 'FF00AA00' } },
+  }
+  ws.getCell('B3').value = 'DiagToClear'
+  ws.getCell('B3').border = {
+    diagonal: { up: false, down: true, style: 'thin', color: { argb: 'FF0000FF' } },
+  }
+
+  // 4. Cell-level double underline & vertAlign, plus rich-text vertAlign & double underline
+  ws.getCell('C1').value = 'DoubleUnderline'
+  ws.getCell('C1').font = { name: 'Segoe UI', size: 11, underline: 'double', vertAlign: 'superscript' }
+  ws.getCell('C2').value = {
+    richText: [
+      { text: 'H', font: { name: 'Segoe UI', size: 11 } },
+      { text: '2', font: { name: 'Segoe UI', size: 11, vertAlign: 'subscript' } },
+      { text: 'O', font: { name: 'Segoe UI', size: 11, underline: 'double', vertAlign: 'superscript' } },
+    ],
+  }
+
+  // 5. @-formatted leading-zero text vs General string
+  ws.getCell('D1').value = '00123'
+  ws.getCell('D1').numFmt = '@'
+  ws.getCell('D2').value = 'plain text'
+  ws.getCell('D2').numFmt = 'General'
+
+  // 6. Formula with empty-string cached result vs formula with no cached result
+  ws.getCell('E1').value = { formula: 'IF(1=1,"","x")', result: '' }
+  ws.getCell('E2').value = { formula: '1+1' }
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const initialBuffer = Uint8Array.from(new Uint8Array(rawBuf as ArrayBuffer)).buffer
+  const imported = await xlsxBufferToSheets(initialBuffer)
+  assert.equal(imported.length, 1)
+  const sheet = imported[0]
+
+  // Verify import state
+  const impA1 = findCell(sheet, 0, 0) as FortuneCellWithXlsxStyle | undefined
+  assert.equal(impA1?.ht, 1)
+  assert.equal(impA1?.xlsxIndent, 3)
+  assert.equal(impA1?.xlsxShrinkToFit, true)
+
+  const impA2 = findCell(sheet, 1, 0) as FortuneCellWithXlsxStyle | undefined
+  assert.equal(impA2?.ht, undefined)
+  assert.equal(impA2?.vt, undefined)
+  assert.equal(impA2?.xlsxHorizontalAlign, 'justify')
+  assert.equal(impA2?.xlsxVerticalAlign, 'justify')
+
+  const impA3 = findCell(sheet, 2, 0) as FortuneCellWithXlsxStyle | undefined
+  assert.equal(impA3?.xlsxHorizontalAlign, 'distributed')
+  assert.equal(impA3?.xlsxVerticalAlign, 'distributed')
+
+  const impC1 = findCell(sheet, 0, 2) as FortuneCellWithXlsxStyle | undefined
+  assert.equal(impC1?.un, 1)
+  assert.equal(impC1?.xlsxUnderline, 'double')
+  assert.equal(impC1?.xlsxVertAlign, 'superscript')
+
+  const impC2 = findCell(sheet, 1, 2)
+  assert.equal(impC2?.ct?.t, 'inlineStr')
+  const impRuns = impC2?.ct?.s as FortuneInlineStringRun[] | undefined
+  assert.equal(impRuns?.length, 3)
+  assert.equal(impRuns?.[1]?.xlsxVertAlign, 'subscript')
+  assert.equal(impRuns?.[2]?.un, 1)
+  assert.equal(impRuns?.[2]?.xlsxUnderline, 'double')
+  assert.equal(impRuns?.[2]?.xlsxVertAlign, 'superscript')
+
+  const impD1 = findCell(sheet, 0, 3)
+  assert.equal(impD1?.v, '00123')
+  assert.equal(impD1?.m, '00123')
+  assert.equal(impD1?.ct?.fa, '@')
+  assert.equal(impD1?.ct?.t, 's')
+
+  const impD2 = findCell(sheet, 1, 3)
+  assert.equal(impD2?.v, 'plain text')
+  assert.equal(impD2?.ct?.t, 'g')
+
+  const impE1 = findCell(sheet, 0, 4)
+  assert.equal(impE1?.f, '=IF(1=1,"","x")')
+  assert.equal(impE1?.v, '')
+  assert.equal(impE1?.m, '')
+  const impE2 = findCell(sheet, 1, 4)
+  assert.equal(impE2?.f, '=1+1')
+  assert.equal(impE2?.v, undefined)
+  assert.equal(impE2?.m, undefined)
+
+  // Verify diagonal border entries imported
+  const borderInfo = sheet.config?.borderInfo ?? []
+  const b1Border = borderInfo.find(
+    (entry: { rangeType?: string; value?: { row_index?: number; col_index?: number } }) =>
+      entry.rangeType === 'cell' && entry.value?.row_index === 0 && entry.value?.col_index === 1,
+  )
+  assert.equal(b1Border?.value?.diagonal?.up, true)
+  assert.equal(b1Border?.value?.diagonal?.down, true)
+  assert.equal(b1Border?.value?.diagonal?.style, 8) // medium
+  assert.equal(b1Border?.value?.diagonal?.color, '#FF0000')
+
+  const b2Border = borderInfo.find(
+    (entry: { rangeType?: string; value?: { row_index?: number; col_index?: number } }) =>
+      entry.rangeType === 'cell' && entry.value?.row_index === 1 && entry.value?.col_index === 1,
+  )
+  assert.equal(b2Border?.value?.diagonal?.up, true)
+  assert.equal(b2Border?.value?.diagonal?.down, false)
+  assert.equal(b2Border?.value?.diagonal?.style, 4) // dashed
+  assert.equal(b2Border?.value?.diagonal?.color, '#00AA00')
+
+  // Clear B3's diagonal border via a range border-none entry to verify clearing works.
+  sheet.config = sheet.config ?? {}
+  sheet.config.borderInfo = [
+    ...borderInfo,
+    {
+      rangeType: 'range',
+      borderType: 'border-none',
+      range: [{ row: [2, 2], column: [1, 1] }],
+    },
+  ]
+
+  // Round-trip export
+  const exportedBuf = await sheetsToXlsxBuffer(imported)
+  const exportedWb = new ExcelJS.Workbook()
+  await exportedWb.xlsx.load(exportedBuf as never)
+  const exportedWs = exportedWb.getWorksheet('Extended')
+  assert.ok(exportedWs)
+
+  assert.equal(exportedWs.getCell('A1').alignment?.horizontal, 'left')
+  assert.equal(exportedWs.getCell('A1').alignment?.indent, 3)
+  assert.equal(exportedWs.getCell('A1').alignment?.shrinkToFit, true)
+  assert.equal(exportedWs.getCell('A2').alignment?.horizontal, 'justify')
+  assert.equal(exportedWs.getCell('A2').alignment?.vertical, 'justify')
+  assert.equal(exportedWs.getCell('A3').alignment?.horizontal, 'distributed')
+  assert.equal(exportedWs.getCell('A3').alignment?.vertical, 'distributed')
+
+  assert.equal(exportedWs.getCell('B1').border?.top?.style, 'thin')
+  assert.equal(exportedWs.getCell('B1').border?.diagonal?.up, true)
+  assert.equal(exportedWs.getCell('B1').border?.diagonal?.down, true)
+  assert.equal(exportedWs.getCell('B1').border?.diagonal?.style, 'medium')
+  assert.equal(exportedWs.getCell('B1').border?.diagonal?.color?.argb, 'FFFF0000')
+  assert.equal(exportedWs.getCell('B2').border?.diagonal?.up, true)
+  assert.equal(exportedWs.getCell('B2').border?.diagonal?.down, false)
+  assert.equal(exportedWs.getCell('B2').border?.diagonal?.style, 'dashed')
+  assert.equal(exportedWs.getCell('B2').border?.diagonal?.color?.argb, 'FF00AA00')
+  assert.equal(exportedWs.getCell('B3').border?.diagonal, undefined)
+
+  assert.equal(exportedWs.getCell('C1').font?.underline, 'double')
+  assert.equal(exportedWs.getCell('C1').font?.vertAlign, 'superscript')
+  const expRuns = (exportedWs.getCell('C2').value as ExcelJS.CellRichTextValue).richText
+  assert.equal(expRuns[1].font?.vertAlign, 'subscript')
+  assert.equal(expRuns[2].font?.underline, 'double')
+  assert.equal(expRuns[2].font?.vertAlign, 'superscript')
+
+  assert.equal(exportedWs.getCell('D1').value, '00123')
+  assert.equal(exportedWs.getCell('D1').numFmt, '@')
+
+  // Verify raw XML distinguishes cached empty-string formula (<v></v>) from uncached formula (no <v>).
+  const exportedZip = await JSZip.loadAsync(exportedBuf)
+  const sheetXml = await exportedZip.file('xl/worksheets/sheet1.xml')?.async('string')
+  assert.ok(sheetXml, 'exported worksheet XML should exist')
+  assert.match(sheetXml, /<c r="E1"[^>]*t="str"[^>]*><f>IF\(1=1,&quot;&quot;,&quot;x&quot;\)<\/f><v><\/v><\/c>/)
+  assert.match(sheetXml, /<c r="E2"[^>]*><f>1\+1<\/f><\/c>/)
+
+  // Re-import exported buffer to verify full 2nd-pass round-trip fidelity (especially E1 vs E2 and D1).
+  const reimported = await xlsxBufferToSheets(exportedBuf)
+  const reSheet = reimported[0]
+  assert.equal(findCell(reSheet, 0, 3)?.ct?.t, 's')
+  assert.equal(findCell(reSheet, 0, 3)?.v, '00123')
+  assert.equal(findCell(reSheet, 0, 4)?.v, '')
+  assert.equal(findCell(reSheet, 0, 4)?.m, '')
+  assert.equal(findCell(reSheet, 1, 4)?.v, undefined)
+  assert.equal(findCell(reSheet, 1, 4)?.m, undefined)
+
+  // Verify user edits in Fortune Sheet override stale preserved metadata on export.
+  const editedSheet: Sheet = {
+    name: 'EditedOverrides',
+    id: 'edited-overrides',
+    order: 0,
+    status: 1,
+    row: 10,
+    column: 10,
+    celldata: [
+      {
+        r: 0,
+        c: 0,
+        v: {
+          v: 'OverrideAlign',
+          m: 'OverrideAlign',
+          ht: 2, // user switched justify -> right
+          vt: 1, // user switched distributed -> top
+          xlsxHorizontalAlign: 'justify',
+          xlsxVerticalAlign: 'distributed',
+        } as Cell,
+      },
+      {
+        r: 0,
+        c: 1,
+        v: {
+          v: 'ClearedUnderline',
+          m: 'ClearedUnderline',
+          un: 0, // user cleared underline
+          xlsxUnderline: 'double',
+        } as Cell,
+      },
+    ],
+  }
+  const editedBuf = await sheetsToXlsxBuffer([editedSheet])
+  const editedWb = new ExcelJS.Workbook()
+  await editedWb.xlsx.load(editedBuf as never)
+  const editedWs = editedWb.getWorksheet('EditedOverrides')
+  assert.ok(editedWs)
+  assert.equal(editedWs.getCell('A1').alignment?.horizontal, 'right')
+  assert.equal(editedWs.getCell('A1').alignment?.vertical, 'top')
+  assert.equal(editedWs.getCell('B1').font?.underline, undefined)
 }
 
 main().catch((error) => {
