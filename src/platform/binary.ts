@@ -164,6 +164,14 @@ export interface Wae1Envelope<T> {
   payload: Uint8Array
 }
 
+export interface DecodeWae1Options {
+  /**
+   * When true, copies the payload into a standalone ArrayBuffer (`byteOffset === 0`).
+   * Defaults to false (zero-copy `subarray` view sharing the underlying ArrayBuffer).
+   */
+  copy?: boolean
+}
+
 export function encodeWae1(metadata: unknown, payload: BinaryLike): Uint8Array {
   const metadataJson = JSON.stringify(metadata)
   if (metadataJson === undefined) {
@@ -182,7 +190,7 @@ export function encodeWae1(metadata: unknown, payload: BinaryLike): Uint8Array {
   return output
 }
 
-export function decodeWae1<T>(value: unknown): Wae1Envelope<T> {
+export function decodeWae1<T>(value: unknown, options?: DecodeWae1Options): Wae1Envelope<T> {
   const bytes = toUint8Array(value)
   if (
     bytes.byteLength < WAE1_HEADER_BYTES
@@ -196,11 +204,14 @@ export function decodeWae1<T>(value: unknown): Wae1Envelope<T> {
     throw new AppError({ code: 'invalid-binary', message: 'WAE1 metadata length is invalid' })
   }
   try {
+    const payloadStart = WAE1_HEADER_BYTES + metadataLength
     const json = new TextDecoder('utf-8', { fatal: true })
-      .decode(bytes.subarray(WAE1_HEADER_BYTES, WAE1_HEADER_BYTES + metadataLength))
+      .decode(bytes.subarray(WAE1_HEADER_BYTES, payloadStart))
     return {
       metadata: JSON.parse(json) as T,
-      payload: bytes.slice(WAE1_HEADER_BYTES + metadataLength),
+      payload: options?.copy === true
+        ? bytes.slice(payloadStart)
+        : bytes.subarray(payloadStart),
     }
   } catch (error) {
     throw new AppError({ code: 'invalid-binary', message: 'WAE1 metadata is invalid JSON' }, error)
