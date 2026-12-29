@@ -2,6 +2,7 @@ import type ExcelJS from 'exceljs'
 import JSZip from 'jszip'
 import { rewriteFormulaSheetNames, type Sheet } from '@fortune-sheet/core'
 import { asArrayBuffer } from './xlsx-coordinates'
+import type { XlsxPreservedPartsSnapshot } from './xlsx-preserved-parts'
 import { parseXmlAttributes, unescapeXmlText } from './xlsx-xml'
 
 export interface XlsxDefinedName {
@@ -31,6 +32,8 @@ export interface XlsxWorkbookMetadata {
   definedNames?: XlsxDefinedName[]
   /** Maps imported Fortune Sheet `sheet.id` -> original worksheet name for rename remapping. */
   importedSheetNames?: Record<string, string>
+  /** Snapshot of unmodeled OOXML parts for deterministic ZIP backfill on export. */
+  preservedParts?: XlsxPreservedPartsSnapshot
 }
 
 export interface ImportedSheetIdentity {
@@ -282,7 +285,12 @@ export function attachWorkbookMetadataToSheets(
   sheets: Sheet[],
   metadata: XlsxWorkbookMetadata | undefined,
 ): void {
-  if (!sheets.length || !metadata?.definedNames?.length) return
+  if (!sheets.length) {
+    return
+  }
+  if (!metadata?.definedNames?.length && !metadata?.preservedParts) {
+    return
+  }
   for (const sheet of sheets) {
     ;(sheet as SheetWithWorkbookMetadata)[WORKBOOK_METADATA_CARRIER_KEY] = metadata
   }
@@ -308,10 +316,14 @@ export function resolveWorkbookMetadata(
   const carrier = extractWorkbookMetadataFromSheets(sheets)
   const definedNames = explicitDefinedNames ?? carrier?.definedNames ?? explicitMetadata?.definedNames
   const importedSheetNames = carrier?.importedSheetNames ?? explicitMetadata?.importedSheetNames
-  if (!definedNames?.length) return undefined
+  const preservedParts = carrier?.preservedParts ?? explicitMetadata?.preservedParts
+  if (!definedNames?.length && !preservedParts) {
+    return undefined
+  }
   return {
-    definedNames,
+    ...(definedNames?.length ? { definedNames } : {}),
     ...(importedSheetNames ? { importedSheetNames } : {}),
+    ...(preservedParts ? { preservedParts } : {}),
   }
 }
 
