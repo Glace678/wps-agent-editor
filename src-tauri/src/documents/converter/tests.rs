@@ -325,9 +325,10 @@ async fn invalid_spreadsheet_extension_is_rejected() {
 #[tokio::test]
 async fn capped_reader_discards_excess_without_growing_buffer() {
     let bytes = vec![b'x'; MAX_DIAGNOSTIC_BYTES + 8192];
-    let output = read_capped(std::io::Cursor::new(bytes)).await;
-    assert_eq!(output.bytes.len(), MAX_DIAGNOSTIC_BYTES);
-    assert!(output.truncated);
+    let (kept, truncated) =
+        crate::process::read_capped_stream(std::io::Cursor::new(bytes), MAX_DIAGNOSTIC_BYTES).await;
+    assert_eq!(kept.len(), MAX_DIAGNOSTIC_BYTES);
+    assert!(truncated);
 }
 
 #[tokio::test]
@@ -939,4 +940,650 @@ async fn prepare_cached_singleflight_coalesces_eight_concurrent_callers_and_clea
         _ => panic!("expected spreadsheet result"),
     }
     evict_prepare_cache_path(&err_path);
+}
+
+#[tokio::test]
+async fn prepare_cached_skips_insert_when_cleared_while_in_flight() {
+    let _cache_guard = global_cache_test_lock().lock().await;
+    clear_prepare_cache();
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("in-flight-clear.xlsx");
+    let payload = vec![b'C'; 4096];
+    tokio::fs::write(&path, &payload).await.unwrap();
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let leader_path = path.clone();
+    let leader_payload = payload.clone();
+    let leader_started = Arc::clone(&started);
+    let leader_release = Arc::clone(&release);
+    let leader = tokio::spawn(async move {
+        prepare_cached(
+            DocumentKind::Spreadsheet,
+            &leader_path,
+            move || async move {
+                leader_started.notify_one();
+                leader_release.notified().await;
+                Ok(CachedPreparedDocument::Spreadsheet(PreparedPayload::Owned(
+                    leader_payload,
+                )))
+            },
+        )
+        .await
+    });
+
+    started.notified().await;
+
+    let follower_path = path.clone();
+    let follower = tokio::spawn(async move {
+        prepare_cached(DocumentKind::Spreadsheet, &follower_path, || async {
+            panic!("follower must coalesce with in-flight leader")
+        })
+        .await
+    });
+    while in_flight_follower_count() == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    clear_prepare_cache();
+    release.notify_one();
+
+    let leader_doc = leader.await.unwrap().unwrap();
+    let follower_doc = follower.await.unwrap().unwrap();
+    for doc in [leader_doc, follower_doc] {
+        match doc {
+            CachedPreparedDocument::Spreadsheet(bytes) => {
+                assert_eq!(bytes.as_ref(), payload.as_slice());
+            }
+            _ => panic!("expected spreadsheet result"),
+        }
+    }
+
+    assert_eq!(
+        cached_bytes_for_path(&path),
+        0,
+        "in-flight prepare must not insert into PrepareCache after clear_prepare_cache"
+    );
+    assert_eq!(prepare_cache_stats(), (0, 0));
+}
+
+#[tokio::test]
+async fn prepare_cached_skips_insert_when_path_evicted_while_in_flight() {
+    let _cache_guard = global_cache_test_lock().lock().await;
+    clear_prepare_cache();
+
+    let temp = tempfile::tempdir().unwrap();
+    let path_a = temp.path().join("in-flight-evict-a.xlsx");
+    let path_b = temp.path().join("in-flight-keep-b.xlsx");
+    let payload_a = vec![b'A'; 4096];
+    let payload_b = vec![b'B'; 3072];
+    tokio::fs::write(&path_a, &payload_a).await.unwrap();
+    tokio::fs::write(&path_b, &payload_b).await.unwrap();
+
+    let started_a = Arc::new(tokio::sync::Notify::new());
+    let release_a = Arc::new(tokio::sync::Notify::new());
+    let started_b = Arc::new(tokio::sync::Notify::new());
+    let release_b = Arc::new(tokio::sync::Notify::new());
+
+    let path_a_task = path_a.clone();
+    let payload_a_task = payload_a.clone();
+    let started_a_task = Arc::clone(&started_a);
+    let release_a_task = Arc::clone(&release_a);
+    let handle_a = tokio::spawn(async move {
+        prepare_cached(
+            DocumentKind::Spreadsheet,
+            &path_a_task,
+            move || async move {
+                started_a_task.notify_one();
+                release_a_task.notified().await;
+                Ok(CachedPreparedDocument::Spreadsheet(PreparedPayload::Owned(
+                    payload_a_task,
+                )))
+            },
+        )
+        .await
+    });
+
+    let path_b_task = path_b.clone();
+    let payload_b_task = payload_b.clone();
+    let started_b_task = Arc::clone(&started_b);
+    let release_b_task = Arc::clone(&release_b);
+    let handle_b = tokio::spawn(async move {
+        prepare_cached(
+            DocumentKind::Spreadsheet,
+            &path_b_task,
+            move || async move {
+                started_b_task.notify_one();
+                release_b_task.notified().await;
+                Ok(CachedPreparedDocument::Spreadsheet(PreparedPayload::Owned(
+                    payload_b_task,
+                )))
+            },
+        )
+        .await
+    });
+
+    started_a.notified().await;
+    started_b.notified().await;
+
+    evict_prepare_cache_path(&path_a);
+    release_a.notify_one();
+    release_b.notify_one();
+
+    match handle_a.await.unwrap().unwrap() {
+        CachedPreparedDocument::Spreadsheet(bytes) => {
+            assert_eq!(bytes.as_ref(), payload_a.as_slice());
+        }
+        _ => panic!("expected spreadsheet result for path_a"),
+    }
+    match handle_b.await.unwrap().unwrap() {
+        CachedPreparedDocument::Spreadsheet(bytes) => {
+            assert_eq!(bytes.as_ref(), payload_b.as_slice());
+        }
+        _ => panic!("expected spreadsheet result for path_b"),
+    }
+
+    assert_eq!(
+        cached_bytes_for_path(&path_a),
+        0,
+        "evicted path must not be inserted into PrepareCache after in-flight work finishes"
+    );
+    assert_eq!(
+        cached_bytes_for_path(&path_b),
+        payload_b.len(),
+        "unrelated path must still be cached when another path is evicted"
+    );
+    clear_prepare_cache();
+}
+
+#[test]
+fn prepare_cache_path_invalidation_epochs_stay_bounded() {
+    let mut cache = PrepareCache::default();
+    let initial_global = cache.global_epoch;
+
+    for i in 0..(MAX_PATH_INVALIDATION_EPOCHS + 64) {
+        let path = PathBuf::from(format!("/tmp/epoch-bound-{i}.docx"));
+        cache.evict_path_all_kinds(&path);
+        assert!(
+            cache.path_epochs.len() <= MAX_PATH_INVALIDATION_EPOCHS,
+            "per-path epoch map must never exceed MAX_PATH_INVALIDATION_EPOCHS"
+        );
+    }
+    assert!(
+        cache.global_epoch > initial_global,
+        "overflowing per-path epoch map must bump global_epoch"
+    );
+
+    let before_clear_global = cache.global_epoch;
+    cache.clear();
+    assert_eq!(cache.global_epoch, before_clear_global.wrapping_add(1));
+    assert!(
+        cache.path_epochs.is_empty(),
+        "clear() must reset per-path epoch storage"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn evict_prepare_cache_path_bumps_both_canonical_and_raw_keys() {
+    let _cache_guard = global_cache_test_lock().blocking_lock();
+    clear_prepare_cache();
+
+    let temp = tempfile::tempdir().unwrap();
+    let real_path = temp.path().join("real-target.docx");
+    std::fs::write(&real_path, minimal_unchanged_docx()).unwrap();
+    let symlink_path = temp.path().join("alias-target.docx");
+    std::os::unix::fs::symlink(&real_path, &symlink_path).unwrap();
+    let canonical = std::fs::canonicalize(&symlink_path).unwrap();
+    assert_ne!(canonical, symlink_path);
+
+    let (canonical_snap, raw_snap) = {
+        let guard = prepare_cache().lock().unwrap();
+        (
+            guard.epoch_snapshot(&canonical),
+            guard.epoch_snapshot(&symlink_path),
+        )
+    };
+
+    evict_prepare_cache_path(&symlink_path);
+
+    let guard = prepare_cache().lock().unwrap();
+    assert!(!guard.matches_epoch(&canonical, canonical_snap));
+    assert!(!guard.matches_epoch(&symlink_path, raw_snap));
+}
+
+#[tokio::test]
+async fn seed_word_cache_skips_insert_when_invalidated_during_lookup() {
+    let _cache_guard = global_cache_test_lock().lock().await;
+    clear_prepare_cache();
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("seed-epoch.docx");
+    let bytes = minimal_unchanged_docx();
+    tokio::fs::write(&path, &bytes).await.unwrap();
+
+    // 1. Global clear during metadata lookup skips insert.
+    seed_word_cache_with_key_lookup(&path, &bytes, |canonical| async move {
+        let key = prepare_cache_key(DocumentKind::Word, &canonical).await;
+        clear_prepare_cache();
+        key
+    })
+    .await;
+    assert_eq!(cached_bytes_for_path(&path), 0);
+
+    // 2. Per-path eviction during metadata lookup skips insert.
+    let path_for_evict = path.clone();
+    seed_word_cache_with_key_lookup(&path, &bytes, |canonical| async move {
+        let key = prepare_cache_key(DocumentKind::Word, &canonical).await;
+        evict_prepare_cache_path(&path_for_evict);
+        key
+    })
+    .await;
+    assert_eq!(cached_bytes_for_path(&path), 0);
+
+    // 3. Normal seed without invalidation still populates PrepareCache.
+    seed_word_cache(&path, &bytes).await;
+    assert_eq!(cached_bytes_for_path(&path), bytes.len());
+    clear_prepare_cache();
+}
+
+fn docx_with_document_xml(document_xml: &str) -> Vec<u8> {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = SimpleFileOptions::default();
+    writer.start_file("[Content_Types].xml", opts).unwrap();
+    writer
+        .write_all(
+            br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        )
+        .unwrap();
+    writer.start_file("word/document.xml", opts).unwrap();
+    writer.write_all(document_xml.as_bytes()).unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+fn table_border_override_docx() -> Vec<u8> {
+    docx_with_document_xml(
+        r#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tblPr><w:tblBorders><w:top w:val="single"/><w:left w:val="single"/><w:bottom w:val="single"/><w:right w:val="single"/><w:insideH w:val="single"/><w:insideV w:val="single"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcBorders><w:left w:val="nil"/></w:tcBorders></w:tcPr><w:p/></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>"#,
+    )
+}
+
+#[tokio::test]
+async fn seed_word_cache_normalizes_table_borders_and_records_counts() {
+    let _cache_guard = global_cache_test_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("table-borders.docx");
+    let source = table_border_override_docx();
+    let expected = normalize_word(source.clone()).await.unwrap();
+    assert_eq!(expected.normalized_table_count, 1);
+    assert_ne!(expected.data, source);
+
+    tokio::fs::write(&path, &source).await.unwrap();
+    seed_word_cache(&path, &source).await;
+    assert!(prepare_cache_contains_path(&path));
+
+    let prepared = prepare_word_with_metadata(&path).await.unwrap();
+    assert!(prepared.data.is_shared());
+    assert_eq!(prepared.data.as_ref(), expected.data.as_slice());
+    assert_eq!(prepared.normalized_table_count, 1);
+    assert_eq!(
+        prepared.normalized_legacy_image_count,
+        expected.normalized_legacy_image_count
+    );
+    assert_eq!(
+        prepared.removed_underline_run_count,
+        expected.removed_underline_run_count
+    );
+    evict_prepare_cache_path(&path);
+}
+
+#[tokio::test]
+async fn seed_word_cache_rejects_dtd_and_evicts_entry() {
+    let _cache_guard = global_cache_test_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("dtd-rejected.docx");
+
+    let valid = minimal_unchanged_docx();
+    tokio::fs::write(&path, &valid).await.unwrap();
+    seed_word_cache(&path, &valid).await;
+    assert!(prepare_cache_contains_path(&path));
+
+    let dtd_docx = docx_with_document_xml(
+        r#"<!DOCTYPE x [<!ENTITY x "boom">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#,
+    );
+    tokio::fs::write(&path, &dtd_docx).await.unwrap();
+    seed_word_cache(&path, &dtd_docx).await;
+    assert!(!prepare_cache_contains_path(&path));
+
+    let error = prepare_word_with_metadata(&path).await.unwrap_err();
+    assert_eq!(error.code, codes::INVALID_DOCUMENT);
+    assert!(!prepare_cache_contains_path(&path));
+}
+
+#[tokio::test]
+async fn seed_word_cache_rejects_corrupt_zip_magic_buffer() {
+    let _cache_guard = global_cache_test_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("corrupt-zip.docx");
+
+    let valid = minimal_unchanged_docx();
+    tokio::fs::write(&path, &valid).await.unwrap();
+    seed_word_cache(&path, &valid).await;
+    assert!(prepare_cache_contains_path(&path));
+
+    let corrupt = b"PK\x03\x04truncated-not-a-valid-docx";
+    tokio::fs::write(&path, corrupt).await.unwrap();
+    seed_word_cache(&path, corrupt).await;
+    assert!(!prepare_cache_contains_path(&path));
+
+    let error = prepare_word_with_metadata(&path).await.unwrap_err();
+    assert_eq!(error.code, codes::INVALID_DOCUMENT);
+    assert!(!prepare_cache_contains_path(&path));
+}
+
+#[tokio::test]
+async fn seed_word_cache_skips_stale_key_after_concurrent_overwrite() {
+    let _cache_guard = global_cache_test_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("concurrent-overwrite.docx");
+
+    let v1 = docx_with_document_xml(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>v1</w:t></w:r></w:p></w:body></w:document>"#,
+    );
+    let v2 = table_border_override_docx();
+    let v3 = docx_with_document_xml(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>v3-newer-concurrent-save-payload</w:t></w:r></w:p></w:body></w:document>"#,
+    );
+    assert_ne!(v2.len(), v3.len());
+
+    tokio::fs::write(&path, &v1).await.unwrap();
+    seed_word_cache(&path, &v1).await;
+    assert!(prepare_cache_contains_path(&path));
+
+    tokio::fs::write(&path, &v2).await.unwrap();
+    let path_for_overwrite = path.clone();
+    let v3_for_overwrite = v3.clone();
+    seed_word_cache_with(
+        &path,
+        &v2,
+        PrepareCacheBudget::for_tier(current_memory_tier()),
+        |canonical| async move { prepare_cache_key(DocumentKind::Word, &canonical).await },
+        move |bytes| async move {
+            tokio::fs::write(&path_for_overwrite, &v3_for_overwrite)
+                .await
+                .unwrap();
+            normalize_word(bytes).await
+        },
+    )
+    .await;
+    assert!(
+        !prepare_cache_contains_path(&path),
+        "concurrent overwrite during normalization must evict prior entry and skip stale insertion"
+    );
+
+    let prepared = prepare_word_with_metadata(&path).await.unwrap();
+    assert_eq!(prepared.data.as_ref(), v3.as_slice());
+    evict_prepare_cache_path(&path);
+}
+
+#[tokio::test]
+async fn seed_word_cache_evicts_entry_when_normalized_payload_exceeds_budget() {
+    let _cache_guard = global_cache_test_lock().lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("budget-overflow.docx");
+
+    let valid = minimal_unchanged_docx();
+    tokio::fs::write(&path, &valid).await.unwrap();
+    seed_word_cache(&path, &valid).await;
+    assert!(prepare_cache_contains_path(&path));
+
+    let source = table_border_override_docx();
+    let expected = normalize_word(source.clone()).await.unwrap();
+    assert!(
+        expected.data.len() > source.len(),
+        "normalized table-border DOCX should grow past its raw saved size"
+    );
+
+    let tight_budget = PrepareCacheBudget {
+        max_entries: 4,
+        max_entry_bytes: source.len(),
+        max_total_bytes: source.len(),
+    };
+    tokio::fs::write(&path, &source).await.unwrap();
+    seed_word_cache_with(
+        &path,
+        &source,
+        tight_budget,
+        |canonical| async move { prepare_cache_key(DocumentKind::Word, &canonical).await },
+        normalize_word,
+    )
+    .await;
+    assert!(
+        !prepare_cache_contains_path(&path),
+        "post-normalization budget overflow must evict prior cache entry"
+    );
+
+    let prepared = prepare_word_with_metadata(&path).await.unwrap();
+    assert_eq!(prepared.data.as_ref(), expected.data.as_slice());
+    assert_eq!(prepared.normalized_table_count, 1);
+    evict_prepare_cache_path(&path);
+}
+
+#[test]
+fn windows_com_script_enforces_fail_closed_macro_disable_before_open() {
+    assert!(
+        !WINDOWS_COM_SCRIPT.contains("try { $application.AutomationSecurity = 3 } catch {}"),
+        "WINDOWS_COM_SCRIPT must not swallow AutomationSecurity assignment failures"
+    );
+
+    let assign_idx = WINDOWS_COM_SCRIPT
+        .find("$application.AutomationSecurity = 3")
+        .expect("WINDOWS_COM_SCRIPT must set AutomationSecurity = 3");
+    let readback_idx = WINDOWS_COM_SCRIPT
+        .find("[int]$application.AutomationSecurity")
+        .expect("WINDOWS_COM_SCRIPT must read back AutomationSecurity as an integer");
+    let check_idx = WINDOWS_COM_SCRIPT
+        .find("if ($effectiveSecurity -ne 3)")
+        .expect("WINDOWS_COM_SCRIPT must assert effective AutomationSecurity equals 3");
+    let throw_idx = WINDOWS_COM_SCRIPT[check_idx..]
+        .find("throw ")
+        .map(|offset| check_idx + offset)
+        .expect("WINDOWS_COM_SCRIPT must throw when AutomationSecurity is not 3");
+
+    assert!(
+        assign_idx < readback_idx && readback_idx < check_idx && check_idx < throw_idx,
+        "AutomationSecurity assignment, readback, and fail-closed throw must appear in order"
+    );
+
+    for open_call in [
+        "$application.Documents.Open(",
+        "$application.Presentations.Open(",
+        "$application.Workbooks.Open(",
+    ] {
+        let open_idx = WINDOWS_COM_SCRIPT
+            .find(open_call)
+            .unwrap_or_else(|| panic!("missing expected open call {open_call}"));
+        assert!(
+            throw_idx < open_idx,
+            "fail-closed macro security verification must occur before {open_call}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_com_script_aborts_before_open_when_macro_disable_fails() {
+    let windows = std::env::var_os("SystemRoot").expect("Windows system directory");
+    let shell = PathBuf::from(windows)
+        .join("System32")
+        .join("WindowsPowerShell/v1.0/powershell.exe");
+
+    let harness_script = r#"param(
+    [Parameter(Mandatory = $true)][string]$TargetScript,
+    [Parameter(Mandatory = $true)][ValidateSet('throw', 'ignore', 'accept-enum')][string]$Mode,
+    [Parameter(Mandatory = $true)][string]$Source,
+    [Parameter(Mandatory = $true)][string]$Destination,
+    [Parameter(Mandatory = $true)][string]$OpenMarker,
+    [Parameter(Mandatory = $true)][string]$QuitMarker
+)
+$ErrorActionPreference = 'Stop'
+$docs = [pscustomobject]@{ _openMarker = $OpenMarker }
+$docs | Add-Member -MemberType ScriptMethod -Name Open -Value {
+    param($src, $confirm, $readOnly)
+    Set-Content -LiteralPath $this._openMarker -Value 'OPENED' -Encoding UTF8
+    $doc = [pscustomobject]@{}
+    $doc | Add-Member -MemberType ScriptMethod -Name SaveAs -Value {
+        param($dest, $fmt)
+        Set-Content -LiteralPath $dest -Value 'SAVED' -Encoding UTF8
+    }
+    $doc | Add-Member -MemberType ScriptMethod -Name Close -Value { param($save) }
+    return $doc
+}
+$stub = [pscustomobject]@{
+    Visible = $true
+    DisplayAlerts = 1
+    Documents = $docs
+    _mode = $Mode
+    _security = 1
+    _quitMarker = $QuitMarker
+}
+$stub | Add-Member -MemberType ScriptMethod -Name Quit -Value {
+    Set-Content -LiteralPath $this._quitMarker -Value 'QUIT' -Encoding UTF8
+}
+$securityProp = [System.Management.Automation.PSScriptProperty]::new(
+    'AutomationSecurity',
+    {
+        if ($this._mode -eq 'accept-enum' -and $this._security -eq 3) {
+            return [System.DayOfWeek]::Wednesday
+        }
+        return $this._security
+    },
+    {
+        param($value)
+        if ($this._mode -eq 'throw') {
+            throw 'COM AutomationSecurity setter rejected'
+        }
+        if ($this._mode -eq 'accept-enum') {
+            $this._security = [int]$value
+        }
+    }
+)
+$stub.PSObject.Properties.Add($securityProp)
+$global:waeTestComStub = $stub
+
+function New-Object {
+    param([string]$ComObject)
+    return $global:waeTestComStub
+}
+
+& $TargetScript -Source $Source -Destination $Destination -ProgramId 'Stub.Word' -Kind 'word' -SaveFormat 16
+"#;
+
+    let temp = tempfile::tempdir().unwrap();
+    let target_script = temp.path().join("convert.ps1");
+    let harness_path = temp.path().join("harness.ps1");
+    let source_path = temp.path().join("untrusted.doc");
+    tokio::fs::write(&target_script, WINDOWS_COM_SCRIPT)
+        .await
+        .unwrap();
+    tokio::fs::write(&harness_path, harness_script)
+        .await
+        .unwrap();
+    tokio::fs::write(&source_path, b"dummy").await.unwrap();
+
+    for (mode, expected_err) in [
+        ("throw", "Failed to force-disable Office macros"),
+        (
+            "ignore",
+            "Failed to force-disable Office macros (AutomationSecurity=1)",
+        ),
+    ] {
+        let dest = temp.path().join(format!("out-{mode}.docx"));
+        let open_marker = temp.path().join(format!("opened-{mode}.flag"));
+        let quit_marker = temp.path().join(format!("quit-{mode}.flag"));
+        let args = vec![
+            OsString::from("-NoLogo"),
+            OsString::from("-NoProfile"),
+            OsString::from("-NonInteractive"),
+            OsString::from("-ExecutionPolicy"),
+            OsString::from("Bypass"),
+            OsString::from("-File"),
+            harness_path.as_os_str().to_owned(),
+            OsString::from("-TargetScript"),
+            target_script.as_os_str().to_owned(),
+            OsString::from("-Mode"),
+            OsString::from(mode),
+            OsString::from("-Source"),
+            source_path.as_os_str().to_owned(),
+            OsString::from("-Destination"),
+            dest.as_os_str().to_owned(),
+            OsString::from("-OpenMarker"),
+            open_marker.as_os_str().to_owned(),
+            OsString::from("-QuitMarker"),
+            quit_marker.as_os_str().to_owned(),
+        ];
+        let result = run_process(&shell, &args, Duration::from_secs(30), None)
+            .await
+            .unwrap();
+        assert!(
+            !result.timed_out,
+            "mode {mode} should terminate cleanly without timing out"
+        );
+        assert!(
+            !result.status.is_some_and(|status| status.success()),
+            "mode {mode} must fail closed with a non-zero exit code"
+        );
+        assert!(
+            !open_marker.exists(),
+            "mode {mode} must abort before calling Documents.Open"
+        );
+        assert!(
+            quit_marker.exists(),
+            "mode {mode} must still execute finally cleanup ($application.Quit())"
+        );
+        let combined = format!("{}\n{}", result.stdout.text(), result.stderr.text());
+        assert!(
+            combined.contains(expected_err),
+            "mode {mode} expected error containing {expected_err:?}, got: {combined}"
+        );
+    }
+
+    // Positive control: enum value 3 (msoAutomationSecurityForceDisable) succeeds.
+    let ok_dest = temp.path().join("out-accept-enum.docx");
+    let ok_open = temp.path().join("opened-accept-enum.flag");
+    let ok_quit = temp.path().join("quit-accept-enum.flag");
+    let ok_args = vec![
+        OsString::from("-NoLogo"),
+        OsString::from("-NoProfile"),
+        OsString::from("-NonInteractive"),
+        OsString::from("-ExecutionPolicy"),
+        OsString::from("Bypass"),
+        OsString::from("-File"),
+        harness_path.as_os_str().to_owned(),
+        OsString::from("-TargetScript"),
+        target_script.as_os_str().to_owned(),
+        OsString::from("-Mode"),
+        OsString::from("accept-enum"),
+        OsString::from("-Source"),
+        source_path.as_os_str().to_owned(),
+        OsString::from("-Destination"),
+        ok_dest.as_os_str().to_owned(),
+        OsString::from("-OpenMarker"),
+        ok_open.as_os_str().to_owned(),
+        OsString::from("-QuitMarker"),
+        ok_quit.as_os_str().to_owned(),
+    ];
+    let ok_result = run_process(&shell, &ok_args, Duration::from_secs(30), None)
+        .await
+        .unwrap();
+    assert!(!ok_result.timed_out);
+    assert!(
+        ok_result.status.is_some_and(|status| status.success()),
+        "accept-enum mode should succeed, stderr: {}",
+        ok_result.stderr.text()
+    );
+    assert!(ok_open.exists(), "accept-enum mode should call Open");
+    assert!(ok_dest.exists(), "accept-enum mode should write output");
+    assert!(ok_quit.exists(), "accept-enum mode should call Quit");
 }
