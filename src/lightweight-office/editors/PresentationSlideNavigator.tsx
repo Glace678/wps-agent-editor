@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type DragEvent as ReactDragEvent, type KeyboardEvent, type RefObject } from 'react'
 import type { PptxViewer } from '@aiden0z/pptx-renderer'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
 import {
   computeDragAutoScrollDelta,
   computeDropPlacement,
@@ -13,8 +14,8 @@ import {
   computeRetainedThumbnails,
 } from '../utils/presentation-thumbnail-lru'
 import {
-  THUMBNAIL_LRU_CAPACITY,
   THUMBNAIL_OBSERVER_ROOT_MARGIN,
+  resolveThumbnailLruCapacity,
 } from '../utils/presentation-viewer-constants'
 import { SlideOutlineItem, SlideThumbnail } from './presentation-controls'
 
@@ -33,6 +34,7 @@ interface SlideNavigatorProps {
   canReorderSlides?: boolean
   onMoveSlide?: (fromIndex: number, toIndex: number) => void | Promise<void>
   maxRenderedThumbnails?: number
+  registerThumbnailEvictor?: (evictor: (() => number) | null) => void
 }
 
 export function PresentationSlideNavigator({
@@ -40,8 +42,10 @@ export function PresentationSlideNavigator({
   viewer, slideCount, currentSlide, aspectRatio, goToSlide,
   canReorderSlides = false,
   onMoveSlide,
-  maxRenderedThumbnails = THUMBNAIL_LRU_CAPACITY,
+  maxRenderedThumbnails,
+  registerThumbnailEvictor,
 }: SlideNavigatorProps) {
+  const effectiveMaxRenderedThumbnails = maxRenderedThumbnails ?? resolveThumbnailLruCapacity()
   const { t } = useTranslation()
   const scrollContainerRef = useRef<HTMLDivElement>(null)
   const outlineScrollContainerRef = useRef<HTMLDivElement>(null)
@@ -50,8 +54,18 @@ export function PresentationSlideNavigator({
   const elementToIndexRef = useRef<WeakMap<Element, number>>(new WeakMap())
   const intersectingRef = useRef<Set<number>>(new Set())
   const lruOrderRef = useRef<number[]>([])
-  const latestStateRef = useRef({ currentSlide, slideCount, maxRenderedThumbnails })
-  latestStateRef.current = { currentSlide, slideCount, maxRenderedThumbnails }
+  const evictedWhileHiddenRef = useRef(false)
+  const restoreRafRef = useRef<number | null>(null)
+  const latestStateRef = useRef({
+    currentSlide,
+    slideCount,
+    maxRenderedThumbnails: effectiveMaxRenderedThumbnails,
+  })
+  latestStateRef.current = {
+    currentSlide,
+    slideCount,
+    maxRenderedThumbnails: effectiveMaxRenderedThumbnails,
+  }
 
   const [mountedSlides, setMountedSlides] = useState<ReadonlySet<number>>(() => new Set())
   const [draggingIndex, setDraggingIndex] = useState<number | null>(null)
@@ -198,6 +212,79 @@ export function PresentationSlideNavigator({
     setMountedSlides((prev) => (areNumberSetsEqual(prev, nextSet) ? prev : nextSet))
   }, [])
 
+  const evictNonCurrentThumbnails = useCallback((): number => {
+    const { currentSlide: activeIndex, slideCount: totalSlides } = latestStateRef.current
+    const prevCount = lruOrderRef.current.length
+    if (prevCount === 0) {
+      return 0
+    }
+    const retained: number[] = []
+    if (activeIndex >= 0 && activeIndex < totalSlides) {
+      retained.push(activeIndex)
+    }
+    const evicted = Math.max(0, prevCount - retained.length)
+    lruOrderRef.current = retained
+    const nextSet = new Set(retained)
+    setMountedSlides((prev) => {
+      if (areNumberSetsEqual(prev, nextSet)) {
+        return prev
+      }
+      return nextSet
+    })
+    if (evicted > 0) {
+      evictedWhileHiddenRef.current = true
+    }
+    return evicted
+  }, [])
+
+  useEffect(() => {
+    if (!registerThumbnailEvictor) {
+      return
+    }
+    registerThumbnailEvictor(evictNonCurrentThumbnails)
+    return () => {
+      registerThumbnailEvictor(null)
+    }
+  }, [evictNonCurrentThumbnails, registerThumbnailEvictor])
+
+  useEffect(() => {
+    if (sidebarView !== 'slides' || !viewer) {
+      return
+    }
+    const scheduleRestoreIfVisible = () => {
+      if (isWindowEffectivelyHidden() || !evictedWhileHiddenRef.current) {
+        return
+      }
+      evictedWhileHiddenRef.current = false
+      if (restoreRafRef.current !== null) {
+        cancelAnimationFrame(restoreRafRef.current)
+      }
+      restoreRafRef.current = requestAnimationFrame(() => {
+        restoreRafRef.current = null
+        syncMountedSlides()
+      })
+    }
+    const onVisibilityChange = () => {
+      scheduleRestoreIfVisible()
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+    const unsubscribeOccluded = subscribeWindowOccluded(() => {
+      scheduleRestoreIfVisible()
+    })
+    return () => {
+      unsubscribeOccluded()
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
+      if (restoreRafRef.current !== null) {
+        cancelAnimationFrame(restoreRafRef.current)
+        restoreRafRef.current = null
+      }
+    }
+  }, [sidebarView, syncMountedSlides, viewer])
+
   const registerThumbnailElement = useCallback((index: number, element: HTMLButtonElement | null) => {
     const observer = observerRef.current
     const previous = observedElementsRef.current.get(index)
@@ -272,7 +359,7 @@ export function PresentationSlideNavigator({
       if (index < 0 || index >= slideCount) intersectingRef.current.delete(index)
     }
     syncMountedSlides()
-  }, [currentSlide, maxRenderedThumbnails, sidebarView, slideCount, syncMountedSlides, viewer])
+  }, [currentSlide, effectiveMaxRenderedThumbnails, sidebarView, slideCount, syncMountedSlides, viewer])
 
   const handleSelectSlide = useCallback((next: number) => {
     void goToSlide(next)

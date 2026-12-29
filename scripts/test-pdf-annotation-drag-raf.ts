@@ -741,6 +741,10 @@ async function main() {
                 encrypted: false,
                 hasSignatures: false,
                 canAnnotate: true,
+                canEdit: true,
+                canAssemble: true,
+                canPrint: true,
+                canCopy: true,
                 needsPassword: false,
                 pages,
               }
