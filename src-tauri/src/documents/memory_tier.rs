@@ -68,6 +68,39 @@ impl FontCacheBudget {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexCacheBudget {
+    pub max_entries: usize,
+    pub max_entry_bytes: usize,
+    pub max_total_bytes: usize,
+}
+
+impl IndexCacheBudget {
+    pub const fn for_tier(tier: MemoryTier) -> Self {
+        match tier {
+            MemoryTier::Low => Self {
+                max_entries: 4,
+                max_entry_bytes: 2 * MIB,
+                max_total_bytes: 8 * MIB,
+            },
+            MemoryTier::Medium => Self {
+                max_entries: 8,
+                max_entry_bytes: 2 * MIB,
+                max_total_bytes: 16 * MIB,
+            },
+            MemoryTier::High => Self {
+                max_entries: 16,
+                max_entry_bytes: 2 * MIB,
+                max_total_bytes: 32 * MIB,
+            },
+        }
+    }
+
+    pub const fn can_cache_entry(&self, byte_len: usize) -> bool {
+        byte_len <= self.max_entry_bytes && byte_len <= self.max_total_bytes
+    }
+}
+
 /// Classifies physical system RAM into Low (<= 4 GiB), Medium (<= 8 GiB), or
 /// High (> 8 GiB). Falls back to Medium when RAM cannot be queried.
 pub const fn classify_memory_tier(total_ram_bytes: Option<u64>) -> MemoryTier {
@@ -188,6 +221,19 @@ mod tests {
         assert!(low_font.max_total_bytes < med_font.max_total_bytes);
         assert!(med_font.max_total_bytes < high_font.max_total_bytes);
         assert_eq!(high_font.max_total_bytes, 16 * MIB);
+
+        let low_index = IndexCacheBudget::for_tier(MemoryTier::Low);
+        let med_index = IndexCacheBudget::for_tier(MemoryTier::Medium);
+        let high_index = IndexCacheBudget::for_tier(MemoryTier::High);
+        assert_eq!(low_index.max_entries, 4);
+        assert_eq!(low_index.max_total_bytes, 8 * MIB);
+        assert_eq!(med_index.max_entries, 8);
+        assert_eq!(med_index.max_total_bytes, 16 * MIB);
+        assert_eq!(high_index.max_entries, 16);
+        assert_eq!(high_index.max_total_bytes, 32 * MIB);
+        assert_eq!(low_index.max_entry_bytes, 2 * MIB);
+        assert!(low_index.can_cache_entry(2 * MIB));
+        assert!(!low_index.can_cache_entry(2 * MIB + 1));
     }
 
     #[test]
