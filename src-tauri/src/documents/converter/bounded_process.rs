@@ -66,8 +66,8 @@ pub(super) async fn run_process(
 struct BoundedProcessGuard {
     child: Option<tokio::process::Child>,
     pid: Option<u32>,
-    stdout_task: Option<JoinHandle<CapturedOutput>>,
-    stderr_task: Option<JoinHandle<CapturedOutput>>,
+    stdout_task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
+    stderr_task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
     active: bool,
 }
 
@@ -75,8 +75,8 @@ impl BoundedProcessGuard {
     fn new(
         child: tokio::process::Child,
         pid: Option<u32>,
-        stdout_task: Option<JoinHandle<CapturedOutput>>,
-        stderr_task: Option<JoinHandle<CapturedOutput>>,
+        stdout_task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
+        stderr_task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
     ) -> Self {
         Self {
             child: Some(child),
@@ -105,14 +105,6 @@ impl BoundedProcessGuard {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
-    }
-
-    async fn join_stdout(&mut self) -> CapturedOutput {
-        join_capture(&mut self.stdout_task).await
-    }
-
-    async fn join_stderr(&mut self) -> CapturedOutput {
-        join_capture(&mut self.stderr_task).await
     }
 
     fn disarm(&mut self) {
@@ -155,14 +147,18 @@ async fn run_bounded_command(
     let mut child = command.spawn()?;
     let pid = child.id();
     reaper::bind_tokio_child(&child);
-    let stdout_task = child
-        .stdout
-        .take()
-        .map(|stream| tokio::spawn(read_capped(stream)));
-    let stderr_task = child
-        .stderr
-        .take()
-        .map(|stream| tokio::spawn(read_capped(stream)));
+    let stdout_task = child.stdout.take().map(|stream| {
+        tokio::spawn(crate::process::read_capped_stream(
+            stream,
+            MAX_DIAGNOSTIC_BYTES,
+        ))
+    });
+    let stderr_task = child.stderr.take().map(|stream| {
+        tokio::spawn(crate::process::read_capped_stream(
+            stream,
+            MAX_DIAGNOSTIC_BYTES,
+        ))
+    });
 
     let mut guard = BoundedProcessGuard::new(child, pid, stdout_task, stderr_task);
 
@@ -192,8 +188,18 @@ async fn run_bounded_command(
     if timed_out || output_limit_bytes.is_some() {
         guard.terminate_and_reap_child().await;
     }
-    let stdout = guard.join_stdout().await;
-    let stderr = guard.join_stderr().await;
+    let (stdout_bytes, stdout_truncated) =
+        crate::process::join_capped_output(guard.stdout_task.take(), OUTPUT_DRAIN_TIMEOUT).await;
+    let (stderr_bytes, stderr_truncated) =
+        crate::process::join_capped_output(guard.stderr_task.take(), OUTPUT_DRAIN_TIMEOUT).await;
+    let stdout = CapturedOutput {
+        bytes: stdout_bytes,
+        truncated: stdout_truncated,
+    };
+    let stderr = CapturedOutput {
+        bytes: stderr_bytes,
+        truncated: stderr_truncated,
+    };
     guard.disarm();
     Ok(ProcessResult {
         status,
@@ -202,49 +208,6 @@ async fn run_bounded_command(
         timed_out,
         output_limit_bytes,
     })
-}
-
-pub(super) async fn read_capped<R: AsyncRead + Unpin>(mut reader: R) -> CapturedOutput {
-    let mut output = CapturedOutput::default();
-    let mut buffer = [0_u8; 8192];
-    loop {
-        match reader.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
-            Ok(count) => {
-                let remaining = MAX_DIAGNOSTIC_BYTES.saturating_sub(output.bytes.len());
-                output
-                    .bytes
-                    .extend_from_slice(&buffer[..count.min(remaining)]);
-                output.truncated |= count > remaining;
-            }
-        }
-    }
-    output
-}
-
-async fn join_capture(task: &mut Option<JoinHandle<CapturedOutput>>) -> CapturedOutput {
-    let Some(handle) = task.as_mut() else {
-        return CapturedOutput::default();
-    };
-    match tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, handle).await {
-        Ok(Ok(output)) => {
-            *task = None;
-            output
-        }
-        Ok(Err(_)) => {
-            *task = None;
-            CapturedOutput::default()
-        }
-        Err(_) => {
-            if let Some(handle) = task.take() {
-                handle.abort();
-            }
-            CapturedOutput {
-                bytes: Vec::new(),
-                truncated: true,
-            }
-        }
-    }
 }
 
 pub(super) async fn command_version(executable: &Path, args: &[OsString]) -> Option<String> {
@@ -319,11 +282,11 @@ mod tests {
 
         let stdout_task = tokio::spawn(async move {
             let _flag = stdout_flag;
-            std::future::pending::<CapturedOutput>().await
+            std::future::pending::<(Vec<u8>, bool)>().await
         });
         let stderr_task = tokio::spawn(async move {
             let _flag = stderr_flag;
-            std::future::pending::<CapturedOutput>().await
+            std::future::pending::<(Vec<u8>, bool)>().await
         });
 
         let guard = BoundedProcessGuard {
