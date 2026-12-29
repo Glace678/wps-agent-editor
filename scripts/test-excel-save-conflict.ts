@@ -238,8 +238,10 @@ try {
     )
 
     // savePathRef.current = target must NOT happen before the `if (changed)` early return
+    const postWriteStart = excelSrc.indexOf('await saveFileBuffer(wroteTarget, buffer')
+    assert.ok(postWriteStart > 0, 'expected saveFileBuffer write call in ExcelEditor.tsx')
     const postWriteSection = excelSrc.slice(
-      excelSrc.indexOf('await saveFileBuffer(target, buffer)'),
+      postWriteStart,
       excelSrc.indexOf('saveChainRef.current = save.catch'),
     )
     const changedReturnIdx = postWriteSection.indexOf('if (changed)')

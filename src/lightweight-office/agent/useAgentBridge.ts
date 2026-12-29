@@ -273,7 +273,7 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
   const executeWithPolicy = async (
     command: Parameters<typeof documentBridge.execute>[0],
   ): Promise<unknown> => {
-    if (command.action === 'readDocument') {
+    if (command.action === 'readDocument' || command.action === 'locateDocument') {
       return deps.execute(command)
     }
 
