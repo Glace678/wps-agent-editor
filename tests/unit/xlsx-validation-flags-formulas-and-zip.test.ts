@@ -85,11 +85,15 @@ async function testCase05SixRulesRoundTrip(): Promise<void> {
   assert.equal(dv['0_0']?.allowBlank, false, 'A1 allowBlank="0" must import as false')
   assert.equal(dv['0_0']?.prohibitInput, false, 'A1 omitted showErrorMessage must import as false')
   assert.equal(dv['0_0']?.value1, 'Yes,No')
+  assert.equal(dv['0_0']?.listFormula, false)
 
   // Verify imported formula dropdowns preserve formula semantics
-  assert.equal(dv['1_0']?.value1, '=$B:$B')
-  assert.equal(dv['2_0']?.value1, '=StatusList')
-  assert.equal(dv['3_0']?.value1, '=INDIRECT("B1:B2")')
+  assert.equal(dv['1_0']?.value1, '$B:$B')
+  assert.equal(dv['1_0']?.listFormula, true)
+  assert.equal(dv['2_0']?.value1, 'StatusList')
+  assert.equal(dv['2_0']?.listFormula, true)
+  assert.equal(dv['3_0']?.value1, 'INDIRECT("B1:B2")')
+  assert.equal(dv['3_0']?.listFormula, true)
 
   // Verify imported formula bounds recovered from raw XML (not NaN / empty)
   assert.equal(dv['4_0']?.type, 'date')
@@ -177,7 +181,8 @@ async function testAdditionalFormulaAndLiteralEdgeCases(): Promise<void> {
   const dv = sheet.dataVerification as Record<string, Record<string, unknown>> | undefined
   assert.ok(dv)
 
-  assert.equal(dv['1_1']?.value1, '=$1:$1')
+  assert.equal(dv['1_1']?.value1, '$1:$1')
+  assert.equal(dv['1_1']?.listFormula, true)
   assert.equal(dv['2_1']?.value1, 'C1')
   assert.equal(dv['2_1']?.value2, 'C2*1.5')
   assert.equal(dv['3_1']?.value1, 'LEN(C1)')

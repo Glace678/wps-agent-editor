@@ -64,8 +64,9 @@ test('text editor still wires settings and recent files path', () => {
   assert.match(textEditor, /settingsOpen/)
   assert.match(
     textEditor,
-    /onSettings=\{\(\) => \{[\s\S]*?setSettingsOpen\(true\)[\s\S]*?\}\}/,
+    /const handleSettings = useCallback\(\(\) => \{[\s\S]*?setSettingsOpen\(true\)[\s\S]*?\}/,
   )
+  assert.match(textEditor, /onSettings=\{handleSettings\}/)
   assert.match(textEditor, /recentFiles/)
 })
 
