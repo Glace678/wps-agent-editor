@@ -1,4 +1,5 @@
 import {
+  Check,
   ChevronDown,
   ChevronUp,
   MoreHorizontal,
@@ -17,6 +18,7 @@ export interface FindBarOptions {
 
 export function FindBar({
   inputRef,
+  replaceInputRef,
   labels,
   query,
   replaceMode,
@@ -34,6 +36,7 @@ export function FindBar({
   onClose,
 }: {
   inputRef?: LegacyRef<HTMLInputElement>
+  replaceInputRef?: LegacyRef<HTMLInputElement>
   labels: {
     closeReplaceOptions: string
     openReplaceOptions: string
@@ -93,7 +96,8 @@ export function FindBar({
                 if (event.key === 'Enter') {
                   event.preventDefault()
                   event.stopPropagation()
-                  onNavigate(event.shiftKey ? -1 : 1)
+                  if (replaceMode && event.altKey) onReplace()
+                  else onNavigate(event.shiftKey ? -1 : 1)
                 }
               }}
               className={`${inputClass} min-w-[140px] w-full pl-8 pr-14`}
@@ -118,17 +122,23 @@ export function FindBar({
             <DropdownMenu.Portal>
               <DropdownMenu.Content sideOffset={4} align="end" className="z-[10000] min-w-[180px] rounded-md border border-black/10 bg-[#f9f9f9] p-1 text-[13px] shadow-xl dark:border-white/10 dark:bg-[#2c2c2c] dark:text-[#f5f5f5]">
                 <DropdownMenu.CheckboxItem
-                  className="flex h-8 cursor-default select-none items-center rounded-[4px] px-2 outline-none data-[highlighted]:bg-black/[0.07] dark:data-[highlighted]:bg-white/[0.08]"
+                  className="relative flex h-8 cursor-default select-none items-center rounded-[4px] px-2 pl-8 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-[highlighted]:bg-black/[0.07] dark:data-[highlighted]:bg-white/[0.08]"
                   checked={options.matchCase}
                   onCheckedChange={(checked) => patchOptions({ matchCase: Boolean(checked) })}
                 >
+                  <DropdownMenu.ItemIndicator className="absolute left-2">
+                    <Check className="h-4 w-4" />
+                  </DropdownMenu.ItemIndicator>
                   {labels.matchCase}
                 </DropdownMenu.CheckboxItem>
                 <DropdownMenu.CheckboxItem
-                  className="flex h-8 cursor-default select-none items-center rounded-[4px] px-2 outline-none data-[highlighted]:bg-black/[0.07] dark:data-[highlighted]:bg-white/[0.08]"
+                  className="relative flex h-8 cursor-default select-none items-center rounded-[4px] px-2 pl-8 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-[highlighted]:bg-black/[0.07] dark:data-[highlighted]:bg-white/[0.08]"
                   checked={options.wrapAround}
                   onCheckedChange={(checked) => patchOptions({ wrapAround: Boolean(checked) })}
                 >
+                  <DropdownMenu.ItemIndicator className="absolute left-2">
+                    <Check className="h-4 w-4" />
+                  </DropdownMenu.ItemIndicator>
                   {labels.wrapAround}
                 </DropdownMenu.CheckboxItem>
               </DropdownMenu.Content>
@@ -142,8 +152,18 @@ export function FindBar({
         {replaceMode && (
           <div className="flex min-w-0 items-center gap-1.5">
             <input
+              ref={replaceInputRef}
               value={replaceText}
               onChange={(event) => onReplaceTextChange(event.target.value)}
+              onKeyDown={(event) => {
+                if (isImeComposing(event)) return
+                if (event.key === 'Enter') {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  if (event.shiftKey) onNavigate(-1)
+                  else onReplace()
+                }
+              }}
               className={`${inputClass} min-w-[140px] flex-1`}
               placeholder={labels.replaceWith}
               aria-label={labels.replaceWith}

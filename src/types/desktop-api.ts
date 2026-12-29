@@ -26,14 +26,15 @@ import type {
   OpenedFile as RustOpenedFile,
   ProviderProtocol,
   RecentFile as RustRecentFile,
+  SaveFileFilter,
   TerminalStartResult,
   UpdateInfo,
 } from './generated'
 import type { AppError as RustAppError } from './generated/AppError'
 import type { ErrorCode } from './generated/ErrorCode'
-// Re-exported so platform/desktop.ts can import FileStatInfo / FileVersion
+// Re-exported so platform/desktop.ts can import FileStatInfo / FileVersion / SaveFileFilter
 // from the barrel ('@/types/desktop-api') like its sibling types.
-export type { FileStatInfo, FileVersion } from './generated'
+export type { FileStatInfo, FileVersion, SaveFileFilter } from './generated'
 import type { PresentationEditRequest, PresentationEditResult } from './presentation'
 import type {
   CustomProviderConfig,
@@ -91,7 +92,7 @@ export interface InvokeOptions {
 
 export interface DesktopChannel<T> {
   readonly id: number
-  onmessage: ((message: T) => void) | null
+  onmessage: (message: T) => void
   toJSON: () => string
 }
 
@@ -131,6 +132,10 @@ export interface FileRevealResult {
   errorCode?: FileOperationErrorCode
 }
 
+export interface FileHistoryRestoreResult extends FileRevealResult {
+  historyWarning?: string
+}
+
 /**
  * Wire payload returned by `files_copy_to_clipboard` (`src-tauri/src/commands/files.rs`
  * `ClipboardResult`). Backend `#[derive(ts_rs::TS)]` export is tracked in a separate
@@ -152,7 +157,7 @@ export interface FilesApi {
   selectFolder: () => Promise<GrantedPath | null>
   selectFile: (kind?: FileDialogKind) => Promise<GrantedPath | null>
   selectAttachments: () => Promise<GrantedPath[]>
-  selectSaveFile: (defaultName?: string) => Promise<GrantedPath | null>
+  selectSaveFile: (defaultName?: string, filters?: SaveFileFilter[]) => Promise<GrantedPath | null>
   stat: (filePath: string) => Promise<FileStatInfo>
   rename: (filePath: string, newName: string) => Promise<FileMutationResult>
   delete: (filePath: string) => Promise<FileMutationResult>
@@ -160,7 +165,7 @@ export interface FilesApi {
   removeRecent: (filePath: string) => Promise<GrantedRecentFile[]>
   copyToClipboard: (filePaths: string | string[]) => Promise<FileClipboardResult>
   historyList: (filePath: string) => Promise<FileVersion[]>
-  historyRestore: (filePath: string, versionId: string) => Promise<FileRevealResult>
+  historyRestore: (filePath: string, versionId: string) => Promise<FileHistoryRestoreResult>
   getGrantId: (filePath: string) => string | undefined
   registerGrant: (grant: GrantedPath) => void
   forgetGrant: (filePath: string) => void
@@ -225,7 +230,9 @@ export interface DocumentsApi {
     width: number
     height: number
   }>
-  setCurrentFile: (filePath: string | null) => Promise<{ success: boolean }>
+  setCurrentFile: (filePath: string | null, seq?: number) => Promise<{ success: boolean }>
+  setOpenFiles: (filePaths: string[], seq?: number) => Promise<{ success: boolean }>
+  evictIdleCaches: () => Promise<{ success: boolean }>
 }
 
 export interface AgentsApi {
@@ -320,6 +327,7 @@ export interface AppApi {
   setLanguage: (language: LanguageCode) => Promise<{ success: true }>
   setTheme: (preference: ThemePreference) => Promise<{ success: true }>
   performMenuAction: (action: AppMenuAction) => Promise<{ success: true }>
+  syncNativeMenuAccelerators: (accelerators: Record<string, string | null>) => Promise<{ success: true }>
   minimize: () => Promise<void>
   maximize: () => Promise<void>
   newWindow: (filePath?: string) => Promise<void>
@@ -342,6 +350,8 @@ export interface AppApi {
   markStartupHealthy: () => Promise<{ success: boolean }>
   takeStartupFiles: () => Promise<GrantedPath[]>
   takeRecoveryNotices: () => Promise<RecoveryNotice[]>
+  confirm: (message: string, title?: string) => Promise<boolean>
+  alert: (message: string, title?: string) => Promise<void>
   listen: <T>(
     channel: string,
     callback: (payload: T) => void,

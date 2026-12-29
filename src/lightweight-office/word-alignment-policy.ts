@@ -59,11 +59,6 @@ export function installWordAlignmentPolicy(options: InstallWordAlignmentPolicyOp
     const buttons = Array.from(container.querySelectorAll<HTMLElement>('.sd-button-icon'))
 
     buttons.forEach((btn) => {
-      // Remove any initial browser focus box on mount
-      if (document.activeElement === btn) {
-        btn.blur()
-      }
-
       const ariaLabel = (btn.getAttribute('aria-label') || '').toLowerCase()
       // Only select when we can recognize the button by its (stable) command
       // label. Without a usable label, do NOT guess by position — order can shift.

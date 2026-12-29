@@ -1,0 +1,833 @@
+diff --git a/node_modules/@formulajs/formulajs/lib/lookup-reference.js b/node_modules/@formulajs/formulajs/lib/lookup-reference.js
+index ee16c86..ba9a0f8 100644
+--- a/node_modules/@formulajs/formulajs/lib/lookup-reference.js
++++ b/node_modules/@formulajs/formulajs/lib/lookup-reference.js
+@@ -20,40 +20,63 @@ exports.MATCH = function (lookupValue, lookupArray, matchType) {
+   }
+   var index;
+   var indexValue;
++  var isStringLookup = typeof lookupValue === 'string';
++  var lookupLower = isStringLookup ? lookupValue.toLowerCase() : null;
++  var lookupRegex = (matchType === 0 && isStringLookup) ? utils.excelWildcardToRegExp(lookupValue) : null;
+   for (var idx = 0; idx < lookupArray.length; idx++) {
++    var candidate = lookupArray[idx];
+     if (matchType === 1) {
+-      if (lookupArray[idx] === lookupValue) {
++      if (isStringLookup && typeof candidate === 'string') {
++        var candLowerAsc = candidate.toLowerCase();
++        if (candLowerAsc === lookupLower) {
++          return idx + 1;
++        } else if (candLowerAsc < lookupLower) {
++          if (indexValue === undefined || candLowerAsc > indexValue) {
++            index = idx + 1;
++            indexValue = candLowerAsc;
++          }
++        }
++      } else if (candidate === lookupValue) {
+         return idx + 1;
+-      } else if (lookupArray[idx] < lookupValue) {
++      } else if (candidate < lookupValue) {
+         if (!indexValue) {
+           index = idx + 1;
+-          indexValue = lookupArray[idx];
+-        } else if (lookupArray[idx] > indexValue) {
++          indexValue = candidate;
++        } else if (candidate > indexValue) {
+           index = idx + 1;
+-          indexValue = lookupArray[idx];
++          indexValue = candidate;
+         }
+       }
+     } else if (matchType === 0) {
+-      if (typeof lookupValue === 'string') {
+-        lookupValue = lookupValue.replace(/\?/g, '.');
+-        if (lookupArray[idx].toLowerCase().match(lookupValue.toLowerCase())) {
++      if (lookupRegex) {
++        if (typeof candidate === 'string' && lookupRegex.test(candidate)) {
+           return idx + 1;
+         }
+       } else {
+-        if (lookupArray[idx] === lookupValue) {
++        if (candidate === lookupValue) {
+           return idx + 1;
+         }
+       }
+     } else if (matchType === -1) {
+-      if (lookupArray[idx] === lookupValue) {
++      if (isStringLookup && typeof candidate === 'string') {
++        var candLowerDesc = candidate.toLowerCase();
++        if (candLowerDesc === lookupLower) {
++          return idx + 1;
++        } else if (candLowerDesc > lookupLower) {
++          if (indexValue === undefined || candLowerDesc < indexValue) {
++            index = idx + 1;
++            indexValue = candLowerDesc;
++          }
++        }
++      } else if (candidate === lookupValue) {
+         return idx + 1;
+-      } else if (lookupArray[idx] > lookupValue) {
++      } else if (candidate > lookupValue) {
+         if (!indexValue) {
+           index = idx + 1;
+-          indexValue = lookupArray[idx];
+-        } else if (lookupArray[idx] < indexValue) {
++          indexValue = candidate;
++        } else if (candidate < indexValue) {
+           index = idx + 1;
+-          indexValue = lookupArray[idx];
++          indexValue = candidate;
+         }
+       }
+     }
+@@ -70,19 +93,31 @@ exports.VLOOKUP = function (needle, table, index, rangeLookup) {
+   rangeLookup = !(rangeLookup === 0 || rangeLookup === false);
+   var result = error.na;
+   var isNumberLookup = (typeof needle === "number");
++  var isStringLookup = (typeof needle === "string");
++  var needleLower = isStringLookup ? needle.toLowerCase() : null;
++  var needleRegex = (!rangeLookup && isStringLookup) ? utils.excelWildcardToRegExp(needle) : null;
+   var exactMatchOnly = false;
+   for (var i = 0; i < table.length; i++) {
+     var row = table[i];
++    var cellKey = row[0];
++    var isExactMatch = false;
++    if (needleRegex) {
++      isExactMatch = typeof cellKey === "string" && needleRegex.test(cellKey);
++    } else if (isStringLookup) {
++      isExactMatch = typeof cellKey === "string" && cellKey.toLowerCase() === needleLower;
++    } else {
++      isExactMatch = cellKey === needle;
++    }
+ 
+-    if (row[0] === needle) {
++    if (isExactMatch) {
+       result = (index < (row.length + 1) ? row[index - 1] : error.ref);
+       break;
+-    } else if (!exactMatchOnly && ((isNumberLookup && rangeLookup && row[0] <= needle) ||
+-      (rangeLookup && typeof row[0] === "string" && row[0].localeCompare(needle) < 0))) {
++    } else if (!exactMatchOnly && ((isNumberLookup && rangeLookup && cellKey <= needle) ||
++      (rangeLookup && isStringLookup && typeof cellKey === "string" && cellKey.toLowerCase().localeCompare(needleLower) < 0))) {
+       result = (index < (row.length + 1) ? row[index - 1] : error.ref);
+     }
+ 
+-    if (isNumberLookup && row[0] > needle) {
++    if (isNumberLookup && cellKey > needle) {
+       exactMatchOnly = true;
+     }
+   }
+diff --git a/node_modules/@formulajs/formulajs/lib/math-trig.js b/node_modules/@formulajs/formulajs/lib/math-trig.js
+index e73e801..86a04e5 100644
+--- a/node_modules/@formulajs/formulajs/lib/math-trig.js
++++ b/node_modules/@formulajs/formulajs/lib/math-trig.js
+@@ -744,7 +744,7 @@ exports.ROUND = function(number, digits) {
+   if (anyError) {
+     return anyError;
+   }
+-  return Math.round(number * Math.pow(10, digits)) / Math.pow(10, digits);
++  return utils.roundHalfAwayFromZero(number, digits);
+ };
+ 
+ exports.ROUNDDOWN = function(number, digits) {
+@@ -1153,19 +1153,14 @@ exports.SUMIF = function (range, criteria, sumRange) {
+   if (criteria === undefined || criteria === null || criteria instanceof Error) {
+     return 0;
+   }
++  var matcher = utils.compileExcelCriteria(criteria);
+   var result = 0;
+-  var isWildcard = criteria === '*';
+-  var tokenizedCriteria = isWildcard ? null : evalExpression.parse(criteria + '');
+   for (var i = 0; i < range.length; i++) {
+-    var value = range[i];
+-    var sumValue = sumRange[i];
+-
+-    if (isWildcard) {
+-      result += value;
+-    } else {
+-      var tokens = [evalExpression.createToken(value, evalExpression.TOKEN_TYPE_LITERAL)].concat(tokenizedCriteria);
+-
+-      result += evalExpression.compute(tokens) ? sumValue : 0;
++    if (matcher(range[i])) {
++      var sumValue = sumRange[i];
++      if (typeof sumValue === 'number' && !isNaN(sumValue)) {
++        result += sumValue;
++      }
+     }
+   }
+ 
+diff --git a/node_modules/@formulajs/formulajs/lib/statistical.js b/node_modules/@formulajs/formulajs/lib/statistical.js
+index aa758d8..9694954 100644
+--- a/node_modules/@formulajs/formulajs/lib/statistical.js
++++ b/node_modules/@formulajs/formulajs/lib/statistical.js
+@@ -491,21 +491,18 @@ exports.COUNTBLANK = function() {
+ 
+ exports.COUNTIF = function(range, criteria) {
+   range = utils.flatten(range);
+-
+-  var isWildcard = criteria === void 0 || criteria === '*';
+-
+-  if (isWildcard) {
+-    return range.length;
++  if (range instanceof Error) {
++    return range;
++  }
++  if (criteria === undefined || criteria === null || criteria instanceof Error) {
++    return 0;
+   }
+ 
++  var matcher = utils.compileExcelCriteria(criteria);
+   var matches = 0;
+-  var tokenizedCriteria = evalExpression.parse(criteria + '');
+ 
+   for (var i = 0; i < range.length; i++) {
+-    var value = range[i];
+-    var tokens = [evalExpression.createToken(value, evalExpression.TOKEN_TYPE_LITERAL)].concat(tokenizedCriteria);
+-
+-    if (evalExpression.compute(tokens)) {
++    if (matcher(range[i])) {
+       matches++;
+     }
+   }
+diff --git a/node_modules/@formulajs/formulajs/lib/text.js b/node_modules/@formulajs/formulajs/lib/text.js
+index af630af..d054e0a 100644
+--- a/node_modules/@formulajs/formulajs/lib/text.js
++++ b/node_modules/@formulajs/formulajs/lib/text.js
+@@ -321,9 +321,445 @@ exports.T = function(value) {
+   return (typeof value === "string") ? value : '';
+ };
+ 
+-// TODO incomplete implementation
+-exports.TEXT = function() {
+-  throw new Error('TEXT is not implemented');
++var EXCEL_MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
++var EXCEL_MONTH_FULL = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
++var EXCEL_DAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
++var EXCEL_DAY_FULL = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
++
++function padTwo(n) {
++  return n < 10 ? '0' + n : String(n);
++}
++
++function splitExcelFormatSections(format) {
++  var sections = [];
++  var current = '';
++  var inQuotes = false;
++  for (var i = 0; i < format.length; i++) {
++    var ch = format.charAt(i);
++    if (ch === '\\' && !inQuotes && i + 1 < format.length) {
++      current += ch + format.charAt(i + 1);
++      i++;
++    } else if (ch === '"') {
++      inQuotes = !inQuotes;
++      current += ch;
++    } else if (ch === ';' && !inQuotes) {
++      sections.push(current);
++      current = '';
++    } else {
++      current += ch;
++    }
++  }
++  sections.push(current);
++  return sections;
++}
++
++function stripExcelFormatBrackets(section) {
++  var out = '';
++  var inQuotes = false;
++  for (var i = 0; i < section.length; i++) {
++    var ch = section.charAt(i);
++    if (ch === '\\' && !inQuotes && i + 1 < section.length) {
++      out += ch + section.charAt(i + 1);
++      i++;
++    } else if (ch === '"') {
++      inQuotes = !inQuotes;
++      out += ch;
++    } else if (ch === '[' && !inQuotes) {
++      var closeIdx = section.indexOf(']', i + 1);
++      if (closeIdx !== -1) {
++        i = closeIdx;
++      } else {
++        out += ch;
++      }
++    } else {
++      out += ch;
++    }
++  }
++  return out;
++}
++
++function isExcelDateTimeFormat(section) {
++  var stripped = '';
++  var inQuotes = false;
++  for (var i = 0; i < section.length; i++) {
++    var ch = section.charAt(i);
++    if (ch === '\\' && !inQuotes && i + 1 < section.length) {
++      i++;
++    } else if (ch === '"') {
++      inQuotes = !inQuotes;
++    } else if (!inQuotes) {
++      stripped += ch;
++    }
++  }
++  var withoutFracSec = stripped.replace(/(\bs{1,2})\.0+/gi, '$1');
++  if (/[#0?]/.test(withoutFracSec)) {
++    return false;
++  }
++  var noAmPm = withoutFracSec.replace(/(?:am\/pm|a\/p)/gi, '');
++  var hasAmPm = noAmPm.length !== withoutFracSec.length;
++  var words = noAmPm.match(/[a-zA-Z]+/g) || [];
++  if (hasAmPm && words.length === 0) {
++    return true;
++  }
++  if (words.length === 0) {
++    return false;
++  }
++  var hasDateToken = hasAmPm;
++  for (var w = 0; w < words.length; w++) {
++    if (/^(?:yyyy|yy|m{1,4}|d{1,4}|h{1,2}|s{1,2})+$/i.test(words[w])) {
++      hasDateToken = true;
++    } else {
++      return false;
++    }
++  }
++  return hasDateToken;
++}
++
++function excelValueToDateParts(value) {
++  if (value instanceof Date) {
++    if (isNaN(value.getTime())) {
++      return null;
++    }
++    return {
++      year: value.getFullYear(),
++      month: value.getMonth() + 1,
++      day: value.getDate(),
++      dow: value.getDay(),
++      hours: value.getHours(),
++      minutes: value.getMinutes(),
++      seconds: value.getSeconds()
++    };
++  }
++  var serial = Number(value);
++  if (!isFinite(serial) || serial < 0 || serial >= 2958466) {
++    return null;
++  }
++  var wholeDays = Math.floor(serial);
++  var frac = serial - wholeDays;
++  var totalSeconds = Math.round(frac * 86400);
++  if (totalSeconds >= 86400) {
++    totalSeconds -= 86400;
++    wholeDays += 1;
++  }
++  var hours = Math.floor(totalSeconds / 3600);
++  var minutes = Math.floor((totalSeconds % 3600) / 60);
++  var seconds = totalSeconds % 60;
++
++  if (wholeDays === 60) {
++    return {
++      year: 1900,
++      month: 2,
++      day: 29,
++      dow: 3,
++      hours: hours,
++      minutes: minutes,
++      seconds: seconds
++    };
++  }
++  var adjusted = wholeDays < 60 ? wholeDays + 1 : wholeDays;
++  var utcMs = (adjusted - 25569) * 86400000;
++  var d = new Date(utcMs);
++  return {
++    year: d.getUTCFullYear(),
++    month: d.getUTCMonth() + 1,
++    day: d.getUTCDate(),
++    dow: d.getUTCDay(),
++    hours: hours,
++    minutes: minutes,
++    seconds: seconds
++  };
++}
++
++function formatExcelDateSection(value, section) {
++  var parts = excelValueToDateParts(value);
++  if (!parts) {
++    return error.value;
++  }
++  var tokens = [];
++  var hasAmPm = false;
++  var i = 0;
++  while (i < section.length) {
++    var ch = section.charAt(i);
++    if (ch === '\\' && i + 1 < section.length) {
++      tokens.push({ type: 'lit', text: section.charAt(i + 1) });
++      i += 2;
++      continue;
++    }
++    if (ch === '"') {
++      var endQ = section.indexOf('"', i + 1);
++      if (endQ === -1) {
++        tokens.push({ type: 'lit', text: section.slice(i + 1) });
++        break;
++      }
++      tokens.push({ type: 'lit', text: section.slice(i + 1, endQ) });
++      i = endQ + 1;
++      continue;
++    }
++    var rest = section.slice(i);
++    var ampmMatch = /^(AM\/PM|A\/P)/i.exec(rest);
++    if (ampmMatch) {
++      hasAmPm = true;
++      tokens.push({ type: 'ampm', text: ampmMatch[1] });
++      i += ampmMatch[1].length;
++      continue;
++    }
++    var tokMatch = /^(yyyy|yy|mmmm|mmm|mm|m|dddd|ddd|dd|d|hh|h|ss|s)/i.exec(rest);
++    if (tokMatch) {
++      tokens.push({ type: 'tok', text: tokMatch[1].toLowerCase() });
++      i += tokMatch[1].length;
++      continue;
++    }
++    tokens.push({ type: 'lit', text: ch });
++    i++;
++  }
++
++  // Disambiguate m/mm as minutes if preceded by h/hh or followed by s/ss.
++  for (var t = 0; t < tokens.length; t++) {
++    if (tokens[t].type === 'tok' && (tokens[t].text === 'm' || tokens[t].text === 'mm')) {
++      var prevTok = null;
++      for (var p = t - 1; p >= 0; p--) {
++        if (tokens[p].type === 'tok') {
++          prevTok = tokens[p].text;
++          break;
++        }
++      }
++      var nextTok = null;
++      for (var n = t + 1; n < tokens.length; n++) {
++        if (tokens[n].type === 'tok') {
++          nextTok = tokens[n].text;
++          break;
++        }
++      }
++      if (prevTok === 'h' || prevTok === 'hh' || nextTok === 's' || nextTok === 'ss') {
++        tokens[t].isMinute = true;
++      }
++    }
++  }
++
++  var hourVal = parts.hours;
++  var isPm = hourVal >= 12;
++  if (hasAmPm) {
++    hourVal = hourVal % 12;
++    if (hourVal === 0) hourVal = 12;
++  }
++
++  var out = '';
++  for (var k = 0; k < tokens.length; k++) {
++    var item = tokens[k];
++    if (item.type === 'lit') {
++      out += item.text;
++    } else if (item.type === 'ampm') {
++      var isShort = item.text.length === 3;
++      var isLower = item.text === item.text.toLowerCase();
++      var label = isPm ? (isShort ? 'P' : 'PM') : (isShort ? 'A' : 'AM');
++      out += isLower ? label.toLowerCase() : label;
++    } else {
++      switch (item.text) {
++        case 'yyyy': out += String(parts.year).padStart(4, '0'); break;
++        case 'yy': out += padTwo(parts.year % 100); break;
++        case 'mmmm': out += EXCEL_MONTH_FULL[parts.month - 1]; break;
++        case 'mmm': out += EXCEL_MONTH_SHORT[parts.month - 1]; break;
++        case 'mm': out += padTwo(item.isMinute ? parts.minutes : parts.month); break;
++        case 'm': out += String(item.isMinute ? parts.minutes : parts.month); break;
++        case 'dddd': out += EXCEL_DAY_FULL[parts.dow]; break;
++        case 'ddd': out += EXCEL_DAY_SHORT[parts.dow]; break;
++        case 'dd': out += padTwo(parts.day); break;
++        case 'd': out += String(parts.day); break;
++        case 'hh': out += padTwo(hourVal); break;
++        case 'h': out += String(hourVal); break;
++        case 'ss': out += padTwo(parts.seconds); break;
++        case 's': out += String(parts.seconds); break;
++      }
++    }
++  }
++  return out;
++}
++
++function formatExcelNumberSection(num, section, includeSign) {
++  if (/^general$/i.test(section.trim()) || section === '') {
++    return String(num);
++  }
++  // Parse section into prefix, number pattern, and suffix while handling quotes/escapes.
++  var units = [];
++  var inQuotes = false;
++  for (var i = 0; i < section.length; i++) {
++    var ch = section.charAt(i);
++    if (ch === '\\' && !inQuotes && i + 1 < section.length) {
++      units.push({ kind: 'lit', ch: section.charAt(i + 1) });
++      i++;
++    } else if (ch === '"') {
++      inQuotes = !inQuotes;
++    } else if (inQuotes) {
++      units.push({ kind: 'lit', ch: ch });
++    } else if (ch === '0' || ch === '#' || ch === '?' || ch === '.' || ch === ',') {
++      units.push({ kind: 'pat', ch: ch });
++    } else if (ch === '%') {
++      units.push({ kind: 'pct', ch: '%' });
++    } else if (ch === '_' && i + 1 < section.length) {
++      units.push({ kind: 'lit', ch: ' ' });
++      i++;
++    } else {
++      units.push({ kind: 'lit', ch: ch });
++    }
++  }
++
++  var percentCount = 0;
++  var firstPat = -1;
++  var lastPat = -1;
++  for (var u = 0; u < units.length; u++) {
++    if (units[u].kind === 'pct') {
++      percentCount++;
++    } else if (units[u].kind === 'pat' && units[u].ch !== ',') {
++      if (firstPat === -1) firstPat = u;
++      lastPat = u;
++    }
++  }
++  // Include trailing scaling commas immediately after lastPat.
++  if (lastPat !== -1) {
++    while (lastPat + 1 < units.length && units[lastPat + 1].kind === 'pat' && units[lastPat + 1].ch === ',') {
++      lastPat++;
++    }
++  }
++
++  var prefix = '';
++  var suffix = '';
++  var patStr = '';
++  if (firstPat === -1) {
++    for (var j = 0; j < units.length; j++) {
++      prefix += units[j].ch;
++    }
++    return prefix;
++  }
++  for (var a = 0; a < firstPat; a++) {
++    prefix += units[a].ch;
++  }
++  for (var b = firstPat; b <= lastPat; b++) {
++    if (units[b].kind === 'pat') {
++      patStr += units[b].ch;
++    }
++  }
++  for (var c = lastPat + 1; c < units.length; c++) {
++    suffix += units[c].ch;
++  }
++
++  var dotIdx = patStr.indexOf('.');
++  var intPat = dotIdx === -1 ? patStr : patStr.slice(0, dotIdx);
++  var decPat = dotIdx === -1 ? '' : patStr.slice(dotIdx + 1);
++
++  // Count trailing scaling commas on intPat.
++  var scaleCommas = 0;
++  while (intPat.length > 0 && intPat.charAt(intPat.length - 1) === ',') {
++    scaleCommas++;
++    intPat = intPat.slice(0, -1);
++  }
++  var useGrouping = intPat.indexOf(',') !== -1;
++  var cleanIntPat = intPat.replace(/,/g, '');
++  var minIntDigits = (cleanIntPat.match(/0/g) || []).length;
++  var maxDecDigits = (decPat.match(/[0#?]/g) || []).length;
++  var minDecDigits = (decPat.match(/0/g) || []).length;
++
++  var scaled = Math.abs(num);
++  if (percentCount > 0) {
++    scaled = scaled * Math.pow(100, percentCount);
++  }
++  if (scaleCommas > 0) {
++    scaled = scaled / Math.pow(1000, scaleCommas);
++  }
++
++  var rounded = utils.roundHalfAwayFromZero(scaled, maxDecDigits);
++  var safeDecDigits = maxDecDigits > 100 ? 100 : maxDecDigits;
++  var fixedStr = safeDecDigits > 0 ? rounded.toFixed(safeDecDigits) : String(Math.round(rounded));
++  var numParts = fixedStr.split('.');
++  var intStr = numParts[0];
++  var decStr = numParts[1] || '';
++  var isScientific = /[eE]/.test(intStr);
++
++  if (!isScientific) {
++    if (minIntDigits === 0 && intStr === '0' && maxDecDigits > 0) {
++      intStr = '';
++    } else {
++      while (intStr.length < minIntDigits) {
++        intStr = '0' + intStr;
++      }
++    }
++    if (useGrouping && intStr.length > 3) {
++      intStr = intStr.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
++    }
++  }
++  while (decStr.length > minDecDigits && decStr.charAt(decStr.length - 1) === '0') {
++    decStr = decStr.slice(0, -1);
++  }
++
++  var formatted = decStr.length > 0 ? intStr + '.' + decStr : intStr;
++  var signStr = includeSign && num < 0 && rounded !== 0 ? '-' : '';
++  return signStr + prefix + formatted + suffix;
++}
++
++exports.TEXT = function(value, format) {
++  var anyError = utils.anyError(value, format);
++  if (anyError) {
++    return anyError;
++  }
++  format = utils.parseString(format);
++  if (format instanceof Error) {
++    return format;
++  }
++  if (typeof value === 'boolean') {
++    return value ? 'TRUE' : 'FALSE';
++  }
++  if (value === null || value === undefined) {
++    value = 0;
++  }
++
++  var sections = splitExcelFormatSections(format);
++  if (typeof value === 'string') {
++    if (value === '') {
++      return '';
++    }
++    var trimmed = value.trim();
++    if (trimmed === '' || isNaN(Number(trimmed))) {
++      var textSec = sections.length >= 4 ? stripExcelFormatBrackets(sections[3]) : stripExcelFormatBrackets(sections[0]);
++      if (textSec.indexOf('@') !== -1) {
++        return textSec.replace(/@/g, value);
++      }
++      return value;
++    }
++    value = Number(trimmed);
++  }
++
++  if (value instanceof Date) {
++    var dateSec = stripExcelFormatBrackets(sections[0]);
++    if (isExcelDateTimeFormat(dateSec)) {
++      return formatExcelDateSection(value, dateSec);
++    }
++    return String(value);
++  }
++
++  var num = Number(value);
++  if (!isFinite(num)) {
++    return error.value;
++  }
++
++  var chosen;
++  var includeSign = true;
++  if (num > 0) {
++    chosen = sections[0];
++  } else if (num < 0) {
++    if (sections.length >= 2 && sections[1] !== '') {
++      chosen = sections[1];
++      includeSign = false;
++    } else {
++      chosen = sections[0];
++    }
++  } else {
++    chosen = sections.length >= 3 && sections[2] !== '' ? sections[2] : sections[0];
++  }
++
++  var cleanSection = stripExcelFormatBrackets(chosen);
++  if (isExcelDateTimeFormat(cleanSection)) {
++    return formatExcelDateSection(num, cleanSection);
++  }
++  return formatExcelNumberSection(num, cleanSection, includeSign);
+ };
+ 
+ exports.TRIM = function(text) {
+diff --git a/node_modules/@formulajs/formulajs/lib/utils/common.js b/node_modules/@formulajs/formulajs/lib/utils/common.js
+index ddb2c8b..5d558b1 100644
+--- a/node_modules/@formulajs/formulajs/lib/utils/common.js
++++ b/node_modules/@formulajs/formulajs/lib/utils/common.js
+@@ -335,3 +335,185 @@ exports.transpose = function(matrix) {
+     });
+   });
+ };
++
++exports.roundHalfAwayFromZero = function(number, digits) {
++  if (!isFinite(number)) {
++    return number;
++  }
++  if (!isFinite(digits)) {
++    return digits > 0 ? number : 0;
++  }
++  digits = digits < 0 ? Math.ceil(digits) : Math.floor(digits);
++  if (number === 0) {
++    return 0;
++  }
++  var sign = number < 0 ? -1 : 1;
++  var abs = Math.abs(number);
++  var shifted;
++  if (digits === 0) {
++    shifted = abs;
++  } else {
++    var absStr = abs.toString();
++    var expIdx = absStr.indexOf('e');
++    if (expIdx !== -1) {
++      var coeff = absStr.slice(0, expIdx);
++      var exp = parseInt(absStr.slice(expIdx + 1), 10) + digits;
++      shifted = Number(coeff + 'e' + exp);
++    } else {
++      shifted = Number(absStr + 'e' + digits);
++    }
++  }
++  if (!isFinite(shifted)) {
++    return number;
++  }
++  var rounded = Math.floor(shifted + 0.5);
++  if (!isFinite(rounded)) {
++    return number;
++  }
++  var result;
++  if (digits === 0) {
++    result = rounded;
++  } else {
++    var roundedStr = rounded.toString();
++    var rExpIdx = roundedStr.indexOf('e');
++    if (rExpIdx !== -1) {
++      var rCoeff = roundedStr.slice(0, rExpIdx);
++      var rExp = parseInt(roundedStr.slice(rExpIdx + 1), 10) - digits;
++      result = Number(rCoeff + 'e' + rExp);
++    } else {
++      result = Number(roundedStr + 'e' + (-digits));
++    }
++  }
++  return result === 0 ? 0 : sign * result;
++};
++
++exports.excelWildcardToRegExp = function(pattern) {
++  var regexStr = '^';
++  for (var i = 0; i < pattern.length; i++) {
++    var ch = pattern.charAt(i);
++    if (ch === '~' && i + 1 < pattern.length) {
++      i++;
++      regexStr += pattern.charAt(i).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
++    } else if (ch === '*') {
++      regexStr += '[\\s\\S]*';
++    } else if (ch === '?') {
++      regexStr += '[\\s\\S]';
++    } else {
++      regexStr += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
++    }
++  }
++  regexStr += '$';
++  return new RegExp(regexStr, 'i');
++};
++
++function isBlankCellValue(value) {
++  return value === null || value === undefined || value === '';
++}
++
++function parseNumericLiteral(str) {
++  if (typeof str !== 'string') {
++    return null;
++  }
++  var trimmed = str.trim();
++  if (trimmed === '' || /[*?~]/.test(trimmed)) {
++    return null;
++  }
++  var num = Number(trimmed);
++  return isNaN(num) || !isFinite(num) ? null : num;
++}
++
++exports.compileExcelCriteria = function(criteria) {
++  if (typeof criteria === 'number') {
++    return function(value) {
++      if (typeof value === 'number') {
++        return value === criteria;
++      }
++      if (typeof value === 'string') {
++        var parsed = parseNumericLiteral(value);
++        return parsed !== null && parsed === criteria;
++      }
++      return false;
++    };
++  }
++  if (typeof criteria === 'boolean') {
++    return function(value) {
++      return value === criteria;
++    };
++  }
++  var str = String(criteria);
++  var opMatch = /^(>=|<=|<>|>|<|=)([\s\S]*)$/.exec(str);
++  var op = opMatch ? opMatch[1] : '=';
++  var operand = opMatch ? opMatch[2] : str;
++
++  if (operand === '') {
++    if (op === '=') {
++      return function(value) {
++        return isBlankCellValue(value);
++      };
++    }
++    if (op === '<>') {
++      return function(value) {
++        return !isBlankCellValue(value);
++      };
++    }
++    return function() {
++      return false;
++    };
++  }
++
++  if (op === '=' || op === '<>') {
++    var upper = operand.toUpperCase();
++    if (upper === 'TRUE' || upper === 'FALSE') {
++      var targetBool = upper === 'TRUE';
++      return function(value) {
++        var eq = value === targetBool;
++        return op === '=' ? eq : !eq;
++      };
++    }
++    var numEq = parseNumericLiteral(operand);
++    if (numEq !== null) {
++      return function(value) {
++        var eq = false;
++        if (typeof value === 'number') {
++          eq = value === numEq;
++        } else if (typeof value === 'string') {
++          var parsedVal = parseNumericLiteral(value);
++          eq = parsedVal !== null && parsedVal === numEq;
++        }
++        return op === '=' ? eq : !eq;
++      };
++    }
++    var regex = exports.excelWildcardToRegExp(operand);
++    return function(value) {
++      var matched = typeof value === 'string' && regex.test(value);
++      return op === '=' ? matched : !matched;
++    };
++  }
++
++  var numRel = parseNumericLiteral(operand);
++  if (numRel !== null) {
++    return function(value) {
++      if (typeof value !== 'number' || isNaN(value)) {
++        return false;
++      }
++      if (op === '>') return value > numRel;
++      if (op === '>=') return value >= numRel;
++      if (op === '<') return value < numRel;
++      if (op === '<=') return value <= numRel;
++      return false;
++    };
++  }
++
++  var lowerOperand = operand.toLowerCase();
++  return function(value) {
++    if (typeof value !== 'string') {
++      return false;
++    }
++    var lowerVal = value.toLowerCase();
++    if (op === '>') return lowerVal > lowerOperand;
++    if (op === '>=') return lowerVal >= lowerOperand;
++    if (op === '<') return lowerVal < lowerOperand;
++    if (op === '<=') return lowerVal <= lowerOperand;
++    return false;
++  };
++};

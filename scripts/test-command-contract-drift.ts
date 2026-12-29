@@ -416,7 +416,6 @@ async function testRustTypesContractHardening(): Promise<void> {
   assert.equal(typeof validateProducedDtos, 'function', 'generate-rust-types.mjs must export validateProducedDtos')
   assert.ok(EXPECTED_DTOS instanceof Set, 'generate-rust-types.mjs must export EXPECTED_DTOS')
 
-  // Commented-out pub const lines and commented-out ALL members must be ignored.
   const codes = parseRegistryCodes!(`
     pub mod codes {
       // pub const COMMENTED_OUT: &str = "commented-out";
@@ -434,7 +433,6 @@ async function testRustTypesContractHardening(): Promise<void> {
   `)
   assert.deepEqual(codes, ['active-code', 'second-code'])
 
-  // Referencing a commented-out pub const in ALL must throw rather than silently matching.
   assert.throws(
     () => parseRegistryCodes!(`
       pub mod codes {
@@ -445,7 +443,6 @@ async function testRustTypesContractHardening(): Promise<void> {
     /GHOST_CODE/,
   )
 
-  // Unlisted extra DTOs must throw an error instead of only logging a warning.
   const expected = new Set(['AlphaDto', 'BetaDto'])
   assert.doesNotThrow(() => validateProducedDtos!(['AlphaDto', 'BetaDto'], expected))
   assert.throws(
@@ -489,7 +486,7 @@ async function testRuntimeIpcPayloads(): Promise<void> {
   const invocations: Array<{ command: string; args: InvokeBody | undefined }> = []
   class MockChannel<T> implements DesktopChannel<T> {
     readonly id = 1
-    onmessage: ((message: T) => void) | null = null
+    onmessage: (message: T) => void = () => {}
     toJSON() { return 'mock-channel:1' }
   }
   configureTauriBindings({

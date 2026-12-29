@@ -27,7 +27,7 @@ export const EXPECTED_DTOS = new Set([
   'CollaborationMode',
   'CodeRunResult', 'CodexImportFailure', 'CodexImportResult', 'CommandSuccess',
   'ConversationAttachment', 'ConversationMessage', 'ConversationRecord', 'ConversationSaveRequest',
-  'ConversationSource', 'ConversationSummary', 'CustomProviderConfig',
+  'ConversationSource', 'ConversationSummary', 'ConversationToolCall', 'CustomProviderConfig',
   'CustomProviderTestInput', 'CustomProviderTestResult', 'DebugBreakpoint',
   'DebugCommand', 'DebugStartResult', 'DependencyStatus', 'ErrorCode', 'ExecutedToolCall',
   'FileDialogKind', 'FileEntry', 'FileOperationResult', 'FileSessionSaveRequest',
@@ -36,7 +36,8 @@ export const EXPECTED_DTOS = new Set([
   'PresentationEditMetadata', 'PresentationEditOperation',
   'PresentationEditResponseMetadata', 'PresentationSlideText',
   'ProviderBaseUrlInput', 'ProviderBaseUrlResult', 'ProviderDefinition',
-  'ProviderModel', 'ProviderProtocol', 'RecentFile', 'RecoveryNotice', 'SystemFont',
+  'ProviderModel', 'ProviderProtocol', 'RecentFile', 'RecoveryNotice', 'SaveFileFilter',
+  'SystemFont',
   'TerminalStartResult', 'UpdateInfo',
   // ts-rs emits this dependency type for fields typed serde_json::Value.
   'JsonValue',
