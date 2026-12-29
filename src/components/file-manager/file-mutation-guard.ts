@@ -34,6 +34,7 @@ export function resolveFileMutationErrorKey(errorCode?: string): FileMutationErr
 export interface HistoryRestoreResultLike {
   success: boolean
   errorCode?: string
+  historyWarning?: string
 }
 
 export interface ExecuteHistoryRestoreDeps {
@@ -42,7 +43,7 @@ export interface ExecuteHistoryRestoreDeps {
 }
 
 export type HistoryRestoreOutcome =
-  | { ok: true }
+  | { ok: true; historyWarning?: string }
   | { ok: false; errorKey: FileMutationErrorKey }
 
 export async function executeHistoryRestore(
@@ -59,5 +60,8 @@ export async function executeHistoryRestore(
   }
   const invalidate = deps.invalidateCache ?? invalidatePreparedFileCache
   invalidate(filePath)
-  return { ok: true }
+  const historyWarning = typeof result.historyWarning === 'string' && result.historyWarning.trim().length > 0
+    ? result.historyWarning.trim()
+    : undefined
+  return historyWarning ? { ok: true, historyWarning } : { ok: true }
 }

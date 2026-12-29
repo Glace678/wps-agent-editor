@@ -217,10 +217,16 @@ test('xlsxBufferToSheets imports native internal location hyperlinks without r:i
     linkType: 'webpage',
     linkAddress: 'https://example.com/keep',
   })
+  // Valid OOXML range ref A1:B2 expands across its 4 cells.
+  for (const coord of ['0_0', '0_1', '1_0', '1_1']) {
+    assert.deepEqual(sheet1.hyperlink?.[coord], {
+      linkType: 'cellrange',
+      linkAddress: "'Sheet 2'!A1",
+    })
+  }
   // Malformed / out-of-bounds / unsafe links must be rejected.
-  assert.equal(sheet1.hyperlink?.['0_0'], undefined)
   assert.equal(sheet1.hyperlink?.['5_0'], undefined)
-  assert.equal(Object.keys(sheet1.hyperlink ?? {}).length, 2)
+  assert.equal(Object.keys(sheet1.hyperlink ?? {}).length, 6)
 })
 
 test('xlsxBufferToSheets retains row hidden, row height, and styled/bordered/commented blank cells while skipping sparse holes', async () => {
