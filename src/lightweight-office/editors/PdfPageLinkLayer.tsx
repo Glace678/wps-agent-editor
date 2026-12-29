@@ -81,6 +81,7 @@ export function PdfPageLinkLayer({
             href={link.url}
             target="_blank"
             rel="noopener noreferrer"
+            draggable={false}
             data-pdf-link-kind="external"
             data-pdf-link-url={link.url}
             title={link.url}

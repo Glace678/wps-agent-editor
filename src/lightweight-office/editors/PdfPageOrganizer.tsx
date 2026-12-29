@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject } from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -9,22 +9,35 @@ import {
   RotateCw,
   Trash2,
 } from 'lucide-react'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { cn } from '@/lib/utils'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
 import { MuPdfClientError, type MuPdfWorkerClient } from '../pdf/mupdf-client'
 import type { PdfPageInfo, PdfRotation } from '../pdf/mupdf-protocol'
 import { pdfViewSize } from '../pdf/pdf-coordinates'
-import { scheduleBlobUrlRevoke } from '../pdf/pdf-viewer-utils'
+import {
+  MAX_ORGANIZER_THUMBNAILS,
+  clearOrganizerThumbnailLru,
+  deleteOrganizerThumbnailLru,
+  evictOrganizerThumbnailLru,
+  releaseOrganizerThumbnail,
+  setOrganizerThumbnailLru,
+  touchOrganizerThumbnailLru,
+  type RenderedOrganizerThumbnail,
+} from './pdf-organizer-thumbnails'
 import type { PdfExportFormat } from './use-pdf-save'
 
 interface PdfPageOrganizerProps {
   pages: PdfPageInfo[]
   currentPage: number
   selectedPages: number[]
-  canEdit: boolean
+  canAssemble: boolean
+  canExport?: boolean
   busy: boolean
   clientRef: MutableRefObject<MuPdfWorkerClient | null>
   thumbnailVersion: number
+  thumbnailPageVersions?: ReadonlyMap<number, number>
   rotation: PdfRotation
   onSelectPages: (indices: number[]) => void
   onGoToPage: (pageNumber: number) => void
@@ -39,15 +52,82 @@ interface PdfPageOrganizerProps {
 
 const THUMBNAIL_WIDTH = 160
 const EAGER_THUMBNAIL_CAP = 24
+let nextOrganizerCacheParticipantSeq = 0
+const SILENT_THUMBNAIL_ERROR_CODES = new Set([
+  'render-superseded',
+  'pdf-worker-closed',
+  'stale-document',
+])
+
+type PendingThumbnailFlush =
+  | { kind: 'raf'; id: number }
+  | { kind: 'microtask'; cancelled: boolean }
+
+function PdfOrganizerThumbnailCanvas({
+  rendered,
+  pageNumber,
+  ariaLabel,
+}: {
+  rendered: RenderedOrganizerThumbnail
+  pageNumber: number
+  ariaLabel: string
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const width = Math.max(1, Math.round(rendered.width))
+    const height = Math.max(1, Math.round(rendered.height))
+    if (canvas.width !== width) canvas.width = width
+    if (canvas.height !== height) canvas.height = height
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    if (rendered.bitmap && rendered.bitmap.width > 0 && rendered.bitmap.height > 0) {
+      ctx.clearRect(0, 0, width, height)
+      ctx.drawImage(rendered.bitmap, 0, 0, width, height)
+    } else if (rendered.rgba && typeof ImageData === 'function') {
+      const expectedBytes = width * height * 4
+      if (rendered.rgba.byteLength === expectedBytes) {
+        const imageData = new ImageData(new Uint8ClampedArray(rendered.rgba), width, height)
+        ctx.putImageData(imageData, 0, 0)
+      }
+    }
+  }, [rendered])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    return () => {
+      if (canvas) {
+        canvas.width = 0
+        canvas.height = 0
+      }
+    }
+  }, [])
+
+  return (
+    <canvas
+      ref={canvasRef}
+      role="img"
+      aria-label={ariaLabel}
+      data-pdf-organizer-canvas={pageNumber}
+      data-render-id={rendered.renderId}
+      className="block h-full w-full select-none object-contain"
+      draggable={false}
+    />
+  )
+}
 
 export function PdfPageOrganizer({
   pages,
   currentPage,
   selectedPages,
-  canEdit,
+  canAssemble,
+  canExport = true,
   busy,
   clientRef,
   thumbnailVersion,
+  thumbnailPageVersions,
   rotation,
   onSelectPages,
   onGoToPage,
@@ -60,26 +140,138 @@ export function PdfPageOrganizer({
   embedded = false,
 }: PdfPageOrganizerProps) {
   const { t } = useTranslation()
-  const [thumbnails, setThumbnails] = useState<Map<number, string>>(() => new Map())
-  const thumbnailsRef = useRef<Map<number, string>>(new Map())
+  const [, setThumbnailRevision] = useState(0)
+  const thumbnailsRef = useRef<Map<number, RenderedOrganizerThumbnail>>(new Map())
+  const inFlightThumbnailsRef = useRef<Map<number, number>>(new Map())
+  const inFlightTokenRef = useRef<Map<number, number>>(new Map())
+  const nextInFlightTokenRef = useRef(1)
+  const failedThumbnailsRef = useRef<Set<number>>(new Set())
+  const visibleIndicesRef = useRef<Set<number>>(new Set())
+  const thumbnailPageVersionsRef = useRef<ReadonlyMap<number, number> | undefined>(thumbnailPageVersions)
+  thumbnailPageVersionsRef.current = thumbnailPageVersions
+  const appliedPageVersionsRef = useRef<Map<number, number>>(new Map())
+  const mountedRef = useRef(true)
+  const organizerEpochRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+  const nextThumbnailRenderIdRef = useRef(1)
+  const flushPendingRef = useRef<PendingThumbnailFlush | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const cardRefs = useRef<Map<number, HTMLDivElement>>(new Map())
+  const optionRefs = useRef<Map<number, HTMLDivElement>>(new Map())
   const [visibleIndices, setVisibleIndices] = useState<number[]>([])
+  visibleIndicesRef.current = new Set(visibleIndices)
+  const evictedWhileHiddenRef = useRef(false)
+  const [hiddenRestoreTick, setHiddenRestoreTick] = useState(0)
   const [dragSourceIndex, setDragSourceIndex] = useState<number | null>(null)
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
+  const [focusedIndex, setFocusedIndex] = useState<number>(() => {
+    if (selectedPages.length > 0) return Math.min(Math.max(selectedPages[0]!, 0), Math.max(pages.length - 1, 0))
+    return Math.min(Math.max(currentPage - 1, 0), Math.max(pages.length - 1, 0))
+  })
+  const selectionAnchorRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    if (pages.length === 0) return
+    setFocusedIndex((prev) => Math.min(Math.max(prev, 0), pages.length - 1))
+  }, [pages.length])
+
+  const cancelScheduledFlush = useCallback(() => {
+    const pending = flushPendingRef.current
+    if (!pending) return
+    flushPendingRef.current = null
+    if (pending.kind === 'raf' && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(pending.id)
+    } else if (pending.kind === 'microtask') {
+      pending.cancelled = true
+    }
+  }, [])
+
+  const scheduleThumbnailFlush = useCallback(() => {
+    if (flushPendingRef.current) return
+    if (typeof requestAnimationFrame === 'function') {
+      const id = requestAnimationFrame(() => {
+        flushPendingRef.current = null
+        setThumbnailRevision((value) => value + 1)
+      })
+      flushPendingRef.current = { kind: 'raf', id }
+    } else {
+      const token = { kind: 'microtask' as const, cancelled: false }
+      flushPendingRef.current = token
+      queueMicrotask(() => {
+        if (token.cancelled) return
+        flushPendingRef.current = null
+        setThumbnailRevision((value) => value + 1)
+      })
+    }
+  }, [])
 
   const clearThumbnails = useCallback(() => {
-    for (const url of thumbnailsRef.current.values()) {
-      scheduleBlobUrlRevoke(url)
+    organizerEpochRef.current += 1
+    inFlightThumbnailsRef.current.clear()
+    inFlightTokenRef.current.clear()
+    const hadFailed = failedThumbnailsRef.current.size > 0
+    failedThumbnailsRef.current.clear()
+    appliedPageVersionsRef.current = new Map(thumbnailPageVersionsRef.current ?? [])
+    clientRef.current?.cancelRenders({
+      keepPages: [],
+      minEpoch: organizerEpochRef.current,
+      scope: 'thumbnail',
+    })
+    cancelScheduledFlush()
+    const hadThumbnails = clearOrganizerThumbnailLru(thumbnailsRef.current)
+    if (hadThumbnails || hadFailed) {
+      setThumbnailRevision((value) => value + 1)
     }
-    thumbnailsRef.current = new Map()
-    setThumbnails(new Map())
-  }, [])
+  }, [cancelScheduledFlush, clientRef])
 
   // Clear thumbnails whenever the document page structure, rotation, or version changes.
   useEffect(() => {
     clearThumbnails()
   }, [clearThumbnails, pages, rotation, thumbnailVersion])
+
+  // Selectively invalidate individual page thumbnails after targeted annotation edits.
+  useEffect(() => {
+    if (!thumbnailPageVersions || thumbnailPageVersions.size === 0) return
+    const invalidatedPages: number[] = []
+    for (const [pageIndex, version] of thumbnailPageVersions) {
+      if ((appliedPageVersionsRef.current.get(pageIndex) ?? 0) !== version) {
+        appliedPageVersionsRef.current.set(pageIndex, version)
+        invalidatedPages.push(pageIndex)
+      }
+    }
+    if (invalidatedPages.length === 0) return
+
+    let changed = false
+    let cancelledInFlight = false
+    for (const pageIndex of invalidatedPages) {
+      if (deleteOrganizerThumbnailLru(thumbnailsRef.current, pageIndex)) {
+        changed = true
+      }
+      if (failedThumbnailsRef.current.delete(pageIndex)) {
+        changed = true
+      }
+      if (inFlightThumbnailsRef.current.delete(pageIndex)) {
+        inFlightTokenRef.current.delete(pageIndex)
+        cancelledInFlight = true
+      }
+    }
+    if (cancelledInFlight) {
+      clientRef.current?.cancelRenders({
+        keepPages: [...inFlightThumbnailsRef.current.keys()],
+        minEpoch: organizerEpochRef.current,
+        scope: 'thumbnail',
+      })
+    }
+    if (changed) {
+      scheduleThumbnailFlush()
+    }
+  }, [clientRef, scheduleThumbnailFlush, thumbnailPageVersions])
 
   // Observe organizer cards so large 500-page PDFs only rasterize thumbnails near the sidebar viewport.
   useEffect(() => {
@@ -126,52 +318,124 @@ export function PdfPageOrganizer({
     return () => observer.disconnect()
   }, [pages])
 
-  // Sequentially rasterize visible thumbnails not yet in cache using PNG format + baked WAE annotations.
+  // Sequentially rasterize visible thumbnails not yet in cache using ImageBitmap + baked WAE annotations.
   useEffect(() => {
     const client = clientRef.current
+    const visibleSet = new Set(visibleIndices)
+    visibleIndicesRef.current = visibleSet
     if (!client || pages.length === 0 || visibleIndices.length === 0) return
-    let cancelled = false
+    let effectSuperseded = false
+    const epoch = organizerEpochRef.current
+
+    for (const [inFlightPage, inFlightEpoch] of inFlightThumbnailsRef.current) {
+      if (inFlightEpoch !== epoch || !visibleSet.has(inFlightPage)) {
+        inFlightThumbnailsRef.current.delete(inFlightPage)
+        inFlightTokenRef.current.delete(inFlightPage)
+      }
+    }
+
+    let prunedFailed = false
+    for (const failedPage of failedThumbnailsRef.current) {
+      if (!visibleSet.has(failedPage)) {
+        failedThumbnailsRef.current.delete(failedPage)
+        prunedFailed = true
+      }
+    }
+
+    for (const pageIndex of visibleIndices) {
+      touchOrganizerThumbnailLru(thumbnailsRef.current, pageIndex)
+    }
+    if (evictOrganizerThumbnailLru(thumbnailsRef.current, visibleSet, MAX_ORGANIZER_THUMBNAILS) || prunedFailed) {
+      scheduleThumbnailFlush()
+    }
+
+    client.cancelRenders({
+      keepPages: visibleIndices,
+      minEpoch: epoch,
+      scope: 'thumbnail',
+    })
 
     const renderVisible = async () => {
       for (const pageIndex of visibleIndices) {
-        if (cancelled || clientRef.current !== client) return
+        if (effectSuperseded || !mountedRef.current || clientRef.current !== client || organizerEpochRef.current !== epoch) {
+          return
+        }
         if (pageIndex < 0 || pageIndex >= pages.length) continue
         if (thumbnailsRef.current.has(pageIndex)) continue
-        let attempts = 0
-        while (attempts < 4) {
-          if (cancelled || clientRef.current !== client) return
-          attempts += 1
-          try {
-            const result = await client.render(pageIndex, THUMBNAIL_WIDTH, rotation, {
-              priority: 'low',
-              includeWaeAnnotations: true,
-              format: 'png',
+        if (failedThumbnailsRef.current.has(pageIndex)) continue
+        if (inFlightThumbnailsRef.current.get(pageIndex) === epoch) continue
+
+        const requestToken = nextInFlightTokenRef.current++
+        const pageVersionAtStart = appliedPageVersionsRef.current.get(pageIndex) ?? 0
+        inFlightThumbnailsRef.current.set(pageIndex, epoch)
+        inFlightTokenRef.current.set(pageIndex, requestToken)
+        try {
+          const result = await client.render(pageIndex, THUMBNAIL_WIDTH, rotation, {
+            priority: 'low',
+            epoch,
+            includeWaeAnnotations: true,
+            format: 'bitmap',
+            scope: 'thumbnail',
+          })
+          const isStale = !mountedRef.current
+            || clientRef.current !== client
+            || organizerEpochRef.current !== epoch
+            || !visibleIndicesRef.current.has(pageIndex)
+            || (appliedPageVersionsRef.current.get(pageIndex) ?? 0) !== pageVersionAtStart
+          if (isStale) {
+            result.bitmap?.close()
+            if (effectSuperseded) return
+            continue
+          }
+          if (!result.bitmap && !result.rgba) {
+            if (effectSuperseded) return
+            continue
+          }
+          const entry: RenderedOrganizerThumbnail = {
+            bitmap: result.bitmap,
+            rgba: result.rgba,
+            width: result.width,
+            height: result.height,
+            renderId: nextThumbnailRenderIdRef.current++,
+          }
+          failedThumbnailsRef.current.delete(pageIndex)
+          setOrganizerThumbnailLru(
+            thumbnailsRef.current,
+            pageIndex,
+            entry,
+            visibleIndicesRef.current,
+            MAX_ORGANIZER_THUMBNAILS,
+          )
+          scheduleThumbnailFlush()
+          if (effectSuperseded) return
+        } catch (cause) {
+          if (
+            cause instanceof MuPdfClientError
+            && SILENT_THUMBNAIL_ERROR_CODES.has(cause.code)
+          ) {
+            return
+          }
+          const stillCurrent = mountedRef.current
+            && clientRef.current === client
+            && organizerEpochRef.current === epoch
+            && (appliedPageVersionsRef.current.get(pageIndex) ?? 0) === pageVersionAtStart
+          if (stillCurrent) {
+            console.warn('[PdfPageOrganizer] Thumbnail render failed:', {
+              pageIndex,
+              epoch,
+              rotation,
+              cause,
             })
-            if (cancelled || clientRef.current !== client) {
-              result.bitmap?.close()
-              return
+            if (visibleIndicesRef.current.has(pageIndex)) {
+              failedThumbnailsRef.current.add(pageIndex)
+              scheduleThumbnailFlush()
             }
-            if (!result.png) {
-              result.bitmap?.close()
-              break
-            }
-            const url = URL.createObjectURL(new Blob([result.png], { type: 'image/png' }))
-            const prev = thumbnailsRef.current.get(pageIndex)
-            if (prev) scheduleBlobUrlRevoke(prev)
-            const next = new Map(thumbnailsRef.current)
-            next.set(pageIndex, url)
-            thumbnailsRef.current = next
-            setThumbnails(next)
-            break
-          } catch (cause) {
-            if (cause instanceof MuPdfClientError && cause.code === 'render-superseded') {
-              await new Promise((resolve) => window.setTimeout(resolve, 60))
-              continue
-            }
-            if (cause instanceof MuPdfClientError && ['pdf-worker-closed', 'stale-document'].includes(cause.code)) {
-              return
-            }
-            break
+          }
+          if (effectSuperseded) return
+        } finally {
+          if (inFlightTokenRef.current.get(pageIndex) === requestToken) {
+            inFlightThumbnailsRef.current.delete(pageIndex)
+            inFlightTokenRef.current.delete(pageIndex)
           }
         }
       }
@@ -179,16 +443,69 @@ export function PdfPageOrganizer({
 
     void renderVisible()
     return () => {
-      cancelled = true
+      effectSuperseded = true
     }
-  }, [clientRef, pages, rotation, thumbnailVersion, visibleIndices])
+  }, [clientRef, hiddenRestoreTick, pages, rotation, scheduleThumbnailFlush, thumbnailPageVersions, thumbnailVersion, visibleIndices])
+
+  // Participate in cache-lifecycle idle sweeps and hidden/occluded eviction so
+  // off-screen or background thumbnail ImageBitmaps are closed promptly.
+  useEffect(() => {
+    nextOrganizerCacheParticipantSeq += 1
+    const participantId = `pdfPageOrganizer:${nextOrganizerCacheParticipantSeq}`
+    const unregisterCache = registerCacheEvictionParticipant({
+      id: participantId,
+      evictIdle: () => {
+        const visibleSet = visibleIndicesRef.current
+        let evicted = 0
+        for (const [pageIndex, entry] of [...thumbnailsRef.current.entries()]) {
+          if (visibleSet.has(pageIndex)) continue
+          releaseOrganizerThumbnail(entry)
+          thumbnailsRef.current.delete(pageIndex)
+          evicted += 1
+        }
+        if (evicted > 0) {
+          scheduleThumbnailFlush()
+        }
+        return evicted
+      },
+      clear: () => {
+        evictedWhileHiddenRef.current = true
+        clearThumbnails()
+      },
+    })
+    const onRestoreVisibility = () => {
+      if (!evictedWhileHiddenRef.current || isWindowEffectivelyHidden()) return
+      evictedWhileHiddenRef.current = false
+      setHiddenRestoreTick((value) => value + 1)
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onRestoreVisibility)
+    }
+    const unsubscribeOccluded = subscribeWindowOccluded(() => {
+      onRestoreVisibility()
+    })
+    return () => {
+      unregisterCache()
+      unsubscribeOccluded()
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onRestoreVisibility)
+      }
+    }
+  }, [clearThumbnails, scheduleThumbnailFlush])
 
   useEffect(() => () => {
-    for (const url of thumbnailsRef.current.values()) {
-      scheduleBlobUrlRevoke(url)
-    }
-    thumbnailsRef.current.clear()
-  }, [])
+    organizerEpochRef.current += 1
+    inFlightThumbnailsRef.current.clear()
+    inFlightTokenRef.current.clear()
+    failedThumbnailsRef.current.clear()
+    clientRef.current?.cancelRenders({
+      keepPages: [],
+      minEpoch: organizerEpochRef.current,
+      scope: 'thumbnail',
+    })
+    cancelScheduledFlush()
+    clearOrganizerThumbnailLru(thumbnailsRef.current)
+  }, [cancelScheduledFlush, clientRef])
 
   const selectedSet = new Set(selectedPages)
   const activeTargets = selectedPages.length > 0
@@ -199,35 +516,110 @@ export function PdfPageOrganizer({
   const insertAnchor = activeTargets.length > 0
     ? Math.min(Math.max(...activeTargets) + 1, pages.length)
     : pages.length
-  const canDeleteActive = canEdit && !busy && pages.length > 1 && activeTargets.length > 0 && activeTargets.length < pages.length
+  const canDeleteActive = canAssemble && !busy && pages.length > 1 && activeTargets.length > 0 && activeTargets.length < pages.length
+
+  const rovingIndex = pages.length > 0 ? Math.min(Math.max(focusedIndex, 0), pages.length - 1) : 0
+
+  const selectRange = (anchor: number, target: number) => {
+    const start = Math.min(anchor, target)
+    const end = Math.max(anchor, target)
+    const range: number[] = []
+    for (let i = start; i <= end; i += 1) range.push(i)
+    onSelectPages(range)
+  }
+
+  const toggleSelection = (pageIndex: number) => {
+    const next = new Set(selectedPages)
+    if (next.has(pageIndex)) {
+      next.delete(pageIndex)
+    } else {
+      next.add(pageIndex)
+    }
+    onSelectPages([...next].sort((a, b) => a - b))
+  }
+
+  const focusCard = (targetIndex: number) => {
+    if (pages.length === 0) return
+    const clamped = Math.min(Math.max(targetIndex, 0), pages.length - 1)
+    setFocusedIndex(clamped)
+    const optionEl = optionRefs.current.get(clamped)
+    optionEl?.focus()
+    cardRefs.current.get(clamped)?.scrollIntoView({ block: 'nearest' })
+  }
 
   const handleCardClick = (pageIndex: number, event: React.MouseEvent) => {
+    setFocusedIndex(pageIndex)
     if (event.metaKey || event.ctrlKey) {
-      const next = new Set(selectedPages)
-      if (next.has(pageIndex)) {
-        next.delete(pageIndex)
-      } else {
-        next.add(pageIndex)
-      }
-      onSelectPages([...next].sort((a, b) => a - b))
-    } else if (event.shiftKey && selectedPages.length > 0) {
-      const anchor = selectedPages[selectedPages.length - 1]!
-      const start = Math.min(anchor, pageIndex)
-      const end = Math.max(anchor, pageIndex)
-      const range: number[] = []
-      for (let i = start; i <= end; i += 1) range.push(i)
-      onSelectPages(range)
+      toggleSelection(pageIndex)
+      selectionAnchorRef.current = pageIndex
+    } else if (event.shiftKey && (selectionAnchorRef.current !== null || selectedPages.length > 0)) {
+      const anchor = selectionAnchorRef.current ?? selectedPages[selectedPages.length - 1]!
+      selectionAnchorRef.current = anchor
+      selectRange(anchor, pageIndex)
     } else {
+      selectionAnchorRef.current = pageIndex
       onSelectPages([pageIndex])
     }
     onGoToPage(pageIndex + 1)
   }
 
+  const handleCardKeyDown = (pageIndex: number, event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.target !== event.currentTarget || pages.length === 0) return
+    const key = event.key
+    let targetIndex: number | null = null
+    if (key === 'ArrowDown') {
+      targetIndex = Math.min(pageIndex + 1, pages.length - 1)
+    } else if (key === 'ArrowUp') {
+      targetIndex = Math.max(pageIndex - 1, 0)
+    } else if (key === 'Home') {
+      targetIndex = 0
+    } else if (key === 'End') {
+      targetIndex = pages.length - 1
+    }
+
+    if (targetIndex !== null) {
+      event.preventDefault()
+      event.stopPropagation()
+      focusCard(targetIndex)
+      if (event.shiftKey) {
+        const anchor = selectionAnchorRef.current ?? (selectedPages.length > 0 ? selectedPages[0]! : pageIndex)
+        selectionAnchorRef.current = anchor
+        selectRange(anchor, targetIndex)
+      } else if (!(event.ctrlKey || event.metaKey)) {
+        selectionAnchorRef.current = targetIndex
+        onSelectPages([targetIndex])
+        onGoToPage(targetIndex + 1)
+      }
+      return
+    }
+
+    if (key === 'Enter' || key === ' ') {
+      event.preventDefault()
+      event.stopPropagation()
+      if (event.shiftKey) {
+        const anchor = selectionAnchorRef.current ?? (selectedPages.length > 0 ? selectedPages[selectedPages.length - 1]! : pageIndex)
+        selectionAnchorRef.current = anchor
+        selectRange(anchor, pageIndex)
+      } else if (event.ctrlKey || event.metaKey || key === ' ') {
+        toggleSelection(pageIndex)
+        selectionAnchorRef.current = pageIndex
+      } else {
+        selectionAnchorRef.current = pageIndex
+        onSelectPages([pageIndex])
+      }
+      onGoToPage(pageIndex + 1)
+    }
+  }
+
   const movePage = (fromIndex: number, toIndex: number) => {
-    if (!canEdit || busy || fromIndex === toIndex || toIndex < 0 || toIndex >= pages.length) return
+    if (!canAssemble || busy || fromIndex === toIndex || toIndex < 0 || toIndex >= pages.length) {
+      return
+    }
     const order = pages.map((_, idx) => idx)
     const [moved] = order.splice(fromIndex, 1)
     order.splice(toIndex, 0, moved!)
+    setFocusedIndex(toIndex)
+    selectionAnchorRef.current = toIndex
     onReorderPages(order)
     onSelectPages([toIndex])
   }
@@ -249,8 +641,9 @@ export function PdfPageOrganizer({
           type="button"
           data-testid="pdf-organizer-insert-blank"
           title={t('pdfViewer.organizerInsertBlank')}
-          disabled={!canEdit || busy}
-          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
+          aria-label={t('pdfViewer.organizerInsertBlank')}
+          disabled={!canAssemble || busy}
+          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onInsertBlankPage(insertAnchor)}
         >
           <FilePlus2 className="h-4 w-4" />
@@ -259,8 +652,9 @@ export function PdfPageOrganizer({
           type="button"
           data-testid="pdf-organizer-merge-pdf"
           title={t('pdfViewer.organizerMergePdf')}
-          disabled={!canEdit || busy}
-          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
+          aria-label={t('pdfViewer.organizerMergePdf')}
+          disabled={!canAssemble || busy}
+          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onMergePdf(insertAnchor)}
         >
           <FolderPlus className="h-4 w-4" />
@@ -269,8 +663,9 @@ export function PdfPageOrganizer({
           type="button"
           data-testid="pdf-organizer-rotate"
           title={t('pdfViewer.organizerRotateSelected')}
-          disabled={!canEdit || busy || activeTargets.length === 0}
-          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
+          aria-label={t('pdfViewer.organizerRotateSelected')}
+          disabled={!canAssemble || busy || activeTargets.length === 0}
+          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onRotatePages(activeTargets, 90)}
         >
           <RotateCw className="h-4 w-4" />
@@ -279,19 +674,21 @@ export function PdfPageOrganizer({
           type="button"
           data-testid="pdf-organizer-delete"
           title={t('pdfViewer.organizerDeletePages')}
+          aria-label={t('pdfViewer.organizerDeletePages')}
           disabled={!canDeleteActive}
-          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
+          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onDeletePages(activeTargets)}
         >
           <Trash2 className="h-4 w-4" />
         </button>
-        <div className="mx-0.5 h-4 w-px bg-black/10 dark:bg-white/10" />
+        <div className="mx-0.5 h-4 w-px bg-black/10 dark:bg-white/10" aria-hidden="true" />
         <button
           type="button"
           data-testid="pdf-organizer-export-pdf"
           title={t('pdfViewer.exportSelectedPdf')}
-          disabled={busy || activeTargets.length === 0}
-          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
+          aria-label={t('pdfViewer.exportSelectedPdf')}
+          disabled={!canExport || busy || activeTargets.length === 0}
+          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onExportPages('pdf', activeTargets)}
         >
           <Download className="h-4 w-4" />
@@ -300,21 +697,31 @@ export function PdfPageOrganizer({
           type="button"
           data-testid="pdf-organizer-export-png"
           title={t('pdfViewer.exportSelectedPng')}
-          disabled={busy || activeTargets.length === 0}
-          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
+          aria-label={t('pdfViewer.exportSelectedPng')}
+          disabled={!canExport || busy || activeTargets.length === 0}
+          className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onExportPages('png', activeTargets)}
         >
           <ImageIcon className="h-4 w-4" />
         </button>
       </div>
 
-      <div ref={listRef} className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2">
+      <div
+        ref={listRef}
+        role="listbox"
+        aria-label={t('pdfViewer.toolbarOrganizer')}
+        aria-multiselectable="true"
+        className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2"
+      >
         {pages.map((page, index) => {
           const isCurrent = currentPage === index + 1
           const isSelected = selectedSet.has(index)
-          const thumbUrl = thumbnails.get(index)
+          const thumb = thumbnailsRef.current.get(index)
+          const isFailed = !thumb && failedThumbnailsRef.current.has(index)
           const view = pdfViewSize(page, rotation)
           const aspectRatio = view.width > 0 && view.height > 0 ? view.width / view.height : 0.75
+          const intrinsicHeight = Math.max(96, Math.min(360, Math.round(144 / aspectRatio + 44)))
+          const pageLabel = t('pdfViewer.pageNumber', { number: index + 1 })
           return (
             <div
               key={`thumb-${index}-${pages.length}`}
@@ -325,15 +732,23 @@ export function PdfPageOrganizer({
               data-organizer-page-index={index}
               data-testid={`pdf-organizer-page-${index + 1}`}
               data-selected={isSelected ? 'true' : 'false'}
-              draggable={canEdit && !busy}
+              style={{
+                contentVisibility: 'auto',
+                containIntrinsicSize: `184px ${intrinsicHeight}px`,
+              }}
+              draggable={canAssemble && !busy}
               onDragStart={(event) => {
-                if (!canEdit || busy) return
+                if (!canAssemble || busy) {
+                  return
+                }
                 setDragSourceIndex(index)
                 event.dataTransfer.effectAllowed = 'move'
                 event.dataTransfer.setData('text/plain', String(index))
               }}
               onDragOver={(event) => {
-                if (!canEdit || busy || dragSourceIndex === null) return
+                if (!canAssemble || busy || dragSourceIndex === null) {
+                  return
+                }
                 event.preventDefault()
                 event.dataTransfer.dropEffect = 'move'
                 if (dragOverIndex !== index) setDragOverIndex(index)
@@ -366,33 +781,57 @@ export function PdfPageOrganizer({
               )}
             >
               <div
-                className="mx-auto flex w-full max-w-[144px] items-center justify-center overflow-hidden rounded-[2px] bg-white shadow-xs"
-                style={{ aspectRatio: String(aspectRatio) }}
+                ref={(el) => {
+                  if (el) optionRefs.current.set(index, el)
+                  else optionRefs.current.delete(index)
+                }}
+                role="option"
+                tabIndex={index === rovingIndex ? 0 : -1}
+                aria-selected={isSelected}
+                aria-label={pageLabel}
+                onFocus={(event) => {
+                  if (event.target === event.currentTarget) {
+                    setFocusedIndex(index)
+                  }
+                }}
+                onKeyDown={(event) => handleCardKeyDown(index, event)}
+                className="rounded-[2px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1"
               >
-                {thumbUrl ? (
-                  <img
-                    src={thumbUrl}
-                    alt={t('pdfViewer.pageNumber', { number: index + 1 })}
-                    className="h-full w-full select-none object-contain"
-                    draggable={false}
-                  />
-                ) : (
-                  <span className="text-[11px] text-muted-foreground">{index + 1}</span>
-                )}
+                <div
+                  className="mx-auto flex w-full max-w-[144px] items-center justify-center overflow-hidden rounded-[2px] bg-white shadow-xs"
+                  style={{ aspectRatio: String(aspectRatio) }}
+                >
+                  {thumb ? (
+                    <PdfOrganizerThumbnailCanvas
+                      rendered={thumb}
+                      pageNumber={index + 1}
+                      ariaLabel={pageLabel}
+                    />
+                  ) : (
+                    <span
+                      data-testid={`pdf-organizer-page-placeholder-${index + 1}`}
+                      data-thumbnail-error={isFailed ? 'true' : undefined}
+                      className="text-[11px] font-medium text-slate-600"
+                    >
+                      {index + 1}
+                    </span>
+                  )}
+                </div>
               </div>
 
               <div className="mt-1.5 flex items-center justify-between gap-1 text-[11px] text-foreground/80">
                 <span className="font-medium tabular-nums">
-                  {t('pdfViewer.pageNumber', { number: index + 1 })}
+                  {pageLabel}
                 </span>
-                {canEdit && (
-                  <div className="flex items-center gap-0.5 opacity-80 transition-opacity group-hover:opacity-100">
+                {canAssemble && (
+                  <div className="flex items-center gap-0.5 opacity-80 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
                     <button
                       type="button"
                       data-testid={`pdf-organizer-move-up-${index + 1}`}
                       title={t('pdfViewer.organizerMoveUp')}
+                      aria-label={t('pdfViewer.organizerMoveUp')}
                       disabled={busy || index === 0}
-                      className="flex h-5 w-5 items-center justify-center rounded hover:bg-black/10 disabled:opacity-30 dark:hover:bg-white/10"
+                      className="flex h-5 w-5 items-center justify-center rounded hover:bg-black/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-30 dark:hover:bg-white/10"
                       onClick={(event) => {
                         event.stopPropagation()
                         movePage(index, index - 1)
@@ -404,8 +843,9 @@ export function PdfPageOrganizer({
                       type="button"
                       data-testid={`pdf-organizer-move-down-${index + 1}`}
                       title={t('pdfViewer.organizerMoveDown')}
+                      aria-label={t('pdfViewer.organizerMoveDown')}
                       disabled={busy || index === pages.length - 1}
-                      className="flex h-5 w-5 items-center justify-center rounded hover:bg-black/10 disabled:opacity-30 dark:hover:bg-white/10"
+                      className="flex h-5 w-5 items-center justify-center rounded hover:bg-black/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-30 dark:hover:bg-white/10"
                       onClick={(event) => {
                         event.stopPropagation()
                         movePage(index, index + 1)
@@ -417,8 +857,9 @@ export function PdfPageOrganizer({
                       type="button"
                       data-testid={`pdf-organizer-rotate-${index + 1}`}
                       title={t('pdfViewer.organizerRotateSelected')}
+                      aria-label={t('pdfViewer.organizerRotateSelected')}
                       disabled={busy}
-                      className="flex h-5 w-5 items-center justify-center rounded hover:bg-black/10 disabled:opacity-30 dark:hover:bg-white/10"
+                      className="flex h-5 w-5 items-center justify-center rounded hover:bg-black/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-30 dark:hover:bg-white/10"
                       onClick={(event) => {
                         event.stopPropagation()
                         onRotatePages([index], 90)
@@ -430,8 +871,9 @@ export function PdfPageOrganizer({
                       type="button"
                       data-testid={`pdf-organizer-delete-${index + 1}`}
                       title={t('pdfViewer.organizerDeletePages')}
+                      aria-label={t('pdfViewer.organizerDeletePages')}
                       disabled={busy || pages.length <= 1}
-                      className="flex h-5 w-5 items-center justify-center rounded text-destructive hover:bg-destructive/10 disabled:opacity-30"
+                      className="flex h-5 w-5 items-center justify-center rounded text-destructive hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-30"
                       onClick={(event) => {
                         event.stopPropagation()
                         onDeletePages([index])
