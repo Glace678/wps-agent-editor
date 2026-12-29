@@ -1,10 +1,60 @@
 export type DocumentEngine = 'superdoc' | 'monaco' | 'text' | 'excel' | 'pdf'
 
+export type DocumentReadMode = 'outline' | 'slice' | 'search'
+
+export type LocateErrorCode =
+  | 'NOT_FOUND'
+  | 'STALE_VERSION'
+  | 'UNAUTHORIZED'
+  | 'UNSUPPORTED_TARGET'
+  | 'NOT_READY'
+
+export interface DocumentNormalizedRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface DocVersionKey {
+  documentGeneration: number
+  revision: number
+  fileLen?: number
+  modifiedNanos?: string | number
+}
+
+export interface StableNodeRef {
+  kind?:
+    | 'word-block'
+    | 'word-heading'
+    | 'word-table'
+    | 'pdf-page'
+    | 'pdf-rect'
+    | 'excel-cell'
+    | 'excel-range'
+    | 'text-line'
+  id?: string
+  blockIndex?: number
+  tableIndex?: number
+  sectionHeading?: string
+  occurrence?: number
+  page?: number
+  bbox?: DocumentNormalizedRect
+  sheet?: string
+  range?: string
+  row?: number
+  col?: number
+  line?: number
+  column?: number
+  textHash?: string
+}
+
 export interface AgentEditCommand {
   action:
     | 'insertText'
     | 'replaceText'
     | 'readDocument'
+    | 'locateDocument'
     | 'appendParagraph'
     | 'formatText'
     | 'editTable'
@@ -15,6 +65,18 @@ export interface AgentEditCommand {
     | 'insertCodeText'
     | 'replaceCodeRange'
     | 'deleteCodeRange'
+  mode?: DocumentReadMode
+  sectionHeading?: string
+  startRow?: number
+  endRow?: number
+  range?: string
+  stableRef?: StableNodeRef | string
+  expectedVersion?: DocVersionKey | string
+  filePath?: string
+  page?: number
+  bbox?: DocumentNormalizedRect
+  searchText?: string
+  activateTabIfOpen?: boolean
   text?: string
   search?: string
   replace?: string
@@ -27,6 +89,7 @@ export interface AgentEditCommand {
   beforeBlock?: number
   startBlock?: number
   endBlock?: number
+  includeBlocksMetadata?: boolean
   startPage?: number
   endPage?: number
   format?: 'plain' | 'markdown'
@@ -49,6 +112,8 @@ export interface AgentEditCommand {
   edits?: Array<Record<string, unknown>>
   ref?: string
   sheet?: string
+  startCol?: number
+  maxCols?: number
   maxRows?: number
   allowOverwriteFormula?: boolean
   cells?: Array<{
@@ -87,11 +152,15 @@ export type DocumentOperationKind =
   | 'set-cell'
   | 'set-cells'
   | 'read-document'
+  | 'locate-document'
 
 export interface DocumentPosition {
   line?: number
   column?: number
   offset?: number
+  endOffset?: number
+  blockIndex?: number
+  blockKind?: 'heading' | 'paragraph' | 'listItem' | 'table'
   sheet?: string
   row?: number
   col?: number
@@ -167,8 +236,6 @@ export interface PdfSearchMatch {
   snippet: string
 }
 
-export type LocateErrorCode = 'STALE_VERSION' | 'NOT_FOUND' | 'NOT_READY'
-
 export interface LocateResult {
   ok: boolean
   code?: LocateErrorCode
@@ -241,6 +308,22 @@ export interface WireDocumentEvent {
   message?: string
 }
 
+export interface WordDocumentVersion {
+  filePath?: string
+  documentGeneration?: number
+  revision: number
+}
+
+export interface WordStableBlockRef {
+  headingPath?: string[]
+  occurrence?: number
+  contextHash?: string
+  text?: string
+  tableIndex?: number
+}
+
+export type DocumentLocateOutcome = boolean | 'STALE_VERSION' | 'NOT_FOUND'
+
 export interface DocumentLocateTarget {
   filePath?: string
   engine?: DocumentEngine
@@ -250,7 +333,8 @@ export interface DocumentLocateTarget {
   blockIndex?: number
   bbox?: PdfNormalizedRect
   matchIndex?: number
-  docVersion?: string
+  docVersion?: string | WordDocumentVersion | number
+  stableRef?: WordStableBlockRef
 }
 
 export interface DocumentDiffHunk {
@@ -272,6 +356,21 @@ export interface DocumentOperationPreview {
   target?: DocumentLocateTarget
   warnings?: string[]
   error?: string
+}
+
+export interface ReadDocumentOptions {
+  startBlock?: number
+  endBlock?: number
+  startPage?: number
+  endPage?: number
+  sheet?: string
+  startRow?: number
+  endRow?: number
+  range?: string
+  startCol?: number
+  maxCols?: number
+  maxRows?: number
+  search?: string
 }
 
 export interface DocumentOperationResult {

@@ -10,11 +10,23 @@ import {
 } from '../src/lightweight-office/agent/document-bridge'
 import {
   classifyExcelWriteValue,
+  clearExcelWorkbookIndexCache,
+  EXCEL_SLICE_SAFE_BYTES,
+  excelWorkbookIndexCache,
   isExcelWorkbookEditingCell,
+  parseRangeRef,
   setExcelCellsBatch,
   setExcelCellValue,
 } from '../src/lightweight-office/agent/excel-document-ops'
-import { AGENT_EDIT_META_KEY } from '../src/lightweight-office/agent/word-document-ops'
+import {
+  AGENT_EDIT_META_KEY,
+  buildWordStructureIndex,
+  wordStructureIndexCache,
+} from '../src/lightweight-office/agent/word-document-ops'
+import {
+  applyProseMirrorLocateDecoration,
+  clearProseMirrorLocateDecoration,
+} from '../src/lightweight-office/editors/word-locate-highlight'
 import { createWordDirtyState } from '../src/lightweight-office/editors/word-dirty-state'
 import { estimatePayloadBytes, LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
 import {
@@ -23,6 +35,12 @@ import {
   recordLedgerEntry,
   rollbackLedgerFile,
 } from '../src/lightweight-office/agent/useAgentBridge'
+import {
+  createReadonlyDocumentLocator,
+  readonlyDocumentLocator,
+} from '../src/lightweight-office/agent/readonly-locator'
+import { forgetFileGrant, registerFileGrant } from '../src/platform/grants'
+import { useFileSessionStore } from '../src/stores/file-session.store'
 import { registerDocumentProposalWaiter, useAgentStore } from '../src/stores/agent.store'
 import {
   clearAllRegisteredCaches,
@@ -7388,6 +7406,970 @@ async function verifyPdfPageCacheBudgetOutlineAndLocate(): Promise<void> {
   documentBridge.clear()
 }
 
+async function verifyWordStructureCacheAndDuplicateParagraphLocate(): Promise<void> {
+  interface TestTextNode {
+    isText: true
+    text: string
+    marks: Array<{ type: string }>
+    nodeSize: number
+  }
+  interface TestBlockNode {
+    type: { name: string }
+    attrs?: Record<string, unknown>
+    isTextblock?: boolean
+    children: Array<TestTextNode | TestBlockNode>
+    childCount: number
+    nodeSize: number
+    forEach: (fn: (child: TestTextNode | TestBlockNode, offset: number, idx: number) => void) => void
+  }
+  const mkText = (text: string): TestTextNode => ({
+    isText: true,
+    text,
+    marks: [],
+    nodeSize: text.length,
+  })
+  const mkNode = (
+    name: string,
+    children: Array<TestTextNode | TestBlockNode>,
+    attrs?: Record<string, unknown>,
+    isTextblock = false,
+  ): TestBlockNode => {
+    const inner = children.reduce((acc, c) => acc + c.nodeSize, 0)
+    return {
+      type: { name },
+      attrs,
+      isTextblock,
+      children,
+      childCount: children.length,
+      nodeSize: inner + 2,
+      forEach(fn) {
+        let offset = 0
+        for (let i = 0; i < this.children.length; i += 1) {
+          fn(this.children[i]!, offset, i)
+          offset += this.children[i]!.nodeSize
+        }
+      },
+    }
+  }
+  const mkDoc = (nodes: TestBlockNode[]) => {
+    const size = nodes.reduce((acc, n) => acc + n.nodeSize, 0)
+    return {
+      childCount: nodes.length,
+      content: { size },
+      textContent: '',
+      forEach(fn: (child: TestBlockNode, offset: number, idx: number) => void) {
+        let offset = 0
+        for (let i = 0; i < nodes.length; i += 1) {
+          fn(nodes[i]!, offset, i)
+          offset += nodes[i]!.nodeSize
+        }
+      },
+    }
+  }
+
+  // Build a 732-block Word document with 6 identical duplicate paragraphs,
+  // including the 1st at P96 and the 5th at P584 (split across multiple runs).
+  const duplicateSlots = new Set([96, 196, 312, 448, 584, 690])
+  const duplicateText = '本条款适用于所有受监管的数据处理节点，变更前须经安全架构委员会复核。'
+  const buildNodes = (extraIntroParagraphs: number): TestBlockNode[] => {
+    const nodes: TestBlockNode[] = []
+    nodes.push(mkNode('heading', [mkText('第 1 章 总则')], { level: 1 }, true))
+    for (let k = 0; k < extraIntroParagraphs; k += 1) {
+      nodes.push(mkNode('paragraph', [mkText(`新增引言段落 #${k + 1}`)], {}, true))
+    }
+    for (let blockIdx = 2; blockIdx <= 732; blockIdx += 1) {
+      if (blockIdx % 100 === 1) {
+        const ch = Math.floor(blockIdx / 100) + 1
+        nodes.push(mkNode('heading', [mkText(`第 ${ch} 章 专项规范`)], { level: 1 }, true))
+      } else if (duplicateSlots.has(blockIdx)) {
+        // Split across 2 text runs (cross-<span> scenario)
+        nodes.push(
+          mkNode(
+            'paragraph',
+            [
+              mkText('本条款适用于所有受监管的数据处理节点，'),
+              mkText('变更前须经安全架构委员会复核。'),
+            ],
+            {},
+            true,
+          ),
+        )
+      } else {
+        nodes.push(mkNode('paragraph', [mkText(`唯一业务正文块 #${blockIdx}`)], {}, true))
+      }
+    }
+    return nodes
+  }
+
+  const baseDoc = mkDoc(buildNodes(0))
+  const baseIndex = buildWordStructureIndex(baseDoc)
+  const p96 = baseIndex.blocks[95]!
+  const p584 = baseIndex.blocks[583]!
+  assert.equal(p96.blockIndex, 96)
+  assert.equal(p584.blockIndex, 584)
+  assert.equal(p96.text, duplicateText)
+  assert.equal(p584.text, duplicateText)
+  assert.equal(p96.occurrence, 1)
+  assert.equal(p584.occurrence, 5)
+  assert.notEqual(p96.contextHash, p584.contextHash)
+  assert.notEqual(p96.from, p584.from)
+
+  const editor = {
+    state: { doc: baseDoc, selection: { from: 1, to: 1 } },
+    view: {
+      dispatch: () => {
+        throw new Error('locate must never dispatch a ProseMirror transaction')
+      },
+    },
+    commands: {},
+  }
+
+  documentBridge.clear()
+  wordStructureIndexCache.clear()
+  wordStructureIndexCache.resetStats()
+  documentBridge.setWord(
+    { activeEditor: editor } as unknown as Parameters<typeof documentBridge.setWord>[0],
+    '/mock/dup-732.docx',
+  )
+
+  const locateEvents: DocumentEvent[] = []
+  const unsub = documentBridge.subscribeDocumentEvents((ev) => {
+    if (ev.type === 'cursor-moved') {
+      locateEvents.push(ev)
+    }
+  })
+
+  try {
+    const initialRev = documentBridge.getState().revision
+    const initialGen = documentBridge.getDocumentGeneration()
+
+    // 1. Locate 5th duplicate P584 by stableRef -> must hit P584 exact (from, to), NOT P96.
+    const byStableRef = await documentBridge.locate({
+      filePath: '/mock/dup-732.docx',
+      engine: 'superdoc',
+      docVersion: { filePath: '/mock/dup-732.docx', documentGeneration: initialGen, revision: initialRev },
+      stableRef: {
+        headingPath: p584.headingPath,
+        occurrence: p584.occurrence,
+        contextHash: p584.contextHash,
+      },
+      searchText: '安全架构委员会复核',
+    })
+    assert.equal(byStableRef, true)
+    assert.equal(locateEvents.length, 1)
+    const ev1 = locateEvents[0]!
+    assert.equal(ev1.position?.blockIndex, 584)
+    assert.ok(
+      (ev1.position?.offset ?? 0) >= p584.from && (ev1.position?.offset ?? 0) < p584.to,
+      `expected offset inside P584 [${p584.from}, ${p584.to}], got ${ev1.position?.offset}`,
+    )
+    assert.notEqual(ev1.position?.offset, p96.from, 'must not mis-locate to first duplicate P96')
+    assert.equal(documentBridge.getState().revision, initialRev, 'locate must not bump revision')
+
+    // 2. Locate P584 by blockIndex -> must also hit P584 exact (from, to).
+    const byBlockIndex = await documentBridge.locate({
+      filePath: '/mock/dup-732.docx',
+      engine: 'superdoc',
+      blockIndex: 584,
+      searchText: duplicateText,
+    })
+    assert.equal(byBlockIndex, true)
+    assert.equal(locateEvents.length, 2)
+    assert.equal(locateEvents[1]!.position?.offset, p584.from)
+    assert.equal(locateEvents[1]!.position?.endOffset, p584.to)
+
+    // 3. Insert 2 paragraphs in Chapter 1, bump revision via markUserEdit().
+    editor.state.doc = mkDoc(buildNodes(2))
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, initialRev + 1)
+
+    // 3a. Calling locate with old docVersion MUST return STALE_VERSION and emit no event.
+    const staleByVersion = await documentBridge.locate({
+      filePath: '/mock/dup-732.docx',
+      engine: 'superdoc',
+      docVersion: { filePath: '/mock/dup-732.docx', documentGeneration: initialGen, revision: initialRev },
+      blockIndex: 584,
+      searchText: duplicateText,
+    })
+    assert.equal(staleByVersion, 'STALE_VERSION')
+    assert.equal(locateEvents.length, 2)
+
+    // 3b. Calling locate with drifted blockIndex 584 (now shifted to 586) MUST return STALE_VERSION.
+    const staleByDrift = await documentBridge.locate({
+      filePath: '/mock/dup-732.docx',
+      engine: 'superdoc',
+      blockIndex: 584,
+      searchText: duplicateText,
+    })
+    assert.equal(staleByDrift, 'STALE_VERSION')
+    assert.equal(locateEvents.length, 2)
+
+    // 3c. Calling locate with nonexistent blockIndex returns NOT_FOUND.
+    const missing = await documentBridge.locate({
+      filePath: '/mock/dup-732.docx',
+      engine: 'superdoc',
+      blockIndex: 9999,
+    })
+    assert.equal(missing, 'NOT_FOUND')
+
+    // 4. Read-only ProseMirror decoration helper must use setProps without dispatch.
+    let dispatchCount = 0
+    let activeDecorationsProp: ((state: unknown) => unknown) | undefined
+    const createdDecorations: Array<{ kind: string; from: number; to: number }> = []
+    const fakeDecorationApi = {
+      Decoration: {
+        inline: (from: number, to: number, attrs: Record<string, string>) => {
+          createdDecorations.push({ kind: 'inline', from, to })
+          return { kind: 'inline', from, to, attrs }
+        },
+        node: (from: number, to: number, attrs: Record<string, string>) => {
+          createdDecorations.push({ kind: 'node', from, to })
+          return { kind: 'node', from, to, attrs }
+        },
+      },
+      DecorationSet: {
+        empty: { empty: true },
+        create: (_doc: unknown, decos: unknown[]) => ({ decos }),
+      },
+    }
+    const fakeView = {
+      state: { doc: { content: { size: baseDoc.content.size } } },
+      props: { decorations: undefined as ((state: unknown) => unknown) | undefined },
+      dispatch: () => {
+        dispatchCount += 1
+      },
+      setProps: (props: { decorations?: (state: unknown) => unknown }) => {
+        activeDecorationsProp = props.decorations
+        fakeView.props.decorations = props.decorations
+      },
+    }
+    const appliedInline = applyProseMirrorLocateDecoration(
+      fakeView,
+      { from: p584.from, to: p584.to, blockKind: 'paragraph' },
+      fakeDecorationApi,
+    )
+    assert.equal(appliedInline, true)
+    assert.equal(dispatchCount, 0, 'read-only highlight must never dispatch a ProseMirror transaction')
+    assert.ok(typeof activeDecorationsProp === 'function')
+    activeDecorationsProp!(fakeView.state)
+    assert.deepEqual(createdDecorations[0], { kind: 'inline', from: p584.from, to: p584.to })
+
+    const appliedTable = applyProseMirrorLocateDecoration(
+      fakeView,
+      { from: 100, to: 220, blockKind: 'table' },
+      fakeDecorationApi,
+    )
+    assert.equal(appliedTable, true)
+    activeDecorationsProp!(fakeView.state)
+    assert.deepEqual(createdDecorations[1], { kind: 'node', from: 100, to: 220 })
+
+    clearProseMirrorLocateDecoration(fakeView)
+    assert.equal(activeDecorationsProp, undefined)
+    assert.equal(dispatchCount, 0)
+  } finally {
+    unsub()
+    documentBridge.clear()
+  }
+}
+
+async function verifyExcelWorkbookCacheRangeSlicingAndByteBudget(): Promise<void> {
+  clearExcelWorkbookIndexCache()
+  assert.ok(
+    getRegisteredCacheParticipantIds().includes('excelWorkbookIndexCache'),
+    'excelWorkbookIndexCache must register with cache-lifecycle eviction',
+  )
+
+  // Unit-check parseRangeRef
+  const parsedStandard = parseRangeRef('A1845:T1860')
+  assert.deepEqual(parsedStandard, {
+    sheet: undefined,
+    startRow: 1844,
+    endRow: 1859,
+    startCol: 0,
+    endCol: 19,
+    ref: 'A1845:T1860',
+  })
+  const parsedQualified = parseRangeRef("'Q3_Ledger'!$T$1860:$A$1845")
+  assert.deepEqual(parsedQualified, {
+    sheet: 'Q3_Ledger',
+    startRow: 1844,
+    endRow: 1859,
+    startCol: 0,
+    endCol: 19,
+    ref: 'A1845:T1860',
+  })
+  assert.equal(parseRangeRef('not-a-range'), null)
+
+  // 1 & 2. 5-sheet x 2500-row workbook: second read hits ExcelWorkbookIndexCache
+  // without scanning the other 4 sheets; range A1845:T1860 reaches row 1850.
+  const sheetNames = ['Overview', 'Q1_Ledger', 'Q2_Ledger', 'Q3_Ledger', 'Q4_Ledger']
+  const rowCounts = 2500
+  const colCounts = 20
+  const dataReadCounts = new Map<string, number>()
+
+  const backingMatrices = new Map<string, Array<Array<{ v: string | number; m: string }>>>()
+  for (const name of sheetNames) {
+    dataReadCounts.set(name, 0)
+    const rows: Array<Array<{ v: string | number; m: string }>> = []
+    const headerRow: Array<{ v: string | number; m: string }> = []
+    for (let c = 0; c < colCounts; c += 1) {
+      headerRow.push({ v: `Col_${c + 1}`, m: `Col_${c + 1}` })
+    }
+    rows.push(headerRow)
+    for (let r = 1; r < rowCounts; r += 1) {
+      const row: Array<{ v: string | number; m: string }> = []
+      for (let c = 0; c < colCounts; c += 1) {
+        if (name === 'Q3_Ledger' && r === 1849 && c === 0) {
+          row.push({ v: 'TARGET-ROW-1850-Q3', m: 'TARGET-ROW-1850-Q3' })
+        } else {
+          const val = `${name}_R${r + 1}_C${c + 1}`
+          row.push({ v: val, m: val })
+        }
+      }
+      rows.push(row)
+    }
+    backingMatrices.set(name, rows)
+  }
+
+  const instrumentedSheets = sheetNames.map((name, idx) => {
+    const sheetObj: Record<string, unknown> = {
+      id: `s_${idx}`,
+      name,
+      status: idx === 0 ? 1 : 0,
+    }
+    Object.defineProperty(sheetObj, 'data', {
+      enumerable: true,
+      get() {
+        dataReadCounts.set(name, (dataReadCounts.get(name) ?? 0) + 1)
+        return backingMatrices.get(name)
+      },
+    })
+    return sheetObj
+  })
+
+  const fiveSheetWorkbook = {
+    getAllSheets: () => instrumentedSheets,
+    getSheet: () => instrumentedSheets[0],
+    getCellValue: (r: number, c: number, opts?: { id?: string; type?: string }) => {
+      const idx = opts?.id ? Number.parseInt(opts.id.replace('s_', ''), 10) : 0
+      const matrix = backingMatrices.get(sheetNames[idx] ?? 'Overview')
+      const cell = matrix?.[r]?.[c]
+      if (!cell) {
+        return null
+      }
+      if (opts?.type === 'm') {
+        return cell.m
+      }
+      return cell.v
+    },
+    setCellValue: (r: number, c: number, value: unknown, opts?: { id?: string }) => {
+      const idx = opts?.id ? Number.parseInt(opts.id.replace('s_', ''), 10) : 0
+      const matrix = backingMatrices.get(sheetNames[idx] ?? 'Overview')
+      if (!matrix) {
+        return
+      }
+      while (matrix.length <= r) {
+        matrix.push([])
+      }
+      matrix[r][c] = { v: String(value), m: String(value) }
+    },
+  }
+
+  documentBridge.setExcel(fiveSheetWorkbook as never, 'multi-sheet-ledger.xlsx')
+  documentBridge.beginRun('excel-cache-run', 'multi-sheet-ledger.xlsx')
+
+  // First read builds workbook metadata cache across all 5 sheets.
+  const firstRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-cache-run',
+    sheet: 'Overview',
+    startRow: 1,
+    endRow: 5,
+  }) as {
+    success: boolean
+    activeSheet: string
+    returnedRange: string
+    totalUsedRange: string
+    docVersion: string
+    sheets: Array<{ name: string; index: number; rowCount: number; colCount: number; headerRowPreview: string[] }>
+  }
+  assert.equal(firstRead.success, true)
+  assert.equal(firstRead.activeSheet, 'Overview')
+  assert.equal(firstRead.returnedRange, 'A1:T5')
+  assert.equal(firstRead.totalUsedRange, 'A1:T2500')
+  assert.equal(firstRead.sheets.length, 5)
+  assert.equal(firstRead.sheets[3].name, 'Q3_Ledger')
+  assert.equal(firstRead.sheets[3].index, 3)
+  assert.equal(firstRead.sheets[3].rowCount, 2500)
+  assert.equal(firstRead.sheets[3].colCount, 20)
+  assert.equal(firstRead.sheets[3].headerRowPreview[0], 'Col_1')
+  assert.ok(excelWorkbookIndexCache.size >= 1)
+
+  // Reset scan counters and read Q3_Ledger A1845:T1860 — must hit cache and NEVER scan the other 4 sheets.
+  for (const name of sheetNames) {
+    dataReadCounts.set(name, 0)
+  }
+  const secondRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-cache-run',
+    sheet: 'Q3_Ledger',
+    range: 'A1845:T1860',
+  }) as {
+    success: boolean
+    activeSheet: string
+    content: string
+    returnedRange: string
+    totalUsedRange: string
+    docVersion: string
+    truncated: boolean
+  }
+  assert.equal(secondRead.success, true)
+  assert.equal(secondRead.activeSheet, 'Q3_Ledger')
+  assert.equal(secondRead.returnedRange, 'A1845:T1860')
+  assert.equal(secondRead.totalUsedRange, 'A1:T2500')
+  assert.equal(secondRead.truncated, false)
+  assert.match(secondRead.content, /TARGET-ROW-1850-Q3/)
+  assert.equal(dataReadCounts.get('Overview'), 0, 'cached read must not scan Overview')
+  assert.equal(dataReadCounts.get('Q1_Ledger'), 0, 'cached read must not scan Q1_Ledger')
+  assert.equal(dataReadCounts.get('Q2_Ledger'), 0, 'cached read must not scan Q2_Ledger')
+  assert.equal(dataReadCounts.get('Q4_Ledger'), 0, 'cached read must not scan Q4_Ledger')
+  assert.ok((dataReadCounts.get('Q3_Ledger') ?? 0) > 0, 'target sheet Q3_Ledger should be read')
+
+  // Nonexistent sheet and out-of-bounds range must return structured NOT_FOUND (never silent fallback).
+  const missingSheet = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-cache-run',
+    sheet: 'NonExistentSheet',
+  }) as { success: boolean; code?: string; error?: string }
+  assert.equal(missingSheet.success, false)
+  assert.equal(missingSheet.code, 'NOT_FOUND')
+  assert.match(missingSheet.error ?? '', /NOT_FOUND/)
+  assert.match(missingSheet.error ?? '', /SHEET_NOT_FOUND/)
+
+  const outOfBoundsRange = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-cache-run',
+    sheet: 'Q3_Ledger',
+    range: 'A3000:T3010',
+  }) as { success: boolean; code?: string; error?: string; totalUsedRange?: string }
+  assert.equal(outOfBoundsRange.success, false)
+  assert.equal(outOfBoundsRange.code, 'NOT_FOUND')
+  assert.match(outOfBoundsRange.error ?? '', /NOT_FOUND/)
+  assert.equal(outOfBoundsRange.totalUsedRange, 'A1:T2500')
+
+  // 4. Mutating a cell increments revision and immediately invalidates old cache version.
+  const revBeforeMutation = documentBridge.getState().revision
+  const cellWrite = await documentBridge.execute({
+    action: 'setCellValue',
+    runId: 'excel-cache-run',
+    sheet: 'Q3_Ledger',
+    ref: 'A2501',
+    value: 'NEW-ROW-2501',
+  }) as { success: boolean; revision: number }
+  assert.equal(cellWrite.success, true)
+  assert.equal(cellWrite.revision, revBeforeMutation + 1)
+
+  for (const name of sheetNames) {
+    dataReadCounts.set(name, 0)
+  }
+  const postEditRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-cache-run',
+    sheet: 'Q3_Ledger',
+    range: 'A2500:B2501',
+  }) as {
+    success: boolean
+    content: string
+    totalUsedRange: string
+    docVersion: string
+  }
+  assert.equal(postEditRead.success, true)
+  assert.equal(postEditRead.totalUsedRange, 'A1:T2501')
+  assert.notEqual(postEditRead.docVersion, secondRead.docVersion)
+  assert.match(postEditRead.content, /NEW-ROW-2501/)
+  // Rebuild occurred after revision bump, so Overview was scanned once to refresh index.
+  assert.ok((dataReadCounts.get('Overview') ?? 0) > 0, 'revision increment must invalidate old cached metadata')
+
+  documentBridge.endRun('excel-cache-run')
+
+  // 3. 40-column x 1000-row wide sheet: protected by 160 KiB byte budget and column window (< 256 KiB JSON).
+  const wideRows = 1000
+  const wideCols = 40
+  const wideData: Array<Array<{ v: string; m: string }>> = []
+  for (let r = 0; r < wideRows; r += 1) {
+    const row: Array<{ v: string; m: string }> = []
+    for (let c = 0; c < wideCols; c += 1) {
+      const payload = `W_R${r + 1}_C${c + 1}_PAYLOAD_SEGMENT_1234567890_ABCDEFGH`
+      row.push({ v: payload, m: payload })
+    }
+    wideData.push(row)
+  }
+  const wideSheet = { id: 'w1', name: 'WideLedger', status: 1, data: wideData }
+  const wideWorkbook = {
+    getAllSheets: () => [wideSheet],
+    getSheet: () => wideSheet,
+  }
+
+  documentBridge.setExcel(wideWorkbook as never, 'wide-40x1000.xlsx')
+  documentBridge.beginRun('excel-wide-run', 'wide-40x1000.xlsx')
+
+  const wideRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-run',
+    sheet: 'WideLedger',
+    maxRows: 1000,
+  }) as {
+    success: boolean
+    content: string
+    returnedRange: string
+    totalUsedRange: string
+    truncated: boolean
+    nextRowRange?: string
+    nextColRange?: string
+    docVersion: string
+  }
+  assert.equal(wideRead.success, true)
+  assert.equal(wideRead.totalUsedRange, 'A1:AN1000')
+  assert.equal(wideRead.truncated, true)
+  assert.ok(wideRead.nextRowRange, 'wide sheet read must provide nextRowRange')
+  assert.ok(wideRead.nextColRange, 'wide sheet read must provide nextColRange for columns beyond Z')
+  assert.match(wideRead.returnedRange, /^A1:Z\d+$/)
+  assert.match(wideRead.nextColRange ?? '', /^AA1:AN\d+$/)
+
+  const serializedWideJson = JSON.stringify(wideRead)
+  const serializedWideBytes = Buffer.byteLength(serializedWideJson, 'utf8')
+  assert.ok(
+    serializedWideBytes <= EXCEL_SLICE_SAFE_BYTES + 2048,
+    `wide sheet JSON (${serializedWideBytes} bytes) must stay near EXCEL_SLICE_SAFE_BYTES (${EXCEL_SLICE_SAFE_BYTES})`,
+  )
+  assert.ok(
+    serializedWideBytes < 256 * 1024,
+    `wide sheet JSON (${serializedWideBytes} bytes) must be strictly below 256 KiB IPC limit`,
+  )
+  // Verify complete row boundary: every table data row starts with "| <rowNum> |" and ends with " |".
+  const tableDataLines = wideRead.content
+    .split('\n')
+    .filter((line) => /^\|\s*\d+\s*\|/.test(line))
+  assert.ok(tableDataLines.length > 0 && tableDataLines.length < 1000)
+  for (const line of tableDataLines) {
+    assert.ok(line.endsWith(' |'), 'truncated output must end at complete row boundaries')
+    assert.equal(line.split(' | ').length, 27, 'each row must contain Row + 26 complete columns (A..Z)')
+  }
+
+  // Follow nextColRange to read columns AA..AN cleanly.
+  const nextColsRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-run',
+    sheet: 'WideLedger',
+    range: wideRead.nextColRange,
+  }) as {
+    success: boolean
+    content: string
+    returnedRange: string
+  }
+  assert.equal(nextColsRead.success, true)
+  assert.match(nextColsRead.returnedRange, /^AA1:AN\d+$/)
+  assert.match(nextColsRead.content, /W_R1_C40_PAYLOAD/)
+
+  documentBridge.endRun('excel-wide-run')
+  documentBridge.clear()
+  clearExcelWorkbookIndexCache()
+}
+
+async function verifyReadOutlineSliceVersionAndReadonlyLocator(): Promise<void> {
+  // 1. Word outline + sectionHeading + tableIndex + expectedVersion STALE_VERSION guard
+  const makeTextNode = (text: string) => ({ isText: true, text, nodeSize: text.length, marks: [] })
+  const makeLeafForEach = (text: string) => (cb: (n: unknown, offset: number) => void) => {
+    cb(makeTextNode(text), 0)
+  }
+  const makeTableCell = (text: string) => ({
+    type: { name: 'tableCell' },
+    textContent: text,
+    nodeSize: text.length + 4,
+    forEach(cb: (n: unknown, offset: number) => void) {
+      cb(
+        {
+          type: { name: 'paragraph' },
+          textContent: text,
+          nodeSize: text.length + 2,
+          forEach: makeLeafForEach(text),
+          descendants: makeLeafForEach(text),
+        },
+        0,
+      )
+    },
+    descendants: makeLeafForEach(text),
+  })
+  const wordNodes = [
+    {
+      type: { name: 'heading' },
+      attrs: { level: 1 },
+      nodeSize: 'Introduction'.length + 2,
+      textContent: 'Introduction',
+      isText: false,
+      forEach: makeLeafForEach('Introduction'),
+      descendants: makeLeafForEach('Introduction'),
+    },
+    {
+      type: { name: 'paragraph' },
+      attrs: {},
+      nodeSize: 'Duplicate notice'.length + 2,
+      textContent: 'Duplicate notice',
+      isText: false,
+      forEach: makeLeafForEach('Duplicate notice'),
+      descendants: makeLeafForEach('Duplicate notice'),
+    },
+    {
+      type: { name: 'heading' },
+      attrs: { level: 1 },
+      nodeSize: 'Financials'.length + 2,
+      textContent: 'Financials',
+      isText: false,
+      forEach: makeLeafForEach('Financials'),
+      descendants: makeLeafForEach('Financials'),
+    },
+    {
+      type: { name: 'paragraph' },
+      attrs: {},
+      nodeSize: 'Q4 revenue reached 120M.'.length + 2,
+      textContent: 'Q4 revenue reached 120M.',
+      isText: false,
+      forEach: makeLeafForEach('Q4 revenue reached 120M.'),
+      descendants: makeLeafForEach('Q4 revenue reached 120M.'),
+    },
+    {
+      type: { name: 'table' },
+      attrs: {},
+      nodeSize: 60,
+      textContent: 'Metric Value Revenue 120M',
+      childCount: 2,
+      forEach(cb: (row: unknown, offset: number) => void) {
+        cb(
+          {
+            type: { name: 'tableRow' },
+            nodeSize: 20,
+            childCount: 2,
+            forEach(cellCb: (cell: unknown, cOff: number) => void) {
+              cellCb(makeTableCell('Metric'), 0)
+              cellCb(makeTableCell('Value'), 8)
+            },
+          },
+          0,
+        )
+        cb(
+          {
+            type: { name: 'tableRow' },
+            nodeSize: 22,
+            childCount: 2,
+            forEach(cellCb: (cell: unknown, cOff: number) => void) {
+              cellCb(makeTableCell('Revenue'), 0)
+              cellCb(makeTableCell('120M'), 10)
+            },
+          },
+          20,
+        )
+      },
+    },
+  ]
+  const structuredWordDoc = {
+    childCount: wordNodes.length,
+    forEach(cb: (node: unknown, offset: number) => void) {
+      let offset = 0
+      for (const node of wordNodes) {
+        cb(node, offset)
+        offset += node.nodeSize
+      }
+    },
+  }
+  const wordPath = 'pr3-report.docx'
+  documentBridge.setWord({ activeEditor: { state: { doc: structuredWordDoc } } } as never, wordPath)
+  documentBridge.setDocumentFileMeta({ fileLen: 4096, modifiedNanos: '1735000000000000000' })
+  const wordVersion = documentBridge.getDocVersion()
+
+  const outlineRes = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'outline',
+  })) as Record<string, unknown>
+  assert.equal(outlineRes.success, true)
+  assert.equal(outlineRes.mode, 'outline')
+  assert.ok(String(outlineRes.content).includes('[Word Outline:'))
+  assert.ok(String(outlineRes.content).includes('Financials'))
+  assert.ok(!String(outlineRes.content).includes('Q4 revenue reached 120M.'))
+  assert.deepEqual(outlineRes.docVersion, wordVersion)
+
+  const sectionRes = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'slice',
+    sectionHeading: 'Financials',
+    expectedVersion: wordVersion,
+  })) as Record<string, unknown>
+  assert.equal(sectionRes.success, true)
+  assert.ok(String(sectionRes.content).includes('Q4 revenue reached 120M.'))
+  assert.ok(!String(sectionRes.content).includes('Duplicate notice'))
+
+  const tableRes = (await documentBridge.execute({
+    action: 'readDocument',
+    tableIndex: 1,
+  })) as Record<string, unknown>
+  assert.equal(tableRes.success, true)
+  assert.ok(String(tableRes.content).includes('Revenue'))
+
+  const staleReadRes = (await documentBridge.execute({
+    action: 'readDocument',
+    expectedVersion: { ...wordVersion, revision: wordVersion.revision + 99 },
+  })) as Record<string, unknown>
+  assert.equal(staleReadRes.success, false)
+  assert.equal(staleReadRes.errorCode, 'STALE_VERSION')
+  assert.deepEqual(staleReadRes.currentVersion, wordVersion)
+
+  // 2. Excel outline + range + startRow/endRow slicing
+  const excelPath = 'pr3-budget.xlsx'
+  const excelWorkbook = {
+    getAllSheets: () => [
+      {
+        id: 's1',
+        name: 'Summary',
+        status: 1,
+        celldata: [
+          { r: 0, c: 0, v: { v: 'Item', m: 'Item' } },
+          { r: 0, c: 1, v: { v: 'Amount', m: 'Amount' } },
+          { r: 1, c: 0, v: { v: 'Cloud', m: 'Cloud' } },
+          { r: 1, c: 1, v: { v: 100, m: '100' } },
+          { r: 2, c: 0, v: { v: 'AI', m: 'AI' } },
+          { r: 2, c: 1, v: { v: 250, m: '250' } },
+          { r: 3, c: 0, v: { v: 'Ops', m: 'Ops' } },
+          { r: 3, c: 1, v: { v: 50, m: '50' } },
+        ],
+      },
+    ],
+    getSheet: () => ({ id: 's1', name: 'Summary', status: 1 }),
+    setSelection: () => {},
+    scroll: () => {},
+  }
+  documentBridge.setExcel(excelWorkbook as never, excelPath)
+  const excelOutline = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'outline',
+  })) as Record<string, unknown>
+  assert.equal(excelOutline.success, true)
+  assert.equal(excelOutline.mode, 'outline')
+  assert.ok(String(excelOutline.content).includes('Summary'))
+  assert.ok(!String(excelOutline.content).includes('Cloud'))
+
+  const excelRange = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'slice',
+    sheet: 'Summary',
+    range: 'A2:B3',
+  })) as Record<string, unknown>
+  assert.equal(excelRange.success, true)
+  assert.ok(String(excelRange.content).includes('Cloud'))
+  assert.ok(String(excelRange.content).includes('AI'))
+  assert.ok(!String(excelRange.content).includes('Ops'))
+
+  // 3. useAgentBridge exempts locateDocument under confirm policy
+  let approvalWaiterCalled = false
+  let sentResult: unknown = null
+  const confirmHandler = createAgentCommandHandler({
+    execute: async (cmd) => ({ success: true, action: cmd.action }),
+    sendDocumentResult: async (_reqId, res) => {
+      sentResult = res
+    },
+    getEditPolicy: () => 'confirm',
+    waitForProposalDecision: async () => {
+      approvalWaiterCalled = true
+      return 'rejected'
+    },
+  })
+  await confirmHandler({
+    requestId: 'req-locate-1',
+    command: { action: 'locateDocument', filePath: wordPath, blockIndex: 1 },
+  })
+  assert.equal(approvalWaiterCalled, false, 'locateDocument must bypass write approval under confirm policy')
+  assert.deepEqual(sentResult, { success: true, action: 'locateDocument' })
+
+  // 4. ReadonlyDocumentLocator strict error boundaries: UNAUTHORIZED, STALE_VERSION, NOT_FOUND, cross-tab
+  documentBridge.setWord({ activeEditor: { state: { doc: structuredWordDoc } } } as never, wordPath)
+  documentBridge.setDocumentFileMeta({ fileLen: 4096, modifiedNanos: '1735000000000000000' })
+  const activeWordVersion = documentBridge.getDocVersion()
+  forgetFileGrant(wordPath)
+  useFileSessionStore.getState().setDocuments([wordPath, excelPath], wordPath)
+
+  // 4a. UNAUTHORIZED when grant is missing
+  const unauthNoGrant = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    fallback: { blockIndex: 1 },
+  })
+  assert.equal(unauthNoGrant.ok, false)
+  assert.equal(unauthNoGrant.errorCode, 'UNAUTHORIZED')
+
+  // Register grant for wordPath, test mismatched grantId
+  registerFileGrant({ path: wordPath, grantId: 'grant-word-1' }, 'document')
+  const unauthWrongGrant = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    grantId: 'grant-wrong',
+    fallback: { blockIndex: 1 },
+  })
+  assert.equal(unauthWrongGrant.ok, false)
+  assert.equal(unauthWrongGrant.errorCode, 'UNAUTHORIZED')
+
+  // 4b. STALE_VERSION when expectedVersion mismatches
+  const staleLocate = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    grantId: 'grant-word-1',
+    expectedVersion: { ...activeWordVersion, fileLen: 9999 },
+    fallback: { blockIndex: 1 },
+  })
+  assert.equal(staleLocate.ok, false)
+  assert.equal(staleLocate.errorCode, 'STALE_VERSION')
+  assert.deepEqual(staleLocate.resolvedVersion, activeWordVersion)
+
+  // 4c. NOT_FOUND for missing blockIndex / missing duplicate occurrence / missing heading
+  const notFoundBlock = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    grantId: 'grant-word-1',
+    expectedVersion: activeWordVersion,
+    fallback: { blockIndex: 999 },
+  })
+  assert.equal(notFoundBlock.ok, false)
+  assert.equal(notFoundBlock.errorCode, 'NOT_FOUND')
+
+  const notFoundOccurrence = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    grantId: 'grant-word-1',
+    expectedVersion: activeWordVersion,
+    stableRef: { kind: 'word-block', occurrence: 2 },
+    fallback: { searchText: 'Duplicate notice' },
+  })
+  assert.equal(notFoundOccurrence.ok, false)
+  assert.equal(notFoundOccurrence.errorCode, 'NOT_FOUND')
+
+  // Valid locate succeeds and returns resolvedAnchor
+  const okLocate = await readonlyDocumentLocator.locate({
+    filePath: wordPath,
+    grantId: 'grant-word-1',
+    expectedVersion: activeWordVersion,
+    stableRef: { kind: 'word-heading', sectionHeading: 'Financials' },
+  })
+  assert.equal(okLocate.ok, true)
+  assert.equal(okLocate.resolvedAnchor?.blockIndex, 3)
+
+  // 4d. Cross-tab activateTabIfOpen (only for already-open & authorized tab)
+  let switchedTo: string | null = null
+  let activeTabPath = wordPath
+  const crossTabLocator = createReadonlyDocumentLocator({
+    getGrantId: (p) => (p === wordPath || p === excelPath ? `grant:${p}` : undefined),
+    getOpenFiles: () => [wordPath, excelPath],
+    getActiveState: () => {
+      if (activeTabPath === excelPath) {
+        return {
+          kind: 'excel',
+          filePath: excelPath,
+          superdoc: null,
+          workbook: excelWorkbook as never,
+          pdfAdapter: null,
+          pdfText: '',
+          plainText: '',
+        }
+      }
+      return {
+        kind: 'word',
+        filePath: wordPath,
+        superdoc: { activeEditor: { state: { doc: structuredWordDoc } } } as never,
+        workbook: null,
+        pdfAdapter: null,
+        pdfText: '',
+        plainText: '',
+      }
+    },
+    getDocVersion: () => ({ documentGeneration: 5, revision: 0 }),
+    activateOpenTab: (p) => {
+      switchedTo = p
+      activeTabPath = p
+    },
+    locateActive: async () => true,
+  })
+
+  // Without activateTabIfOpen, inactive open tab returns UNSUPPORTED_TARGET
+  const inactiveDenied = await crossTabLocator.locate({
+    filePath: excelPath,
+    fallback: { sheet: 'Summary', range: 'A2:B3' },
+  })
+  assert.equal(inactiveDenied.ok, false)
+  assert.equal(inactiveDenied.errorCode, 'UNSUPPORTED_TARGET')
+  assert.equal(switchedTo, null)
+
+  // With activateTabIfOpen: true, switches to already-open authorized tab and locates
+  const crossTabOk = await crossTabLocator.locate({
+    filePath: excelPath,
+    activateTabIfOpen: true,
+    fallback: { sheet: 'Summary', range: 'A2:B3' },
+  })
+  assert.equal(crossTabOk.ok, true)
+  assert.equal(switchedTo, excelPath)
+  assert.equal(crossTabOk.resolvedAnchor?.sheet, 'Summary')
+  assert.equal(crossTabOk.resolvedAnchor?.range, 'A2:B3')
+
+  // Unopened / unauthorized disk path is strictly rejected even with activateTabIfOpen: true
+  const unauthDisk = await crossTabLocator.locate({
+    filePath: 'secret-unopened.xlsx',
+    activateTabIfOpen: true,
+    fallback: { sheet: 'Sheet1', range: 'A1' },
+  })
+  assert.equal(unauthDisk.ok, false)
+  assert.equal(unauthDisk.errorCode, 'UNAUTHORIZED')
+
+  // 5. PDF outline + locateDocument out-of-range vs valid page
+  const pdfPath = 'pr3-deck.pdf'
+  const pdfContent = '--- Page 1 ---\nExecutive Summary\nKey takeaways\n\n--- Page 2 ---\nRisk Factors\nDetailed analysis'
+  let locatedPdfPage: number | null = null
+  documentBridge.setPdf(pdfContent, pdfPath)
+  documentBridge.setPdfAdapter(
+    {
+      readDocument: () => pdfContent,
+      getPageCount: () => 2,
+      goToPage: (page: number) => {
+        locatedPdfPage = page
+      },
+    } as never,
+    pdfPath,
+  )
+  registerFileGrant({ path: pdfPath, grantId: 'grant-pdf-1' }, 'document')
+  useFileSessionStore.getState().setDocuments([wordPath, excelPath, pdfPath], pdfPath)
+
+  const pdfOutline = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'outline',
+  })) as Record<string, unknown>
+  assert.equal(pdfOutline.success, true)
+  assert.equal(pdfOutline.mode, 'outline')
+  assert.ok(String(pdfOutline.content).includes('Executive Summary'))
+  assert.ok(String(pdfOutline.content).includes('Risk Factors'))
+
+  const pdfOutOfRange = await readonlyDocumentLocator.locate({
+    filePath: pdfPath,
+    grantId: 'grant-pdf-1',
+    fallback: { page: 9 },
+  })
+  assert.equal(pdfOutOfRange.ok, false)
+  assert.equal(pdfOutOfRange.errorCode, 'NOT_FOUND')
+
+  const pdfValidLocate = await readonlyDocumentLocator.locate({
+    filePath: pdfPath,
+    grantId: 'grant-pdf-1',
+    fallback: { page: 2 },
+  })
+  assert.equal(pdfValidLocate.ok, true)
+  assert.equal(pdfValidLocate.resolvedAnchor?.page, 2)
+  assert.equal(locatedPdfPage, 2)
+
+  // Cleanup
+  forgetFileGrant(wordPath)
+  forgetFileGrant(pdfPath)
+  useFileSessionStore.getState().setDocuments([], null)
+  documentBridge.clear()
+}
+
 async function verifyMultiTargetRunBindingsExecutionLedgerAndRollback(): Promise<void> {
   const runId = 'multi-target-ledger-run'
   const fileA = '/tmp/wae-multi/doc-a.md'
@@ -8512,6 +9494,7 @@ async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
   await verifyExcelAndPdfAdapters()
+  await verifyExcelWorkbookCacheRangeSlicingAndByteBudget()
   await verifyReadOnlyPresentationAdapter()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()
@@ -8538,6 +9521,8 @@ async function main(): Promise<void> {
   await verifyCase03Case04AndPdfAsyncRevisionGuards()
   await verifyCase05And06RollbackHistoryIsolation()
   await verifyPdfPageCacheBudgetOutlineAndLocate()
+  await verifyWordStructureCacheAndDuplicateParagraphLocate()
+  await verifyReadOutlineSliceVersionAndReadonlyLocator()
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
