@@ -78,6 +78,7 @@ pub mod codes {
 
     // Documents.
     pub const CONVERSION_FAILED: &str = "conversion-failed";
+    pub const FILE_CONFLICT: &str = "file-conflict";
     pub const FONT_TOO_LARGE: &str = "font-too-large";
     pub const IMAGE_TOO_LARGE: &str = "image-too-large";
     pub const INVALID_BINARY: &str = "invalid-binary";
@@ -205,6 +206,7 @@ pub mod codes {
         SESSION_ENDED,
         SESSION_LIMIT,
         CONVERSION_FAILED,
+        FILE_CONFLICT,
         FONT_TOO_LARGE,
         IMAGE_TOO_LARGE,
         INVALID_BINARY,
