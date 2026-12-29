@@ -169,7 +169,7 @@ enum SseEventOutcome {
 
 enum StreamedProviderPayload {
     Json(Value),
-    EventsStreamed,
+    EventsStreamed { saw_done: bool },
 }
 
 fn explicit_error_event_message(value: &Value, raw_data: &str) -> String {
@@ -226,7 +226,9 @@ pub(super) async fn send_provider_payload_with_sse_idle_timeout(
     .await?
     {
         StreamedProviderPayload::Json(value) => Ok(ProviderPayload::Json(value)),
-        StreamedProviderPayload::EventsStreamed => Ok(ProviderPayload::Events(events)),
+        StreamedProviderPayload::EventsStreamed { saw_done } => {
+            Ok(ProviderPayload::Events { events, saw_done })
+        }
     }
 }
 
@@ -429,6 +431,7 @@ async fn send_provider_payload_streaming_with_timeouts(
             format!("Provider returned an invalid SSE stream: {error}"),
         )
     };
+    let mut saw_done = false;
     let mut saw_ignored_since_progress = false;
     let idle_sleep = tokio::time::sleep(sse_idle_timeout);
     tokio::pin!(idle_sleep);
@@ -448,7 +451,9 @@ async fn send_provider_payload_streaming_with_timeouts(
         };
         let Some(chunk) = next else {
             if let Some(event) = frames.finish().map_err(frame_error)? {
-                let _ = accept(event)?;
+                if matches!(accept(event)?, SseEventOutcome::Done) {
+                    saw_done = true;
+                }
             }
             break;
         };
@@ -459,7 +464,10 @@ async fn send_provider_payload_streaming_with_timeouts(
             match accept(event)? {
                 SseEventOutcome::Event => made_progress = true,
                 SseEventOutcome::Empty => {}
-                SseEventOutcome::Done => break 'stream,
+                SseEventOutcome::Done => {
+                    saw_done = true;
+                    break 'stream;
+                }
             }
         }
         if made_progress {
@@ -471,7 +479,7 @@ async fn send_provider_payload_streaming_with_timeouts(
             saw_ignored_since_progress = true;
         }
     }
-    Ok(StreamedProviderPayload::EventsStreamed)
+    Ok(StreamedProviderPayload::EventsStreamed { saw_done })
 }
 
 async fn read_error_body_prefix(
@@ -558,6 +566,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             drain_http_request(&mut stream);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
             let headers =
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
             stream.write_all(headers.as_bytes()).unwrap();
@@ -581,6 +590,7 @@ mod tests {
             .await
             .err()
             .expect("4x 1 MiB SSE event names must trigger RESPONSE_TOO_LARGE");
+        drop(client);
         handle.join().unwrap();
 
         assert_eq!(error.code, codes::RESPONSE_TOO_LARGE);
@@ -802,9 +812,80 @@ mod tests {
         .expect("10,000 OpenAI SSE frames should stream cleanly");
         handle.join().unwrap();
 
-        assert!(matches!(outcome, StreamedProviderPayload::EventsStreamed));
+        assert!(matches!(
+            outcome,
+            StreamedProviderPayload::EventsStreamed { saw_done: true }
+        ));
         assert_eq!(seen_events, FRAME_COUNT);
         assert_eq!(reduced_text.len(), FRAME_COUNT);
         assert_eq!(retained_values.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn reports_saw_done_false_on_clean_eof_without_done_marker() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drain_http_request(&mut stream);
+            let response = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"part 1\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\" part 2\"}}]}\n\n",
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let request = client.post(format!("http://{address}/v1/chat/completions"));
+        let payload = send_provider_payload(request, &CancellationToken::new(), None)
+            .await
+            .expect("transport returns buffered events with saw_done=false on clean EOF");
+        handle.join().unwrap();
+
+        match payload {
+            ProviderPayload::Events { events, saw_done } => {
+                assert!(!saw_done);
+                assert_eq!(events.len(), 2);
+            }
+            ProviderPayload::Json(_) => panic!("expected SSE events payload"),
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_saw_done_true_when_done_marker_arrives_at_eof_without_blank_line() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drain_http_request(&mut stream);
+            let response = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"complete\"}}]}\n\n",
+                "data: [DONE]",
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let request = client.post(format!("http://{address}/v1/chat/completions"));
+        let payload = send_provider_payload(request, &CancellationToken::new(), None)
+            .await
+            .expect("EOF flushing trailing [DONE] should succeed");
+        handle.join().unwrap();
+
+        match payload {
+            ProviderPayload::Events { events, saw_done } => {
+                assert!(saw_done);
+                assert_eq!(events.len(), 1);
+            }
+            ProviderPayload::Json(_) => panic!("expected SSE events payload"),
+        }
     }
 }

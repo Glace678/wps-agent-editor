@@ -1,3 +1,4 @@
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import {
   getOrderedFontFamilyEntries,
   isSymbolFontFamily,
@@ -148,19 +149,68 @@ interface ResolvedPickerTextFont {
 }
 
 const MAX_TEXT_WIDTH_CACHE_ENTRIES = 4096
+let sharedMeasureCanvas: HTMLCanvasElement | null = null
 let sharedMeasureContext: CanvasRenderingContext2D | null | undefined
+let lastPickerCacheAccessAt = 0
 const pickerTextWidthCache = new Map<string, number>()
 
+export function clearExcelPickerWidthCache(): number {
+  const clearedEntries = pickerTextWidthCache.size
+  pickerTextWidthCache.clear()
+  if (sharedMeasureCanvas) {
+    sharedMeasureCanvas.width = 0
+    sharedMeasureCanvas.height = 0
+    sharedMeasureCanvas = null
+  }
+  sharedMeasureContext = undefined
+  lastPickerCacheAccessAt = 0
+  return clearedEntries
+}
+
+export function getExcelPickerWidthCacheStats(): {
+  entries: number
+  hasMeasureContext: boolean
+} {
+  return {
+    entries: pickerTextWidthCache.size,
+    hasMeasureContext: sharedMeasureContext !== undefined && sharedMeasureContext !== null,
+  }
+}
+
+registerCacheEvictionParticipant({
+  id: 'excelPickerWidthCache',
+  evictIdle(maxAgeMs: number, now = Date.now()): number {
+    if (pickerTextWidthCache.size === 0 && sharedMeasureContext === undefined) {
+      return 0
+    }
+    if (lastPickerCacheAccessAt > 0 && now - lastPickerCacheAccessAt < maxAgeMs) {
+      return 0
+    }
+    return clearExcelPickerWidthCache()
+  },
+  clear(): void {
+    clearExcelPickerWidthCache()
+  },
+})
+
 function getPickerMeasureContext(): CanvasRenderingContext2D | null {
-  if (sharedMeasureContext !== undefined) return sharedMeasureContext
+  if (sharedMeasureContext !== undefined) {
+    return sharedMeasureContext
+  }
   if (typeof document === 'undefined') {
     sharedMeasureContext = null
     return null
   }
   try {
     const canvas = document.createElement('canvas')
+    sharedMeasureCanvas = canvas
     sharedMeasureContext = canvas.getContext('2d')
-  } catch {
+    if (!sharedMeasureContext) {
+      sharedMeasureCanvas = null
+    }
+  } catch (error) {
+    console.warn('[excel-picker-width] failed to initialize offscreen 2D canvas:', error)
+    sharedMeasureCanvas = null
     sharedMeasureContext = null
   }
   return sharedMeasureContext
@@ -201,7 +251,10 @@ export function measureExcelPickerTextWidth(
   const resolved = precomputedFont ?? resolvePickerTextFont(reference, fontSize)
   const cacheKey = `${resolved.font}\0${resolved.letterSpacingPx}\0${text}`
   const cached = pickerTextWidthCache.get(cacheKey)
-  if (cached !== undefined) return cached
+  if (cached !== undefined) {
+    lastPickerCacheAccessAt = Date.now()
+    return cached
+  }
 
   let width: number
   const ctx = getPickerMeasureContext()
@@ -225,6 +278,7 @@ export function measureExcelPickerTextWidth(
     pickerTextWidthCache.clear()
   }
   pickerTextWidthCache.set(cacheKey, width)
+  lastPickerCacheAccessAt = Date.now()
   return width
 }
 
