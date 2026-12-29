@@ -1,5 +1,5 @@
 import { Plus } from 'lucide-react'
-import { memo, useEffect, useRef, useState, type LegacyRef } from 'react'
+import { memo, useDeferredValue, useEffect, useRef, useState, type LegacyRef } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -10,6 +10,60 @@ import { ProviderEnableSwitch } from './ProviderEnableSwitch'
 
 const PROVIDER_ROW_HEIGHT = 40
 const OVERSCAN_ROWS = 6
+
+const ProviderListRow = memo(function ProviderListRow({
+  providerId,
+  providerName,
+  isSelected,
+  isEnabled,
+  hasConfiguredApiKey,
+  onSelect,
+  onToggleProvider,
+}: {
+  providerId: string
+  providerName: string
+  isSelected: boolean
+  isEnabled: boolean
+  hasConfiguredApiKey: boolean
+  onSelect: (id: string) => void
+  onToggleProvider: (id: string) => void
+}) {
+  return (
+    <div
+      data-testid={`provider-option-${providerId}`}
+      className={`flex h-10 w-full max-w-full items-center overflow-hidden rounded-lg text-xs transition-colors hover:bg-accent ${
+        isSelected ? 'bg-accent' : ''
+      }`}
+      onClick={() => onSelect(providerId)}
+    >
+      <button
+        type="button"
+        className="flex h-full min-w-0 flex-1 items-center gap-2 overflow-hidden px-3 py-2 text-left"
+        aria-pressed={isSelected}
+      >
+        <ProviderLogo
+          providerId={providerId}
+          providerName={providerName}
+          className="h-6 w-6 rounded-[4px]"
+          decorative
+        />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate">{providerName}</span>
+        </span>
+      </button>
+      {hasConfiguredApiKey && (
+        <div className="ml-auto shrink-0 pr-3">
+          <ProviderEnableSwitch
+            checked={isEnabled}
+            label={providerName}
+            onChange={onToggleProvider}
+            providerId={providerId}
+          />
+        </div>
+      )}
+    </div>
+  )
+})
 
 export const ProviderListPanel = memo(function ProviderListPanel({
   listRef,
@@ -49,6 +103,7 @@ export const ProviderListPanel = memo(function ProviderListPanel({
   onToggleProvider: (id: string) => void
   onAddCustom: () => void
 }) {
+  const deferredFiltered = useDeferredValue(filtered)
   const scrollAreaRef = useRef<HTMLDivElement>(null)
   const viewportRef = useRef<HTMLElement | null>(null)
   const lastScrolledSelectionRef = useRef<string | null>(null)
@@ -92,7 +147,7 @@ export const ProviderListPanel = memo(function ProviderListPanel({
   }, [])
 
   const isVirtualized = viewportHeight > 0
-  const totalHeight = filtered.length * PROVIDER_ROW_HEIGHT
+  const totalHeight = deferredFiltered.length * PROVIDER_ROW_HEIGHT
   const maxScrollTop = isVirtualized ? Math.max(0, totalHeight - viewportHeight) : 0
   const clampedScrollTop = Math.min(scrollTop, maxScrollTop)
 
@@ -107,10 +162,10 @@ export const ProviderListPanel = memo(function ProviderListPanel({
 
   useEffect(() => {
     const viewport = viewportRef.current
-    if (!viewport || !isVirtualized || filtered.length === 0) return
+    if (!viewport || !isVirtualized || deferredFiltered.length === 0) return
     if (lastScrolledSelectionRef.current === selectedId) return
 
-    const selectedIndex = filtered.findIndex(({ provider }) => provider.id === selectedId)
+    const selectedIndex = deferredFiltered.findIndex(({ provider }) => provider.id === selectedId)
     if (selectedIndex < 0) return
 
     lastScrolledSelectionRef.current = selectedId
@@ -128,19 +183,19 @@ export const ProviderListPanel = memo(function ProviderListPanel({
       viewport.scrollTop = nextTop
       setScrollTop((prev) => (prev === nextTop ? prev : nextTop))
     }
-  }, [filtered, isVirtualized, selectedId, viewportHeight])
+  }, [deferredFiltered, isVirtualized, selectedId, viewportHeight])
 
-  const visibleCount = isVirtualized ? Math.ceil(viewportHeight / PROVIDER_ROW_HEIGHT) : filtered.length
+  const visibleCount = isVirtualized ? Math.ceil(viewportHeight / PROVIDER_ROW_HEIGHT) : deferredFiltered.length
   const startIndex = isVirtualized
     ? Math.max(0, Math.floor(clampedScrollTop / PROVIDER_ROW_HEIGHT) - OVERSCAN_ROWS)
     : 0
   const endIndex = isVirtualized
-    ? Math.min(filtered.length, startIndex + visibleCount + OVERSCAN_ROWS * 2)
-    : filtered.length
-  const visibleRows = isVirtualized ? filtered.slice(startIndex, endIndex) : filtered
+    ? Math.min(deferredFiltered.length, startIndex + visibleCount + OVERSCAN_ROWS * 2)
+    : deferredFiltered.length
+  const visibleRows = isVirtualized ? deferredFiltered.slice(startIndex, endIndex) : deferredFiltered
   const topSpacerHeight = isVirtualized ? startIndex * PROVIDER_ROW_HEIGHT : 0
   const bottomSpacerHeight = isVirtualized
-    ? Math.max(0, (filtered.length - endIndex) * PROVIDER_ROW_HEIGHT)
+    ? Math.max(0, (deferredFiltered.length - endIndex) * PROVIDER_ROW_HEIGHT)
     : 0
 
   return (
@@ -175,7 +230,7 @@ export const ProviderListPanel = memo(function ProviderListPanel({
           className="min-w-0 overflow-hidden"
           style={{ width, maxWidth: width }}
         >
-          {hasSearchQuery && filtered.length === 0 && (
+          {hasSearchQuery && deferredFiltered.length === 0 && (
             <p
               aria-live="polite"
               data-testid="provider-search-empty"
@@ -188,43 +243,20 @@ export const ProviderListPanel = memo(function ProviderListPanel({
             <div aria-hidden="true" style={{ height: topSpacerHeight }} />
           )}
           {visibleRows.map(({ provider: p }) => {
-            const hasConfiguredApiKey = authStatus[p.id]?.configured
-              && authStatus[p.id]?.type === 'api'
+            const hasConfiguredApiKey = Boolean(
+              authStatus[p.id]?.configured && authStatus[p.id]?.type === 'api',
+            )
             return (
-              <div
+              <ProviderListRow
                 key={p.id}
-                data-testid={`provider-option-${p.id}`}
-                className={`flex h-10 w-full max-w-full items-center overflow-hidden rounded-lg text-xs transition-colors hover:bg-accent ${
-                  selectedId === p.id ? 'bg-accent' : ''
-                }`}
-                onClick={() => onSelect(p.id)}
-              >
-                <button
-                  type="button"
-                  className="flex h-full min-w-0 flex-1 items-center gap-2 overflow-hidden px-3 py-2 text-left"
-                  aria-pressed={selectedId === p.id}
-                >
-                  <ProviderLogo
-                    providerId={p.id}
-                    providerName={p.name}
-                    className="h-6 w-6 rounded-[4px]"
-                    decorative
-                  />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate">{p.name}</span>
-                  </span>
-                </button>
-                {hasConfiguredApiKey && (
-                  <div className="ml-auto shrink-0 pr-3">
-                    <ProviderEnableSwitch
-                      checked={enabledProviderId === p.id}
-                      label={p.name}
-                      onChange={() => onToggleProvider(p.id)}
-                      providerId={p.id}
-                    />
-                  </div>
-                )}
-              </div>
+                providerId={p.id}
+                providerName={p.name}
+                isSelected={selectedId === p.id}
+                isEnabled={enabledProviderId === p.id}
+                hasConfiguredApiKey={hasConfiguredApiKey}
+                onSelect={onSelect}
+                onToggleProvider={onToggleProvider}
+              />
             )
           })}
           {bottomSpacerHeight > 0 && (

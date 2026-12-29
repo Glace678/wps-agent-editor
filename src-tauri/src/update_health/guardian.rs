@@ -46,7 +46,7 @@ pub(super) fn run_guardian(
             }
             HealthStage::Aborted => {
                 validate_storage_scope(state_path, &state)?;
-                remove_path_logged(&state.backup_path);
+                remove_path_logged(backup_cleanup_target(&state.backup_path));
                 return Ok(());
             }
             HealthStage::AwaitingHealth => {
