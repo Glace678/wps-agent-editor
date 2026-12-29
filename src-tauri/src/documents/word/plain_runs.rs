@@ -36,6 +36,12 @@ pub(super) fn validate_and_probe_xml(
     std::str::from_utf8(source)
         .map_err(|_| invalid_word("Only UTF-8 OOXML parts can be normalized"))?;
 
+    let source = strip_utf8_bom(source);
+    if source.starts_with(&UTF8_BOM) {
+        return Err(invalid_word(
+            "OOXML contains non-whitespace data outside the root element",
+        ));
+    }
     let mut reader = Reader::from_reader(source);
     reader.config_mut().check_end_names = true;
     let mut buffer = Vec::new();
@@ -280,6 +286,12 @@ pub(super) fn contains_element(source: &[u8], name: &str) -> AppResult<bool> {
         .map_err(|_| invalid_word("Only UTF-8 OOXML parts can be normalized"))?;
 
     let local_target = name.rsplit(':').next().unwrap_or(name).as_bytes();
+    let source = strip_utf8_bom(source);
+    if source.starts_with(&UTF8_BOM) {
+        return Err(invalid_word(
+            "OOXML contains non-whitespace data outside the root element",
+        ));
+    }
     let mut reader = NsReader::from_reader(source);
     reader.config_mut().check_end_names = true;
     let mut buffer = Vec::new();

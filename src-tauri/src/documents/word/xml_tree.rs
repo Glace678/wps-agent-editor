@@ -143,6 +143,12 @@ pub(super) fn xml_whitespace_only(value: &str) -> bool {
         .all(|character| matches!(character, ' ' | '\t' | '\r' | '\n'))
 }
 
+pub(super) const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+pub(super) fn strip_utf8_bom(source: &[u8]) -> &[u8] {
+    source.strip_prefix(&UTF8_BOM).unwrap_or(source)
+}
+
 pub(super) fn is_utf8_xml(source: &[u8]) -> bool {
     // XML 1.0 cannot contain NUL. Rejecting it here also distinguishes
     // BOM-less UTF-16/UTF-32 whose ASCII markup bytes would otherwise form a
