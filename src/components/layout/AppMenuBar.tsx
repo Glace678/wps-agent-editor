@@ -4,6 +4,7 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
@@ -12,7 +13,9 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import type { TranslationKey } from '@/lib/i18n/types'
 import { cn } from '@/lib/utils'
 import { AGENT_COLLABORATION_ENABLED } from '@/lib/agent-collaboration'
+import { isEditable } from '@/lib/clipboard-paste'
 import { invokeOfficeAction } from '@/lib/office-shortcuts'
+import { documentBridge } from '@/lightweight-office/agent/document-bridge'
 import { usePanelStore } from '@/stores/panel.store'
 import type { AppMenuAction } from '@/types/app-menu'
 import { shortcutLabel } from '@/lib/menu-shortcut-label'
@@ -46,8 +49,8 @@ const menus: ReadonlyArray<{ top: AppMenuTop; label: TranslationKey; items: read
   ] },
   { top: 'view', label: 'menu.view', items: [
     ['reload', 'menu.reload', shortcutLabel('Ctrl', 'R')],
-    ['force-reload', 'menu.forceReload', shortcutLabel('Ctrl', 'Alt', 'Shift', 'R')],
-    ...(import.meta.env.DEV
+    ['force-reload', 'menu.forceReload', shortcutLabel('Ctrl', 'Alt', 'R')],
+    ...(import.meta.env?.DEV
       ? [[
         'toggle-dev-tools',
         'menu.toggleDevTools',
@@ -73,20 +76,50 @@ const menus: ReadonlyArray<{ top: AppMenuTop; label: TranslationKey; items: read
   { top: 'help', label: 'menu.help', items: [['show-about', 'menu.aboutTitle']] },
 ]
 
+const WORD_VIEWING_DISABLED_EDIT_ACTIONS = new Set<AppMenuEntryAction>([
+  'undo',
+  'redo',
+  'cut',
+  'paste',
+])
+
+function isMenuElement(target: EventTarget | null): boolean {
+  return target instanceof Element
+    && Boolean(
+      target.closest('[role="menubar"], [role="menu"], [role="menuitem"], [data-radix-popper-content-wrapper]'),
+    )
+}
+
+function isExternalEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof Element) || !target.isConnected) return false
+  if (isMenuElement(target)) return false
+  if (!isEditable(target)) return false
+  if (target.closest('.word-document-layout') && !target.closest('input, textarea, select, [data-shortcut-recorder]')) {
+    return false
+  }
+  return true
+}
+
 const contentClass = 'z-[10000] min-w-[210px] rounded-xl border border-border bg-popover p-1.5 text-[13px] text-popover-foreground shadow-lg'
-const itemClass = 'flex h-7 cursor-default select-none items-center gap-3 rounded-md px-2.5 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground'
+const itemClass = 'flex h-7 cursor-default select-none items-center gap-3 rounded-md px-2.5 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50'
 const triggerClass = 'flex h-7 min-w-10 shrink-0 items-center justify-center rounded-md px-2.5 text-[13px] leading-none outline-none hover:bg-accent focus-visible:bg-accent data-[state=open]:bg-accent text-foreground'
 
 export function AppMenuBar({ className }: { className?: string }) {
   const { language, t } = useTranslation()
   const direction = language === 'ar' ? 'rtl' : 'ltr'
   const [openMenu, setOpenMenu] = useState<AppMenuTop | null>(null)
+  const isWordViewingMode = useSyncExternalStore(
+    documentBridge.subscribeWordDocumentMode,
+    documentBridge.isWordViewingMode,
+    () => false,
+  )
   const openMenuRef = useRef<AppMenuTop | null>(null)
   const hoverOpenedMenuRef = useRef<AppMenuTop | null>(null)
   const triggerPointerDownRef = useRef<{ top: AppMenuTop; wasOpen: boolean } | null>(null)
   const closeTimerRef = useRef<number | null>(null)
   const triggerRefs = useRef<Partial<Record<AppMenuTop, HTMLButtonElement | null>>>({})
   const restoreFocusTopRef = useRef<AppMenuTop | null>(null)
+  const lastNonMenuFocusRef = useRef<Element | null>(null)
 
   const clearCloseTimer = () => {
     if (closeTimerRef.current === null) return
@@ -101,6 +134,33 @@ export function AppMenuBar({ className }: { className?: string }) {
     setOpenMenu(top)
   }
   useEffect(() => () => clearCloseTimer(), [])
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      if (!(event.target instanceof Element)) return
+      if (isMenuElement(event.target)) return
+      lastNonMenuFocusRef.current = event.target
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      if (!(event.target instanceof Element)) return
+      if (isMenuElement(event.target)) return
+      lastNonMenuFocusRef.current = event.target
+    }
+    document.addEventListener('focusin', onFocusIn, true)
+    document.addEventListener('pointerdown', onPointerDown, true)
+    return () => {
+      document.removeEventListener('focusin', onFocusIn, true)
+      document.removeEventListener('pointerdown', onPointerDown, true)
+    }
+  }, [])
+
+  const isMenuActionDisabled = (top: AppMenuTop, action: AppMenuEntryAction): boolean => {
+    if (top !== 'edit' || !isWordViewingMode || !WORD_VIEWING_DISABLED_EDIT_ACTIONS.has(action)) {
+      return false
+    }
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+    const focusTarget = activeEl && !isMenuElement(activeEl) ? activeEl : lastNonMenuFocusRef.current
+    return !isExternalEditableElement(focusTarget)
+  }
 
   if (desktopApi.app.platform === 'darwin') return null
 
@@ -157,7 +217,7 @@ export function AppMenuBar({ className }: { className?: string }) {
     restoreFocusTopRef.current = null
     setMenu(null)
     if (action === 'save-as') {
-      invokeOfficeAction('saveAs')
+      invokeOfficeAction('saveAs', { source: 'menu' })
       return
     }
     if (action === 'open-terminal') {
@@ -238,6 +298,7 @@ export function AppMenuBar({ className }: { className?: string }) {
               type='button'
               className={triggerClass}
               data-testid={'app-menu-' + menu.top}
+              data-preserve-inline-focus={menu.top === 'edit' ? 'true' : undefined}
               onPointerDown={(event) => handleTriggerPointerDown(menu.top, event)}
               onClick={(event) => handleTriggerClick(menu.top, event)}
               onPointerEnter={() => handlePointerEnter(menu.top)}
@@ -252,10 +313,11 @@ export function AppMenuBar({ className }: { className?: string }) {
               align='start'
               className={contentClass}
               data-testid={'app-menu-content-' + menu.top}
+              data-preserve-inline-focus={menu.top === 'edit' ? 'true' : undefined}
               onKeyDown={(event) => handleContentKeyDown(menu.top, event)}
               onCloseAutoFocus={(event) => {
                 event.preventDefault()
-                if (restoreFocusTopRef.current === menu.top) {
+                if (openMenuRef.current === null && restoreFocusTopRef.current === menu.top) {
                   restoreFocusTopRef.current = null
                   triggerRefs.current[menu.top]?.focus()
                 }
@@ -265,22 +327,32 @@ export function AppMenuBar({ className }: { className?: string }) {
                 setMenu(null)
               }}
             >
-              {menu.items.map((item, index) => item === 'separator' ? (
-                <DropdownMenu.Separator
-                  key={menu.top + '-' + index}
-                  className='my-1 h-px bg-border'
-                />
-              ) : (
-                <DropdownMenu.Item
-                  key={item[0]}
-                  className={itemClass}
-                  data-testid={'app-menu-action-' + item[0]}
-                  onSelect={() => handleAction(item[0])}
-                >
-                  <span className='min-w-0 flex-1 truncate'>{t(item[1])}</span>
-                  {item[2] && <span className='ml-auto pl-6 text-[12px] text-muted-foreground'>{item[2]}</span>}
-                </DropdownMenu.Item>
-              ))}
+              {menu.items.map((item, index) => {
+                if (item === 'separator') {
+                  return (
+                    <DropdownMenu.Separator
+                      key={menu.top + '-' + index}
+                      className='my-1 h-px bg-border'
+                    />
+                  )
+                }
+                const disabled = isMenuActionDisabled(menu.top, item[0])
+                return (
+                  <DropdownMenu.Item
+                    key={item[0]}
+                    disabled={disabled}
+                    className={itemClass}
+                    data-testid={'app-menu-action-' + item[0]}
+                    onSelect={() => {
+                      if (disabled) return
+                      handleAction(item[0])
+                    }}
+                  >
+                    <span className='min-w-0 flex-1 truncate'>{t(item[1])}</span>
+                    {item[2] && <span className='ml-auto pl-6 text-[12px] text-muted-foreground'>{item[2]}</span>}
+                  </DropdownMenu.Item>
+                )
+              })}
             </DropdownMenu.Content>
           </DropdownMenu.Portal>
         </DropdownMenu.Root>

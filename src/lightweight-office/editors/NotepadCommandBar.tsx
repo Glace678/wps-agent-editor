@@ -659,38 +659,46 @@ function OverflowFormattingMenu({
   )
 }
 
-function useFormattingTier(ref: RefObject<HTMLDivElement>, layoutKey?: string | number): number {
+export function useFormattingTier(ref: RefObject<HTMLDivElement>, layoutKey?: string | number): number {
   const [tier, setTier] = useState(6)
   useLayoutEffect(() => {
     const element = ref.current
     if (!element) return
     let rafId: number | null = null
+    let disposed = false
     const update = () => {
+      if (disposed) return
       const next = formattingTierFromWidth(element.clientWidth)
       // Detached nodes / remount frames report 0 — keep last good tier (icons stay visible).
       if (next === null) return
       setTier(next)
     }
     const scheduleUpdate = () => {
+      if (disposed) return
+      if (typeof requestAnimationFrame !== 'function') {
+        update()
+        return
+      }
       if (rafId !== null) return
-      rafId = window.requestAnimationFrame(() => {
+      rafId = requestAnimationFrame(() => {
         rafId = null
         update()
       })
     }
     update()
-    if (typeof ResizeObserver !== 'undefined') {
-      const observer = new ResizeObserver(scheduleUpdate)
-      observer.observe(element)
-      return () => {
-        if (rafId !== null) window.cancelAnimationFrame(rafId)
-        observer.disconnect()
-      }
-    }
-    window.addEventListener('resize', scheduleUpdate)
+    const observer = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(scheduleUpdate)
+      : null
+    observer?.observe(element)
     return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId)
-      window.removeEventListener('resize', scheduleUpdate)
+      disposed = true
+      if (rafId !== null) {
+        if (typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId)
+        }
+        rafId = null
+      }
+      observer?.disconnect()
     }
   }, [ref, layoutKey])
   return tier
@@ -802,7 +810,7 @@ export const NotepadCommandBar = memo(function NotepadCommandBar(props: NotepadC
 
   const handleMenubarCloseAutoFocus = (top: MenubarTop, event: Event) => {
     event.preventDefault()
-    if (restoreMenubarFocusTopRef.current === top) {
+    if (openMenuRef.current === null && restoreMenubarFocusTopRef.current === top) {
       restoreMenubarFocusTopRef.current = null
       menubarTriggerRefs.current[top]?.focus()
     }

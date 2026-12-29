@@ -80,6 +80,7 @@ function findScrollHost(container: HTMLElement | null): HTMLElement | null {
 
 interface FileTreeProps {
   entries?: FileEntry[]
+  directoryKey?: string
   onOpenFile: (path: string) => void
   onOpenDir: (path: string) => void
 }
@@ -194,6 +195,7 @@ const FileRow = memo(function FileRow({
 
 export const FileTree = memo(function FileTree({
   entries: entriesProp,
+  directoryKey,
   onOpenFile,
   onOpenDir,
 }: FileTreeProps) {
@@ -202,6 +204,7 @@ export const FileTree = memo(function FileTree({
   const entries = entriesProp ?? storeEntries
   const containerRef = useRef<HTMLDivElement>(null)
   const pendingFocusIndexRef = useRef<number | null>(null)
+  const prevDirectoryKeyRef = useRef(directoryKey)
   const [activeIndex, setActiveIndex] = useState(0)
   const orderedEntries = useMemo(() => {
     const nextDirs: FileEntry[] = []
@@ -214,6 +217,13 @@ export const FileTree = memo(function FileTree({
   }, [entries])
   const totalCountRef = useRef(orderedEntries.length)
   totalCountRef.current = orderedEntries.length
+
+  useLayoutEffect(() => {
+    if (prevDirectoryKeyRef.current === directoryKey) return
+    prevDirectoryKeyRef.current = directoryKey
+    pendingFocusIndexRef.current = null
+    setActiveIndex(0)
+  }, [directoryKey])
 
   useEffect(() => {
     setActiveIndex((current) => {
@@ -239,6 +249,14 @@ export const FileTree = memo(function FileTree({
       const nextScrollTop = scrollHost.scrollTop
       const nextViewportHeight = scrollHost.clientHeight
       setViewport((prev) => {
+        if (nextViewportHeight <= 0) {
+          if (prev.scrollTop === nextScrollTop && (!prev.measured || prev.viewportHeight > 0)) {
+            return prev
+          }
+          return prev.measured && prev.viewportHeight > 0
+            ? { ...prev, scrollTop: nextScrollTop }
+            : { scrollTop: nextScrollTop, viewportHeight: 0, measured: false }
+        }
         if (!prev.measured) {
           return {
             scrollTop: nextScrollTop,
@@ -249,10 +267,7 @@ export const FileTree = memo(function FileTree({
         if (prev.scrollTop === nextScrollTop && prev.viewportHeight === nextViewportHeight) {
           return prev
         }
-        if (source === 'resize' && nextViewportHeight === 0 && prev.viewportHeight > 0) {
-          return prev
-        }
-        if (prev.viewportHeight > 0 && nextViewportHeight > 0) {
+        if (source !== 'init' && prev.viewportHeight > 0) {
           const prevWindow = computeFileTreeWindow(
             orderedEntries.length,
             prev.scrollTop,
@@ -308,7 +323,7 @@ export const FileTree = memo(function FileTree({
         rafId = null
       }
     }
-  }, [shouldWindow, orderedEntries.length])
+  }, [shouldWindow, orderedEntries.length, directoryKey])
 
   const effectiveViewportHeight = viewport.measured
     ? viewport.viewportHeight
@@ -366,22 +381,32 @@ export const FileTree = memo(function FileTree({
     pendingFocusIndexRef.current = nextIndex
     const scrollHost = findScrollHost(containerRef.current)
     if (scrollHost) {
+      const hostHeight = scrollHost.clientHeight || INITIAL_ESTIMATED_VIEWPORT_HEIGHT
       const targetTop = nextIndex * FILE_TREE_ROW_STRIDE_PX
       const targetBottom = targetTop + FILE_TREE_ROW_STRIDE_PX
       if (targetTop < scrollHost.scrollTop) {
         scrollHost.scrollTop = targetTop
-      } else if (targetBottom > scrollHost.scrollTop + scrollHost.clientHeight) {
-        scrollHost.scrollTop = Math.max(0, targetBottom - scrollHost.clientHeight)
+      } else if (targetBottom > scrollHost.scrollTop + hostHeight) {
+        scrollHost.scrollTop = Math.max(0, targetBottom - hostHeight)
       }
-      setViewport((prev) => ({
-        scrollTop: scrollHost.scrollTop,
-        viewportHeight: scrollHost.clientHeight || prev.viewportHeight,
-        measured: true,
-      }))
+      setViewport((prev) => {
+        const nextViewportHeight = scrollHost.clientHeight || prev.viewportHeight
+        return {
+          scrollTop: scrollHost.scrollTop,
+          viewportHeight: nextViewportHeight,
+          measured: nextViewportHeight > 0,
+        }
+      })
     }
   }, [onOpenDir])
 
   const clampedActiveIndex = Math.min(activeIndex, Math.max(0, orderedEntries.length - 1))
+  const visibleTabStopIndex = visibleEntries.length === 0
+    ? -1
+    : Math.min(
+      Math.max(clampedActiveIndex, windowSlice.startIndex),
+      windowSlice.endIndex - 1,
+    )
 
   return (
     <div ref={containerRef} className="px-1 py-1">
@@ -399,7 +424,7 @@ export const FileTree = memo(function FileTree({
                   key={entry.path}
                   entry={entry}
                   index={absoluteIndex}
-                  isActiveTabStop={absoluteIndex === clampedActiveIndex}
+                  isActiveTabStop={absoluteIndex === visibleTabStopIndex}
                   onOpenDir={onOpenDir}
                   onFocusRow={handleFocusRow}
                   onKeyDownRow={handleKeyDownRow}
@@ -410,7 +435,7 @@ export const FileTree = memo(function FileTree({
                   key={entry.path}
                   entry={entry}
                   index={absoluteIndex}
-                  isActiveTabStop={absoluteIndex === clampedActiveIndex}
+                  isActiveTabStop={absoluteIndex === visibleTabStopIndex}
                   onOpenFile={onOpenFile}
                   onFocusRow={handleFocusRow}
                   onKeyDownRow={handleKeyDownRow}

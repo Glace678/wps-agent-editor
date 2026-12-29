@@ -45,6 +45,8 @@ async function run(): Promise<void> {
   const { act, createElement, useRef } = await import('react')
   const { createRoot } = await import('react-dom/client')
   const { usePdfViewShortcuts } = await import('../src/lightweight-office/editors/use-pdf-shortcuts')
+  const { registerDocumentZoomOverride } = await import('../src/components/layout/modules/document-zoom-bridge')
+  const { useGlobalOfficeShortcutListener } = await import('../src/lib/office-shortcuts')
   const { isZoomInKey, isZoomOutKey } = await import('../src/lightweight-office/pdf/pdf-viewer-utils')
 
   // 1. Verify Equal and Minus physical key codes match non-US keyboard layouts.
@@ -79,10 +81,27 @@ async function run(): Promise<void> {
   let zoomPercent = 100
   let zoomInCalls = 0
   let zoomOutCalls = 0
+  const zoomInPdf = () => {
+    zoomInCalls += 1
+    zoomPercent += 10
+  }
+  const zoomOutPdf = () => {
+    zoomOutCalls += 1
+    zoomPercent -= 10
+  }
+  const zoomResetPdf = () => {
+    zoomPercent = 100
+  }
+  const disposeZoomOverride = registerDocumentZoomOverride({
+    zoomIn: zoomInPdf,
+    zoomOut: zoomOutPdf,
+    zoomReset: zoomResetPdf,
+  })
 
   function Harness() {
     const rootRef = useRef<HTMLDivElement>(null)
     const scrollRef = useRef<HTMLDivElement>(null)
+    useGlobalOfficeShortcutListener(true)
     usePdfViewShortcuts({
       rootRef,
       scrollRef,
@@ -90,17 +109,9 @@ async function run(): Promise<void> {
       toggleFit: () => {},
       rotateBy: () => {},
       focusPageInput: () => {},
-      zoomInPdf: () => {
-        zoomInCalls += 1
-        zoomPercent += 10
-      },
-      zoomOutPdf: () => {
-        zoomOutCalls += 1
-        zoomPercent -= 10
-      },
-      zoomResetPdf: () => {
-        zoomPercent = 100
-      },
+      zoomInPdf,
+      zoomOutPdf,
+      zoomResetPdf,
     })
     return createElement(
       'div',
@@ -237,10 +248,14 @@ async function run(): Promise<void> {
     const modalBtn = dom.window.document.createElement('button')
     modal.appendChild(modalBtn)
     dom.window.document.body.appendChild(modal)
-    const modalPageDown = new dom.window.KeyboardEvent('keydown', { key: 'PageDown', bubbles: true, cancelable: true })
-    modalBtn.dispatchEvent(modalPageDown)
-    assert.equal(modalPageDown.defaultPrevented, false, 'PageDown in modal dialog must not be intercepted')
-    assert.equal(scroller.scrollTop, 500, 'PageDown in modal dialog must not scroll PDF')
+    try {
+      const modalPageDown = new dom.window.KeyboardEvent('keydown', { key: 'PageDown', bubbles: true, cancelable: true })
+      modalBtn.dispatchEvent(modalPageDown)
+      assert.equal(modalPageDown.defaultPrevented, false, 'PageDown in modal dialog must not be intercepted')
+      assert.equal(scroller.scrollTop, 500, 'PageDown in modal dialog must not scroll PDF')
+    } finally {
+      modal.remove()
+    }
 
     const terminal = dom.window.document.createElement('div')
     terminal.className = 'xterm'
@@ -289,6 +304,7 @@ async function run(): Promise<void> {
 
     console.log('PDF wheel zoom accumulation and keyboard paging tests passed')
   } finally {
+    disposeZoomOverride()
     await act(async () => {
       root.unmount()
     })
