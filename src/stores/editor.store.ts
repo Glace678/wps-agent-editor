@@ -28,13 +28,19 @@ export function registerDocumentDirtyProbe(path: string, probe: () => boolean): 
   }
 }
 
-export function hasUnreportedDraft(path: string): boolean {
+export function probeDocumentDirty(path: string): boolean | null {
+  const probe = dirtyProbes.get(pathKey(path))
+  if (!probe) return null
   try {
-    return dirtyProbes.get(pathKey(path))?.() ?? false
+    return probe()
   } catch (error) {
     console.warn('[document-navigation] Could not verify whether the document is clean', error)
     return true
   }
+}
+
+export function hasUnreportedDraft(path: string): boolean {
+  return probeDocumentDirty(path) ?? false
 }
 
 export function registerDocumentNavigationGuard(guard: NavigationGuard): () => void {
@@ -46,7 +52,10 @@ export function registerDocumentNavigationGuard(guard: NavigationGuard): () => v
 
 /** Commit navigation already approved by the editor's close/save dialog. */
 export function commitDocumentNavigation(path: string | null, name?: string | null): void {
-  useEditorStore.setState({ currentFile: path, fileName: name ?? (path ? baseName(path) || null : null) })
+  const nextFileName = name ?? (path ? baseName(path) || null : null)
+  const state = useEditorStore.getState()
+  if (state.currentFile === path && state.fileName === nextFileName) return
+  useEditorStore.setState({ currentFile: path, fileName: nextFileName })
 }
 
 export const useEditorStore = create<EditorState>((set) => ({
@@ -65,9 +74,9 @@ export const useEditorStore = create<EditorState>((set) => ({
     if (!same && navigationGuard?.(path, open)) return
     open()
   },
-  setEditorReady: (v) => set({ editorReady: v }),
-  setIsDirty: (v) => set({ isDirty: v }),
-  setSaveWarning: (saveWarning) => set({ saveWarning }),
+  setEditorReady: (v) => set((state) => (state.editorReady === v ? state : { editorReady: v })),
+  setIsDirty: (v) => set((state) => (state.isDirty === v ? state : { isDirty: v })),
+  setSaveWarning: (saveWarning) => set((state) => (state.saveWarning === saveWarning ? state : { saveWarning })),
 }))
 
 subscribeSaveHistoryWarning((warning) => {
