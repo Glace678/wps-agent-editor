@@ -34,6 +34,14 @@ function normalizeRasterExtension(extension: unknown): RasterImageFormat | undef
   return undefined
 }
 
+function parseRasterDataUri(src: string): { format: RasterImageFormat; base64: string } | undefined {
+  const match = DATA_URI_RASTER_PATTERN.exec(src)
+  if (!match) return undefined
+  const format = normalizeRasterExtension(match[1])
+  if (!format) return undefined
+  return { format, base64: match[2] }
+}
+
 function detectRasterImageFormat(bytes: Uint8Array): RasterImageFormat | undefined {
   if (
     bytes.byteLength >= 8
@@ -90,9 +98,6 @@ function base64ToBytes(encoded: string, maxBytes: number): Uint8Array | undefine
 }
 
 function bufferToBytes(buffer: unknown): Uint8Array | undefined {
-  if (buffer instanceof Uint8Array) {
-    return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
-  }
   if (buffer instanceof ArrayBuffer) {
     return new Uint8Array(buffer)
   }
@@ -119,14 +124,12 @@ function normalizeImagePayload(image: ExcelJS.Image | undefined): {
   if (typeof image.base64 === 'string' && image.base64.length > 0) {
     const trimmed = image.base64.trim()
     if (trimmed.toLowerCase().startsWith('data:')) {
-      const match = DATA_URI_RASTER_PATTERN.exec(trimmed)
-      if (!match) return undefined
-      const uriFormat = normalizeRasterExtension(match[1])
-      if (!uriFormat) return undefined
-      if (extensionFormat && extensionFormat !== uriFormat) return undefined
-      const bytes = base64ToBytes(match[2], MAX_IMAGE_BYTES)
+      const parsed = parseRasterDataUri(trimmed)
+      if (!parsed) return undefined
+      if (extensionFormat && extensionFormat !== parsed.format) return undefined
+      const bytes = base64ToBytes(parsed.base64, MAX_IMAGE_BYTES)
       if (!bytes) return undefined
-      return { bytes, declaredFormat: uriFormat }
+      return { bytes, declaredFormat: parsed.format }
     }
     const bytes = base64ToBytes(trimmed, MAX_IMAGE_BYTES)
     if (!bytes) return undefined
@@ -136,6 +139,11 @@ function normalizeImagePayload(image: ExcelJS.Image | undefined): {
   return undefined
 }
 
+type SheetAxisDefaults = {
+  defaultColWidth?: number
+  defaultRowHeight?: number
+}
+
 /** Only store authored sizes. An image anchored near the last row must not allocate a million edges. */
 function axis(
   lengths: Record<string, number> = {},
@@ -143,30 +151,47 @@ function axis(
   count: number,
   hidden: Record<string, number> = {},
 ) {
-  const effectiveSizes = new Map<number, number>()
   const hiddenIndices = new Set<number>()
-  for (const [key, size] of Object.entries(lengths)) {
+  for (const [key, flag] of Object.entries(hidden)) {
+    if (flag == null || key.trim().length === 0) continue
     const index = Number(key)
-    if (Number.isInteger(index) && index >= 0 && index < count
-      && Number.isFinite(size) && size >= 0) {
+    if (Number.isInteger(index) && index >= 0 && index < count) {
+      hiddenIndices.add(index)
+    }
+  }
+
+  const effectiveSizes = new Map<number, number>()
+  for (const [key, size] of Object.entries(lengths)) {
+    if (key.trim().length === 0) continue
+    const index = Number(key)
+    if (
+      Number.isInteger(index)
+      && index >= 0
+      && index < count
+      && Number.isFinite(size)
+      && size > 0
+      && size !== defaultPx
+      && !hiddenIndices.has(index)
+    ) {
       effectiveSizes.set(index, size)
     }
   }
-  for (const [key, flag] of Object.entries(hidden)) {
-    const index = Number(key)
-    if (Number.isInteger(index) && index >= 0 && index < count && flag) {
-      hiddenIndices.add(index)
-      effectiveSizes.set(index, 0)
-    }
+  for (const index of hiddenIndices) {
+    effectiveSizes.set(index, 0)
   }
+
   let delta = 0
   const overrides = Array.from(effectiveSizes.entries())
-    .filter(([, size]) => size !== defaultPx)
-    .sort(([a], [b]) => a - b)
+    .sort((a, b) => a[0] - b[0])
     .map(([index, size]) => {
       delta += size - defaultPx
       return { index, delta }
     })
+
+  function isHidden(index: number): boolean {
+    return hiddenIndices.has(index)
+  }
+
   function start(index: number): number {
     let lo = 0
     let hi = overrides.length
@@ -177,6 +202,7 @@ function axis(
     }
     return index * defaultPx + (lo ? overrides[lo - 1].delta : 0)
   }
+
   function point(pixel: number) {
     let lo = 0
     let hi = count
@@ -185,27 +211,44 @@ function axis(
       if (start(mid) <= pixel) lo = mid
       else hi = mid
     }
-    return { index: lo, offset: Math.round((pixel - start(lo)) * EMU_PER_PIXEL) }
+    while (lo + 1 < count && start(lo) === start(lo + 1)) {
+      lo += 1
+    }
+    const offset = start(lo) === start(lo + 1)
+      ? 0
+      : Math.max(0, Math.round((pixel - start(lo)) * EMU_PER_PIXEL))
+    return { index: lo, offset }
   }
-  function isHidden(index: number): boolean {
-    return hiddenIndices.has(index)
-  }
+
   return { start, point, isHidden, max: start(count) }
 }
 
-function geometry(config: Sheet['config']) {
+function geometry(config: Sheet['config'], defaults?: SheetAxisDefaults) {
+  const defaultColWidth = typeof defaults?.defaultColWidth === 'number'
+    && Number.isFinite(defaults.defaultColWidth)
+    && defaults.defaultColWidth > 0
+    ? defaults.defaultColWidth
+    : 73
+  const defaultRowHeight = typeof defaults?.defaultRowHeight === 'number'
+    && Number.isFinite(defaults.defaultRowHeight)
+    && defaults.defaultRowHeight > 0
+    ? defaults.defaultRowHeight
+    : 19
   return {
-    x: axis(config?.columnlen, 73, COLUMNS, config?.colhidden),
-    y: axis(config?.rowlen, 19, ROWS, config?.rowhidden),
+    x: axis(config?.columnlen, defaultColWidth, COLUMNS, config?.colhidden),
+    y: axis(config?.rowlen, defaultRowHeight, ROWS, config?.rowhidden),
   }
 }
 
 export function collectFortuneImages(
-  workbook: ExcelJS.Workbook, worksheet: ExcelJS.Worksheet, config: Sheet['config'],
+  workbook: ExcelJS.Workbook,
+  worksheet: ExcelJS.Worksheet,
+  config: Sheet['config'],
+  defaults?: SheetAxisDefaults,
 ): Sheet['images'] {
   const images = worksheet.getImages()
   if (!images.length) return undefined
-  const { x, y } = geometry(config)
+  const { x, y } = geometry(config, defaults)
   const result: NonNullable<Sheet['images']> = []
   let totalImageBytes = 0
   for (const [index, entry] of images.entries()) {
@@ -215,8 +258,8 @@ export function collectFortuneImages(
     const tlRowOff = y.isHidden(tl.nativeRow) ? 0 : (tl.nativeRowOff ?? 0)
     const left = x.start(tl.nativeCol) + tlColOff / EMU_PER_PIXEL
     const top = y.start(tl.nativeRow) + tlRowOff / EMU_PER_PIXEL
-    const brColOff = br && !x.isHidden(br.nativeCol) ? (br.nativeColOff ?? 0) : 0
-    const brRowOff = br && !y.isHidden(br.nativeRow) ? (br.nativeRowOff ?? 0) : 0
+    const brColOff = br ? (x.isHidden(br.nativeCol) ? 0 : (br.nativeColOff ?? 0)) : 0
+    const brRowOff = br ? (y.isHidden(br.nativeRow) ? 0 : (br.nativeRowOff ?? 0)) : 0
     const width = br ? x.start(br.nativeCol) + brColOff / EMU_PER_PIXEL - left : ext?.width
     const height = br ? y.start(br.nativeRow) + brRowOff / EMU_PER_PIXEL - top : ext?.height
     if (!width || !height || width <= 0 || height <= 0) continue
@@ -242,7 +285,10 @@ export function collectFortuneImages(
 
 export function applyFortuneImages(workbook: ExcelJS.Workbook, worksheet: ExcelJS.Worksheet, sheet: Sheet): void {
   if (!sheet.images?.length) return
-  const { x, y } = geometry(sheet.config)
+  const { x, y } = geometry(sheet.config, {
+    defaultColWidth: sheet.defaultColWidth,
+    defaultRowHeight: sheet.defaultRowHeight,
+  })
   function anchor(left: number, top: number): ExcelJS.Anchor {
     const horizontal = x.point(left)
     const vertical = y.point(top)
@@ -251,15 +297,12 @@ export function applyFortuneImages(workbook: ExcelJS.Workbook, worksheet: ExcelJ
       nativeRow: vertical.index, nativeRowOff: vertical.offset } as ExcelJS.Anchor
   }
   for (const { src, left, top, width, height } of sheet.images) {
-    const match = /^data:image\/(png|jpe?g|gif);base64,(.+)$/i.exec(src)
+    const parsed = parseRasterDataUri(src)
     const right = left + width
     const bottom = top + height
-    if (!match || ![left, top, right, bottom].every(Number.isFinite)
+    if (!parsed || ![left, top, right, bottom].every(Number.isFinite)
       || left < 0 || top < 0 || width <= 0 || height <= 0 || right > x.max || bottom > y.max) continue
-    const format = match[1].toLowerCase()
-    const extension = format === 'jpg' ? 'jpeg' : format
-    if (extension !== 'png' && extension !== 'gif' && extension !== 'jpeg') continue
-    const id = workbook.addImage({ extension, base64: match[2] })
+    const id = workbook.addImage({ extension: parsed.format, base64: parsed.base64 })
     worksheet.addImage(id, { tl: anchor(left, top), br: anchor(right, bottom), editAs: 'oneCell' })
   }
 }
