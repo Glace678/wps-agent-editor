@@ -1,5 +1,21 @@
 import type { PdfNormalizedQuad, PdfNormalizedRect, PdfRotation } from './mupdf-protocol'
+import { withPdfHandles } from './worker/handles'
 import { PdfWorkerError, mupdf } from './mupdf-engine'
+
+export function normalizePdfRotation(value: number): PdfRotation {
+  if (!Number.isFinite(value)) return 0
+  const normalized = ((Math.round(value / 90) * 90) % 360 + 360) % 360
+  if (normalized === 90 || normalized === 180 || normalized === 270) return normalized
+  return 0
+}
+
+export function getPageRotation(page: InstanceType<typeof mupdf.PDFPage>): PdfRotation {
+  return withPdfHandles((own) => {
+    const rotateObj = own(own(page.getObject()).getInheritable('Rotate'))
+    const rawRotate = rotateObj.isNumber() ? rotateObj.asNumber() : 0
+    return normalizePdfRotation(rawRotate)
+  })
+}
 
 export function pageBounds(page: InstanceType<typeof mupdf.PDFPage>): [number, number, number, number] {
   const bounds = page.getBounds('CropBox')

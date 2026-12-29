@@ -7,15 +7,17 @@ import type {
   PdfNormalizedRect,
   PdfNoteAnnotationRecord,
   PdfReviewAnnotationPatch,
+  PdfRotation,
   PdfTextAnnotationRecord,
 } from './mupdf-protocol'
 import { DEFAULT_MAX_JOURNAL_STEPS, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, sanitizeHexColor } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { detectImageMime } from './pdf-image-header'
 import { PdfWorkerError, mupdf, trimStore, type OpenDocumentState } from './mupdf-engine'
-import { denormalizeQuad, denormalizeRect, pageBounds } from './mupdf-geometry'
-import { checkpointDocumentJournal, findAnnotationOnPage, findEditableAnnotation, getJournalStepCount, invalidateAnnotationIndex, isAnnotationIndexReady, readWaeRecord } from './mupdf-annotations'
-import { applyStampAppearance, applyTextAppearance, reorientExistingAnnotationAppearance, updateStampAppearanceRect } from './mupdf-appearance'
+import { denormalizeQuad, denormalizeRect, getPageRotation, normalizePdfRotation, pageBounds } from './mupdf-geometry'
+import { checkpointDocumentJournal, findAnnotationOnPage, findEditableAnnotation, getJournalStepCount, invalidateAnnotationIndex, isAnnotationIndexReady, readWaeRecord, writeMetadata } from './mupdf-annotations'
+import { applyStampAppearance, applyTextAppearance, updateStampAppearanceRect, updateTextAppearanceRect } from './mupdf-appearance'
+import { collectWaeAnnotationIds, graftPagesWithAnnotations } from './mupdf-graft'
 import { removeTargetedPageImage } from './mupdf-image-delete'
 
 /**
@@ -80,21 +82,134 @@ function withStashedPageAnnotations(
   }
 }
 
+export function maybeCheckpointDocumentJournal(state: OpenDocumentState): boolean {
+  if ((state.journalCheckpointDeferDepth ?? 0) > 0) return false
+  const maxSteps = state.maxJournalSteps ?? DEFAULT_MAX_JOURNAL_STEPS
+  if (
+    Number.isFinite(maxSteps)
+    && maxSteps > 0
+    && getJournalStepCount(state) >= maxSteps
+  ) {
+    return checkpointDocumentJournal(state, { markSaved: false })
+  }
+  return false
+}
+
+export function beginJournalBatch(state: OpenDocumentState): void {
+  const prevDepth = state.journalCheckpointDeferDepth ?? 0
+  state.journalCheckpointDeferDepth = prevDepth + 1
+  if (prevDepth === 0) {
+    state.journalBatchOperationOpen = false
+    state.journalBatchStartPosition = state.journalEnabled && typeof state.document.getJournal === 'function'
+      ? state.document.getJournal().position
+      : 0
+  }
+}
+
+export function endJournalBatch(state: OpenDocumentState): boolean {
+  const depth = state.journalCheckpointDeferDepth ?? 0
+  if (depth > 0) {
+    state.journalCheckpointDeferDepth = depth - 1
+  }
+  if ((state.journalCheckpointDeferDepth ?? 0) === 0) {
+    if (state.journalBatchOperationOpen) {
+      state.document.endOperation()
+      state.journalBatchOperationOpen = false
+      state.hasSelectableText = 'unknown'
+      state.selectableTextProbedThroughPage = 0
+    }
+    state.journalBatchStartPosition = undefined
+    return maybeCheckpointDocumentJournal(state)
+  }
+  return false
+}
+
+export function undoJournalOperation(
+  state: OpenDocumentState,
+  options?: { discardRedo?: boolean; rollbackActiveBatch?: boolean },
+): { batchRolledBack: boolean } {
+  if (!state.journalEnabled) {
+    throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
+  }
+  let batchRolledBack = false
+  if (options?.rollbackActiveBatch && state.journalBatchOperationOpen) {
+    state.document.endOperation()
+    state.journalBatchOperationOpen = false
+    batchRolledBack = true
+  }
+  if (!state.document.canUndo()) {
+    throw new PdfWorkerError('nothing-to-undo', 'There are no edits to undo')
+  }
+  state.document.undo()
+  state.hasSelectableText = 'unknown'
+  state.selectableTextProbedThroughPage = 0
+  if (options?.discardRedo && typeof state.document.getJournal === 'function') {
+    state.maxJournalRedoPosition = state.document.getJournal().position
+  }
+  return { batchRolledBack }
+}
+
+export type PdfWritePermission = 'annotate' | 'edit' | 'assemble'
+
+const WRITE_PERMISSION_ERRORS: Record<PdfWritePermission, { code: string; message: string }> = {
+  annotate: {
+    code: 'annotation-denied',
+    message: 'This PDF does not permit annotation changes',
+  },
+  edit: {
+    code: 'edit-denied',
+    message: 'This PDF does not permit content modifications',
+  },
+  assemble: {
+    code: 'assemble-denied',
+    message: 'This PDF does not permit page assembly or structural changes',
+  },
+}
+
 export function withOperation(
   state: OpenDocumentState,
   name: string,
   operation: () => void,
+  requiredPermission: PdfWritePermission | readonly PdfWritePermission[] = 'annotate',
 ): void {
-  if (!state.journalEnabled || !state.document.hasPermission('annotate')) {
-    throw new PdfWorkerError('annotation-denied', 'This PDF does not permit annotation changes')
+  const required: readonly PdfWritePermission[] = Array.isArray(requiredPermission)
+    ? requiredPermission
+    : [requiredPermission]
+  if (required.length === 0) {
+    if (!state.journalEnabled) {
+      throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
+    }
+  } else {
+    for (const permission of required) {
+      if (!state.journalEnabled || !state.document.hasPermission(permission)) {
+        const denied = WRITE_PERMISSION_ERRORS[permission]
+        throw new PdfWorkerError(denied.code, denied.message)
+      }
+    }
   }
-  const previousPosition = typeof state.document.getJournal === 'function'
-    ? state.document.getJournal().position
-    : 0
+  const canReadJournal = !state.journalBatchOperationOpen && typeof state.document.getJournal === 'function'
+  const previousJournal = canReadJournal
+    ? state.document.getJournal()
+    : null
+  const previousPosition = previousJournal?.position ?? (state.journalBatchStartPosition ?? 0)
+  const previousStepCount = previousJournal?.steps.length ?? previousPosition
+  const inBatch = (state.journalCheckpointDeferDepth ?? 0) > 0
+  let openedBatchOperation = false
+  if (inBatch && !state.journalBatchOperationOpen) {
+    state.document.beginOperation('Agent batch')
+    state.journalBatchOperationOpen = true
+    openedBatchOperation = true
+  }
   state.document.beginOperation(name)
   try {
     operation()
     state.document.endOperation()
+    state.maxJournalRedoPosition = null
+    state.hasSelectableText = 'unknown'
+    state.selectableTextProbedThroughPage = 0
+    if (previousPosition < previousStepCount) {
+      state.journalEpoch = (state.journalEpoch ?? 0) + 1
+    }
     if (
       state.savedJournalPosition !== undefined
       && state.savedJournalPosition !== null
@@ -104,25 +219,66 @@ export function withOperation(
     }
   } catch (error) {
     state.document.abandonOperation()
+    if (openedBatchOperation && state.journalBatchOperationOpen) {
+      state.document.abandonOperation()
+      state.journalBatchOperationOpen = false
+    }
+    state.hasSelectableText = 'unknown'
+    state.selectableTextProbedThroughPage = 0
+    const currentStepCount = !state.journalBatchOperationOpen && typeof state.document.getJournal === 'function'
+      ? state.document.getJournal().steps.length
+      : previousStepCount
+    if (currentStepCount < previousStepCount) {
+      state.journalEpoch = (state.journalEpoch ?? 0) + 1
+    }
     if (
       state.savedJournalPosition !== undefined
       && state.savedJournalPosition !== null
-      && typeof state.document.getJournal === 'function'
-      && state.document.getJournal().steps.length < state.savedJournalPosition
+      && currentStepCount < state.savedJournalPosition
     ) {
       state.savedJournalPosition = null
     }
     invalidateAnnotationIndex(state)
     throw error
   }
-  const maxSteps = state.maxJournalSteps ?? DEFAULT_MAX_JOURNAL_STEPS
-  if (
-    !state.encrypted
-    && Number.isFinite(maxSteps)
-    && maxSteps > 0
-    && getJournalStepCount(state) >= maxSteps
-  ) {
-    checkpointDocumentJournal(state, { markSaved: false })
+  maybeCheckpointDocumentJournal(state)
+}
+
+function openValidatedPdfImage(
+  imageData: ArrayBuffer,
+  expectedMimeType: PdfImageAnnotationRecord['mimeType'],
+): InstanceType<typeof mupdf.Image> {
+  if (imageData.byteLength === 0 || imageData.byteLength > MAX_IMAGE_BYTES) {
+    throw new PdfWorkerError('image-too-large', 'Images must be no larger than 25 MiB')
+  }
+  const detectedType = detectImageMime(new Uint8Array(imageData))
+  if (!detectedType || detectedType !== expectedMimeType) {
+    throw new PdfWorkerError('invalid-image', 'The image MIME type does not match its file signature')
+  }
+  const image = new mupdf.Image(imageData)
+  try {
+    if (image.getWidth() * image.getHeight() > MAX_IMAGE_PIXELS) {
+      throw new PdfWorkerError('image-too-large', 'Images must contain no more than 40 million pixels')
+    }
+    return image
+  } catch (error) {
+    destroyObject(image)
+    throw error
+  }
+}
+
+function attachImageStamp(
+  state: OpenDocumentState,
+  page: InstanceType<typeof mupdf.PDFPage>,
+  record: PdfImageAnnotationRecord,
+  image: InstanceType<typeof mupdf.Image>,
+): void {
+  const annotation = page.createAnnotation('Stamp')
+  try {
+    annotation.setName(`WAE:${record.id}`)
+    applyStampAppearance(state, page, annotation, record, image)
+  } finally {
+    destroyObject(annotation)
   }
 }
 
@@ -131,32 +287,16 @@ export function createImageAnnotation(
   record: PdfImageAnnotationRecord,
   imageData: ArrayBuffer,
 ): void {
-  if (imageData.byteLength === 0 || imageData.byteLength > MAX_IMAGE_BYTES) {
-    throw new PdfWorkerError('image-too-large', 'Images must be no larger than 25 MiB')
-  }
-  const detectedType = detectImageMime(new Uint8Array(imageData))
-  if (!detectedType || detectedType !== record.mimeType) {
-    throw new PdfWorkerError('invalid-image', 'The image MIME type does not match its file signature')
-  }
-  const page = state.document.loadPage(record.pageIndex)
+  const image = openValidatedPdfImage(imageData, record.mimeType)
   try {
-    const image = new mupdf.Image(imageData)
+    const page = state.document.loadPage(record.pageIndex)
     try {
-      if (image.getWidth() * image.getHeight() > MAX_IMAGE_PIXELS) {
-        throw new PdfWorkerError('image-too-large', 'Images must contain no more than 40 million pixels')
-      }
-      const annotation = page.createAnnotation('Stamp')
-      try {
-        annotation.setName(`WAE:${record.id}`)
-        applyStampAppearance(state, page, annotation, record, image)
-      } finally {
-        destroyObject(annotation)
-      }
+      attachImageStamp(state, page, record, image)
     } finally {
-      destroyObject(image)
+      destroyObject(page)
     }
   } finally {
-    destroyObject(page)
+    destroyObject(image)
   }
 }
 
@@ -273,7 +413,19 @@ export function updateAnnotationGeometry(
   if (!located) throw new PdfWorkerError('annotation-not-found', 'The annotation no longer exists')
   try {
     if (record.type === 'text') {
-      applyTextAppearance(state, located.page, located.annotation, record)
+      const pageRotation = getPageRotation(located.page)
+      const existing = record.appearanceRotation === undefined
+        ? readWaeRecord(located.page, located.pageIndex, located.annotation, false)
+        : null
+      const appearanceRotation = record.appearanceRotation ?? existing?.appearanceRotation ?? pageRotation
+      if (appearanceRotation !== pageRotation) {
+        updateTextAppearanceRect(state, located.page, located.annotation, {
+          ...record,
+          appearanceRotation,
+        })
+      } else {
+        applyTextAppearance(state, located.page, located.annotation, record)
+      }
     } else if (record.type === 'image') {
       updateStampAppearanceRect(state, located.page, located.annotation, record)
     } else if (located.annotation.hasRect()) {
@@ -286,6 +438,18 @@ export function updateAnnotationGeometry(
     destroyObject(located.annotation)
     destroyObject(located.page)
   }
+}
+
+function resolveExistingTextAppearanceRotation(
+  page: InstanceType<typeof mupdf.PDFPage>,
+  pageIndex: number,
+  annotation: InstanceType<typeof mupdf.PDFAnnotation>,
+  record: PdfTextAnnotationRecord,
+): PdfTextAnnotationRecord {
+  if (record.appearanceRotation !== undefined) return record
+  const existing = readWaeRecord(page, pageIndex, annotation, false)
+  if (existing?.appearanceRotation === undefined) return record
+  return { ...record, appearanceRotation: existing.appearanceRotation }
 }
 
 export function upsertTextAnnotation(
@@ -302,7 +466,8 @@ export function upsertTextAnnotation(
       const existing = findAnnotationOnPage(page, record.pageIndex, record.id)
       if (existing) {
         try {
-          applyTextAppearance(state, page, existing, record, fontData, auxFonts)
+          const resolved = resolveExistingTextAppearanceRotation(page, record.pageIndex, existing, record)
+          applyTextAppearance(state, page, existing, resolved, fontData, auxFonts)
         } finally {
           destroyObject(existing)
         }
@@ -325,7 +490,8 @@ export function upsertTextAnnotation(
   const located = findEditableAnnotation(state, record.id, record.pageIndex)
   if (located) {
     try {
-      applyTextAppearance(state, located.page, located.annotation, record, fontData, auxFonts)
+      const resolved = resolveExistingTextAppearanceRotation(located.page, located.pageIndex, located.annotation, record)
+      applyTextAppearance(state, located.page, located.annotation, resolved, fontData, auxFonts)
       return located.pageIndex
     } finally {
       destroyObject(located.annotation)
@@ -490,18 +656,8 @@ export function replacePageImage(
   if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= state.document.countPages()) {
     throw new PdfWorkerError('invalid-page', 'The requested PDF page is out of range')
   }
-  if (imageData.byteLength === 0 || imageData.byteLength > MAX_IMAGE_BYTES) {
-    throw new PdfWorkerError('image-too-large', 'Images must be no larger than 25 MiB')
-  }
-  const detectedType = detectImageMime(new Uint8Array(imageData))
-  if (!detectedType || detectedType !== record.mimeType) {
-    throw new PdfWorkerError('invalid-image', 'The image MIME type does not match its file signature')
-  }
-  const image = new mupdf.Image(imageData)
+  const image = openValidatedPdfImage(imageData, record.mimeType)
   try {
-    if (image.getWidth() * image.getHeight() > MAX_IMAGE_PIXELS) {
-      throw new PdfWorkerError('image-too-large', 'Images must contain no more than 40 million pixels')
-    }
     // Use targeted content-stream removal + annotation stashing (#300) so overlapping
     // WAE notes/stamps and adjacent embedded images are never destroyed.
     removeTargetedPageImage(state, pageIndex, rect, withStashedPageAnnotations)
@@ -512,19 +668,50 @@ export function replacePageImage(
         ...record,
         pageIndex,
       }
-      const annotation = page.createAnnotation('Stamp')
-      try {
-        annotation.setName(`WAE:${normalizedRecord.id}`)
-        // Build rotated-page-safe appearance stream (#287).
-        applyStampAppearance(state, page, annotation, normalizedRecord, image)
-      } finally {
-        destroyObject(annotation)
-      }
+      attachImageStamp(state, page, normalizedRecord, image)
     } finally {
       destroyObject(page)
     }
   } finally {
     destroyObject(image)
+  }
+}
+
+export function replaceImageAnnotation(
+  state: OpenDocumentState,
+  record: PdfImageAnnotationRecord,
+  imageData: ArrayBuffer,
+): number {
+  if (imageData.byteLength === 0 || imageData.byteLength > MAX_IMAGE_BYTES) {
+    throw new PdfWorkerError('image-too-large', 'Images must be no larger than 25 MiB')
+  }
+  const detectedType = detectImageMime(new Uint8Array(imageData))
+  if (!detectedType || detectedType !== record.mimeType) {
+    throw new PdfWorkerError('invalid-image', 'The image MIME type does not match its file signature')
+  }
+  const located = findEditableAnnotation(state, record.id, record.pageIndex)
+  if (!located) throw new PdfWorkerError('annotation-not-found', 'The annotation no longer exists')
+  try {
+    if (located.annotation.getType() !== 'Stamp') {
+      throw new PdfWorkerError('invalid-annotation', 'Only image annotations can be replaced')
+    }
+    const image = new mupdf.Image(imageData)
+    try {
+      if (image.getWidth() * image.getHeight() > MAX_IMAGE_PIXELS) {
+        throw new PdfWorkerError('image-too-large', 'Images must contain no more than 40 million pixels')
+      }
+      const normalizedRecord: PdfImageAnnotationRecord = {
+        ...record,
+        pageIndex: located.pageIndex,
+      }
+      applyStampAppearance(state, located.page, located.annotation, normalizedRecord, image)
+      return located.pageIndex
+    } finally {
+      destroyObject(image)
+    }
+  } finally {
+    destroyObject(located.annotation)
+    destroyObject(located.page)
   }
 }
 
@@ -552,22 +739,26 @@ export function rotatePages(
     }
   }
   for (const pageIndex of unique) {
+    let previousRotation: PdfRotation = 0
     withPdfHandles((own) => {
       const pageObj = own(state.document.findPage(pageIndex))
       const rotateObj = own(pageObj.getInheritable('Rotate'))
       const current = rotateObj.isNumber() ? rotateObj.asNumber() : 0
+      previousRotation = normalizePdfRotation(current)
       const next = (((current + delta) % 360) + 360) % 360
       pageObj.put('Rotate', own(state.document.newInteger(next)))
     })
-    // Re-orient existing WAE annotation appearances on this page for the new /Rotate.
+    // Keep each existing WAE annotation's PDF user-space /Rect and /AP /N
+    // unchanged so MuPDF rotates it naturally with /Rotate, and synchronize
+    // only WAE.Payload.rect (preserving appearanceRotation) to the new visual rect.
     const page = state.document.loadPage(pageIndex)
     try {
       const annotations = page.getAnnotations()
       try {
         for (const annotation of annotations) {
-          const record = readWaeRecord(page, pageIndex, annotation, false)
-          if (record && (record.type === 'text' || record.type === 'image')) {
-            reorientExistingAnnotationAppearance(state, page, annotation, record)
+          const record = readWaeRecord(page, pageIndex, annotation, false, previousRotation)
+          if (record) {
+            writeMetadata(state, annotation, record)
           }
         }
       } finally {
@@ -613,6 +804,12 @@ export function insertBlankPage(
   withPdfHandles((own) => {
     const resources = own(state.document.newDictionary())
     const pageObj = own(state.document.addPage([0, 0, pageWidth, pageHeight], 0, resources, ''))
+    const cropBox = own(state.document.newArray())
+    cropBox.push(own(state.document.newReal(0)))
+    cropBox.push(own(state.document.newReal(0)))
+    cropBox.push(own(state.document.newReal(pageWidth)))
+    cropBox.push(own(state.document.newReal(pageHeight)))
+    pageObj.put('CropBox', cropBox)
     state.document.insertPage(index, pageObj)
   })
   invalidateAnnotationIndex(state)
@@ -647,6 +844,59 @@ export function deletePages(
   invalidateAnnotationIndex(state)
 }
 
+function materializeInheritedPageAttributes(
+  document: InstanceType<typeof mupdf.PDFDocument>,
+  pageObj: InstanceType<typeof mupdf.PDFObject>,
+  own: <V extends { destroy(): void }>(handle: V) => V,
+): void {
+  const directMediaBox = own(pageObj.get('MediaBox'))
+  if (directMediaBox.isNull()) {
+    const inheritedMediaBox = own(pageObj.getInheritable('MediaBox'))
+    if (!inheritedMediaBox.isNull()) {
+      pageObj.put('MediaBox', inheritedMediaBox)
+    }
+  }
+
+  const directCropBox = own(pageObj.get('CropBox'))
+  if (directCropBox.isNull()) {
+    const inheritedCropBox = own(pageObj.getInheritable('CropBox'))
+    if (!inheritedCropBox.isNull()) {
+      pageObj.put('CropBox', inheritedCropBox)
+    } else {
+      const effectiveMediaBox = own(pageObj.get('MediaBox'))
+      if (!effectiveMediaBox.isNull()) {
+        pageObj.put('CropBox', effectiveMediaBox)
+      }
+    }
+  }
+
+  const directRotate = own(pageObj.get('Rotate'))
+  if (directRotate.isNull()) {
+    const inheritedRotate = own(pageObj.getInheritable('Rotate'))
+    const rotation = inheritedRotate.isNumber() ? inheritedRotate.asNumber() : 0
+    pageObj.put('Rotate', own(document.newInteger(rotation)))
+  }
+
+  const directResources = own(pageObj.get('Resources'))
+  if (directResources.isNull()) {
+    const inheritedResources = own(pageObj.getInheritable('Resources'))
+    if (!inheritedResources.isNull()) {
+      if (!inheritedResources.isIndirect() && inheritedResources.isDictionary()) {
+        const copiedResources = own(document.newDictionary())
+        inheritedResources.forEach((value, key) => {
+          const ownedValue = own(value)
+          if (typeof key === 'string') {
+            copiedResources.put(key, ownedValue)
+          }
+        })
+        pageObj.put('Resources', copiedResources)
+      } else {
+        pageObj.put('Resources', inheritedResources)
+      }
+    }
+  }
+}
+
 export function reorderPages(
   state: OpenDocumentState,
   order: number[],
@@ -669,6 +919,7 @@ export function reorderPages(
     if (currentPos === targetPos) continue
     withPdfHandles((own) => {
       const pageObj = own(state.document.findPage(currentPos))
+      materializeInheritedPageAttributes(state.document, pageObj, own)
       state.document.insertPage(targetPos, pageObj)
       state.document.deletePage(currentPos + 1)
     })
@@ -685,6 +936,9 @@ export function mergePdf(
   data: ArrayBuffer,
   insertAt?: number,
 ): void {
+  if (!state.document.hasPermission('assemble')) {
+    throw new PdfWorkerError('assemble-denied', 'This PDF does not allow assembling or merging pages')
+  }
   if (!(data instanceof ArrayBuffer) || data.byteLength === 0) {
     throw new PdfWorkerError('invalid-pdf', 'The PDF file to merge is empty or invalid')
   }
@@ -703,19 +957,35 @@ export function mergePdf(
     )
   }
   try {
-    if (sourceDoc.needsPassword()) {
+    const needsPassword = sourceDoc.needsPassword()
+    const encryption = needsPassword
+      ? undefined
+      : sourceDoc.getMetaData(mupdf.Document.META_ENCRYPTION)?.trim().toLowerCase()
+    if (needsPassword || (encryption && encryption !== 'none')) {
       throw new PdfWorkerError('password-required', 'Encrypted PDFs cannot be merged directly')
+    }
+    if (!sourceDoc.hasPermission('copy') || !sourceDoc.hasPermission('assemble')) {
+      throw new PdfWorkerError(
+        'copy-not-permitted',
+        'This PDF does not allow copying or assembling pages for merge',
+      )
     }
     const sourceCount = sourceDoc.countPages()
     if (sourceCount <= 0) {
       throw new PdfWorkerError('invalid-pdf', 'The selected PDF has no pages to merge')
     }
-    for (let i = 0; i < sourceCount; i += 1) {
-      state.document.graftPage(targetIndex + i, sourceDoc, i)
-      if ((i + 1) % MERGE_GRAFT_SHRINK_INTERVAL === 0) {
-        trimStore(0)
-      }
-    }
+    const usedWaeIds = collectWaeAnnotationIds(state.document)
+    const pages = Array.from({ length: sourceCount }, (_, i) => ({
+      sourcePageIndex: i,
+      destPageIndex: targetIndex + i,
+    }))
+    graftPagesWithAnnotations({
+      destDoc: state.document,
+      sourceDoc,
+      pages,
+      shrinkInterval: MERGE_GRAFT_SHRINK_INTERVAL,
+      usedWaeIds,
+    })
   } finally {
     destroyObject(sourceDoc)
     trimStore(0)

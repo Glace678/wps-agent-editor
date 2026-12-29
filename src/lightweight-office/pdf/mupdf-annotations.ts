@@ -1,6 +1,7 @@
-import type {
-  PdfAnnotationRecord,
-  PdfExternalAnnotationRecord,
+import {
+  isPdfImageMimeType,
+  type PdfAnnotationRecord,
+  type PdfExternalAnnotationRecord,
   PdfExternalAnnotationSubtype,
   PdfImageAnnotationRecord,
   PdfMarkupAnnotationRecord,
@@ -10,14 +11,15 @@ import type {
   PdfNoteAnnotationRecord,
   PdfOpenResult,
   PdfPageInfo,
+  PdfRotation,
   PdfStampPreviewResult,
   PdfTextAnnotationRecord,
   PdfTextSpan,
 } from './mupdf-protocol'
-import { DEFAULT_SAVE_CHECKPOINT_JOURNAL_STEPS, parseWaePayload, readPdfObjectString, sanitizeHexColor, sanitizeLineSpans, validFontDescriptor, validNormalizedRect, WAE_METADATA_VERSION, WAE_NAME_PATTERN } from './worker/wae-limits'
+import { DEFAULT_SAVE_CHECKPOINT_JOURNAL_STEPS, parseWaePayload, readPdfObjectString, sanitizeAppearanceRotation, sanitizeHexColor, sanitizeLineSpans, validFontDescriptor, validNormalizedRect, WAE_METADATA_VERSION, WAE_NAME_PATTERN } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { PdfWorkerError, copyArrayBuffer, mupdf, requireAuthenticated, trimStore, type LocatedAnnotation, type OpenDocumentState } from './mupdf-engine'
-import { normalizeQuad, normalizeRect, pageBounds } from './mupdf-geometry'
+import { getPageRotation, normalizeQuad, normalizeRect, pageBounds } from './mupdf-geometry'
 
 export type ImagePreviewSelection = boolean | ReadonlySet<string>
 
@@ -46,7 +48,8 @@ export function readWaeRecord(
   pageIndex: number,
   annotation: InstanceType<typeof mupdf.PDFAnnotation>,
   includeImagePreview: ImagePreviewSelection,
-): PdfAnnotationRecord | null {
+  fallbackAppearanceRotation?: PdfRotation,
+): PdfTextAnnotationRecord | PdfImageAnnotationRecord | null {
   const match = WAE_NAME_PATTERN.exec(annotation.getName())
   if (!match) return null
 
@@ -65,6 +68,9 @@ export function readWaeRecord(
       if (payload.id !== match[1] || !validNormalizedRect(payload.rect)) return null
 
       const rect = normalizeRect(page, annotation.getRect())
+      const appearanceRotation = sanitizeAppearanceRotation(payload.appearanceRotation)
+        ?? fallbackAppearanceRotation
+        ?? getPageRotation(page)
       if (kind === 'Text' && annotation.getType() === 'FreeText' && validFontDescriptor(payload.font)) {
         const color = sanitizeHexColor(payload.color, '#000000')
         const contents = annotation.getContents()
@@ -96,19 +102,19 @@ export function readWaeRecord(
             ? payload.letterSpacingPt : undefined,
           underline: payload.underline === true,
           color,
+          appearanceRotation,
         }
       }
 
       if (kind === 'Image' && annotation.getType() === 'Stamp') {
-        const mimeType = payload.mimeType === 'image/jpeg' || payload.mimeType === 'image/webp'
-          ? payload.mimeType
-          : 'image/png'
+        const mimeType = isPdfImageMimeType(payload.mimeType) ? payload.mimeType : 'image/png'
         const result: PdfImageAnnotationRecord = {
           id: match[1],
           type: 'image',
           pageIndex,
           rect,
           mimeType,
+          appearanceRotation,
         }
         const shouldIncludePreview = includeImagePreview === true
           || (includeImagePreview !== false && includeImagePreview.has(match[1]))
@@ -258,73 +264,87 @@ export function readAnnotationRecord(
     } catch {
       // Ignore missing author property.
     }
-
-    const waeMatch = WAE_NAME_PATTERN.exec(annotation.getName())
-    if (waeMatch && subtype !== 'FreeText') {
-      const markupType = subtypeToWaeMarkupType(subtype)
-      if (markupType) {
-        const fallbackQuad: PdfNormalizedQuad = [
-          rect.x, rect.y,
-          rect.x + rect.width, rect.y,
-          rect.x, rect.y + rect.height,
-          rect.x + rect.width, rect.y + rect.height,
-        ]
-        const record: PdfMarkupAnnotationRecord = {
-          id: waeMatch[1],
-          type: markupType,
-          pageIndex,
-          rect,
-          quadPoints: quadPoints && quadPoints.length > 0 ? quadPoints : [fallbackQuad],
-          color,
-          opacity,
-          contents,
-          ...(author ? { author } : {}),
-          origin: 'wae',
-        }
-        return record
-      }
-      if (subtype === 'Text') {
-        let icon: string | undefined
-        try {
-          const rawIcon = annotation.getIcon?.()?.trim()
-          if (rawIcon) icon = rawIcon
-        } catch {
-          // Ignore missing icon property.
-        }
-        const record: PdfNoteAnnotationRecord = {
-          id: waeMatch[1],
-          type: 'note',
-          pageIndex,
-          rect,
-          ...(quadPoints ? { quadPoints } : {}),
-          color,
-          opacity,
-          contents,
-          ...(author ? { author } : {}),
-          ...(icon ? { icon } : {}),
-          origin: 'wae',
-        }
-        return record
-      }
-    }
-
-    const externalRecord: PdfExternalAnnotationRecord = {
-      id: stableExternalAnnotationId(pageIndex, annotation, annotIndex),
-      type: 'external',
-      subtype,
-      pageIndex,
-      rect,
-      ...(quadPoints ? { quadPoints } : {}),
-      color,
-      opacity,
-      contents,
-      ...(author ? { author } : {}),
-      origin: 'external',
-    }
-    return externalRecord
+    return buildReviewOrExternalRecord(pageIndex, annotation, annotIndex, subtype, rect, quadPoints, color, opacity, contents, author)
   } catch {
     return null
   }
+}
+
+function buildReviewOrExternalRecord(
+  pageIndex: number,
+  annotation: InstanceType<typeof mupdf.PDFAnnotation>,
+  annotIndex: number,
+  subtype: PdfExternalAnnotationSubtype,
+  rect: PdfAnnotationRecord['rect'],
+  quadPoints: PdfNormalizedQuad[] | undefined,
+  color: string,
+  opacity: number,
+  contents: string,
+  author: string | undefined,
+): PdfAnnotationRecord {
+  const waeMatch = WAE_NAME_PATTERN.exec(annotation.getName())
+  if (waeMatch && subtype !== 'FreeText') {
+    const markupType = subtypeToWaeMarkupType(subtype)
+    if (markupType) {
+      const fallbackQuad: PdfNormalizedQuad = [
+        rect.x, rect.y,
+        rect.x + rect.width, rect.y,
+        rect.x, rect.y + rect.height,
+        rect.x + rect.width, rect.y + rect.height,
+      ]
+      const record: PdfMarkupAnnotationRecord = {
+        id: waeMatch[1],
+        type: markupType,
+        pageIndex,
+        rect,
+        quadPoints: quadPoints && quadPoints.length > 0 ? quadPoints : [fallbackQuad],
+        color,
+        opacity,
+        contents,
+        ...(author ? { author } : {}),
+        origin: 'wae',
+      }
+      return record
+    }
+    if (subtype === 'Text') {
+      let icon: string | undefined
+      try {
+        const rawIcon = annotation.getIcon?.()?.trim()
+        if (rawIcon) icon = rawIcon
+      } catch {
+        // Ignore missing icon property.
+      }
+      const record: PdfNoteAnnotationRecord = {
+        id: waeMatch[1],
+        type: 'note',
+        pageIndex,
+        rect,
+        ...(quadPoints ? { quadPoints } : {}),
+        color,
+        opacity,
+        contents,
+        ...(author ? { author } : {}),
+        ...(icon ? { icon } : {}),
+        origin: 'wae',
+      }
+      return record
+    }
+  }
+
+  const externalRecord: PdfExternalAnnotationRecord = {
+    id: stableExternalAnnotationId(pageIndex, annotation, annotIndex),
+    type: 'external',
+    subtype,
+    pageIndex,
+    rect,
+    ...(quadPoints ? { quadPoints } : {}),
+    color,
+    opacity,
+    contents,
+    ...(author ? { author } : {}),
+    origin: 'external',
+  }
+  return externalRecord
 }
 
 /** Collect active WAE text annotations for a single already-loaded page (no image previews). */
@@ -520,6 +540,7 @@ function inspectDocumentPages(state: OpenDocumentState): {
           index: pageIndex,
           width: bounds[2] - bounds[0],
           height: bounds[3] - bounds[1],
+          rotation: getPageRotation(page),
         })
         if (!hasSignatures) {
           const widgets = page.getWidgets()
@@ -574,6 +595,7 @@ export function listPages(state: OpenDocumentState): PdfPageInfo[] {
         index: pageIndex,
         width: bounds[2] - bounds[0],
         height: bounds[3] - bounds[1],
+        rotation: getPageRotation(page),
       })
     } finally {
       destroyObject(page)
@@ -583,19 +605,39 @@ export function listPages(state: OpenDocumentState): PdfPageInfo[] {
 }
 
 export function getJournalStepCount(state: OpenDocumentState): number {
-  if (!state.journalEnabled || typeof state.document.getJournal !== 'function') return 0
+  if (!state.journalEnabled || state.journalBatchOperationOpen || typeof state.document.getJournal !== 'function') {
+    return 0
+  }
   return state.document.getJournal().steps.length
+}
+
+export function canRedoJournal(state: OpenDocumentState): boolean {
+  if (!state.journalEnabled || state.journalBatchOperationOpen || typeof state.document.canRedo !== 'function') {
+    return false
+  }
+  if (!state.document.canRedo()) return false
+  if (
+    typeof state.maxJournalRedoPosition === 'number'
+    && Number.isFinite(state.maxJournalRedoPosition)
+    && typeof state.document.getJournal === 'function'
+  ) {
+    return state.document.getJournal().position < state.maxJournalRedoPosition
+  }
+  return true
 }
 
 export function journalState(state: OpenDocumentState): Pick<PdfMutationResult, 'canUndo' | 'canRedo' | 'dirty'> {
   if (!state.journalEnabled || typeof state.document.getJournal !== 'function') {
     return { canUndo: false, canRedo: false, dirty: false }
   }
+  if (state.journalBatchOperationOpen) {
+    return { canUndo: true, canRedo: false, dirty: true }
+  }
   const journal = state.document.getJournal()
   const savedPosition = state.savedJournalPosition === undefined ? 0 : state.savedJournalPosition
   return {
     canUndo: typeof state.document.canUndo === 'function' ? state.document.canUndo() : false,
-    canRedo: typeof state.document.canRedo === 'function' ? state.document.canRedo() : false,
+    canRedo: canRedoJournal(state),
     dirty: savedPosition === null ? true : journal.position !== savedPosition,
   }
 }
@@ -616,25 +658,40 @@ export interface CheckpointJournalOptions {
  * destroying the previous handle, invalidating the annotation index, and
  * trimming the shared MuPDF store.
  *
- * Encrypted documents are skipped to avoid altering encryption parameters.
+ * Encrypted documents preserve encryption via `encrypt=keep` and must
+ * re-authenticate cleanly before swapping the live document handle.
  */
 export function checkpointDocumentJournal(
   state: OpenDocumentState,
   options?: CheckpointJournalOptions,
 ): boolean {
-  if (!state.journalEnabled || state.encrypted) return false
+  if (!state.journalEnabled) return false
   let ownedBuffer: InstanceType<typeof mupdf.Buffer> | undefined
   let replacement: InstanceType<typeof mupdf.PDFDocument> | undefined
   try {
+    const saveOptions = state.encrypted
+      ? 'compress=yes,compress-fonts=yes,encrypt=keep'
+      : 'compress=yes,compress-fonts=yes'
     const sourceBuffer = options?.serializedBuffer
-      ?? (ownedBuffer = state.document.saveToBuffer('compress=yes,compress-fonts=yes'))
+      ?? (ownedBuffer = state.document.saveToBuffer(saveOptions))
     if (sourceBuffer.length <= 0) return false
     replacement = new mupdf.PDFDocument(sourceBuffer)
+    if (state.encrypted) {
+      const secret = state.password ?? ''
+      if (replacement.authenticatePassword(secret) <= 0) {
+        console.warn('Could not re-authenticate encrypted PDF during journal checkpoint')
+        destroyObject(replacement)
+        replacement = undefined
+        return false
+      }
+    }
     replacement.enableJournal()
     const previous = state.document
     state.document = replacement
     replacement = undefined
+    state.journalEpoch = (state.journalEpoch ?? 0) + 1
     state.savedJournalPosition = options?.markSaved ? 0 : null
+    state.maxJournalRedoPosition = null
     invalidateAnnotationIndex(state)
     destroyObject(previous)
     trimStore(0)
@@ -648,29 +705,57 @@ export function checkpointDocumentJournal(
   }
 }
 
+export interface MarkDocumentSavedOptions {
+  journalPosition?: number
+  journalEpoch?: number
+}
+
 /**
- * Record that the current document state has been durably written to disk.
- * When the journal has grown past the save checkpoint threshold, checkpoints
- * the journal here (strictly AFTER disk persistence succeeds) to cap WASM RAM.
+ * Record that the document state captured at `journalPosition`/`journalEpoch`
+ * has been durably written to disk. When the journal has grown past the save
+ * checkpoint threshold AND no newer unsaved edits exist beyond `journalPosition`
+ * AND no deferred batch is active, checkpoints the journal here to cap WASM RAM.
  */
-export function markDocumentSaved(state: OpenDocumentState): {
+export function markDocumentSaved(
+  state: OpenDocumentState,
+  options?: MarkDocumentSavedOptions,
+): {
   checkpointed: boolean
   canUndo: boolean
   canRedo: boolean
   dirty: boolean
 } {
-  if (!state.journalEnabled) return { checkpointed: false, ...journalState(state) }
+  if (!state.journalEnabled || typeof state.document.getJournal !== 'function') {
+    return { checkpointed: false, ...journalState(state) }
+  }
+  const journal = state.document.getJournal()
+  const currentPosition = journal.position
+  const currentSteps = journal.steps.length
+  const currentEpoch = state.journalEpoch ?? 0
+
+  const targetPosition = options?.journalPosition ?? currentPosition
+  const targetEpoch = options?.journalEpoch ?? currentEpoch
+
+  const positionValid = Number.isInteger(targetPosition)
+    && targetPosition >= 0
+    && targetPosition <= currentSteps
+  if (targetEpoch !== currentEpoch || !positionValid) {
+    state.savedJournalPosition = null
+    return { checkpointed: false, ...journalState(state) }
+  }
+
   const checkpointThreshold = state.saveCheckpointJournalSteps ?? DEFAULT_SAVE_CHECKPOINT_JOURNAL_STEPS
   if (
-    !state.encrypted
+    currentPosition === targetPosition
+    && (state.journalCheckpointDeferDepth ?? 0) === 0
     && Number.isFinite(checkpointThreshold)
     && checkpointThreshold > 0
-    && getJournalStepCount(state) >= checkpointThreshold
+    && currentSteps >= checkpointThreshold
   ) {
     const checkpointed = checkpointDocumentJournal(state, { markSaved: true })
     if (checkpointed) return { checkpointed: true, ...journalState(state) }
   }
-  state.savedJournalPosition = state.document.getJournal().position
+  state.savedJournalPosition = targetPosition
   return { checkpointed: false, ...journalState(state) }
 }
 
@@ -691,6 +776,10 @@ export function openResult(state: OpenDocumentState): PdfOpenResult {
     needsPassword: false,
     encrypted: state.encrypted,
     canAnnotate: state.journalEnabled && state.document.hasPermission('annotate'),
+    canEdit: state.journalEnabled && state.document.hasPermission('edit'),
+    canAssemble: state.journalEnabled && state.document.hasPermission('assemble'),
+    canPrint: state.document.hasPermission('print') || state.document.hasPermission('print-hq'),
+    canCopy: state.document.hasPermission('copy'),
     hasSignatures: inspected.hasSignatures,
     pages: inspected.pages,
     annotations: inspected.annotations,
@@ -884,11 +973,13 @@ export function writeMetadata(
           ...(record.letterSpacingPt ? { letterSpacingPt: record.letterSpacingPt } : {}),
           underline: record.underline,
           color: record.color,
+          ...(record.appearanceRotation !== undefined ? { appearanceRotation: record.appearanceRotation } : {}),
         }
       : {
           id: record.id,
           rect: record.rect,
           mimeType: record.mimeType,
+          ...(record.appearanceRotation !== undefined ? { appearanceRotation: record.appearanceRotation } : {}),
         }
     const metadata = own(state.document.newDictionary())
     metadata.put('Version', own(state.document.newInteger(WAE_METADATA_VERSION)))
