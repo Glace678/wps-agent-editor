@@ -27,6 +27,7 @@ export type ErrorCode =
   | 'document-request-expired'
   | 'event-backpressure'
   | 'executable-file-blocked'
+  | 'file-conflict'
   | 'file-too-large'
   | 'font-too-large'
   | 'http-error'

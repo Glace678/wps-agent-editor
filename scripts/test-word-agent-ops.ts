@@ -11,6 +11,10 @@ import {
   readWordDocument,
   replaceWordTextEnhanced,
   rollbackWordBatch,
+  truncateWordFallbackText,
+  WORD_MAX_READ_BYTES,
+  WORD_MAX_READ_CHARS,
+  wordStructureIndexCache,
 } from '../src/lightweight-office/agent/word-document-ops'
 
 interface MockTextNode {
@@ -1756,11 +1760,29 @@ const makeLeaf = (name: string, nodeSize = 1): MockBlockNode => ({
     sdStyleList,
     sdDisabledNumPr,
   ])
-  const readRes = readWordDocument({ state: { doc: sdDoc } }) as {
+  const defaultReadRes = readWordDocument({ state: { doc: sdDoc } }) as {
     success: boolean
     content?: string
     outline?: Array<{ blockIndex: number; level: number; text: string }>
-    blocks?: Array<{ blockIndex: number; kind: string; headingLevel?: number; listMarker?: string }>
+    blocks?: unknown
+  }
+  assert.equal(defaultReadRes.success, true)
+  assert.equal(defaultReadRes.blocks, undefined, 'default readWordDocument must omit duplicate blocks payload')
+
+  const readRes = readWordDocument({ state: { doc: sdDoc } }, { includeBlocksMetadata: true }) as {
+    success: boolean
+    content?: string
+    outline?: Array<{ blockIndex: number; level: number; text: string }>
+    blocks?: Array<{
+      blockIndex: number
+      kind: string
+      headingLevel?: number
+      listMarker?: string
+      text?: string
+      headingPath?: string[]
+      contextHash?: string
+      occurrence?: number
+    }>
   }
   assert.equal(readRes.success, true)
   assert.deepEqual(readRes.outline, [
@@ -1774,9 +1796,136 @@ const makeLeaf = (name: string, nodeSize = 1): MockBlockNode => ({
   assert.equal(readRes.blocks?.[4]?.kind, 'listItem')
   assert.equal(readRes.blocks?.[4]?.listMarker, 'a)')
   assert.equal(readRes.blocks?.[5]?.kind, 'paragraph')
+  assert.equal(readRes.blocks?.[2]?.text, undefined, 'lightweight blocks metadata must not duplicate paragraph text')
+  assert.ok((readRes.blocks?.[2]?.contextHash ?? '').length > 0)
   assert.match(readRes.content ?? '', /\[P1 \| H1\] Chapter 1/)
   assert.match(readRes.content ?? '', /\[P3 \| list:1\.\] Direct numPr item/)
   assert.match(readRes.content ?? '', /\[P5 \| list:a\)\] Style-inherited list item/)
+}
+
+// 19. 732-block corpus: WordStructureIndexCache hit, >85% payload reduction on Chapter 9 & Table T18, zero blocks text duplication.
+{
+  const corpusNodes: MockBlockNode[] = []
+  let tableCounter = 0
+  const chapterCount = 12
+  const blocksPerChapter = 61 // 12 * 61 = 732 blocks
+  for (let ch = 1; ch <= chapterCount; ch += 1) {
+    corpusNodes.push(
+      makeContainer('heading', [makeText(`第 ${ch} 章 业务规范与架构设计`)], { level: 1 }, true),
+    )
+    for (let i = 1; i < blocksPerChapter; i += 1) {
+      if (i === 25 || (ch <= 8 && i === 45)) {
+        tableCounter += 1
+        corpusNodes.push(
+          makeContainer('table', [
+            makeContainer('tableRow', [
+              makeContainer('tableCell', [makeContainer('paragraph', [makeText(`指标项-T${tableCounter}`)], {}, true)]),
+              makeContainer('tableCell', [makeContainer('paragraph', [makeText(`目标值-T${tableCounter}`)], {}, true)]),
+            ]),
+            makeContainer('tableRow', [
+              makeContainer('tableCell', [makeContainer('paragraph', [makeText(`延迟 P99 (T${tableCounter})`)], {}, true)]),
+              makeContainer('tableCell', [makeContainer('paragraph', [makeText(`${tableCounter * 10}ms`)], {}, true)]),
+            ]),
+          ]),
+        )
+      } else {
+        corpusNodes.push(
+          makeContainer(
+            'paragraph',
+            [
+              makeText(
+                `第 ${ch} 章第 ${i} 段详细说明内容：包含系统 SLA 指标、缓存失效边界、以及长文档读取性能验证数据。`.repeat(3),
+              ),
+            ],
+            {},
+            true,
+          ),
+        )
+      }
+    }
+  }
+  assert.equal(corpusNodes.length, 732, 'expected 732-block corpus')
+  assert.ok(tableCounter >= 18, `expected at least 18 tables, got ${tableCounter}`)
+
+  const corpusDoc = makeDoc(corpusNodes)
+  const corpusEditor = { state: { doc: corpusDoc, selection: { from: 1, to: 1 } } }
+  const cacheKey = { filePath: '/mock/long-732.docx', documentGeneration: 1, revision: 0 }
+
+  wordStructureIndexCache.clear()
+  wordStructureIndexCache.resetStats()
+
+  const defaultRead = readWordDocument(corpusEditor, { cacheKey })
+  assert.equal(defaultRead.success, true)
+  assert.equal(defaultRead.totalBlocks, 732)
+  assert.equal(defaultRead.blocks, undefined, 'default read must not include duplicate blocks payload')
+  const defaultPayloadSize = JSON.stringify(defaultRead).length
+
+  const statsAfterFirst = wordStructureIndexCache.getStats()
+  assert.equal(statsAfterFirst.misses, 1)
+  assert.equal(statsAfterFirst.hits, 0)
+
+  const ch9Read = readWordDocument(corpusEditor, {
+    mode: 'slice',
+    sectionHeading: '第 9 章 业务规范与架构设计',
+    cacheKey,
+  })
+  assert.equal(ch9Read.success, true)
+  assert.match(ch9Read.content ?? '', /第 9 章 业务规范与架构设计/)
+  assert.equal(ch9Read.blocks, undefined)
+  const ch9PayloadSize = JSON.stringify(ch9Read).length
+
+  const t18Read = readWordDocument(corpusEditor, {
+    mode: 'slice',
+    tableIndex: 18,
+    cacheKey,
+  })
+  assert.equal(t18Read.success, true)
+  assert.match(t18Read.content ?? '', /Table T18/)
+  assert.match(t18Read.content ?? '', /指标项-T18/)
+  assert.equal(t18Read.blocks, undefined)
+  const t18PayloadSize = JSON.stringify(t18Read).length
+
+  const outlineRead = readWordDocument(corpusEditor, { mode: 'outline', cacheKey })
+  assert.equal(outlineRead.success, true)
+  assert.equal(Array.isArray(outlineRead.sections), true)
+  assert.equal(Array.isArray(outlineRead.tables), true)
+  assert.equal((outlineRead.sections as unknown[]).length, 12)
+  assert.equal((outlineRead.tables as unknown[]).length, tableCounter)
+
+  const statsAfterSlices = wordStructureIndexCache.getStats()
+  assert.equal(statsAfterSlices.misses, 1, 'repeated section/table/outline reads must reuse structure cache')
+  assert.equal(statsAfterSlices.hits, 3)
+
+  const t18ReductionRatio = 1 - (t18PayloadSize / defaultPayloadSize)
+  assert.ok(
+    t18ReductionRatio > 0.85,
+    `expected Table T18 payload reduction > 85%, got ${(t18ReductionRatio * 100).toFixed(1)}%`,
+  )
+  assert.ok(
+    ch9PayloadSize < defaultPayloadSize * 0.35,
+    `expected Chapter 9 slice payload to be much smaller than default read (${ch9PayloadSize} vs ${defaultPayloadSize})`,
+  )
+
+  // Cache invalidation on revision change
+  wordStructureIndexCache.invalidate(cacheKey.filePath)
+  const afterInvalidate = readWordDocument(corpusEditor, {
+    mode: 'slice',
+    tableIndex: 18,
+    cacheKey: { ...cacheKey, revision: 1 },
+  })
+  assert.equal(afterInvalidate.success, true)
+  assert.equal(wordStructureIndexCache.getStats().misses, 2)
+}
+
+// 20. Mammoth fallback text truncation respects WORD_MAX_READ_CHARS and 256 KiB IPC byte cap.
+{
+  const hugeCjk = '中文超长文档降级读取安全测试段落内容。'.repeat(6000) // ~108k chars, ~324 KiB UTF-8
+  const capped = truncateWordFallbackText(hugeCjk)
+  assert.equal(capped.truncated, true)
+  assert.ok(capped.content.length <= WORD_MAX_READ_CHARS + 300)
+  assert.ok(capped.shownBytes <= WORD_MAX_READ_BYTES, `expected shownBytes <= ${WORD_MAX_READ_BYTES}, got ${capped.shownBytes}`)
+  assert.ok(capped.shownBytes < 256 * 1024, 'must remain strictly below 256 KiB IPC cap')
+  assert.match(capped.content, /Truncated fallback Word text/)
 }
 
 console.log('word agent ops atomic chain & selection restore: ok')
