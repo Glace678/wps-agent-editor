@@ -1,5 +1,97 @@
 use super::*;
 
+pub(super) struct PreparedTransactionGuard<'a> {
+    paths: &'a HealthPaths,
+    backup_path: Option<PathBuf>,
+    guardian_path: Option<PathBuf>,
+    secret_written: bool,
+    state_written: Option<(HealthState, String)>,
+    guardian_child: Option<std::process::Child>,
+    committed: bool,
+}
+
+impl<'a> PreparedTransactionGuard<'a> {
+    pub(super) fn new(paths: &'a HealthPaths) -> Self {
+        Self {
+            paths,
+            backup_path: None,
+            guardian_path: None,
+            secret_written: false,
+            state_written: None,
+            guardian_child: None,
+            committed: false,
+        }
+    }
+
+    pub(super) fn track_backup(&mut self, backup_path: PathBuf) {
+        self.backup_path = Some(backup_path);
+    }
+
+    pub(super) fn track_guardian(&mut self, guardian_path: PathBuf) {
+        self.guardian_path = Some(guardian_path);
+    }
+
+    pub(super) fn mark_secret_written(&mut self) {
+        self.secret_written = true;
+    }
+
+    pub(super) fn track_state(&mut self, state: HealthState, guardian_secret: String) {
+        self.state_written = Some((state, guardian_secret));
+    }
+
+    pub(super) fn track_guardian_child(&mut self, child: std::process::Child) {
+        self.guardian_child = Some(child);
+    }
+
+    pub(super) fn abort_prepare_state(&mut self, context: &str, error_message: Option<String>) {
+        if let Some((state, guardian_secret)) = self.state_written.as_mut() {
+            if state.stage != HealthStage::Aborted {
+                state.stage = HealthStage::Aborted;
+                state.error = error_message;
+                // wps_10 D1: if even the abort state cannot be persisted, the on-disk
+                // transaction lies about what happened; make that loud.
+                if let Err(commit_error) = commit_state(&self.paths.state, state, guardian_secret) {
+                    log::error!(
+                        "failed to persist aborted update-health state after {context}: {commit_error}"
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn commit(mut self) {
+        self.committed = true;
+        self.guardian_child = None;
+    }
+}
+
+impl Drop for PreparedTransactionGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if let Some(mut child) = self.guardian_child.take() {
+            if let Err(kill_error) = child.kill() {
+                log::warn!("kill of uncommitted guardian failed: {kill_error}");
+            }
+            if let Err(wait_error) = child.wait() {
+                log::warn!("reap of uncommitted guardian failed: {wait_error}");
+            }
+        }
+        if self.state_written.is_some() {
+            self.abort_prepare_state("prepare failure", None);
+        } else if self.secret_written {
+            remove_path_logged(&self.paths.secret);
+        }
+        if let Some(backup_path) = self.backup_path.as_ref() {
+            remove_path_logged(backup_cleanup_target(backup_path));
+        }
+        if let Some(guardian_path) = self.guardian_path.as_ref() {
+            remove_path_logged(guardian_path);
+        }
+    }
+}
+
 impl UpdateHealthTransaction {
     pub(crate) fn prepare(app: &tauri::AppHandle, to_version: &str) -> AppResult<Self> {
         let to_version_parsed = Version::parse(to_version).map_err(|error| {
@@ -63,11 +155,10 @@ impl UpdateHealthTransaction {
         let backup_path = paths.backups.join(&transaction_id).join("payload");
         let current_exe = std::env::current_exe()?;
 
+        let mut guard = PreparedTransactionGuard::new(&paths);
+        guard.track_backup(backup_path.clone());
         let mut budget = CopyBudget::default();
-        if let Err(error) = copy_path(&canonical_target, &backup_path, &mut budget) {
-            remove_path_logged(backup_path.parent().unwrap_or(backup_path.as_path()));
-            return Err(error);
-        }
+        copy_path(&canonical_target, &backup_path, &mut budget)?;
         let backup_digest_sha256 = payload_digest(&backup_path)?;
         let guardian = guardian_plan(
             current_guardian_platform(),
@@ -78,21 +169,19 @@ impl UpdateHealthTransaction {
             &canonical_launch,
             &current_exe,
         )?;
+        guard.track_guardian(guardian.payload_path.clone());
         let mut guardian_budget = CopyBudget::default();
-        if let Err(error) = copy_path(
+        copy_path(
             &guardian.source_path,
             &guardian.payload_path,
             &mut guardian_budget,
-        ) {
-            remove_path_logged(backup_path.parent().unwrap_or(backup_path.as_path()));
-            remove_path_logged(&guardian.payload_path);
-            return Err(error);
-        }
+        )?;
         let guardian_digest_sha256 = payload_digest(&guardian.payload_path)?;
 
         let now = unix_time_ms()?;
         let owner_process_identity = current_process_identity()?;
         let guardian_secret = new_guardian_secret();
+        guard.mark_secret_written();
         write_guardian_secret(&paths, &guardian_secret)?;
         let mut state = HealthState {
             schema_version: HEALTH_SCHEMA_VERSION,
@@ -128,62 +217,54 @@ impl UpdateHealthTransaction {
         };
         state.authentication_tag = state_authentication_tag(&state, &guardian_secret)?;
         write_initial_state(&paths.state, &state, &guardian_secret)?;
-        validate_storage_scope(&paths.state, &state)?;
-        verify_guardian_payload(&state)?;
+        guard.track_state(state.clone(), guardian_secret.clone());
+        if let Err(error) = validate_storage_scope(&paths.state, &state) {
+            guard.abort_prepare_state("storage scope validation failure", Some(error.to_string()));
+            return Err(error);
+        }
+        if let Err(error) = verify_guardian_payload(&state) {
+            guard.abort_prepare_state(
+                "guardian payload verification failure",
+                Some(error.to_string()),
+            );
+            return Err(error);
+        }
 
-        let mut child = spawn_guardian(
+        let child = match spawn_guardian(
             &guardian.launch_path,
             &guardian.payload_path,
             &guardian.kind,
             &paths.state,
             &transaction_id,
             &guardian_secret,
-        )
-        .map_err(|error| {
-            state.stage = HealthStage::Aborted;
-            state.error = Some(format!("Cannot start update health guardian: {error}"));
-            // wps_10 D1: if even the abort state cannot be persisted, the on-disk
-            // transaction lies about what happened; make that loud.
-            if let Err(commit_error) = commit_state(&paths.state, &mut state, &guardian_secret) {
-                log::error!(
-                    "failed to persist aborted update-health state after guardian spawn failure: {commit_error}"
-                );
+        ) {
+            Ok(child) => child,
+            Err(error) => {
+                let message = format!("Cannot start update health guardian: {error}");
+                guard.abort_prepare_state("guardian spawn failure", Some(message.clone()));
+                return Err(AppError::new(codes::UPDATE_HEALTH_GUARDIAN_FAILED, message));
             }
-            remove_path_logged(&state.backup_path);
-            remove_path_logged(&guardian.payload_path);
-            AppError::new(
-                codes::UPDATE_HEALTH_GUARDIAN_FAILED,
-                format!("Cannot start update health guardian: {error}"),
-            )
-        })?;
-        let guardian_identity = match wait_for_process_identity(child.id()) {
+        };
+        let child_pid = child.id();
+        guard.track_guardian_child(child);
+        let guardian_identity = match wait_for_process_identity(child_pid) {
             Ok(identity) => identity,
             Err(error) => {
-                if let Err(kill_error) = child.kill() {
-                    log::warn!("kill of unidentified guardian failed: {kill_error}");
-                }
-                if let Err(wait_error) = child.wait() {
-                    log::warn!("reap of unidentified guardian failed: {wait_error}");
-                }
-                state.stage = HealthStage::Aborted;
-                state.error = Some(format!("Cannot identify update health guardian: {error}"));
-                if let Err(commit_error) = commit_state(&paths.state, &mut state, &guardian_secret)
-                {
-                    log::error!(
-                        "failed to persist aborted update-health state after guardian identity failure: {commit_error}"
-                    );
-                }
-                remove_path_logged(&state.backup_path);
-                remove_path_logged(&guardian.payload_path);
-                return Err(AppError::new(
-                    codes::UPDATE_HEALTH_GUARDIAN_FAILED,
-                    format!("Cannot identify update health guardian: {error}"),
-                ));
+                let message = format!("Cannot identify update health guardian: {error}");
+                guard.abort_prepare_state("guardian identity failure", Some(message.clone()));
+                return Err(AppError::new(codes::UPDATE_HEALTH_GUARDIAN_FAILED, message));
             }
         };
         state.guardian_pid = Some(guardian_identity.pid);
         state.guardian_process_identity = Some(guardian_identity);
-        commit_state(&paths.state, &mut state, &guardian_secret)?;
+        if let Err(error) = commit_state(&paths.state, &mut state, &guardian_secret) {
+            guard.abort_prepare_state(
+                "final state commit failure",
+                Some(format!("Cannot commit update health state: {error}")),
+            );
+            return Err(error);
+        }
+        guard.commit();
 
         Ok(Self {
             state_path: paths.state,
@@ -204,6 +285,15 @@ impl UpdateHealthTransaction {
         state.stage = HealthStage::Aborted;
         state.error = Some(message.into());
         commit_state(&self.state_path, &mut state, &guardian_secret)
+    }
+
+    pub(crate) fn abort_logged(&self, message: impl Into<String>) {
+        if let Err(abort_error) = self.abort(message) {
+            log::error!(
+                "failed to abort update-health transaction {}: {abort_error}",
+                self.transaction_id
+            );
+        }
     }
 
     pub(crate) fn id(&self) -> &str {
