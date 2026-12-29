@@ -18,6 +18,7 @@ export interface FindBarOptions {
 
 export function FindBar({
   inputRef,
+  replaceInputRef,
   labels,
   query,
   replaceMode,
@@ -35,6 +36,7 @@ export function FindBar({
   onClose,
 }: {
   inputRef?: LegacyRef<HTMLInputElement>
+  replaceInputRef?: LegacyRef<HTMLInputElement>
   labels: {
     closeReplaceOptions: string
     openReplaceOptions: string
@@ -150,6 +152,7 @@ export function FindBar({
         {replaceMode && (
           <div className="flex min-w-0 items-center gap-1.5">
             <input
+              ref={replaceInputRef}
               value={replaceText}
               onChange={(event) => onReplaceTextChange(event.target.value)}
               onKeyDown={(event) => {

@@ -47,8 +47,17 @@ fn first_non_empty_str<'a>(value: &'a Value, pointers: &[&str]) -> Option<&'a st
     })
 }
 
+fn truncated_sse_stream_error(provider: &str) -> AppError {
+    AppError::new(
+        crate::error::codes::PROVIDER_ERROR,
+        format!("{provider} SSE stream ended unexpectedly before completion"),
+    )
+    .with_retryable(true)
+}
+
 pub(super) fn parse_openai_events(
     events: Vec<(String, Value)>,
+    saw_done: bool,
 ) -> AppResult<(String, Option<String>, AgentCacheUsage)> {
     let mut text = String::new();
     let mut reasoning = String::new();
@@ -101,6 +110,9 @@ pub(super) fn parse_openai_events(
             crate::error::codes::INVALID_PROVIDER_RESPONSE,
             message,
         ));
+    }
+    if !saw_done && finish_reason.is_none() {
+        return Err(truncated_sse_stream_error("OpenAI-compatible"));
     }
     Ok((text, (!reasoning.is_empty()).then_some(reasoning), usage))
 }
@@ -191,6 +203,7 @@ pub(super) fn parse_anthropic_events(
     let mut text = String::new();
     let mut uncached_input = 0u64;
     let mut stop_reason: Option<String> = None;
+    let mut saw_message_stop = false;
     let mut saw_thinking = false;
     let mut usage = AgentCacheUsage {
         requests: 1,
@@ -246,6 +259,9 @@ pub(super) fn parse_anthropic_events(
                     merge_anthropic_stream_usage(&mut usage, &mut uncached_input, reported);
                 }
             }
+            "message_stop" => {
+                saw_message_stop = true;
+            }
             _ => {}
         }
         validate_response_text(&text)?;
@@ -256,6 +272,9 @@ pub(super) fn parse_anthropic_events(
             saw_thinking,
             true,
         ));
+    }
+    if !saw_message_stop && stop_reason.is_none() {
+        return Err(truncated_sse_stream_error("Anthropic"));
     }
     usage.refresh_hit_rate();
     Ok((text, usage))
@@ -305,6 +324,9 @@ pub(super) fn parse_google_events(
             saw_thought,
             true,
         ));
+    }
+    if finish_reason.is_none() {
+        return Err(truncated_sse_stream_error("Google"));
     }
     Ok((text, usage))
 }
@@ -567,7 +589,7 @@ mod tests {
             ),
         ];
 
-        let (text, reasoning, _usage) = parse_openai_events(events).expect("valid stream");
+        let (text, reasoning, _usage) = parse_openai_events(events, true).expect("valid stream");
         assert_eq!(text, "final answer");
         assert_eq!(reasoning.as_deref(), Some("step 1; step 2"));
     }
@@ -747,5 +769,136 @@ mod tests {
             provider_error_message(body_all_blank),
             r#"{"error":{"message":"","status":""},"message":"  "}"#
         );
+    }
+
+    fn spawn_sse_loopback_server(
+        body: &'static str,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let headers =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            stream.write_all(headers.as_bytes()).unwrap();
+            stream.write_all(body.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+        (address, handle)
+    }
+
+    async fn fetch_sse_events(body: &'static str) -> (Vec<(String, Value)>, bool) {
+        let (address, handle) = spawn_sse_loopback_server(body);
+        let client = reqwest::Client::new();
+        let request = client.post(format!("http://{address}/stream"));
+        let payload = send_provider_payload(request, &CancellationToken::new(), None)
+            .await
+            .expect("loopback SSE transport should succeed");
+        handle.join().unwrap();
+        match payload {
+            ProviderPayload::Events { events, saw_done } => (events, saw_done),
+            ProviderPayload::Json(_) => panic!("expected SSE events payload"),
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_truncated_sse_without_done_or_finish_reason_returns_retryable_error() {
+        let (events, saw_done) = fetch_sse_events(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n",
+        ))
+        .await;
+        assert!(!saw_done);
+
+        let err = parse_openai_events(events, saw_done)
+            .expect_err("truncated OpenAI SSE stream must fail");
+        assert_eq!(err.code, crate::error::codes::PROVIDER_ERROR);
+        assert!(err.retryable, "truncated stream error must be retryable");
+        assert!(err.message.contains("unexpectedly before completion"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_truncated_sse_without_stop_reason_or_message_stop_returns_retryable_error() {
+        let (events, _) = fetch_sse_events(concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+        ))
+        .await;
+
+        let err =
+            parse_anthropic_events(events).expect_err("truncated Anthropic SSE stream must fail");
+        assert_eq!(err.code, crate::error::codes::PROVIDER_ERROR);
+        assert!(err.retryable, "truncated stream error must be retryable");
+        assert!(err.message.contains("unexpectedly before completion"));
+    }
+
+    #[tokio::test]
+    async fn google_truncated_sse_without_finish_reason_returns_retryable_error() {
+        let (events, _) = fetch_sse_events(concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" answer\"}]}}]}\n\n",
+        ))
+        .await;
+
+        let err = parse_google_events(events).expect_err("truncated Google SSE stream must fail");
+        assert_eq!(err.code, crate::error::codes::PROVIDER_ERROR);
+        assert!(err.retryable, "truncated stream error must be retryable");
+        assert!(err.message.contains("unexpectedly before completion"));
+    }
+
+    #[tokio::test]
+    async fn complete_sse_streams_and_openai_finish_reason_without_done_succeed() {
+        // Negative control 1: OpenAI-compatible gateway omitting [DONE] but sending finish_reason.
+        let (events, saw_done) = fetch_sse_events(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"compat \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+        ))
+        .await;
+        assert!(!saw_done);
+        let (text, _, _) = parse_openai_events(events, saw_done)
+            .expect("OpenAI stream with finish_reason should succeed even without [DONE]");
+        assert_eq!(text, "compat ok");
+
+        // Negative control 2: OpenAI complete stream ending with [DONE].
+        let (events, saw_done) = fetch_sse_events(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done ok\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ))
+        .await;
+        assert!(saw_done);
+        let (text, _, _) = parse_openai_events(events, saw_done)
+            .expect("OpenAI stream with [DONE] should succeed");
+        assert_eq!(text, "done ok");
+
+        // Negative control 3: Anthropic complete stream ending with message_stop.
+        let (events, _) = fetch_sse_events(concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"anthropic ok\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ))
+        .await;
+        let (text, _) = parse_anthropic_events(events)
+            .expect("Anthropic stream with message_stop should succeed");
+        assert_eq!(text, "anthropic ok");
+
+        // Negative control 4: Google complete stream ending with finishReason: "STOP".
+        let (events, _) = fetch_sse_events(concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"google \"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+        ))
+        .await;
+        let (text, _) =
+            parse_google_events(events).expect("Google stream with finishReason should succeed");
+        assert_eq!(text, "google ok");
     }
 }

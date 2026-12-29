@@ -155,6 +155,7 @@ async function run() {
   const { createRoot } = await import('react-dom/client')
   const { TextEditor } = await import('../src/lightweight-office/editors/TextEditor.tsx')
   const { useEditorStore } = await import('../src/stores/editor.store.ts')
+  const { invokeOfficeAction } = await import('../src/lib/office-shortcuts/index.ts')
 
   const host = dom.window.document.getElementById('root')
   let root = null
@@ -365,6 +366,217 @@ async function run() {
     await openFileMenuAndSelect([/退出|Exit/i])
     assert.equal(confirmCalls, 2, 'Standalone Exit should still call window.confirm when dirty')
     assert.equal(quitCalls, quitBeforeStandalone + 1, 'Confirmed standalone Exit should invoke desktopApi.app.quit()')
+
+    // 4. Plain-text paste bypass (pasteTextOnly) in Markdown formatted view and source view:
+    //    Normal paste preserves HTML->Markdown conversion; menu & keyboard pasteTextOnly
+    //    strictly insert plain text, support single-step undo, fall back to HTML-only extraction,
+    //    and surface clipboardIssue when clipboard permission is denied.
+    const syntheticMdFile = '/tmp/synthetic-text-editor-shell/paste-bypass.md'
+    syntheticContents.set(syntheticMdFile, '')
+    desktopApi.files.registerGrant({ path: syntheticMdFile, grantId: 'synthetic-md-grant' }, 'document')
+
+    let mockClipboardState = {
+      html: '<p><strong>Bold</strong></p>',
+      plain: 'Bold',
+      rejectReadText: false,
+    }
+    const mockClipboard = {
+      readText: async () => {
+        if (mockClipboardState.rejectReadText) {
+          throw new Error('NotAllowedError: clipboard permission denied')
+        }
+        return mockClipboardState.plain
+      },
+      read: async () => {
+        if (mockClipboardState.rejectReadText) {
+          throw new Error('NotAllowedError: clipboard permission denied')
+        }
+        const types = []
+        if (mockClipboardState.html) types.push('text/html')
+        if (mockClipboardState.plain) types.push('text/plain')
+        return [{
+          types,
+          getType: async (type) => ({
+            text: async () => (type === 'text/html' ? mockClipboardState.html : mockClipboardState.plain),
+          }),
+        }]
+      },
+      writeText: async () => {},
+    }
+    const prevClipboardDescriptor = Object.getOwnPropertyDescriptor(dom.window.navigator, 'clipboard')
+    Object.defineProperty(dom.window.navigator, 'clipboard', {
+      configurable: true,
+      value: mockClipboard,
+    })
+
+    let mdSaveFn = null
+    const switchMarkdownViewMode = async (modeIndex) => {
+      const trigger = dom.window.document.querySelector('[data-testid="notepad-status-view-mode"]')
+      assert.ok(trigger, 'MarkdownViewModeSelect trigger should exist')
+      await act(async () => {
+        trigger.dispatchEvent(new dom.window.PointerEvent('pointerdown', { bubbles: true, button: 0 }))
+        trigger.click()
+      })
+      await flushMicrotasks()
+      const items = Array.from(dom.window.document.querySelectorAll('[role="menuitemcheckbox"]'))
+      assert.ok(items.length >= 2, 'Markdown view mode menu should have formatted and syntax items')
+      await act(async () => {
+        items[modeIndex].click()
+      })
+      await flushMicrotasks()
+    }
+
+    try {
+      await act(async () => { root.unmount() })
+      root = createRoot(host)
+      await act(async () => {
+        root.render(createElement(TextEditor, {
+          filePath: syntheticMdFile,
+          showTabBar: false,
+          onReady: () => {},
+          onDirty: () => {},
+          onSaveSuccess: () => {},
+          onRegisterSave: (fn) => { mdSaveFn = fn },
+        }))
+      })
+      await flushMicrotasks()
+
+      // Ensure we are in formatted Markdown view (index 0 = formatted, index 1 = syntax)
+      await switchMarkdownViewMode(0)
+      assert.equal(
+        dom.window.document.querySelector('[data-testid="text-editor-input"]'),
+        null,
+        'Formatted Markdown view should render preview surface instead of textarea',
+      )
+
+      // 4a. Normal menu paste preserves HTML -> Markdown conversion (**Bold**)
+      await act(async () => {
+        assert.equal(invokeOfficeAction('paste', { source: 'menu' }), true)
+      })
+      await flushMicrotasks()
+      assert.ok(mdSaveFn, 'Markdown editor should register save handler')
+      await act(async () => { await mdSaveFn() })
+      assert.equal(
+        syntheticContents.get(syntheticMdFile),
+        '**Bold**',
+        'Normal menu paste in formatted Markdown view should convert HTML to Markdown',
+      )
+
+      // Single-step undo reverts normal paste
+      await act(async () => { invokeOfficeAction('undo', { source: 'keyboard' }) })
+      await flushMicrotasks()
+      await act(async () => { await mdSaveFn() })
+      assert.equal(syntheticContents.get(syntheticMdFile), '', 'Single-step undo should clear normal paste')
+
+      // 4b. Menu pasteTextOnly in formatted Markdown view strictly inserts plain text Bold
+      await act(async () => {
+        assert.equal(invokeOfficeAction('pasteTextOnly', { source: 'menu' }), true)
+      })
+      await flushMicrotasks()
+      await act(async () => { await mdSaveFn() })
+      assert.equal(
+        syntheticContents.get(syntheticMdFile),
+        'Bold',
+        'Menu pasteTextOnly in formatted Markdown view must bypass HTML->Markdown conversion',
+      )
+
+      // Single-step undo reverts menu pasteTextOnly
+      await act(async () => { invokeOfficeAction('undo', { source: 'keyboard' }) })
+      await flushMicrotasks()
+      await act(async () => { await mdSaveFn() })
+      assert.equal(syntheticContents.get(syntheticMdFile), '', 'Single-step undo should revert menu pasteTextOnly')
+
+      // 4c. Keyboard Ctrl+Shift+V (pasteTextOnly, source: 'keyboard') returns true and inserts plain text Bold
+      let keyboardHandled = false
+      await act(async () => {
+        keyboardHandled = invokeOfficeAction('pasteTextOnly', { source: 'keyboard' })
+      })
+      await flushMicrotasks()
+      assert.equal(
+        keyboardHandled,
+        true,
+        'Keyboard pasteTextOnly must return true so handlePreviewPaste does not intercept rich HTML',
+      )
+      await act(async () => { await mdSaveFn() })
+      assert.equal(
+        syntheticContents.get(syntheticMdFile),
+        'Bold',
+        'Keyboard pasteTextOnly in formatted Markdown view must strictly output plain text',
+      )
+
+      // Single-step undo reverts keyboard pasteTextOnly
+      await act(async () => { invokeOfficeAction('undo', { source: 'keyboard' }) })
+      await flushMicrotasks()
+      await act(async () => { await mdSaveFn() })
+      assert.equal(syntheticContents.get(syntheticMdFile), '', 'Single-step undo should revert keyboard pasteTextOnly')
+
+      // 4d. HTML-only clipboard (plain === '') falls back to extractPlainTextFromClipboardPayload
+      mockClipboardState = {
+        html: '<p><strong>Bold</strong></p>',
+        plain: '',
+        rejectReadText: false,
+      }
+      await act(async () => {
+        assert.equal(invokeOfficeAction('pasteTextOnly', { source: 'keyboard' }), true)
+      })
+      await flushMicrotasks()
+      await act(async () => { await mdSaveFn() })
+      assert.equal(
+        syntheticContents.get(syntheticMdFile),
+        'Bold',
+        'HTML-only clipboard with pasteTextOnly must extract plain text instead of silently inserting nothing',
+      )
+
+      // 4e. Source/syntax view (<textarea>) with keyboard pasteTextOnly inserts plain text and supports single-step undo
+      mockClipboardState = {
+        html: '<p><strong>Bold</strong></p>',
+        plain: 'Bold',
+        rejectReadText: false,
+      }
+      await switchMarkdownViewMode(1)
+      const mdTextarea = dom.window.document.querySelector('[data-testid="text-editor-input"]')
+      assert.ok(mdTextarea, 'Syntax view should render textarea')
+      await typeIntoEditor('')
+      await act(async () => {
+        assert.equal(invokeOfficeAction('pasteTextOnly', { source: 'keyboard' }), true)
+      })
+      await flushMicrotasks()
+      assert.equal(
+        dom.window.document.querySelector('[data-testid="text-editor-input"]').value,
+        'Bold',
+        'Keyboard pasteTextOnly in syntax view should insert plain text Bold',
+      )
+      await act(async () => { invokeOfficeAction('undo', { source: 'keyboard' }) })
+      await flushMicrotasks()
+      assert.equal(
+        dom.window.document.querySelector('[data-testid="text-editor-input"]').value,
+        '',
+        'Single-step undo in syntax view should revert pasteTextOnly',
+      )
+
+      // 4f. Clipboard permission denied surfaces existing clipboardIssue feedback
+      mockClipboardState = {
+        html: '<p><strong>Bold</strong></p>',
+        plain: 'Bold',
+        rejectReadText: true,
+      }
+      await act(async () => {
+        assert.equal(invokeOfficeAction('pasteTextOnly', { source: 'menu' }), true)
+      })
+      await flushMicrotasks()
+      const feedbackText = dom.window.document.body.textContent ?? ''
+      assert.ok(
+        /剪贴板|clipboard/i.test(feedbackText),
+        'Clipboard permission denial on pasteTextOnly should surface clipboardIssue message',
+      )
+    } finally {
+      desktopApi.files.forgetGrant(syntheticMdFile)
+      if (prevClipboardDescriptor) {
+        Object.defineProperty(dom.window.navigator, 'clipboard', prevClipboardDescriptor)
+      } else {
+        delete dom.window.navigator.clipboard
+      }
+    }
 
     console.log('PASS  TextEditor shell-mode menu actions & standalone compatibility')
   } finally {

@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict'
 import { clearTimeout as clearRealTimeout, setTimeout as realTimeout } from 'node:timers'
-import { EXTRACT_TEXT_CHUNK_PAGES, MuPdfClientError, MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client.ts'
+import {
+  PDF_RENDERED_BITMAP_BUDGETS,
+  PDF_WARM_WORKER_BUDGETS,
+  resolveCacheBudget,
+} from '../src/lib/memory-tier.ts'
+import {
+  EXTRACT_TEXT_CHUNK_PAGES,
+  MuPdfClientError,
+  MuPdfWorkerClient,
+  resolveDefaultWarmWorkerLimits,
+} from '../src/lightweight-office/pdf/mupdf-client.ts'
 import { extractText as unchunkedExtractText } from '../src/lightweight-office/pdf/mupdf-content.ts'
+import { getShrinkStoreCalls } from '../src/lightweight-office/pdf/mupdf-engine.ts'
 import { INITIAL_EAGER_STAMP_PREVIEW_PAGES } from '../src/lightweight-office/pdf/mupdf-annotations.ts'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache.ts'
 import {
@@ -21,6 +32,7 @@ import {
   computeRenderedRgbaBytes,
   dispatchPdfVisibleRenders,
   evictRenderedLru,
+  getPdfRenderedBitmapBudget,
   totalRenderedRgbaBytes,
 } from '../src/lightweight-office/editors/use-pdf-visible-renders.tsx'
 import { computeMountedPdfPages } from '../src/lightweight-office/editors/PdfViewer.tsx'
@@ -54,6 +66,25 @@ class WorkerPort extends EventTarget {
 
   terminate() {
     this.terminated = true
+  }
+}
+
+function withDeviceMemory(value, fn) {
+  const nav = globalThis.navigator
+  const prevDesc = Object.getOwnPropertyDescriptor(nav, 'deviceMemory')
+  Object.defineProperty(nav, 'deviceMemory', {
+    configurable: true,
+    writable: true,
+    value,
+  })
+  try {
+    return fn()
+  } finally {
+    if (prevDesc) {
+      Object.defineProperty(nav, 'deviceMemory', prevDesc)
+    } else {
+      delete nav.deviceMemory
+    }
   }
 }
 
@@ -115,34 +146,36 @@ async function testRgbaByteBudgetedLruEviction() {
   })
 
   const cache = new Map()
-  // Simulate scrolling through 20 A4 pages at 2x DPR with default 96 MiB ceiling.
-  for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
-    const visible = new Set([pageIndex])
-    const targets = new Set([
-      pageIndex,
-      Math.min(19, pageIndex + 1),
-      Math.min(19, pageIndex + 2),
-      Math.max(0, pageIndex - 1),
-      Math.max(0, pageIndex - 2),
-    ])
-    cache.set(pageIndex, {
-      bitmap: makeMockBitmap(`page-${pageIndex}`, 1654, 2339),
-      renderId: pageIndex + 1,
-      targetWidth: 1654,
-      rotation: 0,
-      deviceScale: 2,
-      width: 1654,
-      height: 2339,
-      decodedBytes: a4RgbaBytes,
-    })
-    evictRenderedLru(cache, targets, { visibleTargets: visible })
-    assert.ok(
-      totalRenderedRgbaBytes(cache) <= DEFAULT_MAX_RENDERED_RGBA_BYTES,
-      `expected RGBA bytes <= 96 MiB at page ${pageIndex}, got ${totalRenderedRgbaBytes(cache)}`,
-    )
-    assert.ok(cache.size <= MAX_RENDERED_PAGES)
-    assert.ok(cache.has(pageIndex), `visible page ${pageIndex} must never be evicted`)
-  }
+  // Simulate scrolling through 20 A4 pages at 2x DPR with high-tier 96 MiB ceiling.
+  withDeviceMemory(16, () => {
+    for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
+      const visible = new Set([pageIndex])
+      const targets = new Set([
+        pageIndex,
+        Math.min(19, pageIndex + 1),
+        Math.min(19, pageIndex + 2),
+        Math.max(0, pageIndex - 1),
+        Math.max(0, pageIndex - 2),
+      ])
+      cache.set(pageIndex, {
+        bitmap: makeMockBitmap(`page-${pageIndex}`, 1654, 2339),
+        renderId: pageIndex + 1,
+        targetWidth: 1654,
+        rotation: 0,
+        deviceScale: 2,
+        width: 1654,
+        height: 2339,
+        decodedBytes: a4RgbaBytes,
+      })
+      evictRenderedLru(cache, targets, { visibleTargets: visible })
+      assert.ok(
+        totalRenderedRgbaBytes(cache) <= DEFAULT_MAX_RENDERED_RGBA_BYTES,
+        `expected RGBA bytes <= 96 MiB at page ${pageIndex}, got ${totalRenderedRgbaBytes(cache)}`,
+      )
+      assert.ok(cache.size <= MAX_RENDERED_PAGES)
+      assert.ok(cache.has(pageIndex), `visible page ${pageIndex} must never be evicted`)
+    }
+  })
   // 6 pages * 14.76 MiB = 88.55 MiB <= 96 MiB; 7 pages would exceed 96 MiB.
   assert.equal(cache.size, 6)
   assert.ok(cache.has(19), 'most recently visible page stays cached')
@@ -494,6 +527,40 @@ async function testIncrementalStampPreviewsAndPasswordRetry() {
         unchunkedExtractText(refState, { search: 'no_such_token' }),
         'chunked zero-match search must match unchunked output exactly',
       )
+
+      // Tail trimStore(0) contract for extractText:
+      // - 3 pages (< 10) must trigger 1 tail trimStore(0) call.
+      // - 10 pages (exact multiple) must trigger 1 in-loop trimStore(0) call (no double-trim).
+      // - 13 pages (10 + 3 tail) must trigger 2 trimStore(0) calls.
+      const before3 = getShrinkStoreCalls()
+      unchunkedExtractText(refState, { startPage: 1, endPage: 3 })
+      assert.equal(
+        getShrinkStoreCalls() - before3,
+        1,
+        'extractText on 3 pages (< 10) must call tail trimStore(0) once',
+      )
+      const before10 = getShrinkStoreCalls()
+      unchunkedExtractText(refState, { startPage: 1, endPage: 10 })
+      assert.equal(
+        getShrinkStoreCalls() - before10,
+        1,
+        'extractText on 10 pages (exact interval) must call trimStore(0) once without double-trim',
+      )
+      const before13 = getShrinkStoreCalls()
+      unchunkedExtractText(refState, { startPage: 1, endPage: 13 })
+      assert.equal(
+        getShrinkStoreCalls() - before13,
+        2,
+        'extractText on 13 pages must call trimStore(0) at page 10 and tail',
+      )
+
+      // Worker telemetry shrinkStoreCalls also increments for a 3-page extractText via client.
+      const telemetryBefore3 = client.memoryStats.shrinkStoreCalls
+      await deadline(client.extractText({ startPage: 1, endPage: 3 }), '3-page client extractText telemetry')
+      assert.ok(
+        client.memoryStats.shrinkStoreCalls > telemetryBefore3,
+        `expected client shrinkStoreCalls to increment on 3-page extractText (before=${telemetryBefore3}, after=${client.memoryStats.shrinkStoreCalls})`,
+      )
     } finally {
       refDoc.destroy()
     }
@@ -661,11 +728,89 @@ async function testBoundedStampPreviewLru() {
   }
 }
 
+function testMemoryTierPdfBitmapAndWarmPoolBudgets() {
+  const mib = 1024 * 1024
+  assert.deepEqual(PDF_RENDERED_BITMAP_BUDGETS.low, { maxEntries: 10, maxBytes: 32 * mib })
+  assert.deepEqual(PDF_RENDERED_BITMAP_BUDGETS.medium, { maxEntries: 16, maxBytes: 64 * mib })
+  assert.deepEqual(PDF_RENDERED_BITMAP_BUDGETS.high, { maxEntries: 20, maxBytes: 96 * mib })
+
+  assert.deepEqual(PDF_WARM_WORKER_BUDGETS.low, { maxEntries: 4, maxBytes: 64 * mib })
+  assert.deepEqual(PDF_WARM_WORKER_BUDGETS.medium, { maxEntries: 6, maxBytes: 96 * mib })
+  assert.deepEqual(PDF_WARM_WORKER_BUDGETS.high, { maxEntries: 8, maxBytes: 128 * mib })
+
+  for (const table of [PDF_RENDERED_BITMAP_BUDGETS, PDF_WARM_WORKER_BUDGETS]) {
+    assert.ok(table.low.maxBytes < table.medium.maxBytes)
+    assert.ok(table.medium.maxBytes < table.high.maxBytes)
+    assert.ok(table.low.maxEntries < table.medium.maxEntries)
+    assert.ok(table.medium.maxEntries < table.high.maxEntries)
+  }
+
+  const a4RgbaBytes = computeRenderedRgbaBytes(1654, 2339) // ~14.76 MiB
+  const tierCases = [
+    { deviceMemoryGb: 2, tier: 'low', expectedA4Pages: 2, expectedSmallPages: 10, expectedWarmWasmBytes: 64 * mib, expectedRecycles: 4 },
+    { deviceMemoryGb: 6, tier: 'medium', expectedA4Pages: 4, expectedSmallPages: 16, expectedWarmWasmBytes: 96 * mib, expectedRecycles: 6 },
+    { deviceMemoryGb: 16, tier: 'high', expectedA4Pages: 6, expectedSmallPages: 20, expectedWarmWasmBytes: 128 * mib, expectedRecycles: 8 },
+  ]
+
+  for (const testCase of tierCases) {
+    withDeviceMemory(testCase.deviceMemoryGb, () => {
+      const bitmapBudget = getPdfRenderedBitmapBudget()
+      assert.deepEqual(bitmapBudget, resolveCacheBudget(PDF_RENDERED_BITMAP_BUDGETS, testCase.deviceMemoryGb))
+
+      // Byte ceiling scales by memory tier when options.maxBytes is omitted.
+      const byteCache = new Map()
+      for (let pageIndex = 0; pageIndex < 12; pageIndex += 1) {
+        byteCache.set(pageIndex, {
+          renderId: pageIndex + 1,
+          targetWidth: 1654,
+          rotation: 0,
+          deviceScale: 2,
+          width: 1654,
+          height: 2339,
+          decodedBytes: a4RgbaBytes,
+        })
+        evictRenderedLru(byteCache, new Set([pageIndex]), { visibleTargets: new Set([pageIndex]) })
+        assert.ok(
+          totalRenderedRgbaBytes(byteCache) <= bitmapBudget.maxBytes,
+          `${testCase.tier} tier RGBA bytes must stay <= ${bitmapBudget.maxBytes}`,
+        )
+      }
+      assert.equal(byteCache.size, testCase.expectedA4Pages, `${testCase.tier} tier must retain ${testCase.expectedA4Pages} A4 pages`)
+
+      // Page count ceiling scales by memory tier when options.maxPages is omitted.
+      const pageCache = new Map()
+      for (let pageIndex = 0; pageIndex < 25; pageIndex += 1) {
+        pageCache.set(pageIndex, {
+          renderId: pageIndex + 1,
+          targetWidth: 200,
+          rotation: 0,
+          deviceScale: 2,
+          width: 200,
+          height: 200,
+          decodedBytes: 200 * 200 * 4,
+        })
+        evictRenderedLru(pageCache, new Set([pageIndex]), { visibleTargets: new Set([pageIndex]) })
+      }
+      assert.equal(pageCache.size, testCase.expectedSmallPages, `${testCase.tier} tier must cap small pages at ${testCase.expectedSmallPages}`)
+
+      // Warm Pool default limits scale by memory tier.
+      const resolvedWarm = resolveDefaultWarmWorkerLimits()
+      assert.equal(resolvedWarm.maxWasmBytes, testCase.expectedWarmWasmBytes)
+      assert.equal(resolvedWarm.maxRecycles, testCase.expectedRecycles)
+      MuPdfWorkerClient.configureWarmPoolLimits(null)
+      assert.equal(MuPdfWorkerClient.warmPoolLimits.maxWasmBytes, testCase.expectedWarmWasmBytes)
+      assert.equal(MuPdfWorkerClient.warmPoolLimits.maxRecycles, testCase.expectedRecycles)
+    })
+  }
+  MuPdfWorkerClient.configureWarmPoolLimits(null)
+}
+
 async function main() {
   const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
   Object.defineProperty(globalThis, 'Worker', { value: WorkerPort, configurable: true })
   try {
     await testRgbaByteBudgetedLruEviction()
+    testMemoryTierPdfBitmapAndWarmPoolBudgets()
     testOffscreenPageImageVirtualization()
     await testBoundedStampPreviewLru()
     await testIncrementalStampPreviewsAndPasswordRetry()
