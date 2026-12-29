@@ -1,3 +1,4 @@
+import { MuPdfClientError } from './pdf/mupdf-client'
 import type { PdfPageInfo, PdfRenderFormat, PdfRenderResult, PdfRenderScope, PdfRotation } from './pdf/mupdf-protocol'
 import { pdfViewSize } from './pdf/pdf-coordinates'
 import {
@@ -63,6 +64,7 @@ export interface PdfPrintControllerOptions {
   getClient: () => PdfPrintRenderClient | null
   getPages: () => readonly PdfPageInfo[]
   getRotation: () => PdfRotation
+  canPrint?: () => boolean
   getScrollElement?: () => HTMLElement | null
   flushBeforePrint?: () => Promise<void> | void
   onProgress?: (progress: PdfPrintProgress | null) => void
@@ -331,7 +333,15 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
   }
 
   const prepareAndPrint = async (): Promise<boolean> => {
-    if (disposed || printing) return false
+    if (disposed || printing) {
+      return false
+    }
+    if (options.canPrint && !options.canPrint()) {
+      const err = new MuPdfClientError('print-not-permitted', 'This PDF does not permit printing')
+      cleanupAfterPrint()
+      options.onError?.(err)
+      return false
+    }
     const initialClient = options.getClient()
     const initialPages = options.getPages()
     if (!initialClient || initialPages.length === 0) return false

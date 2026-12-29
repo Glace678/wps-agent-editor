@@ -101,8 +101,12 @@ export function usePresentationFileActions({
     return promptSaveAsTarget(suggestedPath, file.path)
   }, [file])
 
-  const writeAndInvalidate = useCallback(async (path: string, buffer: ArrayBuffer) => {
-    await saveFileBuffer(path, buffer)
+  const writeAndInvalidate = useCallback(async (
+    path: string,
+    buffer: ArrayBuffer,
+    options?: import('@/types/desktop-api').SaveDocumentOptions,
+  ) => {
+    await saveFileBuffer(path, buffer, options)
     invalidatePreparedFileCache(path)
   }, [])
 
@@ -195,9 +199,22 @@ export function usePresentationFileActions({
   }, [onRegisterSaveAs, saveAs])
 
   const describeEditError = useCallback((error: unknown) => {
-    const { code, message } = AppError.from(error)
+    const { code, message, details } = AppError.from(error)
     if (code === 'presentation-cannot-delete-only-slide') return t('presentationViewer.cannotDeleteOnlySlide')
     if (code === 'dependency-missing') return t('presentationViewer.editorUnavailable')
+    if (code === 'presentation-reuse-conformance-mismatch') {
+      const record = typeof details === 'object' && details !== null
+        ? (details as Record<string, unknown>)
+        : null
+      const formatConformance = (value: unknown) =>
+        value === 'strict' ? 'Strict OOXML' : value === 'transitional' ? 'Transitional OOXML' : null
+      const source = formatConformance(record?.sourceConformance)
+      const destination = formatConformance(record?.destinationConformance)
+      if (source && destination) {
+        return t('presentationViewer.reuseConformanceMismatch', { source, destination })
+      }
+      return t('errors.presentation-reuse-conformance-mismatch')
+    }
     if (code.startsWith('presentation-reuse')) return t('presentationViewer.reuseFailed')
     console.warn('[PresentationViewer] edit operation failed:', code, message)
     return t('presentationViewer.editFailedGeneric')

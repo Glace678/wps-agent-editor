@@ -1,4 +1,215 @@
 use super::*;
+use tauri::Manager;
+
+/// Computes the serialization key for `AgentRuntime::document_locks`.
+/// Uses the window's normalized canonical active document path (`doc:<path_key>`)
+/// so multiple windows editing the same physical document serialize, falling
+/// back to `win:<window_label>` for untitled drafts without a registered path.
+pub(super) fn document_lock_key_for_path(
+    window_label: &str,
+    active_path_key: Option<&str>,
+) -> String {
+    match active_path_key.map(str::trim).filter(|key| !key.is_empty()) {
+        Some(path_key) => format!("doc:{path_key}"),
+        None => format!("win:{window_label}"),
+    }
+}
+
+/// Resolves `(lock_key, active_path_key)` synchronously from `AppState` so no
+/// `AppState::current_files` lock is ever held across an `.await`.
+pub(super) fn resolve_document_lock_key(
+    state: Option<&crate::state::AppState>,
+    window_label: &str,
+) -> (String, Option<String>) {
+    let active_path_key =
+        state.and_then(|app_state| app_state.active_document_path_key(window_label));
+    let lock_key = document_lock_key_for_path(window_label, active_path_key.as_deref());
+    (lock_key, active_path_key)
+}
+
+pub(super) fn is_document_write_tool(tool: &str) -> bool {
+    is_document_tool(tool) && !is_document_readonly_tool(tool)
+}
+
+/// Resolved file-access metadata for a document tool call, computed
+/// synchronously before acquiring any async lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DocumentToolAccessPlan {
+    /// Read-only operation (`read_document`) or untitled draft without a
+    /// registered file path; does not require `PATH_LOCKS` write locking.
+    ReadOnlyOrUntitled,
+    /// Write operation targeting a file-backed document with a verified write grant.
+    AuthorizedWrite {
+        resolved_path: PathBuf,
+        path_key: String,
+        grant_id: String,
+    },
+    /// Preflight rejected the write target with a structured tool error
+    /// (e.g. `READ_ONLY_PRESENTATION`) without touching disk or editor state.
+    StructuredReject { error_code: String, message: String },
+}
+
+fn is_read_only_source_arg(args: &Map<String, Value>) -> bool {
+    args.get("readOnly").and_then(Value::as_bool) == Some(true)
+        || args
+            .get("role")
+            .and_then(Value::as_str)
+            .is_some_and(|role| role.eq_ignore_ascii_case("read_only_source"))
+}
+
+/// Validates read/write role separation and `AccessRegistry` write grants
+/// synchronously before acquiring any async lock or dispatching to the renderer.
+pub(super) fn preflight_document_tool_access(
+    state: Option<&crate::state::AppState>,
+    window_label: &str,
+    call: &ParsedToolCall,
+) -> AppResult<DocumentToolAccessPlan> {
+    let explicit_path = call
+        .args
+        .get("targetPath")
+        .or_else(|| call.args.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_grant = call
+        .args
+        .get("grantId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if !is_document_write_tool(&call.tool) {
+        // Read-only tool: if an explicit file path is provided, enforce read grant
+        // without ever requesting write permission or entering PATH_LOCKS.
+        if let (Some(app_state), Some(path)) = (state, explicit_path) {
+            let grant_id = explicit_grant.ok_or_else(|| {
+                AppError::new(
+                    codes::ACCESS_DENIED,
+                    "Read target requires an authorized file grant",
+                )
+            })?;
+            app_state
+                .files
+                .access
+                .resolve(window_label, path, grant_id, false, Some(false))?;
+        }
+        return Ok(DocumentToolAccessPlan::ReadOnlyOrUntitled);
+    }
+
+    if is_read_only_source_arg(&call.args) {
+        return Err(AppError::new(
+            codes::ACCESS_DENIED,
+            "Read-only reference source cannot be modified by a write tool",
+        ));
+    }
+
+    let Some(app_state) = state else {
+        return Ok(DocumentToolAccessPlan::ReadOnlyOrUntitled);
+    };
+
+    let (target_path, grant_id) = match explicit_path {
+        Some(path) => {
+            if coordinated_edit::is_presentation_path(Path::new(path)) {
+                return Ok(DocumentToolAccessPlan::StructuredReject {
+                    error_code: coordinated_edit::ERR_READ_ONLY_PRESENTATION.to_owned(),
+                    message: "READ_ONLY_PRESENTATION".to_owned(),
+                });
+            }
+            let grant = explicit_grant.map(str::to_owned).or_else(|| {
+                app_state.active_document_grant(window_label).and_then(|g| {
+                    (crate::files::path_key(Path::new(&g.path))
+                        == crate::files::path_key(Path::new(path)))
+                    .then_some(g.grant_id)
+                })
+            });
+            let Some(grant_id) = grant else {
+                return Err(AppError::new(
+                    codes::ACCESS_DENIED,
+                    "Write target does not have an authorized write grant",
+                ));
+            };
+            (path.to_owned(), grant_id)
+        }
+        None => {
+            let Some(active) = app_state.active_document_grant(window_label) else {
+                // Untitled draft with no backing file path.
+                return Ok(DocumentToolAccessPlan::ReadOnlyOrUntitled);
+            };
+            if coordinated_edit::is_presentation_path(Path::new(&active.path)) {
+                return Ok(DocumentToolAccessPlan::StructuredReject {
+                    error_code: coordinated_edit::ERR_READ_ONLY_PRESENTATION.to_owned(),
+                    message: "READ_ONLY_PRESENTATION".to_owned(),
+                });
+            }
+            (active.path, active.grant_id)
+        }
+    };
+
+    let resolved =
+        app_state
+            .files
+            .access
+            .resolve(window_label, &target_path, &grant_id, true, Some(false))?;
+    if coordinated_edit::is_presentation_path(&resolved) {
+        return Ok(DocumentToolAccessPlan::StructuredReject {
+            error_code: coordinated_edit::ERR_READ_ONLY_PRESENTATION.to_owned(),
+            message: "READ_ONLY_PRESENTATION".to_owned(),
+        });
+    }
+    let key = crate::files::path_key(&resolved);
+    Ok(DocumentToolAccessPlan::AuthorizedWrite {
+        resolved_path: resolved,
+        path_key: key,
+        grant_id,
+    })
+}
+
+/// Re-verifies an already-resolved write grant in memory while holding the
+/// document lock so a concurrent revoke/rename cannot slip past preflight.
+pub(super) fn verify_document_tool_grant_active(
+    state: Option<&crate::state::AppState>,
+    window_label: &str,
+    plan: &DocumentToolAccessPlan,
+) -> AppResult<()> {
+    if let (
+        Some(app_state),
+        DocumentToolAccessPlan::AuthorizedWrite {
+            resolved_path,
+            grant_id,
+            ..
+        },
+    ) = (state, plan)
+    {
+        app_state.files.access.ensure_grant_active(
+            window_label,
+            grant_id,
+            resolved_path,
+            true,
+            Some(false),
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn should_notify_peer_windows_after_tool(
+    tool: &str,
+    outcome: &AppResult<Value>,
+) -> bool {
+    if !is_document_write_tool(tool) {
+        return false;
+    }
+    let Ok(value) = outcome else {
+        return false;
+    };
+    let succeeded = value
+        .get("success")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !succeeded {
+        return false;
+    }
+    value.get("changed").and_then(Value::as_bool) != Some(false)
+}
 
 /// How the wait for a renderer document result ended (wps_06 B1).
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
@@ -234,13 +445,18 @@ impl AgentRuntime {
     }
 
     /// Serialization primitive shared by every agent editing the same
-    /// document (wps_06 C3).
-    pub(super) async fn document_lock(&self, window_label: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.document_locks
-            .lock()
-            .entry(window_label.to_owned())
-            .or_default()
-            .clone()
+    /// document (wps_06 C3). Uses weak references and prunes dead entries on
+    /// acquisition so opening many documents never grows `document_locks`
+    /// without bound.
+    pub(super) async fn document_lock(&self, lock_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.document_locks.lock();
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(lock_key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(lock_key.to_owned(), Arc::downgrade(&lock));
+        lock
     }
 
     /// Time the renderer is given to execute and confirm a document command.
@@ -281,13 +497,13 @@ impl AgentRuntime {
 
     async fn acquire_document_lock(
         &self,
-        window_label: &str,
+        lock_key: &str,
         cancellation: &CancellationToken,
     ) -> AppResult<tokio::sync::OwnedMutexGuard<()>> {
         if cancellation.is_cancelled() {
             return Err(provider::cancelled_error());
         }
-        let lock = self.document_lock(window_label).await;
+        let lock = self.document_lock(lock_key).await;
         let queued = lock.lock_owned();
         tokio::pin!(queued);
         tokio::select! {
@@ -341,13 +557,44 @@ impl AgentRuntime {
         if cancellation.is_cancelled() {
             return Err(provider::cancelled_error());
         }
-        // Queue behind any other agent's tool call on this document so
-        // concurrent edits cannot interleave or lose updates (wps_06 C3).
-        let document_guard = self
-            .acquire_document_lock(window.label(), cancellation)
-            .await?;
+        // Phase 1 (Optimistic Preflight): resolve active document lock key and
+        // validate read/write role separation & AccessRegistry grant synchronously,
+        // dropping all AppState locks before any `.await`.
+        let (lock_key, active_path_key, access_plan) = {
+            let state = window.try_state::<crate::state::AppState>();
+            let access_plan =
+                preflight_document_tool_access(state.as_deref(), window.label(), call)?;
+            let (mut lock_key, mut active_path_key) =
+                resolve_document_lock_key(state.as_deref(), window.label());
+            if let DocumentToolAccessPlan::AuthorizedWrite { path_key, .. } = &access_plan {
+                lock_key = document_lock_key_for_path(window.label(), Some(path_key.as_str()));
+                active_path_key = Some(path_key.clone());
+            }
+            (lock_key, active_path_key, access_plan)
+        };
+        if let DocumentToolAccessPlan::StructuredReject {
+            error_code,
+            message,
+        } = access_plan
+        {
+            return Ok(json!({
+                "success": false,
+                "changed": false,
+                "errorCode": error_code,
+                "error": message,
+            }));
+        }
+        // Queue behind any other agent's tool call on this physical document
+        // (or window fallback for untitled drafts) so concurrent edits across
+        // windows cannot interleave or lose updates (wps_06 C3).
+        let document_guard = self.acquire_document_lock(&lock_key, cancellation).await?;
         if cancellation.is_cancelled() {
             return Err(provider::cancelled_error());
+        }
+        // In-lock grant re-verification before dispatching any write command.
+        {
+            let state = window.try_state::<crate::state::AppState>();
+            verify_document_tool_grant_active(state.as_deref(), window.label(), &access_plan)?;
         }
 
         let operation_id = Uuid::new_v4().to_string();
@@ -379,7 +626,7 @@ impl AgentRuntime {
         let result = await_document_result(receiver, approval_wait_rx, cancellation).await;
         drop(_pending_guard);
 
-        finalize_document_tool_outcome(
+        let outcome = finalize_document_tool_outcome(
             document_guard,
             result,
             DocumentOperationMeta {
@@ -400,7 +647,20 @@ impl AgentRuntime {
                     log::debug!("ignoring lw:agent-cancel emit failure for {target:?}: {error}");
                 }
             },
-        )
+        );
+        if should_notify_peer_windows_after_tool(&call.tool, &outcome) {
+            if let Some(path_key) = active_path_key.as_deref() {
+                if let Some(state) = window.try_state::<crate::state::AppState>() {
+                    state.notify_peer_windows_by_path_key(
+                        window,
+                        path_key,
+                        "agent-write",
+                        Some(&call.tool),
+                    );
+                }
+            }
+        }
+        outcome
     }
 }
 
@@ -1236,5 +1496,390 @@ mod tests {
             .expect_err("oversized result should still return RESPONSE_TOO_LARGE");
         assert_eq!(err.code, codes::RESPONSE_TOO_LARGE);
         assert!(runtime.pending_documents.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cross_window_same_canonical_path_shares_mutex_with_max_concurrency_one() {
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_test(
+            temp.path().join("app-data"),
+            temp.path().to_path_buf(),
+        )
+        .unwrap();
+        let shared = temp.path().join("shared.docx");
+        std::fs::write(&shared, b"docx-content").unwrap();
+        let canonical = std::fs::canonicalize(&shared).unwrap();
+        // Register window-1 with canonical path and window-2 with a non-normalized
+        // equivalent path (`./shared.docx`) to verify normalization unifies keys.
+        let non_canonical = temp.path().join(".").join("shared.docx");
+
+        state.set_window_current_file(
+            "window-1",
+            Some(crate::files::models::GrantedPath {
+                path: canonical.to_string_lossy().into_owned(),
+                grant_id: "g-1".to_owned(),
+            }),
+        );
+        state.set_window_current_file(
+            "window-2",
+            Some(crate::files::models::GrantedPath {
+                path: non_canonical.to_string_lossy().into_owned(),
+                grant_id: "g-2".to_owned(),
+            }),
+        );
+
+        let (key_1, path_1) = resolve_document_lock_key(Some(&state), "window-1");
+        let (key_2, path_2) = resolve_document_lock_key(Some(&state), "window-2");
+        assert!(key_1.starts_with("doc:"));
+        assert_eq!(key_1, key_2);
+        assert_eq!(path_1, path_2);
+
+        // AppState::current_files must not be locked after key resolution.
+        assert!(state.current_files.try_lock().is_some());
+
+        let runtime = Arc::new(AgentRuntime::default());
+        let lock_1 = runtime.document_lock(&key_1).await;
+        let lock_2 = runtime.document_lock(&key_2).await;
+        assert!(
+            Arc::ptr_eq(&lock_1, &lock_2),
+            "different window labels pointing to the same canonical path must share one mutex"
+        );
+        drop(lock_1);
+        drop(lock_2);
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let run_window = |rt: Arc<AgentRuntime>,
+                          key: String,
+                          active: Arc<AtomicUsize>,
+                          peak: Arc<AtomicUsize>| async move {
+            let cancel = CancellationToken::new();
+            let _guard = rt.acquire_document_lock(&key, &cancel).await.unwrap();
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            active.fetch_sub(1, Ordering::SeqCst);
+        };
+
+        let t1 = tokio::spawn(run_window(
+            Arc::clone(&runtime),
+            key_1,
+            Arc::clone(&in_flight),
+            Arc::clone(&max_in_flight),
+        ));
+        let t2 = tokio::spawn(run_window(
+            Arc::clone(&runtime),
+            key_2,
+            Arc::clone(&in_flight),
+            Arc::clone(&max_in_flight),
+        ));
+        let (r1, r2) = tokio::join!(t1, t2);
+        r1.unwrap();
+        r2.unwrap();
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            1,
+            "max concurrent document tool executions on the same physical file must be 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_filename_in_different_directories_do_not_block_each_other() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_test(
+            temp.path().join("app-data"),
+            temp.path().to_path_buf(),
+        )
+        .unwrap();
+        let dir_a = temp.path().join("dirA");
+        let dir_b = temp.path().join("dirB");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let doc_a = dir_a.join("doc.docx");
+        let doc_b = dir_b.join("doc.docx");
+        std::fs::write(&doc_a, b"a").unwrap();
+        std::fs::write(&doc_b, b"b").unwrap();
+
+        state.set_window_current_file(
+            "window-a",
+            Some(crate::files::models::GrantedPath {
+                path: doc_a.to_string_lossy().into_owned(),
+                grant_id: "ga".to_owned(),
+            }),
+        );
+        state.set_window_current_file(
+            "window-b",
+            Some(crate::files::models::GrantedPath {
+                path: doc_b.to_string_lossy().into_owned(),
+                grant_id: "gb".to_owned(),
+            }),
+        );
+
+        let (key_a, _) = resolve_document_lock_key(Some(&state), "window-a");
+        let (key_b, _) = resolve_document_lock_key(Some(&state), "window-b");
+        assert_ne!(key_a, key_b);
+
+        let runtime = AgentRuntime::default();
+        let cancel_a = CancellationToken::new();
+        let cancel_b = CancellationToken::new();
+        let _guard_a = runtime
+            .acquire_document_lock(&key_a, &cancel_a)
+            .await
+            .unwrap();
+        // Second window pointing to /dirB/doc.docx acquires immediately without blocking.
+        let guard_b = tokio::time::timeout(
+            Duration::from_millis(100),
+            runtime.acquire_document_lock(&key_b, &cancel_b),
+        )
+        .await
+        .expect("different directories with same filename must not block each other")
+        .unwrap();
+        drop(guard_b);
+    }
+
+    #[tokio::test]
+    async fn untitled_draft_falls_back_to_window_scoped_lock_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_test(
+            temp.path().join("app-data"),
+            temp.path().to_path_buf(),
+        )
+        .unwrap();
+
+        let (key_1, path_1) = resolve_document_lock_key(Some(&state), "draft-1");
+        let (key_2, path_2) = resolve_document_lock_key(Some(&state), "draft-2");
+        assert_eq!(key_1, "win:draft-1");
+        assert_eq!(key_2, "win:draft-2");
+        assert!(path_1.is_none());
+        assert!(path_2.is_none());
+
+        let runtime = AgentRuntime::default();
+        let cancel = CancellationToken::new();
+        let _guard_1 = runtime
+            .acquire_document_lock(&key_1, &cancel)
+            .await
+            .unwrap();
+        let _guard_2 = tokio::time::timeout(
+            Duration::from_millis(100),
+            runtime.acquire_document_lock(&key_2, &cancel),
+        )
+        .await
+        .expect("different untitled windows must not block each other")
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_second_window_waiting_for_shared_doc_lock_returns_cancelled_without_leak() {
+        let runtime = Arc::new(AgentRuntime::default());
+        let shared_key = document_lock_key_for_path("win-1", Some("/ws/shared.docx"));
+        let cancel_1 = CancellationToken::new();
+        let cancel_2 = CancellationToken::new();
+
+        let guard_1 = runtime
+            .acquire_document_lock(&shared_key, &cancel_1)
+            .await
+            .unwrap();
+
+        let rt_2 = Arc::clone(&runtime);
+        let key_2 = shared_key.clone();
+        let cancel_2_clone = cancel_2.clone();
+        let waiter =
+            tokio::spawn(async move { rt_2.acquire_document_lock(&key_2, &cancel_2_clone).await });
+
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "second window must wait while first window holds shared document lock"
+        );
+
+        // Cancel the waiting second window -> must immediately return cancelled_error().
+        cancel_2.cancel();
+        let waiter_err = tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("cancelled waiter must exit promptly")
+            .expect("waiter task should not panic")
+            .expect_err("cancelled waiter must return error");
+        assert_eq!(waiter_err.code, provider::cancelled_error().code);
+
+        // Release first window's lock -> lock must not be leaked; a third caller acquires immediately.
+        drop(guard_1);
+        let cancel_3 = CancellationToken::new();
+        let guard_3 = tokio::time::timeout(
+            Duration::from_millis(200),
+            runtime.acquire_document_lock(&shared_key, &cancel_3),
+        )
+        .await
+        .expect("lock must not leak after cancelling a waiter")
+        .unwrap();
+        drop(guard_3);
+    }
+
+    #[tokio::test]
+    async fn unused_document_locks_are_pruned_via_weak_references() {
+        let runtime = AgentRuntime::default();
+        let key_a = document_lock_key_for_path("win-1", Some("/ws/doc-a.docx"));
+        let key_b = document_lock_key_for_path("win-2", Some("/ws/doc-b.docx"));
+        let cancel = CancellationToken::new();
+
+        {
+            let _guard_a = runtime
+                .acquire_document_lock(&key_a, &cancel)
+                .await
+                .unwrap();
+            assert!(runtime.document_locks.lock().contains_key(&key_a));
+        }
+
+        // Once guard_a is dropped, acquiring another lock prunes the dead weak entry for key_a.
+        let _guard_b = runtime
+            .acquire_document_lock(&key_b, &cancel)
+            .await
+            .unwrap();
+        {
+            let locks = runtime.document_locks.lock();
+            assert!(
+                !locks.contains_key(&key_a),
+                "dead weak document_locks entry must be pruned on subsequent lock acquisition"
+            );
+            assert!(locks.contains_key(&key_b));
+        }
+    }
+
+    #[test]
+    fn should_notify_peer_windows_only_on_successful_write_tools() {
+        assert!(!should_notify_peer_windows_after_tool(
+            "read_document",
+            &Ok(json!({ "success": true })),
+        ));
+        assert!(!is_document_write_tool("locate_document"));
+        assert!(!should_notify_peer_windows_after_tool(
+            "locate_document",
+            &Ok(json!({ "success": true })),
+        ));
+        assert!(!should_notify_peer_windows_after_tool(
+            "replace_text",
+            &Ok(json!({ "success": false, "outcomeUnknown": true })),
+        ));
+        assert!(!should_notify_peer_windows_after_tool(
+            "replace_text",
+            &Ok(json!({ "success": true, "changed": false })),
+        ));
+        assert!(!should_notify_peer_windows_after_tool(
+            "replace_text",
+            &Err(provider::cancelled_error()),
+        ));
+        assert!(should_notify_peer_windows_after_tool(
+            "replace_text",
+            &Ok(json!({ "success": true })),
+        ));
+        assert!(should_notify_peer_windows_after_tool(
+            "set_cell_value",
+            &Ok(json!({ "success": true, "changed": true })),
+        ));
+    }
+
+    #[test]
+    fn preflight_document_tool_access_enforces_role_grants_and_presentation_boundary() {
+        use crate::files::access::GrantSource;
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_test(
+            temp.path().join("app-data"),
+            temp.path().to_path_buf(),
+        )
+        .unwrap();
+
+        let doc = temp.path().join("report.md");
+        let pptx = temp.path().join("slides.pptx");
+        let ro_doc = temp.path().join("reference.md");
+        std::fs::write(&doc, "hello").unwrap();
+        std::fs::write(&pptx, "slides").unwrap();
+        std::fs::write(&ro_doc, "ref").unwrap();
+
+        let write_grant = state
+            .files
+            .access
+            .grant_existing("main", &doc, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let pptx_grant = state
+            .files
+            .access
+            .grant_existing("main", &pptx, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let ro_grant = state
+            .files
+            .access
+            .grant_existing("main", &ro_doc, false, GrantSource::CurrentDocument)
+            .unwrap();
+
+        // 1. Read-only tool does not require write permission.
+        let mut read_args = Map::new();
+        read_args.insert("targetPath".to_owned(), json!(ro_doc.to_string_lossy()));
+        read_args.insert("grantId".to_owned(), json!(ro_grant.grant_id));
+        let read_call = ParsedToolCall {
+            tool: "read_document".to_owned(),
+            args: read_args,
+        };
+        assert_eq!(
+            preflight_document_tool_access(Some(&state), "main", &read_call).unwrap(),
+            DocumentToolAccessPlan::ReadOnlyOrUntitled
+        );
+
+        // 2. Write tool targeting a read-only source returns ACCESS_DENIED.
+        let mut ro_write_args = Map::new();
+        ro_write_args.insert("targetPath".to_owned(), json!(ro_doc.to_string_lossy()));
+        ro_write_args.insert("grantId".to_owned(), json!(ro_grant.grant_id));
+        ro_write_args.insert("role".to_owned(), json!("read_only_source"));
+        let ro_write_call = ParsedToolCall {
+            tool: "replace_text".to_owned(),
+            args: ro_write_args,
+        };
+        let err = preflight_document_tool_access(Some(&state), "main", &ro_write_call).unwrap_err();
+        assert_eq!(err.code, codes::ACCESS_DENIED);
+
+        // 3. Write tool targeting an unauthorized path returns ACCESS_DENIED.
+        let mut unauth_args = Map::new();
+        unauth_args.insert("targetPath".to_owned(), json!(doc.to_string_lossy()));
+        unauth_args.insert("grantId".to_owned(), json!("invalid-grant"));
+        let unauth_call = ParsedToolCall {
+            tool: "replace_text".to_owned(),
+            args: unauth_args,
+        };
+        let err = preflight_document_tool_access(Some(&state), "main", &unauth_call).unwrap_err();
+        assert_eq!(err.code, codes::ACCESS_DENIED);
+
+        // 4. Write tool targeting .pptx returns StructuredReject(READ_ONLY_PRESENTATION).
+        let mut pptx_args = Map::new();
+        pptx_args.insert("targetPath".to_owned(), json!(pptx.to_string_lossy()));
+        pptx_args.insert("grantId".to_owned(), json!(pptx_grant.grant_id));
+        let pptx_call = ParsedToolCall {
+            tool: "replace_text".to_owned(),
+            args: pptx_args,
+        };
+        assert_eq!(
+            preflight_document_tool_access(Some(&state), "main", &pptx_call).unwrap(),
+            DocumentToolAccessPlan::StructuredReject {
+                error_code: coordinated_edit::ERR_READ_ONLY_PRESENTATION.to_owned(),
+                message: "READ_ONLY_PRESENTATION".to_owned(),
+            }
+        );
+
+        // 5. Authorized write passes preflight and in-lock verification, then fails if grant revoked.
+        let mut ok_args = Map::new();
+        ok_args.insert("targetPath".to_owned(), json!(doc.to_string_lossy()));
+        ok_args.insert("grantId".to_owned(), json!(write_grant.grant_id));
+        let ok_call = ParsedToolCall {
+            tool: "replace_text".to_owned(),
+            args: ok_args,
+        };
+        let plan = preflight_document_tool_access(Some(&state), "main", &ok_call).unwrap();
+        verify_document_tool_grant_active(Some(&state), "main", &plan).unwrap();
+
+        state.files.access.revoke("main", &write_grant.grant_id);
+        let revoked_err =
+            verify_document_tool_grant_active(Some(&state), "main", &plan).unwrap_err();
+        assert_eq!(revoked_err.code, codes::ACCESS_DENIED);
     }
 }
