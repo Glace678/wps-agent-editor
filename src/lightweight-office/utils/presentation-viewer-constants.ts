@@ -1,3 +1,12 @@
+import {
+  getPptThumbnailLruCapacity,
+  PPT_MEDIA_CACHE_BUDGETS,
+  PPT_THUMBNAIL_LRU_CAPACITY,
+  resolveCacheBudget,
+} from '@/lib/memory-tier'
+import { safeStorage } from '@/lib/safe-storage'
+import { getExtension } from './file-io'
+
 export const MIN_ZOOM = 50
 export const MAX_ZOOM = 250
 export const ZOOM_STEP = 25
@@ -11,12 +20,20 @@ export const THUMBNAIL_RESIZER_WIDTH = 6
 export const THUMBNAIL_RENDER_WIDTH = 372
 export const THUMBNAIL_ROW_CHROME_WIDTH = 40
 export const THUMBNAIL_OBSERVER_ROOT_MARGIN = '300px 0px'
-export const THUMBNAIL_LRU_CAPACITY = 28
-export const PRESENTATION_MEDIA_CACHE_BUDGET_BYTES = 64 * 1024 * 1024
+export const THUMBNAIL_LRU_CAPACITY = PPT_THUMBNAIL_LRU_CAPACITY.high
+export const PRESENTATION_MEDIA_CACHE_BUDGET_BYTES = PPT_MEDIA_CACHE_BUDGETS.high.maxBytes
 export const THUMBNAIL_PANE_STORAGE_KEY = 'presentation-thumbnail-pane-width'
 export const WHEEL_NAVIGATION_THRESHOLD = 32
 export const WHEEL_NAVIGATION_IDLE_MS = 160
 export const MAX_OUTLINE_SLIDES = 100
+
+export function resolveThumbnailLruCapacity(deviceMemoryGb?: number | null): number {
+  return getPptThumbnailLruCapacity(deviceMemoryGb)
+}
+
+export function resolvePresentationMediaCacheBudgetBytes(deviceMemoryGb?: number | null): number {
+  return resolveCacheBudget(PPT_MEDIA_CACHE_BUDGETS, deviceMemoryGb).maxBytes
+}
 
 export const presentationMenuContentClass =
   'z-[10000] min-w-[210px] rounded-[4px] border border-black/15 bg-[#f9f9f9] p-1 text-[12px] text-[#202020] shadow-xl dark:border-white/15 dark:bg-[#2c2c2c] dark:text-[#f4f4f4]'
@@ -24,9 +41,6 @@ export const presentationMenuItemClass =
   'flex h-8 cursor-default select-none items-center gap-2 rounded-[3px] px-2 outline-none data-[disabled]:opacity-40 data-[highlighted]:bg-black/[0.07] dark:data-[highlighted]:bg-white/[0.1]'
 
 export const NON_EDITABLE_PLACEHOLDER_TYPES = new Set(['dt', 'ftr', 'sldNum'])
-
-import { safeStorage } from '@/lib/safe-storage'
-import { getExtension } from './file-io'
 
 export function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value))
