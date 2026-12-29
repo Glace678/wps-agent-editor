@@ -91,7 +91,7 @@ pub async fn files_list(
     .await
 }
 
-fn resolve_open_target(
+pub(crate) fn resolve_open_target(
     access: &crate::files::access::AccessRegistry,
     owner: &str,
     path: &str,
@@ -533,7 +533,10 @@ pub(super) fn resolve_session_path(
     // and legacy .doc/.odt -> .docx saves switch the active tab to the newly
     // saved path while still holding its SaveDialog grant (and the check below
     // verifies the file actually exists on disk).
-    if matches!(source, GrantSource::Attachment | GrantSource::Startup) {
+    if matches!(
+        source,
+        GrantSource::Attachment | GrantSource::Startup | GrantSource::DragDrop
+    ) {
         return Err(AppError::new(
             crate::error::codes::ACCESS_DENIED,
             "Attachment and transient startup grants cannot be persisted in the file session",
@@ -751,6 +754,8 @@ where
     crate::documents::converter::evict_prepare_cache_path(&new_path);
     agent_runtime.evict_attachment_cache_for_path(&old_path);
     agent_runtime.evict_attachment_cache_for_path(&new_path);
+    crate::documents::index::evict_document_index_for_path(&old_path);
+    crate::documents::index::evict_document_index_for_path(&new_path);
 
     if let Some(granted) = granted {
         result.path = Some(granted.path);
@@ -964,6 +969,7 @@ where
         files.access.revoke_path_all_owners(file);
         crate::documents::converter::evict_prepare_cache_path(file);
         agent_runtime.evict_attachment_cache_for_path(file);
+        crate::documents::index::evict_document_index_for_path(file);
         let recent = match files.recent.remove(file).await {
             Ok(entries) => Some(entries),
             Err(error) => {
@@ -1274,18 +1280,27 @@ pub async fn files_history_list(
     list_history_for_granted_file(window.label(), &path, &grant_id, &state.files).await
 }
 
-async fn restore_file_history_for_owner(
-    owner: &str,
-    path: &str,
-    grant_id: &str,
-    version_id: &str,
+struct RestoreHistoryRequest<'a> {
+    owner: &'a str,
+    path: &'a str,
+    grant_id: &'a str,
+    version_id: &'a str,
+}
+
+async fn restore_file_history_for_owner_with_notifier(
+    request: RestoreHistoryRequest<'_>,
     files: &FileServices,
     agent_runtime: &crate::agents::runtime::AgentRuntime,
-    is_open_elsewhere: impl FnOnce(&Path) -> bool,
+    is_open_elsewhere: impl Fn(&Path) -> bool,
+    notify_peers: impl FnOnce(&Path),
 ) -> AppResult<FileOperationResult> {
-    let file = files
-        .access
-        .resolve(owner, path, grant_id, true, Some(false))?;
+    let file = files.access.resolve(
+        request.owner,
+        request.path,
+        request.grant_id,
+        true,
+        Some(false),
+    )?;
     if is_open_elsewhere(&file) {
         return Ok(FileOperationResult::failure(FILE_OPEN_ERROR_CODE));
     }
@@ -1293,11 +1308,19 @@ async fn restore_file_history_for_owner(
     let _path_guard = path_lock.lock_owned().await;
     files
         .access
-        .ensure_grant_active(owner, grant_id, &file, true, Some(false))?;
-    let outcome = files.history.restore(&file, version_id).await?;
+        .ensure_grant_active(request.owner, request.grant_id, &file, true, Some(false))?;
+    if is_open_elsewhere(&file) {
+        return Ok(FileOperationResult::failure(FILE_OPEN_ERROR_CODE));
+    }
+    let outcome = files.history.restore(&file, request.version_id).await?;
     if outcome.restored {
         crate::documents::converter::evict_prepare_cache_path(&file);
         agent_runtime.evict_attachment_cache_for_path(&file);
+        crate::documents::index::evict_document_index_for_path(&file);
+    }
+    drop(_path_guard);
+    if outcome.restored {
+        notify_peers(&file);
     }
     Ok(if outcome.restored {
         FileOperationResult {
@@ -1313,6 +1336,31 @@ async fn restore_file_history_for_owner(
     })
 }
 
+#[cfg(test)]
+async fn restore_file_history_for_owner(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    version_id: &str,
+    files: &FileServices,
+    agent_runtime: &crate::agents::runtime::AgentRuntime,
+    is_open_elsewhere: impl Fn(&Path) -> bool,
+) -> AppResult<FileOperationResult> {
+    restore_file_history_for_owner_with_notifier(
+        RestoreHistoryRequest {
+            owner,
+            path,
+            grant_id,
+            version_id,
+        },
+        files,
+        agent_runtime,
+        is_open_elsewhere,
+        |_| {},
+    )
+    .await
+}
+
 #[tauri::command]
 pub async fn files_history_restore(
     path: String,
@@ -1322,14 +1370,19 @@ pub async fn files_history_restore(
     state: State<'_, AppState>,
 ) -> AppResult<FileOperationResult> {
     let owner = window.label();
-    restore_file_history_for_owner(
-        owner,
-        &path,
-        &grant_id,
-        &version_id,
+    restore_file_history_for_owner_with_notifier(
+        RestoreHistoryRequest {
+            owner,
+            path: &path,
+            grant_id: &grant_id,
+            version_id: &version_id,
+        },
         &state.files,
         &state.agent_runtime,
         |p| state.is_file_open_in_other_window(owner, p),
+        |restored_path| {
+            state.notify_peer_windows_by_path(&window, restored_path, "history-restore", None);
+        },
     )
     .await
 }
@@ -4879,5 +4932,122 @@ mod tests {
         )
         .unwrap();
         assert!(w2_delete_old.success);
+    }
+
+    #[tokio::test]
+    async fn restore_file_history_rechecks_open_elsewhere_inside_path_lock_and_notifies_on_success()
+    {
+        use std::sync::{Arc, Mutex};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap(),
+        );
+        let file = temp.path().join("history-race.txt");
+        std::fs::write(&file, b"v1-original").unwrap();
+        let canonical = std::fs::canonicalize(&file).unwrap();
+
+        let grant_w1 = state
+            .files
+            .access
+            .grant_existing("window-1", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+        let grant_w2 = state
+            .files
+            .access
+            .grant_existing("window-2", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+
+        // Create a history snapshot for v1, then write v2.
+        state
+            .files
+            .history
+            .write_with_snapshot(&canonical, b"v2-updated")
+            .await
+            .unwrap();
+        let versions = state.files.history.list(&canonical).await.unwrap();
+        assert!(!versions.is_empty());
+        let v1_id = versions[0].id.clone();
+
+        // Hold path_lock so window-1 passes the pre-lock check and blocks on path_lock.
+        let lock = path_locks::path_lock(&canonical);
+        let guard = lock.lock_owned().await;
+
+        let notified_blocked = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let notified_blocked_clone = Arc::clone(&notified_blocked);
+        let state_for_task = Arc::clone(&state);
+        let path_w1 = grant_w1.path.clone();
+        let grant_id_w1 = grant_w1.grant_id.clone();
+        let version_for_task = v1_id.clone();
+
+        let restore_task = tokio::spawn(async move {
+            restore_file_history_for_owner_with_notifier(
+                RestoreHistoryRequest {
+                    owner: "window-1",
+                    path: &path_w1,
+                    grant_id: &grant_id_w1,
+                    version_id: &version_for_task,
+                },
+                &state_for_task.files,
+                &state_for_task.agent_runtime,
+                |p| state_for_task.is_file_open_in_other_window("window-1", p),
+                |restored_path| {
+                    notified_blocked_clone
+                        .lock()
+                        .unwrap()
+                        .push(restored_path.to_path_buf());
+                },
+            )
+            .await
+        });
+
+        // Yield so restore_task advances past the pre-lock check and awaits path_lock.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        // Now window-2 opens the file before the lock is released.
+        state.set_window_current_file("window-2", Some(grant_w2));
+        drop(guard);
+
+        let blocked_result = restore_task.await.unwrap().unwrap();
+        assert!(!blocked_result.success);
+        assert_eq!(blocked_result.error_code, Some(FILE_OPEN_ERROR_CODE));
+        assert_eq!(std::fs::read(&canonical).unwrap(), b"v2-updated");
+        assert!(
+            notified_blocked.lock().unwrap().is_empty(),
+            "peer notification must not fire when restore is blocked inside path_lock"
+        );
+
+        // Once window-2 closes the file, restore succeeds and triggers peer notification.
+        state.set_window_current_file("window-2", None);
+        let notified_success = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let notified_success_clone = Arc::clone(&notified_success);
+        let restored = restore_file_history_for_owner_with_notifier(
+            RestoreHistoryRequest {
+                owner: "window-1",
+                path: &grant_w1.path,
+                grant_id: &grant_w1.grant_id,
+                version_id: &v1_id,
+            },
+            &state.files,
+            &state.agent_runtime,
+            |p| state.is_file_open_in_other_window("window-1", p),
+            |restored_path| {
+                notified_success_clone
+                    .lock()
+                    .unwrap()
+                    .push(restored_path.to_path_buf());
+            },
+        )
+        .await
+        .unwrap();
+        assert!(restored.success);
+        assert_eq!(std::fs::read(&canonical).unwrap(), b"v1-original");
+        assert_eq!(
+            notified_success.lock().unwrap().as_slice(),
+            &[canonical],
+            "successful history restore must invoke peer notification with canonical path"
+        );
     }
 }
