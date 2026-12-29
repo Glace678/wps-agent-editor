@@ -111,7 +111,7 @@ async function installWordDesktopMock(page: Page, workbook: number[] | null = nu
         case 'app_i18n_set_language':
         case 'app_theme_set':
         case 'app_startup_healthy':
-        case 'documents_set_current_file': return { success: true }
+        case 'documents_set_current_file':
         case 'documents_set_open_files': return { success: true }
         default:
           // Fail closed: do not pretend an unmodeled command succeeded.

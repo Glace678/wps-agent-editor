@@ -38,8 +38,26 @@ pub(super) fn anthropic_event_delta<'a>(event_name: &str, value: &'a Value) -> O
     }
 }
 
+fn first_non_empty_str<'a>(value: &'a Value, pointers: &[&str]) -> Option<&'a str> {
+    pointers.iter().find_map(|pointer| {
+        value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+    })
+}
+
+fn truncated_sse_stream_error(provider: &str) -> AppError {
+    AppError::new(
+        crate::error::codes::PROVIDER_ERROR,
+        format!("{provider} SSE stream ended unexpectedly before completion"),
+    )
+    .with_retryable(true)
+}
+
 pub(super) fn parse_openai_events(
     events: Vec<(String, Value)>,
+    saw_done: bool,
 ) -> AppResult<(String, Option<String>, AgentCacheUsage)> {
     let mut text = String::new();
     let mut reasoning = String::new();
@@ -55,12 +73,15 @@ pub(super) fn parse_openai_events(
         } else if let Some(content) = value.pointer("/choices/0/message/content") {
             append_content(&mut text, content)?;
         }
-        if let Some(delta_reasoning) = value
-            .pointer("/choices/0/delta/reasoning_content")
-            .or_else(|| value.pointer("/choices/0/delta/reasoning"))
-            .or_else(|| value.pointer("/choices/0/message/reasoning_content"))
-            .and_then(Value::as_str)
-        {
+        if let Some(delta_reasoning) = first_non_empty_str(
+            &value,
+            &[
+                "/choices/0/delta/reasoning_content",
+                "/choices/0/delta/reasoning",
+                "/choices/0/message/reasoning_content",
+                "/choices/0/message/reasoning",
+            ],
+        ) {
             if reasoning.len().saturating_add(delta_reasoning.len()) <= MAX_RESPONSE_TEXT_BYTES {
                 reasoning.push_str(delta_reasoning);
             }
@@ -89,6 +110,9 @@ pub(super) fn parse_openai_events(
             crate::error::codes::INVALID_PROVIDER_RESPONSE,
             message,
         ));
+    }
+    if !saw_done && finish_reason.is_none() {
+        return Err(truncated_sse_stream_error("OpenAI-compatible"));
     }
     Ok((text, (!reasoning.is_empty()).then_some(reasoning), usage))
 }
@@ -179,6 +203,7 @@ pub(super) fn parse_anthropic_events(
     let mut text = String::new();
     let mut uncached_input = 0u64;
     let mut stop_reason: Option<String> = None;
+    let mut saw_message_stop = false;
     let mut saw_thinking = false;
     let mut usage = AgentCacheUsage {
         requests: 1,
@@ -234,6 +259,9 @@ pub(super) fn parse_anthropic_events(
                     merge_anthropic_stream_usage(&mut usage, &mut uncached_input, reported);
                 }
             }
+            "message_stop" => {
+                saw_message_stop = true;
+            }
             _ => {}
         }
         validate_response_text(&text)?;
@@ -244,6 +272,9 @@ pub(super) fn parse_anthropic_events(
             saw_thinking,
             true,
         ));
+    }
+    if !saw_message_stop && stop_reason.is_none() {
+        return Err(truncated_sse_stream_error("Anthropic"));
     }
     usage.refresh_hit_rate();
     Ok((text, usage))
@@ -294,24 +325,28 @@ pub(super) fn parse_google_events(
             true,
         ));
     }
+    if finish_reason.is_none() {
+        return Err(truncated_sse_stream_error("Google"));
+    }
     Ok((text, usage))
 }
 
 fn merge_google_stream_usage(usage: &mut AgentCacheUsage, value: &Value) {
     if let Some(prompt) = uint(value.get("promptTokenCount")) {
-        usage.prompt_tokens = prompt;
+        usage.prompt_tokens = usage.prompt_tokens.max(prompt);
     }
     if let Some(cached) = uint(value.get("cachedContentTokenCount")) {
-        usage.cache_read_tokens = cached;
+        usage.cache_read_tokens = usage.cache_read_tokens.max(cached);
         usage.measured = true;
     }
     if let Some(completion) = uint(value.get("candidatesTokenCount")) {
-        usage.completion_tokens = completion;
+        usage.completion_tokens = usage.completion_tokens.max(completion);
     }
     if let Some(reasoning) = uint(value.get("thoughtsTokenCount")) {
-        usage.reasoning_tokens = reasoning;
+        usage.reasoning_tokens = usage.reasoning_tokens.max(reasoning);
     }
-    if usage.measured {
+    if usage.prompt_tokens > 0 {
+        usage.measured = true;
         usage.cache_miss_tokens = usage.prompt_tokens.saturating_sub(usage.cache_read_tokens);
     }
     let computed_total = usage
@@ -319,7 +354,7 @@ fn merge_google_stream_usage(usage: &mut AgentCacheUsage, value: &Value) {
         .saturating_add(usage.completion_tokens)
         .saturating_add(usage.reasoning_tokens);
     if let Some(total) = uint(value.get("totalTokenCount")) {
-        usage.total_tokens = total;
+        usage.total_tokens = usage.total_tokens.max(total).max(computed_total);
     } else {
         usage.total_tokens = usage.total_tokens.max(computed_total);
     }
@@ -333,18 +368,18 @@ fn merge_anthropic_stream_usage(
     value: &Value,
 ) {
     if let Some(input) = uint(value.get("input_tokens")) {
-        *uncached_input = input;
+        *uncached_input = (*uncached_input).max(input);
     }
     if let Some(cache_read) = uint(value.get("cache_read_input_tokens")) {
-        usage.cache_read_tokens = cache_read;
+        usage.cache_read_tokens = usage.cache_read_tokens.max(cache_read);
         usage.measured = true;
     }
     if let Some(cache_write) = uint(value.get("cache_creation_input_tokens")) {
-        usage.cache_write_tokens = cache_write;
+        usage.cache_write_tokens = usage.cache_write_tokens.max(cache_write);
         usage.measured = true;
     }
     if let Some(output) = uint(value.get("output_tokens")) {
-        usage.completion_tokens = output;
+        usage.completion_tokens = usage.completion_tokens.max(output);
     }
     usage.cache_miss_tokens = if usage.measured { *uncached_input } else { 0 };
     usage.prompt_tokens = (*uncached_input)
@@ -408,11 +443,21 @@ pub(super) fn google_text(value: &Value) -> String {
 }
 
 pub(super) fn check_provider_error(value: &Value) -> AppResult<()> {
-    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+    if let Some(error) = value
+        .get("error")
+        .filter(|error| !matches!(error, Value::Null | Value::Bool(false)))
+    {
         let message = error
             .get("message")
             .and_then(Value::as_str)
-            .or_else(|| error.as_str())
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .or_else(|| {
+                error
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|message| !message.is_empty())
+            })
             .unwrap_or("Provider reported an unspecified error");
         return Err(AppError::new(
             crate::error::codes::PROVIDER_ERROR,
@@ -429,7 +474,11 @@ pub(super) fn provider_error_message(body: &[u8]) -> String {
             value.pointer("/error/status"),
             value.get("message"),
         ] {
-            if let Some(message) = candidate.and_then(Value::as_str) {
+            if let Some(message) = candidate
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|message| !message.is_empty())
+            {
                 return truncate_chars(message, 2048);
             }
         }
@@ -453,10 +502,403 @@ pub(super) fn openai_text(value: &Value) -> Option<String> {
 }
 
 pub(super) fn openai_reasoning_text(value: &Value) -> Option<String> {
-    value
-        .pointer("/choices/0/message/reasoning_content")
-        .or_else(|| value.pointer("/choices/0/message/reasoning"))
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(|text| truncate_chars(text, MAX_RESPONSE_TEXT_BYTES))
+    first_non_empty_str(
+        value,
+        &[
+            "/choices/0/message/reasoning_content",
+            "/choices/0/message/reasoning",
+        ],
+    )
+    .map(|text| truncate_chars(text, MAX_RESPONSE_TEXT_BYTES))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openai_reasoning_falls_back_when_reasoning_content_is_null_or_empty() {
+        let null_payload = json!({
+            "choices": [{
+                "message": {
+                    "content": "answer",
+                    "reasoning_content": null,
+                    "reasoning": "fallback from null"
+                }
+            }]
+        });
+        assert_eq!(
+            openai_reasoning_text(&null_payload).as_deref(),
+            Some("fallback from null")
+        );
+
+        let empty_payload = json!({
+            "choices": [{
+                "message": {
+                    "content": "answer",
+                    "reasoning_content": "",
+                    "reasoning": "fallback from empty"
+                }
+            }]
+        });
+        assert_eq!(
+            openai_reasoning_text(&empty_payload).as_deref(),
+            Some("fallback from empty")
+        );
+
+        let non_empty_payload = json!({
+            "choices": [{
+                "message": {
+                    "content": "answer",
+                    "reasoning_content": "primary",
+                    "reasoning": "secondary"
+                }
+            }]
+        });
+        assert_eq!(
+            openai_reasoning_text(&non_empty_payload).as_deref(),
+            Some("primary")
+        );
+    }
+
+    #[test]
+    fn parse_openai_events_falls_back_when_reasoning_content_is_null_or_empty() {
+        let events = vec![
+            (
+                "message".to_owned(),
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "reasoning_content": null,
+                            "reasoning": "step 1; "
+                        }
+                    }]
+                }),
+            ),
+            (
+                "message".to_owned(),
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "reasoning_content": "",
+                            "reasoning": "step 2",
+                            "content": "final answer"
+                        }
+                    }]
+                }),
+            ),
+        ];
+
+        let (text, reasoning, _usage) = parse_openai_events(events, true).expect("valid stream");
+        assert_eq!(text, "final answer");
+        assert_eq!(reasoning.as_deref(), Some("step 1; step 2"));
+    }
+
+    #[test]
+    fn merge_google_stream_usage_preserves_nonzero_counts_on_trailing_zero_chunk() {
+        let events = vec![
+            (
+                "message".to_owned(),
+                json!({
+                    "candidates": [{
+                        "content": { "parts": [{ "text": "hello" }] }
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 120,
+                        "cachedContentTokenCount": 80,
+                        "candidatesTokenCount": 30,
+                        "thoughtsTokenCount": 15,
+                        "totalTokenCount": 165
+                    }
+                }),
+            ),
+            (
+                "message".to_owned(),
+                json!({
+                    "candidates": [{
+                        "content": { "parts": [{ "text": " world" }] },
+                        "finishReason": "STOP"
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 0,
+                        "cachedContentTokenCount": 0,
+                        "candidatesTokenCount": 0,
+                        "thoughtsTokenCount": 0,
+                        "totalTokenCount": 0
+                    }
+                }),
+            ),
+        ];
+
+        let (text, usage) = parse_google_events(events).expect("valid google stream");
+        assert_eq!(text, "hello world");
+        assert!(usage.measured);
+        assert_eq!(usage.prompt_tokens, 120);
+        assert_eq!(usage.cache_read_tokens, 80);
+        assert_eq!(usage.cache_miss_tokens, 40);
+        assert_eq!(usage.completion_tokens, 30);
+        assert_eq!(usage.reasoning_tokens, 15);
+        assert_eq!(usage.total_tokens, 165);
+    }
+
+    #[test]
+    fn merge_google_stream_usage_marks_measured_when_cached_is_zero() {
+        let mut usage = AgentCacheUsage::default();
+        merge_google_stream_usage(
+            &mut usage,
+            &json!({
+                "promptTokenCount": 50,
+                "cachedContentTokenCount": 0,
+                "candidatesTokenCount": 10,
+                "totalTokenCount": 60
+            }),
+        );
+        assert!(usage.measured);
+        assert_eq!(usage.prompt_tokens, 50);
+        assert_eq!(usage.cache_read_tokens, 0);
+        assert_eq!(usage.cache_miss_tokens, 50);
+        assert_eq!(usage.total_tokens, 60);
+    }
+
+    #[test]
+    fn merge_anthropic_stream_usage_preserves_nonzero_counts_on_trailing_zero_chunk() {
+        let events = vec![
+            (
+                "message_start".to_owned(),
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "usage": {
+                            "input_tokens": 40,
+                            "cache_read_input_tokens": 100,
+                            "cache_creation_input_tokens": 20,
+                            "output_tokens": 5
+                        }
+                    }
+                }),
+            ),
+            (
+                "content_block_delta".to_owned(),
+                json!({
+                    "type": "content_block_delta",
+                    "delta": { "type": "text_delta", "text": "done" }
+                }),
+            ),
+            (
+                "message_delta".to_owned(),
+                json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": "end_turn" },
+                    "usage": {
+                        "input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                        "output_tokens": 0
+                    }
+                }),
+            ),
+        ];
+
+        let (text, usage) = parse_anthropic_events(events).expect("valid anthropic stream");
+        assert_eq!(text, "done");
+        assert!(usage.measured);
+        assert_eq!(usage.cache_miss_tokens, 40);
+        assert_eq!(usage.cache_read_tokens, 100);
+        assert_eq!(usage.cache_write_tokens, 20);
+        assert_eq!(usage.prompt_tokens, 160);
+        assert_eq!(usage.completion_tokens, 5);
+        assert_eq!(usage.total_tokens, 165);
+    }
+
+    #[test]
+    fn merge_anthropic_stream_usage_marks_measured_when_cache_fields_are_zero() {
+        let mut usage = AgentCacheUsage::default();
+        let mut uncached_input = 0;
+        merge_anthropic_stream_usage(
+            &mut usage,
+            &mut uncached_input,
+            &json!({
+                "input_tokens": 25,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 10
+            }),
+        );
+        assert!(usage.measured);
+        assert_eq!(usage.cache_miss_tokens, 25);
+        assert_eq!(usage.cache_read_tokens, 0);
+        assert_eq!(usage.prompt_tokens, 25);
+        assert_eq!(usage.completion_tokens, 10);
+        assert_eq!(usage.total_tokens, 35);
+    }
+
+    #[test]
+    fn check_provider_error_ignores_false_and_skips_blank_messages() {
+        assert!(check_provider_error(&json!({ "error": false })).is_ok());
+        assert!(check_provider_error(&json!({ "error": null })).is_ok());
+
+        let err_true = check_provider_error(&json!({ "error": true })).unwrap_err();
+        assert_eq!(err_true.code, crate::error::codes::PROVIDER_ERROR);
+        assert_eq!(err_true.message, "Provider reported an unspecified error");
+
+        let err_blank_obj =
+            check_provider_error(&json!({ "error": { "message": "   " } })).unwrap_err();
+        assert_eq!(err_blank_obj.code, crate::error::codes::PROVIDER_ERROR);
+        assert_eq!(
+            err_blank_obj.message,
+            "Provider reported an unspecified error"
+        );
+
+        let err_blank_str = check_provider_error(&json!({ "error": "  \n\t " })).unwrap_err();
+        assert_eq!(err_blank_str.code, crate::error::codes::PROVIDER_ERROR);
+        assert_eq!(
+            err_blank_str.message,
+            "Provider reported an unspecified error"
+        );
+    }
+
+    #[test]
+    fn provider_error_message_skips_blank_message_and_falls_back() {
+        let body = br#"{"error":{"message":"   ","status":"RESOURCE_EXHAUSTED"}}"#;
+        assert_eq!(provider_error_message(body), "RESOURCE_EXHAUSTED");
+
+        let body_top_level = br#"{"error":{"message":"","status":"  "},"message":" quota hit "}"#;
+        assert_eq!(provider_error_message(body_top_level), "quota hit");
+
+        let body_all_blank = br#"{"error":{"message":"","status":""},"message":"  "}"#;
+        assert_eq!(
+            provider_error_message(body_all_blank),
+            r#"{"error":{"message":"","status":""},"message":"  "}"#
+        );
+    }
+
+    fn spawn_sse_loopback_server(
+        body: &'static str,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let headers =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            stream.write_all(headers.as_bytes()).unwrap();
+            stream.write_all(body.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+        (address, handle)
+    }
+
+    async fn fetch_sse_events(body: &'static str) -> (Vec<(String, Value)>, bool) {
+        let (address, handle) = spawn_sse_loopback_server(body);
+        let client = reqwest::Client::new();
+        let request = client.post(format!("http://{address}/stream"));
+        let payload = send_provider_payload(request, &CancellationToken::new(), None)
+            .await
+            .expect("loopback SSE transport should succeed");
+        handle.join().unwrap();
+        match payload {
+            ProviderPayload::Events { events, saw_done } => (events, saw_done),
+            ProviderPayload::Json(_) => panic!("expected SSE events payload"),
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_truncated_sse_without_done_or_finish_reason_returns_retryable_error() {
+        let (events, saw_done) = fetch_sse_events(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n",
+        ))
+        .await;
+        assert!(!saw_done);
+
+        let err = parse_openai_events(events, saw_done)
+            .expect_err("truncated OpenAI SSE stream must fail");
+        assert_eq!(err.code, crate::error::codes::PROVIDER_ERROR);
+        assert!(err.retryable, "truncated stream error must be retryable");
+        assert!(err.message.contains("unexpectedly before completion"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_truncated_sse_without_stop_reason_or_message_stop_returns_retryable_error() {
+        let (events, _) = fetch_sse_events(concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+        ))
+        .await;
+
+        let err =
+            parse_anthropic_events(events).expect_err("truncated Anthropic SSE stream must fail");
+        assert_eq!(err.code, crate::error::codes::PROVIDER_ERROR);
+        assert!(err.retryable, "truncated stream error must be retryable");
+        assert!(err.message.contains("unexpectedly before completion"));
+    }
+
+    #[tokio::test]
+    async fn google_truncated_sse_without_finish_reason_returns_retryable_error() {
+        let (events, _) = fetch_sse_events(concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" answer\"}]}}]}\n\n",
+        ))
+        .await;
+
+        let err = parse_google_events(events).expect_err("truncated Google SSE stream must fail");
+        assert_eq!(err.code, crate::error::codes::PROVIDER_ERROR);
+        assert!(err.retryable, "truncated stream error must be retryable");
+        assert!(err.message.contains("unexpectedly before completion"));
+    }
+
+    #[tokio::test]
+    async fn complete_sse_streams_and_openai_finish_reason_without_done_succeed() {
+        // Negative control 1: OpenAI-compatible gateway omitting [DONE] but sending finish_reason.
+        let (events, saw_done) = fetch_sse_events(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"compat \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+        ))
+        .await;
+        assert!(!saw_done);
+        let (text, _, _) = parse_openai_events(events, saw_done)
+            .expect("OpenAI stream with finish_reason should succeed even without [DONE]");
+        assert_eq!(text, "compat ok");
+
+        // Negative control 2: OpenAI complete stream ending with [DONE].
+        let (events, saw_done) = fetch_sse_events(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done ok\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ))
+        .await;
+        assert!(saw_done);
+        let (text, _, _) = parse_openai_events(events, saw_done)
+            .expect("OpenAI stream with [DONE] should succeed");
+        assert_eq!(text, "done ok");
+
+        // Negative control 3: Anthropic complete stream ending with message_stop.
+        let (events, _) = fetch_sse_events(concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"anthropic ok\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ))
+        .await;
+        let (text, _) = parse_anthropic_events(events)
+            .expect("Anthropic stream with message_stop should succeed");
+        assert_eq!(text, "anthropic ok");
+
+        // Negative control 4: Google complete stream ending with finishReason: "STOP".
+        let (events, _) = fetch_sse_events(concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"google \"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+        ))
+        .await;
+        let (text, _) =
+            parse_google_events(events).expect("Google stream with finishReason should succeed");
+        assert_eq!(text, "google ok");
+    }
 }
