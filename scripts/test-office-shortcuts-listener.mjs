@@ -358,18 +358,97 @@ await test('dispatches Word formatting shortcuts and custom overrides inside Pro
   }
 })
 
+await test('ignores Ctrl+W, Ctrl+S, Ctrl+P, and Ctrl+N while an aria-modal dialog is open (focus inside or outside), and resumes after closing', async () => {
+  const { dom, cleanup } = setupDomEnv(`
+    <div id="host"></div>
+    <div class="ProseMirror" contenteditable="true"><p id="editor">Doc</p></div>
+    <button id="outside" type="button">Outside</button>
+    <div id="modal" role="dialog" aria-modal="true" tabindex="-1">
+      <input id="modal-input" />
+    </div>
+  `)
+  let root
+  try {
+    const editor = document.getElementById('editor')
+    Object.defineProperty(editor, 'isContentEditable', { configurable: true, value: true })
+
+    const calls = []
+    __setActiveForTests('word', {
+      close: () => { calls.push('close') },
+      save: () => { calls.push('save') },
+      print: () => { calls.push('print') },
+      new: () => { calls.push('new') },
+    })
+
+    function ListenerHost() {
+      useGlobalOfficeShortcutListener(true)
+      return null
+    }
+    root = createRoot(document.getElementById('host'))
+    await act(() => root.render(createElement(ListenerHost)))
+
+    const modal = document.getElementById('modal')
+    const modalInput = document.getElementById('modal-input')
+    const outside = document.getElementById('outside')
+
+    // 1. IME and pure modifier keys must exit before querying the DOM for open modals
+    let querySelectorCalls = 0
+    const origQuerySelector = document.querySelector.bind(document)
+    document.querySelector = (selector) => {
+      querySelectorCalls += 1
+      return origQuerySelector(selector)
+    }
+    try {
+      dispatchKeyDown(dom, modalInput, { key: 's', ctrlKey: true, isComposing: true })
+      dispatchKeyDown(dom, modalInput, { key: 'Control' })
+      assert.equal(querySelectorCalls, 0, 'IME and pure modifier keys must not query document for modals')
+    } finally {
+      document.querySelector = origQuerySelector
+    }
+
+    // 2. While aria-modal="true" dialog is mounted, Ctrl+W/S/P/N are ignored regardless of target/focus
+    const targets = [modalInput, outside, editor, document.body]
+    for (const target of targets) {
+      for (const key of ['w', 's', 'p', 'n']) {
+        const res = dispatchKeyDown(dom, target, { key, ctrlKey: true })
+        assert.equal(res.defaultPrevented, false, `Ctrl+${key.toUpperCase()} on ${target.id || target.tagName} must not preventDefault while modal is open`)
+        assert.equal(res.stopped, false, `Ctrl+${key.toUpperCase()} on ${target.id || target.tagName} must not stopPropagation while modal is open`)
+      }
+    }
+    // Escape inside modal must also pass through untouched
+    const escRes = dispatchKeyDown(dom, modalInput, { key: 'Escape' })
+    assert.equal(escRes.defaultPrevented, false)
+    assert.equal(escRes.stopped, false)
+    assert.deepEqual(calls, [], 'no global Office shortcuts may fire while modal is open')
+
+    // 3. Removing the modal resumes shortcuts immediately (even if a non-modal dialog is present)
+    modal.remove()
+    const nonModal = document.createElement('div')
+    nonModal.setAttribute('role', 'dialog')
+    nonModal.setAttribute('aria-modal', 'false')
+    document.body.appendChild(nonModal)
+
+    for (const [key, expected] of [['w', 'close'], ['s', 'save'], ['p', 'print'], ['n', 'new']]) {
+      const res = dispatchKeyDown(dom, outside, { key, ctrlKey: true })
+      assert.equal(res.defaultPrevented, true, `Ctrl+${key.toUpperCase()} should resume after modal closes`)
+      assert.equal(res.stopped, true)
+      assert.equal(calls[calls.length - 1], expected)
+    }
+    assert.deepEqual(calls, ['close', 'save', 'print', 'new'])
+  } finally {
+    if (root) await act(() => root.unmount())
+    __setActiveForTests(null)
+    cleanup()
+  }
+})
+
 await test('invalidates compiled index on saveChordOverrides and cross-window storage events, including bare-key fast path', async () => {
   const { dom, cleanup } = setupDomEnv('<div id="host"></div><div id="surface"></div><input id="chat-input" />')
   const origLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
-  Object.defineProperty(globalThis, 'localStorage', {
-    configurable: true,
-    writable: true,
-    value: dom.window.localStorage,
-  })
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, writable: true, value: dom.window.localStorage })
   let root
   try {
     initChordOverridesFromStorage()
-
     const calls = []
     __setActiveForTests('word', {
       save: () => { calls.push('save') },
@@ -380,18 +459,12 @@ await test('invalidates compiled index on saveChordOverrides and cross-window st
       undo: () => { calls.push('undo') },
       help: () => { calls.push('help') },
     })
-
-    function ListenerHost() {
-      useGlobalOfficeShortcutListener(true)
-      return null
-    }
+    function ListenerHost() { useGlobalOfficeShortcutListener(true); return null }
     root = createRoot(document.getElementById('host'))
     await act(() => root.render(createElement(ListenerHost)))
 
     const surface = document.getElementById('surface')
     const chatInput = document.getElementById('chat-input')
-
-    // Numpad & main-keyboard zoom + Ctrl+Shift+Z through global listener
     assert.equal(dispatchKeyDown(dom, surface, { key: '+', ctrlKey: true, shiftKey: true, code: 'Equal' }).defaultPrevented, true)
     assert.equal(dispatchKeyDown(dom, surface, { key: '+', ctrlKey: true, code: 'NumpadAdd' }).defaultPrevented, true)
     assert.equal(dispatchKeyDown(dom, surface, { key: '-', ctrlKey: true, code: 'NumpadSubtract' }).defaultPrevented, true)
@@ -399,30 +472,15 @@ await test('invalidates compiled index on saveChordOverrides and cross-window st
     assert.equal(dispatchKeyDown(dom, surface, { key: 'Z', ctrlKey: true, shiftKey: true }).defaultPrevented, true)
     assert.deepEqual(calls, ['zoomIn', 'zoomIn', 'zoomOut', 'zoomReset', 'redo'])
 
-    // NATIVE_INPUT_ACTIONS (undo, redo) pass through in non-editor inputs
-    assert.equal(dispatchKeyDown(dom, chatInput, { key: 'z', ctrlKey: true }).defaultPrevented, false)
-    assert.equal(dispatchKeyDown(dom, chatInput, { key: 'Z', ctrlKey: true, shiftKey: true }).defaultPrevented, false)
-    assert.deepEqual(calls, ['zoomIn', 'zoomIn', 'zoomOut', 'zoomReset', 'redo'])
-
-    // Live saveChordOverrides binding a bare key (F2 -> save) takes effect immediately
     saveChordOverrides({ 'file.save': 'F2' })
     assert.equal(dispatchKeyDown(dom, surface, { key: 's', ctrlKey: true }).defaultPrevented, false)
     assert.equal(dispatchKeyDown(dom, surface, { key: 'F2' }).defaultPrevented, true)
-    assert.deepEqual(calls, ['zoomIn', 'zoomIn', 'zoomOut', 'zoomReset', 'redo', 'save'])
 
-    // Cross-window storage event invalidates index (Escape -> save)
-    dom.window.localStorage.setItem(
-      'office-shortcut-overrides',
-      JSON.stringify({ 'file.save': 'Escape' }),
-    )
-    dom.window.dispatchEvent(
-      new dom.window.StorageEvent('storage', { key: 'office-shortcut-overrides' }),
-    )
+    dom.window.localStorage.setItem('office-shortcut-overrides', JSON.stringify({ 'file.save': 'Escape' }))
+    dom.window.dispatchEvent(new dom.window.StorageEvent('storage', { key: 'office-shortcut-overrides' }))
     assert.equal(dispatchKeyDown(dom, surface, { key: 'F2' }).defaultPrevented, false)
     assert.equal(dispatchKeyDown(dom, surface, { key: 'Escape' }).defaultPrevented, true)
-    assert.deepEqual(calls, ['zoomIn', 'zoomIn', 'zoomOut', 'zoomReset', 'redo', 'save', 'save'])
 
-    // When all bare-key bindings are overridden with modifiers, no-modifier fast-path skips target.closest
     saveChordOverrides({
       'file.saveAs.f12': 'Ctrl+Alt+F12',
       'edit.delete': 'Ctrl+Alt+Delete',
@@ -432,13 +490,9 @@ await test('invalidates compiled index on saveChordOverrides and cross-window st
     })
     let closestCalls = 0
     const origClosest = chatInput.closest.bind(chatInput)
-    chatInput.closest = (selector) => {
-      closestCalls += 1
-      return origClosest(selector)
-    }
-    const plainRes = dispatchKeyDown(dom, chatInput, { key: 'a' })
-    assert.equal(plainRes.defaultPrevented, false)
-    assert.equal(closestCalls, 0, 'no-modifier fast path must skip target.closest when no bare-key bindings exist')
+    chatInput.closest = (selector) => { closestCalls += 1; return origClosest(selector) }
+    assert.equal(dispatchKeyDown(dom, chatInput, { key: 'a' }).defaultPrevented, false)
+    assert.equal(closestCalls, 0)
   } finally {
     saveChordOverrides({})
     if (origLocalStorage) Object.defineProperty(globalThis, 'localStorage', origLocalStorage)

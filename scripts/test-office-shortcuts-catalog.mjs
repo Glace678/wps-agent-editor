@@ -82,21 +82,29 @@ test('required Office default chords map to expected action ids', () => {
   assert.equal(f12.actionId, 'saveAs')
 })
 
-test('matchKeyEvent is case-insensitive on letters and treats Meta as Ctrl', () => {
+test('matchKeyEvent is case-insensitive on letters and uses platform-aware primary modifier', () => {
   assert.equal(
-    matchKeyEvent(keyEvent({ key: 'S', ctrlKey: true }), 'Ctrl+S'),
+    matchKeyEvent(keyEvent({ key: 'S', ctrlKey: true }), 'Ctrl+S', { isMac: false }),
     true,
   )
   assert.equal(
-    matchKeyEvent(keyEvent({ key: 's', metaKey: true }), 'Ctrl+S'),
-    true,
-  )
-  assert.equal(
-    matchKeyEvent(keyEvent({ key: 's', ctrlKey: true, shiftKey: true }), 'Ctrl+S'),
+    matchKeyEvent(keyEvent({ key: 's', metaKey: true }), 'Ctrl+S', { isMac: false }),
     false,
   )
   assert.equal(
-    matchKeyEvent(keyEvent({ key: 's', ctrlKey: true, shiftKey: true }), 'Ctrl+Shift+S'),
+    matchKeyEvent(keyEvent({ key: 's', metaKey: true }), 'Ctrl+S', { isMac: true }),
+    true,
+  )
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: 's', ctrlKey: true }), 'Ctrl+S', { isMac: true }),
+    false,
+  )
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: 's', ctrlKey: true, shiftKey: true }), 'Ctrl+S', { isMac: false }),
+    false,
+  )
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: 's', ctrlKey: true, shiftKey: true }), 'Ctrl+Shift+S', { isMac: false }),
     true,
   )
 })
@@ -224,6 +232,74 @@ test('parseChord handles Ctrl++ (trailing Plus) and Ctrl+=', () => {
     { context: 'word' },
   )
   assert.equal(zoomPlus?.actionId, 'zoomIn')
+  assert.equal(zoomPlus?.binding.id, 'view.zoomIn.plus')
+})
+
+test('zoom match boundaries separate Ctrl+= from Ctrl++ and exclude Ctrl+Shift+-', () => {
+  // Ctrl+= must not match Ctrl++ (view.zoomIn.plus)
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: '=', ctrlKey: true, code: 'Equal' }), 'Ctrl++'),
+    false,
+  )
+  // Ctrl+Shift+= (US keyboard '+') and NumpadAdd / dedicated '+' still match Ctrl++
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: '+', ctrlKey: true, shiftKey: true, code: 'Equal' }), 'Ctrl++'),
+    true,
+  )
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: '+', ctrlKey: true, code: 'NumpadAdd' }), 'Ctrl++'),
+    true,
+  )
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: '+', ctrlKey: true, code: 'BracketRight' }), 'Ctrl++'),
+    true,
+  )
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: '+', ctrlKey: true, code: 'NumpadAdd' }), 'Ctrl+='),
+    false,
+  )
+
+  // Rebinding view.zoomIn releases Ctrl+= instead of falling through to view.zoomIn.plus
+  const overrides = { 'view.zoomIn': 'Ctrl+Alt+I' }
+  assert.equal(
+    resolveActionFromEvent(keyEvent({ key: '=', ctrlKey: true, code: 'Equal' }), {
+      context: 'word',
+      chordOverrides: overrides,
+    }),
+    null,
+  )
+  const reboundZoomIn = resolveActionFromEvent(
+    keyEvent({ key: 'i', ctrlKey: true, altKey: true }),
+    { context: 'word', chordOverrides: overrides },
+  )
+  assert.equal(reboundZoomIn?.binding.id, 'view.zoomIn')
+  assert.equal(reboundZoomIn?.actionId, 'zoomIn')
+
+  // view.zoomIn.plus still resolves for US Ctrl+Shift+= and NumpadAdd
+  const usPlus = resolveActionFromEvent(
+    keyEvent({ key: '+', ctrlKey: true, shiftKey: true, code: 'Equal' }),
+    { context: 'word', chordOverrides: overrides },
+  )
+  assert.equal(usPlus?.binding.id, 'view.zoomIn.plus')
+  assert.equal(usPlus?.actionId, 'zoomIn')
+
+  // Ctrl+Shift+- must not match Ctrl+- / view.zoomOut
+  assert.equal(
+    matchKeyEvent(keyEvent({ key: '_', ctrlKey: true, shiftKey: true, code: 'Minus' }), 'Ctrl+-'),
+    false,
+  )
+  assert.equal(
+    resolveActionFromEvent(keyEvent({ key: '_', ctrlKey: true, shiftKey: true, code: 'Minus' }), {
+      context: 'word',
+    }),
+    null,
+  )
+  assert.equal(
+    resolveActionFromEvent(keyEvent({ key: '-', ctrlKey: true, code: 'Minus' }), {
+      context: 'word',
+    })?.actionId,
+    'zoomOut',
+  )
 })
 
 test('every catalog binding has unique id and valid defaultChord', () => {
@@ -239,118 +315,36 @@ test('every catalog binding has unique id and valid defaultChord', () => {
   }
 })
 
-test('indexed resolver preserves zoom, numpad, Ctrl+Shift+Z, and Meta equivalence', () => {
-  // Ctrl+S / Meta+S
-  assert.equal(
-    resolveActionFromEvent(keyEvent({ key: 's', ctrlKey: true }), { context: 'word' })?.actionId,
-    'save',
-  )
-  assert.equal(
-    resolveActionFromEvent(keyEvent({ key: 'S', metaKey: true }), { context: 'word' })?.actionId,
-    'save',
-  )
+test('indexed resolver preserves zoom, numpad, Ctrl+Shift+Z, and platform-aware primary modifier', () => {
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 's', ctrlKey: true }), { context: 'word', isMac: false })?.actionId, 'save')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 'S', metaKey: true }), { context: 'word', isMac: false }), null)
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 'S', metaKey: true }), { context: 'word', isMac: true })?.actionId, 'save')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 's', ctrlKey: true }), { context: 'word', isMac: true }), null)
 
-  // Ctrl+Shift+Z -> redo (alternate)
-  const redoShiftZ = resolveActionFromEvent(
-    keyEvent({ key: 'Z', ctrlKey: true, shiftKey: true }),
-    { context: 'word' },
-  )
+  const redoShiftZ = resolveActionFromEvent(keyEvent({ key: 'Z', ctrlKey: true, shiftKey: true }), { context: 'word' })
   assert.equal(redoShiftZ?.actionId, 'redo')
   assert.equal(redoShiftZ?.binding.id, 'edit.redo.shiftZ')
 
-  // Zoom in: Ctrl+=, Ctrl++ (Shift+=), NumpadAdd
-  assert.equal(
-    resolveActionFromEvent(
-      keyEvent({ key: '=', ctrlKey: true, code: 'Equal' }),
-      { context: 'word' },
-    )?.actionId,
-    'zoomIn',
-  )
-  assert.equal(
-    resolveActionFromEvent(
-      keyEvent({ key: '+', ctrlKey: true, shiftKey: true, code: 'Equal' }),
-      { context: 'word' },
-    )?.binding.id,
-    'view.zoomIn.plus',
-  )
-  assert.equal(
-    resolveActionFromEvent(
-      keyEvent({ key: '+', ctrlKey: true, code: 'NumpadAdd' }),
-      { context: 'word' },
-    )?.actionId,
-    'zoomIn',
-  )
-  // Synthetic Shift+= without '+' key or Equal code must not match Ctrl++
-  assert.equal(
-    resolveActionFromEvent(
-      keyEvent({ key: '=', ctrlKey: true, shiftKey: true, code: 'KeyQ' }),
-      { context: 'word' },
-    ),
-    null,
-  )
+  assert.equal(resolveActionFromEvent(keyEvent({ key: '=', ctrlKey: true, code: 'Equal' }), { context: 'word' })?.actionId, 'zoomIn')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: '+', ctrlKey: true, shiftKey: true, code: 'Equal' }), { context: 'word' })?.binding.id, 'view.zoomIn.plus')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: '+', ctrlKey: true, code: 'NumpadAdd' }), { context: 'word' })?.actionId, 'zoomIn')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: '=', ctrlKey: true, shiftKey: true, code: 'KeyQ' }), { context: 'word' }), null)
 
-  // Zoom out: Ctrl+-, NumpadSubtract, Minus code
-  assert.equal(
-    resolveActionFromEvent(
-      keyEvent({ key: '-', ctrlKey: true, code: 'Minus' }),
-      { context: 'word' },
-    )?.actionId,
-    'zoomOut',
-  )
-  assert.equal(
-    resolveActionFromEvent(
-      keyEvent({ key: '-', ctrlKey: true, code: 'NumpadSubtract' }),
-      { context: 'word' },
-    )?.actionId,
-    'zoomOut',
-  )
+  assert.equal(resolveActionFromEvent(keyEvent({ key: '-', ctrlKey: true, code: 'Minus' }), { context: 'word' })?.actionId, 'zoomOut')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: '-', ctrlKey: true, code: 'NumpadSubtract' }), { context: 'word' })?.actionId, 'zoomOut')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: '0', ctrlKey: true, code: 'Digit0' }), { context: 'word' })?.actionId, 'zoomReset')
+  assert.equal(resolveActionFromEvent(keyEvent({ key: '0', ctrlKey: true, code: 'Numpad0' }), { context: 'word' })?.actionId, 'zoomReset')
 
-  // Zoom reset: Ctrl+0, Digit0, Numpad0
-  assert.equal(
-    resolveActionFromEvent(
-      keyEvent({ key: '0', ctrlKey: true, code: 'Digit0' }),
-      { context: 'word' },
-    )?.actionId,
-    'zoomReset',
-  )
-  assert.equal(
-    resolveActionFromEvent(
-      keyEvent({ key: '0', ctrlKey: true, code: 'Numpad0' }),
-      { context: 'word' },
-    )?.actionId,
-    'zoomReset',
-  )
-
-  // parseChord returns cached immutable result
   const first = parseChord('Ctrl+Shift+Z')
   const second = parseChord('Ctrl+Shift+Z')
   assert.equal(first, second)
   assert.ok(Object.isFrozen(first))
 
-  // In-place mutation of chordOverrides invalidates cached index
   const mutableOverrides = { 'file.save': 'Ctrl+Alt+K' }
-  assert.equal(
-    resolveActionFromEvent(
-      keyEvent({ key: 'k', ctrlKey: true, altKey: true }),
-      { context: 'word', chordOverrides: mutableOverrides },
-    )?.actionId,
-    'save',
-  )
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 'k', ctrlKey: true, altKey: true }), { context: 'word', chordOverrides: mutableOverrides })?.actionId, 'save')
   mutableOverrides['file.save'] = 'Ctrl+Alt+L'
-  assert.equal(
-    resolveActionFromEvent(
-      keyEvent({ key: 'k', ctrlKey: true, altKey: true }),
-      { context: 'word', chordOverrides: mutableOverrides },
-    ),
-    null,
-  )
-  assert.equal(
-    resolveActionFromEvent(
-      keyEvent({ key: 'l', ctrlKey: true, altKey: true }),
-      { context: 'word', chordOverrides: mutableOverrides },
-    )?.actionId,
-    'save',
-  )
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 'k', ctrlKey: true, altKey: true }), { context: 'word', chordOverrides: mutableOverrides }), null)
+  assert.equal(resolveActionFromEvent(keyEvent({ key: 'l', ctrlKey: true, altKey: true }), { context: 'word', chordOverrides: mutableOverrides })?.actionId, 'save')
 })
 
 console.log(`\n${passed} catalog tests passed (catalog size ${OFFICE_SHORTCUT_CATALOG_COUNT})`)

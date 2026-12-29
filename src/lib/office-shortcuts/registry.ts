@@ -127,11 +127,6 @@ export function resolveActiveOfficeShortcut(
 
 let overrideSyncWindow: Window | null = null
 
-/**
- * Load overrides once and keep them in sync afterwards:
- * - 'storage': another window saved new overrides
- * - CHORD_OVERRIDES_EVENT: this window's settings panel saved them
- */
 export function initChordOverridesFromStorage(): void {
   setChordOverrides(loadChordOverrides())
   if (typeof window === 'undefined' || overrideSyncWindow === window) return
@@ -165,6 +160,10 @@ export function registerOfficeShortcutHandlers(
 
 export function getActiveShortcutContext(): ShortcutContext | null {
   return getActiveRegistration()?.context ?? null
+}
+
+export function hasOfficeActionHandler(actionId: OfficeActionId): boolean {
+  return Boolean(getActiveRegistration()?.handlers[actionId])
 }
 
 /**
