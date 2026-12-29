@@ -1,4 +1,5 @@
 import { AppError, errorMessage } from '@/platform/app-error'
+import { alertDialog } from '@/platform/dialogs'
 import type { TranslationKey } from '@/lib/i18n/types'
 
 export type BinaryDocKind = 'word' | 'excel' | 'slide' | 'pdf'
@@ -46,12 +47,12 @@ export function handleBinaryDocSave(
   options: {
     kind: BinaryDocKind
     t: (key: TranslationKey) => string
-    alert?: (message: string) => void
+    alert?: (message: string) => unknown
     onError?: (message: string, error: unknown) => void
   },
 ): Promise<void> | undefined {
   if (!save) return undefined
-  const reportFailure = (error: unknown) => {
+  const reportFailure = async (error: unknown) => {
     const logError = options.onError ?? ((message: string, cause: unknown) => console.error(message, cause))
     logError('Document save failed', error)
     // Skip alerting on explicit user cancellations and for PDF saves, where
@@ -59,18 +60,18 @@ export function handleBinaryDocSave(
     if (options.kind === 'pdf' || isSaveCancelledError(error, options.t('errors.cancelled'))) {
       return
     }
-    const notify = options.alert ?? ((message: string) => {
-      if (typeof window !== 'undefined' && typeof window.alert === 'function') {
-        window.alert(message)
-      }
-    })
-    notify(formatBinarySaveError(error, options.t('recentFiles.errorOperationFailed')))
+    const notify = options.alert ?? ((message: string) => alertDialog(message))
+    try {
+      await notify(formatBinarySaveError(error, options.t('recentFiles.errorOperationFailed')))
+    } catch (notifyError) {
+      logError('Document save alert failed', notifyError)
+    }
   }
   let pending: Promise<void> | undefined
   try {
     pending = save()
   } catch (error) {
-    reportFailure(error)
+    void reportFailure(error)
     return undefined
   }
   if (!pending) return undefined

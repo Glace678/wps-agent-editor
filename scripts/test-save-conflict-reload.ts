@@ -220,6 +220,15 @@ async function testUsePdfSaveReloadAndBaselineClear(tempDir: string): Promise<vo
         const payload = (args ?? {}) as Record<string, unknown>
         return { path: String(payload.path), grantId: 'test-open-grant', recent: [] } as unknown as T
       }
+      if (command === 'app_dialog_alert') {
+        const payload = (args ?? {}) as { message?: string }
+        dom.window.alert(payload.message ?? '')
+        return undefined as unknown as T
+      }
+      if (command === 'app_dialog_confirm') {
+        const payload = (args ?? {}) as { message?: string }
+        return Boolean(dom.window.confirm(payload.message ?? '')) as unknown as T
+      }
       throw new Error(`Unexpected command: ${command}`)
     },
   })
@@ -244,7 +253,7 @@ async function testUsePdfSaveReloadAndBaselineClear(tempDir: string): Promise<vo
     const clientRef = { current: mockClient as never }
     const dirtyRef = { current: true }
     const baselineRef = { current: initialStat as FileStatInfo | null }
-    const pendingConflictReloadRef = { current: null as string | null }
+    const pendingConflictReloadRef = { current: null }
     const editEpochRef = { current: 1 }
     const queuedEditsRef = { current: 0 }
     const mutationQueueRef = { current: Promise.resolve() }
@@ -375,6 +384,16 @@ function testEditorConflictReloadContracts(): void {
   assert.ok(wordReloadBranch.includes('setReloadToken('), 'WordEditor must preserve setReloadToken reload flow')
   assert.match(
     wordSrc,
+    /if \(pendingConflictReloadRef\.current !== filePath\) \{\s*pendingConflictReloadRef\.current = null\s*dirtyStateRef\.current\.reset\(\)\s*\}/,
+    'WordEditor load effect must preserve dirtyStateRef during pending conflict reload',
+  )
+  assert.match(
+    wordSrc,
+    /isReadyRef\.current = false\s*isInitializedRef\.current = false\s*if \(pendingConflictReloadRef\.current !== filePath\) \{\s*dirtyStateRef\.current\.reset\(\)\s*\}/,
+    'WordEditor load effect cleanup must preserve dirtyStateRef during pending conflict reload',
+  )
+  assert.match(
+    wordSrc,
     /if \(pendingConflictReloadRef\.current === filePath\) \{\s*pendingConflictReloadRef\.current = null\s*(?:dirtyStateRef\.current\.reset\(\)\s*)?onSaveSuccess\(\)\s*\}/,
     'WordEditor must clear dirty state only when reload finishes mounting in onReady',
   )
@@ -414,12 +433,274 @@ function testEditorConflictReloadContracts(): void {
   )
 }
 
+async function testUsePdfSaveJournalSyncCopyHandoffAndExport(tempDir: string): Promise<void> {
+  const { JSDOM } = await import('jsdom')
+  const dom = new JSDOM('<!doctype html><html><body><div id="host2"></div></body></html>', {
+    url: 'http://localhost/',
+  })
+  const globalsToRestore: Array<[string, unknown]> = [
+    ['window', dom.window],
+    ['document', dom.window.document],
+    ['HTMLElement', dom.window.HTMLElement],
+    ['Node', dom.window.Node],
+    ['IS_REACT_ACT_ENVIRONMENT', true],
+  ]
+  const previousGlobals = globalsToRestore.map(([key, value]) => {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
+    return [key, desc] as const
+  })
+
+  const { configureTauriBindings, desktopApi } = await import('../src/platform')
+  const { getFileGrantId } = await import('../src/platform/grants')
+  const { useEditorStore } = await import('../src/stores/editor.store')
+  const { MuPdfClientError } = await import('../src/lightweight-office/pdf/mupdf-client')
+  const { usePdfSave } = await import('../src/lightweight-office/editors/use-pdf-save')
+  const { act, createElement } = await import('react')
+  const { createRoot } = await import('react-dom/client')
+
+  const pdfPath = path.join(tempDir, 'signed-source.pdf')
+  const copyPath = path.join(tempDir, 'signed-copy.pdf')
+  const exportPath = path.join(tempDir, 'exported-pages.pdf')
+  fs.writeFileSync(pdfPath, '%PDF-1.4 source')
+  const initialStat = statTempFile(pdfPath)
+
+  const originalAlert = dom.window.alert
+  const originalConfirm = dom.window.confirm
+  const originalWarn = console.warn
+  dom.window.alert = () => {}
+  dom.window.confirm = () => false
+  console.warn = () => {}
+
+  const grantPaths = new Map<string, string>([
+    ['grant-src', pdfPath],
+    ['grant-copy', copyPath],
+    ['grant-export', exportPath],
+  ])
+
+  let selectSaveTarget = copyPath
+  let selectSaveGrantId = 'grant-copy'
+  let onBeforeSaveBinaryWrite: (() => void) | null = null
+  let onDuringSelectSaveFile: (() => Promise<void>) | null = null
+  let binaryWriteCount = 0
+
+  configureTauriBindings({
+    invoke: async <T,>(command: string, args?: unknown, options?: { headers?: Record<string, string> }): Promise<T> => {
+      if (command === 'files_stat') {
+        const payload = (args ?? {}) as Record<string, unknown>
+        return statTempFile(String(payload.path)) as unknown as T
+      }
+      if (command === 'documents_save_binary') {
+        binaryWriteCount += 1
+        onBeforeSaveBinaryWrite?.()
+        const grantId = options?.headers?.['x-wae-grant-id'] ?? ''
+        const target = grantPaths.get(grantId)
+        assert.ok(target, `unexpected grantId: ${grantId}`)
+        const bytes = args instanceof Uint8Array ? args : new Uint8Array(args as ArrayBuffer)
+        fs.writeFileSync(target, Buffer.from(bytes))
+        return undefined as unknown as T
+      }
+      if (command === 'files_select_save_file') {
+        if (onDuringSelectSaveFile) await onDuringSelectSaveFile()
+        return { path: selectSaveTarget, grantId: selectSaveGrantId } as unknown as T
+      }
+      if (command === 'files_open') {
+        const payload = (args ?? {}) as Record<string, unknown>
+        return { path: String(payload.path), grantId: 'grant-copy-open', recent: [] } as unknown as T
+      }
+      if (command === 'app_dialog_alert') {
+        const payload = (args ?? {}) as { message?: string }
+        dom.window.alert(payload.message ?? '')
+        return undefined as unknown as T
+      }
+      if (command === 'app_dialog_confirm') {
+        const payload = (args ?? {}) as { message?: string }
+        return Boolean(dom.window.confirm(payload.message ?? '')) as unknown as T
+      }
+      throw new Error(`Unexpected command: ${command}`)
+    },
+  })
+
+  desktopApi.files.registerGrant({ path: pdfPath, grantId: 'grant-src' })
+  useEditorStore.setState({ currentFile: pdfPath, fileName: 'signed-source.pdf' })
+
+  const events: string[] = []
+  const originalSetCurrentFile = useEditorStore.getState().setCurrentFile
+  useEditorStore.setState({
+    setCurrentFile: (nextPath: string | null, nextName?: string | null) => {
+      events.push(`setCurrentFile:${nextPath ?? ''}`)
+      originalSetCurrentFile(nextPath, nextName)
+    },
+  })
+
+  const rootEl = dom.window.document.querySelector('#host2')!
+  const reactRoot = createRoot(rootEl)
+
+  try {
+    let registeredSave: (() => Promise<void>) | null = null
+    let saveAsFn: (() => Promise<void>) | null = null
+    let exportFn: ((opts: { format: 'pdf' | 'png'; pageIndices: number[] }) => Promise<void>) | null = null
+    const markSavedPayloads: Array<{ journalPosition?: number; journalEpoch?: number } | undefined> = []
+    let nextMarkedDirty = false
+    let livePageCount = 3
+    let extractPagesCalls = 0
+    let hasSignaturesFlag = false
+
+    const mockClient = {
+      isDegraded: false,
+      get pageCount() {
+        return livePageCount
+      },
+      save: async () => ({
+        data: new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52]).buffer,
+        journalPosition: 1,
+        journalEpoch: 0,
+      }),
+      markSaved: async (opts?: { journalPosition?: number; journalEpoch?: number }) => {
+        markSavedPayloads.push(opts)
+        return { canUndo: true, canRedo: false, dirty: nextMarkedDirty }
+      },
+      extractPages: async () => {
+        extractPagesCalls += 1
+        return { data: new Uint8Array([37, 80, 68, 70]).buffer }
+      },
+    }
+    const clientRef = { current: mockClient as never }
+    const dirtyRef = { current: true }
+    const baselineRef = { current: initialStat as FileStatInfo | null }
+    const editEpochRef = { current: 1 }
+    const queuedEditsRef = { current: 0 }
+    const mutationQueueRef = { current: Promise.resolve() }
+
+    function Harness({ signed }: { signed: boolean }) {
+      const api = usePdfSave({
+        filePath: pdfPath,
+        language: 'en',
+        hasSignatures: signed,
+        clientRef,
+        dirtyRef,
+        baselineRef,
+        editEpochRef,
+        queuedEditsRef,
+        mutationQueueRef,
+        hasUncommittedText: () => false,
+        discardFreshAnnotations: () => {},
+        blurActiveTextEditor: () => {},
+        flushBodyDrafts: () => {},
+        preserveViewForReload: () => {},
+        requestReload: () => {},
+        getPageCount: () => livePageCount,
+        onSaveSuccess: (savedPath?: string) => {
+          events.push(`onSaveSuccess:${savedPath ?? ''}`)
+        },
+        onRegisterSave: (fn) => { registeredSave = fn },
+      })
+      saveAsFn = api.saveAsDocument
+      exportFn = api.exportDocument
+      return null
+    }
+
+    await act(async () => {
+      reactRoot.render(createElement(Harness, { signed: hasSignaturesFlag }))
+    })
+
+    // 1. Concurrent edit during sameTarget save still calls markSaved({ journalPosition, journalEpoch })
+    //    and keeps dirtyRef.current === true when marked.dirty === true.
+    nextMarkedDirty = true
+    onBeforeSaveBinaryWrite = () => {
+      editEpochRef.current += 1
+    }
+    await act(async () => {
+      await registeredSave!()
+    })
+    assert.deepEqual(markSavedPayloads, [{ journalPosition: 1, journalEpoch: 0 }])
+    assert.equal(dirtyRef.current, true, 'dirtyRef must remain true when marked.dirty is true')
+    assert.deepEqual(events, [], 'onSaveSuccess must not be called when marked.dirty is true')
+
+    // 2. Concurrent edit during sameTarget saveAsDocument also calls markSaved({ journalPosition, journalEpoch }).
+    selectSaveTarget = pdfPath
+    selectSaveGrantId = 'grant-src'
+    nextMarkedDirty = true
+    await act(async () => {
+      await saveAsFn!()
+    })
+    assert.equal(markSavedPayloads.length, 2)
+    assert.deepEqual(markSavedPayloads[1], { journalPosition: 1, journalEpoch: 0 })
+    assert.equal(dirtyRef.current, true)
+    assert.deepEqual(events, [])
+
+    // 3. Copy-save of a signed PDF calls onSaveSuccess(copyPath) BEFORE setCurrentFile(copyPath, ...).
+    onBeforeSaveBinaryWrite = null
+    selectSaveTarget = copyPath
+    selectSaveGrantId = 'grant-copy'
+    hasSignaturesFlag = true
+    await act(async () => {
+      reactRoot.render(createElement(Harness, { signed: true }))
+    })
+    dirtyRef.current = true
+    events.length = 0
+    await act(async () => {
+      await registeredSave!()
+    })
+    assert.deepEqual(
+      events,
+      [`onSaveSuccess:${copyPath}`, `setCurrentFile:${copyPath}`],
+      'copy-save must invoke onSaveSuccess(target.path) immediately before setCurrentFile(target.path)',
+    )
+    assert.equal(dirtyRef.current, false)
+
+    // 4. Deleting the last page while exportDocument's selectSaveFile is open rejects with invalid-page
+    //    before calling extractPages or writing any file, and releases targetPath's grant.
+    useEditorStore.setState({ currentFile: pdfPath, fileName: 'signed-source.pdf' })
+    selectSaveTarget = exportPath
+    selectSaveGrantId = 'grant-export'
+    binaryWriteCount = 0
+    extractPagesCalls = 0
+    livePageCount = 3
+    onDuringSelectSaveFile = async () => {
+      // Simulate a queued deletePages mutation running while the save dialog is open.
+      mutationQueueRef.current = mutationQueueRef.current.then(async () => {
+        livePageCount = 2
+      })
+    }
+    await act(async () => {
+      await assert.rejects(
+        () => exportFn!({ format: 'pdf', pageIndices: [0, 2] }),
+        (err: unknown) => err instanceof MuPdfClientError && err.code === 'invalid-page',
+        'exportDocument must reject with invalid-page when a selected page was deleted during selectSaveFile',
+      )
+    })
+    assert.equal(extractPagesCalls, 0, 'worker extractPages must not be called when live page validation fails')
+    assert.equal(binaryWriteCount, 0, 'exportDocument must not write any file when validation fails')
+    assert.equal(fs.existsSync(exportPath), false, 'export output file must not exist after rejected export')
+    assert.equal(getFileGrantId(exportPath), undefined, 'targetPath grant must be released after rejected export')
+  } finally {
+    await act(async () => {
+      reactRoot.unmount()
+    })
+    useEditorStore.setState({ setCurrentFile: originalSetCurrentFile })
+    desktopApi.files.forgetGrant(pdfPath)
+    desktopApi.files.forgetGrant(copyPath)
+    desktopApi.files.forgetGrant(exportPath)
+    configureTauriBindings(undefined)
+    dom.window.alert = originalAlert
+    dom.window.confirm = originalConfirm
+    console.warn = originalWarn
+    for (const [key, desc] of previousGlobals) {
+      if (desc) Object.defineProperty(globalThis, key, desc)
+      else delete (globalThis as Record<string, unknown>)[key]
+    }
+    dom.window.close()
+  }
+}
+
 async function main(): Promise<void> {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wae-save-conflict-'))
   try {
     await testCheckSaveConflictWithTempFiles(tempDir)
     await testResolvePdfSaveTargetWithTempFiles(tempDir)
     await testUsePdfSaveReloadAndBaselineClear(tempDir)
+    await testUsePdfSaveJournalSyncCopyHandoffAndExport(tempDir)
     testEditorConflictReloadContracts()
     console.log('test-save-conflict-reload: all save conflict, missing-file, and deferred dirty-reset checks passed')
   } finally {
