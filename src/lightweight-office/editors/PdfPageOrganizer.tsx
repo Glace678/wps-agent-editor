@@ -9,15 +9,19 @@ import {
   RotateCw,
   Trash2,
 } from 'lucide-react'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { cn } from '@/lib/utils'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
 import { MuPdfClientError, type MuPdfWorkerClient } from '../pdf/mupdf-client'
 import type { PdfPageInfo, PdfRotation } from '../pdf/mupdf-protocol'
 import { pdfViewSize } from '../pdf/pdf-coordinates'
 import {
   MAX_ORGANIZER_THUMBNAILS,
   clearOrganizerThumbnailLru,
+  deleteOrganizerThumbnailLru,
   evictOrganizerThumbnailLru,
+  releaseOrganizerThumbnail,
   setOrganizerThumbnailLru,
   touchOrganizerThumbnailLru,
   type RenderedOrganizerThumbnail,
@@ -28,10 +32,12 @@ interface PdfPageOrganizerProps {
   pages: PdfPageInfo[]
   currentPage: number
   selectedPages: number[]
-  canEdit: boolean
+  canAssemble: boolean
+  canExport?: boolean
   busy: boolean
   clientRef: MutableRefObject<MuPdfWorkerClient | null>
   thumbnailVersion: number
+  thumbnailPageVersions?: ReadonlyMap<number, number>
   rotation: PdfRotation
   onSelectPages: (indices: number[]) => void
   onGoToPage: (pageNumber: number) => void
@@ -46,6 +52,12 @@ interface PdfPageOrganizerProps {
 
 const THUMBNAIL_WIDTH = 160
 const EAGER_THUMBNAIL_CAP = 24
+let nextOrganizerCacheParticipantSeq = 0
+const SILENT_THUMBNAIL_ERROR_CODES = new Set([
+  'render-superseded',
+  'pdf-worker-closed',
+  'stale-document',
+])
 
 type PendingThumbnailFlush =
   | { kind: 'raf'; id: number }
@@ -110,10 +122,12 @@ export function PdfPageOrganizer({
   pages,
   currentPage,
   selectedPages,
-  canEdit,
+  canAssemble,
+  canExport = true,
   busy,
   clientRef,
   thumbnailVersion,
+  thumbnailPageVersions,
   rotation,
   onSelectPages,
   onGoToPage,
@@ -128,13 +142,32 @@ export function PdfPageOrganizer({
   const { t } = useTranslation()
   const [, setThumbnailRevision] = useState(0)
   const thumbnailsRef = useRef<Map<number, RenderedOrganizerThumbnail>>(new Map())
+  const inFlightThumbnailsRef = useRef<Map<number, number>>(new Map())
+  const inFlightTokenRef = useRef<Map<number, number>>(new Map())
+  const nextInFlightTokenRef = useRef(1)
+  const failedThumbnailsRef = useRef<Set<number>>(new Set())
+  const visibleIndicesRef = useRef<Set<number>>(new Set())
+  const thumbnailPageVersionsRef = useRef<ReadonlyMap<number, number> | undefined>(thumbnailPageVersions)
+  thumbnailPageVersionsRef.current = thumbnailPageVersions
+  const appliedPageVersionsRef = useRef<Map<number, number>>(new Map())
+  const mountedRef = useRef(true)
   const organizerEpochRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
   const nextThumbnailRenderIdRef = useRef(1)
   const flushPendingRef = useRef<PendingThumbnailFlush | null>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const cardRefs = useRef<Map<number, HTMLDivElement>>(new Map())
   const optionRefs = useRef<Map<number, HTMLDivElement>>(new Map())
   const [visibleIndices, setVisibleIndices] = useState<number[]>([])
+  visibleIndicesRef.current = new Set(visibleIndices)
+  const evictedWhileHiddenRef = useRef(false)
+  const [hiddenRestoreTick, setHiddenRestoreTick] = useState(0)
   const [dragSourceIndex, setDragSourceIndex] = useState<number | null>(null)
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
   const [focusedIndex, setFocusedIndex] = useState<number>(() => {
@@ -180,13 +213,19 @@ export function PdfPageOrganizer({
 
   const clearThumbnails = useCallback(() => {
     organizerEpochRef.current += 1
+    inFlightThumbnailsRef.current.clear()
+    inFlightTokenRef.current.clear()
+    const hadFailed = failedThumbnailsRef.current.size > 0
+    failedThumbnailsRef.current.clear()
+    appliedPageVersionsRef.current = new Map(thumbnailPageVersionsRef.current ?? [])
     clientRef.current?.cancelRenders({
       keepPages: [],
       minEpoch: organizerEpochRef.current,
       scope: 'thumbnail',
     })
     cancelScheduledFlush()
-    if (clearOrganizerThumbnailLru(thumbnailsRef.current)) {
+    const hadThumbnails = clearOrganizerThumbnailLru(thumbnailsRef.current)
+    if (hadThumbnails || hadFailed) {
       setThumbnailRevision((value) => value + 1)
     }
   }, [cancelScheduledFlush, clientRef])
@@ -195,6 +234,44 @@ export function PdfPageOrganizer({
   useEffect(() => {
     clearThumbnails()
   }, [clearThumbnails, pages, rotation, thumbnailVersion])
+
+  // Selectively invalidate individual page thumbnails after targeted annotation edits.
+  useEffect(() => {
+    if (!thumbnailPageVersions || thumbnailPageVersions.size === 0) return
+    const invalidatedPages: number[] = []
+    for (const [pageIndex, version] of thumbnailPageVersions) {
+      if ((appliedPageVersionsRef.current.get(pageIndex) ?? 0) !== version) {
+        appliedPageVersionsRef.current.set(pageIndex, version)
+        invalidatedPages.push(pageIndex)
+      }
+    }
+    if (invalidatedPages.length === 0) return
+
+    let changed = false
+    let cancelledInFlight = false
+    for (const pageIndex of invalidatedPages) {
+      if (deleteOrganizerThumbnailLru(thumbnailsRef.current, pageIndex)) {
+        changed = true
+      }
+      if (failedThumbnailsRef.current.delete(pageIndex)) {
+        changed = true
+      }
+      if (inFlightThumbnailsRef.current.delete(pageIndex)) {
+        inFlightTokenRef.current.delete(pageIndex)
+        cancelledInFlight = true
+      }
+    }
+    if (cancelledInFlight) {
+      clientRef.current?.cancelRenders({
+        keepPages: [...inFlightThumbnailsRef.current.keys()],
+        minEpoch: organizerEpochRef.current,
+        scope: 'thumbnail',
+      })
+    }
+    if (changed) {
+      scheduleThumbnailFlush()
+    }
+  }, [clientRef, scheduleThumbnailFlush, thumbnailPageVersions])
 
   // Observe organizer cards so large 500-page PDFs only rasterize thumbnails near the sidebar viewport.
   useEffect(() => {
@@ -244,15 +321,31 @@ export function PdfPageOrganizer({
   // Sequentially rasterize visible thumbnails not yet in cache using ImageBitmap + baked WAE annotations.
   useEffect(() => {
     const client = clientRef.current
-    if (!client || pages.length === 0 || visibleIndices.length === 0) return
-    let cancelled = false
-    const epoch = organizerEpochRef.current
     const visibleSet = new Set(visibleIndices)
+    visibleIndicesRef.current = visibleSet
+    if (!client || pages.length === 0 || visibleIndices.length === 0) return
+    let effectSuperseded = false
+    const epoch = organizerEpochRef.current
+
+    for (const [inFlightPage, inFlightEpoch] of inFlightThumbnailsRef.current) {
+      if (inFlightEpoch !== epoch || !visibleSet.has(inFlightPage)) {
+        inFlightThumbnailsRef.current.delete(inFlightPage)
+        inFlightTokenRef.current.delete(inFlightPage)
+      }
+    }
+
+    let prunedFailed = false
+    for (const failedPage of failedThumbnailsRef.current) {
+      if (!visibleSet.has(failedPage)) {
+        failedThumbnailsRef.current.delete(failedPage)
+        prunedFailed = true
+      }
+    }
 
     for (const pageIndex of visibleIndices) {
       touchOrganizerThumbnailLru(thumbnailsRef.current, pageIndex)
     }
-    if (evictOrganizerThumbnailLru(thumbnailsRef.current, visibleSet, MAX_ORGANIZER_THUMBNAILS)) {
+    if (evictOrganizerThumbnailLru(thumbnailsRef.current, visibleSet, MAX_ORGANIZER_THUMBNAILS) || prunedFailed) {
       scheduleThumbnailFlush()
     }
 
@@ -264,9 +357,18 @@ export function PdfPageOrganizer({
 
     const renderVisible = async () => {
       for (const pageIndex of visibleIndices) {
-        if (cancelled || clientRef.current !== client) return
+        if (effectSuperseded || !mountedRef.current || clientRef.current !== client || organizerEpochRef.current !== epoch) {
+          return
+        }
         if (pageIndex < 0 || pageIndex >= pages.length) continue
         if (thumbnailsRef.current.has(pageIndex)) continue
+        if (failedThumbnailsRef.current.has(pageIndex)) continue
+        if (inFlightThumbnailsRef.current.get(pageIndex) === epoch) continue
+
+        const requestToken = nextInFlightTokenRef.current++
+        const pageVersionAtStart = appliedPageVersionsRef.current.get(pageIndex) ?? 0
+        inFlightThumbnailsRef.current.set(pageIndex, epoch)
+        inFlightTokenRef.current.set(pageIndex, requestToken)
         try {
           const result = await client.render(pageIndex, THUMBNAIL_WIDTH, rotation, {
             priority: 'low',
@@ -275,11 +377,18 @@ export function PdfPageOrganizer({
             format: 'bitmap',
             scope: 'thumbnail',
           })
-          if (cancelled || clientRef.current !== client) {
+          const isStale = !mountedRef.current
+            || clientRef.current !== client
+            || organizerEpochRef.current !== epoch
+            || !visibleIndicesRef.current.has(pageIndex)
+            || (appliedPageVersionsRef.current.get(pageIndex) ?? 0) !== pageVersionAtStart
+          if (isStale) {
             result.bitmap?.close()
-            return
+            if (effectSuperseded) return
+            continue
           }
           if (!result.bitmap && !result.rgba) {
+            if (effectSuperseded) return
             continue
           }
           const entry: RenderedOrganizerThumbnail = {
@@ -289,20 +398,44 @@ export function PdfPageOrganizer({
             height: result.height,
             renderId: nextThumbnailRenderIdRef.current++,
           }
+          failedThumbnailsRef.current.delete(pageIndex)
           setOrganizerThumbnailLru(
             thumbnailsRef.current,
             pageIndex,
             entry,
-            visibleSet,
+            visibleIndicesRef.current,
             MAX_ORGANIZER_THUMBNAILS,
           )
           scheduleThumbnailFlush()
+          if (effectSuperseded) return
         } catch (cause) {
           if (
             cause instanceof MuPdfClientError
-            && ['render-superseded', 'pdf-worker-closed', 'stale-document'].includes(cause.code)
+            && SILENT_THUMBNAIL_ERROR_CODES.has(cause.code)
           ) {
             return
+          }
+          const stillCurrent = mountedRef.current
+            && clientRef.current === client
+            && organizerEpochRef.current === epoch
+            && (appliedPageVersionsRef.current.get(pageIndex) ?? 0) === pageVersionAtStart
+          if (stillCurrent) {
+            console.warn('[PdfPageOrganizer] Thumbnail render failed:', {
+              pageIndex,
+              epoch,
+              rotation,
+              cause,
+            })
+            if (visibleIndicesRef.current.has(pageIndex)) {
+              failedThumbnailsRef.current.add(pageIndex)
+              scheduleThumbnailFlush()
+            }
+          }
+          if (effectSuperseded) return
+        } finally {
+          if (inFlightTokenRef.current.get(pageIndex) === requestToken) {
+            inFlightThumbnailsRef.current.delete(pageIndex)
+            inFlightTokenRef.current.delete(pageIndex)
           }
         }
       }
@@ -310,12 +443,61 @@ export function PdfPageOrganizer({
 
     void renderVisible()
     return () => {
-      cancelled = true
+      effectSuperseded = true
     }
-  }, [clientRef, pages, rotation, scheduleThumbnailFlush, thumbnailVersion, visibleIndices])
+  }, [clientRef, hiddenRestoreTick, pages, rotation, scheduleThumbnailFlush, thumbnailPageVersions, thumbnailVersion, visibleIndices])
+
+  // Participate in cache-lifecycle idle sweeps and hidden/occluded eviction so
+  // off-screen or background thumbnail ImageBitmaps are closed promptly.
+  useEffect(() => {
+    nextOrganizerCacheParticipantSeq += 1
+    const participantId = `pdfPageOrganizer:${nextOrganizerCacheParticipantSeq}`
+    const unregisterCache = registerCacheEvictionParticipant({
+      id: participantId,
+      evictIdle: () => {
+        const visibleSet = visibleIndicesRef.current
+        let evicted = 0
+        for (const [pageIndex, entry] of [...thumbnailsRef.current.entries()]) {
+          if (visibleSet.has(pageIndex)) continue
+          releaseOrganizerThumbnail(entry)
+          thumbnailsRef.current.delete(pageIndex)
+          evicted += 1
+        }
+        if (evicted > 0) {
+          scheduleThumbnailFlush()
+        }
+        return evicted
+      },
+      clear: () => {
+        evictedWhileHiddenRef.current = true
+        clearThumbnails()
+      },
+    })
+    const onRestoreVisibility = () => {
+      if (!evictedWhileHiddenRef.current || isWindowEffectivelyHidden()) return
+      evictedWhileHiddenRef.current = false
+      setHiddenRestoreTick((value) => value + 1)
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onRestoreVisibility)
+    }
+    const unsubscribeOccluded = subscribeWindowOccluded(() => {
+      onRestoreVisibility()
+    })
+    return () => {
+      unregisterCache()
+      unsubscribeOccluded()
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onRestoreVisibility)
+      }
+    }
+  }, [clearThumbnails, scheduleThumbnailFlush])
 
   useEffect(() => () => {
     organizerEpochRef.current += 1
+    inFlightThumbnailsRef.current.clear()
+    inFlightTokenRef.current.clear()
+    failedThumbnailsRef.current.clear()
     clientRef.current?.cancelRenders({
       keepPages: [],
       minEpoch: organizerEpochRef.current,
@@ -334,7 +516,7 @@ export function PdfPageOrganizer({
   const insertAnchor = activeTargets.length > 0
     ? Math.min(Math.max(...activeTargets) + 1, pages.length)
     : pages.length
-  const canDeleteActive = canEdit && !busy && pages.length > 1 && activeTargets.length > 0 && activeTargets.length < pages.length
+  const canDeleteActive = canAssemble && !busy && pages.length > 1 && activeTargets.length > 0 && activeTargets.length < pages.length
 
   const rovingIndex = pages.length > 0 ? Math.min(Math.max(focusedIndex, 0), pages.length - 1) : 0
 
@@ -430,7 +612,9 @@ export function PdfPageOrganizer({
   }
 
   const movePage = (fromIndex: number, toIndex: number) => {
-    if (!canEdit || busy || fromIndex === toIndex || toIndex < 0 || toIndex >= pages.length) return
+    if (!canAssemble || busy || fromIndex === toIndex || toIndex < 0 || toIndex >= pages.length) {
+      return
+    }
     const order = pages.map((_, idx) => idx)
     const [moved] = order.splice(fromIndex, 1)
     order.splice(toIndex, 0, moved!)
@@ -458,7 +642,7 @@ export function PdfPageOrganizer({
           data-testid="pdf-organizer-insert-blank"
           title={t('pdfViewer.organizerInsertBlank')}
           aria-label={t('pdfViewer.organizerInsertBlank')}
-          disabled={!canEdit || busy}
+          disabled={!canAssemble || busy}
           className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onInsertBlankPage(insertAnchor)}
         >
@@ -469,7 +653,7 @@ export function PdfPageOrganizer({
           data-testid="pdf-organizer-merge-pdf"
           title={t('pdfViewer.organizerMergePdf')}
           aria-label={t('pdfViewer.organizerMergePdf')}
-          disabled={!canEdit || busy}
+          disabled={!canAssemble || busy}
           className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onMergePdf(insertAnchor)}
         >
@@ -480,7 +664,7 @@ export function PdfPageOrganizer({
           data-testid="pdf-organizer-rotate"
           title={t('pdfViewer.organizerRotateSelected')}
           aria-label={t('pdfViewer.organizerRotateSelected')}
-          disabled={!canEdit || busy || activeTargets.length === 0}
+          disabled={!canAssemble || busy || activeTargets.length === 0}
           className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onRotatePages(activeTargets, 90)}
         >
@@ -503,7 +687,7 @@ export function PdfPageOrganizer({
           data-testid="pdf-organizer-export-pdf"
           title={t('pdfViewer.exportSelectedPdf')}
           aria-label={t('pdfViewer.exportSelectedPdf')}
-          disabled={busy || activeTargets.length === 0}
+          disabled={!canExport || busy || activeTargets.length === 0}
           className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onExportPages('pdf', activeTargets)}
         >
@@ -514,7 +698,7 @@ export function PdfPageOrganizer({
           data-testid="pdf-organizer-export-png"
           title={t('pdfViewer.exportSelectedPng')}
           aria-label={t('pdfViewer.exportSelectedPng')}
-          disabled={busy || activeTargets.length === 0}
+          disabled={!canExport || busy || activeTargets.length === 0}
           className="flex h-7 w-7 items-center justify-center rounded-[4px] text-foreground/80 hover:bg-black/[0.07] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/[0.08]"
           onClick={() => onExportPages('png', activeTargets)}
         >
@@ -533,6 +717,7 @@ export function PdfPageOrganizer({
           const isCurrent = currentPage === index + 1
           const isSelected = selectedSet.has(index)
           const thumb = thumbnailsRef.current.get(index)
+          const isFailed = !thumb && failedThumbnailsRef.current.has(index)
           const view = pdfViewSize(page, rotation)
           const aspectRatio = view.width > 0 && view.height > 0 ? view.width / view.height : 0.75
           const intrinsicHeight = Math.max(96, Math.min(360, Math.round(144 / aspectRatio + 44)))
@@ -551,15 +736,19 @@ export function PdfPageOrganizer({
                 contentVisibility: 'auto',
                 containIntrinsicSize: `184px ${intrinsicHeight}px`,
               }}
-              draggable={canEdit && !busy}
+              draggable={canAssemble && !busy}
               onDragStart={(event) => {
-                if (!canEdit || busy) return
+                if (!canAssemble || busy) {
+                  return
+                }
                 setDragSourceIndex(index)
                 event.dataTransfer.effectAllowed = 'move'
                 event.dataTransfer.setData('text/plain', String(index))
               }}
               onDragOver={(event) => {
-                if (!canEdit || busy || dragSourceIndex === null) return
+                if (!canAssemble || busy || dragSourceIndex === null) {
+                  return
+                }
                 event.preventDefault()
                 event.dataTransfer.dropEffect = 'move'
                 if (dragOverIndex !== index) setDragOverIndex(index)
@@ -619,7 +808,13 @@ export function PdfPageOrganizer({
                       ariaLabel={pageLabel}
                     />
                   ) : (
-                    <span data-testid={`pdf-organizer-page-placeholder-${index + 1}`} className="text-[11px] font-medium text-slate-600">{index + 1}</span>
+                    <span
+                      data-testid={`pdf-organizer-page-placeholder-${index + 1}`}
+                      data-thumbnail-error={isFailed ? 'true' : undefined}
+                      className="text-[11px] font-medium text-slate-600"
+                    >
+                      {index + 1}
+                    </span>
                   )}
                 </div>
               </div>
@@ -628,7 +823,7 @@ export function PdfPageOrganizer({
                 <span className="font-medium tabular-nums">
                   {pageLabel}
                 </span>
-                {canEdit && (
+                {canAssemble && (
                   <div className="flex items-center gap-0.5 opacity-80 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
                     <button
                       type="button"

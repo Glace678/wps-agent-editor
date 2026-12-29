@@ -380,6 +380,10 @@ fn ensure_rename_destination(source: &Path, target: &Path) -> AppResult<()> {
     super::ensure_file_can_be_opened(target)
 }
 
+pub(crate) fn is_valid_file_name(name: &str) -> bool {
+    valid_file_name(name)
+}
+
 pub fn rename_file(
     path: &Path,
     new_name: &str,
@@ -674,7 +678,7 @@ fn valid_file_name(name: &str) -> bool {
         )
 }
 
-fn system_time_ms(time: Option<SystemTime>) -> u64 {
+pub(crate) fn system_time_ms(time: Option<SystemTime>) -> u64 {
     time.and_then(|value| value.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis().try_into().unwrap_or(u64::MAX))
         .unwrap_or(0)
