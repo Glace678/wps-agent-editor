@@ -8,7 +8,207 @@ const MAX_PAGE_CSS_WIDTH = 896
 
 export const CONTAINER_H_PADDING = 32
 
+export const CONTAINER_PADDING = CONTAINER_H_PADDING / 2
+
 export const PAGE_GAP = 16
+
+export interface PdfLayoutPageBand {
+  index: number
+  top: number
+  height: number
+  bottom: number
+}
+
+export interface PdfScrollAnchor {
+  pageIndex: number
+  /** Normalized vertical offset inside the anchored page, clamped to [0, 1]. */
+  offsetRatio: number
+  /**
+   * - 'center': `offsetRatio` tracks the viewport center (`scrollTop + clientHeight / 2`).
+   * - 'top': align viewport top to `band.top - PAGE_GAP` (used by explicit `goToPage` jumps).
+   */
+  align?: 'center' | 'top'
+}
+
+export function computePdfPageBands(
+  pages: readonly PdfPageInfo[],
+  rotation: PdfRotation,
+  displayWidth: number,
+  layout: PdfPageLayout,
+): PdfLayoutPageBand[] {
+  if (pages.length === 0) return []
+  const heights = pages.map((page) => {
+    const view = pdfViewSize(page, rotation)
+    return Math.max(64, Math.round(displayWidth * view.height / view.width))
+  })
+  const bands: PdfLayoutPageBand[] = new Array(heights.length)
+  let cursor = CONTAINER_PADDING
+  if (layout === 'two') {
+    for (let index = 0; index < heights.length; index += 2) {
+      const leftHeight = heights[index]
+      const rightHeight = heights[index + 1]
+      const rowHeight = Math.max(leftHeight, rightHeight ?? 0)
+      bands[index] = { index, top: cursor, height: leftHeight, bottom: cursor + leftHeight }
+      if (rightHeight !== undefined) {
+        bands[index + 1] = { index: index + 1, top: cursor, height: rightHeight, bottom: cursor + rightHeight }
+      }
+      cursor += rowHeight + PAGE_GAP
+    }
+  } else {
+    for (let index = 0; index < heights.length; index += 1) {
+      const height = heights[index]
+      bands[index] = { index, top: cursor, height, bottom: cursor + height }
+      cursor += height + PAGE_GAP
+    }
+  }
+  return bands
+}
+
+function clampUnit(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  return Math.min(1, Math.max(0, value))
+}
+
+function rowBoundsAt(
+  bands: readonly PdfLayoutPageBand[],
+  index: number,
+): { start: number; end: number; top: number; bottom: number } {
+  const top = bands[index].top
+  const start = index > 0 && bands[index - 1].top === top ? index - 1 : index
+  const end = index + 1 < bands.length && bands[index + 1].top === top ? index + 1 : index
+  let bottom = bands[start].bottom
+  for (let i = start + 1; i <= end; i += 1) {
+    if (bands[i].bottom > bottom) bottom = bands[i].bottom
+  }
+  return { start, end, top, bottom }
+}
+
+function pickRowPage(
+  bands: readonly PdfLayoutPageBand[],
+  row: { start: number; end: number },
+  viewCenter: number,
+  preferredPageIndex?: number,
+): PdfLayoutPageBand {
+  if (
+    preferredPageIndex !== undefined
+    && preferredPageIndex >= row.start
+    && preferredPageIndex <= row.end
+  ) {
+    const preferred = bands[preferredPageIndex]
+    if (viewCenter >= preferred.top && viewCenter <= preferred.bottom) {
+      return preferred
+    }
+  }
+  for (let i = row.start; i <= row.end; i += 1) {
+    if (viewCenter >= bands[i].top && viewCenter <= bands[i].bottom) {
+      return bands[i]
+    }
+  }
+  if (
+    preferredPageIndex !== undefined
+    && preferredPageIndex >= row.start
+    && preferredPageIndex <= row.end
+  ) {
+    return bands[preferredPageIndex]
+  }
+  let tallest = bands[row.start]
+  for (let i = row.start + 1; i <= row.end; i += 1) {
+    if (bands[i].height > tallest.height) tallest = bands[i]
+  }
+  return tallest
+}
+
+export function capturePdfScrollAnchor(
+  bands: readonly PdfLayoutPageBand[],
+  scrollTop: number,
+  clientHeight: number,
+  preferredPageIndex?: number,
+): PdfScrollAnchor | null {
+  if (bands.length === 0) return null
+  const viewCenter = scrollTop + clientHeight / 2
+  let lo = 0
+  let hi = bands.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    const row = rowBoundsAt(bands, mid)
+    if (row.bottom < viewCenter) lo = mid + 1
+    else hi = mid
+  }
+  if (lo >= bands.length) {
+    const lastRow = rowBoundsAt(bands, bands.length - 1)
+    const band = pickRowPage(bands, lastRow, lastRow.bottom, preferredPageIndex)
+    return { pageIndex: band.index, offsetRatio: 1, align: 'center' }
+  }
+  const row = rowBoundsAt(bands, lo)
+  if (viewCenter < row.top) {
+    if (row.start === 0) {
+      const band = pickRowPage(bands, row, row.top, preferredPageIndex)
+      return { pageIndex: band.index, offsetRatio: 0, align: 'center' }
+    }
+    const prevRow = rowBoundsAt(bands, row.start - 1)
+    if (viewCenter - prevRow.bottom <= row.top - viewCenter) {
+      const band = pickRowPage(bands, prevRow, prevRow.bottom, preferredPageIndex)
+      return { pageIndex: band.index, offsetRatio: 1, align: 'center' }
+    }
+    const band = pickRowPage(bands, row, row.top, preferredPageIndex)
+    return { pageIndex: band.index, offsetRatio: 0, align: 'center' }
+  }
+  const band = pickRowPage(bands, row, viewCenter, preferredPageIndex)
+  const ratio = band.height > 0 ? (viewCenter - band.top) / band.height : 0
+  return { pageIndex: band.index, offsetRatio: clampUnit(ratio), align: 'center' }
+}
+
+export function resolvePdfScrollTop(
+  bands: readonly PdfLayoutPageBand[],
+  anchor: PdfScrollAnchor,
+  clientHeight: number,
+  scrollHeight?: number,
+): number {
+  if (bands.length === 0) return 0
+  const pageIndex = Math.min(Math.max(Math.round(anchor.pageIndex), 0), bands.length - 1)
+  const band = bands[pageIndex]
+  const rawTop = anchor.align === 'top'
+    ? band.top - PAGE_GAP
+    : band.top + clampUnit(anchor.offsetRatio) * band.height - clientHeight / 2
+
+  const lastRow = rowBoundsAt(bands, bands.length - 1)
+  const effectiveScrollHeight = (
+    scrollHeight !== undefined && Number.isFinite(scrollHeight) && scrollHeight > 0
+  )
+    ? scrollHeight
+    : lastRow.bottom + CONTAINER_PADDING
+  const maxScrollTop = Math.max(0, effectiveScrollHeight - Math.max(0, clientHeight))
+  return Math.min(maxScrollTop, Math.max(0, rawTop))
+}
+
+function pdfContentWidth(displayWidth: number, layout: PdfPageLayout): number {
+  return layout === 'two' ? displayWidth * 2 + PAGE_GAP : displayWidth
+}
+
+export function resolvePdfScrollLeft(
+  scrollLeft: number,
+  clientWidth: number,
+  previousDisplayWidth: number,
+  nextDisplayWidth: number,
+  previousLayout: PdfPageLayout,
+  nextLayout: PdfPageLayout = previousLayout,
+): number {
+  if (previousDisplayWidth <= 0 || nextDisplayWidth <= 0 || clientWidth <= 0) {
+    return Math.max(0, scrollLeft)
+  }
+  const prevContentWidth = pdfContentWidth(previousDisplayWidth, previousLayout)
+  const nextContentWidth = pdfContentWidth(nextDisplayWidth, nextLayout)
+  if (prevContentWidth <= 0 || nextContentWidth <= 0) {
+    return Math.max(0, scrollLeft)
+  }
+  const innerWidth = Math.max(0, clientWidth - CONTAINER_H_PADDING)
+  const prevContentLeft = CONTAINER_PADDING + Math.max(0, (innerWidth - prevContentWidth) / 2)
+  const nextContentLeft = CONTAINER_PADDING + Math.max(0, (innerWidth - nextContentWidth) / 2)
+  const ratioX = (scrollLeft + clientWidth / 2 - prevContentLeft) / prevContentWidth
+  const rawScrollLeft = nextContentLeft + ratioX * nextContentWidth - clientWidth / 2
+  const maxScrollLeft = Math.max(0, nextContentWidth + CONTAINER_H_PADDING - clientWidth)
+  return Math.min(maxScrollLeft, Math.max(0, rawScrollLeft))
+}
 
 /**
  * Compute the target page when stepping backward (`-1`) or forward (`1`).
