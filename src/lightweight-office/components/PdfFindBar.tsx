@@ -19,6 +19,23 @@ interface PdfFindBarProps {
   onClose: () => void
 }
 
+function formatFindCounter(
+  hasQuery: boolean,
+  searching: boolean,
+  hasMatches: boolean,
+  activeIndex: number,
+  totalMatches: number,
+  truncated: boolean,
+): string {
+  if (!hasQuery || (searching && !hasMatches)) {
+    return ''
+  }
+  if (!hasMatches) {
+    return '0 / 0'
+  }
+  return `${activeIndex + 1} / ${totalMatches}${truncated ? '+' : ''}`
+}
+
 export function PdfFindBar({
   query,
   searching,
@@ -36,14 +53,7 @@ export function PdfFindBar({
   const hasQuery = query.trim().length > 0
   const hasMatches = totalMatches > 0
   const showNoTextNotice = hasQuery && !searching && !hasSelectableText && !hasMatches
-
-  const counterText = !hasQuery
-    ? ''
-    : searching
-      ? ''
-      : hasMatches
-        ? `${activeIndex + 1} / ${totalMatches}${truncated ? '+' : ''}`
-        : '0 / 0'
+  const counterText = formatFindCounter(hasQuery, searching, hasMatches, activeIndex, totalMatches, truncated)
 
   return (
     <div
@@ -79,10 +89,6 @@ export function PdfFindBar({
                 event.stopPropagation()
                 if (event.shiftKey) onPrevMatch()
                 else onNextMatch()
-              } else if (event.key === 'Escape') {
-                event.preventDefault()
-                event.stopPropagation()
-                onClose()
               }
             }}
           />

@@ -10,18 +10,20 @@ export interface WordExportTracker {
 /**
  * Records an exception emitted by SuperDoc's `onException` callback only while
  * a Word save export is in flight, preventing unrelated editor errors from
- * poisoning later saves.
+ * poisoning later saves. Returns `true` when an active export captured the
+ * exception and `false` otherwise.
  */
 export function recordWordExportException(
   tracker: WordExportTracker,
   error: unknown,
-): void {
+): boolean {
   const active = tracker.current
-  if (!active) return
+  if (!active) return false
   active.hasError = true
   if (active.error == null) {
     active.error = error
   }
+  return true
 }
 
 /**
