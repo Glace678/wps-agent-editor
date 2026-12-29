@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "platformKey": "linux-x86_64-xvfb",
+  "platform": "linux",
+  "arch": "x86_64",
+  "displayBackend": "xvfb",
+  "webviewEngine": "webkit2gtk-4.1",
+  "commitSha": "ee50f26c4042eb124dc4f70a3bf9a5f9e6c257d1",
+  "commitShortSha": "ee50f26c",
+  "recordedAt": "2026-12-28",
+  "profiles": {
+    "debug": {
+      "status": "verified",
+      "sampleCount": 5,
+      "discardedWarmups": 1,
+      "evidenceSource": "artifacts/pFaSX8jptTA/real-container-ipc-probe.json (main@ee50f26c, Linux/xvfb)",
+      "metrics": {
+        "coldBoot.firstIndexHtmlMs": {
+          "kind": "time",
+          "unit": "ms",
+          "median": 974,
+          "mad": 2
+        },
+        "coldBoot.peakVmHwmMiB": {
+          "kind": "memory",
+          "unit": "MiB",
+          "median": 392.4,
+          "mad": 0.4
+        },
+        "warmOpenSave.open2MiBTextVmHwmMiB": {
+          "kind": "memory",
+          "unit": "MiB",
+          "median": 474.4,
+          "mad": 0.6
+        }
+      }
+    },
+    "release": {
+      "status": "unverified",
+      "sampleCount": 0,
+      "discardedWarmups": 1,
+      "notes": "Linux/xvfb release profile baseline is pending dedicated release-build collection; strict profile matching forbids comparing release runs against debug baselines.",
+      "metrics": {}
+    }
+  }
+}
