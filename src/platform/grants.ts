@@ -13,18 +13,65 @@ function touchGrant(key: string, grants: PathGrants): void {
   grantsByPath.set(key, grants)
 }
 
+function parentGrantKey(key: string): string | null {
+  if (!key || key === '/' || /^[a-z]:\/$/i.test(key)) return null
+  if (key.startsWith('//')) {
+    const shareSlash = key.indexOf('/', 2)
+    if (shareSlash < 0) return null
+    const lastSlash = key.lastIndexOf('/')
+    if (lastSlash <= shareSlash) return null
+    return key.slice(0, lastSlash)
+  }
+  const lastSlash = key.lastIndexOf('/')
+  if (lastSlash < 0) return null
+  if (lastSlash === 0) return '/'
+  const parent = key.slice(0, lastSlash)
+  return /^[a-z]:$/i.test(parent) ? `${parent}/` : parent
+}
+
+function refreshExistingAncestors(key: string): void {
+  let parent = parentGrantKey(key)
+  while (parent !== null) {
+    const parentGrants = grantsByPath.get(parent)
+    if (parentGrants) {
+      touchGrant(parent, parentGrants)
+    }
+    parent = parentGrantKey(parent)
+  }
+}
+
+function isStrictDescendant(ancestorKey: string, candidateKey: string): boolean {
+  if (candidateKey === ancestorKey) return false
+  if (ancestorKey === '/') {
+    return candidateKey.startsWith('/') && !candidateKey.startsWith('//')
+  }
+  const prefix = ancestorKey.endsWith('/') ? ancestorKey : `${ancestorKey}/`
+  return candidateKey.startsWith(prefix)
+}
+
+function hasCachedDescendants(candidateKey: string): boolean {
+  for (const existingKey of grantsByPath.keys()) {
+    if (isStrictDescendant(candidateKey, existingKey)) return true
+  }
+  return false
+}
+
 function evictIfNeeded(): void {
   while (grantsByPath.size > MAX_CACHED_GRANTS) {
-    let victimKey: string | undefined
+    let leafBrowseVictim: string | undefined
+    let ancestorBrowseVictim: string | undefined
     for (const [candidateKey, candidateGrants] of grantsByPath) {
-      if (!candidateGrants.document) {
-        victimKey = candidateKey
+      if (candidateGrants.document) continue
+      if (!hasCachedDescendants(candidateKey)) {
+        leafBrowseVictim = candidateKey
         break
       }
+      if (ancestorBrowseVictim === undefined) {
+        ancestorBrowseVictim = candidateKey
+      }
     }
-    if (victimKey === undefined) {
-      victimKey = grantsByPath.keys().next().value
-    }
+    const victimKey =
+      leafBrowseVictim ?? ancestorBrowseVictim ?? grantsByPath.keys().next().value
     if (victimKey === undefined) break
     grantsByPath.delete(victimKey)
   }
@@ -38,11 +85,13 @@ export function registerFileGrant(grant: GrantedPath, use: GrantUse = 'browse'):
   const grants = grantsByPath.get(key) ?? {}
   // An external open may echo the same ticket; it is not a separate browse grant.
   if (use === 'browse' && grants.document === grant.grantId) {
+    refreshExistingAncestors(key)
     touchGrant(key, grants)
     return
   }
   if (use === 'document' && grants.browse === grant.grantId) delete grants.browse
   grants[use] = grant.grantId
+  refreshExistingAncestors(key)
   touchGrant(key, grants)
   evictIfNeeded()
 }
@@ -51,6 +100,7 @@ export function getFileGrantId(path: string): string | undefined {
   const key = pathKey(path)
   const grants = grantsByPath.get(key)
   if (!grants) return undefined
+  refreshExistingAncestors(key)
   touchGrant(key, grants)
   return grants.document ?? grants.browse
 }
@@ -66,23 +116,11 @@ export function releaseDocumentGrant(path: string): void {
 }
 
 export function forgetFileGrant(path: string): void {
-  const rawKey = pathKey(path)
-  if (!rawKey) return
-  const isRoot = rawKey === '/' || /^[a-z]:\/$/i.test(rawKey)
-  const key = isRoot ? rawKey : rawKey.replace(/\/+$/, '')
-  grantsByPath.delete(rawKey)
+  const key = pathKey(path)
+  if (!key) return
   grantsByPath.delete(key)
-  if (key === '/') {
-    for (const candidateKey of grantsByPath.keys()) {
-      if (candidateKey.startsWith('/') && !candidateKey.startsWith('//')) {
-        grantsByPath.delete(candidateKey)
-      }
-    }
-    return
-  }
-  const prefix = key.endsWith('/') ? key : `${key}/`
   for (const candidateKey of grantsByPath.keys()) {
-    if (candidateKey.startsWith(prefix)) {
+    if (isStrictDescendant(key, candidateKey)) {
       grantsByPath.delete(candidateKey)
     }
   }
