@@ -1,8 +1,10 @@
-import React, { useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { Table2 } from 'lucide-react'
 import type { Editor } from '@superdoc-dev/react'
 import type { LanguageCode } from '@/lib/i18n'
+import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { observeDocumentMutations } from './dom-observer'
 
 export interface WordTablePickerProps {
@@ -11,6 +13,7 @@ export interface WordTablePickerProps {
   onOpenCustomDialog: () => void
   onCloseDropdown: () => void
   onAfterInsert?: () => void
+  onAfterCancel?: () => void
 }
 
 const GRID_ROWS = 8
@@ -76,9 +79,38 @@ export function WordTablePickerMenu({
   onOpenCustomDialog,
   onCloseDropdown,
   onAfterInsert,
+  onAfterCancel,
 }: WordTablePickerProps) {
   const [hovered, setHovered] = useState<{ rows: number; cols: number }>({ rows: 0, cols: 0 })
+  const [activeCell, setActiveCell] = useState<{ row: number; col: number }>({ row: 1, col: 1 })
+  const gridRef = useRef<HTMLDivElement | null>(null)
+  const cellRefs = useRef<Record<string, HTMLButtonElement | null>>({})
   const texts = TABLE_PICKER_TEXTS[language] ?? TABLE_PICKER_TEXTS.en
+
+  // Focus cell (1, 1) on mount via rAF so keyboard-only users entering the dropdown
+  // can immediately navigate with arrow keys without losing focus to document.body.
+  useEffect(() => {
+    let rafId: number | null = null
+    if (typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        cellRefs.current['1-1']?.focus()
+      })
+    } else {
+      cellRefs.current['1-1']?.focus()
+    }
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+      }
+    }
+  }, [])
+
+  const focusCell = (nextRow: number, nextCol: number) => {
+    setActiveCell({ row: nextRow, col: nextCol })
+    setHovered({ rows: nextRow, cols: nextCol })
+    cellRefs.current[`${nextRow}-${nextCol}`]?.focus()
+  }
 
   const handleSelect = (r: number, c: number) => {
     // Only close the dropdown when the insert actually succeeded; on failure keep
@@ -105,6 +137,21 @@ export function WordTablePickerMenu({
       className="word-table-picker select-none rounded-lg border border-black/15 bg-white p-3 text-[#1f1f1f] shadow-xl dark:border-white/15 dark:bg-[#222222] dark:text-[#eeeeee] dark:shadow-2xl"
       style={{ width: 280 }}
       onPointerDown={(e) => e.stopPropagation()}
+      onKeyDown={(event) => {
+        if (isImeComposing(event) || event.key !== 'Escape') return
+        event.preventDefault()
+        // If hosted inside SuperDoc's ToolbarDropdown, let SuperDoc's capture-phase
+        // handler close the menu; only invoke onCloseDropdown for standalone use.
+        const inSuperDocDropdown = Boolean(
+          event.currentTarget.closest(
+            '.superdoc-dropdown, .toolbar-dropdown, .toolbar-dropdown-menu, .sd-toolbar-dropdown-menu',
+          ),
+        )
+        if (!inSuperDocDropdown) {
+          onCloseDropdown()
+        }
+        onAfterCancel?.()
+      }}
     >
       {/* Top Bar: Title */}
       <div className="flex h-7 items-center justify-between gap-2 pb-1.5">
@@ -115,29 +162,69 @@ export function WordTablePickerMenu({
 
       {/* 8 x 14 Table Grid */}
       <div
-        className="my-1 grid cursor-pointer"
-        style={{
-          gridTemplateColumns: `repeat(${GRID_COLS}, 15px)`,
-          gridTemplateRows: `repeat(${GRID_ROWS}, 15px)`,
-          gap: '3px',
+        ref={gridRef}
+        role="grid"
+        aria-label={texts.insertTable}
+        className="my-1 flex cursor-pointer flex-col gap-[3px]"
+        onPointerLeave={() => {
+          if (typeof document !== 'undefined' && gridRef.current?.contains(document.activeElement)) {
+            setHovered({ rows: activeCell.row, cols: activeCell.col })
+          } else {
+            setHovered({ rows: 0, cols: 0 })
+          }
         }}
-        onPointerLeave={() => setHovered({ rows: 0, cols: 0 })}
       >
-        {Array.from({ length: GRID_ROWS * GRID_COLS }, (_, index) => {
-          const row = Math.floor(index / GRID_COLS) + 1
-          const col = (index % GRID_COLS) + 1
-          const isSelected = row <= hovered.rows && col <= hovered.cols
-
+        {Array.from({ length: GRID_ROWS }, (_, rowIndex) => {
+          const row = rowIndex + 1
           return (
             <div
-              key={`${row}-${col}`}
-              data-row={row}
-              data-col={col}
-              data-selected={isSelected ? 'true' : 'false'}
-              className="word-table-picker__cell h-[15px] w-[15px] rounded-[2px] transition-colors duration-75 outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              onPointerEnter={() => setHovered({ rows: row, cols: col })}
-              onClick={() => handleSelect(row, col)}
-            />
+              key={row}
+              role="row"
+              className="grid"
+              style={{ gridTemplateColumns: `repeat(${GRID_COLS}, 15px)`, gap: '3px' }}
+            >
+              {Array.from({ length: GRID_COLS }, (_, colIndex) => {
+                const col = colIndex + 1
+                const isSelected = row <= hovered.rows && col <= hovered.cols
+                const isActiveCell = row === activeCell.row && col === activeCell.col
+                return (
+                  <button
+                    ref={(node) => { cellRefs.current[`${row}-${col}`] = node }}
+                    key={`${row}-${col}`}
+                    type="button"
+                    role="gridcell"
+                    tabIndex={isActiveCell ? 0 : -1}
+                    aria-selected={isSelected}
+                    aria-label={texts.tableSizeFormat(row, col)}
+                    data-row={row}
+                    data-col={col}
+                    data-selected={isSelected ? 'true' : 'false'}
+                    className="word-table-picker__cell h-[15px] w-[15px] rounded-[2px] p-0 transition-colors duration-75 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    onPointerEnter={() => setHovered({ rows: row, cols: col })}
+                    onFocus={() => {
+                      setActiveCell({ row, col })
+                      setHovered({ rows: row, cols: col })
+                    }}
+                    onClick={() => handleSelect(row, col)}
+                    onKeyDown={(event) => {
+                      if (isImeComposing(event)) return
+                      let nextRow = row
+                      let nextCol = col
+                      if (event.key === 'ArrowRight') nextCol = Math.min(GRID_COLS, col + 1)
+                      else if (event.key === 'ArrowLeft') nextCol = Math.max(1, col - 1)
+                      else if (event.key === 'ArrowDown') nextRow = Math.min(GRID_ROWS, row + 1)
+                      else if (event.key === 'ArrowUp') nextRow = Math.max(1, row - 1)
+                      else if (event.key === 'Home') { nextCol = 1; if (event.ctrlKey) nextRow = 1 }
+                      else if (event.key === 'End') { nextCol = GRID_COLS; if (event.ctrlKey) nextRow = GRID_ROWS }
+                      else return
+                      event.preventDefault()
+                      event.stopPropagation()
+                      focusCell(nextRow, nextCol)
+                    }}
+                  />
+                )
+              })}
+            </div>
           )
         })}
       </div>
@@ -184,7 +271,7 @@ export function installWordTablePicker(options: InstallWordTablePickerOptions): 
   let pendingFocusRafId: number | null = null
 
   const restoreEditorFocus = () => {
-    if (disposed) return
+    if (disposed || hasOpenModalDialog()) return
     const editor = options.getEditor()
     if (!editor) return
     const editorRecord = editor as unknown as {
@@ -269,6 +356,7 @@ export function installWordTablePicker(options: InstallWordTablePickerOptions): 
         onOpenCustomDialog={options.onOpenCustomDialog}
         onCloseDropdown={closeSuperdocDropdown}
         onAfterInsert={scheduleEditorFocus}
+        onAfterCancel={scheduleEditorFocus}
       />,
     )
   }
