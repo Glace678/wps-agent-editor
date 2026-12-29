@@ -6,7 +6,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react'
-import { isImeComposing } from '@/lib/ime'
+import { ensureImeCompositionTracking, isImeComposing } from '@/lib/ime'
 
 export interface PopoverRect {
   left: number
@@ -55,12 +55,40 @@ interface UsePopoverOptions {
 interface PopoverKeyboardResult {
   /** Place on a focusable container that wraps the `[role="option"]` elements. */
   onKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => void
+  /** Place on a search input inside the popover to focus option 0 on ArrowDown (IME-guarded). */
+  onSearchKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => void
   /** Move keyboard focus to the option at the given index, wrapping around. */
   focusOption: (index: number) => void
 }
 
 const POPUP_GAP = 4
 const VIEWPORT_PADDING = 12
+
+interface ActivePopoverEntry {
+  popoverRef: { current: HTMLElement | null }
+  triggerRef: { current: HTMLElement | null }
+}
+
+const activePopoverRegistry = new Set<ActivePopoverEntry>()
+
+/**
+ * Returns true if `node` resides inside an open portalled popover whose trigger
+ * element belongs to `container` (used by `useModalDialog` to let Tab traversal
+ * inside an owned portalled popover proceed cleanly).
+ */
+export function isNodeInsideOwnedPopover(container: HTMLElement, node: Node | null): boolean {
+  if (!node) return false
+  for (const entry of activePopoverRegistry) {
+    const popover = entry.popoverRef.current
+    const trigger = entry.triggerRef.current
+    if (!popover || !trigger) continue
+    if (!popover.isConnected || !trigger.isConnected) continue
+    if (popover.contains(node) && container.contains(trigger)) {
+      return true
+    }
+  }
+  return false
+}
 
 /**
  * Returns false when the trigger has collapsed to zero size or scrolled
@@ -141,6 +169,9 @@ export function usePopover({
   const optionsRef = useRef<HTMLElement | null>(null)
   const repositionFrameRef = useRef<number | null>(null)
   const restoreFocusFrameRef = useRef<number | null>(null)
+  const wasClampedRef = useRef(false)
+  const onContentReadyRef = useRef(onContentReady)
+  onContentReadyRef.current = onContentReady
   const [open, setOpen] = useState(false)
   const [position, setPosition] = useState<PopoverPosition | null>(null)
 
@@ -161,6 +192,7 @@ export function usePopover({
   const close = useCallback((restoreFocus = false) => {
     cancelPendingReposition()
     cancelPendingFocusRestore()
+    wasClampedRef.current = false
     setOpen(false)
     setPosition(null)
     if (restoreFocus) {
@@ -204,7 +236,9 @@ export function usePopover({
       viewportHeight: window.innerHeight,
       minWidth,
     })
-    let unclampedFromTight = false
+    const wasClamped = wasClampedRef.current
+    const isClamped = next.maxHeight !== undefined
+    wasClampedRef.current = isClamped
     setPosition((prev) => {
       if (
         prev
@@ -215,12 +249,9 @@ export function usePopover({
       ) {
         return prev
       }
-      if (prev?.maxHeight !== undefined && next.maxHeight === undefined) {
-        unclampedFromTight = true
-      }
       return next
     })
-    if (unclampedFromTight && repositionFrameRef.current === null) {
+    if (wasClamped && !isClamped && repositionFrameRef.current === null) {
       repositionFrameRef.current = requestAnimationFrame(() => {
         repositionFrameRef.current = null
         repositionRef.current()
@@ -241,6 +272,7 @@ export function usePopover({
   const show = useCallback(() => {
     if (blocked?.()) return
     cancelPendingFocusRestore()
+    wasClampedRef.current = false
     setPosition(null)
     setOpen(true)
   }, [blocked, cancelPendingFocusRestore])
@@ -260,19 +292,36 @@ export function usePopover({
 
   useLayoutEffect(() => {
     if (!open) return
+    const entry: ActivePopoverEntry = { popoverRef, triggerRef }
+    activePopoverRegistry.add(entry)
+    return () => {
+      activePopoverRegistry.delete(entry)
+    }
+  }, [open])
+
+  useLayoutEffect(() => {
+    if (!open) return
     reposition()
     const frame = requestAnimationFrame(() => {
       reposition()
-      if (onContentReady) onContentReady()
+    })
+    return () => cancelAnimationFrame(frame)
+    // contentKey intentionally re-runs repositioning so the open popover tracks
+    // changes to its option set without stealing keyboard focus.
+  }, [open, reposition, contentKey])
+
+  useLayoutEffect(() => {
+    if (!open) return
+    const frame = requestAnimationFrame(() => {
+      if (onContentReadyRef.current) onContentReadyRef.current()
       else initialFocusRef.current?.focus()
     })
     return () => cancelAnimationFrame(frame)
-    // contentKey intentionally re-runs the effect so the open popover tracks
-    // changes to its option set.
-  }, [open, reposition, contentKey, onContentReady])
+  }, [open])
 
   useEffect(() => {
     if (!open) return
+    ensureImeCompositionTracking(document)
     const isInside = (target: EventTarget | null) => target instanceof Node
       && (popoverRef.current?.contains(target) || triggerRef.current?.contains(target))
 
@@ -331,7 +380,15 @@ export function usePopover({
     }
   }, [focusOption])
 
-  const keyboard: PopoverKeyboardResult = { onKeyDown, focusOption }
+  const onSearchKeyDown = useCallback((event: ReactKeyboardEvent<HTMLElement>) => {
+    if (isImeComposing(event)) return
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      focusOption(0)
+    }
+  }, [focusOption])
+
+  const keyboard: PopoverKeyboardResult = { onKeyDown, onSearchKeyDown, focusOption }
 
   return {
     open,

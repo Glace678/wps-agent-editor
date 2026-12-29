@@ -8,6 +8,7 @@ import { isImeComposing } from '@/lib/ime'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { useModalDialog } from '@/lib/use-modal-dialog'
 import { invalidatePreparedFileCache } from '@/lightweight-office/utils/file-io'
+import { getParentDirectoryPath } from '@/lightweight-office/document-tabs'
 import { FileIcon } from './FileIcon'
 import {
   executeHistoryRestore,
@@ -270,6 +271,17 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const historyRequestRef = useRef(0)
+  const mountedRef = useRef(true)
+  const activeFilePathRef = useRef(file.path)
+  activeFilePathRef.current = file.path
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      historyRequestRef.current += 1
+    }
+  }, [])
 
   const describeHistoryError = (thrown: unknown): string => {
     const code = typeof thrown === 'object' && thrown !== null && 'code' in thrown
@@ -281,21 +293,37 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
     return t('recentFiles.errorOperationFailed')
   }
 
-  const reload = async () => {
+  const reload = async (targetPath = file.path) => {
     const requestId = ++historyRequestRef.current
     try {
-      const list = await desktopApi.files.historyList(file.path)
-      if (requestId !== historyRequestRef.current) return
+      const list = await desktopApi.files.historyList(targetPath)
+      if (!mountedRef.current || requestId !== historyRequestRef.current || activeFilePathRef.current !== targetPath) {
+        return
+      }
       setVersions(list)
       setError(null)
     } catch (thrown) {
-      if (requestId !== historyRequestRef.current) return
+      if (!mountedRef.current || requestId !== historyRequestRef.current || activeFilePathRef.current !== targetPath) {
+        return
+      }
       setError(describeHistoryError(thrown))
     }
   }
 
   useEffect(() => {
-    void reload()
+    setVersions(null)
+    setConfirming(null)
+    setRestoredId(null)
+    setWarning(null)
+    setError(null)
+    setBusy(false)
+  }, [file.path])
+
+  useEffect(() => {
+    void reload(file.path)
+    return () => {
+      historyRequestRef.current += 1
+    }
     // reload is recreated every render; only re-run on path/language changes.
     // #11: language makes the error branch use the current t.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -303,46 +331,38 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
 
   const restore = async (version: FileVersion) => {
     if (busy) return
+    const targetPath = file.path
+    const isStale = () => !mountedRef.current || activeFilePathRef.current !== targetPath
     setBusy(true)
     setError(null)
     setWarning(null)
     try {
-      const outcome = await executeHistoryRestore(file.path, version.id, {
+      const outcome = await executeHistoryRestore(targetPath, version.id, {
         restore: desktopApi.files.historyRestore,
         invalidateCache: invalidatePreparedFileCache,
       })
+      if (isStale()) return
       if (!outcome.ok) {
         setError(t(outcome.errorKey))
         return
       }
       setRestoredId(version.id)
       setWarning(outcome.historyWarning ?? null)
-      await reload()
+      await reload(targetPath)
     } catch (thrown) {
+      if (isStale()) return
       setError(describeHistoryError(thrown))
     } finally {
-      setBusy(false)
-      setConfirming(null)
+      if (!isStale()) {
+        setBusy(false)
+        setConfirming(null)
+      }
     }
   }
 
-  return (
-    <ModalShell title={t('recentFiles.historyTitle')} onClose={onClose} testId="history-dialog">
-      <div className="mb-2 flex items-center gap-2">
-        <FileIcon filePath={file.path} />
-        <span className="break-all text-[13px] text-muted-foreground">{file.name}</span>
-      </div>
-      {warning && (
-        <p
-          role="status"
-          data-testid="history-restore-warning"
-          className="mb-2 break-words rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-600 dark:text-amber-400"
-        >
-          {warning}
-        </p>
-      )}
-      {error && <p role="alert" className="mb-2 text-xs text-destructive">{error}</p>}
-      {confirming ? (
+  const renderHistoryBody = (): ReactNode => {
+    if (confirming) {
+      return (
         <div>
           <p className="py-2 text-[13px]">
             {t('recentFiles.historyRestoreMessage', { time: formatDate(confirming.savedAt, language) })}
@@ -356,33 +376,72 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
             </Button>
           </div>
         </div>
-      ) : versions === null ? null : versions.length === 0 ? (
-        <p className="py-3 text-[13px] text-muted-foreground">{t('recentFiles.historyEmpty')}</p>
-      ) : (
-        <div className="flex flex-col">
-          {versions.map((version) => (
-            <div
-              key={version.id}
-              className="flex items-center gap-3 border-b border-border py-2 text-[13px] last:border-b-0"
-            >
-              <div className="min-w-0 flex-1">
-                <p>{formatDate(version.savedAt, language)}</p>
-                <p className="text-xs text-muted-foreground">{formatFileSize(version.size)}</p>
-              </div>
-              {restoredId === version.id ? (
-                <span className="flex items-center gap-1 text-xs text-green-500">
-                  <Check className="h-3.5 w-3.5" />
-                  {t('recentFiles.historyRestored')}
-                </span>
-              ) : (
-                <Button variant="outline" size="sm" onClick={() => setConfirming(version)}>
-                  {t('recentFiles.historyRestore')}
-                </Button>
-              )}
+      )
+    }
+
+    if (versions === null) return null
+
+    if (versions.length === 0) {
+      return <p className="py-3 text-[13px] text-muted-foreground">{t('recentFiles.historyEmpty')}</p>
+    }
+
+    return (
+      <div className="flex flex-col">
+        {versions.map((version) => (
+          <div
+            key={version.id}
+            className="flex items-center gap-3 border-b border-border py-2 text-[13px] last:border-b-0"
+          >
+            <div className="min-w-0 flex-1">
+              <p>{formatDate(version.savedAt, language)}</p>
+              <p className="text-xs text-muted-foreground">{formatFileSize(version.size)}</p>
             </div>
-          ))}
+            {restoredId === version.id ? (
+              <span className="flex items-center gap-1 text-xs text-green-500">
+                <Check className="h-3.5 w-3.5" />
+                {t('recentFiles.historyRestored')}
+              </span>
+            ) : (
+              <Button variant="outline" size="sm" onClick={() => setConfirming(version)}>
+                {t('recentFiles.historyRestore')}
+              </Button>
+            )}
+          </div>
+        ))}
+      </div>
+    )
+  }
+
+  const parentDir = getParentDirectoryPath(file.path)
+
+  return (
+    <ModalShell title={t('recentFiles.historyTitle')} onClose={onClose} testId="history-dialog">
+      <div className="mb-2 flex items-start gap-2">
+        <FileIcon filePath={file.path} />
+        <div className="min-w-0 flex-1">
+          <div className="break-all text-[13px] font-medium text-foreground">{file.name}</div>
+          {parentDir && (
+            <div
+              className="truncate font-mono text-[11.5px] text-muted-foreground"
+              title={file.path}
+              data-testid="history-dialog-file-path"
+            >
+              {parentDir}
+            </div>
+          )}
         </div>
+      </div>
+      {warning && (
+        <p
+          role="status"
+          data-testid="history-restore-warning"
+          className="mb-2 break-words rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-600 dark:text-amber-400"
+        >
+          {warning}
+        </p>
       )}
+      {error && <p role="alert" className="mb-2 text-xs text-destructive">{error}</p>}
+      {renderHistoryBody()}
     </ModalShell>
   )
 }
