@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useRef,
@@ -12,7 +13,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { CodeOfficialIcon } from '@/lib/code-official-icons'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
-import { getTabTransformX, reorderTabsById } from '../document-tabs'
+import { computeTabDisambiguations, getTabTransformX, reorderTabsById } from '../document-tabs'
 import { createAgentAttachment, writeAgentAttachmentDragData } from '@/lib/agent-attachments'
 
 export interface DocumentTabBarItem {
@@ -135,7 +136,7 @@ function KindIcon({ tab }: { tab: DocumentTabBarItem }) {
  * - Discrete block/pill cards with right-side close button, keyboard close, and middle-click close.
  * - Dynamic push/pull displacement animation on drag reorder.
  */
-export function DocumentTabBar({
+export const DocumentTabBar = memo(function DocumentTabBar({
   tabs,
   activeTabId,
   onSelect,
@@ -153,9 +154,31 @@ export function DocumentTabBar({
   const tabListRef = useRef<HTMLDivElement | null>(null)
   const stripRef = useRef<HTMLDivElement | null>(null)
   const tabElementsRef = useRef<Map<string, HTMLDivElement>>(new Map())
+  const tabRefCallbacksRef = useRef<Map<string, (el: HTMLDivElement | null) => void>>(new Map())
   const focusFrameRef = useRef<number | null>(null)
   const pendingCloseFocusRef = useRef<{ closedId: string; fallbackId: string | null } | null>(null)
   const hasTabs = tabs.length > 0
+
+  const getTabRefCallback = useCallback((tabId: string) => {
+    let callback = tabRefCallbacksRef.current.get(tabId)
+    if (!callback) {
+      callback = (el: HTMLDivElement | null) => {
+        if (el) tabElementsRef.current.set(tabId, el)
+        else tabElementsRef.current.delete(tabId)
+      }
+      tabRefCallbacksRef.current.set(tabId, callback)
+    }
+    return callback
+  }, [])
+
+  useEffect(() => {
+    const liveIds = new Set(tabs.map((tab) => tab.id))
+    for (const id of tabRefCallbacksRef.current.keys()) {
+      if (!liveIds.has(id)) {
+        tabRefCallbacksRef.current.delete(id)
+      }
+    }
+  }, [tabs])
 
   const scheduleTabFocus = useCallback((tabId: string, options?: { scrollIntoView?: boolean }) => {
     if (focusFrameRef.current !== null) {
@@ -385,6 +408,11 @@ export function DocumentTabBar({
 
   if (tabs.length === 0) return null
 
+  const hasActiveDrag = Boolean(draggingId && dropTargetId && draggingId !== dropTargetId)
+  const draggingFromIndex = hasActiveDrag ? tabs.findIndex((tab) => tab.id === draggingId) : -1
+  const dropTargetIndex = hasActiveDrag ? tabs.findIndex((tab) => tab.id === dropTargetId) : -1
+  const disambiguations = computeTabDisambiguations(tabs)
+
   return (
     <TooltipProvider delayDuration={200}>
       <div
@@ -412,16 +440,18 @@ export function DocumentTabBar({
               tabs,
               tabWidths,
               4,
+              draggingFromIndex,
+              dropTargetIndex,
             )
+
+            const disambiguation = disambiguations[tab.id]
+            const accessibleTabName = disambiguation ? `${tab.name} (${disambiguation})` : tab.name
 
             return (
               <Tooltip key={tab.id} open={draggingId ? false : undefined}>
                 <TooltipTrigger asChild>
                   <div
-                    ref={(el) => {
-                      if (el) tabElementsRef.current.set(tab.id, el)
-                      else tabElementsRef.current.delete(tab.id)
-                    }}
+                    ref={getTabRefCallback(tab.id)}
                     role="tab"
                     aria-selected={active}
                     tabIndex={active ? 0 : -1}
@@ -473,8 +503,16 @@ export function DocumentTabBar({
                     <div className="flex shrink-0 items-center justify-center">
                       {showKindIcons ? <KindIcon tab={tab} /> : null}
                     </div>
-                    <span className="min-w-0 flex-1 truncate text-xs">
-                      {tab.name}
+                    <span className="flex min-w-0 flex-1 items-baseline gap-1 overflow-hidden text-xs">
+                      <span className="min-w-0 shrink truncate">{tab.name}</span>
+                      {disambiguation ? (
+                        <span
+                          className="min-w-0 max-w-[45%] shrink-0 truncate text-[11px] font-normal text-muted-foreground/80"
+                          data-testid={`document-tab-disambiguation-${tab.id}`}
+                        >
+                          {disambiguation}
+                        </span>
+                      ) : null}
                     </span>
                     <div className="relative flex h-full w-[18px] shrink-0 items-center justify-center -mr-0.5">
                       <button
@@ -487,7 +525,7 @@ export function DocumentTabBar({
                               ? 'opacity-70 hover:opacity-100 hover:bg-red-500/20 text-foreground hover:text-red-600 dark:hover:text-red-400'
                               : 'opacity-0 group-hover:opacity-60 focus-visible:opacity-100 hover:!opacity-100 hover:bg-red-500/20 text-muted-foreground hover:text-red-600 dark:hover:text-red-400',
                         )}
-                        aria-label={t('notepad.closeFile', { name: tab.name })}
+                        aria-label={t('notepad.closeFile', { name: accessibleTabName })}
                         title={tab.dirty ? `${t('notepad.unsaved')} - ${t('notepad.closeTabShortcut')}` : t('notepad.closeTabShortcut')}
                         draggable={false}
                         onClick={(event) => {
@@ -557,4 +595,4 @@ export function DocumentTabBar({
       </div>
     </TooltipProvider>
   )
-}
+})

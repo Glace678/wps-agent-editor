@@ -46,6 +46,9 @@ function createHarness() {
 
   const ReactMock = {
     Fragment: Symbol.for('react.fragment'),
+    memo(component) {
+      return { $$typeof: Symbol.for('react.memo'), type: component }
+    },
     useState(initial) {
       const idx = hookIndex++
       if (!(idx in hooks)) {
@@ -217,6 +220,10 @@ function createHarness() {
       collectNodes(node.type(node.props), result)
       return result
     }
+    if (node.type && typeof node.type === 'object' && typeof node.type.type === 'function') {
+      collectNodes(node.type.type(node.props), result)
+      return result
+    }
     if (node.props?.role === 'tablist' && !result.tabListNode) {
       result.tabListNode = node
     }
@@ -248,7 +255,8 @@ function createHarness() {
     assert.ok(mounted, 'Cannot render after unmount')
     hookIndex = 0
     pendingEffects = []
-    const tree = DocumentTabBar(props)
+    const renderTabBar = typeof DocumentTabBar === 'function' ? DocumentTabBar : DocumentTabBar.type
+    const tree = renderTabBar(props)
     const { tabNodes, tabListNode, stripNode } = collectNodes(tree)
     const nextIds = new Set()
 
