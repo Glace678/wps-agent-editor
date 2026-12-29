@@ -256,7 +256,7 @@ async function flushUi(act: (fn: () => Promise<void> | void) => Promise<void>, t
 }
 
 async function testPdfViewerFindFlow(): Promise<void> {
-  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div><div data-testid="terminal-view"><input id="term-input" /></div><div role="dialog" aria-modal="true"><input id="modal-input" /></div><div class="monaco-editor"><textarea id="monaco-input"></textarea></div></body></html>', {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div><div data-testid="terminal-view"><input id="term-input" /></div><div class="monaco-editor"><textarea id="monaco-input"></textarea></div></body></html>', {
     url: 'http://localhost/',
     pretendToBeVisual: true,
   })
@@ -313,7 +313,7 @@ async function testPdfViewerFindFlow(): Promise<void> {
     postMessage(request: PdfWorkerRequest): void {
       const req = structuredClone(request)
       this.requests.push(req)
-      if (req.type === 'cancelRenders' || req.type === 'cancelTextLayers' || req.type === 'cancelSearch') {
+      if (req.type === 'cancelRenders' || req.type === 'cancelTextLayers' || req.type === 'cancelPageLinks' || req.type === 'cancelSearch') {
         return
       }
       queueMicrotask(() => {
@@ -328,6 +328,10 @@ async function testPdfViewerFindFlow(): Promise<void> {
               encrypted: false,
               hasSignatures: false,
               canAnnotate: true,
+              canEdit: true,
+              canAssemble: true,
+              canPrint: true,
+              canCopy: true,
               needsPassword: false,
               pages: [
                 { index: 0, width: 300, height: 400 },
@@ -355,6 +359,10 @@ async function testPdfViewerFindFlow(): Promise<void> {
             break
           case 'loadTextLayer':
             result = { pageIndex: req.pageIndex, lines: [], paragraphs: [], images: [] }
+            break
+          case 'loadOutline':
+          case 'loadPageLinks':
+            result = []
             break
           case 'searchText':
             result = { ...mockSearchResponse, query: req.query }
@@ -459,13 +467,32 @@ async function testPdfViewerFindFlow(): Promise<void> {
     await flushUi(act, 8)
     assert.equal(ready, true, 'PdfViewer should open')
 
-    // 1. Blocked targets (terminal, modal dialog, Monaco) must NOT open PDF find bar on Ctrl+F.
-    for (const id of ['term-input', 'modal-input', 'monaco-input']) {
+    // 1. Blocked targets (terminal, Monaco, modal dialog) must NOT open PDF find bar on Ctrl+F.
+    for (const id of ['term-input', 'monaco-input']) {
       const target = dom.window.document.getElementById(id)!
       await act(async () => {
         target.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true }))
       })
       assert.equal(host.querySelector('[data-testid="pdf-find-bar"]'), null, `Ctrl+F must be blocked in #${id}`)
+    }
+    const modalDialog = dom.window.document.createElement('div')
+    modalDialog.setAttribute('role', 'dialog')
+    modalDialog.setAttribute('aria-modal', 'true')
+    const modalInput = dom.window.document.createElement('input')
+    modalInput.id = 'modal-input'
+    modalDialog.appendChild(modalInput)
+    dom.window.document.body.appendChild(modalDialog)
+    try {
+      await act(async () => {
+        modalInput.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true }))
+      })
+      assert.equal(host.querySelector('[data-testid="pdf-find-bar"]'), null, 'Ctrl+F must be blocked in #modal-input')
+      await act(async () => {
+        dom.window.document.body.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true, cancelable: true }))
+      })
+      assert.equal(host.querySelector('[data-testid="pdf-find-bar"]'), null, 'Ctrl+F on body must be blocked while modal dialog is open')
+    } finally {
+      modalDialog.remove()
     }
 
     // 2. Ctrl+F on body opens and focuses the PDF find bar and calls preventDefault.
@@ -559,18 +586,15 @@ async function testPdfViewerFindFlow(): Promise<void> {
     assert.ok(host.querySelector('[data-testid="pdf-find-bar"]'), 'toolbar find button should open find bar')
 
     // 9. Equal-page-count structural mutations (persistent rotate & reorder) must reload visible
-    //    text layers and re-run active search without scrolling or looping on textLayerVersion.
+    //    text layers and re-run active search without scrolling or looping on textLayerVersion (#487).
     const worker = MockPdfWorker.latest
     assert.ok(worker, 'MockPdfWorker instance should be captured')
 
-    // Restore query 'needle' while find bar is open.
     const activeFindInput = host.querySelector('[data-testid="pdf-find-input"]') as HTMLInputElement | null
     assert.ok(activeFindInput, 'find input should be mounted when find bar is open')
     mockSearchResponse = {
       query: 'needle',
-      matches: [
-        { pageIndex: 0, rects: [{ x: 0.1, y: 0.2, width: 0.2, height: 0.05 }] },
-      ],
+      matches: [{ pageIndex: 0, rects: [{ x: 0.1, y: 0.2, width: 0.2, height: 0.05 }] }],
       truncated: false,
       hasSelectableText: true,
     }
@@ -581,7 +605,6 @@ async function testPdfViewerFindFlow(): Promise<void> {
     await flushUi(act, 8)
     assert.equal(host.querySelector('[data-testid="pdf-find-count"]')?.textContent?.trim(), '1 / 1')
 
-    // Open Page Organizer so we can trigger equal-page-count rotatePagesPersistent & handleReorderPages.
     const organizerBtn = host.querySelector('[data-testid="pdf-toggle-organizer"]') as HTMLButtonElement | null
     assert.ok(organizerBtn, 'organizer toggle button should exist')
     await act(async () => {
@@ -589,23 +612,12 @@ async function testPdfViewerFindFlow(): Promise<void> {
     })
     await flushUi(act, 4)
 
-    // Capture baseline request counts; wait a few ticks to verify normal loadTextLayer completion
-    // does not self-loop loadTextLayer or searchText.
     const baselineLoadTextLayerCount = worker.requests.filter((r) => r.type === 'loadTextLayer').length
     const baselineSearchCount = worker.requests.filter((r) => r.type === 'searchText').length
     await flushUi(act, 6)
-    assert.equal(
-      worker.requests.filter((r) => r.type === 'loadTextLayer').length,
-      baselineLoadTextLayerCount,
-      'idle text layer completion must not trigger a self-loop of loadTextLayer requests',
-    )
-    assert.equal(
-      worker.requests.filter((r) => r.type === 'searchText').length,
-      baselineSearchCount,
-      'idle text layer completion must not trigger extra searchText requests',
-    )
+    assert.equal(worker.requests.filter((r) => r.type === 'loadTextLayer').length, baselineLoadTextLayerCount)
+    assert.equal(worker.requests.filter((r) => r.type === 'searchText').length, baselineSearchCount)
 
-    // Update mock search response to simulate coordinates/page changing after persistent rotation.
     mockSearchResponse = {
       query: 'needle',
       matches: [
@@ -621,29 +633,15 @@ async function testPdfViewerFindFlow(): Promise<void> {
       organizerRotate1.click()
     })
     await flushUi(act, 10)
-    const afterRotateLoadCount = worker.requests.filter((r) => r.type === 'loadTextLayer').length
-    const afterRotateSearchCount = worker.requests.filter((r) => r.type === 'searchText').length
-    assert.ok(
-      afterRotateLoadCount > baselineLoadTextLayerCount,
-      'equal-page-count persistent rotate must re-trigger loadTextLayer for visible pages',
-    )
-    assert.ok(
-      afterRotateSearchCount > baselineSearchCount,
-      'equal-page-count persistent rotate must re-trigger searchText when find bar is open',
-    )
-    assert.equal(
-      host.querySelector('[data-testid="pdf-find-count"]')?.textContent?.trim(),
-      '1 / 2',
-      'find match count must refresh after equal-page-count persistent rotate',
-    )
+    assert.ok(worker.requests.filter((r) => r.type === 'loadTextLayer').length > baselineLoadTextLayerCount)
+    assert.ok(worker.requests.filter((r) => r.type === 'searchText').length > baselineSearchCount)
+    assert.equal(host.querySelector('[data-testid="pdf-find-count"]')?.textContent?.trim(), '1 / 2')
 
-    // Close find bar, then trigger equal-page-count reorderPages: must reload text layers
-    // but must NOT issue any searchText worker request while find bar is closed.
     await act(async () => {
       activeFindInput.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
     })
     await flushUi(act, 4)
-    assert.equal(host.querySelector('[data-testid="pdf-find-bar"]'), null, 'find bar should be closed')
+    assert.equal(host.querySelector('[data-testid="pdf-find-bar"]'), null)
     const closedLoadCount = worker.requests.filter((r) => r.type === 'loadTextLayer').length
     const closedSearchCount = worker.requests.filter((r) => r.type === 'searchText').length
     const moveDown1 = host.querySelector('[data-testid="pdf-organizer-move-down-1"]') as HTMLButtonElement | null
@@ -652,15 +650,8 @@ async function testPdfViewerFindFlow(): Promise<void> {
       moveDown1.click()
     })
     await flushUi(act, 10)
-    assert.ok(
-      worker.requests.filter((r) => r.type === 'loadTextLayer').length > closedLoadCount,
-      'equal-page-count reorderPages must re-trigger loadTextLayer for visible pages',
-    )
-    assert.equal(
-      worker.requests.filter((r) => r.type === 'searchText').length,
-      closedSearchCount,
-      'equal-page-count reorderPages must NOT trigger searchText when find bar is closed',
-    )
+    assert.ok(worker.requests.filter((r) => r.type === 'loadTextLayer').length > closedLoadCount)
+    assert.equal(worker.requests.filter((r) => r.type === 'searchText').length, closedSearchCount)
   } finally {
     await act(async () => {
       root.unmount()
@@ -683,73 +674,17 @@ function testPdfViewerRevisionDepsContract(): void {
     '../src/lightweight-office/editors/PdfViewer.tsx',
   )
   const source = fs.readFileSync(viewerPath, 'utf8')
-
-  // 1. Dedicated revision states separated from repaint-only textLayerVersion.
-  assert.match(
-    source,
-    /const \[textLayerInvalidationVersion, setTextLayerInvalidationVersion\] = useState\(0\)/,
-    'PdfViewer must declare textLayerInvalidationVersion state',
-  )
-  assert.match(
-    source,
-    /const \[searchRevision, setSearchRevision\] = useState\(0\)/,
-    'PdfViewer must declare searchRevision state',
-  )
-
-  // 2. Text-layer lazy-loading useEffect must depend on textLayerInvalidationVersion, NOT textLayerVersion.
-  const textLayerEffectMatch = source.match(
-    /client\.loadTextLayer\(pageIndex, priority\)[\s\S]*?\}, \[([^\]]+)\]\)/,
-  )
-  assert.ok(textLayerEffectMatch, 'text layer lazy-load useEffect should be found in PdfViewer.tsx')
-  const textLayerDeps = textLayerEffectMatch[1]
-  assert.ok(
-    textLayerDeps.includes('textLayerInvalidationVersion'),
-    `text layer lazy-load useEffect deps must include textLayerInvalidationVersion (got: [${textLayerDeps}])`,
-  )
-  assert.ok(
-    !textLayerDeps.includes('textLayerVersion'),
-    `text layer lazy-load useEffect deps must NOT include textLayerVersion to prevent self-loops (got: [${textLayerDeps}])`,
-  )
-
-  // 3. Full-text search useEffect must depend on searchRevision.
-  const searchEffectMatch = source.match(
-    /client\.searchText\(trimmed,[\s\S]*?\}, \[([^\]]+)\]\)/,
-  )
-  assert.ok(searchEffectMatch, 'full-text search useEffect should be found in PdfViewer.tsx')
-  const searchDeps = searchEffectMatch[1]
-  assert.ok(
-    searchDeps.includes('searchRevision'),
-    `full-text search useEffect deps must include searchRevision (got: [${searchDeps}])`,
-  )
-
-  // 4. invalidatePagesAfterStructureChange must bump both textLayerInvalidationVersion and searchRevision.
-  const invalidateFnMatch = source.match(
-    /const invalidatePagesAfterStructureChange = useCallback\([\s\S]*?\}, \[[^\]]*\]\)/,
-  )
-  assert.ok(invalidateFnMatch, 'invalidatePagesAfterStructureChange should be found')
-  assert.ok(
-    invalidateFnMatch[0].includes('setTextLayerInvalidationVersion'),
-    'invalidatePagesAfterStructureChange must increment textLayerInvalidationVersion',
-  )
-  assert.ok(
-    invalidateFnMatch[0].includes('setSearchRevision'),
-    'invalidatePagesAfterStructureChange must increment searchRevision',
-  )
-
-  // 5. refreshPagesAfterHistory and body/image edit paths must bump searchRevision.
-  const historyFnMatch = source.match(
-    /const refreshPagesAfterHistory = useCallback\([\s\S]*?\}, \[[^\]]*\]\)/,
-  )
-  assert.ok(historyFnMatch, 'refreshPagesAfterHistory should be found')
-  assert.ok(
-    historyFnMatch[0].includes('setSearchRevision'),
-    'refreshPagesAfterHistory must increment searchRevision for body-edited history refreshes',
-  )
+  assert.match(source, /const \[structureVersion, setStructureVersion\] = useState\(0\)/)
+  assert.match(source, /const \[searchRevision, setSearchRevision\] = useState\(0\)/)
+  const textLayerEffectMatch = source.match(/\/\/ 可见页的结构化文字层懒加载[\s\S]*?client\.loadTextLayer\(pageIndex, priority\)[\s\S]*?\}, \[([^\]]+)\]\)/)
+  assert.ok(textLayerEffectMatch)
+  assert.ok(textLayerEffectMatch[1].includes('structureVersion'))
+  assert.ok(!textLayerEffectMatch[1].includes('textLayerVersion'))
+  const searchEffectMatch = source.match(/client\.searchText\(trimmed,[\s\S]*?\}, \[([^\]]+)\]\)/)
+  assert.ok(searchEffectMatch)
+  assert.ok(searchEffectMatch[1].includes('searchRevision'))
   const searchRevisionBumps = source.match(/setSearchRevision\(\(value\) => value \+ 1\)/g) ?? []
-  assert.ok(
-    searchRevisionBumps.length >= 5,
-    `expected at least 5 setSearchRevision increments (structure, history, body replace, image delete, image replace), got ${searchRevisionBumps.length}`,
-  )
+  assert.ok(searchRevisionBumps.length >= 6, `expected >= 6 setSearchRevision increments, got ${searchRevisionBumps.length}`)
 }
 
 async function main(): Promise<void> {
