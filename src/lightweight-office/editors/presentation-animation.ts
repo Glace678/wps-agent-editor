@@ -80,15 +80,23 @@ async function boundedMap<T, R>(
   return results
 }
 
-interface ParsedPresentationArchive {
-  zip: JSZip
-  paths: string[]
+export interface PptxZipXmlReader {
+  readSlideXml(slideIndex: number): Promise<string>
+  readSlideXmlBatch(slideIndexes?: readonly number[]): Promise<string[]>
+  dispose(): void
 }
 
-const presentationArchiveCache = new WeakMap<ArrayBuffer, Promise<ParsedPresentationArchive | null>>()
+interface OpenedPptxZip {
+  zip: JSZip
+  slidePaths: string[]
+}
 
-async function parsePresentationArchive(input: ArrayBuffer): Promise<ParsedPresentationArchive | null> {
+async function openPptxZip(
+  input: ArrayBuffer,
+  isDisposed: () => boolean = () => false,
+): Promise<OpenedPptxZip | null> {
   const zip = await JSZip.loadAsync(input)
+  if (isDisposed()) return null
   if (Object.keys(zip.files).length > MAX_PPTX_ENTRIES) return null
   const presentationEntry = zip.file('ppt/presentation.xml')
   const relationshipsEntry = zip.file('ppt/_rels/presentation.xml.rels')
@@ -98,6 +106,8 @@ async function parsePresentationArchive(input: ArrayBuffer): Promise<ParsedPrese
     presentationEntry.async('string'),
     relationshipsEntry.async('string'),
   ])
+  if (isDisposed()) return null
+
   const parser = new DOMParser()
   const presentationDocument = parser.parseFromString(presentationXml, 'application/xml')
   const relationshipsDocument = parser.parseFromString(relationshipsXml, 'application/xml')
@@ -138,16 +148,94 @@ async function parsePresentationArchive(input: ArrayBuffer): Promise<ParsedPrese
         return leftNumber - rightNumber
       })
 
+  if (isDisposed()) return null
   return {
     zip,
-    paths: paths.slice(0, MAX_PPTX_SLIDES),
+    slidePaths: paths.slice(0, MAX_PPTX_SLIDES),
   }
 }
 
-function getParsedPresentationArchive(input: ArrayBuffer): Promise<ParsedPresentationArchive | null> {
+export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
+  let sourceInput: ArrayBuffer | null = input
+  let disposed = false
+  let openedZip: OpenedPptxZip | null = null
+  let openPromise: Promise<OpenedPptxZip | null> | null = null
+
+  const ensureOpen = (): Promise<OpenedPptxZip | null> => {
+    if (disposed) return Promise.resolve(null)
+    if (openedZip) return Promise.resolve(openedZip)
+    if (openPromise) return openPromise
+
+    const buffer = sourceInput
+    // Fail closed on obviously oversized input to avoid zip-bomb / memory blowups.
+    if (!buffer || buffer.byteLength > MAX_PPTX_INPUT_BYTES) {
+      sourceInput = null
+      openPromise = Promise.resolve(null)
+      return openPromise
+    }
+
+    openPromise = openPptxZip(buffer, () => disposed)
+      .then((opened) => {
+        sourceInput = null
+        if (disposed || !opened) return null
+        openedZip = opened
+        return openedZip
+      })
+      .catch((error) => {
+        if (disposed) return null
+        openPromise = null
+        throw error
+      })
+
+    return openPromise
+  }
+
+  return {
+    async readSlideXml(slideIndex: number): Promise<string> {
+      if (disposed || !Number.isInteger(slideIndex) || slideIndex < 0 || slideIndex >= MAX_PPTX_SLIDES) {
+        return ''
+      }
+      const opened = await ensureOpen()
+      if (disposed || !opened) return ''
+      const slidePath = opened.slidePaths[slideIndex]
+      if (!slidePath) return ''
+      const entry = opened.zip.file(slidePath)
+      if (!entry) return ''
+      const text = await entry.async('string')
+      if (disposed) return ''
+      return text.length > MAX_SLIDE_XML_BYTES ? '' : text
+    },
+
+    async readSlideXmlBatch(slideIndexes?: readonly number[]): Promise<string[]> {
+      if (disposed) return []
+      const opened = await ensureOpen()
+      if (disposed || !opened) return []
+      const requested = slideIndexes ? new Set(slideIndexes) : null
+      return boundedMap(opened.slidePaths, ZIP_EXTRACT_CONCURRENCY, async (slidePath, index) => {
+        if (disposed || (requested && !requested.has(index))) return ''
+        const entry = opened.zip.file(slidePath)
+        if (!entry) return ''
+        const text = await entry.async('string')
+        if (disposed) return ''
+        return text.length > MAX_SLIDE_XML_BYTES ? '' : text
+      })
+    },
+
+    dispose(): void {
+      disposed = true
+      sourceInput = null
+      openedZip = null
+      openPromise = null
+    },
+  }
+}
+
+const presentationArchiveCache = new WeakMap<ArrayBuffer, Promise<OpenedPptxZip | null>>()
+
+function getParsedPresentationArchive(input: ArrayBuffer): Promise<OpenedPptxZip | null> {
   const cached = presentationArchiveCache.get(input)
   if (cached) return cached
-  const pending = parsePresentationArchive(input).catch((error) => {
+  const pending = openPptxZip(input).catch((error) => {
     if (presentationArchiveCache.get(input) === pending) {
       presentationArchiveCache.delete(input)
     }
@@ -167,7 +255,7 @@ export async function extractPresentationSlideXml(
   if (!archive) return []
 
   const requested = slideIndexes ? new Set(slideIndexes) : null
-  return boundedMap(archive.paths, ZIP_EXTRACT_CONCURRENCY, async (slidePath, index) => {
+  return boundedMap(archive.slidePaths, ZIP_EXTRACT_CONCURRENCY, async (slidePath, index) => {
     if (requested && !requested.has(index)) return ''
     const entry = archive.zip.file(slidePath)
     if (!entry) return ''

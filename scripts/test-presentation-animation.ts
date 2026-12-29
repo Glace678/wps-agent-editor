@@ -142,7 +142,6 @@ async function testArchiveCacheReusesZipHandleAndEvictsErrors() {
     env.cleanup()
   }
 }
-
 function testSvgNodeAnnotationAnimationAndReflow() {
   const env = createDomEnv(
     '<style>'
@@ -153,7 +152,6 @@ function testSvgNodeAnnotationAnimationAndReflow() {
   try {
     const slideElement = env.document.querySelector('main') as HTMLElement
     const SVG_NS = 'http://www.w3.org/2000/svg'
-
     const bgSvg = env.document.createElementNS(SVG_NS, 'svg')
     bgSvg.setAttribute('data-pptx-background-gradient', 'true')
 
@@ -180,7 +178,6 @@ function testSvgNodeAnnotationAnimationAndReflow() {
       + '<p:cTn nodeType="clickEffect" presetClass="emph"><p:spTgt spid="20"/></p:cTn>'
       + '<p:cTn nodeType="clickEffect" presetClass="entr"><p:spTgt spid="30"/></p:cTn>'
       + '</p:sld>'
-
     const viewer = {
       presentationData: {
         slides: [{
@@ -221,23 +218,6 @@ function testSvgNodeAnnotationAnimationAndReflow() {
 
     assert.equal(runNextPresentationAnimation(runtime), true, 'non-stylable Element must animate without throwing')
     assert.equal(customElement.classList.contains('presentation-animation-target--entrance'), true)
-
-    // Verify PresentationMotionController preserves active SVGElement resume delay across repaints.
-    let now = 2000
-    const controller = new PresentationMotionController(() => now)
-    controller.prepare(viewer, 0, slideElement, true, xml, false)
-    assert.equal(controller.advance(), true)
-    now += 100
-    const repaintedSvg = env.document.createElementNS(SVG_NS, 'svg')
-    slideElement.replaceChildren(
-      bgSvg,
-      env.document.createElement('div'),
-      repaintedSvg,
-      env.document.createElementNS('urn:example:custom', 'custom-node'),
-    )
-    controller.prepare(viewer, 0, slideElement, true, xml, true)
-    assert.equal(repaintedSvg.classList.contains('presentation-animation-target--entrance'), true)
-    assert.equal(repaintedSvg.style.getPropertyValue('--presentation-object-resume-delay'), '-100ms')
   } finally {
     env.cleanup()
   }
@@ -261,7 +241,6 @@ function testFirstActionDeterminesInitialPendingState() {
       + '<p:cTn nodeType="clickEffect" presetClass="exit"><p:spTgt spid="103"/></p:cTn>'
       + '<p:cTn nodeType="clickEffect" presetClass="entr"><p:spTgt spid="103"/></p:cTn>'
       + '</p:sld>'
-
     const viewer = {
       presentationData: {
         slides: [{
@@ -288,13 +267,39 @@ function testFirstActionDeterminesInitialPendingState() {
       false,
       '[exit, entrance] shape must stay visible initially',
     )
-
     assert.equal(runNextPresentationAnimation(runtime), true)
     assert.equal(emphasisFirst.classList.contains('presentation-animation-target--emphasis'), true)
     assert.equal(runNextPresentationAnimation(runtime), true)
     assert.equal(emphasisFirst.classList.contains('presentation-animation-target--exit'), true)
     assert.equal(runNextPresentationAnimation(runtime), true)
     assert.equal(emphasisFirst.classList.contains('presentation-animation-target--entrance'), true)
+  } finally {
+    env.cleanup()
+  }
+}
+
+function testMotionControllerPreservesSvgResumeDelay() {
+  const env = createDomEnv('<style>.presentation-animation-target--entrance{animation-duration:320ms}</style><main></main>')
+  try {
+    const slideElement = env.document.querySelector('main') as HTMLElement
+    const SVG_NS = 'http://www.w3.org/2000/svg'
+    const bgSvg = env.document.createElementNS(SVG_NS, 'svg')
+    bgSvg.setAttribute('data-pptx-background-gradient', 'true')
+    const svg = env.document.createElementNS(SVG_NS, 'svg')
+    slideElement.append(bgSvg, env.document.createElement('div'), svg)
+    const xml = '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+      + '<p:cTn nodeType="clickEffect" presetClass="entr"><p:spTgt spid="20"/></p:cTn></p:sld>'
+    const viewer = { presentationData: { slides: [{ nodes: [{ id: 10 }, { id: 20 }], sourceXml: xml }] } } as unknown as PptxViewer
+    let now = 2000
+    const controller = new PresentationMotionController(() => now)
+    controller.prepare(viewer, 0, slideElement, true, xml, false)
+    assert.equal(controller.advance(), true)
+    now += 100
+    const repaintedSvg = env.document.createElementNS(SVG_NS, 'svg')
+    slideElement.replaceChildren(bgSvg, env.document.createElement('div'), repaintedSvg)
+    controller.prepare(viewer, 0, slideElement, true, xml, true)
+    assert.equal(repaintedSvg.classList.contains('presentation-animation-target--entrance'), true)
+    assert.equal(repaintedSvg.style.getPropertyValue('--presentation-object-resume-delay'), '-100ms')
   } finally {
     env.cleanup()
   }
@@ -365,6 +370,7 @@ async function main() {
   await testArchiveCacheReusesZipHandleAndEvictsErrors()
   testSvgNodeAnnotationAnimationAndReflow()
   testFirstActionDeterminesInitialPendingState()
+  testMotionControllerPreservesSvgResumeDelay()
   await benchmarkFiftySlideArchiveExtraction()
   console.log('Presentation animation cache, SVG support, and entrance order regressions passed')
 }
