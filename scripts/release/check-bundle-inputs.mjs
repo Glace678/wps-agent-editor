@@ -23,8 +23,12 @@ const root = resolve(import.meta.dirname, '../..')
 const renderer = resolve(root, 'out/renderer')
 const hardRawLimit = 60 * 1024 * 1024
 const hardGzipLimit = 15 * 1024 * 1024
+const hardMonacoWorkerRawLimit = Math.round(10.5 * 1024 * 1024)
+const hardMonacoWorkerGzipLimit = Math.round(2.5 * 1024 * 1024)
 const configuredRawLimit = Number(process.env.MAX_RENDERER_BYTES)
 const configuredGzipLimit = Number(process.env.MAX_RENDERER_GZIP_BYTES)
+const configuredMonacoWorkerRawLimit = Number(process.env.MAX_MONACO_WORKERS_BYTES)
+const configuredMonacoWorkerGzipLimit = Number(process.env.MAX_MONACO_WORKERS_GZIP_BYTES)
 // Local checks may be stricter, but environment overrides must not weaken the
 // release acceptance budgets or disable them with a non-numeric value.
 const rawLimit = Number.isFinite(configuredRawLimit) && configuredRawLimit > 0
@@ -33,6 +37,19 @@ const rawLimit = Number.isFinite(configuredRawLimit) && configuredRawLimit > 0
 const gzipLimit = Number.isFinite(configuredGzipLimit) && configuredGzipLimit > 0
   ? Math.min(configuredGzipLimit, hardGzipLimit)
   : hardGzipLimit
+const monacoWorkerRawLimit = Number.isFinite(configuredMonacoWorkerRawLimit) && configuredMonacoWorkerRawLimit > 0
+  ? Math.min(configuredMonacoWorkerRawLimit, hardMonacoWorkerRawLimit)
+  : hardMonacoWorkerRawLimit
+const monacoWorkerGzipLimit = Number.isFinite(configuredMonacoWorkerGzipLimit) && configuredMonacoWorkerGzipLimit > 0
+  ? Math.min(configuredMonacoWorkerGzipLimit, hardMonacoWorkerGzipLimit)
+  : hardMonacoWorkerGzipLimit
+const monacoWorkerSpecs = [
+  { key: 'ts.worker', pattern: /^assets\/ts\.worker-[^/]+\.js$/ },
+  { key: 'css.worker', pattern: /^assets\/css\.worker-[^/]+\.js$/ },
+  { key: 'html.worker', pattern: /^assets\/html\.worker-[^/]+\.js$/ },
+  { key: 'json.worker', pattern: /^assets\/json\.worker-[^/]+\.js$/ },
+  { key: 'editor.worker', pattern: /^assets\/editor\.worker-[^/]+\.js$/ },
+]
 const forbiddenPath = /(^|[\\/])(?:electron|chromium|node_modules|onlyoffice|documentserver|document-server|app\.asar|node(?:\.exe)?|libnode(?:\.so|\.dylib|\.dll)|[^\\/]+\.dSYM)(?=[\\/]|$|[-_.])|(^|[\\/])(?:icudtl\.dat|v8_context_snapshot\.bin|snapshot_blob\.bin|resources\.pak|chrome_[^\\/]*\.pak)$|\.(?:map|pdb|ilk|debug)$/i
 const trailingSourceMapDirective = /(?:\/\/[#@]\s*sourceMappingURL\s*=\s*[^\r\n]*|\/\*[#@]\s*sourceMappingURL\s*=\s*[\s\S]*?\*\/)\s*$/
 
@@ -44,17 +61,56 @@ for (const path of files) {
 }
 let rawBytes = 0
 let gzipBytes = 0
+const monacoWorkers = new Map()
 const digests = []
 for (const path of files) {
   const name = relative(renderer, path).replaceAll('\\', '/')
   if (forbiddenPath.test(name)) throw new Error(`Forbidden renderer artifact: ${name}`)
   const data = await readFile(path)
-  rawBytes += data.byteLength
-  gzipBytes += gzipSync(data, { level: 9 }).byteLength
+  const fileRawBytes = data.byteLength
+  const fileGzipBytes = gzipSync(data, { level: 9 }).byteLength
+  rawBytes += fileRawBytes
+  gzipBytes += fileGzipBytes
+  for (const spec of monacoWorkerSpecs) {
+    if (spec.pattern.test(name)) {
+      if (monacoWorkers.has(spec.key)) {
+        const existing = monacoWorkers.get(spec.key)
+        throw new Error(`Duplicate Monaco worker artifact for ${spec.key}: ${existing.name} and ${name}`)
+      }
+      monacoWorkers.set(spec.key, { name, rawBytes: fileRawBytes, gzipBytes: fileGzipBytes })
+    }
+  }
   if (/\.(?:css|js|mjs|cjs)$/i.test(name) && trailingSourceMapDirective.test(data.toString('utf8'))) {
     throw new Error(`Source map directive found in renderer artifact: ${name}`)
   }
   digests.push(`${createHash('sha256').update(data).digest('hex')}  ${name}`)
+}
+
+const missingMonacoWorkers = monacoWorkerSpecs
+  .filter((spec) => !monacoWorkers.has(spec.key))
+  .map((spec) => spec.key)
+if (missingMonacoWorkers.length > 0) {
+  throw new Error(`Missing required Monaco worker artifact(s): ${missingMonacoWorkers.join(', ')}`)
+}
+
+let monacoWorkerRawBytes = 0
+let monacoWorkerGzipBytes = 0
+for (const spec of monacoWorkerSpecs) {
+  const entry = monacoWorkers.get(spec.key)
+  monacoWorkerRawBytes += entry.rawBytes
+  monacoWorkerGzipBytes += entry.gzipBytes
+  console.log(`Monaco worker ${spec.key} (${entry.name}): raw=${entry.rawBytes} gzip=${entry.gzipBytes}`)
+}
+console.log(
+  `Monaco workers total raw=${monacoWorkerRawBytes} (limit=${monacoWorkerRawLimit}) `
+  + `gzip=${monacoWorkerGzipBytes} (limit=${monacoWorkerGzipLimit})`,
+)
+
+if (monacoWorkerRawBytes > monacoWorkerRawLimit) {
+  throw new Error(`Monaco workers raw sum is ${monacoWorkerRawBytes} bytes; limit is ${monacoWorkerRawLimit}`)
+}
+if (monacoWorkerGzipBytes > monacoWorkerGzipLimit) {
+  throw new Error(`Monaco workers gzip sum is ${monacoWorkerGzipBytes} bytes; limit is ${monacoWorkerGzipLimit}`)
 }
 
 if (rawBytes > rawLimit) throw new Error(`Renderer is ${rawBytes} bytes; limit is ${rawLimit}`)
