@@ -12,7 +12,13 @@ import {
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useTranslation } from '@/lib/i18n/runtime'
-import { usePanelStore, type BottomPanelTab, PANEL_MAX_HEIGHT_RATIO, PANEL_MIN_HEIGHT } from '@/stores/panel.store'
+import {
+  usePanelStore,
+  type BottomPanelTab,
+  PANEL_MIN_HEIGHT,
+  clampHeight,
+  getPanelMaxHeight,
+} from '@/stores/panel.store'
 import { useDebugStore } from '@/stores/debug.store'
 import { useDocumentDrag } from '@/hooks/use-pointer-drag'
 
@@ -33,14 +39,133 @@ const ReferencesView = lazy(() =>
   import('./panel/ReferencesView').then((mod) => ({ default: mod.ReferencesView })),
 )
 
+const OUTPUT_LINE_HEIGHT_PX = 20
+const OUTPUT_OVERSCAN_ROWS = 15
+const OUTPUT_DEFAULT_VIEWPORT_HEIGHT = 240
+const OUTPUT_MAX_LINE_CHARS = 1024
+const PANEL_KEYBOARD_STEP_PX = 16
+const PANEL_KEYBOARD_LARGE_STEP_PX = 48
+
+function splitOutputLines(text: string): string[] {
+  if (!text) return []
+  const rawLines = text.split('\n')
+  const result: string[] = []
+  for (let i = 0; i < rawLines.length; i += 1) {
+    let line = rawLines[i] ?? ''
+    if (line.endsWith('\r')) {
+      line = line.slice(0, -1)
+    }
+    if (line.length <= OUTPUT_MAX_LINE_CHARS) {
+      result.push(line)
+      continue
+    }
+    for (let offset = 0; offset < line.length; offset += OUTPUT_MAX_LINE_CHARS) {
+      result.push(line.slice(offset, offset + OUTPUT_MAX_LINE_CHARS))
+    }
+  }
+  return result
+}
+
 function OutputView() {
   const { t } = useTranslation()
   const outputText = usePanelStore((s) => s.outputText)
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(OUTPUT_DEFAULT_VIEWPORT_HEIGHT)
+
+  const lines = useMemo(() => splitOutputLines(outputText), [outputText])
+
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const measure = () => {
+      if (el.clientHeight > 0) {
+        setViewportHeight(el.clientHeight)
+      }
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => {
+    if (!outputText) {
+      setScrollTop(0)
+      if (containerRef.current) {
+        containerRef.current.scrollTop = 0
+      }
+    }
+  }, [outputText])
+
+  const handleScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
+    const nextScrollTop = event.currentTarget.scrollTop
+    const nextClientHeight = event.currentTarget.clientHeight
+    setScrollTop(nextScrollTop)
+    if (nextClientHeight > 0) {
+      setViewportHeight((prev) => (prev === nextClientHeight ? prev : nextClientHeight))
+    }
+  }, [])
+
+  const totalHeight = lines.length * OUTPUT_LINE_HEIGHT_PX
+  const maxScrollTop = Math.max(0, totalHeight - viewportHeight)
+  const effectiveScrollTop = Math.min(scrollTop, maxScrollTop)
+  const visibleRowCount = Math.max(1, Math.ceil(viewportHeight / OUTPUT_LINE_HEIGHT_PX))
+  const startIndex = Math.max(
+    0,
+    Math.floor(effectiveScrollTop / OUTPUT_LINE_HEIGHT_PX) - OUTPUT_OVERSCAN_ROWS,
+  )
+  const endIndex = Math.min(
+    lines.length,
+    startIndex + visibleRowCount + OUTPUT_OVERSCAN_ROWS * 2,
+  )
+  const topSpacerHeight = startIndex * OUTPUT_LINE_HEIGHT_PX
+  const bottomSpacerHeight = Math.max(0, (lines.length - endIndex) * OUTPUT_LINE_HEIGHT_PX)
+  const visibleLines = lines.slice(startIndex, endIndex)
 
   return (
-    <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap px-3 py-2 font-mono text-xs leading-5">
-      {outputText || t('bottomPanel.noOutput')}
-    </pre>
+    <div
+      ref={containerRef}
+      onScroll={handleScroll}
+      data-testid="bottom-panel-output"
+      className="min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-xs leading-5"
+    >
+      {lines.length === 0 ? (
+        <div className="whitespace-pre-wrap text-muted-foreground">{t('bottomPanel.noOutput')}</div>
+      ) : (
+        <>
+          {topSpacerHeight > 0 && (
+            <div
+              aria-hidden="true"
+              data-testid="bottom-panel-output-top-spacer"
+              style={{ height: topSpacerHeight }}
+            />
+          )}
+          {visibleLines.map((line, offset) => {
+            const lineIndex = startIndex + offset
+            return (
+              <div
+                key={lineIndex}
+                data-testid="bottom-panel-output-row"
+                data-line-index={lineIndex}
+                className="whitespace-pre"
+                style={{ height: OUTPUT_LINE_HEIGHT_PX, lineHeight: `${OUTPUT_LINE_HEIGHT_PX}px` }}
+              >
+                {line || '\u00A0'}
+              </div>
+            )
+          })}
+          {bottomSpacerHeight > 0 && (
+            <div
+              aria-hidden="true"
+              data-testid="bottom-panel-output-bottom-spacer"
+              style={{ height: bottomSpacerHeight }}
+            />
+          )}
+        </>
+      )}
+    </div>
   )
 }
 
@@ -76,6 +201,7 @@ export function BottomPanel() {
   const [problemCount, setProblemCount] = useState(0)
   const [copyOutputFailed, setCopyOutputFailed] = useState(false)
   const [hasOpenedTerminal, setHasOpenedTerminal] = useState(() => open && tab === 'terminal')
+  const [maxHeight, setMaxHeight] = useState(() => getPanelMaxHeight())
   const copyOutputTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
   const dragHeightRef = useRef<number | null>(null)
@@ -86,11 +212,44 @@ export function BottomPanel() {
       setHasOpenedTerminal(true)
     }
   }, [open, tab])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    let rafId: number | null = null
+    const syncViewportHeight = () => {
+      rafId = null
+      const viewportHeight = window.innerHeight
+      setMaxHeight(getPanelMaxHeight(viewportHeight))
+      const currentHeight = usePanelStore.getState().height
+      const clamped = clampHeight(currentHeight, viewportHeight)
+      if (clamped !== currentHeight) {
+        setHeight(clamped)
+      }
+      if (panelRef.current && usePanelStore.getState().open && dragHeightRef.current === null) {
+        panelRef.current.style.height = `${usePanelStore.getState().height}px`
+      }
+    }
+    const handleWindowResize = () => {
+      if (rafId !== null) return
+      if (typeof window.requestAnimationFrame === 'function') {
+        rafId = window.requestAnimationFrame(syncViewportHeight)
+      } else {
+        syncViewportHeight()
+      }
+    }
+    window.addEventListener('resize', handleWindowResize)
+    return () => {
+      window.removeEventListener('resize', handleWindowResize)
+      if (rafId !== null && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId)
+      }
+    }
+  }, [setHeight])
+
   const onResizeMove = useCallback((event: MouseEvent) => {
-    const next = window.innerHeight - event.clientY
-    // 小窗口下比例上限可能小于最小高度，用 max 保证下限不被上限吞掉。
-    const maxAllowed = Math.max(PANEL_MIN_HEIGHT, window.innerHeight * PANEL_MAX_HEIGHT_RATIO)
-    const clamped = Math.min(Math.max(next, PANEL_MIN_HEIGHT), maxAllowed)
+    const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : undefined
+    const next = (viewportHeight ?? 0) - event.clientY
+    const clamped = clampHeight(next, viewportHeight)
     if (dragHeightRef.current === clamped) return
     dragHeightRef.current = clamped
     if (panelRef.current) {
@@ -175,24 +334,46 @@ export function BottomPanel() {
     return (
       <div
         className="hidden shrink-0 flex-col border-t bg-card text-foreground"
-        style={{ height: 0 }}
+        style={{ height: 0, maxHeight: 0 }}
         data-testid="bottom-panel"
       />
     )
   }
 
+  const clampedValueNow = Math.max(PANEL_MIN_HEIGHT, Math.min(maxHeight, height))
+
   return (
     <div
       ref={panelRef}
       className={`${open ? 'flex' : 'hidden'} shrink-0 flex-col border-t bg-card text-foreground`}
-      style={{ height: open ? height : 0 }}
+      style={{ height: open ? height : 0, maxHeight: open ? '55vh' : 0 }}
       data-testid="bottom-panel"
     >
         <div
-          className="h-[4px] shrink-0 cursor-ns-resize bg-transparent hover:bg-primary/40 active:bg-primary/60"
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label={t('appShell.resizePanels')}
+          aria-valuemin={PANEL_MIN_HEIGHT}
+          aria-valuemax={maxHeight}
+          aria-valuenow={clampedValueNow}
+          tabIndex={0}
+          className="h-[4px] shrink-0 cursor-ns-resize bg-transparent outline-none hover:bg-primary/40 focus-visible:bg-primary/60 focus-visible:ring-1 focus-visible:ring-ring active:bg-primary/60"
           onMouseDown={(event) => {
+            if (event.button !== 0) return
             event.preventDefault()
             startResize()
+          }}
+          onKeyDown={(event) => {
+            const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : undefined
+            const step = event.shiftKey ? PANEL_KEYBOARD_LARGE_STEP_PX : PANEL_KEYBOARD_STEP_PX
+            let nextHeight: number | null = null
+            if (event.key === 'ArrowUp') nextHeight = height + step
+            else if (event.key === 'ArrowDown') nextHeight = height - step
+            else if (event.key === 'Home') nextHeight = PANEL_MIN_HEIGHT
+            else if (event.key === 'End') nextHeight = getPanelMaxHeight(viewportHeight)
+            if (nextHeight === null) return
+            event.preventDefault()
+            setHeight(clampHeight(nextHeight, viewportHeight))
           }}
           data-testid="bottom-panel-resize-handle"
         />

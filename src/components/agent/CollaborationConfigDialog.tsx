@@ -1,4 +1,3 @@
-import { desktopApi } from '@/platform'
 import { useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Bot, Check, ChevronDown, Layers, Network, Play, Search, X } from 'lucide-react'
@@ -8,6 +7,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import type { LanguageCode } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
 import { modelDisplayName } from '@/lib/agent-model'
+import { loadProviderCatalog } from '@/lib/provider-catalog-cache'
 import { usePopover } from '@/hooks/use-popover'
 import { useModalDialog } from '@/lib/use-modal-dialog'
 import type { AgentConfig, CollaborationMode } from '@/types/agent'
@@ -45,6 +45,20 @@ const AGENT_SEARCH_EMPTY: Record<LanguageCode, string> = {
   ar: 'لم يتم العثور على وكلاء',
 }
 
+function getRootAgentPlaceholder(
+  selectedCount: number,
+  mode: CollaborationMode,
+  t: ReturnType<typeof useTranslation>['t'],
+): string {
+  if (selectedCount === 0) {
+    return t('agentUi.enableAtLeastTwo')
+  }
+  if (mode === 'directed') {
+    return t('agentUi.directorAgent')
+  }
+  return t('agentUi.rootAgent')
+}
+
 export function CollaborationConfigDialog({
   agents,
   isRunning,
@@ -72,24 +86,36 @@ export function CollaborationConfigDialog({
       return
     }
     let cancelled = false
-    void desktopApi.providers.list().then((list) => {
+    void loadProviderCatalog().then((list) => {
       if (!cancelled && Array.isArray(list)) setProviders(list)
     }).catch(() => {})
     return () => { cancelled = true }
   }, [initialProviders])
 
-  const getCleanModelName = (agent: AgentConfig): string =>
-    modelDisplayName(agent.providerId, agent.model, providers) || 'default'
+  const providerById = useMemo(
+    () => new Map(providers.map((item) => [item.id, item])),
+    [providers],
+  )
 
-  const getProviderLabel = (providerId: string | undefined): string => {
-    if (!providerId) return ''
-    const provider = providers.find((item) => item.id === providerId)
-    if (provider?.name && !provider.name.toLowerCase().startsWith('custom-')) return provider.name
-    if (providerId.toLowerCase().startsWith('custom-')) {
-      return t('providerSettings.customProvider')
+  const agentDisplayMeta = useMemo(() => {
+    const map = new Map<string, { cleanModelName: string; providerLabel: string }>()
+    for (const agent of enabledAgents) {
+      const cleanModelName = modelDisplayName(agent.providerId, agent.model, providers) || 'default'
+      let providerLabel = ''
+      if (agent.providerId) {
+        const provider = providerById.get(agent.providerId)
+        if (provider?.name && !provider.name.toLowerCase().startsWith('custom-')) {
+          providerLabel = provider.name
+        } else if (agent.providerId.toLowerCase().startsWith('custom-')) {
+          providerLabel = t('providerSettings.customProvider')
+        } else {
+          providerLabel = agent.providerId
+        }
+      }
+      map.set(agent.id, { cleanModelName, providerLabel })
     }
-    return providerId
-  }
+    return map
+  }, [enabledAgents, providers, providerById, t])
 
   const [searchQuery, setSearchQuery] = useState('')
 
@@ -114,12 +140,22 @@ export function CollaborationConfigDialog({
       : [...current, agentId])
   }
 
-  const selectedAgents = enabledAgents.filter((agent) => selectedIds.includes(agent.id))
-  const selectedAgent = selectedAgents.find((agent) => agent.id === rootAgentId)
-  const hasAgentWithoutModel = selectedAgents.some((agent) => !agent.model.trim())
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds])
+  const selectedAgents = useMemo(
+    () => enabledAgents.filter((agent) => selectedIdSet.has(agent.id)),
+    [enabledAgents, selectedIdSet],
+  )
+  const selectedAgent = useMemo(
+    () => selectedAgents.find((agent) => agent.id === rootAgentId),
+    [selectedAgents, rootAgentId],
+  )
+  const hasAgentWithoutModel = useMemo(
+    () => selectedAgents.some((agent) => !agent.model.trim()),
+    [selectedAgents],
+  )
   const canStart = task.trim().length > 0
     && selectedIds.length >= 2
-    && Boolean(rootAgentId && selectedIds.includes(rootAgentId))
+    && Boolean(rootAgentId && selectedIdSet.has(rootAgentId))
     && !hasAgentWithoutModel
     && !isRunning
 
@@ -127,8 +163,9 @@ export function CollaborationConfigDialog({
     const q = searchQuery.trim().toLowerCase()
     if (!q) return selectedAgents
     return selectedAgents.filter((agent) => {
-      const cleanModel = getCleanModelName(agent).toLowerCase()
-      const providerName = getProviderLabel(agent.providerId).toLowerCase()
+      const meta = agentDisplayMeta.get(agent.id)
+      const cleanModel = (meta?.cleanModelName ?? 'default').toLowerCase()
+      const providerName = (meta?.providerLabel ?? '').toLowerCase()
       return (
         agent.name.toLowerCase().includes(q)
         || (agent.role && agent.role.toLowerCase().includes(q))
@@ -137,8 +174,7 @@ export function CollaborationConfigDialog({
         || providerName.includes(q)
       )
     })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchQuery, selectedAgents, providers, t])
+  }, [searchQuery, selectedAgents, agentDisplayMeta])
 
   const {
     open: dropdownOpen,
@@ -180,12 +216,7 @@ export function CollaborationConfigDialog({
             type="search"
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'ArrowDown') {
-                event.preventDefault()
-                keyboard.focusOption(0)
-              }
-            }}
+            onKeyDown={keyboard.onSearchKeyDown}
             className="min-w-0 flex-1 bg-transparent text-xs text-popover-foreground outline-none placeholder:text-muted-foreground"
             placeholder={AGENT_SEARCH_PLACEHOLDER[lang]}
             aria-label={t('agentUi.rootAgent')}
@@ -217,6 +248,9 @@ export function CollaborationConfigDialog({
           </div>
         ) : filteredRootAgents.map((agent) => {
           const selected = agent.id === rootAgentId
+          const meta = agentDisplayMeta.get(agent.id)
+          const cleanModelName = meta?.cleanModelName ?? 'default'
+          const providerLabel = meta?.providerLabel ?? ''
           return (
             <button
               key={agent.id}
@@ -250,8 +284,8 @@ export function CollaborationConfigDialog({
                 </div>
                 {agent.model && (
                   <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground/70">
-                    {getCleanModelName(agent)}
-                    {getProviderLabel(agent.providerId) ? ` · ${getProviderLabel(agent.providerId)}` : ''}
+                    {cleanModelName}
+                    {providerLabel ? ` · ${providerLabel}` : ''}
                   </div>
                 )}
               </div>
@@ -380,9 +414,7 @@ export function CollaborationConfigDialog({
                 </div>
               ) : (
                 <span className="text-muted-foreground">
-                  {selectedAgents.length === 0
-                    ? t('agentUi.enableAtLeastTwo')
-                    : mode === 'directed' ? t('agentUi.directorAgent') : t('agentUi.rootAgent')}
+                  {getRootAgentPlaceholder(selectedAgents.length, mode, t)}
                 </span>
               )}
               <ChevronDown
@@ -402,7 +434,10 @@ export function CollaborationConfigDialog({
             </div>
             <div className="space-y-1.5">
               {enabledAgents.map((agent) => {
-                const checked = selectedIds.includes(agent.id)
+                const checked = selectedIdSet.has(agent.id)
+                const meta = agentDisplayMeta.get(agent.id)
+                const cleanModelName = meta?.cleanModelName ?? 'default'
+                const providerLabel = meta?.providerLabel ?? ''
                 return (
                   <label
                     key={agent.id}
@@ -426,18 +461,18 @@ export function CollaborationConfigDialog({
                         <span className="truncate text-xs font-semibold text-foreground">{agent.name}</span>
                         <span
                           className="max-w-[220px] truncate rounded bg-muted/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground"
-                          title={getCleanModelName(agent)}
+                          title={cleanModelName}
                         >
-                          {getCleanModelName(agent)}
+                          {cleanModelName}
                         </span>
                       </div>
                       <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
                         <span className="truncate">{agent.role || t('agents.customAssistant')}</span>
-                        {getProviderLabel(agent.providerId) && (
+                        {providerLabel && (
                           <>
                             <span className="text-muted-foreground/40">·</span>
                             <span className="truncate text-[10px] text-muted-foreground/70">
-                              {getProviderLabel(agent.providerId)}
+                              {providerLabel}
                             </span>
                           </>
                         )}
