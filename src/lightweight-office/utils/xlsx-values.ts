@@ -5,6 +5,9 @@ import type { Cell } from '@fortune-sheet/core'
 import { fortuneStyleToExcelFont, type FortuneInlineStringRun } from './xlsx-cell-formats'
 
 const MS_PER_DAY = 86_400_000
+// ExcelJS maps all 1900-system serials uniformly against 1899-12-30T00:00:00Z
+// (25569 days before the Unix epoch), so time-only cells (0 <= serial < 1)
+// and early-1900 dates stay aligned across import and export.
 const EXCEL_EPOCH_UTC_MS = Date.UTC(1899, 11, 30, 0, 0, 0, 0)
 
 export function utcDateToExcelSerial(date: Date): number {
@@ -37,6 +40,33 @@ export function formatExcelDateSerial(serial: number, numFmt: string): string {
   }
 }
 
+export interface CseArrayFormulaMeta {
+  /** OOXML array formula range reference, e.g. "G1" or "G1:G3". */
+  ref?: string
+  /** Normalized formula text (without leading '=') captured at import time. */
+  formula: string
+}
+
+export type FortuneCellWithCse = Cell & {
+  cseArrayFormula?: CseArrayFormulaMeta
+}
+
+export type ExcelErrorToken =
+  | '#N/A'
+  | '#REF!'
+  | '#NAME?'
+  | '#DIV/0!'
+  | '#NULL!'
+  | '#VALUE!'
+  | '#NUM!'
+  | '#SPILL!'
+  | '#CALC!'
+  | '#FIELD!'
+  | '#CONNECT!'
+  | '#BLOCKED!'
+  | '#UNKNOWN!'
+  | '#GETTING_DATA'
+
 function excelErrorValue(value: unknown): CellErrorValue | undefined {
   switch (value) {
     case '#N/A':
@@ -46,7 +76,16 @@ function excelErrorValue(value: unknown): CellErrorValue | undefined {
     case '#NULL!':
     case '#VALUE!':
     case '#NUM!':
-      return { error: value }
+    case '#SPILL!':
+    case '#CALC!':
+    case '#FIELD!':
+    case '#CONNECT!':
+    case '#BLOCKED!':
+    case '#UNKNOWN!':
+    case '#GETTING_DATA':
+      // ExcelJS 4.4.0 runtime serializes and parses all Excel 365 error tokens
+      // as OOXML t="e", though its .d.ts only enumerates the 7 legacy tokens.
+      return { error: value } as CellErrorValue
     default:
       return undefined
   }
@@ -77,22 +116,33 @@ export function applyFortuneCellValue(excelCell: ExcelCell, cell: Cell | null | 
   const formula = typeof cell.f === 'string' ? cell.f.replace(/^=/, '') : ''
   if (formula) {
     const result = exportCellValue(cell)
-    excelCell.value = result === undefined ? { formula } : { formula, result }
+    const cseMeta = (cell as FortuneCellWithCse).cseArrayFormula
+    if (cseMeta && cseMeta.formula === formula) {
+      const ref = typeof cseMeta.ref === 'string' && cseMeta.ref.trim()
+        ? cseMeta.ref.trim()
+        : excelCell.address
+      const arrayValue = (result === undefined || result === null)
+        ? { formula, shareType: 'array', ref }
+        : { formula, result, shareType: 'array', ref }
+      excelCell.value = arrayValue as ExcelJS.CellFormulaValue
+      return
+    }
+    excelCell.value = (result === undefined || result === null) ? { formula } : { formula, result }
     return
   }
 
-  const inlineRuns = cell.ct?.t === 'inlineStr' && Array.isArray(cell.ct.s)
-    ? (cell.ct.s as FortuneInlineStringRun[]).filter(
-        (run): run is FortuneInlineStringRun => Boolean(run && typeof run === 'object'),
-      )
-    : []
-  if (inlineRuns.length > 0) {
-    const richText: ExcelRichText[] = inlineRuns.map((run) => ({
-      text: String(run.v ?? ''),
-      font: fortuneStyleToExcelFont(run, cell),
-    }))
-    excelCell.value = { richText }
-    return
+  if (cell.ct?.t === 'inlineStr' && Array.isArray(cell.ct.s)) {
+    const inlineRuns = (cell.ct.s as FortuneInlineStringRun[]).filter(
+      (run): run is FortuneInlineStringRun => Boolean(run && typeof run === 'object'),
+    )
+    if (inlineRuns.length > 0) {
+      const richText: ExcelRichText[] = inlineRuns.map((run) => ({
+        text: String(run.v ?? ''),
+        font: fortuneStyleToExcelFont(run, cell),
+      }))
+      excelCell.value = { richText }
+      return
+    }
   }
 
   const value = exportCellValue(cell)
