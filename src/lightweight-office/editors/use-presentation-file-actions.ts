@@ -101,8 +101,12 @@ export function usePresentationFileActions({
     return promptSaveAsTarget(suggestedPath, file.path)
   }, [file])
 
-  const writeAndInvalidate = useCallback(async (path: string, buffer: ArrayBuffer) => {
-    await saveFileBuffer(path, buffer)
+  const writeAndInvalidate = useCallback(async (
+    path: string,
+    buffer: ArrayBuffer,
+    options?: import('@/types/desktop-api').SaveDocumentOptions,
+  ) => {
+    await saveFileBuffer(path, buffer, options)
     invalidatePreparedFileCache(path)
   }, [])
 
