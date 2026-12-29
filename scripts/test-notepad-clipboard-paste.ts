@@ -16,8 +16,11 @@ async function main() {
   const {
     convertClipboardHtmlToMarkdown,
     convertClipboardPayloadToMarkdown,
+    extractPlainTextFromClipboardPayload,
     sanitizeClipboardHtml,
+    serializeRangeToClipboardHtml,
     spliceMarkdownPaste,
+    writeFormattedClipboardPayload,
   } = await import('../src/lightweight-office/editors/text-editor/clipboard-paste')
 
   let passed = 0
@@ -196,6 +199,373 @@ async function main() {
     assert.equal(result.containsTable, false)
     assert.equal(result.source, 'Hello **Markdown**!')
     assert.equal(result.caret, 6 + '**Markdown**'.length)
+  })
+
+  test('preserves sanitized inline marks and safe links inside HTML table cells while stripping unsafe schemes', () => {
+    const html = `
+      <table>
+        <thead>
+          <tr><th colspan="2"><strong>Header</strong> <em>Info</em></th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td rowspan="2">
+              <strong>Bold</strong>, <em>Italic</em>, <u>Under</u>, <s>Old</s>, <del>Del</del>,
+              <span style="font-weight: 700; font-style: italic">Styled</span>
+            </td>
+            <td>
+              <a href="https://example.com/guide" onclick="alert(1)">Guide</a>
+              <a href="javascript:alert(1)">BadJS</a>
+              <a href="data:text/html,<script>alert(1)</script>">BadData</a>
+              <a href="vbscript:msgbox(1)">BadVBS</a>
+            </td>
+          </tr>
+          <tr>
+            <td>Outer <table><tr><td><strong>NestedBold</strong></td></tr></table></td>
+          </tr>
+        </tbody>
+      </table>
+    `
+    const md = convertClipboardPayloadToMarkdown({ html, plain: '' })
+    assert.ok(md.includes('<th colspan="2"><strong>Header</strong> <em>Info</em></th>'), `expected formatted header in: ${md}`)
+    assert.ok(md.includes('<strong>Bold</strong>'), `expected strong in cell: ${md}`)
+    assert.ok(md.includes('<em>Italic</em>'), `expected em in cell: ${md}`)
+    assert.ok(md.includes('<u>Under</u>'), `expected u in cell: ${md}`)
+    assert.ok(md.includes('<s>Old</s>'), `expected s in cell: ${md}`)
+    assert.ok(md.includes('<del>Del</del>'), `expected del in cell: ${md}`)
+    assert.ok(md.includes('<strong><em>Styled</em></strong>'), `expected styled span marks in cell: ${md}`)
+    assert.ok(md.includes('<a href="https://example.com/guide">Guide</a>'), `expected safe link in cell: ${md}`)
+    assert.ok(md.includes('BadJS') && !md.includes('javascript:'), `must strip javascript: scheme in cell: ${md}`)
+    assert.ok(md.includes('BadData') && !md.includes('data:text/html'), `must strip data: scheme in cell: ${md}`)
+    assert.ok(md.includes('BadVBS') && !md.includes('vbscript:'), `must strip vbscript: scheme in cell: ${md}`)
+    assert.ok(!md.includes('onclick'), `must strip onclick in cell: ${md}`)
+    assert.ok(md.includes('<strong>NestedBold</strong>'), `expected flattened nested table inline mark in: ${md}`)
+    assert.equal((md.match(/<table\b/gi) ?? []).length, 1, 'must not emit nested <table> tags')
+  })
+
+  test('extractPlainTextFromClipboardPayload falls back to sanitized HTML text when plain is empty', () => {
+    assert.equal(
+      extractPlainTextFromClipboardPayload({
+        html: '<p><strong>Cell</strong> text<br>Line 2<script>alert(1)</script></p>',
+        plain: '',
+      }),
+      'Cell text\nLine 2',
+    )
+    assert.equal(
+      extractPlainTextFromClipboardPayload({
+        html: '<p>Ignored HTML</p>',
+        plain: 'Preferred\r\nPlain',
+      }),
+      'Preferred\nPlain',
+    )
+    assert.equal(
+      extractPlainTextFromClipboardPayload({
+        html: '<script>alert(1)</script>',
+        plain: '',
+      }),
+      '',
+    )
+  })
+
+  test('plain-text bypass preserves plain text while normal paste converts HTML to Markdown', () => {
+    const payload = {
+      html: '<p><strong>Bold</strong></p>',
+      plain: 'Bold',
+    }
+    assert.equal(
+      convertClipboardPayloadToMarkdown(payload),
+      '**Bold**',
+      'normal paste should convert rich HTML to Markdown',
+    )
+    assert.equal(
+      extractPlainTextFromClipboardPayload(payload),
+      'Bold',
+      'plainTextOnly bypass should strictly output plain text',
+    )
+    assert.equal(
+      extractPlainTextFromClipboardPayload({
+        html: '<p><strong>Bold</strong></p>',
+        plain: '',
+      }),
+      'Bold',
+      'plainTextOnly bypass should extract plain text when clipboard only has text/html',
+    )
+  })
+
+  test('serializeRangeToClipboardHtml captures inline marks for formatted-view selection', () => {
+    const container = jsdomWindow.document.createElement('div')
+    container.innerHTML = '<p><strong>Hello</strong> and <em>World</em> <a href="https://example.com">Docs</a></p>'
+    jsdomWindow.document.body.appendChild(container)
+    try {
+      const fullRange = jsdomWindow.document.createRange()
+      fullRange.selectNodeContents(container.firstElementChild!)
+      const fullHtml = serializeRangeToClipboardHtml(fullRange, container)
+      assert.ok(fullHtml.includes('<strong>Hello</strong>'), `expected strong in range HTML: ${fullHtml}`)
+      assert.ok(fullHtml.includes('<em>World</em>'), `expected em in range HTML: ${fullHtml}`)
+      assert.ok(fullHtml.includes('<a href="https://example.com">Docs</a>'), `expected link in range HTML: ${fullHtml}`)
+
+      const strongText = container.querySelector('strong')!.firstChild!
+      const subRange = jsdomWindow.document.createRange()
+      subRange.setStart(strongText, 0)
+      subRange.setEnd(strongText, 3)
+      const subHtml = serializeRangeToClipboardHtml(subRange, container)
+      assert.equal(subHtml, '<strong>Hel</strong>', 'substring selection inside strong should retain strong mark')
+    } finally {
+      container.remove()
+    }
+  })
+
+  async function testAsync(name: string, fn: () => Promise<void>) {
+    try {
+      await fn()
+      console.log(`PASS  ${name}`)
+      passed += 1
+    } catch (err) {
+      console.error(`FAIL  ${name}`)
+      console.error(err)
+      process.exitCode = 1
+    }
+  }
+
+  await testAsync('writeFormattedClipboardPayload writes text/html and text/plain via ClipboardItem with writeText fallback', async () => {
+    const prevClipboardItem = (globalThis as Record<string, unknown>).ClipboardItem
+    class FakeClipboardItem {
+      data: Record<string, Blob>
+      constructor(data: Record<string, Blob>) {
+        this.data = data
+      }
+    }
+    ;(globalThis as Record<string, unknown>).ClipboardItem = FakeClipboardItem
+
+    try {
+      const writtenItems: unknown[] = []
+      const fallbackTexts: string[] = []
+      await writeFormattedClipboardPayload('Bold', '<strong>Bold</strong>', {
+        write: async (items: unknown[]) => {
+          writtenItems.push(...items)
+        },
+        writeText: async (text: string) => {
+          fallbackTexts.push(text)
+        },
+      } as unknown as Pick<Clipboard, 'write' | 'writeText'>)
+      assert.equal(writtenItems.length, 1, 'should write one ClipboardItem')
+      assert.equal(fallbackTexts.length, 0, 'should not fall back to writeText when write succeeds')
+      const item = writtenItems[0] as FakeClipboardItem
+      assert.equal(await item.data['text/html'].text(), '<strong>Bold</strong>')
+      assert.equal(await item.data['text/plain'].text(), 'Bold')
+
+      // Fallback when ClipboardItem is absent
+      delete (globalThis as Record<string, unknown>).ClipboardItem
+      await writeFormattedClipboardPayload('PlainFallback', '<em>PlainFallback</em>', {
+        write: async () => {
+          throw new Error('should not call write without ClipboardItem')
+        },
+        writeText: async (text: string) => {
+          fallbackTexts.push(text)
+        },
+      } as unknown as Pick<Clipboard, 'write' | 'writeText'>)
+      assert.deepEqual(fallbackTexts, ['PlainFallback'])
+    } finally {
+      if (prevClipboardItem === undefined) {
+        delete (globalThis as Record<string, unknown>).ClipboardItem
+      } else {
+        ;(globalThis as Record<string, unknown>).ClipboardItem = prevClipboardItem
+      }
+    }
+  })
+
+  await testAsync('performClipboardPaste lazily loads dompurify and sanitizes HTML before insertHTML', async () => {
+    const { performClipboardPaste, __setDomPurifyLoaderForTests } = await import('../src/lib/clipboard-paste')
+    const prevTextArea = Object.getOwnPropertyDescriptor(globalThis, 'HTMLTextAreaElement')
+    const prevInput = Object.getOwnPropertyDescriptor(globalThis, 'HTMLInputElement')
+    const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const prevDataTransfer = Object.getOwnPropertyDescriptor(globalThis, 'DataTransfer')
+    const prevExecCommand = (jsdomWindow.document as unknown as Record<string, unknown>).execCommand
+
+    const editable = jsdomWindow.document.createElement('div')
+    Object.defineProperty(editable, 'isContentEditable', { value: true, configurable: true })
+    jsdomWindow.document.body.appendChild(editable)
+
+    const execCalls: Array<{ command: string; value: string | undefined }> = []
+    try {
+      Object.defineProperty(globalThis, 'HTMLTextAreaElement', { value: jsdomWindow.HTMLTextAreaElement, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'HTMLInputElement', { value: jsdomWindow.HTMLInputElement, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'DataTransfer', { value: undefined, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'navigator', {
+        value: {
+          clipboard: {
+            read: async () => [{
+              types: ['text/html', 'text/plain'],
+              getType: async (type: string) => ({
+                text: async () => (
+                  type === 'text/html'
+                    ? '<p onclick="alert(1)" data-x="1"><strong>Safe</strong><script>evil()</script></p>'
+                    : 'Safe'
+                ),
+              }),
+            }],
+          },
+        },
+        configurable: true,
+        writable: true,
+      })
+      ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = (
+        command: string,
+        _showUi?: boolean,
+        value?: string,
+      ) => {
+        execCalls.push({ command, value })
+        return true
+      }
+
+      __setDomPurifyLoaderForTests(null)
+      await performClipboardPaste('Press Ctrl+V', editable)
+
+      assert.equal(execCalls.length, 1, 'should execute insertHTML once')
+      assert.equal(execCalls[0].command, 'insertHTML')
+      const inserted = execCalls[0].value ?? ''
+      assert.ok(inserted.includes('<strong>Safe</strong>'), `expected sanitized strong markup, got: ${inserted}`)
+      assert.ok(!inserted.includes('<script'), `must strip script tag, got: ${inserted}`)
+      assert.ok(!inserted.includes('onclick'), `must strip onclick handler, got: ${inserted}`)
+      assert.ok(!inserted.includes('data-x'), `must strip data-* attributes, got: ${inserted}`)
+    } finally {
+      __setDomPurifyLoaderForTests(null)
+      editable.remove()
+      jsdomWindow.document.getElementById('officeagentic-paste-hint')?.remove()
+      ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = prevExecCommand
+      if (prevTextArea) {
+        Object.defineProperty(globalThis, 'HTMLTextAreaElement', prevTextArea)
+      } else {
+        delete (globalThis as Record<string, unknown>).HTMLTextAreaElement
+      }
+      if (prevInput) {
+        Object.defineProperty(globalThis, 'HTMLInputElement', prevInput)
+      } else {
+        delete (globalThis as Record<string, unknown>).HTMLInputElement
+      }
+      if (prevNavigator) {
+        Object.defineProperty(globalThis, 'navigator', prevNavigator)
+      } else {
+        delete (globalThis as Record<string, unknown>).navigator
+      }
+      if (prevDataTransfer) {
+        Object.defineProperty(globalThis, 'DataTransfer', prevDataTransfer)
+      } else {
+        delete (globalThis as Record<string, unknown>).DataTransfer
+      }
+    }
+  })
+
+  await testAsync('performClipboardPaste fails closed when dompurify import fails and retries after clearing failed cache', async () => {
+    const { performClipboardPaste, __setDomPurifyLoaderForTests } = await import('../src/lib/clipboard-paste')
+    const prevTextArea = Object.getOwnPropertyDescriptor(globalThis, 'HTMLTextAreaElement')
+    const prevInput = Object.getOwnPropertyDescriptor(globalThis, 'HTMLInputElement')
+    const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const prevDataTransfer = Object.getOwnPropertyDescriptor(globalThis, 'DataTransfer')
+    const prevExecCommand = (jsdomWindow.document as unknown as Record<string, unknown>).execCommand
+    const prevConsoleError = console.error
+
+    const editable = jsdomWindow.document.createElement('div')
+    Object.defineProperty(editable, 'isContentEditable', { value: true, configurable: true })
+    jsdomWindow.document.body.appendChild(editable)
+
+    const execCalls: Array<{ command: string; value: string | undefined }> = []
+    const loggedErrors: unknown[][] = []
+    let currentHtml = '<p><strong>Unsafe</strong><script>alert(1)</script></p>'
+    let currentText: string | null = 'Plain fallback'
+    let loadAttempts = 0
+
+    try {
+      Object.defineProperty(globalThis, 'HTMLTextAreaElement', { value: jsdomWindow.HTMLTextAreaElement, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'HTMLInputElement', { value: jsdomWindow.HTMLInputElement, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'DataTransfer', { value: undefined, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'navigator', {
+        value: {
+          clipboard: {
+            read: async () => [{
+              types: currentText !== null ? ['text/html', 'text/plain'] : ['text/html'],
+              getType: async (type: string) => ({
+                text: async () => (type === 'text/html' ? currentHtml : (currentText ?? '')),
+              }),
+            }],
+          },
+        },
+        configurable: true,
+        writable: true,
+      })
+      ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = (
+        command: string,
+        _showUi?: boolean,
+        value?: string,
+      ) => {
+        execCalls.push({ command, value })
+        return true
+      }
+      console.error = (...args: unknown[]) => {
+        loggedErrors.push(args)
+      }
+
+      __setDomPurifyLoaderForTests(async () => {
+        loadAttempts += 1
+        if (loadAttempts <= 2) {
+          throw new Error(`simulated dompurify load failure #${loadAttempts}`)
+        }
+        return await import('dompurify')
+      })
+
+      // 1. HTML + plain text when loader fails -> fail closed (no insertHTML), fall back to insertText.
+      await performClipboardPaste('Press Ctrl+V', editable)
+      assert.equal(loadAttempts, 1, 'should attempt to load dompurify once')
+      assert.equal(execCalls.some((c) => c.command === 'insertHTML'), false, 'must never insert unsanitized HTML')
+      assert.deepEqual(execCalls, [{ command: 'insertText', value: 'Plain fallback' }])
+      assert.equal(loggedErrors.length, 1, 'should log dompurify load failure')
+
+      // 2. HTML only when loader fails -> fail closed (no insertHTML) and show paste hint.
+      execCalls.length = 0
+      currentText = null
+      await performClipboardPaste('Press Ctrl+V', editable)
+      assert.equal(loadAttempts, 2, 'failed promise cache must be cleared so second call retries')
+      assert.equal(execCalls.length, 0, 'must not insert unsanitized HTML or empty text')
+      assert.equal(
+        jsdomWindow.document.getElementById('officeagentic-paste-hint')?.textContent,
+        'Press Ctrl+V',
+        'should show paste hint when HTML cannot be sanitized and no plain text exists',
+      )
+
+      // 3. Subsequent retry succeeds once dompurify chunk becomes available.
+      currentHtml = '<b>Recovered</b><script>bad()</script>'
+      await performClipboardPaste('Press Ctrl+V', editable)
+      assert.equal(loadAttempts, 3, 'third call should retry and succeed')
+      assert.equal(execCalls.length, 1)
+      assert.equal(execCalls[0].command, 'insertHTML')
+      assert.equal(execCalls[0].value, '<b>Recovered</b>')
+    } finally {
+      console.error = prevConsoleError
+      __setDomPurifyLoaderForTests(null)
+      editable.remove()
+      jsdomWindow.document.getElementById('officeagentic-paste-hint')?.remove()
+      ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = prevExecCommand
+      if (prevTextArea) {
+        Object.defineProperty(globalThis, 'HTMLTextAreaElement', prevTextArea)
+      } else {
+        delete (globalThis as Record<string, unknown>).HTMLTextAreaElement
+      }
+      if (prevInput) {
+        Object.defineProperty(globalThis, 'HTMLInputElement', prevInput)
+      } else {
+        delete (globalThis as Record<string, unknown>).HTMLInputElement
+      }
+      if (prevNavigator) {
+        Object.defineProperty(globalThis, 'navigator', prevNavigator)
+      } else {
+        delete (globalThis as Record<string, unknown>).navigator
+      }
+      if (prevDataTransfer) {
+        Object.defineProperty(globalThis, 'DataTransfer', prevDataTransfer)
+      } else {
+        delete (globalThis as Record<string, unknown>).DataTransfer
+      }
+    }
   })
 
   if (process.exitCode) {

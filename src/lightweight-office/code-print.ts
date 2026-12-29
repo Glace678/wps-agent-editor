@@ -1,3 +1,9 @@
+import {
+  bindPrintMediaLifecycle,
+  isPrintMediaActive,
+  scheduleAsyncPrintRestore,
+} from './utils/print-media-lifecycle'
+
 export interface CodePrintOptions {
   /** Maximum number of source lines rendered before truncating to protect WebView responsiveness. */
   maxLines?: number
@@ -39,7 +45,6 @@ export interface CodePrintController {
 
 export const DEFAULT_MAX_CODE_PRINT_LINES = 5_000
 export const DEFAULT_MAX_CODE_PRINT_CHARS = 500_000
-const FALLBACK_RESTORE_MS = 1000
 
 function normalizePositiveLimit(value: number | undefined, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) {
@@ -218,16 +223,6 @@ export function createCodePrintElement(
   return { element: container, model }
 }
 
-function isPrintMediaActive(): boolean {
-  try {
-    return typeof window !== 'undefined'
-      && typeof window.matchMedia === 'function'
-      && window.matchMedia('print').matches
-  } catch {
-    return false
-  }
-}
-
 /**
  * Coordinates CodeEditor printing with browser print lifecycle events.
  *
@@ -244,17 +239,17 @@ export function createCodePrintController(options: {
   maxChars?: number
   showLineNumbers?: boolean
   fallbackRestoreMs?: number
+  focusGraceMs?: number
 }): CodePrintController {
-  const fallbackRestoreMs = options.fallbackRestoreMs ?? FALLBACK_RESTORE_MS
   let mountedContainer: HTMLDivElement | null = null
   let pendingRaf: number | null = null
-  let fallbackTimer: number | null = null
+  let cancelAsyncRestore: (() => void) | null = null
   let disposed = false
 
-  const clearFallbackTimer = () => {
-    if (fallbackTimer !== null) {
-      window.clearTimeout(fallbackTimer)
-      fallbackTimer = null
+  const clearAsyncRestore = () => {
+    if (cancelAsyncRestore !== null) {
+      cancelAsyncRestore()
+      cancelAsyncRestore = null
     }
   }
 
@@ -277,8 +272,10 @@ export function createCodePrintController(options: {
   }
 
   const prepareForPrint = (): boolean => {
-    if (disposed || typeof document === 'undefined' || !document.body) return false
-    clearFallbackTimer()
+    if (disposed || typeof document === 'undefined' || !document.body) {
+      return false
+    }
+    clearAsyncRestore()
 
     let content: string | null = null
     try {
@@ -317,27 +314,42 @@ export function createCodePrintController(options: {
   }
 
   const restoreAfterPrint = () => {
-    clearFallbackTimer()
+    clearAsyncRestore()
     removeMountedContainer()
   }
 
   const scheduleFallbackRestore = () => {
-    clearFallbackTimer()
-    fallbackTimer = window.setTimeout(() => {
-      fallbackTimer = null
-      if (disposed || isPrintMediaActive()) return
-      restoreAfterPrint()
-    }, fallbackRestoreMs)
+    clearAsyncRestore()
+    if (disposed || mountedContainer === null) {
+      return
+    }
+    cancelAsyncRestore = scheduleAsyncPrintRestore({
+      onRestore: () => {
+        if (disposed) {
+          return
+        }
+        restoreAfterPrint()
+      },
+      isPrintMediaActive,
+      fallbackMs: options.fallbackRestoreMs,
+      focusGraceMs: options.focusGraceMs,
+    })
   }
 
   const triggerPrint = () => {
-    if (disposed) return
+    if (disposed) {
+      return
+    }
     clearPendingRaf()
-    clearFallbackTimer()
-    if (!prepareForPrint()) return
+    clearAsyncRestore()
+    if (!prepareForPrint()) {
+      return
+    }
     pendingRaf = window.requestAnimationFrame(() => {
       pendingRaf = null
-      if (disposed) return
+      if (disposed) {
+        return
+      }
       try {
         window.print()
       } finally {
@@ -346,42 +358,19 @@ export function createCodePrintController(options: {
     })
   }
 
-  const onBeforePrint = () => {
-    prepareForPrint()
-  }
-
-  const onAfterPrint = () => {
-    restoreAfterPrint()
-  }
-
-  const printMediaQuery = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-    ? window.matchMedia('print')
-    : null
-
-  const onPrintMediaChange = (event: MediaQueryListEvent) => {
-    if (event.matches) {
-      prepareForPrint()
-    } else {
-      restoreAfterPrint()
-    }
-  }
-
-  window.addEventListener('beforeprint', onBeforePrint)
-  window.addEventListener('afterprint', onAfterPrint)
-  printMediaQuery?.addEventListener?.('change', onPrintMediaChange)
-
-  if (printMediaQuery?.matches) {
-    prepareForPrint()
-  }
+  const unbindPrintMedia = bindPrintMediaLifecycle({
+    onEnterPrint: prepareForPrint,
+    onExitPrint: restoreAfterPrint,
+  })
 
   const dispose = () => {
-    if (disposed) return
+    if (disposed) {
+      return
+    }
     disposed = true
     clearPendingRaf()
-    clearFallbackTimer()
-    window.removeEventListener('beforeprint', onBeforePrint)
-    window.removeEventListener('afterprint', onAfterPrint)
-    printMediaQuery?.removeEventListener?.('change', onPrintMediaChange)
+    clearAsyncRestore()
+    unbindPrintMedia()
     restoreAfterPrint()
   }
 
