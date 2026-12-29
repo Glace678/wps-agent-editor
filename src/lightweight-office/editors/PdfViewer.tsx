@@ -78,7 +78,7 @@ import { usePdfSave, type PdfExportFormat } from './use-pdf-save'
 import { registerActiveEditorCommands } from '../document-shortcuts'
 import { documentBridge } from '../agent/document-bridge'
 import { usePdfBridgeAdapter } from './use-pdf-bridge-adapter'
-import { PdfBodyEditLayer, PdfMatchHighlightLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
+import { PdfBodyEditLayer, PdfLocateHighlightLayer, PdfMatchHighlightLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
 import { PdfOutlinePanel } from './PdfOutlinePanel'
 import { PdfPageLinkLayer } from './PdfPageLinkLayer'
 import { PdfPageOrganizer } from './PdfPageOrganizer'
@@ -766,6 +766,10 @@ export function PdfViewer({
   const [findTruncated, setFindTruncated] = useState(false)
   const [findHasSelectableText, setFindHasSelectableText] = useState(true)
   const [searchRevision, setSearchRevision] = useState(0)
+  const [locateHighlight, setLocateHighlight] = useState<{
+    pageIndex: number
+    rects: PdfNormalizedRect[]
+  } | null>(null)
 
   const rootRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -3145,6 +3149,35 @@ export function PdfViewer({
     setCurrentPage(pageNumber)
   }, [])
 
+  const clearLocateHighlight = useCallback(() => {
+    setLocateHighlight(null)
+  }, [])
+
+  const locateRegion = useCallback((target: {
+    page: number
+    bbox?: PdfNormalizedRect
+    rects?: PdfNormalizedRect[]
+  }) => {
+    const totalPages = pagesRef.current.length
+    if (!Number.isInteger(target.page) || target.page < 1 || (totalPages > 0 && target.page > totalPages)) {
+      return
+    }
+    let resolvedRects: PdfNormalizedRect[] = []
+    if (target.rects && target.rects.length > 0) {
+      resolvedRects = target.rects
+    } else if (target.bbox) {
+      resolvedRects = [target.bbox]
+    }
+    if (resolvedRects.length > 0) {
+      const pageIndex = target.page - 1
+      setLocateHighlight({ pageIndex, rects: resolvedRects })
+      scrollToSearchMatch({ pageIndex, rects: resolvedRects })
+      return
+    }
+    setLocateHighlight(null)
+    goToPage(target.page)
+  }, [goToPage, scrollToSearchMatch])
+
   const capturePreviousFocus = useCallback((candidate?: HTMLElement | null) => {
     const active = candidate ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
     if (
@@ -3671,22 +3704,98 @@ export function PdfViewer({
     renderTargetsRef, refreshTextLayer: invalidateAndRefreshTextLayer,
     setTextLayerVersion, setRenderDispatchTick, applyMutationResult, setDirty,
     onJournalState: handleSaveJournalState, eligibleFontFaces,
-    selectFontFace, upsertText, withWorkerTextFonts, withWorkerBatchTextFonts, goToPage,
+    selectFontFace, upsertText, withWorkerTextFonts, withWorkerBatchTextFonts, goToPage, locateRegion,
   })
 
   useEffect(() => {
+    setLocateHighlight(null)
+  }, [filePath, reloadToken])
+
+  useEffect(() => {
+    if (!locateHighlight) {
+      return
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        clearLocateHighlight()
+      }
+    }
+    const scroller = scrollRef.current
+    const handlePointerDown = () => {
+      clearLocateHighlight()
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    if (scroller) {
+      scroller.addEventListener('pointerdown', handlePointerDown)
+    }
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown)
+      if (scroller) {
+        scroller.removeEventListener('pointerdown', handlePointerDown)
+      }
+    }
+  }, [clearLocateHighlight, locateHighlight])
+
+  useEffect(() => {
     const unsubscribe = documentBridge.subscribeDocumentEvents((event) => {
-      if (event.engine !== 'pdf' || event.type !== 'operation-applied') return
+      if (event.engine !== 'pdf' || event.type !== 'operation-applied') {
+        return
+      }
       const page = event.position?.page
-      if (typeof page !== 'number' || !Number.isFinite(page)) return
+      if (typeof page !== 'number' || !Number.isFinite(page)) {
+        return
+      }
       try {
         goToPage(page)
-      } catch {
-        /* Best-effort PDF page navigation must not disrupt documentBridge.execute. */
+      } catch (cause) {
+        console.warn('[PdfViewer] Best-effort PDF page navigation failed:', cause)
       }
     })
     return unsubscribe
   }, [goToPage])
+
+  useEffect(() => {
+    const unsubscribe = documentBridge.subscribeDocumentEvents((event) => {
+      if (event.engine !== 'pdf' || event.type !== 'cursor-moved') {
+        return
+      }
+      const expectedVersion = `${filePath}:${documentBridge.getDocumentGeneration()}:${editEpochRef.current}`
+      if (event.docVersion !== undefined && event.docVersion !== expectedVersion) {
+        return
+      }
+      const page = event.position?.page
+      const totalPages = pagesRef.current.length
+      if (typeof page !== 'number' || !Number.isInteger(page) || page < 1 || (totalPages > 0 && page > totalPages)) {
+        return
+      }
+      if (event.bbox) {
+        locateRegion({ page, bbox: event.bbox })
+        return
+      }
+      if (event.text && event.text.trim().length > 0 && clientRef.current && typeof clientRef.current.searchText === 'function') {
+        const activeClient = clientRef.current
+        const matchIndex = event.matchIndex ?? 0
+        void activeClient.searchText(event.text.trim(), { startPage: page, endPage: page })
+          .then((result) => {
+            if (clientRef.current !== activeClient) {
+              return
+            }
+            const selected = result.matches[matchIndex]
+            if (selected && selected.rects.length > 0) {
+              locateRegion({ page, rects: selected.rects })
+              return
+            }
+            locateRegion({ page })
+          })
+          .catch((cause: unknown) => {
+            console.warn('[PdfViewer] Failed to resolve cursor-moved searchText:', cause)
+          })
+        return
+      }
+      locateRegion({ page })
+    })
+    return unsubscribe
+  }, [filePath, locateRegion])
 
   useEffect(() => {
     const tracker = deferredUserEditTrackerRef.current
@@ -4174,6 +4283,14 @@ export function PdfViewer({
                           pageIndex={pageIndex}
                           matches={pageMatches}
                           activeMatchIndex={findActiveIndex}
+                          rotation={rotation}
+                        />
+                      )}
+
+                      {isPageMounted && locateHighlight && locateHighlight.pageIndex === pageIndex && (
+                        <PdfLocateHighlightLayer
+                          pageIndex={pageIndex}
+                          rects={locateHighlight.rects}
                           rotation={rotation}
                         />
                       )}
