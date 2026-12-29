@@ -13,13 +13,19 @@ import {
   useAgentStore,
   type DocumentProposalDecision,
 } from '@/stores/agent.store'
-import { isSamePath } from '@/lib/path'
+import { isSamePath, pathKey } from '@/lib/path'
 import type {
   AgentEditPolicy,
   DocumentEditProposal,
   DocumentProposalStatus,
 } from '@/types/agent'
-import type { DocumentEvent, DocumentOperationPreview } from '@/types/document'
+import type {
+  DocumentEvent,
+  DocumentOperationPreview,
+  DocumentOperationResult,
+  ExecutionLedger,
+  FileExecutionEntry,
+} from '@/types/document'
 import { documentBridge } from './document-bridge'
 import { estimatePayloadBytes, type SettledCacheStats } from './live-operation-queue'
 
@@ -84,13 +90,95 @@ function classifyExecutionOutcome(result: unknown): { status: DocumentProposalSt
     return { status: 'rejected' }
   }
   if (record.success === false) {
-    const err = typeof record.error === 'string' ? record.error : undefined
-    if (err && /revision conflict/i.test(err)) {
+    const errorCode = typeof record.errorCode === 'string' ? record.errorCode : undefined
+    const err = typeof record.error === 'string' ? record.error : errorCode
+    if (errorCode === 'REVISION_CONFLICT' || (err && /revision conflict/i.test(err))) {
       return { status: 'conflict', error: err }
     }
     return { status: 'failed', error: err }
   }
   return { status: 'applied' }
+}
+
+export function createExecutionLedger(runId: string): ExecutionLedger {
+  return {
+    runId,
+    partialSuccess: false,
+    entries: [],
+  }
+}
+
+export function recomputeLedgerPartialSuccess(ledger: ExecutionLedger): ExecutionLedger {
+  const hasApplied = ledger.entries.some(
+    (entry) => entry.role === 'write_target' && entry.status === 'applied',
+  )
+  const hasFailedOrSkipped = ledger.entries.some(
+    (entry) =>
+      entry.role === 'write_target'
+      && (entry.status === 'failed' || entry.status === 'skipped'),
+  )
+  ledger.partialSuccess = hasApplied && hasFailedOrSkipped
+  return ledger
+}
+
+export function recordLedgerEntry(
+  ledger: ExecutionLedger,
+  entry: Omit<FileExecutionEntry, 'pathKey'> & { pathKey?: string },
+): FileExecutionEntry {
+  const normalized: FileExecutionEntry = {
+    ...entry,
+    pathKey: entry.pathKey ?? pathKey(entry.path),
+  }
+  ledger.entries.push(normalized)
+  recomputeLedgerPartialSuccess(ledger)
+  return normalized
+}
+
+export interface RollbackLedgerFileDeps {
+  rollbackActiveTab?: (rollbackToken: string) => DocumentOperationResult | Promise<DocumentOperationResult>
+  restoreInactiveFile?: (filePath: string, versionId: string) => Promise<{ success: boolean; error?: string }>
+  getCurrentFilePath?: () => string | null
+}
+
+/**
+ * Rolls back a single `applied` entry in an `ExecutionLedger` using either the
+ * active-tab bridge rollback token or the inactive-file `HistoryStore` snapshot
+ * restore callback, updating the entry status to `rolled_back` on success.
+ */
+export async function rollbackLedgerFile(
+  ledger: ExecutionLedger,
+  targetPath: string,
+  deps: RollbackLedgerFileDeps = {},
+): Promise<{ success: boolean; error?: string }> {
+  const targetKey = pathKey(targetPath)
+  const entry = ledger.entries.find(
+    (item) => item.role === 'write_target' && item.status === 'applied' && item.pathKey === targetKey,
+  )
+  if (!entry || !entry.rollbackToken) {
+    return { success: false, error: 'NO_ROLLBACK_TOKEN_FOR_TARGET' }
+  }
+  const currentFile = deps.getCurrentFilePath ? deps.getCurrentFilePath() : documentBridge.getState().filePath
+  const isActiveTab = Boolean(currentFile && isSamePath(currentFile, entry.path))
+  if (isActiveTab && entry.rollbackToken.startsWith('bridge-rb-')) {
+    const rollbackFn = deps.rollbackActiveTab ?? ((token: string) => documentBridge.rollbackOperation(token))
+    const result = await rollbackFn(entry.rollbackToken)
+    if (!result.success) {
+      return { success: false, error: result.error ?? 'ACTIVE_TAB_ROLLBACK_FAILED' }
+    }
+    entry.status = 'rolled_back'
+    recomputeLedgerPartialSuccess(ledger)
+    return { success: true }
+  }
+  if (!deps.restoreInactiveFile) {
+    return { success: false, error: 'INACTIVE_FILE_RESTORE_UNAVAILABLE' }
+  }
+  const restored = await deps.restoreInactiveFile(entry.path, entry.rollbackToken)
+  if (!restored.success) {
+    return { success: false, error: restored.error ?? 'INACTIVE_FILE_RESTORE_FAILED' }
+  }
+  entry.status = 'rolled_back'
+  recomputeLedgerPartialSuccess(ledger)
+  return { success: true }
 }
 
 function buildFallbackPreview(
@@ -185,7 +273,7 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
   const executeWithPolicy = async (
     command: Parameters<typeof documentBridge.execute>[0],
   ): Promise<unknown> => {
-    if (command.action === 'readDocument') {
+    if (command.action === 'readDocument' || command.action === 'locateDocument') {
       return deps.execute(command)
     }
 

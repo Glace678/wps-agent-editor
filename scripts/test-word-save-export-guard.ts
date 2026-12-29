@@ -209,8 +209,8 @@ async function main() {
     )
     assert.match(
       wordEditorSrc,
-      /const locateAgentOffset = async[\s\S]*?let scrolled = false[\s\S]*?scrolled = Boolean\(await presentation\.scrollToPositionAsync\(clamped,\s*scrollOptions\)\)[\s\S]*?if \(isStale\?\.\(\)\) return null[\s\S]*?scrolled = Boolean\(presentation\.scrollToPosition\(clamped,\s*scrollOptions\)\)[\s\S]*?if \(scrolled\) return null[\s\S]*?return locateAgentOffsetSync\(clamped\)/,
-      'WordEditor locateAgentOffset must skip locateAgentOffsetSync when presentation scrolling succeeds',
+      /const locateAgentOffset = async[\s\S]*?let scrolled = false[\s\S]*?scrolled = Boolean\(await presentation\.scrollToPositionAsync\(clamped,\s*scrollOptions\)\)[\s\S]*?if \(isStale\?\.\(\)\) \{[\s\S]*?return null[\s\S]*?\}[\s\S]*?scrolled = Boolean\(presentation\.scrollToPosition\(clamped,\s*scrollOptions\)\)[\s\S]*?if \(scrolled\) \{[\s\S]*?located:\s*true[\s\S]*?\}[\s\S]*?const syncCoords = locateAgentOffsetSync\(clamped\)/,
+      'WordEditor locateAgentOffset must return structured located:true (not null) and skip locateAgentOffsetSync when presentation scrolling succeeds',
     )
   }
 
