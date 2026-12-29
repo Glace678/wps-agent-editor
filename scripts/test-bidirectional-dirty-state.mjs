@@ -167,7 +167,12 @@ Module._load = function patchedLoad(request, parent, isMain) {
   if (request.endsWith('.css')) {
     return {}
   }
-  if (request === 'monaco-editor') {
+  if (
+    request === 'monaco-editor'
+    || request === './code-monaco'
+    || request.endsWith('/code-monaco')
+    || request.endsWith('/code-monaco.ts')
+  ) {
     return mockMonacoModule
   }
   return originalLoad.call(this, request, parent, isMain)

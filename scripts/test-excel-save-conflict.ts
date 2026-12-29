@@ -611,23 +611,23 @@ try {
   await test('source contract: ExcelEditor uses transferable buffer read, worker import/export, and AbortController cancellation', () => {
     assert.match(
       excelSrc,
-      /readSpreadsheetTransferableBuffer\(filePath,\s*\{[\s\S]*?knownSizeBytes:/,
+      /readSpreadsheetTransferableBuffer\(filePath,\s*\{\s*knownSizeBytes\s*\}/,
       'ExcelEditor load must use readSpreadsheetTransferableBuffer with knownSizeBytes',
     )
     assert.match(
       excelSrc,
-      /importXlsxInWorker\(buffer,\s*\{\s*signal:\s*loadAbortController\.signal/,
-      'ExcelEditor load must pass loadAbortController.signal to importXlsxInWorker',
+      /importXlsxWorkbook\(buffer,\s*\{[\s\S]*?signal:\s*abortController\.signal/,
+      'ExcelEditor load must pass abortController.signal to importXlsxWorkbook',
     )
     assert.match(
       excelSrc,
-      /loadAbortController\.abort\(\)[\s\S]*?activeSaveAbortRef\.current\?\.abort\(\)/,
+      /abortController\.abort\(\)[\s\S]*?activeSaveAbortRef\.current\?\.abort\(\)/,
       'ExcelEditor load cleanup must abort both in-flight load and in-flight save workers',
     )
     assert.match(
       excelSrc,
-      /exportXlsxInWorker\(snapshot,\s*\{[\s\S]*?signal:\s*saveAbortController\.signal/,
-      'ExcelEditor save must pass saveAbortController.signal to exportXlsxInWorker',
+      /exportSheetsToXlsxBuffer\(\s*snapshot,[\s\S]*?signal:\s*saveAbortController\.signal/,
+      'ExcelEditor save must pass saveAbortController.signal to exportSheetsToXlsxBuffer',
     )
   })
 

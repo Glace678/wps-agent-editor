@@ -30,6 +30,7 @@ import {
   XlsxWorkerClient,
   type XlsxWorkerLike,
 } from '../src/lightweight-office/utils/xlsx-worker-client'
+import { createEmptyUnmodeledPartCounts } from '../src/lightweight-office/utils/xlsx-charts'
 import type { XlsxWorkerRequest, XlsxWorkerResponse } from '../src/lightweight-office/utils/xlsx-worker-protocol'
 import { xlsxBufferToSheetsWithMetadata } from '../src/lightweight-office/utils/xlsx-convert'
 import { AppError, desktopApi } from '../src/platform'
@@ -215,6 +216,10 @@ function makeLiveEditedSheet(name: string, editedValue: string, validSelection =
     path.join(root, 'src/lightweight-office/utils/xlsx-cell-formats.ts'),
     'utf8',
   )
+  const xlsxDefaultsSrc = fs.readFileSync(
+    path.join(root, 'src/lightweight-office/utils/xlsx-defaults.ts'),
+    'utf8',
+  )
   const workerSrc = fs.readFileSync(
     path.join(root, 'src/lightweight-office/utils/xlsx.worker.ts'),
     'utf8',
@@ -225,13 +230,23 @@ function makeLiveEditedSheet(name: string, editedValue: string, validSelection =
   )
   assert.match(
     cellFormatsSrc,
+    /from '\.\/xlsx-defaults'/,
+    'xlsx-cell-formats.ts must import default font constants from ./xlsx-defaults',
+  )
+  assert.match(
+    xlsxDefaultsSrc,
     /from '\.\/office-font-defaults'/,
-    'xlsx-cell-formats.ts must import DEFAULT_OFFICE_FONT_FAMILY from ./office-font-defaults',
+    'xlsx-defaults.ts must import DEFAULT_OFFICE_FONT_FAMILY from ./office-font-defaults',
   )
   assert.doesNotMatch(
     cellFormatsSrc,
     /from '\.\/system-fonts'/,
     'xlsx-cell-formats.ts must not import system-fonts.ts',
+  )
+  assert.doesNotMatch(
+    xlsxDefaultsSrc,
+    /from '\.\/system-fonts'/,
+    'xlsx-defaults.ts must not import system-fonts.ts',
   )
   assert.doesNotMatch(workerSrc, /@\/platform/, 'xlsx.worker.ts must not import @/platform')
   assert.doesNotMatch(protocolSrc, /@\/platform/, 'xlsx-worker-protocol.ts must not import @/platform')
@@ -417,6 +432,9 @@ async function runAsyncWorkerTests(): Promise<void> {
         sheets: [makeSheet('TabB', 'fresh')],
         hasUnsupportedCharts: false,
         unsupportedChartCount: 0,
+        hasUnmodeledParts: false,
+        unmodeledPartCount: 0,
+        counts: createEmptyUnmodeledPartCounts(),
       },
     } satisfies XlsxWorkerResponse)
     const resB = await promiseB

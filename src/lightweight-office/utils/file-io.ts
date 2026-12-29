@@ -47,6 +47,7 @@ interface PreparedCacheEntry {
   pathId: string
   size: number
   modifiedAt: number
+  payloadBytes: number
   bytes: number
   lastAccessedAt: number
   value: unknown
@@ -129,7 +130,7 @@ function getValidatedPreparedEntry<T>(
     !stat
     || entry.size !== stat.size
     || entry.modifiedAt !== stat.modifiedAt
-    || getCachedEntryByteLength(entry.value) !== entry.bytes
+    || getCachedEntryByteLength(entry.value) !== entry.payloadBytes
   ) {
     deletePreparedEntry(key)
     return null
@@ -163,11 +164,47 @@ function putPreparedEntry(
     pathId: pathKey(filePath),
     size: stat.size,
     modifiedAt: stat.modifiedAt,
+    payloadBytes: bytes,
     bytes,
     lastAccessedAt: Date.now(),
     value,
   })
   preparedFileCacheBytes += bytes
+}
+
+function accountPreparedEntryExtraBytes(
+  key: string,
+  value: unknown,
+  extraBytes: number,
+): void {
+  if (extraBytes <= 0) {
+    return
+  }
+  const entry = preparedFileCache.get(key)
+  if (!entry || entry.value !== value) {
+    return
+  }
+  entry.bytes += extraBytes
+  preparedFileCacheBytes += extraBytes
+  const budget = currentPreparedCacheBudget()
+  if (entry.bytes > budget.maxEntryBytes || entry.bytes > budget.maxBytes) {
+    deletePreparedEntry(key)
+    return
+  }
+  while (preparedFileCacheBytes > budget.maxBytes) {
+    let candidateKey: string | undefined
+    for (const cacheKey of preparedFileCache.keys()) {
+      if (cacheKey !== key) {
+        candidateKey = cacheKey
+        break
+      }
+    }
+    if (candidateKey === undefined) {
+      deletePreparedEntry(key)
+      break
+    }
+    deletePreparedEntry(candidateKey)
+  }
 }
 
 export function evictIdlePreparedFileCache(maxAgeMs: number, now: number = Date.now()): number {
@@ -269,14 +306,25 @@ export interface WordFileBuffer {
 
 function withLazyBuffer<T extends { readonly bytes: Uint8Array }>(
   entry: T,
+  onMaterialize?: (extraBytes: number) => void,
 ): T & { buffer: ArrayBuffer } {
   let materialized: ArrayBuffer | null = null
+  let accountedExtraBytes = 0
   Object.defineProperty(entry, 'buffer', {
     enumerable: true,
     configurable: true,
     get(): ArrayBuffer {
       if (materialized === null || materialized.byteLength !== entry.bytes.byteLength) {
         materialized = toArrayBuffer(entry.bytes)
+        if (materialized !== entry.bytes.buffer) {
+          const delta = materialized.byteLength - accountedExtraBytes
+          if (delta > 0) {
+            accountedExtraBytes = materialized.byteLength
+            if (onMaterialize) {
+              onMaterialize(delta)
+            }
+          }
+        }
       }
       return materialized
     },
@@ -327,15 +375,20 @@ export async function readWordBuffer(
   const statBefore = skipCache ? null : await tryStatFile(filePath)
   const result = await desktopApi.documents.prepareWord(filePath)
   const bytes = toUint8Array(result.data)
-  const wordBuffer: WordFileBuffer = withLazyBuffer({
-    bytes,
-    convertedFromLegacy: result.convertedFromLegacy,
-    converter: result.converter,
-    nativeConversionFailed: result.nativeConversionFailed,
-    normalizedLegacyImageCount: result.normalizedLegacyImageCount,
-    normalizedTableCount: result.normalizedTableCount,
-    removedUnderlineRunCount: result.removedUnderlineRunCount,
-  })
+  const wordBuffer: WordFileBuffer = withLazyBuffer(
+    {
+      bytes,
+      convertedFromLegacy: result.convertedFromLegacy,
+      converter: result.converter,
+      nativeConversionFailed: result.nativeConversionFailed,
+      normalizedLegacyImageCount: result.normalizedLegacyImageCount,
+      normalizedTableCount: result.normalizedTableCount,
+      removedUnderlineRunCount: result.removedUnderlineRunCount,
+    },
+    (extraBytes) => {
+      accountPreparedEntryExtraBytes(key, wordBuffer, extraBytes)
+    },
+  )
   if (!skipCache) {
     const statAfter = epoch === invalidationEpoch && statBefore ? await tryStatFile(filePath) : null
     const budget = currentPreparedCacheBudget()
@@ -377,12 +430,17 @@ export async function readPresentationBuffer(
   const statBefore = await tryStatFile(filePath)
   const result = await desktopApi.documents.preparePresentation(filePath)
   const bytes = toUint8Array(result.data)
-  const presentationBuffer: PresentationFileBuffer = withLazyBuffer({
-    bytes,
-    convertedFromLegacy: result.convertedFromLegacy,
-    converter: result.converter,
-    normalizedWmfCount: result.normalizedWmfCount,
-  })
+  const presentationBuffer: PresentationFileBuffer = withLazyBuffer(
+    {
+      bytes,
+      convertedFromLegacy: result.convertedFromLegacy,
+      converter: result.converter,
+      normalizedWmfCount: result.normalizedWmfCount,
+    },
+    (extraBytes) => {
+      accountPreparedEntryExtraBytes(key, presentationBuffer, extraBytes)
+    },
+  )
   const statAfter = epoch === invalidationEpoch && statBefore ? await tryStatFile(filePath) : null
   const budget = currentPreparedCacheBudget()
   if (
