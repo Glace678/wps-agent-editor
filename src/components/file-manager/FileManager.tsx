@@ -47,6 +47,7 @@ export function FileManager({ onCollapse }: FileManagerProps) {
   const visitSessionDirectory = useFileSessionStore((state) => state.visitDirectory)
   const loadRequestRef = useRef(0)
   const openFileRequestRef = useRef(0)
+  const browseScrollRef = useRef<HTMLDivElement>(null)
   const initialBootstrapRef = useRef<Promise<{ homePath: string }> | null>(null)
   const [activeTab, setActiveTab] = useState<'browse' | 'recent'>('browse')
   const [systemHome, setSystemHome] = useState<string | null>(null)
@@ -97,9 +98,14 @@ export function FileManager({ onCollapse }: FileManagerProps) {
     try {
       const list = await desktopApi.files.list(dir)
       if (requestId !== loadRequestRef.current) return
+      const previousDir = useFileStore.getState().currentDir
+      const isDifferentDirectory = !previousDir || !sameDirectoryPath(previousDir, dir)
       setEntries(list)
       setCurrentDir(dir)
       visitSessionDirectory(dir)
+      if (isDifferentDirectory && browseScrollRef.current) {
+        browseScrollRef.current.scrollTop = 0
+      }
       setOperationError(null)
     } catch (error) {
       // 授权失效/目录不存在/传输错误：保留旧目录，仅提示，不推进状态。
@@ -425,8 +431,9 @@ export function FileManager({ onCollapse }: FileManagerProps) {
             浏览列表用原生滚动；悬停完整名称由 FileHoverCard portal 到 body，
             避免 ScrollArea overflow 裁切弹层。
           */}
-          <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
+          <div ref={browseScrollRef} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
             <FileTree
+              directoryKey={currentDir}
               onOpenFile={openFile}
               onOpenDir={loadDir}
             />

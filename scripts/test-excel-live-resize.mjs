@@ -113,6 +113,13 @@ test('ExcelEditor wires the live resize attach with the workbook ref', () => {
   assert.match(editor, /\(\) => workbookRef\.current as FortuneWorkbookApiLike \| null/)
 })
 
+test('syncResizeGuideLineWithCanvas caches shell via WeakMap and exits early when not resizing', () => {
+  assert.match(rendering, /const shellByCanvas = new WeakMap<HTMLCanvasElement, HTMLElement>\(\)/)
+  assert.match(rendering, /if \(!shell \|\| !shell\.isConnected\)/)
+  assert.match(rendering, /if \(liveContextByElement\.get\(canvas\) !== sheetCtx\)/)
+  assert.match(rendering, /if \(!isResizingCols && !isResizingRows\)/)
+})
+
 if (process.exitCode) {
   console.error(`\n${passed} passed before failure`)
   process.exit(1)
