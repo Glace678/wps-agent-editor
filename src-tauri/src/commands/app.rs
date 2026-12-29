@@ -7,17 +7,18 @@ use crate::{
     window_guard::{DeferredRestartOutcome, ExitMode},
 };
 use serde::Serialize;
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 #[cfg(target_os = "macos")]
-use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::menu::{Menu, MenuBuilder, MenuItem, MenuItemBuilder, MenuItemKind, SubmenuBuilder};
 #[cfg(target_os = "macos")]
 use tauri::Wry;
 use tauri::{
-    window::Color, Emitter, Manager, Runtime, State, Theme, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
+    window::Color, Emitter, LogicalPosition, LogicalSize, Manager, Monitor, Position, Runtime,
+    Size, State, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_updater::UpdaterExt;
@@ -195,6 +196,8 @@ pub(crate) const QUIT_CANCEL_EVENT: &str = "app:quit-cancel";
 pub(crate) const RELOAD_REQUEST_EVENT: &str = "app:reload-request";
 pub(crate) const WINDOW_SCALE_FACTOR_CHANGED_EVENT: &str = "app:window-scale-factor-changed";
 pub(crate) const WINDOW_OCCLUDED_EVENT: &str = "app:window-occluded";
+pub(crate) const RECOVERY_NOTICES_EVENT: &str = "app:recovery-notices";
+pub(crate) const FILES_DROPPED_EVENT: &str = "app:files-dropped";
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -208,6 +211,160 @@ pub(crate) struct WindowOccludedPayload {
     pub occluded: bool,
 }
 
+pub(crate) const DEFAULT_WINDOW_WIDTH: f64 = 1400.0;
+pub(crate) const DEFAULT_WINDOW_HEIGHT: f64 = 900.0;
+pub(crate) const PREFERRED_MIN_WINDOW_WIDTH: f64 = 1000.0;
+pub(crate) const PREFERRED_MIN_WINDOW_HEIGHT: f64 = 600.0;
+pub(crate) const SAFE_MIN_WINDOW_WIDTH: f64 = 640.0;
+pub(crate) const SAFE_MIN_WINDOW_HEIGHT: f64 = 420.0;
+pub(crate) const WINDOW_WORK_AREA_HORIZONTAL_MARGIN: f64 = 16.0;
+pub(crate) const WINDOW_CHROME_HEIGHT_RESERVE: f64 = 48.0;
+pub(crate) const WINDOW_CASCADE_OFFSET: f64 = 28.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LogicalWorkArea {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WindowGeometry {
+    pub width: f64,
+    pub height: f64,
+    pub min_width: f64,
+    pub min_height: f64,
+    pub position: Option<(f64, f64)>,
+}
+
+fn clamp_origin_to_work_area(
+    work_area_logical: LogicalWorkArea,
+    origin_logical: (f64, f64),
+    width: f64,
+    height: f64,
+    chrome_height_reserve: f64,
+) -> (f64, f64) {
+    let min_x = work_area_logical.x;
+    let max_x = (work_area_logical.x + work_area_logical.width - width).max(min_x);
+    let min_y = work_area_logical.y;
+    let total_height = height + chrome_height_reserve.max(0.0);
+    let max_y = (work_area_logical.y + work_area_logical.height - total_height).max(min_y);
+    (
+        origin_logical.0.clamp(min_x, max_x),
+        origin_logical.1.clamp(min_y, max_y),
+    )
+}
+
+pub(crate) fn clamp_window_geometry(
+    work_area_logical: LogicalWorkArea,
+    origin_logical: Option<(f64, f64)>,
+    chrome_height_reserve: f64,
+) -> WindowGeometry {
+    let chrome = chrome_height_reserve.max(0.0);
+    let max_w =
+        (work_area_logical.width - WINDOW_WORK_AREA_HORIZONTAL_MARGIN).max(SAFE_MIN_WINDOW_WIDTH);
+    let max_h = (work_area_logical.height - chrome).max(SAFE_MIN_WINDOW_HEIGHT);
+    let width = DEFAULT_WINDOW_WIDTH.min(max_w);
+    let height = DEFAULT_WINDOW_HEIGHT.min(max_h);
+    let min_width = PREFERRED_MIN_WINDOW_WIDTH.min(width);
+    let min_height = PREFERRED_MIN_WINDOW_HEIGHT.min(height);
+    let position = match origin_logical {
+        Some((origin_x, origin_y)) if origin_x.is_finite() && origin_y.is_finite() => {
+            Some(clamp_origin_to_work_area(
+                work_area_logical,
+                (
+                    origin_x + WINDOW_CASCADE_OFFSET,
+                    origin_y + WINDOW_CASCADE_OFFSET,
+                ),
+                width,
+                height,
+                chrome,
+            ))
+        }
+        _ => None,
+    };
+
+    WindowGeometry {
+        width,
+        height,
+        min_width,
+        min_height,
+        position,
+    }
+}
+
+fn logical_work_area_from_monitor(monitor: &Monitor) -> Option<(LogicalWorkArea, f64)> {
+    let scale = monitor.scale_factor();
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let work_area = monitor.work_area();
+    if work_area.size.width == 0 || work_area.size.height == 0 {
+        return None;
+    }
+    Some((
+        LogicalWorkArea {
+            x: f64::from(work_area.position.x) / scale,
+            y: f64::from(work_area.position.y) / scale,
+            width: f64::from(work_area.size.width) / scale,
+            height: f64::from(work_area.size.height) / scale,
+        },
+        scale,
+    ))
+}
+
+pub(crate) fn apply_main_window_geometry(window: &WebviewWindow) {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let Some((work_area, scale)) = logical_work_area_from_monitor(&monitor) else {
+        return;
+    };
+    let geometry = clamp_window_geometry(work_area, None, WINDOW_CHROME_HEIGHT_RESERVE);
+
+    if let Err(error) = window.set_min_size(Some(Size::Logical(LogicalSize::new(
+        geometry.min_width,
+        geometry.min_height,
+    )))) {
+        log::warn!("Failed to apply clamped min size to main window: {error}");
+    }
+    if let Err(error) = window.set_size(Size::Logical(LogicalSize::new(
+        geometry.width,
+        geometry.height,
+    ))) {
+        log::warn!("Failed to apply clamped size to main window: {error}");
+    }
+    if let Ok(outer_position) = window.outer_position() {
+        let current_origin = (
+            f64::from(outer_position.x) / scale,
+            f64::from(outer_position.y) / scale,
+        );
+        let clamped_origin = clamp_origin_to_work_area(
+            work_area,
+            current_origin,
+            geometry.width,
+            geometry.height,
+            WINDOW_CHROME_HEIGHT_RESERVE,
+        );
+        if (clamped_origin.0 - current_origin.0).abs() > 0.5
+            || (clamped_origin.1 - current_origin.1).abs() > 0.5
+        {
+            if let Err(error) = window.set_position(Position::Logical(LogicalPosition::new(
+                clamped_origin.0,
+                clamped_origin.1,
+            ))) {
+                log::warn!("Failed to clamp main window position into work area: {error}");
+            }
+        }
+    }
+}
+
 /// Shared secondary-window defaults aligned with `src-tauri/tauri.conf.json`
 /// (`app.windows[0]`) plus active theme parity from `AppState::theme`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -217,6 +374,7 @@ pub(crate) struct SecondaryWindowConfig {
     pub inner_height: f64,
     pub min_inner_width: f64,
     pub min_inner_height: f64,
+    pub position: Option<(f64, f64)>,
     pub resizable: bool,
     pub fullscreen: bool,
     pub zoom_hotkeys_enabled: bool,
@@ -247,10 +405,11 @@ impl SecondaryWindowConfig {
         };
         Self {
             title: "Office Agentic",
-            inner_width: 1400.0,
-            inner_height: 900.0,
-            min_inner_width: 1000.0,
-            min_inner_height: 600.0,
+            inner_width: DEFAULT_WINDOW_WIDTH,
+            inner_height: DEFAULT_WINDOW_HEIGHT,
+            min_inner_width: SAFE_MIN_WINDOW_WIDTH,
+            min_inner_height: SAFE_MIN_WINDOW_HEIGHT,
+            position: None,
             resizable: true,
             fullscreen: false,
             zoom_hotkeys_enabled: false,
@@ -258,13 +417,22 @@ impl SecondaryWindowConfig {
             theme,
         }
     }
+
+    pub(crate) fn with_geometry(mut self, geometry: WindowGeometry) -> Self {
+        self.inner_width = geometry.width;
+        self.inner_height = geometry.height;
+        self.min_inner_width = geometry.min_width;
+        self.min_inner_height = geometry.min_height;
+        self.position = geometry.position;
+        self
+    }
 }
 
 pub(crate) fn apply_window_defaults<'a, R: Runtime, M: Manager<R>>(
     builder: WebviewWindowBuilder<'a, R, M>,
     config: &SecondaryWindowConfig,
 ) -> WebviewWindowBuilder<'a, R, M> {
-    builder
+    let builder = builder
         .title(config.title)
         .inner_size(config.inner_width, config.inner_height)
         .min_inner_size(config.min_inner_width, config.min_inner_height)
@@ -272,7 +440,12 @@ pub(crate) fn apply_window_defaults<'a, R: Runtime, M: Manager<R>>(
         .fullscreen(config.fullscreen)
         .zoom_hotkeys_enabled(config.zoom_hotkeys_enabled)
         .background_color(config.background_color)
-        .theme(config.theme)
+        .theme(config.theme);
+    if let Some((x, y)) = config.position {
+        builder.position(x, y)
+    } else {
+        builder
+    }
 }
 
 /// If a WebView does not acknowledge a quit request within this timeout its
@@ -422,16 +595,44 @@ where
     Ok(window)
 }
 
+fn resolve_secondary_window_geometry(
+    app: &tauri::AppHandle,
+    source_window: Option<&WebviewWindow>,
+) -> Option<WindowGeometry> {
+    let monitor = match source_window {
+        Some(window) => window
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| app.primary_monitor().ok().flatten()),
+        None => app.primary_monitor().ok().flatten(),
+    }?;
+    let (work_area, scale) = logical_work_area_from_monitor(&monitor)?;
+    let origin_logical = source_window
+        .and_then(|window| window.outer_position().ok())
+        .map(|position| (f64::from(position.x) / scale, f64::from(position.y) / scale));
+    Some(clamp_window_geometry(
+        work_area,
+        origin_logical,
+        WINDOW_CHROME_HEIGHT_RESERVE,
+    ))
+}
+
 pub(crate) fn create_document_window_with_label(
     app: &tauri::AppHandle,
     state: &AppState,
     label: &str,
+    source_window: Option<&WebviewWindow>,
 ) -> AppResult<WebviewWindow> {
     create_window_guarded(
         &state.window_guard,
         label,
         || {
-            let window_config = SecondaryWindowConfig::from_theme_preference(&state.theme.read());
+            let mut window_config =
+                SecondaryWindowConfig::from_theme_preference(&state.theme.read());
+            if let Some(geometry) = resolve_secondary_window_geometry(app, source_window) {
+                window_config = window_config.with_geometry(geometry);
+            }
             apply_window_defaults(
                 WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into())),
                 &window_config,
@@ -454,7 +655,7 @@ pub(crate) fn create_document_window(
     state: &AppState,
 ) -> AppResult<WebviewWindow> {
     let label = format!("document-{}", Uuid::new_v4());
-    create_document_window_with_label(app, state, &label)
+    create_document_window_with_label(app, state, &label, None)
 }
 
 #[tauri::command]
@@ -487,7 +688,7 @@ pub async fn app_window_new(
         })??;
         state.enqueue_startup_file(&label, child_grant);
     }
-    if let Err(error) = create_document_window_with_label(&app, &state, &label) {
+    if let Err(error) = create_document_window_with_label(&app, &state, &label, Some(&window)) {
         state.revoke_window(&label);
         return Err(error);
     }
@@ -725,10 +926,12 @@ where
 
 /// Shared finalization path for every guarded quit/restart: marks exit approved
 /// so `RunEvent::ExitRequested` lets termination proceed without recursion,
-/// revokes file grants/PTYs/agents for every open window, and invokes the final
-/// shell action (`exit(0)` or `request_restart()`).
+/// cancels all active agent runs across windows, revokes file grants/PTYs/agents
+/// for every open window, and invokes the final shell action (`exit(0)` or
+/// `request_restart()`).
 pub(crate) fn finalize_exit(app: &tauri::AppHandle, state: &AppState, mode: ExitMode) {
     state.window_guard.lock().approve_exit();
+    state.agent_runtime.cancel_all_runs();
     for label in app.webview_windows().keys() {
         state.revoke_window(label);
     }
@@ -865,6 +1068,47 @@ fn build_force_reload_url(current: &url::Url, nonce: &str) -> Option<url::Url> {
     Some(next)
 }
 
+fn cancel_quit_for_reloading_window_with_emitter<I, S, F>(
+    guard: &parking_lot::Mutex<crate::window_guard::WindowGuard>,
+    reloading_label: &str,
+    window_labels: I,
+    mut emit_cancel: F,
+) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    F: FnMut(&str),
+{
+    let cancelled = guard.lock().cancel_quit_if_participant(reloading_label);
+    if cancelled {
+        for label in window_labels {
+            let peer = label.as_ref();
+            if peer != reloading_label {
+                emit_cancel(peer);
+            }
+        }
+    }
+    cancelled
+}
+
+pub(crate) fn cancel_quit_for_reloading_window(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    reloading_label: &str,
+) -> bool {
+    let windows = app.webview_windows();
+    cancel_quit_for_reloading_window_with_emitter(
+        &state.window_guard,
+        reloading_label,
+        windows.keys().map(String::as_str),
+        |peer| {
+            if let Some(window) = windows.get(peer) {
+                let _ = window.emit_to(window.label(), QUIT_CANCEL_EVENT, ());
+            }
+        },
+    )
+}
+
 #[tauri::command]
 pub fn app_reload_confirmed(
     force: Option<bool>,
@@ -872,6 +1116,7 @@ pub fn app_reload_confirmed(
     state: State<'_, AppState>,
 ) -> AppResult<SuccessResult> {
     state.cleanup_window_runtime(window.label());
+    cancel_quit_for_reloading_window(window.app_handle(), &state, window.label());
     if force.unwrap_or(false) {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1285,28 +1530,83 @@ pub async fn app_startup_healthy(app: tauri::AppHandle) -> AppResult<SuccessResu
     Ok(success())
 }
 
-fn select_target_window_label<'a>(windows: &[(&'a str, bool)]) -> Option<&'a str> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TargetWindowCandidate<'a> {
+    label: &'a str,
+    is_focused: bool,
+    is_minimized: bool,
+}
+
+fn select_target_window_label<'a, S: AsRef<str>>(
+    windows: &[TargetWindowCandidate<'a>],
+    focus_mru: &[S],
+) -> Option<&'a str> {
     windows
         .iter()
-        .find(|(_, focused)| *focused)
-        .map(|(label, _)| *label)
+        .find(|candidate| candidate.is_focused)
+        .map(|candidate| candidate.label)
+        .or_else(|| {
+            focus_mru.iter().find_map(|label| {
+                let label = label.as_ref();
+                windows
+                    .iter()
+                    .find(|candidate| candidate.label == label && !candidate.is_minimized)
+                    .map(|candidate| candidate.label)
+            })
+        })
+        .or_else(|| {
+            focus_mru.iter().find_map(|label| {
+                let label = label.as_ref();
+                windows
+                    .iter()
+                    .find(|candidate| candidate.label == label)
+                    .map(|candidate| candidate.label)
+            })
+        })
         .or_else(|| {
             windows
                 .iter()
-                .find(|(label, _)| *label == "main")
-                .map(|(label, _)| *label)
+                .find(|candidate| candidate.label == "main")
+                .map(|candidate| candidate.label)
         })
-        .or_else(|| windows.iter().map(|(label, _)| *label).min())
+        .or_else(|| windows.iter().map(|candidate| candidate.label).min())
 }
 
 pub(crate) fn target_window(app: &tauri::AppHandle) -> Option<WebviewWindow> {
     let windows = app.webview_windows();
-    let candidates: Vec<(&str, bool)> = windows
+    if windows.is_empty() {
+        return None;
+    }
+    let focus_mru = app
+        .try_state::<AppState>()
+        .map(|state| state.window_guard.lock().focus_mru_snapshot())
+        .unwrap_or_default();
+    let candidates: Vec<TargetWindowCandidate<'_>> = windows
         .iter()
-        .map(|(label, window)| (label.as_str(), window.is_focused().unwrap_or(false)))
+        .map(|(label, window)| TargetWindowCandidate {
+            label: label.as_str(),
+            is_focused: window.is_focused().unwrap_or(false),
+            is_minimized: window.is_minimized().unwrap_or(false),
+        })
         .collect();
-    let chosen = select_target_window_label(&candidates)?;
+    let chosen = select_target_window_label(&candidates, &focus_mru)?;
     windows.get(chosen).cloned()
+}
+
+/// Notifies a single active window (preferring focused, then most-recently-focused
+/// non-minimized, then most-recently-focused, then `main`, then any open window)
+/// that new recovery notices are ready to drain, preventing background windows
+/// from racing to empty the shared notice queue.
+pub(crate) fn emit_recovery_notices(app: &tauri::AppHandle) {
+    let Some(window) = target_window(app) else {
+        return;
+    };
+    if let Err(error) = window.emit_to(window.label(), RECOVERY_NOTICES_EVENT, ()) {
+        log::warn!(
+            "Failed to emit {RECOVERY_NOTICES_EVENT} to window '{}': {error}",
+            window.label()
+        );
+    }
 }
 
 pub(crate) fn focus_window(window: &WebviewWindow) {
@@ -1450,7 +1750,9 @@ const MACOS_VIEW_MENU_ITEMS: &[NativeMenuItemSpec] = &[
     NativeMenuItemSpec {
         id: "force-reload",
         label: "Force Reload",
-        accelerator: Some("CmdOrCtrl+Alt+R"),
+        // Leave unbound natively so common custom shortcuts (e.g. Cmd+Alt+R
+        // for view.zoomReset) are not hijacked before reaching the renderer.
+        accelerator: None,
     },
     NativeMenuItemSpec {
         id: "reset-zoom",
@@ -1576,6 +1878,204 @@ pub(crate) fn build_application_menu(app: &tauri::AppHandle) -> tauri::Result<Me
         menu_builder = menu_builder.item(&built);
     }
     menu_builder.build()
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const SYNCABLE_NATIVE_MENU_IDS: &[&str] = &[
+    "open-file",
+    "save",
+    "save-as",
+    "print",
+    "reset-zoom",
+    "zoom-in",
+    "zoom-out",
+];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NativeMenuAcceleratorUpdate {
+    id: &'static str,
+    accelerator: Option<String>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_reserved_lifecycle_accelerator(accelerator: &str) -> bool {
+    accelerator.eq_ignore_ascii_case("CmdOrCtrl+Q")
+        || accelerator.eq_ignore_ascii_case("CmdOrCtrl+Shift+W")
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn normalize_native_menu_key(raw_key: &str) -> Option<String> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let normalized = match lower.as_str() {
+        " " | "space" | "spacebar" => "Space".to_owned(),
+        "+" | "plus" => "Plus".to_owned(),
+        "=" | "equal" | "equals" => "=".to_owned(),
+        "-" | "minus" => "-".to_owned(),
+        "tab" => "Tab".to_owned(),
+        "enter" | "return" => "Enter".to_owned(),
+        "esc" | "escape" => "Escape".to_owned(),
+        "backspace" => "Backspace".to_owned(),
+        "del" | "delete" => "Delete".to_owned(),
+        "home" => "Home".to_owned(),
+        "end" => "End".to_owned(),
+        "pageup" => "PageUp".to_owned(),
+        "pagedown" => "PageDown".to_owned(),
+        "up" | "arrowup" => "Up".to_owned(),
+        "down" | "arrowdown" => "Down".to_owned(),
+        "left" | "arrowleft" => "Left".to_owned(),
+        "right" | "arrowright" => "Right".to_owned(),
+        "insert" => "Insert".to_owned(),
+        _ if lower.starts_with('f')
+            && lower[1..]
+                .parse::<u8>()
+                .ok()
+                .is_some_and(|n| (1..=24).contains(&n)) =>
+        {
+            lower.to_ascii_uppercase()
+        }
+        _ if trimmed.chars().count() == 1 => trimmed.to_ascii_uppercase(),
+        _ => return None,
+    };
+    Some(normalized)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn normalize_native_menu_accelerator(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+
+    let (mods_str, key_str) = match trimmed.rfind('+') {
+        Some(pos) => {
+            let after = trimmed[pos + 1..].trim();
+            if after.is_empty() {
+                (trimmed[..pos].trim_end_matches('+'), "+")
+            } else {
+                (&trimmed[..pos], after)
+            }
+        }
+        None => ("", trimmed),
+    };
+
+    let mut cmd_or_ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+
+    if !mods_str.is_empty() {
+        for token in mods_str.split('+') {
+            let part = token.trim();
+            if part.is_empty() {
+                return None;
+            }
+            match part.to_ascii_lowercase().as_str() {
+                "cmdorctrl" | "commandorcontrol" | "ctrl" | "control" | "cmd" | "command"
+                | "meta" => {
+                    cmd_or_ctrl = true;
+                }
+                "alt" | "option" => {
+                    alt = true;
+                }
+                "shift" => {
+                    shift = true;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    let key = normalize_native_menu_key(key_str)?;
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
+    if cmd_or_ctrl {
+        parts.push("CmdOrCtrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    parts.push(&key);
+    let candidate = parts.join("+");
+    if is_reserved_lifecycle_accelerator(&candidate) {
+        return None;
+    }
+    Some(candidate)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn resolve_native_menu_accelerator_updates(
+    accelerators: &HashMap<String, Option<String>>,
+) -> Vec<NativeMenuAcceleratorUpdate> {
+    let mut updates = Vec::new();
+    for &id in SYNCABLE_NATIVE_MENU_IDS {
+        if let Some(raw) = accelerators.get(id) {
+            updates.push(NativeMenuAcceleratorUpdate {
+                id,
+                accelerator: normalize_native_menu_accelerator(raw.as_deref()),
+            });
+        }
+    }
+    updates
+}
+
+#[cfg(target_os = "macos")]
+fn collect_native_menu_items(
+    items: Vec<MenuItemKind<Wry>>,
+    out: &mut HashMap<String, MenuItem<Wry>>,
+) {
+    for kind in items {
+        match kind {
+            MenuItemKind::MenuItem(item) => {
+                out.insert(item.id().as_ref().to_owned(), item);
+            }
+            MenuItemKind::Submenu(submenu) => {
+                if let Ok(children) = submenu.items() {
+                    collect_native_menu_items(children, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tauri::command]
+pub fn sync_native_menu_accelerators(
+    accelerators: HashMap<String, Option<String>>,
+    app: tauri::AppHandle,
+) -> AppResult<SuccessResult> {
+    #[cfg(target_os = "macos")]
+    {
+        let updates = resolve_native_menu_accelerator_updates(&accelerators);
+        if let Some(menu) = app.menu() {
+            if let Ok(top_items) = menu.items() {
+                let mut by_id = HashMap::new();
+                collect_native_menu_items(top_items, &mut by_id);
+                for update in updates {
+                    if let Some(item) = by_id.get(update.id) {
+                        if let Err(error) = item.set_accelerator(update.accelerator.as_deref()) {
+                            log::warn!(
+                                "Failed to set macOS menu accelerator for '{}' to {:?}: {error}; clearing accelerator",
+                                update.id,
+                                update.accelerator
+                            );
+                            let _ = item.set_accelerator(None::<&str>);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (&accelerators, &app);
+    }
+    Ok(success())
 }
 
 #[cfg(target_os = "macos")]
@@ -2003,20 +2503,113 @@ mod tests {
     }
 
     #[test]
-    fn target_window_prefers_focused_then_main_then_any_open_window() {
+    fn select_target_window_label_prefers_focused_then_mru_then_main_then_lexicographical() {
+        let empty_mru: [&str; 0] = [];
+        let candidate = |label, is_focused, is_minimized| TargetWindowCandidate {
+            label,
+            is_focused,
+            is_minimized,
+        };
+
+        // Instantaneous focus always wins even when MRU has a different head.
         assert_eq!(
-            select_target_window_label(&[("main", false), ("document-2", true)]),
+            select_target_window_label(
+                &[
+                    candidate("main", false, false),
+                    candidate("document-2", true, false),
+                ],
+                &["main", "document-2"],
+            ),
             Some("document-2")
         );
+
+        // When no window is focused, skip minimized "main" in MRU and pick active "window-2".
         assert_eq!(
-            select_target_window_label(&[("document-2", false), ("main", false)]),
+            select_target_window_label(
+                &[
+                    candidate("main", false, true),
+                    candidate("window-2", false, false),
+                ],
+                &["main", "window-2"],
+            ),
+            Some("window-2")
+        );
+
+        // When all MRU windows are minimized, fall back to the newest surviving MRU entry.
+        assert_eq!(
+            select_target_window_label(
+                &[
+                    candidate("main", false, true),
+                    candidate("window-2", false, true),
+                ],
+                &["window-2", "main"],
+            ),
+            Some("window-2")
+        );
+
+        // After "main" is closed, "window-2" vs "window-10" routes by MRU instead of lexicographical order.
+        assert_eq!(
+            select_target_window_label(
+                &[
+                    candidate("window-10", false, false),
+                    candidate("window-2", false, false),
+                ],
+                &["window-2", "window-10"],
+            ),
+            Some("window-2")
+        );
+
+        // Destroyed windows are removed from WindowGuard MRU and never selected.
+        let mut guard = WindowGuard::default();
+        guard.note_window_focused("main");
+        guard.note_window_focused("window-10");
+        guard.note_window_focused("window-2");
+        assert_eq!(guard.note_window_destroyed("window-2"), None);
+        assert_eq!(
+            select_target_window_label(
+                &[
+                    candidate("main", false, false),
+                    candidate("window-10", false, false),
+                ],
+                &guard.focus_mru_snapshot(),
+            ),
+            Some("window-10")
+        );
+
+        // Stale MRU labels that are no longer open are safely skipped.
+        assert_eq!(
+            select_target_window_label(
+                &[
+                    candidate("document-2", false, false),
+                    candidate("main", false, false),
+                ],
+                &["closed-window"],
+            ),
+            Some("main")
+        );
+
+        // Empty MRU preserves fallback to "main", then lexicographical minimum, then None.
+        assert_eq!(
+            select_target_window_label(
+                &[
+                    candidate("document-2", false, false),
+                    candidate("main", false, false),
+                ],
+                &empty_mru,
+            ),
             Some("main")
         );
         assert_eq!(
-            select_target_window_label(&[("document-2", false), ("document-1", false)]),
+            select_target_window_label(
+                &[
+                    candidate("document-2", false, false),
+                    candidate("document-1", false, false),
+                ],
+                &empty_mru,
+            ),
             Some("document-1")
         );
-        assert_eq!(select_target_window_label(&[]), None);
+        assert_eq!(select_target_window_label(&[], &empty_mru), None);
     }
 
     #[test]
@@ -2149,6 +2742,211 @@ mod tests {
         let unknown = SecondaryWindowConfig::from_theme_preference("unexpected");
         assert_eq!(unknown.theme, None);
         assert_eq!(unknown.background_color, LIGHT_WINDOW_BACKGROUND);
+        assert_eq!(unknown.position, None);
+    }
+
+    #[test]
+    fn clamp_window_geometry_covers_five_display_dpi_matrix() {
+        let chrome = WINDOW_CHROME_HEIGHT_RESERVE;
+        let cases = [
+            (
+                "1920x1080@150%",
+                LogicalWorkArea {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1920.0 / 1.5,
+                    height: 680.0,
+                },
+                1264.0,
+                632.0,
+                1000.0,
+                600.0,
+            ),
+            (
+                "1920x1080@175%",
+                LogicalWorkArea {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1920.0 / 1.75,
+                    height: 577.0,
+                },
+                1920.0 / 1.75 - WINDOW_WORK_AREA_HORIZONTAL_MARGIN,
+                529.0,
+                1000.0,
+                529.0,
+            ),
+            (
+                "1366x768@125%",
+                LogicalWorkArea {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1366.0 / 1.25,
+                    height: 574.0,
+                },
+                1366.0 / 1.25 - WINDOW_WORK_AREA_HORIZONTAL_MARGIN,
+                526.0,
+                1000.0,
+                526.0,
+            ),
+            (
+                "1440x900 MBA",
+                LogicalWorkArea {
+                    x: 0.0,
+                    y: 25.0,
+                    width: 1440.0,
+                    height: 805.0,
+                },
+                1400.0,
+                757.0,
+                1000.0,
+                600.0,
+            ),
+            (
+                "4K 3840x2160@200%",
+                LogicalWorkArea {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1920.0,
+                    height: 1040.0,
+                },
+                1400.0,
+                900.0,
+                1000.0,
+                600.0,
+            ),
+        ];
+
+        for (label, work_area, expected_w, expected_h, expected_min_w, expected_min_h) in cases {
+            let geometry = clamp_window_geometry(work_area, None, chrome);
+            assert!(
+                (geometry.width - expected_w).abs() < 1e-6,
+                "{label}: expected width {expected_w}, got {}",
+                geometry.width
+            );
+            assert!(
+                (geometry.height - expected_h).abs() < 1e-6,
+                "{label}: expected height {expected_h}, got {}",
+                geometry.height
+            );
+            assert!(
+                (geometry.min_width - expected_min_w).abs() < 1e-6,
+                "{label}: expected min_width {expected_min_w}, got {}",
+                geometry.min_width
+            );
+            assert!(
+                (geometry.min_height - expected_min_h).abs() < 1e-6,
+                "{label}: expected min_height {expected_min_h}, got {}",
+                geometry.min_height
+            );
+            assert_eq!(geometry.position, None, "{label}: no origin => no position");
+            assert!(
+                geometry.width <= work_area.width,
+                "{label}: width {} must fit inside work_area.width {}",
+                geometry.width,
+                work_area.width
+            );
+            assert!(
+                geometry.min_width <= geometry.width,
+                "{label}: min_width must not exceed width"
+            );
+            assert!(
+                geometry.min_height <= geometry.height,
+                "{label}: min_height must not exceed height"
+            );
+            assert!(
+                geometry.min_height + chrome <= work_area.height + 1e-6,
+                "{label}: min_height ({}) + chrome ({chrome}) must fit work_area.height ({})",
+                geometry.min_height,
+                work_area.height
+            );
+            assert!(
+                geometry.height + chrome <= work_area.height + 1e-6,
+                "{label}: height ({}) + chrome ({chrome}) must fit work_area.height ({})",
+                geometry.height,
+                work_area.height
+            );
+        }
+    }
+
+    #[test]
+    fn clamp_window_geometry_cascades_and_clamps_within_target_monitor() {
+        let chrome = WINDOW_CHROME_HEIGHT_RESERVE;
+
+        // Secondary monitor to the right: normal cascade fits inside work area.
+        let right_monitor = LogicalWorkArea {
+            x: 1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1040.0,
+        };
+        let cascaded = clamp_window_geometry(right_monitor, Some((2000.0, 20.0)), chrome);
+        assert_eq!(
+            cascaded.position,
+            Some((2000.0 + WINDOW_CASCADE_OFFSET, 20.0 + WINDOW_CASCADE_OFFSET))
+        );
+
+        // Near bottom-right edge of right monitor: clamped inside right monitor work area.
+        let clamped_edge = clamp_window_geometry(right_monitor, Some((2500.0, 300.0)), chrome);
+        let (x, y) = clamped_edge.position.expect("clamped position");
+        assert!(x >= right_monitor.x);
+        assert!(x + clamped_edge.width <= right_monitor.x + right_monitor.width + 1e-6);
+        assert!(y >= right_monitor.y);
+        assert!(y + clamped_edge.height + chrome <= right_monitor.y + right_monitor.height + 1e-6);
+
+        // Secondary monitor to the left (negative logical X coordinates).
+        let left_monitor = LogicalWorkArea {
+            x: -1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1040.0,
+        };
+        let left_cascaded = clamp_window_geometry(left_monitor, Some((-1800.0, 40.0)), chrome);
+        assert_eq!(
+            left_cascaded.position,
+            Some((
+                -1800.0 + WINDOW_CASCADE_OFFSET,
+                40.0 + WINDOW_CASCADE_OFFSET
+            ))
+        );
+
+        // macOS 13" MBA with top menu bar offset (y = 25): stays below menu bar & above Dock.
+        let mba = LogicalWorkArea {
+            x: 0.0,
+            y: 25.0,
+            width: 1440.0,
+            height: 805.0,
+        };
+        let mba_cascaded = clamp_window_geometry(mba, Some((10.0, 25.0)), chrome);
+        assert_eq!(mba_cascaded.position, Some((38.0, 25.0)));
+
+        // Non-finite origin falls back to None.
+        let invalid_origin = clamp_window_geometry(right_monitor, Some((f64::NAN, 10.0)), chrome);
+        assert_eq!(invalid_origin.position, None);
+    }
+
+    #[test]
+    fn clamp_window_geometry_enforces_safe_floor_and_secondary_config_override() {
+        let tiny = LogicalWorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 500.0,
+            height: 360.0,
+        };
+        let geometry = clamp_window_geometry(tiny, Some((0.0, 0.0)), WINDOW_CHROME_HEIGHT_RESERVE);
+        assert_eq!(geometry.width, SAFE_MIN_WINDOW_WIDTH);
+        assert_eq!(geometry.height, SAFE_MIN_WINDOW_HEIGHT);
+        assert_eq!(geometry.min_width, SAFE_MIN_WINDOW_WIDTH);
+        assert_eq!(geometry.min_height, SAFE_MIN_WINDOW_HEIGHT);
+        assert_eq!(geometry.position, Some((0.0, 0.0)));
+
+        let config = SecondaryWindowConfig::from_theme_preference("dark").with_geometry(geometry);
+        assert_eq!(config.inner_width, SAFE_MIN_WINDOW_WIDTH);
+        assert_eq!(config.inner_height, SAFE_MIN_WINDOW_HEIGHT);
+        assert_eq!(config.min_inner_width, SAFE_MIN_WINDOW_WIDTH);
+        assert_eq!(config.min_inner_height, SAFE_MIN_WINDOW_HEIGHT);
+        assert_eq!(config.position, Some((0.0, 0.0)));
+        assert_eq!(config.theme, Some(Theme::Dark));
+        assert_eq!(config.background_color, DARK_WINDOW_BACKGROUND);
     }
 
     #[test]
@@ -2269,7 +3067,10 @@ mod tests {
             .iter()
             .find(|spec| spec.id == "force-reload")
             .expect("force-reload menu item must exist");
-        assert_eq!(force_reload.accelerator, Some("CmdOrCtrl+Alt+R"));
+        assert_eq!(
+            force_reload.accelerator, None,
+            "force-reload must not hardcode CmdOrCtrl+Alt+R so custom shortcuts can bind it"
+        );
         assert_eq!(
             route_menu_action("reload"),
             Some(MenuActionDispatch::Reload { force: false })
@@ -2352,6 +3153,68 @@ mod tests {
                 ("reset-zoom", Some("CmdOrCtrl+0")),
                 ("zoom-in", Some("CmdOrCtrl+=")),
                 ("zoom-out", Some("CmdOrCtrl+-")),
+            ]
+        );
+    }
+
+    #[test]
+    fn sync_native_menu_accelerator_mapping_normalizes_clears_and_protects_lifecycle_items() {
+        assert_eq!(
+            normalize_native_menu_accelerator(Some("Ctrl+Alt+r")),
+            Some("CmdOrCtrl+Alt+R".to_owned())
+        );
+        assert_eq!(
+            normalize_native_menu_accelerator(Some("CmdOrCtrl+=")),
+            Some("CmdOrCtrl+=".to_owned())
+        );
+        assert_eq!(
+            normalize_native_menu_accelerator(Some("Ctrl++")),
+            Some("CmdOrCtrl+Plus".to_owned())
+        );
+        assert_eq!(
+            normalize_native_menu_accelerator(Some("Ctrl+Shift+Space")),
+            Some("CmdOrCtrl+Shift+Space".to_owned())
+        );
+        assert_eq!(normalize_native_menu_accelerator(Some("   ")), None);
+        assert_eq!(normalize_native_menu_accelerator(None), None);
+        // Lifecycle accelerators (Cmd+Q / Cmd+Shift+W) must never be claimed by syncable items.
+        assert_eq!(normalize_native_menu_accelerator(Some("Ctrl+Q")), None);
+        assert_eq!(
+            normalize_native_menu_accelerator(Some("CmdOrCtrl+Shift+W")),
+            None
+        );
+
+        let mut payload = HashMap::new();
+        payload.insert("save".to_owned(), Some("Ctrl+Alt+S".to_owned()));
+        payload.insert("reset-zoom".to_owned(), Some("Ctrl+Alt+R".to_owned()));
+        payload.insert("zoom-in".to_owned(), None);
+        payload.insert("zoom-out".to_owned(), Some("".to_owned()));
+        // Non-syncable / lifecycle IDs must be ignored completely.
+        payload.insert("quit-app".to_owned(), None);
+        payload.insert("close-window".to_owned(), None);
+        payload.insert("force-reload".to_owned(), Some("Ctrl+Alt+R".to_owned()));
+        payload.insert("unknown-id".to_owned(), Some("Ctrl+K".to_owned()));
+
+        let updates = resolve_native_menu_accelerator_updates(&payload);
+        assert_eq!(
+            updates,
+            vec![
+                NativeMenuAcceleratorUpdate {
+                    id: "save",
+                    accelerator: Some("CmdOrCtrl+Alt+S".to_owned()),
+                },
+                NativeMenuAcceleratorUpdate {
+                    id: "reset-zoom",
+                    accelerator: Some("CmdOrCtrl+Alt+R".to_owned()),
+                },
+                NativeMenuAcceleratorUpdate {
+                    id: "zoom-in",
+                    accelerator: None,
+                },
+                NativeMenuAcceleratorUpdate {
+                    id: "zoom-out",
+                    accelerator: None,
+                },
             ]
         );
     }
@@ -2652,5 +3515,39 @@ mod tests {
             Some(ExitMode::Restart),
             "upgraded quit flow must finalize in Restart mode"
         );
+    }
+
+    #[test]
+    fn cancel_quit_for_reloading_window_broadcasts_cancel_only_to_peers() {
+        let guard = Mutex::new(WindowGuard::default());
+        assert!(guard.lock().arm_quit(["main", "doc-1", "doc-2"]).is_some());
+        assert!(guard.lock().ack_quit("main"));
+
+        let mut notified = Vec::new();
+        let cancelled = cancel_quit_for_reloading_window_with_emitter(
+            &guard,
+            "main",
+            ["main", "doc-1", "doc-2"],
+            |peer| {
+                assert!(
+                    guard.try_lock().is_some(),
+                    "window_guard lock must be released before emitting quit-cancel"
+                );
+                notified.push(peer.to_owned());
+            },
+        );
+        assert!(cancelled);
+        assert!(!guard.lock().is_quit_armed());
+        assert_eq!(notified, vec!["doc-1".to_owned(), "doc-2".to_owned()]);
+
+        // Calling again after disarm must be a no-op with zero broadcasts.
+        notified.clear();
+        assert!(!cancel_quit_for_reloading_window_with_emitter(
+            &guard,
+            "main",
+            ["main", "doc-1", "doc-2"],
+            |peer| notified.push(peer.to_owned()),
+        ));
+        assert!(notified.is_empty());
     }
 }

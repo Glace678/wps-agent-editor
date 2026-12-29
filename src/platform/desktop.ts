@@ -6,6 +6,7 @@ import type {
   DesktopApi,
   DesktopChannel,
   DesktopPlatform,
+  DocumentExternalChangePayload,
   DocumentsApi,
   FileClipboardResult,
   FileHistoryRestoreResult,
@@ -23,6 +24,7 @@ import type {
   PreparedWordDocument,
   ProcessApi,
   ProvidersApi,
+  SaveDocumentOptions,
   SaveDocumentResult,
   SystemFontFace,
   TerminalEvent,
@@ -38,7 +40,6 @@ import type {
   PresentationEditResponseMetadata,
   TerminalStartResult,
 } from '@/types/generated'
-import { notifyFileMutated, setBackendIdleCacheEvictor } from '@/lib/cache-lifecycle'
 import { AppError } from './app-error'
 import { base64ToBytes, decodeWae1, encodeWae1, toUint8Array } from './binary'
 import { DESKTOP_COMMANDS } from './commands'
@@ -270,6 +271,30 @@ function detectPlatform(): DesktopPlatform {
 
 const platform = detectPlatform()
 
+export type DesktopFileMutationListener = (filePath: string) => void
+
+const desktopFileMutationListeners = new Set<DesktopFileMutationListener>()
+
+export function subscribeDesktopFileMutation(listener: DesktopFileMutationListener): () => void {
+  desktopFileMutationListeners.add(listener)
+  return () => {
+    desktopFileMutationListeners.delete(listener)
+  }
+}
+
+function emitDesktopFileMutation(filePath: string): void {
+  if (!filePath) {
+    return
+  }
+  for (const listener of [...desktopFileMutationListeners]) {
+    try {
+      listener(filePath)
+    } catch (error: unknown) {
+      console.error('[desktop] file mutation listener failed:', error)
+    }
+  }
+}
+
 const files: FilesApi = {
   async list(dirPath) {
     const value = await invokeDesktop<unknown>(DESKTOP_COMMANDS.files.list, accessArgs(dirPath))
@@ -380,11 +405,11 @@ const files: FilesApi = {
     )
     if (result.success) {
       forgetFileGrant(filePath)
-      notifyFileMutated(filePath)
+      emitDesktopFileMutation(filePath)
     }
     const normalized = fileMutationResult(result, 'files.rename')
     if (normalized.success && normalized.path && normalized.path !== filePath) {
-      notifyFileMutated(normalized.path)
+      emitDesktopFileMutation(normalized.path)
     }
     return normalized
   },
@@ -395,7 +420,7 @@ const files: FilesApi = {
     )
     if (result.success) {
       forgetFileGrant(filePath)
-      notifyFileMutated(filePath)
+      emitDesktopFileMutation(filePath)
     }
     return fileMutationResult(result, 'files.delete')
   },
@@ -454,7 +479,7 @@ const files: FilesApi = {
       throw new AppError({ code: 'invalid-response', message: 'files.historyRestore returned invalid data', details: value })
     }
     if (value.success) {
-      notifyFileMutated(filePath)
+      emitDesktopFileMutation(filePath)
     }
     const historyWarning = extractHistoryWarning(value)
     const result: FileHistoryRestoreResult = {
@@ -556,7 +581,37 @@ function extractHistoryWarning(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined
 }
 
-async function saveBinary(filePath: string, data: Parameters<DocumentsApi['saveBinary']>[1]): Promise<SaveDocumentResult> {
+const DOCUMENT_EXTERNAL_CHANGE_EVENT = 'document:external-change'
+
+function isDocumentExternalChangePayload(value: unknown): value is DocumentExternalChangePayload {
+  if (!isRecord(value)) {
+    return false
+  }
+  if (typeof value.path !== 'string' || typeof value.sourceWindow !== 'string' || typeof value.source !== 'string') {
+    return false
+  }
+  if (value.action !== undefined && typeof value.action !== 'string') {
+    return false
+  }
+  return true
+}
+
+export function subscribeDocumentExternalChange(
+  callback: (payload: DocumentExternalChangePayload) => void,
+): () => void {
+  return subscribeDesktopEvent<unknown>(DOCUMENT_EXTERNAL_CHANGE_EVENT, (raw) => {
+    if (!isDocumentExternalChangePayload(raw)) {
+      return
+    }
+    callback(raw)
+  })
+}
+
+async function saveBinary(
+  filePath: string,
+  data: Parameters<DocumentsApi['saveBinary']>[1],
+  options?: SaveDocumentOptions,
+): Promise<SaveDocumentResult> {
   const bytes = toUint8Array(data)
   const grantId = getFileGrantId(filePath)
   if (!grantId) {
@@ -567,6 +622,13 @@ async function saveBinary(filePath: string, data: Parameters<DocumentsApi['saveB
     })
   }
   const headers: Record<string, string> = { 'x-wae-grant-id': grantId }
+  if (options?.expectedBaseline) {
+    headers['x-wae-expected-modified-at'] = String(Math.trunc(options.expectedBaseline.modifiedAtMs))
+    headers['x-wae-expected-size'] = String(Math.trunc(options.expectedBaseline.size))
+  }
+  if (options?.forceOverwrite === true) {
+    headers['x-wae-force-overwrite'] = 'true'
+  }
   const value = await desktopTransport.invoke<unknown>(DESKTOP_COMMANDS.documents.saveBinary, bytes, { headers })
   if (value !== null && value !== undefined) {
     if (!isRecord(value) || typeof value.success !== 'boolean') {
@@ -585,6 +647,19 @@ function pngDataUrlBytes(dataUrl: string): Uint8Array {
     throw new AppError({ code: 'invalid-argument', message: 'Expected a base64 PNG data URL' })
   }
   return base64ToBytes(match[1], MAX_PNG_DATA_URL_BYTES)
+}
+
+let openFilesSyncSeq = 0
+
+function nextOpenFilesSyncSeq(seq?: number): number {
+  if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0) {
+    if (seq > openFilesSyncSeq) {
+      openFilesSyncSeq = seq
+    }
+    return seq
+  }
+  openFilesSyncSeq += 1
+  return openFilesSyncSeq
 }
 
 const documents: DocumentsApi = {
@@ -642,10 +717,23 @@ const documents: DocumentsApi = {
       data: metadata.hasData === true ? payload : undefined,
     } as Awaited<ReturnType<DocumentsApi['editPresentation']>>
   },
-  async saveText(filePath, text, encoding) {
+  async saveText(filePath, text, encoding, options) {
+    const expectedBaseline = options?.expectedBaseline
+      ? {
+          modifiedAtMs: Math.trunc(options.expectedBaseline.modifiedAtMs),
+          size: Math.trunc(options.expectedBaseline.size),
+        }
+      : undefined
+    const forceOverwrite = options?.forceOverwrite === true ? true : undefined
     const value = await invokeDesktop<unknown>(
       DESKTOP_COMMANDS.documents.saveText,
-      { ...accessArgs(filePath), text, encoding },
+      {
+        ...accessArgs(filePath),
+        text,
+        encoding,
+        expectedBaseline,
+        forceOverwrite,
+      },
     )
     // Backend resolves to `{ success: true, historyWarning?: string }` (commands/documents.rs).
     if (!isRecord(value) || typeof value.success !== 'boolean') {
@@ -686,21 +774,23 @@ const documents: DocumentsApi = {
       pngDataUrlBytes(dataUrl),
     )
   },
-  async setCurrentFile(filePath) {
+  async setCurrentFile(filePath, seq) {
+    const nextSeq = nextOpenFilesSyncSeq(seq)
     const value = await invokeDesktop<unknown>(
       DESKTOP_COMMANDS.documents.setCurrentFile,
-      filePath ? accessArgs(filePath) : { path: null },
+      filePath ? { ...accessArgs(filePath), seq: nextSeq } : { path: null, seq: nextSeq },
     )
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'documents.setCurrentFile returned invalid data', details: value })
     }
     return { success: value.success }
   },
-  async setOpenFiles(filePaths) {
+  async setOpenFiles(filePaths, seq) {
     const files = filePaths.map(accessArgs)
+    const nextSeq = nextOpenFilesSyncSeq(seq)
     const value = await invokeDesktop<unknown>(
       DESKTOP_COMMANDS.documents.setOpenFiles,
-      { files },
+      { files, seq: nextSeq },
     )
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'documents.setOpenFiles returned invalid data', details: value })
@@ -719,10 +809,12 @@ const documents: DocumentsApi = {
   },
 }
 
-setBackendIdleCacheEvictor(() => {
-  if (!isTauriAvailable()) return
+export function evictDesktopBackendIdleCaches(): Promise<{ success: boolean }> | undefined {
+  if (!isTauriAvailable()) {
+    return undefined
+  }
   return documents.evictIdleCaches()
-})
+}
 
 const agents: AgentsApi = {
   list: async () => {
@@ -1163,6 +1255,13 @@ const app: AppApi = {
     await invokeDesktop(
       DESKTOP_COMMANDS.app.performMenuAction,
       { action },
+    )
+    return { success: true }
+  },
+  async syncNativeMenuAccelerators(accelerators) {
+    await invokeDesktop(
+      DESKTOP_COMMANDS.app.syncNativeMenuAccelerators,
+      { accelerators },
     )
     return { success: true }
   },
