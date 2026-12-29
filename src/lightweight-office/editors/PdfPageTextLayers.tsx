@@ -252,6 +252,43 @@ export function PdfMatchHighlightLayer({
   )
 }
 
+export function PdfLocateHighlightLayer({
+  pageIndex,
+  rects,
+  rotation,
+}: {
+  pageIndex: number
+  rects: readonly PdfNormalizedRect[]
+  rotation: PdfRotation
+}) {
+  if (rects.length === 0) {
+    return null
+  }
+  return (
+    <div
+      className="pointer-events-none absolute inset-0"
+      data-testid={`pdf-locate-highlight-${pageIndex}`}
+    >
+      {rects.map((rect, rectIndex) => {
+        const viewRect = pdfCanonicalToViewRect(rect, rotation)
+        return (
+          <div
+            key={`locate-${pageIndex}-${rectIndex}`}
+            data-pdf-locate-highlight="true"
+            className="absolute rounded-[2px] bg-sky-400/35 ring-2 ring-sky-500/85"
+            style={{
+              left: `${viewRect.x * 100}%`,
+              top: `${viewRect.y * 100}%`,
+              width: `${viewRect.width * 100}%`,
+              height: `${viewRect.height * 100}%`,
+            }}
+          />
+        )
+      })}
+    </div>
+  )
+}
+
 export function PdfBodyEditLayer({ pageIndex, paragraphs, textEntryVisible, interactive = true, hint, onStart }: {
   pageIndex: number
   paragraphs: PdfTextParagraph[]
