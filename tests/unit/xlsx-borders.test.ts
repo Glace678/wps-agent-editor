@@ -5,7 +5,6 @@ import ExcelJS from 'exceljs'
 import type { Sheet } from '@fortune-sheet/core'
 import {
   applyFortuneBorders,
-  collectFortuneBorderInfo,
   createFortuneBorderConverter,
   type FortuneBorderInfoEntry,
 } from '../../src/lightweight-office/utils/xlsx-borders'
@@ -92,7 +91,7 @@ test('createFortuneBorderConverter shares immutable side references across same 
   assert.ok(!Object.isFrozen(entryA.value.t))
 })
 
-test('collectFortuneBorderInfo and applyFortuneBorders preserve border fidelity and null clearing', () => {
+test('createFortuneBorderConverter and applyFortuneBorders preserve border fidelity and null clearing', () => {
   const sourceWb = new ExcelJS.Workbook()
   const sourceWs = sourceWb.addWorksheet('Borders')
 
@@ -121,7 +120,14 @@ test('collectFortuneBorderInfo and applyFortuneBorders preserve border fidelity 
   partialCell.value = 'partial'
   partialCell.border = { top: { style: 'medium', color: { argb: 'FF00AA00' } } }
 
-  const borderInfo = collectFortuneBorderInfo(sourceWs, [])
+  const convert = createFortuneBorderConverter([])
+  const borderInfo: FortuneBorderInfoEntry[] = []
+  sourceWs.eachRow((row, rowNumber) => {
+    row.eachCell((cell, colNumber) => {
+      const entry = convert(cell.border, rowNumber - 1, colNumber - 1)
+      if (entry) borderInfo.push(entry)
+    })
+  })
   assert.equal(borderInfo.length, 7)
 
   const first = asCellEntry(borderInfo[0])

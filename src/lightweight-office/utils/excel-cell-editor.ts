@@ -91,6 +91,50 @@ function findExcelEditorTextPoint(editor: HTMLElement, offset: number) {
     : null
 }
 
+type TextNodeRange = {
+  node: Text
+  start: number
+  end: number
+}
+
+type InlineColorStyle = {
+  value: string
+  priority: string
+}
+
+function createColoredTextSpan(text: string, color: string, priority = '') {
+  const span = document.createElement('span')
+  span.dir = 'auto'
+  span.style.setProperty('color', color, priority)
+  span.textContent = text
+  return span
+}
+
+function findClosestColoredSpan(node: Node, editor: HTMLElement): HTMLElement | null {
+  let element = node.parentElement
+  while (element && element !== editor) {
+    if (element.tagName === 'SPAN' && element.style.getPropertyValue('color')) {
+      return element
+    }
+    element = element.parentElement
+  }
+  return null
+}
+
+function collectColoredAncestorSpans(
+  node: Node,
+  editor: HTMLElement,
+  target: Set<HTMLElement>,
+) {
+  let element = node.parentElement
+  while (element && element !== editor) {
+    if (element.tagName === 'SPAN' && element.style.getPropertyValue('color')) {
+      target.add(element)
+    }
+    element = element.parentElement
+  }
+}
+
 export function applyExcelFontColorToEditorTextSelection(
   shell: HTMLElement,
   snapshot: ExcelCellEditorTextSelection,
@@ -100,73 +144,103 @@ export function applyExcelFontColorToEditorTextSelection(
   if (!editor || snapshot.start < 0 || snapshot.start >= snapshot.end) return false
 
   const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT)
-  const textNodes: Text[] = []
-  let node: Node | null
-  while ((node = walker.nextNode())) textNodes.push(node as Text)
-
-  type TextRun = { text: string; style: string }
-  const runs: TextRun[] = []
+  const textRanges: TextNodeRange[] = []
   let consumed = 0
-  for (const textNode of textNodes) {
-    const text = textNode.data
-    const nodeStart = consumed
-    const nodeEnd = nodeStart + text.length
-    consumed = nodeEnd
-    if (!text) continue
-
-    const inheritedStyle = document.createElement('span').style
-    const ancestors: HTMLElement[] = []
-    let element = textNode.parentElement
-    while (element && element !== editor) {
-      ancestors.push(element)
-      element = element.parentElement
-    }
-    for (const ancestor of ancestors.reverse()) {
-      for (const property of Array.from(ancestor.style)) {
-        inheritedStyle.setProperty(
-          property,
-          ancestor.style.getPropertyValue(property),
-          ancestor.style.getPropertyPriority(property),
-        )
-      }
-    }
-
-    const cuts = [0, text.length]
-    if (snapshot.start > nodeStart && snapshot.start < nodeEnd) {
-      cuts.push(snapshot.start - nodeStart)
-    }
-    if (snapshot.end > nodeStart && snapshot.end < nodeEnd) {
-      cuts.push(snapshot.end - nodeStart)
-    }
-    cuts.sort((left, right) => left - right)
-
-    for (let index = 0; index < cuts.length - 1; index += 1) {
-      const from = cuts[index]
-      const to = cuts[index + 1]
-      if (from === to) continue
-      const style = document.createElement('span').style
-      style.cssText = inheritedStyle.cssText
-      const pieceStart = nodeStart + from
-      const pieceEnd = nodeStart + to
-      if (pieceStart >= snapshot.start && pieceEnd <= snapshot.end) {
-        if (color) style.color = color
-        else style.removeProperty('color')
-      }
-      const run = { text: text.slice(from, to), style: style.cssText }
-      const previous = runs[runs.length - 1]
-      if (previous?.style === run.style) previous.text += run.text
-      else runs.push(run)
+  let node: Node | null
+  while ((node = walker.nextNode())) {
+    const textNode = node as Text
+    const start = consumed
+    const end = start + textNode.data.length
+    consumed = end
+    if (textNode.data.length > 0) {
+      textRanges.push({ node: textNode, start, end })
     }
   }
-  if (snapshot.end > consumed || runs.length === 0) return false
+  if (consumed === 0 || snapshot.end > consumed) return false
 
-  editor.replaceChildren(...runs.map((run) => {
-    const span = document.createElement('span')
-    span.dir = 'auto'
-    span.style.cssText = run.style
-    span.textContent = run.text
-    return span
-  }))
+  if (color) {
+    for (const { node: textNode, start, end } of textRanges) {
+      if (end <= snapshot.start || start >= snapshot.end) continue
+      const text = textNode.data
+      const selStart = Math.max(0, snapshot.start - start)
+      const selEnd = Math.min(text.length, snapshot.end - start)
+      if (selStart >= selEnd) continue
+
+      const parent = textNode.parentElement
+      if (
+        selStart === 0
+        && selEnd === text.length
+        && parent
+        && parent !== editor
+        && parent.tagName === 'SPAN'
+        && parent.childNodes.length === 1
+      ) {
+        parent.style.setProperty('color', color)
+        continue
+      }
+
+      const fragment = document.createDocumentFragment()
+      if (selStart > 0) fragment.appendChild(document.createTextNode(text.slice(0, selStart)))
+      fragment.appendChild(createColoredTextSpan(text.slice(selStart, selEnd), color))
+      if (selEnd < text.length) fragment.appendChild(document.createTextNode(text.slice(selEnd)))
+      textNode.parentNode?.replaceChild(fragment, textNode)
+    }
+  } else {
+    const clearedSpans = new Set<HTMLElement>()
+    for (const { node: textNode, start, end } of textRanges) {
+      if (end <= snapshot.start || start >= snapshot.end) continue
+      collectColoredAncestorSpans(textNode, editor, clearedSpans)
+    }
+
+    if (clearedSpans.size > 0) {
+      const preservedColors = new Map<Text, InlineColorStyle>()
+      for (const { node: textNode } of textRanges) {
+        const closestSpan = findClosestColoredSpan(textNode, editor)
+        if (closestSpan && clearedSpans.has(closestSpan)) {
+          preservedColors.set(textNode, {
+            value: closestSpan.style.getPropertyValue('color'),
+            priority: closestSpan.style.getPropertyPriority('color'),
+          })
+        }
+      }
+
+      for (const span of clearedSpans) {
+        span.style.removeProperty('color')
+      }
+
+      for (const { node: textNode, start, end } of textRanges) {
+        const preserved = preservedColors.get(textNode)
+        if (!preserved) continue
+
+        if (end <= snapshot.start || start >= snapshot.end) {
+          textNode.parentNode?.replaceChild(
+            createColoredTextSpan(textNode.data, preserved.value, preserved.priority),
+            textNode,
+          )
+          continue
+        }
+
+        const text = textNode.data
+        const selStart = Math.max(0, snapshot.start - start)
+        const selEnd = Math.min(text.length, snapshot.end - start)
+        if (selStart === 0 && selEnd === text.length) continue
+
+        const fragment = document.createDocumentFragment()
+        if (selStart > 0) {
+          fragment.appendChild(
+            createColoredTextSpan(text.slice(0, selStart), preserved.value, preserved.priority),
+          )
+        }
+        fragment.appendChild(document.createTextNode(text.slice(selStart, selEnd)))
+        if (selEnd < text.length) {
+          fragment.appendChild(
+            createColoredTextSpan(text.slice(selEnd), preserved.value, preserved.priority),
+          )
+        }
+        textNode.parentNode?.replaceChild(fragment, textNode)
+      }
+    }
+  }
 
   const start = findExcelEditorTextPoint(editor, snapshot.start)
   const end = findExcelEditorTextPoint(editor, snapshot.end)

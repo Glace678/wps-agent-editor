@@ -8,10 +8,14 @@
  * Run: TSX_TSCONFIG_PATH=tsconfig.web.json node --import tsx scripts/test-file-tree-hover-windowing.mjs
  */
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import { createRequire } from 'node:module'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
 
 const require = createRequire(import.meta.url)
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 function createMockEnvironment() {
   const dom = new JSDOM('<div id="scroll-host" style="overflow-y: auto;"><div id="root"></div></div>', {
@@ -264,7 +268,7 @@ function setElementBox(el, { clientHeight, scrollTop = 0 }) {
   el.scrollTop = scrollTop
 }
 
-function makeEntries(dirCount, fileCount) {
+function makeEntries(dirCount, fileCount, rootDir = '/workspace') {
   const entries = []
   const max = Math.max(dirCount, fileCount)
   // Interleave dirs and files to prove FileTree keeps directories before files.
@@ -272,14 +276,14 @@ function makeEntries(dirCount, fileCount) {
     if (i < fileCount) {
       entries.push({
         name: `file-${String(i).padStart(4, '0')}.txt`,
-        path: `/workspace/file-${String(i).padStart(4, '0')}.txt`,
+        path: `${rootDir}/file-${String(i).padStart(4, '0')}.txt`,
         isDirectory: false,
       })
     }
     if (i < dirCount) {
       entries.push({
         name: `dir-${String(i).padStart(4, '0')}`,
-        path: `/workspace/dir-${String(i).padStart(4, '0')}`,
+        path: `${rootDir}/dir-${String(i).padStart(4, '0')}`,
         isDirectory: true,
       })
     }
@@ -411,7 +415,7 @@ async function main() {
       }
     })
 
-    await test('FileTree falls back to rendering all rows for <=80 entries or clientHeight === 0', async () => {
+    await test('FileTree renders all rows for <=80 entries and preserves estimated windowing on 0-height mount until non-zero resize', async () => {
       root = createRoot(env.rootHost)
       try {
         // Case A: 80 entries (at threshold) -> renders all 80 rows.
@@ -425,7 +429,7 @@ async function main() {
         })
         assert.equal(env.rootHost.querySelectorAll('button').length, 80)
 
-        // Case B: 120 entries but clientHeight === 0 -> falls back to all 120 rows.
+        // Case B: 120 entries with clientHeight === 0 -> stays bounded via estimated viewport height.
         setElementBox(env.scrollHost, { clientHeight: 0, scrollTop: 0 })
         await act(async () => {
           root.render(createElement(FileTree, {
@@ -434,7 +438,190 @@ async function main() {
             onOpenDir() {},
           }))
         })
-        assert.equal(env.rootHost.querySelectorAll('button').length, 120)
+        const zeroHeightButtons = env.rootHost.querySelectorAll('button')
+        assert.ok(
+          zeroHeightButtons.length > 0 && zeroHeightButtons.length <= 40,
+          `expected bounded estimated window (<=40 rows) on clientHeight === 0, got ${zeroHeightButtons.length}`,
+        )
+
+        // When container becomes visible (positive clientHeight), ResizeObserver cleanly resyncs.
+        setElementBox(env.scrollHost, { clientHeight: 360, scrollTop: 0 })
+        await act(async () => {
+          env.triggerResizeObservers()
+          env.flushAnimationFrames()
+        })
+        const measuredButtons = env.rootHost.querySelectorAll('button')
+        assert.equal(
+          measuredButtons.length,
+          18,
+          `expected resynced window for 360px viewport (10 visible + 8 overscan = 18 rows), got ${measuredButtons.length}`,
+        )
+
+        // Subsequent positive growth still resyncs cleanly.
+        setElementBox(env.scrollHost, { clientHeight: 720, scrollTop: 0 })
+        await act(async () => {
+          env.triggerResizeObservers()
+          env.flushAnimationFrames()
+        })
+        const expandedButtons = env.rootHost.querySelectorAll('button')
+        assert.equal(
+          expandedButtons.length,
+          28,
+          `expected expanded window for 720px viewport (20 visible + 8 overscan = 28 rows), got ${expandedButtons.length}`,
+        )
+      } finally {
+        await act(async () => {
+          root.unmount()
+        })
+        root = null
+      }
+    })
+
+    await test('FileTree retains exactly one mounted tabIndex=0 stop when active row scrolls out of window and handles empty folders', async () => {
+      setElementBox(env.scrollHost, { clientHeight: 360, scrollTop: 0 })
+      root = createRoot(env.rootHost)
+      try {
+        const entries = makeEntries(200, 800)
+        await act(async () => {
+          root.render(createElement(FileTree, {
+            entries,
+            directoryKey: '/workspace',
+            onOpenFile() {},
+            onOpenDir() {},
+          }))
+        })
+
+        // Initially row 0 is the sole roving tab stop.
+        let tabStops = [...env.rootHost.querySelectorAll('button[role="treeitem"][tabindex="0"]')]
+        assert.equal(tabStops.length, 1, 'expected exactly one tabIndex=0 treeitem on initial mount')
+        assert.equal(tabStops[0].getAttribute('data-file-tree-index'), '0')
+
+        // Scroll row 0 far out of the visible window (window starts at 192).
+        env.scrollHost.scrollTop = 7200
+        await act(async () => {
+          env.scrollHost.dispatchEvent(new env.window.Event('scroll'))
+          env.flushAnimationFrames()
+        })
+
+        tabStops = [...env.rootHost.querySelectorAll('button[role="treeitem"][tabindex="0"]')]
+        assert.equal(
+          tabStops.length,
+          1,
+          `expected exactly one mounted tabIndex=0 treeitem after scrolling active row above window, got ${tabStops.length}`,
+        )
+        assert.equal(tabStops[0].getAttribute('data-file-tree-index'), '192')
+
+        // Focus a deep row (index 205), then scroll back to top so row 205 is below the visible window [0, 18).
+        const row205 = env.rootHost.querySelector('button[data-file-tree-index="205"]')
+        assert.ok(row205, 'expected row 205 to be mounted in scrolled window')
+        await act(async () => {
+          row205.focus()
+        })
+        tabStops = [...env.rootHost.querySelectorAll('button[role="treeitem"][tabindex="0"]')]
+        assert.equal(tabStops.length, 1)
+        assert.equal(tabStops[0].getAttribute('data-file-tree-index'), '205')
+
+        env.scrollHost.scrollTop = 0
+        await act(async () => {
+          env.scrollHost.dispatchEvent(new env.window.Event('scroll'))
+          env.flushAnimationFrames()
+        })
+
+        tabStops = [...env.rootHost.querySelectorAll('button[role="treeitem"][tabindex="0"]')]
+        assert.equal(
+          tabStops.length,
+          1,
+          `expected exactly one mounted tabIndex=0 treeitem after scrolling active row below window, got ${tabStops.length}`,
+        )
+        assert.equal(tabStops[0].getAttribute('data-file-tree-index'), '17')
+
+        // Empty folder renders placeholder without any out-of-bounds treeitems.
+        await act(async () => {
+          root.render(createElement(FileTree, {
+            entries: [],
+            directoryKey: '/workspace/empty',
+            onOpenFile() {},
+            onOpenDir() {},
+          }))
+        })
+        assert.equal(env.rootHost.querySelectorAll('button[role="treeitem"]').length, 0)
+        assert.ok(env.rootHost.querySelector('p'), 'expected empty folder placeholder paragraph')
+      } finally {
+        await act(async () => {
+          root.unmount()
+        })
+        root = null
+      }
+    })
+
+    await test('FileTree resyncs window and resets activeIndex on equal-length directory switch and FileManager resets scrollTop', async () => {
+      setElementBox(env.scrollHost, { clientHeight: 360, scrollTop: 0 })
+      root = createRoot(env.rootHost)
+      try {
+        const dirAEntries = makeEntries(100, 400, '/workspace/dir-a')
+        const dirBEntries = makeEntries(100, 400, '/workspace/dir-b')
+        assert.equal(dirAEntries.length, dirBEntries.length)
+
+        await act(async () => {
+          root.render(createElement(FileTree, {
+            entries: dirAEntries,
+            directoryKey: '/workspace/dir-a',
+            onOpenFile() {},
+            onOpenDir() {},
+          }))
+        })
+
+        // Scroll deep into dir-a and focus row 200.
+        env.scrollHost.scrollTop = 7200
+        await act(async () => {
+          env.scrollHost.dispatchEvent(new env.window.Event('scroll'))
+          env.flushAnimationFrames()
+        })
+        const row200 = env.rootHost.querySelector('button[data-file-tree-index="200"]')
+        assert.ok(row200, 'expected row 200 to be mounted in dir-a')
+        await act(async () => {
+          row200.focus()
+        })
+
+        // Switch to equal-length dir-b with scrollTop reset to 0 (as FileManager.loadDir does).
+        env.scrollHost.scrollTop = 0
+        await act(async () => {
+          root.render(createElement(FileTree, {
+            entries: dirBEntries,
+            directoryKey: '/workspace/dir-b',
+            onOpenFile() {},
+            onOpenDir() {},
+          }))
+        })
+
+        const mountedAfterSwitch = [...env.rootHost.querySelectorAll('button[role="treeitem"]')]
+        assert.ok(mountedAfterSwitch.length > 0, 'expected mounted rows after equal-length directory switch')
+        assert.equal(
+          mountedAfterSwitch[0].getAttribute('data-file-tree-index'),
+          '0',
+          'expected viewport window to resync to index 0 on equal-length directory switch',
+        )
+        assert.equal(
+          mountedAfterSwitch[0].getAttribute('tabindex'),
+          '0',
+          'expected activeIndex to reset to 0 on directory switch',
+        )
+        assert.equal(
+          env.rootHost.querySelectorAll('button[role="treeitem"][tabindex="0"]').length,
+          1,
+          'expected exactly one tabIndex=0 treeitem after directory switch',
+        )
+
+        // Verify FileManager wires browseScrollRef, directoryKey={currentDir}, and conditional scrollTop reset.
+        const fileManagerSource = fs.readFileSync(
+          path.join(repoRoot, 'src/components/file-manager/FileManager.tsx'),
+          'utf8',
+        )
+        assert.match(fileManagerSource, /const browseScrollRef = useRef<HTMLDivElement>\(null\)/)
+        assert.match(fileManagerSource, /<div\s+ref=\{browseScrollRef\}[^>]*overflow-y-auto/)
+        assert.match(fileManagerSource, /<FileTree[\s\S]*?directoryKey=\{currentDir\}/)
+        assert.match(fileManagerSource, /sameDirectoryPath\(previousDir,\s*dir\)/)
+        assert.match(fileManagerSource, /browseScrollRef\.current\.scrollTop\s*=\s*0/)
       } finally {
         await act(async () => {
           root.unmount()
