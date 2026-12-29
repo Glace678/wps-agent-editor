@@ -385,14 +385,18 @@ async function runAsyncTests() {
         const mock = createMockEditor()
         const docEntries: string[] = []
         let richDoc = { id: 1, entries: docEntries }
+        let triggerAsyncRichPaste!: () => void
+        const richPasteGate = new Promise<void>((resolve) => {
+          triggerAsyncRichPaste = resolve
+        })
 
         const dom = {
           dispatchEvent(event: { preventDefault(): void }) {
             event.preventDefault()
-            setTimeout(() => {
+            void richPasteGate.then(() => {
               docEntries.push('RICH_HTML_PASTE')
               richDoc = { id: 2, entries: [...docEntries] }
-            }, 40)
+            })
             return false
           },
         }
@@ -449,8 +453,10 @@ async function runAsyncTests() {
         assert.equal(mock.dispatched.length, 0, 'must not dispatch plain-text transaction')
         assert.deepEqual(hints, ['Press Ctrl+V to paste'])
 
-        // Wait for the 40ms async rich paste to land and verify single insertion only.
-        await new Promise<void>((resolve) => setTimeout(resolve, 60))
+        // Release the async rich paste after the settle window and verify single insertion only.
+        triggerAsyncRichPaste()
+        await richPasteGate
+        await Promise.resolve()
         assert.deepEqual(docEntries, ['RICH_HTML_PASTE'])
         assert.equal(richDoc.id, 2)
       })
