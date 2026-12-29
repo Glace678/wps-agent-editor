@@ -153,6 +153,11 @@ test('skips Word zoom shortcuts inside toolbar form inputs and IME composition, 
   expect(activeSessionZoom?.defaultPrevented).toBe(false)
   expect(await readZoomPercent()).toBe(100)
 
+  // Ctrl+Shift+- must not trigger zoom out (must remain at 100%).
+  await page.keyboard.press('Control+Shift+Minus')
+  await page.waitForTimeout(200)
+  expect(await readZoomPercent()).toBe(100)
+
   // Normal Ctrl+= on the document canvas must zoom to 110%.
   await page.keyboard.press('Control+=')
   await expect.poll(readZoomPercent, { timeout: 10_000 }).toBe(110)
@@ -165,9 +170,93 @@ test('skips Word zoom shortcuts inside toolbar form inputs and IME composition, 
   await page.keyboard.press('Control+-')
   await expect.poll(readZoomPercent, { timeout: 10_000 }).toBe(100)
 
-  await page.keyboard.press('Control+=')
+  // Verify Ctrl+Shift+= (US keyboard '+') still zooms in via view.zoomIn.plus.
+  await page.keyboard.press('Control+Shift+Equal')
   await expect.poll(readZoomPercent, { timeout: 10_000 }).toBe(110)
 
   await page.keyboard.press('Control+0')
+  await expect.poll(readZoomPercent, { timeout: 10_000 }).toBe(100)
+})
+
+test('respects rebound Word zoom shortcuts and releases old default chords', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  await installWordDesktopMock(page)
+  await page.setViewportSize({ width: 1366, height: 800 })
+  await page.goto('/')
+
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  const zoomTrigger = page.getByTestId('word-zoom-trigger')
+  await zoomTrigger.waitFor({ state: 'visible', timeout: 15_000 })
+
+  const readZoomPercent = async (): Promise<number> => {
+    const text = (await zoomTrigger.textContent()) ?? ''
+    return Number(/\d+/.exec(text)?.[0] ?? Number.NaN)
+  }
+
+  const focusDocumentCanvas = async (): Promise<void> => {
+    const firstLine = await page.evaluate(() => {
+      const line = document.querySelector<HTMLElement>('.superdoc-line')
+      if (!line) return null
+      const rect = line.getBoundingClientRect()
+      return { x: rect.left + Math.min(80, rect.width / 2), y: rect.top + rect.height / 2 }
+    })
+    expect(firstLine).not.toBeNull()
+    if (!firstLine) return
+    await page.mouse.click(firstLine.x, firstLine.y)
+    await page.locator('.presentation-editor__selection-caret').first().waitFor({ timeout: 10_000 })
+    await page.waitForTimeout(100)
+  }
+
+  await expect.poll(readZoomPercent, { timeout: 10_000 }).toBe(100)
+
+  // Open Shortcut Settings modal and rebind view.zoomIn, view.zoomOut, view.zoomReset.
+  await page.getByTestId('open-shortcut-settings').click()
+  const panel = page.getByTestId('shortcut-settings-panel')
+  await panel.waitFor({ state: 'visible', timeout: 15_000 })
+
+  const rebindShortcut = async (bindingId: string, pressChord: string, expectedDisplay: string) => {
+    const recorder = page.getByTestId(`shortcut-recorder-${bindingId}`)
+    await recorder.scrollIntoViewIfNeeded()
+    await recorder.click()
+    await expect(recorder).toHaveAttribute('data-recording', 'true')
+    await page.keyboard.press(pressChord)
+    await expect(recorder).toHaveValue(expectedDisplay)
+  }
+
+  await rebindShortcut('view.zoomIn', 'Control+Alt+i', 'Ctrl+Alt+I')
+  await rebindShortcut('view.zoomOut', 'Control+Alt+o', 'Ctrl+Alt+O')
+  await rebindShortcut('view.zoomReset', 'Control+Alt+r', 'Ctrl+Alt+R')
+
+  // Close the modal and refocus the Word document canvas.
+  await page.keyboard.press('Escape')
+  await expect(panel).toBeHidden()
+  await focusDocumentCanvas()
+
+  // Old default chords Ctrl+= and Ctrl+- must no longer trigger zoom.
+  await page.keyboard.press('Control+=')
+  await page.keyboard.press('Control+-')
+  await page.keyboard.press('Control+Shift+Minus')
+  await page.waitForTimeout(200)
+  expect(await readZoomPercent()).toBe(100)
+
+  // New custom zoomIn chord must zoom to 110%.
+  await page.keyboard.press('Control+Alt+i')
+  await expect.poll(readZoomPercent, { timeout: 10_000 }).toBe(110)
+
+  // Old default Ctrl+0 must not reset zoom now that view.zoomReset was rebound.
+  await page.keyboard.press('Control+0')
+  await page.waitForTimeout(200)
+  expect(await readZoomPercent()).toBe(110)
+
+  // New custom zoomOut chord must zoom back to 100%.
+  await page.keyboard.press('Control+Alt+o')
+  await expect.poll(readZoomPercent, { timeout: 10_000 }).toBe(100)
+
+  // Unmodified view.zoomIn.plus (Ctrl++) must still respond to Ctrl+Shift+= (US '+').
+  await page.keyboard.press('Control+Shift+Equal')
+  await expect.poll(readZoomPercent, { timeout: 10_000 }).toBe(110)
+
+  // New custom zoomReset chord must reset zoom to 100%.
+  await page.keyboard.press('Control+Alt+r')
   await expect.poll(readZoomPercent, { timeout: 10_000 }).toBe(100)
 })
