@@ -302,58 +302,60 @@ test('handles sparse data rows, null cells, missing config, malformed filter, ci
 })
 
 test('A/B benchmark: 50,000-cell workbook cache set + get is sharply faster than structuredClone baseline', () => {
-  clearWorkbookSheetsCache()
-  const sheets = buildLargeWorkbook(1000, 50) // 50,000 cells
-  const stat = { size: 512_000, modifiedAt: 1700000099999 }
-  const iterations = 7
+  withDeviceMemory(16, () => {
+    clearWorkbookSheetsCache()
+    const sheets = buildLargeWorkbook(1000, 50) // 50,000 cells
+    const stat = { size: 512_000, modifiedAt: 1700000099999 }
+    const iterations = 7
 
-  // Warmup once for both paths so JIT compilation does not skew iteration 0.
-  structuredClone(sheets)
-  setCachedWorkbookSheets('/tmp/bench-warmup.xlsx', stat, sheets)
-  getCachedWorkbookEntry('/tmp/bench-warmup.xlsx', stat)
-  clearWorkbookSheetsCache()
+    // Warmup once for both paths so JIT compilation does not skew iteration 0.
+    structuredClone(sheets)
+    setCachedWorkbookSheets('/tmp/bench-warmup.xlsx', stat, sheets)
+    getCachedWorkbookEntry('/tmp/bench-warmup.xlsx', stat)
+    clearWorkbookSheetsCache()
 
-  const baselineLatenciesMs: number[] = []
-  const newLatenciesMs: number[] = []
+    const baselineLatenciesMs: number[] = []
+    const newLatenciesMs: number[] = []
 
-  for (let i = 0; i < iterations; i += 1) {
-    const t0 = performance.now()
-    const written = structuredClone(sheets)
-    const read = structuredClone(written)
-    const t1 = performance.now()
-    assert.equal(read.length, 1)
-    baselineLatenciesMs.push(t1 - t0)
+    for (let i = 0; i < iterations; i += 1) {
+      const t0 = performance.now()
+      const written = structuredClone(sheets)
+      const read = structuredClone(written)
+      const t1 = performance.now()
+      assert.equal(read.length, 1)
+      baselineLatenciesMs.push(t1 - t0)
+
+      clearWorkbookSheetsCache()
+      const filePath = `/tmp/bench-${i}.xlsx`
+      const t2 = performance.now()
+      setCachedWorkbookSheets(filePath, stat, sheets)
+      const hit = getCachedWorkbookEntry(filePath, stat)
+      const t3 = performance.now()
+      assert.ok(hit && hit.sheets.length === 1)
+      newLatenciesMs.push(t3 - t2)
+    }
+
+    const baselineMedian = percentile(baselineLatenciesMs, 50)
+    const baselineP95 = percentile(baselineLatenciesMs, 95)
+    const newMedian = percentile(newLatenciesMs, 50)
+    const newP95 = percentile(newLatenciesMs, 95)
+
+    console.log(
+      `[xlsx-workbook-cache A/B 50k cells, n=${iterations}] `
+        + `structuredClone median=${baselineMedian.toFixed(2)}ms p95=${baselineP95.toFixed(2)}ms | `
+        + `structuralCloner median=${newMedian.toFixed(2)}ms p95=${newP95.toFixed(2)}ms `
+        + `(${(baselineMedian / Math.max(0.01, newMedian)).toFixed(2)}x median speedup)`,
+    )
+
+    assert.ok(
+      newMedian < baselineMedian * 0.5,
+      `expected structural cloner median (${newMedian.toFixed(2)}ms) < 50% of structuredClone median (${baselineMedian.toFixed(2)}ms)`,
+    )
+    assert.ok(
+      newP95 < baselineP95 * 0.5,
+      `expected structural cloner p95 (${newP95.toFixed(2)}ms) < 50% of structuredClone p95 (${baselineP95.toFixed(2)}ms)`,
+    )
 
     clearWorkbookSheetsCache()
-    const filePath = `/tmp/bench-${i}.xlsx`
-    const t2 = performance.now()
-    setCachedWorkbookSheets(filePath, stat, sheets)
-    const hit = getCachedWorkbookEntry(filePath, stat)
-    const t3 = performance.now()
-    assert.ok(hit && hit.sheets.length === 1)
-    newLatenciesMs.push(t3 - t2)
-  }
-
-  const baselineMedian = percentile(baselineLatenciesMs, 50)
-  const baselineP95 = percentile(baselineLatenciesMs, 95)
-  const newMedian = percentile(newLatenciesMs, 50)
-  const newP95 = percentile(newLatenciesMs, 95)
-
-  console.log(
-    `[xlsx-workbook-cache A/B 50k cells, n=${iterations}] `
-      + `structuredClone median=${baselineMedian.toFixed(2)}ms p95=${baselineP95.toFixed(2)}ms | `
-      + `structuralCloner median=${newMedian.toFixed(2)}ms p95=${newP95.toFixed(2)}ms `
-      + `(${(baselineMedian / Math.max(0.01, newMedian)).toFixed(2)}x median speedup)`,
-  )
-
-  assert.ok(
-    newMedian < baselineMedian * 0.5,
-    `expected structural cloner median (${newMedian.toFixed(2)}ms) < 50% of structuredClone median (${baselineMedian.toFixed(2)}ms)`,
-  )
-  assert.ok(
-    newP95 < baselineP95 * 0.5,
-    `expected structural cloner p95 (${newP95.toFixed(2)}ms) < 50% of structuredClone p95 (${baselineP95.toFixed(2)}ms)`,
-  )
-
-  clearWorkbookSheetsCache()
+  })
 })
