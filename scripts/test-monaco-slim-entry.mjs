@@ -6,7 +6,9 @@ import { stripComments } from './lib/comment-utils.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const srcDir = path.join(root, 'src')
-const slimEntryPath = path.join(srcDir, 'lightweight-office', 'utils', 'code-monaco.ts')
+const slimEntryPath = path.join(srcDir, 'lightweight-office', 'utils', 'monaco-core.ts')
+const contribEntryPath = path.join(srcDir, 'lightweight-office', 'utils', 'monaco-contrib.ts')
+const lazyLanguagesPath = path.join(srcDir, 'lightweight-office', 'utils', 'monaco-languages.ts')
 const setupPath = path.join(srcDir, 'lightweight-office', 'utils', 'code-monaco-setup.ts')
 const codeLanguagesPath = path.join(srcDir, 'lib', 'code-languages.ts')
 const monacoDefsDir = path.join(root, 'node_modules', 'monaco-editor', 'esm', 'vs', 'languages', 'definitions')
@@ -38,23 +40,31 @@ for (const filePath of srcFiles) {
 assert.deepEqual(
   directFullImports,
   [],
-  `Direct full 'monaco-editor' imports must be converged to code-monaco.ts: ${directFullImports.join(', ')}`,
+  `Direct full 'monaco-editor' imports must be converged to monaco-core.ts: ${directFullImports.join(', ')}`,
 )
 
-// 2. Slim entry must exist and exclude monaco-lsp-client and diffEditor contributions.
+// 2. Slim entry & contrib must exist and exclude monaco-lsp-client, diffEditor, and eager grammars.
 const slimEntrySource = stripComments(fs.readFileSync(slimEntryPath, 'utf8'))
-assert.equal(
-  slimEntrySource.includes('monaco-lsp-client'),
-  false,
-  'code-monaco.ts must not import monaco-lsp-client',
-)
-assert.equal(
-  slimEntrySource.includes('diffEditor'),
-  false,
-  'code-monaco.ts must not import diffEditor or diffEditorBreadcrumbs contributions',
-)
+const contribEntrySource = stripComments(fs.readFileSync(contribEntryPath, 'utf8'))
+for (const [label, source] of [['monaco-core.ts', slimEntrySource], ['monaco-contrib.ts', contribEntrySource]]) {
+  assert.equal(
+    source.includes('monaco-lsp-client'),
+    false,
+    `${label} must not import monaco-lsp-client`,
+  )
+  assert.equal(
+    source.includes('diffEditor'),
+    false,
+    `${label} must not import diffEditor or diffEditorBreadcrumbs contributions`,
+  )
+  assert.equal(
+    source.includes('monaco-editor/languages/definitions/'),
+    false,
+    `${label} must not eagerly import Monarch language definitions`,
+  )
+}
 
-// 3. Slim entry must register the exact 47 basic language definitions mapped by code-languages.ts.
+// 3. Lazy language loader must register the exact 47 basic language definitions mapped by code-languages.ts.
 const codeLanguagesSource = fs.readFileSync(codeLanguagesPath, 'utf8')
 const supportedLanguageIds = new Set(
   [...codeLanguagesSource.matchAll(/language:\s*'([^']+)'/g)].map((match) => match[1]),
@@ -65,14 +75,15 @@ assert.equal(
   'Expected 49 unique language IDs in src/lib/code-languages.ts',
 )
 
+const lazyLanguagesSource = stripComments(fs.readFileSync(lazyLanguagesPath, 'utf8'))
 const registeredDefs = new Set(
-  [...slimEntrySource.matchAll(/monaco-editor\/languages\/definitions\/([^/]+)\/register\.js/g)]
+  [...lazyLanguagesSource.matchAll(/monaco-editor\/languages\/definitions\/([^/]+)\//g)]
     .map((match) => match[1]),
 )
 assert.equal(
   registeredDefs.size,
   47,
-  `code-monaco.ts must register exactly 47 basic language definitions (found ${registeredDefs.size})`,
+  `monaco-languages.ts must lazily register exactly 47 basic language definitions (found ${registeredDefs.size})`,
 )
 
 // Verify every Monaco basic language definition directory is either needed (47) or excluded (34).
@@ -103,7 +114,7 @@ for (const [langId, defDir] of aliasIdToDefDir.entries()) {
 assert.deepEqual(
   [...registeredDefs].sort(),
   [...expectedDefDirs].sort(),
-  'Registered basic language definitions in code-monaco.ts must exactly match src/lib/code-languages.ts',
+  'Lazily registered basic language definitions in monaco-languages.ts must exactly match src/lib/code-languages.ts',
 )
 
 const unusedDefDirs = allMonacoDefDirs.filter((dir) => !expectedDefDirs.has(dir))
@@ -112,15 +123,16 @@ for (const unusedDir of unusedDefDirs) {
   assert.equal(
     registeredDefs.has(unusedDir),
     false,
-    `Unused basic language "${unusedDir}" must not be registered in code-monaco.ts`,
+    `Unused basic language "${unusedDir}" must not be registered in monaco-languages.ts`,
   )
 }
 
 // 4. Language feature services (CSS, HTML, JSON, TypeScript) must all be re-exported.
 for (const feature of ['css', 'html', 'json', 'typescript']) {
   assert.ok(
-    slimEntrySource.includes(`export * as ${feature} from 'monaco-editor/languages/features/${feature}/register.js'`),
-    `code-monaco.ts must re-export language feature "${feature}"`,
+    slimEntrySource.includes(`import * as ${feature} from 'monaco-editor/languages/features/${feature}/register'`)
+    || slimEntrySource.includes(`export * as ${feature} from 'monaco-editor/languages/features/${feature}/register'`),
+    `monaco-core.ts must re-export language feature "${feature}"`,
   )
 }
 
