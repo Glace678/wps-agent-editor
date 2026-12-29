@@ -4,13 +4,26 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import type { LanguageCode } from '@/lib/i18n'
 import { useModalDialog } from '@/lib/use-modal-dialog'
 import { isImeComposing } from '@/lib/ime'
+import { getParentDirectoryPath } from '../document-tabs'
+
+export interface SaveConfirmCustomDialog {
+  title: string
+  message: string
+  primaryText: string
+  secondaryText: string
+  tertiaryText: string
+  disableLetterShortcuts?: boolean
+  onTertiary: () => void | Promise<void>
+}
 
 interface SaveConfirmDialogProps {
   fileName: string
+  filePath?: string
   isOpen: boolean
   onSave: () => void | Promise<void>
   onDontSave: () => void
   onCancel: () => void
+  customDialog?: SaveConfirmCustomDialog
 }
 
 interface SaveConfirmTexts {
@@ -89,10 +102,12 @@ const SAVE_CONFIRM_TEXTS: Record<LanguageCode, SaveConfirmTexts> = {
 
 export function SaveConfirmDialog({
   fileName,
+  filePath,
   isOpen,
   onSave,
   onDontSave,
   onCancel,
+  customDialog,
 }: SaveConfirmDialogProps) {
   const { language, t } = useTranslation()
   const dialogRef = useModalDialog<HTMLElement>({ open: isOpen, closeOnEsc: false })
@@ -103,7 +118,7 @@ export function SaveConfirmDialog({
 
   useEffect(() => {
     setSaveError(false)
-  }, [fileName, isOpen])
+  }, [fileName, filePath, isOpen])
 
   // Guard against double-trigger (rapid Enter/S/clicks) and surface async save
   // failures instead of dropping the rejection and letting the user assume the
@@ -139,7 +154,7 @@ export function SaveConfirmDialog({
         return
       }
 
-      if (event.key === 's' || event.key === 'S') {
+      if (!customDialog?.disableLetterShortcuts && (event.key === 's' || event.key === 'S')) {
         if (!event.ctrlKey && !event.metaKey && !event.altKey) {
           event.preventDefault()
           event.stopPropagation()
@@ -148,7 +163,7 @@ export function SaveConfirmDialog({
         }
       }
 
-      if (event.key === 'n' || event.key === 'N') {
+      if (!customDialog?.disableLetterShortcuts && (event.key === 'n' || event.key === 'N')) {
         if (!event.ctrlKey && !event.metaKey && !event.altKey) {
           event.preventDefault()
           event.stopPropagation()
@@ -167,15 +182,23 @@ export function SaveConfirmDialog({
 
     window.addEventListener('keydown', handleKeyDown, true)
     return () => window.removeEventListener('keydown', handleKeyDown, true)
-  }, [isOpen, onCancel, onDontSave, handleSave])
+  }, [customDialog?.disableLetterShortcuts, isOpen, onCancel, onDontSave, handleSave])
 
   if (!isOpen) return null
 
-  const titleText = texts.title
-  const messageText = texts.message(fileName)
-  const saveText = texts.save
-  const dontSaveText = texts.dontSave
-  const cancelText = texts.cancel
+  const titleText = customDialog ? customDialog.title : texts.title
+  const messageText = customDialog ? customDialog.message : texts.message(fileName)
+  const parentDir = filePath && filePath !== fileName ? getParentDirectoryPath(filePath) : null
+  const saveText = customDialog ? customDialog.primaryText : texts.save
+  const dontSaveText = customDialog ? customDialog.secondaryText : texts.dontSave
+  const cancelText = customDialog ? customDialog.tertiaryText : texts.cancel
+  const handleTertiaryClick = () => {
+    if (customDialog) {
+      void customDialog.onTertiary()
+      return
+    }
+    onCancel()
+  }
 
   return (
     <div
@@ -214,6 +237,15 @@ export function SaveConfirmDialog({
           <p className="text-[14px] leading-relaxed text-foreground/90 dark:text-[#e0e0e0]">
             {messageText}
           </p>
+          {parentDir && (
+            <p
+              className="mt-1.5 truncate font-mono text-[12px] text-muted-foreground"
+              title={filePath}
+              data-testid="save-confirm-file-path"
+            >
+              {parentDir}
+            </p>
+          )}
           {saveError && (
             <p className="mt-2 text-[13px] text-red-600 dark:text-red-400" role="alert">
               {t('recentFiles.errorOperationFailed')}
@@ -241,7 +273,7 @@ export function SaveConfirmDialog({
           <button
             type="button"
             className="flex h-8 min-w-[64px] items-center justify-center rounded-lg border border-black/10 bg-secondary/80 px-4 text-[13px] font-medium text-foreground hover:bg-secondary active:bg-secondary/60 dark:border-white/10 dark:bg-[#303030] dark:text-[#f5f5f5] dark:hover:bg-[#3a3a3a] transition-colors cursor-pointer"
-            onClick={onCancel}
+            onClick={handleTertiaryClick}
             disabled={saving}
           >
             {cancelText}
