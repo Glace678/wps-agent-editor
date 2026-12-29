@@ -3,11 +3,22 @@ import crypto from 'node:crypto'
 import { clearTimeout as clearRealTimeout, setTimeout as realTimeout } from 'node:timers'
 import JSZip from 'jszip'
 import { MuPdfClientError, MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
-import { optimizeSavedPdfBuffer, saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
+import { extractPages, extractText, optimizeSavedPdfBuffer, saveDocument, textLayerForPage } from '../src/lightweight-office/pdf/mupdf-content'
 import { openResult } from '../src/lightweight-office/pdf/mupdf-annotations'
-import { upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
+import {
+  deletePageImage,
+  deletePages,
+  insertBlankPage,
+  mergePdf,
+  reorderPages,
+  replaceBodyText,
+  replacePageImage,
+  rotatePages,
+  upsertTextAnnotation,
+  withOperation,
+} from '../src/lightweight-office/pdf/mupdf-edits'
 import { initializeMuPdf, mupdf, PdfWorkerError, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
-import type { PdfMutationResult, PdfOpenResult, PdfTextAnnotationRecord, PdfWorkerRequest } from '../src/lightweight-office/pdf/mupdf-protocol'
+import type { PdfMutationResult, PdfOpenResult, PdfRenderScope, PdfTextAnnotationRecord, PdfWorkerRequest } from '../src/lightweight-office/pdf/mupdf-protocol'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
 import { destroyObject, withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
 import { DEFAULT_EPHEMERAL_SAVE_THRESHOLD_BYTES, MAX_SAVE_BYTES } from '../src/lightweight-office/pdf/worker/wae-limits'
@@ -140,11 +151,11 @@ async function testEncryptedLargePdfEphemeralSaveAndFallback(): Promise<void> {
       assert.equal(reopened.countPages(), 1)
     })
 
-    // 1c. Wrong password during optimizeSavedPdfBuffer throws font-subset-failed and clears password in finally.
+    // 1c. Wrong password during optimizeSavedPdfBuffer throws optimize-auth-failed and clears password in finally.
     const badOptions = { encrypted: true, password: crypto.randomUUID() }
     assert.throws(
       () => optimizeSavedPdfBuffer(rawDeferredBytes, badOptions),
-      (err: unknown) => err instanceof PdfWorkerError && err.code === 'font-subset-failed',
+      (err: unknown) => err instanceof PdfWorkerError && err.code === 'optimize-auth-failed',
     )
     assert.equal(badOptions.password, undefined, 'failed optimizeSavedPdfBuffer must still clear password in finally')
   } finally {
@@ -165,6 +176,10 @@ async function testEncryptedLargePdfEphemeralSaveAndFallback(): Promise<void> {
       needsPassword: true,
       encrypted: true,
       canAnnotate: false,
+      canEdit: false,
+      canAssemble: false,
+      canPrint: false,
+      canCopy: false,
       hasSignatures: false,
       pages: [],
       annotations: [],
@@ -184,6 +199,10 @@ async function testEncryptedLargePdfEphemeralSaveAndFallback(): Promise<void> {
         ...lockedOpen,
         needsPassword: false,
         canAnnotate: true,
+        canEdit: true,
+        canAssemble: true,
+        canPrint: true,
+        canCopy: true,
         pages: [{ index: 0, width: 300, height: 400 }],
       },
     })
@@ -216,9 +235,15 @@ async function testEncryptedLargePdfEphemeralSaveAndFallback(): Promise<void> {
       error: { code: 'font-subset-failed', message: 'simulated subsetting failure on encrypted PDF' },
     })
 
+    await new Promise((resolve) => realTimeout(resolve, 0))
+    const fallbackReq = liveWorker.requests[3]!
+    assert.equal(fallbackReq.type, 'save')
+    assert.equal(fallbackReq.skipSubsetting, true)
+    liveWorker.reply(fallbackReq, { data: rawDeferredBytes.slice(0) })
+
     const fallbackSaved = await deadline(savePromise, 'encrypted font-subset-failed fallback')
     assert.equal(ephemeralWorker.terminated, true, 'ephemeral worker must terminate on error')
-    assert.equal(liveWorker.requests.length, 3, 'fallback must use rawBuffer without extra main-worker save')
+    assert.equal(liveWorker.requests.length, 4, 'fallback must use safe skipSubsetting main-worker save')
     assert.equal(fallbackSaved.data.byteLength, rawDeferredBytes.byteLength)
     withPdfHandles((own) => {
       const reopened = own(new mupdf.PDFDocument(new Uint8Array(fallbackSaved.data)))
@@ -264,11 +289,17 @@ async function testUnencryptedLargePdfFontSubsetFallbackAndMaxBytes(): Promise<v
       ok: false,
       error: { code: 'font-subset-failed', message: 'simulated subsetFonts failure' },
     })
+    await new Promise((resolve) => realTimeout(resolve, 0))
+    const fallbackReq1 = liveWorker.requests[1]!
+    assert.equal(fallbackReq1.type, 'save')
+    assert.equal(fallbackReq1.skipSubsetting, true)
+    liveWorker.reply(fallbackReq1, { data: rawLarge.buffer.slice(0) })
+
     const result = await deadline(savePromise, 'unencrypted font-subset-failed fallback')
     assert.equal(ephemeralWorker.terminated, true)
     assert.equal(result.data.byteLength, rawLarge.byteLength)
     assert.equal(new TextDecoder().decode(result.data.slice(0, 5)), '%PDF-')
-    assert.equal(liveWorker.requests.length, 1, 'must not trigger a second live-worker save')
+    assert.equal(liveWorker.requests.length, 2, 'must fall back to skipSubsetting save')
 
     // Enforces MAX_SAVE_BYTES on fallback raw buffer.
     const oversized = new Uint8Array(MAX_SAVE_BYTES + 16)
@@ -277,7 +308,7 @@ async function testUnencryptedLargePdfFontSubsetFallbackAndMaxBytes(): Promise<v
       client.save(),
       (err: unknown) => err instanceof MuPdfClientError && err.code === 'pdf-too-large',
     )
-    const saveReq2 = liveWorker.requests[1]!
+    const saveReq2 = liveWorker.requests[2]!
     liveWorker.reply(saveReq2, { data: oversized.buffer, needsOptimization: true })
     await new Promise((resolve) => realTimeout(resolve, 0))
     const ephemeral2 = MockWorkerPort.latest!
@@ -287,6 +318,16 @@ async function testUnencryptedLargePdfFontSubsetFallbackAndMaxBytes(): Promise<v
       documentId: optReq2.documentId,
       ok: false,
       error: { code: 'font-subset-failed', message: 'simulated subset failure on >100 MiB raw buffer' },
+    })
+    await new Promise((resolve) => realTimeout(resolve, 0))
+    const fallbackReq2 = liveWorker.requests[3]!
+    assert.equal(fallbackReq2.type, 'save')
+    assert.equal(fallbackReq2.skipSubsetting, true)
+    liveWorker.respond({
+      requestId: fallbackReq2.requestId,
+      documentId: fallbackReq2.documentId,
+      ok: false,
+      error: { code: 'pdf-too-large', message: 'exceeds MAX_SAVE_BYTES' },
     })
     await deadline(oversizedPromise, 'oversized fallback rejection')
     assert.equal(ephemeral2.terminated, true)
@@ -316,6 +357,10 @@ async function testMergePdfUpdatesWarmWorkerStatsAndBlocksPooling(): Promise<voi
       needsPassword: false,
       encrypted: false,
       canAnnotate: true,
+      canEdit: true,
+      canAssemble: true,
+      canPrint: true,
+      canCopy: true,
       hasSignatures: false,
       pages: [{ index: 0, width: 300, height: 400 }, { index: 1, width: 300, height: 400 }],
       annotations: [],
@@ -362,6 +407,10 @@ async function testMergePdfUpdatesWarmWorkerStatsAndBlocksPooling(): Promise<voi
       needsPassword: false,
       encrypted: false,
       canAnnotate: true,
+      canEdit: true,
+      canAssemble: true,
+      canPrint: true,
+      canCopy: true,
       hasSignatures: false,
       pages: Array.from({ length: 5 }, (_, index) => ({ index, width: 300, height: 400 })),
       annotations: [],
@@ -505,6 +554,261 @@ async function testExportDocumentPngCapStoreAndCancellation(): Promise<void> {
   }
 }
 
+async function testPermissionMatrixGating(): Promise<void> {
+  const createMultiPagePdf = (pageCount: number, saveOptions = ''): ArrayBuffer => {
+    return withPdfHandles((own) => {
+      const doc = own(new mupdf.PDFDocument())
+      const font = own(doc.addSimpleFont(own(new mupdf.Font('Helvetica'))))
+      for (let i = 0; i < pageCount; i += 1) {
+        const page = own(
+          doc.addPage(
+            [0, 0, 300, 400],
+            0,
+            { Font: { F1: font } },
+            `BT /F1 12 Tf 30 350 Td (Restricted Page ${i + 1}) Tj ET`,
+          ),
+        )
+        doc.insertPage(-1, page)
+      }
+      const out = own(doc.saveToBuffer(saveOptions))
+      return Uint8Array.from(out.asUint8Array()).buffer
+    })
+  }
+
+  // 5a. Unencrypted PDF exposes all 5 permissions as true.
+  {
+    const plainBytes = createMultiPagePdf(2)
+    const doc = new mupdf.PDFDocument(new Uint8Array(plainBytes))
+    const state: OpenDocumentState = {
+      documentId: 'perm-plain-doc',
+      document: doc,
+      encrypted: false,
+      authenticated: true,
+      journalEnabled: false,
+      savedJournalPosition: 0,
+      fonts: new PdfFontLruCache(),
+      fontDescriptors: new Map(),
+    }
+    try {
+      const info = openResult(state)
+      assert.equal(info.canAnnotate, true)
+      assert.equal(info.canEdit, true)
+      assert.equal(info.canAssemble, true)
+      assert.equal(info.canPrint, true)
+      assert.equal(info.canCopy, true)
+    } finally {
+      for (const font of state.fonts.values()) destroyObject(font)
+      destroyObject(state.document)
+    }
+  }
+
+  // 5b. AES-256 PDF with permissions=32 (annotate-only: bit 6 set, all other bits cleared).
+  const userSecret = crypto.randomUUID()
+  const ownerSecret = crypto.randomUUID()
+  const restrictedBytes = createMultiPagePdf(
+    3,
+    `encrypt=aes-256,permissions=32,user-password=${userSecret},owner-password=${ownerSecret}`,
+  )
+  const extraPageBytes = createMultiPagePdf(1)
+
+  {
+    const doc = new mupdf.PDFDocument(new Uint8Array(restrictedBytes))
+    const state: OpenDocumentState = {
+      documentId: 'perm-restricted-doc',
+      document: doc,
+      encrypted: true,
+      authenticated: false,
+      journalEnabled: false,
+      savedJournalPosition: 0,
+      fonts: new PdfFontLruCache(),
+      fontDescriptors: new Map(),
+    }
+    try {
+      assert.equal(doc.needsPassword(), true)
+      assert.ok(doc.authenticatePassword(userSecret) > 0)
+      state.authenticated = true
+      state.password = userSecret
+
+      const info = openResult(state)
+      assert.equal(info.canAnnotate, true, 'permissions=32 must allow annotate')
+      assert.equal(info.canEdit, false, 'permissions=32 must forbid edit')
+      assert.equal(info.canAssemble, false, 'permissions=32 must forbid assemble')
+      assert.equal(info.canPrint, false, 'permissions=32 must forbid print')
+      assert.equal(info.canCopy, false, 'permissions=32 must forbid copy')
+
+      // Annotate operations remain allowed.
+      withOperation(
+        state,
+        'Add note on annotate-only PDF',
+        () => upsertTextAnnotation(state, makeTextAnnotation('Allowed note')),
+        'annotate',
+      )
+      const afterAnnotate = openResult(state)
+      assert.equal(afterAnnotate.annotations.length, 1)
+      assert.equal(afterAnnotate.dirty, true)
+
+      // Assemble operations are rejected with assemble-denied and do not mutate the document.
+      const assertAssembleDenied = (fn: () => unknown, label: string) => {
+        assert.throws(
+          fn,
+          (err: unknown) => err instanceof PdfWorkerError && err.code === 'assemble-denied',
+          `${label} must throw assemble-denied`,
+        )
+      }
+      assertAssembleDenied(
+        () => withOperation(state, 'Rotate', () => rotatePages(state, [0], 90), 'assemble'),
+        'rotatePages',
+      )
+      assertAssembleDenied(
+        () => withOperation(state, 'Delete', () => deletePages(state, [0]), 'assemble'),
+        'deletePages',
+      )
+      assertAssembleDenied(
+        () => withOperation(state, 'Insert', () => insertBlankPage(state, 1), 'assemble'),
+        'insertBlankPage',
+      )
+      assertAssembleDenied(
+        () => withOperation(state, 'Reorder', () => reorderPages(state, [2, 1, 0]), 'assemble'),
+        'reorderPages',
+      )
+      assertAssembleDenied(
+        () => withOperation(state, 'Merge', () => mergePdf(state, extraPageBytes), 'assemble'),
+        'mergePdf',
+      )
+      assert.equal(state.document.countPages(), 3, 'failed assemble operations must not change page count')
+      assert.equal(
+        state.document.findPage(0).getInheritable('Rotate')?.asNumber() ?? 0,
+        0,
+        'failed rotatePages must not mutate /Rotate',
+      )
+
+      // Body/page-image edit operations are rejected with edit-denied.
+      const assertEditDenied = (fn: () => unknown, label: string) => {
+        assert.throws(
+          fn,
+          (err: unknown) => err instanceof PdfWorkerError && err.code === 'edit-denied',
+          `${label} must throw edit-denied`,
+        )
+      }
+      assertEditDenied(
+        () =>
+          withOperation(
+            state,
+            'Edit body',
+            () =>
+              replaceBodyText(
+                state,
+                0,
+                { x: 0.1, y: 0.1, width: 0.5, height: 0.1 },
+                makeTextAnnotation('Modified'),
+              ),
+            'edit',
+          ),
+        'replaceBodyText',
+      )
+      assertEditDenied(
+        () => withOperation(state, 'Delete page image', () => deletePageImage(state, 0, { x: 0.1, y: 0.1, width: 0.2, height: 0.2 }), 'edit'),
+        'deletePageImage',
+      )
+      assertEditDenied(
+        () =>
+          withOperation(
+            state,
+            'Replace page image',
+            () =>
+              replacePageImage(
+                state,
+                0,
+                { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+                {
+                  id: crypto.randomUUID(),
+                  type: 'image',
+                  pageIndex: 0,
+                  rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+                  mimeType: 'image/png',
+                },
+                new ArrayBuffer(8),
+              ),
+            'edit',
+          ),
+        'replacePageImage',
+      )
+      assertEditDenied(
+        () => withOperation(state, 'Batch body edit', () => undefined, ['edit']),
+        'batchReplaceText with body step',
+      )
+
+      // Copy/extract operations are rejected with copy-not-permitted.
+      assert.throws(
+        () => extractPages(state, [0]),
+        (err: unknown) => err instanceof PdfWorkerError && err.code === 'copy-not-permitted',
+        'extractPages must throw copy-not-permitted',
+      )
+      assert.throws(
+        () => extractText(state),
+        (err: unknown) => err instanceof PdfWorkerError && err.code === 'copy-not-permitted',
+        'extractText must throw copy-not-permitted',
+      )
+      const emptyLayer = textLayerForPage(state, 0)
+      assert.deepEqual(emptyLayer, { pageIndex: 0, lines: [], paragraphs: [], images: [] })
+    } finally {
+      for (const font of state.fonts.values()) destroyObject(font)
+      destroyObject(state.document)
+    }
+  }
+
+  // 5c. buildPdfExportBytes blocks export when canCopy=false and passes scope='export' for PNG when allowed.
+  {
+    const pngHeader = Uint8Array.from([
+      137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+      0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222,
+      0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176,
+      0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ])
+    let renderCalls = 0
+    let extractCalls = 0
+    await assert.rejects(
+      buildPdfExportBytes({
+        client: {
+          extractPages: async () => {
+            extractCalls += 1
+            return { data: new ArrayBuffer(0) }
+          },
+          render: async (pageIndex) => {
+            renderCalls += 1
+            return { pageIndex, width: 100, height: 100, png: pngHeader.slice().buffer }
+          },
+        },
+        format: 'png',
+        pageIndices: [0],
+        language: 'en',
+        canCopy: false,
+        isCurrent: () => true,
+      }),
+      (err: unknown) => err instanceof MuPdfClientError && err.code === 'copy-not-permitted',
+    )
+    assert.equal(renderCalls, 0, 'blocked PNG export must not call client.render')
+    assert.equal(extractCalls, 0, 'blocked PNG export must not call client.extractPages')
+
+    const seenScopes: Array<PdfRenderScope | undefined> = []
+    await buildPdfExportBytes({
+      client: {
+        extractPages: async () => ({ data: new ArrayBuffer(0) }),
+        render: async (pageIndex, _targetWidth, _rotation, options) => {
+          seenScopes.push(options?.scope)
+          return { pageIndex, width: 100, height: 100, png: pngHeader.slice().buffer }
+        },
+      },
+      format: 'png',
+      pageIndices: [0],
+      language: 'en',
+      canCopy: true,
+      isCurrent: () => true,
+    })
+    assert.deepEqual(seenScopes, ['export'], 'PNG export must tag render requests with scope="export"')
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
@@ -514,6 +818,7 @@ async function main(): Promise<void> {
     await testUnencryptedLargePdfFontSubsetFallbackAndMaxBytes()
     await testMergePdfUpdatesWarmWorkerStatsAndBlocksPooling()
     await testExportDocumentPngCapStoreAndCancellation()
+    await testPermissionMatrixGating()
   } finally {
     MuPdfWorkerClient.clearWarmPool()
     MuPdfWorkerClient.configureWarmPoolLimits(null)
