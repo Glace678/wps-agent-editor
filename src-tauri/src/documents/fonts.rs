@@ -82,9 +82,13 @@ impl FontBytesCache {
         Some(bytes)
     }
 
+    fn can_cache(&self, size: usize) -> bool {
+        self.budget.max_entries > 0 && size <= self.budget.max_total_bytes
+    }
+
     fn insert(&mut self, font_id: String, data: Arc<[u8]>) {
         let size = data.len();
-        if size > self.budget.max_total_bytes {
+        if !self.can_cache(size) {
             return;
         }
         if let Some(index) = self.entries.iter().position(|(id, _)| id == &font_id) {
@@ -583,8 +587,19 @@ fn read_font_face(
             data
         }
     };
-    cache.lock().insert(cache_key, Arc::from(data.as_slice()));
-    Ok(data)
+    Ok(cache_font_bytes_if_within_budget(cache, &cache_key, data))
+}
+
+fn cache_font_bytes_if_within_budget(
+    cache: &parking_lot::Mutex<FontBytesCache>,
+    cache_key: &str,
+    data: Vec<u8>,
+) -> Vec<u8> {
+    if cache.lock().can_cache(data.len()) {
+        let shared = Arc::from(data.as_slice());
+        cache.lock().insert(cache_key.to_owned(), shared);
+    }
+    data
 }
 
 #[cfg(test)]
@@ -1073,6 +1088,39 @@ mod tests {
 
         clear_font_bytes_cache();
         assert_eq!(font_bytes_cache_stats(), (0, 0));
+    }
+
+    #[test]
+    fn oversized_font_skips_cache_without_duplicating_buffer() {
+        let budget = FontCacheBudget {
+            max_entries: 2,
+            max_total_bytes: 1024,
+        };
+        let cache = parking_lot::Mutex::new(FontBytesCache::with_budget(budget));
+
+        let oversized = vec![0xAB_u8; 2048];
+        let original_ptr = oversized.as_ptr();
+        let returned = cache_font_bytes_if_within_budget(&cache, "oversized-font", oversized);
+        assert_eq!(
+            returned.as_ptr(),
+            original_ptr,
+            "oversized font Vec must be returned directly without copying"
+        );
+        assert_eq!(returned.len(), 2048);
+        assert!(cache.lock().get("oversized-font").is_none());
+        assert_eq!(cache.lock().entries.len(), 0);
+        assert_eq!(cache.lock().total_bytes, 0);
+
+        let small = vec![0xCD_u8; 512];
+        let returned_small = cache_font_bytes_if_within_budget(&cache, "small-font", small);
+        assert_eq!(returned_small.len(), 512);
+        let cached = cache
+            .lock()
+            .get("small-font")
+            .expect("in-budget font should be cached");
+        assert_eq!(cached.as_ref(), returned_small.as_slice());
+        assert_eq!(cache.lock().entries.len(), 1);
+        assert_eq!(cache.lock().total_bytes, 512);
     }
 
     fn make_test_cached_face(
