@@ -584,6 +584,8 @@ const TOOL_ARGS_SUMMARY_KEYS: &[&str] = &[
     "range",
     "startRow",
     "endRow",
+    "startCol",
+    "maxCols",
     "maxRows",
     "startBlock",
     "endBlock",
@@ -634,6 +636,12 @@ const PRESERVED_RESULT_CONTROL_KEYS: &[&str] = &[
     "totalSheets",
     "totalSlides",
     "sheet",
+    "activeSheet",
+    "returnedRange",
+    "totalUsedRange",
+    "nextRowRange",
+    "nextColRange",
+    "docVersion",
 ];
 
 const MAX_READ_CACHE_SUMMARY_CHARS: usize = 240;

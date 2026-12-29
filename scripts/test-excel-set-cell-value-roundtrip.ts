@@ -329,13 +329,126 @@ async function runXlsxRoundtripSuite(): Promise<void> {
   }
 }
 
+async function runNonCurrentSheetCalcChainSuite(
+  label: string,
+  mod: {
+    api: {
+      setCellValue: (
+        ctx: unknown,
+        row: number,
+        col: number,
+        value: unknown,
+        cellInput?: unknown,
+        options?: { id?: string },
+      ) => void
+      setCellValuesByRange: (
+        ctx: unknown,
+        data: unknown[][],
+        range: { row: [number, number]; column: [number, number] },
+        cellInput?: unknown,
+        options?: { id?: string },
+      ) => void
+    }
+    defaultContext: () => Record<string, unknown>
+    FormulaCache: new () => Record<string, unknown>
+    execFunctionGroup: (...args: unknown[]) => void
+    groupValuesRefresh: (ctx: unknown) => void
+  },
+): Promise<void> {
+  const ctx = mod.defaultContext()
+  ctx.formulaCache = new mod.FormulaCache()
+  ctx.currentSheetId = 'sheet-current'
+  ctx.allowEdit = true
+  const currentData = [
+    [{ f: '=10+20', v: 30, m: '30', ct: { fa: 'General', t: 'n' } }],
+    [{ f: '=5+5', v: 10, m: '10', ct: { fa: 'General', t: 'n' } }],
+  ]
+  const otherData = [
+    [{ f: '=100+200', v: 300, m: '300', ct: { fa: 'General', t: 'n' } }],
+    [{ f: '=50+50', v: 100, m: '100', ct: { fa: 'General', t: 'n' } }],
+  ]
+  const currentCalcChain = [
+    { r: 0, c: 0, id: 'sheet-current', func: [true, 30, '=10+20'] },
+    { r: 1, c: 0, id: 'sheet-current', func: [true, 10, '=5+5'] },
+  ]
+  const otherCalcChain = [
+    { r: 0, c: 0, id: 'sheet-other', func: [true, 300, '=100+200'] },
+    { r: 1, c: 0, id: 'sheet-other', func: [true, 100, '=50+50'] },
+  ]
+  const files = [
+    {
+      id: 'sheet-current',
+      name: 'Current',
+      status: 1,
+      order: 0,
+      row: 2,
+      column: 1,
+      data: currentData,
+      calcChain: currentCalcChain,
+      config: {},
+    },
+    {
+      id: 'sheet-other',
+      name: 'Other',
+      status: 0,
+      order: 1,
+      row: 2,
+      column: 1,
+      data: otherData,
+      calcChain: otherCalcChain,
+      config: {},
+    },
+  ]
+  ctx.luckysheetfile = files
+  mod.execFunctionGroup(ctx, undefined, undefined, undefined, undefined, currentData, true)
+  mod.groupValuesRefresh(ctx)
+
+  // Overwrite (0,0) on non-current sheet-other via api.setCellValue with options.id
+  mod.api.setCellValue(ctx, 0, 0, 42, null, { id: 'sheet-other' })
+  assert.equal(otherData[0][0].v, 42, `${label}: non-current sheet cell (0,0) updated to 42`)
+  assert.equal(
+    files[1].calcChain.some((entry) => entry.r === 0 && entry.c === 0),
+    false,
+    `${label}: non-current sheet calcChain must remove (0,0)`,
+  )
+  assert.equal(
+    files[0].calcChain.some((entry) => entry.r === 0 && entry.c === 0),
+    true,
+    `${label}: current sheet calcChain must retain (0,0)`,
+  )
+
+  // Overwrite (1,0) on non-current sheet-other via api.setCellValuesByRange with options.id
+  mod.api.setCellValuesByRange(ctx, [[99]], { row: [1, 1], column: [0, 0] }, null, { id: 'sheet-other' })
+  assert.equal(otherData[1][0].v, 99, `${label}: non-current sheet cell (1,0) updated to 99`)
+  assert.equal(
+    files[1].calcChain.length,
+    0,
+    `${label}: non-current sheet calcChain must be empty after overwriting both formulas`,
+  )
+  assert.equal(
+    files[0].calcChain.length,
+    2,
+    `${label}: current sheet calcChain must remain untouched with both entries`,
+  )
+  assert.equal(currentData[0][0].f, '=10+20', `${label}: current sheet formula at (0,0) preserved`)
+  assert.equal(currentData[1][0].f, '=5+5', `${label}: current sheet formula at (1,0) preserved`)
+}
+
 async function main(): Promise<void> {
+  const esmCore = await import('@fortune-sheet/core')
   const cjsCore = require('@fortune-sheet/core') as {
     setCellValue: typeof setCellValue
     valueIsError: typeof valueIsError
+    api: Parameters<typeof runNonCurrentSheetCalcChainSuite>[1]['api']
+    defaultContext: Parameters<typeof runNonCurrentSheetCalcChainSuite>[1]['defaultContext']
+    FormulaCache: Parameters<typeof runNonCurrentSheetCalcChainSuite>[1]['FormulaCache']
+    execFunctionGroup: Parameters<typeof runNonCurrentSheetCalcChainSuite>[1]['execFunctionGroup']
+    groupValuesRefresh: Parameters<typeof runNonCurrentSheetCalcChainSuite>[1]['groupValuesRefresh']
   }
   runBundleContractChecks('esm', { setCellValue, valueIsError })
   runBundleContractChecks('cjs', cjsCore)
+  await runNonCurrentSheetCalcChainSuite('esm', esmCore as unknown as Parameters<typeof runNonCurrentSheetCalcChainSuite>[1])
+  await runNonCurrentSheetCalcChainSuite('cjs', cjsCore)
   await runXlsxRoundtripSuite()
   console.log('excel setCellValue numeric, 365 error, and empty formula roundtrip tests passed')
 }

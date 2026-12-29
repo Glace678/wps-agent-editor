@@ -2,7 +2,12 @@ export type DocumentEngine = 'superdoc' | 'monaco' | 'text' | 'excel' | 'pdf'
 
 export type DocumentReadMode = 'outline' | 'slice' | 'search'
 
-export type LocateErrorCode = 'NOT_FOUND' | 'STALE_VERSION' | 'UNAUTHORIZED' | 'UNSUPPORTED_TARGET'
+export type LocateErrorCode =
+  | 'NOT_FOUND'
+  | 'STALE_VERSION'
+  | 'UNAUTHORIZED'
+  | 'UNSUPPORTED_TARGET'
+  | 'NOT_READY'
 
 export interface DocumentNormalizedRect {
   x: number
@@ -84,6 +89,7 @@ export interface AgentEditCommand {
   beforeBlock?: number
   startBlock?: number
   endBlock?: number
+  includeBlocksMetadata?: boolean
   startPage?: number
   endPage?: number
   format?: 'plain' | 'markdown'
@@ -106,6 +112,8 @@ export interface AgentEditCommand {
   edits?: Array<Record<string, unknown>>
   ref?: string
   sheet?: string
+  startCol?: number
+  maxCols?: number
   maxRows?: number
   allowOverwriteFormula?: boolean
   cells?: Array<{
@@ -150,6 +158,9 @@ export interface DocumentPosition {
   line?: number
   column?: number
   offset?: number
+  endOffset?: number
+  blockIndex?: number
+  blockKind?: 'heading' | 'paragraph' | 'listItem' | 'table'
   sheet?: string
   row?: number
   col?: number
@@ -201,6 +212,60 @@ export type DocumentEventType =
  * May omit `runId` for local-only events and carries UI-local `eventId`/`text`.
  * IPC calls to Rust (`agents_document_event`) use {@link WireDocumentEvent}.
  */
+export interface PdfNormalizedRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface PdfOutlineNode {
+  title: string
+  page: number | null
+  pageIndex: number | null
+  open?: boolean
+  children: PdfOutlineNode[]
+}
+
+export interface PdfSearchMatch {
+  page: number
+  pageIndex: number
+  matchIndex: number
+  bbox: PdfNormalizedRect
+  rects: PdfNormalizedRect[]
+  snippet: string
+}
+
+export interface LocateResult {
+  ok: boolean
+  code?: LocateErrorCode
+  error?: string
+  page?: number
+  bbox?: PdfNormalizedRect
+  docVersion?: string
+}
+
+export interface PdfLocateMatchTarget {
+  page: number
+  bbox?: PdfNormalizedRect
+  searchText?: string
+  matchIndex?: number
+  docVersion?: string
+}
+
+export interface PdfReadDocumentResult {
+  success: boolean
+  content: string
+  truncated: boolean
+  returnedPageRange?: [number, number]
+  totalPages: number
+  nextSuggestedRange?: [number, number]
+  outline?: PdfOutlineNode[]
+  docVersion: string
+  code?: 'NOT_FOUND'
+  error?: string
+}
+
 export interface DocumentEvent {
   eventId: string
   type: DocumentEventType
@@ -216,6 +281,9 @@ export interface DocumentEvent {
   position?: DocumentPosition
   range?: DocumentRange
   text?: string
+  bbox?: PdfNormalizedRect
+  matchIndex?: number
+  docVersion?: string
   phase?: string
   message?: string
 }
@@ -240,6 +308,22 @@ export interface WireDocumentEvent {
   message?: string
 }
 
+export interface WordDocumentVersion {
+  filePath?: string
+  documentGeneration?: number
+  revision: number
+}
+
+export interface WordStableBlockRef {
+  headingPath?: string[]
+  occurrence?: number
+  contextHash?: string
+  text?: string
+  tableIndex?: number
+}
+
+export type DocumentLocateOutcome = boolean | 'STALE_VERSION' | 'NOT_FOUND'
+
 export interface DocumentLocateTarget {
   filePath?: string
   engine?: DocumentEngine
@@ -247,6 +331,10 @@ export interface DocumentLocateTarget {
   range?: DocumentRange
   searchText?: string
   blockIndex?: number
+  bbox?: PdfNormalizedRect
+  matchIndex?: number
+  docVersion?: string | WordDocumentVersion | number
+  stableRef?: WordStableBlockRef
 }
 
 export interface DocumentDiffHunk {
@@ -268,6 +356,21 @@ export interface DocumentOperationPreview {
   target?: DocumentLocateTarget
   warnings?: string[]
   error?: string
+}
+
+export interface ReadDocumentOptions {
+  startBlock?: number
+  endBlock?: number
+  startPage?: number
+  endPage?: number
+  sheet?: string
+  startRow?: number
+  endRow?: number
+  range?: string
+  startCol?: number
+  maxCols?: number
+  maxRows?: number
+  search?: string
 }
 
 export interface DocumentOperationResult {
@@ -339,6 +442,23 @@ export interface PdfDocumentBridgeAdapter {
     endPage?: number
     search?: string
   }) => Promise<string> | string
+  readDocumentStructured?: (options?: {
+    startPage?: number
+    endPage?: number
+    search?: string
+  }) => Promise<PdfReadDocumentResult> | PdfReadDocumentResult
+  getPageCount?: () => number
+  getDocVersion?: () => string
+  getOutline?: () => Promise<PdfOutlineNode[]>
+  searchMatches?: (
+    query: string,
+    options?: {
+      startPage?: number
+      endPage?: number
+      maxMatches?: number
+    },
+  ) => Promise<PdfSearchMatch[]>
+  locateMatch?: (target: PdfLocateMatchTarget) => Promise<LocateResult> | LocateResult
   replaceText?: (
     search: string,
     replace: string,
@@ -359,5 +479,4 @@ export interface PdfDocumentBridgeAdapter {
   beginBatch?: () => Promise<void> | void
   endBatch?: () => Promise<void> | void
   goToPage?: (page: number) => void
-  getPageCount?: () => number
 }

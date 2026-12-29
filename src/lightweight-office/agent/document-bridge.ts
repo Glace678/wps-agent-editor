@@ -6,14 +6,21 @@ import type {
   DocumentEditResult,
   DocumentEngine,
   DocumentEvent,
+  DocumentLocateOutcome,
   DocumentLocateTarget,
   DocumentOperationPreview,
   DocumentOperationResult,
   DocumentPosition,
   DocumentRange,
+  LocateResult,
   PdfDocumentBridgeAdapter,
+  PdfNormalizedRect,
+  PdfOutlineNode,
+  PdfReadDocumentResult,
   PdfReplaceTextOptions,
+  PdfSearchMatch,
   StableNodeRef,
+  WordDocumentVersion,
 } from '@/types/document'
 import {
   docVersionMatches,
@@ -55,21 +62,40 @@ let activeModuleLoaders: DocumentBridgeModuleLoaders = defaultModuleLoaders
 
 function createCachedLoader<T>(getLoader: () => Promise<T>): {
   load: () => Promise<T>
+  peek: () => T | null
   reset: () => void
 } {
   let pending: Promise<T> | null = null
+  let resolved: T | null = null
+  let generation = 0
   return {
     load(): Promise<T> {
       if (pending === null) {
-        pending = getLoader().catch((error: unknown) => {
-          pending = null
-          throw error
-        })
+        const currentGeneration = generation
+        pending = getLoader()
+          .then((mod) => {
+            if (generation === currentGeneration) {
+              resolved = mod
+            }
+            return mod
+          })
+          .catch((error: unknown) => {
+            if (generation === currentGeneration) {
+              pending = null
+              resolved = null
+            }
+            throw error
+          })
       }
       return pending
     },
+    peek(): T | null {
+      return resolved
+    },
     reset(): void {
+      generation += 1
       pending = null
+      resolved = null
     },
   }
 }
@@ -81,6 +107,7 @@ const virtualBatchStateLoader = createCachedLoader(() => activeModuleLoaders.vir
 const excelDirtyLoader = createCachedLoader(() => activeModuleLoaders.excelDirty())
 
 let cachedFingerprintExcelSheets: ExcelDirtyModule['fingerprintExcelSheets'] | null = null
+let cachedWordStructureIndexCache: WordDocumentOpsModule['wordStructureIndexCache'] | null = null
 
 async function loadFingerprintExcelSheets(): Promise<ExcelDirtyModule['fingerprintExcelSheets']> {
   if (cachedFingerprintExcelSheets !== null) {
@@ -89,6 +116,12 @@ async function loadFingerprintExcelSheets(): Promise<ExcelDirtyModule['fingerpri
   const excelDirtyModule = await excelDirtyLoader.load()
   cachedFingerprintExcelSheets = excelDirtyModule.fingerprintExcelSheets
   return cachedFingerprintExcelSheets
+}
+
+async function loadWordDocumentOps(): Promise<WordDocumentOpsModule> {
+  const wordOpsModule = await wordDocumentOpsLoader.load()
+  cachedWordStructureIndexCache = wordOpsModule.wordStructureIndexCache
+  return wordOpsModule
 }
 
 export function setDocumentBridgeModuleLoadersForTesting(
@@ -105,9 +138,55 @@ export function setDocumentBridgeModuleLoadersForTesting(
   virtualBatchStateLoader.reset()
   excelDirtyLoader.reset()
   cachedFingerprintExcelSheets = null
+  cachedWordStructureIndexCache = null
 }
 
-export type { DocumentEditResult, PdfDocumentBridgeAdapter, PdfReplaceTextOptions }
+export type {
+  DocumentEditResult,
+  LocateResult,
+  PdfDocumentBridgeAdapter,
+  PdfNormalizedRect,
+  PdfOutlineNode,
+  PdfReadDocumentResult,
+  PdfReplaceTextOptions,
+  PdfSearchMatch,
+}
+
+const PDF_SLICE_SAFE_BYTES = 160 * 1024
+const bridgeTextEncoder = new TextEncoder()
+
+function bridgeUtf8Bytes(value: string): number {
+  return bridgeTextEncoder.encode(value).byteLength
+}
+
+function clampPdfTextToSafeBudget(text: string, maxBytes: number): { content: string; truncated: boolean } {
+  if (bridgeUtf8Bytes(text) <= maxBytes) {
+    return { content: text, truncated: false }
+  }
+  let low = 0
+  let high = text.length
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2)
+    if (bridgeUtf8Bytes(text.slice(0, mid)) <= maxBytes) {
+      low = mid
+    } else {
+      high = mid - 1
+    }
+  }
+  let cut = low
+  const lastNewline = text.lastIndexOf('\n', cut)
+  if (lastNewline > Math.floor(cut * 0.6)) {
+    cut = lastNewline
+  }
+  return { content: text.slice(0, cut), truncated: true }
+}
+
+function currentPdfDocVersion(): string {
+  if (state.pdfAdapter && typeof state.pdfAdapter.getDocVersion === 'function') {
+    return state.pdfAdapter.getDocVersion()
+  }
+  return `${state.filePath ?? ''}:${documentGeneration}:${state.revision}`
+}
 
 export type DocKind = 'word' | 'excel' | 'pdf' | 'presentation' | 'text' | 'none'
 export type PresentationTextProvider = () => string | Promise<string>
@@ -216,6 +295,12 @@ registerCacheEvictionParticipant({
   clear: () => operationQueue.clear(),
 })
 
+registerCacheEvictionParticipant({
+  id: 'wordStructureIndexCache',
+  evictIdle: (maxAgeMs, now) => cachedWordStructureIndexCache?.evictIdle(maxAgeMs, now) ?? 0,
+  clear: () => cachedWordStructureIndexCache?.clear(),
+})
+
 function notifyIdentityResetListeners(): void {
   for (const listener of identityResetListeners) {
     try {
@@ -317,6 +402,7 @@ function changeIdentity(kind: DocKind, filePath: string | null): void {
     || (state.filePath !== null && filePath !== null && isSamePath(state.filePath, filePath))
   if (state.kind === kind && samePath) return
   documentGeneration += 1
+  cachedWordStructureIndexCache?.invalidate(state.filePath ?? undefined)
   documentFileMeta = null
   operationQueue.clear()
   for (const targets of runTargetBindings.values()) {
@@ -407,6 +493,28 @@ function emitDocumentEvent(
     }
   }
   return event
+}
+
+function isWordDocVersionCurrent(docVersion: string | WordDocumentVersion | number | undefined): boolean {
+  if (docVersion === undefined) {
+    return true
+  }
+  if (typeof docVersion === 'string') {
+    return docVersion === `${state.filePath ?? ''}:${documentGeneration}:${state.revision}`
+  }
+  if (typeof docVersion === 'number') {
+    return Number.isFinite(docVersion) && docVersion === state.revision
+  }
+  if (docVersion.filePath && state.filePath && !isSamePath(docVersion.filePath, state.filePath)) {
+    return false
+  }
+  if (
+    docVersion.documentGeneration !== undefined
+    && docVersion.documentGeneration !== documentGeneration
+  ) {
+    return false
+  }
+  return docVersion.revision === state.revision
 }
 
 function engineForKind(kind: DocKind): DocumentEngine | undefined {
@@ -586,10 +694,16 @@ function rangeFromResult(
 export const documentBridge = {
   setWord(superdoc: SuperDocInstance | null, filePath: string) {
     const sameDoc = state.kind === 'word' && state.filePath !== null && isSamePath(state.filePath, filePath)
+    const prevSuperdoc = state.superdoc
     changeIdentity('word', filePath)
     state.kind = 'word'
     state.filePath = filePath
-    if (!sameDoc) state.wordDocumentMode = 'editing'
+    if (!sameDoc) {
+      state.wordDocumentMode = 'editing'
+    }
+    if (!sameDoc || prevSuperdoc !== superdoc) {
+      cachedWordStructureIndexCache?.invalidate(filePath)
+    }
     state.superdoc = superdoc
     state.workbook = null
     state.codeEditor = null
@@ -628,7 +742,11 @@ export const documentBridge = {
   },
 
   setExcel(workbook: WorkbookInstance | null, filePath: string) {
+    const previousWorkbook = state.workbook
     changeIdentity('excel', filePath)
+    if (previousWorkbook !== workbook) {
+      excelDocumentOpsLoader.peek()?.excelWorkbookIndexCache.invalidateFile(filePath)
+    }
     state.kind = 'excel'
     state.filePath = filePath
     state.wordDocumentMode = 'editing'
@@ -841,7 +959,7 @@ export const documentBridge = {
     )
   },
 
-  async locate(target: DocumentLocateTarget): Promise<boolean> {
+  async locate(target: DocumentLocateTarget): Promise<DocumentLocateOutcome> {
     if (
       target.filePath
       && state.filePath
@@ -857,9 +975,67 @@ export const documentBridge = {
     }
 
     if (state.kind === 'word') {
+      if (!isWordDocVersionCurrent(target.docVersion)) {
+        return 'STALE_VERSION'
+      }
+
+      const hasStructuralRef = target.blockIndex !== undefined || target.stableRef !== undefined
       const position = target.position
-      if (!position && !target.searchText && target.blockIndex === undefined) {
+      if (!position && !target.searchText && !hasStructuralRef) {
         return false
+      }
+
+      const editor = state.superdoc?.activeEditor as { state?: { doc?: unknown } } | undefined
+      const doc = editor?.state?.doc
+      if (doc) {
+        const { wordStructureIndexCache, resolveWordLocateTarget } = await loadWordDocumentOps()
+        if (state.kind !== 'word' || !isWordDocVersionCurrent(target.docVersion)) {
+          return 'STALE_VERSION'
+        }
+        const currentEditor = state.superdoc?.activeEditor as { state?: { doc?: unknown } } | undefined
+        if (currentEditor?.state?.doc !== doc) {
+          return 'STALE_VERSION'
+        }
+        const index = wordStructureIndexCache.getOrBuild(doc, {
+          filePath: state.filePath ?? '',
+          documentGeneration,
+          revision: state.revision,
+        })
+        if (index.blocks.length > 0) {
+          const resolution = resolveWordLocateTarget(index, target)
+          if (resolution.status === 'STALE_VERSION') {
+            return 'STALE_VERSION'
+          }
+          if (resolution.status === 'NOT_FOUND') {
+            return 'NOT_FOUND'
+          }
+          let rangeStart = resolution.from
+          let rangeEnd = resolution.to
+          if (resolution.block.kind === 'table') {
+            rangeStart = resolution.nodeFrom
+            rangeEnd = resolution.nodeTo
+          }
+          const resolvedPosition: DocumentPosition = {
+            offset: resolution.from,
+            endOffset: resolution.to,
+            blockIndex: resolution.block.blockIndex,
+            blockKind: resolution.block.kind,
+          }
+          const resolvedRange: DocumentRange = {
+            start: { offset: rangeStart },
+            end: { offset: rangeEnd },
+          }
+          emitDocumentEvent('cursor-moved', locateCommand, {
+            position: resolvedPosition,
+            range: resolvedRange,
+            text: target.searchText,
+          })
+          return true
+        }
+      }
+
+      if (hasStructuralRef) {
+        return 'NOT_FOUND'
       }
       emitDocumentEvent('cursor-moved', locateCommand, {
         position,
@@ -941,18 +1117,8 @@ export const documentBridge = {
     }
 
     if (state.kind === 'pdf') {
-      const page = target.position?.page
-      if (typeof page !== 'number' || !Number.isFinite(page) || page < 1) return false
-      try {
-        state.pdfAdapter?.goToPage?.(page)
-      } catch {
-        /* Best-effort PDF page locate must not throw. */
-      }
-      emitDocumentEvent('cursor-moved', locateCommand, {
-        position: { page },
-        text: target.searchText,
-      })
-      return true
+      const detailed = await this.locateDetailed(target)
+      return detailed.ok
     }
 
     if (state.kind === 'text' && state.codeEditor) {
@@ -1018,6 +1184,7 @@ export const documentBridge = {
     changeIdentity('none', null)
     if (wasNone) {
       operationQueue.clear()
+      cachedWordStructureIndexCache?.clear()
       notifyIdentityResetListeners()
     }
     state.kind = 'none'
@@ -1154,6 +1321,108 @@ export const documentBridge = {
     operationQueue.cancelRun(runId)
     runTargetBindings.delete(runId)
     notifyRunEndListeners(runId)
+  },
+
+  async locateDetailed(target: DocumentLocateTarget): Promise<LocateResult> {
+    if (
+      target.filePath
+      && state.filePath
+      && !isSamePath(target.filePath, state.filePath)
+    ) {
+      return {
+        ok: false,
+        code: 'NOT_FOUND',
+        error: 'Target file path does not match the active document.',
+      }
+    }
+
+    if (state.kind !== 'pdf') {
+      const ok = await this.locate(target)
+      if (ok) {
+        return { ok: true }
+      }
+      return { ok: false, code: 'NOT_FOUND', error: 'Locate target could not be resolved.' }
+    }
+
+    const docVersion = currentPdfDocVersion()
+    if (target.docVersion !== undefined && target.docVersion !== docVersion) {
+      return {
+        ok: false,
+        code: 'STALE_VERSION',
+        error: 'PDF document version has changed since this locate target was created.',
+        docVersion,
+      }
+    }
+
+    const page = target.position?.page
+    if (typeof page !== 'number' || !Number.isFinite(page) || !Number.isInteger(page) || page < 1) {
+      return {
+        ok: false,
+        code: 'NOT_FOUND',
+        error: 'Invalid PDF page number.',
+        docVersion,
+      }
+    }
+
+    const totalPages = state.pdfAdapter && typeof state.pdfAdapter.getPageCount === 'function'
+      ? state.pdfAdapter.getPageCount()
+      : 0
+    if (totalPages > 0 && page > totalPages) {
+      return {
+        ok: false,
+        code: 'NOT_FOUND',
+        error: `Page ${page} is out of bounds (total pages: ${totalPages}).`,
+        docVersion,
+      }
+    }
+
+    const locateCommand: AgentEditCommand = {
+      action: 'readDocument',
+      operationId: crypto.randomUUID(),
+      ...(target.searchText ? { text: target.searchText } : {}),
+    }
+
+    if (state.pdfAdapter && typeof state.pdfAdapter.locateMatch === 'function') {
+      const matchResult = await state.pdfAdapter.locateMatch({
+        page,
+        ...(target.bbox ? { bbox: target.bbox } : {}),
+        ...(target.searchText ? { searchText: target.searchText } : {}),
+        ...(target.matchIndex !== undefined ? { matchIndex: target.matchIndex } : {}),
+        ...(target.docVersion !== undefined ? { docVersion: target.docVersion } : {}),
+      })
+      if (!matchResult.ok) {
+        return matchResult
+      }
+      const resolvedPage = matchResult.page ?? page
+      const resolvedBbox = matchResult.bbox ?? target.bbox
+      emitDocumentEvent('cursor-moved', locateCommand, {
+        position: { page: resolvedPage },
+        text: target.searchText,
+        ...(resolvedBbox ? { bbox: resolvedBbox } : {}),
+        ...(target.matchIndex !== undefined ? { matchIndex: target.matchIndex } : {}),
+        docVersion: matchResult.docVersion ?? docVersion,
+      })
+      return matchResult
+    }
+
+    try {
+      state.pdfAdapter?.goToPage?.(page)
+    } catch (cause) {
+      console.warn('[DocumentBridge] Best-effort PDF page locate failed:', cause)
+    }
+    emitDocumentEvent('cursor-moved', locateCommand, {
+      position: { page },
+      text: target.searchText,
+      ...(target.bbox ? { bbox: target.bbox } : {}),
+      ...(target.matchIndex !== undefined ? { matchIndex: target.matchIndex } : {}),
+      docVersion,
+    })
+    return {
+      ok: true,
+      page,
+      ...(target.bbox ? { bbox: target.bbox } : {}),
+      docVersion,
+    }
   },
 
   getDocumentGeneration(): number {
@@ -1358,6 +1627,9 @@ export const documentBridge = {
             ) {
               appliedMutation = true
               state.revision += 1
+              if (state.kind === 'word') {
+                cachedWordStructureIndexCache?.invalidate(state.filePath ?? undefined)
+              }
               emitDocumentEvent('revision-changed', operation, { revision: state.revision })
             }
             if (
@@ -1375,6 +1647,9 @@ export const documentBridge = {
           if (appliedMutation) {
             excelMutatedOrRolledBack = true
             state.revision += 1
+            if (state.kind === 'word') {
+              cachedWordStructureIndexCache?.invalidate(state.filePath ?? undefined)
+            }
             if (preEditSnapshot) {
               rollbackToken = recordRollbackSnapshot(preEditSnapshot)
             }
@@ -1450,6 +1725,9 @@ export const documentBridge = {
       }
     }
     state.revision += 1
+    if (state.kind === 'word') {
+      cachedWordStructureIndexCache?.invalidate(state.filePath ?? undefined)
+    }
     emitDocumentEvent('revision-changed', { action: 'readDocument' }, {
       revision: state.revision,
       message: 'user-edit',
@@ -1773,7 +2051,7 @@ async function executeBatchEdits(
   const batchFilePath = state.filePath
   const batchGeneration = documentGeneration
   const batchExcelOps = batchKind === 'excel' ? await excelDocumentOpsLoader.load() : null
-  const batchWordOps = batchKind === 'word' ? await wordDocumentOpsLoader.load() : null
+  const batchWordOps = batchKind === 'word' ? await loadWordDocumentOps() : null
   if (!isStillCurrent()) {
     return staleResult()
   }
@@ -2421,7 +2699,7 @@ async function insertDocumentText(command: AgentEditCommand): Promise<unknown> {
   }
 
   const expectedGeneration = documentGeneration
-  const { insertWordContentEnhanced } = await wordDocumentOpsLoader.load()
+  const { insertWordContentEnhanced } = await loadWordDocumentOps()
   if (documentGeneration !== expectedGeneration) {
     return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
   }
@@ -2470,7 +2748,7 @@ async function replaceDocumentText(command: AgentEditCommand): Promise<unknown> 
   }
 
   const expectedGeneration = documentGeneration
-  const { replaceWordTextEnhanced } = await wordDocumentOpsLoader.load()
+  const { replaceWordTextEnhanced } = await loadWordDocumentOps()
   if (documentGeneration !== expectedGeneration) {
     return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
   }
@@ -2482,7 +2760,7 @@ async function formatDocumentText(command: AgentEditCommand): Promise<unknown> {
     return { success: false, changed: false, error: 'format_text is only supported for Word documents' }
   }
   const expectedGeneration = documentGeneration
-  const { formatWordTextEnhanced } = await wordDocumentOpsLoader.load()
+  const { formatWordTextEnhanced } = await loadWordDocumentOps()
   if (documentGeneration !== expectedGeneration || state.kind !== 'word') {
     return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
   }
@@ -2494,7 +2772,7 @@ async function editDocumentTable(command: AgentEditCommand): Promise<unknown> {
     return { success: false, changed: false, error: 'edit_table is only supported for Word documents' }
   }
   const expectedGeneration = documentGeneration
-  const { editWordTableEnhanced } = await wordDocumentOpsLoader.load()
+  const { editWordTableEnhanced } = await loadWordDocumentOps()
   if (documentGeneration !== expectedGeneration || state.kind !== 'word') {
     return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
   }
@@ -2506,7 +2784,7 @@ async function deleteDocumentBlock(command: AgentEditCommand): Promise<unknown> 
     return { success: false, changed: false, error: 'delete_block is only supported for Word documents' }
   }
   const expectedGeneration = documentGeneration
-  const { deleteWordBlockEnhanced } = await wordDocumentOpsLoader.load()
+  const { deleteWordBlockEnhanced } = await loadWordDocumentOps()
   if (documentGeneration !== expectedGeneration || state.kind !== 'word') {
     return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
   }
@@ -2741,6 +3019,7 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     pdfAdapter: state.pdfAdapter,
     presentationTextProvider,
     revision: state.revision,
+    generation: documentGeneration,
   }
   const identityStale = () =>
     state.kind !== snapshot.kind ||
@@ -2749,13 +3028,14 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     state.workbook !== snapshot.workbook ||
     state.pdfAdapter !== snapshot.pdfAdapter ||
     presentationTextProvider !== snapshot.presentationTextProvider ||
-    state.revision !== snapshot.revision
+    state.revision !== snapshot.revision ||
+    documentGeneration !== snapshot.generation
 
   if (snapshot.kind === 'word' && snapshot.filePath) {
-    const editor = snapshot.superdoc?.activeEditor
+    const editor = snapshot.superdoc?.activeEditor as { state?: { doc?: unknown } } | undefined
     // Live content is authoritative, even when empty or the disk file moved.
     if (editor?.state?.doc) {
-      const { readWordDocument } = await wordDocumentOpsLoader.load()
+      const { readWordDocument } = await loadWordDocumentOps()
       if (identityStale()) {
         return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
       }
@@ -2766,17 +3046,35 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
         search: command.search,
         sectionHeading: command.sectionHeading,
         tableIndex: command.tableIndex,
+        includeBlocksMetadata: command.includeBlocksMetadata,
         stableRef: command.stableRef,
+        cacheKey: {
+          filePath: snapshot.filePath,
+          documentGeneration: snapshot.generation,
+          revision: snapshot.revision,
+        },
       })
       return { ...wordResult, docVersion: currentVersion }
     }
     const { default: mammoth } = await import('mammoth')
     const arrayBuffer = await readFileBuffer(snapshot.filePath)
     const result = await mammoth.extractRawText({ arrayBuffer })
+    const { truncateWordFallbackText, WORD_MAX_READ_CHARS, WORD_MAX_READ_BYTES } = await loadWordDocumentOps()
     if (identityStale()) {
       return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
     }
-    return buildPlainTextReadResult(result.value, command, currentVersion)
+    const plainRes = buildPlainTextReadResult(result.value, command, currentVersion)
+    const capped = truncateWordFallbackText(plainRes.content ?? '', {
+      maxChars: WORD_MAX_READ_CHARS,
+      maxBytes: WORD_MAX_READ_BYTES,
+    })
+    return {
+      ...plainRes,
+      content: capped.content,
+      truncated: Boolean(plainRes.truncated) || capped.truncated,
+      totalChars: capped.totalChars,
+      shownChars: capped.shownChars,
+    }
   }
   if (snapshot.kind === 'excel' && snapshot.workbook) {
     const { readExcelDocument } = await excelDocumentOpsLoader.load()
@@ -2786,12 +3084,19 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     const excelResult = readExcelDocument(snapshot.workbook, {
       mode: command.mode,
       sheet: command.sheet,
-      maxRows: command.maxRows,
       startRow: command.startRow,
       endRow: command.endRow,
       range: command.range,
+      startCol: command.startCol,
+      maxCols: command.maxCols,
+      maxRows: command.maxRows,
       search: command.search,
       stableRef: command.stableRef,
+      cacheContext: {
+        filePath: snapshot.filePath,
+        documentGeneration: snapshot.generation,
+        revision: snapshot.revision,
+      },
     })
     return { ...excelResult, docVersion: currentVersion }
   }
@@ -2810,6 +3115,7 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
         const sampleText = await snapshot.pdfAdapter.readDocument({
           startPage: 1,
           endPage: sampleEnd,
+          search: command.search,
         })
         if (identityStale()) {
           return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
@@ -2823,7 +3129,21 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
           truncated: false,
         }
       }
-      const content = await snapshot.pdfAdapter.readDocument({
+      if (typeof snapshot.pdfAdapter.readDocumentStructured === 'function') {
+        const structured = await snapshot.pdfAdapter.readDocumentStructured({
+          startPage: effectiveStartPage,
+          endPage: effectiveEndPage,
+          search: command.search,
+        })
+        if (identityStale()) {
+          return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
+        }
+        return {
+          ...structured,
+          mode: command.mode ?? 'slice',
+        }
+      }
+      const rawContent = await snapshot.pdfAdapter.readDocument({
         startPage: effectiveStartPage,
         endPage: effectiveEndPage,
         search: command.search,
@@ -2831,7 +3151,14 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
       if (identityStale()) {
         return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
       }
-      return { success: true, mode: command.mode ?? 'slice', content, docVersion: currentVersion }
+      const clamped = clampPdfTextToSafeBudget(rawContent, PDF_SLICE_SAFE_BYTES - 512)
+      return {
+        success: true,
+        mode: command.mode ?? 'slice',
+        content: clamped.content,
+        ...(clamped.truncated ? { truncated: true } : {}),
+        docVersion: currentVersion,
+      }
     }
     if (command.mode === 'outline') {
       return {
@@ -2847,11 +3174,12 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
       endPage: effectiveEndPage,
       search: command.search,
     })
+    const clampedFallback = clampPdfTextToSafeBudget(sliced.content, PDF_SLICE_SAFE_BYTES - 512)
     return {
       success: true,
       mode: command.mode ?? 'slice',
-      content: sliced.content,
-      truncated: sliced.truncated,
+      content: clampedFallback.content,
+      truncated: sliced.truncated || clampedFallback.truncated,
       docVersion: currentVersion,
     }
   }
@@ -2884,7 +3212,7 @@ registerReadonlyLocatorBridgeProvider({
     codeEditorLineCount: state.codeEditor ? state.codeEditor.getLineCount() : undefined,
   }),
   getDocVersion: () => getCurrentDocVersion(),
-  locateActive: (target) => documentBridge.locate(target),
+  locateActive: async (target) => (await documentBridge.locate(target)) === true,
 })
 
 async function setCell(command: AgentEditCommand): Promise<unknown> {
