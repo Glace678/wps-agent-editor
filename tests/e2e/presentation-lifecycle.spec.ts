@@ -356,7 +356,15 @@ test('owns document zoom, uses non-passive wheel, and isolates edit modal keys a
 
   await page.evaluate(() => {
     const stage = document.querySelector('[data-testid="presentation-stage"]')
-    stage?.dispatchEvent(new KeyboardEvent('keydown', { key: '=', code: 'Equal', metaKey: true, bubbles: true, cancelable: true }))
+    const isMac = /mac/i.test(navigator.platform)
+    stage?.dispatchEvent(new KeyboardEvent('keydown', {
+      key: '=',
+      code: 'Equal',
+      ctrlKey: !isMac,
+      metaKey: isMac,
+      bubbles: true,
+      cancelable: true,
+    }))
   })
   await expect(id('presentation-zoom-value')).toHaveText('150%')
   await expect(documentZoomRoot).toHaveAttribute('data-document-zoom', '1')
@@ -373,4 +381,211 @@ test('owns document zoom, uses non-passive wheel, and isolates edit modal keys a
   await expect(id('presentation-start-slideshow')).toBeVisible()
   await expect(id('presentation-zoom-value')).toHaveText('150%')
   await expect(documentZoomRoot).toHaveAttribute('data-document-zoom', '1')
+})
+
+test('undo and redo restore deleted slides with Ctrl+Z and Ctrl+Y and clear dirty state', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  const twoSlideBytes = await makeSlideshow(2)
+  const oneSlideBytes = await makeSlideshow(1)
+  let prepareCalls = 0
+
+  await page.exposeFunction('mockDeleteSlide', async (rawBytes: number[]) => {
+    const buf = Uint8Array.from(rawBytes)
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+    const metaLen = view.getUint32(4, true)
+    const meta = JSON.parse(new TextDecoder().decode(buf.slice(8, 8 + metaLen))) as {
+      operation: { type: string; slideIndex?: number }
+    }
+    if (meta.operation.type !== 'delete') {
+      throw new Error(`Unexpected mock operation: ${meta.operation.type}`)
+    }
+    const payload = Uint8Array.from(oneSlideBytes)
+    const encodedMeta = new TextEncoder().encode(JSON.stringify({
+      slideCount: 1,
+      currentSlideIndex: 0,
+      converter: 'powerpoint',
+      normalizedWmfCount: 0,
+      hasData: true,
+    }))
+    const out = new Uint8Array(8 + encodedMeta.length + payload.length)
+    out.set([87, 65, 69, 49])
+    new DataView(out.buffer).setUint32(4, encodedMeta.length, true)
+    out.set(encodedMeta, 8)
+    out.set(payload, 8 + encodedMeta.length)
+    return Array.from(out)
+  })
+
+  await page.exposeFunction('recordUndoPrepareCall', () => {
+    prepareCalls += 1
+  })
+
+  await page.addInitScript((bytes) => {
+    const path = '/mock/undo-delete-slides.pptx'
+    const grantId = 'test-undo-slides'
+    const invoke = async (command: string, args?: unknown) => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock', grantId: 'test-home' }
+      if (command === 'files_session_load') {
+        return { mainDirectory: null, currentDirectory: null, recentDirectories: [], openFiles: [{ path, grantId }], activeFile: path }
+      }
+      if (command === 'files_stat') return { exists: true, size: bytes.length, modifiedAt: 1, createdAt: 1, extension: 'pptx' }
+      if (command === 'documents_prepare_presentation') {
+        const record = Reflect.get(window, 'recordUndoPrepareCall') as () => Promise<void>
+        await record()
+        const meta = new TextEncoder().encode(JSON.stringify({ convertedFromLegacy: false, converter: null, normalizedWmfCount: 0 }))
+        const out = new Uint8Array(8 + meta.length + bytes.length)
+        out.set([87, 65, 69, 49])
+        new DataView(out.buffer).setUint32(4, meta.length, true)
+        out.set(meta, 8)
+        out.set(bytes, 8 + meta.length)
+        return out
+      }
+      if (command === 'documents_edit_presentation') {
+        const raw = args instanceof Uint8Array
+          ? Array.from(args)
+          : ArrayBuffer.isView(args)
+            ? Array.from(new Uint8Array(args.buffer, args.byteOffset, args.byteLength))
+            : args instanceof ArrayBuffer
+              ? Array.from(new Uint8Array(args))
+              : []
+        const editFn = Reflect.get(window, 'mockDeleteSlide') as (payload: number[]) => Promise<number[]>
+        return Uint8Array.from(await editFn(raw))
+      }
+      if (command === 'documents_read_file') return Uint8Array.from(bytes)
+      if (command === 'providers_auth_status') return {}
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if ([
+        'files_list', 'files_search', 'files_get_recent', 'agents_list',
+        'agents_conversations_list', 'providers_list', 'documents_list_fonts',
+        'app_take_startup_files', 'app_take_recovery_notices',
+      ].includes(command)) return []
+      return { success: true }
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  }, twoSlideBytes)
+
+  await page.goto('/')
+  const id = (name: string) => page.getByTestId(name)
+  await expect(id('presentation-thumbnail-2')).toBeVisible({ timeout: 30_000 })
+  const prepareCallsAfterLoad = prepareCalls
+  expect(prepareCallsAfterLoad).toBeGreaterThanOrEqual(1)
+
+  const dirtyDot = page.locator('[role="tablist"] span.rounded-full.h-2.w-2')
+  await expect(dirtyDot).toHaveCount(0)
+
+  // Delete slide 2 -> only 1 slide remains and tab shows dirty indicator
+  await id('presentation-next-slide').click()
+  await expect(id('presentation-page-input')).toHaveValue('2')
+  await id('presentation-delete-slide').click()
+  await expect(id('presentation-thumbnail-2')).toHaveCount(0)
+  await expect(id('presentation-page-input')).toHaveValue('1')
+  await expect(dirtyDot).toHaveCount(1)
+
+  // Ctrl+Z restores slide 2 from in-memory snapshot without calling preparePresentation, and clears dirty indicator
+  await page.keyboard.press('Control+z')
+  await expect(id('presentation-thumbnail-2')).toBeVisible({ timeout: 15_000 })
+  await expect(id('presentation-page-input')).toHaveValue('2')
+  await expect(id('presentation-slide-host')).toContainText('Second page body')
+  await expect(dirtyDot).toHaveCount(0)
+  expect(prepareCalls).toBe(prepareCallsAfterLoad)
+
+  if (process.env.WAE_PRESENTATION_UNDO_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_PRESENTATION_UNDO_SCREENSHOT })
+  }
+
+  // Ctrl+Y reapplies slide deletion and marks dirty again
+  await page.keyboard.press('Control+y')
+  await expect(id('presentation-thumbnail-2')).toHaveCount(0)
+  await expect(id('presentation-page-input')).toHaveValue('1')
+  await expect(dirtyDot).toHaveCount(1)
+  expect(prepareCalls).toBe(prepareCallsAfterLoad)
+})
+
+test('clicking Retry on presentation load error invalidates stale preparedFileCache', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  const validBytes = await makeSlideshow(2)
+  let prepareCalls = 0
+  let serveCorruptBuffer = true
+
+  await page.exposeFunction('mockRetryPrepare', async () => {
+    prepareCalls += 1
+    // Initially returns a non-empty corrupt buffer (cached in preparedFileCache);
+    // after Retry flips the flag, returns valid PPTX bytes even though files_stat never changes.
+    const payload = serveCorruptBuffer ? Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]) : Uint8Array.from(validBytes)
+    const meta = new TextEncoder().encode(JSON.stringify({
+      convertedFromLegacy: true,
+      converter: 'libreoffice',
+      normalizedWmfCount: 0,
+    }))
+    const out = new Uint8Array(8 + meta.length + payload.length)
+    out.set([87, 65, 69, 49])
+    new DataView(out.buffer).setUint32(4, meta.length, true)
+    out.set(meta, 8)
+    out.set(payload, 8 + meta.length)
+    return Array.from(out)
+  })
+
+  await page.addInitScript(() => {
+    const path = '/mock/flaky-legacy.ppt'
+    const grantId = 'test-flaky-ppt'
+
+    const origConsoleError = console.error.bind(console)
+    console.error = (...args: unknown[]) => {
+      const rendered = args.map((a) => String(a)).join(' ')
+      if (rendered.includes('[PresentationViewer] Unable to open presentation:')) {
+        return
+      }
+      origConsoleError(...args)
+    }
+
+    const invoke = async (command: string) => {
+      if (command === 'plugin:event|listen') return 1
+      if (command === 'plugin:event|unlisten') return null
+      if (command === 'files_get_home') return { path: '/mock', grantId: 'test-home' }
+      if (command === 'files_session_load') {
+        return { mainDirectory: null, currentDirectory: null, recentDirectories: [], openFiles: [{ path, grantId }], activeFile: path }
+      }
+      if (command === 'files_stat') {
+        return { exists: true, size: 512, modifiedAt: 1700000000000, createdAt: 1700000000000, extension: 'ppt' }
+      }
+      if (command === 'documents_prepare_presentation') {
+        const prepareFn = Reflect.get(window, 'mockRetryPrepare') as () => Promise<number[]>
+        return Uint8Array.from(await prepareFn())
+      }
+      if (command === 'process_probe_dependencies') return {}
+      if (command === 'providers_auth_status') return {}
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if ([
+        'files_list', 'files_search', 'files_get_recent', 'agents_list',
+        'agents_conversations_list', 'providers_list', 'documents_list_fonts',
+        'app_take_startup_files', 'app_take_recovery_notices',
+      ].includes(command)) return []
+      return { success: true }
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  })
+
+  await page.goto('/')
+  const id = (name: string) => page.getByTestId(name)
+  const retryButton = page.getByRole('button', { name: /try again|retry|重试/i })
+  await expect(retryButton).toBeVisible({ timeout: 30_000 })
+  const callsBeforeRetry = prepareCalls
+  expect(callsBeforeRetry).toBeGreaterThanOrEqual(1)
+
+  serveCorruptBuffer = false
+  await retryButton.click()
+  await expect(id('presentation-thumbnail-2')).toBeVisible({ timeout: 30_000 })
+  await expect(id('presentation-slide-host')).toContainText('Animated first body')
+  expect(prepareCalls).toBe(callsBeforeRetry + 1)
 })
