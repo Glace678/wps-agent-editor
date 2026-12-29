@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
@@ -8,17 +8,22 @@ import {
   Layers,
   Loader2,
   Network,
+  ShieldCheck,
   Square,
   Users,
   X,
+  Zap,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { AnimatedEllipsis } from '@/components/ui/animated-ellipsis'
 import { ProviderLogo } from './ProviderLogo'
+import { DocumentProposalCard } from './DocumentProposalCard'
+import { useAgentStore } from '@/stores/agent.store'
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import {
   createCollaborationTranscriptBuilder,
   isSystemLineKey,
@@ -28,6 +33,7 @@ import {
   type TranscriptItem,
 } from '@/lib/collaboration-transcript'
 import { modelDisplayName, type AgentIdentity } from '@/lib/agent-model'
+import { computeSessionCacheMetrics, SESSION_CACHE_TONE_CLASS } from '@/lib/agent-session-cache'
 import type {
   AgentCollaborationEvent,
   AgentConfig,
@@ -108,11 +114,8 @@ export function computeTranscriptWindow(
   let hi = count - 1
   while (lo < hi) {
     const mid = (lo + hi) >>> 1
-    if (offsets[mid + 1] <= effectiveScrollTop) {
-      lo = mid + 1
-    } else {
-      hi = mid
-    }
+    if (offsets[mid + 1] <= effectiveScrollTop) lo = mid + 1
+    else hi = mid
   }
   const visibleStart = lo
 
@@ -121,11 +124,8 @@ export function computeTranscriptWindow(
   hi = count
   while (lo < hi) {
     const mid = (lo + hi) >>> 1
-    if (offsets[mid] < viewBottom) {
-      lo = mid + 1
-    } else {
-      hi = mid
-    }
+    if (offsets[mid] < viewBottom) lo = mid + 1
+    else hi = mid
   }
   const visibleEnd = lo
 
@@ -136,14 +136,7 @@ export function computeTranscriptWindow(
     ? Math.max(0, totalHeightPx - offsets[endIndex] + COLLABORATION_ROW_GAP_PX)
     : 0
 
-  return {
-    startIndex,
-    endIndex,
-    topSpacerPx,
-    bottomSpacerPx,
-    totalHeightPx,
-    isWindowed: true,
-  }
+  return { startIndex, endIndex, topSpacerPx, bottomSpacerPx, totalHeightPx, isWindowed: true }
 }
 
 function isPanelResizing(element: HTMLElement | null): boolean {
@@ -417,10 +410,26 @@ export function CollaborationChat({
     [providers],
   )
 
+  const cacheParticipantId = `collaborationTranscript:${useId()}`
   const transcriptBuilderRef = useRef<CollaborationTranscriptBuilder | null>(null)
   if (!transcriptBuilderRef.current) {
     transcriptBuilderRef.current = createCollaborationTranscriptBuilder()
   }
+
+  useEffect(() => {
+    const unregisterCache = registerCacheEvictionParticipant({
+      id: cacheParticipantId,
+      evictIdle: (maxAgeMs, now) =>
+        transcriptBuilderRef.current?.evictIdleCaches(maxAgeMs, now) ?? 0,
+      clear: () => {
+        transcriptBuilderRef.current?.clearCaches()
+      },
+    })
+    return () => {
+      unregisterCache()
+      transcriptBuilderRef.current?.reset()
+    }
+  }, [cacheParticipantId])
 
   const items = useMemo(
     () => transcriptBuilderRef.current!.update(events, agents, mode),
@@ -438,6 +447,21 @@ export function CollaborationChat({
     lastScrollTopRef.current = 0
     pendingScrollAfterResizeRef.current = false
   }
+  const editPolicy = useAgentStore((s) => s.editPolicy)
+  const setEditPolicy = useAgentStore((s) => s.setEditPolicy)
+  const documentProposals = useAgentStore((s) => s.documentProposals)
+  const activeCollabRunId = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      if (events[i]?.runId) return events[i]!.runId
+    }
+    return undefined
+  }, [events])
+  const visibleProposals = useMemo(
+    () => (activeCollabRunId
+      ? documentProposals.filter((proposal) => proposal.runId === activeCollabRunId)
+      : []),
+    [activeCollabRunId, documentProposals],
+  )
 
   // Prompt-cache readout for the whole run: the backend caches the system
   // prefix plus a rolling window over the conversation tail, so a healthy run
@@ -446,7 +470,16 @@ export function CollaborationChat({
     () => summarizeCollaborationCacheUsage(events),
     [events],
   )
-  const cacheRateLabel = `${(cacheSummary.hitRate * 100).toFixed(1)}%`
+  const cacheMetrics = useMemo(
+    () => computeSessionCacheMetrics(
+      cacheSummary.cacheReadTokens,
+      cacheSummary.cacheWriteTokens,
+      cacheSummary.cacheMissTokens,
+      cacheSummary.requests,
+    ),
+    [cacheSummary],
+  )
+  const cacheRateLabel = cacheMetrics.tooltipRateText
   const cacheTooltip = [
     t('agentUi.cacheRate', {
       rate: cacheRateLabel,
@@ -570,14 +603,12 @@ export function CollaborationChat({
       lastScrollTopRef.current = viewport.scrollTop
       return pinnedToBottomRef.current !== prevPinned
     }
-
     const onScroll = () => {
       const pinChanged = updatePinFromDistance()
       if (pinChanged || itemsLengthRef.current > COLLABORATION_WINDOW_THRESHOLD) {
         scheduleWindowSync(false)
       }
     }
-
     const onWheel = (event: WheelEvent) => {
       if (event.deltaY < 0 && viewport.scrollHeight > viewport.clientHeight + BOTTOM_PIN_THRESHOLD_PX) {
         const wasPinned = pinnedToBottomRef.current
@@ -587,7 +618,6 @@ export function CollaborationChat({
         }
       }
     }
-
     const onUserPointerOrTouch = () => {
       const distanceFromBottom = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop
       if (distanceFromBottom > BOTTOM_PIN_THRESHOLD_PX && pinnedToBottomRef.current) {
@@ -595,14 +625,10 @@ export function CollaborationChat({
         scheduleWindowSync(false)
       }
     }
-
     viewport.addEventListener('scroll', onScroll, { passive: true })
     viewport.addEventListener('wheel', onWheel, { passive: true })
     viewport.addEventListener('pointerdown', onUserPointerOrTouch, { passive: true })
     viewport.addEventListener('touchstart', onUserPointerOrTouch, { passive: true })
-
-    // Observe ResizeObserver on viewport + mounted transcript rows so streaming
-    // height growth keeps pinned users at the bottom and keeps spacers accurate.
     const rowObserver = typeof ResizeObserver === 'function'
       ? new ResizeObserver((entries) => {
           let heightsChanged = false
@@ -619,9 +645,7 @@ export function CollaborationChat({
             }
           }
           if (!heightsChanged) return
-          if (pinnedToBottomRef.current) {
-            scheduleScrollToBottom()
-          }
+          if (pinnedToBottomRef.current) scheduleScrollToBottom()
           if (itemsLengthRef.current > COLLABORATION_WINDOW_THRESHOLD && !isPanelResizing(viewport)) {
             scheduleWindowSync(true)
           }
@@ -629,55 +653,35 @@ export function CollaborationChat({
       : null
     rowResizeObserverRef.current = rowObserver
     if (rowObserver) {
-      for (const node of rowElementsRef.current.values()) {
-        rowObserver.observe(node)
-      }
+      for (const node of rowElementsRef.current.values()) rowObserver.observe(node)
     }
-
     const viewportResizeObserver = typeof ResizeObserver === 'function'
       ? new ResizeObserver(() => {
           if (isPanelResizing(viewport)) {
-            if (pinnedToBottomRef.current) {
-              pendingScrollAfterResizeRef.current = true
-            }
+            if (pinnedToBottomRef.current) pendingScrollAfterResizeRef.current = true
             return
           }
-          if (itemsLengthRef.current > COLLABORATION_WINDOW_THRESHOLD) {
-            scheduleWindowSync(false)
-          }
-          if (pinnedToBottomRef.current) {
-            scheduleScrollToBottom()
-          }
+          if (itemsLengthRef.current > COLLABORATION_WINDOW_THRESHOLD) scheduleWindowSync(false)
+          if (pinnedToBottomRef.current) scheduleScrollToBottom()
         })
       : null
     viewportResizeObserver?.observe(viewport)
-
-    // Observe ancestor `data-panel-resizing` attribute removal so a single scroll
-    // sync runs immediately after ResizableThreeColumnLayout finishes a panel drag.
     let resizeMutationObserver: MutationObserver | null = null
     if (typeof MutationObserver === 'function') {
       resizeMutationObserver = new MutationObserver(() => {
         if (isPanelResizing(viewport)) return
         if (pendingScrollAfterResizeRef.current || pinnedToBottomRef.current) {
           pendingScrollAfterResizeRef.current = false
-          if (itemsLengthRef.current > COLLABORATION_WINDOW_THRESHOLD) {
-            scheduleWindowSync(false)
-          }
-          if (pinnedToBottomRef.current) {
-            scheduleScrollToBottom()
-          }
+          if (itemsLengthRef.current > COLLABORATION_WINDOW_THRESHOLD) scheduleWindowSync(false)
+          if (pinnedToBottomRef.current) scheduleScrollToBottom()
         }
       })
       let ancestor: HTMLElement | null = viewport.parentElement
       while (ancestor) {
-        resizeMutationObserver.observe(ancestor, {
-          attributes: true,
-          attributeFilter: ['data-panel-resizing'],
-        })
+        resizeMutationObserver.observe(ancestor, { attributes: true, attributeFilter: ['data-panel-resizing'] })
         ancestor = ancestor.parentElement
       }
     }
-
     return () => {
       viewport.removeEventListener('scroll', onScroll)
       viewport.removeEventListener('wheel', onWheel)
@@ -699,9 +703,7 @@ export function CollaborationChat({
   }, [scheduleScrollToBottom, scheduleWindowSync])
 
   useLayoutEffect(() => {
-    if (isAboveWindowThreshold) {
-      scheduleWindowSync(false)
-    }
+    if (isAboveWindowThreshold) scheduleWindowSync(false)
   }, [isAboveWindowThreshold, scheduleWindowSync])
 
   useEffect(() => {
@@ -725,15 +727,8 @@ export function CollaborationChat({
       scrollMetrics.viewportHeight,
       scrollMetrics.pinnedToBottom,
     ),
-    [
-      items,
-      scrollMetrics.scrollTop,
-      scrollMetrics.viewportHeight,
-      scrollMetrics.pinnedToBottom,
-      scrollMetrics.heightVersion,
-    ],
+    [items, scrollMetrics.scrollTop, scrollMetrics.viewportHeight, scrollMetrics.pinnedToBottom, scrollMetrics.heightVersion],
   )
-
   const visibleItems = windowState.isWindowed
     ? items.slice(windowState.startIndex, windowState.endIndex)
     : items
@@ -757,6 +752,10 @@ export function CollaborationChat({
         return t('agentUi.lineDocumentApplied', { agent: p.agent, action: p.action })
       case 'documentRejected':
         return t('agentUi.lineDocumentRejected', { agent: p.agent, action: p.action })
+      case 'approvalRequired':
+        return t('agentUi.lineApprovalRequired', { agent: p.agent || t('agents.agent'), detail: p.detail })
+      case 'runPaused':
+        return t('agentUi.lineRunPaused', { agent: p.agent || t('agents.agent') })
       case 'runComplete':
         return t('agentUi.lineRunComplete')
       case 'runCancelled':
@@ -795,10 +794,14 @@ export function CollaborationChat({
             {isRunning && <Loader2 className="h-3 w-3 shrink-0 animate-spin text-primary" />}
             {cacheSummary.measured && (
               <span
-                className="flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400"
+                className={cn(
+                  'flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium tabular-nums',
+                  SESSION_CACHE_TONE_CLASS[cacheMetrics.tone],
+                )}
                 title={cacheTooltip}
                 aria-label={cacheTooltip}
                 data-testid="collaboration-cache-rate"
+                data-cache-tone={cacheMetrics.tone}
               >
                 <Database className="h-2.5 w-2.5" />
                 {cacheRateLabel}
@@ -806,6 +809,34 @@ export function CollaborationChat({
             )}
           </div>
           <div className="flex shrink-0 items-center gap-0.5">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant={editPolicy === 'confirm' ? 'secondary' : 'ghost'}
+                  size="sm"
+                  className={
+                    editPolicy === 'confirm'
+                      ? 'h-6 gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 text-[10px] font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-300'
+                      : 'h-6 gap-1 rounded-md px-1.5 text-[10px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground'
+                  }
+                  onClick={() => setEditPolicy(editPolicy === 'confirm' ? 'auto-apply' : 'confirm')}
+                  aria-pressed={editPolicy === 'confirm'}
+                  data-testid="collaboration-edit-policy-toggle"
+                  data-edit-policy={editPolicy}
+                >
+                  {editPolicy === 'confirm' ? (
+                    <ShieldCheck className="h-3 w-3 shrink-0" />
+                  ) : (
+                    <Zap className="h-3 w-3 shrink-0" />
+                  )}
+                  <span>{editPolicy === 'confirm' ? t('agentUi.editPolicyConfirm') : t('agentUi.editPolicyAuto')}</span>
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" className="max-w-[220px] rounded-xl border bg-popover px-3 py-1.5 text-center text-[11px] font-medium text-popover-foreground shadow-md">
+                {editPolicy === 'confirm' ? t('agentUi.editPolicyTooltipConfirm') : t('agentUi.editPolicyTooltipAuto')}
+              </TooltipContent>
+            </Tooltip>
             {isRunning && (
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -865,12 +896,7 @@ export function CollaborationChat({
                 if (item.kind === 'task') {
                   row = <TaskTranscriptRow text={item.text} />
                 } else if (item.kind === 'system') {
-                  row = (
-                    <SystemTranscriptRow
-                      tone={item.tone}
-                      text={systemText(item)}
-                    />
-                  )
+                  row = <SystemTranscriptRow tone={item.tone} text={systemText(item)} />
                 } else if (item.kind === 'delegation') {
                   row = (
                     <DelegationTranscriptRow
@@ -902,7 +928,6 @@ export function CollaborationChat({
                     />
                   )
                 }
-
                 return (
                   <div
                     key={item.key}
@@ -921,6 +946,9 @@ export function CollaborationChat({
                 style={{ height: windowState.bottomSpacerPx }}
               />
             )}
+            {visibleProposals.map((proposal) => (
+              <DocumentProposalCard key={proposal.operationId} proposal={proposal} />
+            ))}
           </div>
         </ScrollArea>
       </section>
