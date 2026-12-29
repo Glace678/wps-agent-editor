@@ -79,6 +79,49 @@ const rightAligned2: PdfTextLine[] = [
   makeLine(1, 'Authorized Signature', 0.50, 0.40),
 ]
 assert.equal(inferBlockAlign(rightAligned2, PAGE_WIDTH), 'right')
+const rightAligned2Paras = textParagraphs(rightAligned2, PAGE_WIDTH, PAGE_HEIGHT)
+assert.equal(rightAligned2Paras.length, 1)
+assert.equal(rightAligned2Paras[0]!.align, 'right')
+assert.equal(rightAligned2Paras[0]!.firstLineIndent, 0)
+
+// 4b. 2-line right-aligned prose block with large offset (> 3 * fontSize) must remain 'right'.
+const rightAlignedProse2: PdfTextLine[] = [
+  makeLine(0, 'Beijing Office', 0.65, 0.25),
+  makeLine(1, 'Authorized Representative', 0.50, 0.40),
+]
+assert.equal(inferBlockAlign(rightAlignedProse2, PAGE_WIDTH), 'right')
+const rightAlignedProse2Paras = textParagraphs(rightAlignedProse2, PAGE_WIDTH, PAGE_HEIGHT)
+assert.equal(rightAlignedProse2Paras.length, 1)
+assert.equal(rightAlignedProse2Paras[0]!.align, 'right')
+assert.equal(rightAlignedProse2Paras[0]!.firstLineIndent, 0)
+
+// 4c. 2-line first-line-indented (24pt) right-edge-aligned Chinese & English body paragraphs.
+const indent24 = 24 / PAGE_WIDTH
+const indentedTwoLineZh: PdfTextLine[] = [
+  makeLine(0, '根据双方友好协商，本合同自签署之日起正式生效执行。', 0.10 + indent24, 0.80 - indent24),
+  makeLine(1, '任何一方如需变更合同条款，须提前十五个工作日书面通知对方。', 0.10, 0.80),
+]
+assert.equal(inferBlockAlign(indentedTwoLineZh, PAGE_WIDTH), 'left')
+const paras2Zh = textParagraphs(indentedTwoLineZh, PAGE_WIDTH, PAGE_HEIGHT)
+assert.equal(paras2Zh.length, 1, '2-line indented Chinese paragraph must stay one group')
+assert.equal(paras2Zh[0]!.align, 'left')
+assert.ok(
+  Math.abs((paras2Zh[0]!.firstLineIndent ?? 0) - 24) < 1e-6,
+  `expected firstLineIndent ~24pt for Chinese 2-line paragraph, got ${paras2Zh[0]!.firstLineIndent}`,
+)
+
+const indentedTwoLineEn: PdfTextLine[] = [
+  makeLine(0, 'This agreement shall take effect upon execution by both parties.', 0.10 + indent24, 0.80 - indent24),
+  makeLine(1, 'Any amendment must be confirmed in writing with prior notice to all sides.', 0.10, 0.80),
+]
+assert.equal(inferBlockAlign(indentedTwoLineEn, PAGE_WIDTH), 'left')
+const paras2En = textParagraphs(indentedTwoLineEn, PAGE_WIDTH, PAGE_HEIGHT)
+assert.equal(paras2En.length, 1, '2-line indented English paragraph must stay one group')
+assert.equal(paras2En[0]!.align, 'left')
+assert.ok(
+  Math.abs((paras2En[0]!.firstLineIndent ?? 0) - 24) < 1e-6,
+  `expected firstLineIndent ~24pt for English 2-line paragraph, got ${paras2En[0]!.firstLineIndent}`,
+)
 
 // 5. Centered multi-line paragraphs (shared midpoints).
 const centered3: PdfTextLine[] = [
