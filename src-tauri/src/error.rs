@@ -78,6 +78,7 @@ pub mod codes {
 
     // Documents.
     pub const CONVERSION_FAILED: &str = "conversion-failed";
+    pub const FILE_CONFLICT: &str = "file-conflict";
     pub const FONT_TOO_LARGE: &str = "font-too-large";
     pub const IMAGE_TOO_LARGE: &str = "image-too-large";
     pub const INVALID_BINARY: &str = "invalid-binary";
@@ -87,6 +88,8 @@ pub mod codes {
     pub const PRESENTATION_MEDIA_LIMIT: &str = "presentation-media-limit";
     pub const PRESENTATION_NODE_NOT_FOUND: &str = "presentation-node-not-found";
     pub const PRESENTATION_NODE_NOT_TEXT: &str = "presentation-node-not-text";
+    pub const PRESENTATION_REUSE_CONFORMANCE_MISMATCH: &str =
+        "presentation-reuse-conformance-mismatch";
     pub const PRESENTATION_REUSE_EMPTY: &str = "presentation-reuse-empty";
     pub const PRESENTATION_REUSE_FILE_NOT_FOUND: &str = "presentation-reuse-file-not-found";
     pub const PRESENTATION_REUSE_INVALID: &str = "presentation-reuse-invalid";
@@ -203,6 +206,7 @@ pub mod codes {
         SESSION_ENDED,
         SESSION_LIMIT,
         CONVERSION_FAILED,
+        FILE_CONFLICT,
         FONT_TOO_LARGE,
         IMAGE_TOO_LARGE,
         INVALID_BINARY,
@@ -212,6 +216,7 @@ pub mod codes {
         PRESENTATION_MEDIA_LIMIT,
         PRESENTATION_NODE_NOT_FOUND,
         PRESENTATION_NODE_NOT_TEXT,
+        PRESENTATION_REUSE_CONFORMANCE_MISMATCH,
         PRESENTATION_REUSE_EMPTY,
         PRESENTATION_REUSE_FILE_NOT_FOUND,
         PRESENTATION_REUSE_INVALID,

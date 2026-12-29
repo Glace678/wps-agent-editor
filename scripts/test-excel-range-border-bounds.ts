@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
 import ExcelJS from 'exceljs'
+import * as coreEsm from '@fortune-sheet/core'
 import type { Sheet } from '@fortune-sheet/core'
 import {
   buildExcelPrintHtml,
   buildExcelPrintModel,
   DEFAULT_MAX_PRINT_CELLS,
 } from '../src/lightweight-office/excel-print'
+
+const require = createRequire(import.meta.url)
+const coreCjs = require('@fortune-sheet/core')
 import {
   applyFortuneBorders,
   MAX_EXPORT_RANGE_BORDER_CELLS,
@@ -494,6 +499,101 @@ async function testWholeRowBordersExport(): Promise<void> {
   assert.equal(ws2.getCell('Z2').border?.bottom, undefined)
 }
 
+async function test50kBorderViewportSpatialIndex(): Promise<void> {
+  const rowCount = 10_000
+  const colCount = 5
+  const data = Array.from({ length: rowCount }, () =>
+    Array.from({ length: colCount }, () => ({ v: 'x', m: 'x' })),
+  )
+  // 50,000 individual cell borders (10,000 rows x 5 cols)
+  const borderInfo: Array<Record<string, unknown>> = []
+  for (let r = 0; r < rowCount; r += 1) {
+    for (let c = 0; c < colCount; c += 1) {
+      borderInfo.push({
+        rangeType: 'cell',
+        value: {
+          row_index: r,
+          col_index: c,
+          l: { style: 1, color: '#111111' },
+          r: { style: 1, color: '#222222' },
+          t: { style: 1, color: '#333333' },
+          b: { style: 1, color: '#444444' },
+        },
+      })
+    }
+  }
+  // Interleaved range border-none clearing row 5002 col 2
+  borderInfo.push({
+    rangeType: 'range',
+    borderType: 'border-none',
+    range: [{ row: [5002, 5002], column: [2, 2] }],
+  })
+  // Range border-left overlapping a 2x2 merged region at (5005, 1)
+  borderInfo.push({
+    rangeType: 'range',
+    borderType: 'border-left',
+    style: 8,
+    color: '#ff0000',
+    range: [{ row: [5005, 5006], column: [2, 2] }],
+  })
+
+  for (const [label, core] of [['ESM', coreEsm], ['CJS', coreCjs]] as const) {
+    const ctx = core.defaultContext()
+    ctx.currentSheetId = 'border-50k'
+    ctx.config = {
+      borderInfo,
+      merge: {
+        '5005_1': { r: 5005, c: 1, rs: 2, cs: 2 },
+      },
+    }
+    ctx.luckysheetfile = [
+      {
+        id: 'border-50k',
+        name: 'Border50k',
+        status: 1,
+        order: 0,
+        data,
+        config: ctx.config,
+      },
+    ]
+
+    // Warm up spatial index on first query
+    const first = core.getBorderInfoComputeRange(ctx, 5000, 5030, 0, 4)
+    assert.equal(first['5000_0']?.l?.color, '#111111', `${label}: viewport cell border present`)
+    assert.equal(first['4999_0'], undefined, `${label}: out-of-viewport cell excluded`)
+    assert.equal(first['5002_2'], undefined, `${label}: interleaved range border-none must clear cell border`)
+    assert.equal(first['5005_2']?.l, null, `${label}: merged interior left border must be nulled by merge pre-index`)
+
+    // Steady-state query over 30 visible rows must be O(R_vis * C_vis), well under 10ms
+    const t0 = performance.now()
+    for (let iter = 0; iter < 20; iter += 1) {
+      const vp = core.getBorderInfoComputeRange(ctx, 5000 + iter, 5030 + iter, 0, 4)
+      assert.ok(vp[`${5000 + iter}_0`] != null)
+    }
+    const avgMs = (performance.now() - t0) / 20
+    assert.ok(avgMs < 10, `${label}: 50k border viewport query should average < 10ms (got ${avgMs.toFixed(2)}ms)`)
+
+    // Replacing borderInfo reference invalidates spatial index immediately
+    const updatedBorders = borderInfo.concat([
+      {
+        rangeType: 'cell',
+        value: {
+          row_index: 5000,
+          col_index: 0,
+          l: { style: 8, color: '#00ff00' },
+        },
+      },
+    ])
+    ctx.config = {
+      ...ctx.config,
+      borderInfo: updatedBorders,
+    }
+    ctx.luckysheetfile[0].config = ctx.config
+    const afterUpdate = core.getBorderInfoComputeRange(ctx, 5000, 5005, 0, 4)
+    assert.equal(afterUpdate['5000_0']?.l?.color, '#00ff00', `${label}: new borderInfo ref must invalidate spatial index`)
+  }
+}
+
 async function main(): Promise<void> {
   await testAllBorderTypesInPrintAndExport()
   await testBorderNoneNeighborEdgeClearing()
@@ -502,6 +602,7 @@ async function main(): Promise<void> {
   await testHiddenRowsColsAndMergedCells()
   await test10001x31RangeClampingPrintAndExport()
   await testWholeRowBordersExport()
+  await test50kBorderViewportSpatialIndex()
   console.log('excel range border bounds: ok')
 }
 

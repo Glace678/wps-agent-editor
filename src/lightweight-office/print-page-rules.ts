@@ -63,6 +63,14 @@ export function cleanupDynamicPageRules(
  * named `@page` rules with `margin: 0` for every other bucket, bind non-default
  * elements via the CSS `page` property, and mount the `<style>` element in
  * `document.head` (falling back to `document.documentElement`).
+ *
+ * Engine note (macOS WKWebView / WebKit): WebKit ignores named `@page` rules
+ * (`@page <name>`) and only honors the unnamed default `@page` rule. Writing
+ * the dominant orientation/size into the default `@page` rule keeps single-
+ * orientation documents and the majority pages of mixed-orientation Word/PDF
+ * documents accurate on macOS; switching page orientation across individual
+ * pages within a single mixed-orientation print job remains a native WKWebView
+ * engine limitation.
  */
 export function injectDynamicPageRules(options: InjectDynamicPageRulesOptions): DynamicPageRulesHandle {
   const { items, unit, styleAttr, namedPagePrefix } = options
