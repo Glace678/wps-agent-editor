@@ -144,6 +144,7 @@ export const STRUCTURAL_TESTS = [
   'test-modal-dialog-focus.mjs',
   'test-modal-shortcut-isolation.ts',
   'test-monaco-action-disposal.ts',
+  'test-monaco-lazy-languages.ts',
   'test-monaco-slim-entry.mjs',
   'test-monaco-workers-and-text-history.ts',
   'test-multi-tables.ts',
@@ -517,7 +518,11 @@ export async function runStructuralTests({
   concurrency = resolveConcurrency(),
   timeoutMs = DEFAULT_TIMEOUT_MS,
   cwd = root,
-  env = { ...process.env, TSX_TSCONFIG_PATH: path.join(root, 'tsconfig.web.json') },
+  env = {
+    ...process.env,
+    TSX_TSCONFIG_PATH: path.join(root, 'tsconfig.web.json'),
+    WAE_STRUCTURAL_CONCURRENCY: String(concurrency),
+  },
   quiet = false,
   registerSignalHandlers = true,
 } = {}) {
