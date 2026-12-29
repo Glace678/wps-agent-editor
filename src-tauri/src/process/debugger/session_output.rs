@@ -36,6 +36,30 @@ pub(super) fn join_readers_with_timeout(mut readers: Vec<JoinHandle<()>>, timeou
     }
 }
 
+fn abort_session_from_reader(session: &DebugSession) {
+    if !session.stopping.swap(true, Ordering::SeqCst) {
+        if let DebugControl::Node(sender) = &session.control {
+            let _ = sender.try_send(NodeRequest::Stop);
+        }
+        let _ = terminate_child(session);
+        session.child_exit.notify_stopped();
+    }
+    remove_session(session);
+}
+
+fn fail_monitor_session(session: &DebugSession, readers: Vec<JoinHandle<()>>) {
+    emit_event(
+        session,
+        json!({ "event": "error", "messageKey": "debugger.monitorFailed" }),
+    );
+    session.stopping.store(true, Ordering::SeqCst);
+    let code = terminate_child(session);
+    join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
+    session.child_exit.mark_readers_drained();
+    emit_exit_once(session, code);
+    remove_session(session);
+}
+
 pub(super) fn spawn_output_reader(
     session: Arc<DebugSession>,
     mut reader: impl Read + Send + 'static,
@@ -162,6 +186,7 @@ pub(super) fn spawn_output_reader(
                         session.id
                     );
                     channel_closed = true;
+                    abort_session_from_reader(&session);
                     break;
                 }
 
@@ -194,6 +219,7 @@ pub(super) fn spawn_output_reader(
                         "debug {kind} reader failed to flush trailing output for session {}",
                         session.id
                     );
+                    abort_session_from_reader(&session);
                 }
             }
         }) {
@@ -345,6 +371,8 @@ pub(super) fn spawn_child_monitor_with_max_age(
     max_age: Duration,
 ) -> Option<JoinHandle<()>> {
     let session_id = session.id.clone();
+    let attach_notifier = session.child_exit.clone();
+    attach_notifier.mark_monitor_attached();
     // wps_10 D1: monitor spawn failures must not be swallowed.
     match std::thread::Builder::new()
         .name(format!("debug-monitor-{session_id}"))
@@ -361,11 +389,7 @@ pub(super) fn spawn_child_monitor_with_max_age(
                     "failed to start debug child exit waiter for session {}: {error}",
                     session.id
                 );
-                emit_event(
-                    &session,
-                    json!({ "event": "error", "messageKey": "debugger.monitorFailed" }),
-                );
-                remove_session(&session);
+                fail_monitor_session(&session, readers);
                 return;
             }
 
@@ -373,6 +397,7 @@ pub(super) fn spawn_child_monitor_with_max_age(
                 match try_reap_child(&session) {
                     Ok(Some(code)) => {
                         join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
+                        notifier.mark_readers_drained();
                         emit_exit_once(&session, code);
                         remove_session(&session);
                         return;
@@ -386,11 +411,7 @@ pub(super) fn spawn_child_monitor_with_max_age(
                         );
                         // wps_10 D2: raw error text no longer crosses into the UI;
                         // it resolves a stable messageKey client-side.
-                        emit_event(
-                            &session,
-                            json!({ "event": "error", "messageKey": "debugger.monitorFailed" }),
-                        );
-                        remove_session(&session);
+                        fail_monitor_session(&session, readers);
                         return;
                     }
                 }
@@ -405,6 +426,7 @@ pub(super) fn spawn_child_monitor_with_max_age(
                         try_reap_child(&session).ok().flatten().flatten()
                     };
                     join_readers_with_timeout(readers, READER_JOIN_TIMEOUT);
+                    notifier.mark_readers_drained();
                     emit_exit_once(&session, code);
                     remove_session(&session);
                     return;
@@ -416,11 +438,7 @@ pub(super) fn spawn_child_monitor_with_max_age(
                         "debug child exit wait failed for session {}: {wait_error}",
                         session.id
                     );
-                    emit_event(
-                        &session,
-                        json!({ "event": "error", "messageKey": "debugger.monitorFailed" }),
-                    );
-                    remove_session(&session);
+                    fail_monitor_session(&session, readers);
                     return;
                 }
                 if !state.exited && !state.stopped {
@@ -435,6 +453,7 @@ pub(super) fn spawn_child_monitor_with_max_age(
         }) {
         Ok(handle) => Some(handle),
         Err(spawn_error) => {
+            attach_notifier.clear_monitor_attached();
             log::error!(
                 "failed to start debug child monitor thread for session {session_id}: {spawn_error}"
             );

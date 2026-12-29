@@ -2,24 +2,6 @@ use super::*;
 
 const MAX_INITIAL_INFLATE_CAPACITY: u64 = 64 * 1024;
 
-thread_local! {
-    static PACKAGE_ACTIVE_BYTES: RefCell<HashMap<usize, u64>> = RefCell::new(HashMap::new());
-}
-
-impl Drop for OriginalEntry {
-    fn drop(&mut self) {
-        if self.name.capacity() > 0 {
-            let cache_key = self.name.as_ptr() as usize;
-            let _ = PACKAGE_ACTIVE_BYTES.try_with(|cache| {
-                let mut cache = cache.borrow_mut();
-                if !cache.is_empty() {
-                    cache.remove(&cache_key);
-                }
-            });
-        }
-    }
-}
-
 impl<'a> Package<'a> {
     /// Opens a PPTX ZIP package using lazy per-entry inflation.
     ///
@@ -91,6 +73,7 @@ impl<'a> Package<'a> {
             source,
             archive: RefCell::new(Some(archive)),
             inflated_bytes: Cell::new(0),
+            active_bytes: Cell::new(None),
             presentation_part: PRESENTATION_PART.to_owned(),
             presentation_rels_part: PRESENTATION_RELS_PART.to_owned(),
             original,
@@ -236,13 +219,6 @@ impl<'a> Package<'a> {
             )
     }
 
-    fn budget_cache_key(&self) -> Option<usize> {
-        self.original
-            .values()
-            .next()
-            .and_then(|entry| (entry.name.capacity() > 0).then_some(entry.name.as_ptr() as usize))
-    }
-
     fn active_part_len_by_key(&self, key: &str) -> Option<u64> {
         if self.removals.contains(key) {
             return None;
@@ -291,40 +267,22 @@ impl<'a> Package<'a> {
     }
 
     fn active_bytes_cached(&self) -> AppResult<u64> {
-        let Some(cache_key) = self.budget_cache_key() else {
-            return self.compute_active_bytes();
-        };
-        if let Some(total) =
-            PACKAGE_ACTIVE_BYTES.with(|cache| cache.borrow().get(&cache_key).copied())
-        {
+        if let Some(total) = self.active_bytes.get() {
             return Ok(total);
         }
         let total = self.compute_active_bytes()?;
-        PACKAGE_ACTIVE_BYTES.with(|cache| {
-            cache.borrow_mut().insert(cache_key, total);
-        });
+        self.active_bytes.set(Some(total));
         Ok(total)
     }
 
     fn update_cached_active_bytes(&self, old_len: Option<u64>, new_len: Option<u64>) {
-        let Some(cache_key) = self.budget_cache_key() else {
+        let Some(total) = self.active_bytes.get() else {
             return;
         };
-        PACKAGE_ACTIVE_BYTES.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            let Some(total) = cache.get_mut(&cache_key) else {
-                return;
-            };
-            let updated = total
-                .checked_sub(old_len.unwrap_or(0))
-                .and_then(|value| value.checked_add(new_len.unwrap_or(0)));
-            match updated {
-                Some(value) => *total = value,
-                None => {
-                    cache.remove(&cache_key);
-                }
-            }
-        });
+        let updated = total
+            .checked_sub(old_len.unwrap_or(0))
+            .and_then(|value| value.checked_add(new_len.unwrap_or(0)));
+        self.active_bytes.set(updated);
     }
 
     pub(super) fn set_part(&mut self, name: String, data: Vec<u8>) {
@@ -572,6 +530,7 @@ impl<'a> Package<'a> {
             source: &[],
             archive: RefCell::new(None),
             inflated_bytes: Cell::new(inflated),
+            active_bytes: Cell::new(None),
             presentation_part: PRESENTATION_PART.to_owned(),
             presentation_rels_part: PRESENTATION_RELS_PART.to_owned(),
             original,
@@ -777,8 +736,7 @@ mod tests {
 
         let png_bytes = valid_test_png();
         let converted = BTreeMap::from([("ppt/media/image2.EMF".to_owned(), png_bytes.clone())]);
-        let (output, count) =
-            replace_legacy_presentation_metafiles(&zip_bytes, &converted).unwrap();
+        let (output, count) = replace_legacy_presentation_metafiles(&zip_bytes, converted).unwrap();
         assert_eq!(count, 1);
 
         let reopened = Package::open(&output).unwrap();
@@ -936,6 +894,7 @@ mod tests {
             source: &[],
             archive: RefCell::new(None),
             inflated_bytes: Cell::new(0),
+            active_bytes: Cell::new(None),
             presentation_part: PRESENTATION_PART.to_owned(),
             presentation_rels_part: PRESENTATION_RELS_PART.to_owned(),
             original,
@@ -1254,15 +1213,8 @@ mod tests {
             .check_part_budget_with_limits("ppt/media/new2.bin", 261, 3, 1_000, 350)
             .is_err());
 
-        // Verify thread-local cache holds the entry while alive and removes it on Drop.
-        let cache_key = moved
-            .budget_cache_key()
-            .expect("package should have cache key");
-        assert_eq!(
-            PACKAGE_ACTIVE_BYTES.with(|cache| cache.borrow().get(&cache_key).copied()),
-            Some(90)
-        );
+        // Verify the cached active byte count lives on Package itself (no thread-local leaks).
+        assert_eq!(moved.active_bytes.get(), Some(90));
         drop(moved);
-        assert!(PACKAGE_ACTIVE_BYTES.with(|cache| !cache.borrow().contains_key(&cache_key)));
     }
 }
