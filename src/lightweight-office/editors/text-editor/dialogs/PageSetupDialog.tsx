@@ -2,16 +2,9 @@ import { Fragment } from 'react'
 import { NotepadModal } from '../../../components/NotepadModal'
 import { dialogButtonClass, inputClass, primaryDialogButtonClass } from '../dialog-styles'
 
-export type NotepadPageSize = 'A4' | 'Letter'
-export type NotepadOrientation = 'portrait' | 'landscape'
+import type { NotepadOrientation, NotepadPageSetup, NotepadPageSize } from '../print'
 
-export interface NotepadPageSetup {
-  size: NotepadPageSize
-  orientation: NotepadOrientation
-  margins: { top: number; right: number; bottom: number; left: number }
-  header: string
-  footer: string
-}
+export type { NotepadOrientation, NotepadPageSetup, NotepadPageSize }
 
 export function PageSetupDialog({
   title,
