@@ -3,7 +3,7 @@ import { errorMessage } from '@/platform/app-error'
 import { releaseDocumentGrant } from '@/platform/grants'
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
-import * as monaco from 'monaco-editor'
+import * as monaco from '../utils/monaco-core'
 import { Bug, ChevronRight, CornerDownRight, CornerUpLeft, FileCode2, MessageSquareCode, MousePointer2, Play, RotateCcw, Send, Square, StepForward, Terminal, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
@@ -26,7 +26,14 @@ import './code-debug.css'
 import { configureMonacoEnvironment } from '../utils/code-monaco-environment'
 import { clampCodeFontSize, CODE_FONT_SIZE_DEFAULT, DEBUGGER_EXTENSIONS, decodeSource, escapeRegExp, getDarkTheme, LEGACY_CODE_FONT_SIZE_KEY, NO_BREAKPOINTS } from '../utils/code-editor-constants'
 import { invalidatePreparedFileCache, readFileBytes } from '../utils/file-io'
-import { checkSaveConflict, readFileBaselineStat, type FileBaselineStat } from '../utils/save-conflict'
+import {
+  checkSaveConflict,
+  isFileConflictError,
+  readFileBaselineStat,
+  resolveFileConflictChoice,
+  toSaveBaseline,
+  type FileBaselineStat,
+} from '../utils/save-conflict'
 import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import { baseName, isSamePath } from '@/lib/path'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
@@ -225,6 +232,29 @@ export function CodeEditor({
 
       let writePath = targetPath
       let cancelledSaveAs = false
+      const reloadCodeFromDisk = async (): Promise<void> => {
+        invalidatePreparedFileCache(targetPath)
+        evictCachedCodeModel(targetPath)
+        const statPromise = readFileBaselineStat(targetPath, (path) => desktopApi.files.stat(path))
+        const bytes = await readFileBytes(targetPath)
+        const nextStat = await statPromise
+        if (!isStillCurrent()) {
+          return
+        }
+        const nextNonUtf8 = !isValidUtf8Bytes(bytes)
+        const nextText = decodeSource(bytes)
+        nonUtf8Ref.current = nextNonUtf8
+        baselineStatRef.current = nextStat
+        suppressDirtyRef.current = true
+        try {
+          model.setValue(nextText)
+        } finally {
+          suppressDirtyRef.current = false
+        }
+        savedAlternativeVersionIdRef.current = readMonacoAlternativeVersionId(model)
+        documentBridge.setPlainText(nextText, targetPath, 'system')
+        onSaveSuccess()
+      }
       try {
         if (targetPath) {
           const decision = await checkSaveConflict({
@@ -236,25 +266,7 @@ export function CodeEditor({
           })
           if (!isStillCurrent()) return
           if (decision === 'reload') {
-            invalidatePreparedFileCache(targetPath)
-            evictCachedCodeModel(targetPath)
-            const statPromise = readFileBaselineStat(targetPath, (path) => desktopApi.files.stat(path))
-            const bytes = await readFileBytes(targetPath)
-            const nextStat = await statPromise
-            if (!isStillCurrent()) return
-            const nextNonUtf8 = !isValidUtf8Bytes(bytes)
-            const nextText = decodeSource(bytes)
-            nonUtf8Ref.current = nextNonUtf8
-            baselineStatRef.current = nextStat
-            suppressDirtyRef.current = true
-            try {
-              model.setValue(nextText)
-            } finally {
-              suppressDirtyRef.current = false
-            }
-            savedAlternativeVersionIdRef.current = readMonacoAlternativeVersionId(model)
-            documentBridge.setPlainText(nextText, targetPath, 'system')
-            onSaveSuccess()
+            await reloadCodeFromDisk()
             return
           }
           if (decision === 'save-as') {
@@ -270,7 +282,48 @@ export function CodeEditor({
 
         const savedValue = model.getValue()
         const savedVersionId = readMonacoAlternativeVersionId(model)
-        await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
+        const expectedBaseline = isSamePath(writePath, targetPath)
+          ? toSaveBaseline(baselineStatRef.current)
+          : undefined
+        try {
+          await desktopApi.documents.saveText(
+            writePath,
+            savedValue,
+            'utf-8',
+            expectedBaseline ? { expectedBaseline } : undefined,
+          )
+        } catch (error) {
+          if (!isFileConflictError(error) || !isSamePath(writePath, targetPath)) {
+            throw error
+          }
+          const choice = await resolveFileConflictChoice({
+            fileName: baseName(targetPath),
+            filePath: targetPath,
+            confirm: (message) => confirmDialog(message),
+            conflictMessage: t('appShell.externalSaveConflict'),
+          })
+          if (!isStillCurrent()) {
+            return
+          }
+          if (choice === 'overwrite') {
+            await desktopApi.documents.saveText(writePath, savedValue, 'utf-8', { forceOverwrite: true })
+          } else if (choice === 'reload') {
+            await reloadCodeFromDisk()
+            return
+          } else if (choice === 'save-as') {
+            const defaultName = baseName(targetPath) || 'file.txt'
+            const selected = await selectGuardedSaveAsPath(defaultName, targetPath)
+            if (!selected || !isStillCurrent()) {
+              cancelledSaveAs = true
+              throw new Error(t('errors.cancelled'))
+            }
+            writePath = selected
+            await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
+          } else {
+            cancelledSaveAs = true
+            throw new Error(t('errors.cancelled'))
+          }
+        }
         invalidatePreparedFileCache(writePath)
         const nextBaseline = await readFileBaselineStat(writePath, (path) => desktopApi.files.stat(path))
 
