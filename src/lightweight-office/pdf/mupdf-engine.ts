@@ -23,10 +23,27 @@ export interface OpenDocumentState {
   journalEpoch?: number
   maxJournalSteps?: number
   saveCheckpointJournalSteps?: number
+  /** Active batch nesting depth; while > 0 automatic journal checkpoints are deferred until endBatch. */
+  journalCheckpointDeferDepth?: number
+  /** True while an outer compound MuPDF journal operation is open for the active batch. */
+  journalBatchOperationOpen?: boolean
+  /** Journal position recorded when the outermost batch began. */
+  journalBatchStartPosition?: number
+  /**
+   * Logical upper bound on redoable journal position after a rolled-back batch.
+   * Clamps `canRedo` and `redo` until the next committed mutation natively truncates the tail.
+   */
+  maxJournalRedoPosition?: number | null
   fonts: PdfFontLruCache<CachedMuPdfFont>
   fontDescriptors: Map<string, PdfFontDescriptor>
   annotationsByPage?: Map<number, PdfAnnotationRecord[]>
   annotationPageById?: Map<string, number>
+  /** Approximate byte length of the opened document plus merged/imported payloads. */
+  documentByteLength?: number
+  /** Cached document-wide selectable text probe state; invalidated on document mutations. */
+  hasSelectableText?: 'unknown' | boolean
+  /** Count of contiguous pages from index 0 already probed with no selectable text. */
+  selectableTextProbedThroughPage?: number
 }
 
 export interface WorkerResult {
