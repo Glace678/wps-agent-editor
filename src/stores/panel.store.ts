@@ -21,9 +21,26 @@ export const BOTTOM_PANEL_TAB_KEY = 'officeagentic-bottom-panel-tab'
 
 export const PANEL_MIN_HEIGHT = 96
 export const PANEL_MAX_HEIGHT_RATIO = 0.55
+export const PANEL_FALLBACK_MAX_HEIGHT = 800
 
-function clampHeight(height: number): number {
-  return Number.isFinite(height) ? Math.max(PANEL_MIN_HEIGHT, Math.min(800, height)) : 200
+export function getPanelMaxHeight(viewportHeight?: number): number {
+  const effectiveViewport =
+    viewportHeight !== undefined
+      ? viewportHeight
+      : typeof window !== 'undefined' && Number.isFinite(window.innerHeight) && window.innerHeight > 0
+        ? window.innerHeight
+        : undefined
+  if (effectiveViewport === undefined || !Number.isFinite(effectiveViewport) || effectiveViewport <= 0) {
+    return PANEL_FALLBACK_MAX_HEIGHT
+  }
+  return Math.max(PANEL_MIN_HEIGHT, Math.floor(effectiveViewport * PANEL_MAX_HEIGHT_RATIO))
+}
+
+export function clampHeight(height: number, viewportHeight?: number): number {
+  const maxHeight = getPanelMaxHeight(viewportHeight)
+  return Number.isFinite(height)
+    ? Math.max(PANEL_MIN_HEIGHT, Math.min(maxHeight, height))
+    : Math.max(PANEL_MIN_HEIGHT, Math.min(maxHeight, 200))
 }
 
 function loadHeight(): number {
