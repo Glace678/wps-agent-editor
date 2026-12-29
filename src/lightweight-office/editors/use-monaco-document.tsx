@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
-import * as monaco from '../utils/code-monaco'
+import * as monaco from '../utils/monaco-core'
+import '../utils/monaco-contrib'
 import { desktopApi } from '@/platform'
 import { CodeLanguageDefinition } from '@/lib/code-languages'
 import { pathKey } from '@/lib/path'
@@ -23,6 +24,7 @@ import { CODE_FONT_LINE_HEIGHT_RATIO, decodeSource, getDarkTheme } from '../util
 import { installFixedVerticalScrollbar } from '../utils/code-fixed-scrollbar'
 import { notifyCodeEditorMounted, notifyCodeEditorUnmounted, registerMonacoIdleTeardownHook } from '../utils/code-monaco-environment'
 import { configureMonaco } from '../utils/code-monaco-setup'
+import { ensureMonacoLanguage } from '../utils/monaco-languages'
 import type { FileBaselineStat } from '../utils/save-conflict'
 import type { CodeCommand } from './CodeEditor'
 
@@ -777,11 +779,17 @@ export function useMonacoDocument({
     const mount = async () => {
       setLoadState('loading')
       try {
+        const languagePromise = ensureMonacoLanguage(language.language)
         let model: monaco.editor.ITextModel | null = null
         const cached = cachedCodeModels.get(cacheKey)
         if (cached && !cached.model.isDisposed()) {
-          const stat = await tryStatCodeFile(filePath)
-          if (cancelled) return
+          const [stat, resolvedLanguage] = await Promise.all([
+            tryStatCodeFile(filePath),
+            languagePromise,
+          ])
+          if (cancelled) {
+            return
+          }
           // Re-verify cache membership and non-disposal after awaiting stat in
           // case tab close/save evicted and disposed this model mid-flight.
           if (
@@ -794,7 +802,7 @@ export function useMonacoDocument({
             removeCachedCodeModelEntry(cacheKey, false)
             model = cached.model
             retainModel(model)
-            monaco.editor.setModelLanguage(model, language.language)
+            monaco.editor.setModelLanguage(model, resolvedLanguage)
             nonUtf8Ref.current = cached.nonUtf8
             loadedStat = stat
             loadedBytes = cached.bytes
@@ -810,27 +818,36 @@ export function useMonacoDocument({
           if (existing && !existing.isDisposed()) {
             model = existing
             retainModel(model)
-            monaco.editor.setModelLanguage(model, language.language)
             nonUtf8Ref.current = false
             loadedBytes = model.getValueLength()
-            loadedStat = await tryStatCodeFile(filePath)
+            const [stat, resolvedLanguage] = await Promise.all([
+              tryStatCodeFile(filePath),
+              languagePromise,
+            ])
             if (cancelled) {
               releaseModel()
               return
             }
+            monaco.editor.setModelLanguage(model, resolvedLanguage)
+            loadedStat = stat
           } else {
             const statPromise = tryStatCodeFile(filePath)
-            const bytes = await readFileBytes(filePath)
-            if (cancelled) return
+            const [bytes, resolvedLanguage] = await Promise.all([
+              readFileBytes(filePath),
+              languagePromise,
+            ])
+            if (cancelled) {
+              return
+            }
             // Detect non-UTF-8 content so we can fail closed on save instead of
             // silently corrupting the file by re-encoding it as UTF-8.
             nonUtf8Ref.current = !isValidUtf8Bytes(bytes)
             const raced = monaco.editor.getModel(uri)
             if (raced && !raced.isDisposed()) {
               model = raced
-              monaco.editor.setModelLanguage(model, language.language)
+              monaco.editor.setModelLanguage(model, resolvedLanguage)
             } else {
-              model = monaco.editor.createModel(decodeSource(bytes), language.language, uri)
+              model = monaco.editor.createModel(decodeSource(bytes), resolvedLanguage, uri)
             }
             retainModel(model)
             loadedBytes = bytes.byteLength

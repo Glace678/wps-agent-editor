@@ -6,6 +6,7 @@ import type {
   DesktopApi,
   DesktopChannel,
   DesktopPlatform,
+  DocumentExternalChangePayload,
   DocumentsApi,
   FileClipboardResult,
   FileHistoryRestoreResult,
@@ -23,6 +24,7 @@ import type {
   PreparedWordDocument,
   ProcessApi,
   ProvidersApi,
+  SaveDocumentOptions,
   SaveDocumentResult,
   SystemFontFace,
   TerminalEvent,
@@ -579,7 +581,37 @@ function extractHistoryWarning(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined
 }
 
-async function saveBinary(filePath: string, data: Parameters<DocumentsApi['saveBinary']>[1]): Promise<SaveDocumentResult> {
+const DOCUMENT_EXTERNAL_CHANGE_EVENT = 'document:external-change'
+
+function isDocumentExternalChangePayload(value: unknown): value is DocumentExternalChangePayload {
+  if (!isRecord(value)) {
+    return false
+  }
+  if (typeof value.path !== 'string' || typeof value.sourceWindow !== 'string' || typeof value.source !== 'string') {
+    return false
+  }
+  if (value.action !== undefined && typeof value.action !== 'string') {
+    return false
+  }
+  return true
+}
+
+export function subscribeDocumentExternalChange(
+  callback: (payload: DocumentExternalChangePayload) => void,
+): () => void {
+  return subscribeDesktopEvent<unknown>(DOCUMENT_EXTERNAL_CHANGE_EVENT, (raw) => {
+    if (!isDocumentExternalChangePayload(raw)) {
+      return
+    }
+    callback(raw)
+  })
+}
+
+async function saveBinary(
+  filePath: string,
+  data: Parameters<DocumentsApi['saveBinary']>[1],
+  options?: SaveDocumentOptions,
+): Promise<SaveDocumentResult> {
   const bytes = toUint8Array(data)
   const grantId = getFileGrantId(filePath)
   if (!grantId) {
@@ -590,6 +622,13 @@ async function saveBinary(filePath: string, data: Parameters<DocumentsApi['saveB
     })
   }
   const headers: Record<string, string> = { 'x-wae-grant-id': grantId }
+  if (options?.expectedBaseline) {
+    headers['x-wae-expected-modified-at'] = String(Math.trunc(options.expectedBaseline.modifiedAtMs))
+    headers['x-wae-expected-size'] = String(Math.trunc(options.expectedBaseline.size))
+  }
+  if (options?.forceOverwrite === true) {
+    headers['x-wae-force-overwrite'] = 'true'
+  }
   const value = await desktopTransport.invoke<unknown>(DESKTOP_COMMANDS.documents.saveBinary, bytes, { headers })
   if (value !== null && value !== undefined) {
     if (!isRecord(value) || typeof value.success !== 'boolean') {
@@ -678,10 +717,23 @@ const documents: DocumentsApi = {
       data: metadata.hasData === true ? payload : undefined,
     } as Awaited<ReturnType<DocumentsApi['editPresentation']>>
   },
-  async saveText(filePath, text, encoding) {
+  async saveText(filePath, text, encoding, options) {
+    const expectedBaseline = options?.expectedBaseline
+      ? {
+          modifiedAtMs: Math.trunc(options.expectedBaseline.modifiedAtMs),
+          size: Math.trunc(options.expectedBaseline.size),
+        }
+      : undefined
+    const forceOverwrite = options?.forceOverwrite === true ? true : undefined
     const value = await invokeDesktop<unknown>(
       DESKTOP_COMMANDS.documents.saveText,
-      { ...accessArgs(filePath), text, encoding },
+      {
+        ...accessArgs(filePath),
+        text,
+        encoding,
+        expectedBaseline,
+        forceOverwrite,
+      },
     )
     // Backend resolves to `{ success: true, historyWarning?: string }` (commands/documents.rs).
     if (!isRecord(value) || typeof value.success !== 'boolean') {

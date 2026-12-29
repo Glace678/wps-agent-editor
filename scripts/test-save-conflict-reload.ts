@@ -694,6 +694,324 @@ async function testUsePdfSaveJournalSyncCopyHandoffAndExport(tempDir: string): P
   }
 }
 
+async function testSubscribeDocumentExternalChangeLifecycle(): Promise<void> {
+  const { configureTauriBindings, subscribeDocumentExternalChange } = await import('../src/platform')
+
+  type ListenerFn = (event: { event: string; id: number; payload: unknown }) => void
+  const activeListeners = new Map<string, Set<ListenerFn>>()
+
+  configureTauriBindings({
+    invoke: async () => {
+      throw new Error('Unexpected invoke in external-change listener test')
+    },
+    listen: async <T,>(
+      eventName: string,
+      handler: (event: { event: string; id: number; payload: T }) => void,
+    ) => {
+      let set = activeListeners.get(eventName)
+      if (!set) {
+        set = new Set()
+        activeListeners.set(eventName, set)
+      }
+      const wrapped = handler as ListenerFn
+      set.add(wrapped)
+      return () => {
+        set?.delete(wrapped)
+      }
+    },
+  })
+
+  try {
+    const received: Array<{ path: string; sourceWindow: string; source: string; action?: string }> = []
+    const unsubscribe = subscribeDocumentExternalChange((payload) => {
+      received.push(payload)
+    })
+
+    // Allow the async listen() promise to resolve
+    await Promise.resolve()
+    const listeners = activeListeners.get('document:external-change')
+    assert.ok(listeners && listeners.size === 1, 'must register exactly one document:external-change listener')
+
+    const [listener] = Array.from(listeners)
+    listener({
+      event: 'document:external-change',
+      id: 1,
+      payload: { path: '/tmp/a.docx', sourceWindow: 'win-2', source: 'save', action: 'write' },
+    })
+    listener({ event: 'document:external-change', id: 2, payload: null })
+    listener({ event: 'document:external-change', id: 3, payload: { path: '/tmp/b.docx' } })
+    listener({
+      event: 'document:external-change',
+      id: 4,
+      payload: { path: '/tmp/c.docx', sourceWindow: 'win-2', source: 'save', action: 42 },
+    })
+
+    assert.deepEqual(received, [
+      { path: '/tmp/a.docx', sourceWindow: 'win-2', source: 'save', action: 'write' },
+    ])
+
+    unsubscribe()
+    assert.equal(listeners.size, 0, 'unsubscribe must remove listener without leaking')
+
+    // Unsubscribe before async listen resolves must still unlisten immediately when resolved
+    const deferredResolvers: Array<(unlisten: () => void) => void> = []
+    let deferredUnlistenCalls = 0
+    configureTauriBindings({
+      invoke: async () => {
+        throw new Error('Unexpected invoke in deferred external-change listener test')
+      },
+      listen: <T,>(
+        _eventName: string,
+        _handler: (event: { event: string; id: number; payload: T }) => void,
+      ) =>
+        new Promise<() => void>((resolve) => {
+          deferredResolvers.push(resolve)
+        }),
+    })
+
+    const earlyUnsubscribe = subscribeDocumentExternalChange(() => {
+      throw new Error('must not fire after early unsubscribe')
+    })
+    earlyUnsubscribe()
+    assert.equal(deferredResolvers.length, 1, 'listen must have been invoked')
+    deferredResolvers[0](() => {
+      deferredUnlistenCalls += 1
+    })
+    await Promise.resolve()
+    assert.equal(deferredUnlistenCalls, 1, 'early unsubscribe must invoke unlisten when listen resolves')
+  } finally {
+    configureTauriBindings(undefined)
+  }
+}
+
+async function testExternalChangeTabMatchingAndBannerModes(): Promise<void> {
+  const {
+    matchExternalChangeTab,
+    recordExternalChangeNotice,
+    clearExternalChangeNotice,
+    getExternalChangeBannerMode,
+  } = await import('../src/lightweight-office/utils/external-change')
+
+  const tabs = [
+    { id: 'tab-1', path: '/workspace/docs/report.docx', dirty: false },
+    { id: 'tab-2', path: '/workspace/docs/notes.md', dirty: true },
+  ]
+
+  const matchedClean = matchExternalChangeTab(tabs, {
+    path: '/workspace/docs//report.docx',
+    sourceWindow: 'win-2',
+    source: 'save',
+  })
+  assert.equal(matchedClean?.id, 'tab-1', 'must match tab using normalized path comparison')
+
+  const unmatched = matchExternalChangeTab(tabs, {
+    path: '/workspace/docs/other.docx',
+    sourceWindow: 'win-2',
+    source: 'save',
+  })
+  assert.equal(unmatched, null)
+
+  let notices = recordExternalChangeNotice(new Map(), 'tab-1', {
+    path: '/workspace/docs/report.docx',
+    sourceWindow: 'win-2',
+    source: 'save',
+  })
+  assert.equal(getExternalChangeBannerMode(tabs[0], notices), 'clean')
+
+  notices = recordExternalChangeNotice(notices, 'tab-2', {
+    path: '/workspace/docs/notes.md',
+    sourceWindow: 'win-2',
+    source: 'history-restore',
+  })
+  assert.equal(getExternalChangeBannerMode(tabs[1], notices), 'dirty')
+
+  notices = clearExternalChangeNotice(notices, 'tab-1')
+  assert.equal(getExternalChangeBannerMode(tabs[0], notices), null)
+  assert.equal(getExternalChangeBannerMode(tabs[1], notices), 'dirty')
+}
+
+async function testAtomicCasSaveAndFileConflictOverwriteRetry(tempDir: string): Promise<void> {
+  const dom = new JSDOM('<div id="host3"></div>', { url: 'http://localhost/' })
+  const globals: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  }
+  const previousGlobals = Object.entries(globals).map(([key, value]) => {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
+    return [key, desc] as const
+  })
+
+  const { AppError, configureTauriBindings, desktopApi } = await import('../src/platform')
+  const { registerSaveConflictDialogHandler } = await import('../src/lightweight-office/utils/save-conflict')
+  const { usePdfSave } = await import('../src/lightweight-office/editors/use-pdf-save')
+  const { act, createElement } = await import('react')
+  const { createRoot } = await import('react-dom/client')
+
+  const pdfPath = path.join(tempDir, 'cas-target.pdf')
+  const txtPath = path.join(tempDir, 'cas-target.txt')
+  fs.writeFileSync(pdfPath, '%PDF-1.4 v1')
+  fs.writeFileSync(txtPath, 'v1')
+  const initialPdfStat = statTempFile(pdfPath)
+
+  const recordedTextInvocations: Array<Record<string, unknown>> = []
+  const recordedBinaryHeaders: Array<Record<string, string>> = []
+  const failBinaryWithConflictUnlessForced = true
+
+  configureTauriBindings({
+    invoke: async <T,>(command: string, args?: unknown, options?: { headers?: Record<string, string> }): Promise<T> => {
+      if (command === 'files_stat') {
+        const payload = (args ?? {}) as Record<string, unknown>
+        return statTempFile(String(payload.path)) as unknown as T
+      }
+      if (command === 'documents_save_text') {
+        recordedTextInvocations.push((args ?? {}) as Record<string, unknown>)
+        return undefined as unknown as T
+      }
+      if (command === 'documents_save_binary') {
+        const headers = options?.headers ?? {}
+        recordedBinaryHeaders.push({ ...headers })
+        if (failBinaryWithConflictUnlessForced && headers['x-wae-force-overwrite'] !== 'true') {
+          throw new AppError({
+            code: 'file-conflict',
+            message: 'File changed on disk',
+            details: { modifiedAt: initialPdfStat.modifiedAt + 1000, size: initialPdfStat.size + 10, exists: true },
+          })
+        }
+        const bytes = args instanceof Uint8Array ? args : new Uint8Array(args as ArrayBuffer)
+        fs.writeFileSync(pdfPath, Buffer.from(bytes))
+        return undefined as unknown as T
+      }
+      throw new Error(`Unexpected command: ${command}`)
+    },
+  })
+
+  desktopApi.files.registerGrant({ path: pdfPath, grantId: 'cas-pdf-grant' })
+  desktopApi.files.registerGrant({ path: txtPath, grantId: 'cas-txt-grant' })
+
+  const rootEl = dom.window.document.querySelector('#host3')!
+  const reactRoot = createRoot(rootEl)
+
+  let nextDialogChoice: 'overwrite' | 'save-as' | 'reload' | 'cancel' = 'cancel'
+  let dialogCalls = 0
+  const unregisterDialog = registerSaveConflictDialogHandler(async () => {
+    dialogCalls += 1
+    return nextDialogChoice
+  })
+
+  try {
+    // Verify saveText forwards expectedBaseline and forceOverwrite
+    await desktopApi.documents.saveText(txtPath, 'hello', 'utf-8', {
+      expectedBaseline: { modifiedAtMs: 100, size: 2 },
+    })
+    await desktopApi.documents.saveText(txtPath, 'hello2', 'utf-8', {
+      expectedBaseline: { modifiedAtMs: 100, size: 2 },
+      forceOverwrite: true,
+    })
+    assert.deepEqual(recordedTextInvocations[0]?.expectedBaseline, { modifiedAtMs: 100, size: 2 })
+    assert.equal(recordedTextInvocations[0]?.forceOverwrite, undefined)
+    assert.equal(recordedTextInvocations[1]?.forceOverwrite, true)
+
+    let registeredSave: (() => Promise<void>) | null = null
+    let saveSuccessCalls = 0
+    let reloadRequests = 0
+    const mockClient = {
+      isDegraded: false,
+      save: async () => ({ data: new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52]).buffer }),
+      markSaved: async () => ({ canUndo: false, canRedo: false, dirty: false }),
+    }
+    const clientRef = { current: mockClient as never }
+    const dirtyRef = { current: true }
+    const baselineRef = { current: initialPdfStat as FileStatInfo | null }
+    const pendingConflictReloadRef = { current: null }
+    const editEpochRef = { current: 1 }
+    const queuedEditsRef = { current: 0 }
+    const mutationQueueRef = { current: Promise.resolve() }
+
+    function Harness() {
+      usePdfSave({
+        filePath: pdfPath,
+        language: 'en',
+        hasSignatures: false,
+        clientRef,
+        dirtyRef,
+        baselineRef,
+        pendingConflictReloadRef,
+        editEpochRef,
+        queuedEditsRef,
+        mutationQueueRef,
+        hasUncommittedText: () => false,
+        discardFreshAnnotations: () => {},
+        blurActiveTextEditor: () => {},
+        flushBodyDrafts: () => {},
+        preserveViewForReload: () => {},
+        requestReload: () => { reloadRequests += 1 },
+        onSaveSuccess: () => { saveSuccessCalls += 1 },
+        onRegisterSave: (fn) => { registeredSave = fn },
+      })
+      return null
+    }
+
+    await act(async () => {
+      reactRoot.render(createElement(Harness))
+    })
+    assert.ok(registeredSave, 'usePdfSave must register save handler')
+
+    // Case A: Backend returns FILE_CONFLICT, user cancels -> must NOT retry with forceOverwrite
+    nextDialogChoice = 'cancel'
+    await act(async () => {
+      await registeredSave!()
+    })
+    assert.equal(dialogCalls, 1)
+    assert.equal(recordedBinaryHeaders.length, 1, 'cancel must not retry saveBinary')
+    assert.equal(recordedBinaryHeaders[0]['x-wae-expected-modified-at'], String(initialPdfStat.modifiedAt))
+    assert.equal(recordedBinaryHeaders[0]['x-wae-expected-size'], String(initialPdfStat.size))
+    assert.equal(recordedBinaryHeaders[0]['x-wae-force-overwrite'], undefined)
+    assert.equal(dirtyRef.current, true)
+    assert.equal(saveSuccessCalls, 0)
+
+    // Case B: Backend returns FILE_CONFLICT, user chooses reload -> must NOT retry, triggers reload
+    nextDialogChoice = 'reload'
+    await act(async () => {
+      await registeredSave!()
+    })
+    assert.equal(dialogCalls, 2)
+    assert.equal(recordedBinaryHeaders.length, 2, 'reload must not retry saveBinary')
+    assert.equal(reloadRequests, 1)
+    assert.equal(pendingConflictReloadRef.current, pdfPath)
+
+    // Case C: Backend returns FILE_CONFLICT, user confirms overwrite -> retries with x-wae-force-overwrite: true
+    pendingConflictReloadRef.current = null
+    nextDialogChoice = 'overwrite'
+    await act(async () => {
+      await registeredSave!()
+    })
+    assert.equal(dialogCalls, 3)
+    assert.equal(recordedBinaryHeaders.length, 4, 'overwrite must retry saveBinary once with forceOverwrite')
+    assert.equal(recordedBinaryHeaders[2]['x-wae-force-overwrite'], undefined)
+    assert.equal(recordedBinaryHeaders[3]['x-wae-force-overwrite'], 'true')
+    assert.equal(dirtyRef.current, false)
+    assert.equal(saveSuccessCalls, 1)
+  } finally {
+    unregisterDialog()
+    await act(async () => {
+      reactRoot.unmount()
+    })
+    desktopApi.files.forgetGrant(pdfPath)
+    desktopApi.files.forgetGrant(txtPath)
+    configureTauriBindings(undefined)
+    for (const [key, desc] of previousGlobals) {
+      if (desc) {
+        Object.defineProperty(globalThis, key, desc)
+      } else {
+        delete (globalThis as Record<string, unknown>)[key]
+      }
+    }
+    dom.window.close()
+  }
+}
+
 async function main(): Promise<void> {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wae-save-conflict-'))
   try {
@@ -701,8 +1019,11 @@ async function main(): Promise<void> {
     await testResolvePdfSaveTargetWithTempFiles(tempDir)
     await testUsePdfSaveReloadAndBaselineClear(tempDir)
     await testUsePdfSaveJournalSyncCopyHandoffAndExport(tempDir)
+    await testSubscribeDocumentExternalChangeLifecycle()
+    await testExternalChangeTabMatchingAndBannerModes()
+    await testAtomicCasSaveAndFileConflictOverwriteRetry(tempDir)
     testEditorConflictReloadContracts()
-    console.log('test-save-conflict-reload: all save conflict, missing-file, and deferred dirty-reset checks passed')
+    console.log('test-save-conflict-reload: all save conflict, missing-file, CAS, and external-change checks passed')
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true })
   }
