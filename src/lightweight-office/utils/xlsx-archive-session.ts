@@ -1,7 +1,7 @@
 import JSZip from 'jszip'
+import { extractWorkbookWorksheetPaths } from './xlsx-coordinates'
 
 const XML_ENTITY_PATTERN = /&(?:#x([0-9a-fA-F]+)|#(\d+)|([a-zA-Z]+));/g
-const ATTR_REL_ID_PATTERN = /(?:^|\s)(?:[A-Za-z_][\w.-]*:)?id\s*=\s*(?:"([^"]*)"|'([^']*)')/
 const ATTR_ID_PATTERN = /(?:^|\s)Id\s*=\s*(?:"([^"]*)"|'([^']*)')/i
 const ATTR_TARGET_PATTERN = /(?:^|\s)Target\s*=\s*(?:"([^"]*)"|'([^']*)')/i
 const ATTR_TYPE_PATTERN = /(?:^|\s)Type\s*=\s*(?:"([^"]*)"|'([^']*)')/i
@@ -89,17 +89,6 @@ export function parseRelationshipsXml(xml: string): OpcRelationship[] {
     })
   }
   return rels
-}
-
-function parseWorkbookSheetRelIds(workbookXml: string): string[] {
-  const relIds: string[] = []
-  const sheetPattern = /<(?:[A-Za-z_][\w.-]*:)?sheet\b([^>]*)\/?>/gi
-  let match: RegExpExecArray | null
-  while ((match = sheetPattern.exec(workbookXml)) !== null) {
-    const relId = extractAttr(match[1] ?? '', ATTR_REL_ID_PATTERN)
-    relIds.push(relId ?? '')
-  }
-  return relIds
 }
 
 /**
@@ -218,28 +207,12 @@ export class XlsxArchiveSession {
   }
 
   private async resolveWorksheetPaths(): Promise<readonly string[]> {
-    const zip = await this.getZip()
     const [workbookXml, workbookRelsXml] = await Promise.all([
       this.readText('xl/workbook.xml'),
       this.readText('xl/_rels/workbook.xml.rels'),
     ])
     if (!workbookXml || !workbookRelsXml) return []
-
-    const workbookTargetById = new Map<string, string>()
-    for (const rel of parseRelationshipsXml(workbookRelsXml)) {
-      if (rel.external) continue
-      let targetPath = resolveOpcPath('xl/workbook.xml', rel.target)
-      if (!this.resolveEntryKey(zip, targetPath)) {
-        const stripped = rel.target.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/^\.\//, '')
-        if (stripped.startsWith('xl/') && this.resolveEntryKey(zip, stripped)) {
-          targetPath = stripped
-        }
-      }
-      workbookTargetById.set(rel.id, targetPath)
-    }
-
-    const sheetRelIds = parseWorkbookSheetRelIds(workbookXml)
-    return sheetRelIds.map((relId) => (relId ? (workbookTargetById.get(relId) ?? '') : ''))
+    return extractWorkbookWorksheetPaths(workbookXml, workbookRelsXml)
   }
 
   async readWorksheetXml(sheetIndex: number): Promise<string | null> {
