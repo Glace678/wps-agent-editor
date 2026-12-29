@@ -23,6 +23,8 @@ interface WordDocumentLayoutProps {
   superdoc: SuperDocInstance | null
   /** 由 pagination-update 事件上报的总页数；null = 尚未知晓 */
   totalPages: number | null
+  /** 渐进分页仍在进行中；收敛前暂缓自动双页切换以免闪动 */
+  isLayoutProgressive?: boolean
 }
 
 /** Word 的多页视图会同时参考缩放和可用宽度；本应用从 60% 起允许自动双页。 */
@@ -247,7 +249,12 @@ export function syncWordLayoutWithZoom(
  * 隐藏宿主，可见页面只是绘制镜像；外部 CSS 缩放/排版会破坏它的指针坐标
  * 换算（点击错位，表现为「无法编辑」）。
  */
-export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocumentLayoutProps) {
+export function WordDocumentLayout({
+  children,
+  superdoc,
+  totalPages,
+  isLayoutProgressive = false,
+}: WordDocumentLayoutProps) {
   const { t } = useTranslation()
   const { zoom } = useDocumentZoom()
   const containerRef = useRef<HTMLDivElement>(null)
@@ -588,6 +595,9 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
       // 新实例的画布默认就是 vertical
       appliedRef.current = { superdoc, mode: 'vertical' }
     }
+    if (isLayoutProgressive) {
+      return
+    }
 
     let cancelled = false
     let modeAttempts = 0
@@ -620,7 +630,7 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
       cancelled = true
       for (const id of retryTimers) clearTimeout(id)
     }
-  }, [superdoc, mode, swapModeInternal])
+  }, [superdoc, mode, isLayoutProgressive, swapModeInternal])
 
   useEffect(
     () => () => {
@@ -646,6 +656,7 @@ export function WordDocumentLayout({ children, superdoc, totalPages }: WordDocum
       ref={containerRef}
       className="word-document-layout relative min-h-0 w-full flex-1 overflow-hidden"
       data-word-layout-mode={mode}
+      data-word-layout-progressive={isLayoutProgressive ? 'true' : 'false'}
       data-word-page-count={totalPages ?? undefined}
       data-word-two-page-fit={fitsTwoPages ? 'true' : 'false'}
     >
