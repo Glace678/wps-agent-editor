@@ -89,6 +89,7 @@ pub(super) fn has_descendant(element: &XmlElement, name: &str) -> bool {
     })
 }
 
+#[cfg(test)]
 pub(super) fn descendants<'a>(element: &'a XmlElement, name: &str) -> Vec<&'a XmlElement> {
     fn collect<'a>(nodes: &'a [XmlNode], name: &str, output: &mut Vec<&'a XmlElement>) {
         for node in nodes {
@@ -140,6 +141,12 @@ pub(super) fn xml_whitespace_only(value: &str) -> bool {
     value
         .chars()
         .all(|character| matches!(character, ' ' | '\t' | '\r' | '\n'))
+}
+
+pub(super) const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+pub(super) fn strip_utf8_bom(source: &[u8]) -> &[u8] {
+    source.strip_prefix(&UTF8_BOM).unwrap_or(source)
 }
 
 pub(super) fn is_utf8_xml(source: &[u8]) -> bool {
