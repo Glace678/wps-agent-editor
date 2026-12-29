@@ -13,7 +13,14 @@ import { LiveFeedback } from '@/components/ui/live-feedback'
 import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { documentBridge } from '../agent/document-bridge'
 import { invalidatePreparedFileCache, readFileBuffer } from '../utils/file-io'
-import { checkSaveConflict, readFileBaselineStat, type FileBaselineStat } from '../utils/save-conflict'
+import {
+  checkSaveConflict,
+  isFileConflictError,
+  readFileBaselineStat,
+  resolveFileConflictChoice,
+  toSaveBaseline,
+  type FileBaselineStat,
+} from '../utils/save-conflict'
 import { registerOpenTabsProvider, selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import { DocumentTabBar } from '../components/DocumentTabBar'
 import { SaveConfirmDialog } from '../components/SaveConfirmDialog'
@@ -569,6 +576,41 @@ export function TextEditor({
         let target = requested.path
         let needsSaveAs = saveAs || !target
 
+        const reloadTabFromDisk = async (reloadPath: string): Promise<boolean> => {
+          invalidatePreparedFileCache(reloadPath)
+          const [reloadedStat, buffer] = await Promise.all([
+            readFileBaselineStat(reloadPath, (path) => desktopApi.files.stat(path)),
+            readFileBuffer(reloadPath),
+          ])
+          const latestAfterReload = tabsRef.current.find((tab) => tab.id === tabId)
+          if (!latestAfterReload || latestAfterReload.path !== requested.path) {
+            return false
+          }
+          const decoded = decodeTextFile(buffer)
+          const name = baseName(reloadPath)
+          if (activeTabIdRef.current === tabId) {
+            resetDocument(decoded.text, reloadPath, name, decoded.encoding, decoded.lineEnding, reloadedStat, 'user')
+            onSaveSuccess()
+          } else {
+            replaceTabs(tabsRef.current.map((tab) => tab.id === tabId
+              ? {
+                  ...tab,
+                  path: reloadPath,
+                  name,
+                  text: decoded.text,
+                  savedText: decoded.text,
+                  encoding: decoded.encoding,
+                  lineEnding: decoded.lineEnding,
+                  selection: { start: 0, end: 0 },
+                  history: initialNotepadHistory(decoded.text),
+                  dirty: false,
+                  baselineStat: reloadedStat,
+                }
+              : tab))
+          }
+          return true
+        }
+
         if (!needsSaveAs && target) {
           const decision = await checkSaveConflict({
             filePath: target,
@@ -580,36 +622,7 @@ export function TextEditor({
           const afterCheck = tabsRef.current.find((tab) => tab.id === tabId)
           if (!afterCheck || afterCheck.path !== requested.path) return false
           if (decision === 'reload') {
-            invalidatePreparedFileCache(target)
-            const [reloadedStat, buffer] = await Promise.all([
-              readFileBaselineStat(target, (path) => desktopApi.files.stat(path)),
-              readFileBuffer(target),
-            ])
-            const latestAfterReload = tabsRef.current.find((tab) => tab.id === tabId)
-            if (!latestAfterReload || latestAfterReload.path !== requested.path) return false
-            const decoded = decodeTextFile(buffer)
-            const name = baseName(target)
-            if (activeTabIdRef.current === tabId) {
-              resetDocument(decoded.text, target, name, decoded.encoding, decoded.lineEnding, reloadedStat, 'user')
-              onSaveSuccess()
-            } else {
-              replaceTabs(tabsRef.current.map((tab) => tab.id === tabId
-                ? {
-                    ...tab,
-                    path: target,
-                    name,
-                    text: decoded.text,
-                    savedText: decoded.text,
-                    encoding: decoded.encoding,
-                    lineEnding: decoded.lineEnding,
-                    selection: { start: 0, end: 0 },
-                    history: initialNotepadHistory(decoded.text),
-                    dirty: false,
-                    baselineStat: reloadedStat,
-                  }
-                : tab))
-            }
-            return true
+            return reloadTabFromDisk(target)
           }
           if (decision === 'save-as') {
             needsSaveAs = true
@@ -630,7 +643,49 @@ export function TextEditor({
         const value = active ? textRef.current : current.text
         const targetLineEnding = options?.lineEnding ?? (active ? lineEndingRef.current : current.lineEnding)
         const targetEncoding = options?.encoding ?? (active ? encodingRef.current : current.encoding)
-        await desktopApi.documents.saveText(target, applyLineEnding(value, targetLineEnding), targetEncoding)
+        const encodedText = applyLineEnding(value, targetLineEnding)
+        const expectedBaseline = !needsSaveAs && requested.path && isSamePath(target, requested.path)
+          ? toSaveBaseline(requested.baselineStat)
+          : undefined
+        try {
+          await desktopApi.documents.saveText(
+            target,
+            encodedText,
+            targetEncoding,
+            expectedBaseline ? { expectedBaseline } : undefined,
+          )
+        } catch (error) {
+          if (!isFileConflictError(error) || needsSaveAs) {
+            throw error
+          }
+          const choice = await resolveFileConflictChoice({
+            fileName: baseName(target),
+            filePath: target,
+            confirm: (message) => confirmDialog(message),
+            conflictMessage: t('appShell.externalSaveConflict'),
+          })
+          const afterConflict = tabsRef.current.find((tab) => tab.id === tabId)
+          if (!afterConflict || afterConflict.path !== requested.path) {
+            return false
+          }
+          if (choice === 'overwrite') {
+            await desktopApi.documents.saveText(target, encodedText, targetEncoding, { forceOverwrite: true })
+          } else if (choice === 'reload') {
+            return reloadTabFromDisk(target)
+          } else if (choice === 'save-as') {
+            const name = requested.name
+            const defaultName = /\.[^./\\]+$/.test(name) ? name : name + '.txt'
+            const selected = await selectGuardedSaveAsPath(defaultName, requested.path ?? filePath)
+            const latestBeforeSaveAs = tabsRef.current.find((tab) => tab.id === tabId)
+            if (!selected || !latestBeforeSaveAs || latestBeforeSaveAs.path !== requested.path) {
+              return false
+            }
+            target = selected
+            await desktopApi.documents.saveText(target, encodedText, targetEncoding)
+          } else {
+            return false
+          }
+        }
         invalidatePreparedFileCache(target)
         const nextBaseline = await readFileBaselineStat(target, (path) => desktopApi.files.stat(path))
 
