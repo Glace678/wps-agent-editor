@@ -605,19 +605,39 @@ export function listPages(state: OpenDocumentState): PdfPageInfo[] {
 }
 
 export function getJournalStepCount(state: OpenDocumentState): number {
-  if (!state.journalEnabled || typeof state.document.getJournal !== 'function') return 0
+  if (!state.journalEnabled || state.journalBatchOperationOpen || typeof state.document.getJournal !== 'function') {
+    return 0
+  }
   return state.document.getJournal().steps.length
+}
+
+export function canRedoJournal(state: OpenDocumentState): boolean {
+  if (!state.journalEnabled || state.journalBatchOperationOpen || typeof state.document.canRedo !== 'function') {
+    return false
+  }
+  if (!state.document.canRedo()) return false
+  if (
+    typeof state.maxJournalRedoPosition === 'number'
+    && Number.isFinite(state.maxJournalRedoPosition)
+    && typeof state.document.getJournal === 'function'
+  ) {
+    return state.document.getJournal().position < state.maxJournalRedoPosition
+  }
+  return true
 }
 
 export function journalState(state: OpenDocumentState): Pick<PdfMutationResult, 'canUndo' | 'canRedo' | 'dirty'> {
   if (!state.journalEnabled || typeof state.document.getJournal !== 'function') {
     return { canUndo: false, canRedo: false, dirty: false }
   }
+  if (state.journalBatchOperationOpen) {
+    return { canUndo: true, canRedo: false, dirty: true }
+  }
   const journal = state.document.getJournal()
   const savedPosition = state.savedJournalPosition === undefined ? 0 : state.savedJournalPosition
   return {
     canUndo: typeof state.document.canUndo === 'function' ? state.document.canUndo() : false,
-    canRedo: typeof state.document.canRedo === 'function' ? state.document.canRedo() : false,
+    canRedo: canRedoJournal(state),
     dirty: savedPosition === null ? true : journal.position !== savedPosition,
   }
 }
@@ -671,6 +691,7 @@ export function checkpointDocumentJournal(
     replacement = undefined
     state.journalEpoch = (state.journalEpoch ?? 0) + 1
     state.savedJournalPosition = options?.markSaved ? 0 : null
+    state.maxJournalRedoPosition = null
     invalidateAnnotationIndex(state)
     destroyObject(previous)
     trimStore(0)
@@ -755,6 +776,10 @@ export function openResult(state: OpenDocumentState): PdfOpenResult {
     needsPassword: false,
     encrypted: state.encrypted,
     canAnnotate: state.journalEnabled && state.document.hasPermission('annotate'),
+    canEdit: state.journalEnabled && state.document.hasPermission('edit'),
+    canAssemble: state.journalEnabled && state.document.hasPermission('assemble'),
+    canPrint: state.document.hasPermission('print') || state.document.hasPermission('print-hq'),
+    canCopy: state.document.hasPermission('copy'),
     hasSignatures: inspected.hasSignatures,
     pages: inspected.pages,
     annotations: inspected.annotations,

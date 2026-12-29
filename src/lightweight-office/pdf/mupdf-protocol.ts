@@ -6,16 +6,23 @@ export type PdfTextAlign = 'left' | 'center' | 'right'
 
 export type PdfRenderFormat = 'bitmap' | 'png'
 
-export type PdfRenderScope = 'viewport' | 'thumbnail' | 'print'
+export type PdfRenderScope = 'viewport' | 'thumbnail' | 'print' | 'export'
 
 export function resolvePdfRenderScope(request: {
   scope?: PdfRenderScope
   includeWaeAnnotations?: boolean
 }): PdfRenderScope | 'exempt' {
-  if (request.scope === 'thumbnail' || request.scope === 'viewport' || request.scope === 'print') {
+  if (
+    request.scope === 'thumbnail'
+    || request.scope === 'viewport'
+    || request.scope === 'print'
+    || request.scope === 'export'
+  ) {
     return request.scope
   }
-  if (request.includeWaeAnnotations) return 'exempt'
+  if (request.includeWaeAnnotations) {
+    return 'exempt'
+  }
   return 'viewport'
 }
 
@@ -182,9 +189,19 @@ export interface PdfOpenResult {
   needsPassword: boolean
   encrypted: boolean
   canAnnotate: boolean
+  canEdit: boolean
+  canAssemble: boolean
+  canPrint: boolean
+  canCopy: boolean
   hasSignatures: boolean
   pages: PdfPageInfo[]
   annotations: PdfAnnotationRecord[]
+  canUndo: boolean
+  canRedo: boolean
+  dirty: boolean
+}
+
+export interface PdfJournalState {
   canUndo: boolean
   canRedo: boolean
   dirty: boolean
@@ -196,6 +213,7 @@ export interface PdfMutationResult {
   canUndo: boolean
   canRedo: boolean
   dirty: boolean
+  batchRolledBack?: boolean
 }
 
 export interface PdfAuxFontPayload {
@@ -382,6 +400,19 @@ export type PdfWorkerRequest =
       keepPages?: number[]
     }
   | {
+      type: 'cancelPageLinks'
+      requestId: string
+      documentId: string
+      pages?: number[]
+      keepPages?: number[]
+    }
+  | {
+      type: 'trimStore'
+      requestId: string
+      documentId: string
+      percent?: number
+    }
+  | {
       type: 'upsertText'
       requestId: string
       documentId: string
@@ -503,6 +534,16 @@ export type PdfWorkerRequest =
       requestId: string
       documentId: string
       pageIndices: number[]
+      ephemeralThresholdBytes?: number
+    }
+  | {
+      type: 'extractPagesFromBuffer'
+      requestId: string
+      documentId: string
+      data: ArrayBuffer
+      pageIndices: number[]
+      encrypted?: boolean
+      password?: string
     }
   | {
       type: 'save'
@@ -527,7 +568,14 @@ export type PdfWorkerRequest =
       journalEpoch?: number
     }
   | {
-      type: 'undo' | 'redo' | 'beginBatch' | 'endBatch' | 'close'
+      type: 'undo'
+      requestId: string
+      documentId: string
+      discardRedo?: boolean
+      rollbackActiveBatch?: boolean
+    }
+  | {
+      type: 'redo' | 'beginBatch' | 'endBatch' | 'getJournalState' | 'close'
       requestId: string
       documentId: string
     }
@@ -549,6 +597,7 @@ export interface PdfStampPreviewResult {
 export interface PdfSaveResult {
   data: ArrayBuffer
   needsOptimization?: boolean
+  needsEphemeralExtract?: boolean
   encrypted?: boolean
   canUndo?: boolean
   canRedo?: boolean
@@ -721,10 +770,22 @@ export function isPdfMutationResult(value: unknown): value is PdfMutationResult 
   return record(value) && typeof value.canUndo === 'boolean' && typeof value.canRedo === 'boolean'
     && typeof value.dirty === 'boolean' && Array.isArray(value.annotations) && value.annotations.every(annotation)
     && (value.pages === undefined || (Array.isArray(value.pages) && value.pages.every(validPageInfo)))
+    && (value.batchRolledBack === undefined || typeof value.batchRolledBack === 'boolean')
 }
 
+const OPEN_RESULT_BOOLEAN_KEYS = [
+  'encrypted',
+  'hasSignatures',
+  'canAnnotate',
+  'canEdit',
+  'canAssemble',
+  'canPrint',
+  'canCopy',
+  'needsPassword',
+] as const
+
 function openResult(value: unknown): boolean {
-  return record(value) && ['encrypted', 'hasSignatures', 'canAnnotate', 'needsPassword'].every((key) => typeof value[key] === 'boolean')
+  return record(value) && OPEN_RESULT_BOOLEAN_KEYS.every((key) => typeof value[key] === 'boolean')
     && Array.isArray(value.pages) && value.pages.every(validPageInfo)
     && isPdfMutationResult(value)
 }
@@ -803,8 +864,12 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
       && (value.checkpointed === undefined || typeof value.checkpointed === 'boolean')
       && (value.journalPosition === undefined || Number.isInteger(value.journalPosition))
       && (value.journalEpoch === undefined || Number.isInteger(value.journalEpoch))
-    case 'optimizeSavedPdf':
     case 'extractPages':
+      return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
+        && (value.needsEphemeralExtract === undefined || typeof value.needsEphemeralExtract === 'boolean')
+        && (value.encrypted === undefined || typeof value.encrypted === 'boolean')
+    case 'optimizeSavedPdf':
+    case 'extractPagesFromBuffer':
       return record(value) && hasHeader(value.data, [37, 80, 68, 70, 45])
     case 'extractText': return typeof value === 'string'
     case 'searchText': return record(value)
@@ -833,10 +898,16 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
     case 'loadOutline': return Array.isArray(value) && value.every((item) => validOutlineItem(item, 0))
     case 'loadPageLinks': return Array.isArray(value) && value.every(validPageLink)
     case 'warmup': return record(value) && value.ready === true
+    case 'trimStore': return record(value) && typeof value.trimmed === 'boolean'
     case 'beginBatch': return record(value) && value.active === true
+    case 'getJournalState': return record(value)
+      && typeof value.canUndo === 'boolean'
+      && typeof value.canRedo === 'boolean'
+      && typeof value.dirty === 'boolean'
     case 'close': return record(value) && value.closed === true
     case 'cancelRenders':
     case 'cancelTextLayers':
+    case 'cancelPageLinks':
     case 'cancelSearch':
     case 'cancelExtractText':
       return false
