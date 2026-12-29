@@ -284,9 +284,31 @@ try {
       /renderer provenance needs reachable commit history/)
   }
   for (const workflow of [ciWorkflow, signedWorkflow, unsignedWorkflow]) assertRendererHistory(workflow)
-  const installBrowser = ciWorkflow.indexOf('npx playwright install --with-deps chromium')
-  assert.ok(installBrowser >= 0 && installBrowser < ciWorkflow.indexOf('npm run test:web-canaries'),
-    'browser must be installed before the canaries that use it')
+  const ciJobBlocks = ciWorkflow.replace(/\r\n/g, '\n').split(/^(?=  [\w-]+:\s*$)/m)
+  const ciPlaywrightJobs = ciJobBlocks.filter((job) => (
+    /npm run test:e2e(?::prod-smoke)?\b/.test(job)
+    || (/npm run test:web-canaries\b/.test(job) && !/npm run test:web-canaries\s+--\s+--skip-e2e/.test(job))
+  ))
+  assert.ok(ciPlaywrightJobs.length >= 2, 'ci.yml must run both prod-smoke and sharded e2e Playwright jobs')
+  for (const job of ciPlaywrightJobs) {
+    const installBrowser = job.indexOf('npx playwright install --with-deps chromium')
+    const playwrightRunIndices = [
+      job.indexOf('npm run test:e2e'),
+      job.indexOf('npm run test:web-canaries'),
+    ].filter((idx) => idx >= 0)
+    assert.ok(
+      installBrowser >= 0 && playwrightRunIndices.length > 0 && installBrowser < Math.min(...playwrightRunIndices),
+      'browser must be installed before the Playwright steps that use it in each CI job',
+    )
+  }
+  const verifyGateJob = ciJobBlocks.find((job) => /^  verify:\s*$/m.test(job))
+  assert.ok(verifyGateJob, 'ci.yml must keep the aggregate verify gate job')
+  for (const requiredJob of ['verify-frontend-checks', 'verify-rust', 'verify-web-build-smoke', 'verify-e2e']) {
+    assert.match(verifyGateJob, new RegExp(`\\b${requiredJob}\\b`), `verify gate must depend on ${requiredJob}`)
+  }
+  const packageJob = ciJobBlocks.find((job) => /^  package:\s*$/m.test(job))
+  assert.ok(packageJob, 'ci.yml must define the package job')
+  assert.match(packageJob, /^\s+needs:\s+verify\b/m, 'package job must still depend on verify')
 
   const unsignedConfig = await readFile(join(root, 'scripts/release/tauri-unsigned-config.mjs'), 'utf8')
   const releaseConfig = await readFile(join(root, 'scripts/release/tauri-release-config.mjs'), 'utf8')

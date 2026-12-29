@@ -9,56 +9,25 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  verify-frontend-checks:
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     env:
       NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          # The gzip baseline check verifies its recorded commit is an ancestor of HEAD.
-          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22
           cache: npm
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d
-        with:
-          components: rustfmt, clippy
-      - name: Collect toolchain metadata for cache keys
+      - name: Collect Node metadata for Vite cache key
         id: toolchain-meta
         shell: bash
         run: |
           node_major="$(node -p "process.versions.node.split('.')[0]")"
-          rustc_version="$(rustc --version | tr -cs 'A-Za-z0-9._+-' '_' | sed 's/_$//')"
-          rustc_host="$(rustc -vV | awk '/^host:/ { sub(/\r$/, "", $2); print $2 }')"
           echo "node_major=${node_major}" >> "$GITHUB_OUTPUT"
-          echo "rustc_version=${rustc_version}" >> "$GITHUB_OUTPUT"
-          echo "rustc_host=${rustc_host}" >> "$GITHUB_OUTPUT"
-      - name: Cache Cargo dependencies (debug-verify)
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            src-tauri/target/debug/deps
-            src-tauri/target/debug/build
-            src-tauri/target/debug/.fingerprint
-            !src-tauri/target/debug/deps/*office_agentic*
-            !src-tauri/target/debug/deps/*office-agentic*
-            !src-tauri/target/debug/.fingerprint/office-agentic-*
-            !src-tauri/target/debug/build/office-agentic-*
-          key: cargo-debug-verify-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain-meta.outputs.rustc_host }}-${{ steps.toolchain-meta.outputs.rustc_version }}-wae_${{ env.WAE_BUILD_TARGET || 'none' }}-macos_${{ env.MACOSX_DEPLOYMENT_TARGET || 'none' }}-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml', 'src-tauri/build.rs', 'src-tauri/tauri.conf.json', 'src-tauri/capabilities/**', 'src-tauri/icons/**', 'src-tauri/windows/**', 'src-tauri/linux/**') }}
-      - name: Install Tauri system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential curl wget file libssl-dev libgtk-3-dev \
-            libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev \
-            libxdo-dev patchelf
       - run: npm ci
       - run: npm run check:engine-patches
       - name: Cache Vite dependency pre-bundle
@@ -84,6 +53,82 @@ jobs:
           --hooks src-tauri/windows/installer-hooks.nsh
       - run: npm run check:i18n
       - run: npm run check:providers
+      - name: Run web canaries (non-E2E)
+        run: npm run test:web-canaries -- --skip-e2e
+      - run: npm run check:generated
+      - run: npm run typecheck
+
+  verify-rust:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d
+        with:
+          components: rustfmt, clippy
+      - name: Collect toolchain metadata for cache keys
+        id: toolchain-meta
+        shell: bash
+        run: |
+          rustc_version="$(rustc --version | tr -cs 'A-Za-z0-9._+-' '_' | sed 's/_$//')"
+          rustc_host="$(rustc -vV | awk '/^host:/ { sub(/\r$/, "", $2); print $2 }')"
+          echo "rustc_version=${rustc_version}" >> "$GITHUB_OUTPUT"
+          echo "rustc_host=${rustc_host}" >> "$GITHUB_OUTPUT"
+      - name: Cache Cargo dependencies (debug-verify)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            src-tauri/target/debug/deps
+            src-tauri/target/debug/build
+            src-tauri/target/debug/.fingerprint
+            !src-tauri/target/debug/deps/*office_agentic*
+            !src-tauri/target/debug/deps/*office-agentic*
+            !src-tauri/target/debug/.fingerprint/office-agentic-*
+            !src-tauri/target/debug/build/office-agentic-*
+          key: cargo-debug-verify-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain-meta.outputs.rustc_host }}-${{ steps.toolchain-meta.outputs.rustc_version }}-wae_${{ env.WAE_BUILD_TARGET || 'none' }}-macos_${{ env.MACOSX_DEPLOYMENT_TARGET || 'none' }}-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml', 'src-tauri/build.rs', 'src-tauri/tauri.conf.json', 'src-tauri/capabilities/**', 'src-tauri/icons/**', 'src-tauri/windows/**', 'src-tauri/linux/**') }}
+      - name: Install Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl wget file libssl-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev \
+            libxdo-dev patchelf
+      - run: npm ci
+      - run: npm run prepare:sidecar
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+
+  verify-web-build-smoke:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          # The gzip baseline check verifies its recorded commit is an ancestor of HEAD.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run check:engine-patches
+      - name: Hydrate and verify the exact PR checkout history
+        run: node scripts/release/ensure-web-bundle-history.mjs
+      - run: npm run build:web
+      - run: node scripts/release/check-bundle-inputs.mjs
       - name: Cache Playwright browsers
         id: playwright-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
@@ -96,36 +141,100 @@ jobs:
       - name: Install Playwright Chromium system dependencies (cache hit)
         if: steps.playwright-cache.outputs.cache-hit == 'true'
         run: npx playwright install-deps chromium
-      - name: Run web canaries
-        run: npm run test:web-canaries
-        env:
-          WAE_E2E_TEST_TIMEOUT_MS: '120000'
-          WAE_E2E_STEP_TIMEOUT_MS: '45000'
-          WAE_PERF_BUDGET_FACTOR: '3'
-      - run: npm run check:generated
-      - run: npm run typecheck
-      - name: Hydrate and verify the exact PR checkout history
-        run: node scripts/release/ensure-web-bundle-history.mjs
-      - run: npm run build:web
-      - run: node scripts/release/check-bundle-inputs.mjs
       - name: Run production renderer CSP smoke
         run: npm run test:e2e:prod-smoke
         env:
           WAE_E2E_TEST_TIMEOUT_MS: '120000'
           WAE_E2E_STEP_TIMEOUT_MS: '45000'
+      - name: Upload Playwright prod-smoke failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: playwright-prod-smoke
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  verify-e2e:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+      - name: Install Playwright Chromium (cache miss)
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium
+      - name: Install Playwright Chromium system dependencies (cache hit)
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
       # C5: CI runners are slower than dev machines — widen whole-test and
       # per-step timeouts via env instead of inflating local defaults.
-      - name: Run e2e tests
-        run: npm run test:e2e
+      - name: Run e2e tests (shard ${{ matrix.shard }}/${{ strategy.job-total }})
+        run: npm run test:e2e -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
         env:
+          WAE_E2E_EXCLUDE_PROD_SMOKE: '1'
           WAE_E2E_TEST_TIMEOUT_MS: '120000'
           WAE_E2E_STEP_TIMEOUT_MS: '45000'
           # D3: widen perf budgets on slower CI runners rather than inflating
           # local defaults or hiding slow paths behind large timeouts.
           WAE_PERF_BUDGET_FACTOR: '3'
-      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
-      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-      - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Upload Playwright failure artifacts (shard ${{ matrix.shard }}/${{ strategy.job-total }})
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: playwright-e2e-shard-${{ matrix.shard }}-of-${{ strategy.job-total }}
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  verify:
+    if: always()
+    needs:
+      - verify-frontend-checks
+      - verify-rust
+      - verify-web-build-smoke
+      - verify-e2e
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    env:
+      FRONTEND_RESULT: ${{ needs.verify-frontend-checks.result }}
+      RUST_RESULT: ${{ needs.verify-rust.result }}
+      WEB_BUILD_SMOKE_RESULT: ${{ needs.verify-web-build-smoke.result }}
+      E2E_RESULT: ${{ needs.verify-e2e.result }}
+    steps:
+      - name: Verify all parallel checks succeeded
+        run: |
+          set -euo pipefail
+          echo "verify-frontend-checks: ${FRONTEND_RESULT}"
+          echo "verify-rust: ${RUST_RESULT}"
+          echo "verify-web-build-smoke: ${WEB_BUILD_SMOKE_RESULT}"
+          echo "verify-e2e: ${E2E_RESULT}"
+          if [[ "${FRONTEND_RESULT}" != "success" || "${RUST_RESULT}" != "success" || "${WEB_BUILD_SMOKE_RESULT}" != "success" || "${E2E_RESULT}" != "success" ]]; then
+            echo "One or more verify jobs did not succeed." >&2
+            exit 1
+          fi
 
   package:
     if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
