@@ -365,6 +365,79 @@ impl HistoryStore {
         self.write_with_snapshot_after_drain(path, data).await
     }
 
+    /// Writes `data` atomically after capturing a guaranteed pre-write snapshot
+    /// (bypassing `MIN_SNAPSHOT_INTERVAL_MS`), returning `(snapshot_version_id,
+    /// history_warning)` so callers such as coordinated multi-document edits
+    /// always receive a deterministic `rollbackToken` for `HistoryStore::restore`.
+    pub async fn write_with_forced_snapshot_owned(
+        &self,
+        path: &Path,
+        data: Vec<u8>,
+    ) -> AppResult<(Option<String>, Option<String>)> {
+        self.drain_pending(path).await;
+        let this = self.clone();
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _guard = this.lock.lock();
+            this.write_with_forced_snapshot_blocking(&path, &data)
+        })
+        .await
+        .map_err(|error| AppError::internal(format!("History write task failed: {error}")))?
+    }
+
+    fn write_with_forced_snapshot_blocking(
+        &self,
+        path: &Path,
+        data: &[u8],
+    ) -> AppResult<(Option<String>, Option<String>)> {
+        let mut snapshot_version_id: Option<String> = None;
+        let history_warning = match self.prepare_snapshot(path, true) {
+            Ok(Some(prepared)) => {
+                let id = prepared.entry.id.clone();
+                match self.commit_snapshot(prepared, CommitIndexFailurePolicy::RemoveOrphan) {
+                    Ok(()) => {
+                        snapshot_version_id = Some(id);
+                        None
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "Failed to commit forced pre-write snapshot for {}: {error}",
+                            path.display()
+                        );
+                        Some(format!(
+                            "Local version history could not be saved: {}",
+                            error.message
+                        ))
+                    }
+                }
+            }
+            Ok(None) => {
+                // Content is identical to the latest existing snapshot; reuse its ID as rollback token.
+                let directory = self.directory_for(path);
+                if let Ok(entries) = self.read_index(&directory) {
+                    snapshot_version_id = entries
+                        .first()
+                        .filter(|entry| directory.join(&entry.id).is_file())
+                        .map(|entry| entry.id.clone());
+                }
+                None
+            }
+            Err(error) => {
+                log::warn!(
+                    "Failed to capture forced pre-write snapshot for {}: {error}",
+                    path.display()
+                );
+                Some(format!(
+                    "Local version history could not be saved: {}",
+                    error.message
+                ))
+            }
+        };
+        // Primary commit point: atomic write to disk.
+        write_atomic(path, data)?;
+        Ok((snapshot_version_id, history_warning))
+    }
+
     async fn write_with_snapshot_after_drain(
         &self,
         path: &Path,
