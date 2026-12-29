@@ -35,6 +35,8 @@ export const DESKTOP_COMMANDS = {
     readFont: 'documents_read_font',
     copyImageToClipboard: 'documents_write_png_clipboard',
     setCurrentFile: 'documents_set_current_file',
+    setOpenFiles: 'documents_set_open_files',
+    evictIdleCaches: 'documents_evict_idle_caches',
   },
   agents: {
     list: 'agents_list',
@@ -80,6 +82,7 @@ export const DESKTOP_COMMANDS = {
     setLanguage: 'app_i18n_set_language',
     setTheme: 'app_theme_set',
     performMenuAction: 'app_menu_perform',
+    syncNativeMenuAccelerators: 'sync_native_menu_accelerators',
     minimize: 'app_window_minimize',
     maximize: 'app_window_toggle_maximize',
     newWindow: 'app_window_new',
