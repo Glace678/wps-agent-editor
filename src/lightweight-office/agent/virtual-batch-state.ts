@@ -34,6 +34,9 @@ export interface VirtualWordBlock {
   readonly nodeSize?: number
   readonly contentFrom?: number
   readonly contentTo?: number
+  readonly headingPath?: readonly string[]
+  readonly contextHash?: string
+  readonly occurrence?: number
   readonly tableIndex?: number // 1-based for kind === 'table'
   readonly rowCount?: number
   readonly colCount?: number
@@ -79,6 +82,9 @@ export function createVirtualWordBlocks(editor: any): VirtualWordBlocks {
     nodeSize: b.nodeSize,
     contentFrom: b.contentFrom,
     contentTo: b.contentTo,
+    headingPath: b.headingPath,
+    contextHash: b.contextHash,
+    occurrence: b.occurrence,
     tableIndex: b.tableIndex,
     rowCount: b.rowCount,
     colCount: b.colCount,
