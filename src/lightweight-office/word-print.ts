@@ -137,6 +137,7 @@ export function createWordPrintController(options: {
   let recoveryAttached = false
   let recoveryTimer: ReturnType<typeof setTimeout> | null = null
   let disposed = false
+  let printRequestToken = 0
   const recoveryTimeoutMs =
     typeof options.postDialogRecoveryTimeoutMs === 'number' &&
     Number.isFinite(options.postDialogRecoveryTimeoutMs) &&
@@ -225,6 +226,10 @@ export function createWordPrintController(options: {
     if (!superdoc) return false
     const presentation = resolvePresentationEditor(superdoc)
     if (!presentation?.setLayoutMode || !presentation.getLayoutOptions) return false
+
+    if (presentation.isProgressiveLayoutPending?.()) {
+      void presentation.ensureLayoutComplete?.()
+    }
 
     const layoutOptions = presentation.getLayoutOptions()
     const layoutMode: WordLayoutMode = layoutOptions?.layoutMode ?? 'vertical'
@@ -337,14 +342,18 @@ export function createWordPrintController(options: {
     }
   }
 
-  const triggerPrint = () => {
-    if (disposed) return
+  const executePrint = () => {
+    if (disposed) {
+      return
+    }
     clearPendingRaf()
     detachPostDialogRecovery()
     prepareForPrint()
     pendingRaf = window.requestAnimationFrame(() => {
       pendingRaf = null
-      if (disposed) return
+      if (disposed) {
+        return
+      }
       let printThrew = false
       try {
         window.print()
@@ -361,6 +370,31 @@ export function createWordPrintController(options: {
     })
   }
 
+  const triggerPrint = () => {
+    if (disposed) {
+      return
+    }
+    printRequestToken += 1
+    const token = printRequestToken
+    const superdoc = options.getSuperdoc()
+    const presentation = superdoc ? resolvePresentationEditor(superdoc) : null
+    if (presentation?.isProgressiveLayoutPending?.() && presentation.ensureLayoutComplete) {
+      void presentation
+        .ensureLayoutComplete()
+        .catch((err) => {
+          console.warn('[WordPrint] Failed while waiting for progressive layout completion:', err)
+        })
+        .finally(() => {
+          if (disposed || token !== printRequestToken) {
+            return
+          }
+          executePrint()
+        })
+      return
+    }
+    executePrint()
+  }
+
   const unbindPrintMedia = bindPrintMediaLifecycle({
     onEnterPrint: prepareForPrint,
     onExitPrint: restoreAfterPrint,
@@ -369,6 +403,7 @@ export function createWordPrintController(options: {
   const dispose = () => {
     if (disposed) return
     disposed = true
+    printRequestToken += 1
     clearPendingRaf()
     detachPostDialogRecovery()
     unbindPrintMedia()
