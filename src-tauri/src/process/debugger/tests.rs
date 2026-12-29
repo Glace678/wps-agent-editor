@@ -151,7 +151,7 @@ pub(super) fn spawn_test_child() -> Child {
     child
 }
 
-fn test_debug_session(window_label: &str, id: &str) -> Arc<DebugSession> {
+pub(super) fn test_debug_session(window_label: &str, id: &str) -> Arc<DebugSession> {
     let child = spawn_test_child();
     let pid = child.id();
     let (sender, _receiver) = tokio::sync::mpsc::channel(NODE_REQUEST_QUEUE_CAPACITY);
@@ -1040,4 +1040,480 @@ fn node_inspector_handles_child_exit_and_max_age_expiry() {
         "expected debugger.sessionExpired event: {recorded2:?}"
     );
     assert_eq!(recorded2.last().unwrap()["event"], "exit");
+}
+
+#[test]
+fn python_send_command_clears_pending_eval_and_emits_resumed_before_fast_paused() {
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("cmd.exe");
+        command.args([
+            "/D",
+            "/C",
+            "set /p cmd1= & echo ^> /tmp/sample.py(4)run() & echo (Pdb)  & set /p cmd2= & echo {'x': '1'} & echo (Pdb)  & ping -n 6 127.0.0.1 >NUL",
+        ]);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "read cmd1; printf '> /tmp/sample.py(4)run()\\n(Pdb) '; read cmd2; printf \"{'x': '1'}\\n(Pdb) \"; sleep 5",
+        ]);
+        command
+    };
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    reaper::configure_std_process_group(&mut command);
+    let mut child = command.spawn().unwrap();
+    reaper::bind_std_child(&child);
+
+    let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+    let stdout = child.stdout.take().unwrap();
+    let (channel, events) = capturing_channel();
+    let mut parser = PdbParser::new(Vec::new());
+    parser.last_command = PdbLastCommand::Eval;
+    parser.pending_eval = Some("eval-stale".to_owned());
+
+    let session = test_session_with_channel(
+        "test-py-state",
+        "py-state",
+        child,
+        channel,
+        DebugControl::Python {
+            stdin,
+            parser: Box::new(Mutex::new(parser)),
+        },
+    );
+    let reader = spawn_pdb_reader(session.clone(), stdout).unwrap();
+
+    send_command_to_session(&session, DebugCommand::StepOver).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if events.lock().iter().any(|e| e["event"] == "paused") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let recorded = events.lock().clone();
+    let cancelled_idx = recorded
+        .iter()
+        .position(|e| {
+            e["event"] == "eval-result" && e["id"] == "eval-stale" && e["error"].is_string()
+        })
+        .expect("expected stale pending_eval to emit a cancelled eval-result");
+    let resumed_idx = recorded
+        .iter()
+        .position(|e| e["event"] == "resumed")
+        .expect("expected resumed event");
+    let paused_idx = recorded
+        .iter()
+        .position(|e| e["event"] == "paused")
+        .expect("expected paused event from fast breakpoint");
+    assert!(
+        cancelled_idx < resumed_idx && resumed_idx < paused_idx,
+        "expected cancelled eval-result < resumed < paused, got: {recorded:?}"
+    );
+
+    // Subsequent evaluate must succeed instead of failing with DEBUGGER_BUSY.
+    evaluate_in_session(&session, "1 + 1".into(), "eval-next".into())
+        .expect("subsequent evaluate should succeed after pending_eval was cleared");
+
+    stop_session(&session);
+    let _ = reader.join();
+}
+
+#[test]
+fn python_write_failure_rolls_back_pending_eval_and_last_command() {
+    let mut child = spawn_exiting_child();
+    let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+    let _ = child.wait();
+
+    let (channel, _events) = capturing_channel();
+    let mut parser = PdbParser::new(Vec::new());
+    parser.last_command = PdbLastCommand::None;
+    let session = test_session_with_channel(
+        "test-py-rollback",
+        "py-rollback",
+        child,
+        channel,
+        DebugControl::Python {
+            stdin,
+            parser: Box::new(Mutex::new(parser)),
+        },
+    );
+
+    let first_err = evaluate_in_session(&session, "x + 1".into(), "eval-1".into()).unwrap_err();
+    assert_ne!(
+        first_err.code,
+        codes::DEBUGGER_BUSY,
+        "first evaluate should fail on broken stdin, not busy"
+    );
+
+    if let DebugControl::Python { parser, .. } = &session.control {
+        let guard = parser.lock();
+        assert!(
+            guard.pending_eval.is_none(),
+            "failed evaluate must roll back pending_eval"
+        );
+        assert_eq!(
+            guard.last_command,
+            PdbLastCommand::None,
+            "failed evaluate must roll back last_command"
+        );
+    }
+
+    // A second evaluate must not be stuck in DEBUGGER_BUSY.
+    let second_err = evaluate_in_session(&session, "x + 2".into(), "eval-2".into()).unwrap_err();
+    assert_ne!(
+        second_err.code,
+        codes::DEBUGGER_BUSY,
+        "second evaluate must not be locked out with DEBUGGER_BUSY"
+    );
+
+    // A failed send_command must also reset last_command back to None.
+    let cmd_err = send_command_to_session(&session, DebugCommand::StepOver).unwrap_err();
+    assert_ne!(cmd_err.code, codes::DEBUGGER_BUSY);
+    if let DebugControl::Python { parser, .. } = &session.control {
+        assert_eq!(
+            parser.lock().last_command,
+            PdbLastCommand::None,
+            "failed send_command must reset last_command to None"
+        );
+    }
+}
+
+#[test]
+fn output_reader_channel_close_terminates_child_and_removes_session_without_deadlock() {
+    let (channel, attempts) = failing_channel();
+    let session = test_session_with_channel(
+        "test-chan-close-kill",
+        "chan-close-kill",
+        spawn_test_child(),
+        channel,
+        DebugControl::Node(tokio::sync::mpsc::channel(NODE_REQUEST_QUEUE_CAPACITY).0),
+    );
+    let key = session_key(&session.window_label, &session.id);
+    sessions().lock().insert(key.clone(), session.clone());
+
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let pipe = OpenPipeReader {
+        initial: Some(b"trigger channel error\n".to_vec()),
+        release: release_rx,
+    };
+    let reader = spawn_output_reader(session.clone(), pipe, "stdout").unwrap();
+    let started = Instant::now();
+    let monitor =
+        spawn_child_monitor_with_max_age(session.clone(), vec![reader], Duration::from_secs(60))
+            .unwrap();
+    monitor.join().unwrap();
+    let _ = release_tx.send(());
+
+    assert!(
+        started.elapsed() < Duration::from_millis(450),
+        "reader channel failure with attached monitor must not self-deadlock: {:?}",
+        started.elapsed()
+    );
+    // 1 failed output send from the reader + 1 exit send attempt from the monitor.
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(session.stopping.load(Ordering::SeqCst));
+    assert!(
+        try_reap_child(&session).unwrap().is_some(),
+        "real child process must be terminated and reaped when output channel closes"
+    );
+    assert!(
+        sessions().lock().get(&key).is_none(),
+        "session must be removed from active table when output channel closes"
+    );
+}
+
+#[test]
+fn child_monitor_wait_error_terminates_child_and_removes_session() {
+    let (channel, events) = capturing_channel();
+    let session = test_session_with_channel(
+        "test-monitor-wait-err",
+        "monitor-wait-err",
+        spawn_test_child(),
+        channel,
+        DebugControl::Node(tokio::sync::mpsc::channel(NODE_REQUEST_QUEUE_CAPACITY).0),
+    );
+    let key = session_key(&session.window_label, &session.id);
+    sessions().lock().insert(key.clone(), session.clone());
+
+    let monitor =
+        spawn_child_monitor_with_max_age(session.clone(), Vec::new(), Duration::from_secs(60))
+            .unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    session
+        .child_exit
+        .notify_error("simulated waitid failure".to_owned());
+    monitor.join().unwrap();
+
+    assert!(session.stopping.load(Ordering::SeqCst));
+    assert!(
+        try_reap_child(&session).unwrap().is_some(),
+        "real child process must be terminated and reaped on monitor wait_error"
+    );
+    assert!(
+        sessions().lock().get(&key).is_none(),
+        "session must be removed from active table on monitor wait_error"
+    );
+    let recorded = events.lock();
+    assert!(
+        recorded
+            .iter()
+            .any(|e| e["event"] == "error" && e["messageKey"] == "debugger.monitorFailed"),
+        "expected debugger.monitorFailed event: {recorded:?}"
+    );
+    assert_eq!(
+        recorded.last().unwrap()["event"],
+        "exit",
+        "expected exit event after monitorFailed: {recorded:?}"
+    );
+}
+
+struct StagedCoalesceReader {
+    first_sent_tx: Option<mpsc::Sender<()>>,
+    stage: u8,
+}
+
+impl Read for StagedCoalesceReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.stage {
+            0 => {
+                self.stage = 1;
+                let data = b"coalesced-first\n";
+                buf[..data.len()].copy_from_slice(data);
+                if let Some(tx) = self.first_sent_tx.take() {
+                    let _ = tx.send(());
+                }
+                Ok(data.len())
+            }
+            1 => {
+                self.stage = 2;
+                // Keep the reader inside/beyond the 8ms coalesce window so
+                // stop_session must wait for reader drain before emitting exit.
+                std::thread::sleep(Duration::from_millis(25));
+                let data = b"coalesced-tail\n";
+                buf[..data.len()].copy_from_slice(data);
+                Ok(data.len())
+            }
+            _ => Ok(0),
+        }
+    }
+}
+
+#[test]
+fn stop_session_waits_for_coalesced_output_before_emitting_exit() {
+    let (channel, events) = capturing_channel();
+    let session = test_session_with_channel(
+        "test-stop-coalesce",
+        "stop-coalesce",
+        spawn_test_child(),
+        channel,
+        DebugControl::Node(tokio::sync::mpsc::channel(NODE_REQUEST_QUEUE_CAPACITY).0),
+    );
+    let (first_tx, first_rx) = mpsc::channel();
+    let reader = spawn_output_reader(
+        session.clone(),
+        StagedCoalesceReader {
+            first_sent_tx: Some(first_tx),
+            stage: 0,
+        },
+        "stdout",
+    )
+    .unwrap();
+    let monitor =
+        spawn_child_monitor_with_max_age(session.clone(), vec![reader], Duration::from_secs(60))
+            .unwrap();
+
+    first_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("reader did not read initial chunk");
+    // Call stop_session immediately while the 8ms coalescing reader still has
+    // buffered & trailing output in flight.
+    stop_session(&session);
+    monitor.join().unwrap();
+
+    let recorded = events.lock();
+    let exit_idx = recorded
+        .iter()
+        .position(|e| e["event"] == "exit")
+        .expect("expected exit event");
+    assert_eq!(
+        exit_idx,
+        recorded.len() - 1,
+        "exit must be strictly the last event after stop_session: {recorded:?}"
+    );
+    let combined_output: String = recorded
+        .iter()
+        .filter(|e| e["event"] == "output")
+        .filter_map(|e| e["text"].as_str())
+        .collect();
+    assert_eq!(combined_output, "coalesced-first\ncoalesced-tail\n");
+}
+
+#[test]
+fn debug_start_fenced_by_cleanup_window_runtime_rolls_back_child_and_leaves_registry_empty() {
+    use std::sync::Barrier;
+
+    let temp = tempfile::tempdir().unwrap();
+    let state = Arc::new(
+        crate::state::AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf())
+            .unwrap(),
+    );
+    let label = "dbg-fence-reload-race";
+    let captured_epoch = state.current_window_epoch(label).unwrap();
+    assert_eq!(captured_epoch, 0);
+
+    let spawned_barrier = Arc::new(Barrier::new(2));
+    let release_barrier = Arc::new(Barrier::new(2));
+
+    let worker_state = Arc::clone(&state);
+    let worker_spawned = Arc::clone(&spawned_barrier);
+    let worker_release = Arc::clone(&release_barrier);
+    let worker = std::thread::spawn(move || {
+        let (_, my_gen) = stop_window_and_advance_gen(label);
+        let session = test_debug_session(label, "dbg-reload-1");
+        worker_spawned.wait();
+        worker_release.wait();
+        let result = register_debug_session(&session, &worker_state, captured_epoch, my_gen);
+        if result.is_err() {
+            stop_session(&session);
+        }
+        (result, session)
+    });
+
+    spawned_barrier.wait();
+    state.cleanup_window_runtime(label);
+    release_barrier.wait();
+
+    let (result, session) = worker.join().unwrap();
+    let err = result.expect_err("stale debug startup must be rejected after reload");
+    assert_eq!(err.code, codes::CANCELLED);
+    assert_eq!(active_session_count_for_window(label), 0);
+    assert!(session.stopping.load(Ordering::SeqCst));
+    assert!(
+        session.child.lock().exited,
+        "fenced debug child process must be terminated and reaped"
+    );
+}
+
+#[test]
+fn debug_start_fenced_by_revoke_window_rolls_back_child_and_leaves_registry_empty() {
+    use std::sync::Barrier;
+
+    let temp = tempfile::tempdir().unwrap();
+    let state = Arc::new(
+        crate::state::AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf())
+            .unwrap(),
+    );
+    let label = "dbg-fence-revoke-race";
+    let captured_epoch = state.current_window_epoch(label).unwrap();
+
+    let spawned_barrier = Arc::new(Barrier::new(2));
+    let release_barrier = Arc::new(Barrier::new(2));
+
+    let worker_state = Arc::clone(&state);
+    let worker_spawned = Arc::clone(&spawned_barrier);
+    let worker_release = Arc::clone(&release_barrier);
+    let worker = std::thread::spawn(move || {
+        let (_, my_gen) = stop_window_and_advance_gen(label);
+        let session = test_debug_session(label, "dbg-revoke-1");
+        worker_spawned.wait();
+        worker_release.wait();
+        let result = register_debug_session(&session, &worker_state, captured_epoch, my_gen);
+        if result.is_err() {
+            stop_session(&session);
+        }
+        (result, session)
+    });
+
+    spawned_barrier.wait();
+    state.revoke_window(label);
+    release_barrier.wait();
+
+    let (result, session) = worker.join().unwrap();
+    let err = result.expect_err("debug startup must be rejected after window destruction");
+    assert_eq!(err.code, codes::CANCELLED);
+    assert_eq!(active_session_count_for_window(label), 0);
+    assert!(session.stopping.load(Ordering::SeqCst));
+    assert!(
+        session.child.lock().exited,
+        "fenced debug child process must be terminated and reaped"
+    );
+    assert_eq!(
+        state.current_window_epoch(label).unwrap_err().code,
+        codes::CANCELLED
+    );
+}
+
+#[test]
+fn concurrent_debug_starts_on_same_window_retain_only_latest_generation() {
+    use std::sync::Barrier;
+
+    let temp = tempfile::tempdir().unwrap();
+    let state = Arc::new(
+        crate::state::AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf())
+            .unwrap(),
+    );
+    let label = "dbg-fence-concurrent-starts";
+    let captured_epoch = state.current_window_epoch(label).unwrap();
+
+    let a_started = Arc::new(Barrier::new(2));
+    let b_advanced = Arc::new(Barrier::new(2));
+
+    let state_a = Arc::clone(&state);
+    let a_started_worker = Arc::clone(&a_started);
+    let b_advanced_a = Arc::clone(&b_advanced);
+    let thread_a = std::thread::spawn(move || {
+        let (_, gen_a) = stop_window_and_advance_gen(label);
+        let session_a = test_debug_session(label, "dbg-A");
+        a_started_worker.wait();
+        b_advanced_a.wait();
+        let result = register_debug_session(&session_a, &state_a, captured_epoch, gen_a);
+        if result.is_err() {
+            stop_session(&session_a);
+        }
+        (result, session_a)
+    });
+
+    let state_b = Arc::clone(&state);
+    let b_advanced_b = Arc::clone(&b_advanced);
+    let thread_b = std::thread::spawn(move || {
+        a_started.wait();
+        let (_, gen_b) = stop_window_and_advance_gen(label);
+        let session_b = test_debug_session(label, "dbg-B");
+        b_advanced_b.wait();
+        let result = register_debug_session(&session_b, &state_b, captured_epoch, gen_b);
+        if result.is_err() {
+            stop_session(&session_b);
+        }
+        (result, session_b)
+    });
+
+    let (result_a, session_a) = thread_a.join().unwrap();
+    let (result_b, session_b) = thread_b.join().unwrap();
+
+    let err_a = result_a.expect_err("older debug generation dbg-A must be rejected");
+    assert_eq!(err_a.code, codes::CANCELLED);
+    assert!(session_a.stopping.load(Ordering::SeqCst));
+    assert!(
+        session_a.child.lock().exited,
+        "superseded debug child dbg-A must have exited"
+    );
+
+    result_b.expect("latest debug generation dbg-B must register successfully");
+    assert_eq!(active_session_count_for_window(label), 1);
+    assert!(find_session(label, "dbg-B").is_some());
+    assert!(find_session(label, "dbg-A").is_none());
+    assert!(!session_b.stopping.load(Ordering::SeqCst));
+
+    stop_window(label);
+    assert_eq!(active_session_count_for_window(label), 0);
 }
