@@ -256,6 +256,19 @@ fn create_symlink(_target: &Path, _destination: &Path, _directory: bool) -> AppR
     Err(AppError::unsupported("symbolic-link rollback backup"))
 }
 
+pub(super) fn backup_cleanup_target(backup_path: &Path) -> &Path {
+    if backup_path.file_name() == Some(OsStr::new("payload")) {
+        backup_path
+            .parent()
+            .filter(|parent| {
+                !parent.as_os_str().is_empty() && parent.file_name() != Some(OsStr::new("backups"))
+            })
+            .unwrap_or(backup_path)
+    } else {
+        backup_path
+    }
+}
+
 pub(super) fn remove_path(path: &Path) -> AppResult<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata_is_symlink_or_reparse(&metadata) && metadata.is_dir() => {
@@ -503,6 +516,7 @@ mod tests {
             for dir in [&src_root, &src_nested, &dst_root, &dst_nested] {
                 if let Ok(meta) = fs::metadata(dir) {
                     let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(dir, perms);
                 }

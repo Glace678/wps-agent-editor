@@ -9,17 +9,23 @@ const workers = process.env.WAE_E2E_WORKERS === undefined ? undefined : Number(p
 if (workers !== undefined && (!Number.isSafeInteger(workers) || workers < 1)) {
   throw new Error('WAE_E2E_WORKERS must be a positive integer')
 }
+const excludeProdSmokeRaw = process.env.WAE_E2E_EXCLUDE_PROD_SMOKE
+if (excludeProdSmokeRaw !== undefined && excludeProdSmokeRaw !== '0' && excludeProdSmokeRaw !== '1') {
+  throw new Error('WAE_E2E_EXCLUDE_PROD_SMOKE must be "0" or "1"')
+}
+const excludeProdSmoke = excludeProdSmokeRaw === '1'
 const baseURL = `http://127.0.0.1:${port}`
 
 export default defineConfig({
   testDir: './tests/e2e',
+  testIgnore: excludeProdSmoke ? ['**/prod-bundle-smoke.spec.ts'] : undefined,
   fullyParallel: true,
   workers,
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 1 : 0,
   // A retry supplies a diagnostic, not a passing release gate.
   failOnFlakyTests: Boolean(process.env.CI),
-  reporter: process.env.CI ? 'github' : 'list',
+  reporter: process.env.CI ? [['github'], ['html', { open: 'never' }]] : 'list',
   use: {
     baseURL,
     trace: 'retain-on-failure',
