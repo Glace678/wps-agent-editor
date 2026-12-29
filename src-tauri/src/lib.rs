@@ -35,6 +35,10 @@ use tauri::{Emitter, Manager};
 /// only owns the guardian and PDF worker failure paths below.
 const EXIT_UPDATER_GUARDIAN_FAILED: i32 = 71;
 const EXIT_PDF_WORKER_FAILED: i32 = 73;
+/// Maximum number of OS-dropped paths accepted in a single drag-and-drop event.
+/// Batches exceeding this limit are rejected upfront before filesystem I/O so
+/// an accidental mass drop cannot stall the window or mint excessive grants.
+pub(crate) const MAX_DRAG_DROP_FILES_PER_DROP: usize = 20;
 
 pub fn run() {
     match update_health::run_guardian_from_process() {
@@ -71,7 +75,12 @@ pub fn run() {
         .on_page_load(|webview, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
                 if let Some(state) = webview.app_handle().try_state::<AppState>() {
-                    state.agent_runtime.cancel_window_runs(webview.label());
+                    state.cleanup_window_runtime(webview.label());
+                    commands::app::cancel_quit_for_reloading_window(
+                        webview.app_handle(),
+                        &state,
+                        webview.label(),
+                    );
                 }
             }
         })
@@ -80,15 +89,11 @@ pub fn run() {
                 let Some(state) = window.app_handle().try_state::<AppState>() else {
                     return;
                 };
-                let mut guard = state.window_guard.lock();
-                if guard.take_close_allowed(window.label()) {
-                    // The renderer already resolved every dirty tab in this window.
-                    return;
+                if should_prevent_native_close(&state.window_guard, window.label(), || {
+                    window.emit_to(window.label(), commands::app::CLOSE_REQUESTED_EVENT, ())
+                }) {
+                    api.prevent_close();
                 }
-                // Block the native close and ask the renderer to walk its dirty
-                // tabs; it closes for real via app_close_confirmed (wps_10 A1).
-                api.prevent_close();
-                let _ = window.emit_to(window.label(), commands::app::CLOSE_REQUESTED_EVENT, ());
             }
             tauri::WindowEvent::Destroyed => {
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
@@ -119,11 +124,17 @@ pub fn run() {
             // window label via `WindowGuard`.
             tauri::WindowEvent::Resized(size) => {
                 let occluded = size.width == 0 || size.height == 0;
-                emit_window_occluded_if_changed(window, occluded);
+                emit_window_occluded_if_generation(window, None, occluded);
             }
             tauri::WindowEvent::Focused(focused) => {
                 if *focused {
-                    emit_window_occluded_if_changed(window, false);
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        state
+                            .window_guard
+                            .lock()
+                            .note_window_focused(window.label());
+                    }
+                    emit_window_occluded_if_generation(window, None, false);
                 } else {
                     // Querying `is_visible`/`is_minimized` dispatches onto the
                     // event loop, so probe asynchronously off the callback to
@@ -137,13 +148,23 @@ pub fn run() {
                             .bump_occlusion_generation(window.label())
                     });
                     let window_handle = window.clone();
-                    tauri::async_runtime::spawn(async move {
+                    tauri::async_runtime::spawn_blocking(move || {
                         let visible = window_handle.is_visible().unwrap_or(true);
                         let minimized = window_handle.is_minimized().unwrap_or(false);
                         let occluded = !visible || minimized;
                         emit_window_occluded_if_generation(&window_handle, generation, occluded);
                     });
                 }
+            }
+            tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                if paths.is_empty() {
+                    return;
+                }
+                let window_handle = window.clone();
+                let dropped_paths = paths.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    handle_window_drag_drop_event(&window_handle, &dropped_paths);
+                });
             }
             _ => {}
         })
@@ -195,9 +216,13 @@ pub fn run() {
                 runtime_smoke::start(app.handle().clone(), spec);
                 return Ok(());
             }
+            if let Some(main_window) = app.get_webview_window("main") {
+                commands::app::apply_main_window_geometry(&main_window);
+            }
             register_initial_file(&state, "main");
             app.manage(state);
             documents::fonts::prewarm_catalog();
+            process::env::prewarm();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -228,6 +253,8 @@ pub fn run() {
             commands::documents::documents_save_binary,
             commands::documents::documents_save_text,
             commands::documents::documents_set_current_file,
+            commands::documents::documents_evict_idle_caches,
+            commands::documents::documents_set_open_files,
             commands::documents::documents_edit_presentation,
             commands::documents::documents_list_fonts,
             commands::documents::documents_read_font,
@@ -281,11 +308,14 @@ pub fn run() {
             commands::app::app_theme_set,
             commands::app::app_i18n_set_language,
             commands::app::app_menu_perform,
+            commands::app::sync_native_menu_accelerators,
             commands::app::app_take_startup_files,
             commands::app::app_take_recovery_notices,
             commands::app::app_update_check,
             commands::app::app_update_install,
             commands::app::app_startup_healthy,
+            commands::app::app_dialog_confirm,
+            commands::app::app_dialog_alert,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Office Agentic")
@@ -319,23 +349,30 @@ pub fn run() {
         });
 }
 
-fn emit_window_occluded_if_changed(window: &tauri::Window, occluded: bool) {
-    let should_emit = match window.app_handle().try_state::<AppState>() {
-        Some(state) => state
-            .window_guard
-            .lock()
-            .set_window_occluded(window.label(), occluded),
-        None => true,
-    };
-    if should_emit {
-        let _ = window.emit_to(
-            window.label(),
-            commands::app::WINDOW_OCCLUDED_EVENT,
-            commands::app::WindowOccludedPayload { occluded },
-        );
+fn should_prevent_native_close<E: std::fmt::Display>(
+    window_guard: &parking_lot::Mutex<window_guard::WindowGuard>,
+    label: &str,
+    emit: impl FnOnce() -> Result<(), E>,
+) -> bool {
+    let close_allowed = window_guard.lock().take_close_allowed(label);
+    if close_allowed {
+        // The renderer already resolved every dirty tab in this window.
+        return false;
+    }
+    // Ask the renderer to walk its dirty tabs; it closes for real via
+    // app_close_confirmed (wps_10 A1). Only prevent native close when IPC
+    // delivery succeeds so a dead or disconnected renderer never wedges the window.
+    match emit() {
+        Ok(()) => true,
+        Err(error) => {
+            log::warn!(
+                "Failed to emit {} to window '{label}': {error}; allowing native close",
+                commands::app::CLOSE_REQUESTED_EVENT
+            );
+            false
+        }
     }
 }
-
 fn emit_window_occluded_if_generation(
     window: &tauri::Window,
     generation: Option<u64>,
@@ -397,10 +434,19 @@ fn handle_second_instance(
             ) {
                 Ok(grant) => {
                     state.enqueue_startup_file(window.label(), grant);
-                    let _ = window.emit_to(window.label(), "app:open-file", ());
+                    if let Err(error) = window.emit_to(window.label(), "app:open-file", ()) {
+                        log::warn!(
+                            "Failed to emit app:open-file to window '{}': {error}",
+                            window.label()
+                        );
+                    }
                 }
                 Err(error) => log::warn!("Cannot grant second-instance file: {error}"),
             }
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+            return;
         }
     }
     commands::app::focus_main_window(app);
@@ -417,6 +463,80 @@ fn find_second_instance_file_argument(
 
 fn is_openable_document_path(path: &Path) -> bool {
     path.is_file() && !is_executable_file(path)
+}
+
+/// Validates OS-dropped paths, mints a single-file least-privilege
+/// `GrantSource::DragDrop` grant per regular openable file for `window_label`,
+/// and enqueues them in that window's one-shot incoming file queue.
+pub(crate) fn enqueue_drag_drop_files(
+    state: &AppState,
+    window_label: &str,
+    paths: &[PathBuf],
+) -> usize {
+    if paths.is_empty() {
+        return 0;
+    }
+    if paths.len() > MAX_DRAG_DROP_FILES_PER_DROP {
+        log::warn!(
+            "Ignoring drag-and-drop batch of {} paths for window '{}' (limit {})",
+            paths.len(),
+            window_label,
+            MAX_DRAG_DROP_FILES_PER_DROP
+        );
+        return 0;
+    }
+
+    let mut seen = std::collections::HashSet::with_capacity(paths.len());
+    let mut granted = 0;
+    for path in paths {
+        if !is_openable_document_path(path) {
+            log::debug!(
+                "Skipping non-openable dropped path {} for window '{}'",
+                path.display(),
+                window_label
+            );
+            continue;
+        }
+        match state
+            .files
+            .access
+            .grant_existing(window_label, path, false, GrantSource::DragDrop)
+        {
+            Ok(grant) => {
+                if !seen.insert(grant.path.clone()) {
+                    continue;
+                }
+                state.enqueue_startup_file(window_label, grant);
+                granted += 1;
+            }
+            Err(error) => {
+                log::warn!(
+                    "Rejected dropped path {} for window '{}': {error}",
+                    path.display(),
+                    window_label
+                );
+            }
+        }
+    }
+    granted
+}
+
+fn handle_window_drag_drop_event(window: &tauri::Window, paths: &[PathBuf]) {
+    let Some(state) = window.app_handle().try_state::<AppState>() else {
+        return;
+    };
+    let label = window.label();
+    if state.current_window_epoch(label).is_err() {
+        return;
+    }
+    if enqueue_drag_drop_files(&state, label, paths) > 0 {
+        if let Err(error) = window.emit_to(label, commands::app::FILES_DROPPED_EVENT, ()) {
+            log::warn!(
+                "Failed to emit {} to window '{label}': {error}",
+                commands::app::FILES_DROPPED_EVENT
+            );
+        }
+    }
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -533,12 +653,78 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        decide_reopen_action, enqueue_opened_files, extract_openable_file_paths,
-        find_second_instance_file_argument, ReopenAction,
+        decide_reopen_action, enqueue_drag_drop_files, enqueue_opened_files,
+        extract_openable_file_paths, find_second_instance_file_argument,
+        should_prevent_native_close, ReopenAction, MAX_DRAG_DROP_FILES_PER_DROP,
     };
-    use crate::state::AppState;
+    use crate::{state::AppState, window_guard::WindowGuard};
     use std::fs;
     use url::Url;
+
+    #[test]
+    fn close_requested_skips_emit_and_allows_native_close_when_already_confirmed() {
+        let window_guard = parking_lot::Mutex::new(WindowGuard::default());
+        window_guard.lock().mark_close_confirmed("main");
+
+        let mut emitted = false;
+        let prevent = should_prevent_native_close(&window_guard, "main", || -> Result<(), &str> {
+            emitted = true;
+            Ok(())
+        });
+
+        assert!(!prevent, "confirmed close must allow native close");
+        assert!(
+            !emitted,
+            "confirmed close must not emit another close-requested event"
+        );
+        assert!(
+            !window_guard.lock().take_close_allowed("main"),
+            "close confirmation token must be consumed"
+        );
+    }
+
+    #[test]
+    fn close_requested_prevents_native_close_and_drops_lock_when_emit_succeeds() {
+        let window_guard = parking_lot::Mutex::new(WindowGuard::default());
+
+        let mut emitted = false;
+        let mut lock_free_during_emit = false;
+        let prevent = should_prevent_native_close(&window_guard, "main", || -> Result<(), &str> {
+            emitted = true;
+            lock_free_during_emit = window_guard.try_lock().is_some();
+            Ok(())
+        });
+
+        assert!(
+            prevent,
+            "successful close-requested IPC must prevent native close"
+        );
+        assert!(emitted, "unconfirmed close must emit close-requested event");
+        assert!(
+            lock_free_during_emit,
+            "window_guard mutex must be released before emitting IPC"
+        );
+    }
+
+    #[test]
+    fn close_requested_allows_native_close_and_drops_lock_when_emit_fails() {
+        let window_guard = parking_lot::Mutex::new(WindowGuard::default());
+
+        let mut lock_free_during_emit = false;
+        let prevent = should_prevent_native_close(&window_guard, "main", || {
+            lock_free_during_emit = window_guard.try_lock().is_some();
+            Err("ipc channel closed")
+        });
+
+        assert!(
+            !prevent,
+            "failed close-requested IPC must not prevent native close"
+        );
+        assert!(
+            lock_free_during_emit,
+            "window_guard mutex must be released before emitting IPC"
+        );
+    }
 
     #[test]
     fn second_instance_never_opens_argv_zero_as_a_document() {
@@ -641,6 +827,7 @@ mod tests {
                 .expect("mark runner script executable");
         }
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut urls = vec![
             Url::from_file_path(&executable).expect("executable url"),
             Url::from_file_path(&script).expect("script url"),
@@ -726,5 +913,112 @@ mod tests {
             decide_reopen_action(false, false),
             ReopenAction::CreateWindow
         );
+    }
+
+    #[test]
+    fn drag_drop_enqueues_only_valid_regular_files_and_isolates_windows() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let app_data = directory.path().join("app-data");
+        let home = directory.path().join("home");
+        fs::create_dir_all(&home).expect("create home dir");
+        let state = AppState::for_test(app_data, home).expect("test app state");
+
+        let dropped = directory.path().join("report.md");
+        let sibling = directory.path().join("sibling.md");
+        let subdir = directory.path().join("folder");
+        let ssh_dir = directory.path().join(".ssh");
+        let ssh_config = ssh_dir.join("config");
+        fs::write(&dropped, b"# Report").expect("write dropped file");
+        fs::write(&sibling, b"do not grant").expect("write sibling file");
+        fs::create_dir(&subdir).expect("create folder");
+        fs::create_dir_all(&ssh_dir).expect("create .ssh fixture");
+        fs::write(&ssh_config, b"Host secret\n").expect("write .ssh config");
+
+        let granted = enqueue_drag_drop_files(
+            &state,
+            "document-2",
+            &[
+                subdir,
+                directory.path().join("missing.txt"),
+                ssh_config,
+                dropped.clone(),
+                dropped.clone(),
+            ],
+        );
+        assert_eq!(
+            granted, 1,
+            "only one unique valid regular file should be granted"
+        );
+
+        // Targeted to document-2; main window queue must remain empty.
+        assert!(state.take_startup_files("main").is_empty());
+        let queued = state.take_startup_files("document-2");
+        assert_eq!(queued.len(), 1);
+        let grant = &queued[0];
+        assert!(grant.path.ends_with("report.md"));
+
+        // DragDrop grant resolves for document-2 as read-only DragDrop source.
+        let (_, writable, source) = state
+            .files
+            .access
+            .resolve_with_source(
+                "document-2",
+                &grant.path,
+                &grant.grant_id,
+                false,
+                Some(false),
+            )
+            .expect("document-2 must resolve its DragDrop grant");
+        assert!(!writable);
+        assert_eq!(source, super::GrantSource::DragDrop);
+
+        // Main window cannot use document-2's grant, and sibling file is denied.
+        assert_eq!(
+            state
+                .files
+                .access
+                .resolve("main", &grant.path, &grant.grant_id, false, Some(false))
+                .unwrap_err()
+                .code,
+            crate::error::codes::ACCESS_DENIED
+        );
+        assert_eq!(
+            state
+                .files
+                .access
+                .resolve(
+                    "document-2",
+                    sibling.to_str().unwrap(),
+                    &grant.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            crate::error::codes::ACCESS_DENIED
+        );
+    }
+
+    #[test]
+    fn drag_drop_rejects_batches_exceeding_per_drop_limit() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let app_data = directory.path().join("app-data");
+        let home = directory.path().join("home");
+        fs::create_dir_all(&home).expect("create home dir");
+        let state = AppState::for_test(app_data, home).expect("test app state");
+
+        let mut paths = Vec::new();
+        for index in 0..=MAX_DRAG_DROP_FILES_PER_DROP {
+            let file = directory.path().join(format!("item-{index:02}.txt"));
+            fs::write(&file, format!("content {index}")).expect("write file");
+            paths.push(file);
+        }
+
+        let granted = enqueue_drag_drop_files(&state, "main", &paths);
+        assert_eq!(
+            granted, 0,
+            "batch exceeding per-drop limit must be rejected"
+        );
+        assert!(state.take_startup_files("main").is_empty());
     }
 }

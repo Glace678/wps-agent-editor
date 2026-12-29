@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Plus, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
 import type { TerminalEvent } from '@/types/desktop-api'
 import type { IDisposable, Terminal as XTermTerminal } from '@xterm/xterm'
 import type { FitAddon } from '@xterm/addon-fit'
@@ -200,6 +201,13 @@ interface TerminalSessionView {
   status: 'starting' | 'running' | 'exited' | 'error'
 }
 
+const TERMINAL_STATUS_DOT_CLASS: Record<TerminalSessionView['status'], string> = {
+  running: 'bg-emerald-400',
+  starting: 'bg-amber-400',
+  exited: 'bg-zinc-500',
+  error: 'bg-zinc-500',
+}
+
 const TERMINAL_RESIZE_SETTLE_MS = 80
 
 interface TerminalRuntime {
@@ -278,7 +286,9 @@ function disposeTerminalRuntime(runtime: TerminalRuntime): void {
   disposeRuntimeRenderer(runtime)
   runtime.pendingOutput.clear()
   runtime.resizeObserver.disconnect()
-  for (const disposable of runtime.disposables) disposable.dispose()
+  for (const disposable of runtime.disposables) {
+    disposable.dispose()
+  }
   delete (runtime.host as HTMLDivElement & { __waeTerminalReadState?: unknown }).__waeTerminalReadState
   runtime.terminal.dispose()
 }
@@ -293,8 +303,8 @@ function readWindowFocused(): boolean {
 }
 
 function readDocumentHidden(): boolean {
-  if (typeof document === 'undefined') return false
-  return Boolean(document.hidden)
+  const docHidden = typeof document !== 'undefined' && Boolean(document.hidden)
+  return docHidden || isWindowEffectivelyHidden()
 }
 
 function readPrefersReducedMotion(): boolean {
@@ -372,19 +382,29 @@ function attachReadStateInspector(host: HTMLDivElement, runtime: TerminalRuntime
         if (buffer) {
           for (let y = 0; y < buffer.length; y += 1) {
             const line = buffer.getLine(y)
-            if (line) lines.push(line.translateToString(true))
+            if (line) {
+              lines.push(line.translateToString(true))
+            }
           }
         }
         const findCellColor = (needle: string) => {
-          if (!buffer || !needle) return null
+          if (!buffer || !needle) {
+            return null
+          }
           for (let y = 0; y < buffer.length; y += 1) {
             const line = buffer.getLine(y)
-            if (!line) continue
+            if (!line) {
+              continue
+            }
             const text = line.translateToString(false)
             const idx = text.indexOf(needle)
-            if (idx === -1) continue
+            if (idx === -1) {
+              continue
+            }
             const cell = line.getCell(idx)
-            if (!cell) continue
+            if (!cell) {
+              continue
+            }
             return {
               fgColor: cell.getFgColor(),
               isFgDefault: cell.isFgDefault(),
@@ -631,6 +651,9 @@ export function TerminalView({ active }: { active: boolean }) {
     if (hasDocListener) {
       document.addEventListener('visibilitychange', handleVisibilityChange)
     }
+    const unsubscribeWindowOccluded = subscribeWindowOccluded(() => {
+      handleVisibilityChange()
+    })
 
     let mediaQuery: MediaQueryList | null = null
     const handleMotionChange = (event: MediaQueryListEvent) => {
@@ -653,6 +676,7 @@ export function TerminalView({ active }: { active: boolean }) {
       if (hasDocListener && typeof document.removeEventListener === 'function') {
         document.removeEventListener('visibilitychange', handleVisibilityChange)
       }
+      unsubscribeWindowOccluded()
       if (mediaQuery) {
         if (typeof mediaQuery.removeEventListener === 'function') {
           mediaQuery.removeEventListener('change', handleMotionChange)
@@ -828,9 +852,15 @@ export function TerminalView({ active }: { active: boolean }) {
             disposeRuntime(session.id)
             return
           }
-          setSessions((current) => current.map((item) => item.id === session.id
-            ? { ...item, cwd: result.cwd, status: item.status === 'starting' ? 'running' : item.status }
-            : item))
+          setSessions((current) => current.map((item) => {
+            if (item.id !== session.id) {
+              return item
+            }
+            if (item.status === 'starting') {
+              return { ...item, cwd: result.cwd, status: 'running' }
+            }
+            return { ...item, cwd: result.cwd }
+          }))
         } catch (error) {
           if (closedSessionIdsRef.current.has(session.id)) {
             disposeRuntime(session.id)
@@ -846,7 +876,9 @@ export function TerminalView({ active }: { active: boolean }) {
             ? { ...item, status: 'error' }
             : item))
         } finally {
-          if (unregisteredRuntime) disposeTerminalRuntime(unregisteredRuntime)
+          if (unregisteredRuntime) {
+            disposeTerminalRuntime(unregisteredRuntime)
+          }
           initializingRef.current.delete(session.id)
           closedSessionIdsRef.current.delete(session.id)
         }
@@ -856,7 +888,7 @@ export function TerminalView({ active }: { active: boolean }) {
 
   // Synchronize cursor blinking, hidden output flushing, and single-context
   // WebGL/Canvas renderer lifecycle across tab switches, panel toggles, window
-  // focus/blur, document visibility, and reduced motion preference.
+  // focus/blur, document visibility, window occlusion, and reduced motion preference.
   useEffect(() => {
     for (const [sessionId, runtime] of runtimesRef.current.entries()) {
       const isActiveSession = sessionId === activeSessionId
@@ -899,15 +931,21 @@ export function TerminalView({ active }: { active: boolean }) {
   ])
 
   useEffect(() => {
-    if (!active || !activeSessionId) return
+    if (!active || !activeSessionId) {
+      return
+    }
     const runtime = runtimesRef.current.get(activeSessionId)
-    if (!runtime) return
+    if (!runtime) {
+      return
+    }
     const frame = requestAnimationFrame(() => {
       if (
         closedSessionIdsRef.current.has(activeSessionId)
         || activeSessionIdRef.current !== activeSessionId
         || runtimesRef.current.get(activeSessionId) !== runtime
-      ) return
+      ) {
+        return
+      }
       fitAndSyncTerminal({ id: activeSessionId }, runtime, hostsRef.current.get(activeSessionId))
       runtime.terminal.focus()
     })
@@ -917,7 +955,9 @@ export function TerminalView({ active }: { active: boolean }) {
   useEffect(() => {
     const killActive = () => {
       const sessionId = activeSessionIdRef.current
-      if (sessionId) closeSession(sessionId)
+      if (sessionId) {
+        closeSession(sessionId)
+      }
     }
     window.addEventListener(TERMINAL_KILL_ACTIVE_EVENT, killActive)
     return () => window.removeEventListener(TERMINAL_KILL_ACTIVE_EVENT, killActive)
@@ -930,7 +970,9 @@ export function TerminalView({ active }: { active: boolean }) {
       ...runtimesRef.current.keys(),
     ])
     for (const sessionId of sessionIds) {
-      if (initializingRef.current.has(sessionId)) closedSessionIdsRef.current.add(sessionId)
+      if (initializingRef.current.has(sessionId)) {
+        closedSessionIdsRef.current.add(sessionId)
+      }
       void desktopApi.process.terminalKill(sessionId).catch(() => undefined)
       disposeRuntime(sessionId)
     }
@@ -958,7 +1000,7 @@ export function TerminalView({ active }: { active: boolean }) {
                 onClick={() => setActiveSessionId(session.id)}
                 title={session.cwd || `${t('bottomPanel.terminal')} ${session.ordinal}`}
               >
-                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${session.status === 'running' ? 'bg-emerald-400' : session.status === 'starting' ? 'bg-amber-400' : 'bg-zinc-500'}`} />
+                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${TERMINAL_STATUS_DOT_CLASS[session.status]}`} />
                 <span className="max-w-28 truncate">{t('bottomPanel.terminal')} {session.ordinal}</span>
               </button>
               <button
