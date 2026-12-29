@@ -1,18 +1,24 @@
 import { useCallback, useEffect, useState, type MutableRefObject } from 'react'
 import { desktopApi } from '@/platform'
 import { AppError } from '@/platform/app-error'
+import { confirmDialog } from '@/platform/dialogs'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
 import { useEditorStore } from '@/stores/editor.store'
 import type { PresentationEditOperation, PresentationEditResult } from '@/types/presentation'
-import { registerDocumentSaveAs } from '../document-shortcuts'
+import { registerActiveEditorCommands } from '../document-shortcuts'
 import { invalidatePreparedFileCache, readPresentationBuffer, saveFileBuffer } from '../utils/file-io'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
 import { readFileBaselineStat } from '../utils/save-conflict'
+import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 
 interface Actions {
   file: PresentationFileSession
-  adoptEditedSlide: (index: number, count: number) => void
+  adoptEditedSlide: (
+    index: number,
+    count: number,
+    options?: { preserveCurrentSlide?: boolean },
+  ) => void
   contentChanged: () => void
   beforeSaveRef?: MutableRefObject<(() => Promise<void>) | null>
   onDirty?: () => void
@@ -21,9 +27,9 @@ interface Actions {
   onRegisterSaveAs?: (fn: (() => Promise<void>) | null) => void
 }
 
-async function promptSaveAsTarget(path: string): Promise<string | null> {
+async function promptSaveAsTarget(path: string, sourcePath: string): Promise<string | null> {
   const defaultName = path.split(/[/\\]/).pop() || 'presentation.pptx'
-  return (await desktopApi.files.selectSaveFile(defaultName))?.path ?? null
+  return selectGuardedSaveAsPath(defaultName, sourcePath)
 }
 
 export function usePresentationFileActions({
@@ -79,24 +85,28 @@ export function usePresentationFileActions({
     const isConvertedSiblingTarget = !isSamePath(suggestedPath, file.path) && !file.hasSavedTarget
     if (isConvertedSiblingTarget) {
       if (!desktopApi.files.getGrantId(suggestedPath)) {
-        return promptSaveAsTarget(suggestedPath)
+        return promptSaveAsTarget(suggestedPath, file.path)
       }
       try {
         const existing = await desktopApi.files.stat(suggestedPath)
         if (existing.exists) {
-          return promptSaveAsTarget(suggestedPath)
+          return promptSaveAsTarget(suggestedPath, file.path)
         }
       } catch {
-        return promptSaveAsTarget(suggestedPath)
+        return promptSaveAsTarget(suggestedPath, file.path)
       }
       return suggestedPath
     }
     if (desktopApi.files.getGrantId(suggestedPath)) return suggestedPath
-    return promptSaveAsTarget(suggestedPath)
+    return promptSaveAsTarget(suggestedPath, file.path)
   }, [file])
 
-  const writeAndInvalidate = useCallback(async (path: string, buffer: ArrayBuffer) => {
-    await saveFileBuffer(path, buffer)
+  const writeAndInvalidate = useCallback(async (
+    path: string,
+    buffer: ArrayBuffer,
+    options?: import('@/types/desktop-api').SaveDocumentOptions,
+  ) => {
+    await saveFileBuffer(path, buffer, options)
     invalidatePreparedFileCache(path)
   }, [])
 
@@ -113,9 +123,9 @@ export function usePresentationFileActions({
         },
         {
           stat: (path) => desktopApi.files.stat(path),
-          confirm: (message) => window.confirm(message),
+          confirm: (message) => confirmDialog(message),
           conflictMessage: t('appShell.externalSaveConflict'),
-          selectSaveAsTarget: promptSaveAsTarget,
+          selectSaveAsTarget: (suggestedPath) => promptSaveAsTarget(suggestedPath, file.path),
           reload: async (path) => {
             invalidatePreparedFileCache(path)
             const statPromise = readFileBaselineStat(path, (p) => desktopApi.files.stat(p))
@@ -151,7 +161,7 @@ export function usePresentationFileActions({
     try {
       await beforeSaveRef?.current?.()
       await file.save(
-        promptSaveAsTarget,
+        (suggestedPath) => promptSaveAsTarget(suggestedPath, file.path),
         writeAndInvalidate,
         (target) => {
           onSaveSuccess?.(target)
@@ -178,7 +188,10 @@ export function usePresentationFileActions({
 
   useEffect(() => {
     onRegisterSaveAs?.(saveAs)
-    const unregisterBridge = registerDocumentSaveAs(saveAs)
+    const unregisterBridge = registerActiveEditorCommands({
+      ownsNonEditableDocument: true,
+      saveAs,
+    })
     return () => {
       onRegisterSaveAs?.(null)
       unregisterBridge()
@@ -186,9 +199,22 @@ export function usePresentationFileActions({
   }, [onRegisterSaveAs, saveAs])
 
   const describeEditError = useCallback((error: unknown) => {
-    const { code, message } = AppError.from(error)
+    const { code, message, details } = AppError.from(error)
     if (code === 'presentation-cannot-delete-only-slide') return t('presentationViewer.cannotDeleteOnlySlide')
     if (code === 'dependency-missing') return t('presentationViewer.editorUnavailable')
+    if (code === 'presentation-reuse-conformance-mismatch') {
+      const record = typeof details === 'object' && details !== null
+        ? (details as Record<string, unknown>)
+        : null
+      const formatConformance = (value: unknown) =>
+        value === 'strict' ? 'Strict OOXML' : value === 'transitional' ? 'Transitional OOXML' : null
+      const source = formatConformance(record?.sourceConformance)
+      const destination = formatConformance(record?.destinationConformance)
+      if (source && destination) {
+        return t('presentationViewer.reuseConformanceMismatch', { source, destination })
+      }
+      return t('errors.presentation-reuse-conformance-mismatch')
+    }
     if (code.startsWith('presentation-reuse')) return t('presentationViewer.reuseFailed')
     console.warn('[PresentationViewer] edit operation failed:', code, message)
     return t('presentationViewer.editFailedGeneric')
@@ -226,10 +252,17 @@ export function usePresentationFileActions({
     operation: PresentationEditOperation,
   ): Promise<PresentationEditResult | null> => {
     setEditError('')
+    const isVisualMutation = operation.type !== 'updateNotes'
     try {
       return await file.edit(operation, (request) => desktopApi.documents.editPresentation(request), (result) => {
-        adoptEditedSlide(result.currentSlideIndex, result.slideCount)
-        contentChanged()
+        if (isVisualMutation) {
+          adoptEditedSlide(
+            result.currentSlideIndex,
+            result.slideCount,
+            operation.type === 'updateNodeText' ? { preserveCurrentSlide: true } : undefined,
+          )
+          contentChanged()
+        }
         onDirty?.()
       }, setEditBusy)
     } catch (error) {
@@ -239,5 +272,18 @@ export function usePresentationFileActions({
     }
   }, [adoptEditedSlide, contentChanged, describeEditError, file, onDirty])
 
-  return { editBusy, editError, setEditError, executeEditOperation, save, saveAs, undo, redo }
+  const inspectSlide = useCallback(async (slideIndex: number) => {
+    try {
+      const result = await file.inspect(
+        { type: 'inspect', slideIndex },
+        (request) => desktopApi.documents.editPresentation(request),
+      )
+      return result?.slide ?? null
+    } catch (error) {
+      console.warn('[PresentationViewer] Failed to inspect slide:', error)
+      return null
+    }
+  }, [file])
+
+  return { editBusy, editError, setEditError, executeEditOperation, inspectSlide, undo, redo, save, saveAs }
 }

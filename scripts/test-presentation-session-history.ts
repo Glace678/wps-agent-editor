@@ -34,7 +34,7 @@ async function testMultiStepUndoRedoAndDirtyState(): Promise<void> {
     async () => ({
       slideCount: 3,
       currentSlideIndex: 1,
-      slide: { title: 'T', body: 'B' },
+      slide: { title: 'T', body: 'B', notes: '' },
       converter: 'powerpoint',
       normalizedWmfCount: 0,
     }),
