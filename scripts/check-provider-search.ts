@@ -282,6 +282,110 @@ assert.deepEqual(
   'empty search should preserve catalog order',
 )
 
+// Regression checks for precompiled Chinese/English aliases, Latin word
+// boundaries, and stateless global RegExp reuse across repeated queries.
+const aliasCanonicalizationCases: ReadonlyArray<readonly [string, string, string]> = [
+  ['通义千问模型服务', 'qwen', 'Chinese query and context aliases should canonicalize'],
+  ['小米模型服务商', 'xiaomi', 'Chinese provider context words should be stripped'],
+  ['ChatGPT model service provider', 'openai', 'English brand and context aliases should canonicalize'],
+  ['Claude AI provider', 'anthropic', 'English Claude alias should canonicalize'],
+  ['models modelscope', 'modelscope', 'Latin context word models must not corrupt modelscope'],
+  ['modelscope models', 'modelscope', 'trailing Latin context word models must not corrupt modelscope'],
+  ['providers modelscope models', 'modelscope', 'surrounding Latin context words must preserve modelscope'],
+  ['models', 'models', 'standalone Latin context word must fall back to original query'],
+  ['Silicon Cloud', 'siliconflow', 'multi-word English alias should canonicalize'],
+  ['tongyi lingma', 'qwen coding', 'multi-word Latin alias should expand to canonical tokens'],
+]
+for (const [input, expected, message] of aliasCanonicalizationCases) {
+  // Run twice to ensure precompiled global RegExp instances remain stateless.
+  assert.equal(normalizeProviderSearchQuery(input), expected, `${message} (pass 1)`)
+  assert.equal(normalizeProviderSearchQuery(input), expected, `${message} (pass 2)`)
+}
+
+// provider-names scope must skip model ranking and return empty matchedModels
+// while preserving provider ranking and matchKind.
+for (const query of ['qwen', 'deepseek', 'modelscope', 'Qwen Code', 'Claude']) {
+  const nameOnlyResults = searchProviderIndex(CATALOG_INDEX, query, { scope: 'provider-names' })
+  assert.ok(nameOnlyResults.length > 0, `${query} must match providers in provider-names scope`)
+  for (const result of nameOnlyResults) {
+    assert.deepEqual(
+      result.matchedModels,
+      [],
+      `provider-names scope must not populate matchedModels for ${query} (${result.provider.id})`,
+    )
+  }
+}
+
+// provider-names-and-models scope must preserve exact provider and model
+// ordering for both single-token and multi-token queries (including tie-breakers).
+const orderingProviders: readonly ProviderDefinition[] = [
+  {
+    id: 'alpha-gateway',
+    name: 'Alpha Gateway',
+    api: 'https://alpha.example.com/v1',
+    env: [],
+    npm: '@ai-sdk/openai-compatible',
+    protocol: 'openai-compatible',
+    models: [
+      { id: 'qwen-3-pro', name: 'Qwen 3 Pro' },
+      { id: 'fast-qwen-coder', name: 'Fast Qwen Coder' },
+      { id: 'qwen-coder-alpha', name: 'Qwen Coder Alpha' },
+      { id: 'qwen-coder-beta', name: 'Qwen Coder Beta' },
+    ],
+  },
+  {
+    id: 'qwen-official',
+    name: 'Qwen Official',
+    api: 'https://qwen.example.com/v1',
+    env: [],
+    npm: '@ai-sdk/openai-compatible',
+    protocol: 'openai-compatible',
+    models: [
+      { id: 'qwen-max', name: 'Qwen Max' },
+      { id: 'qwen-coder-plus', name: 'Qwen Coder Plus' },
+    ],
+  },
+]
+const orderingIndex = createProviderSearchIndex(orderingProviders, 'zh-CN')
+
+const orderingNamesOnly = searchProviderIndex(orderingIndex, 'qwen', { scope: 'provider-names' })
+assert.deepEqual(
+  orderingNamesOnly.map(({ provider, matchKind, matchedModels }) => ({
+    id: provider.id,
+    matchKind,
+    matchedModels,
+  })),
+  [{ id: 'qwen-official', matchKind: 'alias', matchedModels: [] }],
+  'provider-names scope should match only provider identity with empty matchedModels',
+)
+
+const orderingSingleToken = searchProviderIndex(orderingIndex, 'qwen', { scope: 'provider-names-and-models' })
+assert.deepEqual(
+  orderingSingleToken.map(({ provider, matchKind }) => ({ id: provider.id, matchKind })),
+  [
+    { id: 'qwen-official', matchKind: 'alias' },
+    { id: 'alpha-gateway', matchKind: 'alias' },
+  ],
+  'single-token provider-names-and-models search should preserve provider ranking and matchKind',
+)
+assert.deepEqual(
+  orderingSingleToken[0].matchedModels.map((model) => model.id),
+  ['qwen-max', 'qwen-coder-plus'],
+  'single-token matchedModels should preserve catalog tie-breaker order',
+)
+
+const orderingMultiToken = searchProviderIndex(orderingIndex, 'qwen coder', { scope: 'provider-names-and-models' })
+assert.deepEqual(
+  orderingMultiToken.map(({ provider }) => provider.id),
+  ['qwen-official', 'alpha-gateway'],
+  'multi-token provider-names-and-models search should preserve provider ranking',
+)
+assert.deepEqual(
+  orderingMultiToken[1].matchedModels.map((model) => model.id),
+  ['qwen-coder-alpha', 'qwen-coder-beta', 'fast-qwen-coder'],
+  'multi-token matchedModels should rank prefix full matches ahead of contains matches and preserve tie-breaker order',
+)
+
 console.log(
   `PASS provider search covers ${BUNDLED_PROVIDER_CATALOG.length} providers, ${bundledModelCount} models, `
     + `${PROVIDER_SEARCH_LOCALES.length} locales, and ${qwenResults.length} Qwen hosts`,

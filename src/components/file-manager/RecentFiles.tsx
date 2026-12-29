@@ -1,5 +1,7 @@
 import { desktopApi } from '@/platform'
 import {
+  Suspense,
+  lazy,
   memo,
   useCallback,
   useEffect,
@@ -16,17 +18,30 @@ import { FileIcon } from './FileIcon'
 import { FILE_LIST_ROW_HOVER_BORDER } from './file-list-row-styles'
 import { isOpenInEditor, resolveFileMutationErrorKey } from './file-mutation-guard'
 import { RecentFileContextMenu, type RecentFileMenuAction } from './RecentFileContextMenu'
-import {
-  ConfirmDialog,
-  FileInfoDialog,
-  HistoryDialog,
-  MessageDialog,
-  RenameDialog,
-  ShareDialog,
-} from './RecentFileDialogs'
 import type { FileStatInfo, RecentFile } from '@/types/file'
 import { createAgentAttachment, writeAgentAttachmentDragData } from '@/lib/agent-attachments'
 import { cancelHoverEditorPreload, scheduleHoverEditorPreload } from '@/lightweight-office/utils/editor-preload'
+
+type RecentFileDialogsModule = typeof import('./RecentFileDialogs')
+
+let recentFileDialogsPromise: Promise<RecentFileDialogsModule> | null = null
+
+function loadRecentFileDialogs(): Promise<RecentFileDialogsModule> {
+  if (!recentFileDialogsPromise) {
+    recentFileDialogsPromise = import('./RecentFileDialogs').catch((error: unknown) => {
+      recentFileDialogsPromise = null
+      throw error
+    })
+  }
+  return recentFileDialogsPromise
+}
+
+const ConfirmDialog = lazy(() => loadRecentFileDialogs().then((mod) => ({ default: mod.ConfirmDialog })))
+const FileInfoDialog = lazy(() => loadRecentFileDialogs().then((mod) => ({ default: mod.FileInfoDialog })))
+const HistoryDialog = lazy(() => loadRecentFileDialogs().then((mod) => ({ default: mod.HistoryDialog })))
+const MessageDialog = lazy(() => loadRecentFileDialogs().then((mod) => ({ default: mod.MessageDialog })))
+const RenameDialog = lazy(() => loadRecentFileDialogs().then((mod) => ({ default: mod.RenameDialog })))
+const ShareDialog = lazy(() => loadRecentFileDialogs().then((mod) => ({ default: mod.ShareDialog })))
 
 const EMPTY_RECENT_FILES: RecentFile[] = []
 
@@ -459,34 +474,38 @@ export const RecentFiles = memo(function RecentFiles({
         />
       )}
 
-      {dialog?.kind === 'info' && (
-        <FileInfoDialog file={dialog.file} stat={dialog.stat} onClose={() => setDialog(null)} />
-      )}
-      {dialog?.kind === 'rename' && (
-        <RenameDialog
-          file={dialog.file}
-          onClose={() => setDialog(null)}
-          onSubmit={(newName) => submitRename(dialog.file, newName)}
-        />
-      )}
-      {dialog?.kind === 'share' && (
-        <ShareDialog files={dialog.files} warning={dialog.warning} onClose={() => setDialog(null)} />
-      )}
-      {dialog?.kind === 'history' && (
-        <HistoryDialog file={dialog.file} onClose={() => setDialog(null)} />
-      )}
-      {dialog?.kind === 'delete' && (
-        <ConfirmDialog
-          title={t('recentFiles.deleteTitle')}
-          message={t('recentFiles.deleteMessage', { name: dialog.file.name })}
-          confirmLabel={t('recentFiles.deleteConfirm')}
-          danger
-          onCancel={() => setDialog(null)}
-          onConfirm={() => confirmDelete(dialog.file)}
-        />
-      )}
-      {dialog?.kind === 'message' && (
-        <MessageDialog title={dialog.title} message={dialog.message} onClose={() => setDialog(null)} />
+      {dialog !== null && (
+        <Suspense fallback={null}>
+          {dialog.kind === 'info' && (
+            <FileInfoDialog file={dialog.file} stat={dialog.stat} onClose={() => setDialog(null)} />
+          )}
+          {dialog.kind === 'rename' && (
+            <RenameDialog
+              file={dialog.file}
+              onClose={() => setDialog(null)}
+              onSubmit={(newName) => submitRename(dialog.file, newName)}
+            />
+          )}
+          {dialog.kind === 'share' && (
+            <ShareDialog files={dialog.files} warning={dialog.warning} onClose={() => setDialog(null)} />
+          )}
+          {dialog.kind === 'history' && (
+            <HistoryDialog key={dialog.file.path} file={dialog.file} onClose={() => setDialog(null)} />
+          )}
+          {dialog.kind === 'delete' && (
+            <ConfirmDialog
+              title={t('recentFiles.deleteTitle')}
+              message={t('recentFiles.deleteMessage', { name: dialog.file.name })}
+              confirmLabel={t('recentFiles.deleteConfirm')}
+              danger
+              onCancel={() => setDialog(null)}
+              onConfirm={() => confirmDelete(dialog.file)}
+            />
+          )}
+          {dialog.kind === 'message' && (
+            <MessageDialog title={dialog.title} message={dialog.message} onClose={() => setDialog(null)} />
+          )}
+        </Suspense>
       )}
     </div>
   )

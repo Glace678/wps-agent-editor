@@ -18,6 +18,23 @@ interface AgentProviderPickerProps {
   onChange: (providerId: string) => void
 }
 
+function formatSelectedProviderLabel(
+  selectedProvider: ProviderDefinition | undefined,
+  loading: boolean,
+  t: ReturnType<typeof useTranslation>['t'],
+): string {
+  if (selectedProvider) {
+    if (selectedProvider.isCustom) {
+      return selectedProvider.name
+    }
+    return `${selectedProvider.name} (${selectedProvider.id})`
+  }
+  if (loading) {
+    return t('agentConfig.loading')
+  }
+  return t('providerSettings.enterApiKey')
+}
+
 export const AgentProviderPicker = memo(function AgentProviderPicker({
   id,
   ariaLabelledBy,
@@ -42,11 +59,7 @@ export const AgentProviderPicker = memo(function AgentProviderPicker({
     () => providers.find((provider) => provider.id === value),
     [providers, value],
   )
-  const selectedLabel = selectedProvider
-    ? `${selectedProvider.name}${selectedProvider.isCustom ? '' : ` (${selectedProvider.id})`}`
-    : loading
-      ? t('agentConfig.loading')
-      : t('providerSettings.enterApiKey')
+  const selectedLabel = formatSelectedProviderLabel(selectedProvider, loading, t)
 
   const {
     open,
@@ -88,12 +101,7 @@ export const AgentProviderPicker = memo(function AgentProviderPicker({
             type="search"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'ArrowDown') {
-                event.preventDefault()
-                keyboard.focusOption(0)
-              }
-            }}
+            onKeyDown={keyboard.onSearchKeyDown}
             className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
             placeholder={t('providerSettings.search')}
             aria-label={t('providerSettings.search')}

@@ -392,7 +392,9 @@ async function main() {
 
     // 5. Edge case: changing Ollama endpoint URL triggers detectOllama for the new endpoint
     //    and fills the first detected model when current.model is empty.
+    const { invalidateProviderCatalog } = await import('../src/lib/provider-catalog-cache')
     ollamaApiUrl = 'http://127.0.0.1:11435/v1'
+    invalidateProviderCatalog()
     let resolveDeferredOllama!: (value: { available: boolean; models: string[]; baseURL: string }) => void
     customDetectOllama = () => new Promise((resolve) => {
       resolveDeferredOllama = resolve

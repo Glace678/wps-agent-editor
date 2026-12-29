@@ -7,9 +7,25 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Separator } from '@/components/ui/separator'
 import { AgentProviderPicker } from './AgentProviderPicker'
+import {
+  normalizeReasoningForProfile,
+  resolveAgentReasoningProfile,
+} from '@/lib/agent-reasoning'
+import { loadProviderCatalog } from '@/lib/provider-catalog-cache'
 import { localizeAgentDefaults } from '@/lib/i18n/agent-defaults'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { useModalDialog } from '@/lib/use-modal-dialog'
+
+function normalizeDialogReasoning(
+  provider: ProviderDefinition | null | undefined,
+  model: string,
+  reasoning: AgentConfig['reasoning'],
+) {
+  return normalizeReasoningForProfile(
+    resolveAgentReasoningProfile(provider ?? null, model),
+    reasoning,
+  )
+}
 
 interface AgentConfigDialogProps {
   agent: AgentConfig | null
@@ -36,7 +52,7 @@ export function AgentConfigDialog({
   const [loadingProviders, setLoadingProviders] = useState(true)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState('')
-  const detectedOllamaEndpointRef = useRef<string | null>(null)
+  const probedOllamaApiRef = useRef<string | null>(null)
   const dialogRef = useModalDialog<HTMLDivElement>({
     open: Boolean(agent && form),
     onClose,
@@ -44,6 +60,7 @@ export function AgentConfigDialog({
   })
 
   useEffect(() => {
+    probedOllamaApiRef.current = null
     if (!agent) return
     setForm({ ...localizeAgentDefaults(agent, language), model: agent.model ?? '' })
   }, [agent])
@@ -53,16 +70,13 @@ export function AgentConfigDialog({
   }, [language])
 
   useEffect(() => {
-    if (!agent) {
-      detectedOllamaEndpointRef.current = null
-      return
-    }
+    probedOllamaApiRef.current = null
+    if (!agent) return
     let cancelled = false
-    detectedOllamaEndpointRef.current = null
     setLoadingProviders(true)
 
     void Promise.all([
-      desktopApi.providers.list(),
+      loadProviderCatalog(),
       desktopApi.providers.auth.getAll().catch(() => ({} as Record<string, AuthStatus>)),
     ]).then(([list, authStatus]) => {
       if (cancelled) return
@@ -77,17 +91,21 @@ export function AgentConfigDialog({
         const isCurrentConfigured = configuredProviders.some((provider) => provider.id === current.providerId)
         if (isCurrentConfigured) {
           const selected = configuredProviders.find((provider) => provider.id === current.providerId)
+          const nextModel = current.model || selected?.defaultModel || selected?.models[0]?.id || 'default'
           return {
             ...current,
-            model: current.model || selected?.defaultModel || selected?.models[0]?.id || 'default',
+            model: nextModel,
+            reasoning: normalizeDialogReasoning(selected, nextModel, current.reasoning),
           }
         }
         const fallback = configuredProviders[0]
         if (fallback) {
+          const nextModel = fallback.defaultModel || fallback.models[0]?.id || 'default'
           return {
             ...current,
             providerId: fallback.id,
-            model: fallback.defaultModel || fallback.models[0]?.id || 'default',
+            model: nextModel,
+            reasoning: normalizeDialogReasoning(fallback, nextModel, current.reasoning),
           }
         }
         return current
@@ -109,18 +127,17 @@ export function AgentConfigDialog({
   )
   const hasOllamaProvider = Boolean(ollamaProvider)
   const ollamaApi = ollamaProvider?.api
-  const ollamaHasModels = (ollamaProvider?.models.length ?? 0) > 0
+  const ollamaModelCount = ollamaProvider?.models.length ?? 0
 
   useEffect(() => {
     if (!agent || form?.providerId !== 'ollama') {
-      detectedOllamaEndpointRef.current = null
+      probedOllamaApiRef.current = null
       return
     }
-    if (!hasOllamaProvider || ollamaHasModels) return
-    const endpointKey = ollamaApi ?? ''
-    if (detectedOllamaEndpointRef.current === endpointKey) return
-    detectedOllamaEndpointRef.current = endpointKey
-
+    if (!hasOllamaProvider || ollamaModelCount > 0) return
+    const probeKey = ollamaApi ?? ''
+    if (probedOllamaApiRef.current === probeKey) return
+    probedOllamaApiRef.current = probeKey
     let cancelled = false
     void desktopApi.providers.detectOllama(ollamaApi).then((detected) => {
       if (cancelled || !detected.available) return
@@ -129,11 +146,19 @@ export function AgentConfigDialog({
         provider.id === 'ollama' ? { ...provider, models } : provider
       )))
       setForm((current) => current && !current.model
-        ? { ...current, model: models[0]?.id || '' }
+        ? {
+          ...current,
+          model: models[0]?.id || '',
+          reasoning: normalizeDialogReasoning(
+            ollamaProvider ? { ...ollamaProvider, models } : null,
+            models[0]?.id || '',
+            current.reasoning,
+          ),
+        }
         : current)
     }).catch(() => {})
     return () => { cancelled = true }
-  }, [agent, form?.providerId, hasOllamaProvider, ollamaApi, ollamaHasModels])
+  }, [agent, form?.providerId, hasOllamaProvider, ollamaApi, ollamaModelCount])
 
   const selectedProvider = useMemo(
     () => (form ? providers.find((provider) => provider.id === form.providerId) : undefined),
@@ -151,12 +176,22 @@ export function AgentConfigDialog({
 
   const handleProviderChange = useCallback((providerId: string) => {
     const provider = providers.find((item) => item.id === providerId)
+    const nextModel = provider?.defaultModel || provider?.models[0]?.id || 'default'
     setForm((current) => current ? {
       ...current,
       providerId,
-      model: provider?.defaultModel || provider?.models[0]?.id || 'default',
+      model: nextModel,
+      reasoning: normalizeDialogReasoning(provider, nextModel, current.reasoning),
     } : current)
   }, [providers])
+
+  const handleModelChange = useCallback((nextModel: string) => {
+    setForm((current) => current ? {
+      ...current,
+      model: nextModel,
+      reasoning: normalizeDialogReasoning(selectedProvider, nextModel, current.reasoning),
+    } : current)
+  }, [selectedProvider])
 
   if (!agent || !form) return null
 
@@ -166,10 +201,11 @@ export function AgentConfigDialog({
   const handleSave = async () => {
     if (saving) return
     const finalModel = form.model.trim() || selectedProvider?.defaultModel || selectedProvider?.models[0]?.id || 'default'
+    const normalizedReasoning = normalizeDialogReasoning(selectedProvider, finalModel, form.reasoning)
     setSaving(true)
     setSaveError('')
     try {
-      await onSave({ ...form, model: finalModel })
+      await onSave({ ...form, model: finalModel, reasoning: normalizedReasoning })
       onClose()
     } catch {
       // 保存失败：保留弹窗与已填内容，提示用户可重试。
@@ -256,7 +292,7 @@ export function AgentConfigDialog({
                   data-testid="agent-model-select"
                   value={form.model}
                   disabled={!hasConfiguredProvider}
-                  onChange={(e) => setForm((current) => current ? { ...current, model: e.target.value } : current)}
+                  onChange={(e) => handleModelChange(e.target.value)}
                 >
                   {!form.model && <option className={THEMED_OPTION_CLASS} value="">{t('providerSettings.defaultModel')}</option>}
                   {form.model && !modelOptions.some((model) => model.id === form.model) && (
@@ -271,7 +307,7 @@ export function AgentConfigDialog({
                   placeholder={t('providerSettings.defaultModel')}
                   value={form.model}
                   disabled={!hasConfiguredProvider}
-                  onChange={(e) => setForm((current) => current ? { ...current, model: e.target.value } : current)}
+                  onChange={(e) => handleModelChange(e.target.value)}
                 />
               )}
               <p className="mt-1 text-xs text-muted-foreground">

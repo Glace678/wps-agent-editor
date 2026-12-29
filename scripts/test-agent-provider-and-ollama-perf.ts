@@ -166,7 +166,7 @@ async function loadAgentProviderPickerHarness(env: ProviderPickerHarnessEnv) {
       popoverRef: { current: null },
       initialFocusRef: { current: null },
       optionsRef: { current: null },
-      keyboard: { focusOption: () => {}, onKeyDown: () => {} },
+      keyboard: { focusOption: () => {}, onKeyDown: () => {}, onSearchKeyDown: () => {} },
       show: () => {},
       close: () => {},
     }),
@@ -308,6 +308,9 @@ async function loadAgentModelPickerOllamaHarness(env: ModelPickerOllamaEnv) {
         pendingEffects.push({ index: idx, effect, deps })
       }
     },
+    useLayoutEffect(effect: () => void | (() => void), deps?: readonly unknown[]) {
+      reactShim.useEffect(effect, deps)
+    },
   }
 
   const jsxRuntime = {
@@ -351,8 +354,9 @@ async function loadAgentModelPickerOllamaHarness(env: ModelPickerOllamaEnv) {
     name: 'agent-model-picker-ollama-mocks',
     setup(build) {
       const shims: Record<string, string> = {
-        react: `const m = globalThis.${globalKey}.react; export const { useState, useMemo, useCallback, useRef, useEffect } = m; export default m;`,
+        react: `const m = globalThis.${globalKey}.react; export const { useState, useMemo, useCallback, useRef, useEffect, useLayoutEffect } = m; export default m;`,
         'react/jsx-runtime': `const m = globalThis.${globalKey}.jsxRuntime; export const { jsx, jsxs, Fragment } = m;`,
+        'react-dom': `export const createPortal = (node) => node;`,
         'lucide-react': `
           const Icon = (props) => ({ type: 'svg', props });
           export const Check = Icon;
@@ -363,7 +367,14 @@ async function loadAgentModelPickerOllamaHarness(env: ModelPickerOllamaEnv) {
           export const SlidersHorizontal = Icon;
         `,
         '@/platform': `export const { desktopApi } = globalThis.${globalKey}.platform;`,
+        '@/hooks/use-popover': `
+          export const computePopoverPosition = () => ({ left: 12, top: 40, width: 280 });
+          export const isTriggerVisibleInViewport = () => true;
+        `,
+        '@/platform/desktop': `export const onProviderCatalogMutated = () => () => {};`,
         '@/lib/agent-model': `export const { modelDisplayName, stripCustomPrefix } = globalThis.${globalKey}.agentModel;`,
+        '@/lib/cache-lifecycle': `export const registerCacheEvictionParticipant = () => () => {};`,
+        '@/lib/ime': `export const isImeComposing = () => false; export const ensureImeCompositionTracking = () => null;`,
         '@/lib/provider-catalog-cache': `export const { loadProviderCatalog } = globalThis.${globalKey}.catalogCache;`,
         '@/lib/provider-search': `export const { createProviderSearchIndex, searchProviderIndex, searchProviders } = globalThis.${globalKey}.providerSearch;`,
         '@/lib/i18n/runtime': `export const { useTranslation } = globalThis.${globalKey}.i18n;`,
@@ -405,7 +416,9 @@ async function loadAgentModelPickerOllamaHarness(env: ModelPickerOllamaEnv) {
 
   const prevDocument = (globalThis as Record<string, unknown>).document
   const prevRaf = (globalThis as Record<string, unknown>).requestAnimationFrame
+  const prevCancelRaf = (globalThis as Record<string, unknown>).cancelAnimationFrame
   ;(globalThis as Record<string, unknown>).document = {
+    body: {},
     addEventListener: () => {},
     removeEventListener: () => {},
   }
@@ -413,6 +426,7 @@ async function loadAgentModelPickerOllamaHarness(env: ModelPickerOllamaEnv) {
     cb()
     return 0
   }
+  ;(globalThis as Record<string, unknown>).cancelAnimationFrame = () => {}
 
   let currentProps: Record<string, unknown> = {}
   let tree: unknown = null
@@ -456,6 +470,7 @@ async function loadAgentModelPickerOllamaHarness(env: ModelPickerOllamaEnv) {
     hookStates = []
     ;(globalThis as Record<string, unknown>).document = prevDocument
     ;(globalThis as Record<string, unknown>).requestAnimationFrame = prevRaf
+    ;(globalThis as Record<string, unknown>).cancelAnimationFrame = prevCancelRaf
     delete (globalThis as Record<string, unknown>)[globalKey]
   }
 
