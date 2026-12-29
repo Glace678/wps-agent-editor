@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import {
   computeSessionCacheMetrics,
   parseSessionCacheSummary,
+  SESSION_CACHE_UNMEASURED_KEY,
   summarizeSessionCacheKey,
 } from '../src/lib/agent-session-cache'
 import type { AgentCacheUsage, ChatMessage } from '../src/types/agent'
@@ -156,5 +157,80 @@ const openAiMetrics = parseSessionCacheSummary(openAiKey)
 assert.ok(openAiMetrics)
 assert.equal(openAiMetrics.hitRate, 0)
 assert.equal(openAiMetrics.rateText, '0%')
+
+// 8. Distinguish empty sessions ('') from unmeasured assistant turns ('unmeasured')
+assert.equal(summarizeSessionCacheKey([{ role: 'user', content: 'only user' }]), '')
+assert.equal(
+  summarizeSessionCacheKey([
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: 'streaming...', streamingRunId: 'run-1' },
+  ]),
+  '',
+)
+const unmeasuredOnly: ChatMessage[] = [
+  { role: 'user', content: 'hello local' },
+  {
+    role: 'assistant',
+    content: 'local reply',
+    providerId: 'ollama',
+    model: 'llama3.2',
+    cacheUsage: makeUsage({ measured: false, promptTokens: 500, requests: 1 }),
+  },
+]
+assert.equal(summarizeSessionCacheKey(unmeasuredOnly), SESSION_CACHE_UNMEASURED_KEY)
+assert.equal(
+  summarizeSessionCacheKey(unmeasuredOnly, { providerId: 'ollama', model: 'llama3.2' }),
+  SESSION_CACHE_UNMEASURED_KEY,
+)
+assert.equal(
+  summarizeSessionCacheKey(unmeasuredOnly, { providerId: 'google', model: 'gemini-2.5-pro' }),
+  '',
+)
+assert.equal(parseSessionCacheSummary(SESSION_CACHE_UNMEASURED_KEY), null)
+
+// 9. Two-turn Gemini sequence (10,000 uncached + 12,000 with 9,500 cached -> 43.18%)
+const geminiTwoTurns: ChatMessage[] = [
+  { role: 'user', content: 'turn 1' },
+  {
+    role: 'assistant',
+    content: 'reply 1',
+    providerId: 'google',
+    model: 'gemini-2.5-pro',
+    cacheUsage: makeUsage({
+      measured: true,
+      promptTokens: 10_000,
+      cacheReadTokens: 0,
+      cacheMissTokens: 10_000,
+      cacheWriteTokens: 0,
+      requests: 1,
+    }),
+  },
+  { role: 'user', content: 'turn 2' },
+  {
+    role: 'assistant',
+    content: 'reply 2',
+    providerId: 'google',
+    model: 'gemini-2.5-pro',
+    cacheUsage: makeUsage({
+      measured: true,
+      promptTokens: 12_000,
+      cacheReadTokens: 9_500,
+      cacheMissTokens: 2_500,
+      cacheWriteTokens: 0,
+      requests: 1,
+    }),
+  },
+]
+const geminiKey = summarizeSessionCacheKey(geminiTwoTurns, {
+  providerId: 'google',
+  model: 'gemini-2.5-pro',
+})
+assert.equal(geminiKey, '9500|0|12500|2')
+const geminiMetrics = parseSessionCacheSummary(geminiKey)
+assert.ok(geminiMetrics)
+assert.equal(geminiMetrics.read, 9_500)
+assert.equal(geminiMetrics.miss, 12_500)
+assert.equal((geminiMetrics.hitRate * 100).toFixed(2), '43.18')
+assert.equal(geminiMetrics.tone, 'partial')
 
 console.log('PASS  session cache hit-rate includes cache write tokens in denominator and scopes by provider/model')
