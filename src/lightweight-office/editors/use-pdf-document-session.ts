@@ -1,12 +1,13 @@
 import { useEffect, useRef, type MutableRefObject } from 'react'
 import type { LanguageCode } from '@/lib/i18n'
 import { desktopApi } from '@/platform'
+import { errorMessage } from '@/platform/app-error'
 import type { FileStatInfo } from '@/types/file'
 import { documentBridge } from '../agent/document-bridge'
 import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
 import type { PdfMutationResult, PdfOpenResult, PdfWorkerRequest } from '../pdf/mupdf-protocol'
 import { pdfMessage } from '../pdf/pdf-messages'
-import { errorMessage, standaloneBuffer } from '../pdf/pdf-viewer-utils'
+import { standaloneBuffer } from '../pdf/pdf-viewer-utils'
 import { readFileBytes } from '../utils/file-io'
 
 export type PdfWorkerWarning = 'waiting' | 'fatal' | null
@@ -61,7 +62,13 @@ export function usePdfDocumentSession(
   useEffect(() => {
     // Release any prior healthy worker back to the warm standby slot BEFORE
     // acquiring so tab switches and Ctrl+S reloads immediately reuse warm WASM.
-    clientRef.current?.dispose()
+    if (clientRef.current) {
+      clientRef.current.cancelRenders?.()
+      clientRef.current.cancelTextLayers?.()
+      clientRef.current.cancelPageLinks?.()
+      clientRef.current.cancelSearch?.()
+      clientRef.current.dispose()
+    }
     const client = MuPdfWorkerClient.acquire(crypto.randomUUID())
     clientRef.current = client
     let active = true
@@ -109,6 +116,10 @@ export function usePdfDocumentSession(
       stopRecovered()
       stopDegraded()
       if (clientRef.current === client) clientRef.current = null
+      client.cancelRenders?.()
+      client.cancelTextLayers?.()
+      client.cancelPageLinks?.()
+      client.cancelSearch?.()
       client.dispose()
       latest.current.release()
       documentBridge.clear()
