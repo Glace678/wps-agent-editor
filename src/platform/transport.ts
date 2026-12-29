@@ -1,6 +1,5 @@
 import { Channel as TauriChannel, invoke as tauriInvoke } from '@tauri-apps/api/core'
 import { listen as tauriListen } from '@tauri-apps/api/event'
-import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import type {
   DesktopChannel,
   DesktopRuntime,
@@ -35,9 +34,18 @@ interface DesktopGlobal {
   __TAURI_INTERNALS__?: TauriInternals
 }
 
-function hasCurrentWebviewWindowMetadata(internals: TauriInternals | undefined): boolean {
-  return typeof internals?.metadata?.currentWindow?.label === 'string'
-    && typeof internals?.metadata?.currentWebview?.label === 'string'
+function currentWebviewWindowLabel(internals: TauriInternals | undefined): string | undefined {
+  const windowLabel = internals?.metadata?.currentWindow?.label
+  const webviewLabel = internals?.metadata?.currentWebview?.label
+  if (
+    typeof windowLabel === 'string'
+    && windowLabel.length > 0
+    && typeof webviewLabel === 'string'
+    && webviewLabel.length > 0
+  ) {
+    return webviewLabel
+  }
+  return undefined
 }
 
 const NOOP_CHANNEL_HANDLER = (): void => undefined
@@ -76,10 +84,19 @@ function bindings(): TauriBindings | undefined {
         args as Record<string, unknown>,
         options ? { headers: options.headers ?? {} } : undefined,
       ),
-    listen: <T>(event: string, handler: (message: TauriEvent<T>) => void) =>
-      hasCurrentWebviewWindowMetadata(internals)
-        ? getCurrentWebviewWindow().listen<T>(event, handler)
-        : tauriListen<T>(event, handler),
+    // Application events use @tauri-apps/api/event directly with an explicit
+    // WebviewWindow target to avoid pulling @tauri-apps/api/webviewWindow into
+    // the initial bundle. Any future tauri:// built-in window lifecycle
+    // listeners should dynamically import @tauri-apps/api/webviewWindow on demand.
+    listen: <T>(event: string, handler: (message: TauriEvent<T>) => void) => {
+      const label = currentWebviewWindowLabel(internals)
+      if (label) {
+        return tauriListen<T>(event, handler, {
+          target: { kind: 'WebviewWindow', label },
+        })
+      }
+      return tauriListen<T>(event, handler)
+    },
     channel: SafeTauriChannel as unknown as TauriBindings['channel'],
   }
 }

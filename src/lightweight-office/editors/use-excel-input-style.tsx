@@ -1,7 +1,7 @@
 import { useEffect } from 'react'
 import type { WorkbookInstance } from '@fortune-sheet/react'
 import type { Sheet } from '@fortune-sheet/core'
-import { DEFAULT_SPREADSHEET_FONT_SIZE } from '../utils/xlsx-convert'
+import { DEFAULT_SPREADSHEET_FONT_SIZE } from '../utils/xlsx-defaults'
 import { getExcelCellFromSheet, isExcelInlineStringCell, resolveExcelCellEditorColors } from '../utils/excel-color'
 import { getActiveExcelCellEditor, syncExcelCellEditorLayout } from '../utils/excel-cell-editor'
 
