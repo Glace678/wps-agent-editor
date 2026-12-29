@@ -188,7 +188,7 @@ function replaceAliases(query: string, replacements: readonly CompiledAliasRepla
     if (pattern) {
       result = result.replace(pattern, `$1${canonical}`)
     } else {
-      result = result.split(alias).join(canonical)
+      result = result.split(alias).join(` ${canonical} `)
     }
   }
   return result
