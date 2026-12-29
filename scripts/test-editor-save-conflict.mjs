@@ -99,6 +99,11 @@ const mockMonacoModule = {
     create: (_host, options) => makeMockEditor(options.model),
     MouseTargetType: { GUTTER_GLYPH_MARGIN: 2, GUTTER_LINE_NUMBERS: 3 },
   },
+  languages: {
+    register: () => {},
+    setMonarchTokensProvider: () => ({ dispose() {} }),
+    setLanguageConfiguration: () => ({ dispose() {} }),
+  },
   typescript: {
     ScriptTarget: { ESNext: 99 },
     ModuleKind: { ESNext: 99 },
@@ -128,8 +133,30 @@ Module._load = function patchedLoad(request, parent, isMain) {
   if (request.endsWith('.css')) {
     return {}
   }
-  if (request === 'monaco-editor') {
+  if (request === 'monaco-editor' || request === 'monaco-editor/editor/editor.api') {
     return mockMonacoModule
+  }
+  if (request === 'monaco-editor/languages/features/typescript/register') {
+    return mockMonacoModule.typescript
+  }
+  if (request === 'monaco-editor/languages/features/json/register') {
+    return mockMonacoModule.json
+  }
+  if (request === 'monaco-editor/languages/features/css/register') {
+    return mockMonacoModule.css
+  }
+  if (request === 'monaco-editor/languages/features/html/register') {
+    return mockMonacoModule.html
+  }
+  if (
+    request.startsWith('monaco-editor/features/')
+    || request.startsWith('monaco-editor/editor/contrib/')
+    || request.startsWith('monaco-editor/editor/common/services/')
+  ) {
+    return {}
+  }
+  if (request.startsWith('monaco-editor/languages/definitions/')) {
+    return { conf: {}, language: { tokenizer: {} } }
   }
   return originalLoad.call(this, request, parent, isMain)
 }
@@ -417,6 +444,11 @@ async function testCodeEditorSaveConflict(tmpDir) {
   const { act, createElement } = await import('react')
   const { createRoot } = await import('react-dom/client')
   const { CodeEditor } = await import('../src/lightweight-office/editors/CodeEditor.tsx')
+  const { executeActiveEditorSaveAs } = await import('../src/lightweight-office/document-shortcuts.tsx')
+  const { applySaveAsTabTransition } = await import('../src/lightweight-office/utils/save-as-guard.ts')
+  const { forgetFileGrant, getFileGrantId, registerFileGrant } = await import('../src/platform/grants.ts')
+  const { useEditorStore } = await import('../src/stores/editor.store.ts')
+  const { t: translate } = await import('../src/lib/i18n/translate.ts')
 
   const origFiles = { ...desktopApi.files }
   const origDocs = { ...desktopApi.documents }
@@ -563,6 +595,324 @@ async function testCodeEditorSaveConflict(tmpDir) {
     assert.deepEqual(fs.readFileSync(nonUtf8File), Buffer.from([0xff, 0xfe, 0x80, 0x81]))
 
     await act(async () => { root.unmount() })
+
+    // Fresh mount for Cases 6-9 so status banner starts clean.
+    const freshRoot = createRoot(container)
+    const mountFreshCode = async (filePath) => {
+      await act(async () => {
+        freshRoot.render(createElement(CodeEditor, {
+          filePath,
+          onReady: () => { codeReadyCount += 1 },
+          onDirty: () => { dirtyCount += 1 },
+          onSaveSuccess: (savedPath) => {
+            saveSuccessCount += 1
+            lastSavedPath = savedPath
+          },
+          onRegisterSave: (fn) => { registeredSave = fn },
+        }))
+        await flushTicks()
+      })
+    }
+
+    const serialFile = path.join(tmpDir, 'serial.ts')
+    const otherFile = path.join(tmpDir, 'other.ts')
+    const midWriteCopy = path.join(tmpDir, 'serial-midwrite-copy.ts')
+    const afterCancelCopy = path.join(tmpDir, 'serial-after-cancel.ts')
+    fs.writeFileSync(serialFile, 'export const s = 1\n', 'utf8')
+    fs.writeFileSync(otherFile, 'export const other = 1\n', 'utf8')
+    useEditorStore.getState().setCurrentFile(serialFile, path.basename(serialFile))
+    await mountFreshCode(serialFile)
+    const serialModel = mockModels.get(`file://${serialFile}`)
+    assert.ok(serialModel, 'Monaco model should be created for serialFile')
+
+    // Case 6: Overlapping concurrent saves are serialized so older writes cannot overwrite newer content.
+    let activeWrites = 0
+    let maxConcurrentWrites = 0
+    const writeHistory = []
+    let releaseFirstWrite = null
+    let firstWriteStarted = null
+    const firstWriteStartedPromise = new Promise((resolve) => { firstWriteStarted = resolve })
+    let holdNextWrite = true
+
+    desktopApi.documents.saveText = async (p, content) => {
+      activeWrites += 1
+      maxConcurrentWrites = Math.max(maxConcurrentWrites, activeWrites)
+      writeHistory.push({ path: p, content })
+      if (holdNextWrite) {
+        holdNextWrite = false
+        firstWriteStarted()
+        await new Promise((resolve) => { releaseFirstWrite = resolve })
+      }
+      fs.writeFileSync(p, content, 'utf8')
+      activeWrites -= 1
+      return { success: true }
+    }
+
+    const confirmsBeforeSerial = confirmCalls.length
+    const saveSuccessBeforeSerial = saveSuccessCount
+    serialModel.setValue('export const s = 2 // first\n')
+    const save1 = registeredSave()
+    await firstWriteStartedPromise
+    serialModel.setValue('export const s = 3 // second\n')
+    const save2 = registeredSave()
+    await flushTicks()
+    assert.equal(writeHistory.length, 1, 'Second save must wait in saveChainRef until first write finishes')
+    releaseFirstWrite()
+    await act(async () => { await Promise.all([save1, save2]) })
+
+    assert.equal(maxConcurrentWrites, 1, 'CodeEditor saves must never overlap')
+    assert.equal(writeHistory.length, 2, 'Both queued saves should execute in order')
+    assert.equal(fs.readFileSync(serialFile, 'utf8'), 'export const s = 3 // second\n', 'Final disk content must be the newer save')
+    assert.equal(confirmCalls.length, confirmsBeforeSerial, 'Serialized consecutive saves must not trigger false conflict prompts')
+    assert.equal(saveSuccessCount, saveSuccessBeforeSerial + 1, 'Only the final non-superseded save should report onSaveSuccess')
+
+    // Case 7: Mid-write edits during conflict Save As stay dirty, do not switch file, and preserve original baseline.
+    writeExternalFile(serialFile, 'export const s = 99 // external-conflict\n', 20_000)
+    serialModel.setValue('export const s = 200 // before-save-as-write\n')
+    confirmResponse = false
+    nextSaveAsPath = midWriteCopy
+    useEditorStore.getState().setCurrentFile(serialFile, path.basename(serialFile))
+
+    let releaseMidWrite = null
+    let midWriteStarted = null
+    const midWriteStartedPromise = new Promise((resolve) => { midWriteStarted = resolve })
+    desktopApi.documents.saveText = async (p, content) => {
+      if (p === midWriteCopy) {
+        midWriteStarted()
+        await new Promise((resolve) => { releaseMidWrite = resolve })
+      }
+      fs.writeFileSync(p, content, 'utf8')
+      return { success: true }
+    }
+
+    const saveSuccessBeforeMidWrite = saveSuccessCount
+    const dirtyBeforeMidWrite = dirtyCount
+    const midWriteSavePromise = registeredSave()
+    await midWriteStartedPromise
+    // Edit the model while Save As write is still in flight.
+    serialModel.setValue('export const s = 201 // mid-write-edit\n')
+    releaseMidWrite()
+    await act(async () => { await midWriteSavePromise })
+
+    assert.equal(fs.readFileSync(midWriteCopy, 'utf8'), 'export const s = 200 // before-save-as-write\n')
+    assert.equal(fs.readFileSync(serialFile, 'utf8'), 'export const s = 99 // external-conflict\n')
+    assert.equal(saveSuccessCount, saveSuccessBeforeMidWrite, 'Mid-write edit during Save As must not call onSaveSuccess')
+    assert.equal(useEditorStore.getState().currentFile, serialFile, 'Mid-write edit during Save As must not switch currentFile')
+    assert.ok(dirtyCount > dirtyBeforeMidWrite, 'Mid-write edit during Save As must report dirty')
+    assert.equal(serialModel.getValue(), 'export const s = 201 // mid-write-edit\n', 'Mid-write edit must remain in the Monaco model')
+
+    // Case 8: Cancelling Save As rejects without flashing error status banner, and does not block subsequent saves.
+    // Note: original baseline was preserved in Case 7, so saving again must still detect the conflict on serialFile.
+    desktopApi.documents.saveText = async (p, content) => {
+      fs.writeFileSync(p, content, 'utf8')
+      return { success: true }
+    }
+    const confirmsBeforeCancel = confirmCalls.length
+    const errorBannerText = translate('recentFiles.errorOperationFailed')
+    assert.ok(!container.textContent.includes(errorBannerText), 'Status bar should start without error banner')
+    confirmResponse = false
+    nextSaveAsPath = null
+    await assert.rejects(
+      async () => { await act(async () => { await registeredSave() }) },
+      new RegExp(translate('errors.cancelled').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+      'Cancelled Save As must reject so close-save guard keeps dirty tab open',
+    )
+    assert.equal(confirmCalls.length, confirmsBeforeCancel + 1, 'Preserved baseline must still detect external conflict on original file')
+    assert.ok(!container.textContent.includes(errorBannerText), 'Cancelled Save As must not flash error status banner')
+
+    // Subsequent save after cancellation must still run through saveChainRef.
+    nextSaveAsPath = afterCancelCopy
+    await act(async () => { await registeredSave() })
+    assert.equal(fs.readFileSync(afterCancelCopy, 'utf8'), 'export const s = 201 // mid-write-edit\n')
+    assert.equal(lastSavedPath, afterCancelCopy)
+    assert.equal(useEditorStore.getState().currentFile, afterCancelCopy)
+
+    // Case 9: A queued save exits cleanly without writing if the editor switches files before it runs.
+    await mountFreshCode(serialFile)
+    const switchModel = mockModels.get(`file://${serialFile}`)
+    let switchWrites = 0
+    let releaseSwitchWrite = null
+    let switchWriteStarted = null
+    const switchWriteStartedPromise = new Promise((resolve) => { switchWriteStarted = resolve })
+    desktopApi.documents.saveText = async (p, content) => {
+      switchWrites += 1
+      if (switchWrites === 1) {
+        switchWriteStarted()
+        await new Promise((resolve) => { releaseSwitchWrite = resolve })
+      }
+      fs.writeFileSync(p, content, 'utf8')
+      return { success: true }
+    }
+    switchModel.setValue('export const s = 300 // before-switch\n')
+    const switchSave1 = registeredSave()
+    await switchWriteStartedPromise
+    const switchSave2 = registeredSave()
+    await mountFreshCode(otherFile)
+    const saveSuccessBeforeRelease = saveSuccessCount
+    releaseSwitchWrite()
+    await act(async () => { await Promise.all([switchSave1, switchSave2]) })
+    assert.equal(switchWrites, 1, 'Queued save must skip writing after switching to another file')
+    assert.equal(saveSuccessCount, saveSuccessBeforeRelease, 'Stale saves must not call onSaveSuccess for the new file')
+    assert.equal(fs.readFileSync(otherFile, 'utf8'), 'export const other = 1\n')
+
+    await act(async () => { freshRoot.unmount() })
+
+    // Cases 10-12: Direct Save As (saveAsCurrent) with and without in-flight edits.
+    const saveAsSource = path.join(tmpDir, 'save-as-source.ts')
+    const saveAsTargetInflight = path.join(tmpDir, 'save-as-inflight.ts')
+    const saveAsTargetClean = path.join(tmpDir, 'save-as-clean.ts')
+    fs.writeFileSync(saveAsSource, 'export const a = 0\n', 'utf8')
+    registerFileGrant({ path: saveAsSource, grantId: 'grant-source' }, 'document')
+
+    let shellTabs = [
+      { id: 'tab-save-as', path: saveAsSource, name: path.basename(saveAsSource), kind: 'code', dirty: false },
+    ]
+    const shellDraftRevisions = new Map()
+    useEditorStore.getState().setCurrentFile(saveAsSource, path.basename(saveAsSource))
+    useEditorStore.getState().setIsDirty(false)
+
+    function SaveAsShellHarness() {
+      const currentFile = useEditorStore((state) => state.currentFile)
+      const setIsDirty = useEditorStore((state) => state.setIsDirty)
+      const handleDirty = () => {
+        if (!currentFile) return
+        shellTabs = shellTabs.map((tab) => (
+          tab.path === currentFile ? { ...tab, dirty: true } : tab
+        ))
+        if (useEditorStore.getState().currentFile === currentFile) {
+          setIsDirty(true)
+        }
+      }
+      const handleSaveSuccess = (savedPath) => {
+        if (savedPath && currentFile && savedPath !== currentFile) {
+          const transition = applySaveAsTabTransition({
+            tabs: shellTabs,
+            currentFile,
+            savedPath,
+            draftRevisions: shellDraftRevisions,
+          })
+          shellTabs = transition.tabs
+          setIsDirty(false)
+          return
+        }
+        shellTabs = shellTabs.map((tab) => (
+          tab.path === currentFile ? { ...tab, dirty: false } : tab
+        ))
+        setIsDirty(false)
+      }
+      if (!currentFile) return null
+      return createElement(CodeEditor, {
+        filePath: currentFile,
+        onReady: () => { codeReadyCount += 1 },
+        onDirty: handleDirty,
+        onSaveSuccess: handleSaveSuccess,
+        onRegisterSave: (fn) => { registeredSave = fn },
+      })
+    }
+
+    const saveAsRoot = createRoot(container)
+    await act(async () => {
+      saveAsRoot.render(createElement(SaveAsShellHarness))
+      await flushTicks()
+    })
+
+    const sourceModel = mockModels.get(`file://${saveAsSource}`)
+    assert.ok(sourceModel, 'Monaco model should be created for saveAsSource')
+
+    desktopApi.files.selectSaveFile = async () => {
+      if (!nextSaveAsPath) return null
+      const grantId = nextSaveAsPath === saveAsSource ? 'grant-source' : 'grant-target'
+      registerFileGrant({ path: nextSaveAsPath, grantId }, 'document')
+      return { path: nextSaveAsPath, name: path.basename(nextSaveAsPath), grantId }
+    }
+
+    // Case 10: In-flight edit during Save As to a different path keeps currentFile=A, dirty=true, latest model text, and releases target grant B.
+    await act(async () => {
+      sourceModel.setValue('export const a = 1 // snapshot\n')
+      await flushTicks(2)
+    })
+    assert.equal(shellTabs[0].dirty, true)
+    assert.equal(useEditorStore.getState().isDirty, true)
+
+    nextSaveAsPath = saveAsTargetInflight
+    let releaseSaveAsWrite = null
+    let saveAsWriteStarted = null
+    const saveAsWriteStartedPromise = new Promise((resolve) => { saveAsWriteStarted = resolve })
+    desktopApi.documents.saveText = async (p, content) => {
+      if (p === saveAsTargetInflight) {
+        saveAsWriteStarted()
+        await new Promise((resolve) => { releaseSaveAsWrite = resolve })
+      }
+      fs.writeFileSync(p, content, 'utf8')
+      return { success: true }
+    }
+
+    let saveAsError = null
+    assert.equal(executeActiveEditorSaveAs((err) => { saveAsError = err }), true, 'Active CodeEditor should handle saveAs')
+    await saveAsWriteStartedPromise
+    // User continues typing while Save As write to B is still in flight.
+    await act(async () => {
+      sourceModel.setValue('export const a = 2 // inflight-edit\n')
+      await flushTicks(2)
+    })
+    releaseSaveAsWrite()
+    await act(async () => { await flushTicks(8) })
+
+    assert.equal(saveAsError, null, 'Save As with in-flight edits should not reject')
+    assert.equal(fs.readFileSync(saveAsTargetInflight, 'utf8'), 'export const a = 1 // snapshot\n', 'Target B must contain the snapshot written at Save As time')
+    assert.equal(fs.readFileSync(saveAsSource, 'utf8'), 'export const a = 0\n', 'Source A on disk must remain untouched')
+    assert.equal(useEditorStore.getState().currentFile, saveAsSource, 'In-flight edit during Save As must keep currentFile on A')
+    assert.equal(useEditorStore.getState().isDirty, true, 'Store isDirty must remain true after in-flight Save As edit')
+    assert.equal(shellTabs[0].path, saveAsSource, 'Tab must remain bound to source A')
+    assert.equal(shellTabs[0].dirty, true, 'Tab must remain dirty after in-flight Save As edit')
+    assert.equal(sourceModel.getValue(), 'export const a = 2 // inflight-edit\n', 'In-flight edits must be preserved in Monaco model')
+    assert.equal(getFileGrantId(saveAsTargetInflight), undefined, 'Unused target document grant B must be released')
+    assert.equal(getFileGrantId(saveAsSource), 'grant-source', 'Source document grant A must remain intact')
+    assert.ok(
+      container.textContent.includes(translate('codeEditor.saveAsKeptEdits', { name: path.basename(saveAsTargetInflight) })),
+      'Status bar must notify user that snapshot was saved and newer edits were kept',
+    )
+
+    // Case 11: Clean Save As to a different path switches tab & store to C and clears dirty.
+    desktopApi.documents.saveText = async (p, content) => {
+      fs.writeFileSync(p, content, 'utf8')
+      return { success: true }
+    }
+    nextSaveAsPath = saveAsTargetClean
+    assert.equal(executeActiveEditorSaveAs((err) => { saveAsError = err }), true)
+    await act(async () => { await flushTicks(8) })
+
+    assert.equal(saveAsError, null, 'Clean Save As should not reject')
+    assert.equal(fs.readFileSync(saveAsTargetClean, 'utf8'), 'export const a = 2 // inflight-edit\n')
+    assert.equal(useEditorStore.getState().currentFile, saveAsTargetClean, 'Clean Save As must switch currentFile to target C')
+    assert.equal(useEditorStore.getState().isDirty, false, 'Clean Save As must clear store isDirty')
+    assert.equal(shellTabs[0].path, saveAsTargetClean, 'Clean Save As must switch tab path to target C')
+    assert.equal(shellTabs[0].dirty, false, 'Clean Save As must clear tab dirty state')
+    assert.equal(getFileGrantId(saveAsTargetClean), 'grant-target', 'Active target grant C must remain registered')
+
+    // Case 12: Same-path Save As preserves existing clean save behavior.
+    const cleanModel = mockModels.get(`file://${saveAsTargetClean}`)
+    assert.ok(cleanModel, 'Monaco model should exist for saveAsTargetClean')
+    await act(async () => {
+      cleanModel.setValue('export const a = 3 // same-path\n')
+      await flushTicks(2)
+    })
+    assert.equal(shellTabs[0].dirty, true)
+    assert.equal(useEditorStore.getState().isDirty, true)
+    nextSaveAsPath = saveAsTargetClean
+    assert.equal(executeActiveEditorSaveAs((err) => { saveAsError = err }), true)
+    await act(async () => { await flushTicks(8) })
+
+    assert.equal(saveAsError, null)
+    assert.equal(fs.readFileSync(saveAsTargetClean, 'utf8'), 'export const a = 3 // same-path\n')
+    assert.equal(useEditorStore.getState().currentFile, saveAsTargetClean)
+    assert.equal(useEditorStore.getState().isDirty, false)
+    assert.equal(shellTabs[0].dirty, false)
+
+    await act(async () => { saveAsRoot.unmount() })
+    forgetFileGrant(saveAsSource)
+    forgetFileGrant(saveAsTargetInflight)
+    forgetFileGrant(saveAsTargetClean)
   } finally {
     Object.assign(desktopApi.files, origFiles)
     Object.assign(desktopApi.documents, origDocs)
