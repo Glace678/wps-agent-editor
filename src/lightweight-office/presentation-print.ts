@@ -41,6 +41,8 @@ export interface PresentationPrintController {
 }
 
 export const DEFAULT_PRINT_BATCH_SIZE = 6
+export const PORTRAIT_NOTES_PRINT_MAX_WIDTH = 680
+export const PRESENTATION_PRINT_PAGE_RULES_ATTR = 'data-presentation-print-page-rules'
 
 const DEFAULT_SLIDE_WIDTH = 960
 const DEFAULT_SLIDE_HEIGHT = 540
@@ -49,6 +51,8 @@ const LANDSCAPE_PRINT_MAX_HEIGHT = 680
 const PORTRAIT_PRINT_MAX_WIDTH = 680
 const PORTRAIT_PRINT_MAX_HEIGHT = 960
 const MAX_PRINT_SLIDE_HEIGHT_WITH_NOTES = 440
+const PRESENTATION_SLIDE_PRINT_PAGE_MARGIN = '0.4in'
+const PRESENTATION_NOTES_PRINT_PAGE_MARGIN = '0.45in'
 const BASE_PRINT_READY_TIMEOUT_MS = 2000
 const PRINT_BATCH_READY_TIMEOUT_MS = 1000
 const PER_SLIDE_PRINT_READY_TIMEOUT_MS = 250
@@ -75,16 +79,31 @@ export function resolvePrintOrientation(
   return slideHeight > slideWidth ? 'portrait' : 'landscape'
 }
 
+export function buildPresentationPrintPageRuleCss(
+  orientation: PresentationPrintOrientation,
+  includeNotes: boolean,
+): string {
+  if (includeNotes) {
+    return `@page { size: portrait; margin: ${PRESENTATION_NOTES_PRINT_PAGE_MARGIN}; }`
+  }
+  return `@page { size: ${orientation}; margin: ${PRESENTATION_SLIDE_PRINT_PAGE_MARGIN}; }`
+}
+
 export function computePrintScale(
   slideWidth: number,
   slideHeight: number,
   maxHeightOverride?: number,
+  maxWidthOverride?: number,
 ): number {
   const orientation = resolvePrintOrientation(slideWidth, slideHeight)
-  const maxWidth = orientation === 'portrait' ? PORTRAIT_PRINT_MAX_WIDTH : LANDSCAPE_PRINT_MAX_WIDTH
-  const maxHeight = maxHeightOverride ?? (
-    orientation === 'portrait' ? PORTRAIT_PRINT_MAX_HEIGHT : LANDSCAPE_PRINT_MAX_HEIGHT
-  )
+  const defaultMaxWidth = orientation === 'portrait'
+    ? PORTRAIT_PRINT_MAX_WIDTH
+    : LANDSCAPE_PRINT_MAX_WIDTH
+  const defaultMaxHeight = orientation === 'portrait'
+    ? PORTRAIT_PRINT_MAX_HEIGHT
+    : LANDSCAPE_PRINT_MAX_HEIGHT
+  const maxWidth = maxWidthOverride ?? defaultMaxWidth
+  const maxHeight = maxHeightOverride ?? defaultMaxHeight
   const scaleX = maxWidth / slideWidth
   const scaleY = maxHeight / slideHeight
   const scale = Math.min(scaleX, scaleY)
@@ -131,6 +150,7 @@ export function createPresentationPrintController(
 ): PresentationPrintController {
   const batchSize = normalizeBatchSize(options.batchSize)
   let printRoot: HTMLDivElement | null = null
+  let printPageStyleEl: HTMLStyleElement | null = null
   let slideHandles: SlideHandle[] = []
   let mountedSlideCount = 0
   let pendingReady: Promise<void> | null = null
@@ -217,12 +237,26 @@ export function createPresentationPrintController(
       slideWidth,
       slideHeight,
       includeNotes ? MAX_PRINT_SLIDE_HEIGHT_WITH_NOTES : undefined,
+      includeNotes ? PORTRAIT_NOTES_PRINT_MAX_WIDTH : undefined,
     )
     const scaledWidth = Math.round(slideWidth * scale * 100) / 100
     const scaledHeight = Math.round(slideHeight * scale * 100) / 100
     const aspectRatio = slideWidth / slideHeight
 
     const mediaCleanup = captureMediaCleanup(viewer)
+
+    if (printPageStyleEl) {
+      printPageStyleEl.remove()
+      printPageStyleEl = null
+    }
+    const pageStyleEl = document.createElement('style')
+    pageStyleEl.setAttribute(PRESENTATION_PRINT_PAGE_RULES_ATTR, 'true')
+    pageStyleEl.textContent = buildPresentationPrintPageRuleCss(orientation, includeNotes)
+    const styleHost = document.head ?? document.documentElement
+    if (styleHost) {
+      styleHost.appendChild(pageStyleEl)
+      printPageStyleEl = pageStyleEl
+    }
 
     const root = document.createElement('div')
     root.className = includeNotes
@@ -411,6 +445,12 @@ export function createPresentationPrintController(
     printRoot = null
     if (root) {
       root.remove()
+    }
+
+    const styleEl = printPageStyleEl
+    printPageStyleEl = null
+    if (styleEl) {
+      styleEl.remove()
     }
 
     const mediaCleanup = pendingMediaCleanup
