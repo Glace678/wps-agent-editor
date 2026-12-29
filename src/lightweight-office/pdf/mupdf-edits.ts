@@ -149,13 +149,43 @@ export function undoJournalOperation(
   return { batchRolledBack }
 }
 
+export type PdfWritePermission = 'annotate' | 'edit' | 'assemble'
+
+const WRITE_PERMISSION_ERRORS: Record<PdfWritePermission, { code: string; message: string }> = {
+  annotate: {
+    code: 'annotation-denied',
+    message: 'This PDF does not permit annotation changes',
+  },
+  edit: {
+    code: 'edit-denied',
+    message: 'This PDF does not permit content modifications',
+  },
+  assemble: {
+    code: 'assemble-denied',
+    message: 'This PDF does not permit page assembly or structural changes',
+  },
+}
+
 export function withOperation(
   state: OpenDocumentState,
   name: string,
   operation: () => void,
+  requiredPermission: PdfWritePermission | readonly PdfWritePermission[] = 'annotate',
 ): void {
-  if (!state.journalEnabled || !state.document.hasPermission('annotate')) {
-    throw new PdfWorkerError('annotation-denied', 'This PDF does not permit annotation changes')
+  const required: readonly PdfWritePermission[] = Array.isArray(requiredPermission)
+    ? requiredPermission
+    : [requiredPermission]
+  if (required.length === 0) {
+    if (!state.journalEnabled) {
+      throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
+    }
+  } else {
+    for (const permission of required) {
+      if (!state.journalEnabled || !state.document.hasPermission(permission)) {
+        const denied = WRITE_PERMISSION_ERRORS[permission]
+        throw new PdfWorkerError(denied.code, denied.message)
+      }
+    }
   }
   const canReadJournal = !state.journalBatchOperationOpen && typeof state.document.getJournal === 'function'
   const previousJournal = canReadJournal
@@ -906,6 +936,9 @@ export function mergePdf(
   data: ArrayBuffer,
   insertAt?: number,
 ): void {
+  if (!state.document.hasPermission('assemble')) {
+    throw new PdfWorkerError('assemble-denied', 'This PDF does not allow assembling or merging pages')
+  }
   if (!(data instanceof ArrayBuffer) || data.byteLength === 0) {
     throw new PdfWorkerError('invalid-pdf', 'The PDF file to merge is empty or invalid')
   }
@@ -924,8 +957,18 @@ export function mergePdf(
     )
   }
   try {
-    if (sourceDoc.needsPassword()) {
+    const needsPassword = sourceDoc.needsPassword()
+    const encryption = needsPassword
+      ? undefined
+      : sourceDoc.getMetaData(mupdf.Document.META_ENCRYPTION)?.trim().toLowerCase()
+    if (needsPassword || (encryption && encryption !== 'none')) {
       throw new PdfWorkerError('password-required', 'Encrypted PDFs cannot be merged directly')
+    }
+    if (!sourceDoc.hasPermission('copy') || !sourceDoc.hasPermission('assemble')) {
+      throw new PdfWorkerError(
+        'copy-not-permitted',
+        'This PDF does not allow copying or assembling pages for merge',
+      )
     }
     const sourceCount = sourceDoc.countPages()
     if (sourceCount <= 0) {
