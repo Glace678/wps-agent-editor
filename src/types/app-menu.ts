@@ -2,6 +2,7 @@ export const APP_MENU_ACTIONS = [
   'open-file',
   'open-folder',
   'save',
+  'save-as',
   'print',
   'quit',
   'undo',

@@ -5,14 +5,22 @@ import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
 import type { Sheet } from '@fortune-sheet/core'
 import {
+  LANDSCAPE_PRINTABLE_WIDTH_PX,
+  MIN_PRINT_FIT_SCALE,
+  PORTRAIT_PRINTABLE_WIDTH_PX,
   buildExcelPrintHtml,
   buildExcelPrintModel,
+  buildExcelPrintPageRuleCss,
   createExcelPrintController,
   createExcelPrintElement,
   escapeHtml,
   sanitizeCssColor,
   sanitizeCssFontFamily,
+  sanitizeRasterImageDataUri,
 } from '../src/lightweight-office/excel-print'
+
+const PNG_1X1_DATA_URI =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -291,6 +299,132 @@ async function main() {
     }
   }
 
+  // 5b. Async WebView window.print() keeps print DOM alive past 2000ms, ignores early focus jitter,
+  //     cleans up immediately on afterprint, and restores on post-grace focus/visibility return.
+  {
+    const dom = new JSDOM('<!doctype html><html><body><div id="root">app</div></body></html>')
+    const prior = ['window', 'document', 'HTMLElement', 'Event'].map((k) => [
+      k,
+      Object.getOwnPropertyDescriptor(globalThis, k),
+    ] as const)
+    let printCalls = 0
+    const rafCallbacks: Array<() => void> = []
+    let nextRafId = 1
+    let printMediaMatches = false
+    let visibilityState: DocumentVisibilityState = 'hidden'
+
+    Object.defineProperty(dom.window.document, 'visibilityState', {
+      configurable: true,
+      get: () => visibilityState,
+    })
+
+    Object.assign(globalThis, {
+      window: dom.window,
+      document: dom.window.document,
+      HTMLElement: dom.window.HTMLElement,
+      Event: dom.window.Event,
+    })
+    Object.assign(dom.window, {
+      print: () => {
+        printCalls += 1
+      },
+      requestAnimationFrame: (cb: () => void) => {
+        rafCallbacks.push(cb)
+        return nextRafId++
+      },
+      cancelAnimationFrame: () => {},
+      matchMedia: (query: string) => ({
+        matches: query === 'print' ? printMediaMatches : false,
+        media: query,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
+    })
+
+    const sheet: Sheet = {
+      name: 'AsyncBudget',
+      data: [[{ v: 'Revenue', m: 'Revenue' }, { v: 99, m: '99' }]],
+    }
+
+    const defaultController = createExcelPrintController({
+      getActiveSheet: () => sheet,
+    })
+    const focusController = createExcelPrintController({
+      getActiveSheet: () => sheet,
+      focusGraceMs: 40,
+    })
+
+    try {
+      // Default timeout must keep .excel-print-document mounted for >= 2000ms during async print preview.
+      defaultController.triggerPrint()
+      rafCallbacks.shift()?.()
+      assert.equal(printCalls, 1)
+
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.ok(
+        dom.window.document.querySelector('.excel-print-document'),
+        'early focus event within grace window must not remove .excel-print-document',
+      )
+
+      await new Promise((resolve) => setTimeout(resolve, 1950))
+      assert.ok(
+        dom.window.document.querySelector('.excel-print-document'),
+        'async window.print() must preserve .excel-print-document after 2000ms',
+      )
+
+      dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+      assert.equal(
+        dom.window.document.querySelector('.excel-print-document'),
+        null,
+        'afterprint must immediately remove .excel-print-document',
+      )
+      defaultController.dispose()
+
+      // Post-grace visibilitychange / focus recovery cleans up only when visible and not in print media.
+      focusController.triggerPrint()
+      rafCallbacks.shift()?.()
+      assert.equal(printCalls, 2)
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.ok(dom.window.document.querySelector('.excel-print-document'))
+
+      await new Promise((resolve) => setTimeout(resolve, 70))
+      visibilityState = 'hidden'
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+      assert.ok(
+        dom.window.document.querySelector('.excel-print-document'),
+        'hidden visibilitychange must not remove .excel-print-document',
+      )
+
+      printMediaMatches = true
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.ok(
+        dom.window.document.querySelector('.excel-print-document'),
+        'focus while matchMedia("print") is active must not remove .excel-print-document',
+      )
+
+      printMediaMatches = false
+      visibilityState = 'visible'
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+      assert.equal(
+        dom.window.document.querySelector('.excel-print-document'),
+        null,
+        'visible visibilitychange after grace period must clean up .excel-print-document',
+      )
+    } finally {
+      defaultController.dispose()
+      focusController.dispose()
+      for (const [k, desc] of prior) {
+        if (desc) {
+          Object.defineProperty(globalThis, k, desc)
+        } else {
+          delete (globalThis as Record<string, unknown>)[k]
+        }
+      }
+      dom.window.close()
+    }
+  }
+
   // 6. Structural PRT-01 guards: wiring in LightweightDocumentEditor, ExcelEditor, and src/index.css.
   {
     const docEditorSrc = fs.readFileSync(
@@ -335,6 +469,440 @@ async function main() {
       /\.excel-print-document[\s\S]*?visibility:\s*visible\s*!important/,
       '.excel-print-document must explicitly override body * visibility: hidden',
     )
+    assert.match(
+      mediaPrintBlock,
+      /\.excel-print-table\s+thead[\s\S]*?display:\s*table-header-group/,
+      '@media print must repeat .excel-print-table thead across pages',
+    )
+    assert.match(
+      mediaPrintBlock,
+      /\.excel-print-sheet-stage\s*\{[^}]*display:\s*block\s*;[^}]*width:\s*100%/,
+      '.excel-print-sheet-stage must use display: block and width: 100% to prevent Chromium LayoutNG page-1 push',
+    )
+    assert.doesNotMatch(
+      mediaPrintBlock,
+      /\.excel-print-sheet-stage\s*\{[^}]*display:\s*inline-block/,
+      '.excel-print-sheet-stage must not use display: inline-block',
+    )
+    assert.ok(
+      mediaPrintBlock.includes('.excel-print-images'),
+      '@media print must style .excel-print-images overlay layer',
+    )
+    assert.ok(
+      mediaPrintBlock.includes('.excel-print-image'),
+      '@media print must style .excel-print-image elements',
+    )
+  }
+
+  // 7. Filter-only hidden rows (`sheet.filter[*].rowhidden`) and cell-level null border clearing.
+  {
+    const sheet: Sheet = {
+      name: 'FilterAndBorders',
+      celldata: [
+        { r: 0, c: 0, v: { v: 'Dept', m: 'Dept' } },
+        { r: 1, c: 0, v: { v: 'HiddenByActiveFilter', m: 'HiddenByActiveFilter' } },
+        { r: 2, c: 0, v: { v: 'VisibleRowClearedBorder', m: 'VisibleRowClearedBorder' } },
+        { r: 3, c: 0, v: { v: 'VisibleBecauseInactiveFilter', m: 'VisibleBecauseInactiveFilter' } },
+      ],
+      filter: {
+        '0': {
+          optionstate: true,
+          rowhidden: { '1': 0 },
+        },
+        '1': {
+          optionstate: false,
+          rowhidden: { '3': 0 },
+        },
+      } as unknown as Sheet['filter'],
+      config: {
+        borderInfo: [
+          {
+            rangeType: 'range',
+            borderType: 'border-all',
+            style: 1,
+            color: '#111827',
+            range: [{ row: [0, 3], column: [0, 0] }],
+          },
+          // Full 4-side null clear on (2, 0) must erase all borders from the range entry.
+          {
+            rangeType: 'cell',
+            value: {
+              row_index: 2,
+              col_index: 0,
+              t: null,
+              r: null,
+              b: null,
+              l: null,
+            },
+          },
+          // Partial null clear on (3, 0) must erase only bottom border while keeping top/left/right.
+          {
+            rangeType: 'cell',
+            value: {
+              row_index: 3,
+              col_index: 0,
+              b: null,
+            },
+          },
+        ],
+      },
+    }
+
+    const { html, model } = buildExcelPrintHtml(sheet)
+    assert.equal(model.renderedRows, 3, 'row 1 hidden only in active sheet.filter must be excluded')
+    assert.ok(!html.includes('HiddenByActiveFilter'))
+    assert.ok(html.includes('VisibleRowClearedBorder'))
+    assert.ok(html.includes('VisibleBecauseInactiveFilter'), 'inactive filter (optionstate: false) must not hide rows')
+
+    const clearedCell = model.rows[1].cells[0]
+    assert.equal(clearedCell.row, 2)
+    assert.equal(clearedCell.style.borders, undefined, 'all-null cell border entry must clear prior range borders')
+
+    const partialCell = model.rows[2].cells[0]
+    assert.equal(partialCell.row, 3)
+    assert.equal(partialCell.style.borders?.bottom, undefined, 'explicit null side must clear bottom border')
+    assert.ok(partialCell.style.borders?.top, 'non-null sides must remain intact')
+
+    const dom = new JSDOM('<!doctype html><html><body></body></html>')
+    const { element } = createExcelPrintElement(sheet, dom.window.document)
+    const tds = Array.from(element.querySelectorAll('td'))
+    assert.equal(tds.length, 3)
+    assert.equal(tds[1].textContent, 'VisibleRowClearedBorder')
+    assert.equal(tds[1].style.borderTop, '')
+    assert.equal(tds[1].style.borderRight, '')
+    assert.equal(tds[1].style.borderBottom, '')
+    assert.equal(tds[1].style.borderLeft, '')
+    assert.equal(tds[2].style.borderBottom, '')
+    assert.ok(tds[2].style.borderTop.length > 0)
+    dom.window.close()
+  }
+
+  // 8. Rich text inline spans (`cell.ct.s`), frozen header `<thead>`, floating raster `<img>`, merges & number formats.
+  {
+    assert.equal(sanitizeRasterImageDataUri(PNG_1X1_DATA_URI), PNG_1X1_DATA_URI)
+    assert.equal(sanitizeRasterImageDataUri('data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='), undefined)
+    assert.equal(sanitizeRasterImageDataUri('javascript:alert(1)'), undefined)
+
+    const sheet: Sheet = {
+      name: 'ExecutiveReport',
+      frozen: { type: 'both', range: { row_focus: 0, column_focus: 0 } },
+      celldata: [
+        { r: 0, c: 0, v: { v: 'Region', m: 'Region', bl: 1, bg: '#F1F5F9' } },
+        { r: 0, c: 1, v: { v: 'Highlights', m: 'Highlights', bl: 1, bg: '#F1F5F9' } },
+        { r: 0, c: 2, v: { v: 'Total', m: 'Total', bl: 1, bg: '#F1F5F9' } },
+        { r: 1, c: 0, v: { v: 'APAC', m: 'APAC', mc: { r: 1, c: 0, rs: 2, cs: 1 } } },
+        {
+          r: 1,
+          c: 1,
+          v: {
+            v: 'Q1 <Alert> OK',
+            m: 'Q1 <Alert> OK',
+            ct: {
+              fa: 'General',
+              t: 'inlineStr',
+              s: [
+                { v: 'Q1 ', bl: 1, fc: '#1D4ED8', fs: 11, ff: 'Calibri' },
+                { v: '<Alert>', it: 1, un: 1, fc: '#DC2626' },
+                { v: ' OK', fc: 'red; background:url(javascript:alert(1))' },
+              ],
+            },
+          },
+        },
+        { r: 1, c: 2, v: { v: 1234.5, m: '$1,234.50', ct: { fa: '$#,##0.00', t: 'n' } } },
+        { r: 2, c: 1, v: { v: 'Follow-up', m: 'Follow-up' } },
+        { r: 2, c: 2, v: { v: 980, m: '$980.00', ct: { fa: '$#,##0.00', t: 'n' } } },
+      ],
+      config: {
+        merge: { '1_0': { r: 1, c: 0, rs: 2, cs: 1 } },
+        columnlen: { '0': 100, '1': 160, '2': 100 },
+        rowlen: { '0': 28, '1': 24, '2': 24 },
+      },
+      images: [
+        {
+          id: 'logo_ok',
+          left: 100,
+          top: 28,
+          width: 80,
+          height: 24,
+          src: PNG_1X1_DATA_URI,
+        },
+        {
+          id: 'svg_blocked',
+          left: 10,
+          top: 10,
+          width: 40,
+          height: 40,
+          src: 'data:image/svg+xml;base64,PHN2Zy8+',
+        },
+      ],
+    }
+
+    const { html, model } = buildExcelPrintHtml(sheet)
+    assert.equal(model.frozenHeaderRowCount, 1, 'frozen row 0 must be placed in <thead>')
+    assert.equal(model.images.length, 1, 'only valid raster data:image/ URI should be rendered')
+    assert.deepEqual(
+      {
+        leftPx: model.images[0].leftPx,
+        topPx: model.images[0].topPx,
+        widthPx: model.images[0].widthPx,
+        heightPx: model.images[0].heightPx,
+      },
+      { leftPx: 100, topPx: 28, widthPx: 80, heightPx: 24 },
+    )
+    assert.ok(html.includes('<thead><tr style="height:28px">'), 'HTML must emit <thead> for frozen header row')
+    assert.ok(html.includes('<tbody><tr style="height:24px">'), 'HTML must emit <tbody> for body rows')
+    assert.ok(html.includes('rowspan="2"'), 'merged cells must be preserved alongside <thead>')
+    assert.ok(html.includes('$1,234.50'), 'formatted numbers must be preserved')
+    assert.ok(html.includes('color:#1D4ED8'), 'rich text run color must be rendered on <span>')
+    assert.ok(html.includes('color:#DC2626'), 'second rich text run color must be rendered on <span>')
+    assert.ok(html.includes('&lt;Alert&gt;'), 'rich text run content must be HTML-escaped')
+    assert.ok(!html.includes('javascript:'), 'malicious rich text color must be stripped')
+    assert.ok(html.includes('<img class="excel-print-image"'), 'HTML must render safe <img> element')
+    assert.ok(!html.includes('image/svg+xml'), 'SVG data URIs must be rejected')
+
+    const dom = new JSDOM('<!doctype html><html><body></body></html>')
+    const { element } = createExcelPrintElement(sheet, dom.window.document)
+    assert.equal(element.querySelectorAll('thead tr').length, 1)
+    assert.equal(element.querySelectorAll('tbody tr').length, 2)
+    const richSpans = element.querySelectorAll('tbody tr:first-child td:nth-child(2) span')
+    assert.equal(richSpans.length, 3)
+    assert.equal(richSpans[0].textContent, 'Q1 ')
+    assert.equal(richSpans[1].textContent, '<Alert>')
+    assert.equal(richSpans[2].textContent, ' OK')
+    assert.equal((richSpans[2] as HTMLElement).style.color, '', 'invalid CSS color must not be applied on DOM span')
+    const imgs = element.querySelectorAll('img.excel-print-image')
+    assert.equal(imgs.length, 1)
+    assert.equal(imgs[0].getAttribute('src'), PNG_1X1_DATA_URI)
+    assert.equal((imgs[0] as HTMLElement).style.left, '100px')
+    assert.equal((imgs[0] as HTMLElement).style.top, '28px')
+    dom.window.close()
+
+    // Cross-boundary merge guard: a rowspan crossing the frozen boundary falls back to <tbody>.
+    const crossMergeModel = buildExcelPrintModel({
+      name: 'CrossBoundaryMerge',
+      frozen: { type: 'row', range: { row_focus: 0, column_focus: 0 } },
+      celldata: [
+        { r: 0, c: 0, v: { v: 'SpanningHeader', m: 'SpanningHeader', mc: { r: 0, c: 0, rs: 2, cs: 1 } } },
+        { r: 0, c: 1, v: { v: 'ColB', m: 'ColB' } },
+        { r: 1, c: 1, v: { v: 'ValB', m: 'ValB' } },
+      ],
+      config: {
+        merge: { '0_0': { r: 0, c: 0, rs: 2, cs: 1 } },
+      },
+    })
+    assert.equal(crossMergeModel.frozenHeaderRowCount, 0, 'cross-boundary rowspan must not split into <thead>')
+
+    // Truncation safety: images completely beyond truncated bounds are skipped cleanly.
+    const truncatedModel = buildExcelPrintModel(
+      {
+        name: 'TruncatedImages',
+        data: Array.from({ length: 10 }, (_, r) =>
+          Array.from({ length: 4 }, (_, c) => ({ v: `R${r}C${c}`, m: `R${r}C${c}` })),
+        ),
+        images: [
+          { id: 'in_range', left: 0, top: 0, width: 50, height: 19, src: PNG_1X1_DATA_URI },
+          { id: 'out_of_range', left: 0, top: 150, width: 50, height: 20, src: PNG_1X1_DATA_URI },
+        ],
+      },
+      { maxCells: 8 },
+    )
+    assert.equal(truncatedModel.truncated, true)
+    assert.equal(truncatedModel.renderedRows, 2)
+    assert.equal(truncatedModel.images.length, 1)
+    assert.equal(truncatedModel.images[0].id, 'in_range')
+
+    // Hidden leading rows/columns & custom sheet defaults: visible-track image coordinates must map onto visible cells.
+    const hiddenLeadModel = buildExcelPrintModel({
+      name: 'HiddenLeadImage',
+      defaultColWidth: 100,
+      defaultRowHeight: 30,
+      config: {
+        rowhidden: { '0': 0 },
+        colhidden: { '0': 1 },
+      },
+      data: [
+        [{ v: 'H0' }, { v: 'H1' }],
+        [{ v: 'H2' }, { v: 'Visible', m: 'Visible' }],
+      ],
+      images: [
+        { id: 'after_hidden', left: 0, top: 0, width: 50, height: 15, src: PNG_1X1_DATA_URI },
+      ],
+    })
+    assert.equal(hiddenLeadModel.renderedRows, 1)
+    assert.equal(hiddenLeadModel.renderedCols, 1)
+    assert.equal(hiddenLeadModel.images.length, 1)
+    assert.equal(hiddenLeadModel.images[0].id, 'after_hidden')
+    assert.equal(hiddenLeadModel.images[0].leftPx, 0)
+    assert.equal(hiddenLeadModel.images[0].topPx, 0)
+    assert.equal(hiddenLeadModel.images[0].widthPx, 50)
+    assert.equal(hiddenLeadModel.images[0].heightPx, 15)
+  }
+
+  // 9. Wide-sheet auto-landscape @page injection, explicit portrait lock, and unified fitScale scaling.
+  {
+    const colCount = 18
+    const colWidth = 80
+    const columnlen: Record<string, number> = {}
+    for (let c = 0; c < colCount; c += 1) {
+      columnlen[String(c)] = colWidth
+    }
+
+    const wideSheet: Sheet = {
+      name: 'Wide18Cols',
+      data: [
+        Array.from({ length: colCount }, (_, c) => ({
+          v: `Col${c + 1}`,
+          m: `Col${c + 1}`,
+          fs: 12,
+        })),
+        Array.from({ length: colCount }, (_, c) => ({
+          v: `Val${c + 1}`,
+          m: `Val${c + 1}`,
+          fs: 10,
+        })),
+        Array.from({ length: colCount }, (_, c) => ({
+          v: `Row3_${c + 1}`,
+          m: `Row3_${c + 1}`,
+        })),
+      ],
+      config: {
+        columnlen,
+        rowlen: { '0': 28, '1': 24, '2': 24 },
+      },
+      images: [
+        {
+          id: 'col10_img',
+          left: 10 * colWidth,
+          top: 28,
+          width: 120,
+          height: 48,
+          src: PNG_1X1_DATA_URI,
+        },
+      ],
+    }
+
+    const { html, model } = buildExcelPrintHtml(wideSheet)
+    const expectedTotalWidth = colCount * colWidth
+    const expectedFitScale = LANDSCAPE_PRINTABLE_WIDTH_PX / expectedTotalWidth
+
+    assert.equal(model.pageOrientation, 'landscape', 'wide sheet without explicit orientation must switch to landscape')
+    assert.equal(model.totalTableWidthPx, expectedTotalWidth)
+    assert.ok(
+      Math.abs(model.fitScale - expectedFitScale) < 1e-6,
+      `fitScale (${model.fitScale}) must match landscape printable width / totalTableWidthPx (${expectedFitScale})`,
+    )
+    assert.equal(
+      buildExcelPrintPageRuleCss(model),
+      '@page { size: landscape; margin: 0.4in; }',
+      'landscape model must emit landscape @page CSS rule',
+    )
+    assert.equal(model.columnWidthsPx.length, colCount)
+    assert.ok(
+      model.scaledTableWidthPx <= LANDSCAPE_PRINTABLE_WIDTH_PX + 1,
+      `scaled table width (${model.scaledTableWidthPx}) must fit within landscape printable width`,
+    )
+
+    const expectedColWidth = Math.round(colWidth * expectedFitScale * 100) / 100
+    assert.equal(model.columnWidthsPx[0], expectedColWidth)
+    assert.equal(model.rows[0].heightPx, Math.round(28 * expectedFitScale * 100) / 100)
+    assert.equal(model.rows[0].cells[0].style.fontSize, `${Math.round(12 * expectedFitScale * 100) / 100}pt`)
+    assert.ok(html.includes('table-layout:fixed'), 'scaled wide table must use table-layout:fixed')
+    assert.ok(html.includes(`width:${model.scaledTableWidthPx}px`), 'scaled wide table must declare explicit width')
+
+    assert.equal(model.images.length, 1)
+    const scaledCol10Start = model.columnWidthsPx
+      .slice(0, 10)
+      .reduce<number>((sum, w) => sum + (w ?? 0), 0)
+    assert.ok(
+      Math.abs(model.images[0].leftPx - scaledCol10Start) < 0.5,
+      `col-10 image leftPx (${model.images[0].leftPx}) must align with scaled col 10 start (${scaledCol10Start})`,
+    )
+    assert.ok(
+      Math.abs(model.images[0].topPx - (model.rows[0].heightPx ?? 0)) < 0.5,
+      `image topPx (${model.images[0].topPx}) must align with scaled row 0 height (${model.rows[0].heightPx})`,
+    )
+    assert.ok(
+      Math.abs(model.images[0].widthPx - 120 * expectedFitScale) < 1,
+      `image widthPx (${model.images[0].widthPx}) must scale by fitScale`,
+    )
+    assert.ok(
+      Math.abs(model.images[0].heightPx - 48 * expectedFitScale) < 1,
+      `image heightPx (${model.images[0].heightPx}) must scale by fitScale`,
+    )
+    assert.ok(
+      model.images[0].leftPx + model.images[0].widthPx <= model.scaledTableWidthPx + 0.5,
+      'scaled col-10 image must remain inside scaled table width',
+    )
+
+    // Controller must inject <style data-excel-print-page-rules="true"> on beforeprint and remove it on afterprint.
+    const dom = new JSDOM('<!doctype html><html><head></head><body><div id="root">app</div></body></html>')
+    Object.assign(globalThis, {
+      window: dom.window,
+      document: dom.window.document,
+      HTMLElement: dom.window.HTMLElement,
+      Event: dom.window.Event,
+    })
+    const controller = createExcelPrintController({
+      getActiveSheet: () => wideSheet,
+      fallbackRestoreMs: 25,
+    })
+    try {
+      dom.window.dispatchEvent(new dom.window.Event('beforeprint'))
+      const injectedStyle = dom.window.document.querySelector('style[data-excel-print-page-rules="true"]')
+      assert.ok(injectedStyle, 'wide sheet beforeprint must inject @page landscape style element')
+      assert.equal(injectedStyle.textContent, '@page { size: landscape; margin: 0.4in; }')
+
+      dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+      assert.equal(
+        dom.window.document.querySelector('style[data-excel-print-page-rules="true"]'),
+        null,
+        'afterprint must unload injected @page style element',
+      )
+    } finally {
+      controller.dispose()
+      dom.window.close()
+    }
+
+    // Explicit portrait lock must be respected and ultra-wide tables must clamp fitScale at MIN_PRINT_FIT_SCALE (0.45).
+    const ultraWidePortraitSheet: Sheet & { pageSetup: { orientation: 'portrait' } } = {
+      name: 'LockedPortraitUltraWide',
+      pageSetup: { orientation: 'portrait' },
+      data: [
+        Array.from({ length: 25 }, (_, c) => ({ v: `C${c}`, m: `C${c}` })),
+      ],
+      config: {
+        columnlen: Object.fromEntries(Array.from({ length: 25 }, (_, c) => [String(c), 80])),
+      },
+    }
+    const lockedModel = buildExcelPrintModel(ultraWidePortraitSheet)
+    assert.equal(lockedModel.pageOrientation, 'portrait', 'explicit pageSetup.orientation=portrait must not switch to landscape')
+    assert.equal(buildExcelPrintPageRuleCss(lockedModel), null, 'portrait sheet must not emit landscape @page rule')
+    assert.equal(lockedModel.totalTableWidthPx, 2000)
+    assert.ok(PORTRAIT_PRINTABLE_WIDTH_PX / 2000 < MIN_PRINT_FIT_SCALE)
+    assert.equal(lockedModel.fitScale, MIN_PRINT_FIT_SCALE, 'fitScale must clamp at minimum readable floor 0.45')
+
+    const portraitDom = new JSDOM('<!doctype html><html><head></head><body><div id="root">app</div></body></html>')
+    Object.assign(globalThis, {
+      window: portraitDom.window,
+      document: portraitDom.window.document,
+      HTMLElement: portraitDom.window.HTMLElement,
+      Event: portraitDom.window.Event,
+    })
+    const portraitController = createExcelPrintController({
+      getActiveSheet: () => ultraWidePortraitSheet,
+      fallbackRestoreMs: 25,
+    })
+    try {
+      portraitDom.window.dispatchEvent(new portraitDom.window.Event('beforeprint'))
+      assert.equal(
+        portraitDom.window.document.querySelector('style[data-excel-print-page-rules="true"]'),
+        null,
+        'explicit portrait sheet must not inject landscape @page style element',
+      )
+    } finally {
+      portraitController.dispose()
+      portraitDom.window.close()
+    }
   }
 
   console.log('excel print controller & table generator: ok')
