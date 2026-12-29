@@ -88,7 +88,7 @@ export function parentDirectory(value: string, windows: boolean): string | null 
     return index < 0 ? null : path.slice(0, index) || '/'
   }
   const path = value.replace(/\//g, '\\')
-  const root = /^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+(?:\\|$))/i.exec(path)?.[0]
+  const root = /^(?:\\\\\?\\UNC\\[^\\]+\\[^\\]+(?:\\|$)|\\\\\?\\[a-z]:\\|[a-z]:\\|\\\\[^\\]+\\[^\\]+(?:\\|$))/i.exec(path)?.[0]
   if (!root) return null
   const base = root.endsWith('\\') ? root : root + '\\'
   const parts = path.slice(root.length).split('\\').filter(Boolean)
