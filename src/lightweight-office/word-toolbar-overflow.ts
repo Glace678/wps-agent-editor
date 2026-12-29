@@ -112,9 +112,23 @@ export function installWordToolbarOverflowPolicy(toolbar: SuperToolbarLike | nul
   let groupGap = DEFAULT_GROUP_GAP
   let overflowSlotWidth = DEFAULT_OVERFLOW_SLOT_WIDTH
   let orderedItems: ToolbarItemLike[] = []
+  let orderedNames = new Set<string>()
+  let measuredSideWrappers: Array<{ name: string; width: number }> = []
+  let uncountedSideWidth = 0
+  let lastWidthHost: HTMLElement | null = null
+  let lastToolbarWidthVar = ''
   let overflowControl: ToolbarItemLike | null = null
   let emittingChange = false
   let rebuilding = false
+
+  const recomputeUncountedSideWidth = () => {
+    let total = 0
+    for (const entry of measuredSideWrappers) {
+      if (entry.name && orderedNames.has(entry.name)) continue
+      total += entry.width
+    }
+    uncountedSideWidth = total
+  }
 
   const toolbarRow = (): HTMLElement | null => {
     const container = toolbar.toolbarContainer
@@ -133,7 +147,11 @@ export function installWordToolbarOverflowPolicy(toolbar: SuperToolbarLike | nul
 
   const measureRenderedToolbar = () => {
     const row = toolbarRow()
-    if (!row) return
+    if (!row) {
+      measuredSideWrappers = []
+      uncountedSideWidth = 0
+      return
+    }
 
     const rowStyle = getComputedStyle(row)
     const measuredPadding = numericStyle(rowStyle.paddingLeft) + numericStyle(rowStyle.paddingRight)
@@ -144,14 +162,33 @@ export function installWordToolbarOverflowPolicy(toolbar: SuperToolbarLike | nul
     const measuredOverflowSlot = center ? numericStyle(getComputedStyle(center).paddingRight) : 0
     if (measuredOverflowSlot > 0) overflowSlotWidth = measuredOverflowSlot
 
+    const wrapperWidths = new Map<HTMLElement, { name: string; width: number }>()
     for (const wrapper of row.querySelectorAll<HTMLElement>('.sd-toolbar-item-ctn')) {
       const name = readWrapperItemName(wrapper)
       const cs = getComputedStyle(wrapper)
       const width = wrapper.getBoundingClientRect().width + numericStyle(cs.marginLeft) + numericStyle(cs.marginRight)
+      wrapperWidths.set(wrapper, { name, width })
       if (name && width > 0) {
         measuredItemWidths.set(name, width)
       }
     }
+
+    const sideWrappers: Array<{ name: string; width: number }> = []
+    for (const wrapper of row.querySelectorAll<HTMLElement>(
+      ":scope > [data-toolbar-position='left'] .sd-toolbar-item-ctn, :scope > [data-toolbar-position='right'] .sd-toolbar-item-ctn",
+    )) {
+      const measured = wrapperWidths.get(wrapper)
+      if (measured) {
+        sideWrappers.push(measured)
+      } else {
+        const name = readWrapperItemName(wrapper)
+        const cs = getComputedStyle(wrapper)
+        const width = wrapper.getBoundingClientRect().width + numericStyle(cs.marginLeft) + numericStyle(cs.marginRight)
+        sideWrappers.push({ name, width })
+      }
+    }
+    measuredSideWrappers = sideWrappers
+    recomputeUncountedSideWidth()
   }
 
   const rebuildCompleteItemSet = () => {
@@ -184,7 +221,8 @@ export function installWordToolbarOverflowPolicy(toolbar: SuperToolbarLike | nul
       const item = byName.get(name)
       return item ? [item] : []
     }).concat(extras)
-
+    orderedNames = new Set(orderedItems.map(itemName))
+    recomputeUncountedSideWidth()
   }
 
   const repartition = (force = false): boolean => {
@@ -192,10 +230,14 @@ export function installWordToolbarOverflowPolicy(toolbar: SuperToolbarLike | nul
     if (!available || orderedItems.length === 0) return false
     const widthHost = toolbar.toolbarContainer ?? toolbarRow()?.parentElement
     if (widthHost) {
-      widthHost.style.setProperty('--word-toolbar-width', `${Math.max(180, Math.floor(available - 16))}px`)
+      const nextWidthVar = `${Math.max(180, Math.floor(available - 16))}px`
+      if (widthHost !== lastWidthHost || nextWidthVar !== lastToolbarWidthVar) {
+        widthHost.style.setProperty('--word-toolbar-width', nextWidthVar)
+        lastWidthHost = widthHost
+        lastToolbarWidthVar = nextWidthVar
+      }
     }
 
-    const orderedNames = new Set(orderedItems.map(itemName))
     const widths = orderedItems.map((item) => (
       measuredItemWidths.get(itemName(item))
       ?? FALLBACK_ITEM_WIDTHS[itemName(item)]
@@ -205,14 +247,8 @@ export function installWordToolbarOverflowPolicy(toolbar: SuperToolbarLike | nul
     // Only subtract side-group items that are NOT already counted inside
     // orderedItems; subtracting the full left/right group widths double-counted
     // undo/redo/zoom/tracking (~190px) and left a wide empty gap before "...".
-    const uncountedSideWidth = Array.from(toolbarRow()?.querySelectorAll<HTMLElement>(
-      ":scope > [data-toolbar-position='left'] .sd-toolbar-item-ctn, :scope > [data-toolbar-position='right'] .sd-toolbar-item-ctn",
-    ) ?? []).reduce((sum, wrapper) => {
-      const name = readWrapperItemName(wrapper)
-      if (name && orderedNames.has(name)) return sum
-      const cs = getComputedStyle(wrapper)
-      return sum + wrapper.getBoundingClientRect().width + numericStyle(cs.marginLeft) + numericStyle(cs.marginRight)
-    }, 0)
+    // Cached during measureRenderedToolbar / rebuildCompleteItemSet to avoid
+    // write-then-read forced synchronous reflows during sidebar drags.
     const fullBudget = Math.max(0, available - rowHorizontalPadding - uncountedSideWidth - groupGap * 2)
     const needsOverflow = totalWidth > fullBudget + WIDTH_EPSILON
     const budget = Math.max(0, fullBudget - (needsOverflow ? overflowSlotWidth : 0))
