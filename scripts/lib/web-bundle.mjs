@@ -4,6 +4,10 @@ import { gzipSync } from 'node:zlib'
 import { readFile, readdir } from 'node:fs/promises'
 import path from 'node:path'
 
+export function fail(message) {
+  throw new Error(`[web-bundle] ${message}`)
+}
+
 export async function readJson(file) {
   return JSON.parse(await readFile(file, 'utf8'))
 }
@@ -21,47 +25,50 @@ export async function listFiles(directory, prefix = '') {
 
 // Walk the chunk-import graph from the entry to find every initial chunk.
 // Structural validation of the contract is expected to have run first.
-export function collectInitialChunks(contract, fail) {
+export function collectInitialChunks(contract, onFail = fail) {
   const initialChunks = new Set()
   const pending = [contract.entry]
   while (pending.length > 0) {
     const fileName = pending.pop()
     if (initialChunks.has(fileName)) continue
     const chunk = contract.chunks[fileName]
-    if (!chunk) fail(`Missing chunk metadata for ${fileName}`)
+    if (!chunk) onFail(`Missing chunk metadata for ${fileName}`)
     initialChunks.add(fileName)
     pending.push(...chunk.imports)
   }
   return initialChunks
 }
 
-export function makePathResolver({ outputRoot, outputFileSet }, fail) {
+export function makePathResolver({ outputRoot, outputFileSet }, onFail = fail) {
   // Resolve a manifest/contract-relative path and confirm it stays inside
   // outputRoot and is one of the emitted files. Rejects ../ traversal,
   // backslash escapes, and absolute paths reading a file outside the bundle.
   return function resolveBundlePath(relative, label) {
-    if (typeof relative !== 'string' || !relative) fail(`${label} must be a non-empty string path`)
+    if (typeof relative !== 'string' || !relative) onFail(`${label} must be a non-empty string path`)
     const resolved = path.resolve(outputRoot, relative)
     const rel = path.relative(outputRoot, resolved)
     if (rel.startsWith('..') || path.isAbsolute(rel)) {
-      fail(`${label} escapes the output root: ${relative}`)
+      onFail(`${label} escapes the output root: ${relative}`)
     }
     const posix = rel.split(path.sep).join('/')
     if (!outputFileSet.has(posix)) {
-      fail(`${label} does not correspond to an emitted file: ${relative}`)
+      onFail(`${label} does not correspond to an emitted file: ${relative}`)
     }
     return posix
   }
 }
 
 // Build the initial-file set (entry + manifest css/assets of initial chunks).
-export function collectInitialFiles({ manifest, contract, outputFileSet, resolveBundlePath }, fail) {
-  const initialChunks = collectInitialChunks(contract, fail)
+export function collectInitialFiles(
+  { manifest, contract, initialChunks, resolveBundlePath },
+  onFail = fail,
+) {
+  const chunks = initialChunks ?? collectInitialChunks(contract, onFail)
   const initialFiles = new Set(['index.html'])
-  for (const fileName of initialChunks) initialFiles.add(fileName)
+  for (const fileName of chunks) initialFiles.add(fileName)
   for (const descriptor of Object.values(manifest)) {
-    if (typeof descriptor !== 'object' || descriptor === null) fail('manifest entries must be objects')
-    if (!initialChunks.has(descriptor.file)) continue
+    if (typeof descriptor !== 'object' || descriptor === null) onFail('manifest entries must be objects')
+    if (!chunks.has(descriptor.file)) continue
     resolveBundlePath(descriptor.file, 'manifest entry file')
     for (const file of descriptor.css ?? []) initialFiles.add(resolveBundlePath(file, 'manifest css'))
     for (const file of descriptor.assets ?? []) initialFiles.add(resolveBundlePath(file, 'manifest asset'))

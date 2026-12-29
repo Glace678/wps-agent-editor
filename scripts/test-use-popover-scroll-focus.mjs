@@ -149,6 +149,7 @@ async function withPopoverHarness(fn) {
         createElement('input', {
           id: 'search',
           ref: (node) => { popover.initialFocusRef.current = node },
+          onKeyDown: popover.keyboard.onSearchKeyDown,
         }),
         createElement(
           'div',
@@ -420,6 +421,45 @@ await runTest('close(true) followed by unmount cancels pending focus restoration
       h.raf.flush()
     })
     assert.equal(h.triggerFocusCalls.length, 0, 'unmounted popover must not restore focus')
+  })
+})
+
+await runTest('keyboard.onSearchKeyDown ignores ArrowDown during IME composition and focuses option 0 when not composing', async () => {
+  await withPopoverHarness(async (h) => {
+    await h.openPopover()
+    const doc = h.dom.window.document
+    const search = doc.getElementById('search')
+    const opt1 = doc.getElementById('opt-1')
+    assert.ok(search, 'search input should be mounted')
+    assert.ok(opt1, 'first option should be mounted')
+    assert.equal(doc.activeElement?.id, 'search', 'search input should start focused')
+
+    const dispatchKey = (key, opts = {}) => {
+      const ev = new h.dom.window.KeyboardEvent('keydown', {
+        key,
+        bubbles: true,
+        cancelable: true,
+        isComposing: opts.isComposing ?? false,
+      })
+      if (typeof opts.keyCode === 'number') {
+        Object.defineProperty(ev, 'keyCode', { value: opts.keyCode })
+      }
+      search.dispatchEvent(ev)
+    }
+
+    await act(async () => {
+      dispatchKey('ArrowDown', { isComposing: true, keyCode: 40 })
+      dispatchKey('ArrowDown', { isComposing: false, keyCode: 229 })
+      search.dispatchEvent(new h.dom.window.Event('compositionstart', { bubbles: true }))
+      dispatchKey('ArrowDown', { isComposing: false, keyCode: 40 })
+    })
+    assert.equal(doc.activeElement?.id, 'search', 'composing ArrowDown must keep focus in search input')
+
+    await act(async () => {
+      search.dispatchEvent(new h.dom.window.Event('compositionend', { bubbles: true }))
+      dispatchKey('ArrowDown', { isComposing: false, keyCode: 40 })
+    })
+    assert.equal(doc.activeElement?.id, 'opt-1', 'non-composing ArrowDown must move focus to option 0')
   })
 })
 

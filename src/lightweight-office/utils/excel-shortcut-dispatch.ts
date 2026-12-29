@@ -1,3 +1,4 @@
+import { isImeComposing } from '@/lib/ime'
 import { getActiveExcelCellEditor } from './excel-cell-editor'
 
 /**
@@ -102,7 +103,7 @@ export function shouldIgnoreExcelShortcutEvent(
   isEditingCell?: boolean,
 ): boolean {
   if (event.defaultPrevented) return true
-  if (event.isComposing || event.keyCode === 229) return true
+  if (isImeComposing(event)) return true
 
   const target = event.target
   if (!(target instanceof Node) || !shell.contains(target)) return true
