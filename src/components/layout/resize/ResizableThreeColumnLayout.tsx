@@ -108,6 +108,53 @@ function getPanelVisualElements(panel: HTMLElement): PanelVisualElements {
   }
 }
 
+const PANEL_FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ')
+
+function findFirstFocusable(container: HTMLElement | null): HTMLElement | null {
+  if (!container) return null
+  const candidates = container.querySelectorAll<HTMLElement>(PANEL_FOCUSABLE_SELECTOR)
+  for (const candidate of candidates) {
+    const hiddenAncestor = candidate.closest('[hidden], [inert], [aria-hidden="true"]')
+    if (hiddenAncestor && container.contains(hiddenAncestor)) continue
+    return candidate
+  }
+  return null
+}
+
+function syncPanelInert(
+  contentEl: HTMLElement | null,
+  railEl: HTMLElement | null,
+  isCollapsed: boolean,
+): void {
+  const hiddenEl = isCollapsed ? contentEl : railEl
+  const visibleEl = isCollapsed ? railEl : contentEl
+
+  if (visibleEl) {
+    visibleEl.inert = false
+  }
+
+  const activeElement = document.activeElement
+  if (hiddenEl && activeElement instanceof HTMLElement && hiddenEl.contains(activeElement)) {
+    const nextTarget = findFirstFocusable(visibleEl)
+    if (nextTarget) {
+      nextTarget.focus({ preventScroll: true })
+    } else {
+      activeElement.blur()
+    }
+  }
+
+  if (hiddenEl) {
+    hiddenEl.inert = true
+  }
+}
+
 function setPanelVisualTransition(
   elements: PanelVisualElements,
   durationMs: number | null,
@@ -194,6 +241,10 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
   const containerRef = useRef<HTMLDivElement>(null)
   const leftPanelRef = useRef<HTMLElement>(null)
   const rightPanelRef = useRef<HTMLElement>(null)
+  const leftContentRef = useRef<HTMLDivElement>(null)
+  const leftRailRef = useRef<HTMLDivElement>(null)
+  const rightContentRef = useRef<HTMLDivElement>(null)
+  const rightRailRef = useRef<HTMLDivElement>(null)
   const centerPanelRef = useRef<HTMLElement>(null)
   const activeResizeCleanupRef = useRef<(() => void) | null>(null)
   const postDragCleanupFrameRef = useRef<number | null>(null)
@@ -578,20 +629,13 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
     [getLimits, persistCollapse, persistSizes],
   )
 
-  const setLeftCompactSize = useCallback(() => {
-    const { maxLeft } = getLimits()
-    const compactWidth = clamp(LEFT_COMPACT_RESTORE_WIDTH, MIN_LEFT_WIDTH, maxLeft)
-    const nextSizes = { ...sizesRef.current, left: compactWidth }
-
-    sizesRef.current = nextSizes
-    setSizes(nextSizes)
-    persistSizes(nextSizes)
-  }, [getLimits, persistSizes])
-
-  const setRightCompactSize = useCallback(() => {
-    const { maxRight } = getLimits()
-    const compactWidth = clamp(RIGHT_COMPACT_RESTORE_WIDTH, MIN_RIGHT_WIDTH, maxRight)
-    const nextSizes = { ...sizesRef.current, right: compactWidth }
+  const setCompactSize = useCallback((side: 'left' | 'right') => {
+    const { maxLeft, maxRight } = getLimits()
+    const targetWidth = side === 'left' ? LEFT_COMPACT_RESTORE_WIDTH : RIGHT_COMPACT_RESTORE_WIDTH
+    const minWidth = side === 'left' ? MIN_LEFT_WIDTH : MIN_RIGHT_WIDTH
+    const maxWidth = side === 'left' ? maxLeft : maxRight
+    const compactWidth = clamp(targetWidth, minWidth, maxWidth)
+    const nextSizes = { ...sizesRef.current, [side]: compactWidth }
 
     sizesRef.current = nextSizes
     setSizes(nextSizes)
@@ -599,14 +643,14 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
   }, [getLimits, persistSizes])
 
   const expandLeftCompact = useCallback(() => {
-    setLeftCompactSize()
+    setCompactSize('left')
     expandLeft()
-  }, [expandLeft, setLeftCompactSize])
+  }, [expandLeft, setCompactSize])
 
   const expandRightCompact = useCallback(() => {
-    setRightCompactSize()
+    setCompactSize('right')
     expandRight()
-  }, [expandRight, setRightCompactSize])
+  }, [expandRight, setCompactSize])
 
   /** 键盘微调面板宽度：delta 为像素增量（Home/End 传 ±Infinity 夹到边界）。 */
   const nudgePanelWidth = useCallback((side: 'left' | 'right', delta: number) => {
@@ -639,9 +683,9 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
       case 'ArrowRight': {
         event.preventDefault()
         // 左栏：右键加宽、左键收窄；右栏相反。
-        const direction = side === 'left'
-          ? (event.key === 'ArrowRight' ? 1 : -1)
-          : (event.key === 'ArrowLeft' ? 1 : -1)
+        const isExpanding = (side === 'left' && event.key === 'ArrowRight')
+          || (side === 'right' && event.key === 'ArrowLeft')
+        const direction = isExpanding ? 1 : -1
         nudgePanelWidth(side, direction * step)
         break
       }
@@ -700,6 +744,11 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
     return () => observer.disconnect()
   }, [getLimits])
 
+  useEffect(() => {
+    syncPanelInert(leftContentRef.current, leftRailRef.current, collapsed.left)
+    syncPanelInert(rightContentRef.current, rightRailRef.current, collapsed.right)
+  }, [collapsed.left, collapsed.right])
+
   return (
     <div ref={containerRef} className="flex min-h-0 flex-1 overflow-hidden">
       <section
@@ -717,6 +766,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
         data-collapsed={collapsed.left || undefined}
       >
         <div
+          ref={leftContentRef}
           data-panel-content
           className={`h-full transition-opacity [transition-duration:120ms] ease-out ${
             collapsed.left
@@ -731,6 +781,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
           {leftContent}
         </div>
         <div
+          ref={leftRailRef}
           data-panel-collapsed-rail
           className={`absolute inset-0 transition-opacity [transition-duration:120ms] ease-out ${
             collapsed.left
@@ -762,7 +813,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
         }}
         onKeyDown={makeHandleKeyDown('left')}
         value={collapsed.left ? COLLAPSED_PANEL_WIDTH : sizes.left}
-        min={MIN_LEFT_WIDTH}
+        min={collapsed.left ? COLLAPSED_PANEL_WIDTH : MIN_LEFT_WIDTH}
         max={maxLeft}
       />
 
@@ -795,7 +846,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
         }}
         onKeyDown={makeHandleKeyDown('right')}
         value={collapsed.right ? COLLAPSED_PANEL_WIDTH : sizes.right}
-        min={MIN_RIGHT_WIDTH}
+        min={collapsed.right ? COLLAPSED_PANEL_WIDTH : MIN_RIGHT_WIDTH}
         max={maxRight}
       />
 
@@ -814,6 +865,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
         data-collapsed={collapsed.right || undefined}
       >
         <div
+          ref={rightContentRef}
           data-panel-content
           className={`h-full transition-opacity [transition-duration:120ms] ease-out ${
             collapsed.right
@@ -828,6 +880,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
           {rightContent}
         </div>
         <div
+          ref={rightRailRef}
           data-panel-collapsed-rail
           className={`absolute inset-0 transition-opacity [transition-duration:120ms] ease-out ${
             collapsed.right
