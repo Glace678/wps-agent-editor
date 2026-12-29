@@ -244,11 +244,61 @@ function runVolatileSuite(label: string, core: CoreModule): void {
   // Non-volatile unrelated formulas must not be unnecessarily recomputed on unrelated edits.
   assert.equal(cellVal(ctx, 0, 7), 'STALE_LITERAL', `${label}: quoted literal not treated as volatile`)
   assert.equal(cellVal(ctx, 1, 0), 999, `${label}: unrelated non-volatile =1+1 untouched`)
+
+  // Verify persistent reverseDepIndex tracks volatileKeys and subsequent unrelated edits re-trigger RAND()
+  const reverseIdx = (ctx.formulaCache as unknown as { reverseDepIndex?: { volatileKeys?: Set<string> } }).reverseDepIndex
+  assert.ok(reverseIdx?.volatileKeys instanceof Set, `${label}: reverseDepIndex.volatileKeys should be populated`)
+  assert.equal(reverseIdx.volatileKeys.has(`r0c1i${sheetId}`), true, `${label}: NOW() in volatileKeys`)
+  assert.equal(reverseIdx.volatileKeys.has(`r0c5i${sheetId}`), true, `${label}: RAND() in volatileKeys`)
+  assert.equal(reverseIdx.volatileKeys.has(`r1c0i${sheetId}`), false, `${label}: non-volatile not in volatileKeys`)
+
+  // Force recalc parity on deterministic TODAY() and dependent E1=C1+7
+  const prevToday = cellVal(ctx, 0, 2)
+  const prevTodayDep = cellVal(ctx, 0, 4)
+  editAndRecalc(core, ctx, sheetId, 0, 0, 99, true)
+  assert.equal(cellVal(ctx, 0, 2), prevToday, `${label}: TODAY() incremental matches isForce=true`)
+  assert.equal(cellVal(ctx, 0, 4), prevTodayDep, `${label}: E1=C1+7 incremental matches isForce=true`)
+}
+
+function runUpdateCellCycleSuite(label: string, core: CoreModule): void {
+  const { ctx } = mountSheet(core, [
+    { r: 0, c: 0, f: '=B1+1', v: 11 },
+    { r: 0, c: 1, v: 10 },
+  ])
+  ctx.allowEdit = true
+
+  let lastHookNewVal: unknown = null
+  ctx.hooks = {
+    afterUpdateCell(_r: number, _c: number, _oldVal: unknown, newVal: unknown) {
+      lastHookNewVal = newVal
+    },
+  }
+
+  // Step 1: Introduce cycle via updateCell(B1, "=A1+1") -> must immediately detect cycle on both A1 and B1.
+  core.updateCell(ctx, 0, 1, null, '=A1+1')
+  assert.equal(cellVal(ctx, 0, 0), '#REF!', `${label}: updateCell cycle creation must mark A1 as #REF!`)
+  assert.equal(cellVal(ctx, 0, 1), '#REF!', `${label}: updateCell cycle creation must mark B1 as #REF!`)
+  assert.equal(ctx.formulaCache.execFunctionGlobalData, null, `${label}: execFunctionGlobalData cleared after cycle creation`)
+
+  // Step 2: Break cycle via updateCell(B1, "20") -> A1 must immediately recover to 21.
+  core.updateCell(ctx, 0, 1, null, '20')
+  assert.equal(cellVal(ctx, 0, 1), 20, `${label}: B1 updated to literal 20`)
+  assert.equal(cellVal(ctx, 0, 0), 21, `${label}: updateCell cycle break must immediately recover A1 to 21`)
+  assert.equal(ctx.formulaCache.execFunctionGlobalData, null, `${label}: execFunctionGlobalData cleared after cycle break`)
+
+  // Verify self-cycle creation and recovery via updateCell.
+  core.updateCell(ctx, 2, 0, null, '=A3+1')
+  assert.equal(cellVal(ctx, 2, 0), '#REF!', `${label}: self-cycle via updateCell must mark A3 as #REF!`)
+  core.updateCell(ctx, 2, 0, null, '42')
+  assert.equal(cellVal(ctx, 2, 0), 42, `${label}: self-cycle break via updateCell restores literal`)
+  assert.equal(lastHookNewVal, null, `${label}: afterUpdateCell is deferred via setTimeout`)
 }
 
 function main(): void {
   runCycleSuite('esm', esmCore)
   runCycleSuite('cjs', cjsCore)
+  runUpdateCellCycleSuite('esm', esmCore)
+  runUpdateCellCycleSuite('cjs', cjsCore)
   runVolatileSuite('esm', esmCore)
   runVolatileSuite('cjs', cjsCore)
   console.log('test-excel-formula-cycles-and-volatile passed')
