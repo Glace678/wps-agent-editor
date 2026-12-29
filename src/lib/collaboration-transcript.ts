@@ -6,6 +6,9 @@ import type {
   CollaborationMode,
 } from '@/types/agent'
 import { resolveAgentIdentity, type AgentIdentity } from './agent-model'
+import { stripToolFences, stripToolFencesLive } from './tool-fence-sanitizer'
+
+export { stripToolFences, stripToolFencesLive }
 
 /** A right-aligned bubble: the user task that started the collaboration. */
 export interface TaskTranscriptItem {
@@ -50,6 +53,8 @@ export type SystemLineKey =
   | 'toolInvoked'
   | 'documentApplied'
   | 'documentRejected'
+  | 'approvalRequired'
+  | 'runPaused'
   | 'runComplete'
   | 'runCancelled'
   | 'conflict'
@@ -73,6 +78,8 @@ const SYSTEM_LINE_KEYS: readonly SystemLineKey[] = [
   'toolInvoked',
   'documentApplied',
   'documentRejected',
+  'approvalRequired',
+  'runPaused',
   'runComplete',
   'runCancelled',
   'conflict',
@@ -100,40 +107,84 @@ type InternalItem =
   | (DelegationTranscriptItem & { hidden?: boolean })
   | (SystemTranscriptItem & { hidden?: boolean })
 
-const TOOL_BLOCK = /```tool[\s\S]*?```/gi
 const OPERATION_PHASE_PREFIX = /^(?:start|stream|message|question|answer|complete):/
 const OPERATION_FINALIZE_SUFFIX = /:(?:stripped|limit)$/
 const OPERATION_ROUND_OR_FINALIZE_SUFFIX = /:(?:\d+|stripped|limit)$/
 
 const MAX_SANITIZE_CACHE_ENTRIES = 2048
+const MAX_SANITIZE_CACHE_BYTES = 512 * 1024
+const MAX_LIVE_SANITIZE_CACHE_BYTES = 256 * 1024
+
+interface StringCacheEntry {
+  value: string
+  bytes: number
+  lastAccessedAt: number
+}
 
 interface StringCache {
-  get(key: string): string | undefined
-  set(key: string, value: string): void
+  get(key: string, now?: number): string | undefined
+  set(key: string, value: string, now?: number): void
+  evictIdle(maxAgeMs: number, now?: number): number
   clear(): void
 }
 
-function createBoundedStringCache(maxEntries = MAX_SANITIZE_CACHE_ENTRIES): StringCache {
-  const cache = new Map<string, string>()
+function estimateStringCacheEntryBytes(key: string, value: string): number {
+  return (key.length + value.length) * 2
+}
+
+function createBoundedStringCache(
+  maxEntries = MAX_SANITIZE_CACHE_ENTRIES,
+  maxBytes = MAX_SANITIZE_CACHE_BYTES,
+): StringCache {
+  const entryCap = Math.max(0, Math.floor(maxEntries))
+  const byteCap = Math.max(0, Math.floor(maxBytes))
+  const cache = new Map<string, StringCacheEntry>()
+  let totalBytes = 0
+
   return {
-    get(key) {
+    get(key, now = Date.now()) {
       const hit = cache.get(key)
       if (hit === undefined) return undefined
+      hit.lastAccessedAt = now
       cache.delete(key)
       cache.set(key, hit)
-      return hit
+      return hit.value
     },
-    set(key, value) {
-      if (cache.has(key)) {
+    set(key, value, now = Date.now()) {
+      const entryBytes = estimateStringCacheEntryBytes(key, value)
+      const existing = cache.get(key)
+      if (existing !== undefined) {
         cache.delete(key)
-      } else if (cache.size >= maxEntries) {
-        const oldest = cache.keys().next().value
-        if (oldest !== undefined) cache.delete(oldest)
+        totalBytes -= existing.bytes
       }
-      cache.set(key, value)
+      if (entryCap <= 0 || byteCap <= 0 || entryBytes > byteCap) {
+        return
+      }
+      while (cache.size >= entryCap || totalBytes + entryBytes > byteCap) {
+        const oldest = cache.entries().next().value
+        if (oldest === undefined) break
+        const [oldestKey, oldestEntry] = oldest
+        cache.delete(oldestKey)
+        totalBytes -= oldestEntry.bytes
+      }
+      cache.set(key, { value, bytes: entryBytes, lastAccessedAt: now })
+      totalBytes += entryBytes
+    },
+    evictIdle(maxAgeMs, now = Date.now()) {
+      let evicted = 0
+      for (const [key, entry] of cache) {
+        if (now - entry.lastAccessedAt >= maxAgeMs) {
+          cache.delete(key)
+          totalBytes -= entry.bytes
+          evicted += 1
+        }
+      }
+      if (cache.size === 0) totalBytes = 0
+      return evicted
     },
     clear() {
       cache.clear()
+      totalBytes = 0
     },
   }
 }
@@ -168,63 +219,6 @@ function getInvocationBaseKey(normalizedKey: string): string | undefined {
   if (!OPERATION_ROUND_OR_FINALIZE_SUFFIX.test(normalizedKey)) return undefined
   const base = normalizedKey.replace(OPERATION_ROUND_OR_FINALIZE_SUFFIX, '')
   return base || undefined
-}
-
-/**
- * Model outputs contain raw ```tool fences (delegation/document calls). Strip
- * them from bubble text: the delegation card and system lines already show the
- * action. Returns '' when the message was only a tool call.
- */
-export function stripToolFences(text: string): string {
-  return text
-    .replace(TOOL_BLOCK, '')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
-}
-
-/**
- * True when a fence info string identifies a (possibly half-emitted) tool
- * fence: "tool", or a partial prefix typed mid-stream such as "t"/"to"/"too".
- */
-function isToolLikeFenceTag(tag: string): boolean {
-  return tag.length > 0 && ('tool'.startsWith(tag) || tag.startsWith('tool'))
-}
-
-/**
- * After complete ```tool blocks are removed, drop only an *unclosed* tool fence
- * that is still streaming. A normal, still-open Markdown code fence (e.g. an
- * unclosed ```python) must stay visible — it is not a tool call.
- */
-function stripUnclosedToolFenceLive(text: string): string {
-  const lines = text.split('\n')
-  let openTag: string | null = null
-  let openIndex = -1
-  for (let i = 0; i < lines.length; i++) {
-    if (!/^\s*```/.test(lines[i])) continue
-    if (openTag === null) {
-      openTag = lines[i].replace(/^\s*```/, '').trim()
-      openIndex = i
-    } else {
-      // A closing fence balances the currently open one.
-      openTag = null
-      openIndex = -1
-    }
-  }
-  if (openTag === null) return text
-  // Unterminated fence at EOF: hide only when it is a (partial) tool fence.
-  return isToolLikeFenceTag(openTag) ? lines.slice(0, openIndex).join('\n') : text
-}
-
-/**
- * Streaming variant: frames are accumulated and a ```tool block may be only
- * half-emitted (open fence, partial "tool" prefix). Hides the unfinished tool
- * tail so raw fence syntax never flashes in the live bubble, while leaving
- * ordinary Markdown code fences visible.
- */
-export function stripToolFencesLive(text: string): string {
-  const closed = stripToolFences(text)
-  return stripUnclosedToolFenceLive(closed).trim()
 }
 
 /**
@@ -778,6 +772,16 @@ const TRANSCRIPT_HANDLERS: Partial<
   'agent-tool': onAgentTool,
   'document-operation-applied': onDocumentOperationApplied,
   'document-operation-rejected': onDocumentOperationRejected,
+  'approval-required': (event, ctx) => {
+    const agent = event.agentName || event.agentId || ''
+    const detail = event.content?.trim() || event.operationId || ''
+    ctx.pushSystem('approvalRequired', 'warning', { agent, detail })
+  },
+  'run-paused': (event, ctx) => {
+    if (event.phase === 'resumed') return
+    const agent = event.agentName || event.agentId || ''
+    ctx.pushSystem('runPaused', 'info', { agent })
+  },
   handoff: onHandoff,
   conflict: onConflict,
   'run-complete': onRunComplete,
@@ -825,12 +829,20 @@ export function buildCollaborationTranscript(
   return materializeVisibleTranscript(ctx.items, false)
 }
 
+export interface CollaborationTranscriptBuilderOptions {
+  maxSanitizeCacheEntries?: number
+  maxSanitizeCacheBytes?: number
+  maxLiveSanitizeCacheBytes?: number
+}
+
 export interface CollaborationTranscriptBuilder {
   update(
     events: AgentCollaborationEvent[],
     agents: AgentConfig[],
     mode: CollaborationMode,
   ): TranscriptItem[]
+  evictIdleCaches(maxAgeMs: number, now?: number): number
+  clearCaches(): void
   reset(): void
 }
 
@@ -878,11 +890,17 @@ function canUpdateStreamInPlace(
  * back to a full rebuild on truncation (`events-truncated`) or prefix reset.
  */
 export function createCollaborationTranscriptBuilder(
-  maxSanitizeCacheEntries = MAX_SANITIZE_CACHE_ENTRIES,
+  optionsOrMaxEntries: number | CollaborationTranscriptBuilderOptions = MAX_SANITIZE_CACHE_ENTRIES,
 ): CollaborationTranscriptBuilder {
-  const fenceCache = createBoundedStringCache(maxSanitizeCacheEntries)
-  let lastLiveInput: string | undefined
-  let lastLiveOutput = ''
+  const options = typeof optionsOrMaxEntries === 'number'
+    ? { maxSanitizeCacheEntries: optionsOrMaxEntries }
+    : optionsOrMaxEntries
+  const maxEntries = options.maxSanitizeCacheEntries ?? MAX_SANITIZE_CACHE_ENTRIES
+  const maxBytes = options.maxSanitizeCacheBytes ?? MAX_SANITIZE_CACHE_BYTES
+  const maxLiveBytes = options.maxLiveSanitizeCacheBytes ?? MAX_LIVE_SANITIZE_CACHE_BYTES
+
+  const fenceCache = createBoundedStringCache(maxEntries, maxBytes)
+  const liveFenceCache = createBoundedStringCache(maxEntries, maxLiveBytes)
 
   const sanitizers: TextSanitizers = {
     stripToolFences(text) {
@@ -893,10 +911,10 @@ export function createCollaborationTranscriptBuilder(
       return result
     },
     stripToolFencesLive(text) {
-      if (text === lastLiveInput) return lastLiveOutput
+      const cached = liveFenceCache.get(text)
+      if (cached !== undefined) return cached
       const result = stripToolFencesLive(text)
-      lastLiveInput = text
-      lastLiveOutput = result
+      liveFenceCache.set(text, result)
       return result
     },
   }
@@ -922,6 +940,7 @@ export function createCollaborationTranscriptBuilder(
     agents: AgentConfig[],
     mode: CollaborationMode,
   ): TranscriptItem[] => {
+    liveFenceCache.clear()
     const nextCtx = createTranscriptContext(agents, mode, sanitizers)
     for (const event of events) {
       TRANSCRIPT_HANDLERS[event.type]?.(event, nextCtx)
@@ -936,8 +955,25 @@ export function createCollaborationTranscriptBuilder(
     return prevVisible
   }
 
+  const reset = () => {
+    ctx = null
+    prevEventsRef = null
+    prevEventsSnapshot = []
+    prevAgents = null
+    prevMode = null
+    prevVisible = []
+    visibleIndexByKey = new Map()
+    fenceCache.clear()
+    liveFenceCache.clear()
+  }
+
   return {
     update(events, agents, mode) {
+      if (events.length === 0) {
+        reset()
+        return prevVisible
+      }
+
       if (
         ctx !== null
         && events === prevEventsRef
@@ -1022,17 +1058,13 @@ export function createCollaborationTranscriptBuilder(
       rebuildVisibleIndex(prevVisible)
       return prevVisible
     },
-    reset() {
-      ctx = null
-      prevEventsRef = null
-      prevEventsSnapshot = []
-      prevAgents = null
-      prevMode = null
-      prevVisible = []
-      visibleIndexByKey = new Map()
-      fenceCache.clear()
-      lastLiveInput = undefined
-      lastLiveOutput = ''
+    evictIdleCaches(maxAgeMs, now) {
+      return fenceCache.evictIdle(maxAgeMs, now) + liveFenceCache.evictIdle(maxAgeMs, now)
     },
+    clearCaches() {
+      fenceCache.clear()
+      liveFenceCache.clear()
+    },
+    reset,
   }
 }
