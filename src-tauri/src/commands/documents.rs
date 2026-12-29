@@ -299,6 +299,7 @@ fn save_document_response(history_warning: Option<String>) -> Value {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn save_binary_and_seed_cache(
     history: &crate::files::history::HistoryStore,
     agent_runtime: &crate::agents::runtime::AgentRuntime,
@@ -306,10 +307,109 @@ pub(crate) async fn save_binary_and_seed_cache(
     data: &[u8],
 ) -> AppResult<Option<String>> {
     let path_lock = crate::files::path_locks::path_lock(path);
-    let _save_guard = path_lock.lock().await;
+    let _save_guard = path_lock.lock_owned().await;
     let history_warning = history.write_with_snapshot(path, data).await?;
     converter::seed_word_cache(path, data).await;
     agent_runtime.evict_attachment_cache_for_path(path);
+    crate::documents::index::evict_document_index_for_path(path);
+    Ok(history_warning)
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveBaseline {
+    pub modified_at_ms: u64,
+    pub size: u64,
+}
+
+fn verify_save_baseline(
+    path: &Path,
+    expected_baseline: Option<SaveBaseline>,
+    force_overwrite: bool,
+) -> AppResult<()> {
+    if force_overwrite {
+        return Ok(());
+    }
+    let Some(expected) = expected_baseline else {
+        return Ok(());
+    };
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            let current_size = metadata.len();
+            let current_modified_at =
+                crate::files::operations::system_time_ms(metadata.modified().ok());
+            if current_size != expected.size || current_modified_at != expected.modified_at_ms {
+                return Err(AppError::new(
+                    crate::error::codes::FILE_CONFLICT,
+                    "File was modified externally since it was loaded",
+                )
+                .with_details(serde_json::json!({
+                    "modifiedAt": current_modified_at,
+                    "size": current_size,
+                    "exists": true,
+                })));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(AppError::new(
+            crate::error::codes::FILE_CONFLICT,
+            "File was deleted or moved externally since it was loaded",
+        )
+        .with_details(serde_json::json!({
+            "modifiedAt": 0,
+            "size": 0,
+            "exists": false,
+        }))),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn save_binary_with_grant_resolved(
+    files: &crate::files::FileServices,
+    agent_runtime: &crate::agents::runtime::AgentRuntime,
+    owner: &str,
+    grant_id: &str,
+    data: &[u8],
+    expected_baseline: Option<SaveBaseline>,
+    force_overwrite: bool,
+) -> AppResult<(Option<String>, PathBuf)> {
+    let path = files
+        .access
+        .resolve_grant(owner, grant_id, true, Some(false))?;
+    let path_lock = crate::files::path_locks::path_lock(&path);
+    let _save_guard = path_lock.lock_owned().await;
+    files
+        .access
+        .ensure_grant_active(owner, grant_id, &path, true, Some(false))?;
+    verify_save_baseline(&path, expected_baseline, force_overwrite)?;
+    let history_warning = files.history.write_with_snapshot(&path, data).await?;
+    converter::seed_word_cache(&path, data).await;
+    agent_runtime.evict_attachment_cache_for_path(&path);
+    crate::documents::index::evict_document_index_for_path(&path);
+    if let Err(error) = files
+        .access
+        .promote_save_dialog_to_current_document(owner, grant_id)
+    {
+        log::warn!(
+            "Failed to promote SaveDialog grant after binary save for {}: {}",
+            path.display(),
+            error
+        );
+    }
+    Ok((history_warning, path))
+}
+
+#[cfg(test)]
+pub(crate) async fn save_binary_with_grant(
+    files: &crate::files::FileServices,
+    agent_runtime: &crate::agents::runtime::AgentRuntime,
+    owner: &str,
+    grant_id: &str,
+    data: &[u8],
+) -> AppResult<Option<String>> {
+    let (history_warning, _) =
+        save_binary_with_grant_resolved(files, agent_runtime, owner, grant_id, data, None, false)
+            .await?;
     Ok(history_warning)
 }
 
@@ -320,20 +420,20 @@ pub async fn documents_save_binary(
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
     let data = raw_binary_body(request.body())?;
-    let (path, grant_id) = raw_request_path(&request, &state, window.label(), true)?;
-    let history_warning =
-        save_binary_and_seed_cache(&state.files.history, &state.agent_runtime, &path, data).await?;
-    if let Err(error) = state
-        .files
-        .access
-        .promote_save_dialog_to_current_document(window.label(), &grant_id)
-    {
-        log::warn!(
-            "Failed to promote SaveDialog grant after binary save for {}: {}",
-            path.display(),
-            error
-        );
-    }
+    let grant_id = raw_request_grant_id(&request)?;
+    let expected_baseline = raw_request_expected_baseline(&request)?;
+    let force_overwrite = raw_request_force_overwrite(&request)?;
+    let (history_warning, path) = save_binary_with_grant_resolved(
+        &state.files,
+        &state.agent_runtime,
+        window.label(),
+        grant_id,
+        data,
+        expected_baseline,
+        force_overwrite,
+    )
+    .await?;
+    state.notify_peer_windows_by_path(&window, &path, "save-binary", None);
     Ok(save_document_response(history_warning))
 }
 
@@ -359,7 +459,8 @@ async fn encode_text_bounded_async(
         .map_err(|error| AppError::internal(format!("Text encoding task failed: {error}")))?
 }
 
-async fn save_text_with_grant(
+#[allow(clippy::too_many_arguments)]
+async fn save_text_with_grant_resolved(
     files: &crate::files::FileServices,
     agent_runtime: &crate::agents::runtime::AgentRuntime,
     owner: &str,
@@ -367,25 +468,30 @@ async fn save_text_with_grant(
     grant_id: &str,
     text: String,
     encoding: String,
-) -> AppResult<Option<String>> {
+    expected_baseline: Option<SaveBaseline>,
+    force_overwrite: bool,
+) -> AppResult<(Option<String>, PathBuf)> {
     let resolved = files
         .access
         .resolve(owner, path, grant_id, true, Some(false))?;
-    let history_warning =
-        if encoding.eq_ignore_ascii_case("utf-8") || encoding.eq_ignore_ascii_case("utf8") {
-            validate_text_save_size(text.len() as u64, MAX_BINARY_IPC_BYTES)?;
-            files
-                .history
-                .write_with_snapshot_owned(&resolved, text.into_bytes())
-                .await?
-        } else {
-            let data = encode_text_bounded_async(text, encoding, MAX_BINARY_IPC_BYTES).await?;
-            files
-                .history
-                .write_with_snapshot_owned(&resolved, data)
-                .await?
-        };
+    let data = if encoding.eq_ignore_ascii_case("utf-8") || encoding.eq_ignore_ascii_case("utf8") {
+        validate_text_save_size(text.len() as u64, MAX_BINARY_IPC_BYTES)?;
+        text.into_bytes()
+    } else {
+        encode_text_bounded_async(text, encoding, MAX_BINARY_IPC_BYTES).await?
+    };
+    let path_lock = crate::files::path_locks::path_lock(&resolved);
+    let _save_guard = path_lock.lock_owned().await;
+    files
+        .access
+        .ensure_grant_active(owner, grant_id, &resolved, true, Some(false))?;
+    verify_save_baseline(&resolved, expected_baseline, force_overwrite)?;
+    let history_warning = files
+        .history
+        .write_with_snapshot_owned(&resolved, data)
+        .await?;
     agent_runtime.evict_attachment_cache_for_path(&resolved);
+    crate::documents::index::evict_document_index_for_path(&resolved);
     if let Err(error) = files
         .access
         .promote_save_dialog_to_current_document(owner, grant_id)
@@ -396,19 +502,47 @@ async fn save_text_with_grant(
             error
         );
     }
+    Ok((history_warning, resolved))
+}
+
+#[cfg(test)]
+pub(crate) async fn save_text_with_grant(
+    files: &crate::files::FileServices,
+    agent_runtime: &crate::agents::runtime::AgentRuntime,
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    text: String,
+    encoding: String,
+) -> AppResult<Option<String>> {
+    let (history_warning, _) = save_text_with_grant_resolved(
+        files,
+        agent_runtime,
+        owner,
+        path,
+        grant_id,
+        text,
+        encoding,
+        None,
+        false,
+    )
+    .await?;
     Ok(history_warning)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn documents_save_text(
     path: String,
     grant_id: String,
     text: String,
     encoding: String,
+    expected_baseline: Option<SaveBaseline>,
+    force_overwrite: Option<bool>,
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
-    let history_warning = save_text_with_grant(
+    let (history_warning, resolved) = save_text_with_grant_resolved(
         &state.files,
         &state.agent_runtime,
         window.label(),
@@ -416,8 +550,11 @@ pub async fn documents_save_text(
         &grant_id,
         text,
         encoding,
+        expected_baseline,
+        force_overwrite.unwrap_or(false),
     )
     .await?;
+    state.notify_peer_windows_by_path(&window, &resolved, "save-text", None);
     Ok(save_document_response(history_warning))
 }
 
@@ -457,41 +594,80 @@ where
     Ok(())
 }
 
+async fn set_current_file_in_state<F, Fut>(
+    state: &AppState,
+    owner: &str,
+    path: Option<String>,
+    grant_id: Option<String>,
+    seq: Option<u64>,
+    resolve: F,
+) -> AppResult<()>
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = AppResult<crate::files::models::GrantedPath>>,
+{
+    if state.is_window_files_seq_stale(owner, seq) {
+        return Ok(());
+    }
+    if let Some(path) = path {
+        let grant_id = grant_id.ok_or_else(|| AppError::denied("A file grant is required"))?;
+        let granted = match resolve(path, grant_id).await {
+            Ok(granted) => granted,
+            Err(error) => {
+                if state.is_window_files_seq_stale(owner, seq) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        state.set_window_current_file_with_seq(owner, Some(granted), seq);
+    } else {
+        state.set_window_current_file_with_seq(owner, None, seq);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn documents_set_current_file(
     path: Option<String>,
     grant_id: Option<String>,
+    seq: Option<u64>,
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
     let owner = window.label().to_owned();
     let app = window.app_handle().clone();
-    if let Some(path) = path {
-        let grant_id = grant_id.ok_or_else(|| AppError::denied("A file grant is required"))?;
-        let granted = tokio::task::spawn_blocking(move || {
-            let state = app.state::<AppState>();
-            let granted = resolve_current_file_grant(&state.files.access, &owner, &path, grant_id)?;
-            if let Err(error) = state
-                .files
-                .access
-                .promote_save_dialog_to_current_document(&owner, &granted.grant_id)
-            {
-                log::warn!(
-                    "Failed to promote SaveDialog grant for active file {}: {}",
-                    granted.path,
-                    error
-                );
-            }
-            Ok::<_, AppError>(granted)
-        })
-        .await
-        .map_err(|error| {
-            AppError::internal(format!("Current file validation task failed: {error}"))
-        })??;
-        state.set_window_current_file(window.label(), Some(granted));
-    } else {
-        state.set_window_current_file(window.label(), None);
-    }
+    set_current_file_in_state(
+        &state,
+        window.label(),
+        path,
+        grant_id,
+        seq,
+        move |path, grant_id| async move {
+            crate::commands::files::run_blocking_file_task(
+                "Current file validation task",
+                move || {
+                    let state = app.state::<AppState>();
+                    let granted =
+                        resolve_current_file_grant(&state.files.access, &owner, &path, grant_id)?;
+                    if let Err(error) = state
+                        .files
+                        .access
+                        .promote_save_dialog_to_current_document(&owner, &granted.grant_id)
+                    {
+                        log::warn!(
+                            "Failed to promote SaveDialog grant for active file {}: {}",
+                            granted.path,
+                            error
+                        );
+                    }
+                    Ok(granted)
+                },
+            )
+            .await
+        },
+    )
+    .await?;
     Ok(serde_json::json!({ "success": true }))
 }
 
@@ -504,37 +680,92 @@ pub async fn documents_evict_idle_caches(
     Ok(serde_json::json!({ "success": true }))
 }
 
-pub(crate) fn set_open_files_for_owner(
+fn resolve_open_files_grants(
+    access: &crate::files::access::AccessRegistry,
     owner: &str,
     files: Vec<crate::files::models::PathAccessRequest>,
-    state: &AppState,
-) -> AppResult<()> {
+) -> AppResult<Vec<crate::files::models::GrantedPath>> {
     let mut resolved_files = Vec::with_capacity(files.len());
     for request in files {
-        let resolved = state.files.access.resolve(
-            owner,
-            &request.path,
-            &request.grant_id,
-            false,
-            Some(false),
-        )?;
+        let resolved =
+            access.resolve(owner, &request.path, &request.grant_id, false, Some(false))?;
         ensure_file_can_be_opened(&resolved)?;
         resolved_files.push(crate::files::models::GrantedPath {
             path: crate::files::path_string(&resolved)?,
             grant_id: request.grant_id,
         });
     }
+    Ok(resolved_files)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn set_open_files_for_owner(
+    owner: &str,
+    files: Vec<crate::files::models::PathAccessRequest>,
+    state: &AppState,
+) -> AppResult<()> {
+    let resolved_files = resolve_open_files_grants(&state.files.access, owner, files)?;
     state.set_window_open_files(owner, resolved_files);
+    Ok(())
+}
+
+async fn set_open_files_in_state<F, Fut>(
+    state: &AppState,
+    owner: &str,
+    files: Vec<crate::files::models::PathAccessRequest>,
+    seq: Option<u64>,
+    resolve: F,
+) -> AppResult<()>
+where
+    F: FnOnce(Vec<crate::files::models::PathAccessRequest>) -> Fut,
+    Fut: std::future::Future<Output = AppResult<Vec<crate::files::models::GrantedPath>>>,
+{
+    if state.is_window_files_seq_stale(owner, seq) {
+        return Ok(());
+    }
+    let resolved_files = if files.is_empty() {
+        Vec::new()
+    } else {
+        match resolve(files).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                if state.is_window_files_seq_stale(owner, seq) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        }
+    };
+    state.set_window_open_files_with_seq(owner, resolved_files, seq);
     Ok(())
 }
 
 #[tauri::command]
 pub async fn documents_set_open_files(
     files: Vec<crate::files::models::PathAccessRequest>,
+    seq: Option<u64>,
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
-    set_open_files_for_owner(window.label(), files, &state)?;
+    let owner = window.label().to_owned();
+    let app = window.app_handle().clone();
+    set_open_files_in_state(
+        &state,
+        window.label(),
+        files,
+        seq,
+        move |files| async move {
+            crate::commands::files::run_blocking_file_task(
+                "Open files validation task",
+                move || {
+                    let state = app.state::<AppState>();
+                    resolve_open_files_grants(&state.files.access, &owner, files)
+                },
+            )
+            .await
+        },
+    )
+    .await?;
     Ok(serde_json::json!({ "success": true }))
 }
 
@@ -763,22 +994,56 @@ where
     }
 }
 
-fn raw_request_path(
-    request: &Request<'_>,
-    state: &AppState,
-    owner: &str,
-    write: bool,
-) -> AppResult<(PathBuf, String)> {
-    let grant_id = request
+fn raw_request_grant_id<'a>(request: &'a Request<'_>) -> AppResult<&'a str> {
+    request
         .headers()
         .get("x-wae-grant-id")
         .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| AppError::denied("An opaque file grant is required for binary access"))?;
-    let path = state
-        .files
-        .access
-        .resolve_grant(owner, grant_id, write, Some(false))?;
-    Ok((path, grant_id.to_owned()))
+        .ok_or_else(|| AppError::denied("An opaque file grant is required for binary access"))
+}
+
+fn raw_request_expected_baseline(request: &Request<'_>) -> AppResult<Option<SaveBaseline>> {
+    let modified_header = request.headers().get("x-wae-expected-modified-at");
+    let size_header = request.headers().get("x-wae-expected-size");
+    match (modified_header, size_header) {
+        (None, None) => Ok(None),
+        (Some(modified_raw), Some(size_raw)) => {
+            let modified_at_ms = modified_raw
+                .to_str()
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .ok_or_else(|| AppError::invalid("Invalid x-wae-expected-modified-at header"))?;
+            let size = size_raw
+                .to_str()
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .ok_or_else(|| AppError::invalid("Invalid x-wae-expected-size header"))?;
+            Ok(Some(SaveBaseline {
+                modified_at_ms,
+                size,
+            }))
+        }
+        _ => Err(AppError::invalid(
+            "Both x-wae-expected-modified-at and x-wae-expected-size headers are required together",
+        )),
+    }
+}
+
+fn raw_request_force_overwrite(request: &Request<'_>) -> AppResult<bool> {
+    let Some(raw) = request.headers().get("x-wae-force-overwrite") else {
+        return Ok(false);
+    };
+    let text = raw
+        .to_str()
+        .map_err(|_| AppError::invalid("Invalid x-wae-force-overwrite header"))?
+        .trim();
+    if text.eq_ignore_ascii_case("true") || text == "1" {
+        Ok(true)
+    } else if text.eq_ignore_ascii_case("false") || text == "0" || text.is_empty() {
+        Ok(false)
+    } else {
+        Err(AppError::invalid("Invalid x-wae-force-overwrite header"))
+    }
 }
 
 fn validate_text_save_size(size: u64, limit: u64) -> AppResult<()> {
@@ -1734,5 +1999,453 @@ mod tests {
         // Passing an empty list clears the window's open set.
         set_open_files_for_owner("win-b", Vec::new(), &state).unwrap();
         assert!(!state.is_file_open_in_other_window("win-a", &file_a));
+    }
+
+    #[tokio::test]
+    async fn set_current_file_drops_stale_seq_completing_after_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap(),
+        );
+        let file_a = temp.path().join("slow-a.txt");
+        tokio::fs::write(&file_a, b"alpha").await.unwrap();
+        let canonical_a = std::fs::canonicalize(&file_a).unwrap();
+        let grant_a = state
+            .files
+            .access
+            .grant_existing(
+                "win-1",
+                &canonical_a,
+                true,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let lock_free_during_resolve =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let state_slow = std::sync::Arc::clone(&state);
+        let lock_flag = std::sync::Arc::clone(&lock_free_during_resolve);
+        let path_a = grant_a.path.clone();
+        let grant_id_a = grant_a.grant_id.clone();
+
+        // Request 1: seq=1, Some(A) starts first but finishes late.
+        let slow_task = tokio::spawn(async move {
+            let state_for_resolver = std::sync::Arc::clone(&state_slow);
+            set_current_file_in_state(
+                &state_slow,
+                "win-1",
+                Some(path_a),
+                Some(grant_id_a),
+                Some(1),
+                move |path, grant_id| async move {
+                    let unlocked = state_for_resolver.current_files.try_lock().is_some();
+                    lock_flag.store(unlocked, std::sync::atomic::Ordering::SeqCst);
+                    let _ = started_tx.send(());
+                    let _ = release_rx.await;
+                    resolve_current_file_grant(
+                        &state_for_resolver.files.access,
+                        "win-1",
+                        &path,
+                        grant_id,
+                    )
+                },
+            )
+            .await
+        });
+
+        started_rx.await.unwrap();
+
+        // Request 2: seq=2, None arrives and commits while seq=1 is still resolving.
+        set_current_file_in_state(&state, "win-1", None, None, Some(2), |_, _| async move {
+            unreachable!("resolver must not run for None")
+        })
+        .await
+        .unwrap();
+
+        // Release slow seq=1 so it finishes after seq=2.
+        let _ = release_tx.send(());
+        slow_task.await.unwrap().unwrap();
+
+        assert!(
+            lock_free_during_resolve.load(std::sync::atomic::Ordering::SeqCst),
+            "current_files lock must not be held during path resolution"
+        );
+        assert!(
+            !state.current_files.lock().contains_key("win-1"),
+            "stale seq=1 Some(A) must not overwrite newer seq=2 None"
+        );
+        assert!(
+            !state.is_file_open_in_other_window("win-2", &canonical_a),
+            "other window must not be blocked after stale seq=1 is discarded"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_open_files_drops_stale_seq_and_shares_seq_with_set_current_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap(),
+        );
+        let file_a = temp.path().join("tab-a.txt");
+        let file_b = temp.path().join("tab-b.txt");
+        tokio::fs::write(&file_a, b"alpha").await.unwrap();
+        tokio::fs::write(&file_b, b"beta").await.unwrap();
+        let canonical_a = std::fs::canonicalize(&file_a).unwrap();
+        let canonical_b = std::fs::canonicalize(&file_b).unwrap();
+
+        let grant_a = state
+            .files
+            .access
+            .grant_existing(
+                "win-1",
+                &canonical_a,
+                true,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let grant_b = state
+            .files
+            .access
+            .grant_existing(
+                "win-1",
+                &canonical_b,
+                true,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let state_slow = std::sync::Arc::clone(&state);
+        let req_a = vec![crate::files::models::PathAccessRequest {
+            path: grant_a.path.clone(),
+            grant_id: grant_a.grant_id.clone(),
+        }];
+
+        // Slow seq=1 set_open_files([A]).
+        let slow_open = tokio::spawn(async move {
+            let state_for_resolver = std::sync::Arc::clone(&state_slow);
+            set_open_files_in_state(
+                &state_slow,
+                "win-1",
+                req_a,
+                Some(1),
+                move |files| async move {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.await;
+                    resolve_open_files_grants(&state_for_resolver.files.access, "win-1", files)
+                },
+            )
+            .await
+        });
+
+        started_rx.await.unwrap();
+
+        // Faster seq=2 set_open_files([B]) commits first.
+        let req_b = vec![crate::files::models::PathAccessRequest {
+            path: grant_b.path.clone(),
+            grant_id: grant_b.grant_id.clone(),
+        }];
+        let access_ref = &state.files.access;
+        set_open_files_in_state(&state, "win-1", req_b, Some(2), move |files| async move {
+            resolve_open_files_grants(access_ref, "win-1", files)
+        })
+        .await
+        .unwrap();
+
+        let _ = release_tx.send(());
+        slow_open.await.unwrap().unwrap();
+
+        assert!(!state.is_file_open_in_other_window("win-2", &canonical_a));
+        assert!(state.is_file_open_in_other_window("win-2", &canonical_b));
+
+        // Shared per-window seq: set_current_file with stale seq=1 must be ignored
+        // after set_open_files committed seq=2, and seq=3 None clears the window.
+        set_current_file_in_state(
+            &state,
+            "win-1",
+            Some(grant_a.path.clone()),
+            Some(grant_a.grant_id.clone()),
+            Some(1),
+            |_, _| async move { unreachable!("stale seq should short-circuit before resolver") },
+        )
+        .await
+        .unwrap();
+        assert!(!state.is_file_open_in_other_window("win-2", &canonical_a));
+        assert!(state.is_file_open_in_other_window("win-2", &canonical_b));
+
+        set_current_file_in_state(&state, "win-1", None, None, Some(3), |_, _| async move {
+            unreachable!("resolver must not run for None")
+        })
+        .await
+        .unwrap();
+        assert!(!state.is_file_open_in_other_window("win-2", &canonical_b));
+    }
+
+    #[tokio::test]
+    async fn concurrent_text_saves_with_same_baseline_allow_first_and_reject_second_with_file_conflict(
+    ) {
+        use crate::files::{access::GrantSource, operations::stat_file, FileServices};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let files = Arc::new(
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap(),
+        );
+        let runtime = Arc::new(crate::agents::runtime::AgentRuntime::default());
+
+        let target = temp.path().join("shared.md");
+        tokio::fs::write(&target, "initial").await.unwrap();
+        let canonical = tokio::fs::canonicalize(&target).await.unwrap();
+        let initial_stat = stat_file(&canonical).unwrap();
+        let baseline = SaveBaseline {
+            modified_at_ms: initial_stat.modified_at,
+            size: initial_stat.size,
+        };
+
+        let grant_a = files
+            .access
+            .grant_existing("win-a", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+        let grant_b = files
+            .access
+            .grant_existing("win-b", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let payload_a = "written-by-window-a-first".to_owned();
+        let payload_b = "written-by-window-b-with-different-length".to_owned();
+
+        let files_a = Arc::clone(&files);
+        let runtime_a = Arc::clone(&runtime);
+        let barrier_a = Arc::clone(&barrier);
+        let path_a = grant_a.path.clone();
+        let grant_id_a = grant_a.grant_id.clone();
+        let text_a = payload_a.clone();
+        let task_a = tokio::spawn(async move {
+            barrier_a.wait().await;
+            save_text_with_grant_resolved(
+                &files_a,
+                &runtime_a,
+                "win-a",
+                &path_a,
+                &grant_id_a,
+                text_a,
+                "utf-8".to_owned(),
+                Some(baseline),
+                false,
+            )
+            .await
+        });
+
+        let files_b = Arc::clone(&files);
+        let runtime_b = Arc::clone(&runtime);
+        let barrier_b = Arc::clone(&barrier);
+        let path_b = grant_b.path.clone();
+        let grant_id_b = grant_b.grant_id.clone();
+        let text_b = payload_b.clone();
+        let task_b = tokio::spawn(async move {
+            barrier_b.wait().await;
+            save_text_with_grant_resolved(
+                &files_b,
+                &runtime_b,
+                "win-b",
+                &path_b,
+                &grant_id_b,
+                text_b,
+                "utf-8".to_owned(),
+                Some(baseline),
+                false,
+            )
+            .await
+        });
+
+        let (res_a, res_b) = tokio::join!(task_a, task_b);
+        let res_a = res_a.unwrap();
+        let res_b = res_b.unwrap();
+
+        let (winner_payload, conflict_err, loser_owner, loser_path, loser_grant_id, loser_payload) =
+            match (res_a, res_b) {
+                (Ok(_), Err(err)) => (
+                    payload_a.as_str(),
+                    err,
+                    "win-b",
+                    grant_b.path.as_str(),
+                    grant_b.grant_id.as_str(),
+                    payload_b.as_str(),
+                ),
+                (Err(err), Ok(_)) => (
+                    payload_b.as_str(),
+                    err,
+                    "win-a",
+                    grant_a.path.as_str(),
+                    grant_a.grant_id.as_str(),
+                    payload_a.as_str(),
+                ),
+                (Ok(_), Ok(_)) => {
+                    panic!(
+                        "both concurrent saves with identical baseline succeeded without conflict"
+                    )
+                }
+                (Err(e1), Err(e2)) => {
+                    panic!("both concurrent saves failed: {e1:?} / {e2:?}")
+                }
+            };
+
+        assert_eq!(conflict_err.code, crate::error::codes::FILE_CONFLICT);
+        let current_stat = stat_file(&canonical).unwrap();
+        let details = conflict_err
+            .details
+            .as_ref()
+            .expect("FILE_CONFLICT must include latest stat details");
+        assert_eq!(details["exists"], true);
+        assert_eq!(details["size"], current_stat.size);
+        assert_eq!(details["modifiedAt"], current_stat.modified_at);
+        assert_eq!(std::fs::read_to_string(&canonical).unwrap(), winner_payload);
+
+        // Retrying with force_overwrite = true succeeds and updates disk.
+        save_text_with_grant_resolved(
+            &files,
+            &runtime,
+            loser_owner,
+            loser_path,
+            loser_grant_id,
+            loser_payload.to_owned(),
+            "utf-8".to_owned(),
+            Some(baseline),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&canonical).unwrap(), loser_payload);
+    }
+
+    #[tokio::test]
+    async fn concurrent_binary_saves_with_same_baseline_allow_first_and_reject_second_with_file_conflict(
+    ) {
+        use crate::files::{access::GrantSource, operations::stat_file, FileServices};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let files = Arc::new(
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap(),
+        );
+        let runtime = Arc::new(crate::agents::runtime::AgentRuntime::default());
+
+        let target = temp.path().join("shared.bin");
+        tokio::fs::write(&target, b"init").await.unwrap();
+        let canonical = tokio::fs::canonicalize(&target).await.unwrap();
+        let initial_stat = stat_file(&canonical).unwrap();
+        let baseline = SaveBaseline {
+            modified_at_ms: initial_stat.modified_at,
+            size: initial_stat.size,
+        };
+
+        let grant_a = files
+            .access
+            .grant_existing("win-a", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+        let grant_b = files
+            .access
+            .grant_existing("win-b", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let payload_a = b"binary-winner-a".to_vec();
+        let payload_b = b"binary-payload-from-window-b-longer".to_vec();
+
+        let files_a = Arc::clone(&files);
+        let runtime_a = Arc::clone(&runtime);
+        let barrier_a = Arc::clone(&barrier);
+        let grant_id_a = grant_a.grant_id.clone();
+        let bytes_a = payload_a.clone();
+        let task_a = tokio::spawn(async move {
+            barrier_a.wait().await;
+            save_binary_with_grant_resolved(
+                &files_a,
+                &runtime_a,
+                "win-a",
+                &grant_id_a,
+                &bytes_a,
+                Some(baseline),
+                false,
+            )
+            .await
+        });
+
+        let files_b = Arc::clone(&files);
+        let runtime_b = Arc::clone(&runtime);
+        let barrier_b = Arc::clone(&barrier);
+        let grant_id_b = grant_b.grant_id.clone();
+        let bytes_b = payload_b.clone();
+        let task_b = tokio::spawn(async move {
+            barrier_b.wait().await;
+            save_binary_with_grant_resolved(
+                &files_b,
+                &runtime_b,
+                "win-b",
+                &grant_id_b,
+                &bytes_b,
+                Some(baseline),
+                false,
+            )
+            .await
+        });
+
+        let (res_a, res_b) = tokio::join!(task_a, task_b);
+        let res_a = res_a.unwrap();
+        let res_b = res_b.unwrap();
+
+        let (winner_bytes, conflict_err, loser_owner, loser_grant_id, loser_bytes) =
+            match (res_a, res_b) {
+                (Ok(_), Err(err)) => (
+                    payload_a.as_slice(),
+                    err,
+                    "win-b",
+                    grant_b.grant_id.as_str(),
+                    payload_b.as_slice(),
+                ),
+                (Err(err), Ok(_)) => (
+                    payload_b.as_slice(),
+                    err,
+                    "win-a",
+                    grant_a.grant_id.as_str(),
+                    payload_a.as_slice(),
+                ),
+                (Ok(_), Ok(_)) => {
+                    panic!("both concurrent binary saves with identical baseline succeeded")
+                }
+                (Err(e1), Err(e2)) => {
+                    panic!("both concurrent binary saves failed: {e1:?} / {e2:?}")
+                }
+            };
+
+        assert_eq!(conflict_err.code, crate::error::codes::FILE_CONFLICT);
+        let current_stat = stat_file(&canonical).unwrap();
+        let details = conflict_err
+            .details
+            .as_ref()
+            .expect("FILE_CONFLICT must include latest stat details");
+        assert_eq!(details["exists"], true);
+        assert_eq!(details["size"], current_stat.size);
+        assert_eq!(details["modifiedAt"], current_stat.modified_at);
+        assert_eq!(std::fs::read(&canonical).unwrap(), winner_bytes);
+
+        // Retrying with force_overwrite = true succeeds.
+        save_binary_with_grant_resolved(
+            &files,
+            &runtime,
+            loser_owner,
+            loser_grant_id,
+            loser_bytes,
+            Some(baseline),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&canonical).unwrap(), loser_bytes);
     }
 }

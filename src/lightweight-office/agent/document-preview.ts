@@ -9,8 +9,25 @@ import type {
   DocumentPosition,
   PdfDocumentBridgeAdapter,
 } from '@/types/document'
-import { formatA1Ref, parseA1Ref, validateExcelBatchCommand } from './excel-document-ops'
-import { collectWordBlocks, validateWordBatchCommand, type WordBlockInfo } from './word-document-ops'
+import { formatA1Ref, parseA1Ref } from './excel-document-ops'
+import {
+  applyExcelWritesToOverlay,
+  applyTextRanges,
+  createVirtualExcelSheetOverlay,
+  createVirtualPdfDocument,
+  createVirtualWordBlocks,
+  detectPdfBatchDependencies,
+  findPdfTextMatches,
+  formatVirtualExcelValue,
+  getVirtualExcelCell,
+  stepVirtualExcelBatch,
+  stepVirtualPdfBatch,
+  stepVirtualWordBatch,
+  type PdfBatchStepRecord,
+  type VirtualExcelSheetOverlay,
+  type VirtualPdfDocument,
+  type VirtualWordBlocks,
+} from './virtual-batch-state'
 
 export interface PreviewCodeEditorLike {
   getValue: () => string
@@ -68,25 +85,6 @@ function extractLineContext(value: string, startOffset: number, endOffset: numbe
   return clipSnippet(value.slice(lineStart, lineEnd))
 }
 
-function formatExcelCellValue(raw: unknown): string {
-  if (raw === null || raw === undefined) return ''
-  if (typeof raw === 'object') {
-    const obj = raw as Record<string, unknown>
-    if (typeof obj.f === 'string' && obj.f.trim()) {
-      const f = obj.f.trim()
-      return f.startsWith('=') ? f : `=${f}`
-    }
-    if (obj.m !== undefined && obj.m !== null && String(obj.m) !== '') {
-      return String(obj.m)
-    }
-    if (obj.v !== undefined && obj.v !== null) {
-      return String(obj.v)
-    }
-    return ''
-  }
-  return String(raw)
-}
-
 function readExcelCellPreview(
   workbook: WorkbookInstance,
   target: { sheet?: string; row?: number; col?: number; ref?: string },
@@ -112,8 +110,20 @@ function readExcelCellPreview(
       ?? allSheets.find((s) => s.name?.toLowerCase() === requestedSheet.toLowerCase()))
     : activeSheet
   const sheetName = String(sheetObj?.name ?? requestedSheet ?? 'Sheet1')
-  let rawCell: unknown = undefined
+  let formulaStr: string | undefined
   if (typeof workbook.getCellValue === 'function') {
+    try {
+      const f = workbook.getCellValue(row, col, sheetObj?.id ? { id: sheetObj.id, type: 'f' } : { type: 'f' })
+      if (typeof f === 'string' && f.trim()) {
+        const trimmed = f.trim()
+        formulaStr = trimmed.startsWith('=') ? trimmed : `=${trimmed}`
+      }
+    } catch {
+      formulaStr = undefined
+    }
+  }
+  let rawCell: unknown = formulaStr
+  if (rawCell === undefined && typeof workbook.getCellValue === 'function') {
     try {
       rawCell = workbook.getCellValue(row, col, sheetObj?.id ? { id: sheetObj.id } : undefined)
     } catch {
@@ -128,13 +138,26 @@ function readExcelCellPreview(
     row,
     col,
     ref: parsed?.ref ?? formatA1Ref(row, col),
-    before: formatExcelCellValue(rawCell),
+    before: formatVirtualExcelValue(rawCell),
+  }
+}
+
+interface VirtualPreviewContext {
+  text?: { value: string }
+  word?: { value: VirtualWordBlocks }
+  excel?: { value: VirtualExcelSheetOverlay }
+  pdf?: {
+    virtualState?: VirtualPdfDocument
+    priorSteps: PdfBatchStepRecord[]
+    stepNumber: number
+    warnings: string[]
   }
 }
 
 function previewExcelCommand(
   snapshot: DocumentPreviewSnapshot,
   command: AgentEditCommand,
+  virtualExcel?: { value: VirtualExcelSheetOverlay },
 ): DocumentOperationPreview {
   const base: Pick<DocumentOperationPreview, 'action' | 'filePath' | 'engine' | 'baseRevision'> = {
     action: command.action,
@@ -156,34 +179,53 @@ function previewExcelCommand(
     const error = 'Use set_cell_value or set_cells to edit spreadsheets'
     return { ...base, canApply: false, locationLabel: '', summary: error, hunks: [], error }
   }
-  const validationError = validateExcelBatchCommand(snapshot.workbook, command)
-  if (validationError) {
-    return { ...base, canApply: false, locationLabel: '', summary: validationError, hunks: [], error: validationError }
+  const currentOverlay = virtualExcel?.value ?? createVirtualExcelSheetOverlay()
+  const step = stepVirtualExcelBatch(snapshot.workbook, currentOverlay, command)
+  if (!step.ok) {
+    return { ...base, canApply: false, locationLabel: '', summary: step.error, hunks: [], error: step.error }
+  }
+
+  const readBeforeFromOverlayOrWorkbook = (
+    overlay: VirtualExcelSheetOverlay,
+    sheetName: string,
+    row: number,
+    col: number,
+    ref: string,
+  ): string => {
+    const overlayCell = getVirtualExcelCell(overlay, sheetName, row, col)
+    if (overlayCell !== undefined) {
+      return overlayCell.display
+    }
+    const cell = readExcelCellPreview(snapshot.workbook!, { sheet: sheetName, row, col, ref })
+    return cell?.before ?? ''
   }
 
   if (command.action === 'setCellValue') {
-    const cell = readExcelCellPreview(snapshot.workbook, command)
-    if (!cell) {
+    const write = step.writes[0]
+    if (!write) {
       return { ...base, canApply: false, locationLabel: '', summary: 'Invalid cell reference', hunks: [], error: 'Invalid cell reference' }
     }
-    const label = `${cell.sheetName}!${cell.ref}`
+    const before = readBeforeFromOverlayOrWorkbook(currentOverlay, write.sheetName, write.row, write.col, write.ref)
+    const label = `${write.sheetName}!${write.ref}`
     const target: DocumentLocateTarget = {
       filePath: snapshot.filePath ?? undefined,
       engine: 'excel',
-      position: { sheet: cell.sheetName, row: cell.row, col: cell.col, ref: cell.ref },
+      position: { sheet: write.sheetName, row: write.row, col: write.col, ref: write.ref },
     }
-    const after = formatExcelCellValue(command.value)
+    const after = formatVirtualExcelValue(write.value)
+    if (virtualExcel) {
+      virtualExcel.value = step.nextOverlay
+    }
     return {
       ...base,
       canApply: true,
       locationLabel: label,
-      summary: `${label}: ${clipSnippet(cell.before || '(empty)', 40)} -> ${clipSnippet(after || '(empty)', 40)}`,
-      hunks: [{ label, before: cell.before, after, target }],
+      summary: `${label}: ${clipSnippet(before || '(empty)', 40)} -> ${clipSnippet(after || '(empty)', 40)}`,
+      hunks: [{ label, before, after, target }],
       target,
     }
   }
 
-  const cells = Array.isArray(command.cells) ? command.cells : []
   const hunks: DocumentDiffHunk[] = []
   let firstPos: DocumentPosition | undefined
   let minRow = Number.POSITIVE_INFINITY
@@ -191,33 +233,38 @@ function previewExcelCommand(
   let minCol = Number.POSITIVE_INFINITY
   let maxCol = -1
   let firstSheet: string | undefined
+  let workingOverlay = currentOverlay
 
-  for (const item of cells) {
-    const cell = readExcelCellPreview(snapshot.workbook, item, command.sheet)
-    if (!cell) continue
+  for (const write of step.writes) {
     if (!firstPos) {
-      firstPos = { sheet: cell.sheetName, row: cell.row, col: cell.col, ref: cell.ref }
-      firstSheet = cell.sheetName
+      firstPos = { sheet: write.sheetName, row: write.row, col: write.col, ref: write.ref }
+      firstSheet = write.sheetName
     }
-    if (cell.sheetName === firstSheet) {
-      minRow = Math.min(minRow, cell.row)
-      maxRow = Math.max(maxRow, cell.row)
-      minCol = Math.min(minCol, cell.col)
-      maxCol = Math.max(maxCol, cell.col)
+    if (write.sheetName === firstSheet) {
+      minRow = Math.min(minRow, write.row)
+      maxRow = Math.max(maxRow, write.row)
+      minCol = Math.min(minCol, write.col)
+      maxCol = Math.max(maxCol, write.col)
     }
     if (hunks.length < MAX_BATCH_HUNKS) {
-      const label = `${cell.sheetName}!${cell.ref}`
+      const label = `${write.sheetName}!${write.ref}`
+      const before = readBeforeFromOverlayOrWorkbook(workingOverlay, write.sheetName, write.row, write.col, write.ref)
       hunks.push({
         label,
-        before: cell.before,
-        after: formatExcelCellValue(item.value),
+        before,
+        after: formatVirtualExcelValue(write.value),
         target: {
           filePath: snapshot.filePath ?? undefined,
           engine: 'excel',
-          position: { sheet: cell.sheetName, row: cell.row, col: cell.col, ref: cell.ref },
+          position: { sheet: write.sheetName, row: write.row, col: write.col, ref: write.ref },
         },
       })
     }
+    workingOverlay = applyExcelWritesToOverlay(workingOverlay, [write])
+  }
+
+  if (virtualExcel) {
+    virtualExcel.value = step.nextOverlay
   }
 
   const hasRange = maxRow >= 0 && (maxRow > minRow || maxCol > minCol)
@@ -247,7 +294,7 @@ function previewExcelCommand(
     ...base,
     canApply: true,
     locationLabel: rangeLabel,
-    summary: `${rangeLabel} (${cells.length})`,
+    summary: `${rangeLabel} (${step.writes.length})`,
     hunks,
     target,
   }
@@ -256,6 +303,7 @@ function previewExcelCommand(
 function previewWordCommand(
   snapshot: DocumentPreviewSnapshot,
   command: AgentEditCommand,
+  virtualWord?: { value: VirtualWordBlocks },
 ): DocumentOperationPreview {
   const base: Pick<DocumentOperationPreview, 'action' | 'filePath' | 'engine' | 'baseRevision'> = {
     action: command.action,
@@ -265,19 +313,23 @@ function previewWordCommand(
   }
   const editor = snapshot.superdoc?.activeEditor as any
   const doc = editor?.state?.doc
-  const validationError = validateWordBatchCommand(editor, command)
-  if (validationError) {
-    return { ...base, canApply: false, locationLabel: '', summary: validationError, hunks: [], error: validationError }
+  const currentState = virtualWord?.value ?? createVirtualWordBlocks(editor)
+  const step = stepVirtualWordBatch(editor, currentState, command)
+  if (!step.ok) {
+    return { ...base, canApply: false, locationLabel: '', summary: step.error, hunks: [], error: step.error }
   }
 
-  const blocks: WordBlockInfo[] = doc && typeof doc.forEach === 'function' ? collectWordBlocks(doc) : []
-  const fallbackText = typeof doc?.textContent === 'string' ? doc.textContent : ''
+  const blocks = currentState.blocks
+  const fallbackText = currentState.fallbackText
 
   if (command.action === 'replaceText') {
     const search = command.search ?? ''
     const replace = command.replace ?? ''
+    const blockFilter = typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)
+      ? Math.floor(command.blockIndex)
+      : undefined
     const matchingBlocks = blocks.filter((b) => {
-      if (command.blockIndex !== undefined && b.blockIndex !== command.blockIndex) return false
+      if (blockFilter !== undefined && b.blockIndex !== blockFilter) return false
       return b.text.includes(search)
     })
     if (matchingBlocks.length > 0) {
@@ -287,12 +339,24 @@ function previewWordCommand(
         const afterText = command.all
           ? block.text.split(search).join(replace)
           : block.text.replace(search, () => replace)
-        const offset = idx >= 0 ? block.contentFrom + idx : block.contentFrom
+        const offset = typeof block.contentFrom === 'number'
+          ? (idx >= 0 ? block.contentFrom + idx : block.contentFrom)
+          : undefined
         const target: DocumentLocateTarget = {
           filePath: snapshot.filePath ?? undefined,
           engine: 'superdoc',
           blockIndex: block.blockIndex,
-          position: { offset },
+          docVersion: { filePath: snapshot.filePath ?? undefined, revision: snapshot.revision },
+          ...(block.contextHash
+            ? {
+                stableRef: {
+                  headingPath: block.headingPath ? [...block.headingPath] : undefined,
+                  occurrence: block.occurrence,
+                  contextHash: block.contextHash,
+                },
+              }
+            : {}),
+          ...(offset !== undefined ? { position: { offset } } : {}),
           searchText: search,
         }
         return {
@@ -302,6 +366,9 @@ function previewWordCommand(
           target,
         }
       })
+      if (virtualWord) {
+        virtualWord.value = step.nextState
+      }
       return {
         ...base,
         canApply: true,
@@ -317,9 +384,13 @@ function previewWordCommand(
       blockIndex: command.blockIndex,
       searchText: search,
     }
+    const canApply = fallbackText.includes(search) || blocks.length === 0
+    if (canApply && virtualWord) {
+      virtualWord.value = step.nextState
+    }
     return {
       ...base,
-      canApply: fallbackText.includes(search) || blocks.length === 0,
+      canApply,
       locationLabel: command.blockIndex ? `Block #${command.blockIndex}` : 'Document',
       summary: `Replace "${clipSnippet(search, 30)}"`,
       hunks: [{ label: command.blockIndex ? `Block #${command.blockIndex}` : undefined, before: clipSnippet(search), after: clipSnippet(replace), target }],
@@ -334,12 +405,14 @@ function previewWordCommand(
     let offset: number | undefined
     if (command.afterBlock !== undefined) {
       locationLabel = `After Block #${command.afterBlock}`
-      const block = blocks.find((b) => b.blockIndex === command.afterBlock)
-      offset = block ? block.nodePos + block.nodeSize : undefined
+      const block = blocks.find((b) => b.blockIndex === Math.floor(command.afterBlock!))
+      offset = block && typeof block.nodePos === 'number' && typeof block.nodeSize === 'number'
+        ? block.nodePos + block.nodeSize
+        : undefined
     } else if (command.beforeBlock !== undefined) {
       locationLabel = `Before Block #${command.beforeBlock}`
-      const block = blocks.find((b) => b.blockIndex === command.beforeBlock)
-      offset = block ? block.nodePos : undefined
+      const block = blocks.find((b) => b.blockIndex === Math.floor(command.beforeBlock!))
+      offset = block && typeof block.nodePos === 'number' ? block.nodePos : undefined
     } else if (pos === 'start') {
       offset = 1
     } else if (pos === 'end' && typeof doc?.content?.size === 'number') {
@@ -350,6 +423,9 @@ function previewWordCommand(
       engine: 'superdoc',
       blockIndex: command.afterBlock ?? command.beforeBlock,
       ...(offset !== undefined ? { position: { offset } } : {}),
+    }
+    if (virtualWord) {
+      virtualWord.value = step.nextState
     }
     return {
       ...base,
@@ -362,17 +438,34 @@ function previewWordCommand(
   }
 
   if (command.action === 'deleteBlock') {
-    const block = blocks.find((b) => b.blockIndex === command.blockIndex)
+    const idx = typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)
+      ? Math.floor(command.blockIndex)
+      : undefined
+    const block = idx !== undefined ? blocks.find((b) => b.blockIndex === idx) : undefined
     const label = command.blockIndex !== undefined ? `Block #${command.blockIndex}` : 'Block'
     const target: DocumentLocateTarget = {
       filePath: snapshot.filePath ?? undefined,
       engine: 'superdoc',
       blockIndex: command.blockIndex,
-      ...(block ? { position: { offset: block.contentFrom } } : {}),
+      docVersion: { filePath: snapshot.filePath ?? undefined, revision: snapshot.revision },
+      ...(block?.contextHash
+        ? {
+            stableRef: {
+              headingPath: block.headingPath ? [...block.headingPath] : undefined,
+              occurrence: block.occurrence,
+              contextHash: block.contextHash,
+            },
+          }
+        : {}),
+      ...(block && typeof block.contentFrom === 'number' ? { position: { offset: block.contentFrom } } : {}),
+    }
+    const canApply = Boolean(block) || blocks.length === 0
+    if (canApply && virtualWord) {
+      virtualWord.value = step.nextState
     }
     return {
       ...base,
-      canApply: Boolean(block) || blocks.length === 0,
+      canApply,
       locationLabel: label,
       summary: `Delete ${label}`,
       hunks: [{ label, before: clipSnippet(block?.text ?? ''), after: '', target }],
@@ -382,7 +475,7 @@ function previewWordCommand(
 
   if (command.action === 'formatText') {
     const block = command.blockIndex !== undefined
-      ? blocks.find((b) => b.blockIndex === command.blockIndex)
+      ? blocks.find((b) => b.blockIndex === Math.floor(command.blockIndex!))
       : command.search
         ? blocks.find((b) => b.text.includes(command.search!))
         : undefined
@@ -404,8 +497,21 @@ function previewWordCommand(
       filePath: snapshot.filePath ?? undefined,
       engine: 'superdoc',
       blockIndex: block?.blockIndex ?? command.blockIndex,
-      ...(block ? { position: { offset: block.contentFrom } } : {}),
+      docVersion: { filePath: snapshot.filePath ?? undefined, revision: snapshot.revision },
+      ...(block?.contextHash
+        ? {
+            stableRef: {
+              headingPath: block.headingPath ? [...block.headingPath] : undefined,
+              occurrence: block.occurrence,
+              contextHash: block.contextHash,
+            },
+          }
+        : {}),
+      ...(block && typeof block.contentFrom === 'number' ? { position: { offset: block.contentFrom } } : {}),
       ...(command.search ? { searchText: command.search } : {}),
+    }
+    if (virtualWord) {
+      virtualWord.value = step.nextState
     }
     return {
       ...base,
@@ -421,7 +527,7 @@ function previewWordCommand(
     const op = command.operation ?? 'edit'
     const tableBlocks = blocks.filter((b) => b.kind === 'table')
     const table = command.tableIndex !== undefined
-      ? tableBlocks[Math.max(0, command.tableIndex - 1)]
+      ? (tableBlocks.find((t) => t.tableIndex === Math.floor(command.tableIndex!)) ?? tableBlocks[Math.max(0, Math.floor(command.tableIndex!) - 1)])
       : tableBlocks[0]
     const label = command.tableIndex ? `Table #${command.tableIndex}` : 'Table'
     let before = ''
@@ -440,7 +546,21 @@ function previewWordCommand(
     const target: DocumentLocateTarget = {
       filePath: snapshot.filePath ?? undefined,
       engine: 'superdoc',
-      ...(table ? { blockIndex: table.blockIndex, position: { offset: table.contentFrom } } : {}),
+      docVersion: { filePath: snapshot.filePath ?? undefined, revision: snapshot.revision },
+      ...(table
+        ? {
+            blockIndex: table.blockIndex,
+            stableRef: {
+              tableIndex: table.tableIndex,
+              headingPath: table.headingPath ? [...table.headingPath] : undefined,
+              contextHash: table.contextHash,
+            },
+            ...(typeof table.contentFrom === 'number' ? { position: { offset: table.contentFrom } } : {}),
+          }
+        : {}),
+    }
+    if (virtualWord) {
+      virtualWord.value = step.nextState
     }
     return {
       ...base,
@@ -462,9 +582,28 @@ function previewWordCommand(
   }
 }
 
+function stripMuPdfSearchHeader(extracted: string): string {
+  if (!extracted.startsWith('[PDF Search "')) {
+    return extracted
+  }
+  const newlineIdx = extracted.indexOf('\n')
+  if (newlineIdx < 0) {
+    return ''
+  }
+  return extracted.slice(newlineIdx + 1).replace(/^\r?\n+/, '')
+}
+
+function previewErrorMessage(cause: unknown): string {
+  if (cause instanceof Error && cause.message) {
+    return cause.message
+  }
+  return String(cause)
+}
+
 async function previewPdfCommand(
   snapshot: DocumentPreviewSnapshot,
   command: AgentEditCommand,
+  pdfBatchContext?: VirtualPreviewContext['pdf'],
 ): Promise<DocumentOperationPreview> {
   const base: Pick<DocumentOperationPreview, 'action' | 'filePath' | 'engine' | 'baseRevision'> = {
     action: command.action,
@@ -473,14 +612,119 @@ async function previewPdfCommand(
     baseRevision: snapshot.revision,
   }
   if (!snapshot.pdfAdapter) {
-    return { ...base, canApply: false, locationLabel: '', summary: 'PDF editor not ready', hunks: [], error: 'PDF editor not ready' }
+    return {
+      ...base,
+      canApply: false,
+      locationLabel: '',
+      summary: 'PDF editor not ready',
+      hunks: [],
+      error: 'PDF editor not ready',
+    }
   }
   if (typeof snapshot.pdfAdapter.isReady === 'function' && !snapshot.pdfAdapter.isReady()) {
-    return { ...base, canApply: false, locationLabel: '', summary: 'PDF editor not ready', hunks: [], error: 'PDF editor not ready' }
+    return {
+      ...base,
+      canApply: false,
+      locationLabel: '',
+      summary: 'PDF editor not ready',
+      hunks: [],
+      error: 'PDF editor not ready',
+    }
   }
   if (typeof snapshot.pdfAdapter.canEdit === 'function' && !snapshot.pdfAdapter.canEdit()) {
     const error = 'This PDF is read-only and does not permit edits.'
     return { ...base, canApply: false, locationLabel: '', summary: error, hunks: [], error }
+  }
+
+  let virtualState = pdfBatchContext?.virtualState
+  if (!virtualState && !pdfBatchContext && typeof snapshot.pdfAdapter.captureVirtualSnapshot === 'function') {
+    try {
+      const pdfSnapshot = await snapshot.pdfAdapter.captureVirtualSnapshot()
+      virtualState = createVirtualPdfDocument(pdfSnapshot)
+    } catch (cause) {
+      const error = previewErrorMessage(cause)
+      return { ...base, canApply: false, locationLabel: '', summary: error, hunks: [], error }
+    }
+  }
+
+  if (virtualState) {
+    const step = stepVirtualPdfBatch(virtualState, command)
+    if (!step.ok) {
+      return {
+        ...base,
+        canApply: false,
+        locationLabel: '',
+        summary: step.error,
+        hunks: [],
+        error: step.error,
+      }
+    }
+    if (pdfBatchContext) {
+      pdfBatchContext.virtualState = step.nextState
+    }
+
+    if (command.action === 'replaceText') {
+      const search = command.search ?? ''
+      const replace = command.replace ?? ''
+      const label = `Page ${step.page}`
+      const target: DocumentLocateTarget = {
+        filePath: snapshot.filePath ?? undefined,
+        engine: 'pdf',
+        position: { page: step.page },
+        searchText: search,
+        blockIndex: step.blockIndex,
+      }
+      const hunks: DocumentDiffHunk[] = step.hunks.map((hunk) => ({
+        label: `Page ${hunk.page}`,
+        before: clipSnippet(hunk.before),
+        after: clipSnippet(hunk.after),
+        target: {
+          filePath: snapshot.filePath ?? undefined,
+          engine: 'pdf',
+          position: { page: hunk.page },
+          searchText: search,
+          blockIndex: hunk.blockIndex,
+        },
+      }))
+      return {
+        ...base,
+        canApply: true,
+        locationLabel: label,
+        summary: `${label}: "${clipSnippet(search, 30)}" -> "${clipSnippet(replace, 30)}"`,
+        hunks,
+        target,
+      }
+    }
+
+    if (command.action === 'insertText' || command.action === 'appendParagraph') {
+      const text = (command.text ?? '').trim()
+      let position: 'cursor' | 'start' | 'end' = 'cursor'
+      if (command.action === 'appendParagraph') {
+        position = 'end'
+      } else if (command.position) {
+        position = command.position
+      }
+      let label = `Page ${step.page}`
+      if (position === 'start') {
+        label = 'Page 1 (start)'
+      } else if (position === 'end') {
+        label = `Page ${step.page} (end)`
+      }
+      const target: DocumentLocateTarget = {
+        filePath: snapshot.filePath ?? undefined,
+        engine: 'pdf',
+        position: { page: step.page },
+        blockIndex: step.blockIndex,
+      }
+      return {
+        ...base,
+        canApply: true,
+        locationLabel: label,
+        summary: clipSnippet(text, 60),
+        hunks: [{ label, before: '', after: clipSnippet(text), target }],
+        target,
+      }
+    }
   }
 
   if (command.action === 'replaceText') {
@@ -495,23 +739,36 @@ async function previewPdfCommand(
     } catch {
       extracted = snapshot.pdfText
     }
-    const pageMatches = [...extracted.matchAll(/(?:---\s*Page\s+(\d+)\s*---|\[Page\s+(\d+)\])/gi)]
+    const bodyText = stripMuPdfSearchHeader(extracted)
+    const pageMatches = [...bodyText.matchAll(/(?:---\s*Page\s+(\d+)(?:\s*\/\s*\d+)?\s*---|\[Page\s+(\d+)\])/gi)]
+    const matches = findPdfTextMatches(bodyText, search)
+    if (matches.length === 0) {
+      return {
+        ...base,
+        canApply: false,
+        locationLabel: '',
+        summary: 'MATCH_NOT_FOUND',
+        hunks: [],
+        error: 'MATCH_NOT_FOUND',
+      }
+    }
+    const firstMatch = matches[0]
     let matchedPage = 1
-    let beforeSnippet = search
-    const foundIdx = extracted.indexOf(search)
-    if (foundIdx >= 0) {
-      for (const m of pageMatches) {
-        if ((m.index ?? 0) <= foundIdx) {
-          matchedPage = Number.parseInt(m[1] ?? m[2] ?? '1', 10) || 1
+    for (const m of pageMatches) {
+      if ((m.index ?? 0) <= firstMatch.start) {
+        const parsedPage = Number.parseInt(m[1] ?? m[2] ?? '1', 10)
+        if (Number.isFinite(parsedPage) && parsedPage > 0) {
+          matchedPage = parsedPage
         }
       }
-      beforeSnippet = extractLineContext(extracted, foundIdx, foundIdx + search.length)
-    } else if (pageMatches.length > 0) {
-      matchedPage = Number.parseInt(pageMatches[0]![1] ?? pageMatches[0]![2] ?? '1', 10) || 1
     }
-    const afterSnippet = beforeSnippet.includes(search)
-      ? (command.all ? beforeSnippet.split(search).join(replace) : beforeSnippet.replace(search, () => replace))
-      : replace
+    const beforeSnippet = extractLineContext(bodyText, firstMatch.start, firstMatch.end)
+    const snippetMatches = findPdfTextMatches(beforeSnippet, search)
+    let afterSnippet = replace
+    if (snippetMatches.length > 0) {
+      const selectedSnippetRanges = command.all ? snippetMatches : [snippetMatches[0]]
+      afterSnippet = applyTextRanges(beforeSnippet, selectedSnippetRanges, replace)
+    }
     const label = `Page ${matchedPage}`
     const target: DocumentLocateTarget = {
       filePath: snapshot.filePath ?? undefined,
@@ -519,12 +776,31 @@ async function previewPdfCommand(
       position: { page: matchedPage },
       searchText: search,
     }
+    let hunkLabel = label
+    if (pdfBatchContext) {
+      const record: PdfBatchStepRecord = {
+        stepNumber: pdfBatchContext.stepNumber,
+        action: command.action,
+        page: matchedPage,
+        search,
+        replace,
+      }
+      const deps = detectPdfBatchDependencies(pdfBatchContext.priorSteps, record, true)
+      if (deps.length > 0) {
+        const depList = deps.map((d) => `#${d}`).join(', ')
+        hunkLabel = `${label} (depends on ${depList})`
+        pdfBatchContext.warnings.push(
+          `Step #${pdfBatchContext.stepNumber} (${label}) depends on earlier PDF step ${depList}; preview diff reflects initial snapshot because PDF layout is not virtually simulated.`,
+        )
+      }
+      pdfBatchContext.priorSteps.push(record)
+    }
     return {
       ...base,
       canApply: true,
       locationLabel: label,
       summary: `${label}: "${clipSnippet(search, 30)}" -> "${clipSnippet(replace, 30)}"`,
-      hunks: [{ label, before: clipSnippet(beforeSnippet), after: clipSnippet(afterSnippet), target }],
+      hunks: [{ label: hunkLabel, before: clipSnippet(beforeSnippet), after: clipSnippet(afterSnippet), target }],
       target,
     }
   }
@@ -534,20 +810,49 @@ async function previewPdfCommand(
     if (!text) {
       return { ...base, canApply: false, locationLabel: '', summary: 'Empty text', hunks: [], error: 'Empty text' }
     }
-    const position = command.action === 'appendParagraph' ? 'end' : (command.position ?? 'cursor')
+    let position: 'cursor' | 'start' | 'end' = 'cursor'
+    if (command.action === 'appendParagraph') {
+      position = 'end'
+    } else if (command.position) {
+      position = command.position
+    }
     const page = position === 'start' ? 1 : (command.endPage ?? command.startPage ?? 1)
-    const label = position === 'start' ? 'Page 1 (start)' : position === 'end' ? 'End of PDF' : `Page ${page}`
+    let label = `Page ${page}`
+    if (position === 'start') {
+      label = 'Page 1 (start)'
+    } else if (position === 'end') {
+      label = 'End of PDF'
+    }
     const target: DocumentLocateTarget = {
       filePath: snapshot.filePath ?? undefined,
       engine: 'pdf',
       position: { page },
+    }
+    let hunkLabel = label
+    if (pdfBatchContext) {
+      const record: PdfBatchStepRecord = {
+        stepNumber: pdfBatchContext.stepNumber,
+        action: command.action,
+        page,
+        text,
+        position,
+      }
+      const deps = detectPdfBatchDependencies(pdfBatchContext.priorSteps, record, true)
+      if (deps.length > 0) {
+        const depList = deps.map((d) => `#${d}`).join(', ')
+        hunkLabel = `${label} (depends on ${depList})`
+        pdfBatchContext.warnings.push(
+          `Step #${pdfBatchContext.stepNumber} (${label}) depends on earlier PDF step ${depList}; preview diff reflects initial snapshot because PDF layout is not virtually simulated.`,
+        )
+      }
+      pdfBatchContext.priorSteps.push(record)
     }
     return {
       ...base,
       canApply: true,
       locationLabel: label,
       summary: clipSnippet(text, 60),
-      hunks: [{ label, before: '', after: clipSnippet(text), target }],
+      hunks: [{ label: hunkLabel, before: '', after: clipSnippet(text), target }],
       target,
     }
   }
@@ -711,15 +1016,15 @@ export async function generateDocumentPreview(
   command: AgentEditCommand,
   normalizeBatchSubCommand: (raw: Record<string, unknown>, parent: AgentEditCommand) => AgentEditCommand | null,
 ): Promise<DocumentOperationPreview> {
-  if (command.action === 'readDocument') {
+  if (command.action === 'readDocument' || command.action === 'locateDocument') {
     return {
       canApply: true,
-      action: 'readDocument',
+      action: command.action,
       filePath: snapshot.filePath,
       engine: snapshot.engine,
       baseRevision: snapshot.revision,
       locationLabel: '',
-      summary: 'Read document',
+      summary: command.action === 'locateDocument' ? 'Locate in document' : 'Read document',
       hunks: [],
     }
   }
@@ -765,9 +1070,53 @@ export async function generateDocumentPreview(
         error: 'batch_edits requires a non-empty edits array',
       }
     }
-    const virtualText = snapshot.kind === 'text'
-      ? { value: snapshot.codeEditor ? snapshot.codeEditor.getValue() : snapshot.plainText }
-      : undefined
+    let initialPdfVirtualState: VirtualPdfDocument | undefined
+    if (
+      snapshot.kind === 'pdf'
+      && snapshot.pdfAdapter
+      && typeof snapshot.pdfAdapter.captureVirtualSnapshot === 'function'
+    ) {
+      const isReady = typeof snapshot.pdfAdapter.isReady !== 'function' || snapshot.pdfAdapter.isReady()
+      const canEdit = typeof snapshot.pdfAdapter.canEdit !== 'function' || snapshot.pdfAdapter.canEdit()
+      if (isReady && canEdit) {
+        try {
+          const pdfSnapshot = await snapshot.pdfAdapter.captureVirtualSnapshot()
+          initialPdfVirtualState = createVirtualPdfDocument(pdfSnapshot)
+        } catch (cause) {
+          const error = previewErrorMessage(cause)
+          return {
+            canApply: false,
+            action: 'batchEdits',
+            filePath: snapshot.filePath,
+            engine: snapshot.engine,
+            baseRevision: snapshot.revision,
+            locationLabel: '',
+            summary: error,
+            hunks: [],
+            error,
+          }
+        }
+      }
+    }
+    const virtualCtx: VirtualPreviewContext = {
+      text: snapshot.kind === 'text'
+        ? { value: snapshot.codeEditor ? snapshot.codeEditor.getValue() : snapshot.plainText }
+        : undefined,
+      word: snapshot.kind === 'word'
+        ? { value: createVirtualWordBlocks(snapshot.superdoc?.activeEditor) }
+        : undefined,
+      excel: snapshot.kind === 'excel'
+        ? { value: createVirtualExcelSheetOverlay() }
+        : undefined,
+      pdf: snapshot.kind === 'pdf'
+        ? {
+            virtualState: initialPdfVirtualState,
+            priorSteps: [],
+            stepNumber: 0,
+            warnings: [],
+          }
+        : undefined,
+    }
     const hunks: DocumentDiffHunk[] = []
     let firstTarget: DocumentLocateTarget | undefined
     let firstLocation = ''
@@ -802,7 +1151,10 @@ export async function generateDocumentPreview(
           error: `Edit #${i + 1} has unsupported action`,
         }
       }
-      const subPreview = await previewSingleCommand(snapshot, sub, virtualText)
+      if (virtualCtx.pdf) {
+        virtualCtx.pdf.stepNumber = i + 1
+      }
+      const subPreview = await previewSingleCommand(snapshot, sub, virtualCtx)
       if (!subPreview.canApply) {
         return {
           canApply: false,
@@ -814,6 +1166,7 @@ export async function generateDocumentPreview(
           summary: subPreview.error ?? subPreview.summary,
           hunks,
           target: firstTarget ?? subPreview.target,
+          ...(virtualCtx.pdf && virtualCtx.pdf.warnings.length > 0 ? { warnings: [...virtualCtx.pdf.warnings] } : {}),
           error: subPreview.error ?? subPreview.summary,
         }
       }
@@ -828,6 +1181,9 @@ export async function generateDocumentPreview(
         }
       }
     }
+    const warnings = virtualCtx.pdf && virtualCtx.pdf.warnings.length > 0
+      ? [...virtualCtx.pdf.warnings]
+      : undefined
     return {
       canApply: true,
       action: 'batchEdits',
@@ -835,9 +1191,12 @@ export async function generateDocumentPreview(
       engine: snapshot.engine,
       baseRevision: snapshot.revision,
       locationLabel: firstLocation || `${items.length} edits`,
-      summary: `${items.length} edits`,
+      summary: warnings
+        ? `${items.length} edits (${warnings.length} chained dependency ${warnings.length === 1 ? 'warning' : 'warnings'})`
+        : `${items.length} edits`,
       hunks,
       target: firstTarget,
+      ...(warnings ? { warnings } : {}),
     }
   }
 
@@ -847,10 +1206,10 @@ export async function generateDocumentPreview(
 async function previewSingleCommand(
   snapshot: DocumentPreviewSnapshot,
   command: AgentEditCommand,
-  virtualText?: { value: string },
+  virtualCtx?: VirtualPreviewContext,
 ): Promise<DocumentOperationPreview> {
-  if (snapshot.kind === 'excel') return previewExcelCommand(snapshot, command)
-  if (snapshot.kind === 'word') return previewWordCommand(snapshot, command)
-  if (snapshot.kind === 'pdf') return previewPdfCommand(snapshot, command)
-  return previewTextOrCodeCommand(snapshot, command, virtualText)
+  if (snapshot.kind === 'excel') return previewExcelCommand(snapshot, command, virtualCtx?.excel)
+  if (snapshot.kind === 'word') return previewWordCommand(snapshot, command, virtualCtx?.word)
+  if (snapshot.kind === 'pdf') return previewPdfCommand(snapshot, command, virtualCtx?.pdf)
+  return previewTextOrCodeCommand(snapshot, command, virtualCtx?.text)
 }

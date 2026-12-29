@@ -478,6 +478,8 @@ pub(super) fn start_node(
     id: String,
     file_path: PathBuf,
     breakpoints: Vec<DebugBreakpoint>,
+    captured_epoch: u64,
+    my_gen: u64,
 ) -> AppResult<DebugStartResult> {
     let extension = file_path
         .extension()
@@ -608,25 +610,17 @@ pub(super) fn start_node(
         output_bytes,
         started: Instant::now(),
     });
-    // P8: duplicate check + insert happen under one lock. Two concurrent
-    // starts for the same window+id cannot both register; the loser rolls its
-    // child back instead of becoming an orphaned session.
+    // Lifecycle epoch + debug generation fence + duplicate check + insert
+    // happen under one lock so a stale/superseded start rolls back cleanly.
     let inserted = {
-        let mut active = sessions().lock();
-        match active.entry(session_key(&label, &id)) {
-            std::collections::hash_map::Entry::Occupied(_) => Err(AppError::new(
-                codes::SESSION_ALREADY_ACTIVE,
-                "A debug session with this id is already active",
-            )),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(session.clone());
-                Ok(())
-            }
-        }
+        use tauri::Manager;
+        let state = window.state::<crate::state::AppState>();
+        register_debug_session(&session, state.inner(), captured_epoch, my_gen)
     };
     if let Err(error) = inserted {
         stderr_gate.abort();
         stop_session(&session);
+        join_readers_with_timeout(vec![stderr_handle], READER_JOIN_TIMEOUT);
         return Err(error);
     }
     let started_ok = emit_event(&session, json!({ "event": "started", "kind": "node" }));
