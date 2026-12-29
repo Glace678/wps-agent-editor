@@ -232,13 +232,24 @@ try {
   assert.match(linuxDesktop, /^StartupWMClass=\{\{exec\}\}$/m)
   assert.match(linuxDesktop, /^Icon=\{\{icon\}\}$/m)
   assert.match(linuxDesktop, /^MimeType=\{\{mime_type\}\}$/m)
+  assert.equal(tauriConfig.build.beforeBuildCommand, 'npm run build:web')
   const linuxConfig = join(temporaryRoot, 'linux-release.json')
   runScript('tauri-release-config.mjs', [linuxConfig], {
     GITHUB_REPOSITORY: 'owner/repository',
     WAE_BUILD_TARGET: 'x86_64-unknown-linux-gnu',
     WAE_UPDATER_PUBLIC_KEY: tauriConfig.plugins.updater.pubkey,
   })
-  assert.equal(JSON.parse(await readFile(linuxConfig, 'utf8')).bundle.createUpdaterArtifacts, true)
+  const parsedLinuxConfig = JSON.parse(await readFile(linuxConfig, 'utf8'))
+  assert.equal(parsedLinuxConfig.bundle.createUpdaterArtifacts, true)
+  assert.equal(parsedLinuxConfig.build.beforeBuildCommand, '')
+
+  const unsignedConfigFile = join(temporaryRoot, 'unsigned-config.json')
+  runScript('tauri-unsigned-config.mjs', [unsignedConfigFile], {
+    WAE_BUILD_TARGET: 'x86_64-unknown-linux-gnu',
+  })
+  const parsedUnsignedConfig = JSON.parse(await readFile(unsignedConfigFile, 'utf8'))
+  assert.equal(parsedUnsignedConfig.bundle.createUpdaterArtifacts, false)
+  assert.equal(parsedUnsignedConfig.build.beforeBuildCommand, '')
 
   const windowsConfig = join(temporaryRoot, 'windows-release.json')
   const missingCertificate = runScript('tauri-release-config.mjs', [windowsConfig], {
@@ -273,9 +284,31 @@ try {
       /renderer provenance needs reachable commit history/)
   }
   for (const workflow of [ciWorkflow, signedWorkflow, unsignedWorkflow]) assertRendererHistory(workflow)
-  const installBrowser = ciWorkflow.indexOf('npx playwright install --with-deps chromium')
-  assert.ok(installBrowser >= 0 && installBrowser < ciWorkflow.indexOf('npm run test:web-canaries'),
-    'browser must be installed before the canaries that use it')
+  const ciJobBlocks = ciWorkflow.replace(/\r\n/g, '\n').split(/^(?=  [\w-]+:\s*$)/m)
+  const ciPlaywrightJobs = ciJobBlocks.filter((job) => (
+    /npm run test:e2e(?::prod-smoke)?\b/.test(job)
+    || (/npm run test:web-canaries\b/.test(job) && !/npm run test:web-canaries\s+--\s+--skip-e2e/.test(job))
+  ))
+  assert.ok(ciPlaywrightJobs.length >= 2, 'ci.yml must run both prod-smoke and sharded e2e Playwright jobs')
+  for (const job of ciPlaywrightJobs) {
+    const installBrowser = job.indexOf('npx playwright install --with-deps chromium')
+    const playwrightRunIndices = [
+      job.indexOf('npm run test:e2e'),
+      job.indexOf('npm run test:web-canaries'),
+    ].filter((idx) => idx >= 0)
+    assert.ok(
+      installBrowser >= 0 && playwrightRunIndices.length > 0 && installBrowser < Math.min(...playwrightRunIndices),
+      'browser must be installed before the Playwright steps that use it in each CI job',
+    )
+  }
+  const verifyGateJob = ciJobBlocks.find((job) => /^  verify:\s*$/m.test(job))
+  assert.ok(verifyGateJob, 'ci.yml must keep the aggregate verify gate job')
+  for (const requiredJob of ['verify-frontend-checks', 'verify-rust', 'verify-web-build-smoke', 'verify-e2e']) {
+    assert.match(verifyGateJob, new RegExp(`\\b${requiredJob}\\b`), `verify gate must depend on ${requiredJob}`)
+  }
+  const packageJob = ciJobBlocks.find((job) => /^  package:\s*$/m.test(job))
+  assert.ok(packageJob, 'ci.yml must define the package job')
+  assert.match(packageJob, /^\s+needs:\s+verify\b/m, 'package job must still depend on verify')
 
   const unsignedConfig = await readFile(join(root, 'scripts/release/tauri-unsigned-config.mjs'), 'utf8')
   const releaseConfig = await readFile(join(root, 'scripts/release/tauri-release-config.mjs'), 'utf8')
@@ -413,6 +446,46 @@ try {
     /^  package:\r?\n    if: github\.event_name == 'pull_request' \|\| \(github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'\)/m,
     'ci.yml package job must run on pull_request and pushes to main',
   )
+
+  // Strict Cargo, Playwright, and Vite cache contracts across workflows.
+  const requiredCargoHashInputs = [
+    'src-tauri/Cargo.lock',
+    'src-tauri/Cargo.toml',
+    'src-tauri/build.rs',
+    'src-tauri/tauri.conf.json',
+    'src-tauri/capabilities/**',
+    'src-tauri/icons/**',
+    'src-tauri/windows/**',
+    'src-tauri/linux/**',
+  ]
+  for (const [workflowName, workflowText] of [
+    ['ci.yml', ciWorkflow],
+    ['release.yml', signedWorkflow],
+    ['unsigned-prerelease.yml', unsignedWorkflow],
+  ]) {
+    assert.doesNotMatch(workflowText, /^\s*out\/renderer/m, `${workflowName} must never cache out/renderer`)
+    assert.match(workflowText, /cargo-release-package-\$\{\{\s*runner\.os\s*\}\}-\$\{\{\s*runner\.arch\s*\}\}-\$\{\{\s*matrix\.target\s*\}\}/,
+      `${workflowName} release Cargo cache key must include runner OS, arch, and matrix target`)
+    assert.match(workflowText, /rustc_version/, `${workflowName} Cargo cache key must include rustc --version output`)
+    assert.match(workflowText, /WAE_BUILD_TARGET/, `${workflowName} Cargo cache key must include WAE_BUILD_TARGET`)
+    assert.match(workflowText, /MACOSX_DEPLOYMENT_TARGET/, `${workflowName} Cargo cache key must include MACOSX_DEPLOYMENT_TARGET`)
+    assert.match(workflowText, /!src-tauri\/target\/.*office_agentic\*/, `${workflowName} Cargo cache must exclude main crate outputs so relinking is never skipped`)
+    for (const input of requiredCargoHashInputs) {
+      assert.ok(workflowText.includes(`'${input}'`), `${workflowName} Cargo cache key must hash ${input}`)
+    }
+  }
+  assert.match(ciWorkflow, /cargo-debug-verify-\$\{\{\s*runner\.os\s*\}\}/, 'ci.yml verify must isolate debug-verify Cargo cache')
+  assert.match(ciWorkflow, /path:\s*~\/\.cache\/ms-playwright/, 'ci.yml verify must cache Playwright browsers')
+  assert.match(ciWorkflow, /npx playwright install-deps chromium/, 'ci.yml verify must install only system deps on Playwright cache hit')
+  const ciVerifyJob = ciWorkflow.replace(/\r\n/g, '\n').split(/^  package:\s*$/m)[0]
+  assert.ok(
+    ciVerifyJob.indexOf('- run: npm ci') >= 0
+      && ciVerifyJob.indexOf('node_modules/.vite') > ciVerifyJob.indexOf('- run: npm ci'),
+    'ci.yml verify must restore node_modules/.vite cache after npm ci',
+  )
+  for (const viteInput of ['package-lock.json', 'patches/*.patch', 'vite.config.ts', 'tsconfig.web.json', 'src-tauri/tauri.conf.json']) {
+    assert.ok(ciVerifyJob.includes(`'${viteInput}'`), `ci.yml Vite cache key must hash ${viteInput}`)
+  }
 
   console.log('Release contract tests passed')
 } finally {

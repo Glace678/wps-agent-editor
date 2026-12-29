@@ -1,5 +1,17 @@
+diff --git a/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts b/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts
+index ff2ba34..71ef111 100644
+--- a/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts
++++ b/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts
+@@ -6,6 +6,7 @@ export type WorkbookInstance = ReturnType<typeof generateAPIs>;
+ type AdditionalProps = {
+     onChange?: (data: SheetType[]) => void;
+     onOp?: (op: Op[]) => void;
++    shouldEmitOp?: () => boolean;
+ };
+ declare const Workbook: React.ForwardRefExoticComponent<Settings & AdditionalProps & React.RefAttributes<{
+     applyOp: (ops: Op[]) => void;
 diff --git a/node_modules/@fortune-sheet/react/dist/index.esm.js b/node_modules/@fortune-sheet/react/dist/index.esm.js
-index c4486a2..87666c7 100644
+index c4486a2..67979fa 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.esm.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.esm.js
 @@ -1047,7 +1047,7 @@ var InputBox = function InputBox() {
@@ -43,7 +55,147 @@ index c4486a2..87666c7 100644
    return filterOptions == null ? (/*#__PURE__*/React.createElement("div", null)) : (/*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
      id: "luckysheet-filter-selected-sheet",
      className: "luckysheet-cell-selected luckysheet-filter-selected",
-@@ -3488,17 +3491,30 @@ var SheetOverlay = function SheetOverlay() {
+@@ -3358,6 +3361,10 @@ var SheetOverlay = function SheetOverlay() {
+   var containerRef = useRef(null);
+   var bottomAddRowInputRef = useRef(null);
+   var dataVerificationHintBoxRef = useRef(null);
++  var contextRef = useRef(context);
++  contextRef.current = context;
++  var mouseMoveRafRef = useRef(null);
++  var pendingMouseMoveRef = useRef(null);
+   var _useState = useState(""),
+     _useState2 = _slicedToArray(_useState, 2),
+     lastRangeText = _useState2[0],
+@@ -3421,13 +3428,115 @@ var SheetOverlay = function SheetOverlay() {
+       debouncedShowLinkCard(globalCache, rc.r, rc.c, false, true);
+     }
+   }, [debouncedShowLinkCard]);
+-  var onMouseMove = useCallback(function (nativeEvent) {
++  var shouldProcessMouseMoveInContext = useCallback(function (ctx, globalCache, eventSnapshot, container, scrollX, scrollY) {
++    var formulaCache = ctx.formulaCache;
++    var isInteractiveDrag = Boolean(
++      ctx.luckysheet_scroll_status
++      || ctx.luckysheet_select_status
++      || ctx.luckysheet_rows_selected_status
++      || ctx.luckysheet_cols_selected_status
++      || ctx.luckysheet_cell_selected_move
++      || ctx.luckysheet_cell_selected_extend
++      || ctx.luckysheet_cols_change_size
++      || ctx.luckysheet_rows_change_size
++      || ctx.luckysheet_cols_freeze_drag
++      || ctx.luckysheet_rows_freeze_drag
++      || (formulaCache && (formulaCache.rangestart || formulaCache.rangedrag_column_start || formulaCache.rangedrag_row_start))
++    );
++    if (isInteractiveDrag) {
++      return true;
++    }
++    var hasGlobalDrag = Boolean(
++      (globalCache.commentBox && (globalCache.commentBox.resizingId || globalCache.commentBox.movingId))
++      || globalCache.image
++      || (globalCache.searchDialog && globalCache.searchDialog.moveProps)
++      || (globalCache.linkCard && globalCache.linkCard.rangeSelectionModal)
++    );
++    if (hasGlobalDrag) {
++      return true;
++    }
++    if (!container || !scrollX || !scrollY) {
++      return false;
++    }
++    var rc = getCellRowColumn(ctx, eventSnapshot, container, scrollX, scrollY);
++    if (rc == null) {
++      return ctx.hoveredCommentBox != null;
++    }
++    var rcKey = "".concat(rc.r, "_").concat(rc.c);
++    var link = getCellHyperlink(ctx, rc.r, rc.c);
++    if (link != null) {
++      if (!ctx.linkCard || ctx.linkCard.rc !== rcKey || ctx.linkCard.sheetId !== ctx.currentSheetId) {
++        return true;
++      }
++      debouncedShowLinkCard(globalCache, rc.r, rc.c, false, true);
++    } else if (ctx.linkCard != null && !ctx.linkCard.selectingCellRange && (!ctx.linkCard.isEditing || ctx.linkCard.sheetId !== ctx.currentSheetId)) {
++      debouncedShowLinkCard(globalCache, rc.r, rc.c, false);
++    }
++    var sheetIndex = getSheetIndex(ctx, ctx.currentSheetId);
++    var currentSheet = sheetIndex != null ? ctx.luckysheetfile[sheetIndex] : null;
++    var flowdata = currentSheet ? currentSheet.data : null;
++    var cell = flowdata && flowdata[rc.r] ? flowdata[rc.r][rc.c] : null;
++    var comment = cell ? cell.ps : null;
++    var isCommentSuppressed = comment == null
++      || Boolean(comment.isShow)
++      || (Array.isArray(ctx.commentBoxes) && ctx.commentBoxes.some(function (v) {
++        return v.rc === rcKey;
++      }))
++      || Boolean(ctx.editingCommentBox && ctx.editingCommentBox.rc === rcKey);
++    if (isCommentSuppressed) {
++      return ctx.hoveredCommentBox != null;
++    }
++    return !ctx.hoveredCommentBox || ctx.hoveredCommentBox.rc !== rcKey;
++  }, [debouncedShowLinkCard]);
++  var processMouseMoveSnapshot = useCallback(function (eventSnapshot) {
++    var currentCtx = contextRef.current;
++    if (!currentCtx) {
++      return;
++    }
++    if (!shouldProcessMouseMoveInContext(currentCtx, refs.globalCache, eventSnapshot, containerRef.current, refs.scrollbarX.current, refs.scrollbarY.current)) {
++      return;
++    }
+     setContext(function (draftCtx) {
+-      overShowLinkCard(draftCtx, refs.globalCache, nativeEvent, containerRef.current, refs.scrollbarX.current, refs.scrollbarY.current);
+-      handleOverlayMouseMove(draftCtx, refs.globalCache, nativeEvent, refs.cellInput.current, refs.scrollbarX.current, refs.scrollbarY.current, containerRef.current, refs.fxInput.current);
++      overShowLinkCard(draftCtx, refs.globalCache, eventSnapshot, containerRef.current, refs.scrollbarX.current, refs.scrollbarY.current);
++      handleOverlayMouseMove(draftCtx, refs.globalCache, eventSnapshot, refs.cellInput.current, refs.scrollbarX.current, refs.scrollbarY.current, containerRef.current, refs.fxInput.current);
+     });
+-  }, [overShowLinkCard, refs.cellInput, refs.fxInput, refs.globalCache, refs.scrollbarX, refs.scrollbarY, setContext]);
++  }, [overShowLinkCard, refs.cellInput, refs.fxInput, refs.globalCache, refs.scrollbarX, refs.scrollbarY, setContext, shouldProcessMouseMoveInContext]);
++  var onMouseMove = useCallback(function (nativeEvent) {
++    pendingMouseMoveRef.current = {
++      pageX: nativeEvent.pageX,
++      pageY: nativeEvent.pageY,
++      clientX: nativeEvent.clientX,
++      clientY: nativeEvent.clientY,
++      ctrlKey: nativeEvent.ctrlKey,
++      shiftKey: nativeEvent.shiftKey,
++      altKey: nativeEvent.altKey,
++      metaKey: nativeEvent.metaKey,
++      buttons: nativeEvent.buttons,
++      button: nativeEvent.button,
++      target: nativeEvent.target
++    };
++    if (mouseMoveRafRef.current !== null) {
++      return;
++    }
++    mouseMoveRafRef.current = requestAnimationFrame(function () {
++      mouseMoveRafRef.current = null;
++      var latestEvent = pendingMouseMoveRef.current;
++      pendingMouseMoveRef.current = null;
++      if (latestEvent) {
++        processMouseMoveSnapshot(latestEvent);
++      }
++    });
++  }, [processMouseMoveSnapshot]);
+   var onMouseUp = useCallback(function (nativeEvent) {
++    if (mouseMoveRafRef.current !== null) {
++      cancelAnimationFrame(mouseMoveRafRef.current);
++      mouseMoveRafRef.current = null;
++    }
++    var pendingEvent = pendingMouseMoveRef.current;
++    pendingMouseMoveRef.current = null;
++    if (pendingEvent) {
++      processMouseMoveSnapshot(pendingEvent);
++    }
+     setContext(function (draftCtx) {
+       try {
+         handleOverlayMouseUp(draftCtx, refs.globalCache, settings, nativeEvent, refs.scrollbarX.current, refs.scrollbarY.current, containerRef.current, refs.cellInput.current, refs.fxInput.current);
+@@ -3435,7 +3544,7 @@ var SheetOverlay = function SheetOverlay() {
+         showAlert(e.message);
+       }
+     });
+-  }, [refs.cellInput, refs.fxInput, refs.globalCache, refs.scrollbarX, refs.scrollbarY, setContext, settings, showAlert]);
++  }, [processMouseMoveSnapshot, refs.cellInput, refs.fxInput, refs.globalCache, refs.scrollbarX, refs.scrollbarY, setContext, settings, showAlert]);
+   var onKeyDownForZoom = useCallback(function (ev) {
+     var newZoom = handleKeydownForZoom(ev, context.zoomRatio);
+     if (newZoom !== context.zoomRatio) {
+@@ -3488,17 +3597,30 @@ var SheetOverlay = function SheetOverlay() {
        insertRowColOp: insertRowColOp
      });
    }, [context, rightclick.rowOverLimit, setContext, showAlert]);
@@ -79,7 +231,25 @@ index c4486a2..87666c7 100644
        }
      });
    }, [context.currentSheetId, setContext]);
-@@ -3955,7 +3971,8 @@ var SheetOverlay = function SheetOverlay() {
+@@ -3530,8 +3652,16 @@ var SheetOverlay = function SheetOverlay() {
+     document.addEventListener("mousemove", onMouseMove);
+     return function () {
+       document.removeEventListener("mousemove", onMouseMove);
++      if (mouseMoveRafRef.current !== null) {
++        cancelAnimationFrame(mouseMoveRafRef.current);
++        mouseMoveRafRef.current = null;
++      }
++      pendingMouseMoveRef.current = null;
++      if (debouncedShowLinkCard && typeof debouncedShowLinkCard.cancel === "function") {
++        debouncedShowLinkCard.cancel();
++      }
+     };
+-  }, [onMouseMove]);
++  }, [debouncedShowLinkCard, onMouseMove]);
+   useEffect(function () {
+     document.addEventListener("mouseup", onMouseUp);
+     return function () {
+@@ -3955,7 +4085,8 @@ var SheetOverlay = function SheetOverlay() {
  
  var Sheet = function Sheet(_ref) {
    var _context$config, _context$config2, _context$config3;
@@ -89,7 +259,7 @@ index c4486a2..87666c7 100644
    var data = sheet.data;
    var containerRef = useRef(null);
    var placeholderRef = useRef(null);
-@@ -3964,28 +3981,69 @@ var Sheet = function Sheet(_ref) {
+@@ -3964,28 +4095,76 @@ var Sheet = function Sheet(_ref) {
      setContext = _useContext.setContext,
      refs = _useContext.refs,
      settings = _useContext.settings;
@@ -106,7 +276,7 @@ index c4486a2..87666c7 100644
 +    var rawDpr = settings.devicePixelRatio === 0 ? ((typeof globalThis !== "undefined" ? globalThis : window).devicePixelRatio || 1) : settings.devicePixelRatio;
 +    var nextDpr = Math.min(rawDpr || 1, 2);
 +    var cur = contextRef.current;
-+    if (!forceRedraw && cur.luckysheetTableContentHW[0] === nextW && cur.luckysheetTableContentHW[1] === nextH && cur.devicePixelRatio === nextDpr && cur.visibledatarow.length > 0 && cur.visibledatacolumn.length > 0) {
++    if (!forceRedraw && canvas.width > 0 && canvas.height > 0 && cur.luckysheetTableContentHW[0] === nextW && cur.luckysheetTableContentHW[1] === nextH && cur.devicePixelRatio === nextDpr && cur.visibledatarow.length > 0 && cur.visibledatacolumn.length > 0) {
 +      return;
 +    }
 +    setContext(function (draftCtx) {
@@ -122,6 +292,11 @@ index c4486a2..87666c7 100644
    useEffect(function () {
 +    if (syncViewportRef) {
 +      syncViewportRef.current = syncViewport;
++    }
++    var rawDpr = settings.devicePixelRatio === 0 ? ((typeof globalThis !== "undefined" ? globalThis : window).devicePixelRatio || 1) : settings.devicePixelRatio;
++    var nextDpr = Math.min(rawDpr || 1, 2);
++    if (Math.abs((contextRef.current.devicePixelRatio || 0) - nextDpr) > 0.001) {
++      syncViewport(false);
 +    }
      function resize() {
 -      if (!data) return;
@@ -142,11 +317,13 @@ index c4486a2..87666c7 100644
        window.removeEventListener("resize", resize);
      };
 -  }, [data, refs.canvas, setContext, settings.devicePixelRatio]);
-+  }, [syncViewport, syncViewportRef]);
++  }, [syncViewport, syncViewportRef, settings.devicePixelRatio]);
++  var tableCanvasRef = useRef(null);
    useEffect(function () {
 -    if (!data) return;
 +    var canvas = refs.canvas.current;
 +    return function () {
++      tableCanvasRef.current = null;
 +      var target = canvas || refs.canvas.current;
 +      if (target) {
 +        target.width = 0;
@@ -171,7 +348,7 @@ index c4486a2..87666c7 100644
    useEffect(function () {
      setContext(function (draftCtx) {
        return updateContextWithCanvas(draftCtx, refs.canvas.current, placeholderRef.current);
-@@ -3994,7 +4052,7 @@ var Sheet = function Sheet(_ref) {
+@@ -3994,13 +4173,22 @@ var Sheet = function Sheet(_ref) {
    useEffect(function () {
      initFreeze(context, refs.globalCache, context.currentSheetId);
    }, [refs.globalCache, sheet.frozen, context.currentSheetId, context.visibledatacolumn, context.visibledatarow]);
@@ -180,7 +357,24 @@ index c4486a2..87666c7 100644
      var _refs$globalCache$fre, _freeze$horizontal, _freeze$vertical;
      if (context.groupValuesRefreshData.length > 0) {
        return;
-@@ -4132,7 +4190,7 @@ var Button = function Button(_ref) {
+     }
+-    var tableCanvas = new Canvas(refs.canvas.current, context);
+-    if (tableCanvas == null) return;
++    var canvasEl = refs.canvas.current;
++    if (canvasEl == null) {
++      return;
++    }
++    var tableCanvas = tableCanvasRef.current;
++    if (tableCanvas == null || tableCanvas.canvasElement !== canvasEl) {
++      tableCanvas = new Canvas(canvasEl, context);
++      tableCanvasRef.current = tableCanvas;
++    } else {
++      tableCanvas.sheetCtx = context;
++    }
+     var freeze = (_refs$globalCache$fre = refs.globalCache.freezen) === null || _refs$globalCache$fre === void 0 ? void 0 : _refs$globalCache$fre[sheet.id];
+     if ((freeze === null || freeze === void 0 ? void 0 : (_freeze$horizontal = freeze.horizontal) === null || _freeze$horizontal === void 0 ? void 0 : _freeze$horizontal.freezenhorizontaldata) || (freeze === null || freeze === void 0 ? void 0 : (_freeze$vertical = freeze.vertical) === null || _freeze$vertical === void 0 ? void 0 : _freeze$vertical.freezenverticaldata)) {
+       var _freeze$horizontal2, _freeze$vertical2;
+@@ -4132,7 +4320,7 @@ var Button = function Button(_ref) {
      selected = _ref.selected,
      children = _ref.children;
    return /*#__PURE__*/React.createElement("div", {
@@ -189,7 +383,7 @@ index c4486a2..87666c7 100644
      onClick: onClick,
      tabIndex: 0,
      "data-tips": tooltip,
-@@ -5527,7 +5585,8 @@ var FormatSearch = function FormatSearch(_ref) {
+@@ -5527,7 +5715,8 @@ var FormatSearch = function FormatSearch(_ref) {
  var Toolbar = function Toolbar(_ref) {
    var _context$luckysheet_s, _flowdata$row, _settings$customToolb;
    var setMoreItems = _ref.setMoreItems,
@@ -199,7 +393,7 @@ index c4486a2..87666c7 100644
    var _useContext = useContext(WorkbookContext),
      context = _useContext.context,
      setContext = _useContext.setContext,
-@@ -5537,14 +5596,13 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5537,14 +5726,13 @@ var Toolbar = function Toolbar(_ref) {
      handleRedo = _useContext.handleRedo;
    var contextRef = useRef(context);
    var containerRef = useRef(null);
@@ -217,7 +411,7 @@ index c4486a2..87666c7 100644
    var _useDialog = useDialog(),
      showDialog = _useDialog.showDialog,
      hideDialog = _useDialog.hideDialog;
-@@ -5572,7 +5630,7 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5572,7 +5760,7 @@ var Toolbar = function Toolbar(_ref) {
      comment = _locale.comment,
      fontarray = _locale.fontarray;
    var toolbarFormat = locale(context).format;
@@ -226,7 +420,7 @@ index c4486a2..87666c7 100644
    var currency = settings.currency;
    var defaultFormat = defaultFmt(currency);
    var _useState5 = useState("#000000"),
-@@ -5610,41 +5668,101 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5610,41 +5798,101 @@ var Toolbar = function Toolbar(_ref) {
      if (_.isNil(subMenu)) return;
      subMenu.style.display = "none";
    }, []);
@@ -336,13 +530,12 @@ index c4486a2..87666c7 100644
 +          break;
          }
 -        break;
-+      }
+       }
 +      nextWrapIndex = Math.max(0, lastVisible - customPrefix);
 +      while (nextWrapIndex > 0 && settings.toolbarItems[nextWrapIndex] === "|") {
 +        nextWrapIndex -= 1;
-       }
-     }
--  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
++      }
++    }
 +    lastLayoutKeyRef.current = layoutKey;
 +    if (nextWrapIndex !== toolbarWrapIndex) {
 +      setToolbarWrapIndex(nextWrapIndex);
@@ -350,12 +543,13 @@ index c4486a2..87666c7 100644
 +      if (moreItemsOpen) setMoreItems(overflowAfter(nextWrapIndex));
 +    } else if (moreItemsOpen && nextWrapIndex >= settings.toolbarItems.length - 1) {
 +      setMoreItems(null);
-+    }
+     }
+-  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
 +  });
    var getToolbarItem = useCallback(function (name, i) {
      var _toolbarItemSelectedF;
      var tooltip = toolbar[name];
-@@ -6661,9 +6779,7 @@ var Toolbar = function Toolbar(_ref) {
+@@ -6661,9 +6909,7 @@ var Toolbar = function Toolbar(_ref) {
        if (moreItemsOpen) {
          setMoreItems(null);
        } else {
@@ -366,7 +560,7 @@ index c4486a2..87666c7 100644
        }
      }
    })) : null));
-@@ -6895,24 +7011,32 @@ var SheetItem = function SheetItem(_ref) {
+@@ -6895,24 +7141,32 @@ var SheetItem = function SheetItem(_ref) {
      showAlert = _useAlert.showAlert;
    var _locale = locale(context),
      info = _locale.info;
@@ -403,7 +597,7 @@ index c4486a2..87666c7 100644
    useEffect(function () {
      if (!editable.current) return;
      if (editing) {
-@@ -7492,7 +7616,7 @@ var CustomSort = function CustomSort() {
+@@ -7492,7 +7746,7 @@ var CustomSort = function CustomSort() {
      className: "button-basic button-primary",
      onClick: function onClick() {
        setContext(function (draftCtx) {
@@ -412,7 +606,7 @@ index c4486a2..87666c7 100644
          draftCtx.contextMenu = {};
        });
        hideDialog();
-@@ -10680,24 +10804,32 @@ var SheetListItem = function SheetListItem(_ref) {
+@@ -10680,24 +10934,32 @@ var SheetListItem = function SheetListItem(_ref) {
      setContext = _useContext.setContext,
      refs = _useContext.refs;
    var containerRef = useRef(null);
@@ -449,7 +643,196 @@ index c4486a2..87666c7 100644
    return /*#__PURE__*/React.createElement("div", {
      className: "fortune-sheet-list-item",
      key: sheet.id,
-@@ -10834,6 +10966,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -10766,7 +11028,31 @@ var SheetList = function SheetList() {
+   }));
+ };
+ 
+-var _excluded = ["onChange", "onOp", "data"];
++var _excluded = ["onChange", "onOp", "shouldEmitOp", "data"];
++var MAX_UNDO_STEPS = 100;
++var MAX_UNDO_PATCHES = 200000;
++function countUndoEntryPatches(entry) {
++  var patchesLen = entry && Array.isArray(entry.patches) ? entry.patches.length : 0;
++  var inverseLen = entry && Array.isArray(entry.inversePatches) ? entry.inversePatches.length : 0;
++  return patchesLen + inverseLen;
++}
++function trimBoundedUndoList(undoList) {
++  if (!Array.isArray(undoList) || undoList.length <= 1) {
++    return;
++  }
++  var totalPatches = 0;
++  for (var i = 0; i < undoList.length; i += 1) {
++    totalPatches += countUndoEntryPatches(undoList[i]);
++  }
++  var dropCount = 0;
++  while (undoList.length - dropCount > 1 && (undoList.length - dropCount > MAX_UNDO_STEPS || totalPatches > MAX_UNDO_PATCHES)) {
++    totalPatches -= countUndoEntryPatches(undoList[dropCount]);
++    dropCount += 1;
++  }
++  if (dropCount > 0) {
++    undoList.splice(0, dropCount);
++  }
++}
+ enablePatches();
+ var triggerGroupValuesRefresh = function triggerGroupValuesRefresh(ctx) {
+   if (ctx.groupValuesRefreshData.length > 0) {
+@@ -10783,10 +11069,155 @@ var concatProducer = function concatProducer() {
+     });
+   };
+ };
++var UNDO_HISTORY_BUDGETS = {
++  low: {
++    maxEntries: 50,
++    maxBytes: 8 * 1024 * 1024
++  },
++  medium: {
++    maxEntries: 100,
++    maxBytes: 16 * 1024 * 1024
++  },
++  high: {
++    maxEntries: 150,
++    maxBytes: 32 * 1024 * 1024
++  }
++};
++function resolveUndoHistoryBudget() {
++  var nav = typeof navigator !== "undefined" ? navigator : null;
++  var reported = nav && typeof nav.deviceMemory === "number" ? nav.deviceMemory : null;
++  if (reported === null || !Number.isFinite(reported) || reported <= 0) {
++    return UNDO_HISTORY_BUDGETS.medium;
++  }
++  if (reported <= 4) {
++    return UNDO_HISTORY_BUDGETS.low;
++  }
++  if (reported <= 8) {
++    return UNDO_HISTORY_BUDGETS.medium;
++  }
++  return UNDO_HISTORY_BUDGETS.high;
++}
++function estimateHistoryValueBytes(value, depth) {
++  if (value == null) {
++    return 8;
++  }
++  var valueType = typeof value;
++  if (valueType === "string") {
++    return 32 + value.length * 2;
++  }
++  if (valueType === "number" || valueType === "boolean") {
++    return 16;
++  }
++  if (depth >= 3) {
++    return 64;
++  }
++  if (Array.isArray(value)) {
++    var len = value.length;
++    if (len === 0) {
++      return 32;
++    }
++    var sampleCount = Math.min(len, 16);
++    var sampleSum = 0;
++    for (var i = 0; i < sampleCount; i += 1) {
++      sampleSum += estimateHistoryValueBytes(value[i], depth + 1);
++    }
++    return 48 + Math.round(sampleSum / sampleCount * len);
++  }
++  if (valueType === "object") {
++    var keys = Object.keys(value);
++    var keyLimit = Math.min(keys.length, 24);
++    var objSum = 48;
++    for (var k = 0; k < keyLimit; k += 1) {
++      var key = keys[k];
++      objSum += 24 + key.length * 2 + estimateHistoryValueBytes(value[key], depth + 1);
++    }
++    if (keys.length > keyLimit) {
++      objSum += (keys.length - keyLimit) * 64;
++    }
++    return objSum;
++  }
++  return 32;
++}
++function estimateHistoryPatchListBytes(patchList) {
++  if (!Array.isArray(patchList) || patchList.length === 0) {
++    return 0;
++  }
++  var bytes = 48;
++  for (var i = 0; i < patchList.length; i += 1) {
++    var patch = patchList[i];
++    if (!patch) {
++      continue;
++    }
++    bytes += 96;
++    if (Array.isArray(patch.path)) {
++      bytes += patch.path.length * 24;
++    }
++    if ("value" in patch) {
++      bytes += estimateHistoryValueBytes(patch.value, 0);
++    }
++  }
++  return bytes;
++}
++function estimateHistoryEntryBytes(entry) {
++  if (!entry || typeof entry !== "object") {
++    return 256;
++  }
++  if (typeof entry._estimatedBytes === "number" && Number.isFinite(entry._estimatedBytes) && entry._estimatedBytes > 0) {
++    return entry._estimatedBytes;
++  }
++  var bytes = 256;
++  var deletedSheetValue = entry.options && entry.options.deletedSheet && entry.options.deletedSheet.value;
++  if (deletedSheetValue) {
++    bytes += 2048;
++    if (Array.isArray(deletedSheetValue.celldata)) {
++      bytes += deletedSheetValue.celldata.length * 160;
++    } else if (Array.isArray(deletedSheetValue.data)) {
++      var rows = deletedSheetValue.data.length;
++      var cols = rows > 0 && Array.isArray(deletedSheetValue.data[0]) ? deletedSheetValue.data[0].length : 0;
++      bytes += rows * cols * 48;
++    }
++    if (deletedSheetValue.images) {
++      bytes += estimateHistoryValueBytes(deletedSheetValue.images, 0);
++    }
++    if (Array.isArray(deletedSheetValue.calcChain)) {
++      bytes += deletedSheetValue.calcChain.length * 96;
++    }
++  }
++  bytes += estimateHistoryPatchListBytes(entry.patches);
++  if (!deletedSheetValue) {
++    bytes += estimateHistoryPatchListBytes(entry.inversePatches);
++  }
++  entry._estimatedBytes = bytes;
++  return bytes;
++}
++function pushUndoHistoryEntry(undoList, entry) {
++  if (!Array.isArray(undoList)) {
++    return;
++  }
++  var budget = resolveUndoHistoryBudget();
++  estimateHistoryEntryBytes(entry);
++  undoList.push(entry);
++  if (undoList.length > budget.maxEntries) {
++    undoList.splice(0, undoList.length - budget.maxEntries);
++  }
++  var totalBytes = 0;
++  for (var i = 0; i < undoList.length; i += 1) {
++    totalBytes += estimateHistoryEntryBytes(undoList[i]);
++  }
++  var dropCount = 0;
++  while (undoList.length - dropCount > 1 && totalBytes > budget.maxBytes) {
++    totalBytes -= estimateHistoryEntryBytes(undoList[dropCount]);
++    dropCount += 1;
++  }
++  if (dropCount > 0) {
++    undoList.splice(0, dropCount);
++  }
++}
+ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+   var _context$luckysheetfi;
+   var onChange = _ref.onChange,
+     onOp = _ref.onOp,
++    shouldEmitOp = _ref.shouldEmitOp,
+     originalData = _ref.data,
+     props = _objectWithoutProperties(_ref, _excluded);
+   var globalCache = useRef({
+@@ -10834,6 +11265,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      _useState6 = _slicedToArray(_useState5, 2),
      calInfo = _useState6[0],
      setCalInfo = _useState6[1];
@@ -461,7 +844,34 @@ index c4486a2..87666c7 100644
    var mergedSettings = useMemo(function () {
      return _.assign(_.cloneDeep(defaultSettings), props);
    }, _toConsumableArray(_.values(props)));
-@@ -11039,7 +11176,16 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -10881,10 +11317,10 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+   }, []);
+   var emitOp = useCallback(function (ctx, patches, options) {
+     var undo = arguments.length > 3 && arguments[3] !== undefined ? arguments[3] : false;
+-    if (onOp) {
++    if (onOp && (!shouldEmitOp || shouldEmitOp())) {
+       onOp(patchToOp(ctx, patches, options, undo));
+     }
+-  }, [onOp]);
++  }, [onOp, shouldEmitOp]);
+   function reduceUndoList(ctx, ctxBefore) {
+     var sheetsId = ctx.luckysheetfile.map(function (sheet) {
+       return sheet.id;
+@@ -10983,11 +11419,12 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+             options.addSheet = {};
+             options.addSheet.id = result.luckysheetfile[result.luckysheetfile.length - 1].id;
+           }
+-          globalCache.current.undoList.push({
++          pushUndoHistoryEntry(globalCache.current.undoList, {
+             patches: filteredPatches,
+             inversePatches: filteredInversePatches,
+             options: options
+           });
++          trimBoundedUndoList(globalCache.current.undoList);
+           globalCache.current.redoList = [];
+           emitOp(result, filteredPatches, options);
+         }
+@@ -11039,7 +11476,16 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
            delete inversedOptions.addSheet.value.data;
          }
          emitOp(newContext, history.inversePatches, inversedOptions, true);
@@ -479,9 +889,13 @@ index c4486a2..87666c7 100644
          return newContext;
        });
      }
-@@ -11052,7 +11198,16 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11050,9 +11496,19 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+       setContext(function (ctx_) {
+         var _history$options7, _history$options8, _history$options9;
          var newContext = applyPatches(ctx_, history.patches);
-         globalCache.current.undoList.push(history);
+-        globalCache.current.undoList.push(history);
++        pushUndoHistoryEntry(globalCache.current.undoList, history);
++        trimBoundedUndoList(globalCache.current.undoList);
          emitOp(newContext, history.patches, history.options);
 -        if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "redo");
 +        if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) {
@@ -497,7 +911,7 @@ index c4486a2..87666c7 100644
          return newContext;
        });
      }
-@@ -11089,12 +11244,23 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11089,12 +11545,23 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
            ensureSheetIndex(draftData, mergedSettings.generateSheetId);
          });
          draftCtx.luckysheetfile = newData;
@@ -522,7 +936,7 @@ index c4486a2..87666c7 100644
          });
        }
        if (mergedSettings.devicePixelRatio > 0) {
-@@ -11127,17 +11293,21 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11127,17 +11594,21 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
        if (_.isEmpty(draftCtx.luckysheet_select_save) && !_.isEmpty(sheet.luckysheet_select_save)) {
          draftCtx.luckysheet_select_save = sheet.luckysheet_select_save;
        }
@@ -547,7 +961,7 @@ index c4486a2..87666c7 100644
            }];
          }
        }
-@@ -11208,31 +11378,139 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11208,31 +11679,139 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
        if (!clipboardData) {
          clipboardData = window.clipboardData;
        }
@@ -708,7 +1122,7 @@ index c4486a2..87666c7 100644
          } catch (err) {
            console.error(err);
          }
-@@ -11249,7 +11527,66 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11249,7 +11828,66 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      };
    }, [onPaste]);
    useImperativeHandle(ref, function () {
@@ -776,7 +1190,7 @@ index c4486a2..87666c7 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11279,9 +11616,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11279,9 +11917,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React.createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,
@@ -791,7 +1205,7 @@ index c4486a2..87666c7 100644
      onClose: onMoreToolbarItemsClose
    }, moreToolbarItems)), !_.isEmpty(context.contextMenu) && (/*#__PURE__*/React.createElement("div", {
 diff --git a/node_modules/@fortune-sheet/react/dist/index.js b/node_modules/@fortune-sheet/react/dist/index.js
-index e404551..fc79be6 100644
+index e404551..3ec41fe 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.js
 @@ -1058,7 +1058,7 @@ var InputBox = function InputBox() {
@@ -835,7 +1249,147 @@ index e404551..fc79be6 100644
    return filterOptions == null ? (/*#__PURE__*/React__default['default'].createElement("div", null)) : (/*#__PURE__*/React__default['default'].createElement(React__default['default'].Fragment, null, /*#__PURE__*/React__default['default'].createElement("div", {
      id: "luckysheet-filter-selected-sheet",
      className: "luckysheet-cell-selected luckysheet-filter-selected",
-@@ -3499,17 +3502,30 @@ var SheetOverlay = function SheetOverlay() {
+@@ -3369,6 +3372,10 @@ var SheetOverlay = function SheetOverlay() {
+   var containerRef = React.useRef(null);
+   var bottomAddRowInputRef = React.useRef(null);
+   var dataVerificationHintBoxRef = React.useRef(null);
++  var contextRef = React.useRef(context);
++  contextRef.current = context;
++  var mouseMoveRafRef = React.useRef(null);
++  var pendingMouseMoveRef = React.useRef(null);
+   var _useState = React.useState(""),
+     _useState2 = _slicedToArray(_useState, 2),
+     lastRangeText = _useState2[0],
+@@ -3432,13 +3439,115 @@ var SheetOverlay = function SheetOverlay() {
+       debouncedShowLinkCard(globalCache, rc.r, rc.c, false, true);
+     }
+   }, [debouncedShowLinkCard]);
+-  var onMouseMove = React.useCallback(function (nativeEvent) {
++  var shouldProcessMouseMoveInContext = React.useCallback(function (ctx, globalCache, eventSnapshot, container, scrollX, scrollY) {
++    var formulaCache = ctx.formulaCache;
++    var isInteractiveDrag = Boolean(
++      ctx.luckysheet_scroll_status
++      || ctx.luckysheet_select_status
++      || ctx.luckysheet_rows_selected_status
++      || ctx.luckysheet_cols_selected_status
++      || ctx.luckysheet_cell_selected_move
++      || ctx.luckysheet_cell_selected_extend
++      || ctx.luckysheet_cols_change_size
++      || ctx.luckysheet_rows_change_size
++      || ctx.luckysheet_cols_freeze_drag
++      || ctx.luckysheet_rows_freeze_drag
++      || (formulaCache && (formulaCache.rangestart || formulaCache.rangedrag_column_start || formulaCache.rangedrag_row_start))
++    );
++    if (isInteractiveDrag) {
++      return true;
++    }
++    var hasGlobalDrag = Boolean(
++      (globalCache.commentBox && (globalCache.commentBox.resizingId || globalCache.commentBox.movingId))
++      || globalCache.image
++      || (globalCache.searchDialog && globalCache.searchDialog.moveProps)
++      || (globalCache.linkCard && globalCache.linkCard.rangeSelectionModal)
++    );
++    if (hasGlobalDrag) {
++      return true;
++    }
++    if (!container || !scrollX || !scrollY) {
++      return false;
++    }
++    var rc = core.getCellRowColumn(ctx, eventSnapshot, container, scrollX, scrollY);
++    if (rc == null) {
++      return ctx.hoveredCommentBox != null;
++    }
++    var rcKey = "".concat(rc.r, "_").concat(rc.c);
++    var link = core.getCellHyperlink(ctx, rc.r, rc.c);
++    if (link != null) {
++      if (!ctx.linkCard || ctx.linkCard.rc !== rcKey || ctx.linkCard.sheetId !== ctx.currentSheetId) {
++        return true;
++      }
++      debouncedShowLinkCard(globalCache, rc.r, rc.c, false, true);
++    } else if (ctx.linkCard != null && !ctx.linkCard.selectingCellRange && (!ctx.linkCard.isEditing || ctx.linkCard.sheetId !== ctx.currentSheetId)) {
++      debouncedShowLinkCard(globalCache, rc.r, rc.c, false);
++    }
++    var sheetIndex = core.getSheetIndex(ctx, ctx.currentSheetId);
++    var currentSheet = sheetIndex != null ? ctx.luckysheetfile[sheetIndex] : null;
++    var flowdata = currentSheet ? currentSheet.data : null;
++    var cell = flowdata && flowdata[rc.r] ? flowdata[rc.r][rc.c] : null;
++    var comment = cell ? cell.ps : null;
++    var isCommentSuppressed = comment == null
++      || Boolean(comment.isShow)
++      || (Array.isArray(ctx.commentBoxes) && ctx.commentBoxes.some(function (v) {
++        return v.rc === rcKey;
++      }))
++      || Boolean(ctx.editingCommentBox && ctx.editingCommentBox.rc === rcKey);
++    if (isCommentSuppressed) {
++      return ctx.hoveredCommentBox != null;
++    }
++    return !ctx.hoveredCommentBox || ctx.hoveredCommentBox.rc !== rcKey;
++  }, [debouncedShowLinkCard]);
++  var processMouseMoveSnapshot = React.useCallback(function (eventSnapshot) {
++    var currentCtx = contextRef.current;
++    if (!currentCtx) {
++      return;
++    }
++    if (!shouldProcessMouseMoveInContext(currentCtx, refs.globalCache, eventSnapshot, containerRef.current, refs.scrollbarX.current, refs.scrollbarY.current)) {
++      return;
++    }
+     setContext(function (draftCtx) {
+-      overShowLinkCard(draftCtx, refs.globalCache, nativeEvent, containerRef.current, refs.scrollbarX.current, refs.scrollbarY.current);
+-      core.handleOverlayMouseMove(draftCtx, refs.globalCache, nativeEvent, refs.cellInput.current, refs.scrollbarX.current, refs.scrollbarY.current, containerRef.current, refs.fxInput.current);
++      overShowLinkCard(draftCtx, refs.globalCache, eventSnapshot, containerRef.current, refs.scrollbarX.current, refs.scrollbarY.current);
++      core.handleOverlayMouseMove(draftCtx, refs.globalCache, eventSnapshot, refs.cellInput.current, refs.scrollbarX.current, refs.scrollbarY.current, containerRef.current, refs.fxInput.current);
+     });
+-  }, [overShowLinkCard, refs.cellInput, refs.fxInput, refs.globalCache, refs.scrollbarX, refs.scrollbarY, setContext]);
++  }, [overShowLinkCard, refs.cellInput, refs.fxInput, refs.globalCache, refs.scrollbarX, refs.scrollbarY, setContext, shouldProcessMouseMoveInContext]);
++  var onMouseMove = React.useCallback(function (nativeEvent) {
++    pendingMouseMoveRef.current = {
++      pageX: nativeEvent.pageX,
++      pageY: nativeEvent.pageY,
++      clientX: nativeEvent.clientX,
++      clientY: nativeEvent.clientY,
++      ctrlKey: nativeEvent.ctrlKey,
++      shiftKey: nativeEvent.shiftKey,
++      altKey: nativeEvent.altKey,
++      metaKey: nativeEvent.metaKey,
++      buttons: nativeEvent.buttons,
++      button: nativeEvent.button,
++      target: nativeEvent.target
++    };
++    if (mouseMoveRafRef.current !== null) {
++      return;
++    }
++    mouseMoveRafRef.current = requestAnimationFrame(function () {
++      mouseMoveRafRef.current = null;
++      var latestEvent = pendingMouseMoveRef.current;
++      pendingMouseMoveRef.current = null;
++      if (latestEvent) {
++        processMouseMoveSnapshot(latestEvent);
++      }
++    });
++  }, [processMouseMoveSnapshot]);
+   var onMouseUp = React.useCallback(function (nativeEvent) {
++    if (mouseMoveRafRef.current !== null) {
++      cancelAnimationFrame(mouseMoveRafRef.current);
++      mouseMoveRafRef.current = null;
++    }
++    var pendingEvent = pendingMouseMoveRef.current;
++    pendingMouseMoveRef.current = null;
++    if (pendingEvent) {
++      processMouseMoveSnapshot(pendingEvent);
++    }
+     setContext(function (draftCtx) {
+       try {
+         core.handleOverlayMouseUp(draftCtx, refs.globalCache, settings, nativeEvent, refs.scrollbarX.current, refs.scrollbarY.current, containerRef.current, refs.cellInput.current, refs.fxInput.current);
+@@ -3446,7 +3555,7 @@ var SheetOverlay = function SheetOverlay() {
+         showAlert(e.message);
+       }
+     });
+-  }, [refs.cellInput, refs.fxInput, refs.globalCache, refs.scrollbarX, refs.scrollbarY, setContext, settings, showAlert]);
++  }, [processMouseMoveSnapshot, refs.cellInput, refs.fxInput, refs.globalCache, refs.scrollbarX, refs.scrollbarY, setContext, settings, showAlert]);
+   var onKeyDownForZoom = React.useCallback(function (ev) {
+     var newZoom = core.handleKeydownForZoom(ev, context.zoomRatio);
+     if (newZoom !== context.zoomRatio) {
+@@ -3499,17 +3608,30 @@ var SheetOverlay = function SheetOverlay() {
        insertRowColOp: insertRowColOp
      });
    }, [context, rightclick.rowOverLimit, setContext, showAlert]);
@@ -871,7 +1425,25 @@ index e404551..fc79be6 100644
        }
      });
    }, [context.currentSheetId, setContext]);
-@@ -3966,7 +3982,8 @@ var SheetOverlay = function SheetOverlay() {
+@@ -3541,8 +3663,16 @@ var SheetOverlay = function SheetOverlay() {
+     document.addEventListener("mousemove", onMouseMove);
+     return function () {
+       document.removeEventListener("mousemove", onMouseMove);
++      if (mouseMoveRafRef.current !== null) {
++        cancelAnimationFrame(mouseMoveRafRef.current);
++        mouseMoveRafRef.current = null;
++      }
++      pendingMouseMoveRef.current = null;
++      if (debouncedShowLinkCard && typeof debouncedShowLinkCard.cancel === "function") {
++        debouncedShowLinkCard.cancel();
++      }
+     };
+-  }, [onMouseMove]);
++  }, [debouncedShowLinkCard, onMouseMove]);
+   React.useEffect(function () {
+     document.addEventListener("mouseup", onMouseUp);
+     return function () {
+@@ -3966,7 +4096,8 @@ var SheetOverlay = function SheetOverlay() {
  
  var Sheet = function Sheet(_ref) {
    var _context$config, _context$config2, _context$config3;
@@ -881,7 +1453,7 @@ index e404551..fc79be6 100644
    var data = sheet.data;
    var containerRef = React.useRef(null);
    var placeholderRef = React.useRef(null);
-@@ -3975,28 +3992,69 @@ var Sheet = function Sheet(_ref) {
+@@ -3975,28 +4106,76 @@ var Sheet = function Sheet(_ref) {
      setContext = _useContext.setContext,
      refs = _useContext.refs,
      settings = _useContext.settings;
@@ -898,7 +1470,7 @@ index e404551..fc79be6 100644
 +    var rawDpr = settings.devicePixelRatio === 0 ? ((typeof globalThis !== "undefined" ? globalThis : window).devicePixelRatio || 1) : settings.devicePixelRatio;
 +    var nextDpr = Math.min(rawDpr || 1, 2);
 +    var cur = contextRef.current;
-+    if (!forceRedraw && cur.luckysheetTableContentHW[0] === nextW && cur.luckysheetTableContentHW[1] === nextH && cur.devicePixelRatio === nextDpr && cur.visibledatarow.length > 0 && cur.visibledatacolumn.length > 0) {
++    if (!forceRedraw && canvas.width > 0 && canvas.height > 0 && cur.luckysheetTableContentHW[0] === nextW && cur.luckysheetTableContentHW[1] === nextH && cur.devicePixelRatio === nextDpr && cur.visibledatarow.length > 0 && cur.visibledatacolumn.length > 0) {
 +      return;
 +    }
 +    setContext(function (draftCtx) {
@@ -914,6 +1486,11 @@ index e404551..fc79be6 100644
    React.useEffect(function () {
 +    if (syncViewportRef) {
 +      syncViewportRef.current = syncViewport;
++    }
++    var rawDpr = settings.devicePixelRatio === 0 ? ((typeof globalThis !== "undefined" ? globalThis : window).devicePixelRatio || 1) : settings.devicePixelRatio;
++    var nextDpr = Math.min(rawDpr || 1, 2);
++    if (Math.abs((contextRef.current.devicePixelRatio || 0) - nextDpr) > 0.001) {
++      syncViewport(false);
 +    }
      function resize() {
 -      if (!data) return;
@@ -934,11 +1511,13 @@ index e404551..fc79be6 100644
        window.removeEventListener("resize", resize);
      };
 -  }, [data, refs.canvas, setContext, settings.devicePixelRatio]);
-+  }, [syncViewport, syncViewportRef]);
++  }, [syncViewport, syncViewportRef, settings.devicePixelRatio]);
++  var tableCanvasRef = React.useRef(null);
    React.useEffect(function () {
 -    if (!data) return;
 +    var canvas = refs.canvas.current;
 +    return function () {
++      tableCanvasRef.current = null;
 +      var target = canvas || refs.canvas.current;
 +      if (target) {
 +        target.width = 0;
@@ -963,7 +1542,7 @@ index e404551..fc79be6 100644
    React.useEffect(function () {
      setContext(function (draftCtx) {
        return core.updateContextWithCanvas(draftCtx, refs.canvas.current, placeholderRef.current);
-@@ -4005,7 +4063,7 @@ var Sheet = function Sheet(_ref) {
+@@ -4005,13 +4184,22 @@ var Sheet = function Sheet(_ref) {
    React.useEffect(function () {
      core.initFreeze(context, refs.globalCache, context.currentSheetId);
    }, [refs.globalCache, sheet.frozen, context.currentSheetId, context.visibledatacolumn, context.visibledatarow]);
@@ -972,7 +1551,24 @@ index e404551..fc79be6 100644
      var _refs$globalCache$fre, _freeze$horizontal, _freeze$vertical;
      if (context.groupValuesRefreshData.length > 0) {
        return;
-@@ -4143,7 +4201,7 @@ var Button = function Button(_ref) {
+     }
+-    var tableCanvas = new core.Canvas(refs.canvas.current, context);
+-    if (tableCanvas == null) return;
++    var canvasEl = refs.canvas.current;
++    if (canvasEl == null) {
++      return;
++    }
++    var tableCanvas = tableCanvasRef.current;
++    if (tableCanvas == null || tableCanvas.canvasElement !== canvasEl) {
++      tableCanvas = new core.Canvas(canvasEl, context);
++      tableCanvasRef.current = tableCanvas;
++    } else {
++      tableCanvas.sheetCtx = context;
++    }
+     var freeze = (_refs$globalCache$fre = refs.globalCache.freezen) === null || _refs$globalCache$fre === void 0 ? void 0 : _refs$globalCache$fre[sheet.id];
+     if ((freeze === null || freeze === void 0 ? void 0 : (_freeze$horizontal = freeze.horizontal) === null || _freeze$horizontal === void 0 ? void 0 : _freeze$horizontal.freezenhorizontaldata) || (freeze === null || freeze === void 0 ? void 0 : (_freeze$vertical = freeze.vertical) === null || _freeze$vertical === void 0 ? void 0 : _freeze$vertical.freezenverticaldata)) {
+       var _freeze$horizontal2, _freeze$vertical2;
+@@ -4143,7 +4331,7 @@ var Button = function Button(_ref) {
      selected = _ref.selected,
      children = _ref.children;
    return /*#__PURE__*/React__default['default'].createElement("div", {
@@ -981,7 +1577,7 @@ index e404551..fc79be6 100644
      onClick: onClick,
      tabIndex: 0,
      "data-tips": tooltip,
-@@ -5538,7 +5596,8 @@ var FormatSearch = function FormatSearch(_ref) {
+@@ -5538,7 +5726,8 @@ var FormatSearch = function FormatSearch(_ref) {
  var Toolbar = function Toolbar(_ref) {
    var _context$luckysheet_s, _flowdata$row, _settings$customToolb;
    var setMoreItems = _ref.setMoreItems,
@@ -991,7 +1587,7 @@ index e404551..fc79be6 100644
    var _useContext = React.useContext(WorkbookContext),
      context = _useContext.context,
      setContext = _useContext.setContext,
-@@ -5548,14 +5607,13 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5548,14 +5737,13 @@ var Toolbar = function Toolbar(_ref) {
      handleRedo = _useContext.handleRedo;
    var contextRef = React.useRef(context);
    var containerRef = React.useRef(null);
@@ -1009,7 +1605,7 @@ index e404551..fc79be6 100644
    var _useDialog = useDialog(),
      showDialog = _useDialog.showDialog,
      hideDialog = _useDialog.hideDialog;
-@@ -5583,7 +5641,7 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5583,7 +5771,7 @@ var Toolbar = function Toolbar(_ref) {
      comment = _locale.comment,
      fontarray = _locale.fontarray;
    var toolbarFormat = core.locale(context).format;
@@ -1018,7 +1614,7 @@ index e404551..fc79be6 100644
    var currency = settings.currency;
    var defaultFormat = defaultFmt(currency);
    var _useState5 = React.useState("#000000"),
-@@ -5621,41 +5679,101 @@ var Toolbar = function Toolbar(_ref) {
+@@ -5621,41 +5809,101 @@ var Toolbar = function Toolbar(_ref) {
      if (___default['default'].isNil(subMenu)) return;
      subMenu.style.display = "none";
    }, []);
@@ -1128,13 +1724,12 @@ index e404551..fc79be6 100644
 +          break;
          }
 -        break;
-+      }
+       }
 +      nextWrapIndex = Math.max(0, lastVisible - customPrefix);
 +      while (nextWrapIndex > 0 && settings.toolbarItems[nextWrapIndex] === "|") {
 +        nextWrapIndex -= 1;
-       }
-     }
--  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
++      }
++    }
 +    lastLayoutKeyRef.current = layoutKey;
 +    if (nextWrapIndex !== toolbarWrapIndex) {
 +      setToolbarWrapIndex(nextWrapIndex);
@@ -1142,12 +1737,13 @@ index e404551..fc79be6 100644
 +      if (moreItemsOpen) setMoreItems(overflowAfter(nextWrapIndex));
 +    } else if (moreItemsOpen && nextWrapIndex >= settings.toolbarItems.length - 1) {
 +      setMoreItems(null);
-+    }
+     }
+-  }, [itemLocations, setMoreItems, settings.toolbarItems.length, sheetWidth]);
 +  });
    var getToolbarItem = React.useCallback(function (name, i) {
      var _toolbarItemSelectedF;
      var tooltip = toolbar[name];
-@@ -6672,9 +6790,7 @@ var Toolbar = function Toolbar(_ref) {
+@@ -6672,9 +6920,7 @@ var Toolbar = function Toolbar(_ref) {
        if (moreItemsOpen) {
          setMoreItems(null);
        } else {
@@ -1158,7 +1754,7 @@ index e404551..fc79be6 100644
        }
      }
    })) : null));
-@@ -6906,24 +7022,32 @@ var SheetItem = function SheetItem(_ref) {
+@@ -6906,24 +7152,32 @@ var SheetItem = function SheetItem(_ref) {
      showAlert = _useAlert.showAlert;
    var _locale = core.locale(context),
      info = _locale.info;
@@ -1195,7 +1791,7 @@ index e404551..fc79be6 100644
    React.useEffect(function () {
      if (!editable.current) return;
      if (editing) {
-@@ -7503,7 +7627,7 @@ var CustomSort = function CustomSort() {
+@@ -7503,7 +7757,7 @@ var CustomSort = function CustomSort() {
      className: "button-basic button-primary",
      onClick: function onClick() {
        setContext(function (draftCtx) {
@@ -1204,7 +1800,7 @@ index e404551..fc79be6 100644
          draftCtx.contextMenu = {};
        });
        hideDialog();
-@@ -10691,24 +10815,32 @@ var SheetListItem = function SheetListItem(_ref) {
+@@ -10691,24 +10945,32 @@ var SheetListItem = function SheetListItem(_ref) {
      setContext = _useContext.setContext,
      refs = _useContext.refs;
    var containerRef = React.useRef(null);
@@ -1241,7 +1837,196 @@ index e404551..fc79be6 100644
    return /*#__PURE__*/React__default['default'].createElement("div", {
      className: "fortune-sheet-list-item",
      key: sheet.id,
-@@ -10845,6 +10977,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -10777,7 +11039,31 @@ var SheetList = function SheetList() {
+   }));
+ };
+ 
+-var _excluded = ["onChange", "onOp", "data"];
++var _excluded = ["onChange", "onOp", "shouldEmitOp", "data"];
++var MAX_UNDO_STEPS = 100;
++var MAX_UNDO_PATCHES = 200000;
++function countUndoEntryPatches(entry) {
++  var patchesLen = entry && Array.isArray(entry.patches) ? entry.patches.length : 0;
++  var inverseLen = entry && Array.isArray(entry.inversePatches) ? entry.inversePatches.length : 0;
++  return patchesLen + inverseLen;
++}
++function trimBoundedUndoList(undoList) {
++  if (!Array.isArray(undoList) || undoList.length <= 1) {
++    return;
++  }
++  var totalPatches = 0;
++  for (var i = 0; i < undoList.length; i += 1) {
++    totalPatches += countUndoEntryPatches(undoList[i]);
++  }
++  var dropCount = 0;
++  while (undoList.length - dropCount > 1 && (undoList.length - dropCount > MAX_UNDO_STEPS || totalPatches > MAX_UNDO_PATCHES)) {
++    totalPatches -= countUndoEntryPatches(undoList[dropCount]);
++    dropCount += 1;
++  }
++  if (dropCount > 0) {
++    undoList.splice(0, dropCount);
++  }
++}
+ produce.enablePatches();
+ var triggerGroupValuesRefresh = function triggerGroupValuesRefresh(ctx) {
+   if (ctx.groupValuesRefreshData.length > 0) {
+@@ -10794,10 +11080,155 @@ var concatProducer = function concatProducer() {
+     });
+   };
+ };
++var UNDO_HISTORY_BUDGETS = {
++  low: {
++    maxEntries: 50,
++    maxBytes: 8 * 1024 * 1024
++  },
++  medium: {
++    maxEntries: 100,
++    maxBytes: 16 * 1024 * 1024
++  },
++  high: {
++    maxEntries: 150,
++    maxBytes: 32 * 1024 * 1024
++  }
++};
++function resolveUndoHistoryBudget() {
++  var nav = typeof navigator !== "undefined" ? navigator : null;
++  var reported = nav && typeof nav.deviceMemory === "number" ? nav.deviceMemory : null;
++  if (reported === null || !Number.isFinite(reported) || reported <= 0) {
++    return UNDO_HISTORY_BUDGETS.medium;
++  }
++  if (reported <= 4) {
++    return UNDO_HISTORY_BUDGETS.low;
++  }
++  if (reported <= 8) {
++    return UNDO_HISTORY_BUDGETS.medium;
++  }
++  return UNDO_HISTORY_BUDGETS.high;
++}
++function estimateHistoryValueBytes(value, depth) {
++  if (value == null) {
++    return 8;
++  }
++  var valueType = typeof value;
++  if (valueType === "string") {
++    return 32 + value.length * 2;
++  }
++  if (valueType === "number" || valueType === "boolean") {
++    return 16;
++  }
++  if (depth >= 3) {
++    return 64;
++  }
++  if (Array.isArray(value)) {
++    var len = value.length;
++    if (len === 0) {
++      return 32;
++    }
++    var sampleCount = Math.min(len, 16);
++    var sampleSum = 0;
++    for (var i = 0; i < sampleCount; i += 1) {
++      sampleSum += estimateHistoryValueBytes(value[i], depth + 1);
++    }
++    return 48 + Math.round(sampleSum / sampleCount * len);
++  }
++  if (valueType === "object") {
++    var keys = Object.keys(value);
++    var keyLimit = Math.min(keys.length, 24);
++    var objSum = 48;
++    for (var k = 0; k < keyLimit; k += 1) {
++      var key = keys[k];
++      objSum += 24 + key.length * 2 + estimateHistoryValueBytes(value[key], depth + 1);
++    }
++    if (keys.length > keyLimit) {
++      objSum += (keys.length - keyLimit) * 64;
++    }
++    return objSum;
++  }
++  return 32;
++}
++function estimateHistoryPatchListBytes(patchList) {
++  if (!Array.isArray(patchList) || patchList.length === 0) {
++    return 0;
++  }
++  var bytes = 48;
++  for (var i = 0; i < patchList.length; i += 1) {
++    var patch = patchList[i];
++    if (!patch) {
++      continue;
++    }
++    bytes += 96;
++    if (Array.isArray(patch.path)) {
++      bytes += patch.path.length * 24;
++    }
++    if ("value" in patch) {
++      bytes += estimateHistoryValueBytes(patch.value, 0);
++    }
++  }
++  return bytes;
++}
++function estimateHistoryEntryBytes(entry) {
++  if (!entry || typeof entry !== "object") {
++    return 256;
++  }
++  if (typeof entry._estimatedBytes === "number" && Number.isFinite(entry._estimatedBytes) && entry._estimatedBytes > 0) {
++    return entry._estimatedBytes;
++  }
++  var bytes = 256;
++  var deletedSheetValue = entry.options && entry.options.deletedSheet && entry.options.deletedSheet.value;
++  if (deletedSheetValue) {
++    bytes += 2048;
++    if (Array.isArray(deletedSheetValue.celldata)) {
++      bytes += deletedSheetValue.celldata.length * 160;
++    } else if (Array.isArray(deletedSheetValue.data)) {
++      var rows = deletedSheetValue.data.length;
++      var cols = rows > 0 && Array.isArray(deletedSheetValue.data[0]) ? deletedSheetValue.data[0].length : 0;
++      bytes += rows * cols * 48;
++    }
++    if (deletedSheetValue.images) {
++      bytes += estimateHistoryValueBytes(deletedSheetValue.images, 0);
++    }
++    if (Array.isArray(deletedSheetValue.calcChain)) {
++      bytes += deletedSheetValue.calcChain.length * 96;
++    }
++  }
++  bytes += estimateHistoryPatchListBytes(entry.patches);
++  if (!deletedSheetValue) {
++    bytes += estimateHistoryPatchListBytes(entry.inversePatches);
++  }
++  entry._estimatedBytes = bytes;
++  return bytes;
++}
++function pushUndoHistoryEntry(undoList, entry) {
++  if (!Array.isArray(undoList)) {
++    return;
++  }
++  var budget = resolveUndoHistoryBudget();
++  estimateHistoryEntryBytes(entry);
++  undoList.push(entry);
++  if (undoList.length > budget.maxEntries) {
++    undoList.splice(0, undoList.length - budget.maxEntries);
++  }
++  var totalBytes = 0;
++  for (var i = 0; i < undoList.length; i += 1) {
++    totalBytes += estimateHistoryEntryBytes(undoList[i]);
++  }
++  var dropCount = 0;
++  while (undoList.length - dropCount > 1 && totalBytes > budget.maxBytes) {
++    totalBytes -= estimateHistoryEntryBytes(undoList[dropCount]);
++    dropCount += 1;
++  }
++  if (dropCount > 0) {
++    undoList.splice(0, dropCount);
++  }
++}
+ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref, ref) {
+   var _context$luckysheetfi;
+   var onChange = _ref.onChange,
+     onOp = _ref.onOp,
++    shouldEmitOp = _ref.shouldEmitOp,
+     originalData = _ref.data,
+     props = _objectWithoutProperties(_ref, _excluded);
+   var globalCache = React.useRef({
+@@ -10845,6 +11276,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      _useState6 = _slicedToArray(_useState5, 2),
      calInfo = _useState6[0],
      setCalInfo = _useState6[1];
@@ -1253,7 +2038,34 @@ index e404551..fc79be6 100644
    var mergedSettings = React.useMemo(function () {
      return ___default['default'].assign(___default['default'].cloneDeep(core.defaultSettings), props);
    }, _toConsumableArray(___default['default'].values(props)));
-@@ -11050,7 +11187,16 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -10892,10 +11328,10 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+   }, []);
+   var emitOp = React.useCallback(function (ctx, patches, options) {
+     var undo = arguments.length > 3 && arguments[3] !== undefined ? arguments[3] : false;
+-    if (onOp) {
++    if (onOp && (!shouldEmitOp || shouldEmitOp())) {
+       onOp(core.patchToOp(ctx, patches, options, undo));
+     }
+-  }, [onOp]);
++  }, [onOp, shouldEmitOp]);
+   function reduceUndoList(ctx, ctxBefore) {
+     var sheetsId = ctx.luckysheetfile.map(function (sheet) {
+       return sheet.id;
+@@ -10994,11 +11430,12 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+             options.addSheet = {};
+             options.addSheet.id = result.luckysheetfile[result.luckysheetfile.length - 1].id;
+           }
+-          globalCache.current.undoList.push({
++          pushUndoHistoryEntry(globalCache.current.undoList, {
+             patches: filteredPatches,
+             inversePatches: filteredInversePatches,
+             options: options
+           });
++          trimBoundedUndoList(globalCache.current.undoList);
+           globalCache.current.redoList = [];
+           emitOp(result, filteredPatches, options);
+         }
+@@ -11050,7 +11487,16 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
            delete inversedOptions.addSheet.value.data;
          }
          emitOp(newContext, history.inversePatches, inversedOptions, true);
@@ -1271,9 +2083,13 @@ index e404551..fc79be6 100644
          return newContext;
        });
      }
-@@ -11063,7 +11209,16 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11061,9 +11507,19 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+       setContext(function (ctx_) {
+         var _history$options7, _history$options8, _history$options9;
          var newContext = produce.applyPatches(ctx_, history.patches);
-         globalCache.current.undoList.push(history);
+-        globalCache.current.undoList.push(history);
++        pushUndoHistoryEntry(globalCache.current.undoList, history);
++        trimBoundedUndoList(globalCache.current.undoList);
          emitOp(newContext, history.patches, history.options);
 -        if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "redo");
 +        if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) {
@@ -1289,7 +2105,7 @@ index e404551..fc79be6 100644
          return newContext;
        });
      }
-@@ -11100,12 +11255,23 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11100,12 +11556,23 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
            core.ensureSheetIndex(draftData, mergedSettings.generateSheetId);
          });
          draftCtx.luckysheetfile = newData;
@@ -1314,7 +2130,7 @@ index e404551..fc79be6 100644
          });
        }
        if (mergedSettings.devicePixelRatio > 0) {
-@@ -11138,17 +11304,21 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11138,17 +11605,21 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
        if (___default['default'].isEmpty(draftCtx.luckysheet_select_save) && !___default['default'].isEmpty(sheet.luckysheet_select_save)) {
          draftCtx.luckysheet_select_save = sheet.luckysheet_select_save;
        }
@@ -1339,7 +2155,7 @@ index e404551..fc79be6 100644
            }];
          }
        }
-@@ -11219,31 +11389,139 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11219,31 +11690,139 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
        if (!clipboardData) {
          clipboardData = window.clipboardData;
        }
@@ -1500,7 +2316,7 @@ index e404551..fc79be6 100644
          } catch (err) {
            console.error(err);
          }
-@@ -11260,7 +11538,66 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11260,7 +11839,66 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      };
    }, [onPaste]);
    React.useImperativeHandle(ref, function () {
@@ -1568,7 +2384,7 @@ index e404551..fc79be6 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = core.getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11290,9 +11627,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11290,9 +11928,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React__default['default'].createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,

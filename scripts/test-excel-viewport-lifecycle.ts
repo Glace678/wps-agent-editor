@@ -10,6 +10,10 @@ import {
   getCappedExcelDevicePixelRatio,
   releaseExcelCanvases,
 } from '../src/lightweight-office/utils/excel-viewport-lifecycle'
+import {
+  registerExcelRenderingShell,
+  scheduleCanvasDprResync,
+} from '../src/lightweight-office/utils/fortune-rendering'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -47,8 +51,35 @@ assert.equal(getCappedExcelDevicePixelRatio(1.5), 1.5)
 assert.equal(getCappedExcelDevicePixelRatio(2), 2)
 assert.equal(getCappedExcelDevicePixelRatio(3), 2)
 assert.equal(getCappedExcelDevicePixelRatio(4), 2)
+assert.equal(getCappedExcelDevicePixelRatio(0.5), 1)
 assert.equal(getCappedExcelDevicePixelRatio(0), 1)
 assert.equal(getCappedExcelDevicePixelRatio(Number.NaN), 1)
+
+// Override scaleFactor takes precedence over window.devicePixelRatio, while invalid values fall back to window.devicePixelRatio.
+{
+  const prevWindow = globalThis.window
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    writable: true,
+    value: { devicePixelRatio: 1.5 },
+  })
+  try {
+    assert.equal(getCappedExcelDevicePixelRatio(), 1.5)
+    assert.equal(getCappedExcelDevicePixelRatio(undefined), 1.5)
+    assert.equal(getCappedExcelDevicePixelRatio(0), 1.5)
+    assert.equal(getCappedExcelDevicePixelRatio(-2), 1.5)
+    assert.equal(getCappedExcelDevicePixelRatio(Number.NaN), 1.5)
+    assert.equal(getCappedExcelDevicePixelRatio(2), 2)
+    assert.equal(getCappedExcelDevicePixelRatio(3), 2)
+    assert.equal(getCappedExcelDevicePixelRatio(0.75), 1)
+  } finally {
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      writable: true,
+      value: prevWindow,
+    })
+  }
+}
 
 const backingBytesFor = (cssW: number, cssH: number, rawDpr: number) => {
   const effectiveDpr = getCappedExcelDevicePixelRatio(rawDpr)
@@ -231,8 +262,99 @@ assert.match(fortuneRenderingSrc, /const liveDpr = getCappedExcelDevicePixelRati
 assert.match(fortuneRenderingSrc, /snapCanvasCssSizeToBacking\(canvas, sheetCtx\?\.devicePixelRatio\)/)
 
 assert.match(fortunePatchSrc, /Math\.min\(rawDpr \|\| 1, 2\)/)
+assert.match(fortunePatchSrc, /Math\.abs\(\(contextRef\.current\.devicePixelRatio \|\| 0\) - nextDpr\) > 0\.001/)
 assert.match(fortunePatchSrc, /target\.width = 0;/)
 assert.match(fortunePatchSrc, /target\.height = 0;/)
+
+// 5b. Controlled scheduleCanvasDprResync: single-frame debounce, max 2 retries per target DPR, zero window.resize dispatches.
+{
+  const raf = createFakeRafQueue()
+  const prevWindow = globalThis.window
+  const prevRaf = globalThis.requestAnimationFrame
+  const prevCaf = globalThis.cancelAnimationFrame
+  let resizeDispatches = 0
+  let currentDpr = 1.5
+
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    writable: true,
+    value: {
+      get devicePixelRatio() {
+        return currentDpr
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent(event: Event) {
+        if (event.type === 'resize') {
+          resizeDispatches += 1
+        }
+        return true
+      },
+    },
+  })
+  globalThis.requestAnimationFrame = raf.requestFrame
+  globalThis.cancelAnimationFrame = raf.cancelFrame
+
+  try {
+    const fakeShell = {
+      isConnected: true,
+      contains() {
+        return true
+      },
+    } as unknown as HTMLElement
+    const fakeCanvas = {
+      isConnected: true,
+      closest(selector: string) {
+        if (selector === '.excel-editor-shell') {
+          return fakeShell
+        }
+        return null
+      },
+    } as unknown as HTMLCanvasElement
+
+    const resyncCalls: number[] = []
+    const disposeShell = registerExcelRenderingShell(fakeShell, (liveDpr) => {
+      resyncCalls.push(liveDpr)
+    })
+
+    // Multiple mismatch draws within the same frame coalesce to 1 rAF (attempt 1).
+    scheduleCanvasDprResync(fakeCanvas, 1)
+    scheduleCanvasDprResync(fakeCanvas, 1)
+    assert.equal(raf.pendingCount(), 1)
+    raf.flushFrame(16)
+    assert.deepEqual(resyncCalls, [1.5])
+
+    // Second mismatch frame triggers attempt 2.
+    scheduleCanvasDprResync(fakeCanvas, 1)
+    assert.equal(raf.pendingCount(), 1)
+    raf.flushFrame(32)
+    assert.deepEqual(resyncCalls, [1.5, 1.5])
+
+    // Third mismatch frame for the same target DPR is suppressed by the retry cap (max 2).
+    scheduleCanvasDprResync(fakeCanvas, 1)
+    assert.equal(raf.pendingCount(), 0)
+    assert.deepEqual(resyncCalls, [1.5, 1.5])
+
+    // Once DPR converges (or switches to a new DPR target), retry budget resets.
+    scheduleCanvasDprResync(fakeCanvas, 1.5)
+    currentDpr = 2
+    scheduleCanvasDprResync(fakeCanvas, 1.5)
+    assert.equal(raf.pendingCount(), 1)
+    raf.flushFrame(48)
+    assert.deepEqual(resyncCalls, [1.5, 1.5, 2])
+    assert.equal(resizeDispatches, 0, 'scheduleCanvasDprResync must never dispatch window.resize')
+
+    disposeShell()
+  } finally {
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      writable: true,
+      value: prevWindow,
+    })
+    globalThis.requestAnimationFrame = prevRaf
+    globalThis.cancelAnimationFrame = prevCaf
+  }
+}
 
 // 6. Latest-value frame coalescer batches drag pointermove bursts, flushes on pointerup, and cancels on pointercancel/unmount.
 {
