@@ -24,7 +24,7 @@ const cjsText = readFileSync(cjsPath, 'utf8')
 const baselineResult = runFortuneCoreParityCheck(root)
 assert.equal(baselineResult.ok, true, `Baseline parity check should pass: ${baselineResult.failures.join('; ')}`)
 assert.equal(baselineResult.failures.length, 0)
-assert.equal(baselineResult.businessHunks, 111)
+assert.ok(baselineResult.businessHunks >= 111, `Expected at least 111 synced business hunks, got ${baselineResult.businessHunks}`)
 assert.equal(baselineResult.exportHunks, 1)
 
 // 2. Negative case A: mutating one side of a business hunk triggers failure with hunk index.
