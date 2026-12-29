@@ -79,18 +79,28 @@ pub(super) fn ensure_lock_handle_is_regular(file: &fs::File) -> AppResult<()> {
 #[cfg(unix)]
 fn lock_transaction_file(file: &fs::File) -> AppResult<()> {
     use std::os::fd::AsRawFd;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error().into())
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error.into());
+        }
     }
 }
 
 #[cfg(unix)]
 pub(super) fn unlock_transaction_file(file: &fs::File) {
     use std::os::fd::AsRawFd;
-    unsafe {
-        libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } == 0 {
+            return;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return;
+        }
     }
 }
 
@@ -224,4 +234,109 @@ pub(super) fn restrict_health_directory(path: &Path) -> AppResult<()> {
 #[cfg(not(unix))]
 pub(super) fn restrict_health_directory(_path: &Path) -> AppResult<()> {
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    };
+
+    static SIGUSR1_LOCK: Mutex<()> = Mutex::new(());
+    static SIGUSR1_DELIVERIES: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn handle_sigusr1(_signal: libc::c_int) {
+        SIGUSR1_DELIVERIES.fetch_add(1, Ordering::SeqCst);
+    }
+
+    struct SigUsr1Guard {
+        previous: libc::sigaction,
+    }
+
+    impl SigUsr1Guard {
+        fn install_without_restart() -> Self {
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = handle_sigusr1 as *const () as libc::sighandler_t;
+            action.sa_flags = 0;
+            let empty_result = unsafe { libc::sigemptyset(&mut action.sa_mask) };
+            assert_eq!(empty_result, 0, "sigemptyset failed");
+
+            let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+            let install_result = unsafe { libc::sigaction(libc::SIGUSR1, &action, &mut previous) };
+            assert_eq!(
+                install_result,
+                0,
+                "sigaction install failed: {}",
+                std::io::Error::last_os_error()
+            );
+            Self { previous }
+        }
+    }
+
+    impl Drop for SigUsr1Guard {
+        fn drop(&mut self) {
+            let _ = unsafe { libc::sigaction(libc::SIGUSR1, &self.previous, std::ptr::null_mut()) };
+        }
+    }
+
+    struct SendPthread(libc::pthread_t);
+
+    // SAFETY: pthread_t is an opaque thread identifier safe to pass across threads
+    // for signaling via libc::pthread_kill while the target thread is alive.
+    unsafe impl Send for SendPthread {}
+
+    #[test]
+    fn lock_transaction_file_retries_after_eintr_signal() {
+        let _signal_test_lock = SIGUSR1_LOCK.lock().expect("acquire SIGUSR1 test mutex");
+        let _sig_guard = SigUsr1Guard::install_without_restart();
+
+        let temp_dir = tempfile::tempdir().expect("create tempdir");
+        let lock_path = temp_dir.path().join("transaction.lock");
+        let holder_file = open_lock_file_no_follow(&lock_path).expect("open holder lock file");
+        let waiter_file = open_lock_file_no_follow(&lock_path).expect("open waiter lock file");
+
+        lock_transaction_file(&holder_file).expect("holder acquires exclusive lock");
+
+        let (tid_tx, tid_rx) = mpsc::channel();
+        let waiter_finished = Arc::new(AtomicBool::new(false));
+        let waiter_finished_clone = Arc::clone(&waiter_finished);
+
+        let waiter = thread::spawn(move || {
+            let tid = SendPthread(unsafe { libc::pthread_self() });
+            tid_tx.send(tid).expect("send waiter thread id");
+            let result = lock_transaction_file(&waiter_file);
+            waiter_finished_clone.store(true, Ordering::Release);
+            if result.is_ok() {
+                unlock_transaction_file(&waiter_file);
+            }
+            result
+        });
+
+        let waiter_tid = tid_rx.recv().expect("receive waiter thread id");
+        thread::sleep(Duration::from_millis(50));
+
+        let deliveries_before = SIGUSR1_DELIVERIES.load(Ordering::SeqCst);
+        let kill_result = unsafe { libc::pthread_kill(waiter_tid.0, libc::SIGUSR1) };
+        assert_eq!(kill_result, 0, "pthread_kill failed with {kill_result}");
+
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            SIGUSR1_DELIVERIES.load(Ordering::SeqCst) > deliveries_before,
+            "SIGUSR1 handler should have been invoked"
+        );
+        assert!(
+            !waiter_finished.load(Ordering::Acquire),
+            "waiter should still be blocked retrying flock until holder unlocks"
+        );
+
+        unlock_transaction_file(&holder_file);
+
+        let waiter_result = waiter.join().expect("waiter thread panicked");
+        assert!(
+            waiter_result.is_ok(),
+            "lock_transaction_file should retry on EINTR and succeed, got: {waiter_result:?}"
+        );
+    }
 }
