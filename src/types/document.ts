@@ -1,10 +1,60 @@
 export type DocumentEngine = 'superdoc' | 'monaco' | 'text' | 'excel' | 'pdf'
 
+export type DocumentReadMode = 'outline' | 'slice' | 'search'
+
+export type LocateErrorCode =
+  | 'NOT_FOUND'
+  | 'STALE_VERSION'
+  | 'UNAUTHORIZED'
+  | 'UNSUPPORTED_TARGET'
+  | 'NOT_READY'
+
+export interface DocumentNormalizedRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface DocVersionKey {
+  documentGeneration: number
+  revision: number
+  fileLen?: number
+  modifiedNanos?: string | number
+}
+
+export interface StableNodeRef {
+  kind?:
+    | 'word-block'
+    | 'word-heading'
+    | 'word-table'
+    | 'pdf-page'
+    | 'pdf-rect'
+    | 'excel-cell'
+    | 'excel-range'
+    | 'text-line'
+  id?: string
+  blockIndex?: number
+  tableIndex?: number
+  sectionHeading?: string
+  occurrence?: number
+  page?: number
+  bbox?: DocumentNormalizedRect
+  sheet?: string
+  range?: string
+  row?: number
+  col?: number
+  line?: number
+  column?: number
+  textHash?: string
+}
+
 export interface AgentEditCommand {
   action:
     | 'insertText'
     | 'replaceText'
     | 'readDocument'
+    | 'locateDocument'
     | 'appendParagraph'
     | 'formatText'
     | 'editTable'
@@ -15,6 +65,18 @@ export interface AgentEditCommand {
     | 'insertCodeText'
     | 'replaceCodeRange'
     | 'deleteCodeRange'
+  mode?: DocumentReadMode
+  sectionHeading?: string
+  startRow?: number
+  endRow?: number
+  range?: string
+  stableRef?: StableNodeRef | string
+  expectedVersion?: DocVersionKey | string
+  filePath?: string
+  page?: number
+  bbox?: DocumentNormalizedRect
+  searchText?: string
+  activateTabIfOpen?: boolean
   text?: string
   search?: string
   replace?: string
@@ -27,8 +89,6 @@ export interface AgentEditCommand {
   beforeBlock?: number
   startBlock?: number
   endBlock?: number
-  mode?: 'outline' | 'slice' | 'search'
-  sectionHeading?: string
   includeBlocksMetadata?: boolean
   startPage?: number
   endPage?: number
@@ -52,6 +112,8 @@ export interface AgentEditCommand {
   edits?: Array<Record<string, unknown>>
   ref?: string
   sheet?: string
+  startCol?: number
+  maxCols?: number
   maxRows?: number
   allowOverwriteFormula?: boolean
   cells?: Array<{
@@ -90,6 +152,7 @@ export type DocumentOperationKind =
   | 'set-cell'
   | 'set-cells'
   | 'read-document'
+  | 'locate-document'
 
 export interface DocumentPosition {
   line?: number
@@ -149,6 +212,60 @@ export type DocumentEventType =
  * May omit `runId` for local-only events and carries UI-local `eventId`/`text`.
  * IPC calls to Rust (`agents_document_event`) use {@link WireDocumentEvent}.
  */
+export interface PdfNormalizedRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface PdfOutlineNode {
+  title: string
+  page: number | null
+  pageIndex: number | null
+  open?: boolean
+  children: PdfOutlineNode[]
+}
+
+export interface PdfSearchMatch {
+  page: number
+  pageIndex: number
+  matchIndex: number
+  bbox: PdfNormalizedRect
+  rects: PdfNormalizedRect[]
+  snippet: string
+}
+
+export interface LocateResult {
+  ok: boolean
+  code?: LocateErrorCode
+  error?: string
+  page?: number
+  bbox?: PdfNormalizedRect
+  docVersion?: string
+}
+
+export interface PdfLocateMatchTarget {
+  page: number
+  bbox?: PdfNormalizedRect
+  searchText?: string
+  matchIndex?: number
+  docVersion?: string
+}
+
+export interface PdfReadDocumentResult {
+  success: boolean
+  content: string
+  truncated: boolean
+  returnedPageRange?: [number, number]
+  totalPages: number
+  nextSuggestedRange?: [number, number]
+  outline?: PdfOutlineNode[]
+  docVersion: string
+  code?: 'NOT_FOUND'
+  error?: string
+}
+
 export interface DocumentEvent {
   eventId: string
   type: DocumentEventType
@@ -164,6 +281,9 @@ export interface DocumentEvent {
   position?: DocumentPosition
   range?: DocumentRange
   text?: string
+  bbox?: PdfNormalizedRect
+  matchIndex?: number
+  docVersion?: string
   phase?: string
   message?: string
 }
@@ -211,7 +331,9 @@ export interface DocumentLocateTarget {
   range?: DocumentRange
   searchText?: string
   blockIndex?: number
-  docVersion?: WordDocumentVersion | number
+  bbox?: PdfNormalizedRect
+  matchIndex?: number
+  docVersion?: string | WordDocumentVersion | number
   stableRef?: WordStableBlockRef
 }
 
@@ -234,6 +356,21 @@ export interface DocumentOperationPreview {
   target?: DocumentLocateTarget
   warnings?: string[]
   error?: string
+}
+
+export interface ReadDocumentOptions {
+  startBlock?: number
+  endBlock?: number
+  startPage?: number
+  endPage?: number
+  sheet?: string
+  startRow?: number
+  endRow?: number
+  range?: string
+  startCol?: number
+  maxCols?: number
+  maxRows?: number
+  search?: string
 }
 
 export interface DocumentOperationResult {
@@ -305,6 +442,23 @@ export interface PdfDocumentBridgeAdapter {
     endPage?: number
     search?: string
   }) => Promise<string> | string
+  readDocumentStructured?: (options?: {
+    startPage?: number
+    endPage?: number
+    search?: string
+  }) => Promise<PdfReadDocumentResult> | PdfReadDocumentResult
+  getPageCount?: () => number
+  getDocVersion?: () => string
+  getOutline?: () => Promise<PdfOutlineNode[]>
+  searchMatches?: (
+    query: string,
+    options?: {
+      startPage?: number
+      endPage?: number
+      maxMatches?: number
+    },
+  ) => Promise<PdfSearchMatch[]>
+  locateMatch?: (target: PdfLocateMatchTarget) => Promise<LocateResult> | LocateResult
   replaceText?: (
     search: string,
     replace: string,

@@ -125,7 +125,14 @@ export interface WordReadOptions {
   tableIndex?: number
   includeBlocksMetadata?: boolean
   cacheKey?: WordStructureCacheKey
+  stableRef?: {
+    blockIndex?: number
+    tableIndex?: number
+    sectionHeading?: string
+  } | string
 }
+
+export type ReadWordDocumentOptions = WordReadOptions
 
 export type WordLocateResolution =
   | {
@@ -1290,6 +1297,7 @@ export function readWordDocument(
     text: s.title,
   }))
   const selection = resolveSelectionSummary(editor, allBlocks)
+  const mode = options?.mode ?? 'slice'
   const docVersion: WordDocumentVersion | undefined = options?.cacheKey
     ? {
         filePath: options.cacheKey.filePath,
@@ -1309,9 +1317,10 @@ export function readWordDocument(
     )
   }
 
-  if (options?.mode === 'outline') {
-    headerParts.push('[Mode: outline]')
-    const lines: string[] = [headerParts.join(' ')]
+  if (mode === 'outline') {
+    const lines: string[] = [
+      `[Word Outline: ${totalBlocks} blocks (${paragraphCount} paragraphs, ${tableCount} tables)]`,
+    ]
     if (index.sections.length > 0) {
       lines.push('[Sections]')
       for (const section of index.sections) {
@@ -1327,6 +1336,7 @@ export function readWordDocument(
     }
     const outlineResult: DocumentOperationResult = {
       success: true,
+      mode: 'outline',
       content: lines.join('\n'),
       totalBlocks,
       paragraphCount,
@@ -1337,38 +1347,61 @@ export function readWordDocument(
       selection,
       truncated: false,
       ...(docVersion ? { docVersion } : {}),
-      ...(options.includeBlocksMetadata
+      ...(options?.includeBlocksMetadata
         ? { blocks: allBlocks.slice(0, 200).map(toWordBlockMetadata) }
         : {}),
     }
     return outlineResult
   }
 
+  const stableObj = options?.stableRef && typeof options.stableRef === 'object'
+    ? options.stableRef
+    : undefined
+  const requestedSection = (options?.sectionHeading ?? stableObj?.sectionHeading)?.trim()
+  const requestedTableIndex = options?.tableIndex ?? stableObj?.tableIndex
+  const requestedStartBlock = options?.startBlock ?? stableObj?.blockIndex
+  const requestedEndBlock = options?.endBlock ?? (
+    options?.startBlock === undefined && stableObj?.blockIndex !== undefined
+      ? stableObj.blockIndex
+      : undefined
+  )
+
   let filtered = allBlocks
-  const sectionQuery = options?.sectionHeading?.trim()
-  if (sectionQuery) {
-    const matchedSection = findMatchingSection(index.sections, sectionQuery)
-    if (matchedSection) {
-      headerParts.push(`[Section: "${matchedSection.title}" (P${matchedSection.startBlock}-P${matchedSection.endBlock})]`)
-      filtered = filtered.filter(
-        (b) => b.blockIndex >= matchedSection.startBlock && b.blockIndex <= matchedSection.endBlock,
-      )
-    } else {
-      headerParts.push(`[Section not found: "${sectionQuery}"]`)
-      filtered = []
+  if (requestedSection) {
+    const matchedSection = findMatchingSection(index.sections, requestedSection)
+    if (!matchedSection) {
+      return {
+        success: false,
+        errorCode: 'NOT_FOUND',
+        error: `Section heading not found: "${requestedSection}"`,
+      }
     }
+    headerParts.push(`[Section: "${matchedSection.title}" (P${matchedSection.startBlock}-P${matchedSection.endBlock})]`)
+    filtered = filtered.filter(
+      (b) => b.blockIndex >= matchedSection.startBlock && b.blockIndex <= matchedSection.endBlock,
+    )
   }
 
-  if (typeof options?.tableIndex === 'number' && Number.isFinite(options.tableIndex)) {
-    const requestedTableIndex = Math.max(1, Math.floor(options.tableIndex))
-    const matchedTable = index.tables.find((t) => t.tableIndex === requestedTableIndex)
-    if (matchedTable) {
-      headerParts.push(`[Table: T${matchedTable.tableIndex} @ P${matchedTable.blockIndex}]`)
-      filtered = filtered.filter((b) => b.blockIndex === matchedTable.blockIndex)
-    } else {
-      headerParts.push(`[Table not found: T${requestedTableIndex}]`)
-      filtered = []
+  if (typeof requestedTableIndex === 'number' && Number.isFinite(requestedTableIndex)) {
+    const targetTableIndex = Math.max(1, Math.floor(requestedTableIndex))
+    const matchedTable = index.tables.find((t) => t.tableIndex === targetTableIndex)
+    if (!matchedTable) {
+      return {
+        success: false,
+        errorCode: 'NOT_FOUND',
+        error: `Table #${targetTableIndex} not found`,
+      }
     }
+    const matchedBlocks = filtered.filter((b) => b.blockIndex === matchedTable.blockIndex)
+    if (matchedBlocks.length === 0) {
+      return {
+        success: false,
+        errorCode: 'NOT_FOUND',
+        error: `Table #${targetTableIndex} not found`,
+      }
+    }
+    headerParts.push(`[Table: T${matchedTable.tableIndex} @ P${matchedTable.blockIndex}]`)
+    filtered = matchedBlocks
   }
 
   const searchNeedle = options?.search?.trim()
@@ -1381,13 +1414,13 @@ export function readWordDocument(
       return normalizeSearchNeedle(b.text).toLowerCase().includes(normNeedle)
     })
   }
-  const startBlock = typeof options?.startBlock === 'number' && Number.isFinite(options.startBlock)
-    ? Math.max(1, Math.floor(options.startBlock))
+  const startBlock = typeof requestedStartBlock === 'number' && Number.isFinite(requestedStartBlock)
+    ? Math.max(1, Math.floor(requestedStartBlock))
     : 1
-  const endBlock = typeof options?.endBlock === 'number' && Number.isFinite(options.endBlock)
-    ? Math.max(startBlock, Math.floor(options.endBlock))
+  const endBlock = typeof requestedEndBlock === 'number' && Number.isFinite(requestedEndBlock)
+    ? Math.max(startBlock, Math.floor(requestedEndBlock))
     : totalBlocks
-  if (options?.startBlock !== undefined || options?.endBlock !== undefined) {
+  if (requestedStartBlock !== undefined || requestedEndBlock !== undefined) {
     filtered = filtered.filter((b) => b.blockIndex >= startBlock && b.blockIndex <= endBlock)
     headerParts.push(`[Range: P${startBlock}-P${Math.min(endBlock, totalBlocks)}]`)
   }
@@ -1423,6 +1456,7 @@ export function readWordDocument(
 
   return {
     success: true,
+    mode,
     content: lines.join('\n'),
     totalBlocks,
     paragraphCount,

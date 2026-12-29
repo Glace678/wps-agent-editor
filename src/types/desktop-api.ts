@@ -210,6 +210,23 @@ export interface SystemFontFace {
   outlineEmbeddingAllowed: boolean
 }
 
+export interface SaveBaseline {
+  modifiedAtMs: number
+  size: number
+}
+
+export interface SaveDocumentOptions {
+  expectedBaseline?: SaveBaseline | null
+  forceOverwrite?: boolean
+}
+
+export interface DocumentExternalChangePayload {
+  path: string
+  sourceWindow: string
+  source: string
+  action?: string
+}
+
 export interface SaveDocumentResult {
   success: boolean
   historyWarning?: string
@@ -220,9 +237,18 @@ export interface DocumentsApi {
   prepareWord: (filePath: string) => Promise<PreparedWordDocument>
   preparePresentation: (filePath: string) => Promise<PreparedPresentationDocument>
   prepareSpreadsheet: (filePath: string) => Promise<Uint8Array>
-  saveBinary: (filePath: string, data: BinaryLike) => Promise<SaveDocumentResult>
+  saveBinary: (
+    filePath: string,
+    data: BinaryLike,
+    options?: SaveDocumentOptions,
+  ) => Promise<SaveDocumentResult>
   editPresentation: (request: PresentationEditRequest) => Promise<PresentationEditResult>
-  saveText: (filePath: string, text: string, encoding: string) => Promise<SaveDocumentResult>
+  saveText: (
+    filePath: string,
+    text: string,
+    encoding: string,
+    options?: SaveDocumentOptions,
+  ) => Promise<SaveDocumentResult>
   listFonts: (language?: LanguageCode) => Promise<SystemFontFace[]>
   readFont: (fontId: string) => Promise<Uint8Array>
   copyImageToClipboard: (dataUrl: string) => Promise<{

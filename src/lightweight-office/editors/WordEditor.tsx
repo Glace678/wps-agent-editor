@@ -52,8 +52,11 @@ import {
   beginPendingConflictReload,
   cancelPendingConflictReload,
   checkSaveConflict,
+  isFileConflictError,
   rejectPendingConflictReload,
+  resolveFileConflictChoice,
   resolvePendingConflictReload,
+  toSaveBaseline,
   type FileBaselineStat,
   type PendingConflictReload,
   type SaveConflictDecision,
@@ -98,6 +101,11 @@ import {
   recordWordExportException,
   type ActiveWordExport,
 } from '../word-save'
+import {
+  WordExportWorkerClient,
+  canUseWordExportWorker,
+  type WordExportSnapshotPayload,
+} from '../word/word-export-worker-client'
 import { WordCaret } from '../components/WordCaret'
 import {
   WordAlternateView,
@@ -432,6 +440,7 @@ type WordSuperdocWithCleanups = Omit<SuperDocInstance, 'toolbar'> & {
   __wordFontColorPickerCleanup?: () => void
   __wordDocumentModeCleanup?: () => void
   __wordCommentsDirtyCleanup?: () => void
+  __wpsDocxPackager?: (payload: WordExportSnapshotPayload) => Promise<Blob | null>
   toolbar?: (SuperDocInstance['toolbar'] & WordColorToolbar & {
     config?: { texts?: Record<string, string> }
     emitCommand?: (payload: {
@@ -648,7 +657,7 @@ interface WordSuperDocHostProps {
   modules: SuperDocConfig['modules']
   onReady?: (event: SuperDocReadyEvent) => void
   onEditorCreate?: (event: SuperDocEditorCreateEvent) => void
-  onPaginationUpdate?: (event: { totalPages?: number }) => void
+  onPaginationUpdate?: (event: { totalPages?: number; isProgressive?: boolean; isFinal?: boolean }) => void
   onZoomChange?: (event: SuperDocZoomChangeEvent) => void
   onTransaction?: (event: SuperDocTransactionEvent) => void
   onEditorUpdate?: SuperDocConfig['onEditorUpdate']
@@ -656,7 +665,7 @@ interface WordSuperDocHostProps {
 }
 
 type WordSuperDocInitConfig = SuperDocConfig & {
-  onPaginationUpdate?: (event: { totalPages?: number }) => void
+  onPaginationUpdate?: (event: { totalPages?: number; isProgressive?: boolean; isFinal?: boolean }) => void
 }
 
 function WordSuperDocHost({
@@ -758,7 +767,7 @@ function WordSuperDocHost({
               callbacksRef.current.onEditorCreate?.(event)
             }
           },
-          onPaginationUpdate: (event: { totalPages?: number }) => {
+          onPaginationUpdate: (event: { totalPages?: number; isProgressive?: boolean; isFinal?: boolean }) => {
             if (!cancelled) {
               callbacksRef.current.onPaginationUpdate?.(event)
             }
@@ -860,6 +869,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   const instanceRef = useRef<SuperDocInstance | null>(null)
   const [superdocInstance, setSuperdocInstance] = useState<SuperDocInstance | null>(null)
   const [totalPages, setTotalPages] = useState<number | null>(null)
+  const [isLayoutProgressive, setIsLayoutProgressive] = useState(false)
   const savePathRef = useRef(filePath)
   const saveChainRef = useRef<Promise<void>>(Promise.resolve())
   // Stat of the file as last loaded/saved; compared before overwriting to
@@ -885,6 +895,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   const sourceDocumentWeakRef = useRef<WeakRef<File> | null>(null)
   const saveInFlightCountRef = useRef(0)
   const activeExportRef = useRef<ActiveWordExport | null>(null)
+  const exportWorkerClientRef = useRef<WordExportWorkerClient | null>(null)
   const [error, setError] = useState<WordLoadError>(null)
   const [errorDetail, setErrorDetail] = useState('')
   const [loadingMode, setLoadingMode] = useState<'word' | 'legacy'>('word')
@@ -1639,6 +1650,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     setSuperdocInstance(null)
     setEditorInstance(null)
     setTotalPages(null)
+    setIsLayoutProgressive(false)
     setDocumentMode('editing')
     setViewMode('page')
     setViewSnapshot({ html: '', outline: [] })
@@ -1728,7 +1740,15 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
         initGateTimerRef.current = null
       }
       clearViewSnapshotTimer()
-      cleanupWordInstanceHooks(instanceRef.current as WordSuperdocWithCleanups | null)
+      if (exportWorkerClientRef.current) {
+        exportWorkerClientRef.current.dispose()
+        exportWorkerClientRef.current = null
+      }
+      const prevInstance = instanceRef.current as WordSuperdocWithCleanups | null
+      if (prevInstance) {
+        prevInstance.__wpsDocxPackager = undefined
+      }
+      cleanupWordInstanceHooks(prevInstance)
       sourceDocumentWeakRef.current = null
       activeExportRef.current = null
       instanceRef.current = null
@@ -1738,6 +1758,10 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   }, [clearViewSnapshotTimer, filePath, reloadToken])
 
   useEffect(() => () => {
+    if (exportWorkerClientRef.current) {
+      exportWorkerClientRef.current.dispose()
+      exportWorkerClientRef.current = null
+    }
     cancelPendingConflictReload(pendingConflictReloadRef, {
       reason: 'Conflict reload cancelled because editor unmounted',
     })
@@ -2216,6 +2240,14 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       dirtyStateRef.current.syncContentFingerprint(readWordDocFingerprint())
       const saveEpoch = dirtyStateRef.current.captureSaveEpoch()
       const sourceDocument = documentRef.current ?? sourceDocumentWeakRef.current?.deref() ?? null
+      if (canUseWordExportWorker()) {
+        if (!exportWorkerClientRef.current) {
+          exportWorkerClientRef.current = new WordExportWorkerClient()
+        }
+        const workerClient = exportWorkerClientRef.current
+        ;(instance as WordSuperdocWithCleanups).__wpsDocxPackager = (payload) =>
+          workerClient.packageDocx(payload)
+      }
       const blob = await exportWordDocumentForSave({
         exportDocx: () => instance.export({ triggerDownload: false }),
         tracker: activeExportRef,
@@ -2265,7 +2297,46 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       }
       const bytes = await blob.arrayBuffer()
       if (instanceRef.current !== instance) return
-      await saveFileBuffer(target, bytes)
+      const expectedBaseline = mode === 'save' && isSamePath(target, filePath)
+        ? toSaveBaseline(baselineStatRef.current)
+        : undefined
+      try {
+        await saveFileBuffer(target, bytes, expectedBaseline ? { expectedBaseline } : undefined)
+      } catch (error) {
+        if (!isFileConflictError(error) || mode !== 'save' || !isSamePath(target, filePath)) {
+          throw error
+        }
+        const choice = await resolveFileConflictChoice({
+          fileName: target.split(/[/\\]/).pop() || target,
+          filePath: target,
+          confirm: (message) => confirmDialog(message),
+          conflictMessage: t('appShell.externalSaveConflict'),
+        })
+        if (instanceRef.current !== instance) {
+          return
+        }
+        if (choice === 'overwrite') {
+          await saveFileBuffer(target, bytes, { forceOverwrite: true })
+        } else if (choice === 'reload') {
+          const pendingReload = beginPendingConflictReload(pendingConflictReloadRef, filePath)
+          setReloadToken((value) => value + 1)
+          await pendingReload.promise
+          return
+        } else if (choice === 'save-as') {
+          const defaultName = target.split(/[/\\]/).pop() || 'document.docx'
+          const selected = await selectGuardedSaveAsPath(defaultName, filePath)
+          if (instanceRef.current !== instance) {
+            return
+          }
+          if (!selected) {
+            throw new Error(t('errors.cancelled'))
+          }
+          target = selected
+          await saveFileBuffer(target, bytes)
+        } else {
+          throw new Error(t('errors.cancelled'))
+        }
+      }
       if (instanceRef.current !== instance) return
       const previousBaselineStat = baselineStatRef.current
       let nextBaselineStat: FileBaselineStat | null = null
@@ -2876,7 +2947,11 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       data-word-eye-care={eyeCare ? 'true' : 'false'}
       data-manages-document-zoom
     >
-      <WordDocumentLayout superdoc={superdocInstance} totalPages={totalPages}>
+      <WordDocumentLayout
+        superdoc={superdocInstance}
+        totalPages={totalPages}
+        isLayoutProgressive={isLayoutProgressive}
+      >
         <WordSuperDocHost
           key={`${filePath}:${reloadToken}:${currentLoadedDocument.displayName}:${currentLoadedDocument.fileSize}`}
           className="min-h-0 flex-1"
@@ -2892,11 +2967,25 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
             editorRef.current = editor
             setEditorInstance(editor)
           }}
-          onPaginationUpdate={(event: { totalPages?: number }) => {
-            if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
+          onPaginationUpdate={(event: {
+            totalPages?: number
+            isProgressive?: boolean
+            isFinal?: boolean
+          }) => {
+            if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) {
+              return
+            }
+            const progressive = event?.isProgressive === true && event?.isFinal !== true
+            setIsLayoutProgressive(progressive)
             // 构造期回调不会漏掉 onReady 前后的首轮分页事件。
-            if (typeof event?.totalPages === 'number' && event.totalPages > 0) {
-              setTotalPages(event.totalPages)
+            const nextTotalPages = event?.totalPages
+            if (typeof nextTotalPages === 'number' && nextTotalPages > 0) {
+              setTotalPages((prev) => {
+                if (progressive && prev !== null && nextTotalPages < prev) {
+                  return prev
+                }
+                return nextTotalPages
+              })
             }
           }}
           onZoomChange={(event: { zoom?: number }) => {
