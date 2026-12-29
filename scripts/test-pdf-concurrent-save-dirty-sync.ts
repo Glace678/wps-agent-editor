@@ -137,6 +137,9 @@ function createJournalBackedMockClient(options?: { failEndBatch?: boolean }) {
   } as unknown as MuPdfWorkerClient
 
   const upsertText = async (_c: MuPdfWorkerClient, record: PdfTextAnnotationRecord): Promise<PdfMutationResult> => {
+    if (record.text === '__runtime_fail_step2__') {
+      throw new Error('simulated runtime write failure on step 2')
+    }
     undoStack.push([...annotations])
     annotations = [...annotations, record]
     journalPosition += 1
@@ -432,9 +435,16 @@ async function runTests(): Promise<void> {
             action: 'batchEdits',
             edits: [
               { tool: 'insert_text', args: { text: 'Temporary note', position: 'end' } },
-              { tool: 'replace_text', args: { search: '__not_found__', replace: 'x' } },
+              { tool: 'insert_text', args: { text: '__runtime_fail_step2__', position: 'end' } },
             ],
           }) as Promise<{ success: boolean; changed?: boolean; rolledBack?: boolean }>
+
+          // Wait until batch_edits finishes virtual-snapshot pre-validation and enters the
+          // PDF mutation queue behind the in-flight save before releasing saveFileBuffer.
+          for (let tick = 0; tick < 50 && h.queuedEditsRef.current === 0; tick += 1) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 2))
+          }
+          assert.ok(h.queuedEditsRef.current > 0, 'batch_edits must be queued behind the in-flight save')
 
           pendingSaveWrite!.resolve()
           ;[batchResult] = await Promise.all([batchPromise, saveTabPromise])
