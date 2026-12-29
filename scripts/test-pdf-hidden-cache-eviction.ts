@@ -477,7 +477,7 @@ async function testPdfPageOrganizerHiddenEvictionAndRestore(): Promise<void> {
           pages,
           currentPage: 1,
           selectedPages: [0],
-          canEdit: true,
+          canAssemble: true,
           busy: false,
           clientRef,
           thumbnailVersion: 0,
@@ -537,12 +537,97 @@ async function testPdfPageOrganizerHiddenEvictionAndRestore(): Promise<void> {
   }
 }
 
+async function testWarmPoolHiddenEvictionAndActiveWorkerIsolation(): Promise<void> {
+  assert.ok(
+    getRegisteredCacheParticipantIds().includes('mupdfWarmPool'),
+    'mupdfWarmPool must register with cache-lifecycle on module load',
+  )
+
+  const createdPorts: MockWorkerPort[] = []
+  class TrackedMockWorker extends MockWorkerPort {
+    constructor() {
+      super()
+      createdPorts.push(this)
+    }
+  }
+
+  const originalWorkerDesc = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
+  Object.defineProperty(globalThis, 'Worker', {
+    configurable: true,
+    writable: true,
+    value: TrackedMockWorker,
+  })
+  MuPdfWorkerClient.clearWarmPool()
+
+  try {
+    // 1. Idle TTL sweep leaves freshly parked warm worker alive, then evicts once past TTL.
+    MuPdfWorkerClient.warmup()
+    assert.equal(MuPdfWorkerClient.hasWarmWorker, true, 'warmup must park a standby warm worker')
+    const idleWarmPort = createdPorts[createdPorts.length - 1]
+    assert.ok(idleWarmPort, 'warmup must spawn a worker')
+    assert.equal(idleWarmPort.terminated, false)
+
+    const now = Date.now()
+    evictIdleCaches(60_000, now + 5_000)
+    assert.equal(MuPdfWorkerClient.hasWarmWorker, true, 'freshly parked warm worker must survive short idle sweep')
+    assert.equal(idleWarmPort.terminated, false)
+
+    const evictedCount = evictIdleCaches(60_000, now + 65_000)
+    assert.ok(evictedCount >= 1, 'expired warm worker must be counted by evictIdleCaches')
+    assert.equal(MuPdfWorkerClient.hasWarmWorker, false, 'expired warm worker must be evicted by idle TTL')
+    assert.equal(idleWarmPort.terminated, true, 'expired warm worker must be terminated')
+
+    // 2. Window-hidden clearAllRegisteredCaches() terminates only the parked warm worker
+    //    and never terminates an active document worker executing a save or extractPages job.
+    MuPdfWorkerClient.warmup()
+    assert.equal(MuPdfWorkerClient.hasWarmWorker, true)
+    const parkedPort = createdPorts[createdPorts.length - 1]
+    assert.ok(parkedPort)
+
+    const activePort = new MockWorkerPort()
+    const activeClient = new MuPdfWorkerClient('active-save-doc', {
+      worker: activePort as unknown as Worker,
+    })
+    try {
+      const savePromise = activeClient.save()
+      const saveReq = activePort.requests.find((req) => req.type === 'save')
+      assert.ok(saveReq, 'active client must post save request')
+
+      clearAllRegisteredCaches()
+
+      assert.equal(MuPdfWorkerClient.hasWarmWorker, false, 'hidden eviction must immediately clear parked warm pool')
+      assert.equal(parkedPort.terminated, true, 'parked standby worker must be terminated on hidden eviction')
+      assert.equal(activePort.terminated, false, 'active worker executing save must never be terminated by warm pool clear')
+
+      const savedPayload = new TextEncoder().encode('%PDF-1.7\nsaved').buffer
+      activePort.respond({
+        requestId: saveReq.requestId,
+        documentId: 'active-save-doc',
+        ok: true,
+        result: { data: savedPayload },
+      })
+      const saved = await savePromise
+      assert.equal(saved.data.byteLength, savedPayload.byteLength, 'in-flight save must complete after hidden warm pool clear')
+    } finally {
+      activeClient.dispose()
+    }
+  } finally {
+    MuPdfWorkerClient.clearWarmPool()
+    if (originalWorkerDesc) {
+      Object.defineProperty(globalThis, 'Worker', originalWorkerDesc)
+    } else {
+      Reflect.deleteProperty(globalThis, 'Worker')
+    }
+  }
+}
+
 async function main(): Promise<void> {
   await testPdfViewStateCacheMutationAndLifecycle()
   await testWorkerClientTrimStoreAndCancelPageLinks()
   await testPdfViewerHiddenCacheEviction()
   await testPdfPageOrganizerHiddenEvictionAndRestore()
-  console.log('PDF hidden cache eviction, worker trimStore, and pdfViewStateCache lifecycle tests passed')
+  await testWarmPoolHiddenEvictionAndActiveWorkerIsolation()
+  console.log('PDF hidden cache eviction, warm pool lifecycle, worker trimStore, and pdfViewStateCache lifecycle tests passed')
 }
 
 main().catch((error) => {
