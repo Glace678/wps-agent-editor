@@ -540,7 +540,7 @@ async function testOrganizerInFlightDedupAndErrorHandling(): Promise<void> {
       pages,
       currentPage: 1,
       selectedPages: [0],
-      canEdit: true,
+      canAssemble: true,
       busy: false,
       clientRef,
       thumbnailVersion,
