@@ -1,26 +1,53 @@
+const SVG_NAMESPACE = 'http://www.w3.org/2000/svg'
 const RENDERER_PRESERVED_SPACE_PAIR = /  /g
 const LEADING_CJK_SPACE = /^ +(?=[㐀-鿿豈-﫿])/
 const PRESENTATION_SPACE_SEQUENCE = / {2,}|^ (?=[㐀-鿿豈-﫿])/g
+const CONSECUTIVE_SPACES = / {2,}/g
+
+function isInsideSvg(element: Element | null): boolean {
+  if (!element) return false
+  if (element.namespaceURI === SVG_NAMESPACE) return true
+  return typeof element.closest === 'function' && element.closest('svg') !== null
+}
+
+function isParagraphInitialTextNode(textNode: Text): boolean {
+  const parent = textNode.parentElement
+  if (!parent || parent.classList.contains('presentation-preserved-spaces')) {
+    return false
+  }
+  if (parent.childNodes[0] !== textNode) {
+    return false
+  }
+  return (
+    parent.tagName === 'P'
+    || Boolean(parent.parentElement && parent.parentElement.firstElementChild === parent)
+  )
+}
 
 export function normalizeRenderedPresentationSpaces(root: HTMLElement): void {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
-  const textNodes: Array<{ node: Text; normalizedText: string }> = []
+  const textNodes: Array<{ node: Text; normalizedText: string; isParagraphStart: boolean }> = []
   let node = walker.nextNode()
 
   while (node) {
     const textNode = node as Text
-    const normalizedText = textNode.data.replace(RENDERER_PRESERVED_SPACE_PAIR, '  ')
-    if (normalizedText !== textNode.data || LEADING_CJK_SPACE.test(normalizedText)) {
-      textNodes.push({ node: textNode, normalizedText })
+    const parent = textNode.parentElement
+    if (!isInsideSvg(parent) && !parent?.classList.contains('presentation-preserved-spaces')) {
+      const normalizedText = textNode.data.replace(RENDERER_PRESERVED_SPACE_PAIR, '  ')
+      const isParagraphStart = isParagraphInitialTextNode(textNode)
+      if (normalizedText !== textNode.data || (isParagraphStart && LEADING_CJK_SPACE.test(normalizedText))) {
+        textNodes.push({ node: textNode, normalizedText, isParagraphStart })
+      }
     }
     node = walker.nextNode()
   }
 
-  for (const { node: textNode, normalizedText } of textNodes) {
+  for (const { node: textNode, normalizedText, isParagraphStart } of textNodes) {
     const fragment = document.createDocumentFragment()
+    const spaceSequence = isParagraphStart ? PRESENTATION_SPACE_SEQUENCE : CONSECUTIVE_SPACES
     let cursor = 0
 
-    for (const match of normalizedText.matchAll(PRESENTATION_SPACE_SEQUENCE)) {
+    for (const match of normalizedText.matchAll(spaceSequence)) {
       const index = match.index ?? 0
       if (index > cursor) fragment.append(normalizedText.slice(cursor, index))
       const spaces = document.createElement('span')
@@ -49,6 +76,7 @@ export function normalizeRenderedPresentationSpaces(root: HTMLElement): void {
     if (
       leadingSpaceOnlyNode.test(spaceTextNode.data)
       && parent
+      && !isInsideSvg(parent)
       && !parent.classList.contains('presentation-preserved-spaces')
       && parent.childNodes.length === 1
       && parent.parentElement

@@ -1,5 +1,6 @@
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import {
+  memo,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -658,30 +659,52 @@ function OverflowFormattingMenu({
   )
 }
 
-function useFormattingTier(ref: RefObject<HTMLDivElement>, layoutKey?: string | number): number {
+export function useFormattingTier(ref: RefObject<HTMLDivElement>, layoutKey?: string | number): number {
   const [tier, setTier] = useState(6)
   useLayoutEffect(() => {
     const element = ref.current
     if (!element) return
+    let rafId: number | null = null
+    let disposed = false
     const update = () => {
+      if (disposed) return
       const next = formattingTierFromWidth(element.clientWidth)
       // Detached nodes / remount frames report 0 — keep last good tier (icons stay visible).
       if (next === null) return
       setTier(next)
     }
+    const scheduleUpdate = () => {
+      if (disposed) return
+      if (typeof requestAnimationFrame !== 'function') {
+        update()
+        return
+      }
+      if (rafId !== null) return
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        update()
+      })
+    }
     update()
-    const observer = new ResizeObserver(update)
-    observer.observe(element)
-    window.addEventListener('resize', update)
+    const observer = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(scheduleUpdate)
+      : null
+    observer?.observe(element)
     return () => {
-      observer.disconnect()
-      window.removeEventListener('resize', update)
+      disposed = true
+      if (rafId !== null) {
+        if (typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId)
+        }
+        rafId = null
+      }
+      observer?.disconnect()
     }
   }, [ref, layoutKey])
   return tier
 }
 
-export function NotepadCommandBar(props: NotepadCommandBarProps) {
+export const NotepadCommandBar = memo(function NotepadCommandBar(props: NotepadCommandBarProps) {
   const { t, language } = useTranslation()
   const barRef = useRef<HTMLDivElement>(null)
   // Re-measure when language changes (menu label widths change); do not remount the bar.
@@ -690,7 +713,7 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
   const openMenuRef = useRef<MenubarTop | null>(null)
   const menubarCloseTimerRef = useRef<number | null>(null)
   const menubarTriggerRefs = useRef<Partial<Record<MenubarTop, HTMLButtonElement | null>>>({})
-  const restoreMenubarFocusRef = useRef(false)
+  const restoreMenubarFocusTopRef = useRef<MenubarTop | null>(null)
   const [formatPanelOpen, setFormatPanelOpen] = useState(false)
 
   useEffect(() => {
@@ -705,6 +728,7 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
 
   const setMenubar = (top: MenubarTop | null) => {
     clearMenubarCloseTimer()
+    if (top !== null) restoreMenubarFocusTopRef.current = null
     openMenuRef.current = top
     setMenuState(top === null ? menubarDismiss() : { open: top, active: true })
   }
@@ -717,7 +741,10 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
     // A prior root closes as the pointer enters its sibling. Let the sibling win.
     menubarCloseTimerRef.current = window.setTimeout(() => {
       menubarCloseTimerRef.current = null
-      if (openMenuRef.current === top) setMenubar(null)
+      if (openMenuRef.current === top) {
+        restoreMenubarFocusTopRef.current = null
+        setMenubar(null)
+      }
     }, 0)
   }
 
@@ -726,8 +753,8 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
   }
 
   /** True full dismiss (item click / outside / Escape) — ends hot-track. */
-  const dismissMenubar = (restoreFocus = false) => {
-    restoreMenubarFocusRef.current = restoreFocus
+  const dismissMenubar = (restoreFocusTop: MenubarTop | null = null) => {
+    restoreMenubarFocusTopRef.current = restoreFocusTop
     clearMenubarCloseTimer()
     openMenuRef.current = null
     setMenuState(menubarDismiss())
@@ -738,7 +765,7 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
     if (currentIndex === -1) return
     const nextTop = MENUBAR_TOPS[(currentIndex + delta + MENUBAR_TOPS.length) % MENUBAR_TOPS.length]
     if (openAdjacent) {
-      restoreMenubarFocusRef.current = false
+      restoreMenubarFocusTopRef.current = null
       setMenubar(nextTop)
     } else {
       menubarTriggerRefs.current[nextTop]?.focus()
@@ -781,12 +808,12 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
     moveAdjacentMenubarTop(top, event.key === 'ArrowRight' ? 1 : -1, true)
   }
 
-  const handleMenubarCloseAutoFocus = (event: Event) => {
-    if (restoreMenubarFocusRef.current) {
-      restoreMenubarFocusRef.current = false
-      return
-    }
+  const handleMenubarCloseAutoFocus = (top: MenubarTop, event: Event) => {
     event.preventDefault()
+    if (openMenuRef.current === null && restoreMenubarFocusTopRef.current === top) {
+      restoreMenubarFocusTopRef.current = null
+      menubarTriggerRefs.current[top]?.focus()
+    }
   }
 
   const onMenubarPointerDownOutside = (event: { target: EventTarget; preventDefault: () => void }) => {
@@ -844,8 +871,8 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
                 className={menubarContentClass}
                 data-testid="notepad-menu-content-file"
                 onKeyDown={(event) => handleMenubarContentKeyDown('file', event)}
-                onCloseAutoFocus={handleMenubarCloseAutoFocus}
-                onEscapeKeyDown={() => dismissMenubar(true)}
+                onCloseAutoFocus={(event) => handleMenubarCloseAutoFocus('file', event)}
+                onEscapeKeyDown={() => dismissMenubar('file')}
                 onPointerDownOutside={onMenubarPointerDownOutsideRadix}
               >
                 <MenuItem shortcut="Ctrl+N" onSelect={props.onNew}>{t('notepad.newTab')}</MenuItem>
@@ -902,8 +929,8 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
                 className={menubarContentClass}
                 data-testid="notepad-menu-content-edit"
                 onKeyDown={(event) => handleMenubarContentKeyDown('edit', event)}
-                onCloseAutoFocus={handleMenubarCloseAutoFocus}
-                onEscapeKeyDown={() => dismissMenubar(true)}
+                onCloseAutoFocus={(event) => handleMenubarCloseAutoFocus('edit', event)}
+                onEscapeKeyDown={() => dismissMenubar('edit')}
                 onPointerDownOutside={onMenubarPointerDownOutsideRadix}
               >
                 <MenuItem shortcut="Ctrl+Z" disabled={!props.canUndo} onSelect={props.onUndo}>{t('menu.undo')}</MenuItem>
@@ -950,8 +977,8 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
                 className={menubarContentClass}
                 data-testid="notepad-menu-content-view"
                 onKeyDown={(event) => handleMenubarContentKeyDown('view', event)}
-                onCloseAutoFocus={handleMenubarCloseAutoFocus}
-                onEscapeKeyDown={() => dismissMenubar(true)}
+                onCloseAutoFocus={(event) => handleMenubarCloseAutoFocus('view', event)}
+                onEscapeKeyDown={() => dismissMenubar('view')}
                 onPointerDownOutside={onMenubarPointerDownOutsideRadix}
               >
                 <DropdownMenu.Sub>
@@ -1032,4 +1059,5 @@ export function NotepadCommandBar(props: NotepadCommandBarProps) {
       )}
     </TooltipProvider>
   )
-}
+})
+NotepadCommandBar.displayName = 'NotepadCommandBar'

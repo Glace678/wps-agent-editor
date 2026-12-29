@@ -41,6 +41,8 @@ const CONTENT_REFERENCE_KEYS = [
   'frozen',
   'luckysheet_conditionformat_save',
   'pivotTable',
+  'pageSetup',
+  'headerFooter',
 ] as const
 
 const CONTENT_SCALAR_KEYS = [
@@ -65,17 +67,29 @@ const EXTRA_CONTENT_KEYS = [
   'filter',
   'filter_select',
   'frozen',
+  'headerFooter',
   'hyperlink',
   'images',
   'isPivotTable',
   'luckysheet_conditionformat_save',
+  'pageSetup',
   'pivotTable',
   'showGridLines',
+] as const
+
+const EXTENDED_STYLE_CELL_KEYS = [
+  'xlsxHorizontalAlign',
+  'xlsxIndent',
+  'xlsxShrinkToFit',
+  'xlsxUnderline',
+  'xlsxVertAlign',
+  'xlsxVerticalAlign',
 ] as const
 
 const STYLE_CELL_KEYS = [
   'bg', 'ff', 'fc', 'bl', 'it', 'fs', 'cl', 'un', 'vt', 'ht',
   'tb', 'tr', 'rt', 'mc', 'qp', 'ct', 'ps', 'bd',
+  ...EXTENDED_STYLE_CELL_KEYS,
 ] as const
 
 /**
@@ -387,6 +401,15 @@ function hashCellContent(state: HashState, cell: Cell | null | undefined): void 
   hashJsonValue(state, c.un ?? null)
   hashJsonValue(state, c.v ?? null)
   hashJsonValue(state, c.vt ?? null)
+  for (let i = 0; i < EXTENDED_STYLE_CELL_KEYS.length; i += 1) {
+    const key = EXTENDED_STYLE_CELL_KEYS[i]
+    const value = c[key]
+    if (value !== undefined) {
+      mixU32(state, 0x83)
+      mixString(state, key)
+      hashJsonValue(state, value)
+    }
+  }
   mixU32(state, 0x81)
 }
 
