@@ -1,4 +1,4 @@
-import type { PdfImageAnnotationRecord } from './mupdf-protocol'
+import { PNG_SIGNATURE, type PdfImageAnnotationRecord } from './mupdf-protocol'
 
 // 图片字节/像素上限的唯一出处在 worker/wae-limits（worker 侧 WAE 校验与 UI 预检必须一致），
 // 这里仅 re-export 以兼容既有从本模块引入的调用方。
@@ -6,15 +6,8 @@ export { MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS } from './worker/wae-limits'
 
 export function detectImageMime(bytes: Uint8Array): PdfImageAnnotationRecord['mimeType'] | null {
   if (
-    bytes.length >= 8
-    && bytes[0] === 0x89
-    && bytes[1] === 0x50
-    && bytes[2] === 0x4e
-    && bytes[3] === 0x47
-    && bytes[4] === 0x0d
-    && bytes[5] === 0x0a
-    && bytes[6] === 0x1a
-    && bytes[7] === 0x0a
+    bytes.length >= PNG_SIGNATURE.length
+    && PNG_SIGNATURE.every((byte, index) => bytes[index] === byte)
   ) return 'image/png'
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
     return 'image/jpeg'
@@ -38,7 +31,6 @@ function readJpegExifOrientation(
   segmentLength: number,
 ): number | null {
   const segmentEnd = segmentStart + segmentLength
-  // Need at least 6-byte "Exif\0\0" header + 8-byte TIFF header.
   if (segmentStart < 0 || segmentLength < 14 || segmentEnd > bytes.length) return null
   if (
     bytes[segmentStart] !== 0x45
@@ -130,42 +122,70 @@ export function readImageHeaderDimensions(
     return null
   }
   if (mimeType === 'image/webp') {
-    if (bytes.length < 16) return null
-    const fourcc = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15])
-    if (fourcc === 'VP8X') {
-      if (bytes.length < 30) return null
-      const width = 1 + bytes[24] + (bytes[25] << 8) + (bytes[26] << 16)
-      const height = 1 + bytes[27] + (bytes[28] << 8) + (bytes[29] << 16)
-      return { width, height }
-    }
-    if (fourcc === 'VP8L') {
-      if (bytes.length < 25 || bytes[20] !== 0x2f) return null
-      const b1 = bytes[21], b2 = bytes[22], b3 = bytes[23], b4 = bytes[24]
-      const width = 1 + (((b2 & 0x3f) << 8) | b1)
-      const height = 1 + (((b4 & 0x0f) << 10) | (b3 << 2) | ((b2 & 0xc0) >> 6))
-      return { width, height }
-    }
-    if (fourcc === 'VP8 ') {
-      if (
-        bytes.length < 30
-        || (bytes[20] & 1) !== 0
-        || bytes[23] !== 0x9d
-        || bytes[24] !== 0x01
-        || bytes[25] !== 0x2a
-      ) return null
-      const width = bytes[26] | ((bytes[27] & 0x3f) << 8)
-      const height = bytes[28] | ((bytes[29] & 0x3f) << 8)
-      return { width, height }
+    if (
+      bytes.length < 20
+      || bytes[0] !== 0x52 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x46
+      || bytes[8] !== 0x57 || bytes[9] !== 0x45 || bytes[10] !== 0x42 || bytes[11] !== 0x50
+    ) return null
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    let offset = 12
+    while (offset + 8 <= bytes.length) {
+      const fourcc = String.fromCharCode(
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+      )
+      const chunkSize = view.getUint32(offset + 4, true)
+      const dataStart = offset + 8
+      if (chunkSize > bytes.length - dataStart) return null
+      if (fourcc === 'VP8X') {
+        if (bytes.length - dataStart < 10 || (chunkSize > 0 && chunkSize < 10)) return null
+        const width = 1 + bytes[dataStart + 4] + (bytes[dataStart + 5] << 8) + (bytes[dataStart + 6] << 16)
+        const height = 1 + bytes[dataStart + 7] + (bytes[dataStart + 8] << 8) + (bytes[dataStart + 9] << 16)
+        return { width, height }
+      }
+      if (fourcc === 'VP8L') {
+        if (bytes.length - dataStart < 5 || (chunkSize > 0 && chunkSize < 5) || bytes[dataStart] !== 0x2f) return null
+        const b1 = bytes[dataStart + 1]
+        const b2 = bytes[dataStart + 2]
+        const b3 = bytes[dataStart + 3]
+        const b4 = bytes[dataStart + 4]
+        const width = 1 + (((b2 & 0x3f) << 8) | b1)
+        const height = 1 + (((b4 & 0x0f) << 10) | (b3 << 2) | ((b2 & 0xc0) >> 6))
+        return { width, height }
+      }
+      if (fourcc === 'VP8 ') {
+        if (
+          bytes.length - dataStart < 10
+          || (chunkSize > 0 && chunkSize < 10)
+          || (bytes[dataStart] & 1) !== 0
+          || bytes[dataStart + 3] !== 0x9d
+          || bytes[dataStart + 4] !== 0x01
+          || bytes[dataStart + 5] !== 0x2a
+        ) return null
+        const width = bytes[dataStart + 6] | ((bytes[dataStart + 7] & 0x3f) << 8)
+        const height = bytes[dataStart + 8] | ((bytes[dataStart + 9] & 0x3f) << 8)
+        return { width, height }
+      }
+      const paddedChunkSize = chunkSize + (chunkSize & 1)
+      if (paddedChunkSize > bytes.length - dataStart) return null
+      offset = dataStart + paddedChunkSize
     }
     return null
   }
   return null
 }
 
+const SUPPORTED_HEADER_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp'])
+
 export async function readImageDimensions(data: ArrayBuffer, mimeType: string): Promise<{ width: number; height: number }> {
   // Prefer cheap header parsing so oversized images are rejected before decoding.
   const header = readImageHeaderDimensions(new Uint8Array(data), mimeType)
   if (header && header.width > 0 && header.height > 0) return header
+  if (SUPPORTED_HEADER_IMAGE_MIMES.has(mimeType)) {
+    throw new Error(`Could not read valid image dimensions from ${mimeType} header`)
+  }
   const blob = new Blob([data], { type: mimeType })
   if (typeof createImageBitmap === 'function') {
     const bitmap = await createImageBitmap(blob)
