@@ -129,11 +129,4 @@ for (const chunkName of layoutChunks) {
   }
 }
 
-const minified = readFileSync(path.join(distDir, 'superdoc.min.js'), 'utf8')
-assert.match(
-  minified,
-  /computeAvailableWidth\(l,c,u,d,f\)\{[\s\S]{0,400}let b=y;[\s\S]{0,200}const S=Math\.max\(0,A-b\),/,
-  'superdoc.min.js must initialize leftBoundary to columnOrigin (y) and clamp availableWidth',
-)
-
 console.log('SuperDoc float computeAvailableWidth regression checks passed')

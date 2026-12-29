@@ -55,7 +55,7 @@ impl DrawingIds {
         if !bytes.windows(5).any(|part| part == b"docPr") {
             return Ok(());
         }
-        let mut reader = Reader::from_reader(bytes);
+        let mut reader = Reader::from_reader(strip_utf8_bom(bytes));
         let mut events = 0_usize;
         loop {
             let event = reader.read_event();

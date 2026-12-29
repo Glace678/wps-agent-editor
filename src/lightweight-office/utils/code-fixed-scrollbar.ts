@@ -1,4 +1,4 @@
-import * as monaco from 'monaco-editor'
+import * as monaco from './monaco-core'
 import { CODE_SCROLLBAR_THUMB_HEIGHT } from './code-editor-constants'
 
 const IMMEDIATE_SCROLL_TYPE = 1 as monaco.editor.ScrollType

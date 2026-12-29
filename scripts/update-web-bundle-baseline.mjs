@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import {
   collectInitialFiles,
+  fail,
   listFiles,
   makePathResolver,
   measureGzip,
@@ -21,10 +22,6 @@ import {
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const outputRoot = path.join(projectRoot, 'out', 'renderer')
-
-function fail(message) {
-  throw new Error(`[web-bundle] ${message}`)
-}
 
 const [manifest, contract, previous] = await Promise.all([
   readJson(path.join(outputRoot, '.vite', 'manifest.json')),
@@ -38,7 +35,7 @@ const outputFiles = await listFiles(outputRoot)
 const outputFileSet = new Set(outputFiles)
 const resolveBundlePath = makePathResolver({ outputRoot, outputFileSet }, fail)
 const initialFiles = collectInitialFiles(
-  { manifest, contract, outputFileSet, resolveBundlePath },
+  { manifest, contract, resolveBundlePath },
   fail,
 )
 const { total } = await measureGzip({ outputRoot, initialFiles, resolveBundlePath })
