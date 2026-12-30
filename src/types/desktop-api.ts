@@ -169,6 +169,7 @@ export interface FilesApi {
   getGrantId: (filePath: string) => string | undefined
   registerGrant: (grant: GrantedPath) => void
   forgetGrant: (filePath: string) => void
+  subscribeGrants: (listener: () => void) => () => void
   onNavigateBack: (callback: () => void) => () => void
 }
 
@@ -232,6 +233,33 @@ export interface SaveDocumentResult {
   historyWarning?: string
 }
 
+export interface OpenFileTabMetadata {
+  path: string
+  dirty: boolean
+}
+
+export interface UnsavedTabMetadata {
+  tabId: string
+  name: string
+  extension: string
+  isActive: boolean
+  dirty: boolean
+}
+
+export interface SetCurrentFileOptions {
+  preserveOpenFiles?: boolean
+}
+
+export interface SetOpenFilesOptions {
+  tabMetadata?: OpenFileTabMetadata[]
+  unsavedTabs?: UnsavedTabMetadata[]
+}
+
+export interface SetOpenFilesResult {
+  success: boolean
+  skippedCount?: number
+}
+
 export interface DocumentsApi {
   readFile: (filePath: string) => Promise<Uint8Array>
   prepareWord: (filePath: string) => Promise<PreparedWordDocument>
@@ -256,8 +284,16 @@ export interface DocumentsApi {
     width: number
     height: number
   }>
-  setCurrentFile: (filePath: string | null, seq?: number) => Promise<{ success: boolean }>
-  setOpenFiles: (filePaths: string[], seq?: number) => Promise<{ success: boolean }>
+  setCurrentFile: (
+    filePath: string | null,
+    seq?: number,
+    options?: SetCurrentFileOptions,
+  ) => Promise<{ success: boolean }>
+  setOpenFiles: (
+    filePaths: string[],
+    seq?: number,
+    options?: SetOpenFilesOptions,
+  ) => Promise<SetOpenFilesResult>
   evictIdleCaches: () => Promise<{ success: boolean }>
 }
 

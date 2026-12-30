@@ -2482,6 +2482,7 @@ fn extract_xlsx_workbook_structured_reader<R: Read + Seek>(
     Ok(ParsedWorkbook { sheets, truncated })
 }
 
+#[allow(dead_code)]
 pub(super) fn extract_ods_workbook_structured(
     path: &std::path::Path,
     max_total_chars: usize,
@@ -2975,6 +2976,7 @@ pub(super) fn slice_parsed_workbook(
     }
 }
 
+#[allow(dead_code)]
 fn extract_docx_xml_paragraphs(
     bytes: &[u8],
     max_remaining_chars: usize,
@@ -3098,6 +3100,7 @@ fn extract_docx_xml_paragraphs(
     Ok((blocks, used_chars, truncated))
 }
 
+#[allow(dead_code)]
 pub(super) fn extract_docx_blocks_structured(
     path: &std::path::Path,
     max_total_chars: usize,
@@ -3165,11 +3168,433 @@ pub(super) fn extract_docx_blocks_structured(
     Ok((all_blocks, truncated))
 }
 
+#[allow(dead_code)]
 pub(super) fn extract_pptx_slides_structured(
     path: &std::path::Path,
     max_total_chars: usize,
     cancel: &AtomicBool,
 ) -> AppResult<(Vec<ParsedSlide>, bool)> {
+    let ranged = extract_pptx_slides_range(path, None, None, None, max_total_chars, cancel)?;
+    Ok((ranged.slides, ranged.truncated))
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct RangedBlocksResult {
+    pub total_blocks: usize,
+    pub blocks: Vec<(usize, String)>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct RangedSlidesResult {
+    pub total_slides: usize,
+    pub slides: Vec<ParsedSlide>,
+    pub truncated: bool,
+}
+
+fn resolve_ooxml_relative_target(base_dir: &str, target: &str) -> String {
+    let normalized = target.replace('\\', "/");
+    if let Some(stripped) = normalized.strip_prefix('/') {
+        return stripped.to_owned();
+    }
+    let mut parts: Vec<&str> = base_dir
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    for segment in normalized.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn parse_ooxml_rels(bytes: &[u8]) -> AppResult<HashMap<String, (String, String)>> {
+    use quick_xml::{events::Event, Reader};
+    let mut reader = Reader::from_reader(bytes);
+    let mut rels = HashMap::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if local_xml_name(e.name().as_ref()) == b"Relationship" =>
+            {
+                let mut id = None;
+                let mut target = None;
+                let mut rel_type = String::new();
+                for attr in e.attributes().flatten() {
+                    match local_xml_name(attr.key.as_ref()) {
+                        b"Id" => id = decode_xml_attr(&attr).ok(),
+                        b"Target" => target = decode_xml_attr(&attr).ok(),
+                        b"Type" => {
+                            if let Ok(t) = decode_xml_attr(&attr) {
+                                rel_type = t;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let (Some(id), Some(target)) = (id, target) {
+                    rels.insert(id, (target, rel_type));
+                }
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    "DTD declarations are not allowed in document attachments",
+                ));
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(rels)
+}
+
+fn parse_pptx_slide_rel_ids(bytes: &[u8]) -> AppResult<Vec<String>> {
+    use quick_xml::{events::Event, Reader};
+    let mut reader = Reader::from_reader(bytes);
+    let mut in_sld_id_lst = false;
+    let mut rel_ids = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => match local_xml_name(e.name().as_ref()) {
+                b"sldIdLst" => in_sld_id_lst = true,
+                b"sldId" if in_sld_id_lst => {
+                    for attr in e.attributes().flatten() {
+                        if local_xml_name(attr.key.as_ref()) == b"id" && attr.key.as_ref() != b"id"
+                        {
+                            if let Ok(val) = decode_xml_attr(&attr) {
+                                if !val.trim().is_empty() {
+                                    rel_ids.push(val);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e))
+                if in_sld_id_lst && local_xml_name(e.name().as_ref()) == b"sldId" =>
+            {
+                for attr in e.attributes().flatten() {
+                    if local_xml_name(attr.key.as_ref()) == b"id" && attr.key.as_ref() != b"id" {
+                        if let Ok(val) = decode_xml_attr(&attr) {
+                            if !val.trim().is_empty() {
+                                rel_ids.push(val);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) if local_xml_name(e.name().as_ref()) == b"sldIdLst" => {
+                in_sld_id_lst = false;
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    "DTD declarations are not allowed in document attachments",
+                ));
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(rel_ids)
+}
+
+pub(super) fn extract_pptx_slides_range(
+    path: &std::path::Path,
+    start_slide: Option<usize>,
+    end_slide: Option<usize>,
+    search: Option<&str>,
+    max_total_chars: usize,
+    cancel: &AtomicBool,
+) -> AppResult<RangedSlidesResult> {
+    check_extraction_cancelled(cancel)?;
+    let file = std::fs::File::open(path)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|error| {
+        AppError::new(
+            crate::error::codes::INVALID_ATTACHMENT,
+            format!("Cannot open zipped document attachment: {error}"),
+        )
+    })?;
+    if archive.len() > MAX_ATTACHMENT_ARCHIVE_ENTRIES {
+        return Err(AppError::new(
+            crate::error::codes::ATTACHMENT_ARCHIVE_LIMIT,
+            "Document attachment contains too many archive entries",
+        ));
+    }
+
+    let mut by_lower_name: HashMap<String, (usize, String)> = HashMap::with_capacity(archive.len());
+    for index in 0..archive.len() {
+        if index & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+            check_extraction_cancelled(cancel)?;
+        }
+        if let Some(raw_name) = archive.name_for_index(index) {
+            let normalized = raw_name.replace('\\', "/");
+            by_lower_name.insert(normalized.to_ascii_lowercase(), (index, normalized));
+        }
+    }
+
+    let mut total_uncompressed = 0u64;
+    let mut ordered_slides: Vec<(usize, String)> = Vec::new();
+    let mut seen_indices = std::collections::HashSet::new();
+
+    if let (Some(&(pres_idx, _)), Some(&(rels_idx, _))) = (
+        by_lower_name.get("ppt/presentation.xml"),
+        by_lower_name.get("ppt/_rels/presentation.xml.rels"),
+    ) {
+        let pres_bytes =
+            read_archive_entry_limited(&mut archive, pres_idx, &mut total_uncompressed)?;
+        let rels_bytes =
+            read_archive_entry_limited(&mut archive, rels_idx, &mut total_uncompressed)?;
+        let rels = parse_ooxml_rels(&rels_bytes)?;
+        for rel_id in parse_pptx_slide_rel_ids(&pres_bytes)? {
+            if let Some((target, _)) = rels.get(&rel_id) {
+                let resolved = resolve_ooxml_relative_target("ppt", target).to_ascii_lowercase();
+                if let Some(&(slide_idx, ref orig_name)) = by_lower_name.get(&resolved) {
+                    if seen_indices.insert(slide_idx) {
+                        ordered_slides.push((slide_idx, orig_name.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    if ordered_slides.is_empty() {
+        for (lower, (index, orig)) in &by_lower_name {
+            if selected_attachment_part("pptx", lower) {
+                ordered_slides.push((*index, orig.clone()));
+            }
+        }
+        ordered_slides.sort_by(|left, right| natural_part_order(&left.1, &right.1));
+    }
+
+    let total_slides = ordered_slides.len();
+    let needle = search
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+        .map(str::to_lowercase);
+    let mut slides = Vec::new();
+    let mut used_chars = 0usize;
+    let mut truncated = false;
+
+    for (slide_idx, (archive_idx, name)) in ordered_slides.into_iter().enumerate() {
+        check_extraction_cancelled(cancel)?;
+        let slide_number = slide_idx + 1;
+        if let Some(sp) = start_slide {
+            if slide_number < sp {
+                continue;
+            }
+        }
+        if let Some(ep) = end_slide {
+            if slide_number > ep {
+                break;
+            }
+        }
+
+        let bytes = read_archive_entry_limited(&mut archive, archive_idx, &mut total_uncompressed)?;
+        let mut combined_text = extract_xml_text_with_cancel(&bytes, cancel)?;
+
+        // Check for linked notesSlide speaker notes in ppt/slides/_rels/<file>.rels
+        if let Some(file_name) = name.rsplit('/').next() {
+            let parent_dir = name
+                .rsplit_once('/')
+                .map(|(dir, _)| dir)
+                .unwrap_or("ppt/slides");
+            let rels_path = format!("{parent_dir}/_rels/{file_name}.rels").to_ascii_lowercase();
+            if let Some(&(slide_rels_idx, _)) = by_lower_name.get(&rels_path) {
+                if let Ok(slide_rels_bytes) = read_archive_entry_limited(
+                    &mut archive,
+                    slide_rels_idx,
+                    &mut total_uncompressed,
+                ) {
+                    if let Ok(slide_rels) = parse_ooxml_rels(&slide_rels_bytes) {
+                        for (target, rel_type) in slide_rels.values() {
+                            let is_notes = rel_type.ends_with("/notesSlide")
+                                || target.to_ascii_lowercase().contains("notesslide");
+                            if !is_notes {
+                                continue;
+                            }
+                            let notes_path = resolve_ooxml_relative_target(parent_dir, target)
+                                .to_ascii_lowercase();
+                            if let Some(&(notes_idx, _)) = by_lower_name.get(&notes_path) {
+                                if let Ok(notes_bytes) = read_archive_entry_limited(
+                                    &mut archive,
+                                    notes_idx,
+                                    &mut total_uncompressed,
+                                ) {
+                                    if let Ok(notes_text) =
+                                        extract_xml_text_with_cancel(&notes_bytes, cancel)
+                                    {
+                                        let trimmed_notes = notes_text.trim();
+                                        if !trimmed_notes.is_empty() {
+                                            if !combined_text.is_empty() {
+                                                combined_text.push_str("\n\n");
+                                            }
+                                            combined_text.push_str("[Speaker Notes]\n");
+                                            combined_text.push_str(trimmed_notes);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ref query) = needle {
+            if !combined_text.to_lowercase().contains(query) {
+                continue;
+            }
+        }
+
+        if used_chars >= max_total_chars {
+            truncated = true;
+            break;
+        }
+        let remaining = max_total_chars.saturating_sub(used_chars);
+        let raw_chars = combined_text.chars().count();
+        let text = if raw_chars > remaining {
+            truncated = true;
+            truncate_chars(&combined_text, remaining)
+        } else {
+            combined_text
+        };
+        used_chars = used_chars.saturating_add(text.chars().count());
+        slides.push(ParsedSlide {
+            slide_number,
+            name: display_part_name(&name),
+            text,
+        });
+    }
+
+    Ok(RangedSlidesResult {
+        total_slides,
+        slides,
+        truncated,
+    })
+}
+
+fn stream_docx_xml_paragraphs<F>(
+    bytes: &[u8],
+    cancel: &AtomicBool,
+    mut on_paragraph: F,
+) -> AppResult<()>
+where
+    F: FnMut(&str) -> bool,
+{
+    use quick_xml::{escape::unescape, events::Event, Reader};
+
+    let mut reader = Reader::from_reader(bytes);
+    reader.config_mut().trim_text(true);
+    let mut current = String::new();
+    let mut in_paragraph = false;
+    let mut event_count = 0usize;
+
+    loop {
+        if event_count & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+            check_extraction_cancelled(cancel)?;
+        }
+        event_count = event_count.wrapping_add(1);
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) if e.local_name().as_ref() == b"p" => {
+                in_paragraph = true;
+                current.clear();
+            }
+            Ok(Event::End(ref e)) if e.local_name().as_ref() == b"p" && in_paragraph => {
+                in_paragraph = false;
+                let trimmed = current.trim();
+                if !trimmed.is_empty() && !on_paragraph(trimmed) {
+                    return Ok(());
+                }
+                current.clear();
+            }
+            Ok(Event::Text(ref e)) => {
+                let decoded = e.decode().map_err(|error| {
+                    AppError::new(
+                        crate::error::codes::INVALID_ATTACHMENT,
+                        format!("Invalid XML text: {error}"),
+                    )
+                })?;
+                let decoded = unescape(&decoded).map_err(|error| {
+                    AppError::new(
+                        crate::error::codes::INVALID_ATTACHMENT,
+                        format!("Invalid XML escape: {error}"),
+                    )
+                })?;
+                let value = decoded.trim();
+                if !value.is_empty() {
+                    if !current.is_empty() {
+                        current.push(' ');
+                    }
+                    current.push_str(value);
+                }
+            }
+            Ok(Event::CData(ref e)) => {
+                let decoded = e.decode().map_err(|error| {
+                    AppError::new(
+                        crate::error::codes::INVALID_ATTACHMENT,
+                        format!("Invalid XML CDATA: {error}"),
+                    )
+                })?;
+                let value = decoded.trim();
+                if !value.is_empty() {
+                    if !current.is_empty() {
+                        current.push(' ');
+                    }
+                    current.push_str(value);
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                let reference = e.decode().map_err(|error| {
+                    AppError::new(
+                        crate::error::codes::INVALID_ATTACHMENT,
+                        format!("Invalid XML reference: {error}"),
+                    )
+                })?;
+                let ch = resolve_xml_reference(&reference)?;
+                current.push(ch);
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    "DTD declarations are not allowed in document attachments",
+                ));
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    format!("Cannot parse DOCX XML: {error}"),
+                ))
+            }
+        }
+    }
+
+    let trailing = current.trim();
+    if !trailing.is_empty() {
+        let _ = on_paragraph(trailing);
+    }
+    Ok(())
+}
+
+pub(super) fn extract_docx_blocks_range(
+    path: &std::path::Path,
+    start_block: Option<usize>,
+    end_block: Option<usize>,
+    search: Option<&str>,
+    max_output_chars: usize,
+    cancel: &AtomicBool,
+) -> AppResult<RangedBlocksResult> {
     check_extraction_cancelled(cancel)?;
     let file = std::fs::File::open(path)?;
     let mut archive = zip::ZipArchive::new(file).map_err(|error| {
@@ -3194,48 +3619,854 @@ pub(super) fn extract_pptx_slides_structured(
             continue;
         };
         let name = raw_name.replace('\\', "/");
-        if selected_attachment_part("pptx", &name) {
+        if selected_attachment_part("docx", &name) {
             selected.push((index, name));
         }
     }
-    selected.sort_by(|left, right| natural_part_order(&left.1, &right.1));
+    selected.sort_by(|left, right| {
+        let left_is_body = left.1.eq_ignore_ascii_case("word/document.xml");
+        let right_is_body = right.1.eq_ignore_ascii_case("word/document.xml");
+        right_is_body
+            .cmp(&left_is_body)
+            .then_with(|| natural_part_order(&left.1, &right.1))
+    });
 
-    let mut slides = Vec::with_capacity(selected.len());
+    let needle = search
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+        .map(str::to_lowercase);
+    let range_start = start_block.unwrap_or(1).max(1);
+    let range_end = end_block;
+    let mut total_blocks = 0usize;
+    let mut collected: Vec<(usize, String)> = Vec::new();
     let mut used_chars = 0usize;
-    let mut total_uncompressed = 0u64;
     let mut truncated = false;
+    let mut total_uncompressed = 0u64;
+    let mut prev_window: std::collections::VecDeque<(usize, String)> =
+        std::collections::VecDeque::with_capacity(3);
+    let mut post_context_remaining = 0usize;
+    let mut last_collected_block = 0usize;
 
-    for (slide_idx, (index, name)) in selected.into_iter().enumerate() {
+    for (index, _name) in selected {
         check_extraction_cancelled(cancel)?;
-        let slide_number = slide_idx + 1;
-        if used_chars >= max_total_chars {
-            truncated = true;
-            slides.push(ParsedSlide {
-                slide_number,
-                name: display_part_name(&name),
-                text: String::new(),
-            });
+        let bytes = read_archive_entry_limited(&mut archive, index, &mut total_uncompressed)?;
+        stream_docx_xml_paragraphs(&bytes, cancel, |paragraph| {
+            total_blocks = total_blocks.saturating_add(1);
+            let block_num = total_blocks;
+
+            if let Some(ref query) = needle {
+                let in_bounds = start_block.map_or(true, |s| block_num >= s)
+                    && end_block.map_or(true, |e| block_num <= e);
+                let matched = in_bounds && paragraph.to_lowercase().contains(query);
+                if matched {
+                    while let Some((prev_num, prev_text)) = prev_window.pop_front() {
+                        if prev_num <= last_collected_block {
+                            continue;
+                        }
+                        if used_chars >= max_output_chars {
+                            truncated = true;
+                            break;
+                        }
+                        let rem = max_output_chars.saturating_sub(used_chars);
+                        let chars = prev_text.chars().count();
+                        let text = if chars > rem {
+                            truncated = true;
+                            truncate_chars(&prev_text, rem)
+                        } else {
+                            prev_text
+                        };
+                        used_chars = used_chars.saturating_add(text.chars().count() + 1);
+                        last_collected_block = prev_num;
+                        collected.push((prev_num, text));
+                    }
+                    if used_chars >= max_output_chars {
+                        truncated = true;
+                    } else if block_num > last_collected_block {
+                        let rem = max_output_chars.saturating_sub(used_chars);
+                        let chars = paragraph.chars().count();
+                        let text = if chars > rem {
+                            truncated = true;
+                            truncate_chars(paragraph, rem)
+                        } else {
+                            paragraph.to_owned()
+                        };
+                        used_chars = used_chars.saturating_add(text.chars().count() + 1);
+                        last_collected_block = block_num;
+                        collected.push((block_num, text));
+                    }
+                    post_context_remaining = 2;
+                } else if post_context_remaining > 0 {
+                    post_context_remaining -= 1;
+                    if used_chars >= max_output_chars {
+                        truncated = true;
+                    } else if block_num > last_collected_block {
+                        let rem = max_output_chars.saturating_sub(used_chars);
+                        let chars = paragraph.chars().count();
+                        let text = if chars > rem {
+                            truncated = true;
+                            truncate_chars(paragraph, rem)
+                        } else {
+                            paragraph.to_owned()
+                        };
+                        used_chars = used_chars.saturating_add(text.chars().count() + 1);
+                        last_collected_block = block_num;
+                        collected.push((block_num, text));
+                    }
+                } else {
+                    if prev_window.len() == 2 {
+                        prev_window.pop_front();
+                    }
+                    prev_window.push_back((block_num, paragraph.to_owned()));
+                }
+                return true;
+            }
+
+            if block_num < range_start {
+                return true;
+            }
+            if let Some(ep) = range_end {
+                if block_num > ep {
+                    return true;
+                }
+            }
+            if used_chars >= max_output_chars {
+                truncated = true;
+                return true;
+            }
+            let rem = max_output_chars.saturating_sub(used_chars);
+            let chars = paragraph.chars().count();
+            let text = if chars > rem {
+                truncated = true;
+                truncate_chars(paragraph, rem)
+            } else {
+                paragraph.to_owned()
+            };
+            used_chars = used_chars.saturating_add(text.chars().count() + 1);
+            collected.push((block_num, text));
+            true
+        })?;
+    }
+
+    Ok(RangedBlocksResult {
+        total_blocks,
+        blocks: collected,
+        truncated,
+    })
+}
+
+pub(super) fn extract_docx_all_blocks_for_index(
+    path: &std::path::Path,
+    max_total_bytes: usize,
+    cancel: &AtomicBool,
+) -> AppResult<Vec<String>> {
+    check_extraction_cancelled(cancel)?;
+    let file = std::fs::File::open(path)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|error| {
+        AppError::new(
+            crate::error::codes::INVALID_ATTACHMENT,
+            format!("Cannot open zipped document attachment: {error}"),
+        )
+    })?;
+    if archive.len() > MAX_ATTACHMENT_ARCHIVE_ENTRIES {
+        return Err(AppError::new(
+            crate::error::codes::ATTACHMENT_ARCHIVE_LIMIT,
+            "Document attachment contains too many archive entries",
+        ));
+    }
+
+    let mut selected = Vec::new();
+    for index in 0..archive.len() {
+        if index & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+            check_extraction_cancelled(cancel)?;
+        }
+        let Some(raw_name) = archive.name_for_index(index) else {
             continue;
+        };
+        let name = raw_name.replace('\\', "/");
+        if selected_attachment_part("docx", &name) {
+            selected.push((index, name));
+        }
+    }
+    selected.sort_by(|left, right| {
+        let left_is_body = left.1.eq_ignore_ascii_case("word/document.xml");
+        let right_is_body = right.1.eq_ignore_ascii_case("word/document.xml");
+        right_is_body
+            .cmp(&left_is_body)
+            .then_with(|| natural_part_order(&left.1, &right.1))
+    });
+
+    let mut blocks = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut total_uncompressed = 0u64;
+    for (index, _name) in selected {
+        check_extraction_cancelled(cancel)?;
+        if total_bytes >= max_total_bytes {
+            break;
         }
         let bytes = read_archive_entry_limited(&mut archive, index, &mut total_uncompressed)?;
-        let raw_text = extract_xml_text_with_cancel(&bytes, cancel)?;
-        let remaining = max_total_chars.saturating_sub(used_chars);
-        let raw_chars = raw_text.chars().count();
-        let text = if raw_chars > remaining {
-            truncated = true;
-            truncate_chars(&raw_text, remaining)
+        stream_docx_xml_paragraphs(&bytes, cancel, |paragraph| {
+            if total_bytes >= max_total_bytes {
+                return false;
+            }
+            total_bytes = total_bytes.saturating_add(paragraph.len());
+            blocks.push(paragraph.to_owned());
+            true
+        })?;
+    }
+    Ok(blocks)
+}
+
+type SheetRowCellMap = std::collections::BTreeMap<usize, std::collections::BTreeMap<usize, String>>;
+
+fn parse_xlsx_worksheet_range(
+    bytes: &[u8],
+    shared_strings: &[String],
+    start_row: usize,
+    max_rows: Option<usize>,
+    search: Option<&str>,
+    max_chars: usize,
+    cancel: &AtomicBool,
+) -> AppResult<(SheetRowCellMap, usize, bool)> {
+    use quick_xml::{events::Event, Reader};
+    use std::collections::BTreeMap;
+
+    let needle = search
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_lowercase);
+    let mut reader = Reader::from_reader(bytes);
+    let mut rows: BTreeMap<usize, BTreeMap<usize, String>> = BTreeMap::new();
+    let mut current_row_cells: BTreeMap<usize, String> = BTreeMap::new();
+    let mut total_non_empty_rows = 0usize;
+    let mut used_chars = 0usize;
+    let mut truncated = false;
+    let mut event_count = 0usize;
+    let mut current_row_num = 0usize;
+    let mut in_row = false;
+    let mut next_col_in_row = 0usize;
+    let mut in_cell = false;
+    let mut cell_col = 0usize;
+    let mut cell_type = String::new();
+    let mut in_v = false;
+    let mut in_f = false;
+    let mut in_is = false;
+    let mut in_is_t = false;
+    let mut value_buf = String::new();
+    let mut formula_buf = String::new();
+    let mut inline_buf = String::new();
+
+    loop {
+        if event_count & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+            check_extraction_cancelled(cancel)?;
+        }
+        event_count = event_count.wrapping_add(1);
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => match local_xml_name(e.name().as_ref()) {
+                b"row" => {
+                    in_row = true;
+                    current_row_cells.clear();
+                    current_row_num = current_row_num.saturating_add(1);
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"r" {
+                            if let Ok(text) = decode_xml_attr(&attr) {
+                                if let Ok(parsed) = text.parse::<usize>() {
+                                    if parsed > 0 {
+                                        current_row_num = parsed;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    next_col_in_row = 0;
+                }
+                b"c" if in_row => {
+                    in_cell = true;
+                    cell_col = next_col_in_row;
+                    cell_type.clear();
+                    value_buf.clear();
+                    formula_buf.clear();
+                    inline_buf.clear();
+                    for attr in e.attributes().flatten() {
+                        let key = attr.key.as_ref();
+                        if key == b"r" {
+                            if let Ok(reference) = decode_xml_attr(&attr) {
+                                if let Some((r, c)) = parse_cell_ref(&reference) {
+                                    current_row_num = r;
+                                    cell_col = c;
+                                }
+                            }
+                        } else if key == b"t" {
+                            if let Ok(t) = decode_xml_attr(&attr) {
+                                cell_type = t;
+                            }
+                        }
+                    }
+                    next_col_in_row = cell_col.saturating_add(1);
+                }
+                b"v" if in_cell => in_v = true,
+                b"f" if in_cell => in_f = true,
+                b"is" if in_cell => in_is = true,
+                b"t" if in_cell && in_is => in_is_t = true,
+                _ => {}
+            },
+            Ok(Event::End(ref e)) => match local_xml_name(e.name().as_ref()) {
+                b"v" => in_v = false,
+                b"f" => in_f = false,
+                b"is" => {
+                    in_is = false;
+                    in_is_t = false;
+                }
+                b"t" => in_is_t = false,
+                b"c" if in_cell => {
+                    in_cell = false;
+                    in_v = false;
+                    in_f = false;
+                    in_is = false;
+                    in_is_t = false;
+                    if current_row_num < start_row {
+                        continue;
+                    }
+                    let resolved_value: &str = match cell_type.as_str() {
+                        "s" => value_buf
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|idx| shared_strings.get(idx))
+                            .map(String::as_str)
+                            .unwrap_or(""),
+                        "inlineStr" => inline_buf.as_str(),
+                        "b" => match value_buf.trim() {
+                            "1" => "TRUE",
+                            "0" => "FALSE",
+                            other => other,
+                        },
+                        _ => value_buf.trim(),
+                    };
+                    let formula = formula_buf.trim();
+                    let rendered = if !resolved_value.is_empty() {
+                        sanitize_markdown_cell_bounded(resolved_value, 4096)
+                    } else if !formula.is_empty() {
+                        sanitize_markdown_cell_bounded(&format!("={formula}"), 4096)
+                    } else {
+                        String::new()
+                    };
+                    if !rendered.is_empty() {
+                        current_row_cells.insert(cell_col, rendered);
+                    }
+                }
+                b"row" if in_row => {
+                    in_row = false;
+                    if !current_row_cells.is_empty() || current_row_num < start_row {
+                        total_non_empty_rows = total_non_empty_rows.saturating_add(1);
+                    }
+                    if current_row_num < start_row || current_row_cells.is_empty() {
+                        current_row_cells.clear();
+                        continue;
+                    }
+                    if let Some(ref query) = needle {
+                        let matched = current_row_cells
+                            .values()
+                            .any(|v| v.to_lowercase().contains(query));
+                        if !matched {
+                            current_row_cells.clear();
+                            continue;
+                        }
+                    }
+                    if let Some(limit) = max_rows {
+                        if rows.len() >= limit {
+                            truncated = true;
+                            current_row_cells.clear();
+                            continue;
+                        }
+                    }
+                    if used_chars >= max_chars {
+                        truncated = true;
+                        current_row_cells.clear();
+                        continue;
+                    }
+                    let row_chars: usize = current_row_cells
+                        .values()
+                        .map(|v| v.chars().count().saturating_add(4))
+                        .sum();
+                    used_chars = used_chars.saturating_add(row_chars);
+                    rows.insert(current_row_num, std::mem::take(&mut current_row_cells));
+                }
+                _ => {}
+            },
+            Ok(Event::Text(ref e)) if in_cell && (in_v || in_f || in_is_t) => {
+                if current_row_num < start_row {
+                    continue;
+                }
+                if let Ok(decoded) = e.decode() {
+                    if let Ok(text) = quick_xml::escape::unescape(&decoded) {
+                        if in_v {
+                            value_buf.push_str(&text);
+                        } else if in_f {
+                            formula_buf.push_str(&text);
+                        } else if in_is_t {
+                            inline_buf.push_str(&text);
+                        }
+                    }
+                }
+            }
+            Ok(Event::CData(ref e)) if in_cell && (in_v || in_f || in_is_t) => {
+                if current_row_num < start_row {
+                    continue;
+                }
+                if let Ok(decoded) = e.decode() {
+                    if in_v {
+                        value_buf.push_str(&decoded);
+                    } else if in_f {
+                        formula_buf.push_str(&decoded);
+                    } else if in_is_t {
+                        inline_buf.push_str(&decoded);
+                    }
+                }
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    "DTD declarations are not allowed in document attachments",
+                ));
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    format!("Cannot parse XLSX worksheet XML: {error}"),
+                ))
+            }
+        }
+    }
+
+    Ok((rows, total_non_empty_rows, truncated))
+}
+
+pub(super) fn extract_xlsx_workbook_range(
+    path: &std::path::Path,
+    options: &SheetSliceOptions<'_>,
+    max_chars: usize,
+    cancel: &AtomicBool,
+) -> AppResult<SlicedWorkbookResult> {
+    check_extraction_cancelled(cancel)?;
+    let file = std::fs::File::open(path)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|error| {
+        AppError::new(
+            crate::error::codes::INVALID_ATTACHMENT,
+            format!("Cannot open zipped document attachment: {error}"),
+        )
+    })?;
+    if archive.len() > MAX_ATTACHMENT_ARCHIVE_ENTRIES {
+        return Err(AppError::new(
+            crate::error::codes::ATTACHMENT_ARCHIVE_LIMIT,
+            "Document attachment contains too many archive entries",
+        ));
+    }
+
+    let mut by_lower_name: HashMap<String, (usize, String)> = HashMap::with_capacity(archive.len());
+    for index in 0..archive.len() {
+        if index & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+            check_extraction_cancelled(cancel)?;
+        }
+        if let Some(name) = archive.name_for_index(index) {
+            let normalized = name.replace('\\', "/");
+            by_lower_name.insert(normalized.to_ascii_lowercase(), (index, normalized));
+        }
+    }
+
+    let mut total_uncompressed = 0u64;
+    let shared_strings = if let Some(&(index, _)) = by_lower_name.get("xl/sharedstrings.xml") {
+        let bytes = read_archive_entry_limited(&mut archive, index, &mut total_uncompressed)?;
+        parse_xlsx_shared_strings(&bytes, cancel)?
+    } else {
+        Vec::new()
+    };
+
+    let workbook_rels = if let Some(&(index, _)) = by_lower_name.get("xl/_rels/workbook.xml.rels") {
+        let bytes = read_archive_entry_limited(&mut archive, index, &mut total_uncompressed)?;
+        parse_xlsx_workbook_rels(&bytes)?
+    } else {
+        HashMap::new()
+    };
+
+    let mut sheets_meta: Vec<(String, usize)> = Vec::new();
+    if let Some(&(index, _)) = by_lower_name.get("xl/workbook.xml") {
+        let bytes = read_archive_entry_limited(&mut archive, index, &mut total_uncompressed)?;
+        for (sheet_name, rel_id) in parse_xlsx_workbook_sheets(&bytes)? {
+            if let Some(target_lower) = workbook_rels.get(&rel_id) {
+                if let Some(&(sheet_idx, _)) = by_lower_name.get(target_lower) {
+                    sheets_meta.push((sheet_name, sheet_idx));
+                }
+            }
+        }
+    }
+    if sheets_meta.is_empty() {
+        let mut fallback: Vec<(usize, String)> = by_lower_name
+            .iter()
+            .filter_map(|(lower, (index, orig))| {
+                (lower.starts_with("xl/worksheets/sheet") && lower.ends_with(".xml"))
+                    .then_some((*index, orig.clone()))
+            })
+            .collect();
+        fallback.sort_by(|left, right| natural_part_order(&left.1, &right.1));
+        for (index, orig) in fallback {
+            sheets_meta.push((display_part_name(&orig), index));
+        }
+    }
+
+    let total_sheets = sheets_meta.len();
+    let requested_sheet = options
+        .sheet
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let start_row = options.start_row.unwrap_or(1).max(1);
+    let max_rows = options.max_rows.unwrap_or(100).clamp(1, 500);
+
+    let resolved_sheet_idx = requested_sheet.and_then(|selector| {
+        sheets_meta
+            .iter()
+            .position(|(name, _)| name == selector)
+            .or_else(|| {
+                sheets_meta
+                    .iter()
+                    .position(|(name, _)| name.eq_ignore_ascii_case(selector))
+            })
+            .or_else(|| {
+                selector
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|idx| idx.checked_sub(1))
+                    .filter(|&idx| idx < sheets_meta.len())
+            })
+    });
+
+    if let Some(target_pos) = resolved_sheet_idx {
+        let (sheet_name, archive_idx) = sheets_meta[target_pos].clone();
+        let bytes = read_archive_entry_limited(&mut archive, archive_idx, &mut total_uncompressed)?;
+        let (rows, total_rows, range_trunc) = parse_xlsx_worksheet_range(
+            &bytes,
+            &shared_strings,
+            start_row,
+            Some(max_rows),
+            options.search,
+            max_chars.saturating_mul(2).max(64 * 1024),
+            cancel,
+        )?;
+        let selected: Vec<(usize, &std::collections::BTreeMap<usize, String>)> =
+            rows.iter().map(|(&r, cells)| (r, cells)).collect();
+        let (rendered, rendered_count, char_trunc) =
+            render_sheet_rows(&sheet_name, &selected, max_chars);
+        let actual_start = selected.first().map(|(r, _)| *r);
+        let actual_end = if rendered_count > 0 {
+            selected.get(rendered_count - 1).map(|(r, _)| *r)
         } else {
-            raw_text
+            None
         };
-        used_chars = used_chars.saturating_add(text.chars().count());
-        slides.push(ParsedSlide {
-            slide_number,
-            name: display_part_name(&name),
-            text,
+        let sheet_directory = sheets_meta
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _))| {
+                json!({
+                    "index": i + 1,
+                    "name": name,
+                    "rowCount": if i == target_pos { total_rows } else { 0 },
+                })
+            })
+            .collect();
+        return Ok(SlicedWorkbookResult {
+            content: truncate_chars(&rendered, max_chars),
+            total_sheets,
+            sheet_directory,
+            matched_sheet: Some(sheet_name),
+            start_row: actual_start,
+            end_row: actual_end,
+            total_rows: Some(total_rows),
+            truncated: range_trunc || char_trunc,
         });
     }
 
-    Ok((slides, truncated))
+    // Search across all sheets or preview first sheet
+    let mut parsed_sheets = Vec::with_capacity(sheets_meta.len());
+    let mut any_truncated = false;
+    let preview_limit = if options.search.is_some() {
+        max_rows
+    } else {
+        options.max_rows.unwrap_or(30).clamp(1, 500)
+    };
+    for (idx, (sheet_name, archive_idx)) in sheets_meta.into_iter().enumerate() {
+        check_extraction_cancelled(cancel)?;
+        if options.search.is_none() && idx > 0 {
+            parsed_sheets.push(ParsedSheet {
+                name: sheet_name,
+                rows: std::collections::BTreeMap::new(),
+            });
+            continue;
+        }
+        let bytes = read_archive_entry_limited(&mut archive, archive_idx, &mut total_uncompressed)?;
+        let (rows, _total_rows, sheet_trunc) = parse_xlsx_worksheet_range(
+            &bytes,
+            &shared_strings,
+            start_row,
+            Some(preview_limit),
+            options.search,
+            max_chars.saturating_mul(2).max(64 * 1024),
+            cancel,
+        )?;
+        if sheet_trunc {
+            any_truncated = true;
+        }
+        parsed_sheets.push(ParsedSheet {
+            name: sheet_name,
+            rows,
+        });
+    }
+    let workbook = ParsedWorkbook {
+        sheets: parsed_sheets,
+        truncated: any_truncated,
+    };
+    Ok(slice_parsed_workbook(&workbook, options, max_chars))
+}
+
+pub(super) fn extract_xlsx_all_sheets_for_index(
+    path: &std::path::Path,
+    max_total_chars: usize,
+    cancel: &AtomicBool,
+) -> AppResult<ParsedWorkbook> {
+    extract_xlsx_workbook_structured(path, max_total_chars, cancel)
+}
+
+pub(super) fn extract_ods_workbook_range(
+    path: &std::path::Path,
+    options: &SheetSliceOptions<'_>,
+    max_chars: usize,
+    cancel: &AtomicBool,
+) -> AppResult<SlicedWorkbookResult> {
+    use quick_xml::{escape::unescape, events::Event, Reader};
+    use std::collections::BTreeMap;
+
+    check_extraction_cancelled(cancel)?;
+    let file = std::fs::File::open(path)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|error| {
+        AppError::new(
+            crate::error::codes::INVALID_ATTACHMENT,
+            format!("Cannot open zipped document attachment: {error}"),
+        )
+    })?;
+    if archive.len() > MAX_ATTACHMENT_ARCHIVE_ENTRIES {
+        return Err(AppError::new(
+            crate::error::codes::ATTACHMENT_ARCHIVE_LIMIT,
+            "Document attachment contains too many archive entries",
+        ));
+    }
+
+    let mut content_idx = None;
+    for index in 0..archive.len() {
+        if index & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+            check_extraction_cancelled(cancel)?;
+        }
+        if let Some(name) = archive.name_for_index(index) {
+            if name.replace('\\', "/").eq_ignore_ascii_case("content.xml") {
+                content_idx = Some(index);
+                break;
+            }
+        }
+    }
+    let Some(index) = content_idx else {
+        let empty = ParsedWorkbook {
+            sheets: Vec::new(),
+            truncated: false,
+        };
+        return Ok(slice_parsed_workbook(&empty, options, max_chars));
+    };
+
+    let mut total_uncompressed = 0u64;
+    let bytes = read_archive_entry_limited(&mut archive, index, &mut total_uncompressed)?;
+    let requested_sheet = options
+        .sheet
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let needle = options
+        .search
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_lowercase);
+    let start_row = options.start_row.unwrap_or(1).max(1);
+    let max_rows = options.max_rows.unwrap_or(100).clamp(1, 500);
+
+    let mut reader = Reader::from_reader(bytes.as_slice());
+    reader.config_mut().trim_text(true);
+
+    let mut sheets: Vec<ParsedSheet> = Vec::new();
+    let mut current_sheet_name: Option<String> = None;
+    let mut current_sheet_selected = false;
+    let mut current_rows: BTreeMap<usize, BTreeMap<usize, String>> = BTreeMap::new();
+    let mut current_row_cells: BTreeMap<usize, String> = BTreeMap::new();
+    let mut current_row_num = 0usize;
+    let mut current_col_idx = 0usize;
+    let mut in_cell = false;
+    let mut cell_repeat = 1usize;
+    let mut cell_text = String::new();
+    let mut used_chars = 0usize;
+    let mut truncated = false;
+    let mut event_count = 0usize;
+    let budget_chars = max_chars.saturating_mul(2).max(64 * 1024);
+
+    loop {
+        if event_count & (CANCELLATION_CHECK_INTERVAL - 1) == 0 {
+            check_extraction_cancelled(cancel)?;
+        }
+        event_count = event_count.wrapping_add(1);
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
+                b"table" => {
+                    let sheet_index_1based = sheets.len() + 1;
+                    let mut name = format!("Sheet{sheet_index_1based}");
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"name" {
+                            if let Ok(decoded) = decode_xml_attr(&attr) {
+                                if !decoded.trim().is_empty() {
+                                    name = decoded;
+                                }
+                            }
+                        }
+                    }
+                    current_sheet_selected = match requested_sheet {
+                        Some(selector) => {
+                            name == selector
+                                || name.eq_ignore_ascii_case(selector)
+                                || selector.parse::<usize>().ok() == Some(sheet_index_1based)
+                        }
+                        None => needle.is_some() || sheet_index_1based == 1,
+                    };
+                    current_sheet_name = Some(name);
+                    current_rows.clear();
+                    current_row_num = 0;
+                }
+                b"table-row" if current_sheet_name.is_some() => {
+                    current_row_num = current_row_num.saturating_add(1);
+                    current_col_idx = 0;
+                    current_row_cells.clear();
+                }
+                b"table-cell" if current_sheet_selected && current_row_num >= start_row => {
+                    in_cell = true;
+                    cell_text.clear();
+                    cell_repeat = 1;
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"number-columns-repeated" {
+                            if let Ok(decoded) = decode_xml_attr(&attr) {
+                                if let Ok(parsed) = decoded.trim().parse::<usize>() {
+                                    cell_repeat = parsed.clamp(1, 64);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e))
+                if e.local_name().as_ref() == b"table-cell"
+                    && current_sheet_selected
+                    && current_row_num >= start_row =>
+            {
+                let mut repeat = 1usize;
+                for attr in e.attributes().flatten() {
+                    if attr.key.local_name().as_ref() == b"number-columns-repeated" {
+                        if let Ok(decoded) = decode_xml_attr(&attr) {
+                            if let Ok(parsed) = decoded.trim().parse::<usize>() {
+                                repeat = parsed.clamp(1, 64);
+                            }
+                        }
+                    }
+                }
+                current_col_idx = current_col_idx.saturating_add(repeat);
+            }
+            Ok(Event::End(ref e)) => match e.local_name().as_ref() {
+                b"table-cell" if in_cell => {
+                    in_cell = false;
+                    let trimmed = cell_text.trim();
+                    if !trimmed.is_empty() {
+                        let sanitized = sanitize_markdown_cell_bounded(trimmed, 4096);
+                        if !sanitized.is_empty() {
+                            for offset in 0..cell_repeat {
+                                current_row_cells.insert(
+                                    current_col_idx.saturating_add(offset),
+                                    sanitized.clone(),
+                                );
+                            }
+                        }
+                    }
+                    current_col_idx = current_col_idx.saturating_add(cell_repeat);
+                }
+                b"table-row" if current_sheet_selected => {
+                    if !current_row_cells.is_empty() && current_row_num >= start_row {
+                        let matches = match needle.as_deref() {
+                            Some(query) => current_row_cells
+                                .values()
+                                .any(|v| v.to_lowercase().contains(query)),
+                            None => true,
+                        };
+                        if matches {
+                            if current_rows.len() >= max_rows || used_chars >= budget_chars {
+                                truncated = true;
+                            } else {
+                                let row_chars: usize = current_row_cells
+                                    .values()
+                                    .map(|v| v.chars().count() + 4)
+                                    .sum();
+                                used_chars = used_chars.saturating_add(row_chars);
+                                current_rows.insert(
+                                    current_row_num,
+                                    std::mem::take(&mut current_row_cells),
+                                );
+                            }
+                        }
+                    }
+                    current_row_cells.clear();
+                }
+                b"table" => {
+                    if let Some(name) = current_sheet_name.take() {
+                        sheets.push(ParsedSheet {
+                            name,
+                            rows: std::mem::take(&mut current_rows),
+                        });
+                    }
+                    current_sheet_selected = false;
+                }
+                _ => {}
+            },
+            Ok(Event::Text(ref e)) if in_cell => {
+                if let Ok(decoded) = e.decode() {
+                    if let Ok(text) = unescape(&decoded) {
+                        let value = text.trim();
+                        if !value.is_empty() {
+                            if !cell_text.is_empty() {
+                                cell_text.push(' ');
+                            }
+                            cell_text.push_str(value);
+                        }
+                    }
+                }
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    "DTD declarations are not allowed in document attachments",
+                ));
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ATTACHMENT,
+                    format!("Cannot parse ODS content XML: {error}"),
+                ))
+            }
+        }
+    }
+
+    let workbook = ParsedWorkbook { sheets, truncated };
+    Ok(slice_parsed_workbook(&workbook, options, max_chars))
 }
 
 pub(super) fn is_known_binary_extension(extension: &str) -> bool {

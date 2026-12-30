@@ -2807,8 +2807,10 @@ async fn reference_tools_reduce_cross_file_injection_over_50_percent_and_hit_par
         reduction_ratio * 100.0
     );
 
-    // Verify each file was parsed exactly once (4/4 secondary slices hit cache).
-    assert_eq!(state.agent_runtime.reference_cache.lock().parse_count(), 2);
+    // Open PDF and XLSX tabs route through AppState::document_index (13-index)
+    // and are parsed once each without duplicating into reference_cache.
+    assert_eq!(state.document_index.stats().memory_entries, 2);
+    assert_eq!(state.agent_runtime.reference_cache.lock().parse_count(), 0);
 
     // Verify secondary cached slice latency <= 50ms.
     for latency_ms in &secondary_latencies_ms {

@@ -53,6 +53,7 @@ mod attachments;
 mod chat_context;
 mod events;
 mod pdf_worker;
+mod reference_index_adapter;
 mod reference_tools;
 
 use chat_context::*;
@@ -134,7 +135,9 @@ Available document tools:
 - set_cells: {"sheet":"Sheet1","cells":[{"ref":"A1","value":"Total"},{"ref":"B1","value":"=SUM(B2:B5)"}]}
 
 Available read-only reference tools (disk version only; never edit inactive documents):
-- list_open_documents: {} (lists open tabs in this window with opaque grantId, file name, extension, isActive, source:"disk", dirty status, plus authorized workspace directories with parentGrantId)
+- list_open_documents: {} (lists open tabs in this window with opaque grantId, file name, extension, isActive, source:"disk", dirty status, unsaved tab placeholders without grantId, plus authorized workspace directories with parentGrantId)
+- list_workspace_files: {"parentGrantId":"...","subpath":"...","maxDepth":2,"maxEntries":100,"extensions":["docx","pdf"]} (lists files inside an authorized workspace directory with relative paths and lightweight metadata only; never mints grants or exposes absolute paths)
+- search_reference_documents: {"query":"...","grantId":"...","parentGrantId":"...","relativePath":"...","maxResults":20,"maxFiles":20} (searches matching snippets across open tabs or an authorized workspace directory)
 - read_reference_document: {"grantId":"...","parentGrantId":"...","relativePath":"...","startPage":1,"endPage":5,"sheet":"Sheet1","startRow":1,"maxRows":100,"startBlock":1,"endBlock":50,"startSlide":1,"endSlide":5,"search":"..."} (read-only slice of an open tab by grantId or a file inside an authorized directory by parentGrantId + relativePath; never pass arbitrary absolute paths)
 
 Never invent shell, terminal, file-system, network, or application-control tools. Tool results arrive in a later user message. Never claim an edit succeeded before a result with success:true confirms it. If a tool result includes "truncated": true, its long output was trimmed to fit the budget; narrow read_document or read_reference_document with startBlock/endBlock, startPage/endPage, startSlide/endSlide, sheet/range/startRow/endRow/startCol/maxCols/maxRows, or search when you need an exact full segment.

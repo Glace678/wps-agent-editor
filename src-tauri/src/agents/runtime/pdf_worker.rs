@@ -34,8 +34,9 @@ pub(crate) const PDF_WORKER_SEARCH_FLAG: &str = "--wae-pdf-search";
 /// payload for valid worker output while keeping host memory strictly bounded.
 const MAX_PDF_WORKER_STDOUT_BYTES: usize = (MAX_ATTACHMENT_CHARS_PER_FILE + 1) * 4;
 const MAX_PDF_WORKER_PAGES_CHARS: usize = 256 * 1024;
-#[cfg(not(test))]
-const MAX_PDF_WORKER_PAGES_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_PDF_PAGES_PER_WORKER_CALL: u32 = 20;
+pub(super) const MAX_PDF_WORKER_PAGES_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+const PDF_WORKER_PAGES_JSON_BUDGET_BYTES: usize = MAX_PDF_WORKER_PAGES_STDOUT_BYTES - 4096;
 const MAX_PDF_WORKER_STDERR_BYTES: usize = 16 * 1024;
 /// Grace period for draining stdout/stderr after the worker process exits.
 const PDF_WORKER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -71,9 +72,7 @@ fn run_pdf_worker_from_args<W: Write>(args: &[OsString], stdout: &mut W) -> AppR
             MAX_PDF_WORKER_PAGES_CHARS,
             &AtomicBool::new(false),
         )?;
-        let encoded = serde_json::to_vec(&parsed).map_err(|error| {
-            AppError::internal(format!("Failed to serialize PDF worker pages: {error}"))
-        })?;
+        let encoded = bound_pdf_pages_for_stdout(parsed, PDF_WORKER_PAGES_JSON_BUDGET_BYTES)?;
         stdout.write_all(&encoded)?;
         stdout.flush()?;
         return Ok(true);
@@ -114,6 +113,62 @@ fn run_pdf_worker_from_args<W: Write>(args: &[OsString], stdout: &mut W) -> AppR
     stdout.write_all(bounded.as_bytes())?;
     stdout.flush()?;
     Ok(true)
+}
+
+pub(super) fn bound_pdf_pages_for_stdout(
+    mut parsed: super::attachments::ParsedPdfDocument,
+    max_json_bytes: usize,
+) -> AppResult<Vec<u8>> {
+    let mut encoded = serde_json::to_vec(&parsed).map_err(|error| {
+        AppError::internal(format!("Failed to serialize PDF worker pages: {error}"))
+    })?;
+    if encoded.len() <= max_json_bytes {
+        return Ok(encoded);
+    }
+
+    parsed.truncated = true;
+    while parsed.pages.len() > 1 {
+        parsed.pages.pop();
+        encoded = serde_json::to_vec(&parsed).map_err(|error| {
+            AppError::internal(format!("Failed to serialize PDF worker pages: {error}"))
+        })?;
+        if encoded.len() <= max_json_bytes {
+            return Ok(encoded);
+        }
+    }
+
+    if !parsed.pages.is_empty() {
+        while !parsed.pages[0].annotations.is_empty() && encoded.len() > max_json_bytes {
+            parsed.pages[0].annotations.pop();
+            encoded = serde_json::to_vec(&parsed).map_err(|error| {
+                AppError::internal(format!("Failed to serialize PDF worker pages: {error}"))
+            })?;
+        }
+        if encoded.len() > max_json_bytes && !parsed.pages[0].text.is_empty() {
+            let original = parsed.pages[0].text.clone();
+            let char_count = original.chars().count();
+            let mut lo = 0usize;
+            let mut hi = char_count;
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                parsed.pages[0].text = truncate_chars(&original, mid);
+                let candidate = serde_json::to_vec(&parsed).map_err(|error| {
+                    AppError::internal(format!("Failed to serialize PDF worker pages: {error}"))
+                })?;
+                if candidate.len() <= max_json_bytes {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            parsed.pages[0].text = truncate_chars(&original, lo);
+            encoded = serde_json::to_vec(&parsed).map_err(|error| {
+                AppError::internal(format!("Failed to serialize PDF worker pages: {error}"))
+            })?;
+        }
+    }
+
+    Ok(encoded)
 }
 
 fn optional_worker_value(arguments: &[OsString], flag: &str) -> AppResult<Option<OsString>> {
@@ -965,5 +1020,29 @@ mod tests {
         assert!(search_text.contains("[Page 3]"));
         assert!(search_text.contains("ALPHA-99"));
         assert!(!search_text.contains("Page 1 intro"));
+    }
+
+    #[test]
+    fn bound_pdf_pages_for_stdout_enforces_2mib_cap() {
+        let big_text = "A".repeat(400_000);
+        let parsed = super::super::attachments::ParsedPdfDocument {
+            total_pages: 10,
+            pages: (1..=10)
+                .map(|page_number| super::super::attachments::ParsedPdfPage {
+                    page_number,
+                    text: big_text.clone(),
+                    annotations: vec!["Note".repeat(1000)],
+                })
+                .collect(),
+            truncated: false,
+        };
+        let max_bytes = MAX_PDF_WORKER_PAGES_STDOUT_BYTES.saturating_sub(4096);
+        let encoded = bound_pdf_pages_for_stdout(parsed, max_bytes).unwrap();
+        assert!(encoded.len() <= max_bytes);
+        let decoded: super::super::attachments::ParsedPdfDocument =
+            serde_json::from_slice(&encoded).unwrap();
+        assert!(decoded.truncated);
+        assert!(!decoded.pages.is_empty());
+        assert!(decoded.pages.len() < 10);
     }
 }
