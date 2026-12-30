@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { PdfPageInfo, PdfRenderResult, PdfRotation } from '../src/lightweight-office/pdf/mupdf-protocol'
+import { MuPdfClientError } from '../src/lightweight-office/pdf/mupdf-client'
 
 interface MockBitmap {
   id: string
@@ -33,6 +34,9 @@ interface InFlightRender {
   width: number
   rotation: PdfRotation
   sequence: number
+  priority?: 'high' | 'low'
+  forcedTick?: number
+  epoch?: number
 }
 
 interface PdfRenderClient {
@@ -69,6 +73,7 @@ interface PdfVisibleRendersDispatchOptions {
   devicePixelRatio: number
   forcedRerenderRef: { current: Set<number> }
   renderSequenceRef: { current: Map<number, number> }
+  renderDispatchTick?: number
 }
 
 interface VisibleRendersModule {
@@ -100,13 +105,14 @@ interface DeferredRender {
   rotation: PdfRotation
   resolveBitmap: (tag: string) => MockBitmap
   resolveRgba: () => void
+  reject: (error: unknown) => void
 }
 
 function makeFakeClient(closedTags: string[]) {
   const requests: DeferredRender[] = []
   const client: PdfRenderClient = {
     render(pageIndex: number, targetWidth: number, rotation: PdfRotation): Promise<PdfRenderResult> {
-      return new Promise<PdfRenderResult>((resolve) => {
+      return new Promise<PdfRenderResult>((resolve, reject) => {
         const height = Math.round(targetWidth * 1.4)
         requests.push({
           pageIndex,
@@ -138,6 +144,9 @@ function makeFakeClient(closedTags: string[]) {
               height,
               rgba: new ArrayBuffer(targetWidth * height * 4),
             })
+          },
+          reject(error: unknown) {
+            reject(error)
           },
         })
       })
@@ -335,7 +344,7 @@ function testConsumeForcedRerendersUnit(): void {
 
   const result = consumeForcedRerenders(forced, targets, 1000, renderedPages, inFlight, (rendered) => evictedIds.push(rendered.renderId))
 
-  assert.equal(forced.size, 0)
+  assert.deepEqual([...forced], [0], 'visible target forced page remains marked until new bitmap commits while off-screen pages are cleared')
   assert.equal(result.evictedCachedBitmap, true)
   assert.deepEqual([...result.staleWidths.entries()], [[0, 1000]])
   assert.equal(renderedPages.has(0), true, 'visible page keeps placeholder bitmap')
@@ -346,6 +355,66 @@ function testConsumeForcedRerendersUnit(): void {
   assert.equal(inFlight.has(5), false, 'off-screen uncached page in-flight entry is cleared')
 }
 
+async function testPreemptedOrSupersededForcedRerenderRetriesUntilCommitted(): Promise<void> {
+  const harness = makeHarness(4)
+  harness.state.renderDispatchTick = 0
+  harness.dispatch([0, 1], [0])
+  const v1Bitmap = harness.requests[0]!.resolveBitmap('page-0-v1')
+  harness.requests[1]!.resolveBitmap('page-1-v1')
+  await flushMicrotasks()
+  const v1RenderId = harness.state.renderedPagesRef.current.get(0)?.renderId
+  assert.ok(v1RenderId !== undefined)
+
+  harness.state.forcedRerenderRef.current.add(0)
+  harness.state.renderDispatchTick = 1
+  harness.dispatch([0, 1], [0])
+  assert.equal(harness.requests.length, 3)
+  assert.equal(harness.state.forcedRerenderRef.current.has(0), true, 'visible forced page remains marked while in-flight')
+
+  harness.dispatch([0, 1, 2], [0])
+  assert.deepEqual(harness.requests.slice(3).map((req) => req.pageIndex), [2], 'same-tick scroll deduplicates forced render')
+  harness.requests[3]!.resolveBitmap('page-2-v1')
+  await flushMicrotasks()
+
+  harness.state.renderEpochRef.current += 1
+  const preemptedBitmap = harness.requests[2]!.resolveBitmap('page-0-preempted')
+  await flushMicrotasks()
+  assert.equal(preemptedBitmap.closed, true)
+  assert.equal(harness.state.renderedPagesRef.current.get(0)?.renderId, v1RenderId)
+  assert.equal(harness.state.forcedRerenderRef.current.has(0), true, 'forcedRerenderRef keeps page 0 after epoch preemption')
+
+  const countBeforeRetry1 = harness.requests.length
+  harness.dispatch([0, 1], [0])
+  assert.deepEqual(harness.requests.slice(countBeforeRetry1).map((req) => req.pageIndex), [0])
+
+  harness.requests[countBeforeRetry1]!.reject(new MuPdfClientError('render-superseded', 'superseded'))
+  await flushMicrotasks()
+  assert.equal(harness.state.forcedRerenderRef.current.has(0), true, 'forcedRerenderRef keeps page 0 after render-superseded')
+
+  const countBeforeRetry2 = harness.requests.length
+  harness.dispatch([0, 1], [0])
+  assert.deepEqual(harness.requests.slice(countBeforeRetry2).map((req) => req.pageIndex), [0])
+  const retry2Request = harness.requests[countBeforeRetry2]!
+
+  harness.state.forcedRerenderRef.current.add(0)
+  harness.state.renderDispatchTick = 2
+  const countBeforeEdit2 = harness.requests.length
+  harness.dispatch([0, 1], [0])
+  assert.deepEqual(harness.requests.slice(countBeforeEdit2).map((req) => req.pageIndex), [0])
+  const edit2Request = harness.requests[countBeforeEdit2]!
+
+  const staleRetry2Bitmap = retry2Request.resolveBitmap('page-0-stale-retry2')
+  await flushMicrotasks()
+  assert.equal(staleRetry2Bitmap.closed, true)
+  assert.equal(harness.state.forcedRerenderRef.current.has(0), true)
+
+  const finalBitmap = edit2Request.resolveBitmap('page-0-v2-final')
+  await flushMicrotasks()
+  assert.equal(harness.state.renderedPagesRef.current.get(0)?.bitmap, finalBitmap as unknown as ImageBitmap)
+  assert.equal(v1Bitmap.closed, true)
+  assert.equal(harness.state.forcedRerenderRef.current.has(0), false, 'forcedRerenderRef deletes page 0 after commit')
+}
+
 async function main(): Promise<void> {
   const loaded = (await import(visibleRendersModuleUrl)) as VisibleRendersModule
   consumeForcedRerenders = loaded.consumeForcedRerenders
@@ -354,6 +423,7 @@ async function main(): Promise<void> {
   await testOffscreenForcedRerenderEvictsAndRerendersOnScrollBack()
   await testOffscreenStaleInFlightRenderCannotRepopulateCache()
   await testVisibleForcedPageKeepsPlaceholderUntilNewBitmapArrives()
+  await testPreemptedOrSupersededForcedRerenderRetriesUntilCommitted()
   console.log('PASS  PDF off-screen forced re-renders evict stale bitmaps while visible pages keep placeholders')
 }
 

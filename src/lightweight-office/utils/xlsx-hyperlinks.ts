@@ -1,7 +1,8 @@
 import type ExcelJS from 'exceljs'
 import JSZip from 'jszip'
 import type { Sheet } from '@fortune-sheet/core'
-import { parseCellAddress, validCellCoord } from './xlsx-coordinates'
+import { extractWorkbookWorksheetPaths, parseCellAddress, validCellCoord } from './xlsx-coordinates'
+import { parseXmlAttributes, unescapeXmlText } from './xlsx-xml'
 
 export type SheetLink = NonNullable<Sheet['hyperlink']>[string] & {
   linkTooltip?: string
@@ -48,47 +49,6 @@ function escapeXmlAttr(value: string): string {
     .replace(/\r/g, '&#13;')
     .replace(/\n/g, '&#10;')
     .replace(/\t/g, '&#9;')
-}
-
-function unescapeXmlText(text: string): string {
-  const decoded = text.includes('&')
-    ? text.replace(
-        /&(quot|apos|lt|gt|amp|#\d+|#x[0-9a-fA-F]+);/g,
-        (entity, token: string) => {
-          switch (token) {
-            case 'quot': return '"'
-            case 'apos': return '\''
-            case 'lt': return '<'
-            case 'gt': return '>'
-            case 'amp': return '&'
-            default: {
-              const codePoint = token.startsWith('#x')
-                ? Number.parseInt(token.slice(2), 16)
-                : Number.parseInt(token.slice(1), 10)
-              return Number.isFinite(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff
-                ? String.fromCodePoint(codePoint)
-                : entity
-            }
-          }
-        },
-      )
-    : text
-  return decoded.replace(XML_INVALID_CTRL_RE, '')
-}
-
-function parseXmlAttributes(attrText: string): Record<string, string> {
-  const attrs: Record<string, string> = {}
-  const re = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
-  let match: RegExpExecArray | null
-  while ((match = re.exec(attrText)) !== null) {
-    attrs[match[1]] = unescapeXmlText(match[2] ?? match[3] ?? '')
-  }
-  return attrs
-}
-
-function normalizeWorkbookRelTarget(target: string): string {
-  const cleaned = target.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/^\.\//, '')
-  return cleaned.startsWith('xl/') ? cleaned : `xl/${cleaned}`
 }
 
 export function normalizeHyperlinkTooltip(tooltip: unknown): string | undefined {
@@ -307,38 +267,108 @@ function parseRawHyperlinksFromSheetXml(xml: string): Map<string, RawWorksheetHy
  * ExcelJS 4.4.0), hyperlink tooltips, and formulas on external-hyperlink cells
  * are preserved on import.
  */
+export function installWorksheetHyperlinksTap(
+  styledWorkbook: ExcelJS.Workbook,
+): () => Map<number, Map<string, RawWorksheetHyperlink>> {
+  const capturedByModel: Array<{
+    model: { id?: number } | undefined
+    parsed: Map<string, RawWorksheetHyperlink>
+  }> = []
+  const xlsx = styledWorkbook.xlsx as unknown as {
+    _processWorksheetEntry?: (
+      stream: AsyncIterable<unknown>,
+      model: { worksheetHash?: Record<string, { id?: number }> },
+      sheetNo: string,
+      options: unknown,
+      path: string,
+    ) => Promise<unknown>
+  }
+  if (typeof xlsx?._processWorksheetEntry !== 'function') {
+    return () => new Map()
+  }
+  const originalProcessWorksheet = xlsx._processWorksheetEntry.bind(xlsx)
+  xlsx._processWorksheetEntry = async (stream, model, sheetNo, options, path) => {
+    const chunks: unknown[] = []
+    const decoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null
+    let sawHyperlinks = false
+    let tail = ''
+    for await (const chunk of stream) {
+      chunks.push(chunk)
+      if (!sawHyperlinks) {
+        const text = typeof chunk === 'string'
+          ? chunk
+          : chunk instanceof Uint8Array
+            ? (decoder ? decoder.decode(chunk, { stream: true }) : String(chunk))
+            : chunk != null ? String(chunk) : ''
+        const combined = tail + text
+        if (/hyperlinks\b/i.test(combined)) {
+          sawHyperlinks = true
+        }
+        tail = combined.slice(-16)
+      }
+    }
+    if (!sawHyperlinks && decoder) {
+      const rest = decoder.decode()
+      if (rest && /hyperlinks\b/i.test(tail + rest)) sawHyperlinks = true
+    }
+    let parsed: Map<string, RawWorksheetHyperlink> | null = null
+    if (sawHyperlinks) {
+      const xmlDecoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null
+      const parts: string[] = []
+      for (const chunk of chunks) {
+        if (typeof chunk === 'string') parts.push(chunk)
+        else if (chunk instanceof Uint8Array) parts.push(xmlDecoder ? xmlDecoder.decode(chunk, { stream: true }) : String(chunk))
+        else if (chunk != null) parts.push(String(chunk))
+      }
+      if (xmlDecoder) {
+        const end = xmlDecoder.decode()
+        if (end) parts.push(end)
+      }
+      parsed = parseRawHyperlinksFromSheetXml(parts.join(''))
+    }
+    async function* replay(): AsyncGenerator<unknown> {
+      for (const chunk of chunks) yield chunk
+    }
+    const res = await originalProcessWorksheet(replay(), model, sheetNo, options, path)
+    if (parsed && parsed.size > 0) {
+      capturedByModel.push({ model: model?.worksheetHash?.[path], parsed })
+    }
+    return res
+  }
+
+  return () => {
+    const byOrder = new Map<number, Map<string, RawWorksheetHyperlink>>()
+    if (capturedByModel.length === 0) return byOrder
+    const orderBySheetId = new Map<number, number>()
+    styledWorkbook.worksheets.forEach((ws, order) => {
+      if (typeof ws.id === 'number') orderBySheetId.set(ws.id, order)
+    })
+    for (const entry of capturedByModel) {
+      const id = entry.model?.id
+      if (typeof id !== 'number') continue
+      const order = orderBySheetId.get(id)
+      if (order !== undefined) byOrder.set(order, entry.parsed)
+    }
+    return byOrder
+  }
+}
+
 export async function extractRawWorksheetHyperlinks(
   buffer: ArrayBuffer,
+  existingZip?: JSZip,
 ): Promise<Map<number, Map<string, RawWorksheetHyperlink>> | undefined> {
   let zip: JSZip
   try {
-    zip = await JSZip.loadAsync(buffer)
+    zip = existingZip ?? await JSZip.loadAsync(buffer)
   } catch {
     return undefined
   }
 
-  const sheetPaths: string[] = []
   const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
   const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
-  if (workbookXml && relsXml) {
-    const relTargets = new Map<string, string>()
-    const relRe = /<(?:[A-Za-z_][\w.-]*:)?Relationship\b([^>]*?)\/?>/gi
-    let relMatch: RegExpExecArray | null
-    while ((relMatch = relRe.exec(relsXml)) !== null) {
-      const attrs = parseXmlAttributes(relMatch[1] ?? '')
-      if (attrs.Id && attrs.Target) {
-        relTargets.set(attrs.Id, normalizeWorkbookRelTarget(attrs.Target))
-      }
-    }
-    const sheetRe = /<(?:[A-Za-z_][\w.-]*:)?sheet\b([^>]*?)\/?>/gi
-    let sheetMatch: RegExpExecArray | null
-    while ((sheetMatch = sheetRe.exec(workbookXml)) !== null) {
-      const attrs = parseXmlAttributes(sheetMatch[1] ?? '')
-      const relId = attrs['r:id'] ?? attrs.id
-      const target = relId ? relTargets.get(relId) : undefined
-      sheetPaths.push(target ?? '')
-    }
-  }
+  const sheetPaths = workbookXml && relsXml
+    ? extractWorkbookWorksheetPaths(workbookXml, relsXml)
+    : []
 
   const result = new Map<number, Map<string, RawWorksheetHyperlink>>()
   for (let index = 0; index < sheetPaths.length; index += 1) {
@@ -376,24 +406,21 @@ function nextRelationshipId(relsXml: string): number {
  * `r:id` relationships, and attach hyperlinks to formula cells without altering
  * `<f>` or `<v>`.
  */
-export async function patchHyperlinksInXlsxBuffer(
-  workbook: ExcelJS.Workbook,
-  _sheets: readonly Sheet[],
+export function hasPendingHyperlinkPatches(
   deferredHyperlinks: ReadonlyMap<number, readonly DeferredWorksheetHyperlink[]>,
-  buffer: ArrayBuffer,
-): Promise<ArrayBuffer> {
-  if (deferredHyperlinks.size === 0) return buffer
-
-  let hasAny = false
+): boolean {
+  if (deferredHyperlinks.size === 0) return false
   for (const entries of deferredHyperlinks.values()) {
-    if (entries.length > 0) {
-      hasAny = true
-      break
-    }
+    if (entries.length > 0) return true
   }
-  if (!hasAny) return buffer
+  return false
+}
 
-  const zip = await JSZip.loadAsync(buffer)
+export async function applyHyperlinkPatchesToZip(
+  workbook: ExcelJS.Workbook,
+  zip: JSZip,
+  deferredHyperlinks: ReadonlyMap<number, readonly DeferredWorksheetHyperlink[]>,
+): Promise<boolean> {
   let modified = false
 
   for (const worksheet of workbook.worksheets) {
@@ -445,14 +472,18 @@ export async function patchHyperlinksInXlsxBuffer(
     if (newHyperlinkTags.length === 0) continue
 
     if (newRelTags.length > 0) {
+      const newRelTagsJoined = newRelTags.join('')
       if (relsXml) {
         if (/<\/Relationships>/i.test(relsXml)) {
-          relsXml = relsXml.replace(/<\/Relationships>/i, `${newRelTags.join('')}</Relationships>`)
+          relsXml = relsXml.replace(/<\/Relationships>/i, () => `${newRelTagsJoined}</Relationships>`)
         } else if (/<Relationships\b([^>]*)\/>/i.test(relsXml)) {
-          relsXml = relsXml.replace(/<Relationships\b([^>]*)\/>/i, `<Relationships$1>${newRelTags.join('')}</Relationships>`)
+          relsXml = relsXml.replace(
+            /<Relationships\b([^>]*)\/>/i,
+            (_m, attrs: string) => `<Relationships${attrs}>${newRelTagsJoined}</Relationships>`,
+          )
         }
       } else {
-        relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${newRelTags.join('')}</Relationships>`
+        relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${newRelTagsJoined}</Relationships>`
       }
       relsModified = true
     }
@@ -483,14 +514,20 @@ export async function patchHyperlinksInXlsxBuffer(
         return `<${tagName}${attrs}>${filteredInner}${tagsJoined}</${tagName}>`
       })
     } else if (existingSelfClosingRe.test(xml)) {
-      nextXml = xml.replace(existingSelfClosingRe, `<$1$2>${tagsJoined}</$1>`)
+      nextXml = xml.replace(
+        existingSelfClosingRe,
+        (_m, tagName: string, attrs: string) => `<${tagName}${attrs}>${tagsJoined}</${tagName}>`,
+      )
     } else {
       const hyperlinksBlock = `<hyperlinks>${tagsJoined}</hyperlinks>`
       const postMatch = WORKSHEET_POST_HYPERLINKS_TAG_RE.exec(xml)
       if (postMatch && postMatch.index !== undefined) {
         nextXml = `${xml.slice(0, postMatch.index)}${hyperlinksBlock}${xml.slice(postMatch.index)}`
       } else if (/<\/(?:[A-Za-z_][\w.-]*:)?worksheet>/i.test(xml)) {
-        nextXml = xml.replace(/<\/((?:[A-Za-z_][\w.-]*:)?worksheet)>/i, `${hyperlinksBlock}</$1>`)
+        nextXml = xml.replace(
+          /<\/((?:[A-Za-z_][\w.-]*:)?worksheet)>/i,
+          (_m, tagName: string) => `${hyperlinksBlock}</${tagName}>`,
+        )
       } else {
         continue
       }
@@ -506,6 +543,26 @@ export async function patchHyperlinksInXlsxBuffer(
     }
   }
 
+  return modified
+}
+
+/**
+ * Patch exported XLSX worksheet XML (and `.rels` for external formula links)
+ * after `workbook.xlsx.writeBuffer()` to emit standard OOXML internal
+ * `<hyperlink ref="..." location="..." tooltip="..."/>` elements without bogus
+ * `r:id` relationships, and attach hyperlinks to formula cells without altering
+ * `<f>` or `<v>`.
+ */
+export async function patchHyperlinksInXlsxBuffer(
+  workbook: ExcelJS.Workbook,
+  _sheets: readonly Sheet[],
+  deferredHyperlinks: ReadonlyMap<number, readonly DeferredWorksheetHyperlink[]>,
+  buffer: ArrayBuffer,
+): Promise<ArrayBuffer> {
+  if (!hasPendingHyperlinkPatches(deferredHyperlinks)) return buffer
+
+  const zip = await JSZip.loadAsync(buffer)
+  const modified = await applyHyperlinkPatchesToZip(workbook, zip, deferredHyperlinks)
   if (!modified) return buffer
   return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
 }
