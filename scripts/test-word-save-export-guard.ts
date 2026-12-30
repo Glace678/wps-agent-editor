@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import JSZip from 'jszip'
 import {
   exportWordDocumentForSave,
   recordWordExportException,
   type WordExportTracker,
 } from '../src/lightweight-office/word-save'
+import {
+  classifyHeaderFooterPart,
+  handleExportRequest,
+} from '../src/lightweight-office/word/word-export.worker'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
@@ -212,6 +218,181 @@ async function main() {
       /const locateAgentOffset = async[\s\S]*?let scrolled = false[\s\S]*?scrolled = Boolean\(await presentation\.scrollToPositionAsync\(clamped,\s*scrollOptions\)\)[\s\S]*?if \(isStale\?\.\(\)\) \{[\s\S]*?return null[\s\S]*?\}[\s\S]*?scrolled = Boolean\(presentation\.scrollToPosition\(clamped,\s*scrollOptions\)\)[\s\S]*?if \(scrolled\) \{[\s\S]*?located:\s*true[\s\S]*?\}[\s\S]*?const syncCoords = locateAgentOffsetSync\(clamped\)/,
       'WordEditor locateAgentOffset must return structured located:true (not null) and skip locateAgentOffsetSync when presentation scrolling succeeds',
     )
+  }
+
+  // 9. Unit checks for classifyHeaderFooterPart pure classifier.
+  {
+    const relKinds = new Map<string, 'header' | 'footer'>([
+      ['word/custom_hdr.xml', 'header'],
+      ['word/custom_ftr.xml', 'footer'],
+    ])
+    assert.equal(classifyHeaderFooterPart('word/header1.xml', relKinds), 'header')
+    assert.equal(classifyHeaderFooterPart('word/footer2.xml', relKinds), 'footer')
+    assert.equal(classifyHeaderFooterPart('word/custom_hdr.xml', relKinds), 'header')
+    assert.equal(classifyHeaderFooterPart('word/custom_ftr.xml', relKinds), 'footer')
+    assert.equal(classifyHeaderFooterPart('word/media/header-logo.png', relKinds), null)
+    assert.equal(classifyHeaderFooterPart('word/media/footer-stamp.jpg', relKinds), null)
+    assert.equal(classifyHeaderFooterPart('word/media/header-inline.xml', relKinds), null)
+    assert.equal(classifyHeaderFooterPart('customXml/footer_meta.xml', relKinds), null)
+    assert.equal(classifyHeaderFooterPart('word/_rels/header1.xml.rels', relKinds), null)
+    assert.equal(classifyHeaderFooterPart('word/header1.bin', relKinds), null)
+    assert.equal(classifyHeaderFooterPart('', relKinds), null)
+  }
+
+  // 10. End-to-end [Content_Types].xml header/footer Override validation across
+  //     Worker (handleExportRequest) and SuperDoc fallback DocxZipper (ESM & CJS).
+  {
+    const baseZip = new JSZip()
+    baseZip.file(
+      '[Content_Types].xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        + '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        + '<Default Extension="xml" ContentType="application/xml"/>'
+        + '<Default Extension="png" ContentType="image/png"/>'
+        + '<Default Extension="jpg" ContentType="image/jpeg"/>'
+        + '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        + '<Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>'
+        + '</Types>',
+    )
+    baseZip.file(
+      '_rels/.rels',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        + '</Relationships>',
+    )
+    baseZip.file(
+      'word/document.xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        + '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>',
+    )
+    baseZip.file(
+      'word/_rels/document.xml.rels',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>'
+        + '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer2.xml"/>'
+        + '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="custom_hdr.xml"/>'
+        + '<Relationship Id="rId4" Type="http://example.com/relationships/headerMeta" Target="customXml/footer_meta.xml"/>'
+        + '<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/header-logo.png"/>'
+        + '<Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/footer-stamp.jpg"/>'
+        + '</Relationships>',
+    )
+    baseZip.file('word/header1.xml', '<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>')
+    baseZip.file('word/footer2.xml', '<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>')
+    baseZip.file('word/custom_hdr.xml', '<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>')
+    baseZip.file('word/header3.xml', '<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>')
+    baseZip.file('word/media/header-logo.png', new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+    baseZip.file('word/media/footer-stamp.jpg', new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]))
+    baseZip.file('customXml/footer_meta.xml', '<meta><footerNote>keep-xml</footerNote></meta>')
+
+    const originalBuffer = await baseZip.generateAsync({ type: 'arraybuffer' })
+
+    const verifyExportedContentTypes = async (label: string, exportedBytes: ArrayBuffer | Uint8Array) => {
+      const outZip = await JSZip.loadAsync(exportedBytes)
+      const ctEntry = outZip.file('[Content_Types].xml')
+      assert.ok(ctEntry, `${label}: exported DOCX must contain [Content_Types].xml`)
+      const ctXml = await ctEntry.async('string')
+
+      const countOverrides = (partName: string): number => {
+        const escaped = partName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        return (ctXml.match(new RegExp(`<Override[^>]*PartName="${escaped}"[^>]*/>`, 'g')) ?? []).length
+      }
+
+      // Non-header/footer parts must have zero Overrides.
+      assert.equal(countOverrides('/word/media/header-logo.png'), 0, `${label}: must not override word/media/header-logo.png`)
+      assert.equal(countOverrides('/word/media/footer-stamp.jpg'), 0, `${label}: must not override word/media/footer-stamp.jpg`)
+      assert.equal(countOverrides('/customXml/footer_meta.xml'), 0, `${label}: must not override customXml/footer_meta.xml`)
+
+      // Real header/footer XML parts (existing, standard, fallback-named, and custom rel-targeted) must have exactly 1 Override with the right ContentType.
+      assert.equal(countOverrides('/word/header1.xml'), 1, `${label}: existing /word/header1.xml Override must not be duplicated`)
+      assert.equal(countOverrides('/word/footer2.xml'), 1, `${label}: /word/footer2.xml must have exactly one Override`)
+      assert.equal(countOverrides('/word/custom_hdr.xml'), 1, `${label}: rel-targeted /word/custom_hdr.xml must have exactly one Override`)
+      assert.equal(countOverrides('/word/header3.xml'), 1, `${label}: newly added /word/header3.xml must have exactly one Override`)
+
+      assert.match(
+        ctXml,
+        /<Override[^>]*PartName="\/word\/footer2\.xml"[^>]*ContentType="application\/vnd\.openxmlformats-officedocument\.wordprocessingml\.footer\+xml"[^>]*\/>/,
+        `${label}: /word/footer2.xml must have footer+xml ContentType`,
+      )
+      assert.match(
+        ctXml,
+        /<Override[^>]*PartName="\/word\/custom_hdr\.xml"[^>]*ContentType="application\/vnd\.openxmlformats-officedocument\.wordprocessingml\.header\+xml"[^>]*\/>/,
+        `${label}: /word/custom_hdr.xml must have header+xml ContentType`,
+      )
+      assert.match(
+        ctXml,
+        /<Override[^>]*PartName="\/word\/header3\.xml"[^>]*ContentType="application\/vnd\.openxmlformats-officedocument\.wordprocessingml\.header\+xml"[^>]*\/>/,
+        `${label}: /word/header3.xml must have header+xml ContentType`,
+      )
+    }
+
+    // 10a. Primary Web Worker packager.
+    const workerResult = await handleExportRequest({
+      id: 1,
+      declaration: null,
+      xmlParts: {},
+      rawUpdatedDocs: {
+        'word/document.xml':
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            + '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Edited</w:t></w:r></w:p></w:body></w:document>',
+      },
+      stripSdSpacePaths: [],
+      stripAttachedTemplateOnSettings: false,
+      originalDocxBuffer: originalBuffer.slice(0),
+      baseDocxEntries: null,
+      media: {},
+      fonts: {},
+      compression: 'DEFLATE',
+    })
+    await verifyExportedContentTypes('word-export.worker', workerResult)
+
+    // 10b. Fallback SuperDoc DocxZipper (ESM & CJS).
+    interface DocxZipperLike {
+      updateZip(args: {
+        docx?: unknown
+        updatedDocs: Record<string, string | null>
+        originalDocxFile?: ArrayBuffer
+        media: Record<string, unknown>
+        fonts: Record<string, unknown>
+        isHeadless: boolean
+      }): Promise<Uint8Array>
+    }
+    type DocxZipperCtor = new () => DocxZipperLike
+
+    const esmChunkPath = path.join(root, 'node_modules', 'superdoc', 'dist', 'chunks', 'DocxZipper-BzS208BW.es.js')
+    const esmMod = (await import(pathToFileURL(esmChunkPath).href)) as { t: DocxZipperCtor }
+    const esmZipper = new esmMod.t()
+    const esmResult = await esmZipper.updateZip({
+      updatedDocs: {
+        'word/document.xml':
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            + '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Edited ESM</w:t></w:r></w:p></w:body></w:document>',
+      },
+      originalDocxFile: originalBuffer.slice(0),
+      media: {},
+      fonts: {},
+      isHeadless: true,
+    })
+    await verifyExportedContentTypes('DocxZipper(ESM)', esmResult)
+
+    const requireFn = createRequire(import.meta.url)
+    const cjsChunkPath = path.join(root, 'node_modules', 'superdoc', 'dist', 'chunks', 'DocxZipper-ClmpqNO7.cjs')
+    const cjsMod = requireFn(cjsChunkPath) as { DocxZipper_default: DocxZipperCtor }
+    const cjsZipper = new cjsMod.DocxZipper_default()
+    const cjsResult = await cjsZipper.updateZip({
+      updatedDocs: {
+        'word/document.xml':
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            + '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Edited CJS</w:t></w:r></w:p></w:body></w:document>',
+      },
+      originalDocxFile: originalBuffer.slice(0),
+      media: {},
+      fonts: {},
+      isHeadless: true,
+    })
+    await verifyExportedContentTypes('DocxZipper(CJS)', cjsResult)
   }
 
   console.log('word save export guard tests passed')

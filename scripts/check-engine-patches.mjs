@@ -319,7 +319,8 @@ for (const chunk of docxZipperChunks) {
       && source.includes('this.zip = new import_jszip_min.default();')
       && source.includes('__superdoc_hydrated_blob_registry__')
       && source.includes('__sdUntouchedMediaKeys')
-      && source.includes('function isPrecompressedMediaPath('),
+      && source.includes('function isPrecompressedMediaPath(')
+      && source.includes('function classifyHeaderFooterPart('),
     `superdoc DocxZipper media-URL cleanup markers missing from ${chunk}`,
   )
 }
