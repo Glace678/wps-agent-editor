@@ -96,6 +96,456 @@ function deduplicateWaeAnnotationId(
 }
 
 const MAX_ACROFORM_DEPTH = 64
+const MAX_ACTION_DEPTH = 16
+const MAX_SOURCE_PAGE_SCAN_DEPTH = 8
+
+interface GraftedPageMap {
+  srcPageIndirectToDestPageIndirect: ReadonlyMap<number, number>
+  srcPageIndexToDestPageIndirect: ReadonlyMap<number, number>
+  allSourcePageIndirects: ReadonlySet<number>
+}
+
+function isDirectPageDictionary(obj: InstanceType<typeof mupdf.PDFObject>): boolean {
+  if (!obj.isDictionary()) {
+    return false
+  }
+  return withPdfHandles((own) => {
+    const typeObj = own(obj.get('Type'))
+    return typeObj.isName() && typeObj.asName() === 'Page'
+  })
+}
+
+function containsSourcePageRef(
+  obj: InstanceType<typeof mupdf.PDFObject>,
+  pageMap: GraftedPageMap,
+  depth: number,
+  seen: Set<number>,
+): boolean {
+  if (depth > MAX_SOURCE_PAGE_SCAN_DEPTH) {
+    return false
+  }
+  if (obj.isIndirect()) {
+    const indirectNum = obj.asIndirect()
+    if (pageMap.allSourcePageIndirects.has(indirectNum)) {
+      return true
+    }
+    if (seen.has(indirectNum)) {
+      return false
+    }
+    seen.add(indirectNum)
+  }
+  if (obj.isDictionary()) {
+    if (isDirectPageDictionary(obj)) {
+      return true
+    }
+    let found = false
+    withPdfHandles((own) => {
+      obj.forEach((val) => {
+        const ownedVal = own(val)
+        if (found) {
+          return
+        }
+        if (containsSourcePageRef(ownedVal, pageMap, depth + 1, seen)) {
+          found = true
+        }
+      })
+    })
+    return found
+  }
+  if (obj.isArray()) {
+    let found = false
+    withPdfHandles((own) => {
+      for (let i = 0; i < obj.length; i += 1) {
+        const item = own(obj.get(i))
+        if (containsSourcePageRef(item, pageMap, depth + 1, seen)) {
+          found = true
+          break
+        }
+      }
+    })
+    return found
+  }
+  return false
+}
+
+function copyScalarPdfObject(
+  destDoc: InstanceType<typeof mupdf.PDFDocument>,
+  obj: InstanceType<typeof mupdf.PDFObject>,
+): InstanceType<typeof mupdf.PDFObject> | null {
+  if (obj.isNull()) {
+    return destDoc.newNull()
+  }
+  if (obj.isBoolean()) {
+    return destDoc.newBoolean(obj.asBoolean())
+  }
+  if (obj.isInteger()) {
+    return destDoc.newInteger(obj.asNumber())
+  }
+  if (obj.isNumber()) {
+    return destDoc.newReal(obj.asNumber())
+  }
+  if (obj.isName()) {
+    return destDoc.newName(obj.asName())
+  }
+  if (obj.isString()) {
+    return destDoc.newString(obj.asString())
+  }
+  return null
+}
+
+function appendDestinationTailScalars(
+  destDoc: InstanceType<typeof mupdf.PDFDocument>,
+  srcDestArray: InstanceType<typeof mupdf.PDFObject>,
+  newDestArray: InstanceType<typeof mupdf.PDFObject>,
+): void {
+  withPdfHandles((own) => {
+    for (let i = 1; i < srcDestArray.length; i += 1) {
+      const item = own(srcDestArray.get(i))
+      const cloned = copyScalarPdfObject(destDoc, item)
+      if (cloned !== null) {
+        newDestArray.push(own(cloned))
+      }
+    }
+  })
+}
+
+function rewriteDestinationObject(
+  destDoc: InstanceType<typeof mupdf.PDFDocument>,
+  sourceDoc: InstanceType<typeof mupdf.PDFDocument>,
+  destObj: InstanceType<typeof mupdf.PDFObject>,
+  pageMap: GraftedPageMap,
+  allowRemotePageIndex: boolean,
+): InstanceType<typeof mupdf.PDFObject> | null {
+  if (destObj.isDictionary()) {
+    return withPdfHandles((own) => {
+      const innerDest = own(destObj.get('D'))
+      if (!innerDest.isArray()) {
+        return null
+      }
+      return rewriteDestinationObject(destDoc, sourceDoc, innerDest, pageMap, allowRemotePageIndex)
+    })
+  }
+
+  if (destObj.isArray()) {
+    if (destObj.length === 0) {
+      return null
+    }
+    const targetInfo = withPdfHandles((own) => {
+      const first = own(destObj.get(0))
+      if (first.isIndirect()) {
+        const mapped = pageMap.srcPageIndirectToDestPageIndirect.get(first.asIndirect())
+        if (mapped !== undefined) {
+          return { kind: 'mapped-indirect' as const, destIndirect: mapped }
+        }
+        return { kind: 'invalid' as const }
+      }
+      if (allowRemotePageIndex && first.isNumber()) {
+        const pageNum = first.asNumber()
+        if (Number.isInteger(pageNum) && pageNum >= 0) {
+          return { kind: 'remote-page-index' as const, pageNum }
+        }
+      }
+      return { kind: 'invalid' as const }
+    })
+
+    if (targetInfo.kind === 'invalid') {
+      return null
+    }
+
+    const newDest = destDoc.newArray()
+    try {
+      withPdfHandles((own) => {
+        if (targetInfo.kind === 'mapped-indirect') {
+          newDest.push(own(destDoc.newIndirect(targetInfo.destIndirect)))
+        } else {
+          newDest.push(own(destDoc.newInteger(targetInfo.pageNum)))
+        }
+      })
+      appendDestinationTailScalars(destDoc, destObj, newDest)
+      return newDest
+    } catch (error) {
+      destroyObject(newDest)
+      throw error
+    }
+  }
+
+  if (destObj.isString() || destObj.isName()) {
+    if (allowRemotePageIndex) {
+      return copyScalarPdfObject(destDoc, destObj)
+    }
+    const destName = destObj.isString() ? destObj.asString() : destObj.asName()
+    if (destName.length === 0) {
+      return null
+    }
+    const linkUri = destName.startsWith('#') ? destName : `#${destName}`
+    let resolvedPageIndex = -1
+    try {
+      resolvedPageIndex = sourceDoc.resolveLink(linkUri)
+    } catch (error) {
+      console.warn('Could not resolve named destination during annotation graft', error)
+      return null
+    }
+    const sourcePageCount = sourceDoc.countPages()
+    if (!Number.isInteger(resolvedPageIndex) || resolvedPageIndex < 0 || resolvedPageIndex >= sourcePageCount) {
+      return null
+    }
+    const mappedDestIndirect = pageMap.srcPageIndexToDestPageIndirect.get(resolvedPageIndex)
+    if (mappedDestIndirect === undefined) {
+      return null
+    }
+    const newDest = destDoc.newArray()
+    try {
+      withPdfHandles((own) => {
+        newDest.push(own(destDoc.newIndirect(mappedDestIndirect)))
+        newDest.push(own(destDoc.newName('Fit')))
+      })
+      return newDest
+    } catch (error) {
+      destroyObject(newDest)
+      throw error
+    }
+  }
+
+  return null
+}
+
+function rewriteNextActionObject(
+  destDoc: InstanceType<typeof mupdf.PDFDocument>,
+  sourceDoc: InstanceType<typeof mupdf.PDFDocument>,
+  graftMap: InstanceType<typeof mupdf.PDFGraftMap>,
+  nextObj: InstanceType<typeof mupdf.PDFObject>,
+  pageMap: GraftedPageMap,
+  visited: Set<number>,
+  depth: number,
+): InstanceType<typeof mupdf.PDFObject> | null {
+  if (nextObj.isNull() || depth > MAX_ACTION_DEPTH) {
+    return null
+  }
+  if (nextObj.isDictionary()) {
+    return rewriteActionObject(destDoc, sourceDoc, graftMap, nextObj, pageMap, visited, depth)
+  }
+  if (nextObj.isArray()) {
+    const newNextArr = destDoc.newArray()
+    try {
+      withPdfHandles((own) => {
+        for (let i = 0; i < nextObj.length; i += 1) {
+          const item = own(nextObj.get(i))
+          const rewrittenItem = rewriteActionObject(
+            destDoc,
+            sourceDoc,
+            graftMap,
+            item,
+            pageMap,
+            visited,
+            depth,
+          )
+          if (rewrittenItem !== null) {
+            newNextArr.push(own(rewrittenItem))
+          }
+        }
+      })
+      if (newNextArr.length === 0) {
+        destroyObject(newNextArr)
+        return null
+      }
+      return newNextArr
+    } catch (error) {
+      destroyObject(newNextArr)
+      throw error
+    }
+  }
+  return null
+}
+
+function rewriteActionObject(
+  destDoc: InstanceType<typeof mupdf.PDFDocument>,
+  sourceDoc: InstanceType<typeof mupdf.PDFDocument>,
+  graftMap: InstanceType<typeof mupdf.PDFGraftMap>,
+  actionObj: InstanceType<typeof mupdf.PDFObject>,
+  pageMap: GraftedPageMap,
+  visited: Set<number>,
+  depth: number,
+): InstanceType<typeof mupdf.PDFObject> | null {
+  if (depth > MAX_ACTION_DEPTH || !actionObj.isDictionary()) {
+    return null
+  }
+
+  let trackedIndirect: number | null = null
+  if (actionObj.isIndirect()) {
+    const indirectNum = actionObj.asIndirect()
+    if (visited.has(indirectNum)) {
+      return null
+    }
+    visited.add(indirectNum)
+    trackedIndirect = indirectNum
+  }
+
+  try {
+    const actionType = withPdfHandles((own) => {
+      const sObj = own(actionObj.get('S'))
+      return sObj.isName() ? sObj.asName() : ''
+    })
+
+    if (actionType === 'GoTo') {
+      const rewrittenDest = withPdfHandles((own) => {
+        const dObj = own(actionObj.get('D'))
+        return rewriteDestinationObject(destDoc, sourceDoc, dObj, pageMap, false)
+      })
+      let rewrittenNext: InstanceType<typeof mupdf.PDFObject> | null = null
+      try {
+        rewrittenNext = withPdfHandles((own) => {
+          const nextObj = own(actionObj.get('Next'))
+          return rewriteNextActionObject(
+            destDoc,
+            sourceDoc,
+            graftMap,
+            nextObj,
+            pageMap,
+            visited,
+            depth + 1,
+          )
+        })
+      } catch (error) {
+        destroyObject(rewrittenDest ?? undefined)
+        throw error
+      }
+
+      if (rewrittenDest === null) {
+        if (rewrittenNext !== null && rewrittenNext.isDictionary()) {
+          return rewrittenNext
+        }
+        destroyObject(rewrittenNext ?? undefined)
+        return null
+      }
+
+      const newAction = destDoc.newDictionary()
+      try {
+        withPdfHandles((own) => {
+          const ownedDest = own(rewrittenDest)
+          const ownedNext = rewrittenNext !== null ? own(rewrittenNext) : null
+          newAction.put('Type', own(destDoc.newName('Action')))
+          newAction.put('S', own(destDoc.newName('GoTo')))
+          newAction.put('D', ownedDest)
+          if (ownedNext !== null) {
+            newAction.put('Next', ownedNext)
+          }
+        })
+        return newAction
+      } catch (error) {
+        destroyObject(newAction)
+        throw error
+      }
+    }
+
+    const newAction = destDoc.newDictionary()
+    try {
+      let hasValidEntry = false
+      withPdfHandles((own) => {
+        actionObj.forEach((val, key) => {
+          const ownedVal = own(val)
+          if (typeof key !== 'string' || key === 'Next') {
+            return
+          }
+          if (key === 'D' && actionType === 'GoToR') {
+            const rewrittenRemoteDest = rewriteDestinationObject(
+              destDoc,
+              sourceDoc,
+              ownedVal,
+              pageMap,
+              true,
+            )
+            if (rewrittenRemoteDest !== null) {
+              newAction.put(key, own(rewrittenRemoteDest))
+              hasValidEntry = true
+            }
+            return
+          }
+          if (containsSourcePageRef(ownedVal, pageMap, 0, new Set<number>())) {
+            return
+          }
+          const graftedVal = own(graftMap.graftObject(ownedVal))
+          newAction.put(key, graftedVal)
+          if (key !== 'Type') {
+            hasValidEntry = true
+          }
+        })
+
+        const nextObj = own(actionObj.get('Next'))
+        const rewrittenNext = rewriteNextActionObject(
+          destDoc,
+          sourceDoc,
+          graftMap,
+          nextObj,
+          pageMap,
+          visited,
+          depth + 1,
+        )
+        if (rewrittenNext !== null) {
+          newAction.put('Next', own(rewrittenNext))
+          hasValidEntry = true
+        }
+      })
+
+      if (!hasValidEntry) {
+        destroyObject(newAction)
+        return null
+      }
+      return newAction
+    } catch (error) {
+      destroyObject(newAction)
+      throw error
+    }
+  } finally {
+    if (trackedIndirect !== null) {
+      visited.delete(trackedIndirect)
+    }
+  }
+}
+
+function rewriteAdditionalActionsObject(
+  destDoc: InstanceType<typeof mupdf.PDFDocument>,
+  sourceDoc: InstanceType<typeof mupdf.PDFDocument>,
+  graftMap: InstanceType<typeof mupdf.PDFGraftMap>,
+  aaObj: InstanceType<typeof mupdf.PDFObject>,
+  pageMap: GraftedPageMap,
+): InstanceType<typeof mupdf.PDFObject> | null {
+  if (!aaObj.isDictionary()) {
+    return null
+  }
+  const newAa = destDoc.newDictionary()
+  try {
+    let keptCount = 0
+    withPdfHandles((own) => {
+      aaObj.forEach((val, key) => {
+        const ownedVal = own(val)
+        if (typeof key !== 'string') {
+          return
+        }
+        const rewrittenAction = rewriteActionObject(
+          destDoc,
+          sourceDoc,
+          graftMap,
+          ownedVal,
+          pageMap,
+          new Set<number>(),
+          0,
+        )
+        if (rewrittenAction !== null) {
+          newAa.put(key, own(rewrittenAction))
+          keptCount += 1
+        }
+      })
+    })
+    if (keptCount === 0) {
+      destroyObject(newAa)
+      return null
+    }
+    return newAa
+  } catch (error) {
+    destroyObject(newAa)
+    throw error
+  }
+}
 
 const SAFE_ACROFORM_TOP_KEYS = [
   'DR',
@@ -136,6 +586,7 @@ function copyPageAnnotationsWithGraftMap(
   graftMap: InstanceType<typeof mupdf.PDFGraftMap>,
   sourcePageIndex: number,
   destPageIndex: number,
+  pageMap: GraftedPageMap,
   copiedWidgets: CopiedWidgetRecord[],
   usedWaeIds?: Set<string>,
 ): void {
@@ -173,11 +624,16 @@ function copyPageAnnotationsWithGraftMap(
     }
 
     // Pass 2: graft dictionary entries except /P and non-sibling /Parent,
-    // remapping same-page sibling indirect refs and recording Widget entries.
+    // rewriting /Dest, /A, and /AA to remap retained pages and prune unexported targets,
+    // remapping same-page sibling indirect refs, and recording Widget entries.
     for (const { srcAnnot, destAnnot, srcAnnotIndirect } of entries) {
       withPdfHandles((ownEntry) => {
         const subtypeObj = ownEntry(srcAnnot.get('Subtype'))
-        const isWidget = subtypeObj.isName() && subtypeObj.asName() === 'Widget'
+        const subtypeName = subtypeObj.isName() ? subtypeObj.asName() : ''
+        const isWidget = subtypeName === 'Widget'
+        const isLink = subtypeName === 'Link'
+        let srcHadDestOrAction = false
+        let destKeptDestOrAction = false
 
         srcAnnot.forEach((val, key) => {
           const ownedVal = ownEntry(val)
@@ -188,6 +644,51 @@ function copyPageAnnotationsWithGraftMap(
           // Widget /Parent belongs to the /AcroForm field tree and is rebuilt separately
           // to prevent /Parent -> /Kids -> sibling Widget /P from pulling unexported pages.
           if (key === 'Parent' && isWidget) {
+            return
+          }
+          if (key === 'Dest') {
+            srcHadDestOrAction = true
+            const rewrittenDest = rewriteDestinationObject(
+              destDoc,
+              sourceDoc,
+              ownedVal,
+              pageMap,
+              false,
+            )
+            if (rewrittenDest !== null) {
+              destAnnot.put('Dest', ownEntry(rewrittenDest))
+              destKeptDestOrAction = true
+            }
+            return
+          }
+          if (key === 'A') {
+            srcHadDestOrAction = true
+            const rewrittenAction = rewriteActionObject(
+              destDoc,
+              sourceDoc,
+              graftMap,
+              ownedVal,
+              pageMap,
+              new Set<number>(),
+              0,
+            )
+            if (rewrittenAction !== null) {
+              destAnnot.put('A', ownEntry(rewrittenAction))
+              destKeptDestOrAction = true
+            }
+            return
+          }
+          if (key === 'AA') {
+            const rewrittenAa = rewriteAdditionalActionsObject(
+              destDoc,
+              sourceDoc,
+              graftMap,
+              ownedVal,
+              pageMap,
+            )
+            if (rewrittenAa !== null) {
+              destAnnot.put('AA', ownEntry(rewrittenAa))
+            }
             return
           }
           if (ownedVal.isIndirect()) {
@@ -207,6 +708,12 @@ function copyPageAnnotationsWithGraftMap(
           const graftedVal = ownEntry(graftMap.graftObject(ownedVal))
           destAnnot.put(key, graftedVal)
         })
+
+        // Drop empty-shell /Link annotations whose /Dest and /A were both pruned.
+        if (isLink && srcHadDestOrAction && !destKeptDestOrAction) {
+          return
+        }
+
         destAnnot.put('P', destPageObj)
 
         if (isWidget) {
@@ -501,18 +1008,65 @@ export function graftPagesWithAnnotations({
   const graftMap = destDoc.newGraftMap()
   const copiedWidgets: CopiedWidgetRecord[] = []
   try {
+    // Phase 1: graft all requested pages first so every destination /Page indirect
+    // object exists before any annotation /Dest or /A GoTo reference is rewritten.
+    const graftedPages: Array<{ sourcePageIndex: number; resolvedDestIndex: number }> = []
     for (let i = 0; i < pages.length; i += 1) {
       const { sourcePageIndex, destPageIndex } = pages[i]!
       graftMap.graftPage(destPageIndex, sourceDoc, sourcePageIndex)
       const resolvedDestIndex = destPageIndex < 0
         ? destDoc.countPages() - 1
         : destPageIndex
+      graftedPages.push({ sourcePageIndex, resolvedDestIndex })
+      if (shrinkInterval > 0 && (i + 1) % shrinkInterval === 0) {
+        trimStore(0)
+      }
+    }
+
+    const srcPageIndirectToDestPageIndirect = new Map<number, number>()
+    const srcPageIndexToDestPageIndirect = new Map<number, number>()
+    const allSourcePageIndirects = new Set<number>()
+    withPdfHandles((own) => {
+      for (const { sourcePageIndex, resolvedDestIndex } of graftedPages) {
+        const srcPageObj = own(sourceDoc.findPage(sourcePageIndex))
+        const destPageObj = own(destDoc.findPage(resolvedDestIndex))
+        if (srcPageObj.isIndirect() && destPageObj.isIndirect()) {
+          const srcIndirect = srcPageObj.asIndirect()
+          const destIndirect = destPageObj.asIndirect()
+          if (!srcPageIndirectToDestPageIndirect.has(srcIndirect)) {
+            srcPageIndirectToDestPageIndirect.set(srcIndirect, destIndirect)
+          }
+          if (!srcPageIndexToDestPageIndirect.has(sourcePageIndex)) {
+            srcPageIndexToDestPageIndirect.set(sourcePageIndex, destIndirect)
+          }
+        }
+      }
+      const totalSourcePages = sourceDoc.countPages()
+      for (let pageIdx = 0; pageIdx < totalSourcePages; pageIdx += 1) {
+        const srcPageObj = own(sourceDoc.findPage(pageIdx))
+        if (srcPageObj.isIndirect()) {
+          allSourcePageIndirects.add(srcPageObj.asIndirect())
+        }
+      }
+    })
+
+    const pageMap: GraftedPageMap = {
+      srcPageIndirectToDestPageIndirect,
+      srcPageIndexToDestPageIndirect,
+      allSourcePageIndirects,
+    }
+
+    // Phase 2: copy page annotations using the complete page mapping so forward and
+    // backward internal links remap cleanly without pulling unexported source pages.
+    for (let i = 0; i < graftedPages.length; i += 1) {
+      const { sourcePageIndex, resolvedDestIndex } = graftedPages[i]!
       copyPageAnnotationsWithGraftMap(
         destDoc,
         sourceDoc,
         graftMap,
         sourcePageIndex,
         resolvedDestIndex,
+        pageMap,
         copiedWidgets,
         usedWaeIds,
       )
@@ -520,6 +1074,7 @@ export function graftPagesWithAnnotations({
         trimStore(0)
       }
     }
+
     rebuildAcroFormWithGraftMap(destDoc, sourceDoc, graftMap, copiedWidgets)
   } finally {
     destroyObject(graftMap)
