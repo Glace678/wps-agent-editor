@@ -1054,3 +1054,485 @@ for (const [label, mod] of bundles) {
 console.log('pptx-renderer tab-indent and color-pipeline regression tests passed across node-esm, browser-esm, and cjs')
 
 }
+
+{
+// ---------------------------------------------------------------------------
+// Audio / Video lazyMedia (mediaResolver), p14:media, external URL, error & abort tests (3 bundles)
+// ---------------------------------------------------------------------------
+function findElementsByTag(rootEl, tagName) {
+  const target = tagName.toUpperCase()
+  const found = []
+  function walk(node) {
+    if (!node || node.nodeType !== 1) {
+      return
+    }
+    if (node.tagName === target) {
+      found.push(node)
+    }
+    for (const child of node.children || []) {
+      walk(child)
+    }
+  }
+  walk(rootEl)
+  return found
+}
+
+function normalizeTestMediaPath(rawPath) {
+  const cleaned = String(rawPath || '').replace(/\\/g, '/').replace(/^(\.\.\/)+/, '').replace(/^\//, '')
+  if (cleaned.startsWith('ppt/')) {
+    return cleaned
+  }
+  return `ppt/${cleaned}`
+}
+
+function makeMediaResolver(fn) {
+  if (!fn) {
+    return undefined
+  }
+  return {
+    async resolve(rawPath) {
+      const mediaPath = normalizeTestMediaPath(rawPath)
+      const data = await fn(mediaPath)
+      if (!data) {
+        return undefined
+      }
+      return { mediaPath, data }
+    },
+  }
+}
+
+function buildAvSlideFiles({
+  spTreeChildrenXml,
+  extraSlideRelsXml = '',
+  mediaMap = new Map(),
+  mediaResolver = undefined,
+}) {
+  const presentationXml = `<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst>
+  <p:sldSz cx="9144000" cy="6858000"/>
+</p:presentation>`
+
+  const presentationRelsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>`
+
+  const masterXml = `<?xml version="1.0" encoding="UTF-8"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+             xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+</p:sldMaster>`
+
+  const layoutXml = `<?xml version="1.0" encoding="UTF-8"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+             xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+</p:sldLayout>`
+
+  const layoutRelsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>`
+
+  const slideXml = `<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main">
+  <p:cSld>
+    <p:spTree>
+      ${spTreeChildrenXml}
+    </p:spTree>
+  </p:cSld>
+</p:sld>`
+
+  const slideRelsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  ${extraSlideRelsXml}
+</Relationships>`
+
+  return {
+    contentTypes: '',
+    presentation: presentationXml,
+    presentationRels: presentationRelsXml,
+    slides: new Map([['ppt/slides/slide1.xml', slideXml]]),
+    slideRels: new Map([['ppt/slides/_rels/slide1.xml.rels', slideRelsXml]]),
+    slideLayouts: new Map([['ppt/slideLayouts/slideLayout1.xml', layoutXml]]),
+    slideLayoutRels: new Map([['ppt/slideLayouts/_rels/slideLayout1.xml.rels', layoutRelsXml]]),
+    slideMasters: new Map([['ppt/slideMasters/slideMaster1.xml', masterXml]]),
+    slideMasterRels: new Map(),
+    themes: new Map(),
+    themeOverrides: new Map(),
+    media: mediaMap,
+    mediaResolver: typeof mediaResolver === 'function' ? makeMediaResolver(mediaResolver) : mediaResolver,
+    charts: new Map(),
+    chartRels: new Map(),
+    chartStyles: new Map(),
+    chartColors: new Map(),
+    diagramDrawings: new Map(),
+  }
+}
+
+const dummyPngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+const dummyMp4Bytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70])
+const dummyMp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00])
+
+const origCreateObjectURL = URL.createObjectURL
+const origRevokeObjectURL = URL.revokeObjectURL
+let urlSeq = 0
+const activeBlobUrls = new Set()
+
+URL.createObjectURL = (blob) => {
+  urlSeq += 1
+  const url = `blob:mock-${urlSeq}-${blob && blob.type ? blob.type : 'bin'}`
+  activeBlobUrls.add(url)
+  return url
+}
+URL.revokeObjectURL = (url) => {
+  activeBlobUrls.delete(url)
+}
+
+try {
+  for (const [label, mod] of bundles) {
+    // AV Case 1: lazyMedia=true with a:videoFile/@r:link + lazy poster blipEmbed
+    {
+      const requested = []
+      const files = buildAvSlideFiles({
+        spTreeChildrenXml: `
+          <p:pic>
+            <p:nvPicPr>
+              <p:cNvPr id="10" name="Video 1"/>
+              <p:cNvPicPr/>
+              <p:nvPr><a:videoFile r:link="rIdVid1"/></p:nvPr>
+            </p:nvPicPr>
+            <p:blipFill><a:blip r:embed="rIdPoster1"/></p:blipFill>
+            <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="3000000" cy="2000000"/></a:xfrm></p:spPr>
+          </p:pic>`,
+        extraSlideRelsXml: `
+          <Relationship Id="rIdVid1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/video" Target="../media/video1.mp4"/>
+          <Relationship Id="rIdPoster1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/poster1.png"/>`,
+        mediaResolver: async (mediaPath) => {
+          requested.push(mediaPath)
+          if (mediaPath === 'ppt/media/video1.mp4') return dummyMp4Bytes
+          if (mediaPath === 'ppt/media/poster1.png') return dummyPngBytes
+          return undefined
+        },
+      })
+      const pres = mod.buildPresentation(files)
+      const { element, ready, dispose } = mod.renderSlide(pres, pres.slides[0])
+      await ready
+      const videos = findElementsByTag(element, 'VIDEO')
+      assert.equal(videos.length, 1, `${label}: lazy a:videoFile must render one <video>`)
+      assert.ok(videos[0].src.startsWith('blob:mock-'), `${label}: lazy <video> src must be blob URL, got ${videos[0].src}`)
+      assert.ok(videos[0].poster.startsWith('blob:mock-'), `${label}: lazy <video> poster must be blob URL, got ${videos[0].poster}`)
+      assert.equal(videos[0].controls, true, `${label}: <video> controls must be true`)
+      assert.equal(videos[0].preload, 'none', `${label}: <video> preload must be none`)
+      assert.ok(requested.includes('ppt/media/video1.mp4'), `${label}: mediaResolver must be called for video1.mp4`)
+      assert.ok(requested.includes('ppt/media/poster1.png'), `${label}: mediaResolver must be called for poster1.png`)
+      dispose()
+      assert.equal(activeBlobUrls.size, 0, `${label}: AV Case 1 must revoke all blob URLs on dispose`)
+    }
+
+    // AV Case 2: lazyMedia=true with a:audioFile/@r:link + lazy cover blipEmbed
+    {
+      const requested = []
+      const files = buildAvSlideFiles({
+        spTreeChildrenXml: `
+          <p:pic>
+            <p:nvPicPr>
+              <p:cNvPr id="11" name="Audio 1"/>
+              <p:cNvPicPr/>
+              <p:nvPr><a:audioFile r:link="rIdAud1"/></p:nvPr>
+            </p:nvPicPr>
+            <p:blipFill><a:blip r:embed="rIdCover1"/></p:blipFill>
+            <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2000000" cy="1500000"/></a:xfrm></p:spPr>
+          </p:pic>`,
+        extraSlideRelsXml: `
+          <Relationship Id="rIdAud1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/audio" Target="../media/audio1.mp3"/>
+          <Relationship Id="rIdCover1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/cover1.png"/>`,
+        mediaResolver: async (mediaPath) => {
+          requested.push(mediaPath)
+          if (mediaPath === 'ppt/media/audio1.mp3') return dummyMp3Bytes
+          if (mediaPath === 'ppt/media/cover1.png') return dummyPngBytes
+          return undefined
+        },
+      })
+      const pres = mod.buildPresentation(files)
+      const { element, ready, dispose } = mod.renderSlide(pres, pres.slides[0])
+      await ready
+      const audios = findElementsByTag(element, 'AUDIO')
+      const imgs = findElementsByTag(element, 'IMG')
+      assert.equal(audios.length, 1, `${label}: lazy a:audioFile must render one <audio>`)
+      assert.ok(audios[0].src.startsWith('blob:mock-'), `${label}: lazy <audio> src must be blob URL, got ${audios[0].src}`)
+      assert.equal(audios[0].controls, true, `${label}: <audio> controls must be true`)
+      assert.equal(audios[0].preload, 'none', `${label}: <audio> preload must be none`)
+      assert.equal(imgs.length, 1, `${label}: lazy a:audioFile with cover must render one <img>`)
+      assert.ok(imgs[0].src.startsWith('blob:mock-'), `${label}: lazy audio cover <img> src must be blob URL`)
+      assert.ok(requested.includes('ppt/media/audio1.mp3'), `${label}: mediaResolver must be called for audio1.mp3`)
+      assert.ok(requested.includes('ppt/media/cover1.png'), `${label}: mediaResolver must be called for cover1.png`)
+      dispose()
+      assert.equal(activeBlobUrls.size, 0, `${label}: AV Case 2 must revoke all blob URLs on dispose`)
+    }
+
+    // AV Case 3: Pure p14:media/@r:embed (video MP4 & audio MP3) under both eager and lazyMedia modes
+    for (const lazyMode of [false, true]) {
+      const mediaMap = lazyMode
+        ? new Map()
+        : new Map([
+            ['ppt/media/p14vid.mp4', dummyMp4Bytes],
+            ['ppt/media/p14aud.mp3', dummyMp3Bytes],
+          ])
+      const mediaResolver = lazyMode
+        ? async (mediaPath) => {
+            if (mediaPath === 'ppt/media/p14vid.mp4') return dummyMp4Bytes
+            if (mediaPath === 'ppt/media/p14aud.mp3') return dummyMp3Bytes
+            return undefined
+          }
+        : undefined
+      const files = buildAvSlideFiles({
+        spTreeChildrenXml: `
+          <p:pic>
+            <p:nvPicPr>
+              <p:cNvPr id="12" name="P14 Video"/>
+              <p:cNvPicPr/>
+              <p:nvPr>
+                <p:extLst>
+                  <p:ext uri="{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}">
+                    <p14:media r:embed="rIdP14Vid"/>
+                  </p:ext>
+                </p:extLst>
+              </p:nvPr>
+            </p:nvPicPr>
+            <p:blipFill/>
+            <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="3000000" cy="2000000"/></a:xfrm></p:spPr>
+          </p:pic>
+          <p:pic>
+            <p:nvPicPr>
+              <p:cNvPr id="13" name="P14 Audio"/>
+              <p:cNvPicPr/>
+              <p:nvPr>
+                <p:extLst>
+                  <p:ext uri="{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}">
+                    <p14:media r:embed="rIdP14Aud"/>
+                  </p:ext>
+                </p:extLst>
+              </p:nvPr>
+            </p:nvPicPr>
+            <p:blipFill/>
+            <p:spPr><a:xfrm><a:off x="3200000" y="0"/><a:ext cx="2000000" cy="1000000"/></a:xfrm></p:spPr>
+          </p:pic>`,
+        extraSlideRelsXml: `
+          <Relationship Id="rIdP14Vid" Type="http://schemas.microsoft.com/office/2007/relationships/media" Target="../media/p14vid.mp4"/>
+          <Relationship Id="rIdP14Aud" Type="http://schemas.microsoft.com/office/2007/relationships/media" Target="../media/p14aud.mp3"/>`,
+        mediaMap,
+        mediaResolver,
+      })
+      const pres = mod.buildPresentation(files)
+      const { element, ready, dispose } = mod.renderSlide(pres, pres.slides[0])
+      await ready
+      const videos = findElementsByTag(element, 'VIDEO')
+      const audios = findElementsByTag(element, 'AUDIO')
+      assert.equal(videos.length, 1, `${label} (lazy=${lazyMode}): pure p14:media MP4 must render <video>`)
+      assert.ok(videos[0].src.startsWith('blob:mock-'), `${label} (lazy=${lazyMode}): pure p14:media <video> must have blob src`)
+      assert.equal(audios.length, 1, `${label} (lazy=${lazyMode}): pure p14:media MP3 must render <audio>`)
+      assert.ok(audios[0].src.startsWith('blob:mock-'), `${label} (lazy=${lazyMode}): pure p14:media <audio> must have blob src`)
+      dispose()
+      assert.equal(activeBlobUrls.size, 0, `${label} (lazy=${lazyMode}): AV Case 3 must revoke all blob URLs on dispose`)
+    }
+
+    // AV Case 4: a:videoFile with empty r:link + p14:media/@r:embed must fill mediaRId from p14:media
+    {
+      const files = buildAvSlideFiles({
+        spTreeChildrenXml: `
+          <p:pic>
+            <p:nvPicPr>
+              <p:cNvPr id="14" name="Hybrid Video"/>
+              <p:cNvPicPr/>
+              <p:nvPr>
+                <a:videoFile r:link=""/>
+                <p:extLst>
+                  <p:ext uri="{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}">
+                    <p14:media r:embed="rIdHybridVid"/>
+                  </p:ext>
+                </p:extLst>
+              </p:nvPr>
+            </p:nvPicPr>
+            <p:blipFill/>
+            <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="3000000" cy="2000000"/></a:xfrm></p:spPr>
+          </p:pic>`,
+        extraSlideRelsXml: `
+          <Relationship Id="rIdHybridVid" Type="http://schemas.microsoft.com/office/2007/relationships/media" Target="../media/hybrid.mp4"/>`,
+        mediaResolver: async (mediaPath) => (mediaPath === 'ppt/media/hybrid.mp4' ? dummyMp4Bytes : undefined),
+      })
+      const pres = mod.buildPresentation(files)
+      const { element, ready, dispose } = mod.renderSlide(pres, pres.slides[0])
+      await ready
+      const videos = findElementsByTag(element, 'VIDEO')
+      assert.equal(videos.length, 1, `${label}: a:videoFile with empty r:link + p14:media must render <video>`)
+      assert.ok(videos[0].src.startsWith('blob:mock-'), `${label}: hybrid <video> must have blob src`)
+      dispose()
+      assert.equal(activeBlobUrls.size, 0, `${label}: AV Case 4 must revoke all blob URLs on dispose`)
+    }
+
+    // AV Case 5: External URLs (allowed https: vs disallowed javascript:) must not call mediaResolver
+    {
+      let resolverCalls = 0
+      const files = buildAvSlideFiles({
+        spTreeChildrenXml: `
+          <p:pic>
+            <p:nvPicPr>
+              <p:cNvPr id="15" name="Ext Video OK"/>
+              <p:cNvPicPr/>
+              <p:nvPr><a:videoFile r:link="rIdExtOk"/></p:nvPr>
+            </p:nvPicPr>
+            <p:blipFill/>
+            <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="3000000" cy="2000000"/></a:xfrm></p:spPr>
+          </p:pic>
+          <p:pic>
+            <p:nvPicPr>
+              <p:cNvPr id="16" name="Ext Video Blocked"/>
+              <p:cNvPicPr/>
+              <p:nvPr><a:videoFile r:link="rIdExtBad"/></p:nvPr>
+            </p:nvPicPr>
+            <p:blipFill/>
+            <p:spPr><a:xfrm><a:off x="3200000" y="0"/><a:ext cx="3000000" cy="2000000"/></a:xfrm></p:spPr>
+          </p:pic>`,
+        extraSlideRelsXml: `
+          <Relationship Id="rIdExtOk" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/video" Target="https://example.com/demo.mp4" TargetMode="External"/>
+          <Relationship Id="rIdExtBad" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/video" Target="javascript:alert(1)" TargetMode="External"/>`,
+        mediaResolver: async () => {
+          resolverCalls += 1
+          return dummyMp4Bytes
+        },
+      })
+      const pres = mod.buildPresentation(files)
+      const { element, ready, dispose } = mod.renderSlide(pres, pres.slides[0])
+      await ready
+      const videos = findElementsByTag(element, 'VIDEO')
+      assert.equal(videos.length, 1, `${label}: only allowed https: external video must mount <video>`)
+      assert.equal(videos[0].src, 'https://example.com/demo.mp4', `${label}: allowed external video src must match`)
+      assert.equal(resolverCalls, 0, `${label}: external URLs must not invoke mediaResolver`)
+      assert.ok(element.textContent.includes('Video'), `${label}: disallowed external video must degrade to Video placeholder`)
+      dispose()
+    }
+
+    // AV Case 6: mediaResolver failure reports via onNodeError and degrades gracefully
+    {
+      const reportedErrors = []
+      const files = buildAvSlideFiles({
+        spTreeChildrenXml: `
+          <p:pic>
+            <p:nvPicPr>
+              <p:cNvPr id="17" name="Failing Video"/>
+              <p:cNvPicPr/>
+              <p:nvPr><a:videoFile r:link="rIdFailVid"/></p:nvPr>
+            </p:nvPicPr>
+            <p:blipFill><a:blip r:embed="rIdOkPoster"/></p:blipFill>
+            <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="3000000" cy="2000000"/></a:xfrm></p:spPr>
+          </p:pic>
+          <p:pic>
+            <p:nvPicPr>
+              <p:cNvPr id="18" name="Failing Audio"/>
+              <p:cNvPicPr/>
+              <p:nvPr><a:audioFile r:link="rIdFailAud"/></p:nvPr>
+            </p:nvPicPr>
+            <p:blipFill/>
+            <p:spPr><a:xfrm><a:off x="3200000" y="0"/><a:ext cx="2000000" cy="1000000"/></a:xfrm></p:spPr>
+          </p:pic>`,
+        extraSlideRelsXml: `
+          <Relationship Id="rIdFailVid" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/video" Target="../media/fail.mp4"/>
+          <Relationship Id="rIdOkPoster" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/okposter.png"/>
+          <Relationship Id="rIdFailAud" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/audio" Target="../media/fail.mp3"/>`,
+        mediaResolver: async (mediaPath) => {
+          if (mediaPath === 'ppt/media/okposter.png') return dummyPngBytes
+          throw new Error(`simulated-io-error:${mediaPath}`)
+        },
+      })
+      const pres = mod.buildPresentation(files)
+      const { element, ready, dispose } = mod.renderSlide(pres, pres.slides[0], {
+        onNodeError: (nodeId, err) => {
+          reportedErrors.push({ nodeId, message: err instanceof Error ? err.message : String(err) })
+        },
+      })
+      await ready
+      assert.equal(findElementsByTag(element, 'VIDEO').length, 0, `${label}: failed video must not mount <video>`)
+      assert.equal(findElementsByTag(element, 'AUDIO').length, 0, `${label}: failed audio must not mount <audio>`)
+      assert.equal(findElementsByTag(element, 'IMG').length, 1, `${label}: failed video with valid poster must degrade to poster <img>`)
+      assert.ok(element.textContent.includes('▶'), `${label}: failed video with poster must render play indicator`)
+      assert.ok(element.textContent.includes('Audio'), `${label}: failed audio must degrade to Audio placeholder`)
+      assert.ok(
+        reportedErrors.some((e) => e.nodeId === '17' && e.message.includes('fail.mp4')),
+        `${label}: onNodeError must receive video failure for node 17`,
+      )
+      assert.ok(
+        reportedErrors.some((e) => e.nodeId === '18' && e.message.includes('fail.mp3')),
+        `${label}: onNodeError must receive audio failure for node 18`,
+      )
+      dispose()
+      assert.equal(activeBlobUrls.size, 0, `${label}: AV Case 6 must revoke all blob URLs on dispose`)
+    }
+
+    // AV Case 7: Mid-flight dispose() / abort must prevent DOM writes and leak zero blob URLs
+    {
+      let resolvePendingVideo
+      let resolvePendingAudio
+      const pendingVideo = new Promise((resolve) => {
+        resolvePendingVideo = resolve
+      })
+      const pendingAudio = new Promise((resolve) => {
+        resolvePendingAudio = resolve
+      })
+      const files = buildAvSlideFiles({
+        spTreeChildrenXml: `
+          <p:pic>
+            <p:nvPicPr>
+              <p:cNvPr id="19" name="Aborted Video"/>
+              <p:cNvPicPr/>
+              <p:nvPr><a:videoFile r:link="rIdAbortVid"/></p:nvPr>
+            </p:nvPicPr>
+            <p:blipFill/>
+            <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="3000000" cy="2000000"/></a:xfrm></p:spPr>
+          </p:pic>
+          <p:pic>
+            <p:nvPicPr>
+              <p:cNvPr id="20" name="Aborted Audio"/>
+              <p:cNvPicPr/>
+              <p:nvPr><a:audioFile r:link="rIdAbortAud"/></p:nvPr>
+            </p:nvPicPr>
+            <p:blipFill/>
+            <p:spPr><a:xfrm><a:off x="3200000" y="0"/><a:ext cx="2000000" cy="1000000"/></a:xfrm></p:spPr>
+          </p:pic>`,
+        extraSlideRelsXml: `
+          <Relationship Id="rIdAbortVid" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/video" Target="../media/abort.mp4"/>
+          <Relationship Id="rIdAbortAud" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/audio" Target="../media/abort.mp3"/>`,
+        mediaResolver: async (mediaPath) => {
+          if (mediaPath === 'ppt/media/abort.mp4') return pendingVideo
+          if (mediaPath === 'ppt/media/abort.mp3') return pendingAudio
+          return undefined
+        },
+      })
+      const pres = mod.buildPresentation(files)
+      const { element, ready, dispose } = mod.renderSlide(pres, pres.slides[0])
+      // Abort while both mediaResolver Promises are still in-flight
+      dispose()
+      resolvePendingVideo(dummyMp4Bytes)
+      resolvePendingAudio(dummyMp3Bytes)
+      await ready
+      assert.equal(findElementsByTag(element, 'VIDEO').length, 0, `${label}: aborted render must not write <video> to DOM`)
+      assert.equal(findElementsByTag(element, 'AUDIO').length, 0, `${label}: aborted render must not write <audio> to DOM`)
+      assert.equal(activeBlobUrls.size, 0, `${label}: aborted render must leak zero blob URLs`)
+    }
+  }
+} finally {
+  URL.createObjectURL = origCreateObjectURL
+  URL.revokeObjectURL = origRevokeObjectURL
+}
+
+console.log('pptx-renderer AV mediaResolver and p14:media regression tests passed across node-esm, browser-esm, and cjs')
+
+}
