@@ -18,6 +18,11 @@ import {
   sanitizeCssFontFamily,
   sanitizeRasterImageDataUri,
 } from '../src/lightweight-office/excel-print'
+import {
+  DEFAULT_IDLE_FALLBACK_DELAY_MS,
+  DEFAULT_IDLE_SCHEDULE_TIMEOUT_MS,
+  scheduleIdleTask,
+} from '../src/lightweight-office/utils/idle-schedule'
 
 const PNG_1X1_DATA_URI =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
@@ -451,6 +456,26 @@ async function main() {
       excelEditorSrc,
       /onRegisterPrint\?\.\(controller\.triggerPrint\)/,
       'ExcelEditor must register controller.triggerPrint via onRegisterPrint',
+    )
+    assert.match(
+      excelEditorSrc,
+      /cancelIdlePreload\s*=\s*scheduleIdleTask\([\s\S]*?preloadPrintController\(\)/,
+      'ExcelEditor must schedule idle preload of the print controller when sheets are ready',
+    )
+    assert.match(
+      excelEditorSrc,
+      /window\.addEventListener\('beforeprint',\s*handleEarlyBeforePrint\)/,
+      'ExcelEditor must attach an early beforeprint fallback listener before the controller is ready',
+    )
+    assert.match(
+      excelEditorSrc,
+      /const created = createExcelPrintController\(\{\s*getActiveSheet\s*\}\)[\s\S]*?detachEarlyBeforePrint\(\)/,
+      'ExcelEditor must detach the early beforeprint listener once createExcelPrintController takes over',
+    )
+    assert.match(
+      excelEditorSrc,
+      /dispose:\s*\(\)\s*=>\s*\{[\s\S]*?cancelPendingIdlePreload\(\)[\s\S]*?detachEarlyBeforePrint\(\)/,
+      'ExcelEditor must cancel pending idle preload and detach early beforeprint on dispose',
     )
 
     const mediaPrintStart = indexCss.indexOf('@media print')
@@ -902,6 +927,136 @@ async function main() {
     } finally {
       portraitController.dispose()
       portraitDom.window.close()
+    }
+  }
+
+  // 10. Idle scheduler unit tests (requestIdleCallback + timeout fallback + cancellation) and single print container assertion.
+  {
+    const dom = new JSDOM('<!doctype html><html><body><div id="root">app</div></body></html>')
+    const prior = ['window', 'document', 'HTMLElement', 'Event'].map((k) => [
+      k,
+      Object.getOwnPropertyDescriptor(globalThis, k),
+    ] as const)
+
+    try {
+      let idleCalls = 0
+      let cancelledIdleId: number | null = null
+      let capturedTimeout: number | undefined
+      let pendingIdleCallback: (() => void) | null = null
+
+      Object.assign(globalThis, {
+        window: dom.window,
+        document: dom.window.document,
+        HTMLElement: dom.window.HTMLElement,
+        Event: dom.window.Event,
+      })
+
+      Object.assign(dom.window, {
+        requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => {
+          idleCalls += 1
+          capturedTimeout = opts?.timeout
+          pendingIdleCallback = cb
+          return 77
+        },
+        cancelIdleCallback: (id: number) => {
+          cancelledIdleId = id
+        },
+      })
+
+      let ran = 0
+      let cancelled = 0
+      const cancelFirst = scheduleIdleTask(
+        () => {
+          ran += 1
+        },
+        {
+          onCancel: () => {
+            cancelled += 1
+          },
+        },
+      )
+      assert.equal(idleCalls, 1)
+      assert.equal(capturedTimeout, DEFAULT_IDLE_SCHEDULE_TIMEOUT_MS)
+      cancelFirst()
+      cancelFirst()
+      assert.equal(cancelledIdleId, 77, 'cancelling must invoke cancelIdleCallback with scheduled handle')
+      assert.equal(cancelled, 1, 'onCancel must run exactly once')
+      const staleIdleCb = pendingIdleCallback as (() => void) | null
+      staleIdleCb?.()
+      assert.equal(ran, 0, 'cancelled idle callback must not execute task')
+
+      const cancelSecond = scheduleIdleTask(() => {
+        ran += 1
+      })
+      const activeIdleCb = pendingIdleCallback as (() => void) | null
+      activeIdleCb?.()
+      assert.equal(ran, 1, 'active idle callback must execute task')
+      cancelSecond()
+
+      // Fallback to setTimeout when requestIdleCallback is unavailable.
+      const winRecord = dom.window as unknown as Record<string, unknown>
+      delete winRecord.requestIdleCallback
+      delete winRecord.cancelIdleCallback
+      let fallbackDelay: number | undefined
+      let clearedTimerId: number | null = null
+      let pendingTimerCallback: (() => void) | null = null
+      Object.assign(dom.window, {
+        setTimeout: (cb: () => void, delay?: number) => {
+          fallbackDelay = delay
+          pendingTimerCallback = cb
+          return 88
+        },
+        clearTimeout: (id: number) => {
+          clearedTimerId = id
+        },
+      })
+
+      let fallbackRan = 0
+      const cancelFallback = scheduleIdleTask(() => {
+        fallbackRan += 1
+      })
+      assert.equal(fallbackDelay, DEFAULT_IDLE_FALLBACK_DELAY_MS)
+      cancelFallback()
+      assert.equal(clearedTimerId, 88, 'cancelling fallback timer must invoke clearTimeout')
+      const staleTimerCb = pendingTimerCallback as (() => void) | null
+      staleTimerCb?.()
+      assert.equal(fallbackRan, 0)
+
+      scheduleIdleTask(() => {
+        fallbackRan += 1
+      })
+      const activeTimerCb = pendingTimerCallback as (() => void) | null
+      activeTimerCb?.()
+      assert.equal(fallbackRan, 1)
+
+      // Controller mounted after idle preload must synchronously mount exactly one print container on beforeprint.
+      const sheet: Sheet = {
+        name: 'PreloadedSheet',
+        data: [[{ v: 'Header', m: 'Header' }, { v: 100, m: '100' }]],
+      }
+      const controller = createExcelPrintController({
+        getActiveSheet: () => sheet,
+        fallbackRestoreMs: 25,
+      })
+      try {
+        dom.window.dispatchEvent(new dom.window.Event('beforeprint'))
+        const containers = dom.window.document.querySelectorAll('[data-excel-print-container="true"]')
+        assert.equal(containers.length, 1, 'beforeprint must mount exactly one [data-excel-print-container="true"]')
+        assert.equal(dom.window.document.querySelectorAll('.excel-print-document').length, 1)
+        dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+        assert.equal(dom.window.document.querySelectorAll('[data-excel-print-container="true"]').length, 0)
+      } finally {
+        controller.dispose()
+      }
+    } finally {
+      for (const [k, desc] of prior) {
+        if (desc) {
+          Object.defineProperty(globalThis, k, desc)
+        } else {
+          delete (globalThis as Record<string, unknown>)[k]
+        }
+      }
+      dom.window.close()
     }
   }
 

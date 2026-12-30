@@ -36,6 +36,7 @@ import { readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
 import { documentBridge, type WordEditMenuAction } from '../agent/document-bridge'
 import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
 import { createWordDirtyState, fingerprintWordDoc } from './word-dirty-state'
+import { scheduleIdleTask } from '../utils/idle-schedule'
 import {
   WORD_CLIPBOARD_IMAGE_REJECTED_EVENT,
   executeWordMenuCutFallback,
@@ -2416,8 +2417,9 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     })
   }, [filePath, readWordDocFingerprint])
 
-  // Print lifecycle: lazily load the print controller only when the user
-  // initiates printing (Ctrl+P / File -> Print) or browser print media activates.
+  // Print lifecycle: idle-preload the print controller once SuperDoc is ready so
+  // native beforeprint runs synchronously, while keeping proxy listeners only
+  // until the controller takes over print-media lifecycle management.
   useEffect(() => {
     if (!superdocInstance) {
       onRegisterPrint?.(null)
@@ -2428,6 +2430,28 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     let controller: WordPrintController | null = null
     let controllerPromise: Promise<WordPrintController | null> | null = null
     let printMediaActive = false
+    let cancelIdlePreload: (() => void) | null = null
+    let proxyListenersAttached = false
+
+    const printMediaQuery = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('print')
+      : null
+
+    const cancelPendingIdlePreload = () => {
+      if (cancelIdlePreload !== null) {
+        cancelIdlePreload()
+        cancelIdlePreload = null
+      }
+    }
+
+    const detachProxyListeners = () => {
+      if (proxyListenersAttached) {
+        proxyListenersAttached = false
+        window.removeEventListener('beforeprint', handleEnterPrint)
+        window.removeEventListener('afterprint', handleExitPrint)
+        printMediaQuery?.removeEventListener?.('change', onPrintMediaChange)
+      }
+    }
 
     const ensureController = (): Promise<WordPrintController | null> => {
       if (disposed) {
@@ -2437,7 +2461,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
         return Promise.resolve(controller)
       }
       if (!controllerPromise) {
-        controllerPromise = import('../word-print')
+        const pending = import('../word-print')
           .then(({ createWordPrintController }) => {
             if (disposed) {
               return null
@@ -2447,13 +2471,17 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
               getRoot: () => editorRootRef.current,
             })
             controller = created
+            detachProxyListeners()
             return created
           })
           .catch((error: unknown) => {
-            controllerPromise = null
-            console.error('[WordEditor] Failed to load word-print module:', error)
+            if (controllerPromise === pending) {
+              controllerPromise = null
+            }
+            console.warn('[WordEditor] Failed to load word-print module:', error)
             return null
           })
+        controllerPromise = pending
       }
       return controllerPromise
     }
@@ -2462,6 +2490,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       if (disposed) {
         return
       }
+      cancelPendingIdlePreload()
       if (controller) {
         controller.triggerPrint()
         return
@@ -2473,12 +2502,13 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       })
     }
 
-    const handleEnterPrint = () => {
+    function handleEnterPrint() {
       printMediaActive = true
       if (controller) {
         controller.prepareForPrint()
         return
       }
+      cancelPendingIdlePreload()
       void ensureController().then((loaded) => {
         if (!disposed && loaded && printMediaActive) {
           loaded.prepareForPrint()
@@ -2486,18 +2516,14 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       })
     }
 
-    const handleExitPrint = () => {
+    function handleExitPrint() {
       printMediaActive = false
       if (controller) {
         controller.restoreAfterPrint()
       }
     }
 
-    const printMediaQuery = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      ? window.matchMedia('print')
-      : null
-
-    const onPrintMediaChange = (event: MediaQueryListEvent) => {
+    function onPrintMediaChange(event: MediaQueryListEvent) {
       if (event.matches) {
         handleEnterPrint()
       } else {
@@ -2508,8 +2534,17 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     window.addEventListener('beforeprint', handleEnterPrint)
     window.addEventListener('afterprint', handleExitPrint)
     printMediaQuery?.addEventListener?.('change', onPrintMediaChange)
+    proxyListenersAttached = true
+
     if (printMediaQuery?.matches) {
       handleEnterPrint()
+    } else {
+      cancelIdlePreload = scheduleIdleTask(() => {
+        cancelIdlePreload = null
+        if (!disposed && controller === null) {
+          void ensureController()
+        }
+      })
     }
 
     onRegisterPrint?.(triggerPrint)
@@ -2517,9 +2552,8 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     return () => {
       disposed = true
       printMediaActive = false
-      window.removeEventListener('beforeprint', handleEnterPrint)
-      window.removeEventListener('afterprint', handleExitPrint)
-      printMediaQuery?.removeEventListener?.('change', onPrintMediaChange)
+      cancelPendingIdlePreload()
+      detachProxyListeners()
       onRegisterPrint?.(null)
       if (controller) {
         controller.dispose()
