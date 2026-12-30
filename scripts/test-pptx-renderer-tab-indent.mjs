@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict'
-import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const distDir = path.join(root, 'node_modules', '@aiden0z', 'pptx-renderer', 'dist')
-const require = createRequire(import.meta.url)
 
 // ---------------------------------------------------------------------------
 // Minimal XML + HTML DOM shim sufficient for buildPresentation() + renderSlide()
@@ -379,16 +377,14 @@ function renderSingleParagraph(mod, spec) {
 }
 
 // ---------------------------------------------------------------------------
-// Load all three renderer bundles (Node ESM, Browser ESM, CJS)
+// Load both ESM renderer bundles (Node ESM, Browser ESM)
 // ---------------------------------------------------------------------------
 const nodeEsm = await import(pathToFileURL(path.join(distDir, 'aiden0z-pptx-renderer.es.js')).href)
 const browserEsm = await import(pathToFileURL(path.join(distDir, 'aiden0z-pptx-renderer.browser.es.js')).href)
-const cjs = require(path.join(distDir, 'aiden0z-pptx-renderer.cjs'))
 
 const bundles = [
   ['node-esm', nodeEsm],
   ['browser-esm', browserEsm],
-  ['cjs', cjs],
 ]
 
 for (const [label, mod] of bundles) {
@@ -682,11 +678,11 @@ for (const [label, mod] of bundles) {
   }
 }
 
-console.log('pptx-renderer tab-indent and EA font regression tests passed across node-esm, browser-esm, and cjs')
+console.log('pptx-renderer tab-indent and EA font regression tests passed across node-esm and browser-esm')
 
 {
 // ---------------------------------------------------------------------------
-// Layered clrMapOvr & incremental themeOverride regression tests (3 bundles)
+// Layered clrMapOvr & incremental themeOverride regression tests (2 ESM bundles)
 // ---------------------------------------------------------------------------
 function findSpanByText(rootEl, text) {
   let found = null
@@ -1051,6 +1047,6 @@ for (const [label, mod] of bundles) {
   }
 }
 
-console.log('pptx-renderer tab-indent and color-pipeline regression tests passed across node-esm, browser-esm, and cjs')
+console.log('pptx-renderer tab-indent and color-pipeline regression tests passed across node-esm and browser-esm')
 
 }

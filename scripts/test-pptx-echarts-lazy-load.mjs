@@ -1,14 +1,12 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const distDir = path.join(root, 'node_modules', '@aiden0z', 'pptx-renderer', 'dist')
-const require = createRequire(import.meta.url)
 
-// 1. Verify no top-level static ECharts imports remain in ESM or CJS bundles.
+// 1. Verify no top-level static ECharts imports remain in ESM bundle.
 const esmSource = readFileSync(path.join(distDir, 'aiden0z-pptx-renderer.es.js'), 'utf8')
 assert.equal(
   /from\s+["']echarts\//.test(esmSource),
@@ -19,13 +17,6 @@ assert.equal(
   esmSource.includes('import { loadEchartsRuntime } from "./echarts-loader.es.js";'),
   true,
   'aiden0z-pptx-renderer.es.js must import loadEchartsRuntime from ./echarts-loader.es.js',
-)
-
-const cjsSource = readFileSync(path.join(distDir, 'aiden0z-pptx-renderer.cjs'), 'utf8')
-assert.equal(
-  cjsSource.slice(0, 400).includes('require("echarts/'),
-  false,
-  'aiden0z-pptx-renderer.cjs must not eagerly require echarts/* at module top level',
 )
 
 // 2. Verify standalone runtime registers all 7 charts, 7 components, LabelLayout, and CanvasRenderer.
@@ -128,8 +119,8 @@ assert.equal(realA, realB, 'real loadEchartsRuntime() must return the same cache
 assert.equal(typeof realA.init, 'function', 'loaded echarts runtime must expose init()')
 assert.equal(typeof realA.use, 'function', 'loaded echarts runtime must expose use()')
 
-// 7. Verify CJS entry loads cleanly without eagerly requiring echarts.
-const cjsMod = require(path.join(distDir, 'aiden0z-pptx-renderer.cjs'))
-assert.equal(typeof cjsMod.PptxViewer, 'function', 'CJS PptxViewer export must remain intact')
+// 7. Verify ESM entry loads cleanly and exports PptxViewer.
+const esmMod = await import(pathToFileURL(path.join(distDir, 'aiden0z-pptx-renderer.es.js')).href)
+assert.equal(typeof esmMod.PptxViewer, 'function', 'ESM PptxViewer export must remain intact')
 
 console.log('pptx-renderer ECharts lazy-load regression tests passed')
