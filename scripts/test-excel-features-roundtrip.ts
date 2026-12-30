@@ -4425,6 +4425,42 @@ async function assertUnmodeledOoxmlPartsPreservationRoundtrip() {
   assert.equal(deleteExport.preservationReport.canPreserveLosslessly, false)
   assert.ok(deleteExport.preservationReport.degradedReasons.includes('deleted-host-sheet'))
 
+  // 5b. Degraded export with allowDegradedPreservation: true must prune all orphan pivot parts,
+  // orphan workbook relationships, <pivotCaches>, and dangling [Content_Types].xml Overrides
+  // while keeping surviving table1.xml and metadata.xml intact.
+  const degradedDeleteExport = await sheetsToXlsxBufferWithReport(sheetsAfterDelete, {
+    workbookMetadata: imported.workbookMetadata,
+    allowDegradedPreservation: true,
+  })
+  assert.equal(degradedDeleteExport.preservationReport.canPreserveLosslessly, false)
+  assert.ok(degradedDeleteExport.preservationReport.degradedReasons.includes('deleted-host-sheet'))
+  const degradedZip = await JSZip.loadAsync(degradedDeleteExport.buffer)
+  assert.equal(degradedZip.file('xl/pivotTables/pivotTable1.xml'), null)
+  assert.equal(degradedZip.file('xl/pivotTables/_rels/pivotTable1.xml.rels'), null)
+  assert.equal(degradedZip.file('xl/pivotCache/pivotCacheDefinition1.xml'), null)
+  assert.equal(degradedZip.file('xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels'), null)
+  assert.equal(degradedZip.file('xl/pivotCache/pivotCacheRecords1.xml'), null)
+  assert.ok(degradedZip.file('xl/tables/table1.xml'), 'Surviving table1.xml must be preserved')
+  assert.ok(degradedZip.file('xl/metadata.xml'), 'Surviving metadata.xml must be preserved')
+
+  const degradedWbXml = await degradedZip.file('xl/workbook.xml')!.async('string')
+  const degradedWbRelsXml = await degradedZip.file('xl/_rels/workbook.xml.rels')!.async('string')
+  const degradedContentTypes = await degradedZip.file('[Content_Types].xml')!.async('string')
+  assert.doesNotMatch(degradedWbXml, /<pivotCaches\b/i)
+  assert.doesNotMatch(degradedWbRelsXml, /pivotCache/i)
+  assert.doesNotMatch(degradedContentTypes, /pivotTable1\.xml/i)
+  assert.doesNotMatch(degradedContentTypes, /pivotCacheDefinition1\.xml/i)
+  assert.doesNotMatch(degradedContentTypes, /pivotCacheRecords1\.xml/i)
+  const overrideRe = /<Override\b[^>]*PartName="([^"]+)"/gi
+  let overrideMatch: RegExpExecArray | null
+  while ((overrideMatch = overrideRe.exec(degradedContentTypes)) !== null) {
+    const partPath = overrideMatch[1].replace(/^\/+/, '')
+    assert.ok(
+      degradedZip.file(partPath),
+      `[Content_Types].xml Override ${overrideMatch[1]} must resolve to an existing ZIP entry`,
+    )
+  }
+
   // 6. Exceeding preserved-parts byte budget marks preservationTruncated and reports budget-exceeded.
   const truncatedImport = await xlsxBufferToSheetsWithMetadata(fixtureBuffer, {
     maxPreservedPartsBytes: 128,
@@ -4440,6 +4476,241 @@ async function assertUnmodeledOoxmlPartsPreservationRoundtrip() {
   assert.ok(budgetAssessment.degradedReasons.includes('budget-exceeded'))
   assert.equal(budgetAssessment.atRiskCounts.pivotTables, 1)
   assert.equal(budgetAssessment.atRiskCounts.tables, 1)
+}
+
+async function assertPreservedPartsOrphanPruningAndRenameSync(): Promise<void> {
+  // Scenario A: Shared pivot cache boundary (PivotA & PivotB share pivotCacheDefinition1.xml).
+  const sharedWb = new ExcelJS.Workbook()
+  const dataWs = sharedWb.addWorksheet('Data')
+  dataWs.getCell('A1').value = 'Category'
+  dataWs.getCell('B1').value = 'Value'
+  dataWs.getCell('A2').value = 'Alpha'
+  dataWs.getCell('B2').value = 10
+  dataWs.getCell('A3').value = 'Beta'
+  dataWs.getCell('B3').value = 20
+  const pivotAWs = sharedWb.addWorksheet('PivotA')
+  pivotAWs.getCell('A1').value = 'Pivot A'
+  const pivotBWs = sharedWb.addWorksheet('PivotB')
+  pivotBWs.getCell('A1').value = 'Pivot B'
+
+  const sharedRawBuf = asArrayBuffer((await sharedWb.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+  const sharedZip = await JSZip.loadAsync(sharedRawBuf)
+
+  sharedZip.file(
+    'xl/pivotCache/pivotCacheDefinition1.xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId1" recordCount="2">'
+    + '<cacheSource type="worksheet"><worksheetSource ref="A1:B3" sheet="Data"/></cacheSource>'
+    + '<cacheFields count="2"><cacheField name="Category" numFmtId="0"/><cacheField name="Value" numFmtId="0"/></cacheFields>'
+    + '</pivotCacheDefinition>',
+  )
+  sharedZip.file(
+    'xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheRecords" Target="pivotCacheRecords1.xml"/>'
+    + '</Relationships>',
+  )
+  sharedZip.file(
+    'xl/pivotCache/pivotCacheRecords1.xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<pivotCacheRecords xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2">'
+    + '<r><s v="Alpha"/><n v="10"/></r><r><s v="Beta"/><n v="20"/></r>'
+    + '</pivotCacheRecords>',
+  )
+  sharedZip.file(
+    'xl/pivotCache/pivotCacheDefinition2.xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" recordCount="0">'
+    + '<cacheSource type="worksheet"><worksheetSource name="ExternalTable1"/></cacheSource>'
+    + '<cacheFields count="0"/>'
+    + '</pivotCacheDefinition>',
+  )
+  sharedZip.file(
+    'xl/pivotTables/pivotTable1.xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="PivotTable1" cacheId="1" dataCaption="Values">'
+    + '<location ref="A3:B5" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/>'
+    + '</pivotTableDefinition>',
+  )
+  sharedZip.file(
+    'xl/pivotTables/_rels/pivotTable1.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="../pivotCache/pivotCacheDefinition1.xml"/>'
+    + '</Relationships>',
+  )
+  sharedZip.file(
+    'xl/pivotTables/pivotTable2.xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<pivotTableDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="PivotTable2" cacheId="1" dataCaption="Values">'
+    + '<location ref="A3:B5" firstHeaderRow="1" firstDataRow="1" firstDataCol="1"/>'
+    + '</pivotTableDefinition>',
+  )
+  sharedZip.file(
+    'xl/pivotTables/_rels/pivotTable2.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="../pivotCache/pivotCacheDefinition1.xml"/>'
+    + '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="../pivotCache/pivotCacheDefinition2.xml"/>'
+    + '</Relationships>',
+  )
+  sharedZip.file(
+    'xl/drawings/drawing1.xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+    + '<xdr:twoCellAnchor><xdr:graphicFrame><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId1"/></a:graphicData></a:graphic></xdr:graphicFrame></xdr:twoCellAnchor>'
+    + '</xdr:wsDr>',
+  )
+  sharedZip.file(
+    'xl/drawings/_rels/drawing1.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/>'
+    + '</Relationships>',
+  )
+  sharedZip.file(
+    'xl/charts/chart1.xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+    + '<c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>Data Summary</a:t></a:r></a:p></c:rich></c:tx></c:title>'
+    + '<c:plotArea><c:barChart><c:ser>'
+    + '<c:cat><c:strRef><c:f>Data!$A$2:$A$3</c:f><c:strCache><c:pt idx="0"><c:v>Data</c:v></c:pt></c:strCache></c:strRef></c:cat>'
+    + '<c:val><c:numRef><c:f>Data!$B$2:$B$3</c:f><c:numCache><c:pt idx="0"><c:v>10</c:v></c:pt></c:numCache></c:numRef></c:val>'
+    + '</c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>',
+  )
+
+  let sharedWbRels = await sharedZip.file('xl/_rels/workbook.xml.rels')!.async('string')
+  sharedWbRels = sharedWbRels.replace(
+    '</Relationships>',
+    '<Relationship Id="rId91" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="pivotCache/pivotCacheDefinition1.xml"/>'
+    + '<Relationship Id="rId92" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" Target="pivotCache/pivotCacheDefinition2.xml"/>'
+    + '</Relationships>',
+  )
+  sharedZip.file('xl/_rels/workbook.xml.rels', sharedWbRels)
+
+  let sharedWbXml = await sharedZip.file('xl/workbook.xml')!.async('string')
+  sharedWbXml = sharedWbXml.replace(
+    '</workbook>',
+    '<pivotCaches><pivotCache cacheId="1" r:id="rId91"/><pivotCache cacheId="2" r:id="rId92"/></pivotCaches></workbook>',
+  )
+  sharedZip.file('xl/workbook.xml', sharedWbXml)
+
+  sharedZip.file(
+    'xl/worksheets/_rels/sheet2.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable" Target="../pivotTables/pivotTable1.xml"/>'
+    + '</Relationships>',
+  )
+
+  let sheet3Xml = await sharedZip.file('xl/worksheets/sheet3.xml')!.async('string')
+  if (!sheet3Xml.includes('xmlns:r=')) {
+    sheet3Xml = sheet3Xml.replace(
+      '<worksheet ',
+      '<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ',
+    )
+  }
+  sheet3Xml = sheet3Xml.replace('</worksheet>', '<drawing r:id="rId2"/></worksheet>')
+  sharedZip.file('xl/worksheets/sheet3.xml', sheet3Xml)
+  sharedZip.file(
+    'xl/worksheets/_rels/sheet3.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable" Target="../pivotTables/pivotTable2.xml"/>'
+    + '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>'
+    + '</Relationships>',
+  )
+
+  let sharedCt = await sharedZip.file('[Content_Types].xml')!.async('string')
+  sharedCt = sharedCt.replace(
+    '</Types>',
+    '<Override PartName="/xl/pivotCache/pivotCacheDefinition1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"/>'
+    + '<Override PartName="/xl/pivotCache/pivotCacheDefinition2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheDefinition+xml"/>'
+    + '<Override PartName="/xl/pivotCache/pivotCacheRecords1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotCacheRecords+xml"/>'
+    + '<Override PartName="/xl/pivotTables/pivotTable1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml"/>'
+    + '<Override PartName="/xl/pivotTables/pivotTable2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.pivotTable+xml"/>'
+    + '<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>'
+    + '<Override PartName="/xl/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>'
+    + '</Types>',
+  )
+  sharedZip.file('[Content_Types].xml', sharedCt)
+
+  const sharedFixtureBuf = await sharedZip.generateAsync({ type: 'arraybuffer' })
+  const importedShared = await xlsxBufferToSheetsWithMetadata(sharedFixtureBuf)
+
+  // A1: Delete only PivotA -> pivotTable1.xml pruned, PivotB + shared pivotCacheDefinition1.xml preserved.
+  const withoutPivotA = importedShared.sheets.filter((sheet) => sheet.name !== 'PivotA')
+  const partialDeleteExport = await sheetsToXlsxBufferWithReport(withoutPivotA, {
+    workbookMetadata: importedShared.workbookMetadata,
+    allowDegradedPreservation: true,
+  })
+  const partialZip = await JSZip.loadAsync(partialDeleteExport.buffer)
+  assert.equal(partialZip.file('xl/pivotTables/pivotTable1.xml'), null)
+  assert.equal(partialZip.file('xl/pivotTables/_rels/pivotTable1.xml.rels'), null)
+  assert.ok(partialZip.file('xl/pivotTables/pivotTable2.xml'))
+  assert.ok(partialZip.file('xl/pivotTables/_rels/pivotTable2.xml.rels'))
+  assert.ok(partialZip.file('xl/pivotCache/pivotCacheDefinition1.xml'))
+  assert.ok(partialZip.file('xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels'))
+  assert.ok(partialZip.file('xl/pivotCache/pivotCacheRecords1.xml'))
+  const partialWbXml = await partialZip.file('xl/workbook.xml')!.async('string')
+  assert.match(partialWbXml, /<pivotCaches>[\s\S]*<pivotCache\b[^>]*cacheId="1"/)
+
+  // Scenario B: Rename data source sheet ("Data" -> "Sales Data" with space, and "Data" -> "SalesData").
+  const renamedSpaceSheets = importedShared.sheets.map((sheet) => (
+    sheet.name === 'Data' ? { ...sheet, name: 'Sales Data' } : sheet
+  ))
+  const renameSpaceAssessment = evaluatePreservedPartsForExport(
+    renamedSpaceSheets,
+    importedShared.workbookMetadata,
+  )
+  assert.equal(renameSpaceAssessment.canPreserveLosslessly, true)
+  assert.equal(renameSpaceAssessment.degradedReasons.length, 0)
+
+  const renamedSpaceExport = await sheetsToXlsxBufferWithReport(renamedSpaceSheets, {
+    workbookMetadata: importedShared.workbookMetadata,
+  })
+  assert.equal(renamedSpaceExport.preservationReport.canPreserveLosslessly, true)
+  const renamedSpaceZip = await JSZip.loadAsync(renamedSpaceExport.buffer)
+  const renamedSpaceCache1 = await renamedSpaceZip.file('xl/pivotCache/pivotCacheDefinition1.xml')!.async('string')
+  const renamedSpaceCache2 = await renamedSpaceZip.file('xl/pivotCache/pivotCacheDefinition2.xml')!.async('string')
+  const renamedSpaceChart1 = await renamedSpaceZip.file('xl/charts/chart1.xml')!.async('string')
+  assert.match(renamedSpaceCache1, /<worksheetSource\b[^>]*sheet="Sales Data"/)
+  assert.match(renamedSpaceCache2, /<worksheetSource\s+name="ExternalTable1"\/>/)
+  assert.match(renamedSpaceChart1, /<c:f>'Sales Data'!\$A\$2:\$A\$3<\/c:f>/)
+  assert.match(renamedSpaceChart1, /<c:f>'Sales Data'!\$B\$2:\$B\$3<\/c:f>/)
+  assert.match(renamedSpaceChart1, /<c:pt idx="0"><c:v>Data<\/c:v><\/c:pt>/)
+  assert.match(renamedSpaceChart1, /<a:t>Data Summary<\/a:t>/)
+
+  const reimportedRenamed = await xlsxBufferToSheetsWithMetadata(renamedSpaceExport.buffer)
+  assert.ok(reimportedRenamed.sheets.some((sheet) => sheet.name === 'Sales Data'))
+  assert.equal(reimportedRenamed.counts.pivotTables, 2)
+  assert.equal(reimportedRenamed.counts.embeddedCharts, 1)
+
+  const renamedPlainSheets = importedShared.sheets.map((sheet) => (
+    sheet.name === 'Data' ? { ...sheet, name: 'SalesData' } : sheet
+  ))
+  const renamedPlainExport = await sheetsToXlsxBufferWithReport(renamedPlainSheets, {
+    workbookMetadata: importedShared.workbookMetadata,
+  })
+  assert.equal(renamedPlainExport.preservationReport.canPreserveLosslessly, true)
+  const renamedPlainZip = await JSZip.loadAsync(renamedPlainExport.buffer)
+  const renamedPlainCache1 = await renamedPlainZip.file('xl/pivotCache/pivotCacheDefinition1.xml')!.async('string')
+  const renamedPlainChart1 = await renamedPlainZip.file('xl/charts/chart1.xml')!.async('string')
+  assert.match(renamedPlainCache1, /<worksheetSource\b[^>]*sheet="SalesData"/)
+  assert.match(renamedPlainChart1, /<c:f>SalesData!\$B\$2:\$B\$3<\/c:f>/)
+
+  // Scenario C: Deleting data source sheet ("Data") while PivotB and Chart1 survive reports deleted-source-sheet.
+  const withoutDataSheet = importedShared.sheets.filter((sheet) => sheet.name !== 'Data')
+  const deletedSourceAssessment = evaluatePreservedPartsForExport(
+    withoutDataSheet,
+    importedShared.workbookMetadata,
+  )
+  assert.equal(deletedSourceAssessment.hasUnmodeledParts, true)
+  assert.equal(deletedSourceAssessment.canPreserveLosslessly, false)
+  assert.ok(deletedSourceAssessment.degradedReasons.includes('deleted-source-sheet'))
+  assert.ok(deletedSourceAssessment.atRiskCounts.pivotTables >= 1)
+  assert.ok(deletedSourceAssessment.atRiskCounts.embeddedCharts >= 1)
 }
 
 async function assertWorkerUtf8TransferAndDeferredCacheRoundtrip(
@@ -4520,6 +4791,7 @@ async function main() {
   await assertHyperlinkTooltipsNativeLinksFormulasAndRichText()
   await assertPageSetupAndHeaderFooterRoundtrip()
   await assertUnmodeledOoxmlPartsPreservationRoundtrip()
+  await assertPreservedPartsOrphanPruningAndRenameSync()
   await assertWorkerUtf8TransferAndDeferredCacheRoundtrip(sourceBuffer)
   console.log('Excel features round-trip passed')
 }

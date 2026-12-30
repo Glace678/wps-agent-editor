@@ -1,5 +1,5 @@
 import type JSZip from 'jszip'
-import type { Sheet } from '@fortune-sheet/core'
+import { rewriteFormulaSheetNames, type Sheet } from '@fortune-sheet/core'
 import {
   extractWorkbookWorksheetPaths,
   isWorkbookWorksheetRelationship,
@@ -14,7 +14,7 @@ import {
   type XlsxUnmodeledPartsDetectionResult,
 } from './xlsx-charts'
 import type { ImportedSheetIdentity, XlsxWorkbookMetadata } from './xlsx-defined-names'
-import { parseXmlAttributes } from './xlsx-xml'
+import { parseXmlAttributes, unescapeXmlText } from './xlsx-xml'
 
 export const DEFAULT_MAX_PRESERVED_PARTS_BYTES = 16 * 1024 * 1024 // 16 MiB
 
@@ -73,6 +73,7 @@ export type PreservedPartsDegradedReason =
   | 'budget-exceeded'
   | 'capture-error'
   | 'deleted-host-sheet'
+  | 'deleted-source-sheet'
   | 'untracked-parts'
 
 export interface PreservedPartsExportAssessment {
@@ -134,6 +135,14 @@ function getRelsPathForPart(partPath: string): string {
   return `${dir}/_rels/${fileName}.rels`
 }
 
+function getOwnerPathFromRelsPath(relsPath: string): string {
+  const normalized = normalizePath(relsPath)
+  if (/^_rels\/[^/]+\.rels$/i.test(normalized)) {
+    return normalized.replace(/^_rels\/([^/]+)\.rels$/i, '$1')
+  }
+  return normalized.replace(/\/_rels\/([^/]+)\.rels$/i, '/$1')
+}
+
 function getFileExtension(partPath: string): string {
   const slashIndex = partPath.lastIndexOf('/')
   const fileName = slashIndex >= 0 ? partPath.slice(slashIndex + 1) : partPath
@@ -151,6 +160,13 @@ function escapeXmlAttr(value: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;')
+}
+
+function escapeXmlText(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
 }
 
 function findZipEntry(zip: JSZip, targetPath: string): JSZip.JSZipObject | null {
@@ -708,6 +724,330 @@ function isPreservedSheetSurviving(
   return false
 }
 
+const PIVOT_CACHE_DEFINITION_PATH_RE = /^xl\/pivotcache\/pivotcachedefinition[^/]*\.xml$/i
+const CHART_PART_PATH_RE = /^xl\/charts\/(?!style\d*\.xml$|colors\d*\.xml$)[^/]+\.xml$/i
+const CHART_FORMULA_TAG_RE = /(<(?:[A-Za-z_][\w.-]*:)?f(?:\s+[^>]*?[^/])?>)([\s\S]*?)(<\/(?:[A-Za-z_][\w.-]*:)?f>)/gi
+const WORKSHEET_SOURCE_TAG_RE = /<((?:[A-Za-z_][\w.-]*:)?worksheetSource)\b([^>]*?)(\/?)>/gi
+const EMPTY_RENAME_MAP: ReadonlyMap<string, string> = new Map()
+
+function partitionSurvivingPreservedSheets(
+  snapshot: XlsxPreservedPartsSnapshot,
+  orderedSheets: readonly Sheet[],
+  importedSheetNames?: Record<string, string>,
+): {
+  survivingPreservedBySheetIndex: Map<number, PreservedSheetParts>
+  deletedHostSheets: PreservedSheetParts[]
+} {
+  const matcher = buildSurvivingSheetMatcher(orderedSheets, importedSheetNames)
+  const survivingPreservedBySheetIndex = new Map<number, PreservedSheetParts>()
+  const deletedHostSheets: PreservedSheetParts[] = []
+
+  for (const preservedSheet of snapshot.sheets) {
+    let matchedIndex = -1
+    if (preservedSheet.sheetId) {
+      matchedIndex = orderedSheets.findIndex((sheet) => sheet.id === preservedSheet.sheetId)
+    }
+    if (matchedIndex < 0 && !preservedSheet.sheetId) {
+      const targetLower = preservedSheet.originalSheetName.toLowerCase()
+      matchedIndex = orderedSheets.findIndex((sheet) => sheet.name.toLowerCase() === targetLower)
+    }
+    if (matchedIndex >= 0 && isPreservedSheetSurviving(preservedSheet, matcher)) {
+      survivingPreservedBySheetIndex.set(matchedIndex, preservedSheet)
+    } else {
+      deletedHostSheets.push(preservedSheet)
+    }
+  }
+
+  return { survivingPreservedBySheetIndex, deletedHostSheets }
+}
+
+function buildRenamedSheetsMap(
+  orderedSheets: readonly Sheet[],
+  importedSheetNames?: Record<string, string>,
+): Map<string, string> {
+  const renamedSheets = new Map<string, string>()
+  if (!importedSheetNames) {
+    return renamedSheets
+  }
+  for (const sheet of orderedSheets) {
+    if (sheet.id) {
+      const originalName = importedSheetNames[sheet.id]
+      if (originalName && sheet.name && originalName !== sheet.name) {
+        renamedSheets.set(originalName, sheet.name)
+      }
+    }
+  }
+  return renamedSheets
+}
+
+function collectDeletedImportedSheetNames(
+  sheets: readonly Sheet[],
+  importedSheetNames?: Record<string, string>,
+): Set<string> {
+  const deletedLowerNames = new Set<string>()
+  if (!importedSheetNames) {
+    return deletedLowerNames
+  }
+  const survivingIds = new Set<string>()
+  const survivingOriginalLower = new Set<string>()
+  for (const sheet of sheets) {
+    if (sheet.id) {
+      survivingIds.add(sheet.id)
+      const originalName = importedSheetNames[sheet.id]
+      if (originalName) {
+        survivingOriginalLower.add(originalName.toLowerCase())
+      }
+    }
+  }
+  for (const [sheetId, originalName] of Object.entries(importedSheetNames)) {
+    if (!survivingIds.has(sheetId) && originalName) {
+      const lower = originalName.toLowerCase()
+      if (!survivingOriginalLower.has(lower)) {
+        deletedLowerNames.add(lower)
+      }
+    }
+  }
+  return deletedLowerNames
+}
+
+function computeReachablePreservedPartPaths(
+  snapshot: XlsxPreservedPartsSnapshot,
+  survivingPreservedBySheetIndex: ReadonlyMap<number, PreservedSheetParts>,
+): Set<string> {
+  const partByLower = new Map<string, PreservedZipPart>()
+  for (const part of Object.values(snapshot.parts)) {
+    partByLower.set(normalizePath(part.path).toLowerCase(), part)
+  }
+
+  const reachable = new Set<string>()
+  const queue: string[] = []
+
+  const enqueue = (rawPath: string): void => {
+    const normalized = normalizePath(rawPath)
+    if (!normalized || isCoreModeledPath(normalized)) {
+      return
+    }
+    const lower = normalized.toLowerCase()
+    if (reachable.has(lower) || !partByLower.has(lower)) {
+      return
+    }
+    reachable.add(lower)
+    queue.push(normalized)
+  }
+
+  // Root 1: All surviving worksheets' direct relationship targets.
+  for (const preservedSheet of survivingPreservedBySheetIndex.values()) {
+    for (const rel of preservedSheet.relationships) {
+      if (rel.targetMode?.toLowerCase() === 'external') {
+        continue
+      }
+      const resolved = resolveOpcPath(preservedSheet.originalSheetPath, rel.target)
+      enqueue(resolved)
+    }
+  }
+
+  // Root 2: All preserved chartsheets.
+  for (const chartsheet of snapshot.chartsheets) {
+    enqueue(chartsheet.partPath)
+  }
+
+  // Root 3: Workbook-level non-pivotCache root parts (metadata.xml gated by surviving cellMetadataAttrs).
+  const anyOriginalSheetHasCellMeta = snapshot.sheets.some(
+    (sheet) => sheet.cellMetadataAttrs !== undefined && Object.keys(sheet.cellMetadataAttrs).length > 0,
+  )
+  const anySurvivingSheetHasCellMeta = [...survivingPreservedBySheetIndex.values()].some(
+    (sheet) => sheet.cellMetadataAttrs !== undefined && Object.keys(sheet.cellMetadataAttrs).length > 0,
+  )
+  const shouldPreserveMetadata = anySurvivingSheetHasCellMeta || !anyOriginalSheetHasCellMeta
+
+  for (const rel of snapshot.workbookRelationships) {
+    if (rel.targetMode?.toLowerCase() === 'external') {
+      continue
+    }
+    const resolved = resolveOpcPath('xl/workbook.xml', rel.target)
+    const lower = resolved.toLowerCase()
+    if (
+      lower.startsWith('xl/pivotcache/')
+      || lower.startsWith('xl/pivottables/')
+      || /\/(?:pivotCacheDefinition|pivotTable)$/i.test(rel.type)
+    ) {
+      continue
+    }
+    if (lower === 'xl/metadata.xml' || /\/sheetMetadata$/i.test(rel.type)) {
+      if (shouldPreserveMetadata) {
+        enqueue(resolved)
+      }
+      continue
+    }
+    enqueue(resolved)
+  }
+
+  if (shouldPreserveMetadata && partByLower.has('xl/metadata.xml')) {
+    enqueue('xl/metadata.xml')
+  }
+
+  // Deterministic BFS traversal over companion .rels and internal relationship targets.
+  let head = 0
+  while (head < queue.length) {
+    const currentPath = queue[head]
+    head += 1
+    const lower = currentPath.toLowerCase()
+    const part = partByLower.get(lower)
+    if (!part) {
+      continue
+    }
+    if (lower.endsWith('.rels')) {
+      const ownerPath = getOwnerPathFromRelsPath(currentPath)
+      const relsXml = typeof part.content === 'string' ? part.content : ''
+      const rels = parseRelationshipsXml(relsXml)
+      for (const rel of rels) {
+        if (rel.targetMode?.toLowerCase() === 'external') {
+          continue
+        }
+        const resolvedTarget = resolveOpcPath(ownerPath, rel.target)
+        enqueue(resolvedTarget)
+      }
+    } else {
+      const relsPath = getRelsPathForPart(currentPath)
+      enqueue(relsPath)
+    }
+  }
+
+  return reachable
+}
+
+function rewritePivotCacheWorksheetSourceXml(
+  xml: string,
+  renamedSheets: ReadonlyMap<string, string>,
+): string {
+  if (renamedSheets.size === 0) {
+    return xml
+  }
+  const renamedByLower = new Map<string, string>()
+  for (const [oldName, newName] of renamedSheets.entries()) {
+    renamedByLower.set(oldName.toLowerCase(), newName)
+  }
+  return xml.replace(
+    WORKSHEET_SOURCE_TAG_RE,
+    (full, tagName: string, attrText: string, selfClose: string) => {
+      if (!/\bsheet\s*=/i.test(attrText)) {
+        return full
+      }
+      let changed = false
+      const rewrittenAttrs = attrText.replace(
+        /(\bsheet\s*=\s*)(?:"([^"]*)"|'([^']*)')/i,
+        (attrFull, prefix: string, doubleVal?: string, singleVal?: string) => {
+          const decodedSheet = unescapeXmlText(doubleVal ?? singleVal ?? '')
+          const nextName = renamedByLower.get(decodedSheet.toLowerCase())
+          if (!nextName) {
+            return attrFull
+          }
+          changed = true
+          return `${prefix}"${escapeXmlAttr(nextName)}"`
+        },
+      )
+      if (!changed) {
+        return full
+      }
+      return `<${tagName}${rewrittenAttrs}${selfClose}>`
+    },
+  )
+}
+
+function rewriteChartFormulaSheetNamesXml(
+  xml: string,
+  renamedSheets: ReadonlyMap<string, string>,
+): string {
+  if (renamedSheets.size === 0) {
+    return xml
+  }
+  return xml.replace(
+    CHART_FORMULA_TAG_RE,
+    (full, openTag: string, rawBody: string, closeTag: string) => {
+      const decodedFormula = unescapeXmlText(rawBody)
+      const rewrittenFormula = rewriteFormulaSheetNames(decodedFormula, renamedSheets)
+      if (rewrittenFormula === decodedFormula) {
+        return full
+      }
+      return `${openTag}${escapeXmlText(rewrittenFormula)}${closeTag}`
+    },
+  )
+}
+
+function pivotCacheReferencesDeletedSheet(
+  xml: string,
+  deletedLowerNames: ReadonlySet<string>,
+): boolean {
+  if (deletedLowerNames.size === 0) {
+    return false
+  }
+  const tagRe = new RegExp(WORKSHEET_SOURCE_TAG_RE.source, 'gi')
+  let match: RegExpExecArray | null
+  while ((match = tagRe.exec(xml)) !== null) {
+    const attrs = parseXmlAttributes(match[2] ?? '')
+    const sheetName = attrs.sheet?.trim()
+    if (sheetName && deletedLowerNames.has(sheetName.toLowerCase())) {
+      return true
+    }
+  }
+  return false
+}
+
+function chartReferencesDeletedSheet(
+  xml: string,
+  deletedLowerNames: ReadonlySet<string>,
+): boolean {
+  if (deletedLowerNames.size === 0) {
+    return false
+  }
+  const formulaRe = new RegExp(CHART_FORMULA_TAG_RE.source, 'gi')
+  let match: RegExpExecArray | null
+  while ((match = formulaRe.exec(xml)) !== null) {
+    const decodedFormula = unescapeXmlText(match[2] ?? '')
+    if (!decodedFormula) {
+      continue
+    }
+    const rewritten = rewriteFormulaSheetNames(decodedFormula, EMPTY_RENAME_MAP, {
+      deletedSheetNames: deletedLowerNames,
+    })
+    if (rewritten !== decodedFormula) {
+      return true
+    }
+  }
+  return false
+}
+
+function filterAndRewritePivotCachesXml(
+  pivotCachesXml: string,
+  workbookRelIdMap: ReadonlyMap<string, string>,
+): string | undefined {
+  const containerRe = /(<(?:[A-Za-z_][\w.-]*:)?pivotCaches\b[^>]*>)([\s\S]*?)(<\/(?:[A-Za-z_][\w.-]*:)?pivotCaches>)/i
+  const containerMatch = containerRe.exec(pivotCachesXml)
+  if (!containerMatch) {
+    return undefined
+  }
+  const openTag = containerMatch[1]
+  const innerXml = containerMatch[2]
+  const closeTag = containerMatch[3]
+
+  const itemRe = /<(?:[A-Za-z_][\w.-]*:)?pivotCache\b([^>]*?)(?:\/>|>[\s\S]*?<\/(?:[A-Za-z_][\w.-]*:)?pivotCache>)/gi
+  const keptItems: string[] = []
+  let match: RegExpExecArray | null
+  while ((match = itemRe.exec(innerXml)) !== null) {
+    const attrs = parseXmlAttributes(match[1] ?? '')
+    const relId = attrs['r:id'] ?? attrs.id
+    if (!relId || !workbookRelIdMap.has(relId)) {
+      continue
+    }
+    keptItems.push(rewriteRelIdAttributes(match[0], workbookRelIdMap))
+  }
+
+  if (keptItems.length === 0) {
+    return undefined
+  }
+  return `${openTag}${keptItems.join('')}${closeTag}`
+}
+
 /**
  * Synchronously assess whether all unmodeled OOXML parts can be preserved
  * losslessly for the current sheet list. Used by both pre-save UI guards and
@@ -748,30 +1088,69 @@ export function evaluatePreservedPartsForExport(
     }
   }
 
-  const matcher = buildSurvivingSheetMatcher(sheets, workbookMetadata?.importedSheetNames)
+  const { survivingPreservedBySheetIndex, deletedHostSheets } = partitionSurvivingPreservedSheets(
+    snapshot,
+    sheets,
+    workbookMetadata?.importedSheetNames,
+  )
   const deletedHostSheetNames: string[] = []
   const atRiskCounts = createEmptyUnmodeledPartCounts()
 
-  for (const preservedSheet of snapshot.sheets) {
-    if (!isPreservedSheetSurviving(preservedSheet, matcher)) {
-      deletedHostSheetNames.push(preservedSheet.originalSheetName)
-      atRiskCounts.pivotTables += preservedSheet.categoryCounts.pivotTables
-      atRiskCounts.tables += preservedSheet.categoryCounts.tables
-      atRiskCounts.dynamicArrayMetadata = Math.max(
-        atRiskCounts.dynamicArrayMetadata,
-        preservedSheet.categoryCounts.dynamicArrayMetadata,
-      )
-      atRiskCounts.embeddedCharts += preservedSheet.categoryCounts.embeddedCharts
-      atRiskCounts.chartSheets += preservedSheet.categoryCounts.chartSheets
-      atRiskCounts.drawings += preservedSheet.categoryCounts.drawings
+  for (const preservedSheet of deletedHostSheets) {
+    deletedHostSheetNames.push(preservedSheet.originalSheetName)
+    atRiskCounts.pivotTables += preservedSheet.categoryCounts.pivotTables
+    atRiskCounts.tables += preservedSheet.categoryCounts.tables
+    atRiskCounts.dynamicArrayMetadata = Math.max(
+      atRiskCounts.dynamicArrayMetadata,
+      preservedSheet.categoryCounts.dynamicArrayMetadata,
+    )
+    atRiskCounts.embeddedCharts += preservedSheet.categoryCounts.embeddedCharts
+    atRiskCounts.chartSheets += preservedSheet.categoryCounts.chartSheets
+    atRiskCounts.drawings += preservedSheet.categoryCounts.drawings
+  }
+
+  let hasDeletedSourceSheet = false
+  const deletedImportedLower = collectDeletedImportedSheetNames(
+    sheets,
+    workbookMetadata?.importedSheetNames,
+  )
+  if (deletedImportedLower.size > 0) {
+    const reachablePaths = computeReachablePreservedPartPaths(
+      snapshot,
+      survivingPreservedBySheetIndex,
+    )
+    for (const part of Object.values(snapshot.parts)) {
+      const lowerPath = normalizePath(part.path).toLowerCase()
+      if (!reachablePaths.has(lowerPath) || typeof part.content !== 'string') {
+        continue
+      }
+      if (PIVOT_CACHE_DEFINITION_PATH_RE.test(lowerPath)) {
+        if (pivotCacheReferencesDeletedSheet(part.content, deletedImportedLower)) {
+          hasDeletedSourceSheet = true
+          atRiskCounts.pivotTables += 1
+        }
+      } else if (CHART_PART_PATH_RE.test(lowerPath)) {
+        if (chartReferencesDeletedSheet(part.content, deletedImportedLower)) {
+          hasDeletedSourceSheet = true
+          atRiskCounts.embeddedCharts += 1
+        }
+      }
     }
   }
 
+  const degradedReasons: PreservedPartsDegradedReason[] = []
   if (deletedHostSheetNames.length > 0) {
+    degradedReasons.push('deleted-host-sheet')
+  }
+  if (hasDeletedSourceSheet) {
+    degradedReasons.push('deleted-source-sheet')
+  }
+
+  if (degradedReasons.length > 0) {
     return {
       hasUnmodeledParts: true,
       canPreserveLosslessly: false,
-      degradedReasons: ['deleted-host-sheet'],
+      degradedReasons,
       atRiskCounts,
       deletedHostSheetNames,
     }
@@ -938,6 +1317,7 @@ function computeRelativeTarget(fromFile: string, toFile: string): string {
 }
 
 function patchContentTypesXml(
+  zip: JSZip,
   contentTypesXml: string,
   defaults: readonly { extension: string; contentType: string }[],
   overrides: readonly { partName: string; contentType: string }[],
@@ -959,6 +1339,9 @@ function patchContentTypesXml(
   for (const ov of overrides) {
     const normalizedOrig = normalizePath(ov.partName)
     const remapped = remappedPaths.get(normalizedOrig.toLowerCase()) ?? normalizedOrig
+    if (findZipEntry(zip, remapped) === null) {
+      continue
+    }
     const partName = `/${remapped}`
     const lowerKey = remapped.toLowerCase()
     if (!existing.overrides.has(lowerKey)) {
@@ -1086,38 +1469,23 @@ export async function applyPreservedPartsPatchesToZip(
   // Resolve exported worksheet paths BEFORE inserting chartsheets into workbook.xml.
   const exportedWorksheetPaths = extractWorkbookWorksheetPaths(workbookXml, workbookRelsXml)
 
-  // Determine which preserved sheets survived.
-  const matcher = buildSurvivingSheetMatcher(orderedSheets, metadata?.importedSheetNames)
-  const survivingPreservedBySheetIndex = new Map<number, PreservedSheetParts>()
-  const deletedSheetOwnedPaths = new Set<string>()
+  // Determine which preserved sheets survived and compute the reachable part graph.
+  const { survivingPreservedBySheetIndex } = partitionSurvivingPreservedSheets(
+    snapshot,
+    orderedSheets,
+    metadata?.importedSheetNames,
+  )
+  const reachablePaths = computeReachablePreservedPartPaths(
+    snapshot,
+    survivingPreservedBySheetIndex,
+  )
+  const renamedSheets = buildRenamedSheetsMap(orderedSheets, metadata?.importedSheetNames)
 
-  for (const preservedSheet of snapshot.sheets) {
-    let matchedIndex = -1
-    if (preservedSheet.sheetId) {
-      matchedIndex = orderedSheets.findIndex((sheet) => sheet.id === preservedSheet.sheetId)
-    }
-    if (matchedIndex < 0 && !preservedSheet.sheetId) {
-      const targetLower = preservedSheet.originalSheetName.toLowerCase()
-      matchedIndex = orderedSheets.findIndex((sheet) => sheet.name.toLowerCase() === targetLower)
-    }
-    if (matchedIndex >= 0 && isPreservedSheetSurviving(preservedSheet, matcher)) {
-      survivingPreservedBySheetIndex.set(matchedIndex, preservedSheet)
-    } else {
-      for (const rel of preservedSheet.relationships) {
-        const resolved = resolveOpcPath(preservedSheet.originalSheetPath, rel.target)
-        deletedSheetOwnedPaths.add(resolved.toLowerCase())
-      }
-    }
-  }
-
-  // Step A: Write preserved package parts into the ZIP, resolving any drawing path collisions.
+  // Step A: Write reachable preserved package parts into the ZIP, resolving any drawing path collisions.
   const remappedPaths = new Map<string, string>()
   for (const part of Object.values(snapshot.parts)) {
-    const lowerPath = part.path.toLowerCase()
-    if (isCoreModeledPath(part.path)) {
-      continue
-    }
-    if (deletedSheetOwnedPaths.has(lowerPath)) {
+    const lowerPath = normalizePath(part.path).toLowerCase()
+    if (isCoreModeledPath(part.path) || !reachablePaths.has(lowerPath)) {
       continue
     }
     if (/^xl\/drawings\/[^/]+\.xml$/i.test(lowerPath)) {
@@ -1132,21 +1500,26 @@ export async function applyPreservedPartsPatchesToZip(
   }
 
   for (const part of Object.values(snapshot.parts)) {
-    const lowerPath = part.path.toLowerCase()
-    if (isCoreModeledPath(part.path)) {
-      continue
-    }
-    if (deletedSheetOwnedPaths.has(lowerPath)) {
+    const lowerPath = normalizePath(part.path).toLowerCase()
+    if (isCoreModeledPath(part.path) || !reachablePaths.has(lowerPath)) {
       continue
     }
     const targetPath = remappedPaths.get(lowerPath) ?? part.path
     if (lowerPath.startsWith('xl/media/') && findZipEntry(zip, targetPath)) {
       continue
     }
-    zip.file(targetPath, part.content)
+    let contentToWrite = part.content
+    if (renamedSheets.size > 0 && typeof contentToWrite === 'string') {
+      if (PIVOT_CACHE_DEFINITION_PATH_RE.test(lowerPath)) {
+        contentToWrite = rewritePivotCacheWorksheetSourceXml(contentToWrite, renamedSheets)
+      } else if (CHART_PART_PATH_RE.test(lowerPath)) {
+        contentToWrite = rewriteChartFormulaSheetNamesXml(contentToWrite, renamedSheets)
+      }
+    }
+    zip.file(targetPath, contentToWrite)
   }
 
-  // Step B: Patch xl/_rels/workbook.xml.rels with non-colliding rIds.
+  // Step B: Patch xl/_rels/workbook.xml.rels with non-colliding rIds for reachable parts only.
   const existingWorkbookRels = parseRelationshipsXml(workbookRelsXml)
   const existingWorkbookRelKeys = new Map<string, string>()
   for (const rel of existingWorkbookRels) {
@@ -1160,6 +1533,9 @@ export async function applyPreservedPartsPatchesToZip(
 
   for (const rel of snapshot.workbookRelationships) {
     const resolvedTarget = resolveOpcPath('xl/workbook.xml', rel.target).toLowerCase()
+    if (rel.targetMode?.toLowerCase() !== 'external' && !reachablePaths.has(resolvedTarget)) {
+      continue
+    }
     const dedupeKey = `${rel.type.toLowerCase()}::${resolvedTarget}`
     const existingId = existingWorkbookRelKeys.get(dedupeKey)
     if (existingId) {
@@ -1183,7 +1559,7 @@ export async function applyPreservedPartsPatchesToZip(
     zip.file(workbookRelsEntry.name, workbookRelsXml)
   }
 
-  // Step C: Patch xl/workbook.xml (chartsheets + pivotCaches).
+  // Step C: Patch xl/workbook.xml (chartsheets + reachable pivotCaches).
   let workbookXmlChanged = false
   if (snapshot.chartsheets.length > 0) {
     workbookXml = ensureRelationshipsXmlns(workbookXml, 'workbook')
@@ -1199,16 +1575,21 @@ export async function applyPreservedPartsPatchesToZip(
   }
 
   if (snapshot.pivotCachesXml && !/<(?:[A-Za-z_][\w.-]*:)?pivotCaches\b/i.test(workbookXml)) {
-    workbookXml = ensureRelationshipsXmlns(workbookXml, 'workbook')
-    const rewrittenPivotCaches = rewriteRelIdAttributes(snapshot.pivotCachesXml, workbookRelIdMap)
-    const patchedPivotCaches = insertBeforeAnchor(
-      workbookXml,
-      WORKBOOK_POST_PIVOTCACHES_ANCHOR,
-      rewrittenPivotCaches,
+    const filteredPivotCaches = filterAndRewritePivotCachesXml(
+      snapshot.pivotCachesXml,
+      workbookRelIdMap,
     )
-    if (patchedPivotCaches !== workbookXml) {
-      workbookXml = patchedPivotCaches
-      workbookXmlChanged = true
+    if (filteredPivotCaches) {
+      workbookXml = ensureRelationshipsXmlns(workbookXml, 'workbook')
+      const patchedPivotCaches = insertBeforeAnchor(
+        workbookXml,
+        WORKBOOK_POST_PIVOTCACHES_ANCHOR,
+        filteredPivotCaches,
+      )
+      if (patchedPivotCaches !== workbookXml) {
+        workbookXml = patchedPivotCaches
+        workbookXmlChanged = true
+      }
     }
   }
 
@@ -1289,8 +1670,9 @@ export async function applyPreservedPartsPatchesToZip(
     }
   }
 
-  // Step E: Patch [Content_Types].xml with all missing Defaults and Overrides.
+  // Step E: Patch [Content_Types].xml with all missing Defaults and existing-entry Overrides.
   const patchedContentTypes = patchContentTypesXml(
+    zip,
     contentTypesXml,
     snapshot.contentTypeDefaults,
     snapshot.contentTypeOverrides,
