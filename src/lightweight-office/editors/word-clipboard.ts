@@ -224,7 +224,9 @@ export async function pastePlainTextIntoWordEditor(
 }
 
 export const MAX_WORD_CLIPBOARD_IMAGE_BYTES = 25 * 1024 * 1024
+export const MAX_WORD_IMAGE_DATA_URI_LENGTH = 35_000_000
 export const WORD_CLIPBOARD_IMAGE_REJECTED_EVENT = 'superdoc-clipboard-image-rejected'
+export const WORD_EXPORT_IMAGE_SKIPPED_EVENT = 'superdoc-export-image-skipped'
 export const ALLOWED_WORD_CLIPBOARD_IMAGE_MIMES = new Set<string>([
   'image/png',
   'image/jpeg',
@@ -241,12 +243,20 @@ export interface WordClipboardImageRejectedDetail {
   maxBytes?: number
 }
 
+export interface WordExportImageSkippedDetail {
+  nodeType?: string
+  srcLength?: number
+  maxLength?: number
+}
+
 export const WORD_CLIPBOARD_UNSUPPORTED_IMAGE_HINT =
   '不支持粘贴该格式的图片（如 SVG），仅支持 PNG、JPEG、WebP 和 GIF 图片。'
 export const WORD_CLIPBOARD_IMAGE_TOO_LARGE_HINT =
   '粘贴的图片超过 25 MiB 大小限制，已跳过插入。'
 export const WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT =
   '检测到外部 HTML 中包含本地 file:/// 图片，受内容安全策略（CSP）限制无法直接加载，请单独复制图片或使用“插入图片”。'
+export const WORD_EXPORT_IMAGE_SKIPPED_HINT =
+  '导出 .docx 时检测到超限或无效的图片（单图上限 25 MiB），已跳过该图片未写入文档，请检查内容。'
 
 export function normalizeWordClipboardImageMime(rawType: string | undefined | null): string {
   if (typeof rawType !== 'string') {
@@ -262,6 +272,18 @@ export function formatWordClipboardImageRejectionHint(
     return WORD_CLIPBOARD_IMAGE_TOO_LARGE_HINT
   }
   return WORD_CLIPBOARD_UNSUPPORTED_IMAGE_HINT
+}
+
+export function formatWordExportImageSkippedHint(
+  detail?: WordExportImageSkippedDetail,
+): string {
+  const maxLength = typeof detail?.maxLength === 'number' && detail.maxLength > 0
+    ? detail.maxLength
+    : MAX_WORD_IMAGE_DATA_URI_LENGTH
+  if (typeof detail?.srcLength === 'number' && detail.srcLength > maxLength) {
+    return '导出 .docx 时检测到超过 25 MiB 大小限制的图片，已跳过该图片未写入文档，请压缩后重试。'
+  }
+  return WORD_EXPORT_IMAGE_SKIPPED_HINT
 }
 
 export function validateWordClipboardImages(images: readonly File[]): {

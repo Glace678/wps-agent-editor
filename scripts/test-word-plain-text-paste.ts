@@ -25,11 +25,15 @@ import {
 } from '../src/lightweight-office/editors/word-plain-text-paste'
 import {
   MAX_WORD_CLIPBOARD_IMAGE_BYTES,
+  MAX_WORD_IMAGE_DATA_URI_LENGTH,
   WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT,
   WORD_CLIPBOARD_IMAGE_REJECTED_EVENT,
   WORD_CLIPBOARD_IMAGE_TOO_LARGE_HINT,
   WORD_CLIPBOARD_UNSUPPORTED_IMAGE_HINT,
+  WORD_EXPORT_IMAGE_SKIPPED_EVENT,
+  WORD_EXPORT_IMAGE_SKIPPED_HINT,
   executeWordMenuPasteFallback,
+  formatWordExportImageSkippedHint,
   getNativeClipboardBlockedHtmlImageHint,
   hasBlockedFileProtocolImageInHtml,
   type WordClipboardEditorLike,
@@ -958,6 +962,109 @@ async function runAsyncTests() {
           g.File = prevFile
         }
       })
+    },
+  )
+
+  await testAsync(
+    'superdoc isValidImageDataUrl accepts 7.50 MiB, 20.00 MiB, and 25.00 MiB PNG Data URIs and rejects > 35_000_000 chars',
+    async () => {
+      const constantsUrl = pathToFileURL(
+        path.join(root, 'node_modules', 'superdoc', 'dist', 'chunks', 'constants-D9qj59G2.es.js'),
+      ).href
+      const constantsMod = await import(constantsUrl) as {
+        Y: (src: string) => boolean
+        MAX_IMAGE_DATA_URI_LENGTH: number
+      }
+      const isValidImageDataUrl = constantsMod.Y
+      assert.equal(constantsMod.MAX_IMAGE_DATA_URI_LENGTH, MAX_WORD_IMAGE_DATA_URI_LENGTH)
+      assert.equal(MAX_WORD_IMAGE_DATA_URI_LENGTH, 35_000_000)
+
+      const prefix = 'data:image/png;base64,'
+      const makePngDataUriForBytes = (byteLength: number): string => {
+        const base64Length = Math.ceil(byteLength / 3) * 4
+        return `${prefix}${'A'.repeat(base64Length)}`
+      }
+
+      const sizesToAccept = [
+        Math.round(7.5 * 1024 * 1024),
+        20 * 1024 * 1024,
+        MAX_WORD_CLIPBOARD_IMAGE_BYTES,
+      ]
+      for (const sizeBytes of sizesToAccept) {
+        const dataUri = makePngDataUriForBytes(sizeBytes)
+        assert.ok(dataUri.length > 10_485_760, `Expected ${sizeBytes} byte Data URI to exceed old 10 MiB char cap`)
+        assert.ok(dataUri.length <= MAX_WORD_IMAGE_DATA_URI_LENGTH)
+        assert.equal(
+          isValidImageDataUrl(dataUri),
+          true,
+          `Expected isValidImageDataUrl to accept ${sizeBytes} byte PNG Data URI (length=${dataUri.length})`,
+        )
+      }
+
+      const overLimitBase64Len = Math.ceil((MAX_WORD_IMAGE_DATA_URI_LENGTH - prefix.length + 1) / 4) * 4
+      const oversizedDataUri = `${prefix}${'A'.repeat(overLimitBase64Len)}`
+      assert.ok(oversizedDataUri.length > MAX_WORD_IMAGE_DATA_URI_LENGTH)
+      assert.equal(isValidImageDataUrl(oversizedDataUri), false)
+    },
+  )
+
+  await testAsync(
+    'SuperConverter fallbackForMissingMediaTarget dispatches superdoc-export-image-skipped and WordEditor wires warning feedback',
+    async () => {
+      const superConverterUrl = pathToFileURL(
+        path.join(root, 'node_modules', 'superdoc', 'dist', 'chunks', 'SuperConverter-SsIUcBUk.es.js'),
+      ).href
+      const mod = await import(superConverterUrl) as {
+        fallbackForMissingMediaTarget: (params: {
+          node: { type: string; attrs?: { src?: string } }
+        }) => unknown
+      }
+
+      const g = globalThis as Record<string, unknown>
+      const prevDocument = g.document
+      const prevWarn = console.warn
+      const dispatchedEvents: Array<{ type: string; detail: { nodeType?: string; srcLength?: number; maxLength?: number } }> = []
+      const warnings: unknown[][] = []
+
+      g.document = {
+        dispatchEvent(event: Event) {
+          dispatchedEvents.push({
+            type: event.type,
+            detail: (event as CustomEvent<{ nodeType?: string; srcLength?: number; maxLength?: number }>).detail,
+          })
+          return true
+        },
+      }
+      console.warn = (...args: unknown[]) => {
+        warnings.push(args)
+      }
+
+      try {
+        const fakeOversizedSrc = `data:image/png;base64,${'A'.repeat(32)}`
+        const result = mod.fallbackForMissingMediaTarget({
+          node: { type: 'image', attrs: { src: fakeOversizedSrc } },
+        })
+        assert.equal(result, null)
+        assert.equal(warnings.length, 1)
+        assert.equal(dispatchedEvents.length, 1)
+        assert.equal(dispatchedEvents[0].type, WORD_EXPORT_IMAGE_SKIPPED_EVENT)
+        assert.equal(dispatchedEvents[0].detail.nodeType, 'image')
+        assert.equal(dispatchedEvents[0].detail.srcLength, fakeOversizedSrc.length)
+        assert.equal(dispatchedEvents[0].detail.maxLength, MAX_WORD_IMAGE_DATA_URI_LENGTH)
+      } finally {
+        console.warn = prevWarn
+        if (prevDocument === undefined) {
+          delete g.document
+        } else {
+          g.document = prevDocument
+        }
+      }
+
+      assert.match(formatWordExportImageSkippedHint({ srcLength: MAX_WORD_IMAGE_DATA_URI_LENGTH + 1 }), /25 MiB/)
+      assert.equal(formatWordExportImageSkippedHint({ srcLength: 100 }), WORD_EXPORT_IMAGE_SKIPPED_HINT)
+      assert.match(wordEditorSrc, /addEventListener\(WORD_EXPORT_IMAGE_SKIPPED_EVENT,\s*onExportImageSkipped\)/)
+      assert.match(wordEditorSrc, /removeEventListener\(WORD_EXPORT_IMAGE_SKIPPED_EVENT,\s*onExportImageSkipped\)/)
+      assert.match(wordEditorSrc, /showPasteHint\(formatWordExportImageSkippedHint\(detail\)\)/)
     },
   )
 

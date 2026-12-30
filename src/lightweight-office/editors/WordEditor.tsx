@@ -38,13 +38,16 @@ import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
 import { createWordDirtyState, fingerprintWordDoc } from './word-dirty-state'
 import {
   WORD_CLIPBOARD_IMAGE_REJECTED_EVENT,
+  WORD_EXPORT_IMAGE_SKIPPED_EVENT,
   executeWordMenuCutFallback,
   executeWordMenuPasteFallback,
   formatWordClipboardImageRejectionHint,
+  formatWordExportImageSkippedHint,
   getNativeClipboardBlockedHtmlImageHint,
   pastePlainTextIntoWordEditor,
   type WordClipboardEditorLike,
   type WordClipboardImageRejectedDetail,
+  type WordExportImageSkippedDetail,
 } from './word-clipboard'
 import { getExtension, readWordBuffer, saveFileBuffer } from '../utils/file-io'
 import { prepareWordBytes, resolveSavePathForWord } from '../utils/doc-compat'
@@ -1570,6 +1573,16 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       const reason = detail?.reason === 'too-large' ? 'too-large' : 'unsupported-type'
       showPasteHint(formatWordClipboardImageRejectionHint(reason))
     }
+    let lastExportImageSkippedHintAt = 0
+    const onExportImageSkipped = (event: Event) => {
+      const now = Date.now()
+      if (now - lastExportImageSkippedHintAt < 500) {
+        return
+      }
+      lastExportImageSkippedHintAt = now
+      const detail = (event as CustomEvent<WordExportImageSkippedDetail | undefined>).detail
+      showPasteHint(formatWordExportImageSkippedHint(detail))
+    }
     const onPasteFeedback = (event: Event) => {
       if (!isEditorDomTarget(event.target)) {
         return
@@ -1584,6 +1597,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     globalThis.document.addEventListener('paste', onDirectEdit, true)
     globalThis.document.addEventListener('paste', onPasteFeedback, false)
     globalThis.document.addEventListener(WORD_CLIPBOARD_IMAGE_REJECTED_EVENT, onClipboardImageRejected, true)
+    globalThis.document.addEventListener(WORD_EXPORT_IMAGE_SKIPPED_EVENT, onExportImageSkipped)
     globalThis.document.addEventListener('cut', onDirectEdit, true)
     globalThis.document.addEventListener('drop', onDirectEdit, true)
     globalThis.document.addEventListener('keydown', onKeyDown, true)
@@ -1593,6 +1607,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       globalThis.document.removeEventListener('paste', onDirectEdit, true)
       globalThis.document.removeEventListener('paste', onPasteFeedback, false)
       globalThis.document.removeEventListener(WORD_CLIPBOARD_IMAGE_REJECTED_EVENT, onClipboardImageRejected, true)
+      globalThis.document.removeEventListener(WORD_EXPORT_IMAGE_SKIPPED_EVENT, onExportImageSkipped)
       globalThis.document.removeEventListener('cut', onDirectEdit, true)
       globalThis.document.removeEventListener('drop', onDirectEdit, true)
       globalThis.document.removeEventListener('keydown', onKeyDown, true)
