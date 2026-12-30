@@ -17,13 +17,17 @@ import {
   createVirtualPdfDocument,
   createVirtualWordBlocks,
   detectPdfBatchDependencies,
+  filterPdfCandidatesByAnchors,
   findPdfTextMatches,
   formatVirtualExcelValue,
   getVirtualExcelCell,
+  selectPdfMatchCandidates,
   stepVirtualExcelBatch,
   stepVirtualPdfBatch,
   stepVirtualWordBatch,
   type PdfBatchStepRecord,
+  type PdfSelectableCandidate,
+  type PdfTextMatchRange,
   type VirtualExcelSheetOverlay,
   type VirtualPdfDocument,
   type VirtualWordBlocks,
@@ -600,6 +604,46 @@ function previewErrorMessage(cause: unknown): string {
   return String(cause)
 }
 
+interface FallbackPdfTextBlock {
+  readonly blockIndex: number
+  readonly pageIndex: number
+  readonly text: string
+}
+
+function parsePdfFallbackBlocks(bodyText: string): FallbackPdfTextBlock[] {
+  const blocks: FallbackPdfTextBlock[] = []
+  const lines = bodyText.split(/\r?\n/)
+  let currentPageIndex = 0
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (trimmed.length === 0) {
+      continue
+    }
+    const headerMatch = trimmed.match(/^(?:---\s*Page\s+(\d+)(?:\s*\/\s*\d+)?\s*---|\[Page\s+(\d+)\])(.*)$/i)
+    if (headerMatch) {
+      const parsedPage = Number.parseInt(headerMatch[1] ?? headerMatch[2] ?? '1', 10)
+      if (Number.isFinite(parsedPage) && parsedPage > 0) {
+        currentPageIndex = parsedPage - 1
+      }
+      const trailing = (headerMatch[3] ?? '').trim()
+      if (trailing.length > 0) {
+        blocks.push({
+          blockIndex: blocks.length + 1,
+          pageIndex: currentPageIndex,
+          text: trailing,
+        })
+      }
+      continue
+    }
+    blocks.push({
+      blockIndex: blocks.length + 1,
+      pageIndex: currentPageIndex,
+      text: rawLine,
+    })
+  }
+  return blocks
+}
+
 async function previewPdfCommand(
   snapshot: DocumentPreviewSnapshot,
   command: AgentEditCommand,
@@ -629,6 +673,19 @@ async function previewPdfCommand(
       summary: 'PDF editor not ready',
       hunks: [],
       error: 'PDF editor not ready',
+    }
+  }
+  if (command.action === 'readDocument' || command.action === 'locateDocument') {
+    let summary = 'Read document'
+    if (command.action === 'locateDocument') {
+      summary = 'Locate in document'
+    }
+    return {
+      ...base,
+      canApply: true,
+      locationLabel: '',
+      summary,
+      hunks: [],
     }
   }
   if (typeof snapshot.pdfAdapter.canEdit === 'function' && !snapshot.pdfAdapter.canEdit()) {
@@ -740,43 +797,94 @@ async function previewPdfCommand(
       extracted = snapshot.pdfText
     }
     const bodyText = stripMuPdfSearchHeader(extracted)
-    const pageMatches = [...bodyText.matchAll(/(?:---\s*Page\s+(\d+)(?:\s*\/\s*\d+)?\s*---|\[Page\s+(\d+)\])/gi)]
-    const matches = findPdfTextMatches(bodyText, search)
-    if (matches.length === 0) {
+    const blocks = parsePdfFallbackBlocks(bodyText)
+    let blockFilter: number | undefined
+    if (typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)) {
+      blockFilter = Math.floor(command.blockIndex)
+    }
+    const rawCandidates: PdfSelectableCandidate[] = []
+    for (const block of blocks) {
+      if (blockFilter !== undefined && block.blockIndex !== blockFilter) {
+        continue
+      }
+      const ranges = findPdfTextMatches(block.text, search)
+      for (const range of ranges) {
+        rawCandidates.push({
+          kind: 'body',
+          blockIndex: block.blockIndex,
+          pageIndex: block.pageIndex,
+          sourceText: block.text,
+          start: range.start,
+          end: range.end,
+        })
+      }
+    }
+    const anchored = filterPdfCandidatesByAnchors(rawCandidates, command.before, command.after)
+    const selection = selectPdfMatchCandidates(anchored, {
+      all: command.all,
+      occurrence: command.occurrence,
+      skippedDraftMatches: 0,
+    })
+    if (!selection.ok) {
+      if (selection.error === 'MATCH_NOT_FOUND' && pdfBatchContext) {
+        const record: PdfBatchStepRecord = {
+          stepNumber: pdfBatchContext.stepNumber,
+          action: command.action,
+          search,
+          replace,
+        }
+        const deps = detectPdfBatchDependencies(pdfBatchContext.priorSteps, record, false)
+        if (deps.length > 0) {
+          const depList = deps.map((d) => `#${d}`).join(', ')
+          const label = 'PDF'
+          const hunkLabel = `${label} (depends on ${depList})`
+          pdfBatchContext.warnings.push(
+            `Step #${pdfBatchContext.stepNumber} (${label}) depends on earlier PDF step ${depList}; preview diff reflects initial snapshot because PDF layout is not virtually simulated.`,
+          )
+          pdfBatchContext.priorSteps.push(record)
+          return {
+            ...base,
+            canApply: true,
+            locationLabel: label,
+            summary: `${label}: "${clipSnippet(search, 30)}" -> "${clipSnippet(replace, 30)}"`,
+            hunks: [{ label: hunkLabel, before: clipSnippet(search), after: clipSnippet(replace) }],
+          }
+        }
+      }
       return {
         ...base,
         canApply: false,
         locationLabel: '',
-        summary: 'MATCH_NOT_FOUND',
+        summary: selection.error,
         hunks: [],
-        error: 'MATCH_NOT_FOUND',
+        error: selection.error,
       }
     }
-    const firstMatch = matches[0]
-    let matchedPage = 1
-    for (const m of pageMatches) {
-      if ((m.index ?? 0) <= firstMatch.start) {
-        const parsedPage = Number.parseInt(m[1] ?? m[2] ?? '1', 10)
-        if (Number.isFinite(parsedPage) && parsedPage > 0) {
-          matchedPage = parsedPage
-        }
+
+    const grouped = new Map<number, { sample: PdfSelectableCandidate; ranges: PdfTextMatchRange[] }>()
+    for (const candidate of selection.selected) {
+      const existing = grouped.get(candidate.blockIndex)
+      if (existing) {
+        existing.ranges.push({ start: candidate.start, end: candidate.end })
+      } else {
+        grouped.set(candidate.blockIndex, {
+          sample: candidate,
+          ranges: [{ start: candidate.start, end: candidate.end }],
+        })
       }
     }
-    const beforeSnippet = extractLineContext(bodyText, firstMatch.start, firstMatch.end)
-    const snippetMatches = findPdfTextMatches(beforeSnippet, search)
-    let afterSnippet = replace
-    if (snippetMatches.length > 0) {
-      const selectedSnippetRanges = command.all ? snippetMatches : [snippetMatches[0]]
-      afterSnippet = applyTextRanges(beforeSnippet, selectedSnippetRanges, replace)
-    }
+
+    const firstSelected = selection.selected[0]
+    const matchedPage = firstSelected.pageIndex + 1
     const label = `Page ${matchedPage}`
     const target: DocumentLocateTarget = {
       filePath: snapshot.filePath ?? undefined,
       engine: 'pdf',
       position: { page: matchedPage },
       searchText: search,
+      blockIndex: firstSelected.blockIndex,
     }
-    let hunkLabel = label
+    let depSuffix = ''
     if (pdfBatchContext) {
       const record: PdfBatchStepRecord = {
         stepNumber: pdfBatchContext.stepNumber,
@@ -788,19 +896,40 @@ async function previewPdfCommand(
       const deps = detectPdfBatchDependencies(pdfBatchContext.priorSteps, record, true)
       if (deps.length > 0) {
         const depList = deps.map((d) => `#${d}`).join(', ')
-        hunkLabel = `${label} (depends on ${depList})`
+        depSuffix = ` (depends on ${depList})`
         pdfBatchContext.warnings.push(
           `Step #${pdfBatchContext.stepNumber} (${label}) depends on earlier PDF step ${depList}; preview diff reflects initial snapshot because PDF layout is not virtually simulated.`,
         )
       }
       pdfBatchContext.priorSteps.push(record)
     }
+
+    const hunks: DocumentDiffHunk[] = []
+    for (const { sample, ranges } of grouped.values()) {
+      const sortedRanges = [...ranges].sort((a, b) => a.start - b.start)
+      const afterText = applyTextRanges(sample.sourceText, sortedRanges, replace)
+      const hunkPage = sample.pageIndex + 1
+      const hunkLabel = `Page ${hunkPage}${depSuffix}`
+      hunks.push({
+        label: hunkLabel,
+        before: clipSnippet(sample.sourceText),
+        after: clipSnippet(afterText),
+        target: {
+          filePath: snapshot.filePath ?? undefined,
+          engine: 'pdf',
+          position: { page: hunkPage },
+          searchText: search,
+          blockIndex: sample.blockIndex,
+        },
+      })
+    }
+
     return {
       ...base,
       canApply: true,
       locationLabel: label,
       summary: `${label}: "${clipSnippet(search, 30)}" -> "${clipSnippet(replace, 30)}"`,
-      hunks: [{ label: hunkLabel, before: clipSnippet(beforeSnippet), after: clipSnippet(afterSnippet), target }],
+      hunks,
       target,
     }
   }

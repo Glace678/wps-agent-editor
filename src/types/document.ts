@@ -434,6 +434,8 @@ export interface PdfVirtualSnapshot {
   readonly currentPage: number
   readonly annotations: readonly PdfVirtualAnnotationBlock[]
   readonly bodyParagraphs: readonly PdfVirtualBodyParagraphBlock[]
+  readonly canAnnotate?: boolean
+  readonly allowEdit?: boolean
 }
 
 export interface PdfDocumentBridgeAdapter {
