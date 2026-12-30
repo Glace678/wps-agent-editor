@@ -109,7 +109,11 @@ pub fn run() {
                     }
                 }
             }
-            tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+            tauri::WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                new_inner_size,
+                ..
+            } => {
                 let _ = window.emit_to(
                     window.label(),
                     commands::app::WINDOW_SCALE_FACTOR_CHANGED_EVENT,
@@ -117,6 +121,42 @@ pub fn run() {
                         scale_factor: *scale_factor,
                     },
                 );
+                // Refresh native min_size and clamp overflowing dimensions
+                // asynchronously off `on_window_event` so monitor/state queries
+                // never block the event loop and stale transitions are dropped.
+                let generation = window.app_handle().try_state::<AppState>().map(|state| {
+                    state
+                        .window_guard
+                        .lock()
+                        .bump_scale_factor_generation(window.label())
+                });
+                let window_handle = window.clone();
+                let scale_factor = *scale_factor;
+                let new_inner_size = *new_inner_size;
+                tauri::async_runtime::spawn_blocking(move || {
+                    let is_current = match (
+                        window_handle.app_handle().try_state::<AppState>(),
+                        generation,
+                    ) {
+                        (Some(state), Some(expected_generation)) => state
+                            .window_guard
+                            .lock()
+                            .is_current_scale_factor_generation(
+                                window_handle.label(),
+                                expected_generation,
+                            ),
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    };
+                    if !is_current {
+                        return;
+                    }
+                    commands::app::sync_window_geometry_for_scale_change(
+                        &window_handle,
+                        scale_factor,
+                        new_inner_size,
+                    );
+                });
             }
             // Tauri 2.11's `WindowEvent` does not expose a dedicated `Occluded`
             // variant on desktop; derive occlusion non-blockingly from zero-size
