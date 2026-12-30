@@ -608,6 +608,7 @@ where
                 // Post-commit side effects are tracked independently and never
                 // misreport a committed write as a primary write failure.
                 runtime.evict_attachment_cache_for_path(&target.resolved_path);
+                crate::documents::index::evict_document_index_for_path(&target.resolved_path);
                 if let Err(notify_err) = notify_peer(&target.path_key) {
                     post_commit_warnings.push(format!("Peer notification failed: {notify_err}"));
                 }
@@ -670,6 +671,7 @@ where
         ));
     }
     runtime.evict_attachment_cache_for_path(&resolved);
+    crate::documents::index::evict_document_index_for_path(&resolved);
     let key = path_key(&resolved);
     if let Err(notify_err) = notify_peer(&key) {
         log::warn!("Peer notification after rollback of {key} failed: {notify_err}");
@@ -1040,5 +1042,124 @@ mod tests {
             plan.ledger.entries[0].error_code.as_deref(),
             Some(ERR_READ_ONLY_PRESENTATION)
         );
+    }
+
+    #[tokio::test]
+    async fn coordinated_edit_apply_and_rollback_evict_document_index() {
+        use crate::documents::{
+            index::{
+                store::DISK_CACHE_SUBDIR, DocumentFormat, DocumentIndex, DocumentIndexService,
+                IndexedNode, NodeLocator, WordBlockKind,
+            },
+            memory_tier::{IndexCacheBudget, MemoryTier},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let files = test_file_services(temp.path());
+        let runtime = AgentRuntime::default();
+        let index_service = DocumentIndexService::new(
+            temp.path().join("app-data").join(DISK_CACHE_SUBDIR),
+            IndexCacheBudget::for_tier(MemoryTier::Medium),
+        );
+
+        let target = temp.path().join("coordinated-index.md");
+        std::fs::write(&target, "Original coordinated text").unwrap();
+        let grant = files
+            .access
+            .grant_existing("main", &target, true, GrantSource::CurrentDocument)
+            .unwrap();
+
+        let make_nodes = |text: &str| {
+            vec![IndexedNode {
+                node_key: "w:0".to_owned(),
+                title: "Doc".to_owned(),
+                text: text.to_owned(),
+                locator: NodeLocator::Word {
+                    node_id: None,
+                    heading_path: Vec::new(),
+                    block_kind: WordBlockKind::Paragraph,
+                    occurrence: 0,
+                    context_hash: "ctx".to_owned(),
+                    fallback_block_index: 0,
+                },
+            }]
+        };
+
+        index_service
+            .build_or_load(
+                &files.access,
+                "main",
+                &grant.path,
+                &grant.grant_id,
+                DocumentFormat::Word,
+                |_p, version| {
+                    let nodes = make_nodes("Original coordinated text");
+                    async move { Ok(DocumentIndex::new(version, DocumentFormat::Word, nodes)) }
+                },
+            )
+            .await
+            .expect("seed index before coordinated edit");
+        assert_eq!(index_service.stats().memory_entries, 1);
+
+        let plan = preflight_coordinated_plan(
+            &files,
+            "main",
+            "run-evict",
+            &[CoordinatedTargetRequest {
+                path: target.to_string_lossy().into_owned(),
+                grant_id: grant.grant_id.clone(),
+                role: FileRole::WriteTarget,
+                new_content: Some("Updated coordinated text".to_owned()),
+            }],
+        );
+        let cancel = CancellationToken::new();
+        let ledger =
+            execute_approved_coordinated_plan(&files, &runtime, "main", plan, &cancel, |_| Ok(()))
+                .await;
+        assert_eq!(ledger.entries[0].status, FileExecutionStatus::Applied);
+        assert_eq!(
+            index_service.stats().memory_entries,
+            0,
+            "coordinated edit commit must evict document index"
+        );
+        assert_eq!(index_service.stats().disk_entries, 0);
+
+        // Rebuild index on updated content, then trigger rollback and verify eviction again.
+        index_service
+            .build_or_load(
+                &files.access,
+                "main",
+                &grant.path,
+                &grant.grant_id,
+                DocumentFormat::Word,
+                |_p, version| {
+                    let nodes = make_nodes("Updated coordinated text");
+                    async move { Ok(DocumentIndex::new(version, DocumentFormat::Word, nodes)) }
+                },
+            )
+            .await
+            .expect("seed index before rollback");
+        assert_eq!(index_service.stats().memory_entries, 1);
+
+        let rollback_token = ledger.entries[0].rollback_token.clone().unwrap();
+        let restored = rollback_inactive_file(
+            &files,
+            &runtime,
+            "main",
+            &target.to_string_lossy(),
+            &grant.grant_id,
+            &rollback_token,
+            &cancel,
+            |_| Ok(()),
+        )
+        .await
+        .expect("rollback should succeed");
+        assert!(restored.restored);
+        assert_eq!(
+            index_service.stats().memory_entries,
+            0,
+            "coordinated rollback must evict document index"
+        );
+        assert_eq!(index_service.stats().disk_entries, 0);
     }
 }

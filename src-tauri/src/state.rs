@@ -332,20 +332,30 @@ impl AppState {
             (key, granted)
         });
 
-        let mut current = self.current_files.lock();
-        if !accept_and_commit_seq(&self.current_files_seq, window_label, seq) {
-            return false;
-        }
-        let mut active = self.active_files.lock();
-        if let Some((key, granted)) = entry {
-            active.insert(window_label.to_owned(), key.clone());
-            current
-                .entry(window_label.to_owned())
-                .or_default()
-                .insert(key, granted);
-        } else {
-            active.remove(window_label);
-            current.remove(window_label);
+        let removed_keys: Vec<String> = {
+            let mut current = self.current_files.lock();
+            if !accept_and_commit_seq(&self.current_files_seq, window_label, seq) {
+                return false;
+            }
+            let mut active = self.active_files.lock();
+            if let Some((key, granted)) = entry {
+                active.insert(window_label.to_owned(), key.clone());
+                current
+                    .entry(window_label.to_owned())
+                    .or_default()
+                    .insert(key, granted);
+                Vec::new()
+            } else {
+                active.remove(window_label);
+                current
+                    .remove(window_label)
+                    .map(|entries| entries.into_keys().collect())
+                    .unwrap_or_default()
+            }
+        };
+        if !removed_keys.is_empty() {
+            self.document_index
+                .release_window_paths(window_label, &removed_keys);
         }
         true
     }
@@ -651,6 +661,7 @@ impl AppState {
         crate::process::runner::cancel_window(window_label);
         self.agent_runtime.cancel_window_runs(window_label);
         self.files.cancel_window_search(window_label);
+        self.document_index.revoke_window(window_label);
     }
 
     pub fn revoke_window(&self, window_label: &str) {
@@ -2842,5 +2853,116 @@ mod tests {
         state.evict_idle_caches("win-a");
         assert!(!state.agent_runtime.has_attachment_session("conv-idle"));
         assert_eq!(state.agent_runtime.attachment_cache_stats(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn clear_current_file_and_cleanup_window_runtime_release_dirty_index_and_preserve_grants()
+    {
+        use crate::documents::index::{
+            store::EditorVersionState, DocumentFormat, IndexAccessContext, IndexedNode,
+            NodeLocator, WordBlockKind,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        let doc = temp.path().join("lifecycle.docx");
+        tokio::fs::write(&doc, b"lifecycle-v1").await.unwrap();
+        let grant = state
+            .files
+            .access
+            .grant_existing(
+                "win-life",
+                &doc,
+                true,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+
+        let nodes = || {
+            vec![IndexedNode {
+                node_key: "w:0".to_owned(),
+                title: "Body".to_owned(),
+                text: "unsaved content".to_owned(),
+                locator: NodeLocator::Word {
+                    node_id: None,
+                    heading_path: Vec::new(),
+                    block_kind: WordBlockKind::Paragraph,
+                    occurrence: 0,
+                    context_hash: "h".to_owned(),
+                    fallback_block_index: 0,
+                },
+            }]
+        };
+
+        // 1. set_window_current_file_with_seq(None) releases window paths and dirty index.
+        assert!(state.set_window_current_file_with_seq("win-life", Some(grant.clone()), Some(1)));
+        state
+            .document_index
+            .put_dirty_index(
+                &state.files.access,
+                &IndexAccessContext {
+                    owner: "win-life",
+                    path: &grant.path,
+                    grant_id: &grant.grant_id,
+                    expected_version: None,
+                },
+                EditorVersionState {
+                    editor_generation: 1,
+                    editor_revision: 1,
+                    dirty: true,
+                },
+                DocumentFormat::Word,
+                nodes(),
+            )
+            .await
+            .expect("seed dirty index before clear");
+        assert_eq!(state.document_index.stats().memory_entries, 1);
+
+        assert!(state.set_window_current_file_with_seq("win-life", None, Some(2)));
+        assert_eq!(
+            state.document_index.stats().memory_entries,
+            0,
+            "clearing current file with None must release window dirty index"
+        );
+
+        // 2. cleanup_window_runtime revokes dirty index & editor_states while keeping file grant active.
+        state
+            .document_index
+            .put_dirty_index(
+                &state.files.access,
+                &IndexAccessContext {
+                    owner: "win-life",
+                    path: &grant.path,
+                    grant_id: &grant.grant_id,
+                    expected_version: None,
+                },
+                EditorVersionState {
+                    editor_generation: 2,
+                    editor_revision: 1,
+                    dirty: true,
+                },
+                DocumentFormat::Word,
+                nodes(),
+            )
+            .await
+            .expect("seed dirty index before reload cleanup");
+        assert_eq!(state.document_index.stats().memory_entries, 1);
+
+        state.cleanup_window_runtime("win-life");
+        assert_eq!(
+            state.document_index.stats().memory_entries,
+            0,
+            "cleanup_window_runtime must evict window-private dirty index"
+        );
+        assert!(
+            state
+                .files
+                .access
+                .resolve("win-life", &grant.path, &grant.grant_id, false, Some(false))
+                .is_ok(),
+            "cleanup_window_runtime must preserve window file access grants"
+        );
     }
 }
