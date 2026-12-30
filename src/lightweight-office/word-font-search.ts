@@ -1,4 +1,6 @@
 import type { LanguageCode } from '../lib/i18n'
+import { ensureImeCompositionTracking, isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { isSymbolFontFamily, type SystemFontFace } from './utils/system-fonts'
 import {
   buildFontSearchTerms,
@@ -13,13 +15,60 @@ export interface WordFontPickerSearchOptions {
   emptyMessage: string
 }
 
+type OptionTermsCache = WeakMap<HTMLElement, { label: string; terms: string[] }>
+
+interface DecoratedFontPickerController {
+  syncOptions: () => void
+}
+
 function getFontOptions(popup: HTMLElement): HTMLElement[] {
   return [...popup.querySelectorAll<HTMLElement>('.sd-font-combobox__option')]
 }
 
-function getOptionTerms(option: HTMLElement, termsByFamily: Map<string, string[]>): string[] {
-  const name = option.textContent?.trim() || ''
-  return [name, ...(termsByFamily.get(normalizeFontSearchText(name)) || [])]
+function buildNormalizedTermsByFamily(
+  fontFaces: readonly SystemFontFace[],
+): Map<string, string[]> {
+  const rawTermsByFamily = buildFontSearchTerms(fontFaces)
+  const normalizedTermsByFamily = new Map<string, string[]>()
+  for (const [key, terms] of rawTermsByFamily) {
+    const normalized = new Set<string>()
+    for (const term of terms) {
+      const normalizedTerm = normalizeFontSearchText(term)
+      if (normalizedTerm) normalized.add(normalizedTerm)
+    }
+    normalizedTermsByFamily.set(key, [...normalized])
+  }
+  return normalizedTermsByFamily
+}
+
+function getCachedOptionTerms(
+  option: HTMLElement,
+  normalizedTermsByFamily: Map<string, string[]>,
+  optionTermsCache: OptionTermsCache,
+): string[] {
+  const label = option.textContent?.trim() || ''
+  const cached = optionTermsCache.get(option)
+  if (cached && cached.label === label) return cached.terms
+
+  const normalizedLabel = normalizeFontSearchText(label)
+  const familyTerms = normalizedTermsByFamily.get(normalizedLabel) || []
+  const terms = normalizedLabel && !familyTerms.includes(normalizedLabel)
+    ? [normalizedLabel, ...familyTerms]
+    : [...familyTerms]
+  optionTermsCache.set(option, { label, terms })
+  return terms
+}
+
+function prepareFontOption(
+  option: HTMLElement,
+  normalizedTermsByFamily: Map<string, string[]>,
+  optionTermsCache: OptionTermsCache,
+): void {
+  option.classList.toggle(
+    'word-font-picker-symbol-label',
+    isSymbolFontFamily(option.textContent?.trim() || ''),
+  )
+  getCachedOptionTerms(option, normalizedTermsByFamily, optionTermsCache)
 }
 
 function setActiveOption(
@@ -52,6 +101,22 @@ function closeFontPicker(): void {
   }))
 }
 
+function scheduleProseMirrorFocus(): void {
+  const restore = () => {
+    if (hasOpenModalDialog()) return
+    const editor = document.querySelector<HTMLElement>('.word-editor-panel .ProseMirror')
+      ?? document.querySelector<HTMLElement>('.ProseMirror')
+    if (editor?.isConnected) {
+      editor.focus({ preventScroll: true })
+    }
+  }
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(restore)
+  } else {
+    queueMicrotask(restore)
+  }
+}
+
 function sizePickerForSearch(popup: HTMLElement, placeholder: string): void {
   // The SuperDoc popup normally sizes itself from the compact toolbar control.
   // Give the new field enough room for the translated hint, while respecting
@@ -64,26 +129,22 @@ function sizePickerForSearch(popup: HTMLElement, placeholder: string): void {
 function decorateFontPicker(
   popup: HTMLElement,
   options: WordFontPickerSearchOptions,
-  termsByFamily: Map<string, string[]>,
-  decorated: Set<HTMLElement>,
-): void {
-  if (popup.dataset.wordFontSearchReady === 'true') return
+  normalizedTermsByFamily: Map<string, string[]>,
+  optionTermsCache: OptionTermsCache,
+): DecoratedFontPickerController | null {
+  if (popup.dataset.wordFontSearchReady === 'true') return null
   const fontCombobox = document.querySelector<HTMLElement>(
     '.sd-font-combobox[data-item="btn-fontFamily"]',
   )
-  if (!fontCombobox) return
+  if (!fontCombobox) return null
 
-  const fontOptions = getFontOptions(popup)
-  if (fontOptions.length === 0) return
+  let fontOptions = getFontOptions(popup)
+  if (fontOptions.length === 0) return null
 
   for (const option of fontOptions) {
-    option.classList.toggle(
-      'word-font-picker-symbol-label',
-      isSymbolFontFamily(option.textContent?.trim() || ''),
-    )
+    prepareFontOption(option, normalizedTermsByFamily, optionTermsCache)
   }
 
-  decorated.add(popup)
   popup.dataset.wordFontSearchReady = 'true'
   popup.classList.add('word-font-picker-listbox')
   sizePickerForSearch(popup, options.placeholder)
@@ -125,17 +186,44 @@ function decorateFontPicker(
     const query = normalizeFontSearchText(input.value)
     const visible: HTMLElement[] = []
     for (const option of fontOptions) {
-      const matches = !query || getOptionTerms(option, termsByFamily).some(
-        (term) => normalizeFontSearchText(term).includes(query),
-      )
+      const matches = !query || getCachedOptionTerms(
+        option,
+        normalizedTermsByFamily,
+        optionTermsCache,
+      ).some((term) => term.includes(query))
       option.hidden = !matches
       option.setAttribute('aria-hidden', String(!matches))
       if (matches) visible.push(option)
     }
 
-    if (!activeOption || activeOption.hidden) activeOption = visible[0] || null
+    if (!activeOption || activeOption.hidden || !fontOptions.includes(activeOption)) {
+      activeOption = visible[0] || null
+    }
     setActiveOption(fontOptions, activeOption)
     empty.hidden = query.length === 0 || visible.length > 0
+  }
+
+  const syncOptions = () => {
+    const nextOptions = getFontOptions(popup)
+    if (
+      nextOptions.length === fontOptions.length
+      && nextOptions.every((option, index) => option === fontOptions[index])
+    ) {
+      return
+    }
+
+    const previousOptions = new Set(fontOptions)
+    for (const option of nextOptions) {
+      if (!previousOptions.has(option)) {
+        prepareFontOption(option, normalizedTermsByFamily, optionTermsCache)
+      }
+    }
+
+    fontOptions = nextOptions
+    if (empty.parentElement !== popup || popup.lastElementChild !== empty) {
+      popup.append(empty)
+    }
+    filterOptions()
   }
 
   const moveActive = (direction: 1 | -1) => {
@@ -150,13 +238,14 @@ function decorateFontPicker(
   }
 
   const applyActive = () => {
-    const target = activeOption && !activeOption.hidden
+    const target = activeOption && !activeOption.hidden && fontOptions.includes(activeOption)
       ? activeOption
       : visibleOptions()[0]
     if (target) dispatchOptionSelection(target)
   }
 
   const stopInputEvent = (event: Event) => event.stopPropagation()
+  ensureImeCompositionTracking(popup.ownerDocument)
   input.addEventListener('input', (event) => {
     event.stopPropagation()
     filterOptions()
@@ -168,16 +257,20 @@ function decorateFontPicker(
   input.addEventListener('compositionend', stopInputEvent)
   input.addEventListener('keydown', (event) => {
     event.stopPropagation()
-    if (event.isComposing || event.keyCode === 229) return
+    if (isImeComposing(event, { includeTab: true })) return
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
       moveActive(event.key === 'ArrowDown' ? 1 : -1)
     } else if (event.key === 'Enter' || event.key === 'Tab') {
       event.preventDefault()
       applyActive()
+      input.blur()
+      scheduleProseMirrorFocus()
     } else if (event.key === 'Escape') {
       event.preventDefault()
       closeFontPicker()
+      input.blur()
+      scheduleProseMirrorFocus()
     }
   })
   input.addEventListener('keyup', stopInputEvent)
@@ -187,6 +280,8 @@ function decorateFontPicker(
   requestAnimationFrame(() => {
     if (popup.isConnected) input.focus({ preventScroll: true })
   })
+
+  return { syncOptions }
 }
 
 export function installWordFontPickerSearch(
@@ -194,23 +289,38 @@ export function installWordFontPickerSearch(
 ): () => void {
   if (typeof document === 'undefined' || typeof window === 'undefined') return () => {}
 
-  const termsByFamily = buildFontSearchTerms(options.fontFaces)
+  const normalizedTermsByFamily = buildNormalizedTermsByFamily(options.fontFaces)
+  const optionTermsCache: OptionTermsCache = new WeakMap()
   // Only popups THIS instance decorated, so disposing one install does not wipe
   // another instance's search UI.
-  const decorated = new Set<HTMLElement>()
+  const decoratedControllers = new Map<HTMLElement, DecoratedFontPickerController>()
   const scan = () => {
-    for (const popup of decorated) {
-      if (!popup.isConnected) decorated.delete(popup)
+    for (const popup of decoratedControllers.keys()) {
+      if (!popup.isConnected) decoratedControllers.delete(popup)
     }
     document.querySelectorAll<HTMLElement>('.sd-font-combobox__listbox').forEach((popup) => {
-      decorateFontPicker(popup, options, termsByFamily, decorated)
+      const existingController = decoratedControllers.get(popup)
+      if (existingController) {
+        existingController.syncOptions()
+        return
+      }
+      if (popup.dataset.wordFontSearchReady === 'true') return
+      const controller = decorateFontPicker(
+        popup,
+        options,
+        normalizedTermsByFamily,
+        optionTermsCache,
+      )
+      if (controller) {
+        decoratedControllers.set(popup, controller)
+      }
     })
   }
 
   const disposeObserver = observeDocumentMutations(scan)
   return () => {
     disposeObserver()
-    for (const popup of decorated) {
+    for (const popup of decoratedControllers.keys()) {
       // Restore every filter/state we applied so a reused popup shows all fonts.
       for (const option of getFontOptions(popup)) {
         option.hidden = false
@@ -223,6 +333,6 @@ export function installWordFontPickerSearch(
       popup.classList.remove('word-font-picker-listbox')
       delete popup.dataset.wordFontSearchReady
     }
-    decorated.clear()
+    decoratedControllers.clear()
   }
 }

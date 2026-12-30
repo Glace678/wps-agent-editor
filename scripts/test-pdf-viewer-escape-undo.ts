@@ -71,6 +71,10 @@ class MockPdfWorker extends EventTarget {
             encrypted: false,
             hasSignatures: false,
             canAnnotate: true,
+            canEdit: true,
+            canAssemble: true,
+            canPrint: true,
+            canCopy: true,
             needsPassword: false,
             pages: [{ index: 0, width: 300, height: 400 }],
           }
@@ -90,6 +94,10 @@ class MockPdfWorker extends EventTarget {
         }
         case 'loadTextLayer':
           result = { pageIndex: req.pageIndex, lines: [], paragraphs: [], images: [] }
+          break
+        case 'loadOutline':
+        case 'loadPageLinks':
+          result = []
           break
         case 'upsertText': {
           const current = cloneAnnotations(this.history[this.historyIndex]!)

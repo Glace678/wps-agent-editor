@@ -6,8 +6,21 @@ import {
   sheetsToXlsxBuffer,
   validateXlsxZipArchive,
   xlsxBufferToSheets,
+  xlsxBufferToSheetsWithMetadata,
 } from '../src/lightweight-office/utils/xlsx-convert'
-import { collectFortuneImages } from '../src/lightweight-office/utils/xlsx-images'
+import { fingerprintExcelSheets } from '../src/lightweight-office/utils/excel-dirty'
+import { importXlsxWorkbook } from '../src/lightweight-office/utils/xlsx-import-client'
+import {
+  classifyXlsxImportError,
+  countSheetCells,
+  decodeXlsxImportPayload,
+  encodeXlsxImportPayload,
+  type XlsxImportWorkerRequest,
+  type XlsxImportWorkerResponse,
+} from '../src/lightweight-office/utils/xlsx-import-protocol'
+import { extractWorkbookMetadataFromSheets } from '../src/lightweight-office/utils/xlsx-defined-names'
+import { AppError } from '../src/platform/app-error'
+import { applyFortuneImages, collectFortuneImages } from '../src/lightweight-office/utils/xlsx-images'
 
 // Valid 1x1 raster payloads (magic-byte verified).
 const PNG_1X1_BASE64 =
@@ -151,13 +164,13 @@ function createMockWorkbookAndSheet(
   entries: Array<{
     imageId: number
     extension?: string
-    buffer?: Uint8Array | ArrayBuffer
+    buffer?: ArrayBuffer | ArrayBufferView
     base64?: string
     width?: number
     height?: number
   }>,
 ) {
-  const byId = new Map<number, { extension?: string; buffer?: Uint8Array | ArrayBuffer; base64?: string }>()
+  const byId = new Map<number, { extension?: string; buffer?: ArrayBuffer | ArrayBufferView; base64?: string }>()
   const sheetImages = entries.map((item) => {
     byId.set(item.imageId, {
       extension: item.extension,
@@ -368,6 +381,264 @@ async function run() {
     assert.deepEqual(new Uint8Array(Buffer.from(gifB64, 'base64')).subarray(0, 6), GIF_1X1_BYTES.subarray(0, 6))
     const jpegB64 = reImported[0].images?.[1]?.src.split(',')[1] ?? ''
     assert.deepEqual(new Uint8Array(Buffer.from(jpegB64, 'base64')).subarray(0, 3), JPEG_1X1_BYTES.subarray(0, 3))
+  }
+
+  // 10. Case-insensitive Data URI parsing, unsupported formats, and empty payloads in collectFortuneImages
+  {
+    const { workbook, worksheet } = createMockWorkbookAndSheet([
+      { imageId: 1, base64: `data:image/PNG;base64,${PNG_1X1_BASE64}` },
+      { imageId: 2, base64: `  DATA:IMAGE/JPG;BASE64,${JPEG_1X1_BASE64}  ` },
+      { imageId: 3, extension: 'jpg', base64: `data:image/JPEG;base64,${JPEG_1X1_BASE64}` },
+      { imageId: 4, base64: `data:image/GiF;base64,${GIF_1X1_BASE64}` },
+      { imageId: 5, base64: `data:image/webp;base64,${PNG_1X1_BASE64}` }, // unsupported format -> skipped
+      { imageId: 6, base64: `data:image/svg+xml;base64,${Buffer.from('<svg/>').toString('base64')}` }, // unsupported -> skipped
+      { imageId: 7, base64: 'data:image/png;base64,' }, // empty payload -> skipped
+      { imageId: 8, base64: 'data:image/png;base64,   ' }, // whitespace-only payload -> skipped
+    ])
+    const images = collectFortuneImages(workbook, worksheet, undefined)
+    assert.equal(images?.length, 4, 'Only valid png/jpg/jpeg/gif Data URIs should be collected')
+    assert.deepEqual(
+      images?.map((img) => img.src),
+      [
+        `data:image/png;base64,${PNG_1X1_BASE64}`,
+        `data:image/jpeg;base64,${JPEG_1X1_BASE64}`,
+        `data:image/jpeg;base64,${JPEG_1X1_BASE64}`,
+        `data:image/gif;base64,${GIF_1X1_BASE64}`,
+      ],
+    )
+  }
+
+  // 11. applyFortuneImages Data URI normalization (case-insensitive, jpg->jpeg, rejections, no-trim boundary)
+  {
+    const addedImages: Array<{ extension: string; base64: string }> = []
+    const placedIds: number[] = []
+    const mockWorkbook = {
+      addImage(img: { extension: string; base64: string }) {
+        addedImages.push(img)
+        return addedImages.length
+      },
+    } as unknown as ExcelJS.Workbook
+    const mockWorksheet = {
+      addImage(id: number) {
+        placedIds.push(id)
+      },
+    } as unknown as ExcelJS.Worksheet
+
+    applyFortuneImages(mockWorkbook, mockWorksheet, {
+      name: 'Images',
+      images: [
+        { id: '1', left: 0, top: 0, width: 20, height: 20, src: `data:image/PNG;base64,${PNG_1X1_BASE64}` },
+        { id: '2', left: 30, top: 0, width: 20, height: 20, src: `data:image/jpg;base64,${JPEG_1X1_BASE64}` },
+        { id: '3', left: 60, top: 0, width: 20, height: 20, src: `DATA:IMAGE/JPG;BASE64,${JPEG_1X1_BASE64}` },
+        { id: '4', left: 90, top: 0, width: 20, height: 20, src: `data:image/JPEG;base64,${JPEG_1X1_BASE64}` },
+        { id: '5', left: 120, top: 0, width: 20, height: 20, src: `data:image/GiF;base64,${GIF_1X1_BASE64}` },
+        // Rejected cases: unsupported formats, empty payload, leading/trailing whitespace (applyFortuneImages does not trim)
+        { id: '6', left: 150, top: 0, width: 20, height: 20, src: `data:image/webp;base64,${PNG_1X1_BASE64}` },
+        { id: '7', left: 180, top: 0, width: 20, height: 20, src: `data:image/svg+xml;base64,${Buffer.from('<svg/>').toString('base64')}` },
+        { id: '8', left: 210, top: 0, width: 20, height: 20, src: 'data:image/png;base64,' },
+        { id: '9', left: 240, top: 0, width: 20, height: 20, src: ` data:image/png;base64,${PNG_1X1_BASE64}` },
+      ],
+    })
+
+    assert.equal(placedIds.length, 5)
+    assert.deepEqual(addedImages, [
+      { extension: 'png', base64: PNG_1X1_BASE64 },
+      { extension: 'jpeg', base64: JPEG_1X1_BASE64 },
+      { extension: 'jpeg', base64: JPEG_1X1_BASE64 },
+      { extension: 'jpeg', base64: JPEG_1X1_BASE64 },
+      { extension: 'gif', base64: GIF_1X1_BASE64 },
+    ])
+  }
+
+  // 12. bufferToBytes with non-zero byteOffset Uint8Array/Buffer/DataView sub-slices and ArrayBuffer
+  {
+    const wrapWithSentinel = (payload: Uint8Array, prefixLen: number, suffixLen: number) => {
+      const backing = new Uint8Array(prefixLen + payload.byteLength + suffixLen)
+      backing.fill(0xaa)
+      backing.set(payload, prefixLen)
+      return { backing, offset: prefixLen, length: payload.byteLength }
+    }
+
+    const pngWrap = wrapWithSentinel(PNG_1X1_BYTES, 7, 5)
+    const pngSubarray = pngWrap.backing.subarray(pngWrap.offset, pngWrap.offset + pngWrap.length)
+
+    const jpegWrap = wrapWithSentinel(JPEG_1X1_BYTES, 11, 9)
+    const jpegBufferSlice = Buffer.from(jpegWrap.backing.buffer, jpegWrap.offset, jpegWrap.length)
+
+    const gifWrap = wrapWithSentinel(GIF_1X1_BYTES, 4, 6)
+    const gifDataView = new DataView(gifWrap.backing.buffer, gifWrap.offset, gifWrap.length)
+
+    const pngArrayBuffer = PNG_1X1_BYTES.slice().buffer
+
+    const { workbook, worksheet } = createMockWorkbookAndSheet([
+      { imageId: 1, extension: 'png', buffer: pngSubarray },
+      { imageId: 2, extension: 'jpg', buffer: jpegBufferSlice },
+      { imageId: 3, extension: 'gif', buffer: gifDataView },
+      { imageId: 4, extension: 'png', buffer: pngArrayBuffer },
+    ])
+    const images = collectFortuneImages(workbook, worksheet, undefined)
+    assert.equal(images?.length, 4, 'All valid sub-slice views and ArrayBuffer payloads must be decoded')
+    assert.deepEqual(
+      images?.map((img) => img.src),
+      [
+        `data:image/png;base64,${PNG_1X1_BASE64}`,
+        `data:image/jpeg;base64,${JPEG_1X1_BASE64}`,
+        `data:image/gif;base64,${GIF_1X1_BASE64}`,
+        `data:image/png;base64,${PNG_1X1_BASE64}`,
+      ],
+    )
+  }
+
+  // 13. Worker UTF-8 payload encode/decode roundtrip preserves sheets, metadata, and fingerprint
+  {
+    const wb = new ExcelJS.Workbook()
+    const ws = wb.addWorksheet('WorkerRoundtrip')
+    ws.getCell('A1').value = 42
+    ws.getCell('B1').value = { formula: 'A1*2', result: 84 }
+    ws.getCell('A1').note = 'worker-note'
+    wb.definedNames.add('WorkerRoundtrip!$A$1', 'Answer')
+    const raw = await wb.xlsx.writeBuffer()
+    const buf = new Uint8Array(raw as ArrayBuffer | Uint8Array).slice().buffer
+
+    const direct = await xlsxBufferToSheetsWithMetadata(buf)
+    const directFingerprint = fingerprintExcelSheets(direct.sheets)
+    const encodedBuffer = encodeXlsxImportPayload({
+      sheets: direct.sheets,
+      definedNames: direct.definedNames,
+      workbookMetadata: direct.workbookMetadata,
+    })
+    assert.ok(encodedBuffer instanceof ArrayBuffer)
+    assert.ok(encodedBuffer.byteLength > 0)
+
+    const decoded = decodeXlsxImportPayload(encodedBuffer)
+    assert.equal(fingerprintExcelSheets(decoded.sheets), directFingerprint)
+    assert.equal(countSheetCells(decoded.sheets), countSheetCells(direct.sheets))
+    assert.deepEqual(decoded.definedNames, direct.definedNames)
+    assert.deepEqual(
+      extractWorkbookMetadataFromSheets(decoded.sheets),
+      direct.workbookMetadata,
+    )
+  }
+
+  // 14. Structured error classification and main-thread fallback error propagation
+  {
+    assert.equal(
+      classifyXlsxImportError(new Error('The spreadsheet file exceeds the maximum allowed size')).code,
+      'file-too-large',
+    )
+    assert.equal(
+      classifyXlsxImportError(new Error('The spreadsheet layout is too large to display')).code,
+      'file-too-large',
+    )
+    assert.equal(
+      classifyXlsxImportError(new Error('XLSX archive entry exceeds maximum compression ratio (100:1)')).code,
+      'file-too-large',
+    )
+    assert.equal(
+      classifyXlsxImportError(new Error('Invalid XLSX archive: missing ZIP end of central directory')).code,
+      'conversion-failed',
+    )
+
+    const invalidBuf = new Uint8Array([1, 2, 3, 4]).buffer
+    await assert.rejects(
+      () => importXlsxWorkbook(invalidBuf, { forceWorker: true }),
+      (err: unknown) => err instanceof AppError && err.code === 'conversion-failed',
+    )
+
+    const oversizedZip = buildSyntheticCentralDirectoryZip([
+      { name: 'xl/worksheets/sheet1.xml', compressedSize: 100, uncompressedSize: 40 * 1024 * 1024 },
+    ])
+    await assert.rejects(
+      () => importXlsxWorkbook(oversizedZip, { forceWorker: true }),
+      (err: unknown) => err instanceof AppError && err.code === 'file-too-large',
+    )
+  }
+
+  // 15. Worker constructor failure fallback and Transferable buffer ownership safety
+  {
+    const sampleBuf = await buildMinimalXlsxBuffer()
+    const fallbackResult = await importXlsxWorkbook(sampleBuf, {
+      forceWorker: true,
+      createWorker: () => {
+        throw new Error('Simulated Worker construction failure')
+      },
+    })
+    assert.equal(fallbackResult.usedWorker, false)
+    assert.equal(fallbackResult.sheets.length, 1)
+    assert.ok(fallbackResult.provisionalFingerprint.startsWith('h64:'))
+
+    const capturedTransfers: Transferable[] = []
+    let terminatedCount = 0
+    const makeFakeWorker = (): Worker => {
+      const listeners = new Map<string, Set<(event: Event) => void>>()
+      const fake = {
+        addEventListener(type: string, listener: (event: Event) => void) {
+          let set = listeners.get(type)
+          if (!set) {
+            set = new Set()
+            listeners.set(type, set)
+          }
+          set.add(listener)
+        },
+        removeEventListener(type: string, listener: (event: Event) => void) {
+          listeners.get(type)?.delete(listener)
+        },
+        postMessage(message: XlsxImportWorkerRequest, transfer?: Transferable[]) {
+          if (transfer) {
+            capturedTransfers.push(...transfer)
+          }
+          void xlsxBufferToSheetsWithMetadata(message.buffer).then((imported) => {
+            const payloadBuffer = encodeXlsxImportPayload({
+              sheets: imported.sheets,
+              definedNames: imported.definedNames,
+              workbookMetadata: imported.workbookMetadata,
+            })
+            const response: XlsxImportWorkerResponse = {
+              requestId: message.requestId,
+              ok: true,
+              payloadBuffer,
+              provisionalFingerprint: fingerprintExcelSheets(imported.sheets),
+              hasUnsupportedCharts: imported.hasUnsupportedCharts,
+              unsupportedChartCount: imported.unsupportedChartCount,
+              cellCount: countSheetCells(imported.sheets),
+            }
+            const handlers = listeners.get('message')
+            if (handlers) {
+              for (const handler of handlers) {
+                handler({ data: response } as MessageEvent<XlsxImportWorkerResponse>)
+              }
+            }
+          })
+        },
+        terminate() {
+          terminatedCount += 1
+        },
+      }
+      return fake as unknown as Worker
+    }
+
+    // Default transfer=false must pass a cloned buffer, never the caller's shared buffer.
+    const sharedBuf = await buildMinimalXlsxBuffer()
+    const resNonTransfer = await importXlsxWorkbook(sharedBuf, {
+      forceWorker: true,
+      createWorker: makeFakeWorker,
+    })
+    assert.equal(resNonTransfer.usedWorker, true)
+    assert.equal(capturedTransfers.length, 1)
+    assert.notEqual(capturedTransfers[0], sharedBuf)
+    assert.ok(resNonTransfer.serializedPayloadBuffer instanceof ArrayBuffer)
+
+    // Explicit transfer=true hands over the caller's exclusive buffer directly.
+    const ownedBuf = await buildMinimalXlsxBuffer()
+    const resTransfer = await importXlsxWorkbook(ownedBuf, {
+      forceWorker: true,
+      transfer: true,
+      createWorker: makeFakeWorker,
+    })
+    assert.equal(resTransfer.usedWorker, true)
+    assert.equal(capturedTransfers.length, 2)
+    assert.equal(capturedTransfers[1], ownedBuf)
+    assert.equal(terminatedCount, 2)
   }
 
   console.log('xlsx-import-bounds tests passed')

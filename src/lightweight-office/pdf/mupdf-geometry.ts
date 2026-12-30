@@ -1,4 +1,4 @@
-import type { PdfNormalizedRect, PdfRotation } from './mupdf-protocol'
+import type { PdfNormalizedQuad, PdfNormalizedRect, PdfRotation } from './mupdf-protocol'
 import { withPdfHandles } from './worker/handles'
 import { PdfWorkerError, mupdf } from './mupdf-engine'
 
@@ -66,6 +66,40 @@ export function denormalizeRect(
     bounds[1] + y * pageHeight,
     bounds[0] + (x + width) * pageWidth,
     bounds[1] + (y + height) * pageHeight,
+  ]
+}
+
+export function normalizeQuad(
+  page: InstanceType<typeof mupdf.PDFPage>,
+  quad: readonly number[],
+): PdfNormalizedQuad {
+  const bounds = pageBounds(page)
+  const pageWidth = bounds[2] - bounds[0]
+  const pageHeight = bounds[3] - bounds[1]
+  const nx = (value: number) => Math.min(Math.max((value - bounds[0]) / pageWidth, 0), 1)
+  const ny = (value: number) => Math.min(Math.max((value - bounds[1]) / pageHeight, 0), 1)
+  return [
+    nx(quad[0] ?? 0), ny(quad[1] ?? 0),
+    nx(quad[2] ?? 0), ny(quad[3] ?? 0),
+    nx(quad[4] ?? 0), ny(quad[5] ?? 0),
+    nx(quad[6] ?? 0), ny(quad[7] ?? 0),
+  ]
+}
+
+export function denormalizeQuad(
+  page: InstanceType<typeof mupdf.PDFPage>,
+  quad: PdfNormalizedQuad,
+): [number, number, number, number, number, number, number, number] {
+  const bounds = pageBounds(page)
+  const pageWidth = bounds[2] - bounds[0]
+  const pageHeight = bounds[3] - bounds[1]
+  const dx = (value: number) => bounds[0] + Math.min(Math.max(value, 0), 1) * pageWidth
+  const dy = (value: number) => bounds[1] + Math.min(Math.max(value, 0), 1) * pageHeight
+  return [
+    dx(quad[0]), dy(quad[1]),
+    dx(quad[2]), dy(quad[3]),
+    dx(quad[4]), dy(quad[5]),
+    dx(quad[6]), dy(quad[7]),
   ]
 }
 
