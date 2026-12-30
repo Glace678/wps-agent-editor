@@ -553,6 +553,134 @@ const fallbackIds = collectRevisionIds([fallbackRow])
 assert.equal(fallbackIds.length, 5)
 assert.equal(new Set(fallbackIds).size, fallbackIds.length, 'Fallback allocator must never duplicate w:id')
 
+// 4. Advanced revisions: w:tblPrEx (tblW + tblBorders + tblCellMar + tblPrExChange),
+// w:numPr/w:numberingChange, and strict removal of non-standard w:authorEmail on w:ins/w:del.
+const advancedRevisionDocumentXml =
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+  + '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+  + '<w:body>'
+  + '<w:p>'
+  + '<w:pPr>'
+  + '<w:numPr>'
+  + '<w:ilvl w:val="0"/>'
+  + '<w:numId w:val="1"/>'
+  + '<w:numberingChange w:id="601" w:author="Reviewer C" w:date="2026-02-01T10:00:00Z" w:original="1."/>'
+  + '</w:numPr>'
+  + '</w:pPr>'
+  + '<w:r><w:t>Clause body text</w:t></w:r>'
+  + '<w:ins w:id="602" w:author="Reviewer C" w:authorEmail="reviewer@example.com" w:date="2026-02-01T10:01:00Z">'
+  + '<w:r><w:t> inserted phrase</w:t></w:r>'
+  + '</w:ins>'
+  + '<w:del w:id="603" w:author="Reviewer C" w:authorEmail="" w:date="2026-02-01T10:02:00Z">'
+  + '<w:r><w:delText> removed phrase</w:delText></w:r>'
+  + '</w:del>'
+  + '</w:p>'
+  + '<w:tbl>'
+  + '<w:tblPr><w:tblW w:w="9000" w:type="dxa"/></w:tblPr>'
+  + '<w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid>'
+  + '<w:tr>'
+  + '<w:tblPrEx>'
+  + '<w:tblW w:w="8800" w:type="dxa"/>'
+  + '<w:tblBorders>'
+  + '<w:top w:val="single" w:sz="6" w:space="0" w:color="333333"/>'
+  + '</w:tblBorders>'
+  + '<w:tblCellMar>'
+  + '<w:top w:w="120" w:type="dxa"/>'
+  + '<w:left w:w="180" w:type="dxa"/>'
+  + '</w:tblCellMar>'
+  + '<w:tblPrExChange w:id="604" w:author="Reviewer C" w:date="2026-02-01T10:03:00Z">'
+  + '<w:tblPrEx><w:tblCellMar><w:top w:w="60" w:type="dxa"/></w:tblCellMar></w:tblPrEx>'
+  + '</w:tblPrExChange>'
+  + '</w:tblPrEx>'
+  + '<w:trPr>'
+  + '<w:trHeight w:val="400" w:hRule="atLeast"/>'
+  + '<w:ins w:id="605" w:author="Reviewer C" w:authorEmail="row@example.com" w:date="2026-02-01T10:04:00Z"/>'
+  + '</w:trPr>'
+  + '<w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Ex Cell A</w:t></w:r></w:p></w:tc>'
+  + '<w:tc><w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Ex Cell B</w:t></w:r></w:p></w:tc>'
+  + '</w:tr>'
+  + '</w:tbl>'
+  + '</w:body>'
+  + '</w:document>'
+
+function assertAdvancedRevisionsAndSchemaCompliance(xml, label) {
+  // 1) w:tblPrEx preserves non-border children, borders, and tblPrExChange in ECMA-376 CT_TblPrEx order
+  const tblPrExMatch = xml.match(/<w:tblPrEx>([\s\S]*?)<\/w:tblPrEx>/)
+  assert.ok(tblPrExMatch, `${label}: w:tblPrEx must be preserved`)
+  const tblPrExInner = tblPrExMatch[1]
+  const tblWPos = tblPrExInner.indexOf('<w:tblW')
+  const tblBordersPos = tblPrExInner.indexOf('<w:tblBorders')
+  const tblCellMarPos = tblPrExInner.indexOf('<w:tblCellMar')
+  const tblPrExChangePos = tblPrExInner.indexOf('<w:tblPrExChange')
+  assert.ok(tblWPos !== -1, `${label}: w:tblPrEx/w:tblW must be preserved`)
+  assert.ok(tblBordersPos !== -1, `${label}: w:tblPrEx/w:tblBorders must be preserved`)
+  assert.ok(tblCellMarPos !== -1, `${label}: w:tblPrEx/w:tblCellMar must be preserved`)
+  assert.ok(tblPrExChangePos !== -1, `${label}: w:tblPrEx/w:tblPrExChange must be preserved`)
+  assert.ok(
+    tblWPos < tblBordersPos && tblBordersPos < tblCellMarPos && tblCellMarPos < tblPrExChangePos,
+    `${label}: w:tblPrEx child order must follow ECMA-376 CT_TblPrEx (tblW < tblBorders < tblCellMar < tblPrExChange)`,
+  )
+  assert.match(
+    xml,
+    /<w:tblPrExChange\b[^>]*w:id="604"[^>]*w:author="Reviewer C"[^>]*w:date="2026-02-01T10:03:00Z"[^>]*>[\s\S]*?<w:top\b[^>]*w:w="60"[^>]*\/>[\s\S]*?<\/w:tblPrExChange><\/w:tblPrEx>/,
+    `${label}: w:tblPrExChange(id=604) must preserve metadata, nested xml, and stay last inside w:tblPrEx`,
+  )
+
+  // 2) w:numPr preserves w:numberingChange after w:ilvl and w:numId
+  const numPrMatch = xml.match(/<w:numPr>([\s\S]*?)<\/w:numPr>/)
+  assert.ok(numPrMatch, `${label}: w:numPr must be preserved`)
+  const numPrInner = numPrMatch[1]
+  const ilvlPos = numPrInner.indexOf('<w:ilvl')
+  const numIdPos = numPrInner.indexOf('<w:numId')
+  const numberingChangePos = numPrInner.indexOf('<w:numberingChange')
+  assert.ok(
+    ilvlPos !== -1 && numIdPos !== -1 && numberingChangePos !== -1 && ilvlPos < numIdPos && numIdPos < numberingChangePos,
+    `${label}: w:numPr must preserve w:ilvl < w:numId < w:numberingChange`,
+  )
+  assert.match(
+    numPrInner,
+    /<w:numberingChange\b[^>]*w:id="601"[^>]*w:author="Reviewer C"[^>]*w:date="2026-02-01T10:00:00Z"[^>]*w:original="1\."[^>]*\/>/,
+    `${label}: w:numberingChange(id=601) must preserve metadata and w:original`,
+  )
+
+  // 3) Strict ECMA-376 compliance: zero w:authorEmail on any w:ins or w:del
+  const trackChangeTags = xml.match(/<w:(?:ins|del)\b[^>]*>/g) ?? []
+  assert.ok(trackChangeTags.length >= 3, `${label}: expected run-level w:ins/w:del and row-level w:ins tags`)
+  for (const tag of trackChangeTags) {
+    assert.doesNotMatch(
+      tag,
+      /\bw:authorEmail=/,
+      `${label}: exported ${tag} must not emit non-standard w:authorEmail attribute`,
+    )
+    assert.match(tag, /\bw:id="/, `${label}: exported ${tag} must keep w:id`)
+    assert.match(tag, /\bw:author="Reviewer C"/, `${label}: exported ${tag} must keep w:author`)
+  }
+
+  // 4) Zero duplicate revision w:id values across all revision elements
+  const revisionIdMatches = [...xml.matchAll(/<w:(?:ins|del|numberingChange|tblPrExChange)\b[^>]*\bw:id="([^"]+)"/g)]
+  const revisionIds = revisionIdMatches.map((m) => m[1])
+  assert.equal(new Set(revisionIds).size, revisionIds.length, `${label}: revision w:id values must be unique`)
+}
+
+const advPass1 = runConverterRoundTrip(advancedRevisionDocumentXml, { reserveWithAllocator: true })
+assertAdvancedRevisionsAndSchemaCompliance(advPass1.xml, 'advanced pass 1')
+
+const advSnapshot = advPass1.conv.wordIdAllocator.__snapshot()
+const advReservedIds = new Set(advSnapshot['word/document.xml']?.reservedDecimal ?? [])
+for (const expectedId of [601, 604]) {
+  assert.ok(advReservedIds.has(expectedId), `wordIdAllocator must reserve passthrough revision id ${expectedId}`)
+}
+
+const advPass2 = runConverterRoundTrip(advPass1.xml, {
+  reserveWithAllocator: true,
+  mutateSchema(schema) {
+    const edited = replaceTextInNode(schema, 'Clause body text', 'Clause body text (revised)')
+    assert.equal(edited, true, 'expected to edit Clause body text in pass 2')
+  },
+})
+assertAdvancedRevisionsAndSchemaCompliance(advPass2.xml, 'advanced pass 2 (after body edit)')
+assert.ok(advPass2.xml.includes('Clause body text (revised)'), 'advanced pass 2 must persist edited body text')
+
 console.log('SuperDoc inserted-table border and row track-change regression checks passed')
 
 }
