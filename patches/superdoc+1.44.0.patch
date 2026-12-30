@@ -1,8 +1,8 @@
 diff --git a/node_modules/superdoc/dist/chunks/DocxZipper-BzS208BW.es.js b/node_modules/superdoc/dist/chunks/DocxZipper-BzS208BW.es.js
-index 7b84a76..e6bae7f 100644
+index 7b84a76..2be52b3 100644
 --- a/node_modules/superdoc/dist/chunks/DocxZipper-BzS208BW.es.js
 +++ b/node_modules/superdoc/dist/chunks/DocxZipper-BzS208BW.es.js
-@@ -303,6 +303,24 @@ var IMAGE_EXTS = new Set([
+@@ -303,6 +303,43 @@ var IMAGE_EXTS = new Set([
  	"svg",
  	"webp"
  ]);
@@ -24,10 +24,29 @@ index 7b84a76..e6bae7f 100644
 +	if (dotIdx <= 0 || dotIdx === filePath.length - 1) return false;
 +	return PRECOMPRESSED_MEDIA_EXTS.has(filePath.slice(dotIdx + 1).toLowerCase());
 +}
++const HEADER_REL_SUFFIX = "/relationships/header";
++const FOOTER_REL_SUFFIX = "/relationships/footer";
++const WORD_HEADER_FOOTER_XML_RE = /^word\/(header|footer)[^/]*\.xml$/i;
++const WORD_MEDIA_PREFIX_RE = /^word\/media\//i;
++const XML_EXTENSION_RE = /\.xml$/i;
++function classifyHeaderFooterPart(zipPath, relKindsByPart) {
++	if (!zipPath || zipPath.includes(".rels") || WORD_MEDIA_PREFIX_RE.test(zipPath) || !XML_EXTENSION_RE.test(zipPath)) {
++		return null;
++	}
++	const relKind = relKindsByPart.get(zipPath);
++	if (relKind) {
++		return relKind;
++	}
++	const match = WORD_HEADER_FOOTER_XML_RE.exec(zipPath);
++	if (match) {
++		return match[1].toLowerCase() === "header" ? "header" : "footer";
++	}
++	return null;
++}
  var MIME_TYPE_FOR_EXT = {
  	tif: "tiff",
  	jpg: "jpeg",
-@@ -314,6 +332,74 @@ var FONT_CONTENT_TYPES = {
+@@ -314,6 +351,74 @@ var FONT_CONTENT_TYPES = {
  	ttf: "application/x-font-ttf",
  	otf: "application/vnd.ms-opentype"
  };
@@ -102,7 +121,7 @@ index 7b84a76..e6bae7f 100644
  var DocxZipper = class {
  	constructor(params = {}) {
  		this.debug = params.debug || false;
-@@ -323,13 +409,116 @@ var DocxZipper = class {
+@@ -323,13 +428,116 @@ var DocxZipper = class {
  		this.mediaFiles = {};
  		this.fonts = {};
  		this.decryptedFileData = null;
@@ -221,7 +240,7 @@ index 7b84a76..e6bae7f 100644
  				return new Uint8Array(buf, 0, Math.min(n, buf.byteLength));
  			}
  		} catch {}
-@@ -346,40 +535,97 @@ var DocxZipper = class {
+@@ -346,40 +554,97 @@ var DocxZipper = class {
  			this.decryptedFileData = result.data;
  		}
  		const extractedFiles = await this.unzip(fileData);
@@ -345,7 +364,117 @@ index 7b84a76..e6bae7f 100644
  		return this.files;
  	}
  	getFileExtension(fileName) {
-@@ -588,22 +834,29 @@ var DocxZipper = class {
+@@ -473,12 +738,69 @@ var DocxZipper = class {
+ 			if (hasPartOverride(partName)) return;
+ 			typesString += `<Override PartName="${partName}" ContentType="${CUSTOM_XML_ITEM_PROPS_CONTENT_TYPE}" />`;
+ 		});
++		let relationshipsXml = updatedDocs["word/_rels/document.xml.rels"];
++		if (!relationshipsXml) {
++			if (fromJson) {
++				if (Array.isArray(docx.files)) {
++					relationshipsXml = docx.files.find((file) => file.name === "word/_rels/document.xml.rels")?.content;
++				} else {
++					relationshipsXml = docx.files?.["word/_rels/document.xml.rels"];
++				}
++			} else {
++				relationshipsXml = await docx.file("word/_rels/document.xml.rels")?.async("string");
++			}
++		}
++		const relKindsByPart = /* @__PURE__ */ new Map();
++		if (relationshipsXml) {
++			try {
++				(import_lib.xml2js(relationshipsXml, { compact: false }).elements?.find((el) => el.name === "Relationships"))?.elements?.forEach((rel) => {
++					const type = rel.attributes?.Type;
++					const target = rel.attributes?.Target;
++					if (!type || !target) {
++						return;
++					}
++					const isHeader = type.endsWith(HEADER_REL_SUFFIX);
++					const isFooter = type.endsWith(FOOTER_REL_SUFFIX);
++					if (!isHeader && !isFooter) {
++						return;
++					}
++					let sanitizedTarget = target.replace(/^\.\//, "");
++					if (sanitizedTarget.startsWith("../")) {
++						sanitizedTarget = sanitizedTarget.slice(3);
++					}
++					if (sanitizedTarget.startsWith("/")) {
++						sanitizedTarget = sanitizedTarget.slice(1);
++					}
++					const partName = sanitizedTarget.startsWith("word/") ? sanitizedTarget : `word/${sanitizedTarget}`;
++					if (
++						partName.includes(".rels")
++						|| WORD_MEDIA_PREFIX_RE.test(partName)
++						|| !XML_EXTENSION_RE.test(partName)
++						|| !hasFile(partName)
++					) {
++						return;
++					}
++					relKindsByPart.set(partName, isHeader ? "header" : "footer");
++					partNames.add(partName);
++				});
++			} catch (error) {
++				console.warn("Failed to parse document relationships while updating content types", error);
++			}
++		}
++		const addedHeaderFooterOverrides = /* @__PURE__ */ new Set();
+ 		partNames.forEach((name) => {
+-			if (name.includes(".rels")) return;
+-			if (!name.includes("header") && !name.includes("footer")) return;
+-			const hasExtensible = types.elements?.some((el) => el.name === "Override" && el.attributes.PartName === `/${name}`);
+-			const extendedDef = `<Override PartName="/${name}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${name.includes("header") ? "header" : "footer"}+xml"/>`;
+-			if (!hasExtensible) typesString += extendedDef;
++			if (!hasFile(name)) {
++				return;
++			}
++			const kind = classifyHeaderFooterPart(name, relKindsByPart);
++			if (!kind) {
++				return;
++			}
++			const partName = `/${name}`;
++			if (!hasPartOverride(partName) && !addedHeaderFooterOverrides.has(partName)) {
++				typesString += `<Override PartName="${partName}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${kind}+xml"/>`;
++				addedHeaderFooterOverrides.add(partName);
++			}
+ 		});
+ 		const staleOverridePartNames = COMMENT_FILE_BASENAMES.map((name) => `/word/${name}`).filter((partName) => {
+ 			return !hasFile(partName.slice(1));
+@@ -498,34 +820,6 @@ var DocxZipper = class {
+ 			const overrideRegex = new RegExp(`\\s*<Override[^>]*PartName="${escapedPartName}"[^>]*/>`, "g");
+ 			updatedContentTypesXml = updatedContentTypesXml.replace(overrideRegex, "");
+ 		}
+-		let relationshipsXml = updatedDocs["word/_rels/document.xml.rels"];
+-		if (!relationshipsXml) if (fromJson) if (Array.isArray(docx.files)) relationshipsXml = docx.files.find((file) => file.name === "word/_rels/document.xml.rels")?.content;
+-		else relationshipsXml = docx.files?.["word/_rels/document.xml.rels"];
+-		else relationshipsXml = await docx.file("word/_rels/document.xml.rels")?.async("string");
+-		if (relationshipsXml) try {
+-			(import_lib.xml2js(relationshipsXml, { compact: false }).elements?.find((el) => el.name === "Relationships"))?.elements?.forEach((rel) => {
+-				const type = rel.attributes?.Type;
+-				const target = rel.attributes?.Target;
+-				if (!type || !target) return;
+-				const isHeader = type.includes("/header");
+-				const isFooter = type.includes("/footer");
+-				if (!isHeader && !isFooter) return;
+-				let sanitizedTarget = target.replace(/^\.\//, "");
+-				if (sanitizedTarget.startsWith("../")) sanitizedTarget = sanitizedTarget.slice(3);
+-				if (sanitizedTarget.startsWith("/")) sanitizedTarget = sanitizedTarget.slice(1);
+-				const partName = sanitizedTarget.startsWith("word/") ? sanitizedTarget : `word/${sanitizedTarget}`;
+-				partNames.add(partName);
+-			});
+-		} catch (error) {
+-			console.warn("Failed to parse document relationships while updating content types", error);
+-		}
+-		partNames.forEach((name) => {
+-			if (name.includes(".rels")) return;
+-			if (!name.includes("header") && !name.includes("footer")) return;
+-			if (updatedContentTypesXml.includes(`PartName="/${name}"`)) return;
+-			const extendedDef = `<Override PartName="/${name}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${name.includes("header") ? "header" : "footer"}+xml"/>`;
+-			updatedContentTypesXml = updatedContentTypesXml.replace("</Types>", `${extendedDef}</Types>`);
+-		});
+ 		if (relationshipsXml) {
+ 			const reconciledRels = reconcileDocumentRelationships(relationshipsXml, hasFile);
+ 			if (reconciledRels !== relationshipsXml) if (fromJson) updatedDocs["word/_rels/document.xml.rels"] = reconciledRels;
+@@ -588,22 +882,29 @@ var DocxZipper = class {
  	}
  	async exportFromOriginalFile(originalDocxFile, updatedDocs, media, fonts) {
  		const unzippedOriginalDocx = await this.unzip(originalDocxFile);
@@ -385,10 +514,10 @@ index 7b84a76..e6bae7f 100644
  		await this.#syncPackageMetadataInZip(unzippedOriginalDocx);
  		return unzippedOriginalDocx;
 diff --git a/node_modules/superdoc/dist/chunks/DocxZipper-ClmpqNO7.cjs b/node_modules/superdoc/dist/chunks/DocxZipper-ClmpqNO7.cjs
-index ec3156b..f896eb0 100644
+index ec3156b..c6dbbee 100644
 --- a/node_modules/superdoc/dist/chunks/DocxZipper-ClmpqNO7.cjs
 +++ b/node_modules/superdoc/dist/chunks/DocxZipper-ClmpqNO7.cjs
-@@ -303,6 +303,24 @@ var IMAGE_EXTS = new Set([
+@@ -303,6 +303,43 @@ var IMAGE_EXTS = new Set([
  	"svg",
  	"webp"
  ]);
@@ -410,10 +539,29 @@ index ec3156b..f896eb0 100644
 +	if (dotIdx <= 0 || dotIdx === filePath.length - 1) return false;
 +	return PRECOMPRESSED_MEDIA_EXTS.has(filePath.slice(dotIdx + 1).toLowerCase());
 +}
++const HEADER_REL_SUFFIX = "/relationships/header";
++const FOOTER_REL_SUFFIX = "/relationships/footer";
++const WORD_HEADER_FOOTER_XML_RE = /^word\/(header|footer)[^/]*\.xml$/i;
++const WORD_MEDIA_PREFIX_RE = /^word\/media\//i;
++const XML_EXTENSION_RE = /\.xml$/i;
++function classifyHeaderFooterPart(zipPath, relKindsByPart) {
++	if (!zipPath || zipPath.includes(".rels") || WORD_MEDIA_PREFIX_RE.test(zipPath) || !XML_EXTENSION_RE.test(zipPath)) {
++		return null;
++	}
++	const relKind = relKindsByPart.get(zipPath);
++	if (relKind) {
++		return relKind;
++	}
++	const match = WORD_HEADER_FOOTER_XML_RE.exec(zipPath);
++	if (match) {
++		return match[1].toLowerCase() === "header" ? "header" : "footer";
++	}
++	return null;
++}
  var MIME_TYPE_FOR_EXT = {
  	tif: "tiff",
  	jpg: "jpeg",
-@@ -314,6 +332,74 @@ var FONT_CONTENT_TYPES = {
+@@ -314,6 +351,74 @@ var FONT_CONTENT_TYPES = {
  	ttf: "application/x-font-ttf",
  	otf: "application/vnd.ms-opentype"
  };
@@ -488,7 +636,7 @@ index ec3156b..f896eb0 100644
  var DocxZipper = class {
  	constructor(params = {}) {
  		this.debug = params.debug || false;
-@@ -323,13 +409,116 @@ var DocxZipper = class {
+@@ -323,13 +428,116 @@ var DocxZipper = class {
  		this.mediaFiles = {};
  		this.fonts = {};
  		this.decryptedFileData = null;
@@ -607,7 +755,7 @@ index ec3156b..f896eb0 100644
  				return new Uint8Array(buf, 0, Math.min(n, buf.byteLength));
  			}
  		} catch {}
-@@ -346,40 +535,97 @@ var DocxZipper = class {
+@@ -346,40 +554,97 @@ var DocxZipper = class {
  			this.decryptedFileData = result.data;
  		}
  		const extractedFiles = await this.unzip(fileData);
@@ -731,7 +879,117 @@ index ec3156b..f896eb0 100644
  		return this.files;
  	}
  	getFileExtension(fileName) {
-@@ -588,22 +834,29 @@ var DocxZipper = class {
+@@ -473,12 +738,69 @@ var DocxZipper = class {
+ 			if (hasPartOverride(partName)) return;
+ 			typesString += `<Override PartName="${partName}" ContentType="${CUSTOM_XML_ITEM_PROPS_CONTENT_TYPE}" />`;
+ 		});
++		let relationshipsXml = updatedDocs["word/_rels/document.xml.rels"];
++		if (!relationshipsXml) {
++			if (fromJson) {
++				if (Array.isArray(docx.files)) {
++					relationshipsXml = docx.files.find((file) => file.name === "word/_rels/document.xml.rels")?.content;
++				} else {
++					relationshipsXml = docx.files?.["word/_rels/document.xml.rels"];
++				}
++			} else {
++				relationshipsXml = await docx.file("word/_rels/document.xml.rels")?.async("string");
++			}
++		}
++		const relKindsByPart = /* @__PURE__ */ new Map();
++		if (relationshipsXml) {
++			try {
++				(import_lib.xml2js(relationshipsXml, { compact: false }).elements?.find((el) => el.name === "Relationships"))?.elements?.forEach((rel) => {
++					const type = rel.attributes?.Type;
++					const target = rel.attributes?.Target;
++					if (!type || !target) {
++						return;
++					}
++					const isHeader = type.endsWith(HEADER_REL_SUFFIX);
++					const isFooter = type.endsWith(FOOTER_REL_SUFFIX);
++					if (!isHeader && !isFooter) {
++						return;
++					}
++					let sanitizedTarget = target.replace(/^\.\//, "");
++					if (sanitizedTarget.startsWith("../")) {
++						sanitizedTarget = sanitizedTarget.slice(3);
++					}
++					if (sanitizedTarget.startsWith("/")) {
++						sanitizedTarget = sanitizedTarget.slice(1);
++					}
++					const partName = sanitizedTarget.startsWith("word/") ? sanitizedTarget : `word/${sanitizedTarget}`;
++					if (
++						partName.includes(".rels")
++						|| WORD_MEDIA_PREFIX_RE.test(partName)
++						|| !XML_EXTENSION_RE.test(partName)
++						|| !hasFile(partName)
++					) {
++						return;
++					}
++					relKindsByPart.set(partName, isHeader ? "header" : "footer");
++					partNames.add(partName);
++				});
++			} catch (error) {
++				console.warn("Failed to parse document relationships while updating content types", error);
++			}
++		}
++		const addedHeaderFooterOverrides = /* @__PURE__ */ new Set();
+ 		partNames.forEach((name) => {
+-			if (name.includes(".rels")) return;
+-			if (!name.includes("header") && !name.includes("footer")) return;
+-			const hasExtensible = types.elements?.some((el) => el.name === "Override" && el.attributes.PartName === `/${name}`);
+-			const extendedDef = `<Override PartName="/${name}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${name.includes("header") ? "header" : "footer"}+xml"/>`;
+-			if (!hasExtensible) typesString += extendedDef;
++			if (!hasFile(name)) {
++				return;
++			}
++			const kind = classifyHeaderFooterPart(name, relKindsByPart);
++			if (!kind) {
++				return;
++			}
++			const partName = `/${name}`;
++			if (!hasPartOverride(partName) && !addedHeaderFooterOverrides.has(partName)) {
++				typesString += `<Override PartName="${partName}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${kind}+xml"/>`;
++				addedHeaderFooterOverrides.add(partName);
++			}
+ 		});
+ 		const staleOverridePartNames = require_constants.COMMENT_FILE_BASENAMES.map((name) => `/word/${name}`).filter((partName) => {
+ 			return !hasFile(partName.slice(1));
+@@ -498,34 +820,6 @@ var DocxZipper = class {
+ 			const overrideRegex = new RegExp(`\\s*<Override[^>]*PartName="${escapedPartName}"[^>]*/>`, "g");
+ 			updatedContentTypesXml = updatedContentTypesXml.replace(overrideRegex, "");
+ 		}
+-		let relationshipsXml = updatedDocs["word/_rels/document.xml.rels"];
+-		if (!relationshipsXml) if (fromJson) if (Array.isArray(docx.files)) relationshipsXml = docx.files.find((file) => file.name === "word/_rels/document.xml.rels")?.content;
+-		else relationshipsXml = docx.files?.["word/_rels/document.xml.rels"];
+-		else relationshipsXml = await docx.file("word/_rels/document.xml.rels")?.async("string");
+-		if (relationshipsXml) try {
+-			(import_lib.xml2js(relationshipsXml, { compact: false }).elements?.find((el) => el.name === "Relationships"))?.elements?.forEach((rel) => {
+-				const type = rel.attributes?.Type;
+-				const target = rel.attributes?.Target;
+-				if (!type || !target) return;
+-				const isHeader = type.includes("/header");
+-				const isFooter = type.includes("/footer");
+-				if (!isHeader && !isFooter) return;
+-				let sanitizedTarget = target.replace(/^\.\//, "");
+-				if (sanitizedTarget.startsWith("../")) sanitizedTarget = sanitizedTarget.slice(3);
+-				if (sanitizedTarget.startsWith("/")) sanitizedTarget = sanitizedTarget.slice(1);
+-				const partName = sanitizedTarget.startsWith("word/") ? sanitizedTarget : `word/${sanitizedTarget}`;
+-				partNames.add(partName);
+-			});
+-		} catch (error) {
+-			console.warn("Failed to parse document relationships while updating content types", error);
+-		}
+-		partNames.forEach((name) => {
+-			if (name.includes(".rels")) return;
+-			if (!name.includes("header") && !name.includes("footer")) return;
+-			if (updatedContentTypesXml.includes(`PartName="/${name}"`)) return;
+-			const extendedDef = `<Override PartName="/${name}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${name.includes("header") ? "header" : "footer"}+xml"/>`;
+-			updatedContentTypesXml = updatedContentTypesXml.replace("</Types>", `${extendedDef}</Types>`);
+-		});
+ 		if (relationshipsXml) {
+ 			const reconciledRels = reconcileDocumentRelationships(relationshipsXml, hasFile);
+ 			if (reconciledRels !== relationshipsXml) if (fromJson) updatedDocs["word/_rels/document.xml.rels"] = reconciledRels;
+@@ -588,22 +882,29 @@ var DocxZipper = class {
  	}
  	async exportFromOriginalFile(originalDocxFile, updatedDocs, media, fonts) {
  		const unzippedOriginalDocx = await this.unzip(originalDocxFile);

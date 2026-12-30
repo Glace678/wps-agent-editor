@@ -397,6 +397,30 @@ function reconcileDocumentRelationships(
   return relsXml.replace(/<\/(?:\w+:)?Relationships>/, (closing) => `${additions}${closing}`)
 }
 
+const HEADER_REL_SUFFIX = '/relationships/header'
+const FOOTER_REL_SUFFIX = '/relationships/footer'
+const WORD_HEADER_FOOTER_XML_RE = /^word\/(header|footer)[^/]*\.xml$/i
+const WORD_MEDIA_PREFIX_RE = /^word\/media\//i
+const XML_EXTENSION_RE = /\.xml$/i
+
+export function classifyHeaderFooterPart(
+  zipPath: string,
+  relKindsByPart: ReadonlyMap<string, 'header' | 'footer'>,
+): 'header' | 'footer' | null {
+  if (!zipPath || zipPath.includes('.rels') || WORD_MEDIA_PREFIX_RE.test(zipPath) || !XML_EXTENSION_RE.test(zipPath)) {
+    return null
+  }
+  const relKind = relKindsByPart.get(zipPath)
+  if (relKind) {
+    return relKind
+  }
+  const match = WORD_HEADER_FOOTER_XML_RE.exec(zipPath)
+  if (match) {
+    return match[1].toLowerCase() === 'header' ? 'header' : 'footer'
+  }
+  return null
+}
+
 async function updateContentTypesInZip(
   zip: JSZip,
   media: Record<string, ArrayBuffer>,
@@ -511,16 +535,59 @@ async function updateContentTypesInZip(
     }
   }
 
+  let relationshipsXml = updatedDocs['word/_rels/document.xml.rels'] ?? undefined
+  if (!relationshipsXml) {
+    const relsEntry = zip.file('word/_rels/document.xml.rels')
+    if (relsEntry) {
+      relationshipsXml = await relsEntry.async('string')
+    }
+  }
+
+  const relKindsByPart = new Map<string, 'header' | 'footer'>()
+  if (relationshipsXml) {
+    const rels = parseFlatOpcElements(relationshipsXml, new Set(['Relationship']))
+    for (const rel of rels) {
+      const type = rel.attributes.Type
+      const target = rel.attributes.Target
+      if (!type || !target) {
+        continue
+      }
+      const isHeader = type.endsWith(HEADER_REL_SUFFIX)
+      const isFooter = type.endsWith(FOOTER_REL_SUFFIX)
+      if (!isHeader && !isFooter) {
+        continue
+      }
+      let sanitized = target.replace(/^\.\//, '')
+      if (sanitized.startsWith('../')) {
+        sanitized = sanitized.slice(3)
+      }
+      if (sanitized.startsWith('/')) {
+        sanitized = sanitized.slice(1)
+      }
+      const normalized = sanitized.startsWith('word/') ? sanitized : `word/${sanitized}`
+      if (
+        normalized.includes('.rels')
+        || WORD_MEDIA_PREFIX_RE.test(normalized)
+        || !XML_EXTENSION_RE.test(normalized)
+        || !hasFile(normalized)
+      ) {
+        continue
+      }
+      relKindsByPart.set(normalized, isHeader ? 'header' : 'footer')
+      partNames.add(normalized)
+    }
+  }
+
   for (const name of partNames) {
-    if (name.includes('.rels')) {
+    if (!hasFile(name)) {
       continue
     }
-    if (!name.includes('header') && !name.includes('footer')) {
+    const kind = classifyHeaderFooterPart(name, relKindsByPart)
+    if (!kind) {
       continue
     }
     const partName = `/${name}`
     if (!overridePartNames.has(partName)) {
-      const kind = name.includes('header') ? 'header' : 'footer'
       typesString += `<Override PartName="${partName}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${kind}+xml"/>`
       overridePartNames.add(partName)
     }
@@ -558,53 +625,6 @@ async function updateContentTypesInZip(
     const escapedPartName = partName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     const overrideRegex = new RegExp(`\\s*<Override[^>]*PartName="${escapedPartName}"[^>]*/>`, 'g')
     updatedContentTypesXml = updatedContentTypesXml.replace(overrideRegex, '')
-  }
-
-  let relationshipsXml = updatedDocs['word/_rels/document.xml.rels'] ?? undefined
-  if (!relationshipsXml) {
-    const relsEntry = zip.file('word/_rels/document.xml.rels')
-    if (relsEntry) {
-      relationshipsXml = await relsEntry.async('string')
-    }
-  }
-
-  if (relationshipsXml) {
-    const rels = parseFlatOpcElements(relationshipsXml, new Set(['Relationship']))
-    for (const rel of rels) {
-      const type = rel.attributes.Type
-      const target = rel.attributes.Target
-      if (!type || !target) {
-        continue
-      }
-      if (!type.includes('/header') && !type.includes('/footer')) {
-        continue
-      }
-      let sanitized = target.replace(/^\.\//, '')
-      if (sanitized.startsWith('../')) {
-        sanitized = sanitized.slice(3)
-      }
-      if (sanitized.startsWith('/')) {
-        sanitized = sanitized.slice(1)
-      }
-      const normalized = sanitized.startsWith('word/') ? sanitized : `word/${sanitized}`
-      partNames.add(normalized)
-    }
-  }
-
-  for (const name of partNames) {
-    if (name.includes('.rels')) {
-      continue
-    }
-    if (!name.includes('header') && !name.includes('footer')) {
-      continue
-    }
-    if (updatedContentTypesXml.includes(`PartName="/${name}"`)) {
-      continue
-    }
-    const kind = name.includes('header') ? 'header' : 'footer'
-    const extendedDef =
-      `<Override PartName="/${name}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${kind}+xml"/>`
-    updatedContentTypesXml = updatedContentTypesXml.replace('</Types>', `${extendedDef}</Types>`)
   }
 
   if (relationshipsXml) {
@@ -764,7 +784,7 @@ function preserveExistingEntryCompression(zip: JSZip): void {
   })
 }
 
-async function handleExportRequest(request: WordExportWorkerRequest): Promise<ArrayBuffer> {
+export async function handleExportRequest(request: WordExportWorkerRequest): Promise<ArrayBuffer> {
   const stripSdSpaceSet = new Set(request.stripSdSpacePaths)
   const updatedDocs: Record<string, string | null> = { ...request.rawUpdatedDocs }
 
@@ -842,20 +862,22 @@ async function handleExportRequest(request: WordExportWorkerRequest): Promise<Ar
   })
 }
 
-const workerScope = self as unknown as {
-  onmessage: ((event: MessageEvent<WordExportWorkerRequest>) => void) | null
-  postMessage: (message: WordExportWorkerResponse, transfer?: Transferable[]) => void
-}
+if (typeof self !== 'undefined') {
+  const workerScope = self as unknown as {
+    onmessage: ((event: MessageEvent<WordExportWorkerRequest>) => void) | null
+    postMessage: (message: WordExportWorkerResponse, transfer?: Transferable[]) => void
+  }
 
-workerScope.onmessage = (event: MessageEvent<WordExportWorkerRequest>) => {
-  const request = event.data
-  handleExportRequest(request).then(
-    (buffer) => {
-      workerScope.postMessage({ id: request.id, ok: true, buffer }, [buffer])
-    },
-    (error: unknown) => {
-      const message = error instanceof Error ? error.message : String(error)
-      workerScope.postMessage({ id: request.id, ok: false, error: message })
-    },
-  )
+  workerScope.onmessage = (event: MessageEvent<WordExportWorkerRequest>) => {
+    const request = event.data
+    handleExportRequest(request).then(
+      (buffer) => {
+        workerScope.postMessage({ id: request.id, ok: true, buffer }, [buffer])
+      },
+      (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error)
+        workerScope.postMessage({ id: request.id, ok: false, error: message })
+      },
+    )
+  }
 }
