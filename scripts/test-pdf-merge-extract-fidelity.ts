@@ -7,7 +7,7 @@ import {
   type OpenDocumentState,
 } from '../src/lightweight-office/pdf/mupdf-engine'
 import { listAnnotations, mutationResult, openResult } from '../src/lightweight-office/pdf/mupdf-annotations'
-import { extractPages, extractPagesFromBuffer, saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
+import { extractPages, extractPagesFromBuffer, loadPageLinks, saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
 import {
   createImageAnnotation,
   deleteAnnotation,
@@ -1348,6 +1348,413 @@ function testMergeEncryptionAndPermissionGates(): void {
   }
 }
 
+function buildLinkedPagesWithWidgetPdf(): ArrayBuffer {
+  return withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const font = own(doc.addSimpleFont(own(new mupdf.Font('Helvetica'))))
+    const pageLabels = ['AlphaSecret-P1', 'BetaSecret-P2', 'GammaSecret-P3']
+    const pageRefs: Array<InstanceType<typeof mupdf.PDFObject>> = []
+
+    for (const label of pageLabels) {
+      const page = own(
+        doc.addPage(
+          [0, 0, 300, 400],
+          0,
+          { Font: { F1: font } },
+          `BT /F1 14 Tf 36 340 Td (${label}) Tj ET`,
+        ),
+      )
+      doc.insertPage(-1, page)
+      pageRefs.push(own(doc.findPage(pageRefs.length)))
+    }
+
+    const makeRect = (x0: number, y0: number, x1: number, y1: number) => {
+      const arr = own(doc.newArray())
+      arr.push(own(doc.newInteger(x0)))
+      arr.push(own(doc.newInteger(y0)))
+      arr.push(own(doc.newInteger(x1)))
+      arr.push(own(doc.newInteger(y1)))
+      return arr
+    }
+
+    const page0Annots = own(doc.newArray())
+
+    // 1. /Link with explicit /Dest pointing to page 1.
+    const linkDestP1 = own(doc.addObject(own(doc.newDictionary())))
+    linkDestP1.put('Type', own(doc.newName('Annot')))
+    linkDestP1.put('Subtype', own(doc.newName('Link')))
+    linkDestP1.put('Rect', makeRect(20, 280, 120, 300))
+    const destP1 = own(doc.newArray())
+    destP1.push(pageRefs[1]!)
+    destP1.push(own(doc.newName('Fit')))
+    linkDestP1.put('Dest', destP1)
+    linkDestP1.put('P', pageRefs[0]!)
+    page0Annots.push(linkDestP1)
+
+    // 2. /Link with explicit /Dest pointing to page 2 with /XYZ params.
+    const linkDestP2 = own(doc.addObject(own(doc.newDictionary())))
+    linkDestP2.put('Type', own(doc.newName('Annot')))
+    linkDestP2.put('Subtype', own(doc.newName('Link')))
+    linkDestP2.put('Rect', makeRect(20, 250, 120, 270))
+    const destP2 = own(doc.newArray())
+    destP2.push(pageRefs[2]!)
+    destP2.push(own(doc.newName('XYZ')))
+    destP2.push(own(doc.newInteger(10)))
+    destP2.push(own(doc.newInteger(350)))
+    destP2.push(own(doc.newNull()))
+    linkDestP2.put('Dest', destP2)
+    linkDestP2.put('P', pageRefs[0]!)
+    page0Annots.push(linkDestP2)
+
+    // 3. /Link with /A << /S /GoTo /D [page2Ref /Fit] >>.
+    const linkGoToP2 = own(doc.addObject(own(doc.newDictionary())))
+    linkGoToP2.put('Type', own(doc.newName('Annot')))
+    linkGoToP2.put('Subtype', own(doc.newName('Link')))
+    linkGoToP2.put('Rect', makeRect(20, 220, 120, 240))
+    const gotoP2Action = own(doc.newDictionary())
+    gotoP2Action.put('Type', own(doc.newName('Action')))
+    gotoP2Action.put('S', own(doc.newName('GoTo')))
+    const gotoP2Dest = own(doc.newArray())
+    gotoP2Dest.push(pageRefs[2]!)
+    gotoP2Dest.push(own(doc.newName('Fit')))
+    gotoP2Action.put('D', gotoP2Dest)
+    linkGoToP2.put('A', gotoP2Action)
+    linkGoToP2.put('P', pageRefs[0]!)
+    page0Annots.push(linkGoToP2)
+
+    // 4. /Link with named destination pointing to page 2 via /Root /Dests.
+    const linkNamedP2 = own(doc.addObject(own(doc.newDictionary())))
+    linkNamedP2.put('Type', own(doc.newName('Annot')))
+    linkNamedP2.put('Subtype', own(doc.newName('Link')))
+    linkNamedP2.put('Rect', makeRect(20, 190, 120, 210))
+    linkNamedP2.put('Dest', own(doc.newString('JumpToGamma')))
+    linkNamedP2.put('P', pageRefs[0]!)
+    page0Annots.push(linkNamedP2)
+
+    // 5. /Link with external /URI action.
+    const linkUri = own(doc.addObject(own(doc.newDictionary())))
+    linkUri.put('Type', own(doc.newName('Annot')))
+    linkUri.put('Subtype', own(doc.newName('Link')))
+    linkUri.put('Rect', makeRect(20, 160, 120, 180))
+    const uriAction = own(doc.newDictionary())
+    uriAction.put('Type', own(doc.newName('Action')))
+    uriAction.put('S', own(doc.newName('URI')))
+    uriAction.put('URI', own(doc.newString('https://example.com/docs')))
+    linkUri.put('A', uriAction)
+    linkUri.put('P', pageRefs[0]!)
+    page0Annots.push(linkUri)
+
+    // 6. /Widget with /A /GoTo pointing to page 1 and /AA /D /GoTo pointing to page 2.
+    const navWidget = own(doc.addObject(own(doc.newDictionary())))
+    navWidget.put('Type', own(doc.newName('Annot')))
+    navWidget.put('Subtype', own(doc.newName('Widget')))
+    navWidget.put('FT', own(doc.newName('Btn')))
+    navWidget.put('T', own(doc.newString('NavButton')))
+    navWidget.put('Rect', makeRect(20, 120, 120, 145))
+    const widgetAction = own(doc.newDictionary())
+    widgetAction.put('S', own(doc.newName('GoTo')))
+    const widgetDest = own(doc.newArray())
+    widgetDest.push(pageRefs[1]!)
+    widgetDest.push(own(doc.newName('Fit')))
+    widgetAction.put('D', widgetDest)
+    navWidget.put('A', widgetAction)
+    const widgetAa = own(doc.newDictionary())
+    const widgetAaDown = own(doc.newDictionary())
+    widgetAaDown.put('S', own(doc.newName('GoTo')))
+    const widgetAaDest = own(doc.newArray())
+    widgetAaDest.push(pageRefs[2]!)
+    widgetAaDest.push(own(doc.newName('Fit')))
+    widgetAaDown.put('D', widgetAaDest)
+    widgetAa.put('D', widgetAaDown)
+    navWidget.put('AA', widgetAa)
+    navWidget.put('P', pageRefs[0]!)
+    page0Annots.push(navWidget)
+
+    pageRefs[0]!.put('Annots', page0Annots)
+
+    const root = own(doc.getTrailer().get('Root'))
+    const destsDict = own(doc.newDictionary())
+    const namedGammaDest = own(doc.newArray())
+    namedGammaDest.push(pageRefs[2]!)
+    namedGammaDest.push(own(doc.newName('Fit')))
+    destsDict.put('JumpToGamma', namedGammaDest)
+    root.put('Dests', destsDict)
+
+    const acroForm = own(doc.addObject(own(doc.newDictionary())))
+    const fields = own(doc.newArray())
+    fields.push(navWidget)
+    acroForm.put('Fields', fields)
+    root.put('AcroForm', acroForm)
+
+    const buf = own(doc.saveToBuffer(''))
+    return Uint8Array.from(buf.asUint8Array()).buffer
+  })
+}
+
+function testAnnotationDestinationAndActionRewriting(): void {
+  const linkedPdf = buildLinkedPagesWithWidgetPdf()
+
+  // (a) Single-page extract [0] via both extractPages and extractPagesFromBuffer:
+  //     unexported pages 1 & 2 must not leak, /Type /Page count must be 1, external /URI kept,
+  //     empty-shell internal /Links dropped, and /Widget preserved with pruned /A & /AA.
+  const assertSinglePageLinkExtract = (exportedBytes: ArrayBuffer, label: string): void => {
+    const reopenedState = openState(exportedBytes, label)
+    try {
+      assert.equal(reopenedState.document.countPages(), 1, `${label}: logical page count must be 1`)
+      const xrefCheck = inspectXrefPagesAndLeaks(
+        reopenedState.document,
+        exportedBytes,
+        ['BetaSecret-P2', 'GammaSecret-P3'],
+      )
+      assert.equal(xrefCheck.pageObjectCount, 1, `${label}: /Type /Page count must be strictly 1`)
+      assert.deepEqual(xrefCheck.leakedTexts, [], `${label}: unexported page text must not leak`)
+
+      const links = loadPageLinks(reopenedState, 0)
+      assert.equal(links.length, 1, `${label}: only the external /URI link should survive`)
+      assert.equal(links[0]!.kind, 'external', `${label}: surviving link must be external`)
+      if (links[0]!.kind === 'external') {
+        assert.equal(links[0]!.url, 'https://example.com/docs', `${label}: external URI must match`)
+      }
+
+      withPdfHandles((own) => {
+        const page0 = own(reopenedState.document.findPage(0))
+        const annots = own(page0.get('Annots'))
+        assert.equal(annots.isArray(), true, `${label}: page 0 /Annots must exist`)
+        assert.equal(annots.length, 2, `${label}: only external /Link and /Widget must remain in /Annots`)
+
+        let foundWidget = false
+        for (let i = 0; i < annots.length; i += 1) {
+          const annot = own(annots.get(i))
+          const subtype = own(annot.get('Subtype'))
+          if (subtype.isName() && subtype.asName() === 'Widget') {
+            foundWidget = true
+            assert.equal(own(annot.get('T')).asString(), 'NavButton', `${label}: Widget /T must match`)
+            assert.equal(own(annot.get('A')).isNull(), true, `${label}: Widget pruned /A must be removed`)
+            assert.equal(own(annot.get('AA')).isNull(), true, `${label}: Widget pruned /AA must be removed`)
+          }
+        }
+        assert.equal(foundWidget, true, `${label}: /Widget must be preserved`)
+
+        const root = own(own(reopenedState.document.getTrailer()).get('Root'))
+        const acroForm = own(root.get('AcroForm'))
+        assert.equal(acroForm.isDictionary(), true, `${label}: /AcroForm must be rebuilt`)
+        const fields = own(acroForm.get('Fields'))
+        assert.equal(fields.isArray() && fields.length === 1, true, `${label}: /AcroForm /Fields must keep NavButton`)
+      })
+    } finally {
+      destroyState(reopenedState)
+    }
+  }
+
+  const srcState = openState(linkedPdf, 'linked-src')
+  try {
+    const singleFromState = extractPages(srcState, [0])
+    assertSinglePageLinkExtract(singleFromState.data, 'linked-extractPages([0])')
+
+    const singleFromBuffer = extractPagesFromBuffer(linkedPdf, [0])
+    assertSinglePageLinkExtract(singleFromBuffer.data, 'linked-extractPagesFromBuffer([0])')
+
+    // (b) Non-contiguous extract [0, 2]:
+    //     page 1 must not leak, and internal links to original page 2 must remap to pageIndex: 1.
+    const twoPageOut = extractPages(srcState, [0, 2])
+    const twoPageState = openState(twoPageOut.data, 'linked-extractPages([0,2])')
+    try {
+      assert.equal(twoPageState.document.countPages(), 2, 'extract [0, 2] must have 2 pages')
+      const xrefCheck = inspectXrefPagesAndLeaks(
+        twoPageState.document,
+        twoPageOut.data,
+        ['BetaSecret-P2'],
+      )
+      assert.equal(xrefCheck.pageObjectCount, 2, 'extract [0, 2] must have strictly 2 /Type /Page objects')
+      assert.deepEqual(xrefCheck.leakedTexts, [], 'extract [0, 2] must not leak page 1 text')
+
+      const links = loadPageLinks(twoPageState, 0)
+      const internalTargets = links
+        .filter((link): link is Extract<typeof link, { kind: 'internal' }> => link.kind === 'internal')
+        .map((link) => link.pageIndex)
+      const externalUrls = links
+        .filter((link): link is Extract<typeof link, { kind: 'external' }> => link.kind === 'external')
+        .map((link) => link.url)
+
+      assert.deepEqual(externalUrls, ['https://example.com/docs'], 'extract [0, 2] must preserve external URI')
+      assert.deepEqual(
+        internalTargets,
+        [1, 1, 1],
+        'extract [0, 2] must remap /Dest, /A /GoTo, and named destination pointing to page 2 -> pageIndex 1',
+      )
+
+      // Widget /A (to page 1) must be pruned, while /AA /D (to page 2) must point to dest page 1.
+      withPdfHandles((own) => {
+        const page0 = own(twoPageState.document.findPage(0))
+        const page1Indirect = own(twoPageState.document.findPage(1)).asIndirect()
+        const annots = own(page0.get('Annots'))
+        let checkedWidget = false
+        for (let i = 0; i < annots.length; i += 1) {
+          const annot = own(annots.get(i))
+          const subtype = own(annot.get('Subtype'))
+          if (subtype.isName() && subtype.asName() === 'Widget') {
+            checkedWidget = true
+            assert.equal(own(annot.get('A')).isNull(), true, 'Widget /A to unexported page 1 must be pruned')
+            const aa = own(annot.get('AA'))
+            assert.equal(aa.isDictionary(), true, 'Widget /AA must be retained for exported page 2 target')
+            const downAction = own(aa.get('D'))
+            const downDest = own(downAction.get('D'))
+            assert.equal(downDest.isArray(), true, 'Widget /AA /D /D must be an array')
+            assert.equal(
+              own(downDest.get(0)).asIndirect(),
+              page1Indirect,
+              'Widget /AA /D must remap to destination page 1 indirect ref',
+            )
+          }
+        }
+        assert.equal(checkedWidget, true, 'Widget must be present in extract [0, 2]')
+      })
+    } finally {
+      destroyState(twoPageState)
+    }
+  } finally {
+    destroyState(srcState)
+  }
+
+  // (c) mergePdf: merge 3-page linked source into 1-page base document, save & reopen.
+  //     /Type /Page count must be strictly 4 (not 7), and internal links must offset to 2 and 3.
+  const baseBytes = createMultiPagePdf(['BaseDoc-P0'])
+  const baseState = openState(baseBytes, 'merge-linked-base')
+  let mergedSavedBytes: ArrayBuffer
+  try {
+    withOperation(baseState, 'Merge linked PDF', () => {
+      mergePdf(baseState, linkedPdf)
+    })
+    mergedSavedBytes = saveDocument(baseState).data
+  } finally {
+    destroyState(baseState)
+  }
+
+  const mergedReopened = openState(mergedSavedBytes, 'merge-linked-reopened')
+  try {
+    assert.equal(mergedReopened.document.countPages(), 4, 'merged PDF must have 4 logical pages')
+    const xrefCheck = inspectXrefPagesAndLeaks(mergedReopened.document, mergedSavedBytes, [])
+    assert.equal(xrefCheck.pageObjectCount, 4, 'merged PDF must have strictly 4 /Type /Page objects (no duplicates)')
+
+    const mergedPage1Links = loadPageLinks(mergedReopened, 1)
+    const internalTargets = mergedPage1Links
+      .filter((link): link is Extract<typeof link, { kind: 'internal' }> => link.kind === 'internal')
+      .map((link) => link.pageIndex)
+      .sort((a, b) => a - b)
+    const externalUrls = mergedPage1Links
+      .filter((link): link is Extract<typeof link, { kind: 'external' }> => link.kind === 'external')
+      .map((link) => link.url)
+
+    assert.deepEqual(externalUrls, ['https://example.com/docs'], 'merged PDF must preserve external URI')
+    assert.deepEqual(
+      internalTargets,
+      [2, 3, 3, 3],
+      'merged PDF internal links must offset to pageIndex 2 and 3 instead of degrading to 0',
+    )
+  } finally {
+    destroyState(mergedReopened)
+  }
+
+  // (d) Cyclic /Next action chain must terminate cleanly without infinite loop or crash.
+  const cyclicPdf = withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const font = own(doc.addSimpleFont(own(new mupdf.Font('Helvetica'))))
+    for (const label of ['CycleKeep-P0', 'CycleDrop-P1']) {
+      const page = own(
+        doc.addPage(
+          [0, 0, 300, 400],
+          0,
+          { Font: { F1: font } },
+          `BT /F1 14 Tf 36 340 Td (${label}) Tj ET`,
+        ),
+      )
+      doc.insertPage(-1, page)
+    }
+    const page0 = own(doc.findPage(0))
+    const page1 = own(doc.findPage(1))
+
+    // Mutual cycle: actionA (GoTo page 0) -> /Next actionB (URI) -> /Next actionA.
+    const actionA = own(doc.addObject(own(doc.newDictionary())))
+    const actionB = own(doc.addObject(own(doc.newDictionary())))
+    actionA.put('Type', own(doc.newName('Action')))
+    actionA.put('S', own(doc.newName('GoTo')))
+    const destA = own(doc.newArray())
+    destA.push(page0)
+    destA.push(own(doc.newName('Fit')))
+    actionA.put('D', destA)
+    actionA.put('Next', actionB)
+
+    actionB.put('Type', own(doc.newName('Action')))
+    actionB.put('S', own(doc.newName('URI')))
+    actionB.put('URI', own(doc.newString('https://example.com/cycle')))
+    actionB.put('Next', actionA)
+
+    // Self-loop GoTo pointing to unexported page 1.
+    const selfLoopAction = own(doc.addObject(own(doc.newDictionary())))
+    selfLoopAction.put('S', own(doc.newName('GoTo')))
+    const destUnexported = own(doc.newArray())
+    destUnexported.push(page1)
+    destUnexported.push(own(doc.newName('Fit')))
+    selfLoopAction.put('D', destUnexported)
+    selfLoopAction.put('Next', selfLoopAction)
+
+    const rect1 = own(doc.newArray())
+    rect1.push(own(doc.newInteger(20)))
+    rect1.push(own(doc.newInteger(200)))
+    rect1.push(own(doc.newInteger(120)))
+    rect1.push(own(doc.newInteger(220)))
+    const link1 = own(doc.addObject(own(doc.newDictionary())))
+    link1.put('Type', own(doc.newName('Annot')))
+    link1.put('Subtype', own(doc.newName('Link')))
+    link1.put('Rect', rect1)
+    link1.put('A', actionA)
+    link1.put('P', page0)
+
+    const rect2 = own(doc.newArray())
+    rect2.push(own(doc.newInteger(20)))
+    rect2.push(own(doc.newInteger(160)))
+    rect2.push(own(doc.newInteger(120)))
+    rect2.push(own(doc.newInteger(180)))
+    const link2 = own(doc.addObject(own(doc.newDictionary())))
+    link2.put('Type', own(doc.newName('Annot')))
+    link2.put('Subtype', own(doc.newName('Link')))
+    link2.put('Rect', rect2)
+    link2.put('A', selfLoopAction)
+    link2.put('P', page0)
+
+    const annots = own(doc.newArray())
+    annots.push(link1)
+    annots.push(link2)
+    page0.put('Annots', annots)
+
+    const buf = own(doc.saveToBuffer(''))
+    return Uint8Array.from(buf.asUint8Array()).buffer
+  })
+
+  const cyclicBufOut = extractPagesFromBuffer(cyclicPdf, [0])
+  withPdfHandles((own) => {
+    const reopened = own(new mupdf.PDFDocument(new Uint8Array(cyclicBufOut.data)))
+    assert.equal(reopened.countPages(), 1, 'cyclic /Next buffer extract must produce 1 page')
+    const xrefCheck = inspectXrefPagesAndLeaks(reopened, cyclicBufOut.data, ['CycleDrop-P1'])
+    assert.equal(xrefCheck.pageObjectCount, 1, 'cyclic /Next buffer extract must have strictly 1 /Type /Page')
+    assert.deepEqual(xrefCheck.leakedTexts, [], 'cyclic /Next buffer extract must not leak page 1 text')
+  })
+
+  const cyclicState = openState(cyclicPdf, 'cyclic-next-state')
+  try {
+    const cyclicStateOut = extractPages(cyclicState, [0])
+    withPdfHandles((own) => {
+      const reopened = own(new mupdf.PDFDocument(new Uint8Array(cyclicStateOut.data)))
+      assert.equal(reopened.countPages(), 1, 'cyclic /Next state extract must produce 1 page')
+      const xrefCheck = inspectXrefPagesAndLeaks(reopened, cyclicStateOut.data, ['CycleDrop-P1'])
+      assert.equal(xrefCheck.pageObjectCount, 1, 'cyclic /Next state extract must have strictly 1 /Type /Page')
+      assert.deepEqual(xrefCheck.leakedTexts, [], 'cyclic /Next state extract must not leak page 1 text')
+    })
+  } finally {
+    destroyState(cyclicState)
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   testMergeFidelityAndUndoRedo()
@@ -1357,6 +1764,7 @@ async function main(): Promise<void> {
   testEncryptedExtractPagesFidelity()
   testEphemeralExtractPagesFidelity()
   testCrossPageWidgetLeakAndStructurePreservation()
+  testAnnotationDestinationAndActionRewriting()
   console.log('PDF merge/extract annotation & encryption fidelity tests passed.')
 }
 
