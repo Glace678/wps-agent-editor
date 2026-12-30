@@ -70,6 +70,21 @@ function isRecord(value: unknown): value is UnknownRecord {
 // must not import the lightweight-office layer.
 const MAX_PNG_DATA_URL_BYTES = 25 * 1024 * 1024
 
+let inFlightNativeFileDialogCount = 0
+
+export function hasActiveNativeFileDialog(): boolean {
+  return inFlightNativeFileDialogCount > 0
+}
+
+async function withNativeFileDialogTracking<T>(run: () => Promise<T>): Promise<T> {
+  inFlightNativeFileDialogCount += 1
+  try {
+    return await run()
+  } finally {
+    inFlightNativeFileDialogCount = Math.max(0, inFlightNativeFileDialogCount - 1)
+  }
+}
+
 async function invokeDesktop<T>(
   command: string,
   args: InvokeBody | undefined,
@@ -352,39 +367,44 @@ const files: FilesApi = {
     })
   },
   async selectFolder() {
-    const value = await invokeDesktop<unknown>(
-      DESKTOP_COMMANDS.files.selectFolder,
-      undefined,
-    )
-    return optionalGrantedPath(value, 'files.selectFolder')
+    return withNativeFileDialogTracking(async () => {
+      const value = await invokeDesktop<unknown>(
+        DESKTOP_COMMANDS.files.selectFolder,
+        undefined,
+      )
+      return optionalGrantedPath(value, 'files.selectFolder')
+    })
   },
   async selectFile(kind) {
-    const value = await invokeDesktop<unknown>(
-      DESKTOP_COMMANDS.files.selectFile,
-      kind ? { kind } : undefined,
-    )
-    return optionalGrantedPath(value, 'files.selectFile')
+    return withNativeFileDialogTracking(async () => {
+      const value = await invokeDesktop<unknown>(
+        DESKTOP_COMMANDS.files.selectFile,
+        kind ? { kind } : undefined,
+      )
+      return optionalGrantedPath(value, 'files.selectFile')
+    })
   },
   async selectAttachments() {
-    const values = await invokeDesktop<unknown[]>(
-      DESKTOP_COMMANDS.files.selectAttachments,
-      undefined,
-    )
-    return values.map((value) => grantedPath(value, 'files.selectAttachments'))
+    return withNativeFileDialogTracking(async () => {
+      const values = await invokeDesktop<unknown[]>(
+        DESKTOP_COMMANDS.files.selectAttachments,
+        undefined,
+      )
+      return values.map((value) => grantedPath(value, 'files.selectAttachments'))
+    })
   },
   async selectSaveFile(defaultName, filters) {
-    const hasFilters = Boolean(filters && filters.length > 0)
-    const value = await invokeDesktop<unknown>(
-      DESKTOP_COMMANDS.files.selectSaveFile,
-      defaultName && hasFilters
-        ? { defaultName, filters }
-        : defaultName
-          ? { defaultName }
-          : hasFilters
-            ? { filters }
-            : undefined,
-    )
-    return optionalGrantedPath(value, 'files.selectSaveFile', 'document')
+    return withNativeFileDialogTracking(async () => {
+      const hasFilters = Boolean(filters && filters.length > 0)
+      const value = await invokeDesktop<unknown>(
+        DESKTOP_COMMANDS.files.selectSaveFile,
+        {
+          defaultName: defaultName || undefined,
+          filters: hasFilters ? filters : undefined,
+        },
+      )
+      return optionalGrantedPath(value, 'files.selectSaveFile', 'document')
+    })
   },
   async stat(filePath) {
     const value = await invokeDesktop<unknown>(DESKTOP_COMMANDS.files.stat, accessArgs(filePath))

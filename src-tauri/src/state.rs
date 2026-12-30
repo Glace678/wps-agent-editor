@@ -653,6 +653,15 @@ impl AppState {
         self.files.cancel_window_search(window_label);
     }
 
+    /// Acquire an exclusive per-window RAII lease for an in-flight native file
+    /// dialog. Returns `None` when `label` already has a native file dialog open.
+    pub(crate) fn try_acquire_file_dialog_lease(
+        &self,
+        label: &str,
+    ) -> Option<crate::window_guard::FileDialogLease<'_>> {
+        crate::window_guard::FileDialogLease::try_acquire(&self.window_guard, label)
+    }
+
     pub fn revoke_window(&self, window_label: &str) {
         {
             let mut fence = self.window_lifecycle.lock();

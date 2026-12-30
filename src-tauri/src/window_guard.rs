@@ -50,11 +50,48 @@ pub(crate) struct WindowGuard {
     /// oldest, used to route external opens and non-key menu actions when no
     /// window is instantaneously focused.
     focus_mru: Vec<String>,
+    /// Per-window active native file dialog lease token (`window_label -> token`)
+    /// preventing concurrent stacked file dialogs within the same window.
+    active_file_dialogs: HashMap<String, u64>,
+    /// Monotonically increasing generation token for file dialog leases so a
+    /// delayed release from a superseded dialog can never clear a newer lease.
+    next_file_dialog_token: u64,
     /// Set once a guarded quit/restart (or headless smoke mode) has been
     /// approved to terminate the process so `RunEvent::ExitRequested` lets
     /// `app.exit(0)` or `app.request_restart()` proceed without recursion.
     exit_approved: bool,
     quit: QuitGuard,
+}
+
+/// RAII lease guarding a single in-flight native file dialog for a window.
+/// Releases the matching `(label, token)` slot on drop regardless of whether
+/// the dialog completed, was cancelled, panicked, or had its future dropped.
+pub(crate) struct FileDialogLease<'a> {
+    guard: &'a parking_lot::Mutex<WindowGuard>,
+    label: String,
+    token: u64,
+}
+
+impl<'a> FileDialogLease<'a> {
+    pub(crate) fn try_acquire(
+        guard: &'a parking_lot::Mutex<WindowGuard>,
+        label: &str,
+    ) -> Option<Self> {
+        let token = guard.lock().try_acquire_file_dialog(label)?;
+        Some(Self {
+            guard,
+            label: label.to_owned(),
+            token,
+        })
+    }
+}
+
+impl Drop for FileDialogLease<'_> {
+    fn drop(&mut self) {
+        self.guard
+            .lock()
+            .release_file_dialog(&self.label, self.token);
+    }
 }
 
 #[derive(Default)]
@@ -380,6 +417,26 @@ impl WindowGuard {
         self.occluded_windows.clone()
     }
 
+    /// Acquire an exclusive in-flight native file dialog lease for `label`.
+    /// Returns `None` if `label` already has a native file dialog open.
+    pub(crate) fn try_acquire_file_dialog(&mut self, label: &str) -> Option<u64> {
+        if self.active_file_dialogs.contains_key(label) {
+            return None;
+        }
+        self.next_file_dialog_token = self.next_file_dialog_token.wrapping_add(1);
+        let token = self.next_file_dialog_token;
+        self.active_file_dialogs.insert(label.to_owned(), token);
+        Some(token)
+    }
+
+    /// Release an in-flight native file dialog lease for `label` only if the
+    /// active entry still matches `token`.
+    pub(crate) fn release_file_dialog(&mut self, label: &str, token: u64) {
+        if self.active_file_dialogs.get(label).copied() == Some(token) {
+            self.active_file_dialogs.remove(label);
+        }
+    }
+
     /// A window was destroyed while a quit flow was active: its ack will never
     /// arrive, so release its label slot if still pending. Returns `Some(mode)`
     /// when it was the last pending window and the app must finalize exit/restart.
@@ -388,6 +445,7 @@ impl WindowGuard {
         self.occluded_windows.remove(label);
         self.occlusion_generations.remove(label);
         self.focus_mru.retain(|item| item != label);
+        self.active_file_dialogs.remove(label);
         if !self.quit.armed {
             return None;
         }
@@ -1240,6 +1298,102 @@ mod tests {
         assert_eq!(
             rx.try_recv().expect("cancelled outcome"),
             DeferredRestartOutcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn file_dialog_lease_blocks_same_window_reentrancy_and_allows_other_windows() {
+        let mut guard = WindowGuard::default();
+
+        let main_token = guard
+            .try_acquire_file_dialog("main")
+            .expect("first acquire on main succeeds");
+        assert!(
+            guard.try_acquire_file_dialog("main").is_none(),
+            "reentrant acquire on the same window must return None"
+        );
+
+        let peer_token = guard
+            .try_acquire_file_dialog("document-1")
+            .expect("different window can acquire concurrently");
+        assert_ne!(main_token, peer_token);
+        assert!(
+            guard.try_acquire_file_dialog("document-1").is_none(),
+            "reentrant acquire on peer window must return None"
+        );
+
+        guard.release_file_dialog("main", main_token);
+        assert!(
+            guard.try_acquire_file_dialog("main").is_some(),
+            "main can re-acquire after releasing its lease"
+        );
+        assert!(
+            guard.try_acquire_file_dialog("document-1").is_none(),
+            "releasing main must not affect document-1"
+        );
+    }
+
+    #[test]
+    fn file_dialog_raii_lease_releases_on_normal_drop_and_panic_unwind() {
+        let guard = parking_lot::Mutex::new(WindowGuard::default());
+
+        {
+            let _lease =
+                FileDialogLease::try_acquire(&guard, "main").expect("initial lease succeeds");
+            assert!(
+                FileDialogLease::try_acquire(&guard, "main").is_none(),
+                "lease held prevents reentrant acquire"
+            );
+            let _peer = FileDialogLease::try_acquire(&guard, "document-1")
+                .expect("peer window lease succeeds concurrently");
+        }
+
+        // After normal scope exit, both windows can acquire again.
+        let _reacquired =
+            FileDialogLease::try_acquire(&guard, "main").expect("re-acquire after drop");
+        drop(_reacquired);
+
+        // Simulated early abort / panic unwind still releases the lease via Drop.
+        let unwind_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lease =
+                FileDialogLease::try_acquire(&guard, "main").expect("acquire before panic");
+            assert!(FileDialogLease::try_acquire(&guard, "main").is_none());
+            panic!("simulated dialog task failure");
+        }));
+        assert!(unwind_result.is_err());
+
+        assert!(
+            FileDialogLease::try_acquire(&guard, "main").is_some(),
+            "lease must be released after panic unwind"
+        );
+    }
+
+    #[test]
+    fn note_window_destroyed_clears_file_dialog_lease_and_stale_token_does_not_clear_new_lease() {
+        let mut guard = WindowGuard::default();
+
+        let stale_token = guard
+            .try_acquire_file_dialog("main")
+            .expect("initial acquire");
+        assert_eq!(guard.note_window_destroyed("main"), None);
+
+        let fresh_token = guard
+            .try_acquire_file_dialog("main")
+            .expect("acquire succeeds after window destruction cleared pending slot");
+        assert_ne!(stale_token, fresh_token);
+
+        // A delayed release from the destroyed window's old task must not clear the new lease.
+        guard.release_file_dialog("main", stale_token);
+        assert!(
+            guard.try_acquire_file_dialog("main").is_none(),
+            "stale token release must not evict the newer lease"
+        );
+
+        // Releasing with the matching fresh token clears the slot.
+        guard.release_file_dialog("main", fresh_token);
+        assert!(
+            guard.try_acquire_file_dialog("main").is_some(),
+            "matching token release allows subsequent acquire"
         );
     }
 }
