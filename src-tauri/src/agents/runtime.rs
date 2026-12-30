@@ -121,7 +121,7 @@ You may answer normally or request an operation in a fenced tool block containin
 {"tool":"read_document","args":{}}
 ```
 Available document tools:
-- read_document: {"mode":"outline|slice|search","sectionHeading":"...","tableIndex":1,"startBlock":1,"endBlock":50,"search":"...","startPage":1,"endPage":5,"sheet":"Sheet1","range":"A1:F50","startRow":1,"endRow":100,"startCol":1,"maxCols":26,"maxRows":100,"stableRef":{},"expectedVersion":{"documentGeneration":1,"revision":0}} (all args optional; default mode is "slice"; on large documents call mode:"outline" first to inspect headings/sheets and docVersion, then request targeted slices; never repeat an identical read_document on the same docVersion)
+- read_document: {"mode":"outline|slice|search","sectionHeading":"...","tableIndex":1,"startBlock":1,"endBlock":50,"search":"...","startPage":1,"endPage":5,"startSlide":1,"endSlide":5,"sheet":"Sheet1","range":"A1:F50","startRow":1,"endRow":100,"startCol":1,"maxCols":26,"maxRows":100,"stableRef":{},"expectedVersion":{"documentGeneration":1,"revision":0}} (all args optional; default mode is "slice"; on large documents call mode:"outline" first to inspect headings/sheets/slides and docVersion, then request targeted slices; never repeat an identical read_document on the same docVersion)
 - locate_document: {"stableRef":{},"filePath":"...","expectedVersion":{"documentGeneration":1,"revision":0},"blockIndex":1,"page":1,"bbox":{"x":0.1,"y":0.2,"width":0.3,"height":0.05},"sheet":"Sheet1","range":"A1:C5","searchText":"...","activateTabIfOpen":false} (read-only navigation/highlight without mutating the document)
 - insert_text: {"text":"...","position":"cursor|start|end","afterBlock":1,"beforeBlock":2,"format":"plain|markdown"}
 - append_paragraph: {"text":"...","format":"plain|markdown"}
@@ -129,6 +129,7 @@ Available document tools:
 - format_text: {"search":"...","blockIndex":1,"occurrence":1,"bold":true,"italic":false,"underline":false,"strike":false,"color":"#000000","highlight":"#ffff00","fontFamily":"...","fontSize":12,"align":"left|center|right|justify","headingLevel":1}
 - edit_table: {"operation":"insert|set_cell|add_row|delete_row|add_col|delete_col","rows":2,"cols":2,"headers":["..."],"data":[["..."]],"tableIndex":1,"row":1,"col":1,"text":"...","position":"cursor|start|end","afterBlock":1}
 - delete_block: {"blockIndex":1}
+- edit_slide: {"operation":"updateText|updateNodeText|updateNotes|add|duplicate|delete|moveSlide","slideIndex":0,"afterSlideIndex":0,"fromIndex":0,"toIndex":1,"nodeId":"...","title":"...","body":"...","text":"...","notes":"...","expectedVersion":{"documentGeneration":1,"revision":0},"baseRevision":0} (edits the active .pptx presentation; slideIndex/afterSlideIndex/fromIndex/toIndex are 0-based non-negative integers; reuseSlides is not supported; pass expectedVersion or baseRevision from read_document to guard against concurrent edits)
 - batch_edits: {"edits":[{"action":"replaceText","search":"...","replace":"..."}]}
 - set_cell_value: {"ref":"B5","sheet":"Sheet1","value":123,"allowOverwriteFormula":false} (or 0-based "row" and "col")
 - set_cells: {"sheet":"Sheet1","cells":[{"ref":"A1","value":"Total"},{"ref":"B1","value":"=SUM(B2:B5)"}]}

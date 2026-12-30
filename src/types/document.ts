@@ -1,4 +1,6 @@
-export type DocumentEngine = 'superdoc' | 'monaco' | 'text' | 'excel' | 'pdf'
+import type { PresentationEditOperation, PresentationEditResult } from './presentation'
+
+export type DocumentEngine = 'superdoc' | 'monaco' | 'text' | 'excel' | 'pdf' | 'presentation'
 
 export type DocumentReadMode = 'outline' | 'slice' | 'search'
 
@@ -49,6 +51,15 @@ export interface StableNodeRef {
   textHash?: string
 }
 
+export type PresentationAgentSlideOperation =
+  | 'updateText'
+  | 'updateNodeText'
+  | 'updateNotes'
+  | 'add'
+  | 'duplicate'
+  | 'delete'
+  | 'moveSlide'
+
 export interface AgentEditCommand {
   action:
     | 'insertText'
@@ -59,6 +70,7 @@ export interface AgentEditCommand {
     | 'formatText'
     | 'editTable'
     | 'deleteBlock'
+    | 'editSlide'
     | 'batchEdits'
     | 'setCellValue'
     | 'setCells'
@@ -92,6 +104,17 @@ export interface AgentEditCommand {
   includeBlocksMetadata?: boolean
   startPage?: number
   endPage?: number
+  startSlide?: number
+  endSlide?: number
+  slideOperation?: PresentationAgentSlideOperation
+  slideIndex?: number
+  afterSlideIndex?: number
+  fromIndex?: number
+  toIndex?: number
+  nodeId?: string
+  title?: string
+  body?: string
+  notes?: string
   format?: 'plain' | 'markdown'
   bold?: boolean
   italic?: boolean
@@ -148,6 +171,7 @@ export type DocumentOperationKind =
   | 'format-text'
   | 'edit-table'
   | 'delete-block'
+  | 'edit-slide'
   | 'batch-edits'
   | 'set-cell'
   | 'set-cells'
@@ -479,4 +503,35 @@ export interface PdfDocumentBridgeAdapter {
   beginBatch?: () => Promise<void> | void
   endBatch?: () => Promise<void> | void
   goToPage?: (page: number) => void
+}
+
+export interface PresentationSlideNodeSnapshot {
+  nodeId: string
+  text: string
+}
+
+export interface PresentationSlideSnapshot {
+  slideIndex: number
+  title: string
+  body: string
+  notes: string
+  nodes: PresentationSlideNodeSnapshot[]
+}
+
+export interface PresentationSlideOutlineSummary {
+  slideIndex: number
+  title: string
+  body: string
+  nodes?: PresentationSlideNodeSnapshot[]
+}
+
+export interface PresentationDocumentBridgeAdapter {
+  isEditable: () => boolean
+  getSlideCount: () => number
+  getCurrentSlideIndex: () => number
+  inspectSlide: (slideIndex: number) => Promise<PresentationSlideSnapshot | null>
+  applyEdit: (operation: PresentationEditOperation) => Promise<PresentationEditResult | null>
+  undoSteps: (count: number) => Promise<boolean>
+  goToSlide?: (slideIndex: number) => Promise<void> | void
+  getSlideOutline?: () => PresentationSlideOutlineSummary[]
 }

@@ -9490,12 +9490,430 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyEditablePresentationAdapterPreviewExecutionAndRollback(): Promise<void> {
+  interface MockSlide {
+    title: string
+    body: string
+    notes: string
+    nodes: Array<{ nodeId: string; text: string }>
+  }
+
+  const cloneSlides = (items: MockSlide[]): MockSlide[] =>
+    items.map((slide) => ({
+      title: slide.title,
+      body: slide.body,
+      notes: slide.notes,
+      nodes: slide.nodes.map((node) => ({ ...node })),
+    }))
+
+  const createMockPptxDeck = (initialSlides: MockSlide[], editable = true) => {
+    let slides = cloneSlides(initialSlides)
+    let currentSlideIndex = 0
+    const history: Array<{ slides: MockSlide[]; currentSlideIndex: number }> = []
+    let failNextEditError: string | null = null
+    let onApplyHook: ((opType: string) => void) | null = null
+    const undoCalls: number[] = []
+
+    const adapter: import('../src/types/document').PresentationDocumentBridgeAdapter = {
+      isEditable: () => editable,
+      getSlideCount: () => slides.length,
+      getCurrentSlideIndex: () => currentSlideIndex,
+      inspectSlide: async (slideIndex: number) => {
+        const slide = slides[slideIndex]
+        if (!slide) {
+          return null
+        }
+        return {
+          slideIndex,
+          title: slide.title,
+          body: slide.body,
+          notes: slide.notes,
+          nodes: slide.nodes.map((node) => ({ ...node })),
+        }
+      },
+      applyEdit: async (operation) => {
+        onApplyHook?.(operation.type)
+        if (failNextEditError !== null) {
+          const msg = failNextEditError
+          failNextEditError = null
+          throw new Error(msg)
+        }
+        history.push({ slides: cloneSlides(slides), currentSlideIndex })
+        if (operation.type === 'updateText') {
+          const target = slides[operation.slideIndex]
+          if (!target) {
+            history.pop()
+            return null
+          }
+          target.title = operation.title
+          target.body = operation.body
+          currentSlideIndex = operation.slideIndex
+        } else if (operation.type === 'updateNodeText') {
+          const target = slides[operation.slideIndex]
+          const node = target?.nodes.find((entry) => entry.nodeId === operation.nodeId)
+          if (!target || !node) {
+            history.pop()
+            return null
+          }
+          node.text = operation.text
+          currentSlideIndex = operation.slideIndex
+        } else if (operation.type === 'updateNotes') {
+          const target = slides[operation.slideIndex]
+          if (!target) {
+            history.pop()
+            return null
+          }
+          target.notes = operation.notes
+          currentSlideIndex = operation.slideIndex
+        } else if (operation.type === 'add') {
+          slides.splice(operation.afterSlideIndex + 1, 0, {
+            title: '',
+            body: '',
+            notes: '',
+            nodes: [],
+          })
+          currentSlideIndex = operation.afterSlideIndex + 1
+        } else if (operation.type === 'duplicate') {
+          const source = slides[operation.slideIndex]
+          if (!source) {
+            history.pop()
+            return null
+          }
+          slides.splice(operation.slideIndex + 1, 0, cloneSlides([source])[0]!)
+          currentSlideIndex = operation.slideIndex + 1
+        } else if (operation.type === 'delete') {
+          if (slides.length <= 1 || !slides[operation.slideIndex]) {
+            history.pop()
+            return null
+          }
+          slides.splice(operation.slideIndex, 1)
+          currentSlideIndex = Math.min(operation.slideIndex, slides.length - 1)
+        } else if (operation.type === 'moveSlide') {
+          if (!slides[operation.fromIndex] || operation.toIndex < 0 || operation.toIndex >= slides.length) {
+            history.pop()
+            return null
+          }
+          const [moved] = slides.splice(operation.fromIndex, 1)
+          slides.splice(operation.toIndex, 0, moved!)
+          currentSlideIndex = operation.toIndex
+        }
+        return {
+          slideCount: slides.length,
+          currentSlideIndex,
+          converter: 'powerpoint',
+          normalizedWmfCount: 0,
+        }
+      },
+      undoSteps: async (count: number) => {
+        undoCalls.push(count)
+        for (let step = 0; step < count; step += 1) {
+          const prev = history.pop()
+          if (!prev) {
+            return false
+          }
+          slides = prev.slides
+          currentSlideIndex = prev.currentSlideIndex
+        }
+        return true
+      },
+      getSlideOutline: () => slides.map((slide, slideIndex) => ({
+        slideIndex,
+        title: slide.title,
+        body: slide.body,
+        nodes: slide.nodes.map((node) => ({ ...node })),
+      })),
+    }
+
+    return {
+      adapter,
+      getSlides: () => slides,
+      getUndoCalls: () => undoCalls,
+      setFailNextEdit: (msg: string | null) => {
+        failNextEditError = msg
+      },
+      setOnApplyHook: (hook: ((opType: string) => void) | null) => {
+        onApplyHook = hook
+      },
+    }
+  }
+
+  // 1. Editable .pptx: structured read, preview diff hunks, virtual batch table, single-step & batch execution.
+  const deck = createMockPptxDeck([
+    {
+      title: 'Q3 Review',
+      body: 'Revenue 10M',
+      notes: 'Draft speaker notes',
+      nodes: [{ nodeId: 'shape-kpi', text: 'Margin 22%' }],
+    },
+    {
+      title: 'Risks',
+      body: 'Supply chain delay',
+      notes: 'Keep brief',
+      nodes: [{ nodeId: 'shape-risk', text: 'Medium' }],
+    },
+  ], true)
+
+  const pptxPath = '/workspace/q4-report.pptx'
+  documentBridge.setPresentationAdapter(deck.adapter, pptxPath)
+  // Re-registering read-only provider for the same path must preserve the editable adapter.
+  documentBridge.setPresentationProvider(() => 'Fallback text', pptxPath)
+  assert.equal(documentBridge.getState().kind, 'presentation')
+  assert.equal(documentBridge.getState().presentationAdapter, deck.adapter)
+
+  documentBridge.beginRun('pptx-edit-run', pptxPath)
+
+  const outlineRes = await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'outline',
+    runId: 'pptx-edit-run',
+  }) as {
+    success: boolean
+    mode: string
+    slideCount: number
+    editable: boolean
+    docVersion: { documentGeneration: number; revision: number }
+    slides: Array<{ slideIndex: number; title: string }>
+  }
+  assert.equal(outlineRes.success, true)
+  assert.equal(outlineRes.mode, 'outline')
+  assert.equal(outlineRes.slideCount, 2)
+  assert.equal(outlineRes.editable, true)
+  assert.equal(outlineRes.slides[0]?.title, 'Q3 Review')
+
+  const sliceRes = await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'slice',
+    startSlide: 1,
+    endSlide: 1,
+    runId: 'pptx-edit-run',
+  }) as {
+    success: boolean
+    slides: Array<{ slideIndex: number; notes: string; nodes: Array<{ nodeId: string; text: string }> }>
+    truncated: boolean
+  }
+  assert.equal(sliceRes.success, true)
+  assert.equal(sliceRes.slides.length, 1)
+  assert.equal(sliceRes.slides[0]?.notes, 'Draft speaker notes')
+  assert.equal(sliceRes.slides[0]?.nodes[0]?.nodeId, 'shape-kpi')
+  assert.equal(sliceRes.truncated, true)
+
+  // Preview updateText, updateNodeText, updateNotes, and virtual batch chaining (add + updateText on new slide).
+  const textPreview = await documentBridge.preview({
+    action: 'editSlide',
+    slideOperation: 'updateText',
+    slideIndex: 0,
+    title: 'Q4 Review',
+    body: 'Revenue 12M',
+  })
+  assert.equal(textPreview.canApply, true)
+  assert.equal(textPreview.engine, 'presentation')
+  assert.equal(textPreview.hunks.length, 2)
+  assert.equal(textPreview.hunks[0]?.before, 'Q3 Review')
+  assert.equal(textPreview.hunks[0]?.after, 'Q4 Review')
+
+  const nodePreview = await documentBridge.preview({
+    action: 'editSlide',
+    slideOperation: 'updateNodeText',
+    slideIndex: 0,
+    nodeId: 'shape-kpi',
+    text: 'Margin 25%',
+  })
+  assert.equal(nodePreview.canApply, true)
+  assert.equal(nodePreview.hunks[0]?.label, 'Slide 1 · Node shape-kpi')
+  assert.equal(nodePreview.hunks[0]?.before, 'Margin 22%')
+  assert.equal(nodePreview.hunks[0]?.after, 'Margin 25%')
+
+  const missingNodePreview = await documentBridge.preview({
+    action: 'editSlide',
+    slideOperation: 'updateNodeText',
+    slideIndex: 0,
+    nodeId: 'nonexistent-node',
+    text: 'Oops',
+  })
+  assert.equal(missingNodePreview.canApply, false)
+  assert.match(missingNodePreview.error ?? '', /node not found/i)
+
+  const notesPreview = await documentBridge.preview({
+    action: 'editSlide',
+    slideOperation: 'updateNotes',
+    slideIndex: 0,
+    notes: 'Cite PDF contract section 3',
+  })
+  assert.equal(notesPreview.canApply, true)
+  assert.equal(notesPreview.hunks[0]?.label, 'Slide 1 · Notes')
+  assert.equal(notesPreview.hunks[0]?.before, 'Draft speaker notes')
+  assert.equal(notesPreview.hunks[0]?.after, 'Cite PDF contract section 3')
+
+  const chainedBatchPreview = await documentBridge.preview({
+    action: 'batchEdits',
+    edits: [
+      { action: 'editSlide', slideOperation: 'add', afterSlideIndex: 1 },
+      { action: 'editSlide', slideOperation: 'updateText', slideIndex: 2, title: 'Summary', body: 'All targets met' },
+      { action: 'editSlide', slideOperation: 'moveSlide', fromIndex: 2, toIndex: 1 },
+    ],
+  })
+  assert.equal(chainedBatchPreview.canApply, true)
+  assert.equal(chainedBatchPreview.hunks.length, 4)
+
+  // Unsupported action on editable .pptx returns explicit unsupported error (not READ_ONLY_PRESENTATION).
+  const unsupportedActionRes = await documentBridge.execute({
+    action: 'setCellValue',
+    ref: 'A1',
+    value: 42,
+    runId: 'pptx-edit-run',
+  }) as { success: boolean; errorCode?: string; error?: string }
+  assert.equal(unsupportedActionRes.success, false)
+  assert.equal(unsupportedActionRes.errorCode, 'UNSUPPORTED_ACTION')
+  assert.notEqual(unsupportedActionRes.error, 'READ_ONLY_PRESENTATION')
+
+  // Single-step execution succeeds and increments revision.
+  const revBefore = documentBridge.getState().revision
+  const execText = await documentBridge.execute({
+    action: 'editSlide',
+    slideOperation: 'updateText',
+    slideIndex: 0,
+    title: 'Q4 Review',
+    body: 'Revenue 12M',
+    baseRevision: revBefore,
+    runId: 'pptx-edit-run',
+  }) as { success: boolean; changed?: boolean; revision?: number }
+  assert.equal(execText.success, true)
+  assert.equal(execText.changed, true)
+  assert.equal(execText.revision, revBefore + 1)
+  assert.equal(deck.getSlides()[0]?.title, 'Q4 Review')
+
+  // Stale baseRevision and stale expectedVersion both return Document revision conflict.
+  const staleRevPreview = await documentBridge.preview({
+    action: 'editSlide',
+    slideOperation: 'updateNotes',
+    slideIndex: 0,
+    notes: 'Stale',
+    baseRevision: revBefore,
+  })
+  assert.equal(staleRevPreview.canApply, false)
+  assert.match(staleRevPreview.error ?? '', /Document revision conflict/)
+
+  const staleVerExec = await documentBridge.execute({
+    action: 'editSlide',
+    slideOperation: 'updateNotes',
+    slideIndex: 0,
+    notes: 'Stale',
+    expectedVersion: { documentGeneration: outlineRes.docVersion.documentGeneration, revision: revBefore },
+    runId: 'pptx-edit-run',
+  }) as { success: boolean; errorCode?: string; error?: string }
+  assert.equal(staleVerExec.success, false)
+  assert.equal(staleVerExec.errorCode, 'REVISION_CONFLICT')
+  assert.match(staleVerExec.error ?? '', /Document revision conflict/)
+
+  // 2. Batch rollback when step 2 fails: step 1 updateText succeeds, step 2 updateNodeText fails -> undoSteps(1).
+  const batchFailRes = await documentBridge.execute({
+    action: 'batchEdits',
+    runId: 'pptx-edit-run',
+    edits: [
+      { action: 'editSlide', slideOperation: 'updateText', slideIndex: 0, title: 'Temp Title', body: 'Temp Body' },
+      { action: 'editSlide', slideOperation: 'updateNodeText', slideIndex: 0, nodeId: 'missing-node', text: 'Boom' },
+    ],
+  }) as { success: boolean; rolledBack?: boolean; changed?: boolean; appliedCount?: number }
+  assert.equal(batchFailRes.success, false)
+  assert.equal(batchFailRes.rolledBack, true)
+  assert.equal(batchFailRes.changed, false)
+  assert.equal(batchFailRes.appliedCount, 0)
+  assert.deepEqual(deck.getUndoCalls(), [1])
+  assert.equal(deck.getSlides()[0]?.title, 'Q4 Review')
+
+  // 3. Batch rollback when user edits mid-batch (revision drift) -> undoSteps(1).
+  let bumpedMidBatch = false
+  deck.setOnApplyHook(() => {
+    if (!bumpedMidBatch) {
+      bumpedMidBatch = true
+      documentBridge.markUserEdit()
+    }
+  })
+  const batchConflictRes = await documentBridge.execute({
+    action: 'batchEdits',
+    runId: 'pptx-edit-run',
+    baseRevision: documentBridge.getState().revision,
+    edits: [
+      { action: 'editSlide', slideOperation: 'updateText', slideIndex: 0, title: 'Before Drift', body: 'Body' },
+      { action: 'editSlide', slideOperation: 'updateNotes', slideIndex: 0, notes: 'After Drift' },
+    ],
+  }) as { success: boolean; rolledBack?: boolean; changed?: boolean; appliedCount?: number; error?: string }
+  deck.setOnApplyHook(null)
+  assert.equal(batchConflictRes.success, false)
+  assert.equal(batchConflictRes.rolledBack, true)
+  assert.equal(batchConflictRes.changed, false)
+  assert.equal(batchConflictRes.appliedCount, 0)
+  assert.match(batchConflictRes.error ?? '', /Document revision conflict/)
+  assert.deepEqual(deck.getUndoCalls(), [1, 1])
+  assert.equal(deck.getSlides()[0]?.title, 'Q4 Review')
+
+  // 4. Batch rollback when cancelled after step 1 -> undoSteps(1).
+  documentBridge.beginRun('pptx-cancel-run', pptxPath)
+  deck.setOnApplyHook(() => {
+    documentBridge.cancelRun('pptx-cancel-run')
+  })
+  const batchCancelRes = await documentBridge.execute({
+    action: 'batchEdits',
+    runId: 'pptx-cancel-run',
+    edits: [
+      { action: 'editSlide', slideOperation: 'updateText', slideIndex: 0, title: 'Cancelled Title', body: 'Body' },
+      { action: 'editSlide', slideOperation: 'updateNotes', slideIndex: 0, notes: 'Never applied' },
+    ],
+  }) as { success: boolean; cancelled?: boolean; rolledBack?: boolean; changed?: boolean; appliedCount?: number }
+  deck.setOnApplyHook(null)
+  assert.equal(batchCancelRes.success, false)
+  assert.equal(batchCancelRes.cancelled, true)
+  assert.equal(batchCancelRes.rolledBack, true)
+  assert.equal(batchCancelRes.changed, false)
+  assert.equal(batchCancelRes.appliedCount, 0)
+  assert.deepEqual(deck.getUndoCalls(), [1, 1, 1])
+  assert.equal(deck.getSlides()[0]?.title, 'Q4 Review')
+  documentBridge.endRun('pptx-cancel-run')
+  documentBridge.endRun('pptx-edit-run')
+
+  // 5. Delete guard on single-slide deck.
+  const oneSlideDeck = createMockPptxDeck([{ title: 'Only', body: '', notes: '', nodes: [] }], true)
+  documentBridge.setPresentationAdapter(oneSlideDeck.adapter, '/workspace/single.pptx')
+  const deleteLastPreview = await documentBridge.preview({
+    action: 'editSlide',
+    slideOperation: 'delete',
+    slideIndex: 0,
+  })
+  assert.equal(deleteLastPreview.canApply, false)
+  assert.match(deleteLastPreview.error ?? '', /last remaining slide/i)
+
+  // 6. Legacy .ppt adapter (isEditable === false) remains READ_ONLY_PRESENTATION in preview & execute.
+  const legacyDeck = createMockPptxDeck([{ title: 'Old', body: '', notes: '', nodes: [] }], false)
+  documentBridge.setPresentationAdapter(legacyDeck.adapter, '/workspace/legacy.ppt')
+  const legacyPreview = await documentBridge.preview({
+    action: 'editSlide',
+    slideOperation: 'updateNotes',
+    slideIndex: 0,
+    notes: 'Blocked',
+  })
+  assert.equal(legacyPreview.canApply, false)
+  assert.equal(legacyPreview.error, 'READ_ONLY_PRESENTATION')
+  const legacyExec = await documentBridge.execute({
+    action: 'editSlide',
+    slideOperation: 'updateNotes',
+    slideIndex: 0,
+    notes: 'Blocked',
+  }) as { success: boolean; errorCode?: string; error?: string }
+  assert.equal(legacyExec.success, false)
+  assert.equal(legacyExec.errorCode, 'READ_ONLY_PRESENTATION')
+  assert.equal(legacyExec.error, 'READ_ONLY_PRESENTATION')
+
+  documentBridge.setPresentationAdapter(null, '/workspace/legacy.ppt')
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
   await verifyExcelAndPdfAdapters()
   await verifyExcelWorkbookCacheRangeSlicingAndByteBudget()
   await verifyReadOnlyPresentationAdapter()
+  await verifyEditablePresentationAdapterPreviewExecutionAndRollback()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()
   await verifyPlainTextSystemSourceAndRevisionConflicts()

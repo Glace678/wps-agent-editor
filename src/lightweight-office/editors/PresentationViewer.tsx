@@ -14,7 +14,10 @@ import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { cn } from '@/lib/utils'
 import { PresentationFileSession } from '../utils/presentation-file-session'
-import { invalidatePreparedFileCache } from '../utils/file-io'
+import { getExtension, invalidatePreparedFileCache } from '../utils/file-io'
+import { editableTextOnSlide } from '../utils/presentation-editable-index'
+import { documentBridge } from '../agent/document-bridge'
+import type { PresentationDocumentBridgeAdapter, PresentationSlideSnapshot } from '@/types/document'
 import { createPresentationPrintController } from '../presentation-print'
 import { usePresentationFileActions } from './use-presentation-file-actions'
 import { PresentationEditDialog, type PresentationEditDialogMode } from './PresentationEditDialog'
@@ -199,6 +202,82 @@ export function PresentationViewer({
   readyViewerRef.current = viewer
   loadedRevisionRef.current = loadedRevision
   loadErrorRef.current = loadError
+  const currentSlideRef = useRef(currentSlide)
+  currentSlideRef.current = currentSlide
+  const slideCountRef = useRef(slideCount)
+  slideCountRef.current = slideCount
+
+  useEffect(() => {
+    const isPptx = getExtension(filePath) === 'pptx'
+    const adapter: PresentationDocumentBridgeAdapter = {
+      isEditable: () => (
+        isPptx
+        && activeFileRef.current === file
+        && Boolean(readyViewerRef.current)
+        && !loadErrorRef.current
+      ),
+      getSlideCount: () => readyViewerRef.current?.slideCount ?? slideCountRef.current,
+      getCurrentSlideIndex: () => readyViewerRef.current?.currentSlideIndex ?? currentSlideRef.current,
+      inspectSlide: async (slideIndex: number): Promise<PresentationSlideSnapshot | null> => {
+        const count = readyViewerRef.current?.slideCount ?? slideCountRef.current
+        if (!Number.isInteger(slideIndex) || slideIndex < 0 || slideIndex >= count) {
+          return null
+        }
+        const inspected = await inspectSlide(slideIndex)
+        const data = readyViewerRef.current?.presentationData ?? null
+        const nodes = data
+          ? editableTextOnSlide(data, slideIndex).map((entry) => ({
+              nodeId: entry.nodeId,
+              text: entry.text,
+            }))
+          : []
+        if (!inspected && nodes.length === 0) {
+          return null
+        }
+        return {
+          slideIndex,
+          title: inspected?.title ?? '',
+          body: inspected?.body ?? '',
+          notes: inspected?.notes ?? '',
+          nodes,
+        }
+      },
+      applyEdit: (operation) => executeEditOperation(operation, { source: 'agent' }),
+      undoSteps: async (count: number): Promise<boolean> => {
+        if (!Number.isInteger(count) || count <= 0) {
+          return true
+        }
+        for (let step = 0; step < count; step += 1) {
+          const undone = await undo({ source: 'agent' })
+          if (!undone) {
+            return false
+          }
+        }
+        return true
+      },
+      goToSlide: (slideIndex: number) => goToSlide(slideIndex),
+      getSlideOutline: () => {
+        const data = readyViewerRef.current?.presentationData ?? null
+        if (!data) {
+          return []
+        }
+        const outline = buildPresentationOutline(data)
+        return outline.map((slide, slideIndex) => ({
+          slideIndex,
+          title: slide.title,
+          body: slide.body,
+          nodes: editableTextOnSlide(data, slideIndex).map((entry) => ({
+            nodeId: entry.nodeId,
+            text: entry.text,
+          })),
+        }))
+      },
+    }
+    documentBridge.setPresentationAdapter(adapter, filePath)
+    return () => {
+      documentBridge.setPresentationAdapter(null, filePath)
+    }
+  }, [executeEditOperation, file, filePath, goToSlide, inspectSlide, undo])
 
   const notes = usePresentationNotes({
     file,
