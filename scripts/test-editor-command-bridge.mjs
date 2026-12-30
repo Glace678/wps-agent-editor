@@ -32,6 +32,7 @@ const {
   registerDocumentSaveAs,
 } = await import('../src/lightweight-office/document-shortcuts.tsx')
 const { __setActiveForTests } = await import('../src/lib/office-shortcuts/index.ts')
+const { executeCodeMenuCutFallback } = await import('../src/lightweight-office/editors/code-clipboard.ts')
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -201,12 +202,143 @@ async function run() {
     assert.match(codeSrc, /registerActiveEditorCommands\(\{[\s\S]*?saveAs:\s*saveAsCurrent/)
     assert.match(codeSrc, /nonUtf8Ref\.current[\s\S]*?Refusing to save non-UTF-8 file/)
 
+    const codeCutBlockMatch = codeSrc.match(/\bcut:\s*\(\)\s*=>\s*\{[\s\S]*?\n\s{6}\},/)
+    assert.ok(codeCutBlockMatch, 'CodeEditor.tsx must define a cut handler inside registerActiveEditorCommands')
+    const codeCutBlock = codeCutBlockMatch[0]
+    assert.doesNotMatch(
+      codeCutBlock,
+      /\.writeText\(selectedText\)\.catch\(\(\)\s*=>\s*undefined\)/,
+      'CodeEditor.tsx cut handler must not swallow clipboard.writeText errors before deleting selection',
+    )
+    assert.match(codeCutBlock, /executeCodeMenuCutFallback\(/, 'CodeEditor.tsx cut handler must delegate fallback deletion to executeCodeMenuCutFallback')
+    assert.match(codeCutBlock, /onError:\s*showPasteHint/, 'CodeEditor.tsx cut handler must surface clipboard write failures via showPasteHint')
+    assert.match(codeCutBlock, /t\('errors\.clipboard-write-failed'\)/, 'CodeEditor.tsx cut handler must use errors.clipboard-write-failed i18n key')
+    assert.match(codeSrc, /registerActiveEditorCommands\(\{[\s\S]*?\}\)\n\s*\}, \[saveAsCurrent, t\]\)/, 'CodeEditor.tsx registerActiveEditorCommands effect must include t in dependencies')
+
     const appSrc = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8')
     assert.match(appSrc, /subscribeDesktopEvent\('menu:save-as'/)
 
     const menuBarSrc = fs.readFileSync(path.join(root, 'src/components/layout/AppMenuBar.tsx'), 'utf8')
     assert.doesNotMatch(menuBarSrc, /'force-reload',\s*'menu\.forceReload',\s*shortcutLabel\('Ctrl',\s*'Alt',\s*'Shift',\s*'R'\)/)
     assert.match(menuBarSrc, /'force-reload',\s*'menu\.forceReload',\s*shortcutLabel\('Ctrl',\s*'Alt',\s*'R'\)/)
+  }
+
+  // 4. CodeEditor menu cut fallback data-loss prevention
+  {
+    const errorMessage = '无法写入剪贴板。 (Ctrl+X)'
+
+    // 4a. Empty selection returns false without touching clipboard, editor, or error callback
+    {
+      let writeCalls = 0
+      let deleteCalls = 0
+      const errors = []
+      const ok = await executeCodeMenuCutFallback({
+        selectedText: '',
+        writeText: async () => { writeCalls += 1 },
+        canDeleteSelection: () => true,
+        deleteSelection: () => { deleteCalls += 1 },
+        onError: (msg) => { errors.push(msg) },
+        errorMessage,
+      })
+      assert.equal(ok, false)
+      assert.equal(writeCalls, 0)
+      assert.equal(deleteCalls, 0)
+      assert.deepEqual(errors, [])
+    }
+
+    // 4b. writeText rejects with NotAllowedError -> never deletes selection, surfaces error hint
+    {
+      let deleteCalls = 0
+      const errors = []
+      const ok = await executeCodeMenuCutFallback({
+        selectedText: 'const secret = 42',
+        writeText: async () => {
+          throw new DOMException('Write permission denied', 'NotAllowedError')
+        },
+        canDeleteSelection: () => true,
+        deleteSelection: () => { deleteCalls += 1 },
+        onError: (msg) => { errors.push(msg) },
+        errorMessage,
+      })
+      assert.equal(ok, false, 'NotAllowedError must return false')
+      assert.equal(deleteCalls, 0, 'NotAllowedError must never delete selected source code')
+      assert.deepEqual(errors, [errorMessage])
+    }
+
+    // 4c. Clipboard writeText unavailable -> preserves source code and surfaces error hint
+    {
+      const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: {},
+      })
+      try {
+        let deleteCalls = 0
+        const errors = []
+        const ok = await executeCodeMenuCutFallback({
+          selectedText: 'const keepMe = true',
+          canDeleteSelection: () => true,
+          deleteSelection: () => { deleteCalls += 1 },
+          onError: (msg) => { errors.push(msg) },
+          errorMessage,
+        })
+        assert.equal(ok, false, 'missing clipboard.writeText must return false')
+        assert.equal(deleteCalls, 0, 'missing clipboard.writeText must preserve source code')
+        assert.deepEqual(errors, [errorMessage])
+      } finally {
+        if (savedNavigator) {
+          Object.defineProperty(globalThis, 'navigator', savedNavigator)
+        } else {
+          delete globalThis.navigator
+        }
+      }
+    }
+
+    // 4d. writeText succeeds and selection/version unchanged -> deletes strictly after write completes
+    {
+      const events = []
+      const errors = []
+      const ok = await executeCodeMenuCutFallback({
+        selectedText: 'const moved = 1',
+        writeText: async (text) => {
+          events.push(`write:${text}`)
+        },
+        canDeleteSelection: () => {
+          events.push('check')
+          return true
+        },
+        deleteSelection: () => {
+          events.push('delete')
+        },
+        onError: (msg) => { errors.push(msg) },
+        errorMessage,
+      })
+      assert.equal(ok, true)
+      assert.deepEqual(events, ['write:const moved = 1', 'check', 'delete'])
+      assert.deepEqual(errors, [])
+    }
+
+    // 4e. Document version or selection changes during async writeText -> aborts deletion
+    {
+      let documentVersion = 7
+      let deleteCalls = 0
+      const errors = []
+      const ok = await executeCodeMenuCutFallback({
+        selectedText: 'const stale = true',
+        writeText: async () => {
+          await Promise.resolve()
+          documentVersion = 8
+        },
+        canDeleteSelection: () => documentVersion === 7,
+        deleteSelection: () => { deleteCalls += 1 },
+        onError: (msg) => { errors.push(msg) },
+        errorMessage,
+      })
+      assert.equal(ok, false, 'stale document version after async writeText must abort deletion')
+      assert.equal(deleteCalls, 0, 'stale document version must not execute deleteSelection')
+      assert.deepEqual(errors, [])
+    }
   }
 
   console.log('editor command bridge unit & structural tests: ok')

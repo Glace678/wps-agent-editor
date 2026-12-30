@@ -38,8 +38,9 @@ import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import { baseName, isSamePath } from '@/lib/path'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
 import { isEditable, readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
-import { invokeOfficeAction } from '@/lib/office-shortcuts'
+import { invokeOfficeAction, isMacPlatform } from '@/lib/office-shortcuts'
 import { registerActiveEditorCommands } from '../document-shortcuts'
+import { executeCodeMenuCutFallback } from './code-clipboard'
 import { evictCachedCodeModel, isValidUtf8Bytes, readMonacoAlternativeVersionId, useMonacoDocument } from './use-monaco-document'
 import { useCodeBreakpointDecorations } from './use-code-breakpoint-decorations'
 import { createCodePrintController } from '../code-print'
@@ -494,40 +495,62 @@ export function CodeEditor({
         return true
       },
       cut: () => {
-        if (isExternalEditableFocused()) return false
+        if (isExternalEditableFocused()) {
+          return false
+        }
         const editor = editorRef.current
         const model = modelRef.current
-        if (!editor || !model) return false
+        if (!editor || !model) {
+          return false
+        }
         editor.focus()
         const selection = editor.getSelection()
-        const selectedText = selection && !selection.isEmpty() ? model.getValueInRange(selection) : ''
-        if (selectedText && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-          void navigator.clipboard.writeText(selectedText).catch(() => undefined)
+        if (!selection || selection.isEmpty()) {
+          return true
+        }
+        const selectedText = model.getValueInRange(selection)
+        if (!selectedText) {
+          return true
         }
         const versionBefore = model.getAlternativeVersionId()
-        const action = editor.getAction('editor.action.clipboardCutAction')
-        if (action?.isSupported()) {
-          void Promise.resolve(action.run()).then(() => {
-            const currentSelection = editor.getSelection()
-            if (
-              selection
-              && !selection.isEmpty()
-              && editorRef.current === editor
-              && modelRef.current === model
-              && !model.isDisposed()
-              && !editor.getOption(monaco.editor.EditorOption.readOnly)
-              && currentSelection
-              && currentSelection.equalsSelection(selection)
-              && model.getAlternativeVersionId() === versionBefore
-            ) {
-              editor.executeEdits('menu', [{ range: selection, text: '', forceMoveMarkers: true }])
-            }
-          })
-        } else if (selection && !selection.isEmpty()) {
-          editor.executeEdits('menu', [{ range: selection, text: '', forceMoveMarkers: true }])
-        } else {
-          editor.trigger('menu', 'editor.action.clipboardCutAction', null)
+        const canDeleteSelection = () => {
+          const currentSelection = editor.getSelection()
+          return (
+            editorRef.current === editor
+            && modelRef.current === model
+            && !model.isDisposed()
+            && !editor.getOption(monaco.editor.EditorOption.readOnly)
+            && Boolean(currentSelection?.equalsSelection(selection))
+            && model.getAlternativeVersionId() === versionBefore
+          )
         }
+        const runMenuCut = async () => {
+          const action = editor.getAction('editor.action.clipboardCutAction')
+          if (action?.isSupported()) {
+            try {
+              await Promise.resolve(action.run())
+            } catch {
+              // Fall through to the guarded clipboard write fallback below.
+            }
+            if (model.isDisposed() || model.getAlternativeVersionId() !== versionBefore) {
+              return
+            }
+          }
+          if (!canDeleteSelection()) {
+            return
+          }
+          const cutShortcut = isMacPlatform() ? 'Cmd+X' : 'Ctrl+X'
+          await executeCodeMenuCutFallback({
+            selectedText,
+            canDeleteSelection,
+            deleteSelection: () => {
+              editor.executeEdits('menu', [{ range: selection, text: '', forceMoveMarkers: true }])
+            },
+            onError: showPasteHint,
+            errorMessage: `${t('errors.clipboard-write-failed')} (${cutShortcut})`,
+          })
+        }
+        void runMenuCut()
         return true
       },
       paste: (invocation) => {
@@ -552,7 +575,7 @@ export function CodeEditor({
         })()
       },
     })
-  }, [saveAsCurrent])
+  }, [saveAsCurrent, t])
 
   const getWordAtCursor = useCallback(() => {
     const editor = editorRef.current
