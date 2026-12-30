@@ -33,7 +33,9 @@ export function useNotepadTableKeyboard({
     activeSpellCheck, selectionRef
 }: NotepadTableKeyboardOptions) {
   const handlePreviewKeyDown = useCallback((event: ReactKeyboardEvent<HTMLElement>) => {
-    if (isImeComposing(event)) return
+    if (isImeComposing(event, { includeTab: true })) {
+      return
+    }
     const target = event.target as HTMLElement | null
     const cell = target?.closest?.('th, td') as HTMLTableCellElement | null
     const root = previewRef.current

@@ -74,7 +74,9 @@ export function installWordFontSizeApplyOnBlur(): () => void {
   const onKeyDown = (event: KeyboardEvent) => {
     if (dispatchingSyntheticEnter) return
     if (!isFontSizeInput(event.target)) return
-    if (isImeComposing(event)) return
+    if (isImeComposing(event, { includeTab: true })) {
+      return
+    }
     if (event.key === 'Escape') {
       event.preventDefault()
       const input = event.target

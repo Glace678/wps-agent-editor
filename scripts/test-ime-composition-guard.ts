@@ -74,13 +74,17 @@ const AUDITED_MODULES: ReadonlyArray<{ file: string; minCalls: number }> = [
   { file: 'src/lightweight-office/editors/PdfAnnotationSidebar.tsx', minCalls: 1 },
   { file: 'src/lightweight-office/editors/text-editor/dialogs/InsertLinkDialog.tsx', minCalls: 1 },
   { file: 'src/lightweight-office/presentation-print.ts', minCalls: 1 },
+
+  // Shortcut settings recorder
+  { file: 'src/components/shortcuts/ShortcutSettingsPanel.tsx', minCalls: 1 },
 ]
 
 // --- 1. Structural assertions across all audited modules ---
 const IME_IMPORT_PATTERN = /import\s*\{[^}]*\bisImeComposing\b[^}]*\}\s*from\s*['"](?:@\/lib\/ime|\.\.?\/ime)['"]/
 const IME_CALL_PATTERN = /\bisImeComposing\s*\(/g
+const IME_INCLUDE_TAB_PATTERN = /\bisImeComposing\s*\([^)]*\{\s*includeTab\s*:\s*true\s*\}/
 
-assert.equal(AUDITED_MODULES.length, 29, 'Expected all 29 directly guarded keyboard handler modules to be tracked')
+assert.equal(AUDITED_MODULES.length, 30, 'Expected all 30 directly guarded keyboard handler modules to be tracked')
 
 // WordEditor must use shared isImeCompositionActive instead of a separate local isComposingRef.
 const wordEditorSource = stripJsComments(
@@ -135,6 +139,39 @@ for (const { file, minCalls } of AUDITED_MODULES) {
     `${file} must invoke isImeComposing(...) at least ${minCalls} time(s), found ${calls.length}`,
   )
 }
+
+// Tab-intercepting handlers and shortcut recorder must explicitly pass { includeTab: true }.
+const INCLUDE_TAB_REQUIRED_FILES = [
+  'src/lightweight-office/editors/use-notepad-table-keyboard.tsx',
+  'src/lightweight-office/word-font-size-input.ts',
+  'src/lib/use-modal-dialog.ts',
+  'src/components/shortcuts/ShortcutSettingsPanel.tsx',
+]
+for (const file of INCLUDE_TAB_REQUIRED_FILES) {
+  const source = stripJsComments(fs.readFileSync(path.join(root, file), 'utf8'))
+  assert.match(
+    source,
+    IME_INCLUDE_TAB_PATTERN,
+    `${file} must pass { includeTab: true } to isImeComposing(...)`,
+  )
+}
+
+// ShortcutSettingsPanel.recordKeyDown must guard IME composition before Tab/Escape/captureShortcutChord.
+const shortcutPanelSource = stripJsComments(
+  fs.readFileSync(path.join(root, 'src/components/shortcuts/ShortcutSettingsPanel.tsx'), 'utf8'),
+)
+const recordKeyDownStart = shortcutPanelSource.indexOf('const recordKeyDown')
+assert.ok(recordKeyDownStart >= 0, 'ShortcutSettingsPanel.tsx must define recordKeyDown')
+const recordKeyDownBody = shortcutPanelSource.slice(recordKeyDownStart)
+const imeGuardIndex = recordKeyDownBody.search(IME_INCLUDE_TAB_PATTERN)
+const tabBranchIndex = recordKeyDownBody.indexOf("event.key === 'Tab'")
+const escapeBranchIndex = recordKeyDownBody.indexOf("event.key === 'Escape'")
+const captureChordIndex = recordKeyDownBody.indexOf('captureShortcutChord(')
+assert.ok(imeGuardIndex >= 0, 'recordKeyDown must call isImeComposing(event, { includeTab: true })')
+assert.ok(
+  imeGuardIndex < tabBranchIndex && imeGuardIndex < escapeBranchIndex && imeGuardIndex < captureChordIndex,
+  'recordKeyDown must guard IME composition before Tab, Escape, and captureShortcutChord',
+)
 
 // --- 2. Unit tests: SSR / Node safety (no window or document) ---
 assert.equal(typeof globalThis.document, 'undefined', 'Node environment should start without global document')
@@ -252,6 +289,49 @@ try {
     false,
   )
 
+  // Shortcut recorder guard contract: composing Tab / Escape / Ctrl+A events must be
+  // blocked before stopRecording or captureShortcutChord can run.
+  const recorderComposingEvents = [
+    { key: 'Tab', keyCode: 9, isComposing: true },
+    { key: 'Escape', keyCode: 27, isComposing: true },
+    { key: 'a', keyCode: 65, ctrlKey: true, isComposing: true },
+    { key: 'Tab', keyCode: 229, isComposing: false },
+    { key: 'Escape', keyCode: 229, isComposing: false },
+    { key: 'a', keyCode: 229, ctrlKey: true, isComposing: false },
+    { key: 'Process', keyCode: 0, isComposing: false },
+    {
+      key: 'a',
+      keyCode: 65,
+      ctrlKey: true,
+      isComposing: false,
+      nativeEvent: { key: 'a', keyCode: 229, isComposing: true },
+    },
+  ]
+  for (const composingEvent of recorderComposingEvents) {
+    let capturedOrStopped = false
+    if (!isImeComposing(composingEvent, { includeTab: true })) {
+      capturedOrStopped = true
+    }
+    assert.equal(
+      capturedOrStopped,
+      false,
+      `Composing recorder event ${JSON.stringify(composingEvent)} must be blocked before capture/exit`,
+    )
+  }
+  assert.equal(
+    isImeComposing(makeKeyEvent({ key: 'Escape', keyCode: 27 }), { nowMs: endAt + 5, includeTab: true }),
+    true,
+    'Trailing Escape inside post-compositionend grace window must be blocked in recorder',
+  )
+  assert.equal(
+    isImeComposing(
+      makeKeyEvent({ key: 'a', keyCode: 65 }),
+      { nowMs: endAt + IME_COMPOSITION_END_GRACE_MS + 1, includeTab: true },
+    ),
+    false,
+    'Normal key outside composition and grace window must not be blocked',
+  )
+
   // Outside the grace window: normal Enter and Escape work again.
   assert.equal(
     isImeComposing(makeKeyEvent({ key: 'Enter', keyCode: 13 }), endAt + IME_COMPOSITION_END_GRACE_MS + 1),
@@ -360,4 +440,4 @@ try {
   dom.window.close()
 }
 
-console.log('PASS test-ime-composition-guard (32/32 audited modules + unit tests)')
+console.log('PASS test-ime-composition-guard (33/33 audited modules + unit tests)')
