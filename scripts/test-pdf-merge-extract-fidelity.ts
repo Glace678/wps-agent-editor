@@ -7,7 +7,8 @@ import {
   type OpenDocumentState,
 } from '../src/lightweight-office/pdf/mupdf-engine'
 import { listAnnotations, mutationResult, openResult } from '../src/lightweight-office/pdf/mupdf-annotations'
-import { extractPages, extractPagesFromBuffer, saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
+import { extractPages, extractPagesFromBuffer, loadOutline, saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
+import { writePrunedOutlines, type PrunedOutlineNode } from '../src/lightweight-office/pdf/mupdf-outlines'
 import {
   createImageAnnotation,
   deleteAnnotation,
@@ -1348,9 +1349,276 @@ function testMergeEncryptionAndPermissionGates(): void {
   }
 }
 
+function createPdfWithOutlines(
+  pageLabels: readonly string[],
+  outlines: readonly PrunedOutlineNode[],
+): ArrayBuffer {
+  return withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const font = own(doc.addSimpleFont(own(new mupdf.Font('Helvetica'))))
+    for (const label of pageLabels) {
+      const page = own(
+        doc.addPage(
+          [0, 0, 300, 400],
+          0,
+          { Font: { F1: font } },
+          `BT /F1 14 Tf 36 340 Td (${label}) Tj ET`,
+        ),
+      )
+      doc.insertPage(-1, page)
+    }
+    if (outlines.length > 0) {
+      const trailer = own(doc.getTrailer())
+      const root = own(trailer.get('Root'))
+      writePrunedOutlines(doc, root, outlines)
+    }
+    const buf = own(doc.saveToBuffer(''))
+    return Uint8Array.from(buf.asUint8Array()).buffer
+  })
+}
+
+function readPageText(doc: InstanceType<typeof mupdf.PDFDocument>, pageIndex: number): string {
+  return withPdfHandles((own) => {
+    const page = own(doc.loadPage(pageIndex))
+    return own(page.toStructuredText('')).asText()
+  })
+}
+
+function testMergeOutlinesFidelityAndUndoRedo(): void {
+  const baseOutlines: PrunedOutlineNode[] = [
+    { title: 'Base Ch 1', destPageIndex: 0, children: [] },
+    { title: 'Base Ch 2', destPageIndex: 1, children: [] },
+  ]
+  const cjkSourceOutlines: PrunedOutlineNode[] = [
+    {
+      title: '第一章 概览',
+      destPageIndex: 0,
+      children: [
+        {
+          title: '1.1 折叠子目录',
+          destPageIndex: 0,
+          open: false,
+          children: [
+            { title: '1.1.1 详情', destPageIndex: 1, children: [] },
+          ],
+        },
+      ],
+    },
+    {
+      title: '附录分组',
+      destPageIndex: null,
+      children: [
+        { title: '附录 A', destPageIndex: 1, children: [] },
+      ],
+    },
+  ]
+
+  const baseOutlinedBytes = createPdfWithOutlines(['Base Page 0', 'Base Page 1'], baseOutlines)
+  const cjkSourceBytes = createPdfWithOutlines(['Source Page 0', 'Source Page 1'], cjkSourceOutlines)
+
+  // (a) Outlined base PDF + CJK multi-level outlined source PDF (with collapsed child & group container),
+  //     plus (d) single-step Undo/Redo and saveDocument + reopen round-trip.
+  {
+    const state = openState(baseOutlinedBytes, 'merge-outlines-both')
+    try {
+      const before = loadOutline(state)
+      assert.equal(before.length, 2)
+      assert.equal(before[0]!.title, 'Base Ch 1')
+      assert.equal(before[0]!.pageIndex, 0)
+      assert.equal(before[1]!.title, 'Base Ch 2')
+      assert.equal(before[1]!.pageIndex, 1)
+
+      withOperation(state, 'Merge CJK outlined PDF', () => {
+        mergePdf(state, cjkSourceBytes)
+      })
+      assert.equal(state.document.countPages(), 4)
+
+      const assertMergedOutlines = (docState: OpenDocumentState, label: string): void => {
+        const merged = loadOutline(docState)
+        assert.equal(merged.length, 4, `${label}: expected 4 top-level outline items`)
+        assert.equal(merged[0]!.title, 'Base Ch 1')
+        assert.equal(merged[0]!.pageIndex, 0)
+        assert.equal(merged[1]!.title, 'Base Ch 2')
+        assert.equal(merged[1]!.pageIndex, 1)
+
+        const ch1 = merged[2]!
+        assert.equal(ch1.title, '第一章 概览')
+        assert.equal(ch1.pageIndex, 2)
+        assert.equal(ch1.children.length, 1)
+        const sub = ch1.children[0]!
+        assert.equal(sub.title, '1.1 折叠子目录')
+        assert.equal(sub.pageIndex, 2)
+        assert.equal(sub.open, false, `${label}: collapsed open=false state must be preserved`)
+        assert.equal(sub.children.length, 1)
+        assert.equal(sub.children[0]!.title, '1.1.1 详情')
+        assert.equal(sub.children[0]!.pageIndex, 3)
+
+        const appendixGroup = merged[3]!
+        assert.equal(appendixGroup.title, '附录分组')
+        assert.equal(appendixGroup.pageIndex, null, `${label}: targetless group container must remain null`)
+        assert.equal(appendixGroup.children.length, 1)
+        assert.equal(appendixGroup.children[0]!.title, '附录 A')
+        assert.equal(appendixGroup.children[0]!.pageIndex, 3)
+
+        assert.ok(readPageText(docState.document, 0).includes('Base Page 0'))
+        assert.ok(readPageText(docState.document, 1).includes('Base Page 1'))
+        assert.ok(readPageText(docState.document, 2).includes('Source Page 0'))
+        assert.ok(readPageText(docState.document, 3).includes('Source Page 1'))
+      }
+
+      assertMergedOutlines(state, 'in-memory after merge')
+
+      // Save and reopen round-trip
+      const saved = saveDocument(state)
+      const reopened = openState(saved.data, 'merge-outlines-both-reopened')
+      try {
+        assertMergedOutlines(reopened, 'reopened after save')
+      } finally {
+        destroyState(reopened)
+      }
+
+      // Single-step Undo restores pre-merge outlines
+      assert.equal(state.document.canUndo(), true)
+      state.document.undo()
+      const afterUndo = loadOutline(state)
+      assert.equal(afterUndo.length, 2, 'undo must restore pre-merge outline count')
+      assert.equal(afterUndo[0]!.title, 'Base Ch 1')
+      assert.equal(afterUndo[0]!.pageIndex, 0)
+      assert.equal(afterUndo[1]!.title, 'Base Ch 2')
+      assert.equal(afterUndo[1]!.pageIndex, 1)
+
+      // Single-step Redo restores merged outlines
+      assert.equal(state.document.canRedo(), true)
+      state.document.redo()
+      assertMergedOutlines(state, 'after redo')
+    } finally {
+      destroyState(state)
+    }
+  }
+
+  // (b) Base PDF without outlines merged with CJK outlined source PDF -> creates /Root /Outlines
+  {
+    const plainBaseBytes = createMultiPagePdf(['Plain Base 0', 'Plain Base 1'])
+    const state = openState(plainBaseBytes, 'merge-outlines-plain-base')
+    try {
+      assert.deepEqual(loadOutline(state), [], 'plain base PDF should start with empty outline')
+      withOperation(state, 'Merge CJK outlined PDF into plain base', () => {
+        mergePdf(state, cjkSourceBytes)
+      })
+      const merged = loadOutline(state)
+      assert.equal(merged.length, 2)
+      assert.equal(merged[0]!.title, '第一章 概览')
+      assert.equal(merged[0]!.pageIndex, 2)
+      assert.equal(merged[0]!.children[0]!.open, false)
+      assert.equal(merged[1]!.title, '附录分组')
+      assert.equal(merged[1]!.children[0]!.pageIndex, 3)
+
+      const saved = saveDocument(state)
+      const reopened = openState(saved.data, 'merge-outlines-plain-base-reopened')
+      try {
+        const reopenedOutline = loadOutline(reopened)
+        assert.equal(reopenedOutline.length, 2)
+        assert.equal(reopenedOutline[0]!.title, '第一章 概览')
+        assert.equal(reopenedOutline[0]!.pageIndex, 2)
+        assert.equal(reopenedOutline[1]!.children[0]!.pageIndex, 3)
+      } finally {
+        destroyState(reopened)
+      }
+
+      state.document.undo()
+      assert.deepEqual(loadOutline(state), [], 'undo must restore empty outline on plain base PDF')
+      state.document.redo()
+      assert.equal(loadOutline(state).length, 2, 'redo must restore merged outlines on plain base PDF')
+    } finally {
+      destroyState(state)
+    }
+  }
+
+  // (c) insertAt = 0 (head insertion) and insertAt = 1 (middle insertion)
+  {
+    const simpleSourceBytes = createPdfWithOutlines(
+      ['Src Page 0', 'Src Page 1'],
+      [
+        { title: '源目录一', destPageIndex: 0, children: [] },
+        { title: '源目录二', destPageIndex: 1, children: [] },
+      ],
+    )
+
+    // Head insertion (insertAt = 0): source outlines prepended, base outlines shifted by +2
+    const headState = openState(baseOutlinedBytes, 'merge-outlines-insert-head')
+    try {
+      withOperation(headState, 'Merge at head', () => {
+        mergePdf(headState, simpleSourceBytes, 0)
+      })
+      const outline = loadOutline(headState)
+      assert.deepEqual(
+        outline.map((item) => ({ title: item.title, pageIndex: item.pageIndex })),
+        [
+          { title: '源目录一', pageIndex: 0 },
+          { title: '源目录二', pageIndex: 1 },
+          { title: 'Base Ch 1', pageIndex: 2 },
+          { title: 'Base Ch 2', pageIndex: 3 },
+        ],
+      )
+      assert.ok(readPageText(headState.document, outline[0]!.pageIndex!).includes('Src Page 0'))
+      assert.ok(readPageText(headState.document, outline[1]!.pageIndex!).includes('Src Page 1'))
+      assert.ok(readPageText(headState.document, outline[2]!.pageIndex!).includes('Base Page 0'))
+      assert.ok(readPageText(headState.document, outline[3]!.pageIndex!).includes('Base Page 1'))
+    } finally {
+      destroyState(headState)
+    }
+
+    // Middle insertion (insertAt = 1): base outlines stay at top, Base Ch 1 -> 0, Base Ch 2 -> 3, source -> 1, 2
+    const midState = openState(baseOutlinedBytes, 'merge-outlines-insert-middle')
+    try {
+      withOperation(midState, 'Merge in middle', () => {
+        mergePdf(midState, simpleSourceBytes, 1)
+      })
+      const outline = loadOutline(midState)
+      assert.deepEqual(
+        outline.map((item) => ({ title: item.title, pageIndex: item.pageIndex })),
+        [
+          { title: 'Base Ch 1', pageIndex: 0 },
+          { title: 'Base Ch 2', pageIndex: 3 },
+          { title: '源目录一', pageIndex: 1 },
+          { title: '源目录二', pageIndex: 2 },
+        ],
+      )
+      assert.ok(readPageText(midState.document, outline[0]!.pageIndex!).includes('Base Page 0'))
+      assert.ok(readPageText(midState.document, outline[1]!.pageIndex!).includes('Base Page 1'))
+      assert.ok(readPageText(midState.document, outline[2]!.pageIndex!).includes('Src Page 0'))
+      assert.ok(readPageText(midState.document, outline[3]!.pageIndex!).includes('Src Page 1'))
+    } finally {
+      destroyState(midState)
+    }
+  }
+
+  // (e) Merging a source PDF with no outlines leaves destination outlines intact
+  {
+    const plainSourceBytes = createMultiPagePdf(['Plain Source 0'])
+    const state = openState(baseOutlinedBytes, 'merge-outlines-no-source-outline')
+    try {
+      withOperation(state, 'Merge plain source at head', () => {
+        mergePdf(state, plainSourceBytes, 0)
+      })
+      const outline = loadOutline(state)
+      assert.deepEqual(
+        outline.map((item) => ({ title: item.title, pageIndex: item.pageIndex })),
+        [
+          { title: 'Base Ch 1', pageIndex: 1 },
+          { title: 'Base Ch 2', pageIndex: 2 },
+        ],
+      )
+    } finally {
+      destroyState(state)
+    }
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   testMergeFidelityAndUndoRedo()
+  testMergeOutlinesFidelityAndUndoRedo()
   testMergeEncryptionAndPermissionGates()
   testSelfMergeUuidDeduplication()
   testUnencryptedExtractPagesFidelity()
