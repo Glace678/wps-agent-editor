@@ -433,6 +433,7 @@ pub async fn documents_save_binary(
         force_overwrite,
     )
     .await?;
+    state.record_document_path_mutation(Some(window.label()), &path);
     state.notify_peer_windows_by_path(&window, &path, "save-binary", None);
     Ok(save_document_response(history_warning))
 }
@@ -554,6 +555,7 @@ pub async fn documents_save_text(
         force_overwrite.unwrap_or(false),
     )
     .await?;
+    state.record_document_path_mutation(Some(window.label()), &resolved);
     state.notify_peer_windows_by_path(&window, &resolved, "save-text", None);
     Ok(save_document_response(history_warning))
 }

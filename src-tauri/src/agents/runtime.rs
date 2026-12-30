@@ -307,9 +307,22 @@ pub struct AgentRuntime {
     /// Budget-decoupled hierarchical parse cache for read-only reference tools,
     /// keyed strictly by `(owner, canonical_path_key, file_size, modified_nanos)`.
     reference_cache: Mutex<reference_tools::ReferenceParseCache>,
+    /// Monotonic counter bumped on coordinated disk writes/rollbacks so
+    /// `RunReadCache` invalidates without cross-test global state.
+    doc_mutation_generation: AtomicU64,
 }
 
 impl AgentRuntime {
+    pub fn bump_document_mutation_generation(&self) -> u64 {
+        self.doc_mutation_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    pub fn document_mutation_generation(&self) -> u64 {
+        self.doc_mutation_generation.load(Ordering::Acquire)
+    }
+
     pub fn begin_run(
         &self,
         requested_run_id: &str,

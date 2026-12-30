@@ -608,6 +608,7 @@ where
                 // Post-commit side effects are tracked independently and never
                 // misreport a committed write as a primary write failure.
                 runtime.evict_attachment_cache_for_path(&target.resolved_path);
+                runtime.bump_document_mutation_generation();
                 if let Err(notify_err) = notify_peer(&target.path_key) {
                     post_commit_warnings.push(format!("Peer notification failed: {notify_err}"));
                 }
@@ -670,6 +671,7 @@ where
         ));
     }
     runtime.evict_attachment_cache_for_path(&resolved);
+    runtime.bump_document_mutation_generation();
     let key = path_key(&resolved);
     if let Err(notify_err) = notify_peer(&key) {
         log::warn!("Peer notification after rollback of {key} failed: {notify_err}");

@@ -1,4 +1,5 @@
 use super::*;
+use tauri::Manager;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_agent_turn(
@@ -228,23 +229,17 @@ pub async fn run_agent_chat(
             )?;
             let is_doc_tool = is_document_tool(&call.tool);
             let is_write_doc_tool = document_tools::is_document_write_tool(&call.tool);
-            let target_path_label = call
-                .args
-                .get("targetPath")
-                .or_else(|| call.args.get("path"))
-                .and_then(Value::as_str)
+            let target_path_label = document_tools::extract_explicit_path(&call.args)
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("active:{}", window.label()));
 
             let tool_outcome: AppResult<Value> = if call.tool == "read_document" {
-                match run_read_cache.lookup(&call.args) {
+                let pre_ctx = {
+                    let state = window.try_state::<crate::state::AppState>();
+                    resolve_read_cache_context(state.as_deref(), window.label(), &call.args)
+                };
+                match run_read_cache.lookup(&call.args, &pre_ctx) {
                     ReadCacheLookup::Hit(cached) => Ok(cached),
-                    ReadCacheLookup::StaleVersion { current_version } => Ok(json!({
-                        "success": false,
-                        "errorCode": "STALE_VERSION",
-                        "error": "STALE_VERSION",
-                        "currentVersion": current_version,
-                    })),
                     ReadCacheLookup::Miss => {
                         let outcome = runtime
                             .execute_document_tool(
@@ -257,7 +252,24 @@ pub async fn run_agent_chat(
                             )
                             .await;
                         if let Ok(ref live_result) = outcome {
-                            run_read_cache.record_read_result(&call.args, live_result, round + 1);
+                            let post_ctx = {
+                                let state = window.try_state::<crate::state::AppState>();
+                                resolve_read_cache_context(
+                                    state.as_deref(),
+                                    window.label(),
+                                    &call.args,
+                                )
+                            };
+                            if post_ctx == pre_ctx {
+                                run_read_cache.record_read_result(
+                                    &call.args,
+                                    &post_ctx,
+                                    live_result,
+                                    round + 1,
+                                );
+                            } else {
+                                run_read_cache.invalidate();
+                            }
                         }
                         outcome
                     }
@@ -274,7 +286,7 @@ pub async fn run_agent_chat(
                 reference_tools::execute_reference_tool(runtime, files, window, &call, cancellation)
                     .await
             } else if call.tool == "delegate_task" {
-                match delegation.as_ref() {
+                let outcome = match delegation.as_ref() {
                     Some(capability) => {
                         execute_delegation(
                             AgentExecutionContext {
@@ -296,7 +308,9 @@ pub async fn run_agent_chat(
                         "success": false,
                         "error": "delegate_task is not available outside a multi-agent collaboration",
                     })),
-                }
+                };
+                run_read_cache.invalidate();
+                outcome
             } else {
                 Ok(json!({
                     "success": false,
@@ -351,13 +365,10 @@ pub async fn run_agent_chat(
                         // so the ledger transparently reports partialSuccess without losing prior state.
                         for (_, remaining_call) in calls_iter.by_ref() {
                             if document_tools::is_document_write_tool(&remaining_call.tool) {
-                                let rem_path = remaining_call
-                                    .args
-                                    .get("targetPath")
-                                    .or_else(|| remaining_call.args.get("path"))
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                                    .unwrap_or_else(|| format!("active:{}", window.label()));
+                                let rem_path =
+                                    document_tools::extract_explicit_path(&remaining_call.args)
+                                        .map(str::to_owned)
+                                        .unwrap_or_else(|| format!("active:{}", window.label()));
                                 round_ledger.push_entry(coordinated_edit::FileExecutionEntry {
                                     path_key: rem_path.clone(),
                                     path: rem_path,
@@ -725,27 +736,6 @@ impl DocVersionKey {
         }
         None
     }
-
-    fn matches_expected(&self, expected: &Self) -> bool {
-        if expected.raw_key.is_some() || self.raw_key.is_some() {
-            return self.raw_key == expected.raw_key;
-        }
-        if expected.document_generation.is_some()
-            && self.document_generation != expected.document_generation
-        {
-            return false;
-        }
-        if expected.revision.is_some() && self.revision != expected.revision {
-            return false;
-        }
-        if expected.file_len.is_some() && self.file_len != expected.file_len {
-            return false;
-        }
-        if expected.modified_nanos.is_some() && self.modified_nanos != expected.modified_nanos {
-            return false;
-        }
-        true
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -793,6 +783,83 @@ impl CanonicalReadQuery {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiskFingerprint {
+    len: u64,
+    modified_nanos: Option<u128>,
+}
+
+impl DiskFingerprint {
+    fn capture(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        let modified_nanos = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos());
+        Some(Self {
+            len: metadata.len(),
+            modified_nanos,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadCacheContext {
+    target_path_key: String,
+    generation_stamp: crate::state::DocumentGenerationStamp,
+    disk_fingerprint: Option<DiskFingerprint>,
+}
+
+fn resolve_read_cache_context(
+    state: Option<&crate::state::AppState>,
+    window_label: &str,
+    args: &Map<String, Value>,
+) -> ReadCacheContext {
+    if let Some(raw_path) = document_tools::extract_explicit_path(args) {
+        let path = Path::new(raw_path);
+        let canonical_key = crate::state::simplified_canonical_key(path);
+        let generation_stamp = state
+            .map(|app_state| {
+                app_state.document_generation_stamp(window_label, Some(canonical_key.as_str()))
+            })
+            .unwrap_or_default();
+        return ReadCacheContext {
+            target_path_key: canonical_key,
+            generation_stamp,
+            disk_fingerprint: DiskFingerprint::capture(path),
+        };
+    }
+
+    if let Some(app_state) = state {
+        if let Some(active_key) = app_state.active_document_path_key(window_label) {
+            let disk_path = app_state
+                .active_document_grant(window_label)
+                .map(|granted| PathBuf::from(granted.path))
+                .unwrap_or_else(|| PathBuf::from(&active_key));
+            let generation_stamp =
+                app_state.document_generation_stamp(window_label, Some(active_key.as_str()));
+            return ReadCacheContext {
+                target_path_key: active_key,
+                generation_stamp,
+                disk_fingerprint: DiskFingerprint::capture(&disk_path),
+            };
+        }
+        let generation_stamp = app_state.document_generation_stamp(window_label, None);
+        return ReadCacheContext {
+            target_path_key: format!("untitled:{window_label}"),
+            generation_stamp,
+            disk_fingerprint: None,
+        };
+    }
+
+    ReadCacheContext {
+        target_path_key: format!("untitled:{window_label}"),
+        generation_stamp: crate::state::DocumentGenerationStamp::default(),
+        disk_fingerprint: None,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ReadSummaryRef {
     doc_version: Value,
@@ -800,9 +867,16 @@ struct ReadSummaryRef {
     ref_round: usize,
 }
 
+#[derive(Debug, Clone)]
+struct CachedDocumentState {
+    target_path_key: String,
+    generation_stamp: crate::state::DocumentGenerationStamp,
+    disk_fingerprint: Option<DiskFingerprint>,
+    doc_version_key: DocVersionKey,
+}
+
 enum ReadCacheLookup {
     Hit(Value),
-    StaleVersion { current_version: Value },
     Miss,
 }
 
@@ -822,27 +896,36 @@ fn summarize_read_result(result: &Value) -> String {
 
 #[derive(Default)]
 struct RunReadCache {
-    current_doc_version: Option<(DocVersionKey, Value)>,
-    entries: HashMap<(DocVersionKey, CanonicalReadQuery), ReadSummaryRef>,
+    active_state: Option<CachedDocumentState>,
+    entries: HashMap<(String, DocVersionKey, CanonicalReadQuery), ReadSummaryRef>,
 }
 
 impl RunReadCache {
-    fn lookup(&self, args: &Map<String, Value>) -> ReadCacheLookup {
-        let Some((current_key, current_val)) = &self.current_doc_version else {
+    fn lookup(&mut self, args: &Map<String, Value>, ctx: &ReadCacheContext) -> ReadCacheLookup {
+        let Some(state) = self.active_state.as_ref() else {
             return ReadCacheLookup::Miss;
         };
-        if let Some(expected_raw) = args.get("expectedVersion").filter(|v| !v.is_null()) {
-            let Some(expected_key) = DocVersionKey::from_value(expected_raw) else {
-                return ReadCacheLookup::Miss;
-            };
-            if !current_key.matches_expected(&expected_key) {
-                return ReadCacheLookup::StaleVersion {
-                    current_version: current_val.clone(),
-                };
-            }
+        if state.target_path_key != ctx.target_path_key
+            || state.generation_stamp != ctx.generation_stamp
+            || state.disk_fingerprint != ctx.disk_fingerprint
+        {
+            self.invalidate();
+            return ReadCacheLookup::Miss;
+        }
+        // Never serve a cached hit when the caller requested expectedVersion
+        // verification: pure in-memory renderer edits may not have bumped disk
+        // metadata or emitted an IPC event, so live execution must perform the
+        // authoritative STALE_VERSION check.
+        if args.get("expectedVersion").is_some_and(|v| !v.is_null()) {
+            return ReadCacheLookup::Miss;
         }
         let query = CanonicalReadQuery::from_args(args);
-        if let Some(entry) = self.entries.get(&(current_key.clone(), query)) {
+        let cache_key = (
+            ctx.target_path_key.clone(),
+            state.doc_version_key.clone(),
+            query,
+        );
+        if let Some(entry) = self.entries.get(&cache_key) {
             return ReadCacheLookup::Hit(json!({
                 "success": true,
                 "deduplicated": true,
@@ -857,16 +940,12 @@ impl RunReadCache {
     fn record_read_result(
         &mut self,
         args: &Map<String, Value>,
+        ctx: &ReadCacheContext,
         result: &Value,
         round_one_based: usize,
     ) {
         if result.get("errorCode").and_then(Value::as_str) == Some("STALE_VERSION") {
-            self.entries.clear();
-            if let Some(current_val) = result.get("currentVersion") {
-                if let Some(key) = DocVersionKey::from_value(current_val) {
-                    self.current_doc_version = Some((key, current_val.clone()));
-                }
-            }
+            self.invalidate();
             return;
         }
         let succeeded = result
@@ -879,17 +958,24 @@ impl RunReadCache {
         let Some((version_key, version_val)) = DocVersionKey::from_tool_result(result) else {
             return;
         };
-        let version_changed = self
-            .current_doc_version
-            .as_ref()
-            .is_some_and(|(prev_key, _)| prev_key != &version_key);
-        if version_changed {
+        let state_changed = self.active_state.as_ref().is_some_and(|prev| {
+            prev.target_path_key != ctx.target_path_key
+                || prev.generation_stamp != ctx.generation_stamp
+                || prev.disk_fingerprint != ctx.disk_fingerprint
+                || prev.doc_version_key != version_key
+        });
+        if state_changed {
             self.entries.clear();
         }
-        self.current_doc_version = Some((version_key.clone(), version_val.clone()));
+        self.active_state = Some(CachedDocumentState {
+            target_path_key: ctx.target_path_key.clone(),
+            generation_stamp: ctx.generation_stamp,
+            disk_fingerprint: ctx.disk_fingerprint.clone(),
+            doc_version_key: version_key.clone(),
+        });
         let query = CanonicalReadQuery::from_args(args);
         self.entries.insert(
-            (version_key, query),
+            (ctx.target_path_key.clone(), version_key, query),
             ReadSummaryRef {
                 doc_version: version_val,
                 summary: summarize_read_result(result),
@@ -899,7 +985,7 @@ impl RunReadCache {
     }
 
     fn invalidate(&mut self) {
-        self.current_doc_version = None;
+        self.active_state = None;
         self.entries.clear();
     }
 }
@@ -2059,6 +2145,7 @@ mod tests {
     #[test]
     fn run_read_cache_deduplicates_across_rounds_and_invalidates_on_write_or_version_change() {
         let mut cache = RunReadCache::default();
+        let ctx = resolve_read_cache_context(None, "main", &Map::new());
         let query_round_1: Map<String, Value> =
             serde_json::from_value(json!({ "startBlock": 1, "endBlock": 20 })).unwrap();
         let query_round_3: Map<String, Value> = serde_json::from_value(json!({
@@ -2070,7 +2157,7 @@ mod tests {
 
         // Round 1: cold miss -> IPC executes and populates cache.
         assert!(matches!(
-            cache.lookup(&query_round_1),
+            cache.lookup(&query_round_1, &ctx),
             ReadCacheLookup::Miss
         ));
         let round_1_result = json!({
@@ -2078,10 +2165,10 @@ mod tests {
             "docVersion": { "documentGeneration": 2, "revision": 5 },
             "content": "[Word Document: 120 blocks]\nP1: Executive Summary\nP2: Details...",
         });
-        cache.record_read_result(&query_round_1, &round_1_result, 1);
+        cache.record_read_result(&query_round_1, &ctx, &round_1_result, 1);
 
         // Round 3: identical semantic query (with default mode + reordered keys) hits cache without IPC.
-        let hit = match cache.lookup(&query_round_3) {
+        let hit = match cache.lookup(&query_round_3, &ctx) {
             ReadCacheLookup::Hit(value) => value,
             _ => panic!("expected round 3 identical read_document to hit run_read_cache"),
         };
@@ -2094,34 +2181,51 @@ mod tests {
             .as_str()
             .is_some_and(|s| s.contains("[Word Document: 120 blocks]")));
 
-        // Expected version mismatch must fail closed with STALE_VERSION instead of returning cached hit.
-        let stale_query: Map<String, Value> = serde_json::from_value(json!({
+        // Any read carrying expectedVersion must miss cache so live execution performs
+        // authoritative STALE_VERSION verification instead of trusting a local snapshot.
+        let expected_version_query: Map<String, Value> = serde_json::from_value(json!({
             "startBlock": 1,
             "endBlock": 20,
-            "expectedVersion": { "documentGeneration": 2, "revision": 4 }
+            "expectedVersion": { "documentGeneration": 2, "revision": 5 }
         }))
         .unwrap();
-        match cache.lookup(&stale_query) {
-            ReadCacheLookup::StaleVersion { current_version } => {
-                assert_eq!(current_version["revision"], 5);
-            }
-            _ => panic!("expected stale expectedVersion to return StaleVersion"),
-        }
-
-        // Write operation invalidates cache -> Round 4 must miss and re-read.
-        cache.invalidate();
         assert!(matches!(
-            cache.lookup(&query_round_3),
+            cache.lookup(&expected_version_query, &ctx),
             ReadCacheLookup::Miss
         ));
 
-        // Recording a read with a newer docVersion also invalidates older version entries.
+        // Recording a live STALE_VERSION response clears stale cached entries.
+        let stale_live_result = json!({
+            "success": false,
+            "errorCode": "STALE_VERSION",
+            "error": "STALE_VERSION",
+            "currentVersion": { "documentGeneration": 2, "revision": 6 }
+        });
+        cache.record_read_result(&expected_version_query, &ctx, &stale_live_result, 3);
+        assert!(matches!(
+            cache.lookup(&query_round_3, &ctx),
+            ReadCacheLookup::Miss
+        ));
+
+        // Write / delegate_task invalidation clears cache -> next read must miss.
         let v6_result = json!({
             "success": true,
             "docVersion": { "documentGeneration": 2, "revision": 6 },
             "content": "[Word Document: 121 blocks]\nP1: Updated Summary",
         });
-        cache.record_read_result(&query_round_1, &v6_result, 4);
+        cache.record_read_result(&query_round_1, &ctx, &v6_result, 4);
+        assert!(matches!(
+            cache.lookup(&query_round_3, &ctx),
+            ReadCacheLookup::Hit(_)
+        ));
+        cache.invalidate();
+        assert!(matches!(
+            cache.lookup(&query_round_3, &ctx),
+            ReadCacheLookup::Miss
+        ));
+
+        // Recording a read with a newer docVersion also invalidates older version entries.
+        cache.record_read_result(&query_round_1, &ctx, &v6_result, 4);
         let outline_query: Map<String, Value> =
             serde_json::from_value(json!({ "mode": "outline" })).unwrap();
         let v7_result = json!({
@@ -2129,14 +2233,138 @@ mod tests {
             "docVersion": { "documentGeneration": 2, "revision": 7 },
             "content": "[Word Outline]",
         });
-        cache.record_read_result(&outline_query, &v7_result, 5);
+        cache.record_read_result(&outline_query, &ctx, &v7_result, 5);
         // Earlier revision-6 slice entry was cleared when docVersion advanced to 7.
         assert!(matches!(
-            cache.lookup(&query_round_1),
+            cache.lookup(&query_round_1, &ctx),
             ReadCacheLookup::Miss
         ));
         assert!(matches!(
-            cache.lookup(&outline_query),
+            cache.lookup(&outline_query, &ctx),
+            ReadCacheLookup::Hit(_)
+        ));
+    }
+
+    #[test]
+    fn run_read_cache_invalidates_on_path_switch_generation_bump_disk_change_and_supports_string_doc_version(
+    ) {
+        use crate::files::access::GrantSource;
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_test(
+            temp.path().join("app-data"),
+            temp.path().to_path_buf(),
+        )
+        .unwrap();
+
+        let doc_a = temp.path().join("report-a.md");
+        let doc_b = temp.path().join("report-b.md");
+        std::fs::write(&doc_a, "alpha v1").unwrap();
+        std::fs::write(&doc_b, "beta v1").unwrap();
+
+        let grant_a = state
+            .files
+            .access
+            .grant_existing("main", &doc_a, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let grant_b = state
+            .files
+            .access
+            .grant_existing("main", &doc_b, true, GrantSource::CurrentDocument)
+            .unwrap();
+
+        state.set_window_current_file("main", Some(grant_a.clone()));
+        let mut cache = RunReadCache::default();
+        let slice_query: Map<String, Value> =
+            serde_json::from_value(json!({ "startBlock": 1, "endBlock": 10 })).unwrap();
+
+        let ctx_a_initial = resolve_read_cache_context(Some(&state), "main", &slice_query);
+        let pdf_v1 = json!({
+            "success": true,
+            "docVersion": "pdf:v1:abc",
+            "content": "Page 1 content",
+        });
+        cache.record_read_result(&slice_query, &ctx_a_initial, &pdf_v1, 1);
+
+        // 1. Unchanged same-path, same-generation, same string docVersion hits deduplication.
+        let ctx_a_same = resolve_read_cache_context(Some(&state), "main", &slice_query);
+        let hit = match cache.lookup(&slice_query, &ctx_a_same) {
+            ReadCacheLookup::Hit(value) => value,
+            ReadCacheLookup::Miss => panic!("expected unchanged string docVersion read to hit"),
+        };
+        assert_eq!(hit["deduplicated"], true);
+        assert_eq!(hit["docVersion"], "pdf:v1:abc");
+
+        // 2. Switching active tab to doc_b changes target_path_key and window generation -> Miss.
+        state.set_window_current_file("main", Some(grant_b));
+        let ctx_b = resolve_read_cache_context(Some(&state), "main", &slice_query);
+        assert_ne!(ctx_a_initial.target_path_key, ctx_b.target_path_key);
+        assert!(matches!(
+            cache.lookup(&slice_query, &ctx_b),
+            ReadCacheLookup::Miss
+        ));
+
+        // 3. Switch back to doc_a, repopulate, then bump document mutation generation -> Miss.
+        state.set_window_current_file("main", Some(grant_a));
+        let ctx_a_rebound = resolve_read_cache_context(Some(&state), "main", &slice_query);
+        cache.record_read_result(&slice_query, &ctx_a_rebound, &pdf_v1, 2);
+        assert!(matches!(
+            cache.lookup(&slice_query, &ctx_a_rebound),
+            ReadCacheLookup::Hit(_)
+        ));
+        state.record_window_document_mutation("main");
+        let ctx_a_after_event = resolve_read_cache_context(Some(&state), "main", &slice_query);
+        assert!(matches!(
+            cache.lookup(&slice_query, &ctx_a_after_event),
+            ReadCacheLookup::Miss
+        ));
+
+        // 4. Repopulate, then mutate doc_a externally on disk (changing size) -> Miss.
+        cache.record_read_result(&slice_query, &ctx_a_after_event, &pdf_v1, 3);
+        assert!(matches!(
+            cache.lookup(&slice_query, &ctx_a_after_event),
+            ReadCacheLookup::Hit(_)
+        ));
+        std::fs::write(&doc_a, "alpha v2 modified externally on disk").unwrap();
+        let ctx_a_after_disk = resolve_read_cache_context(Some(&state), "main", &slice_query);
+        assert_ne!(
+            ctx_a_after_event.disk_fingerprint,
+            ctx_a_after_disk.disk_fingerprint
+        );
+        assert!(matches!(
+            cache.lookup(&slice_query, &ctx_a_after_disk),
+            ReadCacheLookup::Miss
+        ));
+
+        // 5. Coordinated edit runtime mutation generation bump also invalidates cache.
+        cache.record_read_result(&slice_query, &ctx_a_after_disk, &pdf_v1, 4);
+        assert!(matches!(
+            cache.lookup(&slice_query, &ctx_a_after_disk),
+            ReadCacheLookup::Hit(_)
+        ));
+        state.agent_runtime.bump_document_mutation_generation();
+        let ctx_a_after_coord = resolve_read_cache_context(Some(&state), "main", &slice_query);
+        assert!(matches!(
+            cache.lookup(&slice_query, &ctx_a_after_coord),
+            ReadCacheLookup::Miss
+        ));
+
+        // 6. String docVersion update invalidates previous string version entries.
+        cache.record_read_result(&slice_query, &ctx_a_after_coord, &pdf_v1, 5);
+        let page2_query: Map<String, Value> =
+            serde_json::from_value(json!({ "startPage": 2, "endPage": 2 })).unwrap();
+        let pdf_v2 = json!({
+            "success": true,
+            "docVersion": "pdf:v2:def",
+            "content": "Page 2 content",
+        });
+        cache.record_read_result(&page2_query, &ctx_a_after_coord, &pdf_v2, 6);
+        assert!(matches!(
+            cache.lookup(&slice_query, &ctx_a_after_coord),
+            ReadCacheLookup::Miss
+        ));
+        assert!(matches!(
+            cache.lookup(&page2_query, &ctx_a_after_coord),
             ReadCacheLookup::Hit(_)
         ));
     }

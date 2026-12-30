@@ -258,7 +258,14 @@ pub async fn agents_document_event(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<CommandSuccess> {
+    let is_mutation_event = matches!(
+        event.event_type.as_str(),
+        "operation-applied" | "operation-undone" | "revision-changed" | "conflict"
+    );
     state.agent_runtime.forward_document_event(event, &window)?;
+    if is_mutation_event {
+        state.record_window_document_mutation(window.label());
+    }
     Ok(CommandSuccess {
         success: true,
         already_finished: None,

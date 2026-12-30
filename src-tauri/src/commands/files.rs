@@ -841,6 +841,10 @@ fn rename_file_for_state(
         })?;
     if let Some(ref info) = renamed {
         state.migrate_window_renamed_file(owner, &info.old_path, info.granted.as_ref());
+        state.record_document_path_mutation(Some(owner), &info.old_path);
+        if let Some(ref granted) = info.granted {
+            state.record_document_path_mutation(Some(owner), Path::new(&granted.path));
+        }
     }
     Ok((result, renamed))
 }
@@ -1041,7 +1045,7 @@ pub async fn files_delete(
     })
     .await?;
 
-    Ok(finalize_delete_result(
+    let finalized = finalize_delete_result(
         window.label(),
         &state.files,
         &state.agent_runtime,
@@ -1049,7 +1053,11 @@ pub async fn files_delete(
         result,
         |entries| grant_recent_async(&window, entries),
     )
-    .await)
+    .await;
+    if finalized.success {
+        state.record_document_path_mutation(Some(window.label()), &deleted_file);
+    }
+    Ok(finalized)
 }
 
 #[tauri::command]
@@ -1381,6 +1389,7 @@ pub async fn files_history_restore(
         &state.agent_runtime,
         |p| state.is_file_open_in_other_window(owner, p),
         |restored_path| {
+            state.record_document_path_mutation(Some(window.label()), restored_path);
             state.notify_peer_windows_by_path(&window, restored_path, "history-restore", None);
         },
     )

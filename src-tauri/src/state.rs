@@ -10,7 +10,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
@@ -131,6 +134,7 @@ pub struct AppState {
         parking_lot::Mutex<HashMap<String, HashMap<String, crate::files::models::GrantedPath>>>,
     current_files_seq: parking_lot::Mutex<HashMap<String, u64>>,
     active_files: parking_lot::Mutex<HashMap<String, String>>,
+    document_generations: DocumentGenerations,
     pub(crate) window_guard: parking_lot::Mutex<crate::window_guard::WindowGuard>,
     window_lifecycle: parking_lot::Mutex<WindowLifecycleFence>,
 }
@@ -192,6 +196,7 @@ impl AppState {
             current_files: parking_lot::Mutex::new(HashMap::new()),
             current_files_seq: parking_lot::Mutex::new(HashMap::new()),
             active_files: parking_lot::Mutex::new(HashMap::new()),
+            document_generations: DocumentGenerations::default(),
             window_guard: parking_lot::Mutex::new(crate::window_guard::WindowGuard::default()),
             window_lifecycle: parking_lot::Mutex::new(WindowLifecycleFence::default()),
         })
@@ -303,6 +308,7 @@ impl AppState {
             self.document_index
                 .release_window_paths(window_label, &removed_keys);
         }
+        self.document_generations.bump_window(window_label);
         true
     }
 
@@ -347,6 +353,9 @@ impl AppState {
             active.remove(window_label);
             current.remove(window_label);
         }
+        drop(active);
+        drop(current);
+        self.document_generations.bump_window(window_label);
         true
     }
 
@@ -412,7 +421,48 @@ impl AppState {
                 current.remove(window_label);
             }
         }
+        drop(active);
+        drop(current);
+        self.document_generations.bump_window(window_label);
         true
+    }
+
+    /// Returns a lock-free-snapshot of the current document mutation
+    /// generations for `window_label` and an optional normalized `path_key`.
+    pub fn document_generation_stamp(
+        &self,
+        window_label: &str,
+        path_key: Option<&str>,
+    ) -> DocumentGenerationStamp {
+        let (window_gen, path_gen) = self.document_generations.snapshot(window_label, path_key);
+        DocumentGenerationStamp {
+            window_gen,
+            path_gen,
+            runtime_gen: self.agent_runtime.document_mutation_generation(),
+        }
+    }
+
+    /// Records a document mutation scoped to `window_label` (and its active
+    /// document path, if any) so in-flight agent read caches invalidate.
+    pub fn record_window_document_mutation(&self, window_label: &str) {
+        let active_key = self.active_document_path_key(window_label);
+        self.document_generations
+            .bump(Some(window_label), active_key.as_deref());
+    }
+
+    /// Records a document mutation for an already-normalized `path_key` and
+    /// optional initiating `window_label`.
+    pub fn record_document_path_key_mutation(&self, window_label: Option<&str>, path_key: &str) {
+        let trimmed = path_key.trim();
+        let path_opt = (!trimmed.is_empty()).then_some(trimmed);
+        self.document_generations.bump(window_label, path_opt);
+    }
+
+    /// Records a document mutation for `path` (computing its canonical key
+    /// outside all locks) and optional initiating `window_label`.
+    pub fn record_document_path_mutation(&self, window_label: Option<&str>, path: &Path) {
+        let key = simplified_canonical_key(path);
+        self.document_generations.bump(window_label, Some(&key));
     }
 
     /// Returns the normalized canonical path key of `window_label`'s active
@@ -678,6 +728,7 @@ impl AppState {
             let mut current = self.current_files.lock();
             self.current_files_seq.lock().remove(window_label);
             self.active_files.lock().remove(window_label);
+            self.document_generations.remove_window(window_label);
             let removed = current.remove(window_label);
             let remaining_keys: HashSet<String> = current
                 .values()
@@ -835,9 +886,61 @@ fn accept_and_commit_seq(
     true
 }
 
-fn simplified_canonical_key(path: &Path) -> String {
+pub(crate) fn simplified_canonical_key(path: &Path) -> String {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     crate::files::path_key(dunce::simplified(&canonical))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DocumentGenerationStamp {
+    pub window_gen: u64,
+    pub path_gen: u64,
+    pub runtime_gen: u64,
+}
+
+#[derive(Default)]
+struct DocumentGenerations {
+    next_seq: AtomicU64,
+    by_window: parking_lot::Mutex<HashMap<String, u64>>,
+    by_path: parking_lot::Mutex<HashMap<String, u64>>,
+}
+
+impl DocumentGenerations {
+    fn next_generation(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    fn bump_window(&self, window_label: &str) {
+        let gen = self.next_generation();
+        self.by_window.lock().insert(window_label.to_owned(), gen);
+    }
+
+    fn bump(&self, window_label: Option<&str>, path_key: Option<&str>) {
+        let gen = self.next_generation();
+        if let Some(label) = window_label {
+            self.by_window.lock().insert(label.to_owned(), gen);
+        }
+        if let Some(key) = path_key {
+            self.by_path.lock().insert(key.to_owned(), gen);
+        }
+    }
+
+    fn snapshot(&self, window_label: &str, path_key: Option<&str>) -> (u64, u64) {
+        let window_gen = self
+            .by_window
+            .lock()
+            .get(window_label)
+            .copied()
+            .unwrap_or(0);
+        let path_gen = path_key
+            .and_then(|key| self.by_path.lock().get(key).copied())
+            .unwrap_or(0);
+        (window_gen, path_gen)
+    }
+
+    fn remove_window(&self, window_label: &str) {
+        self.by_window.lock().remove(window_label);
+    }
 }
 
 #[derive(Default)]
