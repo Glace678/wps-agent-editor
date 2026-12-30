@@ -1112,9 +1112,11 @@ fn map_index_error_to_app_error(error: &IndexError) -> AppError {
             AppError::new(codes::ACCESS_DENIED, message.clone())
         }
         IndexError::NotFound { message } => AppError::not_found(message.clone()),
-        IndexError::StaleVersion { message, .. } => AppError::new("STALE_VERSION", message.clone()),
+        IndexError::StaleVersion { message, .. } => {
+            AppError::new(codes::FILE_CONFLICT, message.clone())
+        }
         IndexError::LimitExceeded { message, .. } => {
-            AppError::new("LIMIT_EXCEEDED", message.clone())
+            AppError::new(codes::DOCUMENT_PROCESSING_LIMIT, message.clone())
         }
     }
 }
