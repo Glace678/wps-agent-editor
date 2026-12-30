@@ -37,6 +37,7 @@ import {
 } from '../src/lightweight-office/agent/useAgentBridge'
 import {
   createReadonlyDocumentLocator,
+  formatDocVersionKey,
   readonlyDocumentLocator,
 } from '../src/lightweight-office/agent/readonly-locator'
 import { forgetFileGrant, registerFileGrant } from '../src/platform/grants'
@@ -68,7 +69,7 @@ import type {
   PdfTextParagraph,
 } from '../src/lightweight-office/pdf/mupdf-protocol'
 import type { SystemFontFace } from '../src/lightweight-office/utils/system-fonts'
-import type { DocumentEvent } from '../src/types/document'
+import type { DocVersionKey, DocumentEvent, PdfOutlineNode } from '../src/types/document'
 
 async function verifyVisibleWordOperations(): Promise<void> {
   const insertedContent: string[] = []
@@ -7259,7 +7260,7 @@ async function verifyPdfPageCacheBudgetOutlineAndLocate(): Promise<void> {
     totalPages: number
     nextSuggestedRange: [number, number]
     outline: Array<{ title: string; page: number | null }>
-    docVersion: string
+    docVersion: DocVersionKey
   }
   assert.equal(defaultRead.success, true)
   assert.equal(defaultRead.truncated, true)
@@ -7276,7 +7277,7 @@ async function verifyPdfPageCacheBudgetOutlineAndLocate(): Promise<void> {
   assert.ok(utf8ByteLength(JSON.stringify(defaultRead)) <= PDF_SLICE_SAFE_BYTES, 'serialized JSON payload must stay within 160 KiB safe budget')
   assert.ok(outlineCalls >= 1)
   const initialDocVersion = defaultRead.docVersion
-  assert.ok(initialDocVersion.length > 0)
+  assert.deepEqual(initialDocVersion, documentBridge.getDocVersion())
 
   // 2. Ranged query startPage=91, endPage=100 populates page-level cache; second query hits cache
   //    with 0 additional extractText calls; incrementing editEpochRef immediately invalidates cache.
@@ -7290,7 +7291,7 @@ async function verifyPdfPageCacheBudgetOutlineAndLocate(): Promise<void> {
     content: string
     returnedPageRange: [number, number]
     truncated: boolean
-    docVersion: string
+    docVersion: DocVersionKey
   }
   assert.equal(rangeFirst.success, true)
   assert.deepEqual(rangeFirst.returnedPageRange, [91, 100])
@@ -7307,14 +7308,15 @@ async function verifyPdfPageCacheBudgetOutlineAndLocate(): Promise<void> {
   assert.equal(extractCalls.length, callsBeforeRange + 1, 'second query for pages 91-100 must hit page-level cache')
 
   editEpochRef.current += 1
+  documentBridge.markUserEdit()
   const rangeAfterEdit = await documentBridge.execute({
     action: 'readDocument',
     startPage: 91,
     endPage: 100,
-  }) as { success: boolean; docVersion: string }
+  }) as { success: boolean; docVersion: DocVersionKey }
   assert.equal(rangeAfterEdit.success, true)
   assert.equal(extractCalls.length, callsBeforeRange + 2, 'incrementing editEpochRef must invalidate page-level cache')
-  assert.notEqual(rangeAfterEdit.docVersion, initialDocVersion)
+  assert.notDeepEqual(rangeAfterEdit.docVersion, initialDocVersion)
   const updatedDocVersion = rangeAfterEdit.docVersion
 
   // Out-of-bounds page and 0-hit search return structured NOT_FOUND without fabricating success.
@@ -9490,6 +9492,313 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyPdfOutlineRoutingDocVersionProtocolAndExternalReload(): Promise<void> {
+  const filePath = '/mock/pdf-q6-q11-q12-120p.pdf'
+  let readDocCalls = 0
+  let outlineBehavior: 'bookmarks' | 'empty' | 'throw' | 'oversized' = 'bookmarks'
+  const locatedPages: number[] = []
+
+  const buildSampledPages = (startPage: number, endPage: number): string => {
+    const chunks: string[] = []
+    for (let page = startPage; page <= endPage; page += 1) {
+      chunks.push(`--- Page ${page} / 120 ---\nChapter heading on page ${page}\n${'Body filler '.repeat(140)}`)
+    }
+    return chunks.join('\n\n')
+  }
+
+  const bookmarks: PdfOutlineNode[] = [
+    {
+      title: 'Part I: Overview',
+      page: 1,
+      pageIndex: 0,
+      children: [
+        { title: '1.1 Scope', page: 3, pageIndex: 2, children: [] },
+        { title: '1.2 Architecture', page: 12, pageIndex: 11, children: [] },
+      ],
+    },
+    {
+      title: 'Part II: Deep Dive',
+      page: 48,
+      pageIndex: 47,
+      children: [
+        { title: '2.1 Runtime Contracts', page: 76, pageIndex: 75, children: [] },
+        { title: '2.2 Appendix', page: 118, pageIndex: 117, children: [] },
+      ],
+    },
+  ]
+
+  const oversizedBookmarks: PdfOutlineNode[] = Array.from({ length: 100 }, (_, idx) => ({
+    title: `Section ${idx + 1}`,
+    page: idx + 1,
+    pageIndex: idx,
+    children: [],
+  }))
+
+  const mockAdapter: PdfDocumentBridgeAdapter = {
+    getPageCount: () => 120,
+    getDocVersion: () => documentBridge.getDocVersion(),
+    async getOutline(): Promise<PdfOutlineNode[]> {
+      if (outlineBehavior === 'empty') {
+        return []
+      }
+      if (outlineBehavior === 'throw') {
+        throw new Error('simulated outline worker failure')
+      }
+      if (outlineBehavior === 'oversized') {
+        return oversizedBookmarks
+      }
+      return bookmarks
+    },
+    async readDocument(options): Promise<string> {
+      readDocCalls += 1
+      const start = options?.startPage ?? 1
+      const end = options?.endPage ?? Math.min(120, start + 9)
+      return buildSampledPages(start, end)
+    },
+    async readDocumentStructured(options) {
+      const start = options?.startPage ?? 1
+      const end = options?.endPage ?? Math.min(120, start + 9)
+      return {
+        success: true,
+        content: buildSampledPages(start, end),
+        truncated: end < 120,
+        returnedPageRange: [start, end],
+        totalPages: 120,
+        docVersion: documentBridge.getDocVersion(),
+      }
+    },
+    async locateMatch(target) {
+      locatedPages.push(target.page)
+      return {
+        ok: true,
+        page: target.page,
+        docVersion: documentBridge.getDocVersion(),
+      }
+    },
+    goToPage(page: number) {
+      locatedPages.push(page)
+    },
+  }
+
+  documentBridge.clear()
+  documentBridge.setPdfAdapter(mockAdapter, filePath)
+  registerFileGrant({ path: filePath, grantId: 'grant-pdf-q6-q11-q12' }, 'document')
+
+  try {
+    // Q6a: mode='outline' routes to pdfAdapter.getOutline() first and returns full bookmark tree within 160 KiB.
+    const bookmarkOutline = await documentBridge.execute({
+      action: 'readDocument',
+      mode: 'outline',
+    }) as {
+      success: boolean
+      mode: string
+      outline?: PdfOutlineNode[]
+      content: string
+      totalPages?: number
+      docVersion: DocVersionKey
+      truncated: boolean
+    }
+    assert.equal(bookmarkOutline.success, true)
+    assert.equal(bookmarkOutline.mode, 'outline')
+    assert.equal(bookmarkOutline.totalPages, 120)
+    assert.equal(bookmarkOutline.truncated, false)
+    assert.equal(readDocCalls, 0, 'outline mode with bookmarks must not fall back to page sampling')
+    assert.ok(Array.isArray(bookmarkOutline.outline) && bookmarkOutline.outline.length === 2)
+    assert.equal(bookmarkOutline.outline[1].children[1].page, 118)
+    assert.ok(bookmarkOutline.content.includes('Part I: Overview (Page 1)'))
+    assert.ok(bookmarkOutline.content.includes('2.2 Appendix (Page 118)'))
+    assert.deepEqual(bookmarkOutline.docVersion, documentBridge.getDocVersion())
+    assert.ok(utf8ByteLength(JSON.stringify(bookmarkOutline)) <= PDF_SLICE_SAFE_BYTES)
+
+    // Q6b: oversized bookmark tree respects 80-node budget and sets truncated=true.
+    outlineBehavior = 'oversized'
+    const cappedOutline = await documentBridge.execute({
+      action: 'readDocument',
+      mode: 'outline',
+    }) as {
+      success: boolean
+      outline?: PdfOutlineNode[]
+      truncated: boolean
+    }
+    assert.equal(cappedOutline.success, true)
+    assert.equal(cappedOutline.truncated, true)
+    assert.ok(Array.isArray(cappedOutline.outline) && cappedOutline.outline.length === 80)
+
+    // Q6c: empty getOutline() falls back to first 10 pages and parses "--- Page N / 120 ---" headers per page.
+    outlineBehavior = 'empty'
+    const emptyFallback = await documentBridge.execute({
+      action: 'readDocument',
+      mode: 'outline',
+    }) as {
+      success: boolean
+      mode: string
+      outline?: PdfOutlineNode[]
+      content: string
+    }
+    assert.equal(emptyFallback.success, true)
+    assert.equal(emptyFallback.mode, 'outline')
+    assert.equal(emptyFallback.outline, undefined)
+    assert.equal(readDocCalls, 1)
+    assert.ok(emptyFallback.content.includes('- Page 1: Chapter heading on page 1'))
+    assert.ok(emptyFallback.content.includes('- Page 10: Chapter heading on page 10'))
+
+    // Q6d: getOutline() error falls back cleanly without fabricating bookmarks.
+    outlineBehavior = 'throw'
+    const errorFallback = await documentBridge.execute({
+      action: 'readDocument',
+      mode: 'outline',
+    }) as {
+      success: boolean
+      outline?: PdfOutlineNode[]
+      content: string
+    }
+    assert.equal(errorFallback.success, true)
+    assert.equal(errorFallback.outline, undefined)
+    assert.ok(errorFallback.content.includes('- Page 10: Chapter heading on page 10'))
+
+    // Q11: docVersion returned by readDocument (object + canonical string) round-trips through readDocument & locateDocument.
+    const sliceRead = await documentBridge.execute({
+      action: 'readDocument',
+      startPage: 12,
+      endPage: 12,
+    }) as {
+      success: boolean
+      docVersion: DocVersionKey
+    }
+    assert.equal(sliceRead.success, true)
+    const vObj = sliceRead.docVersion
+    assert.deepEqual(vObj, documentBridge.getDocVersion())
+    const vStr = formatDocVersionKey(vObj)
+
+    const readWithObj = await documentBridge.execute({
+      action: 'readDocument',
+      startPage: 12,
+      endPage: 12,
+      expectedVersion: vObj,
+    }) as { success: boolean; docVersion: DocVersionKey }
+    assert.equal(readWithObj.success, true)
+    assert.deepEqual(readWithObj.docVersion, vObj)
+
+    const readWithStr = await documentBridge.execute({
+      action: 'readDocument',
+      startPage: 12,
+      endPage: 12,
+      expectedVersion: vStr,
+    }) as { success: boolean }
+    assert.equal(readWithStr.success, true)
+
+    const locateWithObj = await documentBridge.execute({
+      action: 'locateDocument',
+      filePath,
+      page: 12,
+      expectedVersion: vObj,
+    }) as { success: boolean; docVersion?: DocVersionKey }
+    assert.equal(locateWithObj.success, true)
+    assert.deepEqual(locateWithObj.docVersion, vObj)
+
+    const locateWithStr = await documentBridge.execute({
+      action: 'locateDocument',
+      filePath,
+      page: 12,
+      expectedVersion: vStr,
+    }) as { success: boolean; docVersion?: DocVersionKey }
+    assert.equal(locateWithStr.success, true)
+    assert.deepEqual(locateWithStr.docVersion, vObj)
+
+    // Legacy path:gen:epoch string must be rejected as STALE_VERSION by both readDocument and locateDocument.
+    const legacyStr = `${filePath}:${vObj.documentGeneration}:${vObj.revision}`
+    const locateWithLegacyStr = await documentBridge.execute({
+      action: 'locateDocument',
+      filePath,
+      page: 12,
+      expectedVersion: legacyStr,
+    }) as { success: boolean; errorCode?: string; currentVersion?: DocVersionKey }
+    assert.equal(locateWithLegacyStr.success, false)
+    assert.equal(locateWithLegacyStr.errorCode, 'STALE_VERSION')
+    assert.deepEqual(locateWithLegacyStr.currentVersion, vObj)
+
+    // Q12: external reload advances DocVersionKey, emits revision-changed, and invalidates old docVersion.
+    const revisionEvents: DocumentEvent[] = []
+    const unsubscribe = documentBridge.subscribeDocumentEvents((event) => {
+      if (event.type === 'revision-changed') {
+        revisionEvents.push(event)
+      }
+    })
+    try {
+      assert.equal(
+        documentBridge.notifyExternalReload('/mock/unrelated.pdf', { fileLen: 123, modifiedNanos: '1' }),
+        false,
+      )
+      assert.deepEqual(documentBridge.getDocVersion(), vObj)
+
+      const reloaded = documentBridge.notifyExternalReload(filePath, {
+        fileLen: 98765,
+        modifiedNanos: '1767000000000',
+      })
+      assert.equal(reloaded, true)
+      const reloadedVersion = documentBridge.getDocVersion()
+      assert.equal(reloadedVersion.documentGeneration, vObj.documentGeneration)
+      assert.equal(reloadedVersion.revision, vObj.revision + 1)
+      assert.equal(reloadedVersion.fileLen, 98765)
+      assert.equal(reloadedVersion.modifiedNanos, '1767000000000')
+      assert.ok(revisionEvents.some((event) => event.message === 'external-reload'))
+
+      const staleRead = await documentBridge.execute({
+        action: 'readDocument',
+        startPage: 1,
+        endPage: 1,
+        expectedVersion: vObj,
+      }) as { success: boolean; errorCode?: string; currentVersion?: DocVersionKey }
+      assert.equal(staleRead.success, false)
+      assert.equal(staleRead.errorCode, 'STALE_VERSION')
+      assert.deepEqual(staleRead.currentVersion, reloadedVersion)
+
+      const staleLocateObj = await documentBridge.execute({
+        action: 'locateDocument',
+        filePath,
+        page: 1,
+        expectedVersion: vObj,
+      }) as { success: boolean; errorCode?: string; currentVersion?: DocVersionKey }
+      assert.equal(staleLocateObj.success, false)
+      assert.equal(staleLocateObj.errorCode, 'STALE_VERSION')
+      assert.deepEqual(staleLocateObj.currentVersion, reloadedVersion)
+
+      const staleLocateStr = await documentBridge.execute({
+        action: 'locateDocument',
+        filePath,
+        page: 1,
+        expectedVersion: vStr,
+      }) as { success: boolean; errorCode?: string; currentVersion?: DocVersionKey }
+      assert.equal(staleLocateStr.success, false)
+      assert.equal(staleLocateStr.errorCode, 'STALE_VERSION')
+      assert.deepEqual(staleLocateStr.currentVersion, reloadedVersion)
+
+      const freshRead = await documentBridge.execute({
+        action: 'readDocument',
+        startPage: 1,
+        endPage: 1,
+        expectedVersion: reloadedVersion,
+      }) as { success: boolean; docVersion: DocVersionKey }
+      assert.equal(freshRead.success, true)
+      assert.deepEqual(freshRead.docVersion, reloadedVersion)
+
+      const freshLocate = await documentBridge.execute({
+        action: 'locateDocument',
+        filePath,
+        page: 1,
+        expectedVersion: formatDocVersionKey(reloadedVersion),
+      }) as { success: boolean; docVersion?: DocVersionKey }
+      assert.equal(freshLocate.success, true)
+      assert.deepEqual(freshLocate.docVersion, reloadedVersion)
+    } finally {
+      unsubscribe()
+    }
+  } finally {
+    forgetFileGrant(filePath)
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9835,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyPdfOutlineRoutingDocVersionProtocolAndExternalReload()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

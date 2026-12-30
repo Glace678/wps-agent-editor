@@ -242,7 +242,7 @@ export interface LocateResult {
   error?: string
   page?: number
   bbox?: PdfNormalizedRect
-  docVersion?: string
+  docVersion?: DocVersionKey | string
 }
 
 export interface PdfLocateMatchTarget {
@@ -250,7 +250,7 @@ export interface PdfLocateMatchTarget {
   bbox?: PdfNormalizedRect
   searchText?: string
   matchIndex?: number
-  docVersion?: string
+  docVersion?: DocVersionKey | string
 }
 
 export interface PdfReadDocumentResult {
@@ -261,7 +261,7 @@ export interface PdfReadDocumentResult {
   totalPages: number
   nextSuggestedRange?: [number, number]
   outline?: PdfOutlineNode[]
-  docVersion: string
+  docVersion: DocVersionKey | string
   code?: 'NOT_FOUND'
   error?: string
 }
@@ -283,7 +283,7 @@ export interface DocumentEvent {
   text?: string
   bbox?: PdfNormalizedRect
   matchIndex?: number
-  docVersion?: string
+  docVersion?: DocVersionKey | string
   phase?: string
   message?: string
 }
@@ -333,7 +333,7 @@ export interface DocumentLocateTarget {
   blockIndex?: number
   bbox?: PdfNormalizedRect
   matchIndex?: number
-  docVersion?: string | WordDocumentVersion | number
+  docVersion?: DocVersionKey | string | WordDocumentVersion | number
   stableRef?: WordStableBlockRef
 }
 
@@ -448,7 +448,7 @@ export interface PdfDocumentBridgeAdapter {
     search?: string
   }) => Promise<PdfReadDocumentResult> | PdfReadDocumentResult
   getPageCount?: () => number
-  getDocVersion?: () => string
+  getDocVersion?: () => DocVersionKey | string
   getOutline?: () => Promise<PdfOutlineNode[]>
   searchMatches?: (
     query: string,

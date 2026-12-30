@@ -77,6 +77,7 @@ import { usePdfDocumentSession, type PdfWorkerWarning } from './use-pdf-document
 import { usePdfSave, type PdfExportFormat } from './use-pdf-save'
 import { registerActiveEditorCommands } from '../document-shortcuts'
 import { documentBridge } from '../agent/document-bridge'
+import { docVersionMatches } from '../agent/readonly-locator'
 import { usePdfBridgeAdapter } from './use-pdf-bridge-adapter'
 import { PdfBodyEditLayer, PdfLocateHighlightLayer, PdfMatchHighlightLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
 import { PdfOutlinePanel } from './PdfOutlinePanel'
@@ -713,6 +714,9 @@ export function PdfViewer({
   canCopyRef.current = canCopy
   const [hasSignatures, setHasSignatures] = useState(false)
   const [reloadToken, setReloadToken] = useState(0)
+  const reloadTokenRef = useRef(0)
+  reloadTokenRef.current = reloadToken
+  const fileMetaRef = useRef<{ fileLen?: number; modifiedNanos?: string | number } | null>(null)
 
   const [editMode, setEditMode] = useState(false)
   const [currentTool, setCurrentTool] = useState<PdfEditTool>(null)
@@ -1552,6 +1556,17 @@ export function PdfViewer({
         setRenderTargets(result.pages.slice(0, 3).map((page) => page.index))
       }
       baselineRef.current = stat.exists ? stat : null
+      const nextFileMeta = stat.exists
+        ? { fileLen: stat.size, modifiedNanos: stat.modifiedAt }
+        : null
+      fileMetaRef.current = nextFileMeta
+      if (reloadTokenRef.current > 0) {
+        if (!documentBridge.notifyExternalReload(filePath, nextFileMeta)) {
+          documentBridge.setDocumentFileMeta(nextFileMeta)
+        }
+      } else {
+        documentBridge.setDocumentFileMeta(nextFileMeta)
+      }
       setLoading(false)
       resolvePendingConflictReload(pendingConflictReloadRef, filePath, () => {
         dirtyRef.current = false
@@ -3704,7 +3719,7 @@ export function PdfViewer({
     renderTargetsRef, refreshTextLayer: invalidateAndRefreshTextLayer,
     setTextLayerVersion, setRenderDispatchTick, applyMutationResult, setDirty,
     onJournalState: handleSaveJournalState, eligibleFontFaces,
-    selectFontFace, upsertText, withWorkerTextFonts, withWorkerBatchTextFonts, goToPage, locateRegion,
+    selectFontFace, upsertText, withWorkerTextFonts, withWorkerBatchTextFonts, goToPage, locateRegion, fileMetaRef,
   })
 
   useEffect(() => {
@@ -3759,8 +3774,10 @@ export function PdfViewer({
       if (event.engine !== 'pdf' || event.type !== 'cursor-moved') {
         return
       }
-      const expectedVersion = `${filePath}:${documentBridge.getDocumentGeneration()}:${editEpochRef.current}`
-      if (event.docVersion !== undefined && event.docVersion !== expectedVersion) {
+      if (
+        event.docVersion !== undefined
+        && !docVersionMatches(documentBridge.getDocVersion(), event.docVersion)
+      ) {
         return
       }
       const page = event.position?.page

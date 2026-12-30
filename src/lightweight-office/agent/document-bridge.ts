@@ -153,6 +153,9 @@ export type {
 }
 
 const PDF_SLICE_SAFE_BYTES = 160 * 1024
+const PDF_OUTLINE_MAX_NODES = 80
+const PDF_OUTLINE_MAX_BYTES = 12 * 1024
+const PDF_OUTLINE_SUMMARY_MAX_LINES = 80
 const bridgeTextEncoder = new TextEncoder()
 
 function bridgeUtf8Bytes(value: string): number {
@@ -181,11 +184,115 @@ function clampPdfTextToSafeBudget(text: string, maxBytes: number): { content: st
   return { content: text.slice(0, cut), truncated: true }
 }
 
-function currentPdfDocVersion(): string {
-  if (state.pdfAdapter && typeof state.pdfAdapter.getDocVersion === 'function') {
-    return state.pdfAdapter.getDocVersion()
+function currentPdfDocVersion(): DocVersionKey {
+  return getCurrentDocVersion()
+}
+
+function isDocVersionKeyOrString(
+  value: DocumentLocateTarget['docVersion'],
+): value is DocVersionKey | string {
+  if (typeof value === 'string') {
+    return true
   }
-  return `${state.filePath ?? ''}:${documentGeneration}:${state.revision}`
+  if (!value || typeof value !== 'object') {
+    return false
+  }
+  return (
+    typeof value.documentGeneration === 'number'
+    && Number.isFinite(value.documentGeneration)
+    && typeof value.revision === 'number'
+    && Number.isFinite(value.revision)
+  )
+}
+
+function parseCanonicalDocVersionString(raw: string): DocVersionKey | null {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return null
+  }
+  const match = /^g(\d+):r(\d+)(?::len(\d+))?(?::mtime([^\s:]+))?$/.exec(trimmed)
+  if (!match) {
+    return null
+  }
+  const documentGeneration = Number.parseInt(match[1], 10)
+  const revision = Number.parseInt(match[2], 10)
+  const fileLen = match[3] !== undefined ? Number.parseInt(match[3], 10) : undefined
+  const modifiedNanos = match[4]
+  if (!Number.isFinite(documentGeneration) || !Number.isFinite(revision)) {
+    return null
+  }
+  return {
+    documentGeneration,
+    revision,
+    ...(fileLen !== undefined && Number.isFinite(fileLen) ? { fileLen } : {}),
+    ...(modifiedNanos !== undefined ? { modifiedNanos } : {}),
+  }
+}
+
+function trimPdfOutlineToBudget(
+  nodes: readonly PdfOutlineNode[],
+  maxNodes = PDF_OUTLINE_MAX_NODES,
+  maxBytes = PDF_OUTLINE_MAX_BYTES,
+): { nodes: PdfOutlineNode[]; truncated: boolean } {
+  let count = 0
+  let usedBytes = 2
+  let truncated = false
+  const visit = (items: readonly PdfOutlineNode[]): PdfOutlineNode[] => {
+    const out: PdfOutlineNode[] = []
+    for (const item of items) {
+      if (count >= maxNodes) {
+        truncated = true
+        break
+      }
+      const estimatedBytes = bridgeUtf8Bytes(item.title) + 48
+      if (usedBytes + estimatedBytes > maxBytes) {
+        truncated = true
+        break
+      }
+      count += 1
+      usedBytes += estimatedBytes
+      out.push({
+        title: item.title,
+        page: item.page,
+        pageIndex: item.pageIndex,
+        ...(item.open !== undefined ? { open: item.open } : {}),
+        children: visit(item.children),
+      })
+    }
+    return out
+  }
+  return { nodes: visit(nodes), truncated }
+}
+
+function formatPdfOutlineSummary(
+  nodes: readonly PdfOutlineNode[],
+  totalPages?: number,
+  maxLines = PDF_OUTLINE_SUMMARY_MAX_LINES,
+): { content: string; truncated: boolean } {
+  const header = totalPages !== undefined
+    ? `[PDF Outline: ${totalPages} pages]`
+    : '[PDF Outline]'
+  const lines: string[] = [header]
+  let truncated = false
+  const walk = (items: readonly PdfOutlineNode[], depth: number): void => {
+    for (const item of items) {
+      if (lines.length - 1 >= maxLines) {
+        truncated = true
+        return
+      }
+      const indent = '  '.repeat(Math.min(depth, 4))
+      const pageLabel = item.page !== null ? ` (Page ${item.page})` : ''
+      lines.push(`${indent}- ${item.title}${pageLabel}`)
+      if (item.children.length > 0) {
+        walk(item.children, depth + 1)
+      }
+    }
+  }
+  walk(nodes, 0)
+  if (truncated) {
+    lines.push('... (outline truncated)')
+  }
+  return { content: lines.join('\n'), truncated }
 }
 
 export type DocKind = 'word' | 'excel' | 'pdf' | 'presentation' | 'text' | 'none'
@@ -1345,13 +1452,17 @@ export const documentBridge = {
     }
 
     const docVersion = currentPdfDocVersion()
-    if (target.docVersion !== undefined && target.docVersion !== docVersion) {
-      return {
-        ok: false,
-        code: 'STALE_VERSION',
-        error: 'PDF document version has changed since this locate target was created.',
-        docVersion,
+    let expectedPdfDocVersion: DocVersionKey | string | undefined
+    if (target.docVersion !== undefined) {
+      if (!isDocVersionKeyOrString(target.docVersion) || !docVersionMatches(docVersion, target.docVersion)) {
+        return {
+          ok: false,
+          code: 'STALE_VERSION',
+          error: 'PDF document version has changed since this locate target was created.',
+          docVersion,
+        }
       }
+      expectedPdfDocVersion = target.docVersion
     }
 
     const page = target.position?.page
@@ -1388,7 +1499,7 @@ export const documentBridge = {
         ...(target.bbox ? { bbox: target.bbox } : {}),
         ...(target.searchText ? { searchText: target.searchText } : {}),
         ...(target.matchIndex !== undefined ? { matchIndex: target.matchIndex } : {}),
-        ...(target.docVersion !== undefined ? { docVersion: target.docVersion } : {}),
+        ...(expectedPdfDocVersion !== undefined ? { docVersion: expectedPdfDocVersion } : {}),
       })
       if (!matchResult.ok) {
         return matchResult
@@ -1435,6 +1546,27 @@ export const documentBridge = {
 
   setDocumentFileMeta(meta: { fileLen?: number; modifiedNanos?: string | number } | null): void {
     documentFileMeta = meta ? { ...meta } : null
+  },
+
+  notifyExternalReload(
+    filePath: string,
+    meta?: { fileLen?: number; modifiedNanos?: string | number } | null,
+  ): boolean {
+    if (!state.filePath || !isSamePath(state.filePath, filePath)) {
+      return false
+    }
+    state.revision += 1
+    if (meta !== undefined) {
+      documentFileMeta = meta ? { ...meta } : null
+    }
+    if (state.kind === 'word') {
+      cachedWordStructureIndexCache?.invalidate(state.filePath)
+    }
+    emitDocumentEvent('revision-changed', { action: 'readDocument' }, {
+      revision: state.revision,
+      message: 'external-reload',
+    })
+    return true
   },
 
   isRunCancelled(runId?: string): boolean {
@@ -2849,7 +2981,7 @@ function buildPlainTextReadResult(
 }
 
 function buildPdfOutlineFromText(rawText: string, totalPagesHint?: number): string {
-  const pageChunks = rawText.split(/\n?---\s*Page\s+(\d+)\s*---\n?/i)
+  const pageChunks = rawText.split(/\n?---\s*Page\s+(\d+)(?:\s*\/\s*\d+)?\s*---\n?/i)
   const outlineLines: string[] = []
   if (pageChunks.length > 1) {
     const pages: Array<{ page: number; firstLine: string }> = []
@@ -2881,7 +3013,7 @@ function slicePdfTextFromCachedPages(
   options: { startPage?: number; endPage?: number; search?: string },
 ): { content: string; truncated: boolean } {
   const MAX_PDF_SLICE_CHARS = 48_000
-  const pageRegex = /(?:^|\n)---\s*Page\s+(\d+)\s*---\n/g
+  const pageRegex = /(?:^|\n)---\s*Page\s+(\d+)(?:\s*\/\s*\d+)?\s*---\n/gi
   const matches = [...rawText.matchAll(pageRegex)]
   const searchNeedle = options.search?.trim().toLowerCase() ?? ''
 
@@ -2951,10 +3083,20 @@ async function locateDocumentCommand(command: AgentEditCommand): Promise<Documen
     command.stableRef && typeof command.stableRef === 'object'
       ? command.stableRef
       : undefined
-  const expectedVersion: DocVersionKey | undefined =
-    command.expectedVersion && typeof command.expectedVersion === 'object'
-      ? command.expectedVersion
-      : undefined
+  let expectedVersion: DocVersionKey | undefined
+  if (command.expectedVersion !== undefined) {
+    if (typeof command.expectedVersion === 'string') {
+      const targetIsActive = Boolean(state.filePath && targetPath && isSamePath(state.filePath, targetPath))
+      if (targetIsActive && !docVersionMatches(getCurrentDocVersion(), command.expectedVersion)) {
+        expectedVersion = { documentGeneration: -1, revision: -1 }
+      } else {
+        const parsed = parseCanonicalDocVersionString(command.expectedVersion)
+        expectedVersion = parsed ?? { documentGeneration: -1, revision: -1 }
+      }
+    } else if (typeof command.expectedVersion === 'object') {
+      expectedVersion = command.expectedVersion
+    }
+  }
 
   const result = await readonlyDocumentLocator.locate({
     filePath: targetPath,
@@ -3111,6 +3253,34 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
         const totalPages = typeof snapshot.pdfAdapter.getPageCount === 'function'
           ? snapshot.pdfAdapter.getPageCount()
           : undefined
+        if (typeof snapshot.pdfAdapter.getOutline === 'function') {
+          let rawOutline: PdfOutlineNode[] = []
+          try {
+            const loaded = await snapshot.pdfAdapter.getOutline()
+            if (Array.isArray(loaded)) {
+              rawOutline = loaded
+            }
+          } catch (cause) {
+            console.warn('[DocumentBridge] Failed to load PDF outline, falling back to page text sampling:', cause)
+          }
+          if (identityStale()) {
+            return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
+          }
+          if (rawOutline.length > 0) {
+            const trimmed = trimPdfOutlineToBudget(rawOutline)
+            const summary = formatPdfOutlineSummary(trimmed.nodes, totalPages)
+            const clamped = clampPdfTextToSafeBudget(summary.content, PDF_SLICE_SAFE_BYTES - 512)
+            return {
+              success: true,
+              mode: 'outline',
+              outline: trimmed.nodes,
+              content: clamped.content,
+              ...(totalPages !== undefined ? { totalPages } : {}),
+              docVersion: currentVersion,
+              truncated: trimmed.truncated || summary.truncated || clamped.truncated,
+            }
+          }
+        }
         const sampleEnd = totalPages ? Math.min(totalPages, 10) : 10
         const sampleText = await snapshot.pdfAdapter.readDocument({
           startPage: 1,
@@ -3120,13 +3290,15 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
         if (identityStale()) {
           return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
         }
+        const fallbackOutlineText = buildPdfOutlineFromText(sampleText, totalPages)
+        const clampedFallback = clampPdfTextToSafeBudget(fallbackOutlineText, PDF_SLICE_SAFE_BYTES - 512)
         return {
           success: true,
           mode: 'outline',
-          content: buildPdfOutlineFromText(sampleText, totalPages),
+          content: clampedFallback.content,
           ...(totalPages !== undefined ? { totalPages } : {}),
           docVersion: currentVersion,
-          truncated: false,
+          truncated: clampedFallback.truncated,
         }
       }
       if (typeof snapshot.pdfAdapter.readDocumentStructured === 'function') {
@@ -3141,6 +3313,7 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
         return {
           ...structured,
           mode: command.mode ?? 'slice',
+          docVersion: currentVersion,
         }
       }
       const rawContent = await snapshot.pdfAdapter.readDocument({

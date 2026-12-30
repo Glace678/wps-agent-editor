@@ -2,6 +2,7 @@ import { useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateA
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { PDF_PAGE_TEXT_CACHE_BUDGETS, resolveCacheBudget, type CacheBudget } from '@/lib/memory-tier'
 import type {
+  DocVersionKey,
   LocateResult,
   PdfLocateMatchTarget,
   PdfOutlineNode,
@@ -17,6 +18,7 @@ import {
   type PdfDocumentBridgeAdapter,
   type PdfReplaceTextOptions,
 } from '../agent/document-bridge'
+import { docVersionMatches } from '../agent/readonly-locator'
 import {
   applyTextRanges,
   filterPdfCandidatesByAnchors,
@@ -102,6 +104,7 @@ export interface UsePdfBridgeAdapterOptions {
   goToPage?: (page: number) => void
   locateRegion?: (target: { page: number; bbox?: PdfNormalizedRect; rects?: PdfNormalizedRect[] }) => void
   getDocumentGeneration?: () => number
+  fileMetaRef?: { readonly current: { fileLen?: number; modifiedNanos?: string | number } | null }
   deviceMemoryGb?: number | null
 }
 
@@ -438,12 +441,22 @@ export function utf8ByteLength(value: string): number {
   return pdfExtractTextEncoder.encode(value).byteLength
 }
 
-function buildPdfDocVersion(
-  filePath: string,
-  documentGeneration: number,
-  editEpoch: number,
-): string {
-  return `${filePath}:${documentGeneration}:${editEpoch}`
+function getCurrentPdfDocVersion(ctx: UsePdfBridgeAdapterOptions): DocVersionKey {
+  const bridgeVersion = documentBridge.getDocVersion()
+  if (ctx.getDocumentGeneration) {
+    return {
+      ...bridgeVersion,
+      documentGeneration: ctx.getDocumentGeneration(),
+    }
+  }
+  return bridgeVersion
+}
+
+function bumpPdfEditEpoch(ctx: UsePdfBridgeAdapterOptions): void {
+  ctx.editEpochRef.current += 1
+  if (!documentBridge.isAgentMutating()) {
+    documentBridge.markUserEdit()
+  }
 }
 
 function ensurePageTextCache(
@@ -943,7 +956,7 @@ export function createPdfBridgeAdapter(
         while (remaining > 0) {
           if (ctx.clientRef.current !== client) break
           try {
-            ctx.editEpochRef.current += 1
+            bumpPdfEditEpoch(ctx)
             const undoResult = await client.undo({ discardRedo: true, rollbackActiveBatch: true })
             if (!undoResult) break
             lastUndoResult = undoResult
@@ -973,12 +986,8 @@ export function createPdfBridgeAdapter(
       return getOptions().pagesRef.current.length
     },
 
-    getDocVersion(): string {
-      const ctx = getOptions()
-      const generation = ctx.getDocumentGeneration
-        ? ctx.getDocumentGeneration()
-        : documentBridge.getDocumentGeneration()
-      return buildPdfDocVersion(ctx.filePath, generation, ctx.editEpochRef.current)
+    getDocVersion(): DocVersionKey {
+      return getCurrentPdfDocVersion(getOptions())
     },
 
     async getOutline(): Promise<PdfOutlineNode[]> {
@@ -1058,11 +1067,8 @@ export function createPdfBridgeAdapter(
 
     async locateMatch(target: PdfLocateMatchTarget): Promise<LocateResult> {
       const ctx = getOptions()
-      const generation = ctx.getDocumentGeneration
-        ? ctx.getDocumentGeneration()
-        : documentBridge.getDocumentGeneration()
-      const currentVersion = buildPdfDocVersion(ctx.filePath, generation, ctx.editEpochRef.current)
-      if (target.docVersion !== undefined && target.docVersion !== currentVersion) {
+      const currentVersion = getCurrentPdfDocVersion(ctx)
+      if (target.docVersion !== undefined && !docVersionMatches(currentVersion, target.docVersion)) {
         return {
           ok: false,
           code: 'STALE_VERSION',
@@ -1146,7 +1152,7 @@ export function createPdfBridgeAdapter(
         ? ctx.getDocumentGeneration()
         : documentBridge.getDocumentGeneration()
       const startEpoch = ctx.editEpochRef.current
-      const docVersion = buildPdfDocVersion(ctx.filePath, startGeneration, startEpoch)
+      const docVersion = getCurrentPdfDocVersion(ctx)
       const totalPages = ctx.pagesRef.current.length
 
       if (!client) {
@@ -1831,7 +1837,7 @@ export function createPdfBridgeAdapter(
             }
             if (!epochBumped) {
               epochBumped = true
-              ctx.editEpochRef.current += 1
+              bumpPdfEditEpoch(ctx)
             }
             return client.batchReplaceText(steps)
           }
@@ -2011,7 +2017,7 @@ export function createPdfBridgeAdapter(
           while (remaining > 0) {
             try {
               if (ctx.clientRef.current === client) {
-                ctx.editEpochRef.current += 1
+                bumpPdfEditEpoch(ctx)
               }
               const undoResult = await client.undo({ discardRedo: true })
               if (!undoResult) break
@@ -2045,7 +2051,7 @@ export function createPdfBridgeAdapter(
             }
 
             if (step.kind === 'annotation') {
-              ctx.editEpochRef.current += 1
+              bumpPdfEditEpoch(ctx)
               const result = step.next.trim() === ''
                 ? await client.deleteAnnotation(step.annot.id)
                 : await ctx.upsertText(client, {
@@ -2068,7 +2074,7 @@ export function createPdfBridgeAdapter(
               updatedPages.add(step.pageIndex + 1)
             } else {
               const { canonicalRect, redactionRects, record } = buildBodyReplacementRecord(step)
-              ctx.editEpochRef.current += 1
+              bumpPdfEditEpoch(ctx)
               const result = await ctx.withWorkerTextFonts(client, record, (fontData, auxFonts) => (
                 client.replaceBodyText(step.pageIndex, canonicalRect, record, fontData, redactionRects, auxFonts)
               ))
@@ -2153,7 +2159,7 @@ export function createPdfBridgeAdapter(
           underline: false,
           color: '#000000',
         }
-        ctx.editEpochRef.current += 1
+        bumpPdfEditEpoch(ctx)
         const result = await ctx.upsertText(client, record)
         if (ctx.clientRef.current !== client) {
           cachedExtractRef.current = null
@@ -2198,6 +2204,9 @@ export function usePdfBridgeAdapter(options: UsePdfBridgeAdapterOptions): void {
     const unregisterCache = registerPdfExtractCacheEviction(cachedExtractRef, currentPath)
 
     documentBridge.setPdfAdapter(adapter, currentPath)
+    if (latestRef.current.fileMetaRef) {
+      documentBridge.setDocumentFileMeta(latestRef.current.fileMetaRef.current)
+    }
 
     return () => {
       unregisterCache()
