@@ -8,6 +8,7 @@ import type {
   DocVersionKey,
   DocumentLocateTarget,
   LocateErrorCode,
+  LocateResult,
   PdfDocumentBridgeAdapter,
   StableNodeRef,
 } from '@/types/document'
@@ -20,14 +21,21 @@ export type { DocVersionKey, LocateErrorCode, StableNodeRef }
 export interface ReadonlyLocateRequest {
   filePath: string
   grantId?: string
-  expectedVersion?: DocVersionKey
+  expectedVersion?: DocVersionKey | string
   stableRef?: StableNodeRef
   fallback?: {
     blockIndex?: number
+    tableIndex?: number
+    sectionHeading?: string
+    occurrence?: number
     page?: number
     bbox?: PdfNormalizedRect
     sheet?: string
     range?: string
+    row?: number
+    col?: number
+    line?: number
+    column?: number
     searchText?: string
   }
   activateTabIfOpen?: boolean
@@ -63,13 +71,13 @@ export interface ReadonlyDocumentLocatorDeps {
   getActiveState?: () => ReadonlyLocatorBridgeSnapshot
   getDocVersion?: () => DocVersionKey
   activateOpenTab?: (filePath: string) => Promise<void> | void
-  locateActive?: (target: DocumentLocateTarget) => Promise<boolean>
+  locateActive?: (target: DocumentLocateTarget) => Promise<LocateResult | boolean>
 }
 
 interface DefaultBridgeProvider {
   getActiveState: () => ReadonlyLocatorBridgeSnapshot
   getDocVersion: () => DocVersionKey
-  locateActive: (target: DocumentLocateTarget) => Promise<boolean>
+  locateActive: (target: DocumentLocateTarget) => Promise<LocateResult | boolean>
 }
 
 let defaultBridgeProvider: DefaultBridgeProvider | null = null
@@ -152,10 +160,15 @@ function resolveWordTarget(
   const ref = request.stableRef
   const fb = request.fallback
   const blockIndex = ref?.blockIndex ?? fb?.blockIndex
-  const tableIndex = ref?.tableIndex
-  const sectionHeading = ref?.sectionHeading?.trim()
+  const tableIndex = ref?.tableIndex ?? fb?.tableIndex
+  const sectionHeading = (ref?.sectionHeading ?? fb?.sectionHeading)?.trim()
   const searchText = fb?.searchText?.trim()
-  const occurrence = ref?.occurrence
+  const occurrence = ref?.occurrence ?? fb?.occurrence
+  const wordDocVersion = {
+    filePath: request.filePath,
+    documentGeneration: version.documentGeneration,
+    revision: version.revision,
+  }
 
   const hasWordCoord =
     blockIndex !== undefined
@@ -178,7 +191,7 @@ function resolveWordTarget(
   if (!pmDoc) {
     return {
       ok: false,
-      errorCode: 'NOT_FOUND',
+      errorCode: 'NOT_READY',
       resolvedVersion: version,
       message: 'Word editor document is not ready',
     }
@@ -205,6 +218,13 @@ function resolveWordTarget(
           engine: 'superdoc',
           blockIndex: heading.blockIndex,
           searchText: heading.text,
+          docVersion: wordDocVersion,
+          stableRef: {
+            ...(heading.headingPath.length > 0 ? { headingPath: heading.headingPath } : {}),
+            ...(heading.contextHash ? { contextHash: heading.contextHash } : {}),
+            occurrence: heading.occurrence,
+            text: heading.text,
+          },
         },
         anchor: {
           kind: 'word-heading',
@@ -232,6 +252,10 @@ function resolveWordTarget(
           engine: 'superdoc',
           blockIndex: table.blockIndex,
           searchText: table.text.slice(0, 120) || undefined,
+          docVersion: wordDocVersion,
+          stableRef: {
+            tableIndex: table.tableIndex,
+          },
         },
         anchor: {
           kind: 'word-table',
@@ -266,6 +290,13 @@ function resolveWordTarget(
           engine: 'superdoc',
           blockIndex: block.blockIndex,
           searchText: searchText ?? (block.text.slice(0, 120) || undefined),
+          docVersion: wordDocVersion,
+          stableRef: {
+            ...(block.headingPath.length > 0 ? { headingPath: block.headingPath } : {}),
+            ...(block.contextHash ? { contextHash: block.contextHash } : {}),
+            occurrence: block.occurrence,
+            ...(searchText ? { text: searchText } : {}),
+          },
         },
         anchor: {
           kind: 'word-block',
@@ -295,6 +326,13 @@ function resolveWordTarget(
           engine: 'superdoc',
           blockIndex: matched.blockIndex,
           searchText,
+          docVersion: wordDocVersion,
+          stableRef: {
+            ...(matched.headingPath.length > 0 ? { headingPath: matched.headingPath } : {}),
+            ...(matched.contextHash ? { contextHash: matched.contextHash } : {}),
+            occurrence: matched.occurrence,
+            text: searchText,
+          },
         },
         anchor: {
           kind: 'word-block',
@@ -358,10 +396,11 @@ function resolveExcelTarget(
   }
 
   const requestedSheet = (ref?.sheet ?? fb?.sheet ?? parsedRange?.sheet)?.trim()
-  const row = parsedRange?.startRow ?? ref?.row
-  const col = parsedRange?.startCol ?? ref?.col
+  const row = parsedRange?.startRow ?? ref?.row ?? fb?.row
+  const col = parsedRange?.startCol ?? ref?.col ?? fb?.col
   const endRow = parsedRange?.endRow ?? row
   const endCol = parsedRange?.endCol ?? col
+  const searchText = fb?.searchText?.trim()
   const hasExcelCoord =
     Boolean(requestedSheet)
     || parsedRange !== null
@@ -379,7 +418,7 @@ function resolveExcelTarget(
   if (!snapshot.workbook) {
     return {
       ok: false,
-      errorCode: 'NOT_FOUND',
+      errorCode: 'NOT_READY',
       resolvedVersion: version,
       message: 'Excel workbook is not ready',
     }
@@ -417,6 +456,7 @@ function resolveExcelTarget(
       ...(resolvedSheetName ? { sheet: resolvedSheetName } : {}),
       ...(hasCell ? { row, col, ref: cellRef } : {}),
     },
+    ...(searchText ? { searchText } : {}),
     ...(hasCell && endRow !== undefined && endCol !== undefined
       ? {
           range: {
@@ -531,13 +571,19 @@ async function resolvePdfTarget(
     }
   }
 
+  const pdfDocVersion = typeof snapshot.pdfAdapter?.getDocVersion === 'function'
+    ? snapshot.pdfAdapter.getDocVersion()
+    : `${snapshot.filePath ?? ''}:${version.documentGeneration}:${version.revision}`
+
   return {
     ok: true,
     target: {
       filePath: request.filePath,
       engine: 'pdf',
       position: { page: resolvedPage },
+      ...(bbox ? { bbox } : {}),
       ...(searchText ? { searchText } : {}),
+      docVersion: pdfDocVersion,
     },
     anchor: {
       kind: bbox ? 'pdf-rect' : 'pdf-page',
@@ -554,8 +600,8 @@ function resolveTextTarget(
 ): { ok: true; target: DocumentLocateTarget; anchor: StableNodeRef } | ReadonlyLocateResult {
   const ref = request.stableRef
   const fb = request.fallback
-  const line = ref?.line ?? fb?.blockIndex
-  const column = ref?.column ?? 1
+  const line = ref?.line ?? fb?.line ?? fb?.blockIndex
+  const column = ref?.column ?? fb?.column ?? 1
   const searchText = fb?.searchText?.trim()
   if (line === undefined && !searchText) {
     return {
@@ -650,9 +696,13 @@ export function createReadonlyDocumentLocator(
   const activateOpenTab = deps.activateOpenTab ?? ((filePath: string) => {
     useEditorStore.getState().setCurrentFile(filePath)
   })
-  const locateActive = deps.locateActive ?? (async (target: DocumentLocateTarget) => {
+  const locateActive = deps.locateActive ?? (async (target: DocumentLocateTarget): Promise<LocateResult | boolean> => {
     if (!defaultBridgeProvider) {
-      return false
+      return {
+        ok: false,
+        code: 'NOT_READY',
+        error: 'Document bridge provider is not registered',
+      }
     }
     return defaultBridgeProvider.locateActive(target)
   })
@@ -757,12 +807,21 @@ export function createReadonlyDocumentLocator(
       }
 
       const located = await locateActive(resolved.target)
-      if (!located) {
+      if (typeof located === 'boolean') {
+        if (!located) {
+          return {
+            ok: false,
+            errorCode: 'NOT_FOUND',
+            resolvedVersion: currentVersion,
+            message: 'Active editor could not locate the requested target',
+          }
+        }
+      } else if (!located.ok) {
         return {
           ok: false,
-          errorCode: 'NOT_FOUND',
+          errorCode: located.code ?? 'NOT_FOUND',
           resolvedVersion: currentVersion,
-          message: 'Active editor could not locate the requested target',
+          message: located.error ?? 'Active editor could not locate the requested target',
         }
       }
 

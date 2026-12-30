@@ -854,10 +854,19 @@ fn build_document_command_body(
             "readDocument"
         }
         "locate_document" => {
-            for field in ["filePath", "sheet", "range", "searchText"] {
+            for field in ["filePath", "sheet", "range", "searchText", "sectionHeading"] {
                 copy_optional_string(args, &mut command, field)?;
             }
-            for field in ["blockIndex", "page"] {
+            for field in [
+                "blockIndex",
+                "tableIndex",
+                "occurrence",
+                "page",
+                "row",
+                "col",
+                "line",
+                "column",
+            ] {
                 copy_optional_u64(args, &mut command, field)?;
             }
             copy_optional_bbox(args, &mut command)?;
@@ -2364,5 +2373,38 @@ mod tests {
         )
         .expect_err("out-of-range bbox should be rejected");
         assert_eq!(bad_bbox.code, crate::error::codes::INVALID_ARGUMENT);
+
+        let top_level_cmd = build_document_command(
+            &ParsedToolCall {
+                tool: "locate_document".into(),
+                args: serde_json::from_value(json!({
+                    "filePath": "/docs/report.docx",
+                    "sectionHeading": "Financials",
+                    "tableIndex": 2,
+                    "occurrence": 3,
+                    "row": 4,
+                    "col": 5,
+                    "line": 12,
+                    "column": 8,
+                    "expectedVersion": "g1:r0",
+                    "stableRef": "word:table:2"
+                }))
+                .unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .expect("top-level locate_document params and string tokens should build");
+        assert_eq!(top_level_cmd["action"], "locateDocument");
+        assert_eq!(top_level_cmd["sectionHeading"], "Financials");
+        assert_eq!(top_level_cmd["tableIndex"], 2);
+        assert_eq!(top_level_cmd["occurrence"], 3);
+        assert_eq!(top_level_cmd["row"], 4);
+        assert_eq!(top_level_cmd["col"], 5);
+        assert_eq!(top_level_cmd["line"], 12);
+        assert_eq!(top_level_cmd["column"], 8);
+        assert_eq!(top_level_cmd["expectedVersion"], "g1:r0");
+        assert_eq!(top_level_cmd["stableRef"], "word:table:2");
     }
 }

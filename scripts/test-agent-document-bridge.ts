@@ -68,7 +68,7 @@ import type {
   PdfTextParagraph,
 } from '../src/lightweight-office/pdf/mupdf-protocol'
 import type { SystemFontFace } from '../src/lightweight-office/utils/system-fonts'
-import type { DocumentEvent } from '../src/types/document'
+import type { DocumentEvent, LocateResult, PdfLocateMatchTarget } from '../src/types/document'
 
 async function verifyVisibleWordOperations(): Promise<void> {
   const insertedContent: string[] = []
@@ -9490,6 +9490,343 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyBridgeLocateExplicitResultsAndParamForwarding(): Promise<void> {
+  const makeParagraph = (text: string, headingLevel?: number) => ({
+    type: { name: headingLevel ? 'heading' : 'paragraph' },
+    attrs: headingLevel ? { level: headingLevel } : {},
+    nodeSize: text.length + 2,
+    childCount: 1,
+    forEach(cb: (child: unknown, offset: number) => void) {
+      cb({ isText: true, text, nodeSize: text.length, marks: [] }, 0)
+    },
+  })
+  const makeTableCell = (text: string) => ({
+    type: { name: 'tableCell' },
+    nodeSize: text.length + 2,
+    childCount: 1,
+    forEach(cb: (child: unknown, offset: number) => void) {
+      cb(makeParagraph(text), 0)
+    },
+  })
+  const wordNodes = [
+    makeParagraph('Overview', 1),
+    makeParagraph('Duplicate clause for review'),
+    makeParagraph('Financials', 2),
+    makeParagraph('Duplicate clause for review'),
+    {
+      type: { name: 'table' },
+      nodeSize: 44,
+      childCount: 2,
+      forEach(rowCb: (row: unknown, rOff: number) => void) {
+        rowCb(
+          {
+            type: { name: 'tableRow' },
+            nodeSize: 20,
+            childCount: 2,
+            forEach(cellCb: (cell: unknown, cOff: number) => void) {
+              cellCb(makeTableCell('Metric'), 0)
+              cellCb(makeTableCell('Value'), 10)
+            },
+          },
+          0,
+        )
+        rowCb(
+          {
+            type: { name: 'tableRow' },
+            nodeSize: 22,
+            childCount: 2,
+            forEach(cellCb: (cell: unknown, cOff: number) => void) {
+              cellCb(makeTableCell('Revenue'), 0)
+              cellCb(makeTableCell('120M'), 10)
+            },
+          },
+          20,
+        )
+      },
+    },
+  ]
+  const structuredWordDoc = {
+    childCount: wordNodes.length,
+    forEach(cb: (node: unknown, offset: number) => void) {
+      let offset = 0
+      for (const node of wordNodes) {
+        cb(node, offset)
+        offset += node.nodeSize
+      }
+    },
+  }
+  const wordPath = 'locate-regression-report.docx'
+  documentBridge.setWord({ activeEditor: { state: { doc: structuredWordDoc } } } as never, wordPath)
+  const wordVersion = documentBridge.getDocVersion()
+  registerFileGrant({ path: wordPath, grantId: 'grant-locate-word' }, 'document')
+  useFileSessionStore.getState().setDocuments([wordPath], wordPath)
+
+  // 1. Word locateDetailed must explicitly discriminate STALE_VERSION and NOT_FOUND (never truthy ok: true).
+  const staleDetailed = await documentBridge.locateDetailed({
+    filePath: wordPath,
+    engine: 'superdoc',
+    blockIndex: 1,
+    docVersion: {
+      filePath: wordPath,
+      documentGeneration: wordVersion.documentGeneration,
+      revision: wordVersion.revision + 5,
+    },
+  })
+  assert.equal(staleDetailed.ok, false)
+  assert.equal(staleDetailed.code, 'STALE_VERSION')
+
+  const notFoundDetailed = await documentBridge.locateDetailed({
+    filePath: wordPath,
+    engine: 'superdoc',
+    blockIndex: 99,
+    docVersion: {
+      filePath: wordPath,
+      documentGeneration: wordVersion.documentGeneration,
+      revision: wordVersion.revision,
+    },
+  })
+  assert.equal(notFoundDetailed.ok, false)
+  assert.equal(notFoundDetailed.code, 'NOT_FOUND')
+
+  // 2. locateDocumentCommand string expectedVersion, string stableRef, and top-level tableIndex/sectionHeading/occurrence.
+  const staleStringVersionRes = (await documentBridge.execute({
+    action: 'locateDocument',
+    filePath: wordPath,
+    expectedVersion: `g${wordVersion.documentGeneration}:r999`,
+    tableIndex: 1,
+  })) as Record<string, unknown>
+  assert.equal(staleStringVersionRes.success, false)
+  assert.equal(staleStringVersionRes.errorCode, 'STALE_VERSION')
+  assert.deepEqual(staleStringVersionRes.currentVersion, wordVersion)
+
+  const emptyStringVersionRes = (await documentBridge.execute({
+    action: 'locateDocument',
+    filePath: wordPath,
+    expectedVersion: '   ',
+    tableIndex: 1,
+  })) as Record<string, unknown>
+  assert.equal(emptyStringVersionRes.success, false)
+  assert.equal(emptyStringVersionRes.errorCode, 'UNSUPPORTED_TARGET')
+
+  const matchingStringVersionRes = (await documentBridge.execute({
+    action: 'locateDocument',
+    filePath: wordPath,
+    expectedVersion: `g${wordVersion.documentGeneration}:r${wordVersion.revision}`,
+    tableIndex: 1,
+  })) as Record<string, unknown>
+  assert.equal(matchingStringVersionRes.success, true)
+  assert.equal((matchingStringVersionRes.resolvedAnchor as { tableIndex?: number })?.tableIndex, 1)
+
+  const topLevelHeadingRes = (await documentBridge.execute({
+    action: 'locateDocument',
+    filePath: wordPath,
+    sectionHeading: 'Financials',
+  })) as Record<string, unknown>
+  assert.equal(topLevelHeadingRes.success, true)
+  assert.equal((topLevelHeadingRes.resolvedAnchor as { blockIndex?: number })?.blockIndex, 3)
+
+  const topLevelOccurrenceRes = (await documentBridge.execute({
+    action: 'locateDocument',
+    filePath: wordPath,
+    searchText: 'Duplicate clause for review',
+    occurrence: 2,
+  })) as Record<string, unknown>
+  assert.equal(topLevelOccurrenceRes.success, true)
+  assert.equal((topLevelOccurrenceRes.resolvedAnchor as { blockIndex?: number })?.blockIndex, 4)
+  assert.equal((topLevelOccurrenceRes.resolvedAnchor as { occurrence?: number })?.occurrence, 2)
+
+  const invalidStableRefRes = (await documentBridge.execute({
+    action: 'locateDocument',
+    filePath: wordPath,
+    stableRef: 'not-a-valid-ref',
+  })) as Record<string, unknown>
+  assert.equal(invalidStableRefRes.success, false)
+  assert.equal(invalidStableRefRes.errorCode, 'UNSUPPORTED_TARGET')
+
+  const jsonStableRefRes = (await documentBridge.execute({
+    action: 'locateDocument',
+    filePath: wordPath,
+    stableRef: JSON.stringify({ kind: 'word-table', tableIndex: 1 }),
+  })) as Record<string, unknown>
+  assert.equal(jsonStableRefRes.success, true)
+  assert.equal((jsonStableRefRes.resolvedAnchor as { tableIndex?: number })?.tableIndex, 1)
+
+  const textStableRefRes = (await documentBridge.execute({
+    action: 'locateDocument',
+    filePath: wordPath,
+    stableRef: 'word:table:1',
+  })) as Record<string, unknown>
+  assert.equal(textStableRefRes.success, true)
+  assert.equal((textStableRefRes.resolvedAnchor as { tableIndex?: number })?.tableIndex, 1)
+
+  // 3. Excel locate failure paths: missing sheet, null workbook, throwing setSelection — never emit cursor-moved.
+  const excelPath = 'locate-regression-budget.xlsx'
+  const excelCursorEvents: DocumentEvent[] = []
+  const unsubExcelEvents = documentBridge.subscribeDocumentEvents((event) => {
+    if (event.type === 'cursor-moved') {
+      excelCursorEvents.push(event)
+    }
+  })
+
+  try {
+    documentBridge.setExcel(
+      {
+        getAllSheets: () => [{ id: 's1', name: 'Summary', status: 1 }],
+        setSelection: () => {
+          throw new Error('simulated selection failure')
+        },
+        scroll: () => {},
+      } as never,
+      excelPath,
+    )
+    registerFileGrant({ path: excelPath, grantId: 'grant-locate-excel' }, 'document')
+    useFileSessionStore.getState().setDocuments([wordPath, excelPath], excelPath)
+
+    const missingSheetLocate = await documentBridge.locateDetailed({
+      filePath: excelPath,
+      engine: 'excel',
+      position: { sheet: 'DoesNotExist', row: 0, col: 0 },
+    })
+    assert.equal(missingSheetLocate.ok, false)
+    assert.equal(missingSheetLocate.code, 'NOT_FOUND')
+    assert.equal(excelCursorEvents.length, 0, 'Missing Excel sheet must not emit cursor-moved')
+
+    const throwingSelectionLocate = await documentBridge.locateDetailed({
+      filePath: excelPath,
+      engine: 'excel',
+      position: { sheet: 'Summary', row: 1, col: 1 },
+    })
+    assert.equal(throwingSelectionLocate.ok, false)
+    assert.equal(throwingSelectionLocate.code, 'NOT_READY')
+    assert.equal(excelCursorEvents.length, 0, 'Throwing setSelection must not emit cursor-moved')
+
+    const throwingSelectionReadonly = await readonlyDocumentLocator.locate({
+      filePath: excelPath,
+      grantId: 'grant-locate-excel',
+      fallback: { sheet: 'Summary', row: 1, col: 1 },
+    })
+    assert.equal(throwingSelectionReadonly.ok, false)
+    assert.equal(throwingSelectionReadonly.errorCode, 'NOT_READY')
+    assert.equal(excelCursorEvents.length, 0, 'Readonly locator must preserve NOT_READY from Excel locate')
+
+    documentBridge.setExcel(null as never, excelPath)
+    const nullWorkbookLocate = await documentBridge.locateDetailed({
+      filePath: excelPath,
+      engine: 'excel',
+      position: { sheet: 'Summary', row: 0, col: 0 },
+    })
+    assert.equal(nullWorkbookLocate.ok, false)
+    assert.equal(nullWorkbookLocate.code, 'NOT_READY')
+    assert.equal(excelCursorEvents.length, 0, 'Null workbook must not emit cursor-moved')
+  } finally {
+    unsubExcelEvents()
+  }
+
+  // 4. PDF bbox forwarding through readonlyDocumentLocator and locateDocumentCommand, plus error code preservation.
+  const pdfPath = 'locate-regression-deck.pdf'
+  const expectedBbox = { x: 0.15, y: 0.25, width: 0.4, height: 0.08 }
+  const receivedPdfTargets: Array<{ page: number; bbox?: unknown; docVersion?: string }> = []
+  let pdfAdapterOutcome: LocateResult = {
+    ok: true,
+    page: 2,
+    bbox: expectedBbox,
+    docVersion: 'pdf-v1',
+  }
+  documentBridge.setPdf('--- Page 1 ---\nIntro\n\n--- Page 2 ---\nTarget Area', pdfPath)
+  documentBridge.setPdfAdapter(
+    {
+      readDocument: () => '--- Page 1 ---\nIntro\n\n--- Page 2 ---\nTarget Area',
+      getPageCount: () => 2,
+      getDocVersion: () => 'pdf-v1',
+      locateMatch: async (target: PdfLocateMatchTarget) => {
+        receivedPdfTargets.push({
+          page: target.page,
+          bbox: target.bbox,
+          docVersion: target.docVersion,
+        })
+        return pdfAdapterOutcome
+      },
+    } as never,
+    pdfPath,
+  )
+  registerFileGrant({ path: pdfPath, grantId: 'grant-locate-pdf' }, 'document')
+  useFileSessionStore.getState().setDocuments([wordPath, excelPath, pdfPath], pdfPath)
+
+  const pdfReadonlyOk = await readonlyDocumentLocator.locate({
+    filePath: pdfPath,
+    grantId: 'grant-locate-pdf',
+    fallback: { page: 2, bbox: expectedBbox },
+  })
+  assert.equal(pdfReadonlyOk.ok, true)
+  assert.deepEqual(receivedPdfTargets[0]?.bbox, expectedBbox)
+
+  const pdfCommandOk = (await documentBridge.execute({
+    action: 'locateDocument',
+    filePath: pdfPath,
+    page: 2,
+    bbox: expectedBbox,
+  })) as Record<string, unknown>
+  assert.equal(pdfCommandOk.success, true)
+  assert.deepEqual(receivedPdfTargets[1]?.bbox, expectedBbox)
+
+  pdfAdapterOutcome = {
+    ok: false,
+    code: 'STALE_VERSION',
+    error: 'PDF content changed',
+    docVersion: 'pdf-v2',
+  }
+  const pdfStaleRes = await readonlyDocumentLocator.locate({
+    filePath: pdfPath,
+    grantId: 'grant-locate-pdf',
+    fallback: { page: 2, bbox: expectedBbox },
+  })
+  assert.equal(pdfStaleRes.ok, false)
+  assert.equal(pdfStaleRes.errorCode, 'STALE_VERSION')
+
+  pdfAdapterOutcome = {
+    ok: false,
+    code: 'NOT_READY',
+    error: 'PDF viewer not ready',
+  }
+  const pdfNotReadyCmd = (await documentBridge.execute({
+    action: 'locateDocument',
+    filePath: pdfPath,
+    page: 2,
+    bbox: expectedBbox,
+  })) as Record<string, unknown>
+  assert.equal(pdfNotReadyCmd.success, false)
+  assert.equal(pdfNotReadyCmd.errorCode, 'NOT_READY')
+
+  // 5. Unauthorized checks: missing grant, wrong grantId, unopened file.
+  const wrongGrantRes = await readonlyDocumentLocator.locate({
+    filePath: pdfPath,
+    grantId: 'wrong-grant',
+    fallback: { page: 1 },
+  })
+  assert.equal(wrongGrantRes.ok, false)
+  assert.equal(wrongGrantRes.errorCode, 'UNAUTHORIZED')
+
+  const unopenedRes = await readonlyDocumentLocator.locate({
+    filePath: 'never-opened.pdf',
+    fallback: { page: 1 },
+  })
+  assert.equal(unopenedRes.ok, false)
+  assert.equal(unopenedRes.errorCode, 'UNAUTHORIZED')
+
+  forgetFileGrant(pdfPath)
+  const noGrantRes = await readonlyDocumentLocator.locate({
+    filePath: pdfPath,
+    fallback: { page: 1 },
+  })
+  assert.equal(noGrantRes.ok, false)
+  assert.equal(noGrantRes.errorCode, 'UNAUTHORIZED')
+
+  forgetFileGrant(wordPath)
+  forgetFileGrant(excelPath)
+  useFileSessionStore.getState().setDocuments([], null)
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9863,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyBridgeLocateExplicitResultsAndParamForwarding()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
