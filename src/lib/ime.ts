@@ -177,9 +177,30 @@ export function ensureImeCompositionTracking(doc: Document | null | undefined = 
   }
   trackers.set(doc, state)
 
-  const resetActiveComposition = () => {
+  const finishActiveComposition = () => {
+    if (!state.composing) {
+      return
+    }
     state.composing = false
     state.activeTarget = null
+    state.lastCompositionEndAt = Date.now()
+  }
+
+  const handleDocumentBlurOrFocusOut = (event: Event) => {
+    if (!state.composing) {
+      return
+    }
+    if (state.activeTarget && !isDisconnectedNode(state.activeTarget)) {
+      const eventTarget = getEventPrimaryTarget(event)
+      if (
+        eventTarget
+        && !isDocumentOrWindowTarget(eventTarget, doc)
+        && !isSameOrRelatedTarget(state.activeTarget, eventTarget)
+      ) {
+        return
+      }
+    }
+    finishActiveComposition()
   }
 
   // Capture phase ensures tracking still runs even when inner controls stop
@@ -203,11 +224,17 @@ export function ensureImeCompositionTracking(doc: Document | null | undefined = 
   )
   // Self-heal when a composing element loses focus or the window blurs without
   // delivering a matching `compositionend` event.
-  doc.addEventListener('blur', resetActiveComposition, true)
-  doc.addEventListener('focusout', resetActiveComposition, true)
+  doc.addEventListener('blur', handleDocumentBlurOrFocusOut, true)
+  doc.addEventListener('focusout', handleDocumentBlurOrFocusOut, true)
   const win = doc.defaultView
   if (win && typeof win.addEventListener === 'function') {
-    win.addEventListener('blur', resetActiveComposition, true)
+    const handleWindowBlur = (event: Event) => {
+      if (event.target !== win) {
+        return
+      }
+      finishActiveComposition()
+    }
+    win.addEventListener('blur', handleWindowBlur, true)
   }
 
   return state
