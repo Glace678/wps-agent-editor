@@ -65,6 +65,7 @@ export interface AgentEditCommand {
     | 'insertCodeText'
     | 'replaceCodeRange'
     | 'deleteCodeRange'
+    | 'coordinatedEdit'
   mode?: DocumentReadMode
   sectionHeading?: string
   startRow?: number
@@ -137,7 +138,16 @@ export interface AgentEditCommand {
   agentId?: string
   agentName?: string
   targetPath?: string
+  grantId?: string
   baseRevision?: number
+  approvalPhase?: 'preflight' | 'commit'
+  approved?: boolean
+  targets?: Array<{
+    path: string
+    role?: FileRole
+    status?: FileExecutionStatus
+    baseRevision?: string | null
+  }>
 }
 
 export type DocumentOperationKind =

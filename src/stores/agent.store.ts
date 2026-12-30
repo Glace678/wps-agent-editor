@@ -9,6 +9,7 @@ import type {
   DocumentEditProposal,
   DocumentProposalStatus,
 } from '@/types/agent'
+import type { ExecutionLedger } from '@/types/document'
 import type {
   CodexImportResult,
   ConversationMessage,
@@ -18,6 +19,7 @@ import type {
 import { dedupeAgentAttachments } from '@/lib/agent-attachments'
 import type { AgentRunMode, TaskStatusTone } from '@/lib/agent-turn-settlement'
 import { capCollaborationEvents } from '@/lib/collaboration-events'
+import { extractExecutionLedger } from '@/lib/collaboration-transcript'
 import { pathKey } from '@/lib/path'
 import { stripToolFencesLive } from '@/lib/tool-fence-sanitizer'
 
@@ -357,6 +359,7 @@ interface AgentState {
   collaborationRunIds: Record<string, true>
   editPolicy: AgentEditPolicy
   documentProposals: DocumentEditProposal[]
+  executionLedgers: Record<string, ExecutionLedger>
 
   setAgents: (agents: AgentConfig[]) => void
   setActiveAgentId: (id: string | null) => void
@@ -410,6 +413,9 @@ interface AgentState {
   cancelDocumentProposalByOperationId: (operationId: string) => void
   invalidatePendingDocumentProposals: (reason?: 'stale' | 'cancelled', keepFilePath?: string | null) => void
   clearDocumentProposals: () => void
+  upsertExecutionLedger: (ledger: ExecutionLedger) => void
+  markLedgerEntryRolledBack: (runId: string, pathOrKey: string) => void
+  clearExecutionLedgers: () => void
 }
 
 function recordTruncationForAgent(
@@ -553,6 +559,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   collaborationRunIds: {},
   editPolicy: loadPersistedEditPolicy(),
   documentProposals: [],
+  executionLedgers: {},
 
   setAgents: (agents) => set((state) => {
     const validIds = new Set(agents.map((agent) => agent.id))
@@ -1004,30 +1011,46 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       attachmentDrafts: { ...state.attachmentDrafts, [agentId]: [] },
     }
   }),
-  addCollaborationEvent: (event) => set((state) => (
-    isStaleStreamRun(state.activeRunId, event.runId)
-      ? state
-      : {
-          collaborationEvents: applyCollaborationEvents(state.collaborationEvents, [event]),
-          ...(event.runId && !state.collaborationRunIds[event.runId]
-            ? { collaborationRunIds: { ...state.collaborationRunIds, [event.runId]: true } }
-            : {}),
-        }
-  )),
+  addCollaborationEvent: (event) => set((state) => {
+    if (isStaleStreamRun(state.activeRunId, event.runId)) {
+      return state
+    }
+    const ledger = event.type === 'document-execution-ledger'
+      ? extractExecutionLedger(event.executionLedger ?? event.result)
+      : null
+    return {
+      collaborationEvents: applyCollaborationEvents(state.collaborationEvents, [event]),
+      ...(event.runId && !state.collaborationRunIds[event.runId]
+        ? { collaborationRunIds: { ...state.collaborationRunIds, [event.runId]: true } }
+        : {}),
+      ...(ledger
+        ? { executionLedgers: { ...state.executionLedgers, [ledger.runId]: ledger } }
+        : {}),
+    }
+  }),
   addCollaborationEventBatch: (events) => set((state) => {
     if (events.length === 0) return state
     const activeEvents = events.filter((event) => !isStaleStreamRun(state.activeRunId, event.runId))
     if (activeEvents.length === 0) return state
     let nextRunIds = state.collaborationRunIds
+    let nextLedgers = state.executionLedgers
     for (const event of activeEvents) {
       if (event.runId && !nextRunIds[event.runId]) {
         if (nextRunIds === state.collaborationRunIds) nextRunIds = { ...state.collaborationRunIds }
         nextRunIds[event.runId] = true
       }
+      if (event.type === 'document-execution-ledger') {
+        const ledger = extractExecutionLedger(event.executionLedger ?? event.result)
+        if (ledger) {
+          if (nextLedgers === state.executionLedgers) nextLedgers = { ...state.executionLedgers }
+          nextLedgers[ledger.runId] = ledger
+        }
+      }
     }
     return {
       collaborationEvents: applyCollaborationEvents(state.collaborationEvents, activeEvents),
       ...(nextRunIds !== state.collaborationRunIds ? { collaborationRunIds: nextRunIds } : {}),
+      ...(nextLedgers !== state.executionLedgers ? { executionLedgers: nextLedgers } : {}),
     }
   }),
   markCollaborationRunId: (runId) => set((state) => (
@@ -1103,6 +1126,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     const pending = get().documentProposals.filter((proposal) => {
       if (proposal.status !== 'pending') return false
       if (!keepKey) return true
+      if (proposal.action === 'coordinatedEdit') return false
       const proposalPath = proposal.preview.filePath
       if (!proposalPath) return true
       return pathKey(proposalPath) !== keepKey
@@ -1120,4 +1144,42 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     }
     set({ documentProposals: [] })
   },
+  upsertExecutionLedger: (ledger) => set((state) => ({
+    executionLedgers: {
+      ...state.executionLedgers,
+      [ledger.runId]: ledger,
+    },
+  })),
+  markLedgerEntryRolledBack: (runId, pathOrKey) => set((state) => {
+    const existing = state.executionLedgers[runId]
+    if (!existing) {
+      return state
+    }
+    const normalizedKey = pathKey(pathOrKey)
+    let changed = false
+    const entries = existing.entries.map((entry) => {
+      if (entry.pathKey === pathOrKey || pathKey(entry.path) === normalizedKey) {
+        changed = true
+        return {
+          ...entry,
+          status: 'rolled_back' as const,
+          rollbackToken: undefined,
+        }
+      }
+      return entry
+    })
+    if (!changed) {
+      return state
+    }
+    return {
+      executionLedgers: {
+        ...state.executionLedgers,
+        [runId]: {
+          ...existing,
+          entries,
+        },
+      },
+    }
+  }),
+  clearExecutionLedgers: () => set({ executionLedgers: {} }),
 }))

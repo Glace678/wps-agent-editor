@@ -5,6 +5,7 @@ import type {
   AgentConfig,
   CollaborationMode,
 } from '@/types/agent'
+import type { ExecutionLedger, FileExecutionEntry } from '@/types/document'
 import { resolveAgentIdentity, type AgentIdentity } from './agent-model'
 import { stripToolFences, stripToolFencesLive } from './tool-fence-sanitizer'
 
@@ -93,12 +94,20 @@ export function isSystemLineKey(value: unknown): value is SystemLineKey {
     && (SYSTEM_LINE_KEYS as readonly string[]).includes(value)
 }
 
+export interface ExecutionLedgerTranscriptItem {
+  kind: 'execution-ledger'
+  key: string
+  runId: string
+  ledger: ExecutionLedger
+}
+
 export type TranscriptItem =
   | TaskTranscriptItem
   | SpeechTranscriptItem
   | TypingTranscriptItem
   | DelegationTranscriptItem
   | SystemTranscriptItem
+  | ExecutionLedgerTranscriptItem
 
 type InternalItem =
   | (TaskTranscriptItem & { hidden?: boolean })
@@ -106,6 +115,43 @@ type InternalItem =
   | (TypingTranscriptItem & { hidden?: boolean })
   | (DelegationTranscriptItem & { hidden?: boolean })
   | (SystemTranscriptItem & { hidden?: boolean })
+  | (ExecutionLedgerTranscriptItem & { hidden?: boolean })
+
+function isFileExecutionEntry(value: unknown): value is FileExecutionEntry {
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+  const record = value as Record<string, unknown>
+  return typeof record.pathKey === 'string'
+    && typeof record.path === 'string'
+    && (record.role === 'read_only_source' || record.role === 'write_target')
+    && (
+      record.status === 'planned'
+      || record.status === 'applied'
+      || record.status === 'failed'
+      || record.status === 'skipped'
+      || record.status === 'rolled_back'
+    )
+}
+
+export function extractExecutionLedger(value: unknown): ExecutionLedger | null {
+  if (typeof value !== 'object' || value === null) {
+    return null
+  }
+  const record = value as Record<string, unknown>
+  if (
+    typeof record.runId !== 'string'
+    || typeof record.partialSuccess !== 'boolean'
+    || !Array.isArray(record.entries)
+  ) {
+    return null
+  }
+  return {
+    runId: record.runId,
+    partialSuccess: record.partialSuccess,
+    entries: record.entries.filter(isFileExecutionEntry),
+  }
+}
 
 const OPERATION_PHASE_PREFIX = /^(?:start|stream|message|question|answer|complete):/
 const OPERATION_FINALIZE_SUFFIX = /:(?:stripped|limit)$/
@@ -703,6 +749,26 @@ const onDocumentOperationRejected: TranscriptEventHandler = (event, ctx) => {
   })
 }
 
+const onDocumentExecutionLedger: TranscriptEventHandler = (event, ctx) => {
+  const ledger = extractExecutionLedger(event.executionLedger ?? event.result)
+  if (!ledger || ledger.entries.length === 0) {
+    return
+  }
+  for (let i = ctx.items.length - 1; i >= 0; i--) {
+    const existing = ctx.items[i]
+    if (existing && existing.kind === 'execution-ledger' && existing.runId === ledger.runId) {
+      existing.ledger = ledger
+      return
+    }
+  }
+  ctx.commitItem({
+    kind: 'execution-ledger',
+    key: ctx.nextKey(),
+    runId: ledger.runId,
+    ledger,
+  })
+}
+
 const onHandoff: TranscriptEventHandler = (event, ctx) => {
   ctx.pushSystem('handoff', 'info', {
     from: event.fromAgentName || '',
@@ -772,6 +838,7 @@ const TRANSCRIPT_HANDLERS: Partial<
   'agent-tool': onAgentTool,
   'document-operation-applied': onDocumentOperationApplied,
   'document-operation-rejected': onDocumentOperationRejected,
+  'document-execution-ledger': onDocumentExecutionLedger,
   'approval-required': (event, ctx) => {
     const agent = event.agentName || event.agentId || ''
     const detail = event.content?.trim() || event.operationId || ''

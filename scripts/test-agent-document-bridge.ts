@@ -9490,6 +9490,174 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyTwoPhaseApprovalCoordinatedEditAndBoundTabCommit(): Promise<void> {
+  // 1. Two-phase preflight in confirm mode does not execute until commit phase.
+  {
+    const replies: Array<{ requestId: string; result: unknown }> = []
+    let executeCount = 0
+    const activatedTabs: string[] = []
+    let currentTab = '/workspace/a.md'
+    const runId = 'run-two-phase-1'
+    const boundTabs = new Set(['/workspace/a.md', '/workspace/b.md'])
+
+    const handler = createAgentCommandHandler({
+      execute: async (cmd) => {
+        executeCount += 1
+        return { success: true, changed: true, operationId: cmd.operationId, revision: 1 }
+      },
+      sendDocumentResult: async (requestId, result) => {
+        replies.push({ requestId, result })
+      },
+      getEditPolicy: () => 'confirm',
+      waitForProposalDecision: async () => 'approved',
+      getCurrentFilePath: () => currentTab,
+      getDocumentRevision: () => 0,
+      hasRunTargetBinding: (id, filePath) => id === runId && boundTabs.has(filePath),
+      activateTargetTab: async (filePath) => {
+        activatedTabs.push(filePath)
+        currentTab = filePath
+        return true
+      },
+    })
+
+    await handler({
+      requestId: 'req-preflight-1',
+      command: {
+        action: 'insertText',
+        text: 'hello b',
+        runId,
+        operationId: 'op-two-phase-1',
+        targetPath: '/workspace/b.md',
+        approvalPhase: 'preflight',
+      },
+    })
+
+    assert.equal(executeCount, 0, 'preflight must not execute mutation before commit phase')
+    const preflightReply = replies[0]?.result as Record<string, unknown>
+    assert.equal(preflightReply.success, true)
+    assert.equal(preflightReply.approvalDecision, 'approved')
+    assert.equal(preflightReply.approvalPendingCommit, true)
+
+    await handler({
+      requestId: 'req-commit-1',
+      command: {
+        action: 'insertText',
+        text: 'hello b',
+        runId,
+        operationId: 'op-two-phase-1',
+        targetPath: '/workspace/b.md',
+        approvalPhase: 'commit',
+        approved: true,
+        baseRevision: 0,
+      },
+    })
+
+    assert.deepEqual(activatedTabs, ['/workspace/b.md'], 'commit phase must activate bound background tab')
+    assert.equal(executeCount, 1, 'commit phase must execute mutation exactly once')
+    const commitReply = replies[1]?.result as Record<string, unknown>
+    assert.equal(commitReply.success, true)
+  }
+
+  // 2. coordinatedEdit approval gate in confirm mode upserts proposal and does not call execute.
+  {
+    const replies: Array<{ requestId: string; result: unknown }> = []
+    const proposals: Array<{ action: string; status: string; locationLabel: string }> = []
+    let executeCount = 0
+
+    const handler = createAgentCommandHandler({
+      execute: async () => {
+        executeCount += 1
+        return { success: true }
+      },
+      sendDocumentResult: async (requestId, result) => {
+        replies.push({ requestId, result })
+      },
+      getEditPolicy: () => 'confirm',
+      waitForProposalDecision: async () => 'approved',
+      onProposalUpsert: (proposal) => {
+        proposals.push({
+          action: proposal.action,
+          status: proposal.status,
+          locationLabel: proposal.preview.locationLabel,
+        })
+      },
+    })
+
+    await handler({
+      requestId: 'req-coord-1',
+      command: {
+        action: 'coordinatedEdit',
+        runId: 'run-coord-1',
+        operationId: 'op-coord-1',
+        approvalPhase: 'preflight',
+        targets: [
+          { path: '/workspace/src.md', role: 'read_only_source' },
+          { path: '/workspace/dst.md', role: 'write_target' },
+        ],
+      },
+    })
+
+    assert.equal(executeCount, 0, 'coordinatedEdit approval gate must not call bridge execute')
+    assert.equal(proposals.length, 1)
+    assert.equal(proposals[0]?.action, 'coordinatedEdit')
+    const reply = replies[0]?.result as Record<string, unknown>
+    assert.equal(reply.success, true)
+    assert.equal(reply.approvalDecision, 'approved')
+    assert.equal(reply.approvalPendingCommit, true)
+  }
+
+  // 3. rollbackLedgerFile routes active-tab tokens and inactive history tokens separately.
+  {
+    const ledger = createExecutionLedger('run-rb-routing')
+    recordLedgerEntry(ledger, {
+      path: '/workspace/active.txt',
+      role: 'write_target',
+      status: 'applied',
+      rollbackToken: 'bridge-rb-1',
+    })
+    recordLedgerEntry(ledger, {
+      path: '/workspace/inactive.txt',
+      role: 'write_target',
+      status: 'applied',
+      rollbackToken: 'ver-snapshot-42',
+    })
+
+    const activeCalls: string[] = []
+    const inactiveCalls: Array<{ path: string; versionId: string }> = []
+
+    const rbActive = await rollbackLedgerFile(ledger, '/workspace/active.txt', {
+      getCurrentFilePath: () => '/workspace/active.txt',
+      rollbackActiveTab: async (token) => {
+        activeCalls.push(token)
+        return { success: true }
+      },
+      restoreInactiveFile: async (path, versionId) => {
+        inactiveCalls.push({ path, versionId })
+        return { success: true }
+      },
+    })
+    assert.equal(rbActive.success, true)
+    assert.deepEqual(activeCalls, ['bridge-rb-1'])
+    assert.equal(inactiveCalls.length, 0)
+
+    const rbInactive = await rollbackLedgerFile(ledger, '/workspace/inactive.txt', {
+      getCurrentFilePath: () => '/workspace/active.txt',
+      rollbackActiveTab: async (token) => {
+        activeCalls.push(token)
+        return { success: true }
+      },
+      restoreInactiveFile: async (path, versionId) => {
+        inactiveCalls.push({ path, versionId })
+        return { success: true }
+      },
+    })
+    assert.equal(rbInactive.success, true)
+    assert.deepEqual(inactiveCalls, [{ path: '/workspace/inactive.txt', versionId: 'ver-snapshot-42' }])
+    assert.equal(ledger.entries[0]?.status, 'rolled_back')
+    assert.equal(ledger.entries[1]?.status, 'rolled_back')
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9694,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyTwoPhaseApprovalCoordinatedEditAndBoundTabCommit()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

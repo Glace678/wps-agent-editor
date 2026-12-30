@@ -290,6 +290,11 @@ export interface AgentsApi {
   cancel: (runId: string) => Promise<CommandSuccess>
   sendDocumentResult: (requestId: string, result: unknown) => Promise<{ success: boolean }>
   sendDocumentEvent: (event: WireDocumentEvent) => Promise<{ success: boolean }>
+  rollbackLedgerFile: (request: {
+    path: string
+    grantId?: string
+    rollbackToken: string
+  }) => Promise<{ success: boolean; restored: boolean; historyWarning?: string }>
 }
 
 export interface ProvidersApi {

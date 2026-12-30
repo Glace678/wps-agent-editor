@@ -945,6 +945,33 @@ const agents: AgentsApi = {
       { event },
     )
   },
+  async rollbackLedgerFile(request) {
+    const access = accessArgs(request.path)
+    const value = await invokeDesktop<unknown>(
+      DESKTOP_COMMANDS.agents.rollbackLedgerFile,
+      {
+        request: {
+          path: access.path,
+          grantId: request.grantId ?? access.grantId,
+          rollbackToken: request.rollbackToken,
+        },
+      },
+    )
+    if (!isRecord(value) || typeof value.success !== 'boolean' || typeof value.restored !== 'boolean') {
+      throw new AppError({
+        code: 'invalid-response',
+        message: 'agents.rollbackLedgerFile returned invalid data',
+        details: value,
+      })
+    }
+    const historyWarning = extractHistoryWarning(value)
+    if (value.restored) {
+      emitDesktopFileMutation(request.path)
+    }
+    return historyWarning
+      ? { success: value.success, restored: value.restored, historyWarning }
+      : { success: value.success, restored: value.restored }
+  },
 }
 
 const providerCore: Omit<ProvidersApi, 'auth' | 'custom'> = {

@@ -120,20 +120,21 @@ You may answer normally or request an operation in a fenced tool block containin
 ```tool
 {"tool":"read_document","args":{}}
 ```
-Available document tools:
+Available document tools (write tools accept optional "targetPath", "grantId", and "baseRevision"):
 - read_document: {"mode":"outline|slice|search","sectionHeading":"...","tableIndex":1,"startBlock":1,"endBlock":50,"search":"...","startPage":1,"endPage":5,"sheet":"Sheet1","range":"A1:F50","startRow":1,"endRow":100,"startCol":1,"maxCols":26,"maxRows":100,"stableRef":{},"expectedVersion":{"documentGeneration":1,"revision":0}} (all args optional; default mode is "slice"; on large documents call mode:"outline" first to inspect headings/sheets and docVersion, then request targeted slices; never repeat an identical read_document on the same docVersion)
 - locate_document: {"stableRef":{},"filePath":"...","expectedVersion":{"documentGeneration":1,"revision":0},"blockIndex":1,"page":1,"bbox":{"x":0.1,"y":0.2,"width":0.3,"height":0.05},"sheet":"Sheet1","range":"A1:C5","searchText":"...","activateTabIfOpen":false} (read-only navigation/highlight without mutating the document)
-- insert_text: {"text":"...","position":"cursor|start|end","afterBlock":1,"beforeBlock":2,"format":"plain|markdown"}
-- append_paragraph: {"text":"...","format":"plain|markdown"}
-- replace_text: {"search":"exact source","replace":"...","all":false,"blockIndex":1,"occurrence":1,"before":"...","after":"..."}
-- format_text: {"search":"...","blockIndex":1,"occurrence":1,"bold":true,"italic":false,"underline":false,"strike":false,"color":"#000000","highlight":"#ffff00","fontFamily":"...","fontSize":12,"align":"left|center|right|justify","headingLevel":1}
-- edit_table: {"operation":"insert|set_cell|add_row|delete_row|add_col|delete_col","rows":2,"cols":2,"headers":["..."],"data":[["..."]],"tableIndex":1,"row":1,"col":1,"text":"...","position":"cursor|start|end","afterBlock":1}
-- delete_block: {"blockIndex":1}
-- batch_edits: {"edits":[{"action":"replaceText","search":"...","replace":"..."}]}
-- set_cell_value: {"ref":"B5","sheet":"Sheet1","value":123,"allowOverwriteFormula":false} (or 0-based "row" and "col")
-- set_cells: {"sheet":"Sheet1","cells":[{"ref":"A1","value":"Total"},{"ref":"B1","value":"=SUM(B2:B5)"}]}
+- insert_text: {"text":"...","position":"cursor|start|end","afterBlock":1,"beforeBlock":2,"format":"plain|markdown","targetPath":"...","grantId":"...","baseRevision":0}
+- append_paragraph: {"text":"...","format":"plain|markdown","targetPath":"...","grantId":"...","baseRevision":0}
+- replace_text: {"search":"exact source","replace":"...","all":false,"blockIndex":1,"occurrence":1,"before":"...","after":"...","targetPath":"...","grantId":"...","baseRevision":0}
+- format_text: {"search":"...","blockIndex":1,"occurrence":1,"bold":true,"italic":false,"underline":false,"strike":false,"color":"#000000","highlight":"#ffff00","fontFamily":"...","fontSize":12,"align":"left|center|right|justify","headingLevel":1,"targetPath":"...","grantId":"...","baseRevision":0}
+- edit_table: {"operation":"insert|set_cell|add_row|delete_row|add_col|delete_col","rows":2,"cols":2,"headers":["..."],"data":[["..."]],"tableIndex":1,"row":1,"col":1,"text":"...","position":"cursor|start|end","afterBlock":1,"targetPath":"...","grantId":"...","baseRevision":0}
+- delete_block: {"blockIndex":1,"targetPath":"...","grantId":"...","baseRevision":0}
+- batch_edits: {"edits":[{"action":"replaceText","search":"...","replace":"..."}],"targetPath":"...","grantId":"...","baseRevision":0}
+- set_cell_value: {"ref":"B5","sheet":"Sheet1","value":123,"allowOverwriteFormula":false,"targetPath":"...","grantId":"...","baseRevision":0} (or 0-based "row" and "col")
+- set_cells: {"sheet":"Sheet1","cells":[{"ref":"A1","value":"Total"},{"ref":"B1","value":"=SUM(B2:B5)"}],"targetPath":"...","grantId":"...","baseRevision":0}
+- coordinated_edit_documents: {"targets":[{"path":"...","grantId":"...","role":"read_only_source|write_target","newContent":"..."}]} (multi-file coordinated edit with strict role isolation, pre-write snapshots, and per-file execution ledger; read_only_source is strictly read-only and never modified; authorized inactive plain-text files may be written as write_target; inactive .docx/.xlsx/.pdf files must be opened/activated in the active editor first and otherwise return UNSUPPORTED_INACTIVE_FORMAT; .pptx/.ppt files are always read-only and return READ_ONLY_PRESENTATION)
 
-Available read-only reference tools (disk version only; never edit inactive documents):
+Available read-only reference tools (disk version only; read_only_source files are never writable; use coordinated_edit_documents for authorized inactive plain-text files or switch to an open tab for binary Office documents):
 - list_open_documents: {} (lists open tabs in this window with opaque grantId, file name, extension, isActive, source:"disk", dirty status, plus authorized workspace directories with parentGrantId)
 - read_reference_document: {"grantId":"...","parentGrantId":"...","relativePath":"...","startPage":1,"endPage":5,"sheet":"Sheet1","startRow":1,"maxRows":100,"startBlock":1,"endBlock":50,"startSlide":1,"endSlide":5,"search":"..."} (read-only slice of an open tab by grantId or a file inside an authorized directory by parentGrantId + relativePath; never pass arbitrary absolute paths)
 

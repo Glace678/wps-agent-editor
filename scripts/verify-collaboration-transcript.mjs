@@ -599,6 +599,36 @@ const CASES = [
   },
 
   {
+    name: 'document-execution-ledger projects an execution-ledger transcript card and updates in place per runId',
+    events: [
+      { type: 'run-start', runId: 'ledger-run-1', content: '跨文档同步' },
+      {
+        type: 'document-execution-ledger',
+        runId: 'ledger-run-1',
+        executionLedger: {
+          runId: 'ledger-run-1',
+          partialSuccess: true,
+          entries: [
+            { pathKey: 'a.md', path: '/workspace/a.md', role: 'write_target', status: 'applied', rollbackToken: 'ver-1' },
+            { pathKey: 'b.md', path: '/workspace/b.md', role: 'write_target', status: 'failed', errorCode: 'REVISION_CONFLICT', errorMessage: 'changed' },
+          ],
+        },
+      },
+      { type: 'run-complete', runId: 'ledger-run-1' },
+    ],
+    agents: AGENTS,
+    expect: (items) => {
+      const ledgers = items.filter((i) => i.kind === 'execution-ledger')
+      return [
+        [ledgers.length === 1, 'exactly one execution-ledger item is emitted'],
+        [ledgers[0]?.runId === 'ledger-run-1', 'ledger runId matches event'],
+        [ledgers[0]?.ledger.partialSuccess === true, 'ledger preserves partialSuccess flag'],
+        [ledgers[0]?.ledger.entries.length === 2, 'ledger preserves both file entries'],
+      ]
+    },
+  },
+
+  {
     name: 'synthetic run-cancelled settles all active typing and streaming speech rows with warning line',
     events: [
       { type: 'run-start', runId: 'p-stop', content: '协作任务' },

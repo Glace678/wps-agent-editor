@@ -11,6 +11,7 @@ export const REGISTERED_DESKTOP_COMMANDS = [
   'agents_document_event',
   'agents_document_result',
   'agents_list',
+  'agents_rollback_ledger_file',
   'agents_run_task',
   'agents_save',
   'app_close_confirmed',

@@ -265,6 +265,80 @@ pub async fn agents_document_event(
     })
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRollbackLedgerFileRequest {
+    pub path: String,
+    #[serde(default)]
+    pub grant_id: Option<String>,
+    pub rollback_token: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRollbackLedgerFileResult {
+    pub success: bool,
+    pub restored: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_warning: Option<String>,
+}
+
+#[tauri::command]
+pub async fn agents_rollback_ledger_file(
+    request: AgentRollbackLedgerFileRequest,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> AppResult<AgentRollbackLedgerFileResult> {
+    let trimmed_path = request.path.trim();
+    if trimmed_path.is_empty() {
+        return Err(AppError::invalid("Target file path is required"));
+    }
+    let rollback_token = request.rollback_token.trim();
+    if rollback_token.is_empty() {
+        return Err(AppError::invalid("Rollback token is required"));
+    }
+    let grant_id = request
+        .grant_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            state.open_file_grant_for_path(window.label(), std::path::Path::new(trimmed_path))
+        })
+        .ok_or_else(|| {
+            AppError::new(
+                crate::error::codes::ACCESS_DENIED,
+                "An active write grant is required to rollback this file",
+            )
+        })?;
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let outcome = crate::agents::runtime::coordinated_edit::rollback_inactive_file(
+        &state.files,
+        &state.agent_runtime,
+        window.label(),
+        trimmed_path,
+        &grant_id,
+        rollback_token,
+        &cancellation,
+        |path_key| {
+            state.notify_peer_windows_by_path_key(
+                &window,
+                path_key,
+                "agent-rollback",
+                Some("rollback_ledger_file"),
+            );
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(AgentRollbackLedgerFileResult {
+        success: outcome.restored,
+        restored: outcome.restored,
+        history_warning: outcome.history_warning,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
