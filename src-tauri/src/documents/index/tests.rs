@@ -128,6 +128,7 @@ async fn rejects_missing_cross_window_and_revoked_grants_with_unauthorized() {
                 limit: 5,
             },
         )
+        .await
         .expect_err("empty grant_id must be rejected");
     assert_eq!(missing_err.code(), IndexErrorCode::Unauthorized);
 
@@ -146,6 +147,7 @@ async fn rejects_missing_cross_window_and_revoked_grants_with_unauthorized() {
                 limit: 5,
             },
         )
+        .await
         .expect_err("cross-window grant_id must be rejected");
     assert_eq!(cross_window_err.code(), IndexErrorCode::Unauthorized);
 
@@ -165,6 +167,7 @@ async fn rejects_missing_cross_window_and_revoked_grants_with_unauthorized() {
                 limit: 5,
             },
         )
+        .await
         .expect_err("revoked grant_id must be rejected");
     assert_eq!(revoked_err.code(), IndexErrorCode::Unauthorized);
 }
@@ -215,6 +218,7 @@ async fn external_modification_evicts_stale_index_and_returns_stale_version() {
                 limit: 5,
             },
         )
+        .await
         .expect_err("external disk change must return STALE_VERSION");
 
     match err {
@@ -291,6 +295,7 @@ async fn edit_revision_save_and_eviction_invalidate_old_versions() {
                 dirty: true,
             },
         )
+        .await
         .expect("notify editor revision");
     assert_eq!(updated_ver.editor_revision, 2);
 
@@ -308,6 +313,7 @@ async fn edit_revision_save_and_eviction_invalidate_old_versions() {
                 limit: 5,
             },
         )
+        .await
         .expect_err("old editor revision must return STALE_VERSION");
     assert_eq!(stale_after_edit.code(), IndexErrorCode::StaleVersion);
 
@@ -372,6 +378,7 @@ async fn edit_revision_save_and_eviction_invalidate_old_versions() {
                 limit: 5,
             },
         )
+        .await
         .expect_err("v2 must be stale after binary save");
     assert_eq!(stale_after_save.code(), IndexErrorCode::StaleVersion);
 }
@@ -500,14 +507,27 @@ async fn closing_tab_and_revoking_window_release_refs_and_unreferenced_dirty_ind
         )
         .await
         .unwrap();
-    // Record win-2 reference to doc_b as well.
-    let key_a = path_key(dunce::simplified(&fs::canonicalize(&doc_a).unwrap()));
-    let key_b = path_key(dunce::simplified(&fs::canonicalize(&doc_b).unwrap()));
+    // Build clean shared index for doc_b in win-2 so win-2 has its own live reference.
     state
         .document_index
-        .store
-        .lock()
-        .record_window_ref("win-2", &key_b);
+        .build_or_load(
+            &state.files.access,
+            "win-2",
+            &grant_b_w2.path,
+            &grant_b_w2.grant_id,
+            DocumentFormat::Word,
+            |_path, version| async move {
+                Ok(DocumentIndex::new(
+                    version,
+                    DocumentFormat::Word,
+                    sample_word_nodes("clean b"),
+                ))
+            },
+        )
+        .await
+        .unwrap();
+    let key_a = path_key(dunce::simplified(&fs::canonicalize(&doc_a).unwrap()));
+    let key_b = path_key(dunce::simplified(&fs::canonicalize(&doc_b).unwrap()));
 
     // Closing doc_a in win-1 (via set_window_open_files) must immediately release doc_a dirty index.
     state.set_window_open_files("win-1", vec![grant_b_w1.clone()]);
@@ -515,22 +535,27 @@ async fn closing_tab_and_revoking_window_release_refs_and_unreferenced_dirty_ind
         let store = state.document_index.store.lock();
         assert!(!store.contains_window_ref("win-1", &key_a));
         assert!(
-            !store.contains_memory_path(&key_a),
-            "unreferenced dirty index for closed tab must be evicted"
+            !store.contains_dirty_memory_path("win-1", &key_a),
+            "dirty index for closed tab must be evicted"
         );
         assert!(
-            store.contains_memory_path(&key_b),
-            "still-open doc_b must remain in memory"
+            store.contains_dirty_memory_path("win-1", &key_b),
+            "still-open doc_b dirty slot for win-1 must remain in memory"
+        );
+        assert!(
+            store.contains_clean_memory_path(&key_b),
+            "shared clean doc_b slot must remain in memory"
         );
     }
 
-    // Revoking win-1 keeps doc_b alive because win-2 still references it.
+    // Revoking win-1 evicts win-1's private dirty slot for doc_b while keeping win-2's clean slot alive.
     state.revoke_window("win-1");
     {
         let store = state.document_index.store.lock();
         assert!(!store.contains_window_ref("win-1", &key_b));
         assert!(store.contains_window_ref("win-2", &key_b));
-        assert!(store.contains_memory_path(&key_b));
+        assert!(!store.contains_dirty_memory_path("win-1", &key_b));
+        assert!(store.contains_clean_memory_path(&key_b));
     }
 
     // Revoking the last window (win-2) clears all memory indexes.
@@ -620,6 +645,7 @@ async fn memory_lru_and_disk_snapshot_enforce_budgets_and_atomic_persistence() {
                 limit: 1,
             },
         )
+        .await
         .unwrap();
 
     // Insert d3 -> evicts d2 from 2-entry memory LRU and evicts oldest from 3000-byte disk cache.
@@ -785,6 +811,7 @@ async fn stable_node_refs_locate_across_formats_and_slice_never_silently_truncat
             },
             &excel_ref,
         )
+        .await
         .expect("locate excel node");
     assert_eq!(located.node_key, "xlsx:Sheet1:A1:C3");
 
@@ -809,6 +836,7 @@ async fn stable_node_refs_locate_across_formats_and_slice_never_silently_truncat
             },
             &missing_ref,
         )
+        .await
         .expect_err("missing sheet must return NOT_FOUND");
     assert_eq!(not_found_err.code(), IndexErrorCode::NotFound);
 
@@ -824,6 +852,7 @@ async fn stable_node_refs_locate_across_formats_and_slice_never_silently_truncat
             },
             &IndexSliceRequest::bounded("pdf:p1:0", 0, 128),
         )
+        .await
         .expect_err("oversized unpaginated slice must return LIMIT_EXCEEDED");
 
     let suggested = match limit_err {
@@ -867,6 +896,7 @@ async fn stable_node_refs_locate_across_formats_and_slice_never_silently_truncat
                     max_slice_bytes: page_budget,
                 },
             )
+            .await
             .expect("paginated slice should succeed");
         reconstructed.push_str(&page.content);
         offset = page.byte_offset + page.byte_len;
@@ -1004,6 +1034,7 @@ async fn oversized_disk_entry_skips_disk_persistence_and_deleted_file_returns_st
                 limit: 5,
             },
         )
+        .await
         .expect_err("deleted file must return STALE_VERSION");
     match err {
         IndexError::StaleVersion {
@@ -1015,5 +1046,407 @@ async fn oversized_disk_entry_skips_disk_persistence_and_deleted_file_returns_st
             assert!(current_version.is_none());
         }
         other => panic!("expected StaleVersion, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn read_and_revision_paths_enforce_grant_revocation_and_serialize_with_path_locks() {
+    let temp = tempfile::tempdir().unwrap();
+    let doc_path = write_test_file(temp.path(), "locked.docx", b"initial-v1");
+    let canonical = fs::canonicalize(&doc_path).unwrap();
+    let access = Arc::new(AccessRegistry::default());
+    let granted = grant_read_write(&access, "main", &doc_path);
+    let service = DocumentIndexService::new(
+        temp.path().join(DISK_CACHE_SUBDIR),
+        IndexCacheBudget::for_tier(MemoryTier::Medium),
+    );
+
+    let index = service
+        .build_or_load(
+            &access,
+            "main",
+            &granted.path,
+            &granted.grant_id,
+            DocumentFormat::Word,
+            |_path, version| async move {
+                Ok(DocumentIndex::new(
+                    version,
+                    DocumentFormat::Word,
+                    sample_word_nodes("Serialized contract body"),
+                ))
+            },
+        )
+        .await
+        .expect("initial build");
+
+    let target_ref = StableNodeRef {
+        doc_version: index.doc_version.clone(),
+        format: DocumentFormat::Word,
+        locator: index.nodes[0].locator.clone(),
+    };
+
+    // Hold PATH_LOCKS to simulate an in-flight writer updating the file on disk.
+    let path_lock = crate::files::path_locks::path_lock(&canonical);
+    let write_guard = path_lock.lock_owned().await;
+
+    let svc = service.clone();
+    let acc = Arc::clone(&access);
+    let p = granted.path.clone();
+    let gid = granted.grant_id.clone();
+    let expected = index.doc_version.clone();
+    let search_task = tokio::spawn(async move {
+        svc.search(
+            &acc,
+            &IndexAccessContext {
+                owner: "main",
+                path: &p,
+                grant_id: &gid,
+                expected_version: Some(&expected),
+            },
+            &IndexSearchQuery {
+                query: "Serialized".to_owned(),
+                limit: 5,
+            },
+        )
+        .await
+    });
+
+    // Yield briefly; while write_guard is held, search must wait on PATH_LOCKS.
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        !search_task.is_finished(),
+        "search must block until PATH_LOCKS write guard is released"
+    );
+
+    // Mutate file while holding PATH_LOCKS, then release write_guard.
+    fs::write(&doc_path, b"updated-content-longer-v2").unwrap();
+    drop(write_guard);
+
+    let stale_err = search_task
+        .await
+        .unwrap()
+        .expect_err("search must observe new disk fingerprint and return STALE_VERSION");
+    assert_eq!(stale_err.code(), IndexErrorCode::StaleVersion);
+
+    // Revoke grant and verify search, slice_node, locate_node, notify_editor_revision all return UNAUTHORIZED.
+    access.revoke("main", &granted.grant_id);
+    let revoked_ctx = IndexAccessContext {
+        owner: "main",
+        path: &granted.path,
+        grant_id: &granted.grant_id,
+        expected_version: Some(&index.doc_version),
+    };
+    assert_eq!(
+        service
+            .search(
+                &access,
+                &revoked_ctx,
+                &IndexSearchQuery {
+                    query: "Serialized".to_owned(),
+                    limit: 5,
+                },
+            )
+            .await
+            .expect_err("revoked search must fail")
+            .code(),
+        IndexErrorCode::Unauthorized
+    );
+    assert_eq!(
+        service
+            .slice_node(
+                &access,
+                &revoked_ctx,
+                &IndexSliceRequest::bounded("w:h1:0", 0, 128),
+            )
+            .await
+            .expect_err("revoked slice_node must fail")
+            .code(),
+        IndexErrorCode::Unauthorized
+    );
+    assert_eq!(
+        service
+            .locate_node(&access, &revoked_ctx, &target_ref)
+            .await
+            .expect_err("revoked locate_node must fail")
+            .code(),
+        IndexErrorCode::Unauthorized
+    );
+    assert_eq!(
+        service
+            .notify_editor_revision(
+                &access,
+                &revoked_ctx,
+                EditorVersionState {
+                    editor_generation: 1,
+                    editor_revision: 3,
+                    dirty: true,
+                },
+            )
+            .await
+            .expect_err("revoked notify_editor_revision must fail")
+            .code(),
+        IndexErrorCode::Unauthorized
+    );
+}
+
+#[tokio::test]
+async fn multi_window_dirty_and_clean_slots_are_isolated_for_same_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let doc_path = write_test_file(temp.path(), "shared.docx", b"disk-clean-body");
+    let canonical_key = path_key(dunce::simplified(&fs::canonicalize(&doc_path).unwrap()));
+    let access = AccessRegistry::default();
+    let grant_a = grant_read_write(&access, "win-a", &doc_path);
+    let grant_b = grant_read_write(&access, "win-b", &doc_path);
+    let service = DocumentIndexService::new(
+        temp.path().join(DISK_CACHE_SUBDIR),
+        IndexCacheBudget::for_tier(MemoryTier::Medium),
+    );
+
+    // Window A writes an unsaved dirty index for the file.
+    let dirty_a = service
+        .put_dirty_index(
+            &access,
+            &IndexAccessContext {
+                owner: "win-a",
+                path: &grant_a.path,
+                grant_id: &grant_a.grant_id,
+                expected_version: None,
+            },
+            EditorVersionState {
+                editor_generation: 1,
+                editor_revision: 4,
+                dirty: true,
+            },
+            DocumentFormat::Word,
+            sample_word_nodes("Window A unsaved secret draft"),
+        )
+        .await
+        .expect("window A dirty index");
+
+    // Window B builds and reads the clean disk index for the same path.
+    let clean_b = service
+        .build_or_load(
+            &access,
+            "win-b",
+            &grant_b.path,
+            &grant_b.grant_id,
+            DocumentFormat::Word,
+            |_path, version| async move {
+                Ok(DocumentIndex::new(
+                    version,
+                    DocumentFormat::Word,
+                    sample_word_nodes("Clean disk snapshot body"),
+                ))
+            },
+        )
+        .await
+        .expect("window B clean index");
+    assert!(!clean_b.doc_version.dirty);
+
+    // Window B search must hit clean disk index and never wipe Window A's dirty state.
+    let hits_b = service
+        .search(
+            &access,
+            &IndexAccessContext {
+                owner: "win-b",
+                path: &grant_b.path,
+                grant_id: &grant_b.grant_id,
+                expected_version: Some(&clean_b.doc_version),
+            },
+            &IndexSearchQuery {
+                query: "Clean disk".to_owned(),
+                limit: 5,
+            },
+        )
+        .await
+        .expect("window B search clean");
+    assert_eq!(hits_b.len(), 1);
+    assert!(hits_b[0].snippet.contains("Clean disk snapshot body"));
+
+    // Window A must still hit its own dirty index and preserve its editor_state.
+    let hits_a = service
+        .search(
+            &access,
+            &IndexAccessContext {
+                owner: "win-a",
+                path: &grant_a.path,
+                grant_id: &grant_a.grant_id,
+                expected_version: Some(&dirty_a.doc_version),
+            },
+            &IndexSearchQuery {
+                query: "unsaved secret".to_owned(),
+                limit: 5,
+            },
+        )
+        .await
+        .expect("window A search dirty");
+    assert_eq!(hits_a.len(), 1);
+    assert!(hits_a[0].snippet.contains("Window A unsaved secret draft"));
+
+    {
+        let store = service.store.lock();
+        assert!(store.contains_dirty_memory_path("win-a", &canonical_key));
+        assert!(store.contains_clean_memory_path(&canonical_key));
+        assert!(store.editor_state("win-a", &canonical_key).is_some());
+    }
+}
+
+#[tokio::test]
+async fn oversized_index_exceeding_budget_returns_explicit_limit_exceeded() {
+    let temp = tempfile::tempdir().unwrap();
+    let doc_path = write_test_file(temp.path(), "huge.docx", b"huge-doc");
+    let access = AccessRegistry::default();
+    let granted = grant_read_write(&access, "main", &doc_path);
+
+    let tiny_budget = IndexCacheBudget {
+        max_entries: 4,
+        max_entry_bytes: 512,
+        max_total_bytes: 2048,
+    };
+    let service = DocumentIndexService::new(temp.path().join(DISK_CACHE_SUBDIR), tiny_budget);
+    let oversized_text = "x".repeat(1024);
+
+    let build_err = service
+        .build_or_load(
+            &access,
+            "main",
+            &granted.path,
+            &granted.grant_id,
+            DocumentFormat::Word,
+            |_, version| {
+                let text = oversized_text.clone();
+                async move {
+                    Ok(DocumentIndex::new(
+                        version,
+                        DocumentFormat::Word,
+                        sample_word_nodes(&text),
+                    ))
+                }
+            },
+        )
+        .await
+        .expect_err("oversized clean index must fail with LimitExceeded");
+    assert_eq!(build_err.code(), IndexErrorCode::LimitExceeded);
+    assert_eq!(service.stats().memory_entries, 0);
+
+    let dirty_err = service
+        .put_dirty_index(
+            &access,
+            &IndexAccessContext {
+                owner: "main",
+                path: &granted.path,
+                grant_id: &granted.grant_id,
+                expected_version: None,
+            },
+            EditorVersionState {
+                editor_generation: 1,
+                editor_revision: 1,
+                dirty: true,
+            },
+            DocumentFormat::Word,
+            sample_word_nodes(&oversized_text),
+        )
+        .await
+        .expect_err("oversized dirty index must fail with LimitExceeded");
+    assert_eq!(dirty_err.code(), IndexErrorCode::LimitExceeded);
+    assert_eq!(service.stats().memory_entries, 0);
+}
+
+#[tokio::test]
+async fn slice_node_rejects_tiny_budget_on_multibyte_utf8_without_zero_progress() {
+    let temp = tempfile::tempdir().unwrap();
+    let doc_path = write_test_file(temp.path(), "chinese.docx", b"utf8-doc");
+    let access = AccessRegistry::default();
+    let granted = grant_read_write(&access, "main", &doc_path);
+    let service = DocumentIndexService::new(
+        temp.path().join(DISK_CACHE_SUBDIR),
+        IndexCacheBudget::for_tier(MemoryTier::Medium),
+    );
+
+    // 4-byte emoji + 3-byte Chinese characters to exercise budgets 1, 2, and 3.
+    let multibyte_text = "😀合同条款汇总";
+    let idx = service
+        .build_or_load(
+            &access,
+            "main",
+            &granted.path,
+            &granted.grant_id,
+            DocumentFormat::Word,
+            |_, version| async move {
+                Ok(DocumentIndex::new(
+                    version,
+                    DocumentFormat::Word,
+                    sample_word_nodes(multibyte_text),
+                ))
+            },
+        )
+        .await
+        .expect("build utf8 index");
+
+    let ctx = IndexAccessContext {
+        owner: "main",
+        path: &granted.path,
+        grant_id: &granted.grant_id,
+        expected_version: Some(&idx.doc_version),
+    };
+
+    for tiny_budget in [1usize, 2, 3] {
+        let err = service
+            .slice_node(
+                &access,
+                &ctx,
+                &IndexSliceRequest {
+                    node_key: "w:h1:0".to_owned(),
+                    byte_offset: 0,
+                    requested_bytes: Some(tiny_budget),
+                    max_slice_bytes: tiny_budget,
+                },
+            )
+            .await
+            .expect_err("tiny budget unable to fit next UTF-8 char must return LimitExceeded");
+        match err {
+            IndexError::LimitExceeded {
+                suggested_range, ..
+            } => {
+                assert_eq!(suggested_range.start_offset, 0);
+                assert!(
+                    suggested_range.end_offset > suggested_range.start_offset,
+                    "suggestedRange must advance past at least one UTF-8 char for budget={tiny_budget}"
+                );
+                assert!(
+                    suggested_range.max_slice_bytes
+                        >= crate::documents::index::DEFAULT_MAX_SLICE_BYTES
+                );
+            }
+            other => panic!("expected LimitExceeded for budget={tiny_budget}, got {other:?}"),
+        }
+    }
+
+    // Also verify 3-byte Chinese character at offset 4 with budget 1 and 2.
+    for tiny_budget in [1usize, 2] {
+        let err = service
+            .slice_node(
+                &access,
+                &ctx,
+                &IndexSliceRequest {
+                    node_key: "w:h1:0".to_owned(),
+                    byte_offset: 4,
+                    requested_bytes: Some(tiny_budget),
+                    max_slice_bytes: tiny_budget,
+                },
+            )
+            .await
+            .expect_err("tiny budget on 3-byte Chinese char must return LimitExceeded");
+        match err {
+            IndexError::LimitExceeded {
+                suggested_range, ..
+            } => {
+                assert_eq!(suggested_range.start_offset, 4);
+                assert!(suggested_range.end_offset >= 7);
+            }
+            other => {
+                panic!("expected LimitExceeded for Chinese budget={tiny_budget}, got {other:?}")
+            }
+        }
     }
 }

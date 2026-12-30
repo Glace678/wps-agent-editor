@@ -19,12 +19,10 @@ use crate::{
 };
 
 use self::{
-    guard::{
-        lock_and_verify_disk, read_disk_fingerprint, resolve_authorized_path, verify_version_fresh,
-    },
+    guard::{lock_and_verify_disk, resolve_authorized_path, verify_version_fresh},
     store::{
-        DocumentIndexStore, EditorVersionState, IndexStoreStats, MAX_DISK_ENTRY_BYTES,
-        MAX_DISK_TOTAL_BYTES,
+        DocumentIndexStore, EditorVersionState, IndexStoreStats, MemorySlotKey,
+        MAX_DISK_ENTRY_BYTES, MAX_DISK_TOTAL_BYTES,
     },
 };
 
@@ -362,11 +360,18 @@ pub struct IndexSearchHit {
     pub stable_ref: StableNodeRef,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+fn default_max_slice_bytes() -> usize {
+    DEFAULT_MAX_SLICE_BYTES
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct IndexSliceRequest {
     pub node_key: String,
     pub byte_offset: usize,
+    #[serde(default)]
     pub requested_bytes: Option<usize>,
+    #[serde(default = "default_max_slice_bytes")]
     pub max_slice_bytes: usize,
 }
 
@@ -520,7 +525,7 @@ impl DocumentIndexService {
             let mut store = self.store.lock();
             let current_version =
                 compose_version_key(&store, owner, &canonical_key, file_len, modified_nanos);
-            if let Some(hit) = store.load_or_promote(&canonical_key, &current_version) {
+            if let Some(hit) = store.load_or_promote(owner, &canonical_key, &current_version) {
                 store.record_window_ref(owner, &canonical_key);
                 return Ok(hit);
             }
@@ -551,7 +556,8 @@ impl DocumentIndexService {
         }
 
         let shared = Arc::new(built);
-        store.insert_with_disk(&canonical_key, Arc::clone(&shared), !initial_version.dirty);
+        let slot_key = MemorySlotKey::for_version(owner, &canonical_key, &initial_version);
+        store.insert_with_disk(slot_key, Arc::clone(&shared), !initial_version.dirty)?;
         store.record_window_ref(owner, &canonical_key);
         Ok(shared)
     }
@@ -580,6 +586,8 @@ impl DocumentIndexService {
         let index = Arc::new(DocumentIndex::new(doc_version, format, nodes));
 
         let mut store = self.store.lock();
+        let slot_key = MemorySlotKey::dirty(ctx.owner, &canonical_key);
+        store.insert_with_disk(slot_key, Arc::clone(&index), false)?;
         store.set_editor_state(
             ctx.owner,
             &canonical_key,
@@ -590,14 +598,13 @@ impl DocumentIndexService {
             },
         );
         store.bump_path_epoch(&canonical_key);
-        store.insert_with_disk(&canonical_key, Arc::clone(&index), false);
         Ok(index)
     }
 
     /// Records an editor revision update (e.g. after `markUserEdit` or an agent
-    /// write tool), evicts any cached index that no longer matches the new
-    /// version, and bumps `path_epoch` to fence concurrent builds.
-    pub fn notify_editor_revision(
+    /// write tool), evicts this window's cached dirty index, and bumps
+    /// `path_epoch` to fence concurrent builds.
+    pub async fn notify_editor_revision(
         &self,
         access: &AccessRegistry,
         ctx: &IndexAccessContext<'_>,
@@ -605,12 +612,8 @@ impl DocumentIndexService {
     ) -> IndexResult<DocVersionKey> {
         let canonical = resolve_authorized_path(access, ctx.owner, ctx.path, ctx.grant_id, None)?;
         let canonical_key = path_key(dunce::simplified(&canonical));
-        let (file_len, modified_nanos) = read_disk_fingerprint(&canonical).map_err(|error| {
-            IndexError::not_found(format!(
-                "Failed to inspect document {}: {error}",
-                canonical.display()
-            ))
-        })?;
+        let (_path_guard, file_len, modified_nanos) =
+            lock_and_verify_disk(access, ctx.owner, ctx.grant_id, &canonical, None).await?;
         let updated_version =
             DocVersionKey::from_disk(canonical_key.clone(), file_len, modified_nanos)
                 .with_editor_state(
@@ -621,20 +624,21 @@ impl DocumentIndexService {
 
         let mut store = self.store.lock();
         store.set_editor_state(ctx.owner, &canonical_key, editor_state);
-        store.evict_memory_only(&canonical_key);
+        store.evict_dirty_for_owner(ctx.owner, &canonical_key);
         store.bump_path_epoch(&canonical_key);
         Ok(updated_version)
     }
 
-    /// Searches indexed nodes for `query`, enforcing authorization and
-    /// lightweight `fs::metadata` freshness checks before returning any hit.
-    pub fn search(
+    /// Searches indexed nodes for `query`, enforcing authorization, `PATH_LOCKS`
+    /// serialization, and lightweight `fs::metadata` freshness checks before
+    /// returning any hit.
+    pub async fn search(
         &self,
         access: &AccessRegistry,
         ctx: &IndexAccessContext<'_>,
         query: &IndexSearchQuery,
     ) -> IndexResult<Vec<IndexSearchHit>> {
-        let index = self.load_fresh_index(access, ctx)?;
+        let index = self.load_fresh_index(access, ctx).await?;
         let needle = query.query.trim().to_lowercase();
         let limit = if query.limit == 0 { 20 } else { query.limit };
         let mut hits = Vec::new();
@@ -662,15 +666,16 @@ impl DocumentIndexService {
     }
 
     /// Returns a bounded slice of `req.node_key`. If the requested byte span
-    /// exceeds the safe slice budget, returns `IndexError::LimitExceeded` with
-    /// an explicit `SuggestedPageRange` instead of silently truncating content.
-    pub fn slice_node(
+    /// exceeds the safe slice budget or cannot advance by at least one complete
+    /// UTF-8 character, returns `IndexError::LimitExceeded` with an explicit
+    /// `SuggestedPageRange` instead of silently truncating or returning zero progress.
+    pub async fn slice_node(
         &self,
         access: &AccessRegistry,
         ctx: &IndexAccessContext<'_>,
         req: &IndexSliceRequest,
     ) -> IndexResult<IndexSliceResult> {
-        let index = self.load_fresh_index(access, ctx)?;
+        let index = self.load_fresh_index(access, ctx).await?;
         let node = index
             .nodes
             .iter()
@@ -691,15 +696,23 @@ impl DocumentIndexService {
         let safe_start = floor_char_boundary(&node.text, req.byte_offset);
         let remaining_bytes = total_bytes.saturating_sub(safe_start);
         let requested_bytes = req.requested_bytes.unwrap_or(remaining_bytes);
+        let next_char_len = node.text[safe_start..]
+            .chars()
+            .next()
+            .map_or(0, char::len_utf8);
 
-        if effective_budget == 0 || requested_bytes > effective_budget {
-            let suggested_budget = if effective_budget == 0 {
-                DEFAULT_MAX_SLICE_BYTES
+        let budget_too_small_for_char =
+            safe_start < total_bytes && next_char_len > effective_budget;
+        if effective_budget == 0 || requested_bytes > effective_budget || budget_too_small_for_char
+        {
+            let suggested_budget = if effective_budget == 0 || budget_too_small_for_char {
+                next_char_len.max(DEFAULT_MAX_SLICE_BYTES)
             } else {
                 effective_budget
             };
-            let suggested_end =
-                floor_char_boundary(&node.text, safe_start.saturating_add(suggested_budget));
+            let min_end = safe_start.saturating_add(next_char_len).min(total_bytes);
+            let raw_suggested_end = safe_start.saturating_add(suggested_budget).min(total_bytes);
+            let suggested_end = floor_char_boundary(&node.text, raw_suggested_end).max(min_end);
             return Err(IndexError::limit_exceeded(
                 "Requested slice exceeds safe byte budget; paginate using suggestedRange",
                 requested_bytes,
@@ -715,6 +728,24 @@ impl DocumentIndexService {
 
         let raw_end = safe_start.saturating_add(requested_bytes).min(total_bytes);
         let safe_end = floor_char_boundary(&node.text, raw_end);
+        if safe_start < total_bytes && safe_end == safe_start {
+            let suggested_budget = next_char_len.max(DEFAULT_MAX_SLICE_BYTES);
+            let min_end = safe_start.saturating_add(next_char_len).min(total_bytes);
+            let raw_suggested_end = safe_start.saturating_add(suggested_budget).min(total_bytes);
+            let suggested_end = floor_char_boundary(&node.text, raw_suggested_end).max(min_end);
+            return Err(IndexError::limit_exceeded(
+                "Requested slice cannot fit the next UTF-8 character; paginate using suggestedRange",
+                requested_bytes,
+                effective_budget,
+                SuggestedPageRange {
+                    start_offset: safe_start,
+                    end_offset: suggested_end,
+                    max_slice_bytes: suggested_budget,
+                    total_bytes,
+                },
+            ));
+        }
+
         let content = node.text[safe_start..safe_end].to_owned();
         let byte_len = content.len();
         let has_more = safe_end < total_bytes;
@@ -736,7 +767,7 @@ impl DocumentIndexService {
 
     /// Resolves a `StableNodeRef` read-only anchor against the current fresh
     /// document index, failing explicitly with `STALE_VERSION` or `NOT_FOUND`.
-    pub fn locate_node(
+    pub async fn locate_node(
         &self,
         access: &AccessRegistry,
         ctx: &IndexAccessContext<'_>,
@@ -753,7 +784,7 @@ impl DocumentIndexService {
             grant_id: ctx.grant_id,
             expected_version: Some(&target.doc_version),
         };
-        let index = self.load_fresh_index(access, &locate_ctx)?;
+        let index = self.load_fresh_index(access, &locate_ctx).await?;
         if index.format != target.format {
             return Err(IndexError::not_found(
                 "Target StableNodeRef format does not match indexed document format",
@@ -816,7 +847,7 @@ impl DocumentIndexService {
         self.store.lock().stats()
     }
 
-    fn load_fresh_index(
+    async fn load_fresh_index(
         &self,
         access: &AccessRegistry,
         ctx: &IndexAccessContext<'_>,
@@ -829,40 +860,58 @@ impl DocumentIndexService {
             ctx.expected_version,
         )?;
         let canonical_key = path_key(dunce::simplified(&canonical));
-        let (file_len, modified_nanos) = read_disk_fingerprint(&canonical).map_err(|error| {
-            let mut store = self.store.lock();
-            store.evict_path_key(&canonical_key);
-            if let Some(expected) = ctx.expected_version {
-                return IndexError::stale_version(
-                    format!(
-                        "Document {} is no longer readable on disk: {error}",
-                        canonical.display()
-                    ),
-                    expected.clone(),
-                    None,
-                );
+        let (_path_guard, file_len, modified_nanos) = match lock_and_verify_disk(
+            access,
+            ctx.owner,
+            ctx.grant_id,
+            &canonical,
+            ctx.expected_version,
+        )
+        .await
+        {
+            Ok(verified) => verified,
+            Err(error) => {
+                if !matches!(error, IndexError::Unauthorized { .. }) {
+                    let mut store = self.store.lock();
+                    store.evict_path_key(&canonical_key);
+                }
+                return Err(error);
             }
-            IndexError::not_found(format!(
-                "Failed to inspect document {}: {error}",
-                canonical.display()
-            ))
-        })?;
+        };
 
         let mut store = self.store.lock();
         let current_version =
             compose_version_key(&store, ctx.owner, &canonical_key, file_len, modified_nanos);
+        let slot_key = MemorySlotKey::for_version(ctx.owner, &canonical_key, &current_version);
 
         if let Some(expected) = ctx.expected_version {
             if let Err(stale) = verify_version_fresh(expected, &current_version) {
-                store.evict_path_key(&canonical_key);
+                let disk_changed = expected.file_len != current_version.file_len
+                    || expected.modified_nanos != current_version.modified_nanos;
+                if disk_changed {
+                    store.evict_path_key(&canonical_key);
+                } else if expected.dirty {
+                    let owner_dirty_slot = MemorySlotKey::dirty(ctx.owner, &canonical_key);
+                    if let Some(mem) = store.get_memory(&owner_dirty_slot) {
+                        if !mem.doc_version.matches_version(&current_version) {
+                            store.evict_memory_slot(&owner_dirty_slot);
+                        }
+                    }
+                }
                 return Err(stale);
             }
         }
 
-        if let Some(mem) = store.get_memory(&canonical_key) {
+        if let Some(mem) = store.get_memory(&slot_key) {
             if !mem.doc_version.matches_version(&current_version) {
                 let stale_expected = mem.doc_version.clone();
-                store.evict_path_key(&canonical_key);
+                let disk_changed = mem.doc_version.file_len != current_version.file_len
+                    || mem.doc_version.modified_nanos != current_version.modified_nanos;
+                if disk_changed {
+                    store.evict_path_key(&canonical_key);
+                } else {
+                    store.evict_memory_slot(&slot_key);
+                }
                 return Err(IndexError::stale_version(
                     "Cached document index does not match current file metadata or editor revision",
                     stale_expected,
@@ -873,7 +922,7 @@ impl DocumentIndexService {
             return Ok(mem);
         }
 
-        if let Some(disk_hit) = store.load_or_promote(&canonical_key, &current_version) {
+        if let Some(disk_hit) = store.load_or_promote(ctx.owner, &canonical_key, &current_version) {
             store.record_window_ref(ctx.owner, &canonical_key);
             return Ok(disk_hit);
         }

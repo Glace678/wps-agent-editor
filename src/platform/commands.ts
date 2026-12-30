@@ -37,6 +37,11 @@ export const DESKTOP_COMMANDS = {
     setCurrentFile: 'documents_set_current_file',
     setOpenFiles: 'documents_set_open_files',
     evictIdleCaches: 'documents_evict_idle_caches',
+    indexSearch: 'documents_index_search',
+    indexSliceNode: 'documents_index_slice_node',
+    indexLocateNode: 'documents_index_locate_node',
+    indexNotifyRevision: 'documents_index_notify_revision',
+    indexPutDirty: 'documents_index_put_dirty',
   },
   agents: {
     list: 'agents_list',

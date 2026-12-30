@@ -2,6 +2,11 @@ use crate::{
     documents::{
         converter, envelope,
         fonts::SystemFont,
+        index::{
+            store::EditorVersionState, DocVersionKey, DocumentFormat, IndexAccessContext,
+            IndexError, IndexErrorCode, IndexLocateResult, IndexSearchHit, IndexSearchQuery,
+            IndexSliceRequest, IndexSliceResult, IndexedNode, StableNodeRef,
+        },
         presentation::{self, PresentationEditOperation, PresentationEditResult},
     },
     error::{AppError, AppResult},
@@ -678,6 +683,157 @@ pub async fn documents_evict_idle_caches(
 ) -> AppResult<Value> {
     state.evict_idle_caches(window.label());
     Ok(serde_json::json!({ "success": true }))
+}
+
+fn index_error_to_app_error(error: IndexError) -> AppError {
+    let code = match error.code() {
+        IndexErrorCode::Unauthorized => crate::error::codes::ACCESS_DENIED,
+        IndexErrorCode::StaleVersion => crate::error::codes::FILE_CONFLICT,
+        IndexErrorCode::NotFound => crate::error::codes::NOT_FOUND,
+        IndexErrorCode::LimitExceeded => crate::error::codes::DOCUMENT_PROCESSING_LIMIT,
+    };
+    let mut app_error = AppError::new(code, error.to_string());
+    if let Ok(details) = serde_json::to_value(&error) {
+        app_error = app_error.with_details(details);
+    }
+    app_error
+}
+
+#[tauri::command]
+pub async fn documents_index_search(
+    path: String,
+    grant_id: String,
+    query: String,
+    limit: Option<usize>,
+    expected_version: Option<DocVersionKey>,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> AppResult<Vec<IndexSearchHit>> {
+    state
+        .document_index
+        .search(
+            &state.files.access,
+            &IndexAccessContext {
+                owner: window.label(),
+                path: &path,
+                grant_id: &grant_id,
+                expected_version: expected_version.as_ref(),
+            },
+            &IndexSearchQuery {
+                query,
+                limit: limit.unwrap_or(20),
+            },
+        )
+        .await
+        .map_err(index_error_to_app_error)
+}
+
+#[tauri::command]
+pub async fn documents_index_slice_node(
+    path: String,
+    grant_id: String,
+    request: IndexSliceRequest,
+    expected_version: Option<DocVersionKey>,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> AppResult<IndexSliceResult> {
+    state
+        .document_index
+        .slice_node(
+            &state.files.access,
+            &IndexAccessContext {
+                owner: window.label(),
+                path: &path,
+                grant_id: &grant_id,
+                expected_version: expected_version.as_ref(),
+            },
+            &request,
+        )
+        .await
+        .map_err(index_error_to_app_error)
+}
+
+#[tauri::command]
+pub async fn documents_index_locate_node(
+    path: String,
+    grant_id: String,
+    target: StableNodeRef,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> AppResult<IndexLocateResult> {
+    state
+        .document_index
+        .locate_node(
+            &state.files.access,
+            &IndexAccessContext {
+                owner: window.label(),
+                path: &path,
+                grant_id: &grant_id,
+                expected_version: Some(&target.doc_version),
+            },
+            &target,
+        )
+        .await
+        .map_err(index_error_to_app_error)
+}
+
+#[tauri::command]
+pub async fn documents_index_notify_revision(
+    path: String,
+    grant_id: String,
+    editor_generation: u64,
+    editor_revision: u64,
+    dirty: bool,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> AppResult<DocVersionKey> {
+    state
+        .document_index
+        .notify_editor_revision(
+            &state.files.access,
+            &IndexAccessContext {
+                owner: window.label(),
+                path: &path,
+                grant_id: &grant_id,
+                expected_version: None,
+            },
+            EditorVersionState {
+                editor_generation,
+                editor_revision,
+                dirty,
+            },
+        )
+        .await
+        .map_err(index_error_to_app_error)
+}
+
+#[tauri::command]
+pub async fn documents_index_put_dirty(
+    path: String,
+    grant_id: String,
+    editor_state: EditorVersionState,
+    format: DocumentFormat,
+    nodes: Vec<IndexedNode>,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> AppResult<DocVersionKey> {
+    let index = state
+        .document_index
+        .put_dirty_index(
+            &state.files.access,
+            &IndexAccessContext {
+                owner: window.label(),
+                path: &path,
+                grant_id: &grant_id,
+                expected_version: None,
+            },
+            editor_state,
+            format,
+            nodes,
+        )
+        .await
+        .map_err(index_error_to_app_error)?;
+    Ok(index.doc_version.clone())
 }
 
 fn resolve_open_files_grants(
