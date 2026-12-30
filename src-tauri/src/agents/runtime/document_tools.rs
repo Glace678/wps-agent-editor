@@ -57,6 +57,17 @@ fn is_read_only_source_arg(args: &Map<String, Value>) -> bool {
             .is_some_and(|role| role.eq_ignore_ascii_case("read_only_source"))
 }
 
+pub(super) fn extract_explicit_path(args: &Map<String, Value>) -> Option<&str> {
+    ["targetPath", "path", "filePath"]
+        .into_iter()
+        .find_map(|key| {
+            args.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
 /// Validates read/write role separation and `AccessRegistry` write grants
 /// synchronously before acquiring any async lock or dispatching to the renderer.
 pub(super) fn preflight_document_tool_access(
@@ -64,13 +75,7 @@ pub(super) fn preflight_document_tool_access(
     window_label: &str,
     call: &ParsedToolCall,
 ) -> AppResult<DocumentToolAccessPlan> {
-    let explicit_path = call
-        .args
-        .get("targetPath")
-        .or_else(|| call.args.get("path"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let explicit_path = extract_explicit_path(&call.args);
     let explicit_grant = call
         .args
         .get("grantId")
@@ -649,14 +654,17 @@ impl AgentRuntime {
             },
         );
         if should_notify_peer_windows_after_tool(&call.tool, &outcome) {
-            if let Some(path_key) = active_path_key.as_deref() {
-                if let Some(state) = window.try_state::<crate::state::AppState>() {
+            if let Some(state) = window.try_state::<crate::state::AppState>() {
+                if let Some(path_key) = active_path_key.as_deref() {
+                    state.record_document_path_key_mutation(Some(window.label()), path_key);
                     state.notify_peer_windows_by_path_key(
                         window,
                         path_key,
                         "agent-write",
                         Some(&call.tool),
                     );
+                } else {
+                    state.record_window_document_mutation(window.label());
                 }
             }
         }
@@ -1881,5 +1889,77 @@ mod tests {
         let revoked_err =
             verify_document_tool_grant_active(Some(&state), "main", &plan).unwrap_err();
         assert_eq!(revoked_err.code, codes::ACCESS_DENIED);
+    }
+
+    #[test]
+    fn preflight_locate_document_enforces_file_path_read_grant() {
+        use crate::files::access::GrantSource;
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_test(
+            temp.path().join("app-data"),
+            temp.path().to_path_buf(),
+        )
+        .unwrap();
+
+        let authorized_doc = temp.path().join("authorized.docx");
+        let secret_doc = temp.path().join("secret.docx");
+        std::fs::write(&authorized_doc, "authorized").unwrap();
+        std::fs::write(&secret_doc, "secret").unwrap();
+
+        let authorized_grant = state
+            .files
+            .access
+            .grant_existing("main", &authorized_doc, false, GrantSource::CurrentDocument)
+            .unwrap();
+
+        // 1. locate_document with filePath and no grantId must fail closed with ACCESS_DENIED.
+        let mut missing_grant_args = Map::new();
+        missing_grant_args.insert("filePath".to_owned(), json!(secret_doc.to_string_lossy()));
+        let missing_grant_call = ParsedToolCall {
+            tool: "locate_document".to_owned(),
+            args: missing_grant_args,
+        };
+        let err =
+            preflight_document_tool_access(Some(&state), "main", &missing_grant_call).unwrap_err();
+        assert_eq!(err.code, codes::ACCESS_DENIED);
+
+        // 2. locate_document with filePath and a grantId for a different file must fail closed.
+        let mut wrong_grant_args = Map::new();
+        wrong_grant_args.insert("filePath".to_owned(), json!(secret_doc.to_string_lossy()));
+        wrong_grant_args.insert("grantId".to_owned(), json!(authorized_grant.grant_id));
+        let wrong_grant_call = ParsedToolCall {
+            tool: "locate_document".to_owned(),
+            args: wrong_grant_args,
+        };
+        let err =
+            preflight_document_tool_access(Some(&state), "main", &wrong_grant_call).unwrap_err();
+        assert_eq!(err.code, codes::ACCESS_DENIED);
+
+        // 3. locate_document with filePath and matching valid read grantId passes as ReadOnlyOrUntitled.
+        let mut valid_args = Map::new();
+        valid_args.insert(
+            "filePath".to_owned(),
+            json!(authorized_doc.to_string_lossy()),
+        );
+        valid_args.insert("grantId".to_owned(), json!(authorized_grant.grant_id));
+        let valid_call = ParsedToolCall {
+            tool: "locate_document".to_owned(),
+            args: valid_args,
+        };
+        assert_eq!(
+            preflight_document_tool_access(Some(&state), "main", &valid_call).unwrap(),
+            DocumentToolAccessPlan::ReadOnlyOrUntitled
+        );
+
+        // 4. locate_document without explicit path preserves active-document semantics.
+        let active_call = ParsedToolCall {
+            tool: "locate_document".to_owned(),
+            args: Map::new(),
+        };
+        assert_eq!(
+            preflight_document_tool_access(Some(&state), "main", &active_call).unwrap(),
+            DocumentToolAccessPlan::ReadOnlyOrUntitled
+        );
     }
 }
