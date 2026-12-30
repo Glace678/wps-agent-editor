@@ -52,6 +52,7 @@ export const DESKTOP_COMMANDS = {
     cancel: 'agents_cancel',
     sendDocumentResult: 'agents_document_result',
     sendDocumentEvent: 'agents_document_event',
+    rollbackLedgerFile: 'agents_rollback_ledger_file',
   },
   providers: {
     list: 'providers_list',

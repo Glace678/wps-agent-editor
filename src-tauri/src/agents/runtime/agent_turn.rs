@@ -1,4 +1,5 @@
 use super::*;
+use tauri::Manager;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_agent_turn(
@@ -203,7 +204,6 @@ pub async fn run_agent_chat(
         let mut tool_entries = Vec::with_capacity(calls.len());
         let mut round_ledger = coordinated_edit::ExecutionLedger::new(run_id);
         let mut round_aborted_index: Option<usize> = None;
-        let total_calls = calls.len();
         let mut calls_iter = calls.into_iter().enumerate();
         while let Some((call_idx, call)) = calls_iter.next() {
             if cancellation.is_cancelled() {
@@ -226,8 +226,10 @@ pub async fn run_agent_chat(
                 MAX_TOOL_ARGUMENT_CHARS,
                 "Tool arguments",
             )?;
-            let is_doc_tool = is_document_tool(&call.tool);
-            let is_write_doc_tool = document_tools::is_document_write_tool(&call.tool);
+            let is_coordinated_tool = call.tool == "coordinated_edit_documents";
+            let is_doc_tool = is_document_tool(&call.tool) || is_coordinated_tool;
+            let is_write_doc_tool =
+                document_tools::is_document_write_tool(&call.tool) || is_coordinated_tool;
             let target_path_label = call
                 .args
                 .get("targetPath")
@@ -236,7 +238,21 @@ pub async fn run_agent_chat(
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("active:{}", window.label()));
 
-            let tool_outcome: AppResult<Value> = if call.tool == "read_document" {
+            let tool_outcome: AppResult<Value> = if is_coordinated_tool {
+                let outcome = execute_coordinated_edit_tool(
+                    runtime,
+                    files,
+                    window,
+                    run_id,
+                    instance_id,
+                    agent,
+                    &call,
+                    cancellation,
+                )
+                .await;
+                run_read_cache.invalidate();
+                outcome
+            } else if call.tool == "read_document" {
                 match run_read_cache.lookup(&call.args) {
                     ReadCacheLookup::Hit(cached) => Ok(cached),
                     ReadCacheLookup::StaleVersion { current_version } => Ok(json!({
@@ -305,14 +321,31 @@ pub async fn run_agent_chat(
             };
 
             let result = match tool_outcome {
-                Ok(val) => {
-                    if is_doc_tool {
+                Ok(mut val) => {
+                    if is_coordinated_tool {
+                        merge_coordinated_ledger_into_round(&mut round_ledger, &val);
+                    } else if is_doc_tool {
                         record_doc_tool_result_in_ledger(
                             &mut round_ledger,
                             &target_path_label,
                             is_write_doc_tool,
                             &val,
                         );
+                    }
+                    let structured_write_failure = is_write_doc_tool
+                        && val.get("success").and_then(Value::as_bool) == Some(false);
+                    if structured_write_failure {
+                        let remaining: Vec<ParsedToolCall> =
+                            calls_iter.by_ref().map(|(_, c)| c).collect();
+                        abort_remaining_round_writes(&mut round_ledger, &remaining, window.label());
+                        round_aborted_index = Some(call_idx);
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert(
+                                "partialSuccess".to_owned(),
+                                Value::Bool(round_ledger.partial_success),
+                            );
+                            obj.insert("executionLedger".to_owned(), round_ledger.to_value());
+                        }
                     }
                     val
                 }
@@ -347,34 +380,9 @@ pub async fn run_agent_chat(
                                 post_commit_warnings: Vec::new(),
                             });
                         round_ledger.mark_failed(entry_idx, error_code, error.message.clone());
-                        // Mark all remaining unexecuted write calls in this round as skipped
-                        // so the ledger transparently reports partialSuccess without losing prior state.
-                        for (_, remaining_call) in calls_iter.by_ref() {
-                            if document_tools::is_document_write_tool(&remaining_call.tool) {
-                                let rem_path = remaining_call
-                                    .args
-                                    .get("targetPath")
-                                    .or_else(|| remaining_call.args.get("path"))
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                                    .unwrap_or_else(|| format!("active:{}", window.label()));
-                                round_ledger.push_entry(coordinated_edit::FileExecutionEntry {
-                                    path_key: rem_path.clone(),
-                                    path: rem_path,
-                                    role: coordinated_edit::FileRole::WriteTarget,
-                                    status: coordinated_edit::FileExecutionStatus::Skipped,
-                                    base_revision: None,
-                                    new_revision: None,
-                                    rollback_token: None,
-                                    error_code: None,
-                                    error_message: Some(
-                                        "Skipped due to earlier target failure in round".to_owned(),
-                                    ),
-                                    post_commit_warnings: Vec::new(),
-                                });
-                            }
-                        }
-                        round_ledger.recompute_partial_success();
+                        let remaining: Vec<ParsedToolCall> =
+                            calls_iter.by_ref().map(|(_, c)| c).collect();
+                        abort_remaining_round_writes(&mut round_ledger, &remaining, window.label());
                         round_aborted_index = Some(call_idx);
                         json!({
                             "success": false,
@@ -423,7 +431,7 @@ pub async fn run_agent_chat(
                 break;
             }
         }
-        if total_calls > 1 && round_ledger.partial_success {
+        if should_emit_round_ledger(&round_ledger) {
             let mut ledger_event =
                 AgentCollaborationEvent::new(run_id, "document-execution-ledger").for_agent(agent);
             ledger_event.result = Some(round_ledger.to_value());
@@ -563,6 +571,327 @@ fn record_doc_tool_result_in_ledger(
         error_message,
         post_commit_warnings: Vec::new(),
     });
+}
+
+fn parse_coordinated_edit_targets(
+    args: &Map<String, Value>,
+    state: Option<&crate::state::AppState>,
+    window_label: &str,
+) -> AppResult<Vec<coordinated_edit::CoordinatedTargetRequest>> {
+    let raw_targets = args
+        .get("targets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            AppError::invalid("coordinated_edit_documents requires a non-empty 'targets' array")
+        })?;
+    if raw_targets.is_empty() {
+        return Err(AppError::invalid(
+            "coordinated_edit_documents requires at least one target",
+        ));
+    }
+    if raw_targets.len() > MAX_TOOLS_PER_ROUND {
+        return Err(AppError::new(
+            codes::TOOL_CALL_LIMIT,
+            "coordinated_edit_documents exceeded maximum targets per call",
+        ));
+    }
+    let mut requests = Vec::with_capacity(raw_targets.len());
+    for item in raw_targets {
+        let obj = item.as_object().ok_or_else(|| {
+            AppError::invalid("Each coordinated_edit_documents target must be an object")
+        })?;
+        let path = obj
+            .get("path")
+            .or_else(|| obj.get("targetPath"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                AppError::invalid("Each coordinated_edit_documents target requires a 'path'")
+            })?
+            .to_owned();
+        let role = match obj
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("write_target")
+        {
+            "read_only_source" => coordinated_edit::FileRole::ReadOnlySource,
+            "write_target" => coordinated_edit::FileRole::WriteTarget,
+            other => {
+                return Err(AppError::invalid(format!(
+                    "Invalid coordinated_edit_documents role: {other}"
+                )));
+            }
+        };
+        let grant_id = obj
+            .get("grantId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                state.and_then(|app_state| {
+                    app_state.open_file_grant_for_path(window_label, Path::new(&path))
+                })
+            })
+            .unwrap_or_default();
+        let new_content = match obj.get("newContent") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.clone()),
+            Some(_) => {
+                return Err(AppError::invalid(
+                    "coordinated_edit_documents 'newContent' must be a string",
+                ));
+            }
+        };
+        requests.push(coordinated_edit::CoordinatedTargetRequest {
+            path,
+            grant_id,
+            role,
+            new_content,
+        });
+    }
+    Ok(requests)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_coordinated_edit_tool(
+    runtime: &AgentRuntime,
+    files: &FileServices,
+    window: &WebviewWindow,
+    run_id: &str,
+    instance_id: u64,
+    agent: &AgentConfig,
+    call: &ParsedToolCall,
+    cancellation: &CancellationToken,
+) -> AppResult<Value> {
+    if cancellation.is_cancelled() {
+        return Err(provider::cancelled_error());
+    }
+    let requests = {
+        let state = window.try_state::<crate::state::AppState>();
+        parse_coordinated_edit_targets(&call.args, state.as_deref(), window.label())?
+    };
+
+    // Phase 1 (Lock-free Optimistic Preflight): validates roles, grants, format
+    // boundaries, and baseline SHA-256 digests with ZERO locks held.
+    let plan =
+        coordinated_edit::preflight_coordinated_plan(files, window.label(), run_id, &requests);
+    if let Some(first_failure) = plan
+        .ledger
+        .entries
+        .iter()
+        .find(|entry| entry.status == coordinated_edit::FileExecutionStatus::Failed)
+    {
+        return Ok(json!({
+            "success": false,
+            "changed": false,
+            "partialSuccess": plan.ledger.partial_success,
+            "errorCode": first_failure.error_code.clone().unwrap_or_else(|| coordinated_edit::ERR_IO_FAILURE.to_owned()),
+            "error": first_failure.error_message.clone().unwrap_or_else(|| "Coordinated edit preflight failed".to_owned()),
+            "executionLedger": plan.ledger.to_value(),
+        }));
+    }
+
+    if plan.targets.is_empty() {
+        return Ok(json!({
+            "success": true,
+            "changed": false,
+            "partialSuccess": false,
+            "executionLedger": plan.ledger.to_value(),
+        }));
+    }
+
+    // Phase 2 (Lock-free Approval Gate): waits for renderer approval while
+    // holding ZERO `document_locks` and ZERO `PATH_LOCKS`.
+    let approval_result = runtime
+        .request_coordinated_edit_approval(window, run_id, instance_id, agent, &plan, cancellation)
+        .await?;
+    let approved = approval_result
+        .get("approvalDecision")
+        .and_then(Value::as_str)
+        == Some("approved")
+        || approval_result
+            .get("success")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    if !approved {
+        let mut rejected_ledger = plan.ledger;
+        let error_code = approval_result
+            .get("errorCode")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                approval_result
+                    .get("rejectedByUser")
+                    .and_then(Value::as_bool)
+                    .filter(|v| *v)
+                    .map(|_| "USER_REJECTED")
+            })
+            .unwrap_or(coordinated_edit::ERR_CANCELLED);
+        let error_message = approval_result
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Coordinated edit was not approved by user");
+        rejected_ledger.mark_skipped_from(0, Some(error_code), Some(error_message));
+        return Ok(json!({
+            "success": false,
+            "changed": false,
+            "rejectedByUser": approval_result.get("rejectedByUser").and_then(Value::as_bool).unwrap_or(false),
+            "partialSuccess": rejected_ledger.partial_success,
+            "errorCode": error_code,
+            "error": error_message,
+            "executionLedger": rejected_ledger.to_value(),
+        }));
+    }
+
+    // Phase 3 & 4 (Post-Approval Ordered Re-Lock, Re-Verification & Commit).
+    let ledger = coordinated_edit::execute_approved_coordinated_plan(
+        files,
+        runtime,
+        window.label(),
+        plan,
+        cancellation,
+        |path_key| {
+            if let Some(state) = window.try_state::<crate::state::AppState>() {
+                state.notify_peer_windows_by_path_key(
+                    window,
+                    path_key,
+                    "agent-write",
+                    Some("coordinated_edit_documents"),
+                );
+            }
+            Ok(())
+        },
+    )
+    .await;
+
+    let first_failure = ledger
+        .entries
+        .iter()
+        .find(|entry| entry.status == coordinated_edit::FileExecutionStatus::Failed);
+    let success = !ledger.has_failures_or_skips();
+    let mut payload = json!({
+        "success": success,
+        "changed": ledger.has_applied_writes(),
+        "partialSuccess": ledger.partial_success,
+        "executionLedger": ledger.to_value(),
+    });
+    if let Some(failure) = first_failure {
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(code) = &failure.error_code {
+                obj.insert("errorCode".to_owned(), Value::String(code.clone()));
+            }
+            if let Some(msg) = &failure.error_message {
+                obj.insert("error".to_owned(), Value::String(msg.clone()));
+            }
+        }
+    }
+    Ok(payload)
+}
+
+fn merge_coordinated_ledger_into_round(
+    round_ledger: &mut coordinated_edit::ExecutionLedger,
+    result: &Value,
+) {
+    let Some(raw_ledger) = result.get("executionLedger") else {
+        return;
+    };
+    if let Ok(parsed) =
+        serde_json::from_value::<coordinated_edit::ExecutionLedger>(raw_ledger.clone())
+    {
+        for entry in parsed.entries {
+            round_ledger.push_entry(entry);
+        }
+        round_ledger.recompute_partial_success();
+    }
+}
+
+fn is_round_write_call(tool: &str) -> bool {
+    document_tools::is_document_write_tool(tool) || tool == "coordinated_edit_documents"
+}
+
+fn abort_remaining_round_writes(
+    round_ledger: &mut coordinated_edit::ExecutionLedger,
+    remaining_calls: &[ParsedToolCall],
+    window_label: &str,
+) {
+    for remaining_call in remaining_calls {
+        if !is_round_write_call(&remaining_call.tool) {
+            continue;
+        }
+        if remaining_call.tool == "coordinated_edit_documents" {
+            if let Some(targets) = remaining_call.args.get("targets").and_then(Value::as_array) {
+                for target in targets {
+                    let Some(obj) = target.as_object() else {
+                        continue;
+                    };
+                    let is_ro = obj
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .is_some_and(|r| r.eq_ignore_ascii_case("read_only_source"));
+                    if is_ro {
+                        continue;
+                    }
+                    let rem_path = obj
+                        .get("path")
+                        .or_else(|| obj.get("targetPath"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("active:{window_label}"));
+                    round_ledger.push_entry(coordinated_edit::FileExecutionEntry {
+                        path_key: rem_path.clone(),
+                        path: rem_path,
+                        role: coordinated_edit::FileRole::WriteTarget,
+                        status: coordinated_edit::FileExecutionStatus::Skipped,
+                        base_revision: None,
+                        new_revision: None,
+                        rollback_token: None,
+                        error_code: None,
+                        error_message: Some(
+                            "Skipped due to earlier target failure in round".to_owned(),
+                        ),
+                        post_commit_warnings: Vec::new(),
+                    });
+                }
+                continue;
+            }
+        }
+        let rem_path = remaining_call
+            .args
+            .get("targetPath")
+            .or_else(|| remaining_call.args.get("path"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("active:{window_label}"));
+        round_ledger.push_entry(coordinated_edit::FileExecutionEntry {
+            path_key: rem_path.clone(),
+            path: rem_path,
+            role: coordinated_edit::FileRole::WriteTarget,
+            status: coordinated_edit::FileExecutionStatus::Skipped,
+            base_revision: None,
+            new_revision: None,
+            rollback_token: None,
+            error_code: None,
+            error_message: Some("Skipped due to earlier target failure in round".to_owned()),
+            post_commit_warnings: Vec::new(),
+        });
+    }
+    round_ledger.recompute_partial_success();
+}
+
+fn should_emit_round_ledger(round_ledger: &coordinated_edit::ExecutionLedger) -> bool {
+    let write_count = round_ledger
+        .entries
+        .iter()
+        .filter(|entry| entry.role == coordinated_edit::FileRole::WriteTarget)
+        .count();
+    let has_failed_or_rollback_write = round_ledger.entries.iter().any(|entry| {
+        entry.role == coordinated_edit::FileRole::WriteTarget
+            && (entry.status == coordinated_edit::FileExecutionStatus::Failed
+                || entry.rollback_token.is_some())
+    });
+    write_count >= 2 || round_ledger.partial_success || has_failed_or_rollback_write
 }
 
 struct ToolContextEntry {
@@ -2139,5 +2468,142 @@ mod tests {
             cache.lookup(&outline_query),
             ReadCacheLookup::Hit(_)
         ));
+    }
+
+    #[test]
+    fn structured_write_failure_aborts_remaining_round_writes_and_emits_ledger() {
+        let mut ledger = coordinated_edit::ExecutionLedger::new("run-abort-1");
+
+        // Write 1 succeeds with a rollback token.
+        record_doc_tool_result_in_ledger(
+            &mut ledger,
+            "/tmp/a.md",
+            true,
+            &json!({
+                "success": true,
+                "changed": true,
+                "revision": 2,
+                "rollbackToken": "bridge-rb-1"
+            }),
+        );
+
+        // Write 2 returns structured Ok(success: false, REVISION_CONFLICT).
+        record_doc_tool_result_in_ledger(
+            &mut ledger,
+            "/tmp/b.md",
+            true,
+            &json!({
+                "success": false,
+                "changed": false,
+                "errorCode": "REVISION_CONFLICT",
+                "error": "Document revision conflict"
+            }),
+        );
+
+        // Remaining call 3 (write) and a read_document call in the same round.
+        let mut args3 = Map::new();
+        args3.insert("targetPath".to_owned(), json!("/tmp/c.md"));
+        let mut read_args = Map::new();
+        read_args.insert("mode".to_owned(), json!("outline"));
+        let remaining = vec![
+            ParsedToolCall {
+                tool: "replace_text".to_owned(),
+                args: args3,
+            },
+            ParsedToolCall {
+                tool: "read_document".to_owned(),
+                args: read_args,
+            },
+        ];
+
+        abort_remaining_round_writes(&mut ledger, &remaining, "main");
+
+        assert!(
+            ledger.partial_success,
+            "partial_success must be true when write 1 applied and write 2 failed"
+        );
+        assert!(
+            should_emit_round_ledger(&ledger),
+            "document-execution-ledger must be emitted"
+        );
+        assert_eq!(
+            ledger.entries.len(),
+            3,
+            "read_document must not be added as a skipped write target"
+        );
+        assert_eq!(
+            ledger.entries[0].status,
+            coordinated_edit::FileExecutionStatus::Applied
+        );
+        assert_eq!(
+            ledger.entries[0].rollback_token.as_deref(),
+            Some("bridge-rb-1")
+        );
+        assert_eq!(
+            ledger.entries[1].status,
+            coordinated_edit::FileExecutionStatus::Failed
+        );
+        assert_eq!(
+            ledger.entries[1].error_code.as_deref(),
+            Some("REVISION_CONFLICT")
+        );
+        assert_eq!(
+            ledger.entries[2].status,
+            coordinated_edit::FileExecutionStatus::Skipped
+        );
+        assert_eq!(ledger.entries[2].path, "/tmp/c.md");
+        assert_eq!(
+            ledger.entries[2].error_message.as_deref(),
+            Some("Skipped due to earlier target failure in round")
+        );
+    }
+
+    #[test]
+    fn should_emit_round_ledger_covers_multi_write_partial_and_rollback() {
+        // Read-only round does not emit execution ledger.
+        let mut read_only = coordinated_edit::ExecutionLedger::new("run-ro");
+        record_doc_tool_result_in_ledger(
+            &mut read_only,
+            "/tmp/ref.md",
+            false,
+            &json!({ "success": true }),
+        );
+        assert!(!should_emit_round_ledger(&read_only));
+
+        // Single failed write emits ledger.
+        let mut single_fail = coordinated_edit::ExecutionLedger::new("run-fail");
+        record_doc_tool_result_in_ledger(
+            &mut single_fail,
+            "/tmp/slides.pptx",
+            true,
+            &json!({ "success": false, "errorCode": "READ_ONLY_PRESENTATION" }),
+        );
+        assert!(should_emit_round_ledger(&single_fail));
+
+        // Single applied write with rollback token emits ledger.
+        let mut single_rb = coordinated_edit::ExecutionLedger::new("run-rb");
+        record_doc_tool_result_in_ledger(
+            &mut single_rb,
+            "/tmp/doc.md",
+            true,
+            &json!({ "success": true, "rollbackToken": "bridge-rb-42" }),
+        );
+        assert!(should_emit_round_ledger(&single_rb));
+
+        // Two applied writes without failure still emit ledger.
+        let mut multi_ok = coordinated_edit::ExecutionLedger::new("run-multi");
+        record_doc_tool_result_in_ledger(
+            &mut multi_ok,
+            "/tmp/1.md",
+            true,
+            &json!({ "success": true }),
+        );
+        record_doc_tool_result_in_ledger(
+            &mut multi_ok,
+            "/tmp/2.md",
+            true,
+            &json!({ "success": true }),
+        );
+        assert!(should_emit_round_ledger(&multi_ok));
     }
 }

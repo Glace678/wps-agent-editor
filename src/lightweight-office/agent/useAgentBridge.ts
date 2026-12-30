@@ -55,6 +55,8 @@ export interface AgentCommandHandlerDeps {
   getDocumentGeneration?: () => number
   isTargetSelected?: (filePath: string) => boolean
   getCurrentFilePath?: () => string | null
+  hasRunTargetBinding?: (runId: string, filePath: string) => boolean
+  activateTargetTab?: (filePath: string) => Promise<boolean>
   isRunCancelled?: (runId?: string) => boolean
   isOperationCancelled?: (operationId?: string) => boolean
   maxCachedRequests?: number
@@ -269,6 +271,28 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
   const getDocumentGeneration = deps.getDocumentGeneration ?? (() => documentBridge.getDocumentGeneration())
   const isRunCancelled = deps.isRunCancelled ?? ((runId?: string) => documentBridge.isRunCancelled(runId))
   const isOperationCancelled = deps.isOperationCancelled ?? ((operationId?: string) => documentBridge.isOperationCancelled(operationId))
+  const hasRunTargetBinding = deps.hasRunTargetBinding
+    ?? ((runId: string, filePath: string) => Boolean(documentBridge.getRunTargetBinding(runId, filePath)))
+
+  const buildCoordinatedPreview = (
+    command: Parameters<typeof documentBridge.execute>[0],
+  ): DocumentOperationPreview => {
+    const targets = command.targets ?? []
+    const writeCount = targets.filter((item) => item.role === 'write_target').length
+    const readCount = targets.filter((item) => item.role === 'read_only_source').length
+    const targetLines = targets.map((item) => `${item.role}: ${item.path}`)
+    return {
+      action: 'coordinatedEdit',
+      engine: 'text',
+      filePath: null,
+      locationLabel: `${writeCount} write / ${readCount} read-only`,
+      summary: `coordinatedEdit (${targets.length})`,
+      hunks: [],
+      baseRevision: 0,
+      canApply: true,
+      ...(targetLines.length > 0 ? { warnings: targetLines } : {}),
+    }
+  }
 
   const executeWithPolicy = async (
     command: Parameters<typeof documentBridge.execute>[0],
@@ -283,6 +307,152 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     const initialFilePath = deps.getCurrentFilePath?.() ?? null
     const initialGeneration = getDocumentGeneration()
 
+    if (normalizedCommand.action === 'coordinatedEdit') {
+      if (isRunCancelled(normalizedCommand.runId)) {
+        return {
+          success: false,
+          changed: false,
+          cancelled: true,
+          operationId,
+          error: 'AGENT_RUN_CANCELLED',
+        }
+      }
+      if (isOperationCancelled(operationId)) {
+        return {
+          success: false,
+          changed: false,
+          cancelled: true,
+          operationId,
+          error: 'AGENT_OPERATION_CANCELLED',
+        }
+      }
+      if (policy !== 'confirm' || !deps.waitForProposalDecision) {
+        return {
+          success: true,
+          approvalDecision: 'approved',
+          approvalPendingCommit: true,
+          operationId,
+        }
+      }
+      const coordPreview = buildCoordinatedPreview(normalizedCommand)
+      const decisionPromise = deps.waitForProposalDecision(operationId)
+      const createdAt = Date.now()
+      deps.onProposalUpsert?.({
+        operationId,
+        runId: normalizedCommand.runId,
+        agentId: normalizedCommand.agentId,
+        agentName: normalizedCommand.agentName,
+        action: normalizedCommand.action,
+        policy: 'confirm',
+        status: 'pending',
+        preview: coordPreview,
+        createdAt,
+        updatedAt: createdAt,
+      })
+      return await finishConfirmGate(
+        normalizedCommand,
+        operationId,
+        coordPreview,
+        undefined,
+        null,
+        decisionPromise,
+        true,
+      )
+    }
+
+    if (normalizedCommand.approvalPhase === 'commit') {
+      if (isRunCancelled(normalizedCommand.runId)) {
+        return {
+          success: false,
+          changed: false,
+          cancelled: true,
+          operationId,
+          error: 'AGENT_RUN_CANCELLED',
+        }
+      }
+      if (isOperationCancelled(operationId)) {
+        return {
+          success: false,
+          changed: false,
+          cancelled: true,
+          operationId,
+          error: 'AGENT_OPERATION_CANCELLED',
+        }
+      }
+      const targetFilePath = normalizedCommand.targetPath ?? initialFilePath
+      const currentFile = deps.getCurrentFilePath?.() ?? null
+      const targetMatchesActive = !targetFilePath
+        || (currentFile !== null && isSamePath(targetFilePath, currentFile))
+      if (!targetMatchesActive && targetFilePath) {
+        const isBound = Boolean(
+          normalizedCommand.runId && hasRunTargetBinding(normalizedCommand.runId, targetFilePath),
+        )
+        if (isBound && deps.activateTargetTab) {
+          const activated = await deps.activateTargetTab(targetFilePath)
+          if (!activated) {
+            deps.onProposalStatusChange?.(operationId, 'stale', {
+              updatedAt: Date.now(),
+              error: 'STALE_DOCUMENT_TARGET',
+            })
+            return {
+              success: false,
+              changed: false,
+              stale: true,
+              operationId,
+              error: 'STALE_DOCUMENT_TARGET',
+            }
+          }
+        } else {
+          deps.onProposalStatusChange?.(operationId, 'stale', {
+            updatedAt: Date.now(),
+            error: 'STALE_DOCUMENT_TARGET',
+          })
+          return {
+            success: false,
+            changed: false,
+            stale: true,
+            operationId,
+            error: 'STALE_DOCUMENT_TARGET',
+          }
+        }
+      }
+      if (policy === 'confirm' && normalizedCommand.approved === true) {
+        return await executeApprovedProposal(
+          normalizedCommand,
+          operationId,
+          normalizedCommand.baseRevision,
+        )
+      }
+      let commitPreview: DocumentOperationPreview | null = null
+      if (deps.preview) {
+        try {
+          commitPreview = await deps.preview(normalizedCommand)
+        } catch (error) {
+          console.warn('[AgentBridge] Preview generation failed:', error)
+        }
+      }
+      const result = await deps.execute(normalizedCommand)
+      if (commitPreview && deps.onProposalUpsert) {
+        const outcome = classifyExecutionOutcome(result)
+        const now = Date.now()
+        deps.onProposalUpsert({
+          operationId,
+          runId: normalizedCommand.runId,
+          agentId: normalizedCommand.agentId,
+          agentName: normalizedCommand.agentName,
+          action: normalizedCommand.action,
+          policy: 'auto-apply',
+          status: outcome.status,
+          preview: commitPreview,
+          target: commitPreview.target,
+          createdAt: now,
+          updatedAt: now,
+          ...(outcome.error ? { error: outcome.error } : {}),
+        })
+      }
+      return result
+    }
+
     let preview: DocumentOperationPreview | null = null
     if (deps.preview) {
       try {
@@ -292,7 +462,19 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
       }
     }
 
+    const isPreflightPhase = normalizedCommand.approvalPhase === 'preflight'
+
     if (policy !== 'confirm' || !deps.waitForProposalDecision) {
+      if (isPreflightPhase) {
+        return {
+          success: true,
+          approvalDecision: 'approved',
+          approvalPendingCommit: true,
+          operationId,
+          baseRevision: preview?.baseRevision ?? deps.getDocumentRevision?.(),
+          targetFilePath: normalizedCommand.targetPath ?? preview?.filePath ?? initialFilePath,
+        }
+      }
       const result = await deps.execute(normalizedCommand)
       if (preview && deps.onProposalUpsert) {
         const outcome = classifyExecutionOutcome(result)
@@ -338,8 +520,14 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     const currentFilePath = deps.getCurrentFilePath?.() ?? null
     const pathChanged = (initialFilePath === null) !== (currentFilePath === null)
       || (initialFilePath !== null && currentFilePath !== null && !isSamePath(initialFilePath, currentFilePath))
-    const targetFilePath = preview?.filePath ?? initialFilePath
-    const targetUnselected = Boolean(
+    const targetFilePath = normalizedCommand.targetPath ?? preview?.filePath ?? initialFilePath
+    const isBoundTarget = Boolean(
+      isPreflightPhase
+      && normalizedCommand.runId
+      && targetFilePath
+      && hasRunTargetBinding(normalizedCommand.runId, targetFilePath),
+    )
+    const targetUnselected = !isBoundTarget && Boolean(
       targetFilePath
       && (
         (deps.isTargetSelected && !deps.isTargetSelected(targetFilePath))
@@ -359,7 +547,7 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     const effectivePreview = preview
       ?? buildFallbackPreview(
         normalizedCommand,
-        currentFilePath,
+        targetFilePath ?? currentFilePath,
         deps.getDocumentRevision?.(),
       )
     const baseRevision = effectivePreview.baseRevision ?? deps.getDocumentRevision?.()
@@ -384,7 +572,15 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
       updatedAt: createdAt,
     })
 
-    return await finishConfirmGate(normalizedCommand, operationId, effectivePreview, baseRevision, targetFilePath, decisionPromise)
+    return await finishConfirmGate(
+      normalizedCommand,
+      operationId,
+      effectivePreview,
+      baseRevision,
+      targetFilePath,
+      decisionPromise,
+      isPreflightPhase,
+    )
   }
 
   const executeApprovedProposal = async (
@@ -435,6 +631,7 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     baseRevision: number | undefined,
     targetFilePath: string | null,
     decisionPromise: Promise<DocumentProposalDecision>,
+    preflightOnly = false,
   ): Promise<unknown> => {
     deps.emitDocumentEvent?.('approval-required', normalizedCommand, {
       baseRevision,
@@ -489,6 +686,20 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
         stale: true,
         operationId,
         error: 'STALE_DOCUMENT_TARGET',
+      }
+    }
+
+    if (preflightOnly) {
+      if (normalizedCommand.action === 'coordinatedEdit') {
+        deps.onProposalStatusChange?.(operationId, 'applied', { updatedAt: Date.now() })
+      }
+      return {
+        success: true,
+        approvalDecision: 'approved',
+        approvalPendingCommit: true,
+        operationId,
+        ...(baseRevision !== undefined ? { baseRevision } : {}),
+        ...(targetFilePath ? { targetFilePath } : {}),
       }
     }
 
@@ -616,6 +827,24 @@ export function useAgentBridge() {
       return Boolean(selected && isSamePath(selected, target))
     }
 
+    const activateTargetTab = async (targetPath: string): Promise<boolean> => {
+      const currentBridgePath = documentBridge.getState().filePath
+      if (currentBridgePath && isSamePath(currentBridgePath, targetPath)) {
+        return true
+      }
+      useEditorStore.getState().setCurrentFile(targetPath)
+      const deadline = Date.now() + 2000
+      while (Date.now() < deadline) {
+        const active = documentBridge.getState().filePath
+        if (active && isSamePath(active, targetPath)) {
+          return true
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      const finalPath = documentBridge.getState().filePath
+      return Boolean(finalPath && isSamePath(finalPath, targetPath))
+    }
+
     const handleCommand = createAgentCommandHandler({
       execute: (command) => documentBridge.execute(command, isTargetSelected),
       sendDocumentResult: (requestId, result) =>
@@ -631,6 +860,8 @@ export function useAgentBridge() {
       getDocumentGeneration: () => documentBridge.getDocumentGeneration(),
       isTargetSelected,
       getCurrentFilePath: () => documentBridge.getState().filePath,
+      hasRunTargetBinding: (runId, filePath) => Boolean(documentBridge.getRunTargetBinding(runId, filePath)),
+      activateTargetTab,
       isRunCancelled: (runId) => documentBridge.isRunCancelled(runId),
       isOperationCancelled: (operationId) => documentBridge.isOperationCancelled(operationId),
     })

@@ -8,6 +8,7 @@ import { useAgentStore } from '@/stores/agent.store'
 import type { ChatMessage } from '@/types/agent'
 import { AgentMarkdown } from './AgentMarkdown'
 import { DocumentProposalCard } from './DocumentProposalCard'
+import { ExecutionLedgerCard } from './ExecutionLedgerCard'
 
 type ListProps = { agentId?: string | null; messages: ChatMessage[]; agentName: string; agentColor: string }
 type BubbleProps = { agentName: string; agentColor: string; msg: ChatMessage; t: TranslationApi['t'] }
@@ -16,10 +17,14 @@ export const AgentMessageList = memo(function AgentMessageList({ agentId, messag
   const { t } = useTranslation()
   const documentProposals = useAgentStore((state) => state.documentProposals)
   const collaborationRunIds = useAgentStore((state) => state.collaborationRunIds)
+  const executionLedgers = useAgentStore((state) => state.executionLedgers)
   const visibleProposals = documentProposals.filter((proposal) => {
     if (proposal.runId && collaborationRunIds[proposal.runId]) return false
     return !agentId || !proposal.agentId || proposal.agentId === agentId
   })
+  const visibleLedgers = Object.values(executionLedgers).filter(
+    (ledger) => !collaborationRunIds[ledger.runId] && ledger.entries.length > 0,
+  )
   return (
     <>
       {messages.map((msg, index) => (
@@ -33,6 +38,9 @@ export const AgentMessageList = memo(function AgentMessageList({ agentId, messag
       ))}
       {visibleProposals.map((proposal) => (
         <DocumentProposalCard key={proposal.operationId} proposal={proposal} />
+      ))}
+      {visibleLedgers.map((ledger) => (
+        <ExecutionLedgerCard key={ledger.runId} ledger={ledger} />
       ))}
     </>
   )

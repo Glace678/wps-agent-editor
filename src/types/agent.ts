@@ -6,6 +6,7 @@ import type {
   DocumentOperationPreview,
   DocumentPosition,
   DocumentRange,
+  ExecutionLedger,
 } from './document'
 import type { ConversationToolCall } from './generated'
 
@@ -152,6 +153,7 @@ export type AgentCollaborationEventType =
   | 'document-operation-rejected'
   | 'document-operation-undone'
   | 'document-revision-changed'
+  | 'document-execution-ledger'
   | 'conflict'
   | 'approval-required'
   | 'run-paused'
@@ -180,6 +182,7 @@ export interface AgentCollaborationEvent {
   tool?: string
   args?: Record<string, unknown>
   result?: unknown
+  executionLedger?: ExecutionLedger
   cacheUsage?: AgentCacheUsage
   error?: string
   operationId?: string

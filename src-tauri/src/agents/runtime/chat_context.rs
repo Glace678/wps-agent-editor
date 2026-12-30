@@ -1210,6 +1210,27 @@ pub(super) fn build_document_command(
 ) -> AppResult<Value> {
     let mut command = build_document_command_body(&call.tool, &call.args, true, None)?;
     copy_optional_string(&call.args, &mut command, "targetPath")?;
+    if !command.contains_key("targetPath") {
+        if let Some(path_alias) = call
+            .args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            if path_alias.chars().count() > MAX_TOOL_ARGUMENT_CHARS {
+                return Err(AppError::new(
+                    crate::error::codes::TOOL_ARGUMENT_TOO_LARGE,
+                    "Tool argument path exceeded the 64 KiB character limit",
+                ));
+            }
+            command.insert(
+                "targetPath".to_owned(),
+                Value::String(path_alias.to_owned()),
+            );
+        }
+    }
+    copy_optional_string(&call.args, &mut command, "grantId")?;
     copy_optional_u64(&call.args, &mut command, "baseRevision")?;
     command.insert(
         "operationId".to_owned(),

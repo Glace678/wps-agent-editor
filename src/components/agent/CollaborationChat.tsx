@@ -20,6 +20,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { AnimatedEllipsis } from '@/components/ui/animated-ellipsis'
 import { ProviderLogo } from './ProviderLogo'
 import { DocumentProposalCard } from './DocumentProposalCard'
+import { ExecutionLedgerCard } from './ExecutionLedgerCard'
 import { useAgentStore } from '@/stores/agent.store'
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/runtime'
@@ -67,6 +68,8 @@ export function estimateTranscriptItemHeight(item: TranscriptItem): number {
       return Math.min(240, 32 + Math.ceil(Math.max(1, item.text.length) / 36) * 18)
     case 'delegation':
       return Math.min(260, 56 + Math.ceil(Math.max(1, item.text.length) / 40) * 18)
+    case 'execution-ledger':
+      return Math.min(360, 56 + Math.max(1, item.ledger.entries.length) * 52)
     case 'speech':
       return Math.min(
         360,
@@ -907,6 +910,8 @@ export function CollaborationChat({
                       providersById={providersById}
                     />
                   )
+                } else if (item.kind === 'execution-ledger') {
+                  row = <ExecutionLedgerCard ledger={item.ledger} />
                 } else if (item.kind === 'typing') {
                   row = (
                     <TypingTranscriptRow

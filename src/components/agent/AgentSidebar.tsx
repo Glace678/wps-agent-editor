@@ -1,5 +1,7 @@
 import { documentBridge } from '@/lightweight-office/agent/document-bridge'
 import { useEditorStore } from '@/stores/editor.store'
+import { useFileSessionStore } from '@/stores/file-session.store'
+import { extractExecutionLedger } from '@/lib/collaboration-transcript'
 import { desktopApi, isTauriAvailable } from '@/platform'
 import { lazy, Suspense, useEffect, useRef, useState, useCallback } from 'react'
 import { useShallow } from 'zustand/react/shallow'
@@ -491,6 +493,13 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
 
   const handleSingleAgentEvent = useCallback((event: AgentCollaborationEvent) => {
     if (collaborationModeRef.current !== null) return
+    if (event.type === 'document-execution-ledger') {
+      const ledger = extractExecutionLedger(event.executionLedger ?? event.result)
+      if (ledger) {
+        useAgentStore.getState().upsertExecutionLedger(ledger)
+      }
+      return
+    }
     if (event.runId === useAgentStore.getState().activeRunId) {
       const statusText = resolveSingleAgentToolStatus(event, {
         runningTool: (tool) => t('agentUi.runningTool', { tool }),
@@ -559,7 +568,11 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     if (!reuseUserMessageId && !content.trim() && !attachments.length) return
     loadRequestSeqRef.current += 1
     const runId = crypto.randomUUID()
-    documentBridge.beginRun(runId, useEditorStore.getState().currentFile)
+    const activeFile = useEditorStore.getState().currentFile
+    documentBridge.beginRun(runId, activeFile)
+    for (const tabPath of useFileSessionStore.getState().openFiles) {
+      documentBridge.bindRunTarget(runId, tabPath)
+    }
     const conversationId = ensureConversationId(activeAgentId)
     const currentMessages = useAgentStore.getState().messages[activeAgentId] || []
     const reuseTarget = reuseUserMessageId
@@ -868,7 +881,11 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     setIsRunning(true)
     const runId = crypto.randomUUID()
     markCollaborationRunId(runId)
-    documentBridge.beginRun(runId, useEditorStore.getState().currentFile)
+    const activeFile = useEditorStore.getState().currentFile
+    documentBridge.beginRun(runId, activeFile)
+    for (const tabPath of useFileSessionStore.getState().openFiles) {
+      documentBridge.bindRunTarget(runId, tabPath)
+    }
     setActiveRunId(runId, 'collaboration')
     setIsStopping(false)
     clearLastRetryableRequest()

@@ -272,6 +272,7 @@ pub fn run() {
             commands::agents::agents_cancel,
             commands::agents::agents_document_result,
             commands::agents::agents_document_event,
+            commands::agents::agents_rollback_ledger_file,
             commands::providers::providers_list,
             commands::providers::providers_get,
             commands::providers::providers_detect_ollama,

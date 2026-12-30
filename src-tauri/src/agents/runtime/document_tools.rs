@@ -557,6 +557,7 @@ impl AgentRuntime {
         if cancellation.is_cancelled() {
             return Err(provider::cancelled_error());
         }
+        let is_write = is_document_write_tool(&call.tool);
         // Phase 1 (Optimistic Preflight): resolve active document lock key and
         // validate read/write role separation & AccessRegistry grant synchronously,
         // dropping all AppState locks before any `.await`.
@@ -584,21 +585,51 @@ impl AgentRuntime {
                 "error": message,
             }));
         }
-        // Queue behind any other agent's tool call on this physical document
-        // (or window fallback for untitled drafts) so concurrent edits across
-        // windows cannot interleave or lose updates (wps_06 C3).
-        let document_guard = self.acquire_document_lock(&lock_key, cancellation).await?;
-        if cancellation.is_cancelled() {
-            return Err(provider::cancelled_error());
-        }
-        // In-lock grant re-verification before dispatching any write command.
-        {
-            let state = window.try_state::<crate::state::AppState>();
-            verify_document_tool_grant_active(state.as_deref(), window.label(), &access_plan)?;
-        }
 
         let operation_id = Uuid::new_v4().to_string();
-        let command = build_document_command(call, run_id, agent, &operation_id)?;
+        let base_command = build_document_command(call, run_id, agent, &operation_id)?;
+
+        // Read-only document tools do not wait for user confirmation; serialize briefly
+        // on `document_locks` and dispatch directly.
+        if !is_write {
+            let document_guard = self.acquire_document_lock(&lock_key, cancellation).await?;
+            if cancellation.is_cancelled() {
+                return Err(provider::cancelled_error());
+            }
+            let mut prepared = AgentCollaborationEvent::new(run_id, "document-operation-prepared")
+                .for_agent(agent);
+            prepared.operation_id = Some(operation_id.clone());
+            prepared.action = Some(call.tool.clone());
+            prepared.phase = Some("prepared".to_owned());
+            self.emit_event(window, instance_id, &prepared)?;
+
+            let result = self
+                .dispatch_and_await_document_command(
+                    window,
+                    run_id,
+                    instance_id,
+                    &operation_id,
+                    base_command,
+                    cancellation,
+                )
+                .await;
+            return finalize_document_tool_outcome(
+                document_guard,
+                result,
+                DocumentOperationMeta {
+                    run_id,
+                    agent,
+                    operation_id,
+                    action: &call.tool,
+                },
+                |event| self.emit_event(window, instance_id, event),
+                |target| emit_window_cancel(window, target),
+            );
+        }
+
+        // Write tools use explicit two-phase lock-free approval + post-approval
+        // ordered re-lock & re-verification so `document_locks` and `PATH_LOCKS`
+        // are NEVER held during user confirmation (up to 600s).
         let mut prepared =
             AgentCollaborationEvent::new(run_id, "document-operation-prepared").for_agent(agent);
         prepared.operation_id = Some(operation_id.clone());
@@ -606,27 +637,46 @@ impl AgentRuntime {
         prepared.phase = Some("prepared".to_owned());
         self.emit_event(window, instance_id, &prepared)?;
 
-        let request_id = Uuid::new_v4().to_string();
-        let (receiver, approval_wait_rx, _pending_guard) = self.register_pending_document(
-            request_id.clone(),
-            run_id,
-            instance_id,
-            window.label(),
-            &operation_id,
-        );
+        let preflight_command = with_approval_phase(&base_command, "preflight", false, None);
+        let (document_guard, result) = execute_two_phase_document_write(
+            self,
+            &lock_key,
+            cancellation,
+            || async {
+                self.dispatch_and_await_document_command(
+                    window,
+                    run_id,
+                    instance_id,
+                    &operation_id,
+                    preflight_command.clone(),
+                    cancellation,
+                )
+                .await
+            },
+            || {
+                let state = window.try_state::<crate::state::AppState>();
+                verify_document_tool_grant_active(state.as_deref(), window.label(), &access_plan)
+            },
+            |approved_base_revision| {
+                let commit_command =
+                    with_approval_phase(&base_command, "commit", true, approved_base_revision);
+                let commit_operation_id = operation_id.clone();
+                async move {
+                    self.dispatch_and_await_document_command(
+                        window,
+                        run_id,
+                        instance_id,
+                        &commit_operation_id,
+                        commit_command,
+                        cancellation,
+                    )
+                    .await
+                }
+            },
+        )
+        .await;
 
-        window
-            .emit_to(
-                window.label(),
-                "lw:agent-command",
-                json!({ "requestId": request_id, "command": command }),
-            )
-            .map_err(AppError::from)?;
-
-        let result = await_document_result(receiver, approval_wait_rx, cancellation).await;
-        drop(_pending_guard);
-
-        let outcome = finalize_document_tool_outcome(
+        let outcome = finalize_document_tool_outcome_with_optional_guard(
             document_guard,
             result,
             DocumentOperationMeta {
@@ -636,17 +686,7 @@ impl AgentRuntime {
                 action: &call.tool,
             },
             |event| self.emit_event(window, instance_id, event),
-            |target| {
-                let payload = match target {
-                    CancelTarget::Run(cancelled_run_id) => json!({ "runId": cancelled_run_id }),
-                    CancelTarget::Operation(cancelled_op_id) => {
-                        json!({ "operationId": cancelled_op_id })
-                    }
-                };
-                if let Err(error) = window.emit_to(window.label(), "lw:agent-cancel", payload) {
-                    log::debug!("ignoring lw:agent-cancel emit failure for {target:?}: {error}");
-                }
-            },
+            |target| emit_window_cancel(window, target),
         );
         if should_notify_peer_windows_after_tool(&call.tool, &outcome) {
             if let Some(path_key) = active_path_key.as_deref() {
@@ -662,6 +702,206 @@ impl AgentRuntime {
         }
         outcome
     }
+
+    async fn dispatch_and_await_document_command(
+        &self,
+        window: &WebviewWindow,
+        run_id: &str,
+        instance_id: u64,
+        operation_id: &str,
+        command: Value,
+        cancellation: &CancellationToken,
+    ) -> Result<AppResult<Value>, DocumentResultFailure> {
+        let request_id = Uuid::new_v4().to_string();
+        let (receiver, approval_wait_rx, _pending_guard) = self.register_pending_document(
+            request_id.clone(),
+            run_id,
+            instance_id,
+            window.label(),
+            operation_id,
+        );
+        if let Err(error) = window
+            .emit_to(
+                window.label(),
+                "lw:agent-command",
+                json!({ "requestId": request_id, "command": command }),
+            )
+            .map_err(AppError::from)
+        {
+            return Ok(Err(error));
+        }
+        let result = await_document_result(receiver, approval_wait_rx, cancellation).await;
+        drop(_pending_guard);
+        result
+    }
+
+    /// Lock-free approval gate for `coordinated_edit_documents`. Dispatches a
+    /// `coordinatedEdit` preview/approval command to the renderer while holding
+    /// ZERO `document_locks` and ZERO `PATH_LOCKS`, returning `Ok(true)` when
+    /// approved or `Ok(false)` / structured rejection details otherwise.
+    pub(super) async fn request_coordinated_edit_approval(
+        &self,
+        window: &WebviewWindow,
+        run_id: &str,
+        instance_id: u64,
+        agent: &AgentConfig,
+        plan: &coordinated_edit::PreparedCoordinatedPlan,
+        cancellation: &CancellationToken,
+    ) -> AppResult<Value> {
+        if cancellation.is_cancelled() {
+            return Err(provider::cancelled_error());
+        }
+        let operation_id = Uuid::new_v4().to_string();
+        let target_summaries: Vec<Value> = plan
+            .ledger
+            .entries
+            .iter()
+            .map(|entry| {
+                json!({
+                    "path": entry.path,
+                    "role": entry.role,
+                    "status": entry.status,
+                    "baseRevision": entry.base_revision,
+                })
+            })
+            .collect();
+        let command = json!({
+            "action": "coordinatedEdit",
+            "approvalPhase": "preflight",
+            "operationId": operation_id,
+            "runId": run_id,
+            "agentId": agent.id,
+            "agentName": agent.name,
+            "targets": target_summaries,
+        });
+        let result = self
+            .dispatch_and_await_document_command(
+                window,
+                run_id,
+                instance_id,
+                &operation_id,
+                command,
+                cancellation,
+            )
+            .await;
+        match result {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(error)) => Err(error),
+            Err(DocumentResultFailure::Cancelled) => {
+                emit_window_cancel(window, CancelTarget::Run(run_id));
+                Err(provider::cancelled_error())
+            }
+            Err(DocumentResultFailure::ChannelClosed) => Err(AppError::new(
+                codes::DOCUMENT_REQUEST_EXPIRED,
+                "The coordinated edit approval channel closed before a decision arrived",
+            )),
+            Err(DocumentResultFailure::TimedOut) => {
+                emit_window_cancel(window, CancelTarget::Operation(&operation_id));
+                Ok(json!({
+                    "success": false,
+                    "changed": false,
+                    "errorCode": "APPROVAL_TIMED_OUT",
+                    "error": "Coordinated edit approval timed out before user confirmation",
+                }))
+            }
+        }
+    }
+}
+
+fn emit_window_cancel(window: &WebviewWindow, target: CancelTarget<'_>) {
+    let payload = match target {
+        CancelTarget::Run(cancelled_run_id) => json!({ "runId": cancelled_run_id }),
+        CancelTarget::Operation(cancelled_op_id) => {
+            json!({ "operationId": cancelled_op_id })
+        }
+    };
+    if let Err(error) = window.emit_to(window.label(), "lw:agent-cancel", payload) {
+        log::debug!("ignoring lw:agent-cancel emit failure for {target:?}: {error}");
+    }
+}
+
+fn with_approval_phase(
+    base_command: &Value,
+    phase: &str,
+    approved: bool,
+    base_revision: Option<u64>,
+) -> Value {
+    let mut cloned = base_command.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        obj.insert("approvalPhase".to_owned(), Value::String(phase.to_owned()));
+        if approved {
+            obj.insert("approved".to_owned(), Value::Bool(true));
+        }
+        if let Some(rev) = base_revision {
+            obj.insert("baseRevision".to_owned(), Value::from(rev));
+        }
+    }
+    cloned
+}
+
+/// Explicit two-phase lock-free approval + post-approval re-lock & re-verification
+/// state machine. Holds ZERO locks during `run_preflight` (including any 600s
+/// `ApprovalWaitSignal::Paused` window), acquires `document_locks` only after
+/// approval, re-verifies the grant while holding the lock, and runs `run_commit`.
+pub(super) async fn execute_two_phase_document_write<PF, PFut, VG, CF, CFut>(
+    runtime: &AgentRuntime,
+    lock_key: &str,
+    cancellation: &CancellationToken,
+    run_preflight: PF,
+    verify_grant: VG,
+    run_commit: CF,
+) -> (
+    Option<tokio::sync::OwnedMutexGuard<()>>,
+    Result<AppResult<Value>, DocumentResultFailure>,
+)
+where
+    PF: FnOnce() -> PFut,
+    PFut: std::future::Future<Output = Result<AppResult<Value>, DocumentResultFailure>>,
+    VG: FnOnce() -> AppResult<()>,
+    CF: FnOnce(Option<u64>) -> CFut,
+    CFut: std::future::Future<Output = Result<AppResult<Value>, DocumentResultFailure>>,
+{
+    let preflight_result = run_preflight().await;
+    let approved_base_revision = match &preflight_result {
+        Ok(Ok(val))
+            if val.get("approvalPendingCommit").and_then(Value::as_bool) == Some(true)
+                && val.get("approvalDecision").and_then(Value::as_str) == Some("approved") =>
+        {
+            val.get("baseRevision").and_then(Value::as_u64)
+        }
+        _ => {
+            // Preflight was rejected, cancelled, timed out, errored, or already
+            // completed by a single-phase renderer: return with zero locks held.
+            return (None, preflight_result);
+        }
+    };
+
+    if cancellation.is_cancelled() {
+        return (None, Err(DocumentResultFailure::Cancelled));
+    }
+
+    // Phase 2: Acquire document lock ONLY after user approval (or auto-apply preflight).
+    let document_guard = match runtime.acquire_document_lock(lock_key, cancellation).await {
+        Ok(guard) => guard,
+        Err(error) => {
+            if error.code == codes::CANCELLED {
+                return (None, Err(DocumentResultFailure::Cancelled));
+            }
+            return (None, Ok(Err(error)));
+        }
+    };
+    if cancellation.is_cancelled() {
+        drop(document_guard);
+        return (None, Err(DocumentResultFailure::Cancelled));
+    }
+
+    // In-lock grant re-verification before committing the approved edit.
+    if let Err(error) = verify_grant() {
+        return (Some(document_guard), Ok(Err(error)));
+    }
+
+    let commit_result = run_commit(approved_base_revision).await;
+    (Some(document_guard), commit_result)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -679,6 +919,22 @@ struct DocumentOperationMeta<'a> {
 
 fn finalize_document_tool_outcome(
     document_guard: tokio::sync::OwnedMutexGuard<()>,
+    result: Result<AppResult<Value>, DocumentResultFailure>,
+    meta: DocumentOperationMeta<'_>,
+    emit_event: impl FnMut(&AgentCollaborationEvent) -> AppResult<()>,
+    emit_cancel: impl FnMut(CancelTarget<'_>),
+) -> AppResult<Value> {
+    finalize_document_tool_outcome_with_optional_guard(
+        Some(document_guard),
+        result,
+        meta,
+        emit_event,
+        emit_cancel,
+    )
+}
+
+fn finalize_document_tool_outcome_with_optional_guard(
+    document_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     result: Result<AppResult<Value>, DocumentResultFailure>,
     meta: DocumentOperationMeta<'_>,
     mut emit_event: impl FnMut(&AgentCollaborationEvent) -> AppResult<()>,
@@ -1881,5 +2137,152 @@ mod tests {
         let revoked_err =
             verify_document_tool_grant_active(Some(&state), "main", &plan).unwrap_err();
         assert_eq!(revoked_err.code, codes::ACCESS_DENIED);
+    }
+
+    #[tokio::test]
+    async fn two_phase_approval_wait_holds_zero_locks_and_relocks_with_grant_check_on_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let doc = temp.path().join("concurrent.md");
+        std::fs::write(&doc, "initial").unwrap();
+
+        let runtime = Arc::new(AgentRuntime::default());
+        let lock_key = document_lock_key_for_path("main", Some(&doc.to_string_lossy()));
+        let cancel = CancellationToken::new();
+
+        let (preflight_entered_tx, preflight_entered_rx) = oneshot::channel::<()>();
+        let (preflight_answer_tx, preflight_answer_rx) = oneshot::channel::<AppResult<Value>>();
+        let (approval_tx, approval_rx) = watch::channel(ApprovalWaitSignal::Resumed);
+        let (commit_entered_tx, commit_entered_rx) = oneshot::channel::<Option<u64>>();
+        let (commit_release_tx, commit_release_rx) = oneshot::channel::<()>();
+
+        let rt_clone = Arc::clone(&runtime);
+        let lock_key_clone = lock_key.clone();
+        let cancel_clone = cancel.clone();
+        let task = tokio::spawn(async move {
+            let preflight_cancel = cancel_clone.clone();
+            let (guard, result) = execute_two_phase_document_write(
+                &rt_clone,
+                &lock_key_clone,
+                &cancel_clone,
+                || async move {
+                    let _ = preflight_entered_tx.send(());
+                    await_document_result_with_timeouts(
+                        preflight_answer_rx,
+                        approval_rx,
+                        &preflight_cancel,
+                        Duration::from_secs(5),
+                        Duration::from_secs(5),
+                        Duration::from_secs(600),
+                    )
+                    .await
+                },
+                || Ok(()),
+                |approved_base_rev| async move {
+                    let _ = commit_entered_tx.send(approved_base_rev);
+                    let _ = commit_release_rx.await;
+                    Ok(Ok(json!({
+                        "success": true,
+                        "changed": true,
+                        "revision": 8
+                    })))
+                },
+            )
+            .await;
+            drop(guard);
+            result
+        });
+
+        preflight_entered_rx.await.unwrap();
+        // Enter Paused approval wait (up to 600s).
+        approval_tx.send(ApprovalWaitSignal::Paused).unwrap();
+        tokio::task::yield_now().await;
+
+        // Concurrent lock acquisition on BOTH document_locks and PATH_LOCKS MUST succeed immediately!
+        let doc_lock = runtime.document_lock(&lock_key).await;
+        let doc_guard = tokio::time::timeout(Duration::from_millis(50), doc_lock.lock())
+            .await
+            .expect("document_locks must NOT be held during approval wait");
+        drop(doc_guard);
+
+        let path_mutex = crate::files::path_locks::path_lock(&doc);
+        let path_guard = tokio::time::timeout(Duration::from_millis(50), path_mutex.lock())
+            .await
+            .expect("PATH_LOCKS must NOT be held during approval wait");
+        drop(path_guard);
+
+        // User approves -> resume and return approvalPendingCommit.
+        approval_tx.send(ApprovalWaitSignal::Resumed).unwrap();
+        preflight_answer_tx
+            .send(Ok(json!({
+                "success": true,
+                "approvalDecision": "approved",
+                "approvalPendingCommit": true,
+                "baseRevision": 7
+            })))
+            .unwrap();
+
+        // Phase 2 must acquire document_locks and forward baseRevision=7 to commit.
+        let seen_rev = commit_entered_rx.await.unwrap();
+        assert_eq!(seen_rev, Some(7));
+        assert!(
+            runtime.document_lock(&lock_key).await.try_lock().is_err(),
+            "document_locks must be held while Phase 2 commit executes"
+        );
+
+        commit_release_tx.send(()).unwrap();
+        let outcome = task.await.unwrap().unwrap().unwrap();
+        assert_eq!(outcome["success"], true);
+
+        // Lock must be released immediately after completion.
+        assert!(
+            runtime.document_lock(&lock_key).await.try_lock().is_ok(),
+            "document_locks must be released after Phase 2 commit completes"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_phase_approval_detects_revoked_grant_after_relock_without_committing() {
+        let runtime = AgentRuntime::default();
+        let lock_key = "doc:/tmp/revoked.md";
+        let cancel = CancellationToken::new();
+        let commit_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let commit_flag = Arc::clone(&commit_called);
+
+        let (guard, result) = execute_two_phase_document_write(
+            &runtime,
+            lock_key,
+            &cancel,
+            || async {
+                Ok(Ok(json!({
+                    "success": true,
+                    "approvalDecision": "approved",
+                    "approvalPendingCommit": true,
+                    "baseRevision": 3
+                })))
+            },
+            || {
+                Err(AppError::new(
+                    codes::ACCESS_DENIED,
+                    "grant revoked during approval wait",
+                ))
+            },
+            |_rev| async move {
+                commit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(Ok(json!({ "success": true })))
+            },
+        )
+        .await;
+        drop(guard);
+
+        assert!(
+            !commit_called.load(std::sync::atomic::Ordering::SeqCst),
+            "commit must NOT run when in-lock grant re-verification fails"
+        );
+        let err = result.unwrap().unwrap_err();
+        assert_eq!(err.code, codes::ACCESS_DENIED);
+        assert!(
+            runtime.document_lock(lock_key).await.try_lock().is_ok(),
+            "document_locks must be released after grant failure"
+        );
     }
 }

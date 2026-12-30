@@ -459,6 +459,25 @@ impl AppState {
         None
     }
 
+    /// Looks up the grant ID for `path` among the files registered as open in
+    /// `window_label`. Drops all internal locks synchronously before returning.
+    pub fn open_file_grant_for_path(&self, window_label: &str, path: &Path) -> Option<String> {
+        let target_key = simplified_canonical_key(path);
+        let raw_key = crate::files::path_key(dunce::simplified(path));
+        let current = self.current_files.lock();
+        let open_files = current.get(window_label)?;
+        if let Some(granted) = open_files
+            .get(&target_key)
+            .or_else(|| open_files.get(&raw_key))
+        {
+            return Some(granted.grant_id.clone());
+        }
+        open_files.iter().find_map(|(_, granted)| {
+            let entry_raw = crate::files::path_key(dunce::simplified(Path::new(&granted.path)));
+            (entry_raw == target_key || entry_raw == raw_key).then(|| granted.grant_id.clone())
+        })
+    }
+
     /// Returns sorted labels of all other windows that currently have
     /// `path_key` open in any tab, without performing disk I/O under lock.
     pub fn peer_windows_with_path_key(&self, owner: &str, path_key: &str) -> Vec<String> {
