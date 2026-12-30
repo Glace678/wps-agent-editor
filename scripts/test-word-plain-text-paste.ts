@@ -660,6 +660,262 @@ async function runAsyncTests() {
   )
 
   await testAsync(
+    'SuperConverter handleDocxPaste maps CJK list formats and safely falls back on unknown mso-level-number-format without throwing',
+    async () => {
+      const jsdomSpec = 'jsdom'
+      const jsdomModule = await import(jsdomSpec) as {
+        JSDOM: new (html: string) => { window: { document: Document; Node: unknown } }
+      }
+      const dom = new jsdomModule.JSDOM('<!doctype html><html><body></body></html>')
+      const g = globalThis as Record<string, unknown>
+      const prevDocument = g.document
+      const prevNode = g.Node
+      g.document = dom.window.document
+      g.Node = dom.window.Node
+      try {
+        const superConverterUrl = pathToFileURL(
+          path.join(root, 'node_modules', 'superdoc', 'dist', 'chunks', 'SuperConverter-SsIUcBUk.es.js'),
+        ).href
+        const mod = await import(superConverterUrl) as {
+          aa: (
+            ctx: { editor: unknown; view: unknown },
+            html: string,
+            plainText: string,
+          ) => boolean
+          Tl: new (spec: Record<string, unknown>) => unknown
+        }
+        const handleClipboardPaste = mod.aa
+        interface DispatchedParagraphInfo {
+          numFmt: string | null
+          lvlText: string | null
+          listLevel: string | null
+          text: string
+        }
+        interface DispatchedDocNode {
+          textContent: string
+          descendants: (fn: (node: { type: { name: string }; attrs: Record<string, string | null>; textContent: string }) => void) => void
+        }
+        const testSchema = new mod.Tl({
+          nodes: {
+            doc: { content: 'block+' },
+            orderedList: {
+              group: 'block',
+              content: 'paragraph+',
+              parseDOM: [{ tag: 'ol' }, { tag: 'ul' }],
+              toDOM: () => ['ol', 0],
+            },
+            paragraph: {
+              group: 'block',
+              content: 'inline*',
+              attrs: {
+                numFmt: { default: null },
+                lvlText: { default: null },
+                listLevel: { default: null },
+              },
+              parseDOM: [
+                {
+                  tag: 'p',
+                  getAttrs: (el: unknown) => {
+                    const domEl = el as { getAttribute: (name: string) => string | null }
+                    return {
+                      numFmt: domEl.getAttribute('data-num-fmt'),
+                      lvlText: domEl.getAttribute('data-lvl-text'),
+                      listLevel: domEl.getAttribute('data-list-level'),
+                    }
+                  },
+                },
+              ],
+              toDOM: () => ['p', 0],
+            },
+            text: { group: 'inline' },
+          },
+          marks: {},
+        })
+
+        const cases: Array<{
+          msoFmt: string
+          markerHtml: string
+          bodyText: string
+          expectedNumFmt: string
+          expectedListLevel: string
+          expectedLvlText?: string
+        }> = [
+          {
+            msoFmt: 'chinese-counting-thousand',
+            markerHtml: '<span style="mso-list:Ignore">一、</span>',
+            bodyText: '中文千位编号条目',
+            expectedNumFmt: 'chineseCountingThousand',
+            expectedListLevel: '[1]',
+            expectedLvlText: '%1、',
+          },
+          {
+            msoFmt: 'chinese-counting',
+            markerHtml: '<span style="mso-list:Ignore">（三）</span>',
+            bodyText: '中文括号编号条目',
+            expectedNumFmt: 'chineseCounting',
+            expectedListLevel: '[3]',
+            expectedLvlText: '%1）',
+          },
+          {
+            msoFmt: 'decimal-enclosed-circle',
+            markerHtml: '<span style="mso-list:Ignore">②</span>',
+            bodyText: '带圈数字条目',
+            expectedNumFmt: 'decimalEnclosedCircle',
+            expectedListLevel: '[2]',
+          },
+          {
+            msoFmt: 'ideograph-traditional',
+            markerHtml: '<span style="mso-list:Ignore">丙、</span>',
+            bodyText: '天干编号条目',
+            expectedNumFmt: 'ideographTraditional',
+            expectedListLevel: '[3]',
+            expectedLvlText: '%1、',
+          },
+          {
+            msoFmt: 'ideograph-zodiac',
+            markerHtml: '<span style="mso-list:Ignore">卯、</span>',
+            bodyText: '地支编号条目',
+            expectedNumFmt: 'ideographZodiac',
+            expectedListLevel: '[4]',
+            expectedLvlText: '%1、',
+          },
+          {
+            msoFmt: 'decimal-full-width',
+            markerHtml: '<span style="mso-list:Ignore">０２、</span>',
+            bodyText: '全角数字条目',
+            expectedNumFmt: 'decimalFullWidth',
+            expectedListLevel: '[2]',
+            expectedLvlText: '%1、',
+          },
+          {
+            msoFmt: 'none',
+            markerHtml: '<span style="mso-list:Ignore"></span>',
+            bodyText: '无编号格式条目',
+            expectedNumFmt: 'none',
+            expectedListLevel: '[1]',
+          },
+          {
+            msoFmt: 'custom-unknown-fmt',
+            markerHtml: '<span style="mso-list:Ignore">★</span>',
+            bodyText: '未知编号格式回退条目',
+            expectedNumFmt: 'decimal',
+            expectedListLevel: '[1]',
+          },
+          {
+            msoFmt: 'decimal',
+            markerHtml: '<span style="mso-list:Ignore">2.</span>',
+            bodyText: 'Western decimal list item',
+            expectedNumFmt: 'decimal',
+            expectedListLevel: '[2]',
+            expectedLvlText: '%1.',
+          },
+        ]
+
+        for (const testCase of cases) {
+          const dispatched: DispatchedDocNode[] = []
+          const view = {
+            state: {
+              tr: {
+                doc: { descendants: () => {} },
+                replaceSelectionWith(docNode: DispatchedDocNode) {
+                  return {
+                    doc: {
+                      descendants: () => {},
+                      textContent: docNode.textContent,
+                    },
+                    __insertedDoc: docNode,
+                  }
+                },
+              },
+            },
+            dispatch(tr: { __insertedDoc?: DispatchedDocNode }) {
+              if (tr.__insertedDoc) {
+                dispatched.push(tr.__insertedDoc)
+              }
+            },
+          }
+          const editor = {
+            options: { mode: 'docx' },
+            converter: {
+              convertedXml: {
+                'word/numbering.xml': {
+                  elements: [
+                    {
+                      type: 'element',
+                      name: 'w:numbering',
+                      attributes: {},
+                      elements: [],
+                    },
+                  ],
+                },
+              },
+              numbering: { abstracts: {}, definitions: {} },
+            },
+            schema: testSchema,
+            view,
+          }
+
+          const html = [
+            '<style>',
+            `@list l0:level1 { mso-level-number-format: ${testCase.msoFmt}; }`,
+            '</style>',
+            `<p class="MsoListParagraph" style="mso-list: l0 level1 lfo1">${testCase.markerHtml}<span>${testCase.bodyText}</span></p>`,
+          ].join('')
+
+          const handled = handleClipboardPaste({ editor, view }, html, '')
+          assert.equal(handled, true, `expected handleDocxPaste to handle ${testCase.msoFmt}`)
+          assert.equal(dispatched.length, 1, `expected 1 dispatched transaction for ${testCase.msoFmt}`)
+
+          const paragraphs: DispatchedParagraphInfo[] = []
+          dispatched[0].descendants((node) => {
+            if (node.type.name === 'paragraph') {
+              paragraphs.push({
+                numFmt: node.attrs.numFmt,
+                lvlText: node.attrs.lvlText,
+                listLevel: node.attrs.listLevel,
+                text: node.textContent,
+              })
+            }
+          })
+          assert.equal(paragraphs.length, 1, `expected 1 paragraph for ${testCase.msoFmt}`)
+          assert.equal(
+            paragraphs[0].numFmt,
+            testCase.expectedNumFmt,
+            `unexpected data-num-fmt for ${testCase.msoFmt}`,
+          )
+          assert.equal(
+            paragraphs[0].listLevel,
+            testCase.expectedListLevel,
+            `unexpected data-list-level for ${testCase.msoFmt}`,
+          )
+          if (testCase.expectedLvlText) {
+            assert.equal(
+              paragraphs[0].lvlText,
+              testCase.expectedLvlText,
+              `unexpected data-lvl-text for ${testCase.msoFmt}`,
+            )
+          }
+          assert.ok(
+            paragraphs[0].text.includes(testCase.bodyText),
+            `expected inserted paragraph text to include "${testCase.bodyText}" for ${testCase.msoFmt}`,
+          )
+        }
+      } finally {
+        if (prevDocument === undefined) {
+          delete g.document
+        } else {
+          g.document = prevDocument
+        }
+        if (prevNode === undefined) {
+          delete g.Node
+        } else {
+          g.Node = prevNode
+        }
+      }
+    },
+  )
+
+  await testAsync(
     'SuperConverter handlePaste consumes image/png via FileReader.readAsDataURL in 1 transaction and rejects image/svg+xml and >25 MiB images with feedback',
     async () => {
       const superConverterUrl = pathToFileURL(
