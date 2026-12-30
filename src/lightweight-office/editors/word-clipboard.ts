@@ -290,6 +290,35 @@ export function validateWordClipboardImages(images: readonly File[]): {
 }
 
 const FILE_URI_IMG_SRC_RE = /<img\b[^>]*\bsrc\s*=\s*(?:["']\s*file:\/\/|file:\/\/)/i
+const STRUCTURED_WORD_CLIPBOARD_HTML_TAG_RE =
+  /<(?:table|thead|tbody|tfoot|tr|td|th|ul|ol|li|h[1-6]|blockquote|pre|code|hr)\b/i
+
+export function hasStructuredWordClipboardTextOrHtml(
+  html: string | null | undefined,
+  text: string | null | undefined,
+): boolean {
+  const normalizedHtml = typeof html === 'string' ? html.trim() : ''
+  if (normalizedHtml.length > 0) {
+    const strippedHtml = normalizedHtml
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<(head|style|title|script)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+      .replace(/<(?:meta|link|!doctype)\b[^>]*>/gi, '')
+    if (STRUCTURED_WORD_CLIPBOARD_HTML_TAG_RE.test(strippedHtml)) {
+      return true
+    }
+    const visibleText = strippedHtml
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;|&#160;|&#x0*a0;/gi, ' ')
+      .trim()
+    if (visibleText.length > 0) {
+      return true
+    }
+    if (/<img\b/i.test(strippedHtml)) {
+      return false
+    }
+  }
+  return typeof text === 'string' && text.trim().length > 0
+}
 
 export function hasBlockedFileProtocolImageInHtml(html: string | null | undefined): boolean {
   if (typeof html !== 'string' || html.length === 0) {
@@ -307,6 +336,10 @@ export function getNativeClipboardBlockedHtmlImageHint(
   const html = clipboardData.getData('text/html')
   if (!hasBlockedFileProtocolImageInHtml(html)) {
     return null
+  }
+  const plainText = clipboardData.getData('text/plain')
+  if (hasStructuredWordClipboardTextOrHtml(html, plainText)) {
+    return WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT
   }
   const files = clipboardData.files
   if (files && files.length > 0) {
@@ -461,8 +494,17 @@ export async function executeWordMenuPasteFallback(
           }
         }
       }
-      if (!options.isCurrent()) return false
-      const { valid: validImages, rejectedReason } = validateWordClipboardImages(images)
+      if (!options.isCurrent()) {
+        return false
+      }
+      const hasStructuredContent = hasStructuredWordClipboardTextOrHtml(html, text)
+      let validImages: File[] = []
+      let rejectedReason: WordClipboardImageRejectionReason | null = null
+      if (!hasStructuredContent) {
+        const validationResult = validateWordClipboardImages(images)
+        validImages = validationResult.valid
+        rejectedReason = validationResult.rejectedReason
+      }
       const hasBlockedFileUriImage = validImages.length === 0 && hasBlockedFileProtocolImageInHtml(html)
       if (rejectedReason !== null && validImages.length === 0 && !html && !text) {
         notifyHint(formatWordClipboardImageRejectionHint(rejectedReason))
