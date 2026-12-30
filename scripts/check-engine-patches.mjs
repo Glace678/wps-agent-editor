@@ -781,8 +781,9 @@ for (const dir of ['es', 'lib']) {
   check(
     errSrc.includes('function firstError(')
       && errSrc.includes('function createError(')
-      && errSrc.includes('function toFormulaError('),
-    `@fortune-sheet/formula-parser patch markers missing from ${dir}/error.js`,
+      && errSrc.includes('function toFormulaError(')
+      && errSrc.trimEnd().endsWith('return null;\n}'),
+    `@fortune-sheet/formula-parser patch markers missing or truncated in ${dir}/error.js`,
   )
   const divFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', 'divide.js')
   const divSrc = readCheckedTarget(divFile)
