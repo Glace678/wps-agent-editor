@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 async function main() {
   // Dynamic URL import keeps tsconfig.node.json (which omits --jsx) from
@@ -317,6 +322,83 @@ async function main() {
     } finally {
       ctrlBook.dispose()
     }
+  }
+
+  // 6. Native beforeprint/afterprint events synchronously expand pages, inject @page rules,
+  //    and restore cleanly with single lifecycle execution (no duplicate listeners).
+  {
+    const panel = dom.window.document.querySelector('.word-editor-panel') as HTMLElement
+    panel.innerHTML = `
+      <div class="superdoc-page" style="width: 793.7333px; height: 1122.5333px;"></div>
+      <div class="superdoc-page" style="width: 1122.5333px; height: 793.7333px;"></div>
+    `
+    let mode: 'vertical' | 'horizontal' | 'book' = 'vertical'
+    const virtualization: { enabled?: boolean; gap?: number } = { enabled: true, gap: 16 }
+    const modeHistory: string[] = []
+
+    const fakeSuperdoc = {
+      activeEditor: {
+        presentationEditor: {
+          getLayoutOptions: () => ({ layoutMode: mode, virtualization }),
+          setLayoutMode: (next: 'vertical' | 'horizontal' | 'book') => {
+            mode = next
+            modeHistory.push(next)
+          },
+        },
+      },
+    }
+
+    const controller = createWordPrintController({
+      getSuperdoc: () => fakeSuperdoc,
+      getRoot: () => panel,
+    })
+
+    try {
+      dom.window.dispatchEvent(new dom.window.Event('beforeprint'))
+      assert.equal(virtualization.enabled, false, 'beforeprint must synchronously disable virtualization')
+      assert.equal(
+        dom.window.document.querySelectorAll('style[data-word-print-page-rules="true"]').length,
+        1,
+        'beforeprint must synchronously inject a single [data-word-print-page-rules] style element',
+      )
+      assert.deepEqual(modeHistory, ['horizontal', 'vertical'])
+
+      dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+      assert.equal(virtualization.enabled, true, 'afterprint must restore virtualization')
+      assert.equal(
+        dom.window.document.querySelectorAll('style[data-word-print-page-rules="true"]').length,
+        0,
+        'afterprint must remove [data-word-print-page-rules] style element',
+      )
+      assert.deepEqual(modeHistory, ['horizontal', 'vertical', 'horizontal', 'vertical'])
+    } finally {
+      controller.dispose()
+      panel.innerHTML = ''
+    }
+  }
+
+  // 7. Structural wiring guards in WordEditor.tsx for idle preload, unmount cancellation,
+  //    and detaching proxy print listeners once createWordPrintController takes over.
+  {
+    const wordEditorSrc = fs.readFileSync(
+      path.join(root, 'src/lightweight-office/editors/WordEditor.tsx'),
+      'utf8',
+    )
+    assert.match(
+      wordEditorSrc,
+      /cancelIdlePreload\s*=\s*scheduleIdleTask\([\s\S]*?void ensureController\(\)/,
+      'WordEditor must schedule idle preload of the print controller when superdocInstance is ready',
+    )
+    assert.match(
+      wordEditorSrc,
+      /const created = createWordPrintController\(\{[\s\S]*?detachProxyListeners\(\)/,
+      'WordEditor must detach proxy print listeners once createWordPrintController takes over',
+    )
+    assert.match(
+      wordEditorSrc,
+      /return\s*\(\)\s*=>\s*\{[\s\S]*?cancelPendingIdlePreload\(\)[\s\S]*?detachProxyListeners\(\)/,
+      'WordEditor must cancel pending idle preload and detach proxy listeners on cleanup',
+    )
   }
 
   dom.window.close()

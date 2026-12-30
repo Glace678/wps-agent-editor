@@ -41,6 +41,7 @@ import {
   type LoadedExcelWorkbook,
 } from '../utils/excel-workbook-identity'
 import { excelSheetsShareContentReferences, fingerprintExcelSheets } from '../utils/excel-dirty'
+import { scheduleIdleTask } from '../utils/idle-schedule'
 import type {
   XlsxUnmodeledPartCounts,
   XlsxUnmodeledPartsDetectionResult,
@@ -109,45 +110,11 @@ interface ExcelEditorProps {
   onRegisterPrint?: (fn: (() => void) | null) => void
 }
 
-interface IdleCallbackWindow {
-  requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number
-  cancelIdleCallback?: (id: number) => void
-}
-
 function scheduleDeferredWorkbookCacheWrite(
   task: () => void,
   onCancel?: () => void,
 ): () => void {
-  const idleWin = window as Window & IdleCallbackWindow
-  let active = true
-  if (typeof idleWin.requestIdleCallback === 'function') {
-    const idleId = idleWin.requestIdleCallback(() => {
-      if (active) {
-        active = false
-        task()
-      }
-    }, { timeout: 1500 })
-    return () => {
-      if (active) {
-        active = false
-        idleWin.cancelIdleCallback?.(idleId)
-        onCancel?.()
-      }
-    }
-  }
-  const timerId = window.setTimeout(() => {
-    if (active) {
-      active = false
-      task()
-    }
-  }, 50)
-  return () => {
-    if (active) {
-      active = false
-      window.clearTimeout(timerId)
-      onCancel?.()
-    }
-  }
+  return scheduleIdleTask(task, { onCancel })
 }
 
 const LEGACY_SPREADSHEET_EXTENSIONS = new Set(['xls', 'ods'])
@@ -1464,6 +1431,22 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     let disposed = false
     let activeController: ExcelPrintController | null = null
     let pendingController: Promise<ExcelPrintController | null> | null = null
+    let cancelIdlePreload: (() => void) | null = null
+    let earlyBeforePrintAttached = false
+
+    const cancelPendingIdlePreload = () => {
+      if (cancelIdlePreload !== null) {
+        cancelIdlePreload()
+        cancelIdlePreload = null
+      }
+    }
+
+    const detachEarlyBeforePrint = () => {
+      if (earlyBeforePrintAttached) {
+        earlyBeforePrintAttached = false
+        window.removeEventListener('beforeprint', handleEarlyBeforePrint)
+      }
+    }
 
     const getActiveSheet = () => {
       try {
@@ -1498,6 +1481,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
           }
           const created = createExcelPrintController({ getActiveSheet })
           activeController = created
+          detachEarlyBeforePrint()
           return created
         })
         .catch((error: unknown) => {
@@ -1510,8 +1494,26 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
       return loading
     }
 
+    const preloadPrintController = () => {
+      if (disposed || activeController !== null) {
+        return
+      }
+      void ensurePrintController().catch((error: unknown) => {
+        console.warn('[ExcelEditor] 空闲预加载打印模块失败:', error)
+      })
+    }
+
+    function handleEarlyBeforePrint() {
+      if (disposed || activeController !== null) {
+        return
+      }
+      cancelPendingIdlePreload()
+      preloadPrintController()
+    }
+
     const controller = {
       triggerPrint: () => {
+        cancelPendingIdlePreload()
         void ensurePrintController()
           .then((resolved) => {
             if (!disposed && resolved !== null) {
@@ -1524,10 +1526,26 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
       },
       dispose: () => {
         disposed = true
+        cancelPendingIdlePreload()
+        detachEarlyBeforePrint()
         pendingController = null
         activeController?.dispose()
         activeController = null
       },
+    }
+
+    window.addEventListener('beforeprint', handleEarlyBeforePrint)
+    earlyBeforePrintAttached = true
+    const alreadyInPrintMedia = typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('print').matches
+    if (alreadyInPrintMedia) {
+      preloadPrintController()
+    } else {
+      cancelIdlePreload = scheduleIdleTask(() => {
+        cancelIdlePreload = null
+        preloadPrintController()
+      })
     }
 
     onRegisterPrint?.(controller.triggerPrint)
