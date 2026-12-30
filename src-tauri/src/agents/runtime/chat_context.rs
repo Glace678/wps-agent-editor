@@ -481,7 +481,13 @@ pub(super) fn is_document_tool(tool: &str) -> bool {
 }
 
 pub(super) fn is_reference_tool(tool: &str) -> bool {
-    matches!(tool, "list_open_documents" | "read_reference_document")
+    matches!(
+        tool,
+        "list_open_documents"
+            | "read_reference_document"
+            | "list_workspace_files"
+            | "search_reference_documents"
+    )
 }
 
 fn normalize_batch_tool_name(raw: &str) -> Option<&'static str> {

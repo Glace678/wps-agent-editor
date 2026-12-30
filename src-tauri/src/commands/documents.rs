@@ -594,11 +594,28 @@ where
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn set_current_file_in_state<F, Fut>(
     state: &AppState,
     owner: &str,
     path: Option<String>,
     grant_id: Option<String>,
+    seq: Option<u64>,
+    resolve: F,
+) -> AppResult<()>
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = AppResult<crate::files::models::GrantedPath>>,
+{
+    set_current_file_in_state_with_options(state, owner, path, grant_id, false, seq, resolve).await
+}
+
+async fn set_current_file_in_state_with_options<F, Fut>(
+    state: &AppState,
+    owner: &str,
+    path: Option<String>,
+    grant_id: Option<String>,
+    preserve_open_files: bool,
     seq: Option<u64>,
     resolve: F,
 ) -> AppResult<()>
@@ -620,9 +637,14 @@ where
                 return Err(error);
             }
         };
-        state.set_window_current_file_with_seq(owner, Some(granted), seq);
+        state.set_window_current_file_with_options_and_seq(
+            owner,
+            Some(granted),
+            preserve_open_files,
+            seq,
+        );
     } else {
-        state.set_window_current_file_with_seq(owner, None, seq);
+        state.set_window_current_file_with_options_and_seq(owner, None, preserve_open_files, seq);
     }
     Ok(())
 }
@@ -632,16 +654,18 @@ pub async fn documents_set_current_file(
     path: Option<String>,
     grant_id: Option<String>,
     seq: Option<u64>,
+    preserve_open_files: Option<bool>,
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
     let owner = window.label().to_owned();
     let app = window.app_handle().clone();
-    set_current_file_in_state(
+    set_current_file_in_state_with_options(
         &state,
         window.label(),
         path,
         grant_id,
+        preserve_open_files.unwrap_or(false),
         seq,
         move |path, grant_id| async move {
             crate::commands::files::run_blocking_file_task(
@@ -680,22 +704,118 @@ pub async fn documents_evict_idle_caches(
     Ok(serde_json::json!({ "success": true }))
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenFileTabMetadata {
+    pub path: String,
+    #[serde(default)]
+    pub dirty: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnsavedTabMetadata {
+    pub tab_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub extension: String,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default)]
+    pub dirty: bool,
+}
+
+struct ResolvedOpenFiles {
+    files: Vec<crate::files::models::GrantedPath>,
+    skipped_count: usize,
+}
+
+fn is_cross_window_grant_violation(error: &AppError) -> bool {
+    error.code == crate::error::codes::ACCESS_DENIED
+        && error.message.contains("belongs to another window")
+}
+
+fn is_system_level_open_files_error(error: &AppError) -> bool {
+    error.code == crate::error::codes::INTERNAL
+}
+
 fn resolve_open_files_grants(
     access: &crate::files::access::AccessRegistry,
     owner: &str,
     files: Vec<crate::files::models::PathAccessRequest>,
-) -> AppResult<Vec<crate::files::models::GrantedPath>> {
-    let mut resolved_files = Vec::with_capacity(files.len());
+) -> AppResult<ResolvedOpenFiles> {
+    let input_count = files.len();
+    let mut resolved_files = Vec::with_capacity(input_count);
+    let mut skipped_count = 0usize;
+    let mut last_system_error: Option<AppError> = None;
+
     for request in files {
         let resolved =
-            access.resolve(owner, &request.path, &request.grant_id, false, Some(false))?;
-        ensure_file_can_be_opened(&resolved)?;
+            match access.resolve(owner, &request.path, &request.grant_id, false, Some(false)) {
+                Ok(path) => path,
+                Err(error) => {
+                    if is_cross_window_grant_violation(&error) {
+                        return Err(error);
+                    }
+                    if is_system_level_open_files_error(&error) {
+                        last_system_error = Some(error);
+                        continue;
+                    }
+                    log::warn!(
+                        "Skipping invalid open file '{}' for window '{}': {} ({})",
+                        request.path,
+                        owner,
+                        error.message,
+                        error.code
+                    );
+                    skipped_count = skipped_count.saturating_add(1);
+                    continue;
+                }
+            };
+        if let Err(error) = ensure_file_can_be_opened(&resolved) {
+            if is_system_level_open_files_error(&error) {
+                last_system_error = Some(error);
+                continue;
+            }
+            log::warn!(
+                "Skipping unopenable file '{}' for window '{}': {} ({})",
+                request.path,
+                owner,
+                error.message,
+                error.code
+            );
+            skipped_count = skipped_count.saturating_add(1);
+            continue;
+        }
+        let path_str = match crate::files::path_string(&resolved) {
+            Ok(val) => val,
+            Err(error) => {
+                log::warn!(
+                    "Skipping non-UTF8 open file '{}' for window '{}': {}",
+                    request.path,
+                    owner,
+                    error.message
+                );
+                skipped_count = skipped_count.saturating_add(1);
+                continue;
+            }
+        };
         resolved_files.push(crate::files::models::GrantedPath {
-            path: crate::files::path_string(&resolved)?,
+            path: path_str,
             grant_id: request.grant_id,
         });
     }
-    Ok(resolved_files)
+
+    if input_count > 0 && resolved_files.is_empty() && skipped_count == 0 {
+        if let Some(error) = last_system_error {
+            return Err(error);
+        }
+    }
+
+    Ok(ResolvedOpenFiles {
+        files: resolved_files,
+        skipped_count,
+    })
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -703,12 +823,13 @@ pub(crate) fn set_open_files_for_owner(
     owner: &str,
     files: Vec<crate::files::models::PathAccessRequest>,
     state: &AppState,
-) -> AppResult<()> {
-    let resolved_files = resolve_open_files_grants(&state.files.access, owner, files)?;
-    state.set_window_open_files(owner, resolved_files);
-    Ok(())
+) -> AppResult<usize> {
+    let resolved = resolve_open_files_grants(&state.files.access, owner, files)?;
+    state.set_window_open_files(owner, resolved.files);
+    Ok(resolved.skipped_count)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn set_open_files_in_state<F, Fut>(
     state: &AppState,
     owner: &str,
@@ -718,41 +839,90 @@ async fn set_open_files_in_state<F, Fut>(
 ) -> AppResult<()>
 where
     F: FnOnce(Vec<crate::files::models::PathAccessRequest>) -> Fut,
-    Fut: std::future::Future<Output = AppResult<Vec<crate::files::models::GrantedPath>>>,
+    Fut: std::future::Future<Output = AppResult<ResolvedOpenFiles>>,
+{
+    let _ = set_open_files_in_state_with_metadata(state, owner, files, None, None, seq, resolve)
+        .await?;
+    Ok(())
+}
+
+async fn set_open_files_in_state_with_metadata<F, Fut>(
+    state: &AppState,
+    owner: &str,
+    files: Vec<crate::files::models::PathAccessRequest>,
+    tab_metadata: Option<Vec<OpenFileTabMetadata>>,
+    unsaved_tabs: Option<Vec<UnsavedTabMetadata>>,
+    seq: Option<u64>,
+    resolve: F,
+) -> AppResult<usize>
+where
+    F: FnOnce(Vec<crate::files::models::PathAccessRequest>) -> Fut,
+    Fut: std::future::Future<Output = AppResult<ResolvedOpenFiles>>,
 {
     if state.is_window_files_seq_stale(owner, seq) {
-        return Ok(());
+        return Ok(0);
     }
-    let resolved_files = if files.is_empty() {
-        Vec::new()
+    let resolved = if files.is_empty() {
+        ResolvedOpenFiles {
+            files: Vec::new(),
+            skipped_count: 0,
+        }
     } else {
         match resolve(files).await {
             Ok(resolved) => resolved,
             Err(error) => {
                 if state.is_window_files_seq_stale(owner, seq) {
-                    return Ok(());
+                    return Ok(0);
                 }
                 return Err(error);
             }
         }
     };
-    state.set_window_open_files_with_seq(owner, resolved_files, seq);
-    Ok(())
+    let dirty_by_path = tab_metadata.map(|items| {
+        items
+            .into_iter()
+            .map(|item| (item.path, item.dirty))
+            .collect::<Vec<_>>()
+    });
+    let mapped_unsaved = unsaved_tabs.map(|items| {
+        items
+            .into_iter()
+            .map(|item| crate::state::UnsavedOpenTab {
+                tab_id: item.tab_id,
+                name: item.name,
+                extension: item.extension,
+                is_active: item.is_active,
+                dirty: item.dirty,
+            })
+            .collect::<Vec<_>>()
+    });
+    state.set_window_open_files_with_metadata_and_seq(
+        owner,
+        resolved.files,
+        dirty_by_path,
+        mapped_unsaved,
+        seq,
+    );
+    Ok(resolved.skipped_count)
 }
 
 #[tauri::command]
 pub async fn documents_set_open_files(
     files: Vec<crate::files::models::PathAccessRequest>,
     seq: Option<u64>,
+    tab_metadata: Option<Vec<OpenFileTabMetadata>>,
+    unsaved_tabs: Option<Vec<UnsavedTabMetadata>>,
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
     let owner = window.label().to_owned();
     let app = window.app_handle().clone();
-    set_open_files_in_state(
+    let skipped_count = set_open_files_in_state_with_metadata(
         &state,
         window.label(),
         files,
+        tab_metadata,
+        unsaved_tabs,
         seq,
         move |files| async move {
             crate::commands::files::run_blocking_file_task(
@@ -766,7 +936,7 @@ pub async fn documents_set_open_files(
         },
     )
     .await?;
-    Ok(serde_json::json!({ "success": true }))
+    Ok(serde_json::json!({ "success": true, "skippedCount": skipped_count }))
 }
 
 /// Bounds how many PNG clipboard decodes may run at once. Even with a 96 MiB
@@ -2447,5 +2617,60 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(std::fs::read(&canonical).unwrap(), loser_bytes);
+    }
+
+    #[test]
+    fn set_open_files_skips_deleted_file_while_preserving_valid_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(dir.path().join("app-data"), dir.path().join("home")).unwrap();
+        let valid_path = dir.path().join("valid.docx");
+        let deleted_path = dir.path().join("deleted.docx");
+        std::fs::write(&valid_path, b"valid").unwrap();
+        std::fs::write(&deleted_path, b"to-be-deleted").unwrap();
+
+        let valid_grant = state
+            .files
+            .access
+            .grant_existing(
+                "win-1",
+                &valid_path,
+                false,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+        let deleted_grant = state
+            .files
+            .access
+            .grant_existing(
+                "win-1",
+                &deleted_path,
+                false,
+                crate::files::access::GrantSource::CurrentDocument,
+            )
+            .unwrap();
+
+        // Delete one of the files from disk before syncing open files.
+        std::fs::remove_file(&deleted_path).unwrap();
+
+        let skipped = set_open_files_for_owner(
+            "win-1",
+            vec![
+                crate::files::models::PathAccessRequest {
+                    path: valid_grant.path.clone(),
+                    grant_id: valid_grant.grant_id.clone(),
+                },
+                crate::files::models::PathAccessRequest {
+                    path: deleted_grant.path.clone(),
+                    grant_id: deleted_grant.grant_id.clone(),
+                },
+            ],
+            &state,
+        )
+        .unwrap();
+        assert_eq!(skipped, 1);
+
+        let canonical_valid = std::fs::canonicalize(&valid_path).unwrap();
+        assert!(state.is_file_open_in_other_window("win-2", &canonical_valid));
     }
 }

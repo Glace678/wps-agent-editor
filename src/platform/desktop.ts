@@ -54,6 +54,7 @@ import {
   forgetFileGrant,
   getFileGrantId,
   registerFileGrant,
+  subscribeFileGrants,
   type GrantUse,
 } from './grants'
 import { subscribeDesktopEvent } from './subscription'
@@ -494,6 +495,7 @@ const files: FilesApi = {
   getGrantId: getFileGrantId,
   registerGrant: registerFileGrant,
   forgetGrant: forgetFileGrant,
+  subscribeGrants: subscribeFileGrants,
   onNavigateBack(callback) {
     // Subscription adapter lives in platform/subscription.ts (review R1).
     return subscribeDesktopEvent<unknown>('file:navigate-back', callback)
@@ -774,28 +776,41 @@ const documents: DocumentsApi = {
       pngDataUrlBytes(dataUrl),
     )
   },
-  async setCurrentFile(filePath, seq) {
+  async setCurrentFile(filePath, seq, options) {
     const nextSeq = nextOpenFilesSyncSeq(seq)
-    const value = await invokeDesktop<unknown>(
-      DESKTOP_COMMANDS.documents.setCurrentFile,
-      filePath ? { ...accessArgs(filePath), seq: nextSeq } : { path: null, seq: nextSeq },
-    )
+    const preserveOpenFiles = options?.preserveOpenFiles === true ? true : undefined
+    const value = filePath
+      ? await invokeDesktop<unknown>(DESKTOP_COMMANDS.documents.setCurrentFile, {
+          ...accessArgs(filePath),
+          seq: nextSeq,
+          preserveOpenFiles,
+        })
+      : await invokeDesktop<unknown>(DESKTOP_COMMANDS.documents.setCurrentFile, {
+          path: null,
+          seq: nextSeq,
+          preserveOpenFiles,
+        })
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'documents.setCurrentFile returned invalid data', details: value })
     }
     return { success: value.success }
   },
-  async setOpenFiles(filePaths, seq) {
+  async setOpenFiles(filePaths, seq, options) {
     const files = filePaths.map(accessArgs)
     const nextSeq = nextOpenFilesSyncSeq(seq)
-    const value = await invokeDesktop<unknown>(
-      DESKTOP_COMMANDS.documents.setOpenFiles,
-      { files, seq: nextSeq },
-    )
+    const value = await invokeDesktop<unknown>(DESKTOP_COMMANDS.documents.setOpenFiles, {
+      files,
+      seq: nextSeq,
+      tabMetadata: options?.tabMetadata,
+      unsavedTabs: options?.unsavedTabs,
+    })
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'documents.setOpenFiles returned invalid data', details: value })
     }
-    return { success: value.success }
+    return {
+      success: value.success,
+      ...(typeof value.skippedCount === 'number' ? { skippedCount: value.skippedCount } : {}),
+    }
   },
   async evictIdleCaches() {
     const value = await invokeDesktop<unknown>(

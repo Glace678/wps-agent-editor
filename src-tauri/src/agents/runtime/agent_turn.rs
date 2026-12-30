@@ -1,3 +1,7 @@
+use tauri::Manager;
+
+use crate::state::AppState;
+
 use super::*;
 
 #[allow(clippy::too_many_arguments)]
@@ -271,8 +275,45 @@ pub async fn run_agent_chat(
                 }
                 outcome
             } else if is_reference_tool(&call.tool) {
-                reference_tools::execute_reference_tool(runtime, files, window, &call, cancellation)
+                let ref_cache_key = if matches!(
+                    call.tool.as_str(),
+                    "read_reference_document" | "search_reference_documents"
+                ) {
+                    let app_state = window.try_state::<AppState>();
+                    reference_tools::compute_reference_run_cache_fingerprint(
+                        runtime,
+                        files,
+                        app_state.as_deref(),
+                        window.label(),
+                        &call,
+                    )
                     .await
+                    .map(|(target_key, version_fp)| {
+                        ReferenceReadCacheKey::new(&call.tool, target_key, version_fp, &call.args)
+                    })
+                } else {
+                    None
+                };
+
+                if let Some(cached) = ref_cache_key
+                    .as_ref()
+                    .and_then(|key| run_read_cache.lookup_reference(key))
+                {
+                    Ok(cached)
+                } else {
+                    let outcome = reference_tools::execute_reference_tool(
+                        runtime,
+                        files,
+                        window,
+                        &call,
+                        cancellation,
+                    )
+                    .await;
+                    if let (Some(key), Ok(ref live_result)) = (ref_cache_key, &outcome) {
+                        run_read_cache.record_reference_result(key, live_result, round + 1);
+                    }
+                    outcome
+                }
             } else if call.tool == "delegate_task" {
                 match delegation.as_ref() {
                     Some(capability) => {
@@ -406,7 +447,7 @@ pub async fn run_agent_chat(
             tool_event.result = Some(result.clone());
             runtime.emit_event(window, instance_id, &tool_event)?;
             let args_summary = summarize_tool_args(&safe_args, MAX_TOOL_ARGS_SUMMARY_CHARS);
-            if is_doc_tool {
+            if is_doc_tool || is_reference_tool(&call.tool) {
                 executed_tools.push(ExecutedToolCall {
                     tool: call.tool.clone(),
                     args: safe_args,
@@ -579,6 +620,12 @@ const TOOL_ARGS_SUMMARY_KEYS: &[&str] = &[
     "grantId",
     "parentGrantId",
     "relativePath",
+    "subpath",
+    "query",
+    "maxDepth",
+    "maxEntries",
+    "maxResults",
+    "maxFiles",
     "targetPath",
     "sheet",
     "range",
@@ -817,16 +864,101 @@ fn summarize_read_result(result: &Value) -> String {
         };
         return truncate_chars(&prefix, MAX_READ_CACHE_SUMMARY_CHARS);
     }
+    if let Some(results) = result.get("results").and_then(Value::as_array) {
+        let query = result
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let summary = format!(
+            "Previously searched reference query '{query}' ({} matches)",
+            results.len()
+        );
+        return truncate_chars(&summary, MAX_READ_CACHE_SUMMARY_CHARS);
+    }
     "Previously read document slice (unchanged)".to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ReferenceReadCacheKey {
+    tool_name: String,
+    target_key: String,
+    version_fingerprint: String,
+    canonical_args: String,
+}
+
+impl ReferenceReadCacheKey {
+    fn new(
+        tool_name: &str,
+        target_key: String,
+        version_fingerprint: String,
+        args: &Map<String, Value>,
+    ) -> Self {
+        let mut pairs: Vec<(&str, String)> = args
+            .iter()
+            .filter(|(_, val)| !val.is_null())
+            .map(|(k, v)| (k.as_str(), v.to_string()))
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(b.0));
+        let canonical_args = pairs
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        Self {
+            tool_name: tool_name.to_owned(),
+            target_key,
+            version_fingerprint,
+            canonical_args,
+        }
+    }
 }
 
 #[derive(Default)]
 struct RunReadCache {
     current_doc_version: Option<(DocVersionKey, Value)>,
     entries: HashMap<(DocVersionKey, CanonicalReadQuery), ReadSummaryRef>,
+    reference_entries: HashMap<ReferenceReadCacheKey, ReadSummaryRef>,
 }
 
 impl RunReadCache {
+    fn lookup_reference(&self, key: &ReferenceReadCacheKey) -> Option<Value> {
+        let entry = self.reference_entries.get(key)?;
+        Some(json!({
+            "success": true,
+            "deduplicated": true,
+            "docVersion": entry.doc_version,
+            "summary": entry.summary,
+            "refRound": entry.ref_round,
+        }))
+    }
+
+    fn record_reference_result(
+        &mut self,
+        key: ReferenceReadCacheKey,
+        result: &Value,
+        round_one_based: usize,
+    ) {
+        let succeeded = result
+            .get("success")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !succeeded {
+            return;
+        }
+        let doc_version = result
+            .get("docVersion")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        self.reference_entries.insert(
+            key,
+            ReadSummaryRef {
+                doc_version,
+                summary: summarize_read_result(result),
+                ref_round: round_one_based,
+            },
+        );
+    }
+
     fn lookup(&self, args: &Map<String, Value>) -> ReadCacheLookup {
         let Some((current_key, current_val)) = &self.current_doc_version else {
             return ReadCacheLookup::Miss;
@@ -901,6 +1033,7 @@ impl RunReadCache {
     fn invalidate(&mut self) {
         self.current_doc_version = None;
         self.entries.clear();
+        self.reference_entries.clear();
     }
 }
 
@@ -2139,5 +2272,54 @@ mod tests {
             cache.lookup(&outline_query),
             ReadCacheLookup::Hit(_)
         ));
+    }
+
+    #[test]
+    fn run_read_cache_deduplicates_reference_tools_and_busts_on_version_or_write() {
+        let mut cache = RunReadCache::default();
+        let read_args: Map<String, Value> = serde_json::from_value(json!({
+            "grantId": "grant-1",
+            "startPage": 1,
+            "endPage": 5
+        }))
+        .unwrap();
+        let key_v1 = ReferenceReadCacheKey::new(
+            "read_reference_document",
+            "/tmp/contract.pdf".to_owned(),
+            "1024:100:false".to_owned(),
+            &read_args,
+        );
+        assert!(cache.lookup_reference(&key_v1).is_none());
+
+        let result_v1 = json!({
+            "success": true,
+            "docVersion": { "fileLen": 1024, "modifiedNanos": "100", "dirty": false },
+            "content": "[Page 1]\nContract terms...",
+        });
+        cache.record_reference_result(key_v1.clone(), &result_v1, 2);
+
+        // Identical request in later round hits RunReadCache with deduplicated: true.
+        let hit = cache
+            .lookup_reference(&key_v1)
+            .expect("expected reference cache hit");
+        assert_eq!(hit["success"], true);
+        assert_eq!(hit["deduplicated"], true);
+        assert_eq!(hit["refRound"], 2);
+        assert!(hit["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("[Page 1]")));
+
+        // Changing file version or dirty state misses cache automatically.
+        let key_v2 = ReferenceReadCacheKey::new(
+            "read_reference_document",
+            "/tmp/contract.pdf".to_owned(),
+            "1024:200:true".to_owned(),
+            &read_args,
+        );
+        assert!(cache.lookup_reference(&key_v2).is_none());
+
+        // Write tool invalidation clears reference entries too.
+        cache.invalidate();
+        assert!(cache.lookup_reference(&key_v1).is_none());
     }
 }

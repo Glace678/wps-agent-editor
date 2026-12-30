@@ -982,40 +982,93 @@ export function LightweightDocumentEditor() {
     setIsDirty(tab?.dirty ?? false)
   }, [resolvedTabId, setEditorReady, setIsDirty])
 
-  const openFilePaths = useMemo(() => {
+  const [grantRegistryVersion, setGrantRegistryVersion] = useState(0)
+  useEffect(() => {
+    if (!isTauriAvailable()) {
+      return
+    }
+    return desktopApi.files.subscribeGrants(() => {
+      setGrantRegistryVersion((version) => version + 1)
+    })
+  }, [])
+
+  const openTabsSyncPayload = useMemo(() => {
+    void grantRegistryVersion
     const seen = new Set<string>()
     const paths: string[] = []
+    const tabMetadata: Array<{ path: string; dirty: boolean }> = []
+    const unsavedTabs: Array<{
+      tabId: string
+      name: string
+      extension: string
+      isActive: boolean
+      dirty: boolean
+    }> = []
     const requireGrant = isTauriAvailable()
     for (const tab of tabs) {
       const trimmed = tab.path.trim()
-      if (!trimmed) continue
-      if (requireGrant && !desktopApi.files.getGrantId(trimmed)) continue
+      const hasGrant = Boolean(trimmed) && (!requireGrant || Boolean(desktopApi.files.getGrantId(trimmed)))
+      if (!hasGrant) {
+        const dotIdx = tab.name.lastIndexOf('.')
+        const extension = dotIdx > 0 ? tab.name.slice(dotIdx + 1).toLowerCase() : tab.kind
+        unsavedTabs.push({
+          tabId: tab.id,
+          name: tab.name,
+          extension,
+          isActive: tab.id === activeTabId,
+          dirty: tab.dirty,
+        })
+        continue
+      }
       const key = pathKey(trimmed)
-      if (seen.has(key)) continue
+      if (seen.has(key)) {
+        const existing = tabMetadata.find((entry) => pathKey(entry.path) === key)
+        if (existing && tab.dirty) {
+          existing.dirty = true
+        }
+        continue
+      }
       seen.add(key)
       paths.push(trimmed)
+      tabMetadata.push({ path: trimmed, dirty: tab.dirty })
     }
-    return paths
-  }, [tabs])
+    return { paths, tabMetadata, unsavedTabs }
+  }, [activeTabId, grantRegistryVersion, tabs])
 
-  const openFilesSignature = useMemo(
-    () => openFilePaths.map(pathKey).sort().join('\0'),
-    [openFilePaths],
-  )
-  const openFilePathsRef = useRef<string[]>(openFilePaths)
-  openFilePathsRef.current = openFilePaths
+  const openFilesSignature = useMemo(() => {
+    const savedSig = openTabsSyncPayload.tabMetadata
+      .map((entry) => `${pathKey(entry.path)}:${entry.dirty ? '1' : '0'}`)
+      .sort()
+      .join('\0')
+    const unsavedSig = openTabsSyncPayload.unsavedTabs
+      .map((entry) => `${entry.tabId}:${entry.name}:${entry.extension}:${entry.isActive ? '1' : '0'}:${entry.dirty ? '1' : '0'}`)
+      .join('\0')
+    return `${savedSig}\u0001${unsavedSig}`
+  }, [openTabsSyncPayload])
+  const openTabsSyncPayloadRef = useRef(openTabsSyncPayload)
+  openTabsSyncPayloadRef.current = openTabsSyncPayload
   const lastSyncedOpenFilesSignatureRef = useRef<string | null>(null)
 
   useEffect(() => {
-    if (!isTauriAvailable()) return
-    if (lastSyncedOpenFilesSignatureRef.current === openFilesSignature) return
+    if (!isTauriAvailable()) {
+      return
+    }
+    if (lastSyncedOpenFilesSignatureRef.current === openFilesSignature) {
+      return
+    }
     lastSyncedOpenFilesSignatureRef.current = openFilesSignature
-    void desktopApi.documents.setOpenFiles(openFilePathsRef.current).catch((error: unknown) => {
-      if (lastSyncedOpenFilesSignatureRef.current === openFilesSignature) {
-        lastSyncedOpenFilesSignatureRef.current = null
-      }
-      console.error('[document] Failed to sync open files with the desktop host', error)
-    })
+    const payload = openTabsSyncPayloadRef.current
+    void desktopApi.documents
+      .setOpenFiles(payload.paths, undefined, {
+        tabMetadata: payload.tabMetadata,
+        unsavedTabs: payload.unsavedTabs,
+      })
+      .catch((error: unknown) => {
+        if (lastSyncedOpenFilesSignatureRef.current === openFilesSignature) {
+          lastSyncedOpenFilesSignatureRef.current = null
+        }
+        console.error('[document] Failed to sync open files with the desktop host', error)
+      })
   }, [openFilesSignature])
 
   // Shared Office shortcut dispatch for all document kinds
@@ -1025,6 +1078,48 @@ export function LightweightDocumentEditor() {
     () => tabs.find((tab) => tab.id === activeTabId) ?? null,
     [activeTabId, tabs],
   )
+
+  const activeFileSyncTarget = useMemo(() => {
+    void grantRegistryVersion
+    if (!activeTab) {
+      return { path: null as string | null, grantId: null as string | null }
+    }
+    const trimmed = activeTab.path.trim()
+    if (!trimmed) {
+      return { path: null as string | null, grantId: null as string | null }
+    }
+    const grantId = isTauriAvailable() ? (desktopApi.files.getGrantId(trimmed) ?? null) : 'web'
+    if (!grantId) {
+      return { path: null as string | null, grantId: null as string | null }
+    }
+    return { path: trimmed, grantId }
+  }, [activeTab, grantRegistryVersion])
+
+  const activeFileSyncSignature = useMemo(() => {
+    const hasOpenSaved = openTabsSyncPayload.paths.length > 0 ? '1' : '0'
+    return `${activeFileSyncTarget.path ? pathKey(activeFileSyncTarget.path) : ''}\0${activeFileSyncTarget.grantId ?? ''}\0${hasOpenSaved}`
+  }, [activeFileSyncTarget, openTabsSyncPayload.paths.length])
+  const lastSyncedActiveFileSignatureRef = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (!isTauriAvailable()) {
+      return
+    }
+    if (lastSyncedActiveFileSignatureRef.current === activeFileSyncSignature) {
+      return
+    }
+    lastSyncedActiveFileSignatureRef.current = activeFileSyncSignature
+    const targetPath = activeFileSyncTarget.path
+    const preserveOpenFiles = targetPath === null && openTabsSyncPayloadRef.current.paths.length > 0
+    void desktopApi.documents
+      .setCurrentFile(targetPath, undefined, preserveOpenFiles ? { preserveOpenFiles: true } : undefined)
+      .catch((error: unknown) => {
+        if (lastSyncedActiveFileSignatureRef.current === activeFileSyncSignature) {
+          lastSyncedActiveFileSignatureRef.current = null
+        }
+        console.error('[document] Failed to sync active file with the desktop host', error)
+      })
+  }, [activeFileSyncSignature, activeFileSyncTarget.path])
   const externalChangeBannerMode = getExternalChangeBannerMode(activeTab, externalChangeNotices)
 
   const handleReloadExternalChange = useCallback(() => {

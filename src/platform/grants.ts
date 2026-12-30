@@ -7,6 +7,26 @@ type PathGrants = Partial<Record<GrantUse, string>>
 export const MAX_CACHED_GRANTS = 2048
 
 const grantsByPath = new Map<string, PathGrants>()
+let grantRegistryVersion = 0
+const grantListeners = new Set<() => void>()
+
+function notifyGrantListeners(): void {
+  grantRegistryVersion += 1
+  for (const listener of grantListeners) {
+    listener()
+  }
+}
+
+export function getFileGrantVersion(): number {
+  return grantRegistryVersion
+}
+
+export function subscribeFileGrants(listener: () => void): () => void {
+  grantListeners.add(listener)
+  return () => {
+    grantListeners.delete(listener)
+  }
+}
 
 function touchGrant(key: string, grants: PathGrants): void {
   grantsByPath.delete(key)
@@ -89,11 +109,15 @@ export function registerFileGrant(grant: GrantedPath, use: GrantUse = 'browse'):
     touchGrant(key, grants)
     return
   }
+  const previousGrant = grants[use]
   if (use === 'document' && grants.browse === grant.grantId) delete grants.browse
   grants[use] = grant.grantId
   refreshExistingAncestors(key)
   touchGrant(key, grants)
   evictIfNeeded()
+  if (previousGrant !== grant.grantId) {
+    notifyGrantListeners()
+  }
 }
 
 export function getFileGrantId(path: string): string | undefined {
@@ -111,17 +135,25 @@ export function releaseDocumentGrant(path: string): void {
   const key = pathKey(path)
   const grants = grantsByPath.get(key)
   if (!grants) return
+  const hadDocument = grants.document !== undefined
   if (grants.browse) delete grants.document
   else grantsByPath.delete(key)
+  if (hadDocument) {
+    notifyGrantListeners()
+  }
 }
 
 export function forgetFileGrant(path: string): void {
   const key = pathKey(path)
   if (!key) return
-  grantsByPath.delete(key)
+  let removed = grantsByPath.delete(key)
   for (const candidateKey of grantsByPath.keys()) {
     if (isStrictDescendant(key, candidateKey)) {
       grantsByPath.delete(candidateKey)
+      removed = true
     }
+  }
+  if (removed) {
+    notifyGrantListeners()
   }
 }

@@ -116,6 +116,15 @@ pub struct RecoveryNotice {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsavedOpenTab {
+    pub tab_id: String,
+    pub name: String,
+    pub extension: String,
+    pub is_active: bool,
+    pub dirty: bool,
+}
+
 pub struct AppState {
     pub files: FileServices,
     pub agents: AgentStore,
@@ -131,6 +140,8 @@ pub struct AppState {
         parking_lot::Mutex<HashMap<String, HashMap<String, crate::files::models::GrantedPath>>>,
     current_files_seq: parking_lot::Mutex<HashMap<String, u64>>,
     active_files: parking_lot::Mutex<HashMap<String, String>>,
+    open_tab_dirty: parking_lot::Mutex<HashMap<String, HashMap<String, bool>>>,
+    unsaved_tabs: parking_lot::Mutex<HashMap<String, Vec<UnsavedOpenTab>>>,
     pub(crate) window_guard: parking_lot::Mutex<crate::window_guard::WindowGuard>,
     window_lifecycle: parking_lot::Mutex<WindowLifecycleFence>,
 }
@@ -192,6 +203,8 @@ impl AppState {
             current_files: parking_lot::Mutex::new(HashMap::new()),
             current_files_seq: parking_lot::Mutex::new(HashMap::new()),
             active_files: parking_lot::Mutex::new(HashMap::new()),
+            open_tab_dirty: parking_lot::Mutex::new(HashMap::new()),
+            unsaved_tabs: parking_lot::Mutex::new(HashMap::new()),
             window_guard: parking_lot::Mutex::new(crate::window_guard::WindowGuard::default()),
             window_lifecycle: parking_lot::Mutex::new(WindowLifecycleFence::default()),
         })
@@ -237,6 +250,19 @@ impl AppState {
         files: Vec<crate::files::models::GrantedPath>,
         seq: Option<u64>,
     ) -> bool {
+        self.set_window_open_files_with_metadata_and_seq(window_label, files, None, None, seq)
+    }
+
+    /// Monotonic-sequence variant that also records per-tab dirty flags and
+    /// unsaved (no-grant) tab placeholders for read-only reference tools.
+    pub fn set_window_open_files_with_metadata_and_seq(
+        &self,
+        window_label: &str,
+        files: Vec<crate::files::models::GrantedPath>,
+        dirty_by_path: Option<Vec<(String, bool)>>,
+        unsaved_tabs: Option<Vec<UnsavedOpenTab>>,
+        seq: Option<u64>,
+    ) -> bool {
         let prepared = if files.is_empty() {
             None
         } else {
@@ -249,6 +275,14 @@ impl AppState {
             }
             Some((map, sole_key))
         };
+        let prepared_dirty = dirty_by_path.map(|entries| {
+            let mut dirty_map = HashMap::with_capacity(entries.len());
+            for (path, dirty) in entries {
+                let key = simplified_canonical_key(Path::new(&path));
+                dirty_map.insert(key, dirty);
+            }
+            dirty_map
+        });
 
         let (evict_paths, removed_keys) = {
             let mut current = self.current_files.lock();
@@ -256,9 +290,23 @@ impl AppState {
                 return false;
             }
             let mut active = self.active_files.lock();
+            let mut dirty_state = self.open_tab_dirty.lock();
+            let mut unsaved_state = self.unsaved_tabs.lock();
+
+            if let Some(unsaved) = unsaved_tabs {
+                if unsaved.is_empty() {
+                    unsaved_state.remove(window_label);
+                } else {
+                    unsaved_state.insert(window_label.to_owned(), unsaved);
+                }
+            }
+            let has_active_unsaved = unsaved_state
+                .get(window_label)
+                .is_some_and(|tabs| tabs.iter().any(|tab| tab.is_active));
+
             let previous = match prepared {
                 Some((map, sole_key)) => {
-                    if map.len() == 1 {
+                    if map.len() == 1 && !has_active_unsaved {
                         if let Some(key) = sole_key {
                             active.insert(window_label.to_owned(), key);
                         }
@@ -268,13 +316,29 @@ impl AppState {
                     {
                         active.remove(window_label);
                     }
+                    if let Some(mut next_dirty) = prepared_dirty {
+                        next_dirty.retain(|key, _| map.contains_key(key));
+                        if next_dirty.is_empty() {
+                            dirty_state.remove(window_label);
+                        } else {
+                            dirty_state.insert(window_label.to_owned(), next_dirty);
+                        }
+                    } else if let Some(existing_dirty) = dirty_state.get_mut(window_label) {
+                        existing_dirty.retain(|key, _| map.contains_key(key));
+                        if existing_dirty.is_empty() {
+                            dirty_state.remove(window_label);
+                        }
+                    }
                     current.insert(window_label.to_owned(), map)
                 }
                 None => {
                     active.remove(window_label);
+                    dirty_state.remove(window_label);
                     current.remove(window_label)
                 }
             };
+            drop(unsaved_state);
+            drop(dirty_state);
             drop(active);
 
             let mut evict_paths = Vec::new();
@@ -327,6 +391,18 @@ impl AppState {
         file: Option<crate::files::models::GrantedPath>,
         seq: Option<u64>,
     ) -> bool {
+        self.set_window_current_file_with_options_and_seq(window_label, file, false, seq)
+    }
+
+    /// Sequence-safe active file setter that optionally preserves background
+    /// `current_files` when switching focus to an unsaved (pathless) tab.
+    pub fn set_window_current_file_with_options_and_seq(
+        &self,
+        window_label: &str,
+        file: Option<crate::files::models::GrantedPath>,
+        preserve_open_files: bool,
+        seq: Option<u64>,
+    ) -> bool {
         let entry = file.map(|granted| {
             let key = simplified_canonical_key(Path::new(&granted.path));
             (key, granted)
@@ -345,9 +421,30 @@ impl AppState {
                 .insert(key, granted);
         } else {
             active.remove(window_label);
-            current.remove(window_label);
+            if !preserve_open_files {
+                current.remove(window_label);
+                self.open_tab_dirty.lock().remove(window_label);
+                self.unsaved_tabs.lock().remove(window_label);
+            }
         }
         true
+    }
+
+    /// Returns the last synced dirty flag for `path_key` in `window_label`, if known.
+    pub fn open_tab_dirty_state(&self, window_label: &str, path_key: &str) -> Option<bool> {
+        self.open_tab_dirty
+            .lock()
+            .get(window_label)
+            .and_then(|map| map.get(path_key).copied())
+    }
+
+    /// Returns a snapshot of unsaved (no-grant) tabs currently open in `window_label`.
+    pub fn unsaved_tabs_for_window(&self, window_label: &str) -> Vec<UnsavedOpenTab> {
+        self.unsaved_tabs
+            .lock()
+            .get(window_label)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Atomically migrates `old_path` to `new_granted` (or removes `old_path`
@@ -394,6 +491,16 @@ impl AppState {
             open_files.remove(key);
         }
         let mut active = self.active_files.lock();
+        let mut dirty_state = self.open_tab_dirty.lock();
+        let migrated_dirty = dirty_state.get_mut(window_label).and_then(|map| {
+            let mut found = None;
+            for key in &matched_keys {
+                if let Some(val) = map.remove(key) {
+                    found = Some(val);
+                }
+            }
+            found
+        });
         let active_matched = active.get(window_label).is_some_and(|active_key| {
             active_key == &old_key
                 || active_key == &old_raw
@@ -401,6 +508,12 @@ impl AppState {
         });
         if let Some((new_key, granted)) = new_entry {
             open_files.insert(new_key.clone(), granted);
+            if let Some(is_dirty) = migrated_dirty {
+                dirty_state
+                    .entry(window_label.to_owned())
+                    .or_default()
+                    .insert(new_key.clone(), is_dirty);
+            }
             if active_matched {
                 active.insert(window_label.to_owned(), new_key);
             }
@@ -410,6 +523,7 @@ impl AppState {
             }
             if open_files.is_empty() {
                 current.remove(window_label);
+                dirty_state.remove(window_label);
             }
         }
         true
@@ -423,6 +537,14 @@ impl AppState {
             if !key.is_empty() {
                 return Some(key);
             }
+        }
+        let has_active_unsaved = self
+            .unsaved_tabs
+            .lock()
+            .get(window_label)
+            .is_some_and(|tabs| tabs.iter().any(|tab| tab.is_active));
+        if has_active_unsaved {
+            return None;
         }
         let current = self.current_files.lock();
         current.get(window_label).and_then(|open_files| {
@@ -446,6 +568,11 @@ impl AppState {
         window_label: &str,
     ) -> Option<crate::files::models::GrantedPath> {
         let active_key = self.active_files.lock().get(window_label).cloned();
+        let has_active_unsaved = self
+            .unsaved_tabs
+            .lock()
+            .get(window_label)
+            .is_some_and(|tabs| tabs.iter().any(|tab| tab.is_active));
         let current = self.current_files.lock();
         let open_files = current.get(window_label)?;
         if let Some(key) = active_key.filter(|key| !key.is_empty()) {
@@ -453,7 +580,7 @@ impl AppState {
                 return Some(granted.clone());
             }
         }
-        if open_files.len() == 1 {
+        if !has_active_unsaved && open_files.len() == 1 {
             return open_files.values().next().cloned();
         }
         None
@@ -678,6 +805,8 @@ impl AppState {
             let mut current = self.current_files.lock();
             self.current_files_seq.lock().remove(window_label);
             self.active_files.lock().remove(window_label);
+            self.open_tab_dirty.lock().remove(window_label);
+            self.unsaved_tabs.lock().remove(window_label);
             let removed = current.remove(window_label);
             let remaining_keys: HashSet<String> = current
                 .values()
