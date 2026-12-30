@@ -32,6 +32,7 @@ import {
   executeWordMenuPasteFallback,
   getNativeClipboardBlockedHtmlImageHint,
   hasBlockedFileProtocolImageInHtml,
+  hasStructuredWordClipboardTextOrHtml,
   type WordClipboardEditorLike,
   type WordClipboardItemLike,
 } from '../src/lightweight-office/editors/word-clipboard'
@@ -954,6 +955,470 @@ async function runAsyncTests() {
           // 5. Production CSP in src-tauri/tauri.conf.json remains strict.
           const tauriConf = readFileSync(path.join(root, 'src-tauri', 'tauri.conf.json'), 'utf8')
           assert.match(tauriConf, /img-src 'self' data: blob:;/)
+        } finally {
+          g.File = prevFile
+        }
+      })
+    },
+  )
+
+  test('hasStructuredWordClipboardTextOrHtml distinguishes structured HTML/text from pure <img> wrappers', () => {
+    assert.equal(
+      hasStructuredWordClipboardTextOrHtml(
+        '<html><head><style>td{border:1px solid #000}</style></head><body><!--StartFragment--><table><tr><td>项目</td><td>100</td></tr></table><!--EndFragment--></body></html>',
+        '项目\t100',
+      ),
+      true,
+    )
+    assert.equal(
+      hasStructuredWordClipboardTextOrHtml('<p>正文段落</p>', '正文段落'),
+      true,
+    )
+    assert.equal(
+      hasStructuredWordClipboardTextOrHtml('<ul><li>条目一</li></ul>', '条目一'),
+      true,
+    )
+    assert.equal(
+      hasStructuredWordClipboardTextOrHtml('', '纯文本与缩略图'),
+      true,
+    )
+    assert.equal(
+      hasStructuredWordClipboardTextOrHtml(
+        '<meta charset="utf-8"><img src="https://example.com/photo.png" alt="photo">',
+        '',
+      ),
+      false,
+    )
+    assert.equal(
+      hasStructuredWordClipboardTextOrHtml(
+        '<html><body><!--StartFragment--><div><img src="file:///C:/tmp/a.png"></div><!--EndFragment--></body></html>',
+        'https://example.com/photo.png',
+      ),
+      false,
+    )
+    assert.equal(
+      hasStructuredWordClipboardTextOrHtml('<p>&nbsp;<img src="https://example.com/a.png"></p>', ''),
+      false,
+    )
+    assert.equal(hasStructuredWordClipboardTextOrHtml('', '   \n\t '), false)
+  })
+
+  await testAsync(
+    'SuperConverter handlePaste routes mixed Excel table HTML + image/png to handleClipboardPaste while preserving pure <img> wrapper image paste',
+    async () => {
+      const jsdomSpec = 'jsdom'
+      const jsdomModule = await import(jsdomSpec) as {
+        JSDOM: new (html: string) => { window: { document: Document; Node: unknown } }
+      }
+      const jsdomInstance = new jsdomModule.JSDOM('<!doctype html><html><body></body></html>')
+      const pngBase64 =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0ioAAAAASUVORK5CYII='
+      const pngBytes = Uint8Array.from(Buffer.from(pngBase64, 'base64'))
+
+      const g = globalThis as Record<string, unknown>
+      const prevDocument = g.document
+      const prevNode = g.Node
+      const prevFileReader = g.FileReader
+      g.document = jsdomInstance.window.document
+      g.Node = jsdomInstance.window.Node
+      class FakeFileReader {
+        result: string | null = null
+        error: Error | null = null
+        onload: (() => void) | null = null
+        onerror: (() => void) | null = null
+        readAsDataURL(file: { type: string }) {
+          queueMicrotask(() => {
+            this.result = `data:${file.type};base64,${pngBase64}`
+            if (this.onload) {
+              this.onload()
+            }
+          })
+        }
+      }
+      g.FileReader = FakeFileReader
+
+      try {
+        const superConverterUrl = pathToFileURL(
+          path.join(root, 'node_modules', 'superdoc', 'dist', 'chunks', 'SuperConverter-SsIUcBUk.es.js'),
+        ).href
+        const mod = await import(superConverterUrl) as {
+          sa: (opts: { editor: unknown; rules: unknown[] }) => {
+            props: {
+              handlePaste: (view: unknown, event: unknown, slice: unknown) => boolean
+            }
+          }
+          Tl: new (spec: Record<string, unknown>) => unknown
+        }
+        const testSchema = new mod.Tl({
+          nodes: {
+            doc: { content: 'block+' },
+            paragraph: {
+              group: 'block',
+              content: 'inline*',
+              parseDOM: [{ tag: 'p' }],
+              toDOM: () => ['p', 0],
+            },
+            table: {
+              group: 'block',
+              content: 'tableRow+',
+              parseDOM: [{ tag: 'table' }],
+              toDOM: () => ['table', ['tbody', 0]],
+            },
+            tableRow: {
+              content: 'tableCell+',
+              parseDOM: [{ tag: 'tr' }],
+              toDOM: () => ['tr', 0],
+            },
+            tableCell: {
+              content: 'block+',
+              parseDOM: [{ tag: 'td' }, { tag: 'th' }],
+              toDOM: () => ['td', 0],
+            },
+            image: {
+              group: 'inline',
+              inline: true,
+              attrs: {
+                src: { default: '' },
+                alt: { default: '' },
+                size: { default: null },
+              },
+              parseDOM: [{ tag: 'img[src]' }],
+              toDOM: () => ['img'],
+            },
+            text: { group: 'inline' },
+          },
+          marks: {},
+        })
+
+        const dispatchedDocs: Array<{ kind: 'rich' | 'image'; textContent?: string; attrs?: Record<string, unknown> }> = []
+        const rejectedEvents: Array<{ reason?: string }> = []
+        const dom = {
+          dispatchEvent(event: Event) {
+            if (event.type === WORD_CLIPBOARD_IMAGE_REJECTED_EVENT) {
+              const detail = (event as CustomEvent<{ reason?: string }>).detail
+              rejectedEvents.push(detail)
+            }
+            return true
+          },
+        }
+        const view = {
+          dom,
+          isDestroyed: false,
+          state: {
+            schema: testSchema,
+            get tr() {
+              return {
+                doc: { descendants: () => {} },
+                replaceSelectionWith(node: { type?: { name?: string }; attrs?: Record<string, unknown>; textContent?: string }) {
+                  const isImage = node?.type?.name === 'image'
+                  const record = {
+                    doc: {
+                      descendants: () => {},
+                      textContent: node?.textContent ?? '',
+                    },
+                    __kind: isImage ? ('image' as const) : ('rich' as const),
+                    __textContent: node?.textContent ?? '',
+                    __attrs: node?.attrs,
+                    scrollIntoView() {
+                      return this
+                    },
+                  }
+                  return record
+                },
+              }
+            },
+          },
+          dispatch(tr: { __kind: 'rich' | 'image'; __textContent?: string; __attrs?: Record<string, unknown> }) {
+            dispatchedDocs.push({
+              kind: tr.__kind,
+              textContent: tr.__textContent,
+              attrs: tr.__attrs,
+            })
+          },
+        }
+        const editor = {
+          isDestroyed: false,
+          options: { mode: 'docx' },
+          converter: { convertedXml: true },
+          schema: testSchema,
+          view,
+        }
+        const plugin = mod.sa({ editor, rules: [] })
+        const emptySlice = { content: { content: [] } }
+
+        // 1. Mixed Excel/Office table HTML + text/plain + preview PNG + invalid SVG -> goes to handleClipboardPaste, 0 images, 0 rejections.
+        const excelMixedHtml =
+          '<html xmlns:o="urn:schemas-microsoft-com:office:office"><body><!--StartFragment--><table><tr><td><p class="MsoNormal">产品</p></td><td><p class="MsoNormal">销量</p></td></tr><tr><td><p class="MsoNormal">A1</p></td><td><p class="MsoNormal">42</p></td></tr></table><!--EndFragment--></body></html>'
+        const excelPlainText = '产品\t销量\nA1\t42'
+        const previewPng = { name: 'excel-preview.png', type: 'image/png', size: pngBytes.byteLength }
+        const previewSvg = { name: 'excel-preview.svg', type: 'image/svg+xml', size: 128 }
+        const mixedHandled = plugin.props.handlePaste(
+          view,
+          {
+            clipboardData: {
+              getData(type: string) {
+                if (type === 'text/html') {
+                  return excelMixedHtml
+                }
+                if (type === 'text/plain') {
+                  return excelPlainText
+                }
+                return ''
+              },
+              files: [previewPng, previewSvg],
+            },
+          },
+          emptySlice,
+        )
+        assert.equal(mixedHandled, true)
+        await new Promise<void>((resolve) => setTimeout(resolve, 15))
+        assert.equal(dispatchedDocs.length, 1)
+        assert.equal(dispatchedDocs[0].kind, 'rich')
+        assert.match(dispatchedDocs[0].textContent ?? '', /产品/)
+        assert.match(dispatchedDocs[0].textContent ?? '', /42/)
+        assert.equal(rejectedEvents.length, 0)
+
+        // 2. Browser "Copy image" pure <img> wrapper HTML + image/png in clipboard.files -> goes to handleClipboardImagePaste.
+        const imgWrapperHtml = '<meta charset="utf-8"><img src="https://example.com/copy.png" alt="copy">'
+        const imgFilesHandled = plugin.props.handlePaste(
+          view,
+          {
+            clipboardData: {
+              getData(type: string) {
+                if (type === 'text/html') {
+                  return imgWrapperHtml
+                }
+                return ''
+              },
+              files: [{ name: 'copy.png', type: 'image/png', size: pngBytes.byteLength }],
+            },
+          },
+          emptySlice,
+        )
+        assert.equal(imgFilesHandled, true)
+        await new Promise<void>((resolve) => setTimeout(resolve, 15))
+        assert.equal(dispatchedDocs.length, 2)
+        assert.equal(dispatchedDocs[1].kind, 'image')
+        assert.equal(dispatchedDocs[1].attrs?.src, `data:image/png;base64,${pngBase64}`)
+
+        // 3. Browser pure <img> wrapper HTML + image/png only in clipboard.items fallback -> still inserts image.
+        const imgItemsHandled = plugin.props.handlePaste(
+          view,
+          {
+            clipboardData: {
+              getData(type: string) {
+                if (type === 'text/html') {
+                  return '<html><body><!--StartFragment--><img src="https://example.com/item.png"><!--EndFragment--></body></html>'
+                }
+                return ''
+              },
+              files: [],
+              items: [
+                {
+                  kind: 'file',
+                  type: 'image/png',
+                  getAsFile() {
+                    return { name: 'item.png', type: 'image/png', size: pngBytes.byteLength }
+                  },
+                },
+              ],
+            },
+          },
+          emptySlice,
+        )
+        assert.equal(imgItemsHandled, true)
+        await new Promise<void>((resolve) => setTimeout(resolve, 15))
+        assert.equal(dispatchedDocs.length, 3)
+        assert.equal(dispatchedDocs[2].kind, 'image')
+        assert.equal(dispatchedDocs[2].attrs?.src, `data:image/png;base64,${pngBase64}`)
+        assert.equal(rejectedEvents.length, 0)
+      } finally {
+        if (prevDocument === undefined) {
+          delete g.document
+        } else {
+          g.document = prevDocument
+        }
+        if (prevNode === undefined) {
+          delete g.Node
+        } else {
+          g.Node = prevNode
+        }
+        if (prevFileReader === undefined) {
+          delete g.FileReader
+        } else {
+          g.FileReader = prevFileReader
+        }
+      }
+    },
+  )
+
+  await testAsync(
+    'executeWordMenuPasteFallback strips accompanying images for mixed structured HTML/text, preserves file:/// CSP hint, and keeps pure <img> wrapper images',
+    async () => {
+      await withFakeClipboardGlobals(async () => {
+        const g = globalThis as Record<string, unknown>
+        const prevFile = g.File
+        g.File = class SizedFakeFile {
+          readonly name: string
+          readonly type: string
+          readonly size: number
+          constructor(parts: Array<{ size?: number }>, name: string, opts?: { type?: string }) {
+            this.name = name
+            this.type = opts?.type ?? ''
+            this.size = parts.reduce((sum, part) => sum + (part?.size ?? 0), 0)
+          }
+        }
+
+        try {
+          const mock = createMockEditor()
+          let docState = { id: 1 }
+          const capturedEvents: Array<{ html: string; text: string; fileCount: number }> = []
+          const dom = {
+            dispatchEvent(event: {
+              preventDefault(): void
+              clipboardData?: { getData(type: string): string; files: unknown[] }
+            }) {
+              capturedEvents.push({
+                html: event.clipboardData?.getData('text/html') ?? '',
+                text: event.clipboardData?.getData('text/plain') ?? '',
+                fileCount: event.clipboardData?.files.length ?? 0,
+              })
+              event.preventDefault()
+              docState = { id: docState.id + 1 }
+              return false
+            },
+          }
+          const editor: WordClipboardEditorLike = {
+            ...(mock.editor as unknown as WordClipboardEditorLike),
+            state: {
+              ...(mock.editor.state as unknown as NonNullable<WordClipboardEditorLike['state']>),
+              get doc() {
+                return docState
+              },
+            },
+            view: {
+              ...(mock.editor.view as unknown as NonNullable<WordClipboardEditorLike['view']>),
+              dom: dom as unknown as HTMLElement,
+              state: {
+                ...(mock.editor.state as unknown as NonNullable<WordClipboardEditorLike['state']>),
+                get doc() {
+                  return docState
+                },
+              },
+            },
+          }
+
+          const makeMixedItem = (
+            entries: Record<string, string>,
+            images: Array<{ mime: string; size: number }>,
+          ): WordClipboardItemLike => {
+            const imageTypes = images.map((entry) => entry.mime)
+            return {
+              types: [...Object.keys(entries), ...imageTypes],
+              async getType(type: string): Promise<Blob> {
+                const img = images.find((entry) => entry.mime === type)
+                if (img) {
+                  return {
+                    size: img.size,
+                    type: img.mime,
+                    text: async () => '',
+                  } as unknown as Blob
+                }
+                const value = entries[type] ?? ''
+                return { text: async () => value } as unknown as Blob
+              },
+            }
+          }
+
+          // 1. Mixed Excel table HTML + text/plain + preview PNG + oversized image -> 0 files injected, 0 false-positive hints.
+          const mixedHtml = '<table><tr><td>部门</td><td>预算</td></tr><tr><td>研发</td><td>120</td></tr></table>'
+          const mixedText = '部门\t预算\n研发\t120'
+          const mixedHints: string[] = []
+          const mixedRes = await executeWordMenuPasteFallback({
+            hint: '请按 Ctrl+V 粘贴',
+            isCurrent: () => true,
+            getEditor: () => editor,
+            armDirtyTracking: () => {},
+            focusEditor: () => {},
+            onHint: (msg) => mixedHints.push(msg),
+            readClipboardItems: async () => [
+              makeMixedItem(
+                { 'text/html': mixedHtml, 'text/plain': mixedText },
+                [
+                  { mime: 'image/png', size: 1024 },
+                  { mime: 'image/svg+xml', size: 256 },
+                ],
+              ),
+            ],
+            readPlainText: async () => ({ ok: true, text: mixedText }),
+          })
+          assert.equal(mixedRes, true)
+          assert.deepEqual(mixedHints, [])
+          assert.equal(capturedEvents.length, 1)
+          assert.equal(capturedEvents[0].html, mixedHtml)
+          assert.equal(capturedEvents[0].text, mixedText)
+          assert.equal(capturedEvents[0].fileCount, 0)
+
+          // 2. Structured HTML with file:/// image + valid PNG -> still reports CSP hint in both native helper and menu fallback.
+          const mixedFileUriHtml = '<p>说明文字<img src="file:///C:/Temp/clip_001.png"></p>'
+          assert.equal(
+            getNativeClipboardBlockedHtmlImageHint({
+              getData: (type: string) => {
+                if (type === 'text/html') {
+                  return mixedFileUriHtml
+                }
+                if (type === 'text/plain') {
+                  return '说明文字'
+                }
+                return ''
+              },
+              files: [{ type: 'image/png', size: 1024 }] as unknown as FileList,
+            } as unknown as DataTransfer),
+            WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT,
+          )
+          const fileUriHints: string[] = []
+          const fileUriRes = await executeWordMenuPasteFallback({
+            hint: '请按 Ctrl+V 粘贴',
+            isCurrent: () => true,
+            getEditor: () => editor,
+            armDirtyTracking: () => {},
+            focusEditor: () => {},
+            onHint: (msg) => fileUriHints.push(msg),
+            readClipboardItems: async () => [
+              makeMixedItem(
+                { 'text/html': mixedFileUriHtml, 'text/plain': '说明文字' },
+                [{ mime: 'image/png', size: 1024 }],
+              ),
+            ],
+            readPlainText: async () => ({ ok: true, text: '说明文字' }),
+          })
+          assert.equal(fileUriRes, true)
+          assert.deepEqual(fileUriHints, [WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT])
+          assert.equal(capturedEvents.length, 2)
+          assert.equal(capturedEvents[1].fileCount, 0)
+
+          // 3. Pure <img> wrapper HTML + valid PNG -> keeps image file in synthetic paste event.
+          const imgOnlyHtml = '<meta charset="utf-8"><img src="https://example.com/chart.png">'
+          const imgOnlyHints: string[] = []
+          const imgOnlyRes = await executeWordMenuPasteFallback({
+            hint: '请按 Ctrl+V 粘贴',
+            isCurrent: () => true,
+            getEditor: () => editor,
+            armDirtyTracking: () => {},
+            focusEditor: () => {},
+            onHint: (msg) => imgOnlyHints.push(msg),
+            readClipboardItems: async () => [
+              makeMixedItem(
+                { 'text/html': imgOnlyHtml },
+                [{ mime: 'image/png', size: 2048 }],
+              ),
+            ],
+            readPlainText: async () => ({ ok: true, text: '' }),
+          })
+          assert.equal(imgOnlyRes, true)
+          assert.deepEqual(imgOnlyHints, [])
+          assert.equal(capturedEvents.length, 3)
+          assert.equal(capturedEvents[2].fileCount, 1)
         } finally {
           g.File = prevFile
         }

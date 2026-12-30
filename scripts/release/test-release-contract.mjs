@@ -301,6 +301,17 @@ try {
       'browser must be installed before the Playwright steps that use it in each CI job',
     )
   }
+  const ciGeneratedJobs = ciJobBlocks.filter((job) => /npm run check:generated\b/.test(job))
+  assert.ok(ciGeneratedJobs.length >= 1, 'ci.yml must run npm run check:generated')
+  for (const job of ciGeneratedJobs) {
+    const rustToolchain = job.indexOf('dtolnay/rust-toolchain@')
+    const gtkDeps = job.indexOf('libgtk-3-dev')
+    const checkGenerated = job.indexOf('npm run check:generated')
+    assert.ok(
+      rustToolchain >= 0 && gtkDeps >= 0 && rustToolchain < checkGenerated && gtkDeps < checkGenerated,
+      'npm run check:generated runs cargo export_bindings and must run in a job with Rust toolchain and Tauri system dependencies installed',
+    )
+  }
   const verifyGateJob = ciJobBlocks.find((job) => /^  verify:\s*$/m.test(job))
   assert.ok(verifyGateJob, 'ci.yml must keep the aggregate verify gate job')
   for (const requiredJob of ['verify-frontend-checks', 'verify-rust', 'verify-web-build-smoke', 'verify-e2e']) {
