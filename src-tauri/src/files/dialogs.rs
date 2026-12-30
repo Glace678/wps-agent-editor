@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use tauri::AppHandle;
+use tauri::{Manager, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 
 use crate::error::{codes, AppResult};
@@ -10,9 +10,12 @@ use super::{
     models::{FileDialogKind, SaveFileFilter},
 };
 
-pub fn select_folder(app: &AppHandle) -> AppResult<Option<PathBuf>> {
-    app.dialog()
+pub fn select_folder(window: &WebviewWindow) -> AppResult<Option<PathBuf>> {
+    window
+        .app_handle()
+        .dialog()
         .file()
+        .set_parent(window)
         .set_title("Select folder")
         .blocking_pick_folder()
         .map(file_path_to_path)
@@ -27,8 +30,13 @@ const SUPPORTED_FILE_EXTENSIONS: &[&str] = &[
     "css", "xml", "yaml", "yml", "toml", "sh", "ps1", "bat",
 ];
 
-pub fn select_file(app: &AppHandle, kind: FileDialogKind) -> AppResult<Option<PathBuf>> {
-    let dialog = app.dialog().file().set_title("Open file");
+pub fn select_file(window: &WebviewWindow, kind: FileDialogKind) -> AppResult<Option<PathBuf>> {
+    let dialog = window
+        .app_handle()
+        .dialog()
+        .file()
+        .set_parent(window)
+        .set_title("Open file");
     let dialog = match kind {
         FileDialogKind::Text => {
             dialog.add_filter("Text", &["txt", "md", "markdown", "json", "log"])
@@ -44,9 +52,12 @@ pub fn select_file(app: &AppHandle, kind: FileDialogKind) -> AppResult<Option<Pa
         .transpose()
 }
 
-pub fn select_attachments(app: &AppHandle) -> AppResult<Vec<PathBuf>> {
-    app.dialog()
+pub fn select_attachments(window: &WebviewWindow) -> AppResult<Vec<PathBuf>> {
+    window
+        .app_handle()
+        .dialog()
         .file()
+        .set_parent(window)
         .set_title("Select attachments")
         .add_filter("All files", &["*"])
         .blocking_pick_files()
@@ -231,12 +242,17 @@ pub fn resolve_save_file_filters(
 }
 
 pub fn select_save_file(
-    app: &AppHandle,
+    window: &WebviewWindow,
     default_name: Option<&str>,
     filters: Option<&[SaveFileFilter]>,
 ) -> AppResult<Option<PathBuf>> {
     let resolved_filters = resolve_save_file_filters(default_name, filters);
-    let mut dialog = app.dialog().file().set_title("Save file");
+    let mut dialog = window
+        .app_handle()
+        .dialog()
+        .file()
+        .set_parent(window)
+        .set_title("Save file");
     for filter in &resolved_filters {
         let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
         dialog = dialog.add_filter(&filter.name, &extensions);

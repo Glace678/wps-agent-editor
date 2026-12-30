@@ -17,6 +17,11 @@ import {
   buildNativeMenuAccelerators,
   chordToNativeAccelerator,
 } from '../src/lib/office-shortcuts/native-menu-sync'
+import {
+  desktopApi,
+  hasActiveNativeFileDialog,
+} from '../src/platform/desktop'
+import { configureTauriBindings } from '../src/platform/transport'
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -51,6 +56,8 @@ function setupDomEnv(html = '<div id="host"></div>') {
 }
 
 let passed = 0
+const asyncTests: Array<() => Promise<void>> = []
+
 function test(name: string, fn: () => void) {
   try {
     fn()
@@ -61,6 +68,20 @@ function test(name: string, fn: () => void) {
     console.error(err)
     process.exitCode = 1
   }
+}
+
+function asyncTest(name: string, fn: () => Promise<void>) {
+  asyncTests.push(async () => {
+    try {
+      await fn()
+      console.log(`PASS  ${name}`)
+      passed += 1
+    } catch (err) {
+      console.error(`FAIL  ${name}`)
+      console.error(err)
+      process.exitCode = 1
+    }
+  })
 }
 
 test('shouldIgnoreNativeMenuAction returns false safely when document is unavailable', () => {
@@ -223,6 +244,97 @@ test('App.tsx and AgentSidebar.tsx guard all non-lifecycle native menu listeners
   assert.match(sidebarSrc, /runMultiAgent\s*=\s*\(\)\s*=>\s*\{\s*if\s*\(\s*shouldIgnoreNativeMenuAction\(\)\s*\)\s*return/)
 })
 
-if (!process.exitCode) {
-  console.log(`ALL ${passed} native menu guard & accelerator sync tests passed`)
+asyncTest('shouldIgnoreNativeMenuAction blocks while selectFile/selectFolder/selectAttachments/selectSaveFile are pending and resets on resolve or reject', async () => {
+  type Deferred = {
+    resolve: (value: unknown) => void
+    reject: (reason?: unknown) => void
+  }
+
+  const dialogCases: Array<{
+    name: string
+    invoke: () => Promise<unknown>
+    resolvedValue: unknown
+  }> = [
+    {
+      name: 'selectFile',
+      invoke: () => desktopApi.files.selectFile('all'),
+      resolvedValue: null,
+    },
+    {
+      name: 'selectFolder',
+      invoke: () => desktopApi.files.selectFolder(),
+      resolvedValue: null,
+    },
+    {
+      name: 'selectAttachments',
+      invoke: () => desktopApi.files.selectAttachments(),
+      resolvedValue: [],
+    },
+    {
+      name: 'selectSaveFile',
+      invoke: () => desktopApi.files.selectSaveFile('report.docx'),
+      resolvedValue: null,
+    },
+  ]
+
+  try {
+    for (const dialogCase of dialogCases) {
+      let deferred: Deferred | undefined
+      configureTauriBindings({
+        invoke: <T>() => new Promise<T>((resolve, reject) => {
+          deferred = {
+            resolve: (value) => resolve(value as T),
+            reject,
+          }
+        }),
+      })
+
+      assert.equal(hasActiveNativeFileDialog(), false, `${dialogCase.name}: idle before resolve case`)
+      assert.equal(shouldIgnoreNativeMenuAction(), false, `${dialogCase.name}: menu enabled before resolve case`)
+
+      const pendingResolve = dialogCase.invoke()
+      assert.equal(hasActiveNativeFileDialog(), true, `${dialogCase.name}: active while pending`)
+      assert.equal(shouldIgnoreNativeMenuAction(), true, `${dialogCase.name}: menu ignored while pending`)
+
+      deferred?.resolve(dialogCase.resolvedValue)
+      await pendingResolve
+      assert.equal(hasActiveNativeFileDialog(), false, `${dialogCase.name}: inactive after resolve`)
+      assert.equal(shouldIgnoreNativeMenuAction(), false, `${dialogCase.name}: menu re-enabled after resolve`)
+
+      let rejectDeferred: Deferred | undefined
+      configureTauriBindings({
+        invoke: <T>() => new Promise<T>((resolve, reject) => {
+          rejectDeferred = {
+            resolve: (value) => resolve(value as T),
+            reject,
+          }
+        }),
+      })
+
+      const pendingReject = dialogCase.invoke()
+      assert.equal(hasActiveNativeFileDialog(), true, `${dialogCase.name}: active while pending before reject`)
+      assert.equal(shouldIgnoreNativeMenuAction(), true, `${dialogCase.name}: menu ignored before reject`)
+
+      rejectDeferred?.reject(new Error(`${dialogCase.name} failed`))
+      await assert.rejects(pendingReject)
+      assert.equal(hasActiveNativeFileDialog(), false, `${dialogCase.name}: inactive after reject`)
+      assert.equal(shouldIgnoreNativeMenuAction(), false, `${dialogCase.name}: menu re-enabled after reject`)
+    }
+  } finally {
+    configureTauriBindings(undefined)
+  }
+})
+
+async function runAllAsyncTests(): Promise<void> {
+  for (const runAsyncTest of asyncTests) {
+    await runAsyncTest()
+  }
+  if (!process.exitCode) {
+    console.log(`ALL ${passed} native menu guard & accelerator sync tests passed`)
+  }
 }
+
+runAllAsyncTests().catch((err: unknown) => {
+  console.error(err)
+  process.exitCode = 1
+})

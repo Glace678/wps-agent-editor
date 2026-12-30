@@ -1,3 +1,4 @@
+import { hasActiveNativeFileDialog } from '../platform/desktop'
 import { isDocumentImeComposing } from './ime'
 import { hasActiveModalDialog } from './office-shortcuts/useGlobalOfficeShortcutListener'
 
@@ -12,7 +13,9 @@ export function isShortcutRecorderFocused(
   doc: Document | null | undefined = typeof document !== 'undefined' ? document : null,
 ): boolean {
   const active = doc?.activeElement
-  if (!active || typeof (active as Element).closest !== 'function') return false
+  if (!active || typeof (active as Element).closest !== 'function') {
+    return false
+  }
   return Boolean((active as Element).closest('[data-shortcut-recorder]'))
 }
 
@@ -22,8 +25,17 @@ export function isShortcutRecorderFocused(
  * own dedicated `useNativeCloseGuard` path and are unaffected.
  */
 export function shouldIgnoreNativeMenuAction(): boolean {
-  if (hasActiveModalDialog()) return true
-  if (isShortcutRecorderFocused()) return true
-  if (isDocumentImeComposing()) return true
+  if (hasActiveModalDialog()) {
+    return true
+  }
+  if (hasActiveNativeFileDialog()) {
+    return true
+  }
+  if (isShortcutRecorderFocused()) {
+    return true
+  }
+  if (isDocumentImeComposing()) {
+    return true
+  }
   return false
 }
