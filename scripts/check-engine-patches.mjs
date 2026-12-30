@@ -10,21 +10,7 @@ import { runFortuneCoreParityCheck } from './sync-fortune-core-cjs.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
-const failures = []
-function check(condition, message) {
-  if (!condition) failures.push(message)
-}
-
-function readText(target) {
-  return readFileSync(target, 'utf8').replace(/\r\n/g, '\n')
-}
-function installedVersion(packageDir) {
-  const manifest = JSON.parse(readText(path.join(root, 'node_modules', packageDir, 'package.json')))
-  return manifest.version
-}
-
-// 1. Committed patch artifacts exist.
-const committedPatches = [
+export const COMMITTED_PATCHES = [
   'patches/@aiden0z+pptx-renderer+1.2.4.patch',
   'patches/@formulajs+formulajs+2.9.3.patch',
   'patches/@fortune-sheet+core+1.0.4.patch',
@@ -32,10 +18,102 @@ const committedPatches = [
   'patches/@fortune-sheet+react+1.0.4.patch',
   'patches/superdoc+1.44.0.patch',
 ]
-for (const patchFile of committedPatches) {
-  check(existsSync(path.join(root, patchFile)), `missing committed engine patch: ${patchFile}`)
+
+function readText(target) {
+  return readFileSync(target, 'utf8').replace(/\r\n/g, '\n')
 }
-const patchesDir = path.join(root, 'patches')
+
+export function normalizeRelPath(relPath) {
+  const posix = String(relPath).replace(/\\/g, '/')
+  if (posix.startsWith('./')) {
+    return posix.slice(2)
+  }
+  return posix
+}
+
+export function parseDiffGitTargets(patchText) {
+  const targets = new Set()
+  const lines = patchText.replace(/\r\n/g, '\n').split('\n')
+  for (const line of lines) {
+    if (!line.startsWith('diff --git ')) {
+      continue
+    }
+    const quotedMatch = /^diff --git "a\/([^"]+)" "b\/([^"]+)"$/.exec(line)
+    if (quotedMatch) {
+      targets.add(normalizeRelPath(quotedMatch[2]))
+      continue
+    }
+    const unquotedMatch = /^diff --git a\/(\S+) b\/(\S+)$/.exec(line)
+    if (unquotedMatch) {
+      targets.add(normalizeRelPath(unquotedMatch[2]))
+      continue
+    }
+    const rest = line.slice('diff --git '.length)
+    const splitIdx = rest.indexOf(' b/')
+    if (rest.startsWith('a/') && splitIdx > 2) {
+      targets.add(normalizeRelPath(rest.slice(splitIdx + 3)))
+    }
+  }
+  return [...targets].sort()
+}
+
+export function collectPatchedTargets(baseDir, patchFiles) {
+  const targets = new Set()
+  for (const patchFile of patchFiles) {
+    const fullPath = path.join(baseDir, patchFile)
+    if (!existsSync(fullPath)) {
+      continue
+    }
+    for (const target of parseDiffGitTargets(readText(fullPath))) {
+      targets.add(target)
+    }
+  }
+  return [...targets].sort()
+}
+
+export function findUncoveredPatchedTargets(patchedTargets, checkedTargets) {
+  const checkedSet = new Set()
+  for (const checked of checkedTargets) {
+    checkedSet.add(normalizeRelPath(checked))
+  }
+  const uncovered = []
+  for (const target of patchedTargets) {
+    const normalized = normalizeRelPath(target)
+    if (!checkedSet.has(normalized)) {
+      uncovered.push(normalized)
+    }
+  }
+  return uncovered.sort()
+}
+
+export function runEnginePatchVerification(baseDir = root) {
+const failures = []
+function check(condition, message) {
+  if (!condition) {
+    failures.push(message)
+  }
+}
+
+const checkedTargets = new Set()
+function recordCheckedTarget(relPath) {
+  checkedTargets.add(normalizeRelPath(relPath))
+}
+function readCheckedTarget(absPath) {
+  recordCheckedTarget(path.relative(baseDir, absPath))
+  return existsSync(absPath) ? readText(absPath) : ''
+}
+
+function installedVersion(packageDir) {
+  const manifest = JSON.parse(readText(path.join(baseDir, 'node_modules', packageDir, 'package.json')))
+  return manifest.version
+}
+
+// 1. Committed patch artifacts exist.
+const committedPatches = COMMITTED_PATCHES
+for (const patchFile of committedPatches) {
+  check(existsSync(path.join(baseDir, patchFile)), `missing committed engine patch: ${patchFile}`)
+}
+const patchesDir = path.join(baseDir, 'patches')
 const committedPatchSet = new Set(committedPatches)
 const discoveredPatches = existsSync(patchesDir)
   ? readdirSync(patchesDir)
@@ -82,14 +160,14 @@ check(
 
 // 3. Patched markers are present in installed artifacts. If node_modules is
 //    pristine here, postinstall was skipped or patch application failed.
-const pptxDist = path.join(root, 'node_modules', '@aiden0z', 'pptx-renderer', 'dist')
+const pptxDist = path.join(baseDir, 'node_modules', '@aiden0z', 'pptx-renderer', 'dist')
 for (const file of [
   'aiden0z-pptx-renderer.es.js',
   'aiden0z-pptx-renderer.browser.es.js',
   'aiden0z-pptx-renderer.cjs',
 ]) {
   const target = path.join(pptxDist, file)
-  const source = existsSync(target) ? readText(target) : ''
+  const source = readCheckedTarget(target)
   check(
     source.includes('masterPhLevel')
       && source.includes('class PptxMediaLruManager')
@@ -113,18 +191,10 @@ for (const file of [
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
 }
-const pptxEsmSource = existsSync(path.join(pptxDist, 'aiden0z-pptx-renderer.es.js'))
-  ? readText(path.join(pptxDist, 'aiden0z-pptx-renderer.es.js'))
-  : ''
-const pptxCjsSource = existsSync(path.join(pptxDist, 'aiden0z-pptx-renderer.cjs'))
-  ? readText(path.join(pptxDist, 'aiden0z-pptx-renderer.cjs'))
-  : ''
-const pptxEchartsLoaderSource = existsSync(path.join(pptxDist, 'echarts-loader.es.js'))
-  ? readText(path.join(pptxDist, 'echarts-loader.es.js'))
-  : ''
-const pptxEchartsRuntimeSource = existsSync(path.join(pptxDist, 'echarts-runtime.es.js'))
-  ? readText(path.join(pptxDist, 'echarts-runtime.es.js'))
-  : ''
+const pptxEsmSource = readCheckedTarget(path.join(pptxDist, 'aiden0z-pptx-renderer.es.js'))
+const pptxCjsSource = readCheckedTarget(path.join(pptxDist, 'aiden0z-pptx-renderer.cjs'))
+const pptxEchartsLoaderSource = readCheckedTarget(path.join(pptxDist, 'echarts-loader.es.js'))
+const pptxEchartsRuntimeSource = readCheckedTarget(path.join(pptxDist, 'echarts-runtime.es.js'))
 check(
   pptxEsmSource.includes('import { loadEchartsRuntime } from "./echarts-loader.es.js";')
     && !pptxEsmSource.includes('from "echarts/core"')
@@ -162,7 +232,7 @@ check(
   'pptx-renderer ECharts runtime registration missing from dist/echarts-runtime.es.js',
 )
 const pptxViewerTypesTarget = path.join(pptxDist, 'types', 'core', 'Viewer.d.ts')
-const pptxViewerTypesSource = existsSync(pptxViewerTypesTarget) ? readText(pptxViewerTypesTarget) : ''
+const pptxViewerTypesSource = readCheckedTarget(pptxViewerTypesTarget)
 check(
   pptxViewerTypesSource.includes('maxMediaCacheBytes?: number;')
     && pptxViewerTypesSource.includes('export interface MediaCacheSnapshot')
@@ -174,7 +244,7 @@ check(
 )
 for (const typeFile of ['index.d.ts', 'index.d.cts']) {
   const typeTarget = path.join(pptxDist, 'types', typeFile)
-  const typeSource = existsSync(typeTarget) ? readText(typeTarget) : ''
+  const typeSource = readCheckedTarget(typeTarget)
   check(
     typeSource.includes('MediaCacheSnapshot')
       && typeSource.includes('EvictMediaCacheOptions')
@@ -182,8 +252,21 @@ for (const typeFile of ['index.d.ts', 'index.d.cts']) {
     `pptx-renderer patch markers missing from dist/types/${typeFile}`,
   )
 }
+const pptxPresentationTypesTarget = path.join(pptxDist, 'types', 'model', 'Presentation.d.ts')
+const pptxPresentationTypesSource = readCheckedTarget(pptxPresentationTypesTarget)
+check(
+  pptxPresentationTypesSource.includes('layoutThemes?: Map<string, ThemeData>;')
+    && pptxPresentationTypesSource.includes('slideThemes?: Map<string, ThemeData>;'),
+  'pptx-renderer patch markers missing from dist/types/model/Presentation.d.ts',
+)
+const pptxSlideTypesTarget = path.join(pptxDist, 'types', 'model', 'Slide.d.ts')
+const pptxSlideTypesSource = readCheckedTarget(pptxSlideTypesTarget)
+check(
+  pptxSlideTypesSource.includes('colorMapOverride?: Map<string, string>;'),
+  'pptx-renderer patch markers missing from dist/types/model/Slide.d.ts',
+)
 
-const chunksDir = path.join(root, 'node_modules', 'superdoc', 'dist', 'chunks')
+const chunksDir = path.join(baseDir, 'node_modules', 'superdoc', 'dist', 'chunks')
 const layoutChunks = existsSync(chunksDir)
   ? readdirSync(chunksDir).filter((name) => /^src-.*\.(?:es\.js|cjs)$/.test(name)).sort()
   : []
@@ -192,7 +275,7 @@ check(
   `expected one ESM and one CJS superdoc layout chunk, found ${layoutChunks.length}`,
 )
 for (const chunk of layoutChunks) {
-  const source = readText(path.join(chunksDir, chunk))
+  const source = readCheckedTarget(path.join(chunksDir, chunk))
   check(
     source.includes('#isSemanticFlowMode')
       && source.includes('assignInitialBlockNodeMetadata')
@@ -306,7 +389,7 @@ check(
   `expected one ESM and one CJS superdoc DocxZipper chunk, found ${docxZipperChunks.length}`,
 )
 for (const chunk of docxZipperChunks) {
-  const source = readText(path.join(chunksDir, chunk))
+  const source = readCheckedTarget(path.join(chunksDir, chunk))
   check(
     source.includes('static revokeMediaUrls(media)')
       && source.includes('this._objectUrls = new Set();')
@@ -332,7 +415,7 @@ check(
   `expected one ESM and one CJS superdoc SuperConverter chunk, found ${converterChunks.length}`,
 )
 for (const chunk of converterChunks) {
-  const source = readText(path.join(chunksDir, chunk))
+  const source = readCheckedTarget(path.join(chunksDir, chunk))
   check(
     source.includes('if (view.composing || event?.isComposing || event?.keyCode === 229) return true;')
       && source.includes('case "left":\n\t\tcase "right": return value;')
@@ -403,10 +486,12 @@ for (const chunk of converterChunks) {
   )
 }
 
-const wordAppChunks = readdirSync(chunksDir).filter((name) => /^create-theme-.*\.(?:es\.js|cjs)$/.test(name))
+const wordAppChunks = existsSync(chunksDir)
+  ? readdirSync(chunksDir).filter((name) => /^create-theme-.*\.(?:es\.js|cjs)$/.test(name)).sort()
+  : []
 check(wordAppChunks.length === 2, 'expected both ESM and CommonJS Word lifecycle chunks')
 for (const name of wordAppChunks) {
-  const source = readText(path.join(chunksDir, name))
+  const source = readCheckedTarget(path.join(chunksDir, name))
   check(
     source.includes('getWpsPiniaDescriptor(queue[i])') && source.includes('Do not retain a closed editor')
       && source.includes('if (activePinia === pinia) setActivePinia(undefined);')
@@ -423,7 +508,28 @@ for (const name of wordAppChunks) {
     'SuperDoc progressive pagination forwarding missing from ' + name,
   )
 }
-const superdocPatchPath = path.join(root, 'patches', 'superdoc+1.44.0.patch')
+const headlessToolbarChunks = existsSync(chunksDir)
+  ? readdirSync(chunksDir)
+      .filter((name) => /^create-headless-toolbar-.*\.(?:es\.js|cjs)$/.test(name))
+      .sort()
+  : []
+const hasHeadlessToolbarEsm = headlessToolbarChunks.some((name) => name.endsWith('.es.js'))
+const hasHeadlessToolbarCjs = headlessToolbarChunks.some((name) => name.endsWith('.cjs'))
+check(
+  headlessToolbarChunks.length === 2 && hasHeadlessToolbarEsm && hasHeadlessToolbarCjs,
+  `expected one ESM and one CJS superdoc create-headless-toolbar chunk, found ${headlessToolbarChunks.length}`,
+)
+for (const name of headlessToolbarChunks) {
+  const source = readCheckedTarget(path.join(chunksDir, name))
+  check(
+    source.includes('revokeObjectUrl')
+      && source.includes('URL.revokeObjectURL(objectUrl)')
+      && source.includes('URL.createObjectURL(fileData)')
+      && source.includes('img.src = objectUrl ?? fileData;'),
+    `superdoc create-headless-toolbar ObjectURL cleanup markers missing from ${name}`,
+  )
+}
+const superdocPatchPath = path.join(baseDir, 'patches', 'superdoc+1.44.0.patch')
 if (existsSync(superdocPatchPath)) {
   const superdocPatchSource = readText(superdocPatchPath)
   check(
@@ -432,24 +538,29 @@ if (existsSync(superdocPatchPath)) {
   )
 }
 function findFilesReferencing(dir, needle, results = []) {
-  if (!existsSync(dir)) return results
+  if (!existsSync(dir)) {
+    return results
+  }
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const fullPath = path.join(dir, entry.name)
-    if (entry.isDirectory()) findFilesReferencing(fullPath, needle, results)
-    else if (entry.isFile() && readText(fullPath).includes(needle)) results.push(path.relative(root, fullPath))
+    if (entry.isDirectory()) {
+      findFilesReferencing(fullPath, needle, results)
+    } else if (entry.isFile() && readText(fullPath).includes(needle)) {
+      results.push(path.relative(baseDir, fullPath))
+    }
   }
   return results
 }
-const srcSuperdocMinRefs = findFilesReferencing(path.join(root, 'src'), 'superdoc.min.js')
+const srcSuperdocMinRefs = findFilesReferencing(path.join(baseDir, 'src'), 'superdoc.min.js')
 check(
   srcSuperdocMinRefs.length === 0,
   `src/ must not reference superdoc.min.js (found in: ${srcSuperdocMinRefs.join(', ')})`,
 )
 
-const fortuneDist = path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist')
+const fortuneDist = path.join(baseDir, 'node_modules', '@fortune-sheet', 'react', 'dist')
 for (const file of ['index.esm.js', 'index.js']) {
   const target = path.join(fortuneDist, file)
-  const content = existsSync(target) ? readText(target) : ''
+  const content = readCheckedTarget(target)
   check(
     content.includes('syncViewportSize')
       && content.includes('fortune-toolbar-more-button')
@@ -485,11 +596,17 @@ for (const file of ['index.esm.js', 'index.js']) {
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
 }
+const fortuneWorkbookTypesTarget = path.join(fortuneDist, 'components', 'Workbook', 'index.d.ts')
+const fortuneWorkbookTypesSource = readCheckedTarget(fortuneWorkbookTypesTarget)
+check(
+  fortuneWorkbookTypesSource.includes('shouldEmitOp?: () => boolean;'),
+  '@fortune-sheet/react patch markers missing from dist/components/Workbook/index.d.ts',
+)
 
-const fortuneCoreDist = path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist')
+const fortuneCoreDist = path.join(baseDir, 'node_modules', '@fortune-sheet', 'core', 'dist')
 for (const file of ['index.esm.js', 'index.js']) {
   const target = path.join(fortuneCoreDist, file)
-  const content = existsSync(target) ? readText(target) : ''
+  const content = readCheckedTarget(target)
   check(
     content.includes('function isSortHeaderRow(')
       && content.includes('rowOffsets[i] = i - entries[i].origIndex;')
@@ -622,18 +739,14 @@ for (const file of ['index.esm.js', 'index.js']) {
   )
 }
 const fortuneCoreFormulaTypesTarget = path.join(fortuneCoreDist, 'modules', 'formula.d.ts')
-const fortuneCoreFormulaTypesSource = existsSync(fortuneCoreFormulaTypesTarget)
-  ? readText(fortuneCoreFormulaTypesTarget)
-  : ''
+const fortuneCoreFormulaTypesSource = readCheckedTarget(fortuneCoreFormulaTypesTarget)
 check(
   fortuneCoreFormulaTypesSource.includes('editedSheetName?: string, isSameSheet?: boolean')
     && fortuneCoreFormulaTypesSource.includes('export declare function rewriteFormulaSheetNames('),
   '@fortune-sheet/core patch markers missing from dist/modules/formula.d.ts',
 )
 const fortuneCoreSortTypesTarget = path.join(fortuneCoreDist, 'modules', 'sort.d.ts')
-const fortuneCoreSortTypesSource = existsSync(fortuneCoreSortTypesTarget)
-  ? readText(fortuneCoreSortTypesTarget)
-  : ''
+const fortuneCoreSortTypesSource = readCheckedTarget(fortuneCoreSortTypesTarget)
 check(
   fortuneCoreSortTypesSource.includes(
     'export declare function sortSelection(ctx: Context, isAsc: boolean, colIndex?: number, hasHeader?: boolean): void;',
@@ -641,14 +754,14 @@ check(
   '@fortune-sheet/core patch markers missing from dist/modules/sort.d.ts',
 )
 
-const fortuneCoreParity = runFortuneCoreParityCheck(root)
+const fortuneCoreParity = runFortuneCoreParityCheck(baseDir)
 if (!fortuneCoreParity.ok) {
   for (const parityFailure of fortuneCoreParity.failures) {
     check(false, `@fortune-sheet/core ESM/CJS parity check failed: ${parityFailure}`)
   }
 }
 
-const formulaParserRoot = path.join(root, 'node_modules', '@fortune-sheet', 'formula-parser')
+const formulaParserRoot = path.join(baseDir, 'node_modules', '@fortune-sheet', 'formula-parser')
 const formulaParserOperators = [
   'add',
   'minus',
@@ -664,7 +777,7 @@ const formulaParserOperators = [
 ]
 for (const dir of ['es', 'lib']) {
   const errFile = path.join(formulaParserRoot, dir, 'error.js')
-  const errSrc = existsSync(errFile) ? readText(errFile) : ''
+  const errSrc = readCheckedTarget(errFile)
   check(
     errSrc.includes('function firstError(')
       && errSrc.includes('function createError(')
@@ -672,7 +785,7 @@ for (const dir of ['es', 'lib']) {
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/error.js`,
   )
   const divFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', 'divide.js')
-  const divSrc = existsSync(divFile) ? readText(divFile) : ''
+  const divSrc = readCheckedTarget(divFile)
   check(
     divSrc.includes('firstError')
       && divSrc.includes('divisor === 0')
@@ -683,14 +796,14 @@ for (const dir of ['es', 'lib']) {
   )
   for (const op of formulaParserOperators) {
     const opFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', `${op}.js`)
-    const opSrc = existsSync(opFile) ? readText(opFile) : ''
+    const opSrc = readCheckedTarget(opFile)
     check(
       opSrc.includes('firstError'),
       `@fortune-sheet/formula-parser patch marker 'firstError' missing from ${dir}/evaluate-by-operator/operator/${op}.js`,
     )
   }
   const gpFile = path.join(formulaParserRoot, dir, 'grammar-parser', 'grammar-parser.js')
-  const gpSrc = existsSync(gpFile) ? readText(gpFile) : ''
+  const gpSrc = readCheckedTarget(gpFile)
   check(
     gpSrc.includes('yy.toFormulaError')
       && gpSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";')
@@ -700,7 +813,7 @@ for (const dir of ['es', 'lib']) {
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/grammar-parser/grammar-parser.js`,
   )
   const parserFile = path.join(formulaParserRoot, dir, 'parser.js')
-  const parserSrc = existsSync(parserFile) ? readText(parserFile) : ''
+  const parserSrc = readCheckedTarget(parserFile)
   check(
     parserSrc.includes('upperName === "TRUE" || upperName === "FALSE" || upperName === "NULL"')
       && parserSrc.includes('upperLabel === "TRUE" || upperLabel === "FALSE" || upperLabel === "NULL"')
@@ -709,14 +822,14 @@ for (const dir of ['es', 'lib']) {
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/parser.js`,
   )
   const cellFile = path.join(formulaParserRoot, dir, 'helper', 'cell.js')
-  const cellSrc = existsSync(cellFile) ? readText(cellFile) : ''
+  const cellSrc = readCheckedTarget(cellFile)
   check(
     cellSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";')
       && cellSrc.includes('function splitSheetRangeName(sheetNameStr)'),
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/helper/cell.js`,
   )
   const fnFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', 'formula-function.js')
-  const fnSrc = existsSync(fnFile) ? readText(fnFile) : ''
+  const fnSrc = readCheckedTarget(fnFile)
   const fnBaseMarkers = fnSrc.includes('var ERROR_INSPECTING_FORMULAS =')
     && fnSrc.includes('if (ERROR_INSPECTING_FORMULAS[symbol] && arguments.length > 0)')
     && fnSrc.includes('callArgs[0] = normalizedError;')
@@ -738,60 +851,81 @@ for (const dir of ['es', 'lib']) {
   }
 }
 const supportedFormulasFile = path.join(formulaParserRoot, 'es', 'supported-formulas.js')
-const supportedFormulasSrc = existsSync(supportedFormulasFile) ? readText(supportedFormulasFile) : ''
+const supportedFormulasSrc = readCheckedTarget(supportedFormulasFile)
 check(
   supportedFormulasSrc.includes('var formulajsLib = formulajs.IFERROR ? formulajs : formulajs["default"] || formulajs;')
     && supportedFormulasSrc.includes('Object.keys(formulajsLib)'),
   '@fortune-sheet/formula-parser patch markers missing from es/supported-formulas.js',
 )
 
-const formulajsLib = path.join(root, 'node_modules', '@formulajs', 'formulajs', 'lib')
-const formulajsCommonSrc = existsSync(path.join(formulajsLib, 'utils', 'common.js'))
-  ? readText(path.join(formulajsLib, 'utils', 'common.js'))
-  : ''
+const formulajsLib = path.join(baseDir, 'node_modules', '@formulajs', 'formulajs', 'lib')
+const formulajsCommonSrc = readCheckedTarget(path.join(formulajsLib, 'utils', 'common.js'))
 check(
   formulajsCommonSrc.includes('exports.roundHalfAwayFromZero = function(')
     && formulajsCommonSrc.includes('exports.excelWildcardToRegExp = function(')
     && formulajsCommonSrc.includes('exports.compileExcelCriteria = function('),
   '@formulajs/formulajs patch markers missing from lib/utils/common.js',
 )
-const formulajsTextSrc = existsSync(path.join(formulajsLib, 'text.js'))
-  ? readText(path.join(formulajsLib, 'text.js'))
-  : ''
+const formulajsTextSrc = readCheckedTarget(path.join(formulajsLib, 'text.js'))
 check(
   formulajsTextSrc.includes('function formatExcelDateSection(')
     && formulajsTextSrc.includes('function formatExcelNumberSection(')
     && !formulajsTextSrc.includes("throw new Error('TEXT is not implemented')"),
   '@formulajs/formulajs patch markers missing from lib/text.js',
 )
-const formulajsMathSrc = existsSync(path.join(formulajsLib, 'math-trig.js'))
-  ? readText(path.join(formulajsLib, 'math-trig.js'))
-  : ''
+const formulajsMathSrc = readCheckedTarget(path.join(formulajsLib, 'math-trig.js'))
 check(
   formulajsMathSrc.includes('return utils.roundHalfAwayFromZero(number, digits);')
     && formulajsMathSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
   '@formulajs/formulajs patch markers missing from lib/math-trig.js',
 )
-const formulajsLookupSrc = existsSync(path.join(formulajsLib, 'lookup-reference.js'))
-  ? readText(path.join(formulajsLib, 'lookup-reference.js'))
-  : ''
+const formulajsLookupSrc = readCheckedTarget(path.join(formulajsLib, 'lookup-reference.js'))
 check(
   formulajsLookupSrc.includes('utils.excelWildcardToRegExp(lookupValue)')
     && formulajsLookupSrc.includes('utils.excelWildcardToRegExp(needle)'),
   '@formulajs/formulajs patch markers missing from lib/lookup-reference.js',
 )
-const formulajsStatSrc = existsSync(path.join(formulajsLib, 'statistical.js'))
-  ? readText(path.join(formulajsLib, 'statistical.js'))
-  : ''
+const formulajsStatSrc = readCheckedTarget(path.join(formulajsLib, 'statistical.js'))
 check(
   formulajsStatSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
   '@formulajs/formulajs patch markers missing from lib/statistical.js',
 )
 
-if (failures.length > 0) {
-  console.error('Engine patch verification failed:')
-  for (const failure of failures) console.error(`  ✗ ${failure}`)
-  process.exit(1)
+// 4. Reverse-scan every diff --git target in committed patches to guarantee
+//    no patched node_modules file silently bypasses marker verification.
+const patchedTargets = collectPatchedTargets(baseDir, committedPatches)
+const uncoveredTargets = findUncoveredPatchedTargets(patchedTargets, checkedTargets)
+for (const target of uncoveredTargets) {
+  check(
+    false,
+    `patched file is missing marker verification in scripts/check-engine-patches.mjs: ${target}`,
+  )
 }
 
-console.log('engine patches verified: committed artifacts, versions, and installed markers all match')
+return {
+  ok: failures.length === 0,
+  failures,
+  patchedTargets,
+  checkedTargets: [...checkedTargets].sort(),
+  uncoveredTargets,
+}
+}
+
+function isMainModule() {
+  return process.argv[1] != null && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+}
+
+if (isMainModule()) {
+  const result = runEnginePatchVerification(root)
+  if (!result.ok) {
+    console.error('Engine patch verification failed:')
+    for (const failure of result.failures) {
+      console.error(`  ✗ ${failure}`)
+    }
+    process.exit(1)
+  }
+
+  console.log(
+    `engine patches verified: committed artifacts, versions, installed markers, and diff target coverage (${result.patchedTargets.length}/${result.patchedTargets.length}) all match`,
+  )
+}
