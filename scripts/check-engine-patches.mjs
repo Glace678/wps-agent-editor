@@ -6,6 +6,8 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
+import vm from 'node:vm'
+import { transformSync } from 'esbuild'
 import { runFortuneCoreParityCheck } from './sync-fortune-core-cjs.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -788,10 +790,81 @@ check(
   '@formulajs/formulajs patch markers missing from lib/statistical.js',
 )
 
+// 4. Parse-check every patched JS artifact (ESM and CJS) so truncated or
+//    syntactically broken patch outputs cannot slip past substring checks.
+function collectPatchedJsArtifacts(patchFiles) {
+  const artifacts = new Set()
+  const headerPattern = /^\+\+\+ b\/(node_modules\/.+\.(?:js|mjs|cjs))$/gm
+  for (const patchFile of patchFiles) {
+    const patchPath = path.join(root, patchFile)
+    if (!existsSync(patchPath)) {
+      continue
+    }
+    const patchSource = readText(patchPath)
+    for (const match of patchSource.matchAll(headerPattern)) {
+      artifacts.add(match[1])
+    }
+  }
+  return Array.from(artifacts).sort()
+}
+
+function isEsmJsArtifact(relPath) {
+  if (relPath.endsWith('.mjs') || relPath.endsWith('.es.js') || relPath.endsWith('.esm.js')) {
+    return true
+  }
+  if (relPath.includes('/es/')) {
+    return true
+  }
+  return false
+}
+
+function formatSyntaxError(error) {
+  if (error && typeof error === 'object' && Array.isArray(error.errors) && error.errors.length > 0) {
+    const first = error.errors[0]
+    if (first && typeof first.text === 'string') {
+      if (first.location && typeof first.location.line === 'number') {
+        return `line ${first.location.line}: ${first.text}`
+      }
+      return first.text
+    }
+  }
+  if (error instanceof Error) {
+    return error.message.split('\n')[0]
+  }
+  return String(error)
+}
+
+const patchedJsArtifacts = collectPatchedJsArtifacts(committedPatches)
+check(
+  patchedJsArtifacts.length > 0,
+  'no patched JS artifacts discovered from committedPatches for syntax verification',
+)
+for (const relPath of patchedJsArtifacts) {
+  const target = path.join(root, relPath)
+  if (!existsSync(target)) {
+    check(false, `patched JS artifact missing for syntax check: ${relPath}`)
+    continue
+  }
+  const source = readFileSync(target, 'utf8')
+  const esmArtifact = isEsmJsArtifact(relPath)
+  try {
+    if (esmArtifact) {
+      transformSync(source, { loader: 'js', format: 'esm', sourcefile: relPath })
+    } else {
+      new vm.Script(source, { filename: target })
+    }
+  } catch (error) {
+    const mode = esmArtifact ? 'ESM' : 'CJS'
+    check(false, `patched JS syntax check failed (${mode}) for ${relPath}: ${formatSyntaxError(error)}`)
+  }
+}
+
 if (failures.length > 0) {
   console.error('Engine patch verification failed:')
   for (const failure of failures) console.error(`  ✗ ${failure}`)
   process.exit(1)
 }
 
-console.log('engine patches verified: committed artifacts, versions, and installed markers all match')
+console.log(
+  `engine patches verified: committed artifacts, versions, installed markers, and ${patchedJsArtifacts.length} JS syntax checks all match`,
+)
