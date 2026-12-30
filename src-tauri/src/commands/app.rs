@@ -17,7 +17,7 @@ use tauri::menu::{Menu, MenuBuilder, MenuItem, MenuItemBuilder, MenuItemKind, Su
 #[cfg(target_os = "macos")]
 use tauri::Wry;
 use tauri::{
-    window::Color, Emitter, LogicalPosition, LogicalSize, Manager, Monitor, Position, Runtime,
+    window::Color, Emitter, LogicalSize, Manager, Monitor, PhysicalPosition, Position, Runtime,
     Size, State, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
@@ -221,6 +221,14 @@ pub(crate) const WINDOW_WORK_AREA_HORIZONTAL_MARGIN: f64 = 16.0;
 pub(crate) const WINDOW_CHROME_HEIGHT_RESERVE: f64 = 48.0;
 pub(crate) const WINDOW_CASCADE_OFFSET: f64 = 28.0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PhysicalWorkArea {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct LogicalWorkArea {
     pub x: f64,
@@ -294,7 +302,108 @@ pub(crate) fn clamp_window_geometry(
     }
 }
 
-fn logical_work_area_from_monitor(monitor: &Monitor) -> Option<(LogicalWorkArea, f64)> {
+fn clamp_physical_origin_i64(
+    work_area: PhysicalWorkArea,
+    origin_physical: (i64, i64),
+    logical_width: f64,
+    logical_height: f64,
+    chrome_height_reserve: f64,
+    scale: f64,
+) -> PhysicalPosition<i32> {
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let safe_width = if logical_width.is_finite() {
+        logical_width.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_height = if logical_height.is_finite() {
+        logical_height.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_chrome = if chrome_height_reserve.is_finite() {
+        chrome_height_reserve.max(0.0)
+    } else {
+        0.0
+    };
+
+    let width_px = (safe_width * safe_scale).round() as i64;
+    let total_height_px = ((safe_height + safe_chrome) * safe_scale).round() as i64;
+
+    let min_x = i64::from(work_area.x);
+    let max_x = (min_x + i64::from(work_area.width) - width_px).max(min_x);
+    let min_y = i64::from(work_area.y);
+    let max_y = (min_y + i64::from(work_area.height) - total_height_px).max(min_y);
+
+    let clamped_x = origin_physical
+        .0
+        .clamp(min_x, max_x)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let clamped_y = origin_physical
+        .1
+        .clamp(min_y, max_y)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    PhysicalPosition::new(clamped_x, clamped_y)
+}
+
+pub(crate) fn clamp_physical_origin_to_work_area(
+    work_area: PhysicalWorkArea,
+    origin_physical: PhysicalPosition<i32>,
+    logical_width: f64,
+    logical_height: f64,
+    chrome_height_reserve: f64,
+    scale: f64,
+) -> PhysicalPosition<i32> {
+    clamp_physical_origin_i64(
+        work_area,
+        (i64::from(origin_physical.x), i64::from(origin_physical.y)),
+        logical_width,
+        logical_height,
+        chrome_height_reserve,
+        scale,
+    )
+}
+
+pub(crate) fn cascade_physical_origin_to_work_area(
+    work_area: PhysicalWorkArea,
+    source_origin_physical: PhysicalPosition<i32>,
+    logical_width: f64,
+    logical_height: f64,
+    chrome_height_reserve: f64,
+    scale: f64,
+) -> PhysicalPosition<i32> {
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let cascade_offset_px = (WINDOW_CASCADE_OFFSET * safe_scale).round() as i64;
+    clamp_physical_origin_i64(
+        work_area,
+        (
+            i64::from(source_origin_physical.x) + cascade_offset_px,
+            i64::from(source_origin_physical.y) + cascade_offset_px,
+        ),
+        logical_width,
+        logical_height,
+        chrome_height_reserve,
+        safe_scale,
+    )
+}
+
+fn should_reposition_physical(
+    current: PhysicalPosition<i32>,
+    clamped: PhysicalPosition<i32>,
+) -> bool {
+    (i64::from(clamped.x) - i64::from(current.x)).abs() > 1
+        || (i64::from(clamped.y) - i64::from(current.y)).abs() > 1
+}
+
+fn physical_work_area_from_monitor(monitor: &Monitor) -> Option<(PhysicalWorkArea, f64)> {
     let scale = monitor.scale_factor();
     if !scale.is_finite() || scale <= 0.0 {
         return None;
@@ -304,14 +413,26 @@ fn logical_work_area_from_monitor(monitor: &Monitor) -> Option<(LogicalWorkArea,
         return None;
     }
     Some((
-        LogicalWorkArea {
-            x: f64::from(work_area.position.x) / scale,
-            y: f64::from(work_area.position.y) / scale,
-            width: f64::from(work_area.size.width) / scale,
-            height: f64::from(work_area.size.height) / scale,
+        PhysicalWorkArea {
+            x: work_area.position.x,
+            y: work_area.position.y,
+            width: work_area.size.width,
+            height: work_area.size.height,
         },
         scale,
     ))
+}
+
+fn logical_work_area_size_from_physical(
+    work_area: PhysicalWorkArea,
+    scale: f64,
+) -> LogicalWorkArea {
+    LogicalWorkArea {
+        x: 0.0,
+        y: 0.0,
+        width: f64::from(work_area.width) / scale,
+        height: f64::from(work_area.height) / scale,
+    }
 }
 
 pub(crate) fn apply_main_window_geometry(window: &WebviewWindow) {
@@ -323,10 +444,11 @@ pub(crate) fn apply_main_window_geometry(window: &WebviewWindow) {
     let Some(monitor) = monitor else {
         return;
     };
-    let Some((work_area, scale)) = logical_work_area_from_monitor(&monitor) else {
+    let Some((work_area_physical, scale)) = physical_work_area_from_monitor(&monitor) else {
         return;
     };
-    let geometry = clamp_window_geometry(work_area, None, WINDOW_CHROME_HEIGHT_RESERVE);
+    let work_area_logical = logical_work_area_size_from_physical(work_area_physical, scale);
+    let geometry = clamp_window_geometry(work_area_logical, None, WINDOW_CHROME_HEIGHT_RESERVE);
 
     if let Err(error) = window.set_min_size(Some(Size::Logical(LogicalSize::new(
         geometry.min_width,
@@ -340,27 +462,24 @@ pub(crate) fn apply_main_window_geometry(window: &WebviewWindow) {
     ))) {
         log::warn!("Failed to apply clamped size to main window: {error}");
     }
-    if let Ok(outer_position) = window.outer_position() {
-        let current_origin = (
-            f64::from(outer_position.x) / scale,
-            f64::from(outer_position.y) / scale,
-        );
-        let clamped_origin = clamp_origin_to_work_area(
-            work_area,
-            current_origin,
-            geometry.width,
-            geometry.height,
-            WINDOW_CHROME_HEIGHT_RESERVE,
-        );
-        if (clamped_origin.0 - current_origin.0).abs() > 0.5
-            || (clamped_origin.1 - current_origin.1).abs() > 0.5
-        {
-            if let Err(error) = window.set_position(Position::Logical(LogicalPosition::new(
-                clamped_origin.0,
-                clamped_origin.1,
-            ))) {
-                log::warn!("Failed to clamp main window position into work area: {error}");
+    match window.outer_position() {
+        Ok(outer_position) => {
+            let clamped_origin = clamp_physical_origin_to_work_area(
+                work_area_physical,
+                outer_position,
+                geometry.width,
+                geometry.height,
+                WINDOW_CHROME_HEIGHT_RESERVE,
+                scale,
+            );
+            if should_reposition_physical(outer_position, clamped_origin) {
+                if let Err(error) = window.set_position(Position::Physical(clamped_origin)) {
+                    log::warn!("Failed to clamp main window position into work area: {error}");
+                }
             }
+        }
+        Err(error) => {
+            log::warn!("Failed to read main window outer position for clamping: {error}");
         }
     }
 }
@@ -374,7 +493,9 @@ pub(crate) struct SecondaryWindowConfig {
     pub inner_height: f64,
     pub min_inner_width: f64,
     pub min_inner_height: f64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub position: Option<(f64, f64)>,
+    pub physical_position: Option<PhysicalPosition<i32>>,
     pub resizable: bool,
     pub fullscreen: bool,
     pub zoom_hotkeys_enabled: bool,
@@ -410,6 +531,7 @@ impl SecondaryWindowConfig {
             min_inner_width: SAFE_MIN_WINDOW_WIDTH,
             min_inner_height: SAFE_MIN_WINDOW_HEIGHT,
             position: None,
+            physical_position: None,
             resizable: true,
             fullscreen: false,
             zoom_hotkeys_enabled: false,
@@ -424,6 +546,14 @@ impl SecondaryWindowConfig {
         self.min_inner_width = geometry.min_width;
         self.min_inner_height = geometry.min_height;
         self.position = geometry.position;
+        self
+    }
+
+    pub(crate) fn with_physical_position(
+        mut self,
+        position: Option<PhysicalPosition<i32>>,
+    ) -> Self {
+        self.physical_position = position;
         self
     }
 }
@@ -441,8 +571,8 @@ pub(crate) fn apply_window_defaults<'a, R: Runtime, M: Manager<R>>(
         .zoom_hotkeys_enabled(config.zoom_hotkeys_enabled)
         .background_color(config.background_color)
         .theme(config.theme);
-    if let Some((x, y)) = config.position {
-        builder.position(x, y)
+    if config.physical_position.is_some() {
+        builder.visible(false)
     } else {
         builder
     }
@@ -598,7 +728,7 @@ where
 fn resolve_secondary_window_geometry(
     app: &tauri::AppHandle,
     source_window: Option<&WebviewWindow>,
-) -> Option<WindowGeometry> {
+) -> Option<(WindowGeometry, Option<PhysicalPosition<i32>>)> {
     let monitor = match source_window {
         Some(window) => window
             .current_monitor()
@@ -607,15 +737,29 @@ fn resolve_secondary_window_geometry(
             .or_else(|| app.primary_monitor().ok().flatten()),
         None => app.primary_monitor().ok().flatten(),
     }?;
-    let (work_area, scale) = logical_work_area_from_monitor(&monitor)?;
-    let origin_logical = source_window
-        .and_then(|window| window.outer_position().ok())
-        .map(|position| (f64::from(position.x) / scale, f64::from(position.y) / scale));
-    Some(clamp_window_geometry(
-        work_area,
-        origin_logical,
-        WINDOW_CHROME_HEIGHT_RESERVE,
-    ))
+    let (work_area_physical, scale) = physical_work_area_from_monitor(&monitor)?;
+    let work_area_logical = logical_work_area_size_from_physical(work_area_physical, scale);
+    let geometry = clamp_window_geometry(work_area_logical, None, WINDOW_CHROME_HEIGHT_RESERVE);
+    let physical_position = match source_window {
+        Some(window) => match window.outer_position() {
+            Ok(origin_physical) => Some(cascade_physical_origin_to_work_area(
+                work_area_physical,
+                origin_physical,
+                geometry.width,
+                geometry.height,
+                WINDOW_CHROME_HEIGHT_RESERVE,
+                scale,
+            )),
+            Err(error) => {
+                log::warn!(
+                    "Failed to read source window outer position for secondary window cascade: {error}"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    Some((geometry, physical_position))
 }
 
 pub(crate) fn create_document_window_with_label(
@@ -624,15 +768,19 @@ pub(crate) fn create_document_window_with_label(
     label: &str,
     source_window: Option<&WebviewWindow>,
 ) -> AppResult<WebviewWindow> {
-    create_window_guarded(
+    let mut window_config = SecondaryWindowConfig::from_theme_preference(&state.theme.read());
+    if let Some((geometry, physical_position)) =
+        resolve_secondary_window_geometry(app, source_window)
+    {
+        window_config = window_config
+            .with_geometry(geometry)
+            .with_physical_position(physical_position);
+    }
+
+    let window = create_window_guarded(
         &state.window_guard,
         label,
         || {
-            let mut window_config =
-                SecondaryWindowConfig::from_theme_preference(&state.theme.read());
-            if let Some(geometry) = resolve_secondary_window_geometry(app, source_window) {
-                window_config = window_config.with_geometry(geometry);
-            }
             apply_window_defaults(
                 WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into())),
                 &window_config,
@@ -646,7 +794,37 @@ pub(crate) fn create_document_window_with_label(
         |window_label| {
             state.revoke_window(window_label);
         },
-    )
+    )?;
+
+    if let Some(position) = window_config.physical_position {
+        if let Err(error) = window.set_position(Position::Physical(position)) {
+            log::warn!(
+                "Failed to position secondary window at physical coordinates ({}, {}): {error}",
+                position.x,
+                position.y
+            );
+        }
+        if let Err(error) = window.set_min_size(Some(Size::Logical(LogicalSize::new(
+            window_config.min_inner_width,
+            window_config.min_inner_height,
+        )))) {
+            log::warn!("Failed to apply clamped min size to secondary window: {error}");
+        }
+        if let Err(error) = window.set_size(Size::Logical(LogicalSize::new(
+            window_config.inner_width,
+            window_config.inner_height,
+        ))) {
+            log::warn!("Failed to apply clamped size to secondary window: {error}");
+        }
+        if let Err(error) = window.show() {
+            log::warn!("Failed to show secondary window after physical positioning: {error}");
+            let _ = window.destroy();
+            state.revoke_window(label);
+            return Err(AppError::internal(error.to_string()));
+        }
+    }
+
+    Ok(window)
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -2947,6 +3125,162 @@ mod tests {
         assert_eq!(config.position, Some((0.0, 0.0)));
         assert_eq!(config.theme, Some(Theme::Dark));
         assert_eq!(config.background_color, DARK_WINDOW_BACKGROUND);
+    }
+
+    #[test]
+    fn clamp_physical_origin_covers_mixed_dpi_dual_monitor_scenarios() {
+        let chrome = WINDOW_CHROME_HEIGHT_RESERVE;
+        let scenarios = [
+            (
+                "primary 4K@200% + right secondary 1080p@100%",
+                PhysicalWorkArea {
+                    x: 3840,
+                    y: 0,
+                    width: 1920,
+                    height: 1040,
+                },
+                1.0_f64,
+                PhysicalPosition::new(3940, 40),
+                PhysicalPosition::new(3968, 68),
+            ),
+            (
+                "primary 1080p@100% + right secondary 4K@200%",
+                PhysicalWorkArea {
+                    x: 1920,
+                    y: 0,
+                    width: 3840,
+                    height: 2080,
+                },
+                2.0_f64,
+                PhysicalPosition::new(2020, 40),
+                PhysicalPosition::new(2076, 96),
+            ),
+            (
+                "primary 4K@200% + left negative secondary 1080p@100%",
+                PhysicalWorkArea {
+                    x: -1920,
+                    y: 0,
+                    width: 1920,
+                    height: 1040,
+                },
+                1.0_f64,
+                PhysicalPosition::new(-1820, 40),
+                PhysicalPosition::new(-1792, 68),
+            ),
+            (
+                "primary 1440p@150% + right secondary 1080p@100%",
+                PhysicalWorkArea {
+                    x: 2560,
+                    y: 0,
+                    width: 1920,
+                    height: 1040,
+                },
+                1.0_f64,
+                PhysicalPosition::new(2660, 40),
+                PhysicalPosition::new(2688, 68),
+            ),
+        ];
+
+        for (label, work_area, scale, source_origin, expected) in scenarios {
+            let logical_work_area = logical_work_area_size_from_physical(work_area, scale);
+            let geometry = clamp_window_geometry(logical_work_area, None, chrome);
+            let actual = cascade_physical_origin_to_work_area(
+                work_area,
+                source_origin,
+                geometry.width,
+                geometry.height,
+                chrome,
+                scale,
+            );
+            assert_eq!(actual, expected, "{label}: unexpected physical origin");
+
+            let width_px = (geometry.width * scale).round() as i64;
+            let total_height_px = ((geometry.height + chrome) * scale).round() as i64;
+            let min_x = i64::from(work_area.x);
+            let max_x = (min_x + i64::from(work_area.width) - width_px).max(min_x);
+            let min_y = i64::from(work_area.y);
+            let max_y = (min_y + i64::from(work_area.height) - total_height_px).max(min_y);
+
+            assert!(
+                i64::from(actual.x) >= min_x && i64::from(actual.x) <= max_x,
+                "{label}: x={} outside [{min_x}, {max_x}]",
+                actual.x
+            );
+            assert!(
+                i64::from(actual.y) >= min_y && i64::from(actual.y) <= max_y,
+                "{label}: y={} outside [{min_y}, {max_y}]",
+                actual.y
+            );
+        }
+    }
+
+    #[test]
+    fn clamp_physical_origin_handles_edge_clamping_menu_bar_and_main_window_threshold() {
+        let chrome = WINDOW_CHROME_HEIGHT_RESERVE;
+
+        // Secondary 1080p@100% bottom-right edge clamping.
+        let right_secondary = PhysicalWorkArea {
+            x: 3840,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let geometry = clamp_window_geometry(
+            logical_work_area_size_from_physical(right_secondary, 1.0),
+            None,
+            chrome,
+        );
+        let edge_clamped = cascade_physical_origin_to_work_area(
+            right_secondary,
+            PhysicalPosition::new(5000, 500),
+            geometry.width,
+            geometry.height,
+            chrome,
+            1.0,
+        );
+        assert_eq!(edge_clamped, PhysicalPosition::new(4360, 92));
+
+        // macOS Retina 200% with top menu bar offset (y = 50px == 25 logical pt).
+        let macos_retina = PhysicalWorkArea {
+            x: 0,
+            y: 50,
+            width: 2880,
+            height: 1610,
+        };
+        let macos_geometry = clamp_window_geometry(
+            logical_work_area_size_from_physical(macos_retina, 2.0),
+            None,
+            chrome,
+        );
+        let macos_clamped = clamp_physical_origin_to_work_area(
+            macos_retina,
+            PhysicalPosition::new(20, 0),
+            macos_geometry.width,
+            macos_geometry.height,
+            chrome,
+            2.0,
+        );
+        assert_eq!(macos_clamped, PhysicalPosition::new(20, 50));
+
+        // Main window reposition threshold: <= 1px does not trigger; > 1px triggers.
+        assert!(!should_reposition_physical(
+            PhysicalPosition::new(3840, 0),
+            PhysicalPosition::new(3841, 1),
+        ));
+        assert!(should_reposition_physical(
+            PhysicalPosition::new(3838, 0),
+            PhysicalPosition::new(3840, 0),
+        ));
+        assert!(should_reposition_physical(
+            PhysicalPosition::new(0, 48),
+            PhysicalPosition::new(0, 50),
+        ));
+
+        // SecondaryWindowConfig carries physical_position independently of logical defaults.
+        let config = SecondaryWindowConfig::from_theme_preference("light")
+            .with_geometry(geometry)
+            .with_physical_position(Some(edge_clamped));
+        assert_eq!(config.physical_position, Some(edge_clamped));
     }
 
     #[test]
