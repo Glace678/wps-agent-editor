@@ -132,7 +132,9 @@ export function useModalDialog<T extends HTMLElement>(
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (!isTopMostDialog(container)) return
-      if (event.defaultPrevented || isImeComposing(event)) return
+      if (event.defaultPrevented || isImeComposing(event, { includeTab: true })) {
+        return
+      }
 
       if (event.key === 'Escape') {
         // Let the shortcut recorder's own Escape handler cancel recording.

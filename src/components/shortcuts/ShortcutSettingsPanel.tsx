@@ -17,6 +17,7 @@ import {
   type ShortcutContext,
   type ShortcutModifier,
 } from '@/lib/office-shortcuts'
+import { isImeComposing } from '@/lib/ime'
 import { useTranslation, type TranslationApi } from '@/lib/i18n/runtime'
 
 export { getShortcutSettingsRows }
@@ -194,6 +195,10 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
     event: ReactKeyboardEvent<HTMLInputElement>,
     binding: ShortcutBinding,
   ) => {
+    if (isImeComposing(event, { includeTab: true })) {
+      return
+    }
+
     const hasCommandModifier =
       (isMacPlatform() ? event.metaKey : event.ctrlKey)
       || event.altKey
