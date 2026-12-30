@@ -9,6 +9,8 @@ async function main() {
     createWordPrintController: (options: {
       getSuperdoc: () => unknown
       getRoot: () => HTMLElement | null
+      postDialogRecoveryTimeoutMs?: number
+      focusGraceMs?: number
     }) => {
       prepareForPrint: () => boolean
       restoreAfterPrint: () => void
@@ -156,9 +158,11 @@ async function main() {
     }
   }
 
-  // 4. Non-blocking triggerPrint() does NOT prematurely restore after 1000ms,
-  //    and restores on focus recovery when a dialog cancels silently.
+  // 4. Non-blocking triggerPrint() ignores focus/visibility jitter within the 1500ms grace period,
+  //    and restores virtualization + dynamic @page rules on focus after the grace period elapses.
   {
+    const panel = dom.window.document.querySelector('.word-editor-panel') as HTMLElement
+    panel.innerHTML = '<div class="superdoc-page" style="width: 793.7333px; height: 1122.5333px;"></div>'
     let mode: 'vertical' | 'horizontal' | 'book' = 'vertical'
     const virtualization: { enabled?: boolean } = { enabled: true }
     let printCalls = 0
@@ -188,29 +192,100 @@ async function main() {
 
     const controller = createWordPrintController({
       getSuperdoc: () => fakeSuperdoc,
-      getRoot: () => dom.window.document.querySelector('.word-editor-panel'),
+      getRoot: () => panel,
     })
 
     try {
       controller.triggerPrint()
       assert.equal(printCalls, 1)
       assert.equal(virtualization.enabled, false)
+      assert.ok(dom.window.document.querySelector('style[data-word-print-page-rules="true"]'))
 
       await new Promise((resolve) => setTimeout(resolve, 1150))
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
       assert.equal(
         virtualization.enabled,
         false,
-        'non-blocking print session must NOT prematurely restore virtualization after 1000ms',
+        'focus/visibility jitter within the default 1500ms grace period must NOT prematurely restore virtualization',
+      )
+      assert.ok(
+        dom.window.document.querySelector('style[data-word-print-page-rules="true"]'),
+        'focus/visibility jitter within the default 1500ms grace period must NOT remove dynamic @page rules',
       )
 
+      await new Promise((resolve) => setTimeout(resolve, 450))
       dom.window.dispatchEvent(new dom.window.Event('focus'))
       assert.equal(
         virtualization.enabled,
         true,
-        'focus recovery after non-blocking print dialog must restore virtualization',
+        'focus recovery after the 1500ms grace period must restore virtualization',
+      )
+      assert.equal(
+        dom.window.document.querySelector('style[data-word-print-page-rules="true"]'),
+        null,
+        'focus recovery after the 1500ms grace period must remove dynamic @page rules',
       )
     } finally {
       controller.dispose()
+      panel.innerHTML = ''
+      dom.window.requestAnimationFrame = origRaf
+      dom.window.cancelAnimationFrame = origCancelRaf
+      dom.window.print = origPrint
+    }
+  }
+
+  // 4b. Injectable short focusGraceMs ignores early focus jitter and restores once grace expires.
+  {
+    const panel = dom.window.document.querySelector('.word-editor-panel') as HTMLElement
+    panel.innerHTML = '<div class="superdoc-page" style="width: 793.7333px; height: 1122.5333px;"></div>'
+    let mode: 'vertical' | 'horizontal' | 'book' = 'vertical'
+    const virtualization: { enabled?: boolean } = { enabled: true }
+
+    const fakeSuperdoc = {
+      activeEditor: {
+        presentationEditor: {
+          getLayoutOptions: () => ({ layoutMode: mode, virtualization }),
+          setLayoutMode: (next: 'vertical' | 'horizontal' | 'book') => {
+            mode = next
+          },
+        },
+      },
+    }
+
+    const origRaf = dom.window.requestAnimationFrame
+    const origCancelRaf = dom.window.cancelAnimationFrame
+    const origPrint = dom.window.print
+    dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    }
+    dom.window.cancelAnimationFrame = () => {}
+    dom.window.print = () => {}
+
+    const controller = createWordPrintController({
+      getSuperdoc: () => fakeSuperdoc,
+      getRoot: () => panel,
+      focusGraceMs: 40,
+    })
+
+    try {
+      controller.triggerPrint()
+      assert.equal(virtualization.enabled, false)
+
+      await new Promise((resolve) => setTimeout(resolve, 15))
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+      assert.equal(virtualization.enabled, false, 'focus jitter before short focusGraceMs must be ignored')
+      assert.ok(dom.window.document.querySelector('style[data-word-print-page-rules="true"]'))
+
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.equal(virtualization.enabled, true, 'focus after short focusGraceMs must restore virtualization')
+      assert.equal(dom.window.document.querySelector('style[data-word-print-page-rules="true"]'), null)
+    } finally {
+      controller.dispose()
+      panel.innerHTML = ''
       dom.window.requestAnimationFrame = origRaf
       dom.window.cancelAnimationFrame = origCancelRaf
       dom.window.print = origPrint

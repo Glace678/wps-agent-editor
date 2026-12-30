@@ -4,11 +4,14 @@ import {
   resolvePresentationEditor,
   type VirtualizationOptionsLike,
 } from './components/WordPageStitch'
-import { bindPrintMediaLifecycle } from './utils/print-media-lifecycle'
+import {
+  bindPrintMediaLifecycle,
+  isPrintMediaActive,
+  scheduleAsyncPrintRestore,
+} from './utils/print-media-lifecycle'
 import {
   cleanupDynamicPageRules,
   injectDynamicPageRules as injectSharedDynamicPageRules,
-  isPrintMediaActive,
   roundPageDimension,
   type PrintPageSizeTarget,
   type SavedPageRuleAssignment,
@@ -131,11 +134,11 @@ export function createWordPrintController(options: {
   getSuperdoc: () => SuperDocInstance | null
   getRoot: () => HTMLElement | null
   postDialogRecoveryTimeoutMs?: number
+  focusGraceMs?: number
 }): WordPrintController {
   let savedState: SavedPrintState | null = null
   let pendingRaf: number | null = null
-  let recoveryAttached = false
-  let recoveryTimer: ReturnType<typeof setTimeout> | null = null
+  let cancelAsyncRestore: (() => void) | null = null
   let disposed = false
   let printRequestToken = 0
   const recoveryTimeoutMs =
@@ -152,75 +155,39 @@ export function createWordPrintController(options: {
     }
   }
 
-  const clearRecoveryTimer = () => {
-    if (recoveryTimer !== null) {
-      clearTimeout(recoveryTimer)
-      recoveryTimer = null
+  const clearAsyncRestore = () => {
+    if (cancelAsyncRestore !== null) {
+      cancelAsyncRestore()
+      cancelAsyncRestore = null
     }
   }
 
-  const scheduleRecoveryTimer = () => {
-    clearRecoveryTimer()
-    if (!recoveryAttached || disposed || savedState === null) return
-    recoveryTimer = setTimeout(() => {
-      recoveryTimer = null
-      if (disposed || savedState === null) return
-      if (isPrintMediaActive()) {
-        scheduleRecoveryTimer()
-        return
-      }
-      restoreAfterPrint()
-    }, recoveryTimeoutMs)
-  }
-
-  const onPostDialogRecovery = () => {
-    if (disposed || savedState === null) return
-    if (isPrintMediaActive()) {
-      scheduleRecoveryTimer()
+  const schedulePostDialogRestore = () => {
+    clearAsyncRestore()
+    if (disposed || savedState === null) {
       return
     }
-    restoreAfterPrint()
-  }
-
-  const onRecoveryActivity = () => {
-    if (!recoveryAttached || disposed || savedState === null) return
-    scheduleRecoveryTimer()
-  }
-
-  const onVisibilityRecovery = () => {
-    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
-      onRecoveryActivity()
-      return
-    }
-    onPostDialogRecovery()
-  }
-
-  const detachPostDialogRecovery = () => {
-    clearRecoveryTimer()
-    if (!recoveryAttached) return
-    recoveryAttached = false
-    window.removeEventListener('focus', onPostDialogRecovery)
-    window.removeEventListener('blur', onRecoveryActivity)
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', onVisibilityRecovery)
-    }
-  }
-
-  const attachPostDialogRecovery = () => {
-    if (recoveryAttached || disposed || savedState === null) return
-    recoveryAttached = true
-    window.addEventListener('focus', onPostDialogRecovery)
-    window.addEventListener('blur', onRecoveryActivity)
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibilityRecovery)
-    }
-    scheduleRecoveryTimer()
+    cancelAsyncRestore = scheduleAsyncPrintRestore({
+      onRestore: () => {
+        if (disposed || savedState === null) {
+          return
+        }
+        restoreAfterPrint()
+      },
+      isPrintMediaActive,
+      fallbackMs: recoveryTimeoutMs,
+      focusGraceMs: options.focusGraceMs,
+    })
   }
 
   const prepareForPrint = (): boolean => {
-    if (disposed) return false
-    detachPostDialogRecovery()
-    if (savedState !== null) return true
+    if (disposed) {
+      return false
+    }
+    clearAsyncRestore()
+    if (savedState !== null) {
+      return true
+    }
 
     const superdoc = options.getSuperdoc()
     if (!superdoc) return false
@@ -301,7 +268,7 @@ export function createWordPrintController(options: {
   }
 
   const restoreAfterPrint = () => {
-    detachPostDialogRecovery()
+    clearAsyncRestore()
     const state = savedState
     if (!state) return
     savedState = null
@@ -347,7 +314,7 @@ export function createWordPrintController(options: {
       return
     }
     clearPendingRaf()
-    detachPostDialogRecovery()
+    clearAsyncRestore()
     prepareForPrint()
     pendingRaf = window.requestAnimationFrame(() => {
       pendingRaf = null
@@ -364,7 +331,7 @@ export function createWordPrintController(options: {
         if (printThrew) {
           restoreAfterPrint()
         } else if (!disposed && savedState !== null) {
-          attachPostDialogRecovery()
+          schedulePostDialogRestore()
         }
       }
     })
@@ -401,11 +368,13 @@ export function createWordPrintController(options: {
   })
 
   const dispose = () => {
-    if (disposed) return
+    if (disposed) {
+      return
+    }
     disposed = true
     printRequestToken += 1
     clearPendingRaf()
-    detachPostDialogRecovery()
+    clearAsyncRestore()
     unbindPrintMedia()
     restoreAfterPrint()
   }
