@@ -51,6 +51,7 @@
     "check:providers": "npm run verify:provider-catalog && npm run verify:provider-order && npm run verify:provider-logos && npm run verify:provider-search",
     "check:engine-patches": "node scripts/check-engine-patches.mjs",
     "sync:fortune-core-cjs": "node scripts/sync-fortune-core-cjs.mjs --write",
+    "sync:fortune-react-cjs": "node scripts/sync-fortune-react-cjs.mjs --write",
     "patch:superdoc": "node scripts/clear-vite-cache.mjs --force",
     "test:agent-document-bridge": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-agent-document-bridge.ts",
     "test:agent-reasoning": "node --import tsx scripts/test-agent-reasoning.ts",

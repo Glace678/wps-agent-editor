@@ -7,6 +7,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import { runFortuneCoreParityCheck } from './sync-fortune-core-cjs.mjs'
+import { runFortuneReactParityCheck } from './sync-fortune-react-cjs.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -645,6 +646,13 @@ const fortuneCoreParity = runFortuneCoreParityCheck(root)
 if (!fortuneCoreParity.ok) {
   for (const parityFailure of fortuneCoreParity.failures) {
     check(false, `@fortune-sheet/core ESM/CJS parity check failed: ${parityFailure}`)
+  }
+}
+
+const fortuneReactParity = runFortuneReactParityCheck(root)
+if (!fortuneReactParity.ok) {
+  for (const parityFailure of fortuneReactParity.failures) {
+    check(false, `@fortune-sheet/react ESM/CJS parity check failed: ${parityFailure}`)
   }
 }
 
