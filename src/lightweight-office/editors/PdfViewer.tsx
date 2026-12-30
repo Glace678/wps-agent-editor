@@ -3920,6 +3920,7 @@ export function PdfViewer({
       ref={rootRef}
       tabIndex={-1}
       data-manages-document-zoom
+      data-can-print={canPrint ? 'true' : 'false'}
       className="pdf-viewer-panel relative flex h-full min-h-0 flex-col focus:outline-none"
       onCopy={(event) => {
         if (!canCopy && !isEditableTarget(event.target)) {
