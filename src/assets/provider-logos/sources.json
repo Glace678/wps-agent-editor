@@ -4,7 +4,7 @@
   "providers": {
     "zhipuai": {
       "name": "Zhipu AI",
-      "assetFile": "zhipuai.png",
+      "assetFile": "zhipuai.webp",
       "sourceUrl": "https://docs.bigmodel.cn/mintlify-assets/_mintlify/favicons/zhipu-ef7018ed/uX_6lYCPLvdOcSdM/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.bigmodel.cn/cn/api/introduction",
       "sourceType": "official-site-icon",
@@ -12,7 +12,7 @@
     },
     "lucidquery": {
       "name": "LucidQuery",
-      "assetFile": "lucidquery.png",
+      "assetFile": "lucidquery.webp",
       "sourceUrl": "https://lucidquery.com/android-chrome-512x512.png",
       "pageUrl": "https://lucidquery.com/docs",
       "sourceType": "official-site-icon",
@@ -20,7 +20,7 @@
     },
     "anyapi": {
       "name": "AnyAPI",
-      "assetFile": "anyapi.png",
+      "assetFile": "anyapi.webp",
       "sourceUrl": "https://docs.anyapi.ai/mintlify-assets/_mintlify/favicons/anyapi/GHNClWSE3Pj2t_rH/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.anyapi.ai/",
       "sourceType": "official-site-icon",
@@ -28,7 +28,7 @@
     },
     "blueclaw": {
       "name": "Blue Claw",
-      "assetFile": "blueclaw.png",
+      "assetFile": "blueclaw.webp",
       "sourceUrl": "https://blueclaw.network/assets/blueclaw-favicon-BDPvqg5W.png",
       "pageUrl": "https://blueclaw.network/",
       "sourceType": "official-site-logo",
@@ -36,7 +36,7 @@
     },
     "tencent-tokenhub": {
       "name": "Tencent TokenHub",
-      "assetFile": "tencent-tokenhub.png",
+      "assetFile": "tencent-tokenhub.webp",
       "sourceUrl": "https://cloudcache.tencent-cloud.com/open_proj/proj_qcloud_v2/gateway/shareicons/cloud.png",
       "pageUrl": "https://cloud.tencent.com",
       "sourceType": "official-site-logo",
@@ -44,7 +44,7 @@
     },
     "fireworks-ai": {
       "name": "Fireworks AI",
-      "assetFile": "fireworks-ai.png",
+      "assetFile": "fireworks-ai.webp",
       "sourceUrl": "https://fireworks.ai/apple-icon.png?851b7c333784c47b",
       "pageUrl": "https://docs.fireworks.ai/getting-started/introduction",
       "sourceType": "official-site-icon",
@@ -52,7 +52,7 @@
     },
     "greenpt": {
       "name": "GreenPT",
-      "assetFile": "greenpt.png",
+      "assetFile": "greenpt.webp",
       "sourceUrl": "https://greenpt.com/assets/logo/icon-512.png",
       "pageUrl": "https://docs.greenpt.ai/",
       "sourceType": "official-site-icon",
@@ -60,7 +60,7 @@
     },
     "wandb": {
       "name": "Weights & Biases",
-      "assetFile": "wandb.png",
+      "assetFile": "wandb.webp",
       "sourceUrl": "https://docs.wandb.ai/mintlify-assets/_mintlify/favicons/wb-21fd5541/5Z9xPfvPzDMWig23/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.wandb.ai/inference/api-reference",
       "sourceType": "official-site-icon",
@@ -68,7 +68,7 @@
     },
     "crossmodel": {
       "name": "CrossModel",
-      "assetFile": "crossmodel.png",
+      "assetFile": "crossmodel.webp",
       "sourceUrl": "https://www.crossmodel.ai/icon-512.png",
       "pageUrl": "https://www.crossmodel.ai/docs",
       "sourceType": "official-site-icon",
@@ -92,7 +92,7 @@
     },
     "snowflake-cortex": {
       "name": "Snowflake Cortex",
-      "assetFile": "snowflake-cortex.png",
+      "assetFile": "snowflake-cortex.webp",
       "sourceUrl": "https://docs.snowflake.com/en/images/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-rest-api",
       "sourceType": "official-site-icon",
@@ -140,7 +140,7 @@
     },
     "nebius": {
       "name": "Nebius Token Factory",
-      "assetFile": "nebius.png",
+      "assetFile": "nebius.webp",
       "sourceUrl": "https://docs.tokenfactory.nebius.com/mintlify-assets/_mintlify/favicons/nebius-723e8b65/c_0s9TotwR1LsmMH/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.tokenfactory.nebius.com/quickstart",
       "sourceType": "official-site-icon",
@@ -156,7 +156,7 @@
     },
     "google": {
       "name": "Google",
-      "assetFile": "google.png",
+      "assetFile": "google.webp",
       "sourceUrl": "https://www.gstatic.com/lamda/images/gemini_sparkle_4g_512_lt_f94943af3be039176192d.png",
       "pageUrl": "https://gemini.google.com/",
       "sourceType": "official-site-icon",
@@ -172,7 +172,7 @@
     },
     "lilac": {
       "name": "Lilac",
-      "assetFile": "lilac.png",
+      "assetFile": "lilac.webp",
       "sourceUrl": "https://docs.getlilac.com/mintlify-assets/_mintlify/favicons/lilac/LKYlNju7IlPdyqbY/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.getlilac.com/inference/models",
       "sourceType": "official-site-icon",
@@ -180,7 +180,7 @@
     },
     "stepfun-ai-step-plan": {
       "name": "StepFun Step Plan (Global)",
-      "assetFile": "stepfun-ai-step-plan.png",
+      "assetFile": "stepfun-ai-step-plan.webp",
       "sourceUrl": "https://platform.stepfun.ai/docs/_mintlify/favicons/stepfun2/WXEGJc9dAmit0J0n/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://platform.stepfun.ai/docs/en/step-plan/integrations/reasoning-api",
       "sourceType": "official-site-icon",
@@ -188,7 +188,7 @@
     },
     "zhipuai-coding-plan": {
       "name": "Zhipu AI Coding Plan",
-      "assetFile": "zhipuai-coding-plan.png",
+      "assetFile": "zhipuai-coding-plan.webp",
       "sourceUrl": "https://docs.bigmodel.cn/mintlify-assets/_mintlify/favicons/zhipu-ef7018ed/uX_6lYCPLvdOcSdM/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.bigmodel.cn/cn/coding-plan/overview",
       "sourceType": "official-site-icon",
@@ -196,7 +196,7 @@
     },
     "nano-gpt": {
       "name": "NanoGPT",
-      "assetFile": "nano-gpt.png",
+      "assetFile": "nano-gpt.webp",
       "sourceUrl": "https://nano-gpt.com/pwa-icons/web-app-manifest-512x512.png",
       "pageUrl": "https://docs.nano-gpt.com/introduction",
       "sourceType": "official-site-icon",
@@ -228,7 +228,7 @@
     },
     "crof": {
       "name": "CrofAI",
-      "assetFile": "crof.png",
+      "assetFile": "crof.webp",
       "sourceUrl": "https://files.nahcrof.com/file/crofaicolor.png",
       "pageUrl": "https://crof.ai/docs",
       "sourceType": "official-site-icon",
@@ -236,7 +236,7 @@
     },
     "qvac": {
       "name": "QVAC",
-      "assetFile": "qvac.png",
+      "assetFile": "qvac.webp",
       "sourceUrl": "https://docs.qvac.tether.io/favicon.png",
       "pageUrl": "https://docs.qvac.tether.io/cli/http-server/connection/",
       "sourceType": "official-site-icon",
@@ -244,7 +244,7 @@
     },
     "abliteration-ai": {
       "name": "abliteration.ai",
-      "assetFile": "abliteration-ai.png",
+      "assetFile": "abliteration-ai.webp",
       "sourceUrl": "https://docs.abliteration.ai/mintlify-assets/_mintlify/favicons/acme-c0f07daa/XIEhOtqKiRrSn8CT/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.abliteration.ai/models",
       "sourceType": "official-site-icon",
@@ -263,7 +263,7 @@
     },
     "llmgateway": {
       "name": "LLM Gateway",
-      "assetFile": "llmgateway.png",
+      "assetFile": "llmgateway.webp",
       "sourceUrl": "https://llmgateway.io/favicon/android-chrome-512x512.png",
       "pageUrl": "https://docs.llmgateway.io/",
       "sourceType": "official-site-icon",
@@ -313,7 +313,7 @@
     },
     "atomic-chat": {
       "name": "Atomic Chat",
-      "assetFile": "atomic-chat.png",
+      "assetFile": "atomic-chat.webp",
       "sourceUrl": "https://cdn.prod.website-files.com/69d4e04c943eea1581f96f37/69e2483aac5ed9e90b9a4dfc_atomic256.png",
       "pageUrl": "https://atomic.chat/",
       "sourceType": "official-site-icon",
@@ -323,7 +323,7 @@
     },
     "inception": {
       "name": "Inception",
-      "assetFile": "inception.png",
+      "assetFile": "inception.webp",
       "sourceUrl": "https://docs.inceptionlabs.ai/mintlify-assets/_mintlify/favicons/inception/CR-PGfA5KwciZhoS/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.inceptionlabs.ai/get-started/get-started",
       "sourceType": "official-site-icon",
@@ -331,7 +331,7 @@
     },
     "stepfun-step-plan": {
       "name": "StepFun Step Plan (China)",
-      "assetFile": "stepfun-step-plan.png",
+      "assetFile": "stepfun-step-plan.webp",
       "sourceUrl": "https://platform.stepfun.com/docs/_mintlify/favicons/stepfun/0Eq87sNRtH7IQj3X/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://platform.stepfun.com/docs/zh/step-plan/integrations/reasoning-api",
       "sourceType": "official-site-icon",
@@ -339,7 +339,7 @@
     },
     "cloudflare-workers-ai": {
       "name": "Cloudflare Workers AI",
-      "assetFile": "cloudflare-workers-ai.png",
+      "assetFile": "cloudflare-workers-ai.webp",
       "sourceUrl": "https://developers.cloudflare.com/favicon.png",
       "pageUrl": "https://developers.cloudflare.com/ai-gateway/",
       "sourceType": "official-parent-alias",
@@ -374,7 +374,7 @@
     },
     "helicone": {
       "name": "Helicone",
-      "assetFile": "helicone.png",
+      "assetFile": "helicone.webp",
       "sourceUrl": "https://docs.helicone.ai/mintlify-assets/_mintlify/favicons/helicone/My8DBiBXkkatGWhp/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.helicone.ai/getting-started/integration-method/openai-proxy",
       "sourceType": "official-site-icon",
@@ -391,7 +391,7 @@
     },
     "submodel": {
       "name": "submodel",
-      "assetFile": "submodel.avif",
+      "assetFile": "submodel.webp",
       "sourceUrl": "https://submodel.gitbook.io/docs/~gitbook/image?url=https%3A%2F%2F889575218-files.gitbook.io%2F%7E%2Ffiles%2Fv0%2Fb%2Fgitbook-x-prod.appspot.com%2Fo%2Forganizations%252FOnidOk7XQ819nWOgKR3G%252Fsites%252Fsite_gTUWz%252Ficon%252F3eL3v5WD72Nzj0ILxC3h%252Flogo_mini.png%3Falt%3Dmedia%26token%3D989b7a83-5012-46d3-a0e4-e2a9705771d2&width=180&height=180&sign=a7a38d63&sv=2",
       "pageUrl": "https://submodel.gitbook.io/docs",
       "sourceType": "official-site-icon",
@@ -415,7 +415,7 @@
     },
     "dinference": {
       "name": "DInference",
-      "assetFile": "dinference.png",
+      "assetFile": "dinference.webp",
       "sourceUrl": "https://api.dinference.com/swagger/favicon.png",
       "pageUrl": "https://dinference.com/",
       "sourceType": "official-site-icon",
@@ -423,7 +423,7 @@
     },
     "privatemode-ai": {
       "name": "Privatemode AI",
-      "assetFile": "privatemode-ai.png",
+      "assetFile": "privatemode-ai.webp",
       "sourceUrl": "https://docs.privatemode.ai/logo-192.png",
       "pageUrl": "https://docs.privatemode.ai/",
       "sourceType": "official-site-icon",
@@ -431,7 +431,7 @@
     },
     "unorouter": {
       "name": "UnoRouter",
-      "assetFile": "unorouter.png",
+      "assetFile": "unorouter.webp",
       "sourceUrl": "https://unorouter.com/images/icons/icon-512.png",
       "pageUrl": "https://unorouter.com/en/models",
       "sourceType": "official-site-icon",
@@ -439,7 +439,7 @@
     },
     "frogbot": {
       "name": "FrogBot",
-      "assetFile": "frogbot.png",
+      "assetFile": "frogbot.webp",
       "sourceUrl": "https://docs.frogbot.ai/mintlify-assets/_mintlify/favicons/firmware/-rhCEx-k_rFkB_Pu/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.frogbot.ai/",
       "sourceType": "official-site-icon",
@@ -447,7 +447,7 @@
     },
     "the-grid-ai": {
       "name": "The Grid AI",
-      "assetFile": "the-grid-ai.png",
+      "assetFile": "the-grid-ai.webp",
       "sourceUrl": "https://thegrid.ai/pwa-512x512.png",
       "pageUrl": "https://thegrid.ai/",
       "sourceType": "official-site-icon",
@@ -479,7 +479,7 @@
     },
     "regolo-ai": {
       "name": "Regolo AI",
-      "assetFile": "regolo-ai.png",
+      "assetFile": "regolo-ai.webp",
       "sourceUrl": "https://docs.regolo.ai/assets/favicon.png",
       "pageUrl": "https://docs.regolo.ai/",
       "sourceType": "official-site-icon",
@@ -487,7 +487,7 @@
     },
     "aiand": {
       "name": "ai&",
-      "assetFile": "aiand.png",
+      "assetFile": "aiand.webp",
       "sourceUrl": "https://docs.aiand.com/favicon.png",
       "pageUrl": "https://docs.aiand.com/",
       "sourceType": "official-site-icon",
@@ -529,7 +529,7 @@
     },
     "inference": {
       "name": "Inference",
-      "assetFile": "inference.png",
+      "assetFile": "inference.webp",
       "sourceUrl": "https://inference.net/web-app-manifest-512x512.png",
       "pageUrl": "https://inference.net/models/",
       "sourceType": "official-site-icon",
@@ -537,7 +537,7 @@
     },
     "evroc": {
       "name": "evroc",
-      "assetFile": "evroc.png",
+      "assetFile": "evroc.webp",
       "sourceUrl": "https://docs.evroc.com/favicon.png",
       "pageUrl": "https://docs.evroc.com/products/think/think.html",
       "sourceType": "official-site-icon",
@@ -561,7 +561,7 @@
     },
     "empiriolabs": {
       "name": "EmpirioLabs AI",
-      "assetFile": "empiriolabs.png",
+      "assetFile": "empiriolabs.webp",
       "sourceUrl": "https://docs.empiriolabs.ai/api/fern-docs/favicon.ico",
       "pageUrl": "https://docs.empiriolabs.ai/welcome",
       "sourceType": "official-site-icon",
@@ -578,7 +578,7 @@
     },
     "meta": {
       "name": "Meta",
-      "assetFile": "meta.png",
+      "assetFile": "meta.webp",
       "sourceUrl": "https://avatars.githubusercontent.com/u/153379578?s=512&v=4",
       "pageUrl": "https://github.com/meta-llama",
       "sourceType": "official-provider-profile",
@@ -595,7 +595,7 @@
     },
     "wafer.ai": {
       "name": "Wafer",
-      "assetFile": "wafer.ai.png",
+      "assetFile": "wafer.ai.webp",
       "sourceUrl": "https://docs.wafer.ai/mintlify-assets/_mintlify/favicons/herdora/vx5rCJFGYp2r3fz0/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.wafer.ai/serverless/setup",
       "sourceType": "official-site-icon",
@@ -611,7 +611,7 @@
     },
     "iflowcn": {
       "name": "iFlow",
-      "assetFile": "iflowcn.png",
+      "assetFile": "iflowcn.webp",
       "sourceUrl": "https://platform.iflow.cn/en/img/favicon.ico",
       "pageUrl": "https://platform.iflow.cn/en/docs",
       "sourceType": "official-site-icon",
@@ -619,7 +619,7 @@
     },
     "gitlab": {
       "name": "GitLab Duo",
-      "assetFile": "gitlab.png",
+      "assetFile": "gitlab.webp",
       "sourceUrl": "https://docs.gitlab.com/apple-touch-icon.png",
       "pageUrl": "https://docs.gitlab.com/user/duo_agent_platform/",
       "sourceType": "official-site-icon",
@@ -627,7 +627,7 @@
     },
     "bailing": {
       "name": "Bailing",
-      "assetFile": "bailing.png",
+      "assetFile": "bailing.webp",
       "sourceUrl": "https://mdn.alipayobjects.com/huamei_0prmtq/afts/img/A*f72ER6mn8REAAAAAAAAAAAAADvuFAQ/original",
       "pageUrl": "https://alipaytbox.yuque.com/sxs0ba/ling/intro",
       "sourceType": "official-site-icon",
@@ -635,7 +635,7 @@
     },
     "venice": {
       "name": "Venice AI",
-      "assetFile": "venice.png",
+      "assetFile": "venice.webp",
       "sourceUrl": "https://docs.venice.ai/mintlify-assets/_mintlify/favicons/veniceai/bx2bxRtmLEf0wvnq/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.venice.ai/overview/about-venice",
       "sourceType": "official-site-icon",
@@ -651,7 +651,7 @@
     },
     "scaleway": {
       "name": "Scaleway",
-      "assetFile": "scaleway.png",
+      "assetFile": "scaleway.webp",
       "sourceUrl": "https://www.scaleway.com/favicon/website/512.png",
       "pageUrl": "https://www.scaleway.com/en/docs/generative-apis/",
       "sourceType": "official-site-icon",
@@ -659,7 +659,7 @@
     },
     "togetherai": {
       "name": "Together AI",
-      "assetFile": "togetherai.png",
+      "assetFile": "togetherai.webp",
       "sourceUrl": "https://docs.together.ai/mintlify-assets/_mintlify/favicons/togetherai-52386018/GkjET5UlJhhSwWhA/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.together.ai/docs/serverless/models",
       "sourceType": "official-site-icon",
@@ -684,7 +684,7 @@
     },
     "model-oracle-ai": {
       "name": "Model Oracle AI",
-      "assetFile": "model-oracle-ai.png",
+      "assetFile": "model-oracle-ai.webp",
       "sourceUrl": "https://www.modeloracle.com/icon-192.png",
       "pageUrl": "https://www.modeloracle.com/setup/",
       "sourceType": "official-site-icon",
@@ -700,7 +700,7 @@
     },
     "lmstudio": {
       "name": "LMStudio",
-      "assetFile": "lmstudio.png",
+      "assetFile": "lmstudio.webp",
       "sourceUrl": "https://lmstudio.ai/assets/apple-touch-icon.png",
       "pageUrl": "https://lmstudio.ai/models",
       "sourceType": "official-site-icon",
@@ -708,7 +708,7 @@
     },
     "ovhcloud": {
       "name": "OVHcloud AI Endpoints",
-      "assetFile": "ovhcloud.png",
+      "assetFile": "ovhcloud.webp",
       "sourceUrl": "https://www.ovhcloud.com/android-icon-512x512.png",
       "pageUrl": "https://www.ovhcloud.com/en/public-cloud/ai-endpoints/catalog//",
       "sourceType": "official-site-icon",
@@ -772,7 +772,7 @@
     },
     "google-vertex-anthropic": {
       "name": "Vertex (Anthropic)",
-      "assetFile": "google-vertex-anthropic.png",
+      "assetFile": "google-vertex-anthropic.webp",
       "sourceUrl": "https://docs.cloud.google.com/_pwa/clouddocs/icons/icon-512x512.png",
       "pageUrl": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude",
       "sourceType": "official-site-icon",
@@ -788,7 +788,7 @@
     },
     "nova": {
       "name": "Nova",
-      "assetFile": "nova.png",
+      "assetFile": "nova.webp",
       "sourceUrl": "https://nova.amazon.com/website/logo-512x512.png",
       "pageUrl": "https://nova.amazon.com/dev/documentation",
       "sourceType": "official-site-icon",
@@ -796,7 +796,7 @@
     },
     "vultr": {
       "name": "Vultr",
-      "assetFile": "vultr.png",
+      "assetFile": "vultr.webp",
       "sourceUrl": "https://api.vultrinference.com/favicon.ico",
       "pageUrl": "https://api.vultrinference.com/",
       "sourceType": "official-site-icon",
@@ -820,7 +820,7 @@
     },
     "aki-io": {
       "name": "AKI.IO",
-      "assetFile": "aki-io.png",
+      "assetFile": "aki-io.webp",
       "sourceUrl": "https://aki.io/static/favicon/apple-touch-icon.png",
       "pageUrl": "https://aki.io/docs/",
       "sourceType": "official-site-icon",
@@ -828,7 +828,7 @@
     },
     "xai": {
       "name": "xAI",
-      "assetFile": "xai.png",
+      "assetFile": "xai.webp",
       "sourceUrl": "https://x.ai/icon.png?icon.1_9qbalr4uao5.png?dpl=923bfce49b0af45c818ab876c104b2f9594cebee",
       "pageUrl": "https://x.ai/",
       "sourceType": "official-site-icon",
@@ -844,7 +844,7 @@
     },
     "zenifra": {
       "name": "Zenifra",
-      "assetFile": "zenifra.png",
+      "assetFile": "zenifra.webp",
       "sourceUrl": "https://docs.zenifra.com/favicon-512.png",
       "pageUrl": "https://docs.zenifra.com/en",
       "sourceType": "official-site-icon",
@@ -852,7 +852,7 @@
     },
     "aihubmix": {
       "name": "AIHubMix",
-      "assetFile": "aihubmix.png",
+      "assetFile": "aihubmix.webp",
       "sourceUrl": "https://docs.aihubmix.com/mintlify-assets/_mintlify/favicons/aihubmix/oVt_FUKZRfRFWFpr/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.aihubmix.com/cn",
       "sourceType": "official-site-icon",
@@ -893,7 +893,7 @@
     },
     "ofox": {
       "name": "Ofox",
-      "assetFile": "ofox.png",
+      "assetFile": "ofox.webp",
       "sourceUrl": "https://ofox.ai/apple-icon.png",
       "pageUrl": "https://ofox.ai/docs",
       "sourceType": "official-site-icon",
@@ -901,7 +901,7 @@
     },
     "orcarouter": {
       "name": "OrcaRouter",
-      "assetFile": "orcarouter.png",
+      "assetFile": "orcarouter.webp",
       "sourceUrl": "https://docs.orcarouter.ai/mintlify-assets/_mintlify/favicons/orcarouter/JdlMFxkwwPyXobUc/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.orcarouter.ai/introduction",
       "sourceType": "official-site-icon",
@@ -926,7 +926,7 @@
     },
     "poolside": {
       "name": "Poolside",
-      "assetFile": "poolside.png",
+      "assetFile": "poolside.webp",
       "sourceUrl": "https://platform.poolside.ai/icon-180.png",
       "pageUrl": "https://platform.poolside.ai/",
       "sourceType": "official-site-icon",
@@ -934,7 +934,7 @@
     },
     "routing-run": {
       "name": "routing.run",
-      "assetFile": "routing-run.png",
+      "assetFile": "routing-run.webp",
       "sourceUrl": "https://app.routing.run/logo_trans_black.png",
       "pageUrl": "https://app.routing.run/docs",
       "sourceType": "official-site-icon",
@@ -942,7 +942,7 @@
     },
     "google-vertex": {
       "name": "Vertex",
-      "assetFile": "google-vertex.png",
+      "assetFile": "google-vertex.webp",
       "sourceUrl": "https://docs.cloud.google.com/_pwa/clouddocs/icons/icon-512x512.png",
       "pageUrl": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/google-models",
       "sourceType": "official-site-icon",
@@ -950,7 +950,7 @@
     },
     "tencent-token-plan": {
       "name": "Tencent Token Plan",
-      "assetFile": "tencent-token-plan.png",
+      "assetFile": "tencent-token-plan.webp",
       "sourceUrl": "https://cloudcache.tencent-cloud.com/open_proj/proj_qcloud_v2/gateway/shareicons/cloud.png",
       "pageUrl": "https://cloud.tencent.com",
       "sourceType": "official-parent-alias",
@@ -959,7 +959,7 @@
     },
     "synthetic": {
       "name": "Synthetic",
-      "assetFile": "synthetic.png",
+      "assetFile": "synthetic.webp",
       "sourceUrl": "https://dev.synthetic.new/web-app-manifest-512x512.png",
       "pageUrl": "https://dev.synthetic.new/docs/openai/chat-completions",
       "sourceType": "official-site-icon",
@@ -1009,7 +1009,7 @@
     },
     "minimax": {
       "name": "MiniMax (minimax.io)",
-      "assetFile": "minimax.png",
+      "assetFile": "minimax.webp",
       "sourceUrl": "https://platform.minimaxi.com/docs/_mintlify/favicons/minimax-zh/DMz0Zpj7JInghPSs/_generated/favicon/android-chrome-192x192.png",
       "pageUrl": "https://platform.minimaxi.com",
       "sourceType": "official-site-icon",
@@ -1017,7 +1017,7 @@
     },
     "groq": {
       "name": "Groq",
-      "assetFile": "groq.png",
+      "assetFile": "groq.webp",
       "sourceUrl": "https://groq.com/icon-512x512.png",
       "pageUrl": "https://console.groq.com/docs/api-reference",
       "sourceType": "official-site-icon",
@@ -1050,7 +1050,7 @@
     },
     "tensorx": {
       "name": "TensorX",
-      "assetFile": "tensorx.avif",
+      "assetFile": "tensorx.webp",
       "sourceUrl": "https://docs.tensorx.ai/~gitbook/image?url=https%3A%2F%2F3215652320-files.gitbook.io%2F%7E%2Ffiles%2Fv0%2Fb%2Fgitbook-x-prod.appspot.com%2Fo%2Forganizations%252FEoABXDdT2pD6ZHNh9o3M%252Fsites%252Fsite_6TBZl%252Ficon%252F2OzFdVVxsbcJZMwcuUHA%252Ftsx-icon.png%3Falt%3Dmedia%26token%3D7b7480c3-2755-48a3-bb18-6b3462d2b4a5&width=180&height=180&sign=c4d27436&sv=2",
       "pageUrl": "https://docs.tensorx.ai/",
       "sourceType": "official-site-icon",
@@ -1058,7 +1058,7 @@
     },
     "llama": {
       "name": "Llama",
-      "assetFile": "llama.png",
+      "assetFile": "llama.webp",
       "sourceUrl": "https://avatars.githubusercontent.com/u/153379578?s=512&v=4",
       "pageUrl": "https://github.com/meta-llama",
       "sourceType": "official-parent-alias",
@@ -1091,7 +1091,7 @@
     },
     "modelis": {
       "name": "Modelis",
-      "assetFile": "modelis.png",
+      "assetFile": "modelis.webp",
       "sourceUrl": "https://modelishub.com/modelis-favicon.png",
       "pageUrl": "https://modelishub.com/pricing",
       "sourceType": "official-site-icon",
@@ -1099,7 +1099,7 @@
     },
     "subconscious": {
       "name": "Subconscious",
-      "assetFile": "subconscious.png",
+      "assetFile": "subconscious.webp",
       "sourceUrl": "https://docs.subconscious.dev/mintlify-assets/_mintlify/favicons/subconscious/2hHL8oGE6IJvPCYk/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.subconscious.dev/overview",
       "sourceType": "official-site-icon",
@@ -1107,7 +1107,7 @@
     },
     "tencent-coding-plan": {
       "name": "Tencent Coding Plan (China)",
-      "assetFile": "tencent-coding-plan.png",
+      "assetFile": "tencent-coding-plan.webp",
       "sourceUrl": "https://cloudcache.tencent-cloud.com/open_proj/proj_qcloud_v2/gateway/shareicons/cloud.png",
       "pageUrl": "https://cloud.tencent.com",
       "sourceType": "official-parent-alias",
@@ -1132,7 +1132,7 @@
     },
     "github-models": {
       "name": "GitHub Models",
-      "assetFile": "github-models.png",
+      "assetFile": "github-models.webp",
       "sourceUrl": "https://docs.github.com/assets/cb-345/images/site/favicon.png",
       "pageUrl": "https://docs.github.com/en/github-models",
       "sourceType": "official-site-icon",
@@ -1157,7 +1157,7 @@
     },
     "novita-ai": {
       "name": "NovitaAI",
-      "assetFile": "novita-ai.png",
+      "assetFile": "novita-ai.webp",
       "sourceUrl": "https://novita.ai/icon-512x512.png",
       "pageUrl": "https://novita.ai/docs/guides/introduction",
       "sourceType": "official-site-icon",
@@ -1165,7 +1165,7 @@
     },
     "openrouter": {
       "name": "OpenRouter",
-      "assetFile": "openrouter.png",
+      "assetFile": "openrouter.webp",
       "sourceUrl": "https://openrouter.ai/icon-pwa.png",
       "pageUrl": "https://openrouter.ai/docs/quickstart",
       "sourceType": "official-site-icon",
@@ -1181,7 +1181,7 @@
     },
     "minimax-coding-plan": {
       "name": "MiniMax Token Plan (minimax.io)",
-      "assetFile": "minimax-coding-plan.png",
+      "assetFile": "minimax-coding-plan.webp",
       "sourceUrl": "https://platform.minimaxi.com/docs/_mintlify/favicons/minimax-zh/DMz0Zpj7JInghPSs/_generated/favicon/android-chrome-192x192.png",
       "pageUrl": "https://platform.minimaxi.com",
       "sourceType": "official-parent-alias",
@@ -1199,7 +1199,7 @@
     },
     "tinfoil": {
       "name": "Tinfoil",
-      "assetFile": "tinfoil.png",
+      "assetFile": "tinfoil.webp",
       "sourceUrl": "https://docs.tinfoil.sh/mintlify-assets/_mintlify/favicons/tinfoil/sNwaCdz1QwwGxW8p/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.tinfoil.sh/introduction",
       "sourceType": "official-site-icon",
@@ -1223,7 +1223,7 @@
     },
     "deepinfra": {
       "name": "Deep Infra",
-      "assetFile": "deepinfra.png",
+      "assetFile": "deepinfra.webp",
       "sourceUrl": "https://deepinfra.com/fav-192.png",
       "pageUrl": "https://deepinfra.com/models",
       "sourceType": "official-site-icon",
@@ -1231,7 +1231,7 @@
     },
     "anthropic": {
       "name": "Anthropic",
-      "assetFile": "anthropic.png",
+      "assetFile": "anthropic.webp",
       "sourceUrl": "https://platform.claude.com/apple-touch-icon.png",
       "pageUrl": "https://platform.claude.com/docs/en/api/overview",
       "sourceType": "official-site-icon",
@@ -1239,7 +1239,7 @@
     },
     "cloudflare-ai-gateway": {
       "name": "Cloudflare AI Gateway",
-      "assetFile": "cloudflare-ai-gateway.png",
+      "assetFile": "cloudflare-ai-gateway.webp",
       "sourceUrl": "https://developers.cloudflare.com/favicon.png",
       "pageUrl": "https://developers.cloudflare.com/ai-gateway/",
       "sourceType": "official-site-icon",
@@ -1264,7 +1264,7 @@
     },
     "stepfun-ai": {
       "name": "StepFun (Global)",
-      "assetFile": "stepfun-ai.png",
+      "assetFile": "stepfun-ai.webp",
       "sourceUrl": "https://platform.stepfun.ai/docs/_mintlify/favicons/stepfun2/WXEGJc9dAmit0J0n/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://platform.stepfun.ai/docs/en/guides/basic-concepts",
       "sourceType": "official-site-icon",
@@ -1272,7 +1272,7 @@
     },
     "chutes": {
       "name": "Chutes",
-      "assetFile": "chutes.png",
+      "assetFile": "chutes.webp",
       "sourceUrl": "https://chutes.ai/favicon.png",
       "pageUrl": "https://chutes.ai/",
       "sourceType": "official-site-icon",
@@ -1280,7 +1280,7 @@
     },
     "cerebras": {
       "name": "Cerebras",
-      "assetFile": "cerebras.png",
+      "assetFile": "cerebras.webp",
       "sourceUrl": "https://inference-docs.cerebras.ai/mintlify-assets/_mintlify/favicons/cerebras-inference/FcAuEx9Fi3BOAJGk/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://inference-docs.cerebras.ai/models/overview",
       "sourceType": "official-site-icon",
@@ -1304,7 +1304,7 @@
     },
     "ollama-cloud": {
       "name": "Ollama Cloud",
-      "assetFile": "ollama-cloud.png",
+      "assetFile": "ollama-cloud.webp",
       "sourceUrl": "https://ollama.com/public/apple-touch-icon.png",
       "pageUrl": "https://ollama.com/",
       "sourceType": "official-parent-alias",
@@ -1354,7 +1354,7 @@
     },
     "xpersona": {
       "name": "Xpersona",
-      "assetFile": "xpersona.png",
+      "assetFile": "xpersona.webp",
       "sourceUrl": "https://www.xpersona.co/icon.png",
       "pageUrl": "https://www.xpersona.co/docs",
       "sourceType": "official-site-icon",
@@ -1386,7 +1386,7 @@
     },
     "meganova": {
       "name": "Meganova",
-      "assetFile": "meganova.avif",
+      "assetFile": "meganova.webp",
       "sourceUrl": "https://docs.meganova.ai/~gitbook/image?url=https%3A%2F%2F1802503214-files.gitbook.io%2F%7E%2Ffiles%2Fv0%2Fb%2Fgitbook-x-prod.appspot.com%2Fo%2Forganizations%252FKtYsaIDdD6T0NymLM4XW%252Fsites%252Fsite_wosez%252Ficon%252F46JdP2oieKsTcTErXyJd%252FMegaNova_Logo_Blue_NoText.png%3Falt%3Dmedia%26token%3D48e1a45a-b1c2-4d53-aeac-5cb3cd8950ca&width=180&height=180&sign=aabeb4ea&sv=2",
       "pageUrl": "https://docs.meganova.ai/inference-models/text-generation",
       "sourceType": "official-site-icon",
@@ -1394,7 +1394,7 @@
     },
     "stepfun": {
       "name": "StepFun (China)",
-      "assetFile": "stepfun.png",
+      "assetFile": "stepfun.webp",
       "sourceUrl": "https://platform.stepfun.com/docs/_mintlify/favicons/stepfun/0Eq87sNRtH7IQj3X/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://platform.stepfun.com/docs/zh/guides/basic-concepts",
       "sourceType": "official-site-icon",
@@ -1427,7 +1427,7 @@
     },
     "minimax-cn": {
       "name": "MiniMax (minimaxi.com)",
-      "assetFile": "minimax-cn.png",
+      "assetFile": "minimax-cn.webp",
       "sourceUrl": "https://platform.minimaxi.com/docs/_mintlify/favicons/minimax-zh/DMz0Zpj7JInghPSs/_generated/favicon/android-chrome-192x192.png",
       "pageUrl": "https://platform.minimaxi.com",
       "sourceType": "official-parent-alias",
@@ -1436,7 +1436,7 @@
     },
     "ebcloud": {
       "name": "EBCloud",
-      "assetFile": "ebcloud.png",
+      "assetFile": "ebcloud.webp",
       "sourceUrl": "https://assets.ebtech.com/cloud-document/20260817155353331/favicon.ico",
       "pageUrl": "https://docs.ebtech.com/ai/model-api.html",
       "sourceType": "official-site-icon",
@@ -1452,7 +1452,7 @@
     },
     "minimax-cn-coding-plan": {
       "name": "MiniMax Token Plan (minimaxi.com)",
-      "assetFile": "minimax-cn-coding-plan.png",
+      "assetFile": "minimax-cn-coding-plan.webp",
       "sourceUrl": "https://platform.minimaxi.com/docs/_mintlify/favicons/minimax-zh/DMz0Zpj7JInghPSs/_generated/favicon/android-chrome-192x192.png",
       "pageUrl": "https://platform.minimaxi.com",
       "sourceType": "official-parent-alias",
@@ -1461,7 +1461,7 @@
     },
     "ollama": {
       "name": "Ollama",
-      "assetFile": "ollama.png",
+      "assetFile": "ollama.webp",
       "sourceUrl": "https://ollama.com/public/apple-touch-icon.png",
       "pageUrl": "https://ollama.com/",
       "sourceType": "official-site-icon",
