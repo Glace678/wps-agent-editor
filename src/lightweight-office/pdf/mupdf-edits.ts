@@ -19,6 +19,7 @@ import { checkpointDocumentJournal, findAnnotationOnPage, findEditableAnnotation
 import { applyStampAppearance, applyTextAppearance, updateStampAppearanceRect, updateTextAppearanceRect } from './mupdf-appearance'
 import { collectWaeAnnotationIds, graftPagesWithAnnotations } from './mupdf-graft'
 import { removeTargetedPageImage } from './mupdf-image-delete'
+import { mergeDocumentOutlines } from './mupdf-outlines'
 
 /**
  * Temporarily detach all pre-existing `/Annots` entries on a page while running
@@ -986,6 +987,7 @@ export function mergePdf(
       shrinkInterval: MERGE_GRAFT_SHRINK_INTERVAL,
       usedWaeIds,
     })
+    mergeDocumentOutlines(state.document, sourceDoc, targetIndex, sourceCount)
   } finally {
     destroyObject(sourceDoc)
     trimStore(0)
