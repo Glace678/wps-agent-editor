@@ -45,7 +45,118 @@ function persistBreakpoints(breakpoints: BreakpointMap): void {
   }
 }
 
+const MAX_CONSOLE_LINES = 2000
+
 let consoleId = 0
+
+type ScheduledFlush =
+  | { kind: 'raf'; id: number }
+  | { kind: 'microtask'; token: number }
+  | { kind: 'timeout'; id: ReturnType<typeof setTimeout> }
+
+let pendingOutputLines: DebugConsoleLine[] = []
+let pendingOutputSessionId: string | null = null
+let scheduledFlush: ScheduledFlush | null = null
+let microtaskToken = 0
+
+function appendLinesCapped(
+  existing: DebugConsoleLine[],
+  incoming: DebugConsoleLine[],
+): DebugConsoleLine[] {
+  if (incoming.length === 0) return existing
+  if (incoming.length >= MAX_CONSOLE_LINES) {
+    return incoming.slice(-MAX_CONSOLE_LINES)
+  }
+  const total = existing.length + incoming.length
+  if (total <= MAX_CONSOLE_LINES) {
+    return existing.length === 0 ? incoming.slice() : existing.concat(incoming)
+  }
+  return existing.slice(total - MAX_CONSOLE_LINES).concat(incoming)
+}
+
+function cancelScheduledOutputFlush(): void {
+  if (!scheduledFlush) return
+  if (scheduledFlush.kind === 'raf' && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(scheduledFlush.id)
+  } else if (scheduledFlush.kind === 'timeout') {
+    clearTimeout(scheduledFlush.id)
+  } else if (scheduledFlush.kind === 'microtask') {
+    microtaskToken += 1
+  }
+  scheduledFlush = null
+}
+
+function discardPendingOutput(): void {
+  cancelScheduledOutputFlush()
+  pendingOutputLines = []
+  pendingOutputSessionId = null
+}
+
+function takePendingOutputForSession(currentSessionId: string | null): DebugConsoleLine[] {
+  cancelScheduledOutputFlush()
+  if (pendingOutputLines.length === 0) {
+    pendingOutputSessionId = null
+    return []
+  }
+  if (pendingOutputSessionId !== null && pendingOutputSessionId !== currentSessionId) {
+    pendingOutputLines = []
+    pendingOutputSessionId = null
+    return []
+  }
+  const batch = pendingOutputLines
+  pendingOutputLines = []
+  pendingOutputSessionId = null
+  return batch
+}
+
+function flushPendingOutput(): void {
+  const batch = takePendingOutputForSession(useDebugStore.getState().sessionId)
+  if (batch.length === 0) return
+  useDebugStore.setState((state) => ({
+    consoleLines: appendLinesCapped(state.consoleLines, batch),
+  }))
+}
+
+function scheduleOutputFlush(): void {
+  if (scheduledFlush) return
+  if (typeof requestAnimationFrame === 'function') {
+    const id = requestAnimationFrame(() => {
+      scheduledFlush = null
+      flushPendingOutput()
+    })
+    scheduledFlush = { kind: 'raf', id }
+    return
+  }
+  if (typeof queueMicrotask === 'function') {
+    microtaskToken += 1
+    const token = microtaskToken
+    scheduledFlush = { kind: 'microtask', token }
+    queueMicrotask(() => {
+      if (scheduledFlush?.kind !== 'microtask' || scheduledFlush.token !== token) return
+      scheduledFlush = null
+      flushPendingOutput()
+    })
+    return
+  }
+  const id = setTimeout(() => {
+    scheduledFlush = null
+    flushPendingOutput()
+  }, 0)
+  scheduledFlush = { kind: 'timeout', id }
+}
+
+function enqueueOutputLine(sessionId: string, line: Omit<DebugConsoleLine, 'id'>): void {
+  if (pendingOutputSessionId !== null && pendingOutputSessionId !== sessionId) {
+    discardPendingOutput()
+  }
+  pendingOutputSessionId = sessionId
+  consoleId += 1
+  pendingOutputLines.push({ ...line, id: `c${consoleId}` })
+  if (pendingOutputLines.length > MAX_CONSOLE_LINES * 2) {
+    pendingOutputLines = pendingOutputLines.slice(-MAX_CONSOLE_LINES)
+  }
+  scheduleOutputFlush()
+}
 
 interface DebugState {
   sessionId: string | null
@@ -115,6 +226,7 @@ export const useDebugStore = create<DebugState>((set, get) => ({
 
   beginSession: (sessionId, file) => {
     if (get().status !== 'idle' || get().pendingStartId) return false
+    discardPendingOutput()
     consoleId += 1
     set({
       status: 'starting',
@@ -154,14 +266,16 @@ export const useDebugStore = create<DebugState>((set, get) => ({
 
   setPaused: (frames, variables) => {
     const top = frames[0]
-    set({
+    const pending = takePendingOutputForSession(get().sessionId)
+    set((state) => ({
       status: 'paused',
       frames,
       variables,
       currentFile: top?.file || null,
       currentLine: top?.line ?? null,
       statusMessage: '已暂停',
-    })
+      ...(pending.length > 0 ? { consoleLines: appendLinesCapped(state.consoleLines, pending) } : {}),
+    }))
   },
 
   setResumed: () => {
@@ -176,7 +290,11 @@ export const useDebugStore = create<DebugState>((set, get) => ({
   },
 
   endSession: (message) => {
+    const pending = takePendingOutputForSession(get().sessionId)
     consoleId += 1
+    const incoming = message
+      ? [...pending, { id: `c${consoleId}`, kind: 'system' as const, text: message }]
+      : pending
     set((state) => ({
       status: 'idle',
       sessionId: null,
@@ -187,20 +305,26 @@ export const useDebugStore = create<DebugState>((set, get) => ({
       frames: [],
       variables: [],
       statusMessage: message ?? '',
-      consoleLines: message
-        ? [...state.consoleLines, { id: `c${consoleId}`, kind: 'system', text: message }]
+      consoleLines: incoming.length > 0
+        ? appendLinesCapped(state.consoleLines, incoming)
         : state.consoleLines,
     }))
   },
 
   addConsoleLine: (line) => {
+    const pending = takePendingOutputForSession(get().sessionId)
     consoleId += 1
+    const nextLine: DebugConsoleLine = { ...line, id: `c${consoleId}` }
+    const incoming = pending.length > 0 ? [...pending, nextLine] : [nextLine]
     set((state) => ({
-      consoleLines: [...state.consoleLines, { ...line, id: `c${consoleId}` }].slice(-2000),
+      consoleLines: appendLinesCapped(state.consoleLines, incoming),
     }))
   },
 
-  clearConsole: () => set({ consoleLines: [] }),
+  clearConsole: () => {
+    discardPendingOutput()
+    set({ consoleLines: [] })
+  },
 }))
 
 // #3: cross-window breakpoint sync. Breakpoints toggled in another window are
@@ -223,7 +347,7 @@ export function handleDebugEvent(sessionId: string, event: DebugEvent): void {
       })
       break
     case 'output':
-      store.addConsoleLine({ kind: event.kind === 'stderr' ? 'err' : 'out', text: event.text })
+      enqueueOutputLine(sessionId, { kind: event.kind === 'stderr' ? 'err' : 'out', text: event.text })
       break
     case 'paused':
       store.setPaused(event.frames, event.variables)
@@ -238,6 +362,8 @@ export function handleDebugEvent(sessionId: string, event: DebugEvent): void {
         store.addConsoleLine({ kind: 'err', text: event.error })
       } else if (event.result !== undefined) {
         store.addConsoleLine({ kind: 'eval', text: event.result })
+      } else {
+        flushPendingOutput()
       }
       break
     case 'error': {

@@ -144,6 +144,40 @@ test('shortcut recorder shows a modifier before completing the chord', () => {
   })
 })
 
+test('captureShortcutChord rejects bare Tab and Shift+Tab while keeping modified Tab chords', () => {
+  assert.equal(captureShortcutChord(keyEvent({ key: 'Tab' })), null)
+  assert.equal(captureShortcutChord(keyEvent({ key: 'Tab', shiftKey: true })), null)
+  assert.equal(captureShortcutChord(keyEvent({ key: 'Tab' }), ['Shift']), null)
+
+  assert.deepEqual(captureShortcutChord(keyEvent({ key: 'Tab', ctrlKey: true })), {
+    chord: 'Ctrl+Tab',
+    complete: true,
+    modifiers: ['Ctrl'],
+  })
+  assert.deepEqual(captureShortcutChord(keyEvent({ key: 'Tab', ctrlKey: true, shiftKey: true })), {
+    chord: 'Ctrl+Shift+Tab',
+    complete: true,
+    modifiers: ['Ctrl', 'Shift'],
+  })
+  assert.deepEqual(captureShortcutChord(keyEvent({ key: 'Tab', metaKey: true }), [], { isMac: true }), {
+    chord: 'Ctrl+Tab',
+    complete: true,
+    modifiers: ['Ctrl'],
+  })
+  assert.equal(captureShortcutChord(keyEvent({ key: 'Tab', metaKey: true }), [], { isMac: false }), null)
+  assert.equal(captureShortcutChord(keyEvent({ key: 'Tab', ctrlKey: true }), [], { isMac: true }), null)
+  assert.deepEqual(captureShortcutChord(keyEvent({ key: 'Tab', altKey: true })), {
+    chord: 'Alt+Tab',
+    complete: true,
+    modifiers: ['Alt'],
+  })
+  assert.deepEqual(captureShortcutChord(keyEvent({ key: 'Tab' }), ['Ctrl']), {
+    chord: 'Ctrl+Tab',
+    complete: true,
+    modifiers: ['Ctrl'],
+  })
+})
+
 test('custom chord resolves through the same runtime path', () => {
   const overrides = { 'file.new': 'Ctrl+M' }
   const custom = resolveOfficeShortcut(keyEvent({ key: 'm', ctrlKey: true }), 'text', overrides)
@@ -165,11 +199,44 @@ test('conflict detection uses effective chords and overlapping scopes', () => {
   assert.equal(shortcutContextsOverlap(['all'], ['excel']), true)
 })
 
-test('conflict detection recognizes overlapping plus-key events', () => {
-  assert.equal(shortcutChordsConflict('Ctrl++', 'Ctrl+='), true)
+test('conflict detection keeps Ctrl++ and Ctrl+= independent while detecting exact conflicts', () => {
+  assert.equal(shortcutChordsConflict('Ctrl++', 'Ctrl+='), false)
   assert.equal(shortcutChordsConflict('Ctrl+=', 'Ctrl+Shift++'), false)
-  const conflicts = findShortcutConflicts('file.new', 'Ctrl++')
-  assert.ok(conflicts.some((binding) => binding.actionId === 'zoomIn'))
+  const plusConflicts = findShortcutConflicts('file.new', 'Ctrl++')
+  assert.ok(plusConflicts.some((binding) => binding.id === 'view.zoomIn.plus'))
+  const equalConflicts = findShortcutConflicts('file.new', 'Ctrl+=')
+  assert.ok(equalConflicts.some((binding) => binding.id === 'view.zoomIn'))
+})
+
+test('rebinding view.zoomIn releases Ctrl+= while keeping Ctrl+Shift+= on view.zoomIn.plus and ignoring Ctrl+Shift+-', () => {
+  const overrides = { 'view.zoomIn': 'Ctrl+Alt+I' }
+  assert.equal(
+    resolveOfficeShortcut(keyEvent({ key: '=', ctrlKey: true, code: 'Equal' }), 'word', overrides),
+    null,
+  )
+  const custom = resolveOfficeShortcut(
+    keyEvent({ key: 'i', ctrlKey: true, altKey: true }),
+    'word',
+    overrides,
+  )
+  assert.equal(custom?.bindingId, 'view.zoomIn')
+  assert.equal(custom?.actionId, 'zoomIn')
+
+  const plus = resolveOfficeShortcut(
+    keyEvent({ key: '+', ctrlKey: true, shiftKey: true, code: 'Equal' }),
+    'word',
+    overrides,
+  )
+  assert.equal(plus?.bindingId, 'view.zoomIn.plus')
+  assert.equal(plus?.actionId, 'zoomIn')
+
+  assert.equal(
+    resolveOfficeShortcut(
+      keyEvent({ key: '_', ctrlKey: true, shiftKey: true, code: 'Minus' }),
+      'word',
+    ),
+    null,
+  )
 })
 
 test('alternate bindings for the same action are not functional conflicts', () => {

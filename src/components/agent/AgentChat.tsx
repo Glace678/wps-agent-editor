@@ -28,8 +28,9 @@ import {
 import { selectAgentAttachmentPaths } from '@/lib/agent-attachment-picker'
 import {
   parseSessionCacheSummary,
+  SESSION_CACHE_TONE_CLASS,
+  SESSION_CACHE_UNMEASURED_KEY,
   summarizeSessionCacheKey,
-  type SessionCacheTone,
 } from '@/lib/agent-session-cache'
 import { AgentModelPicker } from './AgentModelPicker'
 import { AgentReasoningPicker } from './AgentReasoningPicker'
@@ -39,13 +40,6 @@ import { STARTER_PROMPTS } from './starter-prompts'
 const AgentChatHistory = lazy(() =>
   import('./AgentChatHistory').then((mod) => ({ default: mod.AgentChatHistory })),
 )
-
-const SESSION_CACHE_TONE_CLASS: Record<SessionCacheTone, string> = {
-  high: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
-  partial: 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-400',
-  warmed: 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-400',
-  neutral: 'border-border/70 bg-muted/50 text-muted-foreground',
-}
 
 const SessionCachePill = memo(function SessionCachePill({
   agentId,
@@ -61,6 +55,27 @@ const SessionCachePill = memo(function SessionCachePill({
   const summaryKey = useAgentStore((state) =>
     summarizeSessionCacheKey(state.messages[agentId], { providerId, model }),
   )
+  if (!summaryKey) return null
+
+  if (summaryKey === SESSION_CACHE_UNMEASURED_KEY) {
+    const tooltip = t('agentUi.sessionCacheUnsupportedTooltip')
+    return (
+      <span
+        className={cn(
+          'inline-flex h-5 items-center gap-1 rounded-full border px-1.5 text-[10px] font-medium tabular-nums',
+          SESSION_CACHE_TONE_CLASS.neutral,
+        )}
+        title={tooltip}
+        aria-label={tooltip}
+        data-testid="agent-session-cache-rate"
+        data-cache-state="unmeasured"
+      >
+        <Database className="h-2.5 w-2.5 shrink-0" />
+        <span>{t('agentUi.cacheUnsupportedBadge')}</span>
+      </span>
+    )
+  }
+
   const metrics = parseSessionCacheSummary(summaryKey)
   if (!metrics) return null
 
@@ -82,6 +97,8 @@ const SessionCachePill = memo(function SessionCachePill({
       title={tooltip}
       aria-label={tooltip}
       data-testid="agent-session-cache-rate"
+      data-cache-state="measured"
+      data-cache-tone={tone}
     >
       <Database className="h-2.5 w-2.5 shrink-0" />
       <span>{isWarmedOnly ? t('agentUi.cacheWarmedBadge') : t('agentUi.cacheBadge', { rate: rateText })}</span>
