@@ -16,6 +16,7 @@ import {
   IME_COMPOSITION_END_GRACE_MS,
   __resetImeCompositionStateForTests,
   ensureImeCompositionTracking,
+  isDocumentImeComposing,
   isImeComposing,
   isImeCompositionActive,
 } from '../src/lib/ime'
@@ -280,27 +281,61 @@ try {
     return ev
   }
 
-  // 5a. Capture-phase document blur resets composing without triggering grace window.
+  const withFixedNow = (nowMs: number, fn: () => void) => {
+    const prevDateNow = Date.now
+    Date.now = () => nowMs
+    try {
+      fn()
+    } finally {
+      Date.now = prevDateNow
+    }
+  }
+
+  // 5a. Capture-phase document blur on active target resets composing and preserves grace window.
   __resetImeCompositionStateForTests(doc)
   input.dispatchEvent(new dom.window.Event('compositionstart', { bubbles: true }))
   assert.equal(isImeCompositionActive(doc), true)
-  input.dispatchEvent(new dom.window.FocusEvent('blur', { bubbles: false }))
+  const blurEndAt = 1_700_000_010_000
+  withFixedNow(blurEndAt, () => {
+    input.dispatchEvent(new dom.window.FocusEvent('blur', { bubbles: false }))
+  })
   assert.equal(isImeCompositionActive(doc), false)
-  assert.equal(isImeComposing(makeKeyEvent({ key: 'Enter', keyCode: 13 })), false)
+  assert.equal(isImeComposing(makeKeyEvent({ key: 'Enter', keyCode: 13 }), blurEndAt), true)
+  assert.equal(isImeComposing(makeKeyEvent({ key: 'Escape', keyCode: 27 }), blurEndAt + IME_COMPOSITION_END_GRACE_MS), true)
+  assert.equal(
+    isImeComposing(makeKeyEvent({ key: 'Tab', keyCode: 9 }), { nowMs: blurEndAt + 10, includeTab: true }),
+    true,
+  )
+  assert.equal(isImeComposing(makeKeyEvent({ key: 'Enter', keyCode: 13 }), blurEndAt + IME_COMPOSITION_END_GRACE_MS + 1), false)
+  assert.equal(isImeComposing(makeKeyEvent({ key: 'Escape', keyCode: 27 }), blurEndAt + IME_COMPOSITION_END_GRACE_MS + 1), false)
 
-  // 5b. Capture-phase document focusout resets composing.
+  // 5b. Capture-phase document focusout on active target resets composing and preserves grace window.
+  __resetImeCompositionStateForTests(doc)
   input.dispatchEvent(new dom.window.Event('compositionstart', { bubbles: true }))
   assert.equal(isImeCompositionActive(doc), true)
-  input.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }))
+  const focusoutEndAt = 1_700_000_020_000
+  withFixedNow(focusoutEndAt, () => {
+    input.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }))
+  })
   assert.equal(isImeCompositionActive(doc), false)
-  assert.equal(isImeComposing(makeKeyEvent({ key: 'Enter', keyCode: 13 })), false)
+  assert.equal(isImeComposing(makeKeyEvent({ key: 'Enter', keyCode: 13 }), focusoutEndAt), true)
+  assert.equal(isImeComposing(makeKeyEvent({ key: 'Escape', keyCode: 27 }), focusoutEndAt + IME_COMPOSITION_END_GRACE_MS), true)
+  assert.equal(isImeComposing(makeKeyEvent({ key: 'Enter', keyCode: 13 }), focusoutEndAt + IME_COMPOSITION_END_GRACE_MS + 1), false)
+  assert.equal(isImeComposing(makeKeyEvent({ key: 'Escape', keyCode: 27 }), focusoutEndAt + IME_COMPOSITION_END_GRACE_MS + 1), false)
 
-  // 5c. Window blur resets composing when compositionend is dropped.
+  // 5c. Window blur resets composing when compositionend is dropped and preserves grace window.
+  __resetImeCompositionStateForTests(doc)
   input.dispatchEvent(new dom.window.Event('compositionstart', { bubbles: true }))
   assert.equal(isImeCompositionActive(doc), true)
-  dom.window.dispatchEvent(new dom.window.Event('blur'))
+  const winBlurEndAt = 1_700_000_030_000
+  withFixedNow(winBlurEndAt, () => {
+    dom.window.dispatchEvent(new dom.window.Event('blur'))
+  })
   assert.equal(isImeCompositionActive(doc), false)
-  assert.equal(isImeComposing(makeKeyEvent({ key: 'Enter', keyCode: 13 })), false)
+  assert.equal(isImeComposing(makeKeyEvent({ key: 'Enter', keyCode: 13 }), winBlurEndAt), true)
+  assert.equal(isImeComposing(makeKeyEvent({ key: 'Escape', keyCode: 27 }), winBlurEndAt + IME_COMPOSITION_END_GRACE_MS), true)
+  assert.equal(isImeComposing(makeKeyEvent({ key: 'Enter', keyCode: 13 }), winBlurEndAt + IME_COMPOSITION_END_GRACE_MS + 1), false)
+  assert.equal(isImeComposing(makeKeyEvent({ key: 'Escape', keyCode: 27 }), winBlurEndAt + IME_COMPOSITION_END_GRACE_MS + 1), false)
 
   // 5d. Unmounting / disconnecting the composing element self-heals on next query.
   const transientInput = doc.createElement('input')
@@ -352,6 +387,37 @@ try {
   assert.equal(isImeComposing(makeKeyEventForTarget(shadowInput, { key: 'Enter', isComposing: false })), true)
   assert.equal(isImeComposing(makeKeyEventForTarget(shadowHost, { key: 'Enter', isComposing: false })), true)
   assert.equal(isImeCompositionActive(doc), true)
+
+  // 5g. Unrelated element blur/focusout must NOT clear active composition on another editor.
+  __resetImeCompositionStateForTests(doc)
+  const toolbarBtn = doc.createElement('button')
+  toolbarBtn.id = 'toolbar-btn'
+  doc.body.appendChild(toolbarBtn)
+  input.dispatchEvent(new dom.window.Event('compositionstart', { bubbles: true }))
+  assert.equal(isImeCompositionActive(doc), true)
+  assert.equal(isDocumentImeComposing(doc), true)
+  toolbarBtn.dispatchEvent(new dom.window.FocusEvent('blur', { bubbles: false }))
+  assert.equal(isImeCompositionActive(doc), true)
+  assert.equal(isDocumentImeComposing(doc), true)
+  toolbarBtn.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }))
+  assert.equal(isImeCompositionActive(doc), true)
+  assert.equal(isDocumentImeComposing(doc), true)
+  assert.equal(isImeComposing(makeKeyEvent({ key: 'Enter', isComposing: false, keyCode: 13 })), true)
+
+  // 5h. Non-composing blur/focusout on unrelated element, active input, or window must NOT write grace timestamp.
+  __resetImeCompositionStateForTests(doc)
+  const idleBlurAt = 1_700_000_040_000
+  withFixedNow(idleBlurAt, () => {
+    toolbarBtn.dispatchEvent(new dom.window.FocusEvent('blur', { bubbles: false }))
+    toolbarBtn.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }))
+    input.dispatchEvent(new dom.window.FocusEvent('blur', { bubbles: false }))
+    input.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }))
+    dom.window.dispatchEvent(new dom.window.Event('blur'))
+  })
+  assert.equal(isImeCompositionActive(doc), false)
+  assert.equal(isImeComposing(makeKeyEvent({ key: 'Enter', keyCode: 13 }), idleBlurAt), false)
+  assert.equal(isImeComposing(makeKeyEvent({ key: 'Escape', keyCode: 27 }), idleBlurAt), false)
+  assert.equal(isImeComposing(makeKeyEvent({ key: 'Tab', keyCode: 9 }), { nowMs: idleBlurAt, includeTab: true }), false)
 
   // Reset helper clears state cleanly.
   __resetImeCompositionStateForTests(doc)
