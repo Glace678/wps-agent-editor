@@ -86,7 +86,6 @@ const pptxDist = path.join(root, 'node_modules', '@aiden0z', 'pptx-renderer', 'd
 for (const file of [
   'aiden0z-pptx-renderer.es.js',
   'aiden0z-pptx-renderer.browser.es.js',
-  'aiden0z-pptx-renderer.cjs',
 ]) {
   const target = path.join(pptxDist, file)
   const source = existsSync(target) ? readText(target) : ''
@@ -116,9 +115,6 @@ for (const file of [
 const pptxEsmSource = existsSync(path.join(pptxDist, 'aiden0z-pptx-renderer.es.js'))
   ? readText(path.join(pptxDist, 'aiden0z-pptx-renderer.es.js'))
   : ''
-const pptxCjsSource = existsSync(path.join(pptxDist, 'aiden0z-pptx-renderer.cjs'))
-  ? readText(path.join(pptxDist, 'aiden0z-pptx-renderer.cjs'))
-  : ''
 const pptxEchartsLoaderSource = existsSync(path.join(pptxDist, 'echarts-loader.es.js'))
   ? readText(path.join(pptxDist, 'echarts-loader.es.js'))
   : ''
@@ -130,11 +126,6 @@ check(
     && !pptxEsmSource.includes('from "echarts/core"')
     && pptxEsmSource.includes('const wo = await loadEchartsRuntime();'),
   'pptx-renderer ESM ECharts lazy-load markers missing from dist/aiden0z-pptx-renderer.es.js',
-)
-check(
-  !pptxCjsSource.includes('aa=require("echarts/core")')
-    && pptxCjsSource.includes('const Ro=await loadEchartsRuntime();'),
-  'pptx-renderer CJS ECharts lazy-load markers missing from dist/aiden0z-pptx-renderer.cjs',
 )
 check(
   pptxEchartsLoaderSource.includes('export function createEchartsRuntimeLoader(')
@@ -444,6 +435,19 @@ const srcSuperdocMinRefs = findFilesReferencing(path.join(root, 'src'), 'superdo
 check(
   srcSuperdocMinRefs.length === 0,
   `src/ must not reference superdoc.min.js (found in: ${srcSuperdocMinRefs.join(', ')})`,
+)
+const pptxPatchPath = path.join(root, 'patches', '@aiden0z+pptx-renderer+1.2.4.patch')
+if (existsSync(pptxPatchPath)) {
+  const pptxPatchSource = readText(pptxPatchPath)
+  check(
+    !pptxPatchSource.includes('aiden0z-pptx-renderer.cjs'),
+    'patches/@aiden0z+pptx-renderer+1.2.4.patch must not contain aiden0z-pptx-renderer.cjs diff section',
+  )
+}
+const srcPptxCjsRefs = findFilesReferencing(path.join(root, 'src'), 'aiden0z-pptx-renderer.cjs')
+check(
+  srcPptxCjsRefs.length === 0,
+  `src/ must not reference aiden0z-pptx-renderer.cjs (found in: ${srcPptxCjsRefs.join(', ')})`,
 )
 
 const fortuneDist = path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist')
