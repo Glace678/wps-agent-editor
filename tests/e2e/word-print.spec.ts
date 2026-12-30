@@ -266,6 +266,12 @@ test.describe('Word print CSS visibility and virtualization lifecycle', () => {
       )
     }, { timeout: 5_000 }).toBe(2)
     await expect(page.locator('.superdoc-page')).toHaveCount(TOTAL_PAGES)
+    // Transient focus jitter during the 1500ms async-print grace window must NOT tear down print state.
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await expect(page.locator('.superdoc-page')).toHaveCount(TOTAL_PAGES)
+    await expect(page.locator('style[data-word-print-page-rules="true"]')).toHaveCount(1)
+    // Once the 1500ms focus grace window elapses, window focus restores virtualization and cleans up @page rules.
+    await page.waitForTimeout(1_600)
     await page.evaluate(() => window.dispatchEvent(new Event('focus')))
     await expect.poll(async () => page.locator('.superdoc-page').count(), { timeout: 5_000 }).toBeLessThan(TOTAL_PAGES)
     await expect(page.locator('style[data-word-print-page-rules="true"]')).toHaveCount(0)
