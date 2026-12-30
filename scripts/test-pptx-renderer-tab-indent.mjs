@@ -1054,3 +1054,351 @@ for (const [label, mod] of bundles) {
 console.log('pptx-renderer tab-indent and color-pipeline regression tests passed across node-esm, browser-esm, and cjs')
 
 }
+
+{
+// ---------------------------------------------------------------------------
+// mc:AlternateContent recursive unwrapping & Fallback regression tests (3 bundles)
+// ---------------------------------------------------------------------------
+function makeTextShapeXml({
+  id,
+  name,
+  text,
+  x = 914400,
+  y = 914400,
+  cx = 2743200,
+  cy = 914400,
+  phXml = '',
+}) {
+  return `<p:sp>
+    <p:nvSpPr>
+      <p:cNvPr id="${id}" name="${name}"/>
+      <p:cNvSpPr/>
+      <p:nvPr>${phXml}</p:nvPr>
+    </p:nvSpPr>
+    <p:spPr>
+      <a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>
+      <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+    </p:spPr>
+    <p:txBody>
+      <a:bodyPr/>
+      <a:p><a:r><a:rPr sz="1600"/><a:t>${text}</a:t></a:r></a:p>
+    </p:txBody>
+  </p:sp>`
+}
+
+function buildAlternateContentFiles({
+  slideSpTreeInnerXml = '',
+  masterSpTreeInnerXml = '',
+  layoutSpTreeInnerXml = '',
+  slideExtraRelsXml = '',
+  diagramDrawings = new Map(),
+} = {}) {
+  const presentationXml = `<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst>
+  <p:sldSz cx="9144000" cy="6858000"/>
+</p:presentation>`
+
+  const presentationRelsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>`
+
+  const masterXml = `<?xml version="1.0" encoding="UTF-8"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+             xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <p:cSld><p:spTree>${masterSpTreeInnerXml}</p:spTree></p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+</p:sldMaster>`
+
+  const layoutXml = `<?xml version="1.0" encoding="UTF-8"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+             xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <p:cSld><p:spTree>${layoutSpTreeInnerXml}</p:spTree></p:cSld>
+</p:sldLayout>`
+
+  const layoutRelsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>`
+
+  const slideXml = `<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+       xmlns:cx="http://schemas.microsoft.com/office/drawing/2014/chartex">
+  <p:cSld>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>
+      ${slideSpTreeInnerXml}
+    </p:spTree>
+  </p:cSld>
+</p:sld>`
+
+  const slideRelsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  ${slideExtraRelsXml}
+</Relationships>`
+
+  return {
+    contentTypes: '',
+    presentation: presentationXml,
+    presentationRels: presentationRelsXml,
+    slides: new Map([['ppt/slides/slide1.xml', slideXml]]),
+    slideRels: new Map([['ppt/slides/_rels/slide1.xml.rels', slideRelsXml]]),
+    slideLayouts: new Map([['ppt/slideLayouts/slideLayout1.xml', layoutXml]]),
+    slideLayoutRels: new Map([['ppt/slideLayouts/_rels/slideLayout1.xml.rels', layoutRelsXml]]),
+    slideMasters: new Map([['ppt/slideMasters/slideMaster1.xml', masterXml]]),
+    slideMasterRels: new Map(),
+    themes: new Map(),
+    themeOverrides: new Map(),
+    media: new Map(),
+    charts: new Map(),
+    chartRels: new Map(),
+    chartStyles: new Map(),
+    chartColors: new Map(),
+    diagramDrawings,
+  }
+}
+
+function collectTextInOrder(rootEl) {
+  const texts = []
+  function walk(node) {
+    if (!node || node.nodeType !== 1) {
+      return
+    }
+    if (node.tagName === 'SPAN' && node.textContent.trim().length > 0) {
+      texts.push(node.textContent.trim())
+    }
+    for (const child of node.children || []) {
+      walk(child)
+    }
+  }
+  walk(rootEl)
+  return texts
+}
+
+function wrapNestedAlternateContent(innerXml, depth) {
+  let xml = innerXml
+  for (let i = 0; i < depth; i++) {
+    xml = `<mc:AlternateContent>
+      <mc:Choice Requires="cx"><p:sp><p:nvSpPr><p:cNvPr id="${900 + i}" name="Choice${i}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:t>UNSUPPORTED_CHOICE_${i}</a:t></a:r></a:p></p:txBody></p:sp></mc:Choice>
+      <mc:Fallback>${xml}</mc:Fallback>
+    </mc:AlternateContent>`
+  }
+  return xml
+}
+
+for (const [label, mod] of bundles) {
+  // Case 11: Top-level p:spTree ChartEx Choice(Requires="cx") + Fallback renders fallback shape & text
+  {
+    const files = buildAlternateContentFiles({
+      slideSpTreeInnerXml: `
+        <mc:AlternateContent>
+          <mc:Choice Requires="cx">
+            <p:graphicFrame>
+              <p:nvGraphicFramePr><p:cNvPr id="10" name="WaterfallChartEx"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+              <p:xfrm><a:off x="914400" y="914400"/><a:ext cx="4572000" cy="2743200"/></p:xfrm>
+              <a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/drawing/2014/chartex"><cx:chart r:id="rId99"/></a:graphicData></a:graphic>
+            </p:graphicFrame>
+          </mc:Choice>
+          <mc:Fallback>
+            ${makeTextShapeXml({ id: 11, name: 'ChartExFallback', text: 'CHARTEX_FALLBACK_OK', x: 914400, y: 1828800, cx: 3657600, cy: 914400 })}
+          </mc:Fallback>
+        </mc:AlternateContent>
+      `,
+    })
+    const pres = mod.buildPresentation(files)
+    assert.equal(pres.slides[0].nodes.length, 1, `${label}: expected 1 unwrapped ChartEx fallback node`)
+    assert.equal(pres.slides[0].nodes[0].name, 'ChartExFallback', `${label}: expected ChartExFallback node name`)
+    assert.equal(pres.slides[0].nodes[0].position.x, 96, `${label}: expected fallback x=96px`)
+    assert.equal(pres.slides[0].nodes[0].position.y, 192, `${label}: expected fallback y=192px`)
+    const { element: slideEl } = mod.renderSlide(pres, pres.slides[0])
+    const texts = collectTextInOrder(slideEl)
+    assert.ok(texts.includes('CHARTEX_FALLBACK_OK'), `${label}: expected CHARTEX_FALLBACK_OK text in rendered slide`)
+    const matches = mod.searchPresentation(pres, 'CHARTEX_FALLBACK_OK')
+    assert.equal(matches.length, 1, `${label}: expected searchPresentation to index unwrapped fallback text`)
+    const serialized = mod.serializePresentation(pres)
+    assert.equal(serialized.slides[0].nodes.length, 1, `${label}: expected serializePresentation to include unwrapped fallback node`)
+  }
+
+  // Case 12: Group p:grpSp containing mc:AlternateContent renders fallback child
+  {
+    const files = buildAlternateContentFiles({
+      slideSpTreeInnerXml: `
+        <p:grpSp>
+          <p:nvGrpSpPr><p:cNvPr id="20" name="GroupWithMC"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+          <p:grpSpPr>
+            <a:xfrm><a:off x="0" y="0"/><a:ext cx="4572000" cy="2743200"/><a:chOff x="0" y="0"/><a:chExt cx="4572000" cy="2743200"/></a:xfrm>
+          </p:grpSpPr>
+          <mc:AlternateContent>
+            <mc:Choice Requires="c14">
+              ${makeTextShapeXml({ id: 21, name: 'UnsupportedC14', text: 'SHOULD_NOT_RENDER_C14' })}
+            </mc:Choice>
+            <mc:Fallback>
+              ${makeTextShapeXml({ id: 22, name: 'GroupFallbackShape', text: 'GROUP_FALLBACK_OK' })}
+            </mc:Fallback>
+          </mc:AlternateContent>
+        </p:grpSp>
+      `,
+    })
+    const pres = mod.buildPresentation(files)
+    assert.equal(pres.slides[0].nodes.length, 1, `${label}: expected 1 group node`)
+    assert.equal(pres.slides[0].nodes[0].nodeType, 'group', `${label}: expected group nodeType`)
+    assert.equal(pres.slides[0].nodes[0].children.length, 1, `${label}: expected 1 unwrapped child inside group`)
+    const { element: slideEl } = mod.renderSlide(pres, pres.slides[0])
+    const texts = collectTextInOrder(slideEl)
+    assert.ok(texts.includes('GROUP_FALLBACK_OK'), `${label}: expected GROUP_FALLBACK_OK in group render`)
+    assert.ok(!texts.includes('SHOULD_NOT_RENDER_C14'), `${label}: unsupported c14 Choice must not render`)
+  }
+
+  // Case 13: Single mc:Fallback with multiple sibling <p:sp> preserves all siblings in z-order
+  {
+    const files = buildAlternateContentFiles({
+      slideSpTreeInnerXml: `
+        ${makeTextShapeXml({ id: 30, name: 'BeforeShape', text: 'ORDER_0_BEFORE' })}
+        <mc:AlternateContent>
+          <mc:Choice Requires="asvg">
+            ${makeTextShapeXml({ id: 31, name: 'SvgChoice', text: 'UNSUPPORTED_SVG_CHOICE' })}
+          </mc:Choice>
+          <mc:Fallback>
+            ${makeTextShapeXml({ id: 32, name: 'FallbackFirst', text: 'ORDER_1_FIRST' })}
+            ${makeTextShapeXml({ id: 33, name: 'FallbackSecond', text: 'ORDER_2_SECOND' })}
+          </mc:Fallback>
+        </mc:AlternateContent>
+        ${makeTextShapeXml({ id: 34, name: 'AfterShape', text: 'ORDER_3_AFTER' })}
+      `,
+    })
+    const pres = mod.buildPresentation(files)
+    assert.equal(pres.slides[0].nodes.length, 4, `${label}: expected 4 nodes preserving multi-sibling Fallback`)
+    const { element: slideEl } = mod.renderSlide(pres, pres.slides[0])
+    const texts = collectTextInOrder(slideEl)
+    assert.deepEqual(
+      texts,
+      ['ORDER_0_BEFORE', 'ORDER_1_FIRST', 'ORDER_2_SECOND', 'ORDER_3_AFTER'],
+      `${label}: multi-sibling mc:Fallback must preserve exact document z-order`,
+    )
+  }
+
+  // Case 14: Nested mc:AlternateContent respects maxDepth=8 (depth 8 renders, depth 9 safely truncates)
+  {
+    const depth8Xml = wrapNestedAlternateContent(
+      makeTextShapeXml({ id: 40, name: 'Depth8Shape', text: 'NESTED_DEPTH_8_OK' }),
+      8,
+    )
+    const depth9Xml = wrapNestedAlternateContent(
+      makeTextShapeXml({ id: 41, name: 'Depth9Shape', text: 'NESTED_DEPTH_9_TRUNCATED' }),
+      9,
+    )
+    const files = buildAlternateContentFiles({
+      slideSpTreeInnerXml: `${depth8Xml}${depth9Xml}`,
+    })
+    const pres = mod.buildPresentation(files)
+    const { element: slideEl } = mod.renderSlide(pres, pres.slides[0])
+    const texts = collectTextInOrder(slideEl)
+    assert.ok(texts.includes('NESTED_DEPTH_8_OK'), `${label}: nested AlternateContent at depth 8 must render`)
+    assert.ok(
+      !texts.includes('NESTED_DEPTH_9_TRUNCATED'),
+      `${label}: nested AlternateContent exceeding maxDepth=8 must be safely truncated`,
+    )
+  }
+
+  // Case 15: Unknown Choice without mc:Fallback is safely ignored (no exception, no fake node)
+  {
+    const files = buildAlternateContentFiles({
+      slideSpTreeInnerXml: `
+        <mc:AlternateContent>
+          <mc:Choice Requires="am3d">
+            ${makeTextShapeXml({ id: 50, name: 'Model3D', text: 'UNSUPPORTED_3D_ONLY' })}
+          </mc:Choice>
+        </mc:AlternateContent>
+      `,
+    })
+    const pres = mod.buildPresentation(files)
+    assert.equal(pres.slides[0].nodes.length, 0, `${label}: Choice-only AlternateContent without Fallback must yield 0 nodes`)
+    const { element: slideEl } = mod.renderSlide(pres, pres.slides[0])
+    const texts = collectTextInOrder(slideEl)
+    assert.deepEqual(texts, [], `${label}: Choice-only AlternateContent without Fallback must render no text`)
+  }
+
+  // Case 16: Master/Layout p:spTree mc:AlternateContent renders decorative fallback while still filtering placeholders
+  {
+    const files = buildAlternateContentFiles({
+      masterSpTreeInnerXml: `
+        <mc:AlternateContent>
+          <mc:Choice Requires="cx">
+            ${makeTextShapeXml({ id: 60, name: 'MasterChoice', text: 'MASTER_CHOICE_SKIPPED' })}
+          </mc:Choice>
+          <mc:Fallback>
+            ${makeTextShapeXml({ id: 61, name: 'MasterDecor', text: 'MASTER_DECOR_FALLBACK_OK' })}
+            ${makeTextShapeXml({ id: 62, name: 'MasterPh', text: 'MASTER_PH_MUST_BE_FILTERED', phXml: '<p:ph type="body"/>' })}
+          </mc:Fallback>
+        </mc:AlternateContent>
+      `,
+    })
+    const pres = mod.buildPresentation(files)
+    const { element: slideEl } = mod.renderSlide(pres, pres.slides[0])
+    const texts = collectTextInOrder(slideEl)
+    assert.ok(texts.includes('MASTER_DECOR_FALLBACK_OK'), `${label}: master decorative Fallback shape must render`)
+    assert.ok(
+      !texts.includes('MASTER_PH_MUST_BE_FILTERED'),
+      `${label}: master placeholder inside mc:Fallback must still be filtered by Cs()`,
+    )
+    const masterMatches = mod.searchPresentation(pres, 'MASTER_DECOR_FALLBACK_OK')
+    assert.equal(masterMatches.length, 1, `${label}: master decorative Fallback text must be searchable`)
+  }
+
+  // Case 17: SmartArt dsp:spTree mc:AlternateContent renders fallback shape
+  {
+    const diagramDrawingXml = `<?xml version="1.0" encoding="UTF-8"?>
+<dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram"
+             xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+             xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <dsp:spTree>
+    <mc:AlternateContent>
+      <mc:Choice Requires="cx">
+        ${makeTextShapeXml({ id: 70, name: 'SmartArtChoice', text: 'SMARTART_CHOICE_SKIPPED' })}
+      </mc:Choice>
+      <mc:Fallback>
+        ${makeTextShapeXml({ id: 71, name: 'SmartArtFallback', text: 'SMARTART_FALLBACK_OK' })}
+      </mc:Fallback>
+    </mc:AlternateContent>
+  </dsp:spTree>
+</dsp:drawing>`
+
+    const files = buildAlternateContentFiles({
+      slideSpTreeInnerXml: `
+        <p:graphicFrame>
+          <p:nvGraphicFramePr><p:cNvPr id="72" name="SmartArt1"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+          <p:xfrm><a:off x="914400" y="914400"/><a:ext cx="4572000" cy="2743200"/></p:xfrm>
+          <a:graphic>
+            <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram">
+              <dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" r:dm="rIdDgmData"/>
+            </a:graphicData>
+          </a:graphic>
+        </p:graphicFrame>
+      `,
+      slideExtraRelsXml: `
+        <Relationship Id="rIdDgmData" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData" Target="../diagrams/data1.xml"/>
+        <Relationship Id="rIdDgmDrawing" Type="http://schemas.microsoft.com/office/2007/relationships/diagramDrawing" Target="../diagrams/drawing1.xml"/>
+      `,
+      diagramDrawings: new Map([['ppt/diagrams/drawing1.xml', diagramDrawingXml]]),
+    })
+    const pres = mod.buildPresentation(files)
+    const { element: slideEl } = mod.renderSlide(pres, pres.slides[0])
+    const texts = collectTextInOrder(slideEl)
+    assert.ok(texts.includes('SMARTART_FALLBACK_OK'), `${label}: SmartArt dsp:spTree Fallback shape must render`)
+    assert.ok(!texts.includes('SMARTART_CHOICE_SKIPPED'), `${label}: SmartArt unsupported Choice must not render`)
+  }
+}
+
+console.log('pptx-renderer mc:AlternateContent regression tests passed across node-esm, browser-esm, and cjs')
+}
