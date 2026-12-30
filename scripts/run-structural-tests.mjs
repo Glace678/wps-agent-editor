@@ -60,6 +60,7 @@ export const STRUCTURAL_TESTS = [
   'test-bottom-panel-drag-and-subscriptions.ts',
   'test-bottom-panel-output-and-height.ts',
   'test-centralized-zoom-shortcuts.mjs',
+  'test-check-engine-patches.mjs',
   'test-check-sensitive-data.mjs',
   'test-code-editor-wheel-zoom.ts',
   'test-code-editor-zoom-and-animations.ts',
