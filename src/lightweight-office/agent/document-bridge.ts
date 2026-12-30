@@ -403,6 +403,7 @@ function changeIdentity(kind: DocKind, filePath: string | null): void {
   if (state.kind === kind && samePath) return
   documentGeneration += 1
   cachedWordStructureIndexCache?.invalidate(state.filePath ?? undefined)
+  excelDocumentOpsLoader.peek()?.excelWorkbookIndexCache.invalidateFile(state.filePath)
   documentFileMeta = null
   operationQueue.clear()
   for (const targets of runTargetBindings.values()) {
@@ -741,10 +742,22 @@ export const documentBridge = {
     return wordEditHandler(action, options)
   },
 
-  setExcel(workbook: WorkbookInstance | null, filePath: string) {
-    const previousWorkbook = state.workbook
+  setExcel(
+    workbook: WorkbookInstance | null,
+    filePath: string,
+    options?: { externalReload?: boolean },
+  ) {
+    const wasSameExcel = state.kind === 'excel'
+      && state.filePath !== null
+      && isSamePath(state.filePath, filePath)
     changeIdentity('excel', filePath)
-    if (previousWorkbook !== workbook) {
+    if (options?.externalReload) {
+      if (wasSameExcel) {
+        documentGeneration += 1
+        state.revision = 0
+        lastAgentWorkbookFingerprint = null
+        notifyIdentityResetListeners()
+      }
       excelDocumentOpsLoader.peek()?.excelWorkbookIndexCache.invalidateFile(filePath)
     }
     state.kind = 'excel'
@@ -760,6 +773,19 @@ export const documentBridge = {
     state.plainText = ''
     wordEditHandler = null
     notifyWordDocumentModeListeners()
+  },
+
+  notifyExcelExternalReload(filePath: string) {
+    const isSameExcel = state.kind === 'excel'
+      && state.filePath !== null
+      && isSamePath(state.filePath, filePath)
+    if (isSameExcel) {
+      documentGeneration += 1
+      state.revision = 0
+      lastAgentWorkbookFingerprint = null
+      notifyIdentityResetListeners()
+    }
+    excelDocumentOpsLoader.peek()?.excelWorkbookIndexCache.invalidateFile(filePath)
   },
 
   setPdf(text: string, filePath: string) {
@@ -1187,6 +1213,7 @@ export const documentBridge = {
       cachedWordStructureIndexCache?.clear()
       notifyIdentityResetListeners()
     }
+    excelDocumentOpsLoader.peek()?.excelWorkbookIndexCache.clear()
     state.kind = 'none'
     state.filePath = null
     state.wordDocumentMode = 'editing'
@@ -1629,6 +1656,8 @@ export const documentBridge = {
               state.revision += 1
               if (state.kind === 'word') {
                 cachedWordStructureIndexCache?.invalidate(state.filePath ?? undefined)
+              } else if (state.kind === 'excel') {
+                excelDocumentOpsLoader.peek()?.excelWorkbookIndexCache.invalidateFile(state.filePath)
               }
               emitDocumentEvent('revision-changed', operation, { revision: state.revision })
             }
@@ -1649,6 +1678,8 @@ export const documentBridge = {
             state.revision += 1
             if (state.kind === 'word') {
               cachedWordStructureIndexCache?.invalidate(state.filePath ?? undefined)
+            } else if (state.kind === 'excel') {
+              excelDocumentOpsLoader.peek()?.excelWorkbookIndexCache.invalidateFile(state.filePath)
             }
             if (preEditSnapshot) {
               rollbackToken = recordRollbackSnapshot(preEditSnapshot)
@@ -1727,6 +1758,8 @@ export const documentBridge = {
     state.revision += 1
     if (state.kind === 'word') {
       cachedWordStructureIndexCache?.invalidate(state.filePath ?? undefined)
+    } else if (state.kind === 'excel') {
+      excelDocumentOpsLoader.peek()?.excelWorkbookIndexCache.invalidateFile(state.filePath)
     }
     emitDocumentEvent('revision-changed', { action: 'readDocument' }, {
       revision: state.revision,

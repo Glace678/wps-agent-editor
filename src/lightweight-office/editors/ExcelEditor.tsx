@@ -959,6 +959,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
           sheets: loaded,
         }
         loadedWorkbookRef.current = nextWorkbook
+        if (reloadToken > 0) {
+          documentBridge.notifyExcelExternalReload(filePath)
+        }
         setLoadedWorkbook(nextWorkbook)
 
         if (openStat.exists && deferredCachePayload !== null) {
