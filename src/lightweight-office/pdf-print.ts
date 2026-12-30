@@ -182,6 +182,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
   let restoreScrollRaf: number | null = null
   let fallbackTimer: ReturnType<typeof setTimeout> | null = null
   let recoveryAttached = false
+  let nativePrintDeniedNotified = false
   const activeBlobUrls: string[] = []
 
   const hasActivePrintState = () => (
@@ -293,6 +294,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
     revokeAllBlobUrls()
     restoreScroll()
     printing = false
+    nativePrintDeniedNotified = false
     options.onProgress?.(null)
   }
 
@@ -519,12 +521,28 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
     void prepareAndPrint()
   }
 
+  const onEnterPrint = () => {
+    if (disposed || printing || mountedContainer !== null || nativePrintDeniedNotified) {
+      return
+    }
+    if (options.canPrint && !options.canPrint()) {
+      nativePrintDeniedNotified = true
+      options.onError?.(
+        new MuPdfClientError('print-not-permitted', 'This PDF does not permit printing'),
+      )
+    }
+  }
+
   const onExitPrint = () => {
-    if (!hasActivePrintState()) return
+    nativePrintDeniedNotified = false
+    if (!hasActivePrintState()) {
+      return
+    }
     cleanupAfterPrint()
   }
 
   const unbindPrintMedia = bindPrintMediaLifecycle({
+    onEnterPrint,
     onExitPrint,
   })
 

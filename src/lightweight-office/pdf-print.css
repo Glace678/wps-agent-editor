@@ -89,10 +89,10 @@
      Fallback path: native beforeprint or raw print-media emulation when
      [data-pdf-print-root] has not been mounted yet.
      ------------------------------------------------------------------------ */
-  html:not(:has([data-pdf-print-root])):has(.pdf-viewer-panel),
-  body:not(:has([data-pdf-print-root])):has(.pdf-viewer-panel),
-  body:not(:has([data-pdf-print-root])):has(.pdf-viewer-panel) #root,
-  body:not(:has([data-pdf-print-root])):has(.pdf-viewer-panel) *:has(.pdf-viewer-panel) {
+  html:not(:has([data-pdf-print-root])):has(.pdf-viewer-panel:not([data-can-print="false"])),
+  body:not(:has([data-pdf-print-root])):has(.pdf-viewer-panel:not([data-can-print="false"])),
+  body:not(:has([data-pdf-print-root])):has(.pdf-viewer-panel:not([data-can-print="false"])) #root,
+  body:not(:has([data-pdf-print-root])):has(.pdf-viewer-panel:not([data-can-print="false"])) *:has(.pdf-viewer-panel:not([data-can-print="false"])) {
     display: block !important;
     position: static !important;
     contain: none !important;
@@ -112,14 +112,14 @@
   }
 
   /* Collapse all non-PDF app chrome (menu bar, sidebar, tab bar, floating buttons) */
-  body:not(:has([data-pdf-print-root])):has(.pdf-viewer-panel)
+  body:not(:has([data-pdf-print-root])):has(.pdf-viewer-panel:not([data-can-print="false"]))
     #root *:not(.pdf-viewer-panel):not(.pdf-viewer-panel *):not(:has(.pdf-viewer-panel)) {
     display: none !important;
   }
 
-  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel,
-  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-pdf-scroll-container],
-  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-pdf-pages-list] {
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel:not([data-can-print="false"]),
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel:not([data-can-print="false"]) [data-pdf-scroll-container],
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel:not([data-can-print="false"]) [data-pdf-pages-list] {
     display: block !important;
     visibility: visible !important;
     position: static !important;
@@ -149,7 +149,7 @@
     visibility: hidden !important;
   }
 
-  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-page-num] {
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel:not([data-can-print="false"]) [data-page-num] {
     display: block !important;
     visibility: visible !important;
     position: relative !important;
@@ -163,20 +163,30 @@
     page-break-after: always;
   }
 
-  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-page-num]:last-child {
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel:not([data-can-print="false"]) [data-page-num]:last-child {
     break-after: auto;
     page-break-after: auto;
   }
 
-  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-page-num] img,
-  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-page-num] canvas,
-  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-page-num] [data-annot-id],
-  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-page-num] [data-annot-id] * {
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel:not([data-can-print="false"]) [data-page-num] img,
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel:not([data-can-print="false"]) [data-page-num] canvas,
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel:not([data-can-print="false"]) [data-page-num] [data-annot-id],
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel:not([data-can-print="false"]) [data-page-num] [data-annot-id] * {
     visibility: visible !important;
   }
 
-  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel [data-annot-id] {
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel:not([data-can-print="false"]) [data-annot-id] {
     box-shadow: none !important;
     outline: none !important;
+  }
+
+  /* Explicitly hide print-restricted PDFs on native print fallback paths (fail-closed) */
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel[data-can-print="false"],
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel[data-can-print="false"] [data-page-num],
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel[data-can-print="false"] canvas,
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel[data-can-print="false"] img,
+  body:not(:has([data-pdf-print-root])) .pdf-viewer-panel[data-can-print="false"] [data-annot-id] {
+    display: none !important;
+    visibility: hidden !important;
   }
 }

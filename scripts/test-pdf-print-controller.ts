@@ -574,6 +574,64 @@ async function main() {
     }
   }
 
+  // 6d. Native beforeprint when canPrint() is false reports print-not-permitted once per print session
+  {
+    const pages: PdfPageInfo[] = [{ index: 0, width: 612, height: 792 }]
+    const receivedErrors: unknown[] = []
+
+    const controller = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth) => ({
+          pageIndex,
+          width: targetWidth,
+          height: Math.round(targetWidth * 1.29),
+          png: new Uint8Array([pageIndex]).buffer,
+        }),
+      }),
+      getPages: () => pages,
+      getRotation: () => 0,
+      canPrint: () => false,
+      onError: (err) => receivedErrors.push(err),
+      createObjectURL: () => 'blob:native-no-print',
+      revokeObjectURL: () => undefined,
+      decodeImage: async () => undefined,
+      print: () => undefined,
+    })
+
+    try {
+      dom.window.dispatchEvent(new dom.window.Event('beforeprint'))
+      assert.equal(receivedErrors.length, 1, 'beforeprint must report print-not-permitted once')
+      assert.ok(
+        receivedErrors[0] instanceof MuPdfClientError && receivedErrors[0].code === 'print-not-permitted',
+        'beforeprint onError must receive MuPdfClientError with code print-not-permitted',
+      )
+      assert.equal(
+        dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`),
+        null,
+        'beforeprint must not mount [data-pdf-print-root] when printing is forbidden',
+      )
+
+      // Repeated enter-print within the same print session must not duplicate notifications
+      dom.window.dispatchEvent(new dom.window.Event('beforeprint'))
+      assert.equal(
+        receivedErrors.length,
+        1,
+        'duplicate beforeprint in the same session must not trigger duplicate onError calls',
+      )
+
+      // After exiting print, a subsequent native print attempt may notify again
+      dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+      dom.window.dispatchEvent(new dom.window.Event('beforeprint'))
+      assert.equal(
+        receivedErrors.length,
+        2,
+        'afterprint must reset native print notification state for subsequent sessions',
+      )
+    } finally {
+      controller.dispose()
+    }
+  }
+
   // 7. @media print CSS & source wiring guards
   {
     const pdfPrintCss = fs.readFileSync(
@@ -586,6 +644,16 @@ async function main() {
     assert.match(pdfPrintCss, /break-after:\s*page/, 'pdf-print.css must enforce one page per sheet')
     assert.match(pdfPrintCss, /:last-child[\s\S]*?break-after:\s*auto/, 'pdf-print.css must avoid trailing blank page')
     assert.match(pdfPrintCss, /\.pdf-viewer-panel/, 'pdf-print.css must include fallback print visibility for .pdf-viewer-panel')
+    assert.match(
+      pdfPrintCss,
+      /\.pdf-viewer-panel:not\(\[data-can-print="false"\]\)\s+\[data-page-num\]\s+canvas/,
+      'pdf-print.css fallback canvas visibility rule must be gated by :not([data-can-print="false"])',
+    )
+    assert.match(
+      pdfPrintCss,
+      /\.pdf-viewer-panel\[data-can-print="false"\][\s\S]*?display:\s*none\s*!important;[\s\S]*?visibility:\s*hidden\s*!important;/,
+      'pdf-print.css must explicitly hide .pdf-viewer-panel[data-can-print="false"] under @media print',
+    )
 
     const editorSource = fs.readFileSync(
       path.join(root, 'src', 'lightweight-office', 'LightweightDocumentEditor.tsx'),
@@ -611,6 +679,11 @@ async function main() {
     assert.match(viewerSource, /onRegisterPrint\?\.\(controller\.triggerPrint\)/, 'PdfViewer.tsx must register controller.triggerPrint')
     assert.match(viewerSource, /data-testid="pdf-print-progress"/, 'PdfViewer.tsx must render print progress overlay')
     assert.match(viewerSource, /cancelPrint\(\)/, 'PdfViewer.tsx must wire cancelPrint()')
+    assert.match(
+      viewerSource,
+      /data-can-print=\{canPrint \? 'true' : 'false'\}[\s\S]{0,120}className="pdf-viewer-panel/,
+      'PdfViewer.tsx must expose data-can-print on .pdf-viewer-panel',
+    )
   }
 
   dom.window.close()
