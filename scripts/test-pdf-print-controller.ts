@@ -11,6 +11,7 @@ import {
   MAX_PRINT_PAGE_SIDE,
   MAX_PRINT_PAGES,
   PDF_PRINT_PAGE_ATTR,
+  PDF_PRINT_PAGE_RULES_ATTR,
   PDF_PRINT_ROOT_ATTR,
   type PdfPrintProgress,
 } from '../src/lightweight-office/pdf-print'
@@ -453,16 +454,28 @@ async function main() {
       }),
       getPages: () => [{ index: 0, width: 612, height: 792 }],
       getRotation: () => 0,
+      focusGraceMs: 25,
       createObjectURL: () => 'blob:leak-check',
       revokeObjectURL: () => undefined,
       decodeImage: async () => undefined,
       print: () => undefined,
     })
     try {
+      // Cancel within the grace period: delayed focus/visibility attachment must never fire.
       assert.equal(await leakController.prepareAndPrint(), true)
       leakController.cleanupAfterPrint()
-      assert.equal(activeFocusListeners, 0, 'focus listener must be removed after cleanup')
-      assert.equal(activeVisibilityListeners, 0, 'visibilitychange listener must be removed after cleanup')
+      await sleep(50)
+      assert.equal(activeFocusListeners, 0, 'focus listener must not attach or remain after in-grace cleanup')
+      assert.equal(activeVisibilityListeners, 0, 'visibilitychange listener must not attach or remain after in-grace cleanup')
+
+      // Attach after the grace period elapses, then verify cleanup detaches both listeners.
+      assert.equal(await leakController.prepareAndPrint(), true)
+      await sleep(50)
+      assert.equal(activeFocusListeners, 1, 'focus listener must attach once focusGraceMs elapses')
+      assert.equal(activeVisibilityListeners, 1, 'visibilitychange listener must attach once focusGraceMs elapses')
+      leakController.cleanupAfterPrint()
+      assert.equal(activeFocusListeners, 0, 'focus listener must be removed after post-grace cleanup')
+      assert.equal(activeVisibilityListeners, 0, 'visibilitychange listener must be removed after post-grace cleanup')
     } finally {
       leakController.dispose()
       dom.window.addEventListener = origWinAdd
@@ -571,6 +584,109 @@ async function main() {
       )
     } finally {
       controller.dispose()
+    }
+  }
+
+  // 6e. Focus grace period ignores early focus/visibility jitter and restores cleanly after grace elapses
+  {
+    const pages: PdfPageInfo[] = [
+      { index: 0, width: 612, height: 792 },
+      { index: 1, width: 792, height: 612 },
+    ]
+    const createdUrls: string[] = []
+    const revokedUrls: string[] = []
+
+    const defaultGraceController = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth) => ({
+          pageIndex,
+          width: targetWidth,
+          height: Math.round(targetWidth * 1.29),
+          png: new Uint8Array([pageIndex]).buffer,
+        }),
+      }),
+      getPages: () => pages,
+      getRotation: () => 0,
+      createObjectURL: () => {
+        const url = `blob:grace-default-${createdUrls.length}`
+        createdUrls.push(url)
+        return url
+      },
+      revokeObjectURL: (url) => {
+        revokedUrls.push(url)
+      },
+      decodeImage: async () => undefined,
+      print: () => undefined,
+    })
+
+    try {
+      assert.equal(await defaultGraceController.prepareAndPrint(), true)
+      await sleep(50)
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+
+      assert.equal(defaultGraceController.isPrinting(), true, 'early focus jitter during 1500ms grace must not end print')
+      assert.ok(
+        dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`),
+        'early focus jitter must not remove [data-pdf-print-root]',
+      )
+      assert.ok(
+        dom.window.document.querySelector(`style[${PDF_PRINT_PAGE_RULES_ATTR}="true"]`),
+        'early focus jitter must not remove dynamic @page rules',
+      )
+      assert.equal(revokedUrls.length, 0, 'early focus jitter must not revoke page PNG Blob URLs')
+
+      // Immediate exit via afterprint must still clean up without waiting for focusGraceMs.
+      dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+      assert.equal(defaultGraceController.isPrinting(), false)
+      assert.equal(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), null)
+      assert.equal(dom.window.document.querySelector(`style[${PDF_PRINT_PAGE_RULES_ATTR}="true"]`), null)
+      assert.equal(revokedUrls.length, 2)
+    } finally {
+      defaultGraceController.dispose()
+    }
+
+    const shortGraceCreated: string[] = []
+    const shortGraceRevoked: string[] = []
+    const shortGraceController = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth) => ({
+          pageIndex,
+          width: targetWidth,
+          height: Math.round(targetWidth * 1.29),
+          png: new Uint8Array([pageIndex]).buffer,
+        }),
+      }),
+      getPages: () => pages,
+      getRotation: () => 0,
+      focusGraceMs: 40,
+      createObjectURL: () => {
+        const url = `blob:grace-short-${shortGraceCreated.length}`
+        shortGraceCreated.push(url)
+        return url
+      },
+      revokeObjectURL: (url) => {
+        shortGraceRevoked.push(url)
+      },
+      decodeImage: async () => undefined,
+      print: () => undefined,
+    })
+
+    try {
+      assert.equal(await shortGraceController.prepareAndPrint(), true)
+      await sleep(15)
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.equal(shortGraceController.isPrinting(), true, 'focus before focusGraceMs must be ignored')
+      assert.equal(shortGraceRevoked.length, 0)
+
+      await sleep(50)
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.equal(shortGraceController.isPrinting(), false, 'focus after focusGraceMs must trigger cleanupAfterPrint')
+      assert.equal(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), null)
+      assert.equal(dom.window.document.querySelector(`style[${PDF_PRINT_PAGE_RULES_ATTR}="true"]`), null)
+      assert.deepEqual([...shortGraceRevoked].sort(), [...shortGraceCreated].sort())
+    } finally {
+      shortGraceController.dispose()
     }
   }
 
