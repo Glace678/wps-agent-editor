@@ -1,5 +1,5 @@
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/error.js b/node_modules/@fortune-sheet/formula-parser/es/error.js
-index aecd95e..11d01f0 100644
+index aecd95e..43b7ea6 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/error.js
 +++ b/node_modules/@fortune-sheet/formula-parser/es/error.js
 @@ -1,3 +1,4 @@
@@ -64,7 +64,6 @@ index aecd95e..11d01f0 100644
 +
 +  return null;
 +}
-\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js
 index 8618270..e28c273 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js
@@ -755,7 +754,7 @@ index e3f8d76..8c928aa 100644
  export default SUPPORTED_FORMULAS;
 \ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/error.js b/node_modules/@fortune-sheet/formula-parser/lib/error.js
-index 5e72dae..2603405 100644
+index 5e72dae..54566f7 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/error.js
 +++ b/node_modules/@fortune-sheet/formula-parser/lib/error.js
 @@ -6,6 +6,11 @@ Object.defineProperty(exports, "__esModule", {
@@ -827,7 +826,6 @@ index 5e72dae..2603405 100644
 +
 +  return null;
 +}
-\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js
 index eb63c5b..7157121 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js
