@@ -7778,7 +7778,7 @@ async function verifyExcelWorkbookCacheRangeSlicingAndByteBudget(): Promise<void
   documentBridge.setExcel(fiveSheetWorkbook as never, 'multi-sheet-ledger.xlsx')
   documentBridge.beginRun('excel-cache-run', 'multi-sheet-ledger.xlsx')
 
-  // First read builds workbook metadata cache across all 5 sheets.
+  // First read builds lazy workbook catalog and summarizes only target sheet Overview.
   const firstRead = await documentBridge.execute({
     action: 'readDocument',
     runId: 'excel-cache-run',
@@ -7791,18 +7791,30 @@ async function verifyExcelWorkbookCacheRangeSlicingAndByteBudget(): Promise<void
     returnedRange: string
     totalUsedRange: string
     docVersion: string
-    sheets: Array<{ name: string; index: number; rowCount: number; colCount: number; headerRowPreview: string[] }>
+    sheets: Array<{
+      name: string
+      index: number
+      indexed?: boolean
+      rowCount?: number
+      colCount?: number
+      headerRowPreview?: string[]
+    }>
   }
   assert.equal(firstRead.success, true)
   assert.equal(firstRead.activeSheet, 'Overview')
   assert.equal(firstRead.returnedRange, 'A1:T5')
   assert.equal(firstRead.totalUsedRange, 'A1:T2500')
   assert.equal(firstRead.sheets.length, 5)
+  assert.equal(firstRead.sheets[0].name, 'Overview')
+  assert.equal(firstRead.sheets[0].indexed, true)
+  assert.equal(firstRead.sheets[0].rowCount, 2500)
+  assert.equal(firstRead.sheets[0].colCount, 20)
+  assert.equal(firstRead.sheets[0].headerRowPreview?.[0], 'Col_1')
   assert.equal(firstRead.sheets[3].name, 'Q3_Ledger')
   assert.equal(firstRead.sheets[3].index, 3)
-  assert.equal(firstRead.sheets[3].rowCount, 2500)
-  assert.equal(firstRead.sheets[3].colCount, 20)
-  assert.equal(firstRead.sheets[3].headerRowPreview[0], 'Col_1')
+  assert.equal(firstRead.sheets[3].indexed, false)
+  assert.equal(firstRead.sheets[3].rowCount, undefined)
+  assert.equal(dataReadCounts.get('Q3_Ledger'), 0, 'cold slice read of Overview must not scan Q3_Ledger')
   assert.ok(excelWorkbookIndexCache.size >= 1)
 
   // Reset scan counters and read Q3_Ledger A1845:T1860 — must hit cache and NEVER scan the other 4 sheets.
@@ -7887,8 +7899,9 @@ async function verifyExcelWorkbookCacheRangeSlicingAndByteBudget(): Promise<void
   assert.equal(postEditRead.totalUsedRange, 'A1:T2501')
   assert.notEqual(postEditRead.docVersion, secondRead.docVersion)
   assert.match(postEditRead.content, /NEW-ROW-2501/)
-  // Rebuild occurred after revision bump, so Overview was scanned once to refresh index.
-  assert.ok((dataReadCounts.get('Overview') ?? 0) > 0, 'revision increment must invalidate old cached metadata')
+  // Rebuild occurred after revision bump, lazily scanning only target sheet Q3_Ledger without touching Overview.
+  assert.ok((dataReadCounts.get('Q3_Ledger') ?? 0) > 0, 'revision increment must rebuild target sheet Q3_Ledger metadata')
+  assert.equal(dataReadCounts.get('Overview'), 0, 'lazy rebuild of Q3_Ledger must not scan Overview')
 
   documentBridge.endRun('excel-cache-run')
 
@@ -9490,11 +9503,328 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyExcelLazyIndexingHandleStabilityAndEviction(): Promise<void> {
+  clearExcelWorkbookIndexCache()
+  documentBridge.clear()
+
+  const sheetNames = ['Overview', 'Q1_Ledger', 'Q2_Ledger', 'Q3_Ledger', 'Q4_Ledger']
+  const dataReadCounts = new Map<string, number>()
+  const celldataReadCounts = new Map<string, number>()
+  const backingMatrices = new Map<string, Array<Array<{ v: string; m: string }>>>()
+
+  for (const name of sheetNames) {
+    dataReadCounts.set(name, 0)
+    celldataReadCounts.set(name, 0)
+    const rows: Array<Array<{ v: string; m: string }>> = []
+    const rowCount = name === 'Q3_Ledger' ? 30 : 200
+    for (let r = 0; r < rowCount; r += 1) {
+      const row: Array<{ v: string; m: string }> = []
+      for (let c = 0; c < 6; c += 1) {
+        const val = `${name}_R${r + 1}_C${c + 1}`
+        row.push({ v: val, m: val })
+      }
+      rows.push(row)
+    }
+    backingMatrices.set(name, rows)
+  }
+
+  const instrumentedSheets = sheetNames.map((name, idx) => {
+    const sheetObj: Record<string, unknown> = {
+      id: `lazy_s_${idx}`,
+      name,
+      status: idx === 0 ? 1 : 0,
+    }
+    Object.defineProperty(sheetObj, 'data', {
+      enumerable: true,
+      get() {
+        dataReadCounts.set(name, (dataReadCounts.get(name) ?? 0) + 1)
+        return backingMatrices.get(name)
+      },
+    })
+    Object.defineProperty(sheetObj, 'celldata', {
+      enumerable: true,
+      get() {
+        celldataReadCounts.set(name, (celldataReadCounts.get(name) ?? 0) + 1)
+        return undefined
+      },
+    })
+    return sheetObj
+  })
+
+  const createWorkbookHandle = () => ({
+    getAllSheets: () => instrumentedSheets,
+    getSheet: () => instrumentedSheets[0],
+  })
+
+  const filePath = 'lazy-q8-workbook.xlsx'
+  const apiV1 = createWorkbookHandle()
+  documentBridge.setExcel(apiV1 as never, filePath)
+  documentBridge.beginRun('lazy-q8-run', filePath)
+
+  // 1. Cold-start single-sheet read must scan ONLY Q3_Ledger and never touch the other 4 sheets.
+  const coldSlice = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'lazy-q8-run',
+    sheet: 'Q3_Ledger',
+    startRow: 1,
+    endRow: 10,
+  }) as {
+    success: boolean
+    activeSheet: string
+    content: string
+    docVersion: { documentGeneration: number; revision: number }
+    sheets: Array<{
+      name: string
+      index: number
+      indexed: boolean
+      cellCount?: number
+      usedRange?: string
+    }>
+  }
+  assert.equal(coldSlice.success, true)
+  assert.equal(coldSlice.activeSheet, 'Q3_Ledger')
+  assert.ok((dataReadCounts.get('Q3_Ledger') ?? 0) > 0, 'Q3_Ledger must be scanned once on cold start')
+  for (const other of ['Overview', 'Q1_Ledger', 'Q2_Ledger', 'Q4_Ledger']) {
+    assert.equal(dataReadCounts.get(other), 0, `cold start single-sheet read must not scan ${other}.data`)
+    assert.equal(celldataReadCounts.get(other), 0, `cold start single-sheet read must not scan ${other}.celldata`)
+    const sheetMeta = coldSlice.sheets.find((s) => s.name === other)
+    assert.ok(sheetMeta, `sheet catalog must include ${other}`)
+    assert.equal(sheetMeta?.indexed, false)
+    assert.equal(sheetMeta?.cellCount, undefined, 'unindexed sheet must not fabricate cellCount: 0')
+    assert.equal(sheetMeta?.usedRange, undefined, 'unindexed sheet must not fabricate usedRange')
+  }
+  const q3Meta = coldSlice.sheets.find((s) => s.name === 'Q3_Ledger')
+  assert.equal(q3Meta?.indexed, true)
+  assert.equal(q3Meta?.cellCount, 180)
+  assert.equal(q3Meta?.usedRange, 'A1:F30')
+  assert.equal(excelWorkbookIndexCache.size, 1)
+
+  const cachedIndexBeforeHandleRefresh = excelWorkbookIndexCache.get({
+    filePath,
+    documentGeneration: coldSlice.docVersion.documentGeneration,
+    revision: coldSlice.docVersion.revision,
+  })
+  assert.ok(cachedIndexBeforeHandleRefresh, 'cache entry must exist after cold slice')
+
+  // 2. Rebuilding FortuneSheet imperative api handle for the same filePath must NOT invalidate cache.
+  const apiV2 = createWorkbookHandle()
+  assert.notEqual(apiV1, apiV2)
+  documentBridge.setExcel(apiV2 as never, filePath)
+  assert.equal(excelWorkbookIndexCache.size, 1, 'same-path setExcel handle refresh must preserve cache')
+
+  const cachedIndexAfterHandleRefresh = excelWorkbookIndexCache.get({
+    filePath,
+    documentGeneration: coldSlice.docVersion.documentGeneration,
+    revision: coldSlice.docVersion.revision,
+  })
+  assert.equal(
+    cachedIndexAfterHandleRefresh,
+    cachedIndexBeforeHandleRefresh,
+    'same-path handle refresh must keep identical cached workbook index entry',
+  )
+
+  for (const name of sheetNames) {
+    dataReadCounts.set(name, 0)
+  }
+  const postHandleRefreshRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'lazy-q8-run',
+    sheet: 'Q3_Ledger',
+    range: 'A1:F5',
+  }) as {
+    success: boolean
+    docVersion: { documentGeneration: number; revision: number }
+  }
+  assert.equal(postHandleRefreshRead.success, true)
+  assert.deepEqual(postHandleRefreshRead.docVersion, coldSlice.docVersion)
+  for (const other of ['Overview', 'Q1_Ledger', 'Q2_Ledger', 'Q4_Ledger']) {
+    assert.equal(dataReadCounts.get(other), 0)
+  }
+
+  // 3. Explicit outline fills only the 4 missing sheets and does NOT re-scan already-cached Q3_Ledger.
+  for (const name of sheetNames) {
+    dataReadCounts.set(name, 0)
+  }
+  const outlineAfterSlice = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'lazy-q8-run',
+    mode: 'outline',
+  }) as {
+    success: boolean
+    mode: string
+    sheets: Array<{ name: string; indexed: boolean; cellCount: number; usedRange: string }>
+  }
+  assert.equal(outlineAfterSlice.success, true)
+  assert.equal(outlineAfterSlice.mode, 'outline')
+  assert.equal(dataReadCounts.get('Q3_Ledger'), 0, 'outline must reuse cached Q3_Ledger summary without rescanning')
+  for (const other of ['Overview', 'Q1_Ledger', 'Q2_Ledger', 'Q4_Ledger']) {
+    assert.ok((dataReadCounts.get(other) ?? 0) > 0, `outline must lazily summarize ${other}`)
+  }
+  assert.equal(outlineAfterSlice.sheets.length, 5)
+  for (const s of outlineAfterSlice.sheets) {
+    assert.equal(s.indexed, true)
+    assert.ok(s.cellCount > 0)
+  }
+
+  // 4. markUserEdit() immediately evicts Excel cache and bumps revision.
+  const revBeforeUserEdit = documentBridge.getState().revision
+  documentBridge.markUserEdit()
+  assert.equal(documentBridge.getState().revision, revBeforeUserEdit + 1)
+  assert.equal(excelWorkbookIndexCache.size, 0, 'markUserEdit must immediately evict excelWorkbookIndexCache')
+
+  const afterUserEditRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'lazy-q8-run',
+    sheet: 'Q3_Ledger',
+    range: 'A1:F5',
+  }) as {
+    success: boolean
+    docVersion: { documentGeneration: number; revision: number }
+  }
+  assert.equal(afterUserEditRead.success, true)
+  assert.equal(afterUserEditRead.docVersion.revision, revBeforeUserEdit + 1)
+  assert.equal(excelWorkbookIndexCache.size, 1)
+
+  // 5. Explicit external reload (notifyExcelExternalReload / setExcel externalReload) bumps generation and evicts cache.
+  const genBeforeReload = afterUserEditRead.docVersion.documentGeneration
+  documentBridge.notifyExcelExternalReload(filePath)
+  assert.equal(excelWorkbookIndexCache.size, 0, 'notifyExcelExternalReload must evict excelWorkbookIndexCache')
+  const apiV3 = createWorkbookHandle()
+  documentBridge.setExcel(apiV3 as never, filePath)
+  documentBridge.endRun('lazy-q8-run')
+  documentBridge.beginRun('lazy-q8-reload-run-1', filePath)
+  const afterNotifyReload = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'lazy-q8-reload-run-1',
+    sheet: 'Q3_Ledger',
+    range: 'A1:F5',
+  }) as {
+    success: boolean
+    docVersion: { documentGeneration: number; revision: number }
+  }
+  assert.equal(afterNotifyReload.success, true)
+  assert.ok(afterNotifyReload.docVersion.documentGeneration > genBeforeReload)
+  assert.equal(excelWorkbookIndexCache.size, 1)
+
+  const genBeforeSetExcelReload = afterNotifyReload.docVersion.documentGeneration
+  const apiV4 = createWorkbookHandle()
+  documentBridge.setExcel(apiV4 as never, filePath, { externalReload: true })
+  assert.equal(excelWorkbookIndexCache.size, 0, 'setExcel({ externalReload: true }) must evict excelWorkbookIndexCache')
+  documentBridge.endRun('lazy-q8-reload-run-1')
+  documentBridge.beginRun('lazy-q8-reload-run-2', filePath)
+  const afterSetExcelReload = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'lazy-q8-reload-run-2',
+    sheet: 'Q3_Ledger',
+    range: 'A1:F5',
+  }) as {
+    success: boolean
+    docVersion: { documentGeneration: number; revision: number }
+  }
+  assert.equal(afterSetExcelReload.success, true)
+  assert.ok(afterSetExcelReload.docVersion.documentGeneration > genBeforeSetExcelReload)
+  assert.equal(excelWorkbookIndexCache.size, 1)
+  documentBridge.endRun('lazy-q8-reload-run-2')
+
+  // 6. Switching to Word or another Excel file (changeIdentity) evicts previous Excel index.
+  documentBridge.setWord({} as never, 'other-doc.docx')
+  assert.equal(excelWorkbookIndexCache.size, 0, 'changeIdentity to Word must evict Excel workbook index')
+
+  // Repopulate and test switching to another Excel file.
+  documentBridge.setExcel(apiV4 as never, filePath)
+  documentBridge.beginRun('lazy-q8-switch-run', filePath)
+  await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'lazy-q8-switch-run',
+    sheet: 'Q3_Ledger',
+    range: 'A1:F5',
+  })
+  assert.equal(excelWorkbookIndexCache.size, 1)
+  documentBridge.endRun('lazy-q8-switch-run')
+  documentBridge.setExcel(createWorkbookHandle() as never, 'second-workbook.xlsx')
+  assert.equal(excelWorkbookIndexCache.size, 0, 'changeIdentity to another Excel file must evict previous Excel index')
+
+  // Repopulate and test documentBridge.clear().
+  documentBridge.beginRun('lazy-q8-clear-run', 'second-workbook.xlsx')
+  await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'lazy-q8-clear-run',
+    sheet: 'Q3_Ledger',
+    range: 'A1:F5',
+  })
+  assert.equal(excelWorkbookIndexCache.size, 1)
+  documentBridge.endRun('lazy-q8-clear-run')
+  documentBridge.clear()
+  assert.equal(excelWorkbookIndexCache.size, 0, 'documentBridge.clear() must evict all Excel workbook index entries')
+
+  // 7. Wide 40-column table: explicit A1 range defaults colLimit to MAX_EXCEL_READ_COLS (64),
+  // while default read without range stays capped at 26 columns with nextColRange.
+  const wideData: Array<Array<{ v: string; m: string }>> = []
+  for (let r = 0; r < 25; r += 1) {
+    const row: Array<{ v: string; m: string }> = []
+    for (let c = 0; c < 40; c += 1) {
+      const val = `W_R${r + 1}_C${c + 1}`
+      row.push({ v: val, m: val })
+    }
+    wideData.push(row)
+  }
+  const wideSheet = { id: 'w40', name: 'Wide', status: 1, data: wideData }
+  const wideWorkbook = {
+    getAllSheets: () => [wideSheet],
+    getSheet: () => wideSheet,
+  }
+  documentBridge.setExcel(wideWorkbook as never, 'wide-explicit-range.xlsx')
+  documentBridge.beginRun('wide-explicit-run', 'wide-explicit-range.xlsx')
+
+  const defaultWideRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'wide-explicit-run',
+    sheet: 'Wide',
+  }) as {
+    success: boolean
+    returnedRange: string
+    nextColRange?: string
+    truncated: boolean
+  }
+  assert.equal(defaultWideRead.success, true)
+  assert.equal(defaultWideRead.returnedRange, 'A1:Z25')
+  assert.equal(defaultWideRead.nextColRange, 'AA1:AN25')
+  assert.equal(defaultWideRead.truncated, true)
+
+  const explicitWideRead = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'wide-explicit-run',
+    range: 'Wide!A1:AN20',
+  }) as {
+    success: boolean
+    content: string
+    returnedRange: string
+    nextColRange?: string
+    truncated: boolean
+  }
+  assert.equal(explicitWideRead.success, true)
+  assert.equal(explicitWideRead.returnedRange, 'A1:AN20')
+  assert.equal(explicitWideRead.nextColRange, undefined)
+  assert.equal(explicitWideRead.truncated, false)
+  assert.match(explicitWideRead.content, /W_R1_C40/)
+  assert.match(explicitWideRead.content, /W_R20_C40/)
+  const explicitWideBytes = Buffer.byteLength(JSON.stringify(explicitWideRead), 'utf8')
+  assert.ok(
+    explicitWideBytes <= EXCEL_SLICE_SAFE_BYTES,
+    `explicit 40-col range JSON (${explicitWideBytes} bytes) must stay within EXCEL_SLICE_SAFE_BYTES (${EXCEL_SLICE_SAFE_BYTES})`,
+  )
+
+  documentBridge.endRun('wide-explicit-run')
+  documentBridge.clear()
+  assert.equal(excelWorkbookIndexCache.size, 0)
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
   await verifyExcelAndPdfAdapters()
   await verifyExcelWorkbookCacheRangeSlicingAndByteBudget()
+  await verifyExcelLazyIndexingHandleStabilityAndEviction()
   await verifyReadOnlyPresentationAdapter()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()

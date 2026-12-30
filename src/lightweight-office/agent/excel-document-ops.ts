@@ -427,12 +427,21 @@ export interface CachedExcelSheetSummary {
   headerRowPreview: string[]
 }
 
+export interface CachedExcelSheetCatalogEntry {
+  name: string
+  id?: string
+  index: number
+  frozen?: string
+  merges: string[]
+}
+
 export interface CachedExcelWorkbookIndex {
   docVersion: string
   filePath: string | null
   documentGeneration: number
   revision: number
-  sheets: CachedExcelSheetSummary[]
+  sheetCatalog: CachedExcelSheetCatalogEntry[]
+  sheetSummaries: Map<number, CachedExcelSheetSummary>
   createdAt: number
   lastAccessedAt: number
 }
@@ -536,10 +545,52 @@ registerCacheEvictionParticipant({
   clear: () => excelWorkbookIndexCache.clear(),
 })
 
+function buildSheetCatalogEntry(
+  sheet: SheetLike,
+  index: number,
+): CachedExcelSheetCatalogEntry {
+  const merges: string[] = []
+  const mergeMap = sheet.config?.merge
+  if (mergeMap && typeof mergeMap === 'object') {
+    for (const key of Object.keys(mergeMap).sort()) {
+      const m = mergeMap[key]
+      if (
+        m
+        && typeof m.r === 'number'
+        && typeof m.c === 'number'
+        && typeof m.rs === 'number'
+        && typeof m.cs === 'number'
+      ) {
+        merges.push(`${formatA1Ref(m.r, m.c)}:${formatA1Ref(m.r + m.rs - 1, m.c + m.cs - 1)}`)
+      }
+    }
+  }
+
+  let frozen: string | undefined
+  if (sheet.frozen?.type) {
+    const fr = sheet.frozen.range
+    if (fr && typeof fr.row_focus === 'number' && typeof fr.column_focus === 'number') {
+      frozen = `${String(sheet.frozen.type)} (R${fr.row_focus + 1}C${fr.column_focus + 1})`
+    } else {
+      frozen = String(sheet.frozen.type)
+    }
+  }
+
+  return {
+    name: String(sheet.name ?? `Sheet${index + 1}`),
+    id: sheet.id,
+    index,
+    frozen,
+    merges,
+  }
+}
+
 function summarizeSheetMetadata(
   sheet: SheetLike,
   index: number,
+  catalogEntry?: CachedExcelSheetCatalogEntry,
 ): { summary: CachedExcelSheetSummary; cells: SheetCellEntry[] } {
+  const catalog = catalogEntry ?? buildSheetCatalogEntry(sheet, index)
   const cells = collectSheetCells(sheet)
   let minR = Number.POSITIVE_INFINITY
   let maxR = -1
@@ -583,37 +634,10 @@ function summarizeSheetMetadata(
     .slice(0, HEADER_PREVIEW_MAX_COLS)
     .map((entry) => entry.text)
 
-  const merges: string[] = []
-  const mergeMap = sheet.config?.merge
-  if (mergeMap && typeof mergeMap === 'object') {
-    for (const key of Object.keys(mergeMap).sort()) {
-      const m = mergeMap[key]
-      if (
-        m
-        && typeof m.r === 'number'
-        && typeof m.c === 'number'
-        && typeof m.rs === 'number'
-        && typeof m.cs === 'number'
-      ) {
-        merges.push(`${formatA1Ref(m.r, m.c)}:${formatA1Ref(m.r + m.rs - 1, m.c + m.cs - 1)}`)
-      }
-    }
-  }
-
-  let frozen: string | undefined
-  if (sheet.frozen?.type) {
-    const fr = sheet.frozen.range
-    if (fr && typeof fr.row_focus === 'number' && typeof fr.column_focus === 'number') {
-      frozen = `${String(sheet.frozen.type)} (R${fr.row_focus + 1}C${fr.column_focus + 1})`
-    } else {
-      frozen = String(sheet.frozen.type)
-    }
-  }
-
   const summary: CachedExcelSheetSummary = {
-    name: String(sheet.name ?? `Sheet${index + 1}`),
-    id: sheet.id,
-    index,
+    name: catalog.name,
+    id: catalog.id,
+    index: catalog.index,
     rowCount: hasCells ? maxR - minR + 1 : 0,
     colCount: hasCells ? maxC - minC + 1 : 0,
     minRow: hasCells ? minR : -1,
@@ -622,21 +646,24 @@ function summarizeSheetMetadata(
     maxCol: hasCells ? maxC : -1,
     usedRange,
     cellCount: cells.length,
-    frozen,
-    merges,
+    frozen: catalog.frozen,
+    merges: catalog.merges,
     headerRowPreview,
   }
   return { summary, cells }
 }
 
-function isActiveSheetSummary(summary: CachedExcelSheetSummary, activeSheet: SheetLike | undefined): boolean {
+function isActiveSheetCatalogEntry(
+  entry: Pick<CachedExcelSheetCatalogEntry, 'id' | 'name'>,
+  activeSheet: SheetLike | undefined,
+): boolean {
   if (!activeSheet) {
     return false
   }
-  if (summary.id && activeSheet.id && summary.id === activeSheet.id) {
+  if (entry.id && activeSheet.id && entry.id === activeSheet.id) {
     return true
   }
-  if (activeSheet.name && summary.name === activeSheet.name) {
+  if (activeSheet.name && entry.name === activeSheet.name) {
     return true
   }
   return false
@@ -737,36 +764,55 @@ export function readExcelDocument(
     }
   }
 
-  let cachedIndex: CachedExcelWorkbookIndex | undefined
+  let workbookIndex: CachedExcelWorkbookIndex | undefined
   if (cacheContext) {
-    cachedIndex = excelWorkbookIndexCache.get(cacheContext)
+    workbookIndex = excelWorkbookIndexCache.get(cacheContext)
   }
 
-  let summaries: CachedExcelSheetSummary[]
-  let freshCellsBySheetIndex: Map<number, SheetCellEntry[]> | null = null
-
-  if (cachedIndex) {
-    summaries = cachedIndex.sheets
-  } else {
-    summaries = []
-    freshCellsBySheetIndex = new Map<number, SheetCellEntry[]>()
-    for (let i = 0; i < sheetList.length; i += 1) {
-      const built = summarizeSheetMetadata(sheetList[i], i)
-      summaries.push(built.summary)
-      freshCellsBySheetIndex.set(i, built.cells)
+  if (!workbookIndex) {
+    const now = Date.now()
+    const sheetCatalog = sheetList.map((sheet, index) => buildSheetCatalogEntry(sheet, index))
+    workbookIndex = {
+      docVersion,
+      filePath: cacheContext?.filePath ?? null,
+      documentGeneration: cacheContext?.documentGeneration ?? 0,
+      revision: cacheContext?.revision ?? 0,
+      sheetCatalog,
+      sheetSummaries: new Map<number, CachedExcelSheetSummary>(),
+      createdAt: now,
+      lastAccessedAt: now,
     }
     if (cacheContext) {
-      const now = Date.now()
-      excelWorkbookIndexCache.set(cacheContext, {
-        docVersion,
-        filePath: cacheContext.filePath ?? null,
-        documentGeneration: cacheContext.documentGeneration,
-        revision: cacheContext.revision,
-        sheets: summaries,
-        createdAt: now,
-        lastAccessedAt: now,
-      })
+      excelWorkbookIndexCache.set(cacheContext, workbookIndex)
     }
+  }
+
+  const { sheetCatalog, sheetSummaries } = workbookIndex
+
+  const resolveSheetObject = (catalogEntry: CachedExcelSheetCatalogEntry): SheetLike | undefined => {
+    const byIndex = sheetList[catalogEntry.index]
+    if (byIndex) {
+      return byIndex
+    }
+    return sheetList.find(
+      (s) => (s.id && catalogEntry.id && s.id === catalogEntry.id) || s.name === catalogEntry.name,
+    )
+  }
+
+  const ensureSheetSummary = (
+    catalogEntry: CachedExcelSheetCatalogEntry,
+  ): { summary: CachedExcelSheetSummary; cells: SheetCellEntry[] | null } | null => {
+    const cachedSummary = sheetSummaries.get(catalogEntry.index)
+    if (cachedSummary) {
+      return { summary: cachedSummary, cells: null }
+    }
+    const sheetObj = resolveSheetObject(catalogEntry)
+    if (!sheetObj) {
+      return null
+    }
+    const built = summarizeSheetMetadata(sheetObj, catalogEntry.index, catalogEntry)
+    sheetSummaries.set(catalogEntry.index, built.summary)
+    return { summary: built.summary, cells: built.cells }
   }
 
   const explicitSheetOption = options?.sheet?.trim()
@@ -780,21 +826,21 @@ export function readExcelDocument(
       code: 'NOT_FOUND',
       error: `NOT_FOUND: conflicting sheet "${explicitSheetOption}" and range sheet "${parsedRange.sheet}".`,
       docVersion,
-      availableSheets: summaries.map((s) => s.name),
+      availableSheets: sheetCatalog.map((s) => s.name),
     }
   }
 
   const requestedSheet = explicitSheetOption || parsedRange?.sheet || stableObj?.sheet?.trim()
-  let targetSummary: CachedExcelSheetSummary | undefined
+  let targetCatalogEntry: CachedExcelSheetCatalogEntry | undefined
   if (requestedSheet) {
     const needle = requestedSheet.toLowerCase()
-    targetSummary = summaries.find((s) => s.name.toLowerCase() === needle)
+    targetCatalogEntry = sheetCatalog.find((s) => s.name.toLowerCase() === needle)
   } else {
-    targetSummary = summaries.find((s) => isActiveSheetSummary(s, activeSheet)) ?? summaries[0]
+    targetCatalogEntry = sheetCatalog.find((s) => isActiveSheetCatalogEntry(s, activeSheet)) ?? sheetCatalog[0]
   }
 
-  if (!targetSummary) {
-    const available = summaries.map((s) => s.name)
+  if (!targetCatalogEntry) {
+    const available = sheetCatalog.map((s) => s.name)
     return {
       success: false,
       code: 'NOT_FOUND',
@@ -806,19 +852,36 @@ export function readExcelDocument(
   }
 
   if (mode === 'outline') {
-    const outlineSheets = summaries.map((s) => ({
+    const allSummaries: CachedExcelSheetSummary[] = []
+    for (const catalogEntry of sheetCatalog) {
+      const ensured = ensureSheetSummary(catalogEntry)
+      if (ensured) {
+        allSummaries.push(ensured.summary)
+      }
+    }
+    const targetOutlineSummary = sheetSummaries.get(targetCatalogEntry.index)
+    if (!targetOutlineSummary) {
+      return {
+        success: false,
+        code: 'NOT_FOUND',
+        error: `NOT_FOUND: SHEET_NOT_FOUND: sheet "${targetCatalogEntry.name}" is unavailable.`,
+        docVersion,
+      }
+    }
+    const outlineSheets = allSummaries.map((s) => ({
       name: s.name,
       index: s.index,
-      active: isActiveSheetSummary(s, activeSheet),
+      active: isActiveSheetCatalogEntry(s, activeSheet),
+      indexed: true,
       rowCount: s.rowCount,
       colCount: s.colCount,
       usedRange: s.usedRange,
       cellCount: s.cellCount,
       headerRowPreview: s.headerRowPreview,
     }))
-    const outlineLines: string[] = [`[Workbook: ${summaries.length} sheet${summaries.length === 1 ? '' : 's'}]`]
-    for (const s of summaries) {
-      const active = isActiveSheetSummary(s, activeSheet)
+    const outlineLines: string[] = [`[Workbook: ${allSummaries.length} sheet${allSummaries.length === 1 ? '' : 's'}]`]
+    for (const s of allSummaries) {
+      const active = isActiveSheetCatalogEntry(s, activeSheet)
       const parts = [
         `- ${s.name}${active ? ' [active]' : ''}`,
         `used: ${s.usedRange}`,
@@ -836,29 +899,42 @@ export function readExcelDocument(
       success: true,
       mode: 'outline',
       content: outlineLines.join('\n'),
-      activeSheet: targetSummary.name,
+      activeSheet: targetOutlineSummary.name,
       sheets: outlineSheets,
-      totalUsedRange: targetSummary.usedRange,
+      totalUsedRange: targetOutlineSummary.usedRange,
       docVersion,
       truncated: false,
     }
   }
 
-  const targetSheetObj = sheetList[targetSummary.index]
-    ?? sheetList.find((s) => (s.id && targetSummary.id && s.id === targetSummary.id) || s.name === targetSummary.name)
+  const targetSheetObj = resolveSheetObject(targetCatalogEntry)
   if (!targetSheetObj) {
     return {
       success: false,
       code: 'NOT_FOUND',
-      error: `NOT_FOUND: SHEET_NOT_FOUND: sheet "${targetSummary.name}" is unavailable.`,
+      error: `NOT_FOUND: SHEET_NOT_FOUND: sheet "${targetCatalogEntry.name}" is unavailable.`,
       docVersion,
     }
   }
 
+  const targetEnsured = ensureSheetSummary(targetCatalogEntry)
+  if (!targetEnsured) {
+    return {
+      success: false,
+      code: 'NOT_FOUND',
+      error: `NOT_FOUND: SHEET_NOT_FOUND: sheet "${targetCatalogEntry.name}" is unavailable.`,
+      docVersion,
+    }
+  }
+  const targetSummary = targetEnsured.summary
+  const precollectedTargetCells = targetEnsured.cells
+
   const rowLimit = parsedRange
     ? clampBoundedInt(options?.maxRows, 1, MAX_EXCEL_READ_ROWS, MAX_EXCEL_READ_ROWS)
     : clampBoundedInt(options?.maxRows, 1, MAX_EXCEL_READ_ROWS, DEFAULT_EXCEL_MAX_ROWS)
-  const colLimit = clampBoundedInt(options?.maxCols, 1, MAX_EXCEL_READ_COLS, DEFAULT_EXCEL_MAX_COLS)
+  const colLimit = parsedRange
+    ? clampBoundedInt(options?.maxCols, 1, MAX_EXCEL_READ_COLS, MAX_EXCEL_READ_COLS)
+    : clampBoundedInt(options?.maxCols, 1, MAX_EXCEL_READ_COLS, DEFAULT_EXCEL_MAX_COLS)
 
   const hasExplicitRowSlice = options?.startRow !== undefined || options?.endRow !== undefined
   const hasExplicitColSlice = options?.startCol !== undefined
@@ -966,9 +1042,8 @@ export function readExcelDocument(
   }
 
   let targetCells: SheetCellEntry[]
-  if (freshCellsBySheetIndex) {
-    const precollected = freshCellsBySheetIndex.get(targetSummary.index) ?? []
-    targetCells = precollected.filter(
+  if (precollectedTargetCells !== null) {
+    targetCells = precollectedTargetCells.filter(
       (cell) =>
         cell.r >= sliceWindow.startRow
         && cell.r <= sliceWindow.endRow
@@ -1027,30 +1102,46 @@ export function readExcelDocument(
     }
   }
 
-  const responseSheets = summaries.map((s) => ({
-    name: s.name,
-    index: s.index,
-    active: isActiveSheetSummary(s, activeSheet),
-    rowCount: s.rowCount,
-    colCount: s.colCount,
-    usedRange: s.usedRange,
-    cellCount: s.cellCount,
-    headerRowPreview: s.headerRowPreview,
-  }))
-
-  const lines: string[] = [`[Workbook: ${summaries.length} sheet${summaries.length === 1 ? '' : 's'}]`]
-  for (const s of summaries) {
-    const active = isActiveSheetSummary(s, activeSheet)
-    const parts = [
-      `- ${s.name}${active ? ' [active]' : ''}`,
-      `used: ${s.usedRange}`,
-      `cells: ${s.cellCount}`,
-    ]
-    if (s.frozen) {
-      parts.push(`frozen: ${s.frozen}`)
+  const responseSheets = sheetCatalog.map((catalogEntry) => {
+    const summary = sheetSummaries.get(catalogEntry.index)
+    const active = isActiveSheetCatalogEntry(catalogEntry, activeSheet)
+    if (summary) {
+      return {
+        name: summary.name,
+        index: summary.index,
+        active,
+        indexed: true,
+        rowCount: summary.rowCount,
+        colCount: summary.colCount,
+        usedRange: summary.usedRange,
+        cellCount: summary.cellCount,
+        headerRowPreview: summary.headerRowPreview,
+      }
     }
-    if (s.merges.length > 0) {
-      parts.push(`merges: ${s.merges.slice(0, 8).join(', ')}`)
+    return {
+      name: catalogEntry.name,
+      index: catalogEntry.index,
+      active,
+      indexed: false,
+    }
+  })
+
+  const lines: string[] = [`[Workbook: ${sheetCatalog.length} sheet${sheetCatalog.length === 1 ? '' : 's'}]`]
+  for (const catalogEntry of sheetCatalog) {
+    const summary = sheetSummaries.get(catalogEntry.index)
+    const active = isActiveSheetCatalogEntry(catalogEntry, activeSheet)
+    const parts: string[] = [`- ${catalogEntry.name}${active ? ' [active]' : ''}`]
+    if (summary) {
+      parts.push(`used: ${summary.usedRange}`)
+      parts.push(`cells: ${summary.cellCount}`)
+    } else {
+      parts.push('not indexed (use mode="outline" or read sheet to inspect)')
+    }
+    if (catalogEntry.frozen) {
+      parts.push(`frozen: ${catalogEntry.frozen}`)
+    }
+    if (catalogEntry.merges.length > 0) {
+      parts.push(`merges: ${catalogEntry.merges.slice(0, 8).join(', ')}`)
     }
     lines.push(parts.join(' | '))
   }
