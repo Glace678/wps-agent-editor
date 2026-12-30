@@ -1544,11 +1544,15 @@ export function createPdfBridgeAdapter(
           })
         }
       }
+      const canAnnotate = ctx.canAnnotate
+      const allowEdit = ctx.canEdit ?? ctx.canAnnotate
       return {
         pageCount,
         currentPage,
         annotations,
         bodyParagraphs,
+        canAnnotate,
+        allowEdit,
       }
     },
 

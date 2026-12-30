@@ -8813,26 +8813,46 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
     initialAnnotations?: Array<{ id: string; pageIndex: number; text: string }>
     currentPage?: number
     canAnnotate?: boolean
+    canEdit?: boolean
     bodyDrafts?: Map<string, PdfBodyDraftGuardEntry>
     onBeforeStepReplace?: (callIndex: number) => void
   }) => {
-    let annotations: PdfTextAnnotationRecord[] = (config.initialAnnotations ?? []).map((item, idx) => ({
-      id: item.id,
-      type: 'text',
-      pageIndex: item.pageIndex,
-      rect: { x: 0.1, y: 0.1 + idx * 0.08, width: 0.5, height: 0.05 },
-      text: item.text,
-      font: {
-        fontId: fallbackFace.fontId,
-        familyName: fallbackFace.familyName,
-        faceIndex: fallbackFace.faceIndex,
-        weight: fallbackFace.weight,
-        style: fallbackFace.style,
-      },
-      fontSize: 12,
-      underline: false,
-      color: '#000000',
-    }))
+    const insertHarnessAnnotationInPageOrder = (
+      list: readonly PdfTextAnnotationRecord[],
+      addition: PdfTextAnnotationRecord,
+    ): PdfTextAnnotationRecord[] => {
+      let insertAt = list.length
+      for (let idx = 0; idx < list.length; idx += 1) {
+        if (list[idx].pageIndex > addition.pageIndex) {
+          insertAt = idx
+          break
+        }
+      }
+      return [
+        ...list.slice(0, insertAt),
+        addition,
+        ...list.slice(insertAt),
+      ]
+    }
+    let annotations: PdfTextAnnotationRecord[] = (config.initialAnnotations ?? [])
+      .map((item, idx) => ({
+        id: item.id,
+        type: 'text' as const,
+        pageIndex: item.pageIndex,
+        rect: { x: 0.1, y: 0.1 + idx * 0.08, width: 0.5, height: 0.05 },
+        text: item.text,
+        font: {
+          fontId: fallbackFace.fontId,
+          familyName: fallbackFace.familyName,
+          faceIndex: fallbackFace.faceIndex,
+          weight: fallbackFace.weight,
+          style: fallbackFace.style,
+        },
+        fontSize: 12,
+        underline: false,
+        color: '#000000',
+      }))
+      .sort((a, b) => a.pageIndex - b.pageIndex)
     let pagesBody: HarnessPageParagraph[][] = config.pageParagraphs.map((page) =>
       page.map((p) => ({ text: p.text, rect: p.rect ? { ...p.rect } : undefined })),
     )
@@ -8905,7 +8925,9 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
           const rect = item.rect ?? { x: 0.1, y: 0.2 + idx * 0.1, width: 0.6, height: 0.05 }
           return !(Math.abs(rect.x - redactionRect.x) < 1e-6 && Math.abs(rect.y - redactionRect.y) < 1e-6)
         })
-        annotations = [...annotations, record]
+        if (record.text.length > 0) {
+          annotations = insertHarnessAnnotationInPageOrder(annotations, record)
+        }
         return makeResult()
       },
       async undo() {
@@ -8924,6 +8946,7 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
       filePath: 'virtual-pdf-test.pdf',
       pages: pagesRef.current,
       canAnnotate: config.canAnnotate ?? true,
+      canEdit: config.canEdit,
       clientRef,
       pagesRef,
       currentPageRef,
@@ -8953,7 +8976,7 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
         if (existingIdx >= 0) {
           annotations[existingIdx] = record
         } else {
-          annotations = [...annotations, record]
+          annotations = insertHarnessAnnotationInPageOrder(annotations, record)
         }
         return makeResult()
       },
@@ -9486,6 +9509,298 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
       () => Promise.resolve(h.adapter.captureVirtualSnapshot!()),
       /PDF changed during snapshot capture/,
     )
+    documentBridge.clear()
+  }
+
+  // 18. Cross-page insertText + occurrence replacement aligns with MuPDF pageIndex ascending order (P1).
+  {
+    const h = createRealPdfBatchHarness({
+      initialAnnotations: [{ id: 'p2-existing', pageIndex: 1, text: 'Target on Page 2' }],
+      pageParagraphs: [[{ text: 'Body Page 1' }], [{ text: 'Body Page 2' }]],
+      currentPage: 1,
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/cross-page-insert-p1.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'insert_text', args: { text: 'Target on Page 1', position: 'start' } },
+        { tool: 'replace_text', args: { search: 'Target', replace: 'UPDATED', occurrence: 1 } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.hunks.length, 2)
+    assert.equal(preview.hunks[0]?.target?.position?.page, 1)
+    assert.equal(preview.hunks[0]?.target?.blockIndex, 1)
+    assert.equal(preview.hunks[1]?.target?.position?.page, 1)
+    assert.equal(preview.hunks[1]?.target?.blockIndex, 1)
+    assert.equal(preview.hunks[1]?.after, 'UPDATED on Page 1')
+
+    const exec = await documentBridge.execute(cmd) as { success: boolean; appliedCount?: number }
+    assert.equal(exec.success, true)
+    assert.equal(exec.appliedCount, 2)
+    const finalAnnots = h.getAnnotations()
+    assert.equal(finalAnnots.length, 2)
+    assert.equal(finalAnnots[0]?.pageIndex, 0)
+    assert.equal(finalAnnots[0]?.text, 'UPDATED on Page 1')
+    assert.equal(finalAnnots[1]?.pageIndex, 1)
+    assert.equal(finalAnnots[1]?.text, 'Target on Page 2')
+    documentBridge.clear()
+  }
+
+  // 19. Cross-page body replaceText + blockIndex replacement aligns with MuPDF pageIndex ascending order (P2).
+  {
+    const h = createRealPdfBatchHarness({
+      initialAnnotations: [{ id: 'p2-clause', pageIndex: 1, text: 'Clause A on Page 2' }],
+      pageParagraphs: [[{ text: 'Body Page 1' }], [{ text: 'Body Page 2' }]],
+      currentPage: 1,
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/cross-page-body-p2.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Body Page 1', replace: 'Clause A on Page 1' } },
+        { tool: 'replace_text', args: { search: 'Clause A', replace: 'FINAL A', blockIndex: 1 } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.hunks.length, 2)
+    assert.equal(preview.hunks[1]?.target?.position?.page, 1)
+    assert.equal(preview.hunks[1]?.target?.blockIndex, 1)
+    assert.equal(preview.hunks[1]?.after, 'FINAL A on Page 1')
+
+    const exec = await documentBridge.execute(cmd) as { success: boolean; appliedCount?: number }
+    assert.equal(exec.success, true)
+    assert.equal(exec.appliedCount, 2)
+    const finalAnnots = h.getAnnotations()
+    assert.equal(finalAnnots.length, 2)
+    assert.equal(finalAnnots[0]?.pageIndex, 0)
+    assert.equal(finalAnnots[0]?.text, 'FINAL A on Page 1')
+    assert.equal(finalAnnots[1]?.pageIndex, 1)
+    assert.equal(finalAnnots[1]?.text, 'Clause A on Page 2')
+    documentBridge.clear()
+  }
+
+  // 20. Empty body replacement creates zero phantom annotations: stale blockIndex rejected pre-write, real blockIndex succeeds (P3A/P3B).
+  {
+    const hStale = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Para 1' }, { text: 'Para 2' }]],
+    })
+    documentBridge.setPdfAdapter(hStale.adapter, '/virtual/empty-body-p3a.pdf')
+    const staleCmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Para 1', replace: '' } },
+        { tool: 'replace_text', args: { search: 'Para 2', replace: 'Para 2 Updated', blockIndex: 2 } },
+      ],
+    }
+    const stalePreview = await documentBridge.preview(staleCmd)
+    assert.equal(stalePreview.canApply, false)
+    assert.equal(stalePreview.error, 'MATCH_NOT_FOUND')
+    const staleExec = await documentBridge.execute(staleCmd) as {
+      success: boolean
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(staleExec.success, false)
+    assert.equal(staleExec.failedIndex, 1)
+    assert.equal(staleExec.error, 'MATCH_NOT_FOUND')
+    assert.equal(hStale.getMutationCalls(), 0)
+    assert.equal(hStale.getUndoCalls(), 0)
+    documentBridge.clear()
+
+    const hValid = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Para 1' }, { text: 'Para 2' }]],
+    })
+    documentBridge.setPdfAdapter(hValid.adapter, '/virtual/empty-body-p3b.pdf')
+    const validCmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Para 1', replace: '' } },
+        { tool: 'replace_text', args: { search: 'Para 2', replace: 'Para 2 Updated', blockIndex: 1 } },
+      ],
+    }
+    const validPreview = await documentBridge.preview(validCmd)
+    assert.equal(validPreview.canApply, true)
+    assert.equal(validPreview.hunks[1]?.after, 'Para 2 Updated')
+    const validExec = await documentBridge.execute(validCmd) as { success: boolean; appliedCount?: number }
+    assert.equal(validExec.success, true)
+    assert.equal(validExec.appliedCount, 2)
+    assert.equal(hValid.getAnnotations().length, 1)
+    assert.equal(hValid.getAnnotations()[0]?.text, 'Para 2 Updated')
+    documentBridge.clear()
+  }
+
+  // 21. Split permissions (canAnnotate vs allowEdit) intercepted pre-write with zero mutations and zero undos (P4/P5).
+  {
+    const hAnnotOnly = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Protected body line' }]],
+      canAnnotate: true,
+      canEdit: false,
+    })
+    documentBridge.setPdfAdapter(hAnnotOnly.adapter, '/virtual/split-perm-p4.pdf')
+    const p4Cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'insert_text', args: { text: 'Allowed note', position: 'start' } },
+        { tool: 'replace_text', args: { search: 'Protected body line', replace: 'Blocked edit' } },
+      ],
+    }
+    const p4Preview = await documentBridge.preview(p4Cmd)
+    assert.equal(p4Preview.canApply, false)
+    assert.equal(p4Preview.error, 'This PDF does not permit content modifications.')
+    const p4Exec = await documentBridge.execute(p4Cmd) as {
+      success: boolean
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(p4Exec.success, false)
+    assert.equal(p4Exec.failedIndex, 1)
+    assert.equal(p4Exec.error, 'This PDF does not permit content modifications.')
+    assert.equal(hAnnotOnly.getMutationCalls(), 0)
+    assert.equal(hAnnotOnly.getUndoCalls(), 0)
+    documentBridge.clear()
+
+    const hBodyOnly = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Editable body line' }]],
+      canAnnotate: false,
+      canEdit: true,
+    })
+    documentBridge.setPdfAdapter(hBodyOnly.adapter, '/virtual/split-perm-p5.pdf')
+    const p5Cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Editable body line', replace: 'Updated body line' } },
+        { tool: 'insert_text', args: { text: 'Blocked note', position: 'start' } },
+      ],
+    }
+    const p5Preview = await documentBridge.preview(p5Cmd)
+    assert.equal(p5Preview.canApply, false)
+    assert.equal(p5Preview.error, 'This PDF does not permit annotation changes.')
+    const p5Exec = await documentBridge.execute(p5Cmd) as {
+      success: boolean
+      failedIndex?: number
+      error?: string
+    }
+    assert.equal(p5Exec.success, false)
+    assert.equal(p5Exec.failedIndex, 1)
+    assert.equal(p5Exec.error, 'This PDF does not permit annotation changes.')
+    assert.equal(hBodyOnly.getMutationCalls(), 0)
+    assert.equal(hBodyOnly.getUndoCalls(), 0)
+    documentBridge.clear()
+  }
+
+  // 22. Fallback PDF preview (without captureVirtualSnapshot) enforces ambiguity/anchors/blockIndex and detects chained dependencies (P6).
+  {
+    documentBridge.setPdfAdapter({
+      readDocument: async () => '--- Page 1 / 2 ---\nAlpha first line\nPrefix: Alpha second line\n\n--- Page 2 / 2 ---\nFooter clause',
+      canEdit: () => true,
+      isReady: () => true,
+    }, '/virtual/fallback-preview-p6.pdf')
+
+    const ambiguousPreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'Alpha',
+      replace: 'Beta',
+    })
+    assert.equal(ambiguousPreview.canApply, false)
+    assert.equal(ambiguousPreview.error, 'AMBIGUOUS_MATCH')
+
+    const oorPreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'Alpha',
+      replace: 'Beta',
+      occurrence: 3,
+    })
+    assert.equal(oorPreview.canApply, false)
+    assert.equal(oorPreview.error, 'OCCURRENCE_OUT_OF_RANGE')
+
+    const anchorPreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'Alpha',
+      replace: 'Beta',
+      before: 'Prefix:',
+    })
+    assert.equal(anchorPreview.canApply, true)
+    assert.equal(anchorPreview.hunks[0]?.after, 'Prefix: Beta second line')
+    assert.equal(anchorPreview.target?.blockIndex, 2)
+
+    const invalidBlockPreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'Alpha',
+      replace: 'Beta',
+      blockIndex: 99,
+    })
+    assert.equal(invalidBlockPreview.canApply, false)
+    assert.equal(invalidBlockPreview.error, 'MATCH_NOT_FOUND')
+
+    const chainedFallbackPreview = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { text: 'FreshToken', position: 'start' } },
+        { tool: 'replace_text', args: { search: 'FreshToken', replace: 'ReplacedToken' } },
+      ],
+    })
+    assert.equal(chainedFallbackPreview.canApply, true)
+    assert.ok(Array.isArray(chainedFallbackPreview.warnings) && chainedFallbackPreview.warnings.length === 1)
+    assert.match(chainedFallbackPreview.warnings[0] ?? '', /depends on earlier PDF step #1/)
+    assert.match(chainedFallbackPreview.hunks[1]?.label ?? '', /depends on #1/)
+    documentBridge.clear()
+  }
+
+  // 23. In-batch readDocument and locateDocument succeed in both preview and execute without mutating virtual state (P8).
+  {
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Body clause' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/in-batch-readonly-p8.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'insert_text', args: { text: 'Note 1', position: 'start' } },
+        { tool: 'read_document', args: {} },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.hunks.length, 1)
+
+    const exec = await documentBridge.execute(cmd) as { success: boolean; appliedCount?: number }
+    assert.equal(exec.success, true)
+    assert.equal(exec.appliedCount, 1)
+    assert.equal(h.getAnnotations().length, 1)
+    assert.equal(h.getAnnotations()[0]?.text, 'Note 1')
+
+    // locate_document inside batchEdits also previews cleanly without mutating virtual state.
+    const locateBatchPreview = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'locate_document', args: { page: 1 } },
+        { tool: 'replace_text', args: { search: 'Note 1', replace: 'Note 2' } },
+      ],
+    })
+    assert.equal(locateBatchPreview.canApply, true)
+    assert.equal(locateBatchPreview.hunks.length, 1)
+    assert.equal(locateBatchPreview.hunks[0]?.after, 'Note 2')
+    documentBridge.clear()
+
+    // Read-only PDF also allows readDocument/locateDocument inside batchEdits preview.
+    const hReadOnly = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Read-only body' }]],
+      canAnnotate: false,
+      canEdit: false,
+    })
+    documentBridge.setPdfAdapter(hReadOnly.adapter, '/virtual/readonly-batch-p8.pdf')
+    const readOnlyPreview = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'read_document', args: {} },
+        { tool: 'locate_document', args: { page: 1 } },
+      ],
+    })
+    assert.equal(readOnlyPreview.canApply, true)
+    assert.equal(readOnlyPreview.hunks.length, 0)
     documentBridge.clear()
   }
 }
