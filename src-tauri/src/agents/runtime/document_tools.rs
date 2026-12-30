@@ -109,7 +109,7 @@ pub(super) fn preflight_document_tool_access(
 
     let (target_path, grant_id) = match explicit_path {
         Some(path) => {
-            if coordinated_edit::is_presentation_path(Path::new(path)) {
+            if coordinated_edit::is_read_only_presentation_path(Path::new(path)) {
                 return Ok(DocumentToolAccessPlan::StructuredReject {
                     error_code: coordinated_edit::ERR_READ_ONLY_PRESENTATION.to_owned(),
                     message: "READ_ONLY_PRESENTATION".to_owned(),
@@ -135,7 +135,7 @@ pub(super) fn preflight_document_tool_access(
                 // Untitled draft with no backing file path.
                 return Ok(DocumentToolAccessPlan::ReadOnlyOrUntitled);
             };
-            if coordinated_edit::is_presentation_path(Path::new(&active.path)) {
+            if coordinated_edit::is_read_only_presentation_path(Path::new(&active.path)) {
                 return Ok(DocumentToolAccessPlan::StructuredReject {
                     error_code: coordinated_edit::ERR_READ_ONLY_PRESENTATION.to_owned(),
                     message: "READ_ONLY_PRESENTATION".to_owned(),
@@ -150,7 +150,7 @@ pub(super) fn preflight_document_tool_access(
             .files
             .access
             .resolve(window_label, &target_path, &grant_id, true, Some(false))?;
-    if coordinated_edit::is_presentation_path(&resolved) {
+    if coordinated_edit::is_read_only_presentation_path(&resolved) {
         return Ok(DocumentToolAccessPlan::StructuredReject {
             error_code: coordinated_edit::ERR_READ_ONLY_PRESENTATION.to_owned(),
             message: "READ_ONLY_PRESENTATION".to_owned(),
@@ -1793,9 +1793,11 @@ mod tests {
 
         let doc = temp.path().join("report.md");
         let pptx = temp.path().join("slides.pptx");
+        let legacy_ppt = temp.path().join("legacy.ppt");
         let ro_doc = temp.path().join("reference.md");
         std::fs::write(&doc, "hello").unwrap();
         std::fs::write(&pptx, "slides").unwrap();
+        std::fs::write(&legacy_ppt, "legacy").unwrap();
         std::fs::write(&ro_doc, "ref").unwrap();
 
         let write_grant = state
@@ -1807,6 +1809,11 @@ mod tests {
             .files
             .access
             .grant_existing("main", &pptx, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let legacy_ppt_grant = state
+            .files
+            .access
+            .grant_existing("main", &legacy_ppt, true, GrantSource::CurrentDocument)
             .unwrap();
         let ro_grant = state
             .files
@@ -1850,23 +1857,44 @@ mod tests {
         let err = preflight_document_tool_access(Some(&state), "main", &unauth_call).unwrap_err();
         assert_eq!(err.code, codes::ACCESS_DENIED);
 
-        // 4. Write tool targeting .pptx returns StructuredReject(READ_ONLY_PRESENTATION).
-        let mut pptx_args = Map::new();
-        pptx_args.insert("targetPath".to_owned(), json!(pptx.to_string_lossy()));
-        pptx_args.insert("grantId".to_owned(), json!(pptx_grant.grant_id));
-        let pptx_call = ParsedToolCall {
-            tool: "replace_text".to_owned(),
-            args: pptx_args,
+        // 4. Write tool targeting legacy .ppt returns StructuredReject(READ_ONLY_PRESENTATION).
+        let mut legacy_ppt_args = Map::new();
+        legacy_ppt_args.insert("targetPath".to_owned(), json!(legacy_ppt.to_string_lossy()));
+        legacy_ppt_args.insert("grantId".to_owned(), json!(legacy_ppt_grant.grant_id));
+        let legacy_ppt_call = ParsedToolCall {
+            tool: "edit_slide".to_owned(),
+            args: legacy_ppt_args,
         };
         assert_eq!(
-            preflight_document_tool_access(Some(&state), "main", &pptx_call).unwrap(),
+            preflight_document_tool_access(Some(&state), "main", &legacy_ppt_call).unwrap(),
             DocumentToolAccessPlan::StructuredReject {
                 error_code: coordinated_edit::ERR_READ_ONLY_PRESENTATION.to_owned(),
                 message: "READ_ONLY_PRESENTATION".to_owned(),
             }
         );
 
-        // 5. Authorized write passes preflight and in-lock verification, then fails if grant revoked.
+        // 5. Write tool targeting .pptx with a valid write grant returns AuthorizedWrite
+        // and enforces in-lock grant verification.
+        let mut pptx_args = Map::new();
+        pptx_args.insert("targetPath".to_owned(), json!(pptx.to_string_lossy()));
+        pptx_args.insert("grantId".to_owned(), json!(pptx_grant.grant_id));
+        let pptx_call = ParsedToolCall {
+            tool: "edit_slide".to_owned(),
+            args: pptx_args,
+        };
+        let pptx_plan = preflight_document_tool_access(Some(&state), "main", &pptx_call).unwrap();
+        assert!(matches!(
+            pptx_plan,
+            DocumentToolAccessPlan::AuthorizedWrite { .. }
+        ));
+        verify_document_tool_grant_active(Some(&state), "main", &pptx_plan).unwrap();
+
+        state.files.access.revoke("main", &pptx_grant.grant_id);
+        let pptx_revoked_err =
+            verify_document_tool_grant_active(Some(&state), "main", &pptx_plan).unwrap_err();
+        assert_eq!(pptx_revoked_err.code, codes::ACCESS_DENIED);
+
+        // 6. Authorized write on markdown passes preflight and in-lock verification, then fails if grant revoked.
         let mut ok_args = Map::new();
         ok_args.insert("targetPath".to_owned(), json!(doc.to_string_lossy()));
         ok_args.insert("grantId".to_owned(), json!(write_grant.grant_id));

@@ -19,9 +19,13 @@ import type {
   PdfReadDocumentResult,
   PdfReplaceTextOptions,
   PdfSearchMatch,
+  PresentationAgentSlideOperation,
+  PresentationDocumentBridgeAdapter,
+  PresentationSlideSnapshot,
   StableNodeRef,
   WordDocumentVersion,
 } from '@/types/document'
+import type { PresentationEditOperation } from '@/types/presentation'
 import {
   docVersionMatches,
   readonlyDocumentLocator,
@@ -231,6 +235,7 @@ interface BridgeState {
   workbook: WorkbookInstance | null
   codeEditor: CodeEditorAdapter | null
   pdfAdapter: PdfDocumentBridgeAdapter | null
+  presentationAdapter: PresentationDocumentBridgeAdapter | null
   pdfText: string
   presentationText: string
   plainText: string
@@ -259,6 +264,7 @@ const state: BridgeState = {
   workbook: null,
   codeEditor: null,
   pdfAdapter: null,
+  presentationAdapter: null,
   pdfText: '',
   presentationText: '',
   plainText: '',
@@ -522,6 +528,7 @@ function engineForKind(kind: DocKind): DocumentEngine | undefined {
   if (kind === 'word') return 'superdoc'
   if (kind === 'excel') return 'excel'
   if (kind === 'pdf') return 'pdf'
+  if (kind === 'presentation') return 'presentation'
   if (kind === 'text') return 'text'
   return undefined
 }
@@ -708,6 +715,7 @@ export const documentBridge = {
     state.workbook = null
     state.codeEditor = null
     state.pdfAdapter = null
+    state.presentationAdapter = null
     state.pdfText = ''
     state.presentationText = ''
     presentationTextProvider = null
@@ -754,6 +762,7 @@ export const documentBridge = {
     state.superdoc = null
     state.codeEditor = null
     state.pdfAdapter = null
+    state.presentationAdapter = null
     state.pdfText = ''
     state.presentationText = ''
     presentationTextProvider = null
@@ -771,6 +780,7 @@ export const documentBridge = {
     state.pdfText = text
     state.presentationText = ''
     presentationTextProvider = null
+    state.presentationAdapter = null
     state.plainText = ''
     if (!sameDoc) state.pdfAdapter = null
     state.superdoc = null
@@ -781,12 +791,16 @@ export const documentBridge = {
   },
 
   setPresentation(text: string, filePath: string) {
+    const sameDoc = state.kind === 'presentation' && state.filePath !== null && isSamePath(state.filePath, filePath)
     changeIdentity('presentation', filePath)
     state.kind = 'presentation'
     state.filePath = filePath
     state.wordDocumentMode = 'editing'
     state.presentationText = text
     presentationTextProvider = null
+    if (!sameDoc) {
+      state.presentationAdapter = null
+    }
     state.pdfText = ''
     state.plainText = ''
     state.superdoc = null
@@ -798,12 +812,16 @@ export const documentBridge = {
   },
 
   setPresentationProvider(resolveText: PresentationTextProvider | null, filePath: string) {
+    const sameDoc = state.kind === 'presentation' && state.filePath !== null && isSamePath(state.filePath, filePath)
     changeIdentity('presentation', filePath)
     state.kind = 'presentation'
     state.filePath = filePath
     state.wordDocumentMode = 'editing'
     state.presentationText = ''
     presentationTextProvider = resolveText
+    if (!sameDoc) {
+      state.presentationAdapter = null
+    }
     state.pdfText = ''
     state.plainText = ''
     state.superdoc = null
@@ -812,6 +830,36 @@ export const documentBridge = {
     state.pdfAdapter = null
     wordEditHandler = null
     notifyWordDocumentModeListeners()
+  },
+
+  setPresentationAdapter(adapter: PresentationDocumentBridgeAdapter | null, filePath?: string | null) {
+    if (adapter === null) {
+      if (!filePath || (state.filePath !== null && isSamePath(state.filePath, filePath))) {
+        state.presentationAdapter = null
+      }
+      return
+    }
+    const targetPath = filePath ?? state.filePath
+    if (targetPath) {
+      const sameDoc = state.kind === 'presentation' && state.filePath !== null && isSamePath(state.filePath, targetPath)
+      changeIdentity('presentation', targetPath)
+      state.kind = 'presentation'
+      state.filePath = targetPath
+      state.wordDocumentMode = 'editing'
+      if (!sameDoc) {
+        state.presentationText = ''
+        presentationTextProvider = null
+      }
+      state.pdfText = ''
+      state.plainText = ''
+      state.superdoc = null
+      state.workbook = null
+      state.codeEditor = null
+      state.pdfAdapter = null
+      wordEditHandler = null
+      notifyWordDocumentModeListeners()
+    }
+    state.presentationAdapter = adapter
   },
 
   setPdfAdapter(adapter: PdfDocumentBridgeAdapter | null, filePath?: string | null) {
@@ -831,6 +879,7 @@ export const documentBridge = {
       if (!sameDoc) state.pdfText = ''
       state.presentationText = ''
       presentationTextProvider = null
+      state.presentationAdapter = null
       state.plainText = ''
       state.superdoc = null
       state.workbook = null
@@ -851,6 +900,7 @@ export const documentBridge = {
     state.pdfText = ''
     state.presentationText = ''
     presentationTextProvider = null
+    state.presentationAdapter = null
     state.superdoc = null
     state.workbook = null
     state.pdfAdapter = null
@@ -876,6 +926,7 @@ export const documentBridge = {
     state.superdoc = null
     state.workbook = null
     state.pdfAdapter = null
+    state.presentationAdapter = null
     state.pdfText = ''
     state.presentationText = ''
     presentationTextProvider = null
@@ -924,10 +975,16 @@ export const documentBridge = {
   async preview(command: AgentEditCommand): Promise<DocumentOperationPreview> {
     if (
       command.action !== 'readDocument'
-      && command.baseRevision !== undefined
-      && command.baseRevision !== state.revision
+      && command.action !== 'locateDocument'
+      && (
+        (command.baseRevision !== undefined && command.baseRevision !== state.revision)
+        || (command.expectedVersion !== undefined && !docVersionMatches(getCurrentDocVersion(), command.expectedVersion))
+      )
     ) {
-      const message = `Document revision conflict: expected ${command.baseRevision}, current ${state.revision}`
+      const expectedLabel = command.baseRevision !== undefined
+        ? String(command.baseRevision)
+        : JSON.stringify(command.expectedVersion)
+      const message = `Document revision conflict: expected ${expectedLabel}, current ${state.revision}`
       return {
         canApply: false,
         action: command.action,
@@ -951,6 +1008,7 @@ export const documentBridge = {
         workbook: state.workbook,
         codeEditor: state.codeEditor,
         pdfAdapter: state.pdfAdapter,
+        presentationAdapter: state.presentationAdapter,
         pdfText: state.pdfText,
         plainText: state.plainText,
       },
@@ -1194,6 +1252,7 @@ export const documentBridge = {
     state.workbook = null
     state.codeEditor = null
     state.pdfAdapter = null
+    state.presentationAdapter = null
     state.pdfText = ''
     state.presentationText = ''
     presentationTextProvider = null
@@ -1500,10 +1559,15 @@ export const documentBridge = {
           : boundTarget?.baseRevision
         if (
           !isReadOnlyAction(operation.action)
-          && expectedRevision !== undefined
-          && expectedRevision !== state.revision
+          && (
+            (expectedRevision !== undefined && expectedRevision !== state.revision)
+            || (operation.expectedVersion !== undefined && !docVersionMatches(getCurrentDocVersion(), operation.expectedVersion))
+          )
         ) {
-          const message = `Document revision conflict: expected ${expectedRevision}, current ${state.revision}`
+          const expectedLabel = expectedRevision !== undefined
+            ? String(expectedRevision)
+            : JSON.stringify(operation.expectedVersion)
+          const message = `Document revision conflict: expected ${expectedLabel}, current ${state.revision}`
           emitDocumentEvent('conflict', operation, {
             baseRevision: expectedRevision,
             message,
@@ -1609,7 +1673,7 @@ export const documentBridge = {
           if (isMutatingOp) {
             lastAgentWorkbookFingerprint = null
             agentMutating = true
-            suppressUserRevision = state.kind !== 'pdf'
+            suppressUserRevision = state.kind !== 'pdf' && state.kind !== 'presentation'
           }
           const result = await executeVisibleCommand(operation, executionGuard)
           if (!stillCurrent()) return stale()
@@ -1752,6 +1816,8 @@ const TOOL_NAME_TO_ACTION: Record<string, AgentEditCommand['action']> = {
   editTable: 'editTable',
   delete_block: 'deleteBlock',
   deleteBlock: 'deleteBlock',
+  edit_slide: 'editSlide',
+  editSlide: 'editSlide',
   set_cell_value: 'setCellValue',
   setCellValue: 'setCellValue',
   set_cells: 'setCells',
@@ -1837,6 +1903,25 @@ function validateBatchSubCommand(
   }
   if (sub.action === 'deleteBlock' && state.kind !== 'word') {
     return 'delete_block is only supported for Word documents'
+  }
+  if (sub.action === 'editSlide') {
+    if (state.kind !== 'presentation') {
+      return 'edit_slide is only supported for PowerPoint (.pptx) presentations'
+    }
+    if (!state.presentationAdapter?.isEditable()) {
+      return 'READ_ONLY_PRESENTATION'
+    }
+    const parsedOp = buildPresentationEditOperation(sub)
+    if (!parsedOp.ok) {
+      return parsedOp.error
+    }
+    return null
+  }
+  if (state.kind === 'presentation' && !isReadOnlyAction(sub.action)) {
+    if (!state.presentationAdapter?.isEditable()) {
+      return 'READ_ONLY_PRESENTATION'
+    }
+    return `Unsupported action for presentation: ${sub.action} (use edit_slide)`
   }
   if ((sub.action === 'setCellValue' || sub.action === 'setCells') && !state.workbook) {
     return 'Excel editor not ready'
@@ -2087,6 +2172,9 @@ async function executeBatchEdits(
   let pdfRollbackDegraded = false
   let pdfBatchActive = false
 
+  const presentationAdapterSnapshot = batchKind === 'presentation' ? state.presentationAdapter : null
+  let presentationAppliedSteps = 0
+
   if (bufferPlainTextNotifications) {
     suppressPlainTextNotifications = true
     plainTextNotificationPending = false
@@ -2213,6 +2301,21 @@ async function executeBatchEdits(
       }
     }
 
+    if (batchKind === 'presentation') {
+      if (
+        !presentationAdapterSnapshot
+        || state.presentationAdapter !== presentationAdapterSnapshot
+        || presentationAppliedSteps <= 0
+      ) {
+        return false
+      }
+      try {
+        return Boolean(await presentationAdapterSnapshot.undoSteps(presentationAppliedSteps))
+      } catch {
+        return false
+      }
+    }
+
     return false
   }
 
@@ -2228,6 +2331,7 @@ async function executeBatchEdits(
     const hasMutated = anyChanged
       || excelRollbackEntries.length > 0
       || (wordTracker !== null && wordTracker.appliedSteps > 0)
+      || presentationAppliedSteps > 0
     const rolledBack = hasMutated && isSameGeneration() ? await restoreSnapshot() : false
     if (!isStillCurrent()) {
       return staleResult()
@@ -2250,6 +2354,7 @@ async function executeBatchEdits(
     const hasMutated = anyChanged
       || excelRollbackEntries.length > 0
       || (wordTracker !== null && wordTracker.appliedSteps > 0)
+      || presentationAppliedSteps > 0
     let rolledBack = false
     if (hasMutated && isSameGeneration()) {
       rolledBack = await restoreSnapshot()
@@ -2410,6 +2515,9 @@ async function executeBatchEdits(
             }
           }
         }
+        if (batchKind === 'presentation') {
+          presentationAppliedSteps += 1
+        }
       }
       if (typeof normalized.offset === 'number') {
         lastOffset = normalized.offset
@@ -2461,6 +2569,157 @@ async function executeBatchEdits(
   }
 }
 
+function buildPresentationEditOperation(
+  command: AgentEditCommand,
+): { ok: true; operation: PresentationEditOperation } | { ok: false; error: string } {
+  const op = (command.slideOperation ?? command.operation) as PresentationAgentSlideOperation | undefined
+  const isNonNegInt = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isInteger(value) && value >= 0
+
+  if (op === 'updateText') {
+    if (!isNonNegInt(command.slideIndex)) {
+      return { ok: false, error: 'updateText requires a non-negative integer slideIndex' }
+    }
+    if (typeof command.title !== 'string' || typeof command.body !== 'string') {
+      return { ok: false, error: 'updateText requires string title and body' }
+    }
+    return {
+      ok: true,
+      operation: {
+        type: 'updateText',
+        slideIndex: command.slideIndex,
+        title: command.title,
+        body: command.body,
+      },
+    }
+  }
+  if (op === 'updateNodeText') {
+    if (!isNonNegInt(command.slideIndex)) {
+      return { ok: false, error: 'updateNodeText requires a non-negative integer slideIndex' }
+    }
+    const nodeId = typeof command.nodeId === 'string' ? command.nodeId.trim() : ''
+    if (!nodeId || typeof command.text !== 'string') {
+      return { ok: false, error: 'updateNodeText requires non-empty nodeId and string text' }
+    }
+    return {
+      ok: true,
+      operation: {
+        type: 'updateNodeText',
+        slideIndex: command.slideIndex,
+        nodeId,
+        text: command.text,
+      },
+    }
+  }
+  if (op === 'updateNotes') {
+    if (!isNonNegInt(command.slideIndex)) {
+      return { ok: false, error: 'updateNotes requires a non-negative integer slideIndex' }
+    }
+    if (typeof command.notes !== 'string') {
+      return { ok: false, error: 'updateNotes requires string notes' }
+    }
+    return {
+      ok: true,
+      operation: {
+        type: 'updateNotes',
+        slideIndex: command.slideIndex,
+        notes: command.notes,
+      },
+    }
+  }
+  if (op === 'add') {
+    if (!isNonNegInt(command.afterSlideIndex)) {
+      return { ok: false, error: 'add requires a non-negative integer afterSlideIndex' }
+    }
+    return {
+      ok: true,
+      operation: {
+        type: 'add',
+        afterSlideIndex: command.afterSlideIndex,
+      },
+    }
+  }
+  if (op === 'duplicate') {
+    if (!isNonNegInt(command.slideIndex)) {
+      return { ok: false, error: 'duplicate requires a non-negative integer slideIndex' }
+    }
+    return {
+      ok: true,
+      operation: {
+        type: 'duplicate',
+        slideIndex: command.slideIndex,
+      },
+    }
+  }
+  if (op === 'delete') {
+    if (!isNonNegInt(command.slideIndex)) {
+      return { ok: false, error: 'delete requires a non-negative integer slideIndex' }
+    }
+    return {
+      ok: true,
+      operation: {
+        type: 'delete',
+        slideIndex: command.slideIndex,
+      },
+    }
+  }
+  if (op === 'moveSlide') {
+    if (!isNonNegInt(command.fromIndex) || !isNonNegInt(command.toIndex)) {
+      return { ok: false, error: 'moveSlide requires non-negative integer fromIndex and toIndex' }
+    }
+    return {
+      ok: true,
+      operation: {
+        type: 'moveSlide',
+        fromIndex: command.fromIndex,
+        toIndex: command.toIndex,
+      },
+    }
+  }
+  return {
+    ok: false,
+    error: `Unsupported edit_slide operation: ${String(command.slideOperation ?? command.operation ?? '')}`,
+  }
+}
+
+async function executePresentationEditSlide(
+  command: AgentEditCommand,
+): Promise<DocumentOperationResult> {
+  const adapter = state.presentationAdapter
+  if (!adapter || !adapter.isEditable()) {
+    return {
+      success: false,
+      changed: false,
+      errorCode: 'READ_ONLY_PRESENTATION',
+      error: 'READ_ONLY_PRESENTATION',
+    }
+  }
+  const built = buildPresentationEditOperation(command)
+  if (!built.ok) {
+    return {
+      success: false,
+      changed: false,
+      error: built.error,
+    }
+  }
+  const result = await adapter.applyEdit(built.operation)
+  if (!result) {
+    return {
+      success: false,
+      changed: false,
+      error: `Presentation ${built.operation.type} edit failed`,
+    }
+  }
+  return {
+    success: true,
+    changed: true,
+    slideCount: result.slideCount,
+    currentSlideIndex: result.currentSlideIndex,
+    page: result.currentSlideIndex + 1,
+    operation: built.operation.type,
+  }
+}
+
 async function executeVisibleCommand(
   command: AgentEditCommand,
   guard?: ExecutionGuard,
@@ -2472,11 +2731,32 @@ async function executeVisibleCommand(
     if (command.action === 'locateDocument') {
       return locateDocumentCommand(command)
     }
+    if (!state.presentationAdapter?.isEditable()) {
+      return {
+        success: false,
+        changed: false,
+        errorCode: 'READ_ONLY_PRESENTATION',
+        error: 'READ_ONLY_PRESENTATION',
+      }
+    }
+    if (command.action === 'batchEdits') {
+      return executeBatchEdits(command, guard)
+    }
+    if (command.action === 'editSlide') {
+      return executePresentationEditSlide(command)
+    }
     return {
       success: false,
       changed: false,
-      errorCode: 'READ_ONLY_PRESENTATION',
-      error: 'READ_ONLY_PRESENTATION',
+      errorCode: 'UNSUPPORTED_ACTION',
+      error: `Unsupported action for presentation: ${command.action} (use edit_slide)`,
+    }
+  }
+  if (command.action === 'editSlide') {
+    return {
+      success: false,
+      changed: false,
+      error: 'edit_slide is only supported for PowerPoint (.pptx) presentations',
     }
   }
   if (command.action === 'locateDocument') {
@@ -3017,6 +3297,7 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     superdoc: state.superdoc,
     workbook: state.workbook,
     pdfAdapter: state.pdfAdapter,
+    presentationAdapter: state.presentationAdapter,
     presentationTextProvider,
     revision: state.revision,
     generation: documentGeneration,
@@ -3184,6 +3465,110 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
     }
   }
   if (snapshot.kind === 'presentation') {
+    if (snapshot.presentationAdapter) {
+      const adapter = snapshot.presentationAdapter
+      const slideCount = Math.max(0, adapter.getSlideCount())
+      const currentSlideIndex = adapter.getCurrentSlideIndex()
+      const mode = command.mode ?? (command.search ? 'search' : 'slice')
+      const searchQuery = typeof command.search === 'string' ? command.search.trim().toLowerCase() : ''
+
+      if (mode === 'outline' && typeof adapter.getSlideOutline === 'function') {
+        const outlineSlides = adapter.getSlideOutline()
+        const lines = [
+          `[Presentation: ${slideCount} ${slideCount === 1 ? 'slide' : 'slides'}]`,
+          ...outlineSlides.map((slide) => {
+            const heading = slide.title
+              ? `Slide ${slide.slideIndex + 1} (slideIndex=${slide.slideIndex}): ${slide.title}`
+              : `Slide ${slide.slideIndex + 1} (slideIndex=${slide.slideIndex})`
+            return slide.body ? `${heading}\n${slide.body}` : heading
+          }),
+        ]
+        return {
+          success: true,
+          mode: 'outline',
+          slideCount,
+          currentSlideIndex,
+          editable: adapter.isEditable(),
+          slides: outlineSlides.map((slide) => ({
+            slideIndex: slide.slideIndex,
+            slideNumber: slide.slideIndex + 1,
+            title: slide.title,
+            body: slide.body,
+            ...(slide.nodes ? { nodes: slide.nodes } : {}),
+          })),
+          content: lines.join('\n\n'),
+          truncated: false,
+          docVersion: currentVersion,
+        }
+      }
+
+      const rawStart = typeof command.startSlide === 'number' && Number.isInteger(command.startSlide) && command.startSlide >= 1
+        ? command.startSlide
+        : 1
+      const rawEnd = typeof command.endSlide === 'number' && Number.isInteger(command.endSlide) && command.endSlide >= rawStart
+        ? command.endSlide
+        : Math.min(slideCount, rawStart + 9)
+      const startIdx = Math.min(slideCount, Math.max(0, rawStart - 1))
+      const endIdxExclusive = mode === 'search' && command.endSlide === undefined
+        ? slideCount
+        : Math.min(slideCount, rawEnd)
+
+      const collectedSlides: Array<PresentationSlideSnapshot & { slideNumber: number }> = []
+      for (let idx = startIdx; idx < endIdxExclusive; idx += 1) {
+        const inspected = await adapter.inspectSlide(idx)
+        if (identityStale()) {
+          return { success: false, stale: true, error: 'STALE_READ_DOCUMENT' }
+        }
+        if (!inspected) {
+          continue
+        }
+        if (searchQuery) {
+          const haystack = [
+            inspected.title,
+            inspected.body,
+            inspected.notes,
+            ...inspected.nodes.map((node) => `${node.nodeId} ${node.text}`),
+          ].join('\n').toLowerCase()
+          if (!haystack.includes(searchQuery)) {
+            continue
+          }
+        }
+        collectedSlides.push({ ...inspected, slideNumber: idx + 1 })
+      }
+
+      const sections = collectedSlides.map((slide) => {
+        const parts: string[] = [
+          slide.title
+            ? `--- Slide ${slide.slideNumber} (slideIndex=${slide.slideIndex}): ${slide.title} ---`
+            : `--- Slide ${slide.slideNumber} (slideIndex=${slide.slideIndex}) ---`,
+        ]
+        if (slide.body) {
+          parts.push(slide.body)
+        }
+        if (slide.nodes.length > 0) {
+          const nodeLines = slide.nodes.map((node) => `  [${node.nodeId}] ${node.text}`)
+          parts.push(`Nodes:\n${nodeLines.join('\n')}`)
+        }
+        if (slide.notes) {
+          parts.push(`Notes: ${slide.notes}`)
+        }
+        return parts.join('\n')
+      })
+
+      const header = `[Presentation: ${slideCount} ${slideCount === 1 ? 'slide' : 'slides'}]`
+      const content = sections.length > 0 ? `${header}\n${sections.join('\n\n')}` : header
+      return {
+        success: true,
+        mode,
+        slideCount,
+        currentSlideIndex,
+        editable: adapter.isEditable(),
+        slides: collectedSlides,
+        content,
+        truncated: mode !== 'search' && endIdxExclusive < slideCount,
+        docVersion: currentVersion,
+      }
+    }
     if (snapshot.presentationTextProvider) {
       const content = await snapshot.presentationTextProvider()
       if (identityStale()) {

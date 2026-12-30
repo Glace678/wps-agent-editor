@@ -6,6 +6,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
 import { useEditorStore } from '@/stores/editor.store'
 import type { PresentationEditOperation, PresentationEditResult } from '@/types/presentation'
+import { documentBridge } from '../agent/document-bridge'
 import { registerActiveEditorCommands } from '../document-shortcuts'
 import { invalidatePreparedFileCache, readPresentationBuffer, saveFileBuffer } from '../utils/file-io'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
@@ -228,13 +229,16 @@ export function usePresentationFileActions({
     }
   }, [file, onDirty, onSaveSuccess])
 
-  const undo = useCallback(async (): Promise<boolean> => {
+  const undo = useCallback(async (options?: { source?: 'user' | 'agent' }): Promise<boolean> => {
     setEditError('')
     const entry = await file.undo()
     if (!entry) return false
     adoptEditedSlide(entry.slideIndex, entry.slideCount)
     contentChanged()
     syncDirtyState()
+    if (options?.source !== 'agent') {
+      documentBridge.markUserEdit()
+    }
     return true
   }, [adoptEditedSlide, contentChanged, file, syncDirtyState])
 
@@ -245,11 +249,13 @@ export function usePresentationFileActions({
     adoptEditedSlide(entry.slideIndex, entry.slideCount)
     contentChanged()
     syncDirtyState()
+    documentBridge.markUserEdit()
     return true
   }, [adoptEditedSlide, contentChanged, file, syncDirtyState])
 
   const executeEditOperation = useCallback(async (
     operation: PresentationEditOperation,
+    options?: { source?: 'user' | 'agent' },
   ): Promise<PresentationEditResult | null> => {
     setEditError('')
     const isVisualMutation = operation.type !== 'updateNotes'
@@ -264,6 +270,9 @@ export function usePresentationFileActions({
           contentChanged()
         }
         onDirty?.()
+        if (options?.source !== 'agent') {
+          documentBridge.markUserEdit()
+        }
       }, setEditBusy)
     } catch (error) {
       console.error('[PresentationViewer] Presentation edit failed:', error)

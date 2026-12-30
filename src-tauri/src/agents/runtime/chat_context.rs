@@ -474,6 +474,7 @@ pub(super) fn is_document_tool(tool: &str) -> bool {
             | "format_text"
             | "edit_table"
             | "delete_block"
+            | "edit_slide"
             | "batch_edits"
             | "set_cell_value"
             | "set_cells"
@@ -494,11 +495,30 @@ fn normalize_batch_tool_name(raw: &str) -> Option<&'static str> {
         "format_text" | "formatText" => Some("format_text"),
         "edit_table" | "editTable" => Some("edit_table"),
         "delete_block" | "deleteBlock" => Some("delete_block"),
+        "edit_slide" | "editSlide" => Some("edit_slide"),
         "batch_edits" | "batchEdits" => Some("batch_edits"),
         "set_cell_value" | "setCellValue" => Some("set_cell_value"),
         "set_cells" | "setCells" => Some("set_cells"),
         _ => None,
     }
+}
+
+const EDIT_SLIDE_ALLOWED_OPERATIONS: &[&str] = &[
+    "updateText",
+    "updateNodeText",
+    "updateNotes",
+    "add",
+    "duplicate",
+    "delete",
+    "moveSlide",
+];
+
+fn required_u64(args: &Map<String, Value>, field: &str) -> AppResult<u64> {
+    args.get(field).and_then(Value::as_u64).ok_or_else(|| {
+        AppError::invalid(format!(
+            "Tool argument {field} must be a non-negative integer"
+        ))
+    })
 }
 
 fn copy_optional_u64(
@@ -837,6 +857,8 @@ fn build_document_command_body(
                 "endBlock",
                 "startPage",
                 "endPage",
+                "startSlide",
+                "endSlide",
                 "tableIndex",
                 "startRow",
                 "endRow",
@@ -1073,6 +1095,76 @@ fn build_document_command_body(
             command.insert("blockIndex".to_owned(), Value::from(block_index));
             "deleteBlock"
         }
+        "edit_slide" => {
+            let raw_operation = args
+                .get("operation")
+                .or_else(|| args.get("slideOperation"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    AppError::invalid("edit_slide requires a non-empty operation argument")
+                })?;
+            if !EDIT_SLIDE_ALLOWED_OPERATIONS.contains(&raw_operation) {
+                return Err(AppError::invalid(format!(
+                    "Unsupported edit_slide operation: {raw_operation}"
+                )));
+            }
+            command.insert(
+                "slideOperation".to_owned(),
+                Value::String(raw_operation.to_owned()),
+            );
+            command.insert(
+                "operation".to_owned(),
+                Value::String(raw_operation.to_owned()),
+            );
+            match raw_operation {
+                "updateText" => {
+                    let slide_index = required_u64(args, "slideIndex")?;
+                    let title = required_string(args, "title", false)?;
+                    let body = required_string(args, "body", false)?;
+                    command.insert("slideIndex".to_owned(), Value::from(slide_index));
+                    command.insert("title".to_owned(), Value::String(title));
+                    command.insert("body".to_owned(), Value::String(body));
+                }
+                "updateNodeText" => {
+                    let slide_index = required_u64(args, "slideIndex")?;
+                    let node_id = required_string(args, "nodeId", true)?;
+                    let text = required_string(args, "text", false)?;
+                    command.insert("slideIndex".to_owned(), Value::from(slide_index));
+                    command.insert("nodeId".to_owned(), Value::String(node_id));
+                    command.insert("text".to_owned(), Value::String(text));
+                }
+                "updateNotes" => {
+                    let slide_index = required_u64(args, "slideIndex")?;
+                    let notes = required_string(args, "notes", false)?;
+                    command.insert("slideIndex".to_owned(), Value::from(slide_index));
+                    command.insert("notes".to_owned(), Value::String(notes));
+                }
+                "add" => {
+                    let after_slide_index = required_u64(args, "afterSlideIndex")?;
+                    command.insert("afterSlideIndex".to_owned(), Value::from(after_slide_index));
+                }
+                "duplicate" | "delete" => {
+                    let slide_index = required_u64(args, "slideIndex")?;
+                    command.insert("slideIndex".to_owned(), Value::from(slide_index));
+                }
+                "moveSlide" => {
+                    let from_index = required_u64(args, "fromIndex")?;
+                    let to_index = required_u64(args, "toIndex")?;
+                    command.insert("fromIndex".to_owned(), Value::from(from_index));
+                    command.insert("toIndex".to_owned(), Value::from(to_index));
+                }
+                _ => {
+                    return Err(AppError::invalid(format!(
+                        "Unsupported edit_slide operation: {raw_operation}"
+                    )));
+                }
+            }
+            copy_optional_expected_version(args, &mut command)?;
+            copy_optional_u64(args, &mut command, "baseRevision")?;
+            "editSlide"
+        }
         "batch_edits" => {
             if !allow_batch {
                 return Err(AppError::invalid(
@@ -1211,6 +1303,7 @@ pub(super) fn build_document_command(
     let mut command = build_document_command_body(&call.tool, &call.args, true, None)?;
     copy_optional_string(&call.args, &mut command, "targetPath")?;
     copy_optional_u64(&call.args, &mut command, "baseRevision")?;
+    copy_optional_expected_version(&call.args, &mut command)?;
     command.insert(
         "operationId".to_owned(),
         Value::String(operation_id.to_owned()),
@@ -2364,5 +2457,134 @@ mod tests {
         )
         .expect_err("out-of-range bbox should be rejected");
         assert_eq!(bad_bbox.code, crate::error::codes::INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn edit_slide_validates_operations_indices_lengths_and_batch_nesting() {
+        assert!(is_document_tool("edit_slide"));
+        assert!(!is_document_readonly_tool("edit_slide"));
+        assert_eq!(normalize_batch_tool_name("edit_slide"), Some("edit_slide"));
+        assert_eq!(normalize_batch_tool_name("editSlide"), Some("edit_slide"));
+
+        let agent = test_agent();
+
+        let update_text_cmd = build_document_command(
+            &ParsedToolCall {
+                tool: "edit_slide".into(),
+                args: serde_json::from_value(json!({
+                    "operation": "updateText",
+                    "slideIndex": 0,
+                    "title": "Q4 Review",
+                    "body": "Revenue +18%",
+                    "baseRevision": 3,
+                    "expectedVersion": { "documentGeneration": 2, "revision": 3 }
+                }))
+                .unwrap(),
+            },
+            "run-ppt",
+            &agent,
+            "op-1",
+        )
+        .expect("valid updateText should build");
+        assert_eq!(update_text_cmd["action"], "editSlide");
+        assert_eq!(update_text_cmd["slideOperation"], "updateText");
+        assert_eq!(update_text_cmd["slideIndex"], 0);
+        assert_eq!(update_text_cmd["title"], "Q4 Review");
+        assert_eq!(update_text_cmd["body"], "Revenue +18%");
+        assert_eq!(update_text_cmd["baseRevision"], 3);
+        assert_eq!(update_text_cmd["expectedVersion"]["documentGeneration"], 2);
+
+        let batch_cmd = build_document_command(
+            &ParsedToolCall {
+                tool: "batch_edits".into(),
+                args: serde_json::from_value(json!({
+                    "edits": [
+                        {
+                            "tool": "edit_slide",
+                            "args": {
+                                "operation": "updateNodeText",
+                                "slideIndex": 1,
+                                "nodeId": "shape-42",
+                                "text": "Updated KPI"
+                            }
+                        },
+                        {
+                            "action": "editSlide",
+                            "operation": "updateNotes",
+                            "slideIndex": 1,
+                            "notes": "Mention contract clause 4.2"
+                        },
+                        {
+                            "action": "editSlide",
+                            "operation": "add",
+                            "afterSlideIndex": 1
+                        },
+                        {
+                            "action": "editSlide",
+                            "operation": "moveSlide",
+                            "fromIndex": 2,
+                            "toIndex": 0
+                        }
+                    ]
+                }))
+                .unwrap(),
+            },
+            "run-ppt",
+            &agent,
+            "op-2",
+        )
+        .expect("batch_edits containing edit_slide should build");
+        assert_eq!(batch_cmd["action"], "batchEdits");
+        assert_eq!(batch_cmd["edits"].as_array().unwrap().len(), 4);
+        assert_eq!(batch_cmd["edits"][0]["action"], "editSlide");
+        assert_eq!(batch_cmd["edits"][0]["slideOperation"], "updateNodeText");
+        assert_eq!(batch_cmd["edits"][1]["slideOperation"], "updateNotes");
+        assert_eq!(batch_cmd["edits"][2]["slideOperation"], "add");
+        assert_eq!(batch_cmd["edits"][3]["slideOperation"], "moveSlide");
+
+        // Disallowed operations (including reuseSlides), negative indices, and missing fields.
+        let invalid_cases = [
+            json!({ "operation": "reuseSlides", "afterSlideIndex": 0, "sourcePath": "/tmp/a.pptx" }),
+            json!({ "operation": "importOutline", "afterSlideIndex": 0 }),
+            json!({ "operation": "updateText", "slideIndex": -1, "title": "A", "body": "B" }),
+            json!({ "operation": "updateNodeText", "slideIndex": 0, "nodeId": "", "text": "x" }),
+            json!({ "operation": "updateNotes", "slideIndex": 0 }),
+            json!({ "operation": "add", "afterSlideIndex": -2 }),
+            json!({ "operation": "moveSlide", "fromIndex": 0, "toIndex": -1 }),
+        ];
+        for bad_args in invalid_cases {
+            let err = build_document_command(
+                &ParsedToolCall {
+                    tool: "edit_slide".into(),
+                    args: serde_json::from_value(bad_args.clone()).unwrap(),
+                },
+                "run-ppt",
+                &agent,
+                "op-bad",
+            )
+            .expect_err(&format!(
+                "expected invalid edit_slide args to fail: {bad_args}"
+            ));
+            assert_eq!(err.code, crate::error::codes::INVALID_ARGUMENT);
+        }
+
+        // Over-length string exceeds MAX_TOOL_ARGUMENT_CHARS.
+        let huge = "x".repeat(MAX_TOOL_ARGUMENT_CHARS + 1);
+        let too_large = build_document_command(
+            &ParsedToolCall {
+                tool: "edit_slide".into(),
+                args: serde_json::from_value(json!({
+                    "operation": "updateNotes",
+                    "slideIndex": 0,
+                    "notes": huge
+                }))
+                .unwrap(),
+            },
+            "run-ppt",
+            &agent,
+            "op-large",
+        )
+        .expect_err("over-length notes should be rejected");
+        assert_eq!(too_large.code, crate::error::codes::TOOL_ARGUMENT_TOO_LARGE);
     }
 }

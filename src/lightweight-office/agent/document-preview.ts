@@ -8,6 +8,8 @@ import type {
   DocumentOperationPreview,
   DocumentPosition,
   PdfDocumentBridgeAdapter,
+  PresentationAgentSlideOperation,
+  PresentationDocumentBridgeAdapter,
 } from '@/types/document'
 import { formatA1Ref, parseA1Ref } from './excel-document-ops'
 import {
@@ -45,6 +47,7 @@ export interface DocumentPreviewSnapshot {
   workbook: WorkbookInstance | null
   codeEditor: PreviewCodeEditorLike | null
   pdfAdapter: PdfDocumentBridgeAdapter | null
+  presentationAdapter: PresentationDocumentBridgeAdapter | null
   pdfText: string
   plainText: string
 }
@@ -142,6 +145,361 @@ function readExcelCellPreview(
   }
 }
 
+interface VirtualPresentationSlide {
+  originalSlideIndex: number | null
+  loaded: boolean
+  title: string
+  body: string
+  notes: string
+  nodes: Map<string, string>
+  nodesKnown: boolean
+}
+
+interface VirtualPresentationState {
+  slides: VirtualPresentationSlide[]
+}
+
+const PRESENTATION_SLIDE_OPERATIONS: ReadonlySet<PresentationAgentSlideOperation> = new Set([
+  'updateText',
+  'updateNodeText',
+  'updateNotes',
+  'add',
+  'duplicate',
+  'delete',
+  'moveSlide',
+])
+
+function createVirtualPresentationState(slideCount: number): VirtualPresentationState {
+  const safeCount = Number.isInteger(slideCount) && slideCount > 0 ? slideCount : 0
+  const slides: VirtualPresentationSlide[] = []
+  for (let i = 0; i < safeCount; i += 1) {
+    slides.push({
+      originalSlideIndex: i,
+      loaded: false,
+      title: '',
+      body: '',
+      notes: '',
+      nodes: new Map(),
+      nodesKnown: false,
+    })
+  }
+  return { slides }
+}
+
+async function ensureVirtualPresentationSlideLoaded(
+  adapter: PresentationDocumentBridgeAdapter,
+  slide: VirtualPresentationSlide,
+): Promise<void> {
+  if (slide.loaded || slide.originalSlideIndex === null) {
+    return
+  }
+  const inspected = await adapter.inspectSlide(slide.originalSlideIndex)
+  if (inspected) {
+    slide.title = inspected.title
+    slide.body = inspected.body
+    slide.notes = inspected.notes
+    slide.nodes = new Map(inspected.nodes.map((node) => [node.nodeId, node.text]))
+    slide.nodesKnown = true
+  }
+  slide.loaded = true
+}
+
+function resolveSlideOperation(command: AgentEditCommand): PresentationAgentSlideOperation | null {
+  const raw = command.slideOperation ?? command.operation
+  if (typeof raw !== 'string') {
+    return null
+  }
+  if (!PRESENTATION_SLIDE_OPERATIONS.has(raw as PresentationAgentSlideOperation)) {
+    return null
+  }
+  return raw as PresentationAgentSlideOperation
+}
+
+async function previewPresentationCommand(
+  snapshot: DocumentPreviewSnapshot,
+  command: AgentEditCommand,
+  virtualPresentation?: VirtualPresentationState,
+): Promise<DocumentOperationPreview> {
+  const base: Pick<DocumentOperationPreview, 'action' | 'filePath' | 'engine' | 'baseRevision'> = {
+    action: command.action,
+    filePath: snapshot.filePath,
+    engine: 'presentation',
+    baseRevision: snapshot.revision,
+  }
+  const adapter = snapshot.presentationAdapter
+  if (!adapter || !adapter.isEditable()) {
+    return {
+      ...base,
+      canApply: false,
+      locationLabel: '',
+      summary: 'READ_ONLY_PRESENTATION',
+      hunks: [],
+      error: 'READ_ONLY_PRESENTATION',
+    }
+  }
+  if (command.action !== 'editSlide') {
+    const message = `Unsupported action for presentation: ${command.action} (use edit_slide)`
+    return {
+      ...base,
+      canApply: false,
+      locationLabel: '',
+      summary: message,
+      hunks: [],
+      error: message,
+    }
+  }
+  const op = resolveSlideOperation(command)
+  if (!op) {
+    const message = `Unsupported edit_slide operation: ${String(command.slideOperation ?? command.operation ?? '')}`
+    return {
+      ...base,
+      canApply: false,
+      locationLabel: '',
+      summary: message,
+      hunks: [],
+      error: message,
+    }
+  }
+  const state = virtualPresentation ?? createVirtualPresentationState(adapter.getSlideCount())
+  const slideCount = state.slides.length
+
+  if (op === 'updateText') {
+    const slideIndex = command.slideIndex
+    if (typeof slideIndex !== 'number' || !Number.isInteger(slideIndex) || slideIndex < 0 || slideIndex >= slideCount) {
+      const message = `slideIndex out of bounds: ${String(slideIndex)} (slideCount=${slideCount})`
+      return { ...base, canApply: false, locationLabel: '', summary: message, hunks: [], error: message }
+    }
+    if (typeof command.title !== 'string' || typeof command.body !== 'string') {
+      const message = 'updateText requires string title and body'
+      return { ...base, canApply: false, locationLabel: `Slide ${slideIndex + 1}`, summary: message, hunks: [], error: message }
+    }
+    const slide = state.slides[slideIndex]!
+    await ensureVirtualPresentationSlideLoaded(adapter, slide)
+    const hunks: DocumentDiffHunk[] = []
+    if (slide.title !== command.title) {
+      hunks.push({
+        label: `Slide ${slideIndex + 1} · Title`,
+        before: clipSnippet(slide.title),
+        after: clipSnippet(command.title),
+      })
+    }
+    if (slide.body !== command.body) {
+      hunks.push({
+        label: `Slide ${slideIndex + 1} · Body`,
+        before: clipSnippet(slide.body),
+        after: clipSnippet(command.body),
+      })
+    }
+    const noChange = hunks.length === 0
+    if (noChange) {
+      hunks.push({
+        label: `Slide ${slideIndex + 1} · Text (no change)`,
+        before: clipSnippet(slide.title || slide.body),
+        after: clipSnippet(command.title || command.body),
+      })
+    }
+    slide.title = command.title
+    slide.body = command.body
+    return {
+      ...base,
+      canApply: true,
+      locationLabel: `Slide ${slideIndex + 1}`,
+      summary: noChange ? `Slide ${slideIndex + 1}: no text changes` : `Update text on slide ${slideIndex + 1}`,
+      hunks,
+      target: { filePath: snapshot.filePath ?? undefined, engine: 'presentation', position: { page: slideIndex + 1 } },
+    }
+  }
+
+  if (op === 'updateNodeText') {
+    const slideIndex = command.slideIndex
+    if (typeof slideIndex !== 'number' || !Number.isInteger(slideIndex) || slideIndex < 0 || slideIndex >= slideCount) {
+      const message = `slideIndex out of bounds: ${String(slideIndex)} (slideCount=${slideCount})`
+      return { ...base, canApply: false, locationLabel: '', summary: message, hunks: [], error: message }
+    }
+    const nodeId = typeof command.nodeId === 'string' ? command.nodeId.trim() : ''
+    if (!nodeId || typeof command.text !== 'string') {
+      const message = 'updateNodeText requires non-empty nodeId and string text'
+      return { ...base, canApply: false, locationLabel: `Slide ${slideIndex + 1}`, summary: message, hunks: [], error: message }
+    }
+    const slide = state.slides[slideIndex]!
+    await ensureVirtualPresentationSlideLoaded(adapter, slide)
+    if (slide.nodesKnown && !slide.nodes.has(nodeId)) {
+      const message = `Slide ${slideIndex + 1} node not found: ${nodeId}`
+      return { ...base, canApply: false, locationLabel: `Slide ${slideIndex + 1}`, summary: message, hunks: [], error: message }
+    }
+    const before = slide.nodes.get(nodeId) ?? ''
+    const after = command.text
+    slide.nodes.set(nodeId, after)
+    return {
+      ...base,
+      canApply: true,
+      locationLabel: `Slide ${slideIndex + 1} · Node ${nodeId}`,
+      summary: before === after
+        ? `Slide ${slideIndex + 1} node ${nodeId}: no change`
+        : `Update node ${nodeId} on slide ${slideIndex + 1}`,
+      hunks: [{
+        label: `Slide ${slideIndex + 1} · Node ${nodeId}`,
+        before: clipSnippet(before),
+        after: clipSnippet(after),
+      }],
+      target: { filePath: snapshot.filePath ?? undefined, engine: 'presentation', position: { page: slideIndex + 1 } },
+    }
+  }
+
+  if (op === 'updateNotes') {
+    const slideIndex = command.slideIndex
+    if (typeof slideIndex !== 'number' || !Number.isInteger(slideIndex) || slideIndex < 0 || slideIndex >= slideCount) {
+      const message = `slideIndex out of bounds: ${String(slideIndex)} (slideCount=${slideCount})`
+      return { ...base, canApply: false, locationLabel: '', summary: message, hunks: [], error: message }
+    }
+    if (typeof command.notes !== 'string') {
+      const message = 'updateNotes requires string notes'
+      return { ...base, canApply: false, locationLabel: `Slide ${slideIndex + 1} · Notes`, summary: message, hunks: [], error: message }
+    }
+    const slide = state.slides[slideIndex]!
+    await ensureVirtualPresentationSlideLoaded(adapter, slide)
+    const before = slide.notes
+    const after = command.notes
+    slide.notes = after
+    return {
+      ...base,
+      canApply: true,
+      locationLabel: `Slide ${slideIndex + 1} · Notes`,
+      summary: before === after
+        ? `Slide ${slideIndex + 1} notes: no change`
+        : `Update speaker notes on slide ${slideIndex + 1}`,
+      hunks: [{
+        label: `Slide ${slideIndex + 1} · Notes`,
+        before: clipSnippet(before),
+        after: clipSnippet(after),
+      }],
+      target: { filePath: snapshot.filePath ?? undefined, engine: 'presentation', position: { page: slideIndex + 1 } },
+    }
+  }
+
+  if (op === 'add') {
+    const afterSlideIndex = command.afterSlideIndex
+    if (
+      typeof afterSlideIndex !== 'number'
+      || !Number.isInteger(afterSlideIndex)
+      || afterSlideIndex < 0
+      || afterSlideIndex >= slideCount
+    ) {
+      const message = `afterSlideIndex out of bounds: ${String(afterSlideIndex)} (slideCount=${slideCount})`
+      return { ...base, canApply: false, locationLabel: '', summary: message, hunks: [], error: message }
+    }
+    state.slides.splice(afterSlideIndex + 1, 0, {
+      originalSlideIndex: null,
+      loaded: true,
+      title: '',
+      body: '',
+      notes: '',
+      nodes: new Map(),
+      nodesKnown: false,
+    })
+    return {
+      ...base,
+      canApply: true,
+      locationLabel: `Slide ${afterSlideIndex + 2}`,
+      summary: `Add blank slide after slide ${afterSlideIndex + 1}`,
+      hunks: [{
+        label: `Slide ${afterSlideIndex + 2} · Add slide`,
+        before: '',
+        after: `Insert blank slide after slide ${afterSlideIndex + 1} (total: ${state.slides.length})`,
+      }],
+      target: { filePath: snapshot.filePath ?? undefined, engine: 'presentation', position: { page: afterSlideIndex + 2 } },
+    }
+  }
+
+  if (op === 'duplicate') {
+    const slideIndex = command.slideIndex
+    if (typeof slideIndex !== 'number' || !Number.isInteger(slideIndex) || slideIndex < 0 || slideIndex >= slideCount) {
+      const message = `slideIndex out of bounds: ${String(slideIndex)} (slideCount=${slideCount})`
+      return { ...base, canApply: false, locationLabel: '', summary: message, hunks: [], error: message }
+    }
+    const source = state.slides[slideIndex]!
+    state.slides.splice(slideIndex + 1, 0, {
+      originalSlideIndex: source.originalSlideIndex,
+      loaded: source.loaded,
+      title: source.title,
+      body: source.body,
+      notes: source.notes,
+      nodes: new Map(source.nodes),
+      nodesKnown: source.nodesKnown,
+    })
+    return {
+      ...base,
+      canApply: true,
+      locationLabel: `Slide ${slideIndex + 2}`,
+      summary: `Duplicate slide ${slideIndex + 1}`,
+      hunks: [{
+        label: `Slide ${slideIndex + 2} · Duplicate slide`,
+        before: '',
+        after: `Duplicate slide ${slideIndex + 1} (total: ${state.slides.length})`,
+      }],
+      target: { filePath: snapshot.filePath ?? undefined, engine: 'presentation', position: { page: slideIndex + 2 } },
+    }
+  }
+
+  if (op === 'delete') {
+    const slideIndex = command.slideIndex
+    if (typeof slideIndex !== 'number' || !Number.isInteger(slideIndex) || slideIndex < 0 || slideIndex >= slideCount) {
+      const message = `slideIndex out of bounds: ${String(slideIndex)} (slideCount=${slideCount})`
+      return { ...base, canApply: false, locationLabel: '', summary: message, hunks: [], error: message }
+    }
+    if (slideCount <= 1) {
+      const message = 'Cannot delete the last remaining slide'
+      return { ...base, canApply: false, locationLabel: `Slide ${slideIndex + 1}`, summary: message, hunks: [], error: message }
+    }
+    state.slides.splice(slideIndex, 1)
+    return {
+      ...base,
+      canApply: true,
+      locationLabel: `Slide ${slideIndex + 1}`,
+      summary: `Delete slide ${slideIndex + 1}`,
+      hunks: [{
+        label: `Slide ${slideIndex + 1} · Delete slide`,
+        before: `Slide ${slideIndex + 1}`,
+        after: `Deleted (total: ${state.slides.length})`,
+      }],
+      target: { filePath: snapshot.filePath ?? undefined, engine: 'presentation', position: { page: Math.min(slideIndex + 1, state.slides.length) } },
+    }
+  }
+
+  // moveSlide
+  const fromIndex = command.fromIndex
+  const toIndex = command.toIndex
+  if (
+    typeof fromIndex !== 'number'
+    || !Number.isInteger(fromIndex)
+    || fromIndex < 0
+    || fromIndex >= slideCount
+    || typeof toIndex !== 'number'
+    || !Number.isInteger(toIndex)
+    || toIndex < 0
+    || toIndex >= slideCount
+  ) {
+    const message = `moveSlide indices out of bounds: fromIndex=${String(fromIndex)}, toIndex=${String(toIndex)} (slideCount=${slideCount})`
+    return { ...base, canApply: false, locationLabel: '', summary: message, hunks: [], error: message }
+  }
+  if (fromIndex !== toIndex) {
+    const [moved] = state.slides.splice(fromIndex, 1)
+    state.slides.splice(toIndex, 0, moved!)
+  }
+  return {
+    ...base,
+    canApply: true,
+    locationLabel: `Slide ${fromIndex + 1} -> ${toIndex + 1}`,
+    summary: `Move slide ${fromIndex + 1} to position ${toIndex + 1}`,
+    hunks: [{
+      label: `Move Slide ${fromIndex + 1} -> ${toIndex + 1}`,
+      before: `Slide ${fromIndex + 1}`,
+      after: `Position ${toIndex + 1}`,
+    }],
+    target: { filePath: snapshot.filePath ?? undefined, engine: 'presentation', position: { page: toIndex + 1 } },
+  }
+}
+
 interface VirtualPreviewContext {
   text?: { value: string }
   word?: { value: VirtualWordBlocks }
@@ -152,6 +510,7 @@ interface VirtualPreviewContext {
     stepNumber: number
     warnings: string[]
   }
+  presentation?: VirtualPresentationState
 }
 
 function previewExcelCommand(
@@ -1028,7 +1387,7 @@ export async function generateDocumentPreview(
       hunks: [],
     }
   }
-  if (snapshot.kind === 'presentation') {
+  if (snapshot.kind === 'presentation' && !snapshot.presentationAdapter?.isEditable()) {
     return {
       canApply: false,
       action: command.action,
@@ -1115,6 +1474,9 @@ export async function generateDocumentPreview(
             stepNumber: 0,
             warnings: [],
           }
+        : undefined,
+      presentation: snapshot.kind === 'presentation' && snapshot.presentationAdapter?.isEditable()
+        ? createVirtualPresentationState(snapshot.presentationAdapter.getSlideCount())
         : undefined,
     }
     const hunks: DocumentDiffHunk[] = []
@@ -1211,5 +1573,6 @@ async function previewSingleCommand(
   if (snapshot.kind === 'excel') return previewExcelCommand(snapshot, command, virtualCtx?.excel)
   if (snapshot.kind === 'word') return previewWordCommand(snapshot, command, virtualCtx?.word)
   if (snapshot.kind === 'pdf') return previewPdfCommand(snapshot, command, virtualCtx?.pdf)
+  if (snapshot.kind === 'presentation') return previewPresentationCommand(snapshot, command, virtualCtx?.presentation)
   return previewTextOrCodeCommand(snapshot, command, virtualCtx?.text)
 }

@@ -176,12 +176,19 @@ impl ExecutionLedger {
     }
 }
 
-/// Returns `true` when `path` refers to a PowerPoint presentation file.
-/// Presentations remain explicitly read-only (`READ_ONLY_PRESENTATION`) in PR 3.
-pub fn is_presentation_path(path: &Path) -> bool {
+/// Returns `true` when `path` refers to an editable OpenXML `.pptx` presentation.
+pub fn is_editable_pptx_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("pptx") || ext.eq_ignore_ascii_case("ppt"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pptx"))
+}
+
+/// Returns `true` when `path` refers to a legacy or non-writable presentation format
+/// (`.ppt`, `.odp`) that remains strictly read-only (`READ_ONLY_PRESENTATION`).
+pub fn is_read_only_presentation_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ppt") || ext.eq_ignore_ascii_case("odp"))
 }
 
 /// Returns `true` for plain-text, Markdown, config, and source-code extensions
@@ -350,7 +357,7 @@ pub fn preflight_coordinated_plan(
         }
 
         // Write target preflight.
-        if is_presentation_path(raw_path) {
+        if is_read_only_presentation_path(raw_path) {
             ledger.push_entry(FileExecutionEntry {
                 path_key: fallback_key,
                 path: req.path.clone(),
@@ -361,7 +368,8 @@ pub fn preflight_coordinated_plan(
                 rollback_token: None,
                 error_code: Some(ERR_READ_ONLY_PRESENTATION.to_owned()),
                 error_message: Some(
-                    "Presentation files (.pptx/.ppt) are read-only for Agent edits".to_owned(),
+                    "Legacy presentation files (.ppt/.odp) are read-only for Agent edits"
+                        .to_owned(),
                 ),
                 post_commit_warnings: Vec::new(),
             });
@@ -392,7 +400,7 @@ pub fn preflight_coordinated_plan(
             };
 
         let key = path_key(&resolved);
-        if is_presentation_path(&resolved) {
+        if is_read_only_presentation_path(&resolved) {
             ledger.push_entry(FileExecutionEntry {
                 path_key: key,
                 path: req.path.clone(),
@@ -403,7 +411,8 @@ pub fn preflight_coordinated_plan(
                 rollback_token: None,
                 error_code: Some(ERR_READ_ONLY_PRESENTATION.to_owned()),
                 error_message: Some(
-                    "Presentation files (.pptx/.ppt) are read-only for Agent edits".to_owned(),
+                    "Legacy presentation files (.ppt/.odp) are read-only for Agent edits"
+                        .to_owned(),
                 ),
                 post_commit_warnings: Vec::new(),
             });
@@ -1013,32 +1022,76 @@ mod tests {
     }
 
     #[test]
-    fn presentation_write_target_returns_read_only_presentation() {
+    fn presentation_write_target_returns_read_only_for_legacy_and_unsupported_inactive_for_pptx() {
         let temp = tempfile::tempdir().unwrap();
         let files = test_file_services(temp.path());
-        let deck = temp.path().join("slides.pptx");
-        std::fs::write(&deck, b"fake-pptx").unwrap();
-        let grant = files
+        let legacy_ppt = temp.path().join("legacy.ppt");
+        let legacy_odp = temp.path().join("legacy.odp");
+        let inactive_pptx = temp.path().join("slides.pptx");
+        std::fs::write(&legacy_ppt, b"fake-ppt").unwrap();
+        std::fs::write(&legacy_odp, b"fake-odp").unwrap();
+        std::fs::write(&inactive_pptx, b"fake-pptx").unwrap();
+
+        assert!(is_editable_pptx_path(&inactive_pptx));
+        assert!(!is_editable_pptx_path(&legacy_ppt));
+        assert!(is_read_only_presentation_path(&legacy_ppt));
+        assert!(is_read_only_presentation_path(&legacy_odp));
+        assert!(!is_read_only_presentation_path(&inactive_pptx));
+
+        let ppt_grant = files
             .access
-            .grant_existing("main", &deck, true, GrantSource::CurrentDocument)
+            .grant_existing("main", &legacy_ppt, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let odp_grant = files
+            .access
+            .grant_existing("main", &legacy_odp, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let pptx_grant = files
+            .access
+            .grant_existing("main", &inactive_pptx, true, GrantSource::CurrentDocument)
             .unwrap();
 
         let plan = preflight_coordinated_plan(
             &files,
             "main",
             "run-ppt",
-            &[CoordinatedTargetRequest {
-                path: deck.to_string_lossy().into_owned(),
-                grant_id: grant.grant_id,
-                role: FileRole::WriteTarget,
-                new_content: Some("edit".to_owned()),
-            }],
+            &[
+                CoordinatedTargetRequest {
+                    path: legacy_ppt.to_string_lossy().into_owned(),
+                    grant_id: ppt_grant.grant_id,
+                    role: FileRole::WriteTarget,
+                    new_content: Some("edit".to_owned()),
+                },
+                CoordinatedTargetRequest {
+                    path: legacy_odp.to_string_lossy().into_owned(),
+                    grant_id: odp_grant.grant_id,
+                    role: FileRole::WriteTarget,
+                    new_content: Some("edit".to_owned()),
+                },
+                CoordinatedTargetRequest {
+                    path: inactive_pptx.to_string_lossy().into_owned(),
+                    grant_id: pptx_grant.grant_id,
+                    role: FileRole::WriteTarget,
+                    new_content: Some("edit".to_owned()),
+                },
+            ],
         );
         assert!(plan.targets.is_empty());
+        assert_eq!(plan.ledger.entries.len(), 3);
         assert_eq!(plan.ledger.entries[0].status, FileExecutionStatus::Failed);
         assert_eq!(
             plan.ledger.entries[0].error_code.as_deref(),
             Some(ERR_READ_ONLY_PRESENTATION)
+        );
+        assert_eq!(plan.ledger.entries[1].status, FileExecutionStatus::Failed);
+        assert_eq!(
+            plan.ledger.entries[1].error_code.as_deref(),
+            Some(ERR_READ_ONLY_PRESENTATION)
+        );
+        assert_eq!(plan.ledger.entries[2].status, FileExecutionStatus::Failed);
+        assert_eq!(
+            plan.ledger.entries[2].error_code.as_deref(),
+            Some(ERR_UNSUPPORTED_INACTIVE_FORMAT)
         );
     }
 }
