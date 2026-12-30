@@ -1048,7 +1048,7 @@ export const documentBridge = {
       const expectedGeneration = documentGeneration
       const excelOps = await excelDocumentOpsLoader.load()
       if (documentGeneration !== expectedGeneration || state.kind !== 'excel') {
-        return false
+        return 'STALE_VERSION'
       }
       const parsedRef = typeof target.position?.ref === 'string'
         ? excelOps.parseA1Ref(target.position.ref)
@@ -1060,6 +1060,10 @@ export const documentBridge = {
       const endCol = target.range?.end?.col ?? startCol
       if (sheetName === undefined && (startRow === undefined || startCol === undefined)) {
         return false
+      }
+
+      if (!state.workbook) {
+        return 'NOT_READY'
       }
 
       let resolvedRef: string | undefined
@@ -1076,37 +1080,47 @@ export const documentBridge = {
         ...(resolvedRef !== undefined ? { ref: resolvedRef } : {}),
       }
 
-      if (state.workbook) {
-        try {
-          const allSheets = state.workbook.getAllSheets?.() ?? []
-          const targetSheet = sheetName
-            ? (allSheets.find((s) => s.name === sheetName)
-              ?? allSheets.find((s) => s.name?.toLowerCase() === sheetName.toLowerCase()))
-            : (allSheets.find((s) => Number(s.status) === 1) ?? allSheets[0])
+      const allSheets = typeof state.workbook.getAllSheets === 'function'
+        ? state.workbook.getAllSheets()
+        : []
+      const targetSheet = sheetName
+        ? (allSheets.find((s) => s.name === sheetName)
+          ?? allSheets.find((s) => s.name?.toLowerCase() === sheetName.toLowerCase()))
+        : (allSheets.find((s) => Number(s.status) === 1) ?? allSheets[0])
 
-          if (targetSheet?.id && Number(targetSheet.status) !== 1 && typeof state.workbook.activateSheet === 'function') {
-            state.workbook.activateSheet({ id: targetSheet.id })
-          }
+      if (sheetName && !targetSheet) {
+        return 'NOT_FOUND'
+      }
 
-          if (typeof startRow === 'number' && typeof startCol === 'number') {
-            const r0 = Math.max(0, Math.min(startRow, endRow ?? startRow))
-            const r1 = Math.max(r0, endRow ?? startRow)
-            const c0 = Math.max(0, Math.min(startCol, endCol ?? startCol))
-            const c1 = Math.max(c0, endCol ?? startCol)
-            const sheetOpts = targetSheet?.id ? { id: targetSheet.id } : undefined
-            if (typeof state.workbook.setSelection === 'function') {
-              state.workbook.setSelection([{ row: [r0, r1], column: [c0, c1] }], sheetOpts)
-            }
-            if (typeof state.workbook.scroll === 'function') {
-              state.workbook.scroll({
-                targetRow: Math.max(0, r0 - 2),
-                targetColumn: Math.max(0, c0 - 1),
-              })
-            }
-          }
-        } catch {
-          /* Best-effort direct workbook locate must not throw. */
+      try {
+        if (targetSheet?.id && Number(targetSheet.status) !== 1 && typeof state.workbook.activateSheet === 'function') {
+          state.workbook.activateSheet({ id: targetSheet.id })
         }
+
+        if (typeof startRow === 'number' && typeof startCol === 'number') {
+          const r0 = Math.max(0, Math.min(startRow, endRow ?? startRow))
+          const r1 = Math.max(r0, endRow ?? startRow)
+          const c0 = Math.max(0, Math.min(startCol, endCol ?? startCol))
+          const c1 = Math.max(c0, endCol ?? startCol)
+          const sheetOpts = targetSheet?.id ? { id: targetSheet.id } : undefined
+          if (typeof state.workbook.setSelection === 'function') {
+            state.workbook.setSelection([{ row: [r0, r1], column: [c0, c1] }], sheetOpts)
+          }
+          if (typeof state.workbook.scroll === 'function') {
+            state.workbook.scroll({
+              targetRow: Math.max(0, r0 - 2),
+              targetColumn: Math.max(0, c0 - 1),
+            })
+          }
+        }
+      } catch (cause) {
+        console.warn('[DocumentBridge] Excel locate failed:', {
+          sheetName,
+          startRow,
+          startCol,
+          cause,
+        })
+        return 'NOT_READY'
       }
 
       emitDocumentEvent('cursor-moved', locateCommand, {
@@ -1118,7 +1132,17 @@ export const documentBridge = {
 
     if (state.kind === 'pdf') {
       const detailed = await this.locateDetailed(target)
-      return detailed.ok
+      if (detailed.ok) {
+        return true
+      }
+      if (
+        detailed.code === 'STALE_VERSION'
+        || detailed.code === 'NOT_FOUND'
+        || detailed.code === 'NOT_READY'
+      ) {
+        return detailed.code
+      }
+      return false
     }
 
     if (state.kind === 'text' && state.codeEditor) {
@@ -1337,9 +1361,23 @@ export const documentBridge = {
     }
 
     if (state.kind !== 'pdf') {
-      const ok = await this.locate(target)
-      if (ok) {
+      const outcome = await this.locate(target)
+      if (outcome === true) {
         return { ok: true }
+      }
+      if (outcome === 'STALE_VERSION') {
+        return {
+          ok: false,
+          code: 'STALE_VERSION',
+          error: 'Document version has changed since this locate target was created.',
+        }
+      }
+      if (outcome === 'NOT_READY') {
+        return {
+          ok: false,
+          code: 'NOT_READY',
+          error: 'Active editor is not ready for locate.',
+        }
       }
       return { ok: false, code: 'NOT_FOUND', error: 'Locate target could not be resolved.' }
     }
@@ -2943,29 +2981,204 @@ function slicePdfTextFromCachedPages(
   return { content: text, truncated: false }
 }
 
+const STABLE_NODE_REF_KEYS = new Set([
+  'kind',
+  'id',
+  'blockIndex',
+  'tableIndex',
+  'sectionHeading',
+  'occurrence',
+  'page',
+  'bbox',
+  'sheet',
+  'range',
+  'row',
+  'col',
+  'line',
+  'column',
+  'textHash',
+])
+
+function parsePositiveIntToken(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) {
+    return null
+  }
+  const value = Number.parseInt(raw, 10)
+  if (!Number.isSafeInteger(value) || value < 1) {
+    return null
+  }
+  return value
+}
+
+function parseStableNodeRefString(raw: string): StableNodeRef | null {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return null
+  }
+
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return null
+      }
+      const record = parsed as Record<string, unknown>
+      const keys = Object.keys(record)
+      if (keys.length === 0 || !keys.some((key) => STABLE_NODE_REF_KEYS.has(key))) {
+        return null
+      }
+      return record as StableNodeRef
+    } catch {
+      return null
+    }
+  }
+
+  const tableMatch = /^(?:word:)?table:(\d+)$/i.exec(trimmed) ?? /^T(\d+)$/.exec(trimmed)
+  if (tableMatch) {
+    const tableIndex = parsePositiveIntToken(tableMatch[1]!)
+    if (tableIndex !== null) {
+      return { kind: 'word-table', tableIndex }
+    }
+    return null
+  }
+
+  const blockMatch = /^(?:word:)?block:(\d+)$/i.exec(trimmed) ?? /^P(\d+)$/.exec(trimmed)
+  if (blockMatch) {
+    const blockIndex = parsePositiveIntToken(blockMatch[1]!)
+    if (blockIndex !== null) {
+      return { kind: 'word-block', blockIndex }
+    }
+    return null
+  }
+
+  const headingMatch = /^(?:word:)?heading:(.+)$/i.exec(trimmed)
+  if (headingMatch) {
+    const sectionHeading = headingMatch[1]!.trim()
+    if (sectionHeading.length > 0) {
+      return { kind: 'word-heading', sectionHeading }
+    }
+    return null
+  }
+
+  const pageMatch = /^(?:pdf:)?page:(\d+)$/i.exec(trimmed)
+  if (pageMatch) {
+    const page = parsePositiveIntToken(pageMatch[1]!)
+    if (page !== null) {
+      return { kind: 'pdf-page', page }
+    }
+    return null
+  }
+
+  const lineMatch = /^(?:text:)?line:(\d+)(?::(\d+))?$/i.exec(trimmed)
+  if (lineMatch) {
+    const line = parsePositiveIntToken(lineMatch[1]!)
+    if (line === null) {
+      return null
+    }
+    const column = lineMatch[2] ? parsePositiveIntToken(lineMatch[2]) : null
+    if (lineMatch[2] && column === null) {
+      return null
+    }
+    return {
+      kind: 'text-line',
+      line,
+      ...(column !== null ? { column } : {}),
+    }
+  }
+
+  const excelMatch = /^(?:excel:)?([^!]+)!([A-Za-z]+\d+(?::[A-Za-z]+\d+)?)$/i.exec(trimmed)
+  if (excelMatch) {
+    const sheet = excelMatch[1]!.trim()
+    const range = excelMatch[2]!.trim()
+    if (sheet.length > 0 && range.length > 0) {
+      return {
+        kind: range.includes(':') ? 'excel-range' : 'excel-cell',
+        sheet,
+        range,
+      }
+    }
+    return null
+  }
+
+  return null
+}
+
 async function locateDocumentCommand(command: AgentEditCommand): Promise<DocumentOperationResult> {
   const targetPath = typeof command.filePath === 'string' && command.filePath.trim().length > 0
     ? command.filePath.trim()
     : (state.filePath ?? '')
-  const stableRef: StableNodeRef | undefined =
-    command.stableRef && typeof command.stableRef === 'object'
-      ? command.stableRef
-      : undefined
-  const expectedVersion: DocVersionKey | undefined =
-    command.expectedVersion && typeof command.expectedVersion === 'object'
-      ? command.expectedVersion
-      : undefined
+
+  let stableRef: StableNodeRef | undefined
+  if (command.stableRef !== undefined) {
+    if (typeof command.stableRef === 'string') {
+      const parsedRef = parseStableNodeRefString(command.stableRef)
+      if (!parsedRef) {
+        return {
+          success: false,
+          changed: false,
+          errorCode: 'UNSUPPORTED_TARGET',
+          error: `Invalid stableRef string: "${command.stableRef}"`,
+          currentVersion: getCurrentDocVersion(),
+        }
+      }
+      stableRef = parsedRef
+    } else if (command.stableRef && typeof command.stableRef === 'object' && !Array.isArray(command.stableRef)) {
+      stableRef = command.stableRef
+    } else {
+      return {
+        success: false,
+        changed: false,
+        errorCode: 'UNSUPPORTED_TARGET',
+        error: 'stableRef must be a StableNodeRef object or valid reference string',
+        currentVersion: getCurrentDocVersion(),
+      }
+    }
+  }
+
+  let expectedVersion: DocVersionKey | string | undefined
+  if (command.expectedVersion !== undefined) {
+    if (typeof command.expectedVersion === 'string') {
+      const trimmedVersion = command.expectedVersion.trim()
+      if (!trimmedVersion) {
+        return {
+          success: false,
+          changed: false,
+          errorCode: 'UNSUPPORTED_TARGET',
+          error: 'expectedVersion cannot be an empty string',
+          currentVersion: getCurrentDocVersion(),
+        }
+      }
+      expectedVersion = trimmedVersion
+    } else if (command.expectedVersion && typeof command.expectedVersion === 'object') {
+      expectedVersion = command.expectedVersion
+    } else {
+      return {
+        success: false,
+        changed: false,
+        errorCode: 'UNSUPPORTED_TARGET',
+        error: 'expectedVersion must be a DocVersionKey object or non-empty string',
+        currentVersion: getCurrentDocVersion(),
+      }
+    }
+  }
 
   const result = await readonlyDocumentLocator.locate({
     filePath: targetPath,
-    ...(expectedVersion ? { expectedVersion } : {}),
+    ...(expectedVersion !== undefined ? { expectedVersion } : {}),
     ...(stableRef ? { stableRef } : {}),
     fallback: {
       ...(command.blockIndex !== undefined ? { blockIndex: command.blockIndex } : {}),
+      ...(command.tableIndex !== undefined ? { tableIndex: command.tableIndex } : {}),
+      ...(command.sectionHeading !== undefined ? { sectionHeading: command.sectionHeading } : {}),
+      ...(command.occurrence !== undefined ? { occurrence: command.occurrence } : {}),
       ...(command.page !== undefined ? { page: command.page } : {}),
       ...(command.bbox !== undefined ? { bbox: command.bbox } : {}),
       ...(command.sheet !== undefined ? { sheet: command.sheet } : {}),
       ...(command.range !== undefined ? { range: command.range } : {}),
+      ...(command.row !== undefined ? { row: command.row } : {}),
+      ...(command.col !== undefined ? { col: command.col } : {}),
+      ...(command.line !== undefined ? { line: command.line } : {}),
+      ...(command.column !== undefined ? { column: command.column } : {}),
       ...(command.searchText !== undefined ? { searchText: command.searchText } : {}),
     },
     ...(command.activateTabIfOpen !== undefined
@@ -3212,7 +3425,7 @@ registerReadonlyLocatorBridgeProvider({
     codeEditorLineCount: state.codeEditor ? state.codeEditor.getLineCount() : undefined,
   }),
   getDocVersion: () => getCurrentDocVersion(),
-  locateActive: async (target) => (await documentBridge.locate(target)) === true,
+  locateActive: async (target) => documentBridge.locateDetailed(target),
 })
 
 async function setCell(command: AgentEditCommand): Promise<unknown> {

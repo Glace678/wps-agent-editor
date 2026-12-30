@@ -322,7 +322,7 @@ export interface WordStableBlockRef {
   tableIndex?: number
 }
 
-export type DocumentLocateOutcome = boolean | 'STALE_VERSION' | 'NOT_FOUND'
+export type DocumentLocateOutcome = boolean | 'STALE_VERSION' | 'NOT_FOUND' | 'NOT_READY'
 
 export interface DocumentLocateTarget {
   filePath?: string
