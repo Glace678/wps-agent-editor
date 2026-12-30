@@ -5,12 +5,13 @@ import type { Cell } from '@fortune-sheet/core'
 import { fortuneStyleToExcelFont, type FortuneInlineStringRun } from './xlsx-cell-formats'
 
 const MS_PER_DAY = 86_400_000
-const EXCEL_EPOCH_UTC_MS = Date.UTC(1899, 11, 31, 0, 0, 0, 0)
-const EXCEL_1900_LEAP_BUG_UTC_MS = Date.UTC(1900, 2, 1, 0, 0, 0, 0)
-const EXCEL_BASE_AFTER_LEAP_BUG_UTC_MS = Date.UTC(1899, 11, 30, 0, 0, 0, 0)
+// ExcelJS maps all 1900-system serials uniformly against 1899-12-30T00:00:00Z
+// (25569 days before the Unix epoch), so time-only cells (0 <= serial < 1)
+// and early-1900 dates stay aligned across import and export.
+const EXCEL_EPOCH_UTC_MS = Date.UTC(1899, 11, 30, 0, 0, 0, 0)
 
 export function utcDateToExcelSerial(date: Date): number {
-  let ms = Date.UTC(
+  const ms = Date.UTC(
     date.getUTCFullYear(),
     date.getUTCMonth(),
     date.getUTCDate(),
@@ -19,15 +20,11 @@ export function utcDateToExcelSerial(date: Date): number {
     date.getUTCSeconds(),
     date.getUTCMilliseconds(),
   )
-  if (ms >= EXCEL_1900_LEAP_BUG_UTC_MS) {
-    ms += MS_PER_DAY
-  }
   return (ms - EXCEL_EPOCH_UTC_MS) / MS_PER_DAY
 }
 
 export function excelSerialToUtcDate(serial: number): Date {
-  const baseMs = serial < 60 ? EXCEL_EPOCH_UTC_MS : EXCEL_BASE_AFTER_LEAP_BUG_UTC_MS
-  return new Date(baseMs + Math.round(serial * MS_PER_DAY))
+  return new Date(EXCEL_EPOCH_UTC_MS + Math.round(serial * MS_PER_DAY))
 }
 
 export function defaultDateNumFmt(serial: number): string {
@@ -102,8 +99,8 @@ function exportCellValue(cell: Cell): ExcelJS.CellFormulaValue['result'] {
     if (typeof cell.v === 'string') {
       // Excel has no time zone. An offset-less datetime is a UTC carrier for
       // its wall-clock fields, including a time in the host's DST gap.
-      const input = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(cell.v)
-        ? cell.v + 'Z'
+      const input = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(cell.v)
+        ? `${cell.v.replace(' ', 'T')}Z`
         : cell.v
       const date = new Date(input)
       if (Number.isFinite(date.getTime())) return date
@@ -124,28 +121,28 @@ export function applyFortuneCellValue(excelCell: ExcelCell, cell: Cell | null | 
       const ref = typeof cseMeta.ref === 'string' && cseMeta.ref.trim()
         ? cseMeta.ref.trim()
         : excelCell.address
-      const arrayValue = result === undefined
+      const arrayValue = (result === undefined || result === null)
         ? { formula, shareType: 'array', ref }
         : { formula, result, shareType: 'array', ref }
       excelCell.value = arrayValue as ExcelJS.CellFormulaValue
       return
     }
-    excelCell.value = result === undefined ? { formula } : { formula, result }
+    excelCell.value = (result === undefined || result === null) ? { formula } : { formula, result }
     return
   }
 
-  const inlineRuns = cell.ct?.t === 'inlineStr' && Array.isArray(cell.ct.s)
-    ? (cell.ct.s as FortuneInlineStringRun[]).filter(
-        (run): run is FortuneInlineStringRun => Boolean(run && typeof run === 'object'),
-      )
-    : []
-  if (inlineRuns.length > 0) {
-    const richText: ExcelRichText[] = inlineRuns.map((run) => ({
-      text: String(run.v ?? ''),
-      font: fortuneStyleToExcelFont(run, cell),
-    }))
-    excelCell.value = { richText }
-    return
+  if (cell.ct?.t === 'inlineStr' && Array.isArray(cell.ct.s)) {
+    const inlineRuns = (cell.ct.s as FortuneInlineStringRun[]).filter(
+      (run): run is FortuneInlineStringRun => Boolean(run && typeof run === 'object'),
+    )
+    if (inlineRuns.length > 0) {
+      const richText: ExcelRichText[] = inlineRuns.map((run) => ({
+        text: String(run.v ?? ''),
+        font: fortuneStyleToExcelFont(run, cell),
+      }))
+      excelCell.value = { richText }
+      return
+    }
   }
 
   const value = exportCellValue(cell)
@@ -180,6 +177,20 @@ export function normalizeExcelValue(value: unknown, depth = 0): SpreadsheetValue
   }
   if ('result' in record) return normalizeExcelValue(record.result, depth + 1)
   if (typeof record.text === 'string') return record.text
+  if (record.text && typeof record.text === 'object') {
+    const textRecord = record.text as Record<string, unknown>
+    if (
+      Array.isArray(textRecord.richText)
+      || 'result' in textRecord
+      || 'text' in textRecord
+      || 'hyperlink' in textRecord
+      || 'error' in textRecord
+      || record.text instanceof Date
+    ) {
+      const nested = normalizeExcelValue(record.text, depth + 1)
+      if (nested !== undefined) return nested
+    }
+  }
   if (typeof record.hyperlink === 'string') return record.hyperlink
   if (typeof record.error === 'string') return record.error
   return String(value)

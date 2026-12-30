@@ -31,6 +31,12 @@ if (!/^untrusted comment: minisign public key [0-9A-F]+\r?\nRWQ[^\r\n]+\r?\n?$/i
 }
 
 const config = {
+  // Release workflows build and audit out/renderer explicitly before invoking
+  // `tauri build`; clear beforeBuildCommand to avoid running `npm run build:web`
+  // a second time while keeping src-tauri/tauri.conf.json intact for local builds.
+  build: {
+    beforeBuildCommand: '',
+  },
   bundle: {
     createUpdaterArtifacts: true,
   },

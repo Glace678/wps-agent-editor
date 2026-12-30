@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const MAX_TRANSIENT_RETRIES: usize = 3;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(15);
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSIENT_BACKOFF_MS: [u64; MAX_TRANSIENT_RETRIES] = [500, 1_500, 3_500];
 
 pub(super) fn is_transient_status(status: reqwest::StatusCode) -> bool {
@@ -166,6 +167,11 @@ enum SseEventOutcome {
     Done,
 }
 
+enum StreamedProviderPayload {
+    Json(Value),
+    EventsStreamed { saw_done: bool },
+}
+
 fn explicit_error_event_message(value: &Value, raw_data: &str) -> String {
     for candidate in [
         value.get("message"),
@@ -204,6 +210,37 @@ pub(super) async fn send_provider_payload_with_sse_idle_timeout(
     observer: Option<&EventObserver<'_>>,
     sse_idle_timeout: Duration,
 ) -> AppResult<ProviderPayload> {
+    let mut events = Vec::new();
+    match send_provider_payload_streaming_with_timeouts(
+        request,
+        cancellation,
+        observer,
+        sse_idle_timeout,
+        ERROR_BODY_TIMEOUT,
+        SSE_IDLE_TIMEOUT,
+        |event_name, value| {
+            events.push((event_name.to_owned(), value));
+            Ok(())
+        },
+    )
+    .await?
+    {
+        StreamedProviderPayload::Json(value) => Ok(ProviderPayload::Json(value)),
+        StreamedProviderPayload::EventsStreamed { saw_done } => {
+            Ok(ProviderPayload::Events { events, saw_done })
+        }
+    }
+}
+
+async fn send_provider_payload_streaming_with_timeouts(
+    request: RequestBuilder,
+    cancellation: &CancellationToken,
+    observer: Option<&EventObserver<'_>>,
+    sse_idle_timeout: Duration,
+    error_body_timeout: Duration,
+    body_timeout: Duration,
+    mut on_event: impl FnMut(&str, Value) -> AppResult<()>,
+) -> AppResult<StreamedProviderPayload> {
     let mut attempt = 0usize;
     let response = loop {
         let retry_clone = (attempt < MAX_TRANSIENT_RETRIES)
@@ -290,7 +327,7 @@ pub(super) async fn send_provider_payload_with_sse_idle_timeout(
 
     let status = response.status();
     if !status.is_success() {
-        let body = read_error_body_prefix(response, cancellation).await?;
+        let body = read_error_body_prefix(response, cancellation, error_body_timeout).await?;
         let detail = provider_error_message(&body);
         return Err(AppError::new(
             crate::error::codes::PROVIDER_HTTP_ERROR,
@@ -322,26 +359,28 @@ pub(super) async fn send_provider_payload_with_sse_idle_timeout(
                 .starts_with("text/event-stream")
         });
     if !is_sse {
-        let body = read_limited_body(response, cancellation).await?;
+        let body = read_limited_body(response, cancellation, body_timeout).await?;
         let value = serde_json::from_slice(&body).map_err(|error| {
             AppError::new(
                 crate::error::codes::INVALID_PROVIDER_RESPONSE,
                 format!("Provider returned invalid JSON: {error}"),
             )
         })?;
-        return Ok(ProviderPayload::Json(value));
+        return Ok(StreamedProviderPayload::Json(value));
     }
 
     let mut stream = response.bytes_stream();
     let mut frames = SseFrames::default();
-    let mut events = Vec::new();
+    let mut event_count = 0usize;
     let mut total_bytes = 0usize;
     let mut accept = |event: SseEvent| -> AppResult<SseEventOutcome> {
         if event.data.trim() == "[DONE]" {
             return Ok(SseEventOutcome::Done);
         }
-        total_bytes = total_bytes.saturating_add(event.data.len());
-        if total_bytes > MAX_PROVIDER_BODY_BYTES || events.len() >= MAX_SSE_EVENTS {
+        total_bytes = total_bytes
+            .saturating_add(event.event.len())
+            .saturating_add(event.data.len());
+        if total_bytes > MAX_PROVIDER_BODY_BYTES || event_count >= MAX_SSE_EVENTS {
             return Err(AppError::new(
                 codes::RESPONSE_TOO_LARGE,
                 "Provider SSE response exceeded its bounded event limit",
@@ -382,7 +421,8 @@ pub(super) async fn send_provider_payload_with_sse_idle_timeout(
         if let Some(observer) = observer {
             observer(&event.event, &value)?;
         }
-        events.push((event.event, value));
+        event_count += 1;
+        on_event(&event.event, value)?;
         Ok(SseEventOutcome::Event)
     };
     let frame_error = |error| {
@@ -391,6 +431,7 @@ pub(super) async fn send_provider_payload_with_sse_idle_timeout(
             format!("Provider returned an invalid SSE stream: {error}"),
         )
     };
+    let mut saw_done = false;
     let mut saw_ignored_since_progress = false;
     let idle_sleep = tokio::time::sleep(sse_idle_timeout);
     tokio::pin!(idle_sleep);
@@ -410,7 +451,9 @@ pub(super) async fn send_provider_payload_with_sse_idle_timeout(
         };
         let Some(chunk) = next else {
             if let Some(event) = frames.finish().map_err(frame_error)? {
-                let _ = accept(event)?;
+                if matches!(accept(event)?, SseEventOutcome::Done) {
+                    saw_done = true;
+                }
             }
             break;
         };
@@ -421,7 +464,10 @@ pub(super) async fn send_provider_payload_with_sse_idle_timeout(
             match accept(event)? {
                 SseEventOutcome::Event => made_progress = true,
                 SseEventOutcome::Empty => {}
-                SseEventOutcome::Done => break 'stream,
+                SseEventOutcome::Done => {
+                    saw_done = true;
+                    break 'stream;
+                }
             }
         }
         if made_progress {
@@ -433,21 +479,24 @@ pub(super) async fn send_provider_payload_with_sse_idle_timeout(
             saw_ignored_since_progress = true;
         }
     }
-    Ok(ProviderPayload::Events(events))
+    Ok(StreamedProviderPayload::EventsStreamed { saw_done })
 }
 
 async fn read_error_body_prefix(
     response: Response,
     cancellation: &CancellationToken,
+    timeout: Duration,
 ) -> AppResult<Vec<u8>> {
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
     while body.len() < MAX_ERROR_BODY_BYTES {
         let next = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(cancelled_error()),
             next = stream.next() => next,
-            _ = tokio::time::sleep(SSE_IDLE_TIMEOUT) => break,
+            _ = &mut deadline => break,
         };
         let Some(chunk) = next else { break };
         let Ok(chunk) = chunk else { break };
@@ -461,15 +510,18 @@ async fn read_error_body_prefix(
 async fn read_limited_body(
     response: Response,
     cancellation: &CancellationToken,
+    timeout: Duration,
 ) -> AppResult<Vec<u8>> {
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
     loop {
         let next = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(cancelled_error()),
             next = stream.next() => next,
-            _ = tokio::time::sleep(SSE_IDLE_TIMEOUT) => {
+            _ = &mut deadline => {
                 return Err(AppError::new(
                     codes::PROVIDER_TIMEOUT,
                     "The provider connection timed out while sending the response body",
@@ -487,4 +539,353 @@ async fn read_limited_body(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::Instant,
+    };
+
+    fn drain_http_request(stream: &mut std::net::TcpStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+    }
+
+    #[tokio::test]
+    async fn rejects_sse_stream_when_event_names_exceed_body_limit() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drain_http_request(&mut stream);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            let headers =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            stream.write_all(headers.as_bytes()).unwrap();
+            let one_mib_event = "e".repeat(1024 * 1024);
+            let frame = format!(
+                "event: {one_mib_event}\ndata: {{\"choices\":[{{\"delta\":{{\"content\":\"x\"}}}}]}}\n\n"
+            );
+            for _ in 0..4 {
+                if stream.write_all(frame.as_bytes()).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+            }
+            let _ = stream.write_all(b"data: [DONE]\n\n");
+            let _ = stream.flush();
+        });
+
+        let client = reqwest::Client::new();
+        let request = client.post(format!("http://{address}/v1/chat/completions"));
+        let error = send_provider_payload(request, &CancellationToken::new(), None)
+            .await
+            .err()
+            .expect("4x 1 MiB SSE event names must trigger RESPONSE_TOO_LARGE");
+        drop(client);
+        handle.join().unwrap();
+
+        assert_eq!(error.code, codes::RESPONSE_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn stalled_http_500_error_body_returns_within_error_body_timeout_and_preserves_prefix() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drain_http_request(&mut stream);
+            let partial =
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 1024\r\n\r\npartial upstream failure";
+            let _ = stream.write_all(partial.as_bytes());
+            let _ = stream.flush();
+            while !server_stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let client = reqwest::Client::new();
+        // Use a non-cloneable streaming body so transient retry backoff does not
+        // mask the error-body deadline measurement.
+        let body = reqwest::Body::wrap_stream(futures_util::stream::once(async {
+            Ok::<_, std::io::Error>(b"{}".to_vec())
+        }));
+        let request = client
+            .post(format!("http://{address}/v1/chat/completions"))
+            .body(body);
+        let started = Instant::now();
+        let error = send_provider_payload(request, &CancellationToken::new(), None)
+            .await
+            .err()
+            .expect("stalled HTTP 500 should return PROVIDER_HTTP_ERROR");
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert_eq!(error.code, codes::PROVIDER_HTTP_ERROR);
+        assert!(error.retryable);
+        assert!(
+            error.message.contains("partial upstream failure"),
+            "expected partial error body prefix to be preserved, got: {}",
+            error.message
+        );
+        assert!(
+            elapsed >= ERROR_BODY_TIMEOUT.saturating_sub(Duration::from_millis(100))
+                && elapsed < ERROR_BODY_TIMEOUT + Duration::from_secs(3),
+            "expected return near ERROR_BODY_TIMEOUT ({ERROR_BODY_TIMEOUT:?}), took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_http_500_empty_error_body_uses_fallback_within_total_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drain_http_request(&mut stream);
+            let headers =
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 1024\r\n\r\n";
+            let _ = stream.write_all(headers.as_bytes());
+            let _ = stream.flush();
+            while !server_stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let body = reqwest::Body::wrap_stream(futures_util::stream::once(async {
+            Ok::<_, std::io::Error>(b"{}".to_vec())
+        }));
+        let request = client
+            .post(format!("http://{address}/v1/chat/completions"))
+            .body(body);
+        let timeout = Duration::from_millis(150);
+        let started = Instant::now();
+        let error = send_provider_payload_streaming_with_timeouts(
+            request,
+            &CancellationToken::new(),
+            None,
+            SSE_IDLE_TIMEOUT,
+            timeout,
+            SSE_IDLE_TIMEOUT,
+            |_, _| Ok(()),
+        )
+        .await
+        .err()
+        .expect("stalled empty HTTP 500 should return PROVIDER_HTTP_ERROR");
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert_eq!(error.code, codes::PROVIDER_HTTP_ERROR);
+        assert!(
+            error.message.contains("500"),
+            "expected HTTP 500 status in error message, got: {}",
+            error.message
+        );
+        assert!(
+            elapsed >= timeout.saturating_sub(Duration::from_millis(20))
+                && elapsed < Duration::from_secs(2),
+            "expected timeout near {timeout:?}, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_limited_body_enforces_fixed_total_deadline_across_trickle_chunks() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drain_http_request(&mut stream);
+            let headers =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let _ = stream.write_all(headers.as_bytes());
+            let _ = stream.flush();
+            // Send 1 byte every 30ms — fast enough to reset a per-chunk timer,
+            // but should still hit the fixed total deadline.
+            for _ in 0..100 {
+                if server_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if stream.write_all(b"1\r\n \r\n").is_err() || stream.flush().is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let request = client.post(format!("http://{address}/v1/chat/completions"));
+        let body_timeout = Duration::from_millis(180);
+        let started = Instant::now();
+        let error = send_provider_payload_streaming_with_timeouts(
+            request,
+            &CancellationToken::new(),
+            None,
+            SSE_IDLE_TIMEOUT,
+            ERROR_BODY_TIMEOUT,
+            body_timeout,
+            |_, _| Ok(()),
+        )
+        .await
+        .err()
+        .expect("trickling non-SSE body should hit fixed total deadline");
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+
+        assert_eq!(error.code, codes::PROVIDER_TIMEOUT);
+        assert!(
+            elapsed >= body_timeout.saturating_sub(Duration::from_millis(20))
+                && elapsed < Duration::from_secs(2),
+            "expected total deadline near {body_timeout:?}, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_reduction_processes_10000_openai_sse_frames_with_zero_retained_values() {
+        const FRAME_COUNT: usize = 10_000;
+        let frame =
+            "data: {\"id\":\"chatcmpl-bench\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":null}]}\n\n";
+        let mut payload = String::with_capacity(frame.len() * FRAME_COUNT + 32);
+        for _ in 0..FRAME_COUNT {
+            payload.push_str(frame);
+        }
+        payload.push_str("data: [DONE]\n\n");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drain_http_request(&mut stream);
+            let headers =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            stream.write_all(headers.as_bytes()).unwrap();
+            stream.write_all(payload.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let request = client.post(format!("http://{address}/v1/chat/completions"));
+        let mut reduced_text = String::with_capacity(FRAME_COUNT);
+        let mut seen_events = 0usize;
+        let retained_values: Vec<Value> = Vec::new();
+        let outcome = send_provider_payload_streaming_with_timeouts(
+            request,
+            &CancellationToken::new(),
+            None,
+            SSE_IDLE_TIMEOUT,
+            ERROR_BODY_TIMEOUT,
+            SSE_IDLE_TIMEOUT,
+            |event_name, value| {
+                assert_eq!(event_name, "message");
+                seen_events += 1;
+                if let Some(delta) = value
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .and_then(|choices| choices.first())
+                    .and_then(|choice| choice.get("delta"))
+                    .and_then(|delta| delta.get("content"))
+                    .and_then(Value::as_str)
+                {
+                    reduced_text.push_str(delta);
+                }
+                // `value` is dropped immediately at the end of this closure.
+                Ok(())
+            },
+        )
+        .await
+        .expect("10,000 OpenAI SSE frames should stream cleanly");
+        handle.join().unwrap();
+
+        assert!(matches!(
+            outcome,
+            StreamedProviderPayload::EventsStreamed { saw_done: true }
+        ));
+        assert_eq!(seen_events, FRAME_COUNT);
+        assert_eq!(reduced_text.len(), FRAME_COUNT);
+        assert_eq!(retained_values.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn reports_saw_done_false_on_clean_eof_without_done_marker() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drain_http_request(&mut stream);
+            let response = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"part 1\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\" part 2\"}}]}\n\n",
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let request = client.post(format!("http://{address}/v1/chat/completions"));
+        let payload = send_provider_payload(request, &CancellationToken::new(), None)
+            .await
+            .expect("transport returns buffered events with saw_done=false on clean EOF");
+        handle.join().unwrap();
+
+        match payload {
+            ProviderPayload::Events { events, saw_done } => {
+                assert!(!saw_done);
+                assert_eq!(events.len(), 2);
+            }
+            ProviderPayload::Json(_) => panic!("expected SSE events payload"),
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_saw_done_true_when_done_marker_arrives_at_eof_without_blank_line() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drain_http_request(&mut stream);
+            let response = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"complete\"}}]}\n\n",
+                "data: [DONE]",
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let request = client.post(format!("http://{address}/v1/chat/completions"));
+        let payload = send_provider_payload(request, &CancellationToken::new(), None)
+            .await
+            .expect("EOF flushing trailing [DONE] should succeed");
+        handle.join().unwrap();
+
+        match payload {
+            ProviderPayload::Events { events, saw_done } => {
+                assert!(saw_done);
+                assert_eq!(events.len(), 1);
+            }
+            ProviderPayload::Json(_) => panic!("expected SSE events payload"),
+        }
+    }
 }

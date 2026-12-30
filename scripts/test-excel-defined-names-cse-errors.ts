@@ -13,7 +13,7 @@ import {
   getCachedWorkbookEntry,
   setCachedWorkbookSheets,
 } from '../src/lightweight-office/utils/xlsx-workbook-cache'
-import type { Cell } from '@fortune-sheet/core'
+import type { Cell, Sheet } from '@fortune-sheet/core'
 
 type CellWithCse = Cell & { cseArrayFormula?: CseArrayFormulaMeta }
 
@@ -280,10 +280,66 @@ async function testWorkbookCachePreservesMetadata(): Promise<void> {
   clearWorkbookSheetsCache()
 }
 
+async function testChartsheetLocalSheetIdAndPrintAreaMerge(): Promise<void> {
+  const wb = new ExcelJS.Workbook()
+  const ws1 = wb.addWorksheet('Data1')
+  const ws2 = wb.addWorksheet('Data2')
+  ws1.getCell('A1').value = 10
+  ws2.getCell('A1').value = 20
+  const baseBuf = Buffer.from(await wb.xlsx.writeBuffer())
+  const zip = await JSZip.loadAsync(baseBuf)
+  zip.file(
+    'xl/chartsheets/sheet1.xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+  )
+  const wbXml = await zip.file('xl/workbook.xml')!.async('string')
+  const withChartAndNames = wbXml
+    .replace('<sheets>', '<sheets><sheet name="Chart1" sheetId="99" r:id="rIdChart1"/>')
+    .replace(
+      '</workbook>',
+      '<definedNames>'
+        + '<definedName name="ChartScoped" localSheetId="0">Data1!$A$1</definedName>'
+        + '<definedName name="Data1Scoped" localSheetId="1">Data1!$A$1</definedName>'
+        + '<definedName name="Data2Scoped" localSheetId="2">Data2!$A$1</definedName>'
+        + '<definedName name="_xlnm.Print_Area" localSheetId="1">Data1!$A$1:$A$1</definedName>'
+        + '</definedNames></workbook>',
+    )
+  zip.file('xl/workbook.xml', withChartAndNames)
+  const relsXml = await zip.file('xl/_rels/workbook.xml.rels')!.async('string')
+  zip.file(
+    'xl/_rels/workbook.xml.rels',
+    relsXml.replace(
+      '</Relationships>',
+      '<Relationship Id="rIdChart1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/sheet1.xml"/></Relationships>',
+    ),
+  )
+  const buf = Uint8Array.from(await zip.generateAsync({ type: 'uint8array' })).buffer
+  const imported = await xlsxBufferToSheetsWithMetadata(buf)
+  const names = imported.definedNames ?? []
+  assert.equal(names.some((n) => n.name === 'ChartScoped'), false, 'chartsheet-scoped definedName must be dropped')
+  const d1 = names.find((n) => n.name === 'Data1Scoped')
+  const d2 = names.find((n) => n.name === 'Data2Scoped')
+  assert.equal(d1?.localSheetId, 0)
+  assert.equal(d1?.localSheetRefName, 'Data1')
+  assert.equal(d2?.localSheetId, 1)
+  assert.equal(d2?.localSheetRefName, 'Data2')
+
+  // Update pageSetup.printArea on Data1 and export: ExcelJS's new Print_Area must win, while Data1Scoped/Data2Scoped survive.
+  ;(imported.sheets[0] as Sheet & { pageSetup?: { printArea?: string } }).pageSetup = { printArea: 'A1:B2' }
+  const exported = await sheetsToXlsxBuffer(imported.sheets, { workbookMetadata: imported.workbookMetadata })
+  const exportedWbXml = await readZipEntry(exported, 'xl/workbook.xml')
+  assert.ok(exportedWbXml.includes('name="Data1Scoped" localSheetId="0"'))
+  assert.ok(exportedWbXml.includes('name="Data2Scoped" localSheetId="1"'))
+  assert.ok(exportedWbXml.includes('name="_xlnm.Print_Area" localSheetId="0">'))
+  assert.ok(exportedWbXml.includes('$A1:$B2</definedName>') || exportedWbXml.includes('$A$1:$B$2</definedName>'))
+  assert.ok(!exportedWbXml.includes('Data1!$A$1:$A$1'), 'stale imported Print_Area must not overwrite updated pageSetup.printArea')
+}
+
 async function main(): Promise<void> {
   await testDirectRoundTrip()
   await testSheetReorderRenameDeleteAndExplicitMetadata()
   await testWorkbookCachePreservesMetadata()
+  await testChartsheetLocalSheetIdAndPrintAreaMerge()
   console.log('excel definedNames, CSE array, and 365 error round-trip tests passed')
 }
 

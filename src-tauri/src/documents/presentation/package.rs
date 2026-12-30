@@ -73,6 +73,7 @@ impl<'a> Package<'a> {
             source,
             archive: RefCell::new(Some(archive)),
             inflated_bytes: Cell::new(0),
+            active_bytes: Cell::new(None),
             presentation_part: PRESENTATION_PART.to_owned(),
             presentation_rels_part: PRESENTATION_RELS_PART.to_owned(),
             original,
@@ -218,8 +219,76 @@ impl<'a> Package<'a> {
             )
     }
 
+    fn active_part_len_by_key(&self, key: &str) -> Option<u64> {
+        if self.removals.contains(key) {
+            return None;
+        }
+        if let Some(bytes) = self.replacements.get(key) {
+            return Some(bytes.len() as u64);
+        }
+        if let Some((_, bytes)) = self.additions.get(key) {
+            return Some(bytes.len() as u64);
+        }
+        self.original.get(key).map(|entry| {
+            entry
+                .bytes
+                .get()
+                .map_or(entry.declared_size, |bytes| bytes.len() as u64)
+        })
+    }
+
+    fn compute_active_bytes(&self) -> AppResult<u64> {
+        let mut total = 0_u64;
+        for (key, entry) in &self.original {
+            if self.removals.contains(key) {
+                continue;
+            }
+            let size = if let Some(bytes) = self.replacements.get(key) {
+                bytes.len() as u64
+            } else {
+                entry
+                    .bytes
+                    .get()
+                    .map_or(entry.declared_size, |bytes| bytes.len() as u64)
+            };
+            total = total
+                .checked_add(size)
+                .ok_or_else(|| invalid_presentation("Expanded ZIP size overflow"))?;
+        }
+        for (key, (_, bytes)) in &self.additions {
+            if self.removals.contains(key) {
+                continue;
+            }
+            total = total
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| invalid_presentation("Expanded ZIP size overflow"))?;
+        }
+        Ok(total)
+    }
+
+    fn active_bytes_cached(&self) -> AppResult<u64> {
+        if let Some(total) = self.active_bytes.get() {
+            return Ok(total);
+        }
+        let total = self.compute_active_bytes()?;
+        self.active_bytes.set(Some(total));
+        Ok(total)
+    }
+
+    fn update_cached_active_bytes(&self, old_len: Option<u64>, new_len: Option<u64>) {
+        let Some(total) = self.active_bytes.get() else {
+            return;
+        };
+        let updated = total
+            .checked_sub(old_len.unwrap_or(0))
+            .and_then(|value| value.checked_add(new_len.unwrap_or(0)));
+        self.active_bytes.set(updated);
+    }
+
     pub(super) fn set_part(&mut self, name: String, data: Vec<u8>) {
         let key = name.to_ascii_lowercase();
+        let old_len = self.active_part_len_by_key(&key);
+        let new_len = data.len() as u64;
         self.removals.remove(&key);
         if self.original.contains_key(&key) {
             self.additions.remove(&key);
@@ -227,6 +296,7 @@ impl<'a> Package<'a> {
         } else {
             self.additions.insert(key, (name, data));
         }
+        self.update_cached_active_bytes(old_len, Some(new_len));
     }
 
     pub(super) fn check_part_budget(&self, name: &str, data_len: u64) -> AppResult<()> {
@@ -253,22 +323,23 @@ impl<'a> Package<'a> {
                 "Edited ZIP part exceeds the {max_part_bytes}-byte limit: {name}"
             )));
         }
-        let mut active_count = 0_usize;
-        let mut active_bytes = 0_u64;
-        let mut replacing_existing = false;
-        for existing in self.active_names() {
-            active_count = active_count
-                .checked_add(1)
-                .ok_or_else(|| invalid_presentation("ZIP entry count overflow"))?;
-            if existing.eq_ignore_ascii_case(name) {
-                replacing_existing = true;
-                continue;
-            }
-            let size = self.part_len(existing)?;
-            active_bytes = active_bytes
-                .checked_add(size)
-                .ok_or_else(|| invalid_presentation("Expanded ZIP size overflow"))?;
-        }
+        let active_count = self
+            .original
+            .len()
+            .checked_sub(self.removals.len())
+            .and_then(|count| count.checked_add(self.additions.len()))
+            .ok_or_else(|| invalid_presentation("ZIP entry count overflow"))?;
+        let key = name.to_ascii_lowercase();
+        let total_active_bytes = self.active_bytes_cached()?;
+        let (replacing_existing, base_bytes) = match self.active_part_len_by_key(&key) {
+            Some(existing_len) => (
+                true,
+                total_active_bytes
+                    .checked_sub(existing_len)
+                    .ok_or_else(|| invalid_presentation("Expanded ZIP size overflow"))?,
+            ),
+            None => (false, total_active_bytes),
+        };
         let projected_count = if replacing_existing {
             active_count
         } else {
@@ -281,7 +352,7 @@ impl<'a> Package<'a> {
                 "Edited presentation contains more than {max_entries} ZIP entries"
             )));
         }
-        let projected_bytes = active_bytes
+        let projected_bytes = base_bytes
             .checked_add(data_len)
             .ok_or_else(|| invalid_presentation("Expanded ZIP size overflow"))?;
         if projected_bytes > max_expanded_bytes {
@@ -300,11 +371,13 @@ impl<'a> Package<'a> {
 
     pub(super) fn remove_part(&mut self, name: &str) {
         let key = name.to_ascii_lowercase();
+        let old_len = self.active_part_len_by_key(&key);
         self.replacements.remove(&key);
         self.additions.remove(&key);
         if self.original.contains_key(&key) {
             self.removals.insert(key);
         }
+        self.update_cached_active_bytes(old_len, None);
     }
 
     pub(super) fn part_len(&self, name: &str) -> AppResult<u64> {
@@ -457,6 +530,7 @@ impl<'a> Package<'a> {
             source: &[],
             archive: RefCell::new(None),
             inflated_bytes: Cell::new(inflated),
+            active_bytes: Cell::new(None),
             presentation_part: PRESENTATION_PART.to_owned(),
             presentation_rels_part: PRESENTATION_RELS_PART.to_owned(),
             original,
@@ -467,7 +541,7 @@ impl<'a> Package<'a> {
     }
 
     #[cfg(test)]
-    fn is_inflated(&self, name: &str) -> bool {
+    pub(super) fn is_inflated(&self, name: &str) -> bool {
         self.original
             .get(&name.to_ascii_lowercase())
             .is_some_and(|entry| entry.bytes.get().is_some())
@@ -662,8 +736,7 @@ mod tests {
 
         let png_bytes = valid_test_png();
         let converted = BTreeMap::from([("ppt/media/image2.EMF".to_owned(), png_bytes.clone())]);
-        let (output, count) =
-            replace_legacy_presentation_metafiles(&zip_bytes, &converted).unwrap();
+        let (output, count) = replace_legacy_presentation_metafiles(&zip_bytes, converted).unwrap();
         assert_eq!(count, 1);
 
         let reopened = Package::open(&output).unwrap();
@@ -716,10 +789,11 @@ mod tests {
 
         let order = slide_order(&package).unwrap();
         assert_eq!(order, vec!["ppt/slides/slide1.xml"]);
-        assert!(package.is_inflated("ppt/slides/slide1.xml"));
+        assert!(!package.is_inflated("ppt/slides/slide1.xml"));
         assert!(!package.is_inflated("ppt/media/large_video.bin"));
 
         let edited = update_slide_text(package.part(&order[0]).unwrap(), "After", "").unwrap();
+        assert!(package.is_inflated("ppt/slides/slide1.xml"));
         package.set_part(order[0].clone(), edited);
         package
             .validate_active_limits(MAX_ENTRIES, MAX_PART_BYTES, MAX_EXPANDED_BYTES)
@@ -820,6 +894,7 @@ mod tests {
             source: &[],
             archive: RefCell::new(None),
             inflated_bytes: Cell::new(0),
+            active_bytes: Cell::new(None),
             presentation_part: PRESENTATION_PART.to_owned(),
             presentation_rels_part: PRESENTATION_RELS_PART.to_owned(),
             original,
@@ -1055,5 +1130,91 @@ mod tests {
             .expect("expected duplicate entry error");
         assert_eq!(err.code, "invalid-presentation");
         assert!(err.message.contains("Duplicate ZIP part"));
+    }
+
+    #[test]
+    fn incremental_budget_tracks_set_replace_remove_move_and_limit_enforcement() {
+        let mut package = package_with_declared_sizes(vec![
+            ("ppt/media/orig1.bin", 100),
+            ("ppt/media/orig2.bin", 200),
+        ]);
+
+        // Initial total = 300; budget limit 350 allows +50, rejects +51.
+        package
+            .check_part_budget_with_limits("ppt/media/new1.bin", 50, 10, 1_000, 350)
+            .unwrap();
+        let err = package
+            .check_part_budget_with_limits("ppt/media/new1.bin", 51, 10, 1_000, 350)
+            .unwrap_err();
+        assert_eq!(err.code, "invalid-presentation");
+
+        // Add new1 (40 bytes) -> total 340, count 3.
+        package
+            .try_set_part("ppt/media/new1.bin".to_owned(), vec![1_u8; 40])
+            .unwrap();
+        package
+            .check_part_budget_with_limits("ppt/media/new2.bin", 10, 10, 1_000, 350)
+            .unwrap();
+        assert!(package
+            .check_part_budget_with_limits("ppt/media/new2.bin", 11, 10, 1_000, 350)
+            .is_err());
+
+        // Move Package by value and verify budget tracking remains exact.
+        let mut moved = package;
+
+        // Replace original part case-insensitively (100 -> 60) -> total 300, count 3.
+        moved
+            .try_set_part("PPT/MEDIA/ORIG1.BIN".to_owned(), vec![2_u8; 60])
+            .unwrap();
+        moved
+            .check_part_budget_with_limits("ppt/media/new2.bin", 50, 10, 1_000, 350)
+            .unwrap();
+        assert!(moved
+            .check_part_budget_with_limits("ppt/media/new2.bin", 51, 10, 1_000, 350)
+            .is_err());
+
+        // Replace addition (40 -> 90) -> total 350, count 3.
+        moved
+            .try_set_part("ppt/media/new1.bin".to_owned(), vec![3_u8; 90])
+            .unwrap();
+        assert!(moved
+            .check_part_budget_with_limits("ppt/media/new2.bin", 1, 10, 1_000, 350)
+            .is_err());
+
+        // Remove original part (200) -> total 150, count 2.
+        moved.remove_part("PPT/Media/Orig2.bin");
+        moved
+            .check_part_budget_with_limits("ppt/media/new2.bin", 200, 3, 1_000, 350)
+            .unwrap();
+        assert!(moved
+            .check_part_budget_with_limits("ppt/media/new2.bin", 201, 3, 1_000, 350)
+            .is_err());
+
+        // Re-add previously removed original part (30 bytes) -> total 180, count 3.
+        moved
+            .try_set_part("ppt/media/orig2.bin".to_owned(), vec![4_u8; 30])
+            .unwrap();
+        moved
+            .check_part_budget_with_limits("ppt/media/new2.bin", 170, 4, 1_000, 350)
+            .unwrap();
+        assert!(moved
+            .check_part_budget_with_limits("ppt/media/new2.bin", 171, 4, 1_000, 350)
+            .is_err());
+        assert!(moved
+            .check_part_budget_with_limits("ppt/media/new2.bin", 1, 3, 1_000, 350)
+            .is_err());
+
+        // Remove addition (90 bytes) -> total 90, count 2.
+        moved.remove_part("ppt/media/new1.bin");
+        moved
+            .check_part_budget_with_limits("ppt/media/new2.bin", 260, 3, 1_000, 350)
+            .unwrap();
+        assert!(moved
+            .check_part_budget_with_limits("ppt/media/new2.bin", 261, 3, 1_000, 350)
+            .is_err());
+
+        // Verify the cached active byte count lives on Package itself (no thread-local leaks).
+        assert_eq!(moved.active_bytes.get(), Some(90));
+        drop(moved);
     }
 }
