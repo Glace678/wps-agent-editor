@@ -398,8 +398,29 @@ for (const chunk of converterChunks) {
       && source.includes('__superdoc_hydrated_blob_registry__')
       && source.includes('#appendXml(node, out, insideDeletion = false, isRoot = false)')
       && source.includes('this._transientExportMedia = transientMedia;')
-      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);'),
+      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);')
+      && source.includes('superdoc-export-image-skipped'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
+  )
+}
+
+const constantsChunks = existsSync(chunksDir)
+  ? readdirSync(chunksDir)
+      .filter((name) => /^constants-.*\.(?:es\.js|cjs)$/.test(name))
+      .filter((name) => readText(path.join(chunksDir, name)).includes('const isValidImageDataUrl ='))
+      .sort()
+  : []
+check(
+  constantsChunks.length === 2,
+  `expected one ESM and one CJS superdoc constants chunk with isValidImageDataUrl, found ${constantsChunks.length}`,
+)
+for (const chunk of constantsChunks) {
+  const source = readText(path.join(chunksDir, chunk))
+  check(
+    source.includes('const MAX_IMAGE_DATA_URI_LENGTH = 35000000;')
+      && source.includes('src.length > MAX_IMAGE_DATA_URI_LENGTH')
+      && !source.includes('src.length > 10485760'),
+    `superdoc constants MAX_IMAGE_DATA_URI_LENGTH patch markers missing from ${chunk}`,
   )
 }
 
