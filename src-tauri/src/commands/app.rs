@@ -220,6 +220,7 @@ pub(crate) const SAFE_MIN_WINDOW_HEIGHT: f64 = 420.0;
 pub(crate) const WINDOW_WORK_AREA_HORIZONTAL_MARGIN: f64 = 16.0;
 pub(crate) const WINDOW_CHROME_HEIGHT_RESERVE: f64 = 48.0;
 pub(crate) const WINDOW_CASCADE_OFFSET: f64 = 28.0;
+const SCALE_CHANGE_SIZE_CLAMP_TOLERANCE: f64 = 1.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct LogicalWorkArea {
@@ -236,6 +237,50 @@ pub(crate) struct WindowGeometry {
     pub min_width: f64,
     pub min_height: f64,
     pub position: Option<(f64, f64)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ScaleChangeWindowAdjustment {
+    pub min_width: f64,
+    pub min_height: f64,
+    pub clamped_size: Option<(f64, f64)>,
+}
+
+pub(crate) fn compute_scale_change_window_adjustment(
+    work_area_logical: LogicalWorkArea,
+    current_inner_logical: (f64, f64),
+    is_maximized: bool,
+    is_fullscreen: bool,
+    chrome_height_reserve: f64,
+) -> ScaleChangeWindowAdjustment {
+    let chrome = chrome_height_reserve.max(0.0);
+    let geometry = clamp_window_geometry(work_area_logical, None, chrome);
+    let max_w =
+        (work_area_logical.width - WINDOW_WORK_AREA_HORIZONTAL_MARGIN).max(SAFE_MIN_WINDOW_WIDTH);
+    let max_h = (work_area_logical.height - chrome).max(SAFE_MIN_WINDOW_HEIGHT);
+    let (current_w, current_h) = current_inner_logical;
+
+    let clamped_size = if is_maximized
+        || is_fullscreen
+        || !current_w.is_finite()
+        || !current_h.is_finite()
+        || current_w <= 0.0
+        || current_h <= 0.0
+    {
+        None
+    } else if current_w > max_w + SCALE_CHANGE_SIZE_CLAMP_TOLERANCE
+        || current_h > max_h + SCALE_CHANGE_SIZE_CLAMP_TOLERANCE
+    {
+        Some((current_w.min(max_w), current_h.min(max_h)))
+    } else {
+        None
+    };
+
+    ScaleChangeWindowAdjustment {
+        min_width: geometry.min_width,
+        min_height: geometry.min_height,
+        clamped_size,
+    }
 }
 
 fn clamp_origin_to_work_area(
@@ -361,6 +406,103 @@ pub(crate) fn apply_main_window_geometry(window: &WebviewWindow) {
             ))) {
                 log::warn!("Failed to clamp main window position into work area: {error}");
             }
+        }
+    }
+}
+
+pub(crate) fn sync_window_geometry_for_scale_change(
+    window: &tauri::Window,
+    scale_factor: f64,
+    new_inner_size: tauri::PhysicalSize<u32>,
+) {
+    let monitor = match window.current_monitor() {
+        Ok(Some(monitor)) => Some(monitor),
+        Ok(None) => match window.primary_monitor() {
+            Ok(monitor) => monitor,
+            Err(error) => {
+                log::warn!(
+                    "Failed to query primary monitor for window '{}' during scale change: {error}",
+                    window.label()
+                );
+                None
+            }
+        },
+        Err(error) => {
+            log::warn!(
+                "Failed to query current monitor for window '{}' during scale change: {error}",
+                window.label()
+            );
+            match window.primary_monitor() {
+                Ok(monitor) => monitor,
+                Err(fallback_error) => {
+                    log::warn!(
+                        "Failed to query primary monitor fallback for window '{}' during scale change: {fallback_error}",
+                        window.label()
+                    );
+                    None
+                }
+            }
+        }
+    };
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let Some((work_area, monitor_scale)) = logical_work_area_from_monitor(&monitor) else {
+        return;
+    };
+    let effective_scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        monitor_scale
+    };
+    let current_inner_logical = (
+        f64::from(new_inner_size.width) / effective_scale,
+        f64::from(new_inner_size.height) / effective_scale,
+    );
+    let is_maximized = match window.is_maximized() {
+        Ok(maximized) => maximized,
+        Err(error) => {
+            log::warn!(
+                "Failed to query maximized state for window '{}' during scale change: {error}",
+                window.label()
+            );
+            true
+        }
+    };
+    let is_fullscreen = match window.is_fullscreen() {
+        Ok(fullscreen) => fullscreen,
+        Err(error) => {
+            log::warn!(
+                "Failed to query fullscreen state for window '{}' during scale change: {error}",
+                window.label()
+            );
+            true
+        }
+    };
+
+    let adjustment = compute_scale_change_window_adjustment(
+        work_area,
+        current_inner_logical,
+        is_maximized,
+        is_fullscreen,
+        WINDOW_CHROME_HEIGHT_RESERVE,
+    );
+
+    if let Err(error) = window.set_min_size(Some(Size::Logical(LogicalSize::new(
+        adjustment.min_width,
+        adjustment.min_height,
+    )))) {
+        log::warn!(
+            "Failed to update min size for window '{}' after scale change: {error}",
+            window.label()
+        );
+    }
+    if let Some((width, height)) = adjustment.clamped_size {
+        if let Err(error) = window.set_size(Size::Logical(LogicalSize::new(width, height))) {
+            log::warn!(
+                "Failed to clamp size for window '{}' after scale change: {error}",
+                window.label()
+            );
         }
     }
 }
@@ -2947,6 +3089,183 @@ mod tests {
         assert_eq!(config.position, Some((0.0, 0.0)));
         assert_eq!(config.theme, Some(Theme::Dark));
         assert_eq!(config.background_color, DARK_WINDOW_BACKGROUND);
+    }
+
+    #[test]
+    fn compute_scale_change_window_adjustment_relaxes_min_size_and_clamps_repro_scenarios() {
+        let chrome = WINDOW_CHROME_HEIGHT_RESERVE;
+        let scenarios = [
+            (
+                "1080p@100% -> 1080p@175%",
+                LogicalWorkArea {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1920.0 / 1.75,
+                    height: 1010.0 / 1.75,
+                },
+                (1400.0, 900.0),
+                1000.0,
+                1010.0 / 1.75 - chrome,
+                (
+                    1920.0 / 1.75 - WINDOW_WORK_AREA_HORIZONTAL_MARGIN,
+                    1010.0 / 1.75 - chrome,
+                ),
+            ),
+            (
+                "1440p@100% -> 1366x768@125%",
+                LogicalWorkArea {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1366.0 / 1.25,
+                    height: 720.0 / 1.25,
+                },
+                (1400.0, 900.0),
+                1000.0,
+                528.0,
+                (1366.0 / 1.25 - WINDOW_WORK_AREA_HORIZONTAL_MARGIN, 528.0),
+            ),
+            (
+                "4K@150% -> 1080p@200%",
+                LogicalWorkArea {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1920.0 / 2.0,
+                    height: 1000.0 / 2.0,
+                },
+                (1400.0, 900.0),
+                944.0,
+                452.0,
+                (944.0, 452.0),
+            ),
+        ];
+
+        for (label, work_area, current, expected_min_w, expected_min_h, expected_clamped) in
+            scenarios
+        {
+            let adjustment =
+                compute_scale_change_window_adjustment(work_area, current, false, false, chrome);
+            assert!(
+                (adjustment.min_width - expected_min_w).abs() < 1e-6,
+                "{label}: expected min_width {expected_min_w}, got {}",
+                adjustment.min_width
+            );
+            assert!(
+                (adjustment.min_height - expected_min_h).abs() < 1e-6,
+                "{label}: expected min_height {expected_min_h}, got {}",
+                adjustment.min_height
+            );
+            let (clamped_w, clamped_h) = adjustment
+                .clamped_size
+                .unwrap_or_else(|| panic!("{label}: expected clamped_size"));
+            assert!(
+                (clamped_w - expected_clamped.0).abs() < 1e-6,
+                "{label}: expected clamped width {}, got {clamped_w}",
+                expected_clamped.0
+            );
+            assert!(
+                (clamped_h - expected_clamped.1).abs() < 1e-6,
+                "{label}: expected clamped height {}, got {clamped_h}",
+                expected_clamped.1
+            );
+            assert!(
+                adjustment.min_height + chrome <= work_area.height + 1e-6,
+                "{label}: min_height + chrome must fit target work area"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_scale_change_window_adjustment_handles_return_to_large_screen_and_guards() {
+        let chrome = WINDOW_CHROME_HEIGHT_RESERVE;
+        let large_work_area = LogicalWorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1040.0,
+        };
+        let small_work_area = LogicalWorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 960.0,
+            height: 500.0,
+        };
+
+        // Dragging back to a large screen restores 1000x600 min_size without resizing.
+        let returned = compute_scale_change_window_adjustment(
+            large_work_area,
+            (944.0, 452.0),
+            false,
+            false,
+            chrome,
+        );
+        assert_eq!(returned.min_width, PREFERRED_MIN_WINDOW_WIDTH);
+        assert_eq!(returned.min_height, PREFERRED_MIN_WINDOW_HEIGHT);
+        assert_eq!(returned.clamped_size, None);
+
+        // A user window already smaller than the target screen does not trigger set_size.
+        let already_fits = compute_scale_change_window_adjustment(
+            small_work_area,
+            (800.0, 440.0),
+            false,
+            false,
+            chrome,
+        );
+        assert_eq!(already_fits.min_width, 944.0);
+        assert_eq!(already_fits.min_height, 452.0);
+        assert_eq!(already_fits.clamped_size, None);
+
+        // Single-axis overflow clamps only the overflowing axis without enlarging the other.
+        let height_only_overflow = compute_scale_change_window_adjustment(
+            small_work_area,
+            (800.0, 600.0),
+            false,
+            false,
+            chrome,
+        );
+        assert_eq!(height_only_overflow.clamped_size, Some((800.0, 452.0)));
+
+        // Maximized and fullscreen windows still refresh min_size but never trigger set_size.
+        let maximized = compute_scale_change_window_adjustment(
+            small_work_area,
+            (1400.0, 900.0),
+            true,
+            false,
+            chrome,
+        );
+        assert_eq!(maximized.min_width, 944.0);
+        assert_eq!(maximized.min_height, 452.0);
+        assert_eq!(maximized.clamped_size, None);
+
+        let fullscreen = compute_scale_change_window_adjustment(
+            small_work_area,
+            (1400.0, 900.0),
+            false,
+            true,
+            chrome,
+        );
+        assert_eq!(fullscreen.min_width, 944.0);
+        assert_eq!(fullscreen.min_height, 452.0);
+        assert_eq!(fullscreen.clamped_size, None);
+
+        // Overflow within the 1.0 logical pixel tolerance does not trigger set_size jitter.
+        let within_tolerance = compute_scale_change_window_adjustment(
+            small_work_area,
+            (945.0, 453.0),
+            false,
+            false,
+            chrome,
+        );
+        assert_eq!(within_tolerance.clamped_size, None);
+
+        // Overflow strictly beyond 1.0 logical pixel triggers clamping.
+        let beyond_tolerance = compute_scale_change_window_adjustment(
+            small_work_area,
+            (944.0, 453.01),
+            false,
+            false,
+            chrome,
+        );
+        assert_eq!(beyond_tolerance.clamped_size, Some((944.0, 452.0)));
     }
 
     #[test]

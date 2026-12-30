@@ -46,6 +46,10 @@ pub(crate) struct WindowGuard {
     /// transition so a slow asynchronous `Focused(false)` visibility probe can
     /// never overwrite a newer `Focused(true)` or `Resized` state.
     occlusion_generations: HashMap<String, u64>,
+    /// Per-window monotonic generation bumped on every `ScaleFactorChanged`
+    /// event so stale async geometry sync tasks cannot overwrite constraints
+    /// from a newer display transition.
+    scale_factor_generations: HashMap<String, u64>,
     /// Most-recently-focused window labels ordered from newest (index 0) to
     /// oldest, used to route external opens and non-key menu actions when no
     /// window is instantaneously focused.
@@ -356,6 +360,23 @@ impl WindowGuard {
         }
     }
 
+    /// Advance the per-window scale-factor generation before spawning an async
+    /// geometry sync so newer cross-monitor transitions supersede older ones.
+    pub(crate) fn bump_scale_factor_generation(&mut self, label: &str) -> u64 {
+        let entry = self
+            .scale_factor_generations
+            .entry(label.to_owned())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    /// Return whether `generation` is still the latest scale-factor sync token
+    /// recorded for `label`.
+    pub(crate) fn is_current_scale_factor_generation(&self, label: &str, generation: u64) -> bool {
+        self.scale_factor_generations.get(label).copied() == Some(generation)
+    }
+
     /// Record that `label` just received native window focus, moving it to the
     /// front of the MRU list without duplicating existing entries.
     pub(crate) fn note_window_focused(&mut self, label: &str) {
@@ -387,6 +408,7 @@ impl WindowGuard {
         self.close_confirmed.remove(label);
         self.occluded_windows.remove(label);
         self.occlusion_generations.remove(label);
+        self.scale_factor_generations.remove(label);
         self.focus_mru.retain(|item| item != label);
         if !self.quit.armed {
             return None;
@@ -1241,5 +1263,30 @@ mod tests {
             rx.try_recv().expect("cancelled outcome"),
             DeferredRestartOutcome::Cancelled
         );
+    }
+
+    #[test]
+    fn scale_factor_generation_advances_per_window_and_clears_on_destroy() {
+        let mut guard = WindowGuard::default();
+        assert!(!guard.is_current_scale_factor_generation("main", 1));
+
+        let gen1 = guard.bump_scale_factor_generation("main");
+        assert_eq!(gen1, 1);
+        assert!(guard.is_current_scale_factor_generation("main", gen1));
+
+        let doc_gen1 = guard.bump_scale_factor_generation("doc-1");
+        assert_eq!(doc_gen1, 1);
+        assert!(guard.is_current_scale_factor_generation("main", gen1));
+        assert!(guard.is_current_scale_factor_generation("doc-1", doc_gen1));
+
+        let gen2 = guard.bump_scale_factor_generation("main");
+        assert_eq!(gen2, 2);
+        assert!(!guard.is_current_scale_factor_generation("main", gen1));
+        assert!(guard.is_current_scale_factor_generation("main", gen2));
+        assert!(guard.is_current_scale_factor_generation("doc-1", doc_gen1));
+
+        assert_eq!(guard.note_window_destroyed("main"), None);
+        assert!(!guard.is_current_scale_factor_generation("main", gen2));
+        assert!(guard.is_current_scale_factor_generation("doc-1", doc_gen1));
     }
 }
