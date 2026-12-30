@@ -1054,3 +1054,362 @@ for (const [label, mod] of bundles) {
 console.log('pptx-renderer tab-indent and color-pipeline regression tests passed across node-esm, browser-esm, and cjs')
 
 }
+
+{
+// ---------------------------------------------------------------------------
+// SmartArt diagrams/_rels, data*.xml.rels binding & scoped partRels tests (3 bundles)
+// ---------------------------------------------------------------------------
+const { default: JSZip } = await import('jszip')
+
+function findAllByTag(rootEl, tagName) {
+  const results = []
+  function walk(node) {
+    if (!node || node.nodeType !== 1) {
+      return
+    }
+    if (node.tagName === tagName) {
+      results.push(node)
+    }
+    for (const child of node.children || []) {
+      walk(child)
+    }
+  }
+  walk(rootEl)
+  return results
+}
+
+function collectAllText(rootEl) {
+  return rootEl ? rootEl.textContent : ''
+}
+
+function buildSmartArtFixtureParts({
+  includeData2Rels = true,
+  useWaeSuffix = false,
+} = {}) {
+  const data2File = useWaeSuffix ? 'data2_wae1.xml' : 'data2.xml'
+  const drawing2File = useWaeSuffix ? 'drawing2_wae1.xml' : 'drawing2.xml'
+  const pngImage2 = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1])
+  const pngOther = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 2])
+  const pngNested = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 3])
+
+  const presentationXml = `<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst>
+  <p:sldSz cx="9144000" cy="6858000"/>
+</p:presentation>`
+
+  const presentationRelsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>`
+
+  const masterXml = `<?xml version="1.0" encoding="UTF-8"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+             xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+</p:sldMaster>`
+
+  const layoutXml = `<?xml version="1.0" encoding="UTF-8"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+             xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree/></p:cSld>
+</p:sldLayout>`
+
+  const layoutRelsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>`
+
+  const slideXml = `<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+       xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram">
+  <p:cSld>
+    <p:spTree>
+      <p:pic>
+        <p:nvPicPr><p:cNvPr id="90" name="SlideCollidingPic"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+        <p:blipFill><a:blip r:embed="rId99"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>
+        <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm></p:spPr>
+      </p:pic>
+      <p:graphicFrame>
+        <p:nvGraphicFramePr><p:cNvPr id="10" name="SmartArt A"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+        <p:xfrm><a:off x="1000000" y="200000"/><a:ext cx="3600000" cy="2400000"/></p:xfrm>
+        <a:graphic>
+          <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram">
+            <dgm:relIds r:dm="rId10" r:lo="rId11" r:qs="rId12" r:cs="rId13"/>
+          </a:graphicData>
+        </a:graphic>
+      </p:graphicFrame>
+      <p:graphicFrame>
+        <p:nvGraphicFramePr><p:cNvPr id="20" name="SmartArt B"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+        <p:xfrm><a:off x="1000000" y="3000000"/><a:ext cx="3600000" cy="2400000"/></p:xfrm>
+        <a:graphic>
+          <a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram">
+            <dgm:relIds r:dm="rId20" r:lo="rId21" r:qs="rId22" r:cs="rId23"/>
+          </a:graphicData>
+        </a:graphic>
+      </p:graphicFrame>
+    </p:spTree>
+  </p:cSld>
+</p:sld>`
+
+  const slideRelsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  <Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/other.png"/>
+  <Relationship Id="rId10" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData" Target="../diagrams/data1.xml"/>
+  <Relationship Id="rId14" Type="http://schemas.microsoft.com/office/2007/relationships/diagramDrawing" Target="../diagrams/drawing1.xml"/>
+  <Relationship Id="rId20" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData" Target="../diagrams/${data2File}"/>
+</Relationships>`
+
+  const drawing1Xml = `<?xml version="1.0" encoding="UTF-8"?>
+<dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram"
+             xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+             xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+             xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <dsp:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="101" name="SmartArtA_Label"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1800000" cy="600000"/></a:xfrm></p:spPr>
+      <p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1600"/><a:t>SMARTART_A_TITLE</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+    <p:pic>
+      <p:nvPicPr><p:cNvPr id="102" name="SmartArtA_Pic"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+      <p:blipFill><a:blip r:embed="rId99"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>
+      <p:spPr><a:xfrm><a:off x="0" y="700000"/><a:ext cx="1200000" cy="1200000"/></a:xfrm></p:spPr>
+    </p:pic>
+    <p:grpSp>
+      <p:nvGrpSpPr><p:cNvPr id="103" name="NestedGroup"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr>
+        <a:xfrm>
+          <a:off x="1400000" y="700000"/><a:ext cx="1200000" cy="1200000"/>
+          <a:chOff x="0" y="0"/><a:chExt cx="1200000" cy="1200000"/>
+        </a:xfrm>
+      </p:grpSpPr>
+      <p:pic>
+        <p:nvPicPr><p:cNvPr id="104" name="NestedPic"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+        <p:blipFill><a:blip r:embed="rId100"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>
+        <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1200000" cy="1200000"/></a:xfrm></p:spPr>
+      </p:pic>
+    </p:grpSp>
+  </dsp:spTree>
+</dsp:drawing>`
+
+  const drawing1RelsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image2.png"/>
+  <Relationship Id="rId100" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/nested.png"/>
+</Relationships>`
+
+  const data1Xml = `<?xml version="1.0" encoding="UTF-8"?>
+<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"/>`
+
+  const data2Xml = `<?xml version="1.0" encoding="UTF-8"?>
+<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"
+               xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <dgm:extLst>
+    <a:ext uri="{C3380CC4-5D6E-409C-BE32-E72D297353CC}">
+      <dsp:dataModelExt xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" relId="rIdDraw2"/>
+    </a:ext>
+  </dgm:extLst>
+</dgm:dataModel>`
+
+  const data2RelsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdDraw2" Type="http://schemas.microsoft.com/office/2007/relationships/diagramDrawing" Target="${drawing2File}"/>
+</Relationships>`
+
+  const drawing2Xml = `<?xml version="1.0" encoding="UTF-8"?>
+<dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram"
+             xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+             xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <dsp:spTree>
+    <p:sp>
+      <p:nvSpPr><p:cNvPr id="201" name="SmartArtB_Label"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+      <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2400000" cy="600000"/></a:xfrm></p:spPr>
+      <p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1600"/><a:t>SMARTART_DATA_RELS_ONLY</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+  </dsp:spTree>
+</dsp:drawing>`
+
+  const diagramDrawings = new Map([
+    ['ppt/diagrams/data1.xml', data1Xml],
+    [`ppt/diagrams/${data2File}`, data2Xml],
+    ['ppt/diagrams/drawing1.xml', drawing1Xml],
+    [`ppt/diagrams/${drawing2File}`, drawing2Xml],
+  ])
+  const diagramRels = new Map([
+    ['ppt/diagrams/_rels/drawing1.xml.rels', drawing1RelsXml],
+  ])
+  if (includeData2Rels) {
+    diagramRels.set(`ppt/diagrams/_rels/${data2File}.rels`, data2RelsXml)
+  }
+
+  return {
+    contentTypes: '',
+    presentation: presentationXml,
+    presentationRels: presentationRelsXml,
+    slides: new Map([['ppt/slides/slide1.xml', slideXml]]),
+    slideRels: new Map([['ppt/slides/_rels/slide1.xml.rels', slideRelsXml]]),
+    slideLayouts: new Map([['ppt/slideLayouts/slideLayout1.xml', layoutXml]]),
+    slideLayoutRels: new Map([['ppt/slideLayouts/_rels/slideLayout1.xml.rels', layoutRelsXml]]),
+    slideMasters: new Map([['ppt/slideMasters/slideMaster1.xml', masterXml]]),
+    slideMasterRels: new Map(),
+    themes: new Map(),
+    themeOverrides: new Map(),
+    media: new Map([
+      ['ppt/media/image2.png', pngImage2],
+      ['ppt/media/other.png', pngOther],
+      ['ppt/media/nested.png', pngNested],
+    ]),
+    charts: new Map(),
+    chartRels: new Map(),
+    chartStyles: new Map(),
+    chartColors: new Map(),
+    diagramDrawings,
+    diagramRels,
+  }
+}
+
+async function buildSmartArtZipBuffer(options = {}) {
+  const parts = buildSmartArtFixtureParts(options)
+  const zip = new JSZip()
+  zip.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>')
+  zip.file('ppt/presentation.xml', parts.presentation)
+  zip.file('ppt/_rels/presentation.xml.rels', parts.presentationRels)
+  for (const [k, v] of parts.slides) {
+    zip.file(k, v)
+  }
+  for (const [k, v] of parts.slideRels) {
+    zip.file(k, v)
+  }
+  for (const [k, v] of parts.slideLayouts) {
+    zip.file(k, v)
+  }
+  for (const [k, v] of parts.slideLayoutRels) {
+    zip.file(k, v)
+  }
+  for (const [k, v] of parts.slideMasters) {
+    zip.file(k, v)
+  }
+  for (const [k, v] of parts.media) {
+    zip.file(k, v)
+  }
+  for (const [k, v] of parts.diagramDrawings) {
+    zip.file(k, v)
+  }
+  for (const [k, v] of parts.diagramRels) {
+    zip.file(k, v)
+  }
+  const bytes = await zip.generateAsync({ type: 'uint8array' })
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+}
+
+for (const [label, mod] of bundles) {
+  // Case 11: Dual SmartArt end-to-end via parseZip -> buildPresentation -> renderSlide (both lazySlides false/true)
+  for (const lazySlides of [false, true]) {
+    const zipBuffer = await buildSmartArtZipBuffer({ includeData2Rels: true, useWaeSuffix: false })
+    const parsedFiles = await mod.parseZip(zipBuffer)
+    assert.ok(
+      parsedFiles.diagramRels instanceof Map && parsedFiles.diagramRels.has('ppt/diagrams/_rels/drawing1.xml.rels'),
+      `${label}: parseZip must load ppt/diagrams/_rels/drawing1.xml.rels into diagramRels`,
+    )
+    assert.ok(
+      parsedFiles.diagramRels.has('ppt/diagrams/_rels/data2.xml.rels'),
+      `${label}: parseZip must load ppt/diagrams/_rels/data2.xml.rels into diagramRels`,
+    )
+
+    const pres = mod.buildPresentation(parsedFiles, { lazySlides })
+    const mediaUrlCache = new Map()
+    const { element: slideEl, dispose } = mod.renderSlide(pres, pres.slides[0], { mediaUrlCache })
+    try {
+      const fullText = collectAllText(slideEl)
+      assert.ok(
+        !fullText.includes('Missing image reference'),
+        `${label} (lazySlides=${lazySlides}): SmartArt drawing images must not show Missing image reference`,
+      )
+      assert.ok(
+        fullText.includes('SMARTART_DATA_RELS_ONLY'),
+        `${label} (lazySlides=${lazySlides}): SmartArt B linked via data2.xml.rels must render SMARTART_DATA_RELS_ONLY`,
+      )
+      const smartArtATitleMatches = fullText.match(/SMARTART_A_TITLE/g) || []
+      assert.equal(
+        smartArtATitleMatches.length,
+        1,
+        `${label} (lazySlides=${lazySlides}): SmartArt A must render exactly once without overwriting SmartArt B`,
+      )
+
+      const imgs = findAllByTag(slideEl, 'IMG')
+      assert.equal(
+        imgs.length,
+        3,
+        `${label} (lazySlides=${lazySlides}): expected 3 <img> elements (slide pic + SmartArt A pic + nested group pic), got ${imgs.length}`,
+      )
+      const otherUrl = mediaUrlCache.get('ppt/media/other.png')
+      const image2Url = mediaUrlCache.get('ppt/media/image2.png')
+      const nestedUrl = mediaUrlCache.get('ppt/media/nested.png')
+      assert.ok(otherUrl && image2Url && nestedUrl, `${label}: all three media entries must resolve to distinct URLs`)
+      assert.notEqual(image2Url, otherUrl, `${label}: image2.png and other.png must have distinct URLs`)
+      const imgSrcs = imgs.map((img) => img.src)
+      assert.ok(imgSrcs.includes(otherUrl), `${label}: slide-level rId99 must still resolve to other.png`)
+      assert.ok(imgSrcs.includes(image2Url), `${label}: SmartArt A rId99 must resolve to drawing1.xml.rels image2.png`)
+      assert.ok(imgSrcs.includes(nestedUrl), `${label}: nested p:grpSp inside SmartArt A must inherit partRels and resolve nested.png`)
+    } finally {
+      dispose()
+      for (const url of mediaUrlCache.values()) {
+        URL.revokeObjectURL(url)
+      }
+    }
+  }
+
+  // Case 12: Rust-cloned non-numeric suffix (data2_wae1.xml + data2_wae1.xml.rels -> drawing2_wae1.xml)
+  {
+    const zipBuffer = await buildSmartArtZipBuffer({ includeData2Rels: true, useWaeSuffix: true })
+    const parsedFiles = await mod.parseZip(zipBuffer)
+    const pres = mod.buildPresentation(parsedFiles)
+    const { element: slideEl, dispose } = mod.renderSlide(pres, pres.slides[0])
+    try {
+      const fullText = collectAllText(slideEl)
+      assert.ok(
+        fullText.includes('SMARTART_DATA_RELS_ONLY'),
+        `${label}: Rust-cloned data2_wae1.xml.rels must resolve drawing2_wae1.xml`,
+      )
+      assert.equal(
+        (fullText.match(/SMARTART_A_TITLE/g) || []).length,
+        1,
+        `${label}: SmartArt A must not duplicate onto cloned SmartArt B`,
+      )
+    } finally {
+      dispose()
+    }
+  }
+
+  // Case 13: Missing drawing2.xml & no data2.xml.rels must NOT hijack SmartArt A's drawing1.xml
+  {
+    const parts = buildSmartArtFixtureParts({ includeData2Rels: false, useWaeSuffix: false })
+    const pres = mod.buildPresentation(parts)
+    const { element: slideEl, dispose } = mod.renderSlide(pres, pres.slides[0])
+    try {
+      const fullText = collectAllText(slideEl)
+      assert.equal(
+        (fullText.match(/SMARTART_A_TITLE/g) || []).length,
+        1,
+        `${label}: unresolved SmartArt B must not hijack SmartArt A drawing1.xml`,
+      )
+      assert.ok(
+        !fullText.includes('SMARTART_DATA_RELS_ONLY'),
+        `${label}: missing data2.xml.rels should leave SmartArt B empty`,
+      )
+    } finally {
+      dispose()
+    }
+  }
+}
+
+console.log('pptx-renderer SmartArt diagramRels & partRels regression tests passed across node-esm, browser-esm, and cjs')
+
+}
