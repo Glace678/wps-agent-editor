@@ -292,15 +292,33 @@ async function runBooleanLiteralCoreSuite(): Promise<void> {
   }
 }
 
+interface FormulaParserErrorModule {
+  firstError(values: ArrayLike<unknown>): Error | null
+}
+
+function assertFirstErrorModule(label: string, errorMod: FormulaParserErrorModule): void {
+  const propagated = errorMod.firstError([1, 'ok', '#DIV/0!', '#N/A'])
+  assert.ok(propagated instanceof Error, `${label}: firstError returns Error instance`)
+  assert.equal(propagated.message, '#DIV/0!', `${label}: firstError preserves first Excel error`)
+  assert.equal(errorMod.firstError([1, 'hello', '#NOTANERROR']), null, `${label}: firstError returns null when no error`)
+}
+
 async function main(): Promise<void> {
   const cjsMod = require('@fortune-sheet/formula-parser') as { Parser: ParserCtor }
   const esmEntry = pathToFileURL(
     path.join(repoRoot, 'node_modules', '@fortune-sheet', 'formula-parser', 'es', 'index.js'),
   ).href
   const esmMod = (await import(esmEntry)) as { Parser: ParserCtor }
+  const cjsErrorMod = require('@fortune-sheet/formula-parser/lib/error') as FormulaParserErrorModule
+  const esmErrorEntry = pathToFileURL(
+    path.join(repoRoot, 'node_modules', '@fortune-sheet', 'formula-parser', 'es', 'error.js'),
+  ).href
+  const esmErrorMod = (await import(esmErrorEntry)) as FormulaParserErrorModule
 
   runParserSuite('cjs', cjsMod.Parser)
   runParserSuite('esm', esmMod.Parser)
+  assertFirstErrorModule('cjs', cjsErrorMod)
+  assertFirstErrorModule('esm', esmErrorMod)
   await runCoreAndRoundtripSuite()
   await runBooleanLiteralCoreSuite()
   console.log('excel formula error regression tests passed')
