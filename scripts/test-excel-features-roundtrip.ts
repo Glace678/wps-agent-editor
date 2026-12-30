@@ -4442,6 +4442,237 @@ async function assertUnmodeledOoxmlPartsPreservationRoundtrip() {
   assert.equal(budgetAssessment.atRiskCounts.tables, 1)
 }
 
+async function assertMixedDrawingSinglePartMergeRoundtrip(): Promise<void> {
+  const chartXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+    + '<c:chart><c:plotArea><c:barChart><c:barDir val="col"/></c:barChart></c:plotArea></c:chart>'
+    + '</c:chartSpace>'
+  const chartAnchorXml =
+    '<xdr:twoCellAnchor>'
+    + '<xdr:from><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>'
+    + '<xdr:to><xdr:col>10</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>12</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>'
+    + '<xdr:graphicFrame macro="">'
+    + '<xdr:nvGraphicFramePr><xdr:cNvPr id="1" name="Sales Bar Chart"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>'
+    + '<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>'
+    + '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+    + '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId2"/>'
+    + '</a:graphicData></a:graphic>'
+    + '</xdr:graphicFrame>'
+    + '<xdr:clientData/>'
+    + '</xdr:twoCellAnchor>'
+
+  // Build mixed fixture: 1 PNG raster image (<xdr:pic>) + 1 column chart (<xdr:graphicFrame>) on Sheet1.
+  const mixedWb = new ExcelJS.Workbook()
+  const mixedSheet = mixedWb.addWorksheet('Dashboard')
+  mixedSheet.getCell('A1').value = 'Quarter'
+  mixedSheet.getCell('B1').value = 'Revenue'
+  mixedSheet.getCell('A2').value = 'Q1'
+  mixedSheet.getCell('B2').value = 120
+  const imgId = mixedWb.addImage({ extension: 'png', base64: PNG_1X1_BASE64 })
+  mixedSheet.addImage(imgId, 'A4:C7')
+
+  const mixedRawBuf = await mixedWb.xlsx.writeBuffer()
+  const mixedZip = await JSZip.loadAsync(mixedRawBuf)
+  const rawDrawing1 = await mixedZip.file('xl/drawings/drawing1.xml')!.async('string')
+  mixedZip.file(
+    'xl/drawings/drawing1.xml',
+    rawDrawing1.replace('</xdr:wsDr>', `${chartAnchorXml}</xdr:wsDr>`),
+  )
+  const rawDrawing1Rels = await mixedZip.file('xl/drawings/_rels/drawing1.xml.rels')!.async('string')
+  mixedZip.file(
+    'xl/drawings/_rels/drawing1.xml.rels',
+    rawDrawing1Rels.replace(
+      '</Relationships>',
+      '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/></Relationships>',
+    ),
+  )
+  mixedZip.file('xl/charts/chart1.xml', chartXml)
+  const mixedCt = await mixedZip.file('[Content_Types].xml')!.async('string')
+  mixedZip.file(
+    '[Content_Types].xml',
+    mixedCt.replace(
+      '</Types>',
+      '<Override PartName="/xl/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/></Types>',
+    ),
+  )
+  const mixedFixtureBuffer = await mixedZip.generateAsync({ type: 'arraybuffer' })
+
+  // Case 1: Mixed image + chart -> import -> edit cell -> export -> single drawing1.xml with no duplicate pic.
+  const importedMixed = await xlsxBufferToSheetsWithMetadata(mixedFixtureBuffer)
+  assert.equal(importedMixed.counts.embeddedCharts, 1)
+  assert.equal(importedMixed.sheets[0].images?.length, 1)
+
+  const editedCell = importedMixed.sheets[0].celldata?.find((cell) => cell.r === 1 && cell.c === 1)
+  assert.ok(editedCell?.v)
+  editedCell.v.v = 180
+  editedCell.v.m = '180'
+
+  const mixedExport = await sheetsToXlsxBufferWithReport(importedMixed.sheets, {
+    workbookMetadata: importedMixed.workbookMetadata,
+  })
+  assert.equal(mixedExport.preservationReport.canPreserveLosslessly, true)
+
+  const exportedMixedZip = await JSZip.loadAsync(mixedExport.buffer)
+  const exportedSheet1Xml = await exportedMixedZip.file('xl/worksheets/sheet1.xml')!.async('string')
+  const exportedSheet1Rels = await exportedMixedZip.file('xl/worksheets/_rels/sheet1.xml.rels')!.async('string')
+  const exportedDrawing1Xml = await exportedMixedZip.file('xl/drawings/drawing1.xml')!.async('string')
+  const exportedDrawing1Rels = await exportedMixedZip.file('xl/drawings/_rels/drawing1.xml.rels')!.async('string')
+  const exportedContentTypes = await exportedMixedZip.file('[Content_Types].xml')!.async('string')
+
+  const sheet1DrawingTags = exportedSheet1Xml.match(/<(?:[A-Za-z_][\w.-]*:)?drawing\b[^>]*\/?>/gi) ?? []
+  assert.equal(sheet1DrawingTags.length, 1, 'sheet1.xml must contain exactly 1 <drawing> tag')
+  const sheet1DrawingRels = exportedSheet1Rels.match(/Type="[^"]*\/drawing"/gi) ?? []
+  assert.equal(sheet1DrawingRels.length, 1, 'sheet1.xml.rels must contain exactly 1 drawing relationship')
+  assert.ok(exportedMixedZip.file('xl/drawings/drawing1.xml'), 'drawing1.xml must exist')
+  assert.equal(exportedMixedZip.file('xl/drawings/drawing2.xml'), null, 'drawing2.xml must not be created')
+  assert.equal(
+    exportedContentTypes.includes('/xl/drawings/drawing2.xml'),
+    false,
+    '[Content_Types].xml must not contain dangling drawing2.xml Override',
+  )
+
+  const picTags = exportedDrawing1Xml.match(/<(?:[A-Za-z_][\w.-]*:)?pic\b/gi) ?? []
+  const graphicFrameTags = exportedDrawing1Xml.match(/<(?:[A-Za-z_][\w.-]*:)?graphicFrame\b/gi) ?? []
+  assert.equal(picTags.length, 1, 'drawing1.xml must contain exactly 1 <pic>')
+  assert.equal(graphicFrameTags.length, 1, 'drawing1.xml must contain exactly 1 <graphicFrame>')
+  assert.match(exportedDrawing1Rels, /Target="\.\.\/media\/[^"]+"/)
+  assert.match(exportedDrawing1Rels, /Target="\.\.\/charts\/chart1\.xml"/)
+
+  const cNvPrIds = [...exportedDrawing1Xml.matchAll(/<(?:[A-Za-z_][\w.-]*:)?cNvPr\b[^>]*\bid="(\d+)"/gi)]
+    .map((m) => m[1])
+  assert.equal(new Set(cNvPrIds).size, cNvPrIds.length, 'cNvPr ids inside merged drawing1.xml must be unique')
+
+  const reimportedMixed = await xlsxBufferToSheetsWithMetadata(mixedExport.buffer)
+  assert.equal(reimportedMixed.sheets[0].images?.length, 1)
+  assert.equal(reimportedMixed.counts.embeddedCharts, 1)
+
+  // Case 2: Mixed sheet after deleting all raster images -> export must NOT resurrect <xdr:pic>.
+  const deletedImageSheets = importedMixed.sheets.map((sheet, idx) => {
+    if (idx === 0) {
+      return { ...sheet, images: [] }
+    }
+    return sheet
+  })
+  const deletedImgExport = await sheetsToXlsxBufferWithReport(deletedImageSheets, {
+    workbookMetadata: importedMixed.workbookMetadata,
+  })
+  const deletedImgZip = await JSZip.loadAsync(deletedImgExport.buffer)
+  const deletedSheet1Xml = await deletedImgZip.file('xl/worksheets/sheet1.xml')!.async('string')
+  const deletedDrawing1Xml = await deletedImgZip.file('xl/drawings/drawing1.xml')!.async('string')
+  const deletedSheet1DrawingTags = deletedSheet1Xml.match(/<(?:[A-Za-z_][\w.-]*:)?drawing\b[^>]*\/?>/gi) ?? []
+  assert.equal(deletedSheet1DrawingTags.length, 1, 'sheet1.xml after image deletion must have 1 <drawing>')
+  assert.equal(
+    (deletedDrawing1Xml.match(/<(?:[A-Za-z_][\w.-]*:)?pic\b/gi) ?? []).length,
+    0,
+    'drawing1.xml after image deletion must not contain <pic>',
+  )
+  assert.equal(
+    (deletedDrawing1Xml.match(/<(?:[A-Za-z_][\w.-]*:)?graphicFrame\b/gi) ?? []).length,
+    1,
+    'drawing1.xml after image deletion must retain <graphicFrame>',
+  )
+
+  // Case 3: Pure chart worksheet -> add 1 image in editor -> export merges into single drawing1.xml.
+  const pureChartWb = new ExcelJS.Workbook()
+  const pureChartSheet = pureChartWb.addWorksheet('ChartOnly')
+  pureChartSheet.getCell('A1').value = 'Metric'
+  pureChartSheet.getCell('B1').value = 42
+  const pureChartRawBuf = await pureChartWb.xlsx.writeBuffer()
+  const pureChartZip = await JSZip.loadAsync(pureChartRawBuf)
+  pureChartZip.file(
+    'xl/drawings/drawing1.xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+    + chartAnchorXml.replace('r:id="rId2"', 'r:id="rId1"')
+    + '</xdr:wsDr>',
+  )
+  pureChartZip.file(
+    'xl/drawings/_rels/drawing1.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/>'
+    + '</Relationships>',
+  )
+  pureChartZip.file('xl/charts/chart1.xml', chartXml)
+  let pureChartSheet1Xml = await pureChartZip.file('xl/worksheets/sheet1.xml')!.async('string')
+  if (!pureChartSheet1Xml.includes('xmlns:r=')) {
+    pureChartSheet1Xml = pureChartSheet1Xml.replace(
+      '<worksheet ',
+      '<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ',
+    )
+  }
+  pureChartZip.file(
+    'xl/worksheets/sheet1.xml',
+    pureChartSheet1Xml.replace('</worksheet>', '<drawing r:id="rId1"/></worksheet>'),
+  )
+  pureChartZip.file(
+    'xl/worksheets/_rels/sheet1.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>'
+    + '</Relationships>',
+  )
+  const pureChartCt = await pureChartZip.file('[Content_Types].xml')!.async('string')
+  pureChartZip.file(
+    '[Content_Types].xml',
+    pureChartCt.replace(
+      '</Types>',
+      '<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>'
+      + '<Override PartName="/xl/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>'
+      + '</Types>',
+    ),
+  )
+  const pureChartBuffer = await pureChartZip.generateAsync({ type: 'arraybuffer' })
+
+  const importedPureChart = await xlsxBufferToSheetsWithMetadata(pureChartBuffer)
+  assert.equal(importedPureChart.counts.embeddedCharts, 1)
+  assert.equal(importedPureChart.sheets[0].images?.length ?? 0, 0)
+
+  const addedImageSheets = importedPureChart.sheets.map((sheet, idx) => {
+    if (idx === 0) {
+      return {
+        ...sheet,
+        images: [
+          {
+            id: 'img_added_1',
+            left: 16,
+            top: 40,
+            width: 80,
+            height: 60,
+            src: `data:image/png;base64,${PNG_1X1_BASE64}`,
+          },
+        ],
+      }
+    }
+    return sheet
+  })
+  const addedImgExport = await sheetsToXlsxBufferWithReport(addedImageSheets, {
+    workbookMetadata: importedPureChart.workbookMetadata,
+  })
+  const addedImgZip = await JSZip.loadAsync(addedImgExport.buffer)
+  const addedSheet1Xml = await addedImgZip.file('xl/worksheets/sheet1.xml')!.async('string')
+  const addedSheet1Rels = await addedImgZip.file('xl/worksheets/_rels/sheet1.xml.rels')!.async('string')
+  const addedDrawing1Xml = await addedImgZip.file('xl/drawings/drawing1.xml')!.async('string')
+  const addedDrawing1Rels = await addedImgZip.file('xl/drawings/_rels/drawing1.xml.rels')!.async('string')
+
+  assert.equal(
+    (addedSheet1Xml.match(/<(?:[A-Za-z_][\w.-]*:)?drawing\b[^>]*\/?>/gi) ?? []).length,
+    1,
+    'pure chart sheet after adding image must have 1 <drawing>',
+  )
+  assert.equal(
+    (addedSheet1Rels.match(/Type="[^"]*\/drawing"/gi) ?? []).length,
+    1,
+    'pure chart sheet after adding image must have 1 drawing rel',
+  )
+  assert.equal(addedImgZip.file('xl/drawings/drawing2.xml'), null, 'drawing2.xml must not exist after adding image')
+  assert.equal((addedDrawing1Xml.match(/<(?:[A-Za-z_][\w.-]*:)?pic\b/gi) ?? []).length, 1)
+  assert.equal((addedDrawing1Xml.match(/<(?:[A-Za-z_][\w.-]*:)?graphicFrame\b/gi) ?? []).length, 1)
+  assert.match(addedDrawing1Rels, /Target="\.\.\/media\/[^"]+"/)
+  assert.match(addedDrawing1Rels, /Target="\.\.\/charts\/chart1\.xml"/)
+}
+
 async function assertWorkerUtf8TransferAndDeferredCacheRoundtrip(
   sourceBuffer: ArrayBuffer,
 ): Promise<void> {
@@ -4520,6 +4751,7 @@ async function main() {
   await assertHyperlinkTooltipsNativeLinksFormulasAndRichText()
   await assertPageSetupAndHeaderFooterRoundtrip()
   await assertUnmodeledOoxmlPartsPreservationRoundtrip()
+  await assertMixedDrawingSinglePartMergeRoundtrip()
   await assertWorkerUtf8TransferAndDeferredCacheRoundtrip(sourceBuffer)
   console.log('Excel features round-trip passed')
 }
