@@ -110,6 +110,7 @@ import {
   inspectAndValidateXlsxZipArchive,
   type XlsxArchiveScanInfo,
 } from './xlsx-zip-validate'
+import { parseXmlAttributes } from './xlsx-xml'
 export { DEFAULT_SPREADSHEET_FONT } from './xlsx-cell-formats'
 export { DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-cell-formats'
 export { csvBufferToSheets } from './xlsx-csv'
@@ -594,6 +595,85 @@ async function extractEmptyStringFormulaCells(
   return result
 }
 
+function parseNonNegativeSheetInt(value: string | undefined): number | undefined {
+  if (value === undefined) {
+    return undefined
+  }
+  const trimmed = value.trim()
+  if (!/^\d+$/.test(trimmed)) {
+    return undefined
+  }
+  const parsed = Number.parseInt(trimmed, 10)
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    return undefined
+  }
+  return parsed
+}
+
+function resolveImportedActiveSheetIndex(
+  rawActiveTab: number | undefined,
+  rawWorkbookXml: string | undefined,
+  worksheets: readonly ExcelJS.Worksheet[],
+  isHiddenWorksheet: (ws: ExcelJS.Worksheet) => boolean,
+): number {
+  const firstVisibleSheetIndex = worksheets.findIndex((ws) => !isHiddenWorksheet(ws))
+  const fallbackIndex = firstVisibleSheetIndex >= 0 ? firstVisibleSheetIndex : 0
+  if (typeof rawActiveTab !== 'number' || !Number.isInteger(rawActiveTab) || rawActiveTab < 0) {
+    return fallbackIndex
+  }
+
+  let mappedIndex: number | undefined = rawActiveTab
+  if (rawWorkbookXml) {
+    const sheetsContainerMatch = /<(?:[A-Za-z_][\w.-]*:)?sheets\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?sheets>/i.exec(rawWorkbookXml)
+    const sheetsBody = sheetsContainerMatch ? sheetsContainerMatch[1] : rawWorkbookXml
+    const sheetPattern = /<(?:[A-Za-z_][\w.-]*:)?sheet\b([^>]*?)\/?>/gi
+    const rawSheets: Array<{ sheetId?: number; name?: string }> = []
+    let sheetMatch: RegExpExecArray | null
+    while ((sheetMatch = sheetPattern.exec(sheetsBody)) !== null) {
+      const attrs = parseXmlAttributes(sheetMatch[1] ?? '')
+      rawSheets.push({
+        sheetId: parseNonNegativeSheetInt(attrs.sheetId),
+        name: attrs.name,
+      })
+    }
+    if (rawSheets.length > 0) {
+      const claimedWorksheets = new Set<number>()
+      mappedIndex = undefined
+      for (let ordinal = 0; ordinal < rawSheets.length; ordinal += 1) {
+        const raw = rawSheets[ordinal]
+        let matchedIndex = -1
+        if (raw.sheetId !== undefined) {
+          matchedIndex = worksheets.findIndex(
+            (ws, idx) => !claimedWorksheets.has(idx) && ws.id === raw.sheetId,
+          )
+        }
+        if (matchedIndex < 0 && raw.name !== undefined) {
+          matchedIndex = worksheets.findIndex(
+            (ws, idx) => !claimedWorksheets.has(idx) && ws.name === raw.name,
+          )
+        }
+        if (matchedIndex >= 0) {
+          claimedWorksheets.add(matchedIndex)
+          if (ordinal === rawActiveTab) {
+            mappedIndex = matchedIndex
+            break
+          }
+        }
+      }
+    }
+  }
+
+  if (
+    mappedIndex !== undefined
+    && mappedIndex >= 0
+    && mappedIndex < worksheets.length
+    && !isHiddenWorksheet(worksheets[mappedIndex])
+  ) {
+    return mappedIndex
+  }
+  return fallbackIndex
+}
+
 async function loadValidatedXlsxBufferToSheets(
   buffer: ArrayBuffer,
   archiveInfo?: XlsxArchiveScanInfo,
@@ -723,17 +803,14 @@ async function loadValidatedXlsxBufferToSheets(
     uniqueSheetName(styledSheet.name, index, usedSheetNames))
   const isHiddenWorksheet = (ws: ExcelJS.Worksheet): boolean =>
     ws.state === 'hidden' || ws.state === 'veryHidden'
+  const rawWorkbookXml = getRawWorkbookXml()
   const rawActiveTab = styledWorkbook.views?.[0]?.activeTab
-  const firstVisibleSheetIndex = styledWorkbook.worksheets.findIndex((ws) => !isHiddenWorksheet(ws))
-  const activeSheetIndex = (
-    typeof rawActiveTab === 'number'
-    && Number.isInteger(rawActiveTab)
-    && rawActiveTab >= 0
-    && rawActiveTab < styledWorkbook.worksheets.length
-    && !isHiddenWorksheet(styledWorkbook.worksheets[rawActiveTab])
+  const activeSheetIndex = resolveImportedActiveSheetIndex(
+    rawActiveTab,
+    rawWorkbookXml,
+    styledWorkbook.worksheets,
+    isHiddenWorksheet,
   )
-    ? rawActiveTab
-    : (firstVisibleSheetIndex >= 0 ? firstVisibleSheetIndex : 0)
   const pendingUndefinedFormulas: Array<{
     order: number
     r: number
@@ -748,7 +825,7 @@ async function loadValidatedXlsxBufferToSheets(
     excelSheetId: styledSheet.id,
     rawName: styledSheet.name,
   }))
-  const definedNames = extractXlsxDefinedNames(getRawWorkbookXml(), styledWorkbook, sheetIdentities)
+  const definedNames = extractXlsxDefinedNames(rawWorkbookXml, styledWorkbook, sheetIdentities)
   const sheets = styledWorkbook.worksheets.map((styledSheet, order) => {
     const sheetId = sheetIdentities[order].id
     const celldata: NonNullable<Sheet['celldata']> = []

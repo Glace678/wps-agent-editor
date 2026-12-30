@@ -979,6 +979,132 @@ function patchContentTypesXml(
   return contentTypesXml.replace(closeRe, (closeTag) => `${insertions.join('')}${closeTag}`)
 }
 
+interface CombinedSheetTagEntry {
+  tag: string
+  worksheetIndex: number | undefined
+}
+
+function hasOrdinalShift(worksheetIndexToFinalOrdinal: ReadonlyMap<number, number>): boolean {
+  for (const [worksheetIndex, finalOrdinal] of worksheetIndexToFinalOrdinal.entries()) {
+    if (worksheetIndex !== finalOrdinal) {
+      return true
+    }
+  }
+  return false
+}
+
+export function remapDefinedNamesLocalSheetIds(
+  workbookXml: string,
+  worksheetIndexToFinalOrdinal: ReadonlyMap<number, number>,
+): string {
+  if (!hasOrdinalShift(worksheetIndexToFinalOrdinal)) {
+    return workbookXml
+  }
+  const definedNamesContainerRe = /(<(?:[A-Za-z_][\w.-]*:)?definedNames\b[^>]*>)([\s\S]*?)(<\/(?:[A-Za-z_][\w.-]*:)?definedNames>)/i
+  const containerMatch = definedNamesContainerRe.exec(workbookXml)
+  if (!containerMatch) {
+    return workbookXml
+  }
+
+  const openTag = containerMatch[1]
+  const innerXml = containerMatch[2]
+  const closeTag = containerMatch[3]
+
+  const definedNameOpenTagRe = /<((?:[A-Za-z_][\w.-]*:)?definedName\b)([^>]*?)(\/?)>/gi
+  const localSheetIdAttrRe = /\b(localSheetId\s*=\s*)(["'])(\d+)\2/i
+
+  let changed = false
+  const updatedInnerXml = innerXml.replace(
+    definedNameOpenTagRe,
+    (fullTag: string, tagName: string, attrText: string, selfClose: string) => {
+      if (!attrText) {
+        return fullTag
+      }
+      const updatedAttrText = attrText.replace(
+        localSheetIdAttrRe,
+        (fullAttr: string, prefix: string, quote: string, digits: string) => {
+          const oldIndex = Number.parseInt(digits, 10)
+          if (!Number.isSafeInteger(oldIndex) || oldIndex < 0) {
+            return fullAttr
+          }
+          const newOrdinal = worksheetIndexToFinalOrdinal.get(oldIndex)
+          if (newOrdinal === undefined || newOrdinal === oldIndex) {
+            return fullAttr
+          }
+          changed = true
+          return `${prefix}${quote}${newOrdinal}${quote}`
+        },
+      )
+      if (updatedAttrText === attrText) {
+        return fullTag
+      }
+      return `<${tagName}${updatedAttrText}${selfClose}>`
+    },
+  )
+
+  if (!changed) {
+    return workbookXml
+  }
+  const replacement = `${openTag}${updatedInnerXml}${closeTag}`
+  return workbookXml.replace(definedNamesContainerRe, () => replacement)
+}
+
+export function remapWorkbookViewsSheetOrdinals(
+  workbookXml: string,
+  worksheetIndexToFinalOrdinal: ReadonlyMap<number, number>,
+): string {
+  if (!hasOrdinalShift(worksheetIndexToFinalOrdinal)) {
+    return workbookXml
+  }
+  const bookViewsContainerRe = /(<(?:[A-Za-z_][\w.-]*:)?bookViews\b[^>]*>)([\s\S]*?)(<\/(?:[A-Za-z_][\w.-]*:)?bookViews>)/i
+  const containerMatch = bookViewsContainerRe.exec(workbookXml)
+  if (!containerMatch) {
+    return workbookXml
+  }
+
+  const openTag = containerMatch[1]
+  const innerXml = containerMatch[2]
+  const closeTag = containerMatch[3]
+
+  const workbookViewTagRe = /<((?:[A-Za-z_][\w.-]*:)?workbookView\b)([^>]*?)(\/?)>/gi
+  const viewOrdinalAttrRe = /\b((?:activeTab|firstSheet)\s*=\s*)(["'])(\d+)\2/gi
+
+  let changed = false
+  const updatedInnerXml = innerXml.replace(
+    workbookViewTagRe,
+    (fullTag: string, tagName: string, attrText: string, selfClose: string) => {
+      if (!attrText) {
+        return fullTag
+      }
+      const updatedAttrText = attrText.replace(
+        viewOrdinalAttrRe,
+        (fullAttr: string, prefix: string, quote: string, digits: string) => {
+          const oldIndex = Number.parseInt(digits, 10)
+          if (!Number.isSafeInteger(oldIndex) || oldIndex < 0) {
+            return fullAttr
+          }
+          const newOrdinal = worksheetIndexToFinalOrdinal.get(oldIndex)
+          if (newOrdinal === undefined || newOrdinal === oldIndex) {
+            return fullAttr
+          }
+          changed = true
+          return `${prefix}${quote}${newOrdinal}${quote}`
+        },
+      )
+      if (updatedAttrText === attrText) {
+        return fullTag
+      }
+      return `<${tagName}${updatedAttrText}${selfClose}>`
+    },
+  )
+
+  if (!changed) {
+    return workbookXml
+  }
+  const replacement = `${openTag}${updatedInnerXml}${closeTag}`
+  return workbookXml.replace(bookViewsContainerRe, () => replacement)
+}
+
 function insertChartsheetsIntoWorkbookXml(
   workbookXml: string,
   chartsheets: readonly PreservedChartsheetEntry[],
@@ -997,13 +1123,16 @@ function insertChartsheetsIntoWorkbookXml(
   const innerXml = containerMatch[2]
   const closeTag = containerMatch[3]
 
-  const existingTags: string[] = []
+  const existingTags: CombinedSheetTagEntry[] = []
   const usedSheetIds = new Set<number>()
   let maxSheetId = 0
   const sheetTagRe = /<(?:[A-Za-z_][\w.-]*:)?sheet\b([^>]*?)\/>/gi
   let match: RegExpExecArray | null
   while ((match = sheetTagRe.exec(innerXml)) !== null) {
-    existingTags.push(match[0])
+    existingTags.push({
+      tag: match[0],
+      worksheetIndex: existingTags.length,
+    })
     const attrs = parseXmlAttributes(match[1] ?? '')
     const sid = parsePositiveInt(attrs.sheetId)
     if (sid !== undefined) {
@@ -1015,7 +1144,8 @@ function insertChartsheetsIntoWorkbookXml(
   }
 
   const sortedChartsheets = [...chartsheets].sort((a, b) => a.originalOrdinal - b.originalOrdinal)
-  const combinedTags = [...existingTags]
+  const combinedTags: CombinedSheetTagEntry[] = [...existingTags]
+  let insertedCount = 0
 
   for (const cs of sortedChartsheets) {
     const mappedRelId = workbookRelIdMap.get(cs.relId)
@@ -1042,11 +1172,36 @@ function insertChartsheetsIntoWorkbookXml(
     attrs.push(`r:id="${escapeXmlAttr(mappedRelId)}"`)
     const tag = `<sheet ${attrs.join(' ')}/>`
     const insertIndex = Math.min(Math.max(0, cs.originalOrdinal), combinedTags.length)
-    combinedTags.splice(insertIndex, 0, tag)
+    combinedTags.splice(insertIndex, 0, {
+      tag,
+      worksheetIndex: undefined,
+    })
+    insertedCount += 1
   }
 
-  const replacement = `${openTag}${combinedTags.join('')}${closeTag}`
-  return workbookXml.replace(sheetsContainerRe, () => replacement)
+  if (insertedCount === 0) {
+    return workbookXml
+  }
+
+  const worksheetIndexToFinalOrdinal = new Map<number, number>()
+  let hasShiftedOrdinal = false
+  for (let finalOrdinal = 0; finalOrdinal < combinedTags.length; finalOrdinal += 1) {
+    const entry = combinedTags[finalOrdinal]
+    if (entry.worksheetIndex !== undefined) {
+      worksheetIndexToFinalOrdinal.set(entry.worksheetIndex, finalOrdinal)
+      if (finalOrdinal !== entry.worksheetIndex) {
+        hasShiftedOrdinal = true
+      }
+    }
+  }
+
+  const replacement = `${openTag}${combinedTags.map((entry) => entry.tag).join('')}${closeTag}`
+  let updatedWorkbookXml = workbookXml.replace(sheetsContainerRe, () => replacement)
+  if (hasShiftedOrdinal) {
+    updatedWorkbookXml = remapDefinedNamesLocalSheetIds(updatedWorkbookXml, worksheetIndexToFinalOrdinal)
+    updatedWorkbookXml = remapWorkbookViewsSheetOrdinals(updatedWorkbookXml, worksheetIndexToFinalOrdinal)
+  }
+  return updatedWorkbookXml
 }
 
 /**

@@ -60,6 +60,10 @@ import {
   collectFortuneConditionalFormats,
 } from '../src/lightweight-office/utils/xlsx-conditional-format'
 import {
+  remapDefinedNamesLocalSheetIds,
+  remapWorkbookViewsSheetOrdinals,
+} from '../src/lightweight-office/utils/xlsx-preserved-parts'
+import {
   setExcelCellValue,
   setExcelCellsBatch,
 } from '../src/lightweight-office/agent/excel-document-ops'
@@ -4490,6 +4494,308 @@ async function assertWorkerUtf8TransferAndDeferredCacheRoundtrip(
   clearWorkbookSheetsCache()
 }
 
+async function assertChartsheetWorkbookOrdinalRemapRoundtrip(): Promise<void> {
+  const extractSheetNamesFromWorkbookXml = (workbookXml: string): string[] => {
+    const names: string[] = []
+    const sheetsMatch = /<sheets\b[^>]*>([\s\S]*?)<\/sheets>/i.exec(workbookXml)
+    if (!sheetsMatch) {
+      return names
+    }
+    const tagRe = /<sheet\b([^>]*?)\/>/gi
+    let match: RegExpExecArray | null
+    while ((match = tagRe.exec(sheetsMatch[1])) !== null) {
+      const nameMatch = /\bname="([^"]*)"/i.exec(match[1] ?? '')
+      if (nameMatch) {
+        names.push(nameMatch[1])
+      }
+    }
+    return names
+  }
+
+  const extractDefinedNameLocalSheetId = (
+    workbookXml: string,
+    targetName: string,
+  ): string | null | undefined => {
+    const containerMatch = /<definedNames\b[^>]*>([\s\S]*?)<\/definedNames>/i.exec(workbookXml)
+    if (!containerMatch) {
+      return undefined
+    }
+    const itemRe = /<definedName\b([^>]*)>([\s\S]*?)<\/definedName>/gi
+    let match: RegExpExecArray | null
+    while ((match = itemRe.exec(containerMatch[1])) !== null) {
+      const attrs = match[1] ?? ''
+      const nameMatch = /\bname="([^"]*)"/i.exec(attrs)
+      if (nameMatch && nameMatch[1] === targetName) {
+        const localMatch = /\blocalSheetId="(\d+)"/i.exec(attrs)
+        return localMatch ? localMatch[1] : null
+      }
+    }
+    return undefined
+  }
+
+  const hasDefinedNameEntry = (workbookXml: string, targetName: string): boolean => {
+    const containerMatch = /<definedNames\b[^>]*>([\s\S]*?)<\/definedNames>/i.exec(workbookXml)
+    if (!containerMatch) {
+      return false
+    }
+    const itemRe = /<definedName\b([^>]*)>([\s\S]*?)<\/definedName>/gi
+    let match: RegExpExecArray | null
+    while ((match = itemRe.exec(containerMatch[1])) !== null) {
+      const nameMatch = /\bname="([^"]*)"/i.exec(match[1] ?? '')
+      if (nameMatch && nameMatch[1] === targetName) {
+        return true
+      }
+    }
+    return false
+  }
+
+  const extractWorkbookViewAttr = (
+    workbookXml: string,
+    attrName: 'activeTab' | 'firstSheet',
+  ): string | undefined => {
+    const bookViewsMatch = /<bookViews\b[^>]*>([\s\S]*?)<\/bookViews>/i.exec(workbookXml)
+    if (!bookViewsMatch) {
+      return undefined
+    }
+    const viewMatch = /<workbookView\b([^>]*?)\/?>/i.exec(bookViewsMatch[1])
+    if (!viewMatch) {
+      return undefined
+    }
+    const attrRe = new RegExp(`\\b${attrName}="(\\d+)"`, 'i')
+    const attrMatch = attrRe.exec(viewMatch[1] ?? '')
+    return attrMatch ? attrMatch[1] : undefined
+  }
+
+  const buildChartsheetFixtureBuffer = async (params: {
+    worksheetNames: readonly string[]
+    chartsheets: ReadonlyArray<{ name: string; ordinal: number; sheetId: number; partIndex: number }>
+    activeTab: number
+    firstSheet?: number
+    definedNamesXml: string
+    autoFilterSheetName?: string
+  }): Promise<ArrayBuffer> => {
+    const wb = new ExcelJS.Workbook()
+    for (const wsName of params.worksheetNames) {
+      const ws = wb.addWorksheet(wsName)
+      ws.getCell('A1').value = `${wsName}-Header`
+      ws.getCell('B1').value = 'Value'
+      ws.getCell('A2').value = 'Row1'
+      ws.getCell('B2').value = 42
+      if (params.autoFilterSheetName === wsName) {
+        ws.autoFilter = 'A1:B2'
+        ws.pageSetup.printArea = 'A1:B2'
+      }
+    }
+    wb.views = [{
+      x: 0,
+      y: 0,
+      width: 12000,
+      height: 24000,
+      firstSheet: params.firstSheet ?? 0,
+      activeTab: params.activeTab,
+      visibility: 'visible',
+    }]
+
+    const rawBuf = await wb.xlsx.writeBuffer()
+    const zip = await JSZip.loadAsync(rawBuf)
+
+    let workbookRelsXml = await zip.file('xl/_rels/workbook.xml.rels')!.async('string')
+    let contentTypesXml = await zip.file('[Content_Types].xml')!.async('string')
+    let workbookXml = await zip.file('xl/workbook.xml')!.async('string')
+
+    const existingSheetsMatch = /(<sheets\b[^>]*>)([\s\S]*?)(<\/sheets>)/i.exec(workbookXml)
+    assert.ok(existingSheetsMatch)
+    const sheetTags: string[] = []
+    const tagRe = /<sheet\b[^>]*?\/>/gi
+    let tagMatch: RegExpExecArray | null
+    while ((tagMatch = tagRe.exec(existingSheetsMatch[2])) !== null) {
+      sheetTags.push(tagMatch[0])
+    }
+
+    const sortedChartsheets = [...params.chartsheets].sort((a, b) => a.ordinal - b.ordinal)
+    for (const cs of sortedChartsheets) {
+      const partPath = `xl/chartsheets/sheet${cs.partIndex}.xml`
+      const relId = `rIdChart${cs.partIndex}`
+      zip.file(
+        partPath,
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        + '<chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        + '<sheetViews><sheetView workbookViewId="0"/></sheetViews>'
+        + '</chartsheet>',
+      )
+      workbookRelsXml = workbookRelsXml.replace(
+        '</Relationships>',
+        `<Relationship Id="${relId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/sheet${cs.partIndex}.xml"/></Relationships>`,
+      )
+      contentTypesXml = contentTypesXml.replace(
+        '</Types>',
+        `<Override PartName="/${partPath}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml"/></Types>`,
+      )
+      const insertAt = Math.min(Math.max(0, cs.ordinal), sheetTags.length)
+      sheetTags.splice(insertAt, 0, `<sheet name="${cs.name}" sheetId="${cs.sheetId}" r:id="${relId}"/>`)
+    }
+
+    workbookXml = workbookXml.replace(
+      /(<sheets\b[^>]*>)([\s\S]*?)(<\/sheets>)/i,
+      () => `${existingSheetsMatch[1]}${sheetTags.join('')}${existingSheetsMatch[3]}`,
+    )
+
+    // Ensure ExcelJS-emitted _xlnm.Print_Area uses the final workbook ordinal too.
+    if (params.autoFilterSheetName) {
+      const finalTargetOrdinal = sheetTags.findIndex((tag) => tag.includes(`name="${params.autoFilterSheetName}"`))
+      assert.ok(finalTargetOrdinal >= 0)
+      workbookXml = workbookXml.replace(
+        /(<definedName\b[^>]*name="_xlnm\.Print_Area"[^>]*localSheetId=")\d+(")/i,
+        `$1${finalTargetOrdinal}$2`,
+      )
+    }
+
+    if (/<definedNames\b[^>]*>[\s\S]*?<\/definedNames>/i.test(workbookXml)) {
+      workbookXml = workbookXml.replace(
+        /<\/definedNames>/i,
+        `${params.definedNamesXml}</definedNames>`,
+      )
+    } else {
+      workbookXml = workbookXml.replace(
+        /<\/sheets>/i,
+        `</sheets><definedNames>${params.definedNamesXml}</definedNames>`,
+      )
+    }
+
+    zip.file('xl/_rels/workbook.xml.rels', workbookRelsXml)
+    zip.file('[Content_Types].xml', contentTypesXml)
+    zip.file('xl/workbook.xml', workbookXml)
+    return zip.generateAsync({ type: 'arraybuffer' })
+  }
+
+  // 1. Four-sheet workbook: [0: Data, 1: ChartTab(chartsheet), 2: Sheet2, 3: Summary]
+  const fourSheetFixture = await buildChartsheetFixtureBuffer({
+    worksheetNames: ['Data', 'Sheet2', 'Summary'],
+    chartsheets: [{ name: 'ChartTab', ordinal: 1, sheetId: 91, partIndex: 1 }],
+    activeTab: 3,
+    firstSheet: 0,
+    autoFilterSheetName: 'Summary',
+    definedNamesXml:
+      '<definedName name="Sheet2Metric" localSheetId="2">Sheet2!$B$2</definedName>'
+      + '<definedName name="SummaryMetric" localSheetId="3">Summary!$B$2</definedName>'
+      + '<definedName name="_xlnm.FilterDatabase" localSheetId="3" hidden="1">Summary!$A$1:$B$2</definedName>'
+      + '<definedName name="GlobalMetric">Data!$B$2</definedName>',
+  })
+
+  const firstImport = await xlsxBufferToSheetsWithMetadata(fourSheetFixture)
+  const firstActiveSheet = firstImport.sheets.find((sheet) => sheet.status === 1)
+  assert.equal(firstActiveSheet?.name, 'Summary')
+
+  const { buffer: firstExport } = await sheetsToXlsxBufferWithReport(firstImport.sheets, {
+    workbookMetadata: firstImport.workbookMetadata,
+  })
+  const firstExportZip = await JSZip.loadAsync(firstExport)
+  const firstExportWbXml = await firstExportZip.file('xl/workbook.xml')!.async('string')
+
+  assert.deepEqual(
+    extractSheetNamesFromWorkbookXml(firstExportWbXml),
+    ['Data', 'ChartTab', 'Sheet2', 'Summary'],
+  )
+  assert.equal(extractDefinedNameLocalSheetId(firstExportWbXml, 'Sheet2Metric'), '2')
+  assert.equal(extractDefinedNameLocalSheetId(firstExportWbXml, 'SummaryMetric'), '3')
+  assert.equal(extractDefinedNameLocalSheetId(firstExportWbXml, '_xlnm.FilterDatabase'), '3')
+  assert.equal(extractDefinedNameLocalSheetId(firstExportWbXml, '_xlnm.Print_Area'), '3')
+  assert.equal(hasDefinedNameEntry(firstExportWbXml, 'GlobalMetric'), true)
+  assert.equal(extractDefinedNameLocalSheetId(firstExportWbXml, 'GlobalMetric'), null)
+  assert.equal(extractWorkbookViewAttr(firstExportWbXml, 'activeTab'), '3')
+  assert.equal(extractWorkbookViewAttr(firstExportWbXml, 'firstSheet'), '0')
+
+  // 2. Second import -> export must be completely idempotent (no ordinal drift or loss).
+  const secondImport = await xlsxBufferToSheetsWithMetadata(firstExport)
+  const secondActiveSheet = secondImport.sheets.find((sheet) => sheet.status === 1)
+  assert.equal(secondActiveSheet?.name, 'Summary')
+
+  const { buffer: secondExport } = await sheetsToXlsxBufferWithReport(secondImport.sheets, {
+    workbookMetadata: secondImport.workbookMetadata,
+  })
+  const secondExportZip = await JSZip.loadAsync(secondExport)
+  const secondExportWbXml = await secondExportZip.file('xl/workbook.xml')!.async('string')
+
+  assert.deepEqual(
+    extractSheetNamesFromWorkbookXml(secondExportWbXml),
+    ['Data', 'ChartTab', 'Sheet2', 'Summary'],
+  )
+  assert.equal(extractDefinedNameLocalSheetId(secondExportWbXml, 'Sheet2Metric'), '2')
+  assert.equal(extractDefinedNameLocalSheetId(secondExportWbXml, 'SummaryMetric'), '3')
+  assert.equal(extractDefinedNameLocalSheetId(secondExportWbXml, '_xlnm.FilterDatabase'), '3')
+  assert.equal(extractDefinedNameLocalSheetId(secondExportWbXml, '_xlnm.Print_Area'), '3')
+  assert.equal(hasDefinedNameEntry(secondExportWbXml, 'GlobalMetric'), true)
+  assert.equal(extractDefinedNameLocalSheetId(secondExportWbXml, 'GlobalMetric'), null)
+  assert.equal(extractWorkbookViewAttr(secondExportWbXml, 'activeTab'), '3')
+
+  // 3a. Leading chartsheet at ordinal 0: [0: ChartLead, 1: Data, 2: Summary] (+1 shift).
+  const leadingChartFixture = await buildChartsheetFixtureBuffer({
+    worksheetNames: ['Data', 'Summary'],
+    chartsheets: [{ name: 'ChartLead', ordinal: 0, sheetId: 92, partIndex: 1 }],
+    activeTab: 2,
+    firstSheet: 1,
+    definedNamesXml:
+      '<definedName name="DataMetric" localSheetId="1">Data!$B$2</definedName>'
+      + '<definedName name="SummaryMetric" localSheetId="2">Summary!$B$2</definedName>',
+  })
+  const leadingImport = await xlsxBufferToSheetsWithMetadata(leadingChartFixture)
+  const { buffer: leadingExport } = await sheetsToXlsxBufferWithReport(leadingImport.sheets, {
+    workbookMetadata: leadingImport.workbookMetadata,
+  })
+  const leadingExportWbXml = await (await JSZip.loadAsync(leadingExport)).file('xl/workbook.xml')!.async('string')
+  assert.deepEqual(
+    extractSheetNamesFromWorkbookXml(leadingExportWbXml),
+    ['ChartLead', 'Data', 'Summary'],
+  )
+  assert.equal(extractDefinedNameLocalSheetId(leadingExportWbXml, 'DataMetric'), '1')
+  assert.equal(extractDefinedNameLocalSheetId(leadingExportWbXml, 'SummaryMetric'), '2')
+  assert.equal(extractWorkbookViewAttr(leadingExportWbXml, 'activeTab'), '2')
+  assert.equal(extractWorkbookViewAttr(leadingExportWbXml, 'firstSheet'), '1')
+
+  // 3b. Two chartsheets at ordinals 0 and 2: [0: Chart0, 1: Data, 2: Chart2, 3: Sheet2, 4: Summary].
+  const multiChartFixture = await buildChartsheetFixtureBuffer({
+    worksheetNames: ['Data', 'Sheet2', 'Summary'],
+    chartsheets: [
+      { name: 'Chart0', ordinal: 0, sheetId: 93, partIndex: 1 },
+      { name: 'Chart2', ordinal: 2, sheetId: 94, partIndex: 2 },
+    ],
+    activeTab: 4,
+    firstSheet: 1,
+    definedNamesXml:
+      '<definedName name="DataMetric" localSheetId="1">Data!$B$2</definedName>'
+      + '<definedName name="Sheet2Metric" localSheetId="3">Sheet2!$B$2</definedName>'
+      + '<definedName name="SummaryMetric" localSheetId="4">Summary!$B$2</definedName>',
+  })
+  const multiImport = await xlsxBufferToSheetsWithMetadata(multiChartFixture)
+  const { buffer: multiExport } = await sheetsToXlsxBufferWithReport(multiImport.sheets, {
+    workbookMetadata: multiImport.workbookMetadata,
+  })
+  const multiExportWbXml = await (await JSZip.loadAsync(multiExport)).file('xl/workbook.xml')!.async('string')
+  assert.deepEqual(
+    extractSheetNamesFromWorkbookXml(multiExportWbXml),
+    ['Chart0', 'Data', 'Chart2', 'Sheet2', 'Summary'],
+  )
+  assert.equal(extractDefinedNameLocalSheetId(multiExportWbXml, 'DataMetric'), '1')
+  assert.equal(extractDefinedNameLocalSheetId(multiExportWbXml, 'Sheet2Metric'), '3')
+  assert.equal(extractDefinedNameLocalSheetId(multiExportWbXml, 'SummaryMetric'), '4')
+  assert.equal(extractWorkbookViewAttr(multiExportWbXml, 'activeTab'), '4')
+  assert.equal(extractWorkbookViewAttr(multiExportWbXml, 'firstSheet'), '1')
+
+  // 4. Pure XML remapper guardrails: single quotes, multi-line tags, and untouched formula body text.
+  const syntheticXml =
+    '<workbook><bookViews><workbookView activeTab=\'1\' firstSheet="0"/></bookViews>'
+    + '<definedNames>'
+    + '<definedName\n name="QuotedLocal"\n localSheetId=\'1\'>"localSheetId=\\"1\\""</definedName>'
+    + '<definedName name="GlobalFormula">"localSheetId=\'1\'"</definedName>'
+    + '</definedNames></workbook>'
+  const shiftMap = new Map<number, number>([[0, 1], [1, 3]])
+  const remappedNames = remapDefinedNamesLocalSheetIds(syntheticXml, shiftMap)
+  assert.ok(remappedNames.includes("localSheetId='3'>\"localSheetId=\\\"1\\\"\"</definedName>"))
+  assert.ok(remappedNames.includes('<definedName name="GlobalFormula">"localSheetId=\'1\'"</definedName>'))
+  const remappedViews = remapWorkbookViewsSheetOrdinals(remappedNames, shiftMap)
+  assert.ok(remappedViews.includes("activeTab='3' firstSheet=\"1\""))
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -4520,6 +4826,7 @@ async function main() {
   await assertHyperlinkTooltipsNativeLinksFormulasAndRichText()
   await assertPageSetupAndHeaderFooterRoundtrip()
   await assertUnmodeledOoxmlPartsPreservationRoundtrip()
+  await assertChartsheetWorkbookOrdinalRemapRoundtrip()
   await assertWorkerUtf8TransferAndDeferredCacheRoundtrip(sourceBuffer)
   console.log('Excel features round-trip passed')
 }
