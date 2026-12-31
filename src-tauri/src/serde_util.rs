@@ -1,6 +1,20 @@
-//! Helpers for `serde_json::Value` data crossing the Tauri IPC boundary.
+//! Helpers for `serde_json` deserialization and `Value` data crossing the Tauri IPC boundary.
 
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+
+/// Deserializes a field where an explicit JSON `null` falls back to `T::default()`.
+///
+/// Pair with `#[serde(default, deserialize_with = "crate::serde_util::deserialize_null_default")]`
+/// so both omitted keys and explicit `null` values resolve to `T::default()`, while
+/// non-null type mismatches still fail deserialization.
+pub fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Largest integer representable exactly in an IEEE-754 double: 2^53 - 1.
 pub const MAX_SAFE_JS_INTEGER: i128 = (1i128 << 53) - 1;
@@ -73,5 +87,61 @@ mod tests {
     fn leaves_null_and_bool_untouched() {
         let input = json!([null, true, false]);
         assert_eq!(stringify_unsafe_ints(input.clone()), input);
+    }
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct SampleDefaults {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        flag: bool,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        text: String,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        items: Vec<String>,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        count: u64,
+    }
+
+    #[test]
+    fn deserialize_null_default_falls_back_for_explicit_null_and_missing_fields() {
+        let from_nulls: SampleDefaults = serde_json::from_value(json!({
+            "flag": null,
+            "text": null,
+            "items": null,
+            "count": null,
+        }))
+        .unwrap();
+        assert_eq!(
+            from_nulls,
+            SampleDefaults {
+                flag: false,
+                text: String::new(),
+                items: Vec::new(),
+                count: 0,
+            }
+        );
+
+        let from_values: SampleDefaults = serde_json::from_value(json!({
+            "flag": true,
+            "text": "hello",
+            "items": ["a", "b"],
+            "count": 42,
+        }))
+        .unwrap();
+        assert_eq!(
+            from_values,
+            SampleDefaults {
+                flag: true,
+                text: "hello".to_owned(),
+                items: vec!["a".to_owned(), "b".to_owned()],
+                count: 42,
+            }
+        );
+    }
+
+    #[test]
+    fn deserialize_null_default_still_rejects_wrong_non_null_types() {
+        assert!(serde_json::from_value::<SampleDefaults>(json!({ "items": 123 })).is_err());
+        assert!(serde_json::from_value::<SampleDefaults>(json!({ "flag": "yes" })).is_err());
+        assert!(serde_json::from_value::<SampleDefaults>(json!({ "count": "42" })).is_err());
     }
 }

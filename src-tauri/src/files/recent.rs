@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 
 use crate::{
     error::{AppError, AppResult},
+    serde_util::deserialize_null_default,
     state::{
         atomic_write_json, new_recovery_notices, read_versioned_json, RecoveryNotices,
         DATA_SCHEMA_VERSION,
@@ -23,7 +24,7 @@ const MAX_RECENT: usize = 20;
 #[serde(rename_all = "camelCase")]
 struct RecentFileStore {
     version: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     entries: Vec<StoredRecentFile>,
 }
 
@@ -350,5 +351,69 @@ mod tests {
 
         let entries = store.remove(renamed_verbatim).await.unwrap();
         assert!(entries.is_empty());
+    }
+
+    fn has_quarantined_file(dir: &std::path::Path) -> bool {
+        std::fs::read_dir(dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".corrupt.")
+        })
+    }
+
+    #[tokio::test]
+    async fn recent_store_loads_explicit_null_default_fields_without_quarantine() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("recent-files.json");
+        let notices = new_recovery_notices();
+        let store = RecentStore::new_with_recovery(path.clone(), notices.clone());
+
+        let doc_path = temp.path().join("doc.md").to_string_lossy().into_owned();
+        let payload = serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "entries": [
+                {
+                    "path": doc_path,
+                    "name": "doc.md",
+                    "openedAt": 1234,
+                    "writable": null
+                }
+            ]
+        });
+        std::fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+
+        let entries = store.list().await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, doc_path);
+        assert!(!entries[0].writable);
+        assert!(notices.lock().is_empty());
+        assert!(path.exists());
+        assert!(!has_quarantined_file(temp.path()));
+
+        // Top-level entries: null also resolves to empty list without quarantine.
+        std::fs::write(&path, br#"{"version":1,"entries":null}"#).unwrap();
+        let store_null = RecentStore::new_with_recovery(path.clone(), notices.clone());
+        assert!(store_null.list().await.unwrap().is_empty());
+        assert!(notices.lock().is_empty());
+        assert!(path.exists());
+        assert!(!has_quarantined_file(temp.path()));
+    }
+
+    #[tokio::test]
+    async fn recent_store_still_quarantines_invalid_non_null_types() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("recent-files.json");
+        let notices = new_recovery_notices();
+        let store = RecentStore::new_with_recovery(path.clone(), notices.clone());
+
+        std::fs::write(&path, br#"{"version":1,"entries":"broken"}"#).unwrap();
+
+        assert!(store.list().await.unwrap().is_empty());
+        assert_eq!(notices.lock().len(), 1);
+        assert_eq!(notices.lock()[0].action, "quarantined");
+        assert!(!path.exists());
+        assert!(has_quarantined_file(temp.path()));
     }
 }

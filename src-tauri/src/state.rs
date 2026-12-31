@@ -975,15 +975,12 @@ pub(crate) fn decode_versioned_json<T: DeserializeOwned>(
     // Validate the envelope version in a lightweight pass without materializing
     // a full `serde_json::Value` DOM tree for potentially large payloads.
     let header: VersionHeader = serde_json::from_slice(bytes)?;
-    let version = header
-        .version
-        .and_then(|version| u32::try_from(version).ok())
-        .ok_or_else(|| {
-            AppError::new(
-                codes::INVALID_DATA,
-                format!("{resource} has no valid version"),
-            )
-        })?;
+    let version = header.version.ok_or_else(|| {
+        AppError::new(
+            codes::INVALID_DATA,
+            format!("{resource} has no valid version"),
+        )
+    })?;
     ensure_data_version(resource, version)?;
     serde_json::from_slice(bytes).map_err(Into::into)
 }
@@ -1216,8 +1213,8 @@ fn atomic_write_json_with_limit<T: Serialize + ?Sized>(
     crate::files::atomic::write_atomic(path, &data)
 }
 
-pub(crate) fn ensure_data_version(resource: &str, actual: u32) -> AppResult<()> {
-    if actual == DATA_SCHEMA_VERSION {
+pub(crate) fn ensure_data_version(resource: &str, actual: u64) -> AppResult<()> {
+    if actual == u64::from(DATA_SCHEMA_VERSION) {
         return Ok(());
     }
     Err(AppError::new(
@@ -1339,6 +1336,23 @@ mod tests {
         assert_eq!(error.code, codes::UNSUPPORTED_DATA_VERSION);
         assert!(path.exists());
         assert!(notices.lock().is_empty());
+    }
+
+    #[test]
+    fn version_above_u32_max_is_unsupported_without_quarantine() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        std::fs::write(&path, br#"{"version":4294967296}"#).unwrap();
+        let notices = new_recovery_notices();
+        let error = read_versioned_json::<TestFile>(&path, "test state", &notices).unwrap_err();
+        assert_eq!(error.code, codes::UNSUPPORTED_DATA_VERSION);
+        assert!(path.exists());
+        assert!(notices.lock().is_empty());
+        assert!(!std::fs::read_dir(temp.path()).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".corrupt.")));
     }
 
     #[test]

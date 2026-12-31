@@ -1,12 +1,13 @@
 use crate::{
     error::{AppError, AppResult},
+    serde_util::deserialize_null_default,
     state::{
         atomic_write_json, new_recovery_notices, read_versioned_json, RecoveryNotices,
         DATA_SCHEMA_VERSION,
     },
 };
 use parking_lot::{Mutex, RwLock};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16,19 +17,29 @@ use std::path::PathBuf;
 pub struct AgentConfig {
     pub id: String,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub role: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub system_prompt: String,
-    #[serde(default, alias = "provider")]
+    #[serde(
+        default,
+        alias = "provider",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub provider_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub model: String,
     #[serde(default)]
     pub reasoning: Option<serde_json::Value>,
-    #[serde(default = "default_agent_color")]
+    #[serde(
+        default = "default_agent_color",
+        deserialize_with = "deserialize_null_agent_color"
+    )]
     pub color: String,
-    #[serde(default = "default_enabled")]
+    #[serde(
+        default = "default_enabled",
+        deserialize_with = "deserialize_null_enabled"
+    )]
     pub enabled: bool,
     #[serde(default)]
     pub description: Option<String>,
@@ -38,15 +49,29 @@ fn default_agent_color() -> String {
     "#6366f1".to_owned()
 }
 
+fn deserialize_null_agent_color<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_else(default_agent_color))
+}
+
 fn default_enabled() -> bool {
     true
+}
+
+fn deserialize_null_enabled<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_else(default_enabled))
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AgentFile {
     version: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     agents: Vec<AgentConfig>,
 }
 
@@ -382,5 +407,79 @@ mod tests {
         let reads = reader.join().unwrap();
         assert!(reads > 0);
         assert_eq!(store.list().len(), 3);
+    }
+
+    fn has_quarantined_file(dir: &std::path::Path) -> bool {
+        std::fs::read_dir(dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".corrupt.")
+        })
+    }
+
+    #[test]
+    fn agent_store_loads_explicit_null_default_fields_without_quarantine() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("agents.json");
+        let notices = new_recovery_notices();
+
+        let payload = serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "agents": [
+                {
+                    "id": "writer",
+                    "name": "Writer",
+                    "role": null,
+                    "systemPrompt": null,
+                    "providerId": null,
+                    "model": null,
+                    "color": null,
+                    "enabled": null,
+                    "reasoning": null,
+                    "description": null
+                }
+            ]
+        });
+        std::fs::write(&path, serde_json::to_vec(&payload).unwrap()).unwrap();
+
+        let store = AgentStore::new_with_recovery(path.clone(), notices.clone()).unwrap();
+        let agents = store.list();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].id, "writer");
+        assert_eq!(agents[0].role, "");
+        assert_eq!(agents[0].system_prompt, "");
+        assert_eq!(agents[0].provider_id, "");
+        assert_eq!(agents[0].model, "");
+        assert_eq!(agents[0].color, "#6366f1");
+        assert!(agents[0].enabled);
+        assert!(notices.lock().is_empty());
+        assert!(path.exists());
+        assert!(!has_quarantined_file(temp.path()));
+
+        // Top-level agents: null also resolves cleanly to empty Vec.
+        std::fs::write(&path, br#"{"version":1,"agents":null}"#).unwrap();
+        let empty_store = AgentStore::new_with_recovery(path.clone(), notices.clone()).unwrap();
+        assert!(empty_store.list().is_empty());
+        assert!(notices.lock().is_empty());
+        assert!(path.exists());
+        assert!(!has_quarantined_file(temp.path()));
+    }
+
+    #[test]
+    fn agent_store_still_quarantines_invalid_non_null_types() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("agents.json");
+        let notices = new_recovery_notices();
+
+        std::fs::write(&path, br#"{"version":1,"agents":"broken"}"#).unwrap();
+
+        let store = AgentStore::new_with_recovery(path.clone(), notices.clone()).unwrap();
+        assert!(store.list().is_empty());
+        assert_eq!(notices.lock().len(), 1);
+        assert_eq!(notices.lock()[0].action, "quarantined");
+        assert!(!path.exists());
+        assert!(has_quarantined_file(temp.path()));
     }
 }
