@@ -17,7 +17,14 @@ import {
   openResult,
 } from '../src/lightweight-office/pdf/mupdf-annotations'
 import { saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
-import { upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
+import {
+  beginJournalBatch,
+  endJournalBatch,
+  maybeCheckpointDocumentJournal,
+  undoJournalOperation,
+  upsertTextAnnotation,
+  withOperation,
+} from '../src/lightweight-office/pdf/mupdf-edits'
 import { MuPdfClientError } from '../src/lightweight-office/pdf/mupdf-client'
 import type { PdfFontDescriptor, PdfTextAnnotationRecord } from '../src/lightweight-office/pdf/mupdf-protocol'
 import { createCachedFontReader, createWorkerFontTransfer } from '../src/lightweight-office/pdf/worker-font-transfer'
@@ -574,12 +581,123 @@ function testJournalCheckpointingAndDirtyAccuracy(): void {
   }
 }
 
+function testJournalBatchRollbackAndSavedCheckpoint(): void {
+  const maxSteps = 3
+  const pdfBytes = createSamplePdf()
+  const state: OpenDocumentState = {
+    documentId: 'journal-batch-rollback-boundary',
+    document: new mupdf.PDFDocument(new Uint8Array(pdfBytes)),
+    encrypted: false,
+    authenticated: true,
+    journalEnabled: false,
+    savedJournalPosition: 0,
+    maxJournalSteps: maxSteps,
+    saveCheckpointJournalSteps: 10,
+    fonts: new PdfFontLruCache(),
+    fontDescriptors: new Map(),
+  }
+
+  let saveToBufferCalls = 0
+  const attachSaveCounter = (doc: InstanceType<typeof mupdf.PDFDocument>): void => {
+    const originalSaveToBuffer = doc.saveToBuffer.bind(doc)
+    doc.saveToBuffer = ((options?: string) => {
+      saveToBufferCalls += 1
+      return originalSaveToBuffer(options)
+    }) as typeof doc.saveToBuffer
+  }
+
+  try {
+    openResult(state)
+    attachSaveCounter(state.document)
+    const annotId = crypto.randomUUID()
+
+    // Reach maxJournalSteps - 1 (2 steps) and mark the document saved without checkpointing.
+    for (let i = 1; i <= maxSteps - 1; i += 1) {
+      withOperation(state, `Saved edit ${i}`, () => {
+        upsertTextAnnotation(state, makeTextAnnotation(annotId, `Saved ${i}`))
+      })
+    }
+    const markedSaved = markDocumentSaved(state)
+    assert.equal(markedSaved.checkpointed, false)
+    assert.equal(markedSaved.dirty, false)
+    assert.equal(markedSaved.canUndo, true)
+    assert.equal(state.savedJournalPosition, maxSteps - 1)
+    assert.equal(getJournalStepCount(state), maxSteps - 1)
+
+    // Scenario 1: Batch writes at maxJournalSteps - 1, then cleanly rolls back before endJournalBatch().
+    // Must skip checkpointDocumentJournal, preserve dirty === false, and keep prior undo history intact.
+    const callsBeforeRollback = saveToBufferCalls
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      beginJournalBatch(state)
+      withOperation(state, `Batch attempt ${attempt}`, () => {
+        upsertTextAnnotation(state, makeTextAnnotation(annotId, `Rolled back ${attempt}`))
+      })
+      const rollback = undoJournalOperation(state, {
+        discardRedo: true,
+        rollbackActiveBatch: true,
+      })
+      assert.equal(rollback.batchRolledBack, true)
+      const checkpointedOnRollback = endJournalBatch(state)
+      assert.equal(
+        checkpointedOnRollback,
+        false,
+        `attempt ${attempt}: endJournalBatch must skip checkpoint after full rollback`,
+      )
+      assert.equal(
+        saveToBufferCalls - callsBeforeRollback,
+        0,
+        `attempt ${attempt}: full rollback must not serialize/reopen document`,
+      )
+      const jsAfterRollback = journalState(state)
+      assert.equal(jsAfterRollback.dirty, false, `attempt ${attempt}: clean rolled-back document must stay clean`)
+      assert.equal(jsAfterRollback.canUndo, true, `attempt ${attempt}: prior undo history must be preserved`)
+      assert.equal(jsAfterRollback.canRedo, false, `attempt ${attempt}: rolled-back redo tail must stay blocked`)
+      assert.equal(state.savedJournalPosition, maxSteps - 1)
+      assert.equal(getJournalStepCount(state), maxSteps)
+    }
+
+    // Scenario 2: Non-rollback path invoking maybeCheckpointDocumentJournal while at saved position
+    // must checkpoint with markSaved: true so savedJournalPosition resets to 0 and dirty stays false.
+    const callsBeforeSavedCheckpoint = saveToBufferCalls
+    const savedCheckpointed = maybeCheckpointDocumentJournal(state)
+    assert.equal(savedCheckpointed, true, 'maybeCheckpointDocumentJournal must checkpoint at cap on non-rollback path')
+    assert.equal(saveToBufferCalls - callsBeforeSavedCheckpoint, 1)
+    assert.equal(state.savedJournalPosition, 0, 'checkpoint at saved position must preserve savedJournalPosition = 0')
+    assert.equal(getJournalStepCount(state), 0)
+    assert.equal(journalState(state).dirty, false, 'checkpoint at saved position must keep dirty === false')
+
+    // Scenario 3: Real unsaved net-forward batch reaching maxJournalSteps must still checkpoint
+    // with markSaved: false (savedJournalPosition === null, dirty === true) to bound WASM memory.
+    attachSaveCounter(state.document)
+    for (let i = 1; i <= maxSteps - 1; i += 1) {
+      withOperation(state, `Post-checkpoint edit ${i}`, () => {
+        upsertTextAnnotation(state, makeTextAnnotation(annotId, `Post ${i}`))
+      })
+    }
+    const callsBeforeDirtyBatch = saveToBufferCalls
+    beginJournalBatch(state)
+    withOperation(state, 'Committed batch step', () => {
+      upsertTextAnnotation(state, makeTextAnnotation(annotId, 'Committed batch'))
+    })
+    const dirtyBatchCheckpointed = endJournalBatch(state)
+    assert.equal(dirtyBatchCheckpointed, true, 'net-forward batch at cap must still checkpoint')
+    assert.equal(saveToBufferCalls - callsBeforeDirtyBatch, 1)
+    assert.equal(state.savedJournalPosition, null, 'dirty auto-checkpoint must clear savedJournalPosition to null')
+    assert.equal(getJournalStepCount(state), 0)
+    assert.equal(journalState(state).dirty, true, 'dirty auto-checkpoint must keep dirty === true')
+  } finally {
+    state.fonts.clear()
+    destroyObject(state.document)
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   testFontLruEvictionPinningAndBuiltins()
   await testTransparentClientRetryOnEvictedFont()
   testRealMuPdfFontPinningAndEviction()
   testJournalCheckpointingAndDirtyAccuracy()
+  testJournalBatchRollbackAndSavedCheckpoint()
   console.log('test-pdf-font-lru-and-journal-checkpoint: all checks passed')
 }
 

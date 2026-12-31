@@ -15,7 +15,7 @@ import { destroyObject, withPdfHandles } from './worker/handles'
 import { detectImageMime } from './pdf-image-header'
 import { PdfWorkerError, mupdf, trimStore, type OpenDocumentState } from './mupdf-engine'
 import { denormalizeQuad, denormalizeRect, getPageRotation, normalizePdfRotation, pageBounds } from './mupdf-geometry'
-import { checkpointDocumentJournal, findAnnotationOnPage, findEditableAnnotation, getJournalStepCount, invalidateAnnotationIndex, isAnnotationIndexReady, readWaeRecord, writeMetadata } from './mupdf-annotations'
+import { checkpointDocumentJournal, findAnnotationOnPage, findEditableAnnotation, getJournalStepCount, invalidateAnnotationIndex, isAnnotationIndexReady, journalState, readWaeRecord, writeMetadata } from './mupdf-annotations'
 import { applyStampAppearance, applyTextAppearance, updateStampAppearanceRect, updateTextAppearanceRect } from './mupdf-appearance'
 import { collectWaeAnnotationIds, graftPagesWithAnnotations } from './mupdf-graft'
 import { removeTargetedPageImage } from './mupdf-image-delete'
@@ -83,14 +83,16 @@ function withStashedPageAnnotations(
 }
 
 export function maybeCheckpointDocumentJournal(state: OpenDocumentState): boolean {
-  if ((state.journalCheckpointDeferDepth ?? 0) > 0) return false
+  if ((state.journalCheckpointDeferDepth ?? 0) > 0) {
+    return false
+  }
   const maxSteps = state.maxJournalSteps ?? DEFAULT_MAX_JOURNAL_STEPS
   if (
     Number.isFinite(maxSteps)
     && maxSteps > 0
     && getJournalStepCount(state) >= maxSteps
   ) {
-    return checkpointDocumentJournal(state, { markSaved: false })
+    return checkpointDocumentJournal(state, { markSaved: !journalState(state).dirty })
   }
   return false
 }
@@ -118,7 +120,16 @@ export function endJournalBatch(state: OpenDocumentState): boolean {
       state.hasSelectableText = 'unknown'
       state.selectableTextProbedThroughPage = 0
     }
+    const batchStartPosition = state.journalBatchStartPosition
     state.journalBatchStartPosition = undefined
+    if (
+      batchStartPosition !== undefined
+      && state.journalEnabled
+      && typeof state.document.getJournal === 'function'
+      && state.document.getJournal().position === batchStartPosition
+    ) {
+      return false
+    }
     return maybeCheckpointDocumentJournal(state)
   }
   return false
