@@ -20,7 +20,7 @@ import {
   isImageOnlyClipboardData,
   readExcelClipboardForPaste,
 } from '../src/lightweight-office/utils/excel-clipboard-paste'
-import { sheetsToXlsxBuffer } from '../src/lightweight-office/utils/xlsx-convert'
+import { sheetsToXlsxBuffer, xlsxBufferToSheets } from '../src/lightweight-office/utils/xlsx-convert'
 
 const require = createRequire(import.meta.url)
 const coreCjs = require('@fortune-sheet/core') as typeof coreEsm
@@ -432,12 +432,177 @@ async function runPureImageClipboardFeedbackRegression() {
   console.log('PASS  pure image/png clipboard emits explicit status feedback without falling back to stale copy')
 }
 
+async function runThousandsDecimalParsingRegression() {
+  const numericCases = [
+    { raw: '1,234.56', v: 1234.56, m: '1,234.56', fa: '#,##0.00' },
+    { raw: '-1,234.56', v: -1234.56, m: '-1,234.56', fa: '#,##0.00' },
+    { raw: '1,234.5', v: 1234.5, m: '1,234.5', fa: '#,##0.0' },
+    { raw: '0,000.50', v: 0.5, m: '0,000.50', fa: '#,##0.00' },
+    { raw: '1,234,567.89', v: 1234567.89, m: '1,234,567.89', fa: '#,##0.00' },
+    { raw: '1,234', v: 1234, m: '1,234', fa: '#,##0' },
+    { raw: '1,234,567', v: 1234567, m: '1,234,567', fa: '#,##0' },
+    { raw: '1,234.567', v: 1234.567, m: '1,234.567', fa: '#,##0.000' },
+  ] as const
+
+  const nonNumericCases = [
+    '1,234-56',
+    '1,234/56',
+    '1,234x56',
+    '12,34',
+    '12,34.56',
+  ] as const
+
+  const expectedSum = 1234.56 + -1234.56 + 1234.5 + 0.5 + 1234567.89
+
+  // 1. Direct genarate() & setCellValue() + SUM formula checks across both ESM and CJS
+  for (const [label, core] of [
+    ['ESM', coreEsm],
+    ['CJS', coreCjs],
+  ] as const) {
+    for (const item of numericCases) {
+      const parsed = core.genarate(item.raw)
+      assert.ok(parsed, `${label}: genarate(${item.raw}) should return tuple`)
+      assert.equal(parsed[0], item.m, `${label}: genarate(${item.raw}) m`)
+      assert.deepEqual(parsed[1], { fa: item.fa, t: 'n' }, `${label}: genarate(${item.raw}) ct`)
+      assert.equal(parsed[2], item.v, `${label}: genarate(${item.raw}) v`)
+    }
+
+    for (const literal of nonNumericCases) {
+      const parsed = core.genarate(literal)
+      assert.ok(parsed, `${label}: genarate(${literal}) should return tuple`)
+      assert.equal(parsed[0], literal, `${label}: genarate(${literal}) m stays literal`)
+      assert.equal(typeof parsed[2], 'string', `${label}: genarate(${literal}) v stays string`)
+      assert.equal(parsed[2], literal, `${label}: genarate(${literal}) v equals literal`)
+      assert.equal(Number.isNaN(parsed[2]), false, `${label}: genarate(${literal}) v must not be NaN`)
+      assert.notEqual(parsed[1].t, 'n', `${label}: genarate(${literal}) ct.t must not be numeric`)
+    }
+
+    const editCtx = makeContext(12, 8)
+    editCtx.formulaCache = new core.FormulaCache()
+    const editData = editCtx.luckysheetfile[0].data!
+    const editInputs = ['1,234.56', '-1,234.56', '1,234.5', '0,000.50', '1,234,567.89']
+    for (let r = 0; r < editInputs.length; r += 1) {
+      core.setCellValue(editCtx, r, 0, editData, editInputs[r])
+      const cell = editData[r]?.[0]
+      assert.ok(cell, `${label}: setCellValue(${editInputs[r]}) should populate cell`)
+      assert.equal(cell.v, numericCases[r].v, `${label}: setCellValue(${editInputs[r]}) v`)
+      assert.equal(cell.m, numericCases[r].m, `${label}: setCellValue(${editInputs[r]}) m`)
+      assert.deepEqual(cell.ct, { fa: numericCases[r].fa, t: 'n' }, `${label}: setCellValue(${editInputs[r]}) ct`)
+    }
+
+    core.updateCell(editCtx, 5, 0, null as never, '=SUM(A1:A5)')
+    const sumCell = editData[5]?.[0]
+    assert.ok(sumCell, `${label}: SUM cell should exist`)
+    assert.equal(typeof sumCell.v, 'number', `${label}: SUM result should be numeric`)
+    assert.ok(
+      Math.abs(Number(sumCell.v) - expectedSum) < 1e-6,
+      `${label}: SUM(A1:A5) expected ${expectedSum}, got ${String(sumCell.v)}`,
+    )
+
+    for (let r = 0; r < nonNumericCases.length; r += 1) {
+      const literal = nonNumericCases[r]
+      core.setCellValue(editCtx, r, 1, editData, literal)
+      const cell = editData[r]?.[1]
+      assert.ok(cell, `${label}: setCellValue(${literal}) should populate cell`)
+      assert.equal(cell.v, literal, `${label}: setCellValue(${literal}) v stays literal`)
+      assert.equal(Number.isNaN(cell.v), false, `${label}: setCellValue(${literal}) v must not be NaN`)
+      assert.notEqual(cell.ct?.t, 'n', `${label}: setCellValue(${literal}) ct.t must not be numeric`)
+    }
+  }
+
+  // 2. TSV paste -> XLSX export -> XLSX reopen roundtrip
+  const pasteCtx = makeContext(8, 16)
+  const tsvTokens = [
+    ...numericCases.map((item) => item.raw),
+    ...nonNumericCases,
+    '=SUM(A1:E1)',
+  ]
+  pasteCtx.luckysheet_select_save = [{ row: [0, 0], column: [0, 0], row_focus: 0, column_focus: 0 }]
+  selectionCache.isPasteAction = true
+  handlePaste(pasteCtx, makePasteEvent(tsvTokens.join('\t')))
+
+  const pasteRow = pasteCtx.luckysheetfile[0].data?.[0]
+  assert.ok(pasteRow, 'pasted row should exist')
+  for (let i = 0; i < numericCases.length; i += 1) {
+    assert.equal(pasteRow[i]?.v, numericCases[i].v, `TSV paste numeric col ${i} v`)
+    assert.deepEqual(pasteRow[i]?.ct, { fa: numericCases[i].fa, t: 'n' }, `TSV paste numeric col ${i} ct`)
+  }
+  for (let i = 0; i < nonNumericCases.length; i += 1) {
+    const col = numericCases.length + i
+    const literal = nonNumericCases[i]
+    assert.equal(pasteRow[col]?.v, literal, `TSV paste non-numeric col ${col} v`)
+    assert.equal(Number.isNaN(pasteRow[col]?.v), false, `TSV paste non-numeric col ${col} not NaN`)
+    assert.notEqual(pasteRow[col]?.ct?.t, 'n', `TSV paste non-numeric col ${col} not numeric`)
+  }
+  const pasteSumCol = numericCases.length + nonNumericCases.length
+  assert.ok(
+    Math.abs(Number(pasteRow[pasteSumCol]?.v) - expectedSum) < 1e-6,
+    `TSV paste SUM expected ${expectedSum}, got ${String(pasteRow[pasteSumCol]?.v)}`,
+  )
+
+  const xlsxBuf = await sheetsToXlsxBuffer(pasteCtx.luckysheetfile as unknown as Sheet[])
+  const wb = new ExcelJS.Workbook()
+  await wb.xlsx.load(Buffer.from(xlsxBuf) as unknown as ArrayBuffer)
+  const exportedSheet = wb.getWorksheet('Sheet1')
+  assert.ok(exportedSheet, 'exported Sheet1 should exist')
+  if (!exportedSheet) {
+    throw new Error('exported Sheet1 missing')
+  }
+
+  for (let i = 0; i < numericCases.length; i += 1) {
+    const cell: ExcelJS.Cell = exportedSheet.getCell(1, i + 1)
+    assert.equal(cell.type, ExcelJS.ValueType.Number, `XLSX col ${i + 1} should be Number`)
+    assert.equal(cell.value, numericCases[i].v, `XLSX col ${i + 1} value`)
+  }
+  for (let i = 0; i < nonNumericCases.length; i += 1) {
+    const col = numericCases.length + i + 1
+    const cell: ExcelJS.Cell = exportedSheet.getCell(1, col)
+    assert.equal(cell.type, ExcelJS.ValueType.String, `XLSX col ${col} should be String`)
+    assert.equal(cell.value, nonNumericCases[i], `XLSX col ${col} literal value`)
+  }
+  const exportedSumCell: ExcelJS.Cell = exportedSheet.getCell(1, pasteSumCol + 1)
+  assert.equal(exportedSumCell.type, ExcelJS.ValueType.Formula, 'XLSX SUM cell should be Formula')
+  const sumFormulaVal = exportedSumCell.value as { formula?: string; result?: unknown }
+  assert.equal(sumFormulaVal.formula, 'SUM(A1:E1)')
+  assert.ok(
+    Math.abs(Number(sumFormulaVal.result) - expectedSum) < 1e-6,
+    `XLSX SUM result expected ${expectedSum}, got ${String(sumFormulaVal.result)}`,
+  )
+
+  const reopenedSheets = await xlsxBufferToSheets(xlsxBuf)
+  const reopenedSheet = reopenedSheets[0]
+  assert.ok(reopenedSheet?.celldata, 'reopened sheet should contain celldata')
+  const getReopened = (c: number) => reopenedSheet.celldata?.find((item) => item.r === 0 && item.c === c)?.v
+  for (let i = 0; i < numericCases.length; i += 1) {
+    const cell = getReopened(i)
+    assert.ok(cell, `reopened col ${i} should exist`)
+    assert.equal(cell.v, numericCases[i].v, `reopened col ${i} numeric value`)
+    assert.equal(cell.ct?.t, 'n', `reopened col ${i} numeric type`)
+  }
+  for (let i = 0; i < nonNumericCases.length; i += 1) {
+    const col = numericCases.length + i
+    const cell = getReopened(col)
+    assert.ok(cell, `reopened col ${col} should exist`)
+    assert.equal(cell.v, nonNumericCases[i], `reopened col ${col} literal value`)
+    assert.equal(Number.isNaN(cell.v), false, `reopened col ${col} must not be NaN`)
+  }
+  const reopenedSum = getReopened(pasteSumCol)
+  assert.ok(reopenedSum, 'reopened SUM cell should exist')
+  assert.ok(
+    Math.abs(Number(reopenedSum.v) - expectedSum) < 1e-6,
+    `reopened SUM result expected ${expectedSum}, got ${String(reopenedSum.v)}`,
+  )
+
+  console.log('PASS  genarate() thousands/decimal parsing, SUM formula, TSV paste, and XLSX roundtrip preserve full precision without NaN')
+}
+
   console.log('PASS  TSV paste type parsing & apostrophe stripping round-trip cleanly through XLSX')
 
   await runHtmlStyleTrailingNewlineRegression()
   await runTdRuleWithoutVerticalAlignRegression()
   await runRowspanOverflowRegression()
   await runPureImageClipboardFeedbackRegression()
+  await runThousandsDecimalParsingRegression()
 }
 
 main().catch((err) => {

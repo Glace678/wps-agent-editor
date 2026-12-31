@@ -616,7 +616,11 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('this._overflowCacheFlowdata = null;')
       && content.includes('var flushGridSegments = function flushGridSegments(segments)')
       && content.includes('if (Boolean(fillStyle) || isMerge || hasBeforeRenderCell)')
-      && content.includes('var rowMap = map != null ? map[r] : undefined;'),
+      && content.includes('var rowMap = map != null ? map[r] : undefined;')
+      && content.includes('/^-?[0-9]{1,3}(?:,[0-9]{3})+(?:\\.[0-9]{1,2})?$/.test(value)')
+      && content.includes('v = Number(value.replace(/,/g, ""));')
+      && !content.includes('/^-?[0-9]{1,}[,][0-9]{3}(.[0-9]{1,2})?$/.test(value)')
+      && !content.includes('v = Number(value.split(".")[0].replace(",", ""));'),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
