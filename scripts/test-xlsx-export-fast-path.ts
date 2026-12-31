@@ -17,15 +17,25 @@ import {
   xlsxBufferToSheetsWithMetadata,
 } from '../src/lightweight-office/utils/xlsx-convert'
 import {
+  XLSX_EXPORT_TRANSFER_CELL_THRESHOLD,
+  countSnapshotCells,
+  decodeXlsxExportPayload,
+  encodeXlsxExportPayload,
+  encodeXlsxExportPayloadChunked,
   extractXlsxExportSnapshot,
+  isXlsxExportDirectRequest,
+  isXlsxExportTransferRequest,
   type XlsxExportWorkerRequest,
   type XlsxExportWorkerResponse,
 } from '../src/lightweight-office/utils/xlsx-export-snapshot'
+import { createEmptyUnmodeledPartCounts } from '../src/lightweight-office/utils/xlsx-charts'
+import { attachWorkbookMetadataToSheets } from '../src/lightweight-office/utils/xlsx-defined-names'
 import {
   XlsxExportWorkerError,
   exportSheetsToXlsxBuffer,
   type XlsxExportWorkerLike,
 } from '../src/lightweight-office/utils/xlsx-export-worker-client'
+import type { XlsxPreservedPartsSnapshot } from '../src/lightweight-office/utils/xlsx-preserved-parts'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -274,6 +284,11 @@ function verifySourceContracts(): void {
   const workerSrc = read('src/lightweight-office/utils/xlsx-export.worker.ts')
   assert.match(
     workerSrc,
+    /decodeXlsxExportPayload\(/,
+    'xlsx-export.worker.ts must decode Transferable payloadBuffer requests',
+  )
+  assert.match(
+    workerSrc,
     /self\.postMessage\(response, \{ transfer \}\)/,
     'xlsx-export.worker.ts must transfer the exported ArrayBuffer zero-copy',
   )
@@ -281,6 +296,18 @@ function verifySourceContracts(): void {
     workerSrc,
     /\[buffer\]/,
     'xlsx-export.worker.ts must pass [buffer] in the Transferable list',
+  )
+
+  const clientSrc = read('src/lightweight-office/utils/xlsx-export-worker-client.ts')
+  assert.match(
+    clientSrc,
+    /encodeXlsxExportPayloadChunked\(/,
+    'xlsx-export-worker-client.ts must chunk-encode large export snapshots',
+  )
+  assert.match(
+    clientSrc,
+    /postMessage\(transferRequest, \[encodedPayload\.payloadBuffer\]\)/,
+    'xlsx-export-worker-client.ts must transfer only payloadBuffer in Transferable list',
   )
 
   const editorSrc = read('src/lightweight-office/editors/ExcelEditor.tsx')
@@ -389,6 +416,7 @@ async function verifySparseSnapshotAndWorkerClient(): Promise<void> {
     handler: (
       request: XlsxExportWorkerRequest,
       emit: (type: 'message' | 'error' | 'messageerror', event: Event) => void,
+      transfer?: Transferable[],
     ) => void,
   ): { worker: XlsxExportWorkerLike; isTerminated: () => boolean } => {
     const listeners: Record<'message' | 'error' | 'messageerror', Set<(event: Event) => void>> = {
@@ -403,8 +431,12 @@ async function verifySparseSnapshotAndWorkerClient(): Promise<void> {
       }
     }
     const worker: XlsxExportWorkerLike = {
-      postMessage(message: unknown) {
-        handler(message as XlsxExportWorkerRequest, emit)
+      postMessage(message: unknown, transferOrOptions?: Transferable[] | StructuredSerializeOptions) {
+        const transferList = Array.isArray(transferOrOptions) ? transferOrOptions : undefined
+        const delivered = transferList
+          ? structuredClone(message, { transfer: transferList })
+          : structuredClone(message)
+        handler(delivered as XlsxExportWorkerRequest, emit, transferList)
       },
       terminate() {
         terminated = true
@@ -419,10 +451,13 @@ async function verifySparseSnapshotAndWorkerClient(): Promise<void> {
     return { worker, isTerminated: () => terminated }
   }
 
-  // 3a. Successful worker export.
+  // 3a. Successful small-workbook worker export keeps direct lightweight path.
   let capturedRequest: XlsxExportWorkerRequest | null = null
-  const okMock = createMockWorker((request, emit) => {
+  let capturedTransfer: Transferable[] | undefined
+  const okMock = createMockWorker((request, emit, transfer) => {
     capturedRequest = request
+    capturedTransfer = transfer
+    assert.ok(isXlsxExportDirectRequest(request), 'small workbook must use direct lightweight request')
     void sheetsToXlsxBuffer(
       request.sheets,
       request.workbookMetadata ? { workbookMetadata: request.workbookMetadata } : undefined,
@@ -442,7 +477,10 @@ async function verifySparseSnapshotAndWorkerClient(): Promise<void> {
   })
   assert.ok(workerBuffer.byteLength > 0, 'worker export must return non-empty ArrayBuffer')
   assert.ok(capturedRequest, 'worker must receive export request')
-  assert.equal((capturedRequest as XlsxExportWorkerRequest).sheets[0].data, undefined)
+  assert.equal(capturedTransfer, undefined, 'small direct request does not transfer payloadBuffer')
+  const receivedRequest = capturedRequest as XlsxExportWorkerRequest
+  assert.ok(isXlsxExportDirectRequest(receivedRequest))
+  assert.equal(receivedRequest.sheets[0].data, undefined)
   assert.equal(okMock.isTerminated(), true, 'non-shared injected worker must be cleaned up')
 
   // 3b. Worker export-failed error response.
@@ -486,10 +524,233 @@ async function verifySparseSnapshotAndWorkerClient(): Promise<void> {
   assert.equal(hangMock.isTerminated(), true, 'timed-out worker must be terminated')
 }
 
+async function verifyTransferableProtocolAndPreservedPartsOwnership(): Promise<void> {
+  // 1. Multi-sheet chunked encoding vs synchronous encoding byte/structure equivalence,
+  // including intra-sheet celldata chunking and event-loop yielding.
+  const largeCellsA: NonNullable<Sheet['celldata']> = []
+  for (let row = 0; row < 25; row += 1) {
+    largeCellsA.push({
+      r: row,
+      c: 0,
+      v: { v: `Row-${row}`, m: `Row-${row}`, bl: row === 0 ? 1 : 0 },
+    })
+    largeCellsA.push({
+      r: row,
+      c: 1,
+      v: { v: row * 10, m: String(row * 10), f: row > 0 ? `=B${row}+10` : undefined },
+    })
+  }
+  const sheetA: Sheet = {
+    name: 'Alpha',
+    id: 'alpha_1',
+    order: 0,
+    status: 1,
+    celldata: largeCellsA,
+  }
+  const sheetB: Sheet = {
+    name: 'Beta',
+    id: 'beta_2',
+    order: 1,
+    status: 0,
+    celldata: [
+      { r: 0, c: 0, v: { v: '中文标题', m: '中文标题' } },
+      { r: 1, c: 0, v: { v: 3.14159, m: '3.14', ct: { fa: '0.00', t: 'n' } } },
+    ],
+  }
+
+  const binaryImageBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x42, 0x99])
+  const chartXml = '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>'
+  const chartCounts = {
+    ...createEmptyUnmodeledPartCounts(),
+    embeddedCharts: 1,
+  }
+  const preservedParts: XlsxPreservedPartsSnapshot = {
+    counts: chartCounts,
+    preservationTruncated: false,
+    totalBytes: binaryImageBytes.byteLength + chartXml.length,
+    parts: {
+      'xl/charts/chart1.xml': {
+        path: 'xl/charts/chart1.xml',
+        content: chartXml,
+        isBinary: false,
+        byteLength: chartXml.length,
+      },
+      'xl/media/chart-thumb.png': {
+        path: 'xl/media/chart-thumb.png',
+        content: binaryImageBytes,
+        isBinary: true,
+        byteLength: binaryImageBytes.byteLength,
+      },
+    },
+    contentTypeOverrides: [
+      {
+        partName: '/xl/charts/chart1.xml',
+        contentType: 'application/vnd.openxmlformats-officedocument.drawingml.chart+xml',
+      },
+    ],
+    contentTypeDefaults: [
+      { extension: 'png', contentType: 'image/png' },
+    ],
+    workbookRelationships: [],
+    chartsheets: [],
+    sheets: [
+      {
+        sheetId: 'alpha_1',
+        originalSheetName: 'Alpha',
+        originalSheetPath: 'xl/worksheets/sheet1.xml',
+        relationships: [],
+        categories: ['embeddedCharts'],
+        categoryCounts: chartCounts,
+      },
+    ],
+  }
+  const sharedMetadata = {
+    definedNames: [{ name: 'TaxRate', formula: '0.08' }],
+    importedSheetNames: { alpha_1: 'Alpha', beta_2: 'Beta' },
+    preservedParts,
+  }
+  attachWorkbookMetadataToSheets([sheetA, sheetB], sharedMetadata)
+
+  const snapshot = extractXlsxExportSnapshot([sheetA, sheetB])
+  assert.equal(countSnapshotCells(snapshot), 52)
+
+  let yieldCount = 0
+  const syncEncoded = encodeXlsxExportPayload(snapshot, sharedMetadata)
+  const chunkedEncoded = await encodeXlsxExportPayloadChunked(snapshot, sharedMetadata, {
+    chunkCellSize: 12,
+    yieldToEventLoop: async () => {
+      yieldCount += 1
+    },
+  })
+  assert.ok(yieldCount >= 4, `expected chunked encoder to yield between chunks, got ${yieldCount}`)
+
+  // Verify JSON buffer does not contain binary preservedParts payload.
+  const decodedJsonText = new TextDecoder('utf-8').decode(new Uint8Array(chunkedEncoded.payloadBuffer))
+  assert.equal(decodedJsonText.includes('chart-thumb.png'), false, 'preservedParts must be excluded from JSON payload')
+
+  const decodedSync = decodeXlsxExportPayload(syncEncoded.payloadBuffer, syncEncoded.preservedParts)
+  const decodedChunked = decodeXlsxExportPayload(chunkedEncoded.payloadBuffer, chunkedEncoded.preservedParts)
+  assert.deepEqual(decodedChunked.sheets, decodedSync.sheets, 'chunked and sync encodings must decode identically')
+  assert.deepEqual(
+    decodedChunked.workbookMetadata?.definedNames,
+    sharedMetadata.definedNames,
+    'definedNames must survive Transferable JSON round-trip',
+  )
+  assert.ok(
+    decodedChunked.workbookMetadata?.preservedParts?.parts['xl/media/chart-thumb.png']?.content instanceof Uint8Array,
+    'preservedParts binary Uint8Array must stay intact after decode',
+  )
+  assert.deepEqual(
+    Array.from(decodedChunked.workbookMetadata.preservedParts.parts['xl/media/chart-thumb.png'].content),
+    Array.from(binaryImageBytes),
+  )
+
+  // 2. Two consecutive worker exports above threshold verify:
+  //    - Only payloadBuffer is in the Transferable list (real structuredClone transfer semantics)
+  //    - Main-thread workbookMetadata.preservedParts Uint8Array is NEVER detached across saves
+  //    - Both exported .xlsx buffers contain preserved chart XML + binary PNG part
+  const thresholdCells: NonNullable<Sheet['celldata']> = []
+  for (let row = 0; row < XLSX_EXPORT_TRANSFER_CELL_THRESHOLD + 25; row += 1) {
+    thresholdCells.push({
+      r: row,
+      c: 0,
+      v: { v: row, m: String(row) },
+    })
+  }
+  const largeChartSheet: Sheet = {
+    name: 'Alpha',
+    id: 'alpha_1',
+    order: 0,
+    status: 1,
+    celldata: thresholdCells,
+  }
+  attachWorkbookMetadataToSheets([largeChartSheet], sharedMetadata)
+
+  const runTransferWorkerExport = async (): Promise<ArrayBuffer> => {
+    let sawTransferRequest = false
+    let transferListLength = -1
+    const listeners: Record<'message' | 'error' | 'messageerror', Set<(event: Event) => void>> = {
+      message: new Set(),
+      error: new Set(),
+      messageerror: new Set(),
+    }
+    const worker: XlsxExportWorkerLike = {
+      postMessage(message: unknown, transferOrOptions?: Transferable[] | StructuredSerializeOptions) {
+        const transferList = Array.isArray(transferOrOptions) ? transferOrOptions : []
+        transferListLength = transferList.length
+        assert.equal(transferList.length, 1, 'transfer list must contain only payloadBuffer')
+        const cloned = structuredClone(message, { transfer: transferList }) as XlsxExportWorkerRequest
+        assert.ok(isXlsxExportTransferRequest(cloned), 'large workbook must send Transferable payloadBuffer request')
+        sawTransferRequest = true
+        assert.equal(transferList[0], (message as { payloadBuffer: ArrayBuffer }).payloadBuffer)
+        assert.equal(
+          (message as { payloadBuffer: ArrayBuffer }).payloadBuffer.byteLength,
+          0,
+          'payloadBuffer must be detached after Transferable handoff',
+        )
+        const decoded = decodeXlsxExportPayload(cloned.payloadBuffer, cloned.preservedParts)
+        void sheetsToXlsxBuffer(
+          decoded.sheets,
+          decoded.workbookMetadata ? { workbookMetadata: decoded.workbookMetadata } : undefined,
+        ).then((buffer) => {
+          const response: XlsxExportWorkerResponse = {
+            type: 'export-xlsx-result',
+            requestId: cloned.requestId,
+            ok: true,
+            buffer,
+          }
+          for (const listener of listeners.message) {
+            listener({ data: response } as MessageEvent<XlsxExportWorkerResponse>)
+          }
+        })
+      },
+      terminate() {
+        // Mock worker cleanup.
+      },
+      addEventListener(type, listener) {
+        listeners[type].add(listener)
+      },
+      removeEventListener(type, listener) {
+        listeners[type].delete(listener)
+      },
+    }
+    const out = await exportSheetsToXlsxBuffer([largeChartSheet], {
+      workbookMetadata: sharedMetadata,
+      workerFactory: () => worker,
+    })
+    assert.equal(sawTransferRequest, true)
+    assert.equal(transferListLength, 1)
+    return out
+  }
+
+  const firstExport = await runTransferWorkerExport()
+  assert.equal(
+    binaryImageBytes.byteLength,
+    10,
+    'main-thread preservedParts Uint8Array must not be detached after first save',
+  )
+  const secondExport = await runTransferWorkerExport()
+  assert.equal(
+    binaryImageBytes.byteLength,
+    10,
+    'main-thread preservedParts Uint8Array must remain intact after second consecutive save',
+  )
+
+  for (const exportedBuf of [firstExport, secondExport]) {
+    const zip = await JSZip.loadAsync(exportedBuf)
+    const savedChart = await zip.file('xl/charts/chart1.xml')?.async('string')
+    assert.equal(savedChart, chartXml, 'preserved chart XML must survive Transferable export')
+    const savedPng = await zip.file('xl/media/chart-thumb.png')?.async('uint8array')
+    assert.ok(savedPng, 'preserved binary PNG must survive Transferable export')
+    assert.deepEqual(Array.from(savedPng), Array.from(binaryImageBytes))
+  }
+}
+
 async function main(): Promise<void> {
   await verifyUnstyledCellFastPath()
   await verifyFusedPostExportZipPatchesAndSharedImport()
   await verifySparseSnapshotAndWorkerClient()
+  await verifyTransferableProtocolAndPreservedPartsOwnership()
   verifySourceContracts()
   console.log('xlsx-export-fast-path tests passed')
 }

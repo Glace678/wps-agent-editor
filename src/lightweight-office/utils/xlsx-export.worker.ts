@@ -1,17 +1,23 @@
 import { sheetsToXlsxBuffer } from './xlsx-convert'
-import type {
-  XlsxExportWorkerRequest,
-  XlsxExportWorkerResponse,
+import {
+  decodeXlsxExportPayload,
+  isXlsxExportTransferRequest,
+  type XlsxExportWorkerRequest,
+  type XlsxExportWorkerResponse,
 } from './xlsx-export-snapshot'
 
 function isExportRequest(value: unknown): value is XlsxExportWorkerRequest {
   if (typeof value !== 'object' || value === null) {
     return false
   }
-  const candidate = value as Partial<XlsxExportWorkerRequest>
-  return candidate.type === 'export-xlsx'
-    && typeof candidate.requestId === 'number'
-    && Array.isArray(candidate.sheets)
+  const candidate = value as Record<string, unknown>
+  if (candidate.type !== 'export-xlsx' || typeof candidate.requestId !== 'number') {
+    return false
+  }
+  if (candidate.payloadBuffer instanceof ArrayBuffer) {
+    return true
+  }
+  return Array.isArray(candidate.sheets)
 }
 
 function postWorkerResponse(
@@ -29,15 +35,26 @@ self.addEventListener('message', (event: MessageEvent<unknown>) => {
 
   void (async () => {
     try {
-      const options = request.workbookMetadata || request.allowDegradedPreservation !== undefined
+      let sheets = isXlsxExportTransferRequest(request) ? undefined : request.sheets
+      let workbookMetadata = isXlsxExportTransferRequest(request)
+        ? undefined
+        : request.workbookMetadata
+
+      if (isXlsxExportTransferRequest(request)) {
+        const decoded = decodeXlsxExportPayload(request.payloadBuffer, request.preservedParts)
+        sheets = decoded.sheets
+        workbookMetadata = decoded.workbookMetadata
+      }
+
+      const options = workbookMetadata || request.allowDegradedPreservation !== undefined
         ? {
-            ...(request.workbookMetadata ? { workbookMetadata: request.workbookMetadata } : {}),
+            ...(workbookMetadata ? { workbookMetadata } : {}),
             ...(request.allowDegradedPreservation !== undefined
               ? { allowDegradedPreservation: request.allowDegradedPreservation }
               : {}),
           }
         : undefined
-      const buffer = await sheetsToXlsxBuffer(request.sheets, options)
+      const buffer = await sheetsToXlsxBuffer(sheets ?? [], options)
       postWorkerResponse(
         {
           type: 'export-xlsx-result',
