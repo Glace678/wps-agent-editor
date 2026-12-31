@@ -1247,6 +1247,104 @@ function runSevenScenarioFullRecalcParitySuite(core: CoreModule, label: string):
     assertFullRecalcParity(core, ctx, `${label}-scenario6-3d`)
   }
 
+  // Scenario 6b: 3D references with setSheetOrder (move out, move in, edit moved-in, addSheet+setSheetOrder, downstream chain, and no-op/non-3D guards)
+  {
+    const m1 = makeMatrix(12, 3)
+    const m2 = makeMatrix(12, 3)
+    const m3 = makeMatrix(12, 3)
+    const mExtra = makeMatrix(12, 3)
+    const mSum = makeMatrix(12, 3)
+    m1[0][0] = makeNumCell(10)
+    m2[0][0] = makeNumCell(20)
+    m3[0][0] = makeNumCell(30)
+    mExtra[0][0] = makeNumCell(60)
+    mSum[0][0] = makeFormulaCell('=SUM(Sheet1:Sheet3!A1:A10)')
+    mSum[0][1] = makeFormulaCell('=A1*2')
+
+    const sh1: Sheet = { id: 'td_s1', name: 'Sheet1', order: 0, row: 12, column: 3, data: m1, calcChain: [] }
+    const sh2: Sheet = { id: 'td_s2', name: 'Sheet2', order: 1, row: 12, column: 3, data: m2, calcChain: [] }
+    const sh3: Sheet = { id: 'td_s3', name: 'Sheet3', order: 2, row: 12, column: 3, data: m3, calcChain: [] }
+    const shExtra: Sheet = { id: 'td_extra', name: 'Extra', order: 3, row: 12, column: 3, data: mExtra, calcChain: [] }
+    const shSum: Sheet = {
+      id: 'td_sum',
+      name: 'Summary',
+      order: 4,
+      row: 12,
+      column: 3,
+      data: mSum,
+      calcChain: [
+        { r: 0, c: 0, id: 'td_sum', func: [true, 0, '=SUM(Sheet1:Sheet3!A1:A10)'] },
+        { r: 0, c: 1, id: 'td_sum', func: [true, 0, '=A1*2'] },
+      ],
+    }
+    const ctx = createCoreContext(core, [sh1, sh2, sh3, shExtra, shSum])
+    assert.equal(mSum[0][0]?.v, 60, `[${label}] initial 3D SUM must be 60`)
+    assert.equal(mSum[0][1]?.v, 120, `[${label}] initial downstream A1*2 must be 120`)
+
+    // 1) No-op setSheetOrder (relative order unchanged) must not trigger recalc.
+    core.api.setSheetOrder(ctx, { td_s1: 0, td_s2: 1, td_s3: 2, td_extra: 3, td_sum: 4 })
+    assert.equal(mSum[0][0]?.v, 60)
+
+    // 2) Move Sheet2 out of Sheet1:Sheet3 -> 60 becomes 40, downstream becomes 80.
+    core.api.setSheetOrder(ctx, { td_s2: 10 })
+    assert.equal(mSum[0][0]?.v, 40, `[${label}] moving Sheet2 out of Sheet1:Sheet3 must update 3D SUM to 40`)
+    assert.equal(mSum[0][1]?.v, 80, `[${label}] downstream A1*2 must update to 80 after moving Sheet2 out`)
+    assertFullRecalcParity(core, ctx, `${label}-scenario6b-3d-move-out`)
+
+    // 3) Move Extra into Sheet1:Sheet3 -> 10 + 60 + 30 = 100, downstream becomes 200.
+    core.api.setSheetOrder(ctx, { td_s1: 0, td_extra: 1, td_s3: 2, td_sum: 3, td_s2: 4 })
+    assert.equal(mSum[0][0]?.v, 100, `[${label}] moving Extra into Sheet1:Sheet3 must update 3D SUM to 100`)
+    assert.equal(mSum[0][1]?.v, 200, `[${label}] downstream A1*2 must update to 200 after moving Extra in`)
+    assertFullRecalcParity(core, ctx, `${label}-scenario6b-3d-move-in`)
+
+    // 4) Edit newly moved-in Extra!A1 (60 -> 160) -> reverseDepIndex must include Extra -> 200, downstream 400.
+    core.setCellValue(ctx, 0, 0, mExtra, makeNumCell(160))
+    core.execFunctionGroup(ctx, 0, 0, 160, 'td_extra', mExtra)
+    core.groupValuesRefresh(ctx)
+    assert.equal(mSum[0][0]?.v, 200, `[${label}] editing moved-in Extra!A1 must update 3D SUM to 200`)
+    assert.equal(mSum[0][1]?.v, 400, `[${label}] editing moved-in Extra!A1 must update downstream A1*2 to 400`)
+    assertFullRecalcParity(core, ctx, `${label}-scenario6b-3d-edit-moved-in`)
+
+    // 5) addSheet + setSheetOrder inserting a new sheet into Sheet1:Sheet3 must register it in reverseDepIndex.
+    ctx.allowEdit = true
+    const mInserted = makeMatrix(12, 3)
+    mInserted[0][0] = makeNumCell(5)
+    core.api.addSheet(ctx, undefined, 'td_inserted', false, 'Inserted')
+    const insertedSheet = ctx.luckysheetfile.find((s) => s.id === 'td_inserted')!
+    insertedSheet.data = mInserted
+    core.api.setSheetOrder(ctx, { td_s1: 0, td_inserted: 1, td_extra: 2, td_s3: 3, td_sum: 4, td_s2: 5 })
+    assert.equal(mSum[0][0]?.v, 205, `[${label}] inserting sheet into Sheet1:Sheet3 via addSheet+setSheetOrder must update 3D SUM to 205`)
+    core.setCellValue(ctx, 0, 0, mInserted, makeNumCell(25))
+    core.execFunctionGroup(ctx, 0, 0, 25, 'td_inserted', mInserted)
+    core.groupValuesRefresh(ctx)
+    assert.equal(mSum[0][0]?.v, 225, `[${label}] editing newly inserted sheet must incrementally update 3D SUM to 225`)
+    assert.equal(mSum[0][1]?.v, 450, `[${label}] editing newly inserted sheet must incrementally update downstream A1*2 to 450`)
+    assertFullRecalcParity(core, ctx, `${label}-scenario6b-3d-add-sheet-order`)
+
+    // 6) Workbook without 3D formulas must not trigger unnecessary full recalc on setSheetOrder.
+    const nm1 = makeMatrix(4, 3)
+    const nm2 = makeMatrix(4, 3)
+    nm1[0][0] = makeNumCell(10)
+    nm2[0][0] = makeFormulaCell('=1+1', 777)
+    const ns1: Sheet = { id: 'no3d_1', name: 'N1', order: 0, row: 4, column: 3, data: nm1, calcChain: [] }
+    const ns2: Sheet = {
+      id: 'no3d_2',
+      name: 'N2',
+      order: 1,
+      row: 4,
+      column: 3,
+      data: nm2,
+      calcChain: [{ r: 0, c: 0, id: 'no3d_2', func: [true, 777, '=1+1'] }],
+    }
+    const no3dCtx = core.defaultContext({} as Parameters<CoreModule['defaultContext']>[0])
+    core.ensureSheetIndex([ns1, ns2], () => 'no3d_fallback')
+    no3dCtx.luckysheetfile = [ns1, ns2]
+    no3dCtx.currentSheetId = 'no3d_1'
+    core.setFormulaCellInfoMap(no3dCtx, ns2.calcChain!, nm2)
+    core.api.setSheetOrder(no3dCtx, { no3d_2: 0, no3d_1: 1 })
+    assert.equal(nm2[0][0]?.v, 777, `[${label}] setSheetOrder on workbook without 3D formulas must not recalculate unrelated formulas`)
+  }
+
   // Scenario 7: Defined names
   {
     const m = makeMatrix(4, 3)

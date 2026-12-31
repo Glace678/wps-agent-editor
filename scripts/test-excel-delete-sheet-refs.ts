@@ -259,6 +259,97 @@ function testQuotedSheetAndSpecialRefTargets(): void {
   assert.equal(mainData[3][0]?.v, '#REF!')
 }
 
+function testThreeDDeleteMiddleAndBoundarySheets(): void {
+  const makeCell = (v: number | string, f?: string): Cell => ({
+    v,
+    m: String(v),
+    ct: { fa: 'General', t: typeof v === 'number' ? 'n' : 'g' },
+    ...(f ? { f } : {}),
+  })
+
+  // Case 1: Deleting middle sheet Sheet2 keeps =SUM(Sheet1:Sheet3!A1:A10) intact and recalculates to 40 (downstream 80).
+  {
+    const ctx = mountWorkbook([
+      { id: 's1', name: 'Sheet1', order: 0, celldata: [{ r: 0, c: 0, v: makeCell(10) }] },
+      { id: 's2', name: 'Sheet2', order: 1, celldata: [{ r: 0, c: 0, v: makeCell(20) }] },
+      { id: 's3', name: 'Sheet3', order: 2, celldata: [{ r: 0, c: 0, v: makeCell(30) }] },
+      {
+        id: 'sum',
+        name: 'Summary',
+        order: 3,
+        celldata: [
+          { r: 0, c: 0, v: makeCell(60, '=SUM(Sheet1:Sheet3!A1:A10)') },
+          { r: 0, c: 1, v: makeCell(120, '=A1*2') },
+        ],
+      },
+    ])
+
+    deleteSheet(ctx, 's2')
+    const sumSheet = ctx.luckysheetfile.find((s) => s.id === 'sum')!
+    assert.equal(sumSheet.data?.[0]?.[0]?.f, '=SUM(Sheet1:Sheet3!A1:A10)')
+    assert.equal(sumSheet.data?.[0]?.[0]?.v, 40)
+    assert.equal(sumSheet.data?.[0]?.[1]?.v, 80)
+
+    const fullVal = api.getCellValue(ctx, 0, 0, { id: 'sum' })
+    assert.equal(fullVal, 40)
+  }
+
+  // Case 2: Deleting boundary sheet Sheet1 (unquoted) rewrites 3D ref to #REF! and propagates to downstream.
+  {
+    const ctx = mountWorkbook([
+      { id: 's1', name: 'Sheet1', order: 0, celldata: [{ r: 0, c: 0, v: makeCell(10) }] },
+      { id: 's2', name: 'Sheet2', order: 1, celldata: [{ r: 0, c: 0, v: makeCell(20) }] },
+      { id: 's3', name: 'Sheet3', order: 2, celldata: [{ r: 0, c: 0, v: makeCell(30) }] },
+      {
+        id: 'sum',
+        name: 'Summary',
+        order: 3,
+        celldata: [
+          { r: 0, c: 0, v: makeCell(60, '=SUM(Sheet1:Sheet3!A1:A10)') },
+          { r: 0, c: 1, v: makeCell(120, '=A1*2') },
+        ],
+      },
+    ])
+
+    deleteSheet(ctx, 's1')
+    const sumSheet = ctx.luckysheetfile.find((s) => s.id === 'sum')!
+    assert.equal(sumSheet.data?.[0]?.[0]?.f, '=SUM(#REF!)')
+    assert.equal(sumSheet.data?.[0]?.[0]?.v, '#REF!')
+    assert.equal(sumSheet.data?.[0]?.[1]?.v, '#REF!')
+  }
+
+  // Case 3: Deleting boundary sheet with quoted full-span and mixed-quote 3D syntax.
+  {
+    const ctx = mountWorkbook([
+      { id: 'qs1', name: 'Sheet 1', order: 0, celldata: [{ r: 0, c: 0, v: makeCell(10) }] },
+      { id: 'qs2', name: 'Sheet 2', order: 1, celldata: [{ r: 0, c: 0, v: makeCell(20) }] },
+      { id: 'qs3', name: 'Sheet 3', order: 2, celldata: [{ r: 0, c: 0, v: makeCell(30) }] },
+      { id: 's3', name: 'Sheet3', order: 3, celldata: [{ r: 0, c: 0, v: makeCell(40) }] },
+      {
+        id: 'sum',
+        name: 'Summary',
+        order: 4,
+        celldata: [
+          { r: 0, c: 0, v: makeCell(60, "=SUM('Sheet 1:Sheet 3'!A1:A10)") },
+          { r: 1, c: 0, v: makeCell(100, "=SUM('Sheet 1':Sheet3!A1:A10)") },
+          { r: 2, c: 0, v: makeCell(70, "=SUM(Sheet3:'Sheet 1'!A1:A10)") },
+          { r: 0, c: 1, v: makeCell(120, '=A1*2') },
+        ],
+      },
+    ])
+
+    deleteSheet(ctx, 'qs1')
+    const sumSheet = ctx.luckysheetfile.find((s) => s.id === 'sum')!
+    assert.equal(sumSheet.data?.[0]?.[0]?.f, '=SUM(#REF!)')
+    assert.equal(sumSheet.data?.[0]?.[0]?.v, '#REF!')
+    assert.equal(sumSheet.data?.[1]?.[0]?.f, '=SUM(#REF!)')
+    assert.equal(sumSheet.data?.[1]?.[0]?.v, '#REF!')
+    assert.equal(sumSheet.data?.[2]?.[0]?.f, '=SUM(#REF!)')
+    assert.equal(sumSheet.data?.[2]?.[0]?.v, '#REF!')
+    assert.equal(sumSheet.data?.[0]?.[1]?.v, '#REF!')
+  }
+}
+
 function testBothCoreBundlesPatched(): void {
   for (const distFile of ['index.esm.js', 'index.js']) {
     const bundlePath = path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist', distFile)
@@ -278,6 +369,7 @@ async function main(): Promise<void> {
   await testProbeP6DeleteSheetAndRenameCollision()
   await testProbeP9DeleteFirstSheetPreservesMetadataWithoutOptions()
   testQuotedSheetAndSpecialRefTargets()
+  testThreeDDeleteMiddleAndBoundarySheets()
   testBothCoreBundlesPatched()
   console.log('test-excel-delete-sheet-refs passed')
 }
