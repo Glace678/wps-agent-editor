@@ -1,0 +1,134 @@
+name: Desktop Performance Gate
+
+on:
+  schedule:
+    # Nightly Linux/xvfb real-container sampling; off-minute to avoid top-of-hour fleet spikes.
+    - cron: '29 4 * * *'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Tauri build profile to sample
+        required: false
+        default: release
+        type: choice
+        options:
+          - release
+          - debug
+      samples:
+        description: Number of cold/warm measured samples (>= 3)
+        required: false
+        default: '5'
+        type: string
+  pull_request:
+    paths:
+      - 'scripts/desktop-perf/**'
+      - 'scripts/test-desktop-perf-stats.mjs'
+      - 'scripts/serve-prod-renderer.mjs'
+      - 'src-tauri/**'
+      - '.github/workflows/desktop-perf.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-perf-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop-perf-unit-gate:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Run desktop-perf stats, anti-fake-measurement, and lifecycle unit tests
+        run: npm run test:desktop:perf:stats
+      - name: Verify deterministic desktop-perf fixtures generation
+        run: npm run test:desktop:perf -- --mode fixtures-only
+
+  desktop-perf-linux-xvfb:
+    needs: desktop-perf-unit-gate
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    continue-on-error: true
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+      PERF_PROFILE: ${{ inputs.profile || 'release' }}
+      PERF_SAMPLES: ${{ inputs.samples || '5' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d
+      - name: Install Linux Tauri, Xvfb, D-Bus, and WebKitWebDriver dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl wget file libssl-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev \
+            webkit2gtk-driver xvfb dbus-x11 libxdo-dev patchelf
+      - name: Cache tauri-driver binary
+        id: tauri-driver-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cargo/bin/tauri-driver
+          key: tauri-driver-${{ runner.os }}-${{ runner.arch }}-v2
+      - name: Install tauri-driver
+        if: steps.tauri-driver-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: cargo install tauri-driver --locked
+      - run: npm ci
+      - run: npm run check:engine-patches
+      - run: npm run prepare:sidecar
+      - run: npm run build:web
+      - name: Build Tauri desktop binary (${{ env.PERF_PROFILE }})
+        shell: bash
+        run: |
+          if [ "${PERF_PROFILE}" = "release" ]; then
+            cargo build --manifest-path src-tauri/Cargo.toml --release
+          else
+            cargo build --manifest-path src-tauri/Cargo.toml
+          fi
+      - name: Run real-container desktop performance sampling (linux-x86_64-xvfb)
+        shell: bash
+        run: |
+          set -euo pipefail
+          report_file="desktop-perf-linux-x86_64-xvfb-${PERF_PROFILE}.json"
+          npm run test:desktop:perf -- \
+            --profile "${PERF_PROFILE}" \
+            --platform linux-x86_64-xvfb \
+            --samples "${PERF_SAMPLES}" \
+            --report "${report_file}" \
+            --allow-unverified-baseline
+      - name: Publish platform status summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Desktop Performance Platform Status"
+            echo ""
+            echo "| Platform Key | Status | Notes |"
+            echo "| --- | --- | --- |"
+            echo "| \`linux-x86_64-xvfb\` | Sampled (\`${PERF_PROFILE}\`) | Real Tauri v2 container + Xvfb + D-Bus + WebDriver |"
+            echo "| \`windows-x86_64-webview2\` | \`unverified\` | Pending native Windows WebView2 runner collection |"
+            echo "| \`macos-aarch64-wkwebview\` | \`unverified\` | Pending native macOS WKWebView runner collection |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Linux/xvfb desktop performance report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: desktop-perf-linux-x86_64-xvfb-${{ env.PERF_PROFILE }}
+          path: desktop-perf-linux-x86_64-xvfb-*.json
+          if-no-files-found: ignore
+          retention-days: 14

@@ -57,6 +57,26 @@ export function computeMedian(values) {
   return (sorted[mid - 1] + sorted[mid]) / 2
 }
 
+export function computeTrimmedMean(values, trimFraction = 0.2) {
+  const normalized = validateFiniteNumberArray(values, 'values', 1)
+  if (typeof trimFraction !== 'number' || !Number.isFinite(trimFraction) || trimFraction < 0 || trimFraction >= 0.5) {
+    throw createCodedError(
+      'INVALID_TRIM_FRACTION',
+      `trimFraction must be within [0, 0.5) (received ${String(trimFraction)})`,
+    )
+  }
+  const sorted = [...normalized].sort((left, right) => left - right)
+  const maxTrim = Math.floor((sorted.length - 1) / 2)
+  const requestedTrim = Math.floor(sorted.length * trimFraction)
+  const trimCount = Math.min(requestedTrim, maxTrim)
+  const kept = sorted.slice(trimCount, sorted.length - trimCount)
+  let sum = 0
+  for (const value of kept) {
+    sum += value
+  }
+  return sum / kept.length
+}
+
 export function computePercentile(sortedValues, percentile) {
   if (!Array.isArray(sortedValues) || sortedValues.length === 0) {
     throw createCodedError('INVALID_SAMPLES', 'sortedValues must be a non-empty array')
@@ -88,6 +108,7 @@ export function computeRobustStats(samples, options = {}) {
   const rawSamples = validateFiniteNumberArray(samples, 'samples', minSamples)
   const sorted = [...rawSamples].sort((left, right) => left - right)
   const median = computeMedian(sorted)
+  const trimmedMean = computeTrimmedMean(sorted)
   const absoluteDeviations = sorted.map((value) => Math.abs(value - median))
   const mad = computeMedian(absoluteDeviations)
   const q1 = computePercentile(sorted, 0.25)
@@ -99,6 +120,7 @@ export function computeRobustStats(samples, options = {}) {
   return {
     count: rawSamples.length,
     median,
+    trimmedMean,
     mad,
     q1,
     q3,
@@ -168,6 +190,7 @@ export function evaluateMetricRegression({
     unit: resolvedTolerance.unit,
     baselineMedian,
     observedMedian: stats.median,
+    observedTrimmedMean: stats.trimmedMean,
     observedMad: stats.mad,
     q1: stats.q1,
     q3: stats.q3,
