@@ -7,7 +7,14 @@ import { AppLayout } from '@/components/layout/AppLayout'
 import { useFileStore } from '@/stores/file.store'
 import { useEditorStore } from '@/stores/editor.store'
 import { usePanelStore } from '@/stores/panel.store'
-import { selectFileSession, useFileSessionStore } from '@/stores/file-session.store'
+import {
+  beginFileOpenRequest,
+  beginFolderOpenRequest,
+  isCurrentFileOpenRequest,
+  isCurrentFolderOpenRequest,
+  selectFileSession,
+  useFileSessionStore,
+} from '@/stores/file-session.store'
 import type { FileSessionState } from '@/types/desktop-api'
 import { useAgentBridge } from '@/lightweight-office'
 import { useNativeCloseGuard } from '@/lib/use-native-close-guard'
@@ -149,8 +156,6 @@ export default function App() {
   const [copiedRecoveryPath, setCopiedRecoveryPath] = useState<string | null>(null)
   const dismissedRecoveryKeysRef = useRef<Set<string>>(new Set())
   const copyFeedbackTimerRef = useRef<number | null>(null)
-  const fileOpenSeqRef = useRef(0)
-  const folderOpenSeqRef = useRef(0)
   useAgentBridge()
   useNativeCloseGuard()
 
@@ -296,14 +301,14 @@ export default function App() {
 
     const openGrantedFile = async (filePath: string) => {
       if (disposed) return
-      const fileSeq = ++fileOpenSeqRef.current
+      const fileSeq = beginFileOpenRequest()
       if (isImageFile(filePath)) {
         await desktopApi.files.openExternal(filePath)
         return
       }
       preloadEditorForPath(filePath)
       const opened = await desktopApi.files.open(filePath)
-      if (disposed || fileOpenSeqRef.current !== fileSeq) return
+      if (disposed || !isCurrentFileOpenRequest(fileSeq)) return
       useEditorStore.getState().setCurrentFile(filePath)
       setRecentFiles(opened.recent)
     }
@@ -446,21 +451,21 @@ export default function App() {
       if (shouldIgnoreNativeMenuAction()) return
       const selectedFile = await desktopApi.files.selectFile()
       if (disposed || !selectedFile) return
-      const fileSeq = ++fileOpenSeqRef.current
+      const fileSeq = beginFileOpenRequest()
       const filePath = selectedFile.path
       // 图片等文件交给系统默认应用打开
       if (isImageFile(filePath)) {
         await desktopApi.files.openExternal(filePath)
-        if (disposed || fileOpenSeqRef.current !== fileSeq) return
+        if (disposed || !isCurrentFileOpenRequest(fileSeq)) return
         const recent = await desktopApi.files.getRecent()
-        if (disposed || fileOpenSeqRef.current !== fileSeq) return
+        if (disposed || !isCurrentFileOpenRequest(fileSeq)) return
         setRecentFiles(recent)
         return
       }
       // 立即预加载编辑器分包并切换文件，直接复用 files.open 返回的最近文件列表
       preloadEditorForPath(filePath)
       const opened = await desktopApi.files.open(filePath)
-      if (disposed || fileOpenSeqRef.current !== fileSeq) return
+      if (disposed || !isCurrentFileOpenRequest(fileSeq)) return
       useEditorStore.getState().setCurrentFile(filePath)
       setRecentFiles(opened.recent)
       // 同步文件树到该文件所在目录，便于继续浏览
@@ -468,9 +473,9 @@ export default function App() {
       // A file-dialog grant authorizes the selected file, not its parent.
       // Keep the existing tree unless that directory already has its own grant.
       if (dir && desktopApi.files.getGrantId(dir)) {
-        const folderSeq = ++folderOpenSeqRef.current
+        const folderSeq = beginFolderOpenRequest()
         const entries = await desktopApi.files.list(dir)
-        if (disposed || fileOpenSeqRef.current !== fileSeq || folderOpenSeqRef.current !== folderSeq) return
+        if (disposed || !isCurrentFileOpenRequest(fileSeq) || !isCurrentFolderOpenRequest(folderSeq)) return
         useFileStore.getState().setCurrentDir(dir)
         useFileStore.getState().setEntries(entries)
         useFileSessionStore.getState().visitDirectory(dir)
@@ -481,10 +486,10 @@ export default function App() {
       if (shouldIgnoreNativeMenuAction()) return
       const selectedFolder = await desktopApi.files.selectFolder()
       if (disposed || !selectedFolder) return
-      const folderSeq = ++folderOpenSeqRef.current
+      const folderSeq = beginFolderOpenRequest()
       const folder = selectedFolder.path
       const entries = await desktopApi.files.list(folder)
-      if (disposed || folderOpenSeqRef.current !== folderSeq) return
+      if (disposed || !isCurrentFolderOpenRequest(folderSeq)) return
       useFileStore.getState().setCurrentDir(folder)
       useFileStore.getState().setEntries(entries)
       useFileSessionStore.getState().visitDirectory(folder)

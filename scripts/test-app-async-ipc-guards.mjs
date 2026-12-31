@@ -4,6 +4,10 @@
 // 3. Cross-guard between menu:open-file parent-dir list and menu:open-folder list
 // 4. Unmounting App while menu:open-file, menu:open-folder, startup drain, and takeRecoveryNotices are in flight
 // 5. Single-flight drainStartupFiles coalescing + shared fileOpenSeqRef with menu:open-file
+// 6. Unmounting App while async IPC calls are in flight
+// 7. Cross-entry race: slow shortcut open (A) vs fast FileManager open (B)
+// 8. Cross-entry cancelled selectFile dialog does not invalidate in-flight open
+// 9. Unmounting shortcut host & FileManager while open/selectFolder/list are in flight
 
 import assert from 'node:assert/strict'
 import Module from 'node:module'
@@ -108,6 +112,8 @@ const mockDesktopApi = {
     open: async (filePath) => ({ recent: [{ path: filePath, name: filePath.split('/').pop() ?? filePath }] }),
     openExternal: async () => undefined,
     getRecent: async () => [],
+    getHome: async () => ({ path: '/home' }),
+    onNavigateBack: () => () => undefined,
     getGrantId: () => 'grant-ok',
     list: async () => [],
   },
@@ -119,6 +125,9 @@ function subscribeDesktopEventStub(channel, cb) {
     if (desktopHandlers.get(channel) === cb) desktopHandlers.delete(channel)
   }
 }
+
+// Capture FileManager child callbacks in tests without pulling heavy UI trees.
+let capturedFileTreeProps = null
 
 // Stub heavy UI/platform dependencies before importing App.tsx.
 const origLoad = Module._load
@@ -139,6 +148,55 @@ Module._load = function stubbedLoad(request, parent, isMain) {
   if (request === '@/components/layout/AppLayout') {
     return { __esModule: true, AppLayout: () => null }
   }
+  if (request === './FileTree' && parent?.filename?.includes('FileManager.tsx')) {
+    return {
+      __esModule: true,
+      FileTree: (props) => {
+        capturedFileTreeProps = props
+        return null
+      },
+    }
+  }
+  if (
+    (request === './RecentFiles' || request === './FileSearch')
+    && parent?.filename?.includes('FileManager.tsx')
+  ) {
+    return {
+      __esModule: true,
+      RecentFiles: () => null,
+      FileSearch: () => null,
+    }
+  }
+  if (request === '@/components/ui/tooltip') {
+    return {
+      __esModule: true,
+      Tooltip: ({ children }) => children ?? null,
+      TooltipTrigger: ({ children }) => children ?? null,
+      TooltipContent: () => null,
+    }
+  }
+  if (request === '@radix-ui/react-dropdown-menu') {
+    const PassThrough = ({ children }) => children ?? null
+    return {
+      __esModule: true,
+      Root: PassThrough,
+      Trigger: PassThrough,
+      Portal: PassThrough,
+      Content: () => null,
+      Item: () => null,
+      Separator: () => null,
+    }
+  }
+  if (request === '@/components/ui/tabs') {
+    const PassThrough = ({ children }) => children ?? null
+    return {
+      __esModule: true,
+      Tabs: PassThrough,
+      TabsList: PassThrough,
+      TabsTrigger: () => null,
+      TabsContent: PassThrough,
+    }
+  }
   if (request === '@/lib/file-session-persistence') {
     const actual = origLoad.call(this, request, parent, isMain)
     return {
@@ -155,6 +213,9 @@ Module._load = function stubbedLoad(request, parent, isMain) {
     || request === '@/lib/window-events'
     || request === '@/lightweight-office/utils/system-fonts'
     || request === '@/lightweight-office/utils/editor-preload'
+    || request === './utils/editor-preload'
+    || request === './agent/document-bridge'
+    || request === './utils/binary-doc-save'
   ) {
     return new Proxy({}, {
       get: (_target, prop) => {
@@ -163,7 +224,7 @@ Module._load = function stubbedLoad(request, parent, isMain) {
       },
     })
   }
-  if (request === '@/lightweight-office/utils/file-io') {
+  if (request === '@/lightweight-office/utils/file-io' || request === './utils/file-io') {
     return {
       __esModule: true,
       isImageFile: (p) => /\.(png|jpg|jpeg|gif|webp)$/i.test(p),
@@ -432,6 +493,162 @@ async function main() {
     }
 
     assert.equal(storeWritesAfterUnmount, 0, 'unmounted App must perform zero store writes when in-flight IPC resolves')
+    assert.equal(useEditorStore.getState().currentFile, null)
+    assert.equal(useFileStore.getState().currentDir, '')
+    assert.deepEqual(useFileStore.getState().entries, [])
+
+    // ------------------------------------------------------------------
+    // Test 7: Cross-entry race — slow shortcut open (A) vs fast FileManager open (B)
+    // ------------------------------------------------------------------
+    const { useBinaryDocShortcuts } = await import('../src/lightweight-office/document-shortcuts.tsx')
+    const { invokeOfficeAction } = await import('../src/lib/office-shortcuts/index.ts')
+    const { FileManager } = await import('../src/components/file-manager/FileManager.tsx')
+
+    function ShortcutHost() {
+      const saveRef = React.useRef(null)
+      useBinaryDocShortcuts('word', saveRef)
+      return null
+    }
+
+    function CrossEntryHarness() {
+      return React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(ShortcutHost),
+        React.createElement(FileManager),
+      )
+    }
+
+    resetStores(useEditorStore, useFileStore, useFileSessionStore)
+    capturedFileTreeProps = null
+    mockDesktopApi.files.getHome = async () => ({ path: '/home' })
+    mockDesktopApi.files.getRecent = async () => []
+    mockDesktopApi.files.list = async () => []
+
+    let crossMounted = await mountApp(CrossEntryHarness, React, createRoot, act)
+    assert.ok(capturedFileTreeProps?.onOpenFile, 'FileManager must pass onOpenFile to FileTree')
+
+    const shortcutOpenA = createDeferred()
+    const fileManagerOpenB = createDeferred()
+    mockDesktopApi.files.selectFile = async () => ({ path: '/slow/a.docx' })
+    mockDesktopApi.files.open = async (filePath) => (
+      filePath === '/slow/a.docx' ? shortcutOpenA.promise : fileManagerOpenB.promise
+    )
+
+    // Trigger slow shortcut open (A)
+    assert.equal(invokeOfficeAction('open'), true, 'shortcut open action must be handled')
+    await flushMicrotasks()
+
+    // Trigger fast FileManager open (B) before A resolves
+    const fmOpenPromise = capturedFileTreeProps.onOpenFile('/fast/b.docx')
+    await flushMicrotasks()
+
+    fileManagerOpenB.resolve({ recent: [{ path: '/fast/b.docx', name: 'b.docx' }] })
+    await fmOpenPromise
+    assert.equal(useEditorStore.getState().currentFile, '/fast/b.docx')
+    assert.deepEqual(useFileStore.getState().recentFiles, [{ path: '/fast/b.docx', name: 'b.docx' }])
+
+    // Now slow shortcut open (A) resolves late — must NOT overwrite B
+    shortcutOpenA.resolve({ recent: [{ path: '/slow/a.docx', name: 'a.docx' }] })
+    await flushMicrotasks(12)
+    assert.equal(
+      useEditorStore.getState().currentFile,
+      '/fast/b.docx',
+      'late shortcut open A must not overwrite faster FileManager open B',
+    )
+    assert.deepEqual(useFileStore.getState().recentFiles, [{ path: '/fast/b.docx', name: 'b.docx' }])
+
+    // ------------------------------------------------------------------
+    // Test 8: Cross-entry cancelled selectFile dialog does not invalidate in-flight open
+    // ------------------------------------------------------------------
+    const inFlightC = createDeferred()
+    mockDesktopApi.files.selectFile = async () => null
+    mockDesktopApi.files.open = async () => inFlightC.promise
+
+    const fmOpenC = capturedFileTreeProps.onOpenFile('/inflight/c.docx')
+    await flushMicrotasks()
+
+    // User opens shortcut file picker and clicks Cancel (returns null)
+    assert.equal(invokeOfficeAction('open'), true)
+    await flushMicrotasks()
+
+    inFlightC.resolve({ recent: [{ path: '/inflight/c.docx', name: 'c.docx' }] })
+    await fmOpenC
+    assert.equal(
+      useEditorStore.getState().currentFile,
+      '/inflight/c.docx',
+      'cancelled shortcut selectFile must not invalidate in-flight FileManager open',
+    )
+
+    await crossMounted.unmount()
+
+    // ------------------------------------------------------------------
+    // Test 9: Unmounting ShortcutHost & FileManager while open / selectFolder / list are in flight
+    // ------------------------------------------------------------------
+    resetStores(useEditorStore, useFileStore, useFileSessionStore)
+    capturedFileTreeProps = null
+    const pendingShortcutOpen = createDeferred()
+    const pendingFmOpen = createDeferred()
+    const pendingSelectFolder = createDeferred()
+    const pendingDirList = createDeferred()
+
+    let selectFolderCalls = 0
+    mockDesktopApi.files.getHome = async () => ({ path: '/home' })
+    mockDesktopApi.files.getRecent = async () => []
+    mockDesktopApi.files.selectFile = async () => ({ path: '/unmount/shortcut.docx' })
+    mockDesktopApi.files.selectFolder = () => {
+      selectFolderCalls += 1
+      return pendingSelectFolder.promise
+    }
+    mockDesktopApi.files.open = async (filePath) => (
+      filePath === '/unmount/shortcut.docx' ? pendingShortcutOpen.promise : pendingFmOpen.promise
+    )
+    mockDesktopApi.files.list = () => pendingDirList.promise
+
+    crossMounted = await mountApp(CrossEntryHarness, React, createRoot, act)
+    assert.ok(capturedFileTreeProps?.onOpenFile && capturedFileTreeProps?.onOpenDir)
+
+    // Start shortcut open, FileManager openFile, FileManager loadDir, and top openFolder button
+    assert.equal(invokeOfficeAction('open'), true)
+    const fmOpenDuringMount = capturedFileTreeProps.onOpenFile('/unmount/fm.docx')
+    const fmLoadDirDuringMount = capturedFileTreeProps.onOpenDir('/unmount/dir')
+    const homeButton = document.querySelector('[data-testid="file-manager-home-button"]')
+    const openFolderButton = Array.from(document.querySelectorAll('button[aria-label]')).find(
+      (btn) => btn !== homeButton,
+    )
+    assert.ok(openFolderButton, 'FileManager openFolder button must be rendered')
+    await act(async () => {
+      openFolderButton.click()
+      await flushMicrotasks()
+    })
+    assert.equal(selectFolderCalls, 1, 'clicking openFolder button must invoke desktopApi.files.selectFolder')
+
+    // Unmount both ShortcutHost and FileManager while all 4 IPC calls are in flight
+    await crossMounted.unmount()
+
+    let crossWritesAfterUnmount = 0
+    const unsubCrossEditor = useEditorStore.subscribe(() => { crossWritesAfterUnmount += 1 })
+    const unsubCrossFile = useFileStore.subscribe(() => { crossWritesAfterUnmount += 1 })
+    const unsubCrossSession = useFileSessionStore.subscribe(() => { crossWritesAfterUnmount += 1 })
+
+    try {
+      pendingShortcutOpen.resolve({ recent: [{ path: '/unmount/shortcut.docx', name: 'shortcut.docx' }] })
+      pendingFmOpen.resolve({ recent: [{ path: '/unmount/fm.docx', name: 'fm.docx' }] })
+      pendingSelectFolder.resolve({ path: '/unmount/picked-dir' })
+      pendingDirList.resolve([{ name: 'u.txt', path: '/unmount/dir/u.txt', isDir: false }])
+      await Promise.all([fmOpenDuringMount, fmLoadDirDuringMount])
+      await flushMicrotasks(16)
+    } finally {
+      unsubCrossEditor()
+      unsubCrossFile()
+      unsubCrossSession()
+    }
+
+    assert.equal(
+      crossWritesAfterUnmount,
+      0,
+      'unmounted shortcut host and FileManager must perform zero store writes when in-flight IPC resolves',
+    )
     assert.equal(useEditorStore.getState().currentFile, null)
     assert.equal(useFileStore.getState().currentDir, '')
     assert.deepEqual(useFileStore.getState().entries, [])

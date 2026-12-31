@@ -5,6 +5,31 @@ import { pathKey } from '@/lib/path'
 const MAX_RECENT_DIRECTORIES = 10
 const MAX_OPEN_FILES = 100
 
+let fileOpenSeq = 0
+let folderOpenSeq = 0
+
+export function beginFileOpenRequest(): number {
+  fileOpenSeq += 1
+  return fileOpenSeq
+}
+
+export function isCurrentFileOpenRequest(seq: number): boolean {
+  return seq === fileOpenSeq
+}
+
+export function beginFolderOpenRequest(): number {
+  folderOpenSeq += 1
+  return folderOpenSeq
+}
+
+export function isCurrentFolderOpenRequest(seq: number): boolean {
+  return seq === folderOpenSeq
+}
+
+export function getCurrentFolderOpenSeq(): number {
+  return folderOpenSeq
+}
+
 function uniquePaths(paths: string[], limit: number): string[] {
   const seen = new Set<string>()
   const result: string[] = []

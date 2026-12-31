@@ -3,7 +3,11 @@ import { releaseDocumentGrant } from '@/platform/grants'
 import { Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react'
 import { AlertTriangle, FileText, Keyboard, RefreshCw, X } from 'lucide-react'
 import { commitDocumentNavigation, probeDocumentDirty, registerDocumentNavigationGuard, useEditorStore } from '@/stores/editor.store'
-import { useFileSessionStore } from '@/stores/file-session.store'
+import {
+  beginFileOpenRequest,
+  isCurrentFileOpenRequest,
+  useFileSessionStore,
+} from '@/stores/file-session.store'
 import { isEditable } from '@/lib/clipboard-paste'
 import { useGlobalOfficeShortcutListener, useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { useTranslation } from '@/lib/i18n/runtime'
@@ -738,18 +742,28 @@ export function LightweightDocumentEditor() {
     if (id) closeTab(id)
   }, [closeTab])
 
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
   const newDocument = useCallback(() => {
     void (async () => {
       const selected = await desktopApi.files.selectFile('all')
-      if (!selected) return
+      if (!mountedRef.current || !selected) return
       const target = selected.path
       // 图片等文件交给系统默认应用打开
       if (isImageFile(target)) {
         await desktopApi.files.openExternal(target)
         return
       }
+      const fileSeq = beginFileOpenRequest()
       preloadEditorForPath(target)
       await desktopApi.files.open(target)
+      if (!mountedRef.current || !isCurrentFileOpenRequest(fileSeq)) return
       setCurrentFile(target)
     })().catch((error: unknown) => {
       console.error('Failed to open the selected document', error)
@@ -1119,22 +1133,7 @@ export function LightweightDocumentEditor() {
   )
 
   const codeHandlers = useMemo<ShortcutHandlerMap>(() => ({
-    open: () => {
-      void (async () => {
-        const selected = await desktopApi.files.selectFile('all')
-        if (!selected) return
-        const target = selected.path
-        if (isImageFile(target)) {
-          await desktopApi.files.openExternal(target)
-          return
-        }
-        preloadEditorForPath(target)
-        await desktopApi.files.open(target)
-        setCurrentFile(target)
-      })().catch((error: unknown) => {
-        console.error('Failed to open the selected document', error)
-      })
-    },
+    open: newDocument,
     newWindow: () => {
       void desktopApi.app.newWindow()
     },
@@ -1193,7 +1192,7 @@ export function LightweightDocumentEditor() {
     zoomIn: () => invokeDocumentZoomCommand('zoomIn'),
     zoomOut: () => invokeDocumentZoomCommand('zoomOut'),
     zoomReset: () => invokeDocumentZoomCommand('zoomReset'),
-  }), [closeActiveTab, setCurrentFile, switchTabByOffset])
+  }), [closeActiveTab, newDocument, switchTabByOffset])
   useOfficeShortcuts('text', codeHandlers, kind === 'code')
 
   // Empty-state still supports open / new window / shortcut settings
