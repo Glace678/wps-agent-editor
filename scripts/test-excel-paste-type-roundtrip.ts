@@ -432,12 +432,199 @@ async function runPureImageClipboardFeedbackRegression() {
   console.log('PASS  pure image/png clipboard emits explicit status feedback without falling back to stale copy')
 }
 
+async function runHtmlMsoTextFormatRoundtripRegression() {
+  const inlineHtml = [
+    '<table><tr>',
+    `<td style="mso-number-format:'\\@';">00123</td>`,
+    `<td style="mso-number-format:'\\@';">0</td>`,
+    `<td style="mso-number-format:'\\@';">FALSE</td>`,
+    '</tr></table>',
+  ].join('')
+
+  const excelStyleClassHtml = [
+    '<style><!--',
+    '.xl65',
+    '\t{mso-style-parent:style0;',
+    '\tmso-number-format:"\\@";}',
+    '--></style>',
+    '<table><tr>',
+    '<td class="xl65">00123</td>',
+    '<td class="xl65">0</td>',
+    '<td class="xl65">FALSE</td>',
+    '</tr></table>',
+  ].join('\n')
+
+  const standardCssClassHtml = [
+    '<style>.text-cell { mso-number-format: \'\\@\'; }</style>',
+    '<table><tr>',
+    '<td class="text-cell">00123</td>',
+    '<td class="text-cell">0</td>',
+    '<td class="text-cell">FALSE</td>',
+    '</tr></table>',
+  ].join('')
+
+  await withDom(async () => {
+    for (const [label, core] of [
+      ['ESM', coreEsm],
+      ['CJS', coreCjs],
+    ] as const) {
+      const ctx = makeContext(8, 6)
+      ctx.formulaCache = new core.FormulaCache()
+
+      // Row 0: external inline style mso-number-format:'\@'
+      ctx.luckysheet_select_save = [{ row: [0, 0], column: [0, 0], row_focus: 0, column_focus: 0 }]
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(ctx, makeHtmlPasteEvent(inlineHtml))
+
+      // Row 1: external <style> .xl65 rule
+      ctx.luckysheet_select_save = [{ row: [1, 1], column: [0, 0], row_focus: 1, column_focus: 0 }]
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(ctx, makeHtmlPasteEvent(excelStyleClassHtml))
+
+      // Row 2: standard CSS <style> class rule
+      ctx.luckysheet_select_save = [{ row: [2, 2], column: [0, 0], row_focus: 2, column_focus: 0 }]
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(ctx, makeHtmlPasteEvent(standardCssClassHtml))
+
+      // Row 3: cross-tab copy via rangeValueToHtml -> paste into fresh context
+      const sourceCtx = makeContext(4, 4)
+      sourceCtx.formulaCache = new core.FormulaCache()
+      const sourceData = sourceCtx.luckysheetfile[0].data!
+      sourceData[0][0] = { v: '00123', m: '00123', ct: { fa: '@', t: 's' } }
+      sourceData[0][1] = { v: '0', m: '0', ct: { fa: '@', t: 's' } }
+      sourceData[0][2] = { v: 'FALSE', m: 'FALSE', ct: { fa: 'General', t: 's' }, qp: 1 }
+      const copiedHtml = core.rangeValueToHtml(sourceCtx, 'sheet-1', [
+        { row: [0, 0], column: [0, 2] },
+      ])
+      assert.ok(typeof copiedHtml === 'string', `${label}: rangeValueToHtml returns HTML string`)
+      assert.match(
+        copiedHtml,
+        /mso-number-format:'\\@';/,
+        `${label}: rangeValueToHtml emits mso-number-format:'\\@'; for text/qp cells`,
+      )
+
+      ctx.luckysheet_select_save = [{ row: [3, 3], column: [0, 0], row_focus: 3, column_focus: 0 }]
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(ctx, makeHtmlPasteEvent(copiedHtml))
+
+      const expected = ['00123', '0', 'FALSE']
+      const sheetData = ctx.luckysheetfile[0].data!
+      for (let r = 0; r < 4; r += 1) {
+        for (let c = 0; c < expected.length; c += 1) {
+          const cell = sheetData[r]?.[c]
+          assert.ok(cell, `${label}: row ${r} col ${c} should exist`)
+          assert.equal(cell.v, expected[c], `${label}: row ${r} col ${c} v should remain string ${expected[c]}`)
+          assert.equal(cell.m, expected[c], `${label}: row ${r} col ${c} m should remain string ${expected[c]}`)
+          assert.equal(cell.ct?.fa, '@', `${label}: row ${r} col ${c} ct.fa should be @`)
+          assert.equal(cell.ct?.t, 's', `${label}: row ${r} col ${c} ct.t should be s`)
+          assert.equal(cell.qp, 1, `${label}: row ${r} col ${c} qp should be 1`)
+        }
+      }
+
+      // Verify XLSX export roundtrip preserves String type for all 4 rows
+      const buffer = await sheetsToXlsxBuffer(ctx.luckysheetfile as unknown as Sheet[])
+      const workbook = new ExcelJS.Workbook()
+      await workbook.xlsx.load(Buffer.from(buffer) as unknown as ArrayBuffer)
+      const ws = workbook.getWorksheet('Sheet1')
+      assert.ok(ws, `${label}: Sheet1 exists in exported XLSX`)
+      for (let excelRow = 1; excelRow <= 4; excelRow += 1) {
+        for (let c = 0; c < expected.length; c += 1) {
+          const xCell: ExcelJS.Cell = ws.getCell(excelRow, c + 1)
+          assert.equal(
+            xCell.type,
+            ExcelJS.ValueType.String,
+            `${label}: XLSX row ${excelRow} col ${c + 1} should be String`,
+          )
+          assert.equal(
+            xCell.value,
+            expected[c],
+            `${label}: XLSX row ${excelRow} col ${c + 1} should equal ${expected[c]}`,
+          )
+        }
+      }
+    }
+  })
+  console.log('PASS  HTML mso-number-format (inline, <style> class, and cross-tab rangeValueToHtml) preserves string types through XLSX')
+}
+
+async function runHtmlEmptyTagsAndEntitiesRegression() {
+  const html = '<table><tr><td><span></span></td><td><br></td><td>A &amp; B</td></tr></table>'
+
+  await withDom(() => {
+    for (const [label, core] of [
+      ['ESM', coreEsm],
+      ['CJS', coreCjs],
+    ] as const) {
+      const ctx = makeContext(6, 6)
+      ctx.formulaCache = new core.FormulaCache()
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(ctx, makeHtmlPasteEvent(html))
+
+      const row0 = ctx.luckysheetfile[0].data?.[0]
+      assert.ok(row0, `${label}: row 0 exists`)
+      const spanCell = row0[0]
+      const brCell = row0[1]
+      const entityCell = row0[2]
+
+      assert.equal(spanCell?.v, undefined, `${label}: <td><span></span></td> v must be undefined`)
+      assert.equal(spanCell?.m, '', `${label}: <td><span></span></td> m must be empty string`)
+      assert.equal(brCell?.v, undefined, `${label}: <td><br></td> v must be undefined`)
+      assert.equal(brCell?.m, '', `${label}: <td><br></td> m must be empty string`)
+      assert.equal(entityCell?.v, 'A & B', `${label}: <td>A &amp; B</td> v must be decoded`)
+      assert.equal(entityCell?.m, 'A & B', `${label}: <td>A &amp; B</td> m must be decoded`)
+    }
+  })
+  console.log('PASS  HTML empty inline tags paste as blank cells and HTML entities decode cleanly')
+}
+
+async function runHtmlPasteFormulaOverwriteCalcChainRegression() {
+  const html = '<table><tr><td>100</td></tr></table>'
+
+  await withDom(() => {
+    for (const [label, core] of [
+      ['ESM', coreEsm],
+      ['CJS', coreCjs],
+    ] as const) {
+      const ctx = makeContext(6, 6)
+      ctx.formulaCache = new core.FormulaCache()
+      const sheet = ctx.luckysheetfile[0]
+      const sheetData = sheet.data!
+      sheetData[0][0] = { f: '=10+5', v: 15, m: '15', ct: { fa: 'General', t: 'n' } }
+      sheetData[0][1] = { f: '=A1*2', v: 30, m: '30', ct: { fa: 'General', t: 'n' } }
+      sheet.calcChain = [
+        { r: 0, c: 0, id: 'sheet-1', func: [true, 15, '=10+5'] },
+        { r: 0, c: 1, id: 'sheet-1', func: [true, 30, '=A1*2'] },
+      ]
+
+      ctx.luckysheet_select_save = [{ row: [0, 0], column: [0, 0], row_focus: 0, column_focus: 0 }]
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(ctx, makeHtmlPasteEvent(html))
+
+      const a1 = sheet.data?.[0]?.[0]
+      const b1 = sheet.data?.[0]?.[1]
+      assert.ok(a1, `${label}: A1 exists after HTML paste`)
+      assert.equal(a1.v, 100, `${label}: A1.v should be 100`)
+      assert.equal(a1.f, undefined, `${label}: A1.f should be undefined after overwrite`)
+      const hasA1InCalcChain = (sheet.calcChain || []).some(
+        (entry) => entry.r === 0 && entry.c === 0 && entry.id === 'sheet-1',
+      )
+      assert.equal(hasA1InCalcChain, false, `${label}: calcChain must no longer contain A1`)
+      assert.ok(b1, `${label}: B1 exists after HTML paste`)
+      assert.equal(b1.v, 200, `${label}: downstream formula B1 (=A1*2) should refresh to 200`)
+    }
+  })
+  console.log('PASS  HTML paste overwriting formula cell cleans calcChain and recalculates downstream dependents')
+}
+
   console.log('PASS  TSV paste type parsing & apostrophe stripping round-trip cleanly through XLSX')
 
   await runHtmlStyleTrailingNewlineRegression()
   await runTdRuleWithoutVerticalAlignRegression()
   await runRowspanOverflowRegression()
   await runPureImageClipboardFeedbackRegression()
+  await runHtmlMsoTextFormatRoundtripRegression()
+  await runHtmlEmptyTagsAndEntitiesRegression()
+  await runHtmlPasteFormulaOverwriteCalcChainRegression()
 }
 
 main().catch((err) => {
