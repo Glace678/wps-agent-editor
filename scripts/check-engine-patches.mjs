@@ -4,27 +4,23 @@
 // `npm ci --ignore-scripts` skips postinstall, leaving node_modules on pristine
 // engines while all source-level tests still pass (wps_07 A1/A3).
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { Module } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
+import vm from 'node:vm'
+import { transformSync } from 'esbuild'
 import { runFortuneCoreParityCheck } from './sync-fortune-core-cjs.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-
-const failures = []
-function check(condition, message) {
-  if (!condition) failures.push(message)
-}
+const PATCH_TARGET_RE = /^\+\+\+ b\/(node_modules\/[^\n]+)$/gm
+const JS_FILE_EXT_RE = /\.(?:js|mjs|cjs)$/
+const ESM_EXT_RE = /\.(?:es\.js|esm\.js|mjs)$/
 
 function readText(target) {
   return readFileSync(target, 'utf8').replace(/\r\n/g, '\n')
 }
-function installedVersion(packageDir) {
-  const manifest = JSON.parse(readText(path.join(root, 'node_modules', packageDir, 'package.json')))
-  return manifest.version
-}
 
-// 1. Committed patch artifacts exist.
-const committedPatches = [
+export const COMMITTED_ENGINE_PATCHES = [
   'patches/@aiden0z+pptx-renderer+1.2.4.patch',
   'patches/@formulajs+formulajs+2.9.3.patch',
   'patches/@fortune-sheet+core+1.0.4.patch',
@@ -32,6 +28,130 @@ const committedPatches = [
   'patches/@fortune-sheet+react+1.0.4.patch',
   'patches/superdoc+1.44.0.patch',
 ]
+
+export function collectPatchedJsTargets(rootDir, patchFiles = COMMITTED_ENGINE_PATCHES) {
+  const targets = new Set()
+  for (const patchFile of patchFiles) {
+    const patchPath = path.join(rootDir, patchFile)
+    if (!existsSync(patchPath)) {
+      continue
+    }
+    const patchText = readText(patchPath)
+    PATCH_TARGET_RE.lastIndex = 0
+    for (const match of patchText.matchAll(PATCH_TARGET_RE)) {
+      const relativeTarget = match[1].replace(/\\/g, '/')
+      if (JS_FILE_EXT_RE.test(relativeTarget)) {
+        targets.add(relativeTarget)
+      }
+    }
+  }
+  return [...targets].sort()
+}
+
+export function resolveJsModuleKind(rootDir, relativeFilePath) {
+  const normalized = relativeFilePath.replace(/\\/g, '/')
+  if (normalized.endsWith('.cjs')) {
+    return 'cjs'
+  }
+  if (ESM_EXT_RE.test(normalized)) {
+    return 'esm'
+  }
+  if (normalized.includes('/es/') || normalized.includes('/esm/')) {
+    return 'esm'
+  }
+  if (normalized.includes('/lib/') || normalized.includes('/cjs/')) {
+    return 'cjs'
+  }
+  const segments = normalized.split('/')
+  if (segments[0] === 'node_modules' && segments.length >= 2) {
+    const packageDir = segments[1].startsWith('@') && segments.length >= 3
+      ? path.join(rootDir, segments[0], segments[1], segments[2])
+      : path.join(rootDir, segments[0], segments[1])
+    const manifestPath = path.join(packageDir, 'package.json')
+    if (existsSync(manifestPath)) {
+      const manifest = JSON.parse(readText(manifestPath))
+      if (manifest.type === 'module') {
+        return 'esm'
+      }
+    }
+  }
+  return 'cjs'
+}
+
+function formatParseError(error) {
+  if (error && Array.isArray(error.errors) && error.errors.length > 0) {
+    const first = error.errors[0]
+    if (first && first.location) {
+      const loc = first.location
+      return `${loc.file}:${loc.line}:${loc.column}: ${first.text}`
+    }
+    if (first && typeof first.text === 'string') {
+      return first.text
+    }
+  }
+  if (error instanceof Error) {
+    return error.message.split('\n')[0]
+  }
+  return String(error)
+}
+
+export function checkJsFileSyntax(rootDir, relativeFilePath) {
+  const normalized = relativeFilePath.replace(/\\/g, '/')
+  const kind = resolveJsModuleKind(rootDir, normalized)
+  const fullPath = path.join(rootDir, ...normalized.split('/'))
+  if (!existsSync(fullPath)) {
+    return {
+      ok: false,
+      kind,
+      error: `missing patched JS file: ${normalized}`,
+    }
+  }
+  const source = readFileSync(fullPath, 'utf8')
+  try {
+    if (kind === 'esm') {
+      transformSync(source, {
+        loader: 'js',
+        format: 'esm',
+        sourcefile: normalized,
+      })
+    } else {
+      new vm.Script(Module.wrap(source), { filename: normalized })
+    }
+    return { ok: true, kind }
+  } catch (error) {
+    return {
+      ok: false,
+      kind,
+      error: `invalid ${kind.toUpperCase()} syntax in ${normalized}: ${formatParseError(error)}`,
+    }
+  }
+}
+
+export function verifyPatchedJsSyntax(rootDir, patchFiles = COMMITTED_ENGINE_PATCHES) {
+  const syntaxFailures = []
+  const targets = collectPatchedJsTargets(rootDir, patchFiles)
+  for (const relativeTarget of targets) {
+    const result = checkJsFileSyntax(rootDir, relativeTarget)
+    if (!result.ok) {
+      syntaxFailures.push(result.error)
+    }
+  }
+  return syntaxFailures
+}
+
+function runEnginePatchChecks() {
+const failures = []
+function check(condition, message) {
+  if (!condition) failures.push(message)
+}
+
+function installedVersion(packageDir) {
+  const manifest = JSON.parse(readText(path.join(root, 'node_modules', packageDir, 'package.json')))
+  return manifest.version
+}
+
+// 1. Committed patch artifacts exist.
+const committedPatches = COMMITTED_ENGINE_PATCHES
 for (const patchFile of committedPatches) {
   check(existsSync(path.join(root, patchFile)), `missing committed engine patch: ${patchFile}`)
 }
@@ -788,10 +908,27 @@ check(
   '@formulajs/formulajs patch markers missing from lib/statistical.js',
 )
 
+// 4. Verify all patched JS targets in node_modules parse cleanly as ESM or CJS.
+const syntaxFailures = verifyPatchedJsSyntax(root, committedPatches)
+for (const syntaxFailure of syntaxFailures) {
+  check(false, syntaxFailure)
+}
+
 if (failures.length > 0) {
   console.error('Engine patch verification failed:')
-  for (const failure of failures) console.error(`  ✗ ${failure}`)
+  for (const failure of failures) {
+    console.error(`  ✗ ${failure}`)
+  }
   process.exit(1)
 }
 
-console.log('engine patches verified: committed artifacts, versions, and installed markers all match')
+console.log('engine patches verified: committed artifacts, versions, installed markers, and JS syntax all match')
+}
+
+function isMainModule() {
+  return process.argv[1] != null && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+}
+
+if (isMainModule()) {
+  runEnginePatchChecks()
+}
