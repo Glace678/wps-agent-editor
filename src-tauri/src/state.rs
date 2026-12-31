@@ -1194,6 +1194,41 @@ pub(crate) fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -
     atomic_write_json_with_limit(path, value, MAX_VERSIONED_JSON_BYTES)
 }
 
+pub(crate) fn persist_sanitized_state_file<T: Serialize + ?Sized>(
+    path: &Path,
+    resource: &str,
+    sanitized: &T,
+) -> (PathBuf, &'static str) {
+    match backup_original_snapshot(path) {
+        Ok(backup_path) => match atomic_write_json(path, sanitized) {
+            Ok(()) => (backup_path, ""),
+            Err(error) => {
+                log::warn!(
+                    "Backed up original {resource} file to {} before sanitizing entries, \
+                     but failed to write sanitized {resource} file to {}: {error}",
+                    backup_path.display(),
+                    path.display()
+                );
+                (
+                    backup_path,
+                    " (original file preserved unchanged; failed to rewrite primary file)",
+                )
+            }
+        },
+        Err(error) => {
+            log::warn!(
+                "Failed to back up original {resource} file {} before sanitizing entries; \
+                 leaving original file unmodified: {error}",
+                path.display()
+            );
+            (
+                path.to_path_buf(),
+                " (original file preserved unchanged; backup failed)",
+            )
+        }
+    }
+}
+
 fn atomic_write_json_with_limit<T: Serialize + ?Sized>(
     path: &Path,
     value: &T,
