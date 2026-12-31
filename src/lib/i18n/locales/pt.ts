@@ -615,6 +615,8 @@ export const pt = {
     environmentVariables: 'Variáveis de ambiente: {variables}',
     localNoApiKey: 'O Ollama local não requer uma chave da API',
     configured: 'Configurado',
+    authLoadFailed: 'Não foi possível carregar o status das credenciais dos provedores. O provedor ativado foi preservado.',
+    retry: 'Tentar novamente',
   },
   shortcutSettings: {
     categoryFile: 'Arquivo',

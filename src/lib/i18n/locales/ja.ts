@@ -615,6 +615,8 @@ export const ja = {
     environmentVariables: '環境変数: {variables}',
     localNoApiKey: 'ローカル Ollama では API キーは不要です',
     configured: '設定済み',
+    authLoadFailed: 'プロバイダーの認証状態を読み込めませんでした。現在の有効設定は保持されています。',
+    retry: '再試行',
   },
   shortcutSettings: {
     categoryFile: 'ファイル',

@@ -615,6 +615,8 @@ export const de = {
     environmentVariables: 'Umgebungsvariablen: {variables}',
     localNoApiKey: 'Lokales Ollama benötigt keinen API-Schlüssel',
     configured: 'Konfiguriert',
+    authLoadFailed: 'Der Anmeldestatus der Anbieter konnte nicht geladen werden. Der aktivierte Anbieter wurde beibehalten.',
+    retry: 'Erneut versuchen',
   },
   shortcutSettings: {
     categoryFile: 'Datei',

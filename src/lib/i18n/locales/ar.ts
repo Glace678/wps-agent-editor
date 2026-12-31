@@ -615,6 +615,8 @@ export const ar = {
     environmentVariables: 'متغيرات البيئة: {variables}',
     localNoApiKey: 'لا يتطلب Ollama المحلي مفتاح API',
     configured: 'تم الإعداد',
+    authLoadFailed: 'تعذّر تحميل حالة بيانات اعتماد موفّري النماذج. تم الاحتفاظ بإعداد الموفّر المفعّل.',
+    retry: 'إعادة المحاولة',
   },
   shortcutSettings: {
     categoryFile: 'ملف',
