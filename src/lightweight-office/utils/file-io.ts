@@ -418,8 +418,9 @@ export async function readPresentationBuffer(
   options?: ReadFileOptions,
 ): Promise<PresentationFileBuffer> {
   const clone = options?.clone === true
+  const skipCache = options?.skipCache === true
   const key = preparedCacheKey('presentation', filePath)
-  if (preparedFileCache.has(key)) {
+  if (!skipCache && preparedFileCache.has(key)) {
     const stat = await tryStatFile(filePath)
     const cached = getValidatedPreparedEntry<PresentationFileBuffer>(key, stat)
     if (cached) {
@@ -427,7 +428,7 @@ export async function readPresentationBuffer(
     }
   }
   const epoch = invalidationEpoch
-  const statBefore = await tryStatFile(filePath)
+  const statBefore = skipCache ? null : await tryStatFile(filePath)
   const result = await desktopApi.documents.preparePresentation(filePath)
   const bytes = toUint8Array(result.data)
   const presentationBuffer: PresentationFileBuffer = withLazyBuffer(
@@ -441,15 +442,17 @@ export async function readPresentationBuffer(
       accountPreparedEntryExtraBytes(key, presentationBuffer, extraBytes)
     },
   )
-  const statAfter = epoch === invalidationEpoch && statBefore ? await tryStatFile(filePath) : null
-  const budget = currentPreparedCacheBudget()
-  if (
-    epoch === invalidationEpoch
-    && hasConsistentStat(statBefore, statAfter)
-    && bytes.byteLength > 0
-    && bytes.byteLength <= budget.maxEntryBytes
-  ) {
-    putPreparedEntry(key, filePath, statAfter, bytes.byteLength, presentationBuffer)
+  if (!skipCache) {
+    const statAfter = epoch === invalidationEpoch && statBefore ? await tryStatFile(filePath) : null
+    const budget = currentPreparedCacheBudget()
+    if (
+      epoch === invalidationEpoch
+      && hasConsistentStat(statBefore, statAfter)
+      && bytes.byteLength > 0
+      && bytes.byteLength <= budget.maxEntryBytes
+    ) {
+      putPreparedEntry(key, filePath, statAfter, bytes.byteLength, presentationBuffer)
+    }
   }
   return clone ? clonePresentationFileBuffer(presentationBuffer) : presentationBuffer
 }

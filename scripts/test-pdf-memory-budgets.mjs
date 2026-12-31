@@ -35,7 +35,17 @@ import {
   getPdfRenderedBitmapBudget,
   totalRenderedRgbaBytes,
 } from '../src/lightweight-office/editors/use-pdf-visible-renders.tsx'
-import { computeMountedPdfPages } from '../src/lightweight-office/editors/PdfViewer.tsx'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  clearAllRegisteredCaches,
+} from '../src/lib/cache-lifecycle.ts'
+import {
+  computeMountedPdfPages,
+  registerPdfViewerCacheEviction,
+  releasePdfPageCanvases,
+} from '../src/lightweight-office/editors/PdfViewer.tsx'
 import {
   clearCachedSystemFonts,
   getCachedSystemFontStats,
@@ -805,6 +815,147 @@ function testMemoryTierPdfBitmapAndWarmPoolBudgets() {
   MuPdfWorkerClient.configureWarmPoolLimits(null)
 }
 
+function testPdfHiddenVisibleEvictionAndSaveGuard() {
+  const closedBitmaps = []
+  const makeRendered = (pageIndex) => ({
+    bitmap: {
+      width: 1654,
+      height: 2339,
+      close() {
+        closedBitmaps.push(pageIndex)
+      },
+    },
+    renderId: pageIndex + 1,
+    targetWidth: 1654,
+    rotation: 0,
+    deviceScale: 2,
+    width: 1654,
+    height: 2339,
+    decodedBytes: 1654 * 2339 * 4,
+  })
+
+  const renderedPagesRef = {
+    current: new Map([
+      [0, makeRendered(0)],
+      [1, makeRendered(1)],
+      [2, makeRendered(2)],
+    ]),
+  }
+  const inFlightRendersRef = { current: new Map([[1, { sequence: 1 }]]) }
+  const textLayersRef = {
+    current: new Map([
+      [0, { pageIndex: 0, lines: [] }],
+      [1, { pageIndex: 1, lines: [] }],
+      [2, { pageIndex: 2, lines: [] }],
+    ]),
+  }
+  const pageLinksRef = { current: new Map([[0, []], [1, []]]) }
+  const previewUrlsRef = { current: new Map() }
+  const previewRectDimsRef = { current: new Map() }
+  const cancelCalls = []
+  const clientRef = {
+    current: {
+      cancelRenders(opts) {
+        cancelCalls.push(opts)
+      },
+      cancelTextLayers() {},
+      cancelPageLinks() {},
+      evictOffscreenCaches() {
+        return 0
+      },
+      trimStore() {
+        return Promise.resolve()
+      },
+    },
+  }
+  const fakeCanvases = [
+    { width: 1654, height: 2339 },
+    { width: 1654, height: 2339 },
+  ]
+  const fakeScrollRoot = {
+    querySelectorAll(selector) {
+      assert.equal(selector, 'canvas[data-pdf-page-canvas]')
+      return fakeCanvases
+    },
+  }
+  let hidden = true
+  let saving = true
+  let renderedChanged = 0
+  let hiddenEvictedCount = 0
+
+  const unregister = registerPdfViewerCacheEviction({
+    filePath: '/tmp/hidden-evict.pdf',
+    clientRef,
+    getVisiblePages: () => new Set([0, 1]),
+    getIdleProtectedPages: () => new Set([0, 1, 2]),
+    getPinnedSelectionSpan: () => ({ minPage: 1, maxPage: 1 }),
+    getAnnotations: () => [],
+    renderedPagesRef,
+    inFlightRendersRef,
+    textLayersRef,
+    pageLinksRef,
+    previewUrlsRef,
+    previewRectDimsRef,
+    onRenderedPagesChanged: () => {
+      renderedChanged += 1
+    },
+    onTextLayersChanged: () => {},
+    onPageLinksChanged: () => {},
+    onPreviewUrlsChanged: () => {},
+    isWindowHidden: () => hidden,
+    isSaving: () => saving,
+    releasePageCanvases: () => releasePdfPageCanvases(fakeScrollRoot),
+    onHiddenVisibleEvicted: () => {
+      hiddenEvictedCount += 1
+    },
+  })
+
+  try {
+    // 1. In-flight save/export while hidden must NOT cancel renders or evict visible pages/canvases.
+    clearAllRegisteredCaches()
+    assert.equal(cancelCalls.length, 0, 'in-flight save/export must not cancel renders')
+    assert.equal(renderedPagesRef.current.has(0), true, 'visible page 0 stays during active save')
+    assert.equal(renderedPagesRef.current.has(1), true, 'visible page 1 stays during active save')
+    assert.equal(renderedPagesRef.current.has(2), false, 'offscreen page 2 can still be evicted')
+    assert.equal(fakeCanvases[0].width, 1654, 'canvas must not be zeroed during active save')
+    assert.equal(hiddenEvictedCount, 0)
+
+    // 2. Visible window clear() still protects visiblePages.
+    saving = false
+    hidden = false
+    clearAllRegisteredCaches()
+    assert.equal(renderedPagesRef.current.size, 2, 'visible window clear() keeps visiblePages')
+    assert.equal(fakeCanvases[0].width, 1654)
+    assert.equal(hiddenEvictedCount, 0)
+
+    // 3. Hidden window with no save releases visiblePages ImageBitmaps & zeroes canvases while keeping pinnedSelectionSpan.
+    hidden = true
+    clearAllRegisteredCaches()
+    assert.equal(renderedPagesRef.current.size, 0, 'hidden clear() must release all renderedPages including visiblePages')
+    assert.equal(inFlightRendersRef.current.size, 0)
+    assert.ok(closedBitmaps.includes(0) && closedBitmaps.includes(1), 'visible ImageBitmaps must be closed')
+    assert.equal(fakeCanvases[0].width, 0)
+    assert.equal(fakeCanvases[0].height, 0)
+    assert.equal(fakeCanvases[1].width, 0)
+    assert.equal(fakeCanvases[1].height, 0)
+    assert.equal(textLayersRef.current.has(1), true, 'pinnedSelectionSpan text layer must remain protected')
+    assert.equal(textLayersRef.current.has(0), false)
+    assert.equal(hiddenEvictedCount, 1)
+    assert.ok(renderedChanged >= 2)
+  } finally {
+    unregister()
+  }
+
+  // Source guard: PdfViewer wires evictedWhileHiddenRef + rAF restore + savingRef + occlusion subscription.
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const pdfViewerSrc = readFileSync(path.join(rootDir, 'src/lightweight-office/editors/PdfViewer.tsx'), 'utf8')
+  assert.match(pdfViewerSrc, /evictedWhileHiddenRef/)
+  assert.match(pdfViewerSrc, /savingRef\.current = saving/)
+  assert.match(pdfViewerSrc, /subscribeWindowOccluded/)
+  assert.match(pdfViewerSrc, /requestAnimationFrame/)
+  assert.match(pdfViewerSrc, /setRenderDispatchTick/)
+}
+
 async function main() {
   const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
   Object.defineProperty(globalThis, 'Worker', { value: WorkerPort, configurable: true })
@@ -815,6 +966,7 @@ async function main() {
     await testBoundedStampPreviewLru()
     await testIncrementalStampPreviewsAndPasswordRetry()
     await testFontCacheCleanupAndBufferSafety()
+    testPdfHiddenVisibleEvictionAndSaveGuard()
   } finally {
     MuPdfWorkerClient.clearWarmPool()
     if (originalWorker) Object.defineProperty(globalThis, 'Worker', originalWorker)

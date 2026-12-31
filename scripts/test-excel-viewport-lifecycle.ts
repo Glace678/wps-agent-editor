@@ -4,6 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   MAX_EXCEL_DEVICE_PIXEL_RATIO,
+  createExcelHiddenEvictionController,
   createExcelLayoutSyncScheduler,
   createExcelZoomWheelCoalescer,
   createLatestFrameCoalescer,
@@ -423,6 +424,49 @@ assert.match(fortunePatchSrc, /target\.height = 0;/)
   assert.match(pickerSrc, /coalescer\.flush\(\)/)
   assert.match(pickerSrc, /coalescer\.cancel\(\)/)
   assert.match(pickerSrc, /window\.addEventListener\('pointercancel', onPointerCancel, true\)/)
+}
+
+// 8. Excel hidden-state formula auxiliary cache eviction under !isSaving() && isWindowHidden().
+{
+  let hidden = true
+  let saving = true
+  let formulaClearCount = 0
+  let textClearCount = 0
+  const mockCanvas = { width: 1200, height: 800 }
+  const controller = createExcelHiddenEvictionController({
+    onClearTextCaches: () => {
+      textClearCount += 1
+    },
+    onClearFormulaCaches: () => {
+      formulaClearCount += 1
+    },
+    isSaving: () => saving,
+    isWindowHidden: () => hidden,
+    releaseCanvases: () => releaseExcelCanvases({ querySelectorAll: () => [mockCanvas] }),
+    onRestoreViewport: () => {},
+  })
+
+  // Active save blocks formula auxiliary cache clear even while hidden.
+  controller.clear()
+  assert.equal(textClearCount, 1)
+  assert.equal(formulaClearCount, 0, 'in-flight save must block formula auxiliary cache clear')
+
+  // Visible window does not clear formula auxiliary cache.
+  saving = false
+  hidden = false
+  controller.clear()
+  assert.equal(formulaClearCount, 0, 'visible window must not clear formula auxiliary cache')
+
+  // Hidden + not saving clears formula auxiliary cache and zeroes canvas.
+  hidden = true
+  controller.clear()
+  assert.equal(formulaClearCount, 1, 'hidden clear under !isSaving() must clear formula auxiliary cache')
+  assert.equal(mockCanvas.width, 0)
+  controller.dispose()
+
+  assert.match(excelEditorSrc, /onClearFormulaCaches:/)
+  assert.match(excelEditorSrc, /clearFormulaAuxiliaryCaches\?\.\(\)/)
+  assert.match(fortunePatchSrc, /clearFormulaAuxiliaryCaches: function clearFormulaAuxiliaryCaches\(\)/)
 }
 
 console.log('PASS  excel viewport lifecycle: capped DPR, rAF resize/zoom/drag coalescing, and canvas release')

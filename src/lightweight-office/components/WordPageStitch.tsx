@@ -17,6 +17,8 @@ export interface PresentationEditorLike {
   setLayoutMode?: (mode: 'vertical' | 'horizontal' | 'book', options?: SetLayoutModeOptions) => void
   setZoom?: (zoom: number) => void
   zoom?: number
+  setMaxDetachedPageCacheSize?: (limit: number) => void
+  clearDetachedPageCache?: () => number
   getLayoutOptions?: () => {
     layoutMode?: 'vertical' | 'horizontal' | 'book'
     zoom?: number

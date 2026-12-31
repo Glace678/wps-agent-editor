@@ -15,6 +15,10 @@ import {
   readWordBuffer,
 } from '../src/lightweight-office/utils/file-io'
 import { registerWordEditorCacheEviction } from '../src/lightweight-office/editors/word-cache-lifecycle'
+import {
+  getWordDetachedPageCacheCapacity,
+  WORD_DETACHED_PAGE_CACHE_CAPACITY,
+} from '../src/lib/memory-tier'
 import { desktopApi } from '../src/platform'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -1295,6 +1299,100 @@ async function main() {
     )
   }
 
+  // 10. DomPainter detachedPageCache tier limit, idle eviction, and hidden clear with save/agent guards.
+  {
+    assert.equal(WORD_DETACHED_PAGE_CACHE_CAPACITY.low, 4)
+    assert.equal(WORD_DETACHED_PAGE_CACHE_CAPACITY.medium, 8)
+    assert.equal(WORD_DETACHED_PAGE_CACHE_CAPACITY.high, 16)
+    assert.equal(getWordDetachedPageCacheCapacity(4), 4)
+    assert.equal(getWordDetachedPageCacheCapacity(8), 8)
+    assert.equal(getWordDetachedPageCacheCapacity(16), 16)
+
+    const srcFiles = readdirSync(chunksDir)
+      .filter((name) => /^src-.*\.es\.js$/.test(name))
+      .sort()
+    assert.equal(srcFiles.length, 1)
+    const esmSrc = readFileSync(path.join(chunksDir, srcFiles[0]), 'utf8')
+    assert.ok(esmSrc.includes('setMaxDetachedPageCacheSize(limit)'), 'DomPainter must expose setMaxDetachedPageCacheSize')
+    assert.ok(esmSrc.includes('clearDetachedPageCache()'), 'DomPainter must expose clearDetachedPageCache')
+    assert.ok(
+      esmSrc.includes('const configuredDetachedMax = options?.maxDetachedPageCacheSize ?? options?.virtualization?.maxDetachedPageCacheSize;'),
+      'DomPainter constructor must read configurable maxDetachedPageCacheSize',
+    )
+
+    const appliedLimits: number[] = []
+    let detachedPages = new Map<number, string>()
+    const populateDetached = (count: number) => {
+      detachedPages = new Map()
+      for (let i = 0; i < count; i += 1) {
+        detachedPages.set(i, `page-${i}`)
+      }
+    }
+    let isReady = true
+    let isSaving = false
+    let isAgentMutating = false
+    const unregisterDetached = withDeviceMemory(4, () =>
+      registerWordEditorCacheEviction({
+        filePath: '/tmp/word-detached-cache.docx',
+        isReady: () => isReady,
+        isDirty: () => true,
+        isSaving: () => isSaving,
+        hasPendingConflictReload: () => false,
+        isAgentMutating: () => isAgentMutating,
+        hasCachedOriginalFile: () => false,
+        releaseOriginalFile: () => {},
+        setMaxDetachedPageCacheSize: (limit) => {
+          appliedLimits.push(limit)
+          while (detachedPages.size > limit) {
+            const oldest = detachedPages.keys().next().value
+            if (oldest === undefined) {
+              break
+            }
+            detachedPages.delete(oldest)
+          }
+        },
+        clearDetachedPageCache: () => {
+          const evicted = detachedPages.size
+          detachedPages.clear()
+          return evicted
+        },
+      }),
+    )
+
+    try {
+      assert.deepEqual(appliedLimits, [4], 'registration on low tier (4 GiB) must configure maxDetachedPageCacheSize=4')
+
+      // Idle sweep clears detachedPageCache and returns evicted count even when doc is dirty.
+      populateDetached(4)
+      const idleEvicted = withDeviceMemory(8, () => evictIdleCaches(0, Date.now() + 60_000))
+      assert.equal(idleEvicted, 4, 'evictIdle must evict detachedPageCache entries and report count')
+      assert.equal(detachedPages.size, 0)
+      assert.equal(appliedLimits[appliedLimits.length - 1], 8, 'medium tier (8 GiB) must sync limit to 8')
+
+      // Save or agent mutation blocks detachedPageCache clearing.
+      populateDetached(3)
+      isSaving = true
+      assert.equal(evictIdleCaches(0, Date.now() + 60_000), 0)
+      clearAllRegisteredCaches()
+      assert.equal(detachedPages.size, 3, 'in-flight save must protect detachedPageCache from eviction')
+
+      isSaving = false
+      isAgentMutating = true
+      assert.equal(evictIdleCaches(0, Date.now() + 60_000), 0)
+      clearAllRegisteredCaches()
+      assert.equal(detachedPages.size, 3, 'active agent mutation must protect detachedPageCache from eviction')
+
+      // Hidden clear releases detachedPageCache once guards clear.
+      isAgentMutating = false
+      withDeviceMemory(16, () => {
+        clearAllRegisteredCaches()
+      })
+      assert.equal(detachedPages.size, 0, 'hidden clear must empty detachedPageCache when idle')
+      assert.equal(appliedLimits[appliedLimits.length - 1], 16, 'high tier (16 GiB) must sync limit to 16')
+    } finally {
+      unregisterDetached()
+    }
+  }
 
   console.log('word memory cleanup regression tests passed')
 }

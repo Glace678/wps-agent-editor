@@ -13,7 +13,11 @@ import {
   AGENT_BRIDGE_SETTLED_CACHE_BUDGETS,
   CACHE_IDLE_TTL_MS,
   detectMemoryTier,
+  EXCEL_WORKBOOK_INDEX_CACHE_CAPACITY,
+  getExcelWorkbookIndexCacheCapacity,
   getPptThumbnailLruCapacity,
+  getWordDetachedPageCacheCapacity,
+  getWordStructureIndexCacheCapacity,
   MONACO_MODEL_CACHE_BUDGETS,
   PDF_FONT_CACHE_BUDGETS,
   PPT_HISTORY_BUDGETS,
@@ -21,8 +25,13 @@ import {
   PPT_THUMBNAIL_LRU_CAPACITY,
   PREPARED_FILE_CACHE_BUDGETS,
   resolveCacheBudget,
+  WORD_DETACHED_PAGE_CACHE_CAPACITY,
+  WORD_STRUCTURE_INDEX_CACHE_CAPACITY,
   XLSX_WORKBOOK_CACHE_BUDGETS,
 } from '../src/lib/memory-tier'
+import { ExcelWorkbookIndexCache } from '../src/lightweight-office/agent/excel-document-ops'
+import { WordStructureIndexCache } from '../src/lightweight-office/agent/word-document-ops'
+import { documentBridge } from '../src/lightweight-office/agent/document-bridge'
 import {
   clearAllRegisteredCaches,
   DEFAULT_HIDDEN_EVICT_DELAY_MS,
@@ -813,6 +822,168 @@ async function main() {
   assert.match(excelEditorSrc, /clearExcelPickerWidthCache/)
   assert.match(excelEditorSrc, /activeSaveCountRef/)
   assert.match(excelEditorSrc, /subscribeWindowOccluded/)
+
+  // 9. Structure index tiering, WordStructureIndexCache true LRU, and documentBridge.clear() Excel index invalidation.
+  assert.ok(WORD_DETACHED_PAGE_CACHE_CAPACITY.low < WORD_DETACHED_PAGE_CACHE_CAPACITY.medium)
+  assert.ok(WORD_DETACHED_PAGE_CACHE_CAPACITY.medium < WORD_DETACHED_PAGE_CACHE_CAPACITY.high)
+  assert.ok(WORD_STRUCTURE_INDEX_CACHE_CAPACITY.low < WORD_STRUCTURE_INDEX_CACHE_CAPACITY.medium)
+  assert.ok(WORD_STRUCTURE_INDEX_CACHE_CAPACITY.medium < WORD_STRUCTURE_INDEX_CACHE_CAPACITY.high)
+  assert.ok(EXCEL_WORKBOOK_INDEX_CACHE_CAPACITY.low < EXCEL_WORKBOOK_INDEX_CACHE_CAPACITY.medium)
+  assert.ok(EXCEL_WORKBOOK_INDEX_CACHE_CAPACITY.medium < EXCEL_WORKBOOK_INDEX_CACHE_CAPACITY.high)
+  assert.equal(getWordDetachedPageCacheCapacity(4), WORD_DETACHED_PAGE_CACHE_CAPACITY.low)
+  assert.equal(getWordStructureIndexCacheCapacity(4), WORD_STRUCTURE_INDEX_CACHE_CAPACITY.low)
+  assert.equal(getExcelWorkbookIndexCacheCapacity(4), EXCEL_WORKBOOK_INDEX_CACHE_CAPACITY.low)
+  assert.equal(getWordStructureIndexCacheCapacity(8), WORD_STRUCTURE_INDEX_CACHE_CAPACITY.medium)
+  assert.equal(getExcelWorkbookIndexCacheCapacity(8), EXCEL_WORKBOOK_INDEX_CACHE_CAPACITY.medium)
+  assert.equal(getWordStructureIndexCacheCapacity(16), WORD_STRUCTURE_INDEX_CACHE_CAPACITY.high)
+  assert.equal(getExcelWorkbookIndexCacheCapacity(16), EXCEL_WORKBOOK_INDEX_CACHE_CAPACITY.high)
+
+  // WordStructureIndexCache: true LRU refreshes order on get() and scales capacity by memory tier.
+  {
+    const makeMockWordDoc = (label: string) => ({
+      descendants(cb: (node: Record<string, unknown>, pos: number) => boolean | void) {
+        cb(
+          {
+            type: { name: 'paragraph' },
+            textContent: label,
+            nodeSize: label.length + 2,
+            attrs: {},
+            isText: false,
+            forEach() {},
+          },
+          1,
+        )
+      },
+    })
+    const lruCache = new WordStructureIndexCache(2)
+    const docA = makeMockWordDoc('alpha')
+    const docB = makeMockWordDoc('beta')
+    const docC = makeMockWordDoc('gamma')
+    const keyA = { filePath: '/tmp/a.docx', documentGeneration: 1, revision: 1 }
+    const keyB = { filePath: '/tmp/b.docx', documentGeneration: 1, revision: 1 }
+    const keyC = { filePath: '/tmp/c.docx', documentGeneration: 1, revision: 1 }
+    lruCache.getOrBuild(docA, keyA)
+    lruCache.getOrBuild(docB, keyB)
+    // Touch keyA so keyB becomes the least recently used entry.
+    assert.ok(lruCache.get(keyA, docA) !== null, 'keyA must hit before eviction')
+    lruCache.getOrBuild(docC, keyC)
+    assert.ok(lruCache.get(keyA, docA) !== null, 'LRU must retain recently accessed keyA')
+    assert.equal(lruCache.get(keyB, docB), null, 'LRU must evict untouched keyB instead of FIFO keyA')
+
+    const tieredWordCache = new WordStructureIndexCache()
+    withDeviceMemory(4, () => {
+      for (let i = 0; i < 6; i += 1) {
+        tieredWordCache.getOrBuild(makeMockWordDoc(`doc-${i}`), {
+          filePath: `/tmp/tiered-${i}.docx`,
+          documentGeneration: 1,
+          revision: 1,
+        })
+      }
+      assert.equal(
+        tieredWordCache.getStats().size,
+        WORD_STRUCTURE_INDEX_CACHE_CAPACITY.low,
+        'WordStructureIndexCache must enforce low-tier capacity',
+      )
+    })
+  }
+
+  // ExcelWorkbookIndexCache: scales capacity by memory tier and invalidates on documentBridge.clear().
+  {
+    const tieredExcelCache = new ExcelWorkbookIndexCache()
+    withDeviceMemory(4, () => {
+      for (let i = 0; i < 5; i += 1) {
+        const now = Date.now()
+        const filePath = `/tmp/book-${i}.xlsx`
+        tieredExcelCache.set(
+          { filePath, documentGeneration: 1, revision: 0 },
+          {
+            docVersion: 'gen1:rev0',
+            filePath,
+            documentGeneration: 1,
+            revision: 0,
+            sheets: [],
+            createdAt: now,
+            lastAccessedAt: now,
+          },
+        )
+      }
+      assert.equal(
+        tieredExcelCache.size,
+        EXCEL_WORKBOOK_INDEX_CACHE_CAPACITY.low,
+        'ExcelWorkbookIndexCache must enforce low-tier capacity',
+      )
+    })
+
+    const excelOpsMod = await import('../src/lightweight-office/agent/excel-document-ops')
+    excelOpsMod.excelWorkbookIndexCache.clear()
+    const fakeWorkbook = {
+      getAllSheets: () => [{ id: 'sheet-1', name: 'Sheet1', celldata: [{ r: 0, c: 0, v: { v: 42 } }] }],
+    } as never
+    documentBridge.setExcel(fakeWorkbook, '/tmp/bridge-close-test.xlsx')
+    const readRes = await documentBridge.execute({ action: 'readDocument', maxRows: 10 }) as { success: boolean }
+    assert.equal(readRes.success, true)
+    assert.ok(
+      excelOpsMod.excelWorkbookIndexCache.size >= 1,
+      'reading active Excel workbook must populate excelWorkbookIndexCache',
+    )
+    documentBridge.clear()
+    assert.equal(
+      excelOpsMod.excelWorkbookIndexCache.size,
+      0,
+      'documentBridge.clear() must invalidate excelWorkbookIndexCache immediately',
+    )
+  }
+
+  // 10. readPresentationBuffer({ skipCache: true }) strictly bypasses preparedFileCache lookup, stat, and write.
+  {
+    clearPreparedFileCache()
+    const prevStat = desktopApi.files.stat
+    const prevPreparePresentation = desktopApi.documents.preparePresentation
+    let statCalls = 0
+    let prepareCalls = 0
+    const pptPayload = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00])
+    desktopApi.files.stat = async () => {
+      statCalls += 1
+      return {
+        exists: true,
+        size: pptPayload.byteLength,
+        modifiedAt: 1700000099999,
+        createdAt: 1700000099999,
+        extension: 'pptx',
+        isDirectory: false,
+      }
+    }
+    desktopApi.documents.preparePresentation = async () => {
+      prepareCalls += 1
+      return {
+        data: new Uint8Array(pptPayload),
+        encoding: 'binary',
+        convertedFromLegacy: false,
+        converter: null,
+        normalizedWmfCount: 0,
+      }
+    }
+    try {
+      const bypassed = await readPresentationBuffer('/tmp/skip-cache-deck.pptx', { skipCache: true })
+      assert.equal(bypassed.buffer.byteLength, pptPayload.byteLength)
+      assert.equal(prepareCalls, 1)
+      assert.equal(statCalls, 0, 'readPresentationBuffer({ skipCache: true }) must skip stat calls')
+      assert.equal(getPreparedFileCacheStats().entries, 0, 'skipCache: true must not write to preparedFileCache')
+
+      const cached = await readPresentationBuffer('/tmp/skip-cache-deck.pptx')
+      assert.equal(cached.buffer.byteLength, pptPayload.byteLength)
+      assert.equal(prepareCalls, 2)
+      assert.equal(getPreparedFileCacheStats().entries, 1)
+
+      await readPresentationBuffer('/tmp/skip-cache-deck.pptx', { skipCache: true })
+      assert.equal(prepareCalls, 3, 'skipCache: true must bypass an existing preparedFileCache entry')
+      assert.equal(getPreparedFileCacheStats().entries, 1)
+    } finally {
+      desktopApi.files.stat = prevStat
+      desktopApi.documents.preparePresentation = prevPreparePresentation
+      clearPreparedFileCache()
+    }
+  }
 
   console.log('Memory-tier caches, zero-copy file-io, and cache lifecycle tests passed')
 }

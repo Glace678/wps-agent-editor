@@ -357,6 +357,7 @@ type ExcelWorkbookHandle = WorkbookInstance & {
   setToolbarWidth?: (width: number | null) => void
   syncViewportSize?: (forceRedraw?: boolean) => void
   isEditingCell?: () => boolean
+  clearFormulaAuxiliaryCaches?: () => boolean
   runToolbarCommand?: (command: ExcelShortcutCommand) => boolean
 }
 
@@ -1887,6 +1888,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
       onClearTextCaches: () => {
         clearExcelPickerWidthCache()
         clearMeasureTextCache()
+      },
+      onClearFormulaCaches: () => {
+        workbookRef.current?.clearFormulaAuxiliaryCaches?.()
       },
       isSaving: () => activeSaveCountRef.current > 0,
       isWindowHidden: isWindowEffectivelyHidden,
