@@ -11,7 +11,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
 import { useModalDialog } from '@/lib/use-modal-dialog'
 import { cn } from '@/lib/utils'
-import { subscribeWindowScaleFactor } from '@/lib/window-events'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded, subscribeWindowScaleFactor } from '@/lib/window-events'
 import { desktopApi } from '@/platform'
 import { errorMessage } from '@/platform/app-error'
 import { alertDialog } from '@/platform/dialogs'
@@ -558,7 +558,167 @@ export interface RegisterPdfViewerCacheEvictionOptions {
   onTextLayersChanged: () => void
   onPageLinksChanged: () => void
   onPreviewUrlsChanged: () => void
+  onRestoreHiddenStampPreviews?: () => void
   revokeBlobUrl?: (url: string) => void
+}
+
+export type PdfStampPreviewClient = Pick<MuPdfWorkerClient, 'renderStampPreview'>
+
+export interface UsePdfStampPreviewLoaderOptions {
+  clientRef: React.MutableRefObject<PdfStampPreviewClient | null>
+  pagesLength: number
+  annotations: readonly PdfUiAnnotation[]
+  annotationsRef: React.MutableRefObject<readonly PdfUiAnnotation[]>
+  mountedPages: ReadonlySet<number>
+  mountedPagesRef: React.MutableRefObject<ReadonlySet<number>>
+  previewUrlsRef: React.MutableRefObject<Map<string, string>>
+  previewRectDimsRef: React.MutableRefObject<Map<string, string>>
+  inFlightStampPreviewsRef: React.MutableRefObject<Map<string, StampPreviewInFlightToken>>
+  stampPreviewVersionRef: React.MutableRefObject<Map<string, number>>
+  previewEpochRef: React.MutableRefObject<number>
+  previewReloadTick: number
+  setPreviewRevision: React.Dispatch<React.SetStateAction<number>>
+  setPreviewReloadTick: React.Dispatch<React.SetStateAction<number>>
+  createObjectUrl?: (png: ArrayBuffer) => string
+}
+
+const defaultCreateStampPreviewObjectUrl = (png: ArrayBuffer): string =>
+  URL.createObjectURL(new Blob([png], { type: 'image/png' }))
+
+export function usePdfStampPreviewLoader({
+  clientRef,
+  pagesLength,
+  annotations,
+  annotationsRef,
+  mountedPages,
+  mountedPagesRef,
+  previewUrlsRef,
+  previewRectDimsRef,
+  inFlightStampPreviewsRef,
+  stampPreviewVersionRef,
+  previewEpochRef,
+  previewReloadTick,
+  setPreviewRevision,
+  setPreviewReloadTick,
+  createObjectUrl = defaultCreateStampPreviewObjectUrl,
+}: UsePdfStampPreviewLoaderOptions): void {
+  const createObjectUrlRef = useRef(createObjectUrl)
+  createObjectUrlRef.current = createObjectUrl
+
+  useEffect(() => {
+    const client = clientRef.current
+    if (!client || pagesLength === 0) {
+      return
+    }
+    const cache = previewUrlsRef.current
+    const protectedIds = new Set<string>()
+    const missingVisibleStamps: Array<{
+      stamp: PdfUiImageAnnotation
+      requestVersion: number
+      requestDimsKey: string
+    }> = []
+    for (const record of annotations) {
+      if (record.type !== 'image' || !mountedPages.has(record.pageIndex)) {
+        continue
+      }
+      protectedIds.add(record.id)
+      if (cache.has(record.id)) {
+        touchStampPreviewLru(cache, record.id)
+      } else {
+        const requestDimsKey = stampRectDimsKey(record.rect)
+        const requestVersion = stampPreviewVersionRef.current.get(record.id) ?? 0
+        const inFlightToken = inFlightStampPreviewsRef.current.get(record.id)
+        if (
+          !inFlightToken
+          || inFlightToken.version !== requestVersion
+          || inFlightToken.dimsKey !== requestDimsKey
+        ) {
+          missingVisibleStamps.push({ stamp: record, requestVersion, requestDimsKey })
+        }
+      }
+    }
+    evictStampPreviewLru(cache, protectedIds, MAX_STAMP_PREVIEW_URLS)
+    for (const id of [...previewRectDimsRef.current.keys()]) {
+      if (!cache.has(id)) {
+        previewRectDimsRef.current.delete(id)
+      }
+    }
+    for (const { stamp, requestVersion, requestDimsKey } of missingVisibleStamps) {
+      const requestEpoch = previewEpochRef.current
+      const requestToken: StampPreviewInFlightToken = {
+        epoch: requestEpoch,
+        version: requestVersion,
+        dimsKey: requestDimsKey,
+      }
+      inFlightStampPreviewsRef.current.set(stamp.id, requestToken)
+      let retryForUpdatedDims = false
+      void client.renderStampPreview(stamp.id, stamp.pageIndex)
+        .then((result) => {
+          const liveStamp = annotationsRef.current.find(
+            (item): item is PdfUiImageAnnotation => item.type === 'image' && item.id === stamp.id,
+          )
+          if (!canCommitStampPreview({
+            activeClient: clientRef.current,
+            requestClient: client,
+            currentEpoch: previewEpochRef.current,
+            requestEpoch,
+            versions: stampPreviewVersionRef.current,
+            stampId: stamp.id,
+            requestVersion,
+            requestDimsKey,
+            liveStamp,
+          })) {
+            if (
+              clientRef.current === client
+              && previewEpochRef.current === requestEpoch
+              && liveStamp
+              && stampRectDimsKey(liveStamp.rect) !== requestDimsKey
+              && !previewUrlsRef.current.has(stamp.id)
+            ) {
+              retryForUpdatedDims = true
+            }
+            return
+          }
+          const url = createObjectUrlRef.current(result.previewPng)
+          const liveProtected = new Set<string>()
+          const liveMounted = mountedPagesRef.current
+          for (const item of annotationsRef.current) {
+            if (item.type === 'image' && liveMounted.has(item.pageIndex)) {
+              liveProtected.add(item.id)
+            }
+          }
+          setStampPreviewLru(previewUrlsRef.current, stamp.id, url, liveProtected, MAX_STAMP_PREVIEW_URLS)
+          previewRectDimsRef.current.set(stamp.id, requestDimsKey)
+          for (const id of [...previewRectDimsRef.current.keys()]) {
+            if (!previewUrlsRef.current.has(id)) {
+              previewRectDimsRef.current.delete(id)
+            }
+          }
+          setPreviewRevision((value) => value + 1)
+        })
+        .catch((cause) => {
+          if (
+            cause instanceof MuPdfClientError
+            && (cause.code === 'stale-document'
+              || cause.code === 'pdf-worker-closed'
+              || cause.code === 'annotation-not-found')
+          ) {
+            return
+          }
+          if (clientRef.current === client) {
+            console.error('[PdfViewer] stamp preview failed:', stamp.id, cause)
+          }
+        })
+        .finally(() => {
+          if (inFlightStampPreviewsRef.current.get(stamp.id) === requestToken) {
+            inFlightStampPreviewsRef.current.delete(stamp.id)
+            if (retryForUpdatedDims) {
+              setPreviewReloadTick((value) => value + 1)
+            }
+          }
+        })
+    }
+  }, [annotations, mountedPages, pagesLength, previewReloadTick])
 }
 
 let nextPdfViewerCacheParticipantSeq = 0
@@ -570,7 +730,10 @@ export function registerPdfViewerCacheEviction(
   const participantId = `pdfViewer:${nextPdfViewerCacheParticipantSeq}:${options.filePath}`
   const revokeBlobUrl = options.revokeBlobUrl ?? scheduleBlobUrlRevoke
 
-  const evictOutside = (protectedPages: ReadonlySet<number>, cancelAndTrim: boolean): number => {
+  const evictOutside = (
+    protectedPages: ReadonlySet<number>,
+    cancelAndTrim: boolean,
+  ): { totalEvicted: number; evictedPreviews: number } => {
     const client = options.clientRef.current
     const keepPages = [...protectedPages]
     if (cancelAndTrim) {
@@ -638,16 +801,46 @@ export function registerPdfViewerCacheEviction(
     if (cancelAndTrim) {
       void client?.trimStore?.(0)?.catch(() => {})
     }
-    return evictedRendered + evictedTextLayers + evictedPageLinks + evictedPreviews + evictedClientMetadata
+    const totalEvicted =
+      evictedRendered + evictedTextLayers + evictedPageLinks + evictedPreviews + evictedClientMetadata
+    return { totalEvicted, evictedPreviews }
   }
 
-  return registerCacheEvictionParticipant({
+  let stampPreviewsEvictedWhileHidden = false
+
+  const unregisterCache = registerCacheEvictionParticipant({
     id: participantId,
-    evictIdle: () => evictOutside(options.getIdleProtectedPages(), false),
+    evictIdle: () => evictOutside(options.getIdleProtectedPages(), false).totalEvicted,
     clear: () => {
-      evictOutside(options.getVisiblePages(), true)
+      const { evictedPreviews } = evictOutside(options.getVisiblePages(), true)
+      if (evictedPreviews > 0) {
+        stampPreviewsEvictedWhileHidden = true
+      }
     },
   })
+
+  const onRestoreVisibility = () => {
+    if (!stampPreviewsEvictedWhileHidden || isWindowEffectivelyHidden()) {
+      return
+    }
+    stampPreviewsEvictedWhileHidden = false
+    options.onRestoreHiddenStampPreviews?.()
+  }
+
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onRestoreVisibility)
+  }
+  const unsubscribeOccluded = subscribeWindowOccluded(() => {
+    onRestoreVisibility()
+  })
+
+  return () => {
+    unregisterCache()
+    unsubscribeOccluded()
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', onRestoreVisibility)
+    }
+  }
 }
 
 export function PdfViewer({
@@ -680,7 +873,12 @@ export function PdfViewer({
   // (new bitmap ready, off-target bitmap revoked). It never re-dispatches
   // renders (F8).
   const [, setRenderRevision] = useState(0)
-  const [previewRevision, setPreviewRevision] = useState(0)
+  // Repaint-only tick for Stamp preview Blob URLs: notifies React to re-read
+  // previewUrlsRef.current without re-triggering the Stamp lazy-load effect.
+  const [, setPreviewRevision] = useState(0)
+  // Drives the Stamp lazy-load effect only when an explicit reload is needed
+  // (resize retry, structure/history invalidation, or visibility restore).
+  const [previewReloadTick, setPreviewReloadTick] = useState(0)
   // Drives the render-dispatch effect only when a forced single-page
   // re-render is needed.
   const [renderDispatchTick, setRenderDispatchTick] = useState(0)
@@ -1210,6 +1408,7 @@ export function PdfViewer({
     setStructureVersion(nextStructureVersion)
     setThumbnailVersion((value) => value + 1)
     setPreviewRevision((value) => value + 1)
+    setPreviewReloadTick((value) => value + 1)
     setRenderDispatchTick((value) => value + 1)
     setSearchRevision((value) => value + 1)
   }, [clearPreviewUrls, clearRenderedPages, selectPageImage])
@@ -1218,6 +1417,7 @@ export function PdfViewer({
   const refreshPagesAfterHistory = useCallback((client: MuPdfWorkerClient) => {
     clearPreviewUrls()
     setPreviewRevision((value) => value + 1)
+    setPreviewReloadTick((value) => value + 1)
     setThumbnailVersion((value) => value + 1)
     if (structureEditedRef.current) {
       invalidatePagesAfterStructureChange(client)
@@ -1643,6 +1843,7 @@ export function PdfViewer({
     onTextLayersChanged: () => setTextLayerVersion((value) => value + 1),
     onPageLinksChanged: () => setPageLinksVersion((value) => value + 1),
     onPreviewUrlsChanged: () => setPreviewRevision((value) => value + 1),
+    onRestoreHiddenStampPreviews: () => setPreviewReloadTick((value) => value + 1),
   }), [filePath])
 
   // Virtualize off-screen page canvas DOM nodes and bound Stamp preview Blob URLs
@@ -1668,112 +1869,22 @@ export function PdfViewer({
   }, [pages.length, pinnedSelectionSpan, renderTargets, selectedAnnotId, visiblePages])
   mountedPagesRef.current = mountedPages
 
-  useEffect(() => {
-    const client = clientRef.current
-    if (!client || pages.length === 0) return
-    const cache = previewUrlsRef.current
-    const protectedIds = new Set<string>()
-    const missingVisibleStamps: Array<{
-      stamp: PdfUiImageAnnotation
-      requestVersion: number
-      requestDimsKey: string
-    }> = []
-    for (const record of annotations) {
-      if (record.type !== 'image' || !mountedPages.has(record.pageIndex)) continue
-      protectedIds.add(record.id)
-      if (cache.has(record.id)) {
-        touchStampPreviewLru(cache, record.id)
-      } else {
-        const requestDimsKey = stampRectDimsKey(record.rect)
-        const requestVersion = stampPreviewVersionRef.current.get(record.id) ?? 0
-        const inFlightToken = inFlightStampPreviewsRef.current.get(record.id)
-        if (
-          !inFlightToken
-          || inFlightToken.version !== requestVersion
-          || inFlightToken.dimsKey !== requestDimsKey
-        ) {
-          missingVisibleStamps.push({ stamp: record, requestVersion, requestDimsKey })
-        }
-      }
-    }
-    evictStampPreviewLru(cache, protectedIds, MAX_STAMP_PREVIEW_URLS)
-    for (const id of [...previewRectDimsRef.current.keys()]) {
-      if (!cache.has(id)) previewRectDimsRef.current.delete(id)
-    }
-    for (const { stamp, requestVersion, requestDimsKey } of missingVisibleStamps) {
-      const requestEpoch = previewEpochRef.current
-      const requestToken: StampPreviewInFlightToken = {
-        epoch: requestEpoch,
-        version: requestVersion,
-        dimsKey: requestDimsKey,
-      }
-      inFlightStampPreviewsRef.current.set(stamp.id, requestToken)
-      let retryForUpdatedDims = false
-      void client.renderStampPreview(stamp.id, stamp.pageIndex)
-        .then((result) => {
-          const liveStamp = annotationsRef.current.find(
-            (item): item is PdfUiImageAnnotation => item.type === 'image' && item.id === stamp.id,
-          )
-          if (!canCommitStampPreview({
-            activeClient: clientRef.current,
-            requestClient: client,
-            currentEpoch: previewEpochRef.current,
-            requestEpoch,
-            versions: stampPreviewVersionRef.current,
-            stampId: stamp.id,
-            requestVersion,
-            requestDimsKey,
-            liveStamp,
-          })) {
-            if (
-              clientRef.current === client
-              && previewEpochRef.current === requestEpoch
-              && liveStamp
-              && stampRectDimsKey(liveStamp.rect) !== requestDimsKey
-              && !previewUrlsRef.current.has(stamp.id)
-            ) {
-              retryForUpdatedDims = true
-            }
-            return
-          }
-          const url = URL.createObjectURL(new Blob([result.previewPng], { type: 'image/png' }))
-          const liveProtected = new Set<string>()
-          const liveMounted = mountedPagesRef.current
-          for (const item of annotationsRef.current) {
-            if (item.type === 'image' && liveMounted.has(item.pageIndex)) {
-              liveProtected.add(item.id)
-            }
-          }
-          setStampPreviewLru(previewUrlsRef.current, stamp.id, url, liveProtected, MAX_STAMP_PREVIEW_URLS)
-          previewRectDimsRef.current.set(stamp.id, requestDimsKey)
-          for (const id of [...previewRectDimsRef.current.keys()]) {
-            if (!previewUrlsRef.current.has(id)) previewRectDimsRef.current.delete(id)
-          }
-          setPreviewRevision((value) => value + 1)
-        })
-        .catch((cause) => {
-          if (
-            cause instanceof MuPdfClientError
-            && (cause.code === 'stale-document'
-              || cause.code === 'pdf-worker-closed'
-              || cause.code === 'annotation-not-found')
-          ) {
-            return
-          }
-          if (clientRef.current === client) {
-            console.error('[PdfViewer] stamp preview failed:', stamp.id, cause)
-          }
-        })
-        .finally(() => {
-          if (inFlightStampPreviewsRef.current.get(stamp.id) === requestToken) {
-            inFlightStampPreviewsRef.current.delete(stamp.id)
-            if (retryForUpdatedDims) {
-              setPreviewRevision((value) => value + 1)
-            }
-          }
-        })
-    }
-  }, [annotations, mountedPages, pages.length, previewRevision])
+  usePdfStampPreviewLoader({
+    clientRef,
+    pagesLength: pages.length,
+    annotations,
+    annotationsRef,
+    mountedPages,
+    mountedPagesRef,
+    previewUrlsRef,
+    previewRectDimsRef,
+    inFlightStampPreviewsRef,
+    stampPreviewVersionRef,
+    previewEpochRef,
+    previewReloadTick,
+    setPreviewRevision,
+    setPreviewReloadTick,
+  })
 
   // 可见页的结构化文字层懒加载（保留 20 页 LRU 缓存，优先加载可见页、延迟预取邻页）
   useEffect(() => {
