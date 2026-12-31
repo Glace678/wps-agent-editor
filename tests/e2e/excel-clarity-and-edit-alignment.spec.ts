@@ -711,7 +711,8 @@ test.describe('Excel worksheet clarity & in-place cell editor alignment', () => 
       const cdp = await page.context().newCDPSession(page)
 
       // Transition 1x -> 1.5x without changing viewport dimensions.
-      // Clicking a cell triggers a Fortune canvas draw, exercising scheduleCanvasDprResync ->
+      // Pure cell clicks intentionally skip redundant canvas draws, so wheel-scroll
+      // triggers a real Fortune canvas draw, exercising scheduleCanvasDprResync ->
       // controlled syncExcelDpr -> Sheet DPR prop useEffect -> syncViewport(false) with zero window.resize.
       await cdp.send('Emulation.setDeviceMetricsOverride', {
         width: 1280,
@@ -719,7 +720,8 @@ test.describe('Excel worksheet clarity & in-place cell editor alignment', () => 
         deviceScaleFactor: 1.5,
         mobile: false,
       })
-      await page.mouse.click(cellArea!.x + 40, cellArea!.y + 12)
+      await page.mouse.move(cellArea!.x + 40, cellArea!.y + 40)
+      await page.mouse.wheel(0, 120)
       await expect.poll(async () => {
         return page.evaluate(() => {
           const canvas = document.querySelector<HTMLCanvasElement>('.excel-editor-shell canvas.fortune-sheet-canvas')
@@ -761,7 +763,8 @@ test.describe('Excel worksheet clarity & in-place cell editor alignment', () => 
         deviceScaleFactor: 2,
         mobile: false,
       })
-      await page.mouse.click(cellArea!.x + 140, cellArea!.y + 12)
+      await page.mouse.move(cellArea!.x + 140, cellArea!.y + 40)
+      await page.mouse.wheel(0, -120)
       await expect.poll(async () => {
         return page.evaluate(() => {
           const canvas = document.querySelector<HTMLCanvasElement>('.excel-editor-shell canvas.fortune-sheet-canvas')
@@ -800,6 +803,141 @@ test.describe('Excel worksheet clarity & in-place cell editor alignment', () => 
         await page.screenshot({ path: process.env.WAE_DPR_SCREENSHOT_PATH })
       }
       await cdp.detach()
+    })
+
+    test('pure selection clicks and non-scrolling drag avoid redundant canvas redraws and paste listener churn while updating status bar stats', async ({ page }) => {
+      test.setTimeout(e2eTestTimeout(60_000))
+      await page.addInitScript(() => {
+        const state = {
+          armed: false,
+          strokeCalls: 0,
+          fillTextCalls: 0,
+          pasteAdds: 0,
+          pasteRemoves: 0,
+        }
+        const origStroke = CanvasRenderingContext2D.prototype.stroke
+        const origFillText = CanvasRenderingContext2D.prototype.fillText
+        CanvasRenderingContext2D.prototype.stroke = function (this: CanvasRenderingContext2D, path?: Path2D) {
+          if (state.armed && this.canvas?.classList.contains('fortune-sheet-canvas')) {
+            state.strokeCalls += 1
+          }
+          if (path !== undefined) {
+            return Reflect.apply(origStroke, this, [path])
+          }
+          return Reflect.apply(origStroke, this, [])
+        }
+        CanvasRenderingContext2D.prototype.fillText = function (...args: Parameters<CanvasRenderingContext2D['fillText']>) {
+          if (state.armed && this.canvas?.classList.contains('fortune-sheet-canvas')) {
+            state.fillTextCalls += 1
+          }
+          return origFillText.apply(this, args)
+        }
+        const origAdd = Document.prototype.addEventListener
+        const origRemove = Document.prototype.removeEventListener
+        Document.prototype.addEventListener = function (type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) {
+          if (state.armed && type === 'paste') {
+            state.pasteAdds += 1
+          }
+          return origAdd.call(this, type, listener, options)
+        }
+        Document.prototype.removeEventListener = function (type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions) {
+          if (state.armed && type === 'paste') {
+            state.pasteRemoves += 1
+          }
+          return origRemove.call(this, type, listener, options)
+        }
+        Object.assign(window, {
+          __EXCEL_SELECTION_PERF_STATE__: state,
+        })
+      })
+
+      await installExcelDesktopMock(page, 'dark')
+      await page.goto('/')
+      await waitForWorksheetCanvas(page)
+      // Wait for initial mount & settle to complete before arming counters.
+      await page.waitForTimeout(450)
+      await page.evaluate(() => {
+        const state = (window as unknown as {
+          __EXCEL_SELECTION_PERF_STATE__: {
+            armed: boolean
+            strokeCalls: number
+            fillTextCalls: number
+            pasteAdds: number
+            pasteRemoves: number
+          }
+        }).__EXCEL_SELECTION_PERF_STATE__
+        state.strokeCalls = 0
+        state.fillTextCalls = 0
+        state.pasteAdds = 0
+        state.pasteRemoves = 0
+        state.armed = true
+      })
+
+      const cellArea = await page.locator('.excel-editor-shell .fortune-cell-area').boundingBox()
+      expect(cellArea).not.toBeNull()
+
+      // 5 single-cell clicks across visible cells (no scroll, no edit)
+      const clicks = [
+        { x: 40, y: 12 },
+        { x: 145, y: 12 },
+        { x: 265, y: 12 },
+        { x: 40, y: 42 },
+        { x: 145, y: 42 },
+      ]
+      for (const pt of clicks) {
+        await page.mouse.click(cellArea!.x + pt.x, cellArea!.y + pt.y)
+      }
+
+      // Non-scrolling drag across A1:B1 (A1=53, B1=46)
+      await page.mouse.move(cellArea!.x + 40, cellArea!.y + 12)
+      await page.mouse.down()
+      await page.mouse.move(cellArea!.x + 145, cellArea!.y + 12, { steps: 6 })
+      await page.mouse.up()
+
+      // Wait past the 80ms calcSelectionInfo debounce so status bar stats settle
+      await page.waitForTimeout(200)
+
+      const afterSelection = await page.evaluate(() => {
+        const state = (window as unknown as {
+          __EXCEL_SELECTION_PERF_STATE__: {
+            strokeCalls: number
+            fillTextCalls: number
+            pasteAdds: number
+            pasteRemoves: number
+          }
+        }).__EXCEL_SELECTION_PERF_STATE__
+        const calInfoText = document.querySelector('.excel-editor-shell .luckysheet-sheet-selection-calInfo')?.textContent ?? ''
+        return {
+          strokeCalls: state.strokeCalls,
+          fillTextCalls: state.fillTextCalls,
+          pasteAdds: state.pasteAdds,
+          pasteRemoves: state.pasteRemoves,
+          calInfoText,
+        }
+      })
+
+      expect(afterSelection.strokeCalls).toBe(0)
+      expect(afterSelection.fillTextCalls).toBe(0)
+      expect(afterSelection.pasteAdds).toBe(0)
+      expect(afterSelection.pasteRemoves).toBe(0)
+      expect(afterSelection.calInfoText).toContain('2')
+      expect(afterSelection.calInfoText).toContain('99')
+
+      if (process.env.WAE_SELECTION_SCREENSHOT_PATH) {
+        await page.screenshot({ path: process.env.WAE_SELECTION_SCREENSHOT_PATH })
+      }
+
+      // Verify a real pixel-affecting action (scroll) still redraws immediately
+      await page.mouse.move(cellArea!.x + 40, cellArea!.y + 40)
+      await page.mouse.wheel(0, 120)
+      await expect.poll(async () => {
+        return page.evaluate(() => {
+          const state = (window as unknown as {
+            __EXCEL_SELECTION_PERF_STATE__: { strokeCalls: number; fillTextCalls: number }
+          }).__EXCEL_SELECTION_PERF_STATE__
+          return state.strokeCalls + state.fillTextCalls
+        })
+      }, { timeout: 5_000 }).toBeGreaterThan(0)
     })
   })
 })

@@ -480,7 +480,16 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('function resolveUndoHistoryBudget()')
       && content.includes('function pushUndoHistoryEntry(undoList, entry)')
       && content.includes('tableCanvasRef.current = tableCanvas;')
-      && content.includes('tableCanvas.sheetCtx = context;'),
+      && content.includes('tableCanvas.sheetCtx = context;')
+      && content.includes('var freezeHorizontalData = sheetFreeze && sheetFreeze.horizontal ? sheetFreeze.horizontal.freezenhorizontaldata : null;')
+      && content.includes('var freezeVerticalData = sheetFreeze && sheetFreeze.vertical ? sheetFreeze.vertical.freezenverticaldata : null;')
+      && content.includes('context.groupValuesRefreshData.length, refs.canvas, sheet.id, context.currentSheetId, sheet.data')
+      && content.includes('function resolveDomNode(nodeOrRef)')
+      && content.includes('function generateAPIs(contextOrGetter, setContext, handleUndo, handleRedo, settings, cellInputOrGetter, scrollbarXOrGetter, scrollbarYOrGetter)')
+      && content.includes('var curContext = contextRef.current;')
+      && content.includes('prev.numberC === nextInfo.numberC && prev.count === nextInfo.count && prev.sum === nextInfo.sum')
+      && content.includes('}, [setContextWithProduce]);')
+      && content.includes('}, [setContextWithProduce, handleUndo, handleRedo, mergedSettings]);'),
     `@fortune-sheet/react patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
