@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
 import ExcelJS from 'exceljs'
 import JSZip from 'jszip'
 import {
@@ -274,11 +276,127 @@ function testBothCoreBundlesPatched(): void {
   }
 }
 
+function testReactDeleteAndAddSheetUndoSnapshotWithoutDataCloneDeep(): void {
+  const require = createRequire(import.meta.url)
+  const realLodash = require('lodash') as { cloneDeep: <T>(value: T) => T }
+  const dataToCelldataLocal = (data: Array<Array<unknown>>): Array<{ r: number; c: number; v: unknown }> => {
+    const out: Array<{ r: number; c: number; v: unknown }> = []
+    for (let r = 0; r < data.length; r += 1) {
+      const row = data[r]
+      if (!Array.isArray(row)) {
+        continue
+      }
+      for (let c = 0; c < row.length; c += 1) {
+        if (row[c] !== null && row[c] !== undefined) {
+          out.push({ r, c, v: row[c] })
+        }
+      }
+    }
+    return out
+  }
+
+  for (const distFile of ['index.esm.js', 'index.js']) {
+    const bundlePath = path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist', distFile)
+    const source = readFileSync(bundlePath, 'utf8')
+    assert.ok(
+      !source.includes('cloneDeep(ctx_.luckysheetfile[index])'),
+      `${distFile} must not call _.cloneDeep on full sheet in deleteSheetOp/addSheetOp`,
+    )
+    assert.ok(
+      source.includes('cloneSheetSnapshotForUndo(ctx_.luckysheetfile[index], 0, dataToCelldata)'),
+      `${distFile} deleteSheetOp must use cloneSheetSnapshotForUndo`,
+    )
+    assert.ok(
+      source.includes('cloneSheetSnapshotForUndo(ctx_.luckysheetfile[index], undefined, dataToCelldata)'),
+      `${distFile} addSheetOp undo must use cloneSheetSnapshotForUndo`,
+    )
+
+    const startIdx = source.indexOf('var MAX_UNDO_STEPS = 100;')
+    const endIdx = source.indexOf('var Workbook = ')
+    assert.ok(startIdx >= 0 && endIdx > startIdx, `${distFile}: undo helper block not found`)
+
+    const data: Array<Array<Record<string, unknown> | null>> = [
+      [{ v: 100, m: '100', ct: { fa: 'General', t: 'n' } }, null],
+      [null, { v: 'hello', m: 'hello', f: '="hello"' }],
+    ]
+    let clonedData = false
+    const spyLodash = {
+      ...realLodash,
+      cloneDeep<T>(value: T): T {
+        if ((value as unknown) === data) {
+          clonedData = true
+        }
+        return realLodash.cloneDeep(value)
+      },
+    }
+    const sandbox: Record<string, unknown> = {
+      _: spyLodash,
+      ___default: { default: spyLodash },
+      getSheetIndex: () => 0,
+      groupValuesRefresh: () => {},
+      core: { getSheetIndex: () => 0, groupValuesRefresh: () => {} },
+      enablePatches: () => {},
+      produce: { enablePatches: () => {} },
+      Set,
+      Map,
+      WeakSet,
+      Array,
+      Object,
+      Number,
+      Math,
+      navigator: undefined,
+    }
+    vm.runInNewContext(`${source.slice(startIdx, endIdx)}\nthis.cloneSheetSnapshotForUndo = cloneSheetSnapshotForUndo;`, sandbox)
+    const cloneSheetSnapshotForUndo = sandbox.cloneSheetSnapshotForUndo as (
+      sheet: Record<string, unknown>,
+      statusOverride: number | undefined,
+      fn: typeof dataToCelldataLocal,
+    ) => Record<string, unknown>
+
+    const sheet: Record<string, unknown> = {
+      id: 's-del',
+      name: 'DeletedSheet',
+      status: 1,
+      order: 1,
+      data,
+      config: { merge: { '0_0': { r: 0, c: 0, rs: 1, cs: 2 } }, rowlen: { 0: 32 } },
+      calcChain: [{ r: 1, c: 1, id: 's-del', func: [true, 'hello', '="hello"'] }],
+      __waeWorkbookMetadata: { definedNames: [{ name: 'Rate', formula: 'DeletedSheet!$A$1' }] },
+    }
+
+    const deleteSnap = cloneSheetSnapshotForUndo(sheet, 0, dataToCelldataLocal)
+    assert.equal(clonedData, false, `${distFile}: sheet.data must not be deep-cloned`)
+    assert.equal('data' in deleteSnap, false)
+    assert.equal(deleteSnap.status, 0)
+    const celldata = deleteSnap.celldata as Array<{ r: number; c: number; v: { v: unknown } }>
+    assert.equal(celldata.length, 2)
+    assert.equal(celldata[0].r, 0)
+    assert.equal(celldata[0].c, 0)
+    assert.equal(celldata[0].v.v, 100)
+    assert.equal(celldata[1].r, 1)
+    assert.equal(celldata[1].c, 1)
+    assert.equal(celldata[1].v.v, 'hello')
+
+    // Mutate original sheet metadata & data array; snapshot must remain isolated
+    ;(sheet.config as { rowlen: Record<string, number> }).rowlen['0'] = 999
+    ;(sheet.calcChain as Array<unknown>).push({ r: 0, c: 0, id: 's-del' })
+    data[0][0] = { v: 999, m: '999' }
+    assert.equal((deleteSnap.config as { rowlen: Record<string, number> }).rowlen['0'], 32)
+    assert.equal((deleteSnap.calcChain as Array<unknown>).length, 1)
+    assert.equal(celldata[0].v.v, 100)
+
+    const addSnap = cloneSheetSnapshotForUndo(sheet, undefined, dataToCelldataLocal)
+    assert.equal(addSnap.status, 1)
+    assert.equal('data' in addSnap, false)
+  }
+}
+
 async function main(): Promise<void> {
   await testProbeP6DeleteSheetAndRenameCollision()
   await testProbeP9DeleteFirstSheetPreservesMetadataWithoutOptions()
   testQuotedSheetAndSpecialRefTargets()
   testBothCoreBundlesPatched()
+  testReactDeleteAndAddSheetUndoSnapshotWithoutDataCloneDeep()
   console.log('test-excel-delete-sheet-refs passed')
 }
 
