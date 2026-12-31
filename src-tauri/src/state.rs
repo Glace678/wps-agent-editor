@@ -635,6 +635,21 @@ impl AppState {
         fence.epochs.get(window_label).copied().unwrap_or(0) == captured_epoch
     }
 
+    /// Activates (or reactivates) `window_label` for a newly created window,
+    /// clearing any prior revocation fence in `window_lifecycle` and
+    /// `files.access` so a recreated window reusing the same label (such as
+    /// `"main"`) can acquire lifecycle epochs and file grants normally.
+    pub fn register_window_label(&self, window_label: &str) {
+        {
+            let mut fence = self.window_lifecycle.lock();
+            if fence.revoked.remove(window_label) {
+                let epoch = fence.epochs.entry(window_label.to_owned()).or_insert(0);
+                *epoch = epoch.saturating_add(1);
+            }
+        }
+        self.files.access.clear_revoked_owner(window_label);
+    }
+
     /// Tears down runtime processes (PTY, debugger, and code runner),
     /// in-flight agent runs, and active directory searches bound to a window's
     /// current WebView document (used on reload and page-load start), while
@@ -2842,5 +2857,122 @@ mod tests {
         state.evict_idle_caches("win-a");
         assert!(!state.agent_runtime.has_attachment_session("conv-idle"));
         assert_eq!(state.agent_runtime.attachment_cache_stats(), (0, 0));
+    }
+
+    #[test]
+    fn revoke_window_blocks_delayed_grants_and_register_window_label_restores_reused_label() {
+        let _cache_guard = crate::documents::converter::global_cache_test_lock().blocking_lock();
+        crate::documents::converter::clear_prepare_cache();
+        crate::documents::fonts::clear_font_bytes_cache();
+
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let file_path = temp.path().join("dialog-race.txt");
+        std::fs::write(&file_path, b"content").unwrap();
+
+        // Reload (`cleanup_window_runtime`) must NOT fence file access grants.
+        let before_reload = state
+            .files
+            .access
+            .grant_existing(
+                "main",
+                &file_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        state.cleanup_window_runtime("main");
+        assert!(state
+            .files
+            .access
+            .resolve(
+                "main",
+                &before_reload.path,
+                &before_reload.grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
+        assert!(state
+            .files
+            .access
+            .grant_existing(
+                "main",
+                &file_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .is_ok());
+
+        let pre_revoke_epoch = state.current_window_epoch("main").unwrap();
+
+        // Revoking "main" clears grants and fences late async dialog writes.
+        state.revoke_window("main");
+        let delayed_err = state
+            .files
+            .access
+            .grant_existing(
+                "main",
+                &file_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap_err();
+        assert_eq!(delayed_err.code, codes::UNAVAILABLE);
+
+        // Because no zombie grant was written, revoking the last remaining window
+        // sees has_remaining_grants == false and clears global caches.
+        let other_path = temp.path().join("other.txt");
+        std::fs::write(&other_path, b"other").unwrap();
+        let _other_grant = state
+            .files
+            .access
+            .grant_existing(
+                "document-2",
+                &other_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        state.agent_runtime.insert_attachment_session_for_test(
+            "conv-fence",
+            "msg-1",
+            &"y".repeat(2048),
+        );
+        assert!(state.agent_runtime.has_attachment_session("conv-fence"));
+
+        state.revoke_window("document-2");
+        assert!(!state.agent_runtime.has_attachment_session("conv-fence"));
+        assert_eq!(state.agent_runtime.attachment_cache_stats(), (0, 0));
+
+        // Recreating a window with the same label ("main") clears both fences.
+        state.register_window_label("main");
+        let new_epoch = state.current_window_epoch("main").unwrap();
+        assert!(new_epoch > pre_revoke_epoch);
+        assert!(!state.is_window_epoch_current("main", pre_revoke_epoch));
+        assert!(state.is_window_epoch_current("main", new_epoch));
+
+        let reopened_grant = state
+            .files
+            .access
+            .grant_existing(
+                "main",
+                &file_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        assert!(state
+            .files
+            .access
+            .resolve(
+                "main",
+                &reopened_grant.path,
+                &reopened_grant.grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
     }
 }
