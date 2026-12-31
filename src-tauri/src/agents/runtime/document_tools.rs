@@ -117,8 +117,8 @@ pub(super) fn preflight_document_tool_access(
             }
             let grant = explicit_grant.map(str::to_owned).or_else(|| {
                 app_state.active_document_grant(window_label).and_then(|g| {
-                    (crate::files::path_key(Path::new(&g.path))
-                        == crate::files::path_key(Path::new(path)))
+                    (crate::state::simplified_path_key(Path::new(&g.path))
+                        == crate::state::simplified_path_key(Path::new(path)))
                     .then_some(g.grant_id)
                 })
             });
@@ -156,7 +156,7 @@ pub(super) fn preflight_document_tool_access(
             message: "READ_ONLY_PRESENTATION".to_owned(),
         });
     }
-    let key = crate::files::path_key(&resolved);
+    let key = crate::state::simplified_path_key(&resolved);
     Ok(DocumentToolAccessPlan::AuthorizedWrite {
         resolved_path: resolved,
         path_key: key,
@@ -1881,5 +1881,100 @@ mod tests {
         let revoked_err =
             verify_document_tool_grant_active(Some(&state), "main", &plan).unwrap_err();
         assert_eq!(revoked_err.code, codes::ACCESS_DENIED);
+    }
+
+    #[test]
+    fn preflight_write_path_key_matches_readonly_lock_key_and_peer_windows() {
+        use crate::files::access::GrantSource;
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_test(
+            temp.path().join("app-data"),
+            temp.path().to_path_buf(),
+        )
+        .unwrap();
+
+        let doc = temp.path().join("report.docx");
+        std::fs::write(&doc, b"report").unwrap();
+
+        let grant_a = state
+            .files
+            .access
+            .grant_existing("win-a", &doc, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let grant_b = state
+            .files
+            .access
+            .grant_existing("win-b", &doc, true, GrantSource::CurrentDocument)
+            .unwrap();
+
+        state.set_window_current_file("win-a", Some(grant_a));
+        state.set_window_current_file("win-b", Some(grant_b));
+
+        // Read-only tool path uses AppState::active_document_path_key (simplified canonical key).
+        let (readonly_lock_key, readonly_path_key) =
+            resolve_document_lock_key(Some(&state), "win-a");
+        let readonly_path_key = readonly_path_key.expect("active document path_key must exist");
+
+        // Write tool path uses preflight_document_tool_access -> AuthorizedWrite.path_key.
+        let write_call = ParsedToolCall {
+            tool: "replace_text".to_owned(),
+            args: Map::new(),
+        };
+        let plan = preflight_document_tool_access(Some(&state), "win-a", &write_call).unwrap();
+        let DocumentToolAccessPlan::AuthorizedWrite {
+            resolved_path,
+            path_key: write_path_key,
+            ..
+        } = plan
+        else {
+            panic!("expected AuthorizedWrite plan, got {plan:?}");
+        };
+
+        assert_eq!(
+            write_path_key,
+            crate::state::simplified_path_key(&resolved_path)
+        );
+        assert_eq!(write_path_key, readonly_path_key);
+
+        let write_lock_key = document_lock_key_for_path("win-a", Some(write_path_key.as_str()));
+        assert_eq!(
+            write_lock_key, readonly_lock_key,
+            "read-only and write document tools must serialize on the exact same doc: lock key"
+        );
+        assert_eq!(
+            state.peer_windows_with_path_key("win-a", &write_path_key),
+            vec!["win-b".to_owned()],
+            "peer_windows_with_path_key must match win-b using AuthorizedWrite.path_key"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_verbatim_and_plain_paths_produce_identical_document_lock_key() {
+        let verbatim = Path::new(r"\\?\C:\docs\report.docx");
+        let plain = Path::new(r"C:\docs\report.docx");
+        let unc_verbatim = Path::new(r"\\?\UNC\server\share\report.docx");
+        let unc_plain = Path::new(r"\\server\share\report.docx");
+
+        let verbatim_key = crate::state::simplified_path_key(verbatim);
+        let plain_key = crate::state::simplified_path_key(plain);
+        assert_eq!(verbatim_key, plain_key);
+        assert_eq!(
+            document_lock_key_for_path("win-a", Some(&verbatim_key)),
+            document_lock_key_for_path("win-a", Some(&plain_key))
+        );
+        assert_eq!(
+            document_lock_key_for_path("win-a", Some(&verbatim_key)),
+            r"doc:C:\docs\report.docx"
+        );
+
+        let unc_verbatim_key = crate::state::simplified_path_key(unc_verbatim);
+        let unc_plain_key = crate::state::simplified_path_key(unc_plain);
+        assert_eq!(unc_verbatim_key, unc_plain_key);
+        assert_eq!(
+            document_lock_key_for_path("win-a", Some(&unc_verbatim_key)),
+            document_lock_key_for_path("win-a", Some(&unc_plain_key))
+        );
     }
 }
