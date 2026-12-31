@@ -31,7 +31,7 @@ import {
 } from '@/components/layout/modules/document-zoom-wheel'
 import { registerDocumentDirtyProbe } from '@/stores/editor.store'
 import { PresentationToolbarTooltip } from './presentation-controls'
-import { usePresentationSlides } from './use-presentation-slides'
+import { usePresentationSlides, type PresentationCacheEvictionReason } from './use-presentation-slides'
 import { usePresentationStageLayout } from './use-presentation-stage-layout'
 import { PresentationSlideNavigator, type SidebarView } from './PresentationSlideNavigator'
 import { PresentationSlideshowControls, PresentationZoomControls } from './PresentationToolbarPlayback'
@@ -110,6 +110,8 @@ export function PresentationViewer({
   const [pageInput, setPageInput] = useState('1')
   const [showThumbnails, setShowThumbnails] = useState(true)
   const [sidebarView, setSidebarView] = useState<SidebarView>('slides')
+  const sidebarViewRef = useRef(sidebarView)
+  sidebarViewRef.current = sidebarView
   const [outlineCache, setOutlineCache] = useState<{
     viewer: PptxViewer
     slides: PresentationOutlineSlide[]
@@ -118,18 +120,25 @@ export function PresentationViewer({
   outlineCacheRef.current = outlineCache
   const outlineEvictedRef = useRef(false)
   const [visibilityRestoreTick, setVisibilityRestoreTick] = useState(0)
-  const thumbnailEvictorRef = useRef<(() => number) | null>(null)
+  const thumbnailEvictorRef = useRef<((reason: PresentationCacheEvictionReason) => number) | null>(null)
   const clearNotesCacheRef = useRef<(() => number) | null>(null)
-  const registerThumbnailEvictor = useCallback((evictor: (() => number) | null) => {
+  const registerThumbnailEvictor = useCallback((
+    evictor: ((reason: PresentationCacheEvictionReason) => number) | null,
+  ) => {
     thumbnailEvictorRef.current = evictor
   }, [])
-  const onEvictDerivedCaches = useCallback((): number => {
+  const onEvictDerivedCaches = useCallback((reason: PresentationCacheEvictionReason): number => {
     let evicted = 0
     if (thumbnailEvictorRef.current) {
-      evicted += thumbnailEvictorRef.current()
+      evicted += thumbnailEvictorRef.current(reason)
     }
-    if (outlineCacheRef.current !== null) {
-      outlineEvictedRef.current = true
+    const keepVisibleOutline = reason === 'idle'
+      && sidebarViewRef.current === 'outline'
+      && !isWindowEffectivelyHidden()
+    if (!keepVisibleOutline && outlineCacheRef.current !== null) {
+      if (reason === 'clear') {
+        outlineEvictedRef.current = true
+      }
       setOutlineCache(null)
       evicted += 1
     }

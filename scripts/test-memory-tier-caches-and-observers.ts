@@ -43,7 +43,10 @@ import {
   resolveThumbnailLruCapacity,
 } from '../src/lightweight-office/utils/presentation-viewer-constants'
 import { PresentationFileSession } from '../src/lightweight-office/utils/presentation-file-session'
-import { registerPresentationCacheEviction } from '../src/lightweight-office/editors/use-presentation-slides'
+import {
+  registerPresentationCacheEviction,
+  type PresentationCacheEvictionReason,
+} from '../src/lightweight-office/editors/use-presentation-slides'
 import {
   clearWorkbookSheetsCache,
   getWorkbookSheetsCacheStats,
@@ -389,12 +392,12 @@ async function main() {
   assert.match(monacoSrc, /MONACO_MODEL_CACHE_BUDGETS/)
   assert.match(monacoSrc, /registerCacheEvictionParticipant/)
 
-  // 5. PPT cache eviction participant (idle TTL + hidden clear) and source guards.
+  // 5. PPT cache eviction participant (idle TTL dedupe + hidden clear) and source guards.
   let pptLastActivityAt = 1_000
   let zipDisposeCalls = 0
   let bridgeClearCalls = 0
   let mediaEvictCalls = 0
-  const derivedReasons: Array<'idle' | 'clear'> = []
+  const derivedReasons: PresentationCacheEvictionReason[] = []
   const unregisterPptParticipant = registerPresentationCacheEviction({
     filePath: '/tmp/lifecycle-deck.pptx',
     getLastActivityAt: () => pptLastActivityAt,
@@ -424,7 +427,7 @@ async function main() {
     assert.equal(evictIdleCaches(60_000, 30_000), 0)
     assert.equal(zipDisposeCalls, 0)
 
-    // Stale activity must be evicted by idle sweep.
+    // Stale activity must be evicted once by idle sweep.
     const idleEvicted = evictIdleCaches(60_000, 62_000)
     assert.equal(idleEvicted, 7)
     assert.equal(zipDisposeCalls, 1)
@@ -432,13 +435,33 @@ async function main() {
     assert.equal(mediaEvictCalls, 1)
     assert.deepEqual(derivedReasons, ['idle'])
 
-    // Window-hidden clear evicts unconditionally regardless of recent activity.
-    pptLastActivityAt = Date.now()
-    clearAllRegisteredCaches()
+    // Subsequent 60s idle sweeps for the same lastActivityAt must be deduplicated.
+    assert.equal(evictIdleCaches(60_000, 122_000), 0)
+    assert.equal(zipDisposeCalls, 1)
+    assert.equal(bridgeClearCalls, 1)
+    assert.equal(mediaEvictCalls, 1)
+    assert.deepEqual(derivedReasons, ['idle'])
+
+    // New activity re-arms the next idle sweep once the TTL elapses again.
+    pptLastActivityAt = 123_000
+    assert.equal(evictIdleCaches(60_000, 185_000), 7)
     assert.equal(zipDisposeCalls, 2)
     assert.equal(bridgeClearCalls, 2)
     assert.equal(mediaEvictCalls, 2)
-    assert.deepEqual(derivedReasons, ['idle', 'clear'])
+    assert.deepEqual(derivedReasons, ['idle', 'idle'])
+
+    // Window-hidden clear evicts unconditionally regardless of recent activity.
+    pptLastActivityAt = 190_000
+    clearAllRegisteredCaches()
+    assert.equal(zipDisposeCalls, 3)
+    assert.equal(bridgeClearCalls, 3)
+    assert.equal(mediaEvictCalls, 3)
+    assert.deepEqual(derivedReasons, ['idle', 'idle', 'clear'])
+
+    // After hidden clear with no new activity, idle sweep does not redundantly re-evict.
+    assert.equal(evictIdleCaches(60_000, 260_000), 0)
+    assert.equal(zipDisposeCalls, 3)
+    assert.deepEqual(derivedReasons, ['idle', 'idle', 'clear'])
   } finally {
     unregisterPptParticipant()
   }
@@ -453,6 +476,11 @@ async function main() {
   assert.match(pptSlidesSrc, /resolvePresentationMediaCacheBudgetBytes/)
   const pptNavSrc = readSource('src/lightweight-office/editors/PresentationSlideNavigator.tsx')
   assert.match(pptNavSrc, /resolveThumbnailLruCapacity/)
+  const pptViewerSrc = readSource('src/lightweight-office/editors/PresentationViewer.tsx')
+  assert.match(pptViewerSrc, /sidebarViewRef\.current = sidebarView/)
+  assert.match(pptViewerSrc, /thumbnailEvictorRef\.current\(reason\)/)
+  assert.match(pptViewerSrc, /reason === 'idle'[\s\S]*sidebarViewRef\.current === 'outline'[\s\S]*!isWindowEffectivelyHidden\(\)/)
+  assert.match(pptViewerSrc, /if \(reason === 'clear'\)\s*\{\s*outlineEvictedRef\.current = true/)
 
   // 6. withLazyBuffer double-buffer accounting & LRU eviction on non-zero-offset views.
   clearPreparedFileCache()
@@ -814,7 +842,366 @@ async function main() {
   assert.match(excelEditorSrc, /activeSaveCountRef/)
   assert.match(excelEditorSrc, /subscribeWindowOccluded/)
 
+  await testPresentationThumbnailAndOutlineReasonEviction()
+
   console.log('Memory-tier caches, zero-copy file-io, and cache lifecycle tests passed')
+}
+
+async function testPresentationThumbnailAndOutlineReasonEviction(): Promise<void> {
+  const { JSDOM } = await import('jsdom')
+  const dom = new JSDOM('<div id="thumb-root"></div><div id="outline-root"></div>', {
+    url: 'http://localhost/',
+  })
+  dom.window.HTMLElement.prototype.scrollIntoView = () => {}
+
+  let visibilityState: 'visible' | 'hidden' = 'visible'
+  Object.defineProperty(dom.window.document, 'visibilityState', {
+    configurable: true,
+    get: () => visibilityState,
+  })
+  Object.defineProperty(dom.window.document, 'hidden', {
+    configurable: true,
+    get: () => visibilityState === 'hidden',
+  })
+
+  const pendingRafs = new Map<number, FrameRequestCallback>()
+  let nextRafId = 1
+  const mockRaf = (cb: FrameRequestCallback): number => {
+    const id = nextRafId
+    nextRafId += 1
+    pendingRafs.set(id, cb)
+    return id
+  }
+  const mockCancelRaf = (id: number): void => {
+    pendingRafs.delete(id)
+  }
+  const flushRafs = (): void => {
+    for (const [id, cb] of [...pendingRafs.entries()]) {
+      pendingRafs.delete(id)
+      cb(16)
+    }
+  }
+
+  let latestObserverCallback: IntersectionObserverCallback | null = null
+  const observedTargets = new Set<Element>()
+  class MockIntersectionObserver implements IntersectionObserver {
+    readonly root: Element | Document | null = null
+    readonly rootMargin = ''
+    readonly thresholds: ReadonlyArray<number> = [0]
+    constructor(callback: IntersectionObserverCallback) {
+      latestObserverCallback = callback
+    }
+    observe(target: Element): void {
+      observedTargets.add(target)
+    }
+    unobserve(target: Element): void {
+      observedTargets.delete(target)
+    }
+    disconnect(): void {
+      observedTargets.clear()
+    }
+    takeRecords(): IntersectionObserverEntry[] {
+      return []
+    }
+  }
+
+  const globals: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    navigator: dom.window.navigator,
+    HTMLElement: dom.window.HTMLElement,
+    HTMLDivElement: dom.window.HTMLDivElement,
+    HTMLButtonElement: dom.window.HTMLButtonElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    Event: dom.window.Event,
+    IntersectionObserver: MockIntersectionObserver,
+    requestAnimationFrame: mockRaf,
+    cancelAnimationFrame: mockCancelRaf,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  }
+  const originals = new Map<string, PropertyDescriptor | undefined>()
+  for (const [key, value] of Object.entries(globals)) {
+    originals.set(key, Object.getOwnPropertyDescriptor(globalThis, key))
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true })
+  }
+
+  try {
+    const React = await import('react')
+    const { act } = React
+    const { createRoot } = await import('react-dom/client')
+    const { PresentationSlideNavigator } = await import(
+      '../src/lightweight-office/editors/PresentationSlideNavigator'
+    )
+    const { isWindowEffectivelyHidden } = await import('../src/lib/window-events')
+
+    // Case 2: PresentationSlideNavigator evicts only offscreen thumbnails on 'idle'
+    // and retains full hidden eviction + visibility restore on 'clear'.
+    const activeHandles = new Map<number, { host: HTMLElement; disposed: boolean }>()
+    const disposedIndices: number[] = []
+    const mockViewer = {
+      renderThumbnailToContainer(index: number, host: HTMLElement) {
+        const marker = dom.window.document.createElement('span')
+        marker.dataset.thumbIndex = String(index)
+        host.replaceChildren(marker)
+        const record = { host, disposed: false }
+        activeHandles.set(index, record)
+        return {
+          ready: Promise.resolve(),
+          dispose() {
+            record.disposed = true
+            if (activeHandles.get(index) === record) {
+              activeHandles.delete(index)
+            }
+            disposedIndices.push(index)
+          },
+        }
+      },
+    }
+
+    let registeredEvictor: ((reason: PresentationCacheEvictionReason) => number) | null = null
+    const thumbPaneRef = React.createRef<HTMLElement>()
+    const thumbContainer = dom.window.document.getElementById('thumb-root')
+    assert.ok(thumbContainer)
+    const thumbRoot = createRoot(thumbContainer)
+
+    await act(async () => {
+      thumbRoot.render(
+        React.createElement(PresentationSlideNavigator, {
+          thumbnailPaneRef: thumbPaneRef,
+          thumbnailPaneStyle: {},
+          sidebarView: 'slides',
+          setSidebarView: () => {},
+          presentationOutline: [],
+          viewer: mockViewer as unknown as import('@aiden0z/pptx-renderer').PptxViewer,
+          slideCount: 8,
+          currentSlide: 0,
+          aspectRatio: 16 / 9,
+          goToSlide: () => {},
+          maxRenderedThumbnails: 10,
+          registerThumbnailEvictor: (evictor) => {
+            registeredEvictor = evictor
+          },
+        }),
+      )
+    })
+
+    assert.ok(registeredEvictor, 'PresentationSlideNavigator must register thumbnail evictor')
+    assert.ok(latestObserverCallback, 'PresentationSlideNavigator must create shared IntersectionObserver')
+
+    const thumbButtons = [...thumbContainer.querySelectorAll('[data-testid^="presentation-thumbnail-"]')]
+    assert.equal(thumbButtons.length, 8)
+
+    const reportIntersection = async (entries: Array<{ index: number; isIntersecting: boolean }>) => {
+      const cb = latestObserverCallback
+      assert.ok(cb)
+      await act(async () => {
+        cb(
+          entries.map(({ index, isIntersecting }) => ({
+            target: thumbButtons[index],
+            isIntersecting,
+          } as IntersectionObserverEntry)),
+          {} as IntersectionObserver,
+        )
+      })
+    }
+
+    // Visit offscreen slides 5, 6 first, then scroll back so {0, 1, 2} are visible.
+    await reportIntersection([
+      { index: 5, isIntersecting: true },
+      { index: 6, isIntersecting: true },
+    ])
+    await reportIntersection([
+      { index: 5, isIntersecting: false },
+      { index: 6, isIntersecting: false },
+      { index: 0, isIntersecting: true },
+      { index: 1, isIntersecting: true },
+      { index: 2, isIntersecting: true },
+    ])
+    assert.deepEqual([...activeHandles.keys()].sort((a, b) => a - b), [0, 1, 2, 5, 6])
+
+    // Idle eviction must evict only offscreen {5, 6} and keep visible {0, 1, 2} intact.
+    disposedIndices.length = 0
+    let idleEvictedThumbs = 0
+    await act(async () => {
+      idleEvictedThumbs = registeredEvictor!('idle')
+    })
+    assert.equal(idleEvictedThumbs, 2)
+    assert.deepEqual([...activeHandles.keys()].sort((a, b) => a - b), [0, 1, 2])
+    assert.deepEqual([...disposedIndices].sort((a, b) => a - b), [5, 6])
+    for (const visibleIndex of [0, 1, 2]) {
+      assert.ok(
+        activeHandles.get(visibleIndex)?.host.querySelector(`[data-thumb-index="${visibleIndex}"]`),
+        `visible thumbnail ${visibleIndex} must remain rendered after idle eviction`,
+      )
+    }
+
+    // Idle eviction must not arm evictedWhileHiddenRef, and repeating idle evicts 0.
+    dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+    assert.equal(pendingRafs.size, 0, 'idle eviction must not schedule hidden-restore rAF')
+    let secondIdleEvictedThumbs = 0
+    await act(async () => {
+      secondIdleEvictedThumbs = registeredEvictor!('idle')
+    })
+    assert.equal(secondIdleEvictedThumbs, 0)
+
+    // Hidden clear eviction must shrink to [activeIndex] and restore {0, 1, 2} on visible.
+    visibilityState = 'hidden'
+    let clearEvictedThumbs = 0
+    await act(async () => {
+      clearEvictedThumbs = registeredEvictor!('clear')
+    })
+    assert.equal(clearEvictedThumbs, 2)
+    assert.deepEqual([...activeHandles.keys()], [0])
+
+    visibilityState = 'visible'
+    await act(async () => {
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+    })
+    assert.equal(pendingRafs.size, 1, 'returning to visible after clear must schedule 1 rAF restore')
+    await act(async () => {
+      flushRafs()
+    })
+    assert.deepEqual([...activeHandles.keys()].sort((a, b) => a - b), [0, 1, 2])
+
+    await act(async () => {
+      thumbRoot.unmount()
+    })
+
+    // Case 3: Visible outline cache is retained on 'idle', evicted when non-current on 'idle',
+    // and evicted + restored once on hidden 'clear'.
+    let outlineBuildCalls = 0
+    let setHarnessSidebarView: ((view: 'outline' | 'slides') => void) | null = null
+    let outlineLastActivityAt = 1_000
+    let currentOutlineCache: ReadonlyArray<string> | null = null
+
+    function OutlineEvictionHarness() {
+      const [sidebarView, setSidebarView] = React.useState<'outline' | 'slides'>('outline')
+      const sidebarViewRef = React.useRef(sidebarView)
+      sidebarViewRef.current = sidebarView
+      setHarnessSidebarView = setSidebarView
+
+      const [outlineCache, setOutlineCache] = React.useState<ReadonlyArray<string> | null>(null)
+      const outlineCacheRef = React.useRef(outlineCache)
+      outlineCacheRef.current = outlineCache
+      currentOutlineCache = outlineCache
+
+      const outlineEvictedRef = React.useRef(false)
+      const [visibilityRestoreTick, setVisibilityRestoreTick] = React.useState(0)
+
+      React.useEffect(() => {
+        const onVisibleRestore = () => {
+          if (isWindowEffectivelyHidden() || !outlineEvictedRef.current) {
+            return
+          }
+          outlineEvictedRef.current = false
+          setVisibilityRestoreTick((tick) => tick + 1)
+        }
+        document.addEventListener('visibilitychange', onVisibleRestore)
+        return () => {
+          document.removeEventListener('visibilitychange', onVisibleRestore)
+        }
+      }, [])
+
+      React.useEffect(() => {
+        if (sidebarView !== 'outline' || outlineCache !== null || isWindowEffectivelyHidden()) {
+          return
+        }
+        outlineEvictedRef.current = false
+        outlineBuildCalls += 1
+        setOutlineCache(['Slide 1', 'Slide 2'])
+      }, [outlineCache, sidebarView, visibilityRestoreTick])
+
+      React.useEffect(() => {
+        return registerPresentationCacheEviction({
+          filePath: '/tmp/outline-reason-harness.pptx',
+          getLastActivityAt: () => outlineLastActivityAt,
+          disposeZipXmlReader: () => 0,
+          clearBridgeTextCache: () => 0,
+          evictUnpinnedMedia: () => 0,
+          evictDerivedCaches: (reason) => {
+            const keepVisibleOutline = reason === 'idle'
+              && sidebarViewRef.current === 'outline'
+              && !isWindowEffectivelyHidden()
+            if (!keepVisibleOutline && outlineCacheRef.current !== null) {
+              if (reason === 'clear') {
+                outlineEvictedRef.current = true
+              }
+              setOutlineCache(null)
+              return 1
+            }
+            return 0
+          },
+        })
+      }, [])
+
+      return null
+    }
+
+    const outlineContainer = dom.window.document.getElementById('outline-root')
+    assert.ok(outlineContainer)
+    const outlineRoot = createRoot(outlineContainer)
+
+    await act(async () => {
+      outlineRoot.render(React.createElement(OutlineEvictionHarness))
+    })
+    assert.equal(outlineBuildCalls, 1)
+    assert.deepEqual(currentOutlineCache, ['Slide 1', 'Slide 2'])
+
+    // While visible in outline view, repeated 60s idle sweeps must not clear or rebuild outline.
+    await act(async () => {
+      assert.equal(evictIdleCaches(60_000, 62_000), 0)
+      assert.equal(evictIdleCaches(60_000, 122_000), 0)
+    })
+    assert.equal(outlineBuildCalls, 1)
+    assert.deepEqual(currentOutlineCache, ['Slide 1', 'Slide 2'])
+
+    // Switching to slides view allows idle eviction to release outline without rebuilding.
+    await act(async () => {
+      setHarnessSidebarView!('slides')
+    })
+    outlineLastActivityAt = 123_000
+    await act(async () => {
+      assert.equal(evictIdleCaches(60_000, 185_000), 1)
+    })
+    assert.equal(currentOutlineCache, null)
+    assert.equal(outlineBuildCalls, 1)
+
+    // Switching back to outline tab rebuilds naturally via sidebarView dependency.
+    await act(async () => {
+      setHarnessSidebarView!('outline')
+    })
+    assert.equal(outlineBuildCalls, 2)
+    assert.deepEqual(currentOutlineCache, ['Slide 1', 'Slide 2'])
+
+    // Hidden clear evicts outline and rebuilds once upon returning to visible.
+    visibilityState = 'hidden'
+    await act(async () => {
+      clearAllRegisteredCaches()
+    })
+    assert.equal(currentOutlineCache, null)
+    assert.equal(outlineBuildCalls, 2)
+
+    visibilityState = 'visible'
+    await act(async () => {
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+    })
+    assert.equal(outlineBuildCalls, 3)
+    assert.deepEqual(currentOutlineCache, ['Slide 1', 'Slide 2'])
+
+    await act(async () => {
+      outlineRoot.unmount()
+    })
+  } finally {
+    for (const [key, desc] of originals) {
+      if (desc) {
+        Object.defineProperty(globalThis, key, desc)
+      } else {
+        Reflect.deleteProperty(globalThis, key)
+      }
+    }
+    dom.window.close()
+  }
 }
 
 main().catch((error) => {
