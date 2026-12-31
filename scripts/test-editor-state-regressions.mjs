@@ -719,7 +719,11 @@ async function editHitsLeaveOffscreenSlidesLazy() {
     const expected=buildTextIndex(full,{includeShapes:true,includeTables:false,includeGroups:false}).filter(row=>row.slideIndex===63)
     const fullMs=performance.now()-fullStart, limitedStart=performance.now()
     const observed=editableTextOnSlide(current,63), limitedMs=performance.now()-limitedStart
-    assert.deepEqual(observed,expected)
+    assert.deepEqual(
+      observed.map(({ occurrence: _occurrence, instanceKey: _instanceKey, ...base }) => base),
+      expected,
+    )
+    assert.ok(observed.every(row => row.occurrence === 0 && row.instanceKey === `${row.nodePath}#0`))
     assert.ok(observed.some(row=>row.text==='Page 64 body' && row.nodePath.startsWith('slides/63/')))
     assert.equal(count(full),80);assert.equal(count(current),1)
     console.log('80-slide real OOXML hit-test: '+count(full)+' -> '+count(current)+' parsed slides; same rows and bounds; whole/single index ms '+fullMs.toFixed(2)+'/'+limitedMs.toFixed(2))
