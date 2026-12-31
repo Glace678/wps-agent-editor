@@ -4,10 +4,12 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ExcelJS from 'exceljs'
 import JSZip from 'jszip'
+import { applyPatches, enablePatches, produceWithPatches } from 'immer'
 import {
   api,
   defaultContext,
   deleteRowCol,
+  deleteSheet,
   ensureSheetIndex,
   execFunctionGroup,
   execfunction,
@@ -343,6 +345,7 @@ function testBothCoreBundlesPatched(): void {
     assert.ok(content.includes('function renameDefinedNamesSheetReferences('), `${distFile} missing renameDefinedNamesSheetReferences`)
     assert.ok(content.includes('function getOrBuildDefinedNameCache(ctx, definedNames)'), `${distFile} missing getOrBuildDefinedNameCache`)
     assert.ok(content.includes('function normalizeCellRangeCacheKey(txt)'), `${distFile} missing normalizeCellRangeCacheKey`)
+    assert.ok(content.includes('function cloneLocalDefinedNamesForCopiedSheet('), `${distFile} missing cloneLocalDefinedNamesForCopiedSheet`)
   }
 }
 
@@ -407,12 +410,207 @@ function testDefinedNamesIndexAndThreeD(): void {
   )
 }
 
+async function buildCopySheetLocalDefinedNamesFixture(): Promise<ArrayBuffer> {
+  const wb = new ExcelJS.Workbook()
+  const ws1 = wb.addWorksheet('Sheet1')
+  ws1.getCell('A1').value = 100
+  ws1.getCell('B1').value = 0.2
+  ws1.getCell('C1').value = { formula: 'A1*TaxRate', result: 20 }
+
+  const ws2 = wb.addWorksheet('Sheet2')
+  ws2.getCell('A1').value = 25
+  ws2.getCell('B1').value = 0.25
+  ws2.getCell('B2').value = 0.5
+  ws2.getCell('C1').value = { formula: 'A1*TaxRate', result: 6.25 }
+  ws2.getCell('D1').value = { formula: 'A1*LocalOnly', result: 12.5 }
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const zip = await JSZip.loadAsync(rawBuf)
+  let workbookXml = await zip.file('xl/workbook.xml')!.async('string')
+  workbookXml = workbookXml.replace(
+    '</sheets>',
+    '</sheets><definedNames>'
+      + '<definedName name="TaxRate">Sheet1!$B$1</definedName>'
+      + '<definedName name="TaxRate" localSheetId="1">Sheet2!$B$1</definedName>'
+      + '<definedName name="LocalOnly" localSheetId="1">Sheet2!$B$2</definedName>'
+      + '</definedNames>',
+  )
+  zip.file('xl/workbook.xml', workbookXml)
+  return asArrayBuffer(await zip.generateAsync({ type: 'arraybuffer' }))
+}
+
+interface WorkbookMetaCarrier {
+  __waeWorkbookMetadata?: {
+    definedNames?: Array<{
+      name: string
+      formula: string
+      localSheetId?: number
+      localSheetRefId?: string
+      localSheetRefName?: string
+    }>
+    importedSheetNames?: Record<string, string>
+  }
+}
+
+async function testCopySheetLocalDefinedNamesLifecycle(): Promise<void> {
+  const fixture = await buildCopySheetLocalDefinedNamesFixture()
+
+  // 1. Pre-save runtime evaluation and independent cell edit recalculation
+  {
+    const imported = await xlsxBufferToSheetsWithMetadata(fixture)
+    const ctx = mountWorkbook(imported.sheets)
+    const sheet2 = ctx.luckysheetfile[1]
+    assert.equal(sheet2.name, 'Sheet2')
+
+    api.copySheet(ctx, sheet2.id!)
+    const sheet2Copy = ctx.luckysheetfile.find((s) => s.name === 'Sheet2(Copy)')
+    assert.ok(sheet2Copy && sheet2Copy.id, 'Sheet2(Copy) must be created')
+
+    assert.equal(
+      execfunction(ctx, '=A1*TaxRate', 0, 2, sheet2Copy.id)[1],
+      6.25,
+      'copied sheet must evaluate local TaxRate (6.25) rather than global TaxRate (5)',
+    )
+    assert.equal(
+      execfunction(ctx, '=A1*LocalOnly', 0, 3, sheet2Copy.id)[1],
+      12.5,
+      'copied sheet must evaluate LocalOnly (12.5) rather than #NAME?',
+    )
+
+    editCellAndRecalc(ctx, sheet2Copy.id, 0, 1, 0.5)
+    editCellAndRecalc(ctx, sheet2Copy.id, 0, 0, 100)
+    assert.equal(sheet2Copy.data?.[0]?.[2]?.v, 50, 'copied sheet =A1*TaxRate must recalc to 50')
+    assert.equal(sheet2Copy.data?.[0]?.[3]?.v, 50, 'copied sheet =A1*LocalOnly must recalc to 50')
+    assert.equal(sheet2.data?.[0]?.[1]?.v, 0.25, 'source sheet B1 must remain 0.25')
+    assert.equal(sheet2.data?.[0]?.[2]?.v, 6.25, 'source sheet =A1*TaxRate must remain 6.25')
+  }
+
+  // 2. Continuous structural edits isolation (insertRow on source vs insertRow on copy)
+  {
+    const importedA = await xlsxBufferToSheetsWithMetadata(fixture)
+    const ctxA = mountWorkbook(importedA.sheets)
+    const sheet2A = ctxA.luckysheetfile[1]
+    api.copySheet(ctxA, sheet2A.id!)
+    insertRowCol(ctxA, { type: 'row', index: 0, count: 2, direction: 'lefttop', id: sheet2A.id! })
+
+    const exportedA = await sheetsToXlsxBuffer(ctxA.luckysheetfile, {
+      workbookMetadata: importedA.workbookMetadata,
+    })
+    const wbXmlA = await readZipEntry(exportedA, 'xl/workbook.xml')
+    assert.match(wbXmlA, /<definedName name="TaxRate" localSheetId="1">Sheet2!\$B\$3<\/definedName>/)
+    assert.match(wbXmlA, /<definedName name="TaxRate" localSheetId="2">'Sheet2\(Copy\)'!\$B\$1<\/definedName>/)
+    assert.match(wbXmlA, /<definedName name="LocalOnly" localSheetId="1">Sheet2!\$B\$4<\/definedName>/)
+    assert.match(wbXmlA, /<definedName name="LocalOnly" localSheetId="2">'Sheet2\(Copy\)'!\$B\$2<\/definedName>/)
+
+    const importedB = await xlsxBufferToSheetsWithMetadata(fixture)
+    const ctxB = mountWorkbook(importedB.sheets)
+    const sheet2B = ctxB.luckysheetfile[1]
+    api.copySheet(ctxB, sheet2B.id!)
+    const sheet2CopyB = ctxB.luckysheetfile.find((s) => s.name === 'Sheet2(Copy)')
+    assert.ok(sheet2CopyB && sheet2CopyB.id)
+    insertRowCol(ctxB, { type: 'row', index: 0, count: 2, direction: 'lefttop', id: sheet2CopyB.id })
+
+    const exportedB = await sheetsToXlsxBuffer(ctxB.luckysheetfile, {
+      workbookMetadata: importedB.workbookMetadata,
+    })
+    const wbXmlB = await readZipEntry(exportedB, 'xl/workbook.xml')
+    assert.match(wbXmlB, /<definedName name="TaxRate" localSheetId="1">Sheet2!\$B\$1<\/definedName>/)
+    assert.match(wbXmlB, /<definedName name="TaxRate" localSheetId="2">'Sheet2\(Copy\)'!\$B\$3<\/definedName>/)
+    assert.match(wbXmlB, /<definedName name="LocalOnly" localSheetId="1">Sheet2!\$B\$2<\/definedName>/)
+    assert.match(wbXmlB, /<definedName name="LocalOnly" localSheetId="2">'Sheet2\(Copy\)'!\$B\$4<\/definedName>/)
+  }
+
+  // 3. Delete source sheet & rename source sheet -> export -> reopen round-trip
+  {
+    const importedDel = await xlsxBufferToSheetsWithMetadata(fixture)
+    const ctxDel = mountWorkbook(importedDel.sheets)
+    const sheet2Del = ctxDel.luckysheetfile[1]
+    api.copySheet(ctxDel, sheet2Del.id!)
+    deleteSheet(ctxDel, sheet2Del.id!)
+
+    const exportedDel = await sheetsToXlsxBuffer(ctxDel.luckysheetfile, {
+      workbookMetadata: importedDel.workbookMetadata,
+    })
+    const wbXmlDel = await readZipEntry(exportedDel, 'xl/workbook.xml')
+    assert.match(wbXmlDel, /<definedName name="TaxRate" localSheetId="1">'Sheet2\(Copy\)'!\$B\$1<\/definedName>/)
+    assert.match(wbXmlDel, /<definedName name="LocalOnly" localSheetId="1">'Sheet2\(Copy\)'!\$B\$2<\/definedName>/)
+
+    const reopenedDel = await xlsxBufferToSheetsWithMetadata(exportedDel)
+    const ctxReopenedDel = mountWorkbook(reopenedDel.sheets)
+    const copyReopenedDel = ctxReopenedDel.luckysheetfile.find((s) => s.name === 'Sheet2(Copy)')
+    assert.ok(copyReopenedDel && copyReopenedDel.id)
+    assert.equal(execfunction(ctxReopenedDel, '=A1*TaxRate', 0, 2, copyReopenedDel.id)[1], 6.25)
+    assert.equal(execfunction(ctxReopenedDel, '=A1*LocalOnly', 0, 3, copyReopenedDel.id)[1], 12.5)
+
+    const importedRen = await xlsxBufferToSheetsWithMetadata(fixture)
+    const ctxRen = mountWorkbook(importedRen.sheets)
+    const sheet2Ren = ctxRen.luckysheetfile[1]
+    api.copySheet(ctxRen, sheet2Ren.id!)
+    api.setSheetName(ctxRen, 'Sales', { id: sheet2Ren.id! })
+
+    const exportedRen = await sheetsToXlsxBuffer(ctxRen.luckysheetfile, {
+      workbookMetadata: importedRen.workbookMetadata,
+    })
+    const wbXmlRen = await readZipEntry(exportedRen, 'xl/workbook.xml')
+    assert.match(wbXmlRen, /<definedName name="TaxRate" localSheetId="1">Sales!\$B\$1<\/definedName>/)
+    assert.match(wbXmlRen, /<definedName name="TaxRate" localSheetId="2">'Sheet2\(Copy\)'!\$B\$1<\/definedName>/)
+    assert.match(wbXmlRen, /<definedName name="LocalOnly" localSheetId="1">Sales!\$B\$2<\/definedName>/)
+    assert.match(wbXmlRen, /<definedName name="LocalOnly" localSheetId="2">'Sheet2\(Copy\)'!\$B\$2<\/definedName>/)
+
+    const reopenedRen = await xlsxBufferToSheetsWithMetadata(exportedRen)
+    const ctxReopenedRen = mountWorkbook(reopenedRen.sheets)
+    const salesReopened = ctxReopenedRen.luckysheetfile.find((s) => s.name === 'Sales')
+    const copyReopenedRen = ctxReopenedRen.luckysheetfile.find((s) => s.name === 'Sheet2(Copy)')
+    assert.ok(salesReopened && salesReopened.id && copyReopenedRen && copyReopenedRen.id)
+    assert.equal(execfunction(ctxReopenedRen, '=A1*TaxRate', 0, 2, salesReopened.id)[1], 6.25)
+    assert.equal(execfunction(ctxReopenedRen, '=A1*LocalOnly', 0, 3, salesReopened.id)[1], 12.5)
+    assert.equal(execfunction(ctxReopenedRen, '=A1*TaxRate', 0, 2, copyReopenedRen.id)[1], 6.25)
+    assert.equal(execfunction(ctxReopenedRen, '=A1*LocalOnly', 0, 3, copyReopenedRen.id)[1], 12.5)
+  }
+
+  // 4. Undo of copySheet via Immer transaction leaves no orphaned local defined names
+  {
+    enablePatches()
+    const importedUndo = await xlsxBufferToSheetsWithMetadata(fixture)
+    const baseCtx = mountWorkbook(importedUndo.sheets)
+    const sheet2Id = baseCtx.luckysheetfile[1].id!
+    const [afterCopyCtx, , inversePatches] = produceWithPatches(baseCtx, (draft) => {
+      api.copySheet(draft, sheet2Id)
+    })
+    const copiedSheet = afterCopyCtx.luckysheetfile.find((s) => s.name === 'Sheet2(Copy)')
+    assert.ok(copiedSheet && copiedSheet.id)
+    const copiedSheetId = copiedSheet.id
+    const carrierAfterCopy = afterCopyCtx.luckysheetfile[0] as unknown as WorkbookMetaCarrier
+    const clonedAfterCopy = (carrierAfterCopy.__waeWorkbookMetadata?.definedNames ?? []).filter(
+      (entry) => entry.localSheetRefId === copiedSheetId,
+    )
+    assert.equal(clonedAfterCopy.length, 2, 'copySheet must append 2 cloned local defined names')
+
+    const undoneCtx = applyPatches(afterCopyCtx, inversePatches)
+    assert.equal(
+      undoneCtx.luckysheetfile.some((s) => s.id === copiedSheetId),
+      false,
+      'undo must remove copied sheet',
+    )
+    const carrierAfterUndo = undoneCtx.luckysheetfile[0] as unknown as WorkbookMetaCarrier
+    const residualAfterUndo = (carrierAfterUndo.__waeWorkbookMetadata?.definedNames ?? []).filter(
+      (entry) => entry.localSheetRefId === copiedSheetId,
+    )
+    assert.equal(
+      residualAfterUndo.length,
+      0,
+      'undo of copySheet must roll back cloned local defined names without orphan entries',
+    )
+  }
+}
+
 async function main(): Promise<void> {
   await testRuntimeEvalDependencyAndScoping()
   await testRowInsertRenameAndExportSync()
   testLexicalSafetyCyclesAndUnknownNames()
   testDefinedNameCacheAndEscapedQuoteCacheKey()
   testDefinedNamesIndexAndThreeD()
+  await testCopySheetLocalDefinedNamesLifecycle()
   testBothCoreBundlesPatched()
   console.log('excel definedNames runtime eval and structural sync tests passed')
 }
