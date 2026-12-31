@@ -465,6 +465,7 @@ impl AppState {
         if path_key.is_empty() {
             return Vec::new();
         }
+        let normalized_key = simplified_path_key(Path::new(path_key));
         let current = self.current_files.lock();
         let mut peers = current
             .iter()
@@ -472,14 +473,13 @@ impl AppState {
                 if other_owner == owner {
                     return None;
                 }
-                let matches = open_files.contains_key(path_key)
+                let matches = open_files.contains_key(&normalized_key)
                     || open_files.iter().any(|(open_key, granted)| {
-                        if open_key == path_key {
+                        if open_key == &normalized_key {
                             return true;
                         }
-                        let open_raw =
-                            crate::files::path_key(dunce::simplified(Path::new(&granted.path)));
-                        open_raw == path_key
+                        let open_raw = simplified_path_key(Path::new(&granted.path));
+                        open_raw == normalized_key
                     });
                 matches.then(|| other_owner.clone())
             })
@@ -530,11 +530,12 @@ impl AppState {
         source: &str,
         action: Option<&str>,
     ) -> usize {
-        let peers = self.peer_windows_with_path_key(window.label(), path_key);
+        let normalized_key = simplified_path_key(Path::new(path_key));
+        let peers = self.peer_windows_with_path_key(window.label(), &normalized_key);
         emit_external_change_to_peers(
             &peers,
             DocumentExternalChangePayload {
-                path: path_key.to_owned(),
+                path: normalized_key,
                 source_window: window.label().to_owned(),
                 source: source.to_owned(),
                 action: action.map(str::to_owned),
@@ -835,9 +836,13 @@ fn accept_and_commit_seq(
     true
 }
 
+pub(crate) fn simplified_path_key(path: &Path) -> String {
+    crate::files::path_key(dunce::simplified(path))
+}
+
 fn simplified_canonical_key(path: &Path) -> String {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    crate::files::path_key(dunce::simplified(&canonical))
+    simplified_path_key(&canonical)
 }
 
 #[derive(Default)]
@@ -2443,6 +2448,91 @@ mod tests {
             .peer_windows_with_path_key("win-1", &expected_shared_key)
             .is_empty());
         assert_eq!(state.active_document_path_key("win-2"), None);
+    }
+
+    #[test]
+    fn peer_windows_with_path_key_matches_simplified_canonical_key_idempotently() {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let doc = temp.path().join("report.docx");
+        std::fs::write(&doc, b"report").unwrap();
+        let canonical = std::fs::canonicalize(&doc).unwrap();
+        let simplified_key = simplified_path_key(&canonical);
+        assert_eq!(simplified_key, simplified_canonical_key(&doc));
+
+        state.set_window_current_file(
+            "win-1",
+            Some(GrantedPath {
+                path: doc.to_string_lossy().into_owned(),
+                grant_id: "g-1".to_owned(),
+            }),
+        );
+        state.set_window_current_file(
+            "win-2",
+            Some(GrantedPath {
+                path: canonical.to_string_lossy().into_owned(),
+                grant_id: "g-2".to_owned(),
+            }),
+        );
+
+        // Passing either the raw canonical path key (verbatim on Windows) or the
+        // already-simplified key must discover the peer window.
+        let raw_canonical_key = crate::files::path_key(&canonical);
+        assert_eq!(
+            state.peer_windows_with_path_key("win-1", &raw_canonical_key),
+            vec!["win-2".to_owned()]
+        );
+        assert_eq!(
+            state.peer_windows_with_path_key("win-1", &simplified_key),
+            vec!["win-2".to_owned()]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn peer_windows_with_path_key_normalizes_windows_verbatim_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        let plain = r"C:\docs\report.docx";
+        let verbatim = r"\\?\C:\docs\report.docx";
+        let unc_plain = r"\\server\share\report.docx";
+        let unc_verbatim = r"\\?\UNC\server\share\report.docx";
+
+        assert_eq!(
+            simplified_path_key(Path::new(verbatim)),
+            simplified_path_key(Path::new(plain))
+        );
+        assert_eq!(
+            simplified_path_key(Path::new(unc_verbatim)),
+            simplified_path_key(Path::new(unc_plain))
+        );
+
+        state.set_window_current_file(
+            "win-1",
+            Some(GrantedPath {
+                path: plain.to_owned(),
+                grant_id: "g-1".to_owned(),
+            }),
+        );
+        state.set_window_current_file(
+            "win-2",
+            Some(GrantedPath {
+                path: plain.to_owned(),
+                grant_id: "g-2".to_owned(),
+            }),
+        );
+
+        assert_eq!(
+            state.peer_windows_with_path_key("win-1", verbatim),
+            vec!["win-2".to_owned()]
+        );
+        assert_eq!(
+            state.peer_windows_with_path_key("win-1", plain),
+            vec!["win-2".to_owned()]
+        );
     }
 
     #[test]
