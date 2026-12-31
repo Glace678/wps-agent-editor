@@ -193,6 +193,207 @@ for (const [label, source] of [['ESM', esmSource], ['CJS', cjsSource]]) {
   assert.equal(bulk.getSize(), 1_800)
   assert.equal(bulk.keysByNodeId.size, 1_800)
   assert.equal(bulk.getStats().invalidations, 200)
+
+  // 5. hashRuns WeakMap cache reuses digest across shifted clones tagged with flowBlockBase.
+  const baseFlowSym = Symbol.for('superdoc.flowBlockBase')
+  const cachedTableBase = makeTableBlock({ id: 'tbl-cached' })
+  const baseDigest = hashRuns(cachedTableBase)
+  const shiftedClone = {
+    ...cachedTableBase,
+    pmStart: 120,
+    pmEnd: 240,
+    [baseFlowSym]: cachedTableBase,
+  }
+  assert.equal(
+    hashRuns(shiftedClone),
+    baseDigest,
+    `[${label}] shifted clone with same base and id must reuse cached hashRuns digest`,
+  )
+  const renamedClone = {
+    ...cachedTableBase,
+    id: 'tbl-cached-other',
+    [baseFlowSym]: cachedTableBase,
+  }
+  assert.equal(
+    hashRuns(renamedClone),
+    hashRuns(makeTableBlock({ id: 'tbl-cached-other' })),
+    `[${label}] clone with different id must not hit stale base cache`,
+  )
 }
 
-console.log('SuperDoc hashRuns + MeasureCache checks passed')
+function extractFlowBlockCache(source) {
+  const startMarker = 'var cachedDocJsonByPmDoc = /* @__PURE__ */ new WeakMap();'
+  const endMarker = 'var clampPixelBorderWidth ='
+  const start = source.indexOf(startMarker)
+  const end = source.indexOf(endMarker, start)
+  assert.ok(start !== -1, 'Could not find cachedDocJsonByPmDoc in SuperConverter chunk')
+  assert.ok(end !== -1 && end > start, 'Could not find end of FlowBlockCache helpers in SuperConverter chunk')
+
+  const snippet = source.slice(start, end)
+  const sandbox = {
+    getBlockPmRange: (block) => (typeof block.pmStart === 'number' && typeof block.pmEnd === 'number'
+      ? { pmStart: block.pmStart, pmEnd: block.pmEnd }
+      : null),
+  }
+  vm.runInNewContext(
+    `${snippet}\nthis.__exports = { FlowBlockCache, shiftTableBlockPositions, FLOW_BLOCK_BASE_SYM };`,
+    sandbox,
+  )
+  return sandbox.__exports
+}
+
+function extractCommandService(source) {
+  const startMarker = 'var CommandService = class CommandService {'
+  const endMarker = 'function getHTMLFromFragment('
+  const start = source.indexOf(startMarker)
+  const end = source.indexOf(endMarker, start)
+  assert.ok(start !== -1, 'Could not find CommandService in SuperConverter chunk')
+  assert.ok(end !== -1 && end > start, 'Could not find end of CommandService in SuperConverter chunk')
+
+  const snippet = source.slice(start, end)
+  const sandbox = {
+    chainableEditorState: (_tr, state) => state,
+  }
+  vm.runInNewContext(`${snippet}\nthis.__exports = { CommandService };`, sandbox)
+  return sandbox.__exports
+}
+
+const scEsmFile = resolveOne(/^SuperConverter-.*\.es\.js$/)
+const scCjsFile = resolveOne(/^SuperConverter-.*\.cjs$/)
+const scEsmSource = readFileSync(path.join(chunksDir, scEsmFile), 'utf8')
+const scCjsSource = readFileSync(path.join(chunksDir, scCjsFile), 'utf8')
+
+for (const [label, source] of [['ESM', scEsmSource], ['CJS', scCjsSource]]) {
+  const { FlowBlockCache, shiftTableBlockPositions, FLOW_BLOCK_BASE_SYM } = extractFlowBlockCache(source)
+
+  // 6. FlowBlockCache table WeakMap cache hit/invalidation & pmStart/pmEnd shifting.
+  const flowCache = new FlowBlockCache()
+  const pmTableA = { type: { name: 'table' }, attrs: { id: 't1' } }
+  const pmTableB = { type: { name: 'table' }, attrs: { id: 't1' } }
+  const baseTableFlow = {
+    id: 'tbl-1',
+    kind: 'table',
+    pmStart: 10,
+    pmEnd: 50,
+    rows: [
+      {
+        cells: [
+          {
+            blocks: [
+              {
+                id: 'p-cell-1',
+                kind: 'paragraph',
+                pmStart: 12,
+                pmEnd: 20,
+                runs: [{ text: 'abc', pmStart: 12, pmEnd: 15 }],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  }
+  flowCache.setTable(pmTableA, 'ctx:v1', baseTableFlow, 10, 5)
+  const hit = flowCache.getTable(pmTableA, 'ctx:v1')
+  assert.ok(hit, `[${label}] unchanged PMNode + contextKey must hit table cache`)
+  assert.equal(hit.block, baseTableFlow)
+  assert.equal(hit.pmStart, 10)
+  assert.equal(hit.idCount, 5)
+  assert.equal(flowCache.getTable(pmTableA, 'ctx:v2'), null, `[${label}] changed contextKey must miss table cache`)
+  assert.equal(flowCache.getTable(pmTableB, 'ctx:v1'), null, `[${label}] distinct PMNode reference must miss table cache`)
+
+  const shifted = shiftTableBlockPositions(baseTableFlow, 14)
+  assert.equal(shifted.pmStart, 24, `[${label}] shifted table pmStart must include delta`)
+  assert.equal(shifted.pmEnd, 64, `[${label}] shifted table pmEnd must include delta`)
+  assert.equal(shifted.rows[0].cells[0].blocks[0].pmStart, 26)
+  assert.equal(shifted.rows[0].cells[0].blocks[0].runs[0].pmStart, 26)
+  assert.equal(shifted[FLOW_BLOCK_BASE_SYM], baseTableFlow, `[${label}] shifted table must preserve flowBlockBase symbol`)
+
+  // 7. FlowBlockCache.getCachedDocJson reuses unchanged child toJSON() and updates modified children.
+  let p1ToJsonCalls = 0
+  let p2ToJsonCalls = 0
+  let p2EditedToJsonCalls = 0
+  const childP1 = {
+    toJSON: () => {
+      p1ToJsonCalls += 1
+      return { type: 'paragraph', text: 'unchanged' }
+    },
+  }
+  const childP2 = {
+    toJSON: () => {
+      p2ToJsonCalls += 1
+      return { type: 'paragraph', text: 'before' }
+    },
+  }
+  const childP2Edited = {
+    toJSON: () => {
+      p2EditedToJsonCalls += 1
+      return { type: 'paragraph', text: 'after' }
+    },
+  }
+  const makePmDoc = (children) => ({
+    type: { name: 'doc' },
+    attrs: {},
+    content: { content: children },
+    childCount: children.length,
+    child: (index) => children[index],
+    toJSON: () => ({ type: 'doc', content: children.map((c) => c.toJSON()) }),
+  })
+  const pmDoc1 = makePmDoc([childP1, childP2])
+  const json1 = FlowBlockCache.getCachedDocJson(pmDoc1)
+  const json1Again = FlowBlockCache.getCachedDocJson(pmDoc1)
+  assert.equal(json1Again, json1, `[${label}] repeated getCachedDocJson for same pmDoc must return cached object`)
+  assert.equal(p1ToJsonCalls, 1)
+  assert.equal(p2ToJsonCalls, 1)
+
+  const pmDoc2 = makePmDoc([childP1, childP2Edited])
+  const json2 = FlowBlockCache.getCachedDocJson(pmDoc2)
+  assert.equal(p1ToJsonCalls, 1, `[${label}] unchanged child must not re-run toJSON() on new pmDoc`)
+  assert.equal(p2EditedToJsonCalls, 1, `[${label}] modified child must run toJSON() once`)
+  assert.equal(json2.content[1].text, 'after')
+
+  // 8. CommandService.get commands caches map and acquires fresh state.tr per invocation.
+  const { CommandService } = extractCommandService(source)
+  let trSeq = 0
+  const seenTrIds = []
+  const rawCommands = {
+    ping: () => ({ tr }) => {
+      seenTrIds.push(tr.id)
+      return true
+    },
+  }
+  let extensionCommandsReads = 0
+  const mockEditor = {
+    extensionService: {
+      get commands() {
+        extensionCommandsReads += 1
+        return rawCommands
+      },
+    },
+    get state() {
+      return {
+        get tr() {
+          trSeq += 1
+          return { id: trSeq, getMeta: () => false }
+        },
+      }
+    },
+    view: {
+      dispatch: () => {},
+    },
+  }
+  const cmdService = new CommandService({ editor: mockEditor })
+  const firstCommands = cmdService.commands
+  const secondCommands = cmdService.commands
+  assert.equal(firstCommands, secondCommands, `[${label}] CommandService.commands must return cached map when rawCommands is unchanged`)
+  assert.equal(extensionCommandsReads, 1, `[${label}] CommandService.commands must not re-invoke extensionService.commands getter`)
+  assert.equal(firstCommands.ping(), true)
+  assert.equal(secondCommands.ping(), true)
+  assert.deepEqual(seenTrIds, [1, 2], `[${label}] cached command wrapper must acquire a fresh state.tr per call`)
+
+  cmdService.invalidateCommandsCache()
+  const afterInvalidate = cmdService.commands
+  assert.notEqual(afterInvalidate, firstCommands, `[${label}] invalidateCommandsCache() must rebuild commands map`)
+}
+
+console.log('SuperDoc hashRuns + MeasureCache + Hotpath Cache checks passed')
