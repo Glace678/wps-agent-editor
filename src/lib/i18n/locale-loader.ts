@@ -1,13 +1,12 @@
-import { en } from './locales/en'
 import { zhCN } from './locales/zh-CN'
 import type { LanguageCode, Translation } from './types'
 
 const loadedTranslations: Partial<Record<LanguageCode, Translation>> = {
-  en,
   'zh-CN': zhCN,
 }
 
 const localeLoaders: Partial<Record<LanguageCode, () => Promise<Translation>>> = {
+  en: () => import('./locales/en').then((mod) => mod.en),
   ja: () => import('./locales/ja').then((mod) => mod.ja),
   es: () => import('./locales/es').then((mod) => mod.es),
   pt: () => import('./locales/pt').then((mod) => mod.pt),
@@ -36,7 +35,7 @@ export function getLoadedTranslation(code: LanguageCode): Translation | undefine
 }
 
 export function getFallbackTranslation(): Translation {
-  return loadedTranslations.en ?? en
+  return loadedTranslations['zh-CN'] ?? zhCN
 }
 
 export function isLocaleLoaded(code: LanguageCode): boolean {
