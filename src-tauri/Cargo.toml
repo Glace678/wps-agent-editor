@@ -50,7 +50,7 @@ thiserror = "2"
 ttf-parser = "=0.25.1"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = "0.7"
-trash = "5"
+trash = { version = "5", default-features = false, features = ["coinit_apartmentthreaded"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["serde", "v4"] }
