@@ -108,7 +108,7 @@
     },
     "opencode-go": {
       "name": "OpenCode Go",
-      "assetFile": "opencode-go.svg",
+      "assetFile": "opencode.svg",
       "sourceUrl": "https://opencode.ai/docs/favicon-v3.svg",
       "pageUrl": "https://opencode.ai/docs/go",
       "sourceType": "official-site-icon",
@@ -180,7 +180,7 @@
     },
     "stepfun-ai-step-plan": {
       "name": "StepFun Step Plan (Global)",
-      "assetFile": "stepfun-ai-step-plan.webp",
+      "assetFile": "stepfun.webp",
       "sourceUrl": "https://platform.stepfun.ai/docs/_mintlify/favicons/stepfun2/WXEGJc9dAmit0J0n/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://platform.stepfun.ai/docs/en/step-plan/integrations/reasoning-api",
       "sourceType": "official-site-icon",
@@ -188,7 +188,7 @@
     },
     "zhipuai-coding-plan": {
       "name": "Zhipu AI Coding Plan",
-      "assetFile": "zhipuai-coding-plan.webp",
+      "assetFile": "zhipuai.webp",
       "sourceUrl": "https://docs.bigmodel.cn/mintlify-assets/_mintlify/favicons/zhipu-ef7018ed/uX_6lYCPLvdOcSdM/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://docs.bigmodel.cn/cn/coding-plan/overview",
       "sourceType": "official-site-icon",
@@ -254,7 +254,7 @@
     },
     "alibaba-coding-plan-cn": {
       "name": "Alibaba Coding Plan (China)",
-      "assetFile": "alibaba-coding-plan-cn.svg",
+      "assetFile": "alibaba.svg",
       "sourceUrl": "https://www.alibabacloud.com",
       "pageUrl": "https://www.alibabacloud.com/help/en/model-studio",
       "sourceType": "official-parent-alias",
@@ -331,7 +331,7 @@
     },
     "stepfun-step-plan": {
       "name": "StepFun Step Plan (China)",
-      "assetFile": "stepfun-step-plan.webp",
+      "assetFile": "stepfun.webp",
       "sourceUrl": "https://platform.stepfun.com/docs/_mintlify/favicons/stepfun/0Eq87sNRtH7IQj3X/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://platform.stepfun.com/docs/zh/step-plan/integrations/reasoning-api",
       "sourceType": "official-site-icon",
@@ -339,7 +339,7 @@
     },
     "cloudflare-workers-ai": {
       "name": "Cloudflare Workers AI",
-      "assetFile": "cloudflare-workers-ai.webp",
+      "assetFile": "cloudflare-ai-gateway.webp",
       "sourceUrl": "https://developers.cloudflare.com/favicon.png",
       "pageUrl": "https://developers.cloudflare.com/ai-gateway/",
       "sourceType": "official-parent-alias",
@@ -382,7 +382,7 @@
     },
     "alibaba-coding-plan": {
       "name": "Alibaba Coding Plan",
-      "assetFile": "alibaba-coding-plan.svg",
+      "assetFile": "alibaba.svg",
       "sourceUrl": "https://www.alibabacloud.com",
       "pageUrl": "https://www.alibabacloud.com/help/en/model-studio",
       "sourceType": "official-parent-alias",
@@ -569,7 +569,7 @@
     },
     "alibaba-token-plan": {
       "name": "Alibaba Token Plan",
-      "assetFile": "alibaba-token-plan.svg",
+      "assetFile": "alibaba.svg",
       "sourceUrl": "https://www.alibabacloud.com",
       "pageUrl": "https://www.alibabacloud.com/help/en/model-studio",
       "sourceType": "official-parent-alias",
@@ -586,7 +586,7 @@
     },
     "azure-cognitive-services": {
       "name": "Azure Cognitive Services",
-      "assetFile": "azure-cognitive-services.svg",
+      "assetFile": "azure.svg",
       "sourceUrl": "https://learn.microsoft.com/azure/",
       "pageUrl": "https://learn.microsoft.com/azure/",
       "sourceType": "official-parent-alias",
@@ -675,7 +675,7 @@
     },
     "moonshotai-cn": {
       "name": "Moonshot AI (China)",
-      "assetFile": "moonshotai-cn.svg",
+      "assetFile": "moonshotai.svg",
       "sourceUrl": "https://platform.kimi.ai",
       "pageUrl": "https://platform.kimi.ai/docs/api/overview",
       "sourceType": "official-parent-alias",
@@ -772,7 +772,7 @@
     },
     "google-vertex-anthropic": {
       "name": "Vertex (Anthropic)",
-      "assetFile": "google-vertex-anthropic.webp",
+      "assetFile": "google-vertex.webp",
       "sourceUrl": "https://docs.cloud.google.com/_pwa/clouddocs/icons/icon-512x512.png",
       "pageUrl": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude",
       "sourceType": "official-site-icon",
@@ -868,7 +868,7 @@
     },
     "umans-ai-coding-plan": {
       "name": "Umans AI Coding Plan",
-      "assetFile": "umans-ai-coding-plan.svg",
+      "assetFile": "umans-ai.svg",
       "sourceUrl": "https://app.umans.ai",
       "pageUrl": "https://app.umans.ai",
       "sourceType": "official-parent-alias",
@@ -909,7 +909,7 @@
     },
     "xiaomi-token-plan-cn": {
       "name": "Xiaomi Token Plan (China)",
-      "assetFile": "xiaomi-token-plan-cn.svg",
+      "assetFile": "xiaomi.svg",
       "sourceUrl": "https://www.mi.com",
       "pageUrl": "https://api.ai.mi.com",
       "sourceType": "official-parent-alias",
@@ -950,7 +950,7 @@
     },
     "tencent-token-plan": {
       "name": "Tencent Token Plan",
-      "assetFile": "tencent-token-plan.webp",
+      "assetFile": "tencent-tokenhub.webp",
       "sourceUrl": "https://cloudcache.tencent-cloud.com/open_proj/proj_qcloud_v2/gateway/shareicons/cloud.png",
       "pageUrl": "https://cloud.tencent.com",
       "sourceType": "official-parent-alias",
@@ -967,7 +967,7 @@
     },
     "zai-coding-plan": {
       "name": "Z.AI Coding Plan",
-      "assetFile": "zai-coding-plan.svg",
+      "assetFile": "zai.svg",
       "sourceUrl": "https://z-cdn.chatglm.cn/z-ai/static/logo.svg",
       "pageUrl": "https://docs.z.ai",
       "sourceType": "official-parent-alias",
@@ -1000,7 +1000,7 @@
     },
     "xiaomi-token-plan-ams": {
       "name": "Xiaomi Token Plan (Europe)",
-      "assetFile": "xiaomi-token-plan-ams.svg",
+      "assetFile": "xiaomi.svg",
       "sourceUrl": "https://www.mi.com",
       "pageUrl": "https://api.ai.mi.com",
       "sourceType": "official-parent-alias",
@@ -1033,7 +1033,7 @@
     },
     "kimi-for-coding": {
       "name": "Kimi For Coding",
-      "assetFile": "kimi-for-coding.svg",
+      "assetFile": "moonshotai.svg",
       "sourceUrl": "https://platform.kimi.ai",
       "pageUrl": "https://platform.kimi.ai/docs/api/overview",
       "sourceType": "official-parent-alias",
@@ -1058,7 +1058,7 @@
     },
     "llama": {
       "name": "Llama",
-      "assetFile": "llama.webp",
+      "assetFile": "meta.webp",
       "sourceUrl": "https://avatars.githubusercontent.com/u/153379578?s=512&v=4",
       "pageUrl": "https://github.com/meta-llama",
       "sourceType": "official-parent-alias",
@@ -1107,7 +1107,7 @@
     },
     "tencent-coding-plan": {
       "name": "Tencent Coding Plan (China)",
-      "assetFile": "tencent-coding-plan.webp",
+      "assetFile": "tencent-tokenhub.webp",
       "sourceUrl": "https://cloudcache.tencent-cloud.com/open_proj/proj_qcloud_v2/gateway/shareicons/cloud.png",
       "pageUrl": "https://cloud.tencent.com",
       "sourceType": "official-parent-alias",
@@ -1148,7 +1148,7 @@
     },
     "alibaba-cn": {
       "name": "Alibaba (China)",
-      "assetFile": "alibaba-cn.svg",
+      "assetFile": "alibaba.svg",
       "sourceUrl": "https://www.alibabacloud.com",
       "pageUrl": "https://www.alibabacloud.com/help/en/model-studio",
       "sourceType": "official-parent-alias",
@@ -1181,7 +1181,7 @@
     },
     "minimax-coding-plan": {
       "name": "MiniMax Token Plan (minimax.io)",
-      "assetFile": "minimax-coding-plan.webp",
+      "assetFile": "minimax.webp",
       "sourceUrl": "https://platform.minimaxi.com/docs/_mintlify/favicons/minimax-zh/DMz0Zpj7JInghPSs/_generated/favicon/android-chrome-192x192.png",
       "pageUrl": "https://platform.minimaxi.com",
       "sourceType": "official-parent-alias",
@@ -1190,7 +1190,7 @@
     },
     "siliconflow-cn": {
       "name": "SiliconFlow (China)",
-      "assetFile": "siliconflow-cn.svg",
+      "assetFile": "siliconflow.svg",
       "sourceUrl": "https://docs.siliconflow.cn",
       "pageUrl": "https://docs.siliconflow.cn",
       "sourceType": "official-parent-alias",
@@ -1255,7 +1255,7 @@
     },
     "alibaba-token-plan-cn": {
       "name": "Alibaba Token Plan (China)",
-      "assetFile": "alibaba-token-plan-cn.svg",
+      "assetFile": "alibaba.svg",
       "sourceUrl": "https://www.alibabacloud.com",
       "pageUrl": "https://www.alibabacloud.com/help/en/model-studio",
       "sourceType": "official-parent-alias",
@@ -1264,7 +1264,7 @@
     },
     "stepfun-ai": {
       "name": "StepFun (Global)",
-      "assetFile": "stepfun-ai.webp",
+      "assetFile": "stepfun.webp",
       "sourceUrl": "https://platform.stepfun.ai/docs/_mintlify/favicons/stepfun2/WXEGJc9dAmit0J0n/_generated/favicon/apple-touch-icon.png",
       "pageUrl": "https://platform.stepfun.ai/docs/en/guides/basic-concepts",
       "sourceType": "official-site-icon",
@@ -1304,7 +1304,7 @@
     },
     "ollama-cloud": {
       "name": "Ollama Cloud",
-      "assetFile": "ollama-cloud.webp",
+      "assetFile": "ollama.webp",
       "sourceUrl": "https://ollama.com/public/apple-touch-icon.png",
       "pageUrl": "https://ollama.com/",
       "sourceType": "official-parent-alias",
@@ -1329,7 +1329,7 @@
     },
     "perplexity-agent": {
       "name": "Perplexity Agent",
-      "assetFile": "perplexity-agent.svg",
+      "assetFile": "perplexity.svg",
       "sourceUrl": "https://docs.perplexity.ai",
       "pageUrl": "https://docs.perplexity.ai",
       "sourceType": "official-parent-alias",
@@ -1410,7 +1410,7 @@
     },
     "xiaomi-token-plan-sgp": {
       "name": "Xiaomi Token Plan (Singapore)",
-      "assetFile": "xiaomi-token-plan-sgp.svg",
+      "assetFile": "xiaomi.svg",
       "sourceUrl": "https://www.mi.com",
       "pageUrl": "https://api.ai.mi.com",
       "sourceType": "official-parent-alias",
@@ -1427,7 +1427,7 @@
     },
     "minimax-cn": {
       "name": "MiniMax (minimaxi.com)",
-      "assetFile": "minimax-cn.webp",
+      "assetFile": "minimax.webp",
       "sourceUrl": "https://platform.minimaxi.com/docs/_mintlify/favicons/minimax-zh/DMz0Zpj7JInghPSs/_generated/favicon/android-chrome-192x192.png",
       "pageUrl": "https://platform.minimaxi.com",
       "sourceType": "official-parent-alias",
@@ -1452,7 +1452,7 @@
     },
     "minimax-cn-coding-plan": {
       "name": "MiniMax Token Plan (minimaxi.com)",
-      "assetFile": "minimax-cn-coding-plan.webp",
+      "assetFile": "minimax.webp",
       "sourceUrl": "https://platform.minimaxi.com/docs/_mintlify/favicons/minimax-zh/DMz0Zpj7JInghPSs/_generated/favicon/android-chrome-192x192.png",
       "pageUrl": "https://platform.minimaxi.com",
       "sourceType": "official-parent-alias",

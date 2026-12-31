@@ -34,7 +34,54 @@ const providerLogoLoaders: Readonly<Record<string, () => Promise<string>>> = (()
 const resolvedLogoAssets = new Map<string, ProviderLogoAsset>()
 const inflightLogoLoads = new Map<string, Promise<ProviderLogoAsset | undefined>>()
 
-export const BUILTIN_PROVIDER_LOGO_IDS = Object.freeze(Object.keys(providerLogoLoaders).sort())
+/**
+ * Canonical asset aliases for provider variants (regional endpoints, coding
+ * plans, token plans) that share the exact same brand mark file on disk.
+ * Keep in sync with shared `assetFile` entries in `src/assets/provider-logos/sources.json`
+ * (enforced by `scripts/check-provider-logos.mjs`).
+ */
+export const PROVIDER_ASSET_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  'alibaba-cn': 'alibaba',
+  'alibaba-coding-plan': 'alibaba',
+  'alibaba-coding-plan-cn': 'alibaba',
+  'alibaba-token-plan': 'alibaba',
+  'alibaba-token-plan-cn': 'alibaba',
+  'azure-cognitive-services': 'azure',
+  'cloudflare-workers-ai': 'cloudflare-ai-gateway',
+  'google-vertex-anthropic': 'google-vertex',
+  'kimi-for-coding': 'moonshotai',
+  'llama': 'meta',
+  'minimax-cn': 'minimax',
+  'minimax-cn-coding-plan': 'minimax',
+  'minimax-coding-plan': 'minimax',
+  'moonshotai-cn': 'moonshotai',
+  'ollama-cloud': 'ollama',
+  'opencode-go': 'opencode',
+  'perplexity-agent': 'perplexity',
+  'siliconflow-cn': 'siliconflow',
+  'stepfun-ai': 'stepfun',
+  'stepfun-ai-step-plan': 'stepfun',
+  'stepfun-step-plan': 'stepfun',
+  'tencent-coding-plan': 'tencent-tokenhub',
+  'tencent-token-plan': 'tencent-tokenhub',
+  'umans-ai-coding-plan': 'umans-ai',
+  'xiaomi-token-plan-ams': 'xiaomi',
+  'xiaomi-token-plan-cn': 'xiaomi',
+  'xiaomi-token-plan-sgp': 'xiaomi',
+  'zai-coding-plan': 'zai',
+  'zhipuai-coding-plan': 'zhipuai',
+})
+
+export const BUILTIN_PROVIDER_LOGO_IDS = Object.freeze(
+  Array.from(
+    new Set([
+      ...Object.keys(providerLogoLoaders),
+      ...Object.keys(PROVIDER_ASSET_ALIASES).filter((id) =>
+        Object.prototype.hasOwnProperty.call(providerLogoLoaders, PROVIDER_ASSET_ALIASES[id]),
+      ),
+    ]),
+  ).sort(),
+)
 
 /**
  * Name-based fallbacks for custom providers whose id is `custom-<uuid>` but
@@ -47,11 +94,20 @@ const PROVIDER_NAME_ALIASES: ReadonlyArray<{ pattern: RegExp; assetId: string }>
 ]
 
 function resolveAssetId(providerId: string, providerName?: string): string | undefined {
-  if (typeof providerId === 'string' && providerId.length > 0
-    && Object.prototype.hasOwnProperty.call(providerLogoLoaders, providerId)) {
-    return providerId
+  if (typeof providerId === 'string' && providerId.length > 0) {
+    if (Object.prototype.hasOwnProperty.call(providerLogoLoaders, providerId)) {
+      return providerId
+    }
+    if (Object.prototype.hasOwnProperty.call(PROVIDER_ASSET_ALIASES, providerId)) {
+      const canonicalId = PROVIDER_ASSET_ALIASES[providerId]
+      if (Object.prototype.hasOwnProperty.call(providerLogoLoaders, canonicalId)) {
+        return canonicalId
+      }
+    }
   }
-  if (!providerName) return undefined
+  if (!providerName) {
+    return undefined
+  }
   const haystack = `${providerId} ${providerName}`
   const alias = PROVIDER_NAME_ALIASES.find((entry) => entry.pattern.test(haystack))
   if (alias && Object.prototype.hasOwnProperty.call(providerLogoLoaders, alias.assetId)) {

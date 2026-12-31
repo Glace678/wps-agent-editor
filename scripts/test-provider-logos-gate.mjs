@@ -4,8 +4,10 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   LOGO_LIMITS,
+  parseProviderAssetAliases,
   readBitmapDimensions,
   validateLogoBudgets,
+  validateProviderAssetMappings,
 } from './check-provider-logos.mjs'
 
 function makePngHeader(width, height) {
@@ -125,6 +127,109 @@ try {
   assert.ok(result.issues.some((msg) => msg.includes('total provider logo size')))
 } finally {
   fs.rmSync(tempDir, { recursive: true, force: true })
+}
+
+// 4. Tightened LOGO_LIMITS boundaries (24 KiB max file, 400 KiB total, 128px max bitmap).
+assert.equal(LOGO_LIMITS.maxFileBytes, 24 * 1024)
+assert.equal(LOGO_LIMITS.maxTotalBytes, 400 * 1024)
+assert.equal(LOGO_LIMITS.maxBitmapDimensionPx, 128)
+
+const boundaryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'provider-logos-boundary-'))
+try {
+  const exactPrefix = '<svg>'
+  const exactSuffix = '</svg>'
+  const exactBodyLen = LOGO_LIMITS.maxFileBytes - exactPrefix.length - exactSuffix.length
+  fs.writeFileSync(path.join(boundaryDir, 'exact.svg'), `${exactPrefix}${'a'.repeat(exactBodyLen)}${exactSuffix}`)
+  const exactOk = validateLogoBudgets(boundaryDir, ['exact.svg'])
+  assert.equal(exactOk.issues.length, 0)
+
+  fs.writeFileSync(path.join(boundaryDir, 'over-by-one.svg'), `${exactPrefix}${'a'.repeat(exactBodyLen + 1)}${exactSuffix}`)
+  const overOne = validateLogoBudgets(boundaryDir, ['over-by-one.svg'])
+  assert.ok(overOne.issues.some((msg) => msg.includes('over-by-one.svg') && msg.includes('exceeds limit')))
+} finally {
+  fs.rmSync(boundaryDir, { recursive: true, force: true })
+}
+
+// 5. Shared assetFile mapping passes when declared in PROVIDER_ASSET_ALIASES.
+{
+  const sharedOk = validateProviderAssetMappings({
+    assetFiles: ['minimax.webp', 'amd.svg'],
+    knownIds: new Set(['minimax', 'minimax-cn', 'amd']),
+    providers: {
+      minimax: { assetFile: 'minimax.webp' },
+      'minimax-cn': { assetFile: 'minimax.webp' },
+    },
+    aliasAssets: {
+      amd: { assetFile: 'amd.svg' },
+    },
+    providerAssetAliases: Object.freeze({
+      'minimax-cn': 'minimax',
+    }),
+  })
+  assert.deepEqual(sharedOk.missing, [])
+  assert.deepEqual(sharedOk.extra, [])
+  assert.deepEqual(sharedOk.duplicates, [])
+  assert.deepEqual(sharedOk.mappingIssues, [])
+}
+
+// 6. Shared assetFile without matching PROVIDER_ASSET_ALIASES entry is rejected.
+{
+  const missingAlias = validateProviderAssetMappings({
+    assetFiles: ['minimax.webp'],
+    knownIds: new Set(['minimax', 'minimax-cn']),
+    providers: {
+      minimax: { assetFile: 'minimax.webp' },
+      'minimax-cn': { assetFile: 'minimax.webp' },
+    },
+    aliasAssets: {},
+    providerAssetAliases: Object.freeze({}),
+  })
+  assert.ok(
+    missingAlias.mappingIssues.some((msg) => msg.includes('minimax-cn') && msg.includes('PROVIDER_ASSET_ALIASES')),
+  )
+}
+
+// 7. Orphan file, missing shared target file, and multi-extension conflict are all rejected.
+{
+  const failures = validateProviderAssetMappings({
+    assetFiles: ['minimax.webp', 'orphan.svg', 'dup.svg', 'dup.webp'],
+    knownIds: new Set(['minimax', 'stepfun-ai', 'dup']),
+    providers: {
+      minimax: { assetFile: 'minimax.webp' },
+      'stepfun-ai': { assetFile: 'stepfun.webp' },
+      dup: { assetFile: 'dup.svg' },
+    },
+    aliasAssets: {},
+    providerAssetAliases: Object.freeze({
+      'stepfun-ai': 'stepfun',
+    }),
+  })
+  assert.ok(failures.extra.includes('orphan.svg'))
+  assert.ok(failures.missing.some((msg) => msg.includes('stepfun-ai') && msg.includes('stepfun.webp')))
+  assert.ok(failures.duplicates.some(([stem]) => stem === 'dup'))
+}
+
+// 8. Alias parser parses valid declarations and rejects malformed or duplicate entries.
+{
+  const parsed = parseProviderAssetAliases(`
+    export const PROVIDER_ASSET_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+      // comment
+      'minimax-cn': 'minimax',
+      llama: 'meta',
+    })
+  `)
+  assert.equal(parsed['minimax-cn'], 'minimax')
+  assert.equal(parsed.llama, 'meta')
+
+  assert.throws(() => parseProviderAssetAliases('export const OTHER = {}'))
+  assert.throws(() =>
+    parseProviderAssetAliases(`
+      export const PROVIDER_ASSET_ALIASES = Object.freeze({
+        'a': 'b',
+        'a': 'c',
+      })
+    `),
+  )
 }
 
 console.log('PASS provider-logos-gate checks')
