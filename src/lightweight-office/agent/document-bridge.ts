@@ -921,41 +921,68 @@ export const documentBridge = {
     return emitDocumentEvent(type, command, extra)
   },
 
-  async preview(command: AgentEditCommand): Promise<DocumentOperationPreview> {
-    if (
-      command.action !== 'readDocument'
-      && command.baseRevision !== undefined
-      && command.baseRevision !== state.revision
-    ) {
-      const message = `Document revision conflict: expected ${command.baseRevision}, current ${state.revision}`
-      return {
-        canApply: false,
-        action: command.action,
-        filePath: state.filePath,
-        engine: engineForKind(state.kind),
-        baseRevision: state.revision,
-        locationLabel: '',
-        summary: message,
-        hunks: [],
-        error: message,
-      }
-    }
-    const { generateDocumentPreview } = await documentPreviewLoader.load()
-    return generateDocumentPreview(
+  async preview(
+    command: AgentEditCommand,
+    options?: { signal?: AbortSignal },
+  ): Promise<DocumentOperationPreview> {
+    const signal = options?.signal
+    return operationQueue.enqueue(
       {
-        kind: state.kind,
-        filePath: state.filePath,
-        engine: engineForKind(state.kind),
-        revision: state.revision,
-        superdoc: state.superdoc,
-        workbook: state.workbook,
-        codeEditor: state.codeEditor,
-        pdfAdapter: state.pdfAdapter,
-        pdfText: state.pdfText,
-        plainText: state.plainText,
+        operationId: command.operationId,
+        runId: command.runId,
+        ephemeral: true,
+        signal,
       },
-      command,
-      normalizeBatchSubCommand,
+      async () => {
+        if (signal?.aborted) {
+          throw new Error('AGENT_OPERATION_CANCELLED')
+        }
+        if (
+          command.action !== 'readDocument'
+          && command.baseRevision !== undefined
+          && command.baseRevision !== state.revision
+        ) {
+          const message = `Document revision conflict: expected ${command.baseRevision}, current ${state.revision}`
+          return {
+            canApply: false,
+            action: command.action,
+            filePath: state.filePath,
+            engine: engineForKind(state.kind),
+            baseRevision: state.revision,
+            locationLabel: '',
+            summary: message,
+            hunks: [],
+            error: message,
+          }
+        }
+        const { generateDocumentPreview } = await documentPreviewLoader.load()
+        if (signal?.aborted) {
+          throw new Error('AGENT_OPERATION_CANCELLED')
+        }
+        if (command.runId && operationQueue.isCancelled(command.runId)) {
+          throw new Error('AGENT_RUN_CANCELLED')
+        }
+        if (command.operationId && operationQueue.isOperationCancelled(command.operationId)) {
+          operationQueue.tombstoneOperation(command.operationId)
+          throw new Error('AGENT_OPERATION_CANCELLED')
+        }
+        return generateDocumentPreview(
+          {
+            kind: state.kind,
+            filePath: state.filePath,
+            engine: engineForKind(state.kind),
+            revision: state.revision,
+            superdoc: state.superdoc,
+            workbook: state.workbook,
+            codeEditor: state.codeEditor,
+            pdfAdapter: state.pdfAdapter,
+            pdfText: state.pdfText,
+            plainText: state.plainText,
+          },
+          command,
+          normalizeBatchSubCommand,
+        )
+      },
     )
   },
 
@@ -1600,7 +1627,7 @@ export const documentBridge = {
                 return 'AGENT_RUN_CANCELLED'
               }
               if (operationQueue.isOperationCancelled(operation.operationId)) {
-                operationQueue.clearOperation(operation.operationId)
+                operationQueue.tombstoneOperation(operation.operationId)
                 return 'AGENT_OPERATION_CANCELLED'
               }
               return null
@@ -1934,7 +1961,7 @@ async function executeBatchEdits(
       return 'AGENT_RUN_CANCELLED'
     }
     if (operationQueue.isOperationCancelled(command.operationId)) {
-      operationQueue.clearOperation(command.operationId)
+      operationQueue.tombstoneOperation(command.operationId)
       return 'AGENT_OPERATION_CANCELLED'
     }
     return null

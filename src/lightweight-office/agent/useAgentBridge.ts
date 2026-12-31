@@ -1,5 +1,5 @@
 import { desktopApi } from '@/platform'
-import { errorMessage } from '@/platform/app-error'
+import { AppError, errorMessage } from '@/platform/app-error'
 import { subscribeDesktopEvent } from '@/lib/desktop-events'
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import {
@@ -43,8 +43,10 @@ export interface AgentCommandHandlerDeps {
   onProposalStatusChange?: (
     operationId: string,
     status: DocumentProposalStatus,
-    extra?: Partial<Pick<DocumentEditProposal, 'error' | 'updatedAt'>>,
+    extra?: Partial<Pick<DocumentEditProposal, 'error' | 'updatedAt' | 'cancelRequested' | 'rollbackToken'>>,
   ) => void
+  isProposalCancelRequested?: (operationId: string) => boolean
+  rollbackOperation?: (rollbackToken: string) => DocumentOperationResult | Promise<DocumentOperationResult>
   waitForProposalDecision?: (proposalId: string) => Promise<DocumentProposalDecision>
   emitDocumentEvent?: (
     type: DocumentEvent['type'],
@@ -73,6 +75,52 @@ interface SettledCommandEntry {
   result: unknown
   estimatedBytes: number
   lastAccessedAt: number
+}
+
+type DocumentCommandReplyResult =
+  | { ok: true }
+  | { ok: false; expired: boolean; error: string }
+
+interface PendingProposalSettlement {
+  mode: 'upsert' | 'status'
+  operationId: string
+  runId?: string
+  outcome: { status: DocumentProposalStatus; error?: string }
+  rollbackToken?: string
+  upsertBase?: Omit<DocumentEditProposal, 'status' | 'error' | 'rollbackToken' | 'updatedAt'>
+}
+
+interface PolicyExecutionOutcome {
+  result: unknown
+  settlement?: PendingProposalSettlement
+}
+
+function isDocumentRequestExpiredError(error: unknown): boolean {
+  if (!error) return false
+  if (error instanceof AppError) {
+    return error.code === 'document-request-expired'
+  }
+  if (typeof error === 'object') {
+    const record = error as Record<string, unknown>
+    if (
+      record.code === 'document-request-expired'
+      || record.code === 'DOCUMENT_REQUEST_EXPIRED'
+    ) {
+      return true
+    }
+  }
+  const parsed = AppError.from(error)
+  if (parsed.code === 'document-request-expired') {
+    return true
+  }
+  const rawMessage = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+  return /DOCUMENT_REQUEST_EXPIRED|document-request-expired/i.test(rawMessage)
+}
+
+function extractRollbackToken(result: unknown): string | undefined {
+  if (!result || typeof result !== 'object') return undefined
+  const token = (result as { rollbackToken?: unknown }).rollbackToken
+  return typeof token === 'string' && token.length > 0 ? token : undefined
 }
 
 function classifyExecutionOutcome(result: unknown): { status: DocumentProposalStatus; error?: string } {
@@ -230,11 +278,18 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     settledBytes = Math.max(0, settledBytes - existing.estimatedBytes)
   }
 
-  const answerDocumentCommand = async (requestId: string, result: unknown): Promise<void> => {
+  const answerDocumentCommand = async (
+    requestId: string,
+    result: unknown,
+  ): Promise<DocumentCommandReplyResult> => {
     try {
       await deps.sendDocumentResult(requestId, result)
+      return { ok: true }
     } catch (error) {
+      const expired = isDocumentRequestExpiredError(error)
+      const message = errorMessage(error)
       console.error('[AgentBridge] Failed to reply to document command:', error)
+      return { ok: false, expired, error: message }
     }
   }
 
@@ -269,12 +324,82 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
   const getDocumentGeneration = deps.getDocumentGeneration ?? (() => documentBridge.getDocumentGeneration())
   const isRunCancelled = deps.isRunCancelled ?? ((runId?: string) => documentBridge.isRunCancelled(runId))
   const isOperationCancelled = deps.isOperationCancelled ?? ((operationId?: string) => documentBridge.isOperationCancelled(operationId))
+  const rollbackOperation = deps.rollbackOperation ?? ((token: string) => documentBridge.rollbackOperation(token))
+
+  const commitProposalSettlement = (
+    settlement: PendingProposalSettlement,
+    status: DocumentProposalStatus,
+    extra: { error?: string; rollbackToken?: string } = {},
+  ): void => {
+    const updatedAt = Date.now()
+    if (settlement.mode === 'upsert' && settlement.upsertBase && deps.onProposalUpsert) {
+      deps.onProposalUpsert({
+        ...settlement.upsertBase,
+        status,
+        updatedAt,
+        ...(extra.error ? { error: extra.error } : {}),
+        ...(extra.rollbackToken ? { rollbackToken: extra.rollbackToken } : {}),
+      })
+      return
+    }
+    deps.onProposalStatusChange?.(settlement.operationId, status, {
+      updatedAt,
+      ...(extra.error !== undefined ? { error: extra.error } : {}),
+      ...('rollbackToken' in extra ? { rollbackToken: extra.rollbackToken } : {}),
+    })
+  }
+
+  const reconcileProposalAfterReply = async (
+    settlement: PendingProposalSettlement,
+    reply: DocumentCommandReplyResult,
+  ): Promise<void> => {
+    if (reply.ok) {
+      commitProposalSettlement(settlement, settlement.outcome.status, {
+        ...(settlement.outcome.error ? { error: settlement.outcome.error } : {}),
+        ...(settlement.rollbackToken ? { rollbackToken: settlement.rollbackToken } : {}),
+      })
+      return
+    }
+
+    if (settlement.outcome.status !== 'applied') {
+      commitProposalSettlement(settlement, settlement.outcome.status, {
+        ...(settlement.outcome.error ? { error: settlement.outcome.error } : {}),
+      })
+      return
+    }
+
+    const cancelSignalled = Boolean(
+      isOperationCancelled(settlement.operationId)
+      || isRunCancelled(settlement.runId)
+      || deps.isProposalCancelRequested?.(settlement.operationId),
+    )
+
+    if (reply.expired && cancelSignalled && settlement.rollbackToken) {
+      try {
+        const rolledBack = await rollbackOperation(settlement.rollbackToken)
+        if (rolledBack.success) {
+          commitProposalSettlement(settlement, 'rolled_back', {
+            error: reply.error,
+            rollbackToken: undefined,
+          })
+          return
+        }
+      } catch (rollbackError) {
+        console.warn('[AgentBridge] Safe rollback after expired reply failed:', rollbackError)
+      }
+    }
+
+    commitProposalSettlement(settlement, 'expired_local_only', {
+      error: reply.error,
+      ...(settlement.rollbackToken ? { rollbackToken: settlement.rollbackToken } : {}),
+    })
+  }
 
   const executeWithPolicy = async (
     command: Parameters<typeof documentBridge.execute>[0],
-  ): Promise<unknown> => {
+  ): Promise<PolicyExecutionOutcome> => {
     if (command.action === 'readDocument' || command.action === 'locateDocument') {
-      return deps.execute(command)
+      return { result: await deps.execute(command) }
     }
 
     const operationId = command.operationId ?? crypto.randomUUID()
@@ -288,6 +413,28 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
       try {
         preview = await deps.preview(normalizedCommand)
       } catch (error) {
+        if (isRunCancelled(normalizedCommand.runId)) {
+          return {
+            result: {
+              success: false,
+              changed: false,
+              cancelled: true,
+              operationId,
+              error: 'AGENT_RUN_CANCELLED',
+            },
+          }
+        }
+        if (isOperationCancelled(operationId)) {
+          return {
+            result: {
+              success: false,
+              changed: false,
+              cancelled: true,
+              operationId,
+              error: 'AGENT_OPERATION_CANCELLED',
+            },
+          }
+        }
         console.warn('[AgentBridge] Preview generation failed:', error)
       }
     }
@@ -297,40 +444,61 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
       if (preview && deps.onProposalUpsert) {
         const outcome = classifyExecutionOutcome(result)
         const now = Date.now()
-        deps.onProposalUpsert({
+        const rollbackToken = extractRollbackToken(result)
+        const upsertBase = {
           operationId,
           runId: normalizedCommand.runId,
           agentId: normalizedCommand.agentId,
           agentName: normalizedCommand.agentName,
           action: normalizedCommand.action,
-          policy: 'auto-apply',
-          status: outcome.status,
+          policy: 'auto-apply' as const,
           preview,
           target: preview.target,
           createdAt: now,
+        }
+        if (outcome.status === 'applied') {
+          return {
+            result,
+            settlement: {
+              mode: 'upsert',
+              operationId,
+              runId: normalizedCommand.runId,
+              outcome,
+              rollbackToken,
+              upsertBase,
+            },
+          }
+        }
+        deps.onProposalUpsert({
+          ...upsertBase,
+          status: outcome.status,
           updatedAt: now,
           ...(outcome.error ? { error: outcome.error } : {}),
         })
       }
-      return result
+      return { result }
     }
 
     if (isRunCancelled(normalizedCommand.runId)) {
       return {
-        success: false,
-        changed: false,
-        cancelled: true,
-        operationId,
-        error: 'AGENT_RUN_CANCELLED',
+        result: {
+          success: false,
+          changed: false,
+          cancelled: true,
+          operationId,
+          error: 'AGENT_RUN_CANCELLED',
+        },
       }
     }
     if (isOperationCancelled(operationId)) {
       return {
-        success: false,
-        changed: false,
-        cancelled: true,
-        operationId,
-        error: 'AGENT_OPERATION_CANCELLED',
+        result: {
+          success: false,
+          changed: false,
+          cancelled: true,
+          operationId,
+          error: 'AGENT_OPERATION_CANCELLED',
+        },
       }
     }
 
@@ -348,11 +516,13 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     )
     if (currentGeneration !== initialGeneration || pathChanged || targetUnselected) {
       return {
-        success: false,
-        changed: false,
-        stale: true,
-        operationId,
-        error: 'STALE_DOCUMENT_TARGET',
+        result: {
+          success: false,
+          changed: false,
+          stale: true,
+          operationId,
+          error: 'STALE_DOCUMENT_TARGET',
+        },
       }
     }
 
@@ -391,7 +561,7 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     normalizedCommand: Parameters<typeof documentBridge.execute>[0],
     operationId: string,
     baseRevision: number | undefined,
-  ): Promise<unknown> => {
+  ): Promise<PolicyExecutionOutcome> => {
     if (baseRevision !== undefined && deps.getDocumentRevision) {
       const currentRevision = deps.getDocumentRevision()
       if (currentRevision !== baseRevision) {
@@ -406,11 +576,13 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
           error: message,
         })
         return {
-          success: false,
-          changed: false,
-          operationId,
-          revision: currentRevision,
-          error: message,
+          result: {
+            success: false,
+            changed: false,
+            operationId,
+            revision: currentRevision,
+            error: message,
+          },
         }
       }
     }
@@ -421,11 +593,23 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
       ...(baseRevision !== undefined ? { baseRevision } : {}),
     })
     const outcome = classifyExecutionOutcome(result)
+    if (outcome.status === 'applied') {
+      return {
+        result,
+        settlement: {
+          mode: 'status',
+          operationId,
+          runId: normalizedCommand.runId,
+          outcome,
+          rollbackToken: extractRollbackToken(result),
+        },
+      }
+    }
     deps.onProposalStatusChange?.(operationId, outcome.status, {
       updatedAt: Date.now(),
       ...(outcome.error ? { error: outcome.error } : {}),
     })
-    return result
+    return { result }
   }
 
   const finishConfirmGate = async (
@@ -435,7 +619,7 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     baseRevision: number | undefined,
     targetFilePath: string | null,
     decisionPromise: Promise<DocumentProposalDecision>,
-  ): Promise<unknown> => {
+  ): Promise<PolicyExecutionOutcome> => {
     deps.emitDocumentEvent?.('approval-required', normalizedCommand, {
       baseRevision,
       message: effectivePreview.summary,
@@ -457,10 +641,12 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     if (decision === 'rejected') {
       deps.onProposalStatusChange?.(operationId, 'rejected', { updatedAt: Date.now() })
       return {
-        success: false,
-        changed: false,
-        rejectedByUser: true,
-        operationId,
+        result: {
+          success: false,
+          changed: false,
+          rejectedByUser: true,
+          operationId,
+        },
       }
     }
 
@@ -470,11 +656,13 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
         error: 'AGENT_RUN_CANCELLED',
       })
       return {
-        success: false,
-        changed: false,
-        cancelled: true,
-        operationId,
-        error: 'AGENT_RUN_CANCELLED',
+        result: {
+          success: false,
+          changed: false,
+          cancelled: true,
+          operationId,
+          error: 'AGENT_RUN_CANCELLED',
+        },
       }
     }
 
@@ -484,11 +672,13 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
         error: 'STALE_DOCUMENT_TARGET',
       })
       return {
-        success: false,
-        changed: false,
-        stale: true,
-        operationId,
-        error: 'STALE_DOCUMENT_TARGET',
+        result: {
+          success: false,
+          changed: false,
+          stale: true,
+          operationId,
+          error: 'STALE_DOCUMENT_TARGET',
+        },
       }
     }
 
@@ -500,7 +690,7 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     operationId: string,
     targetFilePath: string | null,
     baseRevision: number | undefined,
-  ): Promise<unknown> => {
+  ): Promise<PolicyExecutionOutcome> => {
     const currentFile = deps.getCurrentFilePath?.() ?? null
     if (
       targetFilePath
@@ -514,11 +704,13 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
         error: 'STALE_DOCUMENT_TARGET',
       })
       return {
-        success: false,
-        changed: false,
-        stale: true,
-        operationId,
-        error: 'STALE_DOCUMENT_TARGET',
+        result: {
+          success: false,
+          changed: false,
+          stale: true,
+          operationId,
+          error: 'STALE_DOCUMENT_TARGET',
+        },
       }
     }
     return await executeApprovedProposal(normalizedCommand, operationId, baseRevision)
@@ -551,17 +743,23 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     const epoch = invalidationEpoch
     const run = (async () => {
       let result: unknown
+      let settlement: PendingProposalSettlement | undefined
       try {
-        result = await executeWithPolicy(command)
+        const outcome = await executeWithPolicy(command)
+        result = outcome.result
+        settlement = outcome.settlement
       } catch (error) {
         result = { success: false, error: errorMessage(error) }
       }
-      if (requestKey && epoch === invalidationEpoch) {
-        recordSettled(requestKey, result)
-      }
       // A request already received still needs its reply if this effect was
       // cleaned up mid-execution; otherwise the host blocks until timeout.
-      await answerDocumentCommand(requestId, result)
+      const reply = await answerDocumentCommand(requestId, result)
+      if (settlement) {
+        await reconcileProposalAfterReply(settlement, reply)
+      }
+      if (reply.ok && requestKey && epoch === invalidationEpoch) {
+        recordSettled(requestKey, result)
+      }
       return result
     })()
 
@@ -625,6 +823,14 @@ export function useAgentBridge() {
       onProposalUpsert: (proposal) => useAgentStore.getState().upsertDocumentProposal(proposal),
       onProposalStatusChange: (id, status, extra) =>
         useAgentStore.getState().updateDocumentProposalStatus(id, status, extra),
+      isProposalCancelRequested: (operationId) =>
+        Boolean(
+          useAgentStore
+            .getState()
+            .documentProposals.find((proposal) => proposal.operationId === operationId)
+            ?.cancelRequested,
+        ),
+      rollbackOperation: (rollbackToken) => documentBridge.rollbackOperation(rollbackToken),
       waitForProposalDecision: (proposalId) => registerDocumentProposalWaiter(proposalId),
       emitDocumentEvent: (type, command, extra) => documentBridge.emitEvent(type, command, extra),
       getDocumentRevision: () => documentBridge.getState().revision,

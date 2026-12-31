@@ -402,7 +402,7 @@ interface AgentState {
   updateDocumentProposalStatus: (
     operationId: string,
     status: DocumentProposalStatus,
-    extra?: Partial<Pick<DocumentEditProposal, 'error' | 'updatedAt'>>,
+    extra?: Partial<Pick<DocumentEditProposal, 'error' | 'updatedAt' | 'cancelRequested' | 'rollbackToken'>>,
   ) => void
   approveDocumentProposal: (id: string) => void
   rejectDocumentProposal: (id: string) => void
@@ -1056,12 +1056,21 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     if (idx < 0) return state
     const existing = state.documentProposals[idx]!
     const next = [...state.documentProposals]
-    next[idx] = {
+    const updated: DocumentEditProposal = {
       ...existing,
       status,
       updatedAt: extra?.updatedAt ?? Date.now(),
       ...(extra?.error !== undefined ? { error: extra.error } : {}),
+      ...(extra?.cancelRequested !== undefined ? { cancelRequested: extra.cancelRequested } : {}),
     }
+    if (extra && 'rollbackToken' in extra) {
+      if (extra.rollbackToken === undefined) {
+        delete updated.rollbackToken
+      } else {
+        updated.rollbackToken = extra.rollbackToken
+      }
+    }
+    next[idx] = updated
     return { documentProposals: next }
   }),
   approveDocumentProposal: (operationId) => {
@@ -1078,9 +1087,16 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   cancelDocumentProposalsForRun: (runId) => {
     const now = Date.now()
     const matching = get().documentProposals.filter(
-      (proposal) => proposal.status === 'pending' && proposal.runId === runId,
+      (proposal) => proposal.runId === runId && (proposal.status === 'pending' || proposal.status === 'applying'),
     )
     for (const proposal of matching) {
+      if (proposal.status === 'applying') {
+        get().updateDocumentProposalStatus(proposal.operationId, 'applying', {
+          cancelRequested: true,
+          updatedAt: now,
+        })
+        continue
+      }
       if (!settleProposalResolver(proposal.operationId, 'cancelled')) {
         get().updateDocumentProposalStatus(proposal.operationId, 'cancelled', { updatedAt: now })
       }
@@ -1089,9 +1105,16 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   cancelDocumentProposalByOperationId: (operationId) => {
     const now = Date.now()
     const matching = get().documentProposals.filter(
-      (proposal) => proposal.status === 'pending' && proposal.operationId === operationId,
+      (proposal) => proposal.operationId === operationId && (proposal.status === 'pending' || proposal.status === 'applying'),
     )
     for (const proposal of matching) {
+      if (proposal.status === 'applying') {
+        get().updateDocumentProposalStatus(proposal.operationId, 'applying', {
+          cancelRequested: true,
+          updatedAt: now,
+        })
+        continue
+      }
       if (!settleProposalResolver(proposal.operationId, 'cancelled')) {
         get().updateDocumentProposalStatus(proposal.operationId, 'cancelled', { updatedAt: now })
       }

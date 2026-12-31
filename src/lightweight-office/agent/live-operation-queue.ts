@@ -6,6 +6,10 @@ import {
 export interface LiveOperationContext {
   operationId?: string
   runId?: string
+  /** When true, bypass inFlight/settled deduplication and caching (used for read-only previews). */
+  ephemeral?: boolean
+  /** Optional abort signal to cancel a queued operation before it starts executing. */
+  signal?: AbortSignal
 }
 
 export interface LiveOperationQueueOptions {
@@ -17,6 +21,8 @@ export interface LiveOperationQueueOptions {
   maxEntryBytes?: number
   /** Whether to cache rejected operations as terminal results (defaults to false so retries are allowed). */
   cacheRejections?: boolean
+  /** Maximum number of cancelled operation tombstones retained (defaults to 500). */
+  maxCancelledTombstones?: number
 }
 
 export interface SettledCacheStats {
@@ -146,6 +152,12 @@ function isFailedOperationResult(value: unknown): boolean {
     && (value as { success?: unknown }).success === false
 }
 
+function isCancelledOperationResult(value: unknown): boolean {
+  return typeof value === 'object'
+    && value !== null
+    && (value as { cancelled?: unknown }).cancelled === true
+}
+
 type SettledOperationResult =
   | { status: 'fulfilled'; value: unknown; estimatedBytes: number; lastAccessedAt: number }
   | { status: 'rejected'; reason: unknown; estimatedBytes: number; lastAccessedAt: number }
@@ -156,10 +168,12 @@ export class LiveOperationQueue {
   // cannot grow the sets (and process memory) without limit.
   private static readonly MAX_CANCELLED_RUNS = 1000
   private static readonly MAX_CANCELLED_OPERATIONS = 1000
+  private static readonly DEFAULT_MAX_CANCELLED_TOMBSTONES = 500
 
   private tail: Promise<void> = Promise.resolve()
   private readonly cancelledRuns = new Set<string>()
   private readonly cancelledOperations = new Set<string>()
+  private readonly cancelledTombstones = new Set<string>()
   private readonly inFlight = new Map<string, Promise<unknown>>()
   private readonly settled = new Map<string, SettledOperationResult>()
   private settledBytes = 0
@@ -168,6 +182,7 @@ export class LiveOperationQueue {
   private readonly maxSettledBytesOverride: number | undefined
   private readonly maxEntryBytesOverride: number | undefined
   private readonly cacheRejections: boolean
+  private readonly maxCancelledTombstones: number
 
   constructor(options: LiveOperationQueueOptions = {}) {
     this.maxSettledOperationsOverride = options.maxSettledOperations !== undefined
@@ -180,6 +195,9 @@ export class LiveOperationQueue {
       ? Math.max(0, options.maxEntryBytes)
       : undefined
     this.cacheRejections = options.cacheRejections ?? false
+    this.maxCancelledTombstones = options.maxCancelledTombstones !== undefined
+      ? Math.max(0, options.maxCancelledTombstones)
+      : LiveOperationQueue.DEFAULT_MAX_CANCELLED_TOMBSTONES
   }
 
   private resolveBudget(): { maxOperations: number; maxBytes: number; maxEntryBytes: number } {
@@ -191,10 +209,31 @@ export class LiveOperationQueue {
     return { maxOperations, maxBytes, maxEntryBytes }
   }
 
+  private recordCancelledTombstone(operationKey: string): void {
+    this.cancelledOperations.delete(operationKey)
+    if (this.maxCancelledTombstones <= 0) {
+      return
+    }
+    // Refresh LRU recency when re-recording an existing tombstone.
+    this.cancelledTombstones.delete(operationKey)
+    this.cancelledTombstones.add(operationKey)
+    while (this.cancelledTombstones.size > this.maxCancelledTombstones) {
+      const oldest = this.cancelledTombstones.values().next().value
+      if (oldest === undefined) break
+      this.cancelledTombstones.delete(oldest)
+    }
+  }
+
   enqueue<T>(context: LiveOperationContext, operation: () => Promise<T> | T): Promise<T> {
     const operationKey = typeof context.operationId === 'string' ? context.operationId.trim() : ''
+    const ephemeral = context.ephemeral === true
+    const signal = context.signal
 
-    if (operationKey) {
+    if (signal?.aborted) {
+      return Promise.reject(new Error('AGENT_OPERATION_CANCELLED'))
+    }
+
+    if (operationKey && !ephemeral) {
       const existingInFlight = this.inFlight.get(operationKey)
       if (existingInFlight) {
         return existingInFlight as Promise<T>
@@ -212,12 +251,20 @@ export class LiveOperationQueue {
       }
     }
 
+    if (operationKey && this.cancelledTombstones.has(operationKey)) {
+      this.recordCancelledTombstone(operationKey)
+      return Promise.reject(new Error('AGENT_OPERATION_CANCELLED'))
+    }
+
     const execute = async (): Promise<T> => {
+      if (signal?.aborted) {
+        throw new Error('AGENT_OPERATION_CANCELLED')
+      }
       if (context.runId && this.cancelledRuns.has(context.runId)) {
         throw new Error('AGENT_RUN_CANCELLED')
       }
-      if (operationKey && this.cancelledOperations.has(operationKey)) {
-        this.cancelledOperations.delete(operationKey)
+      if (operationKey && (this.cancelledOperations.has(operationKey) || this.cancelledTombstones.has(operationKey))) {
+        this.recordCancelledTombstone(operationKey)
         throw new Error('AGENT_OPERATION_CANCELLED')
       }
       return operation()
@@ -227,12 +274,15 @@ export class LiveOperationQueue {
     const result = this.tail.then(execute, execute)
     this.tail = result.then(() => undefined, () => undefined)
 
-    if (operationKey) {
+    if (operationKey && !ephemeral) {
       this.inFlight.set(operationKey, result)
       result.then(
         (value) => {
           if (this.inFlight.get(operationKey) === result) {
             this.inFlight.delete(operationKey)
+          }
+          if (isCancelledOperationResult(value) && this.isOperationCancelled(operationKey)) {
+            this.recordCancelledTombstone(operationKey)
           }
           if (
             epoch === this.invalidationEpoch
@@ -252,7 +302,30 @@ export class LiveOperationQueue {
       )
     }
 
-    return result
+    if (!signal) {
+      return result
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        reject(new Error('AGENT_OPERATION_CANCELLED'))
+      }
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      result.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort)
+          resolve(value)
+        },
+        (reason) => {
+          signal.removeEventListener('abort', onAbort)
+          reject(reason)
+        },
+      )
+    })
   }
 
   private deleteSettledEntry(operationKey: string): void {
@@ -336,10 +409,17 @@ export class LiveOperationQueue {
     this.cancelledRuns.delete(runId)
   }
 
+  tombstoneOperation(operationId?: string): void {
+    const key = typeof operationId === 'string' ? operationId.trim() : ''
+    if (!key) return
+    this.recordCancelledTombstone(key)
+  }
+
   clearOperation(operationId?: string): void {
     const key = typeof operationId === 'string' ? operationId.trim() : ''
     if (!key) return
     this.cancelledOperations.delete(key)
+    this.cancelledTombstones.delete(key)
   }
 
   isCancelled(runId?: string): boolean {
@@ -348,6 +428,6 @@ export class LiveOperationQueue {
 
   isOperationCancelled(operationId?: string): boolean {
     const key = typeof operationId === 'string' ? operationId.trim() : ''
-    return Boolean(key && this.cancelledOperations.has(key))
+    return Boolean(key && (this.cancelledOperations.has(key) || this.cancelledTombstones.has(key)))
   }
 }

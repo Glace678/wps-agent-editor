@@ -9490,6 +9490,407 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyCancelTombstonePreviewQueueAndExpiredReplyReconciliation(): Promise<void> {
+  // 1. LiveOperationQueue: re-delivering cancelled op2 twice never resurrects executor (call count === 0).
+  {
+    const queue = new LiveOperationQueue()
+    let execCount = 0
+    queue.cancelOperation('op2')
+
+    await assert.rejects(
+      queue.enqueue({ operationId: 'op2' }, () => {
+        execCount += 1
+        return { success: true }
+      }),
+      /AGENT_OPERATION_CANCELLED/,
+    )
+    await assert.rejects(
+      queue.enqueue({ operationId: 'op2' }, () => {
+        execCount += 1
+        return { success: true }
+      }),
+      /AGENT_OPERATION_CANCELLED/,
+    )
+    await assert.rejects(
+      queue.enqueue({ operationId: 'op2' }, () => {
+        execCount += 1
+        return { success: true }
+      }),
+      /AGENT_OPERATION_CANCELLED/,
+    )
+    assert.equal(execCount, 0, 'cancelled op2 must never resurrect on redelivery')
+    assert.equal(queue.isOperationCancelled('op2'), true)
+  }
+
+  // 2. LiveOperationQueue: tombstone cache enforces bounded FIFO/LRU capacity.
+  {
+    const queue = new LiveOperationQueue({ maxCancelledTombstones: 3 })
+    for (const id of ['t1', 't2', 't3', 't4']) {
+      queue.cancelOperation(id)
+      await assert.rejects(
+        queue.enqueue({ operationId: id }, () => 'should-not-run'),
+        /AGENT_OPERATION_CANCELLED/,
+      )
+    }
+    // Oldest tombstone 't1' was evicted; 't2', 't3', 't4' remain active tombstones.
+    assert.equal(queue.isOperationCancelled('t1'), false)
+    assert.equal(queue.isOperationCancelled('t2'), true)
+    assert.equal(queue.isOperationCancelled('t3'), true)
+    assert.equal(queue.isOperationCancelled('t4'), true)
+    // Touching 't2' refreshes its LRU recency so 't3' becomes oldest when 't5' arrives.
+    await assert.rejects(
+      queue.enqueue({ operationId: 't2' }, () => 'should-not-run'),
+      /AGENT_OPERATION_CANCELLED/,
+    )
+    queue.cancelOperation('t5')
+    await assert.rejects(
+      queue.enqueue({ operationId: 't5' }, () => 'should-not-run'),
+      /AGENT_OPERATION_CANCELLED/,
+    )
+    assert.equal(queue.isOperationCancelled('t3'), false)
+    assert.equal(queue.isOperationCancelled('t2'), true)
+    assert.equal(queue.isOperationCancelled('t4'), true)
+    assert.equal(queue.isOperationCancelled('t5'), true)
+  }
+
+  // 3. Mid-batch cancellation in documentBridge persists tombstone so redelivery cannot resurrect.
+  {
+    documentBridge.clear()
+    let pdfContent = 'Alpha Beta'
+    let replaceCalls = 0
+    let releaseStep1!: () => void
+    const step1Gate = new Promise<void>((resolve) => {
+      releaseStep1 = resolve
+    })
+    let step1StartedResolve!: () => void
+    const step1Started = new Promise<void>((resolve) => {
+      step1StartedResolve = resolve
+    })
+    const adapter: PdfDocumentBridgeAdapter = {
+      async readDocument() {
+        return pdfContent
+      },
+      async replaceText(search, replace) {
+        replaceCalls += 1
+        step1StartedResolve()
+        await step1Gate
+        pdfContent = pdfContent.replace(search, replace)
+        return { success: true, changed: true, replacedCount: 1 }
+      },
+      async undoSteps() {
+        pdfContent = 'Alpha Beta'
+        return true
+      },
+    }
+    documentBridge.setPdfAdapter(adapter, 'tombstone-mid-batch.pdf')
+    documentBridge.beginRun('run-tombstone', 'tombstone-mid-batch.pdf')
+    try {
+      const firstPromise = documentBridge.execute({
+        action: 'batchEdits',
+        runId: 'run-tombstone',
+        operationId: 'op-mid-cancel',
+        edits: [
+          { action: 'replaceText', page: 0, search: 'Alpha', replace: 'Alpha1' },
+          { action: 'replaceText', page: 0, search: 'Beta', replace: 'Beta1' },
+        ],
+      })
+      await step1Started
+      documentBridge.cancelOperation('op-mid-cancel')
+      releaseStep1()
+      const firstRes = await firstPromise as { success: boolean; cancelled?: boolean; error?: string }
+      assert.equal(firstRes.success, false)
+      assert.equal(firstRes.cancelled, true)
+      assert.equal(firstRes.error, 'AGENT_OPERATION_CANCELLED')
+      assert.equal(replaceCalls, 1)
+
+      // Redelivering the same operationId must hit the tombstone and never execute again.
+      await assert.rejects(
+        documentBridge.execute({
+          action: 'replaceText',
+          page: 0,
+          runId: 'run-tombstone',
+          operationId: 'op-mid-cancel',
+          search: 'Alpha',
+          replace: 'Resurrected',
+        }),
+        /AGENT_OPERATION_CANCELLED/,
+      )
+      assert.equal(replaceCalls, 1)
+      assert.equal(pdfContent, 'Alpha Beta')
+    } finally {
+      documentBridge.endRun('run-tombstone')
+      documentBridge.clear()
+    }
+  }
+
+  // 4. documentBridge.preview() serializes behind in-flight Batch 2 in operationQueue:
+  //    Batch 3 preview locks baseRevision === 1 and approves without REVISION_CONFLICT.
+  {
+    documentBridge.clear()
+    let pdfContent = 'Line One\nLine Two'
+    let releaseBatch2!: () => void
+    const batch2Gate = new Promise<void>((resolve) => {
+      releaseBatch2 = resolve
+    })
+    let batch2StartedResolve!: () => void
+    const batch2Started = new Promise<void>((resolve) => {
+      batch2StartedResolve = resolve
+    })
+    const adapter: PdfDocumentBridgeAdapter = {
+      async readDocument() {
+        return pdfContent
+      },
+      async replaceText(search, replace) {
+        if (search === 'One') {
+          batch2StartedResolve()
+          await batch2Gate
+        }
+        if (!pdfContent.includes(search)) {
+          return { success: false, changed: false, error: `Not found: ${search}` }
+        }
+        pdfContent = pdfContent.replace(search, replace)
+        return { success: true, changed: true, replacedCount: 1 }
+      },
+    }
+    documentBridge.setPdfAdapter(adapter, 'preview-queue.pdf')
+    documentBridge.beginRun('run-preview-queue', 'preview-queue.pdf')
+    try {
+      const batch2Promise = documentBridge.execute({
+        action: 'replaceText',
+        page: 0,
+        search: 'One',
+        replace: '1',
+        runId: 'run-preview-queue',
+        operationId: 'op-batch-2',
+        baseRevision: 0,
+      })
+      await batch2Started
+
+      // Concurrently request Batch 3 preview while Batch 2 is still executing.
+      let batch3PreviewSettled = false
+      const batch3PreviewPromise = documentBridge.preview({
+        action: 'replaceText',
+        page: 0,
+        search: 'Two',
+        replace: '2',
+        runId: 'run-preview-queue',
+        operationId: 'op-batch-3',
+      }).then((p) => {
+        batch3PreviewSettled = true
+        return p
+      })
+
+      // Also verify an aborted preview waiting in the queue rejects immediately without blocking.
+      const abortController = new AbortController()
+      const abortedPreviewPromise = documentBridge.preview(
+        {
+          action: 'replaceText',
+          page: 0,
+          search: 'Two',
+          replace: 'Aborted',
+          runId: 'run-preview-queue',
+          operationId: 'op-aborted-preview',
+        },
+        { signal: abortController.signal },
+      )
+      abortController.abort()
+      await assert.rejects(abortedPreviewPromise, /AGENT_OPERATION_CANCELLED/)
+
+      // Batch 3 preview must still be waiting behind Batch 2.
+      await Promise.resolve()
+      assert.equal(batch3PreviewSettled, false, 'Batch 3 preview must wait for Batch 2 in operationQueue')
+
+      releaseBatch2()
+      const batch2Res = await batch2Promise as { success: boolean; revision?: number }
+      assert.equal(batch2Res.success, true)
+      assert.equal(batch2Res.revision, 1)
+
+      const batch3Preview = await batch3PreviewPromise
+      assert.equal(batch3Preview.canApply, true)
+      assert.equal(batch3Preview.baseRevision, 1, 'Batch 3 preview must lock post-Batch-2 revision 1')
+
+      // Approving and executing Batch 3 with the preview's baseRevision succeeds without conflict.
+      const batch3Res = await documentBridge.execute({
+        action: 'replaceText',
+        page: 0,
+        search: 'Two',
+        replace: '2',
+        runId: 'run-preview-queue',
+        operationId: 'op-batch-3',
+        baseRevision: batch3Preview.baseRevision,
+      }) as { success: boolean; revision?: number; errorCode?: string }
+      assert.equal(batch3Res.success, true)
+      assert.equal(batch3Res.revision, 2)
+      assert.equal(batch3Res.errorCode, undefined)
+      assert.equal(pdfContent, 'Line 1\nLine 2')
+    } finally {
+      documentBridge.endRun('run-preview-queue')
+      documentBridge.clear()
+    }
+  }
+
+  // 5. applying proposal cancelRequested + DOCUMENT_REQUEST_EXPIRED reconciliation:
+  //    (a) Cancel signalled + rollbackToken available -> auto-rollback & status === 'rolled_back' (never 'applied').
+  {
+    useAgentStore.getState().clearDocumentProposals()
+    documentBridge.clear()
+    documentBridge.setPlainText('Original Text', '/mock/expired-rollback.txt', 'system')
+    documentBridge.beginRun('run-expired-rb', '/mock/expired-rollback.txt')
+
+    let releaseExec!: () => void
+    const execGate = new Promise<void>((resolve) => {
+      releaseExec = resolve
+    })
+    let execStartedResolve!: () => void
+    const execStarted = new Promise<void>((resolve) => {
+      execStartedResolve = resolve
+    })
+    const seenStatuses: string[] = []
+
+    const handler = createAgentCommandHandler({
+      execute: async (cmd) => {
+        execStartedResolve()
+        await execGate
+        return documentBridge.execute(cmd)
+      },
+      sendDocumentResult: async () => {
+        throw { code: 'document-request-expired', message: 'DOCUMENT_REQUEST_EXPIRED' }
+      },
+      getEditPolicy: () => 'confirm',
+      preview: (cmd) => documentBridge.preview(cmd),
+      onProposalUpsert: (proposal) => {
+        seenStatuses.push(proposal.status)
+        useAgentStore.getState().upsertDocumentProposal(proposal)
+      },
+      onProposalStatusChange: (id, status, extra) => {
+        seenStatuses.push(status)
+        useAgentStore.getState().updateDocumentProposalStatus(id, status, extra)
+      },
+      isProposalCancelRequested: (operationId) =>
+        Boolean(
+          useAgentStore
+            .getState()
+            .documentProposals.find((p) => p.operationId === operationId)
+            ?.cancelRequested,
+        ),
+      waitForProposalDecision: (id) => registerDocumentProposalWaiter(id),
+      getDocumentRevision: () => documentBridge.getState().revision,
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: () => true,
+    })
+
+    const cmdPromise = handler({
+      requestId: 'req-expired-rb',
+      command: {
+        action: 'replaceText',
+        search: 'Original',
+        replace: 'Mutated',
+        runId: 'run-expired-rb',
+        operationId: 'op-expired-rb',
+      },
+    })
+
+    // Wait for pending proposal, then approve.
+    while (!useAgentStore.getState().documentProposals.some((p) => p.operationId === 'op-expired-rb')) {
+      await Promise.resolve()
+    }
+    useAgentStore.getState().approveDocumentProposal('op-expired-rb')
+    await execStarted
+
+    // Backend times out while proposal is in 'applying' state and emits cancel.
+    const applyingProposal = useAgentStore.getState().documentProposals.find((p) => p.operationId === 'op-expired-rb')
+    assert.equal(applyingProposal?.status, 'applying')
+    useAgentStore.getState().cancelDocumentProposalByOperationId('op-expired-rb')
+    const afterCancelProposal = useAgentStore.getState().documentProposals.find((p) => p.operationId === 'op-expired-rb')
+    assert.equal(afterCancelProposal?.status, 'applying')
+    assert.equal(afterCancelProposal?.cancelRequested, true)
+
+    // Late execution finishes, sends reply, and receives DOCUMENT_REQUEST_EXPIRED.
+    releaseExec()
+    await cmdPromise
+
+    const finalProposal = useAgentStore.getState().documentProposals.find((p) => p.operationId === 'op-expired-rb')
+    assert.equal(finalProposal?.status, 'rolled_back', 'cancelled expired proposal with rollbackToken must auto-rollback')
+    assert.equal(seenStatuses.includes('applied'), false, 'expired proposal must never transition to applied')
+    assert.equal(documentBridge.getState().plainText, 'Original Text', 'document content must be restored by rollback')
+    assert.equal(finalProposal?.rollbackToken, undefined)
+
+    documentBridge.endRun('run-expired-rb')
+    documentBridge.clear()
+    useAgentStore.getState().clearDocumentProposals()
+  }
+
+  // 6. DOCUMENT_REQUEST_EXPIRED when safe rollback is unavailable -> status === 'expired_local_only' (never 'applied').
+  {
+    useAgentStore.getState().clearDocumentProposals()
+    documentBridge.clear()
+    documentBridge.setPlainText('Alpha Value', '/mock/expired-local.txt', 'system')
+    documentBridge.beginRun('run-expired-local', '/mock/expired-local.txt')
+
+    const seenStatuses: string[] = []
+    const handler = createAgentCommandHandler({
+      execute: (cmd) => documentBridge.execute(cmd),
+      sendDocumentResult: async () => {
+        throw new Error('DOCUMENT_REQUEST_EXPIRED')
+      },
+      getEditPolicy: () => 'confirm',
+      preview: (cmd) => documentBridge.preview(cmd),
+      onProposalUpsert: (proposal) => {
+        seenStatuses.push(proposal.status)
+        useAgentStore.getState().upsertDocumentProposal(proposal)
+      },
+      onProposalStatusChange: (id, status, extra) => {
+        seenStatuses.push(status)
+        useAgentStore.getState().updateDocumentProposalStatus(id, status, extra)
+      },
+      isProposalCancelRequested: (operationId) =>
+        Boolean(
+          useAgentStore
+            .getState()
+            .documentProposals.find((p) => p.operationId === operationId)
+            ?.cancelRequested,
+        ),
+      rollbackOperation: () => ({ success: false, changed: false, error: 'ROLLBACK_UNAVAILABLE' }),
+      waitForProposalDecision: (id) => registerDocumentProposalWaiter(id),
+      getDocumentRevision: () => documentBridge.getState().revision,
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: () => true,
+    })
+
+    const cmdPromise = handler({
+      requestId: 'req-expired-local',
+      command: {
+        action: 'replaceText',
+        search: 'Alpha',
+        replace: 'Beta',
+        runId: 'run-expired-local',
+        operationId: 'op-expired-local',
+      },
+    })
+
+    while (!useAgentStore.getState().documentProposals.some((p) => p.operationId === 'op-expired-local')) {
+      await Promise.resolve()
+    }
+    useAgentStore.getState().approveDocumentProposal('op-expired-local')
+    await cmdPromise
+
+    const finalProposal = useAgentStore.getState().documentProposals.find((p) => p.operationId === 'op-expired-local')
+    assert.equal(finalProposal?.status, 'expired_local_only')
+    assert.equal(seenStatuses.includes('applied'), false, 'expired proposal must never be marked applied')
+    assert.match(finalProposal?.error ?? '', /DOCUMENT_REQUEST_EXPIRED/)
+    assert.ok(finalProposal?.rollbackToken, 'rollbackToken should be preserved for manual one-click undo')
+
+    // Manual one-click undo via documentBridge.rollbackOperation succeeds and restores text.
+    const manualRollback = documentBridge.rollbackOperation(finalProposal!.rollbackToken!)
+    assert.equal(manualRollback.success, true)
+    assert.equal(documentBridge.getState().plainText, 'Alpha Value')
+
+    documentBridge.endRun('run-expired-local')
+    documentBridge.clear()
+    useAgentStore.getState().clearDocumentProposals()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9927,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyCancelTombstonePreviewQueueAndExpiredReplyReconciliation()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

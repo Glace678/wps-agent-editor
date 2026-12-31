@@ -20,6 +20,8 @@ export type DocumentProposalStatus =
   | 'stale'
   | 'conflict'
   | 'failed'
+  | 'expired_local_only'
+  | 'rolled_back'
 
 export interface DocumentEditProposal {
   operationId: string
@@ -33,6 +35,8 @@ export interface DocumentEditProposal {
   preview: DocumentOperationPreview
   target?: DocumentLocateTarget
   error?: string
+  cancelRequested?: boolean
+  rollbackToken?: string
   createdAt: number
   updatedAt: number
 }
