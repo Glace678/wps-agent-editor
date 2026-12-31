@@ -244,7 +244,13 @@ export class NotepadHistory {
   restore(state: NotepadHistorySnapshot) { this.state = state }
   reset(text: string) { this.restore(initialNotepadHistory(text)) }
 
-  record(text: string, start: number, end: number, now = Date.now()) {
+  record(
+    text: string,
+    start: number,
+    end: number,
+    now = Date.now(),
+    options?: { readonly forceNewEntry?: boolean },
+  ) {
     const previous = this.state
     if (previous.position < 0) {
       this.state = {
@@ -265,25 +271,24 @@ export class NotepadHistory {
 
     let baseMeta = previous.baseMeta
     const lastMeta = keptDeltas.length > 0 ? keptDeltas[keptDeltas.length - 1] : baseMeta
+    const forceNewEntry = options?.forceNewEntry === true
 
-    if (now - lastMeta.at <= this.coalesceMs) {
-      if (keptDeltas.length > 0) {
-        const last = keptDeltas[keptDeltas.length - 1]
-        characters -= deltaCharacters(last)
-        const prevText = applyDeltaBackward(previous.currentText, last)
-        const patch = computeTextDelta(prevText, text)
-        // Coalescing keeps the burst's original caret and timestamp, without mutating parked snapshots.
-        const coalesced: NotepadHistoryDelta = {
-          offset: patch.offset,
-          removed: patch.removed,
-          inserted: patch.inserted,
-          start: last.start,
-          end: last.end,
-          at: last.at,
-        }
-        keptDeltas[keptDeltas.length - 1] = coalesced
-        characters += deltaCharacters(coalesced)
+    if (!forceNewEntry && keptDeltas.length > 0 && now - lastMeta.at <= this.coalesceMs) {
+      const last = keptDeltas[keptDeltas.length - 1]
+      characters -= deltaCharacters(last)
+      const prevText = applyDeltaBackward(previous.currentText, last)
+      const patch = computeTextDelta(prevText, text)
+      // Coalescing keeps the burst's original caret and timestamp, without mutating parked snapshots.
+      const coalesced: NotepadHistoryDelta = {
+        offset: patch.offset,
+        removed: patch.removed,
+        inserted: patch.inserted,
+        start: last.start,
+        end: last.end,
+        at: last.at,
       }
+      keptDeltas[keptDeltas.length - 1] = coalesced
+      characters += deltaCharacters(coalesced)
     } else {
       const patch = computeTextDelta(previous.currentText, text)
       const nextDelta: NotepadHistoryDelta = {

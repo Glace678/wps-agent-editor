@@ -720,6 +720,52 @@ function testNotepadHistoryDeltaAndAggregateCap(): void {
   assert.equal(restoredTrimmed.canRedo, false)
   assert.equal(restoredTrimmed.move(-1)?.text, dt1Base)
   assert.equal(restoredTrimmed.move(1)?.text, dt1Step1)
+
+  // PROBE 1A: Consecutive AI writes within coalesceMs with forceNewEntry: true
+  // must remain separate undo entries, while normal user typing within coalesceMs still coalesces.
+  const aiBoundaryHistory = new NotepadHistory(100_000, 600)
+  aiBoundaryHistory.reset('initial')
+  aiBoundaryHistory.record('batch-1', 7, 7, 1000, { forceNewEntry: true })
+  aiBoundaryHistory.record('batch-2', 7, 7, 1100, { forceNewEntry: true })
+  assert.equal(aiBoundaryHistory.snapshot.deltas.length, 2)
+  assert.equal(aiBoundaryHistory.canUndo, true)
+  assert.equal(aiBoundaryHistory.move(-1)?.text, 'batch-1')
+  assert.equal(aiBoundaryHistory.move(-1)?.text, 'initial')
+  assert.equal(aiBoundaryHistory.move(-1), undefined)
+
+  // User typing burst coalesces, and an AI write arriving within 600ms gets its own undo entry.
+  const mixedHistory = new NotepadHistory(100_000, 600)
+  mixedHistory.reset('start')
+  mixedHistory.record('start a', 7, 7, 1000)
+  mixedHistory.record('start ab', 8, 8, 1200) // coalesced into user burst
+  assert.equal(mixedHistory.snapshot.deltas.length, 1)
+  mixedHistory.record('start ab [AI]', 13, 13, 1300, { forceNewEntry: true })
+  assert.equal(mixedHistory.snapshot.deltas.length, 2)
+  assert.equal(mixedHistory.move(-1)?.text, 'start ab')
+  assert.equal(mixedHistory.move(-1)?.text, 'start')
+
+  // PROBE 1B: After characterBudget trimming clears keptDeltas and advances baseMeta.at,
+  // a subsequent normal edit arriving within coalesceMs must still be pushed onto the undo stack.
+  const trimmedBudgetHistory = new NotepadHistory(20, 600)
+  trimmedBudgetHistory.reset('seed')
+  const oversizedText = 'X'.repeat(50)
+  trimmedBudgetHistory.record(oversizedText, 50, 50, 1000)
+  assert.equal(trimmedBudgetHistory.snapshot.deltas.length, 0)
+  assert.equal(trimmedBudgetHistory.canUndo, false)
+  assert.equal(trimmedBudgetHistory.snapshot.baseMeta.at, 1000)
+  // Next normal edit within 600ms (1100 - 1000 <= 600) must not be silently dropped.
+  trimmedBudgetHistory.record(oversizedText + '!', 51, 51, 1100)
+  assert.equal(trimmedBudgetHistory.snapshot.deltas.length, 1)
+  assert.equal(trimmedBudgetHistory.canUndo, true)
+  assert.equal(trimmedBudgetHistory.move(-1)?.text, oversizedText)
+
+  // Initial empty stack edit arriving within coalesceMs of baseMeta.at (0) must also push a delta.
+  const rapidInitialHistory = new NotepadHistory(100_000, 600)
+  rapidInitialHistory.reset('zero')
+  rapidInitialHistory.record('zero-1', 6, 6, 100)
+  assert.equal(rapidInitialHistory.snapshot.deltas.length, 1)
+  assert.equal(rapidInitialHistory.canUndo, true)
+  assert.equal(rapidInitialHistory.move(-1)?.text, 'zero')
 }
 
 // ---------------------------------------------------------------------------

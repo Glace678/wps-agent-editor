@@ -1077,8 +1077,8 @@ async function verifyPlainTextSystemSourceAndRevisionConflicts(): Promise<void> 
     )
     assert.match(
       textEditorSource,
-      /subscribePlainText\(\(value\)\s*=>\s*\{[\s\S]*?applyText\(value,\s*cursor,\s*cursor,\s*true,\s*false\)/,
-      'subscribePlainText callback must not echo back into documentBridge.setPlainText',
+      /subscribePlainText\(\(value\)\s*=>\s*\{[\s\S]*?applyText\(value,\s*cursor,\s*cursor,\s*true,\s*false,\s*true,\s*true\)/,
+      'subscribePlainText callback must not echo back into documentBridge.setPlainText and must force a history boundary',
     )
   } finally {
     unsubscribeEvents()
