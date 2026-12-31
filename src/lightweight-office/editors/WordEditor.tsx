@@ -36,6 +36,7 @@ import { readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
 import { documentBridge, type WordEditMenuAction } from '../agent/document-bridge'
 import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
 import { createWordDirtyState, fingerprintWordDoc } from './word-dirty-state'
+import { preloadSuperdocModule, warmSuperdocModule } from './superdoc-loader'
 import {
   WORD_CLIPBOARD_IMAGE_REJECTED_EVENT,
   executeWordMenuCutFallback,
@@ -739,7 +740,7 @@ function WordSuperDocHost({
 
     void (async () => {
       try {
-        const superdocMod = await import('superdoc')
+        const superdocMod = await preloadSuperdocModule()
         if (cancelled) {
           return
         }
@@ -1015,14 +1016,44 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     }
   }, [restoreInsertTableEditorFocus])
 
-  const armDirtyTracking = useCallback(() => {
-    if (!isReadyRef.current || isInitializedRef.current) return
+  const readWordDocFingerprint = useCallback((): string | null => {
+    const activeEditor = resolveWordEditor(editorRef.current, instanceRef.current)
+    const doc = (activeEditor as { state?: { doc?: unknown } } | null)?.state?.doc
+    if (doc !== null && doc !== undefined && lastDocFingerprintRef.current.doc === doc) {
+      return lastDocFingerprintRef.current.fingerprint
+    }
+    const fingerprint = fingerprintWordDoc(doc)
+    lastDocFingerprintRef.current = { doc: doc ?? null, fingerprint }
+    return fingerprint
+  }, [])
+
+  const ensureBaselineFingerprint = useCallback((baselineDoc?: unknown): void => {
+    if (!isReadyRef.current) {
+      return
+    }
+    if (dirtyStateRef.current.savedFingerprint !== null) {
+      return
+    }
+    if (baselineDoc !== undefined) {
+      dirtyStateRef.current.setBaselineFingerprint(fingerprintWordDoc(baselineDoc))
+      return
+    }
+    dirtyStateRef.current.setBaselineFingerprint(readWordDocFingerprint())
+  }, [readWordDocFingerprint])
+
+  const armDirtyTracking = useCallback((options?: { skipBaseline?: boolean; baselineDoc?: unknown }) => {
+    if (!isReadyRef.current || isInitializedRef.current) {
+      return
+    }
     if (initGateTimerRef.current !== null) {
       window.clearTimeout(initGateTimerRef.current)
       initGateTimerRef.current = null
     }
+    if (!options?.skipBaseline) {
+      ensureBaselineFingerprint(options?.baselineDoc)
+    }
     isInitializedRef.current = true
-  }, [])
+  }, [ensureBaselineFingerprint])
 
   const isViewingMode = useCallback((): boolean => documentModeRef.current === 'viewing', [])
   const canMutateDocument = useCallback(
@@ -1681,6 +1712,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
 
     async function load() {
       const isLegacy = isLegacyWordFile(filePath)
+      warmSuperdocModule()
       try {
         setLoadingMode(isLegacy ? 'legacy' : 'word')
         // Capture the on-disk stat (F5 conflict detection) in parallel with preparing the Word bytes.
@@ -2220,24 +2252,18 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     }
   }, [armDirtyTracking, canMutateDocument, editorInstance, isViewingMode, superdocInstance, t])
 
-  const readWordDocFingerprint = useCallback((): string | null => {
-    const activeEditor = resolveWordEditor(editorRef.current, instanceRef.current)
-    const doc = (activeEditor as { state?: { doc?: unknown } } | null)?.state?.doc
-    if (doc !== null && doc !== undefined && lastDocFingerprintRef.current.doc === doc) {
-      return lastDocFingerprintRef.current.fingerprint
-    }
-    const fingerprint = fingerprintWordDoc(doc)
-    lastDocFingerprintRef.current = { doc: doc ?? null, fingerprint }
-    return fingerprint
-  }, [])
-
   const enqueueWordSave = useCallback((mode: 'save' | 'save-as'): Promise<void> => {
     const instance = instanceRef.current
     if (!instance) return Promise.resolve()
     saveInFlightCountRef.current += 1
     const save = saveChainRef.current.then(async () => {
       if (instanceRef.current !== instance) return
-      dirtyStateRef.current.syncContentFingerprint(readWordDocFingerprint())
+      const currentFingerprint = readWordDocFingerprint()
+      if (dirtyStateRef.current.savedFingerprint === null && !dirtyStateRef.current.isDirty()) {
+        dirtyStateRef.current.setBaselineFingerprint(currentFingerprint)
+      } else {
+        dirtyStateRef.current.syncContentFingerprint(currentFingerprint)
+      }
       const saveEpoch = dirtyStateRef.current.captureSaveEpoch()
       const sourceDocument = documentRef.current ?? sourceDocumentWeakRef.current?.deref() ?? null
       if (canUseWordExportWorker()) {
@@ -3019,10 +3045,12 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
               lastDocFingerprintRef.current = { doc: null, fingerprint: null }
               onSaveSuccess()
             })
-            dirtyStateRef.current.setBaselineFingerprint(readWordDocFingerprint())
             onReady()
-            // 延迟启用 dirty 检测，避免初始化时的更新触发；真实用户编辑手势会立即解锁。
-            if (initGateTimerRef.current != null) clearTimeout(initGateTimerRef.current)
+            // 延迟启用 dirty 检测与基线指纹计算，避免首屏同步遍历整棵文档树；
+            // 真实用户编辑手势或提前保存会按需同步建立基线并立即解锁。
+            if (initGateTimerRef.current != null) {
+              clearTimeout(initGateTimerRef.current)
+            }
             initGateTimerRef.current = window.setTimeout(() => {
               initGateTimerRef.current = null
               isInitializedRef.current = true
@@ -3109,7 +3137,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
               }
             }
           }}
-          onTransaction={(event: { transaction?: { docChanged?: boolean; getMeta?: (key: string) => unknown } }) => {
+          onTransaction={(event: { transaction?: { before?: unknown; docChanged?: boolean; getMeta?: (key: string) => unknown } }) => {
             if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
             const tr = event?.transaction
             const outcome = dirtyStateRef.current.recordTransaction(
@@ -3124,7 +3152,11 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
               },
             )
             if (outcome.shouldArm) {
-              armDirtyTracking()
+              if (tr?.before !== undefined) {
+                armDirtyTracking({ baselineDoc: tr.before })
+              } else {
+                armDirtyTracking({ skipBaseline: true })
+              }
             }
           }}
           onEditorUpdate={() => {
@@ -3140,7 +3172,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
               docFingerprint: shouldComputeFingerprint ? readWordDocFingerprint() : undefined,
             })
             if (result.armed && !isInitializedRef.current) {
-              armDirtyTracking()
+              armDirtyTracking({ skipBaseline: true })
             }
             if (result.shouldMarkUserEdit) {
               clearLocateHighlight()

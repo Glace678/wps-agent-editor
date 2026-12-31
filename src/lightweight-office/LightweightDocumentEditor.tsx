@@ -12,6 +12,7 @@ import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { MODULE_ID, MODULE_VERSION } from './config'
 import { getDocKind, invalidatePreparedFileCache, isImageFile } from './utils/file-io'
 import { preloadEditorForPath } from './utils/editor-preload'
+import { warmSuperdocModule } from './editors/superdoc-loader'
 import {
   applySaveAsTabTransition,
   canSaveAsToPath,
@@ -114,6 +115,7 @@ function clearMuPdfWarmPool(shouldClear?: () => boolean): void {
 }
 
 const WordEditor = lazy(async () => {
+  warmSuperdocModule()
   const module = await import('./editors/WordEditor')
   return { default: module.WordEditor }
 })
@@ -749,6 +751,9 @@ export function LightweightDocumentEditor() {
         return
       }
       preloadEditorForPath(target)
+      if (getDocKind(target) === 'word') {
+        warmSuperdocModule()
+      }
       await desktopApi.files.open(target)
       setCurrentFile(target)
     })().catch((error: unknown) => {
@@ -886,7 +891,12 @@ export function LightweightDocumentEditor() {
       ? restoredTabs.find((tab) => sameDocumentPath(tab.path, targetPath))
       : undefined
     activateTab(targetTab?.id ?? '')
-    if (targetTab) preloadEditorForPath(targetTab.path)
+    if (targetTab) {
+      preloadEditorForPath(targetTab.path)
+      if (getDocKind(targetTab.path) === 'word') {
+        warmSuperdocModule()
+      }
+    }
     if (targetTab && (!currentPath || !sameDocumentPath(currentPath, targetTab.path))) {
       setCurrentFile(targetTab.path, targetTab.name)
     }
@@ -1129,6 +1139,9 @@ export function LightweightDocumentEditor() {
           return
         }
         preloadEditorForPath(target)
+        if (getDocKind(target) === 'word') {
+          warmSuperdocModule()
+        }
         await desktopApi.files.open(target)
         setCurrentFile(target)
       })().catch((error: unknown) => {
