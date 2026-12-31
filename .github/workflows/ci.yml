@@ -40,12 +40,16 @@ jobs:
       - run: node scripts/check-version.mjs
       - run: npm run check:sensitive
       - run: node scripts/release/test-release-contract.mjs
+      - name: Run npm audit gate unit tests
+        run: node --test scripts/check-npm-audit.test.mjs
       # Audit gate supports time-boxed exceptions in audit-exceptions.json so a
       # fresh upstream advisory cannot permanently freeze releases.
       - name: Audit all dependencies (production + development)
         run: node scripts/check-npm-audit.mjs --mode full
       - name: Audit production dependencies only
         run: node scripts/check-npm-audit.mjs --mode production
+      - name: Verify desktop smoke scenario contracts
+        run: node scripts/desktop-smoke/verify-scenarios.mjs
       - name: Verify Windows installer hook ProgID coverage
         run: >-
           node scripts/release/verify-bundle-associations.mjs
