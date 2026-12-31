@@ -3,7 +3,7 @@ mod transaction;
 use startup::awaiting_health_deadline;
 pub(crate) use startup::{mark_startup_healthy, record_startup, verify_rollback};
 #[cfg(test)]
-use startup::{transition_to_healthy, transition_to_started};
+use startup::{record_startup_in_paths, transition_to_healthy, transition_to_started};
 #[cfg(test)]
 use transaction::PreparedTransactionGuard;
 mod storage_lock;
@@ -33,7 +33,7 @@ use platform_metadata::*;
 
 use crate::{
     error::{codes, AppError, AppResult},
-    state::atomic_write_json,
+    state::{atomic_write_json, RecoveryNotice},
 };
 use hmac::{Hmac, Mac};
 use semver::Version;
@@ -404,7 +404,16 @@ fn read_state(path: &Path) -> AppResult<HealthState> {
     Ok(state)
 }
 
+#[cfg(test)]
 fn read_startup_state(paths: &HealthPaths) -> AppResult<Option<HealthState>> {
+    let mut notices = Vec::new();
+    read_startup_state_with_notices(paths, &mut notices)
+}
+
+fn read_startup_state_with_notices(
+    paths: &HealthPaths,
+    notices: &mut Vec<RecoveryNotice>,
+) -> AppResult<Option<HealthState>> {
     match read_state(&paths.state) {
         Ok(state) => Ok(Some(state)),
         Err(error) if error.code == codes::NOT_FOUND => {
@@ -416,19 +425,34 @@ fn read_startup_state(paths: &HealthPaths) -> AppResult<Option<HealthState>> {
             // install backup for manual recovery. An I/O or schema error is
             // not evidence of corruption and must not change the transaction.
             let recovery = recover_from_corrupt_state(paths)?;
+            let message = format!("Quarantined corrupt update transaction state: {error}");
             log::warn!(
                 "Quarantined corrupt update transaction in {}: {error}",
                 recovery.display()
             );
+            notices.push(RecoveryNotice {
+                resource: "update health transaction".to_owned(),
+                action: "quarantined".to_owned(),
+                path: recovery.to_string_lossy().into_owned(),
+                message,
+            });
             Ok(None)
         }
         Err(error) => Err(error),
     }
 }
 
-/// Preserve the unusable record and every possible rollback backup without
-/// interpreting paths from corrupt state. Later orphan cleanup must not
-/// remove this manual recovery material.
+fn is_recoverable_secret_error(error: &AppError) -> bool {
+    matches!(
+        error.code.as_str(),
+        codes::NOT_FOUND | codes::INVALID_ARGUMENT | codes::INVALID_DATA
+    )
+}
+
+/// Preserve the unusable record, corrupt secret key, and every possible
+/// rollback backup without interpreting paths from corrupt state, then rebuild
+/// a fresh private transaction key. Later orphan cleanup must not remove this
+/// manual recovery material.
 fn recover_from_corrupt_state(paths: &HealthPaths) -> AppResult<PathBuf> {
     let recovery = paths.root.join(format!("recovery-{}", Uuid::new_v4()));
     fs::create_dir(&recovery)?;
@@ -439,8 +463,20 @@ fn recover_from_corrupt_state(paths: &HealthPaths) -> AppResult<PathBuf> {
     fs::rename(&paths.backups, recovery.join("backups"))?;
     fs::create_dir(&paths.backups)?;
     restrict_health_directory(&paths.backups)?;
-    fs::rename(&paths.state, recovery.join("transaction.json"))?;
+    match fs::rename(&paths.state, recovery.join("transaction.json")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    reject_storage_path_components(&paths.root, &paths.secret)?;
+    match fs::rename(&paths.secret, recovery.join("transaction.key")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     clean_orphan_storage(paths)?;
+    let rebuilt_secret = new_guardian_secret();
+    write_guardian_secret(paths, &rebuilt_secret)?;
     Ok(recovery)
 }
 

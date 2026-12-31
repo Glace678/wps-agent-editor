@@ -1121,3 +1121,217 @@ fn abort_logged_transitions_to_aborted_and_handles_missing_state_without_panic()
         codes::NOT_FOUND
     );
 }
+
+#[test]
+fn record_startup_recovers_from_missing_empty_corrupt_and_mismatched_transaction_key() {
+    enum KeyFault {
+        Missing,
+        Empty,
+        InvalidUtf8,
+        WrongKey,
+    }
+
+    for fault in [
+        KeyFault::Missing,
+        KeyFault::Empty,
+        KeyFault::InvalidUtf8,
+        KeyFault::WrongKey,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (paths, state) = test_state(root.path(), PayloadKind::File);
+        fs::create_dir_all(state.backup_path.parent().unwrap()).unwrap();
+        fs::write(&state.backup_path, b"backup-v0.1.0").unwrap();
+        fs::write(&state.guardian_path, b"guardian-bin").unwrap();
+        persist(&paths, &state);
+        let original_state_bytes = fs::read(&paths.state).unwrap();
+
+        match fault {
+            KeyFault::Missing => fs::remove_file(&paths.secret).unwrap(),
+            KeyFault::Empty => fs::write(&paths.secret, b"").unwrap(),
+            KeyFault::InvalidUtf8 => fs::write(&paths.secret, [0xff_u8, 0xfe, 0xfd]).unwrap(),
+            KeyFault::WrongKey => fs::write(
+                &paths.secret,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )
+            .unwrap(),
+        }
+
+        let notices = record_startup_in_paths(&paths, "2.0.0").unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].resource, "update health transaction");
+        assert_eq!(notices[0].action, "quarantined");
+        assert!(!paths.state.exists());
+
+        // Rebuilt key must be present, valid 64-hex, and private on Unix.
+        let rebuilt = read_guardian_secret(&paths).unwrap();
+        assert_eq!(rebuilt.len(), 64);
+        assert_ne!(rebuilt, TEST_SECRET);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&paths.secret).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Recovery directory preserves the original state, backup, and corrupt key if present.
+        let recovery = PathBuf::from(&notices[0].path);
+        assert!(recovery.is_dir());
+        assert_eq!(
+            fs::read(recovery.join("transaction.json")).unwrap(),
+            original_state_bytes
+        );
+        assert_eq!(
+            fs::read(
+                recovery
+                    .join("backups")
+                    .join(&state.transaction_id)
+                    .join("payload")
+            )
+            .unwrap(),
+            b"backup-v0.1.0"
+        );
+        match fault {
+            KeyFault::Missing => assert!(!recovery.join("transaction.key").exists()),
+            KeyFault::Empty => assert_eq!(fs::read(recovery.join("transaction.key")).unwrap(), b""),
+            KeyFault::InvalidUtf8 => {
+                assert_eq!(
+                    fs::read(recovery.join("transaction.key")).unwrap(),
+                    [0xff_u8, 0xfe, 0xfd]
+                );
+            }
+            KeyFault::WrongKey => {
+                assert_eq!(
+                    fs::read(recovery.join("transaction.key")).unwrap(),
+                    b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                );
+            }
+        }
+
+        // Subsequent prepare pre-check (clean_terminal_transaction) succeeds cleanly.
+        clean_terminal_transaction(&paths).unwrap();
+        assert_eq!(read_state(&paths.state).unwrap_err().code, codes::NOT_FOUND);
+    }
+}
+
+#[test]
+fn record_startup_clears_pre_install_awaiting_health_when_running_from_version() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, mut state) = test_state(root.path(), PayloadKind::File);
+    state.from_version = "0.1.0".to_owned();
+    state.to_version = "0.2.0".to_owned();
+    state.stage = HealthStage::AwaitingHealth;
+    state.authentication_tag = state_authentication_tag(&state, TEST_SECRET).unwrap();
+    fs::create_dir_all(state.backup_path.parent().unwrap()).unwrap();
+    fs::write(&state.backup_path, b"old-0.1.0").unwrap();
+    fs::write(&state.guardian_path, b"guardian-0.1.0").unwrap();
+    persist(&paths, &state);
+
+    let notices = record_startup_in_paths(&paths, "0.1.0").unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].resource, "update health transaction");
+    assert_eq!(notices[0].action, "aborted-pre-install");
+
+    // No guardian restarted and transaction storage is cleaned so prepare() is unblocked.
+    assert!(!paths.state.exists());
+    assert!(!paths.secret.exists());
+    assert!(!state.backup_path.exists());
+    assert!(!state.guardian_path.exists());
+
+    // Guardian timeout confirmation refuses rollback once transaction is cleaned.
+    assert!(confirm_timeout_rollback_state(
+        &paths.state,
+        &state,
+        &state.transaction_id,
+        TEST_SECRET
+    )
+    .unwrap()
+    .is_none());
+}
+
+#[test]
+fn record_startup_aborts_awaiting_health_for_live_guardian_and_blocks_timeout_rollback() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, mut state) = test_state(root.path(), PayloadKind::File);
+    let live_guardian = current_process_identity().unwrap();
+    state.from_version = "0.1.0".to_owned();
+    state.to_version = "0.2.0".to_owned();
+    state.stage = HealthStage::AwaitingHealth;
+    state.guardian_pid = Some(live_guardian.pid);
+    state.guardian_process_identity = Some(live_guardian.clone());
+    state.authentication_tag = state_authentication_tag(&state, TEST_SECRET).unwrap();
+    fs::create_dir_all(state.backup_path.parent().unwrap()).unwrap();
+    fs::write(&state.backup_path, b"old-0.1.0").unwrap();
+    fs::write(&state.guardian_path, b"guardian-0.1.0").unwrap();
+    persist(&paths, &state);
+
+    let stale_snapshot = state.clone();
+    let notices = record_startup_in_paths(&paths, "0.1.0").unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].action, "aborted-pre-install");
+
+    // Persisted state transitioned to Aborted without replacing the live guardian.
+    let stored = read_state(&paths.state).unwrap();
+    assert_eq!(stored.stage, HealthStage::Aborted);
+    assert_eq!(stored.guardian_process_identity, Some(live_guardian));
+
+    // Guardian re-verification before timeout rollback refuses rollback on both
+    // the stale pre-abort snapshot and the Aborted state itself.
+    assert!(confirm_timeout_rollback_state(
+        &paths.state,
+        &stale_snapshot,
+        &stale_snapshot.transaction_id,
+        TEST_SECRET
+    )
+    .unwrap()
+    .is_none());
+    assert!(confirm_timeout_rollback_state(
+        &paths.state,
+        &stored,
+        &stored.transaction_id,
+        TEST_SECRET
+    )
+    .unwrap()
+    .is_none());
+    assert_eq!(
+        rollback(&paths.state, stored, TEST_SECRET)
+            .unwrap_err()
+            .code,
+        codes::UPDATE_HEALTH_STATE_CONFLICT
+    );
+}
+
+#[test]
+fn awaiting_health_to_version_preserves_observation_and_timeout_rollback_eligibility() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, mut state) = test_state(root.path(), PayloadKind::File);
+    state.from_version = "0.1.0".to_owned();
+    state.to_version = "0.2.0".to_owned();
+    state.stage = HealthStage::AwaitingHealth;
+    state.authentication_tag = state_authentication_tag(&state, TEST_SECRET).unwrap();
+    persist(&paths, &state);
+
+    // Active AwaitingHealth for to_version remains eligible for timeout rollback.
+    let confirmed_awaiting =
+        confirm_timeout_rollback_state(&paths.state, &state, &state.transaction_id, TEST_SECRET)
+            .unwrap();
+    assert!(confirmed_awaiting.is_some());
+
+    // Starting to_version=0.2.0 transitions to Started with a health deadline.
+    let started_process = identity(root.path(), 88, "new-version-0.2.0");
+    assert!(transition_to_started(
+        &mut state,
+        "0.2.0",
+        started_process,
+        10,
+        false
+    ));
+    assert_eq!(state.stage, HealthStage::Started);
+    assert!(state.deadline_unix_ms.is_some());
+    commit_state(&paths.state, &mut state, TEST_SECRET).unwrap();
+
+    // Unhealthy Started state remains eligible for timeout rollback.
+    let confirmed_started =
+        confirm_timeout_rollback_state(&paths.state, &state, &state.transaction_id, TEST_SECRET)
+            .unwrap();
+    assert!(confirmed_started.is_some());
+}

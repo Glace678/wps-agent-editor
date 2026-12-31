@@ -612,6 +612,18 @@ impl AppState {
         std::mem::take(&mut *self.recovery_notices.lock())
     }
 
+    pub(crate) fn record_recovery_notices(&self, notices: Vec<RecoveryNotice>) {
+        for notice in notices {
+            push_recovery_notice(
+                &self.recovery_notices,
+                &notice.resource,
+                &notice.action,
+                Path::new(&notice.path),
+                notice.message,
+            );
+        }
+    }
+
     /// Captures the current monotonic lifecycle epoch for `window_label`.
     /// Returns an explicit error if the window has already been revoked.
     pub fn current_window_epoch(&self, window_label: &str) -> AppResult<u64> {

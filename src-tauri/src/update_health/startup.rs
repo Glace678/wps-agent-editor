@@ -1,27 +1,71 @@
 use super::*;
 
-pub(crate) fn record_startup(app: &tauri::AppHandle) -> AppResult<()> {
+pub(crate) fn record_startup(app: &tauri::AppHandle) -> AppResult<Vec<RecoveryNotice>> {
     let paths = HealthPaths::from_app(app)?;
-    paths.create()?;
-    let paths = HealthPaths::new(fs::canonicalize(&paths.root)?);
-    let _transaction_lock = lock_transaction(&paths)?;
-    let Some(mut state) = read_startup_state(&paths)? else {
-        return Ok(());
-    };
-    let guardian_secret = read_guardian_secret(&paths)?;
-    verify_state_auth(&state, &guardian_secret)?;
-    validate_storage_scope(&paths.state, &state)?;
     let running_version = app.package_info().version.to_string();
+    record_startup_in_paths(&paths, &running_version)
+}
+
+pub(super) fn record_startup_in_paths(
+    initial_paths: &HealthPaths,
+    running_version: &str,
+) -> AppResult<Vec<RecoveryNotice>> {
+    initial_paths.create()?;
+    let paths = HealthPaths::new(fs::canonicalize(&initial_paths.root)?);
+    let _transaction_lock = lock_transaction(&paths)?;
+    let mut notices = Vec::new();
+    let Some(mut state) = read_startup_state_with_notices(&paths, &mut notices)? else {
+        return Ok(notices);
+    };
+    let guardian_secret = match read_guardian_secret(&paths) {
+        Ok(secret) => secret,
+        Err(error) if is_recoverable_secret_error(&error) => {
+            let recovery = recover_from_corrupt_state(&paths)?;
+            let message = format!(
+                "Quarantined update transaction after unreadable or corrupt transaction.key and rebuilt key: {error}"
+            );
+            log::warn!(
+                "Quarantined update transaction with corrupt key in {}: {error}",
+                recovery.display()
+            );
+            notices.push(RecoveryNotice {
+                resource: "update health transaction".to_owned(),
+                action: "quarantined".to_owned(),
+                path: recovery.to_string_lossy().into_owned(),
+                message,
+            });
+            return Ok(notices);
+        }
+        Err(error) => return Err(error),
+    };
+    if let Err(error) = verify_state_auth(&state, &guardian_secret) {
+        let recovery = recover_from_corrupt_state(&paths)?;
+        let message = format!(
+            "Quarantined update transaction after transaction.key authentication failed and rebuilt key: {error}"
+        );
+        log::warn!(
+            "Quarantined update transaction after key authentication failure in {}: {error}",
+            recovery.display()
+        );
+        notices.push(RecoveryNotice {
+            resource: "update health transaction".to_owned(),
+            action: "quarantined".to_owned(),
+            path: recovery.to_string_lossy().into_owned(),
+            message,
+        });
+        return Ok(notices);
+    }
+    validate_storage_scope(&paths.state, &state)?;
     match state.stage {
         HealthStage::Finalized | HealthStage::Aborted => {
             clean_terminal_transaction(&paths)?;
-            return Ok(());
+            return Ok(notices);
         }
         HealthStage::RolledBack | HealthStage::RollbackFailed
             if running_version == state.from_version =>
         {
             ensure_running_payload_matches(&state)?;
-            return Ok(());
+            return Ok(notices);
         }
         HealthStage::RolledBack => {
             return Err(AppError::new(
@@ -34,7 +78,7 @@ pub(crate) fn record_startup(app: &tauri::AppHandle) -> AppResult<()> {
             // the broken target version; clear the terminal rollback-failed
             // transaction so startup and future updates are not wedged.
             clean_terminal_transaction(&paths)?;
-            return Ok(());
+            return Ok(notices);
         }
         HealthStage::RollbackFailed => {
             return Err(AppError::new(
@@ -55,6 +99,30 @@ pub(crate) fn record_startup(app: &tauri::AppHandle) -> AppResult<()> {
                 "The previous update is still being rolled back",
             ));
         }
+        HealthStage::AwaitingHealth if running_version == state.from_version => {
+            let reason = format!(
+                "Aborted interrupted pre-install update transaction ({} -> {}) while running {}",
+                state.from_version, state.to_version, running_version
+            );
+            log::warn!("{reason}");
+            notices.push(RecoveryNotice {
+                resource: "update health transaction".to_owned(),
+                action: "aborted-pre-install".to_owned(),
+                path: paths.state.to_string_lossy().into_owned(),
+                message: reason.clone(),
+            });
+            let guardian_alive = state
+                .guardian_process_identity
+                .as_ref()
+                .is_some_and(is_same_process);
+            state.stage = HealthStage::Aborted;
+            state.error = Some(reason);
+            commit_state(&paths.state, &mut state, &guardian_secret)?;
+            if !guardian_alive {
+                clean_terminal_transaction(&paths)?;
+            }
+            return Ok(notices);
+        }
         HealthStage::AwaitingHealth | HealthStage::Started | HealthStage::Healthy => {}
     }
     ensure_running_payload_matches(&state)?;
@@ -64,7 +132,7 @@ pub(crate) fn record_startup(app: &tauri::AppHandle) -> AppResult<()> {
         if guardian_restarted {
             commit_state(&paths.state, &mut state, &guardian_secret)?;
         }
-        return Ok(());
+        return Ok(notices);
     }
     let allow_rebind = state
         .startup_process_identity
@@ -81,15 +149,16 @@ pub(crate) fn record_startup(app: &tauri::AppHandle) -> AppResult<()> {
     }
     let transitioned = transition_to_started(
         &mut state,
-        &running_version,
+        running_version,
         process_identity,
         unix_time_ms()?,
         allow_rebind,
     );
     if !transitioned && !guardian_restarted {
-        return Ok(());
+        return Ok(notices);
     }
-    commit_state(&paths.state, &mut state, &guardian_secret)
+    commit_state(&paths.state, &mut state, &guardian_secret)?;
+    Ok(notices)
 }
 
 pub(crate) fn mark_startup_healthy(app: &tauri::AppHandle) -> AppResult<bool> {
