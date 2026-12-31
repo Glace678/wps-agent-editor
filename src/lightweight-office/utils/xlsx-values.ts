@@ -1,4 +1,4 @@
-import ExcelJS from 'exceljs'
+import type ExcelJS from 'exceljs'
 import type { Cell as ExcelCell, CellErrorValue, RichText as ExcelRichText } from 'exceljs'
 import { update as formatFortuneValue } from '@fortune-sheet/core'
 import type { Cell } from '@fortune-sheet/core'
@@ -31,8 +31,11 @@ export function defaultDateNumFmt(serial: number): string {
   return Math.abs(serial - Math.trunc(serial)) > 1e-9 ? 'yyyy-mm-dd hh:mm:ss' : 'yyyy-mm-dd'
 }
 
-export function formatExcelDateSerial(serial: number, numFmt: string): string {
-  const effectiveFmt = !numFmt || numFmt === 'General' ? defaultDateNumFmt(serial) : numFmt
+export function formatExcelDateSerial(serial: number, numFmt?: string): string {
+  const trimmedFmt = numFmt?.trim()
+  const effectiveFmt = !trimmedFmt || trimmedFmt.toLowerCase() === 'general'
+    ? defaultDateNumFmt(serial)
+    : trimmedFmt
   try {
     return String(formatFortuneValue(effectiveFmt, serial))
   } catch {
@@ -51,44 +54,38 @@ export type FortuneCellWithCse = Cell & {
   cseArrayFormula?: CseArrayFormulaMeta
 }
 
-export type ExcelErrorToken =
-  | '#N/A'
-  | '#REF!'
-  | '#NAME?'
-  | '#DIV/0!'
-  | '#NULL!'
-  | '#VALUE!'
-  | '#NUM!'
-  | '#SPILL!'
-  | '#CALC!'
-  | '#FIELD!'
-  | '#CONNECT!'
-  | '#BLOCKED!'
-  | '#UNKNOWN!'
-  | '#GETTING_DATA'
+export const EXCEL_ERROR_TOKENS = [
+  '#N/A',
+  '#REF!',
+  '#NAME?',
+  '#DIV/0!',
+  '#NULL!',
+  '#VALUE!',
+  '#NUM!',
+  '#SPILL!',
+  '#CALC!',
+  '#FIELD!',
+  '#CONNECT!',
+  '#BLOCKED!',
+  '#UNKNOWN!',
+  '#GETTING_DATA',
+] as const
+
+export type ExcelErrorToken = (typeof EXCEL_ERROR_TOKENS)[number]
+
+const EXCEL_ERROR_TOKEN_SET: ReadonlySet<string> = new Set(EXCEL_ERROR_TOKENS)
+
+export function isExcelErrorString(value: unknown): value is ExcelErrorToken {
+  return typeof value === 'string' && EXCEL_ERROR_TOKEN_SET.has(value)
+}
 
 function excelErrorValue(value: unknown): CellErrorValue | undefined {
-  switch (value) {
-    case '#N/A':
-    case '#REF!':
-    case '#NAME?':
-    case '#DIV/0!':
-    case '#NULL!':
-    case '#VALUE!':
-    case '#NUM!':
-    case '#SPILL!':
-    case '#CALC!':
-    case '#FIELD!':
-    case '#CONNECT!':
-    case '#BLOCKED!':
-    case '#UNKNOWN!':
-    case '#GETTING_DATA':
-      // ExcelJS 4.4.0 runtime serializes and parses all Excel 365 error tokens
-      // as OOXML t="e", though its .d.ts only enumerates the 7 legacy tokens.
-      return { error: value } as CellErrorValue
-    default:
-      return undefined
+  if (isExcelErrorString(value)) {
+    // ExcelJS 4.4.0 runtime serializes and parses all Excel 365 error tokens
+    // as OOXML t="e", though its .d.ts only enumerates the 7 legacy tokens.
+    return { error: value } as CellErrorValue
   }
+  return undefined
 }
 
 function exportCellValue(cell: Cell): ExcelJS.CellFormulaValue['result'] {

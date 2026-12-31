@@ -2,6 +2,7 @@ import type { Sheet } from '@fortune-sheet/core'
 import { authoredCells } from './excel-cell-data'
 import { asArrayBuffer, checkWorkbookRenderBudget, ensureSheetId, validCellCoord } from './xlsx-coordinates'
 import { DEFAULT_SPREADSHEET_FONT, DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-defaults'
+import { formatExcelDateSerial, isExcelErrorString } from './xlsx-values'
 
 function decodeCsvBuffer(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer)
@@ -189,15 +190,38 @@ export function csvBufferToSheets(buffer: ArrayBuffer): Sheet[] {
   rows.forEach((row, rowIndex) => {
     maxColumns = Math.max(maxColumns, row.length)
     row.forEach((rawValue, columnIndex) => {
-      if (rawValue === '') return
+      if (rawValue === '') {
+        return
+      }
+      const trimmed = rawValue.trim()
+      if (isExcelErrorString(trimmed)) {
+        celldata.push({
+          r: rowIndex,
+          c: columnIndex,
+          v: {
+            v: trimmed,
+            m: trimmed,
+            ct: { fa: 'General', t: 'e' },
+            ff: DEFAULT_SPREADSHEET_FONT,
+            fs: DEFAULT_SPREADSHEET_FONT_SIZE,
+          },
+        })
+        return
+      }
       const value = normalizeCsvValue(rawValue)
+      let cellType: 'n' | 'b' | 'g' = 'g'
+      if (typeof value === 'number') {
+        cellType = 'n'
+      } else if (typeof value === 'boolean') {
+        cellType = 'b'
+      }
       celldata.push({
         r: rowIndex,
         c: columnIndex,
         v: {
           v: value,
           m: rawValue,
-          ct: { fa: 'General', t: typeof value === 'number' ? 'n' : typeof value === 'boolean' ? 'b' : 'g' },
+          ct: { fa: 'General', t: cellType },
           ff: DEFAULT_SPREADSHEET_FONT,
           fs: DEFAULT_SPREADSHEET_FONT_SIZE,
         },
@@ -239,7 +263,13 @@ export function sheetsToCsvBuffer(sheets: Sheet[]): ArrayBuffer {
       if (typeof entry.v.m === 'string' && entry.v.m.length > 0) {
         text = entry.v.m
       } else if (entry.v.v !== undefined && entry.v.v !== null) {
-        text = String(entry.v.v)
+        if (entry.v.ct?.t === 'd' && typeof entry.v.v === 'number' && Number.isFinite(entry.v.v)) {
+          text = formatExcelDateSerial(entry.v.v, entry.v.ct.fa)
+        } else if (typeof entry.v.v === 'boolean') {
+          text = entry.v.v ? 'TRUE' : 'FALSE'
+        } else {
+          text = String(entry.v.v)
+        }
       } else if (entry.v.ct?.t === 'inlineStr' && Array.isArray(entry.v.ct.s)) {
         text = entry.v.ct.s
           .map((run: { v?: unknown }) => (run && typeof run === 'object' ? String(run.v ?? '') : ''))
