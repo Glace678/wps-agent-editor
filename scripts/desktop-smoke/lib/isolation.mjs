@@ -41,39 +41,64 @@ export function normalizePathForComparison(filePath) {
 
 export function createScenarioIsolation(scenarioId, options = {}) {
   const safeId = sanitizeScenarioId(scenarioId)
+  const platform = options.platform ?? process.platform
   const baseTempDir = options.baseTempDir ? path.resolve(options.baseTempDir) : os.tmpdir()
+  const baseEnv = options.baseEnv ?? process.env
   fs.mkdirSync(baseTempDir, { recursive: true })
 
   const rootDir = fs.mkdtempSync(path.join(baseTempDir, `wae-desktop-smoke-${safeId}-`))
   const homeDir = path.join(rootDir, 'home')
-  const xdgDataHome = path.join(rootDir, 'xdg-data')
-  const xdgConfigHome = path.join(rootDir, 'xdg-config')
-  const xdgCacheHome = path.join(rootDir, 'xdg-cache')
   const workspaceDir = path.join(rootDir, 'workspace')
   const unauthorizedDir = path.join(rootDir, 'unauthorized')
-  const appDataV2Dir = path.join(xdgDataHome, APP_IDENTIFIER, 'v2')
+  const directories = [homeDir, workspaceDir, unauthorizedDir]
 
-  const directories = [
-    homeDir,
-    xdgDataHome,
-    xdgConfigHome,
-    xdgCacheHome,
-    workspaceDir,
-    unauthorizedDir,
-    appDataV2Dir,
-  ]
-  for (const dirPath of directories) {
-    fs.mkdirSync(dirPath, { recursive: true })
+  let xdgDataHome = null
+  let xdgConfigHome = null
+  let xdgCacheHome = null
+  let appDataDir = ''
+  const env = { ...baseEnv }
+
+  if (platform === 'linux') {
+    xdgDataHome = path.join(rootDir, 'xdg-data')
+    xdgConfigHome = path.join(rootDir, 'xdg-config')
+    xdgCacheHome = path.join(rootDir, 'xdg-cache')
+    appDataDir = path.join(xdgDataHome, APP_IDENTIFIER)
+    directories.push(xdgDataHome, xdgConfigHome, xdgCacheHome)
+    env.HOME = homeDir
+    env.XDG_DATA_HOME = xdgDataHome
+    env.XDG_CONFIG_HOME = xdgConfigHome
+    env.XDG_CACHE_HOME = xdgCacheHome
+    env.NO_AT_BRIDGE = '1'
+    env.WEBKIT_DISABLE_COMPOSITING_MODE = '1'
+  } else if (platform === 'win32') {
+    const appData = path.join(rootDir, 'AppData', 'Roaming')
+    const localAppData = path.join(rootDir, 'AppData', 'Local')
+    appDataDir = path.join(appData, APP_IDENTIFIER)
+    directories.push(appData, localAppData)
+    env.USERPROFILE = homeDir
+    env.APPDATA = appData
+    env.LOCALAPPDATA = localAppData
+  } else if (platform === 'darwin') {
+    const appSupport = path.join(homeDir, 'Library', 'Application Support')
+    const cachesDir = path.join(homeDir, 'Library', 'Caches')
+    appDataDir = path.join(appSupport, APP_IDENTIFIER)
+    directories.push(appSupport, cachesDir)
+    env.HOME = homeDir
+  } else {
+    xdgDataHome = path.join(rootDir, 'data')
+    appDataDir = path.join(xdgDataHome, APP_IDENTIFIER)
+    directories.push(xdgDataHome)
+    env.HOME = homeDir
+    env.XDG_DATA_HOME = xdgDataHome
   }
 
-  const env = {
-    ...process.env,
-    HOME: homeDir,
-    XDG_DATA_HOME: xdgDataHome,
-    XDG_CONFIG_HOME: xdgConfigHome,
-    XDG_CACHE_HOME: xdgCacheHome,
-    NO_AT_BRIDGE: '1',
-    WEBKIT_DISABLE_COMPOSITING_MODE: '1',
+  const appDataV2Dir = path.join(appDataDir, 'v2')
+  if (options.precreateV2Dir !== false) {
+    directories.push(appDataV2Dir)
+  }
+
+  for (const dirPath of directories) {
+    fs.mkdirSync(dirPath, { recursive: true })
   }
 
   function writeWorkspaceFixture(relativeName, content) {
@@ -107,11 +132,13 @@ export function createScenarioIsolation(scenarioId, options = {}) {
 
   return {
     scenarioId: safeId,
+    platform,
     rootDir,
     homeDir,
     xdgDataHome,
     xdgConfigHome,
     xdgCacheHome,
+    appDataDir,
     workspaceDir,
     unauthorizedDir,
     appDataV2Dir,
@@ -266,6 +293,59 @@ export function findResidualLockOrTempFiles(directories) {
   return residuals
 }
 
+export function validateProductionCsp(csp) {
+  const normalizedCsp = String(csp ?? '')
+  const requiredCspDirectives = [
+    "default-src 'self'",
+    "object-src 'none'",
+    "frame-src 'none'",
+    "connect-src 'self' ipc: http://ipc.localhost",
+  ]
+  for (const directive of requiredCspDirectives) {
+    if (!normalizedCsp.includes(directive)) {
+      throw new Error(`Production CSP missing required directive: ${directive}`)
+    }
+  }
+
+  const directives = normalizedCsp
+    .split(';')
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0)
+
+  let scriptSrcTokens = null
+  for (const segment of directives) {
+    const parts = segment.split(/\s+/).filter((token) => token.length > 0)
+    if (parts.length > 0 && parts[0].toLowerCase() === 'script-src') {
+      scriptSrcTokens = parts.slice(1)
+      break
+    }
+  }
+
+  if (!scriptSrcTokens || scriptSrcTokens.length === 0) {
+    throw new Error(`Production CSP missing required script-src directive: ${normalizedCsp}`)
+  }
+
+  for (const rawToken of scriptSrcTokens) {
+    const token = rawToken.toLowerCase()
+    if (token === "'unsafe-eval'" || token === 'unsafe-eval') {
+      throw new Error(`Production CSP script-src must not allow 'unsafe-eval': ${normalizedCsp}`)
+    }
+    if (token === "'unsafe-inline'" || token === 'unsafe-inline') {
+      throw new Error(`Production CSP script-src must not allow 'unsafe-inline': ${normalizedCsp}`)
+    }
+  }
+
+  const normalizedTokens = scriptSrcTokens.map((token) => token.toLowerCase())
+  if (!normalizedTokens.includes("'self'")) {
+    throw new Error(`Production CSP script-src must include 'self': ${normalizedCsp}`)
+  }
+
+  return {
+    csp: normalizedCsp,
+    scriptSrcTokens,
+  }
+}
+
 export function verifyProductionSecurityConfig(repoRoot) {
   const tauriConfigPath = path.join(repoRoot, 'src-tauri', 'tauri.conf.json')
   const capabilitiesPath = path.join(repoRoot, 'src-tauri', 'capabilities', 'main.json')
@@ -277,27 +357,7 @@ export function verifyProductionSecurityConfig(repoRoot) {
     throw new Error('Production security violation: app.withGlobalTauri must remain false')
   }
 
-  const csp = String(tauriConfig?.app?.security?.csp ?? '')
-  const requiredCspDirectives = [
-    "default-src 'self'",
-    "object-src 'none'",
-    "frame-src 'none'",
-    "connect-src 'self' ipc: http://ipc.localhost",
-  ]
-  for (const directive of requiredCspDirectives) {
-    if (!csp.includes(directive)) {
-      throw new Error(`Production CSP missing required directive: ${directive}`)
-    }
-  }
-  const scriptSrcMatch = /script-src\s+([^;]+)/.exec(csp)
-  if (!scriptSrcMatch || scriptSrcMatch[1].includes('unsafe-inline') || scriptSrcMatch[1].includes('unsafe-eval')) {
-    if (scriptSrcMatch && !scriptSrcMatch[1].includes("'wasm-unsafe-eval'")) {
-      throw new Error(`Production CSP script-src is unexpectedly relaxed: ${csp}`)
-    }
-    if (scriptSrcMatch && scriptSrcMatch[1].includes("'unsafe-inline'")) {
-      throw new Error(`Production CSP script-src must not allow unsafe-inline: ${csp}`)
-    }
-  }
+  const { csp } = validateProductionCsp(tauriConfig?.app?.security?.csp)
 
   if (capabilities?.local !== true) {
     throw new Error('Production capabilities violation: local must remain true')

@@ -3,10 +3,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  createScenarioIsolation,
   decodeWae1Envelope,
   encodeWae1Envelope,
+  validateProductionCsp,
   verifyProductionSecurityConfig,
 } from './lib/isolation.mjs'
+import { listScenarios } from './run-desktop-smoke.mjs'
 import { runRegisteredScenarios } from './run-scenarios.mjs'
 import {
   collectPendingRealDeviceChecks,
@@ -289,6 +292,63 @@ async function runVerification() {
 
   const securityConfig = verifyProductionSecurityConfig(REPO_ROOT)
   assert.equal(securityConfig.withGlobalTauri, false)
+
+  // Strict CSP token validation: 'wasm-unsafe-eval' must NOT mask 'unsafe-eval' or 'unsafe-inline'
+  const baseCsp = "default-src 'self'; object-src 'none'; frame-src 'none'; connect-src 'self' ipc: http://ipc.localhost"
+  assert.doesNotThrow(() => {
+    validateProductionCsp(`${baseCsp}; script-src 'self' 'wasm-unsafe-eval'`)
+  })
+  assert.throws(
+    () => validateProductionCsp(`${baseCsp}; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'`),
+    /must not allow 'unsafe-eval'/,
+  )
+  assert.throws(
+    () => validateProductionCsp(`${baseCsp}; script-src 'self' 'unsafe-eval'`),
+    /must not allow 'unsafe-eval'/,
+  )
+  assert.throws(
+    () => validateProductionCsp(`${baseCsp}; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'`),
+    /must not allow 'unsafe-inline'/,
+  )
+  assert.throws(
+    () => validateProductionCsp(baseCsp),
+    /missing required script-src directive/,
+  )
+
+  // Unified desktop-smoke registry must expose all 6 native scenarios
+  const unifiedIds = listScenarios().map((item) => item.name)
+  for (const expectedId of [
+    'container-startup',
+    'ipc-csp-menu',
+    'unsaved-close-guard',
+    'multi-window-path-locks',
+    'real-ime-composition',
+    'drag-drop-grant',
+  ]) {
+    assert.ok(unifiedIds.includes(expectedId), `Unified registry missing scenario: ${expectedId}`)
+  }
+
+  // Cross-platform scenario isolation layout checks
+  const winScenarioIso = createScenarioIsolation('win-layout-check', { platform: 'win32', baseEnv: {} })
+  try {
+    assert.ok(winScenarioIso.env.APPDATA.startsWith(winScenarioIso.rootDir))
+    assert.ok(winScenarioIso.env.LOCALAPPDATA.startsWith(winScenarioIso.rootDir))
+    assert.equal(winScenarioIso.env.XDG_DATA_HOME, undefined)
+    assert.equal(winScenarioIso.env.NO_AT_BRIDGE, undefined)
+    assert.ok(winScenarioIso.appDataV2Dir.includes(path.join('AppData', 'Roaming', 'com.officeagentic.editor', 'v2')))
+  } finally {
+    winScenarioIso.cleanup()
+  }
+
+  const macScenarioIso = createScenarioIsolation('mac-layout-check', { platform: 'darwin', baseEnv: {} })
+  try {
+    assert.ok(macScenarioIso.env.HOME.startsWith(macScenarioIso.rootDir))
+    assert.equal(macScenarioIso.env.XDG_DATA_HOME, undefined)
+    assert.equal(macScenarioIso.env.NO_AT_BRIDGE, undefined)
+    assert.ok(macScenarioIso.appDataV2Dir.includes(path.join('Library', 'Application Support', 'com.officeagentic.editor', 'v2')))
+  } finally {
+    macScenarioIso.cleanup()
+  }
 
   const samplePayload = Buffer.from([0x00, 0x01, 0x7f, 0x80, 0xff])
   const encoded = encodeWae1Envelope({ kind: 'verify' }, samplePayload)

@@ -7,6 +7,12 @@ import { setTimeout as delay } from 'node:timers/promises'
 
 export const REPORT_SCHEMA_VERSION = 1
 
+export const PROOF_LEVELS = Object.freeze({
+  NONE: 'none',
+  STARTUP_ONLY: 'startup-only',
+  IPC_VERIFIED: 'ipc-verified',
+})
+
 export const EXIT_CODES = Object.freeze({
   OK: 0,
   SCENARIO_FAILED: 1,
@@ -110,6 +116,43 @@ export function describePlatform(platform = process.platform, arch = process.arc
     displayMode,
     webviewEngine,
   }
+}
+
+/**
+ * Lists platforms not verified by the current host run, explicitly marked as
+ * pending so real-machine Windows WebView2 / macOS WKWebView results are never fabricated.
+ */
+export function buildUnverifiedPlatforms(platform = process.platform) {
+  const allTargets = [
+    {
+      nodePlatform: 'linux',
+      platform: 'linux',
+      webviewEngine: 'webkit2gtk',
+      reason: 'Linux WebKit2GTK real-container verification was not executed on this host.',
+    },
+    {
+      nodePlatform: 'win32',
+      platform: 'windows',
+      webviewEngine: 'webview2',
+      reason: 'Windows WebView2 real-machine verification has not been executed on this host.',
+    },
+    {
+      nodePlatform: 'darwin',
+      platform: 'macos',
+      webviewEngine: 'wkwebview',
+      reason: 'macOS WKWebView real-machine verification has not been executed on this host.',
+    },
+  ]
+
+  return allTargets
+    .filter((entry) => entry.nodePlatform !== platform)
+    .map((entry) => ({
+      platform: entry.platform,
+      webviewEngine: entry.webviewEngine,
+      status: 'pending',
+      verified: false,
+      reason: entry.reason,
+    }))
 }
 
 /**
@@ -291,7 +334,7 @@ export function buildLaunchSpec({
     }
   }
 
-  const displayMode = headless ? 'native-headless' : 'native-display'
+  const displayMode = platform === 'linux' ? 'x11-display' : 'native-display'
   return {
     command: binaryPath,
     args: [...appArgs],
@@ -471,6 +514,46 @@ export function extractDescendantTree(rootPid, processRows) {
 }
 
 /**
+ * Parses PowerShell `Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress`
+ * output into structured process rows matching parseUnixProcessTable.
+ */
+export function parseWindowsProcessTable(rawOutput) {
+  const trimmed = String(rawOutput || '').trim()
+  if (trimmed.length === 0) {
+    return []
+  }
+
+  let parsed
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    throw new Error(`Failed to parse Windows process table JSON: ${message}`)
+  }
+
+  const items = Array.isArray(parsed) ? parsed : [parsed]
+  const rows = []
+  for (const item of items) {
+    if (!item || typeof item !== 'object') {
+      continue
+    }
+    const pid = Number(item.ProcessId ?? item.processId ?? item.pid)
+    const ppid = Number(item.ParentProcessId ?? item.parentProcessId ?? item.ppid)
+    if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(ppid) || ppid < 0) {
+      continue
+    }
+    const command = typeof item.Name === 'string' && item.Name.trim().length > 0
+      ? item.Name.trim()
+      : String(item.command ?? 'unknown')
+    const rawArgs = typeof item.CommandLine === 'string' && item.CommandLine.trim().length > 0
+      ? item.CommandLine.trim()
+      : command
+    rows.push({ pid, ppid, command, args: rawArgs })
+  }
+  return rows
+}
+
+/**
  * Reads the live process table and returns the descendant tree for rootPid.
  */
 export function collectProcessTree(rootPid, { platform = process.platform, runPs = null } = {}) {
@@ -486,12 +569,43 @@ export function collectProcessTree(rootPid, { platform = process.platform, runPs
   }
 
   if (platform === 'win32') {
-    return {
-      rootPid,
-      observedAt,
-      processes: [],
-      webviewProcesses: [],
-      collectionError: null,
+    try {
+      const rawOutput = typeof runPs === 'function'
+        ? runPs()
+        : execFileSync(
+            'powershell.exe',
+            [
+              '-NoProfile',
+              '-NonInteractive',
+              '-Command',
+              'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress',
+            ],
+            {
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe'],
+              timeout: 5_000,
+              windowsHide: true,
+            },
+          )
+      const rows = parseWindowsProcessTable(rawOutput)
+      const processes = extractDescendantTree(rootPid, rows)
+      const webviewProcesses = processes.filter((proc) => proc.isWebView)
+      return {
+        rootPid,
+        observedAt,
+        processes,
+        webviewProcesses,
+        collectionError: null,
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      return {
+        rootPid,
+        observedAt,
+        processes: [],
+        webviewProcesses: [],
+        collectionError: message,
+      }
     }
   }
 
@@ -675,6 +789,7 @@ function inspectJsonArtifact(baseDir, fileName) {
       exists: false,
       validJson: false,
       bytes: 0,
+      mtimeMs: null,
       error: null,
     }
   }
@@ -687,6 +802,7 @@ function inspectJsonArtifact(baseDir, fileName) {
       exists: true,
       validJson: true,
       bytes: stats.size,
+      mtimeMs: stats.mtimeMs,
       error: null,
     }
   } catch (error) {
@@ -696,6 +812,7 @@ function inspectJsonArtifact(baseDir, fileName) {
       exists: true,
       validJson: false,
       bytes: stats.size,
+      mtimeMs: stats.mtimeMs,
       error: message,
     }
   }
@@ -711,17 +828,28 @@ function inspectDirectoryArtifact(baseDir, dirName) {
       exists: false,
       isDirectory: false,
       entryCount: 0,
+      mtimeMs: null,
+      latestEntryMtimeMs: null,
       error: null,
     }
   }
 
   try {
     const entries = readdirSync(fullPath)
+    let latestEntryMtimeMs = null
+    for (const entryName of entries) {
+      const entryStats = statSync(path.join(fullPath, entryName), { throwIfNoEntry: false })
+      if (entryStats && (latestEntryMtimeMs === null || entryStats.mtimeMs > latestEntryMtimeMs)) {
+        latestEntryMtimeMs = entryStats.mtimeMs
+      }
+    }
     return {
       relativePath,
       exists: true,
       isDirectory: true,
       entryCount: entries.length,
+      mtimeMs: stats.mtimeMs,
+      latestEntryMtimeMs,
       error: null,
     }
   } catch (error) {
@@ -731,18 +859,48 @@ function inspectDirectoryArtifact(baseDir, dirName) {
       exists: true,
       isDirectory: true,
       entryCount: 0,
+      mtimeMs: stats.mtimeMs,
+      latestEntryMtimeMs: null,
       error: message,
     }
   }
 }
 
+function collectOtherPersistedFileMtimes(appDataV2Dir, entries) {
+  const knownNames = new Set(['file-session.json', 'recent-files.json', 'file-history'])
+  const mtimes = []
+  for (const name of entries) {
+    if (knownNames.has(name)) {
+      continue
+    }
+    const entryStats = statSync(path.join(appDataV2Dir, name), { throwIfNoEntry: false })
+    if (entryStats && entryStats.isFile() && entryStats.size > 0) {
+      mtimes.push(entryStats.mtimeMs)
+    }
+  }
+  return mtimes
+}
+
 /**
- * Inspects the isolated app_data_dir/v2 directory to prove real Rust backend
- * participation (v2/file-session.json, v2/recent-files.json, v2/file-history).
+ * Inspects the isolated app_data_dir/v2 directory and optional real IPC receipt
+ * to prove genuine Rust backend participation.
+ *
+ * Refuses to pass on an empty or pre-created `v2/` directory alone: requires
+ * either a valid IPC receipt (`ipc-verified`) or valid persisted file writes
+ * (with timestamp advancement when `baselineTimestampMs` is provided, `startup-only`).
  */
-export function collectBackendProof(appDataV2Dir) {
+export function verifyBackendParticipation(
+  appDataV2Dir,
+  {
+    baselineTimestampMs = null,
+    existedBeforeLaunch = null,
+    ipcReceipt = null,
+    requireIpc = false,
+  } = {},
+) {
   const stats = statSync(appDataV2Dir, { throwIfNoEntry: false })
   const v2DirExists = Boolean(stats && stats.isDirectory())
+  const v2DirMtimeMs = v2DirExists ? stats.mtimeMs : null
 
   let entries = []
   if (v2DirExists) {
@@ -752,6 +910,7 @@ export function collectBackendProof(appDataV2Dir) {
   const fileSession = inspectJsonArtifact(appDataV2Dir, 'file-session.json')
   const recentFiles = inspectJsonArtifact(appDataV2Dir, 'recent-files.json')
   const fileHistory = inspectDirectoryArtifact(appDataV2Dir, 'file-history')
+  const otherFileMtimes = v2DirExists ? collectOtherPersistedFileMtimes(appDataV2Dir, entries) : []
 
   const invalidJsonArtifacts = []
   if (fileSession.exists && !fileSession.validJson) {
@@ -761,22 +920,73 @@ export function collectBackendProof(appDataV2Dir) {
     invalidJsonArtifacts.push(recentFiles.relativePath)
   }
 
-  const hasPersistedFiles = fileSession.exists
-    || recentFiles.exists
-    || fileHistory.exists
-    || entries.length > 0
+  const persistedMtimes = []
+  if (fileSession.exists && fileSession.validJson && fileSession.mtimeMs !== null) {
+    persistedMtimes.push(fileSession.mtimeMs)
+  }
+  if (recentFiles.exists && recentFiles.validJson && recentFiles.mtimeMs !== null) {
+    persistedMtimes.push(recentFiles.mtimeMs)
+  }
+  if (fileHistory.exists && fileHistory.isDirectory && fileHistory.entryCount > 0) {
+    if (fileHistory.latestEntryMtimeMs !== null) {
+      persistedMtimes.push(fileHistory.latestEntryMtimeMs)
+    } else if (fileHistory.mtimeMs !== null) {
+      persistedMtimes.push(fileHistory.mtimeMs)
+    }
+  }
+  for (const mtime of otherFileMtimes) {
+    persistedMtimes.push(mtime)
+  }
+
+  const hasPersistedFiles = persistedMtimes.length > 0
+  const hasBaseline = typeof baselineTimestampMs === 'number' && Number.isFinite(baselineTimestampMs)
+  const timestampThreshold = hasBaseline ? Math.floor(baselineTimestampMs) - 10 : null
+  const timestampAdvanced = hasBaseline
+    ? persistedMtimes.some((mtime) => mtime >= timestampThreshold)
+    : false
+  const hasValidIpcReceipt = Boolean(ipcReceipt && ipcReceipt.verified === true)
+
+  let proofLevel = PROOF_LEVELS.NONE
+  let verified = false
+  if (invalidJsonArtifacts.length === 0) {
+    if (hasValidIpcReceipt) {
+      proofLevel = PROOF_LEVELS.IPC_VERIFIED
+      verified = true
+    } else if (hasPersistedFiles && (!hasBaseline || timestampAdvanced)) {
+      proofLevel = PROOF_LEVELS.STARTUP_ONLY
+      verified = !requireIpc
+    }
+  }
 
   return {
     appDataV2Dir,
     v2DirExists,
+    v2DirMtimeMs,
+    existedBeforeLaunch,
     fileSession,
     recentFiles,
     fileHistory,
     entries,
     hasPersistedFiles,
-    verified: v2DirExists && invalidJsonArtifacts.length === 0,
+    timestampAdvanced,
+    ipcReceipt: hasValidIpcReceipt
+      ? {
+          verified: true,
+          source: typeof ipcReceipt.source === 'string' ? ipcReceipt.source : 'ipc',
+          detail: typeof ipcReceipt.detail === 'string' ? ipcReceipt.detail : '',
+        }
+      : null,
+    proofLevel,
+    verified,
     invalidJsonArtifacts,
   }
+}
+
+/**
+ * Backward-compatible alias for verifyBackendParticipation.
+ */
+export function collectBackendProof(appDataV2Dir, options = {}) {
+  return verifyBackendParticipation(appDataV2Dir, options)
 }
 
 /**
@@ -871,6 +1081,18 @@ export function validateSmokeReport(report) {
   }
   if (!Array.isArray(report.cspViolations)) {
     errors.push('cspViolations must be an array')
+  }
+  if (report.unverified_platforms !== undefined) {
+    if (!Array.isArray(report.unverified_platforms)) {
+      errors.push('unverified_platforms must be an array when present')
+    } else {
+      for (const item of report.unverified_platforms) {
+        if (!item || typeof item !== 'object' || typeof item.platform !== 'string' || item.status !== 'pending' || item.verified !== false) {
+          errors.push('each unverified_platforms entry must have platform (string), status === "pending", and verified === false')
+          break
+        }
+      }
+    }
   }
   if (typeof report.elapsedMs !== 'number' || !Number.isFinite(report.elapsedMs) || report.elapsedMs < 0) {
     errors.push('elapsedMs must be a non-negative finite number')

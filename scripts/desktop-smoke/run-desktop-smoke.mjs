@@ -1,27 +1,34 @@
 import { spawn } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import {
   buildLaunchSpec,
+  buildUnverifiedPlatforms,
   checkHostPrerequisites,
-  collectBackendProof,
   collectProcessTree,
+  commandExists,
   createIsolatedEnvironment,
   describePlatform,
   EXIT_CODES,
   extractCspViolations,
   loadTauriConfig,
+  PROOF_LEVELS,
   REPORT_SCHEMA_VERSION,
   resolveBinaryPath,
   resolveGitCommit,
   startProdRendererServer,
   terminateProcessTree,
   validateSmokeReport,
+  verifyBackendParticipation,
 } from './lib/container-driver.mjs'
+import { verifyProductionSecurityConfig } from './lib/isolation.mjs'
+import { createLinuxTauriHarness } from './lib/webdriver.mjs'
+import { ALL_EXTERNAL_SCENARIOS } from './scenarios/index.mjs'
 
 export const DEFAULT_SCENARIO = 'container-startup'
+export const ALL_SCENARIOS_TOKEN = 'all'
 const VALID_PROFILES = new Set(['release', 'debug', 'bundle'])
 const MAX_LOG_TAIL_CHARS = 8_192
 
@@ -35,27 +42,47 @@ export function registerScenario(definition) {
   if (!definition || typeof definition !== 'object') {
     throw new Error('Scenario definition must be an object')
   }
-  if (typeof definition.name !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(definition.name)) {
-    throw new Error(`Invalid scenario name: ${String(definition.name)}`)
+  const scenarioName = typeof definition.name === 'string' ? definition.name : definition.id
+  if (typeof scenarioName !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(scenarioName) || scenarioName === ALL_SCENARIOS_TOKEN) {
+    throw new Error(`Invalid scenario name: ${String(scenarioName)}`)
   }
   if (typeof definition.description !== 'string' || definition.description.trim().length === 0) {
-    throw new Error(`Scenario "${definition.name}" must provide a non-empty description`)
+    throw new Error(`Scenario "${scenarioName}" must provide a non-empty description`)
   }
-  if (typeof definition.evaluate !== 'function') {
-    throw new Error(`Scenario "${definition.name}" must provide an evaluate(context) function`)
+  const driver = typeof definition.driver === 'string' ? definition.driver : 'container-process'
+  if (driver === 'container-process') {
+    if (typeof definition.evaluate !== 'function') {
+      throw new Error(`Scenario "${scenarioName}" must provide an evaluate(context) function`)
+    }
+  } else if (typeof definition.run !== 'function') {
+    throw new Error(`Scenario "${scenarioName}" (driver=${driver}) must provide a run(...) function`)
   }
-  SCENARIO_REGISTRY.set(definition.name, {
-    name: definition.name,
+
+  SCENARIO_REGISTRY.set(scenarioName, {
+    name: scenarioName,
+    id: scenarioName,
+    driver,
+    prGroup: typeof definition.prGroup === 'string' ? definition.prGroup : null,
+    riskPriority: typeof definition.riskPriority === 'number' ? definition.riskPriority : null,
     description: definition.description.trim(),
     appArgs: Array.isArray(definition.appArgs) ? [...definition.appArgs] : [],
-    evaluate: definition.evaluate,
+    evaluate: typeof definition.evaluate === 'function' ? definition.evaluate : null,
+    run: typeof definition.run === 'function' ? definition.run : null,
+    pendingRealDeviceChecks: Array.isArray(definition.pendingRealDeviceChecks)
+      ? [...definition.pendingRealDeviceChecks]
+      : [],
   })
 }
 
 export function listScenarios() {
   return Array.from(SCENARIO_REGISTRY.values()).map((item) => ({
     name: item.name,
+    id: item.id,
+    driver: item.driver,
+    prGroup: item.prGroup,
+    riskPriority: item.riskPriority,
     description: item.description,
+    pendingRealDeviceChecks: item.pendingRealDeviceChecks,
   }))
 }
 
@@ -65,7 +92,10 @@ export function getScenario(name) {
 
 registerScenario({
   name: DEFAULT_SCENARIO,
-  description: 'Launches the real Tauri v2 container in an isolated data directory, verifies process survival, backend v2 persistence directory initialization, zero CSP violations, and clean teardown.',
+  driver: 'container-process',
+  prGroup: 'PR-0',
+  riskPriority: 0,
+  description: 'Launches the real Tauri v2 container in an isolated data directory, verifies process survival, real backend v2 persistence/IPC participation, zero CSP violations, and clean teardown.',
   appArgs: [],
   evaluate(context) {
     const failures = []
@@ -77,7 +107,8 @@ registerScenario({
     if (!context.backendProof.verified) {
       failures.push(
         `Backend proof failed for ${context.backendProof.appDataV2Dir} `
-        + `(v2DirExists=${context.backendProof.v2DirExists}, invalidJson=${JSON.stringify(context.backendProof.invalidJsonArtifacts)})`,
+        + `(proofLevel=${context.backendProof.proofLevel}, v2DirExists=${context.backendProof.v2DirExists}, `
+        + `hasPersistedFiles=${context.backendProof.hasPersistedFiles}, invalidJson=${JSON.stringify(context.backendProof.invalidJsonArtifacts)})`,
       )
     }
     if (context.cspViolations.length > 0) {
@@ -92,6 +123,18 @@ registerScenario({
     }
   },
 })
+
+for (const externalScenario of ALL_EXTERNAL_SCENARIOS) {
+  registerScenario({
+    name: externalScenario.id,
+    driver: externalScenario.driver,
+    prGroup: externalScenario.prGroup,
+    riskPriority: externalScenario.riskPriority,
+    description: externalScenario.description,
+    run: externalScenario.run,
+    pendingRealDeviceChecks: externalScenario.pendingRealDeviceChecks,
+  })
+}
 
 function parseBoundedInteger(rawValue, flagName, min, max) {
   if (typeof rawValue !== 'string' || !/^\d+$/.test(rawValue.trim())) {
@@ -115,8 +158,8 @@ function consumeFlagValue(argv, index, flagName) {
 /**
  * Parses and strictly validates CLI arguments for run-desktop-smoke.mjs.
  */
-export function parseSmokeArgs(argv, { platform = process.platform, env = process.env } = {}) {
-  const defaultHeadless = platform === 'linux' ? true : !env.DISPLAY
+export function parseSmokeArgs(argv, { platform = process.platform } = {}) {
+  const defaultHeadless = platform === 'linux'
   const options = {
     scenario: DEFAULT_SCENARIO,
     binary: '',
@@ -227,9 +270,9 @@ export function parseSmokeArgs(argv, { platform = process.platform, env = proces
   }
 
   if (!options.help && !options.listScenarios) {
-    if (!getScenario(options.scenario)) {
+    if (options.scenario !== ALL_SCENARIOS_TOKEN && !getScenario(options.scenario)) {
       const available = listScenarios().map((item) => item.name).join(', ')
-      throw new Error(`Unknown --scenario "${options.scenario}"; registered scenarios: ${available}`)
+      throw new Error(`Unknown --scenario "${options.scenario}"; registered scenarios: ${available}, ${ALL_SCENARIOS_TOKEN}`)
     }
     if (options.observeMs >= options.timeoutMs) {
       throw new Error(`--observe-ms (${options.observeMs}) must be smaller than --timeout-ms (${options.timeoutMs})`)
@@ -243,11 +286,14 @@ export function buildEmptyBackendProof(appDataV2Dir) {
   return {
     appDataV2Dir,
     v2DirExists: false,
+    v2DirMtimeMs: null,
+    existedBeforeLaunch: null,
     fileSession: {
       relativePath: 'v2/file-session.json',
       exists: false,
       validJson: false,
       bytes: 0,
+      mtimeMs: null,
       error: null,
     },
     recentFiles: {
@@ -255,6 +301,7 @@ export function buildEmptyBackendProof(appDataV2Dir) {
       exists: false,
       validJson: false,
       bytes: 0,
+      mtimeMs: null,
       error: null,
     },
     fileHistory: {
@@ -262,10 +309,15 @@ export function buildEmptyBackendProof(appDataV2Dir) {
       exists: false,
       isDirectory: false,
       entryCount: 0,
+      mtimeMs: null,
+      latestEntryMtimeMs: null,
       error: null,
     },
     entries: [],
     hasPersistedFiles: false,
+    timestampAdvanced: false,
+    ipcReceipt: null,
+    proofLevel: PROOF_LEVELS.NONE,
     verified: false,
     invalidJsonArtifacts: [],
   }
@@ -293,7 +345,7 @@ export function formatUsage() {
     'Usage: npm run test:desktop:smoke -- [options]',
     '',
     'Options:',
-    `  --scenario <name>        Scenario to run (default: ${DEFAULT_SCENARIO})`,
+    `  --scenario <name|all>    Scenario to run or "all" (default: ${DEFAULT_SCENARIO})`,
     '  --binary <path>          Explicit path to compiled office-agentic binary or AppRun',
     '  --profile <mode>         Build profile: release | debug | bundle (default: release)',
     '  --report <path>          Write JSON report to file path in addition to stdout',
@@ -303,58 +355,162 @@ export function formatUsage() {
     '  --headless               Force headless wrapper on Linux (dbus-run-session + xvfb-run)',
     '  --no-headless            Launch directly against existing desktop display',
     '  --keep-temp              Preserve isolated temp data directory after run',
-    '  --list-scenarios         Print registered scenarios as JSON and exit 0',
+    '  --list-scenarios         Print all registered scenarios as JSON and exit 0',
     '  --help, -h               Show this help message',
   ].join('\n')
 }
 
-/**
- * Executes a registered desktop container smoke scenario and returns { exitCode, report }.
- */
-export async function runDesktopSmoke(options, {
-  repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..'),
-  platform = process.platform,
-  arch = process.arch,
-  commandExistsFn = undefined,
-} = {}) {
-  const startedAt = Date.now()
-  const scenario = getScenario(options.scenario)
-  if (!scenario) {
-    throw new Error(`Unknown scenario: ${options.scenario}`)
+function checkScenarioPrerequisites({ scenario, platform, headless, binaryPath, commandExistsFn, webdriverHarness }) {
+  const checkFn = typeof commandExistsFn === 'function' ? commandExistsFn : commandExists
+  const base = checkHostPrerequisites({
+    platform,
+    headless,
+    binaryPath,
+    commandExistsFn: checkFn,
+  })
+  const missing = [...base.missing]
+  const diagnostics = [...base.diagnostics]
+
+  if (scenario.driver === 'webdriver' && !webdriverHarness) {
+    if (!checkFn('tauri-driver', platform)) {
+      missing.push('tauri-driver')
+      diagnostics.push('Missing required WebDriver dependency: tauri-driver (install via cargo install tauri-driver).')
+    }
   }
 
-  const tauriConfig = loadTauriConfig(repoRoot)
-  const commit = resolveGitCommit(repoRoot)
-  const binaryPath = resolveBinaryPath({
+  return {
+    ok: missing.length === 0,
+    missing,
+    diagnostics,
+  }
+}
+
+function buildMissingPrereqReport({
+  scenarioName,
+  platformInfo,
+  unverifiedPlatforms,
+  commit,
+  options,
+  binaryPath,
+  tauriConfig,
+  prerequisites,
+  pendingRealDeviceChecks,
+  startedAt,
+}) {
+  const emptyProof = buildEmptyBackendProof('<not-created>')
+  return {
+    schemaVersion: REPORT_SCHEMA_VERSION,
+    ok: false,
+    scenario: scenarioName,
+    platform: platformInfo,
+    unverified_platforms: unverifiedPlatforms,
+    pendingRealDeviceChecks,
+    commit,
+    buildProfile: options.profile,
+    binaryPath,
+    cspContract: {
+      source: 'src-tauri/tauri.conf.json',
+      sha256: tauriConfig.cspSha256,
+      enforcedVia: options.profile === 'debug' ? 'serve-prod-renderer' : 'embedded',
+    },
+    processTree: {
+      rootPid: null,
+      observedAt: new Date().toISOString(),
+      processes: [],
+      webviewProcesses: [],
+      residualPidsAfterTeardown: [],
+    },
+    backendProof: emptyProof,
+    backend_proof: emptyProof,
+    cspViolations: [],
+    elapsedMs: Date.now() - startedAt,
+    diagnostics: {
+      exitCode: EXIT_CODES.MISSING_PREREQUISITE,
+      signal: null,
+      missingPrerequisites: prerequisites.missing,
+      errors: prerequisites.diagnostics,
+      stdoutTail: '',
+      stderrTail: '',
+    },
+  }
+}
+
+async function runRuntimeSmokeScenario(scenario, options, ctx) {
+  const {
     repoRoot,
-    explicitBinary: options.binary,
-    profile: options.profile,
     platform,
-  })
-  const launchSpec = buildLaunchSpec({
-    platform,
-    headless: options.headless,
+    platformInfo,
+    unverifiedPlatforms,
+    commit,
     binaryPath,
-    appArgs: scenario.appArgs,
-  })
-  const platformInfo = describePlatform(platform, arch, launchSpec.displayMode)
+    tauriConfig,
+    startedAt,
+  } = ctx
 
-  const prereqArgs = {
+  const isolated = createIsolatedEnvironment({
     platform,
-    headless: options.headless,
-    binaryPath,
-  }
-  if (typeof commandExistsFn === 'function') {
-    prereqArgs.commandExistsFn = commandExistsFn
-  }
-  const prerequisites = checkHostPrerequisites(prereqArgs)
+    identifier: tauriConfig.identifier,
+  })
+  const existedBeforeLaunch = existsSync(isolated.appDataV2Dir)
+  const launchStartedAtMs = Date.now()
+  let stdoutTail = ''
+  let stderrTail = ''
+  let outcome = null
+  const errors = []
 
-  if (!prerequisites.ok) {
+  try {
+    outcome = await scenario.run({
+      repoRoot,
+      binaryPath,
+      platform,
+      headless: options.headless,
+      env: isolated.env,
+      timeoutMs: options.timeoutMs,
+    })
+    if (outcome?.containerRuntimeSmoke?.stdout) {
+      stdoutTail = appendBoundedLog(stdoutTail, outcome.containerRuntimeSmoke.stdout)
+    }
+    if (outcome?.containerRuntimeSmoke?.stderr) {
+      stderrTail = appendBoundedLog(stderrTail, outcome.containerRuntimeSmoke.stderr)
+    }
+  } catch (error) {
+    errors.push(error instanceof Error ? error.message : String(error))
+  }
+
+  try {
+    const runtimeVerified = Boolean(
+      outcome
+      && outcome.ok === true
+      && outcome.containerRuntimeSmoke
+      && outcome.containerRuntimeSmoke.dragDropSingleFileGrant === true,
+    )
+    const backendProof = verifyBackendParticipation(isolated.appDataV2Dir, {
+      baselineTimestampMs: launchStartedAtMs,
+      existedBeforeLaunch,
+      ipcReceipt: runtimeVerified
+        ? {
+            verified: true,
+            source: 'runtime-smoke',
+            detail: `dragDropSingleFileGrant=true (version=${outcome.containerRuntimeSmoke.packageVersion})`,
+          }
+        : null,
+    })
+    const cspViolations = extractCspViolations(`${stdoutTail}\n${stderrTail}`)
+    if (cspViolations.length > 0) {
+      errors.push(`Detected ${cspViolations.length} production CSP violation(s)`)
+    }
+    if (!backendProof.verified && errors.length === 0) {
+      errors.push(`Backend participation proof failed (proofLevel=${backendProof.proofLevel})`)
+    }
+    const ok = errors.length === 0 && backendProof.verified
+
     const report = {
       schemaVersion: REPORT_SCHEMA_VERSION,
-      ok: false,
+      ok,
       scenario: scenario.name,
       platform: platformInfo,
+      unverified_platforms: unverifiedPlatforms,
+      pendingRealDeviceChecks: scenario.pendingRealDeviceChecks,
       commit,
       buildProfile: options.profile,
       binaryPath,
@@ -370,26 +526,318 @@ export async function runDesktopSmoke(options, {
         webviewProcesses: [],
         residualPidsAfterTeardown: [],
       },
-      backendProof: buildEmptyBackendProof('<not-created>'),
-      cspViolations: [],
+      backendProof,
+      backend_proof: backendProof,
+      cspViolations,
+      scenarioOutcome: outcome,
       elapsedMs: Date.now() - startedAt,
       diagnostics: {
-        exitCode: EXIT_CODES.MISSING_PREREQUISITE,
+        exitCode: outcome?.containerRuntimeSmoke?.exitCode ?? (ok ? 0 : 1),
         signal: null,
-        missingPrerequisites: prerequisites.missing,
-        errors: prerequisites.diagnostics,
+        missingPrerequisites: [],
+        errors,
+        stdoutTail,
+        stderrTail,
+      },
+    }
+
+    const schemaCheck = validateSmokeReport(report)
+    if (!schemaCheck.valid) {
+      throw new Error(`Internal report schema violation: ${schemaCheck.errors.join('; ')}`)
+    }
+    return {
+      exitCode: ok ? EXIT_CODES.OK : EXIT_CODES.SCENARIO_FAILED,
+      report,
+    }
+  } finally {
+    if (!options.keepTemp) {
+      const cleanupResult = isolated.cleanup()
+      if (!cleanupResult.removed && cleanupResult.error) {
+        console.error(`[desktop-smoke] Failed to remove isolated temp directory ${isolated.rootDir}: ${cleanupResult.error}`)
+      }
+    }
+  }
+}
+
+async function runWebDriverScenario(scenario, options, ctx) {
+  const {
+    repoRoot,
+    platformInfo,
+    unverifiedPlatforms,
+    commit,
+    binaryPath,
+    tauriConfig,
+    startedAt,
+    webdriverHarness,
+  } = ctx
+
+  const harness = webdriverHarness ?? createLinuxTauriHarness({ binaryPath })
+  const errors = []
+  let outcome = null
+
+  try {
+    outcome = await scenario.run(harness, {
+      repoRoot,
+      keepTempDir: options.keepTemp === true,
+      timeoutMs: options.timeoutMs,
+    })
+  } catch (error) {
+    errors.push(error instanceof Error ? error.message : String(error))
+  }
+
+  const passed = errors.length === 0 && Boolean(outcome && outcome.status === 'passed')
+  const backendProof = verifyBackendParticipation('<webdriver-isolated-v2>', {
+    ipcReceipt: passed
+      ? {
+          verified: true,
+          source: harness.kind || 'webdriver',
+          detail: `scenario=${scenario.name} passed with ${Array.isArray(outcome?.assertions) ? outcome.assertions.length : 0} assertions`,
+        }
+      : null,
+  })
+  const ok = passed && backendProof.verified
+
+  const report = {
+    schemaVersion: REPORT_SCHEMA_VERSION,
+    ok,
+    scenario: scenario.name,
+    platform: platformInfo,
+    unverified_platforms: unverifiedPlatforms,
+    pendingRealDeviceChecks: scenario.pendingRealDeviceChecks,
+    commit,
+    buildProfile: options.profile,
+    binaryPath,
+    cspContract: {
+      source: 'src-tauri/tauri.conf.json',
+      sha256: tauriConfig.cspSha256,
+      enforcedVia: options.profile === 'debug' ? 'serve-prod-renderer' : 'embedded',
+    },
+    processTree: {
+      rootPid: null,
+      observedAt: new Date().toISOString(),
+      processes: [],
+      webviewProcesses: [],
+      residualPidsAfterTeardown: [],
+    },
+    backendProof,
+    backend_proof: backendProof,
+    cspViolations: [],
+    scenarioOutcome: outcome,
+    elapsedMs: Date.now() - startedAt,
+    diagnostics: {
+      exitCode: ok ? 0 : 1,
+      signal: null,
+      missingPrerequisites: [],
+      errors,
+      stdoutTail: '',
+      stderrTail: '',
+    },
+  }
+
+  const schemaCheck = validateSmokeReport(report)
+  if (!schemaCheck.valid) {
+    throw new Error(`Internal report schema violation: ${schemaCheck.errors.join('; ')}`)
+  }
+  return {
+    exitCode: ok ? EXIT_CODES.OK : EXIT_CODES.SCENARIO_FAILED,
+    report,
+  }
+}
+
+/**
+ * Executes a registered desktop container smoke scenario (or "all") and returns { exitCode, report }.
+ */
+export async function runDesktopSmoke(options, {
+  repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..'),
+  platform = process.platform,
+  arch = process.arch,
+  commandExistsFn = undefined,
+  webdriverHarness = null,
+} = {}) {
+  const startedAt = Date.now()
+
+  verifyProductionSecurityConfig(repoRoot)
+  const tauriConfig = loadTauriConfig(repoRoot)
+  const commit = resolveGitCommit(repoRoot)
+  const binaryPath = resolveBinaryPath({
+    repoRoot,
+    explicitBinary: options.binary,
+    profile: options.profile,
+    platform,
+  })
+  const unverifiedPlatforms = buildUnverifiedPlatforms(platform)
+
+  if (options.scenario === ALL_SCENARIOS_TOKEN) {
+    const scenariosToRun = Array.from(SCENARIO_REGISTRY.values())
+    const results = []
+    let worstExitCode = EXIT_CODES.OK
+    const aggregatedErrors = []
+    const allPending = []
+
+    for (const item of scenariosToRun) {
+      const subOptions = { ...options, scenario: item.name, report: '' }
+      const subRun = await runDesktopSmoke(subOptions, {
+        repoRoot,
+        platform,
+        arch,
+        commandExistsFn,
+        webdriverHarness,
+      })
+      results.push(subRun.report)
+      if (subRun.exitCode !== EXIT_CODES.OK) {
+        if (worstExitCode === EXIT_CODES.OK || subRun.exitCode === EXIT_CODES.MISSING_PREREQUISITE) {
+          worstExitCode = subRun.exitCode
+        }
+        aggregatedErrors.push(`${item.name}: exitCode=${subRun.exitCode}`)
+      }
+      for (const pending of item.pendingRealDeviceChecks) {
+        allPending.push({ scenarioId: item.name, ...pending })
+      }
+    }
+
+    const launchSpec = buildLaunchSpec({ platform, headless: options.headless, binaryPath, appArgs: [] })
+    const platformInfo = describePlatform(platform, arch, launchSpec.displayMode)
+    const allPassed = results.length > 0 && results.every((entry) => entry.ok === true)
+    const anyIpcVerified = results.some((entry) => entry.backendProof?.proofLevel === PROOF_LEVELS.IPC_VERIFIED)
+    let aggregateProofLevel = PROOF_LEVELS.NONE
+    if (allPassed) {
+      aggregateProofLevel = anyIpcVerified ? PROOF_LEVELS.IPC_VERIFIED : PROOF_LEVELS.STARTUP_ONLY
+    }
+    const aggregateProof = {
+      ...buildEmptyBackendProof('<multi-scenario>'),
+      proofLevel: aggregateProofLevel,
+      verified: allPassed,
+    }
+
+    const aggregateReport = {
+      schemaVersion: REPORT_SCHEMA_VERSION,
+      ok: allPassed,
+      scenario: ALL_SCENARIOS_TOKEN,
+      platform: platformInfo,
+      unverified_platforms: unverifiedPlatforms,
+      pendingRealDeviceChecks: allPending,
+      commit,
+      buildProfile: options.profile,
+      binaryPath,
+      cspContract: {
+        source: 'src-tauri/tauri.conf.json',
+        sha256: tauriConfig.cspSha256,
+        enforcedVia: options.profile === 'debug' ? 'serve-prod-renderer' : 'embedded',
+      },
+      processTree: {
+        rootPid: null,
+        observedAt: new Date().toISOString(),
+        processes: [],
+        webviewProcesses: [],
+        residualPidsAfterTeardown: [],
+      },
+      backendProof: aggregateProof,
+      backend_proof: aggregateProof,
+      cspViolations: results.flatMap((entry) => entry.cspViolations ?? []),
+      totalScenarios: results.length,
+      passedScenarios: results.filter((entry) => entry.ok === true).length,
+      failedScenarios: results.filter((entry) => entry.ok !== true).length,
+      results,
+      elapsedMs: Date.now() - startedAt,
+      diagnostics: {
+        exitCode: worstExitCode,
+        signal: null,
+        missingPrerequisites: Array.from(
+          new Set(results.flatMap((entry) => entry.diagnostics?.missingPrerequisites ?? [])),
+        ),
+        errors: aggregatedErrors,
         stdoutTail: '',
         stderrTail: '',
       },
     }
+
+    const schemaCheck = validateSmokeReport(aggregateReport)
+    if (!schemaCheck.valid) {
+      throw new Error(`Internal report schema violation: ${schemaCheck.errors.join('; ')}`)
+    }
+    writeReportIfRequested(options.report, aggregateReport)
+    return {
+      exitCode: allPassed ? EXIT_CODES.OK : worstExitCode,
+      report: aggregateReport,
+    }
+  }
+
+  const scenario = getScenario(options.scenario)
+  if (!scenario) {
+    throw new Error(`Unknown scenario: ${options.scenario}`)
+  }
+
+  const launchSpec = buildLaunchSpec({
+    platform,
+    headless: options.headless,
+    binaryPath,
+    appArgs: scenario.appArgs,
+  })
+  const platformInfo = describePlatform(platform, arch, launchSpec.displayMode)
+
+  const prerequisites = checkScenarioPrerequisites({
+    scenario,
+    platform,
+    headless: options.headless,
+    binaryPath,
+    commandExistsFn,
+    webdriverHarness,
+  })
+
+  if (!prerequisites.ok) {
+    const report = buildMissingPrereqReport({
+      scenarioName: scenario.name,
+      platformInfo,
+      unverifiedPlatforms,
+      commit,
+      options,
+      binaryPath,
+      tauriConfig,
+      prerequisites,
+      pendingRealDeviceChecks: scenario.pendingRealDeviceChecks,
+      startedAt,
+    })
     writeReportIfRequested(options.report, report)
     return { exitCode: EXIT_CODES.MISSING_PREREQUISITE, report }
+  }
+
+  if (scenario.driver === 'runtime-smoke') {
+    const outcome = await runRuntimeSmokeScenario(scenario, options, {
+      repoRoot,
+      platform,
+      platformInfo,
+      unverifiedPlatforms,
+      commit,
+      binaryPath,
+      tauriConfig,
+      startedAt,
+    })
+    writeReportIfRequested(options.report, outcome.report)
+    return outcome
+  }
+
+  if (scenario.driver === 'webdriver') {
+    const outcome = await runWebDriverScenario(scenario, options, {
+      repoRoot,
+      platform,
+      platformInfo,
+      unverifiedPlatforms,
+      commit,
+      binaryPath,
+      tauriConfig,
+      startedAt,
+      webdriverHarness,
+    })
+    writeReportIfRequested(options.report, outcome.report)
+    return outcome
   }
 
   const isolated = createIsolatedEnvironment({
     platform,
     identifier: tauriConfig.identifier,
   })
+  const existedBeforeLaunch = existsSync(isolated.appDataV2Dir)
+  const launchStartedAtMs = Date.now()
 
   let rendererServer = null
   let child = null
@@ -508,7 +956,10 @@ export async function runDesktopSmoke(options, {
       processSignal = settled.signal
     }
 
-    const backendProof = collectBackendProof(isolated.appDataV2Dir)
+    const backendProof = verifyBackendParticipation(isolated.appDataV2Dir, {
+      baselineTimestampMs: launchStartedAtMs,
+      existedBeforeLaunch,
+    })
     const cspViolations = extractCspViolations(combinedOutput)
     const evaluation = scenario.evaluate({
       exitedPrematurely,
@@ -528,6 +979,8 @@ export async function runDesktopSmoke(options, {
       ok,
       scenario: scenario.name,
       platform: platformInfo,
+      unverified_platforms: unverifiedPlatforms,
+      pendingRealDeviceChecks: scenario.pendingRealDeviceChecks,
       commit,
       buildProfile: options.profile,
       binaryPath,
@@ -544,6 +997,7 @@ export async function runDesktopSmoke(options, {
         residualPidsAfterTeardown: teardown.residualPids,
       },
       backendProof,
+      backend_proof: backendProof,
       cspViolations,
       elapsedMs: Date.now() - startedAt,
       diagnostics: {
