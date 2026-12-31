@@ -292,7 +292,9 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('if (!numberingProperties?.numId || Number(numberingProperties.numId) === 0) return false;')
+      && source.includes('if (numberingProps && numberingProps.numId != null && Number(numberingProps.numId) !== 0)'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -398,7 +400,10 @@ for (const chunk of converterChunks) {
       && source.includes('__superdoc_hydrated_blob_registry__')
       && source.includes('#appendXml(node, out, insideDeletion = false, isRoot = false)')
       && source.includes('this._transientExportMedia = transientMedia;')
-      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);'),
+      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);')
+      && source.includes('function hasActiveNumberingProperties(numberingProperties)')
+      && source.includes('function styleInheritsActiveNumbering(editor, styleId)')
+      && source.includes('if (numId != null && numId !== 0) return true;'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
