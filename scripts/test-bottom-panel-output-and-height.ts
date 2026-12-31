@@ -109,10 +109,10 @@ Object.defineProperty(dom.window, 'innerHeight', { value: 1000, configurable: tr
 
 async function main() {
   const panelStoreMod = await import('../src/stores/panel.store')
-  const bottomPanelPath = '../src/components/layout/BottomPanel'
+  const bottomPanelBodyPath = '../src/components/layout/BottomPanelBody'
   const tooltipPath = '../src/components/ui/tooltip'
-  const bottomPanelMod = (await import(bottomPanelPath)) as {
-    BottomPanel: React.ComponentType
+  const bottomPanelBodyMod = (await import(bottomPanelBodyPath)) as {
+    BottomPanelBody: React.ComponentType
   }
   const tooltipMod = (await import(tooltipPath)) as {
     TooltipProvider: React.ComponentType<{ children?: React.ReactNode }>
@@ -122,7 +122,7 @@ async function main() {
   const { clampHeight } = panelStoreMod as typeof panelStoreMod & {
     clampHeight?: (height: number, viewportHeight?: number) => number
   }
-  const { BottomPanel } = bottomPanelMod
+  const { BottomPanelBody } = bottomPanelBodyMod
   const { TooltipProvider } = tooltipMod
 
   // =========================================================================
@@ -179,7 +179,7 @@ async function main() {
       React.createElement(
         TooltipProvider,
         null,
-        React.createElement(BottomPanel),
+        React.createElement(BottomPanelBody),
       ),
     )
   })

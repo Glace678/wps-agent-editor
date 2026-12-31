@@ -17,7 +17,7 @@ import { useFileStore } from '@/stores/file.store'
 import { FileIcon } from './FileIcon'
 import { FILE_LIST_ROW_HOVER_BORDER } from './file-list-row-styles'
 import { isOpenInEditor, resolveFileMutationErrorKey } from './file-mutation-guard'
-import { RecentFileContextMenu, type RecentFileMenuAction } from './RecentFileContextMenu'
+import type { RecentFileMenuAction } from './RecentFileContextMenu'
 import type { FileStatInfo, RecentFile } from '@/types/file'
 import { createAgentAttachment, writeAgentAttachmentDragData } from '@/lib/agent-attachments'
 import { cancelHoverEditorPreload, scheduleHoverEditorPreload } from '@/lightweight-office/utils/editor-preload'
@@ -35,6 +35,24 @@ function loadRecentFileDialogs(): Promise<RecentFileDialogsModule> {
   }
   return recentFileDialogsPromise
 }
+
+type RecentFileContextMenuModule = typeof import('./RecentFileContextMenu')
+
+let recentFileContextMenuPromise: Promise<RecentFileContextMenuModule> | null = null
+
+function loadRecentFileContextMenu(): Promise<RecentFileContextMenuModule> {
+  if (!recentFileContextMenuPromise) {
+    recentFileContextMenuPromise = import('./RecentFileContextMenu').catch((error: unknown) => {
+      recentFileContextMenuPromise = null
+      throw error
+    })
+  }
+  return recentFileContextMenuPromise
+}
+
+const RecentFileContextMenu = lazy(() =>
+  loadRecentFileContextMenu().then((mod) => ({ default: mod.RecentFileContextMenu })),
+)
 
 const ConfirmDialog = lazy(() => loadRecentFileDialogs().then((mod) => ({ default: mod.ConfirmDialog })))
 const FileInfoDialog = lazy(() => loadRecentFileDialogs().then((mod) => ({ default: mod.FileInfoDialog })))
@@ -466,12 +484,14 @@ export const RecentFiles = memo(function RecentFiles({
       ))}
 
       {menu && (
-        <RecentFileContextMenu
-          x={menu.x}
-          y={menu.y}
-          onAction={(action) => void handleAction(menu.file, action)}
-          onClose={() => setMenu(null)}
-        />
+        <Suspense fallback={null}>
+          <RecentFileContextMenu
+            x={menu.x}
+            y={menu.y}
+            onAction={(action) => void handleAction(menu.file, action)}
+            onClose={() => setMenu(null)}
+          />
+        </Suspense>
       )}
 
       {dialog !== null && (
