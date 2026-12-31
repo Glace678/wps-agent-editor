@@ -355,10 +355,15 @@ export default function App() {
         activeFile: null,
       }
       const onIncomingFiles = () => {
-        // #5: before hydrate, draining here races loadSession — the opened
-        // file would be clobbered by the stale openFiles from disk. The
-        // native one-shot queue retains the paths; the drain after hydrate
-        // consumes them. Only drain immediately once hydration finished.
+        // If startup drain is already running, request another pass so files
+        // arriving mid-drain are not missed before `startupHydrated` flips.
+        if (drainingStartupFiles) {
+          pendingStartupDrain = true
+          return
+        }
+        // #5: before startup drain + hydrate complete, the native one-shot queue
+        // retains the paths and `restoreStartupFileSession` will consume them.
+        // Only start a new drain immediately once hydration finished.
         if (!startupHydrated) return
         void drainStartupFiles().catch((error) => {
           console.error('[startup-files] Failed to consume additional files', error)

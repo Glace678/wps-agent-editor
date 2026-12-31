@@ -720,6 +720,209 @@ await flushFileSession()
     false,
     'TextEditor.tsx must not write legacy notepad-last-file',
   )
+
+  // (g) F4 regression: explicit startup file /new.docx must be drained before
+  // hydration so persisted /old.docx is never preloaded or mounted during the async gap.
+  resetStoresForStartup()
+  {
+    const timeline: string[] = []
+    const drainGate = createDeferred<void>()
+    let editorRestoreRan = false
+    const unsubEditor = useEditorStore.subscribe((state, prev) => {
+      if (state.currentFile !== prev.currentFile && state.currentFile) {
+        timeline.push(`editor:setCurrentFile(${state.currentFile})`)
+      }
+    })
+    const unsubSession = useFileSessionStore.subscribe((state) => {
+      // Mirrors LightweightDocumentEditor's sessionHydrated useEffect:
+      // as soon as hydrated flips true, it activates currentPath ?? activeFile.
+      if (!state.hydrated || editorRestoreRan) return
+      editorRestoreRan = true
+      const currentPath = useEditorStore.getState().currentFile
+      const targetPath = currentPath ?? state.activeFile ?? state.openFiles.at(-1) ?? null
+      if (targetPath) {
+        timeline.push(`editor:preloadEditor(${targetPath})`)
+      }
+      if (targetPath && currentPath !== targetPath) {
+        useEditorStore.getState().setCurrentFile(targetPath)
+      }
+    })
+
+    try {
+      let hydratedCallbackCount = 0
+      const restorePromise = restoreStartupFileSession({
+        restoredSession: {
+          mainDirectory: '/workspace',
+          currentDirectory: '/workspace',
+          recentDirectories: ['/workspace'],
+          openFiles: ['/old.docx'],
+          activeFile: '/old.docx',
+        },
+        restoreDocuments: true,
+        drainStartupFiles: async () => {
+          await drainGate.promise
+          useEditorStore.getState().setCurrentFile('/new.docx')
+          return 1
+        },
+        preloadEditor: (filePath) => {
+          timeline.push(`startup:preloadEditor(${filePath})`)
+        },
+        onHydrated: () => {
+          hydratedCallbackCount += 1
+        },
+        storage: createMemoryStorage({}),
+      })
+
+      // Flush microtasks while drainStartupFiles is still pending:
+      // session must NOT be hydrated yet and /old.docx must NOT be touched.
+      await Promise.resolve()
+      await Promise.resolve()
+      assert.equal(useFileSessionStore.getState().hydrated, false, 'Session must wait for drainStartupFiles before hydrating')
+      assert.equal(timeline.length, 0, 'Old activeFile must not be preloaded or opened before startup drain finishes')
+
+      drainGate.resolve()
+      await restorePromise
+
+      assert.equal(hydratedCallbackCount, 1)
+      assert.equal(useFileSessionStore.getState().hydrated, true)
+      assert.equal(useEditorStore.getState().currentFile, '/new.docx')
+      assert.equal(useFileSessionStore.getState().activeFile, '/new.docx')
+      assert.deepEqual(useFileSessionStore.getState().openFiles, ['/old.docx', '/new.docx'])
+      assert.equal(useFileSessionStore.getState().mainDirectory, '/workspace')
+      assert.equal(
+        timeline.includes('startup:preloadEditor(/old.docx)'),
+        false,
+        `Timeline must not preload /old.docx: ${JSON.stringify(timeline)}`,
+      )
+      assert.equal(
+        timeline.includes('editor:preloadEditor(/old.docx)'),
+        false,
+        `Editor must not preload /old.docx: ${JSON.stringify(timeline)}`,
+      )
+      assert.equal(
+        timeline.includes('editor:setCurrentFile(/old.docx)'),
+        false,
+        `Timeline must not open /old.docx: ${JSON.stringify(timeline)}`,
+      )
+      assert.equal(
+        timeline.includes('startup:preloadEditor(/new.docx)'),
+        true,
+        `Timeline should preload /new.docx: ${JSON.stringify(timeline)}`,
+      )
+      assert.equal(
+        timeline.includes('editor:setCurrentFile(/new.docx)'),
+        true,
+        `Timeline should open /new.docx: ${JSON.stringify(timeline)}`,
+      )
+    } finally {
+      unsubEditor()
+      unsubSession()
+    }
+  }
+
+  // (h) Explicit startup file with restoreDocuments === false preserves directories,
+  // drops old openFiles, and opens only the explicit startup file.
+  resetStoresForStartup()
+  {
+    const preloaded: string[] = []
+    await restoreStartupFileSession({
+      restoredSession: {
+        mainDirectory: '/workspace',
+        currentDirectory: '/workspace',
+        recentDirectories: ['/workspace'],
+        openFiles: ['/old.docx'],
+        activeFile: '/old.docx',
+      },
+      restoreDocuments: false,
+      drainStartupFiles: async () => {
+        useEditorStore.getState().setCurrentFile('/new.docx')
+        return 1
+      },
+      preloadEditor: (filePath) => preloaded.push(filePath),
+      storage: createMemoryStorage({}),
+    })
+    assert.deepEqual(preloaded, ['/new.docx'])
+    assert.equal(useEditorStore.getState().currentFile, '/new.docx')
+    assert.deepEqual(useFileSessionStore.getState().openFiles, ['/new.docx'])
+    assert.equal(useFileSessionStore.getState().activeFile, '/new.docx')
+    assert.equal(useFileSessionStore.getState().mainDirectory, '/workspace')
+    assert.equal(useFileSessionStore.getState().hydrated, true)
+  }
+
+  // (i) When drainStartupFiles() rejects, restoreStartupFileSession logs the error
+  // and safely degrades to hydrating the persisted session so the editor never hangs.
+  resetStoresForStartup()
+  {
+    const originalError = console.error
+    const loggedErrors: unknown[][] = []
+    console.error = (...args: unknown[]) => {
+      loggedErrors.push(args)
+    }
+    const preloaded: string[] = []
+    let hydratedCallbackCount = 0
+    try {
+      await restoreStartupFileSession({
+        restoredSession: {
+          mainDirectory: '/workspace',
+          currentDirectory: '/workspace',
+          recentDirectories: ['/workspace'],
+          openFiles: ['/old.docx'],
+          activeFile: '/old.docx',
+        },
+        restoreDocuments: true,
+        drainStartupFiles: async () => {
+          throw new Error('simulated startup queue IPC failure')
+        },
+        preloadEditor: (filePath) => preloaded.push(filePath),
+        onHydrated: () => {
+          hydratedCallbackCount += 1
+        },
+        storage: createMemoryStorage({}),
+      })
+      assert.equal(loggedErrors.length, 1, 'drainStartupFiles failure must be logged')
+      assert.equal(hydratedCallbackCount, 1, 'onHydrated must still be called when drainStartupFiles fails')
+      assert.equal(useFileSessionStore.getState().hydrated, true, 'sessionHydrated must still become true')
+      assert.deepEqual(preloaded, ['/old.docx'])
+      assert.equal(useFileSessionStore.getState().activeFile, '/old.docx')
+      assert.deepEqual(useFileSessionStore.getState().openFiles, ['/old.docx'])
+      assert.equal(useEditorStore.getState().currentFile, '/old.docx')
+    } finally {
+      console.error = originalError
+    }
+  }
+
+  // (j) Disposing while drainStartupFiles() is in flight must not hydrate or write stores.
+  resetStoresForStartup()
+  {
+    const drainGate = createDeferred<number>()
+    let disposed = false
+    const preloaded: string[] = []
+    let hydratedCallbackCount = 0
+    const restorePromise = restoreStartupFileSession({
+      restoredSession: {
+        mainDirectory: '/workspace',
+        currentDirectory: '/workspace',
+        recentDirectories: ['/workspace'],
+        openFiles: ['/old.docx'],
+        activeFile: '/old.docx',
+      },
+      restoreDocuments: true,
+      drainStartupFiles: () => drainGate.promise,
+      preloadEditor: (filePath) => preloaded.push(filePath),
+      onHydrated: () => {
+        hydratedCallbackCount += 1
+      },
+      isDisposed: () => disposed,
+      storage: createMemoryStorage({}),
+    })
+    disposed = true
+    drainGate.resolve(0)
+    await restorePromise
+    assert.equal(useFileSessionStore.getState().hydrated, false)
+    assert.equal(hydratedCallbackCount, 0)
+    assert.deepEqual(preloaded, [])
+    assert.equal(useEditorStore.getState().currentFile, null)
+  }
 }
 
 console.log('PASS  file session hydration, directory history, tab order, active file, close-time session flush, quit-abort cancelQuit coordination, deferred navigation, draft-probe identity, and startup session isolation')
