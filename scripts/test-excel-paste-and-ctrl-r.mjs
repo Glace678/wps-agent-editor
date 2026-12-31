@@ -466,7 +466,7 @@ test('@fortune-sheet/react Workbook.onPaste parses HTML once and expands both ro
     assert.match(src, /var colToBeAdded = pasteCols \+ range\[0\]\.column\[0\] - curCols;/)
     assert.match(src, /type:\s*"column"/)
     assert.match(src, /handlePaste\(draftCtx,\s*e,\s*parsedEle\)/)
-    const onPasteMatch = src.match(/var onPaste = (?:React\.)?useCallback\(function \(e\) \{\s*var _document\$activeEleme;[\s\S]*?\}, \[context, setContextWithProduce\]\);/)
+    const onPasteMatch = src.match(/var onPaste = (?:React\.)?useCallback\(function \(e\) \{\s*var _document\$activeEleme;[\s\S]*?\}, \[setContextWithProduce\]\);/)
     assert.ok(onPasteMatch, `expected Workbook.onPaste in ${file}`)
     const produceCalls = onPasteMatch[0].match(/setContextWithProduce\(/g) || []
     assert.equal(produceCalls.length, 1, `expected single setContextWithProduce transaction in ${file}, found ${produceCalls.length}`)
