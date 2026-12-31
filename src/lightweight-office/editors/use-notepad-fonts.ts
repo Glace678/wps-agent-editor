@@ -5,6 +5,9 @@ import { createFallbackSystemFontFaces, getSystemFontFamilyNames, loadSystemFont
 import { notepadFaceValue, preferredNotepadFace, type NotepadFace } from './text-editor/font-choice'
 import { readNumberSetting } from './text-editor/settings'
 
+export const MIN_FONT_SIZE = 8
+export const MAX_FONT_SIZE = 72
+
 function readFace(): NotepadFace {
   const style = safeStorage.get('notepad-font-style')
   return {
@@ -25,7 +28,9 @@ function persistFace(face: NotepadFace) {
 export function useNotepadFonts(language: LanguageCode) {
   const [fontFamily, setFamily] = useState(() => safeStorage.get('notepad-font-family') || 'Consolas')
   const [face, setFace] = useState(readFace)
-  const [fontSize, setSize] = useState(() => readNumberSetting('notepad-font-size', 11))
+  const [fontSize, setSize] = useState(() =>
+    readNumberSetting('notepad-font-size', 11, { min: MIN_FONT_SIZE, max: MAX_FONT_SIZE }),
+  )
   const notepadFontSizeRef = useRef(fontSize)
   const [fontSizeInput, setSizeInput] = useState(() => String(fontSize))
   const [systemFontFaces, setFaces] = useState(() => createFallbackSystemFontFaces(language))
@@ -77,7 +82,7 @@ export function useNotepadFonts(language: LanguageCode) {
   function onFontSizeChange(value: string) {
     setSizeInput(value)
     const size = Number(value)
-    if (!Number.isFinite(size) || size < 8 || size > 72) return
+    if (!Number.isFinite(size) || size < MIN_FONT_SIZE || size > MAX_FONT_SIZE) return
     setSize(size)
     safeStorage.set('notepad-font-size', String(size))
   }
