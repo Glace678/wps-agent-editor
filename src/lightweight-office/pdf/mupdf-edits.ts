@@ -14,9 +14,9 @@ import { DEFAULT_MAX_JOURNAL_STEPS, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, sanitizeH
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { detectImageMime } from './pdf-image-header'
 import { PdfWorkerError, mupdf, trimStore, type OpenDocumentState } from './mupdf-engine'
-import { denormalizeQuad, denormalizeRect, getPageRotation, normalizePdfRotation, pageBounds } from './mupdf-geometry'
+import { denormalizeQuad, denormalizeRect, normalizePdfRotation, pageBounds } from './mupdf-geometry'
 import { checkpointDocumentJournal, findAnnotationOnPage, findEditableAnnotation, getJournalStepCount, invalidateAnnotationIndex, isAnnotationIndexReady, readWaeRecord, writeMetadata } from './mupdf-annotations'
-import { applyStampAppearance, applyTextAppearance, updateStampAppearanceRect, updateTextAppearanceRect } from './mupdf-appearance'
+import { applyStampAppearance, applyTextAppearance, updateStampAppearanceRect } from './mupdf-appearance'
 import { collectWaeAnnotationIds, graftPagesWithAnnotations } from './mupdf-graft'
 import { removeTargetedPageImage } from './mupdf-image-delete'
 
@@ -413,19 +413,13 @@ export function updateAnnotationGeometry(
   if (!located) throw new PdfWorkerError('annotation-not-found', 'The annotation no longer exists')
   try {
     if (record.type === 'text') {
-      const pageRotation = getPageRotation(located.page)
-      const existing = record.appearanceRotation === undefined
-        ? readWaeRecord(located.page, located.pageIndex, located.annotation, false)
-        : null
-      const appearanceRotation = record.appearanceRotation ?? existing?.appearanceRotation ?? pageRotation
-      if (appearanceRotation !== pageRotation) {
-        updateTextAppearanceRect(state, located.page, located.annotation, {
-          ...record,
-          appearanceRotation,
-        })
-      } else {
-        applyTextAppearance(state, located.page, located.annotation, record)
-      }
+      const resolved = resolveExistingTextAppearanceRotation(
+        located.page,
+        located.pageIndex,
+        located.annotation,
+        record,
+      )
+      applyTextAppearance(state, located.page, located.annotation, resolved)
     } else if (record.type === 'image') {
       updateStampAppearanceRect(state, located.page, located.annotation, record)
     } else if (located.annotation.hasRect()) {
