@@ -33,7 +33,6 @@ import { tabIndexByOffset } from './document-tabs'
 
 export { canSaveAsToPath }
 import { DocumentTabBar } from './components/DocumentTabBar'
-import { SaveConfirmDialog } from './components/SaveConfirmDialog'
 import { registerCloseGuardHandler } from '@/lib/close-guard'
 import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
 import { invokeDocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
@@ -143,6 +142,24 @@ const PresentationViewer = lazy(async () => {
   const module = await import('./editors/PresentationViewer')
   return { default: module.PresentationViewer }
 })
+
+type SaveConfirmDialogModule = typeof import('./components/SaveConfirmDialog')
+
+let saveConfirmDialogPromise: Promise<SaveConfirmDialogModule> | null = null
+
+function loadSaveConfirmDialog(): Promise<SaveConfirmDialogModule> {
+  if (!saveConfirmDialogPromise) {
+    saveConfirmDialogPromise = import('./components/SaveConfirmDialog').catch((error: unknown) => {
+      saveConfirmDialogPromise = null
+      throw error
+    })
+  }
+  return saveConfirmDialogPromise
+}
+
+const SaveConfirmDialog = lazy(() =>
+  loadSaveConfirmDialog().then((mod) => ({ default: mod.SaveConfirmDialog })),
+)
 
 interface TabItem {
   id: string
@@ -1428,59 +1445,61 @@ export function LightweightDocumentEditor() {
       {shortcutSettingsOpen && (
         <ShortcutSettingsModal onClose={() => setShortcutSettingsOpen(false)} />
       )}
-      {savePromptTab && (
-        <SaveConfirmDialog
-          key={savePromptTab.id}
-          isOpen
-          fileName={savePromptTab.name}
-          filePath={savePromptTab.path}
-          onSave={handleDialogSave}
-          onDontSave={handleDialogDontSave}
-          onCancel={handleDialogCancel}
-        />
-      )}
-      {navigationPrompt && (
-        <SaveConfirmDialog
-          key={navigationPrompt.tab.id}
-          isOpen
-          fileName={navigationPrompt.tab.name}
-          filePath={navigationPrompt.tab.path}
-          onSave={saveBeforeNavigate}
-          onDontSave={discardBeforeNavigate}
-          onCancel={clearNavigationPrompt}
-        />
-      )}
-      {guardPromptTab && (
-        <SaveConfirmDialog
-          key={guardPromptTab.id}
-          isOpen
-          fileName={guardPromptTab.name}
-          filePath={guardPromptTab.path}
-          onSave={handleGuardSave}
-          onDontSave={handleGuardDontSave}
-          onCancel={handleGuardCancel}
-        />
-      )}
-      {conflictPrompt && (
-        <SaveConfirmDialog
-          key={`conflict:${conflictPrompt.filePath}`}
-          isOpen
-          fileName={conflictPrompt.fileName}
-          filePath={conflictPrompt.filePath}
-          onSave={() => finishConflictPrompt('overwrite')}
-          onDontSave={() => finishConflictPrompt('save-as')}
-          onCancel={() => finishConflictPrompt('cancel')}
-          customDialog={{
-            title: t('appShell.saveConflictTitle'),
-            message: t('appShell.saveConflictMessage', { name: conflictPrompt.fileName }),
-            primaryText: t('appShell.saveConflictOverwrite'),
-            secondaryText: t('appShell.saveConflictSaveAs'),
-            tertiaryText: t('appShell.externalChangeDiscardAndReload'),
-            disableLetterShortcuts: true,
-            onTertiary: () => finishConflictPrompt('reload'),
-          }}
-        />
-      )}
+      <Suspense fallback={null}>
+        {savePromptTab && (
+          <SaveConfirmDialog
+            key={savePromptTab.id}
+            isOpen
+            fileName={savePromptTab.name}
+            filePath={savePromptTab.path}
+            onSave={handleDialogSave}
+            onDontSave={handleDialogDontSave}
+            onCancel={handleDialogCancel}
+          />
+        )}
+        {navigationPrompt && (
+          <SaveConfirmDialog
+            key={navigationPrompt.tab.id}
+            isOpen
+            fileName={navigationPrompt.tab.name}
+            filePath={navigationPrompt.tab.path}
+            onSave={saveBeforeNavigate}
+            onDontSave={discardBeforeNavigate}
+            onCancel={clearNavigationPrompt}
+          />
+        )}
+        {guardPromptTab && (
+          <SaveConfirmDialog
+            key={guardPromptTab.id}
+            isOpen
+            fileName={guardPromptTab.name}
+            filePath={guardPromptTab.path}
+            onSave={handleGuardSave}
+            onDontSave={handleGuardDontSave}
+            onCancel={handleGuardCancel}
+          />
+        )}
+        {conflictPrompt && (
+          <SaveConfirmDialog
+            key={`conflict:${conflictPrompt.filePath}`}
+            isOpen
+            fileName={conflictPrompt.fileName}
+            filePath={conflictPrompt.filePath}
+            onSave={() => finishConflictPrompt('overwrite')}
+            onDontSave={() => finishConflictPrompt('save-as')}
+            onCancel={() => finishConflictPrompt('cancel')}
+            customDialog={{
+              title: t('appShell.saveConflictTitle'),
+              message: t('appShell.saveConflictMessage', { name: conflictPrompt.fileName }),
+              primaryText: t('appShell.saveConflictOverwrite'),
+              secondaryText: t('appShell.saveConflictSaveAs'),
+              tertiaryText: t('appShell.externalChangeDiscardAndReload'),
+              disableLetterShortcuts: true,
+              onTertiary: () => finishConflictPrompt('reload'),
+            }}
+          />
+        )}
+      </Suspense>
     </EditorPanel>
   )
 }

@@ -106,9 +106,13 @@ async function main() {
   const panelStoreMod = await import('../src/stores/panel.store')
   const debugStoreMod = await import('../src/stores/debug.store')
   const pointerDragMod = await import('../src/hooks/use-pointer-drag')
-  const bottomPanelPath = '../src/components/layout/BottomPanel'
+  const bottomPanelBodyPath = '../src/components/layout/BottomPanelBody'
+  const bottomPanelShellPath = '../src/components/layout/BottomPanel'
   const tooltipPath = '../src/components/ui/tooltip'
-  const bottomPanelMod = (await import(bottomPanelPath)) as {
+  const bottomPanelBodyMod = (await import(bottomPanelBodyPath)) as {
+    BottomPanelBody: React.ComponentType
+  }
+  const bottomPanelShellMod = (await import(bottomPanelShellPath)) as {
     BottomPanel: React.ComponentType
   }
   const tooltipMod = (await import(tooltipPath)) as {
@@ -118,7 +122,8 @@ async function main() {
   const { usePanelStore, PANEL_MIN_HEIGHT } = panelStoreMod
   const { useDebugStore } = debugStoreMod
   const { useDocumentDrag } = pointerDragMod
-  const { BottomPanel } = bottomPanelMod
+  const { BottomPanelBody } = bottomPanelBodyMod
+  const { BottomPanel } = bottomPanelShellMod
   const { TooltipProvider } = tooltipMod
 
   // =========================================================================
@@ -266,7 +271,7 @@ async function main() {
                 bottomPanelRenders += 1
               },
             },
-            React.createElement(BottomPanel),
+            React.createElement(BottomPanelBody),
           ),
         ),
       )
@@ -435,11 +440,47 @@ async function main() {
     'Expected 0 BottomPanel re-renders when references array identity changes with same length',
   )
 
+  // =========================================================================
+  // (d) BottomPanel lightweight shell: closed state renders hidden placeholder
+  //     only, and first open asynchronously mounts BottomPanelBody
+  // =========================================================================
+  act(() => {
+    root.render(null)
+  })
+  usePanelStore.setState({ open: false, tab: 'output', height: 220, references: [] })
+  act(() => {
+    root.render(
+      React.createElement(
+        TooltipProvider,
+        null,
+        React.createElement(BottomPanel),
+      ),
+    )
+  })
+  const closedPlaceholder = document.querySelector('[data-testid="bottom-panel"]') as HTMLElement | null
+  assert.ok(closedPlaceholder, 'Expected BottomPanel shell to render hidden placeholder when closed')
+  assert.ok(closedPlaceholder.className.includes('hidden'), 'Expected closed placeholder to have hidden class')
+  assert.equal(closedPlaceholder.style.height, '0px', 'Expected closed placeholder height to be 0px')
+  assert.equal(
+    document.querySelector('[data-testid="bottom-panel-resize-handle"]'),
+    null,
+    'Expected BottomPanelBody resize handle not to be mounted while closed',
+  )
+
+  await act(async () => {
+    usePanelStore.setState({ open: true })
+    await new Promise((resolve) => setTimeout(resolve, 30))
+  })
+  const openedPanel = document.querySelector('[data-testid="bottom-panel"]') as HTMLElement | null
+  const openedHandle = document.querySelector('[data-testid="bottom-panel-resize-handle"]') as HTMLElement | null
+  assert.ok(openedPanel, 'Expected BottomPanel root element after first open')
+  assert.ok(openedHandle, 'Expected BottomPanelBody to mount asynchronously on first open')
+
   act(() => {
     root.unmount()
   })
 
-  console.log('PASS  bottom panel drag rAF coalescing, clamped setHeight dedupe, and narrowed debug/reference subscriptions')
+  console.log('PASS  bottom panel drag rAF coalescing, clamped setHeight dedupe, narrowed debug/reference subscriptions, and lazy shell gating')
 }
 
 main().catch((err) => {
