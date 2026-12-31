@@ -5,6 +5,7 @@ import { createNotepadPrintController, type NotepadPrintController } from './tex
 import { errorMessage } from '@/platform/app-error'
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent as ReactClipboardEvent, type CompositionEvent as ReactCompositionEvent, type FocusEvent as ReactFocusEvent, type FormEvent as ReactFormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { commitDocumentNavigation, useEditorStore } from '@/stores/editor.store'
+import { beginFileOpenRequest, isCurrentFileOpenRequest } from '@/stores/file-session.store'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { baseName, isSamePath } from '@/lib/path'
 import { isImeComposing } from '@/lib/ime'
@@ -1057,25 +1058,46 @@ export function TextEditor({
     startNewDocument('markdown')
   }, [startNewDocument])
 
-  const openDocument = useCallback(async () => {
-    const selected = await desktopApi.files.selectFile('text')
-    if (!selected) return
-    const target = selected.path
-    if (openFileBehavior === 'window') {
-      await desktopApi.app.newWindow(target)
-      return
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
     }
-    await desktopApi.files.open(target)
-    setCurrentFile(target)
+  }, [])
+
+  const openDocument = useCallback(async () => {
+    try {
+      const selected = await desktopApi.files.selectFile('text')
+      if (!mountedRef.current || !selected) return
+      const target = selected.path
+      if (openFileBehavior === 'window') {
+        await desktopApi.app.newWindow(target)
+        return
+      }
+      const fileSeq = beginFileOpenRequest()
+      await desktopApi.files.open(target)
+      if (!mountedRef.current || !isCurrentFileOpenRequest(fileSeq)) return
+      setCurrentFile(target)
+    } catch (error: unknown) {
+      console.error('Failed to open the selected document', error)
+    }
   }, [openFileBehavior, setCurrentFile])
 
   const openRecentDocument = useCallback(async (target: string) => {
-    if (openFileBehavior === 'window') {
-      await desktopApi.app.newWindow(target)
-      return
+    try {
+      if (openFileBehavior === 'window') {
+        await desktopApi.app.newWindow(target)
+        return
+      }
+      const fileSeq = beginFileOpenRequest()
+      await desktopApi.files.open(target)
+      if (!mountedRef.current || !isCurrentFileOpenRequest(fileSeq)) return
+      setCurrentFile(target)
+    } catch (error: unknown) {
+      console.error('Failed to open the recent document', error)
     }
-    await desktopApi.files.open(target)
-    setCurrentFile(target)
   }, [openFileBehavior, setCurrentFile])
 
   const switchTab = useCallback((tabId: string) => {
@@ -1156,15 +1178,7 @@ export function TextEditor({
     setSavePrompt(null)
   }, [])
 
-  const mountedRef = useRef(true)
   const pendingWindowActionRef = useRef(false)
-
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
 
   const closeWindow = useCallback(() => {
     if (!showTabBar) {

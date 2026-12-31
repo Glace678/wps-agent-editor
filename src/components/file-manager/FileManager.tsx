@@ -10,7 +10,14 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { useFileStore } from '@/stores/file.store'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { useEditorStore } from '@/stores/editor.store'
-import { useFileSessionStore } from '@/stores/file-session.store'
+import {
+  beginFileOpenRequest,
+  beginFolderOpenRequest,
+  getCurrentFolderOpenSeq,
+  isCurrentFileOpenRequest,
+  isCurrentFolderOpenRequest,
+  useFileSessionStore,
+} from '@/stores/file-session.store'
 import { FileTree } from './FileTree'
 import { RecentFiles } from './RecentFiles'
 import { FileSearch } from './FileSearch'
@@ -45,8 +52,7 @@ export function FileManager({ onCollapse }: FileManagerProps) {
   const recentDirectories = useFileSessionStore((state) => state.recentDirectories)
   const setSessionMainDirectory = useFileSessionStore((state) => state.setMainDirectory)
   const visitSessionDirectory = useFileSessionStore((state) => state.visitDirectory)
-  const loadRequestRef = useRef(0)
-  const openFileRequestRef = useRef(0)
+  const mountedRef = useRef(true)
   const browseScrollRef = useRef<HTMLDivElement>(null)
   const initialBootstrapRef = useRef<Promise<{ homePath: string }> | null>(null)
   const [activeTab, setActiveTab] = useState<'browse' | 'recent'>('browse')
@@ -54,11 +60,13 @@ export function FileManager({ onCollapse }: FileManagerProps) {
   const [homeMenuOpen, setHomeMenuOpen] = useState(false)
   const [operationError, setOperationError] = useState<string | null>(null)
 
-  useEffect(() => () => {
-    // Outstanding IPC responses from a closed panel may not change global
-    // selection or persisted directory after a remount.
-    loadRequestRef.current += 1
-    openFileRequestRef.current += 1
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      // Outstanding IPC responses from a closed panel may not change global
+      // selection or persisted directory after a remount.
+      mountedRef.current = false
+    }
   }, [])
 
   // 将桌面 API 的 rejection 映射为用户可见的本地化错误。
@@ -94,10 +102,10 @@ export function FileManager({ onCollapse }: FileManagerProps) {
   }, [setRecentFiles, t])
 
   const loadDir = useCallback(async (dir: string) => {
-    const requestId = ++loadRequestRef.current
+    const folderSeq = beginFolderOpenRequest()
     try {
       const list = await desktopApi.files.list(dir)
-      if (requestId !== loadRequestRef.current) return
+      if (!mountedRef.current || !isCurrentFolderOpenRequest(folderSeq)) return
       const previousDir = useFileStore.getState().currentDir
       const isDifferentDirectory = !previousDir || !sameDirectoryPath(previousDir, dir)
       setEntries(list)
@@ -109,33 +117,33 @@ export function FileManager({ onCollapse }: FileManagerProps) {
       setOperationError(null)
     } catch (error) {
       // 授权失效/目录不存在/传输错误：保留旧目录，仅提示，不推进状态。
-      if (requestId !== loadRequestRef.current) return
+      if (!mountedRef.current || !isCurrentFolderOpenRequest(folderSeq)) return
       setOperationError(describeFileError(error))
     }
   }, [setCurrentDir, setEntries, visitSessionDirectory, describeFileError])
 
   const openFile = useCallback(async (filePath: string) => {
-    const requestId = ++openFileRequestRef.current
+    const fileSeq = beginFileOpenRequest()
     try {
       // 图片等文件交给系统默认应用打开（如系统“照片”或“画图”），
       // 不在内置编辑器中渲染。
       if (isImageFile(filePath)) {
         await desktopApi.files.openExternal(filePath)
-        if (requestId !== openFileRequestRef.current) return
+        if (!mountedRef.current || !isCurrentFileOpenRequest(fileSeq)) return
         const recent = await desktopApi.files.getRecent()
-        if (requestId !== openFileRequestRef.current) return
+        if (!mountedRef.current || !isCurrentFileOpenRequest(fileSeq)) return
         setRecentFiles(recent)
         return
       }
       // 立即预加载编辑器分包并切换文件，直接复用 files.open 返回的最近文件列表
       preloadEditorForPath(filePath)
       const opened = await desktopApi.files.open(filePath)
-      if (requestId !== openFileRequestRef.current) return
+      if (!mountedRef.current || !isCurrentFileOpenRequest(fileSeq)) return
       setCurrentFile(filePath)
       setRecentFiles(opened.recent)
     } catch (error) {
       // 打开失败：不推进编辑器/最近文件状态，仅提示；旧响应不再覆盖新结果。
-      if (requestId !== openFileRequestRef.current) return
+      if (!mountedRef.current || !isCurrentFileOpenRequest(fileSeq)) return
       setOperationError(describeFileError(error))
     }
   }, [setCurrentFile, setRecentFiles, describeFileError])
@@ -143,7 +151,7 @@ export function FileManager({ onCollapse }: FileManagerProps) {
   useEffect(() => {
     if (!sessionHydrated) return
     let cancelled = false
-    const initialRequestId = loadRequestRef.current
+    const initialFolderSeq = getCurrentFolderOpenSeq()
 
     async function init() {
       try {
@@ -151,9 +159,9 @@ export function FileManager({ onCollapse }: FileManagerProps) {
           initialBootstrapRef.current
           ?? desktopApi.files.getHome().then((home) => ({ homePath: home.path }))
         )
-        if (cancelled) return
+        if (cancelled || !mountedRef.current) return
         if (
-          loadRequestRef.current !== initialRequestId
+          !isCurrentFolderOpenRequest(initialFolderSeq)
           || useFileStore.getState().currentDir
         ) return
         const session = useFileSessionStore.getState()
@@ -163,7 +171,7 @@ export function FileManager({ onCollapse }: FileManagerProps) {
           )) ?? homePath
         await loadDir(targetDir)
       } catch (error) {
-        if (!cancelled) setOperationError(describeFileError(error))
+        if (!cancelled && mountedRef.current) setOperationError(describeFileError(error))
       }
     }
     void init()
@@ -219,13 +227,28 @@ export function FileManager({ onCollapse }: FileManagerProps) {
   }, [])
 
   const chooseHomeFolder = useCallback(async () => {
+    const startFolderSeq = getCurrentFolderOpenSeq()
     try {
       const folder = await desktopApi.files.selectFolder()
-      if (folder) applyMainDirectory(folder.path)
+      if (!mountedRef.current || !folder || !isCurrentFolderOpenRequest(startFolderSeq)) return
+      applyMainDirectory(folder.path)
     } catch (error) {
+      if (!mountedRef.current || !isCurrentFolderOpenRequest(startFolderSeq)) return
       setOperationError(describeFileError(error))
     }
   }, [applyMainDirectory, describeFileError])
+
+  const handleOpenFolder = useCallback(async () => {
+    const startFolderSeq = getCurrentFolderOpenSeq()
+    try {
+      const folder = await desktopApi.files.selectFolder()
+      if (!mountedRef.current || !folder || !isCurrentFolderOpenRequest(startFolderSeq)) return
+      await loadDir(folder.path)
+    } catch (error) {
+      if (!mountedRef.current || !isCurrentFolderOpenRequest(startFolderSeq)) return
+      setOperationError(describeFileError(error))
+    }
+  }, [loadDir, describeFileError])
 
   return (
     <aside
@@ -353,14 +376,7 @@ export function FileManager({ onCollapse }: FileManagerProps) {
             </Tooltip>
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon" className="h-7 w-7" onClick={async () => {
-                  try {
-                    const folder = await desktopApi.files.selectFolder()
-                    if (folder) await loadDir(folder.path)
-                  } catch (error) {
-                    setOperationError(describeFileError(error))
-                  }
-                }} aria-label={t('appShell.openFolder')}>
+                <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => { void handleOpenFolder() }} aria-label={t('appShell.openFolder')}>
                   <FolderOpen className="h-3.5 w-3.5" />
                 </Button>
               </TooltipTrigger>

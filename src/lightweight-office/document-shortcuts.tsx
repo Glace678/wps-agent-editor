@@ -2,6 +2,7 @@ import { desktopApi } from '@/platform'
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type PointerEvent as ReactPointerEvent } from 'react'
 import { Keyboard } from 'lucide-react'
 import { useEditorStore } from '@/stores/editor.store'
+import { beginFileOpenRequest, isCurrentFileOpenRequest } from '@/stores/file-session.store'
 import {
   useOfficeShortcuts,
   type OfficeActionId,
@@ -233,6 +234,14 @@ export function useBinaryDocShortcuts(
 ) {
   const { t } = useTranslation()
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const handlers = useMemo<ShortcutHandlerMap>(() => {
     if (!kind) return {}
@@ -317,16 +326,18 @@ export function useBinaryDocShortcuts(
       open: () => {
         void (async () => {
           const selected = await desktopApi.files.selectFile('all')
-          if (!selected) return
+          if (!mountedRef.current || !selected) return
           const target = selected.path
           // 图片等文件交给系统默认应用打开
           if (isImageFile(target)) {
             await desktopApi.files.openExternal(target)
             return
           }
+          const fileSeq = beginFileOpenRequest()
           // 立即切换文件渲染编辑器，最近文件记录后台完成
           preloadEditorForPath(target)
           await desktopApi.files.open(target)
+          if (!mountedRef.current || !isCurrentFileOpenRequest(fileSeq)) return
           setCurrentFile(target)
         })().catch((error: unknown) => {
           console.error('Failed to open the selected document', error)
