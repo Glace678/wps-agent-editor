@@ -210,7 +210,7 @@ fn clone_part_graph_in_package(
         if is_slide_relationship(&rel.relationship_type)
             || is_shared_part_relationship(&rel.relationship_type)
         {
-            let rebased = relative_target(destination_part, &dependency_source)?;
+            let rebased = rebase_relationship_target(source_part, destination_part, &rel.target)?;
             if rebased != rel.target {
                 target_updates.insert(rel.id, rebased);
             }
@@ -7222,5 +7222,312 @@ mod tests {
         assert!(ct.overrides.contains_key("ppt/theme/themeOverride1.xml"));
         assert!(!ct.overrides.contains_key("ppt/tags/tag1.xml"));
         assert_no_dangling_internal_relationships(&deleted);
+    }
+
+    #[test]
+    fn delete_unrelated_slide_succeeds_when_other_slide_has_fragment_and_anchor_rels() {
+        const SLIDE_LAYOUT_CT: &str =
+            "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml";
+        const TAGS_CT: &str =
+            "application/vnd.openxmlformats-officedocument.presentationml.tags+xml";
+
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            CONTENT_TYPES_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\
+<Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/slides/slide2.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"{SLIDE_LAYOUT_CT}\"/>\
+<Override PartName=\"/ppt/tags/tag1.xml\" ContentType=\"{TAGS_CT}\"/>\
+</Types>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "_rels/.rels".to_owned(),
+            format!(
+                "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/><p:sldId id=\"257\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_RELS_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide2.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/slide1.xml".to_owned(),
+            simple_slide_xml("Slide 1"),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{OFFICE_RELATIONSHIPS_NS}/tags\" Target=\"../tags/tag1.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/slide2.xml".to_owned(),
+            simple_slide_xml("Slide 2"),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide2.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{OFFICE_RELATIONSHIPS_NS}/hyperlink\" Target=\"slide2.xml#bookmark\"/>\
+<Relationship Id=\"rId3\" Type=\"{OFFICE_RELATIONSHIPS_NS}/hyperlink\" Target=\"#top\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slideLayouts/slideLayout1.xml".to_owned(),
+            format!(
+                "<p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sldLayout>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/tags/tag1.xml".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:tagLst xmlns:p=\"{PRESENTATION_NS}\"><p:tag name=\"only\" val=\"slide1\"/></p:tagLst>"
+            )
+            .into_bytes(),
+        );
+
+        let deck = zip_entries(entries);
+        let deleted = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::Delete { slide_index: 0 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let pkg = Package::open(&deleted).unwrap();
+        assert!(!pkg.contains("ppt/slides/slide1.xml"));
+        assert!(!pkg.contains("ppt/tags/tag1.xml"));
+        assert!(pkg.contains("ppt/slides/slide2.xml"));
+
+        let slide2_rels =
+            parse_relationships(pkg.part("ppt/slides/_rels/slide2.xml.rels").unwrap()).unwrap();
+        assert!(slide2_rels
+            .iter()
+            .any(|rel| rel.id == "rId2" && rel.target == "slide2.xml#bookmark"));
+        assert!(slide2_rels
+            .iter()
+            .any(|rel| rel.id == "rId3" && rel.target == "#top"));
+        assert_no_dangling_internal_relationships(&deleted);
+    }
+
+    #[test]
+    fn duplicate_slide_preserves_fragment_suffix_on_rebased_relationship_targets() {
+        const SLIDE_LAYOUT_CT: &str =
+            "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml";
+
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            CONTENT_TYPES_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\
+<Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/slides/slide2.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"{SLIDE_LAYOUT_CT}\"/>\
+</Types>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "_rels/.rels".to_owned(),
+            format!(
+                "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/><p:sldId id=\"257\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_RELS_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide2.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/slide1.xml".to_owned(),
+            simple_slide_xml("Slide 1"),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{OFFICE_RELATIONSHIPS_NS}/hyperlink\" Target=\"../slides/slide2.xml#bookmark\"/>\
+<Relationship Id=\"rId3\" Type=\"{OFFICE_RELATIONSHIPS_NS}/hyperlink\" Target=\"#top\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/slide2.xml".to_owned(),
+            simple_slide_xml("Slide 2"),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide2.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slideLayouts/slideLayout1.xml".to_owned(),
+            format!(
+                "<p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sldLayout>"
+            )
+            .into_bytes(),
+        );
+
+        let deck = zip_entries(entries);
+        let duplicated = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::Duplicate { slide_index: 0 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let pkg = Package::open(&duplicated).unwrap();
+        let slides = slide_order(&pkg).unwrap();
+        assert_eq!(slides.len(), 3);
+        let dup_rels_path = relationships_part_name(&slides[1]);
+        let dup_rels = parse_relationships(pkg.part(&dup_rels_path).unwrap()).unwrap();
+        assert!(dup_rels
+            .iter()
+            .any(|rel| rel.id == "rId2" && rel.target == "slide2.xml#bookmark"));
+        assert!(dup_rels
+            .iter()
+            .any(|rel| rel.id == "rId3" && rel.target == "#top"));
+        assert_no_dangling_internal_relationships(&duplicated);
+    }
+
+    #[test]
+    fn duplicate_slide_rejects_malicious_targets_even_with_fragment_suffix() {
+        const SLIDE_LAYOUT_CT: &str =
+            "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml";
+
+        for bad_target in ["../../../etc/passwd#x", "http://evil#x"] {
+            let mut entries = BTreeMap::new();
+            entries.insert(
+                CONTENT_TYPES_PART.to_owned(),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\
+<Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"{SLIDE_LAYOUT_CT}\"/>\
+</Types>"
+                )
+                .into_bytes(),
+            );
+            entries.insert(
+                "_rels/.rels".to_owned(),
+                format!(
+                    "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>"
+                )
+                .into_bytes(),
+            );
+            entries.insert(
+                PRESENTATION_PART.to_owned(),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst></p:presentation>"
+                )
+                .into_bytes(),
+            );
+            entries.insert(
+                PRESENTATION_RELS_PART.to_owned(),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/>\
+</Relationships>"
+                )
+                .into_bytes(),
+            );
+            entries.insert(
+                "ppt/slides/slide1.xml".to_owned(),
+                simple_slide_xml("Slide 1"),
+            );
+            entries.insert(
+                "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{OFFICE_RELATIONSHIPS_NS}/hyperlink\" Target=\"{bad_target}\"/>\
+</Relationships>"
+                )
+                .into_bytes(),
+            );
+            entries.insert(
+                "ppt/slideLayouts/slideLayout1.xml".to_owned(),
+                format!(
+                    "<p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sldLayout>"
+                )
+                .into_bytes(),
+            );
+
+            let deck = zip_entries(entries);
+            let err = edit(
+                PresentationEditRequest {
+                    data: deck,
+                    operation: PresentationEditOperation::Duplicate { slide_index: 0 },
+                },
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                crate::error::codes::INVALID_PRESENTATION,
+                "expected INVALID_PRESENTATION for target={bad_target:?}, got: {err:?}"
+            );
+        }
     }
 }

@@ -821,10 +821,11 @@ pub(crate) fn replace_legacy_presentation_metafiles(
             let Some((_, target_path)) = path_updates.get(&resolved.to_ascii_lowercase()) else {
                 continue;
             };
+            let (_, suffix) = split_relationship_target_suffix(&relationship.target);
             let target = if relationship.target.starts_with('/') {
-                format!("/{}", encode_package_path(target_path))
+                format!("/{}{suffix}", encode_package_path(target_path))
             } else {
-                relative_target(&owner, target_path)?
+                format!("{}{suffix}", relative_target(&owner, target_path)?)
             };
             target_updates.insert(relationship.id, target);
         }

@@ -163,22 +163,39 @@ pub(super) fn is_internal_target_mode(mode: Option<&str>) -> AppResult<bool> {
     }
 }
 
+pub(super) fn split_relationship_target_suffix(target: &str) -> (&str, &str) {
+    match target.find(['?', '#']) {
+        Some(index) => target.split_at(index),
+        None => (target, ""),
+    }
+}
+
 pub(super) fn resolve_relationship_target(owner: &str, target: &str) -> AppResult<String> {
-    if target.contains('\\') || target.contains('?') || target.contains('#') {
+    let (path_target, suffix) = split_relationship_target_suffix(target);
+    if path_target.is_empty() {
+        if !suffix.is_empty() && !owner.is_empty() {
+            validate_part_name(owner)?;
+            return Ok(owner.to_owned());
+        }
         return Err(invalid_presentation(format!(
             "Unsupported internal relationship target: {target}"
         )));
     }
-    validate_percent_encoding(target)?;
-    if !target.starts_with('/') {
-        let raw_first_segment = target.split('/').next().unwrap_or("");
+    if path_target.contains('\\') {
+        return Err(invalid_presentation(format!(
+            "Unsupported internal relationship target: {target}"
+        )));
+    }
+    validate_percent_encoding(path_target)?;
+    if !path_target.starts_with('/') {
+        let raw_first_segment = path_target.split('/').next().unwrap_or("");
         if raw_first_segment.contains(':') {
             return Err(invalid_presentation(format!(
                 "Internal relationship target contains a URI scheme: {target}"
             )));
         }
     }
-    let decoded = percent_decode_str(target)
+    let decoded = percent_decode_str(path_target)
         .decode_utf8()
         .map_err(|_| invalid_presentation("Relationship target is not valid UTF-8"))?;
     if decoded.contains('\\') {
@@ -256,8 +273,19 @@ pub(super) fn rebase_relationship_target(
     destination_owner: &str,
     target: &str,
 ) -> AppResult<String> {
-    let resolved = resolve_relationship_target(source_owner, target)?;
-    relative_target(destination_owner, &resolved)
+    let (path_target, suffix) = split_relationship_target_suffix(target);
+    if path_target.is_empty() && !suffix.is_empty() {
+        validate_part_name(source_owner)?;
+        validate_part_name(destination_owner)?;
+        return Ok(suffix.to_owned());
+    }
+    let resolved = resolve_relationship_target(source_owner, path_target)?;
+    let rebased = relative_target(destination_owner, &resolved)?;
+    if suffix.is_empty() {
+        Ok(rebased)
+    } else {
+        Ok(format!("{rebased}{suffix}"))
+    }
 }
 
 pub(super) fn validate_percent_encoding(value: &str) -> AppResult<()> {
@@ -393,6 +421,80 @@ mod tests {
             resolve_relationship_target("ppt/slides/slide1.xml", "../slides/foo:bar.xml").unwrap(),
             "ppt/slides/foo:bar.xml"
         );
+    }
+
+    #[test]
+    fn resolve_and_rebase_relationship_target_preserve_fragment_and_query_suffixes() {
+        assert_eq!(
+            split_relationship_target_suffix("slide2.xml#bookmark"),
+            ("slide2.xml", "#bookmark")
+        );
+        assert_eq!(
+            split_relationship_target_suffix("slide2.xml?view=1#bookmark"),
+            ("slide2.xml", "?view=1#bookmark")
+        );
+        assert_eq!(split_relationship_target_suffix("#top"), ("", "#top"));
+
+        assert_eq!(
+            resolve_relationship_target("ppt/slides/slide1.xml", "slide2.xml#bookmark").unwrap(),
+            "ppt/slides/slide2.xml"
+        );
+        assert_eq!(
+            resolve_relationship_target(
+                "ppt/slides/slide1.xml",
+                "../slides/slide2.xml?view=1#bookmark"
+            )
+            .unwrap(),
+            "ppt/slides/slide2.xml"
+        );
+        assert_eq!(
+            resolve_relationship_target("ppt/slides/slide2.xml", "#top").unwrap(),
+            "ppt/slides/slide2.xml"
+        );
+
+        assert_eq!(
+            rebase_relationship_target(
+                "ppt/slides/slide1.xml",
+                "ppt/slides/slide3.xml",
+                "../slides/slide2.xml#bookmark"
+            )
+            .unwrap(),
+            "slide2.xml#bookmark"
+        );
+        assert_eq!(
+            rebase_relationship_target(
+                "ppt/slides/slide1.xml",
+                "ppt/notesSlides/notesSlide1.xml",
+                "slide2.xml?view=1#bookmark"
+            )
+            .unwrap(),
+            "../slides/slide2.xml?view=1#bookmark"
+        );
+        assert_eq!(
+            rebase_relationship_target("ppt/slides/slide1.xml", "ppt/slides/slide3.xml", "#top")
+                .unwrap(),
+            "#top"
+        );
+    }
+
+    #[test]
+    fn resolve_relationship_target_rejects_malicious_targets_with_fragment_or_query() {
+        for (owner, bad_target) in [
+            ("ppt/presentation.xml", "../../etc/passwd#x"),
+            ("ppt/slides/slide1.xml", "../../../etc/passwd#x"),
+            ("ppt/slides/slide1.xml", "http://evil#x"),
+            ("ppt/slides/slide1.xml", "javascript:alert(1)?a=1"),
+            ("ppt/slides/slide1.xml", r"..\slides\slide2.xml#x"),
+            ("ppt/slides/slide1.xml", ""),
+            ("", "#top"),
+        ] {
+            let err = resolve_relationship_target(owner, bad_target).unwrap_err();
+            assert_eq!(
+                err.code,
+                crate::error::codes::INVALID_PRESENTATION,
+                "expected INVALID_PRESENTATION for owner={owner:?}, target={bad_target:?}, got: {err:?}"
+            );
+        }
     }
 
     #[test]
