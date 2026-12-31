@@ -2818,3 +2818,80 @@ async fn reference_tools_reduce_cross_file_injection_over_50_percent_and_hit_par
         );
     }
 }
+
+#[tokio::test]
+async fn begin_run_with_fence_rejects_stale_epoch_after_cleanup_and_allows_reloaded_epoch() {
+    let temp = tempfile::tempdir().unwrap();
+    let state =
+        crate::state::AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf())
+            .unwrap();
+    let label = "agent-fence-reload";
+    let stale_epoch = state.current_window_epoch(label).unwrap();
+    assert_eq!(stale_epoch, 0);
+
+    // Simulate page reload advancing the window lifecycle epoch before registration.
+    state.cleanup_window_runtime(label);
+
+    let err = state
+        .agent_runtime
+        .begin_run_with_fence(
+            "run-stale-after-reload",
+            label,
+            Channel::new(|_| Ok(())),
+            || state.is_window_epoch_current(label, stale_epoch),
+        )
+        .err()
+        .expect("stale-epoch agent run must be rejected after cleanup_window_runtime");
+    assert_eq!(err.code, codes::CANCELLED);
+    assert_eq!(
+        state.agent_runtime.active_runs.lock().len(),
+        0,
+        "rejected stale-epoch registration must not consume active_runs slots"
+    );
+
+    // New-epoch request after reload must be accepted and release its slot cleanly.
+    let reloaded_epoch = state.current_window_epoch(label).unwrap();
+    assert_eq!(reloaded_epoch, 1);
+    let run = state
+        .agent_runtime
+        .begin_run_with_fence("run-after-reload", label, Channel::new(|_| Ok(())), || {
+            state.is_window_epoch_current(label, reloaded_epoch)
+        })
+        .expect("new-epoch agent run after reload must be allowed");
+    assert_eq!(state.agent_runtime.active_runs.lock().len(), 1);
+    run.finish().await;
+    assert_eq!(state.agent_runtime.active_runs.lock().len(), 0);
+}
+
+#[tokio::test]
+async fn begin_run_with_fence_rejects_revoked_window_and_preserves_quota() {
+    let temp = tempfile::tempdir().unwrap();
+    let state =
+        crate::state::AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf())
+            .unwrap();
+    let label = "agent-fence-revoke";
+    let captured_epoch = state.current_window_epoch(label).unwrap();
+
+    // Window closes and is revoked before the in-flight request registers.
+    state.revoke_window(label);
+
+    assert_eq!(
+        state.current_window_epoch(label).unwrap_err().code,
+        codes::CANCELLED,
+        "current_window_epoch must reject revoked window"
+    );
+
+    let err = state
+        .agent_runtime
+        .begin_run_with_fence("run-after-revoke", label, Channel::new(|_| Ok(())), || {
+            state.is_window_epoch_current(label, captured_epoch)
+        })
+        .err()
+        .expect("agent run registration must be rejected for revoked window");
+    assert_eq!(err.code, codes::CANCELLED);
+    assert_eq!(
+        state.agent_runtime.active_runs.lock().len(),
+        0,
+        "rejected revoked-window registration must not consume active_runs slots"
+    );
+}

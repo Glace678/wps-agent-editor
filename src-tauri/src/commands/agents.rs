@@ -126,6 +126,8 @@ pub async fn agents_chat(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<AgentTaskResult> {
+    let window_label = window.label();
+    let captured_epoch = state.current_window_epoch(window_label)?;
     validate_incoming_chat_messages(&request.messages)?;
     let agent = state
         .agents
@@ -138,9 +140,12 @@ pub async fn agents_chat(
                 "Agent is missing or disabled",
             )
         })?;
-    let run = state
-        .agent_runtime
-        .begin_run(&request.run_id, window.label(), on_event)?;
+    let run = state.agent_runtime.begin_run_with_fence(
+        &request.run_id,
+        window_label,
+        on_event,
+        || state.is_window_epoch_current(window_label, captured_epoch),
+    )?;
     let conversation_id = request
         .conversation_id
         .as_deref()
@@ -189,9 +194,14 @@ pub async fn agents_run_task(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Vec<AgentTaskResult>> {
-    let run = state
-        .agent_runtime
-        .begin_run(&request.run_id, window.label(), on_event)?;
+    let window_label = window.label();
+    let captured_epoch = state.current_window_epoch(window_label)?;
+    let run = state.agent_runtime.begin_run_with_fence(
+        &request.run_id,
+        window_label,
+        on_event,
+        || state.is_window_epoch_current(window_label, captured_epoch),
+    )?;
     let result = run_multi_agent_task(
         AgentExecutionContext {
             runtime: &state.agent_runtime,

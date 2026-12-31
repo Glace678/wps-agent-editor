@@ -122,12 +122,31 @@ impl FileServices {
         &self,
         window_label: &str,
     ) -> (CancellationToken, SearchCancellationGuard) {
+        self.begin_window_search_with_fence(window_label, || true)
+            .expect("unconditional window search fence must succeed")
+    }
+
+    /// Registers a new search for `window_label` only if `is_window_current()`
+    /// still returns `true` while holding `active_searches`. Returns `None`
+    /// without inserting or cancelling any newer-epoch search when the window
+    /// lifecycle epoch has advanced or been revoked.
+    pub fn begin_window_search_with_fence<F>(
+        &self,
+        window_label: &str,
+        is_window_current: F,
+    ) -> Option<(CancellationToken, SearchCancellationGuard)>
+    where
+        F: FnOnce() -> bool,
+    {
         let request_id = self.next_search_id.fetch_add(1, Ordering::Relaxed);
         let token = CancellationToken::new();
-        let previous = self
-            .active_searches
-            .lock()
-            .insert(window_label.to_owned(), (request_id, token.clone()));
+        let previous = {
+            let mut active = self.active_searches.lock();
+            if !is_window_current() {
+                return None;
+            }
+            active.insert(window_label.to_owned(), (request_id, token.clone()))
+        };
         if let Some((_, previous_token)) = previous {
             previous_token.cancel();
         }
@@ -136,7 +155,7 @@ impl FileServices {
             window_label: window_label.to_owned(),
             request_id,
         };
-        (token, guard)
+        Some((token, guard))
     }
 
     /// Cancels and removes any active file search for `window_label`.
@@ -159,6 +178,11 @@ impl FileServices {
     #[cfg(test)]
     pub(crate) fn active_search_count(&self) -> usize {
         self.active_searches.lock().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_search_permits(&self) -> usize {
+        self.search_semaphore.available_permits()
     }
 
     /// Trigger a one-time, non-recursive background sweep of stale
@@ -1094,5 +1118,77 @@ mod temp_sweep_tests {
             !should_descend_into_dir(&valid_dir, 6, 6),
             "directory at max depth must not be enqueued for recursion"
         );
+    }
+
+    #[test]
+    fn begin_window_search_with_fence_rejects_stale_and_revoked_and_allows_reloaded_epoch() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_test(
+            temp.path().join("app-data"),
+            temp.path().to_path_buf(),
+        )
+        .unwrap();
+        let label = "files-search-fence";
+        let stale_epoch = state.current_window_epoch(label).unwrap();
+        assert_eq!(stale_epoch, 0);
+
+        // Reload advances epoch; stale-epoch registration must be rejected.
+        state.cleanup_window_runtime(label);
+        assert!(
+            state
+                .files
+                .begin_window_search_with_fence(label, || {
+                    state.is_window_epoch_current(label, stale_epoch)
+                })
+                .is_none(),
+            "stale-epoch search must be rejected after cleanup_window_runtime"
+        );
+        assert_eq!(state.files.active_search_count(), 0);
+
+        // New-epoch search after reload must succeed and not be cancelled by a late stale request.
+        let reloaded_epoch = state.current_window_epoch(label).unwrap();
+        assert_eq!(reloaded_epoch, 1);
+        let (reloaded_token, reloaded_guard) = state
+            .files
+            .begin_window_search_with_fence(label, || {
+                state.is_window_epoch_current(label, reloaded_epoch)
+            })
+            .expect("new-epoch search after reload must succeed");
+        assert_eq!(state.files.active_search_count(), 1);
+        assert!(!reloaded_token.is_cancelled());
+
+        // Late stale-epoch attempt must neither register nor cancel the active new-epoch search.
+        assert!(
+            state
+                .files
+                .begin_window_search_with_fence(label, || {
+                    state.is_window_epoch_current(label, stale_epoch)
+                })
+                .is_none(),
+            "late stale-epoch search must not preempt new-epoch search"
+        );
+        assert!(
+            !reloaded_token.is_cancelled(),
+            "rejected stale-epoch search must not cancel active new-epoch search"
+        );
+        drop(reloaded_guard);
+        assert_eq!(state.files.active_search_count(), 0);
+
+        // Revoked window must reject both current_window_epoch and search registration.
+        state.revoke_window(label);
+        assert_eq!(
+            state.current_window_epoch(label).unwrap_err().code,
+            codes::CANCELLED
+        );
+        assert!(
+            state
+                .files
+                .begin_window_search_with_fence(label, || {
+                    state.is_window_epoch_current(label, reloaded_epoch)
+                })
+                .is_none(),
+            "revoked window search registration must be rejected"
+        );
+        assert_eq!(state.files.active_search_count(), 0);
     }
 }
