@@ -632,6 +632,7 @@ export const ru = {
     shortcut: 'Сочетание клавиш',
     editShortcut: 'Изменить сочетание для «{command}»',
     conflict: 'Конфликт с «{commands}»',
+    reservedImeToggle: 'Ctrl+Space зарезервировано системой для переключения метода ввода и не может быть назначено',
     scope: 'Область действия',
     modified: 'Изменено',
     restore: 'Восстановить',

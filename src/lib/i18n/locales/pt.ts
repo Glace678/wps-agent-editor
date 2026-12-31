@@ -632,6 +632,7 @@ export const pt = {
     shortcut: 'Atalho',
     editShortcut: 'Editar atalho de "{command}"',
     conflict: 'Conflita com "{commands}"',
+    reservedImeToggle: 'Ctrl+Space é reservado para alternar o método de entrada do sistema e não pode ser atribuído',
     scope: 'Escopo',
     modified: 'Modificado',
     restore: 'Restaurar',

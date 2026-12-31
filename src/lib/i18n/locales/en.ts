@@ -630,6 +630,7 @@ export const en = {
     shortcut: 'Shortcut',
     editShortcut: 'Edit shortcut for "{command}"',
     conflict: 'Conflicts with "{commands}"',
+    reservedImeToggle: 'Ctrl+Space is reserved for switching the system input method and cannot be bound',
     scope: 'Scope',
     modified: 'Modified',
     restore: 'Restore',

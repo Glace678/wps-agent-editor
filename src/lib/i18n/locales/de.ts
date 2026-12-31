@@ -632,6 +632,7 @@ export const de = {
     shortcut: 'Tastenkürzel',
     editShortcut: 'Tastenkürzel für „{command}“ bearbeiten',
     conflict: 'Konflikt mit „{commands}“',
+    reservedImeToggle: 'Ctrl+Space ist für den Wechsel der System-Eingabemethode reserviert und kann nicht belegt werden',
     scope: 'Gültigkeitsbereich',
     modified: 'Geändert',
     restore: 'Wiederherstellen',

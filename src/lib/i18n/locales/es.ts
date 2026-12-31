@@ -632,6 +632,7 @@ export const es = {
     shortcut: 'Atajo',
     editShortcut: 'Editar atajo para «{command}»',
     conflict: 'En conflicto con «{commands}»',
+    reservedImeToggle: 'Ctrl+Space está reservado para cambiar el método de entrada del sistema y no se puede asignar',
     scope: 'Ámbito',
     modified: 'Modificado',
     restore: 'Restaurar',

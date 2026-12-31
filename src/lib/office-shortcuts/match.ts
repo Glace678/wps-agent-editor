@@ -254,6 +254,32 @@ function capturedKeyLabel(event: KeyEventLike): string | null {
 }
 
 /**
+ * Returns `true` when a keydown event (combined with any latched modifiers)
+ * represents `Ctrl+Space` on non-macOS platforms, which is reserved by the OS
+ * for toggling Chinese/CJK IME input.
+ */
+export function isReservedImeToggleShortcut(
+  event: KeyEventLike,
+  latchedModifiers: readonly ShortcutModifier[] = [],
+  options?: CaptureShortcutChordOptions,
+): boolean {
+  const isMac = options?.isMac ?? isMacPlatform()
+  if (isMac) return false
+  if (event.isComposing === true || event.keyCode === 229) return false
+  if (event.metaKey || event.key === 'Meta') return false
+
+  const modifiers = new Set<ShortcutModifier>(latchedModifiers)
+  if (event.ctrlKey || event.key === 'Control') modifiers.add('Ctrl')
+  if (event.altKey || event.key === 'Alt' || event.key === 'AltGraph') modifiers.add('Alt')
+  if (event.shiftKey || event.key === 'Shift') modifiers.add('Shift')
+
+  if (!modifiers.has('Ctrl') || modifiers.has('Alt') || modifiers.has('Shift')) {
+    return false
+  }
+  return capturedKeyLabel(event) === 'Space'
+}
+
+/**
  * Convert successive keydown events into the canonical chord format consumed at runtime.
  * On macOS, Meta (Command) is stored as canonical logical "Ctrl" and physical Control
  * is ignored so Emacs/system navigation keys cannot be accidentally bound as primary shortcuts.
@@ -264,6 +290,10 @@ export function captureShortcutChord(
   latchedModifiers: readonly ShortcutModifier[] = [],
   options?: CaptureShortcutChordOptions,
 ): CapturedShortcutChord | null {
+  if (event.isComposing === true || event.keyCode === 229) {
+    return null
+  }
+
   const isMac = options?.isMac ?? isMacPlatform()
   // Ignore the platform's non-primary OS modifier (physical Control on macOS, Meta on Win/Linux).
   if (isMac ? (event.ctrlKey || event.key === 'Control') : (event.metaKey || event.key === 'Meta')) {
@@ -289,6 +319,11 @@ export function captureShortcutChord(
 
   // Reject bare Tab and Shift+Tab so focus navigation is never captured as a chord.
   if (key === 'Tab' && !modifiers.has('Ctrl') && !modifiers.has('Alt')) {
+    return null
+  }
+
+  // On Windows/Linux, Ctrl+Space is reserved by the OS for toggling Chinese/CJK IME.
+  if (!isMac && key === 'Space' && modifiers.has('Ctrl') && !modifiers.has('Alt') && !modifiers.has('Shift')) {
     return null
   }
 

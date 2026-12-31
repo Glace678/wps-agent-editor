@@ -632,6 +632,7 @@ export const ja = {
     shortcut: 'ショートカット',
     editShortcut: '「{command}」のショートカットを編集',
     conflict: '「{commands}」と競合しています',
+    reservedImeToggle: 'Ctrl+Space はシステムの入力方式切り替えに予約されているため割り当てできません',
     scope: '適用範囲',
     modified: '変更済み',
     restore: '復元',
