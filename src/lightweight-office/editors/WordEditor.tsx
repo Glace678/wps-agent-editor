@@ -48,6 +48,7 @@ import {
 } from './word-clipboard'
 import { getExtension, readWordBuffer, saveFileBuffer } from '../utils/file-io'
 import { prepareWordBytes, resolveSavePathForWord } from '../utils/doc-compat'
+import { runGuardedEditorRetry } from '../utils/editor-retry-guard'
 import {
   beginPendingConflictReload,
   cancelPendingConflictReload,
@@ -936,6 +937,9 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   const isInitializedRef = useRef(false)
   const isReadyRef = useRef(false)
   const activeLoadKeyRef = useRef<string | null>(null)
+  const loadGenerationRef = useRef(0)
+  const mountedRef = useRef(true)
+  const retryingLoadRef = useRef<string | null>(null)
   const initGateTimerRef = useRef<number | null>(null)
   const popoverPollRafIdsRef = useRef<PopoverPollRafStore>({
     findReplace: null,
@@ -1728,6 +1732,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     load()
     return () => {
       cancelled = true
+      loadGenerationRef.current += 1
       if (activeLoadKeyRef.current === loadKey) activeLoadKeyRef.current = null
       isReadyRef.current = false
       isInitializedRef.current = false
@@ -1757,14 +1762,18 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     }
   }, [clearViewSnapshotTimer, filePath, reloadToken])
 
-  useEffect(() => () => {
-    if (exportWorkerClientRef.current) {
-      exportWorkerClientRef.current.dispose()
-      exportWorkerClientRef.current = null
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (exportWorkerClientRef.current) {
+        exportWorkerClientRef.current.dispose()
+        exportWorkerClientRef.current = null
+      }
+      cancelPendingConflictReload(pendingConflictReloadRef, {
+        reason: 'Conflict reload cancelled because editor unmounted',
+      })
     }
-    cancelPendingConflictReload(pendingConflictReloadRef, {
-      reason: 'Conflict reload cancelled because editor unmounted',
-    })
   }, [])
 
   // 缩放走 SuperDoc 原生 API：外部 CSS zoom 会破坏它的指针坐标换算（无法编辑）
@@ -2908,16 +2917,33 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
           className="mt-1 inline-flex items-center justify-center rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground shadow-sm transition-colors hover:bg-accent hover:text-accent-foreground"
           data-testid="word-load-retry"
           onClick={() => {
-            void (async () => {
-              setError(null)
-              setErrorDetail('')
-              try {
+            const capturedLoadKey = activeLoadKeyRef.current
+            const capturedGeneration = loadGenerationRef.current
+            if (capturedLoadKey === null) {
+              return
+            }
+            void runGuardedEditorRetry({
+              capturedKey: `${capturedLoadKey}#${capturedGeneration}`,
+              retryingKeyRef: retryingLoadRef,
+              onBeforeProbe: () => {
+                setError(null)
+                setErrorDetail('')
+              },
+              probeDependencies: async () => {
                 await desktopApi.process.probeDependencies()
-              } catch (probeError) {
+              },
+              onProbeError: (probeError) => {
                 console.warn('[WordEditor] Failed to refresh converter dependencies:', probeError)
-              }
-              setReloadToken((value) => value + 1)
-            })()
+              },
+              isMounted: () => mountedRef.current,
+              isIdentityCurrent: () => (
+                activeLoadKeyRef.current === capturedLoadKey
+                && loadGenerationRef.current === capturedGeneration
+              ),
+              onCommitReload: () => {
+                setReloadToken((value) => value + 1)
+              },
+            })
           }}
         >
           {t('wordEditor.retry')}

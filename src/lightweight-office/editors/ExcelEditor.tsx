@@ -40,6 +40,7 @@ import {
   resolveExcelWorkbookData,
   type LoadedExcelWorkbook,
 } from '../utils/excel-workbook-identity'
+import { consumeExcelCacheBypass, runGuardedEditorRetry } from '../utils/editor-retry-guard'
 import { excelSheetsShareContentReferences, fingerprintExcelSheets } from '../utils/excel-dirty'
 import type {
   XlsxUnmodeledPartCounts,
@@ -564,6 +565,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
   const baselineStatRef = useRef<FileBaselineStat | null>(null)
   const pendingConflictReloadRef = useRef<PendingConflictReload | null>(null)
   const [reloadToken, setReloadToken] = useState(0)
+  const bypassCachePathRef = useRef<string | null>(null)
+  const mountedRef = useRef(true)
+  const retryingLoadRef = useRef<string | null>(null)
   const mountedWorkbookKeyRef = useRef<string | null>(null)
   const readyRef = useRef(false)
   const loadGenerationRef = useRef(0)
@@ -611,6 +615,13 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
   const workbookMetadataRef = useRef<XlsxWorkbookMetadata | undefined>(undefined)
   const hasUnsupportedCharts = unsupportedChartCount > 0
   const hasUnmodeledParts = Boolean(unmodeledParts?.hasUnmodeledParts) || hasUnsupportedCharts
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const formatUnmodeledPartsSummary = useCallback((counts: XlsxUnmodeledPartCounts): string => {
     const items: string[] = []
@@ -841,7 +852,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         // On a cold miss, overlap `stat` and spreadsheet read IPCs in
         // parallel. When a cached workbook exists, `stat` first so a valid hit
         // skips reading and parsing the file completely.
-        const mayHitCache = reloadToken === 0 && hasCachedWorkbookSheets(filePath)
+        const bypassCache = consumeExcelCacheBypass(bypassCachePathRef, filePath)
+        const mayHitCache = !bypassCache && hasCachedWorkbookSheets(filePath)
         let openStat
         let prefetchedBuffer: ArrayBuffer | null = null
         const readBuffer = () => (
@@ -1168,6 +1180,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         if (decision === 'reload') {
           const pendingReload = beginPendingConflictReload(pendingConflictReloadRef, filePath)
           cancelPendingDirtyCheck()
+          bypassCachePathRef.current = filePath
           setReloadToken((value) => value + 1)
           await pendingReload.promise
           return
@@ -1277,6 +1290,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
             } else if (choice === 'reload') {
               const pendingReload = beginPendingConflictReload(pendingConflictReloadRef, filePath)
               cancelPendingDirtyCheck()
+              bypassCachePathRef.current = filePath
               setReloadToken((value) => value + 1)
               await pendingReload.promise
               return
@@ -2061,15 +2075,31 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
           className="inline-flex items-center justify-center rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground shadow-sm transition-colors hover:bg-accent hover:text-accent-foreground"
           data-testid="excel-load-retry"
           onClick={() => {
-            void (async () => {
-              setLoadError(null)
-              try {
+            const capturedIdentity = targetIdentityRef.current
+            const capturedGeneration = loadGenerationRef.current
+            void runGuardedEditorRetry({
+              capturedKey: `${capturedIdentity.filePath}:${capturedIdentity.reloadToken}#${capturedGeneration}`,
+              retryingKeyRef: retryingLoadRef,
+              onBeforeProbe: () => {
+                setLoadError(null)
+              },
+              probeDependencies: async () => {
                 await desktopApi.process.probeDependencies()
-              } catch (probeError) {
+              },
+              onProbeError: (probeError) => {
                 console.warn('[ExcelEditor] Failed to refresh converter dependencies:', probeError)
-              }
-              setReloadToken((value) => value + 1)
-            })()
+              },
+              isMounted: () => mountedRef.current,
+              isIdentityCurrent: () => (
+                targetIdentityRef.current.filePath === capturedIdentity.filePath
+                && targetIdentityRef.current.reloadToken === capturedIdentity.reloadToken
+                && loadGenerationRef.current === capturedGeneration
+              ),
+              onCommitReload: () => {
+                bypassCachePathRef.current = capturedIdentity.filePath
+                setReloadToken((value) => value + 1)
+              },
+            })
           }}
         >
           {t('excelEditor.retry')}

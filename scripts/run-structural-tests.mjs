@@ -82,6 +82,7 @@ export const STRUCTURAL_TESTS = [
   'test-document-zoom-context.mjs',
   'test-editor-command-bridge.mjs',
   'test-editor-preload-scheduling.mjs',
+  'test-editor-retry-guards.ts',
   'test-editor-save-conflict.mjs',
   'test-editor-state-regressions.mjs',
   'test-editor-store-equality.ts',
