@@ -556,6 +556,7 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('function ensureReverseDepIndex(ctx)')
       && content.includes('function collectDirectDependentsFromReverseDepIndex(')
       && content.includes('function getOrBuildDefinedNameCache(ctx, definedNames)')
+      && content.includes('function isAtomicDefinedNameExpansion(text)')
       && content.includes('function normalizeCellRangeCacheKey(txt)')
       && content.includes('if (index && index.volatileKeys.size > 0) {')
       && content.includes('function formatSheetNameForFormula(name)')
