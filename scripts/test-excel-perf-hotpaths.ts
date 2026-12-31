@@ -1511,6 +1511,95 @@ for (const [label, core] of [['ESM', coreEsm], ['CJS', coreCjs]] as const) {
     assert.equal(data[0][0].ct.s[0].v, 'rich-0', `${label}: source inlineStr isolated from pasted clone`)
     assert.ok(dt < 1000, `${label}: 10,000-cell copy-paste took ${dt.toFixed(2)}ms`)
   })
+
+  test(`@fortune-sheet/core (${label}) TSV paste pure values over B1:B2000 in 4000-formula sheet batch-cleans calcChain without O(K*F) blowup`, () => {
+    const totalRows = 10_000
+    const formulaRows = 2000
+    const data: Array<Array<Record<string, unknown> | null>> = Array.from({ length: totalRows }, (_, r) => {
+      if (r < formulaRows) {
+        const aVal = r + 1
+        return [
+          { v: aVal, m: String(aVal), ct: { fa: 'General', t: 'n' } },
+          { v: aVal * 2, m: String(aVal * 2), f: `=A${r + 1}*2`, ct: { fa: 'General', t: 'n' } },
+          { v: aVal + 1, m: String(aVal + 1), f: `=A${r + 1}+1`, ct: { fa: 'General', t: 'n' } },
+          null,
+        ]
+      }
+      return [{ v: r + 1, m: String(r + 1), ct: { fa: 'General', t: 'n' } }, null, null, null]
+    })
+    const calcChain: Array<{ r: number; c: number; id: string }> = []
+    for (let r = 0; r < formulaRows; r += 1) {
+      calcChain.push({ r, c: 1, id: 'sheet-tsv-4k' })
+      calcChain.push({ r, c: 2, id: 'sheet-tsv-4k' })
+    }
+    const sheet = {
+      id: 'sheet-tsv-4k',
+      name: 'Sheet1',
+      status: 1,
+      order: 0,
+      row: totalRows,
+      column: 4,
+      data,
+      calcChain,
+      config: {},
+    }
+    const ctx = core.defaultContext()
+    ctx.formulaCache = new core.FormulaCache()
+    ctx.currentSheetId = sheet.id
+    ctx.allowEdit = true
+    ctx.luckysheetfile = [sheet]
+    ctx.config = sheet.config
+    ctx.groupValuesRefreshData = []
+    core.setFormulaCellInfoMap(ctx, sheet.calcChain, data)
+    core.execFunctionGroup(ctx, 0, 3, 1, sheet.id, data)
+    core.groupValuesRefresh(ctx)
+
+    const tsvValues = Array.from({ length: formulaRows }, (_, r) => String(r + 1)).join('\n')
+    ctx.luckysheet_select_save = [{ row: [0, 0], column: [1, 1], row_focus: 0, column_focus: 1 }]
+    core.selectionCache.isPasteAction = true
+
+    const heapBefore = process.memoryUsage().heapUsed
+    const t0 = performance.now()
+    core.handlePaste(ctx, {
+      clipboardData: {
+        files: [],
+        getData(type: string) {
+          return type === 'text/plain' ? tsvValues : ''
+        },
+      },
+      preventDefault() {},
+      stopPropagation() {},
+    })
+    const dt = performance.now() - t0
+    const heapDeltaMb = (process.memoryUsage().heapUsed - heapBefore) / (1024 * 1024)
+
+    const defaultFactor = Number(process.env.WAE_STRUCTURAL_CONCURRENCY || '1') > 1 ? 2.5 : 1
+    const perfFactor = Math.max(1, Number(process.env.WAE_PERF_BUDGET_FACTOR || String(defaultFactor)))
+
+    assert.equal(sheet.calcChain.length, 2000, `${label}: calcChain must shrink from 4000 to 2000`)
+    assert.equal(data[0][1]?.v, 1, `${label}: B1 overwritten with pure value 1`)
+    assert.equal(data[0][1]?.f, undefined, `${label}: B1 formula cleared`)
+    assert.equal(data[1999][1]?.v, 2000, `${label}: B2000 overwritten with pure value 2000`)
+    assert.equal(data[1999][1]?.f, undefined, `${label}: B2000 formula cleared`)
+    assert.equal(data[0][2]?.f, '=A1+1', `${label}: C1 formula preserved`)
+    assert.equal(
+      Object.keys(ctx.formulaCache.formulaCellInfoMap).length,
+      2000,
+      `${label}: formulaCellInfoMap must contain only the remaining 2000 formulas`,
+    )
+    assert.equal(
+      ctx.formulaCache.reverseDepIndex.formulaNodeDeps.size,
+      2000,
+      `${label}: reverseDepIndex must contain only the remaining 2000 formulas`,
+    )
+    assert.ok(
+      dt < 800 * perfFactor,
+      `${label}: TSV overwrite 2000/4000 formulas took ${dt.toFixed(2)}ms (budget ${(800 * perfFactor).toFixed(0)}ms)`,
+    )
+    console.log(
+      `  [${label} TSV overwrite 2000/4000 formulas] ${dt.toFixed(2)}ms | heapDelta=${heapDeltaMb.toFixed(2)}MB | calcChain=${sheet.calcChain.length}`,
+    )
+  })
 }
 
 test('@fortune-sheet/react Sheet reuses Canvas instance via tableCanvasRef across renders', () => {

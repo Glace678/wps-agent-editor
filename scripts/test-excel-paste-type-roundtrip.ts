@@ -432,12 +432,117 @@ async function runPureImageClipboardFeedbackRegression() {
   console.log('PASS  pure image/png clipboard emits explicit status feedback without falling back to stale copy')
 }
 
+async function runColdCacheFormulaPasteWarmupRegression() {
+  interface FormulaCacheInternal {
+    formulaCellInfoMap: Record<string, unknown> | null
+    reverseDepIndex: { formulaNodeDeps: Map<string, unknown> } | null
+  }
+
+  const buildColdFormulaWorkbook = (core: typeof coreEsm) => {
+    const rows = 500
+    const cols = 6
+    const data: Array<Array<Record<string, unknown> | null>> = Array.from({ length: rows }, () =>
+      Array.from({ length: cols }, () => null),
+    )
+    const calcChain: Array<{ r: number; c: number; id: string }> = []
+    for (let r = 0; r < rows; r += 1) {
+      const aVal = r + 1
+      data[r][0] = { v: aVal, m: String(aVal), ct: { fa: 'General', t: 'n' } }
+      data[r][1] = {
+        v: aVal * 2,
+        m: String(aVal * 2),
+        f: `=A${r + 1}*2`,
+        ct: { fa: 'General', t: 'n' },
+      }
+      data[r][2] = {
+        v: aVal * 2 + 1,
+        m: String(aVal * 2 + 1),
+        f: `=B${r + 1}+1`,
+        ct: { fa: 'General', t: 'n' },
+      }
+      calcChain.push({ r, c: 1, id: 'sheet-1' })
+      calcChain.push({ r, c: 2, id: 'sheet-1' })
+    }
+    const ctx = makeContext(rows, cols)
+    ctx.formulaCache = new core.FormulaCache()
+    ctx.luckysheetfile[0].data = data as unknown as Sheet['data']
+    ctx.luckysheetfile[0].calcChain = calcChain as unknown as Sheet['calcChain']
+    const fc = ctx.formulaCache as unknown as FormulaCacheInternal
+    fc.formulaCellInfoMap = null
+    fc.reverseDepIndex = null
+    return { ctx, data, fc }
+  }
+
+  for (const [label, core] of [
+    ['ESM', coreEsm],
+    ['CJS', coreCjs],
+  ] as const) {
+    for (const mode of ['tsv-pasteHandler', 'single-handleFormulaStringPaste'] as const) {
+      const { ctx, data, fc } = buildColdFormulaWorkbook(core)
+      ctx.luckysheet_select_save = [{ row: [0, 0], column: [3, 3], row_focus: 0, column_focus: 3 }]
+      core.selectionCache.isPasteAction = true
+      const payload = mode === 'tsv-pasteHandler' ? '=A1*3\t99' : '=A1*3'
+      core.handlePaste(ctx, makePasteEvent(payload))
+
+      assert.ok(fc.formulaCellInfoMap, `${label} (${mode}): formulaCellInfoMap must be initialized`)
+      assert.ok(fc.reverseDepIndex, `${label} (${mode}): reverseDepIndex must be initialized`)
+      assert.equal(
+        Object.keys(fc.formulaCellInfoMap).length,
+        1001,
+        `${label} (${mode}): formulaCellInfoMap must retain all 1000 existing formulas + 1 pasted formula`,
+      )
+      assert.equal(
+        fc.reverseDepIndex.formulaNodeDeps.size,
+        1001,
+        `${label} (${mode}): reverseDepIndex must retain all 1000 existing formulas + 1 pasted formula`,
+      )
+      assert.equal(data[0][3]?.v, 3, `${label} (${mode}): pasted formula D1 should evaluate to 3`)
+
+      // Edit existing upstream cell A10 (r=9, c=0) to 500 and verify downstream B10=1000, C10=1001
+      core.setCellValue(ctx, 9, 0, data as unknown as Sheet['data'], 500)
+      core.execFunctionGroup(ctx, 9, 0, 500, 'sheet-1', data as unknown as Sheet['data'])
+      core.groupValuesRefresh(ctx)
+      assert.equal(data[9][1]?.v, 1000, `${label} (${mode}): B10 must recalculate to 1000 after A10=500`)
+      assert.equal(data[9][2]?.v, 1001, `${label} (${mode}): C10 must recalculate to 1001 after A10=500`)
+
+      // Warm-cache overwrite of formula cell B10 with pure value via TSV must remove old formula node
+      ctx.luckysheet_select_save = [{ row: [9, 9], column: [1, 1], row_focus: 9, column_focus: 1 }]
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(ctx, makePasteEvent('777\t888'))
+      assert.equal(data[9][1]?.v, 777, `${label} (${mode}): overwritten B10 should hold pure value 777`)
+      assert.equal(data[9][1]?.f, undefined, `${label} (${mode}): overwritten B10 must not retain formula`)
+      assert.equal(
+        'r9c1isheet-1' in fc.formulaCellInfoMap,
+        false,
+        `${label} (${mode}): overwritten B10 must be removed from formulaCellInfoMap`,
+      )
+      assert.equal(
+        fc.reverseDepIndex.formulaNodeDeps.has('r9c1isheet-1'),
+        false,
+        `${label} (${mode}): overwritten B10 must be removed from reverseDepIndex`,
+      )
+      assert.equal(
+        'r9c2isheet-1' in fc.formulaCellInfoMap,
+        false,
+        `${label} (${mode}): overwritten C10 must be removed from formulaCellInfoMap`,
+      )
+      assert.equal(
+        fc.reverseDepIndex.formulaNodeDeps.has('r9c2isheet-1'),
+        false,
+        `${label} (${mode}): overwritten C10 must be removed from reverseDepIndex`,
+      )
+    }
+  }
+  console.log('PASS  cold-cache TSV paste and handleFormulaStringPaste preserve all 1000 existing formulas and clean overwritten nodes')
+}
+
   console.log('PASS  TSV paste type parsing & apostrophe stripping round-trip cleanly through XLSX')
 
   await runHtmlStyleTrailingNewlineRegression()
   await runTdRuleWithoutVerticalAlignRegression()
   await runRowspanOverflowRegression()
   await runPureImageClipboardFeedbackRegression()
+  await runColdCacheFormulaPasteWarmupRegression()
 }
 
 main().catch((err) => {
