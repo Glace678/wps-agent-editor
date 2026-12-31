@@ -265,8 +265,8 @@ function makeProps(agentId: string) {
 const container = jsdomWindow.document.getElementById('root')!
 const root = createRoot(container)
 
-function renderChat(agentId: string) {
-  act(() => {
+async function renderChat(agentId: string) {
+  await act(async () => {
     root.render(
       React.createElement(
         TooltipProvider,
@@ -283,9 +283,13 @@ function setNativeTextareaValue(textarea: { value: string; dispatchEvent: (event
   textarea.dispatchEvent(new jsdomWindow.Event('input', { bubbles: true }))
 }
 
-// Initial mount
-renderChat('agent-1')
+// Initial mount (await Suspense resolution for lazy AgentMessageList)
+await renderChat('agent-1')
 flushAnimationFrames()
+assert.ok(
+  container.textContent?.includes('Message #1 content'),
+  'lazy AgentMessageList must finish resolving before keystroke isolation assertions',
+)
 
 const textarea = container.querySelector('[data-testid="agent-message-input"]') as (Element & { value: string; style: CSSStyleDeclaration; dispatchEvent: (event: Event) => boolean }) | null
 assert.ok(textarea, 'agent-message-input textarea must be rendered')
@@ -388,7 +392,7 @@ act(() => {
 })
 assert.equal(useAgentStore.getState().drafts['agent-1'], 'Draft for agent 1')
 
-renderChat('agent-2')
+await renderChat('agent-2')
 flushAnimationFrames()
 const textareaAgent2 = container.querySelector('[data-testid="agent-message-input"]') as (Element & { value: string; dispatchEvent: (event: Event) => boolean })
 assert.equal(textareaAgent2.value, '', 'agent-2 should start with empty draft')
@@ -398,7 +402,7 @@ act(() => {
 })
 assert.equal(useAgentStore.getState().drafts['agent-2'], 'Draft for agent 2')
 
-renderChat('agent-1')
+await renderChat('agent-1')
 flushAnimationFrames()
 assert.equal(
   (container.querySelector('[data-testid="agent-message-input"]') as (Element & { value: string })).value,
@@ -407,7 +411,7 @@ assert.equal(
 )
 
 // --- Test 4: Starter prompt populates draft and focuses textarea ---
-renderChat('agent-2')
+await renderChat('agent-2')
 flushAnimationFrames()
 act(() => {
   useAgentStore.getState().setDraft('agent-2', '')
@@ -426,11 +430,101 @@ const activeTextarea = container.querySelector('[data-testid="agent-message-inpu
 assert.equal(activeTextarea.value, promptDraft, 'textarea must display starter prompt text')
 assert.equal(jsdomWindow.document.activeElement, activeTextarea, 'clicking a starter prompt must focus the textarea')
 
-act(() => {
+// --- Test 5: Lazy AgentMessageList stays unmounted on empty state and mounts on visible proposal ---
+resetRenderCounts()
+trackingRenders = true
+await act(async () => {
+  useAgentStore.setState({
+    collaborationRunIds: { 'collab-run-1': true },
+    documentProposals: [
+      {
+        operationId: 'op-collab',
+        runId: 'collab-run-1',
+        agentId: 'agent-2',
+        action: 'replaceText',
+        policy: 'confirm',
+        status: 'pending',
+        preview: {
+          canApply: true,
+          action: 'replaceText',
+          filePath: '/mock/collab.docx',
+          baseRevision: 1,
+          locationLabel: 'Paragraph 1',
+          summary: 'Collab proposal should stay hidden',
+          hunks: [],
+        },
+        createdAt: 1700000000000,
+        updatedAt: 1700000000000,
+      },
+      {
+        operationId: 'op-other-agent',
+        agentId: 'agent-1',
+        action: 'replaceText',
+        policy: 'confirm',
+        status: 'pending',
+        preview: {
+          canApply: true,
+          action: 'replaceText',
+          filePath: '/mock/other.docx',
+          baseRevision: 1,
+          locationLabel: 'Paragraph 2',
+          summary: 'Other agent proposal should stay hidden',
+          hunks: [],
+        },
+        createdAt: 1700000000001,
+        updatedAt: 1700000000001,
+      },
+    ],
+  })
+})
+trackingRenders = false
+assert.equal(
+  renderCounts.AgentMessageList ?? 0,
+  0,
+  'AgentMessageList must stay unmounted when agent-2 has no messages and no visible non-collaboration proposals',
+)
+assert.equal(
+  renderCounts.AgentChatTranscript ?? 0,
+  0,
+  'AgentChatTranscript must not re-render for unrelated collaboration or other-agent proposals',
+)
+
+await act(async () => {
+  const existingProposals = useAgentStore.getState().documentProposals
+  useAgentStore.setState({
+    documentProposals: [
+      ...existingProposals,
+      {
+        operationId: 'op-visible-agent-2',
+        agentId: 'agent-2',
+        action: 'replaceText',
+        policy: 'confirm',
+        status: 'pending',
+        preview: {
+          canApply: true,
+          action: 'replaceText',
+          filePath: '/mock/visible.docx',
+          baseRevision: 1,
+          locationLabel: 'Paragraph 3',
+          summary: 'Visible proposal mounts lazy list',
+          hunks: [],
+        },
+        createdAt: 1700000000002,
+        updatedAt: 1700000000002,
+      },
+    ],
+  })
+})
+assert.ok(
+  container.textContent?.includes('Visible proposal mounts lazy list'),
+  'Visible non-collaboration proposal must mount lazy AgentMessageList and render DocumentProposalCard',
+)
+
+await act(async () => {
   root.unmount()
 })
 
-console.log('PASS agent chat keystroke isolation (0 transcript/message-list/reasoning-picker renders, rAF resize, IME guard, per-agent drafts, starter prompt focus)')
+console.log('PASS agent chat keystroke isolation (0 transcript/message-list/reasoning-picker renders, rAF resize, IME guard, per-agent drafts, starter prompt focus, lazy proposal gating)')
 }
 
 main().catch((error) => {
