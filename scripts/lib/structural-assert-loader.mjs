@@ -1,14 +1,36 @@
 // Module loader that replaces node:assert / node:assert/strict with counting
 // wrappers. On process exit each structural script prints
-// `STRUCTURAL_OK: N assertions`; the runner fails any script whose N is 0 or
-// missing, closing the "exit 0 without a single executed assertion" hole
-// (wps_07 B5).
+// `STRUCTURAL_OK[<nonce>]: N assertions` (or `STRUCTURAL_OK: N assertions`
+// when run standalone without a runner nonce); the runner fails any script
+// whose authenticated count is 0 or missing, closing the "exit 0 without a
+// single executed assertion" hole (wps_07 B5).
 const VIRTUAL_ASSERT = 'structural-virtual:assert'
 const VIRTUAL_ASSERT_STRICT = 'structural-virtual:assert/strict'
 
 // Repo root relative to this loader (scripts/lib/ -> repo root). Injected into
 // the virtual module so it doesn't depend on the caller's cwd.
 const rootUrl = new URL('../../', import.meta.url)
+
+let activeNonce = ''
+let nonceLocked = false
+
+export function setAssertionNonce(nonce) {
+  if (nonceLocked) return
+  nonceLocked = true
+  activeNonce = typeof nonce === 'string' ? nonce : ''
+}
+
+export function initialize(data) {
+  if (data && typeof data.nonce === 'string') {
+    setAssertionNonce(data.nonce)
+  }
+}
+
+export function formatAssertionMarker(count, nonce = activeNonce) {
+  return nonce
+    ? `STRUCTURAL_OK[${nonce}]: ${count} assertions`
+    : `STRUCTURAL_OK: ${count} assertions`
+}
 
 export function resolve(specifier, context, nextResolve) {
   if (
@@ -35,6 +57,9 @@ export function load(url, context, nextLoad) {
 
 function buildSource(url) {
   const strict = url === VIRTUAL_ASSERT_STRICT
+  const markerPrefix = activeNonce
+    ? `STRUCTURAL_OK[${activeNonce}]: `
+    : 'STRUCTURAL_OK: '
   // require() bypasses ESM loader hooks, so the builtin is reachable without
   // re-entering this loader. Base createRequire on the repo root package.json
   // (anchored to this loader's location, not the caller's cwd).
@@ -43,6 +68,7 @@ import { createRequire } from 'node:module'
 const require = createRequire(${JSON.stringify(new URL('package.json', rootUrl).href)})
 const realDefault = require(${strict ? "'node:assert/strict'" : "'node:assert'"})
 const realStrict = require('node:assert/strict')
+const markerPrefix = ${JSON.stringify(markerPrefix)}
 
 let assertionCount = 0
 function wrapMethod(fn) {
@@ -78,7 +104,7 @@ countStrict.ok = countStrict
 
 process.on('exit', () => {
   if (assertionCount > 0) {
-    console.log('STRUCTURAL_OK: ' + assertionCount + ' assertions')
+    console.log(markerPrefix + assertionCount + ' assertions')
   }
 })
 

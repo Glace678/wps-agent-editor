@@ -6,6 +6,7 @@
 // gets the assertion-count loader (scripts/lib/structural-assert-loader.mjs),
 // and a missing/zero STRUCTURAL_OK marker fails here even on exit code 0.
 import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -401,8 +402,15 @@ export function orderTestsForPool(tests, priorityList = PRIORITY_SLOW_TESTS) {
   return ordered
 }
 
-export function parseAssertionCount(stdout) {
-  const marker = ASSERTION_MARKER_RE.exec(stdout)
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+export function parseAssertionCount(stdout, nonce) {
+  const markerRe = nonce
+    ? new RegExp(`STRUCTURAL_OK\\[${escapeRegExp(nonce)}\\]: (\\d+) assertions`)
+    : ASSERTION_MARKER_RE
+  const marker = markerRe.exec(stdout)
   return marker ? Number(marker[1]) : 0
 }
 
@@ -425,6 +433,8 @@ export function runSingleStructuralTest({
   activeChildren,
 }) {
   const nodeArgs = buildNodeArgs(scriptPath, usesTsx)
+  const nonce = randomBytes(16).toString('hex')
+  const childEnv = { ...env, WAE_STRUCTURAL_NONCE: nonce }
   const startedAt = performance.now()
 
   return new Promise((resolve) => {
@@ -435,7 +445,7 @@ export function runSingleStructuralTest({
 
     const child = spawn(process.execPath, nodeArgs, {
       cwd,
-      env,
+      env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
 
@@ -467,7 +477,7 @@ export function runSingleStructuralTest({
       }
 
       const durationMs = performance.now() - startedAt
-      const assertionCount = parseAssertionCount(stdout)
+      const assertionCount = parseAssertionCount(stdout, nonce)
 
       let passed = false
       let reason = null
