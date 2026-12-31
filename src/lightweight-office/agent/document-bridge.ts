@@ -29,6 +29,7 @@ import {
 } from './readonly-locator'
 import { LiveOperationQueue } from './live-operation-queue'
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
+import { DOCUMENT_BRIDGE_ROLLBACK_BUDGETS, resolveCacheBudget } from '@/lib/memory-tier'
 import { errorMessage } from '@/platform/app-error'
 import { isSamePath, pathKey } from '@/lib/path'
 import { readFileBuffer } from '../utils/file-io'
@@ -296,6 +297,12 @@ registerCacheEvictionParticipant({
 })
 
 registerCacheEvictionParticipant({
+  id: 'agentDocumentBridgeRollbackSnapshots',
+  evictIdle: (maxAgeMs, now) => evictIdleRollbackSnapshots(maxAgeMs, now),
+  clear: () => clearRollbackSnapshotsForLifecycle(),
+})
+
+registerCacheEvictionParticipant({
   id: 'wordStructureIndexCache',
   evictIdle: (maxAgeMs, now) => cachedWordStructureIndexCache?.evictIdle(maxAgeMs, now) ?? 0,
   clear: () => cachedWordStructureIndexCache?.clear(),
@@ -325,7 +332,6 @@ function notifyRunEndListeners(runId: string): void {
 // Multi-target runs map `runId -> Map<pathKey, TargetBinding>` so each target
 // tracks its own `generation` and `baseRevision` independently.
 const UNTITLED_TARGET_KEY = '__untitled__'
-const MAX_ROLLBACK_SNAPSHOTS = 64
 
 export interface TargetBinding {
   filePath: string | null
@@ -340,11 +346,17 @@ interface ActiveTabRollbackSnapshot {
   generation: number
   kind: 'text'
   plainText: string
+  /** Stored only when code editor content differs from `plainText` to avoid duplicate string retention. */
   codeText?: string
+  hasCodeEditor: boolean
+  estimatedBytes: number
+  recordedAt: number
 }
 
 const runTargetBindings = new Map<string, Map<string, TargetBinding>>()
 const rollbackSnapshots = new Map<string, ActiveTabRollbackSnapshot>()
+let rollbackSnapshotBytes = 0
+let inFlightMutatingOperations = 0
 let documentGeneration = 0
 let documentFileMeta: { fileLen?: number; modifiedNanos?: string | number } | null = null
 
@@ -386,13 +398,97 @@ function resolveBoundTarget(
   return undefined
 }
 
-function recordRollbackSnapshot(snapshot: ActiveTabRollbackSnapshot): string {
+function estimateRollbackSnapshotBytes(plainText: string, codeText?: string): number {
+  let bytes = plainText.length * 2
+  if (codeText !== undefined) {
+    bytes += codeText.length * 2
+  }
+  return bytes
+}
+
+function createTextRollbackSnapshot(
+  filePath: string,
+  generation: number,
+  plainText: string,
+  codeEditor: CodeEditorAdapter | null,
+): ActiveTabRollbackSnapshot {
+  const hasCodeEditor = codeEditor !== null
+  let codeText: string | undefined
+  if (codeEditor !== null) {
+    const rawCodeText = codeEditor.getValue()
+    if (rawCodeText !== plainText) {
+      codeText = rawCodeText
+    }
+  }
+  const estimatedBytes = estimateRollbackSnapshotBytes(plainText, codeText)
+  return {
+    filePath,
+    pathKey: targetBindingKey(filePath),
+    generation,
+    kind: 'text',
+    plainText,
+    ...(codeText !== undefined ? { codeText } : {}),
+    hasCodeEditor,
+    estimatedBytes,
+    recordedAt: Date.now(),
+  }
+}
+
+function deleteRollbackSnapshot(token: string): boolean {
+  const existing = rollbackSnapshots.get(token)
+  if (!existing) {
+    return false
+  }
+  rollbackSnapshots.delete(token)
+  rollbackSnapshotBytes = Math.max(0, rollbackSnapshotBytes - existing.estimatedBytes)
+  return true
+}
+
+function clearRollbackSnapshots(): void {
+  rollbackSnapshots.clear()
+  rollbackSnapshotBytes = 0
+}
+
+function evictIdleRollbackSnapshots(maxAgeMs: number, now: number = Date.now()): number {
+  if (agentMutating || inFlightMutatingOperations > 0) {
+    return 0
+  }
+  let evicted = 0
+  for (const [token, snapshot] of [...rollbackSnapshots.entries()]) {
+    if (snapshot.generation !== documentGeneration || now - snapshot.recordedAt >= maxAgeMs) {
+      if (deleteRollbackSnapshot(token)) {
+        evicted += 1
+      }
+    }
+  }
+  return evicted
+}
+
+function clearRollbackSnapshotsForLifecycle(): void {
+  if (agentMutating || inFlightMutatingOperations > 0) {
+    return
+  }
+  clearRollbackSnapshots()
+}
+
+function recordRollbackSnapshot(snapshot: ActiveTabRollbackSnapshot): string | undefined {
+  const budget = resolveCacheBudget(DOCUMENT_BRIDGE_ROLLBACK_BUDGETS)
+  if (budget.maxEntries <= 0 || budget.maxBytes <= 0 || snapshot.estimatedBytes > budget.maxBytes) {
+    return undefined
+  }
   const token = `bridge-rb-${crypto.randomUUID()}`
+  snapshot.recordedAt = Date.now()
   rollbackSnapshots.set(token, snapshot)
-  while (rollbackSnapshots.size > MAX_ROLLBACK_SNAPSHOTS) {
+  rollbackSnapshotBytes += snapshot.estimatedBytes
+  while (
+    rollbackSnapshots.size > budget.maxEntries
+    || rollbackSnapshotBytes > budget.maxBytes
+  ) {
     const oldest = rollbackSnapshots.keys().next().value
-    if (oldest === undefined) break
-    rollbackSnapshots.delete(oldest)
+    if (oldest === undefined) {
+      break
+    }
+    deleteRollbackSnapshot(oldest)
   }
   return token
 }
@@ -405,6 +501,7 @@ function changeIdentity(kind: DocKind, filePath: string | null): void {
   cachedWordStructureIndexCache?.invalidate(state.filePath ?? undefined)
   documentFileMeta = null
   operationQueue.clear()
+  clearRollbackSnapshots()
   for (const targets of runTargetBindings.values()) {
     for (const binding of targets.values()) {
       if (binding.generation !== null && binding.generation !== documentGeneration) {
@@ -909,6 +1006,13 @@ export const documentBridge = {
     return operationQueue.getSettledStats()
   },
 
+  getRollbackSnapshotStats(): { entries: number; bytes: number } {
+    return {
+      entries: rollbackSnapshots.size,
+      bytes: rollbackSnapshotBytes,
+    }
+  },
+
   setPlainTextLocateHandler(handler: PlainTextLocateHandler | null) {
     plainTextLocateHandler = handler
   },
@@ -1184,6 +1288,7 @@ export const documentBridge = {
     changeIdentity('none', null)
     if (wasNone) {
       operationQueue.clear()
+      clearRollbackSnapshots()
       cachedWordStructureIndexCache?.clear()
       notifyIdentityResetListeners()
     }
@@ -1278,16 +1383,16 @@ export const documentBridge = {
         error: 'STALE_DOCUMENT_TARGET',
       }
     }
-    rollbackSnapshots.delete(rollbackToken)
+    deleteRollbackSnapshot(rollbackToken)
     if (snapshot.kind === 'text') {
       invokeWithSyncSuppression(() => {
-        if (state.codeEditor && snapshot.codeText !== undefined) {
+        if (state.codeEditor && snapshot.hasCodeEditor) {
           const endLineNumber = Math.max(1, state.codeEditor.getLineCount())
           const endColumn = Math.max(1, state.codeEditor.getLineMaxColumn(endLineNumber))
           state.codeEditor.executeEdits('agent-rollback', [
             {
               range: { startLineNumber: 1, startColumn: 1, endLineNumber, endColumn },
-              text: snapshot.codeText,
+              text: snapshot.codeText ?? snapshot.plainText,
             },
           ])
           state.codeEditor.pushUndoStop?.()
@@ -1578,15 +1683,9 @@ export const documentBridge = {
         const isMutatingOp = !isReadOnlyAction(operation.action)
         const preEditSnapshot: ActiveTabRollbackSnapshot | null =
           isMutatingOp && state.kind === 'text' && state.filePath !== null
-            ? {
-                filePath: state.filePath,
-                pathKey: targetBindingKey(state.filePath),
-                generation: documentGeneration,
-                kind: 'text',
-                plainText: state.plainText,
-                ...(state.codeEditor ? { codeText: state.codeEditor.getValue() } : {}),
-              }
+            ? createTextRollbackSnapshot(state.filePath, documentGeneration, state.plainText, state.codeEditor)
             : null
+        let trackedMutatingOp = false
         try {
           // A listener can switch tabs synchronously while handling preparation.
           if (!stillCurrent()) return stale()
@@ -1609,6 +1708,8 @@ export const documentBridge = {
           if (isMutatingOp) {
             lastAgentWorkbookFingerprint = null
             agentMutating = true
+            inFlightMutatingOperations += 1
+            trackedMutatingOp = true
             suppressUserRevision = state.kind !== 'pdf'
           }
           const result = await executeVisibleCommand(operation, executionGuard)
@@ -1682,6 +1783,9 @@ export const documentBridge = {
           emitDocumentEvent('operation-rejected', operation, { message })
           return { success: false, operationId, revision: state.revision, error: message }
         } finally {
+          if (trackedMutatingOp) {
+            inFlightMutatingOperations = Math.max(0, inFlightMutatingOperations - 1)
+          }
           const expectedGen = boundTarget ? boundTarget.generation : generation
           if (expectedGen === documentGeneration) {
             agentMutating = false
