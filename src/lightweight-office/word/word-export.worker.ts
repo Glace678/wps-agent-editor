@@ -1,4 +1,5 @@
 import JSZip from 'jszip'
+import { SuperConverter } from 'superdoc/converter'
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 const RELATIONSHIPS_NS = 'http://schemas.openxmlformats.org/package/2006/relationships'
@@ -104,7 +105,79 @@ export interface BaseDocxEntry {
   content: string | Uint8Array | ArrayBuffer
 }
 
-export interface WordExportWorkerRequest {
+export interface WordExportRawSnapshotData {
+  documentJson: unknown
+  documentDeclaration: Record<string, string> | null
+  declaration: Record<string, string> | null
+  initialJSONDeclaration: Record<string, string> | null
+  convertedXmlMetadata: Record<string, unknown>
+  savedBodySectPr: unknown
+  pageStyles: unknown
+  numbering: unknown
+  bodySectPr: unknown
+  documentAttributes: Record<string, string> | null
+  headers: Record<string, unknown>
+  footers: Record<string, unknown>
+  activeHeaderIds: string[]
+  activeFooterIds: string[]
+  headerIds: Record<string, string> | null
+  footerIds: Record<string, string> | null
+  importedBodyHasHeaderRef: boolean
+  importedBodyHasFooterRef: boolean
+  headerFooterModified: boolean
+  footnoteProperties: unknown
+  viewSetting: unknown
+  docHiglightColors: unknown
+  footnotes: unknown[]
+  endnotes: unknown[]
+  commentsWithParaIds: unknown[]
+  commentDefinitions: unknown[]
+  commentsExportType: string | undefined
+  commentThreadingProfile: unknown
+  importedCommentsSnapshot: unknown
+  trackedChangesOptions: { replacements?: string } | null
+  trackedChangeIdMap: unknown
+  trackedChangeIdMapsByPart: unknown
+  trackedChangeSourceIdMapByPart: unknown
+  sessionManagedNoteIds: unknown
+  bibliographyPart: unknown
+  documentOrigin: string
+  documentModified: boolean
+  documentGuid: string | null
+  removedCustomXmlPaths: string[]
+  statFieldCacheMap: unknown
+  wordStats: unknown
+  hasTotalPageNumber: boolean
+  headerReservedWordIds: Array<[string, string]>
+  emptyParagraphJson: unknown
+  isFinalDoc: boolean
+  fieldsHighlightColor: string | null
+  preserveSdtWrappers: boolean
+  isHeaderOrFooter: boolean
+  isChildEditor: boolean
+  hasOriginalDocxFile: boolean
+  hasTrackedChangeSourceIdMapProperty: boolean
+  filteredMetadataParts: Record<string, string> | null
+  customUpdatedFiles: Record<string, string | null> | null
+}
+
+interface WorkerSnapshotConversionResult {
+  declaration: Record<string, string> | null
+  xmlParts: Record<string, XmlJsonNode>
+  rawUpdatedDocs: Record<string, string | null>
+  stripSdSpacePaths: string[]
+  stripAttachedTemplateOnSettings: boolean
+  extraMedia: Record<string, ArrayBuffer>
+}
+
+interface SuperConverterWorkerStatic {
+  exportSnapshotToXmlParts?: (
+    snapshot: WordExportRawSnapshotData,
+  ) => Promise<WorkerSnapshotConversionResult>
+}
+
+export interface WordExportXmlPartsWorkerRequest {
+  mode?: 'xmlParts'
   id: number
   declaration: Record<string, string> | null
   xmlParts: Record<string, XmlJsonNode>
@@ -117,6 +190,21 @@ export interface WordExportWorkerRequest {
   fonts: Record<string, ArrayBuffer>
   compression: 'DEFLATE' | 'STORE'
 }
+
+export interface WordExportSnapshotWorkerRequest {
+  mode: 'snapshot'
+  id: number
+  snapshot: WordExportRawSnapshotData
+  originalDocxBuffer: ArrayBuffer | null
+  baseDocxEntries: BaseDocxEntry[] | null
+  media: Record<string, ArrayBuffer>
+  fonts: Record<string, ArrayBuffer>
+  compression: 'DEFLATE' | 'STORE'
+}
+
+export type WordExportWorkerRequest =
+  | WordExportXmlPartsWorkerRequest
+  | WordExportSnapshotWorkerRequest
 
 export type WordExportWorkerResponse =
   | { id: number; ok: true; buffer: ArrayBuffer }
@@ -765,17 +853,47 @@ function preserveExistingEntryCompression(zip: JSZip): void {
 }
 
 async function handleExportRequest(request: WordExportWorkerRequest): Promise<ArrayBuffer> {
-  const stripSdSpaceSet = new Set(request.stripSdSpacePaths)
-  const updatedDocs: Record<string, string | null> = { ...request.rawUpdatedDocs }
+  let declaration: Record<string, string> | null
+  let xmlParts: Record<string, XmlJsonNode>
+  let rawUpdatedDocs: Record<string, string | null>
+  let stripSdSpacePaths: string[]
+  let stripAttachedTemplateOnSettings: boolean
+  let media: Record<string, ArrayBuffer> = request.media
 
-  for (const [partPath, rootNode] of Object.entries(request.xmlParts)) {
-    let xml = serializeXmlPart(rootNode, request.declaration)
+  if (request.mode === 'snapshot') {
+    const exportSnapshotToXmlParts =
+      (SuperConverter as unknown as SuperConverterWorkerStatic).exportSnapshotToXmlParts
+    if (typeof exportSnapshotToXmlParts !== 'function') {
+      throw new Error('SuperConverter.exportSnapshotToXmlParts is not available in export worker')
+    }
+    const converted = await exportSnapshotToXmlParts(request.snapshot)
+    declaration = converted.declaration
+    xmlParts = converted.xmlParts
+    rawUpdatedDocs = converted.rawUpdatedDocs
+    stripSdSpacePaths = converted.stripSdSpacePaths
+    stripAttachedTemplateOnSettings = converted.stripAttachedTemplateOnSettings
+    if (converted.extraMedia && Object.keys(converted.extraMedia).length > 0) {
+      media = { ...request.media, ...converted.extraMedia }
+    }
+  } else {
+    declaration = request.declaration
+    xmlParts = request.xmlParts
+    rawUpdatedDocs = request.rawUpdatedDocs
+    stripSdSpacePaths = request.stripSdSpacePaths
+    stripAttachedTemplateOnSettings = request.stripAttachedTemplateOnSettings
+  }
+
+  const stripSdSpaceSet = new Set(stripSdSpacePaths)
+  const updatedDocs: Record<string, string | null> = { ...rawUpdatedDocs }
+
+  for (const [partPath, rootNode] of Object.entries(xmlParts)) {
+    let xml = serializeXmlPart(rootNode, declaration)
     if (stripSdSpaceSet.has(partPath)) {
       xml = xml.replace(/\[\[sdspace\]\]/g, '')
     }
     if (
       partPath === 'word/settings.xml'
-      && request.stripAttachedTemplateOnSettings
+      && stripAttachedTemplateOnSettings
       && /<\w+:attachedTemplate\b/i.test(xml)
     ) {
       xml = xml.replace(/<\w+:attachedTemplate\b[^>]*\/?>/gi, '')
@@ -814,7 +932,7 @@ async function handleExportRequest(request: WordExportWorkerRequest): Promise<Ar
     }
   }
 
-  for (const [mediaPath, mediaBuffer] of Object.entries(request.media)) {
+  for (const [mediaPath, mediaBuffer] of Object.entries(media)) {
     const mediaOptions = isPrecompressedMediaPath(mediaPath)
       ? { compression: 'STORE' as const }
       : xmlFileOptions
@@ -831,7 +949,7 @@ async function handleExportRequest(request: WordExportWorkerRequest): Promise<Ar
     zip.file(fontPath, fontBuffer, fontOptions)
   }
 
-  await updateContentTypesInZip(zip, request.media, updatedDocs, request.fonts, xmlFileOptions)
+  await updateContentTypesInZip(zip, media, updatedDocs, request.fonts, xmlFileOptions)
   await syncPackageMetadataInZip(zip, xmlFileOptions)
 
   return await zip.generateAsync({

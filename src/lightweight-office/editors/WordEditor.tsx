@@ -104,7 +104,7 @@ import {
 import {
   WordExportWorkerClient,
   canUseWordExportWorker,
-  type WordExportSnapshotPayload,
+  type WordDocxOffloadPackager,
 } from '../word/word-export-worker-client'
 import { WordCaret } from '../components/WordCaret'
 import {
@@ -440,7 +440,7 @@ type WordSuperdocWithCleanups = Omit<SuperDocInstance, 'toolbar'> & {
   __wordFontColorPickerCleanup?: () => void
   __wordDocumentModeCleanup?: () => void
   __wordCommentsDirtyCleanup?: () => void
-  __wpsDocxPackager?: (payload: WordExportSnapshotPayload) => Promise<Blob | null>
+  __wpsDocxPackager?: WordDocxOffloadPackager
   toolbar?: (SuperDocInstance['toolbar'] & WordColorToolbar & {
     config?: { texts?: Record<string, string> }
     emitCommand?: (payload: {
@@ -2245,8 +2245,8 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
           exportWorkerClientRef.current = new WordExportWorkerClient()
         }
         const workerClient = exportWorkerClientRef.current
-        ;(instance as WordSuperdocWithCleanups).__wpsDocxPackager = (payload) =>
-          workerClient.packageDocx(payload)
+        ;(instance as WordSuperdocWithCleanups).__wpsDocxPackager =
+          workerClient.createOffloadPackager()
       }
       const blob = await exportWordDocumentForSave({
         exportDocx: () => instance.export({ triggerDownload: false }),
