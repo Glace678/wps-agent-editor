@@ -1,5 +1,4 @@
 import type { Sheet } from '@fortune-sheet/core'
-import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import type { XlsxWorkbookMetadata } from './xlsx-convert'
 import { loadXlsxConvert } from './xlsx-convert-loader'
 import {
@@ -8,30 +7,32 @@ import {
   type XlsxExportWorkerRequest,
   type XlsxExportWorkerResponse,
 } from './xlsx-export-snapshot'
+import { countSheetCells } from './xlsx-import-protocol'
+import {
+  acquireXlsxWorker,
+  disposeXlsxWorker,
+  releaseXlsxWorker,
+  unrefTimer,
+  type XlsxWorkerLike,
+} from './xlsx-worker-pool'
 
-const DEFAULT_XLSX_EXPORT_TIMEOUT_MS = 60_000
-const IDLE_WORKER_TTL_MS = 60_000
+export const DEFAULT_XLSX_EXPORT_TIMEOUT_MS = 60_000
 
-export interface XlsxExportWorkerLike {
-  postMessage: {
-    (message: unknown, transfer: Transferable[]): void
-    (message: unknown, options?: StructuredSerializeOptions): void
-  }
-  terminate: () => void
-  addEventListener: (
-    type: 'message' | 'error' | 'messageerror',
-    listener: (event: Event) => void,
-  ) => void
-  removeEventListener: (
-    type: 'message' | 'error' | 'messageerror',
-    listener: (event: Event) => void,
-  ) => void
-}
+/**
+ * Small workbooks (<= 2,500 authored cells) export on the main thread to avoid
+ * cold-starting the ~3 MB XLSX worker bundle when no warm worker is needed.
+ */
+export const XLSX_EXPORT_WORKER_MIN_CELLS = 2_500
+
+export type XlsxExportWorkerLike = XlsxWorkerLike
 
 export interface ExportSheetsToXlsxOptions {
   workbookMetadata?: XlsxWorkbookMetadata
   allowDegradedPreservation?: boolean
   timeoutMs?: number
+  signal?: AbortSignal
+  forceWorker?: boolean
+  minWorkerCells?: number
   workerFactory?: () => XlsxExportWorkerLike
 }
 
@@ -45,22 +46,20 @@ export class XlsxExportWorkerError extends Error {
   }
 }
 
-interface PendingExportRequest {
-  resolve: (buffer: ArrayBuffer) => void
-  reject: (error: Error) => void
-  timer: ReturnType<typeof setTimeout>
-}
-
-interface ActiveWorkerSession {
-  worker: XlsxExportWorkerLike
-  pending: Map<number, PendingExportRequest>
-  idleTimer: ReturnType<typeof setTimeout> | null
-  onMessage: (event: Event) => void
-  onError: (event: Event) => void
-}
-
-let sharedSession: ActiveWorkerSession | null = null
 let nextRequestId = 1
+
+function createAbortError(): Error {
+  const err = new Error('XLSX export cancelled')
+  err.name = 'AbortError'
+  return err
+}
+
+function resolveExportTimeoutMs(timeoutMs?: number): number {
+  if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    return timeoutMs
+  }
+  return DEFAULT_XLSX_EXPORT_TIMEOUT_MS
+}
 
 function isExportWorkerResponse(value: unknown): value is XlsxExportWorkerResponse {
   if (typeof value !== 'object' || value === null) {
@@ -72,215 +71,198 @@ function isExportWorkerResponse(value: unknown): value is XlsxExportWorkerRespon
     && typeof candidate.ok === 'boolean'
 }
 
-function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
-  const handle = timer as { unref?: () => void }
-  if (typeof handle.unref === 'function') {
-    handle.unref()
+function buildMainThreadExportOptions(
+  options?: ExportSheetsToXlsxOptions,
+): { workbookMetadata?: XlsxWorkbookMetadata; allowDegradedPreservation?: boolean } | undefined {
+  if (!options) {
+    return undefined
   }
+  const resolved: {
+    workbookMetadata?: XlsxWorkbookMetadata
+    allowDegradedPreservation?: boolean
+  } = {}
+  let hasField = false
+  if (options.workbookMetadata) {
+    resolved.workbookMetadata = options.workbookMetadata
+    hasField = true
+  }
+  if (options.allowDegradedPreservation !== undefined) {
+    resolved.allowDegradedPreservation = options.allowDegradedPreservation
+    hasField = true
+  }
+  return hasField ? resolved : undefined
 }
 
-function clearSessionIdleTimer(session: ActiveWorkerSession): void {
-  if (session.idleTimer !== null) {
-    clearTimeout(session.idleTimer)
-    session.idleTimer = null
+async function exportXlsxOnMainThread(
+  sparseSnapshot: Sheet[],
+  options?: ExportSheetsToXlsxOptions,
+): Promise<ArrayBuffer> {
+  const signal = options?.signal
+  if (signal?.aborted) {
+    throw createAbortError()
   }
-}
-
-function teardownSession(
-  session: ActiveWorkerSession,
-  error?: XlsxExportWorkerError,
-): void {
-  clearSessionIdleTimer(session)
-  session.worker.removeEventListener('message', session.onMessage)
-  session.worker.removeEventListener('error', session.onError)
-  session.worker.removeEventListener('messageerror', session.onError)
-  if (sharedSession === session) {
-    sharedSession = null
+  const { sheetsToXlsxBuffer } = await loadXlsxConvert()
+  if (signal?.aborted) {
+    throw createAbortError()
   }
-  try {
-    session.worker.terminate()
-  } catch {
-    // Worker may already be terminated.
-  }
-  if (error) {
-    for (const entry of session.pending.values()) {
-      clearTimeout(entry.timer)
-      entry.reject(error)
-    }
-  }
-  session.pending.clear()
-}
-
-function scheduleSessionIdleCleanup(session: ActiveWorkerSession): void {
-  clearSessionIdleTimer(session)
-  if (session.pending.size > 0 || sharedSession !== session) {
-    return
-  }
-  const timer = setTimeout(() => {
-    if (sharedSession === session && session.pending.size === 0) {
-      teardownSession(session)
-    }
-  }, IDLE_WORKER_TTL_MS)
-  unrefTimer(timer)
-  session.idleTimer = timer
-}
-
-function createWorkerSession(
-  worker: XlsxExportWorkerLike,
-  isShared: boolean,
-): ActiveWorkerSession {
-  const session: ActiveWorkerSession = {
-    worker,
-    pending: new Map(),
-    idleTimer: null,
-    onMessage: (event: Event) => {
-      const messageEvent = event as MessageEvent<unknown>
-      if (!isExportWorkerResponse(messageEvent.data)) {
-        return
-      }
-      const response = messageEvent.data
-      const entry = session.pending.get(response.requestId)
-      if (!entry) {
-        return
-      }
-      session.pending.delete(response.requestId)
-      clearTimeout(entry.timer)
-      if (response.ok) {
-        entry.resolve(response.buffer)
-      } else {
-        entry.reject(
-          new XlsxExportWorkerError(response.error.code, response.error.message),
-        )
-      }
-      if (isShared) {
-        scheduleSessionIdleCleanup(session)
-      } else if (session.pending.size === 0) {
-        teardownSession(session)
-      }
-    },
-    onError: (event: Event) => {
-      const errorEvent = event as ErrorEvent
-      const detail = typeof errorEvent.message === 'string' && errorEvent.message.length > 0
-        ? errorEvent.message
-        : 'XLSX export worker encountered an unexpected error'
-      teardownSession(session, new XlsxExportWorkerError('worker-error', detail))
-    },
-  }
-
-  worker.addEventListener('message', session.onMessage)
-  worker.addEventListener('error', session.onError)
-  worker.addEventListener('messageerror', session.onError)
-  return session
-}
-
-function createDefaultWorker(): XlsxExportWorkerLike {
-  return new Worker(new URL('./xlsx-export.worker.ts', import.meta.url), {
-    type: 'module',
-    name: 'xlsx-export-worker',
-  })
-}
-
-function acquireSession(
-  workerFactory?: () => XlsxExportWorkerLike,
-): ActiveWorkerSession {
-  if (workerFactory) {
-    return createWorkerSession(workerFactory(), false)
-  }
-  if (!sharedSession) {
-    sharedSession = createWorkerSession(createDefaultWorker(), true)
-  }
-  clearSessionIdleTimer(sharedSession)
-  return sharedSession
+  return sheetsToXlsxBuffer(sparseSnapshot, buildMainThreadExportOptions(options))
 }
 
 export function disposeXlsxExportWorker(): void {
-  if (sharedSession) {
-    teardownSession(
-      sharedSession,
-      new XlsxExportWorkerError('worker-error', 'XLSX export worker was disposed'),
-    )
-  }
+  disposeXlsxWorker()
 }
-
-registerCacheEvictionParticipant({
-  id: 'xlsxExportWorker',
-  evictIdle: () => {
-    if (!sharedSession || sharedSession.pending.size > 0) return 0
-    teardownSession(sharedSession)
-    return 1
-  },
-  clear: () => {
-    if (sharedSession && sharedSession.pending.size === 0) {
-      teardownSession(sharedSession)
-    }
-  },
-})
 
 export async function exportSheetsToXlsxBuffer(
   sheets: readonly Sheet[],
   options?: ExportSheetsToXlsxOptions,
 ): Promise<ArrayBuffer> {
+  const signal = options?.signal
+  if (signal?.aborted) {
+    throw createAbortError()
+  }
+
   const sparseSnapshot = extractXlsxExportSnapshot(sheets)
-  const fallbackOptions = options?.workbookMetadata || options?.allowDegradedPreservation !== undefined
-    ? {
-        ...(options.workbookMetadata ? { workbookMetadata: options.workbookMetadata } : {}),
-        ...(options.allowDegradedPreservation !== undefined
-          ? { allowDegradedPreservation: options.allowDegradedPreservation }
-          : {}),
-      }
-    : undefined
+  const cellCount = countSheetCells(sparseSnapshot)
+  const minWorkerCells = options?.minWorkerCells ?? XLSX_EXPORT_WORKER_MIN_CELLS
+  const shouldUseWorker =
+    options?.forceWorker === true
+    || options?.workerFactory !== undefined
+    || cellCount > minWorkerCells
 
-  if (!options?.workerFactory && typeof Worker === 'undefined') {
-    const { sheetsToXlsxBuffer } = await loadXlsxConvert()
-    return sheetsToXlsxBuffer(sparseSnapshot, fallbackOptions)
+  if (!shouldUseWorker) {
+    return exportXlsxOnMainThread(sparseSnapshot, options)
   }
 
-  let session: ActiveWorkerSession
-  try {
-    session = acquireSession(options?.workerFactory)
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    throw new XlsxExportWorkerError('worker-error', message)
+  const acquired = acquireXlsxWorker(options?.workerFactory, 'xlsx-export')
+  if (acquired === null) {
+    return exportXlsxOnMainThread(sparseSnapshot, options)
   }
 
+  const { worker, reusable } = acquired
   const requestId = nextRequestId
   nextRequestId += 1
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_XLSX_EXPORT_TIMEOUT_MS
+  const timeoutMs = resolveExportTimeoutMs(options?.timeoutMs)
 
   return new Promise<ArrayBuffer>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      if (!session.pending.has(requestId)) {
+    let settled = false
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null
+
+    const cleanup = (terminateWorker: boolean): void => {
+      if (timeoutTimer !== null) {
+        clearTimeout(timeoutTimer)
+        timeoutTimer = null
+      }
+      worker.removeEventListener('message', handleMessage)
+      worker.removeEventListener('error', handleError)
+      worker.removeEventListener('messageerror', handleMessageError)
+      if (signal) {
+        signal.removeEventListener('abort', handleAbort)
+      }
+      releaseXlsxWorker(worker, reusable, terminateWorker)
+    }
+
+    const handleAbort = (): void => {
+      if (settled) {
         return
       }
-      teardownSession(
-        session,
+      settled = true
+      cleanup(true)
+      reject(createAbortError())
+    }
+
+    const handleTimeout = (): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup(true)
+      reject(
         new XlsxExportWorkerError(
           'worker-timeout',
           `XLSX export worker timed out after ${timeoutMs} ms`,
         ),
       )
-    }, timeoutMs)
-    unrefTimer(timer)
+    }
 
-    session.pending.set(requestId, { resolve, reject, timer })
+    const handleError = (event: Event): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup(true)
+      const errorEvent = event as ErrorEvent
+      const detail = typeof errorEvent.message === 'string' && errorEvent.message.length > 0
+        ? errorEvent.message
+        : 'XLSX export worker encountered an unexpected error'
+      reject(new XlsxExportWorkerError('worker-error', detail))
+    }
+
+    const handleMessageError = (): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup(true)
+      reject(
+        new XlsxExportWorkerError(
+          'worker-error',
+          'XLSX export worker returned an unreadable message',
+        ),
+      )
+    }
+
+    const handleMessage = (event: Event): void => {
+      if (settled) {
+        return
+      }
+      const messageEvent = event as MessageEvent<unknown>
+      if (!isExportWorkerResponse(messageEvent.data)) {
+        return
+      }
+      if (messageEvent.data.requestId !== requestId) {
+        return
+      }
+      settled = true
+      cleanup(false)
+
+      const response = messageEvent.data
+      if (response.ok) {
+        resolve(response.buffer)
+        return
+      }
+      reject(new XlsxExportWorkerError(response.error.code, response.error.message))
+    }
+
+    worker.addEventListener('message', handleMessage)
+    worker.addEventListener('error', handleError)
+    worker.addEventListener('messageerror', handleMessageError)
+    if (signal) {
+      signal.addEventListener('abort', handleAbort, { once: true })
+    }
+    timeoutTimer = setTimeout(handleTimeout, timeoutMs)
+    unrefTimer(timeoutTimer)
 
     const request: XlsxExportWorkerRequest = {
       type: 'export-xlsx',
       requestId,
       sheets: sparseSnapshot,
-      ...(options?.workbookMetadata
-        ? { workbookMetadata: options.workbookMetadata }
-        : {}),
-      ...(options?.allowDegradedPreservation !== undefined
-        ? { allowDegradedPreservation: options.allowDegradedPreservation }
-        : {}),
+    }
+    if (options?.workbookMetadata) {
+      request.workbookMetadata = options.workbookMetadata
+    }
+    if (options?.allowDegradedPreservation !== undefined) {
+      request.allowDegradedPreservation = options.allowDegradedPreservation
     }
 
     try {
-      session.worker.postMessage(request)
+      worker.postMessage(request)
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      teardownSession(session, new XlsxExportWorkerError('worker-error', message))
+      if (!settled) {
+        settled = true
+        cleanup(true)
+        const message = error instanceof Error ? error.message : String(error)
+        reject(new XlsxExportWorkerError('worker-error', message))
+      }
     }
   })
 }

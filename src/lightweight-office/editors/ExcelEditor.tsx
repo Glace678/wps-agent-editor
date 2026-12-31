@@ -52,7 +52,10 @@ import { DEFAULT_SPREADSHEET_FONT_SIZE } from '../utils/xlsx-defaults'
 import { csvBufferToSheets, sheetsToCsvBuffer } from '../utils/xlsx-csv'
 import { importXlsxWorkbook } from '../utils/xlsx-import-client'
 import { decodeXlsxImportPayload } from '../utils/xlsx-import-protocol'
-import { exportSheetsToXlsxBuffer } from '../utils/xlsx-export-worker-client'
+import {
+  exportSheetsToXlsxBuffer,
+  type ExportSheetsToXlsxOptions,
+} from '../utils/xlsx-export-worker-client'
 import {
   canWorkbookCellCountFitInCache,
   getCachedWorkbookEntry,
@@ -567,6 +570,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
   const mountedWorkbookKeyRef = useRef<string | null>(null)
   const readyRef = useRef(false)
   const loadGenerationRef = useRef(0)
+  const lifecycleAbortControllerRef = useRef<AbortController | null>(null)
   const saveChainRef = useRef<Promise<void>>(Promise.resolve())
   const activeSaveCountRef = useRef(0)
   /** Ignore Fortune churn until the workbook has settled after open. */
@@ -834,6 +838,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     // only formats this app cannot write (xls/ods/…) are promoted to .xlsx.
     const sourceExtension = getExtension(filePath)
     const abortController = new AbortController()
+    lifecycleAbortControllerRef.current = abortController
     savePathRef.current = resolveSavePathForSpreadsheet(filePath)
 
     async function load() {
@@ -1021,6 +1026,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     return () => {
       cancelled = true
       abortController.abort()
+      if (lifecycleAbortControllerRef.current === abortController) {
+        lifecycleAbortControllerRef.current = null
+      }
       cancelPendingCacheWrite()
       loadGenerationRef.current += 1
       loadedWorkbookRef.current = null
@@ -1236,17 +1244,18 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
           }
         }
         const writtenFingerprint = fingerprintExcelSheets(snapshot)
+        const exportOptions: ExportSheetsToXlsxOptions = {}
+        const lifecycleSignal = lifecycleAbortControllerRef.current?.signal
+        if (lifecycleSignal) {
+          exportOptions.signal = lifecycleSignal
+        }
+        if (workbookMetadataRef.current) {
+          exportOptions.workbookMetadata = workbookMetadataRef.current
+          exportOptions.allowDegradedPreservation = !preservationAssessment.canPreserveLosslessly
+        }
         let buffer: ArrayBuffer | null = isCsvTarget
           ? sheetsToCsvBuffer(snapshot)
-          : await exportSheetsToXlsxBuffer(
-              snapshot,
-              workbookMetadataRef.current
-                ? {
-                    workbookMetadata: workbookMetadataRef.current,
-                    allowDegradedPreservation: !preservationAssessment.canPreserveLosslessly,
-                  }
-                : undefined,
-            )
+          : await exportSheetsToXlsxBuffer(snapshot, exportOptions)
         if (!isCurrent()) {
           buffer = null
           throw new Error(t('errors.cancelled'))

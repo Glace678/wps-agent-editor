@@ -641,6 +641,48 @@ async function run() {
     assert.equal(terminatedCount, 2)
   }
 
+  // 16. Import worker timeout watchdog terminates unresponsive worker and rejects with AppError('timeout')
+  {
+    const sampleBuf = await buildMinimalXlsxBuffer()
+    let hangTerminated = 0
+    const makeHangingWorker = (): Worker => {
+      const listeners = new Map<string, Set<(event: Event) => void>>()
+      const fake = {
+        addEventListener(type: string, listener: (event: Event) => void) {
+          let set = listeners.get(type)
+          if (!set) {
+            set = new Set()
+            listeners.set(type, set)
+          }
+          set.add(listener)
+        },
+        removeEventListener(type: string, listener: (event: Event) => void) {
+          listeners.get(type)?.delete(listener)
+        },
+        postMessage() {
+          // Intentionally never respond to exercise timeout watchdog.
+        },
+        terminate() {
+          hangTerminated += 1
+        },
+      }
+      return fake as unknown as Worker
+    }
+
+    await assert.rejects(
+      () => importXlsxWorkbook(sampleBuf, {
+        forceWorker: true,
+        timeoutMs: 25,
+        createWorker: makeHangingWorker,
+      }),
+      (err: unknown) => err instanceof AppError
+        && err.code === 'timeout'
+        && err.message.includes('timed out'),
+      'unresponsive import worker must reject with structured AppError(timeout)',
+    )
+    assert.equal(hangTerminated, 1, 'timed-out import worker must be terminated')
+  }
+
   console.log('xlsx-import-bounds tests passed')
 }
 

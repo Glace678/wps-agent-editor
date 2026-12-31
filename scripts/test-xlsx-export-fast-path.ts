@@ -22,7 +22,9 @@ import {
   type XlsxExportWorkerResponse,
 } from '../src/lightweight-office/utils/xlsx-export-snapshot'
 import {
+  XLSX_EXPORT_WORKER_MIN_CELLS,
   XlsxExportWorkerError,
+  disposeXlsxExportWorker,
   exportSheetsToXlsxBuffer,
   type XlsxExportWorkerLike,
 } from '../src/lightweight-office/utils/xlsx-export-worker-client'
@@ -271,16 +273,31 @@ function verifySourceContracts(): void {
     'sheetsToXlsxBuffer must use fused single-pass ZIP patching instead of sequential buffer patchers',
   )
 
-  const workerSrc = read('src/lightweight-office/utils/xlsx-export.worker.ts')
+  const workerSrc = read('src/lightweight-office/utils/xlsx.worker.ts')
   assert.match(
     workerSrc,
     /self\.postMessage\(response, \{ transfer \}\)/,
-    'xlsx-export.worker.ts must transfer the exported ArrayBuffer zero-copy',
+    'xlsx.worker.ts must transfer the exported ArrayBuffer zero-copy',
   )
   assert.match(
     workerSrc,
     /\[buffer\]/,
-    'xlsx-export.worker.ts must pass [buffer] in the Transferable list',
+    'xlsx.worker.ts must pass [buffer] in the Transferable list',
+  )
+  assert.match(
+    workerSrc,
+    /\[payloadBuffer\]/,
+    'xlsx.worker.ts must pass [payloadBuffer] in the Transferable list for import',
+  )
+  assert.match(
+    workerSrc,
+    /candidate\.type === 'import-xlsx'/,
+    'xlsx.worker.ts must route import-xlsx requests',
+  )
+  assert.match(
+    workerSrc,
+    /candidate\.type === 'export-xlsx'/,
+    'xlsx.worker.ts must route export-xlsx requests',
   )
 
   const editorSrc = read('src/lightweight-office/editors/ExcelEditor.tsx')
@@ -288,6 +305,11 @@ function verifySourceContracts(): void {
     editorSrc,
     /await exportSheetsToXlsxBuffer\(/,
     'ExcelEditor.tsx must delegate XLSX export to exportSheetsToXlsxBuffer',
+  )
+  assert.match(
+    editorSrc,
+    /exportOptions\.signal = lifecycleSignal/,
+    'ExcelEditor.tsx must pass lifecycle AbortSignal to exportSheetsToXlsxBuffer',
   )
   assert.match(
     editorSrc,
@@ -484,6 +506,151 @@ async function verifySparseSnapshotAndWorkerClient(): Promise<void> {
     (err: unknown) => err instanceof XlsxExportWorkerError && err.code === 'worker-timeout',
   )
   assert.equal(hangMock.isTerminated(), true, 'timed-out worker must be terminated')
+
+  // 3e. Worker construction failure automatically falls back to main thread.
+  const ctorFallbackBuffer = await exportSheetsToXlsxBuffer([noisySheet], {
+    workbookMetadata: metadata,
+    workerFactory: () => {
+      throw new Error('Simulated CSP Worker construction failure')
+    },
+  })
+  assert.ok(ctorFallbackBuffer.byteLength > 0, 'worker construction failure must fall back to main thread')
+  const reimportedFallback = await xlsxBufferToSheetsWithMetadata(ctorFallbackBuffer)
+  assert.equal(reimportedFallback.sheets.length, 1)
+  assert.equal(reimportedFallback.definedNames?.[0]?.name, 'BaseAmount')
+
+  // 3f. Export supports AbortSignal (pre-aborted and mid-flight abort) and terminates worker immediately.
+  const preAborted = new AbortController()
+  preAborted.abort()
+  let preAbortedFactoryCalled = false
+  await assert.rejects(
+    () => exportSheetsToXlsxBuffer([noisySheet], {
+      signal: preAborted.signal,
+      workerFactory: () => {
+        preAbortedFactoryCalled = true
+        return hangMock.worker
+      },
+    }),
+    (err: unknown) => err instanceof Error && err.name === 'AbortError',
+  )
+  assert.equal(preAbortedFactoryCalled, false, 'pre-aborted export must not construct a worker')
+
+  const midFlightAbort = new AbortController()
+  const abortMock = createMockWorker(() => {
+    setTimeout(() => {
+      midFlightAbort.abort()
+    }, 10)
+  })
+  await assert.rejects(
+    () => exportSheetsToXlsxBuffer([noisySheet], {
+      signal: midFlightAbort.signal,
+      workerFactory: () => abortMock.worker,
+    }),
+    (err: unknown) => err instanceof Error && err.name === 'AbortError',
+  )
+  assert.equal(abortMock.isTerminated(), true, 'aborted export must immediately terminate its worker')
+
+  // 3g. Single-slot warm pool: single export timeout does NOT affect concurrent exports,
+  //     subsequent export reuses the parked warm worker, and small workbooks stay on main thread.
+  const originalWorker = globalThis.Worker
+  try {
+    disposeXlsxExportWorker()
+    let constructedCount = 0
+    const createdTerminated: boolean[] = []
+
+    class FakeGlobalWorker {
+      readonly index: number
+      private readonly listeners: Record<'message' | 'error' | 'messageerror', Set<(event: Event) => void>> = {
+        message: new Set(),
+        error: new Set(),
+        messageerror: new Set(),
+      }
+
+      constructor() {
+        this.index = constructedCount
+        constructedCount += 1
+        createdTerminated.push(false)
+      }
+
+      addEventListener(type: 'message' | 'error' | 'messageerror', listener: (event: Event) => void): void {
+        this.listeners[type].add(listener)
+      }
+
+      removeEventListener(type: 'message' | 'error' | 'messageerror', listener: (event: Event) => void): void {
+        this.listeners[type].delete(listener)
+      }
+
+      terminate(): void {
+        createdTerminated[this.index] = true
+      }
+
+      postMessage(message: unknown): void {
+        const request = message as XlsxExportWorkerRequest
+        if (this.index === 0) {
+          // First worker intentionally hangs to trigger timeout on Request A.
+          return
+        }
+        const delayMs = this.index === 1 ? 45 : 5
+        setTimeout(() => {
+          if (createdTerminated[this.index]) {
+            return
+          }
+          void sheetsToXlsxBuffer(request.sheets).then((buffer) => {
+            if (createdTerminated[this.index]) {
+              return
+            }
+            const response: XlsxExportWorkerResponse = {
+              type: 'export-xlsx-result',
+              requestId: request.requestId,
+              ok: true,
+              buffer,
+            }
+            for (const listener of this.listeners.message) {
+              listener({ data: response } as MessageEvent<XlsxExportWorkerResponse>)
+            }
+          })
+        }, delayMs)
+      }
+    }
+
+    globalThis.Worker = FakeGlobalWorker as unknown as typeof Worker
+
+    // Small workbook (5 cells <= 2,500) must take main-thread fast path without spawning a Worker.
+    assert.equal(XLSX_EXPORT_WORKER_MIN_CELLS, 2_500)
+    const smallBuf = await exportSheetsToXlsxBuffer([noisySheet])
+    assert.ok(smallBuf.byteLength > 0, 'small workbook export must succeed on main thread')
+    assert.equal(constructedCount, 0, 'small workbook export must not spawn a Worker')
+
+    // Launch two concurrent exports forcing worker usage: Request A times out on Worker #0,
+    // Request B runs on isolated Worker #1 and must succeed unaffected.
+    const exportA = exportSheetsToXlsxBuffer([noisySheet], { forceWorker: true, timeoutMs: 15 })
+    const exportB = exportSheetsToXlsxBuffer([noisySheet], { forceWorker: true, timeoutMs: 2_000 })
+
+    const [resultA, resultB] = await Promise.allSettled([exportA, exportB])
+    assert.equal(resultA.status, 'rejected', 'hung Request A must reject')
+    assert.ok(
+      resultA.status === 'rejected'
+      && resultA.reason instanceof XlsxExportWorkerError
+      && resultA.reason.code === 'worker-timeout',
+      'hung Request A must reject with worker-timeout',
+    )
+    assert.equal(resultB.status, 'fulfilled', 'concurrent Request B must not be affected by Request A timeout')
+    assert.ok(resultB.status === 'fulfilled' && resultB.value.byteLength > 0)
+    assert.equal(constructedCount, 2, 'concurrent exports should allocate isolated workers')
+    assert.equal(createdTerminated[0], true, 'timed-out Worker #0 must be terminated')
+    assert.equal(createdTerminated[1], false, 'healthy Worker #1 must be parked warm for reuse')
+
+    // Next export must reuse the warm parked Worker #1 instead of constructing Worker #2.
+    const exportC = await exportSheetsToXlsxBuffer([noisySheet], { forceWorker: true, timeoutMs: 2_000 })
+    assert.ok(exportC.byteLength > 0)
+    assert.equal(constructedCount, 2, 'warm Worker #1 must be reused by subsequent export')
+
+    disposeXlsxExportWorker()
+    assert.equal(createdTerminated[1], true, 'disposeXlsxExportWorker must terminate parked warm worker')
+  } finally {
+    disposeXlsxExportWorker()
+    globalThis.Worker = originalWorker
+  }
 }
 
 async function main(): Promise<void> {
