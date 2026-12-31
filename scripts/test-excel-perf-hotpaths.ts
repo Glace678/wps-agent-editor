@@ -1524,6 +1524,301 @@ test('@fortune-sheet/react Sheet reuses Canvas instance via tableCanvasRef acros
   }
 })
 
+test('@fortune-sheet/react Sheet splits canvas draw deps without subscribing to whole context/sheet/luckysheetfile', () => {
+  const requiredDrawDeps = [
+    'context.groupValuesRefreshData.length',
+    'refs.canvas',
+    'sheet.id',
+    'context.currentSheetId',
+    'sheet.data',
+    'sheet.config',
+    'context.config',
+    'sheet.luckysheet_conditionformat_save',
+    'sheet.dataVerification',
+    'sheet.frozen',
+    'refs.globalCache.freezen',
+    'freezeHorizontalData',
+    'freezeVerticalData',
+    'context.scrollLeft',
+    'context.scrollTop',
+    'context.zoomRatio',
+    'context.devicePixelRatio',
+    'context.luckysheetTableContentHW',
+    'context.visibledatarow',
+    'context.visibledatacolumn',
+    'context.rowHeaderWidth',
+    'context.columnHeaderHeight',
+    'context.ch_width',
+    'context.defaultcollen',
+    'context.defaultFontSize',
+    'context.showGridLines',
+    'context.luckysheetcurrentisPivotTable',
+    'context.hooks',
+  ]
+  for (const rel of [
+    'node_modules/@fortune-sheet/react/dist/index.esm.js',
+    'node_modules/@fortune-sheet/react/dist/index.js',
+  ]) {
+    const src = read(rel)
+    const drawEffectMatch = src.match(
+      /(?:React\.)?useLayoutEffect\(function \(\) \{\s*var context = contextRef\.current;[\s\S]*?tableCanvas\.drawRowHeader\(context\.scrollTop\);\s*\}\s*\}, \[([^\]]+)\]\);/,
+    )
+    assert.ok(drawEffectMatch, `${rel}: Sheet canvas draw useLayoutEffect block not found`)
+    const deps = drawEffectMatch[1].split(',').map((item) => item.trim())
+    assert.ok(!deps.includes('context'), `${rel}: draw useLayoutEffect must not depend on whole context`)
+    assert.ok(!deps.includes('sheet'), `${rel}: draw useLayoutEffect must not depend on whole sheet`)
+    assert.ok(
+      !deps.includes('context.luckysheetfile'),
+      `${rel}: draw useLayoutEffect must not depend on context.luckysheetfile`,
+    )
+    for (const dep of requiredDrawDeps) {
+      assert.ok(deps.includes(dep), `${rel}: draw useLayoutEffect missing pixel dep ${dep}`)
+    }
+  }
+})
+
+test('@fortune-sheet/react Workbook stabilizes onPaste and useImperativeHandle via contextRef and lazy DOM refs', () => {
+  for (const rel of [
+    'node_modules/@fortune-sheet/react/dist/index.esm.js',
+    'node_modules/@fortune-sheet/react/dist/index.js',
+  ]) {
+    const src = read(rel)
+    // 1. onPaste deps must not include context
+    const onPasteMatch = src.match(
+      /var onPaste = (?:React\.)?useCallback\(function \(e\) \{[\s\S]*?handlePaste\(draftCtx, e, parsedEle\);[\s\S]*?\}, \[([^\]]+)\]\);/,
+    )
+    assert.ok(onPasteMatch, `${rel}: onPaste useCallback not found`)
+    const onPasteDeps = onPasteMatch[1].split(',').map((item) => item.trim())
+    assert.deepEqual(onPasteDeps, ['setContextWithProduce'], `${rel}: onPaste must only depend on setContextWithProduce`)
+
+    // 2. useImperativeHandle deps must not include context
+    const handleMatch = src.match(
+      /(?:React\.)?useImperativeHandle\(ref, function \(\) \{\s*return Object\.assign\(generateAPIs\([\s\S]*?runToolbarCommand:[\s\S]*?\}\s*\}\);\s*\}, \[([^\]]+)\]\);/,
+    )
+    assert.ok(handleMatch, `${rel}: useImperativeHandle block not found`)
+    const handleDeps = handleMatch[1].split(',').map((item) => item.trim())
+    assert.ok(!handleDeps.includes('context'), `${rel}: useImperativeHandle must not depend on context`)
+    assert.deepEqual(
+      handleDeps,
+      ['setContextWithProduce', 'handleUndo', 'handleRedo', 'mergedSettings'],
+      `${rel}: useImperativeHandle deps must be stabilized`,
+    )
+
+    // 3. Extract and execute real resolveDomNode + generateAPIs from bundle
+    const apiBlockMatch = src.match(
+      /function resolveDomNode\(nodeOrRef\) \{[\s\S]*?\n\}\n\nfunction generateAPIs\(contextOrGetter[\s\S]*?\n\}/,
+    )
+    assert.ok(apiBlockMatch, `${rel}: generateAPIs block not found`)
+    const recorded: {
+      cellInputArgs: unknown[]
+      scrollArgs: Array<{ ctx: unknown; sbX: unknown; sbY: unknown; options: unknown }>
+      readCtxs: unknown[]
+    } = {
+      cellInputArgs: [],
+      scrollArgs: [],
+      readCtxs: [],
+    }
+    const stubApi = {
+      getCellValue(ctx: { marker: string }) {
+        recorded.readCtxs.push(ctx.marker)
+        return ctx.marker
+      },
+      setCellValue(_draft: unknown, _r: number, _c: number, _v: unknown, cellInputNode: unknown) {
+        recorded.cellInputArgs.push(cellInputNode)
+      },
+      setCellValuesByRange(_draft: unknown, _d: unknown, _range: unknown, cellInputNode: unknown) {
+        recorded.cellInputArgs.push(cellInputNode)
+      },
+      getAllSheets(ctx: { marker: string }) {
+        recorded.readCtxs.push(ctx.marker)
+        return [{ id: ctx.marker }]
+      },
+      getSelection(ctx: { marker: string }) {
+        recorded.readCtxs.push(ctx.marker)
+        return [{ marker: ctx.marker }]
+      },
+      scroll(ctx: unknown, sbX: unknown, sbY: unknown, options: unknown) {
+        recorded.scrollArgs.push({ ctx, sbX, sbY, options })
+      },
+    }
+    const sandbox: Record<string, unknown> = {
+      api: stubApi,
+      core: { api: stubApi },
+      _: {},
+      ___default: { default: {} },
+      console,
+    }
+    vm.runInNewContext(`${apiBlockMatch[0]}\nthis.generateAPIs = generateAPIs;`, sandbox)
+    const generateAPIs = sandbox.generateAPIs as (...args: unknown[]) => Record<string, (...a: unknown[]) => unknown>
+
+    // Simulate Workbook first-frame null return: refs start as { current: null }, then mount populates DOM nodes
+    let liveCtx = { marker: 'frame-1' }
+    const cellInputRef: { current: unknown } = { current: null }
+    const scrollbarXRef: { current: unknown } = { current: null }
+    const scrollbarYRef: { current: unknown } = { current: null }
+    const setContextStub = (fn: (draft: Record<string, unknown>) => unknown) => fn({})
+
+    const apis = generateAPIs(
+      () => liveCtx,
+      setContextStub,
+      () => {},
+      () => {},
+      {},
+      cellInputRef,
+      scrollbarXRef,
+      scrollbarYRef,
+    )
+
+    assert.equal(apis.getCellValue(0, 0), 'frame-1', `${rel}: reads initial context`)
+
+    // Update live context and populate DOM refs after Workbook finishes first-frame mount
+    liveCtx = { marker: 'frame-2' }
+    const mountedCellInput = { tagName: 'DIV', id: 'cell-input' }
+    const mountedSbX = { tagName: 'DIV', id: 'sb-x' }
+    const mountedSbY = { tagName: 'DIV', id: 'sb-y' }
+    cellInputRef.current = mountedCellInput
+    scrollbarXRef.current = mountedSbX
+    scrollbarYRef.current = mountedSbY
+
+    assert.equal(apis.getCellValue(0, 0), 'frame-2', `${rel}: reads latest context via getter`)
+    assert.deepEqual(apis.getAllSheets(), [{ id: 'frame-2' }], `${rel}: getAllSheets reads latest context`)
+    assert.deepEqual(apis.getSelection(), [{ marker: 'frame-2' }], `${rel}: getSelection reads latest context`)
+
+    apis.setCellValue(0, 0, 'hello')
+    apis.setCellValuesByRange([['a']], { row: [0, 0], column: [0, 0] })
+    apis.scroll({ targetRow: 10 })
+
+    assert.equal(recorded.cellInputArgs[0], mountedCellInput, `${rel}: setCellValue resolves live cellInput ref`)
+    assert.equal(recorded.cellInputArgs[1], mountedCellInput, `${rel}: setCellValuesByRange resolves live cellInput ref`)
+    assert.equal(recorded.scrollArgs.length, 1)
+    assert.equal((recorded.scrollArgs[0].ctx as { marker: string }).marker, 'frame-2')
+    assert.equal(recorded.scrollArgs[0].sbX, mountedSbX, `${rel}: scroll resolves live scrollbarX ref`)
+    assert.equal(recorded.scrollArgs[0].sbY, mountedSbY, `${rel}: scroll resolves live scrollbarY ref`)
+
+    // Backward compatibility: direct context object and direct DOM elements
+    const directCellInput = { tagName: 'DIV', id: 'direct-input' }
+    const directSbX = { tagName: 'DIV', id: 'direct-sb-x' }
+    const directSbY = { tagName: 'DIV', id: 'direct-sb-y' }
+    const directApis = generateAPIs(
+      { marker: 'direct-ctx' },
+      setContextStub,
+      () => {},
+      () => {},
+      {},
+      directCellInput,
+      directSbX,
+      directSbY,
+    )
+    assert.equal(directApis.getCellValue(0, 0), 'direct-ctx')
+    directApis.setCellValue(1, 1, 'v')
+    directApis.scroll({ targetColumn: 2 })
+    assert.equal(recorded.cellInputArgs[2], directCellInput)
+    assert.equal(recorded.scrollArgs[1].sbX, directSbX)
+    assert.equal(recorded.scrollArgs[1].sbY, directSbY)
+  }
+})
+
+test('@fortune-sheet/react Workbook debounces calcSelectionInfo and short-circuits identical setCalInfo updates', () => {
+  for (const rel of [
+    'node_modules/@fortune-sheet/react/dist/index.esm.js',
+    'node_modules/@fortune-sheet/react/dist/index.js',
+  ]) {
+    const src = read(rel)
+    const effectMatch = src.match(
+      /(?:React\.)?useEffect\((function \(\) \{\s*var selection = context\.luckysheet_select_save;[\s\S]*?clearTimeout\(timer\);\s*\};\s*\}), \[([^\]]+)\]\);/,
+    )
+    assert.ok(effectMatch, `${rel}: debounced calcSelectionInfo useEffect not found`)
+    const deps = effectMatch[2].split(',').map((item) => item.trim())
+    assert.deepEqual(
+      deps,
+      ['context.luckysheet_select_save', 'props.lang'],
+      `${rel}: calcSelectionInfo effect must depend on [context.luckysheet_select_save, props.lang]`,
+    )
+
+    // Simulate rapid selection bursts with fake timers
+    let nextTimerId = 1
+    const timers = new Map<number, { fn: () => void; delay: number }>()
+    let calcCalls = 0
+    let calInfoState = { numberC: 0, count: 0, sum: 0 as number | string, max: 0 as number | string, min: 0 as number | string, average: '' }
+    let stateCommitCount = 0
+
+    const ctxState = {
+      luckysheet_select_save: [{ row: [0, 0], column: [0, 0] }],
+      tag: 'sel-1',
+    }
+    const sandbox: Record<string, unknown> = {
+      context: ctxState,
+      contextRef: { current: ctxState },
+      props: { lang: 'en' },
+      setTimeout(fn: () => void, delay: number) {
+        const id = nextTimerId++
+        timers.set(id, { fn, delay })
+        return id
+      },
+      clearTimeout(id: number) {
+        timers.delete(id)
+      },
+      calcSelectionInfo(cur: { tag: string }) {
+        calcCalls += 1
+        if (cur.tag === 'sel-same') {
+          return { numberC: 1, count: 1, sum: '10.00', max: '10.00', min: '10.00', average: '10.00' }
+        }
+        return { numberC: 1, count: 1, sum: '10.00', max: '10.00', min: '10.00', average: '10.00' }
+      },
+      core: {
+        calcSelectionInfo(cur: { tag: string }) {
+          calcCalls += 1
+          if (cur.tag === 'sel-same') {
+            return { numberC: 1, count: 1, sum: '10.00', max: '10.00', min: '10.00', average: '10.00' }
+          }
+          return { numberC: 1, count: 1, sum: '10.00', max: '10.00', min: '10.00', average: '10.00' }
+        },
+      },
+      setCalInfo(updater: (prev: typeof calInfoState) => typeof calInfoState) {
+        const next = updater(calInfoState)
+        if (next !== calInfoState) {
+          calInfoState = next
+          stateCommitCount += 1
+        }
+      },
+    }
+    const runEffect = vm.runInNewContext(`(${effectMatch[1]})`, sandbox) as () => (() => void) | undefined
+
+    // 5 rapid selection changes within debounce window -> only 1 timer remains, 0 sync calc calls
+    let cleanup: (() => void) | undefined
+    for (let i = 1; i <= 5; i += 1) {
+      if (cleanup) cleanup()
+      const nextCtx = { luckysheet_select_save: [{ row: [0, i], column: [0, 2] }], tag: `sel-${i}` }
+      sandbox.context = nextCtx
+      ;(sandbox.contextRef as { current: unknown }).current = nextCtx
+      cleanup = runEffect()
+    }
+    assert.equal(calcCalls, 0, `${rel}: rapid selection updates must not run calcSelectionInfo synchronously`)
+    assert.equal(timers.size, 1, `${rel}: previous debounce timers must be cancelled`)
+
+    // Flush final timer -> executes once and updates calInfo
+    const [pending] = Array.from(timers.values())
+    assert.equal(pending.delay, 80)
+    timers.clear()
+    pending.fn()
+    assert.equal(calcCalls, 1, `${rel}: debounced window must run calcSelectionInfo exactly once`)
+    assert.equal(stateCommitCount, 1, `${rel}: first distinct calInfo result commits state`)
+
+    // Next selection produces identical stats -> setCalInfo returns prev reference (no state commit)
+    if (cleanup) cleanup()
+    const sameCtx = { luckysheet_select_save: [{ row: [2, 2], column: [2, 2] }], tag: 'sel-same' }
+    sandbox.context = sameCtx
+    ;(sandbox.contextRef as { current: unknown }).current = sameCtx
+    cleanup = runEffect()
+    const [pending2] = Array.from(timers.values())
+    timers.clear()
+    pending2.fn()
+    assert.equal(calcCalls, 2)
+    assert.equal(stateCommitCount, 1, `${rel}: identical calInfo values must short-circuit without re-render`)
+    if (cleanup) cleanup()
+  }
+})
+
 if (process.exitCode) {
   console.error(`\n${passed} passed before failure`)
   process.exit(1)
