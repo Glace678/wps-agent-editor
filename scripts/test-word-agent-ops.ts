@@ -1856,6 +1856,8 @@ const makeLeaf = (name: string, nodeSize = 1): MockBlockNode => ({
 
   const defaultRead = readWordDocument(corpusEditor, { cacheKey })
   assert.equal(defaultRead.success, true)
+  assert.equal(defaultRead.mode, 'outline', 'unparameterized read on 732-block corpus must auto-switch to outline')
+  assert.equal(defaultRead.autoOutline, true)
   assert.equal(defaultRead.totalBlocks, 732)
   assert.equal(defaultRead.blocks, undefined, 'default read must not include duplicate blocks payload')
   const defaultPayloadSize = JSON.stringify(defaultRead).length
@@ -1863,6 +1865,16 @@ const makeLeaf = (name: string, nodeSize = 1): MockBlockNode => ({
   const statsAfterFirst = wordStructureIndexCache.getStats()
   assert.equal(statsAfterFirst.misses, 1)
   assert.equal(statsAfterFirst.hits, 0)
+
+  const fullSliceRead = readWordDocument(corpusEditor, { mode: 'slice', cacheKey })
+  assert.equal(fullSliceRead.success, true)
+  assert.equal(fullSliceRead.totalBlocks, 732)
+  assert.equal(fullSliceRead.blocks, undefined, 'full slice read must not include duplicate blocks payload')
+  const fullSlicePayloadSize = JSON.stringify(fullSliceRead).length
+  assert.ok(
+    defaultPayloadSize < fullSlicePayloadSize * 0.35,
+    `expected auto-outline default read to be much smaller than full slice (${defaultPayloadSize} vs ${fullSlicePayloadSize})`,
+  )
 
   const ch9Read = readWordDocument(corpusEditor, {
     mode: 'slice',
@@ -1894,16 +1906,16 @@ const makeLeaf = (name: string, nodeSize = 1): MockBlockNode => ({
 
   const statsAfterSlices = wordStructureIndexCache.getStats()
   assert.equal(statsAfterSlices.misses, 1, 'repeated section/table/outline reads must reuse structure cache')
-  assert.equal(statsAfterSlices.hits, 3)
+  assert.equal(statsAfterSlices.hits, 4)
 
-  const t18ReductionRatio = 1 - (t18PayloadSize / defaultPayloadSize)
+  const t18ReductionRatio = 1 - (t18PayloadSize / fullSlicePayloadSize)
   assert.ok(
     t18ReductionRatio > 0.85,
     `expected Table T18 payload reduction > 85%, got ${(t18ReductionRatio * 100).toFixed(1)}%`,
   )
   assert.ok(
-    ch9PayloadSize < defaultPayloadSize * 0.35,
-    `expected Chapter 9 slice payload to be much smaller than default read (${ch9PayloadSize} vs ${defaultPayloadSize})`,
+    ch9PayloadSize < fullSlicePayloadSize * 0.35,
+    `expected Chapter 9 slice payload to be much smaller than full slice read (${ch9PayloadSize} vs ${fullSlicePayloadSize})`,
   )
 
   // Cache invalidation on revision change

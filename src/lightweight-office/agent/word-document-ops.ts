@@ -5,16 +5,18 @@ import type {
   WordDocumentVersion,
 } from '@/types/document'
 import { escapeHtmlText } from '../utils/html-escape'
+import {
+  jsonUtf8ByteLength,
+  READ_RESULT_ENVELOPE_SAFE_BYTES,
+  sliceStringToJsonUtf8Bytes,
+  utf8ByteLength,
+} from './read-result-envelope'
 
 export const AGENT_EDIT_META_KEY = 'waeAgentEdit'
 export const WORD_MAX_READ_CHARS = 48_000
 export const WORD_MAX_READ_BYTES = 180 * 1024
-
-const utf8Encoder = new TextEncoder()
-
-function utf8ByteLength(value: string): number {
-  return utf8Encoder.encode(value).byteLength
-}
+export const WORD_AUTO_OUTLINE_MIN_CHARS = 24_000
+export const WORD_AUTO_OUTLINE_MIN_BLOCKS = 120
 
 export interface WordRunSpan {
   text: string
@@ -1269,6 +1271,338 @@ function findMatchingSection(
   return partial ?? null
 }
 
+function hasExplicitWordReadSelector(options?: WordReadOptions): boolean {
+  if (!options) {
+    return false
+  }
+  if (options.mode !== undefined) {
+    return true
+  }
+  if (options.sectionHeading && options.sectionHeading.trim().length > 0) {
+    return true
+  }
+  if (options.startBlock !== undefined || options.endBlock !== undefined) {
+    return true
+  }
+  if (options.tableIndex !== undefined) {
+    return true
+  }
+  if (options.search && options.search.trim().length > 0) {
+    return true
+  }
+  if (typeof options.stableRef === 'string') {
+    return options.stableRef.trim().length > 0
+  }
+  if (options.stableRef && typeof options.stableRef === 'object') {
+    if (options.stableRef.sectionHeading && options.stableRef.sectionHeading.trim().length > 0) {
+      return true
+    }
+    if (options.stableRef.tableIndex !== undefined || options.stableRef.blockIndex !== undefined) {
+      return true
+    }
+  }
+  return false
+}
+
+function buildBoundedWordOutlineResult(params: {
+  totalBlocks: number
+  paragraphCount: number
+  tableCount: number
+  totalChars: number
+  sections: WordSectionInfo[]
+  tables: WordTableIndexInfo[]
+  selection: ReturnType<typeof resolveSelectionSummary>
+  docVersion?: WordDocumentVersion
+  autoOutline: boolean
+  blocksMetadata?: WordBlockMetadata[]
+}): DocumentOperationResult {
+  const {
+    totalBlocks,
+    paragraphCount,
+    tableCount,
+    totalChars,
+    sections,
+    tables,
+    selection,
+    docVersion,
+    autoOutline,
+    blocksMetadata,
+  } = params
+
+  const assemble = (
+    sectionCount: number,
+    tableKeepCount: number,
+    includeBlocks: boolean,
+    truncated: boolean,
+    previewCharLimit?: number,
+  ): DocumentOperationResult => {
+    const keptSections = sections.slice(0, sectionCount).map((section) => {
+      if (previewCharLimit === undefined || section.title.length <= previewCharLimit) {
+        return section
+      }
+      return {
+        ...section,
+        title: `${section.title.slice(0, previewCharLimit)}...`,
+      }
+    })
+    const keptTables = tables.slice(0, tableKeepCount).map((table) => {
+      if (previewCharLimit === undefined || table.headerPreview.length <= previewCharLimit) {
+        return table
+      }
+      return {
+        ...table,
+        headerPreview: `${table.headerPreview.slice(0, previewCharLimit)}...`,
+      }
+    })
+    const keptOutline = keptSections.map((s) => ({
+      blockIndex: s.blockIndex,
+      level: s.level,
+      text: s.title,
+    }))
+    const lines: string[] = [
+      `[Word Outline: ${totalBlocks} blocks (${paragraphCount} paragraphs, ${tableCount} tables)]`,
+    ]
+    if (keptSections.length > 0) {
+      lines.push('[Sections]')
+      for (const section of keptSections) {
+        lines.push(`[H${section.level} | P${section.startBlock}-P${section.endBlock}] ${section.title}`)
+      }
+    }
+    if (keptTables.length > 0) {
+      lines.push('[Tables]')
+      for (const table of keptTables) {
+        const preview = table.headerPreview ? ` ${table.headerPreview}` : ''
+        lines.push(`[T${table.tableIndex} | P${table.blockIndex} (${table.rowCount}x${table.colCount})]${preview}`)
+      }
+    }
+    if (autoOutline) {
+      lines.push(
+        `[Auto-outline: document exceeds default slice threshold (${totalBlocks} blocks, ${totalChars} chars). Call read_document with {"mode":"slice","sectionHeading":"..."}, {"mode":"slice","startBlock":1,"endBlock":80}, or {"mode":"slice","tableIndex":1} to read content.]`,
+      )
+    }
+    let nextStartBlock: number | undefined
+    if (truncated) {
+      if (keptSections.length < sections.length) {
+        nextStartBlock = sections[keptSections.length]!.startBlock
+      } else if (keptTables.length < tables.length) {
+        nextStartBlock = tables[keptTables.length]!.blockIndex
+      } else {
+        nextStartBlock = 1
+      }
+      const nextEndBlock = Math.min(totalBlocks, nextStartBlock + 79)
+      lines.push(
+        `[Outline truncated: showing ${keptSections.length}/${sections.length} sections and ${keptTables.length}/${tables.length} tables to stay within IPC byte budget. Call read_document with {"mode":"slice","startBlock":${nextStartBlock},"endBlock":${nextEndBlock}} or {"mode":"slice","search":"..."} to inspect further.]`,
+      )
+    }
+    return {
+      success: true,
+      mode: 'outline',
+      content: lines.join('\n'),
+      totalBlocks,
+      paragraphCount,
+      tableCount,
+      outline: keptOutline,
+      sections: keptSections,
+      tables: keptTables,
+      selection,
+      truncated,
+      ...(autoOutline ? { autoOutline: true } : {}),
+      ...(truncated && nextStartBlock !== undefined ? { nextStartBlock } : {}),
+      ...(docVersion ? { docVersion } : {}),
+      ...(includeBlocks && blocksMetadata ? { blocks: blocksMetadata } : {}),
+    }
+  }
+
+  const fullResult = assemble(sections.length, tables.length, Boolean(blocksMetadata), false)
+  if (jsonUtf8ByteLength(fullResult) <= READ_RESULT_ENVELOPE_SAFE_BYTES) {
+    return fullResult
+  }
+
+  if (blocksMetadata) {
+    const withoutBlocks = assemble(sections.length, tables.length, false, true)
+    if (jsonUtf8ByteLength(withoutBlocks) <= READ_RESULT_ENVELOPE_SAFE_BYTES) {
+      return withoutBlocks
+    }
+  }
+
+  const totalItems = sections.length + tables.length
+  const findBestFit = (previewCharLimit?: number): DocumentOperationResult | null => {
+    let low = 0
+    let high = totalItems
+    let best: DocumentOperationResult | null = null
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2)
+      const secKeep = Math.min(mid, sections.length)
+      const tblKeep = Math.max(0, mid - sections.length)
+      const candidate = assemble(secKeep, tblKeep, false, true, previewCharLimit)
+      if (jsonUtf8ByteLength(candidate) <= READ_RESULT_ENVELOPE_SAFE_BYTES) {
+        best = candidate
+        low = mid + 1
+      } else {
+        high = mid - 1
+      }
+    }
+    return best
+  }
+
+  const trimmed = findBestFit()
+  if (trimmed) {
+    return trimmed
+  }
+  const compactTrimmed = findBestFit(160)
+  if (compactTrimmed) {
+    return compactTrimmed
+  }
+  return assemble(0, 0, false, true, 64)
+}
+
+function buildBoundedWordSliceResult(params: {
+  mode: 'outline' | 'slice' | 'search'
+  headerLine: string
+  shownBlocks: Array<{ blockIndex: number; line: string }>
+  initiallyTruncated: boolean
+  totalBlocks: number
+  paragraphCount: number
+  tableCount: number
+  outline: Array<{ blockIndex: number; level: number; text: string }>
+  selection: ReturnType<typeof resolveSelectionSummary>
+  docVersion?: WordDocumentVersion
+  blocksMetadata?: WordBlockMetadata[]
+}): DocumentOperationResult {
+  const {
+    mode,
+    headerLine,
+    shownBlocks,
+    initiallyTruncated,
+    totalBlocks,
+    paragraphCount,
+    tableCount,
+    outline,
+    selection,
+    docVersion,
+    blocksMetadata,
+  } = params
+
+  const assemble = (
+    blockCount: number,
+    outlineCount: number,
+    includeBlocks: boolean,
+    truncated: boolean,
+    singleLineOverride?: string,
+  ): DocumentOperationResult => {
+    const lines: string[] = [headerLine]
+    let lastShownBlock = 0
+    if (singleLineOverride !== undefined) {
+      lines.push(singleLineOverride)
+      if (shownBlocks.length > 0) {
+        lastShownBlock = shownBlocks[0]!.blockIndex
+      }
+    } else {
+      for (let i = 0; i < blockCount; i += 1) {
+        const entry = shownBlocks[i]!
+        lines.push(entry.line)
+        lastShownBlock = entry.blockIndex
+      }
+    }
+    let nextStartBlock: number | undefined
+    if (truncated) {
+      if (lastShownBlock > 0 && lastShownBlock < totalBlocks) {
+        nextStartBlock = lastShownBlock + 1
+      } else if (lastShownBlock === 0 && totalBlocks > 0) {
+        nextStartBlock = 1
+      }
+      const nextFrom = nextStartBlock ?? Math.min(totalBlocks, Math.max(1, lastShownBlock))
+      const nextTo = Math.min(totalBlocks, nextFrom + 79)
+      lines.push(
+        `[Truncated after P${lastShownBlock} of ${totalBlocks} blocks. Call read_document with {"startBlock": ${nextFrom}, "endBlock": ${nextTo}} to read more.]`,
+      )
+    }
+    return {
+      success: true,
+      mode,
+      content: lines.join('\n'),
+      totalBlocks,
+      paragraphCount,
+      tableCount,
+      outline: outline.slice(0, outlineCount),
+      selection,
+      truncated,
+      ...(truncated && nextStartBlock !== undefined ? { nextStartBlock } : {}),
+      ...(docVersion ? { docVersion } : {}),
+      ...(includeBlocks && blocksMetadata ? { blocks: blocksMetadata } : {}),
+    }
+  }
+
+  const initial = assemble(shownBlocks.length, outline.length, Boolean(blocksMetadata), initiallyTruncated)
+  if (jsonUtf8ByteLength(initial) <= READ_RESULT_ENVELOPE_SAFE_BYTES) {
+    return initial
+  }
+
+  // 1. Try dropping optional blocks metadata first.
+  if (blocksMetadata) {
+    const withoutBlocks = assemble(shownBlocks.length, outline.length, false, true)
+    if (jsonUtf8ByteLength(withoutBlocks) <= READ_RESULT_ENVELOPE_SAFE_BYTES) {
+      return withoutBlocks
+    }
+  }
+
+  // 2. Trim outline if outline metadata alone leaves insufficient room for content.
+  let outlineKeep = outline.length
+  const emptyWithFullOutline = assemble(0, outlineKeep, false, true)
+  if (jsonUtf8ByteLength(emptyWithFullOutline) > READ_RESULT_ENVELOPE_SAFE_BYTES - 4096) {
+    let low = 0
+    let high = outline.length
+    let bestOutline = 0
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2)
+      const candidate = assemble(0, mid, false, true)
+      if (jsonUtf8ByteLength(candidate) <= READ_RESULT_ENVELOPE_SAFE_BYTES - 4096) {
+        bestOutline = mid
+        low = mid + 1
+      } else {
+        high = mid - 1
+      }
+    }
+    outlineKeep = bestOutline
+  }
+
+  // 3. Binary-search complete blocks that fit within the serialized JSON byte budget.
+  if (shownBlocks.length > 1) {
+    let low = 1
+    let high = shownBlocks.length
+    let bestFit: DocumentOperationResult | null = null
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2)
+      const candidate = assemble(mid, outlineKeep, false, true)
+      if (jsonUtf8ByteLength(candidate) <= READ_RESULT_ENVELOPE_SAFE_BYTES) {
+        bestFit = candidate
+        low = mid + 1
+      } else {
+        high = mid - 1
+      }
+    }
+    if (bestFit) {
+      return bestFit
+    }
+  }
+
+  // 4. Single block exceeds JSON byte budget (e.g., quote/escape-dense paragraph): slice safely.
+  if (shownBlocks.length > 0) {
+    const baseEnvelope = assemble(0, outlineKeep, false, true)
+    const availableJsonBytes = Math.max(
+      256,
+      READ_RESULT_ENVELOPE_SAFE_BYTES - jsonUtf8ByteLength(baseEnvelope) - 64,
+    )
+    const clippedLine = sliceStringToJsonUtf8Bytes(shownBlocks[0]!.line, availableJsonBytes)
+    const clippedResult = assemble(1, outlineKeep, false, true, clippedLine)
+    if (jsonUtf8ByteLength(clippedResult) <= READ_RESULT_ENVELOPE_SAFE_BYTES) {
+      return clippedResult
+    }
+  }
+
+  return assemble(0, outlineKeep, false, true)
+}
+
 export function readWordDocument(
   editor: any,
   options?: WordReadOptions,
@@ -1291,13 +1625,21 @@ export function readWordDocument(
   const totalBlocks = index.totalBlocks
   const tableCount = index.tableCount
   const paragraphCount = index.paragraphCount
+  let totalChars = 0
+  for (const block of allBlocks) {
+    totalChars += block.text.length
+  }
   const outline = index.sections.map((s) => ({
     blockIndex: s.blockIndex,
     level: s.level,
     text: s.title,
   }))
   const selection = resolveSelectionSummary(editor, allBlocks)
-  const mode = options?.mode ?? 'slice'
+  const explicitSelector = hasExplicitWordReadSelector(options)
+  const exceedsAutoOutlineThreshold =
+    totalBlocks > WORD_AUTO_OUTLINE_MIN_BLOCKS || totalChars > WORD_AUTO_OUTLINE_MIN_CHARS
+  const autoOutline = !explicitSelector && exceedsAutoOutlineThreshold
+  const mode = autoOutline ? 'outline' : (options?.mode ?? 'slice')
   const docVersion: WordDocumentVersion | undefined = options?.cacheKey
     ? {
         filePath: options.cacheKey.filePath,
@@ -1318,40 +1660,21 @@ export function readWordDocument(
   }
 
   if (mode === 'outline') {
-    const lines: string[] = [
-      `[Word Outline: ${totalBlocks} blocks (${paragraphCount} paragraphs, ${tableCount} tables)]`,
-    ]
-    if (index.sections.length > 0) {
-      lines.push('[Sections]')
-      for (const section of index.sections) {
-        lines.push(`[H${section.level} | P${section.startBlock}-P${section.endBlock}] ${section.title}`)
-      }
-    }
-    if (index.tables.length > 0) {
-      lines.push('[Tables]')
-      for (const table of index.tables) {
-        const preview = table.headerPreview ? ` ${table.headerPreview}` : ''
-        lines.push(`[T${table.tableIndex} | P${table.blockIndex} (${table.rowCount}x${table.colCount})]${preview}`)
-      }
-    }
-    const outlineResult: DocumentOperationResult = {
-      success: true,
-      mode: 'outline',
-      content: lines.join('\n'),
+    const blocksMetadata = options?.includeBlocksMetadata
+      ? allBlocks.slice(0, 200).map(toWordBlockMetadata)
+      : undefined
+    return buildBoundedWordOutlineResult({
       totalBlocks,
       paragraphCount,
       tableCount,
-      outline,
+      totalChars,
       sections: index.sections,
       tables: index.tables,
       selection,
-      truncated: false,
-      ...(docVersion ? { docVersion } : {}),
-      ...(options?.includeBlocksMetadata
-        ? { blocks: allBlocks.slice(0, 200).map(toWordBlockMetadata) }
-        : {}),
-    }
-    return outlineResult
+      docVersion,
+      autoOutline,
+      blocksMetadata,
+    })
   }
 
   const stableObj = options?.stableRef && typeof options.stableRef === 'object'
@@ -1428,47 +1751,50 @@ export function readWordDocument(
     headerParts.push(`[Filter: "${searchNeedle}" (${filtered.length} matching blocks)]`)
   }
 
-  const lines: string[] = [headerParts.join(' ')]
-  let charCount = lines[0]!.length
-  let byteCount = utf8ByteLength(lines[0]!)
+  const headerLine = headerParts.join(' ')
+  const shownBlocks: Array<{ blockIndex: number; line: string }> = []
+  let charCount = headerLine.length
+  let byteCount = utf8ByteLength(headerLine)
+  let jsonByteCount = jsonUtf8ByteLength(headerLine)
   let truncated = false
-  let lastShownBlock = 0
   for (const block of filtered) {
     const line = formatBlockLine(block)
     const lineBytes = utf8ByteLength(line) + 1
+    const lineJsonBytes = jsonUtf8ByteLength(line) + 2
     if (
-      lines.length > 1
-      && (charCount + line.length + 1 > WORD_MAX_READ_CHARS || byteCount + lineBytes > WORD_MAX_READ_BYTES)
+      shownBlocks.length > 0
+      && (
+        charCount + line.length + 1 > WORD_MAX_READ_CHARS
+        || byteCount + lineBytes > WORD_MAX_READ_BYTES
+        || jsonByteCount + lineJsonBytes > READ_RESULT_ENVELOPE_SAFE_BYTES - 2048
+      )
     ) {
       truncated = true
       break
     }
-    lines.push(line)
+    shownBlocks.push({ blockIndex: block.blockIndex, line })
     charCount += line.length + 1
     byteCount += lineBytes
-    lastShownBlock = block.blockIndex
-  }
-  if (truncated) {
-    lines.push(
-      `[Truncated after P${lastShownBlock} of ${totalBlocks} blocks. Call read_document with {"startBlock": ${lastShownBlock + 1}, "endBlock": ${Math.min(totalBlocks, lastShownBlock + 80)}} to read more.]`,
-    )
+    jsonByteCount += lineJsonBytes
   }
 
-  return {
-    success: true,
+  const blocksMetadata = options?.includeBlocksMetadata === true
+    ? filtered.slice(0, 200).map(toWordBlockMetadata)
+    : undefined
+
+  return buildBoundedWordSliceResult({
     mode,
-    content: lines.join('\n'),
+    headerLine,
+    shownBlocks,
+    initiallyTruncated: truncated,
     totalBlocks,
     paragraphCount,
     tableCount,
     outline,
     selection,
-    truncated,
-    ...(docVersion ? { docVersion } : {}),
-    ...(options?.includeBlocksMetadata === true
-      ? { blocks: filtered.slice(0, 200).map(toWordBlockMetadata) }
-      : {}),
-  }
+    docVersion,
+    blocksMetadata,
+  })
 }
 
 function charOffsetToPmPos(runs: WordRunSpan[], charOffset: number, isEnd: boolean): number | null {
