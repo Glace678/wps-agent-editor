@@ -342,6 +342,7 @@ function testBothCoreBundlesPatched(): void {
     assert.ok(content.includes('function shiftDefinedNamesAfterRowCol('), `${distFile} missing shiftDefinedNamesAfterRowCol`)
     assert.ok(content.includes('function renameDefinedNamesSheetReferences('), `${distFile} missing renameDefinedNamesSheetReferences`)
     assert.ok(content.includes('function getOrBuildDefinedNameCache(ctx, definedNames)'), `${distFile} missing getOrBuildDefinedNameCache`)
+    assert.ok(content.includes('function isAtomicDefinedNameExpansion(text)'), `${distFile} missing isAtomicDefinedNameExpansion`)
     assert.ok(content.includes('function normalizeCellRangeCacheKey(txt)'), `${distFile} missing normalizeCellRangeCacheKey`)
   }
 }
@@ -407,12 +408,153 @@ function testDefinedNamesIndexAndThreeD(): void {
   )
 }
 
+async function testAtomicDefinedNameRangeOperatorAndPrecedence(): Promise<void> {
+  const wb = new ExcelJS.Workbook()
+  const ws1 = wb.addWorksheet('Sheet1')
+  ws1.getCell('A1').value = 5
+  ws1.getCell('A2').value = 10
+  ws1.getCell('A3').value = 15
+  ws1.getCell('C1').value = { formula: 'SUM(StartCell:EndCell)', result: 0 }
+  ws1.getCell('C2').value = { formula: 'SUM(StartCell:A3)', result: 0 }
+  ws1.getCell('C3').value = { formula: 'AVERAGE(StartCell:EndCell)', result: 0 }
+  ws1.getCell('C4').value = { formula: 'COUNT(StartCell:EndCell)', result: 0 }
+  ws1.getCell('C5').value = { formula: 'SUM(UnqStart:UnqEnd)', result: 0 }
+  ws1.getCell('C6').value = { formula: 'ExprSum*2', result: 0 }
+  ws1.getCell('C7').value = { formula: '100-DiffExpr', result: 0 }
+  ws1.getCell('C8').value = { formula: '10-NegCell', result: 0 }
+  ws1.getCell('C9').value = { formula: 'SUM(AliasStart:EndCell)', result: 0 }
+
+  const wsCn = wb.addWorksheet('数据表')
+  wsCn.getCell('A1').value = 10
+  wsCn.getCell('A2').value = 20
+  wsCn.getCell('A3').value = 30
+  wsCn.getCell('B1').value = { formula: 'SUM(起点:终点)', result: 0 }
+
+  const wsQuote = wb.addWorksheet("O'Brien")
+  wsQuote.getCell('A1').value = 2
+  wsQuote.getCell('A2').value = 4
+  wsQuote.getCell('A3').value = 6
+  wsQuote.getCell('B1').value = { formula: 'SUM(OBStart:OBEnd)', result: 0 }
+
+  const wsPlus = wb.addWorksheet('Q1+Q2')
+  wsPlus.getCell('A1').value = 7
+  wsPlus.getCell('A2').value = 8
+  wsPlus.getCell('A3').value = 9
+  wsPlus.getCell('B1').value = { formula: 'SUM(QStart:QEnd)', result: 0 }
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const zip = await JSZip.loadAsync(rawBuf)
+  let workbookXml = await zip.file('xl/workbook.xml')!.async('string')
+  workbookXml = workbookXml.replace(
+    '</sheets>',
+    '</sheets><definedNames>'
+      + '<definedName name="StartCell">Sheet1!$A$1</definedName>'
+      + '<definedName name="EndCell">Sheet1!$A$3</definedName>'
+      + '<definedName name="AliasStart">StartCell</definedName>'
+      + '<definedName name="UnqStart">$A$1</definedName>'
+      + '<definedName name="UnqEnd">$A$3</definedName>'
+      + '<definedName name="起点">数据表!$A$1</definedName>'
+      + '<definedName name="终点">数据表!$A$3</definedName>'
+      + "<definedName name=\"OBStart\">'O''Brien'!$A$1</definedName>"
+      + "<definedName name=\"OBEnd\">'O''Brien'!$A$3</definedName>"
+      + "<definedName name=\"QStart\">'Q1+Q2'!$A$1</definedName>"
+      + "<definedName name=\"QEnd\">'Q1+Q2'!$A$3</definedName>"
+      + '<definedName name="ExprSum">Sheet1!$A$1+Sheet1!$A$2</definedName>'
+      + '<definedName name="DiffExpr">Sheet1!$A$2-Sheet1!$A$1</definedName>'
+      + '<definedName name="NegCell">-Sheet1!$A$1</definedName>'
+      + '<definedName name="UnionRef">Sheet1!$A$1,Sheet1!$A$3</definedName>'
+      + '</definedNames>',
+  )
+  zip.file('xl/workbook.xml', workbookXml)
+  const fixtureBuf = asArrayBuffer(await zip.generateAsync({ type: 'arraybuffer' }))
+
+  const imported = await xlsxBufferToSheetsWithMetadata(fixtureBuf)
+  const ctx = mountWorkbook(imported.sheets)
+  const sheet1 = ctx.luckysheetfile[0]
+  const sheetCn = ctx.luckysheetfile[1]
+  const sheetQuote = ctx.luckysheetfile[2]
+  const sheetPlus = ctx.luckysheetfile[3]
+
+  // 1. Direct evaluation of range-operator defined names (qualified, mixed, unqualified, Unicode, quoted).
+  assert.equal(execfunction(ctx, '=SUM(StartCell:EndCell)', 0, 2, sheet1.id!)[1], 30)
+  assert.equal(execfunction(ctx, '=SUM(StartCell:A3)', 1, 2, sheet1.id!)[1], 30)
+  assert.equal(execfunction(ctx, '=AVERAGE(StartCell:EndCell)', 2, 2, sheet1.id!)[1], 10)
+  assert.equal(execfunction(ctx, '=COUNT(StartCell:EndCell)', 3, 2, sheet1.id!)[1], 3)
+  assert.equal(execfunction(ctx, '=SUM(UnqStart:UnqEnd)', 4, 2, sheet1.id!)[1], 30)
+  assert.equal(execfunction(ctx, '=SUM(AliasStart:EndCell)', 8, 2, sheet1.id!)[1], 30)
+  assert.equal(execfunction(ctx, '=SUM(起点:终点)', 0, 1, sheetCn.id!)[1], 60)
+  assert.equal(execfunction(ctx, '=SUM(OBStart:OBEnd)', 0, 1, sheetQuote.id!)[1], 12)
+  assert.equal(execfunction(ctx, '=SUM(QStart:QEnd)', 0, 1, sheetPlus.id!)[1], 24)
+
+  // 2. Compound expressions preserve outer parentheses and operator precedence.
+  assert.equal(execfunction(ctx, '=ExprSum*2', 5, 2, sheet1.id!)[1], 30, 'ExprSum*2 must evaluate (5+10)*2 = 30')
+  assert.equal(execfunction(ctx, '=100-DiffExpr', 6, 2, sheet1.id!)[1], 95, '100-DiffExpr must evaluate 100-(10-5) = 95')
+  assert.equal(execfunction(ctx, '=10-NegCell', 7, 2, sheet1.id!)[1], 15, '10-NegCell must evaluate 10-(-5) = 15')
+
+  // Multi-area union must remain wrapped in parens so argument arity is not altered.
+  assert.notEqual(
+    execfunction(ctx, '=INDEX(UnionRef,1)', 9, 2, sheet1.id!)[1],
+    execfunction(ctx, '=INDEX(Sheet1!$A$1,Sheet1!$A$3,1)', 9, 2, sheet1.id!)[1],
+    'multi-area union defined name must stay parenthesized and not split into extra function arguments',
+  )
+
+  // 3. Incremental recalculation after editing A1 (5 -> 25) and middle cell A2 (10 -> 20).
+  editCellAndRecalc(ctx, sheet1.id!, 0, 0, 25)
+  assert.equal(sheet1.data?.[0]?.[2]?.v, 50)
+  assert.equal(sheet1.data?.[0]?.[2]?.f, '=SUM(StartCell:EndCell)')
+  assert.equal(sheet1.data?.[1]?.[2]?.v, 50)
+  assert.equal(sheet1.data?.[1]?.[2]?.f, '=SUM(StartCell:A3)')
+  assert.equal(sheet1.data?.[2]?.[2]?.v, (25 + 10 + 15) / 3)
+  assert.equal(sheet1.data?.[3]?.[2]?.v, 3)
+  assert.equal(sheet1.data?.[4]?.[2]?.v, 50)
+  assert.equal(sheet1.data?.[5]?.[2]?.v, 70, 'ExprSum*2 after A1=25 must recalc (25+10)*2 = 70')
+  assert.equal(sheet1.data?.[6]?.[2]?.v, 115, '100-DiffExpr after A1=25 must recalc 100-(10-25) = 115')
+  assert.equal(sheet1.data?.[7]?.[2]?.v, 35, '10-NegCell after A1=25 must recalc 10-(-25) = 35')
+  assert.equal(sheet1.data?.[8]?.[2]?.v, 50)
+
+  editCellAndRecalc(ctx, sheet1.id!, 1, 0, 20)
+  assert.equal(sheet1.data?.[0]?.[2]?.v, 60)
+  assert.equal(sheet1.data?.[1]?.[2]?.v, 60)
+  assert.equal(sheet1.data?.[2]?.[2]?.v, 20)
+  assert.equal(sheet1.data?.[4]?.[2]?.v, 60)
+  assert.equal(sheet1.data?.[5]?.[2]?.v, 90)
+
+  // Also recalc Unicode sheet range after editing 数据表!A1 (10 -> 40).
+  editCellAndRecalc(ctx, sheetCn.id!, 0, 0, 40)
+  assert.equal(sheetCn.data?.[0]?.[1]?.v, 90)
+  assert.equal(sheetCn.data?.[0]?.[1]?.f, '=SUM(起点:终点)')
+
+  // 4. XLSX export and reopen must persist numeric cached <v> values (no #ERROR!).
+  const exportedBuf = await sheetsToXlsxBuffer(ctx.luckysheetfile, {
+    workbookMetadata: imported.workbookMetadata,
+  })
+  const sheet1Xml = await readZipEntry(exportedBuf, 'xl/worksheets/sheet1.xml')
+  assert.ok(!sheet1Xml.includes('#ERROR!'), 'exported sheet1.xml must not contain #ERROR! cached values')
+  assert.match(sheet1Xml, /<f>SUM\(StartCell:EndCell\)<\/f><v>60<\/v>/)
+  assert.match(sheet1Xml, /<f>SUM\(StartCell:A3\)<\/f><v>60<\/v>/)
+  assert.match(sheet1Xml, /<f>AVERAGE\(StartCell:EndCell\)<\/f><v>20<\/v>/)
+  assert.match(sheet1Xml, /<f>COUNT\(StartCell:EndCell\)<\/f><v>3<\/v>/)
+  assert.match(sheet1Xml, /<f>SUM\(UnqStart:UnqEnd\)<\/f><v>60<\/v>/)
+  assert.match(sheet1Xml, /<f>ExprSum\*2<\/f><v>90<\/v>/)
+
+  const reopened = await xlsxBufferToSheetsWithMetadata(exportedBuf)
+  const reopenedCtx = mountWorkbook(reopened.sheets)
+  const reopenedSheet1 = reopenedCtx.luckysheetfile[0]
+  assert.equal(reopenedSheet1.data?.[0]?.[2]?.v, 60)
+  assert.equal(reopenedSheet1.data?.[1]?.[2]?.v, 60)
+  assert.equal(reopenedSheet1.data?.[2]?.[2]?.v, 20)
+  assert.equal(reopenedSheet1.data?.[3]?.[2]?.v, 3)
+  assert.equal(reopenedSheet1.data?.[4]?.[2]?.v, 60)
+  assert.equal(reopenedSheet1.data?.[5]?.[2]?.v, 90)
+}
+
 async function main(): Promise<void> {
   await testRuntimeEvalDependencyAndScoping()
   await testRowInsertRenameAndExportSync()
   testLexicalSafetyCyclesAndUnknownNames()
   testDefinedNameCacheAndEscapedQuoteCacheKey()
   testDefinedNamesIndexAndThreeD()
+  await testAtomicDefinedNameRangeOperatorAndPrecedence()
   testBothCoreBundlesPatched()
   console.log('excel definedNames runtime eval and structural sync tests passed')
 }
