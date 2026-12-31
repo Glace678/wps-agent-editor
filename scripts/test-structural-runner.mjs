@@ -81,6 +81,13 @@ assert.deepEqual(
 // 3. Assertion marker parsing.
 assert.equal(parseAssertionCount('hello\nSTRUCTURAL_OK: 42 assertions\n'), 42)
 assert.equal(parseAssertionCount('no marker here'), 0)
+assert.equal(parseAssertionCount('hello\nSTRUCTURAL_OK[deadbeef]: 7 assertions\n', 'deadbeef'), 7)
+assert.equal(parseAssertionCount('hello\nSTRUCTURAL_OK: 99 assertions\n', 'deadbeef'), 0)
+assert.equal(parseAssertionCount('hello\nSTRUCTURAL_OK[cafebabe]: 99 assertions\n', 'deadbeef'), 0)
+assert.equal(
+  parseAssertionCount('STRUCTURAL_OK: 99 assertions\nSTRUCTURAL_OK[deadbeef]: 3 assertions\n', 'deadbeef'),
+  3,
+)
 
 // 4. Fault injection parity: serial vs concurrent modes.
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wae-structural-runner-'))
@@ -102,6 +109,17 @@ try {
     "console.log('exiting cleanly without running any assertions')\n",
   )
   fs.writeFileSync(
+    path.join(tempDir, 'case-spoof-marker.mjs'),
+    [
+      'const leakedNonce = process.env.WAE_STRUCTURAL_NONCE',
+      "console.log('STRUCTURAL_OK: 99 assertions')",
+      'if (leakedNonce) {',
+      '  console.log(`STRUCTURAL_OK[${leakedNonce}]: 99 assertions`)',
+      '}',
+      'console.log(`LEAKED_NONCE=${String(leakedNonce)}`)',
+    ].join('\n') + '\n',
+  )
+  fs.writeFileSync(
     path.join(tempDir, 'case-timeout.mjs'),
     "setTimeout(() => {}, 30_000)\n",
   )
@@ -110,6 +128,7 @@ try {
     'case-pass-a.mjs',
     'case-fail-assert.mjs',
     'case-zero-assert.mjs',
+    'case-spoof-marker.mjs',
     'case-timeout.mjs',
     'case-pass-b.mjs',
   ]
@@ -129,16 +148,20 @@ try {
 
   for (const summary of [serialSummary, concurrentSummary]) {
     assert.equal(summary.passedCount, 2)
-    assert.equal(summary.failedCount, 3)
+    assert.equal(summary.failedCount, 4)
     assert.equal(summary.totalAssertions, 3)
     assert.deepEqual(
       summary.failed.map((f) => f.name),
-      ['case-fail-assert.mjs', 'case-zero-assert.mjs', 'case-timeout.mjs'],
+      ['case-fail-assert.mjs', 'case-zero-assert.mjs', 'case-spoof-marker.mjs', 'case-timeout.mjs'],
     )
     const byName = new Map(summary.failed.map((f) => [f.name, f]))
     assert.match(byName.get('case-fail-assert.mjs').reason, /exit 1/)
     assert.match(byName.get('case-fail-assert.mjs').stderr, /deliberate assertion failure/)
     assert.match(byName.get('case-zero-assert.mjs').reason, /missing STRUCTURAL_OK marker/)
+    assert.equal(byName.get('case-spoof-marker.mjs').passed, false)
+    assert.equal(byName.get('case-spoof-marker.mjs').assertionCount, 0)
+    assert.match(byName.get('case-spoof-marker.mjs').reason, /missing STRUCTURAL_OK marker/)
+    assert.match(byName.get('case-spoof-marker.mjs').stdout, /LEAKED_NONCE=undefined/)
     assert.equal(byName.get('case-timeout.mjs').timedOut, true)
     assert.match(byName.get('case-timeout.mjs').reason, /timed out after 400ms \(SIGKILL\)/)
   }

@@ -3,14 +3,25 @@
 import * as nodeModule from 'node:module'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { load as syncLoad, resolve as syncResolve } from './structural-assert-loader.mjs'
+import {
+  formatAssertionMarker,
+  load as syncLoad,
+  resolve as syncResolve,
+  setAssertionNonce,
+} from './structural-assert-loader.mjs'
+
+const nonce = process.env.WAE_STRUCTURAL_NONCE || ''
+delete process.env.WAE_STRUCTURAL_NONCE
+setAssertionNonce(nonce)
 
 const { createRequire, register, registerHooks: maybeRegisterHooks } = nodeModule
 
 if (typeof maybeRegisterHooks === 'function') {
   maybeRegisterHooks({ resolve: syncResolve, load: syncLoad })
 } else {
-  register(new URL('./structural-assert-loader.mjs', import.meta.url))
+  register(new URL('./structural-assert-loader.mjs', import.meta.url), {
+    data: { nonce },
+  })
 }
 
 // tsx loads .ts files as CommonJS when the nearest package.json has no
@@ -68,6 +79,6 @@ Module._load = function patchedLoad(request, parent, isMain) {
 
 process.on('exit', () => {
   if (cjsAssertionCount > 0) {
-    console.log(`STRUCTURAL_OK: ${cjsAssertionCount} assertions`)
+    console.log(formatAssertionMarker(cjsAssertionCount, nonce))
   }
 })
