@@ -712,6 +712,7 @@ async function main(): Promise<void> {
     runThreeDReferenceSuite(core, label)
     runCellTextToIndexListInvalidationSuite(core, label)
     runSevenScenarioFullRecalcParitySuite(core, label)
+    runCrossSheetWholeRowColSuite(core, label)
   }
 
   console.log('test-excel-formula-recalc passed')
@@ -1277,6 +1278,173 @@ function runSevenScenarioFullRecalcParitySuite(core: CoreModule, label: string):
     assert.equal(m[0][1]?.v, 60)
     assertFullRecalcParity(core, ctx, `${label}-scenario7-defined-names`)
   }
+}
+
+function runCrossSheetWholeRowColSuite(core: CoreModule, label: string): void {
+  const dataMatrix = makeMatrix(5, 4)
+  dataMatrix[0][0] = makeNumCell(1)
+  dataMatrix[0][1] = makeNumCell(2)
+  dataMatrix[0][2] = makeNumCell(3)
+  dataMatrix[0][3] = makeNumCell(4)
+  dataMatrix[1][0] = makeNumCell(10)
+  dataMatrix[1][1] = makeNumCell(20)
+  dataMatrix[1][2] = makeNumCell(30)
+  dataMatrix[1][3] = makeNumCell(40)
+  dataMatrix[2][0] = makeNumCell(100)
+  dataMatrix[2][1] = makeNumCell(200)
+  dataMatrix[2][2] = makeNumCell(300)
+  dataMatrix[2][3] = makeNumCell(400)
+  dataMatrix[3][0] = makeNumCell(5)
+  dataMatrix[3][1] = makeNumCell(6)
+  dataMatrix[3][2] = makeNumCell(7)
+  dataMatrix[3][3] = makeNumCell(8)
+  dataMatrix[4][0] = makeNumCell(50)
+  dataMatrix[4][1] = makeNumCell(60)
+  dataMatrix[4][2] = makeNumCell(70)
+  dataMatrix[4][3] = makeNumCell(80)
+
+  const quotedMatrix = makeMatrix(3, 2)
+  quotedMatrix[0][0] = makeNumCell(7)
+  quotedMatrix[0][1] = makeNumCell(8)
+  quotedMatrix[1][0] = makeNumCell(9)
+  quotedMatrix[1][1] = makeNumCell(10)
+  quotedMatrix[2][0] = makeNumCell(11)
+  quotedMatrix[2][1] = makeNumCell(12)
+
+  const formulas = [
+    '=INDEX(Data!A:A,2)',
+    '=SUM(Data!A:A)',
+    '=SUM(Data!A:D)',
+    '=SUM(Data!$A:$B)',
+    '=INDEX(Data!1:1,2)',
+    '=INDEX(Data!1:1,1,2)',
+    '=SUM(Data!1:1)',
+    '=SUM(Data!$1:$5)',
+    "=SUM('Sheet Data'!A:A)",
+    '=SUM(Data!A:Data!D)',
+  ]
+
+  const mainMatrix = makeMatrix(formulas.length, 2)
+  const calcChain: Array<{ r: number; c: number; id: string; func: [boolean, number, string] }> = []
+  for (let r = 0; r < formulas.length; r += 1) {
+    mainMatrix[r][0] = makeFormulaCell(formulas[r])
+    calcChain.push({ r, c: 0, id: 'xrc_main', func: [true, 0, formulas[r]] })
+  }
+
+  const dataSheet: Sheet = { id: 'xrc_data', name: 'Data', order: 0, row: 5, column: 4, data: dataMatrix, calcChain: [] }
+  const quotedSheet: Sheet = { id: 'xrc_quoted', name: 'Sheet Data', order: 1, row: 3, column: 2, data: quotedMatrix, calcChain: [] }
+  const emptySheet: Sheet = { id: 'xrc_empty', name: 'EmptySheet', order: 2, row: 0, column: 0, data: [], calcChain: [] }
+  const emptyRowSheet: Sheet = { id: 'xrc_empty_row', name: 'EmptyRowSheet', order: 3, row: 1, column: 0, data: [[]], calcChain: [] }
+  const mainSheet: Sheet = {
+    id: 'xrc_main',
+    name: 'Main',
+    order: 4,
+    row: formulas.length,
+    column: 2,
+    data: mainMatrix,
+    calcChain,
+  }
+
+  const ctx = createCoreContext(core, [dataSheet, quotedSheet, emptySheet, emptyRowSheet, mainSheet])
+
+  // Verify every cross-sheet whole-row/column formula extracted non-empty dependencies bound to target sheet.
+  const infoMap = ctx.formulaCache.formulaCellInfoMap
+  assert.ok(infoMap, `[${label}] formulaCellInfoMap must be initialized`)
+  for (let r = 0; r < formulas.length; r += 1) {
+    const info: { formulaDependency: Array<{ sheetId?: string }> } | undefined = infoMap[`r${r}c0ixrc_main`]
+    assert.ok(info, `[${label}] missing formulaCellInfo for ${formulas[r]}`)
+    assert.ok(
+      info.formulaDependency.length > 0,
+      `[${label}] ${formulas[r]} must extract non-empty formulaDependency`,
+    )
+    const expectedSheetId = formulas[r].includes('Sheet Data') ? 'xrc_quoted' : 'xrc_data'
+    assert.equal(
+      info.formulaDependency[0].sheetId,
+      expectedSheetId,
+      `[${label}] ${formulas[r]} dependency sheetId mismatch`,
+    )
+  }
+
+  // Verify exact resolved bounds for representative whole-column and whole-row refs.
+  assert.deepEqual(core.getcellrange(ctx, 'Data!A:A', 'xrc_main'), {
+    row: [0, 4],
+    column: [0, 0],
+    sheetId: 'xrc_data',
+  })
+  assert.deepEqual(core.getcellrange(ctx, 'Data!A:D', 'xrc_main'), {
+    row: [0, 4],
+    column: [0, 3],
+    sheetId: 'xrc_data',
+  })
+  assert.deepEqual(core.getcellrange(ctx, 'Data!$A:$B', 'xrc_main'), {
+    row: [0, 4],
+    column: [0, 1],
+    sheetId: 'xrc_data',
+  })
+  assert.deepEqual(core.getcellrange(ctx, 'Data!1:1', 'xrc_main'), {
+    row: [0, 0],
+    column: [0, 3],
+    sheetId: 'xrc_data',
+  })
+  assert.deepEqual(core.getcellrange(ctx, 'Data!$1:$5', 'xrc_main'), {
+    row: [0, 4],
+    column: [0, 3],
+    sheetId: 'xrc_data',
+  })
+  assert.deepEqual(core.getcellrange(ctx, "'Sheet Data'!A:A", 'xrc_main'), {
+    row: [0, 2],
+    column: [0, 0],
+    sheetId: 'xrc_quoted',
+  })
+  assert.deepEqual(core.getcellrange(ctx, 'Data!A:Data!D', 'xrc_main'), {
+    row: [0, 4],
+    column: [0, 3],
+    sheetId: 'xrc_data',
+  })
+
+  // Edit Data!A2 (10 -> 1000) and verify incremental recalc matches full recalc.
+  core.setCellValue(ctx, 1, 0, dataMatrix, makeNumCell(1000))
+  core.execFunctionGroup(ctx, 1, 0, 1000, 'xrc_data', dataMatrix)
+  core.groupValuesRefresh(ctx)
+  assert.equal(mainMatrix[0][0]?.v, 1000, `[${label}] =INDEX(Data!A:A,2) must update incrementally`)
+  assert.equal(mainMatrix[1][0]?.v, 1156, `[${label}] =SUM(Data!A:A) must update incrementally`)
+  assertFullRecalcParity(core, ctx, `${label}-cross-sheet-rowcol-edit-A2`)
+
+  // Edit Data!B1 (2 -> 200) and verify whole-row and multi-column formulas update incrementally.
+  core.setCellValue(ctx, 0, 1, dataMatrix, makeNumCell(200))
+  core.execFunctionGroup(ctx, 0, 1, 200, 'xrc_data', dataMatrix)
+  core.groupValuesRefresh(ctx)
+  assert.equal(mainMatrix[5][0]?.v, 200, `[${label}] =INDEX(Data!1:1,1,2) must update incrementally`)
+  assert.equal(mainMatrix[6][0]?.v, 208, `[${label}] =SUM(Data!1:1) must update incrementally`)
+  assertFullRecalcParity(core, ctx, `${label}-cross-sheet-rowcol-edit-B1`)
+
+  // Edit 'Sheet Data'!A2 (9 -> 900) and verify quoted-sheet whole-column formula updates incrementally.
+  core.setCellValue(ctx, 1, 0, quotedMatrix, makeNumCell(900))
+  core.execFunctionGroup(ctx, 1, 0, 900, 'xrc_quoted', quotedMatrix)
+  core.groupValuesRefresh(ctx)
+  assert.equal(mainMatrix[8][0]?.v, 918, `[${label}] =SUM('Sheet Data'!A:A) must update incrementally`)
+  assertFullRecalcParity(core, ctx, `${label}-cross-sheet-rowcol-edit-quoted`)
+
+  // Illegal single-endpoint and mixed-endpoint refs must return null.
+  for (const invalidRef of ['Data!A', 'Data!$A', 'Data!1', 'Data!$1', "'Sheet Data'!A", "'Sheet Data'!1", 'Data!A:1', 'Data!1:A', 'Data!A1:B', 'Data!A:B1']) {
+    assert.equal(
+      core.getcellrange(ctx, invalidRef, 'xrc_main'),
+      null,
+      `[${label}] invalid cross-sheet ref ${invalidRef} must return null`,
+    )
+  }
+
+  // Different sheets across colon with missing sheet must return null (not single-sheet range).
+  assert.equal(
+    core.getcellrange(ctx, 'Data!A:NoSuchSheet!A', 'xrc_main'),
+    null,
+    `[${label}] cross-sheet ref with mismatched non-existent sheet must return null`,
+  )
+
+  // Empty target sheet or empty first row must safely return null without throwing.
+  assert.equal(core.getcellrange(ctx, 'EmptySheet!A:A', 'xrc_main'), null)
+  assert.equal(core.getcellrange(ctx, 'EmptySheet!1:1', 'xrc_main'), null)
+  assert.equal(core.getcellrange(ctx, 'EmptyRowSheet!1:1', 'xrc_main'), null)
 }
 
 main().catch((err) => {
