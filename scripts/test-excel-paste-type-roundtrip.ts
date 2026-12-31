@@ -432,12 +432,114 @@ async function runPureImageClipboardFeedbackRegression() {
   console.log('PASS  pure image/png clipboard emits explicit status feedback without falling back to stale copy')
 }
 
+async function runTextFormatSingleCellPasteGuardRegression() {
+  const hasCalcEntry = (ctx: ReturnType<typeof makeContext>, r: number, c: number) =>
+    (ctx.luckysheetfile[0].calcChain || []).some(
+      (entry) => entry.r === r && entry.c === c && entry.id === ctx.currentSheetId,
+    )
+
+  await withDom((dom) => {
+    ;(dom.window.document as unknown as { execCommand?: () => boolean }).execCommand = () => true
+    const copyHost = dom.window.document.createElement('div')
+    copyHost.id = 'fortune-copy-content'
+    dom.window.document.body.appendChild(copyHost)
+
+    for (const [label, core] of [
+      ['ESM', coreEsm],
+      ['CJS', coreCjs],
+    ] as const) {
+      const ctx = makeContext(8, 8)
+      ctx.formulaCache = new core.FormulaCache()
+      const data = ctx.luckysheetfile[0].data!
+
+      // 1. Single-cell handlePaste("=1+1") onto @ text cell -> literal text, no f, no calcChain
+      data[0][0] = { ct: { fa: '@', t: 's' } }
+      ctx.luckysheet_select_save = [{ row: [0, 0], column: [0, 0], row_focus: 0, column_focus: 0 }]
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(ctx, makePasteEvent('=1+1'))
+      assert.equal(data[0][0]?.v, '=1+1', `${label}: handlePaste single-cell @ v`)
+      assert.equal(data[0][0]?.m, '=1+1', `${label}: handlePaste single-cell @ m`)
+      assert.equal(data[0][0]?.f, undefined, `${label}: handlePaste single-cell @ f`)
+      assert.equal(hasCalcEntry(ctx, 0, 0), false, `${label}: handlePaste single-cell @ calcChain`)
+
+      // 2. Single-cell handlePaste("=1+1") onto @ cell with stale formula -> literal text & cleans calcChain
+      core.updateCell(ctx, 1, 0, null as never, '=1+1')
+      assert.equal(data[1][0]?.f, '=1+1', `${label}: setup stale formula`)
+      assert.equal(hasCalcEntry(ctx, 1, 0), true, `${label}: setup stale calcChain`)
+      data[1][0]!.ct = { fa: '@', t: 's' }
+      ctx.luckysheet_select_save = [{ row: [1, 1], column: [0, 0], row_focus: 1, column_focus: 0 }]
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(ctx, makePasteEvent('=1+1'))
+      assert.equal(data[1][0]?.v, '=1+1', `${label}: stale formula @ handlePaste v`)
+      assert.equal(data[1][0]?.m, '=1+1', `${label}: stale formula @ handlePaste m`)
+      assert.equal(data[1][0]?.f, undefined, `${label}: stale formula @ handlePaste clears f`)
+      assert.equal(hasCalcEntry(ctx, 1, 0), false, `${label}: stale formula @ handlePaste clears calcChain`)
+
+      // 3. Single-cell handlePasteByClick("=1+1") onto @ text cell -> literal text, no f, no calcChain
+      data[2][0] = { ct: { fa: '@', t: 's' } }
+      ctx.luckysheet_select_save = [{ row: [2, 2], column: [0, 0], row_focus: 2, column_focus: 0 }]
+      copyHost.textContent = '=1+1'
+      core.handlePasteByClick(ctx, '=1+1', 'ctx-menu')
+      assert.equal(data[2][0]?.v, '=1+1', `${label}: handlePasteByClick single-cell @ v`)
+      assert.equal(data[2][0]?.m, '=1+1', `${label}: handlePasteByClick single-cell @ m`)
+      assert.equal(data[2][0]?.f, undefined, `${label}: handlePasteByClick single-cell @ f`)
+      assert.equal(hasCalcEntry(ctx, 2, 0), false, `${label}: handlePasteByClick single-cell @ calcChain`)
+
+      // 4. Single-cell handlePaste("=1+1") and handlePasteByClick("=1+1") onto General cells still evaluate
+      data[3][0] = { ct: { fa: 'General', t: 'g' } }
+      ctx.luckysheet_select_save = [{ row: [3, 3], column: [0, 0], row_focus: 3, column_focus: 0 }]
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(ctx, makePasteEvent('=1+1'))
+      assert.equal(data[3][0]?.v, 2, `${label}: handlePaste single-cell General evaluates to 2`)
+      assert.equal(data[3][0]?.f, '=1+1', `${label}: handlePaste single-cell General stores f`)
+      assert.equal(hasCalcEntry(ctx, 3, 0), true, `${label}: handlePaste single-cell General enters calcChain`)
+
+      data[4][0] = { ct: { fa: 'General', t: 'g' } }
+      ctx.luckysheet_select_save = [{ row: [4, 4], column: [0, 0], row_focus: 4, column_focus: 0 }]
+      copyHost.textContent = '=1+1'
+      core.handlePasteByClick(ctx, '=1+1', 'ctx-menu')
+      assert.equal(data[4][0]?.v, 2, `${label}: handlePasteByClick single-cell General evaluates to 2`)
+      assert.equal(data[4][0]?.f, '=1+1', `${label}: handlePasteByClick single-cell General stores f`)
+      assert.equal(hasCalcEntry(ctx, 4, 0), true, `${label}: handlePasteByClick single-cell General enters calcChain`)
+
+      // 5. Multi-cell TSV paste "=1+1\t=1+1" onto [@, General] preserves literal on @ and evaluates on General
+      data[5][0] = { ct: { fa: '@', t: 's' } }
+      data[5][1] = { ct: { fa: 'General', t: 'g' } }
+      ctx.luckysheet_select_save = [{ row: [5, 5], column: [0, 0], row_focus: 5, column_focus: 0 }]
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(ctx, makePasteEvent('=1+1\t=1+1'))
+      assert.equal(data[5][0]?.v, '=1+1', `${label}: multi-cell TSV @ cell v`)
+      assert.equal(data[5][0]?.m, '=1+1', `${label}: multi-cell TSV @ cell m`)
+      assert.equal(data[5][0]?.f, undefined, `${label}: multi-cell TSV @ cell f`)
+      assert.equal(hasCalcEntry(ctx, 5, 0), false, `${label}: multi-cell TSV @ cell calcChain`)
+      assert.equal(data[5][1]?.v, 2, `${label}: multi-cell TSV General cell v`)
+      assert.equal(data[5][1]?.f, '=1+1', `${label}: multi-cell TSV General cell f`)
+      assert.equal(hasCalcEntry(ctx, 5, 1), true, `${label}: multi-cell TSV General cell calcChain`)
+
+      // 6. Single-cell "=1+1" paste onto a multi-cell selection whose top-left cell is @
+      //    bypasses handleFormulaStringPaste and delegates to pasteHandler safely.
+      data[6][0] = { ct: { fa: '@', t: 's' } }
+      data[6][1] = { ct: { fa: 'General', t: 'g' } }
+      ctx.luckysheet_select_save = [{ row: [6, 6], column: [0, 1], row_focus: 6, column_focus: 0 }]
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(ctx, makePasteEvent('=1+1'))
+      assert.equal(data[6][0]?.v, '=1+1', `${label}: multi-cell selection @ top-left v`)
+      assert.equal(data[6][0]?.m, '=1+1', `${label}: multi-cell selection @ top-left m`)
+      assert.equal(data[6][0]?.f, undefined, `${label}: multi-cell selection @ top-left f`)
+      assert.equal(hasCalcEntry(ctx, 6, 0), false, `${label}: multi-cell selection @ top-left calcChain`)
+    }
+  })
+
+  console.log('PASS  @ text-format cells keep "=1+1" literal across single-cell paste, click paste, and multi-cell TSV paste')
+}
+
   console.log('PASS  TSV paste type parsing & apostrophe stripping round-trip cleanly through XLSX')
 
   await runHtmlStyleTrailingNewlineRegression()
   await runTdRuleWithoutVerticalAlignRegression()
   await runRowspanOverflowRegression()
   await runPureImageClipboardFeedbackRegression()
+  await runTextFormatSingleCellPasteGuardRegression()
 }
 
 main().catch((err) => {

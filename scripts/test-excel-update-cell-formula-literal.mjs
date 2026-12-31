@@ -244,6 +244,81 @@ function runSuite(label, core) {
     assert.equal(data[0][0].v, '00123', `[${label}] text-formatted formula cell preserves "00123" string`)
     assert.equal(hasCalcChainEntry(ctx, 0, 0), false, `[${label}] text-formatted formula cell removed from calcChain`)
   }
+
+  // 6. Direct edit (`updateCell`) of "=1+1" on an "@" text-formatted cell stores literal text
+  //    without executing formula or adding to calcChain, while General cells still evaluate "=1+1".
+  {
+    const ctx = makeContext(core)
+    const data = ctx.luckysheetfile[0].data
+    data[0][0] = { ct: { fa: '@', t: 's' } }
+    data[0][1] = { ct: { fa: 'General', t: 'g' } }
+
+    core.updateCell(ctx, 0, 0, null, '=1+1')
+    assert.equal(data[0][0].v, '=1+1', `[${label}] @ text cell stores "=1+1" literally in v`)
+    assert.equal(data[0][0].m, '=1+1', `[${label}] @ text cell stores "=1+1" literally in m`)
+    assert.equal(data[0][0].f, undefined, `[${label}] @ text cell does not store f`)
+    assert.equal(data[0][0].ct?.fa, '@', `[${label}] @ text cell preserves @ format`)
+    assert.equal(hasCalcChainEntry(ctx, 0, 0), false, `[${label}] @ text cell is not added to calcChain`)
+    assert.equal(
+      ctx.formulaCache.formulaCellInfoMap?.[`r0c0i${ctx.currentSheetId}`],
+      undefined,
+      `[${label}] @ text cell is not added to formulaCellInfoMap`,
+    )
+
+    // Re-submitting "=1+1" on an already-literal @ text cell remains a no-op
+    let afterUpdateScheduled = false
+    const origSetTimeout = globalThis.setTimeout
+    globalThis.setTimeout = (fn, ...args) => {
+      afterUpdateScheduled = true
+      return origSetTimeout(fn, ...args)
+    }
+    try {
+      ctx.hooks.afterUpdateCell = () => {}
+      core.updateCell(ctx, 0, 0, null, '=1+1')
+    } finally {
+      globalThis.setTimeout = origSetTimeout
+    }
+    assert.equal(
+      afterUpdateScheduled,
+      false,
+      `[${label}] re-submitting "=1+1" on literal @ text cell early-returns as no-op`,
+    )
+
+    // Ordinary General cell still evaluates "=1+1"
+    core.updateCell(ctx, 0, 1, null, '=1+1')
+    assert.equal(data[0][1].v, 2, `[${label}] General cell evaluates "=1+1" to 2`)
+    assert.equal(data[0][1].f, '=1+1', `[${label}] General cell stores formula "=1+1"`)
+    assert.equal(hasCalcChainEntry(ctx, 0, 1), true, `[${label}] General cell enters calcChain`)
+  }
+
+  // 7. Formula cell reformatted to "@" then re-committed with the same "=1+1" string
+  //    must convert to literal text, clear old f, remove calcChain, and recalc dependents.
+  {
+    const ctx = makeContext(core)
+    const data = ctx.luckysheetfile[0].data
+    core.updateCell(ctx, 0, 0, null, '=1+1')
+    core.updateCell(ctx, 0, 1, null, '=ISNUMBER(A1)')
+    assert.equal(data[0][0].f, '=1+1')
+    assert.equal(data[0][0].v, 2)
+    assert.equal(data[0][1].v, true)
+    assert.equal(hasCalcChainEntry(ctx, 0, 0), true)
+
+    // User changes A1 format to Text ("@") and re-commits "=1+1"
+    data[0][0].ct = { fa: '@', t: 's' }
+    core.updateCell(ctx, 0, 0, null, '=1+1')
+    core.groupValuesRefresh(ctx)
+
+    assert.equal(data[0][0].v, '=1+1', `[${label}] reformatted @ formula cell stores literal "=1+1"`)
+    assert.equal(data[0][0].m, '=1+1', `[${label}] reformatted @ formula cell displays "=1+1"`)
+    assert.equal(data[0][0].f, undefined, `[${label}] reformatted @ formula cell clears old f`)
+    assert.equal(hasCalcChainEntry(ctx, 0, 0), false, `[${label}] reformatted @ formula cell removed from calcChain`)
+    assert.equal(
+      ctx.formulaCache.formulaCellInfoMap?.[`r0c0i${ctx.currentSheetId}`],
+      undefined,
+      `[${label}] reformatted @ formula cell cleared from formulaCellInfoMap`,
+    )
+    assert.equal(data[0][1].v, false, `[${label}] dependent B1 = ISNUMBER(A1) updates to false`)
+  }
 }
 
 runSuite('ESM', coreEsm)
