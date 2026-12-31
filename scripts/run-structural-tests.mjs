@@ -114,6 +114,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-print-controller.ts',
   'test-excel-range-border-bounds.ts',
   'test-excel-rowcol-formula-scope.ts',
+  'test-excel-safe-storage.ts',
   'test-excel-save-conflict.ts',
   'test-excel-serial-date-epoch.ts',
   'test-excel-set-cell-value-roundtrip.ts',
