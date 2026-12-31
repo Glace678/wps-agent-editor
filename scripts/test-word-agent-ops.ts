@@ -1928,4 +1928,310 @@ const makeLeaf = (name: string, nodeSize = 1): MockBlockNode => ({
   assert.match(capped.content, /Truncated fallback Word text/)
 }
 
+// 21. applyMarkPreservingReplacement computes dynamic paragraph splitDepth (SuperDoc depth=2, flat depth=1, mock fallback, canSplit guard).
+{
+  const boldMark = { type: 'bold' }
+  const makeSplitEditor = (options: {
+    nestedRun: boolean
+    withResolve: boolean
+    isolating?: boolean
+    canReplaceWith?: boolean
+  }) => {
+    const textNode = makeText('HelloWorld', [boldMark])
+    const paragraph = options.nestedRun
+      ? makeContainer('paragraph', [makeContainer('run', [textNode])], { paragraphProperties: { styleId: 'ListStyled' } }, true)
+      : makeContainer('paragraph', [textNode], {}, true)
+    const doc = makeDoc([paragraph])
+    const ops: Array<{ op: string; args: unknown[] }> = []
+    let dispatchCount = 0
+
+    const makeResolvedPos = (pos: number) => {
+      const rootNode = {
+        type: { name: 'doc', spec: {} },
+        childCount: 1,
+        canReplaceWith: () => options.canReplaceWith ?? true,
+      }
+      const paraNode = {
+        type: { name: 'paragraph', spec: { isolating: options.isolating === true && !options.nestedRun } },
+        isTextblock: true,
+        childCount: 1,
+        canReplace: () => true,
+      }
+      const runNode = {
+        type: { name: 'run', spec: { isolating: options.isolating === true && options.nestedRun } },
+        isTextblock: false,
+        childCount: 1,
+        canReplace: () => true,
+      }
+      if (options.nestedRun) {
+        return {
+          pos,
+          depth: 2,
+          parent: runNode,
+          index: () => 0,
+          indexAfter: () => 1,
+          node: (d: number) => (d === 0 ? rootNode : d === 1 ? paraNode : runNode),
+        }
+      }
+      return {
+        pos,
+        depth: 1,
+        parent: paraNode,
+        index: () => 0,
+        indexAfter: () => 1,
+        node: (d: number) => (d === 0 ? rootNode : paraNode),
+      }
+    }
+
+    const trDoc = options.withResolve ? { resolve: makeResolvedPos } : undefined
+    const tr = {
+      doc: trDoc,
+      steps: [],
+      docs: [],
+      setMeta() {
+        return tr
+      },
+      delete(from: number, to: number) {
+        ops.push({ op: 'delete', args: [from, to] })
+        return tr
+      },
+      split(pos: number, depth?: number) {
+        ops.push({ op: 'split', args: [pos, depth] })
+        return tr
+      },
+      insert(pos: number, node: unknown) {
+        ops.push({ op: 'insert', args: [pos, node] })
+        return tr
+      },
+      insertText(text: string, from: number, to: number) {
+        ops.push({ op: 'insertText', args: [text, from, to] })
+        return tr
+      },
+    }
+
+    const editor = {
+      state: {
+        doc,
+        tr,
+        schema: {
+          text(value: string, marks: unknown[]) {
+            return { text: value, marks }
+          },
+        },
+      },
+      view: {
+        dispatch() {
+          dispatchCount += 1
+        },
+      },
+    }
+
+    return {
+      editor,
+      ops,
+      getDispatchCount: () => dispatchCount,
+    }
+  }
+
+  // 21a. SuperDoc paragraph > run > text uses splitDepth=2 and advances cursor by 4.
+  const sdCase = makeSplitEditor({ nestedRun: true, withResolve: true })
+  const sdRes = replaceWordTextEnhanced(sdCase.editor, {
+    action: 'replaceText',
+    search: 'HelloWorld',
+    replace: 'LineA\nLineB',
+  })
+  assert.equal(sdRes.success, true)
+  assert.equal(sdCase.getDispatchCount(), 1)
+  assert.deepEqual(sdCase.ops, [
+    { op: 'delete', args: [2, 12] },
+    { op: 'insert', args: [2, { text: 'LineA', marks: [boldMark] }] },
+    { op: 'split', args: [7, 2] },
+    { op: 'insert', args: [11, { text: 'LineB', marks: [boldMark] }] },
+  ])
+
+  // 21b. Flat paragraph > text uses splitDepth=1 and advances cursor by 2.
+  const flatCase = makeSplitEditor({ nestedRun: false, withResolve: true })
+  const flatRes = replaceWordTextEnhanced(flatCase.editor, {
+    action: 'replaceText',
+    search: 'HelloWorld',
+    replace: 'LineA\nLineB',
+  })
+  assert.equal(flatRes.success, true)
+  assert.equal(flatCase.getDispatchCount(), 1)
+  assert.deepEqual(flatCase.ops, [
+    { op: 'delete', args: [1, 11] },
+    { op: 'insert', args: [1, { text: 'LineA', marks: [boldMark] }] },
+    { op: 'split', args: [6, 1] },
+    { op: 'insert', args: [8, { text: 'LineB', marks: [boldMark] }] },
+  ])
+
+  // 21c. Simplified mock without tr.doc.resolve falls back to splitDepth=1.
+  const mockCase = makeSplitEditor({ nestedRun: false, withResolve: false })
+  const mockRes = replaceWordTextEnhanced(mockCase.editor, {
+    action: 'replaceText',
+    search: 'HelloWorld',
+    replace: 'LineA\nLineB',
+  })
+  assert.equal(mockRes.success, true)
+  assert.equal(mockCase.getDispatchCount(), 1)
+  assert.deepEqual(mockCase.ops[2], { op: 'split', args: [6, 1] })
+
+  // 21d. Non-splittable isolating node returns CANNOT_SPLIT_BLOCK without dispatching.
+  const blockedCase = makeSplitEditor({ nestedRun: true, withResolve: true, isolating: true })
+  const blockedRes = replaceWordTextEnhanced(blockedCase.editor, {
+    action: 'replaceText',
+    search: 'HelloWorld',
+    replace: 'LineA\nLineB',
+  })
+  assert.equal(blockedRes.success, false)
+  assert.equal(blockedRes.changed, false)
+  assert.match(String(blockedRes.error ?? ''), /^CANNOT_SPLIT_BLOCK:/)
+  assert.equal(blockedCase.getDispatchCount(), 0)
+}
+
+// 22. deleteWordBlockEnhanced cleans up orphaned cross-paragraph bookmark anchors in the same transaction with single-step undo.
+{
+  const makeBookmarkAtom = (name: 'bookmarkStart' | 'bookmarkEnd', id: string): MockBlockNode => ({
+    type: { name },
+    attrs: { id },
+    children: [],
+    childCount: 0,
+    nodeSize: name === 'bookmarkStart' ? 2 : 1,
+    forEach() {},
+  })
+
+  const buildCrossBookmarkDoc = () => {
+    const p1 = makeContainer('paragraph', [makeText('Intro')], {}, true)
+    const bmStart = makeBookmarkAtom('bookmarkStart', '9')
+    const p2 = makeContainer('paragraph', [makeText('Start '), bmStart, makeText('A')], {}, true)
+    const bmEnd = makeBookmarkAtom('bookmarkEnd', '9')
+    const p3 = makeContainer('paragraph', [makeText('End '), bmEnd, makeText('B')], {}, true)
+    const intraStart = makeBookmarkAtom('bookmarkStart', '12')
+    const intraEnd = makeBookmarkAtom('bookmarkEnd', '12')
+    const p4 = makeContainer('paragraph', [intraStart, makeText('Intra'), intraEnd], {}, true)
+    const doc = makeDoc([p1, p2, p3, p4])
+
+    const p2Pos = p1.nodeSize
+    const p3Pos = p2Pos + p2.nodeSize
+    const p4Pos = p3Pos + p3.nodeSize
+    const bmStartPos = p2Pos + 1 + 'Start '.length
+    const bmEndPos = p3Pos + 1 + 'End '.length
+    return { doc, p2, p3, p4, p2Pos, p3Pos, p4Pos, bmStart, bmEnd, bmStartPos, bmEndPos }
+  }
+
+  const runDeleteCase = (blockIndex: number) => {
+    const fixture = buildCrossBookmarkDoc()
+    const deletes: Array<[number, number]> = []
+    const metas: Array<[string, unknown]> = []
+    const invertedOps: Array<[number, number]> = []
+    let dispatchCount = 0
+
+    let mutatingDispatchCount = 0
+    const makeTr = () => {
+      const t = {
+        steps: [] as Array<{ invert: (docBefore: unknown) => { from: number; to: number } }>,
+        docs: [] as unknown[],
+        setMeta(k: string, v: unknown) {
+          metas.push([k, v])
+          return t
+        },
+        delete(from: number, to: number) {
+          deletes.push([from, to])
+          t.docs.push(fixture.doc)
+          t.steps.push({
+            invert: () => ({ from, to }),
+          })
+          return t
+        },
+      }
+      return t
+    }
+
+    const rollbackSteps: Array<{ from: number; to: number }> = []
+    const editor = {
+      state: {
+        doc: fixture.doc,
+        get tr() {
+          return makeTr()
+        },
+      },
+      view: {
+        dispatch(dispatchedTr: any) {
+          dispatchCount += 1
+          if (Array.isArray(dispatchedTr?.steps) && dispatchedTr.steps.length > 0) {
+            mutatingDispatchCount += 1
+          }
+          if (Array.isArray(dispatchedTr?.__rollbackSteps)) {
+            rollbackSteps.push(...dispatchedTr.__rollbackSteps)
+          }
+        },
+      },
+    }
+
+    const tracker = beginWordBatchTracking(editor)
+    let res: ReturnType<typeof deleteWordBlockEnhanced>
+    let rolled = false
+    let deleteDispatchCount = 0
+    let rollbackDispatchCount = 0
+    try {
+      const beforeDeleteDispatches = mutatingDispatchCount
+      res = deleteWordBlockEnhanced(editor, { action: 'deleteBlock', blockIndex })
+      deleteDispatchCount = mutatingDispatchCount - beforeDeleteDispatches
+      const rollbackTr = {
+        __rollbackSteps: [] as Array<{ from: number; to: number }>,
+        setMeta() {
+          return rollbackTr
+        },
+        step(s: { from: number; to: number }) {
+          invertedOps.push([s.from, s.to])
+          rollbackTr.__rollbackSteps.push(s)
+          return rollbackTr
+        },
+      }
+      const rollbackEditor = {
+        state: {
+          doc: fixture.doc,
+          tr: rollbackTr,
+        },
+        view: editor.view,
+      }
+      const beforeRollbackDispatches = dispatchCount
+      rolled = rollbackWordBatch(rollbackEditor, tracker)
+      rollbackDispatchCount = dispatchCount - beforeRollbackDispatches
+    } finally {
+      endWordBatchTracking(tracker)
+    }
+
+    return { fixture, res, deletes, metas, deleteDispatchCount, rollbackDispatchCount, invertedOps, rolled }
+  }
+
+  // 22a. Deleting P2 (bookmarkStart id=9) also deletes orphaned bookmarkEnd id=9 in P3 in descending order within one transaction.
+  const delP2 = runDeleteCase(2)
+  assert.equal(delP2.res.success, true)
+  assert.equal(delP2.deleteDispatchCount, 1, 'deleteBlock must dispatch a single atomic transaction')
+  assert.equal(delP2.rollbackDispatchCount, 1, 'rollbackWordBatch must restore in a single transaction')
+  assert.ok(delP2.metas.some(([k, v]) => k === AGENT_EDIT_META_KEY && v === true))
+  assert.deepEqual(delP2.deletes, [
+    [delP2.fixture.bmEndPos, delP2.fixture.bmEndPos + delP2.fixture.bmEnd.nodeSize],
+    [delP2.fixture.p2Pos, delP2.fixture.p2Pos + delP2.fixture.p2.nodeSize],
+  ])
+  assert.equal(delP2.rolled, true)
+  assert.equal(delP2.invertedOps.length, 2, 'single-step undo must invert both bookmark cleanup and block delete')
+
+  // 22b. Deleting P3 (bookmarkEnd id=9) also deletes orphaned bookmarkStart id=9 in P2 in descending order within one transaction.
+  const delP3 = runDeleteCase(3)
+  assert.equal(delP3.res.success, true)
+  assert.deepEqual(delP3.deletes, [
+    [delP3.fixture.p3Pos, delP3.fixture.p3Pos + delP3.fixture.p3.nodeSize],
+    [delP3.fixture.bmStartPos, delP3.fixture.bmStartPos + delP3.fixture.bmStart.nodeSize],
+  ])
+
+  // 22c. Deleting P4 (intra-paragraph bookmark id=12) only deletes P4 itself.
+  const delP4 = runDeleteCase(4)
+  assert.equal(delP4.res.success, true)
+  assert.deepEqual(delP4.deletes, [
+    [delP4.fixture.p4Pos, delP4.fixture.p4Pos + delP4.fixture.p4.nodeSize],
+  ])
+}
+
 console.log('word agent ops atomic chain & selection restore: ok')

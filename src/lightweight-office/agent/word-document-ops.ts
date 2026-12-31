@@ -1869,11 +1869,85 @@ function planMarkPreservingReplacement(
   }
 }
 
+function resolveParagraphSplitDepth(doc: any, pos: number): number {
+  if (typeof doc?.resolve !== 'function') {
+    return 1
+  }
+  const $pos = doc.resolve(pos)
+  const depth = typeof $pos?.depth === 'number' ? $pos.depth : 0
+  for (let d = depth; d >= 1; d -= 1) {
+    const node = $pos.node(d)
+    const name = nodeTypeName(node).toLowerCase()
+    if (name === 'paragraph' || name === 'heading' || node?.isTextblock === true) {
+      return depth - d + 1
+    }
+  }
+  return 1
+}
+
+function canSplitAtDepth(doc: any, pos: number, depth: number): boolean {
+  if (typeof doc?.resolve !== 'function') {
+    return true
+  }
+  let $pos: any
+  try {
+    $pos = doc.resolve(pos)
+  } catch {
+    return false
+  }
+  const base = $pos.depth - depth
+  if (base < 0) {
+    return false
+  }
+  const parent = $pos.parent
+  if (parent?.type?.spec?.isolating) {
+    return false
+  }
+  if (typeof parent?.canReplace === 'function' && !parent.canReplace($pos.index(), parent.childCount)) {
+    return false
+  }
+  if (
+    typeof parent?.type?.validContent === 'function'
+    && typeof parent?.content?.cutByIndex === 'function'
+    && !parent.type.validContent(parent.content.cutByIndex($pos.index(), parent.childCount))
+  ) {
+    return false
+  }
+  for (let d = $pos.depth - 1; d > base; d -= 1) {
+    const node = $pos.node(d)
+    const index = $pos.index(d)
+    if (node?.type?.spec?.isolating) {
+      return false
+    }
+    if (typeof node?.canReplace === 'function' && !node.canReplace(index + 1, node.childCount)) {
+      return false
+    }
+    if (
+      typeof node?.type?.validContent === 'function'
+      && typeof node?.content?.cutByIndex === 'function'
+      && !node.type.validContent(node.content.cutByIndex(index, node.childCount))
+    ) {
+      return false
+    }
+  }
+  const baseNode = $pos.node(base)
+  const splitNode = $pos.node(base + 1)
+  if (
+    typeof baseNode?.canReplaceWith === 'function'
+    && typeof $pos.indexAfter === 'function'
+    && splitNode?.type
+  ) {
+    const index = $pos.indexAfter(base)
+    return baseNode.canReplaceWith(index, index, splitNode.type)
+  }
+  return true
+}
+
 function applyMarkPreservingReplacement(
   editor: any,
   tr: any,
   plan: PlannedReplacement,
-): void {
+): { error?: string } {
   const schema = editor?.state?.schema
   const { match, targetFrom, targetTo, replacementChunk, anchorChar } = plan
 
@@ -1881,13 +1955,20 @@ function applyMarkPreservingReplacement(
   if (replacementChunk.includes('\n') && typeof tr.split === 'function' && schema?.text) {
     const lines = replacementChunk.split(/\r?\n/)
     const anchorRun = match.runs.find((r) => anchorChar >= r.charStart && anchorChar < r.charEnd)
+      ?? match.runs.find((r) => anchorChar >= r.charStart && anchorChar <= r.charEnd)
     const marks = anchorRun?.marks ?? []
     tr.delete(targetFrom, targetTo)
     let cursor = targetFrom
-    for (let i = 0; i < lines.length; i++) {
+    for (let i = 0; i < lines.length; i += 1) {
       if (i > 0) {
-        tr.split(cursor)
-        cursor += 2
+        const splitDepth = resolveParagraphSplitDepth(tr.doc, cursor)
+        if (!canSplitAtDepth(tr.doc, cursor, splitDepth)) {
+          return {
+            error: `CANNOT_SPLIT_BLOCK: Cannot split paragraph at position ${cursor} with depth ${splitDepth}.`,
+          }
+        }
+        tr.split(cursor, splitDepth)
+        cursor += splitDepth * 2
       }
       if (lines[i].length > 0) {
         const textNode = schema.text(lines[i], marks)
@@ -1895,7 +1976,7 @@ function applyMarkPreservingReplacement(
         cursor += lines[i].length
       }
     }
-    return
+    return {}
   }
 
   // Preserve marks of the anchor run when ProseMirror schema + replaceWith are available.
@@ -1912,10 +1993,11 @@ function applyMarkPreservingReplacement(
     } else {
       tr.replaceWith(targetFrom, targetTo, schema.text(replacementChunk, anchorRun.marks))
     }
-    return
+    return {}
   }
 
   tr.insertText(replacementChunk, targetFrom, targetTo)
+  return {}
 }
 
 export function replaceWordTextEnhanced(
@@ -2005,7 +2087,16 @@ export function replaceWordTextEnhanced(
   const transaction = editor.state.tr
   transaction.setMeta?.(AGENT_EDIT_META_KEY, true)
   for (const plan of plannedReplacements) {
-    applyMarkPreservingReplacement(editor, transaction, plan)
+    const applied = applyMarkPreservingReplacement(editor, transaction, plan)
+    if (applied.error) {
+      return {
+        success: false,
+        changed: false,
+        replaced: 0,
+        error: applied.error,
+        blockIndex: plan.match.blockIndex,
+      }
+    }
   }
   const inverseSteps = extractInverseSteps(transaction)
   editor.view.dispatch(transaction)
@@ -3376,6 +3467,140 @@ export function editWordTableEnhanced(
   }
 }
 
+interface WordBookmarkAnchor {
+  kind: 'start' | 'end'
+  id: string
+  pos: number
+  size: number
+  unwrapContent: unknown
+}
+
+function collectBookmarkAnchors(doc: any): WordBookmarkAnchor[] {
+  const anchors: WordBookmarkAnchor[] = []
+  const recordIfBookmark = (node: any, pos: number) => {
+    const name = nodeTypeName(node).toLowerCase()
+    let kind: 'start' | 'end' | null = null
+    if (name === 'bookmarkstart' || name === 'bookmark_start') {
+      kind = 'start'
+    } else if (name === 'bookmarkend' || name === 'bookmark_end') {
+      kind = 'end'
+    }
+    if (!kind) {
+      return
+    }
+    const rawId = node?.attrs?.id
+    if (rawId === null || rawId === undefined) {
+      return
+    }
+    const id = String(rawId).trim()
+    if (id.length === 0) {
+      return
+    }
+    const size = typeof node.nodeSize === 'number' && Number.isFinite(node.nodeSize) && node.nodeSize > 0
+      ? node.nodeSize
+      : 1
+    const hasInnerContent = kind === 'start' && typeof node.childCount === 'number' && node.childCount > 0 && node.content
+    anchors.push({
+      kind,
+      id,
+      pos,
+      size,
+      unwrapContent: hasInnerContent ? node.content : null,
+    })
+  }
+
+  if (typeof doc?.descendants === 'function') {
+    doc.descendants((node: any, pos: number) => {
+      recordIfBookmark(node, pos)
+      return true
+    })
+    return anchors
+  }
+
+  const walk = (container: any, basePos: number, isRoot: boolean) => {
+    if (typeof container?.forEach !== 'function') {
+      return
+    }
+    container.forEach((child: any, offset: number) => {
+      const pos = isRoot ? offset : basePos + 1 + offset
+      recordIfBookmark(child, pos)
+      if (!child?.isText && typeof child?.forEach === 'function') {
+        walk(child, pos, false)
+      }
+    })
+  }
+  walk(doc, 0, true)
+  return anchors
+}
+
+function applyDeleteWithBookmarkGuard(
+  doc: any,
+  tr: any,
+  deleteFrom: number,
+  deleteTo: number,
+): void {
+  const anchors = collectBookmarkAnchors(doc)
+  const deletedStartIds = new Set<string>()
+  const deletedEndIds = new Set<string>()
+
+  for (const anchor of anchors) {
+    if (anchor.pos >= deleteFrom && anchor.pos + anchor.size <= deleteTo) {
+      if (anchor.kind === 'start') {
+        deletedStartIds.add(anchor.id)
+      } else {
+        deletedEndIds.add(anchor.id)
+      }
+    }
+  }
+
+  const orphanedEndIds = new Set<string>()
+  for (const id of deletedStartIds) {
+    if (!deletedEndIds.has(id)) {
+      orphanedEndIds.add(id)
+    }
+  }
+
+  const orphanedStartIds = new Set<string>()
+  for (const id of deletedEndIds) {
+    if (!deletedStartIds.has(id)) {
+      orphanedStartIds.add(id)
+    }
+  }
+
+  const removals: Array<{ from: number; to: number; unwrapContent: unknown }> = [
+    { from: deleteFrom, to: deleteTo, unwrapContent: null },
+  ]
+
+  if (orphanedEndIds.size > 0 || orphanedStartIds.size > 0) {
+    for (const anchor of anchors) {
+      const anchorEnd = anchor.pos + anchor.size
+      const outsideDeletedRange = anchorEnd <= deleteFrom || anchor.pos >= deleteTo
+      if (!outsideDeletedRange) {
+        continue
+      }
+      const isOrphanedPair = (anchor.kind === 'end' && orphanedEndIds.has(anchor.id))
+        || (anchor.kind === 'start' && orphanedStartIds.has(anchor.id))
+      if (isOrphanedPair) {
+        removals.push({
+          from: anchor.pos,
+          to: anchorEnd,
+          unwrapContent: anchor.unwrapContent,
+        })
+      }
+    }
+  }
+
+  // Apply in descending document order so earlier positions remain unshifted within the same transaction.
+  removals.sort((a, b) => b.from - a.from)
+  for (const op of removals) {
+    if (op.unwrapContent && typeof tr.replaceWith === 'function') {
+      tr.replaceWith(op.from, op.to, op.unwrapContent)
+    } else {
+      tr.delete(op.from, op.to)
+    }
+  }
+}
+
 export function deleteWordBlockEnhanced(
   editor: any,
   command: AgentEditCommand,
@@ -3430,11 +3655,14 @@ export function deleteWordBlockEnhanced(
       // Keep document schema-valid: clear content of the sole remaining block instead of deleting it.
       const clearFrom = target.runs.length > 0 ? target.runs[0].from : target.contentFrom
       const clearTo = target.runs.length > 0 ? target.runs[target.runs.length - 1].to : target.contentTo
-      if (clearTo > clearFrom) tr.delete(clearFrom, clearTo)
-      else return { success: true, changed: false, deletedBlock: idx, clearedOnly: true }
+      if (clearTo > clearFrom) {
+        applyDeleteWithBookmarkGuard(editor.state.doc, tr, clearFrom, clearTo)
+      } else {
+        return { success: true, changed: false, deletedBlock: idx, clearedOnly: true }
+      }
     }
   } else {
-    tr.delete(target.nodePos, target.nodePos + target.nodeSize)
+    applyDeleteWithBookmarkGuard(editor.state.doc, tr, target.nodePos, target.nodePos + target.nodeSize)
   }
   const inverseSteps = extractInverseSteps(tr)
   editor.view.dispatch(tr)
