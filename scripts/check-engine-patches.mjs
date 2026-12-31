@@ -479,6 +479,9 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('canvas.width > 0 && canvas.height > 0')
       && content.includes('function resolveUndoHistoryBudget()')
       && content.includes('function pushUndoHistoryEntry(undoList, entry)')
+      && content.includes('function buildDeleteSheetSurvivingInversePatches(beforeSheets, afterSheets, deletedId)')
+      && content.includes('function buildDeleteSheetUndoPatches(ctx_, history)')
+      && content.includes('function resetAndRebuildFormulaCache(ctx)')
       && content.includes('tableCanvasRef.current = tableCanvas;')
       && content.includes('tableCanvas.sheetCtx = context;'),
     `@fortune-sheet/react patch markers missing from dist/${file}`

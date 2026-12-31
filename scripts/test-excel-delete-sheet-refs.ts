@@ -1,14 +1,22 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ExcelJS from 'exceljs'
 import JSZip from 'jszip'
+import { applyPatches, enablePatches, produce, produceWithPatches } from 'immer'
 import {
   api,
   defaultContext,
   deleteSheet,
   ensureSheetIndex,
+  execFunctionGroup,
+  filterPatch,
+  getSheetIndex,
+  groupValuesRefresh,
+  inverseRowColOptions,
+  patchToOp,
   setFormulaCellInfoMap,
   type Cell,
   type CellMatrix,
@@ -22,6 +30,8 @@ import {
 import { asArrayBuffer } from '../src/lightweight-office/utils/xlsx-coordinates'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const require = createRequire(import.meta.url)
+const _ = require('lodash') as Record<string, unknown>
 
 function hydrateSheetMatrix(sheet: Sheet, rows = 20, cols = 10): CellMatrix {
   const matrix: CellMatrix = Array.from({ length: rows }, () =>
@@ -259,17 +269,373 @@ function testQuotedSheetAndSpecialRefTargets(): void {
   assert.equal(mainData[3][0]?.v, '#REF!')
 }
 
-function testBothCoreBundlesPatched(): void {
+function createPatchedReactHistoryHarness(initialCtx: Context) {
+  enablePatches()
+  const reactEsmPath = path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist', 'index.esm.js')
+  const source = readFileSync(reactEsmPath, 'utf8')
+
+  const initStart = source.indexOf('  var initSheetData = useCallback(')
+  const initEnd = source.indexOf('  var emitOp = useCallback(', initStart)
+  assert.ok(initStart > 0 && initEnd > initStart, 'initSheetData must exist in @fortune-sheet/react/dist/index.esm.js')
+
+  const historyStart = source.indexOf('  function dataToCelldata(data) {')
+  const historyEnd = source.indexOf('  useEffect(function () {\n    if (context.luckysheet_select_save != null)', historyStart)
+  assert.ok(
+    historyStart > 0 && historyEnd > historyStart,
+    'setContextWithProduce/handleUndo/handleRedo block must exist in @fortune-sheet/react/dist/index.esm.js',
+  )
+
+  const initCode = source.slice(initStart, initEnd)
+  const historyCode = source.slice(historyStart, historyEnd)
+
+  let currentCtx = initialCtx
+  const emittedOps: Array<{ undo: boolean; ops: unknown[] }> = []
+  const globalCache = {
+    current: {
+      undoList: [] as Array<Record<string, unknown>>,
+      redoList: [] as Array<Record<string, unknown>>,
+    },
+  }
+
+  const factory = new Function(
+    'useCallback',
+    '_',
+    'produce',
+    'produceWithPatches',
+    'applyPatches',
+    'getSheetIndex',
+    'filterPatch',
+    'inverseRowColOptions',
+    'setFormulaCellInfoMap',
+    'patchToOp',
+    'globalCache',
+    'setContext',
+    'emitOp',
+    'concatProducer',
+    'triggerGroupValuesRefresh',
+    'pushUndoHistoryEntry',
+    'trimBoundedUndoList',
+    'reduceUndoList',
+    '_slicedToArray',
+    `${initCode}\n${historyCode}\nreturn { setContextWithProduce, handleUndo, handleRedo };`,
+  ) as (...args: unknown[]) => {
+    setContextWithProduce: (recipe: (draft: Context) => void, options?: Record<string, unknown>) => void
+    handleUndo: () => void
+    handleRedo: () => void
+  }
+
+  const setContext = (updater: (ctx: Context) => Context) => {
+    currentCtx = updater(currentCtx)
+  }
+  const emitOp = (ctx: Context, patches: unknown[], options: unknown, undo = false) => {
+    emittedOps.push({
+      undo,
+      ops: patchToOp(ctx, patches as never, options as never, undo) as unknown[],
+    })
+  }
+  const concatProducer = (...producers: Array<(draft: Context) => void>) => (draft: Context) => {
+    for (const fn of producers) {
+      fn(draft)
+    }
+  }
+  const triggerGroupValuesRefresh = (ctx: Context) => {
+    if (ctx.groupValuesRefreshData.length > 0) {
+      groupValuesRefresh(ctx)
+    }
+  }
+  const pushUndoHistoryEntry = (undoList: Array<Record<string, unknown>>, entry: Record<string, unknown>) => {
+    undoList.push(entry)
+  }
+  const trimBoundedUndoList = () => {}
+  const reduceUndoList = () => {}
+  const _slicedToArray = <T,>(arr: T[]) => arr
+
+  const handlers = factory(
+    (fn: unknown) => fn,
+    _,
+    produce,
+    produceWithPatches,
+    applyPatches,
+    getSheetIndex,
+    filterPatch,
+    inverseRowColOptions,
+    setFormulaCellInfoMap,
+    patchToOp,
+    globalCache,
+    setContext,
+    emitOp,
+    concatProducer,
+    triggerGroupValuesRefresh,
+    pushUndoHistoryEntry,
+    trimBoundedUndoList,
+    reduceUndoList,
+    _slicedToArray,
+  )
+
+  return {
+    getCtx: () => currentCtx,
+    setCtxDirect: (next: Context) => {
+      currentCtx = next
+    },
+    globalCache,
+    emittedOps,
+    ...handlers,
+  }
+}
+
+async function buildDeleteSheetUndoFixtureBuffer(): Promise<ArrayBuffer> {
+  const wb = new ExcelJS.Workbook()
+
+  const ws1 = wb.addWorksheet('Sheet1')
+  ws1.getCell('D1').value = { formula: 'Sheet2!A1*10', result: 250 }
+  ws1.getCell('E1').value = { formula: 'D1+5', result: 255 }
+
+  const ws2 = wb.addWorksheet('Sheet2')
+  ws2.getCell('A1').value = 25
+  ws2.getCell('B1').value = { formula: 'A1+1', result: 26 }
+
+  const ws3 = wb.addWorksheet('Sheet3')
+  ws3.getCell('A1').value = { formula: 'Sheet2!A1*2', result: 50 }
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const zip = await JSZip.loadAsync(rawBuf)
+  let workbookXml = await zip.file('xl/workbook.xml')!.async('string')
+  workbookXml = workbookXml.replace(
+    '</sheets>',
+    '</sheets><definedNames>'
+      + '<definedName name="GlobalS2Ref">Sheet2!$A$1</definedName>'
+      + '</definedNames>',
+  )
+  zip.file('xl/workbook.xml', workbookXml)
+
+  return asArrayBuffer(await zip.generateAsync({ type: 'arraybuffer' }))
+}
+
+async function testReactDeleteSheetUndoRedoRestoresFormulasDefinedNamesAndCache(): Promise<void> {
+  const fixture = await buildDeleteSheetUndoFixtureBuffer()
+  const importedSheets = await xlsxBufferToSheets(fixture)
+  const initialCtx = mountWorkbook(importedSheets)
+  const harness = createPatchedReactHistoryHarness(initialCtx)
+
+  const sheet1Id = initialCtx.luckysheetfile.find((s) => s.name === 'Sheet1')!.id!
+  const sheet2Id = initialCtx.luckysheetfile.find((s) => s.name === 'Sheet2')!.id!
+  const sheet3Id = initialCtx.luckysheetfile.find((s) => s.name === 'Sheet3')!.id!
+
+  // 1. Delete middle sheet Sheet2 through setContextWithProduce with deleteSheetOp
+  harness.setContextWithProduce(
+    (draftCtx) => {
+      deleteSheet(draftCtx, sheet2Id)
+    },
+    { deleteSheetOp: { id: sheet2Id } },
+  )
+
+  const afterDelete = harness.getCtx()
+  assert.equal(afterDelete.luckysheetfile.length, 2)
+  assert.equal(afterDelete.luckysheetfile[0].id, sheet1Id)
+  assert.equal(afterDelete.luckysheetfile[1].id, sheet3Id)
+  assert.equal(afterDelete.luckysheetfile[1].order, 1)
+  assert.equal(afterDelete.luckysheetfile[0].data![0][3]?.f, '=#REF!*10')
+  assert.equal(afterDelete.luckysheetfile[0].data![0][3]?.v, '#REF!')
+  assert.equal(afterDelete.luckysheetfile[0].data![0][4]?.v, '#REF!')
+  assert.equal(afterDelete.luckysheetfile[1].data![0][0]?.f, '=#REF!*2')
+  assert.equal(afterDelete.luckysheetfile[1].data![0][0]?.v, '#REF!')
+
+  const deletedExportXml = await readZipEntry(
+    await sheetsToXlsxBuffer(afterDelete.luckysheetfile),
+    'xl/workbook.xml',
+  )
+  assert.match(deletedExportXml, /<definedName name="GlobalS2Ref">#REF!<\/definedName>/)
+
+  const storedInversePatchCount = (
+    harness.globalCache.current.undoList[0].inversePatches as unknown[]
+  ).length
+  assert.ok(
+    storedInversePatchCount > 1,
+    'deleteSheetOp inversePatches must retain surviving-sheet inverse patches alongside deleted sheet add patch',
+  )
+
+  // 2. Undo deleteSheet(Sheet2)
+  harness.handleUndo()
+  const afterUndo1 = harness.getCtx()
+  assert.equal(afterUndo1.luckysheetfile.length, 3)
+  assert.deepEqual(
+    afterUndo1.luckysheetfile.map((s) => ({ id: s.id, name: s.name, order: s.order })),
+    [
+      { id: sheet1Id, name: 'Sheet1', order: 0 },
+      { id: sheet2Id, name: 'Sheet2', order: 1 },
+      { id: sheet3Id, name: 'Sheet3', order: 2 },
+    ],
+    'Undo must restore Sheet2 at original index 1 and restore order on right-hand Sheet3',
+  )
+
+  const restoredSheet1 = afterUndo1.luckysheetfile[0]
+  const restoredSheet2 = afterUndo1.luckysheetfile[1]
+  const restoredSheet3 = afterUndo1.luckysheetfile[2]
+
+  assert.ok(Array.isArray(restoredSheet2.data), 'Restored Sheet2 must have hydrated data matrix')
+  assert.equal(restoredSheet2.celldata, undefined, 'Restored Sheet2 celldata must be cleared after hydration')
+  assert.equal(restoredSheet2.data![0][0]?.v, 25, 'Restored Sheet2!A1 value must be 25')
+
+  assert.equal(restoredSheet1.data![0][3]?.f, '=Sheet2!A1*10', 'Sheet1!D1 formula must restore after undo')
+  assert.equal(restoredSheet1.data![0][3]?.v, 250, 'Sheet1!D1 value must restore to 250 after undo')
+  assert.equal(restoredSheet1.data![0][4]?.v, 255, 'Downstream Sheet1!E1 value must restore to 255 after undo')
+  assert.equal(restoredSheet3.data![0][0]?.f, '=Sheet2!A1*2', 'Right-hand Sheet3!A1 formula must restore after undo')
+  assert.equal(restoredSheet3.data![0][0]?.v, 50, 'Right-hand Sheet3!A1 value must restore to 50 after undo')
+
+  assert.ok(
+    afterUndo1.formulaCache.formulaCellInfoMap?.[`r0c3i${sheet1Id}`],
+    'Rebuilt formulaCellInfoMap must include Sheet1!D1 after undo',
+  )
+  assert.ok(
+    afterUndo1.formulaCache.formulaCellInfoMap?.[`r0c1i${sheet2Id}`],
+    'Rebuilt formulaCellInfoMap must include restored Sheet2!B1 after undo',
+  )
+  assert.ok(
+    afterUndo1.formulaCache.formulaCellInfoMap?.[`r0c0i${sheet3Id}`],
+    'Rebuilt formulaCellInfoMap must include Sheet3!A1 after undo',
+  )
+  assert.equal(
+    (afterUndo1.formulaCache as unknown as Record<string, unknown>).reverseDepIndex,
+    null,
+    'reverseDepIndex must be invalidated on deleteSheet undo so it rebuilds cleanly',
+  )
+
+  const undoneExportXml = await readZipEntry(
+    await sheetsToXlsxBuffer(afterUndo1.luckysheetfile),
+    'xl/workbook.xml',
+  )
+  assert.match(undoneExportXml, /<definedName name="GlobalS2Ref">Sheet2!\$A\$1<\/definedName>/)
+  assert.ok(!undoneExportXml.includes('#REF!'), 'Exported xl/workbook.xml must not contain #REF! after undo')
+
+  // Verify history.inversePatches was NOT mutated in place by handleUndo
+  assert.equal(
+    (harness.globalCache.current.redoList[0].inversePatches as unknown[]).length,
+    storedInversePatchCount,
+    'handleUndo must not mutate history.inversePatches in place',
+  )
+
+  // 3. Switch currentSheetId onto restored Sheet2, then Redo deleteSheet(Sheet2)
+  harness.setCtxDirect(
+    produce(afterUndo1, (draft) => {
+      draft.currentSheetId = sheet2Id
+    }),
+  )
+  harness.handleRedo()
+  const afterRedo = harness.getCtx()
+  assert.equal(afterRedo.luckysheetfile.length, 2, 'Redo must delete Sheet2 again')
+  assert.equal(
+    afterRedo.currentSheetId,
+    sheet1Id,
+    'Redo must switch currentSheetId away from re-deleted Sheet2 to a surviving sheet',
+  )
+  assert.equal(afterRedo.luckysheetfile[0].data![0][3]?.f, '=#REF!*10', 'Redo must re-invalidate Sheet1!D1')
+  assert.equal(afterRedo.luckysheetfile[0].data![0][3]?.v, '#REF!')
+  assert.equal(afterRedo.luckysheetfile[1].data![0][0]?.f, '=#REF!*2', 'Redo must re-invalidate Sheet3!A1')
+  assert.equal(afterRedo.luckysheetfile[1].data![0][0]?.v, '#REF!')
+
+  const redoneExportXml = await readZipEntry(
+    await sheetsToXlsxBuffer(afterRedo.luckysheetfile),
+    'xl/workbook.xml',
+  )
+  assert.match(redoneExportXml, /<definedName name="GlobalS2Ref">#REF!<\/definedName>/)
+
+  // 4. Undo a SECOND time (Undo -> Redo -> Undo) and verify live recalculation on restored Sheet2
+  harness.handleUndo()
+  const afterUndo2 = harness.getCtx()
+  assert.equal(afterUndo2.luckysheetfile.length, 3, 'Second undo must restore Sheet2 again')
+  assert.equal(afterUndo2.luckysheetfile[0].data![0][3]?.f, '=Sheet2!A1*10')
+  assert.equal(afterUndo2.luckysheetfile[0].data![0][3]?.v, 250)
+  assert.equal(afterUndo2.luckysheetfile[1].data![0][0]?.v, 25)
+  assert.equal(afterUndo2.luckysheetfile[2].data![0][0]?.f, '=Sheet2!A1*2')
+  assert.equal(afterUndo2.luckysheetfile[2].data![0][0]?.v, 50)
+
+  const undone2ExportXml = await readZipEntry(
+    await sheetsToXlsxBuffer(afterUndo2.luckysheetfile),
+    'xl/workbook.xml',
+  )
+  assert.match(undone2ExportXml, /<definedName name="GlobalS2Ref">Sheet2!\$A\$1<\/definedName>/)
+  assert.ok(!undone2ExportXml.includes('#REF!'))
+
+  // Edit restored Sheet2!A1 from 25 -> 30 and verify cross-sheet dependents recalculate via rebuilt cache
+  harness.setContextWithProduce((draftCtx) => {
+    api.setCellValue(draftCtx, 0, 0, 30, null, { id: sheet2Id })
+    const sheet2Data = draftCtx.luckysheetfile[1].data!
+    execFunctionGroup(draftCtx, 0, 0, sheet2Data[0][0], sheet2Id, sheet2Data)
+  })
+  const afterEdit = harness.getCtx()
+  assert.equal(afterEdit.luckysheetfile[0].data![0][3]?.v, 300, 'Sheet1!D1 must recalculate to 300 after editing restored Sheet2!A1')
+  assert.equal(afterEdit.luckysheetfile[0].data![0][4]?.v, 305, 'Sheet1!E1 must recalculate to 305 after editing restored Sheet2!A1')
+  assert.equal(afterEdit.luckysheetfile[2].data![0][0]?.v, 60, 'Sheet3!A1 must recalculate to 60 after editing restored Sheet2!A1')
+}
+
+async function testReactDeleteFirstSheetUndoRestoresSingleCarrierMetadata(): Promise<void> {
+  const fixture = await buildDeleteSheetUndoFixtureBuffer()
+  const importedSheets = await xlsxBufferToSheets(fixture)
+  const initialCtx = mountWorkbook(importedSheets)
+
+  // Simulate single-carrier metadata attached only on Sheet1 (index 0)
+  for (let i = 1; i < initialCtx.luckysheetfile.length; i += 1) {
+    delete (initialCtx.luckysheetfile[i] as Record<string, unknown>).__waeWorkbookMetadata
+  }
+  const sheet1Id = initialCtx.luckysheetfile[0].id!
+  const harness = createPatchedReactHistoryHarness(initialCtx)
+
+  harness.setContextWithProduce(
+    (draftCtx) => {
+      deleteSheet(draftCtx, sheet1Id)
+    },
+    { deleteSheetOp: { id: sheet1Id } },
+  )
+  assert.equal(harness.getCtx().luckysheetfile.length, 2)
+  assert.ok(
+    (harness.getCtx().luckysheetfile[0] as Record<string, unknown>).__waeWorkbookMetadata,
+    'deleteSheet must migrate single-carrier __waeWorkbookMetadata to Sheet2',
+  )
+
+  harness.handleUndo()
+  const restored = harness.getCtx()
+  assert.equal(restored.luckysheetfile.length, 3)
+  assert.equal(restored.luckysheetfile[0].id, sheet1Id)
+  assert.equal(restored.luckysheetfile[0].order, 0)
+  assert.equal(restored.luckysheetfile[1].order, 1)
+  assert.equal(restored.luckysheetfile[2].order, 2)
+  assert.ok(
+    (restored.luckysheetfile[0] as Record<string, unknown>).__waeWorkbookMetadata,
+    'Undo must restore __waeWorkbookMetadata on Sheet1',
+  )
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(restored.luckysheetfile[1], '__waeWorkbookMetadata'),
+    false,
+    'Undo must remove migrated __waeWorkbookMetadata from Sheet2 that did not have it before deletion',
+  )
+}
+
+function testBothCoreAndReactBundlesPatched(): void {
   for (const distFile of ['index.esm.js', 'index.js']) {
-    const bundlePath = path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist', distFile)
-    const source = readFileSync(bundlePath, 'utf8')
+    const coreBundlePath = path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist', distFile)
+    const coreSource = readFileSync(coreBundlePath, 'utf8')
     assert.ok(
-      source.includes('function invalidateFormulaSheetName(formula, deletedName)'),
-      `${distFile} must include invalidateFormulaSheetName`,
+      coreSource.includes('function invalidateFormulaSheetName(formula, deletedName)'),
+      `core ${distFile} must include invalidateFormulaSheetName`,
     )
     assert.ok(
-      source.includes('function invalidateDeletedSheetReferences(ctx, deletedName)'),
-      `${distFile} must include invalidateDeletedSheetReferences`,
+      coreSource.includes('function invalidateDeletedSheetReferences(ctx, deletedName)'),
+      `core ${distFile} must include invalidateDeletedSheetReferences`,
+    )
+
+    const reactBundlePath = path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist', distFile)
+    const reactSource = readFileSync(reactBundlePath, 'utf8')
+    assert.ok(
+      reactSource.includes('function buildDeleteSheetSurvivingInversePatches(beforeSheets, afterSheets, deletedId)'),
+      `react ${distFile} must include buildDeleteSheetSurvivingInversePatches`,
+    )
+    assert.ok(
+      reactSource.includes('function buildDeleteSheetUndoPatches(ctx_, history)'),
+      `react ${distFile} must include buildDeleteSheetUndoPatches`,
+    )
+    assert.ok(
+      reactSource.includes('function resetAndRebuildFormulaCache(ctx)'),
+      `react ${distFile} must include resetAndRebuildFormulaCache`,
     )
   }
 }
@@ -278,7 +644,9 @@ async function main(): Promise<void> {
   await testProbeP6DeleteSheetAndRenameCollision()
   await testProbeP9DeleteFirstSheetPreservesMetadataWithoutOptions()
   testQuotedSheetAndSpecialRefTargets()
-  testBothCoreBundlesPatched()
+  await testReactDeleteSheetUndoRedoRestoresFormulasDefinedNamesAndCache()
+  await testReactDeleteFirstSheetUndoRestoresSingleCarrierMetadata()
+  testBothCoreAndReactBundlesPatched()
   console.log('test-excel-delete-sheet-refs passed')
 }
 
