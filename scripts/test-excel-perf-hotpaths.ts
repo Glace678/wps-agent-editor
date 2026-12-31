@@ -1511,6 +1511,267 @@ for (const [label, core] of [['ESM', coreEsm], ['CJS', coreCjs]] as const) {
     assert.equal(data[0][0].ct.s[0].v, 'rich-0', `${label}: source inlineStr isolated from pasted clone`)
     assert.ok(dt < 1000, `${label}: 10,000-cell copy-paste took ${dt.toFixed(2)}ms`)
   })
+
+  test(`@fortune-sheet/core (${label}) invalidates CF computeMap and Canvas overflow cache on groupValuesRefresh fast path, api.clearCell, api.setCellFormat, and deleteSelectedCellText`, () => {
+    const mockRenderCtx = {
+      fillStyle: '#000000',
+      strokeStyle: '#000000',
+      lineWidth: 1,
+      font: '',
+      textBaseline: 'middle',
+      save() {},
+      restore() {},
+      scale() {},
+      clearRect() {},
+      beginPath() {},
+      closePath() {},
+      rect() {},
+      clip() {},
+      moveTo() {},
+      lineTo() {},
+      stroke() {},
+      fill() {},
+      fillRect() {},
+      fillText() {},
+      measureText(text: string) {
+        return {
+          width: text.length * 10,
+          actualBoundingBoxAscent: 8,
+          actualBoundingBoxDescent: 2,
+        }
+      },
+    }
+    const mockCanvasEl = {
+      getContext(kind: string) {
+        if (kind === '2d') {
+          return mockRenderCtx
+        }
+        return null
+      },
+    }
+
+    const data: Array<Array<Record<string, unknown> | null>> = [
+      [
+        { v: 10, m: '10', ct: { fa: 'General', t: 'n' } },
+        { v: 20, m: '20', f: '=A1*2', ct: { fa: 'General', t: 'n' } },
+        { v: 'VeryLongOverflowText12345', m: 'VeryLongOverflowText12345', tb: '1', ht: '1' },
+        null,
+        null,
+      ],
+      [null, null, null, null, null],
+    ]
+    const rules = [
+      {
+        type: 'default',
+        conditionName: 'greaterThan',
+        conditionValue: [50],
+        cellrange: [{ row: [0, 0], column: [1, 1] }],
+        format: { textColor: '#9c0006', cellColor: '#ffc7ce' },
+      },
+    ]
+
+    const ctx = core.defaultContext()
+    ctx.formulaCache = new core.FormulaCache()
+    ctx.currentSheetId = 'cache-invalidation'
+    ctx.allowEdit = true
+    ctx.devicePixelRatio = 1
+    ctx.zoomRatio = 1
+    ctx.showGridLines = true
+    ctx.luckysheetcurrentisPivotTable = false
+    ctx.rowHeaderWidth = 46
+    ctx.columnHeaderHeight = 20
+    ctx.luckysheetTableContentHW = [600, 200]
+    ctx.visibledatarow = [20, 40]
+    ctx.visibledatacolumn = [80, 160, 240, 320, 400]
+    ctx.config = {}
+    ctx.groupValuesRefreshData = []
+    ctx.luckysheetfile = [
+      {
+        id: 'cache-invalidation',
+        name: 'CacheInvalidation',
+        status: 1,
+        order: 0,
+        data,
+        calcChain: [{ r: 0, c: 1, id: 'cache-invalidation' }],
+        luckysheet_conditionformat_save: rules,
+        config: ctx.config,
+      },
+    ]
+
+    const canvas = new core.Canvas(mockCanvasEl, ctx)
+
+    // Warm up CF and overflow caches
+    const cfInitial = core.getComputeMap(ctx)
+    assert.equal(cfInitial['0_1'], undefined, `${label}: B1=20 should not match >50`)
+    canvas.drawMain({ scrollWidth: 0, scrollHeight: 0, clear: true })
+    const overflowInitial = canvas.cellOverflowMapCache[0]
+    assert.ok(overflowInitial != null, `${label}: C1 long text should overflow initially`)
+
+    // 1. groupValuesRefresh numeric fast path updates B1 in place from 20 -> 80
+    ctx.groupValuesRefreshData.push({
+      r: 0,
+      c: 1,
+      id: 'cache-invalidation',
+      v: 80,
+      f: '=A1*2',
+    })
+    core.groupValuesRefresh(ctx)
+    assert.equal(data[0][1]?.v, 80, `${label}: groupValuesRefresh fast path updated B1`)
+    const cfAfterFastPath = core.getComputeMap(ctx)
+    assert.notStrictEqual(cfAfterFastPath, cfInitial, `${label}: groupValuesRefresh fast path must invalidate CF cache`)
+    assert.equal(cfAfterFastPath['0_1']?.cellColor, '#ffc7ce', `${label}: B1=80 must now match >50`)
+    canvas.drawMain({ scrollWidth: 0, scrollHeight: 0, clear: false })
+    assert.notStrictEqual(
+      canvas.cellOverflowMapCache[0],
+      overflowInitial,
+      `${label}: groupValuesRefresh fast path must invalidate overflow cache`,
+    )
+
+    // 2. api.clearCell clears B1 (CF) and C1 (overflow)
+    core.api.clearCell(ctx, 0, 1)
+    const cfAfterClear = core.getComputeMap(ctx)
+    assert.notStrictEqual(cfAfterClear, cfAfterFastPath, `${label}: api.clearCell must invalidate CF cache`)
+    assert.equal(cfAfterClear['0_1'], undefined, `${label}: cleared B1 must no longer match >50`)
+    core.api.clearCell(ctx, 0, 2)
+    canvas.drawMain({ scrollWidth: 0, scrollHeight: 0, clear: false })
+    assert.equal(canvas.cellOverflowMapCache[0], null, `${label}: api.clearCell must invalidate overflow cache`)
+
+    // 3. api.setCellFormat updates cell format in place and invalidates CF & overflow caches
+    data[0][1] = { v: 80, m: '80', ct: { fa: 'General', t: 'n' } }
+    data[0][2] = { v: 'VeryLongOverflowText12345', m: 'VeryLongOverflowText12345', tb: '1', ht: '1' }
+    core.jfrefreshgrid(ctx, data, [{ row: [0, 0], column: [1, 2] }], false)
+    const cfBeforeFormat = core.getComputeMap(ctx)
+    assert.equal(cfBeforeFormat['0_1']?.cellColor, '#ffc7ce')
+    canvas.drawMain({ scrollWidth: 0, scrollHeight: 0, clear: false })
+    assert.ok(canvas.cellOverflowMapCache[0] != null, `${label}: C1 should overflow before wrap format`)
+
+    core.api.setCellFormat(ctx, 0, 2, 'tb', '2')
+    const cfAfterFormat = core.getComputeMap(ctx)
+    assert.notStrictEqual(cfAfterFormat, cfBeforeFormat, `${label}: api.setCellFormat must invalidate CF cache`)
+    canvas.drawMain({ scrollWidth: 0, scrollHeight: 0, clear: false })
+    assert.equal(canvas.cellOverflowMapCache[0], null, `${label}: api.setCellFormat wrap must clear overflow cache`)
+
+    // 4. deleteSelectedCellText clears selection in place and invalidates CF & overflow caches
+    data[0][2] = { v: 'VeryLongOverflowText12345', m: 'VeryLongOverflowText12345', tb: '1', ht: '1' }
+    core.jfrefreshgrid(ctx, data, [{ row: [0, 0], column: [2, 2] }], false)
+    const cfBeforeDelete = core.getComputeMap(ctx)
+    assert.equal(cfBeforeDelete['0_1']?.cellColor, '#ffc7ce')
+    canvas.drawMain({ scrollWidth: 0, scrollHeight: 0, clear: false })
+    assert.ok(canvas.cellOverflowMapCache[0] != null)
+
+    ctx.luckysheet_select_save = [{ row: [0, 0], column: [1, 2] }]
+    const deleteStatus = core.deleteSelectedCellText(ctx)
+    assert.equal(deleteStatus, 'success')
+    const cfAfterDelete = core.getComputeMap(ctx)
+    assert.notStrictEqual(cfAfterDelete, cfBeforeDelete, `${label}: deleteSelectedCellText must invalidate CF cache`)
+    assert.equal(cfAfterDelete['0_1'], undefined, `${label}: deleted B1 must no longer match >50`)
+    canvas.drawMain({ scrollWidth: 0, scrollHeight: 0, clear: false })
+    assert.equal(canvas.cellOverflowMapCache[0], null, `${label}: deleteSelectedCellText must clear overflow cache`)
+    clearTimeout(canvas.measureTextCacheTimeOut)
+  })
+
+  test(`@fortune-sheet/core (${label}) invalidates border and merge spatial indexes on interior replace, row shift, and same-key-count merge swap`, () => {
+    const data: Array<Array<Record<string, unknown> | null>> = Array.from({ length: 10 }, () =>
+      Array.from({ length: 5 }, () => ({ v: 'x', m: 'x' })),
+    )
+    const borderInfo: Array<Record<string, unknown>> = [
+      {
+        rangeType: 'cell',
+        value: { row_index: 0, col_index: 0, l: { style: 1, color: '#111111' } },
+      },
+      {
+        rangeType: 'cell',
+        value: { row_index: 2, col_index: 0, l: { style: 1, color: '#222222' } },
+      },
+      {
+        rangeType: 'cell',
+        value: { row_index: 5, col_index: 0, l: { style: 1, color: '#333333' } },
+      },
+    ]
+
+    const ctx = core.defaultContext()
+    ctx.formulaCache = new core.FormulaCache()
+    ctx.currentSheetId = 'spatial-index'
+    ctx.allowEdit = true
+    ctx.config = {
+      borderInfo,
+      merge: {},
+    }
+    ctx.luckysheetfile = [
+      {
+        id: 'spatial-index',
+        name: 'SpatialIndex',
+        status: 1,
+        order: 0,
+        row: 10,
+        column: 5,
+        data,
+        calcChain: [],
+        config: ctx.config,
+      },
+    ]
+
+    // Warm up border spatial index
+    const beforeInterior = core.getBorderInfoComputeRange(ctx, 0, 8, 0, 3)
+    assert.equal(beforeInterior['2_0']?.l?.color, '#222222', `${label}: initial middle cell border`)
+
+    // (a) Replacing interior element of borderInfo must invalidate spatial index
+    borderInfo[1] = {
+      rangeType: 'cell',
+      value: { row_index: 2, col_index: 0, l: { style: 8, color: '#00cc00' } },
+    }
+    const afterInterior = core.getBorderInfoComputeRange(ctx, 0, 8, 0, 3)
+    assert.equal(afterInterior['2_0']?.l?.color, '#00cc00', `${label}: interior borderInfo replace must invalidate spatial index`)
+
+    // (b) insertRowCol / deleteRowCol in-place row_index shift must invalidate spatial index
+    core.insertRowCol(ctx, {
+      type: 'row',
+      index: 0,
+      count: 2,
+      direction: 'lefttop',
+      id: 'spatial-index',
+    })
+    ctx.config = ctx.luckysheetfile[0].config
+    const afterInsert = core.getBorderInfoComputeRange(ctx, 0, 10, 0, 3)
+    assert.equal(afterInsert['4_0']?.l?.color, '#00cc00', `${label}: insertRowCol shifted border to row 4`)
+    assert.equal(afterInsert['2_0']?.l?.color, '#111111', `${label}: insertRowCol shifted row 0 border to row 2`)
+
+    core.deleteRowCol(ctx, {
+      type: 'row',
+      start: 0,
+      end: 1,
+      id: 'spatial-index',
+    })
+    ctx.config = ctx.luckysheetfile[0].config
+    const afterDelete = core.getBorderInfoComputeRange(ctx, 0, 8, 0, 3)
+    assert.equal(afterDelete['2_0']?.l?.color, '#00cc00', `${label}: deleteRowCol shifted border back to row 2`)
+
+    // (c) Swapping merge regions while keeping Object.keys(merge).length === 1 must invalidate merge spatial index
+    ctx.config.borderInfo = [
+      {
+        rangeType: 'range',
+        borderType: 'border-left',
+        style: 8,
+        color: '#ff0000',
+        range: [{ row: [0, 6], column: [1, 1] }],
+      },
+    ]
+    ctx.luckysheetfile[0].config = ctx.config
+    core.mergeCells(ctx, 'spatial-index', [{ row: [0, 1], column: [0, 1] }], 'merge-all')
+    assert.equal(Object.keys(ctx.config.merge).length, 1)
+
+    const beforeSwap = core.getBorderInfoComputeRange(ctx, 0, 6, 0, 3)
+    assert.equal(beforeSwap['0_1']?.l, null, `${label}: row 0 col 1 interior left border nulled by merge at 0_0`)
+    assert.equal(beforeSwap['3_1']?.l?.color, '#ff0000', `${label}: row 3 col 1 left border present before merge swap`)
+
+    core.mergeCells(ctx, 'spatial-index', [{ row: [0, 1], column: [0, 1] }], 'merge-cancel')
+    core.mergeCells(ctx, 'spatial-index', [{ row: [3, 4], column: [0, 1] }], 'merge-all')
+    assert.equal(Object.keys(ctx.config.merge).length, 1, `${label}: merge keyCount remains 1 after swap`)
+
+    const afterSwap = core.getBorderInfoComputeRange(ctx, 0, 6, 0, 3)
+    assert.equal(afterSwap['0_1']?.l?.color, '#ff0000', `${label}: old merge region 0_1 left border restored after swap`)
+    assert.equal(afterSwap['3_1']?.l, null, `${label}: new merge region 3_1 interior left border nulled after swap`)
+  })
 }
 
 test('@fortune-sheet/react Sheet reuses Canvas instance via tableCanvasRef across renders', () => {
