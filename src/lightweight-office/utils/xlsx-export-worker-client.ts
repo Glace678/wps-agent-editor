@@ -3,10 +3,15 @@ import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import type { XlsxWorkbookMetadata } from './xlsx-convert'
 import { loadXlsxConvert } from './xlsx-convert-loader'
 import {
+  XLSX_EXPORT_TRANSFER_CELL_THRESHOLD,
+  countSnapshotCells,
+  encodeXlsxExportPayloadChunked,
   extractXlsxExportSnapshot,
+  type EncodedXlsxExportPayload,
+  type XlsxExportWorkerDirectRequest,
   type XlsxExportWorkerErrorCode,
-  type XlsxExportWorkerRequest,
   type XlsxExportWorkerResponse,
+  type XlsxExportWorkerTransferRequest,
 } from './xlsx-export-snapshot'
 
 const DEFAULT_XLSX_EXPORT_TIMEOUT_MS = 60_000
@@ -32,6 +37,7 @@ export interface ExportSheetsToXlsxOptions {
   workbookMetadata?: XlsxWorkbookMetadata
   allowDegradedPreservation?: boolean
   timeoutMs?: number
+  transferCellThreshold?: number
   workerFactory?: () => XlsxExportWorkerLike
 }
 
@@ -235,6 +241,23 @@ export async function exportSheetsToXlsxBuffer(
     return sheetsToXlsxBuffer(sparseSnapshot, fallbackOptions)
   }
 
+  const totalCells = countSnapshotCells(sparseSnapshot)
+  const transferThreshold = options?.transferCellThreshold ?? XLSX_EXPORT_TRANSFER_CELL_THRESHOLD
+  const useTransferable = totalCells > transferThreshold
+
+  let encodedPayload: EncodedXlsxExportPayload | null = null
+  if (useTransferable) {
+    try {
+      encodedPayload = await encodeXlsxExportPayloadChunked(
+        sparseSnapshot,
+        options?.workbookMetadata,
+      )
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      throw new XlsxExportWorkerError('export-failed', message)
+    }
+  }
+
   let session: ActiveWorkerSession
   try {
     session = acquireSession(options?.workerFactory)
@@ -264,20 +287,36 @@ export async function exportSheetsToXlsxBuffer(
 
     session.pending.set(requestId, { resolve, reject, timer })
 
-    const request: XlsxExportWorkerRequest = {
-      type: 'export-xlsx',
-      requestId,
-      sheets: sparseSnapshot,
-      ...(options?.workbookMetadata
-        ? { workbookMetadata: options.workbookMetadata }
-        : {}),
-      ...(options?.allowDegradedPreservation !== undefined
-        ? { allowDegradedPreservation: options.allowDegradedPreservation }
-        : {}),
-    }
-
     try {
-      session.worker.postMessage(request)
+      if (encodedPayload !== null) {
+        const transferRequest: XlsxExportWorkerTransferRequest = {
+          type: 'export-xlsx',
+          requestId,
+          payloadBuffer: encodedPayload.payloadBuffer,
+        }
+        if (encodedPayload.preservedParts !== undefined) {
+          transferRequest.preservedParts = encodedPayload.preservedParts
+        }
+        if (options?.allowDegradedPreservation !== undefined) {
+          transferRequest.allowDegradedPreservation = options.allowDegradedPreservation
+        }
+        // Transfer only the freshly encoded JSON buffer; preservedParts stay
+        // structured-cloned so main-thread workbookMetadataRef buffers are never detached.
+        session.worker.postMessage(transferRequest, [encodedPayload.payloadBuffer])
+      } else {
+        const directRequest: XlsxExportWorkerDirectRequest = {
+          type: 'export-xlsx',
+          requestId,
+          sheets: sparseSnapshot,
+        }
+        if (options?.workbookMetadata !== undefined) {
+          directRequest.workbookMetadata = options.workbookMetadata
+        }
+        if (options?.allowDegradedPreservation !== undefined) {
+          directRequest.allowDegradedPreservation = options.allowDegradedPreservation
+        }
+        session.worker.postMessage(directRequest)
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       teardownSession(session, new XlsxExportWorkerError('worker-error', message))
