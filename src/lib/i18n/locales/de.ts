@@ -46,6 +46,7 @@ export const de = {
     recoveryNoticeHideDetails: 'Details ausblenden',
     recoveryNoticeCopyPath: 'Pfad kopieren',
     recoveryNoticeCopied: 'Kopiert',
+    sessionReadOnlyDowngradeNotice: 'Sitzungsdaten einer neueren Version wurden erkannt. Ausführung im schreibgeschützten Schutzmodus; die vorhandene Datei bleibt erhalten und Änderungen dieser Sitzung überschreiben sie nicht.',
     saveHistoryWarning: 'Dokument gespeichert, aber der lokale Versionsverlauf konnte nicht aufgezeichnet werden.',
     noFile: 'Keine Datei geöffnet',
     switchLightTheme: 'Zum hellen Design wechseln',

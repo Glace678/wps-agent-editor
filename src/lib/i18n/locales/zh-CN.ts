@@ -46,6 +46,7 @@ export const zhCN = {
     recoveryNoticeHideDetails: '收起明细',
     recoveryNoticeCopyPath: '复制路径',
     recoveryNoticeCopied: '已复制',
+    sessionReadOnlyDowngradeNotice: '检测到更高版本的会话数据，已以只读保护模式运行。原高版本文件已保留，本次会话更改不会覆盖磁盘记录。',
     saveHistoryWarning: '文档已保存，但本地版本历史未能记录。',
     noFile: '未打开文件',
     switchLightTheme: '切换到明亮模式',

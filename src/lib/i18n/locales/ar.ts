@@ -46,6 +46,7 @@ export const ar = {
     recoveryNoticeHideDetails: 'إخفاء التفاصيل',
     recoveryNoticeCopyPath: 'نسخ المسار',
     recoveryNoticeCopied: 'تم النسخ',
+    sessionReadOnlyDowngradeNotice: 'تم اكتشاف بيانات جلسة من إصدار أحدث. يتم التشغيل في وضع الحماية للقراءة فقط؛ تم الاحتفاظ بالملف الأصلي ولن تؤدي تغييرات هذه الجلسة إلى استبداله.',
     saveHistoryWarning: 'تم حفظ المستند، ولكن تعذر تسجيل سجل الإصدارات المحلي.',
     noFile: 'لا يوجد ملف مفتوح',
     switchLightTheme: 'التبديل إلى السمة الفاتحة',

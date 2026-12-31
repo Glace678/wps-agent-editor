@@ -722,7 +722,98 @@ await flushFileSession()
   )
 }
 
-console.log('PASS  file session hydration, directory history, tab order, active file, close-time session flush, quit-abort cancelQuit coordination, deferred navigation, draft-probe identity, and startup session isolation')
+// 11. Read-only downgrade protection skips saveSession on subsequent mutations and close flush,
+// and flips to readOnly if saveSession rejects with unsupported-data-version.
+{
+  const saved: FileSessionState[] = []
+  useFileSessionStore.setState({
+    mainDirectory: null,
+    currentDirectory: null,
+    recentDirectories: [],
+    openFiles: [],
+    activeFile: null,
+    hydrated: false,
+    readOnly: false,
+  })
+  const dispose = installFileSessionPersistence(async (snapshot) => {
+    saved.push(snapshot)
+  })
+  try {
+    await restoreStartupFileSession({
+      restoredSession: {
+        mainDirectory: null,
+        currentDirectory: null,
+        recentDirectories: [],
+        openFiles: [],
+        activeFile: null,
+      },
+      restoreDocuments: true,
+      readOnly: true,
+      drainStartupFiles: async () => 0,
+      storage: null,
+    })
+    assert.equal(useFileSessionStore.getState().readOnly, true)
+
+    useFileSessionStore.getState().visitDirectory('/workspace/downgrade-dir')
+    useFileSessionStore.getState().setDocuments(
+      ['/workspace/downgrade-dir/doc.md'],
+      '/workspace/downgrade-dir/doc.md',
+    )
+    await Promise.resolve()
+    await flushFileSession()
+    assert.equal(
+      saved.length,
+      0,
+      'Read-only downgrade session must not call saveSession on directory/tab changes or close flush',
+    )
+  } finally {
+    dispose()
+  }
+
+  // Fallback guard: if saveSession rejects with unsupported-data-version at runtime,
+  // persistence enters readOnly mode and skips subsequent writes.
+  let attempts = 0
+  const originalWarn = console.warn
+  console.warn = () => {}
+  useFileSessionStore.setState({
+    mainDirectory: null,
+    currentDirectory: null,
+    recentDirectories: [],
+    openFiles: [],
+    activeFile: null,
+    hydrated: false,
+    readOnly: false,
+  })
+  const disposeFallback = installFileSessionPersistence(async () => {
+    attempts += 1
+    throw { code: 'unsupported-data-version', message: 'newer version on disk' }
+  })
+  try {
+    useFileSessionStore.getState().hydrate({
+      mainDirectory: null,
+      currentDirectory: null,
+      recentDirectories: [],
+      openFiles: [],
+      activeFile: null,
+    })
+    useFileSessionStore.getState().visitDirectory('/workspace/first-attempt')
+    await Promise.resolve()
+    await flushFileSession()
+    assert.equal(attempts, 1)
+    assert.equal(useFileSessionStore.getState().readOnly, true)
+
+    useFileSessionStore.getState().visitDirectory('/workspace/second-attempt')
+    await Promise.resolve()
+    await flushFileSession()
+    assert.equal(attempts, 1, 'Subsequent mutations after unsupported-data-version must not retry saveSession')
+  } finally {
+    disposeFallback()
+    console.warn = originalWarn
+    useFileSessionStore.setState({ readOnly: false })
+  }
+}
+
+console.log('PASS  file session hydration, directory history, tab order, active file, close-time session flush, quit-abort cancelQuit coordination, deferred navigation, draft-probe identity, startup session isolation, and read-only downgrade protection')
 }
 
 runCloseFlushTests().catch((error: unknown) => {

@@ -1205,12 +1205,31 @@ fn atomic_write_json_with_limit<T: Serialize + ?Sized>(
         if existing == data {
             return Ok(());
         }
-        let current = serde_json::from_slice::<VersionHeader>(&existing)
+        let existing_version = serde_json::from_slice::<VersionHeader>(&existing)
             .ok()
-            .and_then(|header| header.version)
-            == Some(u64::from(DATA_SCHEMA_VERSION));
-        if current {
-            crate::files::atomic::write_atomic(&backup_path(path), &existing)?;
+            .and_then(|header| header.version);
+        if let Some(version) = existing_version {
+            if version > u64::from(DATA_SCHEMA_VERSION) {
+                let resource = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "state".to_owned());
+                return Err(AppError::new(
+                    codes::UNSUPPORTED_DATA_VERSION,
+                    format!(
+                        "Refused to overwrite {resource} with newer data version {version}; supported version is {DATA_SCHEMA_VERSION}"
+                    ),
+                )
+                .with_details(serde_json::json!({
+                    "resource": resource,
+                    "path": path.to_string_lossy(),
+                    "actual": version,
+                    "expected": DATA_SCHEMA_VERSION,
+                })));
+            }
+            if version == u64::from(DATA_SCHEMA_VERSION) {
+                crate::files::atomic::write_atomic(&backup_path(path), &existing)?;
+            }
         }
     }
     crate::files::atomic::write_atomic(path, &data)
@@ -1500,6 +1519,56 @@ mod tests {
         let primary: TestFile =
             decode_versioned_json(&std::fs::read(&path).unwrap(), "primary").unwrap();
         assert_eq!(primary.value, "updated");
+    }
+
+    #[test]
+    fn atomic_write_json_refuses_to_overwrite_future_version_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        let future_bytes = br#"{"version": 2, "value": "from-future-release"}"#;
+        std::fs::write(&path, future_bytes).unwrap();
+
+        let existing_backup = backup_path(&path);
+        let original_backup_bytes = br#"{"version": 1, "value": "preexisting-backup"}"#;
+        std::fs::write(&existing_backup, original_backup_bytes).unwrap();
+
+        let downgrade_value = TestFile {
+            version: DATA_SCHEMA_VERSION,
+            value: "v1-overwrite-attempt".to_owned(),
+        };
+        let error = atomic_write_json(&path, &downgrade_value).unwrap_err();
+        assert_eq!(error.code, codes::UNSUPPORTED_DATA_VERSION);
+        assert_eq!(std::fs::read(&path).unwrap(), future_bytes);
+        assert_eq!(
+            std::fs::read(&existing_backup).unwrap(),
+            original_backup_bytes
+        );
+    }
+
+    #[test]
+    fn atomic_write_json_still_overwrites_corrupt_or_unversioned_json() {
+        let temp = tempfile::tempdir().unwrap();
+        let corrupt_path = temp.path().join("corrupt.json");
+        std::fs::write(&corrupt_path, b"{not valid json").unwrap();
+
+        let replacement = TestFile {
+            version: DATA_SCHEMA_VERSION,
+            value: "recovered".to_owned(),
+        };
+        atomic_write_json(&corrupt_path, &replacement).unwrap();
+        assert!(!backup_path(&corrupt_path).exists());
+        let decoded: TestFile =
+            decode_versioned_json(&std::fs::read(&corrupt_path).unwrap(), "corrupt").unwrap();
+        assert_eq!(decoded.value, "recovered");
+
+        let unversioned_path = temp.path().join("unversioned.json");
+        std::fs::write(&unversioned_path, br#"{"value": "legacy"}"#).unwrap();
+        atomic_write_json(&unversioned_path, &replacement).unwrap();
+        assert!(!backup_path(&unversioned_path).exists());
+        let decoded_unversioned: TestFile =
+            decode_versioned_json(&std::fs::read(&unversioned_path).unwrap(), "unversioned")
+                .unwrap();
+        assert_eq!(decoded_unversioned.value, "recovered");
     }
 
     #[tokio::test]

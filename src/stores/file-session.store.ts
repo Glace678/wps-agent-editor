@@ -26,7 +26,8 @@ function samePaths(left: string[], right: string[]): boolean {
 
 interface FileSessionStore extends FileSessionState {
   hydrated: boolean
-  hydrate: (session: FileSessionState) => void
+  readOnly: boolean
+  hydrate: (session: FileSessionState, options?: { readOnly?: boolean }) => void
   setMainDirectory: (directory: string | null) => void
   visitDirectory: (directory: string) => void
   setDocuments: (openFiles: string[], activeFile: string | null) => void
@@ -53,8 +54,9 @@ export function selectFileSession(state: FileSessionStore): FileSessionState {
 export const useFileSessionStore = create<FileSessionStore>((set) => ({
   ...emptySession,
   hydrated: false,
+  readOnly: false,
 
-  hydrate: (session) => set((state) => {
+  hydrate: (session, options) => set((state) => {
     const mergePreHydration = !state.hydrated
     const mainDirectory = mergePreHydration
       ? (state.mainDirectory ?? session.mainDirectory)
@@ -91,6 +93,7 @@ export const useFileSessionStore = create<FileSessionStore>((set) => ({
       openFiles,
       activeFile,
       hydrated: true,
+      readOnly: options?.readOnly ?? false,
     }
   }),
 

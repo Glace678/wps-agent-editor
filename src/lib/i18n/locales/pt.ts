@@ -46,6 +46,7 @@ export const pt = {
     recoveryNoticeHideDetails: 'Ocultar detalhes',
     recoveryNoticeCopyPath: 'Copiar caminho',
     recoveryNoticeCopied: 'Copiado',
+    sessionReadOnlyDowngradeNotice: 'Foram detectados dados de sessão de uma versão mais recente. Executando em modo de proteção somente leitura; o arquivo original foi preservado e as alterações desta sessão não o sobrescreverão.',
     saveHistoryWarning: 'Documento salvo, mas não foi possível registrar o histórico local de versões.',
     noFile: 'Nenhum arquivo aberto',
     switchLightTheme: 'Alternar para o tema claro',

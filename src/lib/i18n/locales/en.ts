@@ -44,6 +44,7 @@ export const en = {
     recoveryNoticeHideDetails: 'Hide details',
     recoveryNoticeCopyPath: 'Copy path',
     recoveryNoticeCopied: 'Copied',
+    sessionReadOnlyDowngradeNotice: 'Detected session data from a newer version. Running in read-only protection mode; the existing file has been preserved and session changes will not overwrite it.',
     saveHistoryWarning: 'Document saved, but local version history could not be recorded.',
     noFile: 'No file open',
     switchLightTheme: 'Switch to light theme',
