@@ -2,8 +2,8 @@ use crate::{
     error::{AppError, AppResult},
     providers::catalog::{CatalogCache, CATALOG_SNAPSHOT_FILENAME, REMOTE_CATALOG_TTL},
     state::{
-        atomic_write_json, backup_original_snapshot, new_recovery_notices, push_recovery_notice,
-        read_versioned_json, RecoveryNotices, DATA_SCHEMA_VERSION,
+        atomic_write_json, new_recovery_notices, persist_sanitized_state_file,
+        push_recovery_notice, read_versioned_json, RecoveryNotices, DATA_SCHEMA_VERSION,
     },
 };
 use parking_lot::RwLock;
@@ -368,10 +368,17 @@ impl ProviderStore {
         let catalog = CatalogCache::with_snapshot_path(REMOTE_CATALOG_TTL, catalog_snapshot_path);
         let custom: CustomProviderFile =
             read_versioned_json(&custom_path, "custom provider", &notices)?;
-        let mut valid_custom = Vec::with_capacity(custom.providers.len());
+        let mut valid_custom: Vec<CustomProviderConfig> =
+            Vec::with_capacity(custom.providers.len());
+        let mut seen_custom_ids: HashMap<String, (usize, bool)> =
+            HashMap::with_capacity(custom.providers.len());
+        let mut custom_normalized_flags: Vec<bool> = Vec::with_capacity(custom.providers.len());
         let mut dropped_custom_ids = Vec::new();
+        let mut dropped_custom_fields = Vec::new();
         let mut dropped_custom = Vec::new();
+        let mut duplicate_custom_ids = Vec::new();
         for mut provider in custom.providers {
+            let raw_id = provider.id.clone();
             let validated_id = match validate_provider_id(&provider.id) {
                 Ok(id) if id.starts_with("custom-") => id.to_owned(),
                 Ok(_) => {
@@ -391,11 +398,27 @@ impl ProviderStore {
                     continue;
                 }
             };
+            let id_trimmed = validated_id != raw_id;
             provider.id = validated_id;
+
+            let trimmed_name = provider.name.trim();
+            let trimmed_default_model = provider.default_model.trim();
+            if trimmed_name.is_empty() || trimmed_default_model.is_empty() {
+                log::warn!(
+                    "Dropping custom provider '{}' with empty name or default model on startup",
+                    provider.id
+                );
+                dropped_custom_fields.push(provider.id);
+                continue;
+            }
+            let fields_trimmed =
+                trimmed_name != provider.name || trimmed_default_model != provider.default_model;
+            provider.name = trimmed_name.to_owned();
+            provider.default_model = trimmed_default_model.to_owned();
+
             match validate_base_url(&provider.base_url) {
                 Ok(normalized) => {
                     provider.base_url = normalized;
-                    valid_custom.push(provider);
                 }
                 Err(error) => {
                     log::warn!(
@@ -403,11 +426,41 @@ impl ProviderStore {
                         provider.id
                     );
                     dropped_custom.push(provider.id);
+                    continue;
                 }
             }
+
+            if let Some((existing_idx, existing_was_canonical)) =
+                seen_custom_ids.get_mut(&provider.id)
+            {
+                log::warn!("Deduplicating custom provider '{}' on startup", provider.id);
+                duplicate_custom_ids.push(provider.id.clone());
+                if !*existing_was_canonical && !id_trimmed {
+                    valid_custom[*existing_idx] = provider;
+                    *existing_was_canonical = true;
+                    custom_normalized_flags[*existing_idx] = fields_trimmed;
+                }
+            } else {
+                let idx = valid_custom.len();
+                let id_key = provider.id.clone();
+                valid_custom.push(provider);
+                custom_normalized_flags.push(id_trimmed || fields_trimmed);
+                seen_custom_ids.insert(id_key, (idx, !id_trimmed));
+            }
         }
-        if !dropped_custom_ids.is_empty() || !dropped_custom.is_empty() {
-            let (notice_path, persistence_note) = persist_sanitized_provider_file(
+        let normalized_custom_ids: Vec<String> = valid_custom
+            .iter()
+            .zip(custom_normalized_flags.iter())
+            .filter(|&(_, &was_normalized)| was_normalized)
+            .map(|(provider, _)| provider.id.clone())
+            .collect();
+        if !dropped_custom_ids.is_empty()
+            || !dropped_custom_fields.is_empty()
+            || !dropped_custom.is_empty()
+            || !duplicate_custom_ids.is_empty()
+            || !normalized_custom_ids.is_empty()
+        {
+            let (notice_path, persistence_note) = persist_sanitized_state_file(
                 &custom_path,
                 "custom provider",
                 &CustomProviderFile {
@@ -429,6 +482,20 @@ impl ProviderStore {
                     ),
                 );
             }
+            if !dropped_custom_fields.is_empty() {
+                push_recovery_notice(
+                    &notices,
+                    "custom provider",
+                    "skipped-invalid-entry",
+                    &notice_path,
+                    format!(
+                        "Skipped {} custom provider(s) with empty name or default model: {}{}",
+                        dropped_custom_fields.len(),
+                        dropped_custom_fields.join(", "),
+                        persistence_note,
+                    ),
+                );
+            }
             if !dropped_custom.is_empty() {
                 push_recovery_notice(
                     &notices,
@@ -443,28 +510,94 @@ impl ProviderStore {
                     ),
                 );
             }
+            if !duplicate_custom_ids.is_empty() {
+                push_recovery_notice(
+                    &notices,
+                    "custom provider",
+                    "deduplicated",
+                    &notice_path,
+                    format!(
+                        "Deduplicated {} custom provider(s) with duplicate id: {}{}",
+                        duplicate_custom_ids.len(),
+                        duplicate_custom_ids.join(", "),
+                        persistence_note,
+                    ),
+                );
+            }
+            if !normalized_custom_ids.is_empty() {
+                push_recovery_notice(
+                    &notices,
+                    "custom provider",
+                    "normalized",
+                    &notice_path,
+                    format!(
+                        "Normalized whitespace for {} custom provider(s): {}{}",
+                        normalized_custom_ids.len(),
+                        normalized_custom_ids.join(", "),
+                        persistence_note,
+                    ),
+                );
+            }
         }
 
         let base_urls: BaseUrlFile =
             read_versioned_json(&base_url_path, "provider base URL", &notices)?;
-        let mut valid_base_urls = HashMap::with_capacity(base_urls.overrides.len());
+        let mut sorted_overrides: Vec<(String, String)> = base_urls.overrides.into_iter().collect();
+        // Process exact canonical keys before whitespace-padded keys so canonical entries
+        // deterministically win on normalization conflict.
+        sorted_overrides.sort_by(|(a, _), (b, _)| {
+            let a_trimmed = a.as_str() != a.trim();
+            let b_trimmed = b.as_str() != b.trim();
+            a_trimmed.cmp(&b_trimmed).then_with(|| a.cmp(b))
+        });
+        let mut valid_base_urls = HashMap::with_capacity(sorted_overrides.len());
+        let mut invalid_base_urls = Vec::new();
         let mut dropped_overrides = Vec::new();
-        for (provider_id, url) in base_urls.overrides {
-            match validate_base_url(&url) {
-                Ok(normalized) => {
-                    valid_base_urls.insert(provider_id, normalized);
+        let mut duplicate_overrides = Vec::new();
+        let mut normalized_overrides = Vec::new();
+        for (provider_id, url) in sorted_overrides {
+            let normalized_id = match validate_provider_id(&provider_id) {
+                Ok(id) => id.to_owned(),
+                Err(error) => {
+                    log::warn!(
+                        "Dropping base URL override with invalid provider id '{provider_id}' on startup: {error}"
+                    );
+                    invalid_base_urls.push(provider_id);
+                    continue;
                 }
+            };
+            let normalized_url = match validate_base_url(&url) {
+                Ok(normalized) => normalized,
                 Err(error) => {
                     log::warn!(
                         "Dropping base URL override for provider '{provider_id}' on startup: {error}"
                     );
                     dropped_overrides.push(provider_id);
+                    continue;
                 }
+            };
+            if valid_base_urls.contains_key(&normalized_id) {
+                log::warn!(
+                    "Dropping duplicate base URL override '{provider_id}' conflicting with '{normalized_id}' on startup"
+                );
+                duplicate_overrides.push(normalized_id);
+                continue;
             }
+            if provider_id != normalized_id {
+                normalized_overrides.push(normalized_id.clone());
+            }
+            valid_base_urls.insert(normalized_id, normalized_url);
         }
-        if !dropped_overrides.is_empty() {
+        if !invalid_base_urls.is_empty()
+            || !dropped_overrides.is_empty()
+            || !duplicate_overrides.is_empty()
+            || !normalized_overrides.is_empty()
+        {
+            invalid_base_urls.sort();
             dropped_overrides.sort();
-            let (notice_path, persistence_note) = persist_sanitized_provider_file(
+            duplicate_overrides.sort();
+            normalized_overrides.sort();
+            let (notice_path, persistence_note) = persist_sanitized_state_file(
                 &base_url_path,
                 "provider base URL",
                 &BaseUrlFile {
@@ -472,22 +605,126 @@ impl ProviderStore {
                     overrides: valid_base_urls.clone(),
                 },
             );
-            push_recovery_notice(
-                &notices,
-                "provider base URL",
-                "skipped-invalid-url",
-                &notice_path,
-                format!(
-                    "Skipped {} provider base URL override(s) with invalid URL: {}{}",
-                    dropped_overrides.len(),
-                    dropped_overrides.join(", "),
-                    persistence_note,
-                ),
-            );
+            if !invalid_base_urls.is_empty() {
+                push_recovery_notice(
+                    &notices,
+                    "provider base URL",
+                    "skipped-invalid-id",
+                    &notice_path,
+                    format!(
+                        "Skipped {} provider base URL override(s) with invalid id: {}{}",
+                        invalid_base_urls.len(),
+                        invalid_base_urls.join(", "),
+                        persistence_note,
+                    ),
+                );
+            }
+            if !dropped_overrides.is_empty() {
+                push_recovery_notice(
+                    &notices,
+                    "provider base URL",
+                    "skipped-invalid-url",
+                    &notice_path,
+                    format!(
+                        "Skipped {} provider base URL override(s) with invalid URL: {}{}",
+                        dropped_overrides.len(),
+                        dropped_overrides.join(", "),
+                        persistence_note,
+                    ),
+                );
+            }
+            if !duplicate_overrides.is_empty() {
+                push_recovery_notice(
+                    &notices,
+                    "provider base URL",
+                    "deduplicated",
+                    &notice_path,
+                    format!(
+                        "Deduplicated {} provider base URL override(s) with conflicting normalized id: {}{}",
+                        duplicate_overrides.len(),
+                        duplicate_overrides.join(", "),
+                        persistence_note,
+                    ),
+                );
+            }
+            if !normalized_overrides.is_empty() {
+                push_recovery_notice(
+                    &notices,
+                    "provider base URL",
+                    "normalized",
+                    &notice_path,
+                    format!(
+                        "Normalized whitespace for {} provider base URL override(s): {}{}",
+                        normalized_overrides.len(),
+                        normalized_overrides.join(", "),
+                        persistence_note,
+                    ),
+                );
+            }
         }
 
         let credential_index: CredentialIndexFile =
             read_versioned_json(&credential_index_path, "credential index", &notices)?;
+        let mut valid_credential_index = HashSet::with_capacity(credential_index.providers.len());
+        let mut dropped_credential_ids = Vec::new();
+        let mut normalized_credential_ids = Vec::new();
+        for provider_id in credential_index.providers {
+            match validate_provider_id(&provider_id) {
+                Ok(normalized_id) => {
+                    if provider_id != normalized_id {
+                        normalized_credential_ids.push(normalized_id.to_owned());
+                    }
+                    valid_credential_index.insert(normalized_id.to_owned());
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Dropping invalid provider id '{provider_id}' from credential index on startup: {error}"
+                    );
+                    dropped_credential_ids.push(provider_id);
+                }
+            }
+        }
+        if !dropped_credential_ids.is_empty() || !normalized_credential_ids.is_empty() {
+            dropped_credential_ids.sort();
+            normalized_credential_ids.sort();
+            normalized_credential_ids.dedup();
+            let (notice_path, persistence_note) = persist_sanitized_state_file(
+                &credential_index_path,
+                "credential index",
+                &CredentialIndexFile {
+                    version: DATA_SCHEMA_VERSION,
+                    providers: valid_credential_index.clone(),
+                },
+            );
+            if !dropped_credential_ids.is_empty() {
+                push_recovery_notice(
+                    &notices,
+                    "credential index",
+                    "skipped-invalid-id",
+                    &notice_path,
+                    format!(
+                        "Skipped {} credential index entry(ies) with invalid id: {}{}",
+                        dropped_credential_ids.len(),
+                        dropped_credential_ids.join(", "),
+                        persistence_note,
+                    ),
+                );
+            }
+            if !normalized_credential_ids.is_empty() {
+                push_recovery_notice(
+                    &notices,
+                    "credential index",
+                    "normalized",
+                    &notice_path,
+                    format!(
+                        "Normalized whitespace for {} credential index entry(ies): {}{}",
+                        normalized_credential_ids.len(),
+                        normalized_credential_ids.join(", "),
+                        persistence_note,
+                    ),
+                );
+            }
+        }
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .dns_resolver(Arc::new(SafeDnsResolver))
@@ -511,7 +748,7 @@ impl ProviderStore {
             custom_write_lock: tokio::sync::Mutex::new(()),
             base_urls: RwLock::new(valid_base_urls),
             base_url_write_lock: tokio::sync::Mutex::new(()),
-            credential_index: RwLock::new(CredentialIndexState::new(credential_index.providers)),
+            credential_index: RwLock::new(CredentialIndexState::new(valid_credential_index)),
             credential_index_write_lock: tokio::sync::Mutex::new(()),
             provider_locks: parking_lot::Mutex::new(HashMap::new()),
             provider_read_locks: parking_lot::Mutex::new(HashMap::new()),
@@ -1020,41 +1257,6 @@ impl ProviderStore {
         })
         .await
         .map_err(|_| AppError::internal("credential index persist task panicked"))?
-    }
-}
-
-fn persist_sanitized_provider_file<T: Serialize>(
-    path: &std::path::Path,
-    resource: &str,
-    sanitized: &T,
-) -> (PathBuf, &'static str) {
-    match backup_original_snapshot(path) {
-        Ok(backup_path) => match atomic_write_json(path, sanitized) {
-            Ok(()) => (backup_path, ""),
-            Err(error) => {
-                log::warn!(
-                    "Backed up original {resource} file to {} before filtering invalid entries, \
-                     but failed to write sanitized {resource} file to {}: {error}",
-                    backup_path.display(),
-                    path.display()
-                );
-                (
-                    backup_path,
-                    " (original file preserved unchanged; failed to rewrite primary file)",
-                )
-            }
-        },
-        Err(error) => {
-            log::warn!(
-                "Failed to back up original {resource} file {} before filtering invalid entries; \
-                 leaving original file unmodified: {error}",
-                path.display()
-            );
-            (
-                path.to_path_buf(),
-                " (original file preserved unchanged; backup failed)",
-            )
-        }
     }
 }
 
@@ -3485,5 +3687,221 @@ mod tests {
         assert!(backup.exists());
         assert_eq!(std::fs::read(&backup).unwrap(), custom_raw);
         assert!(recorded[0].message.contains("preserved unchanged"));
+    }
+
+    #[tokio::test]
+    async fn new_with_recovery_normalizes_base_url_keys_resolves_conflicts_and_drops_invalid_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let base_url_path = temp.path().join("provider-base-urls.json");
+        let raw = serde_json::to_vec_pretty(&serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "overrides": {
+                " openai ": "https://api.example.com",
+                "google": "https://canonical.example.com/v1",
+                " google ": "https://shadow.example.com/v1",
+                "bad/id": "https://evil.example.com/v1"
+            }
+        }))
+        .unwrap();
+        std::fs::write(&base_url_path, &raw).unwrap();
+
+        let first_notices = new_recovery_notices();
+        let store =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), first_notices.clone())
+                .unwrap();
+
+        assert_eq!(
+            store.base_url("openai").as_deref(),
+            Some("https://api.example.com")
+        );
+        assert_eq!(
+            store.base_url("google").as_deref(),
+            Some("https://canonical.example.com/v1")
+        );
+        assert!(store.base_url(" openai ").is_none());
+        assert!(store.base_url("bad/id").is_none());
+
+        let recorded = first_notices.lock().clone();
+        assert!(recorded
+            .iter()
+            .any(|n| n.resource == "provider base URL" && n.action == "skipped-invalid-id"));
+        assert!(recorded
+            .iter()
+            .any(|n| n.resource == "provider base URL" && n.action == "deduplicated"));
+        assert!(recorded
+            .iter()
+            .any(|n| n.resource == "provider base URL" && n.action == "normalized"));
+
+        // Second cold start is strictly idempotent: zero notices, zero extra backups, unchanged mtime.
+        let mtime_before = std::fs::metadata(&base_url_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let second_notices = new_recovery_notices();
+        let second_store =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), second_notices.clone())
+                .unwrap();
+        assert!(second_notices.lock().is_empty());
+        assert_eq!(
+            std::fs::metadata(&base_url_path)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            mtime_before
+        );
+
+        // Clearing the normalized override via set_base_url succeeds and persists.
+        second_store.set_base_url("openai", "").await.unwrap();
+        assert!(second_store.base_url("openai").is_none());
+        let third_store = ProviderStore::new_for_test(temp.path().to_path_buf()).unwrap();
+        assert!(third_store.base_url("openai").is_none());
+        assert_eq!(
+            third_store.base_url("google").as_deref(),
+            Some("https://canonical.example.com/v1")
+        );
+    }
+
+    #[test]
+    fn new_with_recovery_deduplicates_custom_providers_and_validates_trimmed_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let custom_path = temp.path().join("custom-providers.json");
+        let raw = serde_json::to_vec_pretty(&serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "providers": [
+                {
+                    "id": "custom-a",
+                    "name": " Canonical A ",
+                    "baseUrl": "https://canonical-a.example.com/v1",
+                    "defaultModel": " model-a ",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 1
+                },
+                {
+                    "id": " custom-a ",
+                    "name": "Shadow A",
+                    "baseUrl": "https://shadow-a.example.com/v1",
+                    "defaultModel": "model-shadow",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 2
+                },
+                {
+                    "id": "custom-empty-name",
+                    "name": "   ",
+                    "baseUrl": "https://empty-name.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 3
+                },
+                {
+                    "id": "custom-empty-model",
+                    "name": "Empty Model",
+                    "baseUrl": "https://empty-model.example.com/v1",
+                    "defaultModel": "   ",
+                    "models": [],
+                    "protocol": "openai-compatible",
+                    "createdAt": 4
+                }
+            ]
+        }))
+        .unwrap();
+        std::fs::write(&custom_path, &raw).unwrap();
+
+        let first_notices = new_recovery_notices();
+        let store =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), first_notices.clone())
+                .unwrap();
+
+        let list = store.custom_list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "custom-a");
+        assert_eq!(list[0].name, "Canonical A");
+        assert_eq!(list[0].default_model, "model-a");
+        assert_eq!(list[0].base_url, "https://canonical-a.example.com/v1");
+
+        let recorded = first_notices.lock().clone();
+        assert!(recorded
+            .iter()
+            .any(|n| n.resource == "custom provider" && n.action == "skipped-invalid-entry"));
+        assert!(recorded
+            .iter()
+            .any(|n| n.resource == "custom provider" && n.action == "deduplicated"));
+        assert!(recorded
+            .iter()
+            .any(|n| n.resource == "custom provider" && n.action == "normalized"));
+
+        // Second cold start is strictly idempotent.
+        let second_notices = new_recovery_notices();
+        let second_store =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), second_notices.clone())
+                .unwrap();
+        assert!(second_notices.lock().is_empty());
+        assert_eq!(second_store.custom_list().len(), 1);
+        assert_eq!(second_store.custom_list()[0].id, "custom-a");
+    }
+
+    #[tokio::test]
+    async fn new_with_recovery_filters_invalid_and_whitespace_credential_index_ids_before_keyring()
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let credential_index_path = temp.path().join("credential-index.json");
+        let raw = serde_json::to_vec_pretty(&serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "providers": ["bad/id", "   ", " openai ", "anthropic"]
+        }))
+        .unwrap();
+        std::fs::write(&credential_index_path, &raw).unwrap();
+
+        let backend = Arc::new(MemoryCredentialBackend::new());
+        backend.set_password("openai", "sk-openai").unwrap();
+        backend.set_password("anthropic", "sk-anthropic").unwrap();
+        let queried = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let queried_hook = Arc::clone(&queried);
+        backend.set_get_hook(move |provider_id| {
+            queried_hook.lock().push(provider_id.to_owned());
+        });
+
+        let first_notices = new_recovery_notices();
+        let store = ProviderStore::new_with_recovery_and_credentials(
+            temp.path().to_path_buf(),
+            first_notices.clone(),
+            Arc::clone(&backend) as Arc<dyn CredentialBackend>,
+        )
+        .unwrap();
+
+        let status = store.auth_status().await.unwrap();
+        assert!(status.contains_key("openai"));
+        assert!(status.contains_key("anthropic"));
+        assert!(!status.contains_key("bad/id"));
+        assert!(!status.contains_key(" openai "));
+
+        // Keyring must never have been queried with invalid or whitespace-padded IDs.
+        let seen_queries = queried.lock().clone();
+        assert!(!seen_queries.iter().any(|id| id == "bad/id"));
+        assert!(!seen_queries.iter().any(|id| id == "   "));
+        assert!(!seen_queries.iter().any(|id| id == " openai "));
+        assert!(seen_queries.iter().any(|id| id == "openai"));
+        assert!(seen_queries.iter().any(|id| id == "anthropic"));
+
+        let recorded = first_notices.lock().clone();
+        assert!(recorded
+            .iter()
+            .any(|n| n.resource == "credential index" && n.action == "skipped-invalid-id"));
+        assert!(recorded
+            .iter()
+            .any(|n| n.resource == "credential index" && n.action == "normalized"));
+
+        // Second cold start is strictly idempotent.
+        let second_notices = new_recovery_notices();
+        let _second_store = ProviderStore::new_with_recovery_and_credentials(
+            temp.path().to_path_buf(),
+            second_notices.clone(),
+            Arc::clone(&backend) as Arc<dyn CredentialBackend>,
+        )
+        .unwrap();
+        assert!(second_notices.lock().is_empty());
     }
 }
