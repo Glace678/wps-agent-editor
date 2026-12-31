@@ -48,7 +48,11 @@ import {
   getRegisteredCacheParticipantIds,
   registerCacheEvictionParticipant,
 } from '../src/lib/cache-lifecycle'
-import { AGENT_BRIDGE_SETTLED_CACHE_BUDGETS } from '../src/lib/memory-tier'
+import {
+  AGENT_BRIDGE_SETTLED_CACHE_BUDGETS,
+  DOCUMENT_BRIDGE_ROLLBACK_BUDGETS,
+  resolveCacheBudget,
+} from '../src/lib/memory-tier'
 import {
   computeNonOverlappingInsertRect,
   createPdfBridgeAdapter,
@@ -9490,6 +9494,308 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyRollbackSnapshotLifecycleAndByteBudget(): Promise<void> {
+  // 1. Monotonic memory-tier scaling for DOCUMENT_BRIDGE_ROLLBACK_BUDGETS.
+  assert.ok(DOCUMENT_BRIDGE_ROLLBACK_BUDGETS.low.maxEntries < DOCUMENT_BRIDGE_ROLLBACK_BUDGETS.medium.maxEntries)
+  assert.ok(DOCUMENT_BRIDGE_ROLLBACK_BUDGETS.medium.maxEntries < DOCUMENT_BRIDGE_ROLLBACK_BUDGETS.high.maxEntries)
+  assert.ok(DOCUMENT_BRIDGE_ROLLBACK_BUDGETS.low.maxBytes < DOCUMENT_BRIDGE_ROLLBACK_BUDGETS.medium.maxBytes)
+  assert.ok(DOCUMENT_BRIDGE_ROLLBACK_BUDGETS.medium.maxBytes < DOCUMENT_BRIDGE_ROLLBACK_BUDGETS.high.maxBytes)
+  assert.equal(DOCUMENT_BRIDGE_ROLLBACK_BUDGETS.low.maxBytes, 4 * 1024 * 1024)
+  assert.equal(DOCUMENT_BRIDGE_ROLLBACK_BUDGETS.medium.maxBytes, 8 * 1024 * 1024)
+  assert.equal(DOCUMENT_BRIDGE_ROLLBACK_BUDGETS.high.maxBytes, 16 * 1024 * 1024)
+
+  const withDeviceMemory = async <T>(deviceMemoryGb: number, fn: () => Promise<T>): Promise<T> => {
+    const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { deviceMemory: deviceMemoryGb },
+      configurable: true,
+    })
+    try {
+      return await fn()
+    } finally {
+      if (prevNavigator) {
+        Object.defineProperty(globalThis, 'navigator', prevNavigator)
+      } else {
+        delete (globalThis as Record<string, unknown>).navigator
+      }
+    }
+  }
+
+  // 2. Tab switch (changeIdentity) and tab close (clear) immediately clear rollbackSnapshots.
+  documentBridge.clear()
+  documentBridge.setPlainText('Document A initial', 'tab-a.txt', 'system')
+  const editA = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'initial',
+    replace: 'updated',
+  }) as { success: boolean; rollbackToken?: string }
+  assert.equal(editA.success, true)
+  assert.ok(editA.rollbackToken)
+  assert.equal(documentBridge.getRollbackSnapshotStats().entries, 1)
+  assert.equal(documentBridge.getRollbackSnapshotStats().bytes, 'Document A initial'.length * 2)
+
+  // Switching tabs clears stale snapshots immediately.
+  documentBridge.setPlainText('Document B initial', 'tab-b.txt', 'system')
+  assert.deepEqual(documentBridge.getRollbackSnapshotStats(), { entries: 0, bytes: 0 })
+  const staleRollback = documentBridge.rollbackOperation(editA.rollbackToken!)
+  assert.equal(staleRollback.success, false)
+  assert.equal(staleRollback.errorCode, 'ROLLBACK_TOKEN_NOT_FOUND')
+
+  // Closing the tab (clear) clears snapshots immediately.
+  const editB = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'initial',
+    replace: 'modified',
+  }) as { success: boolean; rollbackToken?: string }
+  assert.equal(editB.success, true)
+  assert.ok(editB.rollbackToken)
+  assert.equal(documentBridge.getRollbackSnapshotStats().entries, 1)
+  documentBridge.clear()
+  assert.deepEqual(documentBridge.getRollbackSnapshotStats(), { entries: 0, bytes: 0 })
+  assert.equal(documentBridge.rollbackOperation(editB.rollbackToken!).errorCode, 'ROLLBACK_TOKEN_NOT_FOUND')
+
+  // 3. Deduplicate codeText when identical to plainText; retain both only when divergent.
+  const initialCode = 'const greeting = "hello world";\nexport default greeting;\n'
+  const codeMock = createMultilineCodeAdapter(initialCode)
+  documentBridge.setCodeEditor(codeMock.adapter, 'dedup.ts')
+  const codeEdit = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'hello world',
+    replace: 'bonjour monde',
+  }) as { success: boolean; rollbackToken?: string }
+  assert.equal(codeEdit.success, true)
+  assert.ok(codeEdit.rollbackToken)
+  assert.equal(documentBridge.getRollbackSnapshotStats().entries, 1)
+  assert.equal(
+    documentBridge.getRollbackSnapshotStats().bytes,
+    initialCode.length * 2,
+    'identical codeText and plainText must retain only a single text copy',
+  )
+  const rolledBackCode = documentBridge.rollbackOperation(codeEdit.rollbackToken!)
+  assert.equal(rolledBackCode.success, true)
+  assert.equal(rolledBackCode.rolledBack, true)
+  assert.equal(codeMock.getValue(), initialCode)
+  assert.equal(documentBridge.getState().plainText, initialCode)
+  assert.deepEqual(documentBridge.getRollbackSnapshotStats(), { entries: 0, bytes: 0 })
+
+  // Divergent codeText vs plainText retains both strings and restores each accurately.
+  let divergentCodeValue = 'const divergent = 1;\n'
+  const divergentAdapter: CodeEditorAdapter = {
+    getValue: () => divergentCodeValue,
+    getPosition: () => ({ lineNumber: 1, column: 1 }),
+    getLineCount: () => divergentCodeValue.split('\n').length,
+    getLineMaxColumn: (lineNumber) => (divergentCodeValue.split('\n')[lineNumber - 1]?.length ?? 0) + 1,
+    executeEdits: (_source, edits) => {
+      for (const edit of edits) {
+        if (
+          edit.range.startLineNumber === 1
+          && edit.range.startColumn === 1
+          && edit.range.endLineNumber === divergentCodeValue.split('\n').length
+        ) {
+          divergentCodeValue = edit.text
+        } else {
+          divergentCodeValue = divergentCodeValue.replace('1', '2')
+        }
+      }
+    },
+    setPosition: () => {},
+    revealPositionInCenter: () => {},
+  }
+  documentBridge.setCodeEditor(divergentAdapter, 'divergent.ts')
+  documentBridge.setPlainText('plain divergent = 1;\n', 'divergent.ts', 'system')
+  const divEdit = await documentBridge.execute({
+    action: 'replaceText',
+    search: '1',
+    replace: '2',
+  }) as { success: boolean; rollbackToken?: string }
+  assert.equal(divEdit.success, true)
+  assert.ok(divEdit.rollbackToken)
+  assert.equal(
+    documentBridge.getRollbackSnapshotStats().bytes,
+    'plain divergent = 1;\n'.length * 2 + 'const divergent = 1;\n'.length * 2,
+  )
+  const divRollback = documentBridge.rollbackOperation(divEdit.rollbackToken!)
+  assert.equal(divRollback.success, true)
+  assert.equal(divergentCodeValue, 'const divergent = 1;\n')
+  assert.equal(documentBridge.getState().plainText, 'plain divergent = 1;\n')
+  documentBridge.clear()
+
+  // 4. 20 consecutive Agent edits on a 2 MB source file respect tier byte budgets and preserve latest rollback.
+  const twoMbPadding = 'a'.repeat(2_000_000 - 16)
+  for (const deviceMemoryGb of [4, 8, 16]) {
+    await withDeviceMemory(deviceMemoryGb, async () => {
+      const budget = resolveCacheBudget(DOCUMENT_BRIDGE_ROLLBACK_BUDGETS)
+      const initialTwoMb = `MARKER_00_START\n${twoMbPadding}`
+      let largeCode = initialTwoMb
+      const largeAdapter: CodeEditorAdapter = {
+        getValue: () => largeCode,
+        getPosition: () => ({ lineNumber: 1, column: 1 }),
+        getLineCount: () => 2,
+        getLineMaxColumn: (lineNumber) => (lineNumber === 1 ? 16 : twoMbPadding.length + 1),
+        executeEdits: (_source, edits) => {
+          const edit = edits[0]
+          if (edit.range.startLineNumber === 1 && edit.range.endLineNumber === 2) {
+            largeCode = edit.text
+          } else {
+            const firstLineEnd = largeCode.indexOf('\n')
+            const firstLine = largeCode.slice(0, firstLineEnd)
+            const nextFirstLine = firstLine.slice(0, edit.range.startColumn - 1)
+              + edit.text
+              + firstLine.slice(edit.range.endColumn - 1)
+            largeCode = `${nextFirstLine}${largeCode.slice(firstLineEnd)}`
+          }
+        },
+        setPosition: () => {},
+        revealPositionInCenter: () => {},
+      }
+      documentBridge.setCodeEditor(largeAdapter, `large-${deviceMemoryGb}.ts`)
+      const tokens: string[] = []
+      let expectedBeforeLatest = initialTwoMb
+      for (let i = 0; i < 20; i += 1) {
+        const fromMarker = `MARKER_${String(i).padStart(2, '0')}_START`
+        const toMarker = `MARKER_${String(i + 1).padStart(2, '0')}_START`
+        expectedBeforeLatest = largeCode
+        const res = await documentBridge.execute({
+          action: 'replaceText',
+          search: fromMarker,
+          replace: toMarker,
+        }) as { success: boolean; rollbackToken?: string }
+        assert.equal(res.success, true)
+        assert.ok(res.rollbackToken, `edit ${i} on ${deviceMemoryGb} GiB tier must record rollback token`)
+        tokens.push(res.rollbackToken)
+        const stats = documentBridge.getRollbackSnapshotStats()
+        assert.ok(
+          stats.bytes <= budget.maxBytes,
+          `tier ${deviceMemoryGb} GiB bytes ${stats.bytes} must not exceed ${budget.maxBytes}`,
+        )
+        assert.ok(
+          stats.entries <= budget.maxEntries,
+          `tier ${deviceMemoryGb} GiB entries ${stats.entries} must not exceed ${budget.maxEntries}`,
+        )
+      }
+      assert.equal(
+        documentBridge.rollbackOperation(tokens[0]).errorCode,
+        'ROLLBACK_TOKEN_NOT_FOUND',
+        'oldest snapshot must be FIFO-evicted once byte budget is exceeded',
+      )
+      const latestRollback = documentBridge.rollbackOperation(tokens[tokens.length - 1])
+      assert.equal(latestRollback.success, true)
+      assert.equal(latestRollback.rolledBack, true)
+      assert.equal(largeCode.slice(0, 15), expectedBeforeLatest.slice(0, 15))
+      assert.equal(documentBridge.getState().plainText.slice(0, 15), expectedBeforeLatest.slice(0, 15))
+      documentBridge.clear()
+      assert.deepEqual(documentBridge.getRollbackSnapshotStats(), { entries: 0, bytes: 0 })
+    })
+  }
+
+  // 5. Entry-count cap & oversized single snapshot guard on low tier.
+  await withDeviceMemory(4, async () => {
+    const lowBudget = resolveCacheBudget(DOCUMENT_BRIDGE_ROLLBACK_BUDGETS)
+    documentBridge.setPlainText('step-00', 'small-cap.txt', 'system')
+    const smallTokens: string[] = []
+    for (let i = 0; i < lowBudget.maxEntries + 4; i += 1) {
+      const res = await documentBridge.execute({
+        action: 'replaceText',
+        search: `step-${String(i).padStart(2, '0')}`,
+        replace: `step-${String(i + 1).padStart(2, '0')}`,
+      }) as { success: boolean; rollbackToken?: string }
+      assert.equal(res.success, true)
+      assert.ok(res.rollbackToken)
+      smallTokens.push(res.rollbackToken)
+    }
+    assert.equal(documentBridge.getRollbackSnapshotStats().entries, lowBudget.maxEntries)
+    assert.equal(documentBridge.rollbackOperation(smallTokens[0]).errorCode, 'ROLLBACK_TOKEN_NOT_FOUND')
+    assert.equal(documentBridge.rollbackOperation(smallTokens[smallTokens.length - 1]).success, true)
+    documentBridge.clear()
+
+    // Single snapshot > low maxBytes (4 MiB) is not retained and emits no dangling token.
+    const oversized = `BIG_0${'x'.repeat(2_500_000)}`
+    documentBridge.setPlainText(oversized, 'oversized.txt', 'system')
+    const oversizedRes = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'BIG_0',
+      replace: 'BIG_1',
+    }) as { success: boolean; rollbackToken?: string }
+    assert.equal(oversizedRes.success, true)
+    assert.equal(oversizedRes.rollbackToken, undefined)
+    assert.deepEqual(documentBridge.getRollbackSnapshotStats(), { entries: 0, bytes: 0 })
+    documentBridge.clear()
+  })
+
+  // 6. cache-lifecycle registration, idle/hidden eviction, and in-flight mutation safety guard.
+  assert.ok(getRegisteredCacheParticipantIds().includes('agentDocumentBridgeRollbackSnapshots'))
+  documentBridge.setPlainText('lifecycle v0', 'rb-lifecycle.txt', 'system')
+  const lcEdit1 = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'v0',
+    replace: 'v1',
+  }) as { success: boolean; rollbackToken?: string }
+  assert.equal(lcEdit1.success, true)
+  assert.ok(lcEdit1.rollbackToken)
+  assert.equal(documentBridge.getRollbackSnapshotStats().entries, 1)
+
+  // Idle sweep evicts expired snapshots.
+  assert.ok(evictIdleCaches(60_000, Date.now() + 120_000) >= 1)
+  assert.deepEqual(documentBridge.getRollbackSnapshotStats(), { entries: 0, bytes: 0 })
+
+  // Hidden-window clearAllRegisteredCaches clears snapshots when no mutation is in flight.
+  const lcEdit2 = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'v1',
+    replace: 'v2',
+  }) as { success: boolean; rollbackToken?: string }
+  assert.equal(lcEdit2.success, true)
+  assert.equal(documentBridge.getRollbackSnapshotStats().entries, 1)
+  clearAllRegisteredCaches()
+  assert.deepEqual(documentBridge.getRollbackSnapshotStats(), { entries: 0, bytes: 0 })
+
+  // In-flight mutation guard skips both idle eviction and hidden clear.
+  let guardedCode = 'guard v0'
+  let triggerLifecycleDuringEdit = false
+  let statsDuringEdit = { entries: -1, bytes: -1 }
+  const guardedAdapter: CodeEditorAdapter = {
+    getValue: () => guardedCode,
+    getPosition: () => ({ lineNumber: 1, column: 1 }),
+    getLineCount: () => 1,
+    getLineMaxColumn: () => guardedCode.length + 1,
+    executeEdits: (_source, edits) => {
+      if (triggerLifecycleDuringEdit) {
+        evictIdleCaches(0, Date.now() + 60_000)
+        clearAllRegisteredCaches()
+        statsDuringEdit = documentBridge.getRollbackSnapshotStats()
+      }
+      const edit = edits[0]
+      guardedCode = guardedCode.slice(0, edit.range.startColumn - 1)
+        + edit.text
+        + guardedCode.slice(edit.range.endColumn - 1)
+    },
+    setPosition: () => {},
+    revealPositionInCenter: () => {},
+  }
+  documentBridge.setCodeEditor(guardedAdapter, 'inflight-guard.ts')
+  const firstGuarded = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'v0',
+    replace: 'v1',
+  }) as { success: boolean; rollbackToken?: string }
+  assert.equal(firstGuarded.success, true)
+  assert.ok(firstGuarded.rollbackToken)
+  assert.equal(documentBridge.getRollbackSnapshotStats().entries, 1)
+
+  triggerLifecycleDuringEdit = true
+  const secondGuarded = await documentBridge.execute({
+    action: 'replaceText',
+    search: 'v1',
+    replace: 'v2',
+  }) as { success: boolean; rollbackToken?: string }
+  assert.equal(secondGuarded.success, true)
+  assert.equal(statsDuringEdit.entries, 1, 'lifecycle eviction must skip rollbackSnapshots while a mutation is in flight')
+  assert.equal(documentBridge.getRollbackSnapshotStats().entries, 2)
+  assert.equal(documentBridge.rollbackOperation(secondGuarded.rollbackToken!).success, true)
+  assert.equal(guardedCode, 'guard v1')
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9832,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyRollbackSnapshotLifecycleAndByteBudget()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

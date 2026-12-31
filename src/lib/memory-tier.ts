@@ -81,6 +81,12 @@ export const AGENT_BRIDGE_SETTLED_CACHE_BUDGETS: CacheBudgetTable = Object.freez
   high: Object.freeze({ maxEntries: 128, maxBytes: 4 * MIB, maxEntryBytes: 1 * MIB }),
 })
 
+export const DOCUMENT_BRIDGE_ROLLBACK_BUDGETS: CacheBudgetTable = Object.freeze({
+  low: Object.freeze({ maxEntries: 16, maxBytes: 4 * MIB }),
+  medium: Object.freeze({ maxEntries: 32, maxBytes: 8 * MIB }),
+  high: Object.freeze({ maxEntries: 64, maxBytes: 16 * MIB }),
+})
+
 export const PDF_PAGE_TEXT_CACHE_BUDGETS: CacheBudgetTable = Object.freeze({
   low: Object.freeze({ maxEntries: 64, maxBytes: 1 * MIB, maxEntryBytes: 256 * 1024 }),
   medium: Object.freeze({ maxEntries: 128, maxBytes: 2 * MIB, maxEntryBytes: 512 * 1024 }),
