@@ -14,6 +14,7 @@ import {
   CACHE_IDLE_TTL_MS,
   detectMemoryTier,
   getPptThumbnailLruCapacity,
+  getXlsxPreservedPartsCacheMaxBytes,
   MONACO_MODEL_CACHE_BUDGETS,
   PDF_FONT_CACHE_BUDGETS,
   PPT_HISTORY_BUDGETS,
@@ -21,6 +22,7 @@ import {
   PPT_THUMBNAIL_LRU_CAPACITY,
   PREPARED_FILE_CACHE_BUDGETS,
   resolveCacheBudget,
+  XLSX_PRESERVED_PARTS_CACHE_MAX_BYTES,
   XLSX_WORKBOOK_CACHE_BUDGETS,
 } from '../src/lib/memory-tier'
 import {
@@ -45,10 +47,25 @@ import {
 import { PresentationFileSession } from '../src/lightweight-office/utils/presentation-file-session'
 import { registerPresentationCacheEviction } from '../src/lightweight-office/editors/use-presentation-slides'
 import {
+  canWorkbookCellCountFitInCache,
   clearWorkbookSheetsCache,
+  estimateWorkbookSheetsBytes,
+  getCachedWorkbookEntry,
+  getWorkbookSheetsCacheEntryDiagnostics,
   getWorkbookSheetsCacheStats,
   setCachedWorkbookSheets,
 } from '../src/lightweight-office/utils/xlsx-workbook-cache'
+import {
+  attachWorkbookMetadataToSheets,
+  WORKBOOK_METADATA_CARRIER_KEY,
+  type XlsxWorkbookMetadata,
+} from '../src/lightweight-office/utils/xlsx-defined-names'
+import {
+  canPreservedPartsFitInCache,
+  DEFAULT_MAX_PRESERVED_PARTS_BYTES,
+  resolvePreservedPartsCacheMaxBytes,
+} from '../src/lightweight-office/utils/xlsx-preserved-parts'
+import type { Sheet } from '@fortune-sheet/core'
 import { clearMeasureTextCache, getMeasureText, type Context as FortuneContext } from '@fortune-sheet/core'
 import {
   clearExcelPickerWidthCache,
@@ -813,6 +830,228 @@ async function main() {
   assert.match(excelEditorSrc, /clearExcelPickerWidthCache/)
   assert.match(excelEditorSrc, /activeSaveCountRef/)
   assert.match(excelEditorSrc, /subscribeWindowOccluded/)
+
+  // 9. Single-point workbookMetadata cache storage, hit isolation, and tier-scaled preservedParts admission.
+  assert.equal(
+    DEFAULT_MAX_PRESERVED_PARTS_BYTES,
+    16 * 1024 * 1024,
+    'import-time preservedParts fidelity cap must remain 16 MiB across all tiers',
+  )
+  assert.ok(XLSX_PRESERVED_PARTS_CACHE_MAX_BYTES.low < XLSX_PRESERVED_PARTS_CACHE_MAX_BYTES.medium)
+  assert.ok(XLSX_PRESERVED_PARTS_CACHE_MAX_BYTES.medium < XLSX_PRESERVED_PARTS_CACHE_MAX_BYTES.high)
+  assert.ok(
+    XLSX_PRESERVED_PARTS_CACHE_MAX_BYTES.low < (XLSX_WORKBOOK_CACHE_BUDGETS.low.maxEntryBytes ?? 0),
+    'low-tier preservedParts cache cap must stay strictly below low-tier maxEntryBytes',
+  )
+  assert.ok(
+    XLSX_PRESERVED_PARTS_CACHE_MAX_BYTES.medium < (XLSX_WORKBOOK_CACHE_BUDGETS.medium.maxEntryBytes ?? 0),
+    'medium-tier preservedParts cache cap must stay strictly below medium-tier maxEntryBytes',
+  )
+  assert.ok(
+    XLSX_PRESERVED_PARTS_CACHE_MAX_BYTES.high < (XLSX_WORKBOOK_CACHE_BUDGETS.high.maxEntryBytes ?? 0),
+    'high-tier preservedParts cache cap must stay strictly below high-tier maxEntryBytes',
+  )
+  assert.equal(getXlsxPreservedPartsCacheMaxBytes(4), XLSX_PRESERVED_PARTS_CACHE_MAX_BYTES.low)
+  assert.equal(getXlsxPreservedPartsCacheMaxBytes(8), XLSX_PRESERVED_PARTS_CACHE_MAX_BYTES.medium)
+  assert.equal(getXlsxPreservedPartsCacheMaxBytes(16), XLSX_PRESERVED_PARTS_CACHE_MAX_BYTES.high)
+  assert.equal(resolvePreservedPartsCacheMaxBytes(4), XLSX_PRESERVED_PARTS_CACHE_MAX_BYTES.low)
+
+  const buildMultiSheetWorkbookWithPreservedParts = (
+    sheetCount: number,
+    binaryBytes: number,
+    fillByte: number,
+  ): { sheets: Sheet[]; metadata: XlsxWorkbookMetadata; payload: Uint8Array } => {
+    const payload = new Uint8Array(binaryBytes)
+    payload.fill(fillByte)
+    const sheets: Sheet[] = []
+    for (let i = 0; i < sheetCount; i += 1) {
+      sheets.push({
+        id: `sheet_${i}`,
+        name: `Sheet${i + 1}`,
+        celldata: [{ r: 0, c: 0, v: { v: `cell-${i}` } }],
+      })
+    }
+    const metadata: XlsxWorkbookMetadata = {
+      definedNames: [{ name: 'BudgetTotal', formula: 'Sheet1!$A$1' }],
+      importedSheetNames: { sheet_0: 'Sheet1' },
+      preservedParts: {
+        counts: {
+          pivotTables: 0,
+          tables: 0,
+          dynamicArrayMetadata: 0,
+          embeddedCharts: 1,
+          chartSheets: 0,
+          drawings: 1,
+        },
+        preservationTruncated: false,
+        totalBytes: binaryBytes,
+        parts: {
+          'xl/media/chart-blob.bin': {
+            path: 'xl/media/chart-blob.bin',
+            content: payload,
+            isBinary: true,
+            byteLength: binaryBytes,
+          },
+        },
+        contentTypeOverrides: [],
+        contentTypeDefaults: [],
+        workbookRelationships: [],
+        chartsheets: [],
+        sheets: [],
+      },
+    }
+    attachWorkbookMetadataToSheets(sheets, metadata)
+    return { sheets, metadata, payload }
+  }
+
+  // 9a. High tier: 10 MiB preservedParts + 10 sheets stores only 1 Uint8Array buffer internally,
+  //     strips __waeWorkbookMetadata from cached sheets, and returns a single shared isolated clone on hit.
+  clearWorkbookSheetsCache()
+  withDeviceMemory(16, () => {
+    const tenMib = 10 * 1024 * 1024
+    const { sheets, metadata, payload } = buildMultiSheetWorkbookWithPreservedParts(10, tenMib, 0x2a)
+    const heavyStat = { size: tenMib + 4096, modifiedAt: 1700000100000 }
+    const expectedEstimate = estimateWorkbookSheetsBytes(sheets, metadata)
+    assert.ok(
+      expectedEstimate >= tenMib && expectedEstimate < tenMib + 256 * 1024,
+      'estimateWorkbookSheetsBytes must count 10 MiB preservedParts exactly once',
+    )
+
+    setCachedWorkbookSheets('/tmp/ten-mib-ten-sheets.xlsx', heavyStat, sheets, 'fp-10m', {
+      workbookMetadata: metadata,
+    })
+    const diag = getWorkbookSheetsCacheEntryDiagnostics('/tmp/ten-mib-ten-sheets.xlsx')
+    assert.ok(diag !== null)
+    assert.equal(diag.sheetCount, 10)
+    assert.equal(diag.sheetsCarryingMetadataCount, 0, 'cached entry.sheets must not hold __waeWorkbookMetadata')
+    assert.equal(diag.hasWorkbookMetadata, true)
+    assert.equal(diag.preservedPartsBytes, tenMib)
+    assert.equal(
+      diag.distinctPreservedBinaryBufferCount,
+      1,
+      'cached workbook entry must hold only a single Uint8Array copy of preservedParts',
+    )
+    assert.equal(getWorkbookSheetsCacheStats().estimatedBytes, expectedEstimate)
+
+    // Mutating caller input after caching must not affect cached entry.
+    payload[0] = 0xff
+    if (metadata.definedNames) {
+      metadata.definedNames[0].name = 'CallerMutated'
+    }
+
+    const hit1 = getCachedWorkbookEntry('/tmp/ten-mib-ten-sheets.xlsx', heavyStat)
+    assert.ok(hit1 !== null)
+    assert.equal(hit1.sheets.length, 10)
+    assert.ok(hit1.workbookMetadata !== undefined)
+    for (let i = 0; i < hit1.sheets.length; i += 1) {
+      const sheetMeta: unknown = (hit1.sheets[i] as unknown as Record<string, unknown>)[WORKBOOK_METADATA_CARRIER_KEY]
+      assert.equal(
+        sheetMeta,
+        hit1.workbookMetadata,
+        `hit.sheets[${i}] must share the single cloned workbookMetadata reference`,
+      )
+    }
+    const hit1Binary = hit1.workbookMetadata.preservedParts?.parts['xl/media/chart-blob.bin']?.content
+    assert.ok(hit1Binary instanceof Uint8Array)
+    assert.equal(hit1Binary[0], 0x2a, 'caller mutation must not leak into cached Uint8Array')
+    assert.equal(hit1.workbookMetadata.definedNames?.[0]?.name, 'BudgetTotal')
+
+    // Mutating returned hit1 sheets[0].__waeWorkbookMetadata (both metadata fields and binary bytes)
+    // must not pollute subsequent cache hits.
+    const hit1Carrier = (hit1.sheets[0] as unknown as Record<string, unknown>)[
+      WORKBOOK_METADATA_CARRIER_KEY
+    ] as XlsxWorkbookMetadata
+    hit1Binary[0] = 0x77
+    if (hit1Carrier.definedNames) {
+      hit1Carrier.definedNames[0].name = 'HitMutated'
+    }
+
+    const hit2 = getCachedWorkbookEntry('/tmp/ten-mib-ten-sheets.xlsx', heavyStat)
+    assert.ok(hit2 !== null)
+    assert.notEqual(hit2.workbookMetadata, hit1.workbookMetadata)
+    const hit2Binary = hit2.workbookMetadata?.preservedParts?.parts['xl/media/chart-blob.bin']?.content
+    assert.ok(hit2Binary instanceof Uint8Array)
+    assert.notEqual(hit2Binary.buffer, hit1Binary.buffer)
+    assert.equal(hit2Binary[0], 0x2a, 'mutating returned hit Uint8Array must not corrupt cache')
+    assert.equal(hit2.workbookMetadata?.definedNames?.[0]?.name, 'BudgetTotal')
+
+    // skipClone: true path must also strip __waeWorkbookMetadata from stored sheets and keep 1 binary buffer.
+    const skipCloneCase = buildMultiSheetWorkbookWithPreservedParts(10, tenMib, 0x3b)
+    setCachedWorkbookSheets(
+      '/tmp/ten-mib-skip-clone.xlsx',
+      heavyStat,
+      skipCloneCase.sheets,
+      'fp-skip',
+      { workbookMetadata: skipCloneCase.metadata },
+      { skipClone: true },
+    )
+    const skipDiag = getWorkbookSheetsCacheEntryDiagnostics('/tmp/ten-mib-skip-clone.xlsx')
+    assert.ok(skipDiag !== null)
+    assert.equal(skipDiag.sheetsCarryingMetadataCount, 0)
+    assert.equal(skipDiag.distinctPreservedBinaryBufferCount, 1)
+
+    // Implicit extraction when caller omits metadata.workbookMetadata and only attaches it on sheets.
+    const implicitCase = buildMultiSheetWorkbookWithPreservedParts(3, 512 * 1024, 0x4c)
+    setCachedWorkbookSheets('/tmp/implicit-meta.xlsx', heavyStat, implicitCase.sheets, 'fp-implicit')
+    const implicitDiag = getWorkbookSheetsCacheEntryDiagnostics('/tmp/implicit-meta.xlsx')
+    assert.ok(implicitDiag !== null)
+    assert.equal(implicitDiag.sheetsCarryingMetadataCount, 0)
+    assert.equal(implicitDiag.hasWorkbookMetadata, true)
+    assert.equal(implicitDiag.distinctPreservedBinaryBufferCount, 1)
+    const implicitHit = getCachedWorkbookEntry('/tmp/implicit-meta.xlsx', heavyStat)
+    assert.ok(implicitHit?.workbookMetadata?.preservedParts)
+    assert.equal(
+      (implicitHit.sheets[2] as unknown as Record<string, unknown>)[WORKBOOK_METADATA_CARRIER_KEY],
+      implicitHit.workbookMetadata,
+    )
+  })
+  clearWorkbookSheetsCache()
+
+  // 9b. Low/medium tier cache admission skips oversized preservedParts without truncating active metadata.
+  withDeviceMemory(4, () => {
+    const threeMib = 3 * 1024 * 1024
+    assert.equal(canPreservedPartsFitInCache(threeMib), false)
+    assert.equal(canWorkbookCellCountFitInCache(10, threeMib), false)
+    assert.equal(canWorkbookCellCountFitInCache(0, threeMib), false)
+    assert.equal(canPreservedPartsFitInCache(1 * 1024 * 1024), true)
+
+    const { sheets, metadata } = buildMultiSheetWorkbookWithPreservedParts(4, threeMib, 0x5d)
+    const lowStat = { size: threeMib, modifiedAt: 1700000200000 }
+    // Seed a small entry first to verify oversized preservedParts invalidates stale cache and skips admission.
+    setCachedWorkbookSheets('/tmp/low-tier-preserved.xlsx', stat, sampleSheet)
+    assert.equal(getWorkbookSheetsCacheStats().entries, 1)
+    setCachedWorkbookSheets('/tmp/low-tier-preserved.xlsx', lowStat, sheets, 'fp-low-skip', {
+      workbookMetadata: metadata,
+    })
+    assert.equal(getWorkbookSheetsCacheStats().entries, 0)
+    assert.equal(getCachedWorkbookEntry('/tmp/low-tier-preserved.xlsx', lowStat), null)
+    assert.equal(
+      metadata.preservedParts?.preservationTruncated,
+      false,
+      'skipping cache admission must never mutate or truncate active workbook preservedParts',
+    )
+    assert.equal(metadata.preservedParts?.totalBytes, threeMib)
+  })
+
+  withDeviceMemory(8, () => {
+    const threeMib = 3 * 1024 * 1024
+    const sevenMib = 7 * 1024 * 1024
+    assert.equal(canPreservedPartsFitInCache(threeMib), true)
+    assert.equal(canWorkbookCellCountFitInCache(10, threeMib), true)
+    assert.equal(canPreservedPartsFitInCache(sevenMib), false)
+    assert.equal(canWorkbookCellCountFitInCache(10, sevenMib), false)
+
+    const fitsCase = buildMultiSheetWorkbookWithPreservedParts(4, threeMib, 0x6e)
+    const medStat = { size: threeMib, modifiedAt: 1700000300000 }
+    setCachedWorkbookSheets('/tmp/med-tier-fits.xlsx', medStat, fitsCase.sheets, 'fp-med-fits', {
+      workbookMetadata: fitsCase.metadata,
+    })
+    const medDiag = getWorkbookSheetsCacheEntryDiagnostics('/tmp/med-tier-fits.xlsx')
+    assert.ok(medDiag !== null)
+    assert.equal(medDiag.sheetsCarryingMetadataCount, 0)
+    assert.equal(medDiag.distinctPreservedBinaryBufferCount, 1)
+  })
+  clearWorkbookSheetsCache()
 
   console.log('Memory-tier caches, zero-copy file-io, and cache lifecycle tests passed')
 }

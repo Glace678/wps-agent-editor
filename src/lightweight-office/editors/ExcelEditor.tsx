@@ -47,7 +47,6 @@ import type {
   XlsxWorkbookMetadata,
 } from '../utils/xlsx-convert'
 import { evaluatePreservedPartsForExport } from '../utils/xlsx-preserved-parts'
-import { attachWorkbookMetadataToSheets } from '../utils/xlsx-defined-names'
 import { DEFAULT_SPREADSHEET_FONT_SIZE } from '../utils/xlsx-defaults'
 import { csvBufferToSheets, sheetsToCsvBuffer } from '../utils/xlsx-csv'
 import { importXlsxWorkbook } from '../utils/xlsx-import-client'
@@ -962,7 +961,12 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         setLoadedWorkbook(nextWorkbook)
 
         if (openStat.exists && deferredCachePayload !== null) {
-          if (!canWorkbookCellCountFitInCache(importedCellCount)) {
+          if (
+            !canWorkbookCellCountFitInCache(
+              importedCellCount,
+              loadedWorkbookMetadata?.preservedParts?.totalBytes,
+            )
+          ) {
             deferredCachePayload = null
             invalidateCachedWorkbookSheets(filePath)
           } else {
@@ -978,13 +982,14 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
                 pendingCacheWriteCancelRef.current = null
                 const snapshotBuffer = payloadForCache
                 payloadForCache = null
-                if (cancelled || snapshotBuffer === null) return
+                if (cancelled || snapshotBuffer === null) {
+                  return
+                }
                 try {
                   const decoded = decodeXlsxImportPayload(snapshotBuffer)
                   const cacheMeta = cachePreservedParts
                     ? { ...(decoded.workbookMetadata ?? {}), preservedParts: cachePreservedParts }
                     : decoded.workbookMetadata
-                  if (cacheMeta) attachWorkbookMetadataToSheets(decoded.sheets, cacheMeta)
                   setCachedWorkbookSheets(
                     filePath,
                     cacheStat,
