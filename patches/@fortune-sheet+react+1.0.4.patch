@@ -1,5 +1,5 @@
 diff --git a/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts b/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts
-index ff2ba34..71ef111 100644
+index 48724ae..cb6ae1a 100644
 --- a/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts
 +++ b/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts
 @@ -6,6 +6,7 @@ export type WorkbookInstance = ReturnType<typeof generateAPIs>;
@@ -11,7 +11,7 @@ index ff2ba34..71ef111 100644
  declare const Workbook: React.ForwardRefExoticComponent<Settings & AdditionalProps & React.RefAttributes<{
      applyOp: (ops: Op[]) => void;
 diff --git a/node_modules/@fortune-sheet/react/dist/index.esm.js b/node_modules/@fortune-sheet/react/dist/index.esm.js
-index c4486a2..67979fa 100644
+index c4486a2..3fc13c8 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.esm.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.esm.js
 @@ -1047,7 +1047,7 @@ var InputBox = function InputBox() {
@@ -606,7 +606,62 @@ index c4486a2..67979fa 100644
          draftCtx.contextMenu = {};
        });
        hideDialog();
-@@ -10680,24 +10934,32 @@ var SheetListItem = function SheetListItem(_ref) {
+@@ -9854,15 +10108,52 @@ function generateAPIs(context, setContext, handleUndo, handleRedo, settings, cel
+     insertRowOrColumn: function insertRowOrColumn(type, index, count) {
+       var direction = arguments.length > 3 && arguments[3] !== undefined ? arguments[3] : "rightbottom";
+       var options = arguments.length > 4 && arguments[4] !== undefined ? arguments[4] : {};
++      var targetSheetId = options && options.id != null ? options.id : context.currentSheetId;
++      if ((options == null || options.id == null) && options && options.order != null && Array.isArray(context.luckysheetfile)) {
++        var matchedSheet = context.luckysheetfile.find(function (s) {
++          return s && s.order === options.order;
++        });
++        if (matchedSheet && matchedSheet.id != null) {
++          targetSheetId = matchedSheet.id;
++        }
++      }
++      var setCtxOpts = {};
++      if ((type === "row" || type === "column") && typeof index === "number" && typeof count === "number" && (direction === "lefttop" || direction === "rightbottom") && targetSheetId != null) {
++        setCtxOpts.insertRowColOp = {
++          type: type,
++          index: index,
++          count: count,
++          direction: direction,
++          id: targetSheetId
++        };
++      }
+       return setContext(function (draftCtx) {
+         return api.insertRowOrColumn(draftCtx, type, index, count, direction, options);
+-      });
++      }, setCtxOpts);
+     },
+     deleteRowOrColumn: function deleteRowOrColumn(type, start, end) {
+       var options = arguments.length > 3 && arguments[3] !== undefined ? arguments[3] : {};
++      var targetSheetId = options && options.id != null ? options.id : context.currentSheetId;
++      if ((options == null || options.id == null) && options && options.order != null && Array.isArray(context.luckysheetfile)) {
++        var matchedSheet = context.luckysheetfile.find(function (s) {
++          return s && s.order === options.order;
++        });
++        if (matchedSheet && matchedSheet.id != null) {
++          targetSheetId = matchedSheet.id;
++        }
++      }
++      var setCtxOpts = {};
++      if ((type === "row" || type === "column") && typeof start === "number" && typeof end === "number" && targetSheetId != null) {
++        setCtxOpts.deleteRowColOp = {
++          type: type,
++          start: start,
++          end: end,
++          id: targetSheetId
++        };
++      }
+       return setContext(function (draftCtx) {
+         return api.deleteRowOrColumn(draftCtx, type, start, end, options);
+-      });
++      }, setCtxOpts);
+     },
+     hideRowOrColumn: function hideRowOrColumn(rowOrColInfo, type) {
+       return setContext(function (draftCtx) {
+@@ -10680,24 +10971,32 @@ var SheetListItem = function SheetListItem(_ref) {
      setContext = _useContext.setContext,
      refs = _useContext.refs;
    var containerRef = useRef(null);
@@ -643,7 +698,7 @@ index c4486a2..67979fa 100644
    return /*#__PURE__*/React.createElement("div", {
      className: "fortune-sheet-list-item",
      key: sheet.id,
-@@ -10766,7 +11028,31 @@ var SheetList = function SheetList() {
+@@ -10766,7 +11065,31 @@ var SheetList = function SheetList() {
    }));
  };
  
@@ -676,7 +731,7 @@ index c4486a2..67979fa 100644
  enablePatches();
  var triggerGroupValuesRefresh = function triggerGroupValuesRefresh(ctx) {
    if (ctx.groupValuesRefreshData.length > 0) {
-@@ -10783,10 +11069,155 @@ var concatProducer = function concatProducer() {
+@@ -10783,10 +11106,748 @@ var concatProducer = function concatProducer() {
      });
    };
  };
@@ -708,7 +763,7 @@ index c4486a2..67979fa 100644
 +  }
 +  return UNDO_HISTORY_BUDGETS.high;
 +}
-+function estimateHistoryValueBytes(value, depth) {
++function estimateHistoryValueBytes(value, depth, seen) {
 +  if (value == null) {
 +    return 8;
 +  }
@@ -718,6 +773,12 @@ index c4486a2..67979fa 100644
 +  }
 +  if (valueType === "number" || valueType === "boolean") {
 +    return 16;
++  }
++  if (valueType === "object" && seen) {
++    if (seen.has(value)) {
++      return 8;
++    }
++    seen.add(value);
 +  }
 +  if (depth >= 3) {
 +    return 64;
@@ -730,7 +791,7 @@ index c4486a2..67979fa 100644
 +    var sampleCount = Math.min(len, 16);
 +    var sampleSum = 0;
 +    for (var i = 0; i < sampleCount; i += 1) {
-+      sampleSum += estimateHistoryValueBytes(value[i], depth + 1);
++      sampleSum += estimateHistoryValueBytes(value[i], depth + 1, seen);
 +    }
 +    return 48 + Math.round(sampleSum / sampleCount * len);
 +  }
@@ -740,7 +801,7 @@ index c4486a2..67979fa 100644
 +    var objSum = 48;
 +    for (var k = 0; k < keyLimit; k += 1) {
 +      var key = keys[k];
-+      objSum += 24 + key.length * 2 + estimateHistoryValueBytes(value[key], depth + 1);
++      objSum += 24 + key.length * 2 + estimateHistoryValueBytes(value[key], depth + 1, seen);
 +    }
 +    if (keys.length > keyLimit) {
 +      objSum += (keys.length - keyLimit) * 64;
@@ -749,7 +810,7 @@ index c4486a2..67979fa 100644
 +  }
 +  return 32;
 +}
-+function estimateHistoryPatchListBytes(patchList) {
++function estimateHistoryPatchListBytes(patchList, seen) {
 +  if (!Array.isArray(patchList) || patchList.length === 0) {
 +    return 0;
 +  }
@@ -764,7 +825,7 @@ index c4486a2..67979fa 100644
 +      bytes += patch.path.length * 24;
 +    }
 +    if ("value" in patch) {
-+      bytes += estimateHistoryValueBytes(patch.value, 0);
++      bytes += estimateHistoryValueBytes(patch.value, 0, seen);
 +    }
 +  }
 +  return bytes;
@@ -776,9 +837,13 @@ index c4486a2..67979fa 100644
 +  if (typeof entry._estimatedBytes === "number" && Number.isFinite(entry._estimatedBytes) && entry._estimatedBytes > 0) {
 +    return entry._estimatedBytes;
 +  }
++  var seen = typeof WeakSet === "function" ? new WeakSet() : null;
 +  var bytes = 256;
 +  var deletedSheetValue = entry.options && entry.options.deletedSheet && entry.options.deletedSheet.value;
 +  if (deletedSheetValue) {
++    if (seen) {
++      seen.add(deletedSheetValue);
++    }
 +    bytes += 2048;
 +    if (Array.isArray(deletedSheetValue.celldata)) {
 +      bytes += deletedSheetValue.celldata.length * 160;
@@ -788,18 +853,601 @@ index c4486a2..67979fa 100644
 +      bytes += rows * cols * 48;
 +    }
 +    if (deletedSheetValue.images) {
-+      bytes += estimateHistoryValueBytes(deletedSheetValue.images, 0);
++      bytes += estimateHistoryValueBytes(deletedSheetValue.images, 0, seen);
 +    }
 +    if (Array.isArray(deletedSheetValue.calcChain)) {
 +      bytes += deletedSheetValue.calcChain.length * 96;
 +    }
 +  }
-+  bytes += estimateHistoryPatchListBytes(entry.patches);
++  if (entry.semanticRowCol) {
++    bytes += estimateHistoryValueBytes(entry.semanticRowCol, 0, seen);
++  }
++  bytes += estimateHistoryPatchListBytes(entry.patches, seen);
 +  if (!deletedSheetValue) {
-+    bytes += estimateHistoryPatchListBytes(entry.inversePatches);
++    bytes += estimateHistoryPatchListBytes(entry.inversePatches, seen);
 +  }
 +  entry._estimatedBytes = bytes;
 +  return bytes;
++}
++var SHEET_ROWCOL_META_KEYS = ["config", "calcChain", "filter", "filter_select", "frozen", "luckysheet_conditionformat_save", "luckysheet_alternateformat_save", "dataVerification", "hyperlink", "luckysheet_select_save", "row", "column", "__waeWorkbookMetadata"];
++function cloneCellForUndoSnapshot(cell) {
++  if (cell == null || typeof cell !== "object") {
++    return cell;
++  }
++  var copy = Object.assign({}, cell);
++  if (cell.ct && typeof cell.ct === "object") {
++    var ctCopy = Object.assign({}, cell.ct);
++    if (Array.isArray(cell.ct.s)) {
++      var runs = new Array(cell.ct.s.length);
++      for (var i = 0; i < cell.ct.s.length; i += 1) {
++        var run = cell.ct.s[i];
++        runs[i] = run && typeof run === "object" ? Object.assign({}, run) : run;
++      }
++      ctCopy.s = runs;
++    }
++    copy.ct = ctCopy;
++  }
++  if (cell.mc && typeof cell.mc === "object") {
++    copy.mc = Object.assign({}, cell.mc);
++  }
++  if (cell.ps && typeof cell.ps === "object") {
++    copy.ps = Object.assign({}, cell.ps);
++  }
++  if (cell.hl && typeof cell.hl === "object") {
++    copy.hl = Object.assign({}, cell.hl);
++  }
++  return copy;
++}
++function cloneSheetSnapshotForUndo(sheet, statusOverride, dataToCelldataFn) {
++  if (!sheet || typeof sheet !== "object") {
++    return sheet;
++  }
++  var snapshot = {};
++  var keys = Object.keys(sheet);
++  for (var i = 0; i < keys.length; i += 1) {
++    var key = keys[i];
++    if (key === "data" || key === "celldata") {
++      continue;
++    }
++    var val = sheet[key];
++    if (val != null && typeof val === "object") {
++      snapshot[key] = _.cloneDeep(val);
++    } else {
++      snapshot[key] = val;
++    }
++  }
++  if (Array.isArray(sheet.data)) {
++    snapshot.celldata = dataToCelldataFn(sheet.data);
++  } else if (Array.isArray(sheet.celldata)) {
++    var clonedCelldata = new Array(sheet.celldata.length);
++    for (var k = 0; k < sheet.celldata.length; k += 1) {
++      var item = sheet.celldata[k];
++      if (item && typeof item === "object") {
++        clonedCelldata[k] = {
++          r: item.r,
++          c: item.c,
++          v: item.v
++        };
++      } else {
++        clonedCelldata[k] = item;
++      }
++    }
++    snapshot.celldata = clonedCelldata;
++  } else {
++    snapshot.celldata = [];
++  }
++  if (statusOverride !== undefined) {
++    snapshot.status = statusOverride;
++  }
++  return snapshot;
++}
++function cloneMetadataValue(val) {
++  if (val == null || typeof val !== "object") {
++    return val;
++  }
++  return _.cloneDeep(val);
++}
++function captureRowColStateSnapshot(ctx, sheetId) {
++  var sheetIndex = getSheetIndex(ctx, sheetId);
++  var targetSheet = sheetIndex != null && Array.isArray(ctx.luckysheetfile) ? ctx.luckysheetfile[sheetIndex] : null;
++  var sheetMeta = {};
++  if (targetSheet) {
++    for (var i = 0; i < SHEET_ROWCOL_META_KEYS.length; i += 1) {
++      var key = SHEET_ROWCOL_META_KEYS[i];
++      if (key in targetSheet) {
++        sheetMeta[key] = cloneMetadataValue(targetSheet[key]);
++      }
++    }
++  }
++  var formulas = [];
++  var otherSheets = [];
++  var files = Array.isArray(ctx.luckysheetfile) ? ctx.luckysheetfile : [];
++  for (var sIdx = 0; sIdx < files.length; sIdx += 1) {
++    var s = files[sIdx];
++    if (!s) {
++      continue;
++    }
++    var chain = Array.isArray(s.calcChain) ? s.calcChain : null;
++    if (chain && chain.length > 0 && Array.isArray(s.data)) {
++      var seenCoord = new Set();
++      for (var cIdx = 0; cIdx < chain.length; cIdx += 1) {
++        var entry = chain[cIdx];
++        if (!entry || typeof entry.r !== "number" || typeof entry.c !== "number") {
++          continue;
++        }
++        var coordKey = entry.r + "_" + entry.c;
++        if (seenCoord.has(coordKey)) {
++          continue;
++        }
++        seenCoord.add(coordKey);
++        var rowArr = s.data[entry.r];
++        var cellVal = Array.isArray(rowArr) ? rowArr[entry.c] : undefined;
++        formulas.push({
++          sheetId: s.id,
++          r: entry.r,
++          c: entry.c,
++          cell: cloneCellForUndoSnapshot(cellVal)
++        });
++      }
++    }
++    if (s.id !== sheetId) {
++      var hasOtherMeta = (chain && chain.length > 0) || ("__waeWorkbookMetadata" in s && s.__waeWorkbookMetadata != null);
++      if (hasOtherMeta) {
++        var otherEntry = {
++          sheetId: s.id
++        };
++        if ("calcChain" in s) {
++          otherEntry.calcChain = cloneMetadataValue(s.calcChain);
++        }
++        if ("__waeWorkbookMetadata" in s) {
++          otherEntry.__waeWorkbookMetadata = cloneMetadataValue(s.__waeWorkbookMetadata);
++        }
++        otherSheets.push(otherEntry);
++      }
++    }
++  }
++  var ctxMeta = {
++    config: cloneMetadataValue(ctx.config),
++    filter: cloneMetadataValue(ctx.filter),
++    luckysheet_filter_save: cloneMetadataValue(ctx.luckysheet_filter_save),
++    luckysheet_select_save: cloneMetadataValue(ctx.luckysheet_select_save)
++  };
++  return {
++    sheetMeta: sheetMeta,
++    ctxMeta: ctxMeta,
++    formulas: formulas,
++    otherSheets: otherSheets
++  };
++}
++function extractSparseRowColSlice(data, type, start, count) {
++  var cells = [];
++  if (!Array.isArray(data) || count <= 0) {
++    return {
++      type: type,
++      count: count,
++      colCount: 0,
++      rowCount: 0,
++      cells: cells
++    };
++  }
++  var rowCount = data.length;
++  var colCount = rowCount > 0 && Array.isArray(data[0]) ? data[0].length : 0;
++  if (type === "row") {
++    var endRow = Math.min(rowCount, start + count);
++    for (var r = start; r < endRow; r += 1) {
++      var rowArr = data[r];
++      if (!Array.isArray(rowArr)) {
++        continue;
++      }
++      for (var c = 0; c < rowArr.length; c += 1) {
++        var cell = rowArr[c];
++        if (cell !== null && cell !== undefined) {
++          cells.push({
++            offset: r - start,
++            c: c,
++            v: cloneCellForUndoSnapshot(cell)
++          });
++        }
++      }
++    }
++  } else {
++    var endCol = Math.min(colCount, start + count);
++    for (var r2 = 0; r2 < rowCount; r2 += 1) {
++      var rowArr2 = data[r2];
++      if (!Array.isArray(rowArr2)) {
++        continue;
++      }
++      for (var c2 = start; c2 < endCol; c2 += 1) {
++        var cell2 = rowArr2[c2];
++        if (cell2 !== null && cell2 !== undefined) {
++          cells.push({
++            r: r2,
++            offset: c2 - start,
++            v: cloneCellForUndoSnapshot(cell2)
++          });
++        }
++      }
++    }
++  }
++  return {
++    type: type,
++    count: count,
++    colCount: colCount,
++    rowCount: rowCount,
++    cells: cells
++  };
++}
++function ensureClonedRow(data, clonedRows, r) {
++  if (!Array.isArray(data) || r < 0 || r >= data.length) {
++    return null;
++  }
++  var rowArr = data[r];
++  if (!Array.isArray(rowArr)) {
++    return null;
++  }
++  if (!clonedRows.has(r)) {
++    rowArr = rowArr.slice();
++    data[r] = rowArr;
++    clonedRows.add(r);
++  }
++  return rowArr;
++}
++function prepareMutableContextForRowCol(ctx, sheetId, type) {
++  var nextCtx = Object.assign({}, ctx);
++  var origFiles = Array.isArray(ctx.luckysheetfile) ? ctx.luckysheetfile : [];
++  var nextFiles = origFiles.slice();
++  nextCtx.luckysheetfile = nextFiles;
++  nextCtx.groupValuesRefreshData = Array.isArray(ctx.groupValuesRefreshData) ? ctx.groupValuesRefreshData.slice() : [];
++  for (var sIdx = 0; sIdx < origFiles.length; sIdx += 1) {
++    var origSheet = origFiles[sIdx];
++    if (!origSheet) {
++      continue;
++    }
++    var isTarget = origSheet.id === sheetId;
++    var hasChain = Array.isArray(origSheet.calcChain) && origSheet.calcChain.length > 0;
++    var hasMeta = "__waeWorkbookMetadata" in origSheet && origSheet.__waeWorkbookMetadata != null;
++    if (!isTarget && !hasChain && !hasMeta) {
++      continue;
++    }
++    var nextSheet = Object.assign({}, origSheet);
++    if (isTarget) {
++      for (var mIdx = 0; mIdx < SHEET_ROWCOL_META_KEYS.length; mIdx += 1) {
++        var metaKey = SHEET_ROWCOL_META_KEYS[mIdx];
++        if (metaKey in origSheet && origSheet[metaKey] != null && typeof origSheet[metaKey] === "object") {
++          nextSheet[metaKey] = _.cloneDeep(origSheet[metaKey]);
++        }
++      }
++      if (Array.isArray(origSheet.data)) {
++        var nextData = origSheet.data.slice();
++        var clonedRows = new Set();
++        if (type === "column") {
++          for (var rCol = 0; rCol < nextData.length; rCol += 1) {
++            if (Array.isArray(nextData[rCol])) {
++              nextData[rCol] = nextData[rCol].slice();
++              clonedRows.add(rCol);
++            }
++          }
++        }
++        if (hasChain) {
++          for (var cIdx = 0; cIdx < origSheet.calcChain.length; cIdx += 1) {
++            var fc = origSheet.calcChain[cIdx];
++            if (fc && typeof fc.r === "number" && typeof fc.c === "number") {
++              var fRow = ensureClonedRow(nextData, clonedRows, fc.r);
++              if (fRow && fc.c >= 0 && fc.c < fRow.length && fRow[fc.c] != null) {
++                fRow[fc.c] = cloneCellForUndoSnapshot(fRow[fc.c]);
++              }
++            }
++          }
++        }
++        var mergeMap = nextSheet.config && nextSheet.config.merge;
++        if (mergeMap && typeof mergeMap === "object") {
++          var mergeKeys = Object.keys(mergeMap);
++          for (var mk = 0; mk < mergeKeys.length; mk += 1) {
++            var m = mergeMap[mergeKeys[mk]];
++            if (!m || typeof m.r !== "number" || typeof m.c !== "number") {
++              continue;
++            }
++            var rEnd = m.r + (m.rs || 1);
++            var cEnd = m.c + (m.cs || 1);
++            for (var mr = m.r; mr < rEnd; mr += 1) {
++              var mRow = ensureClonedRow(nextData, clonedRows, mr);
++              if (!mRow) {
++                continue;
++              }
++              for (var mc = m.c; mc < cEnd; mc += 1) {
++                if (mc >= 0 && mc < mRow.length && mRow[mc] != null) {
++                  mRow[mc] = cloneCellForUndoSnapshot(mRow[mc]);
++                }
++              }
++            }
++          }
++        }
++        nextSheet.data = nextData;
++      }
++      if (sheetId === ctx.currentSheetId) {
++        nextCtx.config = nextSheet.config;
++        nextCtx.filter = cloneMetadataValue(ctx.filter);
++        nextCtx.luckysheet_filter_save = cloneMetadataValue(ctx.luckysheet_filter_save);
++        nextCtx.luckysheet_select_save = cloneMetadataValue(ctx.luckysheet_select_save);
++      }
++    } else {
++      if (hasChain) {
++        nextSheet.calcChain = _.cloneDeep(origSheet.calcChain);
++        if (Array.isArray(origSheet.data)) {
++          var otherData = origSheet.data.slice();
++          var otherClonedRows = new Set();
++          for (var oc = 0; oc < origSheet.calcChain.length; oc += 1) {
++            var ofc = origSheet.calcChain[oc];
++            if (ofc && typeof ofc.r === "number" && typeof ofc.c === "number") {
++              var oRow = ensureClonedRow(otherData, otherClonedRows, ofc.r);
++              if (oRow && ofc.c >= 0 && ofc.c < oRow.length && oRow[ofc.c] != null) {
++                oRow[ofc.c] = cloneCellForUndoSnapshot(oRow[ofc.c]);
++              }
++            }
++          }
++          nextSheet.data = otherData;
++        }
++      }
++      if (hasMeta) {
++        nextSheet.__waeWorkbookMetadata = _.cloneDeep(origSheet.__waeWorkbookMetadata);
++      }
++    }
++    nextFiles[sIdx] = nextSheet;
++  }
++  return nextCtx;
++}
++function clearMergeCellsInData(data, clonedRows, mergeMap) {
++  if (!Array.isArray(data) || !mergeMap || typeof mergeMap !== "object") {
++    return;
++  }
++  var keys = Object.keys(mergeMap);
++  for (var i = 0; i < keys.length; i += 1) {
++    var m = mergeMap[keys[i]];
++    if (!m || typeof m.r !== "number" || typeof m.c !== "number") {
++      continue;
++    }
++    var rEnd = m.r + (m.rs || 1);
++    var cEnd = m.c + (m.cs || 1);
++    for (var r = m.r; r < rEnd; r += 1) {
++      var rowArr = ensureClonedRow(data, clonedRows, r);
++      if (!rowArr) {
++        continue;
++      }
++      for (var c = m.c; c < cEnd; c += 1) {
++        if (c < 0 || c >= rowArr.length) {
++          continue;
++        }
++        var cell = rowArr[c];
++        if (cell && typeof cell === "object" && "mc" in cell) {
++          var cellCopy = cloneCellForUndoSnapshot(cell);
++          delete cellCopy.mc;
++          rowArr[c] = Object.keys(cellCopy).length === 0 ? null : cellCopy;
++        }
++      }
++    }
++  }
++}
++function applyMergeCellsToData(data, clonedRows, mergeMap) {
++  if (!Array.isArray(data) || !mergeMap || typeof mergeMap !== "object") {
++    return;
++  }
++  var keys = Object.keys(mergeMap);
++  for (var i = 0; i < keys.length; i += 1) {
++    var m = mergeMap[keys[i]];
++    if (!m || typeof m.r !== "number" || typeof m.c !== "number") {
++      continue;
++    }
++    var rs = m.rs || 1;
++    var cs = m.cs || 1;
++    for (var r = m.r; r < m.r + rs; r += 1) {
++      var rowArr = ensureClonedRow(data, clonedRows, r);
++      if (!rowArr) {
++        continue;
++      }
++      for (var c = m.c; c < m.c + cs; c += 1) {
++        if (c < 0 || c >= rowArr.length) {
++          continue;
++        }
++        var existing = rowArr[c];
++        var cellCopy = existing && typeof existing === "object" ? cloneCellForUndoSnapshot(existing) : {};
++        if (r === m.r && c === m.c) {
++          cellCopy.mc = {
++            r: m.r,
++            c: m.c,
++            rs: rs,
++            cs: cs
++          };
++        } else {
++          cellCopy.mc = {
++            r: m.r,
++            c: m.c
++          };
++        }
++        rowArr[c] = cellCopy;
++      }
++    }
++  }
++}
++function applySemanticRowColTransition(ctx, sem, mode) {
++  var isUndo = mode === "undo";
++  var fromSnap = isUndo ? sem.after : sem.before;
++  var toSnap = isUndo ? sem.before : sem.after;
++  var shouldInsert = (isUndo && sem.kind === "delete") || (!isUndo && sem.kind === "insert");
++  var sliceToInsert = sem.kind === "delete" ? sem.deletedData : sem.insertedData;
++  var type = sem.op.type;
++  var nextCtx = prepareMutableContextForRowCol(ctx, sem.sheetId, type);
++  var sheetIndex = getSheetIndex(nextCtx, sem.sheetId);
++  if (sheetIndex == null || !nextCtx.luckysheetfile[sheetIndex]) {
++    return nextCtx;
++  }
++  var targetSheet = nextCtx.luckysheetfile[sheetIndex];
++  var data = targetSheet.data;
++  if (Array.isArray(data)) {
++    var preClonedRows = new Set();
++    if (type === "column") {
++      for (var ri = 0; ri < data.length; ri += 1) {
++        preClonedRows.add(ri);
++      }
++    }
++    var fromMerge = fromSnap && fromSnap.sheetMeta && fromSnap.sheetMeta.config && fromSnap.sheetMeta.config.merge;
++    clearMergeCellsInData(data, preClonedRows, fromMerge);
++    if (shouldInsert) {
++      if (type === "row") {
++        var colCount = 0;
++        if (sliceToInsert && sliceToInsert.colCount > 0) {
++          colCount = sliceToInsert.colCount;
++        } else if (data.length > 0 && Array.isArray(data[0])) {
++          colCount = data[0].length;
++        }
++        var newRows = new Array(sem.count);
++        for (var nr = 0; nr < sem.count; nr += 1) {
++          newRows[nr] = new Array(colCount).fill(null);
++        }
++        if (sliceToInsert && Array.isArray(sliceToInsert.cells)) {
++          for (var ci = 0; ci < sliceToInsert.cells.length; ci += 1) {
++            var item = sliceToInsert.cells[ci];
++            if (item && item.offset >= 0 && item.offset < sem.count && item.c >= 0 && item.c < colCount) {
++              newRows[item.offset][item.c] = cloneCellForUndoSnapshot(item.v);
++            }
++          }
++        }
++        var spliceArgs = [sem.start, 0];
++        for (var sr = 0; sr < newRows.length; sr += 1) {
++          spliceArgs.push(newRows[sr]);
++        }
++        Array.prototype.splice.apply(data, spliceArgs);
++      } else {
++        var emptyCols = new Array(sem.count).fill(null);
++        for (var cr = 0; cr < data.length; cr += 1) {
++          if (Array.isArray(data[cr])) {
++            Array.prototype.splice.apply(data[cr], [sem.start, 0].concat(emptyCols));
++          }
++        }
++        if (sliceToInsert && Array.isArray(sliceToInsert.cells)) {
++          for (var cj = 0; cj < sliceToInsert.cells.length; cj += 1) {
++            var cItem = sliceToInsert.cells[cj];
++            if (cItem && cItem.r >= 0 && cItem.r < data.length && Array.isArray(data[cItem.r])) {
++              data[cItem.r][sem.start + cItem.offset] = cloneCellForUndoSnapshot(cItem.v);
++            }
++          }
++        }
++      }
++    } else {
++      if (type === "row") {
++        data.splice(sem.start, sem.count);
++      } else {
++        for (var dr = 0; dr < data.length; dr += 1) {
++          if (Array.isArray(data[dr])) {
++            data[dr].splice(sem.start, sem.count);
++          }
++        }
++      }
++    }
++    var postClonedRows = new Set();
++    if (type === "column") {
++      for (var rj = 0; rj < data.length; rj += 1) {
++        postClonedRows.add(rj);
++      }
++    }
++    var toMerge = toSnap && toSnap.sheetMeta && toSnap.sheetMeta.config && toSnap.sheetMeta.config.merge;
++    applyMergeCellsToData(data, postClonedRows, toMerge);
++  }
++  if (toSnap && toSnap.sheetMeta) {
++    for (var mk = 0; mk < SHEET_ROWCOL_META_KEYS.length; mk += 1) {
++      var metaKey = SHEET_ROWCOL_META_KEYS[mk];
++      if (metaKey in toSnap.sheetMeta) {
++        targetSheet[metaKey] = cloneMetadataValue(toSnap.sheetMeta[metaKey]);
++      } else {
++        delete targetSheet[metaKey];
++      }
++    }
++  }
++  if (toSnap && Array.isArray(toSnap.otherSheets)) {
++    for (var os = 0; os < toSnap.otherSheets.length; os += 1) {
++      var otherMeta = toSnap.otherSheets[os];
++      var otherIdx = getSheetIndex(nextCtx, otherMeta.sheetId);
++      if (otherIdx == null || !nextCtx.luckysheetfile[otherIdx]) {
++        continue;
++      }
++      var otherSheet = nextCtx.luckysheetfile[otherIdx];
++      if ("calcChain" in otherMeta) {
++        otherSheet.calcChain = cloneMetadataValue(otherMeta.calcChain);
++      }
++      if ("__waeWorkbookMetadata" in otherMeta) {
++        otherSheet.__waeWorkbookMetadata = cloneMetadataValue(otherMeta.__waeWorkbookMetadata);
++      }
++    }
++  }
++  if (toSnap && Array.isArray(toSnap.formulas)) {
++    var formulaClonedBySheet = new Map();
++    for (var fi = 0; fi < toSnap.formulas.length; fi += 1) {
++      var fEntry = toSnap.formulas[fi];
++      var fSheetIdx = getSheetIndex(nextCtx, fEntry.sheetId);
++      if (fSheetIdx == null || !nextCtx.luckysheetfile[fSheetIdx]) {
++        continue;
++      }
++      var fSheet = nextCtx.luckysheetfile[fSheetIdx];
++      if (!Array.isArray(fSheet.data)) {
++        continue;
++      }
++      var rowSet = formulaClonedBySheet.get(fEntry.sheetId);
++      if (!rowSet) {
++        rowSet = new Set();
++        formulaClonedBySheet.set(fEntry.sheetId, rowSet);
++      }
++      var fRow = ensureClonedRow(fSheet.data, rowSet, fEntry.r);
++      if (fRow && fEntry.c >= 0 && fEntry.c < fRow.length) {
++        fRow[fEntry.c] = cloneCellForUndoSnapshot(fEntry.cell);
++      }
++    }
++  }
++  if (sem.sheetId === nextCtx.currentSheetId && toSnap && toSnap.ctxMeta) {
++    nextCtx.config = targetSheet.config || cloneMetadataValue(toSnap.ctxMeta.config);
++    nextCtx.filter = cloneMetadataValue(toSnap.ctxMeta.filter);
++    nextCtx.luckysheet_filter_save = cloneMetadataValue(toSnap.ctxMeta.luckysheet_filter_save);
++    nextCtx.luckysheet_select_save = cloneMetadataValue(toSnap.ctxMeta.luckysheet_select_save);
++  }
++  if (nextCtx.formulaCache) {
++    nextCtx.formulaCache.cellTextToIndexList = {};
++    nextCtx.formulaCache.formulaCellInfoMap = null;
++    nextCtx.formulaCache.reverseDepIndex = null;
++  }
++  return nextCtx;
++}
++function buildSemanticEmitPatches(ctx, sem, mode) {
++  var snap = mode === "undo" ? sem.before : sem.after;
++  var sheetIdx = getSheetIndex(ctx, sem.sheetId);
++  var patches = [];
++  if (sheetIdx != null && snap && snap.sheetMeta) {
++    if ("config" in snap.sheetMeta) {
++      patches.push({
++        op: "replace",
++        path: ["luckysheetfile", sheetIdx, "config"],
++        value: snap.sheetMeta.config
++      });
++    }
++    if ("calcChain" in snap.sheetMeta) {
++      patches.push({
++        op: "replace",
++        path: ["luckysheetfile", sheetIdx, "calcChain"],
++        value: snap.sheetMeta.calcChain
++      });
++    }
++  }
++  if (snap && Array.isArray(snap.formulas)) {
++    for (var i = 0; i < snap.formulas.length; i += 1) {
++      var fEntry = snap.formulas[i];
++      var fSheetIdx = getSheetIndex(ctx, fEntry.sheetId);
++      if (fSheetIdx != null && fEntry.cell != null) {
++        patches.push({
++          op: "replace",
++          path: ["luckysheetfile", fSheetIdx, "data", fEntry.r, fEntry.c],
++          value: fEntry.cell
++        });
++      }
++    }
++  }
++  return patches;
 +}
 +function pushUndoHistoryEntry(undoList, entry) {
 +  if (!Array.isArray(undoList)) {
@@ -832,7 +1480,7 @@ index c4486a2..67979fa 100644
      originalData = _ref.data,
      props = _objectWithoutProperties(_ref, _excluded);
    var globalCache = useRef({
-@@ -10834,6 +11265,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -10834,6 +11895,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      _useState6 = _slicedToArray(_useState5, 2),
      calInfo = _useState6[0],
      setCalInfo = _useState6[1];
@@ -844,7 +1492,7 @@ index c4486a2..67979fa 100644
    var mergedSettings = useMemo(function () {
      return _.assign(_.cloneDeep(defaultSettings), props);
    }, _toConsumableArray(_.values(props)));
-@@ -10881,10 +11317,10 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -10881,10 +11947,10 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
    }, []);
    var emitOp = useCallback(function (ctx, patches, options) {
      var undo = arguments.length > 3 && arguments[3] !== undefined ? arguments[3] : false;
@@ -857,7 +1505,116 @@ index c4486a2..67979fa 100644
    function reduceUndoList(ctx, ctxBefore) {
      var sheetsId = ctx.luckysheetfile.map(function (sheet) {
        return sheet.id;
-@@ -10983,11 +11419,12 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -10929,13 +11995,13 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+   function dataToCelldata(data) {
+     var cellData = [];
+     for (var row = 0; row < (data === null || data === void 0 ? void 0 : data.length); row += 1) {
+-      for (var col = 0; col < ((_data$row = data[row]) === null || _data$row === void 0 ? void 0 : _data$row.length); col += 1) {
+-        var _data$row;
+-        if (data[row][col] !== null) {
++      var _data$row = data[row];
++      for (var col = 0; col < (_data$row === null || _data$row === void 0 ? void 0 : _data$row.length); col += 1) {
++        if (_data$row[col] !== null && _data$row[col] !== undefined) {
+           cellData.push({
+             r: row,
+             c: col,
+-            v: data[row][col]
++            v: _data$row[col]
+           });
+         }
+       }
+@@ -10945,6 +12011,77 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+   var setContextWithProduce = useCallback(function (recipe) {
+     var options = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : {};
+     setContext(function (ctx_) {
++      var semanticOpKind = null;
++      var semanticOpData = null;
++      if (!options.noHistory) {
++        if (options.insertRowColOp && (options.insertRowColOp.type === "row" || options.insertRowColOp.type === "column")) {
++          semanticOpKind = "insert";
++          semanticOpData = options.insertRowColOp;
++        } else if (options.deleteRowColOp && (options.deleteRowColOp.type === "row" || options.deleteRowColOp.type === "column")) {
++          semanticOpKind = "delete";
++          semanticOpData = options.deleteRowColOp;
++        }
++      }
++      if (semanticOpKind && semanticOpData) {
++        var semSheetId = semanticOpData.id != null ? semanticOpData.id : ctx_.currentSheetId;
++        var semSheetIdx = getSheetIndex(ctx_, semSheetId);
++        var semSheetBefore = semSheetIdx != null && Array.isArray(ctx_.luckysheetfile) ? ctx_.luckysheetfile[semSheetIdx] : null;
++        if (semSheetBefore && Array.isArray(semSheetBefore.data)) {
++          var beforeRowCount = semSheetBefore.data.length;
++          var beforeColCount = beforeRowCount > 0 && Array.isArray(semSheetBefore.data[0]) ? semSheetBefore.data[0].length : 0;
++          var beforeSnap = captureRowColStateSnapshot(ctx_, semSheetId);
++          var deletedSlice = null;
++          if (semanticOpKind === "delete") {
++            var delCount = semanticOpData.end - semanticOpData.start + 1;
++            deletedSlice = extractSparseRowColSlice(semSheetBefore.data, semanticOpData.type, semanticOpData.start, delCount);
++          }
++          var nextCtx = prepareMutableContextForRowCol(ctx_, semSheetId, semanticOpData.type);
++          concatProducer(recipe, triggerGroupValuesRefresh)(nextCtx);
++          var semSheetAfter = nextCtx.luckysheetfile[semSheetIdx];
++          var afterRowCount = semSheetAfter && Array.isArray(semSheetAfter.data) ? semSheetAfter.data.length : beforeRowCount;
++          var afterColCount = afterRowCount > 0 && Array.isArray(semSheetAfter.data[0]) ? semSheetAfter.data[0].length : beforeColCount;
++          var deltaCount = 0;
++          if (semanticOpKind === "insert") {
++            deltaCount = semanticOpData.type === "row" ? afterRowCount - beforeRowCount : afterColCount - beforeColCount;
++          } else {
++            deltaCount = semanticOpData.type === "row" ? beforeRowCount - afterRowCount : beforeColCount - afterColCount;
++          }
++          if (deltaCount > 0) {
++            options.id = ctx_.currentSheetId;
++            var startPos = semanticOpData.start;
++            if (semanticOpKind === "insert") {
++              startPos = semanticOpData.direction === "rightbottom" ? semanticOpData.index + 1 : semanticOpData.index;
++            }
++            var insertedSlice = semanticOpKind === "insert" ? extractSparseRowColSlice(semSheetAfter.data, semanticOpData.type, startPos, deltaCount) : null;
++            var afterSnap = captureRowColStateSnapshot(nextCtx, semSheetId);
++            var semanticRowCol = {
++              kind: semanticOpKind,
++              sheetId: semSheetId,
++              op: Object.assign({}, semanticOpData, {
++                id: semSheetId
++              }),
++              start: startPos,
++              count: deltaCount,
++              insertedData: insertedSlice,
++              deletedData: deletedSlice,
++              before: beforeSnap,
++              after: afterSnap
++            };
++            pushUndoHistoryEntry(globalCache.current.undoList, {
++              patches: [],
++              inversePatches: [],
++              options: options,
++              semanticRowCol: semanticRowCol
++            });
++            trimBoundedUndoList(globalCache.current.undoList);
++            globalCache.current.redoList = [];
++            if (onOp && (!shouldEmitOp || shouldEmitOp())) {
++              emitOp(nextCtx, buildSemanticEmitPatches(nextCtx, semanticRowCol, "redo"), options);
++            }
++          }
++          return nextCtx;
++        }
++      }
+       var _produceWithPatches = produceWithPatches(ctx_, concatProducer(recipe, triggerGroupValuesRefresh)),
+         _produceWithPatches2 = _slicedToArray(_produceWithPatches, 3),
+         result = _produceWithPatches2[0],
+@@ -10968,11 +12105,8 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+               options.deletedSheet = {
+                 id: options.deleteSheetOp.id,
+                 index: index,
+-                value: _.cloneDeep(ctx_.luckysheetfile[index])
++                value: cloneSheetSnapshotForUndo(ctx_.luckysheetfile[index], 0, dataToCelldata)
+               };
+-              options.deletedSheet.value.celldata = dataToCelldata(options.deletedSheet.value.data);
+-              delete options.deletedSheet.value.data;
+-              options.deletedSheet.value.status = 0;
+               filteredInversePatches = [{
+                 op: "add",
+                 path: ["luckysheetfile", 0],
+@@ -10983,11 +12117,12 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
              options.addSheet = {};
              options.addSheet.id = result.luckysheetfile[result.luckysheetfile.length - 1].id;
            }
@@ -871,8 +1628,45 @@ index c4486a2..67979fa 100644
            globalCache.current.redoList = [];
            emitOp(result, filteredPatches, options);
          }
-@@ -11039,7 +11476,16 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
-           delete inversedOptions.addSheet.value.data;
+@@ -10999,11 +12134,23 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+       }
+       return result;
+     });
+-  }, [emitOp]);
++  }, [emitOp, onOp, shouldEmitOp]);
+   var handleUndo = useCallback(function () {
+     var history = globalCache.current.undoList.pop();
+     if (history) {
+       setContext(function (ctx_) {
++        if (history.semanticRowCol) {
++          var semNewContext = applySemanticRowColTransition(ctx_, history.semanticRowCol, "undo");
++          globalCache.current.redoList.push(history);
++          var semInversedOptions = inverseRowColOptions(history.options);
++          if (semInversedOptions && semInversedOptions.insertRowColOp) {
++            semInversedOptions.restoreDeletedCells = true;
++          }
++          if (onOp && (!shouldEmitOp || shouldEmitOp())) {
++            emitOp(semNewContext, buildSemanticEmitPatches(semNewContext, history.semanticRowCol, "undo"), semInversedOptions, true);
++          }
++          return semNewContext;
++        }
+         var _history$options, _history$options3, _history$options4, _history$options5, _history$options6;
+         if ((_history$options = history.options) === null || _history$options === void 0 ? void 0 : _history$options.deleteSheetOp) {
+           var _history$options$dele, _history$options$dele2;
+@@ -11028,35 +12175,60 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+           inversedOptions.restoreDeletedCells = true;
+         }
+         if ((_history$options3 = history.options) === null || _history$options3 === void 0 ? void 0 : _history$options3.addSheetOp) {
+-          var _inversedOptions$addS;
+           var index = getSheetIndex(ctx_, history.options.addSheet.id);
+           inversedOptions.addSheet = {
+             id: history.options.addSheet.id,
+             index: index,
+-            value: _.cloneDeep(ctx_.luckysheetfile[index])
++            value: cloneSheetSnapshotForUndo(ctx_.luckysheetfile[index], undefined, dataToCelldata)
+           };
+-          inversedOptions.addSheet.value.celldata = dataToCelldata((_inversedOptions$addS = inversedOptions.addSheet.value) === null || _inversedOptions$addS === void 0 ? void 0 : _inversedOptions$addS.data);
+-          delete inversedOptions.addSheet.value.data;
          }
          emitOp(newContext, history.inversePatches, inversedOptions, true);
 -        if (((_history$options4 = history.options) === null || _history$options4 === void 0 ? void 0 : _history$options4.deleteRowColOp) || ((_history$options5 = history.options) === null || _history$options5 === void 0 ? void 0 : _history$options5.insertRowColOp) || ((_history$options6 = history.options) === null || _history$options6 === void 0 ? void 0 : _history$options6.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "undo");
@@ -889,8 +1683,21 @@ index c4486a2..67979fa 100644
          return newContext;
        });
      }
-@@ -11050,9 +11496,19 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+-  }, [emitOp]);
++  }, [emitOp, onOp, shouldEmitOp]);
+   var handleRedo = useCallback(function () {
+     var history = globalCache.current.redoList.pop();
+     if (history) {
        setContext(function (ctx_) {
++        if (history.semanticRowCol) {
++          var semNewContext = applySemanticRowColTransition(ctx_, history.semanticRowCol, "redo");
++          pushUndoHistoryEntry(globalCache.current.undoList, history);
++          trimBoundedUndoList(globalCache.current.undoList);
++          if (onOp && (!shouldEmitOp || shouldEmitOp())) {
++            emitOp(semNewContext, buildSemanticEmitPatches(semNewContext, history.semanticRowCol, "redo"), history.options);
++          }
++          return semNewContext;
++        }
          var _history$options7, _history$options8, _history$options9;
          var newContext = applyPatches(ctx_, history.patches);
 -        globalCache.current.undoList.push(history);
@@ -911,7 +1718,12 @@ index c4486a2..67979fa 100644
          return newContext;
        });
      }
-@@ -11089,12 +11545,23 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+-  }, [emitOp]);
++  }, [emitOp, onOp, shouldEmitOp]);
+   useEffect(function () {
+     if (context.luckysheet_select_save != null) {
+       var _mergedSettings$hooks, _mergedSettings$hooks2;
+@@ -11089,12 +12261,23 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
            ensureSheetIndex(draftData, mergedSettings.generateSheetId);
          });
          draftCtx.luckysheetfile = newData;
@@ -936,7 +1748,7 @@ index c4486a2..67979fa 100644
          });
        }
        if (mergedSettings.devicePixelRatio > 0) {
-@@ -11127,17 +11594,21 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11127,17 +12310,21 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
        if (_.isEmpty(draftCtx.luckysheet_select_save) && !_.isEmpty(sheet.luckysheet_select_save)) {
          draftCtx.luckysheet_select_save = sheet.luckysheet_select_save;
        }
@@ -961,7 +1773,7 @@ index c4486a2..67979fa 100644
            }];
          }
        }
-@@ -11208,31 +11679,139 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11208,31 +12395,139 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
        if (!clipboardData) {
          clipboardData = window.clipboardData;
        }
@@ -1122,7 +1934,7 @@ index c4486a2..67979fa 100644
          } catch (err) {
            console.error(err);
          }
-@@ -11249,7 +11828,66 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11249,7 +12544,66 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      };
    }, [onPaste]);
    useImperativeHandle(ref, function () {
@@ -1190,7 +2002,7 @@ index c4486a2..67979fa 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11279,9 +11917,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11279,9 +12633,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React.createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,
@@ -1205,7 +2017,7 @@ index c4486a2..67979fa 100644
      onClose: onMoreToolbarItemsClose
    }, moreToolbarItems)), !_.isEmpty(context.contextMenu) && (/*#__PURE__*/React.createElement("div", {
 diff --git a/node_modules/@fortune-sheet/react/dist/index.js b/node_modules/@fortune-sheet/react/dist/index.js
-index e404551..3ec41fe 100644
+index e404551..ae1e1bd 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.js
 @@ -1058,7 +1058,7 @@ var InputBox = function InputBox() {
@@ -1800,7 +2612,62 @@ index e404551..3ec41fe 100644
          draftCtx.contextMenu = {};
        });
        hideDialog();
-@@ -10691,24 +10945,32 @@ var SheetListItem = function SheetListItem(_ref) {
+@@ -9865,15 +10119,52 @@ function generateAPIs(context, setContext, handleUndo, handleRedo, settings, cel
+     insertRowOrColumn: function insertRowOrColumn(type, index, count) {
+       var direction = arguments.length > 3 && arguments[3] !== undefined ? arguments[3] : "rightbottom";
+       var options = arguments.length > 4 && arguments[4] !== undefined ? arguments[4] : {};
++      var targetSheetId = options && options.id != null ? options.id : context.currentSheetId;
++      if ((options == null || options.id == null) && options && options.order != null && Array.isArray(context.luckysheetfile)) {
++        var matchedSheet = context.luckysheetfile.find(function (s) {
++          return s && s.order === options.order;
++        });
++        if (matchedSheet && matchedSheet.id != null) {
++          targetSheetId = matchedSheet.id;
++        }
++      }
++      var setCtxOpts = {};
++      if ((type === "row" || type === "column") && typeof index === "number" && typeof count === "number" && (direction === "lefttop" || direction === "rightbottom") && targetSheetId != null) {
++        setCtxOpts.insertRowColOp = {
++          type: type,
++          index: index,
++          count: count,
++          direction: direction,
++          id: targetSheetId
++        };
++      }
+       return setContext(function (draftCtx) {
+         return core.api.insertRowOrColumn(draftCtx, type, index, count, direction, options);
+-      });
++      }, setCtxOpts);
+     },
+     deleteRowOrColumn: function deleteRowOrColumn(type, start, end) {
+       var options = arguments.length > 3 && arguments[3] !== undefined ? arguments[3] : {};
++      var targetSheetId = options && options.id != null ? options.id : context.currentSheetId;
++      if ((options == null || options.id == null) && options && options.order != null && Array.isArray(context.luckysheetfile)) {
++        var matchedSheet = context.luckysheetfile.find(function (s) {
++          return s && s.order === options.order;
++        });
++        if (matchedSheet && matchedSheet.id != null) {
++          targetSheetId = matchedSheet.id;
++        }
++      }
++      var setCtxOpts = {};
++      if ((type === "row" || type === "column") && typeof start === "number" && typeof end === "number" && targetSheetId != null) {
++        setCtxOpts.deleteRowColOp = {
++          type: type,
++          start: start,
++          end: end,
++          id: targetSheetId
++        };
++      }
+       return setContext(function (draftCtx) {
+         return core.api.deleteRowOrColumn(draftCtx, type, start, end, options);
+-      });
++      }, setCtxOpts);
+     },
+     hideRowOrColumn: function hideRowOrColumn(rowOrColInfo, type) {
+       return setContext(function (draftCtx) {
+@@ -10691,24 +10982,32 @@ var SheetListItem = function SheetListItem(_ref) {
      setContext = _useContext.setContext,
      refs = _useContext.refs;
    var containerRef = React.useRef(null);
@@ -1837,7 +2704,7 @@ index e404551..3ec41fe 100644
    return /*#__PURE__*/React__default['default'].createElement("div", {
      className: "fortune-sheet-list-item",
      key: sheet.id,
-@@ -10777,7 +11039,31 @@ var SheetList = function SheetList() {
+@@ -10777,7 +11076,31 @@ var SheetList = function SheetList() {
    }));
  };
  
@@ -1870,7 +2737,7 @@ index e404551..3ec41fe 100644
  produce.enablePatches();
  var triggerGroupValuesRefresh = function triggerGroupValuesRefresh(ctx) {
    if (ctx.groupValuesRefreshData.length > 0) {
-@@ -10794,10 +11080,155 @@ var concatProducer = function concatProducer() {
+@@ -10794,10 +11117,748 @@ var concatProducer = function concatProducer() {
      });
    };
  };
@@ -1902,7 +2769,7 @@ index e404551..3ec41fe 100644
 +  }
 +  return UNDO_HISTORY_BUDGETS.high;
 +}
-+function estimateHistoryValueBytes(value, depth) {
++function estimateHistoryValueBytes(value, depth, seen) {
 +  if (value == null) {
 +    return 8;
 +  }
@@ -1912,6 +2779,12 @@ index e404551..3ec41fe 100644
 +  }
 +  if (valueType === "number" || valueType === "boolean") {
 +    return 16;
++  }
++  if (valueType === "object" && seen) {
++    if (seen.has(value)) {
++      return 8;
++    }
++    seen.add(value);
 +  }
 +  if (depth >= 3) {
 +    return 64;
@@ -1924,7 +2797,7 @@ index e404551..3ec41fe 100644
 +    var sampleCount = Math.min(len, 16);
 +    var sampleSum = 0;
 +    for (var i = 0; i < sampleCount; i += 1) {
-+      sampleSum += estimateHistoryValueBytes(value[i], depth + 1);
++      sampleSum += estimateHistoryValueBytes(value[i], depth + 1, seen);
 +    }
 +    return 48 + Math.round(sampleSum / sampleCount * len);
 +  }
@@ -1934,7 +2807,7 @@ index e404551..3ec41fe 100644
 +    var objSum = 48;
 +    for (var k = 0; k < keyLimit; k += 1) {
 +      var key = keys[k];
-+      objSum += 24 + key.length * 2 + estimateHistoryValueBytes(value[key], depth + 1);
++      objSum += 24 + key.length * 2 + estimateHistoryValueBytes(value[key], depth + 1, seen);
 +    }
 +    if (keys.length > keyLimit) {
 +      objSum += (keys.length - keyLimit) * 64;
@@ -1943,7 +2816,7 @@ index e404551..3ec41fe 100644
 +  }
 +  return 32;
 +}
-+function estimateHistoryPatchListBytes(patchList) {
++function estimateHistoryPatchListBytes(patchList, seen) {
 +  if (!Array.isArray(patchList) || patchList.length === 0) {
 +    return 0;
 +  }
@@ -1958,7 +2831,7 @@ index e404551..3ec41fe 100644
 +      bytes += patch.path.length * 24;
 +    }
 +    if ("value" in patch) {
-+      bytes += estimateHistoryValueBytes(patch.value, 0);
++      bytes += estimateHistoryValueBytes(patch.value, 0, seen);
 +    }
 +  }
 +  return bytes;
@@ -1970,9 +2843,13 @@ index e404551..3ec41fe 100644
 +  if (typeof entry._estimatedBytes === "number" && Number.isFinite(entry._estimatedBytes) && entry._estimatedBytes > 0) {
 +    return entry._estimatedBytes;
 +  }
++  var seen = typeof WeakSet === "function" ? new WeakSet() : null;
 +  var bytes = 256;
 +  var deletedSheetValue = entry.options && entry.options.deletedSheet && entry.options.deletedSheet.value;
 +  if (deletedSheetValue) {
++    if (seen) {
++      seen.add(deletedSheetValue);
++    }
 +    bytes += 2048;
 +    if (Array.isArray(deletedSheetValue.celldata)) {
 +      bytes += deletedSheetValue.celldata.length * 160;
@@ -1982,18 +2859,601 @@ index e404551..3ec41fe 100644
 +      bytes += rows * cols * 48;
 +    }
 +    if (deletedSheetValue.images) {
-+      bytes += estimateHistoryValueBytes(deletedSheetValue.images, 0);
++      bytes += estimateHistoryValueBytes(deletedSheetValue.images, 0, seen);
 +    }
 +    if (Array.isArray(deletedSheetValue.calcChain)) {
 +      bytes += deletedSheetValue.calcChain.length * 96;
 +    }
 +  }
-+  bytes += estimateHistoryPatchListBytes(entry.patches);
++  if (entry.semanticRowCol) {
++    bytes += estimateHistoryValueBytes(entry.semanticRowCol, 0, seen);
++  }
++  bytes += estimateHistoryPatchListBytes(entry.patches, seen);
 +  if (!deletedSheetValue) {
-+    bytes += estimateHistoryPatchListBytes(entry.inversePatches);
++    bytes += estimateHistoryPatchListBytes(entry.inversePatches, seen);
 +  }
 +  entry._estimatedBytes = bytes;
 +  return bytes;
++}
++var SHEET_ROWCOL_META_KEYS = ["config", "calcChain", "filter", "filter_select", "frozen", "luckysheet_conditionformat_save", "luckysheet_alternateformat_save", "dataVerification", "hyperlink", "luckysheet_select_save", "row", "column", "__waeWorkbookMetadata"];
++function cloneCellForUndoSnapshot(cell) {
++  if (cell == null || typeof cell !== "object") {
++    return cell;
++  }
++  var copy = Object.assign({}, cell);
++  if (cell.ct && typeof cell.ct === "object") {
++    var ctCopy = Object.assign({}, cell.ct);
++    if (Array.isArray(cell.ct.s)) {
++      var runs = new Array(cell.ct.s.length);
++      for (var i = 0; i < cell.ct.s.length; i += 1) {
++        var run = cell.ct.s[i];
++        runs[i] = run && typeof run === "object" ? Object.assign({}, run) : run;
++      }
++      ctCopy.s = runs;
++    }
++    copy.ct = ctCopy;
++  }
++  if (cell.mc && typeof cell.mc === "object") {
++    copy.mc = Object.assign({}, cell.mc);
++  }
++  if (cell.ps && typeof cell.ps === "object") {
++    copy.ps = Object.assign({}, cell.ps);
++  }
++  if (cell.hl && typeof cell.hl === "object") {
++    copy.hl = Object.assign({}, cell.hl);
++  }
++  return copy;
++}
++function cloneSheetSnapshotForUndo(sheet, statusOverride, dataToCelldataFn) {
++  if (!sheet || typeof sheet !== "object") {
++    return sheet;
++  }
++  var snapshot = {};
++  var keys = Object.keys(sheet);
++  for (var i = 0; i < keys.length; i += 1) {
++    var key = keys[i];
++    if (key === "data" || key === "celldata") {
++      continue;
++    }
++    var val = sheet[key];
++    if (val != null && typeof val === "object") {
++      snapshot[key] = ___default['default'].cloneDeep(val);
++    } else {
++      snapshot[key] = val;
++    }
++  }
++  if (Array.isArray(sheet.data)) {
++    snapshot.celldata = dataToCelldataFn(sheet.data);
++  } else if (Array.isArray(sheet.celldata)) {
++    var clonedCelldata = new Array(sheet.celldata.length);
++    for (var k = 0; k < sheet.celldata.length; k += 1) {
++      var item = sheet.celldata[k];
++      if (item && typeof item === "object") {
++        clonedCelldata[k] = {
++          r: item.r,
++          c: item.c,
++          v: item.v
++        };
++      } else {
++        clonedCelldata[k] = item;
++      }
++    }
++    snapshot.celldata = clonedCelldata;
++  } else {
++    snapshot.celldata = [];
++  }
++  if (statusOverride !== undefined) {
++    snapshot.status = statusOverride;
++  }
++  return snapshot;
++}
++function cloneMetadataValue(val) {
++  if (val == null || typeof val !== "object") {
++    return val;
++  }
++  return ___default['default'].cloneDeep(val);
++}
++function captureRowColStateSnapshot(ctx, sheetId) {
++  var sheetIndex = core.getSheetIndex(ctx, sheetId);
++  var targetSheet = sheetIndex != null && Array.isArray(ctx.luckysheetfile) ? ctx.luckysheetfile[sheetIndex] : null;
++  var sheetMeta = {};
++  if (targetSheet) {
++    for (var i = 0; i < SHEET_ROWCOL_META_KEYS.length; i += 1) {
++      var key = SHEET_ROWCOL_META_KEYS[i];
++      if (key in targetSheet) {
++        sheetMeta[key] = cloneMetadataValue(targetSheet[key]);
++      }
++    }
++  }
++  var formulas = [];
++  var otherSheets = [];
++  var files = Array.isArray(ctx.luckysheetfile) ? ctx.luckysheetfile : [];
++  for (var sIdx = 0; sIdx < files.length; sIdx += 1) {
++    var s = files[sIdx];
++    if (!s) {
++      continue;
++    }
++    var chain = Array.isArray(s.calcChain) ? s.calcChain : null;
++    if (chain && chain.length > 0 && Array.isArray(s.data)) {
++      var seenCoord = new Set();
++      for (var cIdx = 0; cIdx < chain.length; cIdx += 1) {
++        var entry = chain[cIdx];
++        if (!entry || typeof entry.r !== "number" || typeof entry.c !== "number") {
++          continue;
++        }
++        var coordKey = entry.r + "_" + entry.c;
++        if (seenCoord.has(coordKey)) {
++          continue;
++        }
++        seenCoord.add(coordKey);
++        var rowArr = s.data[entry.r];
++        var cellVal = Array.isArray(rowArr) ? rowArr[entry.c] : undefined;
++        formulas.push({
++          sheetId: s.id,
++          r: entry.r,
++          c: entry.c,
++          cell: cloneCellForUndoSnapshot(cellVal)
++        });
++      }
++    }
++    if (s.id !== sheetId) {
++      var hasOtherMeta = (chain && chain.length > 0) || ("__waeWorkbookMetadata" in s && s.__waeWorkbookMetadata != null);
++      if (hasOtherMeta) {
++        var otherEntry = {
++          sheetId: s.id
++        };
++        if ("calcChain" in s) {
++          otherEntry.calcChain = cloneMetadataValue(s.calcChain);
++        }
++        if ("__waeWorkbookMetadata" in s) {
++          otherEntry.__waeWorkbookMetadata = cloneMetadataValue(s.__waeWorkbookMetadata);
++        }
++        otherSheets.push(otherEntry);
++      }
++    }
++  }
++  var ctxMeta = {
++    config: cloneMetadataValue(ctx.config),
++    filter: cloneMetadataValue(ctx.filter),
++    luckysheet_filter_save: cloneMetadataValue(ctx.luckysheet_filter_save),
++    luckysheet_select_save: cloneMetadataValue(ctx.luckysheet_select_save)
++  };
++  return {
++    sheetMeta: sheetMeta,
++    ctxMeta: ctxMeta,
++    formulas: formulas,
++    otherSheets: otherSheets
++  };
++}
++function extractSparseRowColSlice(data, type, start, count) {
++  var cells = [];
++  if (!Array.isArray(data) || count <= 0) {
++    return {
++      type: type,
++      count: count,
++      colCount: 0,
++      rowCount: 0,
++      cells: cells
++    };
++  }
++  var rowCount = data.length;
++  var colCount = rowCount > 0 && Array.isArray(data[0]) ? data[0].length : 0;
++  if (type === "row") {
++    var endRow = Math.min(rowCount, start + count);
++    for (var r = start; r < endRow; r += 1) {
++      var rowArr = data[r];
++      if (!Array.isArray(rowArr)) {
++        continue;
++      }
++      for (var c = 0; c < rowArr.length; c += 1) {
++        var cell = rowArr[c];
++        if (cell !== null && cell !== undefined) {
++          cells.push({
++            offset: r - start,
++            c: c,
++            v: cloneCellForUndoSnapshot(cell)
++          });
++        }
++      }
++    }
++  } else {
++    var endCol = Math.min(colCount, start + count);
++    for (var r2 = 0; r2 < rowCount; r2 += 1) {
++      var rowArr2 = data[r2];
++      if (!Array.isArray(rowArr2)) {
++        continue;
++      }
++      for (var c2 = start; c2 < endCol; c2 += 1) {
++        var cell2 = rowArr2[c2];
++        if (cell2 !== null && cell2 !== undefined) {
++          cells.push({
++            r: r2,
++            offset: c2 - start,
++            v: cloneCellForUndoSnapshot(cell2)
++          });
++        }
++      }
++    }
++  }
++  return {
++    type: type,
++    count: count,
++    colCount: colCount,
++    rowCount: rowCount,
++    cells: cells
++  };
++}
++function ensureClonedRow(data, clonedRows, r) {
++  if (!Array.isArray(data) || r < 0 || r >= data.length) {
++    return null;
++  }
++  var rowArr = data[r];
++  if (!Array.isArray(rowArr)) {
++    return null;
++  }
++  if (!clonedRows.has(r)) {
++    rowArr = rowArr.slice();
++    data[r] = rowArr;
++    clonedRows.add(r);
++  }
++  return rowArr;
++}
++function prepareMutableContextForRowCol(ctx, sheetId, type) {
++  var nextCtx = Object.assign({}, ctx);
++  var origFiles = Array.isArray(ctx.luckysheetfile) ? ctx.luckysheetfile : [];
++  var nextFiles = origFiles.slice();
++  nextCtx.luckysheetfile = nextFiles;
++  nextCtx.groupValuesRefreshData = Array.isArray(ctx.groupValuesRefreshData) ? ctx.groupValuesRefreshData.slice() : [];
++  for (var sIdx = 0; sIdx < origFiles.length; sIdx += 1) {
++    var origSheet = origFiles[sIdx];
++    if (!origSheet) {
++      continue;
++    }
++    var isTarget = origSheet.id === sheetId;
++    var hasChain = Array.isArray(origSheet.calcChain) && origSheet.calcChain.length > 0;
++    var hasMeta = "__waeWorkbookMetadata" in origSheet && origSheet.__waeWorkbookMetadata != null;
++    if (!isTarget && !hasChain && !hasMeta) {
++      continue;
++    }
++    var nextSheet = Object.assign({}, origSheet);
++    if (isTarget) {
++      for (var mIdx = 0; mIdx < SHEET_ROWCOL_META_KEYS.length; mIdx += 1) {
++        var metaKey = SHEET_ROWCOL_META_KEYS[mIdx];
++        if (metaKey in origSheet && origSheet[metaKey] != null && typeof origSheet[metaKey] === "object") {
++          nextSheet[metaKey] = ___default['default'].cloneDeep(origSheet[metaKey]);
++        }
++      }
++      if (Array.isArray(origSheet.data)) {
++        var nextData = origSheet.data.slice();
++        var clonedRows = new Set();
++        if (type === "column") {
++          for (var rCol = 0; rCol < nextData.length; rCol += 1) {
++            if (Array.isArray(nextData[rCol])) {
++              nextData[rCol] = nextData[rCol].slice();
++              clonedRows.add(rCol);
++            }
++          }
++        }
++        if (hasChain) {
++          for (var cIdx = 0; cIdx < origSheet.calcChain.length; cIdx += 1) {
++            var fc = origSheet.calcChain[cIdx];
++            if (fc && typeof fc.r === "number" && typeof fc.c === "number") {
++              var fRow = ensureClonedRow(nextData, clonedRows, fc.r);
++              if (fRow && fc.c >= 0 && fc.c < fRow.length && fRow[fc.c] != null) {
++                fRow[fc.c] = cloneCellForUndoSnapshot(fRow[fc.c]);
++              }
++            }
++          }
++        }
++        var mergeMap = nextSheet.config && nextSheet.config.merge;
++        if (mergeMap && typeof mergeMap === "object") {
++          var mergeKeys = Object.keys(mergeMap);
++          for (var mk = 0; mk < mergeKeys.length; mk += 1) {
++            var m = mergeMap[mergeKeys[mk]];
++            if (!m || typeof m.r !== "number" || typeof m.c !== "number") {
++              continue;
++            }
++            var rEnd = m.r + (m.rs || 1);
++            var cEnd = m.c + (m.cs || 1);
++            for (var mr = m.r; mr < rEnd; mr += 1) {
++              var mRow = ensureClonedRow(nextData, clonedRows, mr);
++              if (!mRow) {
++                continue;
++              }
++              for (var mc = m.c; mc < cEnd; mc += 1) {
++                if (mc >= 0 && mc < mRow.length && mRow[mc] != null) {
++                  mRow[mc] = cloneCellForUndoSnapshot(mRow[mc]);
++                }
++              }
++            }
++          }
++        }
++        nextSheet.data = nextData;
++      }
++      if (sheetId === ctx.currentSheetId) {
++        nextCtx.config = nextSheet.config;
++        nextCtx.filter = cloneMetadataValue(ctx.filter);
++        nextCtx.luckysheet_filter_save = cloneMetadataValue(ctx.luckysheet_filter_save);
++        nextCtx.luckysheet_select_save = cloneMetadataValue(ctx.luckysheet_select_save);
++      }
++    } else {
++      if (hasChain) {
++        nextSheet.calcChain = ___default['default'].cloneDeep(origSheet.calcChain);
++        if (Array.isArray(origSheet.data)) {
++          var otherData = origSheet.data.slice();
++          var otherClonedRows = new Set();
++          for (var oc = 0; oc < origSheet.calcChain.length; oc += 1) {
++            var ofc = origSheet.calcChain[oc];
++            if (ofc && typeof ofc.r === "number" && typeof ofc.c === "number") {
++              var oRow = ensureClonedRow(otherData, otherClonedRows, ofc.r);
++              if (oRow && ofc.c >= 0 && ofc.c < oRow.length && oRow[ofc.c] != null) {
++                oRow[ofc.c] = cloneCellForUndoSnapshot(oRow[ofc.c]);
++              }
++            }
++          }
++          nextSheet.data = otherData;
++        }
++      }
++      if (hasMeta) {
++        nextSheet.__waeWorkbookMetadata = ___default['default'].cloneDeep(origSheet.__waeWorkbookMetadata);
++      }
++    }
++    nextFiles[sIdx] = nextSheet;
++  }
++  return nextCtx;
++}
++function clearMergeCellsInData(data, clonedRows, mergeMap) {
++  if (!Array.isArray(data) || !mergeMap || typeof mergeMap !== "object") {
++    return;
++  }
++  var keys = Object.keys(mergeMap);
++  for (var i = 0; i < keys.length; i += 1) {
++    var m = mergeMap[keys[i]];
++    if (!m || typeof m.r !== "number" || typeof m.c !== "number") {
++      continue;
++    }
++    var rEnd = m.r + (m.rs || 1);
++    var cEnd = m.c + (m.cs || 1);
++    for (var r = m.r; r < rEnd; r += 1) {
++      var rowArr = ensureClonedRow(data, clonedRows, r);
++      if (!rowArr) {
++        continue;
++      }
++      for (var c = m.c; c < cEnd; c += 1) {
++        if (c < 0 || c >= rowArr.length) {
++          continue;
++        }
++        var cell = rowArr[c];
++        if (cell && typeof cell === "object" && "mc" in cell) {
++          var cellCopy = cloneCellForUndoSnapshot(cell);
++          delete cellCopy.mc;
++          rowArr[c] = Object.keys(cellCopy).length === 0 ? null : cellCopy;
++        }
++      }
++    }
++  }
++}
++function applyMergeCellsToData(data, clonedRows, mergeMap) {
++  if (!Array.isArray(data) || !mergeMap || typeof mergeMap !== "object") {
++    return;
++  }
++  var keys = Object.keys(mergeMap);
++  for (var i = 0; i < keys.length; i += 1) {
++    var m = mergeMap[keys[i]];
++    if (!m || typeof m.r !== "number" || typeof m.c !== "number") {
++      continue;
++    }
++    var rs = m.rs || 1;
++    var cs = m.cs || 1;
++    for (var r = m.r; r < m.r + rs; r += 1) {
++      var rowArr = ensureClonedRow(data, clonedRows, r);
++      if (!rowArr) {
++        continue;
++      }
++      for (var c = m.c; c < m.c + cs; c += 1) {
++        if (c < 0 || c >= rowArr.length) {
++          continue;
++        }
++        var existing = rowArr[c];
++        var cellCopy = existing && typeof existing === "object" ? cloneCellForUndoSnapshot(existing) : {};
++        if (r === m.r && c === m.c) {
++          cellCopy.mc = {
++            r: m.r,
++            c: m.c,
++            rs: rs,
++            cs: cs
++          };
++        } else {
++          cellCopy.mc = {
++            r: m.r,
++            c: m.c
++          };
++        }
++        rowArr[c] = cellCopy;
++      }
++    }
++  }
++}
++function applySemanticRowColTransition(ctx, sem, mode) {
++  var isUndo = mode === "undo";
++  var fromSnap = isUndo ? sem.after : sem.before;
++  var toSnap = isUndo ? sem.before : sem.after;
++  var shouldInsert = (isUndo && sem.kind === "delete") || (!isUndo && sem.kind === "insert");
++  var sliceToInsert = sem.kind === "delete" ? sem.deletedData : sem.insertedData;
++  var type = sem.op.type;
++  var nextCtx = prepareMutableContextForRowCol(ctx, sem.sheetId, type);
++  var sheetIndex = core.getSheetIndex(nextCtx, sem.sheetId);
++  if (sheetIndex == null || !nextCtx.luckysheetfile[sheetIndex]) {
++    return nextCtx;
++  }
++  var targetSheet = nextCtx.luckysheetfile[sheetIndex];
++  var data = targetSheet.data;
++  if (Array.isArray(data)) {
++    var preClonedRows = new Set();
++    if (type === "column") {
++      for (var ri = 0; ri < data.length; ri += 1) {
++        preClonedRows.add(ri);
++      }
++    }
++    var fromMerge = fromSnap && fromSnap.sheetMeta && fromSnap.sheetMeta.config && fromSnap.sheetMeta.config.merge;
++    clearMergeCellsInData(data, preClonedRows, fromMerge);
++    if (shouldInsert) {
++      if (type === "row") {
++        var colCount = 0;
++        if (sliceToInsert && sliceToInsert.colCount > 0) {
++          colCount = sliceToInsert.colCount;
++        } else if (data.length > 0 && Array.isArray(data[0])) {
++          colCount = data[0].length;
++        }
++        var newRows = new Array(sem.count);
++        for (var nr = 0; nr < sem.count; nr += 1) {
++          newRows[nr] = new Array(colCount).fill(null);
++        }
++        if (sliceToInsert && Array.isArray(sliceToInsert.cells)) {
++          for (var ci = 0; ci < sliceToInsert.cells.length; ci += 1) {
++            var item = sliceToInsert.cells[ci];
++            if (item && item.offset >= 0 && item.offset < sem.count && item.c >= 0 && item.c < colCount) {
++              newRows[item.offset][item.c] = cloneCellForUndoSnapshot(item.v);
++            }
++          }
++        }
++        var spliceArgs = [sem.start, 0];
++        for (var sr = 0; sr < newRows.length; sr += 1) {
++          spliceArgs.push(newRows[sr]);
++        }
++        Array.prototype.splice.apply(data, spliceArgs);
++      } else {
++        var emptyCols = new Array(sem.count).fill(null);
++        for (var cr = 0; cr < data.length; cr += 1) {
++          if (Array.isArray(data[cr])) {
++            Array.prototype.splice.apply(data[cr], [sem.start, 0].concat(emptyCols));
++          }
++        }
++        if (sliceToInsert && Array.isArray(sliceToInsert.cells)) {
++          for (var cj = 0; cj < sliceToInsert.cells.length; cj += 1) {
++            var cItem = sliceToInsert.cells[cj];
++            if (cItem && cItem.r >= 0 && cItem.r < data.length && Array.isArray(data[cItem.r])) {
++              data[cItem.r][sem.start + cItem.offset] = cloneCellForUndoSnapshot(cItem.v);
++            }
++          }
++        }
++      }
++    } else {
++      if (type === "row") {
++        data.splice(sem.start, sem.count);
++      } else {
++        for (var dr = 0; dr < data.length; dr += 1) {
++          if (Array.isArray(data[dr])) {
++            data[dr].splice(sem.start, sem.count);
++          }
++        }
++      }
++    }
++    var postClonedRows = new Set();
++    if (type === "column") {
++      for (var rj = 0; rj < data.length; rj += 1) {
++        postClonedRows.add(rj);
++      }
++    }
++    var toMerge = toSnap && toSnap.sheetMeta && toSnap.sheetMeta.config && toSnap.sheetMeta.config.merge;
++    applyMergeCellsToData(data, postClonedRows, toMerge);
++  }
++  if (toSnap && toSnap.sheetMeta) {
++    for (var mk = 0; mk < SHEET_ROWCOL_META_KEYS.length; mk += 1) {
++      var metaKey = SHEET_ROWCOL_META_KEYS[mk];
++      if (metaKey in toSnap.sheetMeta) {
++        targetSheet[metaKey] = cloneMetadataValue(toSnap.sheetMeta[metaKey]);
++      } else {
++        delete targetSheet[metaKey];
++      }
++    }
++  }
++  if (toSnap && Array.isArray(toSnap.otherSheets)) {
++    for (var os = 0; os < toSnap.otherSheets.length; os += 1) {
++      var otherMeta = toSnap.otherSheets[os];
++      var otherIdx = core.getSheetIndex(nextCtx, otherMeta.sheetId);
++      if (otherIdx == null || !nextCtx.luckysheetfile[otherIdx]) {
++        continue;
++      }
++      var otherSheet = nextCtx.luckysheetfile[otherIdx];
++      if ("calcChain" in otherMeta) {
++        otherSheet.calcChain = cloneMetadataValue(otherMeta.calcChain);
++      }
++      if ("__waeWorkbookMetadata" in otherMeta) {
++        otherSheet.__waeWorkbookMetadata = cloneMetadataValue(otherMeta.__waeWorkbookMetadata);
++      }
++    }
++  }
++  if (toSnap && Array.isArray(toSnap.formulas)) {
++    var formulaClonedBySheet = new Map();
++    for (var fi = 0; fi < toSnap.formulas.length; fi += 1) {
++      var fEntry = toSnap.formulas[fi];
++      var fSheetIdx = core.getSheetIndex(nextCtx, fEntry.sheetId);
++      if (fSheetIdx == null || !nextCtx.luckysheetfile[fSheetIdx]) {
++        continue;
++      }
++      var fSheet = nextCtx.luckysheetfile[fSheetIdx];
++      if (!Array.isArray(fSheet.data)) {
++        continue;
++      }
++      var rowSet = formulaClonedBySheet.get(fEntry.sheetId);
++      if (!rowSet) {
++        rowSet = new Set();
++        formulaClonedBySheet.set(fEntry.sheetId, rowSet);
++      }
++      var fRow = ensureClonedRow(fSheet.data, rowSet, fEntry.r);
++      if (fRow && fEntry.c >= 0 && fEntry.c < fRow.length) {
++        fRow[fEntry.c] = cloneCellForUndoSnapshot(fEntry.cell);
++      }
++    }
++  }
++  if (sem.sheetId === nextCtx.currentSheetId && toSnap && toSnap.ctxMeta) {
++    nextCtx.config = targetSheet.config || cloneMetadataValue(toSnap.ctxMeta.config);
++    nextCtx.filter = cloneMetadataValue(toSnap.ctxMeta.filter);
++    nextCtx.luckysheet_filter_save = cloneMetadataValue(toSnap.ctxMeta.luckysheet_filter_save);
++    nextCtx.luckysheet_select_save = cloneMetadataValue(toSnap.ctxMeta.luckysheet_select_save);
++  }
++  if (nextCtx.formulaCache) {
++    nextCtx.formulaCache.cellTextToIndexList = {};
++    nextCtx.formulaCache.formulaCellInfoMap = null;
++    nextCtx.formulaCache.reverseDepIndex = null;
++  }
++  return nextCtx;
++}
++function buildSemanticEmitPatches(ctx, sem, mode) {
++  var snap = mode === "undo" ? sem.before : sem.after;
++  var sheetIdx = core.getSheetIndex(ctx, sem.sheetId);
++  var patches = [];
++  if (sheetIdx != null && snap && snap.sheetMeta) {
++    if ("config" in snap.sheetMeta) {
++      patches.push({
++        op: "replace",
++        path: ["luckysheetfile", sheetIdx, "config"],
++        value: snap.sheetMeta.config
++      });
++    }
++    if ("calcChain" in snap.sheetMeta) {
++      patches.push({
++        op: "replace",
++        path: ["luckysheetfile", sheetIdx, "calcChain"],
++        value: snap.sheetMeta.calcChain
++      });
++    }
++  }
++  if (snap && Array.isArray(snap.formulas)) {
++    for (var i = 0; i < snap.formulas.length; i += 1) {
++      var fEntry = snap.formulas[i];
++      var fSheetIdx = core.getSheetIndex(ctx, fEntry.sheetId);
++      if (fSheetIdx != null && fEntry.cell != null) {
++        patches.push({
++          op: "replace",
++          path: ["luckysheetfile", fSheetIdx, "data", fEntry.r, fEntry.c],
++          value: fEntry.cell
++        });
++      }
++    }
++  }
++  return patches;
 +}
 +function pushUndoHistoryEntry(undoList, entry) {
 +  if (!Array.isArray(undoList)) {
@@ -2026,7 +3486,7 @@ index e404551..3ec41fe 100644
      originalData = _ref.data,
      props = _objectWithoutProperties(_ref, _excluded);
    var globalCache = React.useRef({
-@@ -10845,6 +11276,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -10845,6 +11906,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      _useState6 = _slicedToArray(_useState5, 2),
      calInfo = _useState6[0],
      setCalInfo = _useState6[1];
@@ -2038,7 +3498,7 @@ index e404551..3ec41fe 100644
    var mergedSettings = React.useMemo(function () {
      return ___default['default'].assign(___default['default'].cloneDeep(core.defaultSettings), props);
    }, _toConsumableArray(___default['default'].values(props)));
-@@ -10892,10 +11328,10 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -10892,10 +11958,10 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
    }, []);
    var emitOp = React.useCallback(function (ctx, patches, options) {
      var undo = arguments.length > 3 && arguments[3] !== undefined ? arguments[3] : false;
@@ -2051,7 +3511,116 @@ index e404551..3ec41fe 100644
    function reduceUndoList(ctx, ctxBefore) {
      var sheetsId = ctx.luckysheetfile.map(function (sheet) {
        return sheet.id;
-@@ -10994,11 +11430,12 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -10940,13 +12006,13 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+   function dataToCelldata(data) {
+     var cellData = [];
+     for (var row = 0; row < (data === null || data === void 0 ? void 0 : data.length); row += 1) {
+-      for (var col = 0; col < ((_data$row = data[row]) === null || _data$row === void 0 ? void 0 : _data$row.length); col += 1) {
+-        var _data$row;
+-        if (data[row][col] !== null) {
++      var _data$row = data[row];
++      for (var col = 0; col < (_data$row === null || _data$row === void 0 ? void 0 : _data$row.length); col += 1) {
++        if (_data$row[col] !== null && _data$row[col] !== undefined) {
+           cellData.push({
+             r: row,
+             c: col,
+-            v: data[row][col]
++            v: _data$row[col]
+           });
+         }
+       }
+@@ -10956,6 +12022,77 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+   var setContextWithProduce = React.useCallback(function (recipe) {
+     var options = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : {};
+     setContext(function (ctx_) {
++      var semanticOpKind = null;
++      var semanticOpData = null;
++      if (!options.noHistory) {
++        if (options.insertRowColOp && (options.insertRowColOp.type === "row" || options.insertRowColOp.type === "column")) {
++          semanticOpKind = "insert";
++          semanticOpData = options.insertRowColOp;
++        } else if (options.deleteRowColOp && (options.deleteRowColOp.type === "row" || options.deleteRowColOp.type === "column")) {
++          semanticOpKind = "delete";
++          semanticOpData = options.deleteRowColOp;
++        }
++      }
++      if (semanticOpKind && semanticOpData) {
++        var semSheetId = semanticOpData.id != null ? semanticOpData.id : ctx_.currentSheetId;
++        var semSheetIdx = core.getSheetIndex(ctx_, semSheetId);
++        var semSheetBefore = semSheetIdx != null && Array.isArray(ctx_.luckysheetfile) ? ctx_.luckysheetfile[semSheetIdx] : null;
++        if (semSheetBefore && Array.isArray(semSheetBefore.data)) {
++          var beforeRowCount = semSheetBefore.data.length;
++          var beforeColCount = beforeRowCount > 0 && Array.isArray(semSheetBefore.data[0]) ? semSheetBefore.data[0].length : 0;
++          var beforeSnap = captureRowColStateSnapshot(ctx_, semSheetId);
++          var deletedSlice = null;
++          if (semanticOpKind === "delete") {
++            var delCount = semanticOpData.end - semanticOpData.start + 1;
++            deletedSlice = extractSparseRowColSlice(semSheetBefore.data, semanticOpData.type, semanticOpData.start, delCount);
++          }
++          var nextCtx = prepareMutableContextForRowCol(ctx_, semSheetId, semanticOpData.type);
++          concatProducer(recipe, triggerGroupValuesRefresh)(nextCtx);
++          var semSheetAfter = nextCtx.luckysheetfile[semSheetIdx];
++          var afterRowCount = semSheetAfter && Array.isArray(semSheetAfter.data) ? semSheetAfter.data.length : beforeRowCount;
++          var afterColCount = afterRowCount > 0 && Array.isArray(semSheetAfter.data[0]) ? semSheetAfter.data[0].length : beforeColCount;
++          var deltaCount = 0;
++          if (semanticOpKind === "insert") {
++            deltaCount = semanticOpData.type === "row" ? afterRowCount - beforeRowCount : afterColCount - beforeColCount;
++          } else {
++            deltaCount = semanticOpData.type === "row" ? beforeRowCount - afterRowCount : beforeColCount - afterColCount;
++          }
++          if (deltaCount > 0) {
++            options.id = ctx_.currentSheetId;
++            var startPos = semanticOpData.start;
++            if (semanticOpKind === "insert") {
++              startPos = semanticOpData.direction === "rightbottom" ? semanticOpData.index + 1 : semanticOpData.index;
++            }
++            var insertedSlice = semanticOpKind === "insert" ? extractSparseRowColSlice(semSheetAfter.data, semanticOpData.type, startPos, deltaCount) : null;
++            var afterSnap = captureRowColStateSnapshot(nextCtx, semSheetId);
++            var semanticRowCol = {
++              kind: semanticOpKind,
++              sheetId: semSheetId,
++              op: Object.assign({}, semanticOpData, {
++                id: semSheetId
++              }),
++              start: startPos,
++              count: deltaCount,
++              insertedData: insertedSlice,
++              deletedData: deletedSlice,
++              before: beforeSnap,
++              after: afterSnap
++            };
++            pushUndoHistoryEntry(globalCache.current.undoList, {
++              patches: [],
++              inversePatches: [],
++              options: options,
++              semanticRowCol: semanticRowCol
++            });
++            trimBoundedUndoList(globalCache.current.undoList);
++            globalCache.current.redoList = [];
++            if (onOp && (!shouldEmitOp || shouldEmitOp())) {
++              emitOp(nextCtx, buildSemanticEmitPatches(nextCtx, semanticRowCol, "redo"), options);
++            }
++          }
++          return nextCtx;
++        }
++      }
+       var _produceWithPatches = produce.produceWithPatches(ctx_, concatProducer(recipe, triggerGroupValuesRefresh)),
+         _produceWithPatches2 = _slicedToArray(_produceWithPatches, 3),
+         result = _produceWithPatches2[0],
+@@ -10979,11 +12116,8 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+               options.deletedSheet = {
+                 id: options.deleteSheetOp.id,
+                 index: index,
+-                value: ___default['default'].cloneDeep(ctx_.luckysheetfile[index])
++                value: cloneSheetSnapshotForUndo(ctx_.luckysheetfile[index], 0, dataToCelldata)
+               };
+-              options.deletedSheet.value.celldata = dataToCelldata(options.deletedSheet.value.data);
+-              delete options.deletedSheet.value.data;
+-              options.deletedSheet.value.status = 0;
+               filteredInversePatches = [{
+                 op: "add",
+                 path: ["luckysheetfile", 0],
+@@ -10994,11 +12128,12 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
              options.addSheet = {};
              options.addSheet.id = result.luckysheetfile[result.luckysheetfile.length - 1].id;
            }
@@ -2065,8 +3634,45 @@ index e404551..3ec41fe 100644
            globalCache.current.redoList = [];
            emitOp(result, filteredPatches, options);
          }
-@@ -11050,7 +11487,16 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
-           delete inversedOptions.addSheet.value.data;
+@@ -11010,11 +12145,23 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+       }
+       return result;
+     });
+-  }, [emitOp]);
++  }, [emitOp, onOp, shouldEmitOp]);
+   var handleUndo = React.useCallback(function () {
+     var history = globalCache.current.undoList.pop();
+     if (history) {
+       setContext(function (ctx_) {
++        if (history.semanticRowCol) {
++          var semNewContext = applySemanticRowColTransition(ctx_, history.semanticRowCol, "undo");
++          globalCache.current.redoList.push(history);
++          var semInversedOptions = core.inverseRowColOptions(history.options);
++          if (semInversedOptions && semInversedOptions.insertRowColOp) {
++            semInversedOptions.restoreDeletedCells = true;
++          }
++          if (onOp && (!shouldEmitOp || shouldEmitOp())) {
++            emitOp(semNewContext, buildSemanticEmitPatches(semNewContext, history.semanticRowCol, "undo"), semInversedOptions, true);
++          }
++          return semNewContext;
++        }
+         var _history$options, _history$options3, _history$options4, _history$options5, _history$options6;
+         if ((_history$options = history.options) === null || _history$options === void 0 ? void 0 : _history$options.deleteSheetOp) {
+           var _history$options$dele, _history$options$dele2;
+@@ -11039,35 +12186,60 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+           inversedOptions.restoreDeletedCells = true;
+         }
+         if ((_history$options3 = history.options) === null || _history$options3 === void 0 ? void 0 : _history$options3.addSheetOp) {
+-          var _inversedOptions$addS;
+           var index = core.getSheetIndex(ctx_, history.options.addSheet.id);
+           inversedOptions.addSheet = {
+             id: history.options.addSheet.id,
+             index: index,
+-            value: ___default['default'].cloneDeep(ctx_.luckysheetfile[index])
++            value: cloneSheetSnapshotForUndo(ctx_.luckysheetfile[index], undefined, dataToCelldata)
+           };
+-          inversedOptions.addSheet.value.celldata = dataToCelldata((_inversedOptions$addS = inversedOptions.addSheet.value) === null || _inversedOptions$addS === void 0 ? void 0 : _inversedOptions$addS.data);
+-          delete inversedOptions.addSheet.value.data;
          }
          emitOp(newContext, history.inversePatches, inversedOptions, true);
 -        if (((_history$options4 = history.options) === null || _history$options4 === void 0 ? void 0 : _history$options4.deleteRowColOp) || ((_history$options5 = history.options) === null || _history$options5 === void 0 ? void 0 : _history$options5.insertRowColOp) || ((_history$options6 = history.options) === null || _history$options6 === void 0 ? void 0 : _history$options6.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "undo");
@@ -2083,8 +3689,21 @@ index e404551..3ec41fe 100644
          return newContext;
        });
      }
-@@ -11061,9 +11507,19 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+-  }, [emitOp]);
++  }, [emitOp, onOp, shouldEmitOp]);
+   var handleRedo = React.useCallback(function () {
+     var history = globalCache.current.redoList.pop();
+     if (history) {
        setContext(function (ctx_) {
++        if (history.semanticRowCol) {
++          var semNewContext = applySemanticRowColTransition(ctx_, history.semanticRowCol, "redo");
++          pushUndoHistoryEntry(globalCache.current.undoList, history);
++          trimBoundedUndoList(globalCache.current.undoList);
++          if (onOp && (!shouldEmitOp || shouldEmitOp())) {
++            emitOp(semNewContext, buildSemanticEmitPatches(semNewContext, history.semanticRowCol, "redo"), history.options);
++          }
++          return semNewContext;
++        }
          var _history$options7, _history$options8, _history$options9;
          var newContext = produce.applyPatches(ctx_, history.patches);
 -        globalCache.current.undoList.push(history);
@@ -2105,7 +3724,12 @@ index e404551..3ec41fe 100644
          return newContext;
        });
      }
-@@ -11100,12 +11556,23 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+-  }, [emitOp]);
++  }, [emitOp, onOp, shouldEmitOp]);
+   React.useEffect(function () {
+     if (context.luckysheet_select_save != null) {
+       var _mergedSettings$hooks, _mergedSettings$hooks2;
+@@ -11100,12 +12272,23 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
            core.ensureSheetIndex(draftData, mergedSettings.generateSheetId);
          });
          draftCtx.luckysheetfile = newData;
@@ -2130,7 +3754,7 @@ index e404551..3ec41fe 100644
          });
        }
        if (mergedSettings.devicePixelRatio > 0) {
-@@ -11138,17 +11605,21 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11138,17 +12321,21 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
        if (___default['default'].isEmpty(draftCtx.luckysheet_select_save) && !___default['default'].isEmpty(sheet.luckysheet_select_save)) {
          draftCtx.luckysheet_select_save = sheet.luckysheet_select_save;
        }
@@ -2155,7 +3779,7 @@ index e404551..3ec41fe 100644
            }];
          }
        }
-@@ -11219,31 +11690,139 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11219,31 +12406,139 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
        if (!clipboardData) {
          clipboardData = window.clipboardData;
        }
@@ -2316,7 +3940,7 @@ index e404551..3ec41fe 100644
          } catch (err) {
            console.error(err);
          }
-@@ -11260,7 +11839,66 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11260,7 +12555,66 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      };
    }, [onPaste]);
    React.useImperativeHandle(ref, function () {
@@ -2384,7 +4008,7 @@ index e404551..3ec41fe 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = core.getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11290,9 +11928,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11290,9 +12644,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React__default['default'].createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,

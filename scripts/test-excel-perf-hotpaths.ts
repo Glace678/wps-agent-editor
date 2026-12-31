@@ -1524,6 +1524,417 @@ test('@fortune-sheet/react Sheet reuses Canvas instance via tableCanvasRef acros
   }
 })
 
+interface ExtractedReactUndoHelpers {
+  estimateHistoryEntryBytes: (entry: Record<string, unknown>) => number
+  pushUndoHistoryEntry: (undoList: Array<Record<string, unknown>>, entry: Record<string, unknown>) => void
+  trimBoundedUndoList: (undoList: Array<Record<string, unknown>>) => void
+  cloneSheetSnapshotForUndo: (
+    sheet: Record<string, unknown>,
+    statusOverride: number | undefined,
+    dataToCelldataFn: (data: Array<Array<unknown>>) => Array<{ r: number; c: number; v: unknown }>,
+  ) => Record<string, unknown>
+  captureRowColStateSnapshot: (ctx: unknown, sheetId: string) => Record<string, unknown>
+  extractSparseRowColSlice: (
+    data: Array<Array<unknown>>,
+    type: string,
+    start: number,
+    count: number,
+  ) => Record<string, unknown>
+  prepareMutableContextForRowCol: (ctx: unknown, sheetId: string, type: string) => Record<string, unknown>
+  applySemanticRowColTransition: (
+    ctx: unknown,
+    sem: Record<string, unknown>,
+    mode: 'undo' | 'redo',
+  ) => Record<string, unknown>
+}
+
+function loadReactUndoHelpers(
+  rel: string,
+  lodashImpl: Record<string, unknown>,
+): ExtractedReactUndoHelpers {
+  const src = read(rel)
+  const startIdx = src.indexOf('var MAX_UNDO_STEPS = 100;')
+  const endIdx = src.indexOf('var Workbook = ')
+  assert.ok(startIdx >= 0 && endIdx > startIdx, `${rel}: undo helper block not found`)
+  const block = src.slice(startIdx, endIdx)
+  const sandbox: Record<string, unknown> = {
+    _: lodashImpl,
+    ___default: { default: lodashImpl },
+    getSheetIndex: coreEsm.getSheetIndex,
+    groupValuesRefresh: coreEsm.groupValuesRefresh,
+    core: coreEsm,
+    enablePatches: () => {},
+    produce: { enablePatches: () => {} },
+    Set,
+    Map,
+    WeakSet,
+    Array,
+    Object,
+    Number,
+    Math,
+    navigator: undefined,
+  }
+  vm.runInNewContext(
+    `${block}\nthis.exported = { estimateHistoryEntryBytes, pushUndoHistoryEntry, trimBoundedUndoList, cloneSheetSnapshotForUndo, captureRowColStateSnapshot, extractSparseRowColSlice, prepareMutableContextForRowCol, applySemanticRowColTransition };`,
+    sandbox,
+  )
+  return sandbox.exported as ExtractedReactUndoHelpers
+}
+
+function localDataToCelldata(data: Array<Array<unknown>>): Array<{ r: number; c: number; v: unknown }> {
+  const out: Array<{ r: number; c: number; v: unknown }> = []
+  for (let r = 0; r < data.length; r += 1) {
+    const row = data[r]
+    if (!Array.isArray(row)) {
+      continue
+    }
+    for (let c = 0; c < row.length; c += 1) {
+      if (row[c] !== null && row[c] !== undefined) {
+        out.push({ r, c, v: row[c] })
+      }
+    }
+  }
+  return out
+}
+
+test('@fortune-sheet/react ESM and CJS estimateHistoryEntryBytes deduplicates shared object references via WeakSet', () => {
+  const lodash = require('lodash') as Record<string, unknown>
+  for (const rel of [
+    'node_modules/@fortune-sheet/react/dist/index.esm.js',
+    'node_modules/@fortune-sheet/react/dist/index.js',
+  ]) {
+    const src = read(rel)
+    assert.match(src, /var seen = typeof WeakSet === "function" \? new WeakSet\(\) : null;/)
+    const helpers = loadReactUndoHelpers(rel, lodash)
+
+    const sharedRows = Array.from({ length: 400 }, (_, r) =>
+      Array.from({ length: 12 }, (_, c) => ({
+        v: r * 12 + c,
+        m: String(r * 12 + c),
+        ct: { fa: 'General', t: 'n' },
+      })),
+    )
+    const forwardPatches = sharedRows.map((row, idx) => ({
+      op: 'replace',
+      path: ['luckysheetfile', 0, 'data', idx],
+      value: row,
+    }))
+    const inversePatches = sharedRows.map((row, idx) => ({
+      op: 'replace',
+      path: ['luckysheetfile', 0, 'data', idx],
+      value: row,
+    }))
+
+    const forwardOnlyBytes = helpers.estimateHistoryEntryBytes({
+      patches: forwardPatches,
+      inversePatches: [],
+    })
+    const combinedBytes = helpers.estimateHistoryEntryBytes({
+      patches: forwardPatches,
+      inversePatches,
+    })
+    // Inverse patches reference the exact same 400 row arrays, so dedup must avoid doubling the estimate.
+    assert.ok(
+      combinedBytes < forwardOnlyBytes * 1.15,
+      `${rel}: shared refs across patches/inversePatches must not double-count (forward=${forwardOnlyBytes}, combined=${combinedBytes})`,
+    )
+    assert.ok(
+      combinedBytes < 8 * 1024 * 1024,
+      `${rel}: deduplicated estimate (${combinedBytes}) must stay well below 8 MiB low-memory budget`,
+    )
+  }
+})
+
+test('@fortune-sheet/react ESM and CJS semantic row/col undo/redo preserves undo stack and restores cells, merges, borders, and formulas on 10,000x12 sheet', () => {
+  const lodash = require('lodash') as Record<string, unknown>
+  const defaultFactor = Number(process.env.WAE_STRUCTURAL_CONCURRENCY || '1') > 1 ? 2.5 : 1
+  const perfFactor = Math.max(1, Number(process.env.WAE_PERF_BUDGET_FACTOR || String(defaultFactor)))
+
+  for (const rel of [
+    'node_modules/@fortune-sheet/react/dist/index.esm.js',
+    'node_modules/@fortune-sheet/react/dist/index.js',
+  ]) {
+    const helpers = loadReactUndoHelpers(rel, lodash)
+
+    const rows = 10000
+    const cols = 12
+    const s1Data: Array<Array<Record<string, unknown> | null>> = Array.from({ length: rows }, (_, r) =>
+      Array.from({ length: cols }, (_, c) => ({
+        v: r * cols + c,
+        m: String(r * cols + c),
+        ct: { fa: 'General', t: 'n' },
+      })),
+    )
+    s1Data[0][0] = { v: 10, m: '10', ct: { fa: 'General', t: 'n' } }
+    s1Data[1][0] = { v: 20, m: '20', ct: { fa: 'General', t: 'n' } }
+    s1Data[2][0] = { v: 30, m: '30', f: '=SUM(A1:A2)', ct: { fa: 'General', t: 'n' } }
+    // Merged region at (4, 0) spanning 2x2
+    s1Data[4][0] = { v: 'MergeHead', m: 'MergeHead', mc: { r: 4, c: 0, rs: 2, cs: 2 } }
+    s1Data[4][1] = { mc: { r: 4, c: 0 } }
+    s1Data[5][0] = { mc: { r: 4, c: 0 } }
+    s1Data[5][1] = { mc: { r: 4, c: 0 } }
+
+    const s2Data: Array<Array<Record<string, unknown> | null>> = [
+      [{ v: 20, m: '20', f: '=Sheet1!A1*2', ct: { fa: 'General', t: 'n' } }, null],
+    ]
+
+    const ctx = coreEsm.defaultContext({} as Parameters<typeof coreEsm.defaultContext>[0]) as unknown as Record<string, unknown>
+    ctx.currentSheetId = 's1'
+    ctx.allowEdit = true
+    ctx.formulaCache = new coreEsm.FormulaCache()
+    ctx.groupValuesRefreshData = []
+    const s1Config = {
+      merge: { '4_0': { r: 4, c: 0, rs: 2, cs: 2 } },
+      borderInfo: [
+        { rangeType: 'cell', value: { row_index: 4, col_index: 0, t: { style: 1, color: '#000000' } } },
+      ],
+      rowlen: { 0: 28, 4: 44 },
+    }
+    ctx.config = s1Config
+    ctx.luckysheetfile = [
+      {
+        id: 's1',
+        name: 'Sheet1',
+        status: 1,
+        order: 0,
+        row: rows,
+        column: cols,
+        data: s1Data,
+        config: s1Config,
+        calcChain: [{ r: 2, c: 0, id: 's1', func: [true, 30, '=SUM(A1:A2)'] }],
+      },
+      {
+        id: 's2',
+        name: 'Sheet2',
+        status: 0,
+        order: 1,
+        row: 1,
+        column: 2,
+        data: s2Data,
+        config: {},
+        calcChain: [{ r: 0, c: 0, id: 's2', func: [true, 20, '=Sheet1!A1*2'] }],
+      },
+    ]
+    coreEsm.setFormulaCellInfoMap(ctx as never, (ctx.luckysheetfile as Array<{ calcChain: unknown }>[0]).calcChain as never, s1Data as never)
+    coreEsm.setFormulaCellInfoMap(ctx as never, (ctx.luckysheetfile as Array<{ calcChain: unknown }>[1]).calcChain as never, s2Data as never)
+
+    const undoList: Array<Record<string, unknown>> = []
+    for (let i = 0; i < 5; i += 1) {
+      helpers.pushUndoHistoryEntry(undoList, {
+        patches: [{ op: 'replace', path: ['luckysheetfile', 0, 'data', 10 + i, 0], value: { v: i } }],
+        inversePatches: [{ op: 'replace', path: ['luckysheetfile', 0, 'data', 10 + i, 0], value: { v: i - 1 } }],
+        options: { id: 's1' },
+      })
+    }
+    assert.equal(undoList.length, 5)
+
+    // 1. Insert 1 row at row 0 (lefttop)
+    const insertOp = { type: 'row', index: 0, count: 1, direction: 'lefttop', id: 's1' }
+    const tInsert0 = performance.now()
+    const beforeInsert = helpers.captureRowColStateSnapshot(ctx, 's1')
+    const afterInsertCtx = helpers.prepareMutableContextForRowCol(ctx, 's1', 'row')
+    coreEsm.insertRowCol(afterInsertCtx as never, insertOp as never)
+    const filesAfterInsert = afterInsertCtx.luckysheetfile as Array<{
+      data: Array<Array<Record<string, unknown> | null>>
+      config: { merge: Record<string, { r: number; c: number; rs: number; cs: number }>; borderInfo: Array<{ value: { row_index: number } }>; rowlen: Record<string, number> }
+      calcChain: Array<{ r: number; c: number; func?: unknown[] }>
+    }>
+    const insertedSlice = helpers.extractSparseRowColSlice(filesAfterInsert[0].data, 'row', 0, 1)
+    const afterInsert = helpers.captureRowColStateSnapshot(afterInsertCtx, 's1')
+    const insertSem: Record<string, unknown> = {
+      kind: 'insert',
+      sheetId: 's1',
+      op: insertOp,
+      start: 0,
+      count: 1,
+      insertedData: insertedSlice,
+      deletedData: null,
+      before: beforeInsert,
+      after: afterInsert,
+    }
+    const insertEntry: Record<string, unknown> = {
+      patches: [],
+      inversePatches: [],
+      options: { insertRowColOp: insertOp, id: 's1' },
+      semanticRowCol: insertSem,
+    }
+    helpers.pushUndoHistoryEntry(undoList, insertEntry)
+    helpers.trimBoundedUndoList(undoList)
+    const insertMs = performance.now() - tInsert0
+
+    assert.equal(undoList.length, 6, `${rel}: inserting row 0 must preserve all 5 prior undo entries`)
+    assert.ok(
+      (insertEntry._estimatedBytes as number) < 256 * 1024,
+      `${rel}: semantic insert entry must be compact (got ${String(insertEntry._estimatedBytes)} bytes)`,
+    )
+    assert.ok(
+      insertMs < 25 * perfFactor,
+      `${rel}: semantic insert row 0 on 10,000x12 took ${insertMs.toFixed(2)}ms (budget ${(25 * perfFactor).toFixed(1)}ms)`,
+    )
+    assert.equal(filesAfterInsert[0].data.length, 10001)
+    assert.equal(filesAfterInsert[0].data[3][0]?.f, '=SUM(A2:A3)')
+    assert.equal(filesAfterInsert[1].data[0][0]?.f, '=Sheet1!A2*2')
+    assert.equal(filesAfterInsert[0].config.merge['5_0']?.r, 5)
+    assert.equal(filesAfterInsert[0].config.borderInfo[0].value.row_index, 5)
+
+    // 2. Delete row 1 (holding value 10, referenced by Sheet2!A1 =Sheet1!A2*2)
+    const deleteOp = { type: 'row', start: 1, end: 1, id: 's1' }
+    const beforeDelete = helpers.captureRowColStateSnapshot(afterInsertCtx, 's1')
+    const deletedSlice = helpers.extractSparseRowColSlice(filesAfterInsert[0].data, 'row', 1, 1)
+    const afterDeleteCtx = helpers.prepareMutableContextForRowCol(afterInsertCtx, 's1', 'row')
+    coreEsm.deleteRowCol(afterDeleteCtx as never, deleteOp as never)
+    const filesAfterDelete = afterDeleteCtx.luckysheetfile as typeof filesAfterInsert
+    const afterDelete = helpers.captureRowColStateSnapshot(afterDeleteCtx, 's1')
+    const deleteSem: Record<string, unknown> = {
+      kind: 'delete',
+      sheetId: 's1',
+      op: deleteOp,
+      start: 1,
+      count: 1,
+      insertedData: null,
+      deletedData: deletedSlice,
+      before: beforeDelete,
+      after: afterDelete,
+    }
+    helpers.pushUndoHistoryEntry(undoList, {
+      patches: [],
+      inversePatches: [],
+      options: { deleteRowColOp: deleteOp, id: 's1' },
+      semanticRowCol: deleteSem,
+    })
+    assert.equal(undoList.length, 7, `${rel}: deleting row must preserve all prior undo entries`)
+    assert.equal(filesAfterDelete[0].data.length, 10000)
+    assert.equal(filesAfterDelete[1].data[0][0]?.f, '=#REF!*2')
+    assert.equal(filesAfterDelete[1].data[0][0]?.v, '#REF!')
+
+    // 3. Consecutive Undo (delete -> insert) restores original state completely
+    const undoneDeleteCtx = helpers.applySemanticRowColTransition(afterDeleteCtx, deleteSem, 'undo')
+    const filesAfterUndoDelete = undoneDeleteCtx.luckysheetfile as typeof filesAfterInsert
+    assert.equal(filesAfterUndoDelete[0].data.length, 10001)
+    assert.equal(filesAfterUndoDelete[0].data[1][0]?.v, 10)
+    assert.equal(filesAfterUndoDelete[0].data[3][0]?.f, '=SUM(A2:A3)')
+    assert.equal(filesAfterUndoDelete[1].data[0][0]?.f, '=Sheet1!A2*2')
+    assert.equal(filesAfterUndoDelete[1].data[0][0]?.v, 20)
+
+    const undoneInsertCtx = helpers.applySemanticRowColTransition(undoneDeleteCtx, insertSem, 'undo')
+    const filesAfterUndoInsert = undoneInsertCtx.luckysheetfile as typeof filesAfterInsert
+    assert.equal(filesAfterUndoInsert[0].data.length, 10000)
+    assert.equal(filesAfterUndoInsert[0].data[0][0]?.v, 10)
+    assert.equal(filesAfterUndoInsert[0].data[1][0]?.v, 20)
+    assert.equal(filesAfterUndoInsert[0].data[2][0]?.f, '=SUM(A1:A2)')
+    assert.equal(filesAfterUndoInsert[0].data[2][0]?.v, 30)
+    assert.equal(filesAfterUndoInsert[1].data[0][0]?.f, '=Sheet1!A1*2')
+    assert.equal(filesAfterUndoInsert[1].data[0][0]?.v, 20)
+    assert.equal(filesAfterUndoInsert[0].config.merge['4_0']?.r, 4)
+    assert.equal(filesAfterUndoInsert[0].config.merge['4_0']?.c, 0)
+    assert.equal(filesAfterUndoInsert[0].config.merge['4_0']?.rs, 2)
+    assert.equal(filesAfterUndoInsert[0].config.merge['4_0']?.cs, 2)
+    const headMc = filesAfterUndoInsert[0].data[4][0]?.mc as { r: number; c: number; rs: number; cs: number } | undefined
+    const tailMc = filesAfterUndoInsert[0].data[5][1]?.mc as { r: number; c: number } | undefined
+    assert.equal(headMc?.r, 4)
+    assert.equal(headMc?.c, 0)
+    assert.equal(headMc?.rs, 2)
+    assert.equal(headMc?.cs, 2)
+    assert.equal(tailMc?.r, 4)
+    assert.equal(tailMc?.c, 0)
+    assert.equal(filesAfterUndoInsert[0].config.borderInfo[0].value.row_index, 4)
+    assert.equal(filesAfterUndoInsert[0].config.rowlen['0'], 28)
+    assert.equal(filesAfterUndoInsert[0].config.rowlen['4'], 44)
+
+    // 4. Consecutive Redo (insert -> delete) restores post-delete state accurately
+    const redoneInsertCtx = helpers.applySemanticRowColTransition(undoneInsertCtx, insertSem, 'redo')
+    const redoneDeleteCtx = helpers.applySemanticRowColTransition(redoneInsertCtx, deleteSem, 'redo')
+    const filesAfterRedoDelete = redoneDeleteCtx.luckysheetfile as typeof filesAfterInsert
+    assert.equal(filesAfterRedoDelete[0].data.length, 10000)
+    assert.equal(filesAfterRedoDelete[1].data[0][0]?.f, '=#REF!*2')
+    assert.equal(filesAfterRedoDelete[1].data[0][0]?.v, '#REF!')
+    assert.equal(filesAfterRedoDelete[0].config.merge['4_0']?.r, 4)
+  }
+})
+
+test('@fortune-sheet/react ESM and CJS deleteSheetOp and addSheetOp avoid _.cloneDeep on sheet.data and snapshot 10,000x12 fast', () => {
+  const realLodash = require('lodash') as { cloneDeep: <T>(value: T) => T }
+  const defaultFactor = Number(process.env.WAE_STRUCTURAL_CONCURRENCY || '1') > 1 ? 2.5 : 1
+  const perfFactor = Math.max(1, Number(process.env.WAE_PERF_BUDGET_FACTOR || String(defaultFactor)))
+
+  for (const rel of [
+    'node_modules/@fortune-sheet/react/dist/index.esm.js',
+    'node_modules/@fortune-sheet/react/dist/index.js',
+  ]) {
+    const src = read(rel)
+    assert.doesNotMatch(src, /cloneDeep\(ctx_\.luckysheetfile\[index\]\)/)
+    assert.match(src, /cloneSheetSnapshotForUndo\(ctx_\.luckysheetfile\[index\], 0, dataToCelldata\)/)
+    assert.match(src, /cloneSheetSnapshotForUndo\(ctx_\.luckysheetfile\[index\], undefined, dataToCelldata\)/)
+
+    const rows = 10000
+    const cols = 12
+    const data = Array.from({ length: rows }, (_, r) =>
+      Array.from({ length: cols }, (_, c) => ({
+        v: r * cols + c,
+        m: String(r * cols + c),
+        ct: { fa: 'General', t: 'n' },
+      })),
+    )
+    let clonedDataArray = false
+    const spyLodash = {
+      ...realLodash,
+      cloneDeep<T>(value: T): T {
+        if ((value as unknown) === data) {
+          clonedDataArray = true
+        }
+        return realLodash.cloneDeep(value)
+      },
+    }
+    const helpers = loadReactUndoHelpers(rel, spyLodash)
+    const sheet: Record<string, unknown> = {
+      id: 's-big',
+      name: 'BigSheet',
+      status: 1,
+      order: 0,
+      row: rows,
+      column: cols,
+      data,
+      config: {
+        merge: { '0_0': { r: 0, c: 0, rs: 1, cs: 2 } },
+        rowlen: { 0: 30 },
+      },
+      calcChain: [{ r: 0, c: 0, id: 's-big' }],
+    }
+
+    // Warmup once
+    helpers.cloneSheetSnapshotForUndo(sheet, 0, localDataToCelldata)
+    clonedDataArray = false
+
+    const samples: number[] = []
+    let snapshot: Record<string, unknown> = {}
+    for (let run = 0; run < 5; run += 1) {
+      const t0 = performance.now()
+      snapshot = helpers.cloneSheetSnapshotForUndo(sheet, 0, localDataToCelldata)
+      samples.push(performance.now() - t0)
+    }
+    samples.sort((a, b) => a - b)
+    const p50Ms = samples[2]
+
+    assert.equal(clonedDataArray, false, `${rel}: cloneSheetSnapshotForUndo must never call _.cloneDeep on sheet.data`)
+    assert.equal('data' in snapshot, false, `${rel}: snapshot must omit data matrix`)
+    assert.equal(snapshot.status, 0)
+    const celldata = snapshot.celldata as Array<{ r: number; c: number; v: { v: number } }>
+    assert.equal(celldata.length, rows * cols)
+    assert.equal(celldata[0].v.v, 0)
+    assert.equal(celldata[celldata.length - 1].v.v, rows * cols - 1)
+    assert.ok(
+      p50Ms < 20 * perfFactor,
+      `${rel}: 10,000x12 deleteSheet snapshot P50 took ${p50Ms.toFixed(2)}ms (budget ${(20 * perfFactor).toFixed(1)}ms)`,
+    )
+
+    // Mutating original sheet metadata or replacing data cells must not pollute saved snapshot
+    ;(sheet.config as { rowlen: Record<string, number> }).rowlen['0'] = 999
+    data[0][0] = { v: -1, m: '-1', ct: { fa: 'General', t: 'n' } }
+    assert.equal((snapshot.config as { rowlen: Record<string, number> }).rowlen['0'], 30)
+    assert.equal(celldata[0].v.v, 0)
+  }
+})
+
 if (process.exitCode) {
   console.error(`\n${passed} passed before failure`)
   process.exit(1)
