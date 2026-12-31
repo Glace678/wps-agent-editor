@@ -209,8 +209,10 @@ async function main() {
   const { act } = React
   const { createRoot } = await import('react-dom/client')
   const dragModulePath = '../src/lightweight-office/editors/use-pdf-annotation-drag'
+  const textModulePath = '../src/lightweight-office/editors/PdfAnnotationText'
   const viewerModulePath = '../src/lightweight-office/editors/PdfViewer'
   const { usePdfAnnotationDrag, computeDragCanonicalRect } = await import(dragModulePath)
+  const { buildRotatedTextViewportStyle } = await import(textModulePath)
   const { groupPdfAnnotationsByPage, PdfViewer } = await import(viewerModulePath)
 
   // ---------------------------------------------------------------------------
@@ -900,6 +902,270 @@ async function main() {
         Object.defineProperty(env.window.HTMLElement.prototype, 'clientHeight', origClientHeight)
       }
       ;(globalThis as Record<string, unknown>).Worker = originalWorker
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. Low-zoom (25%) west/north resize anchor clamping across 0/90/180/270 deg
+  // ---------------------------------------------------------------------------
+  {
+    const baseRect: PdfNormalizedRect = { x: 0.01, y: 0.01, width: 0.03, height: 0.03 }
+    const origRight = baseRect.x + baseRect.width
+    const origBottom = baseRect.y + baseRect.height
+    const rotations: PdfRotation[] = [0, 90, 180, 270]
+    const corners = ['w', 'n', 'nw', 'sw', 'ne'] as const
+    const deltas: Array<[number, number]> = [
+      [1, 1],
+      [40, 40],
+      [-30, -30],
+      [15, -15],
+    ]
+
+    for (const rotation of rotations) {
+      const swapped = rotation === 90 || rotation === 270
+      const pageWidth = swapped ? 280 : 198
+      const pageHeight = swapped ? 198 : 280
+      const originalViewRect = pdfCanonicalToViewRect(baseRect, rotation)
+
+      for (const corner of corners) {
+        const viewCorner = rotateResizeCorner(corner, rotation)
+        for (const [dxPx, dyPx] of deltas) {
+          const { canonical } = computeDragCanonicalRect(
+            {
+              startX: 100,
+              startY: 100,
+              originalViewRect,
+              pageWidth,
+              pageHeight,
+              resizeCorner: viewCorner,
+            },
+            100 + dxPx,
+            100 + dyPx,
+            rotation,
+          )
+          const label = `25% clamp rot=${rotation} corner=${corner} d=(${dxPx},${dyPx})`
+          assert.ok(canonical.x >= 0, `${label}: x (${canonical.x}) must be >= 0`)
+          assert.ok(canonical.y >= 0, `${label}: y (${canonical.y}) must be >= 0`)
+          assert.ok(canonical.x + canonical.width <= 1 + 1e-6, `${label}: right <= 1`)
+          assert.ok(canonical.y + canonical.height <= 1 + 1e-6, `${label}: bottom <= 1`)
+          if (corner.includes('w')) {
+            assert.ok(
+              Math.abs((canonical.x + canonical.width) - origRight) <= 1e-6,
+              `${label}: anchored right edge drifted from ${origRight} to ${canonical.x + canonical.width}`,
+            )
+          }
+          if (corner.includes('n')) {
+            assert.ok(
+              Math.abs((canonical.y + canonical.height) - origBottom) <= 1e-6,
+              `${label}: anchored bottom edge drifted from ${origBottom} to ${canonical.y + canonical.height}`,
+            )
+          }
+          if (corner.includes('e')) {
+            assert.ok(
+              Math.abs(canonical.x - baseRect.x) <= 1e-6,
+              `${label}: anchored left edge drifted from ${baseRect.x} to ${canonical.x}`,
+            )
+          }
+          if (corner.includes('s')) {
+            assert.ok(
+              Math.abs(canonical.y - baseRect.y) <= 1e-6,
+              `${label}: anchored top edge drifted from ${baseRect.y} to ${canonical.y}`,
+            )
+          }
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6. Rotated textbox inner container sync during resize rAF & pointercancel
+  // ---------------------------------------------------------------------------
+  {
+    const relativeRotations: PdfRotation[] = [90, 180, 270]
+    const viewRotations: PdfRotation[] = [0, 90]
+
+    for (const viewRotation of viewRotations) {
+      for (const relativeRotation of relativeRotations) {
+        env.resetRafCounters()
+        const baseRect: PdfNormalizedRect = { x: 0.2, y: 0.25, width: 0.3, height: 0.15 }
+        const annot = makeTextAnnotation(`rot-text-${viewRotation}-${relativeRotation}`, 0, baseRect)
+        const swapped = viewRotation === 90 || viewRotation === 270
+        const pageWidth = swapped ? 600 : 800
+        const pageHeight = swapped ? 800 : 600
+        const canonicalWidth = swapped ? pageHeight : pageWidth
+        const canonicalHeight = swapped ? pageWidth : pageHeight
+
+        const initialStyle = buildRotatedTextViewportStyle(
+          relativeRotation,
+          baseRect.width * canonicalWidth,
+          baseRect.height * canonicalHeight,
+        )
+        assert.ok(initialStyle, 'initial rotated style must be defined')
+
+        const scrollEl = document.createElement('div')
+        const pageEl = document.createElement('div')
+        pageEl.setAttribute('data-page-num', '1')
+        pageEl.getBoundingClientRect = () => new DOMRect(0, 0, pageWidth, pageHeight)
+
+        const annotEl = document.createElement('div')
+        annotEl.setAttribute('data-annot-id', annot.id)
+        annotEl.style.left = `${baseRect.x * 100}%`
+        annotEl.style.top = `${baseRect.y * 100}%`
+        annotEl.style.width = `${baseRect.width * 100}%`
+        annotEl.style.height = `${baseRect.height * 100}%`
+
+        const viewportEl = document.createElement('div')
+        viewportEl.setAttribute('data-pdf-text-viewport', '')
+        viewportEl.setAttribute('data-relative-rotation', String(relativeRotation))
+
+        const rotatedContainerEl = document.createElement('div')
+        rotatedContainerEl.setAttribute('data-pdf-text-rotated-container', '')
+        rotatedContainerEl.style.width = String(initialStyle.width)
+        rotatedContainerEl.style.height = String(initialStyle.height)
+        rotatedContainerEl.style.transform = String(initialStyle.transform)
+        viewportEl.appendChild(rotatedContainerEl)
+
+        const handleEl = document.createElement('div')
+        handleEl.className = 'pdf-annot-resize-handle'
+        handleEl.dataset.corner = 'se'
+
+        annotEl.appendChild(viewportEl)
+        annotEl.appendChild(handleEl)
+        pageEl.appendChild(annotEl)
+        scrollEl.appendChild(pageEl)
+        document.body.appendChild(scrollEl)
+
+        const dragStateRef: React.MutableRefObject<DragState | null> = { current: null }
+        const rotationRef: React.MutableRefObject<PdfRotation> = { current: viewRotation }
+        const annotationsRef: React.MutableRefObject<PdfUiAnnotation[]> = { current: [annot] }
+        const dragDetachRef: React.MutableRefObject<(() => void) | null> = { current: null }
+        const currentToolRef = { current: 'select' as const }
+        const bodyDraftsRef = { current: new Map<string, unknown>() }
+        const pendingGeometryRef = { current: new Map<string, { token: number; rect: PdfNormalizedRect }>() }
+        const pendingGeometrySeqRef = { current: 0 }
+        const fakeClient = { updateGeometry: async () => ({ annotations: [], canUndo: true, canRedo: false, dirty: true }) }
+        const clientRef = { current: fakeClient as never }
+
+        let setAnnotationsCalls = 0
+        let startDragFn: ((e: React.PointerEvent<HTMLDivElement>, a: PdfUiAnnotation) => void) | null = null
+
+        function RotatedTextHarness() {
+          startDragFn = usePdfAnnotationDrag({
+            editMode: true,
+            bodyDraftsRef,
+            selectAnnotation: () => {},
+            enterTextAnnotationEdit: () => {},
+            scrollRef: { current: scrollEl },
+            dragStateRef,
+            rotationRef,
+            annotationsRef,
+            setAnnotations: () => { setAnnotationsCalls += 1 },
+            dragDetachRef,
+            currentToolRef,
+            clientRef,
+            pendingGeometryRef,
+            pendingGeometrySeqRef,
+            queueMutation: (_c: unknown, op: () => Promise<unknown>) => { void op() },
+            upsertText: async () => ({ annotations: annotationsRef.current, canUndo: true, canRedo: false, dirty: true }),
+          })
+          return null
+        }
+
+        const host = document.createElement('div')
+        document.body.appendChild(host)
+        const root = createRoot(host)
+        await act(async () => {
+          root.render(React.createElement(RotatedTextHarness))
+        })
+
+        // 6a. Resize drag -> rAF preview updates inner rotated container, 0 setAnnotations
+        startDragFn!({
+          button: 0,
+          clientX: 200,
+          clientY: 200,
+          target: handleEl,
+          currentTarget: annotEl,
+          preventDefault() {},
+          stopPropagation() {},
+        } as unknown as React.PointerEvent<HTMLDivElement>, annot)
+
+        document.dispatchEvent(createPointerEvent('pointermove', 280, 260))
+        env.flushRaf()
+
+        const expectedPreviewRect = computeDragCanonicalRect(
+          {
+            startX: 200,
+            startY: 200,
+            originalViewRect: pdfCanonicalToViewRect(baseRect, viewRotation),
+            pageWidth,
+            pageHeight,
+            resizeCorner: rotateResizeCorner('se', viewRotation),
+          },
+          280,
+          260,
+          viewRotation,
+        ).canonical
+        const expectedPreviewStyle = buildRotatedTextViewportStyle(
+          relativeRotation,
+          expectedPreviewRect.width * canonicalWidth,
+          expectedPreviewRect.height * canonicalHeight,
+        )
+        assert.ok(expectedPreviewStyle)
+        assert.equal(setAnnotationsCalls, 0, 'rotated text resize preview must not trigger setAnnotations')
+        assert.equal(rotatedContainerEl.style.width, expectedPreviewStyle.width)
+        assert.equal(rotatedContainerEl.style.height, expectedPreviewStyle.height)
+        assert.equal(rotatedContainerEl.style.transform, expectedPreviewStyle.transform)
+
+        // 6b. pointercancel -> restores inner rotated container to pre-drag style
+        document.dispatchEvent(createPointerEvent('pointercancel', 280, 260))
+        assert.equal(setAnnotationsCalls, 0)
+        assert.equal(rotatedContainerEl.style.width, initialStyle.width)
+        assert.equal(rotatedContainerEl.style.height, initialStyle.height)
+        assert.equal(rotatedContainerEl.style.transform, initialStyle.transform)
+
+        // 6c. Resize drag + pointerup -> commits and syncs inner rotated container to committed rect
+        startDragFn!({
+          button: 0,
+          clientX: 200,
+          clientY: 200,
+          target: handleEl,
+          currentTarget: annotEl,
+          preventDefault() {},
+          stopPropagation() {},
+        } as unknown as React.PointerEvent<HTMLDivElement>, annot)
+
+        document.dispatchEvent(createPointerEvent('pointermove', 260, 240))
+        document.dispatchEvent(createPointerEvent('pointerup', 260, 240))
+        assert.equal(setAnnotationsCalls, 1)
+        const expectedCommittedRect = computeDragCanonicalRect(
+          {
+            startX: 200,
+            startY: 200,
+            originalViewRect: pdfCanonicalToViewRect(baseRect, viewRotation),
+            pageWidth,
+            pageHeight,
+            resizeCorner: rotateResizeCorner('se', viewRotation),
+          },
+          260,
+          240,
+          viewRotation,
+        ).canonical
+        const expectedCommittedStyle = buildRotatedTextViewportStyle(
+          relativeRotation,
+          expectedCommittedRect.width * canonicalWidth,
+          expectedCommittedRect.height * canonicalHeight,
+        )
+        assert.ok(expectedCommittedStyle)
+        assert.equal(rotatedContainerEl.style.width, expectedCommittedStyle.width)
+        assert.equal(rotatedContainerEl.style.height, expectedCommittedStyle.height)
+        assert.equal(rotatedContainerEl.style.transform, expectedCommittedStyle.transform)
+
+        await act(async () => {
+          root.unmount()
+        })
+        scrollEl.remove()
+        host.remove()
+      }
     }
   }
 

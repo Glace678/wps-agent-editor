@@ -4,6 +4,7 @@ import { MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { normalizePdfRect, pdfCanonicalToViewRect, pdfViewToCanonicalRect, rotateResizeCorner } from '../pdf/pdf-coordinates'
 import type { PdfMutationResult, PdfNormalizedRect, PdfRotation, PdfTextAnnotationRecord } from '../pdf/mupdf-protocol'
 import type { DragState, PdfUiAnnotation } from './PdfViewer'
+import { buildRotatedTextViewportStyle } from './PdfAnnotationText'
 
 interface PdfAnnotationDragOptions {
   editMode: boolean
@@ -42,18 +43,20 @@ export function computeDragCanonicalRect(
     const origRight = original.x + original.width
     const origBottom = original.y + original.height
     if (state.resizeCorner.includes('e')) {
-      next.width = Math.min(1 - original.x, Math.max(minWidth, original.width + dx))
+      next.width = Math.min(1 - original.x, Math.max(Math.min(minWidth, 1 - original.x), original.width + dx))
     }
     if (state.resizeCorner.includes('w')) {
-      const clampedX = Math.min(origRight - minWidth, Math.max(0, original.x + dx))
+      const effectiveMinWidth = Math.min(minWidth, origRight)
+      const clampedX = Math.max(0, Math.min(origRight - effectiveMinWidth, original.x + dx))
       next.x = clampedX
       next.width = origRight - clampedX
     }
     if (state.resizeCorner.includes('s')) {
-      next.height = Math.min(1 - original.y, Math.max(minHeight, original.height + dy))
+      next.height = Math.min(1 - original.y, Math.max(Math.min(minHeight, 1 - original.y), original.height + dy))
     }
     if (state.resizeCorner.includes('n')) {
-      const clampedY = Math.min(origBottom - minHeight, Math.max(0, original.y + dy))
+      const effectiveMinHeight = Math.min(minHeight, origBottom)
+      const clampedY = Math.max(0, Math.min(origBottom - effectiveMinHeight, original.y + dy))
       next.y = clampedY
       next.height = origBottom - clampedY
     }
@@ -75,19 +78,58 @@ function applyRectPercentages(element: HTMLElement, rect: PdfNormalizedRect): vo
   element.style.height = `${rect.height * 100}%`
 }
 
+function parseRelativeRotation(value: string | null | undefined): PdfRotation {
+  if (value === '90') return 90
+  if (value === '180') return 180
+  if (value === '270') return 270
+  return 0
+}
+
+function getCanonicalPageSize(
+  state: Pick<DragState, 'pageWidth' | 'pageHeight'>,
+  rotation: PdfRotation,
+): { canonicalWidth: number; canonicalHeight: number } {
+  const swapped = rotation === 90 || rotation === 270
+  return {
+    canonicalWidth: swapped ? state.pageHeight : state.pageWidth,
+    canonicalHeight: swapped ? state.pageWidth : state.pageHeight,
+  }
+}
+
+function syncRotatedTextPreviewStyle(
+  element: HTMLElement,
+  rect: PdfNormalizedRect,
+  canonicalWidth: number,
+  canonicalHeight: number,
+): void {
+  const container = element.querySelector<HTMLElement>('[data-pdf-text-rotated-container]')
+  if (!container) return
+  const viewport = container.closest<HTMLElement>('[data-pdf-text-viewport]')
+  const delta = parseRelativeRotation(viewport?.getAttribute('data-relative-rotation'))
+  if (delta === 0) return
+  const style = buildRotatedTextViewportStyle(
+    delta,
+    rect.width * canonicalWidth,
+    rect.height * canonicalHeight,
+  )
+  if (!style) return
+  container.style.width = typeof style.width === 'string' ? style.width : ''
+  container.style.height = typeof style.height === 'string' ? style.height : ''
+  container.style.transform = typeof style.transform === 'string' ? style.transform : ''
+}
+
 export function applyDragPreviewStyle(
   element: HTMLElement,
   state: Pick<DragState, 'originalCanonicalRect' | 'pageWidth' | 'pageHeight' | 'resizeCorner'>,
   canonical: PdfNormalizedRect,
   rotation: PdfRotation,
 ): void {
+  const { canonicalWidth, canonicalHeight } = getCanonicalPageSize(state, rotation)
   if (state.resizeCorner) {
     applyRectPercentages(element, canonical)
+    syncRotatedTextPreviewStyle(element, canonical, canonicalWidth, canonicalHeight)
     return
   }
-  const swapped = rotation === 90 || rotation === 270
-  const canonicalWidth = swapped ? state.pageHeight : state.pageWidth
-  const canonicalHeight = swapped ? state.pageWidth : state.pageHeight
   const tx = (canonical.x - state.originalCanonicalRect.x) * canonicalWidth
   const ty = (canonical.y - state.originalCanonicalRect.y) * canonicalHeight
   element.style.willChange = 'transform'
@@ -96,16 +138,19 @@ export function applyDragPreviewStyle(
 
 export function clearDragPreviewStyle(
   element: HTMLElement | null | undefined,
-  state: Pick<DragState, 'originalCanonicalRect' | 'resizeCorner'> | null,
+  state: Pick<DragState, 'originalCanonicalRect' | 'pageWidth' | 'pageHeight' | 'resizeCorner'> | null,
   committedRect?: PdfNormalizedRect,
+  rotation: PdfRotation = 0,
 ): void {
   if (!element) return
   element.style.transform = ''
   element.style.willChange = ''
-  if (committedRect) {
-    applyRectPercentages(element, committedRect)
-  } else if (state?.resizeCorner) {
-    applyRectPercentages(element, state.originalCanonicalRect)
+  const targetRect = committedRect ?? (state?.resizeCorner ? state.originalCanonicalRect : undefined)
+  if (!targetRect) return
+  applyRectPercentages(element, targetRect)
+  if (state) {
+    const { canonicalWidth, canonicalHeight } = getCanonicalPageSize(state, rotation)
+    syncRotatedTextPreviewStyle(element, targetRect, canonicalWidth, canonicalHeight)
   }
 }
 
@@ -226,7 +271,7 @@ export function usePdfAnnotationDrag({
       const state = dragStateRef.current
       dragStateRef.current = null
       cancelPendingFrame(state)
-      clearDragPreviewStyle(state?.element, state)
+      clearDragPreviewStyle(state?.element, state, undefined, rotationRef.current)
     }
 
     const onUp = () => {
@@ -246,7 +291,7 @@ export function usePdfAnnotationDrag({
         if (state.moved) state.latestCanonicalRect = canonical
       }
       if (!state.moved) {
-        clearDragPreviewStyle(state.element, state)
+        clearDragPreviewStyle(state.element, state, undefined, rotationRef.current)
         // 已保存的正文行：点击后光标直接落在点击位置（含 Y 坐标），不再全选。
         if (
           !state.resizeCorner
@@ -263,7 +308,7 @@ export function usePdfAnnotationDrag({
         const committed = state.latestCanonicalRect
           ? { ...currentAnnotation, rect: state.latestCanonicalRect }
           : currentAnnotation
-        clearDragPreviewStyle(state.element, state, committed.rect)
+        clearDragPreviewStyle(state.element, state, committed.rect, rotationRef.current)
         const token = ++pendingGeometrySeqRef.current
         pendingGeometryRef.current.set(annotation.id, { token, rect: committed.rect })
         const optimistic = annotationsRef.current.map((record) => (
@@ -297,7 +342,7 @@ export function usePdfAnnotationDrag({
           onAnnotationCommitted?.(committed.pageIndex)
         })
       } else {
-        clearDragPreviewStyle(state.element, state)
+        clearDragPreviewStyle(state.element, state, undefined, rotationRef.current)
         if (currentAnnotation) {
           const reverted = annotationsRef.current.map((record) => (
             record.id === annotation.id ? { ...record, rect: originalCanonicalRect } : record
@@ -316,7 +361,7 @@ export function usePdfAnnotationDrag({
       const state = dragStateRef.current
       dragStateRef.current = null
       cancelPendingFrame(state)
-      clearDragPreviewStyle(state?.element, state)
+      clearDragPreviewStyle(state?.element, state, undefined, rotationRef.current)
     }
   }, [editMode, enterTextAnnotationEdit, onAnnotationCommitted, queueMutation, selectAnnotation, upsertText])
   return startAnnotationDrag
