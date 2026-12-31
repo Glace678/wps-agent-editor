@@ -292,7 +292,14 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('if (this.mount.lastChild !== this.bottomSpacerEl)')
+      && source.includes('markStaleAndDebounceScroll()')
+      && source.includes('flushIfStale(options)')
+      && source.includes('#ensureFreshIndex(options)')
+      && source.includes('const decorationCache = /* @__PURE__ */ new WeakMap();')
+      && source.includes('this.decorationTemplateCache = /* @__PURE__ */ new Map();')
+      && source.includes('function hasPerPageNumberTokenInBlock(block)'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )

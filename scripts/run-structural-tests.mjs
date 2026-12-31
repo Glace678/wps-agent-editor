@@ -273,6 +273,7 @@ export const STRUCTURAL_TESTS = [
   'test-superdoc-section-break-parity.mjs',
   'test-superdoc-table-and-textbox-geometry.mjs',
   'test-superdoc-toc-layout-and-fields.mjs',
+  'test-superdoc-virtual-scroll-perf.mjs',
   'test-superdoc-widow-orphan-control.mjs',
   'test-sync-fortune-core-cjs.mjs',
   'test-system-fonts-cache.ts',
