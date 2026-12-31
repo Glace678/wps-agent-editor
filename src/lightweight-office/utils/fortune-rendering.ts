@@ -68,7 +68,7 @@ type PatchedCanvas = Canvas & {
   [ACTIVE_CELL_PAINT]?: CellPaintState[]
   [ACTIVE_DARK_BASE_CONTEXT]?: CanvasRenderingContext2D | null
 }
-type AffineTransformTuple = [number, number, number, number, number, number]
+const INITIAL_TRANSFORM_STACK_CAPACITY = 16
 interface WorksheetContextState {
   opaqueActive: boolean
   baseFill: string
@@ -78,8 +78,12 @@ interface WorksheetContextState {
   darkHeaderActive: boolean
   inlineText: boolean
   transformDirty: boolean
-  transformStack: Array<AffineTransformTuple | null>
+  transformStackValues: number[]
+  transformStackValidity: number[]
+  transformStackTop: number
   transformStackValid: boolean
+  lastCheckedStrokeStyle: CanvasRenderingContext2D['strokeStyle'] | undefined
+  lastCheckedStrokeIsPureBlack: boolean
   a: number
   b: number
   c: number
@@ -465,8 +469,12 @@ function ensureWorksheetContextState(
     darkHeaderActive: false,
     inlineText: false,
     transformDirty: true,
-    transformStack: [],
+    transformStackValues: new Array<number>(INITIAL_TRANSFORM_STACK_CAPACITY * 6).fill(0),
+    transformStackValidity: new Array<number>(INITIAL_TRANSFORM_STACK_CAPACITY).fill(0),
+    transformStackTop: 0,
     transformStackValid: false,
+    lastCheckedStrokeStyle: undefined,
+    lastCheckedStrokeIsPureBlack: false,
     a: 0,
     b: 0,
     c: 0,
@@ -629,18 +637,37 @@ function ensureWorksheetContextState(
     path?: Path2D,
   ) {
     if (!state.darkBaseActive) {
-      if (path === undefined) (state.originalStroke as (this: CanvasRenderingContext2D) => void).call(this)
-      else (state.originalStroke as (this: CanvasRenderingContext2D, path: Path2D) => void).call(this, path)
+      if (path === undefined) {
+        (state.originalStroke as (this: CanvasRenderingContext2D) => void).call(this)
+      } else {
+        (state.originalStroke as (this: CanvasRenderingContext2D, path: Path2D) => void).call(this, path)
+      }
       return
     }
     const previousStrokeStyle = this.strokeStyle
-    const liftBlackBorder = isPureBlackExcelColor(previousStrokeStyle)
-    if (liftBlackBorder) this.strokeStyle = DARK_WORKSHEET_BLACK_BORDER
+    let liftBlackBorder: boolean
+    if (typeof previousStrokeStyle === 'string' && previousStrokeStyle === state.lastCheckedStrokeStyle) {
+      liftBlackBorder = state.lastCheckedStrokeIsPureBlack
+    } else {
+      liftBlackBorder = isPureBlackExcelColor(previousStrokeStyle)
+      if (typeof previousStrokeStyle === 'string') {
+        state.lastCheckedStrokeStyle = previousStrokeStyle
+        state.lastCheckedStrokeIsPureBlack = liftBlackBorder
+      }
+    }
+    if (liftBlackBorder) {
+      this.strokeStyle = DARK_WORKSHEET_BLACK_BORDER
+    }
     try {
-      if (path === undefined) (state.originalStroke as (this: CanvasRenderingContext2D) => void).call(this)
-      else (state.originalStroke as (this: CanvasRenderingContext2D, path: Path2D) => void).call(this, path)
+      if (path === undefined) {
+        (state.originalStroke as (this: CanvasRenderingContext2D) => void).call(this)
+      } else {
+        (state.originalStroke as (this: CanvasRenderingContext2D, path: Path2D) => void).call(this, path)
+      }
     } finally {
-      if (liftBlackBorder) this.strokeStyle = previousStrokeStyle
+      if (liftBlackBorder) {
+        this.strokeStyle = previousStrokeStyle
+      }
     }
   } as CanvasRenderingContext2D['stroke']
   context.stroke = state.wrappedStroke
@@ -659,10 +686,20 @@ function ensureWorksheetContextState(
           if (state.transformDirty && typeof this.getTransform === 'function') {
             syncTransformFromContext(this, state)
           }
+          const top = state.transformStackTop
+          state.transformStackTop = top + 1
           if (!state.transformDirty && state.transformStackValid) {
-            state.transformStack.push([state.a, state.b, state.c, state.d, state.e, state.f])
+            const base = top * 6
+            const values = state.transformStackValues
+            values[base] = state.a
+            values[base + 1] = state.b
+            values[base + 2] = state.c
+            values[base + 3] = state.d
+            values[base + 4] = state.e
+            values[base + 5] = state.f
+            state.transformStackValidity[top] = 1
           } else {
-            state.transformStack.push(null)
+            state.transformStackValidity[top] = 0
             state.transformDirty = true
           }
         } else {
@@ -676,15 +713,23 @@ function ensureWorksheetContextState(
         ...args: unknown[]
       ) {
         if (state.opaqueActive) {
-          const popped = state.transformStack.pop()
-          if (popped != null) {
-            state.a = popped[0]
-            state.b = popped[1]
-            state.c = popped[2]
-            state.d = popped[3]
-            state.e = popped[4]
-            state.f = popped[5]
-            state.transformDirty = false
+          if (state.transformStackTop > 0) {
+            const top = state.transformStackTop - 1
+            state.transformStackTop = top
+            if (state.transformStackValidity[top] === 1) {
+              const base = top * 6
+              const values = state.transformStackValues
+              state.a = values[base]
+              state.b = values[base + 1]
+              state.c = values[base + 2]
+              state.d = values[base + 3]
+              state.e = values[base + 4]
+              state.f = values[base + 5]
+              state.transformDirty = false
+            } else {
+              state.transformDirty = true
+              state.transformStackValid = false
+            }
           } else {
             state.transformDirty = true
             state.transformStackValid = false
@@ -914,7 +959,7 @@ function withOpaqueWorksheetDraw(
   state.baseFill = darkMode ? DARK_WORKSHEET_BACKGROUND : LIGHT_WORKSHEET_BACKGROUND
   if (!prevOpaqueActive) {
     state.transformDirty = true
-    state.transformStack.length = 0
+    state.transformStackTop = 0
     state.transformStackValid = false
   }
 
@@ -925,7 +970,7 @@ function withOpaqueWorksheetDraw(
     state.baseFill = prevBaseFill
     if (!prevOpaqueActive) {
       state.transformDirty = true
-      state.transformStack.length = 0
+      state.transformStackTop = 0
       state.transformStackValid = false
     }
   }

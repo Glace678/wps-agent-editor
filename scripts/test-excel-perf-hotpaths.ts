@@ -1524,6 +1524,293 @@ test('@fortune-sheet/react Sheet reuses Canvas instance via tableCanvasRef acros
   }
 })
 
+for (const [label, core] of [['ESM', coreEsm], ['CJS', coreCjs]] as const) {
+  test(`@fortune-sheet/core (${label}) Canvas.drawMain batches borders by (style, color), dedups shared edges, preserves mixed/override/merge order, and caches viewport borderInfoCompute`, () => {
+    interface StrokeRecord {
+      strokeStyle: string
+      lineWidth: number
+      lineDash: number[]
+      segments: Array<[number, number, number, number]>
+    }
+    const createRecording2d = () => {
+      const strokes: StrokeRecord[] = []
+      let currentDash: number[] = []
+      let currentSegments: Array<[number, number, number, number]> = []
+      let curX = 0
+      let curY = 0
+      let setLineDashCalls = 0
+      let saveCalls = 0
+      let restoreCalls = 0
+      const ctx2d: Record<string, unknown> = {
+        fillStyle: '#000000',
+        strokeStyle: '#000000',
+        lineWidth: 1,
+        font: '10pt sans-serif',
+        textBaseline: 'alphabetic',
+        textAlign: 'start',
+        save() { saveCalls += 1 },
+        restore() { restoreCalls += 1 },
+        scale() {},
+        translate() {},
+        clearRect() {},
+        rect() {},
+        clip() {},
+        beginPath() { currentSegments = [] },
+        closePath() {},
+        moveTo(x: number, y: number) { curX = x; curY = y },
+        lineTo(x: number, y: number) { currentSegments.push([curX, curY, x, y]) },
+        setLineDash(dash: number[]) {
+          setLineDashCalls += 1
+          currentDash = Array.from(dash)
+        },
+        stroke() {
+          strokes.push({
+            strokeStyle: String(ctx2d.strokeStyle),
+            lineWidth: Number(ctx2d.lineWidth),
+            lineDash: [...currentDash],
+            segments: [...currentSegments],
+          })
+        },
+        fillRect() {},
+        fillText() {},
+        measureText(t: string) {
+          return { width: String(t).length * 6, actualBoundingBoxAscent: 9, actualBoundingBoxDescent: 3 }
+        },
+      }
+      return {
+        ctx2d,
+        strokes,
+        getStats: () => ({ setLineDashCalls, saveCalls, restoreCalls }),
+        reset() {
+          strokes.length = 0
+          setLineDashCalls = 0
+          saveCalls = 0
+          restoreCalls = 0
+        },
+      }
+    }
+
+    // 1. 40x10 = 400 single-style bordered cells -> <= 2 stroke() calls & exact 850 deduped border segments
+    {
+      const rows = 40
+      const cols = 12
+      const data = Array.from({ length: rows }, (_, r) =>
+        Array.from({ length: cols }, (_, c) => ({ v: `${r}:${c}`, m: `${r}:${c}` })),
+      )
+      const sheetCtx = core.defaultContext()
+      sheetCtx.currentSheetId = 'border-batch-s1'
+      sheetCtx.devicePixelRatio = 1
+      sheetCtx.zoomRatio = 1
+      sheetCtx.showGridLines = true
+      sheetCtx.defaultcollen = 80
+      sheetCtx.defaultrowlen = 20
+      sheetCtx.ch_width = cols * 80 + 100
+      sheetCtx.rh_height = rows * 20 + 100
+      sheetCtx.visibledatarow = Array.from({ length: rows }, (_, r) => (r + 1) * 20)
+      sheetCtx.visibledatacolumn = Array.from({ length: cols }, (_, c) => (c + 1) * 80)
+      sheetCtx.luckysheetTableContentHW = [cols * 80, rows * 20]
+      sheetCtx.config = {
+        borderInfo: [
+          {
+            rangeType: 'range',
+            borderType: 'border-all',
+            style: '1',
+            color: '#000000',
+            range: [{ row: [0, 39], column: [0, 9] }],
+          },
+        ],
+      }
+      sheetCtx.luckysheetfile = [
+        {
+          id: 'border-batch-s1',
+          name: 'Sheet1',
+          status: 1,
+          order: 0,
+          data,
+          config: sheetCtx.config,
+          showGridLines: true,
+        },
+      ]
+      const rec = createRecording2d()
+      const canvasEl = {
+        width: cols * 80,
+        height: rows * 20,
+        getContext: () => rec.ctx2d,
+      }
+      const canvas = new core.Canvas(canvasEl, sheetCtx)
+      canvas.drawMain({ scrollWidth: 0, scrollHeight: 0, drawWidth: cols * 80, drawHeight: rows * 20, clear: true })
+
+      assert.ok(rec.strokes.length <= 2, `${label}: expected <= 2 stroke() calls for 400 uniform bordered cells, got ${rec.strokes.length}`)
+      assert.equal(rec.getStats().setLineDashCalls, 1, `${label}: expected 1 setLineDash() call for single border bucket`)
+      const borderStroke = rec.strokes[rec.strokes.length - 1]
+      assert.equal(borderStroke.strokeStyle, '#000000')
+      assert.equal(borderStroke.lineWidth, 1)
+      assert.deepEqual(borderStroke.lineDash, [0])
+      // 40x10 grid has 40*11=440 vertical + 41*10=410 horizontal = 850 unique edges (vs 1600 un-deduped)
+      assert.equal(borderStroke.segments.length, 850, `${label}: shared edges must be deduplicated to 850 segments`)
+
+      // Viewport borderInfoCompute cache reuse & invalidation checks
+      const cache1 = canvas._borderComputeCache
+      assert.ok(cache1 != null, `${label}: _borderComputeCache must be populated`)
+      rec.reset()
+      canvas.drawMain({ scrollWidth: 0, scrollHeight: 0, drawWidth: cols * 80, drawHeight: rows * 20, clear: true })
+      assert.equal(canvas._borderComputeCache, cache1, `${label}: unchanged viewport must reuse _borderComputeCache`)
+
+      // Mutating borderInfo invalidates cache
+      sheetCtx.config.borderInfo.push({
+        rangeType: 'cell',
+        value: {
+          row_index: 0,
+          col_index: 10,
+          t: { style: '4', color: '#ff0000' },
+        },
+      })
+      rec.reset()
+      canvas.drawMain({ scrollWidth: 0, scrollHeight: 0, drawWidth: cols * 80, drawHeight: rows * 20, clear: true })
+      const cache2 = canvas._borderComputeCache
+      assert.notEqual(cache2, cache1, `${label}: borderInfo mutation must invalidate _borderComputeCache`)
+      assert.ok(
+        rec.strokes.some((s) => s.strokeStyle === '#ff0000' && s.lineDash[0] === 3),
+        `${label}: newly added red dashed border must be rendered after invalidation`,
+      )
+
+      // Mutating config.merge invalidates cache
+      sheetCtx.config.merge = { '0_0': { r: 0, c: 0, rs: 2, cs: 2 } }
+      canvas.drawMain({ scrollWidth: 0, scrollHeight: 0, drawWidth: cols * 80, drawHeight: rows * 20, clear: true })
+      const cache3 = canvas._borderComputeCache
+      assert.notEqual(cache3, cache2, `${label}: config.merge mutation must invalidate _borderComputeCache`)
+
+      // Scrolling viewport invalidates cache
+      canvas.drawMain({ scrollWidth: 0, scrollHeight: 40, drawWidth: cols * 80, drawHeight: rows * 20, clear: true })
+      const cache4 = canvas._borderComputeCache
+      assert.notEqual(cache4, cache3, `${label}: viewport scroll must invalidate _borderComputeCache`)
+    }
+
+    // 2. Mixed styles (Thin, Dotted, Dashed, Double, Medium, Thick), override order on conflicting shared edge, and merged cell interior removal
+    {
+      const rows = 5
+      const cols = 5
+      const data: Array<Array<Record<string, unknown>>> = Array.from({ length: rows }, (_, r) =>
+        Array.from({ length: cols }, (_, c) => ({ v: `${r}:${c}`, m: `${r}:${c}` })),
+      )
+      // Merge (2,0)-(3,1)
+      data[2][0] = { v: 'M', m: 'M', mc: { r: 2, c: 0, rs: 2, cs: 2 } }
+      data[2][1] = { mc: { r: 2, c: 0 } }
+      data[3][0] = { mc: { r: 2, c: 0 } }
+      data[3][1] = { mc: { r: 2, c: 0 } }
+
+      const sheetCtx = core.defaultContext()
+      sheetCtx.currentSheetId = 'border-mix-s1'
+      sheetCtx.devicePixelRatio = 1
+      sheetCtx.zoomRatio = 1
+      sheetCtx.showGridLines = false
+      sheetCtx.defaultcollen = 80
+      sheetCtx.defaultrowlen = 20
+      sheetCtx.ch_width = cols * 80 + 100
+      sheetCtx.rh_height = rows * 20 + 100
+      sheetCtx.visibledatarow = Array.from({ length: rows }, (_, r) => (r + 1) * 20)
+      sheetCtx.visibledatacolumn = Array.from({ length: cols }, (_, c) => (c + 1) * 80)
+      sheetCtx.luckysheetTableContentHW = [cols * 80, rows * 20]
+      sheetCtx.config = {
+        merge: { '2_0': { r: 2, c: 0, rs: 2, cs: 2 } },
+        borderInfo: [
+          // Cell (0,0): top red thick ("13") creates bucket 0 (#ff0000, thick); right blue dashed ("4") creates bucket 1 (#0000ff, dashed)
+          {
+            rangeType: 'cell',
+            value: {
+              row_index: 0,
+              col_index: 0,
+              t: { style: '13', color: '#ff0000' },
+              r: { style: '4', color: '#0000ff' },
+              l: { style: '3', color: '#00aa00' },
+              b: { style: '8', color: '#222222' },
+            },
+          },
+          // Cell (0,1): left red thick ("13") conflicts with (0,0).r (bucket 1), and its bucket (0) was created earlier -> must still draw AFTER bucket 1!
+          {
+            rangeType: 'cell',
+            value: {
+              row_index: 0,
+              col_index: 1,
+              l: { style: '13', color: '#ff0000' },
+              r: { style: '7', color: '#555555' },
+            },
+          },
+          // All borders on merged region (2,0)-(3,1): interior edges must be cleared
+          {
+            rangeType: 'range',
+            borderType: 'border-all',
+            style: '1',
+            color: '#111111',
+            range: [{ row: [2, 3], column: [0, 1] }],
+          },
+        ],
+      }
+      sheetCtx.luckysheetfile = [
+        {
+          id: 'border-mix-s1',
+          name: 'Sheet1',
+          status: 1,
+          order: 0,
+          data,
+          config: sheetCtx.config,
+          showGridLines: false,
+        },
+      ]
+      const rec = createRecording2d()
+      const canvasEl = { width: cols * 80, height: rows * 20, getContext: () => rec.ctx2d }
+      const canvas = new core.Canvas(canvasEl, sheetCtx)
+      canvas.drawMain({ scrollWidth: 0, scrollHeight: 0, drawWidth: cols * 80, drawHeight: rows * 20, offsetLeft: 0, offsetTop: 0, clear: true })
+
+      // Verify Medium ("8") horizontal offset (-0.5) & lineWidth 2
+      const mediumStroke = rec.strokes.find((s) => s.strokeStyle === '#222222')
+      assert.ok(mediumStroke != null, `${label}: medium border bucket must be drawn`)
+      assert.equal(mediumStroke.lineWidth, 2)
+      // Row 0 endY=20, bottomY = 20 - 2 + 0.5 = 18.5, medium h offset -0.5 => 18
+      assert.equal(mediumStroke.segments[0][1], 18)
+      assert.equal(mediumStroke.segments[0][3], 18)
+
+      // Verify Dotted ("3") dash [2]
+      const dottedStroke = rec.strokes.find((s) => s.strokeStyle === '#00aa00')
+      assert.ok(dottedStroke != null, `${label}: dotted border bucket must be drawn`)
+      assert.deepEqual(dottedStroke.lineDash, [2])
+
+      // Verify Double ("7") lineWidth 1 & solid dash [0]
+      const doubleStroke = rec.strokes.find((s) => s.strokeStyle === '#555555')
+      assert.ok(doubleStroke != null, `${label}: double border bucket must be drawn`)
+      assert.equal(doubleStroke.lineWidth, 1)
+      assert.deepEqual(doubleStroke.lineDash, [0])
+
+      // Verify override priority & dedup on shared edge: (0,1).l (#ff0000, lineWidth 3) wins over (0,0).r (#0000ff, dashed) and is emitted once
+      const sharedX = 80 - 2 + 0.5 // endX(0,0) = startX(0,1) = 80
+      const redSharedSegments = rec.strokes
+        .filter((st) => st.strokeStyle === '#ff0000' && st.lineWidth === 3)
+        .flatMap((st) => st.segments.filter((seg) => seg[0] === sharedX && seg[2] === sharedX))
+      const blueSharedSegments = rec.strokes
+        .filter((st) => st.strokeStyle === '#0000ff')
+        .flatMap((st) => st.segments.filter((seg) => seg[0] === sharedX && seg[2] === sharedX))
+      assert.equal(redSharedSegments.length, 1, `${label}: winning later-cell shared edge must be drawn exactly once`)
+      assert.equal(blueSharedSegments.length, 0, `${label}: overridden earlier-cell shared edge must not overwrite later cell`)
+
+      // Verify merged cell (2,0)-(3,1) perimeter has 8 outer segments and 0 interior segments
+      const mergeStroke = rec.strokes.find((s) => s.strokeStyle === '#111111')
+      assert.ok(mergeStroke != null, `${label}: merged region border must be drawn`)
+      const interiorX = 80 - 2 + 0.5
+      const interiorY = 60 - 2 + 0.5 // row 2 endY = 60
+      assert.equal(
+        mergeStroke.segments.some((seg) => seg[0] === interiorX && seg[2] === interiorX && seg[1] >= 39 && seg[3] <= 79),
+        false,
+        `${label}: merged cell must not draw interior vertical border`,
+      )
+      assert.equal(
+        mergeStroke.segments.some((seg) => seg[1] === interiorY && seg[3] === interiorY && seg[0] < 158 && seg[2] <= 159),
+        false,
+        `${label}: merged cell must not draw interior horizontal border`,
+      )
+    }
+  })
+}
+
 if (process.exitCode) {
   console.error(`\n${passed} passed before failure`)
   process.exit(1)
