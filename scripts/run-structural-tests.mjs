@@ -140,6 +140,7 @@ export const STRUCTURAL_TESTS = [
   'test-idle-animations-and-excel-scrim.ts',
   'test-idle-wakeup-elimination.ts',
   'test-ime-composition-guard.ts',
+  'test-layout-storage-schema-version.ts',
   'test-memory-tier-caches-and-observers.ts',
   'test-modal-dialog-focus.mjs',
   'test-modal-shortcut-isolation.ts',
