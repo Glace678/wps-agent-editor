@@ -1928,4 +1928,514 @@ const makeLeaf = (name: string, nodeSize = 1): MockBlockNode => ({
   assert.match(capped.content, /Truncated fallback Word text/)
 }
 
+// Helper classes modeling ProseMirror HistoryState/Branch for history-stack & rollback regression tests.
+class MockHistoryBranch {
+  static empty = new MockHistoryBranch([])
+  items: string[]
+  constructor(items: string[]) {
+    this.items = items
+  }
+  get eventCount(): number {
+    return this.items.length
+  }
+}
+
+class MockHistoryState {
+  done: MockHistoryBranch
+  undone: MockHistoryBranch
+  prevRanges: unknown
+  prevTime: number
+  prevComposition: number
+  constructor(
+    done: MockHistoryBranch,
+    undone: MockHistoryBranch,
+    prevRanges: unknown = null,
+    prevTime = 0,
+    prevComposition = -1,
+  ) {
+    this.done = done
+    this.undone = undone
+    this.prevRanges = prevRanges
+    this.prevTime = prevTime
+    this.prevComposition = prevComposition
+  }
+}
+
+// 21. Non-default history plugin key ('history$1') clears Redo branch after rollbackWordBatch (PROBE-1B).
+{
+  const makeParagraphDoc = (text: string) => makeDoc([makeContainer('paragraph', [makeText(text)], {}, true)])
+  let currentText = 'PRIOR_USER_EDIT alpha'
+  let historyState = new MockHistoryState(
+    new MockHistoryBranch(['initial-before-user']),
+    MockHistoryBranch.empty,
+  )
+  const dispatchedMetaKeys: string[] = []
+  let undoCalls = 0
+
+  const history1Editor = {
+    state: {
+      get doc() { return makeParagraphDoc(currentText) },
+      selection: { from: 1, to: 1 },
+      plugins: [
+        {
+          key: 'history$1',
+          getState: () => historyState,
+        },
+      ],
+      get tr() {
+        const meta = new Map<string, unknown>()
+        const steps: Array<{ invert: (docBefore: string) => () => void }> = []
+        const docs: string[] = []
+        const pending: Array<() => void> = []
+        const trObj = {
+          steps,
+          docs,
+          setMeta(key: string, value: unknown) {
+            meta.set(key, value)
+            return trObj
+          },
+          insertText(replacement: string, from: number, to: number) {
+            const before = currentText
+            docs.push(before)
+            steps.push({ invert: (docBefore: string) => () => { currentText = docBefore } })
+            const startIdx = Math.max(0, from - 1)
+            const endIdx = Math.max(startIdx, to - 1)
+            pending.push(() => {
+              currentText = currentText.slice(0, startIdx) + replacement + currentText.slice(endIdx)
+            })
+            return trObj
+          },
+          _commit() {
+            for (const key of meta.keys()) dispatchedMetaKeys.push(key)
+            const history1Meta = meta.get('history$1') as { historyState?: MockHistoryState } | undefined
+            if (history1Meta?.historyState) {
+              historyState = history1Meta.historyState
+              return
+            }
+            if (pending.length > 0) {
+              const prev = currentText
+              for (const fn of pending) fn()
+              historyState = new MockHistoryState(
+                new MockHistoryBranch([...historyState.done.items, prev]),
+                MockHistoryBranch.empty,
+              )
+            }
+          },
+        }
+        return trObj
+      },
+    },
+    view: {
+      dispatch(tr: { _commit?: () => void }) {
+        tr._commit?.()
+      },
+    },
+    commands: {
+      setTextSelection() { return true },
+      undo() {
+        undoCalls += 1
+        if (historyState.done.items.length === 0) return false
+        const doneItems = [...historyState.done.items]
+        const popped = doneItems.pop()!
+        const undoneItems = [...historyState.undone.items, currentText]
+        currentText = popped
+        historyState = new MockHistoryState(
+          new MockHistoryBranch(doneItems),
+          new MockHistoryBranch(undoneItems),
+        )
+        return true
+      },
+    },
+  }
+
+  const tracker = beginWordBatchTracking(history1Editor)
+  try {
+    const step = replaceWordTextEnhanced(history1Editor, {
+      action: 'replaceText',
+      search: 'alpha',
+      replace: 'ALPHA',
+    }) as { success: boolean }
+    assert.equal(step.success, true)
+    assert.equal(historyState.done.eventCount, 2)
+
+    const rolledBack = rollbackWordBatch(history1Editor, tracker)
+    assert.equal(rolledBack, true)
+    assert.equal(undoCalls, 1)
+    assert.equal(currentText, 'PRIOR_USER_EDIT alpha')
+    assert.equal(historyState.done.eventCount, 1, 'prior user edit must remain on history$1.done')
+    assert.equal(historyState.undone.eventCount, 0, 'clearWordRedoBranch must clear redo under history$1')
+    assert.ok(dispatchedMetaKeys.includes('history$1'), 'must dispatch redo trim meta with resolved history$1 key')
+    assert.ok(!dispatchedMetaKeys.includes('history$'), 'must not hardcode history$ when plugin key is history$1')
+  } finally {
+    endWordBatchTracking(tracker)
+  }
+}
+
+// 22. Direct formatWordTextEnhanced (useChain = false) partial failure pops only created undo groups,
+//     preserves Batch 1, clears Redo, and syncs activeWordBatchTracker (PROBE-3A).
+{
+  const makeParagraphDoc = (text: string) => makeDoc([makeContainer('paragraph', [makeText(text)], {}, true)])
+  let currentTime = 1000
+  let stateLabel = 'batch1-committed'
+  let historyState = new MockHistoryState(
+    new MockHistoryBranch(['before-batch1']),
+    MockHistoryBranch.empty,
+    null,
+    0,
+    -1,
+  )
+  let undoCalls = 0
+
+  const applyDirectMutation = (nextLabel: string) => {
+    const canMerge = historyState.prevTime > 0 && (currentTime - historyState.prevTime) < 500
+    if (canMerge) {
+      historyState = new MockHistoryState(
+        historyState.done,
+        MockHistoryBranch.empty,
+        null,
+        currentTime,
+        -1,
+      )
+    } else {
+      historyState = new MockHistoryState(
+        new MockHistoryBranch([...historyState.done.items, stateLabel]),
+        MockHistoryBranch.empty,
+        null,
+        currentTime,
+        -1,
+      )
+    }
+    stateLabel = nextLabel
+  }
+
+  const directFormatEditor = {
+    state: {
+      get doc() { return makeParagraphDoc('Hello world') },
+      selection: { from: 1, to: 1 },
+      get ['history$']() { return historyState },
+      get tr() {
+        const meta = new Map<string, unknown>()
+        const trObj = {
+          setMeta(key: string, value: unknown) {
+            meta.set(key, value)
+            return trObj
+          },
+          _commit() {
+            if (meta.get('closeHistory$') === true) {
+              historyState = new MockHistoryState(historyState.done, historyState.undone, null, 0, -1)
+              return
+            }
+            const historyMeta = meta.get('history$') as { historyState?: MockHistoryState } | undefined
+            if (historyMeta?.historyState) {
+              historyState = historyMeta.historyState
+            }
+          },
+        }
+        return trObj
+      },
+    },
+    view: {
+      dispatch(tr: { _commit?: () => void }) {
+        tr._commit?.()
+      },
+    },
+    commands: {
+      setTextSelection() { return true },
+      setBold() {
+        currentTime += 10
+        applyDirectMutation('batch1+bold')
+        return true
+      },
+      setItalic() {
+        // Within 500ms: merges into the same ProseMirror undo group as setBold.
+        currentTime += 10
+        applyDirectMutation('batch1+bold+italic')
+        return true
+      },
+      setColor() {
+        return false
+      },
+      undo() {
+        undoCalls += 1
+        if (historyState.done.items.length === 0) return false
+        const doneItems = [...historyState.done.items]
+        const popped = doneItems.pop()!
+        const undoneItems = [...historyState.undone.items, stateLabel]
+        stateLabel = popped
+        historyState = new MockHistoryState(
+          new MockHistoryBranch(doneItems),
+          new MockHistoryBranch(undoneItems),
+          null,
+          0,
+          -1,
+        )
+        return true
+      },
+    },
+  }
+
+  const tracker2 = beginWordBatchTracking(directFormatEditor)
+  try {
+    const res = formatWordTextEnhanced(directFormatEditor, {
+      action: 'formatText',
+      search: 'world',
+      bold: true,
+      italic: true,
+      color: '#ff0000',
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; error?: string }
+
+    assert.equal(res.success, false)
+    assert.equal(res.changed, false)
+    assert.equal(res.rolledBack, true)
+    assert.match(res.error ?? '', /setColor/)
+    assert.equal(undoCalls, 1, 'must undo only the 1 merged format undo group, never over-undo Batch 1')
+    assert.equal(stateLabel, 'batch1-committed', 'Batch 1 committed state must remain intact')
+    assert.equal(historyState.done.eventCount, 1, 'Batch 1 must remain on history$.done')
+    assert.equal(historyState.undone.eventCount, 0, 'failed direct format rollback must clear Redo branch')
+    assert.equal(tracker2.appliedSteps, 0, 'tracker.appliedSteps must be restored after local rollback')
+    assert.equal(tracker2.createdUndoGroups, 0, 'tracker.createdUndoGroups must be restored after local rollback')
+    assert.equal(tracker2.lastObservedUndoDepth, 1, 'tracker.lastObservedUndoDepth must reflect post-rollback depth')
+    assert.equal(tracker2.allStepsInvertible, true, 'tracker.allStepsInvertible must be restored')
+
+    // Outer rollbackWordBatch must be a clean no-op with 0 additional undo calls.
+    assert.equal(rollbackWordBatch(directFormatEditor, tracker2), true)
+    assert.equal(undoCalls, 1)
+    assert.equal(historyState.done.eventCount, 1)
+  } finally {
+    endWordBatchTracking(tracker2)
+  }
+}
+
+// 23. Partial tryUndo() failure in rollbackWordBatch must NOT fall back to full tryInverseReplay() (PROBE-3B).
+{
+  const makeParagraphDoc = (text: string) => makeDoc([makeContainer('paragraph', [makeText(text)], {}, true)])
+  let currentText = 'seed alpha beta'
+  let historyState = new MockHistoryState(
+    new MockHistoryBranch(['before-seed']),
+    MockHistoryBranch.empty,
+  )
+  let undoCalls = 0
+  let inverseReplayDispatches = 0
+
+  const partialUndoFailEditor = {
+    state: {
+      get doc() { return makeParagraphDoc(currentText) },
+      selection: { from: 1, to: 1 },
+      get ['history$']() { return historyState },
+      get tr() {
+        const meta = new Map<string, unknown>()
+        const steps: Array<{ invert: (docBefore: string) => () => void }> = []
+        const docs: string[] = []
+        const pendingForward: Array<() => void> = []
+        const pendingInverse: Array<() => void> = []
+        const trObj = {
+          steps,
+          docs,
+          setMeta(key: string, value: unknown) {
+            meta.set(key, value)
+            return trObj
+          },
+          insertText(replacement: string, from: number, to: number) {
+            const before = currentText
+            docs.push(before)
+            steps.push({ invert: (docBefore: string) => () => { currentText = docBefore } })
+            const startIdx = Math.max(0, from - 1)
+            const endIdx = Math.max(startIdx, to - 1)
+            pendingForward.push(() => {
+              currentText = currentText.slice(0, startIdx) + replacement + currentText.slice(endIdx)
+            })
+            return trObj
+          },
+          step(invFn: () => void) {
+            pendingInverse.push(invFn)
+            return trObj
+          },
+          _commit() {
+            const historyMeta = meta.get('history$') as { historyState?: MockHistoryState } | undefined
+            if (historyMeta?.historyState) {
+              historyState = historyMeta.historyState
+              return
+            }
+            if (pendingInverse.length > 0) {
+              inverseReplayDispatches += 1
+              for (const fn of pendingInverse) fn()
+              return
+            }
+            if (pendingForward.length > 0) {
+              const prev = currentText
+              for (const fn of pendingForward) fn()
+              historyState = new MockHistoryState(
+                new MockHistoryBranch([...historyState.done.items, prev]),
+                MockHistoryBranch.empty,
+              )
+            }
+          },
+        }
+        return trObj
+      },
+    },
+    view: {
+      dispatch(tr: { _commit?: () => void }) {
+        tr._commit?.()
+      },
+    },
+    commands: {
+      setTextSelection() { return true },
+      undo() {
+        undoCalls += 1
+        // 1st undo succeeds; 2nd undo fails mid-rollback.
+        if (undoCalls === 2) return false
+        if (historyState.done.items.length === 0) return false
+        const doneItems = [...historyState.done.items]
+        const popped = doneItems.pop()!
+        const undoneItems = [...historyState.undone.items, currentText]
+        currentText = popped
+        historyState = new MockHistoryState(
+          new MockHistoryBranch(doneItems),
+          new MockHistoryBranch(undoneItems),
+        )
+        return true
+      },
+    },
+  }
+
+  const tracker = beginWordBatchTracking(partialUndoFailEditor)
+  try {
+    const step1 = replaceWordTextEnhanced(partialUndoFailEditor, {
+      action: 'replaceText',
+      search: 'alpha',
+      replace: 'ALPHA',
+    }) as { success: boolean }
+    const step2 = replaceWordTextEnhanced(partialUndoFailEditor, {
+      action: 'replaceText',
+      search: 'beta',
+      replace: 'BETA',
+    }) as { success: boolean }
+    assert.equal(step1.success, true)
+    assert.equal(step2.success, true)
+    assert.equal(historyState.done.eventCount, 3)
+
+    const rolledBack = rollbackWordBatch(partialUndoFailEditor, tracker)
+    assert.equal(rolledBack, false, 'partial tryUndo() failure must return false')
+    assert.equal(undoCalls, 2)
+    assert.equal(inverseReplayDispatches, 0, 'partial tryUndo() failure must NOT trigger full tryInverseReplay()')
+    assert.equal(historyState.done.eventCount, 2)
+    assert.equal(historyState.undone.eventCount, 0, 'dirty redo branch from partial undo must be cleared')
+    assert.equal(currentText, 'seed ALPHA beta')
+  } finally {
+    endWordBatchTracking(tracker)
+  }
+}
+
+// 24. endWordBatchTracking symmetrically closes ProseMirror history group so user input within 500ms
+//     forms an independent undo group (PROBE-4A/4B).
+{
+  const makeParagraphDoc = (text: string) => makeDoc([makeContainer('paragraph', [makeText(text)], {}, true)])
+  let currentTime = 2000
+  let currentText = 'initial text'
+  let historyState = new MockHistoryState(MockHistoryBranch.empty, MockHistoryBranch.empty, null, 0, -1)
+  let closeHistoryDispatches = 0
+
+  const applyTimedEdit = (nextText: string) => {
+    const canMerge = historyState.prevTime > 0 && (currentTime - historyState.prevTime) < 500
+    if (canMerge) {
+      historyState = new MockHistoryState(historyState.done, MockHistoryBranch.empty, null, currentTime, -1)
+    } else {
+      historyState = new MockHistoryState(
+        new MockHistoryBranch([...historyState.done.items, currentText]),
+        MockHistoryBranch.empty,
+        null,
+        currentTime,
+        -1,
+      )
+    }
+    currentText = nextText
+  }
+
+  const boundaryEditor = {
+    state: {
+      get doc() { return makeParagraphDoc(currentText) },
+      selection: { from: 1, to: 1 },
+      get ['history$']() { return historyState },
+      get tr() {
+        const meta = new Map<string, unknown>()
+        const pending: Array<() => void> = []
+        const trObj = {
+          steps: [] as unknown[],
+          docs: [] as unknown[],
+          setMeta(key: string, value: unknown) {
+            meta.set(key, value)
+            return trObj
+          },
+          insertText(replacement: string, from: number, to: number) {
+            const startIdx = Math.max(0, from - 1)
+            const endIdx = Math.max(startIdx, to - 1)
+            pending.push(() => {
+              currentTime += 10
+              applyTimedEdit(currentText.slice(0, startIdx) + replacement + currentText.slice(endIdx))
+            })
+            return trObj
+          },
+          _commit() {
+            if (meta.get('closeHistory$') === true) {
+              assert.equal(meta.get(AGENT_EDIT_META_KEY), true)
+              closeHistoryDispatches += 1
+              historyState = new MockHistoryState(historyState.done, historyState.undone, null, 0, -1)
+              return
+            }
+            for (const fn of pending) fn()
+          },
+        }
+        return trObj
+      },
+    },
+    view: {
+      dispatch(tr: { _commit?: () => void }) {
+        tr._commit?.()
+      },
+    },
+    commands: {
+      setTextSelection() { return true },
+      undo() {
+        if (historyState.done.items.length === 0) return false
+        const doneItems = [...historyState.done.items]
+        const popped = doneItems.pop()!
+        currentText = popped
+        historyState = new MockHistoryState(
+          new MockHistoryBranch(doneItems),
+          MockHistoryBranch.empty,
+          null,
+          0,
+          -1,
+        )
+        return true
+      },
+    },
+  }
+
+  const tracker = beginWordBatchTracking(boundaryEditor)
+  assert.equal(closeHistoryDispatches, 1, 'beginWordBatchTracking must close history group')
+  const aiRes = replaceWordTextEnhanced(boundaryEditor, {
+    action: 'replaceText',
+    search: 'initial',
+    replace: 'AI_BATCH_1',
+  }) as { success: boolean }
+  assert.equal(aiRes.success, true)
+  assert.equal(currentText, 'AI_BATCH_1 text')
+  assert.equal(historyState.done.eventCount, 1)
+
+  endWordBatchTracking(tracker)
+  assert.equal(closeHistoryDispatches, 2, 'endWordBatchTracking must symmetrically close history group')
+
+  // Simulate user typing within 50ms (< 500ms ProseMirror merge window) after batch completion.
+  currentTime += 50
+  applyTimedEdit('AI_BATCH_1 text + USER_TYPING')
+  assert.equal(historyState.done.eventCount, 2, 'user edit within 500ms after AI batch must form a new undo group')
+
+  // Single Ctrl+Z must revert ONLY user typing and preserve AI Batch 1.
+  assert.equal(boundaryEditor.commands.undo(), true)
+  assert.equal(currentText, 'AI_BATCH_1 text', 'single undo must preserve AI Batch 1 and only undo user typing')
+  assert.equal(historyState.done.eventCount, 1)
+}
+
 console.log('word agent ops atomic chain & selection restore: ok')

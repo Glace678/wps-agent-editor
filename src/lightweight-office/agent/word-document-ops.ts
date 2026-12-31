@@ -2298,21 +2298,30 @@ function closeWordHistoryGroup(editor: any): boolean {
   }
 }
 
-function getWordHistoryPluginState(editor: any): any {
+interface ResolvedWordHistoryPlugin {
+  key: string
+  pluginState: any
+}
+
+function resolveWordHistoryPlugin(editor: any): ResolvedWordHistoryPlugin | null {
   const state = editor?.state
   if (!state || typeof state !== 'object') return null
   if (state[HISTORY_PLUGIN_KEY]?.done) {
-    return state[HISTORY_PLUGIN_KEY]
+    return { key: HISTORY_PLUGIN_KEY, pluginState: state[HISTORY_PLUGIN_KEY] }
   }
   if (Array.isArray(state.plugins)) {
     for (const plugin of state.plugins) {
       const key = typeof plugin?.key === 'string' ? plugin.key : ''
       if (key !== HISTORY_PLUGIN_KEY && !key.startsWith(HISTORY_PLUGIN_KEY)) continue
       const pluginState = typeof plugin.getState === 'function' ? plugin.getState(state) : state[key]
-      if (pluginState?.done) return pluginState
+      if (pluginState?.done) return { key, pluginState }
     }
   }
   return null
+}
+
+function getWordHistoryPluginState(editor: any): any {
+  return resolveWordHistoryPlugin(editor)?.pluginState ?? null
 }
 
 function getWordUndoDepth(editor: any): number | null {
@@ -2325,8 +2334,9 @@ function getWordUndoDepth(editor: any): number | null {
 }
 
 function clearWordRedoBranch(editor: any, emptyUndoneHint: any): void {
-  const postUndoHistory = getWordHistoryPluginState(editor)
-  if (!postUndoHistory?.undone) return
+  const resolvedHistory = resolveWordHistoryPlugin(editor)
+  const postUndoHistory = resolvedHistory?.pluginState
+  if (!resolvedHistory || !postUndoHistory?.undone) return
   const undoneCount = typeof postUndoHistory.undone.eventCount === 'number'
     ? postUndoHistory.undone.eventCount
     : 0
@@ -2356,7 +2366,7 @@ function clearWordRedoBranch(editor: any, emptyUndoneHint: any): void {
       0,
       -1,
     )
-    tr.setMeta(HISTORY_PLUGIN_KEY, {
+    tr.setMeta(resolvedHistory.key, {
       redo: false,
       historyState: trimmedHistoryState,
     })
@@ -2444,6 +2454,9 @@ export function beginWordBatchTracking(editor: any): WordBatchRollbackTracker {
 
 export function endWordBatchTracking(tracker: WordBatchRollbackTracker): void {
   if (activeWordBatchTracker === tracker) {
+    if (tracker.initialUndoDepth !== null) {
+      closeWordHistoryGroup(tracker.editor)
+    }
     activeWordBatchTracker = null
   }
 }
@@ -2452,10 +2465,13 @@ export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker
   if (tracker.appliedSteps <= 0) return true
   if (!editor) return false
 
-  const tryUndo = (): boolean | null => {
-    if (typeof editor.commands?.undo !== 'function') return null
+  type UndoAttemptStatus = 'succeeded' | 'not_started' | 'partial_failure' | 'unavailable'
+
+  const tryUndo = (): UndoAttemptStatus => {
+    if (typeof editor.commands?.undo !== 'function') return 'unavailable'
+    const preUndoUndone = getWordHistoryPluginState(editor)?.undone ?? null
+    let performedUndos = 0
     try {
-      const preUndoUndone = getWordHistoryPluginState(editor)?.undone ?? null
       const currentUndoDepth = tracker.initialUndoDepth !== null
         ? getWordUndoDepth(editor)
         : null
@@ -2467,19 +2483,30 @@ export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker
           undoCount = currentUndoDepth - tracker.initialUndoDepth
         }
       }
-      if (undoCount <= 0) return false
+      if (undoCount <= 0) return 'not_started'
       for (let i = 0; i < undoCount; i++) {
         if (tracker.initialUndoDepth !== null) {
           const depthNow = getWordUndoDepth(editor)
           if (depthNow !== null && depthNow <= 0) break
         }
-        if (editor.commands.undo() === false) return false
+        if (editor.commands.undo() === false) {
+          if (performedUndos > 0) {
+            clearWordRedoBranch(editor, preUndoUndone)
+            return 'partial_failure'
+          }
+          return 'not_started'
+        }
+        performedUndos += 1
       }
       clearWordRedoBranch(editor, preUndoUndone)
       restoreWordSelection(editor, tracker.initialSelection)
-      return true
+      return 'succeeded'
     } catch {
-      return false
+      if (performedUndos > 0) {
+        clearWordRedoBranch(editor, preUndoUndone)
+        return 'partial_failure'
+      }
+      return 'not_started'
     }
   }
 
@@ -2512,13 +2539,14 @@ export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker
   // When real ProseMirror history$ is present (isolated via closeHistory$), pop AI undo groups
   // cleanly with depth-bounded commands.undo() FIRST so no phantom entries remain on history$.done.
   if (tracker.initialUndoDepth !== null && typeof editor.commands?.undo === 'function') {
-    const undone = tryUndo()
-    if (undone === true) return true
+    const undoStatus = tryUndo()
+    if (undoStatus === 'succeeded') return true
+    if (undoStatus === 'partial_failure') return false
     return tryInverseReplay()
   }
 
   if (tryInverseReplay()) return true
-  return tryUndo() === true
+  return tryUndo() === 'succeeded'
 }
 
 const WORD_TABLE_COMMAND_MAP: Record<string, string> = {
@@ -2893,6 +2921,11 @@ export function formatWordTextEnhanced(
   let selectionMutated = false
   let selectionRestoredInChain = false
   let directMutatingSteps = 0
+  const preFormatUndoDepth = !useChain ? getWordUndoDepth(editor) : null
+  const preFormatUndone = !useChain ? (getWordHistoryPluginState(editor)?.undone ?? null) : null
+  const prevBatchAppliedSteps = activeWordBatchTracker?.appliedSteps ?? 0
+  const prevBatchCreatedUndoGroups = activeWordBatchTracker?.createdUndoGroups ?? 0
+  const prevBatchLastObservedUndoDepth = activeWordBatchTracker?.lastObservedUndoDepth ?? null
   const prevBatchInvertible = activeWordBatchTracker?.allStepsInvertible ?? true
 
   const hasCmd = (cmdName: string): boolean =>
@@ -2998,27 +3031,76 @@ export function formatWordTextEnhanced(
     if (rejectedCommands.length > 0) {
       if (directMutatingSteps > 0) {
         let rolledBack = false
-        let undoneSteps = 0
-        if (typeof cmds.undo === 'function') {
-          try {
-            let allUndone = true
-            for (let i = 0; i < directMutatingSteps; i++) {
-              const undone = cmds.undo()
-              if (undone === false) {
-                allUndone = false
-                break
+        const currentUndoDepth = preFormatUndoDepth !== null ? getWordUndoDepth(editor) : null
+        if (preFormatUndoDepth !== null && currentUndoDepth !== null) {
+          const undoGroupsToPop = Math.max(0, currentUndoDepth - preFormatUndoDepth)
+          let undoneGroups = 0
+          if (undoGroupsToPop > 0 && typeof cmds.undo === 'function') {
+            try {
+              let allUndone = true
+              for (let i = 0; i < undoGroupsToPop; i++) {
+                const undone = cmds.undo()
+                if (undone === false) {
+                  allUndone = false
+                  break
+                }
+                undoneGroups += 1
               }
-              undoneSteps += 1
+              rolledBack = allUndone
+            } catch {
+              rolledBack = false
             }
-            rolledBack = allUndone
-          } catch {
-            rolledBack = false
+            if (undoneGroups > 0) {
+              clearWordRedoBranch(editor, preFormatUndone)
+            }
           }
-        }
-        if (activeWordBatchTracker && undoneSteps > 0) {
-          activeWordBatchTracker.appliedSteps = Math.max(0, activeWordBatchTracker.appliedSteps - undoneSteps)
-          if (rolledBack) {
-            activeWordBatchTracker.allStepsInvertible = prevBatchInvertible
+          if (activeWordBatchTracker) {
+            const postRollbackDepth = getWordUndoDepth(editor)
+            if (rolledBack) {
+              activeWordBatchTracker.appliedSteps = prevBatchAppliedSteps
+              activeWordBatchTracker.createdUndoGroups = prevBatchCreatedUndoGroups
+              activeWordBatchTracker.lastObservedUndoDepth = postRollbackDepth ?? prevBatchLastObservedUndoDepth
+              activeWordBatchTracker.allStepsInvertible = prevBatchInvertible
+            } else if (undoneGroups > 0) {
+              activeWordBatchTracker.appliedSteps = Math.max(
+                prevBatchAppliedSteps,
+                activeWordBatchTracker.appliedSteps - undoneGroups,
+              )
+              activeWordBatchTracker.createdUndoGroups = Math.max(
+                0,
+                activeWordBatchTracker.createdUndoGroups - undoneGroups,
+              )
+              if (postRollbackDepth !== null) {
+                activeWordBatchTracker.lastObservedUndoDepth = postRollbackDepth
+                if (activeWordBatchTracker.createdUndoGroups > postRollbackDepth) {
+                  activeWordBatchTracker.createdUndoGroups = postRollbackDepth
+                }
+              }
+            }
+          }
+        } else {
+          let undoneSteps = 0
+          if (typeof cmds.undo === 'function') {
+            try {
+              let allUndone = true
+              for (let i = 0; i < directMutatingSteps; i++) {
+                const undone = cmds.undo()
+                if (undone === false) {
+                  allUndone = false
+                  break
+                }
+                undoneSteps += 1
+              }
+              rolledBack = allUndone
+            } catch {
+              rolledBack = false
+            }
+          }
+          if (activeWordBatchTracker && undoneSteps > 0) {
+            activeWordBatchTracker.appliedSteps = Math.max(0, activeWordBatchTracker.appliedSteps - undoneSteps)
+            if (rolledBack) {
+              activeWordBatchTracker.allStepsInvertible = prevBatchInvertible
+            }
           }
         }
         return {
