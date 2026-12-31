@@ -392,20 +392,9 @@ impl ConversationStore {
                     {
                         return;
                     }
-                    if atomic_write_json(
-                        &store.index_path,
-                        &ConversationIndexRef {
-                            version: DATA_SCHEMA_VERSION,
-                            conversations: &outcome.summaries,
-                        },
-                    )
-                    .is_ok()
-                    {
-                        let _old = std::mem::replace(
-                            &mut *store.summaries.write(),
-                            Arc::new(outcome.summaries),
-                        );
-                    }
+                    let next = Arc::new(outcome.summaries);
+                    store.persist_index_best_effort(next.as_slice(), "background reconcile");
+                    let _old = std::mem::replace(&mut *store.summaries.write(), next);
                     return;
                 }
             });
@@ -435,95 +424,120 @@ impl ConversationStore {
         max_bytes: usize,
         acquire_write_gate: bool,
     ) -> AppResult<ConversationRecord> {
+        self.get_with_limit_inner_with_writer(
+            id,
+            max_bytes,
+            acquire_write_gate,
+            crate::files::atomic::write_atomic,
+        )
+    }
+
+    #[cfg(test)]
+    fn get_with_restore_writer(
+        &self,
+        id: &str,
+        write_restored: impl FnOnce(&Path, &[u8]) -> AppResult<()>,
+    ) -> AppResult<ConversationRecord> {
+        self.get_with_limit_inner_with_writer(
+            id,
+            MAX_CONVERSATION_RECORD_BYTES,
+            true,
+            write_restored,
+        )
+    }
+
+    fn get_with_limit_inner_with_writer(
+        &self,
+        id: &str,
+        max_bytes: usize,
+        acquire_write_gate: bool,
+        write_restored: impl FnOnce(&Path, &[u8]) -> AppResult<()>,
+    ) -> AppResult<ConversationRecord> {
         validate_conversation_id(id)?;
         let path = self.record_path(id);
-        let primary_error = match self.try_read_primary_record(id, &path, max_bytes)? {
+        let primary_failure = match self.try_read_primary_record(id, &path, max_bytes)? {
             Ok(record) => return Ok(record),
-            Err(error) => error,
+            Err(failure) => failure,
         };
 
         // Hold `write_gate` across the re-check and `.bak` restore so `get()`
         // cannot race with a concurrent `delete()` or `save()` to resurrect a
         // deleted file or clobber a newer write.
         let _gate = acquire_write_gate.then(|| self.write_gate.lock());
-        let primary_error = if acquire_write_gate {
+        let primary_failure = if acquire_write_gate {
             match self.try_read_primary_record(id, &path, max_bytes)? {
                 Ok(record) => return Ok(record),
-                Err(error) => error,
+                Err(failure) => failure,
             }
         } else {
-            primary_error
+            primary_failure
         };
 
         let backup = path.with_file_name(format!("{id}.json.bak"));
-        if let Ok(backup_bytes) = read_capped_file(&backup, max_bytes) {
-            match decode_versioned_json::<ConversationFile>(&backup_bytes, "conversation") {
-                Ok(file) if file.conversation.summary.id == id => {
-                    let quarantined = match crate::state::quarantine(&path) {
-                        Ok(quarantined) => Some(quarantined),
-                        Err(error) if error.code == crate::error::codes::NOT_FOUND => None,
-                        Err(quarantine_error) => {
-                            log::warn!(
-                                "Could not quarantine damaged conversation {id} at {} before backup restore: {quarantine_error}",
-                                path.display()
-                            );
-                            push_recovery_notice(
-                                &self.notices,
-                                "conversation record",
-                                "restored-backup",
-                                &path,
-                                format!(
-                                    "Loaded conversation {id} from a validated backup without overwriting the damaged file"
-                                ),
-                            );
-                            return Ok(file.conversation);
-                        }
-                    };
-                    if let Err(restore_error) =
-                        crate::files::atomic::write_atomic(&path, &backup_bytes)
-                    {
-                        log::warn!(
-                            "Could not restore conversation {id} from {}: {restore_error}",
-                            backup.display()
-                        );
-                        if let Some(quarantined) = quarantined {
-                            push_recovery_notice(
-                                &self.notices,
-                                "conversation record",
-                                "quarantined",
-                                &quarantined,
-                                format!(
-                                    "Isolated damaged conversation record; backup restore failed: {restore_error}"
-                                ),
-                            );
-                        }
-                    } else {
-                        self.write_epoch.fetch_add(1, Ordering::AcqRel);
-                        self.sync_restored_summary_locked(file.conversation.summary.clone());
-                        push_recovery_notice(
-                            &self.notices,
-                            "conversation record",
-                            "restored-backup",
+        let backup_failure = match read_capped_file(&backup, max_bytes) {
+            Ok(backup_bytes) => {
+                match decode_versioned_json::<ConversationFile>(&backup_bytes, "conversation") {
+                    Ok(file) if file.conversation.summary.id == id => {
+                        let quarantine_primary =
+                            matches!(primary_failure, PrimaryReadFailure::Corrupt(_));
+                        return self.restore_record_from_backup_locked(
+                            id,
                             &path,
-                            format!("Restored conversation {id} from a validated backup"),
+                            &backup,
+                            &backup_bytes,
+                            file.conversation,
+                            quarantine_primary,
+                            write_restored,
                         );
                     }
-                    return Ok(file.conversation);
+                    Err(error) if error.code == crate::error::codes::UNSUPPORTED_DATA_VERSION => {
+                        return Err(error);
+                    }
+                    Ok(_) => Some(AppError::new(
+                        crate::error::codes::INVALID_DATA,
+                        "Conversation backup id does not match its file name",
+                    )),
+                    Err(error) => Some(error),
                 }
-                Err(error) if error.code == crate::error::codes::UNSUPPORTED_DATA_VERSION => {
-                    return Err(error);
-                }
-                Ok(_) | Err(_) => {}
             }
-        }
+            Err(CappedReadError::TooLarge { read_bytes })
+                if matches!(primary_failure, PrimaryReadFailure::Missing(_)) =>
+            {
+                return Err(AppError::new(
+                    crate::error::codes::FILE_TOO_LARGE,
+                    format!("Conversation backup record exceeds maximum size of {max_bytes} bytes"),
+                )
+                .with_details(serde_json::json!({
+                    "id": id,
+                    "path": backup.to_string_lossy(),
+                    "limitBytes": max_bytes,
+                    "readBytes": read_bytes,
+                })));
+            }
+            Err(CappedReadError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(CappedReadError::Io(error))
+                if matches!(primary_failure, PrimaryReadFailure::Missing(_)) =>
+            {
+                return Err(error.into());
+            }
+            Err(CappedReadError::TooLarge { .. } | CappedReadError::Io(_)) => None,
+        };
         drop(_gate);
+
+        let (notice_path, cause_error) = match primary_failure {
+            PrimaryReadFailure::Missing(missing_error) => match backup_failure {
+                Some(backup_error) => (&backup, backup_error),
+                None => return Err(missing_error),
+            },
+            PrimaryReadFailure::Corrupt(primary_error) => (&path, primary_error),
+        };
 
         push_recovery_notice(
             &self.notices,
             "conversation record",
             "record-corrupt",
-            &path,
-            format!("Could not read conversation {id}: {primary_error}"),
+            notice_path,
+            format!("Could not read conversation {id}: {cause_error}"),
         );
         Err(AppError::new(
             crate::error::codes::CONVERSATION_CORRUPT,
@@ -531,47 +545,113 @@ impl ConversationStore {
         )
         .with_details(serde_json::json!({
             "id": id,
-            "path": path.to_string_lossy(),
-            "cause": primary_error.code,
+            "path": notice_path.to_string_lossy(),
+            "cause": cause_error.code,
         })))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn restore_record_from_backup_locked(
+        &self,
+        id: &str,
+        path: &Path,
+        backup: &Path,
+        backup_bytes: &[u8],
+        record: ConversationRecord,
+        quarantine_primary: bool,
+        write_restored: impl FnOnce(&Path, &[u8]) -> AppResult<()>,
+    ) -> AppResult<ConversationRecord> {
+        let quarantined = if quarantine_primary {
+            match crate::state::quarantine(path) {
+                Ok(quarantined) => Some(quarantined),
+                Err(error) if error.code == crate::error::codes::NOT_FOUND => None,
+                Err(quarantine_error) => {
+                    log::warn!(
+                        "Could not quarantine damaged conversation {id} at {} before backup restore: {quarantine_error}",
+                        path.display()
+                    );
+                    push_recovery_notice(
+                        &self.notices,
+                        "conversation record",
+                        "restored-backup",
+                        path,
+                        format!(
+                            "Loaded conversation {id} from a validated backup without overwriting the damaged file"
+                        ),
+                    );
+                    return Ok(record);
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Err(restore_error) = write_restored(path, backup_bytes) {
+            log::warn!(
+                "Could not restore conversation {id} from {}: {restore_error}",
+                backup.display()
+            );
+            if let Some(quarantined) = quarantined {
+                push_recovery_notice(
+                    &self.notices,
+                    "conversation record",
+                    "quarantined",
+                    &quarantined,
+                    format!(
+                        "Isolated damaged conversation record; backup restore failed: {restore_error}"
+                    ),
+                );
+            } else {
+                push_recovery_notice(
+                    &self.notices,
+                    "conversation record",
+                    "record-corrupt",
+                    backup,
+                    format!("Could not restore conversation {id} from backup: {restore_error}"),
+                );
+            }
+            return Err(restore_error);
+        }
+
+        self.write_epoch.fetch_add(1, Ordering::AcqRel);
+        self.sync_restored_summary_locked(record.summary.clone());
+        push_recovery_notice(
+            &self.notices,
+            "conversation record",
+            "restored-backup",
+            path,
+            format!("Restored conversation {id} from a validated backup"),
+        );
+        Ok(record)
+    }
+
     fn sync_restored_summary_locked(&self, summary: ConversationSummary) {
+        let id = summary.id.clone();
         let current = Arc::clone(&*self.summaries.read());
         let mut candidate: Vec<Arc<ConversationSummary>> = current.iter().cloned().collect();
         upsert_summary_into(&mut candidate, Arc::new(summary));
-        if let Err(index_error) = atomic_write_json(
-            &self.index_path,
-            &ConversationIndexRef {
-                version: DATA_SCHEMA_VERSION,
-                conversations: &candidate,
-            },
-        ) {
-            log::warn!(
-                "Could not update conversation index after backup restore {}: {index_error}",
-                self.index_path.display()
-            );
-        } else {
-            let _old = std::mem::replace(&mut *self.summaries.write(), Arc::new(candidate));
-        }
+        let next = Arc::new(candidate);
+        let _old = std::mem::replace(&mut *self.summaries.write(), Arc::clone(&next));
+        self.persist_index_best_effort(next.as_slice(), &format!("restore conversation {id}"));
     }
 
     /// Reads and decodes the primary `{id}.json` record.
     ///
     /// Returns:
     /// - `Ok(Ok(record))` when the primary file is valid.
-    /// - `Ok(Err(error))` when the primary file exists but failed versioned
-    ///   JSON decoding or id validation (eligible for `.bak` fallback).
-    /// - `Err(fatal)` for I/O errors (`NotFound`, `PermissionDenied`, etc.),
+    /// - `Ok(Err(PrimaryReadFailure::Missing(_)))` when the primary file is
+    ///   missing (`NotFound`), allowing recovery from an orphaned `{id}.json.bak`
+    ///   left behind by an interrupted restore (aligned with `state.rs`).
+    /// - `Ok(Err(PrimaryReadFailure::Corrupt(_)))` when the primary file exists
+    ///   but failed versioned JSON decoding or id validation.
+    /// - `Err(fatal)` for non-`NotFound` I/O errors (`PermissionDenied`, etc.),
     ///   oversized files (`FILE_TOO_LARGE`), or `UNSUPPORTED_DATA_VERSION`.
-    ///   Missing primary files MUST return `Err(NotFound)` and never fall back
-    ///   to `.bak` so deleted conversations cannot be resurrected.
     fn try_read_primary_record(
         &self,
         id: &str,
         path: &Path,
         max_bytes: usize,
-    ) -> AppResult<Result<ConversationRecord, AppError>> {
+    ) -> AppResult<Result<ConversationRecord, PrimaryReadFailure>> {
         let data = match read_capped_file(path, max_bytes) {
             Ok(data) => data,
             Err(CappedReadError::TooLarge { read_bytes }) => {
@@ -586,16 +666,19 @@ impl ConversationStore {
                     "readBytes": read_bytes,
                 })));
             }
+            Err(CappedReadError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Err(PrimaryReadFailure::Missing(error.into())));
+            }
             Err(CappedReadError::Io(error)) => return Err(error.into()),
         };
         match decode_versioned_json::<ConversationFile>(&data, "conversation") {
             Ok(file) if file.conversation.summary.id == id => Ok(Ok(file.conversation)),
-            Ok(_) => Ok(Err(AppError::new(
+            Ok(_) => Ok(Err(PrimaryReadFailure::Corrupt(AppError::new(
                 crate::error::codes::INVALID_DATA,
                 "Conversation id does not match its file name",
-            ))),
+            )))),
             Err(error) if error.code == crate::error::codes::UNSUPPORTED_DATA_VERSION => Err(error),
-            Err(error) => Ok(Err(error)),
+            Err(error) => Ok(Err(PrimaryReadFailure::Corrupt(error))),
         }
     }
 
@@ -730,7 +813,9 @@ impl ConversationStore {
         let path = self.record_path(id);
         let backup = path.with_file_name(format!("{id}.json.bak"));
         let mut removed_any_file = false;
-        for target in [&path, &backup] {
+        // Remove `.json.bak` before `.json` so an interrupted delete never leaves
+        // an orphaned backup file behind that could resurrect the conversation.
+        for target in [&backup, &path] {
             match fs::remove_file(target) {
                 Ok(()) => removed_any_file = true,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -982,6 +1067,11 @@ impl ConversationStore {
         upsert_summary_into(&mut next, Arc::new(summary));
         let _old = std::mem::replace(&mut *self.summaries.write(), Arc::new(next));
     }
+}
+
+enum PrimaryReadFailure {
+    Missing(AppError),
+    Corrupt(AppError),
 }
 
 pub(super) enum CappedReadError {

@@ -728,7 +728,7 @@ fn get_does_not_fall_back_to_backup_on_unsupported_data_version() {
 }
 
 #[test]
-fn get_does_not_fall_back_to_backup_when_primary_is_missing() {
+fn get_restores_missing_primary_from_valid_backup_and_deleted_conversation_stays_not_found() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("conversations");
     let notices = new_recovery_notices();
@@ -773,19 +773,38 @@ fn get_does_not_fall_back_to_backup_when_primary_is_missing() {
     fs::remove_file(&record_path).unwrap();
     assert!(backup_path.is_file());
 
-    let error = store.get(id).unwrap_err();
-    assert_eq!(error.code, crate::error::codes::NOT_FOUND);
-    assert!(
-        !record_path.exists(),
-        "missing primary record must never be resurrected from .bak"
+    // Aligned with `state.rs`: a missing primary with a valid `.bak` recovers
+    // the primary file atomically and emits a `restored-backup` notice.
+    let restored = store.get(id).unwrap();
+    assert_eq!(restored.summary.id, id);
+    assert_eq!(restored.summary.title, "V1");
+    assert_eq!(restored.messages[0].content, "v1");
+    assert_eq!(
+        fs::read(&record_path).unwrap(),
+        fs::read(&backup_path).unwrap()
     );
-    assert!(notices.lock().iter().all(|notice| {
-        !(notice.resource == "conversation record" && notice.action == "restored-backup")
+    assert!(notices.lock().iter().any(|notice| {
+        notice.resource == "conversation record" && notice.action == "restored-backup"
     }));
+    assert_eq!(store.list()[0].title, "V1");
 
+    // Explicit `delete()` removes both `.json.bak` and `.json`, so subsequent
+    // reads and restarts never resurrect deleted conversations.
     assert!(store.delete(id).unwrap());
+    assert!(!record_path.exists());
+    assert!(!backup_path.exists());
+    let deleted_error = store.get(id).unwrap_err();
+    assert_eq!(deleted_error.code, crate::error::codes::NOT_FOUND);
+
     let missing_error = store.get("never-existed-id").unwrap_err();
     assert_eq!(missing_error.code, crate::error::codes::NOT_FOUND);
+
+    let reopened = ConversationStore::new(root, temp.path()).unwrap();
+    assert!(reopened.list().is_empty());
+    assert_eq!(
+        reopened.get(id).unwrap_err().code,
+        crate::error::codes::NOT_FOUND
+    );
 }
 
 #[test]
@@ -1747,10 +1766,24 @@ fn get_backup_restore_succeeds_when_index_rewrite_fails() {
 
     let recovered = store.get(id).unwrap();
     assert_eq!(recovered.summary, v1.summary);
-    // In-memory summaries remain unchanged when `index.json` write fails.
+    // Once the primary record is restored on disk, in-memory summaries must
+    // immediately reflect the restored summary even if `index.json` write fails.
     let listed = store.list();
     assert_eq!(listed.len(), 1);
-    assert_eq!(*listed[0], v2.summary);
+    assert_eq!(*listed[0], v1.summary);
+    assert_ne!(*listed[0], v2.summary);
+
+    // Clearing the `index.json` blocker and restarting rebuilds a consistent index.
+    drop(store);
+    fs::remove_dir(&index_path).unwrap();
+    let reopened = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let reopened_list = reopened.list();
+    assert_eq!(reopened_list.len(), 1);
+    assert_eq!(*reopened_list[0], v1.summary);
+    let persisted_index: ConversationIndex =
+        read_versioned_json(&index_path, "conversation index", &new_recovery_notices()).unwrap();
+    assert_eq!(persisted_index.conversations.len(), 1);
+    assert_eq!(persisted_index.conversations[0], v1.summary);
 }
 
 #[test]
@@ -2084,4 +2117,164 @@ fn save_enforces_tool_call_count_and_name_caps() {
         .unwrap_err();
     assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
     assert_eq!(err.details.as_ref().unwrap()["kind"], "message-tool-action");
+}
+
+#[test]
+fn interrupted_restore_after_quarantine_recovers_via_second_get_and_cold_index_scan() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let notices = new_recovery_notices();
+    let store =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+    let id = "conv-interrupted-restore";
+    let v1 = store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("First Intact Title".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v1 intact content".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Second Title".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "v2 content".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+
+    let record_path = root.join(format!("{id}.json"));
+    let backup_path = root.join(format!("{id}.json.bak"));
+    assert!(backup_path.is_file());
+    fs::write(&record_path, b"{corrupt-before-disk-full").unwrap();
+
+    // T4.1: quarantine succeeds, then write_atomic fails (e.g. disk full).
+    // `get()` must surface the error instead of masking it as Ok, while
+    // preserving both the `.corrupt.*` evidence and the intact `.bak`.
+    let err = store
+        .get_with_restore_writer(id, |_path, _bytes| {
+            Err(AppError::new(
+                crate::error::codes::IO_ERROR,
+                "simulated disk full",
+            ))
+        })
+        .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::IO_ERROR);
+    assert!(!record_path.exists());
+    assert!(backup_path.is_file());
+    let quarantined_files: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{id}.json.corrupt.")))
+        })
+        .collect();
+    assert_eq!(quarantined_files.len(), 1);
+    assert_eq!(
+        fs::read(&quarantined_files[0]).unwrap(),
+        b"{corrupt-before-disk-full"
+    );
+    assert!(notices.lock().iter().any(|notice| {
+        notice.resource == "conversation record"
+            && notice.action == "quarantined"
+            && notice.message.contains("backup restore failed")
+    }));
+
+    // Cold restart with only the orphaned `.bak` on disk: `index_scan` must
+    // discover the valid `.bak`, rebuild `index.json`, and show it in `list()`.
+    drop(store);
+    let restart_notices = new_recovery_notices();
+    let reopened =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), restart_notices.clone())
+            .unwrap();
+    let listed = reopened.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(*listed[0], v1.summary);
+    assert!(
+        !record_path.exists(),
+        "index_scan indexes the orphan .bak and defers primary reconstruction to get()"
+    );
+
+    // Subsequent `get()` recovers `{id}.json` from `{id}.json.bak`, syncs
+    // summaries, and emits a `restored-backup` notice.
+    let recovered = reopened.get(id).unwrap();
+    assert_eq!(recovered.summary, v1.summary);
+    assert_eq!(recovered.messages[0].content, "v1 intact content");
+    assert_eq!(
+        fs::read(&record_path).unwrap(),
+        fs::read(&backup_path).unwrap()
+    );
+    assert!(restart_notices.lock().iter().any(|notice| {
+        notice.resource == "conversation record" && notice.action == "restored-backup"
+    }));
+}
+
+#[test]
+fn orphaned_corrupt_backup_is_quarantined_on_startup_and_reported_on_get() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    fs::create_dir_all(&root).unwrap();
+    let id = "conv-orphan-corrupt-bak";
+    let backup_path = root.join(format!("{id}.json.bak"));
+    fs::write(&backup_path, b"{broken-orphan-bak").unwrap();
+
+    // Runtime `get()` with missing primary and corrupt `.bak` returns
+    // `CONVERSATION_CORRUPT` and preserves the damaged `.bak` in place.
+    let runtime_notices = new_recovery_notices();
+    let empty_root = temp.path().join("runtime-only");
+    let runtime_store = ConversationStore::new_with_recovery(
+        empty_root.clone(),
+        temp.path(),
+        runtime_notices.clone(),
+    )
+    .unwrap();
+    let runtime_bak = empty_root.join(format!("{id}.json.bak"));
+    fs::write(&runtime_bak, b"{broken-orphan-bak").unwrap();
+    let err = runtime_store.get(id).unwrap_err();
+    assert_eq!(err.code, crate::error::codes::CONVERSATION_CORRUPT);
+    assert_eq!(fs::read(&runtime_bak).unwrap(), b"{broken-orphan-bak");
+    assert!(runtime_notices.lock().iter().any(|notice| {
+        notice.resource == "conversation record" && notice.action == "record-corrupt"
+    }));
+
+    // Cold startup scan quarantines the corrupt orphan `.bak` for forensics.
+    let startup_notices = new_recovery_notices();
+    let store =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), startup_notices.clone())
+            .unwrap();
+    assert!(store.list().is_empty());
+    assert!(!backup_path.exists());
+    let quarantined: Vec<PathBuf> = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&format!("{id}.json.bak.corrupt.")))
+        })
+        .collect();
+    assert_eq!(quarantined.len(), 1);
+    assert_eq!(fs::read(&quarantined[0]).unwrap(), b"{broken-orphan-bak");
+    assert!(startup_notices.lock().iter().any(|notice| {
+        notice.resource == "conversation record" && notice.action == "quarantined"
+    }));
 }

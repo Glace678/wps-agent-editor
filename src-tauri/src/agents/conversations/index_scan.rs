@@ -1,14 +1,40 @@
 use super::*;
 use std::collections::HashSet;
 
+enum RecordFileKind<'a> {
+    Primary(&'a str),
+    Backup(&'a str),
+}
+
+fn classify_record_filename(path: &Path) -> Option<RecordFileKind<'_>> {
+    let file_name = path.file_name().and_then(|value| value.to_str())?;
+    if file_name == "index.json" || file_name == "index.json.bak" {
+        return None;
+    }
+    if let Some(id) = file_name.strip_suffix(".json.bak") {
+        if validate_conversation_id(id).is_ok() {
+            return Some(RecordFileKind::Backup(id));
+        }
+        return None;
+    }
+    if let Some(id) = file_name.strip_suffix(".json") {
+        if validate_conversation_id(id).is_ok() {
+            return Some(RecordFileKind::Primary(id));
+        }
+    }
+    None
+}
+
 /// Cheap directory-entry check used on startup to verify that the set of
 /// `{id}.json` record filenames matches `index.json` without reading or parsing
-/// any individual conversation file.
+/// any individual conversation file. Any orphaned `{id}.json.bak` without a
+/// matching primary file forces a full scan so interrupted restores recover.
 pub(super) fn directory_ids_match_index(
     root: &Path,
     indexed: &[Arc<ConversationSummary>],
 ) -> AppResult<bool> {
     let mut disk_ids = HashSet::with_capacity(indexed.len());
+    let mut backup_ids = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let file_type = match entry.file_type() {
@@ -20,18 +46,18 @@ pub(super) fn directory_ids_match_index(
             continue;
         }
         let path = entry.path();
-        if path.extension().and_then(|value| value.to_str()) != Some("json")
-            || path.file_name().and_then(|value| value.to_str()) == Some("index.json")
-        {
-            continue;
+        match classify_record_filename(&path) {
+            Some(RecordFileKind::Primary(id)) => {
+                disk_ids.insert(id.to_owned());
+            }
+            Some(RecordFileKind::Backup(id)) => {
+                backup_ids.push(id.to_owned());
+            }
+            None => {}
         }
-        let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
-            continue;
-        };
-        if validate_conversation_id(id).is_err() {
-            continue;
-        }
-        disk_ids.insert(id.to_owned());
+    }
+    if backup_ids.iter().any(|id| !disk_ids.contains(id)) {
+        return Ok(false);
     }
     if disk_ids.len() != indexed.len() {
         return Ok(false);
@@ -199,6 +225,8 @@ pub(super) fn scan_conversation_records_raw(root: &Path) -> AppResult<ScanOutcom
     let mut summaries = Vec::new();
     let mut corrupt = Vec::new();
     let mut oversized = Vec::new();
+    let mut primary_ids = HashSet::new();
+    let mut backup_candidates: Vec<(String, PathBuf)> = Vec::new();
     let mut read_buf = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -211,17 +239,18 @@ pub(super) fn scan_conversation_records_raw(root: &Path) -> AppResult<ScanOutcom
             continue;
         }
         let path = entry.path();
-        if path.extension().and_then(|value| value.to_str()) != Some("json")
-            || path.file_name().and_then(|value| value.to_str()) == Some("index.json")
-        {
-            continue;
-        }
-        let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
-            continue;
+        let id = match classify_record_filename(&path) {
+            Some(RecordFileKind::Primary(id)) => {
+                let owned = id.to_owned();
+                primary_ids.insert(owned.clone());
+                owned
+            }
+            Some(RecordFileKind::Backup(id)) => {
+                backup_candidates.push((id.to_owned(), path));
+                continue;
+            }
+            None => continue,
         };
-        if validate_conversation_id(id).is_err() {
-            continue;
-        }
         match read_if_present_into(&path, &mut read_buf)? {
             CappedReadIfPresent::Present => {}
             CappedReadIfPresent::Missing => continue,
@@ -241,6 +270,38 @@ pub(super) fn scan_conversation_records_raw(root: &Path) -> AppResult<ScanOutcom
             }
             Err(error) => corrupt.push(CorruptConversationRecord {
                 path,
+                reason: error.to_string(),
+            }),
+        }
+    }
+    for (id, backup_path) in backup_candidates {
+        if primary_ids.contains(&id) {
+            continue;
+        }
+        match read_if_present_into(&backup_path, &mut read_buf)? {
+            CappedReadIfPresent::Present => {}
+            CappedReadIfPresent::Missing => continue,
+            CappedReadIfPresent::TooLarge { read_bytes } => {
+                oversized.push(OversizedConversationRecord {
+                    path: backup_path,
+                    read_bytes,
+                });
+                continue;
+            }
+        }
+        match decode_versioned_json::<ConversationFile>(&read_buf, "conversation") {
+            Ok(file) if file.conversation.summary.id == id => {
+                summaries.push(Arc::new(file.conversation.summary));
+            }
+            Ok(_) => corrupt.push(CorruptConversationRecord {
+                path: backup_path,
+                reason: "Conversation backup id does not match its file name".to_owned(),
+            }),
+            Err(error) if error.code == crate::error::codes::UNSUPPORTED_DATA_VERSION => {
+                return Err(error);
+            }
+            Err(error) => corrupt.push(CorruptConversationRecord {
+                path: backup_path,
                 reason: error.to_string(),
             }),
         }
