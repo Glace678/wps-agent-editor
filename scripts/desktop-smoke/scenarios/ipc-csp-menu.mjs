@@ -1,9 +1,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { extractCspViolations } from '../lib/container-driver.mjs'
 import {
   createScenarioIsolation,
-  decodeWae1Envelope,
   readRecentFilesProof,
   sha256Buffer,
   verifyProductionSecurityConfig,
@@ -24,13 +24,14 @@ export const SCENARIO_METADATA = {
   riskPriority: 1,
   title: 'Real Rust IPC, strict production CSP/Capabilities, and native menu routing',
   description:
-    'Opens a fixture document in a real Tauri v2 container under strict production CSP (withGlobalTauri: false), verifies save + WAE1 binary readback, asserts zero CSP violations, verifies AccessRegistry denial on unauthorized paths, confirms app_menu_perform -> emit_to("menu:*") delivery, and proves Rust backend participation via saved file content and v2/recent-files.json.',
+    'Opens a fixture document in an unmodified Tauri v2 container under strict production CSP (withGlobalTauri: false), saves via real two-step AppMenuBar clicks (app-menu-file -> app-menu-action-save), verifies disk persistence, DOM state, real Rust IPC readback via documents_read_file, AccessRegistry denial on unauthorized paths, zero CSP violations, and v2/recent-files.json backend proof.',
   covers: [
     'src-tauri/tauri.conf.json:13-31',
     'src-tauri/capabilities/main.json',
     'src-tauri/src/files/access.rs',
-    'src-tauri/src/documents/envelope.rs',
+    'src-tauri/src/commands/documents.rs:documents_read_file',
     'src-tauri/src/commands/app.rs:app_menu_perform',
+    'src/components/layout/AppMenuBar.tsx:295,340',
   ],
   requiresDisplay: true,
   pendingRealDeviceChecks: [
@@ -76,8 +77,6 @@ export async function runScenario(harness, options = {}) {
     const initialText = 'PR-A initial authorized document content\n'
     const updatedMarker = `PR-A saved via real Tauri IPC (${Date.now()})`
     const authorizedTextPath = isolation.writeWorkspaceFixture('authorized-note.txt', initialText)
-    const binaryPayload = Buffer.from([0x00, 0x57, 0x41, 0x45, 0x31, 0x01, 0x7f, 0x80, 0xfe, 0xff])
-    const authorizedBinaryPath = isolation.writeWorkspaceFixture('authorized-binary.bin', binaryPayload)
     const unauthorizedPath = isolation.writeUnauthorizedFixture('secret-outside-grant.txt', 'TOP-SECRET-UNGRANTED')
 
     session = await harness.launch({
@@ -88,16 +87,18 @@ export async function runScenario(harness, options = {}) {
     })
 
     const runtimeSecurity = await session.evaluate(`() => {
-      const violations = [];
-      window.__WAE_SMOKE_CSP_VIOLATIONS__ = violations;
+      document.documentElement.dataset.cspViolations = '[]';
       document.addEventListener('securitypolicyviolation', (event) => {
-        violations.push({
+        const existing = JSON.parse(document.documentElement.dataset.cspViolations || '[]');
+        existing.push({
           violatedDirective: event.violatedDirective,
           blockedURI: event.blockedURI,
         });
+        document.documentElement.dataset.cspViolations = JSON.stringify(existing);
       });
       return {
         hasGlobalTauri: typeof window.__TAURI__ !== 'undefined',
+        hasTauriInternals: Boolean(window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function'),
         origin: window.location.origin,
       };
     }`)
@@ -105,6 +106,10 @@ export async function runScenario(harness, options = {}) {
     assertCondition(
       runtimeSecurity.hasGlobalTauri === false,
       'window.__TAURI__ must be undefined when withGlobalTauri is false',
+    )
+    assertCondition(
+      runtimeSecurity.hasTauriInternals === true,
+      'window.__TAURI_INTERNALS__.invoke must be available in real Tauri v2 WebView',
     )
     assertions.push({
       name: 'with-global-tauri-disabled-at-runtime',
@@ -126,7 +131,8 @@ export async function runScenario(harness, options = {}) {
       { timeoutMs: options.timeoutMs ?? 20_000, label: 'startup authorized document load' },
     )
 
-    const menuResult = await session.evaluate(
+    // Step 1: Edit document content and open the real File menu via AppMenuBar trigger.
+    const menuOpenOutcome = await session.evaluate(
       `(marker) => {
         const textarea = document.querySelector('textarea');
         if (!textarea) {
@@ -142,27 +148,46 @@ export async function runScenario(harness, options = {}) {
         nativeSetter.call(textarea, marker);
         textarea.dispatchEvent(new Event('input', { bubbles: true }));
 
-        if (typeof window.__WAE_SMOKE_TRIGGER_MENU__ === 'function') {
-          return window.__WAE_SMOKE_TRIGGER_MENU__('save');
+        const fileMenuTrigger = document.querySelector('[data-testid="app-menu-file"]');
+        if (!fileMenuTrigger) {
+          throw new Error('AppMenuBar file trigger [data-testid="app-menu-file"] not found');
         }
-        const fileButton = Array.from(document.querySelectorAll('[role="menubar"] button'))[0];
-        if (!fileButton) {
-          throw new Error('AppMenuBar trigger button not found for app_menu_perform routing');
-        }
-        fileButton.click();
-        return { menuTriggered: true, action: 'save' };
+        fileMenuTrigger.click();
+        return { openedMenu: 'file' };
       }`,
       updatedMarker,
     )
-
     assertCondition(
-      Boolean(menuResult && menuResult.menuTriggered === true),
-      'app_menu_perform -> emit_to("menu:save") must be triggered in real window',
+      Boolean(menuOpenOutcome && menuOpenOutcome.openedMenu === 'file'),
+      'AppMenuBar file trigger [data-testid="app-menu-file"] must open the File menu',
+    )
+
+    // Step 2: Wait for Radix portal item [data-testid="app-menu-action-save"] and click it.
+    await waitForCondition(
+      async () => {
+        return session.evaluate(`() => {
+          return Boolean(document.querySelector('[data-testid="app-menu-action-save"]'));
+        }`)
+      },
+      { timeoutMs: options.timeoutMs ?? 10_000, label: 'AppMenuBar save menu item visibility' },
+    )
+
+    const menuSaveOutcome = await session.evaluate(`() => {
+      const saveMenuItem = document.querySelector('[data-testid="app-menu-action-save"]');
+      if (!saveMenuItem) {
+        throw new Error('AppMenuBar save item [data-testid="app-menu-action-save"] not found');
+      }
+      saveMenuItem.click();
+      return { menuTriggered: true, action: 'save' };
+    }`)
+    assertCondition(
+      Boolean(menuSaveOutcome && menuSaveOutcome.menuTriggered === true),
+      'Two-step AppMenuBar click (app-menu-file -> app-menu-action-save) must trigger save',
     )
     assertions.push({
       name: 'app-menu-perform-emits-menu-event',
       passed: true,
-      detail: `action=${menuResult.action}`,
+      detail: 'two-step DOM click: app-menu-file -> app-menu-action-save',
     })
 
     await waitForCondition(
@@ -174,6 +199,23 @@ export async function runScenario(harness, options = {}) {
         return diskText.includes(updatedMarker)
       },
       { timeoutMs: options.timeoutMs ?? 15_000, label: 'disk save confirmation for authorized-note.txt' },
+    )
+
+    const domStateAfterSave = await session.evaluate(`() => {
+      const textarea = document.querySelector('textarea');
+      const saveMenuStillOpen = Boolean(document.querySelector('[data-testid="app-menu-action-save"]'));
+      return {
+        value: textarea ? textarea.value : '',
+        saveMenuStillOpen,
+      };
+    }`)
+    assertCondition(
+      domStateAfterSave.value.includes(updatedMarker),
+      'Editor textarea must retain saved marker after AppMenuBar save',
+    )
+    assertCondition(
+      domStateAfterSave.saveMenuStillOpen === false,
+      'AppMenuBar dropdown must close after selecting app-menu-action-save',
     )
 
     const savedDiskBytes = fs.readFileSync(authorizedTextPath)
@@ -188,40 +230,71 @@ export async function runScenario(harness, options = {}) {
       detail: `sha256=${sha256Buffer(savedDiskBytes)}`,
     })
 
-    const wae1Readback = await session.evaluate(
-      `(binaryPath) => {
-        if (typeof window.__WAE_SMOKE_READ_WAE1__ === 'function') {
-          return window.__WAE_SMOKE_READ_WAE1__(binaryPath);
+    // Verify real Rust IPC readback via documents_read_file using a real grant from files_get_recent.
+    const ipcReadback = await session.evaluate(
+      `async (targetPath) => {
+        const invoke = window.__TAURI_INTERNALS__.invoke;
+        const recent = await invoke('files_get_recent');
+        const entries = Array.isArray(recent) ? recent : [];
+        const matched = entries.find((item) => item && typeof item.path === 'string' && item.path === targetPath);
+        if (!matched || typeof matched.grantId !== 'string' || matched.grantId.length === 0) {
+          throw new Error('Authorized file grant not found in files_get_recent for ' + targetPath);
         }
-        throw new Error('WAE1 binary readback hook unavailable in container session');
+        const rawBytes = await invoke('documents_read_file', {
+          path: matched.path,
+          grantId: matched.grantId,
+        });
+        const bytes = rawBytes instanceof Uint8Array
+          ? rawBytes
+          : new Uint8Array(Array.isArray(rawBytes) ? rawBytes : rawBytes);
+        const text = new TextDecoder('utf-8').decode(bytes);
+        return {
+          byteLength: bytes.byteLength,
+          text,
+        };
       }`,
-      authorizedBinaryPath,
+      authorizedTextPath,
     )
     assertCondition(
-      wae1Readback && typeof wae1Readback.envelopeBase64 === 'string',
-      'WAE1 binary readback must return a valid base64-encoded envelope buffer',
-    )
-    const decodedWae1 = decodeWae1Envelope(Buffer.from(wae1Readback.envelopeBase64, 'base64'))
-    assertCondition(
-      decodedWae1.magic === 'WAE1',
-      'WAE1 envelope magic must equal WAE1',
-    )
-    assertCondition(
-      decodedWae1.payload.equals(binaryPayload),
-      'WAE1 binary readback payload must match disk fixture bytes exactly',
+      ipcReadback && ipcReadback.text === savedDiskText && ipcReadback.byteLength === savedDiskBytes.byteLength,
+      'Real Rust IPC documents_read_file readback must match saved disk bytes exactly',
     )
     assertions.push({
-      name: 'wae1-binary-readback-integrity',
+      name: 'real-ipc-documents-read-file-integrity',
       passed: true,
-      detail: `bytes=${decodedWae1.payload.byteLength}, metadataBytes=${decodedWae1.metadataLength}`,
+      detail: `bytes=${ipcReadback.byteLength}`,
     })
 
+    // Verify real Rust AccessRegistry denies unauthorized paths without leaking contents.
     const unauthorizedAttempt = await session.evaluate(
-      `(targetPath) => {
-        if (typeof window.__WAE_SMOKE_READ_UNAUTHORIZED__ === 'function') {
-          return window.__WAE_SMOKE_READ_UNAUTHORIZED__(targetPath);
+      `async (targetPath) => {
+        const invoke = window.__TAURI_INTERNALS__.invoke;
+        try {
+          const result = await invoke('documents_read_file', {
+            path: targetPath,
+            grantId: 'ungranted-smoke-probe',
+          });
+          const bytes = result instanceof Uint8Array
+            ? result
+            : new Uint8Array(Array.isArray(result) ? result : []);
+          return {
+            denied: false,
+            errorCode: null,
+            body: new TextDecoder('utf-8').decode(bytes),
+          };
+        } catch (error) {
+          const errorCode = error && typeof error === 'object' && 'code' in error
+            ? String(error.code)
+            : 'denied';
+          const message = error && typeof error === 'object' && 'message' in error
+            ? String(error.message)
+            : String(error);
+          return {
+            denied: true,
+            errorCode,
+            body: message,
+          };
         }
-        throw new Error('Unauthorized IPC probe hook unavailable in container session');
       }`,
       unauthorizedPath,
     )
@@ -239,19 +312,26 @@ export async function runScenario(harness, options = {}) {
       detail: `errorCode=${unauthorizedAttempt.errorCode ?? 'denied'}`,
     })
 
-    const cspViolations = await session.evaluate(`() => {
-      return Array.isArray(window.__WAE_SMOKE_CSP_VIOLATIONS__)
-        ? window.__WAE_SMOKE_CSP_VIOLATIONS__
-        : [];
+    const domCspViolations = await session.evaluate(`() => {
+      try {
+        const parsed = JSON.parse(document.documentElement.dataset.cspViolations || '[]');
+        return Array.isArray(parsed) ? parsed : [];
+      } catch (error) {
+        throw new Error('Failed to parse recorded CSP violations: ' + String(error));
+      }
     }`)
+    const driverLogCspViolations = typeof session.getDriverLogs === 'function'
+      ? extractCspViolations(session.getDriverLogs())
+      : []
+    const allCspViolations = [...domCspViolations, ...driverLogCspViolations]
     assertCondition(
-      Array.isArray(cspViolations) && cspViolations.length === 0,
-      `Expected zero CSP violations, observed ${JSON.stringify(cspViolations)}`,
+      allCspViolations.length === 0,
+      `Expected zero CSP violations, observed ${JSON.stringify(allCspViolations)}`,
     )
     assertions.push({
       name: 'zero-csp-violations',
       passed: true,
-      detail: '0 securitypolicyviolation events',
+      detail: '0 securitypolicyviolation events and 0 driver log CSP violations',
     })
 
     const recentProof = readRecentFilesProof(isolation.recentFilesPath, authorizedTextPath)
@@ -275,8 +355,7 @@ export async function runScenario(harness, options = {}) {
       backendProof: {
         savedFilePath: authorizedTextPath,
         savedFileSha256: sha256Buffer(savedDiskBytes),
-        wae1BinaryPath: authorizedBinaryPath,
-        wae1PayloadBytes: decodedWae1.payload.byteLength,
+        ipcReadbackBytes: ipcReadback.byteLength,
         recentFiles: recentProof,
       },
       pendingRealDeviceChecks: SCENARIO_METADATA.pendingRealDeviceChecks,

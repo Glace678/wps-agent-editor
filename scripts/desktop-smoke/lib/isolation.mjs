@@ -244,6 +244,63 @@ export function readFileSessionProof(fileSessionPath, expectedPaths) {
   }
 }
 
+/**
+ * Negative security assertion matching src-tauri/src/commands/files.rs:536-544:
+ * transient Startup / Attachment / DragDrop grants must never be persisted into
+ * v2/file-session.json.
+ */
+export function assertStartupGrantNotPersistedInFileSession(fileSessionPath, startupPaths) {
+  const normalizedStartup = startupPaths.map((item) => normalizePathForComparison(item))
+  if (!fs.existsSync(fileSessionPath)) {
+    return {
+      path: fileSessionPath,
+      exists: false,
+      persistedStartupPaths: [],
+      openFileCount: 0,
+      activeFile: null,
+    }
+  }
+
+  const raw = fs.readFileSync(fileSessionPath, 'utf8')
+  let parsed
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    throw new Error(
+      `Backend proof invalid JSON in ${fileSessionPath}: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+  if (typeof parsed.version !== 'number' || !parsed.session || typeof parsed.session !== 'object') {
+    throw new Error(`Backend proof schema mismatch in ${fileSessionPath}: expected { version, session }`)
+  }
+
+  const openFiles = Array.isArray(parsed.session.openFiles) ? parsed.session.openFiles : []
+  const normalizedOpen = openFiles
+    .filter((entry) => entry && typeof entry.path === 'string')
+    .map((entry) => normalizePathForComparison(entry.path))
+  const activeFile = typeof parsed.session.activeFile === 'string'
+    ? normalizePathForComparison(parsed.session.activeFile)
+    : null
+
+  const persistedStartupPaths = normalizedStartup.filter((candidate) => {
+    return normalizedOpen.includes(candidate) || (activeFile !== null && activeFile === candidate)
+  })
+  if (persistedStartupPaths.length > 0) {
+    throw new Error(
+      `Security contract violation: transient Startup grant path(s) persisted in ${fileSessionPath}: ${persistedStartupPaths.join(', ')}`,
+    )
+  }
+
+  return {
+    path: fileSessionPath,
+    exists: true,
+    version: parsed.version,
+    persistedStartupPaths: [],
+    openFileCount: openFiles.length,
+    activeFile: parsed.session.activeFile ?? null,
+  }
+}
+
 export function findResidualLockOrTempFiles(directories) {
   const residuals = []
   for (const dirPath of directories) {
