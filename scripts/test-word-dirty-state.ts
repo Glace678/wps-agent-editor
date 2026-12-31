@@ -666,6 +666,112 @@ test('incremental WeakMap fingerprint outperforms uncached full-tree hashing on 
   )
 })
 
+test('deferred baseline (<500ms): early user edit establishes pre-edit baseline, marks dirty, and clears on undo or save', () => {
+  const state = createWordDirtyState()
+  const fpInitial = fingerprintWordDoc({ type: 'doc', content: [{ type: 'paragraph', text: 'Initial' }] })
+  const fpEdited = fingerprintWordDoc({ type: 'doc', content: [{ type: 'paragraph', text: 'Initial + typed' }] })
+  assert.ok(fpInitial && fpEdited && fpInitial !== fpEdited)
+
+  // Before 500ms init-gate timer fires, baseline is not yet computed.
+  assert.equal(state.savedFingerprint, null)
+  assert.equal(state.isDirty(), false)
+
+  // User gesture arms dirty tracking BEFORE ProseMirror mutates the doc -> captures fpInitial.
+  state.setBaselineFingerprint(fpInitial)
+  assert.equal(state.savedFingerprint, fpInitial)
+  assert.equal(state.isDirty(), false)
+
+  // User types within 500ms -> becomes dirty (no false clean).
+  state.recordTransaction(
+    { docChanged: true, isAgent: false, addToHistory: true },
+    { isReady: true, isArmed: true },
+  )
+  const afterEdit = state.consumeEditorUpdate({
+    isReady: true,
+    isArmed: true,
+    isAgentMutating: false,
+    docFingerprint: fpEdited,
+  })
+  assert.equal(afterEdit.shouldMarkDirty, true)
+  assert.equal(afterEdit.isDirty, true)
+  assert.equal(state.isDirty(), true)
+
+  // Undo back to initial content within 500ms -> clears dirty (no false dirty).
+  state.recordTransaction(
+    { docChanged: true, isAgent: false, addToHistory: true },
+    { isReady: true, isArmed: true },
+  )
+  const afterUndo = state.consumeEditorUpdate({
+    isReady: true,
+    isArmed: true,
+    isAgentMutating: false,
+    docFingerprint: fpInitial,
+  })
+  assert.equal(afterUndo.shouldMarkDirty, false)
+  assert.equal(afterUndo.isDirty, false)
+  assert.equal(state.isDirty(), false)
+
+  // Edit again and immediately save within 500ms -> clean after save (no #746 false dirty).
+  state.recordTransaction(
+    { docChanged: true, isAgent: false, addToHistory: true },
+    { isReady: true, isArmed: true },
+  )
+  state.consumeEditorUpdate({
+    isReady: true,
+    isArmed: true,
+    isAgentMutating: false,
+    docFingerprint: fpEdited,
+  })
+  assert.equal(state.isDirty(), true)
+  state.syncContentFingerprint(fpEdited)
+  const saveEpoch = state.captureSaveEpoch()
+  state.syncContentFingerprint(fpEdited)
+  assert.equal(state.completeSave(saveEpoch), true)
+  assert.equal(state.isDirty(), false)
+  assert.equal(state.savedFingerprint, fpEdited)
+})
+
+test('deferred baseline (<500ms): early clean save and early AI edit without baseline avoid false dirty/clean', () => {
+  // Case 1: Clean save within 500ms before init-gate timer fires.
+  const cleanSaveState = createWordDirtyState()
+  const fp0 = fingerprintWordDoc({ type: 'doc', content: [{ type: 'paragraph', text: 'Clean' }] })
+  assert.equal(cleanSaveState.savedFingerprint, null)
+  cleanSaveState.setBaselineFingerprint(fp0)
+  const cleanEpoch = cleanSaveState.captureSaveEpoch()
+  cleanSaveState.syncContentFingerprint(fp0)
+  assert.equal(cleanSaveState.completeSave(cleanEpoch), true)
+  assert.equal(cleanSaveState.isDirty(), false)
+  assert.equal(cleanSaveState.savedFingerprint, fp0)
+
+  // Case 2: Early AI mutation when tr.before is unavailable leaves savedFingerprint null so epoch marks dirty.
+  const aiState = createWordDirtyState()
+  const fpAi = fingerprintWordDoc({ type: 'doc', content: [{ type: 'paragraph', text: 'AI edited' }] })
+  const outcome = aiState.recordTransaction(
+    { docChanged: true, isAgent: true, addToHistory: false },
+    { isReady: true, isArmed: false },
+  )
+  assert.equal(outcome.shouldArm, true)
+  const update = aiState.consumeEditorUpdate({
+    isReady: true,
+    isArmed: true,
+    isAgentMutating: true,
+    docFingerprint: fpAi,
+  })
+  assert.equal(update.shouldMarkDirty, true)
+  assert.equal(aiState.isDirty(), true)
+  aiState.syncContentFingerprint(fpAi)
+  const aiSaveEpoch = aiState.captureSaveEpoch()
+  aiState.syncContentFingerprint(fpAi)
+  assert.equal(aiState.completeSave(aiSaveEpoch), true)
+  assert.equal(aiState.isDirty(), false)
+  assert.equal(aiState.savedFingerprint, fpAi)
+
+  // Structural guard: WordEditor defers onReady baseline fingerprint and arms on demand.
+  assert.match(wordEditorSrc, /const ensureBaselineFingerprint = useCallback/)
+  assert.match(wordEditorSrc, /preloadSuperdocModule/)
+  assert.match(wordEditorSrc, /warmSuperdocModule/)
+})
+
 if (process.exitCode) {
   console.error(`\n${passed} passed before failure`)
   process.exit(1)
