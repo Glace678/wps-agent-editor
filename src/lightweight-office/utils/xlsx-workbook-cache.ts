@@ -8,9 +8,12 @@ import { onPreparedFileCacheInvalidate } from './file-io'
 import type { FileBaselineStat } from './save-conflict'
 import type { XlsxUnmodeledPartsDetectionResult } from './xlsx-charts'
 import {
+  attachWorkbookMetadataToSheets,
   extractWorkbookMetadataFromSheets,
+  WORKBOOK_METADATA_CARRIER_KEY,
   type XlsxWorkbookMetadata,
 } from './xlsx-defined-names'
+import { canPreservedPartsFitInCache } from './xlsx-preserved-parts'
 
 const ESTIMATED_BYTES_PER_CELL = 256
 const ESTIMATED_SHEET_BASE_BYTES = 4096
@@ -318,18 +321,38 @@ function cloneSheetConfig(
   return copy
 }
 
+function stripWorkbookMetadataFromSheet(sheet: Sheet): Sheet {
+  if (!isPlainObject(sheet) || !(WORKBOOK_METADATA_CARRIER_KEY in sheet)) {
+    return sheet
+  }
+  const copy: Record<string, unknown> = { ...(sheet as Record<string, unknown>) }
+  delete copy[WORKBOOK_METADATA_CARRIER_KEY]
+  return copy as Sheet
+}
+
 function cloneSheet(sheet: Sheet): Sheet {
-  if (!isPlainObject(sheet)) return sheet
+  if (!isPlainObject(sheet)) {
+    return sheet
+  }
   const seen = new WeakMap<object, unknown>()
   const copy: Record<string, unknown> = {}
   seen.set(sheet, copy)
   for (const key of Object.keys(sheet)) {
+    if (key === WORKBOOK_METADATA_CARRIER_KEY) {
+      continue
+    }
     const val = (sheet as Record<string, unknown>)[key]
-    if (val === null || typeof val !== 'object') copy[key] = val
-    else if (key === 'data' && Array.isArray(val)) copy[key] = cloneCellMatrix(val as (Cell | null)[][], seen)
-    else if (key === 'celldata' && Array.isArray(val)) copy[key] = cloneCellData(val as NonNullable<Sheet['celldata']>, seen)
-    else if (key === 'config' && isPlainObject(val)) copy[key] = cloneSheetConfig(val, seen)
-    else copy[key] = clonePlainValue(val, seen)
+    if (val === null || typeof val !== 'object') {
+      copy[key] = val
+    } else if (key === 'data' && Array.isArray(val)) {
+      copy[key] = cloneCellMatrix(val as (Cell | null)[][], seen)
+    } else if (key === 'celldata' && Array.isArray(val)) {
+      copy[key] = cloneCellData(val as NonNullable<Sheet['celldata']>, seen)
+    } else if (key === 'config' && isPlainObject(val)) {
+      copy[key] = cloneSheetConfig(val, seen)
+    } else {
+      copy[key] = clonePlainValue(val, seen)
+    }
   }
   return copy as Sheet
 }
@@ -394,15 +417,20 @@ export function getCachedWorkbookEntry(
   entry.lastAccessedAt = Date.now()
   workbookCache.delete(key)
   workbookCache.set(key, entry)
+  const clonedSheets = cloneSheetsSnapshot(entry.sheets)
+  const clonedMetadata = cloneWorkbookMetadata(entry.workbookMetadata)
+  if (clonedMetadata) {
+    attachWorkbookMetadataToSheets(clonedSheets, clonedMetadata)
+  }
   return {
-    sheets: cloneSheetsSnapshot(entry.sheets),
+    sheets: clonedSheets,
     fingerprint: entry.fingerprint,
     hasUnsupportedCharts: entry.hasUnsupportedCharts,
     unsupportedChartCount: entry.unsupportedChartCount,
     unmodeledParts: entry.unmodeledParts
       ? { ...entry.unmodeledParts, counts: { ...entry.unmodeledParts.counts } }
       : undefined,
-    workbookMetadata: cloneWorkbookMetadata(entry.workbookMetadata),
+    workbookMetadata: clonedMetadata,
   }
 }
 
@@ -422,14 +450,27 @@ export interface SetCachedWorkbookSheetsOptions {
 }
 
 /**
- * Fast lower-bound budget check using populated cell count so oversized
- * workbooks can skip retaining a serialized payload for deferred caching.
+ * Fast lower-bound budget check using populated cell count and optional
+ * `preservedParts` byte size so oversized workbooks can skip retaining a
+ * serialized payload for deferred caching without truncating unmodeled parts.
  */
-export function canWorkbookCellCountFitInCache(cellCount: number): boolean {
-  if (cellCount <= 0) {
+export function canWorkbookCellCountFitInCache(
+  cellCount: number,
+  preservedPartsBytes?: number,
+): boolean {
+  if (!canPreservedPartsFitInCache(preservedPartsBytes)) {
+    return false
+  }
+  const normalizedPreservedBytes = typeof preservedPartsBytes === 'number'
+    && Number.isFinite(preservedPartsBytes)
+    && preservedPartsBytes > 0
+    ? preservedPartsBytes
+    : 0
+  if (cellCount <= 0 && normalizedPreservedBytes === 0) {
     return true
   }
-  const minEstimatedBytes = cellCount * ESTIMATED_BYTES_PER_CELL
+  const cellBytes = cellCount > 0 ? cellCount * ESTIMATED_BYTES_PER_CELL : 0
+  const minEstimatedBytes = cellBytes + normalizedPreservedBytes
   const { maxSingleWorkbookBytes, maxCacheBytes } = currentWorkbookCacheBudget()
   return minEstimatedBytes <= maxSingleWorkbookBytes && minEstimatedBytes <= maxCacheBytes
 }
@@ -449,7 +490,12 @@ export function setCachedWorkbookSheets(
   if (!stat || stat.modifiedAt == null || sheets.length === 0) {
     return
   }
-  const estimatedBytes = estimateWorkbookSheetsBytes(sheets, metadata?.workbookMetadata)
+  const effectiveWorkbookMetadata = metadata?.workbookMetadata ?? extractWorkbookMetadataFromSheets(sheets)
+  if (!canPreservedPartsFitInCache(effectiveWorkbookMetadata?.preservedParts?.totalBytes)) {
+    invalidateCachedWorkbookSheets(filePath)
+    return
+  }
+  const estimatedBytes = estimateWorkbookSheetsBytes(sheets, effectiveWorkbookMetadata)
   const { maxSingleWorkbookBytes, maxCacheBytes } = currentWorkbookCacheBudget()
   if (estimatedBytes > maxSingleWorkbookBytes || estimatedBytes > maxCacheBytes) {
     invalidateCachedWorkbookSheets(filePath)
@@ -465,7 +511,7 @@ export function setCachedWorkbookSheets(
 
   evictOldestIfNeeded(estimatedBytes)
   const storedSheets = options?.skipClone === true
-    ? [...sheets]
+    ? sheets.map(stripWorkbookMetadataFromSheet)
     : cloneSheetsSnapshot(sheets)
   workbookCache.set(key, {
     size: stat.size,
@@ -477,7 +523,7 @@ export function setCachedWorkbookSheets(
     unmodeledParts: metadata?.unmodeledParts
       ? { ...metadata.unmodeledParts, counts: { ...metadata.unmodeledParts.counts } }
       : undefined,
-    workbookMetadata: cloneWorkbookMetadata(metadata?.workbookMetadata),
+    workbookMetadata: cloneWorkbookMetadata(effectiveWorkbookMetadata),
     estimatedBytes,
     lastAccessedAt: Date.now(),
   })
@@ -522,6 +568,59 @@ registerCacheEvictionParticipant({
   evictIdle: evictIdleWorkbookSheetsCache,
   clear: clearWorkbookSheetsCache,
 })
+
+export interface CachedWorkbookEntryDiagnostics {
+  estimatedBytes: number
+  sheetCount: number
+  sheetsCarryingMetadataCount: number
+  hasWorkbookMetadata: boolean
+  preservedPartsBytes: number
+  distinctPreservedBinaryBufferCount: number
+}
+
+function collectPreservedBinaryBuffers(
+  metadata: XlsxWorkbookMetadata | undefined,
+  buffers: Set<ArrayBufferLike>,
+): void {
+  const parts = metadata?.preservedParts?.parts
+  if (!parts) {
+    return
+  }
+  for (const part of Object.values(parts)) {
+    if (part.content instanceof Uint8Array) {
+      buffers.add(part.content.buffer)
+    }
+  }
+}
+
+export function getWorkbookSheetsCacheEntryDiagnostics(
+  filePath: string,
+): CachedWorkbookEntryDiagnostics | null {
+  const entry = workbookCache.get(normalizeWorkbookCacheKey(filePath))
+  if (!entry) {
+    return null
+  }
+  let sheetsCarryingMetadataCount = 0
+  const distinctBuffers = new Set<ArrayBufferLike>()
+  collectPreservedBinaryBuffers(entry.workbookMetadata, distinctBuffers)
+  for (const sheet of entry.sheets) {
+    if (isPlainObject(sheet) && WORKBOOK_METADATA_CARRIER_KEY in sheet) {
+      sheetsCarryingMetadataCount += 1
+      const carrier = (sheet as Record<string, unknown>)[WORKBOOK_METADATA_CARRIER_KEY]
+      if (carrier && typeof carrier === 'object') {
+        collectPreservedBinaryBuffers(carrier as XlsxWorkbookMetadata, distinctBuffers)
+      }
+    }
+  }
+  return {
+    estimatedBytes: entry.estimatedBytes,
+    sheetCount: entry.sheets.length,
+    sheetsCarryingMetadataCount,
+    hasWorkbookMetadata: entry.workbookMetadata !== undefined,
+    preservedPartsBytes: entry.workbookMetadata?.preservedParts?.totalBytes ?? 0,
+    distinctPreservedBinaryBufferCount: distinctBuffers.size,
+  }
+}
 
 export function getWorkbookSheetsCacheStats(): { entries: number; estimatedBytes: number } {
   return { entries: workbookCache.size, estimatedBytes: totalCachedBytes }

@@ -1,5 +1,6 @@
 import type JSZip from 'jszip'
 import type { Sheet } from '@fortune-sheet/core'
+import { getXlsxPreservedPartsCacheMaxBytes } from '@/lib/memory-tier'
 import {
   extractWorkbookWorksheetPaths,
   isWorkbookWorksheetRelationship,
@@ -16,7 +17,37 @@ import {
 import type { ImportedSheetIdentity, XlsxWorkbookMetadata } from './xlsx-defined-names'
 import { parseXmlAttributes } from './xlsx-xml'
 
+/**
+ * Import-time fidelity ceiling for capturing unmodeled OOXML parts on an
+ * actively opened workbook. Kept independent of cache-tier downscaling so
+ * editing/saving on low-RAM devices never silently truncates charts, pivot
+ * tables, or drawings.
+ */
 export const DEFAULT_MAX_PRESERVED_PARTS_BYTES = 16 * 1024 * 1024 // 16 MiB
+
+/**
+ * Returns the memory-tier-scaled maximum `preservedParts` byte size eligible
+ * for `xlsx-workbook-cache` admission (distinct from the 16 MiB import-time
+ * fidelity ceiling). Workbooks exceeding this cap stay intact for editing and
+ * saving, and simply skip workbook caching.
+ */
+export function resolvePreservedPartsCacheMaxBytes(deviceMemoryGb?: number | null): number {
+  return getXlsxPreservedPartsCacheMaxBytes(deviceMemoryGb)
+}
+
+export function canPreservedPartsFitInCache(
+  preservedPartsBytes: number | undefined,
+  deviceMemoryGb?: number | null,
+): boolean {
+  if (
+    typeof preservedPartsBytes !== 'number'
+    || !Number.isFinite(preservedPartsBytes)
+    || preservedPartsBytes <= 0
+  ) {
+    return true
+  }
+  return preservedPartsBytes <= resolvePreservedPartsCacheMaxBytes(deviceMemoryGb)
+}
 
 export interface PreservedZipPart {
   path: string

@@ -69,6 +69,26 @@ export const XLSX_WORKBOOK_CACHE_BUDGETS: CacheBudgetTable = Object.freeze({
   high: Object.freeze({ maxEntries: 8, maxBytes: 30 * MIB, maxEntryBytes: 15 * MIB }),
 })
 
+/**
+ * Tier-scaled maximum `preservedParts` byte size eligible for in-memory
+ * `xlsx-workbook-cache` admission. Kept strictly below each tier's
+ * `XLSX_WORKBOOK_CACHE_BUDGETS[tier].maxEntryBytes` so unmodeled OOXML parts
+ * cannot monopolize single-workbook cache budgets.
+ *
+ * NOTE: This governs *cache admission* only — import-time capture continues to
+ * use `DEFAULT_MAX_PRESERVED_PARTS_BYTES` (16 MiB) so actively opened/saved
+ * workbooks never silently truncate charts, pivot tables, or drawings.
+ */
+export const XLSX_PRESERVED_PARTS_CACHE_MAX_BYTES: Readonly<Record<MemoryTier, number>> = Object.freeze({
+  low: 2 * MIB,
+  medium: 6 * MIB,
+  high: 12 * MIB,
+})
+
+export function getXlsxPreservedPartsCacheMaxBytes(deviceMemoryGb?: number | null): number {
+  return XLSX_PRESERVED_PARTS_CACHE_MAX_BYTES[detectMemoryTier(deviceMemoryGb)]
+}
+
 export const MONACO_MODEL_CACHE_BUDGETS: CacheBudgetTable = Object.freeze({
   low: Object.freeze({ maxEntries: 2, maxBytes: 2 * MIB }),
   medium: Object.freeze({ maxEntries: 4, maxBytes: 4 * MIB }),
