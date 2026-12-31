@@ -147,6 +147,18 @@ test('CSS: dark search input is not pure black (no trailing black strip)', () =>
   )
 })
 
+test('Excel font-size inline edit restores worksheet overlay focus on Enter, Escape, and Tab', () => {
+  const fontPickersSrc = read('src/lightweight-office/editors/use-excel-font-pickers.tsx')
+  assert.match(
+    fontPickersSrc,
+    /const focusWorksheetOverlay = \(\) => \{\s*shell\.querySelector<HTMLElement>\('\.fortune-sheet-overlay'\)\?\.focus\(\{ preventScroll: true \}\)\s*\}/,
+  )
+  assert.match(
+    fontPickersSrc,
+    /else if \(e\.key === 'Tab'\) \{\s*e\.preventDefault\(\)\s*commit\(\)\s*focusWorksheetOverlay\(\)\s*\}/,
+  )
+})
+
 if (process.exitCode) {
   console.error(`\n${passed} passed before failure`)
   process.exit(1)

@@ -4044,6 +4044,7 @@ export function PdfViewer({
           onRegisterFocusPageInput={(focus) => { focusPageInputRef.current = focus }}
           onPageInputFocus={capturePreviousFocus}
           onCancelPageInput={restorePreviousFocus}
+          onCommitPageInput={restorePreviousFocus}
         />
       </div>
 
