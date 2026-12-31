@@ -427,6 +427,7 @@ export function TextEditor({
       recordHistory: boolean,
       syncToBridge = true,
       updateDirty = true,
+      forceHistoryBoundary = false,
     ) => {
       textRef.current = value
       setText(value)
@@ -434,7 +435,7 @@ export function TextEditor({
       setSelection({ start, end })
 
       if (recordHistory) {
-        history.record(value, start, end)
+        history.record(value, start, end, undefined, { forceNewEntry: forceHistoryBoundary })
         syncHistoryState()
         if (tabsRef.current.length > 1) {
           const bounded = enforceAggregateHistoryBudget(
@@ -459,7 +460,7 @@ export function TextEditor({
   useEffect(() => documentBridge.subscribePlainText((value) => {
     if (value === textRef.current) return
     const cursor = Math.min(selectionRef.current.start, value.length)
-    applyText(value, cursor, cursor, true, false)
+    applyText(value, cursor, cursor, true, false, true, true)
   }), [applyText])
 
   useEffect(() => {
