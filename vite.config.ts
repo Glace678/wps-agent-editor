@@ -54,6 +54,8 @@ const engineModuleMarkers = [
   ['fortune-sheet', '/node_modules/@fortune-sheet/'],
   ['pptx-renderer', '/node_modules/@aiden0z/pptx-renderer/'],
   ['pdfjs', '/node_modules/pdfjs-dist/'],
+  ['monaco-editor', '/node_modules/monaco-editor/'],
+  ['exceljs', '/node_modules/exceljs/'],
 ] as const
 
 function chunkEngines(chunk: OutputChunk): string[] {

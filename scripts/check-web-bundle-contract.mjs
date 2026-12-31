@@ -88,7 +88,7 @@ if (initialEngines.size > 0) {
     .map(([engine, files]) => `${engine} (${files.join(', ')})`).join('; ')}`)
 }
 
-const requiredLazyEngines = ['xterm', 'superdoc', 'fortune-sheet', 'pptx-renderer']
+const requiredLazyEngines = ['xterm', 'superdoc', 'fortune-sheet', 'pptx-renderer', 'monaco-editor', 'exceljs']
 for (const engine of requiredLazyEngines) {
   const files = Object.entries(contract.chunks)
     .filter(([, chunk]) => chunk.engines.includes(engine))
