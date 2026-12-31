@@ -44,6 +44,7 @@
     "generate:types": "npm run prepare:sidecar && node scripts/generate-rust-types.mjs",
     "generate:commands": "node scripts/generate-command-contract.mjs --write",
     "check:commands": "node scripts/generate-command-contract.mjs",
+    "check:types": "npm run generate:types && git diff --exit-code -- src/types/generated",
     "check:generated": "npm run generate:types && npm run generate:commands && git diff --exit-code -- src/types/generated src/platform/generated-command-names.ts",
     "verify:provider-order": "node --import tsx scripts/check-provider-order.ts",
     "verify:provider-logos": "node scripts/check-provider-logos.mjs",
