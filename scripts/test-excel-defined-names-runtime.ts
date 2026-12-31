@@ -407,12 +407,159 @@ function testDefinedNamesIndexAndThreeD(): void {
   )
 }
 
+async function testCrossSheetQualifiedLocalDefinedNames(): Promise<void> {
+  // 1. Workbook with global TaxRate=0.2, Sheet2 local TaxRate=0.25, 'Sheet 4' local LocalRate=0.4,
+  //    'Q1'26' local TaxRate=0.35, plus sheet-qualified and unqualified cell-ref local names.
+  const wb = new ExcelJS.Workbook()
+  const ws1 = wb.addWorksheet('Sheet1')
+  ws1.getCell('A1').value = 1000
+  ws1.getCell('A2').value = 2000
+  ws1.getCell('B1').value = 9.99 // sentinel on Sheet1 to prove unqualified $B$1 on Sheet2 binds to Sheet2
+  ws1.getCell('D5').value = { formula: 'Sheet2!TaxRate*100', result: 25 }
+  ws1.getCell('D6').value = { formula: "'Sheet 4'!LocalRate*100", result: 40 }
+  ws1.getCell('D7').value = { formula: "'Q1''26'!TaxRate*100", result: 35 }
+  ws1.getCell('D8').value = { formula: 'Sheet2!QualCellRate*100', result: 25 }
+  ws1.getCell('D9').value = { formula: 'Sheet2!UnqualCellRate*100', result: 25 }
+  ws1.getCell('D10').value = { formula: 'Sheet2!UnqualSum', result: 15 }
+
+  const ws2 = wb.addWorksheet('Sheet2')
+  ws2.getCell('A1').value = 5
+  ws2.getCell('A2').value = 10
+  ws2.getCell('B1').value = 0.25
+
+  const ws3 = wb.addWorksheet('Sheet3')
+  ws3.getCell('A1').value = 30
+
+  const ws4 = wb.addWorksheet('Sheet 4')
+  ws4.getCell('A1').value = 40
+
+  const ws5 = wb.addWorksheet("Q1'26")
+  ws5.getCell('A1').value = 50
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const zip = await JSZip.loadAsync(rawBuf)
+  let workbookXml = await zip.file('xl/workbook.xml')!.async('string')
+  workbookXml = workbookXml.replace(
+    '</sheets>',
+    '</sheets><definedNames>'
+      + '<definedName name="TaxRate">0.2</definedName>'
+      + '<definedName name="GlobalOnly">0.5</definedName>'
+      + '<definedName name="TaxRate" localSheetId="1">0.25</definedName>'
+      + '<definedName name="QualCellRate" localSheetId="1">Sheet2!$B$1</definedName>'
+      + '<definedName name="UnqualCellRate" localSheetId="1">$B$1</definedName>'
+      + '<definedName name="UnqualSum" localSheetId="1">SUM($A$1:$A$2)</definedName>'
+      + '<definedName name="CrossLoopA" localSheetId="1">Sheet2!CrossLoopB+1</definedName>'
+      + '<definedName name="CrossLoopB" localSheetId="1">Sheet2!CrossLoopA+1</definedName>'
+      + '<definedName name="SelfQualifiedLoop" localSheetId="1">Sheet2!SelfQualifiedLoop+1</definedName>'
+      + '<definedName name="LocalRate" localSheetId="3">0.4</definedName>'
+      + '<definedName name="TaxRate" localSheetId="4">0.35</definedName>'
+      + '</definedNames>',
+  )
+  zip.file('xl/workbook.xml', workbookXml)
+  const fixtureBuf = asArrayBuffer(await zip.generateAsync({ type: 'arraybuffer' }))
+
+  const imported = await xlsxBufferToSheetsWithMetadata(fixtureBuf)
+  const ctx = mountWorkbook(imported.sheets)
+  const sheet1 = ctx.luckysheetfile[0]
+  const sheet2 = ctx.luckysheetfile[1]
+  const sheet4 = ctx.luckysheetfile[3]
+
+  // Unquoted cross-sheet local defined name (probe D5): Sheet2!TaxRate = 0.25, NOT global 0.2.
+  assert.equal(execfunction(ctx, '=Sheet2!TaxRate*100', 4, 3, sheet1.id!)[1], 25)
+  assert.equal(execfunction(ctx, '=sheet2!taxrate*100', 4, 3, sheet1.id!)[1], 25, 'case-insensitive sheet and local name lookup')
+
+  // Quoted cross-sheet local defined name with space (probe TEST4A) and escaped single quote.
+  assert.equal(execfunction(ctx, "='Sheet 4'!LocalRate*100", 5, 3, sheet1.id!)[1], 40)
+  assert.equal(execfunction(ctx, "='Q1''26'!TaxRate*100", 6, 3, sheet1.id!)[1], 35)
+
+  // Both Sheet2!$B$1 and unqualified $B$1 / SUM($A$1:$A$2) must resolve against Sheet2, not Sheet1.
+  assert.equal(execfunction(ctx, '=Sheet2!QualCellRate*100', 7, 3, sheet1.id!)[1], 25)
+  assert.equal(execfunction(ctx, '=Sheet2!UnqualCellRate*100', 8, 3, sheet1.id!)[1], 25)
+  assert.equal(execfunction(ctx, '=Sheet2!UnqualSum', 9, 3, sheet1.id!)[1], 15)
+
+  // Live dependency propagation: editing Sheet2!B1 updates both QualCellRate and UnqualCellRate on Sheet1.
+  editCellAndRecalc(ctx, sheet2.id!, 0, 1, 0.5)
+  assert.equal(sheet1.data?.[7]?.[3]?.v, 50)
+  assert.equal(sheet1.data?.[8]?.[3]?.v, 50)
+  editCellAndRecalc(ctx, sheet2.id!, 0, 1, 0.25)
+  assert.equal(sheet1.data?.[7]?.[3]?.v, 25)
+  assert.equal(sheet1.data?.[8]?.[3]?.v, 25)
+
+  // Guardrails: non-existent local name, global-only name with sheet prefix, missing sheet -> #NAME?.
+  assert.equal(execfunction(ctx, '=Sheet2!NoSuchLocalName', 10, 3, sheet1.id!)[1], '#NAME?')
+  assert.equal(execfunction(ctx, '=Sheet2!GlobalOnly', 11, 3, sheet1.id!)[1], '#NAME?')
+  assert.equal(execfunction(ctx, '=MissingSheet!TaxRate', 12, 3, sheet1.id!)[1], '#NAME?')
+
+  // Guardrails: ordinary cross-sheet cell/range/row/col refs, 3D spans, and string literals are unaffected.
+  assert.equal(execfunction(ctx, '=Sheet2!A1', 13, 3, sheet1.id!)[1], 5)
+  assert.equal(execfunction(ctx, '=Sheet2!$B$1', 14, 3, sheet1.id!)[1], 0.25)
+  assert.equal(execfunction(ctx, '=SUM(Sheet2!$A$1:$A$2)', 15, 3, sheet1.id!)[1], 15)
+  assert.equal(execfunction(ctx, '=SUM(Sheet2!1:1)', 16, 3, sheet1.id!)[1], 5.25)
+  assert.equal(execfunction(ctx, '=SUM(Sheet2!A:A)', 17, 3, sheet1.id!)[1], 15)
+  assert.equal(execfunction(ctx, '=SUM(Sheet1:Sheet3!A1)', 18, 3, sheet1.id!)[1], 1035)
+  assert.equal(execfunction(ctx, '="Sheet2!TaxRate"', 19, 3, sheet1.id!)[1], 'Sheet2!TaxRate')
+
+  // Guardrails: cycles across qualified local defined names return #NAME? without infinite recursion.
+  assert.equal(execfunction(ctx, '=Sheet2!CrossLoopA', 10, 4, sheet1.id!)[1], '#NAME?')
+  assert.equal(execfunction(ctx, '=Sheet2!SelfQualifiedLoop', 11, 4, sheet1.id!)[1], '#NAME?')
+
+  // Rename Sheet2 -> Sales: D5 (=Sheet2!TaxRate*100) rewrites to =Sales!TaxRate*100 and keeps 25 (not #NAME?).
+  api.setSheetName(ctx, 'Sales', { id: sheet2.id! })
+  assert.equal(sheet1.data?.[4]?.[3]?.f, '=Sales!TaxRate*100')
+  assert.equal(sheet1.data?.[4]?.[3]?.v, 25)
+  assert.equal(sheet1.data?.[7]?.[3]?.f, '=Sales!QualCellRate*100')
+  assert.equal(sheet1.data?.[7]?.[3]?.v, 25)
+  assert.equal(sheet1.data?.[8]?.[3]?.f, '=Sales!UnqualCellRate*100')
+  assert.equal(sheet1.data?.[8]?.[3]?.v, 25)
+
+  // Rename 'Sheet 4' -> 'Q4 Data': D6 keeps 40.
+  api.setSheetName(ctx, 'Q4 Data', { id: sheet4.id! })
+  assert.equal(sheet1.data?.[5]?.[3]?.f, "='Q4 Data'!LocalRate*100")
+  assert.equal(sheet1.data?.[5]?.[3]?.v, 40)
+
+  // 2. Caller sheet with NO global names and NO local names of its own can still resolve another sheet's local name.
+  const sparseCtx = defaultContext({} as Parameters<typeof defaultContext>[0])
+  const sparseSheets: Sheet[] = [
+    {
+      id: 'sparse-1',
+      name: 'Main',
+      order: 0,
+      row: 5,
+      column: 5,
+      data: Array.from({ length: 5 }, () => Array.from({ length: 5 }, () => null)),
+      calcChain: [],
+    },
+    {
+      id: 'sparse-2',
+      name: 'Rates Sheet',
+      order: 1,
+      row: 5,
+      column: 5,
+      data: Array.from({ length: 5 }, () => Array.from({ length: 5 }, () => null)),
+      calcChain: [],
+    },
+  ]
+  sparseSheets[1].data![0][0] = { v: 0.4, m: '0.4', ct: { fa: 'General', t: 'n' } }
+  sparseCtx.luckysheetfile = sparseSheets
+  sparseCtx.currentSheetId = 'sparse-1'
+  sparseCtx.groupValuesRefreshData = []
+  ;(sparseCtx as Context & {
+    workbookMetadata?: { definedNames: Array<{ name: string; formula: string; localSheetId?: number }> }
+  }).workbookMetadata = {
+    definedNames: [
+      { name: 'OnlyLocal', formula: '$A$1', localSheetId: 1 },
+    ],
+  }
+  assert.equal(execfunction(sparseCtx, "='Rates Sheet'!OnlyLocal*100", 0, 0, 'sparse-1')[1], 40)
+}
+
 async function main(): Promise<void> {
   await testRuntimeEvalDependencyAndScoping()
   await testRowInsertRenameAndExportSync()
   testLexicalSafetyCyclesAndUnknownNames()
   testDefinedNameCacheAndEscapedQuoteCacheKey()
   testDefinedNamesIndexAndThreeD()
+  await testCrossSheetQualifiedLocalDefinedNames()
   testBothCoreBundlesPatched()
   console.log('excel definedNames runtime eval and structural sync tests passed')
 }
