@@ -1,4 +1,5 @@
 import { desktopApi } from '@/platform'
+import { isSamePath } from '@/lib/path'
 import { safeStorage } from '@/lib/safe-storage'
 import { useEditorStore } from '@/stores/editor.store'
 import { selectFileSession, useFileSessionStore } from '@/stores/file-session.store'
@@ -17,8 +18,9 @@ export interface RestoreStartupSessionOptions {
 }
 
 /**
- * Hydrates the authoritative `FileSessionStore` snapshot and opens either
- * explicit startup files or the session's persisted `activeFile`.
+ * Drains any explicit startup files first, then hydrates the authoritative
+ * `FileSessionStore` snapshot so explicit launch targets take precedence over
+ * the persisted `activeFile` without preloading or mounting stale documents.
  *
  * Legacy `notepad-last-file` is silently removed and never used as a fallback,
  * keeping auxiliary windows isolated and preventing closed tabs from reviving.
@@ -42,18 +44,41 @@ export async function restoreStartupFileSession({
     /* ignore storage access errors */
   }
 
-  if (restoreDocuments && restoredSession.activeFile) {
-    preloadEditor?.(restoredSession.activeFile)
+  let drainedStartupFiles = 0
+  try {
+    drainedStartupFiles = await drainStartupFiles()
+  } catch (error) {
+    console.error('[startup-files] Failed to drain startup files before session hydration', error)
   }
-  useFileSessionStore.getState().hydrate(restoreDocuments
+  if (isDisposed()) return
+
+  const baseSession: FileSessionState = restoreDocuments
     ? restoredSession
-    : { ...restoredSession, openFiles: [], activeFile: null })
+    : { ...restoredSession, openFiles: [], activeFile: null }
+  const explicitCurrentFile = useEditorStore.getState().currentFile
+  const sessionToHydrate: FileSessionState = explicitCurrentFile
+    ? {
+      ...baseSession,
+      openFiles: baseSession.openFiles.some((path) => isSamePath(path, explicitCurrentFile))
+        ? baseSession.openFiles
+        : [...baseSession.openFiles, explicitCurrentFile],
+      activeFile: explicitCurrentFile,
+    }
+    : baseSession
+
+  const initialPreloadFile = explicitCurrentFile
+    ?? (drainedStartupFiles === 0 && restoreDocuments ? baseSession.activeFile : null)
+  if (initialPreloadFile) {
+    preloadEditor?.(initialPreloadFile)
+  }
+
+  useFileSessionStore.getState().hydrate(sessionToHydrate)
   onHydrated?.()
 
-  if (await drainStartupFiles()) return
+  if (drainedStartupFiles > 0) return
   if (isDisposed() || !restoreDocuments || useEditorStore.getState().currentFile) return
-  if (restoredSession.activeFile) {
-    useEditorStore.getState().setCurrentFile(restoredSession.activeFile)
+  if (baseSession.activeFile) {
+    useEditorStore.getState().setCurrentFile(baseSession.activeFile)
   }
 }
 

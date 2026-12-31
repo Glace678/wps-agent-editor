@@ -869,6 +869,11 @@ export function LightweightDocumentEditor() {
     const { openFiles, activeFile } = useFileSessionStore.getState()
     const currentPath = useEditorStore.getState().currentFile
     const paths = [...openFiles]
+    for (const tab of tabsRef.current) {
+      if (!paths.some((path) => sameDocumentPath(path, tab.path))) {
+        paths.push(tab.path)
+      }
+    }
     if (currentPath && !paths.some((path) => sameDocumentPath(path, currentPath))) {
       paths.push(currentPath)
     }
