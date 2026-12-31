@@ -4490,6 +4490,131 @@ async function assertWorkerUtf8TransferAndDeferredCacheRoundtrip(
   clearWorkbookSheetsCache()
 }
 
+async function assertCsvErrorLiteralsAndMissingDisplayFallbackRoundtrip() {
+  const errorTokens = [
+    '#DIV/0!',
+    '#N/A',
+    '#VALUE!',
+    '#REF!',
+    '#NAME?',
+    '#NUM!',
+    '#NULL!',
+    '#CALC!',
+    '#SPILL!',
+    '#FIELD!',
+    '#CONNECT!',
+    '#BLOCKED!',
+    '#UNKNOWN!',
+    '#GETTING_DATA',
+  ] as const
+
+  // CSV import must classify valid Excel error literals (including surrounding
+  // whitespace) as ct.t === 'e' while keeping leading-zero strings, >15-digit
+  // numbers, and unknown #-prefixed tokens as general strings.
+  const csvRows = [
+    errorTokens.join(','),
+    ' #DIV/0! ,00123,123456789012345678,#NOT_AN_ERROR!,#div/0!',
+  ]
+  const importedFromCsv = csvBufferToSheets(asArrayBuffer(new TextEncoder().encode(csvRows.join('\r\n'))))
+  assert.equal(importedFromCsv.length, 1)
+
+  const cellAt = (sheet: Sheet, r: number, c: number) =>
+    sheet.celldata?.find((entry) => entry.r === r && entry.c === c)?.v
+
+  errorTokens.forEach((token, columnIndex) => {
+    const cell = cellAt(importedFromCsv[0], 0, columnIndex)
+    assert.ok(cell, `CSV error cell (0, ${columnIndex}) for ${token} should exist`)
+    assert.equal(cell.ct?.t, 'e', `CSV ${token} must import with ct.t === 'e'`)
+    assert.equal(cell.v, token, `CSV ${token} value mismatch`)
+    assert.equal(cell.m, token, `CSV ${token} display text mismatch`)
+  })
+
+  const trimmedErrorCell = cellAt(importedFromCsv[0], 1, 0)
+  assert.equal(trimmedErrorCell?.ct?.t, 'e')
+  assert.equal(trimmedErrorCell?.v, '#DIV/0!')
+  assert.equal(trimmedErrorCell?.m, '#DIV/0!')
+
+  const leadingZeroCell = cellAt(importedFromCsv[0], 1, 1)
+  assert.equal(leadingZeroCell?.ct?.t, 'g')
+  assert.equal(leadingZeroCell?.v, '00123')
+  assert.equal(leadingZeroCell?.m, '00123')
+
+  const longDigitsCell = cellAt(importedFromCsv[0], 1, 2)
+  assert.equal(longDigitsCell?.ct?.t, 'g')
+  assert.equal(longDigitsCell?.v, '123456789012345678')
+
+  const unknownHashCell = cellAt(importedFromCsv[0], 1, 3)
+  assert.equal(unknownHashCell?.ct?.t, 'g')
+  assert.equal(unknownHashCell?.v, '#NOT_AN_ERROR!')
+
+  const lowercaseErrorCell = cellAt(importedFromCsv[0], 1, 4)
+  assert.equal(lowercaseErrorCell?.ct?.t, 'g')
+  assert.equal(lowercaseErrorCell?.v, '#div/0!')
+
+  // Round-trip CSV -> XLSX -> ExcelJS & Sheet: error cells must stay OOXML t="e"
+  // (ExcelJS.ValueType.Error), never downgraded to plain strings (ValueType.String = 3).
+  const xlsxBuffer = await sheetsToXlsxBuffer(importedFromCsv)
+  const wb = new ExcelJS.Workbook()
+  await wb.xlsx.load(xlsxBuffer)
+  const ws = wb.worksheets[0]
+  assert.ok(ws, 'exported XLSX must contain Sheet1')
+
+  errorTokens.forEach((token, columnIndex) => {
+    const excelCell = ws.getCell(1, columnIndex + 1)
+    assert.equal(
+      excelCell.type,
+      ExcelJS.ValueType.Error,
+      `CSV->XLSX cell for ${token} must have ExcelJS.ValueType.Error, got ${excelCell.type}`,
+    )
+    assert.deepEqual(excelCell.value, { error: token })
+  })
+  assert.equal(ws.getCell(2, 1).type, ExcelJS.ValueType.Error)
+  assert.deepEqual(ws.getCell(2, 1).value, { error: '#DIV/0!' })
+  assert.equal(ws.getCell(2, 2).type, ExcelJS.ValueType.String)
+  assert.equal(ws.getCell(2, 2).value, '00123')
+
+  const reimportedSheets = await xlsxBufferToSheets(xlsxBuffer)
+  errorTokens.forEach((token, columnIndex) => {
+    const cell = cellAt(reimportedSheets[0], 0, columnIndex)
+    assert.equal(cell?.ct?.t, 'e', `CSV->XLSX->Sheet ${token} must retain ct.t === 'e'`)
+    assert.equal(cell?.v, token)
+    assert.equal(cell?.m, token)
+  })
+
+  // sheetsToCsvBuffer missing-m fallback: format date serials and uppercase booleans,
+  // while preserving non-empty m, 0, leading-zero text, and explicit empty string results.
+  const fallbackCsvBuffer = sheetsToCsvBuffer([
+    {
+      name: 'FallbackSheet',
+      id: 'fallback-sheet',
+      status: 1,
+      celldata: [
+        { r: 0, c: 0, v: { v: 46037, ct: { fa: 'yyyy-mm-dd', t: 'd' } } },
+        { r: 0, c: 1, v: { v: 46037, m: '', ct: { fa: 'General', t: 'd' } } },
+        { r: 0, c: 2, v: { v: 46037.5, ct: { fa: 'General', t: 'd' } } },
+        { r: 0, c: 3, v: { v: 46037, ct: { fa: 'yyyy/mm/dd', t: 'd' } } },
+        { r: 0, c: 4, v: { v: 46037, m: '2026年1月15日', ct: { fa: 'yyyy-mm-dd', t: 'd' } } },
+        { r: 1, c: 0, v: { v: true, ct: { fa: 'General', t: 'b' } } },
+        { r: 1, c: 1, v: { v: false, ct: { fa: 'General', t: 'b' } } },
+        { r: 1, c: 2, v: { v: false, m: 'No', ct: { fa: 'General', t: 'b' } } },
+        { r: 1, c: 3, v: { v: 0, ct: { fa: 'General', t: 'n' } } },
+        { r: 1, c: 4, v: { v: '00123', ct: { fa: '@', t: 's' } } },
+        { r: 2, c: 0, v: { v: '', m: '', f: '=IF(TRUE,"","x")', ct: { fa: 'General', t: 'g' } } },
+        { r: 2, c: 1, v: { v: '#DIV/0!', ct: { fa: 'General', t: 'e' } } },
+      ],
+    },
+  ])
+  const fallbackCsv = new TextDecoder().decode(fallbackCsvBuffer)
+  assert.equal(
+    fallbackCsv,
+    [
+      '2026-01-15,2026-01-15,2026-01-15 12:00:00,2026/01/15,2026年1月15日',
+      'TRUE,FALSE,No,0,00123',
+      ',#DIV/0!,,,',
+    ].join('\r\n'),
+  )
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -4521,6 +4646,7 @@ async function main() {
   await assertPageSetupAndHeaderFooterRoundtrip()
   await assertUnmodeledOoxmlPartsPreservationRoundtrip()
   await assertWorkerUtf8TransferAndDeferredCacheRoundtrip(sourceBuffer)
+  await assertCsvErrorLiteralsAndMissingDisplayFallbackRoundtrip()
   console.log('Excel features round-trip passed')
 }
 
