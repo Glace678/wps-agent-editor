@@ -28,7 +28,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { isImeComposing, isImeCompositionActive } from '@/lib/ime'
 import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { isSamePath } from '@/lib/path'
-import { runWithoutGlobalOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
+import { primaryModifierMatches, runWithoutGlobalOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import type { LanguageCode } from '@/lib/i18n'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { LiveFeedback } from '@/components/ui/live-feedback'
@@ -1971,7 +1971,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (isImeComposingKeyEvent(e)) return
-      if (!(e.ctrlKey || e.metaKey) || e.altKey) return
+      if (!primaryModifierMatches(e, true) || e.altKey) return
       if (viewModeRef.current !== 'page' || hasOpenModalDialog()) return
       if (!isInsideWordCanvas(e.target)) return
 

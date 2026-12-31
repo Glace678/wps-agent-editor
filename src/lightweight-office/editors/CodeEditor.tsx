@@ -38,7 +38,6 @@ import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import { baseName, isSamePath } from '@/lib/path'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
 import { isEditable, readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
-import { invokeOfficeAction } from '@/lib/office-shortcuts'
 import { registerActiveEditorCommands } from '../document-shortcuts'
 import { evictCachedCodeModel, isValidUtf8Bytes, readMonacoAlternativeVersionId, useMonacoDocument } from './use-monaco-document'
 import { useCodeBreakpointDecorations } from './use-code-breakpoint-decorations'
@@ -931,45 +930,6 @@ export function CodeEditor({
   useCodeBreakpointDecorations({
     editorRef, loadState, debugBreakpoints, debugCurrentFile, filePath, debugCurrentLine, decorationsRef
   })
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (isImeComposing(event)) return
-      if ((!event.ctrlKey && !event.metaKey) || event.altKey) return
-      const target = event.target
-      if (!(target instanceof Element) || !target.closest('[data-code-editor-root]')) return
-      const keyLower = event.key.toLowerCase()
-      if (event.shiftKey && (keyLower === 's' || event.code === 'KeyS')) {
-        event.preventDefault()
-        event.stopPropagation()
-        void saveAsCurrent().catch((error: unknown) => {
-          if (error instanceof Error && error.message === t('errors.cancelled')) return
-          console.error('[CodeEditor] Save As failed:', error)
-        })
-        return
-      }
-      if (!event.shiftKey && (keyLower === 'o' || event.code === 'KeyO')) {
-        event.preventDefault()
-        event.stopPropagation()
-        invokeOfficeAction('open', { source: 'keyboard' })
-        return
-      }
-      if (event.shiftKey && (keyLower === 'n' || event.code === 'KeyN')) {
-        event.preventDefault()
-        event.stopPropagation()
-        invokeOfficeAction('newWindow', { source: 'keyboard' })
-        return
-      }
-      // Inside Monaco, Ctrl/Cmd+P is handled by the `office-agentic.code.print` action.
-      if (!event.shiftKey && (keyLower === 'p' || event.code === 'KeyP') && !target.closest('.monaco-editor')) {
-        event.preventDefault()
-        event.stopPropagation()
-        invokeOfficeAction('print', { source: 'keyboard' })
-      }
-    }
-    window.addEventListener('keydown', onKeyDown, true)
-    return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [saveAsCurrent, t])
 
   useEffect(() => {
     const applyTheme = () => monaco.editor.setTheme(getDarkTheme() ? 'officeagentic-code-dark' : 'officeagentic-code-light')

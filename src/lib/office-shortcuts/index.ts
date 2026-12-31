@@ -34,6 +34,7 @@ export {
   matchKeyEvent,
   normalizeEventKey,
   parseChord,
+  primaryModifierMatches,
   resolveActionFromEvent,
   shortcutChordsConflict,
   shortcutContextsOverlap,

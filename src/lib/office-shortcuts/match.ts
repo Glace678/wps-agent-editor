@@ -113,10 +113,19 @@ export interface CaptureShortcutChordOptions {
   isMac?: boolean
 }
 
-function primaryModifierMatches(
-  event: KeyEventLike,
+/**
+ * Check whether a keyboard event matches the platform's primary shortcut modifier:
+ * - When `requiresPrimary` is true: macOS requires Command (`metaKey && !ctrlKey`),
+ *   Windows/Linux requires Ctrl (`ctrlKey && !metaKey`).
+ * - When `requiresPrimary` is false: neither `ctrlKey` nor `metaKey` may be pressed.
+ *
+ * Intentionally does not inspect `altKey` so callers with Alt chords
+ * (e.g. PDF `Ctrl/Cmd+Shift+Alt+R`, Excel `Alt+=`) retain their own Alt checks.
+ */
+export function primaryModifierMatches(
+  event: Pick<KeyEventLike, 'ctrlKey' | 'metaKey'>,
   requiresPrimary: boolean,
-  isMac: boolean,
+  isMac: boolean = isMacPlatform(),
 ): boolean {
   if (requiresPrimary) {
     return isMac

@@ -82,6 +82,19 @@ const NATIVE_INPUT_ACTIONS = new Set<OfficeActionId>([
 
 const ZOOM_ACTIONS = new Set<OfficeActionId>(['zoomIn', 'zoomOut', 'zoomReset'])
 
+/**
+ * Document/window-level Office actions routed through the shared shortcut
+ * registry (including custom chordOverrides, IME, and modal guards) even when
+ * focus is inside `[data-code-editor-root]`. Editing/navigation chords remain
+ * owned by Monaco.
+ */
+const CODE_EDITOR_OFFICE_ACTIONS = new Set<OfficeActionId>([
+  'open',
+  'saveAs',
+  'newWindow',
+  'print',
+])
+
 function isZoomAction(actionId: OfficeActionId): actionId is DocumentZoomCommand {
   return ZOOM_ACTIONS.has(actionId)
 }
@@ -177,12 +190,34 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
           getActiveShortcutContext(),
           true,
         )
-        if (!resolved || !isZoomAction(resolved.actionId)) {
+        if (!resolved) {
           return
         }
-        if (dispatchZoomAction(resolved.actionId)) {
-          event.preventDefault()
-          event.stopPropagation()
+        if (isZoomAction(resolved.actionId)) {
+          if (dispatchZoomAction(resolved.actionId)) {
+            event.preventDefault()
+            event.stopPropagation()
+          }
+          return
+        }
+        if (CODE_EDITOR_OFFICE_ACTIONS.has(resolved.actionId)) {
+          // Keep Monaco's bare F12 (Go to Definition) intact unless the user
+          // explicitly rebound Save As (F12) away from bare F12.
+          if (
+            resolved.binding.id === 'file.saveAs.f12'
+            && !event.ctrlKey
+            && !event.metaKey
+            && !event.altKey
+            && !event.shiftKey
+            && event.key === 'F12'
+            && target.closest('.monaco-editor')
+          ) {
+            return
+          }
+          if (invokeOfficeAction(resolved.actionId, { source: 'keyboard' })) {
+            event.preventDefault()
+            event.stopPropagation()
+          }
         }
         return
       }

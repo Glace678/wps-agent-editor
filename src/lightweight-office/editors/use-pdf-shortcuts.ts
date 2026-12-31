@@ -8,6 +8,7 @@ import {
   type WheelZoomGestureState,
 } from '@/components/layout/modules/document-zoom-wheel'
 import { isImeComposing } from '@/lib/ime'
+import { primaryModifierMatches } from '@/lib/office-shortcuts/match'
 import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { isDigitKey, isEditableTarget } from '../pdf/pdf-viewer-utils'
 
@@ -79,7 +80,7 @@ export function usePdfEditShortcuts(actions: EditKeys) {
       const root = actions.rootRef.current
       if (isBlockedShortcutTarget(root, event.target)) return
       const key = event.key.toLowerCase()
-      const command = (event.ctrlKey || event.metaKey) && !event.altKey
+      const command = primaryModifierMatches(event, true) && !event.altKey
       const format = editEnabled && command && !event.shiftKey && ['b', 'i', 'u'].includes(key)
       const history = historyEnabled && command && (key === 'z' || key === 'y')
       const editable = isEditableTarget(event.target)
@@ -301,7 +302,7 @@ export function usePdfViewShortcuts({
         return
       }
 
-      if (!(event.ctrlKey || event.metaKey)) return
+      if (!primaryModifierMatches(event, true)) return
       const isRotateKey = event.key.toLowerCase() === 'r' || event.code === 'KeyR'
       if (event.shiftKey && isRotateKey && !editable) {
         event.preventDefault()
