@@ -26,28 +26,91 @@ function utf8ByteLength(text: string): number {
 export const EXCEL_CELL_EDIT_IN_PROGRESS_ERROR =
   'EXCEL_CELL_EDIT_IN_PROGRESS: User is currently editing a cell. Wait for the active inline edit to finish before writing.'
 
+const DEFAULT_EXCEL_HISTORY_FLUSH_TIMEOUT_MS = 2_000
+
+export interface ExcelHistoryState {
+  undo: number
+  redo: number
+  seq: number | null
+}
+
 type EditableWorkbookHandle = WorkbookInstance & {
   isEditingCell?: () => boolean
   handleUndo?: () => void
   handleRedo?: () => void
-  getHistoryDepth?: () => { undo: number; redo: number }
+  getHistoryDepth?: () => { undo: number; redo: number; seq?: number }
+  waitForHistoryFlush?: (timeoutMs?: number) => Promise<boolean>
   clearRedoHistory?: () => void
   trimUndoHistory?: (targetLength: number) => void
 }
 
-export function getExcelUndoDepth(workbook: WorkbookInstance | null | undefined): number | null {
-  if (!workbook) return null
+export function getExcelHistoryState(workbook: WorkbookInstance | null | undefined): ExcelHistoryState | null {
+  if (!workbook) {
+    return null
+  }
   const fn = (workbook as EditableWorkbookHandle).getHistoryDepth
-  if (typeof fn !== 'function') return null
+  if (typeof fn !== 'function') {
+    return null
+  }
   try {
     const depth = fn.call(workbook)
     if (depth && typeof depth.undo === 'number' && Number.isFinite(depth.undo) && depth.undo >= 0) {
-      return depth.undo
+      const redo = typeof depth.redo === 'number' && Number.isFinite(depth.redo) && depth.redo >= 0
+        ? depth.redo
+        : 0
+      const seq = typeof depth.seq === 'number' && Number.isFinite(depth.seq) && depth.seq >= 0
+        ? depth.seq
+        : null
+      return { undo: depth.undo, redo, seq }
     }
-  } catch {
+  } catch (error) {
+    console.warn('[ExcelOps] Failed to query workbook history depth:', error)
     return null
   }
   return null
+}
+
+export function getExcelUndoDepth(workbook: WorkbookInstance | null | undefined): number | null {
+  const history = getExcelHistoryState(workbook)
+  return history ? history.undo : null
+}
+
+export async function waitForExcelHistoryFlush(
+  workbook: WorkbookInstance | null | undefined,
+  timeoutMs: number = DEFAULT_EXCEL_HISTORY_FLUSH_TIMEOUT_MS,
+): Promise<boolean> {
+  if (!workbook) {
+    return true
+  }
+  const fn = (workbook as EditableWorkbookHandle).waitForHistoryFlush
+  if (typeof fn !== 'function') {
+    return true
+  }
+  const limit = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? timeoutMs
+    : DEFAULT_EXCEL_HISTORY_FLUSH_TIMEOUT_MS
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    const flushPromise = Promise.resolve(fn.call(workbook, limit))
+      .then((flushed) => Boolean(flushed))
+      .catch((error) => {
+        console.warn('[ExcelOps] waitForHistoryFlush rejected:', error)
+        return false
+      })
+    const timeoutPromise = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => {
+        resolve(false)
+      }, limit)
+    })
+    return await Promise.race([flushPromise, timeoutPromise])
+  } catch (error) {
+    console.warn('[ExcelOps] Failed while awaiting workbook history flush:', error)
+    return false
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer)
+    }
+  }
 }
 
 export function isExcelWorkbookEditingCell(workbook: WorkbookInstance | null | undefined): boolean {
@@ -1756,27 +1819,49 @@ export function captureExcelCommandRollbackEntries(
 
 export interface ExcelBatchRollbackOptions {
   undoDepthBefore?: number | null
+  historySeqBefore?: number | null
   appliedSteps?: number
+  flushTimeoutMs?: number
 }
 
-export function rollbackExcelBatch(
+export async function rollbackExcelBatch(
   workbook: WorkbookInstance,
   entries: ExcelCellRollbackEntry[],
   options: ExcelBatchRollbackOptions = {},
-): boolean {
+): Promise<boolean> {
   const handle = workbook as EditableWorkbookHandle
   const undoDepthBefore = typeof options.undoDepthBefore === 'number' && Number.isFinite(options.undoDepthBefore)
     ? options.undoDepthBefore
     : null
+  const historySeqBefore = typeof options.historySeqBefore === 'number' && Number.isFinite(options.historySeqBefore)
+    ? options.historySeqBefore
+    : null
   const appliedSteps = typeof options.appliedSteps === 'number' && Number.isInteger(options.appliedSteps) && options.appliedSteps > 0
     ? options.appliedSteps
     : 0
+  const flushTimeoutMs = typeof options.flushTimeoutMs === 'number' && Number.isFinite(options.flushTimeoutMs) && options.flushTimeoutMs > 0
+    ? options.flushTimeoutMs
+    : DEFAULT_EXCEL_HISTORY_FLUSH_TIMEOUT_MS
 
+  await waitForExcelHistoryFlush(workbook, flushTimeoutMs)
+
+  let undoneByNative = 0
   if (typeof handle.handleUndo === 'function') {
-    const currentDepth = getExcelUndoDepth(workbook)
-    const stepsToUndo = undoDepthBefore !== null && currentDepth !== null
-      ? Math.max(0, currentDepth - undoDepthBefore)
-      : appliedSteps
+    const currentHistory = getExcelHistoryState(workbook)
+    const currentDepth = currentHistory ? currentHistory.undo : null
+    const currentSeq = currentHistory ? currentHistory.seq : null
+    let stepsToUndo = appliedSteps
+    if (historySeqBefore !== null && currentSeq !== null) {
+      const seqDelta = Math.max(0, currentSeq - historySeqBefore)
+      stepsToUndo = currentDepth !== null ? Math.min(currentDepth, seqDelta) : seqDelta
+    } else if (undoDepthBefore !== null && currentDepth !== null) {
+      stepsToUndo = Math.max(0, currentDepth - undoDepthBefore)
+    }
+
+    const expectedFinalDepth = currentDepth !== null
+      ? Math.max(0, currentDepth - stepsToUndo)
+      : null
+
     if (stepsToUndo > 0) {
       let undoProgressed = true
       let undoneCount = 0
@@ -1784,18 +1869,20 @@ export function rollbackExcelBatch(
         for (let i = 0; i < stepsToUndo; i++) {
           const depthBeforeStep = getExcelUndoDepth(workbook)
           handle.handleUndo()
+          await waitForExcelHistoryFlush(workbook, flushTimeoutMs)
           undoneCount += 1
           const depthAfterStep = getExcelUndoDepth(workbook)
           if (depthBeforeStep !== null && depthAfterStep !== null && depthAfterStep >= depthBeforeStep) {
             undoProgressed = false
             break
           }
+          undoneByNative += 1
         }
         if (typeof handle.clearRedoHistory === 'function') {
           handle.clearRedoHistory()
         }
         const finalDepth = getExcelUndoDepth(workbook)
-        const depthRestored = undoDepthBefore === null || finalDepth === null || finalDepth === undoDepthBefore
+        const depthRestored = expectedFinalDepth === null || finalDepth === null || finalDepth === expectedFinalDepth
         if (undoProgressed && undoneCount === stepsToUndo && depthRestored) {
           return true
         }
@@ -1813,8 +1900,19 @@ export function rollbackExcelBatch(
 
   const restored = rollbackExcelCellWrites(workbook, entries)
   if (restored) {
-    if (undoDepthBefore !== null && typeof handle.trimUndoHistory === 'function') {
-      handle.trimUndoHistory(undoDepthBefore)
+    await waitForExcelHistoryFlush(workbook, flushTimeoutMs)
+    if (typeof handle.trimUndoHistory === 'function') {
+      const postRestoreHistory = getExcelHistoryState(workbook)
+      let targetLength: number | null = null
+      if (historySeqBefore !== null && postRestoreHistory !== null && postRestoreHistory.seq !== null) {
+        const netAddedSteps = Math.max(0, (postRestoreHistory.seq - historySeqBefore) - undoneByNative)
+        targetLength = Math.max(0, postRestoreHistory.undo - netAddedSteps)
+      } else if (undoDepthBefore !== null) {
+        targetLength = undoDepthBefore
+      }
+      if (targetLength !== null) {
+        handle.trimUndoHistory(targetLength)
+      }
     }
     if (typeof handle.clearRedoHistory === 'function') {
       handle.clearRedoHistory()

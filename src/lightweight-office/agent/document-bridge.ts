@@ -2068,9 +2068,17 @@ async function executeBatchEdits(
   const bufferPlainTextNotifications = batchKind === 'text'
 
   const excelRollbackEntries: ExcelCellRollbackEntry[] = []
-  const excelUndoDepthBefore = batchKind === 'excel' && batchExcelOps
-    ? batchExcelOps.getExcelUndoDepth(state.workbook)
+  if (batchKind === 'excel' && batchExcelOps && state.workbook) {
+    await batchExcelOps.waitForExcelHistoryFlush(state.workbook)
+    if (!isStillCurrent() || documentGeneration !== batchGeneration || state.kind !== 'excel') {
+      return staleResult()
+    }
+  }
+  const excelHistoryBefore = batchKind === 'excel' && batchExcelOps
+    ? batchExcelOps.getExcelHistoryState(state.workbook)
     : null
+  const excelUndoDepthBefore = excelHistoryBefore ? excelHistoryBefore.undo : null
+  const excelHistorySeqBefore = excelHistoryBefore ? excelHistoryBefore.seq : null
   let excelAppliedSteps = 0
   let excelRollbackSupported = Boolean(
     batchKind === 'excel' && state.workbook && typeof state.workbook.setCellValue === 'function',
@@ -2180,8 +2188,9 @@ async function executeBatchEdits(
       ) {
         return false
       }
-      return batchExcelOps.rollbackExcelBatch(liveWorkbook, excelRollbackEntries, {
+      return await batchExcelOps.rollbackExcelBatch(liveWorkbook, excelRollbackEntries, {
         undoDepthBefore: excelUndoDepthBefore,
+        historySeqBefore: excelHistorySeqBefore,
         appliedSteps: excelAppliedSteps,
       })
     }

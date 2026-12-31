@@ -15,6 +15,7 @@ import {
   excelWorkbookIndexCache,
   isExcelWorkbookEditingCell,
   parseRangeRef,
+  rollbackExcelBatch,
   setExcelCellsBatch,
   setExcelCellValue,
 } from '../src/lightweight-office/agent/excel-document-ops'
@@ -9490,6 +9491,377 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyExcelBatchAsyncFlushAndFullStackRollback(): Promise<void> {
+  type MockCell = { v?: unknown; m?: string; f?: string } | null
+  type MockHistoryEntry = {
+    row: number
+    col: number
+    prev: MockCell
+    next: MockCell
+    label: string
+  }
+
+  // Helper simulating FortuneSheet's async React setContext(updater) scheduling,
+  // monotonic historySeq, and bounded MAX_UNDO_STEPS shift/splice eviction.
+  function createAsyncFortuneWorkbook(options: {
+    initialCells: MockCell[][]
+    maxUndoSteps?: number
+    includeHandleUndo?: boolean
+    delayMs?: number
+    failOnStepValue?: unknown
+    neverFlush?: boolean
+  }) {
+    const sheetData: MockCell[][] = options.initialCells.map((row) =>
+      row.map((cell) => (cell ? { ...cell } : null)),
+    )
+    const sheets = [{ id: 'sheet-async', name: 'Sheet1', status: 1, data: sheetData }]
+    const maxUndoSteps = options.maxUndoSteps ?? 100
+    const delayMs = options.delayMs ?? 10
+    const undoList: MockHistoryEntry[] = []
+    let redoList: MockHistoryEntry[] = []
+    let historySeq = 0
+    let pendingUpdates = 0
+    const flushWaiters: Array<(flushed: boolean) => void> = []
+    let blockNextEditCheck = false
+    let inverseWriteCount = 0
+
+    const scheduleAsyncContextUpdate = (updater: () => void) => {
+      pendingUpdates += 1
+      setTimeout(() => {
+        try {
+          updater()
+        } finally {
+          pendingUpdates = Math.max(0, pendingUpdates - 1)
+          if (pendingUpdates === 0) {
+            const waiters = flushWaiters.splice(0)
+            for (const waiter of waiters) {
+              waiter(true)
+            }
+          }
+        }
+      }, delayMs)
+    }
+
+    const pushUndo = (entry: MockHistoryEntry) => {
+      undoList.push(entry)
+      if (undoList.length > maxUndoSteps) {
+        undoList.splice(0, undoList.length - maxUndoSteps)
+      }
+      historySeq += 1
+    }
+
+    const waitForHistoryFlush = (timeoutMs = 2000): Promise<boolean> => {
+      if (options.neverFlush) {
+        return new Promise<boolean>(() => {
+          // Intentionally never resolves to verify bounded timeout guard.
+        })
+      }
+      if (pendingUpdates <= 0) {
+        return Promise.resolve(true)
+      }
+      return new Promise<boolean>((resolve) => {
+        let done = false
+        let timer: ReturnType<typeof setTimeout> | null = null
+        const waiter = (flushed: boolean) => {
+          if (done) {
+            return
+          }
+          done = true
+          if (timer !== null) {
+            clearTimeout(timer)
+            timer = null
+          }
+          resolve(flushed)
+        }
+        flushWaiters.push(waiter)
+        timer = setTimeout(() => {
+          const idx = flushWaiters.indexOf(waiter)
+          if (idx !== -1) {
+            flushWaiters.splice(idx, 1)
+          }
+          waiter(false)
+        }, timeoutMs)
+      })
+    }
+
+    const workbook: Record<string, unknown> = {
+      isEditingCell: () => {
+        if (blockNextEditCheck) {
+          blockNextEditCheck = false
+          return true
+        }
+        return false
+      },
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) {
+          return null
+        }
+        if (opts?.type === 'f') {
+          return cell.f ?? null
+        }
+        if (opts?.type === 'm') {
+          return cell.m ?? cell.v ?? null
+        }
+        return cell.v ?? null
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        if (options.failOnStepValue !== undefined && v === options.failOnStepValue) {
+          blockNextEditCheck = true
+        }
+        scheduleAsyncContextUpdate(() => {
+          const prev = sheetData[r]?.[c] ? { ...sheetData[r][c]! } : null
+          const nextCell: MockCell = v === null || v === undefined || v === ''
+            ? null
+            : typeof v === 'string' && v.startsWith('=')
+              ? { f: v, v: 2, m: '2' }
+              : { v, m: String(v) }
+          if (prev?.v === 'B2_PARTIAL_FAILED' && nextCell?.v === 'B1_COMMITTED') {
+            inverseWriteCount += 1
+          }
+          sheetData[r][c] = nextCell
+          pushUndo({
+            row: r,
+            col: c,
+            prev,
+            next: nextCell,
+            label: `set(${r},${c}=${String(v ?? '')})`,
+          })
+          redoList = []
+        })
+      },
+      clearCell: (r: number, c: number) => {
+        scheduleAsyncContextUpdate(() => {
+          const prev = sheetData[r]?.[c] ? { ...sheetData[r][c]! } : null
+          sheetData[r][c] = null
+          pushUndo({
+            row: r,
+            col: c,
+            prev,
+            next: null,
+            label: `clear(${r},${c})`,
+          })
+          redoList = []
+        })
+      },
+      handleRedo: () => {
+        const entry = redoList.pop()
+        if (!entry) {
+          return
+        }
+        scheduleAsyncContextUpdate(() => {
+          sheetData[entry.row][entry.col] = entry.next ? { ...entry.next } : null
+          pushUndo(entry)
+        })
+      },
+      getHistoryDepth: () => ({
+        undo: undoList.length,
+        redo: redoList.length,
+        seq: historySeq,
+      }),
+      waitForHistoryFlush,
+      clearRedoHistory: () => {
+        redoList = []
+      },
+      trimUndoHistory: (targetLength: number) => {
+        if (Number.isInteger(targetLength) && targetLength >= 0 && undoList.length > targetLength) {
+          undoList.length = targetLength
+        }
+      },
+      calculateFormula: () => {},
+    }
+
+    if (options.includeHandleUndo !== false) {
+      workbook.handleUndo = () => {
+        const entry = undoList.pop()
+        if (!entry) {
+          return
+        }
+        scheduleAsyncContextUpdate(() => {
+          sheetData[entry.row][entry.col] = entry.prev ? { ...entry.prev } : null
+          redoList.push(entry)
+        })
+      }
+    }
+
+    return {
+      workbook,
+      sheetData,
+      undoList,
+      getRedoList: () => redoList,
+      getHistorySeq: () => historySeq,
+      getInverseWriteCount: () => inverseWriteCount,
+      waitForHistoryFlush,
+      seedUndoEntry: (entry: MockHistoryEntry) => {
+        pushUndo(entry)
+      },
+    }
+  }
+
+  // 1. NEW-02 Async setContext flush: Batch 1 commits, Batch 2 step 0 writes B2_PARTIAL_FAILED,
+  // step 1 fails before React flushes step 0. Rollback must await flush, undo step 0 natively,
+  // await undo flush, and clear redo so Ctrl+Z directly undoes Batch 1 (never revives B2_PARTIAL_FAILED).
+  {
+    const h = createAsyncFortuneWorkbook({
+      initialCells: [[{ v: 'INITIAL_CELL', m: 'INITIAL_CELL' }, null]],
+      failOnStepValue: 'B2_PARTIAL_FAILED',
+    })
+    documentBridge.setExcel(h.workbook as never, 'new-02-async-flush.xlsx')
+
+    const b1 = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'B1_COMMITTED' } }],
+    }) as { success: boolean }
+    assert.equal(b1.success, true)
+
+    // Intentionally start Batch 2 immediately without manually flushing Batch 1 first:
+    // documentBridge must flush pending updates before capturing pre-batch historySeq.
+    const b2 = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'B2_PARTIAL_FAILED' } },
+        { tool: 'set_cell_value', args: { ref: 'B1', value: 'BLOCKED_STEP_2' } },
+      ],
+    }) as { success: boolean; rolledBack?: boolean; changed?: boolean }
+    assert.equal(b2.success, false)
+    assert.equal(b2.rolledBack, true)
+    assert.equal(b2.changed, false)
+
+    await h.waitForHistoryFlush()
+    assert.equal(h.sheetData[0][0]?.v, 'B1_COMMITTED')
+    assert.equal(h.getInverseWriteCount(), 0, 'Async rollback must use native handleUndo after flush rather than inverse writes')
+    assert.equal(h.undoList.length, 1, 'undoList must contain only Batch 1 after Batch 2 rollback')
+    assert.equal(h.undoList[0].label, 'set(0,0=B1_COMMITTED)')
+    assert.equal(h.getRedoList().length, 0, 'redoList must be empty after rollback')
+
+    // Ctrl+Y must be a no-op
+    ;(h.workbook.handleRedo as () => void)()
+    await h.waitForHistoryFlush()
+    assert.equal(h.sheetData[0][0]?.v, 'B1_COMMITTED')
+
+    // Single Ctrl+Z must directly undo Batch 1 back to INITIAL_CELL (never revive B2_PARTIAL_FAILED)
+    ;(h.workbook.handleUndo as () => void)()
+    await h.waitForHistoryFlush()
+    assert.equal(h.sheetData[0][0]?.v, 'INITIAL_CELL')
+
+    // Ctrl+Y after that must redo only Batch 1
+    ;(h.workbook.handleRedo as () => void)()
+    await h.waitForHistoryFlush()
+    assert.equal(h.sheetData[0][0]?.v, 'B1_COMMITTED')
+    documentBridge.clear()
+  }
+
+  // 2. Async inverse-write fallback: when handleUndo is unavailable on an async setContext workbook,
+  // inverse cell writes must wait for flush before trimUndoHistory and clearRedoHistory.
+  {
+    const h = createAsyncFortuneWorkbook({
+      initialCells: [[{ v: 'INITIAL_CELL', m: 'INITIAL_CELL' }, null]],
+      includeHandleUndo: false,
+      failOnStepValue: 'B2_PARTIAL_FAILED',
+    })
+    documentBridge.setExcel(h.workbook as never, 'new-02-async-fallback.xlsx')
+
+    const b1 = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'B1_COMMITTED' } }],
+    }) as { success: boolean }
+    assert.equal(b1.success, true)
+
+    const b2 = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'B2_PARTIAL_FAILED' } },
+        { tool: 'set_cell_value', args: { ref: 'B1', value: 'BLOCKED_STEP_2' } },
+      ],
+    }) as { success: boolean; rolledBack?: boolean; changed?: boolean }
+    assert.equal(b2.success, false)
+    assert.equal(b2.rolledBack, true)
+    assert.equal(b2.changed, false)
+
+    await h.waitForHistoryFlush()
+    assert.equal(h.sheetData[0][0]?.v, 'B1_COMMITTED')
+    assert.equal(h.getInverseWriteCount(), 1, 'Fallback path must execute inverse cell write when handleUndo is absent')
+    assert.equal(h.undoList.length, 1, 'trimUndoHistory must run after inverse write flush so undoList has only Batch 1')
+    assert.equal(h.undoList[0].label, 'set(0,0=B1_COMMITTED)')
+    assert.equal(h.getRedoList().length, 0)
+    documentBridge.clear()
+  }
+
+  // 3. NEW-02 Full undo stack (MAX_UNDO_STEPS) eviction: pre-fill undoList to 100 entries.
+  // Batch 2 writes set(0,1=B0) (evicting oldest entry so undoList.length stays 100 while seq advances to 101),
+  // then step 1 fails. Rollback must use monotonic seq delta to pop set(0,1=B0) so stack top is EDIT_100.
+  {
+    const MAX_STEPS = 100
+    const h = createAsyncFortuneWorkbook({
+      initialCells: [[{ v: 'EDIT_100', m: 'EDIT_100' }, null]],
+      maxUndoSteps: MAX_STEPS,
+      failOnStepValue: 'B0',
+    })
+    for (let idx = 1; idx <= MAX_STEPS; idx += 1) {
+      h.seedUndoEntry({
+        row: 0,
+        col: 0,
+        prev: { v: `EDIT_${idx - 1}`, m: `EDIT_${idx - 1}` },
+        next: { v: `EDIT_${idx}`, m: `EDIT_${idx}` },
+        label: `EDIT_${idx}`,
+      })
+    }
+    assert.equal(h.undoList.length, MAX_STEPS)
+    assert.equal(h.getHistorySeq(), MAX_STEPS)
+    documentBridge.setExcel(h.workbook as never, 'new-02-full-stack.xlsx')
+
+    const b2 = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'set_cell_value', args: { ref: 'B1', value: 'B0' } },
+        { tool: 'set_cell_value', args: { ref: 'A1', value: 'BLOCKED_STEP_2' } },
+      ],
+    }) as { success: boolean; rolledBack?: boolean; changed?: boolean }
+    assert.equal(b2.success, false)
+    assert.equal(b2.rolledBack, true)
+    assert.equal(b2.changed, false)
+
+    await h.waitForHistoryFlush()
+    assert.equal(h.sheetData[0][1], null, 'B1 must be restored to empty after full-stack rollback')
+    assert.equal(h.undoList.length, MAX_STEPS - 1, 'undoList must pop set(0,1=B0) cleanly')
+    assert.equal(
+      h.undoList[h.undoList.length - 1].label,
+      'EDIT_100',
+      'Top of undoList must remain EDIT_100 and never retain failed set(0,1=B0)',
+    )
+    assert.equal(h.getRedoList().length, 0)
+
+    // Ctrl+Z must undo EDIT_100 -> EDIT_99 and never touch B1
+    ;(h.workbook.handleUndo as () => void)()
+    await h.waitForHistoryFlush()
+    assert.equal(h.sheetData[0][0]?.v, 'EDIT_99')
+    assert.equal(h.sheetData[0][1], null)
+    documentBridge.clear()
+  }
+
+  // 4. Bounded timeout protection: a never-resolving waitForHistoryFlush (e.g. unmounted component)
+  // must not hang rollbackExcelBatch beyond flushTimeoutMs.
+  {
+    const h = createAsyncFortuneWorkbook({
+      initialCells: [[{ v: 'STALE', m: 'STALE' }]],
+      includeHandleUndo: false,
+      neverFlush: true,
+      delayMs: 1,
+    })
+    const startedAt = Date.now()
+    const restored = await rollbackExcelBatch(
+      h.workbook as never,
+      [{ row: 0, col: 0, sheetId: 'sheet-async', previousValue: { kind: 'scalar', value: 'RESTORED' } }],
+      { undoDepthBefore: 0, historySeqBefore: 0, appliedSteps: 1, flushTimeoutMs: 25 },
+    )
+    const elapsedMs = Date.now() - startedAt
+    assert.equal(restored, true)
+    assert.ok(elapsedMs < 500, `rollbackExcelBatch must respect bounded flush timeout (took ${elapsedMs}ms)`)
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9898,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyExcelBatchAsyncFlushAndFullStackRollback()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
