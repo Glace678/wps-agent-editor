@@ -632,6 +632,7 @@ export const fr = {
     shortcut: 'Raccourci',
     editShortcut: 'Modifier le raccourci de « {command} »',
     conflict: 'En conflit avec « {commands} »',
+    reservedImeToggle: 'Ctrl+Space est réservé au changement de méthode de saisie système et ne peut pas être attribué',
     scope: 'Contexte',
     modified: 'Modifié',
     restore: 'Restaurer',

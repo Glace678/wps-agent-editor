@@ -104,6 +104,8 @@ export interface KeyEventLike {
   metaKey: boolean
   altKey: boolean
   shiftKey: boolean
+  isComposing?: boolean
+  keyCode?: number
 }
 
 export type OfficeActionSource = 'keyboard' | 'menu'

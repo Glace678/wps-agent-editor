@@ -74,13 +74,18 @@ const AUDITED_MODULES: ReadonlyArray<{ file: string; minCalls: number }> = [
   { file: 'src/lightweight-office/editors/PdfAnnotationSidebar.tsx', minCalls: 1 },
   { file: 'src/lightweight-office/editors/text-editor/dialogs/InsertLinkDialog.tsx', minCalls: 1 },
   { file: 'src/lightweight-office/presentation-print.ts', minCalls: 1 },
+
+  // 3 newly guarded shortcut recorder and global Escape handler modules
+  { file: 'src/components/shortcuts/ShortcutSettingsPanel.tsx', minCalls: 1 },
+  { file: 'src/components/file-manager/RecentFileContextMenu.tsx', minCalls: 1 },
+  { file: 'src/lightweight-office/editors/PdfViewer.tsx', minCalls: 2 },
 ]
 
 // --- 1. Structural assertions across all audited modules ---
 const IME_IMPORT_PATTERN = /import\s*\{[^}]*\bisImeComposing\b[^}]*\}\s*from\s*['"](?:@\/lib\/ime|\.\.?\/ime)['"]/
 const IME_CALL_PATTERN = /\bisImeComposing\s*\(/g
 
-assert.equal(AUDITED_MODULES.length, 29, 'Expected all 29 directly guarded keyboard handler modules to be tracked')
+assert.equal(AUDITED_MODULES.length, 32, 'Expected all 32 directly guarded keyboard handler modules to be tracked')
 
 // WordEditor must use shared isImeCompositionActive instead of a separate local isComposingRef.
 const wordEditorSource = stripJsComments(

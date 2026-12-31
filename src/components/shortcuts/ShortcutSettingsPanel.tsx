@@ -10,6 +10,7 @@ import {
   getOfficeShortcutCatalog,
   getShortcutSettingsRows,
   isMacPlatform,
+  isReservedImeToggleShortcut,
   parseChord,
   saveChordOverrides,
   type ShortcutBinding,
@@ -17,6 +18,7 @@ import {
   type ShortcutContext,
   type ShortcutModifier,
 } from '@/lib/office-shortcuts'
+import { isImeComposing } from '@/lib/ime'
 import { useTranslation, type TranslationApi } from '@/lib/i18n/runtime'
 
 export { getShortcutSettingsRows }
@@ -109,6 +111,7 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
     bindingId: string
     bindings: ShortcutBinding[]
   } | null>(null)
+  const [reservedErrorId, setReservedErrorId] = useState<string | null>(null)
   const latchedModifiers = useRef<ShortcutModifier[]>([])
   // #7: one-shot "saved" flash timer must be tracked and cleaned on unmount.
   const savedFlashTimerRef = useRef<number | null>(null)
@@ -130,7 +133,10 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
     const q = filter.trim().toLowerCase()
     return catalog.filter((b) => {
       if (!q) return true
-      const chord = resolveChord(overrides, b).toLowerCase()
+      const resolvedChord = resolveChord(overrides, b)
+      const chord = resolvedChord.toLowerCase()
+      const displayChord = formatChordDisplay(resolvedChord).toLowerCase()
+      const defaultDisplayChord = formatChordDisplay(b.defaultChord).toLowerCase()
       const localizedLabel = getLocalizedShortcutCommandLabel(b, t).toLowerCase()
       return (
         localizedLabel.includes(q)
@@ -138,7 +144,9 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
         || b.labelEn.toLowerCase().includes(q)
         || b.actionId.toLowerCase().includes(q)
         || chord.includes(q)
+        || displayChord.includes(q)
         || b.defaultChord.toLowerCase().includes(q)
+        || defaultDisplayChord.includes(q)
       )
     })
   }, [catalog, filter, overrides, t])
@@ -157,6 +165,7 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
     setRecordingId(null)
     setDraftChord('')
     setConflicts(null)
+    setReservedErrorId(null)
     latchedModifiers.current = []
   }
 
@@ -181,6 +190,7 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
     setRecordingId(id)
     setDraftChord('')
     setConflicts(null)
+    setReservedErrorId(null)
     setSavedFlash(false)
     latchedModifiers.current = []
   }
@@ -190,10 +200,47 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
     clearRecordingState()
   }
 
+  const handleRecorderBlur = (id: string) => {
+    latchedModifiers.current = []
+    stopRecording(id)
+  }
+
+  const recordKeyUp = (
+    event: ReactKeyboardEvent<HTMLInputElement>,
+    binding: ShortcutBinding,
+  ) => {
+    if (latchedModifiers.current.length === 0) return
+
+    const isMac = isMacPlatform()
+    let releasedModifier: ShortcutModifier | null = null
+    if (isMac ? event.key === 'Meta' : event.key === 'Control') {
+      releasedModifier = 'Ctrl'
+    } else if (event.key === 'Alt' || event.key === 'AltGraph') {
+      releasedModifier = 'Alt'
+    } else if (event.key === 'Shift') {
+      releasedModifier = 'Shift'
+    }
+    if (!releasedModifier) return
+
+    const nextModifiers = latchedModifiers.current.filter((modifier) => {
+      if (modifier === releasedModifier) return false
+      if (modifier === 'Ctrl') return isMac ? event.metaKey : event.ctrlKey
+      if (modifier === 'Alt') return event.altKey
+      if (modifier === 'Shift') return event.shiftKey
+      return false
+    })
+    latchedModifiers.current = nextModifiers
+    if (recordingId === binding.id) {
+      setDraftChord(nextModifiers.join('+'))
+    }
+  }
+
   const recordKeyDown = (
     event: ReactKeyboardEvent<HTMLInputElement>,
     binding: ShortcutBinding,
   ) => {
+    if (isImeComposing(event, { includeTab: true })) return
+
     const hasCommandModifier =
       (isMacPlatform() ? event.metaKey : event.ctrlKey)
       || event.altKey
@@ -218,11 +265,20 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
     event.preventDefault()
     event.stopPropagation()
 
+    if (isReservedImeToggleShortcut(event.nativeEvent, latchedModifiers.current)) {
+      latchedModifiers.current = []
+      setDraftChord('')
+      setConflicts(null)
+      setReservedErrorId(binding.id)
+      return
+    }
+
     const captured = captureShortcutChord(event.nativeEvent, latchedModifiers.current)
     if (!captured) return
 
     setDraftChord(captured.chord)
     setConflicts(null)
+    setReservedErrorId(null)
     if (!captured.complete) {
       latchedModifiers.current = captured.modifiers
       return
@@ -287,6 +343,8 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
                   const localizedLabel = getLocalizedShortcutCommandLabel(b, t)
                   const isRecording = recordingId === b.id
                   const rowConflicts = conflicts?.bindingId === b.id ? conflicts.bindings : []
+                  const hasReservedError = reservedErrorId === b.id
+                  const hasError = rowConflicts.length > 0 || hasReservedError
                   const shownChord = isRecording && draftChord ? draftChord : chord
                   const conflictDescriptionId = `shortcut-conflict-${b.id}`
                   return (
@@ -308,17 +366,18 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
                           readOnly
                           spellCheck={false}
                           value={formatChordDisplay(shownChord)}
-                          className={`h-8 w-full max-w-[180px] cursor-text rounded-[4px] border bg-white px-2.5 text-center font-mono text-[12px] font-semibold outline-none transition-colors dark:bg-[#202020] ${getRecorderBorderClass(rowConflicts.length > 0, isRecording)}`}
+                          className={`h-8 w-full max-w-[180px] cursor-text rounded-[4px] border bg-white px-2.5 text-center font-mono text-[12px] font-semibold outline-none transition-colors dark:bg-[#202020] ${getRecorderBorderClass(hasError, isRecording)}`}
                           aria-label={t('shortcutSettings.editShortcut', { command: localizedLabel })}
-                          aria-invalid={rowConflicts.length > 0}
-                          aria-describedby={rowConflicts.length > 0 ? conflictDescriptionId : undefined}
+                          aria-invalid={hasError}
+                          aria-describedby={hasError ? conflictDescriptionId : undefined}
                           data-shortcut-recorder
                           data-testid={`shortcut-recorder-${b.id}`}
                           data-recording={isRecording ? 'true' : 'false'}
                           onFocus={() => beginRecording(b.id)}
                           onClick={() => beginRecording(b.id)}
                           onKeyDown={(event) => recordKeyDown(event, b)}
-                          onBlur={() => stopRecording(b.id)}
+                          onKeyUp={(event) => recordKeyUp(event, b)}
+                          onBlur={() => handleRecorderBlur(b.id)}
                         />
                         {customized && !isRecording && (
                           <span className="mt-0.5 block text-[10px] text-[#0f6cbd] dark:text-[#6cb6ff]">{t('shortcutSettings.modified')}</span>
@@ -334,6 +393,15 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
                                 .map((binding) => getLocalizedShortcutCommandLabel(binding, t))
                                 .join(' / '),
                             })}
+                          </div>
+                        )}
+                        {hasReservedError && (
+                          <div
+                            id={conflictDescriptionId}
+                            className="mt-1 max-w-[180px] text-[11px] leading-4 text-[#c42b1c] dark:text-[#ff7b72]"
+                            role="alert"
+                          >
+                            {t('shortcutSettings.reservedImeToggle')}
                           </div>
                         )}
                       </td>

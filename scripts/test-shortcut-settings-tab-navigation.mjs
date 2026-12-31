@@ -15,6 +15,7 @@ import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ShortcutSettingsPanel } from '../src/components/shortcuts/ShortcutSettingsPanel.tsx'
 import { useModalDialog } from '../src/lib/use-modal-dialog.ts'
+import { __resetImeCompositionStateForTests, ensureImeCompositionTracking } from '../src/lib/ime.ts'
 
 const OVERRIDES_KEY = 'office-shortcut-overrides'
 
@@ -220,6 +221,214 @@ async function main() {
     assert.ok(savedRaw, 'valid chord persists to localStorage')
     const savedOverrides = JSON.parse(savedRaw)
     assert.equal(Object.values(savedOverrides).includes('Ctrl+Shift+K'), true, 'localStorage stores Ctrl+Shift+K')
+
+    // 6. IME composing and 50ms post-compositionend grace window do not mutate bindings or cancel recording.
+    dom.window.localStorage.removeItem(OVERRIDES_KEY)
+    ensureImeCompositionTracking(doc)
+    __resetImeCompositionStateForTests(doc)
+
+    await act(async () => {
+      second.focus()
+    })
+    assert.equal(second.getAttribute('data-recording'), 'true')
+
+    const dispatchComposingKey = async (key, extra = {}) => {
+      let ev
+      await act(async () => {
+        ev = new dom.window.KeyboardEvent('keydown', {
+          key,
+          bubbles: true,
+          cancelable: true,
+          isComposing: extra.isComposing ?? false,
+          ctrlKey: extra.ctrlKey ?? false,
+          metaKey: extra.metaKey ?? false,
+        })
+        if (typeof extra.keyCode === 'number') {
+          Object.defineProperty(ev, 'keyCode', { value: extra.keyCode })
+        }
+        second.dispatchEvent(ev)
+      })
+      return ev
+    }
+
+    // Active composition via isComposing: true / keyCode: 229
+    await dispatchComposingKey('Enter', { isComposing: true, keyCode: 229 })
+    await dispatchComposingKey('a', { isComposing: true, keyCode: 229 })
+    await dispatchComposingKey('Escape', { isComposing: true, keyCode: 229 })
+    assert.equal(second.getAttribute('data-recording'), 'true', 'IME composing keys must not cancel recording')
+    assert.equal(second.value, initialSecondValue, 'IME composing keys must not overwrite shortcut display')
+    assert.equal(dom.window.localStorage.getItem(OVERRIDES_KEY), null, 'IME composing keys must not write overrides')
+
+    // compositionstart -> compositionend + 50ms Safari/WKWebView grace window
+    const endAt = 1_700_000_000_000
+    const origDateNow = Date.now
+    try {
+      Date.now = () => endAt
+      await act(async () => {
+        second.dispatchEvent(new dom.window.Event('compositionstart', { bubbles: true }))
+      })
+      await dispatchComposingKey('a', { isComposing: false, keyCode: 65 })
+      await dispatchComposingKey('Enter', { isComposing: false, keyCode: 13 })
+      await act(async () => {
+        second.dispatchEvent(new dom.window.Event('compositionend', { bubbles: true }))
+      })
+      Date.now = () => endAt + 20
+      await dispatchComposingKey('Enter', { isComposing: false, keyCode: 13 })
+      await dispatchComposingKey('Escape', { isComposing: false, keyCode: 27 })
+      await dispatchComposingKey('Tab', { isComposing: false, keyCode: 9 })
+      assert.equal(second.getAttribute('data-recording'), 'true', 'grace-window Enter/Escape/Tab must not cancel recording')
+      assert.equal(second.value, initialSecondValue, 'grace-window keys must not overwrite shortcut display')
+      assert.equal(dom.window.localStorage.getItem(OVERRIDES_KEY), null, 'grace-window keys must not write overrides')
+    } finally {
+      Date.now = origDateNow
+      __resetImeCompositionStateForTests(doc)
+    }
+
+    // 7. Non-macOS Ctrl+Space is rejected with an inline alert hint and does not mutate overrides.
+    await act(async () => {
+      second.focus()
+    })
+    await act(async () => {
+      second.dispatchEvent(new dom.window.KeyboardEvent('keydown', {
+        key: ' ',
+        code: 'Space',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      }))
+    })
+    assert.equal(second.getAttribute('aria-invalid'), 'true', 'Ctrl+Space on non-macOS sets aria-invalid')
+    const alertEl = second.parentElement?.querySelector('[role="alert"]')
+    assert.ok(alertEl && alertEl.textContent && alertEl.textContent.includes('Ctrl+Space'), 'Ctrl+Space shows reserved IME alert')
+    assert.equal(dom.window.localStorage.getItem(OVERRIDES_KEY), null, 'Ctrl+Space must not write overrides')
+
+    // 8. Releasing Control (keyup) clears latchedModifiers so subsequent Tab releases focus and 'a' is not Ctrl+A.
+    await act(async () => {
+      second.focus()
+    })
+    await act(async () => {
+      second.dispatchEvent(new dom.window.KeyboardEvent('keydown', {
+        key: 'Control',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      }))
+    })
+    assert.equal(second.value, 'Ctrl', 'holding Control shows latched Ctrl draft')
+
+    await act(async () => {
+      second.dispatchEvent(new dom.window.KeyboardEvent('keyup', {
+        key: 'Control',
+        ctrlKey: false,
+        bubbles: true,
+        cancelable: true,
+      }))
+    })
+    assert.equal(second.value, initialSecondValue, 'releasing Control clears latched Ctrl draft')
+
+    let postReleaseTab
+    await act(async () => {
+      postReleaseTab = new dom.window.KeyboardEvent('keydown', {
+        key: 'Tab',
+        bubbles: true,
+        cancelable: true,
+      })
+      second.dispatchEvent(postReleaseTab)
+    })
+    assert.equal(postReleaseTab.defaultPrevented, false, 'Tab after Control keyup must not be blocked by sticky Ctrl')
+    assert.equal(second.getAttribute('data-recording'), 'false', 'Tab after Control keyup stops recording')
+
+    // Re-focus, press Control then keyup Control, then press 'a': must NOT record as Ctrl+A.
+    await act(async () => {
+      second.focus()
+    })
+    await act(async () => {
+      second.dispatchEvent(new dom.window.KeyboardEvent('keydown', {
+        key: 'Control',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      }))
+      second.dispatchEvent(new dom.window.KeyboardEvent('keyup', {
+        key: 'Control',
+        ctrlKey: false,
+        bubbles: true,
+        cancelable: true,
+      }))
+      second.dispatchEvent(new dom.window.KeyboardEvent('keydown', {
+        key: 'a',
+        bubbles: true,
+        cancelable: true,
+      }))
+    })
+    assert.notEqual(second.value, 'Ctrl+A', 'pressing a after Control keyup must not stick as Ctrl+A')
+  })
+
+  // 9. macOS platform: Meta keyup clears latched Cmd and search filter matches macOS symbols like ⌘S.
+  await withPanelDom(async ({ dom, root }) => {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
+    })
+
+    await act(async () => {
+      root.render(createElement(ShortcutSettingsPanel, {}))
+    })
+
+    const doc = dom.window.document
+    const filterInput = doc.querySelector('[data-testid="shortcut-settings-filter"]')
+    assert.ok(filterInput, 'search filter input should exist')
+
+    // Set filter to "⌘S" via React's native input value setter + input event
+    const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
+      dom.window.HTMLInputElement.prototype,
+      'value',
+    ).set
+    await act(async () => {
+      nativeInputValueSetter.call(filterInput, '⌘S')
+      filterInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    })
+    const saveRow = doc.querySelector('tr[data-shortcut-id="file.save"]')
+    assert.ok(saveRow, 'searching "⌘S" on macOS must match file.save row')
+
+    // Clear filter and verify Meta keydown -> keyup -> Tab does not stick
+    await act(async () => {
+      nativeInputValueSetter.call(filterInput, '')
+      filterInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    })
+    const recorder = doc.querySelector('[data-testid="shortcut-recorder-file.save"]')
+    assert.ok(recorder, 'file.save recorder should exist')
+    await act(async () => {
+      recorder.focus()
+    })
+    await act(async () => {
+      recorder.dispatchEvent(new dom.window.KeyboardEvent('keydown', {
+        key: 'Meta',
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      }))
+    })
+    assert.equal(recorder.value, '⌘', 'holding Meta on macOS shows ⌘ draft')
+    await act(async () => {
+      recorder.dispatchEvent(new dom.window.KeyboardEvent('keyup', {
+        key: 'Meta',
+        metaKey: false,
+        bubbles: true,
+        cancelable: true,
+      }))
+    })
+    let tabAfterMeta
+    await act(async () => {
+      tabAfterMeta = new dom.window.KeyboardEvent('keydown', {
+        key: 'Tab',
+        bubbles: true,
+        cancelable: true,
+      })
+      recorder.dispatchEvent(tabAfterMeta)
+    })
+    assert.equal(tabAfterMeta.defaultPrevented, false, 'Tab after Meta keyup on macOS must not be blocked')
   })
 
   console.log('All ShortcutSettingsPanel Tab navigation checks passed.')

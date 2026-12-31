@@ -5,6 +5,7 @@ import {
   findShortcutConflicts,
   formatChordDisplay,
   isMacPlatform,
+  isReservedImeToggleShortcut,
   matchKeyEvent,
   resolveActionFromEvent,
   shortcutChordsConflict,
@@ -278,6 +279,62 @@ describe('captureShortcutChord platform matrix', () => {
     assert.equal(captureShortcutChord(keyEvent({ key: 'Meta', metaKey: true }), [], { isMac: false }), null)
     assert.equal(captureShortcutChord(keyEvent({ key: 'x', metaKey: true }), [], { isMac: false }), null)
     assert.equal(captureShortcutChord(keyEvent({ key: 'Tab', metaKey: true }), [], { isMac: false }), null)
+  })
+
+  it('rejects IME composing and keyCode === 229 events', () => {
+    assert.equal(
+      captureShortcutChord(keyEvent({ key: 'Enter', isComposing: true, keyCode: 229 }), [], { isMac: false }),
+      null,
+    )
+    assert.equal(
+      captureShortcutChord(keyEvent({ key: 'a', isComposing: true, keyCode: 229 }), [], { isMac: false }),
+      null,
+    )
+    assert.equal(
+      captureShortcutChord(keyEvent({ key: 'a', isComposing: false, keyCode: 229 }), [], { isMac: false }),
+      null,
+    )
+    assert.equal(
+      captureShortcutChord(keyEvent({ key: 'Enter', isComposing: true }), [], { isMac: true }),
+      null,
+    )
+    assert.equal(
+      captureShortcutChord(keyEvent({ key: 'Control', ctrlKey: true, isComposing: true, keyCode: 229 }), [], { isMac: false }),
+      null,
+    )
+  })
+
+  it('rejects non-macOS Ctrl+Space system IME toggle shortcut and reports it via isReservedImeToggleShortcut', () => {
+    assert.equal(
+      captureShortcutChord(keyEvent({ key: ' ', code: 'Space', ctrlKey: true }), [], { isMac: false }),
+      null,
+    )
+    assert.equal(
+      captureShortcutChord(keyEvent({ key: ' ', code: 'Space' }), ['Ctrl'], { isMac: false }),
+      null,
+    )
+    assert.equal(
+      isReservedImeToggleShortcut(keyEvent({ key: ' ', code: 'Space', ctrlKey: true }), [], { isMac: false }),
+      true,
+    )
+    assert.equal(
+      isReservedImeToggleShortcut(keyEvent({ key: ' ', code: 'Space' }), ['Ctrl'], { isMac: false }),
+      true,
+    )
+    // Ctrl+Shift+Space is not bare Ctrl+Space
+    assert.equal(
+      isReservedImeToggleShortcut(keyEvent({ key: ' ', code: 'Space', ctrlKey: true, shiftKey: true }), [], { isMac: false }),
+      false,
+    )
+    assert.deepEqual(
+      captureShortcutChord(keyEvent({ key: ' ', code: 'Space', ctrlKey: true, shiftKey: true }), [], { isMac: false }),
+      { chord: 'Ctrl+Shift+Space', complete: true, modifiers: ['Ctrl', 'Shift'] },
+    )
+    // macOS Cmd+Space is not treated as Windows/Linux Ctrl+Space IME toggle
+    assert.equal(
+      isReservedImeToggleShortcut(keyEvent({ key: ' ', code: 'Space', metaKey: true }), [], { isMac: true }),
+      false,
+    )
   })
 })
 

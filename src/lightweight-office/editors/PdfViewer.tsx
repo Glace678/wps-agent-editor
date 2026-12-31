@@ -3716,6 +3716,7 @@ export function PdfViewer({
       return
     }
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return
       if (event.key === 'Escape') {
         clearLocateHighlight()
       }

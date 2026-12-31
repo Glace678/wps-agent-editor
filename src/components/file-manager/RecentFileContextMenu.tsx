@@ -12,6 +12,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { isImeComposing } from '@/lib/ime'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { APP_THEME_EVENT } from '@/lib/theme'
 import { fileHoverCardBoxShadow } from './file-hover-card-styles'
@@ -161,6 +162,7 @@ export function RecentFileContextMenu({ x, y, onAction, onClose }: RecentFileCon
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return
       if (event.key === 'Escape') onClose()
     }
     const handleScroll = (event: Event) => {

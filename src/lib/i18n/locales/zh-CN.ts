@@ -632,6 +632,7 @@ export const zhCN = {
     shortcut: '快捷键',
     editShortcut: '编辑“{command}”的快捷键',
     conflict: '与“{commands}”冲突',
+    reservedImeToggle: 'Ctrl+Space 为系统输入法切换快捷键，不能绑定为命令快捷键',
     scope: '适用范围',
     modified: '已修改',
     restore: '恢复',

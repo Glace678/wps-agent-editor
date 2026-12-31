@@ -632,6 +632,7 @@ export const ar = {
     shortcut: 'الاختصار',
     editShortcut: 'تعديل اختصار «{command}»',
     conflict: 'يتعارض مع «{commands}»',
+    reservedImeToggle: 'الاختصار Ctrl+Space محجوز لتبديل أسلوب الإدخال في النظام ولا يمكن تعيينه',
     scope: 'النطاق',
     modified: 'تم التعديل',
     restore: 'استعادة',

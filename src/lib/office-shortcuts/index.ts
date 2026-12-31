@@ -31,6 +31,7 @@ export {
   formatChordDisplay,
   getDefaultActionChordMap,
   isMacPlatform,
+  isReservedImeToggleShortcut,
   matchKeyEvent,
   normalizeEventKey,
   parseChord,
