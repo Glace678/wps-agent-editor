@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ExcelJS from 'exceljs'
+import { applyPatches, enablePatches, produce, produceWithPatches } from 'immer'
 import * as esmCore from '@fortune-sheet/core'
 import {
   defaultContext,
@@ -712,6 +713,7 @@ async function main(): Promise<void> {
     runThreeDReferenceSuite(core, label)
     runCellTextToIndexListInvalidationSuite(core, label)
     runSevenScenarioFullRecalcParitySuite(core, label)
+    runClearUndoRedoGhostFormulaAndCalcChainSuite(core, label)
   }
 
   console.log('test-excel-formula-recalc passed')
@@ -1276,6 +1278,156 @@ function runSevenScenarioFullRecalcParitySuite(core: CoreModule, label: string):
     core.updateCell(ctx, 1, 0, undefined, '50')
     assert.equal(m[0][1]?.v, 60)
     assertFullRecalcParity(core, ctx, `${label}-scenario7-defined-names`)
+  }
+}
+
+function runClearUndoRedoGhostFormulaAndCalcChainSuite(core: CoreModule, label: string): void {
+  enablePatches()
+
+  // Regression A: deleteSelectedCellText -> Undo -> Redo must not resurrect ghost formula B1 on A1=77
+  {
+    const sheetId = 'ghost_s1'
+    const matrix = makeMatrix(4, 3)
+    matrix[0][0] = makeNumCell(10)
+    matrix[0][1] = makeFormulaCell('=A1*2', 20)
+    const sheet: Sheet = {
+      id: sheetId,
+      name: 'GhostCheck',
+      order: 0,
+      row: 4,
+      column: 3,
+      data: matrix,
+      calcChain: [{ r: 0, c: 1, id: sheetId, func: [true, 20, '=A1*2'] }],
+    }
+    let ctx = createCoreContext(core, [sheet])
+    ctx.allowEdit = true
+    ctx.luckysheet_select_save = [{ row: [0, 0], column: [1, 1], row_focus: 0, column_focus: 1 }]
+
+    // Warm reverseDepIndex before clear
+    core.setCellValue(ctx, 0, 0, ctx.luckysheetfile[0].data!, makeNumCell(15))
+    core.execFunctionGroup(ctx, 0, 0, 15, sheetId, ctx.luckysheetfile[0].data!)
+    core.groupValuesRefresh(ctx)
+    assert.equal(ctx.luckysheetfile[0].data?.[0]?.[1]?.v, 30, `[${label}] warm-up B1 should equal 30`)
+
+    // Clear B1 with deleteSelectedCellText inside Immer produceWithPatches
+    const [afterClear, patches, inversePatches] = produceWithPatches(ctx, (draft) => {
+      const msg = core.deleteSelectedCellText(draft)
+      assert.equal(msg, 'success')
+    })
+    ctx = afterClear
+    const b1Key = `r0c1i${sheetId}`
+    assert.deepEqual(ctx.luckysheetfile[0].data?.[0]?.[1], {}, `[${label}] B1 should be cleared to {}`)
+    assert.equal(ctx.luckysheetfile[0].calcChain?.length ?? 0, 0, `[${label}] calcChain should remove B1 on clear`)
+    assert.equal(
+      ctx.formulaCache.formulaCellInfoMap?.[b1Key],
+      undefined,
+      `[${label}] formulaCellInfoMap should remove B1 on clear`,
+    )
+
+    // Undo clear -> B1 formula restored
+    ctx = applyPatches(ctx, inversePatches)
+    ctx.formulaCache.updateFormulaCache(ctx, { patches, inversePatches }, 'undo')
+    assert.equal(ctx.luckysheetfile[0].data?.[0]?.[1]?.f, '=A1*2', `[${label}] Undo should restore B1 formula`)
+    assert.equal(ctx.luckysheetfile[0].calcChain?.length, 1, `[${label}] Undo should restore calcChain entry`)
+    assert.ok(ctx.formulaCache.formulaCellInfoMap?.[b1Key], `[${label}] Undo should restore formulaCellInfoMap entry`)
+
+    // Redo clear -> B1 removed from data, calcChain, and formulaCellInfoMap
+    ctx = applyPatches(ctx, patches)
+    ctx.formulaCache.updateFormulaCache(ctx, { patches, inversePatches }, 'redo')
+    assert.deepEqual(ctx.luckysheetfile[0].data?.[0]?.[1], {}, `[${label}] Redo should clear B1 to {}`)
+    assert.equal(ctx.luckysheetfile[0].calcChain?.length ?? 0, 0, `[${label}] Redo should empty calcChain`)
+    assert.equal(
+      ctx.formulaCache.formulaCellInfoMap?.[b1Key],
+      undefined,
+      `[${label}] Redo must remove B1 from formulaCellInfoMap`,
+    )
+
+    // Edit upstream A1=77 -> cleared B1 must stay {} and never resurrect
+    ctx = produce(ctx, (draft) => {
+      const currentData = draft.luckysheetfile[0].data!
+      core.setCellValue(draft, 0, 0, currentData, makeNumCell(77))
+      core.execFunctionGroup(draft, 0, 0, 77, sheetId, currentData)
+      core.groupValuesRefresh(draft)
+    })
+    assert.deepEqual(
+      ctx.luckysheetfile[0].data?.[0]?.[1],
+      {},
+      `[${label}] editing A1=77 after Clear->Undo->Redo must not resurrect ghost formula B1`,
+    )
+    assert.equal(ctx.luckysheetfile[0].calcChain?.length ?? 0, 0, `[${label}] calcChain must stay empty`)
+    assert.equal(ctx.formulaCache.formulaCellInfoMap?.[b1Key], undefined, `[${label}] formulaCellInfoMap must not contain B1`)
+
+    // Isolated {} cell-level patch test without calcChain patch
+    ctx = produce(ctx, (draft) => {
+      draft.luckysheetfile[0].data![0][1] = makeFormulaCell('=A1*2', 154)
+      draft.luckysheetfile[0].calcChain = [{ r: 0, c: 1, id: sheetId, func: [true, 154, '=A1*2'] }]
+    })
+    core.setFormulaCellInfoMap(ctx, ctx.luckysheetfile[0].calcChain!, ctx.luckysheetfile[0].data!)
+    assert.ok(ctx.formulaCache.formulaCellInfoMap?.[b1Key], `[${label}] pre-condition B1 registered`)
+    ctx = produce(ctx, (draft) => {
+      draft.luckysheetfile[0].data![0][1] = {}
+    })
+    ctx.formulaCache.updateFormulaCache(
+      ctx,
+      {
+        patches: [{ op: 'replace', path: ['luckysheetfile', 0, 'data', 0, 1], value: {} }],
+        inversePatches: [],
+      },
+      'redo',
+    )
+    assert.equal(
+      ctx.formulaCache.formulaCellInfoMap?.[b1Key],
+      undefined,
+      `[${label}] cell-level {} patch in updateFormulaCache must evict stale formula node`,
+    )
+  }
+
+  // Regression B: deleteSelectedCellText clearing B1:B1000 on F=4000 sheet shrinks calcChain to 3000
+  {
+    const sheetId = 'bulk_clear_4000'
+    const totalRows = 4000
+    const matrix: CellMatrix = Array.from({ length: totalRows }, (_, r) => [
+      makeNumCell(r + 1),
+      makeFormulaCell(`=A${r + 1}*2`, (r + 1) * 2),
+    ])
+    const calcChain = Array.from({ length: totalRows }, (_, r) => ({
+      r,
+      c: 1,
+      id: sheetId,
+      func: [true, (r + 1) * 2, `=A${r + 1}*2`],
+    }))
+    const sheet: Sheet = {
+      id: sheetId,
+      name: 'BulkClear',
+      order: 0,
+      row: totalRows,
+      column: 2,
+      data: matrix,
+      calcChain,
+    }
+    const ctx = core.defaultContext({} as Parameters<CoreModule['defaultContext']>[0])
+    core.ensureSheetIndex([sheet], () => sheetId)
+    ctx.luckysheetfile = [sheet]
+    ctx.currentSheetId = sheetId
+    ctx.allowEdit = true
+    core.setFormulaCellInfoMap(ctx, sheet.calcChain!, matrix)
+    assert.equal(sheet.calcChain!.length, 4000)
+
+    ctx.luckysheet_select_save = [{ row: [0, 999], column: [1, 1], row_focus: 0, column_focus: 1 }]
+    const res = core.deleteSelectedCellText(ctx)
+    assert.equal(res, 'success')
+    assert.equal(
+      sheet.calcChain!.length,
+      3000,
+      `[${label}] clearing B1:B1000 on F=4000 sheet must shrink calcChain to 3000`,
+    )
+    const remainingClearedEntries = sheet.calcChain!.filter((entry) => entry.c === 1 && entry.r < 1000)
+    assert.equal(remainingClearedEntries.length, 0, `[${label}] no cleared B1:B1000 entries may remain in calcChain`)
+    assert.equal(
+      Object.keys(ctx.formulaCache.formulaCellInfoMap ?? {}).length,
+      3000,
+      `[${label}] formulaCellInfoMap should shrink to 3000 entries after clearing B1:B1000`,
+    )
   }
 }
 
