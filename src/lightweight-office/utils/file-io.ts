@@ -279,6 +279,11 @@ export interface ReadFileOptions {
    * Useful for Word payloads already cached in Rust `PrepareCache`.
    */
   skipCache?: boolean
+  /**
+   * Optional per-read upper bound (in bytes) for caching into `preparedFileCache`.
+   * Tightens the cache admission ceiling to `Math.min(budget.maxEntryBytes, maxCacheEntryBytes)`.
+   */
+  maxCacheEntryBytes?: number
 }
 
 export interface PresentationFileBuffer {
@@ -558,20 +563,32 @@ export async function readSpreadsheetBytes(
   const epoch = invalidationEpoch
   const statBefore = skipCache ? null : await tryStatFile(filePath)
   const bytes = toUint8Array(await desktopApi.documents.prepareSpreadsheet(filePath))
+  let storedInCache = false
   if (!skipCache) {
     const statAfter = epoch === invalidationEpoch && statBefore ? await tryStatFile(filePath) : null
     const budget = currentPreparedCacheBudget()
+    const rawMaxCacheEntryBytes = options?.maxCacheEntryBytes
+    const effectiveMaxEntryBytes = (
+      typeof rawMaxCacheEntryBytes === 'number'
+      && Number.isFinite(rawMaxCacheEntryBytes)
+    )
+      ? Math.min(budget.maxEntryBytes, Math.max(0, rawMaxCacheEntryBytes))
+      : budget.maxEntryBytes
     if (
       epoch === invalidationEpoch
       && hasConsistentStat(statBefore, statAfter)
       && bytes.byteLength > 0
-      && bytes.byteLength <= budget.maxEntryBytes
+      && bytes.byteLength <= effectiveMaxEntryBytes
     ) {
       putPreparedEntry(key, filePath, statAfter, bytes.byteLength, bytes)
+      storedInCache = true
     }
   }
-  if (clone) {
+  if (clone && storedInCache) {
     return bytes.slice()
+  }
+  if (clone) {
+    return bytes
   }
   return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 }
@@ -589,7 +606,8 @@ export async function readSpreadsheetBuffer(
  * Read a spreadsheet into an exclusively owned `ArrayBuffer` safe for
  * `Worker.postMessage(..., [buffer])` transfer:
  * - Small/medium files reuse `preparedFileCache` and clone a fresh transferable copy (`{ clone: true }`).
- * - Large files bypass `preparedFileCache` (`{ skipCache: true }`) to avoid double residency.
+ * - Large files bypass `preparedFileCache` (`{ skipCache: true }` when `knownSizeBytes` is supplied,
+ *   or via `maxCacheEntryBytes` when reading without a prior `stat`) to avoid double residency and extra copies.
  */
 export async function readSpreadsheetTransferableBuffer(
   filePath: string,
@@ -604,7 +622,10 @@ export async function readSpreadsheetTransferableBuffer(
     && knownSize > effectiveThreshold
   const buffer = shouldSkipCache
     ? await readSpreadsheetBuffer(filePath, { skipCache: true })
-    : await readSpreadsheetBuffer(filePath, { clone: true })
+    : await readSpreadsheetBuffer(filePath, {
+      clone: true,
+      maxCacheEntryBytes: effectiveThreshold,
+    })
   assertTransferableBufferNotCached(buffer)
   return buffer
 }
