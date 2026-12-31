@@ -48,7 +48,10 @@ import {
   getRegisteredCacheParticipantIds,
   registerCacheEvictionParticipant,
 } from '../src/lib/cache-lifecycle'
-import { AGENT_BRIDGE_SETTLED_CACHE_BUDGETS } from '../src/lib/memory-tier'
+import {
+  AGENT_BRIDGE_SETTLED_CACHE_BUDGETS,
+  PDF_PAGE_TEXT_CACHE_BUDGETS,
+} from '../src/lib/memory-tier'
 import {
   computeNonOverlappingInsertRect,
   createPdfBridgeAdapter,
@@ -9490,6 +9493,214 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyPdfPageCacheRefIdentityByteEvictionAndFlagSuffix(): Promise<void> {
+  const lowBudget = PDF_PAGE_TEXT_CACHE_BUDGETS.low
+  const totalPages = 120
+  const normalPageBytes = 40 * 1024
+  const oversizedPageBytes = (lowBudget.maxEntryBytes ?? lowBudget.maxBytes) + 16 * 1024
+  const pages = Array.from({ length: totalPages }, (_, index) => ({
+    index,
+    width: 612,
+    height: 792,
+  }))
+
+  const pageTexts = new Map<number, string>()
+  for (let p = 1; p <= totalPages; p += 1) {
+    const marker = `PAGE_${p}_MARKER `
+    const targetBytes = p === totalPages ? oversizedPageBytes : normalPageBytes
+    const padLength = Math.max(0, targetBytes - utf8ByteLength(marker))
+    pageTexts.set(p, `${marker}${'x'.repeat(padLength)}`)
+  }
+
+  let extractCalls = 0
+  let emitFlagSuffix = false
+  const mockClient = {
+    extractText: async (opts?: { startPage?: number; endPage?: number }) => {
+      extractCalls += 1
+      const start = opts?.startPage ?? 1
+      const end = opts?.endPage ?? totalPages
+      const suffix = emitFlagSuffix ? ' | encrypted' : ''
+      const header = `[PDF Document: pages ${start}-${end} of ${totalPages}${suffix}]`
+      const sections: string[] = []
+      for (let p = start; p <= end; p += 1) {
+        sections.push(`--- Page ${p} / ${totalPages} ---\n${pageTexts.get(p) ?? ''}`)
+      }
+      return `${header}\n\n${sections.join('\n\n')}`
+    },
+  } as unknown as MuPdfWorkerClient
+
+  const editEpochRef = { current: 1 }
+  const cachedExtractRef: { current: PdfCachedExtractEntry | null } = { current: null }
+  const fallbackFace: SystemFontFace = {
+    fontId: 'builtin:Helvetica',
+    familyName: 'Helvetica',
+    displayName: 'Helvetica',
+    faceName: 'Regular',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+    stretch: 100,
+    embedding: 'installable',
+    subsetAllowed: true,
+    outlineEmbeddingAllowed: true,
+  }
+
+  const adapter = createPdfBridgeAdapter(
+    () => ({
+      filePath: 'byte-budget-120-pages.pdf',
+      pages,
+      canAnnotate: true,
+      deviceMemoryGb: 4,
+      clientRef: { current: mockClient },
+      pagesRef: { current: pages },
+      currentPageRef: { current: 1 },
+      annotationsRef: { current: [] },
+      editEpochRef,
+      queuedEditsRef: { current: 0 },
+      mutationQueueRef: { current: Promise.resolve() },
+      bodyEditedPagesRef: { current: new Set() },
+      forcedRerenderRef: { current: new Set() },
+      textLayersRef: { current: new Map() },
+      setTextLayerVersion: () => {},
+      setRenderDispatchTick: () => {},
+      applyMutationResult: () => {},
+      eligibleFontFaces: [fallbackFace],
+      selectFontFace: () => fallbackFace,
+      upsertText: async () => ({ annotations: [], canUndo: true, canRedo: false, dirty: true }),
+      withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
+    }),
+    cachedExtractRef,
+  )
+
+  const sumCachedBytes = (entry: PdfCachedExtractEntry): number => {
+    let total = 0
+    if (entry.pages instanceof Map) {
+      for (const pageEntry of entry.pages.values()) {
+        total += pageEntry.bytes
+      }
+    }
+    return total
+  }
+
+  documentBridge.setPdfAdapter(adapter, 'byte-budget-120-pages.pdf')
+
+  // 1. First read populates cachedExtractRef.current without flagSuffix.
+  const batch1 = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: 1,
+    endPage: 3,
+  }) as { success: boolean; content: string }
+  assert.equal(batch1.success, true)
+  const initialCacheRef = cachedExtractRef.current
+  assert.ok(initialCacheRef !== null)
+  assert.equal(initialCacheRef.pages?.size, 3)
+  assert.equal(initialCacheRef.totalBytes, sumCachedBytes(initialCacheRef))
+  assert.equal(initialCacheRef.flagSuffix, '')
+
+  // 2. Subsequent hit mutates the original ref in-place, persisting flagSuffix across calls.
+  emitFlagSuffix = true
+  const batch2 = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: 4,
+    endPage: 6,
+  }) as { success: boolean; content: string }
+  assert.equal(batch2.success, true)
+  assert.equal(cachedExtractRef.current, initialCacheRef, 'cache hit must preserve cachedExtractRef.current reference')
+  assert.equal(initialCacheRef.flagSuffix, ' | encrypted')
+  assert.equal(initialCacheRef.pages?.size, 6)
+  assert.equal(initialCacheRef.totalBytes, sumCachedBytes(initialCacheRef))
+
+  const callsBeforeFlagHit = extractCalls
+  const batch2CachedHit = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: 4,
+    endPage: 6,
+  }) as { success: boolean; content: string }
+  assert.equal(batch2CachedHit.success, true)
+  assert.equal(extractCalls, callsBeforeFlagHit, 're-reading cached pages 4-6 must not call extractText')
+  assert.ok(batch2CachedHit.content.includes(' | encrypted'), 'persisted flagSuffix must appear on pure cache hits')
+
+  // 3. Fill up to 24 pages (~960 KiB < 1 MiB low-tier budget), then touch page 1 to refresh LRU.
+  for (let start = 7; start <= 24; start += 3) {
+    const res = await documentBridge.execute({
+      action: 'readDocument',
+      startPage: start,
+      endPage: start + 2,
+    }) as { success: boolean }
+    assert.equal(res.success, true)
+    assert.equal(cachedExtractRef.current, initialCacheRef)
+    assert.equal(initialCacheRef.totalBytes, sumCachedBytes(initialCacheRef))
+    assert.ok((initialCacheRef.totalBytes ?? 0) <= lowBudget.maxBytes)
+  }
+  assert.equal(initialCacheRef.pages?.size, 24)
+
+  const callsBeforeTouch = extractCalls
+  const touchPage1 = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: 1,
+    endPage: 1,
+  }) as { success: boolean }
+  assert.equal(touchPage1.success, true)
+  assert.equal(extractCalls, callsBeforeTouch, 'touching cached page 1 must hit cache')
+
+  // 4. Reading pages 25-27 exceeds 1 MiB maxBytes while staying well under maxEntries (64).
+  //    Byte-budget LRU must evict page 2 (LRU) while keeping page 1 (recently touched).
+  const pushOverBudget = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: 25,
+    endPage: 27,
+  }) as { success: boolean }
+  assert.equal(pushOverBudget.success, true)
+  assert.equal(cachedExtractRef.current, initialCacheRef)
+  assert.equal(initialCacheRef.totalBytes, sumCachedBytes(initialCacheRef))
+  assert.ok((initialCacheRef.totalBytes ?? 0) <= lowBudget.maxBytes, 'totalBytes must stay within maxBytes budget')
+  assert.ok((initialCacheRef.pages?.size ?? 0) < lowBudget.maxEntries, 'eviction must be driven by maxBytes before maxEntries')
+  assert.equal(initialCacheRef.pages?.has(1), true, 'recently accessed page 1 must survive LRU eviction')
+  assert.equal(initialCacheRef.pages?.has(2), false, 'least-recently-used page 2 must be evicted')
+
+  // 5. Continue scanning through page 119 across multi-page batches: totalBytes stays accurate and bounded.
+  for (let start = 28; start <= 119; start += 10) {
+    const end = Math.min(119, start + 9)
+    const res = await documentBridge.execute({
+      action: 'readDocument',
+      startPage: start,
+      endPage: end,
+    }) as { success: boolean }
+    assert.equal(res.success, true)
+    assert.equal(cachedExtractRef.current, initialCacheRef)
+    const actualBytes = sumCachedBytes(initialCacheRef)
+    assert.equal(initialCacheRef.totalBytes, actualBytes)
+    assert.ok(actualBytes <= lowBudget.maxBytes, `actual cached bytes (${actualBytes}) must not exceed ${lowBudget.maxBytes}`)
+    assert.ok((initialCacheRef.pages?.size ?? 0) < lowBudget.maxEntries)
+  }
+
+  // 6. Oversized single page (> maxEntryBytes) remains readable without looping or corrupting totalBytes.
+  const oversizedRead = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: totalPages,
+    endPage: totalPages,
+  }) as { success: boolean; content: string }
+  assert.equal(oversizedRead.success, true)
+  assert.ok(oversizedRead.content.includes(`PAGE_${totalPages}_MARKER`))
+  assert.equal(initialCacheRef.pages?.has(totalPages), false)
+  assert.equal(initialCacheRef.totalBytes, sumCachedBytes(initialCacheRef))
+  assert.ok((initialCacheRef.totalBytes ?? 0) <= lowBudget.maxBytes)
+
+  // 7. Epoch bump still replaces cachedExtractRef.current cleanly without leaking stale cache.
+  editEpochRef.current += 1
+  const afterEpochRead = await documentBridge.execute({
+    action: 'readDocument',
+    startPage: 1,
+    endPage: 1,
+  }) as { success: boolean }
+  assert.equal(afterEpochRead.success, true)
+  assert.notEqual(cachedExtractRef.current, initialCacheRef)
+  assert.equal(cachedExtractRef.current?.pages?.size, 1)
+  assert.equal(cachedExtractRef.current?.totalBytes, sumCachedBytes(cachedExtractRef.current!))
+
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9737,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyPdfPageCacheRefIdentityByteEvictionAndFlagSuffix()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

@@ -446,13 +446,19 @@ function buildPdfDocVersion(
   return `${filePath}:${documentGeneration}:${editEpoch}`
 }
 
+type InitializedPdfPageTextCache = PdfCachedExtractEntry & {
+  pages: Map<number, PdfCachedPageEntry>
+  totalBytes: number
+  flagSuffix: string
+}
+
 function ensurePageTextCache(
   cachedExtractRef: MutableRefObject<PdfCachedExtractEntry | null>,
   client: MuPdfWorkerClient,
   filePath: string,
   documentGeneration: number,
   epoch: number,
-): PdfCachedExtractEntry & { pages: Map<number, PdfCachedPageEntry>; totalBytes: number; flagSuffix: string } {
+): InitializedPdfPageTextCache {
   const existing = cachedExtractRef.current
   if (
     existing
@@ -463,18 +469,15 @@ function ensurePageTextCache(
     && existing.pages instanceof Map
   ) {
     existing.lastAccessedAt = Date.now()
-    return {
-      ...existing,
-      pages: existing.pages,
-      totalBytes: existing.totalBytes ?? 0,
-      flagSuffix: existing.flagSuffix ?? '',
+    if (typeof existing.totalBytes !== 'number') {
+      existing.totalBytes = 0
     }
+    if (typeof existing.flagSuffix !== 'string') {
+      existing.flagSuffix = ''
+    }
+    return existing as InitializedPdfPageTextCache
   }
-  const fresh: PdfCachedExtractEntry & {
-    pages: Map<number, PdfCachedPageEntry>
-    totalBytes: number
-    flagSuffix: string
-  } = {
+  const fresh: InitializedPdfPageTextCache = {
     client,
     filePath,
     documentGeneration,
