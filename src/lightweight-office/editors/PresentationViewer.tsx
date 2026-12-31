@@ -15,6 +15,7 @@ import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { cn } from '@/lib/utils'
 import { PresentationFileSession } from '../utils/presentation-file-session'
 import { invalidatePreparedFileCache } from '../utils/file-io'
+import { runGuardedEditorRetry } from '../utils/editor-retry-guard'
 import { createPresentationPrintController } from '../presentation-print'
 import { usePresentationFileActions } from './use-presentation-file-actions'
 import { PresentationEditDialog, type PresentationEditDialogMode } from './PresentationEditDialog'
@@ -178,6 +179,8 @@ export function PresentationViewer({
   const loadedRevisionRef = useRef(-1)
   const loadErrorRef = useRef(loadError)
   const activeFileRef = useRef(file)
+  const mountedRef = useRef(true)
+  const retryingFileRef = useRef<PresentationFileSession | null>(null)
   const reloadWaitersRef = useRef<Array<{
     file: PresentationFileSession
     targetRevision: number
@@ -238,11 +241,15 @@ export function PresentationViewer({
     reloadWaitersRef.current = remaining
   }, [file, loadError, loadedRevision, viewer])
 
-  useEffect(() => () => {
-    const waiters = reloadWaitersRef.current
-    reloadWaitersRef.current = []
-    for (const waiter of waiters) {
-      waiter.reject(new Error('PresentationViewer unmounted before print reload completed'))
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      const waiters = reloadWaitersRef.current
+      reloadWaitersRef.current = []
+      for (const waiter of waiters) {
+        waiter.reject(new Error('PresentationViewer unmounted before print reload completed'))
+      }
     }
   }, [])
 
@@ -1279,16 +1286,27 @@ export function PresentationViewer({
                   type="button"
                   className="presentation-command-button mt-1"
                   onClick={() => {
-                    void (async () => {
-                      file.bytes = null
-                      invalidatePreparedFileCache(filePath)
-                      try {
+                    const capturedFile = activeFileRef.current
+                    const capturedFilePath = filePath
+                    void runGuardedEditorRetry({
+                      capturedKey: capturedFile,
+                      retryingKeyRef: retryingFileRef,
+                      onBeforeProbe: () => {
+                        capturedFile.bytes = null
+                        invalidatePreparedFileCache(capturedFilePath)
+                      },
+                      probeDependencies: async () => {
                         await desktopApi.process.probeDependencies()
-                      } catch (error) {
+                      },
+                      onProbeError: (error) => {
                         console.warn('[PresentationViewer] Failed to refresh converter dependencies:', error)
-                      }
-                      setRetryToken((value) => value + 1)
-                    })()
+                      },
+                      isMounted: () => mountedRef.current,
+                      isIdentityCurrent: () => activeFileRef.current === capturedFile,
+                      onCommitReload: () => {
+                        setRetryToken((value) => value + 1)
+                      },
+                    })
                   }}
                 >
                   <RefreshCw className="h-4 w-4" />
