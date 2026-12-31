@@ -207,6 +207,7 @@ export function createLinuxTauriHarness(options = {}) {
   return {
     kind: 'linux-xvfb-tauri-driver',
     platform: process.platform,
+    binaryPath,
     async launch({ args = [], env, startupTimeoutMs = 30_000 }) {
       if (process.platform !== 'linux') {
         throw new Error(`Linux Tauri container harness requires Linux, got ${process.platform}`)

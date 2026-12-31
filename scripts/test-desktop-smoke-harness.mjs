@@ -8,7 +8,7 @@
  * - Production CSP contract loading & CSP violation extraction
  */
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -81,6 +81,7 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 
   const scenarios = listScenarios()
   assert.ok(scenarios.some((item) => item.name === DEFAULT_SCENARIO))
+  assert.ok(scenarios.some((item) => item.name === 'drag-drop-grant'))
 }
 
 // 2. Production CSP contract & CSP violation scanner
@@ -112,6 +113,7 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
       baseEnv: { PATH: '/usr/bin' },
     })
     assert.ok(existsSync(linuxIso.rootDir))
+    assert.ok(linuxIso.env.HOME.startsWith(linuxIso.rootDir))
     assert.ok(linuxIso.env.XDG_DATA_HOME.startsWith(linuxIso.rootDir))
     assert.ok(linuxIso.env.XDG_CONFIG_HOME.startsWith(linuxIso.rootDir))
     assert.ok(linuxIso.env.XDG_CACHE_HOME.startsWith(linuxIso.rootDir))
@@ -221,6 +223,39 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
   assert.equal(missingRun.report.ok, false)
   assert.equal(validateSmokeReport(missingRun.report).valid, true)
   assert.ok(missingRun.report.diagnostics.missingPrerequisites.includes('office-agentic-binary'))
+
+  const missingDragDropRun = await runDesktopSmoke(
+    parseSmokeArgs(['--scenario', 'drag-drop-grant', '--binary', path.join(os.tmpdir(), 'definitely-missing-binary')]),
+    {
+      repoRoot,
+      platform: 'linux',
+      arch: 'x64',
+      commandExistsFn: () => false,
+    },
+  )
+  assert.equal(missingDragDropRun.exitCode, EXIT_CODES.MISSING_PREREQUISITE)
+  assert.equal(missingDragDropRun.report.ok, false)
+  assert.equal(missingDragDropRun.report.scenario, 'drag-drop-grant')
+  assert.equal(validateSmokeReport(missingDragDropRun.report).valid, true)
+
+  const skipBinaryAttempt = spawnSync(
+    process.execPath,
+    [path.join(repoRoot, 'scripts', 'desktop-smoke', 'scenarios', 'drag-drop-grant.mjs'), '--skip-binary'],
+    { encoding: 'utf8', timeout: 10_000 },
+  )
+  assert.equal(skipBinaryAttempt.status, EXIT_CODES.INVALID_ARGS)
+  assert.match(skipBinaryAttempt.stderr, /--skip-binary has been removed/)
+
+  const missingCliAttempt = spawnSync(
+    process.execPath,
+    [
+      path.join(repoRoot, 'scripts', 'desktop-smoke', 'scenarios', 'drag-drop-grant.mjs'),
+      '--executable',
+      path.join(os.tmpdir(), 'definitely-missing-drag-drop-binary'),
+    ],
+    { encoding: 'utf8', timeout: 10_000 },
+  )
+  assert.equal(missingCliAttempt.status, EXIT_CODES.MISSING_PREREQUISITE)
 
   const winBin = resolveBinaryPath({ repoRoot, profile: 'release', platform: 'win32' })
   assert.ok(winBin.endsWith('office-agentic.exe'))
@@ -374,6 +409,68 @@ if (process.platform !== 'win32') {
     const persistedReport = JSON.parse(readFileSync(reportFile, 'utf8'))
     assert.equal(validateSmokeReport(persistedReport).valid, true)
     assert.equal(persistedReport.ok, true)
+
+    // 8. Two-phase drag-drop-grant stub check with isolated HOME/XDG_DATA_HOME
+    const dragDropStubBin = path.join(tempRunDir, 'stub-drag-drop-app.sh')
+    const envCaptureFile = path.join(tempRunDir, 'captured-env.txt')
+    const dragDropReportFile = path.join(tempRunDir, 'out', 'drag-drop-report.json')
+    writeFileSync(
+      dragDropStubBin,
+      [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        `printf 'HOME=%s\\nXDG_DATA_HOME=%s\\n' "$HOME" "$XDG_DATA_HOME" >> "${envCaptureFile}"`,
+        'for arg in "$@"; do',
+        '  if [[ "$arg" == --wae-runtime-report=* ]]; then',
+        '    report_path="${arg#--wae-runtime-report=}"',
+        '    printf \'{"schemaVersion":1,"packageVersion":"2.0.0-rc.1","ok":true,"dragDropSingleFileGrant":true}\' > "$report_path"',
+        '    exit 0',
+        '  fi',
+        'done',
+        'v2_dir="$XDG_DATA_HOME/com.officeagentic.editor/v2"',
+        'mkdir -p "$v2_dir/file-history"',
+        'printf \'{"version":1,"session":{"mainDirectory":null,"currentDirectory":null,"recentDirectories":[],"openFiles":[],"activeFile":null}}\' > "$v2_dir/file-session.json"',
+        'printf \'{"version":1,"entries":[]}\' > "$v2_dir/recent-files.json"',
+        'sleep 10',
+      ].join('\n'),
+      { mode: 0o755 },
+    )
+
+    const hostHome = process.env.HOME ?? ''
+    const hostXdgData = process.env.XDG_DATA_HOME ?? ''
+    const dragDropResult = await runDesktopSmoke(
+      parseSmokeArgs([
+        '--scenario',
+        'drag-drop-grant',
+        '--binary',
+        dragDropStubBin,
+        '--no-headless',
+        '--observe-ms',
+        '600',
+        '--timeout-ms',
+        '5000',
+        '--report',
+        dragDropReportFile,
+      ]),
+      { repoRoot, platform: 'linux', arch: process.arch },
+    )
+    assert.equal(dragDropResult.exitCode, EXIT_CODES.OK)
+    assert.equal(dragDropResult.report.ok, true)
+    assert.equal(dragDropResult.report.scenario, 'drag-drop-grant')
+    assert.equal(validateSmokeReport(dragDropResult.report).valid, true)
+
+    const capturedEnv = readFileSync(envCaptureFile, 'utf8')
+    assert.ok(capturedEnv.includes('wae-desktop-smoke-'), 'drag-drop-grant must run inside isolated temp root')
+    if (hostHome.length > 0) {
+      assert.equal(capturedEnv.includes(`HOME=${hostHome}\n`), false, 'drag-drop-grant must never inherit host HOME')
+    }
+    if (hostXdgData.length > 0) {
+      assert.equal(
+        capturedEnv.includes(`XDG_DATA_HOME=${hostXdgData}\n`),
+        false,
+        'drag-drop-grant must never inherit host XDG_DATA_HOME',
+      )
+    }
   } finally {
     rmSync(tempRunDir, { recursive: true, force: true })
   }
