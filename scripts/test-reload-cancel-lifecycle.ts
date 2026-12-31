@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { JSDOM } from 'jsdom'
+import React, { act } from 'react'
+import { createRoot } from 'react-dom/client'
 import {
   flushActiveAgentRun,
   registerAgentLifecycleFlusher,
@@ -9,7 +12,10 @@ import { registerCloseGuardHandler } from '../src/lib/close-guard'
 import {
   cancelActiveAgentRunBeforeReload,
   createNativeCloseFlowCoordinator,
+  runNativeCloseFlow,
+  useNativeCloseGuard,
 } from '../src/lib/use-native-close-guard'
+import { configureTauriBindings, DESKTOP_COMMANDS, desktopApi } from '../src/platform'
 import { documentBridge } from '../src/lightweight-office/agent/document-bridge'
 import { useAgentStore } from '../src/stores/agent.store'
 
@@ -84,6 +90,14 @@ function verifyReloadAndUnmountSourceWiring(): void {
   assert.ok(
     closeGuardSource.includes('coordinator.cancelActiveFlow({ cancelPendingQuit: true })'),
     'useNativeCloseGuard cleanup must call coordinator.cancelActiveFlow({ cancelPendingQuit: true })',
+  )
+  assert.ok(
+    closeGuardSource.includes('.listen(event, handler, { signal: controller.signal })'),
+    'useNativeCloseGuard must pass { signal: controller.signal } to desktopApi.app.listen',
+  )
+  assert.ok(
+    closeGuardSource.includes('controller.abort()'),
+    'useNativeCloseGuard cleanup must abort controller',
   )
 
   const sidebarSource = readFileSync(resolve(root, 'src/components/agent/AgentSidebar.tsx'), 'utf8')
@@ -297,12 +311,312 @@ async function verifyQuitPhaseOnePreservesCleanWindowActiveAgentUntilConsensus()
   }
 }
 
+async function flushMicrotasks(rounds = 8): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve()
+  }
+}
+
+function createDomEnv(): { cleanup: () => void } {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://localhost/',
+  })
+  const { window } = dom
+  const keys = [
+    'window',
+    'document',
+    'navigator',
+    'Element',
+    'HTMLElement',
+    'Node',
+    'IS_REACT_ACT_ENVIRONMENT',
+  ] as const
+  const saved = new Map<string, PropertyDescriptor | undefined>(
+    keys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
+  )
+  const overrides: Record<string, unknown> = {
+    window,
+    document: window.document,
+    navigator: window.navigator,
+    Element: window.Element,
+    HTMLElement: window.HTMLElement,
+    Node: window.Node,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  }
+  for (const [key, value] of Object.entries(overrides)) {
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
+  }
+  return {
+    cleanup() {
+      for (const [key, desc] of saved) {
+        if (desc) Object.defineProperty(globalThis, key, desc)
+        else delete (globalThis as Record<string, unknown>)[key]
+      }
+      dom.window.close()
+    },
+  }
+}
+
+function CloseGuardHost(): null {
+  useNativeCloseGuard()
+  return null
+}
+
+async function verifyUnmountBeforeListenResolvesDoesNotAckQuit(): Promise<void> {
+  const env = createDomEnv()
+  const invokedCommands: string[] = []
+  const pendingListens = new Map<
+    string,
+    {
+      emit: (payload?: unknown) => void
+      resolveListen: () => void
+      unlistenCount: number
+    }
+  >()
+
+  configureTauriBindings({
+    invoke: async <T,>(command: string): Promise<T> => {
+      invokedCommands.push(command)
+      return undefined as unknown as T
+    },
+    listen: <T,>(event: string, handler: (message: { event: string; id: number; payload: T }) => void) =>
+      new Promise<() => void>((resolveListen) => {
+        const entry = {
+          emit: (payload?: unknown) => {
+            handler({ event, id: 1, payload: payload as T })
+          },
+          resolveListen: () => {
+            resolveListen(() => {
+              entry.unlistenCount += 1
+            })
+          },
+          unlistenCount: 0,
+        }
+        pendingListens.set(event, entry)
+      }),
+  })
+
+  try {
+    const container = document.getElementById('root')
+    assert.ok(container)
+    const root = createRoot(container)
+    await act(async () => {
+      root.render(React.createElement(CloseGuardHost))
+      await flushMicrotasks()
+    })
+
+    assert.equal(pendingListens.size, 4, 'all 4 native close-guard events must start listening')
+
+    // Unmount while listen() promises are still pending.
+    await act(async () => {
+      root.unmount()
+      await flushMicrotasks()
+    })
+
+    // Fire QUIT_REQUESTED_EVENT (and other events) during the pending listen window.
+    pendingListens.get('app:quit-requested')?.emit()
+    pendingListens.get('app:close-requested')?.emit()
+    pendingListens.get('app:reload-request')?.emit({ force: true })
+    pendingListens.get('app:quit-cancel')?.emit()
+    await flushMicrotasks()
+
+    assert.deepEqual(
+      invokedCommands,
+      [],
+      'unmounted hook must not call ackQuit or any close/quit/reload IPC when events fire before listen() resolves',
+    )
+
+    // Once the pending listen() promises finally resolve, each native listener must be unlistened immediately.
+    for (const entry of pendingListens.values()) {
+      entry.resolveListen()
+    }
+    await flushMicrotasks()
+
+    for (const [event, entry] of pendingListens) {
+      assert.equal(entry.unlistenCount, 1, `late-resolved listener for ${event} must be immediately unlistened`)
+    }
+    assert.deepEqual(invokedCommands, [])
+
+    // Also verify callback-level disposed/aborted guard even if a custom listen() ignores AbortSignal.
+    const origListen = desktopApi.app.listen
+    const rawHandlers = new Map<string, (payload?: unknown) => void>()
+    const rawSignals: Array<AbortSignal | undefined> = []
+    let rawUnlistenCalls = 0
+    const rawResolvers: Array<() => void> = []
+
+    desktopApi.app.listen = (async <T,>(
+      channel: string,
+      callback: (payload: T) => void,
+      options?: { signal?: AbortSignal } | AbortSignal,
+    ) => {
+      rawHandlers.set(channel, callback as (payload?: unknown) => void)
+      const sig = options instanceof AbortSignal ? options : options?.signal
+      rawSignals.push(sig)
+      return new Promise<() => void>((resolveListen) => {
+        rawResolvers.push(() => {
+          resolveListen(() => {
+            rawUnlistenCalls += 1
+          })
+        })
+      })
+    }) as typeof desktopApi.app.listen
+
+    try {
+      const root2 = createRoot(container)
+      await act(async () => {
+        root2.render(React.createElement(CloseGuardHost))
+        await flushMicrotasks()
+      })
+
+      assert.equal(rawSignals.length, 4)
+      for (const sig of rawSignals) {
+        assert.ok(sig instanceof AbortSignal, 'useNativeCloseGuard must pass an AbortSignal to desktopApi.app.listen')
+        assert.equal(sig.aborted, false)
+      }
+
+      await act(async () => {
+        root2.unmount()
+        await flushMicrotasks()
+      })
+
+      for (const sig of rawSignals) {
+        assert.equal(sig?.aborted, true, 'cleanup must abort the AbortSignal passed to listen()')
+      }
+
+      // Directly invoke raw handlers after unmount (bypassing desktopApi.app.listen's signal wrapper).
+      rawHandlers.get('app:quit-requested')?.()
+      rawHandlers.get('app:close-requested')?.()
+      rawHandlers.get('app:reload-request')?.({ force: false })
+      rawHandlers.get('app:quit-cancel')?.()
+      await flushMicrotasks()
+
+      assert.deepEqual(
+        invokedCommands,
+        [],
+        'callback-level disposed/aborted guard must prevent ackQuit/confirmClose/confirmReload after unmount',
+      )
+
+      for (const resolveListen of rawResolvers) {
+        resolveListen()
+      }
+      await flushMicrotasks()
+      assert.equal(rawUnlistenCalls, 4, 'all 4 late-resolved raw listeners must be immediately unlistened')
+    } finally {
+      desktopApi.app.listen = origListen
+    }
+  } finally {
+    configureTauriBindings(undefined)
+    env.cleanup()
+  }
+}
+
+async function verifyCancelQuitRejectionDoesNotLeakUnhandledRejection(): Promise<void> {
+  const unhandled: unknown[] = []
+  const onUnhandledRejection = (reason: unknown): void => {
+    unhandled.push(reason)
+  }
+  const loggedErrors: unknown[][] = []
+  const origConsoleError = console.error
+  console.error = (...args: unknown[]) => {
+    loggedErrors.push(args)
+  }
+  process.on('unhandledRejection', onUnhandledRejection)
+
+  const unregisterGuard = registerCloseGuardHandler(async () => false)
+
+  try {
+    // 1. Direct runNativeCloseFlow with rejecting async onCancel.
+    const controller = new AbortController()
+    await runNativeCloseFlow({
+      kind: 'quit',
+      signal: controller.signal,
+      onProceed: () => {
+        assert.fail('onProceed must not run when guard returns false')
+      },
+      onCancel: async () => {
+        throw new Error('simulated async onCancel failure')
+      },
+    })
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 0))
+    assert.equal(unhandled.length, 0, 'rejecting onCancel must not trigger unhandledRejection')
+    assert.ok(
+      loggedErrors.some((args) => args[0] === '[close-guard] Failed to cancel quit flow'),
+      'rejecting onCancel must be logged via console.error',
+    )
+
+    // 2. End-to-end mounted useNativeCloseGuard where desktopApi.app.cancelQuit() rejects.
+    loggedErrors.length = 0
+    const env = createDomEnv()
+    const handlers = new Map<string, (payload?: unknown) => void>()
+    let ackQuitCalls = 0
+    let cancelQuitCalls = 0
+
+    configureTauriBindings({
+      invoke: async <T,>(command: string): Promise<T> => {
+        if (command === DESKTOP_COMMANDS.app.quitAck) {
+          ackQuitCalls += 1
+          return undefined as unknown as T
+        }
+        if (command === DESKTOP_COMMANDS.app.quitCancel) {
+          cancelQuitCalls += 1
+          throw new Error('simulated IPC cancelQuit rejection')
+        }
+        throw new Error(`Unexpected command: ${command}`)
+      },
+      listen: async <T,>(event: string, handler: (message: { event: string; id: number; payload: T }) => void) => {
+        handlers.set(event, (payload?: unknown) => {
+          handler({ event, id: 1, payload: payload as T })
+        })
+        return () => {
+          handlers.delete(event)
+        }
+      },
+    })
+
+    try {
+      const container = document.getElementById('root')
+      assert.ok(container)
+      const root = createRoot(container)
+      await act(async () => {
+        root.render(React.createElement(CloseGuardHost))
+        await flushMicrotasks()
+      })
+
+      handlers.get('app:quit-requested')?.()
+      await flushMicrotasks(16)
+      await new Promise((resolveTimer) => setTimeout(resolveTimer, 0))
+
+      assert.equal(ackQuitCalls, 1)
+      assert.equal(cancelQuitCalls, 1)
+      assert.equal(unhandled.length, 0, 'rejected desktopApi.app.cancelQuit() must not trigger unhandledRejection')
+      assert.ok(
+        loggedErrors.some((args) => args[0] === '[close-guard] Failed to cancel quit flow'),
+        'rejected desktopApi.app.cancelQuit() must be logged via console.error',
+      )
+
+      await act(async () => {
+        root.unmount()
+        await flushMicrotasks()
+      })
+    } finally {
+      configureTauriBindings(undefined)
+      env.cleanup()
+    }
+  } finally {
+    unregisterGuard()
+    process.off('unhandledRejection', onUnhandledRejection)
+    console.error = origConsoleError
+  }
+}
+
 async function main(): Promise<void> {
   await verifyReloadGuardCancelsActiveRunAndClearsBridgeTarget()
   verifyReloadAndUnmountSourceWiring()
   await verifyUnmountCleanupCancelsPendingQuitAfterAck()
   await verifyQuitPhaseOnePreservesCleanWindowActiveAgentUntilConsensus()
-  console.log('PASS reload close guard, unmount quit cancellation, two-phase quit agent preservation, and AgentSidebar unmount lifecycle')
+  await verifyUnmountBeforeListenResolvesDoesNotAckQuit()
+  await verifyCancelQuitRejectionDoesNotLeakUnhandledRejection()
+  console.log('PASS reload close guard, unmount quit cancellation, two-phase quit agent preservation, listener abort guard, and cancelQuit rejection handling')
 }
 
 void main().catch((error) => {
