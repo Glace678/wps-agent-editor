@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ExcelJS from 'exceljs'
+import JSZip from 'jszip'
 import { JSDOM } from 'jsdom'
 import * as coreEsm from '@fortune-sheet/core'
 import {
@@ -20,7 +21,7 @@ import {
   isImageOnlyClipboardData,
   readExcelClipboardForPaste,
 } from '../src/lightweight-office/utils/excel-clipboard-paste'
-import { sheetsToXlsxBuffer } from '../src/lightweight-office/utils/xlsx-convert'
+import { sheetsToXlsxBuffer, xlsxBufferToSheets } from '../src/lightweight-office/utils/xlsx-convert'
 
 const require = createRequire(import.meta.url)
 const coreCjs = require('@fortune-sheet/core') as typeof coreEsm
@@ -432,12 +433,286 @@ async function runPureImageClipboardFeedbackRegression() {
   console.log('PASS  pure image/png clipboard emits explicit status feedback without falling back to stale copy')
 }
 
+function setFormulaCell(
+  core: typeof coreEsm,
+  ctx: ReturnType<typeof makeContext>,
+  sheetId: string,
+  r: number,
+  c: number,
+  formula: string,
+) {
+  const prevSheet = ctx.currentSheetId
+  ctx.currentSheetId = sheetId
+  core.updateCell(ctx, r, c, null, formula)
+  core.jfrefreshgrid(ctx, null, undefined)
+  if (ctx.groupValuesRefreshData && ctx.groupValuesRefreshData.length > 0) {
+    core.groupValuesRefresh(ctx)
+  }
+  ctx.currentSheetId = prevSheet
+}
+
+function performInternalCopyPaste(
+  core: typeof coreEsm,
+  ctx: ReturnType<typeof makeContext>,
+  sourceSheetId: string,
+  copyRanges: Array<{ row: [number, number]; column: [number, number] }>,
+  targetSheetId: string,
+  dstRow: number,
+  dstCol: number,
+) {
+  const srcIdx = core.getSheetIndex(ctx, sourceSheetId)
+  assert.notEqual(srcIdx, null, `source sheet ${sourceSheetId} should exist`)
+  const srcData = ctx.luckysheetfile[srcIdx!].data!
+  const firstRange = copyRanges[0]
+  const trs: string[] = []
+  const lines: string[] = []
+  for (let r = firstRange.row[0]; r <= firstRange.row[1]; r += 1) {
+    const tds: string[] = []
+    const cols: string[] = []
+    for (let c = firstRange.column[0]; c <= firstRange.column[1]; c += 1) {
+      const cell = srcData[r]?.[c]
+      const val = cell ? (cell.m != null ? cell.m : cell.v != null ? cell.v : '') : ''
+      const str = String(val)
+      tds.push(`<td>${str}</td>`)
+      cols.push(str)
+    }
+    trs.push(`<tr>${tds.join('')}</tr>`)
+    lines.push(cols.join('\t'))
+  }
+  const html = `<table data-type="fortune-copy-action-table">${trs.join('')}</table>`
+  const plain = lines.join('\n')
+
+  ctx.luckysheet_copy_save = {
+    dataSheetId: sourceSheetId,
+    copyRange: copyRanges,
+    RowlChange: false,
+    HasMC: false,
+  }
+  ctx.luckysheet_paste_iscut = false
+  ctx.currentSheetId = targetSheetId
+  const targetIdx = core.getSheetIndex(ctx, targetSheetId)
+  assert.notEqual(targetIdx, null, `target sheet ${targetSheetId} should exist`)
+  ctx.config = ctx.luckysheetfile[targetIdx!].config || {}
+  ctx.luckysheet_select_save = [
+    {
+      row: [dstRow, dstRow],
+      column: [dstCol, dstCol],
+      row_focus: dstRow,
+      column_focus: dstCol,
+    },
+  ]
+  core.selectionCache.isPasteAction = true
+  core.handlePaste(ctx, makeHtmlPasteEvent(html, plain))
+}
+
+async function runInternalCopyPasteFormulaTypeAndCalcChainRegression() {
+  for (const [label, core] of [
+    ['ESM', coreEsm],
+    ['CJS', coreCjs],
+  ] as const) {
+    // 1. Formula ct.t synchronization on internal copy-paste (n -> e -> n, b, g, and date d preservation)
+    {
+      const ctx = makeContext(12, 12)
+      ctx.formulaCache = new core.FormulaCache()
+      const sheet = ctx.luckysheetfile[0]
+      const sheetData = sheet.data!
+
+      // Row 0: A1=10, B1=2 -> C1: =A1/B1 (5, ct.t='n')
+      // Row 1: A2=10, B2=0 -> paste C1 into C2 -> =A2/B2 (#DIV/0!, ct.t='e')
+      // Row 2: A3=20, B3=4 -> paste C2 (error cell with custom fa) into C3 -> =A3/B3 (5, ct.t='n', fa preserved)
+      sheetData[0][0] = { v: 10, m: '10', ct: { fa: 'General', t: 'n' } }
+      sheetData[0][1] = { v: 2, m: '2', ct: { fa: 'General', t: 'n' } }
+      sheetData[1][0] = { v: 10, m: '10', ct: { fa: 'General', t: 'n' } }
+      sheetData[1][1] = { v: 0, m: '0', ct: { fa: 'General', t: 'n' } }
+      sheetData[2][0] = { v: 20, m: '20', ct: { fa: 'General', t: 'n' } }
+      sheetData[2][1] = { v: 4, m: '4', ct: { fa: 'General', t: 'n' } }
+
+      setFormulaCell(core, ctx, 'sheet-1', 0, 2, '=A1/B1')
+      assert.equal(sheetData[0][2]?.v, 5, `${label}: initial C1 = 5`)
+      assert.equal(sheetData[0][2]?.ct?.t, 'n', `${label}: initial C1 ct.t is n`)
+
+      performInternalCopyPaste(core, ctx, 'sheet-1', [{ row: [0, 0], column: [2, 2] }], 'sheet-1', 1, 2)
+      const c2 = sheetData[1][2]
+      assert.ok(c2, `${label}: C2 should exist`)
+      assert.equal(c2.f, '=A2/B2', `${label}: C2 shifted formula`)
+      assert.equal(c2.v, '#DIV/0!', `${label}: C2 evaluates to #DIV/0!`)
+      assert.equal(c2.m, '#DIV/0!', `${label}: C2 display text is #DIV/0!`)
+      assert.equal(c2.ct?.t, 'e', `${label}: C2 ct.t synchronized to e`)
+
+      // Give C2 a custom numeric format before copying to C3 to verify e -> n restores 'n' and preserves fa
+      c2.ct = { fa: '0.00', t: 'e' }
+      performInternalCopyPaste(core, ctx, 'sheet-1', [{ row: [1, 1], column: [2, 2] }], 'sheet-1', 2, 2)
+      const c3 = sheetData[2][2]
+      assert.equal(c3?.v, 5, `${label}: C3 evaluates to 5`)
+      assert.equal(c3?.ct?.t, 'n', `${label}: C3 ct.t restored from e to n`)
+      assert.equal(c3?.ct?.fa, '0.00', `${label}: C3 custom number format preserved`)
+
+      // Boolean & string formula results via internal copy-paste
+      // D1 = IF(B1=0, TRUE, A1/B1) -> numeric 5 (t='n'); copy to D2 where B2=0 -> TRUE (t='b')
+      setFormulaCell(core, ctx, 'sheet-1', 0, 3, '=IF(B1=0,TRUE,A1/B1)')
+      assert.equal(sheetData[0][3]?.ct?.t, 'n', `${label}: D1 initially numeric`)
+      performInternalCopyPaste(core, ctx, 'sheet-1', [{ row: [0, 0], column: [3, 3] }], 'sheet-1', 1, 3)
+      assert.equal(sheetData[1][3]?.v, true, `${label}: D2 evaluates to true`)
+      assert.equal(sheetData[1][3]?.ct?.t, 'b', `${label}: D2 ct.t synchronized to b`)
+
+      // E1 = IF(B1=0, "zero", A1/B1) -> numeric 5 (t='n'); copy to E2 where B2=0 -> "zero" (t='g')
+      setFormulaCell(core, ctx, 'sheet-1', 0, 4, '=IF(B1=0,"zero",A1/B1)')
+      assert.equal(sheetData[0][4]?.ct?.t, 'n', `${label}: E1 initially numeric`)
+      performInternalCopyPaste(core, ctx, 'sheet-1', [{ row: [0, 0], column: [4, 4] }], 'sheet-1', 1, 4)
+      assert.equal(sheetData[1][4]?.v, 'zero', `${label}: E2 evaluates to "zero"`)
+      assert.equal(sheetData[1][4]?.ct?.t, 'g', `${label}: E2 ct.t synchronized to g`)
+
+      // Date-formatted formula cell preserves ct.t === 'd' and ct.fa when returning date serial
+      sheetData[4][0] = { v: 46037, m: '2026-01-15', ct: { fa: 'yyyy-mm-dd', t: 'd' } }
+      sheetData[5][0] = { v: 46038, m: '2026-01-16', ct: { fa: 'yyyy-mm-dd', t: 'd' } }
+      setFormulaCell(core, ctx, 'sheet-1', 4, 1, '=A5+1')
+      sheetData[4][1]!.ct = { fa: 'yyyy-mm-dd', t: 'd' }
+      performInternalCopyPaste(core, ctx, 'sheet-1', [{ row: [4, 4], column: [1, 1] }], 'sheet-1', 5, 1)
+      assert.equal(sheetData[5][1]?.v, 46039, `${label}: B6 date serial`)
+      assert.equal(sheetData[5][1]?.ct?.t, 'd', `${label}: B6 preserves ct.t === d`)
+      assert.equal(sheetData[5][1]?.ct?.fa, 'yyyy-mm-dd', `${label}: B6 preserves date ct.fa`)
+
+      // Verify XLSX XML emits t="e" for C2 and round-trips cleanly
+      const xlsxBuf = await sheetsToXlsxBuffer(ctx.luckysheetfile as unknown as Sheet[])
+      const zip = await JSZip.loadAsync(xlsxBuf)
+      const sheetXml = await zip.file('xl/worksheets/sheet1.xml')?.async('string')
+      assert.ok(sheetXml, `${label}: sheet1.xml should exist in exported XLSX`)
+      assert.match(
+        sheetXml!,
+        /<c r="C2"[^>]*\bt="e"[^>]*>/,
+        `${label}: exported XML must write t="e" for C2 #DIV/0! formula cell`,
+      )
+      assert.doesNotMatch(
+        sheetXml!,
+        /<c r="C2"[^>]*\bt="str"[^>]*>/,
+        `${label}: exported XML must not write t="str" for C2 #DIV/0! formula cell`,
+      )
+
+      const reopenedWb = new ExcelJS.Workbook()
+      await reopenedWb.xlsx.load(Buffer.from(xlsxBuf) as unknown as ArrayBuffer)
+      const reopenedWs = reopenedWb.getWorksheet('Sheet1')!
+      const reopenedC2 = reopenedWs.getCell('C2')
+      assert.equal(reopenedC2.type, ExcelJS.ValueType.Formula, `${label}: reopened C2 is Formula`)
+      assert.deepEqual(
+        reopenedC2.value,
+        { formula: 'A2/B2', result: { error: '#DIV/0!' } },
+        `${label}: reopened C2 preserves error result`,
+      )
+
+      const reopenedSheets = await xlsxBufferToSheets(xlsxBuf)
+      const reopenedCellC2 = reopenedSheets[0]?.celldata?.find((item) => item.r === 1 && item.c === 2)?.v
+      assert.equal(reopenedCellC2?.ct?.t, 'e', `${label}: xlsxBufferToSheets keeps C2 ct.t === e`)
+      assert.equal(reopenedCellC2?.v, '#DIV/0!', `${label}: xlsxBufferToSheets keeps C2 v === #DIV/0!`)
+    }
+
+    // 2. Overwriting a formula cell via internal copy-paste cleans calcChain & updates downstream dependents
+    {
+      const ctx = makeContext(10, 10)
+      ctx.formulaCache = new core.FormulaCache()
+      const sheet = ctx.luckysheetfile[0]
+      const sheetData = sheet.data!
+
+      sheetData[0][0] = { v: 10, m: '10', ct: { fa: 'General', t: 'n' } } // A1
+      sheetData[0][1] = { v: 2, m: '2', ct: { fa: 'General', t: 'n' } } // B1
+      sheetData[0][4] = { v: 7, m: '7', ct: { fa: 'General', t: 'n' } } // E1 (plain value)
+      setFormulaCell(core, ctx, 'sheet-1', 0, 2, '=A1/B1') // C1 = 5
+      setFormulaCell(core, ctx, 'sheet-1', 0, 3, '=C1*2') // D1 = 10
+      assert.equal(sheetData[0][2]?.v, 5, `${label}: C1 initial = 5`)
+      assert.equal(sheetData[0][3]?.v, 10, `${label}: D1 initial = 10`)
+      assert.equal(
+        sheet.calcChain!.filter((item) => item.r === 0 && item.c === 2).length,
+        1,
+        `${label}: C1 in calcChain before overwrite`,
+      )
+
+      // Copy plain E1 (7) over formula C1
+      performInternalCopyPaste(core, ctx, 'sheet-1', [{ row: [0, 0], column: [4, 4] }], 'sheet-1', 0, 2)
+      assert.equal(sheetData[0][2]?.v, 7, `${label}: C1 overwritten with 7`)
+      assert.equal(sheetData[0][2]?.f, undefined, `${label}: C1 formula cleared`)
+      assert.equal(
+        sheet.calcChain!.filter((item) => item.r === 0 && item.c === 2).length,
+        0,
+        `${label}: C1 removed from calcChain after plain-value overwrite`,
+      )
+      assert.equal(
+        ctx.formulaCache.formulaCellInfoMap?.['r0c2isheet-1'],
+        undefined,
+        `${label}: C1 removed from formulaCellInfoMap`,
+      )
+      assert.equal(sheetData[0][3]?.v, 14, `${label}: downstream D1 immediately refreshed to 14`)
+
+      // Multi-range copy (stripFormulaOnMultiRange === true) overwriting a formula cell
+      setFormulaCell(core, ctx, 'sheet-1', 2, 0, '=A1+1') // A3 = 11 (formula)
+      setFormulaCell(core, ctx, 'sheet-1', 2, 1, '=A3*3') // B3 = 33 (downstream)
+      sheetData[4][0] = { v: 100, m: '100', ct: { fa: 'General', t: 'n' } } // A5
+      setFormulaCell(core, ctx, 'sheet-1', 4, 2, '=A5+5') // C5 = 105 (formula, will be stripped on multi-range copy)
+      performInternalCopyPaste(
+        core,
+        ctx,
+        'sheet-1',
+        [
+          { row: [4, 4], column: [0, 0] },
+          { row: [4, 4], column: [2, 2] },
+        ],
+        'sheet-1',
+        2,
+        0,
+      )
+      // A3 gets A5 (100), B3 gets C5 stripped to plain 105 -> both A3 and B3 formulas removed from calcChain
+      assert.equal(sheetData[2][0]?.v, 100, `${label}: multi-range paste wrote 100 to A3`)
+      assert.equal(sheetData[2][0]?.f, undefined, `${label}: A3 formula cleared`)
+      assert.equal(sheetData[2][1]?.v, 105, `${label}: multi-range paste stripped C5 formula to plain 105 in B3`)
+      assert.equal(sheetData[2][1]?.f, undefined, `${label}: B3 formula stripped`)
+      assert.equal(
+        sheet.calcChain!.filter((item) => item.r === 2 && (item.c === 0 || item.c === 1)).length,
+        0,
+        `${label}: multi-range value overwrite cleaned calcChain for A3 and B3`,
+      )
+    }
+
+    // 3. Cross-sheet internal copy-paste uses target sheetId for calcChain cleanup & downstream refresh
+    {
+      const ctx = makeContext(10, 10)
+      ctx.formulaCache = new core.FormulaCache()
+      ctx.luckysheetfile.push({
+        id: 'sheet-2',
+        name: 'Sheet2',
+        order: 1,
+        row: 10,
+        column: 10,
+        data: makeGrid(10, 10) as Sheet['data'],
+        config: {},
+        calcChain: [],
+      })
+      const s1 = ctx.luckysheetfile[0]
+      const s2 = ctx.luckysheetfile[1]
+      s1.data![0][0] = { v: 25, m: '25', ct: { fa: 'General', t: 'n' } } // Sheet1!A1 = 25
+      s2.data![0][0] = { v: 4, m: '4', ct: { fa: 'General', t: 'n' } } // Sheet2!A1 = 4
+      setFormulaCell(core, ctx, 'sheet-2', 0, 1, '=A1+1') // Sheet2!B1 = 5
+      setFormulaCell(core, ctx, 'sheet-2', 0, 2, '=B1*10') // Sheet2!C1 = 50
+
+      // Copy plain Sheet1!A1 (25) onto Sheet2!B1 (formula)
+      performInternalCopyPaste(core, ctx, 'sheet-1', [{ row: [0, 0], column: [0, 0] }], 'sheet-2', 0, 1)
+      assert.equal(s2.data![0][1]?.v, 25, `${label}: cross-sheet target Sheet2!B1 = 25`)
+      assert.equal(s2.data![0][1]?.f, undefined, `${label}: cross-sheet target Sheet2!B1 formula removed`)
+      assert.equal(
+        s2.calcChain!.filter((item) => item.r === 0 && item.c === 1).length,
+        0,
+        `${label}: Sheet2!B1 removed from Sheet2 calcChain`,
+      )
+      assert.equal(s2.data![0][2]?.v, 250, `${label}: Sheet2 downstream C1 refreshed to 250`)
+    }
+  }
+  console.log('PASS  internal copy-paste syncs formula ct.t (e/b/g/n/d), cleans calcChain, and refreshes dependents (ESM + CJS)')
+}
+
   console.log('PASS  TSV paste type parsing & apostrophe stripping round-trip cleanly through XLSX')
 
   await runHtmlStyleTrailingNewlineRegression()
   await runTdRuleWithoutVerticalAlignRegression()
   await runRowspanOverflowRegression()
   await runPureImageClipboardFeedbackRegression()
+  await runInternalCopyPasteFormulaTypeAndCalcChainRegression()
 }
 
 main().catch((err) => {
