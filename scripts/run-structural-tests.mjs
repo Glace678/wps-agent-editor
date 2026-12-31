@@ -265,6 +265,7 @@ export const STRUCTURAL_TESTS = [
   'test-superdoc-float-available-width.mjs',
   'test-superdoc-footnote-layout.mjs',
   'test-superdoc-gutter-and-mirror-margins.mjs',
+  'test-superdoc-jszip-and-markdown-lazy-load.mjs',
   'test-superdoc-measure-cache.mjs',
   'test-superdoc-partial-row-pagination.mjs',
   'test-superdoc-rtl-alignment-and-tabs.mjs',

@@ -44,7 +44,7 @@ export function computeEnginePatchStamp(root) {
   const superdocChunks = path.join(root, 'node_modules', 'superdoc', 'dist', 'chunks')
   if (existsSync(superdocChunks)) {
     for (const name of readdirSync(superdocChunks).sort()) {
-      if (/^(?:src|SuperConverter|DocxZipper|create-theme)-.*\.es\.js$/.test(name)) {
+      if (/^(?:src|SuperConverter|DocxZipper|create-theme|jszip|superdoc-markdown-loader|superdoc-markdown-runtime)-?.*\.es\.js$/.test(name)) {
         trackedPaths.push(path.join(superdocChunks, name))
       }
     }
