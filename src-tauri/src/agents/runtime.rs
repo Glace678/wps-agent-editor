@@ -316,9 +316,28 @@ impl AgentRuntime {
         window_label: &str,
         events: Channel<AgentCollaborationEvent>,
     ) -> AppResult<ActiveRunGuard<'_>> {
+        self.begin_run_with_fence(requested_run_id, window_label, events, || true)
+    }
+
+    pub fn begin_run_with_fence<F>(
+        &self,
+        requested_run_id: &str,
+        window_label: &str,
+        events: Channel<AgentCollaborationEvent>,
+        is_window_current: F,
+    ) -> AppResult<ActiveRunGuard<'_>>
+    where
+        F: FnOnce() -> bool,
+    {
         let run_id = normalized_id(Some(requested_run_id), "run")?;
         let cancellation = CancellationToken::new();
         let mut runs = self.active_runs.lock();
+        if !is_window_current() {
+            return Err(AppError::new(
+                codes::CANCELLED,
+                "window reloaded or closed during agent startup",
+            ));
+        }
         if runs.contains_key(&run_id) {
             return Err(AppError::new(
                 codes::RUN_ALREADY_ACTIVE,

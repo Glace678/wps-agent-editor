@@ -236,18 +236,72 @@ fn search_files_in_dir(
     )
 }
 
+#[cfg(test)]
 async fn run_window_search_task<T, F>(owner: &str, files: &FileServices, task: F) -> AppResult<T>
 where
     T: Default + Send + 'static,
     F: FnOnce(CancellationToken) -> AppResult<T> + Send + 'static,
 {
-    let (cancel_token, search_guard) = files.begin_window_search(owner);
+    run_window_search_task_fenced(owner, files, || true, task).await
+}
+
+async fn run_window_search_task_with_state<T, F>(
+    owner: &str,
+    state: &AppState,
+    task: F,
+) -> AppResult<T>
+where
+    T: Default + Send + 'static,
+    F: FnOnce(CancellationToken) -> AppResult<T> + Send + 'static,
+{
+    let Ok(captured_epoch) = state.current_window_epoch(owner) else {
+        return Ok(T::default());
+    };
+    run_window_search_task_for_epoch(owner, state, captured_epoch, task).await
+}
+
+async fn run_window_search_task_for_epoch<T, F>(
+    owner: &str,
+    state: &AppState,
+    captured_epoch: u64,
+    task: F,
+) -> AppResult<T>
+where
+    T: Default + Send + 'static,
+    F: FnOnce(CancellationToken) -> AppResult<T> + Send + 'static,
+{
+    run_window_search_task_fenced(
+        owner,
+        &state.files,
+        || state.is_window_epoch_current(owner, captured_epoch),
+        task,
+    )
+    .await
+}
+
+async fn run_window_search_task_fenced<T, F, E>(
+    owner: &str,
+    files: &FileServices,
+    is_window_current: E,
+    task: F,
+) -> AppResult<T>
+where
+    T: Default + Send + 'static,
+    F: FnOnce(CancellationToken) -> AppResult<T> + Send + 'static,
+    E: Fn() -> bool,
+{
+    let Some((cancel_token, search_guard)) =
+        files.begin_window_search_with_fence(owner, &is_window_current)
+    else {
+        return Ok(T::default());
+    };
     let permit = tokio::select! {
         biased;
         _ = cancel_token.cancelled() => return Ok(T::default()),
         acquired = files.acquire_search_permit() => acquired?,
     };
-    if cancel_token.is_cancelled() {
+    if cancel_token.is_cancelled() || !is_window_current() {
+        drop(permit);
         return Ok(T::default());
     }
     let token_for_task = cancel_token.clone();
@@ -273,7 +327,7 @@ pub async fn files_search(
     let app = window.app_handle().clone();
     let owner = window.label().to_owned();
     let owner_for_task = owner.clone();
-    run_window_search_task(&owner, &state.files, move |cancel_token| {
+    run_window_search_task_with_state(&owner, &state, move |cancel_token| {
         let state = app.state::<AppState>();
         search_files_in_dir(
             &owner_for_task,
@@ -2804,6 +2858,110 @@ mod tests {
             MAX_CONCURRENT_FILE_SEARCHES
         );
         assert_eq!(services.active_search_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn run_window_search_task_fences_stale_revoked_and_permit_wakeup_races() {
+        use crate::files::MAX_CONCURRENT_FILE_SEARCHES;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap(),
+        );
+        let label = "search-task-fence";
+        let stale_epoch = state.current_window_epoch(label).unwrap();
+
+        // 1. Stale epoch after cleanup_window_runtime returns empty without running the task.
+        state.cleanup_window_runtime(label);
+        let ran_stale = Arc::new(AtomicBool::new(false));
+        let ran_stale_flag = Arc::clone(&ran_stale);
+        let stale_result: usize =
+            run_window_search_task_for_epoch(label, &state, stale_epoch, move |_token| {
+                ran_stale_flag.store(true, Ordering::SeqCst);
+                Ok(42)
+            })
+            .await
+            .unwrap();
+        assert_eq!(stale_result, 0);
+        assert!(!ran_stale.load(Ordering::SeqCst));
+        assert_eq!(state.files.active_search_count(), 0);
+        assert_eq!(
+            state.files.available_search_permits(),
+            MAX_CONCURRENT_FILE_SEARCHES
+        );
+
+        // 2. Reloaded window with current epoch runs normally.
+        let reloaded_result: usize =
+            run_window_search_task_with_state(label, &state, move |_token| Ok(7))
+                .await
+                .unwrap();
+        assert_eq!(reloaded_result, 7);
+        assert_eq!(state.files.active_search_count(), 0);
+        assert_eq!(
+            state.files.available_search_permits(),
+            MAX_CONCURRENT_FILE_SEARCHES
+        );
+
+        // 3. Permit-wakeup fence: occupy all permits, enqueue a waiter, then invalidate epoch
+        // before releasing permits; the waiter must exit with empty result and release its permit.
+        let mut held_permits = Vec::with_capacity(MAX_CONCURRENT_FILE_SEARCHES);
+        for _ in 0..MAX_CONCURRENT_FILE_SEARCHES {
+            held_permits.push(state.files.acquire_search_permit().await.unwrap());
+        }
+        assert_eq!(state.files.available_search_permits(), 0);
+
+        let ran_after_wakeup = Arc::new(AtomicBool::new(false));
+        let ran_after_wakeup_flag = Arc::clone(&ran_after_wakeup);
+        let state_for_waiter = Arc::clone(&state);
+        let waiter = tokio::spawn(async move {
+            run_window_search_task_with_state(label, &state_for_waiter, move |_token| {
+                ran_after_wakeup_flag.store(true, Ordering::SeqCst);
+                Ok(99usize)
+            })
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        state.cleanup_window_runtime(label);
+        drop(held_permits);
+
+        let wakeup_result = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("fenced search waiter must exit promptly")
+            .unwrap()
+            .unwrap();
+        assert_eq!(wakeup_result, 0);
+        assert!(!ran_after_wakeup.load(Ordering::SeqCst));
+        assert_eq!(state.files.active_search_count(), 0);
+        assert_eq!(
+            state.files.available_search_permits(),
+            MAX_CONCURRENT_FILE_SEARCHES,
+            "fenced search must release semaphore permit on exit"
+        );
+
+        // 4. Revoked window returns empty immediately without running the task.
+        state.revoke_window(label);
+        let ran_revoked = Arc::new(AtomicBool::new(false));
+        let ran_revoked_flag = Arc::clone(&ran_revoked);
+        let revoked_result: usize =
+            run_window_search_task_with_state(label, &state, move |_token| {
+                ran_revoked_flag.store(true, Ordering::SeqCst);
+                Ok(123)
+            })
+            .await
+            .unwrap();
+        assert_eq!(revoked_result, 0);
+        assert!(!ran_revoked.load(Ordering::SeqCst));
+        assert_eq!(state.files.active_search_count(), 0);
+        assert_eq!(
+            state.files.available_search_permits(),
+            MAX_CONCURRENT_FILE_SEARCHES
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
