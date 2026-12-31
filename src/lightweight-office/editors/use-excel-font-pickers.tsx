@@ -601,6 +601,10 @@ export function useExcelFontPickers({
       activeInlineEditCleanup?.()
       activeInlineEditCleanup = cleanup
 
+      const focusWorksheetOverlay = () => {
+        shell.querySelector<HTMLElement>('.fortune-sheet-overlay')?.focus({ preventScroll: true })
+      }
+
       const onKeyDown = (e: KeyboardEvent) => {
         e.stopPropagation()
         if (isImeComposing(e, { includeTab: true })) return
@@ -608,14 +612,15 @@ export function useExcelFontPickers({
         if (e.key === 'Enter') {
           e.preventDefault()
           commit()
-          shell.querySelector<HTMLElement>('.fortune-sheet-overlay')?.focus({ preventScroll: true })
+          focusWorksheetOverlay()
         } else if (e.key === 'Escape') {
           e.preventDefault()
           cancel()
-          shell.querySelector<HTMLElement>('.fortune-sheet-overlay')?.focus({ preventScroll: true })
+          focusWorksheetOverlay()
         } else if (e.key === 'Tab') {
           e.preventDefault()
           commit()
+          focusWorksheetOverlay()
         }
       }
 

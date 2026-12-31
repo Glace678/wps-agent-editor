@@ -138,6 +138,8 @@ interface PdfToolbarProps {
   onPageInputFocus?: (previousFocus: HTMLElement | null) => void
   /** 页码输入框按 Escape 取消后恢复焦点 */
   onCancelPageInput?: () => void
+  /** 页码输入框按 Enter 提交后恢复焦点 */
+  onCommitPageInput?: () => void
 }
 
 /**
@@ -421,6 +423,7 @@ export const PdfToolbar = memo(function PdfToolbar({
   onRegisterFocusPageInput,
   onPageInputFocus,
   onCancelPageInput,
+  onCommitPageInput,
 }: PdfToolbarProps) {
   const { t } = useTranslation()
   const inputRef = useRef<HTMLInputElement>(null)
@@ -528,17 +531,23 @@ export const PdfToolbar = memo(function PdfToolbar({
     closeExportDropdown()
   }, [canExport, closeExportDropdown, totalPages])
 
-  const commitPageInput = () => {
+  const commitPageInput = (restoreFocus = false) => {
     const n = Number.parseInt(pageInput, 10)
     // Validate and clamp to the valid page range before navigating, so out-of
     // range input does not reach downstream consumers.
     if (!Number.isFinite(n) || totalPages <= 0) {
       setPageInput(String(currentPage))
       inputRef.current?.blur()
+      if (restoreFocus) {
+        onCommitPageInput?.()
+      }
       return
     }
     onGoToPage(Math.min(Math.max(1, n), totalPages))
     inputRef.current?.blur()
+    if (restoreFocus) {
+      onCommitPageInput?.()
+    }
   }
 
   /** 输入框聚焦时点击翻页按钮：先失焦，否则同步 effect 会跳过更新导致页码陈旧 */
@@ -1068,7 +1077,7 @@ export const PdfToolbar = memo(function PdfToolbar({
                   if (isImeComposing(e)) return
                   if (e.key === 'Enter') {
                     e.preventDefault()
-                    commitPageInput()
+                    commitPageInput(true)
                   } else if (e.key === 'Escape') {
                     e.preventDefault()
                     e.stopPropagation()

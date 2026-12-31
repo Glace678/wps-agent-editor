@@ -300,9 +300,16 @@ function testPdfViewerPrintModalWiring() {
     path.join(repoRoot, 'src', 'lightweight-office', 'editors', 'PdfViewer.tsx'),
     'utf8',
   )
+  const toolbarSource = fs.readFileSync(
+    path.join(repoRoot, 'src', 'lightweight-office', 'components', 'PdfToolbar.tsx'),
+    'utf8',
+  )
   assert.match(viewerSource, /useModalDialog<HTMLDivElement>\(\{\s*open:\s*Boolean\(printProgress\),\s*onClose:\s*cancelPrint/, 'PdfViewer must connect pdf-print-progress to useModalDialog with open and onClose: cancelPrint')
   assert.match(viewerSource, /ref=\{printDialogRef\}[\s\S]*?role="dialog"[\s\S]*?aria-modal="true"[\s\S]*?aria-labelledby=\{printDialogTitleId\}/, 'pdf-print-progress must wire printDialogRef and aria-labelledby')
   assert.match(viewerSource, /role="progressbar"[\s\S]*?aria-valuemin=\{0\}[\s\S]*?aria-valuemax=\{100\}[\s\S]*?aria-valuenow=\{printPercent\}/, 'pdf-print-progress must expose progressbar semantics with live aria-valuenow')
+  assert.match(viewerSource, /onCancelPageInput=\{restorePreviousFocus\}[\s\S]*?onCommitPageInput=\{restorePreviousFocus\}/, 'PdfViewer must wire restorePreviousFocus to both onCancelPageInput and onCommitPageInput')
+  assert.match(toolbarSource, /if \(e\.key === 'Enter'\) \{\s*e\.preventDefault\(\)\s*commitPageInput\(true\)/, 'PdfToolbar Enter branch must call commitPageInput(true) to restore focus')
+  assert.match(toolbarSource, /const commitPageInput = \(restoreFocus = false\) => \{[\s\S]*?if \(restoreFocus\) \{\s*onCommitPageInput\?\.\(\)\s*\}[\s\S]*?onGoToPage\([\s\S]*?if \(restoreFocus\) \{\s*onCommitPageInput\?\.\(\)\s*\}/, 'PdfToolbar commitPageInput must invoke onCommitPageInput only when restoreFocus is true on both invalid and valid paths')
 }
 
 async function main() {

@@ -330,6 +330,21 @@ test('Excel overlays (font picker, circular color picker, Find & Replace) dismis
   await expect(circularPicker).toBeHidden({ timeout: 5_000 })
   await expectOverlayFocused()
 
+  // 4. Excel font-size inline edit Tab commit -> commits size and restores .fortune-sheet-overlay focus
+  const fontSizeButton = shell.locator('.fortune-toobar-combo-container .fortune-toolbar-combo-button').filter({
+    has: page.locator('.fortune-toolbar-combo-text', { hasText: /^\d+(?:\.\d+)?$/ }),
+  }).first()
+  await expect(fontSizeButton).toBeVisible({ timeout: 5_000 })
+  await fontSizeButton.click()
+  const fontSizeInput = shell.getByTestId('excel-font-size-toolbar-input')
+  await expect(fontSizeInput).toBeVisible({ timeout: 5_000 })
+  await expect(fontSizeInput).toBeFocused()
+  await fontSizeInput.fill('16')
+  await page.keyboard.press('Tab')
+  await expect(fontSizeInput).toBeHidden({ timeout: 5_000 })
+  await expect(fontSizeButton.locator('.fortune-toolbar-combo-text')).toHaveText('16')
+  await expectOverlayFocused()
+
   if (process.env.WAE_OVERLAY_FOCUS_EXCEL_SCREENSHOT) {
     await page.screenshot({ path: process.env.WAE_OVERLAY_FOCUS_EXCEL_SCREENSHOT })
   }
@@ -448,5 +463,90 @@ test('Text/Markdown FindBar, CodeEditor overlays, and Presentation overlays hand
 
   if (process.env.WAE_OVERLAY_FOCUS_PPT_SCREENSHOT) {
     await page.screenshot({ path: process.env.WAE_OVERLAY_FOCUS_PPT_SCREENSHOT })
+  }
+})
+
+async function buildMinimalMultiPagePdf(pageCount: number): Promise<number[]> {
+  const { default: mupdf } = await import('mupdf')
+  const outBuf = new mupdf.Buffer()
+  const writer = new mupdf.DocumentWriter(outBuf, 'pdf', 'compress')
+  const helv = new mupdf.Font('Helvetica')
+
+  for (let i = 0; i < pageCount; i += 1) {
+    const dev = writer.beginPage([0, 0, 595, 842])
+    const text = new mupdf.Text()
+    text.showString(helv, [18, 0, 0, -18, 72, 100], `PDF Focus Page ${i + 1}`)
+    dev.fillText(text, mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, [0, 0, 0], 1)
+    text.destroy()
+    writer.endPage()
+  }
+
+  writer.close()
+  return Array.from(outBuf.asUint8Array())
+}
+
+test('PDF page input Enter commit restores scroll container focus without stealing focus on external blur', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const pdfBytes = await buildMinimalMultiPagePdf(3)
+  await installMultiFileMock(
+    page,
+    [{ path: '/mock/focus-nav.pdf', grantId: 'pdf-grant', extension: 'pdf', bytes: pdfBytes }],
+    '/mock/focus-nav.pdf',
+  )
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/')
+  await expect(page.locator('[data-page-num="1"] > canvas')).toBeVisible({ timeout: 30_000 })
+
+  const scrollContainer = page.locator('[data-pdf-scroll-container]')
+  const pageInput = page.getByTestId('pdf-page-input')
+  await expect(scrollContainer).toBeVisible()
+  await expect(pageInput).toHaveValue('1')
+
+  const expectScrollContainerFocused = async () => {
+    await page.waitForFunction(
+      () => Boolean(document.activeElement?.matches('[data-pdf-scroll-container]')),
+      { timeout: 5_000 },
+    )
+  }
+
+  // 1. Ctrl+G -> type valid page number -> Enter jumps and restores focus to scroll container (not document.body)
+  await scrollContainer.focus()
+  await expectScrollContainerFocused()
+  await page.keyboard.press('Control+g')
+  await expect(pageInput).toBeFocused()
+  await pageInput.fill('2')
+  await page.keyboard.press('Enter')
+  await expect(pageInput).toHaveValue('2')
+  await expectScrollContainerFocused()
+
+  // 2. Ctrl+G -> invalid/empty page input -> Enter reverts page number and still restores scroll container focus
+  await page.keyboard.press('Control+g')
+  await expect(pageInput).toBeFocused()
+  await pageInput.fill('')
+  await page.keyboard.press('Enter')
+  await expect(pageInput).toHaveValue('2')
+  await expectScrollContainerFocused()
+
+  // 3. Clicking an external input (find input) blurs page input without stealing focus back to scroll container
+  await page.getByTestId('pdf-find-button').click()
+  const findInput = page.getByTestId('pdf-find-input')
+  await expect(findInput).toBeVisible({ timeout: 5_000 })
+  await pageInput.click()
+  await expect(pageInput).toBeFocused()
+  await findInput.click()
+  await expect(findInput).toBeFocused()
+  const activeTagAndTestId = await page.evaluate(() => ({
+    tag: document.activeElement?.tagName ?? null,
+    testId: document.activeElement?.getAttribute('data-testid') ?? null,
+  }))
+  expect(activeTagAndTestId.testId).toBe('pdf-find-input')
+
+  // Close find bar before optional screenshot so the viewer state is clean
+  await page.keyboard.press('Escape')
+  await expect(findInput).toBeHidden()
+  await expectScrollContainerFocused()
+
+  if (process.env.WAE_OVERLAY_FOCUS_PDF_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_OVERLAY_FOCUS_PDF_SCREENSHOT })
   }
 })
