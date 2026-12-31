@@ -272,6 +272,8 @@ for (const chunk of layoutChunks) {
       && source.includes('if (attrs.widowControl === false) parts.push("nwc");')
       && source.includes('a.widowControl !== b$1.widowControl')
       && source.includes('const findNextNonEmptyRunAcrossHiddenMarkers =')
+      && source.includes('const BOOKMARK_PAIRING_GUARD_SKIP_META = "superdocBookmarkPairingGuardSkip";')
+      && source.includes('const createBookmarkPairingGuardPlugin = () =>')
       && source.includes('PROGRESSIVE_SLICE_BUDGET_MS')
       && source.includes('yieldProgressiveSlice')
       && source.includes('#revealHiddenHost')
