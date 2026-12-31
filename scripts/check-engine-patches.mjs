@@ -292,7 +292,16 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('hasCommentMarks: docHasCommentMarks(state?.doc)')
+      && source.includes('const hasNonEmptyPlaceholderText = (doc$1) => {')
+      && source.includes('value.hasPermissionNodes === false')
+      && source.includes('#docHasCommentOrTrackMarks = null;')
+      && source.includes('#hiddenHostOffsetCache = {')
+      && source.includes('const FLOW_BLOCK_BASE_SYM = Symbol.for("superdoc.flowBlockBase");')
+      && source.includes('const derivedBlockVersionCache = /* @__PURE__ */ new WeakMap();')
+      && source.includes('hashRuns._cache || (hashRuns._cache = /* @__PURE__ */ new WeakMap())')
+      && source.includes('function buildLeadingCaretDecorations(doc$1) {'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -398,7 +407,13 @@ for (const chunk of converterChunks) {
       && source.includes('__superdoc_hydrated_blob_registry__')
       && source.includes('#appendXml(node, out, insideDeletion = false, isRoot = false)')
       && source.includes('this._transientExportMedia = transientMedia;')
-      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);'),
+      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);')
+      && source.includes('invalidateCommandsCache() {')
+      && source.includes('static getCachedDocJson(pmDoc)')
+      && source.includes('getTable(pmNode, contextKey)')
+      && source.includes('function shiftTableBlockPositions(tableBlock, delta)')
+      && source.includes('const FLOW_BLOCK_BASE_SYM = Symbol.for("superdoc.flowBlockBase");')
+      && source.includes('if (this.dom?.closest?.(".presentation-editor__hidden-host-wrapper")) return;'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
