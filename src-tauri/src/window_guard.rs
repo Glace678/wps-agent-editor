@@ -50,6 +50,10 @@ pub(crate) struct WindowGuard {
     /// oldest, used to route external opens and non-key menu actions when no
     /// window is instantaneously focused.
     focus_mru: Vec<String>,
+    /// Window labels whose WebView has already started its initial page load.
+    /// Used by `on_page_load(PageLoadEvent::Started)` to distinguish a newly
+    /// created window's first document load from a real reload.
+    initial_load_seen: HashSet<String>,
     /// Set once a guarded quit/restart (or headless smoke mode) has been
     /// approved to terminate the process so `RunEvent::ExitRequested` lets
     /// `app.exit(0)` or `app.request_restart()` proceed without recursion.
@@ -302,6 +306,17 @@ impl WindowGuard {
         was_armed
     }
 
+    /// Record that a window's WebView started loading a document (`PageLoadEvent::Started`).
+    ///
+    /// Returns `false` for the window's initial page load (inserting `label` into
+    /// `initial_load_seen`), and `true` for subsequent loads (real reloads).
+    /// Distinguishing the initial load prevents a newly created window captured in
+    /// `quit.pending` from cancelling an active quit/restart flow when its first
+    /// `index.html` load begins.
+    pub(crate) fn mark_page_load_started(&mut self, label: &str) -> bool {
+        !self.initial_load_seen.insert(label.to_owned())
+    }
+
     /// Abort an active quit flow if `label` is currently participating (present
     /// in `pending` or `acknowledged`). Used when a participating window reloads
     /// so `quit.armed` does not stay wedged after the renderer resets.
@@ -388,6 +403,7 @@ impl WindowGuard {
         self.occluded_windows.remove(label);
         self.occlusion_generations.remove(label);
         self.focus_mru.retain(|item| item != label);
+        self.initial_load_seen.remove(label);
         if !self.quit.armed {
             return None;
         }
@@ -1241,5 +1257,94 @@ mod tests {
             rx.try_recv().expect("cancelled outcome"),
             DeferredRestartOutcome::Cancelled
         );
+    }
+
+    #[test]
+    fn initial_page_load_for_pending_new_window_does_not_cancel_quit() {
+        let mut guard = WindowGuard::default();
+        // Existing window already completed its initial load.
+        assert!(!guard.mark_page_load_started("main"));
+
+        // Quit arms while a newly created window ("doc-1") is already visible
+        // in the window snapshot and captured in `quit.pending`.
+        let generation = guard.arm_quit(["main", "doc-1"]).expect("arms quit");
+        assert_eq!(guard.finalize_window_creation("doc-1"), Ok(()));
+
+        // First PageLoadEvent::Started on "doc-1" is its initial load, not a reload.
+        assert!(
+            !guard.mark_page_load_started("doc-1"),
+            "first page load for a new window must be classified as initial load"
+        );
+        // Because it is not a reload, `on_page_load` does not call cancel_quit_if_participant.
+        assert!(guard.is_quit_armed());
+
+        // If "main" confirms and "doc-1" never acknowledges, the fallback timer still
+        // expires "doc-1" and completes exit without deadlock.
+        assert!(guard.ack_quit("main"));
+        assert_eq!(guard.confirm_quit("main"), None);
+        assert_eq!(
+            guard.expire_unacknowledged_quit(generation),
+            QuitTimeoutOutcome {
+                expired_labels: vec!["doc-1".to_owned()],
+                completed_mode: Some(ExitMode::Exit),
+            }
+        );
+        assert!(!guard.is_quit_armed());
+    }
+
+    #[test]
+    fn subsequent_page_load_for_loaded_window_triggers_reload_cancel() {
+        let mut guard = WindowGuard::default();
+        // Initial loads for both windows.
+        assert!(!guard.mark_page_load_started("main"));
+        assert!(!guard.mark_page_load_started("doc-1"));
+
+        // Quit flow armed; an already-loaded participant reloads.
+        assert!(guard.arm_quit(["main", "doc-1"]).is_some());
+        assert!(guard.ack_quit("doc-1"));
+        assert!(
+            guard.mark_page_load_started("doc-1"),
+            "second page load for an already-loaded window must be classified as reload"
+        );
+        assert!(guard.cancel_quit_if_participant("doc-1"));
+        assert!(!guard.is_quit_armed());
+
+        // Deferred restart flow is also cancelled on a real reload.
+        let (_deferred_gen, mut rx) = guard
+            .arm_deferred_restart(["main", "doc-1"])
+            .expect("arms deferred restart");
+        assert!(
+            guard.mark_page_load_started("main"),
+            "subsequent page load on main must still be classified as reload"
+        );
+        assert!(guard.cancel_quit_if_participant("main"));
+        assert!(!guard.is_quit_armed());
+        assert_eq!(
+            rx.try_recv().expect("cancelled outcome"),
+            DeferredRestartOutcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn destroyed_window_resets_initial_load_tracking_for_same_label() {
+        let mut guard = WindowGuard::default();
+        assert!(!guard.mark_page_load_started("doc-1"));
+        assert!(guard.mark_page_load_started("doc-1"));
+
+        // Destroying the window clears its initial_load_seen entry.
+        assert_eq!(guard.note_window_destroyed("doc-1"), None);
+
+        // Recreating a window with the same label treats its first load as initial again.
+        assert!(guard.arm_quit(["main", "doc-1"]).is_some());
+        assert!(
+            !guard.mark_page_load_started("doc-1"),
+            "recreated window with same label must be treated as initial load"
+        );
+        assert!(guard.is_quit_armed());
+
+        // A subsequent load on the recreated window is treated as a real reload.
+        assert!(guard.mark_page_load_started("doc-1"));
+        assert!(guard.cancel_quit_if_participant("doc-1"));
+        assert!(!guard.is_quit_armed());
     }
 }
