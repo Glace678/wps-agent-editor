@@ -152,6 +152,47 @@ pub(super) fn relationships_part_name(part: &str) -> String {
         .replace('\\', "/")
 }
 
+pub(super) fn relationship_owner_path(relationship_part: &str) -> Option<String> {
+    const RELS_EXT: &str = ".rels";
+    const NESTED_RELS: &[u8] = b"/_rels/";
+    const ROOT_RELS: &[u8] = b"_rels/";
+
+    if relationship_part.eq_ignore_ascii_case("_rels/.rels") {
+        return Some(String::new());
+    }
+    let without_ext_len = relationship_part.len().checked_sub(RELS_EXT.len())?;
+    if !relationship_part
+        .get(without_ext_len..)?
+        .eq_ignore_ascii_case(RELS_EXT)
+    {
+        return None;
+    }
+    let without_ext = &relationship_part[..without_ext_len];
+    let bytes = without_ext.as_bytes();
+    if let Some(pos) = bytes
+        .windows(NESTED_RELS.len())
+        .rposition(|window| window.eq_ignore_ascii_case(NESTED_RELS))
+    {
+        let parent = &without_ext[..pos];
+        let owner_name = &without_ext[pos + NESTED_RELS.len()..];
+        if parent.is_empty() || owner_name.is_empty() || owner_name.contains('/') {
+            return None;
+        }
+        return Some(format!("{parent}/{owner_name}"));
+    }
+    if bytes
+        .get(..ROOT_RELS.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ROOT_RELS))
+    {
+        let owner_name = &without_ext[ROOT_RELS.len()..];
+        if owner_name.is_empty() || owner_name.contains('/') {
+            return None;
+        }
+        return Some(owner_name.to_owned());
+    }
+    None
+}
+
 pub(super) fn is_internal_target_mode(mode: Option<&str>) -> AppResult<bool> {
     match mode {
         None => Ok(true),
@@ -351,6 +392,79 @@ mod tests {
             zip.finish().unwrap();
         }
         cursor.into_inner()
+    }
+
+    #[test]
+    fn relationship_owner_path_matches_case_insensitively_and_supports_root_parts() {
+        assert_eq!(relationship_owner_path("_rels/.rels"), Some(String::new()));
+        assert_eq!(relationship_owner_path("_RELS/.RELS"), Some(String::new()));
+        assert_eq!(relationship_owner_path("_Rels/.Rels"), Some(String::new()));
+        assert_eq!(
+            relationship_owner_path("_rels/custom.xml.rels"),
+            Some("custom.xml".to_owned())
+        );
+        assert_eq!(
+            relationship_owner_path("_RELS/Custom.XML.RELS"),
+            Some("Custom.XML".to_owned())
+        );
+        assert_eq!(
+            relationship_owner_path("ppt/slides/_rels/slide1.xml.rels"),
+            Some("ppt/slides/slide1.xml".to_owned())
+        );
+        assert_eq!(
+            relationship_owner_path("ppt/slides/_RELS/slide1.xml.RELS"),
+            Some("ppt/slides/slide1.xml".to_owned())
+        );
+        assert_eq!(
+            relationship_owner_path("_RELS/root.xml.RELS"),
+            Some("root.xml".to_owned())
+        );
+        assert_eq!(
+            relationship_owner_path("_rels/root.xml.rels"),
+            Some("root.xml".to_owned())
+        );
+        assert_eq!(
+            relationship_owner_path("ppt/中文/_RELS/幻灯片1.xml.RELS"),
+            Some("ppt/中文/幻灯片1.xml".to_owned())
+        );
+
+        assert_eq!(relationship_owner_path("ppt/slides/_RELS/.RELS"), None);
+        assert_eq!(relationship_owner_path("_RELS/.xml"), None);
+        assert_eq!(relationship_owner_path("_RELS/nested/root.xml.RELS"), None);
+        assert_eq!(
+            relationship_owner_path("ppt/slides/_RELS/nested/slide1.xml.RELS"),
+            None
+        );
+        assert_eq!(relationship_owner_path("/_RELS/root.xml.RELS"), None);
+        assert_eq!(relationship_owner_path("ppt/slides/slide1.xml"), None);
+        assert_eq!(relationship_owner_path("中文"), None);
+    }
+
+    #[test]
+    fn resolves_case_mismatched_and_package_rels_image_targets() {
+        assert_eq!(
+            relationship_owner_path("PPT/Slides/_ReLs/Slide1.xml.ReLs"),
+            Some("PPT/Slides/Slide1.xml".to_owned())
+        );
+        assert_eq!(
+            relationship_owner_path("中文/_RELS/图1.xml.RELS"),
+            Some("中文/图1.xml".to_owned())
+        );
+
+        // Malformed or empty-owner relationship paths must return None without panicking.
+        assert_eq!(relationship_owner_path(""), None);
+        assert_eq!(relationship_owner_path("中文"), None);
+        assert_eq!(relationship_owner_path("_rels/"), None);
+        assert_eq!(relationship_owner_path("_rels/no_suffix"), None);
+        assert_eq!(relationship_owner_path("_rels/a/b.rels"), None);
+        assert_eq!(relationship_owner_path("/_rels/slide1.xml.rels"), None);
+        assert_eq!(relationship_owner_path("ppt/slides/_rels/.rels"), None);
+        assert_eq!(relationship_owner_path("ppt/slides/_RELS/.RELS"), None);
+        assert_eq!(
+            relationship_owner_path("ppt/slides/_rels/nested/slide1.xml.rels"),
+            None
+        );
+        assert_eq!(relationship_owner_path("ppt/slides/slide1.xml.rels"), None);
     }
 
     #[test]
