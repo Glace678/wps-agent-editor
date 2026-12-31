@@ -9,9 +9,11 @@ import { JSDOM } from 'jsdom'
 import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
+  CHORD_OVERRIDES_EVENT,
   OFFICE_SHORTCUT_CATALOG,
   __setActiveForTests,
   getActiveShortcutContext,
+  getChordOverrides,
   initChordOverridesFromStorage,
   invokeOfficeAction,
   runWithoutGlobalOfficeShortcuts,
@@ -19,6 +21,7 @@ import {
   useGlobalOfficeShortcutListener,
   useOfficeShortcuts,
 } from '../src/lib/office-shortcuts/index.ts'
+import { resolveActiveOfficeShortcut } from '../src/lib/office-shortcuts/registry.ts'
 
 function setupDomEnv(html = '<div id="root"></div>') {
   const dom = new JSDOM(html, { url: 'http://localhost/' })
@@ -498,6 +501,89 @@ await test('invalidates compiled index on saveChordOverrides and cross-window st
     if (origLocalStorage) Object.defineProperty(globalThis, 'localStorage', origLocalStorage)
     else delete globalThis.localStorage
     if (root) await act(() => root.unmount())
+    __setActiveForTests(null)
+    cleanup()
+  }
+})
+
+await test('preserves in-memory chordOverrides via CustomEvent.detail when localStorage throws SecurityError or QuotaExceededError', async () => {
+  const { dom, cleanup } = setupDomEnv('<div id="host"></div><div id="surface"></div>')
+  const origLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  try {
+    // 1. SecurityError on both getItem and setItem
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: {
+        getItem() {
+          throw new dom.window.DOMException('The operation is insecure.', 'SecurityError')
+        },
+        setItem() {
+          throw new dom.window.DOMException('The operation is insecure.', 'SecurityError')
+        },
+      },
+    })
+
+    initChordOverridesFromStorage()
+    const subscriberSnapshots = []
+    const onOverridesChange = () => {
+      subscriberSnapshots.push(getChordOverrides())
+    }
+    dom.window.addEventListener(CHORD_OVERRIDES_EVENT, onOverridesChange)
+
+    saveChordOverrides({ 'file.save': 'Ctrl+Alt+S' })
+    assert.deepEqual(getChordOverrides(), { 'file.save': 'Ctrl+Alt+S' })
+    assert.deepEqual(subscriberSnapshots, [{ 'file.save': 'Ctrl+Alt+S' }])
+    assert.equal(
+      resolveActiveOfficeShortcut({ key: 's', ctrlKey: true, altKey: true, metaKey: false, shiftKey: false }, 'word')?.actionId,
+      'save',
+    )
+    assert.equal(
+      resolveActiveOfficeShortcut({ key: 's', ctrlKey: true, altKey: false, metaKey: false, shiftKey: false }, 'word'),
+      null,
+    )
+
+    // 2. QuotaExceededError on setItem while stale value remains in storage
+    let persisted = JSON.stringify({ 'file.save': 'F2' })
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: {
+        getItem: () => persisted,
+        setItem() {
+          throw new dom.window.DOMException('Quota exceeded.', 'QuotaExceededError')
+        },
+      },
+    })
+
+    saveChordOverrides({ 'file.save': 'Ctrl+Alt+K' })
+    assert.deepEqual(getChordOverrides(), { 'file.save': 'Ctrl+Alt+K' })
+    assert.equal(
+      resolveActiveOfficeShortcut({ key: 'k', ctrlKey: true, altKey: true, metaKey: false, shiftKey: false }, 'word')?.actionId,
+      'save',
+    )
+
+    // Empty object {} (reset-all) is a valid detail snapshot and must not fall back to stale 'F2'
+    saveChordOverrides({})
+    assert.deepEqual(getChordOverrides(), {})
+    assert.equal(
+      resolveActiveOfficeShortcut({ key: 's', ctrlKey: true, altKey: false, metaKey: false, shiftKey: false }, 'word')?.actionId,
+      'save',
+    )
+    assert.equal(
+      resolveActiveOfficeShortcut({ key: 'F2', ctrlKey: false, altKey: false, metaKey: false, shiftKey: false }, 'word'),
+      null,
+    )
+
+    // Payload-less CustomEvent safely falls back to loadChordOverrides()
+    dom.window.dispatchEvent(new dom.window.CustomEvent(CHORD_OVERRIDES_EVENT))
+    assert.deepEqual(getChordOverrides(), { 'file.save': 'F2' })
+
+    dom.window.removeEventListener(CHORD_OVERRIDES_EVENT, onOverridesChange)
+  } finally {
+    saveChordOverrides({})
+    if (origLocalStorage) Object.defineProperty(globalThis, 'localStorage', origLocalStorage)
+    else delete globalThis.localStorage
     __setActiveForTests(null)
     cleanup()
   }
