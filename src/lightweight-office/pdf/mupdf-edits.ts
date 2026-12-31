@@ -19,6 +19,7 @@ import { checkpointDocumentJournal, findAnnotationOnPage, findEditableAnnotation
 import { applyStampAppearance, applyTextAppearance, updateStampAppearanceRect, updateTextAppearanceRect } from './mupdf-appearance'
 import { collectWaeAnnotationIds, graftPagesWithAnnotations } from './mupdf-graft'
 import { removeTargetedPageImage } from './mupdf-image-delete'
+import { collectDeletedPagesSnapshot, pruneDeletedPageReferences } from './mupdf-page-refs'
 
 /**
  * Temporarily detach all pre-existing `/Annots` entries on a page while running
@@ -837,10 +838,12 @@ export function deletePages(
   if (unique.length >= count) {
     throw new PdfWorkerError('cannot-delete-last-page', 'Cannot delete the last remaining page of a PDF document')
   }
+  const deletedSnapshot = collectDeletedPagesSnapshot(state.document, unique)
   unique.sort((a, b) => b - a)
   for (const pageIndex of unique) {
     state.document.deletePage(pageIndex)
   }
+  pruneDeletedPageReferences(state.document, deletedSnapshot)
   invalidateAnnotationIndex(state)
 }
 
