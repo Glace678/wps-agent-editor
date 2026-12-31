@@ -19,7 +19,7 @@ import {
 import { DEFAULT_SAVE_CHECKPOINT_JOURNAL_STEPS, parseWaePayload, readPdfObjectString, sanitizeAppearanceRotation, sanitizeHexColor, sanitizeLineSpans, validFontDescriptor, validNormalizedRect, WAE_METADATA_VERSION, WAE_NAME_PATTERN } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { PdfWorkerError, copyArrayBuffer, mupdf, requireAuthenticated, trimStore, type LocatedAnnotation, type OpenDocumentState } from './mupdf-engine'
-import { getPageRotation, normalizeQuad, normalizeRect, pageBounds } from './mupdf-geometry'
+import { getPageRotation, hasNoRotateFlag, normalizeQuad, normalizeRect, pageBounds } from './mupdf-geometry'
 
 export type ImagePreviewSelection = boolean | ReadonlySet<string>
 
@@ -202,9 +202,9 @@ function readAnnotationBoundsRect(
   page: InstanceType<typeof mupdf.PDFPage>,
   annotation: InstanceType<typeof mupdf.PDFAnnotation>,
 ) {
-  const rawRect = typeof annotation.hasRect === 'function' && annotation.hasRect()
-    ? annotation.getRect()
-    : annotation.getBounds()
+  const rawRect = hasNoRotateFlag(annotation) || typeof annotation.hasRect !== 'function' || !annotation.hasRect()
+    ? annotation.getBounds()
+    : annotation.getRect()
   return normalizeRect(page, rawRect)
 }
 
