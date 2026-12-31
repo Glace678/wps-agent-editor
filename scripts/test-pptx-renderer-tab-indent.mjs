@@ -1054,3 +1054,314 @@ for (const [label, mod] of bundles) {
 console.log('pptx-renderer tab-indent and color-pipeline regression tests passed across node-esm, browser-esm, and cjs')
 
 }
+
+{
+// ---------------------------------------------------------------------------
+// OOXML body-family -> master body placeholder fallback regression tests (3 bundles)
+// ---------------------------------------------------------------------------
+function buildPlaceholderFallbackFiles({
+  masterSpTreeXml,
+  layoutSpTreeXml,
+  slideSpTreeXml,
+}) {
+  const presentationXml = `<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst>
+  <p:sldSz cx="9144000" cy="6858000"/>
+</p:presentation>`
+
+  const presentationRelsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>`
+
+  const masterXml = `<?xml version="1.0" encoding="UTF-8"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+             xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:spTree>
+      ${masterSpTreeXml}
+    </p:spTree>
+  </p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+</p:sldMaster>`
+
+  const layoutXml = `<?xml version="1.0" encoding="UTF-8"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+             xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:spTree>
+      ${layoutSpTreeXml}
+    </p:spTree>
+  </p:cSld>
+</p:sldLayout>`
+
+  const layoutRelsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>`
+
+  const slideXml = `<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:spTree>
+      ${slideSpTreeXml}
+    </p:spTree>
+  </p:cSld>
+</p:sld>`
+
+  const slideRelsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>`
+
+  return {
+    contentTypes: '',
+    presentation: presentationXml,
+    presentationRels: presentationRelsXml,
+    slides: new Map([['ppt/slides/slide1.xml', slideXml]]),
+    slideRels: new Map([['ppt/slides/_rels/slide1.xml.rels', slideRelsXml]]),
+    slideLayouts: new Map([['ppt/slideLayouts/slideLayout1.xml', layoutXml]]),
+    slideLayoutRels: new Map([['ppt/slideLayouts/_rels/slideLayout1.xml.rels', layoutRelsXml]]),
+    slideMasters: new Map([['ppt/slideMasters/slideMaster1.xml', masterXml]]),
+    slideMasterRels: new Map(),
+    themes: new Map(),
+    themeOverrides: new Map(),
+    media: new Map(),
+    charts: new Map(),
+    chartRels: new Map(),
+    chartStyles: new Map(),
+    chartColors: new Map(),
+    diagramDrawings: new Map(),
+  }
+}
+
+function makePhShapeXml({ id, name, type, idx, xfrmXml = '', text = '' }) {
+  const attrs = []
+  if (type !== undefined) attrs.push(`type="${type}"`)
+  if (idx !== undefined) attrs.push(`idx="${idx}"`)
+  const phXml = `<p:ph ${attrs.join(' ')}/>`
+  const spPrXml = xfrmXml ? `<p:spPr>${xfrmXml}</p:spPr>` : '<p:spPr/>'
+  const txBodyXml = text
+    ? `<p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1800"/><a:t>${text}</a:t></a:r></a:p></p:txBody>`
+    : '<p:txBody><a:bodyPr/><a:p/></p:txBody>'
+  return `<p:sp>
+    <p:nvSpPr>
+      <p:cNvPr id="${id}" name="${name}"/>
+      <p:cNvSpPr/>
+      <p:nvPr>${phXml}</p:nvPr>
+    </p:nvSpPr>
+    ${spPrXml}
+    ${txBodyXml}
+  </p:sp>`
+}
+
+function findElementContainingText(rootEl, text) {
+  function walk(node) {
+    if (!node || node.nodeType !== 1) return null
+    if (
+      node !== rootEl
+      && node.tagName === 'DIV'
+      && node.style
+      && node.style.position === 'absolute'
+      && typeof node.style.left === 'string'
+      && node.style.left.endsWith('px')
+      && typeof node.style.width === 'string'
+      && node.style.width.endsWith('px')
+      && node.textContent.includes(text)
+    ) {
+      return node
+    }
+    for (const child of node.children || []) {
+      const found = walk(child)
+      if (found) return found
+    }
+    return null
+  }
+  return walk(rootEl)
+}
+
+for (const [label, mod] of bundles) {
+  // Case 11: obj/idx=1 with empty spPr on slide & layout inherits master body/idx=1 xfrm
+  {
+    const files = buildPlaceholderFallbackFiles({
+      masterSpTreeXml: makePhShapeXml({
+        id: 2,
+        name: 'Master Body 1',
+        type: 'body',
+        idx: 1,
+        xfrmXml: '<a:xfrm><a:off x="457200" y="1600200"/><a:ext cx="8229600" cy="4572000"/></a:xfrm>',
+      }),
+      layoutSpTreeXml: makePhShapeXml({
+        id: 2,
+        name: 'Layout Content 1',
+        type: 'obj',
+        idx: 1,
+      }),
+      slideSpTreeXml: makePhShapeXml({
+        id: 2,
+        name: 'Slide Content 1',
+        type: 'obj',
+        idx: 1,
+        text: 'BODY_FALLBACK_CONTENT',
+      }),
+    })
+    const pres = mod.buildPresentation(files)
+    const node = pres.slides[0].nodes[0]
+    assert.equal(node.position.x, 48, `${label}: obj/idx=1 must inherit master body x=48`)
+    assert.equal(node.position.y, 168, `${label}: obj/idx=1 must inherit master body y=168`)
+    assert.equal(node.size.w, 864, `${label}: obj/idx=1 must inherit master body w=864`)
+    assert.equal(node.size.h, 480, `${label}: obj/idx=1 must inherit master body h=480`)
+
+    const { element: slideEl } = mod.renderSlide(pres, pres.slides[0])
+    const box = findElementContainingText(slideEl, 'BODY_FALLBACK_CONTENT')
+    assert.ok(box, `${label}: expected rendered positioned container for obj/idx=1`)
+    assert.equal(box.style.left, '48px', `${label}: rendered left must be 48px`)
+    assert.equal(box.style.top, '168px', `${label}: rendered top must be 168px`)
+    assert.equal(box.style.width, '864px', `${label}: rendered width must be 864px`)
+    assert.equal(box.style.height, '480px', `${label}: rendered height must be 480px`)
+  }
+
+  // Case 12: All other OOXML body-family types (chart, tbl, dgm, pic, media, clipArt) fall back to master body
+  for (const bodyFamilyType of ['chart', 'tbl', 'dgm', 'pic', 'media', 'clipArt']) {
+    const files = buildPlaceholderFallbackFiles({
+      masterSpTreeXml: makePhShapeXml({
+        id: 2,
+        name: 'Master Body 1',
+        type: 'body',
+        idx: 1,
+        xfrmXml: '<a:xfrm><a:off x="952500" y="1905000"/><a:ext cx="6667500" cy="3810000"/></a:xfrm>',
+      }),
+      layoutSpTreeXml: makePhShapeXml({
+        id: 2,
+        name: `Layout ${bodyFamilyType}`,
+        type: bodyFamilyType,
+        idx: 1,
+      }),
+      slideSpTreeXml: makePhShapeXml({
+        id: 2,
+        name: `Slide ${bodyFamilyType}`,
+        type: bodyFamilyType,
+        idx: 1,
+      }),
+    })
+    const pres = mod.buildPresentation(files)
+    const node = pres.slides[0].nodes[0]
+    assert.equal(node.position.x, 100, `${label}: ${bodyFamilyType}/idx=1 must inherit master body x=100`)
+    assert.equal(node.position.y, 200, `${label}: ${bodyFamilyType}/idx=1 must inherit master body y=200`)
+    assert.equal(node.size.w, 700, `${label}: ${bodyFamilyType}/idx=1 must inherit master body w=700`)
+    assert.equal(node.size.h, 400, `${label}: ${bodyFamilyType}/idx=1 must inherit master body h=400`)
+  }
+
+  // Case 13: Multiple master body placeholders match by idx first, then fall back to first body
+  {
+    const files = buildPlaceholderFallbackFiles({
+      masterSpTreeXml: [
+        makePhShapeXml({
+          id: 2,
+          name: 'Master Body 1',
+          type: 'body',
+          idx: 1,
+          xfrmXml: '<a:xfrm><a:off x="457200" y="1600200"/><a:ext cx="3810000" cy="4572000"/></a:xfrm>',
+        }),
+        makePhShapeXml({
+          id: 3,
+          name: 'Master Body 2',
+          type: 'body',
+          idx: 2,
+          xfrmXml: '<a:xfrm><a:off x="4572000" y="1600200"/><a:ext cx="3810000" cy="4572000"/></a:xfrm>',
+        }),
+      ].join('\n'),
+      layoutSpTreeXml: [
+        makePhShapeXml({ id: 2, name: 'Layout Obj 1', type: 'obj', idx: 1 }),
+        makePhShapeXml({ id: 3, name: 'Layout Obj 2', type: 'obj', idx: 2 }),
+        makePhShapeXml({ id: 4, name: 'Layout Obj 9', type: 'obj', idx: 9 }),
+      ].join('\n'),
+      slideSpTreeXml: [
+        makePhShapeXml({ id: 2, name: 'Slide Obj 1', type: 'obj', idx: 1 }),
+        makePhShapeXml({ id: 3, name: 'Slide Obj 2', type: 'obj', idx: 2 }),
+        makePhShapeXml({ id: 4, name: 'Slide Obj 9', type: 'obj', idx: 9 }),
+      ].join('\n'),
+    })
+    const pres = mod.buildPresentation(files)
+    const [n1, n2, n9] = pres.slides[0].nodes
+    assert.equal(n1.position.x, 48, `${label}: obj/idx=1 must match master body/idx=1 (x=48)`)
+    assert.equal(n2.position.x, 480, `${label}: obj/idx=2 must match master body/idx=2 (x=480)`)
+    assert.equal(n9.position.x, 48, `${label}: obj/idx=9 without matching master body idx must fall back to first master body (x=48)`)
+    assert.equal(n9.size.w, 400, `${label}: obj/idx=9 must inherit first master body width=400`)
+  }
+
+  // Case 14: Non-body-family placeholders (title, ctrTitle, subTitle, dt, ftr, sldNum) must NOT fall back to master body
+  for (const nonBodyType of ['title', 'ctrTitle', 'subTitle', 'dt', 'ftr', 'sldNum']) {
+    const files = buildPlaceholderFallbackFiles({
+      masterSpTreeXml: makePhShapeXml({
+        id: 2,
+        name: 'Master Body 1',
+        type: 'body',
+        idx: 1,
+        xfrmXml: '<a:xfrm><a:off x="457200" y="1600200"/><a:ext cx="8229600" cy="4572000"/></a:xfrm>',
+      }),
+      layoutSpTreeXml: makePhShapeXml({
+        id: 2,
+        name: `Layout ${nonBodyType}`,
+        type: nonBodyType,
+        idx: 1,
+      }),
+      slideSpTreeXml: makePhShapeXml({
+        id: 2,
+        name: `Slide ${nonBodyType}`,
+        type: nonBodyType,
+        idx: 1,
+      }),
+    })
+    const pres = mod.buildPresentation(files)
+    const node = pres.slides[0].nodes[0]
+    assert.equal(node.size.w, 0, `${label}: non-body-family ${nonBodyType} must NOT fall back to master body (w must remain 0)`)
+    assert.equal(node.size.h, 0, `${label}: non-body-family ${nonBodyType} must NOT fall back to master body (h must remain 0)`)
+  }
+
+  // Case 15: Exact same-type match on master (obj) takes priority over master body
+  {
+    const files = buildPlaceholderFallbackFiles({
+      masterSpTreeXml: [
+        makePhShapeXml({
+          id: 2,
+          name: 'Master Body 1',
+          type: 'body',
+          idx: 1,
+          xfrmXml: '<a:xfrm><a:off x="457200" y="1600200"/><a:ext cx="8229600" cy="4572000"/></a:xfrm>',
+        }),
+        makePhShapeXml({
+          id: 3,
+          name: 'Master Obj 2',
+          type: 'obj',
+          idx: 2,
+          xfrmXml: '<a:xfrm><a:off x="952500" y="952500"/><a:ext cx="4762500" cy="2857500"/></a:xfrm>',
+        }),
+      ].join('\n'),
+      layoutSpTreeXml: makePhShapeXml({
+        id: 2,
+        name: 'Layout Obj 1',
+        type: 'obj',
+        idx: 1,
+      }),
+      slideSpTreeXml: makePhShapeXml({
+        id: 2,
+        name: 'Slide Obj 1',
+        type: 'obj',
+        idx: 1,
+      }),
+    })
+    const pres = mod.buildPresentation(files)
+    const node = pres.slides[0].nodes[0]
+    assert.equal(node.position.x, 100, `${label}: same-type master obj must take priority over body fallback (x=100)`)
+    assert.equal(node.size.w, 500, `${label}: same-type master obj must take priority over body fallback (w=500)`)
+  }
+}
+
+console.log('pptx-renderer body-family placeholder fallback regression tests passed across node-esm, browser-esm, and cjs')
+
+}
