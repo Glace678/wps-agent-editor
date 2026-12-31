@@ -5050,4 +5050,50 @@ mod tests {
             "successful history restore must invoke peer notification with canonical path"
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_recent_granted_file_clears_legacy_symlink_entry_across_cold_start() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let real_docs = temp.path().join("real_docs");
+        std::fs::create_dir_all(&real_docs).unwrap();
+        let real_file = real_docs.join("report.docx");
+        std::fs::write(&real_file, b"docx-data").unwrap();
+
+        let link_docs = temp.path().join("link_docs");
+        symlink(&real_docs, &link_docs).unwrap();
+        let link_file = link_docs.join("report.docx");
+
+        let recent_store_path = data.join("recent-files.json");
+        let legacy = serde_json::json!({
+            "version": crate::state::DATA_SCHEMA_VERSION,
+            "entries": [{
+                "path": link_file.to_string_lossy(),
+                "name": "report.docx",
+                "openedAt": 100,
+                "writable": true
+            }]
+        });
+        std::fs::write(&recent_store_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let services = FileServices::new(data.clone(), temp.path().to_path_buf()).unwrap();
+        let stored_recent = services.recent.list().await.unwrap();
+        assert_eq!(stored_recent.len(), 1);
+
+        let granted = grant_recent("main", &services, stored_recent);
+        assert_eq!(granted.len(), 1);
+
+        let remaining =
+            remove_recent_granted_file("main", &granted[0].path, &granted[0].grant_id, &services)
+                .await
+                .unwrap();
+        assert!(remaining.is_empty());
+
+        let reloaded_services = FileServices::new(data, temp.path().to_path_buf()).unwrap();
+        assert!(reloaded_services.recent.list().await.unwrap().is_empty());
+    }
 }
