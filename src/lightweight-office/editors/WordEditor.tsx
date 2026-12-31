@@ -15,7 +15,11 @@ import type {
   SuperDocZoomChangeEvent,
 } from '@superdoc-dev/react'
 import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.store'
-import { registerWordEditorCacheEviction } from './word-cache-lifecycle'
+import {
+  bindSuperdocMeasurementCacheCleaner,
+  registerWordEditorCacheEviction,
+  retainWordEditorMeasurementSession,
+} from './word-cache-lifecycle'
 import { useDocumentZoom } from '@/components/layout/modules/DocumentZoom'
 import {
   WHEEL_ZOOM_GESTURE_IDLE_MS,
@@ -740,6 +744,7 @@ function WordSuperDocHost({
     void (async () => {
       try {
         const superdocMod = await import('superdoc')
+        bindSuperdocMeasurementCacheCleaner(superdocMod.clearSuperdocMeasurementCaches)
         if (cancelled) {
           return
         }
@@ -2391,6 +2396,8 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     }),
     [filePath, readWordDocFingerprint],
   )
+
+  useEffect(() => retainWordEditorMeasurementSession(), [])
 
   useEffect(() => {
     return registerWordEditorCacheEviction({

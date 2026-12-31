@@ -2,13 +2,23 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { clearMeasureTextCache, getMeasureText, type Context as FortuneContext } from '@fortune-sheet/core'
 import {
+  clearAllRegisteredCaches,
+  evictIdleCaches,
+  getRegisteredCacheParticipantIds,
+} from '../src/lib/cache-lifecycle'
+import {
+  FORTUNE_SHEET_MEASURE_TEXT_CACHE_PARTICIPANT_ID,
   MAX_EXCEL_DEVICE_PIXEL_RATIO,
+  bindFortuneSheetMeasureTextCacheCleaner,
   createExcelLayoutSyncScheduler,
   createExcelZoomWheelCoalescer,
   createLatestFrameCoalescer,
+  getActiveExcelEditorSessionCount,
   getCappedExcelDevicePixelRatio,
   releaseExcelCanvases,
+  retainExcelEditorMeasureTextSession,
 } from '../src/lightweight-office/utils/excel-viewport-lifecycle'
 import {
   registerExcelRenderingShell,
@@ -423,6 +433,108 @@ assert.match(fortunePatchSrc, /target\.height = 0;/)
   assert.match(pickerSrc, /coalescer\.flush\(\)/)
   assert.match(pickerSrc, /coalescer\.cancel\(\)/)
   assert.match(pickerSrc, /window\.addEventListener\('pointercancel', onPointerCancel, true\)/)
+}
+
+// 8. Module-level FortuneSheet measureText cache lifecycle survives ExcelEditor unmount.
+{
+  assert.ok(
+    getRegisteredCacheParticipantIds().includes(FORTUNE_SHEET_MEASURE_TEXT_CACHE_PARTICIPANT_ID),
+    'excel-viewport-lifecycle must register module-level fortuneSheetMeasureTextCache participant',
+  )
+  assert.equal(getActiveExcelEditorSessionCount(), 0)
+
+  let spyClearCalls = 0
+  bindFortuneSheetMeasureTextCacheCleaner(() => {
+    spyClearCalls += 1
+  })
+  try {
+    const releaseFirst = retainExcelEditorMeasureTextSession()
+    assert.equal(getActiveExcelEditorSessionCount(), 1)
+    assert.equal(evictIdleCaches(0, Date.now() + 60_000), 0)
+    assert.equal(spyClearCalls, 0, 'evictIdleCaches must not clear FortuneSheet text cache while ExcelEditor is active')
+
+    clearAllRegisteredCaches()
+    assert.equal(spyClearCalls, 1, 'clearAllRegisteredCaches must clear FortuneSheet text cache while mounted')
+
+    const releaseSecond = retainExcelEditorMeasureTextSession()
+    assert.equal(getActiveExcelEditorSessionCount(), 2)
+    releaseFirst()
+    releaseFirst()
+    assert.equal(getActiveExcelEditorSessionCount(), 1, 'duplicate session release must be idempotent')
+    assert.equal(spyClearCalls, 1, 'releasing one of two active Excel sessions must not clear shared text cache')
+
+    releaseSecond()
+    assert.equal(getActiveExcelEditorSessionCount(), 0)
+    assert.equal(spyClearCalls, 2, 'releasing the last ExcelEditor session must clear FortuneSheet text cache')
+
+    // After unmount, participant remains registered for idle and hidden-window reclamation.
+    assert.ok(
+      getRegisteredCacheParticipantIds().includes(FORTUNE_SHEET_MEASURE_TEXT_CACHE_PARTICIPANT_ID),
+      'fortuneSheetMeasureTextCache participant must remain registered after ExcelEditor unmounts',
+    )
+    evictIdleCaches(0, Date.now() + 120_000)
+    assert.equal(spyClearCalls, 3, 'evictIdleCaches must clear FortuneSheet text cache when no ExcelEditor is active')
+    clearAllRegisteredCaches()
+    assert.equal(spyClearCalls, 4, 'clearAllRegisteredCaches must clear FortuneSheet text cache after unmount')
+  } finally {
+    bindFortuneSheetMeasureTextCacheCleaner(null)
+  }
+
+  // Real @fortune-sheet/core integration: verify measureTextCache entries are deterministically
+  // cleared on unmount, on post-unmount evictIdleCaches(), and on clearAllRegisteredCaches().
+  let canvasMeasureCalls = 0
+  const mockRenderCtx = {
+    font: '12px sans-serif',
+    textBaseline: 'middle',
+    measureText(text: string) {
+      canvasMeasureCalls += 1
+      return {
+        width: text.length * 7,
+        actualBoundingBoxAscent: 9,
+        actualBoundingBoxDescent: 3,
+      }
+    },
+  } as unknown as CanvasRenderingContext2D
+  const mockSheetCtx = { zoomRatio: 1 } as unknown as FortuneContext
+
+  clearMeasureTextCache()
+  const releaseRealSession = retainExcelEditorMeasureTextSession(clearMeasureTextCache)
+  try {
+    getMeasureText('LifecycleProbeA', mockRenderCtx, mockSheetCtx)
+    assert.equal(canvasMeasureCalls, 1)
+    getMeasureText('LifecycleProbeA', mockRenderCtx, mockSheetCtx)
+    assert.equal(canvasMeasureCalls, 1, 'cached measurement must hit before unmount')
+  } finally {
+    releaseRealSession()
+  }
+
+  // Last session released -> cache cleared, so next measurement re-invokes Canvas2D.
+  getMeasureText('LifecycleProbeA', mockRenderCtx, mockSheetCtx)
+  assert.equal(canvasMeasureCalls, 2, 'unmounting last ExcelEditor must clear FortuneSheet measureTextCache')
+
+  // While unmounted, evictIdleCaches() clears populated cache entries.
+  evictIdleCaches(0, Date.now() + 120_000)
+  getMeasureText('LifecycleProbeA', mockRenderCtx, mockSheetCtx)
+  assert.equal(canvasMeasureCalls, 3, 'post-unmount evictIdleCaches must clear FortuneSheet measureTextCache')
+
+  // While unmounted, clearAllRegisteredCaches() clears populated cache entries.
+  clearAllRegisteredCaches()
+  getMeasureText('LifecycleProbeA', mockRenderCtx, mockSheetCtx)
+  assert.equal(canvasMeasureCalls, 4, 'post-unmount clearAllRegisteredCaches must clear FortuneSheet measureTextCache')
+
+  clearMeasureTextCache()
+  bindFortuneSheetMeasureTextCacheCleaner(null)
+
+  assert.match(
+    excelEditorSrc,
+    /useEffect\(\s*\(\)\s*=>\s*retainExcelEditorMeasureTextSession\(clearMeasureTextCache\)\s*,\s*\[\]\s*\)/,
+    'ExcelEditor must retain FortuneSheet measureText cache session in a mount-only effect',
+  )
+  assert.match(
+    excelEditorSrc,
+    /createExcelHiddenEvictionController\(/,
+    'ExcelEditor must preserve mounted hidden-state canvas release controller',
+  )
 }
 
 console.log('PASS  excel viewport lifecycle: capped DPR, rAF resize/zoom/drag coalescing, and canvas release')

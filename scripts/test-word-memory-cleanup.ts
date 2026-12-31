@@ -14,7 +14,13 @@ import {
   getPreparedFileCacheStats,
   readWordBuffer,
 } from '../src/lightweight-office/utils/file-io'
-import { registerWordEditorCacheEviction } from '../src/lightweight-office/editors/word-cache-lifecycle'
+import {
+  SUPERDOC_MEASUREMENT_CACHE_PARTICIPANT_ID,
+  bindSuperdocMeasurementCacheCleaner,
+  getActiveWordEditorSessionCount,
+  registerWordEditorCacheEviction,
+  retainWordEditorMeasurementSession,
+} from '../src/lightweight-office/editors/word-cache-lifecycle'
 import { desktopApi } from '../src/platform'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -1292,6 +1298,105 @@ async function main() {
       getRegisteredCacheParticipantIds().some((id) => id.endsWith(`:${testPath}`)),
       false,
       'unregister must remove WordEditor cache participant',
+    )
+  }
+
+  // 7. SuperDoc clearSuperdocMeasurementCaches() export parity & module-level cache-lifecycle reclamation.
+  {
+    const superdocDist = path.join(root, 'node_modules', 'superdoc', 'dist')
+    const esmEntrySrc = readFileSync(path.join(superdocDist, 'superdoc.es.js'), 'utf8')
+    const cjsEntrySrc = readFileSync(path.join(superdocDist, 'superdoc.cjs'), 'utf8')
+    const dtsSrc = readFileSync(path.join(superdocDist, 'superdoc', 'src', 'public', 'index.d.ts'), 'utf8')
+    const dctsSrc = readFileSync(path.join(superdocDist, 'superdoc', 'src', 'public', 'index.d.cts'), 'utf8')
+    assert.ok(esmEntrySrc.includes('clearSuperdocMeasurementCaches'), 'superdoc.es.js must export clearSuperdocMeasurementCaches')
+    assert.ok(cjsEntrySrc.includes('clearSuperdocMeasurementCaches'), 'superdoc.cjs must export clearSuperdocMeasurementCaches')
+    assert.ok(dtsSrc.includes('clearSuperdocMeasurementCaches'), 'index.d.ts must declare clearSuperdocMeasurementCaches')
+    assert.ok(dctsSrc.includes('clearSuperdocMeasurementCaches'), 'index.d.cts must declare clearSuperdocMeasurementCaches')
+
+    const srcChunks = readdirSync(chunksDir)
+      .filter((name) => /^src-.*\.(?:es\.js|cjs)$/.test(name))
+      .sort()
+    assert.equal(srcChunks.length, 2, 'Expected both ESM and CJS SuperDoc src chunks')
+    for (const chunk of srcChunks) {
+      const content = readFileSync(path.join(chunksDir, chunk), 'utf8')
+      for (const marker of [
+        'function clearSuperdocMeasurementCaches()',
+        'clearTextMeasurementCaches();',
+        'measureCache.clear();',
+        'headerMeasureCache.clear();',
+        'headerFooterCacheState.reset();',
+        'sharedHeaderFooterCache.clear();',
+      ]) {
+        assert.ok(
+          content.includes(marker),
+          `SuperDoc ${chunk} must contain measurement cache clear marker: ${marker}`,
+        )
+      }
+    }
+
+    // Verify module-level singleton participant registration, active-session guard,
+    // cross-kind/all-closed unmount reclamation, and post-unmount evictIdle/clear paths.
+    assert.ok(
+      getRegisteredCacheParticipantIds().includes(SUPERDOC_MEASUREMENT_CACHE_PARTICIPANT_ID),
+      'word-cache-lifecycle must register module-level superdocMeasurementCaches participant',
+    )
+    assert.equal(getActiveWordEditorSessionCount(), 0)
+
+    let clearCalls = 0
+    bindSuperdocMeasurementCacheCleaner(() => {
+      clearCalls += 1
+    })
+    try {
+      // With an active WordEditor session (e.g. editing or Word A <-> Word B switch),
+      // idle sweep must preserve warm measurement caches while hidden clear() still clears.
+      const releaseFirst = retainWordEditorMeasurementSession()
+      assert.equal(getActiveWordEditorSessionCount(), 1)
+      evictIdleCaches(0, Date.now() + 60_000)
+      assert.equal(clearCalls, 0, 'evictIdleCaches must not clear SuperDoc caches while WordEditor is active')
+
+      clearAllRegisteredCaches()
+      assert.equal(clearCalls, 1, 'clearAllRegisteredCaches must clear SuperDoc caches even while mounted')
+
+      // Retaining a second session and releasing only the first keeps active count at 1 without clearing.
+      const releaseSecond = retainWordEditorMeasurementSession()
+      assert.equal(getActiveWordEditorSessionCount(), 2)
+      releaseFirst()
+      releaseFirst()
+      assert.equal(getActiveWordEditorSessionCount(), 1, 'duplicate release must be idempotent')
+      assert.equal(clearCalls, 1, 'releasing one of two active sessions must not clear shared measurement caches')
+
+      // Releasing the last active session (cross-kind switch or closing all Word tabs) immediately clears.
+      releaseSecond()
+      assert.equal(getActiveWordEditorSessionCount(), 0)
+      assert.equal(clearCalls, 2, 'releasing the last WordEditor session must clear SuperDoc measurement caches')
+
+      // After component unmount, the module-level singleton participant remains registered
+      // and responds to both evictIdleCaches() and clearAllRegisteredCaches().
+      assert.ok(
+        getRegisteredCacheParticipantIds().includes(SUPERDOC_MEASUREMENT_CACHE_PARTICIPANT_ID),
+        'superdocMeasurementCaches participant must remain registered after WordEditor unmounts',
+      )
+      evictIdleCaches(0, Date.now() + 120_000)
+      assert.equal(clearCalls, 3, 'evictIdleCaches must clear SuperDoc caches when no WordEditor is active')
+      clearAllRegisteredCaches()
+      assert.equal(clearCalls, 4, 'clearAllRegisteredCaches must clear SuperDoc caches after WordEditor unmounts')
+    } finally {
+      bindSuperdocMeasurementCacheCleaner(null)
+    }
+
+    const wordEditorSrc = readFileSync(
+      path.join(root, 'src', 'lightweight-office', 'editors', 'WordEditor.tsx'),
+      'utf8',
+    )
+    assert.match(
+      wordEditorSrc,
+      /bindSuperdocMeasurementCacheCleaner\(\s*superdocMod\.clearSuperdocMeasurementCaches\s*\)/,
+      'WordEditor must bind superdocMod.clearSuperdocMeasurementCaches after lazy import',
+    )
+    assert.match(
+      wordEditorSrc,
+      /useEffect\(\s*\(\)\s*=>\s*retainWordEditorMeasurementSession\(\)\s*,\s*\[\]\s*\)/,
+      'WordEditor must retain measurement session in a mount-only effect',
     )
   }
 

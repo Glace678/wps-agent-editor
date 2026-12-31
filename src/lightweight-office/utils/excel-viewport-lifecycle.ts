@@ -1,4 +1,67 @@
+import { registerCacheEvictionParticipant } from '../../lib/cache-lifecycle'
+
 export const MAX_EXCEL_DEVICE_PIXEL_RATIO = 2
+export const FORTUNE_SHEET_MEASURE_TEXT_CACHE_PARTICIPANT_ID = 'fortuneSheetMeasureTextCache'
+
+let activeExcelEditorSessionCount = 0
+let fortuneSheetMeasureTextCacheCleaner: (() => void) | null = null
+
+function clearBoundFortuneSheetMeasureTextCache(): void {
+  if (fortuneSheetMeasureTextCacheCleaner !== null) {
+    fortuneSheetMeasureTextCacheCleaner()
+  }
+}
+
+/**
+ * Binds FortuneSheet's `clearMeasureTextCache()` without statically importing
+ * `@fortune-sheet/core` from this utility module (which is also shared by the
+ * Word color picker).
+ */
+export function bindFortuneSheetMeasureTextCacheCleaner(cleaner: (() => void) | null): void {
+  fortuneSheetMeasureTextCacheCleaner = cleaner
+}
+
+export function getActiveExcelEditorSessionCount(): number {
+  return activeExcelEditorSessionCount
+}
+
+/**
+ * Tracks a mounted `ExcelEditor` instance for FortuneSheet's module-level
+ * text measurement caches. Same-kind Excel tab switches keep `<ExcelEditor>`
+ * mounted so caches stay warm; cross-kind unmounts and closing all Excel tabs
+ * drop the active count to 0 and immediately reclaim FortuneSheet text caches
+ * while keeping the module-level `cache-lifecycle.ts` participant registered.
+ */
+export function retainExcelEditorMeasureTextSession(cleaner?: () => void): () => void {
+  if (cleaner) {
+    bindFortuneSheetMeasureTextCacheCleaner(cleaner)
+  }
+  activeExcelEditorSessionCount += 1
+  let released = false
+  return () => {
+    if (released) {
+      return
+    }
+    released = true
+    activeExcelEditorSessionCount = Math.max(0, activeExcelEditorSessionCount - 1)
+    if (activeExcelEditorSessionCount === 0) {
+      clearBoundFortuneSheetMeasureTextCache()
+    }
+  }
+}
+
+registerCacheEvictionParticipant({
+  id: FORTUNE_SHEET_MEASURE_TEXT_CACHE_PARTICIPANT_ID,
+  evictIdle: () => {
+    if (activeExcelEditorSessionCount === 0) {
+      clearBoundFortuneSheetMeasureTextCache()
+    }
+    return 0
+  },
+  clear: () => {
+    clearBoundFortuneSheetMeasureTextCache()
+  },
+})
 
 export function getCappedExcelDevicePixelRatio(overrideScaleFactor?: number): number {
   const hasValidOverride =

@@ -292,9 +292,29 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('function clearSuperdocMeasurementCaches()')
+      && source.includes('headerMeasureCache.clear();')
+      && source.includes('sharedHeaderFooterCache.clear();'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
+  )
+}
+const superdocDist = path.join(root, 'node_modules', 'superdoc', 'dist')
+for (const entryFile of ['superdoc.es.js', 'superdoc.cjs']) {
+  const entryTarget = path.join(superdocDist, entryFile)
+  const entrySource = existsSync(entryTarget) ? readText(entryTarget) : ''
+  check(
+    entrySource.includes('clearSuperdocMeasurementCaches'),
+    `superdoc clearSuperdocMeasurementCaches export missing from dist/${entryFile}`,
+  )
+}
+for (const typeFile of ['index.d.ts', 'index.d.cts']) {
+  const typeTarget = path.join(superdocDist, 'superdoc', 'src', 'public', typeFile)
+  const typeSource = existsSync(typeTarget) ? readText(typeTarget) : ''
+  check(
+    typeSource.includes('clearSuperdocMeasurementCaches'),
+    `superdoc clearSuperdocMeasurementCaches declaration missing from dist/superdoc/src/public/${typeFile}`,
   )
 }
 
