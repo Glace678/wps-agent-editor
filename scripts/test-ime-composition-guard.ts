@@ -97,6 +97,21 @@ assert.doesNotMatch(
   'WordEditor.tsx must not maintain a separate local isComposingRef',
 )
 
+// ExcelEditor must use shared isImeCompositionActive(document) instead of reading tracker?.composing directly.
+const excelEditorSource = stripJsComments(
+  fs.readFileSync(path.join(root, 'src/lightweight-office/editors/ExcelEditor.tsx'), 'utf8'),
+)
+assert.match(
+  excelEditorSource,
+  /\bisImeCompositionActive\s*\(\s*document\s*\)/,
+  'ExcelEditor.tsx must query isImeCompositionActive(document) so disconnected cell inputs self-heal',
+)
+assert.doesNotMatch(
+  excelEditorSource,
+  /\btracker\??\.composing\b/,
+  'ExcelEditor.tsx must not directly read internal tracker.composing field',
+)
+
 // PresentationEditDialog delegates Escape handling to useModalDialog (which guards Escape via isImeComposing).
 const presentationEditDialogSource = stripJsComments(
   fs.readFileSync(path.join(root, 'src/lightweight-office/editors/PresentationEditDialog.tsx'), 'utf8'),
@@ -265,13 +280,23 @@ try {
   // --- 5. Unit tests: Self-healing resets (blur, focusout, window blur, unmount, target switch) ---
   const makeKeyEventForTarget = (
     target: EventTarget,
-    init: { key: string; isComposing?: boolean; keyCode?: number },
+    init: {
+      key: string
+      isComposing?: boolean
+      keyCode?: number
+      ctrlKey?: boolean
+      metaKey?: boolean
+      altKey?: boolean
+    },
   ) => {
     const ev = new dom.window.KeyboardEvent('keydown', {
       bubbles: true,
       cancelable: true,
       key: init.key,
       isComposing: init.isComposing ?? false,
+      ctrlKey: init.ctrlKey ?? false,
+      metaKey: init.metaKey ?? false,
+      altKey: init.altKey ?? false,
     })
     if (typeof init.keyCode === 'number') {
       Object.defineProperty(ev, 'keyCode', { value: init.keyCode })
@@ -352,6 +377,81 @@ try {
   assert.equal(isImeComposing(makeKeyEventForTarget(shadowInput, { key: 'Enter', isComposing: false })), true)
   assert.equal(isImeComposing(makeKeyEventForTarget(shadowHost, { key: 'Enter', isComposing: false })), true)
   assert.equal(isImeCompositionActive(doc), true)
+
+  // 5g. Document visibilitychange (hidden: true) resets active composition even when returning to the same input.
+  __resetImeCompositionStateForTests(doc)
+  let simulatedHidden = false
+  let simulatedVisibilityState: DocumentVisibilityState = 'visible'
+  Object.defineProperty(doc, 'hidden', {
+    configurable: true,
+    get: () => simulatedHidden,
+  })
+  Object.defineProperty(doc, 'visibilityState', {
+    configurable: true,
+    get: () => simulatedVisibilityState,
+  })
+  input.dispatchEvent(new dom.window.Event('compositionstart', { bubbles: true }))
+  assert.equal(isImeCompositionActive(doc), true)
+  // visibilitychange while still visible must NOT reset active composition.
+  doc.dispatchEvent(new dom.window.Event('visibilitychange'))
+  assert.equal(isImeCompositionActive(doc), true)
+  // Hiding the document clears composing so returning to the same input works immediately.
+  simulatedHidden = true
+  simulatedVisibilityState = 'hidden'
+  doc.dispatchEvent(new dom.window.Event('visibilitychange'))
+  assert.equal(isImeCompositionActive(doc), false)
+  simulatedHidden = false
+  simulatedVisibilityState = 'visible'
+  doc.dispatchEvent(new dom.window.Event('visibilitychange'))
+  assert.equal(isImeComposing(makeKeyEventForTarget(input, { key: 'Enter', isComposing: false, keyCode: 13 })), false)
+
+  // 5h. Grace window (50ms) excludes command modifier chords and unrelated targets,
+  // while preserving bare Enter/Escape/Tab protection on the same target.
+  __resetImeCompositionStateForTests(doc)
+  const graceEndAt = 1_700_000_010_000
+  const savedDateNow = Date.now
+  Date.now = () => graceEndAt
+  try {
+    input.dispatchEvent(new dom.window.Event('compositionstart', { bubbles: true }))
+    input.dispatchEvent(new dom.window.Event('compositionend', { bubbles: true }))
+  } finally {
+    Date.now = savedDateNow
+  }
+  // Cross-target Ctrl+Enter (and bare Enter) within 10ms must NOT be swallowed.
+  assert.equal(
+    isImeComposing(makeKeyEventForTarget(secondInput, { key: 'Enter', ctrlKey: true, keyCode: 13 }), graceEndAt + 10),
+    false,
+  )
+  assert.equal(
+    isImeComposing(makeKeyEventForTarget(secondInput, { key: 'Enter', keyCode: 13 }), graceEndAt + 10),
+    false,
+  )
+  // Command-modified chords on the same target within 10ms must NOT be swallowed.
+  assert.equal(
+    isImeComposing(makeKeyEventForTarget(input, { key: 'Enter', ctrlKey: true, keyCode: 13 }), graceEndAt + 10),
+    false,
+  )
+  assert.equal(
+    isImeComposing(makeKeyEventForTarget(input, { key: 'Enter', metaKey: true, keyCode: 13 }), graceEndAt + 10),
+    false,
+  )
+  assert.equal(
+    isImeComposing(makeKeyEventForTarget(input, { key: 'Escape', altKey: true, keyCode: 27 }), graceEndAt + 10),
+    false,
+  )
+  // Bare Enter on the same target remains guarded <= 50ms and released > 50ms.
+  assert.equal(
+    isImeComposing(makeKeyEventForTarget(input, { key: 'Enter', keyCode: 13 }), graceEndAt + 10),
+    true,
+  )
+  assert.equal(
+    isImeComposing(makeKeyEventForTarget(input, { key: 'Enter', keyCode: 13 }), graceEndAt + IME_COMPOSITION_END_GRACE_MS),
+    true,
+  )
+  assert.equal(
+    isImeComposing(makeKeyEventForTarget(input, { key: 'Enter', keyCode: 13 }), graceEndAt + IME_COMPOSITION_END_GRACE_MS + 1),
+    false,
+  )
 
   // Reset helper clears state cleanly.
   __resetImeCompositionStateForTests(doc)

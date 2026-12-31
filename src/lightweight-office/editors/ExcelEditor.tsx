@@ -93,7 +93,7 @@ import {
   isImageOnlyClipboardData,
   readExcelClipboardForPaste,
 } from '../utils/excel-clipboard-paste'
-import { ensureImeCompositionTracking, isImeComposing } from '@/lib/ime'
+import { isImeComposing, isImeCompositionActive } from '@/lib/ime'
 import { runWithoutGlobalOfficeShortcuts } from '@/lib/office-shortcuts'
 import { isSaveCancelledError, registerActiveEditorCommands } from '../document-shortcuts'
 
@@ -446,8 +446,7 @@ function hasUncommittedExcelCellEdit(
 }
 
 function isExcelImeComposingNow(target: HTMLElement | null): boolean {
-  const tracker = ensureImeCompositionTracking(document)
-  if (tracker?.composing) return true
+  if (isImeCompositionActive(document)) return true
   if (target && isImeComposing({ target })) return true
   return false
 }

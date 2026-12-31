@@ -17,12 +17,18 @@ export interface ImeKeyboardEventLike {
   isComposing?: boolean
   keyCode?: number
   key?: string
+  ctrlKey?: boolean
+  metaKey?: boolean
+  altKey?: boolean
   target?: unknown
   composedPath?: () => EventTarget[]
   nativeEvent?: {
     isComposing?: boolean
     keyCode?: number
     key?: string
+    ctrlKey?: boolean
+    metaKey?: boolean
+    altKey?: boolean
     target?: unknown
     composedPath?: () => EventTarget[]
   } | null
@@ -42,6 +48,7 @@ interface CompositionTracker {
   composing: boolean
   activeTarget: EventTarget | null
   lastCompositionEndAt: number
+  lastCompositionEndTarget: EventTarget | null
 }
 
 const trackers = new WeakMap<Document, CompositionTracker>()
@@ -174,12 +181,19 @@ export function ensureImeCompositionTracking(doc: Document | null | undefined = 
     composing: false,
     activeTarget: null,
     lastCompositionEndAt: Number.NEGATIVE_INFINITY,
+    lastCompositionEndTarget: null,
   }
   trackers.set(doc, state)
 
   const resetActiveComposition = () => {
     state.composing = false
     state.activeTarget = null
+  }
+
+  const handleVisibilityChange = () => {
+    if (doc.hidden || doc.visibilityState === 'hidden') {
+      resetActiveComposition()
+    }
   }
 
   // Capture phase ensures tracking still runs even when inner controls stop
@@ -194,17 +208,20 @@ export function ensureImeCompositionTracking(doc: Document | null | undefined = 
   )
   doc.addEventListener(
     'compositionend',
-    () => {
+    (event) => {
+      const endTarget = getEventPrimaryTarget(event) ?? state.activeTarget
       state.composing = false
       state.activeTarget = null
       state.lastCompositionEndAt = Date.now()
+      state.lastCompositionEndTarget = endTarget
     },
     true,
   )
-  // Self-heal when a composing element loses focus or the window blurs without
-  // delivering a matching `compositionend` event.
+  // Self-heal when a composing element loses focus, the window blurs, or the
+  // document becomes hidden without delivering a matching `compositionend`.
   doc.addEventListener('blur', resetActiveComposition, true)
   doc.addEventListener('focusout', resetActiveComposition, true)
+  doc.addEventListener('visibilitychange', handleVisibilityChange)
   const win = doc.defaultView
   if (win && typeof win.addEventListener === 'function') {
     win.addEventListener('blur', resetActiveComposition, true)
@@ -289,12 +306,28 @@ export function isImeComposing(
     ? Boolean(nowMsOrOptions.includeTab)
     : false
 
+  const hasCommandModifier = Boolean(
+    event.ctrlKey
+    || event.metaKey
+    || event.altKey
+    || native?.ctrlKey
+    || native?.metaKey
+    || native?.altKey,
+  )
+
   const key = event.key ?? native?.key
-  if (key === 'Enter' || key === 'Escape' || (includeTab && key === 'Tab')) {
+  if (!hasCommandModifier && (key === 'Enter' || key === 'Escape' || (includeTab && key === 'Tab'))) {
     const now = typeof nowMs === 'number' ? nowMs : Date.now()
     const elapsed = now - tracker.lastCompositionEndAt
     if (elapsed >= 0 && elapsed <= IME_COMPOSITION_END_GRACE_MS) {
-      return true
+      const eventTarget = getEventPrimaryTarget(event)
+      if (
+        !eventTarget
+        || !tracker.lastCompositionEndTarget
+        || isSameOrRelatedTarget(tracker.lastCompositionEndTarget, eventTarget)
+      ) {
+        return true
+      }
     }
   }
 
@@ -323,5 +356,6 @@ export function __resetImeCompositionStateForTests(doc: Document | null | undefi
     tracker.composing = false
     tracker.activeTarget = null
     tracker.lastCompositionEndAt = Number.NEGATIVE_INFINITY
+    tracker.lastCompositionEndTarget = null
   }
 }
