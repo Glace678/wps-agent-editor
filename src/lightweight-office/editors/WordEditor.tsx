@@ -34,7 +34,7 @@ import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { LiveFeedback } from '@/components/ui/live-feedback'
 import { readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
 import { documentBridge, type WordEditMenuAction } from '../agent/document-bridge'
-import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
+import { AGENT_EDIT_META_KEY, isSyncWordAgentMutating } from '../agent/word-document-ops'
 import { createWordDirtyState, fingerprintWordDoc } from './word-dirty-state'
 import {
   WORD_CLIPBOARD_IMAGE_REJECTED_EVENT,
@@ -3055,7 +3055,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
               const eventType = typeof commentEvent?.type === 'string' ? commentEvent.type : ''
               if (!MUTATING_COMMENT_EVENTS.has(eventType)) return
               if (!isInitializedRef.current) return
-              if (!documentBridge.isAgentMutating()) {
+              if (!isSyncWordAgentMutating()) {
                 documentBridge.markUserEdit()
               }
               dirtyStateRef.current.recordExternalMutation()
@@ -3115,7 +3115,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
             const outcome = dirtyStateRef.current.recordTransaction(
               {
                 docChanged: Boolean(tr?.docChanged ?? true),
-                isAgent: Boolean(tr?.getMeta?.(AGENT_EDIT_META_KEY) || documentBridge.isAgentMutating()),
+                isAgent: Boolean(tr?.getMeta?.(AGENT_EDIT_META_KEY) || isSyncWordAgentMutating()),
                 addToHistory: tr?.getMeta?.('addToHistory'),
               },
               {
@@ -3130,7 +3130,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
           onEditorUpdate={() => {
             if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
             if (viewModeRef.current !== 'page') scheduleViewSnapshotRefresh()
-            const isAgentMutating = documentBridge.isAgentMutating()
+            const isAgentMutating = isSyncWordAgentMutating()
             const shouldComputeFingerprint =
               isInitializedRef.current || (isReadyRef.current && isAgentMutating)
             const result = dirtyStateRef.current.consumeEditorUpdate({
