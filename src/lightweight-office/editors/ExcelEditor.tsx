@@ -54,6 +54,7 @@ import { importXlsxWorkbook } from '../utils/xlsx-import-client'
 import { decodeXlsxImportPayload } from '../utils/xlsx-import-protocol'
 import { exportSheetsToXlsxBuffer } from '../utils/xlsx-export-worker-client'
 import {
+  canDeferredWorkbookPayloadFitInCache,
   canWorkbookCellCountFitInCache,
   getCachedWorkbookEntry,
   hasCachedWorkbookSheets,
@@ -962,7 +963,15 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         setLoadedWorkbook(nextWorkbook)
 
         if (openStat.exists && deferredCachePayload !== null) {
-          if (!canWorkbookCellCountFitInCache(importedCellCount)) {
+          const preservedBytes = loadedWorkbookMetadata?.preservedParts?.totalBytes ?? 0
+          if (
+            !canWorkbookCellCountFitInCache(importedCellCount)
+            || !canDeferredWorkbookPayloadFitInCache(
+              importedCellCount,
+              deferredCachePayload.byteLength,
+              preservedBytes,
+            )
+          ) {
             deferredCachePayload = null
             invalidateCachedWorkbookSheets(filePath)
           } else {

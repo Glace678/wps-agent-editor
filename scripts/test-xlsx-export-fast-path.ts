@@ -16,6 +16,7 @@ import {
   xlsxBufferToSheets,
   xlsxBufferToSheetsWithMetadata,
 } from '../src/lightweight-office/utils/xlsx-convert'
+import { attachWorkbookMetadataToSheets } from '../src/lightweight-office/utils/xlsx-defined-names'
 import {
   extractXlsxExportSnapshot,
   type XlsxExportWorkerRequest,
@@ -476,14 +477,89 @@ async function verifySparseSnapshotAndWorkerClient(): Promise<void> {
   const hangMock = createMockWorker(() => {
     // Intentionally never respond.
   })
-  await assert.rejects(
-    () => exportSheetsToXlsxBuffer([noisySheet], {
-      workerFactory: () => hangMock.worker,
-      timeoutMs: 25,
-    }),
-    (err: unknown) => err instanceof XlsxExportWorkerError && err.code === 'worker-timeout',
-  )
+  const keepAlive = setTimeout(() => {}, 1_000)
+  try {
+    await assert.rejects(
+      () => exportSheetsToXlsxBuffer([noisySheet], {
+        workerFactory: () => hangMock.worker,
+        timeoutMs: 25,
+      }),
+      (err: unknown) => err instanceof XlsxExportWorkerError && err.code === 'worker-timeout',
+    )
+  } finally {
+    clearTimeout(keepAlive)
+  }
   assert.equal(hangMock.isTerminated(), true, 'timed-out worker must be terminated')
+
+  // 4. Multi-sheet export snapshot omits per-sheet __waeWorkbookMetadata when top-level metadata is provided
+  //    and caps fallback carrier retention to at most one sheet.
+  const multiSheets: Sheet[] = Array.from({ length: 5 }, (_, idx) => ({
+    name: `Tab${idx + 1}`,
+    id: `tab_${idx + 1}`,
+    order: idx,
+    status: idx === 0 ? 1 : 0,
+    celldata: [{ r: 0, c: 0, v: { v: `cell_${idx + 1}`, m: `cell_${idx + 1}` } }],
+  }))
+  const richMetadata = {
+    definedNames: [{ name: 'SharedRate', formula: 'Tab1!$A$1' }],
+    importedSheetNames: { tab_1: 'Tab1', tab_2: 'Tab2' },
+  }
+  attachWorkbookMetadataToSheets(multiSheets, richMetadata)
+
+  const omittedCarrierSnapshot = extractXlsxExportSnapshot(multiSheets, {
+    omitWorkbookMetadataCarrier: true,
+  })
+  assert.equal(omittedCarrierSnapshot.length, 5)
+  for (let i = 0; i < omittedCarrierSnapshot.length; i += 1) {
+    const carrier = (omittedCarrierSnapshot[i] as Sheet & { __waeWorkbookMetadata?: unknown }).__waeWorkbookMetadata
+    assert.equal(
+      carrier,
+      undefined,
+      `sheet ${i} must not carry __waeWorkbookMetadata when omitWorkbookMetadataCarrier is true`,
+    )
+  }
+
+  const defaultCarrierSnapshot = extractXlsxExportSnapshot(multiSheets)
+  const carrierCount = defaultCarrierSnapshot.filter(
+    (sheet) => (sheet as Sheet & { __waeWorkbookMetadata?: unknown }).__waeWorkbookMetadata !== undefined,
+  ).length
+  assert.equal(
+    carrierCount,
+    1,
+    'default extractXlsxExportSnapshot must copy __waeWorkbookMetadata to at most one sheet',
+  )
+
+  let capturedMultiRequest: XlsxExportWorkerRequest | null = null
+  const multiMock = createMockWorker((request, emit) => {
+    capturedMultiRequest = request
+    void sheetsToXlsxBuffer(
+      request.sheets,
+      request.workbookMetadata ? { workbookMetadata: request.workbookMetadata } : undefined,
+    ).then((buffer) => {
+      const response: XlsxExportWorkerResponse = {
+        type: 'export-xlsx-result',
+        requestId: request.requestId,
+        ok: true,
+        buffer,
+      }
+      emit('message', { data: response } as MessageEvent<XlsxExportWorkerResponse>)
+    })
+  })
+  await exportSheetsToXlsxBuffer(multiSheets, {
+    workbookMetadata: richMetadata,
+    workerFactory: () => multiMock.worker,
+  })
+  assert.ok(capturedMultiRequest)
+  const reqWithExplicit = capturedMultiRequest as XlsxExportWorkerRequest
+  assert.ok(reqWithExplicit.workbookMetadata)
+  assert.equal(reqWithExplicit.workbookMetadata.definedNames?.[0]?.name, 'SharedRate')
+  for (const sheet of reqWithExplicit.sheets) {
+    assert.equal(
+      (sheet as Sheet & { __waeWorkbookMetadata?: unknown }).__waeWorkbookMetadata,
+      undefined,
+      'export worker request sheets must not duplicate __waeWorkbookMetadata when hoisted to top level',
+    )
+  }
 }
 
 async function main(): Promise<void> {

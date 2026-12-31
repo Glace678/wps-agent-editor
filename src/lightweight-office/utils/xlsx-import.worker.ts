@@ -2,44 +2,46 @@ import { fingerprintExcelSheets } from './excel-dirty'
 import { xlsxBufferToSheetsWithMetadata } from './xlsx-convert'
 import {
   classifyXlsxImportError,
+  collectPreservedPartsTransferBuffers,
   countSheetCells,
   encodeXlsxImportPayload,
+  stripPreservedPartsFromWorkbookMetadata,
+  stripWorkbookMetadataFromSheets,
   type XlsxImportWorkerErrorResponse,
   type XlsxImportWorkerRequest,
   type XlsxImportWorkerResponse,
   type XlsxImportWorkerSuccessResponse,
 } from './xlsx-import-protocol'
 
-interface XlsxImportWorkerScope {
+export interface XlsxImportWorkerScope {
   onmessage: ((event: MessageEvent<XlsxImportWorkerRequest>) => void) | null
   postMessage(message: XlsxImportWorkerResponse, transfer?: Transferable[]): void
 }
 
-const workerScope = self as unknown as XlsxImportWorkerScope
-
-async function handleImportRequest(request: XlsxImportWorkerRequest): Promise<void> {
+export async function handleXlsxImportRequest(
+  request: XlsxImportWorkerRequest,
+  scope: Pick<XlsxImportWorkerScope, 'postMessage'>,
+): Promise<void> {
   try {
     const imported = await xlsxBufferToSheetsWithMetadata(request.buffer)
     const provisionalFingerprint = fingerprintExcelSheets(imported.sheets)
     const cellCount = countSheetCells(imported.sheets)
     const preservedParts = imported.workbookMetadata?.preservedParts
-    const jsonSafeMetadata = imported.workbookMetadata
-      ? {
-          ...(imported.workbookMetadata.definedNames?.length
-            ? { definedNames: imported.workbookMetadata.definedNames }
-            : {}),
-          ...(imported.workbookMetadata.importedSheetNames
-            ? { importedSheetNames: imported.workbookMetadata.importedSheetNames }
-            : {}),
-        }
-      : undefined
+    const jsonSafeMetadata = stripPreservedPartsFromWorkbookMetadata(imported.workbookMetadata)
+    const sanitizedSheets = stripWorkbookMetadataFromSheets(imported.sheets)
     const payloadBuffer = encodeXlsxImportPayload({
-      sheets: imported.sheets,
+      sheets: sanitizedSheets,
       definedNames: imported.definedNames,
-      workbookMetadata: jsonSafeMetadata && Object.keys(jsonSafeMetadata).length > 0
-        ? jsonSafeMetadata
-        : undefined,
+      workbookMetadata: jsonSafeMetadata,
     })
+    const transferList: Transferable[] = [payloadBuffer]
+    const seenBuffers = new Set<ArrayBuffer>([payloadBuffer])
+    for (const backing of collectPreservedPartsTransferBuffers(preservedParts)) {
+      if (!seenBuffers.has(backing)) {
+        seenBuffers.add(backing)
+        transferList.push(backing)
+      }
+    }
     const response: XlsxImportWorkerSuccessResponse = {
       requestId: request.requestId,
       ok: true,
@@ -53,17 +55,20 @@ async function handleImportRequest(request: XlsxImportWorkerRequest): Promise<vo
       ...(preservedParts ? { preservedParts } : {}),
       cellCount,
     }
-    workerScope.postMessage(response, [payloadBuffer])
+    scope.postMessage(response, transferList)
   } catch (error) {
     const response: XlsxImportWorkerErrorResponse = {
       requestId: request.requestId,
       ok: false,
       error: classifyXlsxImportError(error),
     }
-    workerScope.postMessage(response)
+    scope.postMessage(response)
   }
 }
 
-workerScope.onmessage = (event: MessageEvent<XlsxImportWorkerRequest>) => {
-  void handleImportRequest(event.data)
+if (typeof self !== 'undefined') {
+  const workerScope = self as unknown as XlsxImportWorkerScope
+  workerScope.onmessage = (event: MessageEvent<XlsxImportWorkerRequest>) => {
+    void handleXlsxImportRequest(event.data, workerScope)
+  }
 }

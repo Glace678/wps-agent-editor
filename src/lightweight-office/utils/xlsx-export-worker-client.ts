@@ -2,6 +2,7 @@ import type { Sheet } from '@fortune-sheet/core'
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import type { XlsxWorkbookMetadata } from './xlsx-convert'
 import { loadXlsxConvert } from './xlsx-convert-loader'
+import { resolveWorkbookMetadata } from './xlsx-defined-names'
 import {
   extractXlsxExportSnapshot,
   type XlsxExportWorkerErrorCode,
@@ -220,11 +221,14 @@ export async function exportSheetsToXlsxBuffer(
   sheets: readonly Sheet[],
   options?: ExportSheetsToXlsxOptions,
 ): Promise<ArrayBuffer> {
-  const sparseSnapshot = extractXlsxExportSnapshot(sheets)
-  const fallbackOptions = options?.workbookMetadata || options?.allowDegradedPreservation !== undefined
+  const topLevelWorkbookMetadata = resolveWorkbookMetadata(sheets, options?.workbookMetadata)
+  const sparseSnapshot = extractXlsxExportSnapshot(sheets, {
+    omitWorkbookMetadataCarrier: topLevelWorkbookMetadata !== undefined,
+  })
+  const fallbackOptions = topLevelWorkbookMetadata || options?.allowDegradedPreservation !== undefined
     ? {
-        ...(options.workbookMetadata ? { workbookMetadata: options.workbookMetadata } : {}),
-        ...(options.allowDegradedPreservation !== undefined
+        ...(topLevelWorkbookMetadata ? { workbookMetadata: topLevelWorkbookMetadata } : {}),
+        ...(options?.allowDegradedPreservation !== undefined
           ? { allowDegradedPreservation: options.allowDegradedPreservation }
           : {}),
       }
@@ -268,8 +272,8 @@ export async function exportSheetsToXlsxBuffer(
       type: 'export-xlsx',
       requestId,
       sheets: sparseSnapshot,
-      ...(options?.workbookMetadata
-        ? { workbookMetadata: options.workbookMetadata }
+      ...(topLevelWorkbookMetadata
+        ? { workbookMetadata: topLevelWorkbookMetadata }
         : {}),
       ...(options?.allowDegradedPreservation !== undefined
         ? { allowDegradedPreservation: options.allowDegradedPreservation }

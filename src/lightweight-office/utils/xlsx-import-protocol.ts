@@ -56,8 +56,82 @@ const FILE_TOO_LARGE_PATTERNS = [
   /exceeds maximum compression ratio/i,
 ] as const
 
+type SheetWithWorkbookMetadataCarrier = Sheet & {
+  __waeWorkbookMetadata?: XlsxWorkbookMetadata
+}
+
+export function stripWorkbookMetadataFromSheets(sheets: readonly Sheet[]): Sheet[] {
+  const sanitized = new Array<Sheet>(sheets.length)
+  for (let i = 0; i < sheets.length; i += 1) {
+    const sheet = sheets[i] as SheetWithWorkbookMetadataCarrier
+    if (!Object.prototype.hasOwnProperty.call(sheet, '__waeWorkbookMetadata')) {
+      sanitized[i] = sheet
+      continue
+    }
+    const copy: SheetWithWorkbookMetadataCarrier = { ...sheet }
+    delete copy.__waeWorkbookMetadata
+    sanitized[i] = copy
+  }
+  return sanitized
+}
+
+export function stripPreservedPartsFromWorkbookMetadata(
+  metadata: XlsxWorkbookMetadata | undefined,
+): XlsxWorkbookMetadata | undefined {
+  if (!metadata) {
+    return undefined
+  }
+  const definedNames = metadata.definedNames?.length ? metadata.definedNames : undefined
+  const importedSheetNames = metadata.importedSheetNames
+  if (!definedNames && !importedSheetNames) {
+    return undefined
+  }
+  return {
+    ...(definedNames ? { definedNames } : {}),
+    ...(importedSheetNames ? { importedSheetNames } : {}),
+  }
+}
+
+export function collectPreservedPartsTransferBuffers(
+  preservedParts: XlsxPreservedPartsSnapshot | undefined,
+): ArrayBuffer[] {
+  if (!preservedParts) {
+    return []
+  }
+  const buffers: ArrayBuffer[] = []
+  const seen = new Set<ArrayBuffer>()
+  const parts = preservedParts.parts
+  for (const key of Object.keys(parts)) {
+    const part = parts[key]
+    if (!part || !(part.content instanceof Uint8Array)) {
+      continue
+    }
+    let bytes = part.content
+    if (
+      !(bytes.buffer instanceof ArrayBuffer)
+      || bytes.byteOffset !== 0
+      || bytes.byteLength !== bytes.buffer.byteLength
+    ) {
+      bytes = bytes.slice()
+      part.content = bytes
+    }
+    const backing = bytes.buffer
+    if (backing instanceof ArrayBuffer && !seen.has(backing)) {
+      seen.add(backing)
+      buffers.push(backing)
+    }
+  }
+  return buffers
+}
+
 export function encodeXlsxImportPayload(payload: XlsxImportSerializedPayload): ArrayBuffer {
-  const encoded = utf8Encoder.encode(JSON.stringify(payload))
+  const jsonSafeMetadata = stripPreservedPartsFromWorkbookMetadata(payload.workbookMetadata)
+  const sanitizedPayload: XlsxImportSerializedPayload = {
+    sheets: stripWorkbookMetadataFromSheets(payload.sheets),
+    ...(payload.definedNames ? { definedNames: payload.definedNames } : {}),
+    ...(jsonSafeMetadata ? { workbookMetadata: jsonSafeMetadata } : {}),
+  }
+  const encoded = utf8Encoder.encode(JSON.stringify(sanitizedPayload))
   if (
     encoded.byteOffset === 0
     && encoded.byteLength === encoded.buffer.byteLength
