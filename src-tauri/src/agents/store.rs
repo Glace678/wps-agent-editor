@@ -1,13 +1,13 @@
 use crate::{
     error::{AppError, AppResult},
     state::{
-        atomic_write_json, new_recovery_notices, read_versioned_json, RecoveryNotices,
-        DATA_SCHEMA_VERSION,
+        atomic_write_json, new_recovery_notices, persist_sanitized_state_file,
+        push_recovery_notice, read_versioned_json, RecoveryNotices, DATA_SCHEMA_VERSION,
     },
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -79,9 +79,114 @@ impl AgentStore {
 
     pub fn new_with_recovery(path: PathBuf, notices: RecoveryNotices) -> AppResult<Self> {
         let file: AgentFile = read_versioned_json(&path, "agent configuration", &notices)?;
+        let mut valid_agents: Vec<AgentConfig> = Vec::with_capacity(file.agents.len());
+        let mut seen_ids: HashMap<String, (usize, bool)> =
+            HashMap::with_capacity(file.agents.len());
+        let mut dropped_invalid_agents = Vec::new();
+        let mut duplicate_agent_ids = Vec::new();
+        let mut normalized_agent_ids = Vec::new();
+
+        for agent in file.agents {
+            let raw_id = agent.id.clone();
+            let raw_name = agent.name.clone();
+            let normalized = match normalize_agent_config(agent) {
+                Ok(agent) => agent,
+                Err(_) => {
+                    log::warn!(
+                        "Dropping agent configuration '{}' with empty id or name on startup",
+                        raw_id
+                    );
+                    dropped_invalid_agents.push(if raw_id.trim().is_empty() {
+                        "(empty)".to_owned()
+                    } else {
+                        raw_id
+                    });
+                    continue;
+                }
+            };
+            let is_canonical_id = normalized.id == raw_id;
+            let was_trimmed = !is_canonical_id || normalized.name != raw_name;
+
+            if let Some((existing_idx, existing_canonical)) = seen_ids.get_mut(&normalized.id) {
+                log::warn!(
+                    "Deduplicating agent configuration '{}' on startup",
+                    normalized.id
+                );
+                duplicate_agent_ids.push(normalized.id.clone());
+                if !*existing_canonical && is_canonical_id {
+                    valid_agents[*existing_idx] = normalized;
+                    *existing_canonical = true;
+                }
+            } else {
+                let idx = valid_agents.len();
+                let id = normalized.id.clone();
+                seen_ids.insert(id.clone(), (idx, is_canonical_id));
+                if was_trimmed {
+                    normalized_agent_ids.push(id);
+                }
+                valid_agents.push(normalized);
+            }
+        }
+
+        if !dropped_invalid_agents.is_empty()
+            || !duplicate_agent_ids.is_empty()
+            || !normalized_agent_ids.is_empty()
+        {
+            let (notice_path, persistence_note) = persist_sanitized_state_file(
+                &path,
+                "agent configuration",
+                &AgentFileRef {
+                    version: DATA_SCHEMA_VERSION,
+                    agents: &valid_agents,
+                },
+            );
+            if !dropped_invalid_agents.is_empty() {
+                push_recovery_notice(
+                    &notices,
+                    "agent configuration",
+                    "skipped-invalid-entry",
+                    &notice_path,
+                    format!(
+                        "Skipped {} agent configuration(s) with empty id or name: {}{}",
+                        dropped_invalid_agents.len(),
+                        dropped_invalid_agents.join(", "),
+                        persistence_note,
+                    ),
+                );
+            }
+            if !duplicate_agent_ids.is_empty() {
+                push_recovery_notice(
+                    &notices,
+                    "agent configuration",
+                    "deduplicated-id",
+                    &notice_path,
+                    format!(
+                        "Removed {} duplicate agent configuration(s): {}{}",
+                        duplicate_agent_ids.len(),
+                        duplicate_agent_ids.join(", "),
+                        persistence_note,
+                    ),
+                );
+            }
+            if !normalized_agent_ids.is_empty() {
+                push_recovery_notice(
+                    &notices,
+                    "agent configuration",
+                    "normalized-entries",
+                    &notice_path,
+                    format!(
+                        "Normalized {} agent configuration(s): {}{}",
+                        normalized_agent_ids.len(),
+                        normalized_agent_ids.join(", "),
+                        persistence_note,
+                    ),
+                );
+            }
+        }
+
         Ok(Self {
             path,
-            agents: RwLock::new(file.agents),
+            agents: RwLock::new(valid_agents),
             write_lock: Mutex::new(()),
         })
     }
@@ -90,12 +195,8 @@ impl AgentStore {
         self.agents.read().clone()
     }
 
-    pub fn save(&self, mut config: AgentConfig) -> AppResult<AgentConfig> {
-        config.id = config.id.trim().to_owned();
-        config.name = config.name.trim().to_owned();
-        if config.id.is_empty() || config.name.is_empty() {
-            return Err(AppError::invalid("Agent id and name are required"));
-        }
+    pub fn save(&self, config: AgentConfig) -> AppResult<AgentConfig> {
+        let config = normalize_agent_config(config)?;
         let _write_guard = self.write_lock.lock();
         let mut candidate = self.agents.read().clone();
         if let Some(existing) = candidate.iter_mut().find(|agent| agent.id == config.id) {
@@ -133,6 +234,15 @@ impl AgentStore {
         *self.agents.write() = candidate;
         Ok(true)
     }
+}
+
+fn normalize_agent_config(mut config: AgentConfig) -> AppResult<AgentConfig> {
+    config.id = config.id.trim().to_owned();
+    config.name = config.name.trim().to_owned();
+    if config.id.is_empty() || config.name.is_empty() {
+        return Err(AppError::invalid("Agent id and name are required"));
+    }
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -382,5 +492,124 @@ mod tests {
         let reads = reader.join().unwrap();
         assert!(reads > 0);
         assert_eq!(store.list().len(), 3);
+    }
+
+    #[test]
+    fn agent_store_cold_start_normalizes_trimmed_id_and_allows_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("agents.json");
+        let raw = serde_json::to_vec_pretty(&serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "agents": [
+                sample_agent(" writer ", "  Writer Name  ")
+            ]
+        }))
+        .unwrap();
+        std::fs::write(&path, &raw).unwrap();
+
+        let first_notices = new_recovery_notices();
+        let store = AgentStore::new_with_recovery(path.clone(), first_notices.clone()).unwrap();
+        let agents = store.list();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].id, "writer");
+        assert_eq!(agents[0].name, "Writer Name");
+
+        let recorded = first_notices.lock().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].resource, "agent configuration");
+        assert_eq!(recorded[0].action, "normalized-entries");
+        let backup = PathBuf::from(&recorded[0].path);
+        assert_ne!(backup, path);
+        assert_eq!(std::fs::read(&backup).unwrap(), raw);
+
+        // Second cold start on normalized file: zero notices, zero writes.
+        let mtime_before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let second_notices = new_recovery_notices();
+        let second_store =
+            AgentStore::new_with_recovery(path.clone(), second_notices.clone()).unwrap();
+        assert!(second_notices.lock().is_empty());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            mtime_before
+        );
+
+        // Deleting by canonical id succeeds and persists across restart.
+        assert!(second_store.delete("writer").unwrap());
+        let after_delete = AgentStore::new(path).unwrap();
+        assert!(after_delete.list().is_empty());
+    }
+
+    #[test]
+    fn agent_store_cold_start_drops_empty_and_deduplicates_preserving_canonical() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("agents.json");
+        let raw = serde_json::to_vec_pretty(&serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "agents": [
+                sample_agent(" writer ", "Padded Writer"),
+                sample_agent("writer", "Canonical Writer"),
+                sample_agent("   ", "Empty ID"),
+                sample_agent("no-name", "   ")
+            ]
+        }))
+        .unwrap();
+        std::fs::write(&path, &raw).unwrap();
+
+        let notices = new_recovery_notices();
+        let store = AgentStore::new_with_recovery(path.clone(), notices.clone()).unwrap();
+        let agents = store.list();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].id, "writer");
+        assert_eq!(agents[0].name, "Canonical Writer");
+
+        let recorded = notices.lock().clone();
+        assert!(recorded
+            .iter()
+            .any(|n| n.resource == "agent configuration" && n.action == "skipped-invalid-entry"));
+        assert!(recorded
+            .iter()
+            .any(|n| n.resource == "agent configuration" && n.action == "deduplicated-id"));
+
+        // Second cold start is idempotent.
+        let second_notices = new_recovery_notices();
+        let second_store = AgentStore::new_with_recovery(path, second_notices.clone()).unwrap();
+        assert!(second_notices.lock().is_empty());
+        assert_eq!(second_store.list().len(), 1);
+        assert_eq!(second_store.list()[0].name, "Canonical Writer");
+    }
+
+    #[test]
+    fn agent_store_cold_start_preserves_primary_when_rewrite_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("agents.json");
+        let raw = serde_json::to_vec_pretty(&serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "agents": [
+                sample_agent(" writer ", "Writer")
+            ]
+        }))
+        .unwrap();
+        std::fs::write(&path, &raw).unwrap();
+
+        let original_perms = std::fs::metadata(&path).unwrap().permissions();
+        let mut readonly_perms = original_perms.clone();
+        readonly_perms.set_readonly(true);
+        std::fs::set_permissions(&path, readonly_perms).unwrap();
+
+        let notices = new_recovery_notices();
+        let store_result = AgentStore::new_with_recovery(path.clone(), notices.clone());
+
+        std::fs::set_permissions(&path, original_perms).unwrap();
+
+        let store =
+            store_result.expect("startup should still succeed with normalized in-memory state");
+        assert_eq!(store.list().len(), 1);
+        assert_eq!(store.list()[0].id, "writer");
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+
+        let recorded = notices.lock().clone();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].message.contains("preserved unchanged"));
     }
 }

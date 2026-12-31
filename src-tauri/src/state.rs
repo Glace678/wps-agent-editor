@@ -1190,6 +1190,45 @@ fn backup_original_snapshot_with_token(
     Ok(destination)
 }
 
+/// Backs up the original state file to a unique `.migrated.<ts>.<token>.bak` snapshot
+/// before atomically rewriting `path` with `sanitized`. On backup or write failure, the
+/// original file is preserved untouched and a human-readable suffix is returned for the
+/// recovery notice.
+pub(crate) fn persist_sanitized_state_file<T: Serialize + ?Sized>(
+    path: &Path,
+    resource: &str,
+    sanitized: &T,
+) -> (PathBuf, &'static str) {
+    match backup_original_snapshot(path) {
+        Ok(backup_path) => match atomic_write_json(path, sanitized) {
+            Ok(()) => (backup_path, ""),
+            Err(error) => {
+                log::warn!(
+                    "Backed up original {resource} file to {} before filtering invalid entries, \
+                     but failed to write sanitized {resource} file to {}: {error}",
+                    backup_path.display(),
+                    path.display()
+                );
+                (
+                    backup_path,
+                    " (original file preserved unchanged; failed to rewrite primary file)",
+                )
+            }
+        },
+        Err(error) => {
+            log::warn!(
+                "Failed to back up original {resource} file {} before filtering invalid entries; \
+                 leaving original file unmodified: {error}",
+                path.display()
+            );
+            (
+                path.to_path_buf(),
+                " (original file preserved unchanged; backup failed)",
+            )
+        }
+    }
+}
+
 pub(crate) fn atomic_write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> AppResult<()> {
     atomic_write_json_with_limit(path, value, MAX_VERSIONED_JSON_BYTES)
 }
