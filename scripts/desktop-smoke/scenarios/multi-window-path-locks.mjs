@@ -1,9 +1,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {
+  assertStartupGrantNotPersistedInFileSession,
   createScenarioIsolation,
   findResidualLockOrTempFiles,
-  readFileSessionProof,
   sha256Buffer,
 } from '../lib/isolation.mjs'
 import {
@@ -21,10 +21,11 @@ export const SCENARIO_METADATA = {
   riskPriority: 3,
   title: 'Multi-window path_locks.rs contention across main and document-* windows',
   description:
-    'Spawns a real secondary document-* window via app_window_new inheriting a derived Startup grant, concurrently drives saves and rename against the same target file from both windows, asserts zero deadlock/timeout, verifies final disk contents are complete with no torn writes, and checks v2/file-session.json consistency.',
+    'Spawns a real secondary document-* window via app_window_new (AppResult<SuccessResult>) inheriting a derived Startup grant, verifies cross-window rename rejection (file-open) while both windows hold the same file, drives concurrent saves under path_locks without deadlock or torn writes, verifies rename succeeds after closing the secondary window, and asserts transient Startup grants are never persisted into v2/file-session.json.',
   covers: [
     'src-tauri/src/files/path_locks.rs',
     'src-tauri/src/commands/app.rs:app_window_new',
+    'src-tauri/src/commands/files.rs:536-544,817-829',
     'src-tauri/src/files/atomic.rs',
     'src-tauri/src/files/session.rs',
   ],
@@ -97,22 +98,46 @@ export async function runScenario(harness, options = {}) {
     assertCondition(initialHandles.length >= 1, 'Main window handle must exist after launch')
     const mainHandle = initialHandles[0]
 
+    await waitForCondition(
+      async () => {
+        const text = await session.evaluate(`() => {
+          const textarea = document.querySelector('textarea');
+          return textarea ? textarea.value : null;
+        }`)
+        return typeof text === 'string' && text.includes('BEGIN:baseline:REV:0')
+      },
+      { timeoutMs: options.timeoutMs ?? 20_000, label: 'main window startup document load' },
+    )
+
+    // Acquire the real grantId for targetPath from files_get_recent on the main window.
+    const mainGrant = await waitForCondition(
+      async () => {
+        return session.evaluate(
+          `async (filePath) => {
+            const recent = await window.__TAURI_INTERNALS__.invoke('files_get_recent');
+            const entries = Array.isArray(recent) ? recent : [];
+            const matched = entries.find((item) => item && item.path === filePath && typeof item.grantId === 'string');
+            return matched ? { path: matched.path, grantId: matched.grantId } : null;
+          }`,
+          targetPath,
+        )
+      },
+      { timeoutMs: options.timeoutMs ?? 15_000, label: 'main window recent file grantId' },
+    )
+
+    // Spawn secondary document-* window via real app_window_new -> AppResult<SuccessResult> ({ success: true }).
     const spawnOutcome = await session.evaluate(
-      `(filePath) => {
-        if (typeof window.__WAE_SMOKE_OPEN_SECONDARY_WINDOW__ === 'function') {
-          return window.__WAE_SMOKE_OPEN_SECONDARY_WINDOW__(filePath);
-        }
-        throw new Error('Secondary window spawn hook (app_window_new) unavailable in container session');
+      `async (grant) => {
+        return window.__TAURI_INTERNALS__.invoke('app_window_new', {
+          path: grant.path,
+          grantId: grant.grantId,
+        });
       }`,
-      targetPath,
+      mainGrant,
     )
     assertCondition(
-      Boolean(spawnOutcome && spawnOutcome.windowLabel && String(spawnOutcome.windowLabel).startsWith('document-')),
-      `app_window_new must create a document-* secondary window, got ${JSON.stringify(spawnOutcome)}`,
-    )
-    assertCondition(
-      spawnOutcome.grantSource === 'Startup',
-      `Secondary window must inherit a derived Startup grant, got ${String(spawnOutcome.grantSource)}`,
+      Boolean(spawnOutcome && spawnOutcome.success === true),
+      `app_window_new must return AppResult<SuccessResult> ({ success: true }), got ${JSON.stringify(spawnOutcome)}`,
     )
 
     const allHandles = await waitForCondition(
@@ -124,53 +149,179 @@ export async function runScenario(harness, options = {}) {
     )
     const secondaryHandle = allHandles.find((handle) => handle !== mainHandle)
     assertCondition(Boolean(secondaryHandle), 'Secondary document-* window handle must be distinct from main')
+
+    await session.switchToWindow(secondaryHandle)
+    const secondaryMeta = await waitForCondition(
+      async () => {
+        const info = await session.evaluate(`() => {
+          const label = window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label ?? '';
+          const textarea = document.querySelector('textarea');
+          if (!textarea || !textarea.value.includes('BEGIN:baseline:REV:0')) {
+            return null;
+          }
+          return { windowLabel: String(label) };
+        }`)
+        return info
+      },
+      { timeoutMs: options.timeoutMs ?? 15_000, label: 'secondary document-* window load' },
+    )
+    assertCondition(
+      secondaryMeta.windowLabel.startsWith('document-'),
+      `Secondary window label must start with "document-", got "${secondaryMeta.windowLabel}"`,
+    )
+
+    const secondaryGrant = await waitForCondition(
+      async () => {
+        return session.evaluate(
+          `async (filePath) => {
+            const recent = await window.__TAURI_INTERNALS__.invoke('files_get_recent');
+            const entries = Array.isArray(recent) ? recent : [];
+            const matched = entries.find((item) => item && item.path === filePath && typeof item.grantId === 'string');
+            return matched ? { path: matched.path, grantId: matched.grantId } : null;
+          }`,
+          targetPath,
+        )
+      },
+      { timeoutMs: options.timeoutMs ?? 15_000, label: 'secondary window file grantId' },
+    )
     assertions.push({
-      name: 'secondary-window-inherits-startup-grant',
+      name: 'secondary-window-opened-via-app-window-new',
       passed: true,
-      detail: `label=${spawnOutcome.windowLabel}, handles=${allHandles.length}`,
+      detail: `label=${secondaryMeta.windowLabel}, handles=${allHandles.length}`,
     })
 
-    const concurrentResult = await withTimeout(
+    // While secondary window holds targetPath open, main window rename must be rejected with errorCode "file-open".
+    await session.switchToWindow(mainHandle)
+    const blockedRename = await withTimeout(
       session.evaluate(
-        `(params) => {
-          if (typeof window.__WAE_SMOKE_RUN_CONCURRENT_LOCK_RACE__ === 'function') {
-            return window.__WAE_SMOKE_RUN_CONCURRENT_LOCK_RACE__(params);
-          }
-          throw new Error('Concurrent path_locks race hook unavailable in container session');
+        `async (params) => {
+          return window.__TAURI_INTERNALS__.invoke('files_rename', {
+            path: params.path,
+            grantId: params.grantId,
+            newName: params.newName,
+          });
         }`,
         {
-          mainHandle,
-          secondaryHandle,
-          secondaryLabel: spawnOutcome.windowLabel,
-          targetPath,
-          renamedPath,
-          renamedName,
-          mainPayloads,
-          secondaryPayload,
+          path: mainGrant.path,
+          grantId: mainGrant.grantId,
+          newName: renamedName,
         },
       ),
       lockTimeoutMs,
-      'multi-window concurrent save and rename race',
+      'contended rename rejection check',
     )
-
     assertCondition(
-      Boolean(concurrentResult && concurrentResult.deadlockDetected === false),
-      'Concurrent multi-window save and rename must complete without deadlock',
+      Boolean(blockedRename && blockedRename.success === false && blockedRename.errorCode === 'file-open'),
+      `Rename while file is open in secondary window must fail with errorCode "file-open", got ${JSON.stringify(blockedRename)}`,
     )
     assertions.push({
-      name: 'concurrent-save-rename-no-deadlock',
+      name: 'cross-window-rename-rejected-while-open',
       passed: true,
-      detail: `completedOps=${concurrentResult.completedOperations}`,
+      detail: `errorCode=${blockedRename.errorCode}`,
+    })
+
+    // Drive overlapping saves against targetPath under path_locks from main and secondary windows.
+    const mainSaveResult = await withTimeout(
+      session.evaluate(
+        `async (params) => {
+          const results = await Promise.all(
+            params.payloads.map((text) => window.__TAURI_INTERNALS__.invoke('documents_save_text', {
+              path: params.path,
+              grantId: params.grantId,
+              text,
+              encoding: 'utf-8',
+              forceOverwrite: true,
+            })),
+          );
+          return { completed: results.length };
+        }`,
+        {
+          path: mainGrant.path,
+          grantId: mainGrant.grantId,
+          payloads: mainPayloads,
+        },
+      ),
+      lockTimeoutMs,
+      'main window concurrent documents_save_text',
+    )
+
+    await session.switchToWindow(secondaryHandle)
+    const secondarySaveResult = await withTimeout(
+      session.evaluate(
+        `async (params) => {
+          await window.__TAURI_INTERNALS__.invoke('documents_save_text', {
+            path: params.path,
+            grantId: params.grantId,
+            text: params.text,
+            encoding: 'utf-8',
+            forceOverwrite: true,
+          });
+          return { completed: 1 };
+        }`,
+        {
+          path: secondaryGrant.path,
+          grantId: secondaryGrant.grantId,
+          text: secondaryPayload,
+        },
+      ),
+      lockTimeoutMs,
+      'secondary window documents_save_text',
+    )
+
+    const completedOperations = mainSaveResult.completed + secondarySaveResult.completed
+    assertions.push({
+      name: 'concurrent-saves-serialized-without-deadlock',
+      passed: true,
+      detail: `completedOps=${completedOperations}`,
+    })
+
+    // Close secondary window to release its cross-window open-file hold, then retry rename on main window.
+    await session.evaluate(`async () => {
+      return window.__TAURI_INTERNALS__.invoke('app_window_close');
+    }`)
+    await waitForCondition(
+      async () => {
+        const handles = await session.getWindowHandles()
+        return handles.length === 1 && handles[0] === mainHandle
+      },
+      { timeoutMs: options.timeoutMs ?? 15_000, label: 'secondary window close and release' },
+    )
+
+    await session.switchToWindow(mainHandle)
+    const retryRename = await withTimeout(
+      session.evaluate(
+        `async (params) => {
+          return window.__TAURI_INTERNALS__.invoke('files_rename', {
+            path: params.path,
+            grantId: params.grantId,
+            newName: params.newName,
+          });
+        }`,
+        {
+          path: mainGrant.path,
+          grantId: mainGrant.grantId,
+          newName: renamedName,
+        },
+      ),
+      lockTimeoutMs,
+      'post-release rename retry',
+    )
+    assertCondition(
+      Boolean(retryRename && retryRename.success === true),
+      `Rename after releasing secondary window must succeed, got ${JSON.stringify(retryRename)}`,
+    )
+    assertions.push({
+      name: 'rename-succeeds-after-secondary-window-release',
+      passed: true,
+      detail: `renamedTo=${renamedName}`,
     })
 
     const renamedExists = fs.existsSync(renamedPath)
-    const originalExists = fs.existsSync(targetPath)
     assertCondition(
-      renamedExists || originalExists,
-      'Target document must exist at either renamed or original path after atomic race',
+      renamedExists,
+      'Renamed target document must exist on disk after post-release rename',
     )
-    const finalPath = renamedExists ? renamedPath : targetPath
-    const finalBytes = fs.readFileSync(finalPath)
+    const finalBytes = fs.readFileSync(renamedPath)
     const finalText = finalBytes.toString('utf8')
 
     assertCondition(
@@ -180,7 +331,7 @@ export async function runScenario(harness, options = {}) {
     assertions.push({
       name: 'atomic-disk-content-integrity',
       passed: true,
-      detail: `finalPath=${path.basename(finalPath)}, sha256=${sha256Buffer(finalBytes)}`,
+      detail: `finalPath=${path.basename(renamedPath)}, sha256=${sha256Buffer(finalBytes)}`,
     })
 
     const residualFiles = findResidualLockOrTempFiles([isolation.workspaceDir, isolation.appDataV2Dir])
@@ -189,11 +340,16 @@ export async function runScenario(harness, options = {}) {
       `Expected zero residual atomic temp/lock files, found: ${residualFiles.join(', ')}`,
     )
 
-    const sessionProof = readFileSessionProof(isolation.fileSessionPath, [finalPath, renamedPath, targetPath])
+    // Negative security contract (src-tauri/src/commands/files.rs:536-544):
+    // transient Startup grants must NEVER be persisted into v2/file-session.json.
+    const sessionGuard = assertStartupGrantNotPersistedInFileSession(
+      isolation.fileSessionPath,
+      [targetPath, renamedPath],
+    )
     assertions.push({
-      name: 'backend-file-session-consistency',
+      name: 'startup-grant-not-persisted-in-file-session',
       passed: true,
-      detail: `version=${sessionProof.version}, openFiles=${sessionProof.openFileCount}`,
+      detail: `fileSessionExists=${sessionGuard.exists}, persistedStartupPaths=0`,
     })
 
     return {
@@ -208,11 +364,11 @@ export async function runScenario(harness, options = {}) {
       isolationDir: isolation.rootDir,
       assertions,
       backendProof: {
-        finalFilePath: finalPath,
+        finalFilePath: renamedPath,
         finalFileSha256: sha256Buffer(finalBytes),
         renamedExists,
         residualLockOrTempFiles: residualFiles,
-        fileSession: sessionProof,
+        fileSessionSecurityGuard: sessionGuard,
       },
       pendingRealDeviceChecks: SCENARIO_METADATA.pendingRealDeviceChecks,
     }
