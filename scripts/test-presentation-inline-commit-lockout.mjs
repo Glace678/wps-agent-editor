@@ -236,7 +236,7 @@ async function testCrossSlideFailedCommitDoesNotLockOutNewSlide() {
     const textarea = harness.getContainer().querySelector('textarea')
     assert.ok(textarea, 'clicking shape on slide 1 must open inline editor instead of being locked out')
     assert.equal(textarea.value, 'Slide 1 original')
-    assert.equal(harness.getField().editKey, '1:s1-shape')
+    assert.equal(harness.getField().editKey, '1:slides/1/nodes/s1-shape#0')
     assert.equal(ops.length, 1, 'clicking shape on slide 1 must not retry failed slide 0 commit')
 
     await harness.unmount()
@@ -388,6 +388,7 @@ async function testCrossSlideSameNodeIdTriggersSlideIndexGuard() {
       type: 'updateNodeText',
       slideIndex: 0,
       nodeId: '2',
+      occurrence: 0,
       text: 'Slide 0 Modified Title',
     })
     // Because slide 0 commit failed while hidden on slide 1, stale state is cleaned up rather than locking slide 1
@@ -400,7 +401,7 @@ async function testCrossSlideSameNodeIdTriggersSlideIndexGuard() {
     const textarea = harness.getContainer().querySelector('textarea')
     assert.ok(textarea, 'slide 1 title should open cleanly after stale slide 0 draft is cleared')
     assert.equal(textarea.value, 'Slide 1 Title')
-    assert.equal(harness.getField().editKey, '1:2')
+    assert.equal(harness.getField().editKey, '1:slides/1/nodes/2#0')
 
     await harness.unmount()
   } finally {
@@ -431,13 +432,13 @@ async function testSwitchingShapesReplacesTextareaDomInstanceViaKey() {
     await harness.clickSlideAt(100, 70)
     const textareaA = harness.getContainer().querySelector('textarea')
     assert.ok(textareaA, 'first shape textarea should mount')
-    assert.equal(harness.getField().editKey, '0:shape-a')
+    assert.equal(harness.getField().editKey, '0:slides/0/nodes/shape-a#0')
 
     // Switch directly to shape-b without editing shape-a (close() + setEdit() in same batch)
     await harness.clickSlideAt(380, 70)
     const textareaB = harness.getContainer().querySelector('textarea')
     assert.ok(textareaB, 'second shape textarea should mount')
-    assert.equal(harness.getField().editKey, '0:shape-b')
+    assert.equal(harness.getField().editKey, '0:slides/0/nodes/shape-b#0')
     assert.equal(textareaB.value, 'Second shape')
     assert.notEqual(textareaB, textareaA, 'switching shapes must remount textarea DOM node via key')
 

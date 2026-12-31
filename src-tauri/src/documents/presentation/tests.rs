@@ -318,6 +318,13 @@ fn wire_shape_accepts_all_frontend_camel_case_operations() {
             "nodeId": "7",
             "text": "updated"
         }),
+        serde_json::json!({
+            "type": "updateNodeText",
+            "slideIndex": 2,
+            "nodeId": "7",
+            "text": "updated",
+            "occurrence": 1
+        }),
         serde_json::json!({ "type": "duplicate", "slideIndex": 2 }),
         serde_json::json!({ "type": "delete", "slideIndex": 2 }),
         serde_json::json!({
@@ -403,6 +410,7 @@ fn inspect_update_text_and_node_text_preserve_unknown_parts_and_relationships() 
                 slide_index: 0,
                 node_id: "3".to_owned(),
                 text: "Node-specific edit".to_owned(),
+                occurrence: None,
             },
         ),
         None,
@@ -1237,6 +1245,7 @@ fn inspect_and_update_preserve_math_tabs_mid_fields_and_sanitize_extra_lines() {
                 slide_index: 0,
                 node_id: "3".to_owned(),
                 text: "Deck 1 Note:".to_owned(),
+                occurrence: None,
             },
         ),
         None,
@@ -2198,6 +2207,7 @@ fn update_node_text_with_duplicate_shape_ids_rewrites_only_target_and_preserves_
                 slide_index: 0,
                 node_id: "2".to_owned(),
                 text: "Alpha Edited".to_owned(),
+                occurrence: None,
             },
         ),
         None,
@@ -2303,4 +2313,150 @@ fn update_notes_with_duplicate_shape_ids_rewrites_only_notes_body() {
     assert_eq!(shapes.len(), 2);
     assert_eq!(shapes[0].text, "Keep Header");
     assert_eq!(shapes[1].text, "Updated Note");
+}
+
+#[test]
+fn update_node_text_targets_duplicate_top_level_shapes_by_occurrence_and_rejects_out_of_bounds() {
+    let base = make_pptx(&[("First", "One"), ("Second", "Two")], b"media");
+    let first_shape_xml = r#"<p:sp><p:nvSpPr><p:cNvPr id="5" name="Box A"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>First Box</a:t></a:r></a:p></p:txBody></p:sp>"#;
+    let second_shape_xml = r#"<p:sp><p:nvSpPr><p:cNvPr id="5" name="Box B"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Second Box</a:t></a:r></a:p></p:txBody></p:sp>"#;
+    let slide1_dup = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld xmlns:p="{P_NS}" xmlns:a="{A_NS}" xmlns:r="{R_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>{first_shape_xml}{second_shape_xml}</p:spTree></p:cSld></p:sld>"#
+    );
+    let mut pkg = Package::open(&base).unwrap();
+    pkg.set_part("ppt/slides/slide1.xml".to_owned(), slide1_dup.into_bytes());
+    let input = pkg.finish().unwrap();
+    let original_slide2 = read_zip_part(&input, "ppt/slides/slide2.xml");
+
+    // occurrence = 0 updates only the first shape, leaving the second shape XML and slide2 untouched.
+    let edited_first = edit(
+        request(
+            input.clone(),
+            PresentationEditOperation::UpdateNodeText {
+                slide_index: 0,
+                node_id: "5".to_owned(),
+                text: "First Updated".to_owned(),
+                occurrence: Some(0),
+            },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    let slide1_after_first = read_zip_part(&edited_first, "ppt/slides/slide1.xml");
+    let slide1_after_first_str = std::str::from_utf8(&slide1_after_first).unwrap();
+    assert!(slide1_after_first_str.contains(second_shape_xml));
+    let shapes_after_first = parse_shapes(&slide1_after_first).unwrap();
+    assert_eq!(shapes_after_first.len(), 2);
+    assert_eq!(shapes_after_first[0].text, "First Updated");
+    assert_eq!(shapes_after_first[1].text, "Second Box");
+    assert_eq!(
+        read_zip_part(&edited_first, "ppt/slides/slide2.xml"),
+        original_slide2
+    );
+
+    // occurrence = 1 updates only the second shape, leaving the first shape XML and slide2 untouched.
+    let edited_second = edit(
+        request(
+            input.clone(),
+            PresentationEditOperation::UpdateNodeText {
+                slide_index: 0,
+                node_id: "5".to_owned(),
+                text: "Second Updated".to_owned(),
+                occurrence: Some(1),
+            },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+    let slide1_after_second = read_zip_part(&edited_second, "ppt/slides/slide1.xml");
+    let slide1_after_second_str = std::str::from_utf8(&slide1_after_second).unwrap();
+    assert!(slide1_after_second_str.contains(first_shape_xml));
+    let shapes_after_second = parse_shapes(&slide1_after_second).unwrap();
+    assert_eq!(shapes_after_second.len(), 2);
+    assert_eq!(shapes_after_second[0].text, "First Box");
+    assert_eq!(shapes_after_second[1].text, "Second Updated");
+    assert_eq!(
+        read_zip_part(&edited_second, "ppt/slides/slide2.xml"),
+        original_slide2
+    );
+
+    // Out-of-bounds occurrence returns explicit PRESENTATION_NODE_NOT_FOUND.
+    let err = edit(
+        request(
+            input,
+            PresentationEditOperation::UpdateNodeText {
+                slide_index: 0,
+                node_id: "5".to_owned(),
+                text: "Out of bounds".to_owned(),
+                occurrence: Some(2),
+            },
+        ),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::PRESENTATION_NODE_NOT_FOUND);
+}
+
+#[test]
+fn update_node_text_ignores_grouped_same_id_non_text_shape_before_top_level_text_shape() {
+    let base = make_pptx(&[("Title", "Body")], b"media");
+    let grouped_xml = r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="10" name="Group 1"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="6" name="Grouped Non-Text"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp><p:grpSp><p:nvGrpSpPr><p:cNvPr id="11" name="Nested Group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="6" name="Nested Non-Text"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp></p:grpSp></p:grpSp>"#;
+    let slide1_grouped = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld xmlns:p="{P_NS}" xmlns:a="{A_NS}" xmlns:r="{R_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>{grouped_xml}<p:sp><p:nvSpPr><p:cNvPr id="6" name="Top-Level Text"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Top Level Original</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+    );
+    let mut pkg = Package::open(&base).unwrap();
+    pkg.set_part(
+        "ppt/slides/slide1.xml".to_owned(),
+        slide1_grouped.into_bytes(),
+    );
+    let input = pkg.finish().unwrap();
+
+    let edited = edit(
+        request(
+            input.clone(),
+            PresentationEditOperation::UpdateNodeText {
+                slide_index: 0,
+                node_id: "6".to_owned(),
+                text: "Top Level Updated".to_owned(),
+                occurrence: None,
+            },
+        ),
+        None,
+    )
+    .unwrap()
+    .data
+    .unwrap();
+
+    let updated_slide1 = read_zip_part(&edited, "ppt/slides/slide1.xml");
+    let updated_slide1_str = std::str::from_utf8(&updated_slide1).unwrap();
+    assert!(updated_slide1_str.contains(grouped_xml));
+    let shapes = parse_shapes(&updated_slide1).unwrap();
+    assert_eq!(shapes.len(), 3);
+    assert!(!shapes[0].is_top_level);
+    assert!(!shapes[0].has_text_body);
+    assert!(!shapes[1].is_top_level);
+    assert!(!shapes[1].has_text_body);
+    assert!(shapes[2].is_top_level);
+    assert!(shapes[2].has_text_body);
+    assert_eq!(shapes[2].text, "Top Level Updated");
+
+    // Only one top-level shape has id="6", so occurrence = 1 must return PRESENTATION_NODE_NOT_FOUND.
+    let err = edit(
+        request(
+            input,
+            PresentationEditOperation::UpdateNodeText {
+                slide_index: 0,
+                node_id: "6".to_owned(),
+                text: "Should Fail".to_owned(),
+                occurrence: Some(1),
+            },
+        ),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, crate::error::codes::PRESENTATION_NODE_NOT_FOUND);
 }

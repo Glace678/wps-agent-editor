@@ -872,6 +872,8 @@ await (async function editableTextOnSlideKeepsNormalShapeSharingFooterId() {
     assert.equal(rows.length, 1)
     assert.equal(rows[0].nodeId, '2')
     assert.equal(rows[0].text, 'Editable Body')
+    assert.equal(rows[0].occurrence, 1)
+    assert.equal(rows[0].instanceKey, 'slides/0/nodes/2#1')
   } finally {
     for (const [k, desc] of prior) {
       if (desc) Object.defineProperty(globalThis, k, desc)

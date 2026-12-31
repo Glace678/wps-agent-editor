@@ -636,6 +636,7 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
     let mut shapes = Vec::new();
     let mut next_shape_index = 0_usize;
     let mut current: Option<ShapeInfo> = None;
+    let mut group_depth = 0_usize;
     let mut shape_depth = 0_usize;
     let mut in_text_body = false;
     let mut paragraph_depth = 0_usize;
@@ -670,6 +671,11 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
                     continue;
                 }
                 if namespace == CapturedNamespace::Presentation
+                    && name == b"grpSp"
+                    && current.is_none()
+                {
+                    group_depth += 1;
+                } else if namespace == CapturedNamespace::Presentation
                     && name == b"sp"
                     && current.is_none()
                 {
@@ -681,6 +687,7 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
                         placeholder_type: None,
                         text: String::new(),
                         has_text_body: false,
+                        is_top_level: group_depth == 0,
                     });
                     shape_depth = 1;
                     in_text_body = false;
@@ -803,6 +810,8 @@ pub(super) fn parse_shapes(xml: &[u8]) -> AppResult<Vec<ShapeInfo>> {
                             shapes.push(shape);
                         }
                     }
+                } else if namespace == CapturedNamespace::Presentation && name == b"grpSp" {
+                    group_depth = group_depth.saturating_sub(1);
                 }
             }
             Event::Eof => break,
