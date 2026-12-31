@@ -1782,6 +1782,183 @@ function buildInlineObstacleRejection(
   return base
 }
 
+interface CrossMarkBoundarySegment {
+  text: string
+  from: number
+  to: number
+  marks: string[]
+}
+
+interface CrossMarkBoundaryInfo {
+  markTypes: string[]
+  segments: CrossMarkBoundarySegment[]
+}
+
+function extractMarkName(mark: any): string {
+  if (!mark) return ''
+  if (typeof mark === 'string') return mark
+  if (typeof mark.type === 'string') return mark.type
+  if (typeof mark.type?.name === 'string') return mark.type.name
+  if (typeof mark.name === 'string') return mark.name
+  return ''
+}
+
+function canonicalizeMarkAttrValue(value: unknown, seen: WeakSet<object>): string {
+  if (value === null) return 'null'
+  if (value === undefined) return 'undefined'
+  const kind = typeof value
+  if (kind === 'string' || kind === 'number' || kind === 'boolean') {
+    return JSON.stringify(value)
+  }
+  if (kind === 'bigint') {
+    return JSON.stringify(value.toString())
+  }
+  if (kind !== 'object') {
+    return JSON.stringify(String(value))
+  }
+  const obj = value as object
+  if (seen.has(obj)) {
+    return '"[Circular]"'
+  }
+  seen.add(obj)
+  try {
+    if (Array.isArray(obj)) {
+      return `[${obj.map((item) => canonicalizeMarkAttrValue(item, seen)).join(',')}]`
+    }
+    const entries = Object.entries(obj as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b))
+    if (entries.length === 0) {
+      return '{}'
+    }
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalizeMarkAttrValue(v, seen)}`).join(',')}}`
+  } finally {
+    seen.delete(obj)
+  }
+}
+
+function normalizeMarkSignature(mark: unknown): { name: string; signature: string } | null {
+  const name = extractMarkName(mark)
+  if (!name) return null
+  const rawAttrs = mark && typeof mark === 'object' && 'attrs' in (mark as Record<string, unknown>)
+    ? (mark as { attrs?: unknown }).attrs
+    : undefined
+  const seen = new WeakSet<object>()
+  const attrSig = rawAttrs !== undefined && rawAttrs !== null
+    ? canonicalizeMarkAttrValue(rawAttrs, seen)
+    : '{}'
+  return {
+    name,
+    signature: attrSig === '{}' ? name : `${name}:${attrSig}`,
+  }
+}
+
+function buildRunMarkSignature(marks: readonly unknown[]): { signature: string; markNames: string[] } {
+  if (!Array.isArray(marks) || marks.length === 0) {
+    return { signature: '', markNames: [] }
+  }
+  const normalized: Array<{ name: string; signature: string }> = []
+  for (const mark of marks) {
+    const entry = normalizeMarkSignature(mark)
+    if (entry) {
+      normalized.push(entry)
+    }
+  }
+  if (normalized.length === 0) {
+    return { signature: '', markNames: [] }
+  }
+  normalized.sort((a, b) => a.signature.localeCompare(b.signature))
+  const uniqueSigs = [...new Set(normalized.map((item) => item.signature))]
+  const uniqueNames = [...new Set(normalized.map((item) => item.name))].sort()
+  return {
+    signature: JSON.stringify(uniqueSigs),
+    markNames: uniqueNames,
+  }
+}
+
+function detectCrossMarkBoundary(
+  runs: readonly WordRunSpan[],
+  targetFrom: number,
+  targetTo: number,
+): CrossMarkBoundaryInfo | null {
+  if (targetFrom >= targetTo || runs.length < 2) {
+    return null
+  }
+  const overlappingRuns = runs.filter((r) => r.from < targetTo && r.to > targetFrom)
+  if (overlappingRuns.length < 2) {
+    return null
+  }
+
+  const runSignatures = overlappingRuns.map((run) => ({
+    run,
+    ...buildRunMarkSignature(run.marks),
+  }))
+  const firstSignature = runSignatures[0].signature
+  if (!runSignatures.some((entry) => entry.signature !== firstSignature)) {
+    return null
+  }
+
+  const markTypeSet = new Set<string>()
+  const segments: CrossMarkBoundarySegment[] = []
+  let prevSignature: string | null = null
+
+  for (const entry of runSignatures) {
+    for (const name of entry.markNames) {
+      markTypeSet.add(name)
+    }
+    const segFrom = Math.max(entry.run.from, targetFrom)
+    const segTo = Math.min(entry.run.to, targetTo)
+    const sliceStart = Math.max(0, segFrom - entry.run.from)
+    const sliceEnd = Math.min(entry.run.text.length, segTo - entry.run.from)
+    const clippedText = entry.run.text.slice(sliceStart, sliceEnd)
+
+    if (prevSignature === entry.signature && segments.length > 0) {
+      const prev = segments[segments.length - 1]
+      prev.text += clippedText
+      prev.to = segTo
+    } else {
+      segments.push({
+        text: clippedText,
+        from: segFrom,
+        to: segTo,
+        marks: entry.markNames,
+      })
+      prevSignature = entry.signature
+    }
+  }
+
+  return {
+    markTypes: [...markTypeSet].sort(),
+    segments,
+  }
+}
+
+function buildCrossMarkBoundaryRejection(
+  blockIndex: number | undefined,
+  boundary: CrossMarkBoundaryInfo,
+): DocumentOperationResult {
+  const markTypesLabel = boundary.markTypes.length > 0
+    ? boundary.markTypes.join(', ')
+    : 'styled'
+  const segmentHints = boundary.segments
+    .map((seg) => {
+      const kindLabel = seg.marks.length > 0 ? seg.marks.join('+') : 'plain'
+      const preview = seg.text.length > 60 ? `${seg.text.slice(0, 57)}...` : seg.text
+      return `[${kindLabel}] "${preview}"`
+    })
+    .join(' | ')
+  return {
+    success: false,
+    changed: false,
+    replaced: 0,
+    errorCode: 'CROSS_MARK_BOUNDARY',
+    error: `CROSS_MARK_BOUNDARY: Cannot replaceText across differing text mark boundary (${markTypesLabel}). Split into separate single-side replaceText calls for each styled/plain segment: ${segmentHints}.`,
+    blockIndex,
+    markTypes: boundary.markTypes,
+    boundarySegments: boundary.segments,
+  }
+}
+
 interface PlannedReplacement {
   match: TextMatchCandidate
   targetFrom: number
@@ -1793,7 +1970,11 @@ interface PlannedReplacement {
 function planMarkPreservingReplacement(
   match: TextMatchCandidate,
   replaceText: string,
-): { plan?: PlannedReplacement; blockedObstacles?: WordInlineObstacle[] } {
+): {
+  plan?: PlannedReplacement
+  blockedObstacles?: WordInlineObstacle[]
+  blockedMarkBoundary?: CrossMarkBoundaryInfo
+} {
   // When the matched span crosses multiple runs, trim whole unchanged prefix
   // and suffix runs so untouched styled runs keep their exact marks intact
   // and single-side edits next to an inline obstacle stay on one side.
@@ -1856,6 +2037,11 @@ function planMarkPreservingReplacement(
   const overlapping = findOverlappingInlineObstacles(match.obstacles, targetFrom, targetTo)
   if (overlapping.length > 0) {
     return { blockedObstacles: overlapping }
+  }
+
+  const blockedMarkBoundary = detectCrossMarkBoundary(match.runs, targetFrom, targetTo)
+  if (blockedMarkBoundary) {
+    return { blockedMarkBoundary }
   }
 
   return {
@@ -1981,12 +2167,15 @@ export function replaceWordTextEnhanced(
     selected = [anchored[0]]
   }
 
-  // Validate all selected matches against inline obstacles before mutating the transaction.
+  // Validate all selected matches against inline obstacles and cross-mark boundaries before mutating the transaction.
   const plannedReplacements: PlannedReplacement[] = []
   for (const match of [...selected].sort((a, b) => b.from - a.from)) {
     const planned = planMarkPreservingReplacement(match, replace)
     if (planned.blockedObstacles) {
       return buildInlineObstacleRejection('replaceText', match.blockIndex, planned.blockedObstacles)
+    }
+    if (planned.blockedMarkBoundary) {
+      return buildCrossMarkBoundaryRejection(match.blockIndex, planned.blockedMarkBoundary)
     }
     if (planned.plan) {
       plannedReplacements.push(planned.plan)
@@ -2217,12 +2406,7 @@ function appendMappedSelectionRestoreToChain(
 }
 
 function markMatchesName(mark: any, markName: string): boolean {
-  if (!mark) return false
-  if (typeof mark === 'string') return mark === markName
-  if (typeof mark.type === 'string') return mark.type === markName
-  if (typeof mark.type?.name === 'string') return mark.type.name === markName
-  if (typeof mark.name === 'string') return mark.name === markName
-  return false
+  return extractMarkName(mark) === markName
 }
 
 function isMarkActiveInRange(

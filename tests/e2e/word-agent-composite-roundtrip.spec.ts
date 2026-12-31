@@ -445,3 +445,314 @@ test('Word agent ops protect atom/inline obstacles, detect SuperDoc headings/lis
   expect(docXml).toContain('AnchorBefore')
   expect(docXml).toContain('AnchorAfter')
 })
+
+async function createMarkBoundaryGuardDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`,
+  )
+
+  zip.folder('_rels')?.file(
+    '.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`,
+  )
+
+  zip.folder('word')?.folder('_rels')?.file(
+    'document.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+      <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/clause-a" TargetMode="External"/>
+      <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/clause-b" TargetMode="External"/>
+    </Relationships>`,
+  )
+
+  zip.folder('word')?.file(
+    'styles.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+      <w:style w:type="character" w:styleId="AccentChar">
+        <w:name w:val="Accent Char"/>
+        <w:rPr><w:b/><w:color w:val="1D4ED8"/></w:rPr>
+      </w:style>
+    </w:styles>`,
+  )
+
+  const bodyXml = `
+    <w:p>
+      <w:r><w:t xml:space="preserve">PlainPrefix </w:t></w:r>
+      <w:hyperlink r:id="rId2" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+        <w:r><w:t>HyperlinkRight</w:t></w:r>
+      </w:hyperlink>
+    </w:p>
+    <w:p>
+      <w:hyperlink r:id="rId3" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+        <w:r><w:t>HyperlinkLeft</w:t></w:r>
+      </w:hyperlink>
+      <w:r><w:t xml:space="preserve"> PlainSuffix</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t xml:space="preserve">PlainBeforeAccent </w:t></w:r>
+      <w:r><w:rPr><w:rStyle w:val="AccentChar"/></w:rPr><w:t>AccentRight</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:rPr><w:rStyle w:val="AccentChar"/></w:rPr><w:t>AccentLeft</w:t></w:r>
+      <w:r><w:t xml:space="preserve"> PlainAfterAccent</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>SiblingControlParagraph Unchanged</w:t></w:r>
+    </w:p>
+    <w:sectPr>
+      <w:pgSz w:w="12240" w:h="15840"/>
+      <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+    </w:sectPr>
+  `
+
+  zip.folder('word')?.file(
+    'document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document
+      xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+      xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <w:body>${bodyXml}</w:body>
+    </w:document>`,
+  )
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
+test('Word replaceText rejects bidirectional hyperlink/rStyle cross-mark edits and preserves OOXML on split edits and reopen', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const docxBytes = await createMarkBoundaryGuardDocx()
+  await installCompositeWordMock(page, docxBytes)
+  await page.setViewportSize({ width: 1366, height: 900 })
+  await page.goto('/')
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(800)
+
+  const bridgeUrl = await page.evaluate(() => {
+    const names = performance.getEntriesByType('resource').map((entry) => entry.name)
+    const found = names.find((name) => name.includes('lightweight-office/agent/document-bridge.ts'))
+    if (!found) {
+      throw new Error('Could not resolve document-bridge.ts module URL')
+    }
+    return found
+  })
+
+  await expect.poll(() => page.evaluate(async (url) => {
+    const { documentBridge } = await import(url) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    return documentBridge.getState().kind
+  }, bridgeUrl)).toBe('word')
+
+  // Phase 1: All 4 bidirectional cross-mark edits must be rejected with zero mutation.
+  const crossResults = await page.evaluate(async (url) => {
+    const { documentBridge } = await import(url) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    const runId = 'mark-boundary-guard-phase1'
+    documentBridge.beginRun(runId, '/mock/composite-roundtrip.docx')
+    try {
+      const beforeRead = await documentBridge.execute({ action: 'readDocument', runId }) as Record<string, unknown>
+
+      const plainToLink = await documentBridge.execute({
+        action: 'replaceText',
+        runId,
+        search: 'PlainPrefix HyperlinkRight',
+        replace: 'BrokenPrefix BrokenLinkRight',
+      }) as Record<string, unknown>
+
+      const linkToPlain = await documentBridge.execute({
+        action: 'replaceText',
+        runId,
+        search: 'HyperlinkLeft PlainSuffix',
+        replace: 'BrokenLinkLeft BrokenSuffix',
+      }) as Record<string, unknown>
+
+      const plainToAccent = await documentBridge.execute({
+        action: 'replaceText',
+        runId,
+        search: 'PlainBeforeAccent AccentRight',
+        replace: 'BrokenBeforeAccent BrokenStyleRight',
+      }) as Record<string, unknown>
+
+      const accentToPlain = await documentBridge.execute({
+        action: 'replaceText',
+        runId,
+        search: 'AccentLeft PlainAfterAccent',
+        replace: 'BrokenStyleLeft BrokenAfterAccent',
+      }) as Record<string, unknown>
+
+      const afterRejectedRead = await documentBridge.execute({ action: 'readDocument', runId }) as Record<string, unknown>
+
+      return {
+        beforeRead,
+        plainToLink,
+        linkToPlain,
+        plainToAccent,
+        accentToPlain,
+        afterRejectedRead,
+      }
+    } finally {
+      documentBridge.endRun(runId)
+    }
+  }, bridgeUrl)
+
+  for (const res of [
+    crossResults.plainToLink,
+    crossResults.linkToPlain,
+    crossResults.plainToAccent,
+    crossResults.accentToPlain,
+  ]) {
+    expect(res.success).toBe(false)
+    expect(res.changed).toBe(false)
+    expect(res.replaced).toBe(0)
+    expect(res.errorCode).toBe('CROSS_MARK_BOUNDARY')
+    expect(String(res.error ?? '')).toMatch(/^CROSS_MARK_BOUNDARY:/)
+    expect(Array.isArray(res.boundarySegments)).toBe(true)
+  }
+  // Document text must remain 100% identical after all 4 rejected cross-boundary calls.
+  expect(crossResults.afterRejectedRead.content).toBe(crossResults.beforeRead.content)
+
+  // Export before split edits and verify OOXML is untouched.
+  await page.keyboard.press('Control+s')
+  await page.waitForTimeout(1200)
+  const writesAfterReject = await page.evaluate(() => {
+    return (window as unknown as { __WAE_SAVED_WRITES__: number[][] }).__WAE_SAVED_WRITES__
+  })
+  expect(writesAfterReject.length).toBeGreaterThanOrEqual(1)
+  const rejectZip = await JSZip.loadAsync(Uint8Array.from(writesAfterReject[writesAfterReject.length - 1]))
+  const rejectDocXml = await rejectZip.file('word/document.xml')?.async('string') ?? ''
+  expect(rejectDocXml).toContain('w:hyperlink')
+  expect(rejectDocXml).toContain('HyperlinkRight')
+  expect(rejectDocXml).toContain('HyperlinkLeft')
+  expect(rejectDocXml).toContain('AccentChar')
+  expect(rejectDocXml).toContain('AccentRight')
+  expect(rejectDocXml).toContain('AccentLeft')
+  expect(rejectDocXml).toContain('SiblingControlParagraph Unchanged')
+  expect(rejectDocXml).not.toContain('BrokenPrefix')
+  expect(rejectDocXml).not.toContain('BrokenAccentRight')
+
+  // Phase 2: Split into single-side edits (with opposite-side unchanged context) -> must succeed and preserve OOXML.
+  const splitResults = await page.evaluate(async (url) => {
+    const { documentBridge } = await import(url) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    const runId = 'mark-boundary-guard-phase2'
+    documentBridge.beginRun(runId, '/mock/composite-roundtrip.docx')
+    try {
+      const editPlainSide = await documentBridge.execute({
+        action: 'replaceText',
+        runId,
+        search: 'PlainPrefix HyperlinkRight',
+        replace: 'CleanPrefix HyperlinkRight',
+      }) as Record<string, unknown>
+
+      const editLinkSide = await documentBridge.execute({
+        action: 'replaceText',
+        runId,
+        search: 'CleanPrefix HyperlinkRight',
+        replace: 'CleanPrefix HyperlinkRightV2',
+      }) as Record<string, unknown>
+
+      const editAccentSide = await documentBridge.execute({
+        action: 'replaceText',
+        runId,
+        search: 'PlainBeforeAccent AccentRight',
+        replace: 'PlainBeforeAccent AccentRightV2',
+      }) as Record<string, unknown>
+
+      return { editPlainSide, editLinkSide, editAccentSide }
+    } finally {
+      documentBridge.endRun(runId)
+    }
+  }, bridgeUrl)
+
+  expect(splitResults.editPlainSide.success).toBe(true)
+  expect(splitResults.editLinkSide.success).toBe(true)
+  expect(splitResults.editAccentSide.success).toBe(true)
+
+  if (process.env.WAE_MARK_BOUNDARY_SCREENSHOT_PATH) {
+    await page.locator('.superdoc-page').first().screenshot({
+      path: process.env.WAE_MARK_BOUNDARY_SCREENSHOT_PATH,
+    })
+  }
+
+  // Save after split edits and verify OOXML structure + reopen in a fresh page.
+  const prevWriteCount = writesAfterReject.length
+  await page.keyboard.press('Control+s')
+  await expect.poll(async () => {
+    const writes = await page.evaluate(() => {
+      return (window as unknown as { __WAE_SAVED_WRITES__: number[][] }).__WAE_SAVED_WRITES__.length
+    })
+    return writes
+  }, { timeout: 10_000 }).toBeGreaterThan(prevWriteCount)
+
+  const savedAfterSplit = await page.evaluate(() => {
+    const writes = (window as unknown as { __WAE_SAVED_WRITES__: number[][] }).__WAE_SAVED_WRITES__
+    return writes[writes.length - 1]
+  })
+  const savedBytes = Uint8Array.from(savedAfterSplit)
+  const splitZip = await JSZip.loadAsync(savedBytes)
+  const splitDocXml = await splitZip.file('word/document.xml')?.async('string') ?? ''
+  expect(splitDocXml).toMatch(/<w:hyperlink\b[^>]*>[\s\S]*?HyperlinkRightV2[\s\S]*?<\/w:hyperlink>/)
+  expect(splitDocXml).toMatch(/<w:hyperlink\b[^>]*>[\s\S]*?HyperlinkLeft[\s\S]*?<\/w:hyperlink>/)
+  expect(splitDocXml).toContain('CleanPrefix')
+  expect(splitDocXml).toContain('AccentChar')
+  expect(splitDocXml).toContain('AccentRightV2')
+  expect(splitDocXml).toContain('SiblingControlParagraph Unchanged')
+
+  // Reopen the exported DOCX in a fresh page to verify full roundtrip fidelity.
+  const reopenPage = await page.context().newPage()
+  try {
+    await installCompositeWordMock(reopenPage, savedBytes)
+    await reopenPage.setViewportSize({ width: 1366, height: 900 })
+    await reopenPage.goto('/')
+    await reopenPage.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+    await reopenPage.waitForTimeout(800)
+
+    const reopenBridgeUrl = await reopenPage.evaluate(() => {
+      const names = performance.getEntriesByType('resource').map((entry) => entry.name)
+      const found = names.find((name) => name.includes('lightweight-office/agent/document-bridge.ts'))
+      if (!found) {
+        throw new Error('Could not resolve document-bridge.ts module URL on reopen')
+      }
+      return found
+    })
+
+    await expect.poll(() => reopenPage.evaluate(async (url) => {
+      const { documentBridge } = await import(url) as typeof import('../../src/lightweight-office/agent/document-bridge')
+      return documentBridge.getState().kind
+    }, reopenBridgeUrl)).toBe('word')
+
+    const reopenedRead = await reopenPage.evaluate(async (url) => {
+      const { documentBridge } = await import(url) as typeof import('../../src/lightweight-office/agent/document-bridge')
+      const runId = 'mark-boundary-guard-reopen'
+      documentBridge.beginRun(runId, '/mock/composite-roundtrip.docx')
+      try {
+        return await documentBridge.execute({ action: 'readDocument', runId }) as Record<string, unknown>
+      } finally {
+        documentBridge.endRun(runId)
+      }
+    }, reopenBridgeUrl)
+
+    const reopenedContent = String(reopenedRead.content ?? '')
+    expect(reopenedContent).toContain('CleanPrefix HyperlinkRightV2')
+    expect(reopenedContent).toContain('HyperlinkLeft PlainSuffix')
+    expect(reopenedContent).toContain('PlainBeforeAccent AccentRightV2')
+    expect(reopenedContent).toContain('AccentLeft PlainAfterAccent')
+    expect(reopenedContent).toContain('SiblingControlParagraph Unchanged')
+  } finally {
+    await reopenPage.close()
+  }
+})

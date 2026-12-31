@@ -1928,4 +1928,273 @@ const makeLeaf = (name: string, nodeSize = 1): MockBlockNode => ({
   assert.match(capped.content, /Truncated fallback Word text/)
 }
 
+// 21. Cross-mark boundary guard in replaceWordTextEnhanced: bidirectional rejection, attr diffs, single-side trim, same-mark multi-run, and all:true atomicity.
+{
+  const linkSpecA = {
+    type: { name: 'link' },
+    attrs: { href: 'https://example.com/spec-a', target: '_blank' },
+  } as unknown as { type: string }
+  const linkSpecASameDifferentKeyOrder = {
+    type: { name: 'link' },
+    attrs: { target: '_blank', href: 'https://example.com/spec-a', rel: undefined },
+  } as unknown as { type: string }
+  const linkSpecB = {
+    type: { name: 'link' },
+    attrs: { href: 'https://example.com/spec-b', target: '_blank' },
+  } as unknown as { type: string }
+  const accentCharMark = {
+    type: { name: 'runProperties' },
+    attrs: { rStyle: 'AccentChar', color: '1D4ED8' },
+  } as unknown as { type: string }
+  const accentCharSameDifferentKeyOrder = {
+    type: { name: 'runProperties' },
+    attrs: { color: '1D4ED8', rStyle: 'AccentChar' },
+  } as unknown as { type: string }
+  const quoteCharMark = {
+    type: { name: 'runProperties' },
+    attrs: { rStyle: 'QuoteChar', color: '6B7280' },
+  } as unknown as { type: string }
+
+  const p1PlainPlusLink = makeContainer(
+    'paragraph',
+    [makeText('PlainLeft '), makeText('SpecLink', [linkSpecA])],
+    {},
+    true,
+  )
+  const p2LinkPlusPlain = makeContainer(
+    'paragraph',
+    [makeText('LeadLink', [linkSpecA]), makeText(' PlainRight')],
+    {},
+    true,
+  )
+  const p3PlainPlusAccent = makeContainer(
+    'paragraph',
+    [makeText('PrefixPlain '), makeText('AccentTerm', [accentCharMark])],
+    {},
+    true,
+  )
+  const p4AccentPlusPlain = makeContainer(
+    'paragraph',
+    [makeText('AccentLead', [accentCharMark]), makeText(' SuffixPlain')],
+    {},
+    true,
+  )
+  const p5DiffAttrs = makeContainer(
+    'paragraph',
+    [
+      makeText('LinkOne', [linkSpecA]),
+      makeText('LinkTwo', [linkSpecB]),
+      makeText(' '),
+      makeText('StyleOne', [accentCharMark]),
+      makeText('StyleTwo', [quoteCharMark]),
+    ],
+    {},
+    true,
+  )
+  const p6SameMarksSplitRuns = makeContainer(
+    'paragraph',
+    [
+      makeText('Split', [linkSpecA, accentCharMark]),
+      makeText('Anchor', [accentCharSameDifferentKeyOrder, linkSpecASameDifferentKeyOrder]),
+    ],
+    {},
+    true,
+  )
+  const p7AtomicSafe = makeContainer(
+    'paragraph',
+    [makeText('SharedToken safe')],
+    {},
+    true,
+  )
+  const p8AtomicCross = makeContainer(
+    'paragraph',
+    [makeText('Shared'), makeText('Token', [linkSpecA]), makeText(' cross')],
+    {},
+    true,
+  )
+
+  const markBoundaryDoc = makeDoc([
+    p1PlainPlusLink,
+    p2LinkPlusPlain,
+    p3PlainPlusAccent,
+    p4AccentPlusPlain,
+    p5DiffAttrs,
+    p6SameMarksSplitRuns,
+    p7AtomicSafe,
+    p8AtomicCross,
+  ])
+
+  const replaceWithCalls: Array<[number, number, string, readonly unknown[]]> = []
+  const insertTextCalls: Array<[string, number, number]> = []
+  let dispatchCount = 0
+
+  const markBoundaryEditor = {
+    state: {
+      doc: markBoundaryDoc,
+      selection: { from: 1, to: 1 },
+      schema: {
+        text(text: string, marks: readonly unknown[]) {
+          return { text, marks }
+        },
+      },
+      tr: {
+        setMeta() { return this },
+        replaceWith(from: number, to: number, node: { text: string; marks: readonly unknown[] }) {
+          replaceWithCalls.push([from, to, node.text, node.marks])
+          return this
+        },
+        insertText(text: string, from: number, to: number) {
+          insertTextCalls.push([text, from, to])
+          return this
+        },
+      },
+    },
+    view: {
+      dispatch() {
+        dispatchCount += 1
+      },
+    },
+  }
+
+  // 21a. All 4 bidirectional both-side cross-mark edits must be rejected before transaction dispatch.
+  const crossCases: Array<{
+    label: string
+    search: string
+    replace: string
+    expectedBlock: number
+    expectedMarkType: string
+  }> = [
+    {
+      label: 'plain + hyperlink',
+      search: 'PlainLeft SpecLink',
+      replace: 'EditedLeft EditedLink',
+      expectedBlock: 1,
+      expectedMarkType: 'link',
+    },
+    {
+      label: 'hyperlink + plain',
+      search: 'LeadLink PlainRight',
+      replace: 'EditedLead EditedRight',
+      expectedBlock: 2,
+      expectedMarkType: 'link',
+    },
+    {
+      label: 'plain + AccentChar',
+      search: 'PrefixPlain AccentTerm',
+      replace: 'EditedPrefix EditedTerm',
+      expectedBlock: 3,
+      expectedMarkType: 'runProperties',
+    },
+    {
+      label: 'AccentChar + plain',
+      search: 'AccentLead SuffixPlain',
+      replace: 'EditedAccent EditedSuffix',
+      expectedBlock: 4,
+      expectedMarkType: 'runProperties',
+    },
+  ]
+
+  for (const tc of crossCases) {
+    const res = replaceWordTextEnhanced(markBoundaryEditor, {
+      action: 'replaceText',
+      search: tc.search,
+      replace: tc.replace,
+    }) as {
+      success: boolean
+      changed?: boolean
+      replaced?: number
+      errorCode?: string
+      error?: string
+      blockIndex?: number
+      markTypes?: string[]
+      boundarySegments?: Array<{ text: string; marks: string[] }>
+    }
+    assert.equal(res.success, false, `${tc.label}: expected success=false`)
+    assert.equal(res.changed, false, `${tc.label}: expected changed=false`)
+    assert.equal(res.replaced, 0, `${tc.label}: expected replaced=0`)
+    assert.equal(res.errorCode, 'CROSS_MARK_BOUNDARY', `${tc.label}: expected errorCode=CROSS_MARK_BOUNDARY`)
+    assert.match(res.error ?? '', /^CROSS_MARK_BOUNDARY:/, `${tc.label}: expected CROSS_MARK_BOUNDARY error prefix`)
+    assert.equal(res.blockIndex, tc.expectedBlock, `${tc.label}: expected blockIndex=${tc.expectedBlock}`)
+    assert.ok(res.markTypes?.includes(tc.expectedMarkType), `${tc.label}: expected markTypes to include ${tc.expectedMarkType}`)
+    assert.equal(res.boundarySegments?.length, 2, `${tc.label}: expected 2 split boundarySegments`)
+  }
+  assert.equal(dispatchCount, 0, 'bidirectional cross-mark rejections must not dispatch any transaction')
+
+  // 21b. Differing attrs on same mark type (different link href / different rStyle) must also be rejected.
+  const diffLinkRes = replaceWordTextEnhanced(markBoundaryEditor, {
+    action: 'replaceText',
+    search: 'LinkOneLinkTwo',
+    replace: 'NewOneNewTwo',
+  }) as { success: boolean; changed?: boolean; replaced?: number; errorCode?: string; markTypes?: string[] }
+  assert.equal(diffLinkRes.success, false)
+  assert.equal(diffLinkRes.changed, false)
+  assert.equal(diffLinkRes.replaced, 0)
+  assert.equal(diffLinkRes.errorCode, 'CROSS_MARK_BOUNDARY')
+  assert.deepEqual(diffLinkRes.markTypes, ['link'])
+
+  const diffStyleRes = replaceWordTextEnhanced(markBoundaryEditor, {
+    action: 'replaceText',
+    search: 'StyleOneStyleTwo',
+    replace: 'NewStyleANewStyleB',
+  }) as { success: boolean; changed?: boolean; replaced?: number; errorCode?: string; markTypes?: string[] }
+  assert.equal(diffStyleRes.success, false)
+  assert.equal(diffStyleRes.changed, false)
+  assert.equal(diffStyleRes.replaced, 0)
+  assert.equal(diffStyleRes.errorCode, 'CROSS_MARK_BOUNDARY')
+  assert.deepEqual(diffStyleRes.markTypes, ['runProperties'])
+  assert.equal(dispatchCount, 0)
+
+  // 21c. Single-side edits carrying opposite-side unchanged context must trim and succeed.
+  const singlePlainSide = replaceWordTextEnhanced(markBoundaryEditor, {
+    action: 'replaceText',
+    search: 'PlainLeft SpecLink',
+    replace: 'UpdatedLeft SpecLink',
+  }) as { success: boolean; changed?: boolean; replaced?: number }
+  assert.equal(singlePlainSide.success, true)
+  assert.equal(singlePlainSide.changed, true)
+  assert.equal(singlePlainSide.replaced, 1)
+  assert.equal(insertTextCalls.length, 1)
+  assert.equal(insertTextCalls[0][0], 'UpdatedLeft ')
+
+  const singleLinkSide = replaceWordTextEnhanced(markBoundaryEditor, {
+    action: 'replaceText',
+    search: 'PlainLeft SpecLink',
+    replace: 'PlainLeft SpecLinkV2',
+  }) as { success: boolean; changed?: boolean; replaced?: number }
+  assert.equal(singleLinkSide.success, true)
+  assert.equal(singleLinkSide.changed, true)
+  assert.equal(singleLinkSide.replaced, 1)
+  assert.equal(replaceWithCalls.length, 1)
+  assert.equal(replaceWithCalls[0][2], 'SpecLinkV2')
+  assert.deepEqual(replaceWithCalls[0][3], [linkSpecA])
+
+  // 21d. Adjacent split runs with identical normalized marks (different key/mark order) must be allowed even when both runs change.
+  replaceWithCalls.length = 0
+  const sameMarksRes = replaceWordTextEnhanced(markBoundaryEditor, {
+    action: 'replaceText',
+    search: 'SplitAnchor',
+    replace: 'MergedToken',
+  }) as { success: boolean; changed?: boolean; replaced?: number }
+  assert.equal(sameMarksRes.success, true)
+  assert.equal(sameMarksRes.changed, true)
+  assert.equal(sameMarksRes.replaced, 1)
+  assert.equal(replaceWithCalls.length, 1)
+  assert.equal(replaceWithCalls[0][2], 'MergedToken')
+
+  // 21e. all: true must pre-validate all matches atomically: if any match crosses a mark boundary, zero mutations occur.
+  const dispatchesBeforeAll = dispatchCount
+  const allAtomicRes = replaceWordTextEnhanced(markBoundaryEditor, {
+    action: 'replaceText',
+    search: 'SharedToken',
+    replace: 'ChangedValue',
+    all: true,
+  }) as { success: boolean; changed?: boolean; replaced?: number; errorCode?: string; blockIndex?: number }
+  assert.equal(allAtomicRes.success, false)
+  assert.equal(allAtomicRes.changed, false)
+  assert.equal(allAtomicRes.replaced, 0)
+  assert.equal(allAtomicRes.errorCode, 'CROSS_MARK_BOUNDARY')
+  assert.equal(allAtomicRes.blockIndex, 8)
+  assert.equal(dispatchCount, dispatchesBeforeAll, 'all: true with any cross-mark match must perform zero dispatches')
+}
+
 console.log('word agent ops atomic chain & selection restore: ok')
