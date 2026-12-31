@@ -99,6 +99,14 @@ export async function runScenario(harness, options = {}) {
       dirtyContent,
     )
 
+    const activeDisplay = session.display ?? session.env?.DISPLAY ?? null
+    if (process.platform === 'linux') {
+      assertCondition(
+        typeof activeDisplay === 'string' && activeDisplay.trim().length > 0,
+        'Managed Xvfb/X11 DISPLAY must be exposed on Linux before sending WM_DELETE_WINDOW via xdotool',
+      )
+    }
+
     await session.requestNativeClose()
 
     const dialogVisibleAfterFirstClose = await waitForCondition(
@@ -226,6 +234,7 @@ export async function runScenario(harness, options = {}) {
       isolationDir: isolation.rootDir,
       assertions,
       backendProof: {
+        display: activeDisplay,
         savedFilePath: documentPath,
         savedFileSha256: sha256Buffer(finalDiskBytes),
         exitCode: exitOutcome.exitCode,
