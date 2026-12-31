@@ -15,6 +15,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   buildLaunchSpec,
+  buildUnverifiedPlatforms,
   checkHostPrerequisites,
   collectBackendProof,
   collectProcessTree,
@@ -26,12 +27,17 @@ import {
   isPidAlive,
   loadTauriConfig,
   parseUnixProcessTable,
+  parseWindowsProcessTable,
+  PROOF_LEVELS,
   REPORT_SCHEMA_VERSION,
   resolveBinaryPath,
   terminateProcessTree,
   validateSmokeReport,
+  verifyBackendParticipation,
 } from './desktop-smoke/lib/container-driver.mjs'
+import { validateProductionCsp, verifyProductionSecurityConfig } from './desktop-smoke/lib/isolation.mjs'
 import {
+  ALL_SCENARIOS_TOKEN,
   DEFAULT_SCENARIO,
   listScenarios,
   parseSmokeArgs,
@@ -80,15 +86,57 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
   assert.throws(() => parseSmokeArgs(['--report']), /requires a value/)
 
   const scenarios = listScenarios()
-  assert.ok(scenarios.some((item) => item.name === DEFAULT_SCENARIO))
+  const scenarioNames = scenarios.map((item) => item.name)
+  for (const expectedName of [
+    'container-startup',
+    'ipc-csp-menu',
+    'unsaved-close-guard',
+    'multi-window-path-locks',
+    'real-ime-composition',
+    'drag-drop-grant',
+  ]) {
+    assert.ok(scenarioNames.includes(expectedName), `Expected scenario "${expectedName}" to be registered`)
+  }
+
+  // --scenario all and non-Linux headless defaults
+  const allParsed = parseSmokeArgs(['--scenario', ALL_SCENARIOS_TOKEN], { platform: 'linux' })
+  assert.equal(allParsed.scenario, ALL_SCENARIOS_TOKEN)
+
+  const winDefaults = parseSmokeArgs([], { platform: 'win32' })
+  assert.equal(winDefaults.headless, false)
+  const macDefaults = parseSmokeArgs([], { platform: 'darwin' })
+  assert.equal(macDefaults.headless, false)
+
+  const winLaunchSpec = buildLaunchSpec({ platform: 'win32', headless: true, binaryPath: 'C:\\office-agentic.exe' })
+  assert.equal(winLaunchSpec.displayMode, 'native-display')
+  const macLaunchSpec = buildLaunchSpec({ platform: 'darwin', headless: true, binaryPath: '/Applications/office-agentic' })
+  assert.equal(macLaunchSpec.displayMode, 'native-display')
 }
 
-// 2. Production CSP contract & CSP violation scanner
+// 2. Production CSP contract, token-level unsafe-eval bypass guard & CSP violation scanner
 {
   const tauriConfig = loadTauriConfig(repoRoot)
   assert.equal(tauriConfig.identifier, 'com.officeagentic.editor')
   assert.match(tauriConfig.csp, /default-src 'self'/)
   assert.equal(tauriConfig.cspSha256.length, 64)
+
+  const secConfig = verifyProductionSecurityConfig(repoRoot)
+  assert.equal(secConfig.withGlobalTauri, false)
+
+  const strictBase = "default-src 'self'; object-src 'none'; frame-src 'none'; connect-src 'self' ipc: http://ipc.localhost"
+  assert.doesNotThrow(() => validateProductionCsp(`${strictBase}; script-src 'self' 'wasm-unsafe-eval'`))
+  assert.throws(
+    () => validateProductionCsp(`${strictBase}; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'`),
+    /must not allow 'unsafe-eval'/,
+  )
+  assert.throws(
+    () => validateProductionCsp(`${strictBase}; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'`),
+    /must not allow 'unsafe-inline'/,
+  )
+  assert.throws(
+    () => validateProductionCsp(`${strictBase}; script-src 'self' 'unsafe-eval'`),
+    /must not allow 'unsafe-eval'/,
+  )
 
   const cleanLogs = 'INFO app started\nINFO main window ready\n'
   assert.deepEqual(extractCspViolations(cleanLogs), [])
@@ -118,17 +166,27 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
     assert.ok(linuxIso.appDataV2Dir.endsWith(path.join('com.officeagentic.editor', 'v2')))
 
     // Before v2 dir exists, backendProof.verified must be false
-    const beforeProof = collectBackendProof(linuxIso.appDataV2Dir)
+    const beforeProof = verifyBackendParticipation(linuxIso.appDataV2Dir)
     assert.equal(beforeProof.v2DirExists, false)
     assert.equal(beforeProof.verified, false)
+    assert.equal(beforeProof.proofLevel, PROOF_LEVELS.NONE)
 
-    // Populate v2 artifacts and verify backendProof
+    // Pre-created empty v2/ directory WITHOUT persisted files or IPC receipt must NOT pass
+    mkdirSync(linuxIso.appDataV2Dir, { recursive: true })
+    const emptyV2Proof = verifyBackendParticipation(linuxIso.appDataV2Dir)
+    assert.equal(emptyV2Proof.v2DirExists, true)
+    assert.equal(emptyV2Proof.hasPersistedFiles, false)
+    assert.equal(emptyV2Proof.verified, false)
+    assert.equal(emptyV2Proof.proofLevel, PROOF_LEVELS.NONE)
+
+    // Populate v2 artifacts and verify backendProof (startup-only vs ipc-verified)
+    const beforeWriteMs = Date.now()
     mkdirSync(path.join(linuxIso.appDataV2Dir, 'file-history'), { recursive: true })
     writeFileSync(path.join(linuxIso.appDataV2Dir, 'file-session.json'), JSON.stringify({ version: 1, tabs: [] }), 'utf8')
     writeFileSync(path.join(linuxIso.appDataV2Dir, 'recent-files.json'), JSON.stringify({ version: 1, items: [] }), 'utf8')
     writeFileSync(path.join(linuxIso.appDataV2Dir, 'file-history', 'entry-1.json'), '{}', 'utf8')
 
-    const validProof = collectBackendProof(linuxIso.appDataV2Dir)
+    const validProof = collectBackendProof(linuxIso.appDataV2Dir, { baselineTimestampMs: beforeWriteMs })
     assert.equal(validProof.v2DirExists, true)
     assert.equal(validProof.fileSession.exists, true)
     assert.equal(validProof.fileSession.validJson, true)
@@ -137,7 +195,29 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
     assert.equal(validProof.fileHistory.exists, true)
     assert.equal(validProof.fileHistory.isDirectory, true)
     assert.equal(validProof.fileHistory.entryCount, 1)
+    assert.equal(validProof.timestampAdvanced, true)
+    assert.equal(validProof.proofLevel, PROOF_LEVELS.STARTUP_ONLY)
     assert.equal(validProof.verified, true)
+
+    // Stale files written before baselineTimestampMs must fail
+    const staleProof = verifyBackendParticipation(linuxIso.appDataV2Dir, {
+      baselineTimestampMs: Date.now() + 60_000,
+    })
+    assert.equal(staleProof.timestampAdvanced, false)
+    assert.equal(staleProof.verified, false)
+    assert.equal(staleProof.proofLevel, PROOF_LEVELS.NONE)
+
+    // Real IPC receipt elevates proofLevel to ipc-verified
+    const ipcProof = verifyBackendParticipation(linuxIso.appDataV2Dir, {
+      ipcReceipt: { verified: true, source: 'runtime-smoke', detail: 'dragDropSingleFileGrant=true' },
+    })
+    assert.equal(ipcProof.proofLevel, PROOF_LEVELS.IPC_VERIFIED)
+    assert.equal(ipcProof.verified, true)
+
+    // requireIpc rejects startup-only proof
+    const requireIpcProof = verifyBackendParticipation(linuxIso.appDataV2Dir, { requireIpc: true })
+    assert.equal(requireIpcProof.proofLevel, PROOF_LEVELS.STARTUP_ONLY)
+    assert.equal(requireIpcProof.verified, false)
 
     // Corrupt file-session.json must fail backendProof.verified
     writeFileSync(path.join(linuxIso.appDataV2Dir, 'file-session.json'), '{not-valid-json', 'utf8')
@@ -242,6 +322,29 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
   assert.deepEqual(tree.map((proc) => proc.pid), [100, 101, 102, 103])
   const webviewPids = tree.filter((proc) => proc.isWebView).map((proc) => proc.pid)
   assert.deepEqual(webviewPids, [102, 103])
+
+  // Windows process table parsing & WebView2 child classification
+  const sampleWinJson = JSON.stringify([
+    { ProcessId: 400, ParentProcessId: 10, Name: 'office-agentic.exe', CommandLine: 'C:\\app\\office-agentic.exe' },
+    { ProcessId: 401, ParentProcessId: 400, Name: 'msedgewebview2.exe', CommandLine: 'C:\\Program Files\\msedgewebview2.exe --type=renderer' },
+    { ProcessId: 999, ParentProcessId: 10, Name: 'explorer.exe', CommandLine: 'C:\\Windows\\explorer.exe' },
+  ])
+  const winRows = parseWindowsProcessTable(sampleWinJson)
+  assert.equal(winRows.length, 3)
+  const winTree = collectProcessTree(400, { platform: 'win32', runPs: () => sampleWinJson })
+  assert.equal(winTree.collectionError, null)
+  assert.deepEqual(winTree.processes.map((proc) => proc.pid), [400, 401])
+  assert.deepEqual(winTree.webviewProcesses.map((proc) => proc.pid), [401])
+
+  // Unverified platforms metadata must explicitly mark non-host platforms as pending
+  const linuxUnverified = buildUnverifiedPlatforms('linux')
+  assert.deepEqual(
+    linuxUnverified.map((entry) => ({ platform: entry.platform, status: entry.status, verified: entry.verified })),
+    [
+      { platform: 'windows', status: 'pending', verified: false },
+      { platform: 'macos', status: 'pending', verified: false },
+    ],
+  )
 
   // Real process-group teardown test (Unix): child ignores SIGTERM and must be reaped by SIGKILL
   if (process.platform !== 'win32') {
@@ -364,6 +467,13 @@ if (process.platform !== 'win32') {
     assert.equal(result.exitCode, EXIT_CODES.OK)
     assert.equal(result.report.ok, true)
     assert.equal(result.report.backendProof.verified, true)
+    assert.equal(result.report.backendProof.proofLevel, PROOF_LEVELS.STARTUP_ONLY)
+    assert.equal(result.report.backend_proof.verified, true)
+    assert.deepEqual(
+      result.report.unverified_platforms.map((item) => item.platform),
+      ['windows', 'macos'],
+    )
+    assert.ok(result.report.unverified_platforms.every((item) => item.status === 'pending' && item.verified === false))
     assert.equal(result.report.backendProof.fileSession.exists, true)
     assert.equal(result.report.backendProof.recentFiles.exists, true)
     assert.equal(result.report.backendProof.fileHistory.isDirectory, true)
@@ -374,6 +484,82 @@ if (process.platform !== 'win32') {
     const persistedReport = JSON.parse(readFileSync(reportFile, 'utf8'))
     assert.equal(validateSmokeReport(persistedReport).valid, true)
     assert.equal(persistedReport.ok, true)
+
+    // Empty-v2 stub must FAIL (no false-green on bare v2/ creation)
+    const emptyV2Stub = path.join(tempRunDir, 'stub-empty-v2.sh')
+    writeFileSync(
+      emptyV2Stub,
+      [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        'mkdir -p "$XDG_DATA_HOME/com.officeagentic.editor/v2"',
+        'sleep 10',
+      ].join('\n'),
+      { mode: 0o755 },
+    )
+    const emptyV2Run = await runDesktopSmoke(
+      parseSmokeArgs([
+        '--scenario',
+        'container-startup',
+        '--binary',
+        emptyV2Stub,
+        '--no-headless',
+        '--observe-ms',
+        '400',
+        '--timeout-ms',
+        '5000',
+      ]),
+      { repoRoot, platform: 'linux', arch: process.arch },
+    )
+    assert.equal(emptyV2Run.exitCode, EXIT_CODES.SCENARIO_FAILED)
+    assert.equal(emptyV2Run.report.ok, false)
+    assert.equal(emptyV2Run.report.backendProof.v2DirExists, true)
+    assert.equal(emptyV2Run.report.backendProof.verified, false)
+    assert.equal(emptyV2Run.report.backendProof.proofLevel, PROOF_LEVELS.NONE)
+
+    // drag-drop-grant stub via unified runDesktopSmoke entrypoint (ipc-verified)
+    const dragDropStub = path.join(tempRunDir, 'stub-drag-drop.sh')
+    const dragDropReportFile = path.join(tempRunDir, 'out', 'drag-drop-report.json')
+    writeFileSync(
+      dragDropStub,
+      [
+        '#!/usr/bin/env bash',
+        'set -euo pipefail',
+        'report_path=""',
+        'for arg in "$@"; do',
+        '  case "$arg" in',
+        '    --wae-runtime-report=*) report_path="${arg#--wae-runtime-report=}" ;;',
+        '  esac',
+        'done',
+        'printf \'{"schemaVersion":1,"packageVersion":"2.0.0-rc.1","ok":true,"dragDropSingleFileGrant":true}\' > "$report_path"',
+      ].join('\n'),
+      { mode: 0o755 },
+    )
+    const dragDropRun = await runDesktopSmoke(
+      parseSmokeArgs([
+        '--scenario',
+        'drag-drop-grant',
+        '--binary',
+        dragDropStub,
+        '--no-headless',
+        '--timeout-ms',
+        '10000',
+        '--report',
+        dragDropReportFile,
+      ]),
+      { repoRoot, platform: 'linux', arch: process.arch },
+    )
+    assert.equal(dragDropRun.exitCode, EXIT_CODES.OK)
+    assert.equal(dragDropRun.report.ok, true)
+    assert.equal(dragDropRun.report.scenario, 'drag-drop-grant')
+    assert.equal(dragDropRun.report.backendProof.verified, true)
+    assert.equal(dragDropRun.report.backendProof.proofLevel, PROOF_LEVELS.IPC_VERIFIED)
+    assert.equal(dragDropRun.report.backend_proof.proofLevel, PROOF_LEVELS.IPC_VERIFIED)
+    assert.deepEqual(
+      dragDropRun.report.unverified_platforms.map((item) => item.platform),
+      ['windows', 'macos'],
+    )
+    assert.ok(existsSync(dragDropReportFile))
   } finally {
     rmSync(tempRunDir, { recursive: true, force: true })
   }

@@ -12,24 +12,36 @@ subsequent single-scenario desktop E2E PRs.
 ## Quick Start
 
 ```bash
-# List registered native scenarios
+# List all 6 registered native scenarios
 npm run test:desktop:smoke -- --list-scenarios
 
-# Run default scenario against a compiled release binary
-npm run test:desktop:smoke -- --scenario container-startup --report /tmp/desktop-smoke-report.json
+# Run static security invariants, scenario contract double & harness self-tests
+npm run test:desktop:smoke:verify
+node scripts/test-desktop-smoke-harness.mjs
 
-# Run against an explicit binary path (e.g. extracted AppImage AppRun or custom build)
-npm run test:desktop:smoke -- --scenario container-startup --binary /path/to/office-agentic
+# Run a specific scenario against a compiled binary
+npm run test:desktop:smoke -- --scenario drag-drop-grant --profile debug --binary src-tauri/target/debug/office-agentic --report /tmp/desktop-smoke-report.json
 
-# Run against a debug binary (automatically serves out/renderer via serve-prod-renderer.mjs with strict production CSP)
-npm run test:desktop:smoke -- --scenario container-startup --profile debug
+# Run all registered scenarios in sequence
+npm run test:desktop:smoke -- --scenario all --binary /path/to/office-agentic --report /tmp/desktop-smoke-all.json
 ```
+
+## Registered Native Scenarios
+
+| Scenario ID | Driver | Description |
+| --- | --- | --- |
+| `container-startup` | `container-process` | Real Tauri v2 launch in isolated data dir, process survival, real `v2/` persisted write proof (`verifyBackendParticipation`), zero CSP violations, clean process-group teardown. |
+| `ipc-csp-menu` | `webdriver` | Real Rust IPC save + WAE1 binary readback, strict production CSP (`withGlobalTauri: false`), `AccessRegistry` denial, native menu routing. |
+| `unsaved-close-guard` | `webdriver` | Dirty-tab native `CloseRequested` interception, `SaveConfirmDialog` cancel/save recovery, zero residual lock/temp files. |
+| `multi-window-path-locks` | `webdriver` | Secondary `document-*` window spawn and concurrent `path_locks.rs` save/rename contention without torn writes. |
+| `real-ime-composition` | `webdriver` | Real WebKitGTK/X11 IME composition sequence and 50ms post-`compositionend` grace window. |
+| `drag-drop-grant` | `runtime-smoke` | Static CSP/capabilities/Rust/frontend drag-drop wiring invariants + real binary `--wae-runtime-smoke` `GrantSource::DragDrop` verification. |
 
 ## CLI Arguments
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--scenario <name>` | `container-startup` | Registered native scenario to execute. |
+| `--scenario <name\|all>` | `container-startup` | Registered native scenario ID to execute, or `all`. |
 | `--binary <path>` | `src-tauri/target/<profile>/office-agentic[.exe]` | Explicit path to the Tauri desktop executable or extracted `AppRun`. |
 | `--profile <mode>` | `release` | Build profile: `release`, `debug`, or `bundle`. In `debug` mode, the harness starts `scripts/serve-prod-renderer.mjs` enforcing `app.security.csp` from `src-tauri/tauri.conf.json`. |
 | `--report <path>` | *(stdout only)* | Writes the formatted JSON report to disk in addition to stdout. |

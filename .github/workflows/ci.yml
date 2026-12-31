@@ -55,7 +55,7 @@ jobs:
       - run: npm run check:providers
       - name: Run web canaries (non-E2E)
         run: npm run test:web-canaries -- --skip-e2e
-      - run: npm run check:generated
+      - run: npm run check:commands
       - run: npm run typecheck
 
   verify-rust:
@@ -107,6 +107,7 @@ jobs:
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - run: npm run check:generated
 
   verify-web-build-smoke:
     runs-on: ubuntu-22.04
@@ -209,6 +210,81 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  verify-desktop-smoke:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d
+      - name: Collect toolchain metadata for cache keys
+        id: toolchain-meta
+        shell: bash
+        run: |
+          rustc_version="$(rustc --version | tr -cs 'A-Za-z0-9._+-' '_' | sed 's/_$//')"
+          rustc_host="$(rustc -vV | awk '/^host:/ { sub(/\r$/, "", $2); print $2 }')"
+          echo "rustc_version=${rustc_version}" >> "$GITHUB_OUTPUT"
+          echo "rustc_host=${rustc_host}" >> "$GITHUB_OUTPUT"
+      - name: Cache Cargo dependencies (debug-verify)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            src-tauri/target/debug/deps
+            src-tauri/target/debug/build
+            src-tauri/target/debug/.fingerprint
+            !src-tauri/target/debug/deps/*office_agentic*
+            !src-tauri/target/debug/deps/*office-agentic*
+            !src-tauri/target/debug/.fingerprint/office-agentic-*
+            !src-tauri/target/debug/build/office-agentic-*
+          key: cargo-debug-verify-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain-meta.outputs.rustc_host }}-${{ steps.toolchain-meta.outputs.rustc_version }}-wae_${{ env.WAE_BUILD_TARGET || 'none' }}-macos_${{ env.MACOSX_DEPLOYMENT_TARGET || 'none' }}-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml', 'src-tauri/build.rs', 'src-tauri/tauri.conf.json', 'src-tauri/capabilities/**', 'src-tauri/icons/**', 'src-tauri/windows/**', 'src-tauri/linux/**') }}
+      - name: Install Linux desktop smoke & Tauri dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl wget file libssl-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev libwebkit2gtk-4.1-dev \
+            libxdo-dev patchelf xvfb dbus-x11 xdotool
+          command -v xvfb-run
+          command -v dbus-run-session
+      - run: npm ci
+      - name: Verify desktop smoke scenarios, CSP invariants & harness self-tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/desktop-smoke/verify-scenarios.mjs
+          node scripts/test-desktop-smoke-harness.mjs
+          npm run test:desktop:smoke -- --list-scenarios
+      - run: npm run prepare:sidecar
+      - name: Build office-agentic debug binary for real container smoke
+        run: cargo build --manifest-path src-tauri/Cargo.toml
+      - name: Run real Tauri container desktop smoke (Linux/xvfb + dbus-run-session)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p desktop-smoke-reports
+          npm run test:desktop:smoke -- \
+            --scenario drag-drop-grant \
+            --profile debug \
+            --binary src-tauri/target/debug/office-agentic \
+            --report desktop-smoke-reports/drag-drop-grant.json
+      - name: Upload desktop smoke JSON reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: desktop-smoke-reports-linux
+          path: desktop-smoke-reports/
+          if-no-files-found: ignore
+          retention-days: 7
+
   verify:
     if: always()
     needs:
@@ -216,6 +292,7 @@ jobs:
       - verify-rust
       - verify-web-build-smoke
       - verify-e2e
+      - verify-desktop-smoke
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     env:
@@ -223,6 +300,7 @@ jobs:
       RUST_RESULT: ${{ needs.verify-rust.result }}
       WEB_BUILD_SMOKE_RESULT: ${{ needs.verify-web-build-smoke.result }}
       E2E_RESULT: ${{ needs.verify-e2e.result }}
+      DESKTOP_SMOKE_RESULT: ${{ needs.verify-desktop-smoke.result }}
     steps:
       - name: Verify all parallel checks succeeded
         run: |
@@ -231,7 +309,8 @@ jobs:
           echo "verify-rust: ${RUST_RESULT}"
           echo "verify-web-build-smoke: ${WEB_BUILD_SMOKE_RESULT}"
           echo "verify-e2e: ${E2E_RESULT}"
-          if [[ "${FRONTEND_RESULT}" != "success" || "${RUST_RESULT}" != "success" || "${WEB_BUILD_SMOKE_RESULT}" != "success" || "${E2E_RESULT}" != "success" ]]; then
+          echo "verify-desktop-smoke: ${DESKTOP_SMOKE_RESULT}"
+          if [[ "${FRONTEND_RESULT}" != "success" || "${RUST_RESULT}" != "success" || "${WEB_BUILD_SMOKE_RESULT}" != "success" || "${E2E_RESULT}" != "success" || "${DESKTOP_SMOKE_RESULT}" != "success" ]]; then
             echo "One or more verify jobs did not succeed." >&2
             exit 1
           fi
