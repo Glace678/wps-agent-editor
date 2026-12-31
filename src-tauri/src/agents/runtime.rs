@@ -118,10 +118,10 @@ const DOCUMENT_PROTOCOL: &str = r##"Office Agentic document protocol (v3)
 
 You may answer normally or request an operation in a fenced tool block containing one strict JSON object:
 ```tool
-{"tool":"read_document","args":{}}
+{"tool":"read_document","args":{"mode":"outline"}}
 ```
 Available document tools:
-- read_document: {"mode":"outline|slice|search","sectionHeading":"...","tableIndex":1,"startBlock":1,"endBlock":50,"search":"...","startPage":1,"endPage":5,"sheet":"Sheet1","range":"A1:F50","startRow":1,"endRow":100,"startCol":1,"maxCols":26,"maxRows":100,"stableRef":{},"expectedVersion":{"documentGeneration":1,"revision":0}} (all args optional; default mode is "slice"; on large documents call mode:"outline" first to inspect headings/sheets and docVersion, then request targeted slices; never repeat an identical read_document on the same docVersion)
+- read_document: {"mode":"outline|slice|search","sectionHeading":"...","tableIndex":1,"startBlock":1,"endBlock":50,"search":"...","startPage":1,"endPage":5,"sheet":"Sheet1","range":"A1:F50","startRow":1,"endRow":100,"startCol":1,"maxCols":26,"maxRows":100,"stableRef":{},"expectedVersion":{"documentGeneration":1,"revision":0}} (all args optional; for unknown-size or large documents pass mode:"outline" first to inspect headings/sheets/tables and docVersion, then request targeted slices with mode:"slice"; unparameterized reads on large Word/Excel documents also auto-degrade to compact outline with autoOutline:true and slice hints; never repeat an identical read_document on the same docVersion)
 - locate_document: {"stableRef":{},"filePath":"...","expectedVersion":{"documentGeneration":1,"revision":0},"blockIndex":1,"page":1,"bbox":{"x":0.1,"y":0.2,"width":0.3,"height":0.05},"sheet":"Sheet1","range":"A1:C5","searchText":"...","activateTabIfOpen":false} (read-only navigation/highlight without mutating the document)
 - insert_text: {"text":"...","position":"cursor|start|end","afterBlock":1,"beforeBlock":2,"format":"plain|markdown"}
 - append_paragraph: {"text":"...","format":"plain|markdown"}

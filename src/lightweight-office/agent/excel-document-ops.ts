@@ -2,6 +2,12 @@ import type { WorkbookInstance } from '@fortune-sheet/react'
 import type { AgentEditCommand, DocumentOperationResult, ReadDocumentOptions } from '@/types/document'
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { columnLettersToIndex, indexToColumnLetters } from '../utils/xlsx-coordinates'
+import {
+  jsonUtf8ByteLength,
+  READ_RESULT_ENVELOPE_SAFE_BYTES,
+  sliceStringToJsonUtf8Bytes,
+  utf8ByteLength,
+} from './read-result-envelope'
 
 const MAX_EXCEL_ROWS = 1_048_576
 const MAX_EXCEL_COLS = 16_384
@@ -11,17 +17,13 @@ export const DEFAULT_EXCEL_MAX_ROWS = 200
 export const MAX_EXCEL_READ_ROWS = 1000
 export const DEFAULT_EXCEL_MAX_COLS = 26
 export const MAX_EXCEL_READ_COLS = 64
+export const EXCEL_AUTO_OUTLINE_MIN_ROWS = 60
+export const EXCEL_AUTO_OUTLINE_MIN_SHEETS = 3
 
 const EXCEL_WORKBOOK_INDEX_CACHE_MAX_ENTRIES = 8
 const HEADER_PREVIEW_MAX_COLS = 16
 const HEADER_PREVIEW_MAX_CELL_CHARS = 64
 const TRUNCATION_FOOTER_RESERVE_BYTES = 512
-
-const utf8Encoder = new TextEncoder()
-
-function utf8ByteLength(text: string): number {
-  return utf8Encoder.encode(text).byteLength
-}
 
 export const EXCEL_CELL_EDIT_IN_PROGRESS_ERROR =
   'EXCEL_CELL_EDIT_IN_PROGRESS: User is currently editing a cell. Wait for the active inline edit to finish before writing.'
@@ -805,43 +807,118 @@ export function readExcelDocument(
     }
   }
 
-  if (mode === 'outline') {
-    const outlineSheets = summaries.map((s) => ({
-      name: s.name,
-      index: s.index,
-      active: isActiveSheetSummary(s, activeSheet),
-      rowCount: s.rowCount,
-      colCount: s.colCount,
-      usedRange: s.usedRange,
-      cellCount: s.cellCount,
-      headerRowPreview: s.headerRowPreview,
-    }))
-    const outlineLines: string[] = [`[Workbook: ${summaries.length} sheet${summaries.length === 1 ? '' : 's'}]`]
-    for (const s of summaries) {
-      const active = isActiveSheetSummary(s, activeSheet)
-      const parts = [
-        `- ${s.name}${active ? ' [active]' : ''}`,
-        `used: ${s.usedRange}`,
-        `cells: ${s.cellCount}`,
+  const totalWorkbookRows = summaries.reduce((sum, s) => sum + s.rowCount, 0)
+  const hasExplicitSelector =
+    options?.mode !== undefined
+    || Boolean(explicitSheetOption)
+    || rawRange.length > 0
+    || Boolean(stableObj?.sheet?.trim())
+    || options?.startRow !== undefined
+    || options?.endRow !== undefined
+    || options?.startCol !== undefined
+    || Boolean(options?.search?.trim())
+    || options?.maxRows !== undefined
+    || options?.maxCols !== undefined
+  const exceedsAutoOutlineThreshold =
+    summaries.length >= EXCEL_AUTO_OUTLINE_MIN_SHEETS
+    || targetSummary.rowCount > EXCEL_AUTO_OUTLINE_MIN_ROWS
+    || totalWorkbookRows > EXCEL_AUTO_OUTLINE_MIN_ROWS
+  const autoOutline = !hasExplicitSelector && exceedsAutoOutlineThreshold
+  const effectiveMode = autoOutline ? 'outline' : mode
+
+  if (effectiveMode === 'outline') {
+    const assembleOutline = (
+      keepCount: number,
+      includeHeaderPreview: boolean,
+      truncated: boolean,
+    ): DocumentOperationResult => {
+      const keptSummaries = summaries.slice(0, keepCount)
+      const outlineSheets = keptSummaries.map((s) => ({
+        name: s.name,
+        index: s.index,
+        active: isActiveSheetSummary(s, activeSheet),
+        rowCount: s.rowCount,
+        colCount: s.colCount,
+        usedRange: s.usedRange,
+        cellCount: s.cellCount,
+        headerRowPreview: includeHeaderPreview ? s.headerRowPreview : [],
+      }))
+      const outlineLines: string[] = [
+        `[Workbook: ${summaries.length} sheet${summaries.length === 1 ? '' : 's'}]`,
       ]
-      if (s.frozen) {
-        parts.push(`frozen: ${s.frozen}`)
+      for (const s of keptSummaries) {
+        const active = isActiveSheetSummary(s, activeSheet)
+        const parts = [
+          `- ${s.name}${active ? ' [active]' : ''}`,
+          `used: ${s.usedRange}`,
+          `cells: ${s.cellCount}`,
+        ]
+        if (s.frozen) {
+          parts.push(`frozen: ${s.frozen}`)
+        }
+        if (s.merges.length > 0) {
+          parts.push(`merges: ${s.merges.slice(0, 8).join(', ')}`)
+        }
+        outlineLines.push(parts.join(' | '))
       }
-      if (s.merges.length > 0) {
-        parts.push(`merges: ${s.merges.slice(0, 8).join(', ')}`)
+      if (autoOutline) {
+        outlineLines.push(
+          `[Auto-outline: workbook exceeds default slice threshold (${summaries.length} sheets, ${totalWorkbookRows} total rows). Call read_document with {"mode":"slice","sheet":"${targetSummary.name}","range":"A1:Z60"} or {"sheet":"${targetSummary.name}","startRow":1,"endRow":60} to read cells.]`,
+        )
       }
-      outlineLines.push(parts.join(' | '))
+      if (truncated) {
+        outlineLines.push(
+          `[Outline truncated: showing ${keptSummaries.length}/${summaries.length} sheets to stay within IPC byte budget. Pass {"mode":"slice","sheet":"<name>","range":"A1:Z60"} to inspect a specific sheet.]`,
+        )
+      }
+      return {
+        success: true,
+        mode: 'outline',
+        content: outlineLines.join('\n'),
+        activeSheet: targetSummary.name,
+        sheets: outlineSheets,
+        totalUsedRange: targetSummary.usedRange,
+        docVersion,
+        truncated,
+        ...(autoOutline ? { autoOutline: true } : {}),
+      }
     }
-    return {
-      success: true,
-      mode: 'outline',
-      content: outlineLines.join('\n'),
-      activeSheet: targetSummary.name,
-      sheets: outlineSheets,
-      totalUsedRange: targetSummary.usedRange,
-      docVersion,
-      truncated: false,
+
+    const fullOutline = assembleOutline(summaries.length, true, false)
+    if (jsonUtf8ByteLength(fullOutline) <= READ_RESULT_ENVELOPE_SAFE_BYTES) {
+      return fullOutline
     }
+
+    const findBestOutline = (includeHeaderPreview: boolean): DocumentOperationResult | null => {
+      let low = 0
+      let high = summaries.length
+      let best: DocumentOperationResult | null = null
+      while (low <= high) {
+        const mid = Math.floor((low + high) / 2)
+        const candidate = assembleOutline(mid, includeHeaderPreview, true)
+        if (jsonUtf8ByteLength(candidate) <= READ_RESULT_ENVELOPE_SAFE_BYTES) {
+          best = candidate
+          low = mid + 1
+        } else {
+          high = mid - 1
+        }
+      }
+      return best
+    }
+
+    const withoutPreviews = assembleOutline(summaries.length, false, true)
+    if (jsonUtf8ByteLength(withoutPreviews) <= READ_RESULT_ENVELOPE_SAFE_BYTES) {
+      return withoutPreviews
+    }
+    const trimmedWithPreviews = findBestOutline(true)
+    if (trimmedWithPreviews && Array.isArray(trimmedWithPreviews.sheets) && trimmedWithPreviews.sheets.length > 0) {
+      return trimmedWithPreviews
+    }
+    const trimmedWithoutPreviews = findBestOutline(false)
+    if (trimmedWithoutPreviews) {
+      return trimmedWithoutPreviews
+    }
+    return assembleOutline(0, false, true)
   }
 
   const targetSheetObj = sheetList[targetSummary.index]
@@ -1153,9 +1230,9 @@ export function readExcelDocument(
     lines.push(`[Truncated (${reason}): ${hints.join(', ')}. Pass {"sheet": "${targetSummary.name}", "range": "..."} to continue.]`)
   }
 
-  return {
+  const sliceResult: DocumentOperationResult = {
     success: true,
-    mode,
+    mode: effectiveMode,
     content: lines.join('\n'),
     activeSheet: targetSummary.name,
     sheets: responseSheets,
@@ -1165,6 +1242,41 @@ export function readExcelDocument(
     truncated,
     ...(nextRowRange ? { nextRowRange } : {}),
     ...(nextColRange ? { nextColRange } : {}),
+  }
+
+  if (jsonUtf8ByteLength(sliceResult) <= READ_RESULT_ENVELOPE_SAFE_BYTES) {
+    return sliceResult
+  }
+
+  // Secondary JSON envelope guard: trim sheets metadata first, then content if still over 240 KiB.
+  const compactSheets = responseSheets.map((s) => ({
+    ...s,
+    headerRowPreview: [],
+  }))
+  const withCompactSheets: DocumentOperationResult = {
+    ...sliceResult,
+    sheets: compactSheets,
+    truncated: true,
+  }
+  if (jsonUtf8ByteLength(withCompactSheets) <= READ_RESULT_ENVELOPE_SAFE_BYTES) {
+    return withCompactSheets
+  }
+
+  const trimmedBase: DocumentOperationResult = {
+    ...withCompactSheets,
+    sheets: compactSheets.filter((s) => s.name === targetSummary.name),
+    content: '',
+    truncated: true,
+  }
+  const availableJsonBytes = Math.max(
+    256,
+    READ_RESULT_ENVELOPE_SAFE_BYTES - jsonUtf8ByteLength(trimmedBase) - 256,
+  )
+  const footer = `\n[Truncated (IPC byte budget reached): totalUsedRange=${targetSummary.usedRange}, docVersion=${docVersion}. Pass {"sheet": "${targetSummary.name}", "range": "..."} to continue.]`
+  const clippedContent = sliceStringToJsonUtf8Bytes(lines.join('\n'), availableJsonBytes)
+  return {
+    ...trimmedBase,
+    content: `${clippedContent}${footer}`,
   }
 }
 

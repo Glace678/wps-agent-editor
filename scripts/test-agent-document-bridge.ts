@@ -21,8 +21,14 @@ import {
 import {
   AGENT_EDIT_META_KEY,
   buildWordStructureIndex,
+  WORD_AUTO_OUTLINE_MIN_BLOCKS,
+  WORD_AUTO_OUTLINE_MIN_CHARS,
   wordStructureIndexCache,
 } from '../src/lightweight-office/agent/word-document-ops'
+import {
+  jsonUtf8ByteLength,
+  READ_RESULT_ENVELOPE_MAX_BYTES,
+} from '../src/lightweight-office/agent/read-result-envelope'
 import {
   applyProseMirrorLocateDecoration,
   clearProseMirrorLocateDecoration,
@@ -9490,6 +9496,368 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyLargeDocumentAutoOutlineAndEnvelopeByteLimits(): Promise<void> {
+  const makeLeafForEach = (text: string) => (cb: (n: unknown, offset: number) => void) => {
+    cb({ isText: true, text, nodeSize: text.length, marks: [] }, 0)
+  }
+  const makeWordHeading = (title: string, level: number) => ({
+    type: { name: 'heading' },
+    attrs: { level },
+    nodeSize: title.length + 2,
+    textContent: title,
+    isText: false,
+    forEach: makeLeafForEach(title),
+    descendants: makeLeafForEach(title),
+  })
+  const makeWordParagraph = (text: string) => ({
+    type: { name: 'paragraph' },
+    attrs: {},
+    nodeSize: text.length + 2,
+    textContent: text,
+    isText: false,
+    forEach: makeLeafForEach(text),
+    descendants: makeLeafForEach(text),
+  })
+  const makeStructuredWordDoc = (nodes: Array<{ nodeSize: number }>) => ({
+    childCount: nodes.length,
+    forEach(cb: (node: unknown, offset: number) => void) {
+      let offset = 0
+      for (const node of nodes) {
+        cb(node, offset)
+        offset += node.nodeSize
+      }
+    },
+  })
+
+  // 1. Large 80-section Word document (> WORD_AUTO_OUTLINE_MIN_BLOCKS and > WORD_AUTO_OUTLINE_MIN_CHARS)
+  //    auto-switches to compact outline when unparameterized, while explicit slice still works.
+  const largeWordNodes: Array<{ nodeSize: number }> = []
+  for (let i = 1; i <= 80; i += 1) {
+    largeWordNodes.push(makeWordHeading(`Section ${i}: Commercial Term Overview`, 1))
+    largeWordNodes.push(
+      makeWordParagraph(
+        `Section ${i} detailed obligations and compliance narrative `.repeat(8) + `END_SEC_${i}`,
+      ),
+    )
+  }
+  assert.ok(largeWordNodes.length > WORD_AUTO_OUTLINE_MIN_BLOCKS)
+  documentBridge.setWord(
+    { activeEditor: { state: { doc: makeStructuredWordDoc(largeWordNodes) } } } as never,
+    'large-80-sections.docx',
+  )
+
+  const wordAutoOutline = (await documentBridge.execute({
+    action: 'readDocument',
+  })) as {
+    success: boolean
+    mode?: string
+    autoOutline?: boolean
+    content: string
+    truncated?: boolean
+    sections?: Array<{ title: string }>
+  }
+  assert.equal(wordAutoOutline.success, true)
+  assert.equal(wordAutoOutline.mode, 'outline')
+  assert.equal(wordAutoOutline.autoOutline, true)
+  assert.equal(wordAutoOutline.truncated, false)
+  assert.equal(wordAutoOutline.sections?.length, 80)
+  assert.ok(wordAutoOutline.content.includes('[Word Outline:'))
+  assert.ok(wordAutoOutline.content.includes('[Auto-outline:'))
+  assert.ok(!wordAutoOutline.content.includes('END_SEC_1'))
+  const largeWordDefaultBytes = jsonUtf8ByteLength(wordAutoOutline)
+  assert.ok(largeWordDefaultBytes < 24 * 1024, `expected compact Word auto-outline, got ${largeWordDefaultBytes} B`)
+
+  // Explicit mode:'slice' with sectionHeading returns the targeted section body.
+  const wordTargetedSlice = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'slice',
+    sectionHeading: 'Section 42: Commercial Term Overview',
+  })) as {
+    success: boolean
+    mode?: string
+    autoOutline?: boolean
+    content: string
+  }
+  assert.equal(wordTargetedSlice.success, true)
+  assert.equal(wordTargetedSlice.mode, 'slice')
+  assert.equal(wordTargetedSlice.autoOutline, undefined)
+  assert.ok(wordTargetedSlice.content.includes('END_SEC_42'))
+
+  // Small Word document below thresholds still defaults to slice mode.
+  const smallWordNodes = [
+    makeWordHeading('Brief Memo', 1),
+    makeWordParagraph('Short body text under threshold.'),
+  ]
+  assert.ok(smallWordNodes.length <= WORD_AUTO_OUTLINE_MIN_BLOCKS)
+  assert.ok('Short body text under threshold.'.length <= WORD_AUTO_OUTLINE_MIN_CHARS)
+  documentBridge.setWord(
+    { activeEditor: { state: { doc: makeStructuredWordDoc(smallWordNodes) } } } as never,
+    'small-memo.docx',
+  )
+  const smallWordRead = (await documentBridge.execute({ action: 'readDocument' })) as {
+    success: boolean
+    mode?: string
+    autoOutline?: boolean
+    content: string
+  }
+  assert.equal(smallWordRead.success, true)
+  assert.equal(smallWordRead.mode, 'slice')
+  assert.equal(smallWordRead.autoOutline, undefined)
+  assert.ok(smallWordRead.content.includes('Short body text under threshold.'))
+
+  // 2. Large 6-sheet Excel workbook auto-switches to outline when unparameterized,
+  //    while explicit sheet/range slice still returns cell rows.
+  const sixSheets = Array.from({ length: 6 }, (_, idx) => {
+    const rows: Array<Array<{ v: string; m: string }>> = []
+    for (let r = 0; r < 120; r += 1) {
+      rows.push([
+        { v: `S${idx + 1}_R${r + 1}_ID`, m: `S${idx + 1}_R${r + 1}_ID` },
+        { v: `S${idx + 1}_R${r + 1}_VAL_${r * 10}`, m: `S${idx + 1}_R${r + 1}_VAL_${r * 10}` },
+        { v: `S${idx + 1}_R${r + 1}_NOTE`, m: `S${idx + 1}_R${r + 1}_NOTE` },
+      ])
+    }
+    return {
+      id: `s${idx + 1}`,
+      name: `Sheet_${idx + 1}`,
+      status: idx === 0 ? 1 : 0,
+      data: rows,
+    }
+  })
+  const sixSheetWorkbook = {
+    getAllSheets: () => sixSheets,
+    getSheet: () => sixSheets[0],
+  }
+  documentBridge.setExcel(sixSheetWorkbook as never, 'large-6-sheets.xlsx')
+  const excelAutoOutline = (await documentBridge.execute({ action: 'readDocument' })) as {
+    success: boolean
+    mode?: string
+    autoOutline?: boolean
+    content: string
+    sheets?: Array<{ name: string; usedRange: string }>
+    truncated?: boolean
+  }
+  assert.equal(excelAutoOutline.success, true)
+  assert.equal(excelAutoOutline.mode, 'outline')
+  assert.equal(excelAutoOutline.autoOutline, true)
+  assert.equal(excelAutoOutline.truncated, false)
+  assert.equal(excelAutoOutline.sheets?.length, 6)
+  assert.ok(excelAutoOutline.content.includes('[Workbook: 6 sheets]'))
+  assert.ok(excelAutoOutline.content.includes('[Auto-outline:'))
+  assert.ok(!excelAutoOutline.content.includes('S1_R50_ID'))
+  const largeExcelDefaultBytes = jsonUtf8ByteLength(excelAutoOutline)
+  assert.ok(largeExcelDefaultBytes < 8 * 1024, `expected compact Excel auto-outline, got ${largeExcelDefaultBytes} B`)
+
+  // Explicit slice returns cell data.
+  const excelTargetedSlice = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'slice',
+    sheet: 'Sheet_3',
+    range: 'A1:C5',
+  })) as {
+    success: boolean
+    mode?: string
+    content: string
+  }
+  assert.equal(excelTargetedSlice.success, true)
+  assert.equal(excelTargetedSlice.mode, 'slice')
+  assert.ok(excelTargetedSlice.content.includes('S3_R5_ID'))
+
+  // Single-sheet large workbook (> 60 rows) also auto-switches to outline when unparameterized.
+  const singleLargeSheet = sixSheets[0]!
+  documentBridge.setExcel(
+    { getAllSheets: () => [singleLargeSheet], getSheet: () => singleLargeSheet } as never,
+    'single-120-rows.xlsx',
+  )
+  const singleLargeExcelAuto = (await documentBridge.execute({ action: 'readDocument' })) as {
+    success: boolean
+    mode?: string
+    autoOutline?: boolean
+  }
+  assert.equal(singleLargeExcelAuto.success, true)
+  assert.equal(singleLargeExcelAuto.mode, 'outline')
+  assert.equal(singleLargeExcelAuto.autoOutline, true)
+
+  // 3. Combined 3-document default read benchmark (80-section Word + 120-page PDF + 6-sheet Excel) <= 64 KB.
+  const pdfSummaryAdapter: PdfDocumentBridgeAdapter = {
+    readDocument: async () => '--- Page 1 ---\nExecutive Summary',
+    readDocumentStructured: async () => ({
+      success: true,
+      content: '[PDF Outline]\n- Chapter 1 (p.1)\n- Chapter 2 (p.60)\n\n--- Page 1 ---\nExecutive Summary',
+      truncated: true,
+      returnedPageRange: [1, 1],
+      totalPages: 120,
+      nextSuggestedRange: [2, 11],
+      outline: [
+        { title: 'Chapter 1', page: 1, pageIndex: 0, children: [] },
+        { title: 'Chapter 2', page: 60, pageIndex: 59, children: [] },
+      ],
+      docVersion: 'large-120-pages.pdf:1:0',
+    }),
+  }
+  documentBridge.setPdfAdapter(pdfSummaryAdapter, 'large-120-pages.pdf')
+  const pdfDefaultRead = await documentBridge.execute({ action: 'readDocument' })
+  const combinedDefaultBytes =
+    largeWordDefaultBytes + largeExcelDefaultBytes + jsonUtf8ByteLength(pdfDefaultRead)
+  assert.ok(
+    combinedDefaultBytes <= 64 * 1024,
+    `combined 3-doc default payload (${combinedDefaultBytes} B) must be <= 64 KiB`,
+  )
+
+  // 4. 2,600-line plain-text/Markdown document stays <= 240 KiB JSON with truncated:true, returnedLines, nextStartLine.
+  const longMarkdownLines = Array.from({ length: 2600 }, (_, idx) => {
+    const lineNum = idx + 1
+    return `Line ${lineNum}: Markdown telemetry entry with payload segment ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789_PAYLOAD_${lineNum}`
+  })
+  documentBridge.setPlainText(longMarkdownLines.join('\n'), 'large-2600-lines.md', 'system')
+  const plainTextRead = (await documentBridge.execute({ action: 'readDocument' })) as {
+    success: boolean
+    content: string
+    truncated?: boolean
+    totalLines?: number
+    returnedLines?: number
+    nextStartLine?: number
+  }
+  assert.equal(plainTextRead.success, true)
+  assert.equal(plainTextRead.truncated, true)
+  assert.equal(plainTextRead.totalLines, 2600)
+  assert.ok(typeof plainTextRead.returnedLines === 'number' && plainTextRead.returnedLines > 0 && plainTextRead.returnedLines < 2600)
+  assert.equal(plainTextRead.nextStartLine, (plainTextRead.returnedLines ?? 0) + 1)
+  const plainTextJsonBytes = jsonUtf8ByteLength(plainTextRead)
+  assert.ok(
+    plainTextJsonBytes <= READ_RESULT_ENVELOPE_MAX_BYTES,
+    `2600-line plain text JSON (${plainTextJsonBytes} B) must be <= ${READ_RESULT_ENVELOPE_MAX_BYTES} B`,
+  )
+  // Follow-up slice starting at nextStartLine resumes cleanly.
+  const plainTextContinue = (await documentBridge.execute({
+    action: 'readDocument',
+    startRow: plainTextRead.nextStartLine,
+    endRow: (plainTextRead.nextStartLine ?? 1) + 9,
+  })) as {
+    success: boolean
+    content: string
+    truncated?: boolean
+    returnedLines?: number
+  }
+  assert.equal(plainTextContinue.success, true)
+  assert.equal(plainTextContinue.truncated, false)
+  assert.equal(plainTextContinue.returnedLines, 10)
+  assert.ok(plainTextContinue.content.includes(`L${plainTextRead.nextStartLine}: Line ${plainTextRead.nextStartLine}:`))
+
+  // 5. 170 KiB quote-dense Word slice (which ~2x expands when JSON-escaped) stays <= 240 KiB JSON.
+  const quoteChunk = '"'.repeat(4000)
+  const quoteDenseNodes = Array.from({ length: 44 }, (_, idx) =>
+    makeWordParagraph(`Q${idx + 1}:${quoteChunk}`),
+  )
+  documentBridge.setWord(
+    { activeEditor: { state: { doc: makeStructuredWordDoc(quoteDenseNodes) } } } as never,
+    'quote-dense-multi.docx',
+  )
+  const quoteSliceMulti = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'slice',
+  })) as {
+    success: boolean
+    truncated?: boolean
+    nextStartBlock?: number
+    content: string
+  }
+  assert.equal(quoteSliceMulti.success, true)
+  assert.equal(quoteSliceMulti.truncated, true)
+  assert.ok(typeof quoteSliceMulti.nextStartBlock === 'number' && quoteSliceMulti.nextStartBlock > 1)
+  const quoteMultiBytes = jsonUtf8ByteLength(quoteSliceMulti)
+  assert.ok(
+    quoteMultiBytes <= READ_RESULT_ENVELOPE_MAX_BYTES,
+    `quote-dense multi-block Word JSON (${quoteMultiBytes} B) must be <= ${READ_RESULT_ENVELOPE_MAX_BYTES} B`,
+  )
+
+  // Single 170 KiB quote-dense block also stays <= 240 KiB JSON without breaking UTF-8 or JSON.
+  const singleQuoteBlock = makeWordParagraph(`SINGLE:${'"'.repeat(170 * 1024)}`)
+  documentBridge.setWord(
+    { activeEditor: { state: { doc: makeStructuredWordDoc([singleQuoteBlock]) } } } as never,
+    'quote-dense-single.docx',
+  )
+  const quoteSliceSingle = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'slice',
+    startBlock: 1,
+    endBlock: 1,
+  })) as {
+    success: boolean
+    truncated?: boolean
+    content: string
+  }
+  assert.equal(quoteSliceSingle.success, true)
+  assert.equal(quoteSliceSingle.truncated, true)
+  const quoteSingleBytes = jsonUtf8ByteLength(quoteSliceSingle)
+  assert.ok(
+    quoteSingleBytes <= READ_RESULT_ENVELOPE_MAX_BYTES,
+    `quote-dense single-block Word JSON (${quoteSingleBytes} B) must be <= ${READ_RESULT_ENVELOPE_MAX_BYTES} B`,
+  )
+
+  // 6. Oversized Word outline (3,000 headings) and oversized Excel outline (1,200 sheets) stay <= 240 KiB JSON.
+  const hugeOutlineWordNodes = Array.from({ length: 3000 }, (_, idx) =>
+    makeWordHeading(`Chapter ${idx + 1}: Comprehensive Legal & Technical Specification Overview`, 1),
+  )
+  documentBridge.setWord(
+    { activeEditor: { state: { doc: makeStructuredWordDoc(hugeOutlineWordNodes) } } } as never,
+    'huge-outline.docx',
+  )
+  const hugeWordOutlineRes = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'outline',
+  })) as {
+    success: boolean
+    mode?: string
+    truncated?: boolean
+    sections?: unknown[]
+    content: string
+  }
+  assert.equal(hugeWordOutlineRes.success, true)
+  assert.equal(hugeWordOutlineRes.mode, 'outline')
+  assert.equal(hugeWordOutlineRes.truncated, true)
+  assert.ok(Array.isArray(hugeWordOutlineRes.sections) && hugeWordOutlineRes.sections.length > 0 && hugeWordOutlineRes.sections.length < 3000)
+  const hugeWordOutlineBytes = jsonUtf8ByteLength(hugeWordOutlineRes)
+  assert.ok(
+    hugeWordOutlineBytes <= READ_RESULT_ENVELOPE_MAX_BYTES,
+    `oversized Word outline JSON (${hugeWordOutlineBytes} B) must be <= ${READ_RESULT_ENVELOPE_MAX_BYTES} B`,
+  )
+
+  const hugeExcelSheets = Array.from({ length: 1200 }, (_, idx) => ({
+    id: `hs_${idx + 1}`,
+    name: `Department_Financial_Ledger_Sheet_${idx + 1}`,
+    status: idx === 0 ? 1 : 0,
+    celldata: [
+      { r: 0, c: 0, v: { v: `Header_Col_A_${idx + 1}`, m: `Header_Col_A_${idx + 1}` } },
+      { r: 0, c: 1, v: { v: `Header_Col_B_${idx + 1}`, m: `Header_Col_B_${idx + 1}` } },
+    ],
+  }))
+  documentBridge.setExcel(
+    { getAllSheets: () => hugeExcelSheets, getSheet: () => hugeExcelSheets[0] } as never,
+    'huge-outline.xlsx',
+  )
+  const hugeExcelOutlineRes = (await documentBridge.execute({
+    action: 'readDocument',
+    mode: 'outline',
+  })) as {
+    success: boolean
+    mode?: string
+    truncated?: boolean
+    sheets?: unknown[]
+  }
+  assert.equal(hugeExcelOutlineRes.success, true)
+  assert.equal(hugeExcelOutlineRes.mode, 'outline')
+  assert.equal(hugeExcelOutlineRes.truncated, true)
+  assert.ok(Array.isArray(hugeExcelOutlineRes.sheets) && hugeExcelOutlineRes.sheets.length > 0 && hugeExcelOutlineRes.sheets.length < 1200)
+  const hugeExcelOutlineBytes = jsonUtf8ByteLength(hugeExcelOutlineRes)
+  assert.ok(
+    hugeExcelOutlineBytes <= READ_RESULT_ENVELOPE_MAX_BYTES,
+    `oversized Excel outline JSON (${hugeExcelOutlineBytes} B) must be <= ${READ_RESULT_ENVELOPE_MAX_BYTES} B`,
+  )
+
+  documentBridge.clear()
+  clearExcelWorkbookIndexCache()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9894,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyLargeDocumentAutoOutlineAndEnvelopeByteLimits()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

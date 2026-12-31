@@ -152,6 +152,14 @@ export type {
   PdfSearchMatch,
 }
 
+import {
+  jsonUtf8ByteLength,
+  PLAIN_TEXT_SAFE_CONTENT_BYTES,
+  READ_RESULT_ENVELOPE_MAX_BYTES,
+  sliceStringToJsonUtf8Bytes,
+  utf8ByteLength,
+} from './read-result-envelope'
+
 const PDF_SLICE_SAFE_BYTES = 160 * 1024
 const bridgeTextEncoder = new TextEncoder()
 
@@ -2800,52 +2808,200 @@ function buildPlainTextReadResult(
   const lines = text.split('\n')
   if (mode === 'outline') {
     const headings: Array<{ line: number; text: string }> = []
-    for (let i = 0; i < lines.length; i++) {
+    for (let i = 0; i < lines.length; i += 1) {
       const trimmed = lines[i]?.trim() ?? ''
       if (/^#{1,6}\s+/.test(trimmed)) {
         headings.push({ line: i + 1, text: trimmed.slice(0, 160) })
       }
     }
-    const outlineLines = [`[Text Outline: ${lines.length} lines, ${text.length} chars]`]
-    if (headings.length > 0) {
-      for (const h of headings.slice(0, 100)) {
-        outlineLines.push(`- L${h.line}: ${h.text}`)
+    const assembleOutline = (keepCount: number, truncated: boolean): DocumentOperationResult => {
+      const outlineLines = [`[Text Outline: ${lines.length} lines, ${text.length} chars]`]
+      const limit = Math.min(keepCount, 100)
+      for (let i = 0; i < limit; i += 1) {
+        const heading = headings[i]!
+        outlineLines.push(`- L${heading.line}: ${heading.text}`)
+      }
+      let nextStartLine: number | undefined
+      if (truncated && limit < headings.length) {
+        nextStartLine = headings[limit]!.line
+        outlineLines.push(
+          `[Outline truncated: showing ${limit}/${headings.length} headings to stay within IPC byte budget. Call read_document with {"startRow": ${nextStartLine}, "endRow": ${Math.min(lines.length, nextStartLine + 199)}} to read lines.]`,
+        )
+      }
+      return {
+        success: true,
+        mode: 'outline',
+        content: outlineLines.join('\n'),
+        totalLines: lines.length,
+        returnedLines: limit,
+        docVersion,
+        truncated,
+        ...(truncated && nextStartLine !== undefined ? { nextStartLine } : {}),
       }
     }
-    return {
-      success: true,
-      mode: 'outline',
-      content: outlineLines.join('\n'),
-      totalLines: lines.length,
-      docVersion,
-      truncated: false,
+
+    const fullOutline = assembleOutline(headings.length, false)
+    if (jsonUtf8ByteLength(fullOutline) <= READ_RESULT_ENVELOPE_MAX_BYTES) {
+      return fullOutline
     }
+    let low = 0
+    let high = Math.min(headings.length, 100)
+    let bestOutline: DocumentOperationResult | null = null
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2)
+      const candidate = assembleOutline(mid, true)
+      if (jsonUtf8ByteLength(candidate) <= READ_RESULT_ENVELOPE_MAX_BYTES) {
+        bestOutline = candidate
+        low = mid + 1
+      } else {
+        high = mid - 1
+      }
+    }
+    return bestOutline ?? assembleOutline(0, true)
   }
+
   const startLine = command.startRow ?? command.startBlock
   const endLine = command.endRow ?? command.endBlock
   const searchNeedle = command.search?.trim().toLowerCase()
-  if (startLine === undefined && endLine === undefined && !searchNeedle) {
-    return { success: true, mode, content: text, docVersion }
+  const isUnparameterized = startLine === undefined && endLine === undefined && !searchNeedle
+
+  if (isUnparameterized && utf8ByteLength(text) <= PLAIN_TEXT_SAFE_CONTENT_BYTES) {
+    const fastResult: DocumentOperationResult = {
+      success: true,
+      mode,
+      content: text,
+      totalLines: lines.length,
+      returnedLines: lines.length,
+      truncated: false,
+      docVersion,
+    }
+    if (jsonUtf8ByteLength(fastResult) <= READ_RESULT_ENVELOPE_MAX_BYTES) {
+      return fastResult
+    }
   }
+
   const from = typeof startLine === 'number' && Number.isFinite(startLine)
     ? Math.max(1, Math.floor(startLine))
     : 1
   const to = typeof endLine === 'number' && Number.isFinite(endLine)
     ? Math.max(from, Math.floor(endLine))
     : lines.length
-  let sliced = lines
+  let entries = lines
     .slice(from - 1, to)
     .map((lineText, idx) => ({ line: from + idx, text: lineText }))
   if (searchNeedle) {
-    sliced = sliced.filter((entry) => entry.text.toLowerCase().includes(searchNeedle))
+    entries = entries.filter((entry) => entry.text.toLowerCase().includes(searchNeedle))
   }
-  return {
+
+  const envelopeBaseBytes = jsonUtf8ByteLength({
     success: true,
     mode,
-    content: sliced.map((entry) => `L${entry.line}: ${entry.text}`).join('\n'),
+    content: '',
     totalLines: lines.length,
+    returnedLines: lines.length,
+    truncated: true,
+    nextStartLine: lines.length + 1,
     docVersion,
+  })
+  const noticeReserveBytes = 512
+  const maxJsonContentBytes = Math.max(
+    1024,
+    READ_RESULT_ENVELOPE_MAX_BYTES - envelopeBaseBytes - noticeReserveBytes,
+  )
+
+  const includedLines: string[] = []
+  let rawBytes = 0
+  let jsonContentBytes = 2
+  let truncated = false
+  let lastShownLine = from - 1
+
+  for (const entry of entries) {
+    const formatted = isUnparameterized ? entry.text : `L${entry.line}: ${entry.text}`
+    const lineRawBytes = utf8ByteLength(formatted) + (includedLines.length > 0 ? 1 : 0)
+    const lineJsonBytes = jsonUtf8ByteLength(formatted) + (includedLines.length > 0 ? 2 : 0)
+    if (
+      includedLines.length > 0
+      && (
+        rawBytes + lineRawBytes > PLAIN_TEXT_SAFE_CONTENT_BYTES
+        || jsonContentBytes + lineJsonBytes > maxJsonContentBytes
+      )
+    ) {
+      truncated = true
+      break
+    }
+    if (
+      includedLines.length === 0
+      && (lineRawBytes > PLAIN_TEXT_SAFE_CONTENT_BYTES || lineJsonBytes > maxJsonContentBytes)
+    ) {
+      const clipped = sliceStringToJsonUtf8Bytes(
+        formatted,
+        Math.min(PLAIN_TEXT_SAFE_CONTENT_BYTES, maxJsonContentBytes),
+      )
+      includedLines.push(clipped)
+      lastShownLine = entry.line
+      truncated = true
+      break
+    }
+    includedLines.push(formatted)
+    rawBytes += lineRawBytes
+    jsonContentBytes += lineJsonBytes
+    lastShownLine = entry.line
   }
+
+  const buildResult = (
+    lineBuffer: string[],
+    shownCount: number,
+    lastLine: number,
+    isTruncated: boolean,
+  ): DocumentOperationResult => {
+    let nextStartLine: number | undefined
+    const outputLines = [...lineBuffer]
+    if (isTruncated) {
+      if (lastLine < lines.length) {
+        nextStartLine = lastLine + 1
+      }
+      if (nextStartLine !== undefined) {
+        const suggestedEnd = Math.min(lines.length, nextStartLine + 199)
+        outputLines.push(
+          `[Truncated after line ${lastLine} of ${lines.length} (byte budget reached). Call read_document with {"startRow": ${nextStartLine}, "endRow": ${suggestedEnd}} to read more.]`,
+        )
+      } else {
+        outputLines.push(
+          `[Truncated line ${lastLine} of ${lines.length} (byte budget reached).]`,
+        )
+      }
+    }
+    return {
+      success: true,
+      mode,
+      content: outputLines.join('\n'),
+      totalLines: lines.length,
+      returnedLines: shownCount,
+      truncated: isTruncated,
+      ...(isTruncated && nextStartLine !== undefined ? { nextStartLine } : {}),
+      docVersion,
+    }
+  }
+
+  let shownCount = includedLines.length
+  let result = buildResult(includedLines, shownCount, lastShownLine, truncated)
+  while (jsonUtf8ByteLength(result) > READ_RESULT_ENVELOPE_MAX_BYTES && shownCount > 1) {
+    includedLines.pop()
+    shownCount -= 1
+    lastShownLine = entries[shownCount - 1]!.line
+    truncated = true
+    result = buildResult(includedLines, shownCount, lastShownLine, true)
+  }
+
+  if (jsonUtf8ByteLength(result) > READ_RESULT_ENVELOPE_MAX_BYTES && shownCount === 1) {
+    const clippedSingle = sliceStringToJsonUtf8Bytes(
+      includedLines[0]!,
+      Math.max(256, maxJsonContentBytes - 256),
+    )
+    result = buildResult([clippedSingle], 1, lastShownLine, true)
+  }
+
+  return result
 }
 
 function buildPdfOutlineFromText(rawText: string, totalPagesHint?: number): string {
