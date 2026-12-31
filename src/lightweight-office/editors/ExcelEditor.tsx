@@ -35,6 +35,7 @@ import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import { confirmDialog } from '@/platform/dialogs'
 import { configureFortuneRendering, registerExcelRenderingShell } from '../utils/fortune-rendering'
 import { isSamePath } from '@/lib/path'
+import { safeStorage } from '@/lib/safe-storage'
 import {
   isLoadedExcelWorkbookCurrent,
   resolveExcelWorkbookData,
@@ -1558,7 +1559,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     const shell = shellRef.current
     if (!shell || !sheets) return
     // Live content preview while dragging column/row resize handles.
-    if (localStorage.getItem('officeagentic-live-resize-disabled') === '1') return
+    if (safeStorage.get('officeagentic-live-resize-disabled') === '1') {
+      return
+    }
     return attachExcelLiveResize(
       shell,
       () => workbookRef.current as FortuneWorkbookApiLike | null,
@@ -1649,7 +1652,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
   useEffect(() => {
     const shell = shellRef.current
     if (!shell || !sheets) return
-    if (localStorage.getItem('officeagentic-smooth-excel-scroll-disabled') === '1') return
+    if (safeStorage.get('officeagentic-smooth-excel-scroll-disabled') === '1') {
+      return
+    }
     return attachExcelFrameScroll(shell)
   }, [sheets, fontLibraryReady])
 
