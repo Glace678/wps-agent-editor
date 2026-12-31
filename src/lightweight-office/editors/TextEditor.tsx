@@ -463,6 +463,37 @@ export function TextEditor({
   }), [applyText])
 
   useEffect(() => {
+    documentBridge.setPlainTextHistoryAdapter({
+      captureSnapshot: () => history.snapshot,
+      restoreSnapshot: (snapshot, expectedText) => {
+        if (!snapshot || typeof snapshot !== 'object') {
+          return false
+        }
+        const candidate = snapshot as Partial<NotepadHistorySnapshot>
+        if (
+          typeof candidate.currentText !== 'string'
+          || candidate.currentText !== expectedText
+          || !Array.isArray(candidate.deltas)
+          || typeof candidate.position !== 'number'
+          || typeof candidate.characters !== 'number'
+          || !candidate.baseMeta
+        ) {
+          return false
+        }
+        history.restore(candidate as NotepadHistorySnapshot)
+        lastPreviewShellRef.current = null
+        const currentEntry = history.current
+        const start = currentEntry ? currentEntry.start : Math.min(selectionRef.current.start, expectedText.length)
+        const end = currentEntry ? currentEntry.end : start
+        applyText(expectedText, start, end, false, false)
+        syncHistoryState()
+        return true
+      },
+    })
+    return () => documentBridge.setPlainTextHistoryAdapter(null)
+  }, [applyText, history, syncHistoryState])
+
+  useEffect(() => {
     documentBridge.setPlainTextLocateHandler(({ line, column, offset, searchText }) => {
       const content = textRef.current
       let start = 0

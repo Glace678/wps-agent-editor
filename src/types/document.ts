@@ -373,6 +373,8 @@ export interface ReadDocumentOptions {
   search?: string
 }
 
+export type RollbackTokenKind = 'bridge-memory' | 'disk-history'
+
 export interface DocumentOperationResult {
   success: boolean
   operationId?: string
@@ -382,6 +384,7 @@ export interface DocumentOperationResult {
   error?: string
   errorCode?: string
   rollbackToken?: string
+  rollbackKind?: RollbackTokenKind
   [key: string]: unknown
 }
 
@@ -397,6 +400,7 @@ export interface FileExecutionEntry {
   baseRevision?: string
   newRevision?: string
   rollbackToken?: string
+  rollbackKind?: RollbackTokenKind
   errorCode?: string
   errorMessage?: string
   postCommitWarnings?: string[]

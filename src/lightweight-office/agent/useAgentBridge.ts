@@ -25,6 +25,7 @@ import type {
   DocumentOperationResult,
   ExecutionLedger,
   FileExecutionEntry,
+  RollbackTokenKind,
 } from '@/types/document'
 import { documentBridge } from './document-bridge'
 import { estimatePayloadBytes, type SettledCacheStats } from './live-operation-queue'
@@ -121,13 +122,38 @@ export function recomputeLedgerPartialSuccess(ledger: ExecutionLedger): Executio
   return ledger
 }
 
+function resolveRollbackKind(
+  rollbackToken?: string,
+  explicitKind?: RollbackTokenKind,
+): RollbackTokenKind | undefined {
+  if (explicitKind) {
+    return explicitKind
+  }
+  if (!rollbackToken) {
+    return undefined
+  }
+  if (rollbackToken.startsWith('bridge-rb-')) {
+    return 'bridge-memory'
+  }
+  return 'disk-history'
+}
+
+function isBridgeMemoryRollbackEntry(entry: Pick<FileExecutionEntry, 'rollbackToken' | 'rollbackKind'>): boolean {
+  if (entry.rollbackKind === 'bridge-memory') {
+    return true
+  }
+  return typeof entry.rollbackToken === 'string' && entry.rollbackToken.startsWith('bridge-rb-')
+}
+
 export function recordLedgerEntry(
   ledger: ExecutionLedger,
   entry: Omit<FileExecutionEntry, 'pathKey'> & { pathKey?: string },
 ): FileExecutionEntry {
+  const resolvedKind = resolveRollbackKind(entry.rollbackToken, entry.rollbackKind)
   const normalized: FileExecutionEntry = {
     ...entry,
     pathKey: entry.pathKey ?? pathKey(entry.path),
+    ...(resolvedKind ? { rollbackKind: resolvedKind } : {}),
   }
   ledger.entries.push(normalized)
   recomputeLedgerPartialSuccess(ledger)
@@ -138,47 +164,110 @@ export interface RollbackLedgerFileDeps {
   rollbackActiveTab?: (rollbackToken: string) => DocumentOperationResult | Promise<DocumentOperationResult>
   restoreInactiveFile?: (filePath: string, versionId: string) => Promise<{ success: boolean; error?: string }>
   getCurrentFilePath?: () => string | null
+  mode?: 'latest' | 'all'
+}
+
+export interface RollbackLedgerFileResult {
+  success: boolean
+  error?: string
+  errorCode?: string
+  rolledBackCount?: number
 }
 
 /**
- * Rolls back a single `applied` entry in an `ExecutionLedger` using either the
- * active-tab bridge rollback token or the inactive-file `HistoryStore` snapshot
- * restore callback, updating the entry status to `rolled_back` on success.
+ * Rolls back `applied` entries for `targetPath` in LIFO reverse order using
+ * either the active-tab bridge rollback channel (`bridge-memory`) or the
+ * inactive-file `HistoryStore` restore callback (`disk-history`).
+ * Never passes an in-memory `bridge-rb-*` token to `restoreInactiveFile`.
  */
 export async function rollbackLedgerFile(
   ledger: ExecutionLedger,
   targetPath: string,
   deps: RollbackLedgerFileDeps = {},
-): Promise<{ success: boolean; error?: string }> {
+): Promise<RollbackLedgerFileResult> {
   const targetKey = pathKey(targetPath)
-  const entry = ledger.entries.find(
-    (item) => item.role === 'write_target' && item.status === 'applied' && item.pathKey === targetKey,
-  )
-  if (!entry || !entry.rollbackToken) {
-    return { success: false, error: 'NO_ROLLBACK_TOKEN_FOR_TARGET' }
+  const targets: FileExecutionEntry[] = []
+  for (let i = ledger.entries.length - 1; i >= 0; i -= 1) {
+    const item = ledger.entries[i]
+    if (item.role === 'write_target' && item.status === 'applied' && item.pathKey === targetKey) {
+      targets.push(item)
+      if (deps.mode !== 'all') {
+        break
+      }
+    }
   }
-  const currentFile = deps.getCurrentFilePath ? deps.getCurrentFilePath() : documentBridge.getState().filePath
-  const isActiveTab = Boolean(currentFile && isSamePath(currentFile, entry.path))
-  if (isActiveTab && entry.rollbackToken.startsWith('bridge-rb-')) {
-    const rollbackFn = deps.rollbackActiveTab ?? ((token: string) => documentBridge.rollbackOperation(token))
-    const result = await rollbackFn(entry.rollbackToken)
-    if (!result.success) {
-      return { success: false, error: result.error ?? 'ACTIVE_TAB_ROLLBACK_FAILED' }
+  if (targets.length === 0) {
+    return {
+      success: false,
+      errorCode: 'NO_ROLLBACK_TOKEN_FOR_TARGET',
+      error: 'NO_ROLLBACK_TOKEN_FOR_TARGET',
+      rolledBackCount: 0,
+    }
+  }
+
+  let rolledBackCount = 0
+  for (const entry of targets) {
+    if (!entry.rollbackToken) {
+      return {
+        success: false,
+        errorCode: 'NO_ROLLBACK_TOKEN_FOR_TARGET',
+        error: 'NO_ROLLBACK_TOKEN_FOR_TARGET',
+        rolledBackCount,
+      }
+    }
+
+    const currentFile = deps.getCurrentFilePath
+      ? deps.getCurrentFilePath()
+      : documentBridge.getState().filePath
+    const isActiveTab = Boolean(currentFile && isSamePath(currentFile, entry.path))
+
+    if (isBridgeMemoryRollbackEntry(entry)) {
+      if (!isActiveTab) {
+        return {
+          success: false,
+          errorCode: 'ACTIVE_TAB_REQUIRED_FOR_MEMORY_ROLLBACK',
+          error: 'ACTIVE_TAB_REQUIRED_FOR_MEMORY_ROLLBACK: Switch back to the target tab before rolling back an in-memory edit',
+          rolledBackCount,
+        }
+      }
+      const rollbackFn = deps.rollbackActiveTab ?? ((token: string) => documentBridge.rollbackOperation(token))
+      const result = await rollbackFn(entry.rollbackToken)
+      if (!result.success) {
+        return {
+          success: false,
+          ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+          error: result.error ?? 'ACTIVE_TAB_ROLLBACK_FAILED',
+          rolledBackCount,
+        }
+      }
+      entry.status = 'rolled_back'
+      rolledBackCount += 1
+      recomputeLedgerPartialSuccess(ledger)
+      continue
+    }
+
+    if (!deps.restoreInactiveFile) {
+      return {
+        success: false,
+        errorCode: 'INACTIVE_FILE_RESTORE_UNAVAILABLE',
+        error: 'INACTIVE_FILE_RESTORE_UNAVAILABLE',
+        rolledBackCount,
+      }
+    }
+    const restored = await deps.restoreInactiveFile(entry.path, entry.rollbackToken)
+    if (!restored.success) {
+      return {
+        success: false,
+        error: restored.error ?? 'INACTIVE_FILE_RESTORE_FAILED',
+        rolledBackCount,
+      }
     }
     entry.status = 'rolled_back'
+    rolledBackCount += 1
     recomputeLedgerPartialSuccess(ledger)
-    return { success: true }
   }
-  if (!deps.restoreInactiveFile) {
-    return { success: false, error: 'INACTIVE_FILE_RESTORE_UNAVAILABLE' }
-  }
-  const restored = await deps.restoreInactiveFile(entry.path, entry.rollbackToken)
-  if (!restored.success) {
-    return { success: false, error: restored.error ?? 'INACTIVE_FILE_RESTORE_FAILED' }
-  }
-  entry.status = 'rolled_back'
-  recomputeLedgerPartialSuccess(ledger)
-  return { success: true }
+
+  return { success: true, rolledBackCount }
 }
 
 function buildFallbackPreview(
