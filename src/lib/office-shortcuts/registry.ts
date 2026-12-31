@@ -78,10 +78,14 @@ export function loadChordOverrides(): Record<string, string> {
     const parsed: unknown = JSON.parse(raw)
     if (!parsed || typeof parsed !== 'object') return {}
     // Reject unknown bindings, non-string values, and chords that do not parse.
-    // Storage is not trusted: drop invalid entries instead of applying them.
+    // An explicit empty string ("") is preserved as an intentional unbind so
+    // `loadChordOverrides()` and `buildNativeMenuAccelerators()` share the same contract.
     const result: Record<string, string> = {}
     for (const [bindingId, chord] of Object.entries(parsed as Record<string, unknown>)) {
-      if (KNOWN_BINDING_IDS.has(bindingId) && isParseableChord(chord)) {
+      if (!KNOWN_BINDING_IDS.has(bindingId)) continue
+      if (typeof chord === 'string' && chord.trim() === '') {
+        result[bindingId] = ''
+      } else if (isParseableChord(chord)) {
         result[bindingId] = chord.trim()
       }
     }

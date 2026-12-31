@@ -1172,7 +1172,6 @@ pub fn app_i18n_set_language(
 enum MenuActionDispatch<'a> {
     Quit,
     CloseWindow,
-    ToggleFullscreen,
     Reload { force: bool },
     ToggleDevTools,
     ShowAbout,
@@ -1183,14 +1182,15 @@ fn route_menu_action(action: &str) -> Option<MenuActionDispatch<'_>> {
     match action {
         "quit" | "quit-app" => Some(MenuActionDispatch::Quit),
         "close-window" => Some(MenuActionDispatch::CloseWindow),
-        "toggle-fullscreen" => Some(MenuActionDispatch::ToggleFullscreen),
         "reload" => Some(MenuActionDispatch::Reload { force: false }),
         "force-reload" => Some(MenuActionDispatch::Reload { force: true }),
         "toggle-dev-tools" => Some(MenuActionDispatch::ToggleDevTools),
         "show-about" => Some(MenuActionDispatch::ShowAbout),
         "open-file" | "open-folder" | "save" | "save-as" | "print" | "undo" | "redo" | "cut"
-        | "copy" | "paste" | "select-all" | "reset-zoom" | "zoom-in" | "zoom-out" | "new-agent"
-        | "open-terminal" | "run-multi-agent" => Some(MenuActionDispatch::EmitMenuEvent(action)),
+        | "copy" | "paste" | "select-all" | "reset-zoom" | "zoom-in" | "zoom-out"
+        | "toggle-fullscreen" | "new-agent" | "open-terminal" | "run-multi-agent" => {
+            Some(MenuActionDispatch::EmitMenuEvent(action))
+        }
         _ => None,
     }
 }
@@ -1209,14 +1209,6 @@ fn perform_window_menu_action(
         MenuActionDispatch::CloseWindow => {
             window
                 .emit_to(window.label(), CLOSE_REQUESTED_EVENT, ())
-                .map_err(|error| AppError::internal(error.to_string()))?;
-        }
-        MenuActionDispatch::ToggleFullscreen => {
-            let fullscreen = window
-                .is_fullscreen()
-                .map_err(|error| AppError::internal(error.to_string()))?;
-            window
-                .set_fullscreen(!fullscreen)
                 .map_err(|error| AppError::internal(error.to_string()))?;
         }
         MenuActionDispatch::Reload { force } => {
@@ -1883,13 +1875,34 @@ pub(crate) fn build_application_menu(app: &tauri::AppHandle) -> tauri::Result<Me
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const SYNCABLE_NATIVE_MENU_IDS: &[&str] = &[
     "open-file",
+    "open-folder",
     "save",
     "save-as",
     "print",
+    "reload",
     "reset-zoom",
     "zoom-in",
     "zoom-out",
+    "toggle-fullscreen",
+    "run-multi-agent",
 ];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn all_macos_custom_menu_specs() -> impl Iterator<Item = &'static NativeMenuItemSpec> {
+    MACOS_APP_MENU_CUSTOM_ITEMS
+        .iter()
+        .chain(MACOS_FILE_MENU_PRIMARY_ITEMS.iter())
+        .chain(MACOS_FILE_MENU_LIFECYCLE_ITEMS.iter())
+        .chain(MACOS_VIEW_MENU_ITEMS.iter())
+        .chain(MACOS_AGENT_MENU_ITEMS.iter())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn default_native_menu_accelerator(id: &str) -> Option<String> {
+    all_macos_custom_menu_specs()
+        .find(|spec| spec.id == id)
+        .and_then(|spec| normalize_native_menu_accelerator(spec.accelerator))
+}
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2012,14 +2025,63 @@ fn normalize_native_menu_accelerator(raw: Option<&str>) -> Option<String> {
 fn resolve_native_menu_accelerator_updates(
     accelerators: &HashMap<String, Option<String>>,
 ) -> Vec<NativeMenuAcceleratorUpdate> {
+    let mut occupied: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // Pass 0: reserve accelerators owned by non-syncable (lifecycle/static) items
+    // as well as syncable items omitted from this payload (which keep their defaults).
+    for spec in all_macos_custom_menu_specs() {
+        let is_syncable = SYNCABLE_NATIVE_MENU_IDS.contains(&spec.id);
+        if !is_syncable || !accelerators.contains_key(spec.id) {
+            if let Some(raw) = spec.accelerator {
+                if let Some(normalized) = normalize_native_menu_accelerator(Some(raw)) {
+                    occupied.insert(normalized.to_ascii_lowercase());
+                } else {
+                    occupied.insert(raw.trim().to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    // Pass 1: reserve syncable items that explicitly keep their own default accelerator
+    // so a custom rebind on an earlier item cannot hijack an unchanged item's default.
+    let mut preserved_defaults: std::collections::HashSet<&'static str> =
+        std::collections::HashSet::new();
+    for &id in SYNCABLE_NATIVE_MENU_IDS {
+        let Some(raw) = accelerators.get(id) else {
+            continue;
+        };
+        let Some(candidate) = normalize_native_menu_accelerator(raw.as_deref()) else {
+            continue;
+        };
+        if default_native_menu_accelerator(id).as_deref() == Some(candidate.as_str())
+            && occupied.insert(candidate.to_ascii_lowercase())
+        {
+            preserved_defaults.insert(id);
+        }
+    }
+
+    // Pass 2: build deterministic updates, rejecting any duplicate accelerator claim.
     let mut updates = Vec::new();
     for &id in SYNCABLE_NATIVE_MENU_IDS {
-        if let Some(raw) = accelerators.get(id) {
-            updates.push(NativeMenuAcceleratorUpdate {
-                id,
-                accelerator: normalize_native_menu_accelerator(raw.as_deref()),
-            });
-        }
+        let Some(raw) = accelerators.get(id) else {
+            continue;
+        };
+        let accelerator = match normalize_native_menu_accelerator(raw.as_deref()) {
+            Some(candidate) => {
+                if preserved_defaults.contains(id)
+                    || occupied.insert(candidate.to_ascii_lowercase())
+                {
+                    Some(candidate)
+                } else {
+                    log::warn!(
+                        "Rejecting duplicate macOS native menu accelerator '{candidate}' for '{id}'"
+                    );
+                    None
+                }
+            }
+            None => None,
+        };
+        updates.push(NativeMenuAcceleratorUpdate { id, accelerator });
     }
     updates
 }
@@ -2978,7 +3040,7 @@ mod tests {
         );
         assert_eq!(
             route_menu_action("toggle-fullscreen"),
-            Some(MenuActionDispatch::ToggleFullscreen)
+            Some(MenuActionDispatch::EmitMenuEvent("toggle-fullscreen"))
         );
         assert_eq!(
             route_menu_action("reload"),
@@ -3081,7 +3143,7 @@ mod tests {
         );
         assert_eq!(
             route_menu_action("toggle-fullscreen"),
-            Some(MenuActionDispatch::ToggleFullscreen)
+            Some(MenuActionDispatch::EmitMenuEvent("toggle-fullscreen"))
         );
         assert_eq!(
             route_menu_action("reset-zoom"),
@@ -3213,6 +3275,109 @@ mod tests {
                 },
                 NativeMenuAcceleratorUpdate {
                     id: "zoom-out",
+                    accelerator: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sync_native_menu_accelerators_suspend_clears_all_non_lifecycle_and_rejects_duplicates() {
+        // Suspending clears all 11 non-lifecycle syncable items while ignoring lifecycle IDs.
+        let mut suspend_payload: HashMap<String, Option<String>> = SYNCABLE_NATIVE_MENU_IDS
+            .iter()
+            .map(|&id| (id.to_owned(), None))
+            .collect();
+        suspend_payload.insert("quit-app".to_owned(), None);
+        suspend_payload.insert("close-window".to_owned(), None);
+
+        let suspend_updates = resolve_native_menu_accelerator_updates(&suspend_payload);
+        assert_eq!(suspend_updates.len(), 11);
+        assert!(suspend_updates.iter().all(|u| u.accelerator.is_none()));
+        assert!(!suspend_updates
+            .iter()
+            .any(|u| matches!(u.id, "quit-app" | "close-window")));
+
+        // Partial payload: trying to bind save to an unmentioned item's default
+        // (open-folder = CmdOrCtrl+Shift+O, run-multi-agent = CmdOrCtrl+Shift+A,
+        // reload = CmdOrCtrl+R, toggle-fullscreen = F11) must be rejected.
+        let mut collision_with_unmentioned = HashMap::new();
+        collision_with_unmentioned.insert("save".to_owned(), Some("CmdOrCtrl+Shift+O".to_owned()));
+        collision_with_unmentioned.insert("print".to_owned(), Some("CmdOrCtrl+Shift+A".to_owned()));
+        collision_with_unmentioned.insert("zoom-in".to_owned(), Some("CmdOrCtrl+R".to_owned()));
+        collision_with_unmentioned.insert("zoom-out".to_owned(), Some("F11".to_owned()));
+        let unmentioned_updates =
+            resolve_native_menu_accelerator_updates(&collision_with_unmentioned);
+        assert_eq!(
+            unmentioned_updates,
+            vec![
+                NativeMenuAcceleratorUpdate {
+                    id: "save",
+                    accelerator: None,
+                },
+                NativeMenuAcceleratorUpdate {
+                    id: "print",
+                    accelerator: None,
+                },
+                NativeMenuAcceleratorUpdate {
+                    id: "zoom-in",
+                    accelerator: None,
+                },
+                NativeMenuAcceleratorUpdate {
+                    id: "zoom-out",
+                    accelerator: None,
+                },
+            ]
+        );
+
+        // Full payload where open-file tries to steal open-folder's default:
+        // open-folder keeps its default and open-file's duplicate is rejected.
+        let mut full_collision = HashMap::new();
+        full_collision.insert("open-file".to_owned(), Some("CmdOrCtrl+Shift+O".to_owned()));
+        full_collision.insert(
+            "open-folder".to_owned(),
+            Some("CmdOrCtrl+Shift+O".to_owned()),
+        );
+        // Two custom rebinds claiming the same non-default accelerator: first wins, second rejected.
+        full_collision.insert("save".to_owned(), Some("CmdOrCtrl+Alt+K".to_owned()));
+        full_collision.insert("print".to_owned(), Some("CmdOrCtrl+Alt+K".to_owned()));
+        let full_updates = resolve_native_menu_accelerator_updates(&full_collision);
+        assert_eq!(
+            full_updates,
+            vec![
+                NativeMenuAcceleratorUpdate {
+                    id: "open-file",
+                    accelerator: None,
+                },
+                NativeMenuAcceleratorUpdate {
+                    id: "open-folder",
+                    accelerator: Some("CmdOrCtrl+Shift+O".to_owned()),
+                },
+                NativeMenuAcceleratorUpdate {
+                    id: "save",
+                    accelerator: Some("CmdOrCtrl+Alt+K".to_owned()),
+                },
+                NativeMenuAcceleratorUpdate {
+                    id: "print",
+                    accelerator: None,
+                },
+            ]
+        );
+
+        // Explicitly clearing open-folder allows another item to bind CmdOrCtrl+Shift+O.
+        let mut unbound_transfer = HashMap::new();
+        unbound_transfer.insert("open-file".to_owned(), Some("CmdOrCtrl+Shift+O".to_owned()));
+        unbound_transfer.insert("open-folder".to_owned(), None);
+        let transfer_updates = resolve_native_menu_accelerator_updates(&unbound_transfer);
+        assert_eq!(
+            transfer_updates,
+            vec![
+                NativeMenuAcceleratorUpdate {
+                    id: "open-file",
+                    accelerator: Some("CmdOrCtrl+Shift+O".to_owned()),
+                },
+                NativeMenuAcceleratorUpdate {
+                    id: "open-folder",
                     accelerator: None,
                 },
             ]

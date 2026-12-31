@@ -3,6 +3,7 @@ import { desktopApi, isTauriAvailable } from '@/platform'
 import { documentBridge } from '@/lightweight-office/agent/document-bridge'
 import { useAgentStore } from '@/stores/agent.store'
 import { runCloseGuard } from './close-guard'
+import { shouldIgnoreNativeMenuAction } from './app-menu-events'
 import { flushFileSession } from './file-session-persistence'
 import { flushAgentLifecycle, hasAgentLifecycleFlusher } from './agent-session-lifecycle'
 
@@ -266,6 +267,7 @@ export function useNativeCloseGuard(): void {
         )
       }],
       [RELOAD_REQUEST_EVENT, (payload) => {
+        if (shouldIgnoreNativeMenuAction()) return
         const force = Boolean((payload as ReloadPayload)?.force)
         void coordinator.beginFlow('reload', async () => {
           await cancelActiveAgentRunBeforeReload()

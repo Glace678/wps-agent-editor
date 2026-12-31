@@ -12,6 +12,7 @@ import {
   isMacPlatform,
   parseChord,
   saveChordOverrides,
+  setNativeMenuAcceleratorsSuspended,
   type ShortcutBinding,
   type ShortcutCategory,
   type ShortcutContext,
@@ -32,7 +33,10 @@ function sanitizeOverrides(raw: Record<string, unknown>): Record<string, string>
   for (const [id, value] of Object.entries(raw)) {
     if (!knownIds.has(id)) continue
     if (typeof value !== 'string') continue
-    if (!value.trim()) continue
+    if (!value.trim()) {
+      clean[id] = ''
+      continue
+    }
     try {
       if (!parseChord(value).key) continue
     } catch {
@@ -43,10 +47,13 @@ function sanitizeOverrides(raw: Record<string, unknown>): Record<string, string>
   return clean
 }
 
-/** 读取某个 binding 的有效覆盖值，非法/缺失时回退默认 chord。 */
+/** 读取某个 binding 的有效覆盖值，空串表示显式解绑，缺失时回退默认 chord。 */
 function resolveChord(overrides: Record<string, string>, binding: ShortcutBinding): string {
-  const value = overrides[binding.id]
-  return typeof value === 'string' && value.trim() ? value : binding.defaultChord
+  if (Object.prototype.hasOwnProperty.call(overrides, binding.id)) {
+    const value = overrides[binding.id]
+    return typeof value === 'string' ? value : binding.defaultChord
+  }
+  return binding.defaultChord
 }
 
 const CATEGORY_KEY = {
@@ -122,8 +129,20 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
     }, 1200)
   }
 
-  useEffect(() => () => {
-    if (savedFlashTimerRef.current !== null) window.clearTimeout(savedFlashTimerRef.current)
+  useEffect(() => {
+    const handleWindowBlur = () => {
+      setRecordingId(null)
+      setDraftChord('')
+      setConflicts(null)
+      latchedModifiers.current = []
+      setNativeMenuAcceleratorsSuspended(false)
+    }
+    window.addEventListener('blur', handleWindowBlur)
+    return () => {
+      window.removeEventListener('blur', handleWindowBlur)
+      setNativeMenuAcceleratorsSuspended(false)
+      if (savedFlashTimerRef.current !== null) window.clearTimeout(savedFlashTimerRef.current)
+    }
   }, [])
 
   const rows = useMemo(() => {
@@ -158,6 +177,7 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
     setDraftChord('')
     setConflicts(null)
     latchedModifiers.current = []
+    setNativeMenuAcceleratorsSuspended(false)
   }
 
   const resetAll = () => {
@@ -183,6 +203,7 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
     setConflicts(null)
     setSavedFlash(false)
     latchedModifiers.current = []
+    setNativeMenuAcceleratorsSuspended(true)
   }
 
   const stopRecording = (id: string) => {
@@ -243,8 +264,7 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
     }
     setOverrides(next)
     saveChordOverrides(next)
-    setRecordingId(null)
-    setDraftChord('')
+    clearRecordingState()
     flashSaved()
     event.currentTarget.blur()
   }
@@ -283,7 +303,7 @@ export function ShortcutSettingsPanel({ onClose }: { onClose?: () => void }) {
                 </tr>
                 {bindings.map((b) => {
                   const chord = resolveChord(overrides, b)
-                  const customized = Boolean(overrides[b.id])
+                  const customized = Object.prototype.hasOwnProperty.call(overrides, b.id)
                   const localizedLabel = getLocalizedShortcutCommandLabel(b, t)
                   const isRecording = recordingId === b.id
                   const rowConflicts = conflicts?.bindingId === b.id ? conflicts.bindings : []
