@@ -65,12 +65,26 @@ function makeMockModel(uriStr: string, value: string, language = 'typescript'): 
   return model
 }
 
+const createdWebWorkerCalls: Array<{
+  worker: Promise<unknown>
+  host?: unknown
+  keepIdleModels?: boolean
+}> = []
+
 const mockMonacoModule = {
   Uri: { file: (p: string) => ({ toString: () => `file://${p}` }) },
   KeyMod: { CtrlCmd: 1, Shift: 2, Alt: 4 },
   KeyCode: { KeyS: 1, Tab: 2, KeyW: 3, KeyN: 4, F12: 5, KeyH: 6, KeyI: 7, F2: 8, KeyR: 9, F5: 10, F10: 11, F11: 12 },
   editor: {
     defineTheme: () => {},
+    createWebWorker: (opts: { worker: Promise<unknown>; host?: unknown; keepIdleModels?: boolean }) => {
+      createdWebWorkerCalls.push(opts)
+      return {
+        getProxy: async () => ({}),
+        withSyncedResources: async () => ({}),
+        dispose: () => {},
+      }
+    },
     getModel: (uri: { toString: () => string }) => mockModels.get(uri.toString()) ?? null,
     getModels: () => [...mockModels.values()],
     createModel: (value: string, language: string, uri: { toString: () => string }) => makeMockModel(uri.toString(), value, language),
@@ -764,12 +778,88 @@ function testGetCursorPositionEdgeCases(): void {
   }
 }
 
+async function testMonacoWorkersShim(): Promise<void> {
+  const { createWebWorker } = await import('../src/lightweight-office/utils/monaco-workers-shim') as {
+    createWebWorker: (opts: {
+      label?: string
+      moduleId?: string
+      createWorker?: () => unknown
+      createData?: unknown
+      host?: Record<string, (...args: unknown[]) => unknown>
+      keepIdleModels?: boolean
+    }) => unknown
+  }
+
+  const prevEnv = g.MonacoEnvironment
+  try {
+    // 1. Delegates to MonacoEnvironment.getWorker, sends handshake messages, and forwards options.
+    createdWebWorkerCalls.length = 0
+    const postedMessages: unknown[] = []
+    const requestedLabels: Array<{ moduleId: string; label: string }> = []
+    const fakeWorker = {
+      label: 'typescript',
+      terminated: false,
+      terminate() { this.terminated = true },
+      postMessage(msg: unknown) { postedMessages.push(msg) },
+    }
+    g.MonacoEnvironment = {
+      getWorker(moduleId: string, label: string) {
+        requestedLabels.push({ moduleId, label })
+        return fakeWorker
+      },
+    }
+    const host = { ping: () => 'pong' }
+    const createData = { compilerOptions: { strict: true } }
+    createWebWorker({
+      label: 'typescript',
+      moduleId: 'vs/language/typescript/tsWorker',
+      createData,
+      host,
+      keepIdleModels: true,
+    })
+
+    assert.deepEqual(requestedLabels, [{ moduleId: 'workerMain.js', label: 'typescript' }])
+    assert.equal(createdWebWorkerCalls.length, 1)
+    assert.equal(createdWebWorkerCalls[0].host, host)
+    assert.equal(createdWebWorkerCalls[0].keepIdleModels, true)
+    const resolvedWorker = await createdWebWorkerCalls[0].worker
+    assert.equal(resolvedWorker, fakeWorker)
+    assert.deepEqual(postedMessages, ['ignore', createData])
+
+    // 2. Falls back to default label and opts.createWorker when MonacoEnvironment is absent.
+    createdWebWorkerCalls.length = 0
+    const fallbackMessages: unknown[] = []
+    const fallbackWorker = {
+      postMessage(msg: unknown) { fallbackMessages.push(msg) },
+    }
+    delete g.MonacoEnvironment
+    createWebWorker({
+      createWorker: () => fallbackWorker,
+      createData: { mode: 'json' },
+    })
+    assert.equal(createdWebWorkerCalls.length, 1)
+    assert.equal(await createdWebWorkerCalls[0].worker, fallbackWorker)
+    assert.deepEqual(fallbackMessages, ['ignore', { mode: 'json' }])
+
+    // 3. Throws explicit error when neither MonacoEnvironment nor createWorker is provided.
+    assert.throws(
+      () => {
+        createWebWorker({ label: 'css' })
+      },
+      /MonacoEnvironment\.getWorkerUrl or MonacoEnvironment\.getWorker/,
+    )
+  } finally {
+    g.MonacoEnvironment = prevEnv
+  }
+}
+
 async function main(): Promise<void> {
   await testMonacoWorkerLifecycleAndEagerSync()
+  await testMonacoWorkersShim()
   await testMonacoModelRefCountingAndDisposal()
   testNotepadHistoryDeltaAndAggregateCap()
   testGetCursorPositionEdgeCases()
-  console.log('Monaco worker lifecycle, model refcounting, NotepadHistory deltas, and getCursorPosition regressions passed')
+  console.log('Monaco worker lifecycle, workers shim, model refcounting, NotepadHistory deltas, and getCursorPosition regressions passed')
 }
 
 main().catch((error) => {

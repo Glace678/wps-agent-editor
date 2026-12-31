@@ -1,10 +1,54 @@
 import { createHash } from 'node:crypto'
 import { realpathSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import { defineConfig, type Plugin } from 'vite'
 import type { OutputChunk } from 'rollup'
 import react from '@vitejs/plugin-react'
 import tauriConfig from './src-tauri/tauri.conf.json'
+
+const monacoWorkersShimPath = resolve(__dirname, 'src/lightweight-office/utils/monaco-workers-shim.ts')
+const monacoInternalWorkersSuffix = '/node_modules/monaco-editor/esm/vs/internal/common/workers.js'
+
+const excludedMonacoModuleMarkers = [
+  '/node_modules/monaco-editor/esm/vs/internal/common/workers.js',
+  '/node_modules/monaco-editor/esm/vs/editor/browser/widget/diffeditor/diffeditor.contribution.js',
+  '/node_modules/monaco-editor/esm/vs/editor/contrib/inlinecompletions/browser/inlinecompletions.contribution.js',
+  '/node_modules/monaco-editor/esm/vs/editor/contrib/gpu/browser/gpuactions.js',
+  '/node_modules/monaco-editor/esm/vs/editor/standalone/browser/quickaccess/standalonehelpquickaccess.js',
+  '/node_modules/monaco-editor/esm/vs/editor/standalone/browser/quickaccess/standalonegotolinequickaccess.js',
+  '/node_modules/monaco-editor/esm/vs/editor/standalone/browser/quickaccess/standalonegotosymbolquickaccess.js',
+  '/node_modules/monaco-editor/esm/vs/editor/standalone/browser/quickaccess/standalonecommandsquickaccess.js',
+] as const
+
+function stripModuleQuery(id: string): string {
+  const queryIndex = id.indexOf('?')
+  return queryIndex >= 0 ? id.slice(0, queryIndex) : id
+}
+
+function monacoWorkersShimPlugin(): Plugin {
+  return {
+    name: 'office-agentic-monaco-workers-shim',
+    enforce: 'pre',
+    resolveId(source, importer) {
+      if (!importer) {
+        return null
+      }
+      const cleanImporter = stripModuleQuery(importer).replaceAll('\\', '/')
+      if (!cleanImporter.includes('/node_modules/monaco-editor/')) {
+        return null
+      }
+      const cleanSource = stripModuleQuery(source)
+      if (!cleanSource.startsWith('.')) {
+        return null
+      }
+      const resolvedTarget = resolve(dirname(cleanImporter), cleanSource).replaceAll('\\', '/')
+      if (resolvedTarget.endsWith(monacoInternalWorkersSuffix)) {
+        return monacoWorkersShimPath
+      }
+      return null
+    },
+  }
+}
 
 const host = process.env.TAURI_DEV_HOST
 const devServerUrl = new URL(tauriConfig.build.devUrl)
@@ -67,6 +111,21 @@ function chunkEngines(chunk: OutputChunk): string[] {
   return [...engines].sort()
 }
 
+function collectExcludedMonacoModules(chunks: readonly OutputChunk[]): string[] {
+  const matched = new Set<string>()
+  for (const chunk of chunks) {
+    for (const moduleId of Object.keys(chunk.modules)) {
+      const normalized = stripModuleQuery(moduleId).replaceAll('\\', '/').toLowerCase()
+      for (const marker of excludedMonacoModuleMarkers) {
+        if (normalized.endsWith(marker)) {
+          matched.add(`${chunk.fileName}:${marker}`)
+        }
+      }
+    }
+  }
+  return [...matched].sort()
+}
+
 function bundleContractPlugin(): Plugin {
   return {
     name: 'office-agentic-bundle-contract',
@@ -88,10 +147,16 @@ function bundleContractPlugin(): Plugin {
           engines: chunkEngines(chunk),
         },
       ]))
+      const excludedMonacoModules = collectExcludedMonacoModules(chunks)
       this.emitFile({
         type: 'asset',
         fileName: '.vite/bundle-contract.json',
-        source: `${JSON.stringify({ schemaVersion: 1, entry: entry.fileName, chunks: chunkContract }, null, 2)}\n`,
+        source: `${JSON.stringify({
+          schemaVersion: 1,
+          entry: entry.fileName,
+          chunks: chunkContract,
+          excludedMonacoModules,
+        }, null, 2)}\n`,
       })
     },
   }
@@ -99,12 +164,15 @@ function bundleContractPlugin(): Plugin {
 
 export default defineConfig({
   root: resolve(__dirname, 'src/renderer'),
-  plugins: [react(), devServerIdentityPlugin(), bundleContractPlugin()],
+  plugins: [monacoWorkersShimPlugin(), react(), devServerIdentityPlugin(), bundleContractPlugin()],
   resolve: {
     alias: {
       '@': resolve(__dirname, 'src'),
       '@hocuspocus/provider': resolve(__dirname, 'src/lightweight-office/stubs/hocuspocus-provider-stub.ts'),
       yjs: resolve(__dirname, 'src/lightweight-office/stubs/yjs-stub.ts'),
+      'monaco-editor/esm/vs/internal/common/workers.js': monacoWorkersShimPath,
+      'monaco-editor/internal/common/workers.js': monacoWorkersShimPath,
+      'monaco-editor/internal/common/workers': monacoWorkersShimPath,
     },
   },
   // Stamp-verified cache invalidation in scripts/clear-vite-cache.mjs automatically
