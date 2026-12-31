@@ -1193,17 +1193,29 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
           target = selected
         }
         const overwritesOriginal = normalizeWorkbookCacheKey(target) === normalizeWorkbookCacheKey(filePath)
-        // Re-verify active cell edit commit right before snapshotting in case an
-        // edit became active while confirmation dialogs were open.
-        await commitActiveCellEdit(isCurrent)
+        const { snapshot, writtenFingerprint } = await documentBridge.runWithMutationBarrier(async () => {
+          if (!isCurrent()) {
+            throw new Error(t('errors.cancelled'))
+          }
+          // Re-verify active cell edit commit right before snapshotting in case an
+          // edit became active while confirmation dialogs were open.
+          await commitActiveCellEdit(isCurrent)
+          if (!isCurrent()) {
+            throw new Error(t('errors.cancelled'))
+          }
+          // Snapshot after target selection. Edits to the same tab while serializing
+          // or writing must remain dirty instead of being mistaken for saved.
+          const currentSnapshot = workbookRef.current?.getAllSheets()
+          if (!currentSnapshot?.length) {
+            throw new Error(t('excelEditor.cannotLoadGeneric'))
+          }
+          return {
+            snapshot: currentSnapshot,
+            writtenFingerprint: fingerprintExcelSheets(currentSnapshot),
+          }
+        })
         if (!isCurrent()) {
           throw new Error(t('errors.cancelled'))
-        }
-        // Snapshot after target selection. Edits to the same tab while serializing
-        // or writing must remain dirty instead of being mistaken for saved.
-        const snapshot = workbookRef.current?.getAllSheets()
-        if (!snapshot?.length) {
-          throw new Error(t('excelEditor.cannotLoadGeneric'))
         }
         const isCsvTarget = getExtension(target) === 'csv'
         const preservationAssessment = evaluatePreservedPartsForExport(
@@ -1235,7 +1247,6 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
             throw new Error(t('errors.cancelled'))
           }
         }
-        const writtenFingerprint = fingerprintExcelSheets(snapshot)
         let buffer: ArrayBuffer | null = isCsvTarget
           ? sheetsToCsvBuffer(snapshot)
           : await exportSheetsToXlsxBuffer(

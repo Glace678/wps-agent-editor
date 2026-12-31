@@ -1207,6 +1207,16 @@ export const documentBridge = {
     return agentMutating
   },
 
+  /**
+   * Runs `fn` after any in-flight agent command finishes and blocks subsequent
+   * agent commands until `fn` settles. Enqueued without operationId/runId so it
+   * never enters the settled idempotency cache and cannot be cancelled by
+   * `cancelRun` or `cancelOperation`.
+   */
+  runWithMutationBarrier<T>(fn: () => Promise<T> | T): Promise<T> {
+    return operationQueue.enqueue({}, fn)
+  },
+
   beginRun(runId: string, filePath: string | null): void {
     const mountedSameFile = Boolean(
       filePath !== null && state.filePath !== null && isSamePath(state.filePath, filePath),
