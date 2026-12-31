@@ -3,8 +3,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const LOGO_LIMITS = Object.freeze({
-  maxFileBytes: 32 * 1024,
-  maxTotalBytes: 700 * 1024,
+  maxFileBytes: 24 * 1024,
+  maxTotalBytes: 400 * 1024,
   maxBitmapDimensionPx: 128,
 })
 
@@ -232,11 +232,122 @@ export function validateLogoBudgets(assetDir, assetFiles, limits = LOGO_LIMITS) 
   return { totalBytes, maxFileBytes, maxFileName, issues }
 }
 
+export function parseProviderAssetAliases(sourceText) {
+  const match = sourceText.match(
+    /export\s+const\s+PROVIDER_ASSET_ALIASES\b[^=]*=\s*Object\.freeze\(\s*\{([\s\S]*?)\}\s*\)/,
+  )
+  if (!match) {
+    throw new Error('PROVIDER_ASSET_ALIASES export not found in src/lib/provider-logos.ts')
+  }
+  const body = match[1].replace(/\/\/[^\n]*/g, '')
+  const aliases = Object.create(null)
+  const entryPattern = /(?:(['"])([A-Za-z0-9_-]+)\1|([A-Za-z0-9_-]+))\s*:\s*(['"])([A-Za-z0-9_-]+)\4\s*,?/g
+  let lastIndex = 0
+  for (const entryMatch of body.matchAll(entryPattern)) {
+    const gap = body.slice(lastIndex, entryMatch.index).trim()
+    if (gap.length > 0) {
+      throw new Error(`unexpected token in PROVIDER_ASSET_ALIASES: ${JSON.stringify(gap)}`)
+    }
+    const key = entryMatch[2] ?? entryMatch[3]
+    const target = entryMatch[5]
+    if (Object.prototype.hasOwnProperty.call(aliases, key)) {
+      throw new Error(`duplicate key in PROVIDER_ASSET_ALIASES: ${key}`)
+    }
+    aliases[key] = target
+    lastIndex = entryMatch.index + entryMatch[0].length
+  }
+  const trailing = body.slice(lastIndex).trim()
+  if (trailing.length > 0) {
+    throw new Error(`unexpected trailing token in PROVIDER_ASSET_ALIASES: ${JSON.stringify(trailing)}`)
+  }
+  return Object.freeze(aliases)
+}
+
+export function validateProviderAssetMappings({
+  assetFiles,
+  knownIds,
+  providers,
+  aliasAssets,
+  providerAssetAliases,
+}) {
+  const assetsById = new Map()
+  for (const file of assetFiles) {
+    const stem = file.replace(/\.[^.]+$/, '')
+    const files = assetsById.get(stem) ?? []
+    files.push(file)
+    assetsById.set(stem, files)
+  }
+
+  const duplicates = [...assetsById.entries()].filter(([, files]) => files.length > 1)
+  const assetFileSet = new Set(assetFiles)
+  const referencedAssetFiles = new Set()
+  const missing = []
+  const mappingIssues = []
+
+  for (const id of knownIds) {
+    const source = providers[id] ?? aliasAssets[id]
+    if (!source) {
+      continue
+    }
+    const assetFile = source.assetFile
+    const isSafeBasename = typeof assetFile === 'string'
+      && assetFile.length > 0
+      && path.basename(assetFile) === assetFile
+      && !assetFile.includes('/')
+      && !assetFile.includes('\\')
+    if (!isSafeBasename || !assetFileSet.has(assetFile)) {
+      missing.push(`${id} (${assetFile ?? 'missing assetFile'})`)
+      continue
+    }
+    referencedAssetFiles.add(assetFile)
+    const assetStem = assetFile.replace(/\.[^.]+$/, '')
+    if (assetStem !== id) {
+      const mappedTarget = Object.prototype.hasOwnProperty.call(providerAssetAliases, id)
+        ? providerAssetAliases[id]
+        : undefined
+      if (mappedTarget !== assetStem) {
+        mappingIssues.push(
+          `${id}: shared assetFile ${assetFile} requires PROVIDER_ASSET_ALIASES["${id}"] = "${assetStem}" (got ${JSON.stringify(mappedTarget)})`,
+        )
+      }
+    }
+  }
+
+  const extra = assetFiles.filter((file) => !referencedAssetFiles.has(file)).sort()
+
+  for (const [aliasId, targetId] of Object.entries(providerAssetAliases)) {
+    if (!knownIds.has(aliasId)) {
+      mappingIssues.push(`${aliasId}: PROVIDER_ASSET_ALIASES key is not a known provider or alias id`)
+      continue
+    }
+    if (!assetsById.has(targetId)) {
+      mappingIssues.push(`${aliasId}: PROVIDER_ASSET_ALIASES target "${targetId}" does not exist on disk`)
+    }
+    const source = providers[aliasId] ?? aliasAssets[aliasId]
+    if (source && typeof source.assetFile === 'string') {
+      const expectedStem = source.assetFile.replace(/\.[^.]+$/, '')
+      if (expectedStem !== targetId) {
+        mappingIssues.push(
+          `${aliasId}: PROVIDER_ASSET_ALIASES target "${targetId}" conflicts with sources.json assetFile ${source.assetFile}`,
+        )
+      }
+    }
+  }
+
+  return {
+    missing: missing.sort(),
+    extra,
+    duplicates,
+    mappingIssues,
+  }
+}
+
 function runProviderLogoCheck() {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
   const catalogPath = path.join(root, 'src-tauri', 'resources', 'provider-catalog.json')
   const assetDir = path.join(root, 'src', 'assets', 'provider-logos')
   const providerLogoComponentPath = path.join(root, 'src', 'components', 'agent', 'ProviderLogo.tsx')
+  const providerLogosLibPath = path.join(root, 'src', 'lib', 'provider-logos.ts')
   const sourceManifestPath = path.join(assetDir, 'sources.json')
   const providerIds = JSON.parse(fs.readFileSync(catalogPath, 'utf8')).map((provider) => provider.id)
   // Detect non-empty-string and duplicate provider ids BEFORE collapsing them into a
@@ -261,14 +372,6 @@ function runProviderLogoCheck() {
   }
   const expectedIds = new Set(['ollama', ...providerIds])
   const assetFiles = fs.readdirSync(assetDir).filter((file) => /\.(?:svg|png|ico|webp|avif)$/i.test(file))
-  const assetsById = new Map()
-
-  for (const file of assetFiles) {
-    const id = file.replace(/\.[^.]+$/, '')
-    const files = assetsById.get(id) ?? []
-    files.push(file)
-    assetsById.set(id, files)
-  }
 
   // Logo assets registered for name-alias resolution only (see PROVIDER_NAME_ALIASES in
   // src/lib/provider-logos.ts): they have no provider id in the catalog, so the manifest
@@ -308,15 +411,23 @@ function runProviderLogoCheck() {
     return true
   }
 
-  const missing = [...knownIds].filter((id) => !assetsById.has(id)).sort()
-  const extra = [...assetsById.keys()].filter((id) => !knownIds.has(id)).sort()
-  const duplicates = [...assetsById.entries()].filter(([, files]) => files.length > 1)
+  let missing = []
+  let extra = []
+  let duplicates = []
   const unsafe = []
   const sourceIssues = []
 
   const providerLogoComponent = fs.readFileSync(providerLogoComponentPath, 'utf8')
   if (/dangerouslySetInnerHTML/.test(providerLogoComponent)) {
     unsafe.push('ProviderLogo.tsx: SVG markup must render as an isolated image')
+  }
+
+  let providerAssetAliases = Object.freeze(Object.create(null))
+  try {
+    providerAssetAliases = parseProviderAssetAliases(fs.readFileSync(providerLogosLibPath, 'utf8'))
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    sourceIssues.push(`provider-logos.ts: ${message}`)
   }
 
   if (!manifestExists) {
@@ -350,9 +461,6 @@ function runProviderLogoCheck() {
       if (/lobe-icons|simple-icons|models\.dev|seeklogo/i.test(`${source.sourceUrl} ${source.pageUrl}`)) {
         sourceIssues.push(`${id}: community or logo-aggregator source is forbidden`)
       }
-      if (!assetsById.get(id)?.includes(source.assetFile)) {
-        sourceIssues.push(`${id}: assetFile does not match ${source.assetFile}`)
-      }
       if (source.parentProviderId && !expectedIds.has(source.parentProviderId)) {
         sourceIssues.push(`${id}: unknown parentProviderId ${source.parentProviderId}`)
       }
@@ -368,6 +476,18 @@ function runProviderLogoCheck() {
         sourceIssues.push(`${id}: unexpected source metadata`)
       }
     }
+
+    const mappingResult = validateProviderAssetMappings({
+      assetFiles,
+      knownIds,
+      providers,
+      aliasAssets,
+      providerAssetAliases,
+    })
+    missing = mappingResult.missing
+    extra = mappingResult.extra
+    duplicates = mappingResult.duplicates
+    sourceIssues.push(...mappingResult.mappingIssues)
   }
 
   // The asset glob above is case-insensitive, so uppercase ".SVG" files are accepted
