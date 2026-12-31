@@ -111,7 +111,14 @@ async function main() {
       }
 
       const listeners = new Set<() => void>()
-      let offCalls = 0
+      // WordPageStitch schedules a 180ms setReady(true) timer while active in vertical
+      // mode and independently subscribes to `paginationUpdate` once ready. Under CI
+      // CPU contention that timer can fire before or between the two swaps below, so
+      // track listeners registered synchronously by `syncWordLayoutWithZoom` separately
+      // while still asserting `listeners.size === 0` after unmount.
+      const swapListeners = new Set<() => void>()
+      let capturingSwap = false
+      let swapOffCalls = 0
       let layoutMode: 'vertical' | 'book' = 'vertical'
       let currentZoom = 1
 
@@ -139,11 +146,14 @@ async function main() {
               if (ph) ph.innerHTML = ''
             },
             on: (event: string, handler: () => void) => {
-              if (event === 'paginationUpdate') listeners.add(handler)
+              if (event === 'paginationUpdate') {
+                listeners.add(handler)
+                if (capturingSwap) swapListeners.add(handler)
+              }
             },
             off: (event: string, handler: () => void) => {
               if (event === 'paginationUpdate') {
-                offCalls += 1
+                if (swapListeners.delete(handler)) swapOffCalls += 1
                 listeners.delete(handler)
               }
             },
@@ -191,11 +201,16 @@ async function main() {
       // First swap: vertical -> book (attaches paginationUpdate listener + cover clone)
       let swappedToBook = false
       await act(async () => {
-        swappedToBook = syncWordLayoutWithZoom(fakeSuperdoc, { nextPercent: 50 })
+        capturingSwap = true
+        try {
+          swappedToBook = syncWordLayoutWithZoom(fakeSuperdoc, { nextPercent: 50 })
+        } finally {
+          capturingSwap = false
+        }
       })
       assert.equal(swappedToBook, true, 'syncWordLayoutWithZoom must trigger book swap at 50%')
       assert.equal(layoutMode, 'book')
-      assert.equal(listeners.size, 1, 'pending swap must register exactly 1 paginationUpdate listener')
+      assert.equal(swapListeners.size, 1, 'pending swap must register exactly 1 paginationUpdate listener')
 
       // Second rapid swap before paginationUpdate fires: book -> vertical
       // Must unbind the first listener before registering the second (no duplicates).
@@ -205,11 +220,16 @@ async function main() {
         makeRect(100, 10, 600, 800)
       let swappedToVertical = false
       await act(async () => {
-        swappedToVertical = syncWordLayoutWithZoom(fakeSuperdoc, { nextPercent: 100 })
+        capturingSwap = true
+        try {
+          swappedToVertical = syncWordLayoutWithZoom(fakeSuperdoc, { nextPercent: 100 })
+        } finally {
+          capturingSwap = false
+        }
       })
       assert.equal(swappedToVertical, true, 'rapid swap back to vertical must succeed')
-      assert.equal(listeners.size, 1, 'rapid mode swap must unbind prior listener before adding new one')
-      assert.ok(offCalls >= 1, 'presentation.off must be called on rapid re-swap')
+      assert.equal(swapListeners.size, 1, 'rapid mode swap must unbind prior listener before adding new one')
+      assert.ok(swapOffCalls >= 1, 'presentation.off must be called on rapid re-swap')
 
       // Unmount while listener and cover clone are active: both must be cleaned up immediately.
       await act(async () => {
