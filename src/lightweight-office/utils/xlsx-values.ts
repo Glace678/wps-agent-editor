@@ -1,7 +1,7 @@
 import ExcelJS from 'exceljs'
 import type { Cell as ExcelCell, CellErrorValue, RichText as ExcelRichText } from 'exceljs'
-import { update as formatFortuneValue } from '@fortune-sheet/core'
 import type { Cell } from '@fortune-sheet/core'
+import { formatSsfValue as formatFortuneValue } from './xlsx-ssf'
 import { fortuneStyleToExcelFont, type FortuneInlineStringRun } from './xlsx-cell-formats'
 
 const MS_PER_DAY = 86_400_000
