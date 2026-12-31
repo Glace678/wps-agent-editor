@@ -67,6 +67,14 @@ for (const [name, chunk] of Object.entries(contract.chunks)) {
   }
 }
 
+if (!Array.isArray(contract.excludedMonacoModules)
+  || !contract.excludedMonacoModules.every((item) => typeof item === 'string')) {
+  fail('contract.excludedMonacoModules must be a string array')
+}
+if (contract.excludedMonacoModules.length > 0) {
+  fail(`Excluded Monaco modules leaked into production bundle: ${contract.excludedMonacoModules.join(', ')}`)
+}
+
 const outputFiles = await listFiles(outputRoot)
 const outputFileSet = new Set(outputFiles)
 const resolveBundlePath = makePathResolver({ outputRoot, outputFileSet }, fail)

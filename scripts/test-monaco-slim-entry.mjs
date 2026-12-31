@@ -149,4 +149,76 @@ assert.equal(
   'code-monaco-setup.ts must not reset unused razorDefaults',
 )
 
+// 6. Pure monaco-workers-shim.ts must replace monaco-editor/esm/vs/internal/common/workers.js
+//    without any side-effect contribution imports, and stay aligned with upstream signature.
+const workersShimPath = path.join(srcDir, 'lightweight-office', 'utils', 'monaco-workers-shim.ts')
+assert.equal(
+  fs.existsSync(workersShimPath),
+  true,
+  'monaco-workers-shim.ts must exist to replace Monaco internal/common/workers.js',
+)
+const workersShimSource = stripComments(fs.readFileSync(workersShimPath, 'utf8'))
+assert.match(
+  workersShimSource,
+  /import\s+\{\s*editor\s*\}\s+from\s+['"]monaco-editor\/editor\/editor\.api['"]/,
+  'monaco-workers-shim.ts must import editor from monaco-editor/editor/editor.api',
+)
+assert.match(
+  workersShimSource,
+  /export\s+function\s+createWebWorker/,
+  'monaco-workers-shim.ts must export createWebWorker',
+)
+assert.equal(
+  /^\s*import\s+['"][^'"]+['"]/m.test(workersShimSource),
+  false,
+  'monaco-workers-shim.ts must not contain side-effect imports',
+)
+for (const forbidden of ['diffEditor', 'inlineCompletions', 'gpuActions', 'quickAccess']) {
+  assert.equal(
+    workersShimSource.includes(forbidden),
+    false,
+    `monaco-workers-shim.ts must not reference excluded contribution "${forbidden}"`,
+  )
+}
+
+const viteConfigSource = fs.readFileSync(path.join(root, 'vite.config.ts'), 'utf8')
+assert.equal(
+  viteConfigSource.includes('monaco-editor/esm/vs/internal/common/workers.js')
+  && viteConfigSource.includes('monaco-workers-shim.ts'),
+  true,
+  'vite.config.ts must alias monaco-editor/esm/vs/internal/common/workers.js to monaco-workers-shim.ts',
+)
+
+// Lock upstream monaco-editor workers.js contract so future upgrades cannot silently
+// drift createWebWorker's export shape or worker handshake protocol.
+const upstreamWorkersPath = path.join(
+  root,
+  'node_modules',
+  'monaco-editor',
+  'esm',
+  'vs',
+  'internal',
+  'common',
+  'workers.js',
+)
+const upstreamWorkersSource = fs.readFileSync(upstreamWorkersPath, 'utf8')
+assert.match(
+  upstreamWorkersSource,
+  /export\s*\{\s*createWebWorker\s*\}\s*;/,
+  'Upstream Monaco workers.js export shape changed; update monaco-workers-shim.ts',
+)
+for (const contractToken of [
+  'function createWebWorker(opts)',
+  'w.postMessage("ignore")',
+  'w.postMessage(opts.createData)',
+  'editor.createWebWorker({',
+  'keepIdleModels: opts.keepIdleModels',
+]) {
+  assert.equal(
+    upstreamWorkersSource.includes(contractToken),
+    true,
+    `Upstream Monaco workers.js contract changed (missing ${JSON.stringify(contractToken)}); review monaco-workers-shim.ts`,
+  )
+}
+
 console.log('Monaco slim entry structural guards passed')
