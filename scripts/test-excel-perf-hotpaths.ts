@@ -1511,6 +1511,167 @@ for (const [label, core] of [['ESM', coreEsm], ['CJS', coreCjs]] as const) {
     assert.equal(data[0][0].ct.s[0].v, 'rich-0', `${label}: source inlineStr isolated from pasted clone`)
     assert.ok(dt < 1000, `${label}: 10,000-cell copy-paste took ${dt.toFixed(2)}ms`)
   })
+
+  test(`@fortune-sheet/core (${label}) 10,000-row 4,000-formula tail insert preserves dep cache and head insert/delete skips pure-shift recalc`, () => {
+    const perfFactor = Math.max(
+      1,
+      Number(process.env.WAE_PERF_BUDGET_FACTOR || (Number(process.env.WAE_STRUCTURAL_CONCURRENCY || '1') > 1 ? '2.5' : '1')),
+    )
+    const totalRows = 10000
+    const formulaRows = 4000
+    const cols = 6
+    const data: any[][] = new Array(totalRows)
+    const calcChain: any[] = new Array(formulaRows)
+    const prefixSums = new Float64Array(totalRows + 1)
+
+    for (let r = 0; r < totalRows; r += 1) {
+      const row = new Array(cols)
+      if (r < formulaRows) {
+        const a = (r % 7) + 1
+        const b = (r % 5) + 2
+        const c = (r % 3) + 3
+        const dVal = 4
+        const rowSum = a + b + c + dVal
+        prefixSums[r + 1] = prefixSums[r] + rowSum
+        const startRow1 = Math.max(1, r - 9 + 1)
+        const endRow1 = r + 1
+        const windowSum = prefixSums[endRow1] - prefixSums[startRow1 - 1]
+        const formula = `=SUM(A${startRow1}:D${endRow1})`
+        row[0] = { v: a, m: String(a), ct: { fa: 'General', t: 'n' } }
+        row[1] = { v: b, m: String(b), ct: { fa: 'General', t: 'n' } }
+        row[2] = { v: c, m: String(c), ct: { fa: 'General', t: 'n' } }
+        row[3] = { v: dVal, m: String(dVal), ct: { fa: 'General', t: 'n' } }
+        row[4] = { v: windowSum, m: String(windowSum), f: formula, ct: { fa: 'General', t: 'n' } }
+        row[5] = null
+        calcChain[r] = { r, c: 4, id: 'sheet-10k-rowcol', func: [true, windowSum, formula] }
+      } else {
+        prefixSums[r + 1] = prefixSums[r]
+        for (let ci = 0; ci < cols; ci += 1) {
+          row[ci] = null
+        }
+      }
+      data[r] = row
+    }
+
+    const sheet = {
+      id: 'sheet-10k-rowcol',
+      name: 'BigSheet',
+      status: 1,
+      order: 0,
+      row: totalRows,
+      column: cols,
+      data,
+      calcChain,
+      config: {},
+    }
+    const ctx = core.defaultContext()
+    ctx.formulaCache = new core.FormulaCache()
+    ctx.currentSheetId = sheet.id
+    ctx.allowEdit = true
+    ctx.luckysheetfile = [sheet]
+    ctx.config = sheet.config
+    ctx.groupValuesRefreshData = []
+
+    // Warm up formulaCellInfoMap, reverseDepIndex, and JIT paths.
+    core.setFormulaCellInfoMap(ctx, sheet.calcChain, sheet.data)
+    core.execFunctionGroup(ctx, 4500, 0, 1, sheet.id, sheet.data)
+    core.groupValuesRefresh(ctx)
+    core.insertRowCol(ctx, { type: 'row', index: 0, count: 1, direction: 'lefttop', id: sheet.id })
+    core.deleteRowCol(ctx, { type: 'row', start: 0, end: 0, id: sheet.id })
+    core.execFunctionGroup(ctx, 4500, 0, 1, sheet.id, sheet.data)
+    core.groupValuesRefresh(ctx)
+    core.insertRowCol(ctx, { type: 'row', index: 5000, count: 1, direction: 'lefttop', id: sheet.id })
+    core.deleteRowCol(ctx, { type: 'row', start: 5000, end: 5000, id: sheet.id })
+
+    const beforeInfoMap = ctx.formulaCache.formulaCellInfoMap
+    const beforeReverseIndex = ctx.formulaCache.reverseDepIndex
+    assert.ok(beforeInfoMap && Object.keys(beforeInfoMap).length === formulaRows, `${label}: warmed formulaCellInfoMap`)
+    assert.ok(beforeReverseIndex && beforeReverseIndex.formulaCellInfoMap === beforeInfoMap, `${label}: warmed reverseDepIndex`)
+
+    // 1) Zero-impact tail insert at row 5000: preserves cache object references and keeps first edit fast.
+    const tTail0 = performance.now()
+    core.insertRowCol(ctx, { type: 'row', index: 5000, count: 1, direction: 'lefttop', id: sheet.id })
+    const tailInsertMs = performance.now() - tTail0
+
+    assert.equal(ctx.formulaCache.formulaCellInfoMap, beforeInfoMap, `${label}: tail insert must preserve formulaCellInfoMap reference`)
+    assert.equal(ctx.formulaCache.reverseDepIndex, beforeReverseIndex, `${label}: tail insert must preserve reverseDepIndex reference`)
+
+    const tEditTail0 = performance.now()
+    core.setCellValue(ctx, 4500, 1, sheet.data, { v: 99, m: '99', ct: { fa: 'General', t: 'n' } })
+    core.execFunctionGroup(ctx, 4500, 1, 99, sheet.id, sheet.data)
+    core.groupValuesRefresh(ctx)
+    const firstEditAfterTailMs = performance.now() - tEditTail0
+
+    // 2) Pure-shift head insert at row 0: shifts all 4,000 formulas & dep cache without evaluating 4,000 formulas.
+    const expectedFirstVal = sheet.data[0][4].v
+    const expectedLastVal = sheet.data[formulaRows - 1][4].v
+    const tIns0 = performance.now()
+    core.insertRowCol(ctx, { type: 'row', index: 0, count: 1, direction: 'lefttop', id: sheet.id })
+    const headInsertMs = performance.now() - tIns0
+
+    assert.equal(sheet.data[1][4].f, '=SUM(A2:D2)', `${label}: head insert shifts first formula`)
+    assert.equal(sheet.data[formulaRows][4].f, '=SUM(A3992:D4001)', `${label}: head insert shifts last formula`)
+    assert.equal(sheet.data[1][4].v, expectedFirstVal, `${label}: head insert preserves first formula value`)
+    assert.equal(sheet.data[formulaRows][4].v, expectedLastVal, `${label}: head insert preserves last formula value`)
+    const shiftedMap = ctx.formulaCache.formulaCellInfoMap
+    assert.ok(shiftedMap && 'r1c4isheet-10k-rowcol' in shiftedMap, `${label}: shifted formulaCellInfoMap has r1c4`)
+    assert.deepEqual(
+      shiftedMap['r1c4isheet-10k-rowcol'].formulaDependency[0].row,
+      [1, 1],
+      `${label}: shifted formulaDependency row updated for r1c4`,
+    )
+    assert.deepEqual(
+      shiftedMap[`r${formulaRows}c4isheet-10k-rowcol`].formulaDependency[0].row,
+      [3991, 4000],
+      `${label}: shifted formulaDependency row updated for last formula`,
+    )
+
+    // Subsequent upstream edit on shifted row 1 col A must accurately trigger shifted formulas.
+    const prevA2 = sheet.data[1][0].v
+    core.setCellValue(ctx, 1, 0, sheet.data, { v: prevA2 + 100, m: String(prevA2 + 100), ct: { fa: 'General', t: 'n' } })
+    core.execFunctionGroup(ctx, 1, 0, prevA2 + 100, sheet.id, sheet.data)
+    core.groupValuesRefresh(ctx)
+    assert.equal(sheet.data[1][4].v, expectedFirstVal + 100, `${label}: edit after head insert updates shifted E2`)
+
+    // Restore A2 before testing head delete.
+    core.setCellValue(ctx, 1, 0, sheet.data, { v: prevA2, m: String(prevA2), ct: { fa: 'General', t: 'n' } })
+    core.execFunctionGroup(ctx, 1, 0, prevA2, sheet.id, sheet.data)
+    core.groupValuesRefresh(ctx)
+    assert.equal(sheet.data[1][4].v, expectedFirstVal)
+
+    // 3) Pure-shift head delete at row 0: shifts all 4,000 formulas & dep cache back.
+    const tDel0 = performance.now()
+    core.deleteRowCol(ctx, { type: 'row', start: 0, end: 0, id: sheet.id })
+    const headDeleteMs = performance.now() - tDel0
+
+    assert.equal(sheet.data[0][4].f, '=SUM(A1:D1)', `${label}: head delete shifts first formula back`)
+    assert.equal(sheet.data[formulaRows - 1][4].f, '=SUM(A3991:D4000)', `${label}: head delete shifts last formula back`)
+    assert.equal(sheet.data[0][4].v, expectedFirstVal, `${label}: head delete preserves first formula value`)
+    assert.equal(sheet.data[formulaRows - 1][4].v, expectedLastVal, `${label}: head delete preserves last formula value`)
+    const restoredMap = ctx.formulaCache.formulaCellInfoMap
+    assert.ok(restoredMap && 'r0c4isheet-10k-rowcol' in restoredMap, `${label}: restored formulaCellInfoMap has r0c4`)
+    assert.deepEqual(
+      restoredMap['r0c4isheet-10k-rowcol'].formulaDependency[0].row,
+      [0, 0],
+      `${label}: restored formulaDependency row updated for r0c4`,
+    )
+
+    console.log(
+      `  [perf] (${label}) 10k/4k rowcol: tailIns5000=${tailInsertMs.toFixed(2)}ms, firstEditAfterTail=${firstEditAfterTailMs.toFixed(2)}ms, headIns0=${headInsertMs.toFixed(2)}ms, headDel0=${headDeleteMs.toFixed(2)}ms`,
+    )
+    assert.ok(
+      firstEditAfterTailMs < 5 * perfFactor,
+      `${label}: first edit after tail insert ${firstEditAfterTailMs.toFixed(2)}ms exceeded ${(5 * perfFactor).toFixed(1)}ms`,
+    )
+    assert.ok(
+      headInsertMs < 40 * perfFactor,
+      `${label}: head insertRowCol(0) ${headInsertMs.toFixed(2)}ms exceeded ${(40 * perfFactor).toFixed(1)}ms`,
+    )
+    assert.ok(
+      headDeleteMs < 40 * perfFactor,
+      `${label}: head deleteRowCol(0) ${headDeleteMs.toFixed(2)}ms exceeded ${(40 * perfFactor).toFixed(1)}ms`,
+    )
+  })
 }
 
 test('@fortune-sheet/react Sheet reuses Canvas instance via tableCanvasRef across renders', () => {

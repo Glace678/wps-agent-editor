@@ -712,6 +712,7 @@ async function main(): Promise<void> {
     runThreeDReferenceSuite(core, label)
     runCellTextToIndexListInvalidationSuite(core, label)
     runSevenScenarioFullRecalcParitySuite(core, label)
+    runRowColChangeClassificationSuite(core, label)
   }
 
   console.log('test-excel-formula-recalc passed')
@@ -1276,6 +1277,326 @@ function runSevenScenarioFullRecalcParitySuite(core: CoreModule, label: string):
     core.updateCell(ctx, 1, 0, undefined, '50')
     assert.equal(m[0][1]?.v, 60)
     assertFullRecalcParity(core, ctx, `${label}-scenario7-defined-names`)
+  }
+}
+
+function runRowColChangeClassificationSuite(core: CoreModule, label: string): void {
+  // 1. Pure-shift formulas: insert/delete row 0 shifts text & dep cache without changing values,
+  //    and subsequent upstream edits recalc accurately via shifted dependency graph.
+  {
+    const m = makeMatrix(20, 6)
+    for (let r = 4; r < 14; r += 1) {
+      m[r][0] = makeNumCell(r + 1)
+      m[r][1] = makeNumCell(2)
+      m[r][2] = makeNumCell(3)
+      m[r][3] = makeNumCell(4)
+    }
+    m[4][4] = makeFormulaCell('=SUM(A5:D14)')
+    m[4][5] = makeFormulaCell('=A5+B5')
+    const s: Sheet = {
+      id: 'ps_s1',
+      name: 'PureShift',
+      order: 0,
+      row: 20,
+      column: 6,
+      data: m,
+      calcChain: [
+        { r: 4, c: 4, id: 'ps_s1', func: [true, 0, '=SUM(A5:D14)'] },
+        { r: 4, c: 5, id: 'ps_s1', func: [true, 0, '=A5+B5'] },
+      ],
+    }
+    const ctx = createCoreContext(core, [s])
+    const expectedSum = m[4][4]?.v
+    const expectedAdd = m[4][5]?.v
+    assert.equal(expectedAdd, 7, `[${label}] pure-shift initial A5+B5`)
+
+    core.insertRowCol(ctx, { type: 'row', index: 0, count: 1, direction: 'lefttop', id: 'ps_s1' })
+    const afterIns = ctx.luckysheetfile[0].data!
+    assert.equal(afterIns[5][4]?.f, '=SUM(A6:D15)', `[${label}] pure-shift SUM formula text after insert`)
+    assert.equal(afterIns[5][5]?.f, '=A6+B6', `[${label}] pure-shift add formula text after insert`)
+    assert.equal(afterIns[5][4]?.v, expectedSum, `[${label}] pure-shift SUM value preserved after insert`)
+    assert.equal(afterIns[5][5]?.v, expectedAdd, `[${label}] pure-shift add value preserved after insert`)
+    assert.ok(ctx.formulaCache.formulaCellInfoMap && 'r5c4ips_s1' in ctx.formulaCache.formulaCellInfoMap, `[${label}] formulaCellInfoMap shifted in-place`)
+
+    core.setCellValue(ctx, 5, 0, afterIns, makeNumCell(105))
+    core.execFunctionGroup(ctx, 5, 0, 105, 'ps_s1', afterIns)
+    core.groupValuesRefresh(ctx)
+    assert.equal(afterIns[5][4]?.v, Number(expectedSum) + 100, `[${label}] upstream edit after pure-shift insert recalculates SUM`)
+    assert.equal(afterIns[5][5]?.v, 107, `[${label}] upstream edit after pure-shift insert recalculates A6+B6`)
+    assertFullRecalcParity(core, ctx, `${label}-pure-shift-insert-edit`)
+
+    core.deleteRowCol(ctx, { type: 'row', start: 0, end: 0, id: 'ps_s1' })
+    const afterDel = ctx.luckysheetfile[0].data!
+    assert.equal(afterDel[4][4]?.f, '=SUM(A5:D14)', `[${label}] pure-shift SUM text restored after delete`)
+    assert.equal(afterDel[4][5]?.f, '=A5+B5', `[${label}] pure-shift add text restored after delete`)
+    assert.equal(afterDel[4][4]?.v, Number(expectedSum) + 100, `[${label}] pure-shift SUM value preserved after delete`)
+    assert.equal(afterDel[4][5]?.v, 107, `[${label}] pure-shift add value preserved after delete`)
+    assert.ok(ctx.formulaCache.formulaCellInfoMap && 'r4c4ips_s1' in ctx.formulaCache.formulaCellInfoMap, `[${label}] formulaCellInfoMap shifted back on delete`)
+
+    core.setCellValue(ctx, 4, 0, afterDel, makeNumCell(5))
+    core.execFunctionGroup(ctx, 4, 0, 5, 'ps_s1', afterDel)
+    core.groupValuesRefresh(ctx)
+    assert.equal(afterDel[4][4]?.v, expectedSum, `[${label}] upstream edit after pure-shift delete recalculates SUM`)
+    assert.equal(afterDel[4][5]?.v, expectedAdd, `[${label}] upstream edit after pure-shift delete recalculates A5+B5`)
+    assertFullRecalcParity(core, ctx, `${label}-pure-shift-delete-edit`)
+  }
+
+  // 2. Position-sensitive functions: ROW(), COLUMN(), ROW(A5), COLUMN(C1), ROWS(A1:A5), CELL("row", A5)
+  {
+    const m = makeMatrix(12, 8)
+    for (let r = 0; r < 6; r += 1) {
+      m[r][0] = makeNumCell(r + 1)
+    }
+    m[0][1] = makeFormulaCell('=ROW(A5)')
+    m[0][2] = makeFormulaCell('=COLUMN(F1)')
+    m[0][3] = makeFormulaCell('=ROWS(A1:A5)')
+    m[0][4] = makeFormulaCell('=CELL("row", A5)')
+    m[3][1] = makeFormulaCell('=ROW()')
+    m[3][2] = makeFormulaCell('=COLUMN()')
+    const s: Sheet = {
+      id: 'pos_s1',
+      name: 'PosSheet',
+      order: 0,
+      row: 12,
+      column: 8,
+      data: m,
+      calcChain: [
+        { r: 0, c: 1, id: 'pos_s1', func: [true, 0, '=ROW(A5)'] },
+        { r: 0, c: 2, id: 'pos_s1', func: [true, 0, '=COLUMN(F1)'] },
+        { r: 0, c: 3, id: 'pos_s1', func: [true, 0, '=ROWS(A1:A5)'] },
+        { r: 0, c: 4, id: 'pos_s1', func: [true, 0, '=CELL("row", A5)'] },
+        { r: 3, c: 1, id: 'pos_s1', func: [true, 0, '=ROW()'] },
+        { r: 3, c: 2, id: 'pos_s1', func: [true, 0, '=COLUMN()'] },
+      ],
+    }
+    const ctx = createCoreContext(core, [s])
+    assert.equal(m[0][3]?.v, 5, `[${label}] initial ROWS(A1:A5) should be 5`)
+
+    // Poison cached values with a sentinel to prove insertRowCol actually recalculates every affected position-sensitive formula.
+    for (const [r, c] of [[0, 1], [0, 3], [0, 4], [3, 1], [3, 2]]) {
+      m[r][c]!.v = '__STALE_SENTINEL__'
+    }
+
+    // Insert row at row 2 (index=2): row 0 formulas do NOT move, but A5 -> A6 and A1:A5 -> A1:A6; row 3 moves to row 4.
+    core.insertRowCol(ctx, { type: 'row', index: 2, count: 1, direction: 'lefttop', id: 'pos_s1' })
+    const d1 = ctx.luckysheetfile[0].data!
+    assert.equal(d1[0][1]?.f, '=ROW(A6)')
+    assert.notEqual(d1[0][1]?.v, '__STALE_SENTINEL__', `[${label}] ROW(A5) -> ROW(A6) must recalc even when formula cell did not move`)
+    assert.equal(d1[0][3]?.f, '=ROWS(A1:A6)')
+    assert.equal(d1[0][3]?.v, 6, `[${label}] ROWS(A1:A5) -> ROWS(A1:A6) must recalc to 6`)
+    assert.equal(d1[0][4]?.f, '=CELL("row",A6)')
+    assert.notEqual(d1[0][4]?.v, '__STALE_SENTINEL__', `[${label}] CELL("row", A5) -> CELL("row", A6) must recalc`)
+    assert.notEqual(d1[4][1]?.v, '__STALE_SENTINEL__', `[${label}] ROW() must recalc when formula cell shifts down`)
+    assert.notEqual(d1[4][2]?.v, '__STALE_SENTINEL__', `[${label}] COLUMN() must recalc when formula cell shifts down`)
+    assertFullRecalcParity(core, ctx, `${label}-pos-insert-row`)
+
+    // Insert column at col 1 (index=1): F1 -> G1, COLUMN() shifts right.
+    d1[0][2]!.v = '__STALE_SENTINEL__'
+    d1[4][2]!.v = '__STALE_SENTINEL__'
+    core.insertRowCol(ctx, { type: 'column', index: 1, count: 1, direction: 'lefttop', id: 'pos_s1' })
+    const d2 = ctx.luckysheetfile[0].data!
+    assert.equal(d2[0][3]?.f, '=COLUMN(G1)')
+    assert.notEqual(d2[0][3]?.v, '__STALE_SENTINEL__', `[${label}] COLUMN(F1) -> COLUMN(G1) must recalc`)
+    assert.notEqual(d2[4][3]?.v, '__STALE_SENTINEL__', `[${label}] COLUMN() must recalc when formula cell shifts right`)
+    assertFullRecalcParity(core, ctx, `${label}-pos-insert-col`)
+  }
+
+  // 3. Dynamic / whole-row-col functions: OFFSET, INDIRECT, INDEX, SUM(A:D), SUM(1:3)
+  {
+    const m = makeMatrix(12, 8)
+    for (let r = 0; r < 10; r += 1) {
+      m[r][0] = makeNumCell((r + 1) * 10)
+    }
+    m[0][4] = makeFormulaCell('=OFFSET(A1,2,0)')
+    m[1][4] = makeFormulaCell('=INDIRECT("A5")')
+    m[2][4] = makeFormulaCell('=INDEX(A1:A10,3)')
+    m[3][4] = makeFormulaCell('=SUM(A:D)')
+    m[4][4] = makeFormulaCell('=SUM(1:3)')
+    const s: Sheet = {
+      id: 'dyn_s1',
+      name: 'DynSheet',
+      order: 0,
+      row: 12,
+      column: 8,
+      data: m,
+      calcChain: [
+        { r: 0, c: 4, id: 'dyn_s1', func: [true, 0, '=OFFSET(A1,2,0)'] },
+        { r: 1, c: 4, id: 'dyn_s1', func: [true, 0, '=INDIRECT("A5")'] },
+        { r: 2, c: 4, id: 'dyn_s1', func: [true, 0, '=INDEX(A1:A10,3)'] },
+        { r: 3, c: 4, id: 'dyn_s1', func: [true, 0, '=SUM(A:D)'] },
+        { r: 4, c: 4, id: 'dyn_s1', func: [true, 0, '=SUM(1:3)'] },
+      ],
+    }
+    const ctx = createCoreContext(core, [s])
+    assert.equal(m[2][4]?.v, 30)
+    assert.equal(m[3][4]?.v, 550)
+    m[0][4]!.v = '__STALE_SENTINEL__'
+    m[1][4]!.v = '__STALE_SENTINEL__'
+
+    core.insertRowCol(ctx, { type: 'row', index: 0, count: 1, direction: 'lefttop', id: 'dyn_s1' })
+    const dIns = ctx.luckysheetfile[0].data!
+    assert.notEqual(dIns[1][4]?.v, '__STALE_SENTINEL__', `[${label}] OFFSET must recalc after top row insert`)
+    assert.notEqual(dIns[2][4]?.v, '__STALE_SENTINEL__', `[${label}] INDIRECT("A5") must recalc after top row insert`)
+    assertFullRecalcParity(core, ctx, `${label}-dyn-insert-row`)
+
+    dIns[1][4]!.v = '__STALE_SENTINEL__'
+    dIns[2][4]!.v = '__STALE_SENTINEL__'
+    core.deleteRowCol(ctx, { type: 'row', start: 0, end: 0, id: 'dyn_s1' })
+    const dDel = ctx.luckysheetfile[0].data!
+    assert.notEqual(dDel[0][4]?.v, '__STALE_SENTINEL__', `[${label}] OFFSET must recalc after top row delete`)
+    assert.notEqual(dDel[1][4]?.v, '__STALE_SENTINEL__', `[${label}] INDIRECT("A5") must recalc after top row delete`)
+    assertFullRecalcParity(core, ctx, `${label}-dyn-delete-row`)
+  }
+
+  // 4. Cross-boundary expansion, partial deletion contraction, full deletion #REF! & downstream propagation
+  {
+    const m = makeMatrix(8, 5)
+    m[0][0] = makeNumCell(10)
+    m[1][0] = makeNumCell(20)
+    m[2][0] = makeNumCell(30)
+    m[3][0] = makeNumCell(40)
+    m[0][1] = makeFormulaCell('=SUM(A1:A4)')
+    m[0][2] = makeFormulaCell('=COUNTBLANK(A1:A4)')
+    m[0][3] = makeFormulaCell('=B1*2+C1')
+    m[1][1] = makeFormulaCell('=SUM(A2:A3)')
+    m[1][2] = makeFormulaCell('=B2+1')
+    const s: Sheet = {
+      id: 'bnd_s1',
+      name: 'BoundarySheet',
+      order: 0,
+      row: 8,
+      column: 5,
+      data: m,
+      calcChain: [
+        { r: 0, c: 1, id: 'bnd_s1', func: [true, 0, '=SUM(A1:A4)'] },
+        { r: 0, c: 2, id: 'bnd_s1', func: [true, 0, '=COUNTBLANK(A1:A4)'] },
+        { r: 0, c: 3, id: 'bnd_s1', func: [true, 0, '=B1*2+C1'] },
+        { r: 1, c: 1, id: 'bnd_s1', func: [true, 0, '=SUM(A2:A3)'] },
+        { r: 1, c: 2, id: 'bnd_s1', func: [true, 0, '=B2+1'] },
+      ],
+    }
+    const ctx = createCoreContext(core, [s])
+    assert.equal(m[0][1]?.v, 100)
+    assert.equal(m[0][2]?.v, 0)
+    assert.equal(m[0][3]?.v, 200)
+
+    // Cross-boundary insert at row 2 (index=2, lefttop): A1:A4 expands to A1:A5 with a blank row.
+    core.insertRowCol(ctx, { type: 'row', index: 2, count: 1, direction: 'lefttop', id: 'bnd_s1' })
+    const dExp = ctx.luckysheetfile[0].data!
+    assert.equal(dExp[0][1]?.f, '=SUM(A1:A5)')
+    assert.equal(dExp[0][2]?.f, '=COUNTBLANK(A1:A5)')
+    assert.equal(dExp[0][2]?.v, 1, `[${label}] COUNTBLANK must increase to 1 on cross-boundary insert`)
+    assert.equal(dExp[0][3]?.v, 201, `[${label}] downstream formula must receive updated COUNTBLANK`)
+    assertFullRecalcParity(core, ctx, `${label}-boundary-expand`)
+
+    // Partial deletion: delete row 2 (the blank row) -> A1:A5 contracts back to A1:A4.
+    core.deleteRowCol(ctx, { type: 'row', start: 2, end: 2, id: 'bnd_s1' })
+    const dCon = ctx.luckysheetfile[0].data!
+    assert.equal(dCon[0][1]?.f, '=SUM(A1:A4)')
+    assert.equal(dCon[0][2]?.v, 0, `[${label}] COUNTBLANK must contract back to 0`)
+    assert.equal(dCon[0][3]?.v, 200, `[${label}] downstream formula must contract back to 200`)
+    assertFullRecalcParity(core, ctx, `${label}-boundary-contract`)
+
+    // Partial deletion of non-blank row 3 (index=3, value 40) -> A1:A3 sum = 60.
+    core.deleteRowCol(ctx, { type: 'row', start: 3, end: 3, id: 'bnd_s1' })
+    const dPart = ctx.luckysheetfile[0].data!
+    assert.equal(dPart[0][1]?.f, '=SUM(A1:A3)')
+    assert.equal(dPart[0][1]?.v, 60, `[${label}] partial delete must recalc SUM to 60`)
+    assert.equal(dPart[0][3]?.v, 120, `[${label}] downstream must recalc to 120`)
+    assertFullRecalcParity(core, ctx, `${label}-boundary-partial-del`)
+
+    // Full deletion of A2:A3 (rows 1..2): B1=SUM(A1) remains 10; delete B2's referenced rows by referencing A2:A3 from row 0.
+    core.updateCell(ctx, 0, 1, undefined, '=SUM(A2:A3)')
+    assert.equal(ctx.luckysheetfile[0].data?.[0]?.[1]?.v, 50)
+    core.deleteRowCol(ctx, { type: 'row', start: 1, end: 2, id: 'bnd_s1' })
+    const dRef = ctx.luckysheetfile[0].data!
+    assert.equal(dRef[0][1]?.v, '#REF!', `[${label}] full deletion of referenced range must produce #REF!`)
+    assert.equal(dRef[0][3]?.v, '#REF!', `[${label}] #REF! must propagate to downstream dependent`)
+    assertFullRecalcParity(core, ctx, `${label}-boundary-full-del-ref`)
+  }
+
+  // 5. 3D reference, defined names, circular reference, and simulated undo/redo after row/col shifts
+  {
+    const s1m = makeMatrix(12, 3)
+    const s2m = makeMatrix(12, 3)
+    const s3m = makeMatrix(12, 3)
+    const sumM = makeMatrix(12, 4)
+    for (let r = 4; r < 10; r += 1) {
+      s1m[r][0] = makeNumCell(1)
+      s2m[r][0] = makeNumCell(2)
+      s3m[r][0] = makeNumCell(3)
+    }
+    sumM[0][0] = makeFormulaCell('=SUM(S3D1:S3D3!A5:A10)')
+    sumM[1][0] = makeFormulaCell('=SUM(NamedBlock)')
+    sumM[2][0] = makeFormulaCell('=B3+1')
+    sumM[2][1] = makeFormulaCell('=A3+1')
+
+    const s1: Sheet = { id: 'tdc1', name: 'S3D1', order: 0, row: 12, column: 3, data: s1m, calcChain: [] }
+    const s2: Sheet = { id: 'tdc2', name: 'S3D2', order: 1, row: 12, column: 3, data: s2m, calcChain: [] }
+    const s3: Sheet = { id: 'tdc3', name: 'S3D3', order: 2, row: 12, column: 3, data: s3m, calcChain: [] }
+    const sSum: Sheet = {
+      id: 'tdcs',
+      name: 'Summary3D',
+      order: 3,
+      row: 12,
+      column: 4,
+      data: sumM,
+      calcChain: [
+        { r: 0, c: 0, id: 'tdcs', func: [true, 0, '=SUM(S3D1:S3D3!A5:A10)'] },
+        { r: 1, c: 0, id: 'tdcs', func: [true, 0, '=SUM(NamedBlock)'] },
+        { r: 2, c: 0, id: 'tdcs', func: [true, 0, '=B3+1'] },
+        { r: 2, c: 1, id: 'tdcs', func: [true, 0, '=A3+1'] },
+      ],
+    }
+    const ctx = core.defaultContext({} as Parameters<CoreModule['defaultContext']>[0])
+    const sheets = [s1, s2, s3, sSum]
+    core.ensureSheetIndex(sheets, () => 'tdcs')
+    ctx.luckysheetfile = sheets
+    ctx.currentSheetId = 'tdcs'
+    ;(ctx as Context & { definedNames?: Array<{ name: string; formula: string }> }).definedNames = [
+      { name: 'NamedBlock', formula: 'S3D1!$A$5:$A$10' },
+    ]
+    for (const sh of sheets) {
+      for (const cc of sh.calcChain ?? []) {
+        const res = core.execfunction(ctx, sh.data![cc.r][cc.c]!.f!, cc.r, cc.c, sh.id, undefined, false, true)
+        sh.data![cc.r][cc.c]!.v = res[1]
+        sh.data![cc.r][cc.c]!.m = String(res[1])
+        cc.func = [true, res[1], sh.data![cc.r][cc.c]!.f!]
+      }
+    }
+    core.setFormulaCellInfoMap(ctx, sSum.calcChain!, sumM)
+    core.execFunctionGroup(ctx, 2, 0, undefined, 'tdcs', sumM, true)
+    core.groupValuesRefresh(ctx)
+    assert.equal(sumM[0][0]?.v, 36, `[${label}] initial 3D SUM(S3D1:S3D3!A5:A10)`)
+    assert.equal(sumM[1][0]?.v, 6, `[${label}] initial defined name SUM(NamedBlock)`)
+
+    // Snapshot before insert for simulated undo/redo
+    const snapFiles = structuredClone(ctx.luckysheetfile)
+    const snapNames = structuredClone((ctx as Context & { definedNames?: Array<{ name: string; formula: string }> }).definedNames)
+
+    // Insert row 0 on S3D1: 3D formula shifts to A6:A11 (S3D2/S3D3 did not shift -> semantic recalc!),
+    // NamedBlock shifts to S3D1!$A$6:$A$11 -> still sums to 6.
+    core.insertRowCol(ctx, { type: 'row', index: 0, count: 1, direction: 'lefttop', id: 'tdc1' })
+    assert.equal(sumM[0][0]?.f, '=SUM(S3D1:S3D3!A6:A11)')
+    assert.equal(sumM[0][0]?.v, 31, `[${label}] 3D SUM must recalc semantically when only S3D1 shifts`)
+    assert.equal(sumM[1][0]?.v, 6, `[${label}] defined name must remain 6 after S3D1 insert`)
+    assertFullRecalcParity(core, ctx, `${label}-3d-defined-insert`)
+
+    // Shift circular formulas on Summary3D via top row insert
+    core.insertRowCol(ctx, { type: 'row', index: 0, count: 1, direction: 'lefttop', id: 'tdcs' })
+    assert.equal(ctx.luckysheetfile[3].data?.[3]?.[0]?.f, '=B4+1')
+    assert.equal(ctx.luckysheetfile[3].data?.[3]?.[1]?.f, '=A4+1')
+    assertFullRecalcParity(core, ctx, `${label}-circular-shift-insert`)
+
+    // Simulate undo (restore snapshot & clear formulaCellInfoMap as React handleUndo does)
+    ctx.luckysheetfile = structuredClone(snapFiles)
+    ;(ctx as Context & { definedNames?: Array<{ name: string; formula: string }> }).definedNames = structuredClone(snapNames)
+    ctx.formulaCache.formulaCellInfoMap = null
+    ;(ctx.formulaCache as unknown as { reverseDepIndex?: unknown }).reverseDepIndex = null
+    ctx.formulaCache.cellTextToIndexList = {}
+    assert.equal(ctx.luckysheetfile[3].data?.[0]?.[0]?.f, '=SUM(S3D1:S3D3!A5:A10)')
+    assert.equal(ctx.luckysheetfile[3].data?.[0]?.[0]?.v, 36)
+    assertFullRecalcParity(core, ctx, `${label}-undo-restore`)
   }
 }
 

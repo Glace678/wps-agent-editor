@@ -541,6 +541,8 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('var hasHeader = arguments.length > 3 ? arguments[3] : undefined;')
       && content.includes('function unquoteSheetNameForFormula(rawName)')
       && content.includes('function functionStrChange(txt, type, rc, orient, stindex, step, editedSheetName, isSameSheet, luckysheetfile)')
+      && content.includes('function functionStrChangeWithState(')
+      && content.includes('function shiftFormulaCellInfoMapInPlace(')
       && content.includes('function recalcAffectedFormulasAfterRowCol(ctx, affectedFormulas)')
       && content.includes('var MAX_INSERT_ROWS = 1048576;')
       && content.includes('var MAX_INSERT_COLS = 16384;')
