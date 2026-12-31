@@ -7,6 +7,8 @@ pub(super) const MAX_BATCH_EDITS: usize = 64;
 pub(super) const MAX_SET_CELLS: usize = 500;
 pub(super) const MAX_EDIT_TABLE_ROWS: usize = 200;
 pub(super) const MAX_EDIT_TABLE_COLS: usize = 50;
+const MAX_STABLE_REF_HEADING_PATH_ITEMS: usize = 16;
+const MAX_STABLE_REF_HEADING_ITEM_BYTES: usize = 256;
 
 const EDIT_TABLE_ALLOWED_OPERATIONS: &[&str] = &[
     "insert",
@@ -689,6 +691,59 @@ fn copy_optional_bbox(
     Ok(())
 }
 
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = 0;
+    for (idx, ch) in value.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &value[..end]
+}
+
+fn copy_optional_heading_path(
+    args: &Map<String, Value>,
+    command: &mut Map<String, Value>,
+) -> AppResult<()> {
+    let Some(raw) = args.get("headingPath") else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        return Ok(());
+    }
+    let items = raw.as_array().ok_or_else(|| {
+        AppError::invalid("Tool argument stableRef.headingPath must be an array of strings")
+    })?;
+    let mut normalized = Vec::with_capacity(items.len().min(MAX_STABLE_REF_HEADING_PATH_ITEMS));
+    for item in items {
+        if item.is_object() || item.is_array() {
+            return Err(AppError::invalid(
+                "Tool argument stableRef.headingPath cannot contain nested objects or arrays",
+            ));
+        }
+        let Some(text) = item.as_str() else {
+            continue;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if normalized.len() < MAX_STABLE_REF_HEADING_PATH_ITEMS {
+            let bounded = truncate_utf8_bytes(trimmed, MAX_STABLE_REF_HEADING_ITEM_BYTES);
+            normalized.push(Value::String(bounded.to_owned()));
+        }
+    }
+    if items.is_empty() || !normalized.is_empty() {
+        command.insert("headingPath".to_owned(), Value::Array(normalized));
+    }
+    Ok(())
+}
+
 fn copy_optional_stable_ref(
     args: &Map<String, Value>,
     command: &mut Map<String, Value>,
@@ -714,9 +769,19 @@ fn copy_optional_stable_ref(
         }
         Value::Object(map) => {
             let mut normalized = Map::new();
-            for field in ["kind", "id", "sectionHeading", "sheet", "range", "textHash"] {
+            for field in [
+                "kind",
+                "id",
+                "sectionHeading",
+                "sheet",
+                "range",
+                "textHash",
+                "contextHash",
+                "text",
+            ] {
                 copy_optional_string(map, &mut normalized, field)?;
             }
+            copy_optional_heading_path(map, &mut normalized)?;
             for field in [
                 "blockIndex",
                 "tableIndex",
@@ -837,6 +902,8 @@ fn build_document_command_body(
                 "endBlock",
                 "startPage",
                 "endPage",
+                "startSlide",
+                "endSlide",
                 "tableIndex",
                 "startRow",
                 "endRow",
@@ -849,6 +916,7 @@ fn build_document_command_body(
             for field in ["search", "sheet", "sectionHeading", "range"] {
                 copy_optional_string(args, &mut command, field)?;
             }
+            copy_optional_bool(args, &mut command, "includeBlocksMetadata")?;
             copy_optional_stable_ref(args, &mut command)?;
             copy_optional_expected_version(args, &mut command)?;
             "readDocument"
@@ -860,6 +928,7 @@ fn build_document_command_body(
             for field in ["blockIndex", "page"] {
                 copy_optional_u64(args, &mut command, field)?;
             }
+            copy_optional_u64(args, &mut command, "matchIndex")?;
             copy_optional_bbox(args, &mut command)?;
             copy_optional_stable_ref(args, &mut command)?;
             copy_optional_expected_version(args, &mut command)?;
@@ -2364,5 +2433,188 @@ mod tests {
         )
         .expect_err("out-of-range bbox should be rejected");
         assert_eq!(bad_bbox.code, crate::error::codes::INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn stable_ref_forwards_word_disambiguation_fields_and_sanitizes_heading_path() {
+        let agent = test_agent();
+
+        // Full Word stableRef with headingPath, contextHash, text, occurrence, plus unknown key.
+        let cmd = build_document_command(
+            &ParsedToolCall {
+                tool: "locate_document".into(),
+                args: serde_json::from_value(json!({
+                    "stableRef": {
+                        "headingPath": ["第三章", "3.2 违约责任"],
+                        "contextHash": "a1b2c3d4",
+                        "text": "甲方应于收到通知后十个工作日内支付违约金",
+                        "occurrence": 2,
+                        "unauthorizedKey": "must-be-stripped"
+                    },
+                    "matchIndex": 3,
+                    "unauthorizedTopLevel": "must-be-stripped"
+                }))
+                .unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .expect("valid Word stableRef and matchIndex should build");
+        assert_eq!(cmd["action"], "locateDocument");
+        assert_eq!(cmd["matchIndex"], 3);
+        assert!(cmd.get("unauthorizedTopLevel").is_none());
+        let stable_ref = cmd["stableRef"].as_object().unwrap();
+        assert_eq!(stable_ref["headingPath"], json!(["第三章", "3.2 违约责任"]));
+        assert_eq!(stable_ref["contextHash"], "a1b2c3d4");
+        assert_eq!(
+            stable_ref["text"],
+            "甲方应于收到通知后十个工作日内支付违约金"
+        );
+        assert_eq!(stable_ref["occurrence"], 2);
+        assert!(!stable_ref.contains_key("unauthorizedKey"));
+
+        // Backward compatibility: legacy textHash-only callers remain intact.
+        let legacy_cmd = build_document_command(
+            &ParsedToolCall {
+                tool: "locate_document".into(),
+                args: serde_json::from_value(json!({
+                    "stableRef": {
+                        "textHash": "legacy-hash-123"
+                    }
+                }))
+                .unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .expect("legacy textHash stableRef should remain supported");
+        assert_eq!(legacy_cmd["stableRef"]["textHash"], "legacy-hash-123");
+        assert!(legacy_cmd["stableRef"].get("contextHash").is_none());
+
+        // Non-string primitive elements, blank entries, >16 items, and >256-byte UTF-8 items are safely filtered/truncated.
+        let long_cjk = "违".repeat(100); // 300 UTF-8 bytes
+        let mut raw_heading_path: Vec<Value> = vec![
+            json!(""),
+            json!("   "),
+            json!(123),
+            json!(true),
+            Value::Null,
+            json!(long_cjk),
+        ];
+        for idx in 0..20 {
+            raw_heading_path.push(json!(format!("H-{idx}")));
+        }
+        let sanitized_cmd = build_document_command(
+            &ParsedToolCall {
+                tool: "locate_document".into(),
+                args: serde_json::from_value(json!({
+                    "stableRef": {
+                        "headingPath": raw_heading_path
+                    }
+                }))
+                .unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .expect("sanitizable headingPath should succeed");
+        let sanitized_path = sanitized_cmd["stableRef"]["headingPath"]
+            .as_array()
+            .unwrap();
+        assert_eq!(sanitized_path.len(), MAX_STABLE_REF_HEADING_PATH_ITEMS);
+        let first_item = sanitized_path[0].as_str().unwrap();
+        assert!(first_item.len() <= MAX_STABLE_REF_HEADING_ITEM_BYTES);
+        assert_eq!(first_item, "违".repeat(85));
+        assert_eq!(sanitized_path[1], "H-0");
+        assert_eq!(sanitized_path[15], "H-14");
+
+        // Reject non-array headingPath and illegal nested object/array structures.
+        for bad_heading_path in [
+            json!("not-an-array"),
+            json!({ "nested": "object" }),
+            json!(["valid", { "nested": "object" }]),
+            json!(["valid", ["nested-array"]]),
+        ] {
+            let err = build_document_command(
+                &ParsedToolCall {
+                    tool: "locate_document".into(),
+                    args: serde_json::from_value(json!({
+                        "stableRef": { "headingPath": bad_heading_path }
+                    }))
+                    .unwrap(),
+                },
+                "run",
+                &agent,
+                "op",
+            )
+            .expect_err("malformed or nested headingPath must be rejected");
+            assert_eq!(err.code, crate::error::codes::INVALID_ARGUMENT);
+        }
+
+        // Reject invalid matchIndex types.
+        for bad_match_index in [json!(-1), json!("3"), json!(true)] {
+            let err = build_document_command(
+                &ParsedToolCall {
+                    tool: "locate_document".into(),
+                    args: serde_json::from_value(json!({
+                        "matchIndex": bad_match_index
+                    }))
+                    .unwrap(),
+                },
+                "run",
+                &agent,
+                "op",
+            )
+            .expect_err("invalid matchIndex must be rejected");
+            assert_eq!(err.code, crate::error::codes::INVALID_ARGUMENT);
+        }
+    }
+
+    #[test]
+    fn read_document_forwards_blocks_metadata_and_slide_range_with_validation() {
+        let agent = test_agent();
+
+        let cmd = build_document_command(
+            &ParsedToolCall {
+                tool: "read_document".into(),
+                args: serde_json::from_value(json!({
+                    "includeBlocksMetadata": true,
+                    "startSlide": 2,
+                    "endSlide": 5,
+                    "unknownField": "drop-me"
+                }))
+                .unwrap(),
+            },
+            "run",
+            &agent,
+            "op",
+        )
+        .expect("read_document with includeBlocksMetadata and slide range should build");
+        assert_eq!(cmd["action"], "readDocument");
+        assert_eq!(cmd["includeBlocksMetadata"], true);
+        assert_eq!(cmd["startSlide"], 2);
+        assert_eq!(cmd["endSlide"], 5);
+        assert!(cmd.get("unknownField").is_none());
+
+        for bad_args in [
+            json!({ "includeBlocksMetadata": "true" }),
+            json!({ "startSlide": -1 }),
+            json!({ "endSlide": "5" }),
+        ] {
+            let err = build_document_command(
+                &ParsedToolCall {
+                    tool: "read_document".into(),
+                    args: serde_json::from_value(bad_args).unwrap(),
+                },
+                "run",
+                &agent,
+                "op",
+            )
+            .expect_err("invalid read_document args must be rejected");
+            assert_eq!(err.code, crate::error::codes::INVALID_ARGUMENT);
+        }
     }
 }
