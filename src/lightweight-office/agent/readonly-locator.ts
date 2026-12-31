@@ -12,8 +12,36 @@ import type {
   StableNodeRef,
 } from '@/types/document'
 import type { PdfNormalizedRect } from '../pdf/mupdf-protocol'
-import { formatA1Ref, parseA1Range } from './excel-document-ops'
-import { collectWordBlocks } from './word-document-ops'
+
+type WordDocumentOpsModule = typeof import('./word-document-ops')
+type ExcelDocumentOpsModule = typeof import('./excel-document-ops')
+
+export type WordDocumentOpsLoader = () => Promise<Pick<WordDocumentOpsModule, 'collectWordBlocks'>>
+export type ExcelDocumentOpsLoader = () => Promise<
+  Pick<ExcelDocumentOpsModule, 'formatA1Ref' | 'parseA1Range'>
+>
+
+function createCachedLoader<T>(loadModule: () => Promise<T>): () => Promise<T> {
+  let pending: Promise<T> | null = null
+  return () => {
+    if (pending === null) {
+      pending = Promise.resolve()
+        .then(() => loadModule())
+        .catch((error: unknown) => {
+          pending = null
+          throw error
+        })
+    }
+    return pending
+  }
+}
+
+const defaultWordDocumentOpsLoader: WordDocumentOpsLoader = createCachedLoader(
+  () => import('./word-document-ops'),
+)
+const defaultExcelDocumentOpsLoader: ExcelDocumentOpsLoader = createCachedLoader(
+  () => import('./excel-document-ops'),
+)
 
 export type { DocVersionKey, LocateErrorCode, StableNodeRef }
 
@@ -64,6 +92,8 @@ export interface ReadonlyDocumentLocatorDeps {
   getDocVersion?: () => DocVersionKey
   activateOpenTab?: (filePath: string) => Promise<void> | void
   locateActive?: (target: DocumentLocateTarget) => Promise<boolean>
+  loadWordDocumentOps?: WordDocumentOpsLoader
+  loadExcelDocumentOps?: ExcelDocumentOpsLoader
 }
 
 interface DefaultBridgeProvider {
@@ -144,11 +174,12 @@ function isStructuredPmDoc(doc: unknown): boolean {
   return typeof candidate.childCount === 'number' && typeof candidate.forEach === 'function'
 }
 
-function resolveWordTarget(
+async function resolveWordTarget(
   snapshot: ReadonlyLocatorBridgeSnapshot,
   request: ReadonlyLocateRequest,
   version: DocVersionKey,
-): { ok: true; target: DocumentLocateTarget; anchor: StableNodeRef } | ReadonlyLocateResult {
+  loadWordDocumentOps: WordDocumentOpsLoader,
+): Promise<{ ok: true; target: DocumentLocateTarget; anchor: StableNodeRef } | ReadonlyLocateResult> {
   const ref = request.stableRef
   const fb = request.fallback
   const blockIndex = ref?.blockIndex ?? fb?.blockIndex
@@ -185,6 +216,7 @@ function resolveWordTarget(
   }
 
   if (isStructuredPmDoc(pmDoc)) {
+    const { collectWordBlocks } = await loadWordDocumentOps()
     const blocks = collectWordBlocks(pmDoc)
     if (sectionHeading) {
       const heading = blocks.find(
@@ -337,18 +369,28 @@ function resolveWordTarget(
   }
 }
 
-function resolveExcelTarget(
+async function resolveExcelTarget(
   snapshot: ReadonlyLocatorBridgeSnapshot,
   request: ReadonlyLocateRequest,
   version: DocVersionKey,
-): { ok: true; target: DocumentLocateTarget; anchor: StableNodeRef } | ReadonlyLocateResult {
+  loadExcelDocumentOps: ExcelDocumentOpsLoader,
+): Promise<{ ok: true; target: DocumentLocateTarget; anchor: StableNodeRef } | ReadonlyLocateResult> {
   const ref = request.stableRef
   const fb = request.fallback
   const rawRange = ref?.range ?? fb?.range
-  const parsedRange = typeof rawRange === 'string' && rawRange.trim().length > 0
-    ? parseA1Range(rawRange)
+  const hasRawRange = typeof rawRange === 'string' && rawRange.trim().length > 0
+  let excelOps: Awaited<ReturnType<ExcelDocumentOpsLoader>> | null = null
+  const getExcelOps = async (): Promise<Awaited<ReturnType<ExcelDocumentOpsLoader>>> => {
+    if (excelOps === null) {
+      excelOps = await loadExcelDocumentOps()
+    }
+    return excelOps
+  }
+
+  const parsedRange = hasRawRange
+    ? (await getExcelOps()).parseA1Range(rawRange)
     : null
-  if (typeof rawRange === 'string' && rawRange.trim().length > 0 && !parsedRange) {
+  if (hasRawRange && !parsedRange) {
     return {
       ok: false,
       errorCode: 'NOT_FOUND',
@@ -408,7 +450,15 @@ function resolveExcelTarget(
   }
 
   const hasCell = typeof row === 'number' && typeof col === 'number'
-  const cellRef = hasCell ? formatA1Ref(row, col) : undefined
+  let cellRef: string | undefined
+  let endCellRef: string | undefined
+  if (hasCell) {
+    const { formatA1Ref } = await getExcelOps()
+    cellRef = formatA1Ref(row, col)
+    if (endRow !== undefined && endCol !== undefined) {
+      endCellRef = formatA1Ref(endRow, endCol)
+    }
+  }
   const rangeRef = parsedRange?.rangeRef ?? cellRef
   const target: DocumentLocateTarget = {
     filePath: request.filePath,
@@ -424,13 +474,13 @@ function resolveExcelTarget(
               ...(resolvedSheetName ? { sheet: resolvedSheetName } : {}),
               row,
               col,
-              ref: formatA1Ref(row, col),
+              ref: cellRef,
             },
             end: {
               ...(resolvedSheetName ? { sheet: resolvedSheetName } : {}),
               row: endRow,
               col: endCol,
-              ref: formatA1Ref(endRow, endCol),
+              ref: endCellRef,
             },
           },
         }
@@ -656,6 +706,12 @@ export function createReadonlyDocumentLocator(
     }
     return defaultBridgeProvider.locateActive(target)
   })
+  const loadWordDocumentOps = deps.loadWordDocumentOps
+    ? createCachedLoader(deps.loadWordDocumentOps)
+    : defaultWordDocumentOpsLoader
+  const loadExcelDocumentOps = deps.loadExcelDocumentOps
+    ? createCachedLoader(deps.loadExcelDocumentOps)
+    : defaultExcelDocumentOpsLoader
 
   return {
     async locate(request: ReadonlyLocateRequest): Promise<ReadonlyLocateResult> {
@@ -736,9 +792,19 @@ export function createReadonlyDocumentLocator(
         | ReadonlyLocateResult
 
       if (activeSnapshot.kind === 'word') {
-        resolved = resolveWordTarget(activeSnapshot, request, currentVersion)
+        resolved = await resolveWordTarget(
+          activeSnapshot,
+          request,
+          currentVersion,
+          loadWordDocumentOps,
+        )
       } else if (activeSnapshot.kind === 'excel') {
-        resolved = resolveExcelTarget(activeSnapshot, request, currentVersion)
+        resolved = await resolveExcelTarget(
+          activeSnapshot,
+          request,
+          currentVersion,
+          loadExcelDocumentOps,
+        )
       } else if (activeSnapshot.kind === 'pdf') {
         resolved = await resolvePdfTarget(activeSnapshot, request, currentVersion)
       } else if (activeSnapshot.kind === 'text') {
