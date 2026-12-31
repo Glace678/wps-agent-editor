@@ -10,6 +10,7 @@ import type { XlsxUnmodeledPartsDetectionResult } from './xlsx-charts'
 import type { XlsxPreservedPartsSnapshot } from './xlsx-preserved-parts'
 
 export interface XlsxImportWorkerRequest {
+  type: 'import-xlsx'
   requestId: number
   buffer: ArrayBuffer
 }
@@ -21,6 +22,7 @@ export interface XlsxImportSerializedPayload {
 }
 
 export interface XlsxImportWorkerSuccessResponse {
+  type?: 'import-xlsx-result'
   requestId: number
   ok: true
   payloadBuffer: ArrayBuffer
@@ -35,6 +37,7 @@ export interface XlsxImportWorkerSuccessResponse {
 }
 
 export interface XlsxImportWorkerErrorResponse {
+  type?: 'import-xlsx-result'
   requestId: number
   ok: false
   error: AppErrorData
@@ -143,6 +146,9 @@ export function isXlsxImportWorkerResponse(value: unknown): value is XlsxImportW
     return false
   }
   const record = value as Record<string, unknown>
+  if (record.type !== undefined && record.type !== 'import-xlsx-result') {
+    return false
+  }
   if (typeof record.requestId !== 'number' || typeof record.ok !== 'boolean') {
     return false
   }

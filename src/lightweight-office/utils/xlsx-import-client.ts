@@ -1,5 +1,4 @@
 import { AppError } from '@/platform/app-error'
-import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { fingerprintExcelSheets } from './excel-dirty'
 import { createEmptyUnmodeledPartCounts } from './xlsx-charts'
 import { attachWorkbookMetadataToSheets } from './xlsx-defined-names'
@@ -13,11 +12,17 @@ import {
   toXlsxImportAppError,
   type XlsxImportWorkerRequest,
 } from './xlsx-import-protocol'
+import {
+  acquireXlsxWorker,
+  disposeXlsxWorker,
+  releaseXlsxWorker,
+  unrefTimer,
+} from './xlsx-worker-pool'
 
 /** Small workbooks (<= 64 KiB) use the main-thread fast path to avoid worker cold-start latency. */
 export const XLSX_WORKER_MIN_BYTES = 64 * 1024
 
-const WORKER_IDLE_TTL_MS = 60_000
+export const DEFAULT_XLSX_IMPORT_TIMEOUT_MS = 60_000
 
 export interface ImportXlsxWorkbookOptions {
   /**
@@ -27,6 +32,7 @@ export interface ImportXlsxWorkbookOptions {
    */
   transfer?: boolean
   signal?: AbortSignal
+  timeoutMs?: number
   forceWorker?: boolean
   minWorkerBytes?: number
   createWorker?: () => Worker
@@ -41,8 +47,6 @@ export interface XlsxWorkbookImportResult extends XlsxImportResult {
 }
 
 let nextRequestId = 1
-let idleWorker: Worker | null = null
-let idleTimer: ReturnType<typeof setTimeout> | null = null
 
 function createAbortError(): Error {
   const err = new Error('XLSX import cancelled')
@@ -50,60 +54,15 @@ function createAbortError(): Error {
   return err
 }
 
-function clearIdleTimer(): void {
-  if (idleTimer !== null) {
-    clearTimeout(idleTimer)
-    idleTimer = null
+function resolveImportTimeoutMs(timeoutMs?: number): number {
+  if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    return timeoutMs
   }
-}
-
-function takeIdleWorker(): Worker | null {
-  clearIdleTimer()
-  const worker = idleWorker
-  idleWorker = null
-  return worker
-}
-
-function parkIdleWorker(worker: Worker): void {
-  if (idleWorker !== null) {
-    worker.terminate()
-    return
-  }
-  idleWorker = worker
-  idleTimer = setTimeout(() => {
-    const expired = takeIdleWorker()
-    if (expired !== null) {
-      expired.terminate()
-    }
-  }, WORKER_IDLE_TTL_MS)
-  const unrefTimer = idleTimer as { unref?: () => void }
-  if (typeof unrefTimer.unref === 'function') {
-    unrefTimer.unref()
-  }
+  return DEFAULT_XLSX_IMPORT_TIMEOUT_MS
 }
 
 export function disposeXlsxImportWorker(): void {
-  const worker = takeIdleWorker()
-  if (worker !== null) {
-    worker.terminate()
-  }
-}
-
-registerCacheEvictionParticipant({
-  id: 'xlsxImportWorker',
-  evictIdle: () => {
-    if (idleWorker === null) return 0
-    disposeXlsxImportWorker()
-    return 1
-  },
-  clear: () => disposeXlsxImportWorker(),
-})
-
-function createDefaultXlsxImportWorker(): Worker {
-  return new Worker(new URL('./xlsx-import.worker.ts', import.meta.url), {
-    type: 'module',
-    name: 'xlsx-import',
-  })
+  disposeXlsxWorker()
 }
 
 async function importXlsxOnMainThread(buffer: ArrayBuffer): Promise<XlsxWorkbookImportResult> {
@@ -123,30 +82,6 @@ async function importXlsxOnMainThread(buffer: ArrayBuffer): Promise<XlsxWorkbook
   }
 }
 
-function acquireWorker(customFactory?: () => Worker): { worker: Worker; reusable: boolean } | null {
-  if (customFactory) {
-    try {
-      return { worker: customFactory(), reusable: false }
-    } catch (error) {
-      console.warn('[xlsx-import] Worker construction failed; falling back to main thread:', error)
-      return null
-    }
-  }
-  if (typeof Worker !== 'function') {
-    return null
-  }
-  const warm = takeIdleWorker()
-  if (warm !== null) {
-    return { worker: warm, reusable: true }
-  }
-  try {
-    return { worker: createDefaultXlsxImportWorker(), reusable: true }
-  } catch (error) {
-    console.warn('[xlsx-import] Worker construction failed; falling back to main thread:', error)
-    return null
-  }
-}
-
 export async function importXlsxWorkbook(
   buffer: ArrayBuffer,
   options?: ImportXlsxWorkbookOptions,
@@ -162,7 +97,7 @@ export async function importXlsxWorkbook(
     return importXlsxOnMainThread(buffer)
   }
 
-  const acquired = acquireWorker(options?.createWorker)
+  const acquired = acquireXlsxWorker(options?.createWorker, 'xlsx-import')
   if (acquired === null) {
     return importXlsxOnMainThread(buffer)
   }
@@ -170,23 +105,25 @@ export async function importXlsxWorkbook(
   const { worker, reusable } = acquired
   const requestId = nextRequestId
   nextRequestId += 1
+  const timeoutMs = resolveImportTimeoutMs(options?.timeoutMs)
   const transferBuffer = options?.transfer === true ? buffer : buffer.slice(0)
 
   return new Promise<XlsxWorkbookImportResult>((resolve, reject) => {
     let settled = false
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null
 
     const cleanup = (terminateWorker: boolean): void => {
+      if (timeoutTimer !== null) {
+        clearTimeout(timeoutTimer)
+        timeoutTimer = null
+      }
       worker.removeEventListener('message', handleMessage)
       worker.removeEventListener('error', handleError)
       worker.removeEventListener('messageerror', handleMessageError)
       if (signal) {
         signal.removeEventListener('abort', handleAbort)
       }
-      if (terminateWorker || !reusable) {
-        worker.terminate()
-      } else {
-        parkIdleWorker(worker)
-      }
+      releaseXlsxWorker(worker, reusable, terminateWorker)
     }
 
     const handleAbort = (): void => {
@@ -198,14 +135,27 @@ export async function importXlsxWorkbook(
       reject(createAbortError())
     }
 
-    const handleError = (event: ErrorEvent): void => {
+    const handleTimeout = (): void => {
       if (settled) {
         return
       }
       settled = true
       cleanup(true)
-      const detail = typeof event.message === 'string' && event.message.length > 0
-        ? event.message
+      reject(new AppError({
+        code: 'timeout',
+        message: `XLSX import worker timed out after ${timeoutMs} ms`,
+      }))
+    }
+
+    const handleError = (event: Event): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup(true)
+      const errorEvent = event as ErrorEvent
+      const detail = typeof errorEvent.message === 'string' && errorEvent.message.length > 0
+        ? errorEvent.message
         : 'XLSX import worker encountered an unexpected error'
       reject(new AppError({ code: 'conversion-failed', message: detail }))
     }
@@ -222,48 +172,53 @@ export async function importXlsxWorkbook(
       }))
     }
 
-    const handleMessage = (event: MessageEvent<unknown>): void => {
+    const handleMessage = (event: Event): void => {
       if (settled) {
         return
       }
-      if (!isXlsxImportWorkerResponse(event.data)) {
+      const messageEvent = event as MessageEvent<unknown>
+      if (!isXlsxImportWorkerResponse(messageEvent.data)) {
         return
       }
-      if (event.data.requestId !== requestId) {
+      if (messageEvent.data.requestId !== requestId) {
         return
       }
       settled = true
       cleanup(false)
 
-      if (!event.data.ok) {
-        reject(deserializeXlsxImportError(event.data.error))
+      const response = messageEvent.data
+      if (!response.ok) {
+        reject(deserializeXlsxImportError(response.error))
         return
       }
 
       try {
-        const decoded = decodeXlsxImportPayload(event.data.payloadBuffer)
-        const fullMetadata = event.data.preservedParts
-          ? { ...(decoded.workbookMetadata ?? {}), preservedParts: event.data.preservedParts }
+        const decoded = decodeXlsxImportPayload(response.payloadBuffer)
+        const fullMetadata = response.preservedParts
+          ? { ...(decoded.workbookMetadata ?? {}), preservedParts: response.preservedParts }
           : decoded.workbookMetadata
         if (fullMetadata) {
           attachWorkbookMetadataToSheets(decoded.sheets, fullMetadata)
         }
-        resolve({
+        const result: XlsxWorkbookImportResult = {
           sheets: decoded.sheets,
-          ...(decoded.definedNames && decoded.definedNames.length > 0
-            ? { definedNames: decoded.definedNames }
-            : {}),
-          ...(fullMetadata ? { workbookMetadata: fullMetadata } : {}),
-          hasUnsupportedCharts: event.data.hasUnsupportedCharts,
-          unsupportedChartCount: event.data.unsupportedChartCount,
-          hasUnmodeledParts: event.data.hasUnmodeledParts ?? event.data.hasUnsupportedCharts,
-          unmodeledPartCount: event.data.unmodeledPartCount ?? event.data.unsupportedChartCount,
-          counts: event.data.counts ?? createEmptyUnmodeledPartCounts(),
-          provisionalFingerprint: event.data.provisionalFingerprint,
-          cellCount: event.data.cellCount,
-          serializedPayloadBuffer: event.data.payloadBuffer,
+          hasUnsupportedCharts: response.hasUnsupportedCharts,
+          unsupportedChartCount: response.unsupportedChartCount,
+          hasUnmodeledParts: response.hasUnmodeledParts ?? response.hasUnsupportedCharts,
+          unmodeledPartCount: response.unmodeledPartCount ?? response.unsupportedChartCount,
+          counts: response.counts ?? createEmptyUnmodeledPartCounts(),
+          provisionalFingerprint: response.provisionalFingerprint,
+          cellCount: response.cellCount,
+          serializedPayloadBuffer: response.payloadBuffer,
           usedWorker: true,
-        })
+        }
+        if (decoded.definedNames && decoded.definedNames.length > 0) {
+          result.definedNames = decoded.definedNames
+        }
+        if (fullMetadata) {
+          result.workbookMetadata = fullMetadata
+        }
+        resolve(result)
       } catch (error) {
         reject(toXlsxImportAppError(error))
       }
@@ -275,8 +230,11 @@ export async function importXlsxWorkbook(
     if (signal) {
       signal.addEventListener('abort', handleAbort, { once: true })
     }
+    timeoutTimer = setTimeout(handleTimeout, timeoutMs)
+    unrefTimer(timeoutTimer)
 
     const request: XlsxImportWorkerRequest = {
+      type: 'import-xlsx',
       requestId,
       buffer: transferBuffer,
     }
