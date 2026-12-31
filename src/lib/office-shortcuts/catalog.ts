@@ -445,6 +445,59 @@ export const OFFICE_SHORTCUT_CATALOG: readonly ShortcutBinding[] = [
 /** Number of imported Office-common bindings (for tests / settings). */
 export const OFFICE_SHORTCUT_CATALOG_COUNT = OFFICE_SHORTCUT_CATALOG.length
 
+export interface StaticNativeMenuShortcutBinding extends ShortcutBinding {
+  readonly menuId: 'open-folder' | 'reload' | 'toggle-fullscreen' | 'run-multi-agent'
+}
+
+/**
+ * Non-lifecycle app-level macOS native menu items that have default accelerators
+ * outside `OFFICE_SHORTCUT_CATALOG`. Kept in one shared list so both
+ * `findShortcutConflicts` and `native-menu-sync` stay in sync with
+ * `src-tauri/src/commands/app.rs`.
+ */
+export const STATIC_NATIVE_MENU_SHORTCUT_BINDINGS: readonly StaticNativeMenuShortcutBinding[] = [
+  {
+    menuId: 'open-folder',
+    id: 'nativeMenu.openFolder',
+    actionId: 'openFolder',
+    defaultChord: 'Ctrl+Shift+O',
+    label: '打开文件夹',
+    labelEn: 'Open Folder',
+    category: 'file',
+    contexts: ['all'],
+  },
+  {
+    menuId: 'reload',
+    id: 'nativeMenu.reload',
+    actionId: 'reload',
+    defaultChord: 'Ctrl+R',
+    label: '重新加载',
+    labelEn: 'Reload',
+    category: 'view',
+    contexts: ['all'],
+  },
+  {
+    menuId: 'toggle-fullscreen',
+    id: 'nativeMenu.toggleFullscreen',
+    actionId: 'toggleFullscreen',
+    defaultChord: 'F11',
+    label: '切换全屏',
+    labelEn: 'Toggle Full Screen',
+    category: 'view',
+    contexts: ['all'],
+  },
+  {
+    menuId: 'run-multi-agent',
+    id: 'nativeMenu.runMultiAgent',
+    actionId: 'runMultiAgent',
+    defaultChord: 'Ctrl+Shift+A',
+    label: '运行多 Agent 协作',
+    labelEn: 'Run Multi-Agent Collaboration',
+    category: 'help',
+    contexts: ['all'],
+  },
+] as const
+
 export function getOfficeShortcutCatalog(): readonly ShortcutBinding[] {
   return OFFICE_SHORTCUT_CATALOG
 }

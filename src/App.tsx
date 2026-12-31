@@ -24,11 +24,12 @@ import { preloadEditorForPath } from '@/lightweight-office/utils/editor-preload'
 import { useTranslation } from '@/lib/i18n/runtime'
 import {
   CHORD_OVERRIDES_EVENT,
-  buildNativeMenuAccelerators,
+  buildEffectiveNativeMenuAccelerators,
   getChordOverrides,
   initChordOverridesFromStorage,
   invokeOfficeAction,
   loadChordOverrides,
+  subscribeNativeMenuSuspension,
   type OfficeActionId,
 } from '@/lib/office-shortcuts'
 import { invokeDocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
@@ -414,7 +415,7 @@ export default function App() {
 
     const syncAccelerators = (overrides: Record<string, string>) => {
       void desktopApi.app
-        .syncNativeMenuAccelerators(buildNativeMenuAccelerators(overrides))
+        .syncNativeMenuAccelerators(buildEffectiveNativeMenuAccelerators(overrides))
         .catch((error: unknown) => {
           console.warn('[native-menu] Failed to sync macOS menu accelerators', error)
         })
@@ -430,10 +431,14 @@ export default function App() {
         syncAccelerators(loadChordOverrides())
       }
     }
+    const unsubscribeSuspension = subscribeNativeMenuSuspension(() => {
+      syncAccelerators(getChordOverrides())
+    })
 
     window.addEventListener(CHORD_OVERRIDES_EVENT, onLocalOverridesChange)
     window.addEventListener('storage', onStorageOverridesChange)
     return () => {
+      unsubscribeSuspension()
       window.removeEventListener(CHORD_OVERRIDES_EVENT, onLocalOverridesChange)
       window.removeEventListener('storage', onStorageOverridesChange)
     }
@@ -551,6 +556,13 @@ export default function App() {
       usePanelStore.getState().openTab('terminal')
     })
 
+    const disposeToggleFullscreen = subscribeDesktopEvent('menu:toggle-fullscreen', () => {
+      if (shouldIgnoreNativeMenuAction()) return
+      void desktopApi.app.toggleFullscreen().catch((error: unknown) => {
+        console.error('[native-menu] Failed to toggle fullscreen', error)
+      })
+    })
+
     const disposeNewAgent = subscribeDesktopEvent('menu:new-agent', () => {
       if (shouldIgnoreNativeMenuAction()) return
       window.dispatchEvent(new Event(APP_MENU_NEW_AGENT_EVENT))
@@ -580,6 +592,7 @@ export default function App() {
       disposeZoomIn()
       disposeZoomOut()
       disposeOpenTerminal()
+      disposeToggleFullscreen()
       disposeNewAgent()
       disposeRunMultiAgent()
     }

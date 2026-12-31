@@ -1,4 +1,4 @@
-import { OFFICE_SHORTCUT_CATALOG } from './catalog'
+import { OFFICE_SHORTCUT_CATALOG, STATIC_NATIVE_MENU_SHORTCUT_BINDINGS } from './catalog'
 import type {
   CapturedShortcutChord,
   KeyEventLike,
@@ -379,12 +379,21 @@ export function findShortcutConflicts(
   const target = OFFICE_SHORTCUT_CATALOG.find((binding) => binding.id === bindingId)
   if (!target) return []
 
-  return OFFICE_SHORTCUT_CATALOG.filter((binding) => {
+  const catalogConflicts = OFFICE_SHORTCUT_CATALOG.filter((binding) => {
     if (binding.id === target.id || binding.actionId === target.actionId) return false
     if (!shortcutContextsOverlap(target.contexts, binding.contexts)) return false
-    const effectiveChord = chordOverrides[binding.id] ?? binding.defaultChord
+    const hasOverride = Object.prototype.hasOwnProperty.call(chordOverrides, binding.id)
+    const effectiveChord = hasOverride ? chordOverrides[binding.id] : binding.defaultChord
+    if (typeof effectiveChord !== 'string' || !effectiveChord.trim()) return false
     return shortcutChordsConflict(chord, effectiveChord)
   })
+
+  const nativeMenuConflicts = STATIC_NATIVE_MENU_SHORTCUT_BINDINGS.filter((binding) => {
+    if (binding.id === target.id || binding.actionId === target.actionId) return false
+    return shortcutChordsConflict(chord, binding.defaultChord)
+  })
+
+  return [...catalogConflicts, ...nativeMenuConflicts]
 }
 
 export interface ResolveOptions {
@@ -435,13 +444,21 @@ function addToBucket(
   if (list.length === 0 || list[list.length - 1] !== entry) list.push(entry)
 }
 
-function parseEffectiveChord(binding: ShortcutBinding, chordOverrides?: Record<string, string>): ParsedChord {
-  const override = chordOverrides?.[binding.id]
-  if (typeof override === 'string' && override.trim().length > 0) {
-    try {
-      return parseChord(override)
-    } catch {
-      // Fall back to default chord if an unvalidated override string cannot be parsed.
+function parseEffectiveChord(
+  binding: ShortcutBinding,
+  chordOverrides?: Record<string, string>,
+): ParsedChord | null {
+  if (chordOverrides && Object.prototype.hasOwnProperty.call(chordOverrides, binding.id)) {
+    const override = chordOverrides[binding.id]
+    if (typeof override === 'string') {
+      const trimmed = override.trim()
+      // Explicit empty-string override means the shortcut is intentionally unbound.
+      if (trimmed.length === 0) return null
+      try {
+        return parseChord(trimmed)
+      } catch {
+        // Fall back to default chord if an unvalidated override string cannot be parsed.
+      }
     }
   }
   return parseChord(binding.defaultChord)
@@ -456,6 +473,7 @@ export function compileShortcutIndex(chordOverrides?: Record<string, string>): C
   for (let order = 0; order < OFFICE_SHORTCUT_CATALOG.length; order += 1) {
     const binding = OFFICE_SHORTCUT_CATALOG[order]
     const parsed = parseEffectiveChord(binding, chordOverrides)
+    if (!parsed) continue
     const mask = modifierBitmask(parsed.ctrl, parsed.alt, parsed.shift)
     if (mask === 0) hasBareKeyBindings = true
     const entry: CompiledBindingEntry = { binding, parsed, order }

@@ -205,8 +205,8 @@ async function run() {
     assert.match(appSrc, /subscribeDesktopEvent\('menu:save-as'/)
 
     const menuBarSrc = fs.readFileSync(path.join(root, 'src/components/layout/AppMenuBar.tsx'), 'utf8')
-    assert.doesNotMatch(menuBarSrc, /'force-reload',\s*'menu\.forceReload',\s*shortcutLabel\('Ctrl',\s*'Alt',\s*'Shift',\s*'R'\)/)
-    assert.match(menuBarSrc, /'force-reload',\s*'menu\.forceReload',\s*shortcutLabel\('Ctrl',\s*'Alt',\s*'R'\)/)
+    assert.doesNotMatch(menuBarSrc, /'force-reload',\s*'menu\.forceReload',\s*shortcutLabel\(/)
+    assert.match(menuBarSrc, /\['force-reload',\s*'menu\.forceReload'\]/)
   }
 
   console.log('editor command bridge unit & structural tests: ok')

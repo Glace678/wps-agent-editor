@@ -49,7 +49,7 @@ const menus: ReadonlyArray<{ top: AppMenuTop; label: TranslationKey; items: read
   ] },
   { top: 'view', label: 'menu.view', items: [
     ['reload', 'menu.reload', shortcutLabel('Ctrl', 'R')],
-    ['force-reload', 'menu.forceReload', shortcutLabel('Ctrl', 'Alt', 'R')],
+    ['force-reload', 'menu.forceReload'],
     ...(import.meta.env?.DEV
       ? [[
         'toggle-dev-tools',
