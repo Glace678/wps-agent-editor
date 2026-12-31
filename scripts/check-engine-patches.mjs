@@ -6,6 +6,7 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
+import { transformSync } from 'esbuild'
 import { runFortuneCoreParityCheck } from './sync-fortune-core-cjs.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -788,10 +789,45 @@ check(
   '@formulajs/formulajs patch markers missing from lib/statistical.js',
 )
 
+// 4. Parse every patched JavaScript artifact (both ESM and CJS) to catch
+//    truncated hunks or syntax errors that substring marker checks miss.
+const patchedJsTargets = new Set()
+for (const patchFile of committedPatches) {
+  const patchPath = path.join(root, patchFile)
+  if (!existsSync(patchPath)) continue
+  const patchText = readText(patchPath)
+  for (const match of patchText.matchAll(/^\+\+\+ b\/(.+)$/gm)) {
+    const relTarget = match[1].trim()
+    if (/\.(?:js|cjs|mjs)$/.test(relTarget)) {
+      patchedJsTargets.add(relTarget)
+    }
+  }
+}
+for (const relTarget of [...patchedJsTargets].sort()) {
+  const absTarget = path.join(root, relTarget)
+  if (!existsSync(absTarget)) {
+    check(false, `patched JS artifact missing on disk: ${relTarget}`)
+    continue
+  }
+  try {
+    transformSync(readFileSync(absTarget, 'utf8'), {
+      loader: 'js',
+      sourcefile: relTarget,
+    })
+  } catch (error) {
+    const detail = error instanceof Error
+      ? error.message.split('\n').slice(0, 2).join(' | ')
+      : String(error)
+    check(false, `syntax check failed for patched JS artifact ${relTarget}: ${detail}`)
+  }
+}
+
 if (failures.length > 0) {
   console.error('Engine patch verification failed:')
   for (const failure of failures) console.error(`  ✗ ${failure}`)
   process.exit(1)
 }
 
-console.log('engine patches verified: committed artifacts, versions, and installed markers all match')
+console.log(
+  `engine patches verified: committed artifacts, versions, installed markers, and syntax (${patchedJsTargets.size} patched JS files) all match`,
+)
