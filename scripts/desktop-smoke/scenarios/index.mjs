@@ -2,6 +2,7 @@ import * as ipcCspMenu from './ipc-csp-menu.mjs'
 import * as unsavedCloseGuard from './unsaved-close-guard.mjs'
 import * as multiWindowPathLocks from './multi-window-path-locks.mjs'
 import * as realImeComposition from './real-ime-composition.mjs'
+import * as dragDropGrant from './drag-drop-grant.mjs'
 
 export const DESKTOP_SMOKE_SCENARIOS = Object.freeze([
   Object.freeze({
@@ -19,6 +20,10 @@ export const DESKTOP_SMOKE_SCENARIOS = Object.freeze([
   Object.freeze({
     ...realImeComposition.SCENARIO_METADATA,
     run: realImeComposition.runScenario,
+  }),
+  Object.freeze({
+    ...dragDropGrant.SCENARIO_METADATA,
+    run: dragDropGrant.runScenario,
   }),
 ])
 

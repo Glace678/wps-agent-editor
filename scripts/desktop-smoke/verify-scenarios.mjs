@@ -16,6 +16,7 @@ import * as ipcCspMenu from './scenarios/ipc-csp-menu.mjs'
 import * as multiWindowPathLocks from './scenarios/multi-window-path-locks.mjs'
 import * as realImeComposition from './scenarios/real-ime-composition.mjs'
 import * as unsavedCloseGuard from './scenarios/unsaved-close-guard.mjs'
+import * as dragDropGrant from './scenarios/drag-drop-grant.mjs'
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..', '..')
@@ -110,10 +111,32 @@ function createContractHarness(overrides = {}) {
   return {
     kind: 'contract-verification-double',
     observedIsolationDirs,
+    async runRuntimeSmoke({ isolation }) {
+      assert.ok(
+        isolation.env.HOME && isolation.env.HOME.startsWith(isolation.rootDir),
+        'Runtime smoke must execute with isolated HOME',
+      )
+      assert.ok(
+        isolation.env.XDG_DATA_HOME && isolation.env.XDG_DATA_HOME.startsWith(isolation.rootDir),
+        'Runtime smoke must execute with isolated XDG_DATA_HOME',
+      )
+      if (overrides.failRuntimeSmoke) {
+        return {
+          exitCode: 1,
+          dragDropSingleFileGrant: false,
+          packageVersion: '2.0.0-rc.1',
+        }
+      }
+      return {
+        exitCode: 0,
+        dragDropSingleFileGrant: true,
+        packageVersion: '2.0.0-rc.1',
+      }
+    },
     async launch({ scenarioId, args, isolation }) {
       observedIsolationDirs.push(isolation.rootDir)
       const startupFile = args[0]
-      let editorText = fs.readFileSync(startupFile, 'utf8')
+      let editorText = startupFile ? fs.readFileSync(startupFile, 'utf8') : ''
       let dirty = false
       let dialogOpen = false
       let alive = true
@@ -179,9 +202,30 @@ function createContractHarness(overrides = {}) {
           }
           if (fnSource.includes('__WAE_SMOKE_READ_UNAUTHORIZED__')) {
             if (overrides.allowUnauthorizedLeak) {
-              return { denied: false, body: 'TOP-SECRET-UNGRANTED' }
+              return { denied: false, body: 'TOP-SECRET-UNGRANTED SIBLING-SECRET-UNGRANTED OUTSIDE-SECRET-UNGRANTED' }
             }
-            return { denied: true, errorCode: 'permission-denied', body: '' }
+            return { denied: true, errorCode: 'access-denied', body: '' }
+          }
+          if (fnSource.includes('__WAE_SMOKE_TRIGGER_DRAG_DROP__')) {
+            const params = evalArgs[0]
+            if (overrides.dropEventNotReceived) {
+              return {
+                eventReceived: false,
+                loadedPath: '',
+                loadedContent: '',
+                grantSource: 'DragDrop',
+              }
+            }
+            editorText = fs.readFileSync(params.droppedPath, 'utf8')
+            if (overrides.persistDragDropSession) {
+              writeFileSession([params.droppedPath], params.droppedPath)
+            }
+            return {
+              eventReceived: true,
+              loadedPath: params.droppedPath,
+              loadedContent: editorText,
+              grantSource: 'DragDrop',
+            }
           }
           if (fnSource.includes('HTMLTextAreaElement.prototype') && !fnSource.includes('__WAE_SMOKE_TRIGGER_MENU__')) {
             editorText = evalArgs[0]
@@ -306,22 +350,23 @@ async function runVerification() {
       'unsaved-close-guard',
       'multi-window-path-locks',
       'real-ime-composition',
+      'drag-drop-grant',
     ],
   )
   assert.deepEqual(
     DESKTOP_SMOKE_SCENARIOS.map((item) => item.riskPriority),
-    [1, 2, 3, 4],
+    [1, 2, 3, 4, 5],
   )
 
   const harness = createContractHarness()
   const report = await runRegisteredScenarios(harness, { repoRoot: REPO_ROOT })
   assert.equal(report.ok, true, `Expected all scenarios to pass, got: ${JSON.stringify(report, null, 2)}`)
-  assert.equal(report.totalScenarios, 4)
-  assert.equal(report.passedScenarios, 4)
+  assert.equal(report.totalScenarios, 5)
+  assert.equal(report.passedScenarios, 5)
   assert.equal(report.failedScenarios, 0)
 
   const uniqueIsolationDirs = new Set(harness.observedIsolationDirs)
-  assert.equal(uniqueIsolationDirs.size, 4, 'Each scenario must use a distinct isolated temp directory')
+  assert.equal(uniqueIsolationDirs.size, 5, 'Each scenario must use a distinct isolated temp directory')
   for (const dirPath of uniqueIsolationDirs) {
     assert.equal(fs.existsSync(dirPath), false, `Temp isolation dir must be cleaned up: ${dirPath}`)
   }
@@ -341,6 +386,16 @@ async function runVerification() {
   assert.ok(macImePending, 'macOS CJK IME pending item must exist')
   assert.equal(macImePending.status, 'macos-wkwebview-pending')
   assert.equal(macImePending.verified, false)
+
+  const winDragDropPending = pendingChecks.find((item) => item.id === 'windows-webview2-explorer-drag-drop')
+  assert.ok(winDragDropPending, 'Windows Explorer drag-drop pending item must exist')
+  assert.equal(winDragDropPending.status, 'windows-webview2-pending')
+  assert.equal(winDragDropPending.verified, false)
+
+  const macDragDropPending = pendingChecks.find((item) => item.id === 'macos-wkwebview-finder-drag-drop')
+  assert.ok(macDragDropPending, 'macOS Finder drag-drop pending item must exist')
+  assert.equal(macDragDropPending.status, 'macos-wkwebview-pending')
+  assert.equal(macDragDropPending.verified, false)
 
   await assert.rejects(
     () => ipcCspMenu.runScenario(createContractHarness({ injectCspViolation: true }), { repoRoot: REPO_ROOT }),
@@ -362,9 +417,25 @@ async function runVerification() {
     () => realImeComposition.runScenario(createContractHarness({ syntheticOnlyIme: true })),
     /Real IME verification must not rely solely on synthetic keyCode: 229/,
   )
+  await assert.rejects(
+    () => dragDropGrant.runScenario(createContractHarness({ failRuntimeSmoke: true }), { repoRoot: REPO_ROOT }),
+    /Phase 1 --wae-runtime-smoke must confirm dragDropSingleFileGrant === true/,
+  )
+  await assert.rejects(
+    () => dragDropGrant.runScenario(createContractHarness({ dropEventNotReceived: true }), { repoRoot: REPO_ROOT }),
+    /WebView must receive app:files-dropped event/,
+  )
+  await assert.rejects(
+    () => dragDropGrant.runScenario(createContractHarness({ allowUnauthorizedLeak: true }), { repoRoot: REPO_ROOT }),
+    /Adjacent sibling file in the same directory must be rejected with ACCESS_DENIED/,
+  )
+  await assert.rejects(
+    () => dragDropGrant.runScenario(createContractHarness({ persistDragDropSession: true }), { repoRoot: REPO_ROOT }),
+    /Temporary DragDrop grant must not be persisted/,
+  )
 
   console.log(
-    `DESKTOP_SMOKE_VERIFY_OK: ${report.passedScenarios} scenarios passed, 5 negative guards verified, ${pendingChecks.length} cross-platform real-device pending checks tracked`,
+    `DESKTOP_SMOKE_VERIFY_OK: ${report.passedScenarios} scenarios passed, 9 negative guards verified, ${pendingChecks.length} cross-platform real-device pending checks tracked`,
   )
 }
 

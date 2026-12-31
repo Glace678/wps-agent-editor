@@ -20,6 +20,13 @@ import {
   terminateProcessTree,
   validateSmokeReport,
 } from './lib/container-driver.mjs'
+import { verifyPathNotPersistedInFileSession } from './lib/isolation.mjs'
+import {
+  runBinaryRuntimeSmoke,
+  SCENARIO_ID as DRAG_DROP_SCENARIO_ID,
+  SCENARIO_METADATA as DRAG_DROP_SCENARIO_METADATA,
+  verifyStaticSecurityInvariants as verifyDragDropSecurityInvariants,
+} from './scenarios/drag-drop-grant.mjs'
 
 export const DEFAULT_SCENARIO = 'container-startup'
 const VALID_PROFILES = new Set(['release', 'debug', 'bundle'])
@@ -48,6 +55,7 @@ export function registerScenario(definition) {
     name: definition.name,
     description: definition.description.trim(),
     appArgs: Array.isArray(definition.appArgs) ? [...definition.appArgs] : [],
+    beforeLaunch: typeof definition.beforeLaunch === 'function' ? definition.beforeLaunch : null,
     evaluate: definition.evaluate,
   })
 }
@@ -79,6 +87,64 @@ registerScenario({
         `Backend proof failed for ${context.backendProof.appDataV2Dir} `
         + `(v2DirExists=${context.backendProof.v2DirExists}, invalidJson=${JSON.stringify(context.backendProof.invalidJsonArtifacts)})`,
       )
+    }
+    if (context.cspViolations.length > 0) {
+      failures.push(`Detected ${context.cspViolations.length} production CSP violation(s)`)
+    }
+    if (context.teardown.residualPids.length > 0) {
+      failures.push(`Residual orphan process(es) survived teardown: ${context.teardown.residualPids.join(', ')}`)
+    }
+    return {
+      ok: failures.length === 0,
+      failures,
+    }
+  },
+})
+
+registerScenario({
+  name: DRAG_DROP_SCENARIO_ID,
+  description: DRAG_DROP_SCENARIO_METADATA.description,
+  appArgs: [],
+  async beforeLaunch({ repoRoot, binaryPath, isolated, options, platform }) {
+    verifyDragDropSecurityInvariants(repoRoot)
+    const runtimeSmoke = await runBinaryRuntimeSmoke(
+      binaryPath,
+      { env: isolated.env },
+      {
+        platform,
+        headless: options.headless,
+        timeoutMs: options.timeoutMs,
+      },
+    )
+    return {
+      runtimeSmoke,
+      pendingRealDeviceChecks: DRAG_DROP_SCENARIO_METADATA.pendingRealDeviceChecks,
+    }
+  },
+  evaluate(context) {
+    const failures = []
+    const runtimeSmoke = context.beforeLaunchResult?.runtimeSmoke ?? null
+    if (!runtimeSmoke || runtimeSmoke.dragDropSingleFileGrant !== true) {
+      failures.push('Phase 1 --wae-runtime-smoke did not confirm dragDropSingleFileGrant === true')
+    }
+    if (context.exitedPrematurely) {
+      failures.push(
+        `Desktop container exited prematurely during observation window (code=${context.exitCode}, signal=${context.signal})`,
+      )
+    }
+    if (!context.backendProof.verified) {
+      failures.push(
+        `Backend proof failed for ${context.backendProof.appDataV2Dir} `
+        + `(v2DirExists=${context.backendProof.v2DirExists}, invalidJson=${JSON.stringify(context.backendProof.invalidJsonArtifacts)})`,
+      )
+    }
+    const fileSessionPath = path.join(context.backendProof.appDataV2Dir, 'file-session.json')
+    try {
+      verifyPathNotPersistedInFileSession(fileSessionPath, [
+        path.join(context.isolatedRootDir, 'drag-drop-files', 'dropped.md'),
+      ])
+    } catch (error) {
+      failures.push(error instanceof Error ? error.message : String(error))
     }
     if (context.cspViolations.length > 0) {
       failures.push(`Detected ${context.cspViolations.length} production CSP violation(s)`)
@@ -413,8 +479,23 @@ export async function runDesktopSmoke(options, {
     errors: [],
   }
   const runtimeErrors = []
+  let beforeLaunchResult = null
 
   try {
+    if (scenario.beforeLaunch) {
+      try {
+        beforeLaunchResult = await scenario.beforeLaunch({
+          repoRoot,
+          binaryPath,
+          isolated,
+          options,
+          platform,
+        })
+      } catch (error) {
+        runtimeErrors.push(error instanceof Error ? error.message : String(error))
+      }
+    }
+
     if (options.profile === 'debug') {
       rendererServer = await startProdRendererServer({
         repoRoot,
@@ -518,6 +599,8 @@ export async function runDesktopSmoke(options, {
       backendProof,
       cspViolations,
       teardown,
+      beforeLaunchResult,
+      isolatedRootDir: isolated.rootDir,
     })
 
     const allErrors = [...runtimeErrors, ...teardown.errors, ...evaluation.failures]

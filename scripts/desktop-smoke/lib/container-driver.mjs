@@ -128,12 +128,15 @@ export function createIsolatedEnvironment({
   let appDataDir = ''
 
   if (platform === 'linux') {
+    const homeDir = path.join(rootDir, 'home')
     const dataHome = path.join(rootDir, 'xdg-data')
     const configHome = path.join(rootDir, 'xdg-config')
     const cacheHome = path.join(rootDir, 'xdg-cache')
+    mkdirSync(homeDir, { recursive: true })
     mkdirSync(dataHome, { recursive: true })
     mkdirSync(configHome, { recursive: true })
     mkdirSync(cacheHome, { recursive: true })
+    env.HOME = homeDir
     env.XDG_DATA_HOME = dataHome
     env.XDG_CONFIG_HOME = configHome
     env.XDG_CACHE_HOME = cacheHome

@@ -244,6 +244,54 @@ export function readFileSessionProof(fileSessionPath, expectedPaths) {
   }
 }
 
+export function verifyPathNotPersistedInFileSession(fileSessionPath, forbiddenPaths) {
+  const normalizedForbidden = forbiddenPaths.map((item) => normalizePathForComparison(item))
+  if (!fs.existsSync(fileSessionPath)) {
+    return {
+      path: fileSessionPath,
+      exists: false,
+      verified: true,
+      openFileCount: 0,
+      activeFile: null,
+    }
+  }
+  const raw = fs.readFileSync(fileSessionPath, 'utf8')
+  let parsed
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    throw new Error(`Backend proof invalid JSON in ${fileSessionPath}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  if (typeof parsed.version !== 'number' || !parsed.session || typeof parsed.session !== 'object') {
+    throw new Error(`Backend proof schema mismatch in ${fileSessionPath}: expected { version, session }`)
+  }
+  const openFiles = Array.isArray(parsed.session.openFiles) ? parsed.session.openFiles : []
+  const normalizedOpen = openFiles
+    .filter((entry) => entry && typeof entry.path === 'string')
+    .map((entry) => normalizePathForComparison(entry.path))
+  const activeFile = typeof parsed.session.activeFile === 'string'
+    ? normalizePathForComparison(parsed.session.activeFile)
+    : null
+
+  const leakedPaths = normalizedForbidden.filter((candidate) => {
+    return normalizedOpen.includes(candidate) || (activeFile !== null && activeFile === candidate)
+  })
+  if (leakedPaths.length > 0) {
+    throw new Error(
+      `Temporary DragDrop grant must not be persisted into ${fileSessionPath}; found leaked path(s): ${leakedPaths.join(', ')}`,
+    )
+  }
+
+  return {
+    path: fileSessionPath,
+    exists: true,
+    verified: true,
+    version: parsed.version,
+    openFileCount: openFiles.length,
+    activeFile: parsed.session.activeFile ?? null,
+  }
+}
+
 export function findResidualLockOrTempFiles(directories) {
   const residuals = []
   for (const dirPath of directories) {
