@@ -5,8 +5,26 @@ const SLIDE_MASTER_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml";
 const COMMENT_AUTHORS_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.commentAuthors+xml";
+const MODERN_COMMENTS_RELATIONSHIP_TYPE: &str =
+    "http://schemas.microsoft.com/office/2018/10/relationships/comments";
+const MODERN_AUTHORS_RELATIONSHIP_TYPE: &str =
+    "http://schemas.microsoft.com/office/2018/10/relationships/authors";
+const MODERN_AUTHORS_CONTENT_TYPE: &str = "application/vnd.ms-powerpoint.authors+xml";
 const P14_PRESENTATION_NS: &str = "http://schemas.microsoft.com/office/powerpoint/2010/main";
+const P188_PRESENTATION_NS: &str = "http://schemas.microsoft.com/office/powerpoint/2018/8/main";
 const MIN_SLIDE_MASTER_ID: u32 = 2_147_483_648;
+
+fn is_modern_comments_relationship(relationship_type: &str) -> bool {
+    relationship_type.eq_ignore_ascii_case(MODERN_COMMENTS_RELATIONSHIP_TYPE)
+}
+
+fn is_legacy_comments_relationship(relationship_type: &str) -> bool {
+    relationship_type.ends_with("/comments") && !is_modern_comments_relationship(relationship_type)
+}
+
+fn is_modern_authors_relationship(relationship_type: &str) -> bool {
+    relationship_type.eq_ignore_ascii_case(MODERN_AUTHORS_RELATIONSHIP_TYPE)
+}
 
 pub(super) fn insert_cloned_slide(
     package: &mut Package<'_>,
@@ -136,6 +154,7 @@ fn clone_slide_notes(
             destination_slide,
             &source_part,
             &destination,
+            is_modern_comments_relationship(&relationship.relationship_type),
             &content_types,
             &mut cloned_targets,
             &mut content_overrides,
@@ -164,6 +183,7 @@ fn clone_part_graph_in_package(
     destination_slide: &str,
     source_part: &str,
     destination_part: &str,
+    is_modern_comment: bool,
     content_types: &ContentTypes,
     cloned_targets: &mut HashMap<String, String>,
     content_overrides: &mut Vec<(String, String)>,
@@ -179,7 +199,14 @@ fn clone_part_graph_in_package(
     }
     let source_len = package.part_len(source_part)?;
     package.check_part_budget(destination_part, source_len)?;
-    let part_data = package.part(source_part)?.to_vec();
+    let raw_data = package.part(source_part)?.to_vec();
+    let part_data = if is_modern_comment {
+        let rewritten = rewrite_modern_comment_guids(&raw_data)?;
+        package.check_part_budget(destination_part, rewritten.len() as u64)?;
+        rewritten
+    } else {
+        raw_data
+    };
     package.try_set_part(destination_part.to_owned(), part_data)?;
     if !destination_part.ends_with(".rels") {
         if let Some(content_type) = content_types.for_part(source_part) {
@@ -242,6 +269,7 @@ fn clone_part_graph_in_package(
             destination_slide,
             &dependency_source,
             &dependency_destination,
+            is_modern_comments_relationship(&rel.relationship_type),
             content_types,
             cloned_targets,
             content_overrides,
@@ -1446,6 +1474,7 @@ pub(super) struct ReuseImportState {
     master_and_layout_ids: NumericIds,
     comment_authors_merged: bool,
     comment_author_id_map: HashMap<u32, u32>,
+    modern_authors_merged: bool,
 }
 
 impl ReuseImportState {
@@ -1459,6 +1488,7 @@ impl ReuseImportState {
             master_and_layout_ids,
             comment_authors_merged: false,
             comment_author_id_map: HashMap::new(),
+            modern_authors_merged: false,
         })
     }
 }
@@ -1479,6 +1509,7 @@ pub(super) fn import_slide(
     let mut notes_master_to_register = None;
     let mut slide_masters_to_register = Vec::new();
     let mut copied_comment_parts = Vec::new();
+    let mut copied_modern_comment_parts = Vec::new();
     let mut content_overrides = Vec::new();
     copy_part_graph(
         source,
@@ -1489,6 +1520,7 @@ pub(super) fn import_slide(
         &mut notes_master_to_register,
         &mut slide_masters_to_register,
         &mut copied_comment_parts,
+        &mut copied_modern_comment_parts,
         &source_types,
         &mut state.mapping,
         &mut content_overrides,
@@ -1526,6 +1558,15 @@ pub(super) fn import_slide(
             }
         }
     }
+    if !copied_modern_comment_parts.is_empty() {
+        if !state.modern_authors_merged {
+            merge_modern_comment_authors(source, destination, &source_types, state)?;
+            state.modern_authors_merged = true;
+        }
+        for comment_path in copied_modern_comment_parts {
+            reassign_modern_comment_guids(destination, &comment_path)?;
+        }
+    }
     if let Some(notes_master_path) = notes_master_to_register {
         register_notes_master(destination, &notes_master_path, conformance)?;
     }
@@ -1542,6 +1583,7 @@ fn copy_part_graph(
     notes_master_to_register: &mut Option<String>,
     slide_masters_to_register: &mut Vec<String>,
     copied_comment_parts: &mut Vec<String>,
+    copied_modern_comment_parts: &mut Vec<String>,
     source_types: &ContentTypes,
     mapping: &mut HashMap<String, String>,
     content_overrides: &mut Vec<(String, String)>,
@@ -1602,7 +1644,17 @@ fn copy_part_graph(
                 slide_masters_to_register.push(allocated.clone());
             }
             allocated
-        } else if relationship.relationship_type.ends_with("/comments") {
+        } else if is_modern_comments_relationship(&relationship.relationship_type) {
+            let allocated = mapped_dependency_path(destination, &dependency_source, mapping)?;
+            if !destination.contains(&allocated)
+                && !copied_modern_comment_parts
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&allocated))
+            {
+                copied_modern_comment_parts.push(allocated.clone());
+            }
+            allocated
+        } else if is_legacy_comments_relationship(&relationship.relationship_type) {
             let allocated = mapped_dependency_path(destination, &dependency_source, mapping)?;
             if !destination.contains(&allocated)
                 && !copied_comment_parts
@@ -1629,6 +1681,7 @@ fn copy_part_graph(
                 notes_master_to_register,
                 slide_masters_to_register,
                 copied_comment_parts,
+                copied_modern_comment_parts,
                 source_types,
                 mapping,
                 content_overrides,
@@ -2388,6 +2441,542 @@ fn remap_comment_author_ids(
         }
     }
     Err(invalid_presentation("Comments XML event limit exceeded"))
+}
+
+struct ModernCommentAuthor {
+    id: String,
+    attributes: Vec<(String, String)>,
+    children: Vec<ModernAuthorChildEvent>,
+}
+
+enum ModernAuthorChildEvent {
+    P188Start {
+        local_name: String,
+        attributes: Vec<(String, String)>,
+    },
+    P188Empty {
+        local_name: String,
+        attributes: Vec<(String, String)>,
+    },
+    P188End {
+        local_name: String,
+    },
+    Raw(Event<'static>),
+}
+
+fn find_presentation_modern_authors(package: &Package<'_>) -> AppResult<Option<(String, String)>> {
+    let presentation_part = package.presentation_part();
+    let relationships = parse_relationships(package.part(package.presentation_rels_part())?)?;
+    for relationship in relationships {
+        if is_modern_authors_relationship(&relationship.relationship_type)
+            && is_internal_target_mode(relationship.target_mode.as_deref())?
+        {
+            let target = resolve_relationship_target(presentation_part, &relationship.target)?;
+            if package.contains(&target) {
+                return Ok(Some((target, relationship.relationship_type)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn merge_modern_comment_authors(
+    source: &Package<'_>,
+    destination: &mut Package<'_>,
+    source_types: &ContentTypes,
+    state: &mut ReuseImportState,
+) -> AppResult<()> {
+    let Some((source_authors_path, source_rel_type)) = find_presentation_modern_authors(source)?
+    else {
+        return Ok(());
+    };
+
+    if let Some((dest_authors_path, _)) = find_presentation_modern_authors(destination)? {
+        let source_authors = parse_modern_comment_authors(source.part(&source_authors_path)?)?;
+        let dest_authors = parse_modern_comment_authors(destination.part(&dest_authors_path)?)?;
+
+        let mut existing_ids: HashSet<String> = dest_authors
+            .into_iter()
+            .map(|author| author.id.to_ascii_lowercase())
+            .collect();
+        let mut new_authors = Vec::new();
+        for author in source_authors {
+            if existing_ids.insert(author.id.to_ascii_lowercase()) {
+                new_authors.push(author);
+            }
+        }
+
+        if !new_authors.is_empty() {
+            let dest_xml = destination.part(&dest_authors_path)?;
+            let updated_xml = rewrite_modern_authors_xml(dest_xml, &new_authors)?;
+            destination.check_part_budget(&dest_authors_path, updated_xml.len() as u64)?;
+            destination.try_set_part(dest_authors_path, updated_xml)?;
+        }
+        return Ok(());
+    }
+
+    let dest_authors_path =
+        mapped_dependency_path(destination, &source_authors_path, &mut state.mapping)?;
+    let source_len = source.part_len(&source_authors_path)?;
+    destination.check_part_budget(&dest_authors_path, source_len)?;
+    let data = source.part(&source_authors_path)?.to_vec();
+    destination.try_set_part(dest_authors_path.clone(), data)?;
+
+    let presentation_part = destination.presentation_part().to_owned();
+    let presentation_rels_part = destination.presentation_rels_part().to_owned();
+    let relationships = parse_relationships(destination.part(&presentation_rels_part)?)?;
+    let relationship_id = next_relationship_id(&relationships);
+    let target = relative_target(&presentation_part, &dest_authors_path)?;
+    let rels = modify_relationships(
+        destination.part(&presentation_rels_part)?,
+        &HashSet::new(),
+        &HashMap::new(),
+        &[Relationship {
+            id: relationship_id,
+            relationship_type: source_rel_type,
+            target,
+            target_mode: None,
+        }],
+    )?;
+    destination.try_set_part(presentation_rels_part, rels)?;
+
+    let content_type = source_types
+        .for_part(&source_authors_path)
+        .unwrap_or(MODERN_AUTHORS_CONTENT_TYPE)
+        .to_owned();
+    let content_types = modify_content_types(
+        destination.part(CONTENT_TYPES_PART)?,
+        &[],
+        &[(dest_authors_path, content_type)],
+    )?;
+    destination.try_set_part(CONTENT_TYPES_PART.to_owned(), content_types)?;
+    Ok(())
+}
+
+fn collect_decoded_attributes(
+    tag: &BytesStart<'_>,
+    decoder: quick_xml::Decoder,
+) -> AppResult<Vec<(String, String)>> {
+    let mut attributes = Vec::new();
+    for attribute in tag.attributes().with_checks(false) {
+        let attribute = attribute.map_err(xml_error)?;
+        let key = String::from_utf8_lossy(attribute.key.as_ref()).into_owned();
+        let value = attribute
+            .decoded_and_normalized_value(quick_xml::XmlVersion::default(), decoder)
+            .map_err(xml_error)?
+            .into_owned();
+        attributes.push((key, value));
+    }
+    Ok(attributes)
+}
+
+fn parse_modern_comment_authors(xml: &[u8]) -> AppResult<Vec<ModernCommentAuthor>> {
+    ensure_xml_limit(xml)?;
+    let mut reader = NsReader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0_usize;
+    let mut authors = Vec::new();
+    let mut current_author: Option<ModernCommentAuthor> = None;
+
+    for _ in 0..MAX_XML_EVENTS {
+        let event = reader.read_event().map_err(xml_error)?;
+        match event {
+            Event::Start(tag) => {
+                let in_p188 = bound_namespace(
+                    reader.resolver().resolve_element(tag.name()).0,
+                    P188_PRESENTATION_NS,
+                );
+                if depth == 1 && in_p188 && tag.local_name().as_ref() == b"author" {
+                    let id = optional_attribute_exact(&tag, b"id", reader.decoder())?
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            invalid_presentation("Modern comment author entry is missing an id")
+                        })?;
+                    let attributes = collect_decoded_attributes(&tag, reader.decoder())?;
+                    current_author = Some(ModernCommentAuthor {
+                        id,
+                        attributes,
+                        children: Vec::new(),
+                    });
+                } else if let Some(author) = current_author.as_mut() {
+                    if in_p188 {
+                        let local_name =
+                            String::from_utf8_lossy(tag.local_name().as_ref()).into_owned();
+                        let attributes = collect_decoded_attributes(&tag, reader.decoder())?;
+                        author.children.push(ModernAuthorChildEvent::P188Start {
+                            local_name,
+                            attributes,
+                        });
+                    } else {
+                        author
+                            .children
+                            .push(ModernAuthorChildEvent::Raw(Event::Start(tag).into_owned()));
+                    }
+                }
+                depth += 1;
+                if depth > MAX_XML_DEPTH {
+                    return Err(invalid_presentation(
+                        "Modern comment authors XML depth limit exceeded",
+                    ));
+                }
+            }
+            Event::Empty(tag) => {
+                let in_p188 = bound_namespace(
+                    reader.resolver().resolve_element(tag.name()).0,
+                    P188_PRESENTATION_NS,
+                );
+                if depth == 1 && in_p188 && tag.local_name().as_ref() == b"author" {
+                    let id = optional_attribute_exact(&tag, b"id", reader.decoder())?
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| {
+                            invalid_presentation("Modern comment author entry is missing an id")
+                        })?;
+                    let attributes = collect_decoded_attributes(&tag, reader.decoder())?;
+                    authors.push(ModernCommentAuthor {
+                        id,
+                        attributes,
+                        children: Vec::new(),
+                    });
+                } else if let Some(author) = current_author.as_mut() {
+                    if in_p188 {
+                        let local_name =
+                            String::from_utf8_lossy(tag.local_name().as_ref()).into_owned();
+                        let attributes = collect_decoded_attributes(&tag, reader.decoder())?;
+                        author.children.push(ModernAuthorChildEvent::P188Empty {
+                            local_name,
+                            attributes,
+                        });
+                    } else {
+                        author
+                            .children
+                            .push(ModernAuthorChildEvent::Raw(Event::Empty(tag).into_owned()));
+                    }
+                }
+            }
+            Event::End(tag) => {
+                if depth == 2 {
+                    if let Some(author) = current_author.take() {
+                        authors.push(author);
+                    }
+                } else if let Some(author) = current_author.as_mut() {
+                    let in_p188 = bound_namespace(
+                        reader.resolver().resolve_element(tag.name()).0,
+                        P188_PRESENTATION_NS,
+                    );
+                    if in_p188 {
+                        let local_name =
+                            String::from_utf8_lossy(tag.local_name().as_ref()).into_owned();
+                        author
+                            .children
+                            .push(ModernAuthorChildEvent::P188End { local_name });
+                    } else {
+                        author
+                            .children
+                            .push(ModernAuthorChildEvent::Raw(Event::End(tag).into_owned()));
+                    }
+                }
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    invalid_presentation("Unexpected closing tag in modern comment authors XML")
+                })?;
+            }
+            Event::DocType(_) => {
+                return Err(invalid_presentation(
+                    "DTD declarations are not allowed in OOXML",
+                ));
+            }
+            Event::Eof if depth == 0 => return Ok(authors),
+            Event::Eof => {
+                return Err(invalid_presentation(
+                    "Unexpected end of modern comment authors XML",
+                ))
+            }
+            other => {
+                if let Some(author) = current_author.as_mut() {
+                    author
+                        .children
+                        .push(ModernAuthorChildEvent::Raw(other.into_owned()));
+                }
+            }
+        }
+    }
+    Err(invalid_presentation(
+        "Modern comment authors XML event limit exceeded",
+    ))
+}
+
+fn format_prefixed_tag(prefix: Option<&str>, local_name: &str) -> String {
+    match prefix {
+        Some(prefix) => format!("{prefix}:{local_name}"),
+        None => local_name.to_owned(),
+    }
+}
+
+fn write_modern_comment_author(
+    writer: &mut Writer<Vec<u8>>,
+    dest_prefix: Option<&str>,
+    author: &ModernCommentAuthor,
+) -> AppResult<()> {
+    let entry_tag = format_prefixed_tag(dest_prefix, "author");
+    let mut entry = BytesStart::new(entry_tag.as_str());
+    for (key, value) in &author.attributes {
+        entry.push_attribute((key.as_str(), value.as_str()));
+    }
+    if author.children.is_empty() {
+        return writer.write_event(Event::Empty(entry)).map_err(xml_error);
+    }
+    writer.write_event(Event::Start(entry)).map_err(xml_error)?;
+    for child in &author.children {
+        match child {
+            ModernAuthorChildEvent::P188Start {
+                local_name,
+                attributes,
+            } => {
+                let name = format_prefixed_tag(dest_prefix, local_name);
+                let mut tag = BytesStart::new(name.as_str());
+                for (key, value) in attributes {
+                    tag.push_attribute((key.as_str(), value.as_str()));
+                }
+                writer.write_event(Event::Start(tag)).map_err(xml_error)?;
+            }
+            ModernAuthorChildEvent::P188Empty {
+                local_name,
+                attributes,
+            } => {
+                let name = format_prefixed_tag(dest_prefix, local_name);
+                let mut tag = BytesStart::new(name.as_str());
+                for (key, value) in attributes {
+                    tag.push_attribute((key.as_str(), value.as_str()));
+                }
+                writer.write_event(Event::Empty(tag)).map_err(xml_error)?;
+            }
+            ModernAuthorChildEvent::P188End { local_name } => {
+                let name = format_prefixed_tag(dest_prefix, local_name);
+                writer
+                    .write_event(Event::End(BytesEnd::new(name)))
+                    .map_err(xml_error)?;
+            }
+            ModernAuthorChildEvent::Raw(event) => {
+                writer.write_event(event.borrow()).map_err(xml_error)?;
+            }
+        }
+    }
+    writer
+        .write_event(Event::End(BytesEnd::new(entry_tag)))
+        .map_err(xml_error)
+}
+
+fn rewrite_modern_authors_xml(
+    xml: &[u8],
+    new_authors: &[ModernCommentAuthor],
+) -> AppResult<Vec<u8>> {
+    ensure_xml_limit(xml)?;
+    let mut reader = NsReader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::with_capacity(xml.len() + new_authors.len() * 192));
+    let mut depth = 0_usize;
+    let mut dest_prefix: Option<String> = Some("p188".to_owned());
+    let mut found_root = false;
+
+    for _ in 0..MAX_XML_EVENTS {
+        let event = reader.read_event().map_err(xml_error)?;
+        match event {
+            Event::Start(tag) => {
+                let in_p188 = bound_namespace(
+                    reader.resolver().resolve_element(tag.name()).0,
+                    P188_PRESENTATION_NS,
+                );
+                if depth == 0 && in_p188 && tag.local_name().as_ref() == b"authorLst" {
+                    let full_name = reader
+                        .decoder()
+                        .decode(tag.name().as_ref())
+                        .map_err(xml_error)?
+                        .into_owned();
+                    dest_prefix = full_name
+                        .rsplit_once(':')
+                        .map(|(prefix, _)| prefix.to_owned());
+                    found_root = true;
+                }
+                writer.write_event(Event::Start(tag)).map_err(xml_error)?;
+                depth += 1;
+                if depth > MAX_XML_DEPTH {
+                    return Err(invalid_presentation(
+                        "Modern comment authors XML depth limit exceeded",
+                    ));
+                }
+            }
+            Event::Empty(tag) => {
+                let in_p188 = bound_namespace(
+                    reader.resolver().resolve_element(tag.name()).0,
+                    P188_PRESENTATION_NS,
+                );
+                if depth == 0 && in_p188 && tag.local_name().as_ref() == b"authorLst" {
+                    let full_name = reader
+                        .decoder()
+                        .decode(tag.name().as_ref())
+                        .map_err(xml_error)?
+                        .into_owned();
+                    dest_prefix = full_name
+                        .rsplit_once(':')
+                        .map(|(prefix, _)| prefix.to_owned());
+                    found_root = true;
+                    writer.write_event(Event::Start(tag)).map_err(xml_error)?;
+                    for author in new_authors {
+                        write_modern_comment_author(&mut writer, dest_prefix.as_deref(), author)?;
+                    }
+                    writer
+                        .write_event(Event::End(BytesEnd::new(full_name)))
+                        .map_err(xml_error)?;
+                } else {
+                    writer.write_event(Event::Empty(tag)).map_err(xml_error)?;
+                }
+            }
+            Event::End(tag) => {
+                if depth == 1 && found_root {
+                    for author in new_authors {
+                        write_modern_comment_author(&mut writer, dest_prefix.as_deref(), author)?;
+                    }
+                }
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    invalid_presentation("Unexpected closing tag in modern comment authors XML")
+                })?;
+                writer.write_event(Event::End(tag)).map_err(xml_error)?;
+            }
+            Event::DocType(_) => {
+                return Err(invalid_presentation(
+                    "DTD declarations are not allowed in OOXML",
+                ));
+            }
+            Event::Eof if depth == 0 => {
+                if !found_root {
+                    return Err(invalid_presentation(
+                        "Modern comment authors root element is missing",
+                    ));
+                }
+                let output = writer.into_inner();
+                ensure_xml_limit(&output)?;
+                return Ok(output);
+            }
+            Event::Eof => {
+                return Err(invalid_presentation(
+                    "Unexpected end of modern comment authors XML",
+                ))
+            }
+            other => writer.write_event(other).map_err(xml_error)?,
+        }
+    }
+    Err(invalid_presentation(
+        "Modern comment authors XML event limit exceeded",
+    ))
+}
+
+fn generate_braced_guid(used_ids: &mut HashSet<String>) -> String {
+    loop {
+        let candidate = format!(
+            "{{{}}}",
+            uuid::Uuid::new_v4()
+                .hyphenated()
+                .to_string()
+                .to_ascii_uppercase()
+        );
+        if used_ids.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+}
+
+fn rewrite_modern_comment_guids(xml: &[u8]) -> AppResult<Vec<u8>> {
+    ensure_xml_limit(xml)?;
+    let mut reader = NsReader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut writer = Writer::new(Vec::with_capacity(xml.len() + 64));
+    let mut depth = 0_usize;
+    let mut used_ids = HashSet::new();
+
+    for _ in 0..MAX_XML_EVENTS {
+        let event = reader.read_event().map_err(xml_error)?;
+        match event {
+            Event::Start(tag) => {
+                let in_p188 = bound_namespace(
+                    reader.resolver().resolve_element(tag.name()).0,
+                    P188_PRESENTATION_NS,
+                );
+                let is_target = in_p188 && matches!(tag.local_name().as_ref(), b"cm" | b"reply");
+                if is_target {
+                    if let Some(old_id) = optional_attribute_exact(&tag, b"id", reader.decoder())? {
+                        used_ids.insert(old_id.to_ascii_lowercase());
+                        let new_id = generate_braced_guid(&mut used_ids);
+                        let updated = replace_attribute(&tag, b"id", &new_id, reader.decoder())?;
+                        writer
+                            .write_event(Event::Start(updated))
+                            .map_err(xml_error)?;
+                    } else {
+                        writer.write_event(Event::Start(tag)).map_err(xml_error)?;
+                    }
+                } else {
+                    writer.write_event(Event::Start(tag)).map_err(xml_error)?;
+                }
+                depth += 1;
+                if depth > MAX_XML_DEPTH {
+                    return Err(invalid_presentation(
+                        "Modern comments XML depth limit exceeded",
+                    ));
+                }
+            }
+            Event::Empty(tag) => {
+                let in_p188 = bound_namespace(
+                    reader.resolver().resolve_element(tag.name()).0,
+                    P188_PRESENTATION_NS,
+                );
+                let is_target = in_p188 && matches!(tag.local_name().as_ref(), b"cm" | b"reply");
+                if is_target {
+                    if let Some(old_id) = optional_attribute_exact(&tag, b"id", reader.decoder())? {
+                        used_ids.insert(old_id.to_ascii_lowercase());
+                        let new_id = generate_braced_guid(&mut used_ids);
+                        let updated = replace_attribute(&tag, b"id", &new_id, reader.decoder())?;
+                        writer
+                            .write_event(Event::Empty(updated))
+                            .map_err(xml_error)?;
+                    } else {
+                        writer.write_event(Event::Empty(tag)).map_err(xml_error)?;
+                    }
+                } else {
+                    writer.write_event(Event::Empty(tag)).map_err(xml_error)?;
+                }
+            }
+            Event::End(tag) => {
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    invalid_presentation("Unexpected closing tag in modern comments XML")
+                })?;
+                writer.write_event(Event::End(tag)).map_err(xml_error)?;
+            }
+            Event::DocType(_) => {
+                return Err(invalid_presentation(
+                    "DTD declarations are not allowed in OOXML",
+                ));
+            }
+            Event::Eof if depth == 0 => {
+                let output = writer.into_inner();
+                ensure_xml_limit(&output)?;
+                return Ok(output);
+            }
+            Event::Eof => {
+                return Err(invalid_presentation(
+                    "Unexpected end of modern comments XML",
+                ))
+            }
+            other => writer.write_event(other).map_err(xml_error)?,
+        }
+    }
+    Err(invalid_presentation(
+        "Modern comments XML event limit exceeded",
+    ))
+}
+
+fn reassign_modern_comment_guids(package: &mut Package<'_>, comment_path: &str) -> AppResult<()> {
+    let rewritten = rewrite_modern_comment_guids(package.part(comment_path)?)?;
+    package.check_part_budget(comment_path, rewritten.len() as u64)?;
+    package.try_set_part(comment_path.to_owned(), rewritten)?;
+    Ok(())
 }
 
 fn register_slide_master(
@@ -7222,5 +7811,484 @@ mod tests {
         assert!(ct.overrides.contains_key("ppt/theme/themeOverride1.xml"));
         assert!(!ct.overrides.contains_key("ppt/tags/tag1.xml"));
         assert_no_dangling_internal_relationships(&deleted);
+    }
+
+    const MODERN_COMMENTS_CT: &str = "application/vnd.ms-powerpoint.comments+xml";
+
+    fn build_deck_with_modern_comments(
+        slide_comments: &[Option<&str>],
+        modern_authors: Option<(&str, &str)>,
+    ) -> Vec<u8> {
+        let slide_count = slide_comments.len().max(1);
+        let mut entries = BTreeMap::new();
+        let mut overrides = String::new();
+        let mut pres_rels = String::new();
+        let mut sld_ids = String::new();
+
+        overrides.push_str(&format!(
+            "<Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"{SLIDE_MASTER_CONTENT_TYPE}\"/>"
+        ));
+        pres_rels.push_str(&format!(
+            "<Relationship Id=\"rId50\" Type=\"{SLIDE_MASTER_RELATIONSHIP_TYPE}\" Target=\"slideMasters/slideMaster1.xml\"/>"
+        ));
+        overrides.push_str(&format!(
+            "<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"{SLIDE_LAYOUT_CT}\"/>"
+        ));
+        entries.insert(
+            "ppt/slideLayouts/slideLayout1.xml".to_owned(),
+            format!(
+                "<p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sldLayout>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{SLIDE_MASTER_RELATIONSHIP_TYPE}\" Target=\"../slideMasters/slideMaster1.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slideMasters/slideMaster1.xml".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sldMaster xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld><p:sldLayoutIdLst><p:sldLayoutId id=\"2147483649\" r:id=\"rId1\"/></p:sldLayoutIdLst></p:sldMaster>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+
+        for idx in 1..=slide_count {
+            overrides.push_str(&format!(
+                "<Override PartName=\"/ppt/slides/slide{idx}.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>"
+            ));
+            pres_rels.push_str(&format!(
+                "<Relationship Id=\"rId{idx}\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide{idx}.xml\"/>"
+            ));
+            sld_ids.push_str(&format!(
+                "<p:sldId id=\"{}\" r:id=\"rId{idx}\"/>",
+                255 + idx
+            ));
+            entries.insert(
+                format!("ppt/slides/slide{idx}.xml"),
+                simple_slide_xml(&format!("Slide {idx}")),
+            );
+            let mut slide_rels = format!(
+                "<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>"
+            );
+            if let Some(Some(comment_xml)) = slide_comments.get(idx - 1) {
+                let comment_path = format!("ppt/comments/modernComment_{idx}_0.xml");
+                overrides.push_str(&format!(
+                    "<Override PartName=\"/{comment_path}\" ContentType=\"{MODERN_COMMENTS_CT}\"/>"
+                ));
+                slide_rels.push_str(&format!(
+                    "<Relationship Id=\"rId2\" Type=\"{MODERN_COMMENTS_RELATIONSHIP_TYPE}\" Target=\"../comments/modernComment_{idx}_0.xml\"/>"
+                ));
+                entries.insert(comment_path, comment_xml.as_bytes().to_vec());
+            }
+            entries.insert(
+                format!("ppt/slides/_rels/slide{idx}.xml.rels"),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">{slide_rels}</Relationships>"
+                )
+                .into_bytes(),
+            );
+        }
+
+        if let Some((authors_path, authors_xml)) = modern_authors {
+            let rel_target = relative_target(PRESENTATION_PART, authors_path).unwrap();
+            overrides.push_str(&format!(
+                "<Override PartName=\"/{authors_path}\" ContentType=\"{MODERN_AUTHORS_CONTENT_TYPE}\"/>"
+            ));
+            pres_rels.push_str(&format!(
+                "<Relationship Id=\"rId71\" Type=\"{MODERN_AUTHORS_RELATIONSHIP_TYPE}\" Target=\"{rel_target}\"/>"
+            ));
+            entries.insert(authors_path.to_owned(), authors_xml.as_bytes().to_vec());
+        }
+
+        entries.insert(
+            CONTENT_TYPES_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>{overrides}</Types>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "_rels/.rels".to_owned(),
+            format!(
+                "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId50\"/></p:sldMasterIdLst><p:sldIdLst>{sld_ids}</p:sldIdLst></p:presentation>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_RELS_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">{pres_rels}</Relationships>"
+            )
+            .into_bytes(),
+        );
+
+        zip_entries(entries)
+    }
+
+    fn extract_modern_comment_ids(xml: &[u8]) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let mut reader = NsReader::from_reader(xml);
+        let mut cm_ids = Vec::new();
+        let mut reply_ids = Vec::new();
+        let mut author_ids = Vec::new();
+        loop {
+            match reader.read_event().unwrap() {
+                Event::Start(ref tag) | Event::Empty(ref tag) => {
+                    let in_p188 = bound_namespace(
+                        reader.resolver().resolve_element(tag.name()).0,
+                        P188_PRESENTATION_NS,
+                    );
+                    if !in_p188 {
+                        continue;
+                    }
+                    match tag.local_name().as_ref() {
+                        b"cm" => {
+                            if let Some(id) =
+                                optional_attribute_exact(tag, b"id", reader.decoder()).unwrap()
+                            {
+                                cm_ids.push(id);
+                            }
+                            if let Some(author_id) =
+                                optional_attribute_exact(tag, b"authorId", reader.decoder())
+                                    .unwrap()
+                            {
+                                author_ids.push(author_id);
+                            }
+                        }
+                        b"reply" => {
+                            if let Some(id) =
+                                optional_attribute_exact(tag, b"id", reader.decoder()).unwrap()
+                            {
+                                reply_ids.push(id);
+                            }
+                            if let Some(author_id) =
+                                optional_attribute_exact(tag, b"authorId", reader.decoder())
+                                    .unwrap()
+                            {
+                                author_ids.push(author_id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        (cm_ids, reply_ids, author_ids)
+    }
+
+    fn is_braced_guid(value: &str) -> bool {
+        value.starts_with('{')
+            && value.ends_with('}')
+            && value.len() == 38
+            && uuid::Uuid::parse_str(&value[1..value.len() - 1]).is_ok()
+    }
+
+    #[test]
+    fn reuse_slides_copies_modern_comment_authors_when_missing_in_destination() {
+        let destination = build_deck_with_modern_comments(&[None], None);
+        let src_cm_id = "{11111111-1111-1111-1111-111111111111}";
+        let src_reply_id = "{22222222-2222-2222-2222-222222222222}";
+        let alice_id = "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}";
+        let bob_id = "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}";
+        let modern_comment_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p188:cmLst xmlns:a=\"{DRAWING_NS}\" xmlns:p188=\"{P188_PRESENTATION_NS}\"><p188:cm id=\"{src_cm_id}\" authorId=\"{alice_id}\" created=\"2025-01-01T00:00:00.00\" status=\"active\"><p188:pos x=\"100\" y=\"200\"/><p188:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Modern note</a:t></a:r></a:p></p188:txBody><p188:replyLst><p188:reply id=\"{src_reply_id}\" authorId=\"{bob_id}\" created=\"2025-01-01T00:05:00.00\"><p188:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Reply note</a:t></a:r></a:p></p188:txBody></p188:reply></p188:replyLst></p188:cm></p188:cmLst>"
+        );
+        let authors_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p188:authorLst xmlns:p188=\"{P188_PRESENTATION_NS}\"><p188:author id=\"{alice_id}\" name=\"Alice\" initials=\"A\" userId=\"alice@example.com\" providerId=\"AD\"/><p188:author id=\"{bob_id}\" name=\"Bob\" initials=\"B\"/></p188:authorLst>"
+        );
+        let source = build_deck_with_modern_comments(
+            &[Some(modern_comment_xml.as_str())],
+            Some(("ppt/authors.xml", authors_xml.as_str())),
+        );
+
+        let reused = edit(
+            PresentationEditRequest {
+                data: destination.clone(),
+                operation: PresentationEditOperation::ReuseSlides {
+                    after_slide_index: 0,
+                    source_path: "source_modern.pptx".to_owned(),
+                },
+            },
+            Some(&source),
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let pkg = Package::open(&reused).unwrap();
+        let (dest_authors_path, rel_type) = find_presentation_modern_authors(&pkg)
+            .unwrap()
+            .expect("modern authors.xml must be copied and linked from presentation.xml.rels");
+        assert_eq!(rel_type, MODERN_AUTHORS_RELATIONSHIP_TYPE);
+        let content_types = parse_content_types(pkg.part(CONTENT_TYPES_PART).unwrap()).unwrap();
+        assert_eq!(
+            content_types.for_part(&dest_authors_path),
+            Some(MODERN_AUTHORS_CONTENT_TYPE)
+        );
+
+        let dest_authors =
+            parse_modern_comment_authors(pkg.part(&dest_authors_path).unwrap()).unwrap();
+        let dest_author_ids: HashSet<String> = dest_authors
+            .iter()
+            .map(|a| a.id.to_ascii_lowercase())
+            .collect();
+        assert_eq!(dest_author_ids.len(), 2);
+
+        let copied_xml = pkg.part("ppt/comments/modernComment_1_0.xml").unwrap();
+        let (cm_ids, reply_ids, referenced_author_ids) = extract_modern_comment_ids(copied_xml);
+        assert_eq!(cm_ids.len(), 1);
+        assert_eq!(reply_ids.len(), 1);
+        assert!(is_braced_guid(&cm_ids[0]));
+        assert!(is_braced_guid(&reply_ids[0]));
+        assert_ne!(
+            cm_ids[0].to_ascii_lowercase(),
+            src_cm_id.to_ascii_lowercase()
+        );
+        assert_ne!(
+            reply_ids[0].to_ascii_lowercase(),
+            src_reply_id.to_ascii_lowercase()
+        );
+        assert_ne!(
+            cm_ids[0].to_ascii_lowercase(),
+            reply_ids[0].to_ascii_lowercase()
+        );
+        for author_id in &referenced_author_ids {
+            assert!(
+                dest_author_ids.contains(&author_id.to_ascii_lowercase()),
+                "modern comment authorId {author_id} must exist in destination authors.xml"
+            );
+        }
+        assert_no_dangling_internal_relationships(&reused);
+
+        // Source with modernComment_*.xml but missing authors.xml must succeed tolerances gracefully.
+        let source_without_authors =
+            build_deck_with_modern_comments(&[Some(modern_comment_xml.as_str())], None);
+        let reused_no_authors = edit(
+            PresentationEditRequest {
+                data: destination,
+                operation: PresentationEditOperation::ReuseSlides {
+                    after_slide_index: 0,
+                    source_path: "source_modern_no_authors.pptx".to_owned(),
+                },
+            },
+            Some(&source_without_authors),
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        let pkg_no_authors = Package::open(&reused_no_authors).unwrap();
+        assert!(find_presentation_modern_authors(&pkg_no_authors)
+            .unwrap()
+            .is_none());
+        assert!(pkg_no_authors.contains("ppt/comments/modernComment_1_0.xml"));
+        assert_no_dangling_internal_relationships(&reused_no_authors);
+    }
+
+    #[test]
+    fn reuse_slides_merges_modern_comment_authors_and_deduplicates_case_insensitively() {
+        let alice_lower = "{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}";
+        let alice_upper = "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}";
+        let bob_id = "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}";
+        let carol_id = "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}";
+        let src_cm_id = "{33333333-3333-3333-3333-333333333333}";
+
+        let dest_authors_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p188:authorLst xmlns:p188=\"{P188_PRESENTATION_NS}\"><p188:author id=\"{alice_lower}\" name=\"Alice\" initials=\"A\"/><p188:author id=\"{bob_id}\" name=\"Bob\" initials=\"B\"/></p188:authorLst>"
+        );
+        let destination = build_deck_with_modern_comments(
+            &[None],
+            Some(("ppt/authors.xml", dest_authors_xml.as_str())),
+        );
+
+        let src_comment_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p188:cmLst xmlns:a=\"{DRAWING_NS}\" xmlns:p188=\"{P188_PRESENTATION_NS}\"><p188:cm id=\"{src_cm_id}\" authorId=\"{carol_id}\" created=\"2025-02-01T00:00:00.00\"><p188:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Carol comment</a:t></a:r></a:p></p188:txBody></p188:cm></p188:cmLst>"
+        );
+        let src_authors_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p188:authorLst xmlns:p188=\"{P188_PRESENTATION_NS}\"><p188:author id=\"{alice_upper}\" name=\"Alice Upper\" initials=\"A\"/><p188:author id=\"{carol_id}\" name=\"Carol\" initials=\"C\" userId=\"carol@example.com\" providerId=\"AD\"/></p188:authorLst>"
+        );
+        let source = build_deck_with_modern_comments(
+            &[Some(src_comment_xml.as_str())],
+            Some(("ppt/authors.xml", src_authors_xml.as_str())),
+        );
+
+        let reused_once = edit(
+            PresentationEditRequest {
+                data: destination,
+                operation: PresentationEditOperation::ReuseSlides {
+                    after_slide_index: 0,
+                    source_path: "source_merge.pptx".to_owned(),
+                },
+            },
+            Some(&source),
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let pkg_once = Package::open(&reused_once).unwrap();
+        let merged_authors =
+            parse_modern_comment_authors(pkg_once.part("ppt/authors.xml").unwrap()).unwrap();
+        assert_eq!(
+            merged_authors.len(),
+            3,
+            "overlapping author GUID (case-insensitive) must be deduplicated"
+        );
+        let carol = merged_authors
+            .iter()
+            .find(|a| a.id.eq_ignore_ascii_case(carol_id))
+            .expect("Carol must be appended to destination authors.xml");
+        assert!(carol
+            .attributes
+            .iter()
+            .any(|(k, v)| k == "userId" && v == "carol@example.com"));
+        let (first_cm_ids, _, first_author_ids) = extract_modern_comment_ids(
+            pkg_once.part("ppt/comments/modernComment_1_0.xml").unwrap(),
+        );
+        assert_eq!(first_author_ids, vec![carol_id.to_owned()]);
+        assert_no_dangling_internal_relationships(&reused_once);
+
+        // Reusing the same source deck a second time must not duplicate authors or collide cm/@id GUIDs.
+        let reused_twice = edit(
+            PresentationEditRequest {
+                data: reused_once,
+                operation: PresentationEditOperation::ReuseSlides {
+                    after_slide_index: 1,
+                    source_path: "source_merge.pptx".to_owned(),
+                },
+            },
+            Some(&source),
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        let pkg_twice = Package::open(&reused_twice).unwrap();
+        let authors_twice =
+            parse_modern_comment_authors(pkg_twice.part("ppt/authors.xml").unwrap()).unwrap();
+        assert_eq!(authors_twice.len(), 3);
+        let (second_cm_ids, _, _) = extract_modern_comment_ids(
+            pkg_twice
+                .part("ppt/comments/modernComment_1_0_wae1.xml")
+                .unwrap(),
+        );
+        assert_ne!(
+            first_cm_ids[0].to_ascii_lowercase(),
+            second_cm_ids[0].to_ascii_lowercase(),
+            "repeated ReuseSlides must assign distinct modern comment GUIDs"
+        );
+        assert_no_dangling_internal_relationships(&reused_twice);
+
+        // Destination with self-closing <p188:authorLst/> must also merge cleanly.
+        let empty_dest_authors = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p188:authorLst xmlns:p188=\"{P188_PRESENTATION_NS}\"/>"
+        );
+        let dest_self_closing = build_deck_with_modern_comments(
+            &[None],
+            Some(("ppt/authors.xml", empty_dest_authors.as_str())),
+        );
+        let reused_sc = edit(
+            PresentationEditRequest {
+                data: dest_self_closing,
+                operation: PresentationEditOperation::ReuseSlides {
+                    after_slide_index: 0,
+                    source_path: "source_merge.pptx".to_owned(),
+                },
+            },
+            Some(&source),
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        let pkg_sc = Package::open(&reused_sc).unwrap();
+        let sc_authors =
+            parse_modern_comment_authors(pkg_sc.part("ppt/authors.xml").unwrap()).unwrap();
+        assert_eq!(sc_authors.len(), 2);
+        assert_no_dangling_internal_relationships(&reused_sc);
+    }
+
+    #[test]
+    fn duplicate_slide_reassigns_modern_comment_and_reply_guids() {
+        let orig_cm_id = "{11111111-1111-1111-1111-111111111111}";
+        let orig_reply_id = "{22222222-2222-2222-2222-222222222222}";
+        let alice_id = "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}";
+        let bob_id = "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}";
+        let modern_comment_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p188:cmLst xmlns:a=\"{DRAWING_NS}\" xmlns:p188=\"{P188_PRESENTATION_NS}\"><p188:cm id=\"{orig_cm_id}\" authorId=\"{alice_id}\" created=\"2025-03-01T12:00:00.00\" status=\"active\"><p188:pos x=\"123\" y=\"456\"/><p188:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Root comment text</a:t></a:r></a:p></p188:txBody><p188:replyLst><p188:reply id=\"{orig_reply_id}\" authorId=\"{bob_id}\" created=\"2025-03-01T12:05:00.00\"><p188:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Reply comment text</a:t></a:r></a:p></p188:txBody></p188:reply></p188:replyLst></p188:cm></p188:cmLst>"
+        );
+        let authors_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p188:authorLst xmlns:p188=\"{P188_PRESENTATION_NS}\"><p188:author id=\"{alice_id}\" name=\"Alice\" initials=\"A\"/><p188:author id=\"{bob_id}\" name=\"Bob\" initials=\"B\"/></p188:authorLst>"
+        );
+        let deck = build_deck_with_modern_comments(
+            &[Some(modern_comment_xml.as_str())],
+            Some(("ppt/authors.xml", authors_xml.as_str())),
+        );
+
+        let duplicated = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::Duplicate { slide_index: 0 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let pkg = Package::open(&duplicated).unwrap();
+        let orig_bytes = pkg.part("ppt/comments/modernComment_1_0.xml").unwrap();
+        let cloned_bytes = pkg.part("ppt/comments/modernComment_1_0_wae1.xml").unwrap();
+
+        let (orig_cm_ids, orig_reply_ids, orig_author_ids) = extract_modern_comment_ids(orig_bytes);
+        assert_eq!(orig_cm_ids, vec![orig_cm_id.to_owned()]);
+        assert_eq!(orig_reply_ids, vec![orig_reply_id.to_owned()]);
+
+        let (cloned_cm_ids, cloned_reply_ids, cloned_author_ids) =
+            extract_modern_comment_ids(cloned_bytes);
+        assert_eq!(cloned_cm_ids.len(), 1);
+        assert_eq!(cloned_reply_ids.len(), 1);
+        assert!(is_braced_guid(&cloned_cm_ids[0]));
+        assert!(is_braced_guid(&cloned_reply_ids[0]));
+
+        let all_ids: HashSet<String> = [
+            orig_cm_ids[0].to_ascii_lowercase(),
+            orig_reply_ids[0].to_ascii_lowercase(),
+            cloned_cm_ids[0].to_ascii_lowercase(),
+            cloned_reply_ids[0].to_ascii_lowercase(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            all_ids.len(),
+            4,
+            "original and duplicated modern comment/reply GUIDs must all be distinct"
+        );
+
+        // Non-id attributes and body content must be preserved verbatim.
+        assert_eq!(cloned_author_ids, orig_author_ids);
+        let cloned_str = std::str::from_utf8(cloned_bytes).unwrap();
+        assert!(cloned_str.contains("created=\"2025-03-01T12:00:00.00\""));
+        assert!(cloned_str.contains("status=\"active\""));
+        assert!(cloned_str.contains("<p188:pos x=\"123\" y=\"456\"/>"));
+        assert!(cloned_str.contains("Root comment text"));
+        assert!(cloned_str.contains("Reply comment text"));
+        assert_no_dangling_internal_relationships(&duplicated);
     }
 }
