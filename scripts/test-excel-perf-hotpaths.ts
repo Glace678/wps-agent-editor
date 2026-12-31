@@ -1511,6 +1511,175 @@ for (const [label, core] of [['ESM', coreEsm], ['CJS', coreCjs]] as const) {
     assert.equal(data[0][0].ct.s[0].v, 'rich-0', `${label}: source inlineStr isolated from pasted clone`)
     assert.ok(dt < 1000, `${label}: 10,000-cell copy-paste took ${dt.toFixed(2)}ms`)
   })
+
+  test(`@fortune-sheet/core (${label}) cold workbook runFormulaBatch preserves existing formula graph and initializes empty workbook`, () => {
+    const data: Array<Array<{ v?: number; m?: string; f?: string; ct?: { fa: string; t: string } } | null>> = []
+    const calcChain: Array<{ r: number; c: number; id: string; func: [boolean, number, string]; color: string; times: number }> = []
+    for (let r = 0; r < 10; r += 1) {
+      const formula = `=A${r + 1}*2`
+      data.push([
+        { v: r + 1, m: String(r + 1), ct: { fa: 'General', t: 'n' } },
+        { f: formula, v: (r + 1) * 2, m: String((r + 1) * 2), ct: { fa: 'General', t: 'n' } },
+        r === 0 ? { f: '=B1+100', v: 102, m: '102', ct: { fa: 'General', t: 'n' } } : null,
+      ])
+      calcChain.push({
+        r,
+        c: 1,
+        id: 'sheet-cold',
+        func: [true, (r + 1) * 2, formula],
+        color: 'w',
+        times: 0,
+      })
+    }
+    calcChain.push({
+      r: 0,
+      c: 2,
+      id: 'sheet-cold',
+      func: [true, 102, '=B1+100'],
+      color: 'w',
+      times: 0,
+    })
+
+    const coldCtx = core.defaultContext()
+    coldCtx.formulaCache = new core.FormulaCache()
+    coldCtx.formulaCache.formulaCellInfoMap = null
+    coldCtx.formulaCache.reverseDepIndex = null
+    coldCtx.currentSheetId = 'sheet-cold'
+    coldCtx.allowEdit = true
+    coldCtx.luckysheetfile = [
+      {
+        id: 'sheet-cold',
+        name: 'Sheet1',
+        status: 1,
+        order: 0,
+        data,
+        calcChain,
+        config: {},
+      },
+    ]
+
+    core.api.setCellValuesByRange(coldCtx, [['=A1*3'], ['=A2*3']], { row: [0, 1], column: [1, 1] })
+    assert.equal(data[0][1]?.v, 3, `${label}: cold batch updated B1`)
+    assert.equal(data[1][1]?.v, 6, `${label}: cold batch updated B2`)
+    assert.equal(data[0][2]?.v, 103, `${label}: cold batch preserved existing dependent C1=B1+100`)
+    assert.ok(
+      coldCtx.formulaCache.formulaCellInfoMap && 'r5c1isheet-cold' in coldCtx.formulaCache.formulaCellInfoMap,
+      `${label}: cold batch preserved untouched existing formula B6 in formulaCellInfoMap`,
+    )
+
+    // Initially empty (0-formula) cold workbook writing its first formula in a batch
+    const emptyData: Array<Array<{ v?: number; m?: string; f?: string; ct?: { fa: string; t: string } } | null>> = [
+      [{ v: 7, m: '7', ct: { fa: 'General', t: 'n' } }, null],
+    ]
+    const emptyCtx = core.defaultContext()
+    emptyCtx.formulaCache = new core.FormulaCache()
+    emptyCtx.formulaCache.formulaCellInfoMap = null
+    emptyCtx.formulaCache.reverseDepIndex = null
+    emptyCtx.currentSheetId = 'sheet-empty'
+    emptyCtx.allowEdit = true
+    emptyCtx.luckysheetfile = [
+      {
+        id: 'sheet-empty',
+        name: 'Sheet1',
+        status: 1,
+        order: 0,
+        data: emptyData,
+        calcChain: [],
+        config: {},
+      },
+    ]
+    core.api.setCellValuesByRange(emptyCtx, [['=A1*5']], { row: [0, 0], column: [1, 1] })
+    assert.equal(emptyData[0][1]?.v, 35, `${label}: empty cold workbook evaluates first batched formula`)
+    assert.ok(
+      emptyCtx.formulaCache.formulaCellInfoMap && 'r0c1isheet-empty' in emptyCtx.formulaCache.formulaCellInfoMap,
+      `${label}: empty cold workbook registers first formula in formulaCellInfoMap`,
+    )
+  })
+
+  test(`@fortune-sheet/core (${label}) setCellValuesByRange batches 200 formulas on 4000-formula sheet without O(K*F) blowup`, () => {
+    const percentile = (sorted: number[], p: number): number => {
+      const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * p))
+      return sorted[idx]
+    }
+    const buildCtx = () => {
+      const data: Array<Array<{ v?: number; m?: string; f?: string; ct?: { fa: string; t: string } } | null>> = []
+      const calcChain: Array<{ r: number; c: number; id: string; func: [boolean, number, string]; color: string; times: number }> = []
+      for (let r = 0; r < 4000; r += 1) {
+        const formula = `=A${r + 1}*2`
+        data.push([
+          { v: r + 1, m: String(r + 1), ct: { fa: 'General', t: 'n' } },
+          { f: formula, v: (r + 1) * 2, m: String((r + 1) * 2), ct: { fa: 'General', t: 'n' } },
+        ])
+        calcChain.push({
+          r,
+          c: 1,
+          id: 'sheet-4k',
+          func: [true, (r + 1) * 2, formula],
+          color: 'w',
+          times: 0,
+        })
+      }
+      const ctx = core.defaultContext()
+      ctx.formulaCache = new core.FormulaCache()
+      ctx.currentSheetId = 'sheet-4k'
+      ctx.allowEdit = true
+      ctx.luckysheetfile = [
+        {
+          id: 'sheet-4k',
+          name: 'Sheet1',
+          status: 1,
+          order: 0,
+          data,
+          calcChain,
+          config: {},
+        },
+      ]
+      core.execFunctionGroup(ctx, undefined, undefined, undefined, undefined, data, true)
+      core.groupValuesRefresh(ctx)
+      return ctx
+    }
+
+    const batchValues: string[][] = Array.from({ length: 200 }, (_, i) => [`=A${i + 1}*3`])
+    for (let w = 0; w < 2; w += 1) {
+      const warmCtx = buildCtx()
+      core.api.setCellValuesByRange(warmCtx, batchValues, { row: [0, 199], column: [1, 1] })
+    }
+
+    let verifiedParseCount = 0
+    {
+      const countCtx = buildCtx()
+      const parser = countCtx.formulaCache.parser
+      const origParse = parser.parse.bind(parser)
+      parser.parse = (...args: unknown[]) => {
+        verifiedParseCount += 1
+        return origParse(...args)
+      }
+      core.api.setCellValuesByRange(countCtx, batchValues, { row: [0, 199], column: [1, 1] })
+    }
+
+    const durations: number[] = []
+    for (let i = 0; i < 7; i += 1) {
+      const ctx = buildCtx()
+      const t0 = performance.now()
+      core.api.setCellValuesByRange(ctx, batchValues, { row: [0, 199], column: [1, 1] })
+      durations.push(performance.now() - t0)
+      const data = ctx.luckysheetfile[0].data
+      assert.equal(data[0][1].v, 3, `${label}: 4000-formula sheet row 0 updated`)
+      assert.equal(data[199][1].v, 600, `${label}: 4000-formula sheet row 199 updated`)
+      assert.equal(data[3999][1].v, 8000, `${label}: 4000-formula sheet untouched row 3999 preserved`)
+    }
+    durations.sort((a, b) => a - b)
+    const p50 = percentile(durations, 0.5)
+    const p95 = percentile(durations, 0.95)
+    console.log(`  [perf] (${label}) setCellValuesByRange(200 on 4000): P50=${p50.toFixed(2)}ms P95=${p95.toFixed(2)}ms parses=${verifiedParseCount}`)
+    const batchPerfFactor = Math.max(
+      1,
+      Number(process.env.WAE_PERF_BUDGET_FACTOR || (Number(process.env.WAE_STRUCTURAL_CONCURRENCY || '1') > 1 ? '2.5' : '1')),
+    )
+    assert.equal(verifiedParseCount, 200, `${label}: F=4000 batched write must evaluate 200 formulas once`)
+    assert.ok(p50 <= 35 * batchPerfFactor, `${label}: F=4000 setCellValuesByRange P50 ${p50.toFixed(2)}ms exceeded ${(35 * batchPerfFactor).toFixed(1)}ms`)
+    assert.ok(p95 <= 55 * batchPerfFactor, `${label}: F=4000 setCellValuesByRange P95 ${p95.toFixed(2)}ms exceeded ${(55 * batchPerfFactor).toFixed(1)}ms`)
+  })
 }
 
 test('@fortune-sheet/react Sheet reuses Canvas instance via tableCanvasRef across renders', () => {
