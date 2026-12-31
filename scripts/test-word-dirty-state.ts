@@ -460,6 +460,44 @@ test('WordEditor wires WordDirtyState, dirty probe, epoch-guarded save, and relo
   assert.doesNotMatch(wordEditorSrc, /lastTransactionRef/)
 })
 
+test('concurrent user edit between AI batch steps marks shouldMarkUserEdit and WordEditor uses sync guard', () => {
+  const state = createWordDirtyState()
+
+  // AI Step 0 transaction tagged with AGENT_EDIT_META_KEY does not mark user edit.
+  state.recordTransaction(
+    { docChanged: true, isAgent: true, addToHistory: true },
+    { isReady: true, isArmed: true },
+  )
+  const aiUpdate = state.consumeEditorUpdate({
+    isReady: true,
+    isArmed: true,
+    isAgentMutating: false,
+  })
+  assert.equal(aiUpdate.shouldMarkUserEdit, false)
+  assert.equal(aiUpdate.shouldMarkDirty, true)
+
+  // User transaction arriving in the async gap between AI batch steps (isAgent: false)
+  // must yield shouldMarkUserEdit: true even if a broad async batch flag were true.
+  state.recordTransaction(
+    { docChanged: true, isAgent: false, addToHistory: true },
+    { isReady: true, isArmed: true },
+  )
+  const userUpdate = state.consumeEditorUpdate({
+    isReady: true,
+    isArmed: true,
+    isAgentMutating: true,
+  })
+  assert.equal(userUpdate.shouldMarkUserEdit, true)
+  assert.equal(userUpdate.shouldMarkDirty, true)
+
+  // Structural guard: WordEditor must attribute onTransaction, onEditorUpdate, and comments-update
+  // via AGENT_EDIT_META_KEY + isSyncWordAgentMutating(), never broad async documentBridge.isAgentMutating().
+  assert.match(wordEditorSrc, /isAgent:\s*Boolean\(tr\?\.getMeta\?\.\(AGENT_EDIT_META_KEY\)\s*\|\|\s*isSyncWordAgentMutating\(\)\)/)
+  assert.match(wordEditorSrc, /const isAgentMutating = isSyncWordAgentMutating\(\)/)
+  assert.match(wordEditorSrc, /if\s*\(\s*!isSyncWordAgentMutating\(\)\s*\)\s*\{\s*documentBridge\.markUserEdit\(\)/)
+  assert.doesNotMatch(wordEditorSrc, /tr\?\.getMeta\?\.\(AGENT_EDIT_META_KEY\)\s*\|\|\s*documentBridge\.isAgentMutating\(\)/)
+})
+
 test('WeakMap node/attrs cache skips unchanged sibling subtrees and stays deterministic on rollback', () => {
   interface MockNode {
     type: { name: string }

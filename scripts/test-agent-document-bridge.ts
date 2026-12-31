@@ -20,7 +20,11 @@ import {
 } from '../src/lightweight-office/agent/excel-document-ops'
 import {
   AGENT_EDIT_META_KEY,
+  beginWordBatchTracking,
   buildWordStructureIndex,
+  endWordBatchTracking,
+  isSyncWordAgentMutating,
+  rollbackWordBatch,
   wordStructureIndexCache,
 } from '../src/lightweight-office/agent/word-document-ops'
 import {
@@ -9490,6 +9494,568 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyWordConcurrentUserEditAndSafeRollback(): Promise<void> {
+  const makeWordDoc = (paragraphs: Array<Array<{ text: string; marks?: Array<{ type: string }> }>>) => {
+    const blocks = paragraphs.map((runs) => {
+      const textNodes = runs.map((run) => ({
+        isText: true,
+        text: run.text,
+        marks: run.marks ?? [],
+        nodeSize: run.text.length,
+      }))
+      const innerSize = textNodes.reduce((acc, node) => acc + node.nodeSize, 0)
+      return {
+        type: { name: 'paragraph' },
+        attrs: {},
+        isTextblock: true,
+        nodeSize: innerSize + 2,
+        childCount: textNodes.length,
+        textContent: runs.map((r) => r.text).join(''),
+        forEach(fn: (child: any, offset: number, idx: number) => void) {
+          let offset = 0
+          for (let i = 0; i < textNodes.length; i++) {
+            fn(textNodes[i], offset, i)
+            offset += textNodes[i].nodeSize
+          }
+        },
+      }
+    })
+    const contentSize = blocks.reduce((acc, b) => acc + b.nodeSize, 0)
+    return {
+      childCount: blocks.length,
+      content: { size: contentSize },
+      textContent: blocks.map((b) => b.textContent).join('\n'),
+      forEach(fn: (child: any, offset: number, idx: number) => void) {
+        let offset = 0
+        for (let i = 0; i < blocks.length; i++) {
+          fn(blocks[i], offset, i)
+          offset += blocks[i].nodeSize
+        }
+      },
+    }
+  }
+
+  // 1. PROBE-2A: Word batchEdits receives concurrent user edit in the async gap between Step 0 and Step 1.
+  //    Must attribute user edit via !AGENT_EDIT_META_KEY && !isSyncWordAgentMutating(),
+  //    increment revision 0 -> 1, abort Step 1 with REVISION_CONFLICT, preserve user input
+  //    without calling undo() or clearWordRedoBranch(), and return rolledBack: false, changed: true.
+  {
+    let text = 'alpha beta'
+    let undoCalls = 0
+    let clearRedoDispatches = 0
+    let userEditTriggeredWhileAgentMutating = false
+    let syncGuardWasFalseDuringUserEdit = false
+    const dirtyState = createWordDirtyState()
+
+    class MockBranch {
+      eventCount: number
+      constructor(count: number) {
+        this.eventCount = count
+      }
+      static empty = new MockBranch(0)
+    }
+    class MockHistoryState {
+      done: MockBranch
+      undone: MockBranch
+      constructor(done: MockBranch, undone: MockBranch) {
+        this.done = done
+        this.undone = undone
+      }
+    }
+
+    const undoStack: string[] = ['seed-before-batch']
+    let undoneCount = 0
+    let step0Dispatched = false
+
+    const dispatchUserEdit = (suffix: string) => {
+      userEditTriggeredWhileAgentMutating = documentBridge.isAgentMutating()
+      syncGuardWasFalseDuringUserEdit = !isSyncWordAgentMutating()
+      undoStack.push(text)
+      undoneCount = 0
+      text += suffix
+      dirtyState.recordTransaction(
+        {
+          docChanged: true,
+          isAgent: Boolean(false || isSyncWordAgentMutating()),
+          addToHistory: true,
+        },
+        { isReady: true, isArmed: true },
+      )
+      const update = dirtyState.consumeEditorUpdate({
+        isReady: true,
+        isArmed: true,
+        isAgentMutating: isSyncWordAgentMutating(),
+      })
+      if (update.shouldMarkUserEdit) {
+        documentBridge.markUserEdit()
+      }
+    }
+
+    const editor = {
+      state: {
+        get doc() { return makeWordDoc([[{ text }]]) },
+        selection: { from: 1, to: 1 },
+        get ['history$']() {
+          return new MockHistoryState(new MockBranch(undoStack.length), new MockBranch(undoneCount))
+        },
+        get tr() {
+          const meta: Record<string, unknown> = {}
+          const steps: any[] = []
+          const docs: any[] = []
+          const pendingOps: Array<() => void> = []
+          return {
+            _meta: meta,
+            steps,
+            docs,
+            setMeta(key: string, value: unknown) {
+              meta[key] = value
+              return this
+            },
+            insertText(replacement: string, from: number, to: number) {
+              const prev = text
+              docs.push(makeWordDoc([[{ text: prev }]]))
+              steps.push({ invert: () => ({ restore: prev }) })
+              pendingOps.push(() => {
+                const start = Math.max(0, from - 1)
+                const end = Math.max(start, to - 1)
+                text = text.slice(0, start) + replacement + text.slice(end)
+              })
+              return this
+            },
+            step(invStep: { restore: string }) {
+              steps.push(invStep)
+              pendingOps.push(() => {
+                text = invStep.restore
+              })
+              return this
+            },
+            _commit() {
+              for (const fn of pendingOps) fn()
+            },
+          }
+        },
+      },
+      view: {
+        dispatch(tr: { _meta?: Record<string, unknown>; steps?: unknown[]; _commit?: () => void }) {
+          const meta = tr._meta ?? {}
+          if (meta['history$'] && typeof meta['history$'] === 'object') {
+            clearRedoDispatches += 1
+            const nextState = (meta['history$'] as { historyState?: MockHistoryState }).historyState
+            if (nextState) {
+              undoneCount = nextState.undone.eventCount
+            }
+            return
+          }
+          const stepCount = tr.steps?.length ?? 0
+          const prevText = text
+          tr._commit?.()
+          const isAgent = Boolean(meta[AGENT_EDIT_META_KEY] || isSyncWordAgentMutating())
+          dirtyState.recordTransaction(
+            {
+              docChanged: stepCount > 0,
+              isAgent,
+              addToHistory: meta['addToHistory'],
+            },
+            { isReady: true, isArmed: true },
+          )
+          const update = dirtyState.consumeEditorUpdate({
+            isReady: true,
+            isArmed: true,
+            isAgentMutating: isSyncWordAgentMutating(),
+          })
+          if (update.shouldMarkUserEdit) {
+            documentBridge.markUserEdit()
+          }
+          if (stepCount > 0 && meta['addToHistory'] !== false) {
+            undoStack.push(prevText)
+            undoneCount = 0
+            if (!step0Dispatched) {
+              step0Dispatched = true
+              // Simulate a user typing in the async gap between Step 0 and Step 1.
+              queueMicrotask(() => {
+                dispatchUserEdit(' USER_TYPED')
+              })
+            }
+          }
+        },
+      },
+      commands: {
+        setTextSelection() { return true },
+        undo() {
+          undoCalls += 1
+          const prev = undoStack.pop()
+          if (prev === undefined) return false
+          text = prev
+          undoneCount += 1
+          return true
+        },
+      },
+    }
+
+    const filePath = 'probe-2a-word.docx'
+    documentBridge.setWord({ activeEditor: editor } as never, filePath)
+    const runId = 'run-probe-2a-word'
+    documentBridge.beginRun(runId, filePath)
+
+    const res = await documentBridge.execute({
+      action: 'batchEdits',
+      runId,
+      targetPath: filePath,
+      edits: [
+        { tool: 'replace_text', args: { search: 'alpha', replace: 'ALPHA' } },
+        { tool: 'replace_text', args: { search: 'beta', replace: 'BETA' } },
+      ],
+    }) as {
+      success: boolean
+      changed?: boolean
+      rolledBack?: boolean
+      appliedCount?: number
+      failedIndex?: number
+      errorCode?: string
+      error?: string
+    }
+
+    assert.equal(userEditTriggeredWhileAgentMutating, true, 'user edit must arrive while batch agentMutating is true')
+    assert.equal(syncGuardWasFalseDuringUserEdit, true, 'isSyncWordAgentMutating must be false in async gap')
+    assert.equal(res.success, false)
+    assert.equal(res.errorCode, 'REVISION_CONFLICT')
+    assert.equal(res.error, 'Document revision conflict: expected 0, current 1')
+    assert.equal(res.rolledBack, false, 'must NOT falsely report rolledBack: true when user edit interleaved')
+    assert.equal(res.changed, true, 'Step 0 remained applied so changed must be true')
+    assert.equal(res.appliedCount, 1)
+    assert.equal(res.failedIndex, 1)
+    assert.equal(undoCalls, 0, 'must NOT call editor.commands.undo() on user-interleaved history stack')
+    assert.equal(clearRedoDispatches, 0, 'must NOT call clearWordRedoBranch() on user-interleaved history stack')
+    assert.equal(text, 'ALPHA beta USER_TYPED', 'user typed text must be 100% preserved and Step 1 must not execute')
+
+    // Subsequent edit in the same runId must still detect revision drift (boundTarget.baseRevision did not advance).
+    const followUp = await documentBridge.execute({
+      action: 'replaceText',
+      runId,
+      targetPath: filePath,
+      search: 'beta',
+      replace: 'BETA',
+    }) as { success: boolean; errorCode?: string; error?: string }
+    assert.equal(followUp.success, false)
+    assert.equal(followUp.errorCode, 'REVISION_CONFLICT')
+    assert.match(followUp.error ?? '', /Document revision conflict: expected 0, current 2/)
+
+    documentBridge.endRun(runId)
+    documentBridge.clear()
+  }
+
+  // 2. Standard no-concurrency Word batch failure rollback:
+  //    Step 0 succeeds, Step 1 hits MATCH_NOT_FOUND. rollbackWordBatch must undo Step 0,
+  //    clear redo branch, NOT falsely trigger markUserEdit(), and return rolledBack: true, changed: false.
+  {
+    let text = 'alpha beta'
+    let undoCalls = 0
+    let clearRedoDispatches = 0
+    let userEditCalls = 0
+    const dirtyState = createWordDirtyState()
+
+    class MockBranch {
+      eventCount: number
+      constructor(count: number) {
+        this.eventCount = count
+      }
+      static empty = new MockBranch(0)
+    }
+    class MockHistoryState {
+      done: MockBranch
+      undone: MockBranch
+      constructor(done: MockBranch, undone: MockBranch) {
+        this.done = done
+        this.undone = undone
+      }
+    }
+
+    const undoStack: string[] = ['seed-before-batch']
+    let undoneCount = 0
+
+    const editor = {
+      state: {
+        get doc() { return makeWordDoc([[{ text }]]) },
+        selection: { from: 1, to: 1 },
+        get ['history$']() {
+          return new MockHistoryState(new MockBranch(undoStack.length), new MockBranch(undoneCount))
+        },
+        get tr() {
+          const meta: Record<string, unknown> = {}
+          const steps: any[] = []
+          const docs: any[] = []
+          const pendingOps: Array<() => void> = []
+          return {
+            _meta: meta,
+            steps,
+            docs,
+            setMeta(key: string, value: unknown) {
+              meta[key] = value
+              return this
+            },
+            insertText(replacement: string, from: number, to: number) {
+              const prev = text
+              docs.push(makeWordDoc([[{ text: prev }]]))
+              steps.push({ invert: () => ({ restore: prev }) })
+              pendingOps.push(() => {
+                const start = Math.max(0, from - 1)
+                const end = Math.max(start, to - 1)
+                text = text.slice(0, start) + replacement + text.slice(end)
+              })
+              return this
+            },
+            _commit() {
+              for (const fn of pendingOps) fn()
+            },
+          }
+        },
+      },
+      view: {
+        dispatch(tr: { _meta?: Record<string, unknown>; steps?: unknown[]; _commit?: () => void }) {
+          const meta = tr._meta ?? {}
+          if (meta['history$'] && typeof meta['history$'] === 'object') {
+            clearRedoDispatches += 1
+            const nextState = (meta['history$'] as { historyState?: MockHistoryState }).historyState
+            if (nextState) undoneCount = nextState.undone.eventCount
+            return
+          }
+          const stepCount = tr.steps?.length ?? 0
+          const prevText = text
+          tr._commit?.()
+          dirtyState.recordTransaction(
+            {
+              docChanged: stepCount > 0,
+              isAgent: Boolean(meta[AGENT_EDIT_META_KEY] || isSyncWordAgentMutating()),
+              addToHistory: meta['addToHistory'],
+            },
+            { isReady: true, isArmed: true },
+          )
+          const update = dirtyState.consumeEditorUpdate({
+            isReady: true,
+            isArmed: true,
+            isAgentMutating: isSyncWordAgentMutating(),
+          })
+          if (update.shouldMarkUserEdit) {
+            userEditCalls += 1
+            documentBridge.markUserEdit()
+          }
+          if (stepCount > 0 && meta['addToHistory'] !== false) {
+            undoStack.push(prevText)
+            undoneCount = 0
+          }
+        },
+      },
+      commands: {
+        setTextSelection() { return true },
+        undo() {
+          undoCalls += 1
+          const prev = undoStack.pop()
+          if (prev === undefined) return false
+          text = prev
+          undoneCount += 1
+          // Simulate ProseMirror dispatching an undo transaction without AGENT_EDIT_META_KEY.
+          dirtyState.recordTransaction(
+            {
+              docChanged: true,
+              isAgent: Boolean(false || isSyncWordAgentMutating()),
+              addToHistory: true,
+            },
+            { isReady: true, isArmed: true },
+          )
+          const update = dirtyState.consumeEditorUpdate({
+            isReady: true,
+            isArmed: true,
+            isAgentMutating: isSyncWordAgentMutating(),
+          })
+          if (update.shouldMarkUserEdit) {
+            userEditCalls += 1
+            documentBridge.markUserEdit()
+          }
+          return true
+        },
+      },
+    }
+
+    documentBridge.setWord({ activeEditor: editor } as never, 'word-clean-rollback.docx')
+    const res = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'alpha', replace: 'ALPHA' } },
+        { tool: 'replace_text', args: { search: 'MISSING_NEEDLE', replace: 'X' } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number; failedIndex?: number; revision?: number }
+
+    assert.equal(res.success, false)
+    assert.equal(res.rolledBack, true)
+    assert.equal(res.changed, false)
+    assert.equal(res.appliedCount, 0)
+    assert.equal(res.failedIndex, 1)
+    assert.equal(res.revision, 0, 'clean rollback must not bump revision via false markUserEdit')
+    assert.equal(userEditCalls, 0, 'AI Step 0 and rollback undo must never trigger markUserEdit')
+    assert.equal(undoCalls, 1)
+    assert.equal(clearRedoDispatches, 1)
+    assert.equal(undoneCount, 0)
+    assert.equal(text, 'alpha beta')
+    documentBridge.clear()
+  }
+
+  // 3. Direct-command Word batch (without chain) does not falsely trigger markUserEdit,
+  //    while a user comments-update event in the async gap DOES trigger REVISION_CONFLICT.
+  {
+    let text = 'hello world'
+    let userEditCalls = 0
+    const dirtyState = createWordDirtyState()
+    const fireDirectCommandTx = () => {
+      // Direct commands do not attach AGENT_EDIT_META_KEY; they rely on isSyncWordAgentMutating().
+      dirtyState.recordTransaction(
+        {
+          docChanged: true,
+          isAgent: Boolean(false || isSyncWordAgentMutating()),
+          addToHistory: true,
+        },
+        { isReady: true, isArmed: true },
+      )
+      const update = dirtyState.consumeEditorUpdate({
+        isReady: true,
+        isArmed: true,
+        isAgentMutating: isSyncWordAgentMutating(),
+      })
+      if (update.shouldMarkUserEdit) {
+        userEditCalls += 1
+        documentBridge.markUserEdit()
+      }
+    }
+
+    const directEditor = {
+      state: {
+        get doc() { return makeWordDoc([[{ text }]]) },
+        selection: { from: 1, to: 6 },
+      },
+      commands: {
+        setTextSelection() {
+          assert.equal(isSyncWordAgentMutating(), true, 'setTextSelection must run inside sync guard')
+          return true
+        },
+        setBold() {
+          assert.equal(isSyncWordAgentMutating(), true, 'direct format command must run inside sync guard')
+          fireDirectCommandTx()
+          return true
+        },
+        insertContentAt(_pos: number, html: string) {
+          assert.equal(isSyncWordAgentMutating(), true, 'direct insertContentAt must run inside sync guard')
+          text += ` ${html.replace(/<[^>]+>/g, '')}`
+          fireDirectCommandTx()
+          return true
+        },
+      },
+    }
+
+    documentBridge.setWord({ activeEditor: directEditor } as never, 'word-direct-cmds.docx')
+    const directRes = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'format_text', args: { search: 'hello', bold: true } },
+        { tool: 'insert_text', args: { text: 'tail', position: 'end' } },
+      ],
+    }) as { success: boolean; appliedCount?: number; changed?: boolean }
+
+    assert.equal(directRes.success, true)
+    assert.equal(directRes.changed, true)
+    assert.equal(directRes.appliedCount, 2)
+    assert.equal(userEditCalls, 0, 'direct AI commands must never trigger markUserEdit')
+    assert.equal(text, 'hello world tail')
+
+    // Now test user comments-update in the async gap between Step 0 and Step 1.
+    let commentConflictScheduled = false
+    const origInsertAt = directEditor.commands.insertContentAt
+    directEditor.commands.insertContentAt = (pos: number, html: string) => {
+      const result = origInsertAt(pos, html)
+      if (!commentConflictScheduled) {
+        commentConflictScheduled = true
+        queueMicrotask(() => {
+          // Mirrors WordEditor handleCommentsUpdate: !isSyncWordAgentMutating() -> markUserEdit()
+          if (!isSyncWordAgentMutating()) {
+            documentBridge.markUserEdit()
+          }
+        })
+      }
+      return result
+    }
+
+    const commentConflictRes = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { text: 'step0', position: 'end' } },
+        { tool: 'insert_text', args: { text: 'step1', position: 'end' } },
+      ],
+    }) as { success: boolean; errorCode?: string; error?: string; rolledBack?: boolean; changed?: boolean; failedIndex?: number }
+
+    assert.equal(commentConflictRes.success, false)
+    assert.equal(commentConflictRes.errorCode, 'REVISION_CONFLICT')
+    assert.match(commentConflictRes.error ?? '', /Document revision conflict: expected 1, current 2/)
+    assert.equal(commentConflictRes.rolledBack, false)
+    assert.equal(commentConflictRes.changed, true)
+    assert.equal(commentConflictRes.failedIndex, 1)
+    assert.equal(text, 'hello world tail step0')
+    documentBridge.clear()
+  }
+
+  // 4. Direct rollbackWordBatch undo-depth drift guard (even without options.userInterleaved):
+  //    If history$.done.eventCount drifted from tracker.lastObservedUndoDepth, refuse undo() & clearWordRedoBranch().
+  {
+    const undoStack: string[] = ['seed']
+    let undoCalls = 0
+    let clearRedoCalls = 0
+    const editor = {
+      state: {
+        get doc() { return makeWordDoc([[{ text: 'after-step-and-user' }]]) },
+        selection: { from: 1, to: 1 },
+        get ['history$']() {
+          return { done: { eventCount: undoStack.length }, undone: { eventCount: 0 } }
+        },
+        get tr() {
+          const meta: Record<string, unknown> = {}
+          return {
+            _meta: meta,
+            setMeta(k: string, v: unknown) {
+              meta[k] = v
+              return this
+            },
+          }
+        },
+      },
+      view: {
+        dispatch(tr: { _meta?: Record<string, unknown> }) {
+          if (tr._meta?.['history$']) clearRedoCalls += 1
+        },
+      },
+      commands: {
+        setTextSelection() { return true },
+        undo() {
+          undoCalls += 1
+          return true
+        },
+      },
+    }
+
+    const tracker = beginWordBatchTracking(editor)
+    // Simulate Step 0 recorded at depth 2.
+    undoStack.push('ai-step-0')
+    tracker.appliedSteps = 1
+    tracker.createdUndoGroups = 1
+    tracker.lastObservedUndoDepth = undoStack.length
+    // Simulate user edit pushing depth to 3 after Step 0.
+    undoStack.push('user-interleaved-edit')
+
+    const rolledBack = rollbackWordBatch(editor, tracker)
+    endWordBatchTracking(tracker)
+
+    assert.equal(rolledBack, false, 'rollbackWordBatch must refuse rollback when undo depth drifted')
+    assert.equal(undoCalls, 0)
+    assert.equal(clearRedoCalls, 0)
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +10092,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyWordConcurrentUserEditAndSafeRollback()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

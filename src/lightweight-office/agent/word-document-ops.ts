@@ -10,6 +10,21 @@ export const AGENT_EDIT_META_KEY = 'waeAgentEdit'
 export const WORD_MAX_READ_CHARS = 48_000
 export const WORD_MAX_READ_BYTES = 180 * 1024
 
+let syncWordAgentMutationDepth = 0
+
+export function isSyncWordAgentMutating(): boolean {
+  return syncWordAgentMutationDepth > 0
+}
+
+export function runWithSyncWordAgentMutation<T>(fn: () => T): T {
+  syncWordAgentMutationDepth += 1
+  try {
+    return fn()
+  } finally {
+    syncWordAgentMutationDepth -= 1
+  }
+}
+
 const utf8Encoder = new TextEncoder()
 
 function utf8ByteLength(value: string): number {
@@ -2008,7 +2023,9 @@ export function replaceWordTextEnhanced(
     applyMarkPreservingReplacement(editor, transaction, plan)
   }
   const inverseSteps = extractInverseSteps(transaction)
-  editor.view.dispatch(transaction)
+  runWithSyncWordAgentMutation(() => {
+    editor.view.dispatch(transaction)
+  })
   recordDispatchedWordStep(inverseSteps)
 
   // Read back updated blocks for verification receipt.
@@ -2144,7 +2161,9 @@ function clampWordSelection(editor: any, snapshot: SelectionSnapshot): Selection
 function restoreWordSelection(editor: any, snapshot: SelectionSnapshot | null): void {
   if (!snapshot) return
   if (typeof editor?.commands?.setTextSelection === 'function') {
-    editor.commands.setTextSelection(clampWordSelection(editor, snapshot))
+    runWithSyncWordAgentMutation(() => {
+      editor.commands.setTextSelection(clampWordSelection(editor, snapshot))
+    })
   }
 }
 
@@ -2291,7 +2310,9 @@ function closeWordHistoryGroup(editor: any): boolean {
   try {
     tr.setMeta(CLOSE_HISTORY_META_KEY, true)
     tr.setMeta(AGENT_EDIT_META_KEY, true)
-    editor.view.dispatch(tr)
+    runWithSyncWordAgentMutation(() => {
+      editor.view.dispatch(tr)
+    })
     return true
   } catch {
     return false
@@ -2361,7 +2382,9 @@ function clearWordRedoBranch(editor: any, emptyUndoneHint: any): void {
       historyState: trimmedHistoryState,
     })
     tr.setMeta(AGENT_EDIT_META_KEY, true)
-    editor.view.dispatch(tr)
+    runWithSyncWordAgentMutation(() => {
+      editor.view.dispatch(tr)
+    })
   } catch (error) {
     console.warn('[WordOps] Failed to clear ProseMirror redo branch after rollback:', error)
   }
@@ -2448,9 +2471,25 @@ export function endWordBatchTracking(tracker: WordBatchRollbackTracker): void {
   }
 }
 
-export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker): boolean {
+export interface WordBatchRollbackOptions {
+  userInterleaved?: boolean
+}
+
+export function rollbackWordBatch(
+  editor: any,
+  tracker: WordBatchRollbackTracker,
+  options?: WordBatchRollbackOptions,
+): boolean {
   if (tracker.appliedSteps <= 0) return true
   if (!editor) return false
+  if (options?.userInterleaved) return false
+
+  if (tracker.initialUndoDepth !== null && tracker.lastObservedUndoDepth !== null) {
+    const currentUndoDepth = getWordUndoDepth(editor)
+    if (currentUndoDepth !== null && currentUndoDepth !== tracker.lastObservedUndoDepth) {
+      return false
+    }
+  }
 
   const tryUndo = (): boolean | null => {
     if (typeof editor.commands?.undo !== 'function') return null
@@ -2473,7 +2512,7 @@ export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker
           const depthNow = getWordUndoDepth(editor)
           if (depthNow !== null && depthNow <= 0) break
         }
-        if (editor.commands.undo() === false) return false
+        if (runWithSyncWordAgentMutation(() => editor.commands.undo()) === false) return false
       }
       clearWordRedoBranch(editor, preUndoUndone)
       restoreWordSelection(editor, tracker.initialSelection)
@@ -2501,7 +2540,9 @@ export function rollbackWordBatch(editor: any, tracker: WordBatchRollbackTracker
           tr.step(invStep)
         }
       }
-      editor.view.dispatch(tr)
+      runWithSyncWordAgentMutation(() => {
+        editor.view.dispatch(tr)
+      })
       restoreWordSelection(editor, tracker.initialSelection)
       return true
     } catch {
@@ -2745,14 +2786,14 @@ export function insertWordContentEnhanced(
           mappedSelection = state.mappedSelection
           selectionRestoredInChain = state.restoredInChain
         })
-        const runResult = chain.run()
+        const runResult = runWithSyncWordAgentMutation(() => chain.run())
         if (runResult === false) {
           selectionRestoredInChain = false
           return { success: false, changed: false, error: 'Insert command rejected by editor' }
         }
         selectionMutated = true
       } else if (typeof editor.commands?.insertContentAt === 'function') {
-        const res = editor.commands.insertContentAt(insertPos, html)
+        const res = runWithSyncWordAgentMutation(() => editor.commands.insertContentAt(insertPos, html))
         if (res === false) {
           return { success: false, changed: false, error: 'Insert command rejected by editor' }
         }
@@ -2773,12 +2814,12 @@ export function insertWordContentEnhanced(
     if (canChainCursor) {
       let chain = attachAgentEditMetaToChain(initialChain)
       chain = chain.insertContent(html) ?? chain
-      const runResult = chain.run()
+      const runResult = runWithSyncWordAgentMutation(() => chain.run())
       if (runResult === false) {
         return { success: false, changed: false, error: 'Insert command rejected by editor' }
       }
     } else if (typeof editor.commands?.insertContent === 'function') {
-      const res = editor.commands.insertContent(html)
+      const res = runWithSyncWordAgentMutation(() => editor.commands.insertContent(html))
       if (res === false) {
         return { success: false, changed: false, error: 'Insert command rejected by editor' }
       }
@@ -2906,7 +2947,7 @@ export function formatWordTextEnhanced(
       return true
     }
     if (rejectedCommands.length > 0) return false
-    const result = cmds[cmdName](...args)
+    const result = runWithSyncWordAgentMutation(() => cmds[cmdName](...args))
     if (result === false) {
       rejectedCommands.push(cmdName)
       return false
@@ -2933,7 +2974,7 @@ export function formatWordTextEnhanced(
         selectionMutated = true
       }
     } else if (useChain && typeof cmds.setTextSelection === 'function') {
-      const selResult = cmds.setTextSelection({ from, to })
+      const selResult = runWithSyncWordAgentMutation(() => cmds.setTextSelection({ from, to }))
       if (selResult === false) {
         return { success: false, changed: false, error: 'Format command rejected: setTextSelection' }
       }
@@ -3003,7 +3044,7 @@ export function formatWordTextEnhanced(
           try {
             let allUndone = true
             for (let i = 0; i < directMutatingSteps; i++) {
-              const undone = cmds.undo()
+              const undone = runWithSyncWordAgentMutation(() => cmds.undo())
               if (undone === false) {
                 allUndone = false
                 break
@@ -3017,6 +3058,22 @@ export function formatWordTextEnhanced(
         }
         if (activeWordBatchTracker && undoneSteps > 0) {
           activeWordBatchTracker.appliedSteps = Math.max(0, activeWordBatchTracker.appliedSteps - undoneSteps)
+          if (activeWordBatchTracker.initialUndoDepth !== null) {
+            const depthAfterUndo = getWordUndoDepth(activeWordBatchTracker.editor)
+            if (depthAfterUndo !== null) {
+              if (
+                activeWordBatchTracker.lastObservedUndoDepth !== null
+                && depthAfterUndo < activeWordBatchTracker.lastObservedUndoDepth
+              ) {
+                const poppedGroups = activeWordBatchTracker.lastObservedUndoDepth - depthAfterUndo
+                activeWordBatchTracker.createdUndoGroups = Math.max(
+                  0,
+                  activeWordBatchTracker.createdUndoGroups - poppedGroups,
+                )
+              }
+              activeWordBatchTracker.lastObservedUndoDepth = depthAfterUndo
+            }
+          }
           if (rolledBack) {
             activeWordBatchTracker.allStepsInvertible = prevBatchInvertible
           }
@@ -3045,7 +3102,7 @@ export function formatWordTextEnhanced(
         mappedSelection = state.mappedSelection
         selectionRestoredInChain = state.restoredInChain
       })
-      const runResult = chain.run()
+      const runResult = runWithSyncWordAgentMutation(() => chain.run())
       if (runResult === false) {
         selectionRestoredInChain = false
         return { success: false, changed: false, error: 'Format command rejected by editor' }
@@ -3135,7 +3192,7 @@ export function editWordTableEnhanced(
       if (canChainInsertTable) {
         let chain = attachAgentEditMetaToChain(initialChain)
         chain = chain.insertTable({ rows, cols }) ?? chain
-        const runResult = chain.run()
+        const runResult = runWithSyncWordAgentMutation(() => chain.run())
         if (runResult === false) {
           return { success: false, changed: false, error: 'Table insert command rejected by editor' }
         }
@@ -3143,7 +3200,7 @@ export function editWordTableEnhanced(
         return { success: true, changed: true, appliedSteps: 1, operation: 'insert', rows, cols }
       }
       if (typeof editor.commands?.insertTable === 'function') {
-        const res = editor.commands.insertTable({ rows, cols })
+        const res = runWithSyncWordAgentMutation(() => editor.commands.insertTable({ rows, cols }))
         if (res === false) {
           return { success: false, changed: false, error: 'Table insert command rejected by editor' }
         }
@@ -3171,20 +3228,20 @@ export function editWordTableEnhanced(
             mappedSelection = state.mappedSelection
             selectionRestoredInChain = state.restoredInChain
           })
-          const runResult = chain.run()
+          const runResult = runWithSyncWordAgentMutation(() => chain.run())
           if (runResult === false) {
             selectionRestoredInChain = false
             return { success: false, changed: false, error: 'Table insert command rejected by editor' }
           }
           selectionMutated = true
         } else if (typeof editor.commands?.insertContentAt === 'function') {
-          const res = editor.commands.insertContentAt(insertPos, html)
+          const res = runWithSyncWordAgentMutation(() => editor.commands.insertContentAt(insertPos, html))
           if (res === false) {
             return { success: false, changed: false, error: 'Table insert command rejected by editor' }
           }
           selectionMutated = true
         } else if (typeof editor.commands?.insertContent === 'function') {
-          const res = editor.commands.insertContent(html)
+          const res = runWithSyncWordAgentMutation(() => editor.commands.insertContent(html))
           if (res === false) {
             return { success: false, changed: false, error: 'Table insert command rejected by editor' }
           }
@@ -3212,12 +3269,12 @@ export function editWordTableEnhanced(
     if (canChainInsert) {
       let chain = attachAgentEditMetaToChain(initialChain)
       chain = chain.insertContent(html) ?? chain
-      const runResult = chain.run()
+      const runResult = runWithSyncWordAgentMutation(() => chain.run())
       if (runResult === false) {
         return { success: false, changed: false, error: 'Table insert command rejected by editor' }
       }
     } else if (typeof editor.commands?.insertContent === 'function') {
-      const res = editor.commands.insertContent(html)
+      const res = runWithSyncWordAgentMutation(() => editor.commands.insertContent(html))
       if (res === false) {
         return { success: false, changed: false, error: 'Table insert command rejected by editor' }
       }
@@ -3260,7 +3317,9 @@ export function editWordTableEnhanced(
     const replaceTo = cell.runs.length > 0 ? cell.runs[cell.runs.length - 1].to : replaceFrom
     tr.insertText(newText, replaceFrom, replaceTo)
     const inverseSteps = extractInverseSteps(tr)
-    editor.view.dispatch(tr)
+    runWithSyncWordAgentMutation(() => {
+      editor.view.dispatch(tr)
+    })
     recordDispatchedWordStep(inverseSteps)
     return {
       success: true,
@@ -3325,7 +3384,9 @@ export function editWordTableEnhanced(
         if (typeof chain.setTextSelection === 'function') {
           chain = chain.setTextSelection({ from: anchorPos, to: anchorPos }) ?? chain
         } else if (typeof editor.commands?.setTextSelection === 'function') {
-          const selResult = editor.commands.setTextSelection({ from: anchorPos, to: anchorPos })
+          const selResult = runWithSyncWordAgentMutation(() => (
+            editor.commands.setTextSelection({ from: anchorPos, to: anchorPos })
+          ))
           if (selResult === false) {
             return { success: false, changed: false, error: `Table command "${cmdName}" rejected: setTextSelection` }
           }
@@ -3337,7 +3398,7 @@ export function editWordTableEnhanced(
         mappedSelection = state.mappedSelection
         selectionRestoredInChain = state.restoredInChain
       })
-      const runResult = chain.run()
+      const runResult = runWithSyncWordAgentMutation(() => chain.run())
       if (runResult === false) {
         selectionRestoredInChain = false
         return { success: false, changed: false, error: `Table command "${cmdName}" rejected by editor` }
@@ -3346,13 +3407,15 @@ export function editWordTableEnhanced(
     } else {
       if (anchorCell && typeof editor.commands?.setTextSelection === 'function') {
         const anchorPos = Math.min(anchorCell.contentFrom + 1, anchorCell.contentTo)
-        const selResult = editor.commands.setTextSelection({ from: anchorPos, to: anchorPos })
+        const selResult = runWithSyncWordAgentMutation(() => (
+          editor.commands.setTextSelection({ from: anchorPos, to: anchorPos })
+        ))
         if (selResult === false) {
           return { success: false, changed: false, error: `Table command "${cmdName}" rejected: setTextSelection` }
         }
         selectionMutated = true
       }
-      const cmdResult = editor.commands[cmdName]()
+      const cmdResult = runWithSyncWordAgentMutation(() => editor.commands[cmdName]())
       if (cmdResult === false) {
         return { success: false, changed: false, error: `Table command "${cmdName}" rejected by editor` }
       }
@@ -3437,7 +3500,9 @@ export function deleteWordBlockEnhanced(
     tr.delete(target.nodePos, target.nodePos + target.nodeSize)
   }
   const inverseSteps = extractInverseSteps(tr)
-  editor.view.dispatch(tr)
+  runWithSyncWordAgentMutation(() => {
+    editor.view.dispatch(tr)
+  })
   recordDispatchedWordStep(inverseSteps)
   return {
     success: true,

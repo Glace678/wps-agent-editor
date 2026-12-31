@@ -1609,7 +1609,7 @@ export const documentBridge = {
           if (isMutatingOp) {
             lastAgentWorkbookFingerprint = null
             agentMutating = true
-            suppressUserRevision = state.kind !== 'pdf'
+            suppressUserRevision = state.kind !== 'pdf' && state.kind !== 'word'
           }
           const result = await executeVisibleCommand(operation, executionGuard)
           if (!stillCurrent()) return stale()
@@ -2190,7 +2190,8 @@ async function executeBatchEdits(
       if (!wordEditorSnapshot || !wordTracker || !batchWordOps || state.superdoc?.activeEditor !== wordEditorSnapshot) {
         return false
       }
-      return batchWordOps.rollbackWordBatch(wordEditorSnapshot, wordTracker)
+      const userInterleaved = state.revision !== batchExpectedRevision
+      return batchWordOps.rollbackWordBatch(wordEditorSnapshot, wordTracker, { userInterleaved })
     }
 
     if (batchKind === 'pdf') {
@@ -2264,6 +2265,7 @@ async function executeBatchEdits(
       rolledBack,
       appliedCount: rolledBack ? 0 : appliedCount,
       failedIndex,
+      errorCode: 'REVISION_CONFLICT',
       error: conflictError,
       results,
     }
@@ -2328,14 +2330,19 @@ async function executeBatchEdits(
         if (!isStillCurrent()) {
           return staleResult()
         }
+        const hasRevisionConflict = !catchCancelError && state.revision !== batchExpectedRevision
+        const baseError = catchCancelError ?? errorMessage(error)
         return {
           success: false,
           ...(catchCancelError ? { cancelled: true } : {}),
+          ...(hasRevisionConflict ? { errorCode: 'REVISION_CONFLICT' } : {}),
           changed: rolledBack ? false : hasMutated,
           rolledBack,
           appliedCount: rolledBack ? 0 : appliedCount,
           failedIndex: i,
-          error: catchCancelError ?? errorMessage(error),
+          error: hasRevisionConflict
+            ? `${baseError} (Document revision conflict: expected ${batchExpectedRevision}, current ${state.revision})`
+            : baseError,
           results,
         }
       }
@@ -2372,14 +2379,19 @@ async function executeBatchEdits(
         if (!isStillCurrent()) {
           return staleResult()
         }
+        const hasRevisionConflict = !failCancelError && state.revision !== batchExpectedRevision
+        const baseError = failCancelError ?? normalized.error ?? `Edit #${i + 1} failed`
         return {
           success: false,
           ...(failCancelError ? { cancelled: true } : {}),
+          ...(hasRevisionConflict ? { errorCode: 'REVISION_CONFLICT' } : {}),
           changed: rolledBack ? false : hasMutated,
           rolledBack,
           appliedCount: rolledBack ? 0 : appliedCount,
           failedIndex: i,
-          error: failCancelError ?? normalized.error ?? `Edit #${i + 1} failed`,
+          error: hasRevisionConflict
+            ? `${baseError} (Document revision conflict: expected ${batchExpectedRevision}, current ${state.revision})`
+            : baseError,
           results,
         }
       }
