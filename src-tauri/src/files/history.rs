@@ -10,6 +10,7 @@ use sha1::{Digest, Sha1};
 
 use crate::{
     error::{AppError, AppResult},
+    serde_util::deserialize_null_default,
     state::{
         atomic_write_json, new_recovery_notices, read_versioned_json, RecoveryNotices,
         DATA_SCHEMA_VERSION,
@@ -32,7 +33,7 @@ const MAX_PENDING_BACKGROUND_SNAPSHOTS: usize = 64;
 #[serde(rename_all = "camelCase")]
 struct HistoryIndexFile {
     version: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     entries: Vec<HistoryIndexEntry>,
 }
 
@@ -1806,5 +1807,52 @@ mod tests {
             std::fs::read(store.directory_for(&document).join(&versions[0].id)).unwrap(),
             b"before owned save"
         );
+    }
+
+    #[tokio::test]
+    async fn history_store_loads_explicit_null_entries_without_quarantine() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("doc.txt");
+        std::fs::write(&document, b"hello").unwrap();
+        let notices = new_recovery_notices();
+        let store = HistoryStore::new_with_recovery(temp.path().join("history"), notices.clone());
+        let dir = store.directory_for(&document);
+        std::fs::create_dir_all(&dir).unwrap();
+        let index_path = dir.join("index.json");
+        std::fs::write(&index_path, br#"{"version":1,"entries":null}"#).unwrap();
+
+        let versions = store.list(&document).await.unwrap();
+        assert!(versions.is_empty());
+        assert!(notices.lock().is_empty());
+        assert!(index_path.exists());
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".corrupt.")));
+    }
+
+    #[tokio::test]
+    async fn history_store_still_quarantines_invalid_non_null_entries_type() {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("doc.txt");
+        std::fs::write(&document, b"hello").unwrap();
+        let notices = new_recovery_notices();
+        let store = HistoryStore::new_with_recovery(temp.path().join("history"), notices.clone());
+        let dir = store.directory_for(&document);
+        std::fs::create_dir_all(&dir).unwrap();
+        let index_path = dir.join("index.json");
+        std::fs::write(&index_path, br#"{"version":1,"entries":"broken"}"#).unwrap();
+
+        let versions = store.list(&document).await.unwrap();
+        assert!(versions.is_empty());
+        assert_eq!(notices.lock().len(), 1);
+        assert_eq!(notices.lock()[0].action, "quarantined");
+        assert!(!index_path.exists());
+        assert!(std::fs::read_dir(&dir).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".corrupt.")));
     }
 }

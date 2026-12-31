@@ -1,6 +1,7 @@
 use crate::{
     error::{AppError, AppResult},
     providers::catalog::{CatalogCache, CATALOG_SNAPSHOT_FILENAME, REMOTE_CATALOG_TTL},
+    serde_util::deserialize_null_default,
     state::{
         atomic_write_json, backup_original_snapshot, new_recovery_notices, push_recovery_notice,
         read_versioned_json, RecoveryNotices, DATA_SCHEMA_VERSION,
@@ -86,15 +87,15 @@ pub struct ProviderDefinition {
 #[cfg_attr(test, ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct CustomProviderConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
     pub name: String,
     pub base_url: String,
     pub default_model: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub models: Vec<ProviderModel>,
     pub protocol: ProviderProtocol,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     #[cfg_attr(test, ts(type = "number"))]
     pub created_at: u64,
 }
@@ -103,7 +104,7 @@ pub struct CustomProviderConfig {
 #[serde(rename_all = "camelCase")]
 struct CustomProviderFile {
     version: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     providers: Vec<CustomProviderConfig>,
 }
 
@@ -111,7 +112,11 @@ struct CustomProviderFile {
 #[serde(rename_all = "camelCase")]
 struct BaseUrlFile {
     version: u32,
-    #[serde(default, alias = "providers")]
+    #[serde(
+        default,
+        alias = "providers",
+        deserialize_with = "deserialize_null_default"
+    )]
     overrides: HashMap<String, String>,
 }
 
@@ -119,7 +124,7 @@ struct BaseUrlFile {
 #[serde(rename_all = "camelCase")]
 struct CredentialIndexFile {
     version: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     providers: HashSet<String>,
 }
 
@@ -3485,5 +3490,83 @@ mod tests {
         assert!(backup.exists());
         assert_eq!(std::fs::read(&backup).unwrap(), custom_raw);
         assert!(recorded[0].message.contains("preserved unchanged"));
+    }
+
+    #[test]
+    fn provider_store_loads_explicit_null_default_fields_without_quarantine() {
+        let temp = tempfile::tempdir().unwrap();
+        let custom_path = temp.path().join("custom-providers.json");
+        let base_url_path = temp.path().join("provider-base-urls.json");
+        let credential_index_path = temp.path().join("provider-credentials.json");
+
+        let custom_payload = serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "providers": [
+                {
+                    "id": "custom-null-fields",
+                    "name": "Null Fields",
+                    "baseUrl": "https://api.example.com/v1",
+                    "defaultModel": "m1",
+                    "models": null,
+                    "protocol": "openai-compatible",
+                    "createdAt": null
+                }
+            ]
+        });
+        std::fs::write(&custom_path, serde_json::to_vec(&custom_payload).unwrap()).unwrap();
+        std::fs::write(&base_url_path, br#"{"version":1,"overrides":null}"#).unwrap();
+        std::fs::write(&credential_index_path, br#"{"version":1,"providers":null}"#).unwrap();
+
+        let notices = new_recovery_notices();
+        let store =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), notices.clone()).unwrap();
+
+        let provider = store
+            .custom_get("custom-null-fields")
+            .expect("custom provider with null default fields should load");
+        assert!(provider.models.is_empty());
+        assert_eq!(provider.created_at, 0);
+        assert!(notices.lock().is_empty());
+        assert!(custom_path.exists());
+        assert!(base_url_path.exists());
+        assert!(credential_index_path.exists());
+        assert!(!std::fs::read_dir(temp.path()).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".corrupt.")));
+
+        // Top-level providers: null in custom-providers.json also loads cleanly.
+        std::fs::write(&custom_path, br#"{"version":1,"providers":null}"#).unwrap();
+        let store_empty =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), notices.clone()).unwrap();
+        assert!(store_empty.custom_list().is_empty());
+        assert!(notices.lock().is_empty());
+    }
+
+    #[test]
+    fn provider_store_still_quarantines_invalid_non_null_types() {
+        let temp = tempfile::tempdir().unwrap();
+        let custom_path = temp.path().join("custom-providers.json");
+        let base_url_path = temp.path().join("provider-base-urls.json");
+
+        std::fs::write(&custom_path, br#"{"version":1,"providers":"broken"}"#).unwrap();
+        std::fs::write(&base_url_path, br#"{"version":1,"overrides":123}"#).unwrap();
+
+        let notices = new_recovery_notices();
+        let store =
+            ProviderStore::new_with_recovery(temp.path().to_path_buf(), notices.clone()).unwrap();
+
+        assert!(store.custom_list().is_empty());
+        let recorded = notices.lock();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded.iter().all(|notice| notice.action == "quarantined"));
+        assert!(!custom_path.exists());
+        assert!(!base_url_path.exists());
+        assert!(std::fs::read_dir(temp.path()).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".corrupt.")));
     }
 }

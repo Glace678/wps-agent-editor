@@ -33,7 +33,10 @@ pub struct StoredRecentFile {
     pub opened_at: u64,
     /// The capability that was available when the file was opened.
     /// Missing values from older v2 records are deliberately read-only.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_util::deserialize_null_default"
+    )]
     pub writable: bool,
 }
 
