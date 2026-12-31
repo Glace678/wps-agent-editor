@@ -160,6 +160,7 @@ export const STRUCTURAL_TESTS = [
   'test-notepad-sanitization.ts',
   'test-notepad-settings-no-wheel-zoom.mjs',
   'test-notepad-settings-overlay.mjs',
+  'test-notepad-settings.ts',
   'test-notepad-table-delete-edit.mjs',
   'test-notepad-table-newlines.mjs',
   'test-notepad-toolbar-language.mjs',

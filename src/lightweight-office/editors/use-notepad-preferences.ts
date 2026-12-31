@@ -4,19 +4,15 @@ import { getThemePreference, setThemePreference, type ThemePreference } from '@/
 import { readBooleanSetting } from './text-editor/settings'
 import { spellCheckFormatForName, type SpellCheckFormat } from './text-editor/format'
 
-function useTogglePreference(key: string, writeInitial = false) {
+function useTogglePreference(key: string) {
   const [value, setValue] = useState(() => readBooleanSetting(key, true))
-  const initializedRef = useRef(false)
-  useEffect(() => {
-    if (!initializedRef.current) {
-      initializedRef.current = true
-      if (!writeInitial) return
-    }
-    safeStorage.set(key, String(value))
-  }, [key, value, writeInitial])
   const toggle = useCallback(() => {
-    setValue((current) => !current)
-  }, [])
+    setValue((current) => {
+      const next = !current
+      safeStorage.set(key, String(next))
+      return next
+    })
+  }, [key])
   return [value, toggle] as const
 }
 
@@ -24,8 +20,8 @@ type Startup = 'restore' | 'new'
 type OpenFile = 'tab' | 'window'
 
 export function useNotepadPreferences() {
-  const [wordWrap, onWordWrapChange] = useTogglePreference('notepad-word-wrap', true)
-  const [statusBar, toggleStatusBar] = useTogglePreference('notepad-status-bar', true)
+  const [wordWrap, onWordWrapChange] = useTogglePreference('notepad-word-wrap')
+  const [statusBar, toggleStatusBar] = useTogglePreference('notepad-status-bar')
   const [formattingEnabled, onFormattingChange] = useTogglePreference('notepad-formatting-enabled')
   const [spellCheck, onSpellCheckChange] = useTogglePreference('notepad-spell-check')
   const [recentFilesEnabled, onRecentFilesChange] = useTogglePreference('notepad-recent-files')
