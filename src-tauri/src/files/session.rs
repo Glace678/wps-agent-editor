@@ -226,4 +226,26 @@ mod tests {
         assert!(path.exists());
         assert!(!has_quarantined_file(temp.path()));
     }
+
+    #[test]
+    fn session_store_save_refuses_to_overwrite_future_version_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file-session.json");
+        let notices = new_recovery_notices();
+        let store = FileSessionStore::new_with_recovery(path.clone(), notices.clone());
+
+        let future_bytes =
+            br#"{"version":2,"session":{"openFiles":[{"path":"/future/doc.docx","writable":true}]}}"#;
+        std::fs::write(&path, future_bytes).unwrap();
+
+        assert_eq!(
+            store.load().unwrap_err().code,
+            crate::error::codes::UNSUPPORTED_DATA_VERSION
+        );
+        let save_err = store.save(&StoredFileSession::default()).unwrap_err();
+        assert_eq!(save_err.code, crate::error::codes::UNSUPPORTED_DATA_VERSION);
+        assert_eq!(std::fs::read(&path).unwrap(), future_bytes);
+        assert!(!temp.path().join("file-session.json.bak").exists());
+        assert!(!has_quarantined_file(temp.path()));
+    }
 }

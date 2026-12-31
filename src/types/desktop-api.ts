@@ -387,7 +387,13 @@ export interface AppApi {
 
 export interface RecoveryNotice {
   resource: string
-  action: 'restored-backup' | 'quarantined' | 'rebuilt-index' | 'record-corrupt' | 'skipped-invalid-url'
+  action:
+    | 'restored-backup'
+    | 'quarantined'
+    | 'rebuilt-index'
+    | 'record-corrupt'
+    | 'skipped-invalid-url'
+    | 'read-only-downgrade'
   path: string
   message: string
 }

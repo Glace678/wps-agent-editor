@@ -46,6 +46,7 @@ export const ru = {
     recoveryNoticeHideDetails: 'Скрыть подробности',
     recoveryNoticeCopyPath: 'Копировать путь',
     recoveryNoticeCopied: 'Скопировано',
+    sessionReadOnlyDowngradeNotice: 'Обнаружены данные сеанса из более новой версии. Приложение работает в защищённом режиме только для чтения; исходный файл сохранён, и изменения этого сеанса не перезапишут его.',
     saveHistoryWarning: 'Документ сохранён, но локальную историю версий записать не удалось.',
     noFile: 'Файл не открыт',
     switchLightTheme: 'Переключиться на светлую тему',

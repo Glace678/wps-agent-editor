@@ -46,6 +46,7 @@ export const ja = {
     recoveryNoticeHideDetails: '詳細を隠す',
     recoveryNoticeCopyPath: 'パスをコピー',
     recoveryNoticeCopied: 'コピーしました',
+    sessionReadOnlyDowngradeNotice: 'より新しいバージョンのセッションデータを検出したため、読み取り専用保護モードで実行しています。元のファイルは保持され、今回のセッション変更はディスクに上書きされません。',
     saveHistoryWarning: 'ドキュメントは保存されましたが、ローカル履歴を記録できませんでした。',
     noFile: 'ファイルが開かれていません',
     switchLightTheme: 'ライトテーマに切り替える',

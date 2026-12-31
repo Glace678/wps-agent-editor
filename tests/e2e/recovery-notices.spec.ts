@@ -2,7 +2,13 @@ import { expect, test, type Page } from './support/browser-acceptance'
 
 interface MockRecoveryNotice {
   resource: string
-  action: 'restored-backup' | 'quarantined' | 'rebuilt-index' | 'record-corrupt' | 'skipped-invalid-url'
+  action:
+    | 'restored-backup'
+    | 'quarantined'
+    | 'rebuilt-index'
+    | 'record-corrupt'
+    | 'skipped-invalid-url'
+    | 'read-only-downgrade'
   path: string
   message: string
 }
@@ -14,11 +20,19 @@ declare global {
     __WAE_TRIGGER_SAVE_WARNING__?: (warning: string) => void
     __WAE_COPIED_TEXTS__?: string[]
     __WAE_OPENED_FILES__?: string[]
+    __WAE_SESSION_SAVE_CALLS__?: number
   }
 }
 
-async function installRecoveryDesktopMock(page: Page): Promise<void> {
-  await page.addInitScript(() => {
+interface RecoveryMockOptions {
+  failSessionLoadWithUnsupportedVersion?: boolean
+}
+
+async function installRecoveryDesktopMock(
+  page: Page,
+  options: RecoveryMockOptions = {},
+): Promise<void> {
+  await page.addInitScript((mockOptions: RecoveryMockOptions) => {
     const callbacks = new Map<number, (payload: unknown) => void>()
     const eventListeners = new Map<string, Array<{ eventId: number; handlerId: number }>>()
     let nextCallbackId = 1
@@ -28,6 +42,7 @@ async function installRecoveryDesktopMock(page: Page): Promise<void> {
     const startupQueue: Array<{ path: string; grantId: string }> = []
     const copiedTexts: string[] = []
     const openedFiles: string[] = []
+    window.__WAE_SESSION_SAVE_CALLS__ = 0
 
     const emitEvent = (eventName: string, payload: unknown): void => {
       const listeners = eventListeners.get(eventName) ?? []
@@ -114,6 +129,13 @@ async function installRecoveryDesktopMock(page: Page): Promise<void> {
       }
       if (command === 'files_get_home') return { path: '/mock/home', grantId: 'home-grant' }
       if (command === 'files_session_load') {
+        if (mockOptions.failSessionLoadWithUnsupportedVersion) {
+          throw JSON.stringify({
+            code: 'unsupported-data-version',
+            message: 'Unsupported file session data version 2; expected 1',
+            details: { resource: 'file session', actual: 2, expected: 1 },
+          })
+        }
         return {
           mainDirectory: null,
           currentDirectory: null,
@@ -122,7 +144,10 @@ async function installRecoveryDesktopMock(page: Page): Promise<void> {
           activeFile: null,
         }
       }
-      if (command === 'files_session_save') return null
+      if (command === 'files_session_save') {
+        window.__WAE_SESSION_SAVE_CALLS__ = (window.__WAE_SESSION_SAVE_CALLS__ ?? 0) + 1
+        return null
+      }
       if (
         command === 'files_list'
         || command === 'files_search'
@@ -171,7 +196,7 @@ async function installRecoveryDesktopMock(page: Page): Promise<void> {
         },
       },
     })
-  })
+  }, options)
 }
 
 test('receives late recovery notices via push event, expands details, copies path, deduplicates, and handles dismiss', async ({ page }) => {
@@ -266,4 +291,34 @@ test('receives late recovery notices via push event, expands details, copies pat
   await expect.poll(async () => (
     page.evaluate(() => window.__WAE_OPENED_FILES__ ?? [])
   )).toContain('/mock/regression.txt')
+})
+
+test('enters read-only downgrade mode with one-time notice when loadSession rejects with unsupported-data-version', async ({ page }) => {
+  await installRecoveryDesktopMock(page, { failSessionLoadWithUnsupportedVersion: true })
+  await page.goto('/')
+
+  const banner = page.getByTestId('recovery-notice')
+  await expect(banner).toBeVisible()
+  await expect(banner).toContainText(/只读保护模式|read-only protection mode/i)
+
+  if (process.env.WAE_CAPTURE_RECOVERY_SCREENSHOTS === '1') {
+    await page.screenshot({ path: '/tmp/downgrade-readonly-notice.png' })
+  }
+
+  // Opening files in read-only downgrade mode must work normally without overwriting the session file.
+  await page.evaluate(() => {
+    window.__WAE_PUSH_STARTUP_FILE__?.('/mock/downgrade-doc.txt', 'downgrade-grant')
+  })
+  await expect.poll(async () => (
+    page.evaluate(() => window.__WAE_OPENED_FILES__ ?? [])
+  )).toContain('/mock/downgrade-doc.txt')
+
+  // Allow any microtask persistence flushes to settle and verify files_session_save was never invoked.
+  await page.waitForTimeout(200)
+  const saveCalls = await page.evaluate(() => window.__WAE_SESSION_SAVE_CALLS__ ?? 0)
+  expect(saveCalls).toBe(0)
+
+  // Dismissing the one-time notice hides it cleanly.
+  await page.getByTestId('recovery-notice-close').click()
+  await expect(banner).toHaveCount(0)
 })

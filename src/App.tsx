@@ -1,5 +1,6 @@
 import { parentDirectory } from '@/lib/path'
 import { desktopApi, isTauriAvailable } from '@/platform'
+import { AppError } from '@/platform/app-error'
 import { subscribeDesktopEvent } from '@/lib/desktop-events'
 import { useEffect, useRef, useState } from 'react'
 import { Check, ChevronDown, ChevronUp, Copy, TriangleAlert, X } from 'lucide-react'
@@ -22,6 +23,7 @@ import { prewarmSystemFonts } from '@/lightweight-office/utils/system-fonts'
 import { isImageFile } from '@/lightweight-office/utils/file-io'
 import { preloadEditorForPath } from '@/lightweight-office/utils/editor-preload'
 import { useTranslation } from '@/lib/i18n/runtime'
+import { t as translate } from '@/lib/i18n/translate'
 import {
   CHORD_OVERRIDES_EVENT,
   buildNativeMenuAccelerators,
@@ -364,6 +366,7 @@ export default function App() {
           console.error('[startup-files] Failed to consume additional files', error)
         })
       }
+      let sessionReadOnlyDowngrade = false
       const [registeredOpenUnlisten, registeredDroppedUnlisten, restoredSession] = await Promise.all([
         desktopApi.app.listen('app:open-file', onIncomingFiles).catch((error) => {
           console.error('[startup-files] Failed to listen for additional files', error)
@@ -373,7 +376,16 @@ export default function App() {
           console.error('[startup-files] Failed to listen for dropped files', error)
           return undefined
         }),
-        desktopApi.files.loadSession().catch((error) => {
+        desktopApi.files.loadSession().catch((error: unknown) => {
+          const appError = AppError.from(error)
+          if (appError.code === 'unsupported-data-version') {
+            sessionReadOnlyDowngrade = true
+            console.warn(
+              '[file-session] Detected newer session data version; entering read-only protection mode',
+              appError,
+            )
+            return emptySession
+          }
           console.error('[file-session] Failed to restore the workspace session', error)
           return emptySession
         }),
@@ -386,10 +398,23 @@ export default function App() {
         return
       }
 
+      if (sessionReadOnlyDowngrade) {
+        const downgradeNotice: RecoveryNotice = {
+          resource: 'file session',
+          action: 'read-only-downgrade',
+          path: 'file-session.json',
+          message: translate('appShell.sessionReadOnlyDowngradeNotice'),
+        }
+        setRecoveryNotices((current) =>
+          mergeRecoveryNotices(current, [downgradeNotice], dismissedRecoveryKeysRef.current),
+        )
+      }
+
       const restoreDocuments = safeStorage.get('notepad-startup-behavior') !== 'new'
       await restoreStartupFileSession({
         restoredSession,
         restoreDocuments,
+        readOnly: sessionReadOnlyDowngrade,
         drainStartupFiles,
         preloadEditor: preloadEditorForPath,
         onHydrated: () => {
@@ -585,6 +610,10 @@ export default function App() {
     }
   }, [setRecentFiles, t])
 
+  const isOnlyReadOnlyDowngradeNotice =
+    recoveryNotices.length > 0
+    && recoveryNotices.every((notice) => notice.action === 'read-only-downgrade')
+
   return (
     <>
       <AppLayout />
@@ -599,7 +628,11 @@ export default function App() {
               <div className="flex items-start gap-3">
                 <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
                 <div className="min-w-0 flex-1">
-                  <span>{t('appShell.recoveryNotice', { count: recoveryNotices.length })}</span>
+                  <span>
+                    {isOnlyReadOnlyDowngradeNotice
+                      ? t('appShell.sessionReadOnlyDowngradeNotice')
+                      : t('appShell.recoveryNotice', { count: recoveryNotices.length })}
+                  </span>
                   <div className="mt-1">
                     <button
                       type="button"
