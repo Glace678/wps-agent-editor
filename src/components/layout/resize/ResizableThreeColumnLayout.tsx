@@ -3,6 +3,7 @@ import { PanelLeftOpen, PanelRightOpen } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { OPEN_AGENT_ASSISTANT_EVENT } from '@/lib/code-editor-events'
+import { safeStorage } from '@/lib/safe-storage'
 import { ResizeHandle } from './ResizeHandle'
 import {
   COLLAPSED_PANEL_WIDTH,
@@ -28,10 +29,17 @@ interface PanelSizes {
   right: number
 }
 
+interface StoredPanelSizes extends PanelSizes {
+  version?: number
+}
+
 interface CollapseState {
   left: boolean
   right: boolean
 }
+
+/** 面板宽度持久化的 schema 版本：用于确保旧默认宽度 260 -> 200 的迁移只执行一次。 */
+export const PANEL_SIZES_SCHEMA_VERSION = 2
 
 /** 面板宽度的合理上限：避免畸形 localStorage 值把布局撑到不可用。 */
 const MAX_PANEL_WIDTH = 1200
@@ -45,18 +53,44 @@ function sanitizePanelWidth(value: unknown, min: number, fallback: number): numb
   return Math.min(Math.max(value, min), MAX_PANEL_WIDTH)
 }
 
-function loadSizes(): PanelSizes {
+export function saveSizes(next: PanelSizes): void {
+  const payload: StoredPanelSizes = {
+    version: PANEL_SIZES_SCHEMA_VERSION,
+    left: next.left,
+    right: next.right,
+  }
+  safeStorage.set(PANEL_STORAGE_KEY, JSON.stringify(payload))
+}
+
+export function loadSizes(): PanelSizes {
   try {
-    const raw = localStorage.getItem(PANEL_STORAGE_KEY)
+    const raw = safeStorage.get(PANEL_STORAGE_KEY)
     if (!raw) return { left: DEFAULT_LEFT_WIDTH, right: DEFAULT_RIGHT_WIDTH }
-    const parsed = JSON.parse(raw) as Partial<PanelSizes>
-    // Migrate the previous default without overwriting a user-selected width.
-    let storedLeft: unknown = parsed.left
-    if (typeof storedLeft === 'number' && storedLeft === 260) storedLeft = DEFAULT_LEFT_WIDTH
-    return {
-      left: sanitizePanelWidth(storedLeft, MIN_LEFT_WIDTH, DEFAULT_LEFT_WIDTH),
-      right: sanitizePanelWidth(parsed.right, MIN_RIGHT_WIDTH, DEFAULT_RIGHT_WIDTH),
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { left: DEFAULT_LEFT_WIDTH, right: DEFAULT_RIGHT_WIDTH }
     }
+    const record = parsed as Partial<StoredPanelSizes>
+    const version = typeof record.version === 'number' && Number.isFinite(record.version)
+      ? record.version
+      : 1
+    // Migrate the previous default (260px -> 200px) once for legacy records (version < 2),
+    // then immediately persist version 2 so a user-selected 260px is preserved on future starts.
+    let storedLeft: unknown = record.left
+    const shouldMigrateLegacyLeft = version < PANEL_SIZES_SCHEMA_VERSION
+      && typeof storedLeft === 'number'
+      && storedLeft === 260
+    if (shouldMigrateLegacyLeft) {
+      storedLeft = DEFAULT_LEFT_WIDTH
+    }
+    const result: PanelSizes = {
+      left: sanitizePanelWidth(storedLeft, MIN_LEFT_WIDTH, DEFAULT_LEFT_WIDTH),
+      right: sanitizePanelWidth(record.right, MIN_RIGHT_WIDTH, DEFAULT_RIGHT_WIDTH),
+    }
+    if (shouldMigrateLegacyLeft) {
+      saveSizes(result)
+    }
+    return result
   } catch {
     return { left: DEFAULT_LEFT_WIDTH, right: DEFAULT_RIGHT_WIDTH }
   }
@@ -267,11 +301,7 @@ export function ResizableThreeColumnLayout({ left, center, right }: ResizableThr
   collapsedRef.current = collapsed
 
   const persistSizes = useCallback((next: PanelSizes) => {
-    try {
-      localStorage.setItem(PANEL_STORAGE_KEY, JSON.stringify(next))
-    } catch {
-      // 存储不可用（隐私模式/配额）时仍保持本次会话的布局。
-    }
+    saveSizes(next)
   }, [])
 
   const persistCollapse = useCallback((next: CollapseState) => {
