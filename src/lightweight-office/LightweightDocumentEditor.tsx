@@ -1002,21 +1002,83 @@ export function LightweightDocumentEditor() {
     () => openFilePaths.map(pathKey).sort().join('\0'),
     [openFilePaths],
   )
+  const activeFilePath = useMemo(() => {
+    if (!currentFile) {
+      return null
+    }
+    const matchedTab = tabs.find((tab) => sameDocumentPath(tab.path, currentFile)) ?? null
+    const trimmed = (matchedTab?.path ?? currentFile).trim()
+    if (!trimmed) {
+      return null
+    }
+    if (isTauriAvailable() && !desktopApi.files.getGrantId(trimmed)) {
+      return null
+    }
+    return trimmed
+  }, [currentFile, tabs])
+  const activeFileSignature = useMemo(
+    () => (activeFilePath ? pathKey(activeFilePath) : ''),
+    [activeFilePath],
+  )
+
   const openFilePathsRef = useRef<string[]>(openFilePaths)
   openFilePathsRef.current = openFilePaths
+  const activeFilePathRef = useRef<string | null>(activeFilePath)
+  activeFilePathRef.current = activeFilePath
   const lastSyncedOpenFilesSignatureRef = useRef<string | null>(null)
+  const lastSyncedActiveFileSignatureRef = useRef<string | null>(null)
+  const pendingOpenFilesSyncRef = useRef<Promise<unknown> | null>(null)
 
   useEffect(() => {
-    if (!isTauriAvailable()) return
-    if (lastSyncedOpenFilesSignatureRef.current === openFilesSignature) return
-    lastSyncedOpenFilesSignatureRef.current = openFilesSignature
-    void desktopApi.documents.setOpenFiles(openFilePathsRef.current).catch((error: unknown) => {
-      if (lastSyncedOpenFilesSignatureRef.current === openFilesSignature) {
-        lastSyncedOpenFilesSignatureRef.current = null
+    if (!isTauriAvailable()) {
+      return
+    }
+    let cancelled = false
+    const openFilesChanged = lastSyncedOpenFilesSignatureRef.current !== openFilesSignature
+    const activeFileChanged = lastSyncedActiveFileSignatureRef.current !== activeFileSignature
+
+    if (openFilesChanged) {
+      lastSyncedOpenFilesSignatureRef.current = openFilesSignature
+      const openSync = desktopApi.documents.setOpenFiles(openFilePathsRef.current).catch((error: unknown) => {
+        if (lastSyncedOpenFilesSignatureRef.current === openFilesSignature) {
+          lastSyncedOpenFilesSignatureRef.current = null
+        }
+        console.error('[document] Failed to sync open files with the desktop host', error)
+      })
+      pendingOpenFilesSyncRef.current = openSync
+      void openSync.finally(() => {
+        if (pendingOpenFilesSyncRef.current === openSync) {
+          pendingOpenFilesSyncRef.current = null
+        }
+      })
+    }
+
+    if (activeFileChanged) {
+      const syncActiveFile = () => {
+        if (cancelled || lastSyncedActiveFileSignatureRef.current === activeFileSignature) {
+          return
+        }
+        lastSyncedActiveFileSignatureRef.current = activeFileSignature
+        void desktopApi.documents.setCurrentFile(activeFilePathRef.current ?? null).catch((error: unknown) => {
+          if (lastSyncedActiveFileSignatureRef.current === activeFileSignature) {
+            lastSyncedActiveFileSignatureRef.current = null
+          }
+          console.error('[document] Failed to sync active file with the desktop host', error)
+        })
       }
-      console.error('[document] Failed to sync open files with the desktop host', error)
-    })
-  }, [openFilesSignature])
+
+      const pendingOpenSync = pendingOpenFilesSyncRef.current
+      if (pendingOpenSync) {
+        void pendingOpenSync.then(syncActiveFile)
+      } else {
+        syncActiveFile()
+      }
+    }
+
+    return () => {
+      cancelled = true
+    }
+  }, [activeFileSignature, openFilesSignature])
 
   // Shared Office shortcut dispatch for all document kinds
   useGlobalOfficeShortcutListener(!savePromptTab && !guardPromptTab && !navigationPrompt && !conflictPrompt)
