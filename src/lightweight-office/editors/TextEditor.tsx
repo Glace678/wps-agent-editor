@@ -173,6 +173,13 @@ export function TextEditor({
   const [markdownView, setMarkdownView] = useState<'formatted' | 'syntax'>(() =>
     'syntax',
   )
+  const markdownViewRef = useRef(markdownView)
+  markdownViewRef.current = markdownView
+  const clipboardContextGenerationRef = useRef(0)
+
+  useEffect(() => {
+    clipboardContextGenerationRef.current += 1
+  }, [markdownView])
   const [settingsInitialSection, setSettingsInitialSection] = useState<
     'theme' | 'font' | 'startup' | 'spelling' | undefined
   >(undefined)
@@ -376,6 +383,7 @@ export function TextEditor({
   }, [])
 
   const restoreTab = useCallback((tab: TextTab) => {
+    clipboardContextGenerationRef.current += 1
     textRef.current = tab.text
     savedTextRef.current = tab.savedText
     composingRef.current = false
@@ -518,6 +526,7 @@ export function TextEditor({
       baselineStat: FileBaselineStat | null = null,
       bridgeSource: 'system' | 'user' = 'system',
     ) => {
+      clipboardContextGenerationRef.current += 1
       textRef.current = value
       savedTextRef.current = value
       composingRef.current = false
@@ -810,6 +819,7 @@ export function TextEditor({
     if (showTabBar) {
       const existingTab = tabsRef.current.find((tab) => tab.path !== null && isSamePath(tab.path, filePath))
       if (existingTab) {
+        clipboardContextGenerationRef.current += 1
         commitCurrentTab()
         activeTabIdRef.current = existingTab.id
         setActiveTabId(existingTab.id)
@@ -824,6 +834,7 @@ export function TextEditor({
       }
 
       if (tabsRef.current.length > 0) {
+        clipboardContextGenerationRef.current += 1
         commitCurrentTab()
         const nextId = createTabId()
         activeTabIdRef.current = nextId
@@ -832,6 +843,7 @@ export function TextEditor({
     } else {
       // In shell-managed tab mode, closed tabs live outside TextEditor; always
       // read from disk so reopened files never serve stale in-memory state.
+      clipboardContextGenerationRef.current += 1
       tabsRef.current = []
       const nextId = createTabId()
       activeTabIdRef.current = nextId
@@ -1421,7 +1433,28 @@ export function TextEditor({
     syncPreviewNodesToSource,
   ])
 
+  const captureClipboardContext = useCallback(() => ({
+    tabId: activeTabIdRef.current,
+    path: currentPathRef.current,
+    markdownView: markdownViewRef.current,
+    generation: clipboardContextGenerationRef.current,
+  }), [])
+
+  const isClipboardContextCurrent = useCallback((captured: {
+    tabId: string
+    path: string | null
+    markdownView: 'formatted' | 'syntax'
+    generation: number
+  }) => (
+    mountedRef.current
+    && activeTabIdRef.current === captured.tabId
+    && currentPathRef.current === captured.path
+    && markdownViewRef.current === captured.markdownView
+    && clipboardContextGenerationRef.current === captured.generation
+  ), [])
+
   const copySelection = useCallback(async () => {
+    const captured = captureClipboardContext()
     setClipboardIssue(null)
     if (markdownView === 'formatted') {
       const range = getActivePreviewRange()
@@ -1435,6 +1468,7 @@ export function TextEditor({
           await navigator.clipboard.writeText(selectedText)
         }
       } catch {
+        if (!isClipboardContextCurrent(captured)) return
         setClipboardIssue(t('errors.clipboard-write-failed'))
       }
       return
@@ -1444,11 +1478,13 @@ export function TextEditor({
     try {
       await navigator.clipboard.writeText(textRef.current.slice(range.start, range.end))
     } catch {
+      if (!isClipboardContextCurrent(captured)) return
       setClipboardIssue(t('errors.clipboard-write-failed'))
     }
-  }, [currentSelection, documentType, getActivePreviewRange, markdownView, previewRef, t])
+  }, [captureClipboardContext, currentSelection, documentType, getActivePreviewRange, isClipboardContextCurrent, markdownView, previewRef, t])
 
   const cutSelection = useCallback(async () => {
+    const captured = captureClipboardContext()
     setClipboardIssue(null)
     if (markdownView === 'formatted') {
       const range = getActivePreviewRange()
@@ -1462,9 +1498,11 @@ export function TextEditor({
           await navigator.clipboard.writeText(selectedText)
         }
       } catch {
+        if (!isClipboardContextCurrent(captured)) return
         setClipboardIssue(t('errors.clipboard-write-failed'))
         return
       }
+      if (!isClipboardContextCurrent(captured)) return
       deletePreviewSelection()
       return
     }
@@ -1473,11 +1511,13 @@ export function TextEditor({
     try {
       await navigator.clipboard.writeText(textRef.current.slice(range.start, range.end))
     } catch {
+      if (!isClipboardContextCurrent(captured)) return
       setClipboardIssue(t('errors.clipboard-write-failed'))
       return
     }
+    if (!isClipboardContextCurrent(captured)) return
     replaceSelection('')
-  }, [currentSelection, deletePreviewSelection, documentType, getActivePreviewRange, markdownView, previewRef, replaceSelection, t])
+  }, [captureClipboardContext, currentSelection, deletePreviewSelection, documentType, getActivePreviewRange, isClipboardContextCurrent, markdownView, previewRef, replaceSelection, t])
 
   const deleteSelection = useCallback(() => {
     if (markdownView === 'formatted') {
@@ -1488,6 +1528,7 @@ export function TextEditor({
   }, [deletePreviewSelection, markdownView, replaceSelection])
 
   const paste = useCallback(async (options?: { plainTextOnly?: boolean }) => {
+    const captured = captureClipboardContext()
     setClipboardIssue(null)
     if (!navigator.clipboard) {
       setClipboardIssue(`${t('errors.clipboard-unavailable')} ${t('menu.pasteHint')}`)
@@ -1500,9 +1541,11 @@ export function TextEditor({
     try {
       if (plainTextOnly) {
         plain = await navigator.clipboard.readText()
+        if (!isClipboardContextCurrent(captured)) return
         if (!plain && typeof navigator.clipboard.read === 'function') {
           try {
             const items = await navigator.clipboard.read()
+            if (!isClipboardContextCurrent(captured)) return
             for (const item of items) {
               if (!html && item.types.includes('text/html')) {
                 html = await (await item.getType('text/html')).text()
@@ -1520,6 +1563,7 @@ export function TextEditor({
       } else if (preferHtml && typeof navigator.clipboard.read === 'function') {
         try {
           const items = await navigator.clipboard.read()
+          if (!isClipboardContextCurrent(captured)) return
           for (const item of items) {
             if (!html && item.types.includes('text/html')) {
               html = await (await item.getType('text/html')).text()
@@ -1529,22 +1573,25 @@ export function TextEditor({
             }
           }
         } catch {
+          if (!isClipboardContextCurrent(captured)) return
           plain = await navigator.clipboard.readText()
         }
       } else {
         plain = await navigator.clipboard.readText()
       }
     } catch {
+      if (!isClipboardContextCurrent(captured)) return
       setClipboardIssue(`${t('errors.clipboard-failed')} ${t('menu.pasteHint')}`)
       return
     }
 
+    if (!isClipboardContextCurrent(captured)) return
     if (markdownView === 'formatted') {
       pasteIntoFormattedView({ html, plain }, undefined, { plainTextOnly })
       return
     }
     replaceSelection(plain.replace(/\r\n/g, '\n').replace(/\r/g, '\n'))
-  }, [documentType, markdownView, pasteIntoFormattedView, replaceSelection, t])
+  }, [captureClipboardContext, documentType, isClipboardContextCurrent, markdownView, pasteIntoFormattedView, replaceSelection, t])
 
   const wrapInline = useCallback(
     (before: string, after = before) => {
