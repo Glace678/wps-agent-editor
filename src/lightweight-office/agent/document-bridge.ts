@@ -2101,12 +2101,18 @@ async function executeBatchEdits(
     if (batchKind === 'text') {
       if (codeEditorSnapshot && codeValueSnapshot !== null) {
         if (state.codeEditor !== codeEditorSnapshot) return false
-        if (codeEditorSnapshot.getValue() !== codeValueSnapshot) {
+        const hasVersionId = codeVersionSnapshot !== null
+          && typeof codeEditorSnapshot.getAlternativeVersionId === 'function'
+        const versionChanged = hasVersionId
+          && codeEditorSnapshot.getAlternativeVersionId!() !== codeVersionSnapshot
+        if (
+          codeEditorSnapshot.getValue() !== codeValueSnapshot
+          || codeAppliedSteps > 0
+          || versionChanged
+        ) {
           let restoredViaUndo = false
           if (typeof codeEditorSnapshot.undo === 'function') {
             const maxUndoSteps = Math.max(codeAppliedSteps + 2, 16)
-            const hasVersionId = codeVersionSnapshot !== null
-              && typeof codeEditorSnapshot.getAlternativeVersionId === 'function'
             for (let step = 0; step < maxUndoSteps; step++) {
               if (hasVersionId) {
                 if (codeEditorSnapshot.getAlternativeVersionId!() === codeVersionSnapshot) break
@@ -2141,7 +2147,7 @@ async function executeBatchEdits(
               console.warn('[DocumentBridge] CodeEditor native undo rollback was incomplete; falling back to forward edit restoration')
             }
           }
-          if (!restoredViaUndo) {
+          if (!restoredViaUndo && codeEditorSnapshot.getValue() !== codeValueSnapshot) {
             const lastLine = Math.max(1, codeEditorSnapshot.getLineCount())
             const lastCol = Math.max(1, codeEditorSnapshot.getLineMaxColumn(lastLine))
             codeEditorSnapshot.executeEdits('agent-rollback', [{
@@ -2226,6 +2232,7 @@ async function executeBatchEdits(
     failedIndex: number,
   ): Promise<DocumentOperationResult> => {
     const hasMutated = anyChanged
+      || codeAppliedSteps > 0
       || excelRollbackEntries.length > 0
       || (wordTracker !== null && wordTracker.appliedSteps > 0)
     const rolledBack = hasMutated && isSameGeneration() ? await restoreSnapshot() : false
@@ -2248,6 +2255,7 @@ async function executeBatchEdits(
     failedIndex: number,
   ): Promise<DocumentOperationResult> => {
     const hasMutated = anyChanged
+      || codeAppliedSteps > 0
       || excelRollbackEntries.length > 0
       || (wordTracker !== null && wordTracker.appliedSteps > 0)
     let rolledBack = false
@@ -2322,6 +2330,7 @@ async function executeBatchEdits(
         }
         const catchCancelError = checkCancelled()
         const hasMutated = anyChanged
+          || codeAppliedSteps > 0
           || excelRollbackEntries.length > 0
           || (wordTracker !== null && wordTracker.appliedSteps > 0)
         const rolledBack = hasMutated && isSameGeneration() ? await restoreSnapshot() : false
@@ -2364,6 +2373,7 @@ async function executeBatchEdits(
         }
         const failCancelError = checkCancelled()
         const hasMutated = anyChanged
+          || codeAppliedSteps > 0
           || excelRollbackEntries.length > 0
           || (wordTracker !== null && wordTracker.appliedSteps > 0)
         const rolledBack = hasMutated && isSameGeneration()

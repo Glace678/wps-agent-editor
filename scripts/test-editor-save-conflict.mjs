@@ -16,6 +16,7 @@ function makeMockModel(uriStr, value, language = 'typescript') {
     uri: { toString: () => uriStr },
     value,
     language,
+    alternativeVersionId: 1,
     disposed: false,
     listeners: new Set(),
     isDisposed() { return this.disposed },
@@ -23,9 +24,16 @@ function makeMockModel(uriStr, value, language = 'typescript') {
       this.disposed = true
       mockModels.delete(uriStr)
     },
+    getAlternativeVersionId() { return this.alternativeVersionId },
     getValue() { return this.value },
     setValue(next) {
       this.value = next
+      this.alternativeVersionId += 1
+      for (const listener of this.listeners) listener()
+    },
+    setValueWithVersion(next, nextVersionId) {
+      this.value = next
+      this.alternativeVersionId = nextVersionId
       for (const listener of this.listeners) listener()
     },
     getValueLength() { return this.value.length },
@@ -774,14 +782,17 @@ async function testCodeEditorSaveConflict(tmpDir) {
     function SaveAsShellHarness() {
       const currentFile = useEditorStore((state) => state.currentFile)
       const setIsDirty = useEditorStore((state) => state.setIsDirty)
-      const handleDirty = () => {
+      const handleDirtyChange = (dirty) => {
         if (!currentFile) return
         shellTabs = shellTabs.map((tab) => (
-          tab.path === currentFile ? { ...tab, dirty: true } : tab
+          tab.path === currentFile ? { ...tab, dirty } : tab
         ))
         if (useEditorStore.getState().currentFile === currentFile) {
-          setIsDirty(true)
+          setIsDirty(dirty)
         }
+      }
+      const handleDirty = () => {
+        handleDirtyChange(true)
       }
       const handleSaveSuccess = (savedPath) => {
         if (savedPath && currentFile && savedPath !== currentFile) {
@@ -805,6 +816,7 @@ async function testCodeEditorSaveConflict(tmpDir) {
         filePath: currentFile,
         onReady: () => { codeReadyCount += 1 },
         onDirty: handleDirty,
+        onDirtyChange: handleDirtyChange,
         onSaveSuccess: handleSaveSuccess,
         onRegisterSave: (fn) => { registeredSave = fn },
       })
@@ -908,6 +920,59 @@ async function testCodeEditorSaveConflict(tmpDir) {
     assert.equal(useEditorStore.getState().currentFile, saveAsTargetClean)
     assert.equal(useEditorStore.getState().isDirty, false)
     assert.equal(shellTabs[0].dirty, false)
+
+    // Case 13 (NEW-07): Concurrent forward rollback during saveCurrent restores identical
+    // savedValue while advancing alternativeVersionId. Saving must anchor to the live
+    // alternativeVersionId so a later edit + undo back to saved text clears dirty = false.
+    const savedSnapshotText = 'export const a = 4 // concurrent-rollback\n'
+    await act(async () => {
+      cleanModel.setValue(savedSnapshotText)
+      await flushTicks(2)
+    })
+    assert.equal(shellTabs[0].dirty, true)
+    assert.equal(useEditorStore.getState().isDirty, true)
+
+    let releaseConcurrentSave = null
+    let concurrentSaveStarted = null
+    const concurrentSaveStartedPromise = new Promise((resolve) => { concurrentSaveStarted = resolve })
+    desktopApi.documents.saveText = async (p, content) => {
+      if (p === saveAsTargetClean) {
+        concurrentSaveStarted()
+        await new Promise((resolve) => { releaseConcurrentSave = resolve })
+      }
+      fs.writeFileSync(p, content, 'utf8')
+      return { success: true }
+    }
+    const savePromise = registeredSave()
+    await concurrentSaveStartedPromise
+    // Simulate concurrent AI batch mutating then forward-rolling back to identical text
+    // (advancing alternativeVersionId while leaving text === savedSnapshotText).
+    await act(async () => {
+      cleanModel.setValue('export const a = 999 // temp\n')
+      cleanModel.setValue(savedSnapshotText)
+      await flushTicks(2)
+    })
+    const liveSavedVersionId = cleanModel.getAlternativeVersionId()
+    releaseConcurrentSave()
+    await act(async () => {
+      await savePromise
+      await flushTicks(6)
+    })
+    assert.equal(shellTabs[0].dirty, false, 'Save completing with matching text must clear tab dirty')
+    assert.equal(useEditorStore.getState().isDirty, false, 'Save completing with matching text must clear store dirty')
+
+    // User makes a new edit (-> dirty = true), then undoes back to liveSavedVersionId (-> dirty = false).
+    await act(async () => {
+      cleanModel.setValue('export const a = 5 // user-edit\n')
+      await flushTicks(2)
+    })
+    assert.equal(shellTabs[0].dirty, true)
+    await act(async () => {
+      cleanModel.setValueWithVersion(savedSnapshotText, liveSavedVersionId)
+      await flushTicks(2)
+    })
+    assert.equal(shellTabs[0].dirty, false, 'Undoing back to saved text after concurrent forward rollback must clear dirty')
+    assert.equal(useEditorStore.getState().isDirty, false, 'Store isDirty must clear after undo back to live saved version')
 
     await act(async () => { saveAsRoot.unmount() })
     forgetFileGrant(saveAsSource)

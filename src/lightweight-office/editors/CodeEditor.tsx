@@ -340,7 +340,7 @@ export function CodeEditor({
           return
         }
         baselineStatRef.current = nextBaseline
-        savedAlternativeVersionIdRef.current = savedVersionId
+        savedAlternativeVersionIdRef.current = readMonacoAlternativeVersionId(model) ?? savedVersionId
         if (isSaveAs) {
           onSaveSuccess(writePath)
           setCurrentFile(writePath, baseName(writePath))
@@ -405,17 +405,18 @@ export function CodeEditor({
             return
           }
           baselineStatRef.current = nextBaseline
-          savedAlternativeVersionIdRef.current = savedVersionId
+          savedAlternativeVersionIdRef.current = readMonacoAlternativeVersionId(model) ?? savedVersionId
           onSaveSuccess(writePath)
           setCurrentFile(writePath, baseName(writePath))
           return
         }
         baselineStatRef.current = nextBaseline
-        savedAlternativeVersionIdRef.current = savedVersionId
         if (modelRef.current !== model || model.getValue() !== savedValue) {
+          savedAlternativeVersionIdRef.current = savedVersionId
           onDirtyRef.current()
           return
         }
+        savedAlternativeVersionIdRef.current = readMonacoAlternativeVersionId(model) ?? savedVersionId
         onSaveSuccess()
       } catch (error) {
         if (error instanceof Error && error.message === t('errors.cancelled')) {
