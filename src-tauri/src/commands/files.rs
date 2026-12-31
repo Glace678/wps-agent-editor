@@ -1285,6 +1285,7 @@ struct RestoreHistoryRequest<'a> {
     path: &'a str,
     grant_id: &'a str,
     version_id: &'a str,
+    expected_baseline: Option<crate::commands::documents::SaveBaseline>,
 }
 
 async fn restore_file_history_for_owner_with_notifier(
@@ -1312,6 +1313,7 @@ async fn restore_file_history_for_owner_with_notifier(
     if is_open_elsewhere(&file) {
         return Ok(FileOperationResult::failure(FILE_OPEN_ERROR_CODE));
     }
+    crate::commands::documents::verify_save_baseline(&file, request.expected_baseline, false)?;
     let outcome = files.history.restore(&file, request.version_id).await?;
     if outcome.restored {
         crate::documents::converter::evict_prepare_cache_path(&file);
@@ -1352,6 +1354,7 @@ async fn restore_file_history_for_owner(
             path,
             grant_id,
             version_id,
+            expected_baseline: None,
         },
         files,
         agent_runtime,
@@ -1366,6 +1369,7 @@ pub async fn files_history_restore(
     path: String,
     grant_id: String,
     version_id: String,
+    expected_baseline: Option<crate::commands::documents::SaveBaseline>,
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<FileOperationResult> {
@@ -1376,6 +1380,7 @@ pub async fn files_history_restore(
             path: &path,
             grant_id: &grant_id,
             version_id: &version_id,
+            expected_baseline,
         },
         &state.files,
         &state.agent_runtime,
@@ -4987,6 +4992,7 @@ mod tests {
                     path: &path_w1,
                     grant_id: &grant_id_w1,
                     version_id: &version_for_task,
+                    expected_baseline: None,
                 },
                 &state_for_task.files,
                 &state_for_task.agent_runtime,
@@ -5029,6 +5035,7 @@ mod tests {
                 path: &grant_w1.path,
                 grant_id: &grant_w1.grant_id,
                 version_id: &v1_id,
+                expected_baseline: None,
             },
             &state.files,
             &state.agent_runtime,
@@ -5049,5 +5056,98 @@ mod tests {
             &[canonical],
             "successful history restore must invoke peer notification with canonical path"
         );
+    }
+
+    #[tokio::test]
+    async fn files_history_restore_rejects_external_modification_with_file_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let target_file = workspace.join("restore-baseline.txt");
+        std::fs::write(&target_file, b"v1-original").unwrap();
+        let canonical = std::fs::canonicalize(&target_file).unwrap();
+
+        let state = AppState::for_test(dir.path().join("data"), dir.path().join("home")).unwrap();
+        assert!(state
+            .files
+            .history
+            .snapshot(&canonical, true)
+            .await
+            .unwrap());
+        let v1_id = state
+            .files
+            .history
+            .list(&canonical)
+            .await
+            .unwrap()
+            .remove(0)
+            .id;
+
+        std::fs::write(&canonical, b"v2-baseline").unwrap();
+        let meta_before = std::fs::metadata(&canonical).unwrap();
+        let stale_baseline = crate::commands::documents::SaveBaseline {
+            modified_at_ms: crate::files::operations::system_time_ms(meta_before.modified().ok()),
+            size: meta_before.len(),
+        };
+
+        let grant = state
+            .files
+            .access
+            .grant_existing("window-1", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+
+        // Simulate an external modification after the baseline was captured.
+        std::fs::write(&canonical, b"v3-external-modification-longer").unwrap();
+
+        let conflict_err = restore_file_history_for_owner_with_notifier(
+            RestoreHistoryRequest {
+                owner: "window-1",
+                path: &grant.path,
+                grant_id: &grant.grant_id,
+                version_id: &v1_id,
+                expected_baseline: Some(stale_baseline),
+            },
+            &state.files,
+            &state.agent_runtime,
+            |_| false,
+            |_| {},
+        )
+        .await
+        .expect_err("restore with stale baseline after external edit must return FILE_CONFLICT");
+
+        assert_eq!(conflict_err.code, crate::error::codes::FILE_CONFLICT);
+        assert!(
+            conflict_err.details.is_some(),
+            "FILE_CONFLICT error must include latest stat details"
+        );
+        assert_eq!(
+            std::fs::read(&canonical).unwrap(),
+            b"v3-external-modification-longer",
+            "conflicted restore must not overwrite externally modified file"
+        );
+
+        // Retrying with the refreshed baseline succeeds and restores v1-original.
+        let meta_current = std::fs::metadata(&canonical).unwrap();
+        let current_baseline = crate::commands::documents::SaveBaseline {
+            modified_at_ms: crate::files::operations::system_time_ms(meta_current.modified().ok()),
+            size: meta_current.len(),
+        };
+        let restored = restore_file_history_for_owner_with_notifier(
+            RestoreHistoryRequest {
+                owner: "window-1",
+                path: &grant.path,
+                grant_id: &grant.grant_id,
+                version_id: &v1_id,
+                expected_baseline: Some(current_baseline),
+            },
+            &state.files,
+            &state.agent_runtime,
+            |_| false,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(restored.success);
+        assert_eq!(std::fs::read(&canonical).unwrap(), b"v1-original");
     }
 }

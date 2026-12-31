@@ -322,7 +322,7 @@ pub struct SaveBaseline {
     pub size: u64,
 }
 
-fn verify_save_baseline(
+pub(crate) fn verify_save_baseline(
     path: &Path,
     expected_baseline: Option<SaveBaseline>,
     force_overwrite: bool,
