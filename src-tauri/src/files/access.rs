@@ -116,6 +116,10 @@ struct AccessRegistryState {
     live_expiring: usize,
     /// Monotonically increasing sequence number for lazy generational LRU.
     touch_seq: u64,
+    /// Window labels whose grants have been revoked on window destruction.
+    /// Blocks late async grant writes (e.g., dialogs resolving after close)
+    /// until the label is explicitly reactivated via `clear_revoked_owner`.
+    revoked_owners: HashSet<String>,
 }
 
 impl AccessRegistryState {
@@ -831,10 +835,19 @@ impl AccessRegistry {
         let _ = self.revoke_owner_and_collect_unshared(owner);
     }
 
+    /// Clears the revoked-owner fence for `owner` when a newly created window
+    /// activates or reuses that label.
+    pub fn clear_revoked_owner(&self, owner: &str) {
+        if let Ok(mut state) = self.state.write() {
+            state.revoked_owners.remove(owner);
+        }
+    }
+
     pub fn revoke_owner_and_collect_unshared(&self, owner: &str) -> (Vec<PathBuf>, bool) {
         let Ok(mut state) = self.state.write() else {
             return (Vec::new(), false);
         };
+        state.revoked_owners.insert(owner.to_owned());
         let mut revoked_paths: HashMap<String, PathBuf> = HashMap::new();
         let ids: Vec<String> = state
             .grants
@@ -1126,6 +1139,12 @@ impl AccessRegistry {
         expires_at: Option<Instant>,
     ) -> AppResult<GrantedPath> {
         validate_owner(owner)?;
+        if state.revoked_owners.contains(owner) {
+            return Err(app_error(
+                codes::UNAVAILABLE,
+                "Cannot grant file access to a revoked window",
+            ));
+        }
         state.sweep_expired(now);
 
         let canonical_key = path_key(&path);
@@ -2976,5 +2995,71 @@ mod tests {
                 .code,
             codes::ACCESS_DENIED
         );
+    }
+
+    #[test]
+    fn revoked_owner_blocks_late_grants_until_cleared() {
+        let dir = temp_dir();
+        let file_path = dir.path().join("late-dialog.txt");
+        let save_path = dir.path().join("late-save.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+
+        let access = AccessRegistry::default();
+        let initial = access
+            .grant_existing("main", &file_path, true, GrantSource::Dialog)
+            .unwrap();
+        assert_eq!(access.owner_grant_count("main"), 1);
+
+        let (unshared, has_remaining) = access.revoke_owner_and_collect_unshared("main");
+        assert_eq!(unshared.len(), 1);
+        assert!(!has_remaining);
+        assert_eq!(access.owner_grant_count("main"), 0);
+        assert!(access
+            .resolve("main", &initial.path, &initial.grant_id, false, Some(false))
+            .is_err());
+
+        // Late async dialog / save target grant for the revoked window must be rejected.
+        let late_err = access
+            .grant_existing("main", &file_path, true, GrantSource::Dialog)
+            .unwrap_err();
+        assert_eq!(late_err.code, codes::UNAVAILABLE);
+        let save_err = access.grant_save_target("main", &save_path).unwrap_err();
+        assert_eq!(save_err.code, codes::UNAVAILABLE);
+        assert_eq!(access.owner_grant_count("main"), 0);
+
+        // No zombie grants exist, so has_remaining_grants remains false.
+        let (_, has_remaining_after_late) = access.revoke_owner_and_collect_unshared("main");
+        assert!(!has_remaining_after_late);
+
+        // Another live window can still grant and derive fails when target is revoked.
+        let other_grant = access
+            .grant_existing("document-2", &file_path, true, GrantSource::Dialog)
+            .unwrap();
+        let derive_err = access
+            .derive_for_owner(
+                "document-2",
+                "main",
+                &other_grant.path,
+                &other_grant.grant_id,
+                GrantSource::Startup,
+            )
+            .unwrap_err();
+        assert_eq!(derive_err.code, codes::UNAVAILABLE);
+
+        // Recreating a window with the same label clears the fence and allows new grants.
+        access.clear_revoked_owner("main");
+        let reopened = access
+            .grant_existing("main", &file_path, true, GrantSource::Dialog)
+            .unwrap();
+        assert_eq!(access.owner_grant_count("main"), 1);
+        assert!(access
+            .resolve(
+                "main",
+                &reopened.path,
+                &reopened.grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
     }
 }

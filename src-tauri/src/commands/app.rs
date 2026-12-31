@@ -624,7 +624,7 @@ pub(crate) fn create_document_window_with_label(
     label: &str,
     source_window: Option<&WebviewWindow>,
 ) -> AppResult<WebviewWindow> {
-    create_window_guarded(
+    let window = create_window_guarded(
         &state.window_guard,
         label,
         || {
@@ -646,7 +646,9 @@ pub(crate) fn create_document_window_with_label(
         |window_label| {
             state.revoke_window(window_label);
         },
-    )
+    )?;
+    state.register_window_label(label);
+    Ok(window)
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
