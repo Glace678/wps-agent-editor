@@ -594,6 +594,119 @@ async function test50kBorderViewportSpatialIndex(): Promise<void> {
   }
 }
 
+async function testCrossViewportRangeBorderClipping(): Promise<void> {
+  const rowCount = 105
+  const colCount = 12
+  const data = Array.from({ length: rowCount }, () =>
+    Array.from({ length: colCount }, () => ({ v: 'v', m: 'v' })),
+  )
+
+  for (const [label, core] of [['ESM', coreEsm], ['CJS', coreCjs]] as const) {
+    const makeCtx = (borderType: string, color = '#112233') => {
+      const ctx = core.defaultContext()
+      ctx.currentSheetId = 'vp-clip'
+      ctx.config = {
+        borderInfo: [
+          {
+            rangeType: 'range',
+            borderType,
+            style: 1,
+            color,
+            range: [{ row: [0, 100], column: [0, 5] }],
+          },
+        ],
+      }
+      ctx.luckysheetfile = [
+        {
+          id: 'vp-clip',
+          name: 'ViewportClip',
+          status: 1,
+          order: 0,
+          data,
+          config: ctx.config,
+        },
+      ]
+      return ctx
+    }
+
+    // 1. border-outside clipped vertically to rows 20..50: no phantom top/bottom edges at viewport boundary
+    const outsideCtx = makeCtx('border-outside')
+    const outsideMid = core.getBorderInfoComputeRange(outsideCtx, 20, 50, 0, 10)
+    for (let c = 0; c <= 5; c += 1) {
+      assert.equal(outsideMid[`20_${c}`]?.t, undefined, `${label}: border-outside must not draw phantom top at row 20 col ${c}`)
+      assert.equal(outsideMid[`50_${c}`]?.b, undefined, `${label}: border-outside must not draw phantom bottom at row 50 col ${c}`)
+    }
+    assert.equal(outsideMid['20_0']?.l?.color, '#112233', `${label}: real left edge preserved at row 20`)
+    assert.equal(outsideMid['35_0']?.l?.color, '#112233', `${label}: real left edge preserved at row 35`)
+    assert.equal(outsideMid['50_0']?.l?.color, '#112233', `${label}: real left edge preserved at row 50`)
+    assert.equal(outsideMid['20_5']?.r?.color, '#112233', `${label}: real right edge preserved at row 20`)
+    assert.equal(outsideMid['50_5']?.r?.color, '#112233', `${label}: real right edge preserved at row 50`)
+    assert.equal(outsideMid['35_2'], undefined, `${label}: interior cell has no outside border`)
+
+    // When viewport includes true top (row 0) or true bottom (row 100), real edges are drawn
+    const outsideTop = core.getBorderInfoComputeRange(outsideCtx, 0, 30, 0, 10)
+    assert.equal(outsideTop['0_2']?.t?.color, '#112233', `${label}: true top edge drawn at row 0`)
+    assert.equal(outsideTop['30_2']?.b, undefined, `${label}: no phantom bottom edge at row 30`)
+    const outsideBot = core.getBorderInfoComputeRange(outsideCtx, 80, 100, 0, 10)
+    assert.equal(outsideBot['100_2']?.b?.color, '#112233', `${label}: true bottom edge drawn at row 100`)
+    assert.equal(outsideBot['80_2']?.t, undefined, `${label}: no phantom top edge at row 80`)
+
+    // 2. border-top & border-bottom outside viewport emit zero phantom borders
+    const topCtx = makeCtx('border-top')
+    const topMid = core.getBorderInfoComputeRange(topCtx, 20, 50, 0, 10)
+    assert.equal(Object.keys(topMid).length, 0, `${label}: border-top outside viewport must emit no borders`)
+    const topVis = core.getBorderInfoComputeRange(topCtx, 0, 10, 2, 4)
+    assert.equal(topVis['0_2']?.t?.color, '#112233', `${label}: border-top draws on visible col segment`)
+    assert.equal(topVis['0_4']?.t?.color, '#112233', `${label}: border-top draws on visible col segment end`)
+    assert.equal(topVis['0_1'], undefined, `${label}: border-top excludes cols outside viewport`)
+
+    const botCtx = makeCtx('border-bottom')
+    const botMid = core.getBorderInfoComputeRange(botCtx, 20, 50, 0, 10)
+    assert.equal(Object.keys(botMid).length, 0, `${label}: border-bottom outside viewport must emit no borders`)
+    const botVis = core.getBorderInfoComputeRange(botCtx, 90, 100, 1, 3)
+    assert.equal(botVis['100_1']?.b?.color, '#112233', `${label}: border-bottom draws on visible col segment`)
+    assert.equal(botVis['100_3']?.b?.color, '#112233', `${label}: border-bottom draws on visible col segment end`)
+
+    // 3. border-left & border-right respect original column boundaries
+    const leftCtx = makeCtx('border-left')
+    const leftHidden = core.getBorderInfoComputeRange(leftCtx, 20, 50, 2, 8)
+    assert.equal(Object.keys(leftHidden).length, 0, `${label}: border-left outside viewport cols must emit no phantom borders`)
+    const leftVis = core.getBorderInfoComputeRange(leftCtx, 20, 50, 0, 4)
+    assert.equal(leftVis['20_0']?.l?.color, '#112233', `${label}: border-left draws on col 0 in visible rows`)
+    assert.equal(leftVis['50_0']?.l?.color, '#112233', `${label}: border-left draws on col 0 at row 50`)
+
+    const rightCtx = makeCtx('border-right')
+    const rightHidden = core.getBorderInfoComputeRange(rightCtx, 20, 50, 0, 3)
+    assert.equal(Object.keys(rightHidden).length, 0, `${label}: border-right outside viewport cols must emit no phantom borders`)
+    const rightVis = core.getBorderInfoComputeRange(rightCtx, 20, 50, 3, 8)
+    assert.equal(rightVis['20_5']?.r?.color, '#112233', `${label}: border-right draws on col 5 in visible rows`)
+    assert.equal(rightVis['50_5']?.r?.color, '#112233', `${label}: border-right draws on col 5 at row 50`)
+
+    // 4. border-inside uses original bounds so row 20 keeps top inner border and row 50 keeps bottom inner border
+    const insideCtx = makeCtx('border-inside')
+    const insideMid = core.getBorderInfoComputeRange(insideCtx, 20, 50, 0, 5)
+    assert.equal(insideMid['20_0']?.t?.color, '#112233', `${label}: border-inside row 20 keeps interior top border`)
+    assert.equal(insideMid['20_0']?.b?.color, '#112233', `${label}: border-inside row 20 keeps interior bottom border`)
+    assert.equal(insideMid['20_0']?.l, undefined, `${label}: border-inside col 0 omits outer left border`)
+    assert.equal(insideMid['20_0']?.r?.color, '#112233', `${label}: border-inside col 0 keeps interior right border`)
+    assert.equal(insideMid['50_5']?.t?.color, '#112233', `${label}: border-inside row 50 keeps interior top border`)
+    assert.equal(insideMid['50_5']?.b?.color, '#112233', `${label}: border-inside row 50 keeps interior bottom border`)
+    assert.equal(insideMid['50_5']?.l?.color, '#112233', `${label}: border-inside col 5 keeps interior left border`)
+    assert.equal(insideMid['50_5']?.r, undefined, `${label}: border-inside col 5 omits outer right border`)
+
+    // 5. border-horizontal & border-vertical keep interior lines at viewport edges
+    const horizCtx = makeCtx('border-horizontal')
+    const horizMid = core.getBorderInfoComputeRange(horizCtx, 20, 50, 0, 5)
+    assert.equal(horizMid['20_2']?.t?.color, '#112233', `${label}: border-horizontal row 20 keeps interior top`)
+    assert.equal(horizMid['50_2']?.b?.color, '#112233', `${label}: border-horizontal row 50 keeps interior bottom`)
+
+    const vertCtx = makeCtx('border-vertical')
+    const vertMid = core.getBorderInfoComputeRange(vertCtx, 20, 50, 1, 4)
+    assert.equal(vertMid['30_1']?.l?.color, '#112233', `${label}: border-vertical col 1 keeps interior left`)
+    assert.equal(vertMid['30_4']?.r?.color, '#112233', `${label}: border-vertical col 4 keeps interior right`)
+  }
+}
+
 async function main(): Promise<void> {
   await testAllBorderTypesInPrintAndExport()
   await testBorderNoneNeighborEdgeClearing()
@@ -603,6 +716,7 @@ async function main(): Promise<void> {
   await test10001x31RangeClampingPrintAndExport()
   await testWholeRowBordersExport()
   await test50kBorderViewportSpatialIndex()
+  await testCrossViewportRangeBorderClipping()
   console.log('excel range border bounds: ok')
 }
 
