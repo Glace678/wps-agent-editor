@@ -64,6 +64,7 @@
     "test:open-tab-mutation-guard": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-open-tab-mutation-guard.ts",
     "test:desktop-channel": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-desktop-channel-contract.ts",
     "test:desktop:perf": "node scripts/desktop-perf/run-desktop-perf.mjs",
+    "test:desktop:perf:stats": "node scripts/test-desktop-perf-stats.mjs",
     "test:provider-contract": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-provider-desktop-contract.ts",
     "test:word-color-picker": "node scripts/test-word-color-picker.mjs",
     "test:word-toolbar-i18n": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-word-toolbar-i18n.ts",

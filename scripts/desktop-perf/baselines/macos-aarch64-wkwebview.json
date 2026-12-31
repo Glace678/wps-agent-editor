@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 2,
+  "platformKey": "macos-aarch64-wkwebview",
+  "platform": "darwin",
+  "arch": "arm64",
+  "displayBackend": "native-desktop",
+  "webviewEngine": "wkwebview",
+  "recordedAt": null,
+  "profiles": {
+    "debug": {
+      "status": "unverified",
+      "sampleCount": 0,
+      "discardedWarmups": 1,
+      "notes": "macOS WKWebView debug baseline is unverified and pending real Apple Silicon runner collection. Fabricating or cross-comparing Linux baselines is strictly forbidden.",
+      "metrics": {}
+    },
+    "release": {
+      "status": "unverified",
+      "sampleCount": 0,
+      "discardedWarmups": 1,
+      "notes": "macOS WKWebView release baseline is unverified and pending real Apple Silicon runner collection. Fabricating or cross-comparing Linux baselines is strictly forbidden.",
+      "metrics": {}
+    }
+  }
+}

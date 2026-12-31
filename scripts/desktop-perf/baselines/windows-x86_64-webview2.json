@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 2,
+  "platformKey": "windows-x86_64-webview2",
+  "platform": "win32",
+  "arch": "x64",
+  "displayBackend": "native-desktop",
+  "webviewEngine": "webview2",
+  "recordedAt": null,
+  "profiles": {
+    "debug": {
+      "status": "unverified",
+      "sampleCount": 0,
+      "discardedWarmups": 1,
+      "notes": "Windows WebView2 debug baseline is unverified and pending real Windows runner collection. Fabricating or cross-comparing Linux baselines is strictly forbidden.",
+      "metrics": {}
+    },
+    "release": {
+      "status": "unverified",
+      "sampleCount": 0,
+      "discardedWarmups": 1,
+      "notes": "Windows WebView2 release baseline is unverified and pending real Windows runner collection. Fabricating or cross-comparing Linux baselines is strictly forbidden.",
+      "metrics": {}
+    }
+  }
+}

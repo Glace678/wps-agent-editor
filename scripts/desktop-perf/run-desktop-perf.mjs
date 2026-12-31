@@ -1,6 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process'
 import {
-  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -9,15 +7,24 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath } from 'node:url'
+import {
+  bootstrapWarmCorpusGrants,
+  createWebDriverSession,
+  loadTauriPerfConfig,
+  probeColdBootReadiness,
+  resolveRendererServerConfig,
+  runWarmFixtureRoundtrip,
+  startDebugRendererServer,
+} from './lib/container-session.mjs'
 import { generateDesktopPerfFixtures } from './lib/fixtures.mjs'
 import { createProcessTreeMonitor } from './lib/process-tree.mjs'
 import {
   collectWithNoiseRetry,
+  computeRobustStats,
   DEFAULT_SAMPLE_COUNT,
   evaluateMetricRegression,
   formatRegressionFailureReport,
@@ -34,7 +41,18 @@ const baselinesDir = path.join(scriptDir, 'baselines')
 const VALID_MODES = Object.freeze(['all', 'cold', 'warm', 'fixtures-only', 'check-report'])
 const DEFAULT_WARMUP_COUNT = 1
 const DEFAULT_BOOT_TIMEOUT_MS = 25_000
-const DEFAULT_SETTLE_DELAY_MS = 1_500
+const WARM_FIXTURE_KEYS = Object.freeze(['txt', 'docx', 'xlsx'])
+const APP_PROCESS_NAME = 'office-agentic'
+
+export const REQUIRED_METRIC_KEYS = Object.freeze([
+  'coldBoot.firstIndexHtmlMs',
+  'coldBoot.firstWebKitWebProcessMs',
+  'coldBoot.firstInteractiveMs',
+  'coldBoot.peakVmHwmMiB',
+  'warmOpenSave.warmOpenMs',
+  'warmOpenSave.warmSaveMs',
+  'warmOpenSave.open2MiBTextVmHwmMiB',
+])
 
 export function resolvePlatformDescriptor(platformOverride, nodePlatform = process.platform, nodeArch = process.arch) {
   if (platformOverride) {
@@ -76,10 +94,14 @@ export function parseCliArgs(argv) {
     samples: DEFAULT_SAMPLE_COUNT,
     warmup: DEFAULT_WARMUP_COUNT,
     fixturesDir: path.join(os.tmpdir(), 'wae-desktop-perf-fixtures'),
+    rendererDir: '',
     baselinePath: null,
     reportPath: null,
     bootTimeoutMs: DEFAULT_BOOT_TIMEOUT_MS,
-    settleDelayMs: DEFAULT_SETTLE_DELAY_MS,
+    headless: process.platform === 'linux',
+    strictBaseline: false,
+    allowUnverifiedBaseline: false,
+    help: false,
   }
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -106,6 +128,9 @@ export function parseCliArgs(argv) {
     } else if (arg === '--fixtures-dir' && next) {
       options.fixturesDir = path.resolve(next)
       index += 1
+    } else if (arg === '--renderer-dir' && next) {
+      options.rendererDir = path.resolve(next)
+      index += 1
     } else if (arg === '--baseline' && next) {
       options.baselinePath = path.resolve(next)
       index += 1
@@ -115,9 +140,14 @@ export function parseCliArgs(argv) {
     } else if (arg === '--boot-timeout-ms' && next) {
       options.bootTimeoutMs = Number.parseInt(next, 10)
       index += 1
-    } else if (arg === '--settle-delay-ms' && next) {
-      options.settleDelayMs = Number.parseInt(next, 10)
-      index += 1
+    } else if (arg === '--headless') {
+      options.headless = true
+    } else if (arg === '--no-headless') {
+      options.headless = false
+    } else if (arg === '--strict-baseline') {
+      options.strictBaseline = true
+    } else if (arg === '--allow-unverified-baseline') {
+      options.allowUnverifiedBaseline = true
     } else if (arg === '--help' || arg === '-h') {
       options.help = true
     } else {
@@ -136,6 +166,9 @@ export function parseCliArgs(argv) {
   }
   if (!Number.isInteger(options.warmup) || options.warmup < 1) {
     throw new Error(`--warmup must be an integer >= 1 (received ${String(options.warmup)})`)
+  }
+  if (!Number.isInteger(options.bootTimeoutMs) || options.bootTimeoutMs < 1_000) {
+    throw new Error(`--boot-timeout-ms must be an integer >= 1000 (received ${String(options.bootTimeoutMs)})`)
   }
 
   return options
@@ -165,6 +198,8 @@ export function createIsolatedUserEnv(baseEnv, sandboxRoot, platform = process.p
     env.USERPROFILE = homeDir
   } else {
     env.HOME = homeDir
+    env.NO_AT_BRIDGE = '1'
+    env.WEBKIT_DISABLE_COMPOSITING_MODE = '1'
   }
   return env
 }
@@ -174,209 +209,297 @@ function resolveDefaultBinaryPath(buildProfile, platform = process.platform) {
   return path.join(repoRoot, 'src-tauri', 'target', buildProfile, executableName)
 }
 
-function hasXvfbRun() {
-  const probe = spawnSync('which', ['xvfb-run'], { encoding: 'utf8' })
-  return probe.status === 0
+function resolveAppDataV2Dir(sandboxRoot, identifier, platform = process.platform) {
+  if (platform === 'win32') {
+    return path.join(sandboxRoot, 'xdg-config', identifier, 'v2')
+  }
+  if (platform === 'darwin') {
+    return path.join(sandboxRoot, 'user-root', 'Library', 'Application Support', identifier, 'v2')
+  }
+  return path.join(sandboxRoot, 'xdg-data', identifier, 'v2')
 }
 
-function spawnDesktopContainer(binaryPath, args, env, platform = process.platform) {
-  const shouldWrapXvfb = platform === 'linux' && !env.DISPLAY && hasXvfbRun()
-  if (shouldWrapXvfb) {
-    return spawn('xvfb-run', ['-a', '--server-args=-screen 0 1400x900x24', binaryPath, ...args], {
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-  }
-  return spawn(binaryPath, args, {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true,
-  })
-}
-
-async function stopProcessSafely(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) {
-    return
-  }
-  try {
-    child.kill('SIGTERM')
-  } catch (error) {
-    if (!error || error.code !== 'ESRCH') {
-      throw error
-    }
-  }
-  await new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) {
-        try {
-          child.kill('SIGKILL')
-        } catch (killError) {
-          if (!killError || killError.code !== 'ESRCH') {
-            process.stderr.write(`Failed to SIGKILL child pid=${String(child.pid)}: ${String(killError)}\n`)
-          }
-        }
+function summarizeSampleSeries(seriesMap) {
+  const summary = {}
+  for (const [key, values] of Object.entries(seriesMap)) {
+    if (Array.isArray(values) && values.length >= MIN_SAMPLE_COUNT) {
+      const stats = computeRobustStats(values)
+      summary[key] = {
+        count: stats.count,
+        median: stats.median,
+        trimmedMean: stats.trimmedMean,
+        mad: stats.mad,
+        q1: stats.q1,
+        q3: stats.q3,
+        iqr: stats.iqr,
+        min: stats.min,
+        max: stats.max,
+        noisyRun: stats.noisyRun,
       }
-      resolve()
-    }, 3_000)
-    child.once('exit', () => {
-      clearTimeout(timer)
-      resolve()
-    })
-  })
-}
-
-async function startProbeRendererServer(rendererDir) {
-  const indexHtmlPath = path.join(rendererDir, 'index.html')
-  if (!existsSync(indexHtmlPath)) {
-    return null
-  }
-  let firstIndexHtmlTimestampMs = null
-  const server = createServer((req, res) => {
-    const requestUrl = req.url ?? '/'
-    const cleanPath = requestUrl.split('?')[0]
-    const relativePath = cleanPath === '/' ? 'index.html' : cleanPath.replace(/^\/+/, '')
-    if (relativePath === 'index.html' && firstIndexHtmlTimestampMs === null) {
-      firstIndexHtmlTimestampMs = performance.now()
     }
-    const resolvedPath = path.resolve(rendererDir, relativePath)
-    const rel = path.relative(rendererDir, resolvedPath)
-    if (rel.startsWith('..') || path.isAbsolute(rel) || !existsSync(resolvedPath) || !statSync(resolvedPath).isFile()) {
-      res.writeHead(404)
-      res.end('Not Found')
-      return
-    }
-    const content = readFileSync(resolvedPath)
-    res.writeHead(200)
-    res.end(content)
-  })
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const address = server.address()
-  return {
-    port: typeof address === 'object' && address ? address.port : 0,
-    getFirstIndexHtmlTimestampMs() {
-      return firstIndexHtmlTimestampMs
-    },
-    async close() {
-      await new Promise((resolve) => server.close(resolve))
-    },
   }
+  return summary
 }
 
 async function runSingleColdBootSample({
   binaryPath,
   bootTimeoutMs,
-  settleDelayMs,
-  rendererDir,
+  headless,
+  identifier,
+  webdriverBaseUrl = null,
 }) {
   const sandboxRoot = mkdtempSync(path.join(os.tmpdir(), 'wae-perf-cold-'))
-  const probeServer = await startProbeRendererServer(rendererDir)
-  let child = null
+  let session = null
+  let monitor = null
   try {
     const env = createIsolatedUserEnv(process.env, sandboxRoot)
     const startTimeMs = performance.now()
-    child = spawnDesktopContainer(binaryPath, [], env)
-    const monitor = createProcessTreeMonitor(child.pid, { startTimeMs, pollIntervalMs: 25 })
-    monitor.start()
+    session = await createWebDriverSession({
+      binaryPath,
+      appArgs: [],
+      env,
+      headless,
+      startupTimeoutMs: bootTimeoutMs,
+      webdriverBaseUrl,
+      repoRoot,
+    })
 
-    let firstIndexHtmlMs = null
-    let firstInteractiveMs = null
+    if (session.driverProcess && session.driverProcess.pid) {
+      monitor = createProcessTreeMonitor(session.driverProcess.pid, {
+        startTimeMs,
+        pollIntervalMs: 25,
+        appProcessName: APP_PROCESS_NAME,
+      })
+      monitor.start()
+    }
 
-    const waitDeadline = startTimeMs + bootTimeoutMs
-    while (performance.now() < waitDeadline) {
-      if (child.exitCode !== null || child.signalCode !== null) {
-        break
-      }
-      if (probeServer && firstIndexHtmlMs === null) {
-        const probeTs = probeServer.getFirstIndexHtmlTimestampMs()
-        if (probeTs !== null) {
-          firstIndexHtmlMs = probeTs - startTimeMs
+    const readiness = await probeColdBootReadiness(session, {
+      startTimeMs,
+      timeoutMs: bootTimeoutMs,
+    })
+
+    const memoryResult = monitor
+      ? monitor.stop()
+      : {
+          peakVmRssMiB: 0,
+          peakVmHwmMiB: 0,
+          firstWebKitWebProcessMs: null,
+          processBreakdown: [],
         }
-      }
-      const elapsed = performance.now() - startTimeMs
-      if (elapsed >= settleDelayMs && firstInteractiveMs === null) {
-        firstInteractiveMs = elapsed
-        break
-      }
-      await new Promise((resolve) => setTimeout(resolve, 25))
+
+    const trackedPids = memoryResult.processBreakdown.map((proc) => proc.pid)
+    const teardown = await session.close(trackedPids)
+    session = null
+    if (teardown.residualPids.length > 0) {
+      throw new Error(
+        `Cold-boot sample left residual orphan process(es): ${teardown.residualPids.join(', ')}`,
+      )
     }
 
-    const memoryResult = monitor.stop()
-    if (firstIndexHtmlMs === null) {
-      firstIndexHtmlMs = memoryResult.firstWebKitWebProcessMs ?? (performance.now() - startTimeMs)
-    }
-    if (firstInteractiveMs === null) {
-      firstInteractiveMs = performance.now() - startTimeMs
-    }
+    const appDataV2Dir = resolveAppDataV2Dir(sandboxRoot, identifier)
+    const v2Stats = statSync(appDataV2Dir, { throwIfNoEntry: false })
+    const firstWebKitWebProcessMs = memoryResult.firstWebKitWebProcessMs ?? readiness.firstIndexHtmlMs
 
     return {
-      firstWebKitWebProcessMs: memoryResult.firstWebKitWebProcessMs ?? firstIndexHtmlMs,
-      firstIndexHtmlMs,
-      firstInteractiveMs,
+      firstWebKitWebProcessMs,
+      firstIndexHtmlMs: readiness.firstIndexHtmlMs,
+      firstInteractiveMs: readiness.firstInteractiveMs,
       peakVmRssMiB: memoryResult.peakVmRssMiB,
       peakVmHwmMiB: memoryResult.peakVmHwmMiB,
       processBreakdown: memoryResult.processBreakdown,
+      backendProof: {
+        ...readiness.backendProof,
+        appDataV2DirExists: Boolean(v2Stats && v2Stats.isDirectory()),
+      },
+      teardown,
     }
   } finally {
-    await stopProcessSafely(child)
-    if (probeServer) {
-      await probeServer.close()
+    if (monitor) {
+      monitor.stop()
+    }
+    if (session) {
+      await session.close()
     }
     rmSync(sandboxRoot, { recursive: true, force: true })
   }
 }
 
-async function runSingleWarmOpenSaveSample({
+async function runWarmOpenSaveSuite({
   binaryPath,
-  sourceFixturePath,
-  workingRoot,
-  iterationIndex,
-  settleDelayMs,
-  sharedEnv,
+  bootTimeoutMs,
+  headless,
+  warmupCount,
+  sampleCount,
+  identifier,
+  webdriverBaseUrl = null,
 }) {
-  const workingCopyPath = path.join(workingRoot, `warm-copy-${iterationIndex}.txt`)
-  copyFileSync(sourceFixturePath, workingCopyPath)
+  const warmSandboxRoot = mkdtempSync(path.join(os.tmpdir(), 'wae-perf-warm-'))
+  const sharedEnv = createIsolatedUserEnv(process.env, warmSandboxRoot)
+  const corpusDirName = 'perf-corpus'
+  const corpusDir = path.join(warmSandboxRoot, 'user-root', corpusDirName)
+  const corpusManifest = generateDesktopPerfFixtures(corpusDir)
 
-  let child = null
+  let session = null
+  let monitor = null
   try {
-    const openStartMs = performance.now()
-    child = spawnDesktopContainer(binaryPath, [workingCopyPath], sharedEnv)
-    const monitor = createProcessTreeMonitor(child.pid, { startTimeMs: openStartMs, pollIntervalMs: 25 })
-    monitor.start()
+    const startTimeMs = performance.now()
+    session = await createWebDriverSession({
+      binaryPath,
+      appArgs: [],
+      env: sharedEnv,
+      headless,
+      startupTimeoutMs: bootTimeoutMs,
+      webdriverBaseUrl,
+      repoRoot,
+    })
 
-    await new Promise((resolve) => setTimeout(resolve, settleDelayMs))
-    const warmOpenMs = performance.now() - openStartMs
+    if (session.driverProcess && session.driverProcess.pid) {
+      monitor = createProcessTreeMonitor(session.driverProcess.pid, {
+        startTimeMs,
+        pollIntervalMs: 25,
+        appProcessName: APP_PROCESS_NAME,
+      })
+      monitor.start()
+    }
 
-    // Measure deterministic modify + atomic-style write roundtrip on the 2 MiB working copy.
-    const saveStartMs = performance.now()
-    const payload = readFileSync(workingCopyPath)
-    const updatedPayload = Buffer.concat([
-      payload,
-      Buffer.from(`\n[WAE-PERF-SAVE-MARKER-${iterationIndex}]\n`, 'utf8'),
-    ])
-    const tempWritePath = `${workingCopyPath}.tmp`
-    writeFileSync(tempWritePath, updatedPayload)
-    copyFileSync(tempWritePath, workingCopyPath)
-    rmSync(tempWritePath, { force: true })
-    const warmSaveMs = performance.now() - saveStartMs
+    await probeColdBootReadiness(session, {
+      startTimeMs,
+      timeoutMs: bootTimeoutMs,
+    })
 
-    const memoryResult = monitor.stop()
+    const grants = await bootstrapWarmCorpusGrants(session, { corpusDirName })
+    const fixtureEntries = {}
+    for (const fixtureKey of WARM_FIXTURE_KEYS) {
+      const fileName = corpusManifest.files[fixtureKey].fileName
+      const entry = grants.files[fileName]
+      if (!entry) {
+        throw new Error(`Rust IPC files_list did not expose fixture "${fileName}" under ${corpusDir}`)
+      }
+      fixtureEntries[fixtureKey] = entry
+    }
+
+    const executeWarmIteration = async (iterationIndex) => {
+      const perFormat = {}
+      for (const fixtureKey of WARM_FIXTURE_KEYS) {
+        perFormat[fixtureKey] = await runWarmFixtureRoundtrip(session, {
+          fixtureKey,
+          entry: fixtureEntries[fixtureKey],
+          iterationIndex,
+        })
+      }
+      const memorySnapshot = monitor
+        ? monitor.stop()
+        : {
+            peakVmRssMiB: 0,
+            peakVmHwmMiB: 0,
+            processBreakdown: [],
+          }
+      if (monitor) {
+        monitor.start()
+      }
+      return {
+        warmOpenMs: perFormat.txt.warmOpenMs,
+        warmSaveMs: perFormat.txt.warmSaveMs,
+        open2MiBTextVmRssMiB: memorySnapshot.peakVmRssMiB,
+        open2MiBTextVmHwmMiB: memorySnapshot.peakVmHwmMiB,
+        processBreakdown: memorySnapshot.processBreakdown,
+        byFormat: perFormat,
+      }
+    }
+
+    for (let warmupIdx = 0; warmupIdx < warmupCount; warmupIdx += 1) {
+      await executeWarmIteration(-(warmupIdx + 1))
+    }
+
+    const warmCollection = await collectWithNoiseRetry(
+      (sampleIndex) => executeWarmIteration(sampleIndex),
+      {
+        targetSamples: sampleCount,
+        extraSamplesOnNoise: NOISY_RUN_EXTRA_SAMPLES,
+        extractValues: (records) => records.map((item) => item.warmOpenMs),
+      },
+    )
+
+    const finalMemory = monitor
+      ? monitor.stop()
+      : {
+          peakVmRssMiB: 0,
+          peakVmHwmMiB: 0,
+          processBreakdown: [],
+        }
+    monitor = null
+
+    const trackedPids = finalMemory.processBreakdown.map((proc) => proc.pid)
+    const teardown = await session.close(trackedPids)
+    session = null
+    if (teardown.residualPids.length > 0) {
+      throw new Error(
+        `Warm open/save session left residual orphan process(es): ${teardown.residualPids.join(', ')}`,
+      )
+    }
+
+    const appDataV2Dir = resolveAppDataV2Dir(warmSandboxRoot, identifier)
+    const recentFilesPath = path.join(appDataV2Dir, 'recent-files.json')
+    const recentStats = statSync(recentFilesPath, { throwIfNoEntry: false })
+
+    const samples = {
+      warmOpenMs: warmCollection.records.map((item) => item.warmOpenMs),
+      warmSaveMs: warmCollection.records.map((item) => item.warmSaveMs),
+      open2MiBTextVmRssMiB: warmCollection.records.map((item) => item.open2MiBTextVmRssMiB),
+      open2MiBTextVmHwmMiB: warmCollection.records.map((item) => item.open2MiBTextVmHwmMiB),
+    }
+
+    const byFormat = {}
+    for (const fixtureKey of WARM_FIXTURE_KEYS) {
+      const formatSamples = {
+        warmOpenMs: warmCollection.records.map((item) => item.byFormat[fixtureKey].warmOpenMs),
+        warmSaveMs: warmCollection.records.map((item) => item.byFormat[fixtureKey].warmSaveMs),
+      }
+      byFormat[fixtureKey] = {
+        fileName: corpusManifest.files[fixtureKey].fileName,
+        samples: formatSamples,
+        summary: summarizeSampleSeries(formatSamples),
+        backendProofs: warmCollection.records.map((item) => item.byFormat[fixtureKey].backendProof),
+      }
+    }
+
     return {
-      warmOpenMs,
-      warmSaveMs,
-      open2MiBTextVmRssMiB: memoryResult.peakVmRssMiB,
-      open2MiBTextVmHwmMiB: memoryResult.peakVmHwmMiB,
-      processBreakdown: memoryResult.processBreakdown,
+      persistentSession: true,
+      discardedWarmups: warmupCount,
+      sampleCount: warmCollection.records.length,
+      noisyRun: warmCollection.noisyRun,
+      initialNoisyRun: warmCollection.initialNoisyRun,
+      extraSamplesAdded: warmCollection.extraSamplesAdded,
+      samples,
+      summary: summarizeSampleSeries(samples),
+      byFormat,
+      backendProof: {
+        recentFilesExists: Boolean(recentStats && recentStats.isFile()),
+        allSavesVerifiedDiskHashChange: warmCollection.records.every((record) => (
+          WARM_FIXTURE_KEYS.every((key) => record.byFormat[key].backendProof.hashChanged === true)
+        )),
+      },
+      teardown,
+      peakProcessBreakdown: selectPeakProcessBreakdown(warmCollection.records, 'open2MiBTextVmHwmMiB'),
     }
   } finally {
-    await stopProcessSafely(child)
-    rmSync(workingCopyPath, { force: true })
+    if (monitor) {
+      monitor.stop()
+    }
+    if (session) {
+      await session.close()
+    }
+    rmSync(warmSandboxRoot, { recursive: true, force: true })
   }
 }
 
-export function evaluateMeasurementReport(report, baseline, expectedDescriptor) {
+export function evaluateMeasurementReport(report, baseline, expectedDescriptor, options = {}) {
+  const strictBaseline = options.strictBaseline === true
   const profileBaseline = validateBaselineKeyMatch(baseline, expectedDescriptor)
   const metricConfigs = profileBaseline.metrics ?? {}
   const evaluations = []
+  const missingBaselineMetrics = []
+  const warnings = []
 
   const mappings = [
     {
@@ -424,10 +547,43 @@ export function evaluateMeasurementReport(report, baseline, expectedDescriptor) 
   ]
 
   for (const mapping of mappings) {
+    const hasSamples = Array.isArray(mapping.samples) && mapping.samples.length > 0
     const baselineMetric = metricConfigs[mapping.baselineKey]
-    if (!baselineMetric || !Array.isArray(mapping.samples) || mapping.samples.length === 0) {
+    const hasVerifiedBaseline = Boolean(
+      baselineMetric
+      && baselineMetric.status !== 'unverified'
+      && typeof baselineMetric.median === 'number'
+      && Number.isFinite(baselineMetric.median),
+    )
+
+    if (hasSamples && !hasVerifiedBaseline) {
+      const reason = baselineMetric ? 'unverified_baseline' : 'missing_baseline'
+      const observedStats = mapping.samples.length >= MIN_SAMPLE_COUNT
+        ? computeRobustStats(mapping.samples)
+        : null
+      const entry = {
+        metricName: mapping.baselineKey,
+        reason,
+        sampleCount: mapping.samples.length,
+        observedMedian: observedStats ? observedStats.median : null,
+        observedTrimmedMean: observedStats ? observedStats.trimmedMean : null,
+      }
+      missingBaselineMetrics.push(entry)
+      warnings.push(
+        `Metric "${mapping.baselineKey}" has ${mapping.samples.length} measured sample(s) but baseline entry is ${reason}; refusing to silently skip.`,
+      )
       continue
     }
+
+    if (!hasSamples) {
+      if (hasVerifiedBaseline) {
+        warnings.push(
+          `Baseline metric "${mapping.baselineKey}" was not present in the measurement report samples.`,
+        )
+      }
+      continue
+    }
+
     const evaluation = evaluateMetricRegression({
       metricName: mapping.baselineKey,
       metricKind: baselineMetric.kind ?? mapping.metricKind,
@@ -440,11 +596,24 @@ export function evaluateMeasurementReport(report, baseline, expectedDescriptor) 
   }
 
   const regressed = evaluations.filter((item) => item.regressed)
+  const failedStrictBaseline = strictBaseline && missingBaselineMetrics.length > 0
+  const passed = regressed.length === 0 && !failedStrictBaseline
+
+  let failureReport = formatRegressionFailureReport(evaluations)
+  if (failedStrictBaseline) {
+    const missingLines = missingBaselineMetrics.map(
+      (item) => `- ${item.metricName}: ${item.reason} (samples=${item.sampleCount}, observedMedian=${String(item.observedMedian)})`,
+    )
+    failureReport = `${failureReport}\nStrict baseline gate failed for ${missingBaselineMetrics.length} unconfigured/unverified metric(s):\n${missingLines.join('\n')}`
+  }
+
   return {
-    passed: regressed.length === 0,
+    passed,
     evaluations,
     regressedCount: regressed.length,
-    failureReport: formatRegressionFailureReport(evaluations),
+    missingBaselineMetrics,
+    warnings,
+    failureReport,
   }
 }
 
@@ -486,8 +655,13 @@ function printHelp() {
     '  --samples <n>                                      Sample count >= 3 (default: 5)',
     '  --warmup <n>                                       Discarded warmups for warm mode (default: 1)',
     '  --fixtures-dir <dir>                               Output directory for deterministic fixtures',
+    '  --renderer-dir <dir>                               Override out/renderer dir for debug profile',
     '  --baseline <path>                                  Override baseline JSON file',
     '  --report <path>                                    Write or read JSON measurement report',
+    '  --boot-timeout-ms <ms>                             Timeout per container readiness probe (default: 25000)',
+    '  --headless / --no-headless                         Enable or disable Linux dbus+xvfb wrapper',
+    '  --strict-baseline                                  Fail if any measured metric lacks a verified baseline',
+    '  --allow-unverified-baseline                        Record report without failing when profile baseline is unverified',
   ]
   console.log(lines.join('\n'))
 }
@@ -513,13 +687,23 @@ async function main() {
     }
     const report = JSON.parse(readFileSync(options.reportPath, 'utf8'))
     const { baseline } = loadBaselineFile(descriptor.platformKey, options.baselinePath)
-    const gateResult = evaluateMeasurementReport(report, baseline, {
-      platformKey: descriptor.platformKey,
-      platform: descriptor.platform,
-      arch: descriptor.arch,
-      buildProfile: options.buildProfile,
-    })
+    const gateResult = evaluateMeasurementReport(
+      report,
+      baseline,
+      {
+        platformKey: descriptor.platformKey,
+        platform: descriptor.platform,
+        arch: descriptor.arch,
+        buildProfile: options.buildProfile,
+      },
+      { strictBaseline: options.strictBaseline },
+    )
     console.log(JSON.stringify(gateResult, null, 2))
+    if (gateResult.warnings.length > 0) {
+      for (const warning of gateResult.warnings) {
+        console.warn(`[desktop-perf] WARNING: ${warning}`)
+      }
+    }
     if (!gateResult.passed) {
       console.error(gateResult.failureReport)
       process.exit(1)
@@ -534,121 +718,141 @@ async function main() {
     )
   }
 
+  const tauriConfig = loadTauriPerfConfig(repoRoot)
+  const rendererConfig = resolveRendererServerConfig({
+    buildProfile: options.buildProfile,
+    devUrl: tauriConfig.devUrl,
+    rendererDir: options.rendererDir,
+    repoRoot,
+  })
   const fixtures = generateDesktopPerfFixtures(options.fixturesDir)
-  const rendererDir = path.join(repoRoot, 'out', 'renderer')
+
   const report = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     platformKey: descriptor.platformKey,
     platform: descriptor.platform,
     arch: descriptor.arch,
     buildProfile: options.buildProfile,
     recordedAt: new Date().toISOString(),
+    rendererServerMode: rendererConfig.mode,
+    cspSha256: tauriConfig.cspSha256,
     fixtures,
     noisyRun: false,
     coldBoot: null,
     warmOpenSave: null,
   }
 
-  if (options.mode === 'all' || options.mode === 'cold') {
-    const coldCollection = await collectWithNoiseRetry(
-      () => runSingleColdBootSample({
-        binaryPath,
-        bootTimeoutMs: options.bootTimeoutMs,
-        settleDelayMs: options.settleDelayMs,
-        rendererDir,
-      }),
-      {
-        targetSamples: options.samples,
-        extraSamplesOnNoise: NOISY_RUN_EXTRA_SAMPLES,
-        extractValues: (records) => records.map((item) => item.firstIndexHtmlMs),
-      },
-    )
-    report.coldBoot = {
-      sampleCount: coldCollection.records.length,
-      noisyRun: coldCollection.noisyRun,
-      initialNoisyRun: coldCollection.initialNoisyRun,
-      extraSamplesAdded: coldCollection.extraSamplesAdded,
-      samples: {
+  let debugRendererServer = null
+  try {
+    if (rendererConfig.enabled) {
+      debugRendererServer = await startDebugRendererServer({
+        repoRoot,
+        devUrl: tauriConfig.devUrl,
+        expectedCsp: tauriConfig.csp,
+        rendererDir: options.rendererDir,
+      })
+    }
+
+    if (options.mode === 'all' || options.mode === 'cold') {
+      const coldCollection = await collectWithNoiseRetry(
+        () => runSingleColdBootSample({
+          binaryPath,
+          bootTimeoutMs: options.bootTimeoutMs,
+          headless: options.headless,
+          identifier: tauriConfig.identifier,
+        }),
+        {
+          targetSamples: options.samples,
+          extraSamplesOnNoise: NOISY_RUN_EXTRA_SAMPLES,
+          extractValues: (records) => records.map((item) => item.firstInteractiveMs),
+        },
+      )
+      const coldSamples = {
         firstWebKitWebProcessMs: coldCollection.records.map((item) => item.firstWebKitWebProcessMs),
         firstIndexHtmlMs: coldCollection.records.map((item) => item.firstIndexHtmlMs),
         firstInteractiveMs: coldCollection.records.map((item) => item.firstInteractiveMs),
         peakVmRssMiB: coldCollection.records.map((item) => item.peakVmRssMiB),
         peakVmHwmMiB: coldCollection.records.map((item) => item.peakVmHwmMiB),
-      },
-      peakProcessBreakdown: selectPeakProcessBreakdown(coldCollection.records, 'peakVmHwmMiB'),
-    }
-    if (coldCollection.noisyRun) {
-      report.noisyRun = true
-    }
-  }
-
-  if (options.mode === 'all' || options.mode === 'warm') {
-    const warmSandboxRoot = mkdtempSync(path.join(os.tmpdir(), 'wae-perf-warm-'))
-    const sharedEnv = createIsolatedUserEnv(process.env, warmSandboxRoot)
-    try {
-      for (let warmupIdx = 0; warmupIdx < options.warmup; warmupIdx += 1) {
-        await runSingleWarmOpenSaveSample({
-          binaryPath,
-          sourceFixturePath: fixtures.files.txt.path,
-          workingRoot: warmSandboxRoot,
-          iterationIndex: -(warmupIdx + 1),
-          settleDelayMs: options.settleDelayMs,
-          sharedEnv,
-        })
       }
-
-      const warmCollection = await collectWithNoiseRetry(
-        (sampleIndex) => runSingleWarmOpenSaveSample({
-          binaryPath,
-          sourceFixturePath: fixtures.files.txt.path,
-          workingRoot: warmSandboxRoot,
-          iterationIndex: sampleIndex,
-          settleDelayMs: options.settleDelayMs,
-          sharedEnv,
-        }),
-        {
-          targetSamples: options.samples,
-          extraSamplesOnNoise: NOISY_RUN_EXTRA_SAMPLES,
-          extractValues: (records) => records.map((item) => item.warmOpenMs),
-        },
-      )
-
-      report.warmOpenSave = {
-        discardedWarmups: options.warmup,
-        sampleCount: warmCollection.records.length,
-        noisyRun: warmCollection.noisyRun,
-        initialNoisyRun: warmCollection.initialNoisyRun,
-        extraSamplesAdded: warmCollection.extraSamplesAdded,
-        samples: {
-          warmOpenMs: warmCollection.records.map((item) => item.warmOpenMs),
-          warmSaveMs: warmCollection.records.map((item) => item.warmSaveMs),
-          open2MiBTextVmRssMiB: warmCollection.records.map((item) => item.open2MiBTextVmRssMiB),
-          open2MiBTextVmHwmMiB: warmCollection.records.map((item) => item.open2MiBTextVmHwmMiB),
-        },
-        peakProcessBreakdown: selectPeakProcessBreakdown(warmCollection.records, 'open2MiBTextVmHwmMiB'),
+      report.coldBoot = {
+        sampleCount: coldCollection.records.length,
+        noisyRun: coldCollection.noisyRun,
+        initialNoisyRun: coldCollection.initialNoisyRun,
+        extraSamplesAdded: coldCollection.extraSamplesAdded,
+        samples: coldSamples,
+        summary: summarizeSampleSeries(coldSamples),
+        backendProofs: coldCollection.records.map((item) => item.backendProof),
+        peakProcessBreakdown: selectPeakProcessBreakdown(coldCollection.records, 'peakVmHwmMiB'),
       }
-      if (warmCollection.noisyRun) {
+      if (coldCollection.noisyRun) {
         report.noisyRun = true
       }
-    } finally {
-      rmSync(warmSandboxRoot, { recursive: true, force: true })
+    }
+
+    if (options.mode === 'all' || options.mode === 'warm') {
+      const warmResult = await runWarmOpenSaveSuite({
+        binaryPath,
+        bootTimeoutMs: options.bootTimeoutMs,
+        headless: options.headless,
+        warmupCount: options.warmup,
+        sampleCount: options.samples,
+        identifier: tauriConfig.identifier,
+      })
+      report.warmOpenSave = warmResult
+      if (warmResult.noisyRun) {
+        report.noisyRun = true
+      }
+    }
+  } finally {
+    if (debugRendererServer) {
+      await debugRendererServer.stop()
     }
   }
 
   if (options.reportPath) {
     mkdirSync(path.dirname(options.reportPath), { recursive: true })
-    writeFileSync(options.reportPath, JSON.stringify(report, null, 2))
+    writeFileSync(options.reportPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8')
   }
 
   const { baseline } = loadBaselineFile(descriptor.platformKey, options.baselinePath)
-  const gateResult = evaluateMeasurementReport(report, baseline, {
-    platformKey: descriptor.platformKey,
-    platform: descriptor.platform,
-    arch: descriptor.arch,
-    buildProfile: options.buildProfile,
-  })
+  let gateResult = null
+  try {
+    gateResult = evaluateMeasurementReport(
+      report,
+      baseline,
+      {
+        platformKey: descriptor.platformKey,
+        platform: descriptor.platform,
+        arch: descriptor.arch,
+        buildProfile: options.buildProfile,
+      },
+      { strictBaseline: options.strictBaseline },
+    )
+  } catch (error) {
+    if (options.allowUnverifiedBaseline && error && error.code === 'BASELINE_UNVERIFIED') {
+      gateResult = {
+        passed: true,
+        baselineStatus: 'unverified',
+        evaluations: [],
+        regressedCount: 0,
+        missingBaselineMetrics: REQUIRED_METRIC_KEYS.map((metricName) => ({
+          metricName,
+          reason: 'profile_baseline_unverified',
+        })),
+        warnings: [error.message],
+        failureReport: 'Profile baseline is unverified; sampling recorded without regression gating.',
+      }
+    } else {
+      throw error
+    }
+  }
 
   console.log(JSON.stringify({ report, gateResult }, null, 2))
+  if (gateResult.warnings.length > 0) {
+    for (const warning of gateResult.warnings) {
+      console.warn(`[desktop-perf] WARNING: ${warning}`)
+    }
+  }
   if (!gateResult.passed) {
     console.error(gateResult.failureReport)
     process.exit(1)

@@ -193,7 +193,7 @@ export function sampleMacosProcessMap() {
   return parseMacosPsOutput(output)
 }
 
-export function sampleProcessTree(rootPid, platform = process.platform) {
+export function sampleProcessTree(rootPid, platform = process.platform, appProcessName = null) {
   let processMap
   if (platform === 'linux') {
     processMap = sampleLinuxProcessMap()
@@ -204,7 +204,26 @@ export function sampleProcessTree(rootPid, platform = process.platform) {
   } else {
     throw new Error(`Unsupported platform for process-tree memory sampling: ${platform}`)
   }
-  return buildProcessTree(rootPid, processMap)
+  const effectiveRoot = appProcessName
+    ? findApplicationSubtreeRoot(rootPid, processMap, appProcessName)
+    : rootPid
+  return buildProcessTree(effectiveRoot, processMap)
+}
+
+export function findApplicationSubtreeRoot(rootPid, processMap, appProcessName = 'office-agentic') {
+  const fullTree = buildProcessTree(rootPid, processMap)
+  if (typeof appProcessName !== 'string' || appProcessName.trim().length === 0) {
+    return rootPid
+  }
+  const target = appProcessName.trim().toLowerCase()
+  const matched = fullTree.processes.find((proc) => {
+    const normalized = String(proc.name ?? '').toLowerCase()
+    return normalized === target || normalized === `${target}.exe` || normalized.startsWith(target)
+  })
+  if (!matched) {
+    return rootPid
+  }
+  return matched.pid
 }
 
 export function isWebViewContentProcess(processName, platform = process.platform) {
@@ -225,7 +244,8 @@ export function createProcessTreeMonitor(rootPid, options = {}) {
   const platform = options.platform ?? process.platform
   const pollIntervalMs = options.pollIntervalMs ?? 25
   const startTimeMs = options.startTimeMs ?? performance.now()
-  const sampler = options.sampler ?? ((pid) => sampleProcessTree(pid, platform))
+  const appProcessName = options.appProcessName ?? null
+  const sampler = options.sampler ?? ((pid) => sampleProcessTree(pid, platform, appProcessName))
 
   let peakVmRssMiB = 0
   let peakVmHwmMiB = 0

@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "platformKey": "linux-x86_64-xvfb",
   "platform": "linux",
   "arch": "x86_64",
@@ -7,31 +7,94 @@
   "webviewEngine": "webkit2gtk-4.1",
   "commitSha": "ee50f26c4042eb124dc4f70a3bf9a5f9e6c257d1",
   "commitShortSha": "ee50f26c",
-  "recordedAt": "2026-12-28",
+  "recordedAt": "2026-12-31",
   "profiles": {
     "debug": {
       "status": "verified",
       "sampleCount": 5,
       "discardedWarmups": 1,
-      "evidenceSource": "artifacts/pFaSX8jptTA/real-container-ipc-probe.json (main@ee50f26c, Linux/xvfb)",
+      "notes": "Baseline values for coldBoot.firstIndexHtmlMs, coldBoot.peakVmHwmMiB, and warmOpenSave.open2MiBTextVmHwmMiB were recorded on Linux x86_64 Xvfb (WebKitGTK 4.1) at main@ee50f26c. The remaining 4 WebDriver DOM/IPC metrics are explicitly marked unverified until first real Linux/xvfb WebDriver collection completes.",
       "metrics": {
         "coldBoot.firstIndexHtmlMs": {
+          "status": "verified",
           "kind": "time",
           "unit": "ms",
           "median": 974,
-          "mad": 2
+          "mad": 2,
+          "tolerance": {
+            "relTol": 0.2,
+            "absFloor": 150
+          }
+        },
+        "coldBoot.firstWebKitWebProcessMs": {
+          "status": "unverified",
+          "kind": "time",
+          "unit": "ms",
+          "median": null,
+          "mad": null,
+          "tolerance": {
+            "relTol": 0.2,
+            "absFloor": 150
+          },
+          "notes": "Pending real Linux/xvfb WebDriver collection; do not fabricate."
+        },
+        "coldBoot.firstInteractiveMs": {
+          "status": "unverified",
+          "kind": "time",
+          "unit": "ms",
+          "median": null,
+          "mad": null,
+          "tolerance": {
+            "relTol": 0.2,
+            "absFloor": 150
+          },
+          "notes": "Pending real Linux/xvfb WebDriver DOM+IPC readiness probe collection; do not fabricate."
         },
         "coldBoot.peakVmHwmMiB": {
+          "status": "verified",
           "kind": "memory",
           "unit": "MiB",
           "median": 392.4,
-          "mad": 0.4
+          "mad": 0.4,
+          "tolerance": {
+            "relTol": 0.15,
+            "absFloor": 32
+          }
+        },
+        "warmOpenSave.warmOpenMs": {
+          "status": "unverified",
+          "kind": "time",
+          "unit": "ms",
+          "median": null,
+          "mad": null,
+          "tolerance": {
+            "relTol": 0.2,
+            "absFloor": 150
+          },
+          "notes": "Pending real persistent-container Rust IPC open collection; do not fabricate."
+        },
+        "warmOpenSave.warmSaveMs": {
+          "status": "unverified",
+          "kind": "time",
+          "unit": "ms",
+          "median": null,
+          "mad": null,
+          "tolerance": {
+            "relTol": 0.2,
+            "absFloor": 150
+          },
+          "notes": "Pending real persistent-container Rust IPC save collection; do not fabricate."
         },
         "warmOpenSave.open2MiBTextVmHwmMiB": {
+          "status": "verified",
           "kind": "memory",
           "unit": "MiB",
           "median": 474.4,
-          "mad": 0.6
+          "mad": 0.6,
+          "tolerance": {
+            "relTol": 0.15,
+            "absFloor": 32
+          }
         }
       }
     },
@@ -39,8 +102,86 @@
       "status": "unverified",
       "sampleCount": 0,
       "discardedWarmups": 1,
-      "notes": "Linux/xvfb release profile baseline is pending dedicated release-build collection; strict profile matching forbids comparing release runs against debug baselines.",
-      "metrics": {}
+      "notes": "Linux/xvfb release profile baseline is pending dedicated release-build collection on a GTK/WebKitGTK + WebDriver runner; strict profile matching forbids comparing release runs against debug baselines.",
+      "metrics": {
+        "coldBoot.firstIndexHtmlMs": {
+          "status": "unverified",
+          "kind": "time",
+          "unit": "ms",
+          "median": null,
+          "mad": null,
+          "tolerance": {
+            "relTol": 0.2,
+            "absFloor": 150
+          }
+        },
+        "coldBoot.firstWebKitWebProcessMs": {
+          "status": "unverified",
+          "kind": "time",
+          "unit": "ms",
+          "median": null,
+          "mad": null,
+          "tolerance": {
+            "relTol": 0.2,
+            "absFloor": 150
+          }
+        },
+        "coldBoot.firstInteractiveMs": {
+          "status": "unverified",
+          "kind": "time",
+          "unit": "ms",
+          "median": null,
+          "mad": null,
+          "tolerance": {
+            "relTol": 0.2,
+            "absFloor": 150
+          }
+        },
+        "coldBoot.peakVmHwmMiB": {
+          "status": "unverified",
+          "kind": "memory",
+          "unit": "MiB",
+          "median": null,
+          "mad": null,
+          "tolerance": {
+            "relTol": 0.15,
+            "absFloor": 32
+          }
+        },
+        "warmOpenSave.warmOpenMs": {
+          "status": "unverified",
+          "kind": "time",
+          "unit": "ms",
+          "median": null,
+          "mad": null,
+          "tolerance": {
+            "relTol": 0.2,
+            "absFloor": 150
+          }
+        },
+        "warmOpenSave.warmSaveMs": {
+          "status": "unverified",
+          "kind": "time",
+          "unit": "ms",
+          "median": null,
+          "mad": null,
+          "tolerance": {
+            "relTol": 0.2,
+            "absFloor": 150
+          }
+        },
+        "warmOpenSave.open2MiBTextVmHwmMiB": {
+          "status": "unverified",
+          "kind": "memory",
+          "unit": "MiB",
+          "median": null,
+          "mad": null,
+          "tolerance": {
+            "relTol": 0.15,
+            "absFloor": 32
+          }
+        }
+      }
     }
   }
 }
