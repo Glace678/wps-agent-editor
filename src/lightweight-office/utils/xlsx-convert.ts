@@ -1,7 +1,8 @@
 import { collectFortuneImages, applyFortuneImages } from './xlsx-images'
 import ExcelJS from 'exceljs'
 import JSZip from 'jszip'
-import { update, type Sheet } from '@fortune-sheet/core'
+import type { Sheet } from '@fortune-sheet/core'
+import { formatSsfValue as formatFortuneValue } from './xlsx-ssf'
 import { authoredCells } from './excel-cell-data'
 import {
   EXCEL_MAX_COLUMN,
@@ -152,7 +153,7 @@ function formatImportedNumericDisplayText(
     return fallbackText
   }
   try {
-    const formatted = update(numberFormat, normalizedValue)
+    const formatted = formatFortuneValue(numberFormat, normalizedValue)
     return typeof formatted === 'string' ? formatted : fallbackText
   } catch {
     return fallbackText

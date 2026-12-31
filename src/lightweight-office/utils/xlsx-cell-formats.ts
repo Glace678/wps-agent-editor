@@ -1,7 +1,7 @@
 import type { Alignment as ExcelAlignment, Cell as ExcelCell, Color as ExcelColor, FillPattern as ExcelFillPattern, Font as ExcelFont, RichText as ExcelRichText, Style as ExcelStyle } from 'exceljs'
-import { locale } from '@fortune-sheet/core'
-import type { Cell, Context } from '@fortune-sheet/core'
+import type { Cell } from '@fortune-sheet/core'
 import { DEFAULT_SPREADSHEET_FONT, DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-defaults'
+import { FORTUNE_EN_FONT_ARRAY } from './xlsx-fortune-helpers'
 
 export { DEFAULT_SPREADSHEET_FONT, DEFAULT_SPREADSHEET_FONT_SIZE }
 
@@ -397,11 +397,10 @@ function resolveFortuneFontFamily(value: Cell['ff']): string | undefined {
     const trimmed = value.trim()
     return trimmed || undefined
   }
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) return undefined
-  const localeData = locale({ lang: 'en' } as unknown as Context) as unknown as {
-    fontarray?: unknown[]
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    return undefined
   }
-  const family = localeData.fontarray?.[value]
+  const family = FORTUNE_EN_FONT_ARRAY[value]
   return typeof family === 'string' && family.trim() ? family.trim() : undefined
 }
 

@@ -1,6 +1,7 @@
 import type ExcelJS from 'exceljs'
 import JSZip from 'jszip'
-import { rewriteFormulaSheetNames, type Sheet } from '@fortune-sheet/core'
+import type { Sheet } from '@fortune-sheet/core'
+import { rewriteFormulaSheetNames } from './xlsx-fortune-helpers'
 import { asArrayBuffer } from './xlsx-coordinates'
 import type { XlsxPreservedPartsSnapshot } from './xlsx-preserved-parts'
 import { parseXmlAttributes, unescapeXmlText } from './xlsx-xml'
@@ -330,8 +331,8 @@ export function resolveWorkbookMetadata(
 /**
  * Rewrite single-sheet (`OldName!` / `'Old Name'!`) and 3D cross-sheet
  * (`Start:End!` / `'Start:End'!`) worksheet prefixes in a defined name formula
- * when sheets were renamed or deleted before export, delegating to the unified
- * `@fortune-sheet/core` lexer/formatter.
+ * when sheets were renamed or deleted before export, delegating to the
+ * standalone lexer/formatter in `xlsx-fortune-helpers`.
  */
 function rewriteSheetNamesInFormula(
   formula: string,
