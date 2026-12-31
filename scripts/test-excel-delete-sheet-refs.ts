@@ -9,6 +9,7 @@ import {
   defaultContext,
   deleteSheet,
   ensureSheetIndex,
+  rewriteFormulaSheetNames,
   setFormulaCellInfoMap,
   type Cell,
   type CellMatrix,
@@ -259,6 +260,132 @@ function testQuotedSheetAndSpecialRefTargets(): void {
   assert.equal(mainData[3][0]?.v, '#REF!')
 }
 
+async function buildThreeDDeleteFixtureBuffer(): Promise<ArrayBuffer> {
+  const wb = new ExcelJS.Workbook()
+
+  const wsSummary = wb.addWorksheet('Summary')
+  wsSummary.getCell('A1').value = { formula: 'SUM(Sheet1:Sheet3!A1)', result: 60 }
+  wsSummary.getCell('A2').value = { formula: "SUM('Sheet 1:Sheet3'!A1)", result: 65 }
+  wsSummary.getCell('A3').value = { formula: "SUM('Sheet 1':Sheet3!A1)", result: 65 }
+  wsSummary.getCell('A4').value = { formula: "SUM(Sheet1:'Sheet 4'!A1)", result: 100 }
+
+  const ws1 = wb.addWorksheet('Sheet1')
+  ws1.getCell('A1').value = 10
+
+  const ws1Spaced = wb.addWorksheet('Sheet 1')
+  ws1Spaced.getCell('A1').value = 15
+
+  const ws2 = wb.addWorksheet('Sheet2')
+  ws2.getCell('A1').value = 20
+
+  const ws3 = wb.addWorksheet('Sheet3')
+  ws3.getCell('A1').value = 30
+
+  const ws4 = wb.addWorksheet('Sheet 4')
+  ws4.getCell('A1').value = 40
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const zip = await JSZip.loadAsync(rawBuf)
+  let workbookXml = await zip.file('xl/workbook.xml')!.async('string')
+  workbookXml = workbookXml.replace(
+    '</sheets>',
+    '</sheets><definedNames>'
+      + '<definedName name="Span3D">SUM(Sheet1:Sheet3!$A$1)</definedName>'
+      + "<definedName name=\"Span3DQuoted\">SUM('Sheet 1:Sheet3'!$A$1)</definedName>"
+      + '</definedNames>',
+  )
+  zip.file('xl/workbook.xml', workbookXml)
+
+  return asArrayBuffer(await zip.generateAsync({ type: 'arraybuffer' }))
+}
+
+async function testThreeDSheetRefInvalidationOnDelete(): Promise<void> {
+  // Direct rewriteFormulaSheetNames coverage across all three 3D syntax variants
+  assert.equal(
+    rewriteFormulaSheetNames('=SUM(Sheet1:Sheet3!A1)', null, { deletedSheetNames: ['Sheet3'] }),
+    '=SUM(#REF!)',
+  )
+  assert.equal(
+    rewriteFormulaSheetNames('=SUM(Sheet1:Sheet3!A1)', null, { deletedSheetNames: ['sheet1'] }),
+    '=SUM(#REF!)',
+  )
+  assert.equal(
+    rewriteFormulaSheetNames('=SUM(Sheet1:Sheet3!A1)', null, { deletedSheetNames: ['Sheet2'] }),
+    '=SUM(Sheet1:Sheet3!A1)',
+  )
+  assert.equal(
+    rewriteFormulaSheetNames("=SUM('Sheet 1:Sheet3'!A1:B2)", null, { deletedSheetNames: ['Sheet3'] }),
+    '=SUM(#REF!)',
+  )
+  assert.equal(
+    rewriteFormulaSheetNames("=SUM('Sheet 1:Sheet3'!A1:B2)", null, { deletedSheetNames: ['Sheet 1'] }),
+    '=SUM(#REF!)',
+  )
+  assert.equal(
+    rewriteFormulaSheetNames("=SUM('Sheet 1':Sheet3!A1)", null, { deletedSheetNames: ['Sheet3'] }),
+    '=SUM(#REF!)',
+  )
+  assert.equal(
+    rewriteFormulaSheetNames("=SUM('Sheet 1':'Sheet 3'!$A$1)", null, { deletedSheetNames: ['Sheet 3'] }),
+    '=SUM(#REF!)',
+  )
+  assert.equal(
+    rewriteFormulaSheetNames("=SUM(Sheet1:'Sheet 3'!$A$1)", null, { deletedSheetNames: ['Sheet 3'] }),
+    '=SUM(#REF!)',
+  )
+  // Guardrails: string literals and external workbook 3D refs remain untouched
+  assert.equal(
+    rewriteFormulaSheetNames('="Sheet1:Sheet3!A1"', null, { deletedSheetNames: ['Sheet3'] }),
+    '="Sheet1:Sheet3!A1"',
+  )
+  assert.equal(
+    rewriteFormulaSheetNames("=SUM('[Book.xlsx]Sheet1:Sheet3'!A1)", null, { deletedSheetNames: ['Sheet3'] }),
+    "=SUM('[Book.xlsx]Sheet1:Sheet3'!A1)",
+  )
+  // Control: endpoint rename without deletion still rewrites 3D endpoints normally
+  assert.equal(
+    rewriteFormulaSheetNames('=SUM(Sheet1:Sheet3!A1)', new Map([['Sheet3', 'Sheet 3']])),
+    "=SUM('Sheet1:Sheet 3'!A1)",
+  )
+  assert.equal(
+    rewriteFormulaSheetNames("=SUM('Sheet 1:Sheet3'!A1)", new Map([['Sheet3', 'Sheet 3']])),
+    "=SUM('Sheet 1:Sheet 3'!A1)",
+  )
+
+  // End-to-end: delete Sheet3, then rename Sheet 4 -> Sheet3 (must not hijack formulas or Span3D)
+  const fixture = await buildThreeDDeleteFixtureBuffer()
+  const importedSheets = await xlsxBufferToSheets(fixture)
+  const ctx = mountWorkbook(importedSheets)
+  const summary = ctx.luckysheetfile.find((s) => s.name === 'Summary')!
+  const sheet3 = ctx.luckysheetfile.find((s) => s.name === 'Sheet3')!
+  const sheet4 = ctx.luckysheetfile.find((s) => s.name === 'Sheet 4')!
+
+  api.deleteSheet(ctx, { id: sheet3.id })
+  const summaryData = summary.data!
+  assert.equal(summaryData[0][0]?.f, '=SUM(#REF!)')
+  assert.equal(summaryData[0][0]?.v, '#REF!')
+  assert.equal(summaryData[1][0]?.f, '=SUM(#REF!)')
+  assert.equal(summaryData[1][0]?.v, '#REF!')
+  assert.equal(summaryData[2][0]?.f, '=SUM(#REF!)')
+  assert.equal(summaryData[2][0]?.v, '#REF!')
+  assert.equal(summaryData[3][0]?.f, "=SUM(Sheet1:'Sheet 4'!A1)")
+
+  // Renaming Sheet 4 -> Sheet3 must not rebind invalidated 3D refs, while valid 3D endpoint rewrites
+  api.setSheetName(ctx, 'Sheet3', { id: sheet4.id })
+  assert.equal(summaryData[0][0]?.f, '=SUM(#REF!)')
+  assert.equal(summaryData[0][0]?.v, '#REF!')
+  assert.equal(summaryData[1][0]?.f, '=SUM(#REF!)')
+  assert.equal(summaryData[1][0]?.v, '#REF!')
+  assert.equal(summaryData[2][0]?.f, '=SUM(#REF!)')
+  assert.equal(summaryData[2][0]?.v, '#REF!')
+  assert.equal(summaryData[3][0]?.f, '=SUM(Sheet1:Sheet3!A1)')
+
+  const exported = await sheetsToXlsxBuffer(ctx.luckysheetfile)
+  const wbXml = await readZipEntry(exported, 'xl/workbook.xml')
+  assert.match(wbXml, /<definedName name="Span3D">SUM\(#REF!\)<\/definedName>/)
+  assert.match(wbXml, /<definedName name="Span3DQuoted">SUM\(#REF!\)<\/definedName>/)
+}
+
 function testBothCoreBundlesPatched(): void {
   for (const distFile of ['index.esm.js', 'index.js']) {
     const bundlePath = path.join(root, 'node_modules', '@fortune-sheet', 'core', 'dist', distFile)
@@ -271,6 +398,12 @@ function testBothCoreBundlesPatched(): void {
       source.includes('function invalidateDeletedSheetReferences(ctx, deletedName)'),
       `${distFile} must include invalidateDeletedSheetReferences`,
     )
+    assert.ok(
+      source.includes('deletedByLower.has(qStartLower) || deletedByLower.has(qEndLower)')
+        && source.includes('deletedByLower.has(splitStartLower) || deletedByLower.has(splitEndLower)')
+        && source.includes('deletedByLower.has(spanStartLower) || deletedByLower.has(spanEndLower)'),
+      `${distFile} must invalidate 3D cross-sheet references when an endpoint sheet is deleted`,
+    )
   }
 }
 
@@ -278,6 +411,7 @@ async function main(): Promise<void> {
   await testProbeP6DeleteSheetAndRenameCollision()
   await testProbeP9DeleteFirstSheetPreservesMetadataWithoutOptions()
   testQuotedSheetAndSpecialRefTargets()
+  await testThreeDSheetRefInvalidationOnDelete()
   testBothCoreBundlesPatched()
   console.log('test-excel-delete-sheet-refs passed')
 }
