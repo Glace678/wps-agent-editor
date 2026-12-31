@@ -99,6 +99,7 @@ fn clone_slide_notes(
     let content_types = parse_content_types(package.part(CONTENT_TYPES_PART)?)?;
     let mut targets = HashMap::new();
     let mut cloned_targets: HashMap<String, String> = HashMap::new();
+    let mut cloned_comment_parts: Vec<String> = Vec::new();
     let mut content_overrides = Vec::new();
     for relationship in parse_relationships(slide_rels)? {
         if !is_internal_target_mode(relationship.target_mode.as_deref())? {
@@ -130,6 +131,13 @@ fn clone_slide_notes(
         }
         let destination = next_collision_path(package, &source_part, &cloned_targets)?;
         cloned_targets.insert(source_key, destination.clone());
+        if relationship.relationship_type.ends_with("/comments")
+            && !cloned_comment_parts
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&destination))
+        {
+            cloned_comment_parts.push(destination.clone());
+        }
         clone_part_graph_in_package(
             package,
             source_slide,
@@ -138,6 +146,7 @@ fn clone_slide_notes(
             &destination,
             &content_types,
             &mut cloned_targets,
+            &mut cloned_comment_parts,
             &mut content_overrides,
             0,
         )?;
@@ -154,6 +163,17 @@ fn clone_slide_notes(
             modify_content_types(package.part(CONTENT_TYPES_PART)?, &[], &content_overrides)?;
         package.try_set_part(CONTENT_TYPES_PART.to_owned(), content_types)?;
     }
+    if !cloned_comment_parts.is_empty() {
+        let excluded: HashSet<String> = cloned_comment_parts
+            .iter()
+            .map(|path| path.to_ascii_lowercase())
+            .collect();
+        let mut comment_last_idx = seed_comment_last_idx(package, &excluded)?;
+        for comment_path in &cloned_comment_parts {
+            rewrite_comment_xml_ids(package, comment_path, None, &mut comment_last_idx)?;
+        }
+        sync_comment_authors_last_idx(package, &comment_last_idx)?;
+    }
     modify_relationships(slide_rels, &HashSet::new(), &targets, &[])
 }
 
@@ -166,6 +186,7 @@ fn clone_part_graph_in_package(
     destination_part: &str,
     content_types: &ContentTypes,
     cloned_targets: &mut HashMap<String, String>,
+    cloned_comment_parts: &mut Vec<String>,
     content_overrides: &mut Vec<(String, String)>,
     depth: usize,
 ) -> AppResult<()> {
@@ -232,6 +253,13 @@ fn clone_part_graph_in_package(
         let dependency_destination =
             next_collision_path(package, &dependency_source, cloned_targets)?;
         cloned_targets.insert(dependency_key, dependency_destination.clone());
+        if rel.relationship_type.ends_with("/comments")
+            && !cloned_comment_parts
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&dependency_destination))
+        {
+            cloned_comment_parts.push(dependency_destination.clone());
+        }
         target_updates.insert(
             rel.id,
             relative_target(destination_part, &dependency_destination)?,
@@ -244,6 +272,7 @@ fn clone_part_graph_in_package(
             &dependency_destination,
             content_types,
             cloned_targets,
+            cloned_comment_parts,
             content_overrides,
             depth + 1,
         )?;
@@ -1446,6 +1475,7 @@ pub(super) struct ReuseImportState {
     master_and_layout_ids: NumericIds,
     comment_authors_merged: bool,
     comment_author_id_map: HashMap<u32, u32>,
+    comment_last_idx: HashMap<u32, u32>,
 }
 
 impl ReuseImportState {
@@ -1459,6 +1489,7 @@ impl ReuseImportState {
             master_and_layout_ids,
             comment_authors_merged: false,
             comment_author_id_map: HashMap::new(),
+            comment_last_idx: HashMap::new(),
         })
     }
 }
@@ -1517,14 +1548,23 @@ pub(super) fn import_slide(
     }
     if !copied_comment_parts.is_empty() {
         if !state.comment_authors_merged {
+            let excluded: HashSet<String> = copied_comment_parts
+                .iter()
+                .map(|path| path.to_ascii_lowercase())
+                .collect();
+            state.comment_last_idx = seed_comment_last_idx(destination, &excluded)?;
             merge_comment_authors(source, destination, &source_types, state)?;
             state.comment_authors_merged = true;
         }
-        if !state.comment_author_id_map.is_empty() {
-            for comment_path in copied_comment_parts {
-                remap_comment_author_ids(destination, &comment_path, &state.comment_author_id_map)?;
-            }
+        for comment_path in &copied_comment_parts {
+            rewrite_comment_xml_ids(
+                destination,
+                comment_path,
+                Some(&state.comment_author_id_map),
+                &mut state.comment_last_idx,
+            )?;
         }
+        sync_comment_authors_last_idx(destination, &state.comment_last_idx)?;
     }
     if let Some(notes_master_path) = notes_master_to_register {
         register_notes_master(destination, &notes_master_path, conformance)?;
@@ -1952,26 +1992,20 @@ fn merge_comment_authors(
 
         let mut used_ids = NumericIds::new(0, u32::MAX);
         let mut used_clr_idxs = NumericIds::new(0, u32::MAX);
-        let mut matched_by_identity: HashMap<(String, String), (u32, u32)> = HashMap::new();
+        let mut matched_by_identity: HashMap<(String, String), u32> = HashMap::new();
         for author in &dest_authors {
             used_ids.reserve(author.id);
             used_clr_idxs.reserve(author.clr_idx);
             matched_by_identity
                 .entry((author.name.clone(), author.initials.clone()))
-                .or_insert((author.id, author.last_idx));
+                .or_insert(author.id);
         }
 
-        let mut updated_last_idx: HashMap<u32, u32> = HashMap::new();
         let mut new_authors: Vec<CommentAuthor> = Vec::new();
         for src in source_authors {
             let key = (src.name.clone(), src.initials.clone());
-            if let Some((dest_id, current_last_idx)) = matched_by_identity.get_mut(&key) {
-                let merged_last_idx = (*current_last_idx).max(src.last_idx);
-                if merged_last_idx != *current_last_idx {
-                    *current_last_idx = merged_last_idx;
-                    updated_last_idx.insert(*dest_id, merged_last_idx);
-                }
-                state.comment_author_id_map.insert(src.id, *dest_id);
+            if let Some(&dest_id) = matched_by_identity.get(&key) {
+                state.comment_author_id_map.insert(src.id, dest_id);
             } else {
                 let new_id = used_ids
                     .allocate()
@@ -1980,21 +2014,20 @@ fn merge_comment_authors(
                     invalid_presentation("Comment author color index space is full")
                 })?;
                 state.comment_author_id_map.insert(src.id, new_id);
-                matched_by_identity.insert(key, (new_id, src.last_idx));
+                matched_by_identity.insert(key, new_id);
                 new_authors.push(CommentAuthor {
                     id: new_id,
                     name: src.name,
                     initials: src.initials,
-                    last_idx: src.last_idx,
+                    last_idx: 0,
                     clr_idx: new_clr_idx,
                 });
             }
         }
 
-        if !updated_last_idx.is_empty() || !new_authors.is_empty() {
+        if !new_authors.is_empty() {
             let dest_xml = destination.part(&dest_authors_path)?;
-            let updated_xml =
-                rewrite_comment_authors_xml(dest_xml, &updated_last_idx, &new_authors)?;
+            let updated_xml = rewrite_comment_authors_xml(dest_xml, &HashMap::new(), &new_authors)?;
             destination.try_set_part(dest_authors_path, updated_xml)?;
         }
         return Ok(());
@@ -2278,10 +2311,172 @@ fn rewrite_comment_authors_xml(
     ))
 }
 
-fn remap_comment_author_ids(
+fn collect_comment_max_indices(xml: &[u8], last_idx: &mut HashMap<u32, u32>) -> AppResult<()> {
+    ensure_xml_limit(xml)?;
+    let mut reader = NsReader::from_reader(xml);
+    let mut depth = 0_usize;
+
+    for _ in 0..MAX_XML_EVENTS {
+        let event = reader.read_event().map_err(xml_error)?;
+        match event {
+            Event::Start(ref tag) | Event::Empty(ref tag) => {
+                let is_start = matches!(event, Event::Start(_));
+                let in_presentation_ns = bound_namespace_matches(
+                    reader.resolver().resolve_element(tag.name()).0,
+                    is_presentation_namespace,
+                );
+                if in_presentation_ns && tag.local_name().as_ref() == b"cm" {
+                    if let (Some(author_id), Some(idx)) = (
+                        optional_attribute_exact(tag, b"authorId", reader.decoder())?
+                            .and_then(|value| value.parse::<u32>().ok()),
+                        optional_attribute_exact(tag, b"idx", reader.decoder())?
+                            .and_then(|value| value.parse::<u32>().ok()),
+                    ) {
+                        last_idx
+                            .entry(author_id)
+                            .and_modify(|current| *current = (*current).max(idx))
+                            .or_insert(idx);
+                    }
+                }
+                if is_start {
+                    depth += 1;
+                    if depth > MAX_XML_DEPTH {
+                        return Err(invalid_presentation("Comments XML depth limit exceeded"));
+                    }
+                }
+            }
+            Event::End(_) => {
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    invalid_presentation("Unexpected closing tag in comments XML")
+                })?;
+            }
+            Event::DocType(_) => {
+                return Err(invalid_presentation(
+                    "DTD declarations are not allowed in OOXML",
+                ));
+            }
+            Event::Eof if depth == 0 => return Ok(()),
+            Event::Eof => return Err(invalid_presentation("Unexpected end of comments XML")),
+            _ => {}
+        }
+    }
+    Err(invalid_presentation("Comments XML event limit exceeded"))
+}
+
+fn seed_comment_last_idx(
+    package: &Package<'_>,
+    excluded_parts: &HashSet<String>,
+) -> AppResult<HashMap<u32, u32>> {
+    let mut last_idx: HashMap<u32, u32> = HashMap::new();
+    if let Some((authors_path, _)) = find_presentation_comment_authors(package)? {
+        for author in parse_comment_authors(package.part(&authors_path)?)? {
+            last_idx
+                .entry(author.id)
+                .and_modify(|current| *current = (*current).max(author.last_idx))
+                .or_insert(author.last_idx);
+        }
+    }
+
+    let mut seen_comment_parts = HashSet::new();
+    for slide_path in slide_order(package)? {
+        let Some(slide_rels) = package.optional_part(&relationships_part_name(&slide_path))? else {
+            continue;
+        };
+        for relationship in parse_relationships(slide_rels)? {
+            if !relationship.relationship_type.ends_with("/comments")
+                || !is_internal_target_mode(relationship.target_mode.as_deref())?
+            {
+                continue;
+            }
+            let target = resolve_relationship_target(&slide_path, &relationship.target)?;
+            let target_key = target.to_ascii_lowercase();
+            if excluded_parts.contains(&target_key)
+                || !seen_comment_parts.insert(target_key)
+                || !package.contains(&target)
+            {
+                continue;
+            }
+            collect_comment_max_indices(package.part(&target)?, &mut last_idx)?;
+        }
+    }
+
+    Ok(last_idx)
+}
+
+fn sync_comment_authors_last_idx(
+    package: &mut Package<'_>,
+    comment_last_idx: &HashMap<u32, u32>,
+) -> AppResult<()> {
+    if comment_last_idx.is_empty() {
+        return Ok(());
+    }
+    let Some((authors_path, _)) = find_presentation_comment_authors(package)? else {
+        return Ok(());
+    };
+    let authors = parse_comment_authors(package.part(&authors_path)?)?;
+    let mut updated_last_idx = HashMap::new();
+    for author in authors {
+        if let Some(&allocated_last_idx) = comment_last_idx.get(&author.id) {
+            if allocated_last_idx > author.last_idx {
+                updated_last_idx.insert(author.id, allocated_last_idx);
+            }
+        }
+    }
+    if !updated_last_idx.is_empty() {
+        let authors_xml = package.part(&authors_path)?;
+        let rewritten = rewrite_comment_authors_xml(authors_xml, &updated_last_idx, &[])?;
+        package.try_set_part(authors_path, rewritten)?;
+    }
+    Ok(())
+}
+
+fn rewrite_comment_element_attributes(
+    tag: &BytesStart<'_>,
+    author_id_map: Option<&HashMap<u32, u32>>,
+    comment_last_idx: &mut HashMap<u32, u32>,
+    decoder: quick_xml::Decoder,
+) -> AppResult<Option<BytesStart<'static>>> {
+    let Some(old_author_id) = optional_attribute_exact(tag, b"authorId", decoder)?
+        .and_then(|value| value.parse::<u32>().ok())
+    else {
+        return Ok(None);
+    };
+    let target_author_id = author_id_map
+        .and_then(|map| map.get(&old_author_id).copied())
+        .unwrap_or(old_author_id);
+    let entry = comment_last_idx.entry(target_author_id).or_insert(0);
+    let next_idx = entry
+        .checked_add(1)
+        .ok_or_else(|| invalid_presentation("Comment index space is full"))?;
+    *entry = next_idx;
+
+    let existing_idx =
+        optional_attribute_exact(tag, b"idx", decoder)?.and_then(|value| value.parse::<u32>().ok());
+    let author_changed = target_author_id != old_author_id;
+    let idx_changed = existing_idx != Some(next_idx);
+    if !author_changed && !idx_changed {
+        return Ok(None);
+    }
+
+    let updated = if author_changed {
+        let with_author =
+            replace_attribute(tag, b"authorId", &target_author_id.to_string(), decoder)?;
+        if idx_changed {
+            replace_attribute(&with_author, b"idx", &next_idx.to_string(), decoder)?
+        } else {
+            with_author
+        }
+    } else {
+        replace_attribute(tag, b"idx", &next_idx.to_string(), decoder)?
+    };
+    Ok(Some(updated))
+}
+
+fn rewrite_comment_xml_ids(
     package: &mut Package<'_>,
     comment_path: &str,
-    author_id_map: &HashMap<u32, u32>,
+    author_id_map: Option<&HashMap<u32, u32>>,
+    comment_last_idx: &mut HashMap<u32, u32>,
 ) -> AppResult<()> {
     let xml = package.part(comment_path)?;
     ensure_xml_limit(xml)?;
@@ -2300,22 +2495,12 @@ fn remap_comment_author_ids(
                     is_presentation_namespace,
                 );
                 if in_presentation_ns && tag.local_name().as_ref() == b"cm" {
-                    if let Some(new_id) =
-                        optional_attribute_exact(&tag, b"authorId", reader.decoder())?
-                            .and_then(|value| value.parse::<u32>().ok())
-                            .and_then(|old_id| {
-                                author_id_map
-                                    .get(&old_id)
-                                    .copied()
-                                    .filter(|new_id| *new_id != old_id)
-                            })
-                    {
-                        let updated = replace_attribute(
-                            &tag,
-                            b"authorId",
-                            &new_id.to_string(),
-                            reader.decoder(),
-                        )?;
+                    if let Some(updated) = rewrite_comment_element_attributes(
+                        &tag,
+                        author_id_map,
+                        comment_last_idx,
+                        reader.decoder(),
+                    )? {
                         writer
                             .write_event(Event::Start(updated))
                             .map_err(xml_error)?;
@@ -2337,22 +2522,12 @@ fn remap_comment_author_ids(
                     is_presentation_namespace,
                 );
                 if in_presentation_ns && tag.local_name().as_ref() == b"cm" {
-                    if let Some(new_id) =
-                        optional_attribute_exact(&tag, b"authorId", reader.decoder())?
-                            .and_then(|value| value.parse::<u32>().ok())
-                            .and_then(|old_id| {
-                                author_id_map
-                                    .get(&old_id)
-                                    .copied()
-                                    .filter(|new_id| *new_id != old_id)
-                            })
-                    {
-                        let updated = replace_attribute(
-                            &tag,
-                            b"authorId",
-                            &new_id.to_string(),
-                            reader.decoder(),
-                        )?;
+                    if let Some(updated) = rewrite_comment_element_attributes(
+                        &tag,
+                        author_id_map,
+                        comment_last_idx,
+                        reader.decoder(),
+                    )? {
                         writer
                             .write_event(Event::Empty(updated))
                             .map_err(xml_error)?;
@@ -3316,9 +3491,16 @@ mod tests {
         assert!(pkg.contains(&first_comment));
         assert!(pkg.contains(&second_comment));
         assert_eq!(
-            pkg.part(&first_comment).unwrap(),
-            pkg.part(&second_comment).unwrap()
+            extract_comment_author_and_idx(pkg.part(&first_comment).unwrap()),
+            vec![(0, 1)]
         );
+        assert_eq!(
+            extract_comment_author_and_idx(pkg.part(&second_comment).unwrap()),
+            vec![(0, 2)]
+        );
+        assert!(std::str::from_utf8(pkg.part(&second_comment).unwrap())
+            .unwrap()
+            .contains("<p:text>Comment 1</p:text>"));
 
         let ct = parse_content_types(pkg.part(CONTENT_TYPES_PART).unwrap()).unwrap();
         assert_eq!(
@@ -5379,16 +5561,27 @@ mod tests {
     }
 
     fn extract_comment_author_ids(xml: &[u8]) -> Vec<u32> {
+        extract_comment_author_and_idx(xml)
+            .into_iter()
+            .map(|(author_id, _)| author_id)
+            .collect()
+    }
+
+    fn extract_comment_author_and_idx(xml: &[u8]) -> Vec<(u32, u32)> {
         let mut reader = NsReader::from_reader(xml);
-        let mut ids = Vec::new();
+        let mut pairs = Vec::new();
         loop {
             match reader.read_event().unwrap() {
                 Event::Start(ref tag) | Event::Empty(ref tag) => {
                     if tag.local_name().as_ref() == b"cm" {
-                        if let Some(id) =
-                            optional_attribute_exact(tag, b"authorId", reader.decoder()).unwrap()
-                        {
-                            ids.push(id.parse::<u32>().unwrap());
+                        if let (Some(author_id), Some(idx)) = (
+                            optional_attribute_exact(tag, b"authorId", reader.decoder()).unwrap(),
+                            optional_attribute_exact(tag, b"idx", reader.decoder()).unwrap(),
+                        ) {
+                            pairs.push((
+                                author_id.parse::<u32>().unwrap(),
+                                idx.parse::<u32>().unwrap(),
+                            ));
                         }
                     }
                 }
@@ -5396,7 +5589,7 @@ mod tests {
                 _ => {}
             }
         }
-        ids
+        pairs
     }
 
     fn build_deck_with_master_and_comments(
@@ -5739,21 +5932,22 @@ mod tests {
         let bob = authors.iter().find(|a| a.name == "Bob").unwrap();
         let carol = authors.iter().find(|a| a.name == "Carol").unwrap();
         assert_eq!(alice.id, 0);
-        assert_eq!(alice.last_idx, 4);
+        assert_eq!(alice.last_idx, 2);
         assert_eq!(bob.id, 1);
         assert_eq!(bob.last_idx, 2);
         assert_eq!(carol.id, 2);
         assert_eq!(carol.clr_idx, 2);
         assert_eq!(carol.last_idx, 1);
 
-        // Destination's own comment must stay untouched; imported comment must be remapped.
+        // Destination's own comment must stay untouched; imported comment must be remapped
+        // with freshly allocated per-author idx values.
         assert_eq!(
-            extract_comment_author_ids(pkg.part("ppt/comments/comment1.xml").unwrap()),
-            vec![0]
+            extract_comment_author_and_idx(pkg.part("ppt/comments/comment1.xml").unwrap()),
+            vec![(0, 1)]
         );
         assert_eq!(
-            extract_comment_author_ids(pkg.part("ppt/comments/comment1_wae1.xml").unwrap()),
-            vec![2, 0]
+            extract_comment_author_and_idx(pkg.part("ppt/comments/comment1_wae1.xml").unwrap()),
+            vec![(2, 1), (0, 2)]
         );
         assert_no_dangling_internal_relationships(&reused);
 
@@ -5873,6 +6067,276 @@ mod tests {
             vec![1]
         );
         assert_no_dangling_internal_relationships(&reused);
+    }
+
+    #[test]
+    fn duplicate_slide_reallocates_comment_idx_and_advances_last_idx() {
+        let comment_xml = format!(
+            "<p:cmLst xmlns:p=\"{PRESENTATION_NS}\"><p:cm authorId=\"0\" idx=\"1\"><p:text>A1</p:text></p:cm><p:cm authorId=\"1\" idx=\"1\"><p:text>B1</p:text></p:cm><p:cm authorId=\"0\" idx=\"2\"><p:text>A2</p:text></p:cm></p:cmLst>"
+        );
+        let authors_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:cmAuthorLst xmlns:p=\"{PRESENTATION_NS}\"><p:cmAuthor id=\"0\" name=\"Alice\" initials=\"A\" lastIdx=\"2\" clrIdx=\"0\"/><p:cmAuthor id=\"1\" name=\"Bob\" initials=\"B\" lastIdx=\"1\" clrIdx=\"1\"/></p:cmAuthorLst>"
+        );
+        let deck = build_deck_with_master_and_comments(
+            1,
+            2_147_483_648,
+            &[2_147_483_649],
+            &[Some(comment_xml.as_str())],
+            Some(("ppt/commentAuthors.xml", authors_xml.as_str())),
+        );
+
+        let dup1 = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::Duplicate { slide_index: 0 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let dup2 = edit(
+            PresentationEditRequest {
+                data: dup1,
+                operation: PresentationEditOperation::Duplicate { slide_index: 1 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let pkg = Package::open(&dup2).unwrap();
+        let slides = slide_order(&pkg).unwrap();
+        assert_eq!(slides.len(), 3);
+
+        let mut all_pairs = Vec::new();
+        for slide in &slides {
+            let rels =
+                parse_relationships(pkg.part(&relationships_part_name(slide)).unwrap()).unwrap();
+            let comment_rel = rels
+                .into_iter()
+                .find(|r| r.relationship_type.ends_with("/comments"))
+                .expect("duplicated slide must retain comments relationship");
+            let comment_path = resolve_relationship_target(slide, &comment_rel.target).unwrap();
+            all_pairs.extend(extract_comment_author_and_idx(
+                pkg.part(&comment_path).unwrap(),
+            ));
+        }
+
+        let unique: HashSet<(u32, u32)> = all_pairs.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            all_pairs.len(),
+            "all (authorId, idx) pairs across duplicated slides must be globally unique: {all_pairs:?}"
+        );
+        assert_eq!(
+            all_pairs,
+            vec![
+                (0, 1),
+                (1, 1),
+                (0, 2),
+                (0, 3),
+                (1, 2),
+                (0, 4),
+                (0, 5),
+                (1, 3),
+                (0, 6),
+            ]
+        );
+
+        let authors = parse_comment_authors(pkg.part("ppt/commentAuthors.xml").unwrap()).unwrap();
+        let alice = authors.iter().find(|a| a.id == 0).unwrap();
+        let bob = authors.iter().find(|a| a.id == 1).unwrap();
+        assert_eq!(alice.last_idx, 6);
+        assert_eq!(bob.last_idx, 3);
+        assert_no_dangling_internal_relationships(&dup2);
+    }
+
+    #[test]
+    fn duplicate_slide_without_comment_authors_still_reallocates_idx() {
+        let comment_xml = format!(
+            "<p:cmLst xmlns:p=\"{PRESENTATION_NS}\"><p:cm authorId=\"0\" idx=\"1\"><p:text>Legacy</p:text></p:cm></p:cmLst>"
+        );
+        let deck = build_deck_with_master_and_comments(
+            1,
+            2_147_483_648,
+            &[2_147_483_649],
+            &[Some(comment_xml.as_str())],
+            None,
+        );
+
+        let dup = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::Duplicate { slide_index: 0 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let pkg = Package::open(&dup).unwrap();
+        assert!(
+            find_presentation_comment_authors(&pkg).unwrap().is_none(),
+            "missing commentAuthors.xml must not be synthesized for legacy decks"
+        );
+        assert_eq!(
+            extract_comment_author_and_idx(pkg.part("ppt/comments/comment1.xml").unwrap()),
+            vec![(0, 1)]
+        );
+        assert_eq!(
+            extract_comment_author_and_idx(pkg.part("ppt/comments/comment1_wae1.xml").unwrap()),
+            vec![(0, 2)]
+        );
+        assert_no_dangling_internal_relationships(&dup);
+    }
+
+    #[test]
+    fn reuse_slides_reallocates_comment_idx_on_same_author_merge() {
+        let dest_comment = format!(
+            "<p:cmLst xmlns:p=\"{PRESENTATION_NS}\"><p:cm authorId=\"0\" idx=\"1\"><p:text>Dest Alice</p:text></p:cm></p:cmLst>"
+        );
+        let dest_authors = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:cmAuthorLst xmlns:p=\"{PRESENTATION_NS}\"><p:cmAuthor id=\"0\" name=\"Alice\" initials=\"A\" lastIdx=\"1\" clrIdx=\"0\"/></p:cmAuthorLst>"
+        );
+        let destination = build_deck_with_master_and_comments(
+            1,
+            2_147_483_648,
+            &[2_147_483_649],
+            &[Some(dest_comment.as_str())],
+            Some(("ppt/commentAuthors.xml", dest_authors.as_str())),
+        );
+
+        let src_comment = format!(
+            "<p:cmLst xmlns:p=\"{PRESENTATION_NS}\"><p:cm authorId=\"0\" idx=\"1\"><p:text>Src Alice</p:text></p:cm></p:cmLst>"
+        );
+        let src_authors = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:cmAuthorLst xmlns:p=\"{PRESENTATION_NS}\"><p:cmAuthor id=\"0\" name=\"Alice\" initials=\"A\" lastIdx=\"1\" clrIdx=\"0\"/></p:cmAuthorLst>"
+        );
+        let source = build_deck_with_master_and_comments(
+            1,
+            2_147_483_648,
+            &[2_147_483_649],
+            &[Some(src_comment.as_str())],
+            Some(("ppt/commentAuthors.xml", src_authors.as_str())),
+        );
+
+        let reused = edit(
+            PresentationEditRequest {
+                data: destination,
+                operation: PresentationEditOperation::ReuseSlides {
+                    after_slide_index: 0,
+                    source_path: "same-author.pptx".to_owned(),
+                },
+            },
+            Some(&source),
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let pkg = Package::open(&reused).unwrap();
+        let dest_pairs =
+            extract_comment_author_and_idx(pkg.part("ppt/comments/comment1.xml").unwrap());
+        let src_pairs =
+            extract_comment_author_and_idx(pkg.part("ppt/comments/comment1_wae1.xml").unwrap());
+        assert_eq!(dest_pairs, vec![(0, 1)]);
+        assert_eq!(src_pairs, vec![(0, 2)]);
+
+        let authors = parse_comment_authors(pkg.part("ppt/commentAuthors.xml").unwrap()).unwrap();
+        assert_eq!(authors.len(), 1);
+        assert_eq!(authors[0].id, 0);
+        assert_eq!(authors[0].last_idx, 2);
+        assert_no_dangling_internal_relationships(&reused);
+    }
+
+    #[test]
+    fn reuse_slides_deduplicates_self_duplicate_source_authors_and_advances_last_idx() {
+        let dest_authors = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:cmAuthorLst xmlns:p=\"{PRESENTATION_NS}\"><p:cmAuthor id=\"0\" name=\"Alice\" initials=\"A\" lastIdx=\"1\" clrIdx=\"0\"/></p:cmAuthorLst>"
+        );
+        let destination = build_deck_with_master_and_comments(
+            1,
+            2_147_483_648,
+            &[2_147_483_649],
+            &[],
+            Some(("ppt/commentAuthors.xml", dest_authors.as_str())),
+        );
+
+        // Source has two distinct author IDs for the same (name, initials) = ("Carol", "C"),
+        // both with idx="1".
+        let src_comment = format!(
+            "<p:cmLst xmlns:p=\"{PRESENTATION_NS}\"><p:cm authorId=\"0\" idx=\"1\"><p:text>C1</p:text></p:cm><p:cm authorId=\"1\" idx=\"1\"><p:text>C2</p:text></p:cm></p:cmLst>"
+        );
+        let src_authors = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:cmAuthorLst xmlns:p=\"{PRESENTATION_NS}\"><p:cmAuthor id=\"0\" name=\"Carol\" initials=\"C\" lastIdx=\"1\" clrIdx=\"0\"/><p:cmAuthor id=\"1\" name=\"Carol\" initials=\"C\" lastIdx=\"3\" clrIdx=\"1\"/></p:cmAuthorLst>"
+        );
+        let source = build_deck_with_master_and_comments(
+            1,
+            2_147_483_648,
+            &[2_147_483_649],
+            &[Some(src_comment.as_str())],
+            Some(("ppt/commentAuthors.xml", src_authors.as_str())),
+        );
+
+        let reused = edit(
+            PresentationEditRequest {
+                data: destination,
+                operation: PresentationEditOperation::ReuseSlides {
+                    after_slide_index: 0,
+                    source_path: "self-dup-authors.pptx".to_owned(),
+                },
+            },
+            Some(&source),
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let pkg = Package::open(&reused).unwrap();
+        let pairs = extract_comment_author_and_idx(pkg.part("ppt/comments/comment1.xml").unwrap());
+        assert_eq!(pairs, vec![(1, 1), (1, 2)]);
+
+        let authors = parse_comment_authors(pkg.part("ppt/commentAuthors.xml").unwrap()).unwrap();
+        assert_eq!(authors.len(), 2);
+        let carol = authors.iter().find(|a| a.name == "Carol").unwrap();
+        assert_eq!(carol.id, 1);
+        assert_eq!(carol.last_idx, 2);
+        assert_no_dangling_internal_relationships(&reused);
+    }
+
+    #[test]
+    fn duplicate_slide_comment_idx_overflow_returns_error() {
+        let max_idx = u32::MAX;
+        let comment_xml = format!(
+            "<p:cmLst xmlns:p=\"{PRESENTATION_NS}\"><p:cm authorId=\"0\" idx=\"{max_idx}\"><p:text>Max</p:text></p:cm></p:cmLst>"
+        );
+        let authors_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:cmAuthorLst xmlns:p=\"{PRESENTATION_NS}\"><p:cmAuthor id=\"0\" name=\"Alice\" initials=\"A\" lastIdx=\"{max_idx}\" clrIdx=\"0\"/></p:cmAuthorLst>"
+        );
+        let deck = build_deck_with_master_and_comments(
+            1,
+            2_147_483_648,
+            &[2_147_483_649],
+            &[Some(comment_xml.as_str())],
+            Some(("ppt/commentAuthors.xml", authors_xml.as_str())),
+        );
+
+        let err = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::Duplicate { slide_index: 0 },
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Comment index space is full"),
+            "unexpected error: {err}"
+        );
     }
 
     fn build_deck_with_layouts(
