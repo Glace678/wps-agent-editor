@@ -75,6 +75,10 @@ fn is_slide_exclusive_relationship(relationship_type: &str) -> bool {
         .any(|suffix| relationship_type.ends_with(suffix))
 }
 
+fn is_hyperlink_relationship(relationship_type: &str) -> bool {
+    relationship_type.ends_with("/hyperlink")
+}
+
 fn is_shared_part_relationship(relationship_type: &str) -> bool {
     const SHARED_SUFFIXES: &[&str] = &[
         "/slideLayout",
@@ -84,6 +88,7 @@ fn is_shared_part_relationship(relationship_type: &str) -> bool {
         "/image",
         "/video",
         "/audio",
+        "/hyperlink",
     ];
     SHARED_SUFFIXES
         .iter()
@@ -97,6 +102,10 @@ fn clone_slide_notes(
     slide_rels: &[u8],
 ) -> AppResult<Vec<u8>> {
     let content_types = parse_content_types(package.part(CONTENT_TYPES_PART)?)?;
+    let registered_slides: HashSet<String> = slide_order(package)?
+        .into_iter()
+        .map(|path| path.to_ascii_lowercase())
+        .collect();
     let mut targets = HashMap::new();
     let mut cloned_targets: HashMap<String, String> = HashMap::new();
     let mut content_overrides = Vec::new();
@@ -137,6 +146,7 @@ fn clone_slide_notes(
             &source_part,
             &destination,
             &content_types,
+            &registered_slides,
             &mut cloned_targets,
             &mut content_overrides,
             0,
@@ -165,6 +175,7 @@ fn clone_part_graph_in_package(
     source_part: &str,
     destination_part: &str,
     content_types: &ContentTypes,
+    registered_slides: &HashSet<String>,
     cloned_targets: &mut HashMap<String, String>,
     content_overrides: &mut Vec<(String, String)>,
     depth: usize,
@@ -200,6 +211,13 @@ fn clone_part_graph_in_package(
             continue;
         }
         let dependency_source = resolve_relationship_target(source_part, &rel.target)?;
+        if is_hyperlink_relationship(&rel.relationship_type) {
+            let rebased = relative_target(destination_part, &dependency_source)?;
+            if rebased != rel.target {
+                target_updates.insert(rel.id, rebased);
+            }
+            continue;
+        }
         if dependency_source.eq_ignore_ascii_case(source_slide) {
             target_updates.insert(
                 rel.id,
@@ -207,8 +225,10 @@ fn clone_part_graph_in_package(
             );
             continue;
         }
+        let dependency_key = dependency_source.to_ascii_lowercase();
         if is_slide_relationship(&rel.relationship_type)
             || is_shared_part_relationship(&rel.relationship_type)
+            || registered_slides.contains(&dependency_key)
         {
             let rebased = relative_target(destination_part, &dependency_source)?;
             if rebased != rel.target {
@@ -216,7 +236,6 @@ fn clone_part_graph_in_package(
             }
             continue;
         }
-        let dependency_key = dependency_source.to_ascii_lowercase();
         if let Some(existing_destination) = cloned_targets.get(&dependency_key) {
             target_updates.insert(
                 rel.id,
@@ -243,6 +262,7 @@ fn clone_part_graph_in_package(
             &dependency_source,
             &dependency_destination,
             content_types,
+            registered_slides,
             cloned_targets,
             content_overrides,
             depth + 1,
@@ -7222,5 +7242,342 @@ mod tests {
         assert!(ct.overrides.contains_key("ppt/theme/themeOverride1.xml"));
         assert!(!ct.overrides.contains_key("ppt/tags/tag1.xml"));
         assert_no_dangling_internal_relationships(&deleted);
+    }
+
+    #[test]
+    fn duplicate_slide_does_not_clone_target_slide_via_notes_internal_hyperlink() {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            CONTENT_TYPES_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\
+<Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/slides/slide2.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"{SLIDE_LAYOUT_CT}\"/>\
+<Override PartName=\"/ppt/notesSlides/notesSlide1.xml\" ContentType=\"{NOTES_SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/notesSlides/notesSlide2.xml\" ContentType=\"{NOTES_SLIDE_CONTENT_TYPE}\"/>\
+</Types>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "_rels/.rels".to_owned(),
+            format!(
+                "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/><p:sldId id=\"257\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_RELS_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide2.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/slide1.xml".to_owned(),
+            simple_slide_xml("Slide 1"),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{NOTES_SLIDE_RELATIONSHIP_TYPE}\" Target=\"../notesSlides/notesSlide1.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/slide2.xml".to_owned(),
+            simple_slide_xml("Slide 2"),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide2.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{NOTES_SLIDE_RELATIONSHIP_TYPE}\" Target=\"../notesSlides/notesSlide2.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slideLayouts/slideLayout1.xml".to_owned(),
+            format!(
+                "<p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sldLayout>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/notesSlides/notesSlide1.xml".to_owned(),
+            format!(
+                "<p:notes xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:notes>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/notesSlides/_rels/notesSlide1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"../slides/slide1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{OFFICE_RELATIONSHIPS_NS}/hyperlink\" Target=\"../slides/slide2.xml\"/>\
+<Relationship Id=\"rId3\" Type=\"{OFFICE_RELATIONSHIPS_NS}/hyperlink\" Target=\"../slides/slide1.xml\"/>\
+<Relationship Id=\"rId4\" Type=\"{OFFICE_RELATIONSHIPS_NS}/hyperlink\" Target=\"https://example.invalid/notes\" TargetMode=\"External\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/notesSlides/notesSlide2.xml".to_owned(),
+            format!(
+                "<p:notes xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:notes>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/notesSlides/_rels/notesSlide2.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"../slides/slide2.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+
+        let deck = zip_entries(entries);
+        let duplicated = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::Duplicate { slide_index: 0 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let pkg = Package::open(&duplicated).unwrap();
+        let slides = slide_order(&pkg).unwrap();
+        assert_eq!(
+            slides,
+            vec![
+                "ppt/slides/slide1.xml",
+                "ppt/slides/slide3.xml",
+                "ppt/slides/slide2.xml",
+            ]
+        );
+        assert!(
+            !pkg.contains("ppt/slides/slide2_wae1.xml"),
+            "notes internal hyperlink must not clone target slide2 into an orphan part"
+        );
+        assert!(
+            !pkg.contains("ppt/slides/slide1_wae1.xml"),
+            "notes internal self-hyperlink must not clone source slide1 into an orphan part"
+        );
+        assert!(
+            !pkg.contains("ppt/notesSlides/notesSlide2_wae1.xml"),
+            "notes internal hyperlink must not clone target slide2's notesSlide"
+        );
+        assert!(pkg.contains("ppt/notesSlides/notesSlide1_wae1.xml"));
+
+        let cloned_notes_rels = parse_relationships(
+            pkg.part("ppt/notesSlides/_rels/notesSlide1_wae1.xml.rels")
+                .unwrap(),
+        )
+        .unwrap();
+        let rel_target = |id: &str| {
+            cloned_notes_rels
+                .iter()
+                .find(|rel| rel.id == id)
+                .map(|rel| rel.target.as_str())
+                .unwrap_or_else(|| panic!("missing relationship {id}"))
+        };
+        assert_eq!(
+            rel_target("rId1"),
+            "../slides/slide3.xml",
+            "reverse /slide relationship on cloned notesSlide must point to the duplicated slide"
+        );
+        assert_eq!(
+            rel_target("rId2"),
+            "../slides/slide2.xml",
+            "internal cross-slide /hyperlink must remain pointed at original slide2.xml"
+        );
+        assert_eq!(
+            rel_target("rId3"),
+            "../slides/slide1.xml",
+            "internal self-jump /hyperlink must keep pointing at original slide1.xml"
+        );
+        assert_eq!(rel_target("rId4"), "https://example.invalid/notes");
+        assert_no_dangling_internal_relationships(&duplicated);
+    }
+
+    #[test]
+    fn duplicate_slide_does_not_clone_target_slide_via_chart_internal_hyperlink_or_registered_slide_rel(
+    ) {
+        const CHART_CT: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+        const XLSX_CT: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+        let xlsx_bytes = b"embedded-chart-workbook".to_vec();
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            CONTENT_TYPES_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Default Extension=\"xlsx\" ContentType=\"{XLSX_CT}\"/>\
+<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\
+<Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/slides/slide2.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"{SLIDE_LAYOUT_CT}\"/>\
+<Override PartName=\"/ppt/charts/chart1.xml\" ContentType=\"{CHART_CT}\"/>\
+</Types>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "_rels/.rels".to_owned(),
+            format!(
+                "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/><p:sldId id=\"257\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_RELS_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide2.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/slide1.xml".to_owned(),
+            simple_slide_xml("Slide 1"),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{OFFICE_RELATIONSHIPS_NS}/chart\" Target=\"../charts/chart1.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/slide2.xml".to_owned(),
+            simple_slide_xml("Slide 2"),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide2.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slideLayouts/slideLayout1.xml".to_owned(),
+            format!(
+                "<p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sldLayout>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/charts/chart1.xml".to_owned(),
+            b"<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"/>"
+                .to_vec(),
+        );
+        entries.insert(
+            "ppt/charts/_rels/chart1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/package\" Target=\"../embeddings/Microsoft_Excel_Worksheet1.xlsx\"/>\
+<Relationship Id=\"rId2\" Type=\"{STRICT_OFFICE_RELATIONSHIPS_NS}/hyperlink\" Target=\"/ppt/slides/slide2.xml\"/>\
+<Relationship Id=\"rId3\" Type=\"http://schemas.example.com/customSlideRef\" Target=\"../slides/slide2.xml\"/>\
+<Relationship Id=\"rId4\" Type=\"{OFFICE_RELATIONSHIPS_NS}/hyperlink\" Target=\"https://example.invalid/chart\" TargetMode=\"External\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx".to_owned(),
+            xlsx_bytes.clone(),
+        );
+
+        let deck = zip_entries(entries);
+        let duplicated = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::Duplicate { slide_index: 0 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let pkg = Package::open(&duplicated).unwrap();
+        assert!(
+            !pkg.contains("ppt/slides/slide2_wae1.xml"),
+            "chart internal hyperlink or registered-slide relationship must not clone slide2"
+        );
+        assert!(pkg.contains("ppt/charts/chart1_wae1.xml"));
+        assert_eq!(
+            pkg.part("ppt/embeddings/Microsoft_Excel_Worksheet1_wae1.xlsx")
+                .unwrap(),
+            xlsx_bytes
+        );
+
+        let cloned_chart_rels =
+            parse_relationships(pkg.part("ppt/charts/_rels/chart1_wae1.xml.rels").unwrap())
+                .unwrap();
+        let rel_target = |id: &str| {
+            cloned_chart_rels
+                .iter()
+                .find(|rel| rel.id == id)
+                .map(|rel| rel.target.as_str())
+                .unwrap_or_else(|| panic!("missing relationship {id}"))
+        };
+        assert_eq!(
+            rel_target("rId1"),
+            "../embeddings/Microsoft_Excel_Worksheet1_wae1.xlsx"
+        );
+        assert_eq!(
+            rel_target("rId2"),
+            "../slides/slide2.xml",
+            "Strict internal /hyperlink must be rebased to original slide2.xml without cloning"
+        );
+        assert_eq!(
+            rel_target("rId3"),
+            "../slides/slide2.xml",
+            "non-hyperlink relationship targeting a registered slide must not clone slide2.xml"
+        );
+        assert_eq!(rel_target("rId4"), "https://example.invalid/chart");
+        assert_no_dangling_internal_relationships(&duplicated);
     }
 }
