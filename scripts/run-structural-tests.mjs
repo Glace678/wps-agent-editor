@@ -345,6 +345,7 @@ const NEEDS_TSX = new Set([
   'test-shell-tab-identity-callbacks.mjs',
   'test-shortcut-settings-tab-navigation.mjs',
   'test-sidebar-collapsed-inert-and-aria.mjs',
+  'test-text-editor-escape-overlay-guard.mjs',
   'test-text-editor-ime-history.mjs',
   'test-text-editor-shell-menu-actions.mjs',
   'test-use-popover-scroll-focus.mjs',
