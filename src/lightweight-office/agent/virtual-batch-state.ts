@@ -673,6 +673,11 @@ export type PdfCandidateSelectionResult<T extends PdfSelectableCandidate> =
     }
   | {
       ok: false
+      error: 'UNSUPPORTED_ROTATED_OR_VERTICAL_TEXT'
+      skippedUnsupportedMatches: number
+    }
+  | {
+      ok: false
       error: 'MATCH_NOT_FOUND'
     }
   | {
@@ -820,6 +825,7 @@ export function selectPdfMatchCandidates<T extends PdfSelectableCandidate>(
     all?: boolean
     occurrence?: number
     skippedDraftMatches: number
+    skippedUnsupportedMatches?: number
   },
 ): PdfCandidateSelectionResult<T> {
   if (anchored.length === 0) {
@@ -828,6 +834,14 @@ export function selectPdfMatchCandidates<T extends PdfSelectableCandidate>(
         ok: false,
         error: 'ACTIVE_DRAFT_CONFLICT',
         skippedDraftMatches: options.skippedDraftMatches,
+      }
+    }
+    const skippedUnsupportedMatches = options.skippedUnsupportedMatches ?? 0
+    if (skippedUnsupportedMatches > 0) {
+      return {
+        ok: false,
+        error: 'UNSUPPORTED_ROTATED_OR_VERTICAL_TEXT',
+        skippedUnsupportedMatches,
       }
     }
     return {

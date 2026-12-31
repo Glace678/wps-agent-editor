@@ -96,6 +96,65 @@ export function computeBodyLetterSpacingPt(
   return Math.abs(clamped) >= 0.03 ? Number(clamped.toFixed(3)) : undefined
 }
 
+const CJK_OR_FULLWIDTH_RE = /[\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\ufe10-\ufe6f\uff00-\uff60\uffe0-\uffe6]/
+const NARROW_ASCII_RE = /^[ijlI1|!.,;:'"`]$/
+const WIDE_ASCII_RE = /^[MWmw@%]$/
+const UPPER_ASCII_RE = /^[A-Z]$/
+
+function estimateCharWidthPt(ch: string, fontSize: number, bold: boolean): number {
+  let factor = 0.56
+  if (ch === ' ') {
+    factor = 0.28
+  } else if (CJK_OR_FULLWIDTH_RE.test(ch)) {
+    factor = 1.0
+  } else if (NARROW_ASCII_RE.test(ch)) {
+    factor = 0.35
+  } else if (WIDE_ASCII_RE.test(ch)) {
+    factor = 0.85
+  } else if (UPPER_ASCII_RE.test(ch)) {
+    factor = 0.68
+  }
+  return fontSize * factor * (bold ? 1.06 : 1)
+}
+
+function estimateStyledLineWidthPt(
+  record: PdfTextAnnotationRecord,
+  lineText: string,
+  spans: PdfTextSpan[] | undefined,
+  letterSpacingPt: number,
+): number {
+  const baseBold = record.font.weight >= 700
+  const fontSize = record.fontSize
+  let width = 0
+  let chars = 0
+  if (spans && spans.length > 0) {
+    for (const span of spans) {
+      if (!span.text) {
+        continue
+      }
+      if (span.spaceWidthPt && span.text === ' ') {
+        width += span.spaceWidthPt
+        chars += 1
+        continue
+      }
+      const spanBold = span.bold ?? baseBold
+      for (const ch of span.text) {
+        width += estimateCharWidthPt(ch, fontSize, spanBold)
+        chars += 1
+      }
+    }
+  } else {
+    for (const ch of lineText) {
+      width += estimateCharWidthPt(ch, fontSize, baseBold)
+      chars += 1
+    }
+  }
+  if (letterSpacingPt !== 0 && chars > 1) {
+    width += letterSpacingPt * (chars - 1)
+  }
+  return width
+}
+
 /**
  * Measure the minimum width/height (in PDF points) needed so initial body
  * lines never clip trailing glyphs or wrap onto extra lines in browser fonts.
@@ -115,7 +174,17 @@ export function measureBodyEditMinSizePt(
     sourceLines.forEach((line, idx) => {
       const w = measureStyledLineWidthPt(measurement, line, record.lineSpans?.[idx], letterSpacingPt)
         + (idx === 0 ? firstLineIndent : 0)
-      if (w > widthPt) widthPt = w
+      if (w > widthPt) {
+        widthPt = w
+      }
+    })
+  } else {
+    sourceLines.forEach((line, idx) => {
+      const w = estimateStyledLineWidthPt(record, line, record.lineSpans?.[idx], letterSpacingPt)
+        + (idx === 0 ? firstLineIndent : 0)
+      if (w > widthPt) {
+        widthPt = w
+      }
     })
   }
   const heightPt = sourceLines.length > 1

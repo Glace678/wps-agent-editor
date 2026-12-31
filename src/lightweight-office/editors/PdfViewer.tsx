@@ -21,8 +21,9 @@ import { PdfFindBar } from '../components/PdfFindBar'
 import { PDF_MARKUP_COLORS, PdfToolbar, type PdfEditTool, type PdfPageLayout, type PdfSidebarTab } from '../components/PdfToolbar'
 import { DEFAULT_OFFICE_FONT_FAMILY, getCachedSystemFontFaces, loadSystemFontFaces, normalizeSystemFontFamilyName, type SystemFontFace } from '../utils/system-fonts'
 import { MuPdfClientError, MuPdfWorkerClient } from '../pdf/mupdf-client'
+import { expandBodyReplacementBounds } from '../pdf/pdf-body-edit'
 import { extractEditedLineSpans, samplePageBackgroundColor } from '../pdf/pdf-inline-edit-dom'
-import { computeBodyLetterSpacingPt, hasHeterogeneousSpans, measureBodyEditMinSizePt } from '../pdf/pdf-text-layout'
+import { computeBodyLetterSpacingPt, hasHeterogeneousSpans } from '../pdf/pdf-text-layout'
 import { PDF_BASE_FONTS, pdfMessage } from '../pdf/pdf-messages'
 import { canonicalLayerStyle, fontDescriptor, isEditableTarget, isPdfEmbeddableFont, RESIZE_HANDLE_STYLES, scheduleBlobUrlRevoke } from '../pdf/pdf-viewer-utils'
 import {
@@ -2364,32 +2365,12 @@ export function PdfViewer({
     if (pageInfo) {
       const tracked = computeBodyLetterSpacingPt(annotation, paragraph.lines, pageInfo.width)
       if (tracked !== undefined) annotation.letterSpacingPt = tracked
-      const { widthPt, heightPt } = measureBodyEditMinSizePt(
+      annotation.rect = expandBodyReplacementBounds(
+        canonicalRect,
         annotation,
         paragraph.lines.map((line) => line.text),
-      )
-      const neededW = widthPt > 0 ? (widthPt + 4) / pageInfo.width : 0
-      const neededH = heightPt > 0 ? heightPt / pageInfo.height : 0
-      const maxH = Math.max(canonicalRect.height, 1 - canonicalRect.y - 0.004)
-      if (neededW > canonicalRect.width) {
-        if (annotation.align === 'right') {
-          const right = canonicalRect.x + canonicalRect.width
-          const nextX = Math.max(0.004, right - neededW)
-          const nextW = Math.min(1 - nextX - 0.004, Math.max(canonicalRect.width, right - nextX, neededW))
-          annotation.rect = { ...annotation.rect, x: nextX, width: nextW }
-        } else if (annotation.align === 'center') {
-          const center = canonicalRect.x + canonicalRect.width / 2
-          const targetW = Math.min(1 - 0.008, neededW)
-          const nextX = Math.min(Math.max(0.004, center - targetW / 2), 1 - targetW - 0.004)
-          annotation.rect = { ...annotation.rect, x: nextX, width: targetW }
-        } else {
-          const maxW = Math.max(canonicalRect.width, 1 - canonicalRect.x - 0.004)
-          annotation.rect = { ...annotation.rect, width: Math.min(maxW, neededW) }
-        }
-      }
-      if (neededH > annotation.rect.height + 0.001) {
-        annotation.rect = { ...annotation.rect, height: Math.min(maxH, neededH) }
-      }
+        pageInfo,
+      ).rect
     }
     bodyDraftsRef.current.set(annotation.id, {
       annotation,
