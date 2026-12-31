@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
 import type { FileStatInfo } from '../src/types/file'
 import { getShrinkStoreCalls, initializeMuPdf, mupdf, PdfWorkerError, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
-import { canRedoJournal, journalState, mutationResult, openResult } from '../src/lightweight-office/pdf/mupdf-annotations'
+import { canRedoJournal, journalState, markDocumentSaved, mutationResult, openResult } from '../src/lightweight-office/pdf/mupdf-annotations'
 import { optimizeSavedPdfBuffer, saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
 import { beginJournalBatch, endJournalBatch, undoJournalOperation, upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
 import type { PdfTextAnnotationRecord } from '../src/lightweight-office/pdf/mupdf-protocol'
@@ -1070,6 +1070,19 @@ function verifyBatchJournalAtomicityAndRollbackRedoIsolation(pdfBytes: ArrayBuff
       upsertTextAnnotation(state, makeTextAnnotation('B2-FAILED-PARTIAL'))
     })
     assert.equal(countPageAnnotations(state.document, 0), 3)
+    assert.equal(state.journalBatchOperationOpen, true)
+
+    // NEW-01 worker-level guard: saveDocument and markDocumentSaved must refuse to run while a batch is open.
+    assert.throws(
+      () => saveDocument(state),
+      (err: unknown) => err instanceof PdfWorkerError && err.code === 'batch-in-progress',
+      'saveDocument must reject while journalBatchOperationOpen === true',
+    )
+    assert.throws(
+      () => markDocumentSaved(state, { journalPosition: 1, journalEpoch: state.journalEpoch ?? 0 }),
+      (err: unknown) => err instanceof PdfWorkerError && err.code === 'batch-in-progress',
+      'markDocumentSaved must reject while journalBatchOperationOpen === true',
+    )
 
     const rollbackOutcome = undoJournalOperation(state, {
       discardRedo: true,
@@ -1082,6 +1095,23 @@ function verifyBatchJournalAtomicityAndRollbackRedoIsolation(pdfBytes: ArrayBuff
     assert.equal(journalState(state).canRedo, false, 'Batch 2 rollback must leave canRedo === false')
     assert.equal(canRedoJournal(state), false, 'canRedoJournal must block replaying failed Batch 2')
     assert.equal(journalState(state).canUndo, true, 'Batch 1 must remain undoable after Batch 2 rollback')
+
+    // After Batch 2 closes, saving and markDocumentSaved succeed and anchor both position and epoch.
+    const savedAfterRollback = saveDocument(state)
+    const markedClean = markDocumentSaved(state, {
+      journalPosition: savedAfterRollback.journalPosition,
+      journalEpoch: savedAfterRollback.journalEpoch,
+    })
+    assert.equal(markedClean.dirty, false, 'markDocumentSaved after batch rollback must clear dirty')
+
+    // Advancing journalEpoch without matching savedJournalEpoch must keep dirty === true even at same position.
+    state.journalEpoch = (state.journalEpoch ?? 0) + 1
+    assert.equal(journalState(state).dirty, true, 'diverged journalEpoch must report dirty === true even at same journal position')
+    markDocumentSaved(state, {
+      journalPosition: savedAfterRollback.journalPosition,
+      journalEpoch: state.journalEpoch,
+    })
+    assert.equal(journalState(state).dirty, false, 'anchoring at current journalEpoch must restore clean state')
 
     // Undoing Batch 1 in 1 step still works, and redoing Batch 1 stops before failed Batch 2.
     undoJournalOperation(state)

@@ -15,6 +15,7 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createWordDirtyState, fingerprintWordDoc } from '../src/lightweight-office/editors/word-dirty-state'
+import { documentBridge, SaveBarrierError } from '../src/lightweight-office/agent/document-bridge'
 import { hasUnreportedDraft, registerDocumentDirtyProbe } from '../src/stores/editor.store'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -666,8 +667,174 @@ test('incremental WeakMap fingerprint outperforms uncached full-tree hashing on 
   )
 })
 
-if (process.exitCode) {
-  console.error(`\n${passed} passed before failure`)
-  process.exit(1)
+test('NEW-06: mid-export mutation F1->F2 followed by rollback to F1 keeps dirty=true and completeSave=false', () => {
+  const makeDoc = (text: string) => ({
+    type: { name: 'doc' },
+    childCount: 1,
+    child: () => ({
+      type: { name: 'paragraph' },
+      childCount: 1,
+      child: () => ({ type: { name: 'text' }, text }),
+    }),
+  })
+
+  const state = createWordDirtyState()
+  const fp0 = fingerprintWordDoc(makeDoc('Initial'))!
+  const fp1 = fingerprintWordDoc(makeDoc('BATCH_1'))!
+  const fp2 = fingerprintWordDoc(makeDoc('BATCH_1 + HALF_BATCH_2'))!
+
+  state.setBaselineFingerprint(fp0)
+
+  // Batch 1 commits F1
+  state.recordTransaction({ docChanged: true, isAgent: true }, { isReady: true, isArmed: true })
+  state.consumeEditorUpdate({ isReady: true, isArmed: true, isAgentMutating: true, docFingerprint: fp1 })
+  assert.equal(state.isDirty(), true)
+
+  // Save starts at F1
+  const saveEpoch = state.captureSaveEpoch(fp1)
+
+  // Concurrent Batch 2 step 1 mutates doc to F2 during async instance.export()
+  state.recordTransaction({ docChanged: true, isAgent: true }, { isReady: true, isArmed: true })
+  state.consumeEditorUpdate({ isReady: true, isArmed: true, isAgentMutating: true, docFingerprint: fp2 })
+
+  // Export finishes while doc is at F2 -> recordExportSnapshot records F2 & mid-export mutation
+  state.recordExportSnapshot(saveEpoch, fp2)
+
+  // Batch 2 step 2 fails and rolls back memory to F1
+  state.recordTransaction({ docChanged: true, isAgent: true }, { isReady: true, isArmed: true })
+  state.consumeEditorUpdate({ isReady: true, isArmed: true, isAgentMutating: true, docFingerprint: fp1 })
+
+  // Disk has F2 while memory has F1 -> completeSave MUST return false and isDirty MUST stay true!
+  assert.equal(state.hasEditsSince(saveEpoch, fp1), true)
+  assert.equal(state.completeSave(saveEpoch, fp1), false, 'completeSave must reject clearing dirty when export saw F2 and memory rolled back to F1')
+  assert.equal(state.isDirty(), true, 'isDirty must remain true because disk (F2) !== memory (F1)')
+
+  // Subsequent clean save at F1 (no mutation during export) restores clean state
+  const cleanEpoch = state.captureSaveEpoch(fp1)
+  state.recordExportSnapshot(cleanEpoch, fp1)
+  assert.equal(state.completeSave(cleanEpoch, fp1), true)
+  assert.equal(state.isDirty(), false)
+})
+
+test('NEW-06: WordEditor wraps exportWordDocumentForSave in documentBridge.runWithSaveBarrier and records exported snapshot', () => {
+  assert.match(
+    wordEditorSrc,
+    /documentBridge\.runWithSaveBarrier\([\s\S]*?const saveEpoch = dirtyStateRef\.current\.captureSaveEpoch\(\)[\s\S]*?exportWordDocumentForSave\([\s\S]*?dirtyStateRef\.current\.recordExportSnapshot\(saveEpoch,\s*readWordDocFingerprint\(\)\)/,
+    'WordEditor must hold documentBridge.runWithSaveBarrier around export and record exported snapshot',
+  )
+})
+
+async function runAsyncBarrierTests() {
+  const wordPath = '/tmp/word-barrier-interleaving.docx'
+  let docText = 'BATCH_1'
+  let exportCalls = 0
+  let batch2MutatedDuringExport = false
+  let exportInFlight = false
+
+  const makeMockSuperdoc = () => {
+    const editor = {
+      state: {
+        doc: {
+          type: { name: 'doc' },
+          childCount: 1,
+          child: () => ({
+            type: { name: 'paragraph' },
+            childCount: 1,
+            child: () => ({ type: { name: 'text' }, text: docText }),
+          }),
+          textContent: docText,
+          descendants: (cb: (node: { isText?: boolean; text?: string; type: { name: string } }, pos: number) => boolean | void) => {
+            cb({ type: { name: 'paragraph' } }, 0)
+            cb({ type: { name: 'text' }, isText: true, text: docText }, 1)
+          },
+        },
+      },
+      getText: () => docText,
+    }
+    return {
+      activeEditor: editor,
+    }
+  }
+
+  documentBridge.clear()
+  try {
+    // 1. Export holding save barrier blocks concurrent AI mutation until export finishes.
+    documentBridge.setWord(makeMockSuperdoc() as never, wordPath)
+    let releaseExport!: () => void
+    const exportStarted = new Promise<void>((resolve) => {
+      void (async () => {
+        await documentBridge.runWithSaveBarrier({ filePath: wordPath }, async () => {
+          exportInFlight = true
+          exportCalls += 1
+          resolve()
+          await new Promise<void>((res) => { releaseExport = res })
+          exportInFlight = false
+        })
+      })()
+    })
+    await exportStarted
+    assert.equal(exportCalls, 1)
+
+    // Enqueue a mutating command while export holds the save barrier
+    let agentRanAfterExport = false
+    documentBridge.setWordEditHandler(() => {
+      if (exportInFlight) batch2MutatedDuringExport = true
+      agentRanAfterExport = !exportInFlight
+      docText = 'BATCH_2'
+      return true
+    })
+    const editPromise = documentBridge.execute({
+      action: 'insertText',
+      text: 'BATCH_2',
+      position: 'end',
+    })
+    await new Promise<void>((resolve) => setTimeout(resolve, 15))
+    assert.equal(batch2MutatedDuringExport, false, 'AI mutation must be blocked while Word export holds save barrier')
+    assert.equal(agentRanAfterExport, false, 'AI mutation must wait until export releases save barrier')
+
+    releaseExport()
+    await editPromise
+    assert.equal(batch2MutatedDuringExport, false)
+
+    // 2. Zero extra latency when no AI batch is active
+    const t0 = performance.now()
+    const lease = await documentBridge.acquireSaveBarrier({ filePath: wordPath })
+    lease.release()
+    const elapsedMs = performance.now() - t0
+    assert.ok(elapsedMs < 50, `Uncontended save barrier must acquire immediately (took ${elapsedMs.toFixed(2)}ms)`)
+
+    // 3. Timeout & abort signal cancellation
+    const held = await documentBridge.acquireSaveBarrier({ filePath: wordPath })
+    try {
+      await assert.rejects(
+        () => documentBridge.acquireSaveBarrier({ filePath: wordPath, timeoutMs: 20 }),
+        (err: unknown) => err instanceof SaveBarrierError && err.code === 'SAVE_BARRIER_TIMEOUT',
+      )
+      const ac = new AbortController()
+      const abortedWait = documentBridge.acquireSaveBarrier({ filePath: wordPath, signal: ac.signal })
+      ac.abort()
+      await assert.rejects(
+        () => abortedWait,
+        (err: unknown) => err instanceof SaveBarrierError && err.code === 'SAVE_BARRIER_CANCELLED',
+      )
+    } finally {
+      held.release()
+    }
+
+    console.log('PASS  NEW-06: Word save barrier mutually excludes AI mutations and supports timeout/abort')
+    passed += 1
+  } finally {
+    documentBridge.clear()
+  }
 }
-console.log(`\n${passed} passed`)
+
+runAsyncBarrierTests().then(() => {
+  if (process.exitCode) {
+    console.error(`\n${passed} passed before failure`)
+    process.exit(1)
+  }
+  console.log(`\n${passed} passed`)
+}).catch((err) => {
+  console.error(err)
+  process.exit(1)
+})

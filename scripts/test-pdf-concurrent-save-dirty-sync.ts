@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { JSDOM } from 'jsdom'
-import { documentBridge } from '../src/lightweight-office/agent/document-bridge'
+import { documentBridge, SaveBarrierError } from '../src/lightweight-office/agent/document-bridge'
 import {
   createPdfBridgeAdapter,
   type UsePdfBridgeAdapterOptions,
@@ -64,7 +64,10 @@ function createDeferred<T>(): Deferred<T> {
   return { promise, resolve, reject }
 }
 
-function createJournalBackedMockClient(options?: { failEndBatch?: boolean }) {
+function createJournalBackedMockClient(options?: {
+  failEndBatch?: boolean
+  onBeforeStep2?: () => Promise<void>
+}) {
   let annotations: PdfTextAnnotationRecord[] = []
   const undoStack: PdfTextAnnotationRecord[][] = []
   let journalPosition = 1
@@ -73,11 +76,13 @@ function createJournalBackedMockClient(options?: { failEndBatch?: boolean }) {
   let batchDepth = 0
   let markSavedCalls = 0
   let getJournalStateCalls = 0
+  let saveCalledWhileBatchOpen = false
+  let lastSavedPayloadText = ''
 
   const currentJournalState = (): PdfJournalState => ({
     canUndo: journalPosition > 0,
     canRedo: false,
-    dirty: journalPosition !== savedJournalPosition,
+    dirty: batchDepth > 0 ? true : journalPosition !== savedJournalPosition,
   })
 
   const makeMutationResult = (): PdfMutationResult => ({
@@ -96,12 +101,20 @@ function createJournalBackedMockClient(options?: { failEndBatch?: boolean }) {
       images: [],
     }),
     invalidateTextLayer: () => {},
-    save: async () => ({
-      data: new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52]).buffer,
-      journalPosition,
-      journalEpoch,
-      ...currentJournalState(),
-    }),
+    save: async () => {
+      if (batchDepth > 0) {
+        saveCalledWhileBatchOpen = true
+        throw new Error('batch-in-progress: save called while PDF batch is open')
+      }
+      lastSavedPayloadText = annotations.map((a) => a.text).join('|')
+      const encoded = new TextEncoder().encode(`%PDF-1.4 ${lastSavedPayloadText}`)
+      return {
+        data: encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength),
+        journalPosition,
+        journalEpoch,
+        ...currentJournalState(),
+      }
+    },
     markSaved: async (opts?: { journalPosition?: number; journalEpoch?: number }): Promise<PdfMutationResult> => {
       markSavedCalls += 1
       const targetPos = opts?.journalPosition ?? journalPosition
@@ -138,6 +151,9 @@ function createJournalBackedMockClient(options?: { failEndBatch?: boolean }) {
 
   const upsertText = async (_c: MuPdfWorkerClient, record: PdfTextAnnotationRecord): Promise<PdfMutationResult> => {
     if (record.text === '__runtime_fail_step2__') {
+      if (options?.onBeforeStep2) {
+        await options.onBeforeStep2()
+      }
       throw new Error('simulated runtime write failure on step 2')
     }
     undoStack.push([...annotations])
@@ -153,6 +169,8 @@ function createJournalBackedMockClient(options?: { failEndBatch?: boolean }) {
     getMarkSavedCalls: () => markSavedCalls,
     getJournalStateCalls: () => getJournalStateCalls,
     getBatchDepth: () => batchDepth,
+    wasSaveCalledWhileBatchOpen: () => saveCalledWhileBatchOpen,
+    getLastSavedPayloadText: () => lastSavedPayloadText,
     currentJournalState,
   }
 }
@@ -211,7 +229,10 @@ async function runTests(): Promise<void> {
       },
     })
 
-    const createScenarioHarness = async (opts?: { failEndBatch?: boolean }) => {
+    const createScenarioHarness = async (opts?: {
+      failEndBatch?: boolean
+      onBeforeStep2?: () => Promise<void>
+    }) => {
       documentBridge.clear()
       const mock = createJournalBackedMockClient(opts)
       const rootEl = dom.window.document.querySelector('#host')!
@@ -495,6 +516,121 @@ async function runTests(): Promise<void> {
       } finally {
         pendingSaveWrite = null
         saveWriteStarted = null
+        await h.cleanup()
+      }
+    }
+
+    // Scenario 5 (NEW-01): Batch 1 commits BATCH_1; Batch 2 writes HALF_BATCH_2 in step 1,
+    // pauses before step 2 fails & rolls back, while user triggers Ctrl+S save mid-Batch 2.
+    // Save must wait for Batch 2 rollback + endBatch, write ONLY BATCH_1 to disk, and leave
+    // disk, memory, and dirty state 100% consistent.
+    {
+      const step2Reached = createDeferred<void>()
+      const releaseStep2 = createDeferred<void>()
+      const h = await createScenarioHarness({
+        onBeforeStep2: async () => {
+          step2Reached.resolve()
+          await releaseStep2.promise
+        },
+      })
+      try {
+        // Batch 1 commits BATCH_1
+        const batch1Res = await documentBridge.execute({
+          action: 'batchEdits',
+          edits: [
+            { tool: 'insert_text', args: { text: 'BATCH_1', position: 'end' } },
+          ],
+        }) as { success: boolean; changed?: boolean }
+        assert.equal(batch1Res.success, true)
+        assert.deepEqual(h.mock.getAnnotations().map((a) => a.text), ['BATCH_1'])
+        assert.equal(h.dirtyRef.current, true)
+
+        // Batch 2 writes HALF_BATCH_2 and pauses before step 2 fails
+        let batch2Res!: { success: boolean; changed?: boolean; rolledBack?: boolean }
+        await act(async () => {
+          const batch2Promise = documentBridge.execute({
+            action: 'batchEdits',
+            edits: [
+              { tool: 'insert_text', args: { text: 'HALF_BATCH_2', position: 'end' } },
+              { tool: 'insert_text', args: { text: '__runtime_fail_step2__', position: 'end' } },
+            ],
+          }) as Promise<{ success: boolean; changed?: boolean; rolledBack?: boolean }>
+
+          await step2Reached.promise
+          assert.deepEqual(
+            h.mock.getAnnotations().map((a) => a.text),
+            ['BATCH_1', 'HALF_BATCH_2'],
+            'HALF_BATCH_2 must be present in memory while Batch 2 is mid-flight',
+          )
+          assert.equal(h.mock.getBatchDepth(), 1, 'PDF batch must be open when save is triggered')
+
+          // Trigger Ctrl+S save while Batch 2 is open
+          const savePromise = h.save()
+          // Give save microtasks a chance to hit the barrier; it must NOT have called client.save() yet.
+          await new Promise<void>((resolve) => setTimeout(resolve, 15))
+          assert.equal(h.mock.wasSaveCalledWhileBatchOpen(), false, 'save must not call client.save() while Batch 2 is open')
+          assert.equal(h.mock.getLastSavedPayloadText(), '', 'save must wait on barrier before exporting')
+
+          // Release step 2 -> fails -> rolls back HALF_BATCH_2 -> endBatch -> releases barrier -> save runs
+          releaseStep2.resolve()
+          ;[batch2Res] = await Promise.all([batch2Promise, savePromise])
+          await h.mutationQueueRef.current
+        })
+
+        assert.equal(batch2Res.success, false)
+        assert.equal(batch2Res.rolledBack, true)
+        assert.equal(h.mock.wasSaveCalledWhileBatchOpen(), false)
+        assert.equal(h.mock.getBatchDepth(), 0)
+        assert.deepEqual(h.mock.getAnnotations().map((a) => a.text), ['BATCH_1'], 'memory must contain only BATCH_1')
+        assert.equal(h.mock.getLastSavedPayloadText(), 'BATCH_1', 'exported PDF must contain only BATCH_1, never HALF_BATCH_2')
+        assert.equal(fs.readFileSync(pdfPath, 'utf8'), '%PDF-1.4 BATCH_1', 'disk file must contain only BATCH_1')
+        assert.equal(h.dirtyRef.current, false, 'dirtyRef must be clean after atomic save of BATCH_1')
+        assert.equal(h.getTabDirty(), false, 'tab dirty indicator must be clean')
+        assert.equal(h.mock.currentJournalState().dirty, false, 'worker journal dirty must be false')
+      } finally {
+        await h.cleanup()
+      }
+    }
+
+    // Scenario 6: Save barrier wait must support timeout and tab-switch cancellation so save never hangs.
+    {
+      const step2Reached = createDeferred<void>()
+      const releaseStep2 = createDeferred<void>()
+      const h = await createScenarioHarness({
+        onBeforeStep2: async () => {
+          step2Reached.resolve()
+          await releaseStep2.promise
+        },
+      })
+      try {
+        const batchPromise = documentBridge.execute({
+          action: 'batchEdits',
+          edits: [
+            { tool: 'insert_text', args: { text: 'STUCK_BATCH', position: 'end' } },
+            { tool: 'insert_text', args: { text: '__runtime_fail_step2__', position: 'end' } },
+          ],
+        })
+        await step2Reached.promise
+
+        // Timeout rejects cleanly with SAVE_BARRIER_TIMEOUT
+        await assert.rejects(
+          () => documentBridge.acquireSaveBarrier({ filePath: pdfPath, timeoutMs: 25 }),
+          (err: unknown) => err instanceof SaveBarrierError && err.code === 'SAVE_BARRIER_TIMEOUT',
+          'acquireSaveBarrier must reject with SAVE_BARRIER_TIMEOUT when batch does not finish in time',
+        )
+
+        // Tab switch (document identity change) rejects waiting save immediately with SAVE_BARRIER_CANCELLED
+        const waitForSwitch = documentBridge.acquireSaveBarrier({ filePath: pdfPath, timeoutMs: 5_000 })
+        documentBridge.setPlainText('switched to another tab', path.join(tempDir, 'other.txt'), 'system')
+        await assert.rejects(
+          () => waitForSwitch,
+          (err: unknown) => err instanceof SaveBarrierError && err.code === 'SAVE_BARRIER_CANCELLED',
+          'acquireSaveBarrier must cancel immediately on tab switch',
+        )
+
+        releaseStep2.resolve()
+        await batchPromise
+      } finally {
         await h.cleanup()
       }
     }

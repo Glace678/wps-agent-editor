@@ -44,6 +44,8 @@ export interface WordEditorUpdateResult {
 
 interface WordSaveSnapshot {
   fingerprint: string | null
+  exportedFingerprint?: string | null
+  mutatedDuringExport?: boolean
   externalMutationEpoch: number
 }
 
@@ -412,6 +414,28 @@ export class WordDirtyState {
     return epoch
   }
 
+  recordExportSnapshot(saveEpoch: number, exportedFingerprint?: string | null): void {
+    if (exportedFingerprint !== undefined && exportedFingerprint !== null) {
+      this._currentFingerprint = exportedFingerprint
+    }
+    const snapshot = this._saveSnapshots.get(saveEpoch)
+    if (!snapshot) return
+    const nextFingerprint = exportedFingerprint !== undefined
+      ? exportedFingerprint
+      : this._currentFingerprint
+    const fingerprintChanged = snapshot.fingerprint !== null
+      && nextFingerprint !== null
+      && nextFingerprint !== snapshot.fingerprint
+    const mutatedDuringExport = fingerprintChanged
+      || this._editEpoch !== saveEpoch
+      || this._externalMutationEpoch !== snapshot.externalMutationEpoch
+      || Boolean(this._pendingBatch?.hasDocChange)
+    snapshot.exportedFingerprint = nextFingerprint
+    if (mutatedDuringExport) {
+      snapshot.mutatedDuringExport = true
+    }
+  }
+
   hasEditsSince(saveEpoch: number, currentFingerprint?: string | null): boolean {
     if (currentFingerprint !== undefined && currentFingerprint !== null) {
       this._currentFingerprint = currentFingerprint
@@ -420,14 +444,21 @@ export class WordDirtyState {
       return true
     }
     const snapshot = this._saveSnapshots.get(saveEpoch)
+    if (snapshot?.mutatedDuringExport) {
+      return true
+    }
     if (snapshot && this._externalMutationEpoch !== snapshot.externalMutationEpoch) {
       return true
     }
+    const snapshotFingerprint = snapshot?.exportedFingerprint ?? snapshot?.fingerprint ?? null
     if (this._editEpoch === saveEpoch) {
+      if (snapshotFingerprint !== null && this._currentFingerprint !== null) {
+        return this._currentFingerprint !== snapshotFingerprint
+      }
       return false
     }
-    if (snapshot && snapshot.fingerprint !== null && this._currentFingerprint !== null) {
-      return this._currentFingerprint !== snapshot.fingerprint
+    if (snapshotFingerprint !== null && this._currentFingerprint !== null) {
+      return this._currentFingerprint !== snapshotFingerprint
     }
     return true
   }
@@ -435,16 +466,24 @@ export class WordDirtyState {
   completeSave(saveEpoch: number, currentFingerprint?: string | null): boolean {
     const snapshot = this._saveSnapshots.get(saveEpoch)
     if (this.hasEditsSince(saveEpoch, currentFingerprint)) {
-      if (snapshot && snapshot.fingerprint !== null) {
-        // The written snapshot is now on disk; update the saved baseline so
-        // undoing the in-flight edits back to that snapshot restores clean state.
-        this._savedFingerprint = snapshot.fingerprint
-        this._savedExternalMutationEpoch = snapshot.externalMutationEpoch
+      if (snapshot?.mutatedDuringExport) {
+        // Export ran concurrently with an in-flight mutation, so the disk
+        // snapshot cannot be safely matched against the pre-export baseline.
+        this._savedFingerprint = null
+        this._savedEpoch = -1
+      } else {
+        const writtenFingerprint = snapshot?.exportedFingerprint ?? snapshot?.fingerprint ?? null
+        if (snapshot && writtenFingerprint !== null) {
+          // The written snapshot is now on disk; update the saved baseline so
+          // undoing the in-flight edits back to that snapshot restores clean state.
+          this._savedFingerprint = writtenFingerprint
+          this._savedExternalMutationEpoch = snapshot.externalMutationEpoch
+        }
       }
       return false
     }
     this._savedEpoch = this._editEpoch
-    const nextSavedFingerprint = this._currentFingerprint ?? snapshot?.fingerprint ?? null
+    const nextSavedFingerprint = snapshot?.exportedFingerprint ?? this._currentFingerprint ?? snapshot?.fingerprint ?? null
     if (nextSavedFingerprint !== null) {
       this._savedFingerprint = nextSavedFingerprint
     }

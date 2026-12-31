@@ -626,6 +626,8 @@ export function canRedoJournal(state: OpenDocumentState): boolean {
   return true
 }
 
+const savedJournalEpochByState = new WeakMap<OpenDocumentState, number | null>()
+
 export function journalState(state: OpenDocumentState): Pick<PdfMutationResult, 'canUndo' | 'canRedo' | 'dirty'> {
   if (!state.journalEnabled || typeof state.document.getJournal !== 'function') {
     return { canUndo: false, canRedo: false, dirty: false }
@@ -635,10 +637,15 @@ export function journalState(state: OpenDocumentState): Pick<PdfMutationResult, 
   }
   const journal = state.document.getJournal()
   const savedPosition = state.savedJournalPosition === undefined ? 0 : state.savedJournalPosition
+  const currentEpoch = state.journalEpoch ?? 0
+  const savedEpoch = savedJournalEpochByState.get(state)
+  const epochMatches = savedEpoch === undefined
+    ? currentEpoch === 0
+    : savedEpoch === currentEpoch
   return {
     canUndo: typeof state.document.canUndo === 'function' ? state.document.canUndo() : false,
     canRedo: canRedoJournal(state),
-    dirty: savedPosition === null ? true : journal.position !== savedPosition,
+    dirty: savedPosition === null ? true : (journal.position !== savedPosition || !epochMatches),
   }
 }
 
@@ -691,6 +698,7 @@ export function checkpointDocumentJournal(
     replacement = undefined
     state.journalEpoch = (state.journalEpoch ?? 0) + 1
     state.savedJournalPosition = options?.markSaved ? 0 : null
+    savedJournalEpochByState.set(state, options?.markSaved ? state.journalEpoch : null)
     state.maxJournalRedoPosition = null
     invalidateAnnotationIndex(state)
     destroyObject(previous)
@@ -728,6 +736,12 @@ export function markDocumentSaved(
   if (!state.journalEnabled || typeof state.document.getJournal !== 'function') {
     return { checkpointed: false, ...journalState(state) }
   }
+  if (state.journalBatchOperationOpen) {
+    throw new PdfWorkerError(
+      'batch-in-progress',
+      'Cannot mark PDF saved while a journal batch operation is still open',
+    )
+  }
   const journal = state.document.getJournal()
   const currentPosition = journal.position
   const currentSteps = journal.steps.length
@@ -741,6 +755,7 @@ export function markDocumentSaved(
     && targetPosition <= currentSteps
   if (targetEpoch !== currentEpoch || !positionValid) {
     state.savedJournalPosition = null
+    savedJournalEpochByState.set(state, null)
     return { checkpointed: false, ...journalState(state) }
   }
 
@@ -756,6 +771,7 @@ export function markDocumentSaved(
     if (checkpointed) return { checkpointed: true, ...journalState(state) }
   }
   state.savedJournalPosition = targetPosition
+  savedJournalEpochByState.set(state, currentEpoch)
   return { checkpointed: false, ...journalState(state) }
 }
 

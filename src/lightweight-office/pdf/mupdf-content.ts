@@ -715,6 +715,12 @@ export function saveDocument(
   // Also never checkpoint the live journal here before disk persistence completes;
   // post-save checkpointing runs inside `markDocumentSaved` after `saveBinary` succeeds.
   trimStore(0)
+  if (state.journalBatchOperationOpen) {
+    throw new PdfWorkerError(
+      'batch-in-progress',
+      'Cannot save PDF while a journal batch operation is still open',
+    )
+  }
   let rawBuffer: InstanceType<typeof mupdf.Buffer> | undefined
   let scratch: InstanceType<typeof mupdf.PDFDocument> | undefined
   let finalBuffer: InstanceType<typeof mupdf.Buffer> | undefined

@@ -33,7 +33,7 @@ import type { LanguageCode } from '@/lib/i18n'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { LiveFeedback } from '@/components/ui/live-feedback'
 import { readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
-import { documentBridge, type WordEditMenuAction } from '../agent/document-bridge'
+import { documentBridge, SaveBarrierError, type WordEditMenuAction } from '../agent/document-bridge'
 import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
 import { createWordDirtyState, fingerprintWordDoc } from './word-dirty-state'
 import {
@@ -2237,24 +2237,46 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     saveInFlightCountRef.current += 1
     const save = saveChainRef.current.then(async () => {
       if (instanceRef.current !== instance) return
-      dirtyStateRef.current.syncContentFingerprint(readWordDocFingerprint())
-      const saveEpoch = dirtyStateRef.current.captureSaveEpoch()
-      const sourceDocument = documentRef.current ?? sourceDocumentWeakRef.current?.deref() ?? null
-      if (canUseWordExportWorker()) {
-        if (!exportWorkerClientRef.current) {
-          exportWorkerClientRef.current = new WordExportWorkerClient()
+      let exported: { blob: Blob; saveEpoch: number } | null
+      try {
+        exported = await documentBridge.runWithSaveBarrier(
+          {
+            filePath,
+            isCurrent: () => instanceRef.current === instance,
+          },
+          async () => {
+            if (instanceRef.current !== instance) return null
+            dirtyStateRef.current.syncContentFingerprint(readWordDocFingerprint())
+            const saveEpoch = dirtyStateRef.current.captureSaveEpoch()
+            const sourceDocument = documentRef.current ?? sourceDocumentWeakRef.current?.deref() ?? null
+            if (canUseWordExportWorker()) {
+              if (!exportWorkerClientRef.current) {
+                exportWorkerClientRef.current = new WordExportWorkerClient()
+              }
+              const workerClient = exportWorkerClientRef.current
+              ;(instance as WordSuperdocWithCleanups).__wpsDocxPackager = (payload) =>
+                workerClient.packageDocx(payload)
+            }
+            const blob = await exportWordDocumentForSave({
+              exportDocx: () => instance.export({ triggerDownload: false }),
+              tracker: activeExportRef,
+              sourceDocument,
+              isCurrent: () => instanceRef.current === instance,
+            })
+            if (instanceRef.current === instance) {
+              dirtyStateRef.current.recordExportSnapshot(saveEpoch, readWordDocFingerprint())
+            }
+            return blob ? { blob, saveEpoch } : null
+          },
+        )
+      } catch (error) {
+        if (error instanceof SaveBarrierError && error.code === 'SAVE_BARRIER_CANCELLED' && instanceRef.current !== instance) {
+          return
         }
-        const workerClient = exportWorkerClientRef.current
-        ;(instance as WordSuperdocWithCleanups).__wpsDocxPackager = (payload) =>
-          workerClient.packageDocx(payload)
+        throw error
       }
-      const blob = await exportWordDocumentForSave({
-        exportDocx: () => instance.export({ triggerDownload: false }),
-        tracker: activeExportRef,
-        sourceDocument,
-        isCurrent: () => instanceRef.current === instance,
-      })
-      if (!blob) return
+      if (!exported) return
+      const { blob, saveEpoch } = exported
 
       let decision: SaveConflictDecision = mode === 'save-as' ? 'save-as' : 'proceed'
       if (mode === 'save') {
