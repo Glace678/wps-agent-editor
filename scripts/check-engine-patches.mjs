@@ -616,7 +616,8 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('this._overflowCacheFlowdata = null;')
       && content.includes('var flushGridSegments = function flushGridSegments(segments)')
       && content.includes('if (Boolean(fillStyle) || isMerge || hasBeforeRenderCell)')
-      && content.includes('var rowMap = map != null ? map[r] : undefined;'),
+      && content.includes('var rowMap = map != null ? map[r] : undefined;')
+      && !content.includes('if (txt.indexOf(error.r) > -1)'),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -668,7 +669,8 @@ for (const dir of ['es', 'lib']) {
   check(
     errSrc.includes('function firstError(')
       && errSrc.includes('function createError(')
-      && errSrc.includes('function toFormulaError('),
+      && errSrc.includes('function toFormulaError(')
+      && errSrc.trimEnd().endsWith('}'),
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/error.js`,
   )
   const divFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', 'divide.js')
