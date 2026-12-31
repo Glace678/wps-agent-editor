@@ -712,6 +712,7 @@ async function main(): Promise<void> {
     runThreeDReferenceSuite(core, label)
     runCellTextToIndexListInvalidationSuite(core, label)
     runSevenScenarioFullRecalcParitySuite(core, label)
+    runRefErrorHandlingAndRecalcSuite(core, label)
   }
 
   console.log('test-excel-formula-recalc passed')
@@ -1276,6 +1277,219 @@ function runSevenScenarioFullRecalcParitySuite(core: CoreModule, label: string):
     core.updateCell(ctx, 1, 0, undefined, '50')
     assert.equal(m[0][1]?.v, 60)
     assertFullRecalcParity(core, ctx, `${label}-scenario7-defined-names`)
+  }
+}
+
+function runRefErrorHandlingAndRecalcSuite(core: CoreModule, label: string): void {
+  // Case 1: Direct #REF!, error-handling functions, IF branches, string literals, and error propagation.
+  {
+    const m = makeMatrix(12, 3)
+    m[0][0] = makeFormulaCell('=IFERROR(#REF!, 42)')
+    m[0][1] = makeFormulaCell('=A1+100')
+    m[1][0] = makeFormulaCell('=#REF!')
+    m[2][0] = makeFormulaCell('=ISERROR(#REF!)')
+    m[3][0] = makeFormulaCell('=ISERR(#REF!)')
+    m[4][0] = makeFormulaCell('=ISNA(#REF!)')
+    m[5][0] = makeFormulaCell('=IF(TRUE, 1, #REF!)')
+    m[6][0] = makeFormulaCell('=IF(FALSE, 1, #REF!)')
+    m[7][0] = makeFormulaCell('="status: #REF!"')
+    m[8][0] = makeFormulaCell('=LEN("#REF!")')
+    m[9][0] = makeFormulaCell('=A1+#REF!')
+    m[10][0] = makeFormulaCell('=SUM(#REF!)')
+
+    const sheet: Sheet = {
+      id: 'ref_direct',
+      name: 'RefDirect',
+      order: 0,
+      row: 12,
+      column: 3,
+      data: m,
+      calcChain: [
+        { r: 0, c: 0, id: 'ref_direct', func: [true, 0, '=IFERROR(#REF!, 42)'] },
+        { r: 0, c: 1, id: 'ref_direct', func: [true, 0, '=A1+100'] },
+        { r: 1, c: 0, id: 'ref_direct', func: [true, 0, '=#REF!'] },
+        { r: 2, c: 0, id: 'ref_direct', func: [true, 0, '=ISERROR(#REF!)'] },
+        { r: 3, c: 0, id: 'ref_direct', func: [true, 0, '=ISERR(#REF!)'] },
+        { r: 4, c: 0, id: 'ref_direct', func: [true, 0, '=ISNA(#REF!)'] },
+        { r: 5, c: 0, id: 'ref_direct', func: [true, 0, '=IF(TRUE, 1, #REF!)'] },
+        { r: 6, c: 0, id: 'ref_direct', func: [true, 0, '=IF(FALSE, 1, #REF!)'] },
+        { r: 7, c: 0, id: 'ref_direct', func: [true, 0, '="status: #REF!"'] },
+        { r: 8, c: 0, id: 'ref_direct', func: [true, 0, '=LEN("#REF!")'] },
+        { r: 9, c: 0, id: 'ref_direct', func: [true, 0, '=A1+#REF!'] },
+        { r: 10, c: 0, id: 'ref_direct', func: [true, 0, '=SUM(#REF!)'] },
+      ],
+    }
+
+    const ctx = createCoreContext(core, [sheet])
+    assert.equal(m[0][0]?.v, 42, `[${label}] =IFERROR(#REF!, 42) must return 42`)
+    assert.equal(m[0][1]?.v, 142, `[${label}] downstream =A1+100 must return 142`)
+    assert.equal(m[1][0]?.v, '#REF!', `[${label}] pure =#REF! must still return #REF!`)
+    assert.equal(m[2][0]?.v, true, `[${label}] =ISERROR(#REF!) must return true`)
+    assert.equal(m[3][0]?.v, true, `[${label}] =ISERR(#REF!) must return true`)
+    assert.equal(m[4][0]?.v, false, `[${label}] =ISNA(#REF!) must return false`)
+    assert.equal(m[5][0]?.v, 1, `[${label}] =IF(TRUE, 1, #REF!) must return 1`)
+    assert.equal(m[6][0]?.v, '#REF!', `[${label}] =IF(FALSE, 1, #REF!) must return #REF!`)
+    assert.equal(m[7][0]?.v, 'status: #REF!', `[${label}] ="status: #REF!" must return literal string`)
+    assert.equal(m[8][0]?.v, 5, `[${label}] =LEN("#REF!") must return 5`)
+    assert.equal(m[9][0]?.v, '#REF!', `[${label}] =A1+#REF! must propagate #REF!`)
+    assert.equal(m[10][0]?.v, '#REF!', `[${label}] =SUM(#REF!) must propagate #REF!`)
+    assertFullRecalcParity(core, ctx, `${label}-ref-direct`)
+  }
+
+  // Case 2: Defined name fallback expansion and incremental recalc when fallback cell changes.
+  {
+    const m = makeMatrix(4, 4)
+    m[0][0] = makeNumCell(15)
+    m[0][1] = makeFormulaCell('=IFERROR(#REF!, A1)')
+    m[0][2] = makeFormulaCell('=B1+100')
+    m[1][1] = makeFormulaCell('=IFERROR(#REF!, FallbackName)')
+
+    const sheet: Sheet = {
+      id: 'ref_fallback',
+      name: 'RefFallback',
+      order: 0,
+      row: 4,
+      column: 4,
+      data: m,
+      calcChain: [
+        { r: 0, c: 1, id: 'ref_fallback', func: [true, 0, '=IFERROR(#REF!, A1)'] },
+        { r: 0, c: 2, id: 'ref_fallback', func: [true, 0, '=B1+100'] },
+        { r: 1, c: 1, id: 'ref_fallback', func: [true, 0, '=IFERROR(#REF!, FallbackName)'] },
+      ],
+    }
+
+    const ctx = core.defaultContext({} as Parameters<CoreModule['defaultContext']>[0])
+    core.ensureSheetIndex([sheet], () => 'ref_fallback')
+    ctx.luckysheetfile = [sheet]
+    ctx.currentSheetId = 'ref_fallback'
+    ;(ctx as Context & { definedNames?: Array<{ name: string; formula: string }> }).definedNames = [
+      { name: 'FallbackName', formula: 'RefFallback!$A$1' },
+    ]
+    for (const entry of sheet.calcChain ?? []) {
+      const formula = entry.func?.[2] ?? ''
+      const res = core.execfunction(ctx, formula, entry.r, entry.c, sheet.id, undefined, false, true)
+      m[entry.r][entry.c] = makeFormulaCell(formula, res[1])
+      entry.func = [true, res[1], formula]
+    }
+    core.setFormulaCellInfoMap(ctx, sheet.calcChain ?? [], m)
+
+    assert.equal(m[0][1]?.v, 15, `[${label}] =IFERROR(#REF!, A1) initial value must be 15`)
+    assert.equal(m[0][2]?.v, 115, `[${label}] downstream =B1+100 initial value must be 115`)
+    assert.equal(m[1][1]?.v, 15, `[${label}] =IFERROR(#REF!, FallbackName) initial value must expand defined name`)
+
+    core.updateCell(ctx, 0, 0, undefined, '60')
+    assert.equal(m[0][1]?.v, 60, `[${label}] =IFERROR(#REF!, A1) must recalculate after editing A1`)
+    assert.equal(m[0][2]?.v, 160, `[${label}] downstream =B1+100 must recalculate after editing A1`)
+    assert.equal(m[1][1]?.v, 60, `[${label}] =IFERROR(#REF!, FallbackName) must recalculate after editing A1`)
+    assertFullRecalcParity(core, ctx, `${label}-ref-fallback-recalc`)
+  }
+
+  // Case 3: End-to-end deleteSheet rewrite preserves error-handling semantics and full-recalc parity.
+  {
+    const m1 = makeMatrix(8, 3)
+    m1[0][0] = makeFormulaCell('=IFERROR(Victim!A1, 42)')
+    m1[0][1] = makeFormulaCell('=A1+100')
+    m1[1][0] = makeFormulaCell('=ISERROR(Victim!A1)')
+    m1[2][0] = makeFormulaCell('=IF(TRUE, 1, Victim!A1)')
+    m1[3][0] = makeFormulaCell('=Victim!A1')
+    m1[4][0] = makeFormulaCell('=SUM(Victim!A1:A2)')
+
+    const m2 = makeMatrix(4, 2)
+    m2[0][0] = makeNumCell(10)
+    m2[1][0] = makeNumCell(20)
+
+    const s1: Sheet = {
+      id: 'ref_del_s1',
+      name: 'Keeper',
+      order: 0,
+      row: 8,
+      column: 3,
+      data: m1,
+      calcChain: [
+        { r: 0, c: 0, id: 'ref_del_s1', func: [true, 0, '=IFERROR(Victim!A1, 42)'] },
+        { r: 0, c: 1, id: 'ref_del_s1', func: [true, 0, '=A1+100'] },
+        { r: 1, c: 0, id: 'ref_del_s1', func: [true, 0, '=ISERROR(Victim!A1)'] },
+        { r: 2, c: 0, id: 'ref_del_s1', func: [true, 0, '=IF(TRUE, 1, Victim!A1)'] },
+        { r: 3, c: 0, id: 'ref_del_s1', func: [true, 0, '=Victim!A1'] },
+        { r: 4, c: 0, id: 'ref_del_s1', func: [true, 0, '=SUM(Victim!A1:A2)'] },
+      ],
+    }
+    const s2: Sheet = {
+      id: 'ref_del_s2',
+      name: 'Victim',
+      order: 1,
+      row: 4,
+      column: 2,
+      data: m2,
+      calcChain: [],
+    }
+
+    const ctx = createCoreContext(core, [s1, s2])
+    ctx.allowEdit = true
+    assert.equal(m1[0][0]?.v, 10)
+    assert.equal(m1[0][1]?.v, 110)
+
+    core.api.deleteSheet(ctx, { id: 'ref_del_s2' })
+    assert.equal(m1[0][0]?.f, '=IFERROR(#REF!, 42)')
+    assert.equal(m1[0][0]?.v, 42, `[${label}] deleteSheet: =IFERROR(#REF!, 42) must evaluate to 42`)
+    assert.equal(m1[0][1]?.v, 142, `[${label}] deleteSheet: downstream =A1+100 must evaluate to 142`)
+    assert.equal(m1[1][0]?.f, '=ISERROR(#REF!)')
+    assert.equal(m1[1][0]?.v, true, `[${label}] deleteSheet: =ISERROR(#REF!) must evaluate to true`)
+    assert.equal(m1[2][0]?.f, '=IF(TRUE, 1, #REF!)')
+    assert.equal(m1[2][0]?.v, 1, `[${label}] deleteSheet: =IF(TRUE, 1, #REF!) must evaluate to 1`)
+    assert.equal(m1[3][0]?.f, '=#REF!')
+    assert.equal(m1[3][0]?.v, '#REF!', `[${label}] deleteSheet: =#REF! must evaluate to #REF!`)
+    assert.equal(m1[4][0]?.f, '=SUM(#REF!)')
+    assert.equal(m1[4][0]?.v, '#REF!', `[${label}] deleteSheet: =SUM(#REF!) must evaluate to #REF!`)
+    assertFullRecalcParity(core, ctx, `${label}-ref-delete-sheet`)
+  }
+
+  // Case 4: End-to-end deleteRowCol rewrite preserves error-handling semantics and full-recalc parity.
+  {
+    const m = makeMatrix(8, 3)
+    m[0][0] = makeNumCell(10)
+    m[1][0] = makeFormulaCell('=IFERROR(A1, 42)')
+    m[1][1] = makeFormulaCell('=A2+100')
+    m[2][0] = makeFormulaCell('=ISERROR(A1)')
+    m[3][0] = makeFormulaCell('=IF(TRUE, 1, A1)')
+    m[4][0] = makeFormulaCell('=A1')
+    m[5][0] = makeFormulaCell('=SUM(A1)')
+
+    const sheet: Sheet = {
+      id: 'ref_del_row',
+      name: 'DelRow',
+      order: 0,
+      row: 8,
+      column: 3,
+      data: m,
+      calcChain: [
+        { r: 1, c: 0, id: 'ref_del_row', func: [true, 0, '=IFERROR(A1, 42)'] },
+        { r: 1, c: 1, id: 'ref_del_row', func: [true, 0, '=A2+100'] },
+        { r: 2, c: 0, id: 'ref_del_row', func: [true, 0, '=ISERROR(A1)'] },
+        { r: 3, c: 0, id: 'ref_del_row', func: [true, 0, '=IF(TRUE, 1, A1)'] },
+        { r: 4, c: 0, id: 'ref_del_row', func: [true, 0, '=A1'] },
+        { r: 5, c: 0, id: 'ref_del_row', func: [true, 0, '=SUM(A1)'] },
+      ],
+    }
+
+    const ctx = createCoreContext(core, [sheet])
+    assert.equal(m[1][0]?.v, 10)
+    assert.equal(m[1][1]?.v, 110)
+
+    core.deleteRowCol(ctx, { type: 'row', start: 0, end: 0, id: 'ref_del_row' })
+    const after = ctx.luckysheetfile[0].data!
+    assert.equal(after[0][0]?.f, '=IFERROR(#REF!,42)')
+    assert.equal(after[0][0]?.v, 42, `[${label}] deleteRowCol: =IFERROR(#REF!,42) must evaluate to 42`)
+    assert.equal(after[0][1]?.v, 142, `[${label}] deleteRowCol: downstream =A1+100 must evaluate to 142`)
+    assert.equal(after[1][0]?.f, '=ISERROR(#REF!)')
+    assert.equal(after[1][0]?.v, true, `[${label}] deleteRowCol: =ISERROR(#REF!) must evaluate to true`)
+    assert.equal(after[2][0]?.f, '=IF(TRUE,1,#REF!)')
+    assert.equal(after[2][0]?.v, 1, `[${label}] deleteRowCol: =IF(TRUE,1,#REF!) must evaluate to 1`)
+    assert.equal(after[3][0]?.f, '=#REF!')
+    assert.equal(after[3][0]?.v, '#REF!', `[${label}] deleteRowCol: =#REF! must evaluate to #REF!`)
+    assert.equal(after[4][0]?.f, '=SUM(#REF!)')
+    assert.equal(after[4][0]?.v, '#REF!', `[${label}] deleteRowCol: =SUM(#REF!) must evaluate to #REF!`)
+    assertFullRecalcParity(core, ctx, `${label}-ref-delete-rowcol`)
   }
 }
 
