@@ -11,19 +11,29 @@ import {
   getRegisteredCacheParticipantIds,
   notifyFileMutated,
 } from '../src/lib/cache-lifecycle'
-import { resetWindowEventStateForTest } from '../src/lib/window-events'
+import { handleWindowOccludedEvent, resetWindowEventStateForTest } from '../src/lib/window-events'
 import { DESKTOP_COMMANDS } from '../src/platform/commands'
 import { desktopApi } from '../src/platform/desktop'
 import { forgetFileGrant, registerFileGrant } from '../src/platform/grants'
 import { configureTauriBindings } from '../src/platform/transport'
 import { MuPdfClientError, MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
-import { validPdfResult, type PdfPageInfo, type PdfPageLink, type PdfTextLayer, type PdfWorkerRequest } from '../src/lightweight-office/pdf/mupdf-protocol'
+import {
+  validPdfResult,
+  type PdfAnnotationRecord,
+  type PdfOpenResult,
+  type PdfPageInfo,
+  type PdfPageLink,
+  type PdfTextLayer,
+  type PdfWorkerRequest,
+} from '../src/lightweight-office/pdf/mupdf-protocol'
 import {
   PdfViewStateCache,
   createDefaultPdfViewState,
   pdfViewStateCache,
 } from '../src/lightweight-office/editors/pdf-view-state-cache'
 import {
+  PdfViewer,
+  addInteractivePdfPages,
   registerPdfViewerCacheEviction,
   type PdfUiAnnotation,
   type RenderedPage,
@@ -311,6 +321,7 @@ async function testPdfViewerHiddenCacheEviction(): Promise<void> {
   let textRevBumps = 0
   let linksRevBumps = 0
   let previewRevBumps = 0
+  const hiddenClearEvictedCounts: number[] = []
 
   const unregister = registerPdfViewerCacheEviction({
     filePath: '/docs/60-pages.pdf',
@@ -329,6 +340,7 @@ async function testPdfViewerHiddenCacheEviction(): Promise<void> {
     onTextLayersChanged: () => { textRevBumps += 1 },
     onPageLinksChanged: () => { linksRevBumps += 1 },
     onPreviewUrlsChanged: () => { previewRevBumps += 1 },
+    onHiddenClear: (evictedPreviews) => { hiddenClearEvictedCounts.push(evictedPreviews) },
     revokeBlobUrl: (url) => { revokedUrls.push(url) },
   })
 
@@ -363,6 +375,7 @@ async function testPdfViewerHiddenCacheEviction(): Promise<void> {
     assert.equal(textRevBumps, 2)
     assert.equal(linksRevBumps, 2)
     assert.equal(previewRevBumps, 1)
+    assert.deepEqual(hiddenClearEvictedCounts, [0], 'onHiddenClear must report 0 evicted previews when only visible stamp remained')
 
     const cancelRendersReq = port.requests.find((req) => req.type === 'cancelRenders')
     const cancelTextReq = port.requests.find((req) => req.type === 'cancelTextLayers')
@@ -388,6 +401,588 @@ async function testPdfViewerHiddenCacheEviction(): Promise<void> {
   } finally {
     unregister()
     client.dispose()
+  }
+}
+
+async function testPdfViewerIdleProtectedPagesAlignment(): Promise<void> {
+  const annotations: PdfUiAnnotation[] = [
+    {
+      id: 'stamp-visible',
+      type: 'image',
+      pageIndex: 0,
+      rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+      mimeType: 'image/png',
+    },
+    {
+      id: 'stamp-selected',
+      type: 'image',
+      pageIndex: 7,
+      rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+      mimeType: 'image/png',
+    },
+    {
+      id: 'stamp-draft-page',
+      type: 'image',
+      pageIndex: 9,
+      rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+      mimeType: 'image/png',
+    },
+    {
+      id: 'stamp-pinned-span',
+      type: 'image',
+      pageIndex: 12,
+      rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+      mimeType: 'image/png',
+    },
+    {
+      id: 'stamp-drag-page',
+      type: 'image',
+      pageIndex: 15,
+      rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+      mimeType: 'image/png',
+    },
+    {
+      id: 'stamp-unmounted-offscreen',
+      type: 'image',
+      pageIndex: 18,
+      rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+      mimeType: 'image/png',
+    },
+  ]
+
+  const protectedPages = addInteractivePdfPages(new Set([0, 1, 2]), {
+    totalPages: 20,
+    pinnedSelectionSpan: { minPage: 11, maxPage: 13 },
+    activeDragPage: 15,
+    bodyDrafts: [{ annotation: { pageIndex: 9 } }, { annotation: { pageIndex: 99 } }],
+    selectedAnnotationId: 'stamp-selected',
+    annotations,
+  })
+  assert.deepEqual(
+    [...protectedPages].sort((a, b) => a - b),
+    [0, 1, 2, 7, 9, 11, 12, 13, 15],
+    'addInteractivePdfPages must include visible/prefetch pages plus selected, draft, pinned span, and drag pages within bounds',
+  )
+
+  const revokedUrls: string[] = []
+  const previewUrlsRef = {
+    current: new Map<string, string>([
+      ['stamp-visible', 'blob:visible'],
+      ['stamp-selected', 'blob:selected'],
+      ['stamp-draft-page', 'blob:draft'],
+      ['stamp-pinned-span', 'blob:pinned'],
+      ['stamp-drag-page', 'blob:drag'],
+      ['stamp-unmounted-offscreen', 'blob:offscreen'],
+    ]),
+  }
+  const previewRectDimsRef = {
+    current: new Map<string, string>([
+      ['stamp-visible', '2000x2000'],
+      ['stamp-selected', '2000x2000'],
+      ['stamp-draft-page', '2000x2000'],
+      ['stamp-pinned-span', '2000x2000'],
+      ['stamp-drag-page', '2000x2000'],
+      ['stamp-unmounted-offscreen', '2000x2000'],
+    ]),
+  }
+  const hiddenClearCounts: number[] = []
+  const unregister = registerPdfViewerCacheEviction({
+    filePath: '/docs/idle-interactive.pdf',
+    clientRef: { current: null },
+    getVisiblePages: () => new Set([0]),
+    getIdleProtectedPages: () => protectedPages,
+    getPinnedSelectionSpan: () => ({ minPage: 11, maxPage: 13 }),
+    getAnnotations: () => annotations,
+    renderedPagesRef: { current: new Map() },
+    inFlightRendersRef: { current: new Map() },
+    textLayersRef: { current: new Map() },
+    pageLinksRef: { current: new Map() },
+    previewUrlsRef,
+    previewRectDimsRef,
+    onRenderedPagesChanged: () => {},
+    onTextLayersChanged: () => {},
+    onPageLinksChanged: () => {},
+    onPreviewUrlsChanged: () => {},
+    onHiddenClear: (evictedPreviews) => {
+      hiddenClearCounts.push(evictedPreviews)
+    },
+    revokeBlobUrl: (url) => {
+      revokedUrls.push(url)
+    },
+  })
+
+  try {
+    evictIdleCaches(60_000, Date.now())
+    assert.deepEqual(
+      revokedUrls,
+      ['blob:offscreen'],
+      'evictIdleCaches must protect mounted interactive pages and evict only unmounted offscreen stamp previews',
+    )
+    assert.equal(previewUrlsRef.current.has('stamp-selected'), true)
+    assert.equal(previewUrlsRef.current.has('stamp-draft-page'), true)
+    assert.equal(previewUrlsRef.current.has('stamp-pinned-span'), true)
+    assert.equal(previewUrlsRef.current.has('stamp-drag-page'), true)
+    assert.equal(previewUrlsRef.current.has('stamp-unmounted-offscreen'), false)
+    assert.equal(hiddenClearCounts.length, 0, 'evictIdleCaches must not invoke onHiddenClear')
+
+    clearAllRegisteredCaches()
+    assert.deepEqual(
+      hiddenClearCounts,
+      [4],
+      'clearAllRegisteredCaches must evict non-visible interactive stamp previews and report evicted count to onHiddenClear',
+    )
+    assert.equal(previewUrlsRef.current.has('stamp-visible'), true)
+    assert.equal(previewUrlsRef.current.has('stamp-selected'), false)
+  } finally {
+    unregister()
+  }
+}
+
+async function testPdfViewerStampPreviewEvictAndVisibilityRestore(): Promise<void> {
+  const dom = new JSDOM('<!doctype html><html><body><div id="viewer-root"></div></body></html>', {
+    url: 'http://localhost/',
+  })
+  const keys = [
+    'window',
+    'document',
+    'Element',
+    'HTMLElement',
+    'HTMLCanvasElement',
+    'Node',
+    'Event',
+    'CustomEvent',
+    'MessageEvent',
+    'DOMRect',
+    'ResizeObserver',
+    'IntersectionObserver',
+    'requestAnimationFrame',
+    'cancelAnimationFrame',
+    'Worker',
+    'IS_REACT_ACT_ENVIRONMENT',
+  ] as const
+  const previous = new Map(
+    keys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
+  )
+  const originalCreateObjectURL = URL.createObjectURL
+  const originalRevokeObjectURL = URL.revokeObjectURL
+
+  let visibilityState: DocumentVisibilityState = 'visible'
+  Object.defineProperty(dom.window.document, 'visibilityState', {
+    configurable: true,
+    get: () => visibilityState,
+  })
+  Object.defineProperty(dom.window.document, 'hidden', {
+    configurable: true,
+    get: () => visibilityState === 'hidden',
+  })
+  Object.defineProperty(dom.window.HTMLCanvasElement.prototype, 'getContext', {
+    configurable: true,
+    value: () => ({
+      clearRect() {},
+      drawImage() {},
+      putImageData() {},
+    }),
+  })
+  Object.defineProperty(dom.window, 'matchMedia', {
+    configurable: true,
+    writable: true,
+    value: () => ({
+      matches: false,
+      media: '',
+      onchange: null,
+      addListener() {},
+      removeListener() {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent: () => false,
+    }),
+  })
+
+  class MockResizeObserver {
+    observe(): void {}
+    unobserve(): void {}
+    disconnect(): void {}
+  }
+  class MockIntersectionObserver {
+    observe(): void {}
+    unobserve(): void {}
+    disconnect(): void {}
+  }
+
+  const stampAnnotations: PdfAnnotationRecord[] = [
+    {
+      id: 'stamp-p0',
+      type: 'image',
+      pageIndex: 0,
+      rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+      mimeType: 'image/png',
+    },
+    {
+      id: 'stamp-p1',
+      type: 'image',
+      pageIndex: 1,
+      rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+      mimeType: 'image/png',
+    },
+    {
+      id: 'stamp-p2',
+      type: 'image',
+      pageIndex: 2,
+      rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+      mimeType: 'image/png',
+    },
+    {
+      id: 'stamp-p5',
+      type: 'image',
+      pageIndex: 5,
+      rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+      mimeType: 'image/png',
+    },
+  ]
+
+  const renderStampRequests: Array<{ annotationId: string; pageIndex?: number }> = []
+  let trimStoreCalls = 0
+  let deferredStampResolver: (() => void) | null = null
+  let holdNextStampResponse = false
+
+  class MockPdfWorker extends dom.window.EventTarget {
+    postMessage(request: PdfWorkerRequest): void {
+      const req = structuredClone(request)
+      const respond = (result: unknown) => {
+        this.dispatchEvent(new dom.window.MessageEvent('message', {
+          data: { requestId: req.requestId, documentId: req.documentId, ok: true, result },
+        }))
+      }
+      if (req.type === 'renderStampPreview') {
+        renderStampRequests.push({ annotationId: req.annotationId, pageIndex: req.pageIndex })
+        const finish = () => {
+          respond({
+            annotationId: req.annotationId,
+            previewPng: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).buffer,
+          })
+        }
+        if (holdNextStampResponse) {
+          holdNextStampResponse = false
+          deferredStampResolver = finish
+          return
+        }
+        queueMicrotask(finish)
+        return
+      }
+      queueMicrotask(() => {
+        if (req.type === 'open') {
+          const pages: PdfPageInfo[] = Array.from({ length: 8 }, (_, index) => ({
+            index,
+            width: 600,
+            height: 800,
+          }))
+          const opened: PdfOpenResult = {
+            annotations: structuredClone(stampAnnotations),
+            canUndo: false,
+            canRedo: false,
+            dirty: false,
+            encrypted: false,
+            hasSignatures: false,
+            canAnnotate: true,
+            canEdit: true,
+            canAssemble: true,
+            canPrint: true,
+            canCopy: true,
+            needsPassword: false,
+            pages,
+          }
+          respond(opened)
+          return
+        }
+        if (req.type === 'render') {
+          const w = Math.max(1, Math.round(req.targetWidth))
+          const h = Math.max(1, Math.round((w * 4) / 3))
+          respond({
+            pageIndex: req.pageIndex,
+            width: w,
+            height: h,
+            rgba: new ArrayBuffer(w * h * 4),
+          })
+          return
+        }
+        if (req.type === 'loadTextLayer') {
+          respond(makeTextLayer(req.pageIndex))
+          return
+        }
+        if (req.type === 'loadOutline' || req.type === 'loadPageLinks') {
+          respond([])
+          return
+        }
+        if (req.type === 'trimStore') {
+          trimStoreCalls += 1
+          respond({ trimmed: true })
+          return
+        }
+        respond({ ok: true })
+      })
+    }
+
+    terminate(): void {}
+  }
+
+  let blobSeq = 0
+  const createdBlobUrls: string[] = []
+  URL.createObjectURL = () => {
+    blobSeq += 1
+    const url = `blob:mock-stamp-${blobSeq}`
+    createdBlobUrls.push(url)
+    return url
+  }
+  URL.revokeObjectURL = () => {}
+
+  const overrides: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    Element: dom.window.Element,
+    HTMLElement: dom.window.HTMLElement,
+    HTMLCanvasElement: dom.window.HTMLCanvasElement,
+    Node: dom.window.Node,
+    Event: dom.window.Event,
+    CustomEvent: dom.window.CustomEvent,
+    MessageEvent: dom.window.MessageEvent,
+    DOMRect: class MockDOMRect {
+      x: number
+      y: number
+      width: number
+      height: number
+      top: number
+      left: number
+      right: number
+      bottom: number
+      constructor(x = 0, y = 0, width = 0, height = 0) {
+        this.x = x
+        this.y = y
+        this.width = width
+        this.height = height
+        this.top = y
+        this.left = x
+        this.right = x + width
+        this.bottom = y + height
+      }
+      toJSON() {
+        return {
+          x: this.x,
+          y: this.y,
+          width: this.width,
+          height: this.height,
+          top: this.top,
+          left: this.left,
+          right: this.right,
+          bottom: this.bottom,
+        }
+      }
+    },
+    ResizeObserver: MockResizeObserver,
+    IntersectionObserver: MockIntersectionObserver,
+    requestAnimationFrame: (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0),
+    cancelAnimationFrame: (id: number) => clearTimeout(id),
+    Worker: MockPdfWorker,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  }
+  for (const [key, value] of Object.entries(overrides)) {
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
+  }
+
+  const origGetBCR = dom.window.HTMLElement.prototype.getBoundingClientRect
+  dom.window.HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+    const pageNumAttr = this.getAttribute('data-page-num')
+    if (pageNumAttr) {
+      const idx = Number(pageNumAttr) - 1
+      return new globalThis.DOMRect(0, idx * 900, 600, 800)
+    }
+    if (this.hasAttribute('data-pdf-pages-list')) {
+      return new globalThis.DOMRect(0, 0, 600, 8 * 900)
+    }
+    return origGetBCR.call(this)
+  }
+  Object.defineProperty(dom.window.HTMLElement.prototype, 'clientHeight', {
+    configurable: true,
+    get() {
+      return 800
+    },
+  })
+
+  const pdfBytes = new TextEncoder().encode('%PDF-1.7\nminimal stamp mock')
+  const testFilePath = '/tmp/test-stamp-hidden-eviction.pdf'
+  configureTauriBindings({
+    invoke: async <T,>(command: string): Promise<T> => {
+      if (command === 'documents_read_file') {
+        return pdfBytes as T
+      }
+      if (command === 'files_stat') {
+        return {
+          exists: true,
+          size: pdfBytes.byteLength,
+          modifiedAt: 1_700_000_000_000,
+          createdAt: 1_700_000_000_000,
+          extension: 'pdf',
+        } as T
+      }
+      if (command === 'documents_list_fonts') {
+        return [] as T
+      }
+      return null as T
+    },
+  })
+  registerFileGrant({ path: testFilePath, grantId: 'mock-stamp-hidden-grant' }, 'document')
+  MuPdfWorkerClient.clearWarmPool()
+
+  const container = dom.window.document.getElementById('viewer-root')!
+  const reactRoot = createRoot(container)
+  let ready = false
+
+  const flushViewer = async (passes = 4) => {
+    for (let i = 0; i < passes; i += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15))
+      })
+    }
+  }
+
+  try {
+    await act(async () => {
+      reactRoot.render(
+        createElement(PdfViewer, {
+          filePath: testFilePath,
+          onReady: () => { ready = true },
+          onSaveSuccess: () => {},
+          onRegisterSave: () => {},
+        }),
+      )
+    })
+    await flushViewer(6)
+
+    assert.equal(ready, true, 'PdfViewer must finish opening mock PDF')
+    const initialIds = renderStampRequests.map((req) => req.annotationId).sort()
+    assert.deepEqual(
+      initialIds,
+      ['stamp-p0', 'stamp-p1', 'stamp-p2'],
+      'initial mount must lazily render stamps on mounted pages 0, 1, 2 and skip offscreen page 5',
+    )
+
+    // 1. Hidden eviction via visibilityState = 'hidden' must NOT trigger any renderStampPreview refetch.
+    visibilityState = 'hidden'
+    const requestsBeforeHiddenClear = renderStampRequests.length
+    const blobsBeforeHiddenClear = createdBlobUrls.length
+    await act(async () => {
+      clearAllRegisteredCaches()
+    })
+    await flushViewer(3)
+
+    assert.ok(trimStoreCalls >= 1, 'hidden eviction must invoke trimStore(0)')
+    assert.equal(
+      renderStampRequests.length,
+      requestsBeforeHiddenClear,
+      'hidden clearAllRegisteredCaches must not refetch evicted overscan stamp previews while document is hidden',
+    )
+    assert.equal(
+      createdBlobUrls.length,
+      blobsBeforeHiddenClear,
+      'hidden clearAllRegisteredCaches must not allocate new stamp Blob URLs while document is hidden',
+    )
+
+    // 2. Restoring visibility via visibilitychange must automatically refetch evicted mounted stamps (pages 1 & 2).
+    visibilityState = 'visible'
+    await act(async () => {
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+    })
+    await flushViewer(4)
+
+    const restoredAfterVisibility = renderStampRequests
+      .slice(requestsBeforeHiddenClear)
+      .map((req) => req.annotationId)
+      .sort()
+    assert.deepEqual(
+      restoredAfterVisibility,
+      ['stamp-p1', 'stamp-p2'],
+      'returning to visible via visibilitychange must automatically refetch evicted overscan stamp previews',
+    )
+
+    // 3. Occluded eviction via handleWindowOccludedEvent({ occluded: true }) must NOT refetch while occluded.
+    await act(async () => {
+      handleWindowOccludedEvent({ occluded: true })
+    })
+    const requestsBeforeOccludedClear = renderStampRequests.length
+    await act(async () => {
+      clearAllRegisteredCaches()
+    })
+    await flushViewer(3)
+
+    assert.equal(
+      renderStampRequests.length,
+      requestsBeforeOccludedClear,
+      'occluded clearAllRegisteredCaches must not refetch evicted overscan stamp previews while window is occluded',
+    )
+
+    // 4. Un-occluding via handleWindowOccludedEvent({ occluded: false }) must restore evicted mounted stamps.
+    // Also verify in-flight response racing with occlusion does not commit a Blob URL while hidden.
+    holdNextStampResponse = true
+    await act(async () => {
+      handleWindowOccludedEvent({ occluded: false })
+    })
+    await flushViewer(2)
+    assert.ok(deferredStampResolver !== null, 'expected an in-flight renderStampPreview to hold')
+    const blobsBeforeInFlightHidden = createdBlobUrls.length
+    await act(async () => {
+      handleWindowOccludedEvent({ occluded: true })
+      deferredStampResolver?.()
+      deferredStampResolver = null
+    })
+    await flushViewer(2)
+    assert.equal(
+      createdBlobUrls.length,
+      blobsBeforeInFlightHidden,
+      'in-flight offscreen stamp response completing while hidden must not allocate a Blob URL',
+    )
+
+    const requestsBeforeUnocclude = renderStampRequests.length
+    await act(async () => {
+      handleWindowOccludedEvent({ occluded: false })
+    })
+    await flushViewer(4)
+    assert.ok(
+      renderStampRequests.length > requestsBeforeUnocclude,
+      'un-occluding after dropped in-flight stamp response must refetch the missing mounted stamp preview',
+    )
+
+    // 5. Structural guard: retryForUpdatedDims uses stampPreviewFetchTick and stamp effect does not depend on previewRevision.
+    const viewerSrc = fs.readFileSync(
+      path.join(root, 'src/lightweight-office/editors/PdfViewer.tsx'),
+      'utf8',
+    )
+    assert.match(
+      viewerSrc,
+      /if \(retryForUpdatedDims\)\s*\{\s*setStampPreviewFetchTick\(\(value\) => value \+ 1\)\s*\}/,
+      'retryForUpdatedDims must trigger stamp preview retry via setStampPreviewFetchTick',
+    )
+    assert.match(
+      viewerSrc,
+      /\}, \[annotations, mountedPages, pages\.length, stampPreviewFetchTick\]\)/,
+      'stamp preview lazy-load useEffect must depend on stampPreviewFetchTick rather than previewRevision',
+    )
+  } finally {
+    await act(async () => {
+      reactRoot.unmount()
+    })
+    forgetFileGrant(testFilePath)
+    configureTauriBindings(undefined)
+    MuPdfWorkerClient.clearWarmPool()
+    resetWindowEventStateForTest()
+    URL.createObjectURL = originalCreateObjectURL
+    URL.revokeObjectURL = originalRevokeObjectURL
+    for (const [key, desc] of previous) {
+      if (desc) {
+        Object.defineProperty(globalThis, key, desc)
+      } else {
+        Reflect.deleteProperty(globalThis, key)
+      }
+    }
+    dom.window.close()
   }
 }
 
@@ -625,6 +1220,8 @@ async function main(): Promise<void> {
   await testPdfViewStateCacheMutationAndLifecycle()
   await testWorkerClientTrimStoreAndCancelPageLinks()
   await testPdfViewerHiddenCacheEviction()
+  await testPdfViewerIdleProtectedPagesAlignment()
+  await testPdfViewerStampPreviewEvictAndVisibilityRestore()
   await testPdfPageOrganizerHiddenEvictionAndRestore()
   await testWarmPoolHiddenEvictionAndActiveWorkerIsolation()
   console.log('PDF hidden cache eviction, warm pool lifecycle, worker trimStore, and pdfViewStateCache lifecycle tests passed')

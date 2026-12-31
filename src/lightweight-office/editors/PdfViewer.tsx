@@ -11,7 +11,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
 import { useModalDialog } from '@/lib/use-modal-dialog'
 import { cn } from '@/lib/utils'
-import { subscribeWindowScaleFactor } from '@/lib/window-events'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded, subscribeWindowScaleFactor } from '@/lib/window-events'
 import { desktopApi } from '@/platform'
 import { errorMessage } from '@/platform/app-error'
 import { alertDialog } from '@/platform/dialogs'
@@ -348,6 +348,54 @@ export function computeMountedPdfPages(
   return mounted
 }
 
+export interface InteractivePdfPageState {
+  totalPages: number
+  pinnedSelectionSpan: PdfPinnedSelectionSpan | null
+  activeDragPage?: number
+  bodyDrafts: Iterable<{ readonly annotation: { readonly pageIndex: number } }>
+  selectedAnnotationId: string | null
+  annotations: readonly PdfUiAnnotation[]
+}
+
+export function addInteractivePdfPages(
+  target: Set<number>,
+  state: InteractivePdfPageState,
+): Set<number> {
+  const {
+    totalPages,
+    pinnedSelectionSpan,
+    activeDragPage,
+    bodyDrafts,
+    selectedAnnotationId,
+    annotations,
+  } = state
+  if (totalPages <= 0) {
+    return target
+  }
+  if (pinnedSelectionSpan) {
+    const start = Math.max(0, pinnedSelectionSpan.minPage)
+    const end = Math.min(totalPages - 1, pinnedSelectionSpan.maxPage)
+    for (let index = start; index <= end; index += 1) {
+      target.add(index)
+    }
+  }
+  if (activeDragPage !== undefined && activeDragPage >= 0 && activeDragPage < totalPages) {
+    target.add(activeDragPage)
+  }
+  for (const draft of bodyDrafts) {
+    if (draft.annotation.pageIndex >= 0 && draft.annotation.pageIndex < totalPages) {
+      target.add(draft.annotation.pageIndex)
+    }
+  }
+  if (selectedAnnotationId) {
+    const selected = annotations.find((record) => record.id === selectedAnnotationId)
+    if (selected && selected.pageIndex >= 0 && selected.pageIndex < totalPages) {
+      target.add(selected.pageIndex)
+    }
+  }
+  return target
+}
+
 /**
  * Batch geometry reads before transform writes for transparent PDF text lines
  * so the browser performs at most one layout pass per alignment update.
@@ -558,6 +606,7 @@ export interface RegisterPdfViewerCacheEvictionOptions {
   onTextLayersChanged: () => void
   onPageLinksChanged: () => void
   onPreviewUrlsChanged: () => void
+  onHiddenClear?: (evictedPreviews: number) => void
   revokeBlobUrl?: (url: string) => void
 }
 
@@ -570,7 +619,10 @@ export function registerPdfViewerCacheEviction(
   const participantId = `pdfViewer:${nextPdfViewerCacheParticipantSeq}:${options.filePath}`
   const revokeBlobUrl = options.revokeBlobUrl ?? scheduleBlobUrlRevoke
 
-  const evictOutside = (protectedPages: ReadonlySet<number>, cancelAndTrim: boolean): number => {
+  const evictOutside = (
+    protectedPages: ReadonlySet<number>,
+    cancelAndTrim: boolean,
+  ): { total: number; evictedPreviews: number } => {
     const client = options.clientRef.current
     const keepPages = [...protectedPages]
     if (cancelAndTrim) {
@@ -638,14 +690,18 @@ export function registerPdfViewerCacheEviction(
     if (cancelAndTrim) {
       void client?.trimStore?.(0)?.catch(() => {})
     }
-    return evictedRendered + evictedTextLayers + evictedPageLinks + evictedPreviews + evictedClientMetadata
+    return {
+      total: evictedRendered + evictedTextLayers + evictedPageLinks + evictedPreviews + evictedClientMetadata,
+      evictedPreviews,
+    }
   }
 
   return registerCacheEvictionParticipant({
     id: participantId,
-    evictIdle: () => evictOutside(options.getIdleProtectedPages(), false),
+    evictIdle: () => evictOutside(options.getIdleProtectedPages(), false).total,
     clear: () => {
-      evictOutside(options.getVisiblePages(), true)
+      const result = evictOutside(options.getVisiblePages(), true)
+      options.onHiddenClear?.(result.evictedPreviews)
     },
   })
 }
@@ -680,7 +736,12 @@ export function PdfViewer({
   // (new bitmap ready, off-target bitmap revoked). It never re-dispatches
   // renders (F8).
   const [, setRenderRevision] = useState(0)
-  const [previewRevision, setPreviewRevision] = useState(0)
+  // Repaint-only tick for ref-held stamp preview Blob URLs; never re-dispatches
+  // stamp preview fetches so cache eviction cannot trigger an evict-refetch loop.
+  const [, setPreviewRevision] = useState(0)
+  // Drives the stamp-preview lazy-load effect only when an explicit refetch or
+  // visibility restoration is needed.
+  const [stampPreviewFetchTick, setStampPreviewFetchTick] = useState(0)
   // Drives the render-dispatch effect only when a forced single-page
   // re-render is needed.
   const [renderDispatchTick, setRenderDispatchTick] = useState(0)
@@ -833,6 +894,7 @@ export function PdfViewer({
   const inFlightStampPreviewsRef = useRef(new Map<string, StampPreviewInFlightToken>())
   const stampPreviewVersionRef = useRef(new Map<string, number>())
   const previewEpochRef = useRef(0)
+  const stampPreviewPendingRestoreRef = useRef(false)
   const mountedPagesRef = useRef<Set<number>>(new Set([0, 1, 2]))
   const pagesRef = useRef<PdfPageInfo[]>([])
   const annotationsRef = useRef<PdfUiAnnotation[]>([])
@@ -1210,6 +1272,7 @@ export function PdfViewer({
     setStructureVersion(nextStructureVersion)
     setThumbnailVersion((value) => value + 1)
     setPreviewRevision((value) => value + 1)
+    setStampPreviewFetchTick((value) => value + 1)
     setRenderDispatchTick((value) => value + 1)
     setSearchRevision((value) => value + 1)
   }, [clearPreviewUrls, clearRenderedPages, selectPageImage])
@@ -1218,6 +1281,7 @@ export function PdfViewer({
   const refreshPagesAfterHistory = useCallback((client: MuPdfWorkerClient) => {
     clearPreviewUrls()
     setPreviewRevision((value) => value + 1)
+    setStampPreviewFetchTick((value) => value + 1)
     setThumbnailVersion((value) => value + 1)
     if (structureEditedRef.current) {
       invalidatePagesAfterStructureChange(client)
@@ -1611,67 +1675,109 @@ export function PdfViewer({
 
   latestRenderTargetsRef.current = renderTargets
 
-  useEffect(() => registerPdfViewerCacheEviction({
-    filePath,
-    clientRef,
-    getVisiblePages: () => {
-      if (visiblePagesRef.current.length > 0) return new Set(visiblePagesRef.current)
-      if (pagesRef.current.length > 0) {
-        const clamped = Math.min(Math.max(currentPageRef.current - 1, 0), pagesRef.current.length - 1)
-        return new Set([clamped])
+  useEffect(() => {
+    stampPreviewPendingRestoreRef.current = false
+    const unregisterCache = registerPdfViewerCacheEviction({
+      filePath,
+      clientRef,
+      getVisiblePages: () => {
+        if (visiblePagesRef.current.length > 0) {
+          return new Set(visiblePagesRef.current)
+        }
+        if (pagesRef.current.length > 0) {
+          const clamped = Math.min(Math.max(currentPageRef.current - 1, 0), pagesRef.current.length - 1)
+          return new Set([clamped])
+        }
+        return new Set()
+      },
+      getIdleProtectedPages: () => {
+        const protectedPages = new Set(renderTargetsRef.current)
+        for (const pageIndex of visiblePagesRef.current) {
+          protectedPages.add(pageIndex)
+        }
+        if (protectedPages.size === 0 && pagesRef.current.length > 0) {
+          const clamped = Math.min(Math.max(currentPageRef.current - 1, 0), pagesRef.current.length - 1)
+          protectedPages.add(clamped)
+        }
+        return addInteractivePdfPages(protectedPages, {
+          totalPages: pagesRef.current.length,
+          pinnedSelectionSpan: pinnedSelectionSpanRef.current,
+          activeDragPage: dragStateRef.current?.pageIndex,
+          bodyDrafts: bodyDraftsRef.current.values(),
+          selectedAnnotationId: selectedAnnotIdRef.current,
+          annotations: annotationsRef.current,
+        })
+      },
+      getPinnedSelectionSpan: () => pinnedSelectionSpanRef.current,
+      getAnnotations: () => annotationsRef.current,
+      renderedPagesRef,
+      inFlightRendersRef,
+      textLayersRef,
+      pageLinksRef,
+      previewUrlsRef,
+      previewRectDimsRef,
+      onRenderedPagesChanged: () => setRenderRevision((value) => value + 1),
+      onTextLayersChanged: () => setTextLayerVersion((value) => value + 1),
+      onPageLinksChanged: () => setPageLinksVersion((value) => value + 1),
+      onPreviewUrlsChanged: () => setPreviewRevision((value) => value + 1),
+      onHiddenClear: (evictedPreviews) => {
+        if (evictedPreviews > 0) {
+          stampPreviewPendingRestoreRef.current = true
+        }
+      },
+    })
+    const onRestoreVisibility = () => {
+      if (!stampPreviewPendingRestoreRef.current || isWindowEffectivelyHidden()) {
+        return
       }
-      return new Set()
-    },
-    getIdleProtectedPages: () => {
-      const protectedPages = new Set(renderTargetsRef.current)
-      for (const pageIndex of visiblePagesRef.current) protectedPages.add(pageIndex)
-      if (protectedPages.size === 0 && pagesRef.current.length > 0) {
-        const clamped = Math.min(Math.max(currentPageRef.current - 1, 0), pagesRef.current.length - 1)
-        protectedPages.add(clamped)
+      stampPreviewPendingRestoreRef.current = false
+      setStampPreviewFetchTick((value) => value + 1)
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onRestoreVisibility)
+    }
+    const unsubscribeOccluded = subscribeWindowOccluded(() => {
+      onRestoreVisibility()
+    })
+    return () => {
+      unregisterCache()
+      unsubscribeOccluded()
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onRestoreVisibility)
       }
-      return protectedPages
-    },
-    getPinnedSelectionSpan: () => pinnedSelectionSpanRef.current,
-    getAnnotations: () => annotationsRef.current,
-    renderedPagesRef,
-    inFlightRendersRef,
-    textLayersRef,
-    pageLinksRef,
-    previewUrlsRef,
-    previewRectDimsRef,
-    onRenderedPagesChanged: () => setRenderRevision((value) => value + 1),
-    onTextLayersChanged: () => setTextLayerVersion((value) => value + 1),
-    onPageLinksChanged: () => setPageLinksVersion((value) => value + 1),
-    onPreviewUrlsChanged: () => setPreviewRevision((value) => value + 1),
-  }), [filePath])
+    }
+  }, [filePath])
 
   // Virtualize off-screen page canvas DOM nodes and bound Stamp preview Blob URLs
   // to a viewport-aware LRU cache; missing visible Stamp previews load lazily.
   const mountedPages = useMemo(() => {
     const mounted = computeMountedPdfPages(visiblePages, renderTargets, pages.length, 2, pinnedSelectionSpan)
-    const activeDragPage = dragStateRef.current?.pageIndex
-    if (activeDragPage !== undefined && activeDragPage >= 0 && activeDragPage < pages.length) {
-      mounted.add(activeDragPage)
-    }
-    for (const draft of bodyDraftsRef.current.values()) {
-      if (draft.annotation.pageIndex >= 0 && draft.annotation.pageIndex < pages.length) {
-        mounted.add(draft.annotation.pageIndex)
-      }
-    }
-    if (selectedAnnotId) {
-      const selected = annotationsRef.current.find((record) => record.id === selectedAnnotId)
-      if (selected && selected.pageIndex >= 0 && selected.pageIndex < pages.length) {
-        mounted.add(selected.pageIndex)
-      }
-    }
-    return mounted
+    return addInteractivePdfPages(mounted, {
+      totalPages: pages.length,
+      pinnedSelectionSpan: null,
+      activeDragPage: dragStateRef.current?.pageIndex,
+      bodyDrafts: bodyDraftsRef.current.values(),
+      selectedAnnotationId: selectedAnnotId,
+      annotations: annotationsRef.current,
+    })
   }, [pages.length, pinnedSelectionSpan, renderTargets, selectedAnnotId, visiblePages])
   mountedPagesRef.current = mountedPages
 
   useEffect(() => {
     const client = clientRef.current
-    if (!client || pages.length === 0) return
+    if (!client || pages.length === 0) {
+      return
+    }
     const cache = previewUrlsRef.current
+    if (isWindowEffectivelyHidden()) {
+      const hasMissingMountedStamp = annotations.some(
+        (record) => record.type === 'image' && mountedPages.has(record.pageIndex) && !cache.has(record.id),
+      )
+      if (hasMissingMountedStamp) {
+        stampPreviewPendingRestoreRef.current = true
+      }
+      return
+    }
     const protectedIds = new Set<string>()
     const missingVisibleStamps: Array<{
       stamp: PdfUiImageAnnotation
@@ -1736,6 +1842,20 @@ export function PdfViewer({
             }
             return
           }
+          if (isWindowEffectivelyHidden()) {
+            const targetPageIndex = liveStamp ? liveStamp.pageIndex : stamp.pageIndex
+            let isVisibleStamp = false
+            if (visiblePagesRef.current.length > 0) {
+              isVisibleStamp = visiblePagesRef.current.includes(targetPageIndex)
+            } else if (pagesRef.current.length > 0) {
+              const clamped = Math.min(Math.max(currentPageRef.current - 1, 0), pagesRef.current.length - 1)
+              isVisibleStamp = targetPageIndex === clamped
+            }
+            if (!isVisibleStamp || stampPreviewPendingRestoreRef.current) {
+              stampPreviewPendingRestoreRef.current = true
+              return
+            }
+          }
           const url = URL.createObjectURL(new Blob([result.previewPng], { type: 'image/png' }))
           const liveProtected = new Set<string>()
           const liveMounted = mountedPagesRef.current
@@ -1768,12 +1888,12 @@ export function PdfViewer({
           if (inFlightStampPreviewsRef.current.get(stamp.id) === requestToken) {
             inFlightStampPreviewsRef.current.delete(stamp.id)
             if (retryForUpdatedDims) {
-              setPreviewRevision((value) => value + 1)
+              setStampPreviewFetchTick((value) => value + 1)
             }
           }
         })
     }
-  }, [annotations, mountedPages, pages.length, previewRevision])
+  }, [annotations, mountedPages, pages.length, stampPreviewFetchTick])
 
   // 可见页的结构化文字层懒加载（保留 20 页 LRU 缓存，优先加载可见页、延迟预取邻页）
   useEffect(() => {
