@@ -125,6 +125,7 @@ interface HarnessEnv {
 }
 
 let harnessInstanceCounter = 0
+let cachedPickerBundleCode: string | null = null
 
 async function loadAgentModelPickerHarness(env: HarnessEnv) {
   let hookStates: unknown[] = []
@@ -295,17 +296,20 @@ async function loadAgentModelPickerHarness(env: HarnessEnv) {
     },
   }
 
-  const result = await esbuild.build({
-    entryPoints: [path.join(root, 'src/components/agent/AgentModelPicker.tsx')],
-    bundle: true,
-    write: false,
-    format: 'esm',
-    jsx: 'automatic',
-    platform: 'node',
-    plugins: [mockPlugin],
-  })
+  if (cachedPickerBundleCode === null) {
+    const result = await esbuild.build({
+      entryPoints: [path.join(root, 'src/components/agent/AgentModelPicker.tsx')],
+      bundle: true,
+      write: false,
+      format: 'esm',
+      jsx: 'automatic',
+      platform: 'node',
+      plugins: [mockPlugin],
+    })
+    cachedPickerBundleCode = result.outputFiles[0].text
+  }
 
-  const code = `${result.outputFiles[0].text}\n// harness-instance-${++harnessInstanceCounter}\n`
+  const code = `${cachedPickerBundleCode}\n// harness-instance-${++harnessInstanceCounter}\n`
   const moduleUrl = `data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`
   const mod = await import(moduleUrl) as {
     AgentModelPicker: (props: Record<string, unknown>) => unknown
@@ -592,34 +596,36 @@ async function runRegressionTests(benchmarkCatalog: ProviderDefinition[]) {
 }
 
 function runABBenchmark(benchmarkCatalog: ProviderDefinition[]) {
-  const trials = 7
+  const fullBench = process.env.WAE_FULL_BENCHMARK === '1' || process.argv.includes('--bench')
+  const trials = fullBench ? 7 : 1
+  const queries = fullBench ? BENCHMARK_QUERIES : BENCHMARK_QUERIES.slice(0, 1)
   const unindexedDurations: number[] = []
   const indexBuildDurations: number[] = []
   const indexedQueriesDurations: number[] = []
 
   // Warmup
   const warmupIndex = realProviderSearch.createProviderSearchIndex(benchmarkCatalog, 'zh-CN')
-  realProviderSearch.searchProviderIndex(warmupIndex, BENCHMARK_QUERIES[0], {
+  realProviderSearch.searchProviderIndex(warmupIndex, queries[0], {
     scope: 'provider-names-and-models',
   })
 
   for (let trial = 0; trial < trials; trial += 1) {
-    // Baseline (A): unindexed searchProviders for 10 queries
+    // Baseline (A): unindexed searchProviders
     const unindexedStart = performance.now()
-    for (const q of BENCHMARK_QUERIES) {
+    for (const q of queries) {
       realProviderSearch.searchProviders(benchmarkCatalog, q, 'zh-CN', {
         scope: 'provider-names-and-models',
       })
     }
     unindexedDurations.push(performance.now() - unindexedStart)
 
-    // Optimized (B): single createProviderSearchIndex + 10 searchProviderIndex queries
+    // Optimized (B): single createProviderSearchIndex + searchProviderIndex queries
     const buildStart = performance.now()
     const index = realProviderSearch.createProviderSearchIndex(benchmarkCatalog, 'zh-CN')
     indexBuildDurations.push(performance.now() - buildStart)
 
     const queryStart = performance.now()
-    for (const q of BENCHMARK_QUERIES) {
+    for (const q of queries) {
       realProviderSearch.searchProviderIndex(index, q, {
         scope: 'provider-names-and-models',
       })
@@ -641,11 +647,11 @@ function runABBenchmark(benchmarkCatalog: ProviderDefinition[]) {
 
   console.log(
     `BENCH (${trials} trials, ${benchmarkCatalog.length} providers, `
-      + `${benchmarkCatalog.reduce((sum, p) => sum + p.models.length, 0)} models, ${BENCHMARK_QUERIES.length} queries):`,
+      + `${benchmarkCatalog.reduce((sum, p) => sum + p.models.length, 0)} models, ${queries.length} queries):`,
   )
-  console.log(`  unindexed searchProviders (10 queries):   median=${unindexedMedian.toFixed(2)}ms p95=${unindexedP95.toFixed(2)}ms`)
+  console.log(`  unindexed searchProviders (${queries.length} queries):   median=${unindexedMedian.toFixed(2)}ms p95=${unindexedP95.toFixed(2)}ms`)
   console.log(`  single createProviderSearchIndex:         median=${buildMedian.toFixed(2)}ms p95=${buildP95.toFixed(2)}ms`)
-  console.log(`  indexed searchProviderIndex (10 queries): median=${indexedMedian.toFixed(2)}ms p95=${indexedP95.toFixed(2)}ms`)
+  console.log(`  indexed searchProviderIndex (${queries.length} queries): median=${indexedMedian.toFixed(2)}ms p95=${indexedP95.toFixed(2)}ms`)
   console.log(`  speedup: median=${medianSpeedup.toFixed(1)}x p95=${p95Speedup.toFixed(1)}x (cpuScale=${cpuScale.toFixed(2)}x)`)
 }
 

@@ -14,6 +14,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   orderTestsForPool,
   parseAssertionCount,
+  parseCliArgs,
+  requiresIsolatedProcess,
+  resolveCompileCacheDir,
   resolveConcurrency,
   runStructuralTests,
   WORKER_MEMORY_BUDGET_BYTES,
@@ -78,9 +81,35 @@ assert.deepEqual(
   ['c.mjs', 'a.mjs', 'b.mjs', 'd.mjs'],
 )
 
-// 3. Assertion marker parsing.
+// 3. Assertion marker parsing, compile cache path resolution, and CLI parsing.
 assert.equal(parseAssertionCount('hello\nSTRUCTURAL_OK: 42 assertions\n'), 42)
 assert.equal(parseAssertionCount('no marker here'), 0)
+
+assert.equal(
+  resolveCompileCacheDir({}, '/repo', 'v22.23.5'),
+  path.join('/repo', 'node_modules', '.cache', 'structural-compile-cache', 'v22.23.5'),
+)
+assert.equal(
+  resolveCompileCacheDir({ NODE_COMPILE_CACHE: ' /tmp/custom-cache ' }, '/repo', 'v22.23.5'),
+  '/tmp/custom-cache',
+)
+assert.equal(
+  resolveCompileCacheDir({ WAE_DISABLE_COMPILE_CACHE: '1' }, '/repo', 'v22.23.5'),
+  null,
+)
+
+assert.deepEqual(parseCliArgs([]), {
+  isolated: process.env.WAE_STRUCTURAL_ISOLATED === '1',
+  concurrencyOverride: undefined,
+  order: 'default',
+})
+assert.deepEqual(parseCliArgs(['--isolated', '--concurrency=2', '--order=reverse']), {
+  isolated: true,
+  concurrencyOverride: '2',
+  order: 'reverse',
+})
+assert.throws(() => parseCliArgs(['--order=invalid']), /Invalid --order/)
+assert.throws(() => parseCliArgs(['--unknown-flag']), /Unknown option/)
 
 // 4. Fault injection parity: serial vs concurrent modes.
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wae-structural-runner-'))
@@ -106,11 +135,30 @@ try {
     "setTimeout(() => {}, 30_000)\n",
   )
 
+  fs.writeFileSync(
+    path.join(tempDir, 'case-isolated-fail.mjs'),
+    "import assert from 'node:assert/strict'\nimport Module from 'node:module'\nconst orig = Module._load\nModule._load = orig\nassert.equal('isolated', 'broken', 'deliberate isolated channel failure')\n",
+  )
+  fs.writeFileSync(
+    path.join(tempDir, 'case-pollute-global.mjs'),
+    "import assert from 'node:assert/strict'\nglobalThis.__WAE_LEAK_MARKER__ = 'leaked'\nassert.equal(globalThis.__WAE_LEAK_MARKER__, 'leaked')\n",
+  )
+  fs.writeFileSync(
+    path.join(tempDir, 'case-check-clean-global.mjs'),
+    "import assert from 'node:assert/strict'\nassert.equal('__WAE_LEAK_MARKER__' in globalThis, false, 'worker must clean up globalThis between scripts')\n",
+  )
+
+  assert.equal(requiresIsolatedProcess(path.join(tempDir, 'case-pass-a.mjs'), 'case-pass-a.mjs'), false)
+  assert.equal(requiresIsolatedProcess(path.join(tempDir, 'case-isolated-fail.mjs'), 'case-isolated-fail.mjs'), true)
+
   const fixtureTests = [
     'case-pass-a.mjs',
+    'case-pollute-global.mjs',
+    'case-check-clean-global.mjs',
     'case-fail-assert.mjs',
     'case-zero-assert.mjs',
     'case-timeout.mjs',
+    'case-isolated-fail.mjs',
     'case-pass-b.mjs',
   ]
 
@@ -119,36 +167,50 @@ try {
     scriptsDir: tempDir,
     needsTsxSet: new Set(),
     priorityList: ['case-pass-b.mjs'],
-    timeoutMs: 400,
+    timeoutMs: 800,
     quiet: true,
     registerSignalHandlers: false,
   }
 
-  const serialSummary = await runStructuralTests({ ...commonOpts, concurrency: 1 })
-  const concurrentSummary = await runStructuralTests({ ...commonOpts, concurrency: 3 })
+  const serialIsolatedSummary = await runStructuralTests({ ...commonOpts, concurrency: 1, isolated: true })
+  const serialHybridSummary = await runStructuralTests({ ...commonOpts, concurrency: 1, isolated: false })
+  const concurrentHybridSummary = await runStructuralTests({ ...commonOpts, concurrency: 3, isolated: false })
 
-  for (const summary of [serialSummary, concurrentSummary]) {
-    assert.equal(summary.passedCount, 2)
-    assert.equal(summary.failedCount, 3)
-    assert.equal(summary.totalAssertions, 3)
+  for (const summary of [serialIsolatedSummary, serialHybridSummary, concurrentHybridSummary]) {
+    assert.equal(summary.passedCount, 4)
+    assert.equal(summary.failedCount, 4)
+    assert.equal(summary.totalAssertions, 5)
     assert.deepEqual(
       summary.failed.map((f) => f.name),
-      ['case-fail-assert.mjs', 'case-zero-assert.mjs', 'case-timeout.mjs'],
+      ['case-fail-assert.mjs', 'case-zero-assert.mjs', 'case-timeout.mjs', 'case-isolated-fail.mjs'],
     )
     const byName = new Map(summary.failed.map((f) => [f.name, f]))
     assert.match(byName.get('case-fail-assert.mjs').reason, /exit 1/)
     assert.match(byName.get('case-fail-assert.mjs').stderr, /deliberate assertion failure/)
     assert.match(byName.get('case-zero-assert.mjs').reason, /missing STRUCTURAL_OK marker/)
     assert.equal(byName.get('case-timeout.mjs').timedOut, true)
-    assert.match(byName.get('case-timeout.mjs').reason, /timed out after 400ms \(SIGKILL\)/)
+    assert.match(byName.get('case-timeout.mjs').reason, /timed out after 800ms \(SIGKILL\)/)
+    assert.match(byName.get('case-isolated-fail.mjs').reason, /exit 1/)
+    assert.match(byName.get('case-isolated-fail.mjs').stderr, /deliberate isolated channel failure/)
   }
 
-  assert.equal(concurrentSummary.passedCount, serialSummary.passedCount)
-  assert.equal(concurrentSummary.failedCount, serialSummary.failedCount)
-  assert.equal(concurrentSummary.totalAssertions, serialSummary.totalAssertions)
+  // Verify hybrid routing actually used pooled workers for safe scripts and
+  // isolated processes for Module._load scripts.
+  const hybridByName = new Map(serialHybridSummary.results.map((r) => [r.name, r]))
+  assert.equal(hybridByName.get('case-pass-a.mjs').mode, 'pooled')
+  assert.equal(hybridByName.get('case-fail-assert.mjs').mode, 'pooled')
+  assert.equal(hybridByName.get('case-zero-assert.mjs').mode, 'pooled')
+  assert.equal(hybridByName.get('case-timeout.mjs').mode, 'pooled')
+  assert.equal(hybridByName.get('case-isolated-fail.mjs').mode, 'isolated')
+  assert.equal(serialIsolatedSummary.isolatedCount, fixtureTests.length)
+  assert.equal(serialIsolatedSummary.pooledCount, 0)
+
+  assert.equal(concurrentHybridSummary.passedCount, serialIsolatedSummary.passedCount)
+  assert.equal(concurrentHybridSummary.failedCount, serialIsolatedSummary.failedCount)
+  assert.equal(concurrentHybridSummary.totalAssertions, serialIsolatedSummary.totalAssertions)
   assert.deepEqual(
-    concurrentSummary.failed.map((f) => f.name),
-    serialSummary.failed.map((f) => f.name),
+    concurrentHybridSummary.failed.map((f) => f.name),
+    serialIsolatedSummary.failed.map((f) => f.name),
   )
 
   // 5. SIGTERM cleanup: parent exits cleanly and leaves no orphan child process.

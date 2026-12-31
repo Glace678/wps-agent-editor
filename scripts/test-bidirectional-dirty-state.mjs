@@ -400,6 +400,7 @@ async function testCodeAndTextEditorsInDom() {
   const { desktopApi } = await import('../src/platform/index.ts')
   const { invalidatePreparedFileCache } = await import('../src/lightweight-office/utils/file-io.ts')
   const { evictCachedCodeModel, getCachedCodeModelCount } = await import('../src/lightweight-office/editors/use-monaco-document.tsx')
+  const { reclaimIdleMonacoWorkers } = await import('../src/lightweight-office/utils/code-monaco-environment.ts')
   const { CodeEditor } = await import('../src/lightweight-office/editors/CodeEditor.tsx')
   const { TextEditor } = await import('../src/lightweight-office/editors/TextEditor.tsx')
 
@@ -589,6 +590,7 @@ async function testCodeAndTextEditorsInDom() {
     })
     console.log('PASS  TextEditor bidirectional dirty state')
   } finally {
+    reclaimIdleMonacoWorkers()
     desktopApi.files.stat = origStat
     desktopApi.files.getRecent = origGetRecent
     desktopApi.documents.readFile = origReadFile
