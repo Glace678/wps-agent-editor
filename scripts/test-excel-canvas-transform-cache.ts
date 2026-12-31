@@ -858,6 +858,91 @@ try {
     assert.equal(metrics.fillTexts[0].fillStyle, '#f5f5f5', 'pure black text on dark cell still lifts to #f5f5f5')
   }
 
+  // -------------------------------------------------------------------------
+  // 10. Flat transform stack preserves deep save/restore/scale/translate nesting
+  //     beyond initial capacity (24 levels) and handles restore underflow safely
+  // -------------------------------------------------------------------------
+  {
+    darkModeEnabled = false
+    const { ctx, metrics } = createMockContext({
+      initialMatrix: { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 },
+    })
+    const canvas = makeCanvasInstance(ctx)
+
+    drawMainHook = () => {
+      ctx.fillText('base', 10.13, 20.17)
+      assert.equal(metrics.getTransformCalls, 1)
+
+      const depth = 24
+      for (let i = 0; i < depth; i += 1) {
+        ctx.save()
+        ctx.translate(0.5, 0.25)
+        ctx.scale(1, 1)
+      }
+      ctx.fillText('deep', 10.13, 20.17)
+      assert.equal(metrics.getTransformCalls, 1, 'deep save/translate/scale must not call getTransform()')
+
+      for (let i = 0; i < depth; i += 1) {
+        ctx.restore()
+      }
+      ctx.fillText('unwound', 10.13, 20.17)
+      assert.equal(metrics.getTransformCalls, 1, 'unwinding 24 flat stack frames must not call getTransform()')
+
+      // Underflow restore invalidates cleanly and falls back to getTransform()
+      ctx.restore()
+      ctx.fillText('after-underflow', 10.13, 20.17)
+      assert.equal(metrics.getTransformCalls, 2)
+    }
+
+    canvas.drawMain()
+    const byText = new Map(metrics.fillTexts.map((entry) => [entry.text, entry]))
+    assert.equal(byText.get('base')!.x, 10)
+    assert.equal(byText.get('base')!.y, 20)
+    assert.equal(byText.get('unwound')!.x, 10)
+    assert.equal(byText.get('unwound')!.y, 20)
+    assert.equal(byText.get('after-underflow')!.x, 10)
+    assert.equal(byText.get('after-underflow')!.y, 20)
+  }
+
+  // -------------------------------------------------------------------------
+  // 11. Dark-mode wrappedStroke color cache lifts repeated pure black strokes
+  //     and preserves custom colored strokes without leaking strokeStyle
+  // -------------------------------------------------------------------------
+  {
+    darkModeEnabled = true
+    const { ctx, metrics } = createMockContext({
+      initialMatrix: { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 },
+    })
+    const canvas = makeCanvasInstance(ctx)
+
+    drawMainHook = () => {
+      ctx.strokeStyle = '#000000'
+      ctx.stroke()
+      ctx.stroke()
+      assert.equal(ctx.strokeStyle, '#000000', 'strokeStyle must be restored after lifted black stroke')
+
+      ctx.strokeStyle = '#ff0000'
+      ctx.stroke()
+      ctx.stroke()
+      assert.equal(ctx.strokeStyle, '#ff0000')
+
+      ctx.strokeStyle = 'rgb(0, 0, 0)'
+      ctx.stroke()
+      assert.equal(ctx.strokeStyle, 'rgb(0, 0, 0)')
+
+      ctx.strokeStyle = '#0066cc'
+      ctx.stroke()
+      assert.equal(ctx.strokeStyle, '#0066cc')
+    }
+
+    canvas.drawMain()
+    assert.deepEqual(
+      metrics.strokes.map((entry) => entry.strokeStyle),
+      ['#767676', '#767676', '#ff0000', '#ff0000', '#767676', '#0066cc'],
+      'dark-mode wrappedStroke cache must lift pure black and preserve custom colors',
+    )
+  }
+
   console.log('PASS  Excel canvas transform cache and zero-delete context wrappers verified')
 } finally {
   proto.drawMain = savedDrawMain
