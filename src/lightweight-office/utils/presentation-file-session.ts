@@ -1,4 +1,5 @@
 import { PPT_HISTORY_BUDGETS, resolveCacheBudget } from '@/lib/memory-tier'
+import { AppError } from '@/platform/app-error'
 import type { FileStatInfo } from '@/types/generated/FileStatInfo'
 import type { PresentationEditOperation, PresentationEditRequest, PresentationEditResult } from '@/types/presentation'
 import { copyBinaryData, resolvePresentationSavePath } from './presentation-viewer-constants'
@@ -252,6 +253,28 @@ export class PresentationFileSession {
     })
   }
 
+  private async applyConflictReload(
+    options: PresentationSaveOptions | undefined,
+    current: () => boolean,
+  ): Promise<string | null> {
+    if (!options?.reload) {
+      throw new AppError({
+        code: 'unsupported',
+        message: 'Presentation conflict reload handler is unavailable',
+        messageKey: 'errors.unsupported',
+      })
+    }
+    const reloaded = await options.reload(this.target)
+    if (!current()) {
+      return null
+    }
+    this.bytes = reloaded.bytes
+    this.baselineStat = reloaded.baselineStat
+    this.resetHistory()
+    options.onReloaded?.(this.target)
+    return this.target
+  }
+
   save(
     selectTarget: (suggestedPath: string) => Promise<string | null>,
     write: (path: string, buffer: ArrayBuffer, options?: SaveDocumentOptions) => Promise<void>,
@@ -280,14 +303,7 @@ export class PresentationFileSession {
         })
         if (!current()) return null
         if (decision === 'reload') {
-          if (!options.reload) return null
-          const reloaded = await options.reload(this.target)
-          if (!current()) return null
-          this.bytes = reloaded.bytes
-          this.baselineStat = reloaded.baselineStat
-          this.resetHistory()
-          options.onReloaded?.(this.target)
-          return this.target
+          return this.applyConflictReload(options, current)
         }
         if (decision === 'save-as') {
           forceSaveAs = true
@@ -319,18 +335,7 @@ export class PresentationFileSession {
         if (choice === 'overwrite') {
           await write(path, buffer, { forceOverwrite: true })
         } else if (choice === 'reload') {
-          if (!options?.reload) {
-            return null
-          }
-          const reloaded = await options.reload(this.target)
-          if (!current()) {
-            return null
-          }
-          this.bytes = reloaded.bytes
-          this.baselineStat = reloaded.baselineStat
-          this.resetHistory()
-          options.onReloaded?.(this.target)
-          return this.target
+          return this.applyConflictReload(options, current)
         } else if (choice === 'save-as') {
           const selected = options?.selectSaveAsTarget
             ? await options.selectSaveAsTarget(this.target)

@@ -4,6 +4,8 @@ import {
   DEFAULT_PRESENTATION_HISTORY_MAX_ENTRIES,
   PresentationFileSession,
 } from '../src/lightweight-office/utils/presentation-file-session'
+import { registerSaveConflictDialogHandler } from '../src/lightweight-office/utils/save-conflict'
+import { AppError } from '../src/platform/app-error'
 import type { PresentationEditOperation, PresentationEditResult } from '../src/types/presentation'
 
 function makeBuffer(tag: number, size = 16): ArrayBuffer {
@@ -328,10 +330,83 @@ async function testQueueSerializationAndConflictReloadReset(): Promise<void> {
   assert.equal(session.isDirty, false)
 }
 
+async function testWriteConflictReloadAndMissingHandlerGuard(): Promise<void> {
+  const deckPath = '/workspace/save-as-conflict.pptx'
+  const session = new PresentationFileSession(deckPath)
+  session.open()
+  session.bytes = makeBuffer(10)
+  session.setBaselineStat({ size: 16, modifiedAt: 100 })
+
+  await session.edit(
+    { type: 'add', afterSlideIndex: 0 },
+    async () => ({
+      data: new Uint8Array(makeBuffer(25)),
+      slideCount: 2,
+      currentSlideIndex: 1,
+      converter: 'powerpoint',
+      normalizedWmfCount: 0,
+    }),
+    () => {},
+    () => {},
+  )
+  assert.equal(session.isDirty, true)
+  assert.equal(readTag(session.bytes), 25)
+
+  const unregister = registerSaveConflictDialogHandler(async () => 'reload')
+  try {
+    // 1. Entering 'reload' without options.reload must reject explicitly instead of returning null.
+    await assert.rejects(
+      async () => {
+        await session.save(
+          async () => deckPath,
+          async (_path, _buffer, saveOptions) => {
+            assert.ok(saveOptions?.expectedBaseline, 'saving back to original path must pass expectedBaseline')
+            throw new AppError({ code: 'file-conflict', message: 'External modification detected' })
+          },
+          () => { assert.fail('missing reload handler must not invoke saved callback') },
+          {
+            stat: async () => ({ exists: true, size: 32, modifiedAt: 200, createdAt: 100, extension: 'pptx' }),
+          },
+        )
+      },
+      (error: unknown) => AppError.from(error).code === 'unsupported',
+      'missing options.reload on conflict reload choice must throw unsupported AppError',
+    )
+    assert.equal(readTag(session.bytes), 25, 'failed reload guard must preserve in-memory bytes')
+    assert.equal(session.isDirty, true, 'failed reload guard must preserve dirty state')
+
+    // 2. With options.reload and options.onReloaded, selecting 'reload' reloads external bytes and clears dirty.
+    let reloadedPath: string | null = null
+    const resultPath = await session.save(
+      async () => deckPath,
+      async (_path, _buffer, saveOptions) => {
+        assert.ok(saveOptions?.expectedBaseline)
+        throw new AppError({ code: 'file-conflict', message: 'External modification detected' })
+      },
+      () => { assert.fail('conflict reload must not invoke saved callback') },
+      {
+        stat: async () => ({ exists: true, size: 32, modifiedAt: 200, createdAt: 100, extension: 'pptx' }),
+        reload: async () => ({ bytes: makeBuffer(88), baselineStat: { size: 32, modifiedAt: 200 } }),
+        onReloaded: (p) => { reloadedPath = p },
+      },
+    )
+    assert.equal(resultPath, deckPath)
+    assert.equal(reloadedPath, deckPath)
+    assert.equal(readTag(session.bytes), 88)
+    assert.deepEqual(session.baselineStat, { size: 32, modifiedAt: 200 })
+    assert.equal(session.isDirty, false)
+    assert.equal(session.canUndo, false)
+  } finally {
+    unregister()
+    session.close()
+  }
+}
+
 async function main(): Promise<void> {
   await testMultiStepUndoRedoAndDirtyState()
   await testEntryAndMemoryCaps()
   await testQueueSerializationAndConflictReloadReset()
+  await testWriteConflictReloadAndMissingHandlerGuard()
   console.log('PASS  presentation file session bounded undo/redo history, caps, dirty state, and reload reset')
 }
 

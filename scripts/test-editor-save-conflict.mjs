@@ -924,7 +924,9 @@ async function testCodeEditorSaveConflict(tmpDir) {
 async function testPresentationSaveConflict(tmpDir) {
   const env = createDomEnv()
   const { desktopApi } = await import('../src/platform/index.ts')
+  const { AppError } = await import('../src/platform/app-error.ts')
   const { invalidatePreparedFileCache } = await import('../src/lightweight-office/utils/file-io.ts')
+  const { registerSaveConflictDialogHandler } = await import('../src/lightweight-office/utils/save-conflict.ts')
   const { PresentationFileSession } = await import('../src/lightweight-office/utils/presentation-file-session.ts')
   const { usePresentationFileActions } = await import('../src/lightweight-office/editors/use-presentation-file-actions.ts')
   const { act, createElement } = await import('react')
@@ -1074,6 +1076,123 @@ async function testPresentationSaveConflict(tmpDir) {
     await act(async () => { await registeredSave() })
     assert.equal(reloadSession.baselineStat, null, 'Post-save stat failure must clear baselineStat to null')
     assert.deepEqual(new Uint8Array(fs.readFileSync(deckFile)), Uint8Array.from([1, 3, 5]))
+
+    // Case 5: Save As targeting an externally modified original .pptx -> conflict dialog 'reload'
+    // reloads external bytes, clears dirty state, and handles reload failure / cancel consistently.
+    desktopApi.files.stat = async (p) => statRealFile(p)
+    const saveAsSession = new PresentationFileSession(deckFile)
+    saveAsSession.open()
+    const statBeforeSaveAs = statRealFile(deckFile)
+    saveAsSession.baselineStat = { size: statBeforeSaveAs.size, modifiedAt: statBeforeSaveAs.modifiedAt }
+    saveAsSession.bytes = Uint8Array.from([1, 3, 5]).buffer
+    await saveAsSession.edit(
+      { type: 'add', afterSlideIndex: 0 },
+      async () => ({
+        data: Uint8Array.from([70, 71, 72]),
+        slideCount: 2,
+        currentSlideIndex: 1,
+        converter: 'powerpoint',
+        normalizedWmfCount: 0,
+      }),
+      () => {},
+      () => {},
+    )
+    assert.equal(saveAsSession.isDirty, true)
+
+    let registeredSaveAs = null
+    let latestEditError = ''
+    function SaveAsHarness() {
+      const actions = usePresentationFileActions({
+        file: saveAsSession,
+        adoptEditedSlide: () => {},
+        contentChanged: () => { contentChangedCount += 1 },
+        onSaveSuccess: () => { saveSuccessCount += 1 },
+        onRegisterSave: (fn) => { registeredSave = fn },
+        onRegisterSaveAs: (fn) => { registeredSaveAs = fn },
+      })
+      latestEditError = actions.editError
+      return null
+    }
+    await act(async () => {
+      root.render(createElement(SaveAsHarness))
+      await flushTicks(2)
+    })
+    assert.ok(registeredSaveAs, 'usePresentationFileActions should register saveAs handler')
+
+    const prevSaveBinary = desktopApi.documents.saveBinary
+    desktopApi.documents.saveBinary = async (p, data, options) => {
+      if (options?.expectedBaseline && !options.forceOverwrite) {
+        const current = statRealFile(p)
+        if (
+          !current.exists
+          || current.size !== options.expectedBaseline.size
+          || current.modifiedAt !== options.expectedBaseline.modifiedAtMs
+        ) {
+          throw new AppError({ code: 'file-conflict', message: 'External modification detected' })
+        }
+      }
+      return prevSaveBinary(p, data, options)
+    }
+
+    const conflictRequests = []
+    const unregisterConflictDialog = registerSaveConflictDialogHandler(async (request) => {
+      conflictRequests.push(request)
+      return 'reload'
+    })
+    try {
+      // Simulate external modification on disk
+      writeExternalFile(deckFile, Uint8Array.from([81, 82, 83, 84, 85, 86, 87]), 20_000)
+      nextSaveAsPath = deckFile
+
+      // 5a. If disk file is missing/unreadable during reload, preserve in-memory bytes and dirty state + report error.
+      const prevPrepare = desktopApi.documents.preparePresentation
+      desktopApi.documents.preparePresentation = async () => {
+        throw new AppError({ code: 'not-found', message: 'File deleted externally' })
+      }
+      const successBeforeSaveAsFail = saveSuccessCount
+      const changedBeforeSaveAsFail = contentChangedCount
+      let saveAsFailError = null
+      await act(async () => {
+        try {
+          await registeredSaveAs()
+        } catch (error) {
+          saveAsFailError = error
+        }
+        await flushTicks(2)
+      })
+      assert.ok(saveAsFailError, 'Failed Save As reload must reject')
+      assert.equal(AppError.from(saveAsFailError).code, 'not-found')
+      assert.equal(conflictRequests.length, 1, 'Save As to modified original file must trigger conflict dialog')
+      assert.equal(saveSuccessCount, successBeforeSaveAsFail, 'Failed Save As reload must not clear dirty state')
+      assert.equal(contentChangedCount, changedBeforeSaveAsFail)
+      assert.equal(saveAsSession.isDirty, true, 'Failed Save As reload must preserve dirty state')
+      assert.deepEqual(new Uint8Array(saveAsSession.bytes), Uint8Array.from([70, 71, 72]))
+      assert.ok(latestEditError.length > 0, 'Failed Save As reload must populate editError')
+
+      // 5b. Successful reload loads external bytes and clears dirty state.
+      desktopApi.documents.preparePresentation = prevPrepare
+      await act(async () => { await registeredSaveAs() })
+      assert.equal(conflictRequests.length, 2)
+      assert.equal(saveSuccessCount, successBeforeSaveAsFail + 1, 'Successful Save As reload must call onSaveSuccess')
+      assert.equal(contentChangedCount, changedBeforeSaveAsFail + 1, 'Successful Save As reload must call contentChanged')
+      assert.equal(saveAsSession.isDirty, false, 'Successful Save As reload must clear dirty state')
+      assert.deepEqual(new Uint8Array(saveAsSession.bytes), Uint8Array.from([81, 82, 83, 84, 85, 86, 87]))
+      assert.equal(latestEditError, '', 'Successful Save As reload must clear editError')
+
+      // 5c. Cancelled Save As dialog must reject with cancelled AppError instead of silently succeeding.
+      nextSaveAsPath = null
+      const successBeforeCancel = saveSuccessCount
+      await assert.rejects(
+        async () => { await act(async () => { await registeredSaveAs() }) },
+        (error) => AppError.from(error).code === 'cancelled',
+      )
+      assert.equal(saveSuccessCount, successBeforeCancel)
+      assert.equal(latestEditError, '', 'Cancelled Save As must not set editError')
+    } finally {
+      unregisterConflictDialog()
+      desktopApi.documents.saveBinary = prevSaveBinary
+      saveAsSession.close()
+    }
 
     session.close()
     reloadSession.close()
