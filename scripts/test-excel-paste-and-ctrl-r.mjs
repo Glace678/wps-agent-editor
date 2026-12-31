@@ -663,7 +663,9 @@ for (const [label, core] of [
     const copyRange = [{ row: [0, 1], column: [0, 4] }]
     const generatedHtml = core.rangeValueToHtml(ctx, 'sheet-1', copyRange)
     assert.ok(generatedHtml.includes('fortune-copy-action-table'))
-    assert.ok(generatedHtml.includes('a &lt; b & c &gt; d'))
+    assert.ok(generatedHtml.includes('a &lt; b &amp; c &gt; d'))
+    assert.ok(generatedHtml.includes('line1<br>line2'))
+    assert.ok(generatedHtml.includes('Rich &lt;Text&gt;'))
 
     ctx.luckysheet_copy_save = { dataSheetId: 'sheet-1', copyRange, RowlChange: false, HasMC: false }
     ctx.luckysheet_select_save = [{ row: [4, 4], column: [0, 0], row_focus: 4, column_focus: 0 }]
@@ -684,8 +686,7 @@ for (const [label, core] of [
     assert.equal(data[5][4], null)
 
     const browserSerializedHtml = generatedHtml
-      .replace('a &lt; b & c &gt; d', 'a &lt; b &amp; c &gt; d')
-      .replace('line1\nline2', 'line1<br>line2')
+      .replace('line1<br>line2', 'line1<br/>line2')
     ctx.luckysheet_copy_save = { dataSheetId: 'sheet-1', copyRange, RowlChange: false, HasMC: false }
     ctx.luckysheet_select_save = [{ row: [7, 7], column: [0, 0], row_focus: 7, column_focus: 0 }]
     core.selectionCache.isPasteAction = true
@@ -711,7 +712,7 @@ for (const [label, core] of [
     const copyRange = [{ row: [0, 0], column: [0, 2] }]
     const tamperedHtml = core
       .rangeValueToHtml(ctx, 'sheet-1', copyRange)
-      .replace('a &lt; b & c &gt; d', 'externally modified')
+      .replace('a &lt; b &amp; c &gt; d', 'externally modified')
 
     ctx.luckysheet_copy_save = { dataSheetId: 'sheet-1', copyRange, RowlChange: false, HasMC: false }
     ctx.luckysheet_select_save = [{ row: [3, 3], column: [0, 0], row_focus: 3, column_focus: 0 }]
@@ -793,6 +794,120 @@ for (const [label, core] of [
       assert.equal(data[rBase][cBase + 1].ct.fa, '0.00', `${label}: sibling tile (${rBase},${cBase}) ct unaffected`)
       assert.equal(data[rBase][cBase + 2].mc.rs, 2, `${label}: sibling tile (${rBase},${cBase}) mc unaffected`)
     }
+  })
+
+  test(`${label}: rangeValueToHtml serializes inlineStr and strictly escapes =/<span/entities for same-tab and cross-tab handlePaste`, () => {
+    const srcCtx = makeContext(12, 12)
+    srcCtx.formulaCache = new core.FormulaCache()
+    const srcData = srcCtx.luckysheetfile[0].data
+
+    // Row 0: inlineStr multiline rich text, =<b>bold</b>&x, A&lt;B, A&B <C>, <span ...> literal, &amp; literal
+    srcData[0][0] = {
+      ct: {
+        fa: 'General',
+        t: 'inlineStr',
+        s: [
+          { v: 'Line1\r\n', bl: 1 },
+          { v: 'Line2 & <tag>\n\nLine4', fc: '#ff0000' },
+        ],
+      },
+    }
+    srcData[0][1] = { v: '=<b>bold</b>&x', m: '=<b>bold</b>&x', ct: { fa: '@', t: 's' } }
+    srcData[0][2] = { v: 'A&lt;B', m: 'A&lt;B', ct: { fa: 'General', t: 'g' } }
+    srcData[0][3] = { v: 'A&B <C>', m: 'A&B <C>', ct: { fa: 'General', t: 'g' } }
+    srcData[0][4] = { v: '<span style="color:red">hi</span>', m: '<span style="color:red">hi</span>', ct: { fa: 'General', t: 'g' } }
+    srcData[0][5] = { v: '&amp;', m: '&amp;', ct: { fa: 'General', t: 'g' } }
+    // Row 1: inlineStr with trailing \r\n sentinel and empty inlineStr
+    srcData[1][0] = {
+      ct: {
+        fa: 'General',
+        t: 'inlineStr',
+        s: [{ v: 'Alpha\r\nBeta\r\n' }],
+      },
+    }
+    srcData[1][1] = {
+      ct: {
+        fa: 'General',
+        t: 'inlineStr',
+        s: [{ v: '' }],
+      },
+    }
+
+    const copyRange = [{ row: [0, 1], column: [0, 5] }]
+    const html = core.rangeValueToHtml(srcCtx, 'sheet-1', copyRange)
+
+    // Verify strict HTML escaping in serialized output
+    assert.ok(html.includes('Line1<br>Line2 &amp; &lt;tag&gt;<br><br>Line4'), `${label}: inlineStr multiline + entities escaped`)
+    assert.ok(html.includes('=&lt;b&gt;bold&lt;/b&gt;&amp;x'), `${label}: leading "=" is strictly escaped`)
+    assert.ok(!html.includes('=<b>bold</b>'), `${label}: raw <b> tag must not leak into HTML`)
+    assert.ok(html.includes('A&amp;lt;B'), `${label}: literal entity &lt; is escaped to &amp;lt;`)
+    assert.ok(html.includes('A&amp;B &lt;C&gt;'), `${label}: A&B <C> is strictly escaped`)
+    assert.ok(html.includes('&lt;span style="color:red"&gt;hi&lt;/span&gt;'), `${label}: leading <span is strictly escaped`)
+    assert.ok(html.includes('&amp;amp;'), `${label}: literal &amp; is escaped to &amp;amp;`)
+    assert.ok(html.includes('Alpha<br>Beta<br>'), `${label}: trailing \\r\\n preserved as <br>`)
+
+    // 1. Same-tab internal paste: must match isEqual === true and preserve rich inlineStr & @ format
+    srcCtx.luckysheet_copy_save = { dataSheetId: 'sheet-1', copyRange, RowlChange: false, HasMC: false }
+    srcCtx.luckysheet_select_save = [{ row: [4, 4], column: [0, 0], row_focus: 4, column_focus: 0 }]
+    core.selectionCache.isPasteAction = true
+    core.handlePaste(srcCtx, makePasteEvent({ html }))
+
+    assert.equal(srcData[4][0].ct.t, 'inlineStr', `${label}: same-tab preserves inlineStr type`)
+    assert.equal(srcData[4][0].ct.s.map((r) => r.v).join(''), 'Line1\r\nLine2 & <tag>\n\nLine4', `${label}: same-tab preserves inlineStr text`)
+    assert.equal(srcData[4][1].v, '=<b>bold</b>&x', `${label}: same-tab preserves =<b>bold</b>&x`)
+    assert.equal(srcData[4][1].ct.fa, '@', `${label}: same-tab preserves @ format via internal cache`)
+    assert.equal(srcData[4][2].v, 'A&lt;B', `${label}: same-tab preserves A&lt;B`)
+    assert.equal(srcData[4][3].v, 'A&B <C>', `${label}: same-tab preserves A&B <C>`)
+    assert.equal(srcData[4][4].v, '<span style="color:red">hi</span>', `${label}: same-tab preserves <span ...>`)
+    assert.equal(srcData[4][5].v, '&amp;', `${label}: same-tab preserves &amp;`)
+    assert.equal(srcData[5][0].ct.s.map((r) => r.v).join(''), 'Alpha\r\nBeta\r\n', `${label}: same-tab preserves trailing \\r\\n`)
+
+    // 2. Cross-tab / external HTML paste (no luckysheet_copy_save): DOM parser must decode verbatim without double-decoding or tag stripping
+    const dom = new JSDOM('<!doctype html><html><body></body></html>')
+    const prevDoc = globalThis.document
+    globalThis.document = dom.window.document
+    try {
+      const dstCtx = makeContext(12, 12)
+      dstCtx.formulaCache = new core.FormulaCache()
+      const dstData = dstCtx.luckysheetfile[0].data
+      dstCtx.luckysheet_select_save = [{ row: [0, 0], column: [0, 0], row_focus: 0, column_focus: 0 }]
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(dstCtx, makePasteEvent({ html }))
+
+      assert.equal(dstData[0][0].v, 'Line1\nLine2 & <tag>\n\nLine4', `${label}: cross-tab preserves multiline inlineStr and consecutive newlines`)
+      assert.equal(dstData[0][1].v, '=<b>bold</b>&x', `${label}: cross-tab preserves =<b>bold</b>&x without stripping <b>`)
+      assert.equal(dstData[0][2].v, 'A&lt;B', `${label}: cross-tab preserves literal A&lt;B without double-decoding`)
+      assert.equal(dstData[0][3].v, 'A&B <C>', `${label}: cross-tab preserves A&B <C>`)
+      assert.equal(dstData[0][4].v, '<span style="color:red">hi</span>', `${label}: cross-tab preserves literal <span ...>`)
+      assert.equal(dstData[0][5].v, '&amp;', `${label}: cross-tab preserves literal &amp;`)
+      assert.equal(dstData[1][0].v, 'Alpha\nBeta\n', `${label}: cross-tab preserves trailing newline count`)
+
+      // 3. Tampered clipboard HTML for inlineStr (emptied to <td></td>) must NOT match internal cache
+      const tamperedCtx = makeContext(10, 10)
+      tamperedCtx.formulaCache = new core.FormulaCache()
+      const tamperedData = tamperedCtx.luckysheetfile[0].data
+      tamperedData[0][0] = {
+        ct: { fa: 'General', t: 'inlineStr', s: [{ v: 'SecretRich' }] },
+      }
+      const singleRange = [{ row: [0, 0], column: [0, 0] }]
+      const singleHtml = core.rangeValueToHtml(tamperedCtx, 'sheet-1', singleRange)
+      assert.ok(singleHtml.includes('SecretRich'), `${label}: single inlineStr serialized`)
+      const emptiedHtml = singleHtml.replace('SecretRich', '')
+      tamperedCtx.luckysheet_copy_save = { dataSheetId: 'sheet-1', copyRange: singleRange, RowlChange: false, HasMC: false }
+      tamperedCtx.luckysheet_select_save = [{ row: [2, 2], column: [0, 0], row_focus: 2, column_focus: 0 }]
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(tamperedCtx, makePasteEvent({ html: emptiedHtml }))
+      assert.notEqual(tamperedData[2][0]?.ct?.t, 'inlineStr', `${label}: emptied inlineStr HTML must not bypass equality check`)
+      assert.equal(tamperedData[2][0]?.v, undefined, `${label}: emptied inlineStr HTML pastes empty cell`)
+    } finally {
+      if (prevDoc === undefined) delete globalThis.document
+      else globalThis.document = prevDoc
+      dom.window.close()
+    }
+
+    // 4. Shared escapeHTMLTag remains intact for formula bar / syntax highlighting
+    assert.equal(core.escapeHTMLTag('=SUM(A1:A2)'), '=SUM(A1:A2)', `${label}: escapeHTMLTag still exempts "=" prefix`)
+    assert.equal(core.escapeHTMLTag('<span class="hl">A1</span>'), '<span class="hl">A1</span>', `${label}: escapeHTMLTag still exempts "<span" prefix`)
   })
 }
 
