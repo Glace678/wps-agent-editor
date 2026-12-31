@@ -8363,6 +8363,185 @@ async function verifyReadOutlineSliceVersionAndReadonlyLocator(): Promise<void> 
   assert.equal(pdfValidLocate.resolvedAnchor?.page, 2)
   assert.equal(locatedPdfPage, 2)
 
+  // 6. ReadonlyDocumentLocator dynamic Word/Excel ops loader: non-target isolation, retry on failure, and cache hit
+  const textPath = 'pr3-notes.txt'
+  const loaderCounts = { word: 0, excel: 0 }
+  const loaderFailOnce = { word: false, excel: false }
+  let lazyActiveKind: 'pdf' | 'text' | 'word-unstructured' | 'word-structured' | 'excel' = 'pdf'
+  const lazyLocator = createReadonlyDocumentLocator({
+    getGrantId: (p) => `grant:${p}`,
+    getOpenFiles: () => [pdfPath, textPath, wordPath, excelPath],
+    getActiveState: () => {
+      if (lazyActiveKind === 'pdf') {
+        return {
+          kind: 'pdf',
+          filePath: pdfPath,
+          superdoc: null,
+          workbook: null,
+          pdfAdapter: {
+            readDocument: () => pdfContent,
+            getPageCount: () => 2,
+          } as never,
+          pdfText: pdfContent,
+          plainText: '',
+        }
+      }
+      if (lazyActiveKind === 'text') {
+        return {
+          kind: 'text',
+          filePath: textPath,
+          superdoc: null,
+          workbook: null,
+          pdfAdapter: null,
+          pdfText: '',
+          plainText: 'line one\nline two\nline three',
+        }
+      }
+      if (lazyActiveKind === 'word-unstructured') {
+        return {
+          kind: 'word',
+          filePath: wordPath,
+          superdoc: { activeEditor: { state: { doc: { textContent: 'Plain fallback text' } } } } as never,
+          workbook: null,
+          pdfAdapter: null,
+          pdfText: '',
+          plainText: '',
+        }
+      }
+      if (lazyActiveKind === 'word-structured') {
+        return {
+          kind: 'word',
+          filePath: wordPath,
+          superdoc: { activeEditor: { state: { doc: structuredWordDoc } } } as never,
+          workbook: null,
+          pdfAdapter: null,
+          pdfText: '',
+          plainText: '',
+        }
+      }
+      return {
+        kind: 'excel',
+        filePath: excelPath,
+        superdoc: null,
+        workbook: excelWorkbook as never,
+        pdfAdapter: null,
+        pdfText: '',
+        plainText: '',
+      }
+    },
+    getDocVersion: () => ({ documentGeneration: 7, revision: 0 }),
+    locateActive: async () => true,
+    loadWordDocumentOps: async () => {
+      loaderCounts.word += 1
+      if (loaderFailOnce.word) {
+        loaderFailOnce.word = false
+        throw new Error('SIMULATED_READONLY_LOCATOR_WORD_LOAD_FAILURE')
+      }
+      return import('../src/lightweight-office/agent/word-document-ops')
+    },
+    loadExcelDocumentOps: async () => {
+      loaderCounts.excel += 1
+      if (loaderFailOnce.excel) {
+        loaderFailOnce.excel = false
+        throw new Error('SIMULATED_READONLY_LOCATOR_EXCEL_LOAD_FAILURE')
+      }
+      return import('../src/lightweight-office/agent/excel-document-ops')
+    },
+  })
+
+  // 6a. PDF and plain text locate must never load Word or Excel ops.
+  lazyActiveKind = 'pdf'
+  const lazyPdfRes = await lazyLocator.locate({
+    filePath: pdfPath,
+    fallback: { page: 1 },
+  })
+  assert.equal(lazyPdfRes.ok, true)
+  assert.deepEqual(loaderCounts, { word: 0, excel: 0 })
+
+  lazyActiveKind = 'text'
+  const lazyTextRes = await lazyLocator.locate({
+    filePath: textPath,
+    stableRef: { kind: 'text-line', line: 2 },
+  })
+  assert.equal(lazyTextRes.ok, true)
+  assert.equal(lazyTextRes.resolvedAnchor?.line, 2)
+  assert.deepEqual(loaderCounts, { word: 0, excel: 0 })
+
+  // 6b. Unstructured Word doc and sheet-only Excel target must not load Word/Excel ops.
+  lazyActiveKind = 'word-unstructured'
+  const lazyUnstructuredWordRes = await lazyLocator.locate({
+    filePath: wordPath,
+    fallback: { searchText: 'fallback' },
+  })
+  assert.equal(lazyUnstructuredWordRes.ok, true)
+  assert.deepEqual(loaderCounts, { word: 0, excel: 0 })
+
+  lazyActiveKind = 'excel'
+  const lazyExcelSheetOnlyRes = await lazyLocator.locate({
+    filePath: excelPath,
+    fallback: { sheet: 'Summary' },
+  })
+  assert.equal(lazyExcelSheetOnlyRes.ok, true)
+  assert.equal(lazyExcelSheetOnlyRes.resolvedAnchor?.sheet, 'Summary')
+  assert.deepEqual(loaderCounts, { word: 0, excel: 0 })
+
+  // 6c. Structured Word locate: failure clears cache (error propagates), retry succeeds, subsequent call hits cache.
+  lazyActiveKind = 'word-structured'
+  loaderFailOnce.word = true
+  await assert.rejects(
+    lazyLocator.locate({
+      filePath: wordPath,
+      stableRef: { kind: 'word-heading', sectionHeading: 'Financials' },
+    }),
+    /SIMULATED_READONLY_LOCATOR_WORD_LOAD_FAILURE/,
+  )
+  assert.deepEqual(loaderCounts, { word: 1, excel: 0 })
+
+  const lazyWordRetryRes = await lazyLocator.locate({
+    filePath: wordPath,
+    stableRef: { kind: 'word-heading', sectionHeading: 'Financials' },
+  })
+  assert.equal(lazyWordRetryRes.ok, true)
+  assert.equal(lazyWordRetryRes.resolvedAnchor?.blockIndex, 3)
+  assert.deepEqual(loaderCounts, { word: 2, excel: 0 })
+
+  const lazyWordCachedRes = await lazyLocator.locate({
+    filePath: wordPath,
+    fallback: { blockIndex: 1 },
+  })
+  assert.equal(lazyWordCachedRes.ok, true)
+  assert.equal(lazyWordCachedRes.resolvedAnchor?.blockIndex, 1)
+  assert.deepEqual(loaderCounts, { word: 2, excel: 0 })
+
+  // 6d. Excel range/cell locate: failure clears cache (error propagates), retry succeeds, subsequent call hits cache.
+  lazyActiveKind = 'excel'
+  loaderFailOnce.excel = true
+  await assert.rejects(
+    lazyLocator.locate({
+      filePath: excelPath,
+      fallback: { sheet: 'Summary', range: 'A2:B3' },
+    }),
+    /SIMULATED_READONLY_LOCATOR_EXCEL_LOAD_FAILURE/,
+  )
+  assert.deepEqual(loaderCounts, { word: 2, excel: 1 })
+
+  const lazyExcelRetryRes = await lazyLocator.locate({
+    filePath: excelPath,
+    fallback: { sheet: 'Summary', range: 'A2:B3' },
+  })
+  assert.equal(lazyExcelRetryRes.ok, true)
+  assert.equal(lazyExcelRetryRes.resolvedAnchor?.sheet, 'Summary')
+  assert.equal(lazyExcelRetryRes.resolvedAnchor?.range, 'A2:B3')
+  assert.deepEqual(loaderCounts, { word: 2, excel: 2 })
+
+  const lazyExcelCachedRes = await lazyLocator.locate({
+    filePath: excelPath,
+    stableRef: { kind: 'excel-cell', sheet: 'Summary', row: 1, col: 1 },
+  })
+  assert.equal(lazyExcelCachedRes.ok, true)
+  assert.equal(lazyExcelCachedRes.resolvedAnchor?.range, 'B2')
+  assert.deepEqual(loaderCounts, { word: 2, excel: 2 })
+
   // Cleanup
   forgetFileGrant(wordPath)
   forgetFileGrant(pdfPath)
