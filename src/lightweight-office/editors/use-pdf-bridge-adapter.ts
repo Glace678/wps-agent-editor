@@ -1014,6 +1014,7 @@ export function createPdfBridgeAdapter(
         }
       }
       const searchResult = await client.searchText(trimmedQuery, {
+        scope: 'bridge',
         ...(options?.startPage !== undefined ? { startPage: options.startPage } : {}),
         ...(options?.endPage !== undefined ? { endPage: options.endPage } : {}),
         ...(options?.maxMatches !== undefined ? { maxHits: options.maxMatches } : {}),
@@ -1106,6 +1107,7 @@ export function createPdfBridgeAdapter(
         const searchResult = await client.searchText(target.searchText.trim(), {
           startPage: target.page,
           endPage: target.page,
+          scope: 'bridge',
         })
         const matchIndex = target.matchIndex ?? 0
         const selected = searchResult.matches[matchIndex]

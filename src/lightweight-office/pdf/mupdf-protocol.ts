@@ -8,6 +8,12 @@ export type PdfRenderFormat = 'bitmap' | 'png'
 
 export type PdfRenderScope = 'viewport' | 'thumbnail' | 'print' | 'export'
 
+export type PdfSearchScope = 'find' | 'bridge'
+
+export function resolvePdfSearchScope(request: { scope?: PdfSearchScope }): PdfSearchScope {
+  return request.scope === 'bridge' ? 'bridge' : 'find'
+}
+
 export function resolvePdfRenderScope(request: {
   scope?: PdfRenderScope
   includeWaeAnnotations?: boolean
@@ -265,6 +271,8 @@ export interface PdfSearchTextOptions {
   endPage?: number
   /** When true, skip the fallback page.toStructuredText('') probe on no-match pages. */
   skipSelectableTextProbe?: boolean
+  /** Isolation scope for search cancellation/supersession (defaults to 'find'). */
+  scope?: PdfSearchScope
 }
 
 export interface PdfSearchTextResult {
@@ -351,12 +359,14 @@ export type PdfWorkerRequest =
       startPage?: number
       endPage?: number
       skipSelectableTextProbe?: boolean
+      scope?: PdfSearchScope
     }
   | {
       type: 'cancelSearch'
       requestId: string
       documentId: string
       minEpoch?: number
+      scope?: PdfSearchScope
     }
   | {
       type: 'loadTextLayer'

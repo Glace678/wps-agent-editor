@@ -3223,7 +3223,7 @@ export function PdfViewer({
     const wasOpen = findOpenRef.current
     findEpochRef.current += 1
     lastSearchQueryKeyRef.current = null
-    clientRef.current?.cancelSearch?.()
+    clientRef.current?.cancelSearch?.({ scope: 'find' })
     setFindOpen(false)
     findOpenRef.current = false
     setFindSearching(false)
@@ -3263,7 +3263,7 @@ export function PdfViewer({
     if (!findOpen || !trimmed || !client || pages.length === 0) {
       if (lastSearchQueryKeyRef.current !== null) {
         lastSearchQueryKeyRef.current = null
-        client?.cancelSearch?.()
+        client?.cancelSearch?.({ scope: 'find' })
       }
       setFindSearching(false)
       setFindMatches((prev) => (prev.length === 0 ? prev : []))
@@ -3279,8 +3279,8 @@ export function PdfViewer({
     setFindSearching(true)
     const timer = window.setTimeout(() => {
       if (epoch !== findEpochRef.current || clientRef.current !== client) return
-      client.cancelSearch?.({ minEpoch: epoch })
-      void client.searchText(trimmed, { maxHits: DEFAULT_PDF_SEARCH_MAX_HITS, epoch })
+      client.cancelSearch?.({ minEpoch: epoch, scope: 'find' })
+      void client.searchText(trimmed, { maxHits: DEFAULT_PDF_SEARCH_MAX_HITS, epoch, scope: 'find' })
         .then((result) => {
           if (epoch !== findEpochRef.current || clientRef.current !== client) return
           lastSearchQueryKeyRef.current = queryKey
@@ -3295,9 +3295,9 @@ export function PdfViewer({
           }
         })
         .catch((cause) => {
-          if (cause instanceof MuPdfClientError && cause.code === 'search-cancelled') return
           if (epoch !== findEpochRef.current || clientRef.current !== client) return
           setFindSearching(false)
+          if (cause instanceof MuPdfClientError && cause.code === 'search-cancelled') return
           console.error('[PdfViewer] searchText failed:', cause)
         })
     }, 100)
@@ -3305,7 +3305,7 @@ export function PdfViewer({
     return () => {
       window.clearTimeout(timer)
       if (clientRef.current === client) {
-        client.cancelSearch?.({ minEpoch: epoch + 1 })
+        client.cancelSearch?.({ minEpoch: epoch + 1, scope: 'find' })
       }
     }
   }, [filePath, findOpen, findQuery, pages.length, pagesGeometryKey, scrollToSearchMatch, searchRevision])
@@ -3775,7 +3775,7 @@ export function PdfViewer({
       if (event.text && event.text.trim().length > 0 && clientRef.current && typeof clientRef.current.searchText === 'function') {
         const activeClient = clientRef.current
         const matchIndex = event.matchIndex ?? 0
-        void activeClient.searchText(event.text.trim(), { startPage: page, endPage: page })
+        void activeClient.searchText(event.text.trim(), { startPage: page, endPage: page, scope: 'bridge' })
           .then((result) => {
             if (clientRef.current !== activeClient) {
               return
