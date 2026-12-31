@@ -20,7 +20,15 @@ import {
 } from '../src/lightweight-office/utils/xlsx-import-protocol'
 import { extractWorkbookMetadataFromSheets } from '../src/lightweight-office/utils/xlsx-defined-names'
 import { AppError } from '../src/platform/app-error'
+import { desktopApi } from '../src/platform'
 import { applyFortuneImages, collectFortuneImages } from '../src/lightweight-office/utils/xlsx-images'
+import {
+  clearPreparedFileCache,
+  getPreparedFileCacheStats,
+  isPreparedFileCacheBuffer,
+  readSpreadsheetBytes,
+  readSpreadsheetTransferableBuffer,
+} from '../src/lightweight-office/utils/file-io'
 
 // Valid 1x1 raster payloads (magic-byte verified).
 const PNG_1X1_BASE64 =
@@ -639,6 +647,125 @@ async function run() {
     assert.equal(capturedTransfers.length, 2)
     assert.equal(capturedTransfers[1], ownedBuf)
     assert.equal(terminatedCount, 2)
+  }
+
+  // 16. readSpreadsheetTransferableBuffer & readSpreadsheetBytes cache bypass and conditional clone
+  {
+    const prevStat = desktopApi.files.stat
+    const prevPrepareSpreadsheet = desktopApi.documents.prepareSpreadsheet
+    const origSlice = Uint8Array.prototype.slice
+    const MIB = 1024 * 1024
+    const sliceCountsByBuffer = new WeakMap<ArrayBufferLike, number>()
+
+    Uint8Array.prototype.slice = function spiedUint8ArraySlice(start?: number, end?: number) {
+      const prev = sliceCountsByBuffer.get(this.buffer) ?? 0
+      sliceCountsByBuffer.set(this.buffer, prev + 1)
+      return origSlice.call(this, start, end)
+    }
+
+    const createPayload = (byteLength: number, fillByte: number) => {
+      const bytes = new Uint8Array(new ArrayBuffer(byteLength))
+      bytes[0] = fillByte
+      bytes[byteLength - 1] = fillByte
+      return {
+        bytes,
+        getSliceCalls: () => sliceCountsByBuffer.get(bytes.buffer) ?? 0,
+      }
+    }
+
+    try {
+      // 16a. 3 MiB sample without knownSizeBytes skips preparedFileCache and avoids extra copy
+      {
+        clearPreparedFileCache()
+        const size3MiB = 3 * MIB
+        const payload = createPayload(size3MiB, 0x33)
+        desktopApi.files.stat = async () => ({
+          exists: true,
+          size: size3MiB,
+          modifiedAt: 1700001001000,
+          createdAt: 1700001001000,
+          extension: 'xlsx',
+        })
+        desktopApi.documents.prepareSpreadsheet = async () => payload.bytes
+
+        const buffer = await readSpreadsheetTransferableBuffer('/tmp/transfer-3mib-no-known-size.xlsx')
+        assert.equal(getPreparedFileCacheStats().entries, 0, '3 MiB spreadsheet must bypass preparedFileCache without knownSizeBytes')
+        assert.equal(payload.getSliceCalls(), 0, '3 MiB uncached spreadsheet must not trigger bytes.slice()')
+        assert.equal(buffer, payload.bytes.buffer, '3 MiB uncached spreadsheet must return backing ArrayBuffer zero-copy')
+        assert.equal(isPreparedFileCacheBuffer(buffer), false)
+      }
+
+      // 16b. 14 MiB sample (> 12 MiB medium-tier cache entry budget) skips cache and avoids bytes.slice()
+      {
+        clearPreparedFileCache()
+        const size14MiB = 14 * MIB
+        const payloadForBytes = createPayload(size14MiB, 0x44)
+        desktopApi.files.stat = async () => ({
+          exists: true,
+          size: size14MiB,
+          modifiedAt: 1700001002000,
+          createdAt: 1700001002000,
+          extension: 'xlsx',
+        })
+        desktopApi.documents.prepareSpreadsheet = async () => payloadForBytes.bytes
+
+        const returnedBytes = await readSpreadsheetBytes('/tmp/large-14mib.xlsx', { clone: true })
+        assert.equal(getPreparedFileCacheStats().entries, 0, '14 MiB spreadsheet must not enter preparedFileCache')
+        assert.equal(payloadForBytes.getSliceCalls(), 0, '14 MiB uncached readSpreadsheetBytes(clone=true) must not call bytes.slice()')
+        assert.equal(returnedBytes.buffer, payloadForBytes.bytes.buffer)
+
+        const payloadForTransfer = createPayload(size14MiB, 0x45)
+        desktopApi.documents.prepareSpreadsheet = async () => payloadForTransfer.bytes
+        const returnedBuffer = await readSpreadsheetTransferableBuffer('/tmp/large-14mib-transfer.xlsx')
+        assert.equal(getPreparedFileCacheStats().entries, 0, '14 MiB transferable read must not enter preparedFileCache')
+        assert.equal(payloadForTransfer.getSliceCalls(), 0, '14 MiB transferable read must not call bytes.slice()')
+        assert.equal(returnedBuffer, payloadForTransfer.bytes.buffer)
+      }
+
+      // 16c. 1 MiB small file populates and hits preparedFileCache while returning isolated transferable copies
+      {
+        clearPreparedFileCache()
+        const size1MiB = 1 * MIB
+        const payload = createPayload(size1MiB, 0x11)
+        let prepareCalls = 0
+        desktopApi.files.stat = async () => ({
+          exists: true,
+          size: size1MiB,
+          modifiedAt: 1700001003000,
+          createdAt: 1700001003000,
+          extension: 'xlsx',
+        })
+        desktopApi.documents.prepareSpreadsheet = async () => {
+          prepareCalls += 1
+          return payload.bytes
+        }
+
+        const firstBuffer = await readSpreadsheetTransferableBuffer('/tmp/small-1mib.xlsx')
+        assert.equal(prepareCalls, 1)
+        assert.equal(getPreparedFileCacheStats().entries, 1, '1 MiB spreadsheet must populate preparedFileCache')
+        assert.equal(getPreparedFileCacheStats().bytes, size1MiB)
+        assert.equal(payload.getSliceCalls(), 1, 'Cached 1 MiB spreadsheet must clone once for isolation')
+        assert.notEqual(firstBuffer, payload.bytes.buffer, 'Returned transferable buffer must be isolated from cache')
+        assert.equal(isPreparedFileCacheBuffer(firstBuffer), false)
+
+        // Mutating caller copy must not corrupt cached bytes.
+        new Uint8Array(firstBuffer)[0] = 0xfe
+        assert.equal(payload.bytes[0], 0x11)
+
+        const secondBuffer = await readSpreadsheetTransferableBuffer('/tmp/small-1mib.xlsx')
+        assert.equal(prepareCalls, 1, 'Second read of 1 MiB spreadsheet must hit preparedFileCache')
+        assert.equal(payload.getSliceCalls(), 2, 'Cache hit must clone once more for transferable isolation')
+        assert.notEqual(secondBuffer, payload.bytes.buffer)
+        assert.notEqual(secondBuffer, firstBuffer)
+        assert.equal(new Uint8Array(secondBuffer)[0], 0x11)
+        assert.equal(isPreparedFileCacheBuffer(secondBuffer), false)
+      }
+    } finally {
+      Uint8Array.prototype.slice = origSlice
+      desktopApi.files.stat = prevStat
+      desktopApi.documents.prepareSpreadsheet = prevPrepareSpreadsheet
+      clearPreparedFileCache()
+    }
   }
 
   console.log('xlsx-import-bounds tests passed')
