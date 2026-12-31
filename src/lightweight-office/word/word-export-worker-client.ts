@@ -1,7 +1,10 @@
 import type {
   BaseDocxEntry,
+  WordExportRawSnapshotData,
+  WordExportSnapshotWorkerRequest,
   WordExportWorkerRequest,
   WordExportWorkerResponse,
+  WordExportXmlPartsWorkerRequest,
   XmlJsonNode,
 } from './word-export.worker'
 
@@ -19,6 +22,24 @@ export interface WordExportSnapshotPayload {
   media: Record<string, ArrayBuffer | ArrayBufferView>
   fonts: Record<string, ArrayBuffer | ArrayBufferView> | null | undefined
   compression?: 'DEFLATE' | 'STORE'
+}
+
+export interface WordExportRawSnapshotPayload extends WordExportRawSnapshotData {
+  originalDocxFile: Blob | ArrayBuffer | ArrayBufferView | null | undefined
+  baseDocxEntries: BaseDocxEntry[] | null | undefined
+  media: Record<string, ArrayBuffer | ArrayBufferView>
+  fonts: Record<string, ArrayBuffer | ArrayBufferView> | null | undefined
+  compression?: 'DEFLATE' | 'STORE'
+}
+
+export type WordDocxOffloadPackager = ((
+  payload: WordExportSnapshotPayload,
+) => Promise<Blob | null>) & {
+  exportFromSnapshot?: (payload: WordExportRawSnapshotPayload) => Promise<Blob | null>
+}
+
+export interface WordExportWorkerClientOptions {
+  useWorkerXmlJsonExport?: boolean
 }
 
 interface PendingExportRequest {
@@ -70,6 +91,11 @@ export class WordExportWorkerClient {
   private pending = new Map<number, PendingExportRequest>()
   private idleTimer: ReturnType<typeof setTimeout> | null = null
   private disposed = false
+  readonly useWorkerXmlJsonExport: boolean
+
+  constructor(options: WordExportWorkerClientOptions = {}) {
+    this.useWorkerXmlJsonExport = options.useWorkerXmlJsonExport !== false
+  }
 
   private ensureWorker(): Worker {
     if (this.worker) {
@@ -155,13 +181,17 @@ export class WordExportWorkerClient {
     this.failAllPending(new Error('Word export worker failed to deserialize message payload'))
   }
 
-  async packageDocx(snapshot: WordExportSnapshotPayload): Promise<Blob | null> {
-    if (this.disposed) {
-      return null
-    }
-    this.clearIdleTimer()
-
-    const originalDocxBuffer = await resolveOriginalDocxBuffer(snapshot.originalDocxFile)
+  private async prepareTransferPayloads(input: {
+    originalDocxFile: Blob | ArrayBuffer | ArrayBufferView | null | undefined
+    media: Record<string, ArrayBuffer | ArrayBufferView> | null | undefined
+    fonts: Record<string, ArrayBuffer | ArrayBufferView> | null | undefined
+  }): Promise<{
+    originalDocxBuffer: ArrayBuffer | null
+    mediaBuffers: Record<string, ArrayBuffer>
+    fontBuffers: Record<string, ArrayBuffer>
+    transfers: ArrayBuffer[]
+  } | null> {
+    const originalDocxBuffer = await resolveOriginalDocxBuffer(input.originalDocxFile)
     if (this.disposed) {
       return null
     }
@@ -172,7 +202,7 @@ export class WordExportWorkerClient {
     }
 
     const mediaBuffers: Record<string, ArrayBuffer> = {}
-    for (const [mediaPath, mediaValue] of Object.entries(snapshot.media ?? {})) {
+    for (const [mediaPath, mediaValue] of Object.entries(input.media ?? {})) {
       if (mediaValue instanceof ArrayBuffer || ArrayBuffer.isView(mediaValue)) {
         const buffer = toTransferableTransientBuffer(mediaValue)
         mediaBuffers[mediaPath] = buffer
@@ -181,8 +211,8 @@ export class WordExportWorkerClient {
     }
 
     const fontBuffers: Record<string, ArrayBuffer> = {}
-    if (!originalDocxBuffer && snapshot.fonts) {
-      for (const [fontPath, fontValue] of Object.entries(snapshot.fonts)) {
+    if (!originalDocxBuffer && input.fonts) {
+      for (const [fontPath, fontValue] of Object.entries(input.fonts)) {
         if (fontValue instanceof ArrayBuffer || ArrayBuffer.isView(fontValue)) {
           const buffer = toIndependentArrayBuffer(fontValue)
           fontBuffers[fontPath] = buffer
@@ -191,35 +221,115 @@ export class WordExportWorkerClient {
       }
     }
 
+    return {
+      originalDocxBuffer,
+      mediaBuffers,
+      fontBuffers,
+      transfers: [...transferSet],
+    }
+  }
+
+  private dispatchWorkerRequest(
+    request: WordExportWorkerRequest,
+    transfers: ArrayBuffer[],
+  ): Promise<Blob | null> {
+    const worker = this.ensureWorker()
+    return new Promise<Blob | null>((resolve, reject) => {
+      this.pending.set(request.id, { resolve, reject })
+      try {
+        worker.postMessage(request, transfers)
+      } catch (err) {
+        this.pending.delete(request.id)
+        const error = err instanceof Error ? err : new Error(String(err))
+        this.terminateWorker()
+        reject(error)
+      }
+    })
+  }
+
+  async exportFromSnapshot(payload: WordExportRawSnapshotPayload): Promise<Blob | null> {
+    if (this.disposed) {
+      return null
+    }
+    this.clearIdleTimer()
+
+    const prepared = await this.prepareTransferPayloads({
+      originalDocxFile: payload.originalDocxFile,
+      media: payload.media,
+      fonts: payload.fonts,
+    })
+    if (!prepared) {
+      return null
+    }
+
+    const {
+      originalDocxFile: _originalDocxFile,
+      baseDocxEntries,
+      media: _media,
+      fonts: _fonts,
+      compression,
+      ...snapshotData
+    } = payload
+
     const requestId = this.nextRequestId
     this.nextRequestId += 1
 
-    const request: WordExportWorkerRequest = {
+    const request: WordExportSnapshotWorkerRequest = {
+      mode: 'snapshot',
+      id: requestId,
+      snapshot: snapshotData,
+      originalDocxBuffer: prepared.originalDocxBuffer,
+      baseDocxEntries: prepared.originalDocxBuffer ? null : (baseDocxEntries ?? null),
+      media: prepared.mediaBuffers,
+      fonts: prepared.fontBuffers,
+      compression: compression === 'STORE' ? 'STORE' : 'DEFLATE',
+    }
+
+    return await this.dispatchWorkerRequest(request, prepared.transfers)
+  }
+
+  async packageDocx(snapshot: WordExportSnapshotPayload): Promise<Blob | null> {
+    if (this.disposed) {
+      return null
+    }
+    this.clearIdleTimer()
+
+    const prepared = await this.prepareTransferPayloads({
+      originalDocxFile: snapshot.originalDocxFile,
+      media: snapshot.media,
+      fonts: snapshot.fonts,
+    })
+    if (!prepared) {
+      return null
+    }
+
+    const requestId = this.nextRequestId
+    this.nextRequestId += 1
+
+    const request: WordExportXmlPartsWorkerRequest = {
+      mode: 'xmlParts',
       id: requestId,
       declaration: snapshot.declaration,
       xmlParts: snapshot.xmlParts,
       rawUpdatedDocs: snapshot.rawUpdatedDocs,
       stripSdSpacePaths: snapshot.stripSdSpacePaths,
       stripAttachedTemplateOnSettings: snapshot.stripAttachedTemplateOnSettings,
-      originalDocxBuffer,
-      baseDocxEntries: originalDocxBuffer ? null : (snapshot.baseDocxEntries ?? null),
-      media: mediaBuffers,
-      fonts: fontBuffers,
+      originalDocxBuffer: prepared.originalDocxBuffer,
+      baseDocxEntries: prepared.originalDocxBuffer ? null : (snapshot.baseDocxEntries ?? null),
+      media: prepared.mediaBuffers,
+      fonts: prepared.fontBuffers,
       compression: snapshot.compression === 'STORE' ? 'STORE' : 'DEFLATE',
     }
 
-    const worker = this.ensureWorker()
-    return await new Promise<Blob | null>((resolve, reject) => {
-      this.pending.set(requestId, { resolve, reject })
-      try {
-        worker.postMessage(request, [...transferSet])
-      } catch (err) {
-        this.pending.delete(requestId)
-        const error = err instanceof Error ? err : new Error(String(err))
-        this.terminateWorker()
-        reject(error)
-      }
-    })
+    return await this.dispatchWorkerRequest(request, prepared.transfers)
+  }
+
+  createOffloadPackager(): WordDocxOffloadPackager {
+    const packager: WordDocxOffloadPackager = (payload) => this.packageDocx(payload)
+    if (this.useWorkerXmlJsonExport) {
+      packager.exportFromSnapshot = (payload) => this.exportFromSnapshot(payload)
+    }
+    return packager
   }
 
   /**
