@@ -1,10 +1,11 @@
 import { alertDialog, confirmDialog, desktopApi } from '@/platform'
+import { releaseDocumentGrant } from '@/platform/grants'
 import type { SelectionRange } from './text-editor/selection-types'
 import { useNotepadPreviewProjection, useNotepadPreviewRefs } from './use-notepad-preview-projection'
 import { createNotepadPrintController, type NotepadPrintController } from './text-editor/notepad-print-controller'
 import { errorMessage } from '@/platform/app-error'
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent as ReactClipboardEvent, type CompositionEvent as ReactCompositionEvent, type FocusEvent as ReactFocusEvent, type FormEvent as ReactFormEvent, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
-import { commitDocumentNavigation, useEditorStore } from '@/stores/editor.store'
+import { useEditorStore } from '@/stores/editor.store'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { baseName, isSamePath } from '@/lib/path'
 import { isImeComposing } from '@/lib/ime'
@@ -138,6 +139,8 @@ export function TextEditor({
   const composingRef = useRef(false)
   const compositionBaselineRef = useRef<string | null>(null)
   const currentPathRef = useRef<string | null>(filePath)
+  const filePathRef = useRef(filePath)
+  filePathRef.current = filePath
   const encodingRef = useRef<TextEncoding>('utf-8')
   const lineEndingRef = useRef<LineEnding>('crlf')
   const selectionRef = useRef<SelectionRange>({ start: 0, end: 0 })
@@ -147,7 +150,6 @@ export function TextEditor({
   const zoomStatusRef = useRef<HTMLSpanElement>(null)
   const displayNameRef = useRef(baseName(filePath))
   const dirtyRef = useRef(false)
-  const pendingDirtyPathRef = useRef<string | null>(null)
   // Serializes overlapping saves so a second save always waits for the first
   // disk write to settle before snapshotting and writing again.
   const saveChainRef = useRef<Promise<unknown>>(Promise.resolve())
@@ -181,6 +183,7 @@ export function TextEditor({
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(false)
   const [saveIssue, setSaveIssue] = useState<{ document: string; message: string } | null>(null)
+  const [saveNotice, setSaveNotice] = useState<string | null>(null)
   const [clipboardIssue, setClipboardIssue] = useState<string | null>(null)
   const [tabs, setTabs] = useState<TextTab[]>([])
 
@@ -557,6 +560,7 @@ export function TextEditor({
   const userSave = useCallback(async (operation: () => Promise<unknown>) => {
     const document = displayName
     setSaveIssue(null)
+    setSaveNotice(null)
     try {
       await operation()
     } catch (error) {
@@ -629,13 +633,24 @@ export function TextEditor({
           }
         }
 
+        const releaseUnusedTargetGrant = (candidatePath: string | null) => {
+          if (!candidatePath) return
+          if (requested.path && isSamePath(candidatePath, requested.path)) return
+          if (filePathRef.current && isSamePath(candidatePath, filePathRef.current)) return
+          if (tabsRef.current.some((tab) => tab.path && isSamePath(tab.path, candidatePath))) return
+          releaseDocumentGrant(candidatePath)
+        }
+
         if (needsSaveAs) {
           const name = requested.name
           const defaultName = /\.[^./\\]+$/.test(name) ? name : name + '.txt'
           target = await selectGuardedSaveAsPath(defaultName, requested.path ?? filePath)
         }
         const current = tabsRef.current.find((tab) => tab.id === tabId)
-        if (!target || !current || current.path !== requested.path) return false
+        if (!target || !current || current.path !== requested.path) {
+          releaseUnusedTargetGrant(target)
+          return false
+        }
 
         // The queue serializes disk writes, not typing or tab navigation.
         // Remember only what was actually written, even for background tabs.
@@ -656,6 +671,7 @@ export function TextEditor({
           )
         } catch (error) {
           if (!isFileConflictError(error) || needsSaveAs) {
+            releaseUnusedTargetGrant(target)
             throw error
           }
           const choice = await resolveFileConflictChoice({
@@ -678,10 +694,16 @@ export function TextEditor({
             const selected = await selectGuardedSaveAsPath(defaultName, requested.path ?? filePath)
             const latestBeforeSaveAs = tabsRef.current.find((tab) => tab.id === tabId)
             if (!selected || !latestBeforeSaveAs || latestBeforeSaveAs.path !== requested.path) {
+              releaseUnusedTargetGrant(selected)
               return false
             }
             target = selected
-            await desktopApi.documents.saveText(target, encodedText, targetEncoding)
+            try {
+              await desktopApi.documents.saveText(target, encodedText, targetEncoding)
+            } catch (saveAsError) {
+              releaseUnusedTargetGrant(target)
+              throw saveAsError
+            }
           } else {
             return false
           }
@@ -690,10 +712,28 @@ export function TextEditor({
         const nextBaseline = await readFileBaselineStat(target, (path) => desktopApi.files.stat(path))
 
         const latest = tabsRef.current.find((tab) => tab.id === tabId)
-        if (!latest || latest.path !== requested.path) return false
+        if (!latest || latest.path !== requested.path) {
+          releaseUnusedTargetGrant(target)
+          return false
+        }
         const stillActive = activeTabIdRef.current === tabId
         const dirty = (stillActive ? textRef.current : latest.text) !== value
         const name = baseName(target)
+        const isDifferentPath = requested.path ? !isSamePath(target, requested.path) : !isSamePath(target, filePath)
+        if (isDifferentPath && dirty) {
+          replaceTabs(tabsRef.current.map((tab) => tab.id === tabId
+            ? { ...tab, dirty: true }
+            : tab))
+          releaseUnusedTargetGrant(target)
+          if (stillActive) {
+            dirtyRef.current = true
+            setIsDirty(true)
+            setSaveNotice(t('codeEditor.saveAsKeptEdits', { name }))
+            onDirty()
+          }
+          return false
+        }
+
         replaceTabs(tabsRef.current.map((tab) => tab.id === tabId
           ? {
               ...tab,
@@ -721,19 +761,13 @@ export function TextEditor({
         setDocumentType(/\.(?:md|markdown)$/i.test(name) ? 'markdown' : 'plain')
         documentBridge.setPlainText(textRef.current, target, 'system')
         if (!isSamePath(target, filePath)) {
-          if (dirty) {
-            pendingDirtyPathRef.current = target
-            commitDocumentNavigation(target, name)
-          } else {
-            pendingDirtyPathRef.current = null
-            onSaveSuccess(target)
-            setCurrentFile(target, name)
-          }
+          setSaveNotice(null)
+          onSaveSuccess(target)
+          setCurrentFile(target, name)
         } else if (dirty) {
-          pendingDirtyPathRef.current = null
           onDirty()
         } else {
-          pendingDirtyPathRef.current = null
+          setSaveNotice(null)
           onSaveSuccess()
         }
         // Recent-file bookkeeping is independent of the durable write.
@@ -759,26 +793,8 @@ export function TextEditor({
   }, [commitCurrentTab, saveDocument])
 
   useEffect(() => {
-    if (
-      !pendingDirtyPathRef.current
-      || !isSamePath(pendingDirtyPathRef.current, filePath)
-    ) {
-      return
-    }
-    pendingDirtyPathRef.current = null
-    let cancelled = false
-    // Defer past the shell's parent tab-creation effect so LightweightDocumentEditor
-    // has already added the Save As target tab before marking it dirty.
-    queueMicrotask(() => {
-      if (!cancelled && dirtyRef.current) onDirty()
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [filePath, onDirty])
-
-  useEffect(() => {
     setSaveIssue(null)
+    setSaveNotice(null)
     setClipboardIssue(null)
     setSavePrompt(null)
     if (tableHistoryTimerRef.current) {
@@ -2300,6 +2316,24 @@ export function TextEditor({
         <div role="alert" data-testid="text-save-error" className="shrink-0 border-b px-3 py-1 text-sm text-destructive">
           {saveIssue.document}: {saveIssue.message}
         </div>
+      )}
+      {saveNotice && (
+        <LiveFeedback
+          variant="status"
+          data-testid="text-save-notice"
+          className="flex shrink-0 items-center justify-between gap-2 border-b bg-black/[0.03] px-3 py-1 text-xs text-muted-foreground dark:bg-white/[0.04]"
+        >
+          <span>{saveNotice}</span>
+          <button
+            type="button"
+            onClick={() => setSaveNotice(null)}
+            aria-label={t('menu.close')}
+            data-testid="text-save-notice-dismiss"
+            className="rounded px-1.5 py-0.5 text-xs hover:bg-black/5 dark:hover:bg-white/10"
+          >
+            ×
+          </button>
+        </LiveFeedback>
       )}
       {clipboardIssue && (
         <div
