@@ -406,6 +406,7 @@ async function testSlideChangeAndPresentingCommitDirtyDraftWhileFileChangeResets
       type: 'updateNodeText',
       slideIndex: 0,
       nodeId: 's0-shape',
+      occurrence: 0,
       text: 'Edited on slide 1',
     }, 'dirty draft must commit to the original selection.slideIndex (0), not the new slide (1)')
     assert.equal(harness.getContainer().querySelector('textarea'), null, 'editor closes after slide-switch commit resolves')
@@ -422,6 +423,7 @@ async function testSlideChangeAndPresentingCommitDirtyDraftWhileFileChangeResets
       type: 'updateNodeText',
       slideIndex: 1,
       nodeId: 's1-shape',
+      occurrence: 0,
       text: 'Edited before F5',
     })
     await harness.render({ isPresenting: false })
@@ -638,6 +640,7 @@ async function testSlideReloadClosesUnmodifiedAndUncommittableOverlays() {
       type: 'updateNodeText',
       slideIndex: 0,
       nodeId: 'shape-1',
+      occurrence: 0,
       text: 'Queued during busy edit',
     })
 
@@ -766,6 +769,90 @@ async function testInlineCommitQueuesBehindConcurrentNotesCommitOnSlideChangeAnd
   }
 }
 
+async function testDuplicateNodeIdSwitchCommitsDirtyDraftAndCarriesOccurrence() {
+  const env = createDomEnv()
+  try {
+    const file = new PresentationFileSession('/mock/duplicate-node-id.pptx')
+    const viewer = makeViewer([
+      {
+        nodes: [
+          makeShape('5', 'First duplicate box', 40, 40, 200, 80),
+          makeShape('5', 'Second duplicate box', 320, 40, 200, 80),
+        ],
+      },
+    ])
+
+    const ops = []
+    const harness = await mountHarness({
+      viewer,
+      file,
+      currentSlide: 0,
+      executeEditOperation: async (op) => {
+        ops.push(op)
+        return { ok: true }
+      },
+    })
+
+    // 1. Click first shape (nodeId="5", occurrence=0), edit draft, then click second shape (same nodeId="5", occurrence=1)
+    await harness.clickSlideAt(100, 70)
+    const firstEditKey = harness.getField().editKey
+    assert.equal(firstEditKey, '0:slides/0/nodes/5#0')
+    await harness.act(async () => {
+      harness.getField().change('First duplicate edited')
+    })
+
+    await harness.clickSlideAt(380, 70)
+    assert.equal(ops.length, 1, 'switching between same-nodeId shapes with a dirty draft must commit the first shape draft')
+    assert.deepEqual(ops[0], {
+      type: 'updateNodeText',
+      slideIndex: 0,
+      nodeId: '5',
+      occurrence: 0,
+      text: 'First duplicate edited',
+    })
+    assert.equal(harness.getContainer().querySelector('textarea'), null, 'dirty switch commits first before opening the next shape')
+
+    // 2. Click second shape (nodeId="5", occurrence=1), edit and commit -> must carry occurrence=1
+    await harness.clickSlideAt(380, 70)
+    const secondTextarea = harness.getContainer().querySelector('textarea')
+    assert.ok(secondTextarea, 'second duplicate shape textarea should open')
+    assert.equal(secondTextarea.value, 'Second duplicate box')
+    const secondEditKey = harness.getField().editKey
+    assert.equal(secondEditKey, '0:slides/0/nodes/5#1')
+    assert.notEqual(secondEditKey, firstEditKey, 'same-nodeId shapes must have distinct editKey values')
+
+    await harness.act(async () => {
+      harness.getField().change('Second duplicate edited')
+    })
+    await harness.act(async () => {
+      const committed = await harness.getField().commit()
+      assert.equal(committed, true)
+    })
+    assert.equal(ops.length, 2)
+    assert.deepEqual(ops[1], {
+      type: 'updateNodeText',
+      slideIndex: 0,
+      nodeId: '5',
+      occurrence: 1,
+      text: 'Second duplicate edited',
+    })
+
+    // 3. Direct unmodified switch between same-nodeId shapes must remount textarea via distinct key
+    await harness.clickSlideAt(100, 70)
+    const textareaA = harness.getContainer().querySelector('textarea')
+    assert.ok(textareaA)
+    await harness.clickSlideAt(380, 70)
+    const textareaB = harness.getContainer().querySelector('textarea')
+    assert.ok(textareaB)
+    assert.notEqual(textareaB, textareaA, 'switching unmodified same-nodeId shapes must remount textarea DOM instance')
+    assert.equal(textareaB.value, 'Second duplicate box')
+
+    await harness.unmount()
+  } finally {
+    env.cleanup()
+  }
+}
+
 async function main() {
   await testOverlappingShapesSelectsTopmost()
   await testResizeObserverUpdatesOverlayMetricsWithoutReopening()
@@ -775,6 +862,7 @@ async function main() {
   await testToolbarDropdownFlushesDirtyDraftBeforeCommandAndLeavesNoStaleSelection()
   await testSlideReloadClosesUnmodifiedAndUncommittableOverlays()
   await testInlineCommitQueuesBehindConcurrentNotesCommitOnSlideChangeAndSave()
+  await testDuplicateNodeIdSwitchCommitsDirtyDraftAndCarriesOccurrence()
   console.log('Presentation inline field regressions passed')
 }
 

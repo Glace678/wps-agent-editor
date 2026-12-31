@@ -5,10 +5,10 @@ import { isImeComposing } from '@/lib/ime'
 import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import type { PresentationEditOperation } from '@/types/presentation'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
-import { editableTextOnSlide } from '../utils/presentation-editable-index'
+import { editableTextOnSlide, type EditableTextEntry } from '../utils/presentation-editable-index'
 import { mainSlideElement } from '../utils/presentation-outline'
 
-interface InlineSelection { slideIndex: number; entry: TextIndexEntry }
+interface InlineSelection { slideIndex: number; entry: EditableTextEntry }
 interface SlideRect { width: number; height: number }
 interface InlineOptions {
   viewer: PptxViewer | null
@@ -23,11 +23,11 @@ interface InlineOptions {
   executeEditOperation: (op: PresentationEditOperation) => Promise<unknown>
 }
 
-export function findTopmostEditableShape(
-  entries: readonly TextIndexEntry[],
+export function findTopmostEditableShape<T extends TextIndexEntry>(
+  entries: readonly T[],
   x: number,
   y: number,
-): TextIndexEntry | undefined {
+): T | undefined {
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const entry = entries[i]
     const b = entry.bounds
@@ -67,7 +67,7 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, st
   useEffect(() => cancelPendingFocusRestore, [cancelPendingFocusRestore])
 
   const editable = useMemo(() => {
-    let cache: TextIndexEntry[] | undefined
+    let cache: EditableTextEntry[] | undefined
     return () => {
       if (cache) return cache
       try {
@@ -145,6 +145,7 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, st
           type: 'updateNodeText',
           slideIndex: item.slideIndex,
           nodeId: item.entry.nodeId,
+          occurrence: item.entry.occurrence,
           text: next,
         })
         const ok = Boolean(result)
@@ -320,7 +321,10 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, st
     if (!hit) { commitAndClearIfHidden(selection.current); return }
     if (
       selection.current
-      && (selection.current.slideIndex !== currentSlide || selection.current.entry.nodeId !== hit.nodeId)
+      && (
+        selection.current.slideIndex !== currentSlide
+        || selection.current.entry.instanceKey !== hit.instanceKey
+      )
     ) {
       if (draft.current !== selection.current.entry.text) {
         // Commit the modified shape first instead of opening a second box on top
@@ -340,7 +344,7 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, st
     change(hit.text)
   }, [change, close, commitAndClearIfHidden, currentSlide, editBusy, editable, file, isPresenting, loading, slideHostRef, viewerRef])
 
-  const editKey = edit ? `${edit.slideIndex}:${edit.entry.nodeId}` : null
+  const editKey = edit ? `${edit.slideIndex}:${edit.entry.instanceKey}` : null
   let metrics = null
   if (edit && edit.slideIndex === currentSlide && !isPresenting) {
     const data = viewer?.presentationData

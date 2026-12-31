@@ -207,6 +207,9 @@ pub enum PresentationEditOperation {
         slide_index: isize,
         node_id: String,
         text: String,
+        #[serde(default)]
+        #[cfg_attr(test, ts(optional))]
+        occurrence: Option<usize>,
     },
     UpdateNotes {
         slide_index: isize,
@@ -333,6 +336,7 @@ struct ShapeInfo {
     placeholder_type: Option<String>,
     text: String,
     has_text_body: bool,
+    is_top_level: bool,
 }
 
 struct OriginalEntry {
@@ -417,15 +421,23 @@ pub fn edit_bytes(
             slide_index,
             node_id,
             text,
+            occurrence,
         } => {
             let index = require_slide_index(slide_index, initial_order.len())?;
             let path = initial_order[index].clone();
             let xml = package.part(&path)?.to_vec();
             let shapes = parse_shapes(&xml)?;
-            let Some(target) = shapes.iter().find(|shape| shape.id == node_id) else {
+            let target_occurrence = occurrence.unwrap_or(0);
+            let Some(target) = shapes
+                .iter()
+                .filter(|shape| shape.is_top_level && shape.id == node_id)
+                .nth(target_occurrence)
+            else {
                 return Err(AppError::new(
                     crate::error::codes::PRESENTATION_NODE_NOT_FOUND,
-                    format!("PRESENTATION_NODE_NOT_FOUND: shape {node_id} does not exist"),
+                    format!(
+                        "PRESENTATION_NODE_NOT_FOUND: shape {node_id} (occurrence {target_occurrence}) does not exist"
+                    ),
                 ));
             };
             if !target.has_text_body {
