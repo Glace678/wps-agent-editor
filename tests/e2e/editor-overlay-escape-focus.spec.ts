@@ -450,3 +450,131 @@ test('Text/Markdown FindBar, CodeEditor overlays, and Presentation overlays hand
     await page.screenshot({ path: process.env.WAE_OVERLAY_FOCUS_PPT_SCREENSHOT })
   }
 })
+
+test('TextEditor Escape dismisses only top-most overlay (FindBar menu, GoToLineDialog, PageSetupDialog, IME)', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const noteText = 'Line 1 Alpha\nLine 2 Beta\nLine 3 Alpha\n'
+
+  await installMultiFileMock(
+    page,
+    [{ path: '/mock/layered-escape.txt', grantId: 'txt-grant', extension: 'txt', text: noteText }],
+    '/mock/layered-escape.txt',
+  )
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto('/')
+
+  const textarea = page.getByTestId('text-editor-input')
+  await expect(textarea).toBeVisible({ timeout: 30_000 })
+  await textarea.click()
+
+  // 1. FindBar + "More options" dropdown menu:
+  //    1st Escape closes only the dropdown menu, keeps FindBar open, and returns focus to trigger button.
+  //    2nd Escape closes FindBar and restores focus to textarea.
+  await page.keyboard.press('Control+f')
+  const findInput = page.getByTestId('text-find-input')
+  await expect(findInput).toBeVisible()
+  await expect(findInput).toBeFocused()
+  await findInput.fill('Alpha')
+
+  const moreOptionsBtn = findInput.locator('xpath=ancestor::div[contains(@class, "items-center")][1]//button[@aria-haspopup="menu"]')
+  await expect(moreOptionsBtn).toBeVisible()
+  await moreOptionsBtn.click()
+  const dropdownMenu = page.locator('[role="menu"]').first()
+  await expect(dropdownMenu).toBeVisible({ timeout: 5_000 })
+
+  if (process.env.WAE_TEXT_ESCAPE_MENU_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_TEXT_ESCAPE_MENU_SCREENSHOT })
+  }
+
+  await page.keyboard.press('Escape')
+  await expect(dropdownMenu).toBeHidden({ timeout: 5_000 })
+  await expect(findInput).toBeVisible()
+  await expect(moreOptionsBtn).toBeFocused()
+
+  await page.keyboard.press('Escape')
+  await expect(findInput).toBeHidden({ timeout: 5_000 })
+  await expect(textarea).toBeFocused()
+
+  // 2. FindBar + GoToLineDialog:
+  //    1st Escape closes only GoToLineDialog, keeps FindBar open, and restores focus to FindBar input.
+  //    2nd Escape closes FindBar and restores focus to textarea.
+  await page.keyboard.press('Control+f')
+  await expect(findInput).toBeVisible()
+  await expect(findInput).toBeFocused()
+
+  await page.keyboard.press('Control+g')
+  const goToInput = page.locator('#notepad-go-to-line')
+  await expect(goToInput).toBeVisible({ timeout: 5_000 })
+  await expect(page.locator('[role="dialog"][aria-modal="true"]')).toBeVisible()
+
+  if (process.env.WAE_TEXT_ESCAPE_MODAL_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_TEXT_ESCAPE_MODAL_SCREENSHOT })
+  }
+
+  await page.keyboard.press('Escape')
+  await expect(goToInput).toBeHidden({ timeout: 5_000 })
+  await expect(findInput).toBeVisible()
+  await expect(findInput).toBeFocused()
+
+  await page.keyboard.press('Escape')
+  await expect(findInput).toBeHidden({ timeout: 5_000 })
+  await expect(textarea).toBeFocused()
+
+  // 3. FindBar + PageSetupDialog:
+  //    1st Escape closes only PageSetupDialog and keeps FindBar open.
+  //    2nd Escape closes FindBar and restores focus to textarea.
+  await page.keyboard.press('Control+f')
+  await expect(findInput).toBeVisible()
+  await expect(findInput).toBeFocused()
+
+  const fileMenuBtn = page.getByTestId('notepad-menu-file')
+  await fileMenuBtn.click()
+  const fileMenuContent = page.getByTestId('notepad-menu-content-file')
+  await expect(fileMenuContent).toBeVisible({ timeout: 5_000 })
+  await fileMenuContent.getByRole('menuitem', { name: /Page setup|页面设置/i }).click()
+
+  const pageSizeSelect = page.locator('#notepad-page-size')
+  await expect(pageSizeSelect).toBeVisible({ timeout: 5_000 })
+
+  await page.keyboard.press('Escape')
+  await expect(pageSizeSelect).toBeHidden({ timeout: 5_000 })
+  await expect(findInput).toBeVisible()
+
+  await findInput.focus()
+  await page.keyboard.press('Escape')
+  await expect(findInput).toBeHidden({ timeout: 5_000 })
+  await expect(textarea).toBeFocused()
+
+  // 4. Chinese IME composition in FindBar input:
+  //    Escape during composition must NOT close FindBar.
+  await page.keyboard.press('Control+f')
+  await expect(findInput).toBeVisible()
+  await expect(findInput).toBeFocused()
+
+  await findInput.evaluate((input) => {
+    const dispatchKey = (key: string, opts: { isComposing?: boolean; keyCode?: number }) => {
+      const ev = new KeyboardEvent('keydown', {
+        key,
+        bubbles: true,
+        cancelable: true,
+        isComposing: opts.isComposing ?? false,
+      })
+      if (typeof opts.keyCode === 'number') {
+        Object.defineProperty(ev, 'keyCode', { value: opts.keyCode })
+      }
+      input.dispatchEvent(ev)
+    }
+
+    input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, cancelable: true, data: 'ceshi' }))
+    dispatchKey('Escape', { isComposing: true, keyCode: 27 })
+    dispatchKey('Escape', { isComposing: false, keyCode: 229 })
+    input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, cancelable: true, data: '测试' }))
+    dispatchKey('Escape', { isComposing: false, keyCode: 27 })
+  })
+  await expect(findInput).toBeVisible()
+
+  await page.waitForTimeout(80)
+  await findInput.press('Escape')
+  await expect(findInput).toBeHidden({ timeout: 5_000 })
+  await expect(textarea).toBeFocused()
+})

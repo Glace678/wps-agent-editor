@@ -8,6 +8,7 @@ import { commitDocumentNavigation, useEditorStore } from '@/stores/editor.store'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { baseName, isSamePath } from '@/lib/path'
 import { isImeComposing } from '@/lib/ime'
+import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { LiveFeedback } from '@/components/ui/live-feedback'
 import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
@@ -2197,11 +2198,14 @@ export function TextEditor({
     // Office chords are handled by the shared global dispatcher.
     // Keep only notepad-local UI keys here.
     if (event.key === 'Escape') {
-      if (findOpen) closeFind()
-      else if (goToOpen) setGoToOpen(false)
-      else if (pageSetupOpen) setPageSetupOpen(false)
-      else if (saveAsOpen) setSaveAsOpen(false)
-      else if (linkDialogOpen) setLinkDialogOpen(false)
+      if (event.defaultPrevented) return
+      if (hasOpenModalDialog()) return
+      if (document.querySelector('[role="menu"], [data-radix-menu-content][data-state="open"]')) return
+      if (findOpen) {
+        event.preventDefault()
+        event.stopPropagation()
+        closeFind()
+      }
       return
     }
   }

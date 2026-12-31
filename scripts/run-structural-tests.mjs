@@ -278,6 +278,7 @@ export const STRUCTURAL_TESTS = [
   'test-system-fonts-cache.ts',
   'test-terminal-lifecycle.mjs',
   'test-terminal-resize-scheduling.mjs',
+  'test-text-editor-escape-overlay-guard.mjs',
   'test-text-editor-ime-history.mjs',
   'test-text-editor-shell-menu-actions.mjs',
   'test-toolbar-popover-shortcut-controls.ts',
