@@ -76,11 +76,17 @@ pub fn run() {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
                 if let Some(state) = webview.app_handle().try_state::<AppState>() {
                     state.cleanup_window_runtime(webview.label());
-                    commands::app::cancel_quit_for_reloading_window(
-                        webview.app_handle(),
-                        &state,
-                        webview.label(),
-                    );
+                    let is_reload = state
+                        .window_guard
+                        .lock()
+                        .mark_page_load_started(webview.label());
+                    if is_reload {
+                        commands::app::cancel_quit_for_reloading_window(
+                            webview.app_handle(),
+                            &state,
+                            webview.label(),
+                        );
+                    }
                 }
             }
         })
