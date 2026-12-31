@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { initializeMuPdf, mupdf, PdfWorkerError, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
-import { createImageAnnotation, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
+import { createImageAnnotation, rotatePages, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
+import { saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
 import { readWaeRecord } from '../src/lightweight-office/pdf/mupdf-annotations'
 import { withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
@@ -8,6 +9,7 @@ import type { PdfImageAnnotationRecord, PdfTextAnnotationRecord } from '../src/l
 
 interface AppearanceSnapshot {
   rect: [number, number, number, number]
+  apBbox: [number, number, number, number]
   apStream: string
   apFontNames: string[]
   stextText: string
@@ -40,12 +42,12 @@ function destroyState(state: OpenDocumentState): void {
   state.document.destroy()
 }
 
-function inspectFirstAnnotation(state: OpenDocumentState): AppearanceSnapshot {
+function inspectFirstAnnotation(state: OpenDocumentState, pageIndex = 0): AppearanceSnapshot {
   return withPdfHandles((own) => {
-    const page = own(state.document.loadPage(0))
+    const page = own(state.document.loadPage(pageIndex))
     const annotations = page.getAnnotations()
     try {
-      assert.equal(annotations.length, 1, 'expected exactly one annotation on page 0')
+      assert.equal(annotations.length, 1, `expected exactly one annotation on page ${pageIndex}`)
       const annotation = annotations[0]!
       const rect = annotation.getRect()
       const annotObj = own(annotation.getObject())
@@ -53,6 +55,14 @@ function inspectFirstAnnotation(state: OpenDocumentState): AppearanceSnapshot {
       assert.ok(ap.isDictionary(), 'expected annotation to have an /AP dictionary')
       const normal = own(ap.get('N'))
       assert.ok(normal.isStream(), 'expected /AP/N to be a PDF stream')
+      const bboxObj = own(normal.get('BBox'))
+      assert.ok(bboxObj.isArray() && bboxObj.length === 4, 'expected /AP/N BBox array of length 4')
+      const apBbox: [number, number, number, number] = [
+        own(bboxObj.get(0)).asNumber(),
+        own(bboxObj.get(1)).asNumber(),
+        own(bboxObj.get(2)).asNumber(),
+        own(bboxObj.get(3)).asNumber(),
+      ]
       const streamBuf = own(normal.readStream())
       const apStream = streamBuf.asString()
 
@@ -91,9 +101,87 @@ function inspectFirstAnnotation(state: OpenDocumentState): AppearanceSnapshot {
         }
       }
 
-      return { rect, apStream, apFontNames, stextText, stextFontNames, stextBbox }
+      return { rect, apBbox, apStream, apFontNames, stextText, stextFontNames, stextBbox }
     } finally {
       for (const a of annotations) a.destroy()
+    }
+  })
+}
+
+function createStateWithPages(
+  specs: Array<{
+    mediaBox: [number, number, number, number]
+    cropBox?: [number, number, number, number]
+    rotate?: number
+  }>,
+): OpenDocumentState {
+  const bytes = withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    for (const spec of specs) {
+      const pageObj = own(doc.addPage(spec.mediaBox, 0, {}, ''))
+      if (spec.cropBox) {
+        const crop = own(doc.newArray())
+        for (const value of spec.cropBox) crop.push(own(doc.newReal(value)))
+        pageObj.put('CropBox', crop)
+      }
+      if (spec.rotate !== undefined) {
+        pageObj.put('Rotate', own(doc.newInteger(spec.rotate)))
+      }
+      doc.insertPage(-1, pageObj)
+    }
+    return Uint8Array.from(own(doc.saveToBuffer('')).asUint8Array())
+  })
+  const document = new mupdf.PDFDocument(bytes)
+  document.enableJournal()
+  return {
+    documentId: 'test-update-geometry-ap-multi',
+    document,
+    encrypted: false,
+    authenticated: true,
+    journalEnabled: true,
+    savedJournalPosition: 0,
+    fonts: new PdfFontLruCache(),
+    fontDescriptors: new Map(),
+  }
+}
+
+function measureRenderedInkBounds(
+  document: InstanceType<typeof mupdf.PDFDocument>,
+  pageIndex: number,
+): { minX: number; minY: number; maxX: number; maxY: number; width: number; height: number; inkPixels: number } {
+  return withPdfHandles((own) => {
+    const page = own(document.loadPage(pageIndex))
+    const pixmap = own(page.toPixmap(mupdf.Matrix.scale(2, 2), mupdf.ColorSpace.DeviceRGB, false, true))
+    const w = pixmap.getWidth()
+    const h = pixmap.getHeight()
+    const n = pixmap.getNumberOfComponents()
+    const data = pixmap.getPixels()
+    let minX = w
+    let minY = h
+    let maxX = -1
+    let maxY = -1
+    let inkPixels = 0
+    for (let y = 0; y < h; y += 1) {
+      for (let x = 0; x < w; x += 1) {
+        const i = (y * w + x) * n
+        if (data[i]! < 245 || data[i + 1]! < 245 || data[i + 2]! < 245) {
+          inkPixels += 1
+          if (x < minX) minX = x
+          if (y < minY) minY = y
+          if (x > maxX) maxX = x
+          if (y > maxY) maxY = y
+        }
+      }
+    }
+    assert.ok(inkPixels > 0, `expected non-empty rendered ink on page ${pageIndex}`)
+    return {
+      minX,
+      minY,
+      maxX,
+      maxY,
+      width: maxX - minX + 1,
+      height: maxY - minY + 1,
+      inkPixels,
     }
   })
 }
@@ -293,12 +381,252 @@ async function testUncachedCustomFontThrowsInsteadOfCorrupting(): Promise<void> 
   }
 }
 
+async function testRotatedControlPageResizeRebuildsAppearanceAndPersists(): Promise<void> {
+  const specs = [{ mediaBox: [0, 0, 600, 800] as [number, number, number, number], rotate: 0 }]
+  const state = createStateWithPages(specs)
+  const refState = createStateWithPages(specs)
+  try {
+    const initialRecord: PdfTextAnnotationRecord = {
+      id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      type: 'text',
+      pageIndex: 0,
+      rect: { x: 0.1, y: 0.1, width: 0.35, height: 0.08 },
+      text: 'Rotated Resize Check',
+      font: {
+        fontId: 'builtin:Helvetica-Bold',
+        familyName: 'Helvetica',
+        faceIndex: 0,
+        weight: 700,
+        style: 'normal',
+      },
+      fontSize: 16,
+      underline: false,
+      color: '#1a4fd6',
+      align: 'left',
+    }
+    const resizedRecord: PdfTextAnnotationRecord = {
+      ...initialRecord,
+      rect: { x: 0.12, y: 0.18, width: 0.45, height: 0.32 },
+    }
+
+    withOperation(state, 'Insert FreeText on P0', () => {
+      upsertTextAnnotation(state, initialRecord)
+    })
+    withOperation(state, 'Rotate P0 by 90', () => {
+      rotatePages(state, [0], 90)
+    })
+    withOperation(state, 'Non-uniform resize FreeText via updateAnnotationGeometry', () => {
+      updateAnnotationGeometry(state, resizedRecord)
+    })
+
+    // Build reference using upsertTextAnnotation on an identical rotated page.
+    withOperation(refState, 'Insert FreeText on ref P0', () => {
+      upsertTextAnnotation(refState, initialRecord)
+    })
+    withOperation(refState, 'Rotate ref P0 by 90', () => {
+      rotatePages(refState, [0], 90)
+    })
+    withOperation(refState, 'Resize ref FreeText via upsertTextAnnotation', () => {
+      upsertTextAnnotation(refState, resizedRecord)
+    })
+
+    const after = inspectFirstAnnotation(state, 0)
+    const rectW = after.rect[2] - after.rect[0]
+    const rectH = after.rect[3] - after.rect[1]
+    const bboxW = after.apBbox[2] - after.apBbox[0]
+    const bboxH = after.apBbox[3] - after.apBbox[1]
+    // Page is rotated 90° relative to appearanceRotation=0, so /AP/N BBox swaps width and height.
+    assert.ok(
+      Math.abs(bboxW - rectH) < 1,
+      `expected /AP/N BBox width (${bboxW}) to match swapped /Rect height (${rectH}) within 1pt`,
+    )
+    assert.ok(
+      Math.abs(bboxH - rectW) < 1,
+      `expected /AP/N BBox height (${bboxH}) to match swapped /Rect width (${rectW}) within 1pt`,
+    )
+
+    const actualInk = measureRenderedInkBounds(state.document, 0)
+    const refInk = measureRenderedInkBounds(refState.document, 0)
+    assert.ok(
+      Math.abs(actualInk.width - refInk.width) <= 2 && Math.abs(actualInk.height - refInk.height) <= 2,
+      `expected no non-uniform glyph distortion vs upsertTextAnnotation: actual=${JSON.stringify(actualInk)}, ref=${JSON.stringify(refInk)}`,
+    )
+    assert.ok(
+      Math.abs(actualInk.inkPixels - refInk.inkPixels) <= Math.max(20, refInk.inkPixels * 0.02),
+      `expected rendered ink pixel count to match reference: actual=${actualInk.inkPixels}, ref=${refInk.inkPixels}`,
+    )
+
+    // Save and reopen to verify persistence.
+    const saved = saveDocument(state)
+    const reopenedDoc = new mupdf.PDFDocument(new Uint8Array(saved.data))
+    const reopenedState: OpenDocumentState = {
+      documentId: 'reopened-p0',
+      document: reopenedDoc,
+      encrypted: false,
+      authenticated: true,
+      journalEnabled: false,
+      savedJournalPosition: 0,
+      fonts: new PdfFontLruCache(),
+      fontDescriptors: new Map(),
+    }
+    try {
+      const reopened = inspectFirstAnnotation(reopenedState, 0)
+      const reopenedBboxW = reopened.apBbox[2] - reopened.apBbox[0]
+      const reopenedBboxH = reopened.apBbox[3] - reopened.apBbox[1]
+      const reopenedRectW = reopened.rect[2] - reopened.rect[0]
+      const reopenedRectH = reopened.rect[3] - reopened.rect[1]
+      assert.ok(
+        Math.abs(reopenedBboxW - reopenedRectH) < 1 && Math.abs(reopenedBboxH - reopenedRectW) < 1,
+        `expected reopened /AP/N BBox (${reopenedBboxW}x${reopenedBboxH}) to match swapped /Rect (${reopenedRectH}x${reopenedRectW})`,
+      )
+      const reopenedInk = measureRenderedInkBounds(reopenedDoc, 0)
+      assert.ok(
+        Math.abs(reopenedInk.width - actualInk.width) <= 2 && Math.abs(reopenedInk.height - actualInk.height) <= 2,
+        `expected reopened render to match pre-save render: reopened=${JSON.stringify(reopenedInk)}, before=${JSON.stringify(actualInk)}`,
+      )
+    } finally {
+      destroyState(reopenedState)
+    }
+  } finally {
+    destroyState(state)
+    destroyState(refState)
+  }
+}
+
+async function testRotatedCompositeCropBoxPageResizePreservesAppearanceRotation(): Promise<void> {
+  const state = createStateWithPages([
+    { mediaBox: [0, 0, 600, 800], rotate: 0 },
+    { mediaBox: [0, 0, 612, 792], cropBox: [100, 140, 540, 740], rotate: 90 },
+  ])
+  try {
+    const initialRecord: PdfTextAnnotationRecord = {
+      id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+      type: 'text',
+      pageIndex: 1,
+      rect: { x: 0.12, y: 0.15, width: 0.36, height: 0.1 },
+      text: 'Composite CropBox Page',
+      font: {
+        fontId: 'builtin:Helvetica-Bold',
+        familyName: 'Helvetica',
+        faceIndex: 0,
+        weight: 700,
+        style: 'normal',
+      },
+      fontSize: 14,
+      underline: false,
+      color: '#0f172a',
+      align: 'left',
+    }
+    withOperation(state, 'Insert FreeText on P1', () => {
+      upsertTextAnnotation(state, initialRecord)
+    })
+    withOperation(state, 'Rotate P1 by 90', () => {
+      rotatePages(state, [1], 90)
+    })
+
+    // Omit appearanceRotation on update to verify resolveExistingTextAppearanceRotation preserves 90.
+    const resizedRecord: PdfTextAnnotationRecord = {
+      ...initialRecord,
+      rect: { x: 0.15, y: 0.22, width: 0.5, height: 0.28 },
+    }
+    withOperation(state, 'Resize FreeText on rotated P1', () => {
+      updateAnnotationGeometry(state, resizedRecord)
+    })
+
+    const after = inspectFirstAnnotation(state, 1)
+    const rectW = after.rect[2] - after.rect[0]
+    const rectH = after.rect[3] - after.rect[1]
+    const bboxW = after.apBbox[2] - after.apBbox[0]
+    const bboxH = after.apBbox[3] - after.apBbox[1]
+    assert.ok(
+      Math.abs(bboxW - rectH) < 1,
+      `expected P1 /AP/N BBox width (${bboxW}) to match swapped /Rect height (${rectH}) within 1pt`,
+    )
+    assert.ok(
+      Math.abs(bboxH - rectW) < 1,
+      `expected P1 /AP/N BBox height (${bboxH}) to match swapped /Rect width (${rectW}) within 1pt`,
+    )
+
+    withPdfHandles((own) => {
+      const page = own(state.document.loadPage(1))
+      const annotations = page.getAnnotations()
+      try {
+        assert.equal(annotations.length, 1)
+        const stored = readWaeRecord(page, 1, annotations[0]!, false)
+        assert.ok(stored && stored.type === 'text', 'expected stored WAE text record on P1')
+        assert.equal(stored.appearanceRotation, 90, `expected appearanceRotation to remain 90, got ${stored.appearanceRotation}`)
+      } finally {
+        for (const a of annotations) a.destroy()
+      }
+    })
+  } finally {
+    destroyState(state)
+  }
+}
+
+async function testRotatedUncachedCustomFontThrowsFontDataRequired(): Promise<void> {
+  const state = createStateWithPages([{ mediaBox: [0, 0, 600, 800], rotate: 0 }])
+  try {
+    const initialRecord: PdfTextAnnotationRecord = {
+      id: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+      type: 'text',
+      pageIndex: 0,
+      rect: { x: 0.1, y: 0.1, width: 0.4, height: 0.1 },
+      text: 'Rotated Custom Font',
+      font: {
+        fontId: 'builtin:Helvetica-Bold',
+        familyName: 'Helvetica',
+        faceIndex: 0,
+        weight: 700,
+        style: 'normal',
+      },
+      fontSize: 14,
+      underline: false,
+      color: '#111111',
+      align: 'left',
+    }
+    withOperation(state, 'Insert initial text', () => {
+      upsertTextAnnotation(state, initialRecord)
+    })
+    withOperation(state, 'Rotate P0 by 90', () => {
+      rotatePages(state, [0], 90)
+    })
+
+    const uncachedCustomFontRecord: PdfTextAnnotationRecord = {
+      ...initialRecord,
+      rect: { x: 0.2, y: 0.25, width: 0.45, height: 0.22 },
+      font: {
+        fontId: 'sys:uncached-custom-font',
+        familyName: 'UncachedCustomFont',
+        faceIndex: 0,
+        weight: 400,
+        style: 'normal',
+      },
+    }
+
+    assert.throws(
+      () => {
+        withOperation(state, 'Resize rotated FreeText with uncached custom font', () => {
+          updateAnnotationGeometry(state, uncachedCustomFontRecord)
+        })
+      },
+      (error: unknown) => error instanceof PdfWorkerError && error.code === 'font-data-required',
+      'expected font-data-required error when updating rotated geometry with an uncached custom font',
+    )
+  } finally {
+    destroyState(state)
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   await testFreeTextGeometryUpdatePreservesCustomAppearance()
   await testStampImageGeometryUpdateStillWorks()
   await testUncachedCustomFontThrowsInsteadOfCorrupting()
-  console.log('PASS: FreeText geometry update preserves custom appearance')
+  await testRotatedControlPageResizeRebuildsAppearanceAndPersists()
+  await testRotatedCompositeCropBoxPageResizePreservesAppearanceRotation()
+  await testRotatedUncachedCustomFontThrowsFontDataRequired()
+  console.log('PASS: FreeText geometry update preserves custom appearance (including rotated pages)')
 }
 
 main().catch((error) => {
