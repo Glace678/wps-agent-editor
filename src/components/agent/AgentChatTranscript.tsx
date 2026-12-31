@@ -1,11 +1,14 @@
-import { memo, useLayoutEffect, useRef } from 'react'
+import { lazy, memo, Suspense, useLayoutEffect, useRef } from 'react'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { useAgentStore } from '@/stores/agent.store'
 import type { ChatMessage } from '@/types/agent'
-import { AgentMessageList } from './AgentMessageList'
 import { AgentWelcomeCard } from './AgentWelcomeCard'
+
+const LazyAgentMessageList = lazy(() =>
+  import('./AgentMessageList').then((mod) => ({ default: mod.AgentMessageList })),
+)
 
 const emptyMessages: ChatMessage[] = []
 const bottomMarginPx = 32
@@ -23,6 +26,14 @@ interface TranscriptProps {
 export const AgentChatTranscript = memo(function AgentChatTranscript({ agentId, conversationId, agentName, agentRole, agentColor, isRunning, onSelectPrompt }: TranscriptProps) {
   const { t } = useTranslation()
   const messages = useAgentStore((state) => agentId ? state.messages[agentId] ?? emptyMessages : emptyMessages)
+  const hasVisibleProposals = useAgentStore((state) =>
+    state.documentProposals.some((proposal) => {
+      if (proposal.runId && state.collaborationRunIds[proposal.runId]) {
+        return false
+      }
+      return !agentId || !proposal.agentId || proposal.agentId === agentId
+    }),
+  )
   const areaRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
 
@@ -166,12 +177,16 @@ export const AgentChatTranscript = memo(function AgentChatTranscript({ agentId, 
         )}
 
         {/* Chat Message List */}
-        <AgentMessageList
-          agentId={agentId}
-          messages={messages}
-          agentName={agentName}
-          agentColor={agentColor}
-        />
+        {(messages.length > 0 || hasVisibleProposals) && (
+          <Suspense fallback={null}>
+            <LazyAgentMessageList
+              agentId={agentId}
+              messages={messages}
+              agentName={agentName}
+              agentColor={agentColor}
+            />
+          </Suspense>
+        )}
 
         {/* Live Thinking Status */}
         {isRunning && (
