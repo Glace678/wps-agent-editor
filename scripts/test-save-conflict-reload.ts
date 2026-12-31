@@ -1012,11 +1012,274 @@ async function testAtomicCasSaveAndFileConflictOverwriteRetry(tempDir: string): 
   }
 }
 
+async function testUnifiedThreeOptionConflictAndSamePathBaselineGuard(tempDir: string): Promise<void> {
+  const { registerSaveConflictDialogHandler, isFileConflictError } = await import('../src/lightweight-office/utils/save-conflict')
+  const { PresentationFileSession } = await import('../src/lightweight-office/utils/presentation-file-session')
+  const { AppError } = await import('../src/platform/app-error')
+
+  const docPath = path.join(tempDir, 'regular-conflict.docx')
+  const pdfPath = path.join(tempDir, 'regular-conflict.pdf')
+  const pptxPath = path.join(tempDir, 'regular-conflict.pptx')
+  fs.writeFileSync(docPath, 'initial-doc')
+  fs.writeFileSync(pdfPath, '%PDF-1.4 initial')
+  fs.writeFileSync(pptxPath, 'initial-pptx')
+
+  const docBaseline = statTempFile(docPath)
+  const pdfBaseline = statTempFile(pdfPath)
+  const pptxBaseline = statTempFile(pptxPath)
+
+  // External modifications on disk
+  fs.writeFileSync(docPath, 'external-doc-bytes-v2')
+  fs.writeFileSync(pdfPath, '%PDF-1.4 external-pdf-bytes-v2')
+  fs.writeFileSync(pptxPath, 'external-pptx-bytes-v2')
+
+  // NEW-BUG-2: With registered 3-option dialog handler, regular external modification
+  // must route directly to the 3-option dialog (not binary confirm), and support
+  // cancel / overwrite / reload / save-as cleanly.
+  let nextChoice: 'overwrite' | 'save-as' | 'reload' | 'cancel' = 'cancel'
+  let dialogRequests = 0
+  const unregister = registerSaveConflictDialogHandler(async () => {
+    dialogRequests += 1
+    return nextChoice
+  })
+
+  try {
+    let confirmCalls = 0
+    for (const expected of ['cancel', 'overwrite', 'reload', 'save-as'] as const) {
+      nextChoice = expected
+      const decision = await checkSaveConflict({
+        filePath: docPath,
+        baseline: docBaseline,
+        stat: async (p) => statTempFile(p),
+        confirm: () => {
+          confirmCalls += 1
+          return false
+        },
+        conflictMessage: 'External change',
+      })
+      assert.equal(decision, expected, `checkSaveConflict must return ${expected} from 3-option handler`)
+    }
+    assert.equal(confirmCalls, 0, 'registered 3-option handler must bypass binary confirm')
+    assert.equal(dialogRequests, 4)
+
+    let chooseCopyCalls = 0
+    nextChoice = 'cancel'
+    const pdfCancel = await resolvePdfSaveTarget({
+      path: pdfPath,
+      signed: false,
+      baseline: pdfBaseline,
+      current: () => true,
+      stat: async (p) => statTempFile(p),
+      warnSigned: () => {},
+      confirmReload: () => {
+        confirmCalls += 1
+        return true
+      },
+      chooseCopy: async () => {
+        chooseCopyCalls += 1
+        return path.join(tempDir, 'never.pdf')
+      },
+    })
+    assert.deepEqual(pdfCancel, { action: 'cancelled' })
+    assert.equal(chooseCopyCalls, 0, 'cancelling PDF conflict dialog must not open Save As picker')
+
+    nextChoice = 'overwrite'
+    const pdfOverwrite = await resolvePdfSaveTarget({
+      path: pdfPath,
+      signed: false,
+      baseline: pdfBaseline,
+      current: () => true,
+      stat: async (p) => statTempFile(p),
+      warnSigned: () => {},
+      confirmReload: () => true,
+      chooseCopy: async () => {
+        chooseCopyCalls += 1
+        return path.join(tempDir, 'never.pdf')
+      },
+    })
+    assert.deepEqual(pdfOverwrite, { action: 'write', path: pdfPath, forceOverwrite: true })
+    assert.equal(chooseCopyCalls, 0, 'overwrite choice must not open Save As picker')
+
+    // NEW-BUG-3: PresentationFileSession conflict Save As selecting original path
+    // must still forward expectedBaseline and never silently overwrite external bytes.
+    const session = new PresentationFileSession(pptxPath)
+    session.open()
+    session.bytes = new Uint8Array([1, 2, 3, 4]).buffer
+    session.setBaselineStat(pptxBaseline)
+
+    // Cancel aborts without writing
+    nextChoice = 'cancel'
+    let writeCalls = 0
+    const cancelledResult = await session.save(
+      async (suggested) => suggested,
+      async () => {
+        writeCalls += 1
+      },
+      () => {},
+      {
+        stat: async (p) => statTempFile(p),
+        confirm: () => false,
+        conflictMessage: 'External change',
+      },
+    )
+    assert.equal(cancelledResult, null)
+    assert.equal(writeCalls, 0, 'PresentationFileSession cancel must abort save')
+
+    // Save As choosing the original path must carry expectedBaseline and be blocked by baseline guard
+    const dialogQueue: Array<'overwrite' | 'save-as' | 'reload' | 'cancel'> = ['save-as', 'save-as']
+    unregister()
+    const unregisterQueue = registerSaveConflictDialogHandler(async () => {
+      return dialogQueue.shift() ?? 'cancel'
+    })
+    try {
+      const recordedBaselines: Array<unknown> = []
+      await assert.rejects(
+        () => session.save(
+          async (suggested) => suggested,
+          async (targetPath, _buffer, writeOptions) => {
+            recordedBaselines.push(writeOptions?.expectedBaseline ?? null)
+            const latest = statTempFile(targetPath)
+            if (
+              !writeOptions?.forceOverwrite
+              && writeOptions?.expectedBaseline
+              && (latest.size !== writeOptions.expectedBaseline.size
+                || latest.modifiedAt !== writeOptions.expectedBaseline.modifiedAtMs)
+            ) {
+              throw new AppError({
+                code: 'file-conflict',
+                message: 'File was modified externally',
+              })
+            }
+            fs.writeFileSync(targetPath, 'SILENT-OVERWRITE')
+          },
+          () => {},
+          {
+            stat: async (p) => statTempFile(p),
+            confirm: () => false,
+            conflictMessage: 'External change',
+            selectSaveAsTarget: async () => pptxPath,
+          },
+        ),
+        (error) => isFileConflictError(error),
+        'Conflict Save As selecting original path must be rejected by baseline guard',
+      )
+      assert.equal(recordedBaselines.length, 2, 'both pre-check and catch Save As writes to original path must carry expectedBaseline')
+      assert.deepEqual(recordedBaselines[0], { modifiedAtMs: pptxBaseline.modifiedAt, size: pptxBaseline.size })
+      assert.deepEqual(recordedBaselines[1], { modifiedAtMs: pptxBaseline.modifiedAt, size: pptxBaseline.size })
+      assert.equal(fs.readFileSync(pptxPath, 'utf8'), 'external-pptx-bytes-v2', 'external disk bytes must remain intact')
+    } finally {
+      unregisterQueue()
+    }
+  } finally {
+    unregister()
+  }
+
+  // Structural check: all 6 editors guard conflict Save As same-path with expectedBaseline,
+  // handle cancel/overwrite from pre-check, and Code/Word/Excel release unused Save As grants.
+  const editorPaths = [
+    'src/lightweight-office/editors/TextEditor.tsx',
+    'src/lightweight-office/editors/CodeEditor.tsx',
+    'src/lightweight-office/editors/WordEditor.tsx',
+    'src/lightweight-office/editors/ExcelEditor.tsx',
+    'src/lightweight-office/editors/use-pdf-save.ts',
+    'src/lightweight-office/utils/presentation-file-session.ts',
+  ]
+  for (const relPath of editorPaths) {
+    const src = fs.readFileSync(path.join(root, relPath), 'utf8')
+    assert.match(src, /saveAsExpectedBaseline/, `${relPath} must forward expectedBaseline on conflict Save As to original path`)
+  }
+  for (const relPath of [
+    'src/lightweight-office/editors/CodeEditor.tsx',
+    'src/lightweight-office/editors/WordEditor.tsx',
+    'src/lightweight-office/editors/ExcelEditor.tsx',
+  ]) {
+    const src = fs.readFileSync(path.join(root, relPath), 'utf8')
+    assert.match(src, /releaseDocumentGrant\(acquiredSaveAsPath\)/, `${relPath} must release unused temporary Save As grant`)
+  }
+}
+
+async function testSaveConfirmDialogConflictEnterGuard(): Promise<void> {
+  const dom = new JSDOM('<div id="dialog-host"></div>', { url: 'http://localhost/' })
+  const globals: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    HTMLButtonElement: dom.window.HTMLButtonElement,
+    KeyboardEvent: dom.window.KeyboardEvent,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  }
+  const previousGlobals = Object.entries(globals).map(([key, value]) => {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
+    return [key, desc] as const
+  })
+
+  const { SaveConfirmDialog } = await import('../src/lightweight-office/components/SaveConfirmDialog')
+  const { act, createElement } = await import('react')
+  const { createRoot } = await import('react-dom/client')
+  const rootEl = dom.window.document.querySelector('#dialog-host')!
+  const reactRoot = createRoot(rootEl)
+
+  try {
+    let overwriteCalls = 0
+    let cancelCalls = 0
+    await act(async () => {
+      reactRoot.render(createElement(SaveConfirmDialog, {
+        fileName: 'report.docx',
+        filePath: '/tmp/report.docx',
+        isOpen: true,
+        onSave: () => { overwriteCalls += 1 },
+        onDontSave: () => {},
+        onCancel: () => { cancelCalls += 1 },
+        customDialog: {
+          title: 'File Changed Externally',
+          message: 'Changed externally',
+          primaryText: 'Overwrite',
+          secondaryText: 'Save As',
+          tertiaryText: 'Reload',
+          disableLetterShortcuts: true,
+          disableEnterShortcut: true,
+          onTertiary: () => {},
+        },
+      }))
+    })
+
+    const dialog = rootEl.querySelector('[role="dialog"]') as HTMLElement
+    assert.ok(dialog, 'conflict SaveConfirmDialog must render')
+    const enterEvent = new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    await act(async () => {
+      dialog.dispatchEvent(enterEvent)
+    })
+    assert.equal(enterEvent.defaultPrevented, true, 'Enter on conflict dialog container must be swallowed')
+    assert.equal(overwriteCalls, 0, 'Enter on conflict dialog container must NOT trigger overwrite')
+
+    const escEvent = new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    await act(async () => {
+      dialog.dispatchEvent(escEvent)
+    })
+    assert.equal(cancelCalls, 1, 'Escape on conflict dialog must cancel')
+  } finally {
+    await act(async () => {
+      reactRoot.unmount()
+    })
+    for (const [key, desc] of previousGlobals) {
+      if (desc) {
+        Object.defineProperty(globalThis, key, desc)
+      } else {
+        delete (globalThis as Record<string, unknown>)[key]
+      }
+    }
+    dom.window.close()
+  }
+}
+
 async function main(): Promise<void> {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wae-save-conflict-'))
   try {
     await testCheckSaveConflictWithTempFiles(tempDir)
     await testResolvePdfSaveTargetWithTempFiles(tempDir)
+    await testUnifiedThreeOptionConflictAndSamePathBaselineGuard(tempDir)
+    await testSaveConfirmDialogConflictEnterGuard()
     await testUsePdfSaveReloadAndBaselineClear(tempDir)
     await testUsePdfSaveJournalSyncCopyHandoffAndExport(tempDir)
     await testSubscribeDocumentExternalChangeLifecycle()

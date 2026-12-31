@@ -7,7 +7,7 @@ import { desktopApi } from '../src/platform/desktop'
 import { configureTauriBindings } from '../src/platform/transport'
 import { getExtension, saveFileBuffer } from '../src/lightweight-office/utils/file-io'
 import { resolveSavePathForWord } from '../src/lightweight-office/utils/doc-compat'
-import { checkSaveConflict, type FileBaselineStat } from '../src/lightweight-office/utils/save-conflict'
+import { checkSaveConflict, type FileBaselineStat, type SaveConflictDecision } from '../src/lightweight-office/utils/save-conflict'
 
 function createDeferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void
@@ -80,7 +80,7 @@ function createWordSaveHarness(options: HarnessOptions) {
       const blob = await instance.export({ triggerDownload: false })
       if (instanceRef.current !== instance) return
 
-      let decision: 'proceed' | 'reload' | 'save-as' = mode === 'save-as' ? 'save-as' : 'proceed'
+      let decision: SaveConflictDecision = mode === 'save-as' ? 'save-as' : 'proceed'
       if (mode === 'save') {
         decision = await checkSaveConflict({
           filePath,
@@ -286,7 +286,7 @@ async function runTests() {
       )
 
       // Post-write Save As ref guards: savePathRef and baselineStatRef must not drift on in-flight edits.
-      const postWriteStart = wordEditorSrc.indexOf('await saveFileBuffer(target, bytes)')
+      const postWriteStart = wordEditorSrc.indexOf('await saveFileBuffer(')
       const postWriteEnd = wordEditorSrc.indexOf('saveChainRef.current = save.catch', postWriteStart)
       assert.ok(postWriteStart > 0 && postWriteEnd > postWriteStart, 'WordEditor must contain post-write save section')
       const postWriteSection = wordEditorSrc.slice(postWriteStart, postWriteEnd)

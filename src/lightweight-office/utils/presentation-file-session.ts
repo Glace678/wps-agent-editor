@@ -10,6 +10,7 @@ import {
   readFileBaselineStat,
   resolveFileConflictChoice,
   toSaveBaseline,
+  toSaveDocumentOptions,
   type FileBaselineStat,
 } from './save-conflict'
 
@@ -263,6 +264,7 @@ export class PresentationFileSession {
       if (!buffer) return null
 
       let forceSaveAs = false
+      let forceOverwrite = false
       const isUnpromotedLegacy = !this.savedToTarget && this.target !== this.path
       if (
         options?.stat
@@ -279,6 +281,9 @@ export class PresentationFileSession {
           conflictMessage: options.conflictMessage,
         })
         if (!current()) return null
+        if (decision === 'cancel') {
+          return null
+        }
         if (decision === 'reload') {
           if (!options.reload) return null
           const reloaded = await options.reload(this.target)
@@ -289,6 +294,9 @@ export class PresentationFileSession {
           options.onReloaded?.(this.target)
           return this.target
         }
+        if (decision === 'overwrite') {
+          forceOverwrite = true
+        }
         if (decision === 'save-as') {
           forceSaveAs = true
         }
@@ -298,13 +306,18 @@ export class PresentationFileSession {
         ? await options.selectSaveAsTarget(this.target)
         : await selectTarget(this.target)
       if (!path || !current()) return null
-      const expectedBaseline = !forceSaveAs && !isUnpromotedLegacy && isSamePath(path, this.target)
+      const isOriginalTarget = !isUnpromotedLegacy && isSamePath(path, this.target)
+      const expectedBaseline = !forceOverwrite && isOriginalTarget
         ? toSaveBaseline(this.baselineStat)
         : undefined
       try {
-        await write(path, buffer, expectedBaseline ? { expectedBaseline } : undefined)
+        await write(
+          path,
+          buffer,
+          toSaveDocumentOptions(expectedBaseline, forceOverwrite),
+        )
       } catch (error) {
-        if (!isFileConflictError(error) || forceSaveAs || isUnpromotedLegacy) {
+        if (!isFileConflictError(error) || !isOriginalTarget) {
           throw error
         }
         const choice = await resolveFileConflictChoice({
@@ -339,7 +352,14 @@ export class PresentationFileSession {
             return null
           }
           path = selected
-          await write(path, buffer)
+          const saveAsExpectedBaseline = !isUnpromotedLegacy && isSamePath(path, this.target)
+            ? toSaveBaseline(this.baselineStat)
+            : undefined
+          await write(
+            path,
+            buffer,
+            saveAsExpectedBaseline ? { expectedBaseline: saveAsExpectedBaseline } : undefined,
+          )
         } else {
           return null
         }

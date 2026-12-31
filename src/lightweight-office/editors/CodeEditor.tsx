@@ -32,6 +32,7 @@ import {
   readFileBaselineStat,
   resolveFileConflictChoice,
   toSaveBaseline,
+  toSaveDocumentOptions,
   type FileBaselineStat,
 } from '../utils/save-conflict'
 import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
@@ -255,6 +256,9 @@ export function CodeEditor({
         documentBridge.setPlainText(nextText, targetPath, 'system')
         onSaveSuccess()
       }
+      let forceOverwrite = false
+      let acquiredSaveAsPath: string | null = null
+      let promotedSaveAsPath = false
       try {
         if (targetPath) {
           const decision = await checkSaveConflict({
@@ -265,13 +269,23 @@ export function CodeEditor({
             conflictMessage: t('appShell.externalSaveConflict'),
           })
           if (!isStillCurrent()) return
+          if (decision === 'cancel') {
+            cancelledSaveAs = true
+            throw new Error(t('errors.cancelled'))
+          }
           if (decision === 'reload') {
             await reloadCodeFromDisk()
             return
           }
+          if (decision === 'overwrite') {
+            forceOverwrite = true
+          }
           if (decision === 'save-as') {
             const defaultName = baseName(targetPath) || 'file.txt'
             const selected = await selectGuardedSaveAsPath(defaultName, targetPath)
+            if (selected && !isSamePath(selected, targetPath)) {
+              acquiredSaveAsPath = selected
+            }
             if (!selected || !isStillCurrent()) {
               cancelledSaveAs = true
               throw new Error(t('errors.cancelled'))
@@ -282,7 +296,8 @@ export function CodeEditor({
 
         const savedValue = model.getValue()
         const savedVersionId = readMonacoAlternativeVersionId(model)
-        const expectedBaseline = isSamePath(writePath, targetPath)
+        const isOriginalTarget = isSamePath(writePath, targetPath)
+        const expectedBaseline = !forceOverwrite && isOriginalTarget
           ? toSaveBaseline(baselineStatRef.current)
           : undefined
         try {
@@ -290,10 +305,10 @@ export function CodeEditor({
             writePath,
             savedValue,
             'utf-8',
-            expectedBaseline ? { expectedBaseline } : undefined,
+            toSaveDocumentOptions(expectedBaseline, forceOverwrite),
           )
         } catch (error) {
-          if (!isFileConflictError(error) || !isSamePath(writePath, targetPath)) {
+          if (!isFileConflictError(error) || !isOriginalTarget) {
             throw error
           }
           const choice = await resolveFileConflictChoice({
@@ -313,12 +328,23 @@ export function CodeEditor({
           } else if (choice === 'save-as') {
             const defaultName = baseName(targetPath) || 'file.txt'
             const selected = await selectGuardedSaveAsPath(defaultName, targetPath)
+            if (selected && !isSamePath(selected, targetPath)) {
+              acquiredSaveAsPath = selected
+            }
             if (!selected || !isStillCurrent()) {
               cancelledSaveAs = true
               throw new Error(t('errors.cancelled'))
             }
             writePath = selected
-            await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
+            const saveAsExpectedBaseline = isSamePath(writePath, targetPath)
+              ? toSaveBaseline(baselineStatRef.current)
+              : undefined
+            await desktopApi.documents.saveText(
+              writePath,
+              savedValue,
+              'utf-8',
+              saveAsExpectedBaseline ? { expectedBaseline: saveAsExpectedBaseline } : undefined,
+            )
           } else {
             cancelledSaveAs = true
             throw new Error(t('errors.cancelled'))
@@ -342,6 +368,7 @@ export function CodeEditor({
         baselineStatRef.current = nextBaseline
         savedAlternativeVersionIdRef.current = savedVersionId
         if (isSaveAs) {
+          promotedSaveAsPath = true
           onSaveSuccess(writePath)
           setCurrentFile(writePath, baseName(writePath))
           return
@@ -352,6 +379,10 @@ export function CodeEditor({
           setStatus(t('recentFiles.errorOperationFailed'))
         }
         throw error
+      } finally {
+        if (acquiredSaveAsPath && !promotedSaveAsPath && !isSamePath(filePathRef.current, acquiredSaveAsPath)) {
+          releaseDocumentGrant(acquiredSaveAsPath)
+        }
       }
     })
     // Failure belongs to the individual caller and must not block the next save.

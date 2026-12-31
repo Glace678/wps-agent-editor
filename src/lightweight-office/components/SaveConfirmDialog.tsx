@@ -13,6 +13,7 @@ export interface SaveConfirmCustomDialog {
   secondaryText: string
   tertiaryText: string
   disableLetterShortcuts?: boolean
+  disableEnterShortcut?: boolean
   onTertiary: () => void | Promise<void>
 }
 
@@ -175,14 +176,16 @@ export function SaveConfirmDialog({
       if (event.key === 'Enter' && !(event.target instanceof HTMLButtonElement)) {
         event.preventDefault()
         event.stopPropagation()
-        void handleSave()
+        if (!customDialog?.disableEnterShortcut) {
+          void handleSave()
+        }
         return
       }
     }
 
     window.addEventListener('keydown', handleKeyDown, true)
     return () => window.removeEventListener('keydown', handleKeyDown, true)
-  }, [customDialog?.disableLetterShortcuts, isOpen, onCancel, onDontSave, handleSave])
+  }, [customDialog?.disableEnterShortcut, customDialog?.disableLetterShortcuts, isOpen, onCancel, onDontSave, handleSave])
 
   if (!isOpen) return null
 

@@ -57,6 +57,7 @@ import {
   resolveFileConflictChoice,
   resolvePendingConflictReload,
   toSaveBaseline,
+  toSaveDocumentOptions,
   type FileBaselineStat,
   type PendingConflictReload,
   type SaveConflictDecision,
@@ -65,6 +66,7 @@ import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import { confirmDialog } from '@/platform/dialogs'
 import { desktopApi } from '@/platform'
 import { AppError } from '@/platform/app-error'
+import { releaseDocumentGrant } from '@/platform/grants'
 import {
   createFallbackSystemFontFaces,
   getCachedSystemFontFaces,
@@ -2257,6 +2259,10 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       if (!blob) return
 
       let decision: SaveConflictDecision = mode === 'save-as' ? 'save-as' : 'proceed'
+      let forceOverwrite = false
+      let acquiredSaveAsPath: string | null = null
+      let promotedSaveAsPath = false
+      try {
       if (mode === 'save') {
         // F5: external-modification check runs before any overwrite or save
         // prompt. Reload discards local edits; save-as routes through the file
@@ -2269,6 +2275,12 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
           conflictMessage: t('appShell.externalSaveConflict'),
         })
         if (instanceRef.current !== instance) return
+        if (decision === 'cancel') {
+          throw new Error(t('errors.cancelled'))
+        }
+        if (decision === 'overwrite') {
+          forceOverwrite = true
+        }
         if (decision === 'reload') {
           const pendingReload = beginPendingConflictReload(pendingConflictReloadRef, filePath)
           setReloadToken((value) => value + 1)
@@ -2288,6 +2300,9 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       ) {
         const defaultName = target.split(/[/\\]/).pop() || 'document.docx'
         const selected = await selectGuardedSaveAsPath(defaultName, filePath)
+        if (selected && !isSamePath(selected, filePath)) {
+          acquiredSaveAsPath = selected
+        }
         if (instanceRef.current !== instance) return
         if (!selected) {
           if (mode === 'save-as') return
@@ -2297,11 +2312,15 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       }
       const bytes = await blob.arrayBuffer()
       if (instanceRef.current !== instance) return
-      const expectedBaseline = mode === 'save' && isSamePath(target, filePath)
+      const expectedBaseline = !forceOverwrite && mode === 'save' && isSamePath(target, filePath)
         ? toSaveBaseline(baselineStatRef.current)
         : undefined
       try {
-        await saveFileBuffer(target, bytes, expectedBaseline ? { expectedBaseline } : undefined)
+        await saveFileBuffer(
+          target,
+          bytes,
+          toSaveDocumentOptions(expectedBaseline, forceOverwrite),
+        )
       } catch (error) {
         if (!isFileConflictError(error) || mode !== 'save' || !isSamePath(target, filePath)) {
           throw error
@@ -2325,6 +2344,9 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
         } else if (choice === 'save-as') {
           const defaultName = target.split(/[/\\]/).pop() || 'document.docx'
           const selected = await selectGuardedSaveAsPath(defaultName, filePath)
+          if (selected && !isSamePath(selected, filePath)) {
+            acquiredSaveAsPath = selected
+          }
           if (instanceRef.current !== instance) {
             return
           }
@@ -2332,7 +2354,14 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
             throw new Error(t('errors.cancelled'))
           }
           target = selected
-          await saveFileBuffer(target, bytes)
+          const saveAsExpectedBaseline = isSamePath(target, filePath)
+            ? toSaveBaseline(baselineStatRef.current)
+            : undefined
+          await saveFileBuffer(
+            target,
+            bytes,
+            saveAsExpectedBaseline ? { expectedBaseline: saveAsExpectedBaseline } : undefined,
+          )
         } else {
           throw new Error(t('errors.cancelled'))
         }
@@ -2358,6 +2387,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
           onDirtyRef.current()
           return
         }
+        promotedSaveAsPath = true
         savePathRef.current = target
         baselineStatRef.current = nextBaselineStat
         dirtyStateRef.current.completeSave(saveEpoch)
@@ -2370,6 +2400,11 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
         onSaveSuccess(target)
       } else {
         onDirtyRef.current()
+      }
+      } finally {
+        if (acquiredSaveAsPath && !promotedSaveAsPath && !isSamePath(filePath, acquiredSaveAsPath)) {
+          releaseDocumentGrant(acquiredSaveAsPath)
+        }
       }
     }).finally(() => {
       saveInFlightCountRef.current = Math.max(0, saveInFlightCountRef.current - 1)

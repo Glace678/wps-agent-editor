@@ -1,6 +1,11 @@
 import type { FileStatInfo } from '@/types/file'
+import { resolveFileConflictChoice } from '../utils/save-conflict'
 
-type Target = { action: 'write'; path: string } | { action: 'reload' } | { action: 'cancelled' } | { action: 'stale' }
+type Target =
+  | { action: 'write'; path: string; forceOverwrite?: boolean }
+  | { action: 'reload' }
+  | { action: 'cancelled' }
+  | { action: 'stale' }
 interface SaveTarget {
   path: string
   signed: boolean
@@ -27,7 +32,16 @@ export async function resolvePdfSaveTarget(options: SaveTarget): Promise<Target>
     if (latest.exists === false) {
       copy = true
     } else if (latest.size !== baseline.size || latest.modifiedAt !== baseline.modifiedAt) {
-      if (await confirmReload()) return { action: 'reload' }
+      const choice = await resolveFileConflictChoice({
+        fileName: path.split(/[/\\]/).pop() || path,
+        filePath: path,
+        confirm: () => confirmReload(),
+        conflictMessage: 'conflict',
+      })
+      if (!current()) return { action: 'stale' }
+      if (choice === 'reload') return { action: 'reload' }
+      if (choice === 'cancel') return { action: 'cancelled' }
+      if (choice === 'overwrite') return { action: 'write', path, forceOverwrite: true }
       copy = true
     }
   }

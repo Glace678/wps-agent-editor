@@ -19,6 +19,7 @@ import {
   readFileBaselineStat,
   resolveFileConflictChoice,
   toSaveBaseline,
+  toSaveDocumentOptions,
   type FileBaselineStat,
 } from '../utils/save-conflict'
 import { registerOpenTabsProvider, selectGuardedSaveAsPath } from '../utils/save-as-guard'
@@ -611,6 +612,7 @@ export function TextEditor({
           return true
         }
 
+        let forceOverwrite = false
         if (!needsSaveAs && target) {
           const decision = await checkSaveConflict({
             filePath: target,
@@ -621,8 +623,14 @@ export function TextEditor({
           })
           const afterCheck = tabsRef.current.find((tab) => tab.id === tabId)
           if (!afterCheck || afterCheck.path !== requested.path) return false
+          if (decision === 'cancel') {
+            return false
+          }
           if (decision === 'reload') {
             return reloadTabFromDisk(target)
+          }
+          if (decision === 'overwrite') {
+            forceOverwrite = true
           }
           if (decision === 'save-as') {
             needsSaveAs = true
@@ -644,7 +652,8 @@ export function TextEditor({
         const targetLineEnding = options?.lineEnding ?? (active ? lineEndingRef.current : current.lineEnding)
         const targetEncoding = options?.encoding ?? (active ? encodingRef.current : current.encoding)
         const encodedText = applyLineEnding(value, targetLineEnding)
-        const expectedBaseline = !needsSaveAs && requested.path && isSamePath(target, requested.path)
+        const isOriginalTarget = Boolean(requested.path && isSamePath(target, requested.path))
+        const expectedBaseline = !forceOverwrite && isOriginalTarget
           ? toSaveBaseline(requested.baselineStat)
           : undefined
         try {
@@ -652,10 +661,10 @@ export function TextEditor({
             target,
             encodedText,
             targetEncoding,
-            expectedBaseline ? { expectedBaseline } : undefined,
+            toSaveDocumentOptions(expectedBaseline, forceOverwrite),
           )
         } catch (error) {
-          if (!isFileConflictError(error) || needsSaveAs) {
+          if (!isFileConflictError(error) || !isOriginalTarget) {
             throw error
           }
           const choice = await resolveFileConflictChoice({
@@ -681,7 +690,15 @@ export function TextEditor({
               return false
             }
             target = selected
-            await desktopApi.documents.saveText(target, encodedText, targetEncoding)
+            const saveAsExpectedBaseline = requested.path && isSamePath(target, requested.path)
+              ? toSaveBaseline(requested.baselineStat)
+              : undefined
+            await desktopApi.documents.saveText(
+              target,
+              encodedText,
+              targetEncoding,
+              saveAsExpectedBaseline ? { expectedBaseline: saveAsExpectedBaseline } : undefined,
+            )
           } else {
             return false
           }

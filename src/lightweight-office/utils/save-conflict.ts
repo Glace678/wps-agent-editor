@@ -1,11 +1,11 @@
 import { AppError } from '@/platform/app-error'
-import type { SaveBaseline } from '@/types/desktop-api'
+import type { SaveBaseline, SaveDocumentOptions } from '@/types/desktop-api'
 import type { FileStatInfo } from '@/types/generated/FileStatInfo'
 
 /** The subset of file stat used to detect an external modification. */
 export type FileBaselineStat = Pick<FileStatInfo, 'size' | 'modifiedAt'>
 
-export type SaveConflictDecision = 'proceed' | 'reload' | 'save-as'
+export type SaveConflictDecision = 'proceed' | SaveConflictResolution
 
 export type SaveConflictResolution = 'overwrite' | 'save-as' | 'reload' | 'cancel'
 
@@ -41,6 +41,19 @@ export function toSaveBaseline(
     modifiedAtMs: stat.modifiedAt,
     size: stat.size,
   }
+}
+
+export function toSaveDocumentOptions(
+  expectedBaseline: SaveBaseline | undefined,
+  forceOverwrite = false,
+): SaveDocumentOptions | undefined {
+  if (forceOverwrite) {
+    return { forceOverwrite: true }
+  }
+  if (expectedBaseline) {
+    return { expectedBaseline }
+  }
+  return undefined
 }
 
 export function isFileConflictError(error: unknown): boolean {
@@ -111,7 +124,12 @@ export async function checkSaveConflict(args: {
   ) {
     return 'proceed'
   }
-  return (await args.confirm(args.conflictMessage)) ? 'reload' : 'save-as'
+  return resolveFileConflictChoice({
+    fileName: args.filePath.split(/[/\\]/).pop() || args.filePath,
+    filePath: args.filePath,
+    confirm: args.confirm,
+    conflictMessage: args.conflictMessage,
+  })
 }
 
 export interface PendingConflictReload {
