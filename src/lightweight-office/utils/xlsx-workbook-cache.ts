@@ -435,6 +435,29 @@ export function canWorkbookCellCountFitInCache(cellCount: number): boolean {
 }
 
 /**
+ * Lower-bound budget check for deferred workbook caching that combines cell
+ * count, serialized JSON payload size, and binary `preservedParts` bytes so
+ * low-cell-count workbooks with large media never trigger idle main-thread
+ * JSON re-decoding only to be rejected by the cache budget.
+ */
+export function canDeferredWorkbookPayloadFitInCache(
+  cellCount: number,
+  payloadByteLength: number,
+  preservedPartsBytes: number = 0,
+): boolean {
+  const cellBytes = cellCount > 0 ? cellCount * ESTIMATED_BYTES_PER_CELL : 0
+  const payloadBytes = Number.isFinite(payloadByteLength) && payloadByteLength > 0
+    ? payloadByteLength
+    : 0
+  const preservedBytes = Number.isFinite(preservedPartsBytes) && preservedPartsBytes > 0
+    ? preservedPartsBytes
+    : 0
+  const minEstimatedBytes = Math.max(cellBytes, payloadBytes) + preservedBytes
+  const { maxSingleWorkbookBytes, maxCacheBytes } = currentWorkbookCacheBudget()
+  return minEstimatedBytes <= maxSingleWorkbookBytes && minEstimatedBytes <= maxCacheBytes
+}
+
+/**
  * Store a clean parsed workbook snapshot (before Fortune Sheet mutates it)
  * under the file's `(normalizedPath, size, modifiedAt)` stat signature.
  */

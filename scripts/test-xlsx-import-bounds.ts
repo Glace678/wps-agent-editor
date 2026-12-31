@@ -12,13 +12,18 @@ import { fingerprintExcelSheets } from '../src/lightweight-office/utils/excel-di
 import { importXlsxWorkbook } from '../src/lightweight-office/utils/xlsx-import-client'
 import {
   classifyXlsxImportError,
+  collectPreservedPartsTransferBuffers,
   countSheetCells,
   decodeXlsxImportPayload,
   encodeXlsxImportPayload,
   type XlsxImportWorkerRequest,
   type XlsxImportWorkerResponse,
+  type XlsxImportWorkerSuccessResponse,
 } from '../src/lightweight-office/utils/xlsx-import-protocol'
+import { handleXlsxImportRequest } from '../src/lightweight-office/utils/xlsx-import.worker'
 import { extractWorkbookMetadataFromSheets } from '../src/lightweight-office/utils/xlsx-defined-names'
+import { canDeferredWorkbookPayloadFitInCache } from '../src/lightweight-office/utils/xlsx-workbook-cache'
+import type { XlsxPreservedPartsSnapshot } from '../src/lightweight-office/utils/xlsx-preserved-parts'
 import { AppError } from '../src/platform/app-error'
 import { applyFortuneImages, collectFortuneImages } from '../src/lightweight-office/utils/xlsx-images'
 
@@ -639,6 +644,231 @@ async function run() {
     assert.equal(capturedTransfers.length, 2)
     assert.equal(capturedTransfers[1], ownedBuf)
     assert.equal(terminatedCount, 2)
+  }
+
+  // 16. Multi-sheet XLSX with 2 MiB & 4 MiB binary preservedParts:
+  //     - encodeXlsxImportPayload never serializes __waeWorkbookMetadata / preservedParts
+  //     - 10-sheet + 4 MiB PNG succeeds through real worker handler without Invalid string length
+  //     - worker postMessage transferList includes payloadBuffer + all unique preservedParts ArrayBuffers
+  //     - export + re-import round-trip preserves binary media byte-for-byte
+  {
+    const buildIncompressiblePngBytes = (byteLength: number): Uint8Array => {
+      const out = new Uint8Array(byteLength)
+      out.set(PNG_1X1_BYTES.subarray(0, Math.min(8, byteLength)), 0)
+      let state = 0x12345678
+      for (let i = 8; i < byteLength; i += 1) {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+        out[i] = (state >>> 24) & 0xff
+      }
+      return out
+    }
+
+    const buildMultiSheetPreservedPngXlsx = async (
+      sheetCount: number,
+      pngBytes: Uint8Array,
+    ): Promise<ArrayBuffer> => {
+      const wb = new ExcelJS.Workbook()
+      for (let s = 1; s <= sheetCount; s += 1) {
+        const ws = wb.addWorksheet(`Sheet${s}`)
+        ws.getCell('A1').value = `Sheet ${s} header`
+        ws.getCell('B1').value = s * 100
+      }
+      const baseRaw = await wb.xlsx.writeBuffer()
+      const zip = await JSZip.loadAsync(baseRaw as ArrayBuffer | Uint8Array)
+
+      const drawingXml =
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        + '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"'
+        + ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"'
+        + ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        + '<xdr:twoCellAnchor>'
+        + '<xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>'
+        + '<xdr:to><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>8</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>'
+        + '<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="2" name="Shape1"/><xdr:cNvSpPr/></xdr:nvSpPr>'
+        + '<xdr:spPr><a:blipFill><a:blip r:embed="rId1"/></a:blipFill></xdr:spPr></xdr:sp>'
+        + '<xdr:clientData/>'
+        + '</xdr:twoCellAnchor>'
+        + '</xdr:wsDr>'
+      const drawingRelsXml =
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>'
+        + '</Relationships>'
+      const sheet1RelsXml =
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>'
+        + '</Relationships>'
+
+      zip.file('xl/drawings/drawing1.xml', drawingXml)
+      zip.file('xl/drawings/_rels/drawing1.xml.rels', drawingRelsXml)
+      zip.file('xl/media/image1.png', pngBytes, { compression: 'STORE' })
+      zip.file('xl/worksheets/_rels/sheet1.xml.rels', sheet1RelsXml)
+
+      const sheet1Xml = await zip.file('xl/worksheets/sheet1.xml')!.async('string')
+      zip.file(
+        'xl/worksheets/sheet1.xml',
+        sheet1Xml.replace('</worksheet>', '<drawing r:id="rId1"/></worksheet>'),
+      )
+
+      const contentTypesXml = await zip.file('[Content_Types].xml')!.async('string')
+      const updatedContentTypes = contentTypesXml.replace(
+        '</Types>',
+        '<Default Extension="png" ContentType="image/png"/>'
+        + '<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>'
+        + '</Types>',
+      )
+      zip.file('[Content_Types].xml', updatedContentTypes)
+
+      return zip.generateAsync({ type: 'arraybuffer' })
+    }
+
+    // 16a. 5 sheets + 2 MiB PNG: payloadBuffer stays <= 32 KiB despite 2 MiB preservedParts.
+    const png2MiB = buildIncompressiblePngBytes(2 * 1024 * 1024)
+    const xlsx5Sheets2MiB = await buildMultiSheetPreservedPngXlsx(5, png2MiB)
+    const imported5 = await xlsxBufferToSheetsWithMetadata(xlsx5Sheets2MiB)
+    assert.equal(imported5.sheets.length, 5)
+    assert.ok(imported5.workbookMetadata?.preservedParts)
+    assert.ok(imported5.workbookMetadata.preservedParts.totalBytes >= 2 * 1024 * 1024)
+
+    const encoded5 = encodeXlsxImportPayload({
+      sheets: imported5.sheets,
+      definedNames: imported5.definedNames,
+      workbookMetadata: imported5.workbookMetadata,
+    })
+    assert.ok(
+      encoded5.byteLength <= 32 * 1024,
+      `5-sheet + 2 MiB PNG payloadBuffer must stay <= 32 KiB, got ${encoded5.byteLength} B`,
+    )
+
+    // 16b. 10 sheets + 4 MiB PNG through importXlsxWorkbook + real worker handler.
+    const png4MiB = buildIncompressiblePngBytes(4 * 1024 * 1024)
+    const xlsx10Sheets4MiB = await buildMultiSheetPreservedPngXlsx(10, png4MiB)
+
+    let capturedWorkerResponse: XlsxImportWorkerSuccessResponse | null = null
+    let capturedWorkerTransfer: Transferable[] = []
+    const makeRealHandlerWorker = (): Worker => {
+      const listeners = new Map<string, Set<(event: Event) => void>>()
+      const fake = {
+        addEventListener(type: string, listener: (event: Event) => void) {
+          let set = listeners.get(type)
+          if (!set) {
+            set = new Set()
+            listeners.set(type, set)
+          }
+          set.add(listener)
+        },
+        removeEventListener(type: string, listener: (event: Event) => void) {
+          listeners.get(type)?.delete(listener)
+        },
+        postMessage(message: XlsxImportWorkerRequest) {
+          void handleXlsxImportRequest(message, {
+            postMessage(response: XlsxImportWorkerResponse, transfer?: Transferable[]) {
+              if (response.ok) {
+                capturedWorkerResponse = response
+              }
+              capturedWorkerTransfer = transfer ? [...transfer] : []
+              const handlers = listeners.get('message')
+              if (handlers) {
+                for (const handler of handlers) {
+                  handler({ data: response } as MessageEvent<XlsxImportWorkerResponse>)
+                }
+              }
+            },
+          })
+        },
+        terminate() {
+          // No-op for in-process mock worker.
+        },
+      }
+      return fake as unknown as Worker
+    }
+
+    const workerResult = await importXlsxWorkbook(xlsx10Sheets4MiB, {
+      forceWorker: true,
+      createWorker: makeRealHandlerWorker,
+    })
+    assert.equal(workerResult.usedWorker, true)
+    assert.equal(workerResult.sheets.length, 10)
+    assert.ok(workerResult.serializedPayloadBuffer)
+    assert.ok(
+      workerResult.serializedPayloadBuffer.byteLength <= 64 * 1024,
+      `10-sheet + 4 MiB PNG payloadBuffer must stay lightweight, got ${workerResult.serializedPayloadBuffer.byteLength} B`,
+    )
+    assert.ok(workerResult.workbookMetadata?.preservedParts)
+    const preserved10 = workerResult.workbookMetadata.preservedParts
+    assert.ok(preserved10.totalBytes >= 4 * 1024 * 1024)
+    const mediaPart = preserved10.parts['xl/media/image1.png']
+    assert.ok(mediaPart && mediaPart.content instanceof Uint8Array)
+    assert.equal(mediaPart.content.byteLength, png4MiB.byteLength)
+    assert.deepEqual(mediaPart.content, png4MiB)
+
+    // Verify transfer list contains payloadBuffer and every unique preservedParts backing ArrayBuffer.
+    assert.ok(capturedWorkerResponse)
+    const responsePayloadBuffer = (capturedWorkerResponse as XlsxImportWorkerSuccessResponse).payloadBuffer
+    assert.ok(capturedWorkerTransfer.includes(responsePayloadBuffer), 'transferList must include payloadBuffer')
+    const expectedBinaryBuffers = new Set<ArrayBuffer>()
+    for (const part of Object.values(preserved10.parts)) {
+      if (part.content instanceof Uint8Array) {
+        assert.equal(part.content.byteOffset, 0)
+        assert.equal(part.content.byteLength, part.content.buffer.byteLength)
+        expectedBinaryBuffers.add(part.content.buffer as ArrayBuffer)
+      }
+    }
+    assert.ok(expectedBinaryBuffers.size >= 1)
+    for (const backing of expectedBinaryBuffers) {
+      assert.ok(
+        capturedWorkerTransfer.includes(backing),
+        'transferList must include each preservedParts binary ArrayBuffer',
+      )
+    }
+    assert.equal(
+      new Set(capturedWorkerTransfer).size,
+      capturedWorkerTransfer.length,
+      'transferList must not contain duplicate ArrayBuffer entries',
+    )
+
+    // Verify round-trip export + re-import keeps binary preservedParts byte-for-byte identical.
+    const roundTrippedBuf = await sheetsToXlsxBuffer(workerResult.sheets, {
+      workbookMetadata: workerResult.workbookMetadata,
+    })
+    const reImported10 = await xlsxBufferToSheetsWithMetadata(roundTrippedBuf)
+    assert.equal(reImported10.sheets.length, 10)
+    assert.ok(reImported10.workbookMetadata?.preservedParts)
+    assert.equal(
+      reImported10.workbookMetadata.preservedParts.totalBytes,
+      preserved10.totalBytes,
+    )
+    const roundTrippedMedia = reImported10.workbookMetadata.preservedParts.parts['xl/media/image1.png']
+    assert.ok(roundTrippedMedia && roundTrippedMedia.content instanceof Uint8Array)
+    assert.deepEqual(roundTrippedMedia.content, png4MiB)
+
+    // 16c. Sub-slice Uint8Array in preservedParts is sliced to an exclusive ArrayBuffer before transfer.
+    const sharedBacking = new Uint8Array(64)
+    sharedBacking.fill(0x5a)
+    const subA = sharedBacking.subarray(8, 24)
+    const subB = sharedBacking.subarray(24, 40)
+    const syntheticPreserved = {
+      parts: {
+        'xl/media/a.bin': { path: 'xl/media/a.bin', content: subA, isBinary: true, byteLength: subA.byteLength },
+        'xl/media/b.bin': { path: 'xl/media/b.bin', content: subB, isBinary: true, byteLength: subB.byteLength },
+      },
+    } as unknown as XlsxPreservedPartsSnapshot
+    const collectedBuffers = collectPreservedPartsTransferBuffers(syntheticPreserved)
+    assert.equal(collectedBuffers.length, 2)
+    assert.notEqual(collectedBuffers[0], sharedBacking.buffer)
+    assert.notEqual(collectedBuffers[1], sharedBacking.buffer)
+    assert.notEqual(collectedBuffers[0], collectedBuffers[1])
+    assert.equal(collectedBuffers[0].byteLength, 16)
+    assert.equal(collectedBuffers[1].byteLength, 16)
+  }
+
+  // 17. Deferred workbook cache byte gate rejects low-cell workbooks with oversized payloads or preservedParts
+  {
+    assert.equal(canDeferredWorkbookPayloadFitInCache(10, 12 * 1024, 2 * 1024 * 1024), true)
+    assert.equal(canDeferredWorkbookPayloadFitInCache(10, 12 * 1024, 9 * 1024 * 1024), false)
+    assert.equal(canDeferredWorkbookPayloadFitInCache(10, 9 * 1024 * 1024, 0), false)
+    assert.equal(canDeferredWorkbookPayloadFitInCache(240_100, 1024, 0), false)
   }
 
   console.log('xlsx-import-bounds tests passed')

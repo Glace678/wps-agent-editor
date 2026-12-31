@@ -44,8 +44,23 @@ export type XlsxExportWorkerResponse =
  * Dense `data` matrices and volatile UI/viewport fields (selection, scroll,
  * visibledatarow, ch_width, etc.) are omitted so worker transfer stays minimal.
  */
-export function extractXlsxExportSnapshot(sheets: readonly Sheet[]): Sheet[] {
+export interface ExtractXlsxExportSnapshotOptions {
+  /**
+   * When true, the caller transmits workbook metadata at the top level of the
+   * export payload, so `__waeWorkbookMetadata` is omitted from all sheets.
+   * When false (default), at most one sheet retains `__waeWorkbookMetadata`
+   * to avoid N-way structured-clone duplication of binary `preservedParts`.
+   */
+  omitWorkbookMetadataCarrier?: boolean
+}
+
+export function extractXlsxExportSnapshot(
+  sheets: readonly Sheet[],
+  options?: ExtractXlsxExportSnapshotOptions,
+): Sheet[] {
   const snapshot: Sheet[] = []
+  const omitCarrier = options?.omitWorkbookMetadataCarrier === true
+  let copiedWorkbookMetadata = false
 
   for (let index = 0; index < sheets.length; index += 1) {
     const source: ExportableSheet = sheets[index]
@@ -114,8 +129,9 @@ export function extractXlsxExportSnapshot(sheets: readonly Sheet[]): Sheet[] {
     if (source.headerFooter !== undefined) {
       pruned.headerFooter = source.headerFooter
     }
-    if (source.__waeWorkbookMetadata !== undefined) {
+    if (!omitCarrier && !copiedWorkbookMetadata && source.__waeWorkbookMetadata !== undefined) {
       pruned.__waeWorkbookMetadata = source.__waeWorkbookMetadata
+      copiedWorkbookMetadata = true
     }
 
     snapshot.push(pruned)
