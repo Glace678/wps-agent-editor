@@ -445,3 +445,408 @@ test('Word agent ops protect atom/inline obstacles, detect SuperDoc headings/lis
   expect(docXml).toContain('AnchorBefore')
   expect(docXml).toContain('AnchorAfter')
 })
+
+async function createDocxFromBodyXml(bodyXml: string): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+      <Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>
+    </Types>`,
+  )
+
+  zip.folder('_rels')?.file(
+    '.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`,
+  )
+
+  zip.folder('word')?.folder('_rels')?.file(
+    'document.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+      <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>
+    </Relationships>`,
+  )
+
+  zip.folder('word')?.file(
+    'styles.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+      <w:style w:type="paragraph" w:styleId="Heading1">
+        <w:name w:val="heading 1"/>
+        <w:basedOn w:val="Normal"/>
+        <w:pPr><w:outlineLvl w:val="0"/></w:pPr>
+        <w:rPr><w:b/><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr>
+      </w:style>
+      <w:style w:type="paragraph" w:styleId="ListStyled">
+        <w:name w:val="List Styled"/>
+        <w:basedOn w:val="Normal"/>
+        <w:pPr>
+          <w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr>
+        </w:pPr>
+      </w:style>
+      <w:style w:type="character" w:styleId="AccentChar">
+        <w:name w:val="Accent Char"/>
+        <w:rPr><w:b/><w:color w:val="1D4ED8"/></w:rPr>
+      </w:style>
+    </w:styles>`,
+  )
+
+  zip.folder('word')?.file(
+    'numbering.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:abstractNum w:abstractNumId="1">
+        <w:lvl w:ilvl="0">
+          <w:start w:val="1"/>
+          <w:numFmt w:val="decimal"/>
+          <w:lvlText w:val="%1."/>
+          <w:lvlJc w:val="left"/>
+          <w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>
+        </w:lvl>
+      </w:abstractNum>
+      <w:abstractNum w:abstractNumId="2">
+        <w:lvl w:ilvl="0">
+          <w:start w:val="1"/>
+          <w:numFmt w:val="lowerLetter"/>
+          <w:lvlText w:val="%1)"/>
+          <w:lvlJc w:val="left"/>
+          <w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>
+        </w:lvl>
+      </w:abstractNum>
+      <w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>
+      <w:num w:numId="2"><w:abstractNumId w:val="2"/></w:num>
+    </w:numbering>`,
+  )
+
+  zip.folder('word')?.file(
+    'document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document
+      xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+      xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <w:body>
+        ${bodyXml}
+        <w:sectPr>
+          <w:pgSz w:w="12240" w:h="15840"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`,
+  )
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
+async function resolveBridgeUrl(page: Page): Promise<string> {
+  return page.evaluate(() => {
+    const names = performance.getEntriesByType('resource').map((entry) => entry.name)
+    const found = names.find((name) => name.includes('lightweight-office/agent/document-bridge.ts'))
+    if (!found) {
+      throw new Error('Could not resolve document-bridge.ts module URL')
+    }
+    return found
+  })
+}
+
+test('Word agent replaceText with newline splits SuperDoc paragraphs, preserves list/character styles, and reopens cleanly', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const docxBytes = await createDocxFromBodyXml(`
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+      <w:r><w:t>Newline Split Regression</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr>
+      <w:r><w:t>DirectItemAlpha</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:pPr><w:pStyle w:val="ListStyled"/></w:pPr>
+      <w:r><w:t>StyledListAlpha</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:bookmarkStart w:id="11" w:name="AccentClause"/>
+      <w:r><w:rPr><w:rStyle w:val="AccentChar"/></w:rPr><w:t>AccentBookmarkAlpha</w:t></w:r>
+      <w:bookmarkEnd w:id="11"/>
+    </w:p>
+    <w:p>
+      <w:r><w:t>PlainBodyAlpha</w:t></w:r>
+    </w:p>
+  `)
+
+  await installCompositeWordMock(page, docxBytes)
+  await page.setViewportSize({ width: 1366, height: 900 })
+  await page.goto('/')
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(800)
+
+  const bridgeUrl = await resolveBridgeUrl(page)
+  await expect.poll(() => page.evaluate(async (url) => {
+    const { documentBridge } = await import(url) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    return documentBridge.getState().kind
+  }, bridgeUrl)).toBe('word')
+
+  const result = await page.evaluate(async (url) => {
+    const { documentBridge } = await import(url) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    const runId = 'newline-split-run'
+    documentBridge.beginRun(runId, '/mock/composite-roundtrip.docx')
+    try {
+      const beforeRead = await documentBridge.execute({ action: 'readDocument', runId }) as Record<string, unknown>
+      const directRes = await documentBridge.execute({
+        action: 'replaceText',
+        runId,
+        search: 'DirectItemAlpha',
+        replace: 'DirectItemPart1\nDirectItemPart2',
+      }) as Record<string, unknown>
+      const styledRes = await documentBridge.execute({
+        action: 'replaceText',
+        runId,
+        search: 'StyledListAlpha',
+        replace: 'StyledListPart1\nStyledListPart2',
+      }) as Record<string, unknown>
+      const accentRes = await documentBridge.execute({
+        action: 'replaceText',
+        runId,
+        search: 'AccentBookmarkAlpha',
+        replace: 'AccentPart1\nAccentPart2',
+      }) as Record<string, unknown>
+      const plainRes = await documentBridge.execute({
+        action: 'replaceText',
+        runId,
+        search: 'PlainBodyAlpha',
+        replace: 'PlainPart1\nPlainPart2',
+      }) as Record<string, unknown>
+      const afterRead = await documentBridge.execute({
+        action: 'readDocument',
+        includeBlocksMetadata: true,
+        runId,
+      }) as Record<string, unknown>
+      return { beforeRead, directRes, styledRes, accentRes, plainRes, afterRead }
+    } finally {
+      documentBridge.endRun(runId)
+    }
+  }, bridgeUrl)
+
+  expect(result.beforeRead.totalBlocks).toBe(5)
+  expect(result.directRes.success).toBe(true)
+  expect(result.styledRes.success).toBe(true)
+  expect(result.accentRes.success).toBe(true)
+  expect(result.plainRes.success).toBe(true)
+  expect(result.afterRead.totalBlocks).toBe(9)
+
+  await page.keyboard.press('Control+s')
+  await page.waitForTimeout(1500)
+
+  const savedWrites = await page.evaluate(() => {
+    return (window as unknown as { __WAE_SAVED_WRITES__: number[][] }).__WAE_SAVED_WRITES__
+  })
+  expect(savedWrites.length).toBeGreaterThanOrEqual(1)
+
+  const exportedBytes = Uint8Array.from(savedWrites[savedWrites.length - 1])
+  const savedZip = await JSZip.loadAsync(exportedBytes)
+  const docXml = await savedZip.file('word/document.xml')?.async('string')
+  expect(docXml).toBeTruthy()
+
+  const paragraphs = [...(docXml ?? '').matchAll(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/g)].map((m) => m[0])
+  expect(paragraphs.length).toBe(9)
+
+  const findPara = (token: string) => paragraphs.find((p) => p.includes(token))
+  const directP1 = findPara('DirectItemPart1')
+  const directP2 = findPara('DirectItemPart2')
+  expect(directP1).toBeTruthy()
+  expect(directP2).toBeTruthy()
+  expect(directP1).not.toBe(directP2)
+  expect(directP1).toContain('<w:numPr')
+  expect(directP2).toContain('<w:numPr')
+
+  const styledP1 = findPara('StyledListPart1')
+  const styledP2 = findPara('StyledListPart2')
+  expect(styledP1).toBeTruthy()
+  expect(styledP2).toBeTruthy()
+  expect(styledP1).not.toBe(styledP2)
+  expect(styledP1).toContain('ListStyled')
+  expect(styledP2).toContain('ListStyled')
+
+  const accentP1 = findPara('AccentPart1')
+  const accentP2 = findPara('AccentPart2')
+  expect(accentP1).toBeTruthy()
+  expect(accentP2).toBeTruthy()
+  expect(accentP1).not.toBe(accentP2)
+  expect(accentP1).toContain('AccentChar')
+  expect(accentP2).toContain('AccentChar')
+
+  const plainP1 = findPara('PlainPart1')
+  const plainP2 = findPara('PlainPart2')
+  expect(plainP1).toBeTruthy()
+  expect(plainP2).toBeTruthy()
+  expect(plainP1).not.toBe(plainP2)
+
+  // Bookmark around AccentBookmarkAlpha must remain paired after split.
+  const startIds = [...(docXml ?? '').matchAll(/<w:bookmarkStart\b[^>]*\bw:id="([^"]+)"/g)].map((m) => m[1]).sort()
+  const endIds = [...(docXml ?? '').matchAll(/<w:bookmarkEnd\b[^>]*\bw:id="([^"]+)"/g)].map((m) => m[1]).sort()
+  expect(startIds).toEqual(['11'])
+  expect(endIds).toEqual(['11'])
+
+  // Reopen the exported DOCX in a fresh page context and verify separate blocks without text gluing.
+  await installCompositeWordMock(page, exportedBytes)
+  await page.goto('/')
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(800)
+
+  const reopenedBridgeUrl = await resolveBridgeUrl(page)
+  await expect.poll(() => page.evaluate(async (url) => {
+    const { documentBridge } = await import(url) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    return documentBridge.getState().kind
+  }, reopenedBridgeUrl)).toBe('word')
+
+  const reopenedRead = await page.evaluate(async (url) => {
+    const { documentBridge } = await import(url) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    const runId = 'reopen-check'
+    documentBridge.beginRun(runId, '/mock/composite-roundtrip.docx')
+    try {
+      return await documentBridge.execute({ action: 'readDocument', runId }) as Record<string, unknown>
+    } finally {
+      documentBridge.endRun(runId)
+    }
+  }, reopenedBridgeUrl)
+
+  expect(reopenedRead.totalBlocks).toBe(9)
+  const reopenedContent = String(reopenedRead.content ?? '')
+  expect(reopenedContent).not.toContain('DirectItemPart1DirectItemPart2')
+  expect(reopenedContent).not.toContain('StyledListPart1StyledListPart2')
+  expect(reopenedContent).not.toContain('AccentPart1AccentPart2')
+  expect(reopenedContent).not.toContain('PlainPart1PlainPart2')
+  expect(reopenedContent).toContain('DirectItemPart1')
+  expect(reopenedContent).toContain('DirectItemPart2')
+  expect(reopenedContent).toContain('StyledListPart1')
+  expect(reopenedContent).toContain('StyledListPart2')
+  expect(reopenedContent).toContain('AccentPart1')
+  expect(reopenedContent).toContain('AccentPart2')
+  expect(reopenedContent).toContain('PlainPart1')
+  expect(reopenedContent).toContain('PlainPart2')
+
+  if (process.env.WAE_SPLIT_SCREENSHOT_PATH) {
+    await page.locator('.superdoc-page').first().screenshot({
+      path: process.env.WAE_SPLIT_SCREENSHOT_PATH,
+    })
+  }
+})
+
+test('Word agent deleteBlock preserves bookmarkStart/bookmarkEnd pairing when deleting cross-paragraph bookmark endpoints', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const docxBytes = await createDocxFromBodyXml(`
+    <w:p>
+      <w:r><w:t>IntroSiblingParagraph</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t xml:space="preserve">CrossAStart </w:t></w:r>
+      <w:bookmarkStart w:id="21" w:name="CrossSpanA"/>
+      <w:r><w:t>AlphaStartBody</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>AlphaEndBody</w:t></w:r>
+      <w:bookmarkEnd w:id="21"/>
+      <w:r><w:t xml:space="preserve"> CrossAEnd</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t xml:space="preserve">CrossBStart </w:t></w:r>
+      <w:bookmarkStart w:id="22" w:name="CrossSpanB"/>
+      <w:r><w:t>BetaStartBody</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>BetaEndBody</w:t></w:r>
+      <w:bookmarkEnd w:id="22"/>
+      <w:r><w:t xml:space="preserve"> CrossBEnd</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:bookmarkStart w:id="23" w:name="UntouchedIntra"/>
+      <w:r><w:t>UntouchedSiblingParagraph</w:t></w:r>
+      <w:bookmarkEnd w:id="23"/>
+    </w:p>
+  `)
+
+  await installCompositeWordMock(page, docxBytes)
+  await page.setViewportSize({ width: 1366, height: 900 })
+  await page.goto('/')
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(800)
+
+  const bridgeUrl = await resolveBridgeUrl(page)
+  await expect.poll(() => page.evaluate(async (url) => {
+    const { documentBridge } = await import(url) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    return documentBridge.getState().kind
+  }, bridgeUrl)).toBe('word')
+
+  const result = await page.evaluate(async (url) => {
+    const { documentBridge } = await import(url) as typeof import('../../src/lightweight-office/agent/document-bridge')
+    const runId = 'cross-bookmark-delete-run'
+    documentBridge.beginRun(runId, '/mock/composite-roundtrip.docx')
+    try {
+      const beforeRead = await documentBridge.execute({ action: 'readDocument', runId }) as Record<string, unknown>
+      // Delete P2 (contains bookmarkStart id="21" whose bookmarkEnd is in P3).
+      const delStartPara = await documentBridge.execute({
+        action: 'deleteBlock',
+        runId,
+        blockIndex: 2,
+      }) as Record<string, unknown>
+      // Delete P5 (now blockIndex 4 after P2 removal; contains bookmarkEnd id="22" whose bookmarkStart is in P4).
+      const delEndPara = await documentBridge.execute({
+        action: 'deleteBlock',
+        runId,
+        blockIndex: 4,
+      }) as Record<string, unknown>
+      const afterRead = await documentBridge.execute({ action: 'readDocument', runId }) as Record<string, unknown>
+      return { beforeRead, delStartPara, delEndPara, afterRead }
+    } finally {
+      documentBridge.endRun(runId)
+    }
+  }, bridgeUrl)
+
+  expect(result.beforeRead.totalBlocks).toBe(6)
+  expect(result.delStartPara.success).toBe(true)
+  expect(result.delEndPara.success).toBe(true)
+  expect(result.afterRead.totalBlocks).toBe(4)
+
+  await page.keyboard.press('Control+s')
+  await page.waitForTimeout(1500)
+
+  const savedWrites = await page.evaluate(() => {
+    return (window as unknown as { __WAE_SAVED_WRITES__: number[][] }).__WAE_SAVED_WRITES__
+  })
+  expect(savedWrites.length).toBeGreaterThanOrEqual(1)
+
+  const exportedBytes = Uint8Array.from(savedWrites[savedWrites.length - 1])
+  const savedZip = await JSZip.loadAsync(exportedBytes)
+  const docXml = await savedZip.file('word/document.xml')?.async('string')
+  expect(docXml).toBeTruthy()
+
+  // Orphaned cross-paragraph bookmarks (21, 22) must be cleaned up; untouched intra-paragraph bookmark (23) must remain paired.
+  const startIds = [...(docXml ?? '').matchAll(/<w:bookmarkStart\b[^>]*\bw:id="([^"]+)"/g)].map((m) => m[1]).sort()
+  const endIds = [...(docXml ?? '').matchAll(/<w:bookmarkEnd\b[^>]*\bw:id="([^"]+)"/g)].map((m) => m[1]).sort()
+  expect(startIds).toEqual(endIds)
+  expect(startIds).toEqual(['23'])
+
+  // Untouched sibling paragraphs and surviving text must remain intact.
+  expect(docXml).toContain('IntroSiblingParagraph')
+  expect(docXml).toContain('AlphaEndBody')
+  expect(docXml).toContain('CrossAEnd')
+  expect(docXml).toContain('CrossBStart')
+  expect(docXml).toContain('BetaStartBody')
+  expect(docXml).toContain('UntouchedSiblingParagraph')
+  expect(docXml).not.toContain('AlphaStartBody')
+  expect(docXml).not.toContain('BetaEndBody')
+})
