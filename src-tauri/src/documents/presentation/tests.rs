@@ -1773,6 +1773,104 @@ fn update_notes_supports_strict_ooxml_namespaces() {
 }
 
 #[test]
+fn update_notes_detects_strict_conformance_from_presentation_attr_and_package_rels() {
+    let build_case = |package_rel_type: &str, presentation_attrs: &str| {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let entries: [(&str, String); 6] = [
+            (
+                CONTENT_TYPES_PART,
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/><Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/></Types>"
+                ),
+            ),
+            (
+                PACKAGE_RELS_PART,
+                format!(
+                    "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{package_rel_type}\" Target=\"ppt/presentation.xml\"/></Relationships>"
+                ),
+            ),
+            (
+                PRESENTATION_PART,
+                format!(
+                    "<p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"{presentation_attrs}><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst></p:presentation>"
+                ),
+            ),
+            (
+                PRESENTATION_RELS_PART,
+                format!(
+                    "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/></Relationships>"
+                ),
+            ),
+            (
+                "ppt/slides/slide1.xml",
+                format!(
+                    "<p:sld xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sld>"
+                ),
+            ),
+            (
+                "ppt/slides/_rels/slide1.xml.rels",
+                format!("<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"/>"),
+            ),
+        ];
+        for (name, content) in entries {
+            writer
+                .start_file(
+                    name,
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+                )
+                .unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    };
+
+    for deck in [
+        build_case(OFFICE_DOCUMENT_RELATIONSHIP_TYPE, " conformance=\"strict\""),
+        build_case(STRICT_OFFICE_DOCUMENT_RELATIONSHIP_TYPE, ""),
+    ] {
+        let updated = edit(
+            request(
+                deck,
+                PresentationEditOperation::UpdateNotes {
+                    slide_index: 0,
+                    notes: "Authoritative strict note".to_owned(),
+                },
+            ),
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        assert_eq!(
+            inspect(updated.clone(), 0).notes,
+            "Authoritative strict note"
+        );
+        let notes_xml =
+            String::from_utf8(read_zip_part(&updated, "ppt/notesSlides/notesSlide1.xml")).unwrap();
+        assert!(notes_xml.contains(STRICT_PRESENTATION_NS));
+        assert!(notes_xml.contains(STRICT_DRAWING_NS));
+        assert!(notes_xml.contains(STRICT_OFFICE_RELATIONSHIPS_NS));
+
+        let notes_rels = parse_relationships(&read_zip_part(
+            &updated,
+            "ppt/notesSlides/_rels/notesSlide1.xml.rels",
+        ))
+        .unwrap();
+        assert!(notes_rels
+            .iter()
+            .any(|rel| rel.relationship_type == STRICT_SLIDE_RELATIONSHIP_TYPE));
+
+        let slide_rels =
+            parse_relationships(&read_zip_part(&updated, "ppt/slides/_rels/slide1.xml.rels"))
+                .unwrap();
+        assert!(slide_rels
+            .iter()
+            .any(|rel| rel.relationship_type == STRICT_NOTES_SLIDE_RELATIONSHIP_TYPE));
+    }
+}
+
+#[test]
 fn update_notes_enforces_size_limit_and_works_with_duplicate_and_delete() {
     let base = make_pptx(&[("Slide 1", "Body 1"), ("Slide 2", "Body 2")], b"media");
     let oversized = "x".repeat(MAX_EDIT_TEXT_BYTES + 1);

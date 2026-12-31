@@ -391,24 +391,11 @@ fn new_slide_relationships(
             break;
         }
     }
-    let mut writer = Writer::new(Vec::with_capacity(512));
-    writer
-        .get_mut()
-        .write_all(
-            format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">"
-            )
-            .as_bytes(),
-        )
-        .map_err(AppError::from)?;
-    if let Some(layout) = layout {
-        write_relationship(&mut writer, &layout)?;
-    }
-    writer
-        .get_mut()
-        .write_all(b"</Relationships>")
-        .map_err(AppError::from)?;
-    Ok((writer.into_inner(), layout_info))
+    let xml = match layout {
+        Some(layout) => opc_edit::new_relationships_xml(&[layout])?,
+        None => opc_edit::new_relationships_xml(&[])?,
+    };
+    Ok((xml, layout_info))
 }
 
 fn register_slide(
