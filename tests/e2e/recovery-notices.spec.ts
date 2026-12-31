@@ -2,7 +2,15 @@ import { expect, test, type Page } from './support/browser-acceptance'
 
 interface MockRecoveryNotice {
   resource: string
-  action: 'restored-backup' | 'quarantined' | 'rebuilt-index' | 'record-corrupt' | 'skipped-invalid-url'
+  action:
+    | 'restored-backup'
+    | 'quarantined'
+    | 'rebuilt-index'
+    | 'record-corrupt'
+    | 'skipped-invalid-url'
+    | 'unsupported-version'
+    | 'index-write-failed'
+    | 'reconcile-failed'
   path: string
   message: string
 }
