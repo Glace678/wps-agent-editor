@@ -3,6 +3,7 @@ import * as monaco from '../utils/monaco-core'
 import '../utils/monaco-contrib'
 import { desktopApi } from '@/platform'
 import { CodeLanguageDefinition } from '@/lib/code-languages'
+import { areShortcutChordsEquivalent, getChordOverrides } from '@/lib/office-shortcuts'
 import { pathKey } from '@/lib/path'
 import {
   MONACO_MODEL_CACHE_BUDGETS,
@@ -473,6 +474,10 @@ export function registerMonacoDocumentActions(
             label: 'Print File',
             keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyP],
             run: () => {
+              const printOverride = getChordOverrides()['file.print']
+              if (printOverride && !areShortcutChordsEquivalent(printOverride, 'Ctrl+P')) {
+                return
+              }
               if (printCurrentRef.current) {
                 printCurrentRef.current()
               } else {

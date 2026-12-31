@@ -1,4 +1,5 @@
 import { isImeComposing } from '@/lib/ime'
+import { isMacPlatform, primaryModifierMatches } from '@/lib/office-shortcuts/match'
 import { getActiveExcelCellEditor } from './excel-cell-editor'
 
 /**
@@ -49,8 +50,10 @@ const EXCLUDED_TARGET_SELECTOR = [
  */
 export function resolveExcelShortcutCommand(
   event: ExcelShortcutKeyEventLike,
+  isMac: boolean = isMacPlatform(),
 ): ExcelShortcutCommand | null {
-  const primary = Boolean(event.ctrlKey || event.metaKey)
+  const noPrimaryOrForeign = primaryModifierMatches(event, false, isMac)
+  const primary = primaryModifierMatches(event, true, isMac)
   const shift = Boolean(event.shiftKey)
   const alt = Boolean(event.altKey)
   const key = event.key || ''
@@ -58,12 +61,12 @@ export function resolveExcelShortcutCommand(
   const code = event.code || ''
 
   // Shift+F2 -> Insert / edit comment
-  if (!primary && !alt && shift && (key === 'F2' || code === 'F2')) {
+  if (noPrimaryOrForeign && !alt && shift && (key === 'F2' || code === 'F2')) {
     return 'comment'
   }
 
   // Alt+= -> AutoSum
-  if (!primary && alt && !shift && (code === 'Equal' || key === '=')) {
+  if (noPrimaryOrForeign && alt && !shift && (code === 'Equal' || key === '=')) {
     return 'formula-sum'
   }
 

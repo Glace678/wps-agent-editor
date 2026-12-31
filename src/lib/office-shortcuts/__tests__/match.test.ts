@@ -6,6 +6,7 @@ import {
   formatChordDisplay,
   isMacPlatform,
   matchKeyEvent,
+  primaryModifierMatches,
   resolveActionFromEvent,
   shortcutChordsConflict,
 } from '../match'
@@ -278,6 +279,32 @@ describe('captureShortcutChord platform matrix', () => {
     assert.equal(captureShortcutChord(keyEvent({ key: 'Meta', metaKey: true }), [], { isMac: false }), null)
     assert.equal(captureShortcutChord(keyEvent({ key: 'x', metaKey: true }), [], { isMac: false }), null)
     assert.equal(captureShortcutChord(keyEvent({ key: 'Tab', metaKey: true }), [], { isMac: false }), null)
+  })
+})
+
+describe('primaryModifierMatches platform matrix', () => {
+  it('enforces platform primary modifier without inspecting altKey', () => {
+    // macOS: Command only, releases physical Control, preserves Alt chords
+    assert.equal(primaryModifierMatches(keyEvent({ metaKey: true }), true, true), true)
+    assert.equal(primaryModifierMatches(keyEvent({ metaKey: true, altKey: true }), true, true), true)
+    assert.equal(primaryModifierMatches(keyEvent({ ctrlKey: true }), true, true), false)
+    assert.equal(primaryModifierMatches(keyEvent({ ctrlKey: true, metaKey: true }), true, true), false)
+    assert.equal(primaryModifierMatches(keyEvent({}), true, true), false)
+
+    // Windows/Linux: Ctrl only, releases Meta, preserves Alt chords
+    assert.equal(primaryModifierMatches(keyEvent({ ctrlKey: true }), true, false), true)
+    assert.equal(primaryModifierMatches(keyEvent({ ctrlKey: true, altKey: true }), true, false), true)
+    assert.equal(primaryModifierMatches(keyEvent({ metaKey: true }), true, false), false)
+    assert.equal(primaryModifierMatches(keyEvent({ ctrlKey: true, metaKey: true }), true, false), false)
+    assert.equal(primaryModifierMatches(keyEvent({}), true, false), false)
+
+    // requiresPrimary = false rejects both Ctrl and Meta on every platform
+    for (const isMac of [true, false]) {
+      assert.equal(primaryModifierMatches(keyEvent({}), false, isMac), true)
+      assert.equal(primaryModifierMatches(keyEvent({ altKey: true }), false, isMac), true)
+      assert.equal(primaryModifierMatches(keyEvent({ ctrlKey: true, altKey: true }), false, isMac), false)
+      assert.equal(primaryModifierMatches(keyEvent({ metaKey: true, altKey: true }), false, isMac), false)
+    }
   })
 })
 
