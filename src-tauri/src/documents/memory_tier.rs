@@ -1,5 +1,6 @@
 use std::sync::OnceLock;
 
+const KIB: usize = 1024;
 const MIB: usize = 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -98,6 +99,43 @@ impl IndexCacheBudget {
 
     pub const fn can_cache_entry(&self, byte_len: usize) -> bool {
         byte_len <= self.max_entry_bytes && byte_len <= self.max_total_bytes
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentCacheBudget {
+    pub max_attachment_sessions: usize,
+    pub max_attachment_entries_per_session: usize,
+    pub max_attachment_session_bytes: usize,
+    pub max_reference_entries: usize,
+    pub max_reference_bytes: usize,
+}
+
+impl AgentCacheBudget {
+    pub const fn for_tier(tier: MemoryTier) -> Self {
+        match tier {
+            MemoryTier::Low => Self {
+                max_attachment_sessions: 16,
+                max_attachment_entries_per_session: 16,
+                max_attachment_session_bytes: 256 * KIB,
+                max_reference_entries: 8,
+                max_reference_bytes: 4 * MIB,
+            },
+            MemoryTier::Medium => Self {
+                max_attachment_sessions: 32,
+                max_attachment_entries_per_session: 32,
+                max_attachment_session_bytes: 256 * KIB,
+                max_reference_entries: 16,
+                max_reference_bytes: 8 * MIB,
+            },
+            MemoryTier::High => Self {
+                max_attachment_sessions: 64,
+                max_attachment_entries_per_session: 64,
+                max_attachment_session_bytes: 256 * KIB,
+                max_reference_entries: 32,
+                max_reference_bytes: 16 * MIB,
+            },
+        }
     }
 }
 
@@ -234,6 +272,31 @@ mod tests {
         assert_eq!(low_index.max_entry_bytes, 2 * MIB);
         assert!(low_index.can_cache_entry(2 * MIB));
         assert!(!low_index.can_cache_entry(2 * MIB + 1));
+
+        let low_agent = AgentCacheBudget::for_tier(MemoryTier::Low);
+        let med_agent = AgentCacheBudget::for_tier(MemoryTier::Medium);
+        let high_agent = AgentCacheBudget::for_tier(MemoryTier::High);
+        assert_eq!(low_agent.max_attachment_sessions, 16);
+        assert_eq!(low_agent.max_attachment_entries_per_session, 16);
+        assert_eq!(low_agent.max_attachment_session_bytes, 256 * KIB);
+        assert_eq!(low_agent.max_reference_entries, 8);
+        assert_eq!(low_agent.max_reference_bytes, 4 * MIB);
+        assert_eq!(med_agent.max_attachment_sessions, 32);
+        assert_eq!(med_agent.max_attachment_entries_per_session, 32);
+        assert_eq!(med_agent.max_attachment_session_bytes, 256 * KIB);
+        assert_eq!(med_agent.max_reference_entries, 16);
+        assert_eq!(med_agent.max_reference_bytes, 8 * MIB);
+        assert_eq!(high_agent.max_attachment_sessions, 64);
+        assert_eq!(high_agent.max_attachment_entries_per_session, 64);
+        assert_eq!(high_agent.max_attachment_session_bytes, 256 * KIB);
+        assert_eq!(high_agent.max_reference_entries, 32);
+        assert_eq!(high_agent.max_reference_bytes, 16 * MIB);
+        assert!(low_agent.max_attachment_sessions < med_agent.max_attachment_sessions);
+        assert!(med_agent.max_attachment_sessions < high_agent.max_attachment_sessions);
+        assert!(low_agent.max_reference_entries < med_agent.max_reference_entries);
+        assert!(med_agent.max_reference_entries < high_agent.max_reference_entries);
+        assert!(low_agent.max_reference_bytes < med_agent.max_reference_bytes);
+        assert!(med_agent.max_reference_bytes < high_agent.max_reference_bytes);
     }
 
     #[test]

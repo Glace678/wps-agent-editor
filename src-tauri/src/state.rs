@@ -720,12 +720,13 @@ impl AppState {
         }
     }
 
-    /// Reclaims Rust `PrepareCache`, `FontBytesCache`, and `attachment_cache`
-    /// when `window_label` goes idle or hidden. Clears global caches when no
-    /// other visible window actively holds grants, startup files, or open
-    /// documents; otherwise preserves shared caches and evicts only
-    /// `PrepareCache` paths exclusive to `window_label`. Never revokes file
-    /// access grants.
+    /// Reclaims Rust `PrepareCache`, `FontBytesCache`, `attachment_cache`, and
+    /// `reference_cache` when `window_label` goes idle or hidden. Clears global
+    /// caches when no other visible window actively holds grants, startup files,
+    /// or open documents; otherwise preserves shared caches and evicts only
+    /// `PrepareCache`/`document_index` paths exclusive to `window_label` along
+    /// with `window_label`'s own `attachment_cache` and `reference_cache`
+    /// entries. Never revokes file access grants.
     pub fn evict_idle_caches(&self, window_label: &str) {
         let occluded = self.window_guard.lock().occluded_windows_snapshot();
         let is_active_other =
@@ -792,6 +793,8 @@ impl AppState {
                 self.document_index.evict_memory_for_path(&current_path);
             }
         }
+        self.agent_runtime
+            .evict_attachment_cache_for_window(window_label);
     }
 }
 
@@ -2842,5 +2845,147 @@ mod tests {
         state.evict_idle_caches("win-a");
         assert!(!state.agent_runtime.has_attachment_session("conv-idle"));
         assert_eq!(state.agent_runtime.attachment_cache_stats(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn evict_idle_caches_evicts_only_target_window_agent_caches_when_other_windows_active() {
+        let _cache_guard = crate::documents::converter::global_cache_test_lock()
+            .lock()
+            .await;
+
+        crate::documents::converter::clear_prepare_cache();
+        crate::documents::fonts::clear_font_bytes_cache();
+
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        let doc_a = temp.path().join("win-a-doc.txt");
+        let doc_b = temp.path().join("win-b-doc.txt");
+        tokio::fs::write(&doc_a, b"doc-a").await.unwrap();
+        tokio::fs::write(&doc_b, b"doc-b").await.unwrap();
+
+        let grant_a = state
+            .files
+            .access
+            .grant_existing(
+                "win-a",
+                &doc_a,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        let grant_b = state
+            .files
+            .access
+            .grant_existing(
+                "win-b",
+                &doc_b,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        state.set_window_open_files("win-a", vec![grant_a.clone()]);
+        state.set_window_open_files("win-b", vec![grant_b.clone()]);
+
+        // Populate attachment_cache and reference_cache for win-a, win-b, and default "main".
+        state
+            .agent_runtime
+            .insert_attachment_session_for_window_for_test(
+                "win-a",
+                "conv-a",
+                "msg-a",
+                &"a".repeat(2048),
+            );
+        state
+            .agent_runtime
+            .insert_attachment_session_for_window_for_test(
+                "win-b",
+                "conv-b",
+                "msg-b",
+                &"b".repeat(2048),
+            );
+        state.agent_runtime.insert_attachment_session_for_test(
+            "conv-main",
+            "msg-main",
+            &"m".repeat(2048),
+        );
+        state
+            .agent_runtime
+            .insert_reference_cache_for_window_for_test("win-a", &doc_a.to_string_lossy(), "ref-a");
+        state
+            .agent_runtime
+            .insert_reference_cache_for_window_for_test("win-b", &doc_b.to_string_lossy(), "ref-b");
+
+        assert!(state
+            .agent_runtime
+            .has_attachment_session_for_window("win-a", "conv-a"));
+        assert!(state
+            .agent_runtime
+            .has_attachment_session_for_window("win-b", "conv-b"));
+        assert!(state
+            .agent_runtime
+            .has_attachment_session_for_window("main", "conv-main"));
+        assert_eq!(
+            state
+                .agent_runtime
+                .reference_cache_entry_count_for_window("win-a"),
+            1
+        );
+        assert_eq!(
+            state
+                .agent_runtime
+                .reference_cache_entry_count_for_window("win-b"),
+            1
+        );
+
+        // While win-b is active/visible, win-a idle eviction clears only win-a's agent caches.
+        state.evict_idle_caches("win-a");
+
+        assert!(!state
+            .agent_runtime
+            .has_attachment_session_for_window("win-a", "conv-a"));
+        assert_eq!(
+            state
+                .agent_runtime
+                .reference_cache_entry_count_for_window("win-a"),
+            0
+        );
+        assert!(state
+            .agent_runtime
+            .has_attachment_session_for_window("win-b", "conv-b"));
+        assert_eq!(
+            state
+                .agent_runtime
+                .reference_cache_entry_count_for_window("win-b"),
+            1
+        );
+        assert!(state
+            .agent_runtime
+            .has_attachment_session_for_window("main", "conv-main"));
+
+        // Neither window's file access grant is revoked.
+        assert!(state
+            .files
+            .access
+            .resolve(
+                "win-a",
+                &grant_a.path,
+                &grant_a.grant_id,
+                false,
+                Some(false)
+            )
+            .is_ok());
+        assert!(state
+            .files
+            .access
+            .resolve(
+                "win-b",
+                &grant_b.path,
+                &grant_b.grant_id,
+                false,
+                Some(false)
+            )
+            .is_ok());
     }
 }

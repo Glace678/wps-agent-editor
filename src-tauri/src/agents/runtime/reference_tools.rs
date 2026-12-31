@@ -14,6 +14,7 @@ use tauri::{Manager, WebviewWindow};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    documents::memory_tier::{current_memory_tier, AgentCacheBudget},
     error::{codes, AppError, AppResult},
     files::{access::GrantSource, ensure_file_can_be_opened, FileServices},
     state::AppState,
@@ -33,8 +34,6 @@ use super::{
 
 pub(super) const MAX_REFERENCE_READ_CHARS: usize = MAX_ATTACHMENT_CHARS_PER_FILE;
 const MAX_PARSED_REFERENCE_CHARS: usize = 512 * 1024;
-const MAX_REFERENCE_CACHE_ENTRIES: usize = 32;
-const MAX_REFERENCE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_PAGE_WINDOW: usize = 5;
 const DEFAULT_BLOCK_WINDOW: usize = 50;
 const DEFAULT_SLIDE_WINDOW: usize = 5;
@@ -108,16 +107,33 @@ struct CachedParsedDocument {
 /// or keyword queries against the same unchanged file slice directly from the
 /// cached structured representation without re-parsing ZIP/XML or respawning
 /// `pdf_worker`.
-#[derive(Default)]
 pub(super) struct ReferenceParseCache {
     entries: HashMap<ReferenceCacheKey, CachedParsedDocument>,
     total_bytes: usize,
     next_seq: u64,
+    budget: AgentCacheBudget,
     #[cfg(test)]
     parse_count: usize,
 }
 
+impl Default for ReferenceParseCache {
+    fn default() -> Self {
+        Self::with_budget(AgentCacheBudget::for_tier(current_memory_tier()))
+    }
+}
+
 impl ReferenceParseCache {
+    pub(super) fn with_budget(budget: AgentCacheBudget) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            next_seq: 0,
+            budget,
+            #[cfg(test)]
+            parse_count: 0,
+        }
+    }
+
     fn next_seq(&mut self) -> u64 {
         self.next_seq = self.next_seq.wrapping_add(1);
         self.next_seq
@@ -132,7 +148,8 @@ impl ReferenceParseCache {
 
     fn insert(&mut self, key: ReferenceCacheKey, doc: Arc<ParsedReferenceDocument>) {
         let approx_bytes = doc.estimated_bytes().max(64);
-        if approx_bytes > MAX_REFERENCE_CACHE_BYTES {
+        if self.budget.max_reference_entries == 0 || approx_bytes > self.budget.max_reference_bytes
+        {
             return;
         }
         // Evict stale fingerprint versions of the same `(owner, canonical_path_key)` first.
@@ -166,8 +183,8 @@ impl ReferenceParseCache {
             },
         );
 
-        while self.entries.len() > MAX_REFERENCE_CACHE_ENTRIES
-            || self.total_bytes > MAX_REFERENCE_CACHE_BYTES
+        while self.entries.len() > self.budget.max_reference_entries
+            || self.total_bytes > self.budget.max_reference_bytes
         {
             let Some(oldest_key) = self
                 .entries
@@ -232,6 +249,32 @@ impl ReferenceParseCache {
     #[cfg(test)]
     pub(super) fn entry_count(&self) -> usize {
         self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn entry_count_for_window(&self, owner: &str) -> usize {
+        self.entries.keys().filter(|key| key.owner == owner).count()
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_text_for_test(
+        &mut self,
+        owner: &str,
+        canonical_path_key: &str,
+        text: &str,
+    ) {
+        self.insert(
+            ReferenceCacheKey {
+                owner: owner.to_owned(),
+                canonical_path_key: canonical_path_key.to_owned(),
+                file_size: text.len() as u64,
+                modified_nanos: 1,
+            },
+            Arc::new(ParsedReferenceDocument::Blocks {
+                blocks: vec![text.to_owned()],
+                truncated: false,
+            }),
+        );
     }
 }
 
@@ -2051,5 +2094,25 @@ mod tests {
             .agent_runtime
             .evict_attachment_cache_for_window("window-a");
         assert_eq!(state.agent_runtime.reference_cache.lock().entry_count(), 0);
+    }
+
+    #[test]
+    fn reference_parse_cache_respects_memory_tier_budget() {
+        use crate::documents::memory_tier::MemoryTier;
+
+        let low_budget = AgentCacheBudget::for_tier(MemoryTier::Low);
+        let mut cache = ReferenceParseCache::with_budget(low_budget);
+
+        // Exceed entry cap on Low tier (8 entries).
+        for idx in 0..(low_budget.max_reference_entries + 4) {
+            cache.insert_text_for_test("win-a", &format!("/doc-{idx}.txt"), "small");
+        }
+        assert_eq!(cache.entry_count(), low_budget.max_reference_entries);
+
+        // Entry larger than Low tier max_reference_bytes is rejected rather than cached.
+        let oversized = "x".repeat(low_budget.max_reference_bytes + 64);
+        cache.insert_text_for_test("win-a", "/oversized.txt", &oversized);
+        assert_eq!(cache.entry_count(), low_budget.max_reference_entries);
+        assert!(cache.total_bytes <= low_budget.max_reference_bytes);
     }
 }
