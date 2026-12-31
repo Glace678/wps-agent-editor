@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { initializeMuPdf, mupdf, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
+import { renderPage } from '../src/lightweight-office/pdf/mupdf-content'
 import { replaceBodyText, upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
-import { denormalizeRect, pageBounds } from '../src/lightweight-office/pdf/mupdf-geometry'
-import type { PdfNormalizedRect, PdfTextAnnotationRecord } from '../src/lightweight-office/pdf/mupdf-protocol'
+import { denormalizeRect, pageBounds, rotationMatrix } from '../src/lightweight-office/pdf/mupdf-geometry'
+import type { PdfNormalizedRect, PdfRotation, PdfTextAnnotationRecord } from '../src/lightweight-office/pdf/mupdf-protocol'
 import { withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
 
@@ -245,6 +246,116 @@ function inspectRenderedPage(
   })
 }
 
+function buildBlackFilledPdf(spec: PageSpec): Uint8Array {
+  return withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const [mx0, my0, mx1, my1] = spec.mediaBox
+    const fillStream = `0 0 0 rg ${mx0} ${my0} ${mx1 - mx0} ${my1 - my0} re f`
+    const pageObj = own(doc.addPage(spec.mediaBox, 0, {}, fillStream))
+    if (spec.cropBox) {
+      const crop = own(doc.newArray())
+      for (const value of spec.cropBox) {
+        crop.push(own(doc.newReal(value)))
+      }
+      pageObj.put('CropBox', crop)
+    }
+    if (spec.pageRotate !== undefined) {
+      pageObj.put('Rotate', own(doc.newInteger(spec.pageRotate)))
+    }
+    doc.insertPage(-1, pageObj)
+    return Uint8Array.from(own(doc.saveToBuffer('')).asUint8Array())
+  })
+}
+
+function assertExactRotationMatrices(): void {
+  assert.deepEqual(rotationMatrix(0, 2), [2, 0, 0, 2, 0, 0])
+  assert.deepEqual(rotationMatrix(90, 2), [0, 2, -2, 0, 0, 0])
+  assert.deepEqual(rotationMatrix(180, 2), [-2, 0, 0, -2, 0, 0])
+  assert.deepEqual(rotationMatrix(270, 2), [0, -2, 2, 0, 0, 0])
+
+  for (const rotation of [0, 90, 180, 270] as const) {
+    for (const zeroScale of [0, -0]) {
+      const matrix = rotationMatrix(rotation, zeroScale)
+      for (const entry of matrix) {
+        assert.equal(entry, 0, `rotationMatrix(${rotation}, ${Object.is(zeroScale, -0) ? '-0' : '0'}) must return 0`)
+        assert.equal(Object.is(entry, -0), false, `rotationMatrix(${rotation}, zero) must not contain -0`)
+      }
+    }
+  }
+}
+
+async function assertRotatedRenderNoWhiteBorder(
+  label: string,
+  spec: PageSpec,
+  targetWidth: number,
+  expectedDimensions: Record<PdfRotation, { width: number; height: number }>,
+): Promise<void> {
+  const pdfBytes = buildBlackFilledPdf(spec)
+  const state = createState(pdfBytes)
+  try {
+    for (const rotation of [0, 90, 180, 270] as const) {
+      const rendered = await renderPage(state, 0, targetWidth, rotation, { format: 'png' })
+      const expected = expectedDimensions[rotation]
+      assert.equal(
+        rendered.width,
+        expected.width,
+        `${label} (view rotation ${rotation}): expected width ${expected.width}, got ${rendered.width}`,
+      )
+      assert.equal(
+        rendered.height,
+        expected.height,
+        `${label} (view rotation ${rotation}): expected height ${expected.height}, got ${rendered.height}`,
+      )
+      assert.ok(rendered.png && rendered.png.byteLength > 0, `${label} (view rotation ${rotation}): expected non-empty PNG`)
+
+      withPdfHandles((own) => {
+        const image = own(new mupdf.Image(new Uint8Array(rendered.png!)))
+        const pixmap = own(image.toPixmap())
+        const width = pixmap.getWidth()
+        const height = pixmap.getHeight()
+        const components = pixmap.getNumberOfComponents()
+        const pixels = pixmap.getPixels()
+
+        assert.equal(width, expected.width, `${label} (view rotation ${rotation}): decoded PNG width mismatch`)
+        assert.equal(height, expected.height, `${label} (view rotation ${rotation}): decoded PNG height mismatch`)
+
+        const isPureWhite = (x: number, y: number): boolean => {
+          const offset = (y * width + x) * components
+          return pixels[offset] === 255 && pixels[offset + 1] === 255 && pixels[offset + 2] === 255
+        }
+
+        let topWhite = 0
+        let bottomWhite = 0
+        let leftWhite = 0
+        let rightWhite = 0
+        for (let x = 0; x < width; x += 1) {
+          if (isPureWhite(x, 0)) {
+            topWhite += 1
+          }
+          if (isPureWhite(x, height - 1)) {
+            bottomWhite += 1
+          }
+        }
+        for (let y = 0; y < height; y += 1) {
+          if (isPureWhite(0, y)) {
+            leftWhite += 1
+          }
+          if (isPureWhite(width - 1, y)) {
+            rightWhite += 1
+          }
+        }
+        assert.deepEqual(
+          { topWhite, bottomWhite, leftWhite, rightWhite },
+          { topWhite: 0, bottomWhite: 0, leftWhite: 0, rightWhite: 0 },
+          `${label} (view rotation ${rotation}): detected pure-white 1px border seam`,
+        )
+      })
+    }
+  } finally {
+    destroyState(state)
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
 
@@ -325,6 +436,30 @@ async function main(): Promise<void> {
   } finally {
     destroyState(bodyState)
   }
+
+  assertExactRotationMatrices()
+  await assertRotatedRenderNoWhiteBorder(
+    'control black page (/Rotate 0)',
+    { mediaBox: [0, 0, 600, 440], pageRotate: 0 },
+    1000,
+    {
+      0: { width: 1000, height: 734 },
+      90: { width: 1000, height: 1364 },
+      180: { width: 1000, height: 734 },
+      270: { width: 1000, height: 1364 },
+    },
+  )
+  await assertRotatedRenderNoWhiteBorder(
+    'composite black page (non-zero CropBox + /Rotate 90)',
+    { mediaBox: [0, 0, 700, 900], cropBox: [40, 60, 640, 500], pageRotate: 90 },
+    1000,
+    {
+      0: { width: 1000, height: 1364 },
+      90: { width: 1000, height: 734 },
+      180: { width: 1000, height: 1364 },
+      270: { width: 1000, height: 734 },
+    },
+  )
 
   console.log('test-pdf-rotated-appearance: all rotation and CropBox cases passed')
 }

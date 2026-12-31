@@ -104,5 +104,16 @@ export function denormalizeQuad(
 }
 
 export function rotationMatrix(rotation: PdfRotation, scale: number): [number, number, number, number, number, number] {
-  return mupdf.Matrix.concat(mupdf.Matrix.rotate(rotation), mupdf.Matrix.scale(scale, scale))
+  const positive = scale === 0 ? 0 : scale
+  const negative = positive === 0 ? 0 : -positive
+  switch (rotation) {
+    case 90:
+      return [0, positive, negative, 0, 0, 0]
+    case 180:
+      return [negative, 0, 0, negative, 0, 0]
+    case 270:
+      return [0, negative, positive, 0, 0, 0]
+    default:
+      return [positive, 0, 0, positive, 0, 0]
+  }
 }
