@@ -28,6 +28,10 @@ import {
   clearProseMirrorLocateDecoration,
 } from '../src/lightweight-office/editors/word-locate-highlight'
 import { createWordDirtyState } from '../src/lightweight-office/editors/word-dirty-state'
+import {
+  NotepadHistory,
+  type NotepadHistorySnapshot,
+} from '../src/lightweight-office/editors/text-editor/history'
 import { estimatePayloadBytes, LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
 import {
   createAgentCommandHandler,
@@ -9490,6 +9494,520 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyLedgerLifoRevisionGuardAndDualChannelRollback(): Promise<void> {
+  const createUndoableCodeEditor = (initial: string) => {
+    let value = initial
+    let versionId = 1
+    let pos = { lineNumber: 1, column: 1 }
+    const undoStack: Array<{ text: string; versionId: number }> = []
+    let redoStack: Array<{ text: string; versionId: number }> = []
+    let agentRollbackForwardCalls = 0
+
+    const editor: CodeEditorAdapter = {
+      getValue: () => value,
+      getPosition: () => ({ ...pos }),
+      getLineCount: () => value.split('\n').length,
+      getLineMaxColumn: (lineNumber) => {
+        const lines = value.split('\n')
+        return (lines[lineNumber - 1]?.length ?? 0) + 1
+      },
+      executeEdits: (source, edits) => {
+        if (source === 'agent-rollback') {
+          agentRollbackForwardCalls += 1
+        }
+        undoStack.push({ text: value, versionId })
+        redoStack = []
+        const sorted = [...edits].sort((a, b) => {
+          if (b.range.startLineNumber !== a.range.startLineNumber) {
+            return b.range.startLineNumber - a.range.startLineNumber
+          }
+          return b.range.startColumn - a.range.startColumn
+        })
+        for (const edit of sorted) {
+          const lines = value.split('\n')
+          const toOffset = (lineNumber: number, column: number) => {
+            let offset = 0
+            for (let i = 0; i < lineNumber - 1; i += 1) {
+              offset += (lines[i]?.length ?? 0) + 1
+            }
+            return offset + (column - 1)
+          }
+          const startOffset = toOffset(edit.range.startLineNumber, edit.range.startColumn)
+          const endOffset = toOffset(edit.range.endLineNumber, edit.range.endColumn)
+          value = value.slice(0, startOffset) + edit.text + value.slice(endOffset)
+        }
+        versionId += 1
+      },
+      setPosition: (next) => {
+        pos = { ...next }
+      },
+      revealPositionInCenter: () => {},
+      pushUndoStop: () => {},
+      getAlternativeVersionId: () => versionId,
+      undo: () => {
+        const prev = undoStack.pop()
+        if (!prev) {
+          return
+        }
+        redoStack.push({ text: value, versionId })
+        value = prev.text
+        versionId = prev.versionId
+      },
+      captureHistorySnapshot: () => ({
+        redoDepth: redoStack.length,
+        versionId,
+      }),
+      truncateRedoToSnapshot: (snapshot) => {
+        if (!snapshot || typeof snapshot !== 'object') {
+          return false
+        }
+        redoStack = []
+        return true
+      },
+    }
+
+    const redo = () => {
+      const next = redoStack.pop()
+      if (!next) {
+        return false
+      }
+      undoStack.push({ text: value, versionId })
+      value = next.text
+      versionId = next.versionId
+      return true
+    }
+
+    return {
+      editor,
+      redo,
+      getAgentRollbackForwardCalls: () => agentRollbackForwardCalls,
+      getRedoDepth: () => redoStack.length,
+    }
+  }
+
+  // 1. LIFO rollback on active CodeEditor: rolls back Batch 2 only, uses native undo
+  // (zero forward agent-rollback edits), syncs boundTarget.baseRevision so Batch 3 succeeds.
+  {
+    const runId = 'new03-lifo-batch3-run'
+    const fileA = '/tmp/wae-new03/doc-a.ts'
+    const harness = createUndoableCodeEditor('alpha\nbeta\ngamma')
+    documentBridge.setCodeEditor(harness.editor, fileA)
+    documentBridge.beginRun(runId, fileA)
+
+    const batch1 = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'alpha',
+      replace: 'ALPHA_1',
+      runId,
+      targetPath: fileA,
+      operationId: 'new03-b1',
+    }) as { success: boolean; revision?: number; rollbackToken?: string; rollbackKind?: string }
+    assert.equal(batch1.success, true)
+    assert.equal(batch1.rollbackKind, 'bridge-memory')
+    assert.ok(batch1.rollbackToken?.startsWith('bridge-rb-'))
+
+    const batch2 = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'beta',
+      replace: 'BETA_2',
+      runId,
+      targetPath: fileA,
+      operationId: 'new03-b2',
+    }) as { success: boolean; revision?: number; rollbackToken?: string; rollbackKind?: string }
+    assert.equal(batch2.success, true)
+    assert.equal(batch2.rollbackKind, 'bridge-memory')
+    assert.ok(batch2.rollbackToken?.startsWith('bridge-rb-'))
+    assert.equal(harness.editor.getValue(), 'ALPHA_1\nBETA_2\ngamma')
+
+    const ledger = createExecutionLedger(runId)
+    recordLedgerEntry(ledger, {
+      path: fileA,
+      role: 'write_target',
+      status: 'applied',
+      baseRevision: '0',
+      newRevision: String(batch1.revision),
+      rollbackToken: batch1.rollbackToken,
+      rollbackKind: 'bridge-memory',
+    })
+    recordLedgerEntry(ledger, {
+      path: fileA,
+      role: 'write_target',
+      status: 'applied',
+      baseRevision: String(batch1.revision),
+      newRevision: String(batch2.revision),
+      rollbackToken: batch2.rollbackToken,
+      rollbackKind: 'bridge-memory',
+    })
+
+    // Out-of-order rollback of Batch 1 while Batch 2 is still applied must fail with REVISION_CONFLICT.
+    const outOfOrder = await documentBridge.rollbackOperation(batch1.rollbackToken!)
+    assert.equal(outOfOrder.success, false)
+    assert.equal(outOfOrder.errorCode, 'REVISION_CONFLICT')
+    assert.equal(harness.editor.getValue(), 'ALPHA_1\nBETA_2\ngamma')
+
+    // LIFO rollback via rollbackLedgerFile rolls back Batch 2 first.
+    const rb2 = await rollbackLedgerFile(ledger, fileA)
+    assert.equal(rb2.success, true)
+    assert.equal(rb2.rolledBackCount, 1)
+    assert.deepEqual(
+      ledger.entries.map((e) => e.status),
+      ['applied', 'rolled_back'],
+      'LIFO rollback must mark Batch 2 rolled_back while keeping Batch 1 applied',
+    )
+    assert.equal(harness.editor.getValue(), 'ALPHA_1\nbeta\ngamma')
+    assert.equal(documentBridge.getState().plainText, 'ALPHA_1\nbeta\ngamma')
+    assert.equal(
+      harness.getAgentRollbackForwardCalls(),
+      0,
+      'active CodeEditor rollback must use native undo rather than forward executeEdits(agent-rollback)',
+    )
+    assert.equal(harness.getRedoDepth(), 0, 'redo branch for rolled-back Batch 2 must be truncated')
+
+    // Batch 3 in the same run must succeed without false REVISION_CONFLICT.
+    const batch3 = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'gamma',
+      replace: 'GAMMA_3',
+      runId,
+      targetPath: fileA,
+      operationId: 'new03-b3',
+    }) as { success: boolean; errorCode?: string; revision?: number }
+    assert.equal(batch3.success, true, 'Batch 3 in the same run must succeed after rollback syncs baseRevision')
+    assert.equal(harness.editor.getValue(), 'ALPHA_1\nbeta\nGAMMA_3')
+
+    documentBridge.endRun(runId)
+    documentBridge.clear()
+  }
+
+  // 2. Native Ctrl+Z after LIFO rollback undoes Batch 1 and never resurrects Batch 2.
+  {
+    const runId = 'new03-undo-no-resurrect'
+    const fileA = '/tmp/wae-new03/undo-check.ts'
+    const harness = createUndoableCodeEditor('line1\nline2')
+    documentBridge.setCodeEditor(harness.editor, fileA)
+    documentBridge.beginRun(runId, fileA)
+
+    const b1 = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'line1',
+      replace: 'LINE_ONE',
+      runId,
+      targetPath: fileA,
+      operationId: 'new03-u1',
+    }) as { success: boolean; rollbackToken?: string }
+    const b2 = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'line2',
+      replace: 'LINE_TWO',
+      runId,
+      targetPath: fileA,
+      operationId: 'new03-u2',
+    }) as { success: boolean; rollbackToken?: string }
+    assert.equal(b1.success, true)
+    assert.equal(b2.success, true)
+
+    const ledger = createExecutionLedger(runId)
+    recordLedgerEntry(ledger, {
+      path: fileA,
+      role: 'write_target',
+      status: 'applied',
+      rollbackToken: b1.rollbackToken,
+      rollbackKind: 'bridge-memory',
+    })
+    recordLedgerEntry(ledger, {
+      path: fileA,
+      role: 'write_target',
+      status: 'applied',
+      rollbackToken: b2.rollbackToken,
+      rollbackKind: 'bridge-memory',
+    })
+
+    const rb = await rollbackLedgerFile(ledger, fileA)
+    assert.equal(rb.success, true)
+    assert.equal(harness.editor.getValue(), 'LINE_ONE\nline2')
+
+    // Ctrl+Z undoes Batch 1 back to original text without resurrecting Batch 2.
+    harness.editor.undo?.()
+    assert.equal(harness.editor.getValue(), 'line1\nline2')
+    // Redo goes back to Batch 1 only, never Batch 2.
+    assert.equal(harness.redo(), true)
+    assert.equal(harness.editor.getValue(), 'LINE_ONE\nline2')
+    assert.equal(harness.redo(), false, 'Batch 2 must never be resurrected via redo')
+
+    documentBridge.endRun(runId)
+    documentBridge.clear()
+  }
+
+  // 3. Consecutive LIFO rollback (mode: 'all') rolls back Batch 2 then Batch 1 cleanly.
+  {
+    const runId = 'new03-lifo-all'
+    const fileA = '/tmp/wae-new03/lifo-all.ts'
+    const harness = createUndoableCodeEditor('one\ntwo')
+    documentBridge.setCodeEditor(harness.editor, fileA)
+    documentBridge.beginRun(runId, fileA)
+
+    const b1 = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'one',
+      replace: 'ONE',
+      runId,
+      targetPath: fileA,
+      operationId: 'new03-all-1',
+    }) as { success: boolean; rollbackToken?: string }
+    const b2 = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'two',
+      replace: 'TWO',
+      runId,
+      targetPath: fileA,
+      operationId: 'new03-all-2',
+    }) as { success: boolean; rollbackToken?: string }
+
+    const ledger = createExecutionLedger(runId)
+    recordLedgerEntry(ledger, {
+      path: fileA,
+      role: 'write_target',
+      status: 'applied',
+      rollbackToken: b1.rollbackToken,
+    })
+    recordLedgerEntry(ledger, {
+      path: fileA,
+      role: 'write_target',
+      status: 'applied',
+      rollbackToken: b2.rollbackToken,
+    })
+
+    const rbAll = await rollbackLedgerFile(ledger, fileA, { mode: 'all' })
+    assert.equal(rbAll.success, true)
+    assert.equal(rbAll.rolledBackCount, 2)
+    assert.deepEqual(ledger.entries.map((e) => e.status), ['rolled_back', 'rolled_back'])
+    assert.equal(harness.editor.getValue(), 'one\ntwo')
+
+    documentBridge.endRun(runId)
+    documentBridge.clear()
+  }
+
+  // 4. Plain-text NotepadHistory adapter: rollback restores history snapshot cleanly so Ctrl+Z undoes Batch 1.
+  {
+    const runId = 'new03-notepad-history'
+    const fileTxt = '/tmp/wae-new03/notes.txt'
+    const history = new NotepadHistory(2_000_000, 0)
+    let currentText = 'v0'
+    history.reset(currentText)
+
+    documentBridge.setPlainText(currentText, fileTxt, 'system')
+    const unsub = documentBridge.subscribePlainText((value) => {
+      if (value === currentText) {
+        return
+      }
+      currentText = value
+      history.record(value, value.length, value.length)
+    })
+    documentBridge.setPlainTextHistoryAdapter({
+      captureSnapshot: () => history.snapshot,
+      restoreSnapshot: (snapshot, expectedText) => {
+        const snap = snapshot as NotepadHistorySnapshot
+        if (!snap || snap.currentText !== expectedText) {
+          return false
+        }
+        history.restore(snap)
+        currentText = expectedText
+        return true
+      },
+    })
+
+    documentBridge.beginRun(runId, fileTxt)
+    const b1 = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'v0',
+      replace: 'v1',
+      runId,
+      targetPath: fileTxt,
+      operationId: 'new03-txt-1',
+    }) as { success: boolean; rollbackToken?: string }
+    const b2 = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'v1',
+      replace: 'v2',
+      runId,
+      targetPath: fileTxt,
+      operationId: 'new03-txt-2',
+    }) as { success: boolean; rollbackToken?: string }
+    assert.equal(b1.success, true)
+    assert.equal(b2.success, true)
+    assert.equal(currentText, 'v2')
+
+    const ledger = createExecutionLedger(runId)
+    recordLedgerEntry(ledger, {
+      path: fileTxt,
+      role: 'write_target',
+      status: 'applied',
+      rollbackToken: b1.rollbackToken,
+    })
+    recordLedgerEntry(ledger, {
+      path: fileTxt,
+      role: 'write_target',
+      status: 'applied',
+      rollbackToken: b2.rollbackToken,
+    })
+
+    const rb = await rollbackLedgerFile(ledger, fileTxt)
+    assert.equal(rb.success, true)
+    assert.equal(currentText, 'v1')
+    assert.equal(history.canRedo, false, 'rolled-back Batch 2 must not remain on Notepad redo stack')
+    const undoBatch1 = history.move(-1)
+    assert.equal(undoBatch1?.text, 'v0', 'Ctrl+Z in Notepad must undo Batch 1 to v0, not resurrect v2')
+
+    unsub()
+    documentBridge.setPlainTextHistoryAdapter(null)
+    documentBridge.endRun(runId)
+    documentBridge.clear()
+
+    const textEditorSource = readFileSync(
+      resolve(process.cwd(), 'src/lightweight-office/editors/TextEditor.tsx'),
+      'utf8',
+    )
+    assert.match(
+      textEditorSource,
+      /documentBridge\.setPlainTextHistoryAdapter\(/,
+      'TextEditor.tsx must register setPlainTextHistoryAdapter for history-preserving rollbacks',
+    )
+  }
+
+  // 5. Revision guard after manual user edit: both rollbackOperation(b1) and rollbackOperation(b2)
+  // return REVISION_CONFLICT and never overwrite manual user content.
+  {
+    const runId = 'new03-manual-edit-conflict'
+    const fileA = '/tmp/wae-new03/manual.md'
+    documentBridge.setPlainText('start', fileA, 'system')
+    documentBridge.beginRun(runId, fileA)
+
+    const b1 = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'start',
+      replace: 'batch1',
+      runId,
+      targetPath: fileA,
+      operationId: 'new03-m1',
+    }) as { success: boolean; rollbackToken?: string }
+    const b2 = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'batch1',
+      replace: 'batch2',
+      runId,
+      targetPath: fileA,
+      operationId: 'new03-m2',
+    }) as { success: boolean; rollbackToken?: string }
+
+    // User manually edits the document after Batch 2.
+    documentBridge.setPlainText('batch2 + user manual edit', fileA, 'user')
+
+    const rb1 = await documentBridge.rollbackOperation(b1.rollbackToken!)
+    assert.equal(rb1.success, false)
+    assert.equal(rb1.errorCode, 'REVISION_CONFLICT')
+    assert.equal(documentBridge.getState().plainText, 'batch2 + user manual edit')
+
+    const rb2 = await documentBridge.rollbackOperation(b2.rollbackToken!)
+    assert.equal(rb2.success, false)
+    assert.equal(rb2.errorCode, 'REVISION_CONFLICT')
+    assert.equal(documentBridge.getState().plainText, 'batch2 + user manual edit')
+
+    const ledger = createExecutionLedger(runId)
+    recordLedgerEntry(ledger, {
+      path: fileA,
+      role: 'write_target',
+      status: 'applied',
+      rollbackToken: b1.rollbackToken,
+    })
+    recordLedgerEntry(ledger, {
+      path: fileA,
+      role: 'write_target',
+      status: 'applied',
+      rollbackToken: b2.rollbackToken,
+    })
+    const rbLedger = await rollbackLedgerFile(ledger, fileA)
+    assert.equal(rbLedger.success, false)
+    assert.equal(rbLedger.errorCode, 'REVISION_CONFLICT')
+    assert.deepEqual(ledger.entries.map((e) => e.status), ['applied', 'applied'])
+    assert.equal(documentBridge.getState().plainText, 'batch2 + user manual edit')
+
+    documentBridge.endRun(runId)
+    documentBridge.clear()
+  }
+
+  // 6. Dual-channel token isolation after tab switch: bridge-rb-* / bridge-memory tokens
+  // are NEVER passed to restoreInactiveFile().
+  {
+    const runId = 'new03-tab-switch-isolation'
+    const fileA = '/tmp/wae-new03/tab-a.md'
+    const fileB = '/tmp/wae-new03/tab-b.md'
+    documentBridge.setPlainText('tab A init', fileA, 'system')
+    documentBridge.beginRun(runId, fileA)
+
+    const editA = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'init',
+      replace: 'edited',
+      runId,
+      targetPath: fileA,
+      operationId: 'new03-ts-1',
+    }) as { success: boolean; rollbackToken?: string }
+    assert.equal(editA.success, true)
+    assert.ok(editA.rollbackToken?.startsWith('bridge-rb-'))
+
+    const ledger = createExecutionLedger(runId)
+    recordLedgerEntry(ledger, {
+      path: fileA,
+      role: 'write_target',
+      status: 'applied',
+      rollbackToken: editA.rollbackToken,
+      rollbackKind: 'bridge-memory',
+    })
+    assert.equal(ledger.entries[0].rollbackKind, 'bridge-memory')
+
+    // Switch active tab away from fileA to fileB.
+    documentBridge.setPlainText('tab B init', fileB, 'system')
+
+    const inactiveRestoreCalls: Array<{ filePath: string; versionId: string }> = []
+    const rbSwitched = await rollbackLedgerFile(ledger, fileA, {
+      restoreInactiveFile: async (filePath, versionId) => {
+        inactiveRestoreCalls.push({ filePath, versionId })
+        return { success: true }
+      },
+    })
+    assert.equal(rbSwitched.success, false)
+    assert.equal(rbSwitched.errorCode, 'ACTIVE_TAB_REQUIRED_FOR_MEMORY_ROLLBACK')
+    assert.equal(
+      inactiveRestoreCalls.length,
+      0,
+      'bridge-rb-* memory token must NEVER be passed to restoreInactiveFile after tab switch',
+    )
+    assert.equal(ledger.entries[0].status, 'applied')
+
+    // Even if rollbackKind was mislabeled as disk-history, a bridge-rb-* prefix must still be blocked.
+    const mislabeledLedger = createExecutionLedger('new03-mislabeled')
+    recordLedgerEntry(mislabeledLedger, {
+      path: fileA,
+      role: 'write_target',
+      status: 'applied',
+      rollbackToken: editA.rollbackToken,
+      rollbackKind: 'disk-history',
+    })
+    const rbMislabeled = await rollbackLedgerFile(mislabeledLedger, fileA, {
+      restoreInactiveFile: async (filePath, versionId) => {
+        inactiveRestoreCalls.push({ filePath, versionId })
+        return { success: true }
+      },
+    })
+    assert.equal(rbMislabeled.success, false)
+    assert.equal(rbMislabeled.errorCode, 'ACTIVE_TAB_REQUIRED_FOR_MEMORY_ROLLBACK')
+    assert.equal(inactiveRestoreCalls.length, 0)
+
+    documentBridge.endRun(runId)
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +10044,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyLedgerLifoRevisionGuardAndDualChannelRollback()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

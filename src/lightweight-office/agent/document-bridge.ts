@@ -205,6 +205,10 @@ export type PlainTextLocateHandler = (target: {
   offset?: number
   searchText?: string
 }) => boolean
+export interface PlainTextHistoryAdapter {
+  captureSnapshot: () => unknown
+  restoreSnapshot: (snapshot: unknown, expectedText: string) => boolean
+}
 export interface CodeEditorAdapter {
   getValue: () => string
   getPosition: () => { lineNumber: number; column: number } | null
@@ -273,6 +277,7 @@ const wordDocumentModeListeners = new Set<WordDocumentModeListener>()
 const operationQueue = new LiveOperationQueue()
 let wordEditHandler: WordEditActionHandler | null = null
 let plainTextLocateHandler: PlainTextLocateHandler | null = null
+let plainTextHistoryAdapter: PlainTextHistoryAdapter | null = null
 let presentationTextProvider: PresentationTextProvider | null = null
 let lastWordViewingState = false
 
@@ -340,7 +345,16 @@ interface ActiveTabRollbackSnapshot {
   generation: number
   kind: 'text'
   plainText: string
+  preEditRevision: number
+  postEditRevision: number
+  runId?: string
+  codeEditor?: CodeEditorAdapter | null
   codeText?: string
+  codePosition?: { lineNumber: number; column: number } | null
+  codeVersionId?: number | null
+  codeHistorySnapshot?: unknown
+  codeAppliedSteps?: number
+  plainTextHistorySnapshot?: unknown
 }
 
 const runTargetBindings = new Map<string, Map<string, TargetBinding>>()
@@ -913,6 +927,10 @@ export const documentBridge = {
     plainTextLocateHandler = handler
   },
 
+  setPlainTextHistoryAdapter(adapter: PlainTextHistoryAdapter | null) {
+    plainTextHistoryAdapter = adapter
+  },
+
   emitEvent(
     type: DocumentEvent['type'],
     command: AgentEditCommand,
@@ -1200,6 +1218,7 @@ export const documentBridge = {
     state.plainText = ''
     wordEditHandler = null
     plainTextLocateHandler = null
+    plainTextHistoryAdapter = null
     notifyWordDocumentModeListeners()
   },
 
@@ -1254,66 +1273,214 @@ export const documentBridge = {
     return resolveBoundTarget(runId)
   },
 
-  rollbackOperation(rollbackToken: string): DocumentOperationResult {
-    const snapshot = rollbackSnapshots.get(rollbackToken)
-    if (!snapshot) {
-      return {
-        success: false,
-        changed: false,
-        errorCode: 'ROLLBACK_TOKEN_NOT_FOUND',
-        error: 'Rollback token not found or already consumed',
-      }
-    }
-    if (
-      snapshot.generation !== documentGeneration
-      || !snapshot.filePath
-      || !state.filePath
-      || !isSamePath(snapshot.filePath, state.filePath)
-    ) {
-      return {
-        success: false,
-        changed: false,
-        stale: true,
-        errorCode: 'STALE_DOCUMENT_TARGET',
-        error: 'STALE_DOCUMENT_TARGET',
-      }
-    }
-    rollbackSnapshots.delete(rollbackToken)
-    if (snapshot.kind === 'text') {
-      invokeWithSyncSuppression(() => {
-        if (state.codeEditor && snapshot.codeText !== undefined) {
-          const endLineNumber = Math.max(1, state.codeEditor.getLineCount())
-          const endColumn = Math.max(1, state.codeEditor.getLineMaxColumn(endLineNumber))
-          state.codeEditor.executeEdits('agent-rollback', [
-            {
-              range: { startLineNumber: 1, startColumn: 1, endLineNumber, endColumn },
-              text: snapshot.codeText,
-            },
-          ])
-          state.codeEditor.pushUndoStop?.()
+  rollbackOperation(rollbackToken: string): Promise<DocumentOperationResult> {
+    const operationId = `rollback:${rollbackToken}:${crypto.randomUUID()}`
+    return operationQueue.enqueue(
+      { operationId },
+      (): DocumentOperationResult => {
+        const snapshot = rollbackSnapshots.get(rollbackToken)
+        if (!snapshot) {
+          return {
+            success: false,
+            changed: false,
+            errorCode: 'ROLLBACK_TOKEN_NOT_FOUND',
+            error: 'Rollback token not found or already consumed',
+          }
         }
-        state.plainText = snapshot.plainText
-        notifyPlainTextListeners()
-      })
-      state.revision += 1
-      emitDocumentEvent('operation-undone', { action: 'replaceText' }, {
-        revision: state.revision,
-      })
-      emitDocumentEvent('revision-changed', { action: 'replaceText' }, {
-        revision: state.revision,
-      })
-      return {
-        success: true,
-        changed: true,
-        rolledBack: true,
-        revision: state.revision,
-      }
-    }
-    return {
-      success: false,
-      changed: false,
-      error: 'Unsupported rollback kind',
-    }
+        if (
+          snapshot.generation !== documentGeneration
+          || !snapshot.filePath
+          || !state.filePath
+          || !isSamePath(snapshot.filePath, state.filePath)
+        ) {
+          return {
+            success: false,
+            changed: false,
+            stale: true,
+            errorCode: 'STALE_DOCUMENT_TARGET',
+            error: 'STALE_DOCUMENT_TARGET',
+          }
+        }
+        if (state.revision !== snapshot.postEditRevision) {
+          const message = `Document revision conflict: expected ${snapshot.postEditRevision}, current ${state.revision}`
+          emitDocumentEvent(
+            'conflict',
+            {
+              action: 'replaceText',
+              operationId,
+              ...(snapshot.runId ? { runId: snapshot.runId } : {}),
+            },
+            {
+              baseRevision: snapshot.postEditRevision,
+              revision: state.revision,
+              message,
+            },
+          )
+          return {
+            success: false,
+            changed: false,
+            operationId,
+            revision: state.revision,
+            errorCode: 'REVISION_CONFLICT',
+            error: message,
+          }
+        }
+
+        rollbackSnapshots.delete(rollbackToken)
+        if (snapshot.kind === 'text') {
+          const previousRevision = snapshot.postEditRevision
+          const previousPreEditRevision = snapshot.preEditRevision
+          const previousAgentMutating = agentMutating
+          agentMutating = true
+          try {
+            invokeWithSyncSuppression(() => {
+              if (state.codeEditor && snapshot.codeText !== undefined) {
+                const editor = state.codeEditor
+                if (editor.getValue() !== snapshot.codeText) {
+                  let restoredViaUndo = false
+                  if (
+                    (!snapshot.codeEditor || editor === snapshot.codeEditor)
+                    && typeof editor.undo === 'function'
+                  ) {
+                    const maxUndoSteps = Math.max((snapshot.codeAppliedSteps ?? 1) + 4, 32)
+                    const hasVersionId = snapshot.codeVersionId !== null
+                      && snapshot.codeVersionId !== undefined
+                      && typeof editor.getAlternativeVersionId === 'function'
+                    for (let step = 0; step < maxUndoSteps; step += 1) {
+                      if (hasVersionId) {
+                        if (editor.getAlternativeVersionId!() === snapshot.codeVersionId) {
+                          break
+                        }
+                      } else if (editor.getValue() === snapshot.codeText) {
+                        break
+                      }
+                      const beforeVer = hasVersionId ? editor.getAlternativeVersionId!() : null
+                      const beforeVal = editor.getValue()
+                      editor.undo()
+                      const afterVer = hasVersionId ? editor.getAlternativeVersionId!() : null
+                      const afterVal = editor.getValue()
+                      if (afterVal === beforeVal && (!hasVersionId || afterVer === beforeVer)) {
+                        break
+                      }
+                    }
+                    const versionMatches = !hasVersionId
+                      || editor.getAlternativeVersionId!() === snapshot.codeVersionId
+                    if (editor.getValue() === snapshot.codeText && versionMatches) {
+                      restoredViaUndo = true
+                      if (typeof editor.truncateRedoToSnapshot === 'function') {
+                        try {
+                          const truncated = editor.truncateRedoToSnapshot(snapshot.codeHistorySnapshot)
+                          if (!truncated) {
+                            console.warn('[DocumentBridge] CodeEditor redo branch truncation returned false after rollbackOperation')
+                          }
+                        } catch (error) {
+                          console.warn('[DocumentBridge] CodeEditor redo branch truncation failed after rollbackOperation:', error)
+                        }
+                      }
+                      editor.pushUndoStop?.()
+                    } else {
+                      console.warn('[DocumentBridge] CodeEditor native undo rollback was incomplete; falling back to forward edit restoration')
+                    }
+                  }
+                  if (!restoredViaUndo) {
+                    const endLineNumber = Math.max(1, editor.getLineCount())
+                    const endColumn = Math.max(1, editor.getLineMaxColumn(endLineNumber))
+                    editor.executeEdits('agent-rollback', [
+                      {
+                        range: { startLineNumber: 1, startColumn: 1, endLineNumber, endColumn },
+                        text: snapshot.codeText,
+                      },
+                    ])
+                    editor.pushUndoStop?.()
+                  }
+                }
+                if (snapshot.codePosition) {
+                  editor.setPosition(snapshot.codePosition)
+                }
+              } else if (
+                plainTextHistoryAdapter
+                && snapshot.plainTextHistorySnapshot !== undefined
+              ) {
+                plainTextHistoryAdapter.restoreSnapshot(
+                  snapshot.plainTextHistorySnapshot,
+                  snapshot.plainText,
+                )
+              }
+              state.plainText = snapshot.plainText
+              notifyPlainTextListeners()
+            })
+          } finally {
+            agentMutating = previousAgentMutating
+          }
+
+          state.revision += 1
+
+          // Keep immediate predecessor rollback snapshots chainable in strict LIFO order
+          // when rolling back multiple consecutive batches without intervening edits.
+          for (const candidate of rollbackSnapshots.values()) {
+            if (
+              candidate.generation === snapshot.generation
+              && candidate.pathKey === snapshot.pathKey
+              && candidate.postEditRevision === previousPreEditRevision
+            ) {
+              candidate.postEditRevision = state.revision
+            }
+          }
+
+          // Synchronize boundTarget.baseRevision for active runs at the rolled-back revision
+          // so subsequent batches in the same run do not hit a false REVISION_CONFLICT.
+          for (const [boundRunId, targets] of runTargetBindings.entries()) {
+            if (operationQueue.isCancelled(boundRunId)) {
+              continue
+            }
+            const binding = targets.get(snapshot.pathKey)
+            if (
+              binding
+              && binding.generation === documentGeneration
+              && binding.baseRevision === previousRevision
+            ) {
+              binding.baseRevision = state.revision
+            }
+          }
+
+          emitDocumentEvent(
+            'operation-undone',
+            {
+              action: 'replaceText',
+              operationId,
+              ...(snapshot.runId ? { runId: snapshot.runId } : {}),
+            },
+            {
+              revision: state.revision,
+            },
+          )
+          emitDocumentEvent(
+            'revision-changed',
+            {
+              action: 'replaceText',
+              operationId,
+              ...(snapshot.runId ? { runId: snapshot.runId } : {}),
+            },
+            {
+              revision: state.revision,
+            },
+          )
+          return {
+            success: true,
+            changed: true,
+            rolledBack: true,
+            operationId,
+            revision: state.revision,
+          }
+        }
+        return {
+          success: false,
+          changed: false,
+          operationId,
+          error: 'Unsupported rollback kind',
+        }
+      },
+    )
   },
 
   endRun(runId: string): void {
@@ -1576,17 +1743,36 @@ export const documentBridge = {
         let appliedMutation = false
         let excelMutatedOrRolledBack = false
         const isMutatingOp = !isReadOnlyAction(operation.action)
-        const preEditSnapshot: ActiveTabRollbackSnapshot | null =
-          isMutatingOp && state.kind === 'text' && state.filePath !== null
+        let preEditSnapshot: ActiveTabRollbackSnapshot | null = null
+        if (isMutatingOp && state.kind === 'text' && state.filePath !== null) {
+          if (state.codeEditor) {
+            state.codeEditor.pushUndoStop?.()
+          }
+          const codeEditorFields = state.codeEditor
             ? {
-                filePath: state.filePath,
-                pathKey: targetBindingKey(state.filePath),
-                generation: documentGeneration,
-                kind: 'text',
-                plainText: state.plainText,
-                ...(state.codeEditor ? { codeText: state.codeEditor.getValue() } : {}),
+                codeEditor: state.codeEditor,
+                codeText: state.codeEditor.getValue(),
+                codePosition: state.codeEditor.getPosition(),
+                codeVersionId: state.codeEditor.getAlternativeVersionId?.() ?? null,
+                codeHistorySnapshot: state.codeEditor.captureHistorySnapshot?.() ?? null,
               }
-            : null
+            : {}
+          const plainTextHistoryFields = !state.codeEditor && plainTextHistoryAdapter
+            ? { plainTextHistorySnapshot: plainTextHistoryAdapter.captureSnapshot() }
+            : {}
+          preEditSnapshot = {
+            filePath: state.filePath,
+            pathKey: targetBindingKey(state.filePath),
+            generation: documentGeneration,
+            kind: 'text',
+            plainText: state.plainText,
+            preEditRevision: state.revision,
+            postEditRevision: state.revision,
+            ...(operation.runId ? { runId: operation.runId } : {}),
+            ...codeEditorFields,
+            ...plainTextHistoryFields,
+          }
+        }
         try {
           // A listener can switch tabs synchronously while handling preparation.
           if (!stillCurrent()) return stale()
@@ -1650,7 +1836,17 @@ export const documentBridge = {
             if (state.kind === 'word') {
               cachedWordStructureIndexCache?.invalidate(state.filePath ?? undefined)
             }
+            if (state.kind === 'text' && state.codeEditor) {
+              state.codeEditor.pushUndoStop?.()
+            }
             if (preEditSnapshot) {
+              preEditSnapshot.postEditRevision = state.revision
+              const appliedSteps = typeof normalized.appliedCount === 'number'
+                && Number.isInteger(normalized.appliedCount)
+                && normalized.appliedCount > 0
+                ? normalized.appliedCount
+                : 1
+              preEditSnapshot.codeAppliedSteps = appliedSteps
               rollbackToken = recordRollbackSnapshot(preEditSnapshot)
             }
           }
@@ -1671,7 +1867,7 @@ export const documentBridge = {
             ...normalized,
             operationId,
             revision: state.revision,
-            ...(rollbackToken ? { rollbackToken } : {}),
+            ...(rollbackToken ? { rollbackToken, rollbackKind: 'bridge-memory' as const } : {}),
           }
         } catch (error) {
           if (!isReadOnlyAction(operation.action) && state.kind === 'excel') {
