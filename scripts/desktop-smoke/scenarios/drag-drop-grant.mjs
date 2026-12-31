@@ -86,7 +86,9 @@ function resolveExecutable(explicitPath) {
     path.join(root, 'src-tauri', 'target', 'release', binaryName),
   ]
   for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate
+    if (existsSync(candidate)) {
+      return candidate
+    }
   }
   return null
 }
@@ -160,7 +162,9 @@ async function runBinaryRuntimeSmoke(executable) {
       maxBuffer: 8 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
-    if (result.error) throw result.error
+    if (result.error) {
+      throw result.error
+    }
     const report = JSON.parse(await readFile(reportPath, 'utf8'))
     if (result.status !== 0 || report.ok !== true) {
       throw new Error(
