@@ -432,12 +432,96 @@ async function runPureImageClipboardFeedbackRegression() {
   console.log('PASS  pure image/png clipboard emits explicit status feedback without falling back to stale copy')
 }
 
+async function runCopyPasteFormulaOverwriteCalcChainRegression() {
+  const variants: Array<{ label: string; core: typeof coreEsm }> = [
+    { label: 'ESM', core: coreEsm },
+    { label: 'CJS', core: coreCjs },
+  ]
+  for (const { label, core } of variants) {
+    const ctx = core.defaultContext(undefined as never)
+    ctx.formulaCache = new core.FormulaCache()
+    ctx.currentSheetId = 'sheet-paste-calc'
+    ctx.allowEdit = true
+    ctx.luckysheetCellUpdate = []
+    ctx.groupValuesRefreshData = []
+    ctx.config = {}
+    const data = makeGrid(8, 4) as Sheet['data']
+    const calcChain: NonNullable<Sheet['calcChain']> = []
+    for (let r = 0; r < 5; r += 1) {
+      const val = (r + 1) * 10
+      data![r][0] = { v: val, m: String(val), ct: { fa: 'General', t: 'n' } }
+      data![r][1] = { v: val * 2, m: String(val * 2), f: `=A${r + 1}*2`, ct: { fa: 'General', t: 'n' } }
+      calcChain.push({ r, c: 1, id: 'sheet-paste-calc', func: [true, val * 2, `=A${r + 1}*2`] })
+    }
+    data![0][2] = { v: 11, m: '11', f: '=A1+1', ct: { fa: 'General', t: 'n' } }
+    calcChain.push({ r: 0, c: 2, id: 'sheet-paste-calc', func: [true, 11, '=A1+1'] })
+
+    const sheet: Sheet = {
+      id: 'sheet-paste-calc',
+      name: 'Sheet1',
+      order: 0,
+      row: 8,
+      column: 4,
+      data,
+      config: {},
+      calcChain,
+    }
+    ctx.luckysheetfile = [sheet]
+    core.setFormulaCellInfoMap(ctx, sheet.calcChain!, data!)
+    assert.equal(sheet.calcChain!.length, 6)
+
+    // Internal copy A1:A5 (pure values) -> paste over B1:B5 (formulas)
+    const copyRange = [{ row: [0, 4], column: [0, 0] }]
+    ctx.luckysheet_copy_save = {
+      dataSheetId: 'sheet-paste-calc',
+      copyRange,
+      RowlChange: false,
+      HasMC: false,
+    }
+    ctx.luckysheet_paste_iscut = false
+    ctx.iscopyself = true
+    ctx.luckysheet_select_save = [{ row: [0, 0], column: [1, 1], row_focus: 0, column_focus: 1 }]
+    core.selectionCache.isPasteAction = true
+    core.handlePaste(ctx, makePasteEvent('10\n20\n30\n40\n50'))
+
+    const col1CalcEntries = (sheet.calcChain ?? []).filter((entry) => entry.c === 1)
+    assert.equal(
+      col1CalcEntries.length,
+      0,
+      `${label}: pure-value paste over B1:B5 must leave 0 calcChain entries in column 1`,
+    )
+    assert.equal(
+      sheet.calcChain?.length,
+      1,
+      `${label}: only untouched formula C1 should remain in calcChain`,
+    )
+    for (let r = 0; r < 5; r += 1) {
+      assert.equal(data![r][1]?.v, (r + 1) * 10, `${label}: B${r + 1} should hold pasted value`)
+      assert.equal(data![r][1]?.f, undefined, `${label}: B${r + 1} should no longer hold formula`)
+      assert.equal(
+        ctx.formulaCache.formulaCellInfoMap?.[`r${r}c1isheet-paste-calc`],
+        undefined,
+        `${label}: B${r + 1} must be removed from formulaCellInfoMap`,
+      )
+    }
+
+    // Editing upstream A1=99 must update C1 to 100 and leave overwritten B1 at 10
+    core.setCellValue(ctx, 0, 0, data!, { v: 99, m: '99', ct: { fa: 'General', t: 'n' } })
+    core.execFunctionGroup(ctx, 0, 0, 99, 'sheet-paste-calc', data!)
+    core.groupValuesRefresh(ctx)
+    assert.equal(data![0][1]?.v, 10, `${label}: overwritten B1 must remain static value 10`)
+    assert.equal(data![0][2]?.v, 100, `${label}: untouched formula C1 must recalculate to 100`)
+  }
+  console.log('PASS  pasteHandlerOfCopyPaste pure-value overwrite removes overwritten formulas from calcChain')
+}
+
   console.log('PASS  TSV paste type parsing & apostrophe stripping round-trip cleanly through XLSX')
 
   await runHtmlStyleTrailingNewlineRegression()
   await runTdRuleWithoutVerticalAlignRegression()
   await runRowspanOverflowRegression()
   await runPureImageClipboardFeedbackRegression()
+  await runCopyPasteFormulaOverwriteCalcChainRegression()
 }
 
 main().catch((err) => {

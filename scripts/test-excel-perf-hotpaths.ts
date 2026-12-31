@@ -5,6 +5,7 @@ import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
+import { applyPatches, enablePatches, produce, produceWithPatches } from 'immer'
 import {
   applyExcelFontColorToSelection,
   excelSelectionUsesFontColor,
@@ -1523,6 +1524,124 @@ test('@fortune-sheet/react Sheet reuses Canvas instance via tableCanvasRef acros
     assert.match(src, /tableCanvas\.sheetCtx = context;/)
   }
 })
+
+enablePatches()
+for (const [label, core] of [
+  ['ESM', coreEsm],
+  ['CJS', coreCjs as typeof coreEsm],
+] as const) {
+  test(`@fortune-sheet/core (${label}) F=4000 single-formula Undo updates formula cache incrementally and keeps reverseDepIndex hot`, () => {
+    const formulaCount = 4000
+    const sheetId = 'sheet-undo-4000'
+    const data: coreEsm.CellMatrix = Array.from({ length: formulaCount }, (_, r) => [
+      { v: r + 1, m: String(r + 1), ct: { fa: 'General', t: 'n' } },
+      { v: (r + 1) * 2, m: String((r + 1) * 2), f: `=A${r + 1}*2`, ct: { fa: 'General', t: 'n' } },
+      null,
+    ])
+    const calcChain = Array.from({ length: formulaCount }, (_, r) => ({
+      r,
+      c: 1,
+      id: sheetId,
+      func: [true, (r + 1) * 2, `=A${r + 1}*2`],
+    }))
+    const sheet: coreEsm.Sheet = {
+      id: sheetId,
+      name: 'Sheet1',
+      status: 1,
+      order: 0,
+      row: formulaCount,
+      column: 3,
+      data,
+      calcChain,
+      config: {},
+    }
+    let ctx: coreEsm.Context = core.defaultContext({} as Parameters<typeof coreEsm.defaultContext>[0])
+    ctx.formulaCache = new core.FormulaCache()
+    ctx.currentSheetId = sheetId
+    ctx.allowEdit = true
+    ctx.luckysheetfile = [sheet]
+    ctx.config = sheet.config ?? {}
+    ctx.groupValuesRefreshData = []
+    core.setFormulaCellInfoMap(ctx, sheet.calcChain!, data)
+
+    // Warm up reverseDepIndex with a single-cell edit (through Immer produce, matching real session state)
+    ctx = produce(ctx, (draft) => {
+      const d = draft.luckysheetfile[0].data!
+      core.setCellValue(draft, 0, 0, d, { v: 11, m: '11', ct: { fa: 'General', t: 'n' } })
+      core.execFunctionGroup(draft, 0, 0, 11, sheetId, d)
+      core.groupValuesRefresh(draft)
+    })
+    const cacheWithReverseDep = ctx.formulaCache as coreEsm.FormulaCache & { reverseDepIndex?: unknown }
+    const warmReverseDepIndex = cacheWithReverseDep.reverseDepIndex
+    assert.ok(warmReverseDepIndex != null, `${label}: reverseDepIndex must be warm after initial edit`)
+    assert.equal(ctx.luckysheetfile[0].data?.[0]?.[1]?.v, 22)
+
+    // Add 1 formula at C1 (=A1*3) inside Immer produceWithPatches
+    const [afterAdd, patches, inversePatches] = produceWithPatches(ctx, (draft) => {
+      core.updateCell(draft, 0, 2, undefined, '=A1*3')
+    })
+    ctx = afterAdd
+    const c1Key = `r0c2i${sheetId}`
+    assert.equal(ctx.luckysheetfile[0].calcChain?.length, 4001, `${label}: calcChain should grow to 4001`)
+    assert.equal(ctx.luckysheetfile[0].data?.[0]?.[2]?.v, 33, `${label}: C1 should evaluate to 33`)
+    assert.ok(ctx.formulaCache.formulaCellInfoMap?.[c1Key], `${label}: C1 should be in formulaCellInfoMap`)
+
+    // Undo the single-formula addition and measure Undo + next single-cell edit
+    const tUndoStart = performance.now()
+    ctx = applyPatches(ctx, inversePatches)
+    const tCacheStart = performance.now()
+    ctx.formulaCache.updateFormulaCache(ctx, { patches, inversePatches }, 'undo')
+    const cacheSyncMs = performance.now() - tCacheStart
+    const undoMs = performance.now() - tUndoStart
+
+    const afterUndoCache = ctx.formulaCache as coreEsm.FormulaCache & { reverseDepIndex?: unknown }
+    assert.equal(
+      afterUndoCache.reverseDepIndex,
+      warmReverseDepIndex,
+      `${label}: Undo of 1 formula must keep reverseDepIndex hot without wiping it`,
+    )
+    assert.equal(ctx.luckysheetfile[0].calcChain?.length, 4000, `${label}: Undo should restore calcChain length 4000`)
+    assert.equal(
+      Object.keys(ctx.formulaCache.formulaCellInfoMap ?? {}).length,
+      4000,
+      `${label}: Undo should remove only the 1 added formula node`,
+    )
+    assert.equal(ctx.formulaCache.formulaCellInfoMap?.[c1Key], undefined, `${label}: C1 node must be evicted`)
+
+    const tEditStart = performance.now()
+    ctx = produce(ctx, (draft) => {
+      const curData = draft.luckysheetfile[0].data!
+      core.setCellValue(draft, 0, 0, curData, { v: 12, m: '12', ct: { fa: 'General', t: 'n' } })
+      core.execFunctionGroup(draft, 0, 0, 12, sheetId, curData)
+      core.groupValuesRefresh(draft)
+    })
+    const nextEditMs = performance.now() - tEditStart
+
+    assert.equal(ctx.luckysheetfile[0].data?.[0]?.[1]?.v, 24, `${label}: B1 should recalculate to 24`)
+    assert.equal(ctx.luckysheetfile[0].data?.[0]?.[2], null, `${label}: undone C1 must remain null`)
+    const afterEditCache = ctx.formulaCache as coreEsm.FormulaCache & { reverseDepIndex?: unknown }
+    assert.equal(
+      afterEditCache.reverseDepIndex,
+      warmReverseDepIndex,
+      `${label}: next edit must reuse hot reverseDepIndex`,
+    )
+
+    const totalMs = undoMs + nextEditMs
+    console.log(
+      `  [perf] (${label}) F=4000 single-formula undo=${undoMs.toFixed(2)}ms (cacheSync=${cacheSyncMs.toFixed(2)}ms) + nextEdit=${nextEditMs.toFixed(2)}ms (total=${totalMs.toFixed(2)}ms)`,
+    )
+    const defaultFactor = Number(process.env.WAE_STRUCTURAL_CONCURRENCY || '1') > 1 ? 2.5 : 1
+    const budgetFactor = Math.max(1, Number(process.env.WAE_PERF_BUDGET_FACTOR || String(defaultFactor)))
+    assert.ok(
+      cacheSyncMs < 10 * budgetFactor,
+      `${label}: updateFormulaCache incremental undo took ${cacheSyncMs.toFixed(2)}ms (expected < ${(10 * budgetFactor).toFixed(1)}ms)`,
+    )
+    assert.ok(
+      totalMs < 50 * budgetFactor,
+      `${label}: single-formula Undo + next edit took ${totalMs.toFixed(2)}ms (expected < ${(50 * budgetFactor).toFixed(1)}ms)`,
+    )
+  })
+}
 
 if (process.exitCode) {
   console.error(`\n${passed} passed before failure`)
