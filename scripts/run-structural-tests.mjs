@@ -178,6 +178,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-annotation-relative-rotation.ts',
   'test-pdf-annotation-text-rotation-dom.mjs',
   'test-pdf-appearance-wrap.ts',
+  'test-pdf-body-edit-gate-and-bounds.ts',
   'test-pdf-bridge-reregister-rollback.ts',
   'test-pdf-concurrent-save-dirty-sync.ts',
   'test-pdf-edited-text-search-select.ts',

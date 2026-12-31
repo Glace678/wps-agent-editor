@@ -25,6 +25,11 @@ import {
   type PdfTextMatchRange,
 } from '../agent/virtual-batch-state'
 import { MuPdfClientError, type MuPdfWorkerClient } from '../pdf/mupdf-client'
+import {
+  expandBodyReplacementBounds,
+  isEditablePdfBodyParagraph,
+  shouldComputeBodyLetterSpacing,
+} from '../pdf/pdf-body-edit'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
 import type {
   PdfAuxFontPayload,
@@ -1537,6 +1542,9 @@ export function createPdfBridgeAdapter(
         }
         const pageDraftRects = collectActiveDraftRectsForPage(ctx.bodyDraftsRef?.current, pageIndex)
         for (const paragraph of layer.paragraphs) {
+          if (!isEditablePdfBodyParagraph(paragraph)) {
+            continue
+          }
           bodyParagraphs.push({
             pageIndex,
             text: paragraph.text,
@@ -1603,6 +1611,7 @@ export function createPdfBridgeAdapter(
 
         const pageCount = ctx.pagesRef.current.length
         let skippedDraftMatches = 0
+        let skippedUnsupportedMatches = 0
         for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
           const layer = await loadTextLayerForBridge(
             client,
@@ -1614,6 +1623,24 @@ export function createPdfBridgeAdapter(
           }
           const pageDraftRects = collectActiveDraftRectsForPage(ctx.bodyDraftsRef?.current, pageIndex)
           for (const paragraph of layer.paragraphs) {
+            if (!isEditablePdfBodyParagraph(paragraph)) {
+              if (blockFilter === undefined) {
+                const ranges = findPdfTextMatches(paragraph.text, search)
+                if (ranges.length > 0) {
+                  const unsupportedMatches = filterPdfCandidatesByAnchors(
+                    ranges.map((range) => ({
+                      sourceText: paragraph.text,
+                      start: range.start,
+                      end: range.end,
+                    })),
+                    options?.before,
+                    options?.after,
+                  )
+                  skippedUnsupportedMatches += unsupportedMatches.length
+                }
+              }
+              continue
+            }
             blockIndex += 1
             if (blockFilter !== undefined && blockIndex !== blockFilter) continue
             const ranges = findPdfTextMatches(paragraph.text, search)
@@ -1641,6 +1668,7 @@ export function createPdfBridgeAdapter(
           all,
           occurrence: options?.occurrence,
           skippedDraftMatches,
+          skippedUnsupportedMatches,
         })
         if (!selection.ok) {
           if (selection.error === 'ACTIVE_DRAFT_CONFLICT') {
@@ -1650,6 +1678,16 @@ export function createPdfBridgeAdapter(
               replaced: 0,
               error: 'ACTIVE_DRAFT_CONFLICT',
               skippedDraftMatches: selection.skippedDraftMatches,
+            }
+          }
+          if (selection.error === 'UNSUPPORTED_ROTATED_OR_VERTICAL_TEXT') {
+            return {
+              success: false,
+              changed: false,
+              replaced: 0,
+              error: 'UNSUPPORTED_ROTATED_OR_VERTICAL_TEXT',
+              errorCode: 'UNSUPPORTED_ROTATED_OR_VERTICAL_TEXT',
+              skippedUnsupportedMatches: selection.skippedUnsupportedMatches,
             }
           }
           if (selection.error === 'OCCURRENCE_OUT_OF_RANGE') {
@@ -1752,6 +1790,7 @@ export function createPdfBridgeAdapter(
             width: line.width,
             height: line.height,
           }))
+          const nextLines = step.next.replaceAll('\r\n', '\n').split('\n')
           const remappedLineSpans = remapPdfLineSpans(paragraph.text, paragraph.lineSpans, step.ranges, replace)
           const record: PdfTextAnnotationRecord = {
             id: crypto.randomUUID(),
@@ -1764,7 +1803,7 @@ export function createPdfBridgeAdapter(
             baseline: paragraph.baseline,
             lineHeight: paragraph.lineHeight,
             firstLineIndent: paragraph.firstLineIndent,
-            paragraph: paragraph.lines.length > 1,
+            paragraph: paragraph.lines.length > 1 || nextLines.length > 1,
             align: paragraph.align ?? 'left',
             ...(remappedLineSpans ? { lineSpans: remappedLineSpans } : {}),
             fontMono: paragraph.fontMono,
@@ -1773,8 +1812,18 @@ export function createPdfBridgeAdapter(
           }
           const pageInfo = ctx.pagesRef.current[pageIndex]
           if (pageInfo) {
-            const tracked = computeBodyLetterSpacingPt(record, paragraph.lines, pageInfo.width)
-            if (tracked !== undefined) record.letterSpacingPt = tracked
+            const expanded = expandBodyReplacementBounds(canonicalRect, record, nextLines, pageInfo)
+            record.rect = expanded.rect
+            if (expanded.wrappedOverflow) {
+              record.paragraph = true
+            }
+            const boundsExpanded = expanded.expandedWidth || expanded.expandedHeight
+            if (shouldComputeBodyLetterSpacing(paragraph, nextLines, boundsExpanded)) {
+              const tracked = computeBodyLetterSpacingPt(record, paragraph.lines, pageInfo.width)
+              if (tracked !== undefined) {
+                record.letterSpacingPt = tracked
+              }
+            }
           }
           return { canonicalRect, redactionRects, record }
         }

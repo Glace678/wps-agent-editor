@@ -1,6 +1,7 @@
 import { RefreshCw, Trash2 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import type { PdfNormalizedRect, PdfPageImage, PdfRotation, PdfTextLine, PdfTextParagraph } from '../pdf/mupdf-protocol'
+import { isEditablePdfBodyParagraph } from '../pdf/pdf-body-edit'
 import { pdfCanonicalToViewRect } from '../pdf/pdf-coordinates'
 import type { PdfPageSearchMatch } from '../pdf/pdf-search'
 
@@ -307,9 +308,7 @@ export function PdfBodyEditLayer({ pageIndex, paragraphs, textEntryVisible, inte
         .map((paragraph, paragraphIndex) => ({ paragraph, paragraphIndex }))
         .filter(({ paragraph }) => (
           textEntryVisible(paragraph)
-          && !paragraph.vertical
-          && paragraph.angle !== 90
-          && paragraph.angle !== 270
+          && isEditablePdfBodyParagraph(paragraph)
         ))
         .map(({ paragraph, paragraphIndex }) => (
         <button
