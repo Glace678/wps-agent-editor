@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   LOGO_LIMITS,
   readBitmapDimensions,
@@ -125,6 +126,53 @@ try {
   assert.ok(result.issues.some((msg) => msg.includes('total provider logo size')))
 } finally {
   fs.rmSync(tempDir, { recursive: true, force: true })
+}
+
+// 4. Bidirectional contrast tone metadata must only reference built-in logo assets,
+//    and ProviderLogo.tsx must preserve isolated <img> rendering with contrast plates.
+{
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const assetDir = path.join(repoRoot, 'src', 'assets', 'provider-logos')
+  const builtinIds = new Set(
+    fs.readdirSync(assetDir)
+      .filter((file) => /\.(?:svg|png|ico|webp|avif)$/i.test(file))
+      .map((file) => file.replace(/\.[^.]+$/, '')),
+  )
+
+  const providerLogosSource = fs.readFileSync(
+    path.join(repoRoot, 'src', 'lib', 'provider-logos.ts'),
+    'utf8',
+  )
+
+  function extractIdList(constName) {
+    const pattern = new RegExp(`const\\s+${constName}\\s*:\\s*ReadonlyArray<string>\\s*=\\s*\\[([\\s\\S]*?)\\]`)
+    const match = providerLogosSource.match(pattern)
+    assert.ok(match, `expected ${constName} array in src/lib/provider-logos.ts`)
+    return [...match[1].matchAll(/'([^']+)'/g)].map((entry) => entry[1])
+  }
+
+  const lightSurfaceIds = extractIdList('LIGHT_SURFACE_LOGO_IDS')
+  const neutralSurfaceIds = extractIdList('NEUTRAL_SURFACE_LOGO_IDS')
+  const darkSurfaceIds = extractIdList('DARK_SURFACE_LOGO_IDS')
+  const allContrastIds = [...lightSurfaceIds, ...neutralSurfaceIds, ...darkSurfaceIds]
+
+  assert.equal(allContrastIds.length, 20, 'expected exactly 20 contrast-adapted provider logo IDs')
+  assert.equal(new Set(allContrastIds).size, allContrastIds.length, 'contrast logo IDs must not contain duplicates')
+  for (const id of allContrastIds) {
+    assert.ok(builtinIds.has(id), `contrast logo id ${JSON.stringify(id)} must exist in builtin provider logo assets`)
+  }
+  assert.ok(darkSurfaceIds.includes('llmgateway'), 'llmgateway must use dark-surface backing in light mode')
+  assert.ok(neutralSurfaceIds.includes('llmtr'), 'llmtr must use neutral-surface backing for dark/light SVG media query')
+
+  const componentSource = fs.readFileSync(
+    path.join(repoRoot, 'src', 'components', 'agent', 'ProviderLogo.tsx'),
+    'utf8',
+  )
+  assert.ok(!/dangerouslySetInnerHTML/.test(componentSource), 'ProviderLogo.tsx must not inject inline SVG markup')
+  assert.ok(/<img\b[\s\S]*?src=\{asset\.url\}/.test(componentSource), 'ProviderLogo.tsx must render isolated <img src={asset.url} />')
+  assert.ok(componentSource.includes('dark:bg-white/90 dark:p-[2px]'), 'ProviderLogo.tsx must apply light-surface plate in dark mode')
+  assert.ok(componentSource.includes('bg-slate-900/90 p-[2px] dark:bg-transparent dark:p-0'), 'ProviderLogo.tsx must apply dark-surface plate in light mode')
+  assert.ok(componentSource.includes('dark:bg-slate-500 dark:p-[2px]'), 'ProviderLogo.tsx must apply neutral-surface plate in dark mode')
 }
 
 console.log('PASS provider-logos-gate checks')
