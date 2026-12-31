@@ -27,18 +27,36 @@ const origLoad = Module._load
 const realAssert = origLoad.call(Module, 'node:assert', null, false)
 const realStrict = origLoad.call(Module, 'node:assert/strict', null, false)
 
-let cjsAssertionCount = 0
+const ASSERT_STATE_SYMBOL = Symbol.for('wae.structuralAssertState')
+
+export function getStructuralAssertState() {
+  let state = globalThis[ASSERT_STATE_SYMBOL]
+  if (!state) {
+    state = { count: 0, pooled: false, exitHookRegistered: false }
+    Object.defineProperty(globalThis, ASSERT_STATE_SYMBOL, {
+      value: state,
+      configurable: true,
+      writable: false,
+      enumerable: false,
+    })
+  }
+  return state
+}
+
+const assertState = getStructuralAssertState()
+assertState.realAssert = realAssert
+assertState.realStrict = realStrict
 
 function wrapAssertionCall(fn) {
   return function wrapped(...args) {
-    cjsAssertionCount++
+    assertState.count += 1
     return fn.apply(this, args)
   }
 }
 
 function wrapNamespace(real) {
   const wrapped = function assertFn(value, message) {
-    cjsAssertionCount++
+    assertState.count += 1
     return real(value, message)
   }
   for (const key of Object.keys(real)) {
@@ -66,8 +84,11 @@ Module._load = function patchedLoad(request, parent, isMain) {
   return origLoad.call(this, request, parent, isMain)
 }
 
-process.on('exit', () => {
-  if (cjsAssertionCount > 0) {
-    console.log(`STRUCTURAL_OK: ${cjsAssertionCount} assertions`)
-  }
-})
+if (!assertState.exitHookRegistered) {
+  assertState.exitHookRegistered = true
+  process.on('exit', () => {
+    if (!assertState.pooled && assertState.count > 0) {
+      console.log(`STRUCTURAL_OK: ${assertState.count} assertions`)
+    }
+  })
+}

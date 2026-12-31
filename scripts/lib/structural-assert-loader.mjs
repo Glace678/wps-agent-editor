@@ -41,19 +41,28 @@ function buildSource(url) {
   return `
 import { createRequire } from 'node:module'
 const require = createRequire(${JSON.stringify(new URL('package.json', rootUrl).href)})
-const realDefault = require(${strict ? "'node:assert/strict'" : "'node:assert'"})
-const realStrict = require('node:assert/strict')
-
-let assertionCount = 0
+const STATE_SYM = Symbol.for('wae.structuralAssertState')
+let assertState = globalThis[STATE_SYM]
+if (!assertState) {
+  assertState = { count: 0, pooled: false, exitHookRegistered: false }
+  Object.defineProperty(globalThis, STATE_SYM, {
+    value: assertState,
+    configurable: true,
+    writable: false,
+    enumerable: false,
+  })
+}
+const realDefault = ${strict ? "assertState.realStrict ?? require('node:assert/strict')" : "assertState.realAssert ?? require('node:assert')"}
+const realStrict = assertState.realStrict ?? require('node:assert/strict')
 function wrapMethod(fn) {
   return function wrappedMethod(...args) {
-    assertionCount += 1
+    assertState.count += 1
     return Reflect.apply(fn, this, args)
   }
 }
 function wrapAssert(real) {
   function wrapped(value, message) {
-    assertionCount += 1
+    assertState.count += 1
     return real(value, message)
   }
   for (const key of Reflect.ownKeys(real)) {
@@ -76,11 +85,14 @@ count.ok = count
 countStrict.strict = countStrict
 countStrict.ok = countStrict
 
-process.on('exit', () => {
-  if (assertionCount > 0) {
-    console.log('STRUCTURAL_OK: ' + assertionCount + ' assertions')
-  }
-})
+if (!assertState.exitHookRegistered) {
+  assertState.exitHookRegistered = true
+  process.on('exit', () => {
+    if (!assertState.pooled && assertState.count > 0) {
+      console.log('STRUCTURAL_OK: ' + assertState.count + ' assertions')
+    }
+  })
+}
 
 ${strict ? 'export default countStrict' : 'export default count'}
 `

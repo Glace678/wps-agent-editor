@@ -6,6 +6,7 @@
 // gets the assertion-count loader (scripts/lib/structural-assert-loader.mjs),
 // and a missing/zero STRUCTURAL_OK marker fails here even on exit code 0.
 import { spawn } from 'node:child_process'
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -17,24 +18,60 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const assertRegister = pathToFileURL(
   path.join(root, 'scripts', 'lib', 'structural-assert-register.mjs'),
 ).href
+const workerEntryPath = path.join(root, 'scripts', 'lib', 'structural-worker.mjs')
 
 export const WORKER_MEMORY_BUDGET_BYTES = 512 * 1024 * 1024
 export const DEFAULT_TIMEOUT_MS = 120_000
 const ASSERTION_MARKER_RE = /STRUCTURAL_OK: (\d+) assertions/
 
+// Static patterns that indicate a test script mutates process-wide loader
+// hooks, installs React DevTools hooks before React loads, imports
+// child_process to spawn subprocesses, registers process-level event
+// listeners, or mounts live React DOM trees (which mutate module-level
+// Zustand stores, Radix portals, and global DOM/document listeners) — all of
+// which require a dedicated isolated Node process rather than a long-lived
+// worker.
+const ISOLATION_HAZARD_RE = /(?:\._load\b|\._resolveFilename\b|\._extensions\b|\bregisterHooks\b|\bmodule\.register\b|__REACT_DEVTOOLS_GLOBAL_HOOK__|['"](?:node:)?child_process['"]|\bprocess\.(?:on|once|addListener)\s*\(|['"]react-dom\/client['"]|\bcreateRoot\s*\()/
+
+// Explicit isolation allowlist for scripts with cross-script module-level
+// singleton or global state dependencies verified by order-permutation tests.
+export const ISOLATED_TESTS = new Set([
+  'test-agent-chat-keystroke-isolation.ts',
+  'test-notepad-clipboard-paste.ts',
+  'test-notepad-sanitization.ts',
+  'test-pdf-worker-lifecycle.ts',
+  'test-presentation-lazy-open-and-zip-cache.ts',
+  'test-reload-cancel-lifecycle.ts',
+  'test-structural-runner.mjs',
+  'test-word-alternate-view-sanitize.ts',
+])
+
 // Longest-running scripts dispatched first to reduce tail idle time across
 // the worker pool. Remaining scripts keep their original STRUCTURAL_TESTS order.
 export const PRIORITY_SLOW_TESTS = [
+  'test-pdf-save-undo.ts',
+  'test-pdf-find-search.ts',
+  'test-pdf-merge-extract-fidelity.ts',
+  'test-text-editor-shell-menu-actions.mjs',
+  'test-agent-chat-history-perf.ts',
+  'test-provider-settings-perf.ts',
+  'test-pdf-rotation-visibility-and-find.ts',
+  'test-pdf-text-tool-layer-passthrough.ts',
+  'test-pdf-multipage-selection.ts',
+  'test-notepad-clipboard-paste.ts',
+  'test-native-dialogs.ts',
+  'test-pdf-edited-text-search-select.ts',
+  'test-excel-print-controller.ts',
+  'test-pdf-outline-and-links.ts',
+  'test-file-tree-hover-windowing.mjs',
+  'test-pdf-viewer-escape-undo.ts',
+  'test-modal-dialog-focus.mjs',
+  'test-editor-state-regressions.mjs',
+  'test-excel-features-roundtrip.ts',
+  'test-xlsx-import-bounds.ts',
   'test-editor-save-conflict.mjs',
   'test-bidirectional-dirty-state.mjs',
   'test-agent-model-picker-search.ts',
-  'test-editor-state-regressions.mjs',
-  'test-pdf-save-undo.ts',
-  'test-excel-features-roundtrip.ts',
-  'test-provider-settings-perf.ts',
-  'test-text-editor-shell-menu-actions.mjs',
-  'test-pdf-find-search.ts',
-  'test-xlsx-import-bounds.ts',
 ]
 
 export const STRUCTURAL_TESTS = [
@@ -406,6 +443,48 @@ export function parseAssertionCount(stdout) {
   return marker ? Number(marker[1]) : 0
 }
 
+export function resolveCompileCacheDir(baseEnv = process.env, projectRoot = root, nodeVersion = process.version) {
+  if (baseEnv?.WAE_DISABLE_COMPILE_CACHE === '1') {
+    return null
+  }
+  const existing = baseEnv?.NODE_COMPILE_CACHE
+  if (typeof existing === 'string' && existing.trim().length > 0) {
+    return existing.trim()
+  }
+  return path.join(projectRoot, 'node_modules', '.cache', 'structural-compile-cache', nodeVersion)
+}
+
+export function buildWorkerEnv({
+  baseEnv = process.env,
+  concurrency,
+  projectRoot = root,
+} = {}) {
+  const nextEnv = {
+    ...baseEnv,
+    TSX_TSCONFIG_PATH: path.join(projectRoot, 'tsconfig.web.json'),
+  }
+  if (concurrency !== undefined) {
+    nextEnv.WAE_STRUCTURAL_CONCURRENCY = String(concurrency)
+  }
+  const cacheDir = resolveCompileCacheDir(baseEnv, projectRoot)
+  if (cacheDir) {
+    nextEnv.NODE_COMPILE_CACHE = cacheDir
+  }
+  return nextEnv
+}
+
+export function requiresIsolatedProcess(scriptPath, name, isolatedSet = ISOLATED_TESTS) {
+  if (isolatedSet.has(name)) {
+    return true
+  }
+  try {
+    const source = fs.readFileSync(scriptPath, 'utf8')
+    return ISOLATION_HAZARD_RE.test(source)
+  } catch {
+    return true
+  }
+}
+
 export function buildNodeArgs(scriptPath, usesTsx) {
   // TS scripts: tsx must be registered BEFORE the assertion counter so the
   // counter's resolve hook stays outermost (multiple --import flags register
@@ -415,12 +494,63 @@ export function buildNodeArgs(scriptPath, usesTsx) {
     : ['--import', assertRegister, scriptPath]
 }
 
+export function buildLongLivedWorkerArgs() {
+  return ['--import', 'tsx', '--import', assertRegister, workerEntryPath]
+}
+
+function classifyOutcome({
+  name,
+  exitCode,
+  signal,
+  timedOut,
+  spawnError,
+  stdout,
+  stderr,
+  assertionCount,
+  timeoutMs,
+  durationMs,
+  mode,
+  rssBytes,
+}) {
+  let passed = false
+  let reason = null
+
+  if (spawnError) {
+    reason = `spawn error: ${spawnError.message}`
+  } else if (timedOut) {
+    reason = `timed out after ${timeoutMs}ms (SIGKILL)`
+  } else if (signal) {
+    reason = `terminated by signal ${signal}`
+  } else if (exitCode !== 0) {
+    reason = `exit ${exitCode}`
+  } else if (assertionCount > 0) {
+    passed = true
+  } else {
+    reason = 'no executed assertions detected (missing STRUCTURAL_OK marker)'
+  }
+
+  return {
+    name,
+    passed,
+    assertionCount,
+    exitCode,
+    signal,
+    timedOut,
+    reason,
+    stdout,
+    stderr,
+    durationMs,
+    mode,
+    rssBytes,
+  }
+}
+
 export function runSingleStructuralTest({
   name,
   scriptPath,
   usesTsx,
   cwd = root,
-  env = { ...process.env, TSX_TSCONFIG_PATH: path.join(root, 'tsconfig.web.json') },
+  env = buildWorkerEnv(),
   timeoutMs = DEFAULT_TIMEOUT_MS,
   activeChildren,
 }) {
@@ -469,35 +599,20 @@ export function runSingleStructuralTest({
       const durationMs = performance.now() - startedAt
       const assertionCount = parseAssertionCount(stdout)
 
-      let passed = false
-      let reason = null
-
-      if (spawnError) {
-        reason = `spawn error: ${spawnError.message}`
-      } else if (timedOut) {
-        reason = `timed out after ${timeoutMs}ms (SIGKILL)`
-      } else if (signal) {
-        reason = `terminated by signal ${signal}`
-      } else if (exitCode !== 0) {
-        reason = `exit ${exitCode}`
-      } else if (assertionCount > 0) {
-        passed = true
-      } else {
-        reason = 'no executed assertions detected (missing STRUCTURAL_OK marker)'
-      }
-
-      resolve({
+      resolve(classifyOutcome({
         name,
-        passed,
-        assertionCount,
         exitCode,
         signal,
         timedOut,
-        reason,
+        spawnError,
         stdout,
         stderr,
+        assertionCount,
+        timeoutMs,
         durationMs,
-      })
+        mode: 'isolated',
+        rssBytes: 0,
+      }))
     }
 
     child.on('error', (spawnError) => {
@@ -510,35 +625,316 @@ export function runSingleStructuralTest({
   })
 }
 
+class PooledWorkerSlot {
+  constructor({ cwd, env, activeChildren, maxRssBytes }) {
+    this.cwd = cwd
+    this.env = env
+    this.activeChildren = activeChildren
+    this.maxRssBytes = maxRssBytes
+    this.child = null
+    this.readyPromise = null
+    this.rawStdout = ''
+    this.rawStderr = ''
+    this.nextRunId = 1
+  }
+
+  ensureStarted() {
+    if (this.child && this.child.exitCode === null && this.child.signalCode === null && this.child.connected) {
+      return this.readyPromise
+    }
+    this.destroy()
+
+    const child = spawn(process.execPath, buildLongLivedWorkerArgs(), {
+      cwd: this.cwd,
+      env: this.env,
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    })
+    this.child = child
+    this.rawStdout = ''
+    this.rawStderr = ''
+    if (this.activeChildren) {
+      this.activeChildren.add(child)
+    }
+
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => {
+      this.rawStdout += chunk
+    })
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk) => {
+      this.rawStderr += chunk
+    })
+
+    child.on('close', () => {
+      if (this.activeChildren) {
+        this.activeChildren.delete(child)
+      }
+      if (this.child === child) {
+        this.child = null
+        this.readyPromise = null
+      }
+    })
+
+    this.readyPromise = new Promise((resolve, reject) => {
+      const onReadyMessage = (msg) => {
+        if (msg && msg.type === 'ready') {
+          cleanup()
+          resolve()
+        }
+      }
+      const onError = (err) => {
+        cleanup()
+        reject(err)
+      }
+      const onClose = (code, signal) => {
+        cleanup()
+        reject(new Error(`structural worker exited before ready (code=${code}, signal=${signal}): ${this.rawStderr}`))
+      }
+      const cleanup = () => {
+        child.off('message', onReadyMessage)
+        child.off('error', onError)
+        child.off('close', onClose)
+      }
+      child.on('message', onReadyMessage)
+      child.on('error', onError)
+      child.on('close', onClose)
+    })
+
+    return this.readyPromise
+  }
+
+  async run({ name, scriptPath, timeoutMs }) {
+    const startedAt = performance.now()
+    try {
+      await this.ensureStarted()
+    } catch (spawnError) {
+      return classifyOutcome({
+        name,
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        spawnError: spawnError instanceof Error ? spawnError : new Error(String(spawnError)),
+        stdout: this.rawStdout,
+        stderr: this.rawStderr,
+        assertionCount: 0,
+        timeoutMs,
+        durationMs: performance.now() - startedAt,
+        mode: 'pooled',
+        rssBytes: 0,
+      })
+    }
+
+    const child = this.child
+    const runId = this.nextRunId++
+    this.rawStdout = ''
+    this.rawStderr = ''
+
+    return new Promise((resolve) => {
+      let settled = false
+      let timedOut = false
+
+      const timer = setTimeout(() => {
+        timedOut = true
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          // Ignore if already exited.
+        }
+      }, timeoutMs)
+
+      const cleanupListeners = () => {
+        clearTimeout(timer)
+        child.off('message', onMessage)
+        child.off('error', onError)
+        child.off('close', onClose)
+      }
+
+      const onMessage = (msg) => {
+        if (!msg || msg.type !== 'result' || msg.id !== runId || settled) return
+        settled = true
+        cleanupListeners()
+
+        const stdout = msg.stdout || this.rawStdout
+        const stderr = msg.stderr || this.rawStderr
+        const assertionCount = typeof msg.assertionCount === 'number'
+          ? msg.assertionCount
+          : parseAssertionCount(stdout)
+
+        if (msg.recycle) {
+          // Worker is exiting on its own after sending the IPC payload;
+          // detach from this slot immediately so the next test gets a fresh worker.
+          if (this.child === child) {
+            this.child = null
+            this.readyPromise = null
+          }
+        }
+
+        resolve(classifyOutcome({
+          name,
+          exitCode: msg.exitCode,
+          signal: null,
+          timedOut: false,
+          spawnError: null,
+          stdout,
+          stderr,
+          assertionCount,
+          timeoutMs,
+          durationMs: performance.now() - startedAt,
+          mode: 'pooled',
+          rssBytes: msg.rssBytes ?? 0,
+        }))
+      }
+
+      const onError = (spawnError) => {
+        if (settled) return
+        settled = true
+        cleanupListeners()
+        this.destroy()
+        resolve(classifyOutcome({
+          name,
+          exitCode: null,
+          signal: null,
+          timedOut,
+          spawnError,
+          stdout: this.rawStdout,
+          stderr: this.rawStderr,
+          assertionCount: parseAssertionCount(this.rawStdout),
+          timeoutMs,
+          durationMs: performance.now() - startedAt,
+          mode: 'pooled',
+          rssBytes: 0,
+        }))
+      }
+
+      const onClose = (exitCode, signal) => {
+        if (settled) return
+        settled = true
+        cleanupListeners()
+        if (this.child === child) {
+          this.child = null
+          this.readyPromise = null
+        }
+        resolve(classifyOutcome({
+          name,
+          exitCode,
+          signal,
+          timedOut,
+          spawnError: null,
+          stdout: this.rawStdout,
+          stderr: this.rawStderr,
+          assertionCount: parseAssertionCount(this.rawStdout),
+          timeoutMs,
+          durationMs: performance.now() - startedAt,
+          mode: 'pooled',
+          rssBytes: 0,
+        }))
+      }
+
+      child.on('message', onMessage)
+      child.on('error', onError)
+      child.on('close', onClose)
+
+      child.send({
+        type: 'run',
+        id: runId,
+        scriptPath,
+        maxRssBytes: this.maxRssBytes,
+      })
+    })
+  }
+
+  shutdown() {
+    const child = this.child
+    this.child = null
+    this.readyPromise = null
+    if (!child) return
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        if (child.connected) {
+          child.send({ type: 'shutdown' })
+        }
+      } catch {
+        // Fall through to kill.
+      }
+      const killTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill('SIGKILL')
+          } catch {
+            // Ignore.
+          }
+        }
+      }, 1_000)
+      killTimer.unref()
+    }
+  }
+
+  destroy() {
+    const child = this.child
+    this.child = null
+    this.readyPromise = null
+    if (child && child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // Ignore.
+      }
+    }
+  }
+}
+
+function applyTestOrder(orderedTests, order) {
+  if (order === 'reverse') {
+    return [...orderedTests].reverse()
+  }
+  if (order === 'random') {
+    const shuffled = [...orderedTests]
+    for (let i = shuffled.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1))
+      ;[shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]]
+    }
+    return shuffled
+  }
+  return orderedTests
+}
+
 export async function runStructuralTests({
   tests = STRUCTURAL_TESTS,
   scriptsDir = path.join(root, 'scripts'),
   needsTsxSet = NEEDS_TSX,
   priorityList = PRIORITY_SLOW_TESTS,
+  isolatedSet = ISOLATED_TESTS,
+  isolated = process.env.WAE_STRUCTURAL_ISOLATED === '1',
+  order = 'default',
   concurrency = resolveConcurrency(),
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  workerMaxRssBytes = WORKER_MEMORY_BUDGET_BYTES,
   cwd = root,
-  env = {
-    ...process.env,
-    TSX_TSCONFIG_PATH: path.join(root, 'tsconfig.web.json'),
-    WAE_STRUCTURAL_CONCURRENCY: String(concurrency),
-  },
+  env = buildWorkerEnv({ concurrency }),
   quiet = false,
   registerSignalHandlers = true,
 } = {}) {
   const startedAt = performance.now()
   const originalOrder = new Map(tests.map((name, index) => [name, index]))
-  const orderedTests = orderTestsForPool(tests, priorityList)
+  const orderedTests = applyTestOrder(orderTestsForPool(tests, priorityList), order)
   const results = new Array(tests.length)
   const activeChildren = new Set()
+  const workerSlots = []
   let nextIndex = 0
   let abortedSignal = null
 
   function killActiveChildren(signal) {
     if (abortedSignal) return
     abortedSignal = signal
+    for (const slot of workerSlots) {
+      slot.destroy()
+    }
     for (const child of activeChildren) {
-      child.kill('SIGKILL')
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // Ignore already exited children.
+      }
     }
   }
 
@@ -553,33 +949,66 @@ export async function runStructuralTests({
   try {
     const workerCount = Math.min(concurrency, orderedTests.length)
     const workers = Array.from({ length: workerCount }, async () => {
-      while (!abortedSignal) {
-        const current = nextIndex++
-        if (current >= orderedTests.length) {
-          break
+      const slot = isolated
+        ? null
+        : new PooledWorkerSlot({
+            cwd,
+            env,
+            activeChildren,
+            maxRssBytes: workerMaxRssBytes,
+          })
+      if (slot) {
+        workerSlots.push(slot)
+      }
+
+      try {
+        while (!abortedSignal) {
+          const current = nextIndex++
+          if (current >= orderedTests.length) {
+            break
+          }
+          const name = orderedTests[current]
+          const scriptPath = path.join(scriptsDir, name)
+          const useIsolated = isolated || requiresIsolatedProcess(scriptPath, name, isolatedSet)
+
+          let result
+          if (useIsolated) {
+            const usesTsx = name.endsWith('.ts') || needsTsxSet.has(name)
+            result = await runSingleStructuralTest({
+              name,
+              scriptPath,
+              usesTsx,
+              cwd,
+              env,
+              timeoutMs,
+              activeChildren,
+            })
+          } else {
+            result = await slot.run({
+              name,
+              scriptPath,
+              timeoutMs,
+            })
+          }
+
+          const originalIdx = originalOrder.get(name)
+          results[originalIdx] = result
+          if (!quiet && result.passed) {
+            console.log(`PASS ${result.name} (${result.assertionCount} assertions)`)
+          }
         }
-        const name = orderedTests[current]
-        const scriptPath = path.join(scriptsDir, name)
-        const usesTsx = name.endsWith('.ts') || needsTsxSet.has(name)
-        const result = await runSingleStructuralTest({
-          name,
-          scriptPath,
-          usesTsx,
-          cwd,
-          env,
-          timeoutMs,
-          activeChildren,
-        })
-        const originalIdx = originalOrder.get(name)
-        results[originalIdx] = result
-        if (!quiet && result.passed) {
-          console.log(`PASS ${result.name} (${result.assertionCount} assertions)`)
+      } finally {
+        if (slot) {
+          slot.shutdown()
         }
       }
     })
 
     await Promise.all(workers)
   } finally {
+    for (const slot of workerSlots) {
+      slot.shutdown()
+    }
     if (registerSignalHandlers) {
       process.off('SIGINT', onSigInt)
       process.off('SIGTERM', onSigTerm)
@@ -591,6 +1020,12 @@ export async function runStructuralTests({
   const passedCount = completedResults.length - failed.length
   const totalAssertions = completedResults.reduce(
     (sum, r) => sum + (r.passed ? r.assertionCount : 0),
+    0,
+  )
+  const pooledCount = completedResults.filter((r) => r.mode === 'pooled').length
+  const isolatedCount = completedResults.filter((r) => r.mode === 'isolated').length
+  const peakWorkerRssBytes = completedResults.reduce(
+    (max, r) => Math.max(max, r.rssBytes ?? 0),
     0,
   )
   const elapsedMs = performance.now() - startedAt
@@ -610,11 +1045,11 @@ export async function runStructuralTests({
         )
       }
       console.error(
-        `\n${failed.length}/${tests.length} structural tests failed (${passedCount} passed, ${totalAssertions} assertions, ${elapsedSec}s, concurrency=${concurrency})`,
+        `\n${failed.length}/${tests.length} structural tests failed (${passedCount} passed, ${totalAssertions} assertions, ${elapsedSec}s, concurrency=${concurrency}, pooled=${pooledCount}, isolated=${isolatedCount})`,
       )
     } else {
       console.log(
-        `\n${tests.length} structural tests passed (${totalAssertions} assertions, ${elapsedSec}s, concurrency=${concurrency})`,
+        `\n${tests.length} structural tests passed (${totalAssertions} assertions, ${elapsedSec}s, concurrency=${concurrency}, pooled=${pooledCount}, isolated=${isolatedCount})`,
       )
     }
   }
@@ -625,22 +1060,57 @@ export async function runStructuralTests({
     totalAssertions,
     elapsedMs,
     concurrency,
+    pooledCount,
+    isolatedCount,
+    peakWorkerRssBytes,
     abortedSignal,
     results: completedResults,
     failed,
   }
 }
 
+export function parseCliArgs(argv) {
+  let isolated = process.env.WAE_STRUCTURAL_ISOLATED === '1'
+  let concurrencyOverride = undefined
+  let order = 'default'
+
+  for (const arg of argv) {
+    if (arg === '--isolated') {
+      isolated = true
+    } else if (arg.startsWith('--concurrency=')) {
+      concurrencyOverride = arg.slice('--concurrency='.length)
+    } else if (arg.startsWith('--order=')) {
+      const value = arg.slice('--order='.length)
+      if (value !== 'default' && value !== 'reverse' && value !== 'random') {
+        throw new Error(`Invalid --order=${JSON.stringify(value)}: expected default, reverse, or random`)
+      }
+      order = value
+    } else {
+      throw new Error(`Unknown option: ${arg}`)
+    }
+  }
+
+  return { isolated, concurrencyOverride, order }
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   let concurrency
+  let cli
   try {
-    concurrency = resolveConcurrency()
+    cli = parseCliArgs(process.argv.slice(2))
+    concurrency = cli.concurrencyOverride !== undefined
+      ? resolveConcurrency({ envValue: cli.concurrencyOverride })
+      : resolveConcurrency()
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err))
     process.exit(1)
   }
 
-  const summary = await runStructuralTests({ concurrency })
+  const summary = await runStructuralTests({
+    concurrency,
+    isolated: cli.isolated,
+    order: cli.order,
+  })
   if (summary.abortedSignal) {
     const signalNum = os.constants.signals[summary.abortedSignal] ?? 1
     process.exit(128 + signalNum)

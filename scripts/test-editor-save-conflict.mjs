@@ -441,6 +441,7 @@ async function testCodeEditorSaveConflict(tmpDir) {
   const { desktopApi } = await import('../src/platform/index.ts')
   const { invalidatePreparedFileCache } = await import('../src/lightweight-office/utils/file-io.ts')
   const { clearCachedCodeModels } = await import('../src/lightweight-office/editors/use-monaco-document.tsx')
+  const { reclaimIdleMonacoWorkers } = await import('../src/lightweight-office/utils/code-monaco-environment.ts')
   const { act, createElement } = await import('react')
   const { createRoot } = await import('react-dom/client')
   const { CodeEditor } = await import('../src/lightweight-office/editors/CodeEditor.tsx')
@@ -914,6 +915,7 @@ async function testCodeEditorSaveConflict(tmpDir) {
     forgetFileGrant(saveAsTargetInflight)
     forgetFileGrant(saveAsTargetClean)
   } finally {
+    reclaimIdleMonacoWorkers()
     Object.assign(desktopApi.files, origFiles)
     Object.assign(desktopApi.documents, origDocs)
     mockModels.clear()
