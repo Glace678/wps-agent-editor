@@ -468,7 +468,7 @@ assert(t('menu.file', 'ru') === 'Файл', 'The Russian menu lookup failed.')
 const japaneseMenu = translations.ja.menu as { file?: string }
 const japaneseFileLabel = japaneseMenu.file
 delete japaneseMenu.file
-assert(t('menu.file', 'ja') === 'File', 'A missing localized value must fall back to English.')
+assert(t('menu.file', 'ja') === translations['zh-CN'].menu.file, 'A missing localized value must fall back to zh-CN.')
 japaneseMenu.file = japaneseFileLabel
 
 assert(t('missing.key' as TranslationKey, 'en') === 'missing.key', 'Unknown keys must fall back to the key itself.')

@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict'
+import { ensureLocaleLoaded, isLocaleLoaded } from '../src/lib/i18n/locale-loader'
 import { t } from '../src/lib/i18n/translate'
 import { AppError, errorMessage } from '../src/platform/app-error'
 
-function main(): void {
+async function main(): Promise<void> {
+  // 0. Default runtime keeps zh-CN preloaded while deferring en until requested;
+  // AppError code recognition below runs while en is still unloaded.
+  assert.equal(isLocaleLoaded('zh-CN'), true)
+  assert.equal(isLocaleLoaded('en'), false)
+  assert.equal(t('menu.file', 'en'), t('menu.file', 'zh-CN'))
   // 1. Standard Error wrapping serialized backend AppError JSON preserves metadata.
   const wrapped = new Error(JSON.stringify({
     code: 'provider-timeout',
@@ -160,7 +166,17 @@ function main(): void {
   const taggedUnknown = Object.assign(new Error('tagged unknown'), { code: 'not-a-real-code' })
   assert.equal(AppError.from(taggedUnknown).code, 'invoke-failed')
 
+  // 7. Loading en on demand populates the locale registry and activates English copy.
+  assert.equal(isLocaleLoaded('en'), false)
+  await ensureLocaleLoaded('en')
+  assert.equal(isLocaleLoaded('en'), true)
+  assert.equal(t('menu.file', 'en'), 'File')
+  assert.notEqual(t('errors.provider-timeout', 'en'), t('errors.provider-timeout', 'zh-CN'))
+
   console.log('AppError contract checks passed')
 }
 
-main()
+void main().catch((error) => {
+  console.error(error)
+  process.exitCode = 1
+})
