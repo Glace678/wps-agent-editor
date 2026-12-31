@@ -71,21 +71,32 @@ function isParseableChord(value: unknown): value is string {
   }
 }
 
+function sanitizeChordOverrides(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  // Reject unknown bindings, non-string values, and chords that do not parse.
+  // Storage and external event payloads are not trusted: drop invalid entries
+  // instead of applying them.
+  const result: Record<string, string> = {}
+  for (const [bindingId, chord] of Object.entries(raw as Record<string, unknown>)) {
+    if (KNOWN_BINDING_IDS.has(bindingId) && isParseableChord(chord)) {
+      result[bindingId] = chord.trim()
+    }
+  }
+  return result
+}
+
+function extractChordOverridesDetail(event: Event): Record<string, string> | null {
+  if (!('detail' in event)) return null
+  const detail = (event as CustomEvent<unknown>).detail
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return null
+  return sanitizeChordOverrides(detail)
+}
+
 export function loadChordOverrides(): Record<string, string> {
   try {
     const raw = localStorage.getItem(OVERRIDES_KEY)
     if (!raw) return {}
-    const parsed: unknown = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object') return {}
-    // Reject unknown bindings, non-string values, and chords that do not parse.
-    // Storage is not trusted: drop invalid entries instead of applying them.
-    const result: Record<string, string> = {}
-    for (const [bindingId, chord] of Object.entries(parsed as Record<string, unknown>)) {
-      if (KNOWN_BINDING_IDS.has(bindingId) && isParseableChord(chord)) {
-        result[bindingId] = chord.trim()
-      }
-    }
-    return result
+    return sanitizeChordOverrides(JSON.parse(raw))
   } catch {
     return {}
   }
@@ -100,7 +111,11 @@ export function saveChordOverrides(next: Record<string, string>): void {
   }
   // #3: notify this window; the 'storage' event only fires in other windows.
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent(CHORD_OVERRIDES_EVENT))
+    window.dispatchEvent(
+      new CustomEvent<Record<string, string>>(CHORD_OVERRIDES_EVENT, {
+        detail: { ...chordOverrides },
+      }),
+    )
   }
 }
 
@@ -136,8 +151,8 @@ export function initChordOverridesFromStorage(): void {
       setChordOverrides(loadChordOverrides())
     }
   })
-  window.addEventListener(CHORD_OVERRIDES_EVENT, () => {
-    setChordOverrides(loadChordOverrides())
+  window.addEventListener(CHORD_OVERRIDES_EVENT, (event) => {
+    setChordOverrides(extractChordOverridesDetail(event) ?? loadChordOverrides())
   })
 }
 
