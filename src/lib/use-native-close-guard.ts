@@ -85,7 +85,7 @@ export async function runNativeCloseFlow(options: {
   signal: AbortSignal
   isDisposed?: () => boolean
   onProceed: () => void | Promise<void>
-  onCancel?: () => void
+  onCancel?: () => void | Promise<unknown>
   flushTimeoutMs?: number
   agentFlushTimeoutMs?: number
 }): Promise<void> {
@@ -122,7 +122,11 @@ export async function runNativeCloseFlow(options: {
     }
     await onProceed()
   } else {
-    onCancel?.()
+    try {
+      await Promise.resolve(onCancel?.())
+    } catch (error) {
+      console.error('[close-guard] Failed to cancel quit flow', error)
+    }
   }
 }
 
@@ -149,7 +153,7 @@ export interface NativeCloseFlowCoordinator {
   beginFlow: (
     kind: NativeCloseFlowKind,
     onProceed: () => void | Promise<void>,
-    onCancel?: () => void,
+    onCancel?: () => void | Promise<unknown>,
   ) => Promise<void>
   cancelActiveFlow: (options?: CancelActiveFlowOptions) => void
   getActiveFlow: () => ActiveNativeCloseFlow | null
@@ -170,7 +174,7 @@ export function createNativeCloseFlowCoordinator(
   const beginFlow = (
     kind: NativeCloseFlowKind,
     onProceed: () => void | Promise<void>,
-    onCancel?: () => void,
+    onCancel?: () => void | Promise<unknown>,
   ): Promise<void> => {
     const prev = flowRef.current
     if (prev) {
@@ -244,18 +248,21 @@ export function useNativeCloseGuard(): void {
       return
     }
     let disposed = false
+    const controller = new AbortController()
     const unlistenList: Array<() => void> = []
     const coordinator = createNativeCloseFlowCoordinator({
       flowRef,
-      isDisposed: () => disposed,
+      isDisposed: () => disposed || controller.signal.aborted,
       cancelQuit: () => desktopApi.app.cancelQuit(),
     })
 
     const subscriptions: Array<[string, (payload?: unknown) => void]> = [
       [CLOSE_REQUESTED_EVENT, () => {
+        if (disposed || controller.signal.aborted) return
         void coordinator.beginFlow('close', () => desktopApi.app.confirmClose())
       }],
       [QUIT_REQUESTED_EVENT, () => {
+        if (disposed || controller.signal.aborted) return
         void desktopApi.app.ackQuit().catch((error: unknown) => {
           console.error('[close-guard] Failed to acknowledge quit request', error)
         })
@@ -266,6 +273,7 @@ export function useNativeCloseGuard(): void {
         )
       }],
       [RELOAD_REQUEST_EVENT, (payload) => {
+        if (disposed || controller.signal.aborted) return
         const force = Boolean((payload as ReloadPayload)?.force)
         void coordinator.beginFlow('reload', async () => {
           await cancelActiveAgentRunBeforeReload()
@@ -273,6 +281,7 @@ export function useNativeCloseGuard(): void {
         })
       }],
       [QUIT_CANCEL_EVENT, () => {
+        if (disposed || controller.signal.aborted) return
         // Another window cancelled the quit: close this window's prompt
         // without echoing cancelQuit back to the native shell.
         coordinator.cancelActiveFlow()
@@ -281,12 +290,12 @@ export function useNativeCloseGuard(): void {
 
     for (const [event, handler] of subscriptions) {
       desktopApi.app
-        .listen(event, handler)
+        .listen(event, handler, { signal: controller.signal })
         .then((unlisten) => {
           // Mirror platform/subscription.ts: if the hook already disposed while
           // Tauri was still registering the listener, unlisten immediately
           // instead of leaking the native event subscription.
-          if (disposed) {
+          if (disposed || controller.signal.aborted) {
             unlisten()
           } else {
             unlistenList.push(unlisten)
@@ -299,6 +308,7 @@ export function useNativeCloseGuard(): void {
 
     return () => {
       disposed = true
+      controller.abort()
       coordinator.cancelActiveFlow({ cancelPendingQuit: true })
       for (const unlisten of unlistenList) {
         unlisten()
