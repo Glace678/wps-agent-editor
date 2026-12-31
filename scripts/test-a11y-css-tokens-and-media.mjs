@@ -5,6 +5,10 @@ import { fileURLToPath } from 'node:url'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const indexCss = fs.readFileSync(path.join(root, 'src/index.css'), 'utf8')
+const notepadCss = fs.readFileSync(
+  path.join(root, 'src/lightweight-office/editors/notepad-editor.css'),
+  'utf8',
+)
 const presentationCss = fs.readFileSync(
   path.join(root, 'src/lightweight-office/editors/presentation-viewer.css'),
   'utf8',
@@ -108,7 +112,7 @@ assert.match(forcedColorsBlock, /\[role=['"]menuitem['"]\]\[data-highlighted\]/)
 assert.match(forcedColorsBlock, /\[role=['"]menuitemradio['"]\]\[data-highlighted\]/)
 assert.match(forcedColorsBlock, /\[role=['"]menuitemcheckbox['"]\]\[data-highlighted\]/)
 
-// 3. prefers-reduced-motion coverage in src/index.css and presentation-viewer.css
+// 3. prefers-reduced-motion coverage in src/index.css, notepad-editor.css, and presentation-viewer.css
 const reducedMotionBlocks = [...indexCss.matchAll(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{/g)]
   .map((m) => extractCssBlock(indexCss.slice(m.index), /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{/))
   .join('\n')
@@ -116,11 +120,24 @@ const reducedMotionBlocks = [...indexCss.matchAll(/@media\s*\(prefers-reduced-mo
 assert.match(reducedMotionBlocks, /\.animate-ping/)
 assert.match(reducedMotionBlocks, /\.animate-pulse/)
 assert.match(reducedMotionBlocks, /\.animate-spin/)
+
+const notepadReducedMotion = [...notepadCss.matchAll(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{/g)]
+  .map((m) => extractCssBlock(notepadCss.slice(m.index), /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{/))
+  .join('\n')
+
 assert.match(
-  reducedMotionBlocks,
+  notepadReducedMotion,
   /\.notepad-markdown-preview\s+tr\[data-notepad-row-insert-after="true"\]\s*>\s*:last-child::after[\s\S]*?animation:\s*none;[\s\S]*?opacity:\s*1;/,
-  'reduced-motion must stop notepad-caret-blink while keeping opacity: 1',
+  'notepad-editor.css reduced-motion must stop notepad-caret-blink while keeping opacity: 1',
 )
+
+const notepadForcedColors = extractCssBlock(notepadCss, /@media\s*\(forced-colors:\s*active\)\s*\{/)
+assert.match(notepadForcedColors, /\.notepad-markdown-preview\s+a/)
+assert.match(notepadForcedColors, /\.notepad-settings-page/)
+assert.match(notepadForcedColors, /\.notepad-settings-card/)
+assert.match(notepadForcedColors, /\.notepad-settings-toggle\.is-checked/)
+assert.match(notepadForcedColors, /\.notepad-settings-radio:checked/)
+assert.match(notepadForcedColors, /\.notepad-table-size-cell-selected/)
 
 const presentationReducedMotion = extractCssBlock(
   presentationCss,

@@ -1,0 +1,113 @@
+/* ==========================================================================
+   Excel Print Styles (coordinated with global print baseline in src/index.css)
+   Scoped via .excel-print-document so Word, PDF, Notepad, Code, and
+   Presentation print styles remain completely unaffected.
+   ========================================================================== */
+
+.excel-print-document {
+  display: none;
+}
+
+@media print {
+  html:has(.excel-print-document),
+  body:has(.excel-print-document) {
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #fff !important;
+  }
+
+  body:has(.excel-print-document) #root {
+    display: none !important;
+  }
+
+  .excel-print-document,
+  .excel-print-document * {
+    visibility: visible !important;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+
+  .excel-print-document {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    color: #000;
+    background: #fff;
+    font: 10pt/1.35 'Segoe UI', system-ui, -apple-system, sans-serif;
+  }
+
+  .excel-print-title {
+    margin: 0 0 8pt;
+    font-size: 12pt;
+    font-weight: 600;
+    color: #000;
+  }
+
+  .excel-print-sheet-stage {
+    position: relative;
+    display: block;
+    width: 100%;
+  }
+
+  .excel-print-table {
+    border-collapse: collapse;
+    border-spacing: 0;
+    width: auto;
+    background: #fff;
+    color: #000;
+  }
+
+  .excel-print-table thead {
+    display: table-header-group;
+  }
+
+  .excel-print-table tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .excel-print-table td {
+    padding: calc(3px * var(--excel-print-scale, 1)) calc(6px * var(--excel-print-scale, 1));
+    vertical-align: middle;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    box-sizing: border-box;
+  }
+
+  .excel-print-gridlines td {
+    border: 1px solid #d1d5db;
+  }
+
+  .excel-print-images {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    overflow: visible;
+  }
+
+  .excel-print-image {
+    position: absolute;
+    display: block;
+    max-width: none;
+    object-fit: fill;
+  }
+
+  .excel-print-truncation-notice {
+    margin-top: 8pt;
+    padding: 4pt 6pt;
+    border: 1px solid #d1d5db;
+    background: #f9fafb;
+    color: #374151;
+    font-size: 9pt;
+  }
+}

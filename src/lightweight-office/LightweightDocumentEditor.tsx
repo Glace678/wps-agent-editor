@@ -119,6 +119,7 @@ const WordEditor = lazy(async () => {
 })
 
 const ExcelEditor = lazy(async () => {
+  await import('./excel-print.css')
   const module = await import('./editors/ExcelEditor')
   return { default: module.ExcelEditor }
 })
@@ -130,11 +131,13 @@ const PdfViewer = lazy(async () => {
 })
 
 const TextEditor = lazy(async () => {
+  await import('./notepad-print.css')
   const module = await import('./editors/TextEditor')
   return { default: module.TextEditor }
 })
 
 const CodeEditor = lazy(async () => {
+  await import('./code-print.css')
   const module = await import('./editors/CodeEditor')
   return { default: module.CodeEditor }
 })

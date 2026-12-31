@@ -146,14 +146,18 @@ function testVisibilityAndOcclusionAttributeSync() {
 
 function testSourceContracts() {
   const indexCss = readSource('src/index.css')
+  const notepadCss = readSource('src/lightweight-office/editors/notepad-editor.css')
   const transcriptTsx = readSource('src/components/agent/AgentChatTranscript.tsx')
   const fortuneCss = readSource('src/lightweight-office/fortune-sheet-theme.css')
 
-  // 1. Reduced motion disables notepad-caret-blink and preserves opacity: 1
-  const reducedMotionBlocks = [...indexCss.matchAll(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?)\n\}/g)]
+  // 1. Reduced motion disables global animations in index.css and notepad-caret-blink in notepad-editor.css
+  const indexReducedMotionBlocks = [...indexCss.matchAll(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?)\n\}/g)]
     .map((m) => m[1])
-  assert.ok(reducedMotionBlocks.length > 0, 'src/index.css must define @media (prefers-reduced-motion: reduce)')
-  const caretReducedBlock = reducedMotionBlocks.find((block) =>
+  assert.ok(indexReducedMotionBlocks.length > 0, 'src/index.css must define @media (prefers-reduced-motion: reduce)')
+  const notepadReducedMotionBlocks = [...notepadCss.matchAll(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?)\n\}/g)]
+    .map((m) => m[1])
+  assert.ok(notepadReducedMotionBlocks.length > 0, 'notepad-editor.css must define @media (prefers-reduced-motion: reduce)')
+  const caretReducedBlock = notepadReducedMotionBlocks.find((block) =>
     block.includes('.notepad-markdown-preview tr[data-notepad-row-insert-after="true"] > :last-child::after'),
   )
   assert.ok(caretReducedBlock, 'prefers-reduced-motion block must disable notepad-caret-blink')
@@ -162,13 +166,14 @@ function testSourceContracts() {
 
   // 2. Occluded / hidden selectors pause notepad caret blink, animate-ping, and pause-when-window-hidden
   assert.ok(
-    indexCss.includes(':root[data-window-occluded="true"] .notepad-markdown-preview tr[data-notepad-row-insert-after="true"] > :last-child::after'),
-    'src/index.css must pause notepad-caret-blink when data-window-occluded="true"',
+    notepadCss.includes(':root[data-window-occluded="true"] .notepad-markdown-preview tr[data-notepad-row-insert-after="true"] > :last-child::after'),
+    'notepad-editor.css must pause notepad-caret-blink when data-window-occluded="true"',
   )
   assert.ok(
-    indexCss.includes(':root[data-window-hidden="true"] .notepad-markdown-preview tr[data-notepad-row-insert-after="true"] > :last-child::after'),
-    'src/index.css must pause notepad-caret-blink when data-window-hidden="true"',
+    notepadCss.includes(':root[data-window-hidden="true"] .notepad-markdown-preview tr[data-notepad-row-insert-after="true"] > :last-child::after'),
+    'notepad-editor.css must pause notepad-caret-blink when data-window-hidden="true"',
   )
+  assert.match(notepadCss, /animation-play-state:\s*paused;/)
   assert.ok(indexCss.includes(':root[data-window-occluded="true"] .animate-ping'))
   assert.ok(indexCss.includes(':root[data-window-hidden="true"] .animate-ping'))
   assert.ok(indexCss.includes(':root[data-window-occluded="true"] .pause-when-window-hidden'))
