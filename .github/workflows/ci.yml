@@ -22,21 +22,8 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - name: Collect Node metadata for Vite cache key
-        id: toolchain-meta
-        shell: bash
-        run: |
-          node_major="$(node -p "process.versions.node.split('.')[0]")"
-          echo "node_major=${node_major}" >> "$GITHUB_OUTPUT"
       - run: npm ci
       - run: npm run check:engine-patches
-      - name: Cache Vite dependency pre-bundle
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            node_modules/.vite
-            node_modules/.office-agentic-vite-stamp
-          key: vite-deps-${{ runner.os }}-node${{ steps.toolchain-meta.outputs.node_major }}-${{ hashFiles('package-lock.json', 'patches/*.patch', 'vite.config.ts', 'tsconfig.web.json', 'src-tauri/tauri.conf.json') }}
       - run: node scripts/check-version.mjs
       - run: npm run check:sensitive
       - run: node scripts/release/test-release-contract.mjs
@@ -129,18 +116,57 @@ jobs:
         run: node scripts/release/ensure-web-bundle-history.mjs
       - run: npm run build:web
       - run: node scripts/release/check-bundle-inputs.mjs
+      - name: Collect Playwright metadata for cache key
+        id: pw-meta
+        shell: bash
+        run: |
+          pw_version="$(node -p "require('./node_modules/@playwright/test/package.json').version")"
+          echo "version=${pw_version}" >> "$GITHUB_OUTPUT"
       - name: Cache Playwright browsers
         id: playwright-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+          key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ steps.pw-meta.outputs.version }}
       - name: Install Playwright Chromium (cache miss)
         if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: npx playwright install --with-deps chromium
-      - name: Install Playwright Chromium system dependencies (cache hit)
+      - name: Verify Playwright Chromium system dependencies (cache hit)
         if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: npx playwright install-deps chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          chromium_bin="$(node -e "const { chromium } = require('@playwright/test'); console.log(chromium.executablePath())")"
+          if [[ ! -x "${chromium_bin}" ]]; then
+            echo "Expected Chromium executable missing from cache (${chromium_bin}); reinstalling Chromium with deps."
+            npx playwright install --with-deps chromium
+            exit 0
+          fi
+          binaries=("${chromium_bin}")
+          while IFS= read -r -d '' bin; do
+            binaries+=("${bin}")
+          done < <(find "${HOME}/.cache/ms-playwright/" -maxdepth 3 -type f -executable \( -name "chrome-headless-shell" -o -name "headless_shell" \) -print0 2>/dev/null || true)
+
+          needs_install=0
+          for bin in "${binaries[@]}"; do
+            if ! ldd_out="$(ldd "${bin}" 2>&1)"; then
+              echo "ldd failed for ${bin}; falling back to playwright install-deps."
+              needs_install=1
+              break
+            fi
+            if grep -q "not found" <<< "${ldd_out}"; then
+              echo "Missing shared libraries for ${bin}:"
+              grep "not found" <<< "${ldd_out}" || true
+              needs_install=1
+              break
+            fi
+          done
+
+          if [[ "${needs_install}" -eq 1 ]]; then
+            npx playwright install-deps chromium
+          else
+            echo "All Chromium shared libraries are satisfied (${#binaries[@]} binary/binaries checked); skipping playwright install-deps."
+          fi
       - name: Run production renderer CSP smoke
         run: npm run test:e2e:prod-smoke
         env:
@@ -175,18 +201,70 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Collect Node metadata for Vite cache key
+        id: toolchain-meta
+        shell: bash
+        run: |
+          node_major="$(node -p "process.versions.node.split('.')[0]")"
+          echo "node_major=${node_major}" >> "$GITHUB_OUTPUT"
+      - name: Cache Vite dependency pre-bundle
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            node_modules/.vite
+            node_modules/.office-agentic-vite-stamp
+          key: vite-deps-${{ runner.os }}-node${{ steps.toolchain-meta.outputs.node_major }}-${{ hashFiles('package-lock.json', 'patches/*.patch', 'vite.config.ts', 'tsconfig.web.json', 'src-tauri/tauri.conf.json', 'scripts/clear-vite-cache.mjs', 'src/renderer/index.html') }}
+      - name: Collect Playwright metadata for cache key
+        id: pw-meta
+        shell: bash
+        run: |
+          pw_version="$(node -p "require('./node_modules/@playwright/test/package.json').version")"
+          echo "version=${pw_version}" >> "$GITHUB_OUTPUT"
       - name: Cache Playwright browsers
         id: playwright-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+          key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ steps.pw-meta.outputs.version }}
       - name: Install Playwright Chromium (cache miss)
         if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: npx playwright install --with-deps chromium
-      - name: Install Playwright Chromium system dependencies (cache hit)
+      - name: Verify Playwright Chromium system dependencies (cache hit)
         if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: npx playwright install-deps chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          chromium_bin="$(node -e "const { chromium } = require('@playwright/test'); console.log(chromium.executablePath())")"
+          if [[ ! -x "${chromium_bin}" ]]; then
+            echo "Expected Chromium executable missing from cache (${chromium_bin}); reinstalling Chromium with deps."
+            npx playwright install --with-deps chromium
+            exit 0
+          fi
+          binaries=("${chromium_bin}")
+          while IFS= read -r -d '' bin; do
+            binaries+=("${bin}")
+          done < <(find "${HOME}/.cache/ms-playwright/" -maxdepth 3 -type f -executable \( -name "chrome-headless-shell" -o -name "headless_shell" \) -print0 2>/dev/null || true)
+
+          needs_install=0
+          for bin in "${binaries[@]}"; do
+            if ! ldd_out="$(ldd "${bin}" 2>&1)"; then
+              echo "ldd failed for ${bin}; falling back to playwright install-deps."
+              needs_install=1
+              break
+            fi
+            if grep -q "not found" <<< "${ldd_out}"; then
+              echo "Missing shared libraries for ${bin}:"
+              grep "not found" <<< "${ldd_out}" || true
+              needs_install=1
+              break
+            fi
+          done
+
+          if [[ "${needs_install}" -eq 1 ]]; then
+            npx playwright install-deps chromium
+          else
+            echo "All Chromium shared libraries are satisfied (${#binaries[@]} binary/binaries checked); skipping playwright install-deps."
+          fi
       # C5: CI runners are slower than dev machines — widen whole-test and
       # per-step timeouts via env instead of inflating local defaults.
       - name: Run e2e tests (shard ${{ matrix.shard }}/${{ strategy.job-total }})
