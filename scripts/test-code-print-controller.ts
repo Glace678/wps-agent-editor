@@ -350,7 +350,7 @@ async function main() {
     }
   }
 
-  // 6. Source wiring guards in CodeEditor, LightweightDocumentEditor, use-monaco-document, and src/index.css.
+  // 6. Source wiring guards in CodeEditor, LightweightDocumentEditor, use-monaco-document, and code-print.css.
   {
     const docEditorSrc = fs.readFileSync(
       path.join(root, 'src/lightweight-office/LightweightDocumentEditor.tsx'),
@@ -365,7 +365,24 @@ async function main() {
       'utf8',
     )
     const indexCss = fs.readFileSync(path.join(root, 'src/index.css'), 'utf8')
+    const codePrintCss = fs.readFileSync(
+      path.join(root, 'src/lightweight-office/code-print.css'),
+      'utf8',
+    )
+    const notepadPrintCss = fs.readFileSync(
+      path.join(root, 'src/lightweight-office/notepad-print.css'),
+      'utf8',
+    )
+    const excelPrintCss = fs.readFileSync(
+      path.join(root, 'src/lightweight-office/excel-print.css'),
+      'utf8',
+    )
 
+    assert.match(
+      docEditorSrc,
+      /await\s+import\(['"]\.\/code-print\.css['"]\)/,
+      'LightweightDocumentEditor must lazy-load ./code-print.css with CodeEditor',
+    )
     assert.match(
       docEditorSrc,
       /<CodeEditor[\s\S]*?onRegisterPrint=\{handleRegisterPrint\}/,
@@ -397,25 +414,26 @@ async function main() {
       'use-monaco-document must bind Ctrl/Cmd+P print action when printCurrentRef is provided',
     )
 
-    const mediaPrintStart = indexCss.indexOf('@media print')
-    assert.ok(mediaPrintStart >= 0, 'src/index.css must contain @media print')
-    const beforePrint = indexCss.slice(0, mediaPrintStart)
+    assert.ok(indexCss.includes('@media print'), 'src/index.css must retain shared @media print baseline')
+    const mediaPrintStart = codePrintCss.indexOf('@media print')
+    assert.ok(mediaPrintStart >= 0, 'code-print.css must contain @media print')
+    const beforePrint = codePrintCss.slice(0, mediaPrintStart)
     assert.ok(
       beforePrint.includes('.code-print-document'),
-      'src/index.css must hide .code-print-document outside @media print',
+      'code-print.css must hide .code-print-document outside @media print',
     )
-    const mediaPrintBlock = indexCss.slice(mediaPrintStart)
+    const mediaPrintBlock = codePrintCss.slice(mediaPrintStart)
     assert.ok(
-      mediaPrintBlock.includes('.notepad-print-document'),
-      'src/index.css must preserve .notepad-print-document print rules',
+      notepadPrintCss.includes('.notepad-print-document'),
+      'notepad-print.css must preserve .notepad-print-document print rules',
     )
     assert.ok(
-      mediaPrintBlock.includes('.excel-print-document'),
-      'src/index.css must preserve .excel-print-document print rules',
+      excelPrintCss.includes('.excel-print-document'),
+      'excel-print.css must preserve .excel-print-document print rules',
     )
     assert.ok(
       mediaPrintBlock.includes('body:has(.code-print-document) #root'),
-      'src/index.css @media print must hide #root when .code-print-document is mounted',
+      'code-print.css @media print must hide #root when .code-print-document is mounted',
     )
     assert.match(
       mediaPrintBlock,

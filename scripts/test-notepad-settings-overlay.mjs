@@ -8,7 +8,9 @@ const read = (relativePath) => readFeatureSource(path.join(root, relativePath), 
 
 const settingsPage = read('src/lightweight-office/editors/NotepadSettingsPage.tsx')
 const textEditor = read('src/lightweight-office/editors/TextEditor.tsx')
-const styles = read('src/index.css')
+const styles = read('src/lightweight-office/editors/notepad-editor.css')
+
+assert.match(textEditor, /import\s+['"]\.\/notepad-editor\.css['"]/)
 
 assert.match(textEditor, /\{settingsOpen && \(\s*<NotepadSettingsPage/)
 assert.doesNotMatch(textEditor, /settingsOpen && createPortal/)

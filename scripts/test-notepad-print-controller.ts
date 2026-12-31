@@ -432,22 +432,43 @@ async function main() {
     }
   }
 
-  // 4. Structural guards: TextEditor.tsx wiring & src/index.css isolated static print layout.
+  // 4. Structural guards: TextEditor.tsx wiring, lazy notepad-print.css loading, & isolated static print layout.
   {
+    const docEditorSrc = fs.readFileSync(
+      path.join(root, 'src/lightweight-office/LightweightDocumentEditor.tsx'),
+      'utf8',
+    )
     const textEditorSrc = fs.readFileSync(
       path.join(root, 'src/lightweight-office/editors/TextEditor.tsx'),
       'utf8',
     )
     const indexCss = fs.readFileSync(path.join(root, 'src/index.css'), 'utf8')
+    const notepadPrintCss = fs.readFileSync(
+      path.join(root, 'src/lightweight-office/notepad-print.css'),
+      'utf8',
+    )
+    const excelPrintCss = fs.readFileSync(
+      path.join(root, 'src/lightweight-office/excel-print.css'),
+      'utf8',
+    )
 
+    assert.match(
+      docEditorSrc,
+      /await\s+import\(['"]\.\/notepad-print\.css['"]\)/,
+      'LightweightDocumentEditor must lazy-load ./notepad-print.css with TextEditor',
+    )
     assert.match(textEditorSrc, /createNotepadPrintController/, 'TextEditor must use createNotepadPrintController')
     assert.match(textEditorSrc, /printControllerRef\.current\?\.triggerPrint\(\)/, 'printDocument must delegate to controller.triggerPrint()')
     assert.ok(!textEditorSrc.includes('NotepadPrintSnapshot'), 'TextEditor must not retain obsolete NotepadPrintSnapshot')
     assert.ok(!textEditorSrc.includes('@page {'), 'TextEditor must not render static @page style in JSX')
 
-    const mediaPrintStart = indexCss.indexOf('@media print')
-    assert.ok(mediaPrintStart >= 0, 'src/index.css must contain @media print')
-    const mediaPrintBlock = indexCss.slice(mediaPrintStart)
+    assert.ok(indexCss.includes('@media print'), 'src/index.css must retain shared @media print baseline')
+    const mediaPrintStart = notepadPrintCss.indexOf('@media print')
+    assert.ok(mediaPrintStart >= 0, 'notepad-print.css must contain @media print')
+    const beforePrint = notepadPrintCss.slice(0, mediaPrintStart)
+    assert.ok(beforePrint.includes('.notepad-print-root'), 'notepad-print.css must hide .notepad-print-root outside @media print')
+    assert.ok(beforePrint.includes('.notepad-print-document'), 'notepad-print.css must hide .notepad-print-document outside @media print')
+    const mediaPrintBlock = notepadPrintCss.slice(mediaPrintStart)
 
     assert.ok(mediaPrintBlock.includes('html:has(.notepad-print-root)'), 'must reset html height/overflow when .notepad-print-root is mounted')
     assert.ok(mediaPrintBlock.includes('body:has(.notepad-print-root)'), 'must reset body height/overflow when .notepad-print-root is mounted')
@@ -466,7 +487,7 @@ async function main() {
       /\.notepad-print-document\s*\{[\s\S]*?position:\s*static\s*!important/,
       '.notepad-print-document must use position: static !important',
     )
-    assert.ok(mediaPrintBlock.includes('.excel-print-document'), 'must preserve .excel-print-document print rules')
+    assert.ok(excelPrintCss.includes('.excel-print-document'), 'must preserve .excel-print-document print rules in excel-print.css')
   }
 
   console.log('notepad print controller & static flow layout: ok')

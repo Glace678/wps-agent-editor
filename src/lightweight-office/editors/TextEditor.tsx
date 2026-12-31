@@ -1,4 +1,5 @@
 import { alertDialog, confirmDialog, desktopApi } from '@/platform'
+import './notepad-editor.css'
 import type { SelectionRange } from './text-editor/selection-types'
 import { useNotepadPreviewProjection, useNotepadPreviewRefs } from './use-notepad-preview-projection'
 import { createNotepadPrintController, type NotepadPrintController } from './text-editor/notepad-print-controller'

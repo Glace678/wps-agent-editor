@@ -425,7 +425,7 @@ async function main() {
     }
   }
 
-  // 6. Structural PRT-01 guards: wiring in LightweightDocumentEditor, ExcelEditor, and src/index.css.
+  // 6. Structural PRT-01 guards: wiring in LightweightDocumentEditor, ExcelEditor, and excel-print.css.
   {
     const docEditorSrc = fs.readFileSync(
       path.join(root, 'src/lightweight-office/LightweightDocumentEditor.tsx'),
@@ -436,7 +436,20 @@ async function main() {
       'utf8',
     )
     const indexCss = fs.readFileSync(path.join(root, 'src/index.css'), 'utf8')
+    const excelPrintCss = fs.readFileSync(
+      path.join(root, 'src/lightweight-office/excel-print.css'),
+      'utf8',
+    )
+    const notepadPrintCss = fs.readFileSync(
+      path.join(root, 'src/lightweight-office/notepad-print.css'),
+      'utf8',
+    )
 
+    assert.match(
+      docEditorSrc,
+      /await\s+import\(['"]\.\/excel-print\.css['"]\)/,
+      'LightweightDocumentEditor must lazy-load ./excel-print.css with ExcelEditor',
+    )
     assert.match(
       docEditorSrc,
       /<ExcelEditor[\s\S]*?onRegisterPrint=\{handleRegisterPrint\}/,
@@ -453,16 +466,22 @@ async function main() {
       'ExcelEditor must register controller.triggerPrint via onRegisterPrint',
     )
 
-    const mediaPrintStart = indexCss.indexOf('@media print')
-    assert.ok(mediaPrintStart >= 0, 'src/index.css must contain @media print')
-    const mediaPrintBlock = indexCss.slice(mediaPrintStart)
+    assert.ok(indexCss.includes('@media print'), 'src/index.css must retain shared @media print baseline')
+    const mediaPrintStart = excelPrintCss.indexOf('@media print')
+    assert.ok(mediaPrintStart >= 0, 'excel-print.css must contain @media print')
+    const beforePrint = excelPrintCss.slice(0, mediaPrintStart)
     assert.ok(
-      mediaPrintBlock.includes('.notepad-print-document'),
-      'src/index.css must preserve .notepad-print-document print rules',
+      beforePrint.includes('.excel-print-document'),
+      'excel-print.css must hide .excel-print-document outside @media print',
+    )
+    const mediaPrintBlock = excelPrintCss.slice(mediaPrintStart)
+    assert.ok(
+      notepadPrintCss.includes('.notepad-print-document'),
+      'notepad-print.css must preserve .notepad-print-document print rules',
     )
     assert.ok(
       mediaPrintBlock.includes('.excel-print-document'),
-      'src/index.css @media print must expose .excel-print-document',
+      'excel-print.css @media print must expose .excel-print-document',
     )
     assert.match(
       mediaPrintBlock,

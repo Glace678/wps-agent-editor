@@ -12,7 +12,10 @@ const src = fs.readFileSync(
   path.join(root, 'src/lightweight-office/editors/NotepadCommandBar.tsx'),
   'utf8',
 )
-const indexCss = fs.readFileSync(path.join(root, 'src/index.css'), 'utf8')
+const notepadCss = fs.readFileSync(
+  path.join(root, 'src/lightweight-office/editors/notepad-editor.css'),
+  'utf8',
+)
 
 let passed = 0
 function test(name, fn) {
@@ -80,7 +83,7 @@ test('compactTableContentClass still fits 5×5 grid', () => {
 })
 
 test('table grid CSS remains centered', () => {
-  assert.match(indexCss, /\.notepad-table-size-grid\s*\{[\s\S]*?margin:\s*0 auto/)
+  assert.match(notepadCss, /\.notepad-table-size-grid\s*\{[\s\S]*?margin:\s*0 auto/)
 })
 
 test('File/Edit/View still use wide menubar shell, not compact format shells', () => {

@@ -63,6 +63,9 @@ Module._load = function patchedLoad(request, parent, isMain) {
   if (request === 'node:assert/strict' || request === 'assert/strict') {
     return wrappedStrict
   }
+  if (typeof request === 'string' && request.endsWith('.css')) {
+    return {}
+  }
   return origLoad.call(this, request, parent, isMain)
 }
 

@@ -156,6 +156,10 @@ const commandBar = fs.readFileSync(
 )
 const menubarSrc = fs.readFileSync(menubarPath, 'utf8')
 const indexCss = fs.readFileSync(path.join(root, 'src/index.css'), 'utf8')
+const notepadCss = fs.readFileSync(
+  path.join(root, 'src/lightweight-office/editors/notepad-editor.css'),
+  'utf8',
+)
 
 test('command bar still has File/Edit/View test ids', () => {
   assert.match(commandBar, /notepad-menu-file/)
@@ -180,6 +184,8 @@ test('top-level menu marker remains available without an open animation', () => 
   assert.match(commandBar, /menubarContentClass/)
   assert.doesNotMatch(indexCss, /notepad-menubar-open/)
   assert.doesNotMatch(indexCss, /\.notepad-menubar-content[^}]*animation:/s)
+  assert.doesNotMatch(notepadCss, /notepad-menubar-open/)
+  assert.doesNotMatch(notepadCss, /\.notepad-menubar-content[^}]*animation:/s)
 })
 
 test('all three top-level contents use menubarContentClass; format pickers do not', () => {
