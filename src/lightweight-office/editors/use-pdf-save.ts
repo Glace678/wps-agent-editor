@@ -7,6 +7,7 @@ import { useEditorStore } from '@/stores/editor.store'
 import type { FileStatInfo } from '@/types/file'
 import type { LanguageCode } from '@/lib/i18n'
 import { MuPdfClientError, type MuPdfWorkerClient } from '../pdf/mupdf-client'
+import { documentBridge, SaveBarrierError } from '../agent/document-bridge'
 import { pdfMessage } from '../pdf/pdf-messages'
 import { editedPdfName, exportedImageName, exportedPdfName, samePath } from '../pdf/pdf-viewer-utils'
 import { resolvePdfSaveTarget } from '../pdf/pdf-save-target'
@@ -188,6 +189,17 @@ function staleDocument(): MuPdfClientError {
   return new MuPdfClientError('stale-document', 'The PDF changed before it could be saved')
 }
 
+async function acquirePdfSaveBarrier(filePath: string, current: () => boolean) {
+  try {
+    return await documentBridge.acquireSaveBarrier({ filePath, isCurrent: current })
+  } catch (cause) {
+    if (cause instanceof SaveBarrierError && cause.code === 'SAVE_BARRIER_CANCELLED' && !current()) {
+      throw staleDocument()
+    }
+    throw cause
+  }
+}
+
 export function enqueuePdfSaveStep<T>(
   mutationQueueRef: MutableRefObject<Promise<void>>,
   work: () => Promise<T>,
@@ -286,16 +298,33 @@ export function usePdfSave({
       blurActiveTextEditor()
       flushCommentDraft?.()
       flushBodyDrafts()
-      const followUp = await enqueuePdfSaveStep(mutationQueueRef, async () => {
-        if (!current()) return { saved: false, epoch: editEpochRef.current }
-        if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
-        const followUpEpoch = editEpochRef.current
-        const latest = await client.save()
-        if (!current()) return { saved: false, epoch: followUpEpoch }
-        await saveFileBuffer(targetPath, latest.data)
-        if (!current()) return { saved: false, epoch: followUpEpoch }
-        return { saved: true, epoch: followUpEpoch }
-      })
+      const barrier = await acquirePdfSaveBarrier(filePath, current)
+      let barrierReleased = false
+      const releaseBarrier = () => {
+        if (barrierReleased) return
+        barrierReleased = true
+        barrier.release()
+      }
+      let followUp: { saved: boolean; epoch: number }
+      try {
+        followUp = await enqueuePdfSaveStep(mutationQueueRef, async () => {
+          if (!current()) return { saved: false, epoch: editEpochRef.current }
+          if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
+          const followUpEpoch = editEpochRef.current
+          let latest: Awaited<ReturnType<MuPdfWorkerClient['save']>>
+          try {
+            latest = await client.save()
+          } finally {
+            releaseBarrier()
+          }
+          if (!current()) return { saved: false, epoch: followUpEpoch }
+          await saveFileBuffer(targetPath, latest.data)
+          if (!current()) return { saved: false, epoch: followUpEpoch }
+          return { saved: true, epoch: followUpEpoch }
+        })
+      } finally {
+        releaseBarrier()
+      }
       if (!followUp.saved) {
         releaseUnusedTargetGrant(targetPath)
         return
@@ -366,18 +395,32 @@ export function usePdfSave({
       }
       let writeTargetPath = target.path
       let sameTarget = samePath(writeTargetPath, filePath)
-      const outcome = await enqueuePdfSaveStep(mutationQueueRef, async () => {
-        if (!current()) throw staleDocument()
-        if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
-        if (!dirtyRef.current) {
-          return { saved: false, reloaded: false, epoch: editEpochRef.current, needsFollowUp: false, pendingDrain: false }
-        }
-        const epoch = editEpochRef.current
-        try {
-          const result = await client.save()
-          if (!current()) {
-            throw staleDocument()
+      const saveBarrier = await acquirePdfSaveBarrier(filePath, current)
+      let saveBarrierReleased = false
+      const releaseSaveBarrier = () => {
+        if (saveBarrierReleased) return
+        saveBarrierReleased = true
+        saveBarrier.release()
+      }
+      let outcome: { saved: boolean; reloaded: boolean; epoch: number; needsFollowUp: boolean; pendingDrain: boolean }
+      try {
+        outcome = await enqueuePdfSaveStep(mutationQueueRef, async () => {
+          if (!current()) throw staleDocument()
+          if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
+          if (!dirtyRef.current) {
+            return { saved: false, reloaded: false, epoch: editEpochRef.current, needsFollowUp: false, pendingDrain: false }
           }
+          const epoch = editEpochRef.current
+          try {
+            let result: Awaited<ReturnType<MuPdfWorkerClient['save']>>
+            try {
+              result = await client.save()
+            } finally {
+              releaseSaveBarrier()
+            }
+            if (!current()) {
+              throw staleDocument()
+            }
           const expectedBaseline = sameTarget ? toSaveBaseline(baselineRef.current) : undefined
           try {
             await saveFileBuffer(
@@ -474,6 +517,9 @@ export function usePdfSave({
           throw cause
         }
       })
+      } finally {
+        releaseSaveBarrier()
+      }
       if (outcome.reloaded) {
         const pendingReload = pendingConflictReloadRef
           ? beginPendingConflictReload(pendingConflictReloadRef, filePath)
@@ -550,13 +596,27 @@ export function usePdfSave({
       if (!current()) throw staleDocument()
       if (!targetPath) throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
       const sameTarget = samePath(targetPath, filePath)
-      const outcome = await enqueuePdfSaveStep(mutationQueueRef, async () => {
-        if (!current()) throw staleDocument()
-        if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
-        const epoch = editEpochRef.current
-        try {
-          const result = await client.save()
+      const saveAsBarrier = await acquirePdfSaveBarrier(filePath, current)
+      let saveAsBarrierReleased = false
+      const releaseSaveAsBarrier = () => {
+        if (saveAsBarrierReleased) return
+        saveAsBarrierReleased = true
+        saveAsBarrier.release()
+      }
+      let outcome: { saved: boolean; epoch: number; needsFollowUp: boolean; pendingDrain: boolean }
+      try {
+        outcome = await enqueuePdfSaveStep(mutationQueueRef, async () => {
           if (!current()) throw staleDocument()
+          if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
+          const epoch = editEpochRef.current
+          try {
+            let result: Awaited<ReturnType<MuPdfWorkerClient['save']>>
+            try {
+              result = await client.save()
+            } finally {
+              releaseSaveAsBarrier()
+            }
+            if (!current()) throw staleDocument()
           await saveFileBuffer(targetPath, result.data)
           if (!current()) {
             if (!sameTarget) releaseUnusedTargetGrant(targetPath)
@@ -604,6 +664,9 @@ export function usePdfSave({
           throw cause
         }
       })
+      } finally {
+        releaseSaveAsBarrier()
+      }
       if (!outcome.saved) return
       if (sameTarget) {
         if (outcome.pendingDrain) {

@@ -397,6 +397,250 @@ function recordRollbackSnapshot(snapshot: ActiveTabRollbackSnapshot): string {
   return token
 }
 
+export type SaveBarrierErrorCode = 'SAVE_BARRIER_TIMEOUT' | 'SAVE_BARRIER_CANCELLED'
+
+export class SaveBarrierError extends Error {
+  constructor(
+    readonly code: SaveBarrierErrorCode,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'SaveBarrierError'
+  }
+}
+
+export interface SaveBarrierOptions {
+  filePath?: string | null
+  timeoutMs?: number
+  signal?: AbortSignal
+  isCurrent?: () => boolean
+}
+
+export interface SaveBarrierLease {
+  release: () => void
+}
+
+interface InternalBarrierLease {
+  generation: number
+  kind: 'save' | 'agent'
+}
+
+interface SaveBarrierWaiter {
+  generation: number
+  isCurrent?: () => boolean
+  settled: boolean
+  resolve: (lease: SaveBarrierLease) => void
+  reject: (error: Error) => void
+  cleanup: () => void
+}
+
+interface AgentBarrierWaiter {
+  generation: number
+  isCancelled?: () => CancellationErrorCode | null
+  settled: boolean
+  resolve: (lease: InternalBarrierLease | null) => void
+}
+
+const DEFAULT_SAVE_BARRIER_TIMEOUT_MS = 15_000
+const activeAgentBarriers = new Set<InternalBarrierLease>()
+const activeSaveBarriers = new Set<InternalBarrierLease>()
+const saveBarrierWaiters: SaveBarrierWaiter[] = []
+const agentBarrierWaiters: AgentBarrierWaiter[] = []
+
+function createSaveLease(internal: InternalBarrierLease): SaveBarrierLease {
+  let released = false
+  return {
+    release: () => {
+      if (released) return
+      released = true
+      if (activeSaveBarriers.delete(internal)) {
+        drainTransactionBarrierWaiters()
+      }
+    },
+  }
+}
+
+function releaseAgentBarrierLease(internal: InternalBarrierLease | null): void {
+  if (!internal) return
+  if (activeAgentBarriers.delete(internal)) {
+    drainTransactionBarrierWaiters()
+  }
+}
+
+function drainTransactionBarrierWaiters(): void {
+  while (saveBarrierWaiters.length > 0) {
+    if (activeAgentBarriers.size > 0 || activeSaveBarriers.size > 0) {
+      return
+    }
+    const waiter = saveBarrierWaiters.shift()!
+    if (waiter.settled) continue
+    waiter.settled = true
+    waiter.cleanup()
+    if (waiter.generation !== documentGeneration || waiter.isCurrent?.() === false) {
+      waiter.reject(new SaveBarrierError('SAVE_BARRIER_CANCELLED', 'Document changed while waiting for save barrier'))
+      continue
+    }
+    const internal: InternalBarrierLease = { generation: documentGeneration, kind: 'save' }
+    activeSaveBarriers.add(internal)
+    waiter.resolve(createSaveLease(internal))
+    return
+  }
+
+  while (agentBarrierWaiters.length > 0) {
+    if (activeSaveBarriers.size > 0 || saveBarrierWaiters.length > 0 || activeAgentBarriers.size > 0) {
+      return
+    }
+    const waiter = agentBarrierWaiters.shift()!
+    if (waiter.settled) continue
+    waiter.settled = true
+    if (waiter.generation !== documentGeneration || waiter.isCancelled?.()) {
+      waiter.resolve(null)
+      continue
+    }
+    const internal: InternalBarrierLease = { generation: documentGeneration, kind: 'agent' }
+    activeAgentBarriers.add(internal)
+    waiter.resolve(internal)
+    return
+  }
+}
+
+function wakeCancelledAgentBarrierWaiters(): void {
+  for (let i = agentBarrierWaiters.length - 1; i >= 0; i -= 1) {
+    const waiter = agentBarrierWaiters[i]!
+    if (waiter.generation !== documentGeneration || waiter.isCancelled?.()) {
+      agentBarrierWaiters.splice(i, 1)
+      if (!waiter.settled) {
+        waiter.settled = true
+        waiter.resolve(null)
+      }
+    }
+  }
+}
+
+function resetTransactionBarriersForGenerationChange(): void {
+  for (const lease of [...activeAgentBarriers]) {
+    if (lease.generation !== documentGeneration) {
+      activeAgentBarriers.delete(lease)
+    }
+  }
+  for (const lease of [...activeSaveBarriers]) {
+    if (lease.generation !== documentGeneration) {
+      activeSaveBarriers.delete(lease)
+    }
+  }
+  for (let i = saveBarrierWaiters.length - 1; i >= 0; i -= 1) {
+    const waiter = saveBarrierWaiters[i]!
+    if (waiter.generation !== documentGeneration || waiter.isCurrent?.() === false) {
+      saveBarrierWaiters.splice(i, 1)
+      if (!waiter.settled) {
+        waiter.settled = true
+        waiter.cleanup()
+        waiter.reject(new SaveBarrierError('SAVE_BARRIER_CANCELLED', 'Document changed while waiting for save barrier'))
+      }
+    }
+  }
+  wakeCancelledAgentBarrierWaiters()
+  drainTransactionBarrierWaiters()
+}
+
+function tryAcquireAgentBarrierSync(
+  expectedGeneration: number,
+  isCancelled?: () => CancellationErrorCode | null,
+): InternalBarrierLease | null | 'wait' {
+  if (expectedGeneration !== documentGeneration || isCancelled?.()) {
+    return null
+  }
+  if (activeSaveBarriers.size === 0 && saveBarrierWaiters.length === 0 && activeAgentBarriers.size === 0) {
+    const internal: InternalBarrierLease = { generation: expectedGeneration, kind: 'agent' }
+    activeAgentBarriers.add(internal)
+    return internal
+  }
+  return 'wait'
+}
+
+function acquireAgentBarrier(
+  expectedGeneration: number,
+  isCancelled?: () => CancellationErrorCode | null,
+): Promise<InternalBarrierLease | null> {
+  const syncLease = tryAcquireAgentBarrierSync(expectedGeneration, isCancelled)
+  if (syncLease !== 'wait') {
+    return Promise.resolve(syncLease)
+  }
+  return new Promise<InternalBarrierLease | null>((resolve) => {
+    agentBarrierWaiters.push({
+      generation: expectedGeneration,
+      isCancelled,
+      settled: false,
+      resolve,
+    })
+  })
+}
+
+function acquireSaveBarrierInternal(options?: SaveBarrierOptions): Promise<SaveBarrierLease> {
+  if (options?.isCurrent?.() === false) {
+    return Promise.reject(new SaveBarrierError('SAVE_BARRIER_CANCELLED', 'Document is no longer current'))
+  }
+  if (options?.signal?.aborted) {
+    return Promise.reject(new SaveBarrierError('SAVE_BARRIER_CANCELLED', 'Save barrier wait aborted'))
+  }
+  if (
+    options?.filePath !== undefined
+    && options.filePath !== null
+    && (state.filePath === null || !isSamePath(options.filePath, state.filePath))
+  ) {
+    return Promise.resolve({ release: () => {} })
+  }
+  const generation = documentGeneration
+  if (activeAgentBarriers.size === 0 && activeSaveBarriers.size === 0 && saveBarrierWaiters.length === 0) {
+    const internal: InternalBarrierLease = { generation, kind: 'save' }
+    activeSaveBarriers.add(internal)
+    return Promise.resolve(createSaveLease(internal))
+  }
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_SAVE_BARRIER_TIMEOUT_MS
+  return new Promise<SaveBarrierLease>((resolve, reject) => {
+    let timeoutId: ReturnType<typeof setTimeout> | null = null
+    const signal = options?.signal
+    const onAbort = () => {
+      if (waiter.settled) return
+      waiter.settled = true
+      const idx = saveBarrierWaiters.indexOf(waiter)
+      if (idx >= 0) saveBarrierWaiters.splice(idx, 1)
+      waiter.cleanup()
+      reject(new SaveBarrierError('SAVE_BARRIER_CANCELLED', 'Save barrier wait aborted'))
+      drainTransactionBarrierWaiters()
+    }
+    const waiter: SaveBarrierWaiter = {
+      generation,
+      isCurrent: options?.isCurrent,
+      settled: false,
+      resolve,
+      reject,
+      cleanup: () => {
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId)
+          timeoutId = null
+        }
+        signal?.removeEventListener('abort', onAbort)
+      },
+    }
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timeoutId = setTimeout(() => {
+        if (waiter.settled) return
+        waiter.settled = true
+        const idx = saveBarrierWaiters.indexOf(waiter)
+        if (idx >= 0) saveBarrierWaiters.splice(idx, 1)
+        waiter.cleanup()
+        reject(new SaveBarrierError('SAVE_BARRIER_TIMEOUT', 'Timed out waiting for active AI batch to finish before saving'))
+        drainTransactionBarrierWaiters()
+      }, timeoutMs)
+    }
+    saveBarrierWaiters.push(waiter)
+  })
+}
+
 function changeIdentity(kind: DocKind, filePath: string | null): void {
   const samePath = state.filePath === filePath
     || (state.filePath !== null && filePath !== null && isSamePath(state.filePath, filePath))
@@ -418,6 +662,7 @@ function changeIdentity(kind: DocKind, filePath: string | null): void {
   plainTextNotificationPending = false
   state.revision = 0
   lastAgentWorkbookFingerprint = null
+  resetTransactionBarriersForGenerationChange()
   notifyIdentityResetListeners()
 }
 let agentMutating = false
@@ -1207,6 +1452,22 @@ export const documentBridge = {
     return agentMutating
   },
 
+  acquireSaveBarrier(options?: SaveBarrierOptions): Promise<SaveBarrierLease> {
+    return acquireSaveBarrierInternal(options)
+  },
+
+  async runWithSaveBarrier<T>(
+    options: SaveBarrierOptions | undefined,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const lease = await acquireSaveBarrierInternal(options)
+    try {
+      return await work()
+    } finally {
+      lease.release()
+    }
+  },
+
   beginRun(runId: string, filePath: string | null): void {
     const mountedSameFile = Boolean(
       filePath !== null && state.filePath !== null && isSamePath(state.filePath, filePath),
@@ -1587,6 +1848,7 @@ export const documentBridge = {
                 ...(state.codeEditor ? { codeText: state.codeEditor.getValue() } : {}),
               }
             : null
+        let agentBarrierLease: InternalBarrierLease | null = null
         try {
           // A listener can switch tabs synchronously while handling preparation.
           if (!stillCurrent()) return stale()
@@ -1607,6 +1869,19 @@ export const documentBridge = {
             },
           }
           if (isMutatingOp) {
+            const syncLease = tryAcquireAgentBarrierSync(expectedGeneration, executionGuard.isCancelled)
+            agentBarrierLease = syncLease === 'wait'
+              ? await acquireAgentBarrier(expectedGeneration, executionGuard.isCancelled)
+              : syncLease
+            if (!stillCurrent()) return stale()
+            if (!agentBarrierLease) {
+              const cancelError = executionGuard.isCancelled()
+              if (cancelError) {
+                emitDocumentEvent('operation-rejected', operation, { message: cancelError })
+                return { success: false, cancelled: true, changed: false, operationId, revision: state.revision, error: cancelError }
+              }
+              return stale()
+            }
             lastAgentWorkbookFingerprint = null
             agentMutating = true
             suppressUserRevision = state.kind !== 'pdf'
@@ -1694,6 +1969,8 @@ export const documentBridge = {
           ) {
             lastAgentWorkbookFingerprint = computeCurrentWorkbookFingerprint()
           }
+          releaseAgentBarrierLease(agentBarrierLease)
+          agentBarrierLease = null
         }
       },
     )
@@ -1701,6 +1978,7 @@ export const documentBridge = {
 
   cancelRun(runId: string): void {
     operationQueue.cancelRun(runId)
+    wakeCancelledAgentBarrierWaiters()
     const targets = runTargetBindings.get(runId)
     if (targets) {
       for (const binding of targets.values()) {
@@ -1712,6 +1990,7 @@ export const documentBridge = {
 
   cancelOperation(operationId: string): void {
     operationQueue.cancelOperation(operationId)
+    wakeCancelledAgentBarrierWaiters()
   },
 
   markUserEdit(): void {
