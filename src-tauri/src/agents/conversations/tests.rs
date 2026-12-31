@@ -2085,3 +2085,205 @@ fn save_enforces_tool_call_count_and_name_caps() {
     assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
     assert_eq!(err.details.as_ref().unwrap()["kind"], "message-tool-action");
 }
+
+#[test]
+fn background_reconcile_preserves_unsupported_v2_record_and_quarantines_corrupt_record() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+
+    for (id, title) in [
+        ("conv-good", "Good Conversation"),
+        ("conv-v2", "Future Conversation"),
+        ("conv-bad", "Corrupt Conversation"),
+    ] {
+        store
+            .save(ConversationSaveRequest {
+                id: id.into(),
+                title: Some(title.into()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: format!("hello {id}"),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                }],
+            })
+            .unwrap();
+    }
+    drop(store);
+
+    let v2_path = root.join("conv-v2.json");
+    let v2_bytes = serde_json::to_vec_pretty(&serde_json::json!({
+        "version": DATA_SCHEMA_VERSION + 1,
+        "conversation": {
+            "summary": {
+                "id": "conv-v2",
+                "title": "Future Conversation"
+            },
+            "messages": []
+        }
+    }))
+    .unwrap();
+    fs::write(&v2_path, &v2_bytes).unwrap();
+
+    let bad_path = root.join("conv-bad.json");
+    fs::write(&bad_path, b"{corrupt-json").unwrap();
+
+    // `index.json` still lists all three ids so cold start takes the fast path
+    // and runs `spawn_background_reconcile`.
+    let notices = new_recovery_notices();
+    let reopened =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let listed_ids: Vec<String> = reopened
+            .list()
+            .iter()
+            .map(|summary| summary.id.clone())
+            .collect();
+        let has_unsupported = notices.lock().iter().any(|notice| {
+            notice.resource == "conversation record"
+                && notice.action == "unsupported-version"
+                && notice.path == v2_path.to_string_lossy()
+        });
+        let has_quarantined = notices.lock().iter().any(|notice| {
+            notice.resource == "conversation record"
+                && notice.action == "quarantined"
+                && notice.path.contains("conv-bad.json.corrupt.")
+        });
+        if listed_ids == vec!["conv-good".to_owned()] && has_unsupported && has_quarantined {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for background reconcile on mixed v2 + corrupt directory"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // High-version record must remain completely untouched on disk.
+    assert!(v2_path.is_file());
+    assert_eq!(fs::read(&v2_path).unwrap(), v2_bytes);
+    assert!(!bad_path.exists());
+
+    // Re-running background reconcile must not duplicate the version alert.
+    let unsupported_count_before = notices
+        .lock()
+        .iter()
+        .filter(|notice| notice.action == "unsupported-version")
+        .count();
+    assert_eq!(unsupported_count_before, 1);
+    reopened.spawn_background_reconcile();
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let unsupported_count_after = notices
+        .lock()
+        .iter()
+        .filter(|notice| notice.action == "unsupported-version")
+        .count();
+    assert_eq!(unsupported_count_after, 1);
+}
+
+#[test]
+fn background_reconcile_syncs_memory_and_reports_notice_when_index_write_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let notices = new_recovery_notices();
+    let store =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+
+    for (id, title) in [("conv-good", "Good"), ("conv-bad", "Bad")] {
+        store
+            .save(ConversationSaveRequest {
+                id: id.into(),
+                title: Some(title.into()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: format!("hello {id}"),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                }],
+            })
+            .unwrap();
+    }
+
+    let bad_path = root.join("conv-bad.json");
+    let index_path = root.join("index.json");
+
+    // Hold `write_gate` while staging the corrupt file and blocking `index.json`
+    // with a directory so `atomic_write_json(&store.index_path, ...)` fails
+    // deterministically during background reconciliation.
+    let gate = store.write_gate.lock();
+    fs::write(&bad_path, b"{corrupt-json").unwrap();
+    fs::remove_file(&index_path).unwrap();
+    fs::create_dir(&index_path).unwrap();
+    store.spawn_background_reconcile();
+    drop(gate);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let has_index_error = notices.lock().iter().any(|notice| {
+            notice.resource == "conversation index"
+                && notice.action == "index-write-failed"
+                && notice.path == index_path.to_string_lossy()
+        });
+        if has_index_error {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for index-write-failed notice during background reconcile"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    assert!(!bad_path.exists());
+    let listed_ids: Vec<String> = store
+        .list()
+        .iter()
+        .map(|summary| summary.id.clone())
+        .collect();
+    assert_eq!(listed_ids, vec!["conv-good".to_owned()]);
+    assert!(notices.lock().iter().any(|notice| {
+        notice.resource == "conversation record"
+            && notice.action == "quarantined"
+            && notice.path.contains("conv-bad.json.corrupt.")
+    }));
+}
+
+#[test]
+fn background_reconcile_reports_notice_on_directory_scan_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let notices = new_recovery_notices();
+    let store =
+        ConversationStore::new_with_recovery(root.clone(), temp.path(), notices.clone()).unwrap();
+
+    fs::remove_dir_all(&root).unwrap();
+    store.spawn_background_reconcile();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let has_scan_error = notices.lock().iter().any(|notice| {
+            notice.resource == "conversation index"
+                && notice.action == "reconcile-failed"
+                && notice.path == root.to_string_lossy()
+        });
+        if has_scan_error {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for reconcile-failed notice on missing root directory"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}

@@ -189,16 +189,23 @@ pub(super) struct OversizedConversationRecord {
     pub(super) read_bytes: usize,
 }
 
+pub(super) struct UnsupportedConversationRecord {
+    pub(super) path: PathBuf,
+    pub(super) error: AppError,
+}
+
 pub(super) struct ScanOutcome {
     pub(super) summaries: Vec<Arc<ConversationSummary>>,
     pub(super) corrupt: Vec<CorruptConversationRecord>,
     pub(super) oversized: Vec<OversizedConversationRecord>,
+    pub(super) unsupported: Vec<UnsupportedConversationRecord>,
 }
 
 pub(super) fn scan_conversation_records_raw(root: &Path) -> AppResult<ScanOutcome> {
     let mut summaries = Vec::new();
     let mut corrupt = Vec::new();
     let mut oversized = Vec::new();
+    let mut unsupported = Vec::new();
     let mut read_buf = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -237,7 +244,7 @@ pub(super) fn scan_conversation_records_raw(root: &Path) -> AppResult<ScanOutcom
                 reason: "Conversation id does not match its file name".to_owned(),
             }),
             Err(error) if error.code == crate::error::codes::UNSUPPORTED_DATA_VERSION => {
-                return Err(error)
+                unsupported.push(UnsupportedConversationRecord { path, error });
             }
             Err(error) => corrupt.push(CorruptConversationRecord {
                 path,
@@ -246,10 +253,12 @@ pub(super) fn scan_conversation_records_raw(root: &Path) -> AppResult<ScanOutcom
         }
     }
     sort_summaries(&mut summaries);
+    unsupported.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(ScanOutcome {
         summaries,
         corrupt,
         oversized,
+        unsupported,
     })
 }
 
@@ -266,6 +275,34 @@ pub(super) fn record_oversized_notices(
             format!(
                 "Skipped oversized conversation record ({} bytes read, limit {MAX_CONVERSATION_RECORD_BYTES})",
                 record.read_bytes
+            ),
+        );
+    }
+}
+
+pub(super) fn record_unsupported_notices(
+    unsupported: &[UnsupportedConversationRecord],
+    notices: &RecoveryNotices,
+) {
+    for record in unsupported {
+        log::warn!(
+            "Skipped conversation record with unsupported data version (path={}): {}",
+            record.path.display(),
+            record.error
+        );
+        eprintln!(
+            "[wae-conv-reconcile] unsupported data version (path={}): {}",
+            record.path.display(),
+            record.error
+        );
+        push_recovery_notice(
+            notices,
+            "conversation record",
+            "unsupported-version",
+            &record.path,
+            format!(
+                "Skipped conversation record with unsupported data version (original file preserved): {}",
+                record.error
             ),
         );
     }
@@ -377,6 +414,9 @@ pub(super) fn scan_conversation_records(
     notices: &RecoveryNotices,
 ) -> AppResult<Vec<Arc<ConversationSummary>>> {
     let mut outcome = scan_conversation_records_raw(root)?;
+    if let Some(unsupported) = outcome.unsupported.into_iter().next() {
+        return Err(unsupported.error);
+    }
     record_oversized_notices(&outcome.oversized, notices);
     let recovered = quarantine_corrupt_records(&outcome.corrupt, notices)?;
     for summary in recovered {
@@ -526,10 +566,17 @@ mod tests {
         )
         .unwrap();
 
-        let error = scan_conversation_records_raw(root)
-            .err()
-            .expect("expected UNSUPPORTED_DATA_VERSION error");
-        assert_eq!(error.code, crate::error::codes::UNSUPPORTED_DATA_VERSION);
+        let outcome = scan_conversation_records_raw(root)
+            .expect("expected raw scan to collect unsupported version per file");
+        assert!(outcome.summaries.is_empty());
+        assert!(outcome.corrupt.is_empty());
+        assert!(outcome.oversized.is_empty());
+        assert_eq!(outcome.unsupported.len(), 1);
+        assert_eq!(outcome.unsupported[0].path, root.join("future-conv.json"));
+        assert_eq!(
+            outcome.unsupported[0].error.code,
+            crate::error::codes::UNSUPPORTED_DATA_VERSION
+        );
     }
 
     #[test]

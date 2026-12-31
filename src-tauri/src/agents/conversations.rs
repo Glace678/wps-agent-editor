@@ -361,11 +361,30 @@ impl ConversationStore {
                 const MAX_RETRIES: usize = 2;
                 for _ in 0..=MAX_RETRIES {
                     let epoch_before = store.write_epoch.load(Ordering::Acquire);
-                    let Ok(mut outcome) = scan_conversation_records_raw(&store.root) else {
-                        return;
+                    let mut outcome = match scan_conversation_records_raw(&store.root) {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            log::warn!(
+                                "Background conversation reconcile scan failed (root={}): {error}",
+                                store.root.display()
+                            );
+                            eprintln!(
+                                "[wae-conv-reconcile] scan failed (root={}): {error}",
+                                store.root.display()
+                            );
+                            push_recovery_notice(
+                                &store.notices,
+                                "conversation index",
+                                "reconcile-failed",
+                                &store.root,
+                                format!("Background conversation scan failed: {error}"),
+                            );
+                            return;
+                        }
                     };
                     if outcome.corrupt.is_empty()
                         && outcome.oversized.is_empty()
+                        && outcome.unsupported.is_empty()
                         && summaries_match(&store.summaries.read(), &outcome.summaries)
                     {
                         return;
@@ -375,11 +394,29 @@ impl ConversationStore {
                         continue;
                     }
                     record_oversized_notices(&outcome.oversized, &store.notices);
-                    let Ok(recovered) =
-                        quarantine_corrupt_records(&outcome.corrupt, &store.notices)
-                    else {
-                        return;
-                    };
+                    record_unsupported_notices(&outcome.unsupported, &store.notices);
+                    let recovered =
+                        match quarantine_corrupt_records(&outcome.corrupt, &store.notices) {
+                            Ok(recovered) => recovered,
+                            Err(error) => {
+                                log::warn!(
+                                    "Background conversation reconcile recovery failed (root={}): {error}",
+                                    store.root.display()
+                                );
+                                eprintln!(
+                                    "[wae-conv-reconcile] recovery failed (root={}): {error}",
+                                    store.root.display()
+                                );
+                                push_recovery_notice(
+                                    &store.notices,
+                                    "conversation index",
+                                    "reconcile-failed",
+                                    &store.root,
+                                    format!("Background conversation recovery failed: {error}"),
+                                );
+                                return;
+                            }
+                        };
                     let recovered_any = !recovered.is_empty();
                     if recovered_any {
                         store.write_epoch.fetch_add(1, Ordering::AcqRel);
@@ -392,18 +429,37 @@ impl ConversationStore {
                     {
                         return;
                     }
-                    if atomic_write_json(
+                    let index_write_result = atomic_write_json(
                         &store.index_path,
                         &ConversationIndexRef {
                             version: DATA_SCHEMA_VERSION,
                             conversations: &outcome.summaries,
                         },
-                    )
-                    .is_ok()
-                    {
-                        let _old = std::mem::replace(
-                            &mut *store.summaries.write(),
-                            Arc::new(outcome.summaries),
+                    );
+                    let _old = std::mem::replace(
+                        &mut *store.summaries.write(),
+                        Arc::new(outcome.summaries),
+                    );
+                    if !recovered_any {
+                        store.write_epoch.fetch_add(1, Ordering::AcqRel);
+                    }
+                    if let Err(error) = index_write_result {
+                        log::warn!(
+                            "Background conversation reconcile failed to persist index (path={}): {error}",
+                            store.index_path.display()
+                        );
+                        eprintln!(
+                            "[wae-conv-reconcile] index write failed (path={}): {error}",
+                            store.index_path.display()
+                        );
+                        push_recovery_notice(
+                            &store.notices,
+                            "conversation index",
+                            "index-write-failed",
+                            &store.index_path,
+                            format!(
+                                "Failed to persist rebuilt conversation index (will retry on next save or startup): {error}"
+                            ),
                         );
                     }
                     return;
