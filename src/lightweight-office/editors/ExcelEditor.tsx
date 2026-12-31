@@ -1,4 +1,5 @@
 import { AppError, desktopApi } from '@/platform'
+import { releaseDocumentGrant } from '@/platform/grants'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, Info, X } from 'lucide-react'
 import '../../../node_modules/@fortune-sheet/react/dist/index.css'
@@ -1205,52 +1206,68 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         if (!snapshot?.length) {
           throw new Error(t('excelEditor.cannotLoadGeneric'))
         }
-        const isCsvTarget = getExtension(target) === 'csv'
         const preservationAssessment = evaluatePreservedPartsForExport(
           snapshot,
           workbookMetadataRef.current,
           unmodeledPartsRef.current ?? undefined,
         )
         const hasLegacyUntrackedCharts = hasUnsupportedChartsRef.current && !preservationAssessment.hasUnmodeledParts
-        const needsUnmodeledPartsConfirm = (
-          preservationAssessment.hasUnmodeledParts
-          && (isCsvTarget || !preservationAssessment.canPreserveLosslessly)
-        ) || hasLegacyUntrackedCharts
-        if (needsUnmodeledPartsConfirm) {
-          const countsForConfirm = isCsvTarget && unmodeledPartsRef.current
-            ? unmodeledPartsRef.current.counts
-            : preservationAssessment.atRiskCounts
-          const partsSummary = formatUnmodeledPartsSummary(countsForConfirm)
-          const confirmMessage = partsSummary
-            ? t('excelEditor.unmodeledPartsSaveConfirm', { parts: partsSummary })
-            : t('excelEditor.unsupportedChartsSaveConfirm')
-          const confirmed = await confirmDialog(confirmMessage)
-          if (!confirmed || !isCurrent()) {
-            throw new Error(t('errors.cancelled'))
+        const releaseUnusedTargetGrant = (targetPath: string) => {
+          if (
+            !isSamePath(targetPath, filePath)
+            && !isSamePath(useEditorStore.getState().currentFile ?? '', targetPath)
+          ) {
+            releaseDocumentGrant(targetPath)
           }
         }
-        if (isCsvTarget && snapshot.length > 1) {
-          const confirmed = await confirmDialog(t('excelEditor.csvMultiSheetSaveConfirm'))
-          if (!confirmed || !isCurrent()) {
+        const buildExportBufferForTarget = async (
+          targetPath: string,
+        ): Promise<{ buffer: ArrayBuffer; isCsvTarget: boolean }> => {
+          const isCsvTarget = getExtension(targetPath) === 'csv'
+          const needsUnmodeledPartsConfirm = (
+            preservationAssessment.hasUnmodeledParts
+            && (isCsvTarget || !preservationAssessment.canPreserveLosslessly)
+          ) || hasLegacyUntrackedCharts
+          if (needsUnmodeledPartsConfirm) {
+            const countsForConfirm = isCsvTarget && unmodeledPartsRef.current
+              ? unmodeledPartsRef.current.counts
+              : preservationAssessment.atRiskCounts
+            const partsSummary = formatUnmodeledPartsSummary(countsForConfirm)
+            const confirmMessage = partsSummary
+              ? t('excelEditor.unmodeledPartsSaveConfirm', { parts: partsSummary })
+              : t('excelEditor.unsupportedChartsSaveConfirm')
+            const confirmed = await confirmDialog(confirmMessage)
+            if (!confirmed || !isCurrent()) {
+              throw new Error(t('errors.cancelled'))
+            }
+          }
+          if (isCsvTarget && snapshot.length > 1) {
+            const confirmed = await confirmDialog(t('excelEditor.csvMultiSheetSaveConfirm'))
+            if (!confirmed || !isCurrent()) {
+              throw new Error(t('errors.cancelled'))
+            }
+          }
+          let exportBuffer: ArrayBuffer | null = isCsvTarget
+            ? sheetsToCsvBuffer(snapshot)
+            : await exportSheetsToXlsxBuffer(
+                snapshot,
+                workbookMetadataRef.current
+                  ? {
+                      workbookMetadata: workbookMetadataRef.current,
+                      allowDegradedPreservation: !preservationAssessment.canPreserveLosslessly,
+                    }
+                  : undefined,
+              )
+          if (!isCurrent()) {
+            exportBuffer = null
             throw new Error(t('errors.cancelled'))
           }
+          return { buffer: exportBuffer, isCsvTarget }
         }
         const writtenFingerprint = fingerprintExcelSheets(snapshot)
-        let buffer: ArrayBuffer | null = isCsvTarget
-          ? sheetsToCsvBuffer(snapshot)
-          : await exportSheetsToXlsxBuffer(
-              snapshot,
-              workbookMetadataRef.current
-                ? {
-                    workbookMetadata: workbookMetadataRef.current,
-                    allowDegradedPreservation: !preservationAssessment.canPreserveLosslessly,
-                  }
-                : undefined,
-            )
-        if (!isCurrent()) {
-          buffer = null
-          throw new Error(t('errors.cancelled'))
-        }
+        const initialExport = await buildExportBufferForTarget(target)
+        let buffer: ArrayBuffer | null = initialExport.buffer
+        let wroteIsCsvTarget = initialExport.isCsvTarget
         let wroteTarget = target
         let overwritesOriginalTarget = overwritesOriginal
         const expectedBaseline = mode === 'save' && overwritesOriginal
@@ -1283,12 +1300,36 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
             } else if (choice === 'save-as') {
               const defaultName = wroteTarget.split(/[/\\]/).pop() || 'workbook.xlsx'
               const selected = await selectGuardedSaveAsPath(defaultName, filePath)
-              if (!selected || !isCurrent()) {
+              if (!selected) {
+                throw new Error(t('errors.cancelled'))
+              }
+              if (!isCurrent()) {
+                releaseUnusedTargetGrant(selected)
                 throw new Error(t('errors.cancelled'))
               }
               wroteTarget = selected
               overwritesOriginalTarget = normalizeWorkbookCacheKey(wroteTarget) === normalizeWorkbookCacheKey(filePath)
-              await saveFileBuffer(wroteTarget, buffer)
+              if (getExtension(selected) !== getExtension(target)) {
+                let nextBuffer: ArrayBuffer | null = null
+                try {
+                  const rebuilt = await buildExportBufferForTarget(selected)
+                  nextBuffer = rebuilt.buffer
+                  wroteIsCsvTarget = rebuilt.isCsvTarget
+                  await saveFileBuffer(wroteTarget, nextBuffer)
+                } catch (saveAsError) {
+                  releaseUnusedTargetGrant(selected)
+                  throw saveAsError
+                } finally {
+                  nextBuffer = null
+                }
+              } else {
+                try {
+                  await saveFileBuffer(wroteTarget, buffer)
+                } catch (saveAsError) {
+                  releaseUnusedTargetGrant(selected)
+                  throw saveAsError
+                }
+              }
             } else {
               throw new Error(t('errors.cancelled'))
             }
@@ -1305,7 +1346,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         if (!isCurrent()) {
           throw new Error(t('errors.cancelled'))
         }
-        if (overwritesOriginalTarget && (!preservationAssessment.canPreserveLosslessly || isCsvTarget)) {
+        if (overwritesOriginalTarget && (!preservationAssessment.canPreserveLosslessly || wroteIsCsvTarget)) {
           hasUnsupportedChartsRef.current = false
           unmodeledPartsRef.current = null
           setUnsupportedChartCount(0)
