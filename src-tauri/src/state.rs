@@ -2843,4 +2843,122 @@ mod tests {
         assert!(!state.agent_runtime.has_attachment_session("conv-idle"));
         assert_eq!(state.agent_runtime.attachment_cache_stats(), (0, 0));
     }
+
+    #[test]
+    fn set_open_files_then_current_file_with_seq_tracks_active_tab_and_notifies_matching_peers() {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        let doc_a = temp.path().join("slides.pptx");
+        let doc_b = temp.path().join("report.docx");
+        let doc_c = temp.path().join("notes.md");
+        std::fs::write(&doc_a, b"pptx").unwrap();
+        std::fs::write(&doc_b, b"docx").unwrap();
+        std::fs::write(&doc_c, b"md").unwrap();
+
+        let canonical_a = std::fs::canonicalize(&doc_a).unwrap();
+        let canonical_b = std::fs::canonicalize(&doc_b).unwrap();
+        let canonical_c = std::fs::canonicalize(&doc_c).unwrap();
+        let key_a = simplified_canonical_key(&canonical_a);
+        let key_b = simplified_canonical_key(&canonical_b);
+
+        let grant_1_a = GrantedPath {
+            path: canonical_a.to_string_lossy().into_owned(),
+            grant_id: "g-1-a".to_owned(),
+        };
+        let grant_1_b = GrantedPath {
+            path: canonical_b.to_string_lossy().into_owned(),
+            grant_id: "g-1-b".to_owned(),
+        };
+        let grant_1_c = GrantedPath {
+            path: canonical_c.to_string_lossy().into_owned(),
+            grant_id: "g-1-c".to_owned(),
+        };
+
+        // win-2 holds doc_b; win-3 holds only doc_a.
+        assert!(state.set_window_open_files_with_seq(
+            "win-2",
+            vec![GrantedPath {
+                path: canonical_b.to_string_lossy().into_owned(),
+                grant_id: "g-2-b".to_owned(),
+            }],
+            Some(1),
+        ));
+        assert!(state.set_window_open_files_with_seq(
+            "win-3",
+            vec![GrantedPath {
+                path: canonical_a.to_string_lossy().into_owned(),
+                grant_id: "g-3-a".to_owned(),
+            }],
+            Some(1),
+        ));
+
+        // win-1 restores/opens [A, B] (seq=1) and explicitly activates B (seq=2).
+        assert!(state.set_window_open_files_with_seq(
+            "win-1",
+            vec![grant_1_a.clone(), grant_1_b.clone()],
+            Some(1),
+        ));
+        assert!(state.set_window_current_file_with_seq("win-1", Some(grant_1_b.clone()), Some(2)));
+
+        assert_eq!(state.active_document_path_key("win-1"), Some(key_b.clone()));
+        assert_eq!(
+            state
+                .active_document_grant("win-1")
+                .map(|grant| grant.grant_id),
+            Some("g-1-b".to_owned()),
+        );
+
+        let active_key = state.active_document_path_key("win-1").unwrap();
+        let peers = state.peer_windows_with_path_key("win-1", &active_key);
+        assert_eq!(peers, vec!["win-2".to_owned()]);
+
+        let mut delivered: Vec<(String, DocumentExternalChangePayload)> = Vec::new();
+        let delivered_count = emit_external_change_to_peers(
+            &peers,
+            DocumentExternalChangePayload {
+                path: active_key.clone(),
+                source_window: "win-1".to_owned(),
+                source: "agent-write".to_owned(),
+                action: Some("word.replace_text".to_owned()),
+            },
+            |peer, payload| {
+                delivered.push((peer.to_owned(), payload.clone()));
+                Ok(())
+            },
+        );
+        assert_eq!(delivered_count, 1);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].0, "win-2");
+        assert_eq!(delivered[0].1.path, key_b);
+
+        // Closing the first active tab in [A, B, C] -> [B, C] (seq=5) followed by
+        // set_window_current_file_with_seq(Some(B), seq=6) keeps active_document_path_key on B.
+        assert!(state.set_window_open_files_with_seq(
+            "win-1",
+            vec![grant_1_a.clone(), grant_1_b.clone(), grant_1_c.clone()],
+            Some(3),
+        ));
+        assert!(state.set_window_current_file_with_seq("win-1", Some(grant_1_a), Some(4)));
+        assert_eq!(state.active_document_path_key("win-1"), Some(key_a));
+
+        assert!(state.set_window_open_files_with_seq(
+            "win-1",
+            vec![grant_1_b.clone(), grant_1_c],
+            Some(5),
+        ));
+        assert!(state.set_window_current_file_with_seq("win-1", Some(grant_1_b), Some(6)));
+        assert_eq!(state.active_document_path_key("win-1"), Some(key_b));
+        assert_eq!(
+            state
+                .active_document_grant("win-1")
+                .map(|grant| grant.grant_id),
+            Some("g-1-b".to_owned()),
+        );
+
+        // A stale out-of-order seq must not clobber the active document.
+        assert!(!state.set_window_current_file_with_seq("win-1", None, Some(5)));
+        assert!(state.active_document_path_key("win-1").is_some());
+    }
 }
