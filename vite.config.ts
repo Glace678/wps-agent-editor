@@ -172,6 +172,13 @@ export default defineConfig({
           if (isSuperdocMainChunk) {
             return 'assets/superdoc-[hash].js'
           }
+          const isSuperdocMarkdownChunk = chunkInfo.moduleIds.some((moduleId) => {
+            const normalized = moduleId.replaceAll('\\', '/')
+            return normalized.endsWith('/node_modules/superdoc/dist/chunks/superdoc-markdown-runtime.es.js')
+          })
+          if (isSuperdocMarkdownChunk) {
+            return 'assets/superdoc-markdown-[hash].js'
+          }
           return 'assets/[name]-[hash].js'
         },
         manualChunks(id) {

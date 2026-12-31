@@ -423,6 +423,71 @@ for (const name of wordAppChunks) {
     'SuperDoc progressive pagination forwarding missing from ' + name,
   )
 }
+const superdocJszipEsm = existsSync(path.join(chunksDir, 'jszip-C49i9kUs.es.js'))
+  ? readText(path.join(chunksDir, 'jszip-C49i9kUs.es.js'))
+  : ''
+check(
+  superdocJszipEsm.includes('import JSZip from "jszip";')
+    && superdocJszipEsm.includes('return JSZip;')
+    && !superdocJszipEsm.includes("Corrupted zip: can't find end of central directory"),
+  'SuperDoc ESM jszip deduplication markers missing from dist/chunks/jszip-C49i9kUs.es.js',
+)
+const superdocJszipCjs = existsSync(path.join(chunksDir, 'jszip-4KbV_vHe.cjs'))
+  ? readText(path.join(chunksDir, 'jszip-4KbV_vHe.cjs'))
+  : ''
+check(
+  superdocJszipCjs.includes('return require("jszip");')
+    && !superdocJszipCjs.includes("Corrupted zip: can't find end of central directory"),
+  'SuperDoc CJS jszip deduplication markers missing from dist/chunks/jszip-4KbV_vHe.cjs',
+)
+const superdocEntryEsm = existsSync(path.join(root, 'node_modules', 'superdoc', 'dist', 'superdoc.es.js'))
+  ? readText(path.join(root, 'node_modules', 'superdoc', 'dist', 'superdoc.es.js'))
+  : ''
+check(
+  !superdocEntryEsm.includes('unified-BDuVPlMu.es.js'),
+  'superdoc/dist/superdoc.es.js must not statically import unified-BDuVPlMu.es.js',
+)
+const superdocConverterEsm = existsSync(path.join(chunksDir, 'SuperConverter-SsIUcBUk.es.js'))
+  ? readText(path.join(chunksDir, 'SuperConverter-SsIUcBUk.es.js'))
+  : ''
+check(
+  superdocConverterEsm.includes('import { getLoadedSuperdocMarkdownRuntime, loadSuperdocMarkdownRuntime } from "./superdoc-markdown-loader.es.js";')
+    && !superdocConverterEsm.includes('from "./remark-gfm-BUJjZJLy.es.js"')
+    && !superdocConverterEsm.includes('from "./unified-BDuVPlMu.es.js"')
+    && !superdocConverterEsm.includes('from "./micromark-util-decode-string-BhDR0CIV.es.js"')
+    && !superdocConverterEsm.includes('from "./handle-DtPpeyk_.es.js"'),
+  'SuperDoc ESM SuperConverter lazy Markdown markers missing from dist/chunks/SuperConverter-SsIUcBUk.es.js',
+)
+const superdocSrcEsm = existsSync(path.join(chunksDir, 'src-CcBJnYZd.es.js'))
+  ? readText(path.join(chunksDir, 'src-CcBJnYZd.es.js'))
+  : ''
+check(
+  superdocSrcEsm.includes('import { getLoadedSuperdocMarkdownRuntime, loadSuperdocMarkdownRuntime } from "./superdoc-markdown-loader.es.js";')
+    && !superdocSrcEsm.includes('from "./remark-gfm-BUJjZJLy.es.js"')
+    && !superdocSrcEsm.includes('from "./remark-stringify-BZvKOjUX.es.js"')
+    && !superdocSrcEsm.includes('from "./unified-BDuVPlMu.es.js"')
+    && superdocSrcEsm.includes('const mdRuntime = await loadSuperdocMarkdownRuntime();'),
+  'SuperDoc ESM src lazy Markdown markers missing from dist/chunks/src-CcBJnYZd.es.js',
+)
+const superdocMarkdownLoaderEsm = existsSync(path.join(chunksDir, 'superdoc-markdown-loader.es.js'))
+  ? readText(path.join(chunksDir, 'superdoc-markdown-loader.es.js'))
+  : ''
+check(
+  superdocMarkdownLoaderEsm.includes('export function createSuperdocMarkdownRuntimeLoader(')
+    && superdocMarkdownLoaderEsm.includes('import("./superdoc-markdown-runtime.es.js")'),
+  'SuperDoc Markdown loader missing from dist/chunks/superdoc-markdown-loader.es.js',
+)
+const superdocMarkdownRuntimeEsm = existsSync(path.join(chunksDir, 'superdoc-markdown-runtime.es.js'))
+  ? readText(path.join(chunksDir, 'superdoc-markdown-runtime.es.js'))
+  : ''
+check(
+  superdocMarkdownRuntimeEsm.includes('export function getSuperdocMarkdownRuntime()')
+    && superdocMarkdownRuntimeEsm.includes('parseMarkdownToAst')
+    && superdocMarkdownRuntimeEsm.includes('createMarkdownConverter')
+    && superdocMarkdownRuntimeEsm.includes('stringifyMdastToMarkdown')
+    && superdocMarkdownRuntimeEsm.includes('exportHtmlToMarkdown'),
+  'SuperDoc Markdown runtime exports missing from dist/chunks/superdoc-markdown-runtime.es.js',
+)
 const superdocPatchPath = path.join(root, 'patches', 'superdoc+1.44.0.patch')
 if (existsSync(superdocPatchPath)) {
   const superdocPatchSource = readText(superdocPatchPath)
