@@ -724,14 +724,28 @@ function isValidNormalizedRect(rect: PdfNormalizedRect): boolean {
   )
 }
 
-function extractMatchSnippet(sourceText: string, query: string): string {
+function extractMatchSnippet(sourceText: string, query: string, occurrenceIndex = 0): string {
   const trimmedQuery = query.trim()
   if (!sourceText) {
     return trimmedQuery
   }
   const lowerSource = sourceText.toLowerCase()
   const lowerQuery = trimmedQuery.toLowerCase()
-  const idx = lowerQuery ? lowerSource.indexOf(lowerQuery) : -1
+  const targetOccurrence = Number.isInteger(occurrenceIndex) && occurrenceIndex > 0 ? occurrenceIndex : 0
+  let idx = -1
+  if (lowerQuery) {
+    let searchFrom = 0
+    let lastFound = -1
+    for (let current = 0; current <= targetOccurrence; current += 1) {
+      const found = lowerSource.indexOf(lowerQuery, searchFrom)
+      if (found < 0) {
+        break
+      }
+      lastFound = found
+      searchFrom = found + lowerQuery.length
+    }
+    idx = lastFound
+  }
   if (idx < 0) {
     const compact = sourceText.replace(/\s+/g, ' ').trim()
     return compact.slice(0, PDF_SNIPPET_CONTEXT_CHARS * 2)
@@ -1030,8 +1044,11 @@ export function createPdfBridgeAdapter(
         && activeCache.epoch === ctx.editEpochRef.current
         && activeCache.pages instanceof Map,
       )
-      return searchResult.matches.map((match, matchIndex) => {
+      const pageMatchCounts = new Map<number, number>()
+      return searchResult.matches.map((match) => {
         const pageNumber = match.pageIndex + 1
+        const pageMatchIndex = pageMatchCounts.get(match.pageIndex) ?? 0
+        pageMatchCounts.set(match.pageIndex, pageMatchIndex + 1)
         let pageText = ''
         if (cacheValid && activeCache) {
           const cachedPage = readCachedPageText(activeCache, pageNumber)
@@ -1048,10 +1065,10 @@ export function createPdfBridgeAdapter(
         return {
           page: pageNumber,
           pageIndex: match.pageIndex,
-          matchIndex,
+          matchIndex: pageMatchIndex,
           bbox: unionNormalizedRects(match.rects),
           rects: match.rects,
-          snippet: extractMatchSnippet(pageText, trimmedQuery),
+          snippet: extractMatchSnippet(pageText, trimmedQuery, pageMatchIndex),
         }
       })
     },
@@ -1135,6 +1152,7 @@ export function createPdfBridgeAdapter(
         ok: true,
         page: target.page,
         ...(resolvedBbox ? { bbox: resolvedBbox } : {}),
+        ...(resolvedRects && resolvedRects.length > 0 ? { rects: resolvedRects } : {}),
         docVersion: currentVersion,
       }
     },

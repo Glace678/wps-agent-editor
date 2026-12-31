@@ -242,6 +242,7 @@ export interface LocateResult {
   error?: string
   page?: number
   bbox?: PdfNormalizedRect
+  rects?: PdfNormalizedRect[]
   docVersion?: string
 }
 
@@ -282,6 +283,7 @@ export interface DocumentEvent {
   range?: DocumentRange
   text?: string
   bbox?: PdfNormalizedRect
+  rects?: PdfNormalizedRect[]
   matchIndex?: number
   docVersion?: string
   phase?: string

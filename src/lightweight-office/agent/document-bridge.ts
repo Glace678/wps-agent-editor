@@ -1395,10 +1395,14 @@ export const documentBridge = {
       }
       const resolvedPage = matchResult.page ?? page
       const resolvedBbox = matchResult.bbox ?? target.bbox
+      const resolvedRects = matchResult.rects && matchResult.rects.length > 0
+        ? matchResult.rects
+        : undefined
       emitDocumentEvent('cursor-moved', locateCommand, {
         position: { page: resolvedPage },
         text: target.searchText,
         ...(resolvedBbox ? { bbox: resolvedBbox } : {}),
+        ...(resolvedRects ? { rects: resolvedRects } : {}),
         ...(target.matchIndex !== undefined ? { matchIndex: target.matchIndex } : {}),
         docVersion: matchResult.docVersion ?? docVersion,
       })
