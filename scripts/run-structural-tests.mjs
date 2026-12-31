@@ -50,6 +50,7 @@ export const STRUCTURAL_TESTS = [
   'test-agent-model-picker.ts',
   'test-agent-provider-and-ollama-perf.ts',
   'test-agent-reasoning-switch-and-cache-scope.ts',
+  'test-agent-sidebar-load-retry.ts',
   'test-agent-store-memory-bounds.ts',
   'test-agent-store-state.ts',
   'test-agent-stream-flush-and-restore.ts',

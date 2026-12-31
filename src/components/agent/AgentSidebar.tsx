@@ -62,6 +62,7 @@ import {
 } from '@/lib/agent-session-lifecycle'
 import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
 import type { AgentAttachment, AgentCollaborationEvent, AgentConfig, AgentReasoningSelection, ChatMessage, CollaborationMode } from '@/types/agent'
+import type { ConversationSummary } from '@/types/generated'
 import type { ProviderDefinition } from '@/types/provider'
 
 // Settings and multi-agent collaboration UI are not part of the first workspace paint.
@@ -131,6 +132,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const pendingCollaborationEventsRef = useRef<AgentCollaborationEvent[]>([])
   const collaborationFlushRafRef = useRef<number | null>(null)
   const conversationsLoadedRef = useRef(false)
+  const conversationsRefreshInFlightRef = useRef<Promise<ConversationSummary[]> | null>(null)
   const [agentsLoaded, setAgentsLoaded] = useState(false)
   const [conversationsLoaded, setConversationsLoaded] = useState(false)
   const loadRequestSeqRef = useRef(0)
@@ -245,12 +247,33 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     }
   }, [ensureProvidersLoaded, releaseProvidersIfCacheEmpty])
 
-  const refreshConversations = useCallback(async () => {
-    conversationsLoadedRef.current = true
-    const summaries = await desktopApi.agents.conversations.list()
-    setConversationSummaries(summaries)
-    setConversationsLoaded(true)
-    return summaries
+  const refreshConversations = useCallback(() => {
+    if (conversationsRefreshInFlightRef.current) {
+      return conversationsRefreshInFlightRef.current
+    }
+    let task: Promise<ConversationSummary[]> | null = null
+    let settled = false
+    task = (async () => {
+      try {
+        const summaries = await desktopApi.agents.conversations.list()
+        if (!isMountedRef.current) {
+          return summaries
+        }
+        setConversationSummaries(summaries)
+        conversationsLoadedRef.current = true
+        setConversationsLoaded(true)
+        return summaries
+      } finally {
+        settled = true
+        if (task && conversationsRefreshInFlightRef.current === task) {
+          conversationsRefreshInFlightRef.current = null
+        }
+      }
+    })()
+    if (!settled) {
+      conversationsRefreshInFlightRef.current = task
+    }
+    return task
   }, [setConversationSummaries])
 
   const handleImportCodex = useCallback(async () => {
@@ -266,9 +289,12 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   }, [refreshConversations, setCodexImportResult, setIsImportingCodex])
 
   const triggerAutoCodexImport = useCallback(() => {
-    if (!isTauriAvailable() || codexAutoImportStarted) return
+    if (!isTauriAvailable() || codexAutoImportStarted) {
+      return
+    }
     codexAutoImportStarted = true
     void handleImportCodex().catch((error) => {
+      codexAutoImportStarted = false
       console.error('[AgentSidebar] Automatic Codex import failed:', error)
     })
   }, [handleImportCodex])
