@@ -3,7 +3,21 @@ import {
   loadProviderLogoAsset,
   resolveProviderLogoAsset,
   type ProviderLogoAsset,
+  type ProviderLogoContrastTone,
 } from '@/lib/provider-logos'
+
+function getContrastSurfaceClassName(contrastTone?: ProviderLogoContrastTone): string {
+  if (contrastTone === 'light-surface') {
+    return 'dark:bg-white/90 dark:p-[2px]'
+  }
+  if (contrastTone === 'dark-surface') {
+    return 'bg-slate-900/90 p-[2px] dark:bg-transparent dark:p-0'
+  }
+  if (contrastTone === 'neutral-surface') {
+    return 'dark:bg-slate-500 dark:p-[2px]'
+  }
+  return ''
+}
 
 export interface ProviderLogoProps {
   providerId: string
@@ -171,11 +185,15 @@ export const ProviderLogo = memo(function ProviderLogo({
   const label = title || providerName
 
   if (asset?.kind === 'image') {
+    const contrastClassName = getContrastSurfaceClassName(asset.contrastTone)
+    const imgClassName = contrastClassName
+      ? `block shrink-0 object-contain ${contrastClassName} ${className}`
+      : `block shrink-0 object-contain ${className}`
     return (
       <img
         alt={decorative ? '' : label}
         aria-hidden={decorative || undefined}
-        className={`block shrink-0 object-contain ${className}`}
+        className={imgClassName}
         role={decorative ? undefined : 'img'}
         src={asset.url}
         title={title}
