@@ -11,6 +11,7 @@ import type {
   PdfOpenResult,
   PdfOutlineItem,
   PdfPageLink,
+  PdfRenderCancelScope,
   PdfRenderFormat,
   PdfRenderResult,
   PdfRenderScope,
@@ -652,7 +653,7 @@ export class MuPdfWorkerClient {
       ? request.epoch
       : undefined
     const includeWaeAnnotations = 'includeWaeAnnotations' in request && request.includeWaeAnnotations === true
-    const scope = 'scope' in request ? request.scope : undefined
+    const scope = request.type === 'render' ? request.scope : undefined
     let pendingEntry: PendingRequest | undefined
     const promise = new Promise<TResult>((resolve, reject) => {
       let onAbort: (() => void) | undefined
@@ -1130,20 +1131,28 @@ export class MuPdfWorkerClient {
   }
 
   /**
-   * Cancel queued/in-flight render requests for a given scope (default `'viewport'`)
-   * outside `keepPages` or older than `minEpoch`. When both `keepPages` and
-   * `minEpoch` are omitted, cancels all pending renders in that scope.
+   * Cancel queued/in-flight render requests for a given scope (default `'viewport'`,
+   * or `'all'` for all named non-exempt scopes) outside `keepPages` or older than
+   * `minEpoch`. When both `keepPages` and `minEpoch` are omitted, cancels all
+   * pending renders in that scope.
    * Unscoped print/export renders (`includeWaeAnnotations: true` without `scope`) are exempt.
    */
-  cancelRenders(options?: { keepPages?: number[]; minEpoch?: number; scope?: PdfRenderScope }): void {
-    if (this.disposed || this.workerFailed || this.degraded) return
+  cancelRenders(options?: { keepPages?: number[]; minEpoch?: number; scope?: PdfRenderCancelScope }): void {
+    if (this.disposed || this.workerFailed || this.degraded) {
+      return
+    }
     const keepSet = options?.keepPages !== undefined ? new Set(options.keepPages) : null
     const minEpoch = options?.minEpoch
-    const targetScope: PdfRenderScope = options?.scope ?? 'viewport'
+    const targetScope: PdfRenderCancelScope = options?.scope ?? 'viewport'
     const cancelAllInScope = keepSet === null && minEpoch === undefined
     for (const [requestId, pending] of [...this.pending.entries()]) {
-      if (pending.type !== 'render' || pending.pageIndex === undefined) continue
-      if (resolvePdfRenderScope(pending) !== targetScope) continue
+      if (pending.type !== 'render' || pending.pageIndex === undefined) {
+        continue
+      }
+      const pendingScope = resolvePdfRenderScope(pending)
+      if (targetScope === 'all' ? pendingScope === 'exempt' : pendingScope !== targetScope) {
+        continue
+      }
       const outsideViewport = keepSet !== null && !keepSet.has(pending.pageIndex)
       const staleEpoch = minEpoch !== undefined
         && pending.epoch !== undefined

@@ -63,7 +63,7 @@ export function usePdfDocumentSession(
     // Release any prior healthy worker back to the warm standby slot BEFORE
     // acquiring so tab switches and Ctrl+S reloads immediately reuse warm WASM.
     if (clientRef.current) {
-      clientRef.current.cancelRenders?.()
+      clientRef.current.cancelRenders?.({ scope: 'all' })
       clientRef.current.cancelTextLayers?.()
       clientRef.current.cancelPageLinks?.()
       clientRef.current.cancelSearch?.()
@@ -115,8 +115,10 @@ export function usePdfDocumentSession(
       stopLate()
       stopRecovered()
       stopDegraded()
-      if (clientRef.current === client) clientRef.current = null
-      client.cancelRenders?.()
+      if (clientRef.current === client) {
+        clientRef.current = null
+      }
+      client.cancelRenders?.({ scope: 'all' })
       client.cancelTextLayers?.()
       client.cancelPageLinks?.()
       client.cancelSearch?.()

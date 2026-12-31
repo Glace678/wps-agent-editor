@@ -6,7 +6,11 @@ export type PdfTextAlign = 'left' | 'center' | 'right'
 
 export type PdfRenderFormat = 'bitmap' | 'png'
 
-export type PdfRenderScope = 'viewport' | 'thumbnail' | 'print' | 'export'
+export const PDF_RENDER_SCOPES = ['viewport', 'thumbnail', 'print', 'export'] as const
+
+export type PdfRenderScope = (typeof PDF_RENDER_SCOPES)[number]
+
+export type PdfRenderCancelScope = PdfRenderScope | 'all'
 
 export function resolvePdfRenderScope(request: {
   scope?: PdfRenderScope
@@ -390,7 +394,7 @@ export type PdfWorkerRequest =
       documentId: string
       keepPages?: number[]
       minEpoch?: number
-      scope?: PdfRenderScope
+      scope?: PdfRenderCancelScope
     }
   | {
       type: 'cancelTextLayers'

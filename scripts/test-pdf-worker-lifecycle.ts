@@ -22,7 +22,7 @@ import { mutationResult, openResult } from '../src/lightweight-office/pdf/mupdf-
 import { batchReplaceText, upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
 import { initializeMuPdf, mupdf, PdfWorkerError, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
-import { enqueuePdfSaveStep } from '../src/lightweight-office/editors/use-pdf-save'
+import { buildPdfExportBytes, enqueuePdfSaveStep } from '../src/lightweight-office/editors/use-pdf-save'
 import { withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
 import { renderLineSpansHtml, rgbCssToHex } from '../src/lightweight-office/pdf/pdf-inline-edit-dom'
 import { readImageHeaderDimensions } from '../src/lightweight-office/pdf/pdf-image-header'
@@ -979,6 +979,65 @@ async function productionWorkerRoundTrip(): Promise<void> {
       client.render(2, 200, 0, { priority: 'high', epoch: 4 }).then(() => { sameEpochOrder.push(2) }),
     ]), 'same-epoch FIFO render order')
     assert.deepEqual(sameEpochOrder, [0, 1, 2], 'equal-priority equal-epoch renders must preserve center-out FIFO order')
+
+    // 4b. Worker cancelRenders({ scope: 'all' }) cancels queued viewport/thumbnail/export renders
+    //     while preserving unscoped exempt renders, and open/close clear export render epochs.
+    const allScopeBlocker = client.render(0, 180, 0, { priority: 'high', epoch: 5, scope: 'viewport' })
+    const queuedThumb = client.render(1, 140, 0, { priority: 'low', epoch: 5, scope: 'thumbnail', includeWaeAnnotations: true, format: 'png' })
+    const queuedExport = client.render(2, 160, 0, { priority: 'low', epoch: 5, scope: 'export', includeWaeAnnotations: true, format: 'png' })
+    const queuedExempt = client.render(0, 120, 0, { priority: 'low', includeWaeAnnotations: true, format: 'png' })
+    client.cancelRenders({ scope: 'all' })
+    await assert.rejects(queuedThumb, matchesCode('render-superseded'))
+    await assert.rejects(queuedExport, matchesCode('render-superseded'))
+    await allScopeBlocker.catch((err: unknown) => {
+      assert.equal((err as { code?: string })?.code, 'render-superseded')
+    })
+    const exemptRes = await deadline(queuedExempt, 'exempt render survives worker cancelRenders({ scope: "all" })')
+    assert.ok(exemptRes.png instanceof ArrayBuffer)
+
+    // Record a high export epoch, then verify open() clears latestRenderEpochByScope.export
+    // so a subsequent lower-epoch export render is not evicted as stale.
+    const highExport = await deadline(
+      client.render(0, 160, 0, { priority: 'high', epoch: 50, scope: 'export', includeWaeAnnotations: true, format: 'png' }),
+      'high-epoch export render before reopen',
+    )
+    assert.ok(highExport.png instanceof ArrayBuffer)
+    await deadline(client.open(makePdf()), 'reopen PDF to clear export render epoch')
+    const lowExportAfterOpen = await deadline(
+      client.render(0, 160, 0, { priority: 'high', epoch: 1, scope: 'export', includeWaeAnnotations: true, format: 'png' }),
+      'low-epoch export render after open must not be evicted',
+    )
+    assert.ok(lowExportAfterOpen.png instanceof ArrayBuffer)
+
+    // Also verify close clears latestRenderEpochByScope.export for the closed documentId.
+    const highExportBeforeClose = await deadline(
+      client.render(0, 160, 0, { priority: 'high', epoch: 80, scope: 'export', includeWaeAnnotations: true, format: 'png' }),
+      'high-epoch export render before close',
+    )
+    assert.ok(highExportBeforeClose.png instanceof ArrayBuffer)
+    const closeAck = new Promise<PdfWorkerResponse>((resolve) => {
+      acknowledgeClose = (response) => {
+        if (response.documentId === client.documentId) {
+          acknowledgeClose = undefined
+          resolve(response)
+        }
+      }
+    })
+    scope.dispatchEvent(new MessageEvent('message', {
+      data: {
+        type: 'close',
+        requestId: crypto.randomUUID(),
+        documentId: client.documentId,
+      } satisfies PdfWorkerRequest,
+    }))
+    const closedExportResp = await deadline(closeAck, 'close ack clearing export render epoch')
+    assert.equal(closedExportResp.ok, true)
+    await deadline(client.open(makePdf()), 'reopen PDF after close')
+    const lowExportAfterClose = await deadline(
+      client.render(0, 160, 0, { priority: 'high', epoch: 2, scope: 'export', includeWaeAnnotations: true, format: 'png' }),
+      'low-epoch export render after close must not be evicted',
+    )
+    assert.ok(lowExportAfterClose.png instanceof ArrayBuffer)
 
     // 5. Concurrent deletePages during chunked extractText must shrink page bounds and never repeat the last page.
     const twentyFivePagePdf = withPdfHandles((own) => {
@@ -2850,6 +2909,218 @@ async function textLayerRefreshAndStampPreviewGuardsDropStaleReceipts(): Promise
   }
 }
 
+async function cancelRendersScopeAllAndExportCleanup(): Promise<void> {
+  MuPdfWorkerClient.clearWarmPool()
+  MuPdfWorkerClient.configureWarmPoolLimits(null)
+
+  const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
+  let createdWorkerCount = 0
+  class CountingWorkerPort extends WorkerPort {
+    constructor() {
+      super()
+      createdWorkerCount += 1
+    }
+  }
+  Object.defineProperty(globalThis, 'Worker', { value: CountingWorkerPort, configurable: true })
+
+  try {
+    // 1. Concurrent viewport + thumbnail + print + export renders followed by
+    //    cancelRenders({ scope: 'all' }) + dispose() must park and reuse the warm worker.
+    const firstClient = MuPdfWorkerClient.acquire('scope-all-warm-doc-1')
+    const firstWorker = WorkerPort.latest!
+    assert.equal(createdWorkerCount, 1)
+
+    const openPromise = firstClient.open(pdfBytes())
+    firstWorker.reply(firstWorker.requestAt(0), openedResult())
+    await openPromise
+
+    const viewportRender = firstClient.render(0, 400, 0, { priority: 'high', epoch: 1, scope: 'viewport' })
+    const thumbnailRender = firstClient.render(0, 120, 0, {
+      priority: 'low',
+      epoch: 1,
+      scope: 'thumbnail',
+      includeWaeAnnotations: true,
+      format: 'png',
+    })
+    const printRender = firstClient.render(0, 800, 0, {
+      priority: 'high',
+      scope: 'print',
+      includeWaeAnnotations: true,
+      format: 'png',
+    })
+    const exportRender = firstClient.render(0, 1600, 0, {
+      priority: 'high',
+      scope: 'export',
+      includeWaeAnnotations: true,
+      format: 'png',
+    })
+
+    firstClient.cancelRenders({ scope: 'all' })
+    await Promise.all([
+      assert.rejects(viewportRender, matchesCode('render-superseded')),
+      assert.rejects(thumbnailRender, matchesCode('render-superseded')),
+      assert.rejects(printRender, matchesCode('render-superseded')),
+      assert.rejects(exportRender, matchesCode('render-superseded')),
+    ])
+    const cancelAllReq = firstWorker.requests.find((req) => req.type === 'cancelRenders')
+    assert.ok(cancelAllReq && cancelAllReq.type === 'cancelRenders')
+    assert.equal(cancelAllReq.scope, 'all')
+
+    firstClient.dispose()
+    assert.equal(firstWorker.terminated, false, 'cancelRenders({ scope: "all" }) must empty pending so healthy worker enters warm pool')
+    assert.equal(MuPdfWorkerClient.hasWarmWorker, true)
+
+    const secondClient = MuPdfWorkerClient.acquire('scope-all-warm-doc-2')
+    try {
+      assert.equal(createdWorkerCount, 1, 'MuPdfWorkerClient.acquire must reuse the parked warm worker without creating a new one')
+    } finally {
+      secondClient.dispose()
+    }
+    MuPdfWorkerClient.clearWarmPool()
+
+    // 2. Omitted scope still defaults to 'viewport'; scope: 'all' keeps unscoped exempt renders intact.
+    const compatClient = new MuPdfWorkerClient('scope-compat-doc')
+    const compatWorker = WorkerPort.latest!
+    try {
+      const vp = compatClient.render(0, 300, 0, { priority: 'high', scope: 'viewport' })
+      const thumb = compatClient.render(1, 120, 0, { priority: 'low', scope: 'thumbnail', includeWaeAnnotations: true, format: 'png' })
+      const exp = compatClient.render(2, 1600, 0, { priority: 'high', scope: 'export', includeWaeAnnotations: true, format: 'png' })
+      const exempt = compatClient.render(3, 800, 0, { priority: 'high', includeWaeAnnotations: true, format: 'png' })
+      const exemptReq = compatWorker.requests[3]!
+
+      let thumbSettled = false
+      let expSettled = false
+      let exemptSettled = false
+      void thumb.then(() => { thumbSettled = true }, () => { thumbSettled = true })
+      void exp.then(() => { expSettled = true }, () => { expSettled = true })
+      void exempt.then(() => { exemptSettled = true }, () => { exemptSettled = true })
+
+      compatClient.cancelRenders()
+      await assert.rejects(vp, matchesCode('render-superseded'))
+      await Promise.resolve()
+      assert.equal(thumbSettled, false, 'default cancelRenders() must not cancel thumbnail scope')
+      assert.equal(expSettled, false, 'default cancelRenders() must not cancel export scope')
+      assert.equal(exemptSettled, false, 'default cancelRenders() must not cancel exempt renders')
+
+      compatClient.cancelRenders({ scope: 'all' })
+      await assert.rejects(thumb, matchesCode('render-superseded'))
+      await assert.rejects(exp, matchesCode('render-superseded'))
+      await Promise.resolve()
+      assert.equal(exemptSettled, false, 'cancelRenders({ scope: "all" }) must preserve unscoped exempt renders')
+
+      const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]).buffer
+      compatWorker.reply(exemptReq, { pageIndex: 3, width: 100, height: 100, png: pngBytes })
+      const exemptResult = await deadline(exempt, 'exempt render completion after cancelRenders({ scope: "all" })')
+      assert.equal(exemptResult.pageIndex, 3)
+    } finally {
+      compatClient.dispose()
+    }
+
+    // 3. buildPdfExportBytes abort invokes client.cancelRenders({ scope: 'export' })
+    //    for both single-page and multi-page PNG export.
+    {
+      const exportClient = MuPdfWorkerClient.acquire('export-abort-single-doc')
+      const exportWorker = WorkerPort.latest!
+      try {
+        const controller = new AbortController()
+        const singleExport = buildPdfExportBytes({
+          client: exportClient,
+          format: 'png',
+          pageIndices: [0],
+          language: 'en',
+          isCurrent: () => true,
+          signal: controller.signal,
+        })
+        controller.abort()
+        await assert.rejects(singleExport, matchesCode('export-cancelled'))
+        const cancelExportReq = exportWorker.requests.find(
+          (req) => req.type === 'cancelRenders' && req.scope === 'export',
+        )
+        assert.ok(cancelExportReq, 'single-page PNG export abort must send cancelRenders({ scope: "export" })')
+      } finally {
+        exportClient.dispose()
+        assert.equal(exportWorker.terminated, false, 'aborted export client with cancelled pending render can still recycle')
+        MuPdfWorkerClient.clearWarmPool()
+      }
+    }
+
+    {
+      const exportClient = MuPdfWorkerClient.acquire('export-abort-multi-doc')
+      const exportWorker = WorkerPort.latest!
+      try {
+        const controller = new AbortController()
+        const multiExport = buildPdfExportBytes({
+          client: exportClient,
+          format: 'png',
+          pageIndices: [0, 1],
+          language: 'en',
+          isCurrent: () => true,
+          signal: controller.signal,
+        })
+        // Wait for JSZip dynamic import + page 0 render request.
+        await deadline(
+          new Promise<void>((resolve) => {
+            const check = () => {
+              if (exportWorker.requests.some((req) => req.type === 'render' && req.pageIndex === 0)) {
+                resolve()
+                return
+              }
+              realTimeout(check, 5)
+            }
+            check()
+          }),
+          'multi-page export page 0 render request',
+        )
+        const page0Req = exportWorker.requests.find((req) => req.type === 'render' && req.pageIndex === 0)!
+        const pngHeader = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]).buffer
+        exportWorker.reply(page0Req, { pageIndex: 0, width: 100, height: 100, png: pngHeader })
+        await deadline(
+          new Promise<void>((resolve) => {
+            const check = () => {
+              if (exportWorker.requests.some((req) => req.type === 'render' && req.pageIndex === 1)) {
+                resolve()
+                return
+              }
+              realTimeout(check, 5)
+            }
+            check()
+          }),
+          'multi-page export page 1 render request',
+        )
+        controller.abort()
+        await assert.rejects(multiExport, matchesCode('export-cancelled'))
+        const cancelExportReq = exportWorker.requests.find(
+          (req) => req.type === 'cancelRenders' && req.scope === 'export',
+        )
+        assert.ok(cancelExportReq, 'multi-page PNG export abort must send cancelRenders({ scope: "export" })')
+      } finally {
+        exportClient.dispose()
+        MuPdfWorkerClient.clearWarmPool()
+      }
+    }
+
+    // 4. Source guard: use-pdf-document-session.ts uses cancelRenders({ scope: 'all' })
+    //    on both session switch/reload and unmount cleanup.
+    {
+      const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+      const sessionSrc = fs.readFileSync(
+        path.join(repoRoot, 'src/lightweight-office/editors/use-pdf-document-session.ts'),
+        'utf8',
+      )
+      const scopeAllMatches = sessionSrc.match(/cancelRenders\?\.\(\{\s*scope:\s*['"]all['"]\s*\}\)/g) ?? []
+      assert.equal(scopeAllMatches.length, 2, 'use-pdf-document-session.ts must cancel all render scopes on both switch and unmount')
+      assert.doesNotMatch(sessionSrc, /cancelRenders\?\.\(\s*\)/, 'use-pdf-document-session.ts must not call bare cancelRenders()')
+    }
+  } finally {
+    MuPdfWorkerClient.clearWarmPool()
+    if (originalWorker) {
+      Object.defineProperty(globalThis, 'Worker', originalWorker)
+    } else {
+      Reflect.deleteProperty(globalThis, 'Worker')
+    }
+  }
+}
+
 async function main(): Promise<void> {
   const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
   Object.defineProperty(globalThis, 'Worker', { value: WorkerPort, configurable: true })
@@ -2862,6 +3133,7 @@ async function main(): Promise<void> {
     await ephemeralExtractPagesWorkerLifecycleAndDispose()
     await warmPoolDrainsLateBitmapsAndRecoveryClearsTextLayerCache()
     await cancelRendersAndTextLayersClearTimersAndCache()
+    await cancelRendersScopeAllAndExportCleanup()
     await pdfBridgeConcurrencyAmbiguityRollbackAndRetry()
     await verifyPdfBatchReplaceAndSaveQueue()
     await verifyPdfBatchFontRetryAndEmptyDelete()

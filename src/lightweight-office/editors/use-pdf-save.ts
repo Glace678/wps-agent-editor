@@ -45,13 +45,19 @@ function awaitWithExportAbort<T>(
   promise: Promise<T>,
   signal: AbortSignal | undefined,
   language: LanguageCode,
+  onAbortCancel?: () => void,
 ): Promise<T> {
-  if (!signal) return promise
+  if (!signal) {
+    return promise
+  }
   if (signal.aborted) {
+    promise.catch(() => undefined)
+    onAbortCancel?.()
     return Promise.reject(new MuPdfClientError('export-cancelled', pdfMessage(language, 'exportCancelled')))
   }
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => {
+      onAbortCancel?.()
       reject(new MuPdfClientError('export-cancelled', pdfMessage(language, 'exportCancelled')))
     }
     signal.addEventListener('abort', onAbort, { once: true })
@@ -69,7 +75,7 @@ function awaitWithExportAbort<T>(
 }
 
 export interface BuildPdfExportBytesInputs {
-  client: Pick<MuPdfWorkerClient, 'extractPages' | 'render'>
+  client: Pick<MuPdfWorkerClient, 'extractPages' | 'render'> & Partial<Pick<MuPdfWorkerClient, 'cancelRenders'>>
   format: PdfExportFormat
   pageIndices: number[]
   language: LanguageCode
@@ -138,6 +144,9 @@ export async function buildPdfExportBytes({
       }),
       signal,
       language,
+      () => {
+        client.cancelRenders?.({ scope: 'export' })
+      },
     )
     if (!isCurrent()) throw staleDocument()
     throwIfExportAborted(signal, language)
@@ -162,6 +171,9 @@ export async function buildPdfExportBytes({
       }),
       signal,
       language,
+      () => {
+        client.cancelRenders?.({ scope: 'export' })
+      },
     )
     if (!isCurrent()) throw staleDocument()
     throwIfExportAborted(signal, language)
