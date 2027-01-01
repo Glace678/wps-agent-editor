@@ -29,6 +29,7 @@ import {
   evictIdleCaches,
   getRegisteredCacheParticipantIds,
   installCacheVisibilityLifecycle,
+  registerCacheEvictionParticipant,
 } from '../src/lib/cache-lifecycle'
 import {
   clearPreparedFileCache,
@@ -333,21 +334,32 @@ async function main() {
   })
 
   fakeDoc.visibilityState = 'visible'
+  let visibleSweepEvictCalls = 0
+  const unregisterVisibleSweepProbe = registerCacheEvictionParticipant({
+    id: 'test-visible-sweep-probe',
+    evictIdle: () => {
+      visibleSweepEvictCalls += 1
+      return 0
+    },
+    clear: () => {},
+  })
   const stopImmediateLifecycle = installCacheVisibilityLifecycle({ hiddenEvictDelayMs: 0, sweepIntervalMs: 60_000 })
   try {
     const activeSweep = capturedIntervals.find((entry) => !entry.cleared)
     assert.ok(activeSweep, 'visible lifecycle must schedule an idle sweep timer')
     activeSweep.fn()
     await Promise.resolve()
-    assert.deepEqual(invokedCommands, ['documents_evict_idle_caches'])
+    assert.equal(visibleSweepEvictCalls, 1, 'visible sweep must still invoke frontend participant evictIdle')
+    assert.deepEqual(invokedCommands, [], 'visible sweep must not invoke backend documents_evict_idle_caches')
 
     fakeDoc.visibilityState = 'hidden'
     for (const listener of docListeners.get('visibilitychange') ?? []) listener()
     await Promise.resolve()
     assert.equal(getWorkbookSheetsCacheStats().entries, 0, 'visibilitychange hidden with 0ms delay must evict workbook cache')
-    assert.deepEqual(invokedCommands, ['documents_evict_idle_caches', 'documents_evict_idle_caches'])
+    assert.deepEqual(invokedCommands, ['documents_evict_idle_caches'])
   } finally {
     stopImmediateLifecycle()
+    unregisterVisibleSweepProbe()
   }
 
   invokedCommands.length = 0

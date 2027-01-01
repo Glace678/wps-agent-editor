@@ -171,9 +171,14 @@ export function installCacheVisibilityLifecycle(
   const startSweepTimer = () => {
     if (sweepTimer !== null) return
     sweepTimer = setInterval(() => {
+      // Foreground periodic sweeps only run frontend TTL idle eviction.
+      // Backend `documents_evict_idle_caches` assumes the calling window is
+      // hidden/idle and is triggered only after window hide/occlusion timeout;
+      // while visible, Rust backend caches (PrepareCache, FontBytesCache,
+      // DocumentIndexStore, attachment_cache, reference_cache) rely on their
+      // bounded LRU limits, file-mutation invalidation, and window-close cleanup.
       const ttlMs = options.idleTtlMs ?? getCacheIdleTtlMs()
       evictIdleCaches(ttlMs, Date.now())
-      evictBackendIdleCaches()
     }, sweepIntervalMs)
     if (typeof sweepTimer === 'object' && sweepTimer !== null && 'unref' in sweepTimer) {
       ;(sweepTimer as { unref?: () => void }).unref?.()
