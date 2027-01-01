@@ -543,7 +543,7 @@ pub(super) fn delete_slide(package: &mut Package<'_>, index: usize) -> AppResult
     package.try_set_part(presentation_part, presentation)?;
     package.try_set_part(presentation_rels_part, rels)?;
     package.try_set_part(CONTENT_TYPES_PART.to_owned(), content_types)?;
-    remove_cross_slide_references(package, &list.refs, &relationships, index, &slide_path)?;
+    remove_cross_slide_references(package, &slide_path, &exclusive_parts_to_remove)?;
     package.remove_part(&slide_path);
     package.remove_part(&relationships_part_name(&slide_path));
     for exclusive_part in &exclusive_parts_to_remove {
@@ -1202,124 +1202,88 @@ fn scrub_relationship_references(xml: &[u8], remove_ids: &HashSet<String>) -> Ap
     Err(invalid_presentation("Slide XML event limit exceeded"))
 }
 
+fn is_xml_part(owner: &str, content_types: &ContentTypes) -> bool {
+    if let Some(content_type) = content_types.for_part(owner) {
+        let media_type = content_type
+            .split(';')
+            .next()
+            .unwrap_or(content_type)
+            .trim();
+        return media_type.eq_ignore_ascii_case("application/xml")
+            || media_type.eq_ignore_ascii_case("text/xml")
+            || media_type
+                .len()
+                .checked_sub(4)
+                .is_some_and(|idx| media_type[idx..].eq_ignore_ascii_case("+xml"));
+    }
+    Path::new(owner)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+}
+
 fn remove_cross_slide_references(
     package: &mut Package<'_>,
-    slide_refs: &[SlideRef],
-    presentation_rels: &[Relationship],
-    removed_index: usize,
     removed_slide_path: &str,
+    excluded_owners: &[String],
 ) -> AppResult<()> {
     let presentation_part = package.presentation_part().to_owned();
-    let rels_by_id = presentation_rels
+    let excluded_keys = excluded_owners
         .iter()
-        .map(|rel| (rel.id.as_str(), rel))
-        .collect::<HashMap<_, _>>();
-    let mut seen_notes = HashSet::new();
-    let mut notes_paths = Vec::new();
-    for (slide_idx, slide_ref) in slide_refs.iter().enumerate() {
-        if slide_idx == removed_index {
-            continue;
-        }
-        let Some(other_rel) = rels_by_id.get(slide_ref.relationship_id.as_str()) else {
-            continue;
-        };
-        if !is_slide_relationship(&other_rel.relationship_type)
-            || !is_internal_target_mode(other_rel.target_mode.as_deref())?
-        {
-            continue;
-        }
-        let other_slide_path = resolve_relationship_target(&presentation_part, &other_rel.target)?;
-        let other_rels_path = relationships_part_name(&other_slide_path);
-        let Some(other_rels_xml) = package
-            .optional_part(&other_rels_path)?
-            .map(ToOwned::to_owned)
-        else {
-            continue;
-        };
-        let mut remove_ids = HashSet::new();
-        for rel in parse_relationships(&other_rels_xml)? {
-            if !is_internal_target_mode(rel.target_mode.as_deref())? {
-                continue;
-            }
-            let target = resolve_relationship_target(&other_slide_path, &rel.target)?;
-            if target.eq_ignore_ascii_case(removed_slide_path) {
-                remove_ids.insert(rel.id);
-            } else if rel.relationship_type.ends_with("/notesSlide")
-                && seen_notes.insert(target.to_ascii_lowercase())
+        .map(|path| path.to_ascii_lowercase())
+        .collect::<HashSet<_>>();
+    let rels_candidates = package
+        .active_names()
+        .filter_map(|rels_name| {
+            let owner = relationship_owner_path(rels_name)?;
+            if owner.is_empty()
+                || owner.eq_ignore_ascii_case(&presentation_part)
+                || owner.eq_ignore_ascii_case(removed_slide_path)
+                || excluded_keys.contains(&owner.to_ascii_lowercase())
             {
-                notes_paths.push(target);
+                return None;
             }
-        }
-        if !remove_ids.is_empty() {
-            let rewritten =
-                modify_relationships(&other_rels_xml, &remove_ids, &HashMap::new(), &[])?;
-            package.try_set_part(other_rels_path, rewritten)?;
-            if let Some(slide_xml) = package
-                .optional_part(&other_slide_path)?
-                .map(ToOwned::to_owned)
-            {
-                let scrubbed = scrub_relationship_references(&slide_xml, &remove_ids)?;
-                package.try_set_part(other_slide_path, scrubbed)?;
-            }
-        }
-    }
+            Some((rels_name.to_owned(), owner))
+        })
+        .collect::<Vec<_>>();
 
-    for notes_path in notes_paths {
-        let notes_rels_path = relationships_part_name(&notes_path);
-        let Some(notes_rels_xml) = package
-            .optional_part(&notes_rels_path)?
-            .map(ToOwned::to_owned)
-        else {
-            continue;
-        };
+    let mut content_types: Option<ContentTypes> = None;
+    for (rels_path, owner) in rels_candidates {
+        let rels_xml = package.part(&rels_path)?;
         let mut remove_ids = HashSet::new();
-        for rel in parse_relationships(&notes_rels_xml)? {
+        for rel in parse_relationships(rels_xml)? {
             if !is_internal_target_mode(rel.target_mode.as_deref())? {
                 continue;
             }
-            let target = resolve_relationship_target(&notes_path, &rel.target)?;
+            let target = resolve_relationship_target(&owner, &rel.target)?;
             if target.eq_ignore_ascii_case(removed_slide_path) {
                 remove_ids.insert(rel.id);
             }
         }
-        if !remove_ids.is_empty() {
-            let rewritten =
-                modify_relationships(&notes_rels_xml, &remove_ids, &HashMap::new(), &[])?;
-            package.try_set_part(notes_rels_path, rewritten)?;
-            if let Some(notes_xml) = package.optional_part(&notes_path)?.map(ToOwned::to_owned) {
-                let scrubbed = scrub_relationship_references(&notes_xml, &remove_ids)?;
-                package.try_set_part(notes_path, scrubbed)?;
+        if remove_ids.is_empty() {
+            continue;
+        }
+        let rewritten = modify_relationships(rels_xml, &remove_ids, &HashMap::new(), &[])?;
+        package.try_set_part(rels_path, rewritten)?;
+
+        let types = match &content_types {
+            Some(parsed) => parsed,
+            None => {
+                let parsed = parse_content_types(package.part(CONTENT_TYPES_PART)?)?;
+                content_types.insert(parsed)
+            }
+        };
+        if !is_xml_part(&owner, types) {
+            continue;
+        }
+        if let Some(owner_xml) = package.optional_part(&owner)?.map(ToOwned::to_owned) {
+            let scrubbed = scrub_relationship_references(&owner_xml, &remove_ids)?;
+            if scrubbed != owner_xml {
+                package.try_set_part(owner, scrubbed)?;
             }
         }
     }
     Ok(())
-}
-
-fn owner_part_from_rels_path(rels_path: &str) -> Option<String> {
-    if rels_path.eq_ignore_ascii_case(PACKAGE_RELS_PART) {
-        return Some(String::new());
-    }
-    let lower = rels_path.to_ascii_lowercase();
-    if !lower.ends_with(".rels") {
-        return None;
-    }
-    let without_ext = &rels_path[..rels_path.len() - ".rels".len()];
-    if let Some(pos) = lower.rfind("/_rels/") {
-        let parent = &rels_path[..pos];
-        let file = &without_ext[pos + "/_rels/".len()..];
-        if file.is_empty() {
-            return None;
-        }
-        return Some(format!("{parent}/{file}"));
-    }
-    if lower.starts_with("_rels/") {
-        let file = &without_ext["_rels/".len()..];
-        if file.is_empty() {
-            return None;
-        }
-        return Some(file.to_owned());
-    }
-    None
 }
 
 fn find_unreferenced_slide_exclusive_parts(
@@ -1394,7 +1358,7 @@ fn find_unreferenced_slide_exclusive_parts(
     let mut surviving = HashSet::new();
     let mut survive_queue = std::collections::VecDeque::new();
     for rels_name in package.active_names() {
-        let Some(owner) = owner_part_from_rels_path(rels_name) else {
+        let Some(owner) = relationship_owner_path(rels_name) else {
             continue;
         };
         if owner.eq_ignore_ascii_case(removed_slide_path)
@@ -7222,5 +7186,310 @@ mod tests {
         assert!(ct.overrides.contains_key("ppt/theme/themeOverride1.xml"));
         assert!(!ct.overrides.contains_key("ppt/tags/tag1.xml"));
         assert_no_dangling_internal_relationships(&deleted);
+    }
+
+    #[test]
+    fn delete_slide_scrubs_layout_master_diagram_and_prevents_add_hijack() {
+        let base = build_deck(2, false, true, false, false, false);
+        let mut pkg = Package::open(&base).unwrap();
+        let empty_rels = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"/>"
+        );
+
+        let layout1_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"LayoutJump\"><a:hlinkClick r:id=\"rId20\" action=\"ppaction://hlinksldjump\"/><a:hlinkMouseOver r:id=\"rId21\" action=\"ppaction://hlinksldjump\"><a:extLst/></a:hlinkMouseOver></p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr><a:hlinkClick r:id=\"rId99\"/></a:rPr><a:t>External</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"
+        );
+        pkg.set_part(
+            "ppt/slideLayouts/slideLayout1.xml".to_owned(),
+            layout1_xml.into_bytes(),
+        );
+        let layout1_rels_base = pkg
+            .optional_part("ppt/slideLayouts/_rels/slideLayout1.xml.rels")
+            .unwrap()
+            .unwrap_or(empty_rels.as_bytes());
+        let layout1_rels = modify_relationships(
+            layout1_rels_base,
+            &HashSet::new(),
+            &HashMap::new(),
+            &[
+                Relationship {
+                    id: "rId20".to_owned(),
+                    relationship_type: SLIDE_RELATIONSHIP_TYPE.to_owned(),
+                    target: "../slides/slide1.xml".to_owned(),
+                    target_mode: None,
+                },
+                Relationship {
+                    id: "rId21".to_owned(),
+                    relationship_type: SLIDE_RELATIONSHIP_TYPE.to_owned(),
+                    target: "../slides/SLIDE1.XML".to_owned(),
+                    target_mode: None,
+                },
+                Relationship {
+                    id: "rId99".to_owned(),
+                    relationship_type:
+                        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
+                            .to_owned(),
+                    target: "https://example.com/layout".to_owned(),
+                    target_mode: Some("External".to_owned()),
+                },
+            ],
+        )
+        .unwrap();
+        pkg.set_part(
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels".to_owned(),
+            layout1_rels,
+        );
+
+        let untouched_layout2_bytes = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"Untouched\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld></p:sldLayout>"
+        )
+        .into_bytes();
+        let untouched_layout2_rels_bytes = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{SLIDE_MASTER_RELATIONSHIP_TYPE}\" Target=\"../slideMasters/slideMaster1.xml\"/></Relationships>"
+        )
+        .into_bytes();
+        pkg.set_part(
+            "ppt/slideLayouts/slideLayout2.xml".to_owned(),
+            untouched_layout2_bytes.clone(),
+        );
+        pkg.set_part(
+            "ppt/slideLayouts/_rels/slideLayout2.xml.rels".to_owned(),
+            untouched_layout2_rels_bytes.clone(),
+        );
+
+        let master1_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sldMaster xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"MasterJump\"><a:hlinkClick r:id=\"rId30\" action=\"ppaction://hlinksldjump\"/></p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr><a:hlinkClick r:id=\"rId31\"/></a:rPr><a:t>Ext</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:sldLayoutIdLst><p:sldLayoutId id=\"2147483649\" r:id=\"rId1\"/></p:sldLayoutIdLst></p:sldMaster>"
+        );
+        pkg.set_part(
+            "ppt/slideMasters/slideMaster1.xml".to_owned(),
+            master1_xml.into_bytes(),
+        );
+        let master1_rels_base = pkg
+            .optional_part("ppt/slideMasters/_rels/slideMaster1.xml.rels")
+            .unwrap()
+            .unwrap_or(empty_rels.as_bytes());
+        let master1_rels = modify_relationships(
+            master1_rels_base,
+            &HashSet::new(),
+            &HashMap::new(),
+            &[
+                Relationship {
+                    id: "rId30".to_owned(),
+                    relationship_type: SLIDE_RELATIONSHIP_TYPE.to_owned(),
+                    target: "../slides/slide1.xml".to_owned(),
+                    target_mode: None,
+                },
+                Relationship {
+                    id: "rId31".to_owned(),
+                    relationship_type:
+                        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
+                            .to_owned(),
+                    target: "https://example.com/master".to_owned(),
+                    target_mode: Some("External".to_owned()),
+                },
+            ],
+        )
+        .unwrap();
+        pkg.set_part(
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels".to_owned(),
+            master1_rels,
+        );
+
+        // Attach a diagramDrawing part referenced by surviving slide2 that links to deleted slide1.
+        let diagram_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><dsp:drawing xmlns:dsp=\"http://schemas.microsoft.com/office/drawing/2008/diagram\" xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\"><dsp:spTree><dsp:sp><dsp:nvSpPr><dsp:cNvPr id=\"2\" name=\"Node\"><a:hlinkClick r:id=\"rId40\" action=\"ppaction://hlinksldjump\"/></dsp:cNvPr><dsp:cNvSpPr/></dsp:nvSpPr><dsp:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr><a:hlinkClick r:id=\"rId41\"/></a:rPr><a:t>DiagramExt</a:t></a:r></a:p></dsp:txBody></dsp:sp></dsp:spTree></dsp:drawing>"
+        );
+        let diagram_rels = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId40\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"../slides/slide1.xml\"/><Relationship Id=\"rId41\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://example.com/diagram\" TargetMode=\"External\"/></Relationships>"
+        );
+        pkg.set_part(
+            "ppt/diagrams/drawing1.xml".to_owned(),
+            diagram_xml.into_bytes(),
+        );
+        pkg.set_part(
+            "ppt/diagrams/_rels/drawing1.xml.rels".to_owned(),
+            diagram_rels.into_bytes(),
+        );
+        let slide2_rels = modify_relationships(
+            pkg.part("ppt/slides/_rels/slide2.xml.rels").unwrap(),
+            &HashSet::new(),
+            &HashMap::new(),
+            &[Relationship {
+                id: "rId50".to_owned(),
+                relationship_type:
+                    "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing"
+                        .to_owned(),
+                target: "../diagrams/drawing1.xml".to_owned(),
+                target_mode: None,
+            }],
+        )
+        .unwrap();
+        pkg.set_part("ppt/slides/_rels/slide2.xml.rels".to_owned(), slide2_rels);
+
+        // Also include a binary (non-XML) owner part with a .rels pointing to slide1.xml
+        // to ensure its dangling relationship is removed without attempting XML parsing.
+        let binary_owner_bytes = vec![0x00, 0xFF, 0xFE, b'<', b'b', b'a', b'd'];
+        pkg.set_part(
+            "ppt/embeddings/oleObject1.bin".to_owned(),
+            binary_owner_bytes.clone(),
+        );
+        let binary_rels = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId60\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"../slides/slide1.xml\"/></Relationships>"
+        );
+        pkg.set_part(
+            "ppt/embeddings/_rels/oleObject1.bin.rels".to_owned(),
+            binary_rels.into_bytes(),
+        );
+
+        let updated_ct = modify_content_types(
+            pkg.part(CONTENT_TYPES_PART).unwrap(),
+            &[],
+            &[
+                (
+                    "ppt/slideLayouts/slideLayout2.xml".to_owned(),
+                    "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"
+                        .to_owned(),
+                ),
+                (
+                    "ppt/diagrams/drawing1.xml".to_owned(),
+                    "application/vnd.ms-office.drawingml.diagramDrawing+xml".to_owned(),
+                ),
+                (
+                    "ppt/embeddings/oleObject1.bin".to_owned(),
+                    "application/vnd.openxmlformats-officedocument.oleObject".to_owned(),
+                ),
+            ],
+        )
+        .unwrap();
+        pkg.set_part(CONTENT_TYPES_PART.to_owned(), updated_ct);
+
+        let pptx = pkg.finish().unwrap();
+
+        // Step 1: Delete slide1 (index 0).
+        let deleted = edit(
+            PresentationEditRequest {
+                data: pptx,
+                operation: PresentationEditOperation::Delete { slide_index: 0 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let after_delete = Package::open(&deleted).unwrap();
+        // Verify slideLayout1 relationships and XML scrubbed, external link preserved.
+        let after_layout1_rels = parse_relationships(
+            after_delete
+                .part("ppt/slideLayouts/_rels/slideLayout1.xml.rels")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!after_layout1_rels
+            .iter()
+            .any(|r| r.id == "rId20" || r.id == "rId21"));
+        assert!(after_layout1_rels.iter().any(|r| r.id == "rId99"));
+        let after_layout1_xml = String::from_utf8_lossy(
+            after_delete
+                .part("ppt/slideLayouts/slideLayout1.xml")
+                .unwrap(),
+        );
+        assert!(!after_layout1_xml.contains("rId20"));
+        assert!(!after_layout1_xml.contains("rId21"));
+        assert!(!after_layout1_xml.contains("hlinkMouseOver"));
+        assert!(after_layout1_xml.contains("r:id=\"rId99\""));
+
+        // Verify slideMaster1 relationships and XML scrubbed, external link preserved.
+        let after_master1_rels = parse_relationships(
+            after_delete
+                .part("ppt/slideMasters/_rels/slideMaster1.xml.rels")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!after_master1_rels.iter().any(|r| r.id == "rId30"));
+        assert!(after_master1_rels.iter().any(|r| r.id == "rId31"));
+        let after_master1_xml = String::from_utf8_lossy(
+            after_delete
+                .part("ppt/slideMasters/slideMaster1.xml")
+                .unwrap(),
+        );
+        assert!(!after_master1_xml.contains("rId30"));
+        assert!(after_master1_xml.contains("r:id=\"rId31\""));
+
+        // Verify diagramDrawing relationships and XML scrubbed, external link preserved.
+        let after_diagram_rels = parse_relationships(
+            after_delete
+                .part("ppt/diagrams/_rels/drawing1.xml.rels")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!after_diagram_rels.iter().any(|r| r.id == "rId40"));
+        assert!(after_diagram_rels.iter().any(|r| r.id == "rId41"));
+        let after_diagram_xml =
+            String::from_utf8_lossy(after_delete.part("ppt/diagrams/drawing1.xml").unwrap());
+        assert!(!after_diagram_xml.contains("rId40"));
+        assert!(after_diagram_xml.contains("r:id=\"rId41\""));
+
+        // Verify binary owner part had its .rels cleaned without altering binary bytes.
+        let after_binary_rels = parse_relationships(
+            after_delete
+                .part("ppt/embeddings/_rels/oleObject1.bin.rels")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(after_binary_rels.is_empty());
+        assert_eq!(
+            after_delete.part("ppt/embeddings/oleObject1.bin").unwrap(),
+            binary_owner_bytes
+        );
+
+        // Verify untouched slideLayout2 and its .rels remain byte-for-byte identical.
+        assert_eq!(
+            after_delete
+                .part("ppt/slideLayouts/slideLayout2.xml")
+                .unwrap(),
+            untouched_layout2_bytes
+        );
+        assert_eq!(
+            after_delete
+                .part("ppt/slideLayouts/_rels/slideLayout2.xml.rels")
+                .unwrap(),
+            untouched_layout2_rels_bytes
+        );
+        assert_no_dangling_internal_relationships(&deleted);
+
+        // Step 2: Subsequent Add reuses ppt/slides/slide1.xml — old links must not be hijacked.
+        let after_add_bytes = edit(
+            PresentationEditRequest {
+                data: deleted,
+                operation: PresentationEditOperation::Add {
+                    after_slide_index: 0,
+                },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        let after_add = Package::open(&after_add_bytes).unwrap();
+        assert!(
+            after_add.contains("ppt/slides/slide1.xml"),
+            "subsequent Add should reuse vacated ppt/slides/slide1.xml path"
+        );
+        for rels_part in [
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels",
+            "ppt/diagrams/_rels/drawing1.xml.rels",
+            "ppt/embeddings/_rels/oleObject1.bin.rels",
+        ] {
+            let rels = parse_relationships(after_add.part(rels_part).unwrap()).unwrap();
+            assert!(
+                !rels
+                    .iter()
+                    .any(|rel| rel.target.to_ascii_lowercase().contains("slide1.xml")),
+                "{rels_part} must not point to newly added slide1.xml"
+            );
+        }
+        assert_no_dangling_internal_relationships(&after_add_bytes);
     }
 }
