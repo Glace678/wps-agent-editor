@@ -1,6 +1,6 @@
 import { expect, test, type Page } from './support/browser-acceptance'
 import { createOutlineNavigationDocx } from './support/minimal-docx'
-import { e2eTestTimeout } from './support/timeouts'
+import { e2eStepTimeout, e2eTestTimeout } from './support/timeouts'
 
 const docxBytesPromise = createOutlineNavigationDocx(5)
 
@@ -957,7 +957,7 @@ test('TextEditor FindBar scopes Enter to find/replace inputs, keeps textarea new
   await page.goto('/')
 
   const textarea = page.getByTestId('text-editor-input')
-  await expect(textarea).toBeVisible()
+  await expect(textarea).toBeVisible({ timeout: e2eStepTimeout(15_000) })
   await expect(textarea).toHaveValue(initialContent)
 
   // Open non-modal FindBar in replace mode via Ctrl+H.
@@ -1008,17 +1008,29 @@ test('TextEditor FindBar scopes Enter to find/replace inputs, keeps textarea new
   await page.keyboard.press('Alt+Enter')
   await expect(textarea).toHaveValue('alpha one omega two alpha three alpha\n')
   await expect(matchStatus).toHaveText('2/3')
+  await expect.poll(() => textarea.evaluate((el) => {
+    const input = el as HTMLTextAreaElement
+    return [input.selectionStart, input.selectionEnd]
+  })).toEqual([20, 25])
 
   // 3. Replace input Shift+Enter navigates backwards without replacing; Enter replaces current match.
   await replaceInput.focus()
   await page.keyboard.press('Shift+Enter')
   await expect(textarea).toHaveValue('alpha one omega two alpha three alpha\n')
   await expect(matchStatus).toHaveText('1/3')
+  await expect.poll(() => textarea.evaluate((el) => {
+    const input = el as HTMLTextAreaElement
+    return [input.selectionStart, input.selectionEnd]
+  })).toEqual([0, 5])
 
   await replaceInput.focus()
   await page.keyboard.press('Enter')
   await expect(textarea).toHaveValue('omega one omega two alpha three alpha\n')
   await expect(matchStatus).toHaveText('1/2')
+  await expect.poll(() => textarea.evaluate((el) => {
+    const input = el as HTMLTextAreaElement
+    return [input.selectionStart, input.selectionEnd]
+  })).toEqual([20, 25])
 
   // 4. Focusing FindBar replace button and pressing Enter activates replacement.
   const replaceButton = replaceInput.locator('xpath=following-sibling::button[1]')
@@ -1026,6 +1038,10 @@ test('TextEditor FindBar scopes Enter to find/replace inputs, keeps textarea new
   await page.keyboard.press('Enter')
   await expect(textarea).toHaveValue('omega one omega two omega three alpha\n')
   await expect(matchStatus).toHaveText('1/1')
+  await expect.poll(() => textarea.evaluate((el) => {
+    const input = el as HTMLTextAreaElement
+    return [input.selectionStart, input.selectionEnd]
+  })).toEqual([32, 37])
 
   // 5. FindBar more-options CheckboxItems render visual Check indicators matching checked state.
   const findRow = findInput.locator('xpath=../..')
@@ -1043,6 +1059,7 @@ test('TextEditor FindBar scopes Enter to find/replace inputs, keeps textarea new
   await expect(wrapAroundItem.locator('svg')).toBeVisible()
 
   await matchCaseItem.click()
+  await expect(matchCaseItem).toBeHidden()
   await moreOptionsButton.click()
   await expect(matchCaseItem).toHaveAttribute('aria-checked', 'true')
   await expect(matchCaseItem.locator('svg')).toHaveCount(1)
@@ -1055,14 +1072,18 @@ test('TextEditor FindBar scopes Enter to find/replace inputs, keeps textarea new
   }
 
   await wrapAroundItem.click()
+  await expect(wrapAroundItem).toBeHidden()
   await moreOptionsButton.click()
   await expect(wrapAroundItem).toHaveAttribute('aria-checked', 'false')
   await expect(wrapAroundItem.locator('svg')).toHaveCount(0)
   await page.keyboard.press('Escape')
+  await expect(wrapAroundItem).toBeHidden()
+  await expect(moreOptionsButton).toBeFocused()
 
   // 6. Focusing FindBar close button and pressing Enter closes FindBar.
   const closeFindButton = findRow.locator('button').last()
   await closeFindButton.focus()
+  await expect(closeFindButton).toBeFocused()
   await page.keyboard.press('Enter')
   await expect(findInput).toBeHidden()
 })
