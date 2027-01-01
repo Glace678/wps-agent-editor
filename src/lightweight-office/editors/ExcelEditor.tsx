@@ -51,7 +51,12 @@ import { attachWorkbookMetadataToSheets } from '../utils/xlsx-defined-names'
 import { DEFAULT_SPREADSHEET_FONT_SIZE } from '../utils/xlsx-defaults'
 import { csvBufferToSheets, sheetsToCsvBuffer } from '../utils/xlsx-csv'
 import { importXlsxWorkbook } from '../utils/xlsx-import-client'
-import { decodeXlsxImportPayload } from '../utils/xlsx-import-protocol'
+import {
+  decodeXlsxImportChunkedPayloadAsync,
+  decodeXlsxImportPayload,
+  isXlsxImportChunkedPayload,
+  type XlsxImportChunkedPayload,
+} from '../utils/xlsx-import-protocol'
 import { exportSheetsToXlsxBuffer } from '../utils/xlsx-export-worker-client'
 import {
   canWorkbookCellCountFitInCache,
@@ -871,7 +876,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         let chartCount = 0
         let loadedUnmodeledParts: XlsxUnmodeledPartsDetectionResult | null = null
         let loadedWorkbookMetadata: XlsxWorkbookMetadata | undefined
-        let deferredCachePayload: ArrayBuffer | null = null
+        let deferredCachePayload: XlsxImportChunkedPayload | ArrayBuffer | null = null
         let importedCellCount = 0
         let shouldWriteCacheSynchronously = false
         if (cachedHit) {
@@ -912,7 +917,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
                   }
                 : null
               loadedWorkbookMetadata = imported.workbookMetadata
-              if (imported.serializedPayloadBuffer) {
+              if (imported.serializedChunkPayload) {
+                deferredCachePayload = imported.serializedChunkPayload
+              } else if (imported.serializedPayloadBuffer) {
                 deferredCachePayload = imported.serializedPayloadBuffer
               } else {
                 shouldWriteCacheSynchronously = true
@@ -924,6 +931,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
           // The parse await can span a file switch; discard a stale result so it
           // cannot overwrite the newly requested workbook / baseline / state.
           if (cancelled) {
+            if (deferredCachePayload !== null && isXlsxImportChunkedPayload(deferredCachePayload)) {
+              deferredCachePayload.cellChunks.length = 0
+            }
             deferredCachePayload = null
             return
           }
@@ -963,49 +973,100 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
 
         if (openStat.exists && deferredCachePayload !== null) {
           if (!canWorkbookCellCountFitInCache(importedCellCount)) {
+            if (isXlsxImportChunkedPayload(deferredCachePayload)) {
+              deferredCachePayload.cellChunks.length = 0
+            }
             deferredCachePayload = null
             invalidateCachedWorkbookSheets(filePath)
           } else {
-            let payloadForCache: ArrayBuffer | null = deferredCachePayload
+            let payloadForCache: XlsxImportChunkedPayload | ArrayBuffer | null = deferredCachePayload
             deferredCachePayload = null
             const cacheStat = openStat
             const cacheFingerprint = provisionalFingerprint
             const cacheChartCount = chartCount
             const cacheUnmodeledParts = loadedUnmodeledParts
             const cachePreservedParts = loadedWorkbookMetadata?.preservedParts
-            pendingCacheWriteCancelRef.current = scheduleDeferredWorkbookCacheWrite(
+            const cacheAbortController = new AbortController()
+            let cancelScheduledWrite: (() => void) | null = null
+
+            const cancelDeferredCacheWrite = (): void => {
+              cacheAbortController.abort()
+              if (payloadForCache !== null && isXlsxImportChunkedPayload(payloadForCache)) {
+                payloadForCache.cellChunks.length = 0
+              }
+              payloadForCache = null
+              if (cancelScheduledWrite !== null) {
+                const stop = cancelScheduledWrite
+                cancelScheduledWrite = null
+                stop()
+              }
+            }
+
+            cancelScheduledWrite = scheduleDeferredWorkbookCacheWrite(
               () => {
-                pendingCacheWriteCancelRef.current = null
-                const snapshotBuffer = payloadForCache
+                cancelScheduledWrite = null
+                const snapshotPayload = payloadForCache
                 payloadForCache = null
-                if (cancelled || snapshotBuffer === null) return
-                try {
-                  const decoded = decodeXlsxImportPayload(snapshotBuffer)
-                  const cacheMeta = cachePreservedParts
-                    ? { ...(decoded.workbookMetadata ?? {}), preservedParts: cachePreservedParts }
-                    : decoded.workbookMetadata
-                  if (cacheMeta) attachWorkbookMetadataToSheets(decoded.sheets, cacheMeta)
-                  setCachedWorkbookSheets(
-                    filePath,
-                    cacheStat,
-                    decoded.sheets,
-                    cacheFingerprint,
-                    {
-                      hasUnsupportedCharts: cacheChartCount > 0,
-                      unsupportedChartCount: cacheChartCount,
-                      unmodeledParts: cacheUnmodeledParts ?? undefined,
-                      workbookMetadata: cacheMeta,
-                    },
-                    { skipClone: true },
-                  )
-                } catch (cacheError) {
-                  console.warn('[ExcelEditor] Deferred workbook cache write failed:', cacheError)
+                if (cancelled || cacheAbortController.signal.aborted || snapshotPayload === null) {
+                  if (pendingCacheWriteCancelRef.current === cancelDeferredCacheWrite) {
+                    pendingCacheWriteCancelRef.current = null
+                  }
+                  return
                 }
+                void (async () => {
+                  try {
+                    const decoded = isXlsxImportChunkedPayload(snapshotPayload)
+                      ? await decodeXlsxImportChunkedPayloadAsync(snapshotPayload, {
+                          signal: cacheAbortController.signal,
+                          sliceBudgetMs: 8,
+                        })
+                      : decodeXlsxImportPayload(snapshotPayload)
+                    if (cancelled || cacheAbortController.signal.aborted) {
+                      return
+                    }
+                    const cacheMeta = cachePreservedParts
+                      ? { ...(decoded.workbookMetadata ?? {}), preservedParts: cachePreservedParts }
+                      : decoded.workbookMetadata
+                    if (cacheMeta) {
+                      attachWorkbookMetadataToSheets(decoded.sheets, cacheMeta)
+                    }
+                    setCachedWorkbookSheets(
+                      filePath,
+                      cacheStat,
+                      decoded.sheets,
+                      cacheFingerprint,
+                      {
+                        hasUnsupportedCharts: cacheChartCount > 0,
+                        unsupportedChartCount: cacheChartCount,
+                        unmodeledParts: cacheUnmodeledParts ?? undefined,
+                        workbookMetadata: cacheMeta,
+                      },
+                      { skipClone: true },
+                    )
+                  } catch (cacheError) {
+                    if (cacheError instanceof Error && cacheError.name === 'AbortError') {
+                      return
+                    }
+                    console.warn('[ExcelEditor] Deferred workbook cache write failed:', cacheError)
+                  } finally {
+                    if (isXlsxImportChunkedPayload(snapshotPayload)) {
+                      snapshotPayload.cellChunks.length = 0
+                    }
+                    if (pendingCacheWriteCancelRef.current === cancelDeferredCacheWrite) {
+                      pendingCacheWriteCancelRef.current = null
+                    }
+                  }
+                })()
               },
               () => {
+                cacheAbortController.abort()
+                if (payloadForCache !== null && isXlsxImportChunkedPayload(payloadForCache)) {
+                  payloadForCache.cellChunks.length = 0
+                }
                 payloadForCache = null
               },
             )
+            pendingCacheWriteCancelRef.current = cancelDeferredCacheWrite
           }
         }
       } catch (err) {

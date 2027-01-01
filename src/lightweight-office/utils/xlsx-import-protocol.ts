@@ -14,16 +14,39 @@ export interface XlsxImportWorkerRequest {
   buffer: ArrayBuffer
 }
 
+export const XLSX_IMPORT_CHUNK_MAX_ROWS = 500
+export const XLSX_IMPORT_CHUNK_MAX_CELLS = 2000
+
+const DEFAULT_DECODE_SLICE_BUDGET_MS = 8
+
 export interface XlsxImportSerializedPayload {
   sheets: Sheet[]
   definedNames?: XlsxDefinedName[]
   workbookMetadata?: XlsxWorkbookMetadata
 }
 
+export interface XlsxImportCellChunkDescriptor {
+  sheetIndex: number
+  buffer: ArrayBuffer
+}
+
+export interface XlsxImportChunkedPayload {
+  metaBuffer: ArrayBuffer
+  cellChunks: XlsxImportCellChunkDescriptor[]
+  totalBytes: number
+}
+
+export interface DecodeXlsxImportChunkedOptions {
+  signal?: AbortSignal
+  sliceBudgetMs?: number
+  yieldToMain?: () => Promise<void>
+}
+
 export interface XlsxImportWorkerSuccessResponse {
   requestId: number
   ok: true
-  payloadBuffer: ArrayBuffer
+  payloadBuffer?: ArrayBuffer
+  chunkedPayload?: XlsxImportChunkedPayload
   provisionalFingerprint: string
   hasUnsupportedCharts: boolean
   unsupportedChartCount: number
@@ -56,8 +79,8 @@ const FILE_TOO_LARGE_PATTERNS = [
   /exceeds maximum compression ratio/i,
 ] as const
 
-export function encodeXlsxImportPayload(payload: XlsxImportSerializedPayload): ArrayBuffer {
-  const encoded = utf8Encoder.encode(JSON.stringify(payload))
+function encodeJsonToArrayBuffer(value: unknown): ArrayBuffer {
+  const encoded = utf8Encoder.encode(JSON.stringify(value))
   if (
     encoded.byteOffset === 0
     && encoded.byteLength === encoded.buffer.byteLength
@@ -68,6 +91,29 @@ export function encodeXlsxImportPayload(payload: XlsxImportSerializedPayload): A
   return encoded.slice().buffer
 }
 
+function createDecodeAbortError(): Error {
+  const err = new Error('XLSX import cancelled')
+  err.name = 'AbortError'
+  return err
+}
+
+function defaultYieldToMain(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setTimeout(resolve, 0)
+  })
+}
+
+function nowMs(): number {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now()
+  }
+  return Date.now()
+}
+
+export function encodeXlsxImportPayload(payload: XlsxImportSerializedPayload): ArrayBuffer {
+  return encodeJsonToArrayBuffer(payload)
+}
+
 export function decodeXlsxImportPayload(buffer: ArrayBuffer): XlsxImportSerializedPayload {
   const jsonText = utf8Decoder.decode(new Uint8Array(buffer))
   const parsed = JSON.parse(jsonText) as XlsxImportSerializedPayload
@@ -75,6 +121,176 @@ export function decodeXlsxImportPayload(buffer: ArrayBuffer): XlsxImportSerializ
     attachWorkbookMetadataToSheets(parsed.sheets, parsed.workbookMetadata)
   }
   return parsed
+}
+
+export function encodeXlsxImportChunkedPayload(
+  payload: XlsxImportSerializedPayload,
+): XlsxImportChunkedPayload {
+  const sheetShells: Sheet[] = []
+  const cellChunks: XlsxImportCellChunkDescriptor[] = []
+
+  for (let sheetIndex = 0; sheetIndex < payload.sheets.length; sheetIndex += 1) {
+    const sheet = payload.sheets[sheetIndex]
+    const celldata = sheet.celldata
+    if (!Array.isArray(celldata) || celldata.length === 0) {
+      sheetShells.push({ ...sheet })
+      continue
+    }
+
+    sheetShells.push({ ...sheet, celldata: [] })
+
+    let chunkCells: NonNullable<Sheet['celldata']> = []
+    let minRow = Number.POSITIVE_INFINITY
+    let maxRow = Number.NEGATIVE_INFINITY
+
+    for (let cellIndex = 0; cellIndex < celldata.length; cellIndex += 1) {
+      const cell = celldata[cellIndex]
+      const row = typeof cell?.r === 'number' ? cell.r : null
+      if (chunkCells.length > 0) {
+        let exceedsRowSpan = false
+        if (row !== null && Number.isFinite(minRow) && Number.isFinite(maxRow)) {
+          const nextMinRow = row < minRow ? row : minRow
+          const nextMaxRow = row > maxRow ? row : maxRow
+          if (nextMaxRow - nextMinRow >= XLSX_IMPORT_CHUNK_MAX_ROWS) {
+            exceedsRowSpan = true
+          }
+        }
+        if (exceedsRowSpan || chunkCells.length >= XLSX_IMPORT_CHUNK_MAX_CELLS) {
+          cellChunks.push({
+            sheetIndex,
+            buffer: encodeJsonToArrayBuffer(chunkCells),
+          })
+          chunkCells = []
+          minRow = Number.POSITIVE_INFINITY
+          maxRow = Number.NEGATIVE_INFINITY
+        }
+      }
+
+      chunkCells.push(cell)
+      if (row !== null) {
+        if (row < minRow) {
+          minRow = row
+        }
+        if (row > maxRow) {
+          maxRow = row
+        }
+      }
+    }
+
+    if (chunkCells.length > 0) {
+      cellChunks.push({
+        sheetIndex,
+        buffer: encodeJsonToArrayBuffer(chunkCells),
+      })
+    }
+  }
+
+  const metaPayload: XlsxImportSerializedPayload = {
+    sheets: sheetShells,
+    ...(payload.definedNames !== undefined ? { definedNames: payload.definedNames } : {}),
+    ...(payload.workbookMetadata !== undefined
+      ? { workbookMetadata: payload.workbookMetadata }
+      : {}),
+  }
+  const metaBuffer = encodeJsonToArrayBuffer(metaPayload)
+  let totalBytes = metaBuffer.byteLength
+  for (let i = 0; i < cellChunks.length; i += 1) {
+    totalBytes += cellChunks[i].buffer.byteLength
+  }
+
+  return {
+    metaBuffer,
+    cellChunks,
+    totalBytes,
+  }
+}
+
+export async function decodeXlsxImportChunkedPayloadAsync(
+  payload: XlsxImportChunkedPayload,
+  options?: DecodeXlsxImportChunkedOptions,
+): Promise<XlsxImportSerializedPayload> {
+  const signal = options?.signal
+  const sliceBudgetMs = options?.sliceBudgetMs ?? DEFAULT_DECODE_SLICE_BUDGET_MS
+  const yieldToMain = options?.yieldToMain ?? defaultYieldToMain
+
+  if (signal?.aborted) {
+    throw createDecodeAbortError()
+  }
+
+  let sliceStart = nowMs()
+  const metaText = utf8Decoder.decode(new Uint8Array(payload.metaBuffer))
+  const parsed = JSON.parse(metaText) as XlsxImportSerializedPayload
+
+  for (let i = 0; i < payload.cellChunks.length; i += 1) {
+    if (signal?.aborted) {
+      throw createDecodeAbortError()
+    }
+    const chunk = payload.cellChunks[i]
+    const targetSheet = parsed.sheets[chunk.sheetIndex]
+    if (targetSheet) {
+      const chunkText = utf8Decoder.decode(new Uint8Array(chunk.buffer))
+      const chunkCells = JSON.parse(chunkText) as NonNullable<Sheet['celldata']>
+      if (!Array.isArray(targetSheet.celldata)) {
+        targetSheet.celldata = []
+      }
+      const targetCellData = targetSheet.celldata
+      for (let j = 0; j < chunkCells.length; j += 1) {
+        targetCellData.push(chunkCells[j])
+      }
+    }
+
+    if (i + 1 < payload.cellChunks.length && nowMs() - sliceStart >= sliceBudgetMs) {
+      await yieldToMain()
+      if (signal?.aborted) {
+        throw createDecodeAbortError()
+      }
+      sliceStart = nowMs()
+    }
+  }
+
+  if (signal?.aborted) {
+    throw createDecodeAbortError()
+  }
+  if (parsed.workbookMetadata) {
+    attachWorkbookMetadataToSheets(parsed.sheets, parsed.workbookMetadata)
+  }
+  return parsed
+}
+
+export function isXlsxImportChunkedPayload(value: unknown): value is XlsxImportChunkedPayload {
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+  const record = value as Record<string, unknown>
+  if (!(record.metaBuffer instanceof ArrayBuffer)) {
+    return false
+  }
+  if (!Array.isArray(record.cellChunks)) {
+    return false
+  }
+  if (
+    typeof record.totalBytes !== 'number'
+    || !Number.isFinite(record.totalBytes)
+    || record.totalBytes < 0
+  ) {
+    return false
+  }
+  for (let i = 0; i < record.cellChunks.length; i += 1) {
+    const item = record.cellChunks[i]
+    if (typeof item !== 'object' || item === null) {
+      return false
+    }
+    const descriptor = item as Record<string, unknown>
+    if (
+      typeof descriptor.sheetIndex !== 'number'
+      || !Number.isInteger(descriptor.sheetIndex)
+      || descriptor.sheetIndex < 0
+      || !(descriptor.buffer instanceof ArrayBuffer)
+    ) {
+      return false
+    }
+  }
+  return true
 }
 
 export function countSheetCells(sheets: readonly Sheet[]): number {
@@ -147,9 +363,19 @@ export function isXlsxImportWorkerResponse(value: unknown): value is XlsxImportW
     return false
   }
   if (record.ok) {
+    const hasLegacyPayload = record.payloadBuffer instanceof ArrayBuffer
+    const hasChunkedPayload = isXlsxImportChunkedPayload(record.chunkedPayload)
+    if (!hasLegacyPayload && !hasChunkedPayload) {
+      return false
+    }
+    if (record.payloadBuffer !== undefined && !hasLegacyPayload) {
+      return false
+    }
+    if (record.chunkedPayload !== undefined && !hasChunkedPayload) {
+      return false
+    }
     return (
-      record.payloadBuffer instanceof ArrayBuffer
-      && typeof record.provisionalFingerprint === 'string'
+      typeof record.provisionalFingerprint === 'string'
       && typeof record.hasUnsupportedCharts === 'boolean'
       && typeof record.unsupportedChartCount === 'number'
       && typeof record.cellCount === 'number'
