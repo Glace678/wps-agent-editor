@@ -5,6 +5,7 @@ import { act, createElement, useRef } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { PptxViewer, type PresentationData } from '@aiden0z/pptx-renderer'
 import { documentBridge } from '../src/lightweight-office/agent/document-bridge'
+import { docVersionMatches } from '../src/lightweight-office/agent/readonly-locator'
 import { PresentationFileSession } from '../src/lightweight-office/utils/presentation-file-session'
 import { usePresentationSlides, type PresentationLoadError } from '../src/lightweight-office/editors/use-presentation-slides'
 
@@ -422,4 +423,54 @@ test('clears documentBridge when loading fails with a non-abort error', async ()
   assert.equal(documentBridge.getState().kind, 'none')
   assert.equal(documentBridge.getState().filePath, null)
   assert.equal(harness.getSnapshot().loadError, 'document')
+})
+
+test('bumps revision and rejects stale expectedVersion after same-file contentRevision reload', async () => {
+  const harness = setupHarness()
+  const filePath = '/decks/revision-bump.pptx'
+  const file = new PresentationFileSession(filePath)
+  file.open()
+  file.bytes = encodeSlideText('Slide One v1')
+
+  await harness.render({ file, contentRevision: 0 })
+  const versionBefore = documentBridge.getDocVersion()
+  assert.equal(versionBefore.revision, 0)
+
+  const revisionEvents: Array<{ revision?: number; message?: string }> = []
+  const unsubscribe = documentBridge.subscribeDocumentEvents((event) => {
+    if (event.type === 'revision-changed') {
+      revisionEvents.push({ revision: event.revision, message: event.message })
+    }
+  })
+  cleanupFns.push(unsubscribe)
+
+  // Re-rendering without changing contentRevision or filePath must not bump revision.
+  await harness.render({ file, contentRevision: 0 })
+  assert.equal(documentBridge.getDocVersion().revision, 0)
+  assert.equal(revisionEvents.length, 0)
+
+  // Editing the slide and bumping contentRevision re-registers provider for the same path.
+  file.bytes = encodeSlideText('Slide One v2')
+  await harness.render({ file, contentRevision: 1 })
+
+  const versionAfter = documentBridge.getDocVersion()
+  assert.equal(versionAfter.documentGeneration, versionBefore.documentGeneration)
+  assert.equal(versionAfter.revision, 1)
+  assert.equal(docVersionMatches(versionAfter, versionBefore), false)
+  assert.deepEqual(revisionEvents, [{ revision: 1, message: 'user-edit' }])
+
+  const staleRead = await documentBridge.execute({
+    action: 'readDocument',
+    expectedVersion: versionBefore,
+  }) as { success: boolean; errorCode?: string; currentVersion?: { documentGeneration: number; revision: number } }
+  assert.equal(staleRead.success, false)
+  assert.equal(staleRead.errorCode, 'STALE_VERSION')
+  assert.equal(staleRead.currentVersion?.revision, 1)
+
+  const freshRead = await documentBridge.execute({
+    action: 'readDocument',
+    expectedVersion: versionAfter,
+  }) as { success: boolean; content?: string }
+  assert.equal(freshRead.success, true)
+  assert.match(freshRead.content ?? '', /Slide One v2/)
 })

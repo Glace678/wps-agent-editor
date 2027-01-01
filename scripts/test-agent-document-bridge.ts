@@ -37,6 +37,7 @@ import {
 } from '../src/lightweight-office/agent/useAgentBridge'
 import {
   createReadonlyDocumentLocator,
+  docVersionMatches,
   readonlyDocumentLocator,
 } from '../src/lightweight-office/agent/readonly-locator'
 import { forgetFileGrant, registerFileGrant } from '../src/platform/grants'
@@ -9490,6 +9491,73 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyPresentationProviderRevisionBumpAndStaleVersion(): Promise<void> {
+  const events: DocumentEvent[] = []
+  const unsubscribe = documentBridge.subscribeDocumentEvents((event) => {
+    events.push(event)
+  })
+
+  try {
+    documentBridge.clear()
+
+    // 1. First registration on a path starts at revision 0 without emitting revision-changed.
+    documentBridge.setPresentationProvider(() => 'Slide 1: v1', '/decks/roadmap.pptx')
+    const vInitial = documentBridge.getDocVersion()
+    assert.equal(vInitial.revision, 0)
+    assert.equal(documentBridge.getState().revision, 0)
+    assert.equal(events.filter((e) => e.type === 'revision-changed').length, 0)
+
+    // 2. Re-registering a non-null provider for the same path bumps revision and emits revision-changed.
+    documentBridge.setPresentationProvider(() => 'Slide 1: v2', '/decks/roadmap.pptx')
+    const vAfter = documentBridge.getDocVersion()
+    assert.equal(vAfter.documentGeneration, vInitial.documentGeneration)
+    assert.equal(vAfter.revision, 1)
+    assert.equal(documentBridge.getState().revision, 1)
+    assert.equal(docVersionMatches(vAfter, vInitial), false)
+
+    const revisionEvents = events.filter((e) => e.type === 'revision-changed')
+    assert.equal(revisionEvents.length, 1)
+    assert.equal(revisionEvents[0].revision, 1)
+    assert.equal(revisionEvents[0].message, 'user-edit')
+    assert.equal(revisionEvents[0].documentId, '/decks/roadmap.pptx')
+
+    // 3. readDocument with stale expectedVersion returns STALE_VERSION; current version succeeds.
+    const staleRead = await documentBridge.execute({
+      action: 'readDocument',
+      expectedVersion: vInitial,
+    }) as { success: boolean; errorCode?: string; error?: string; currentVersion?: { documentGeneration: number; revision: number } }
+    assert.equal(staleRead.success, false)
+    assert.equal(staleRead.errorCode, 'STALE_VERSION')
+    assert.equal(staleRead.currentVersion?.documentGeneration, vAfter.documentGeneration)
+    assert.equal(staleRead.currentVersion?.revision, 1)
+
+    const freshRead = await documentBridge.execute({
+      action: 'readDocument',
+      expectedVersion: vAfter,
+    }) as { success: boolean; content?: string }
+    assert.equal(freshRead.success, true)
+    assert.equal(freshRead.content, 'Slide 1: v2')
+
+    // 4. Passing resolveText === null for cleanup must not bump revision or emit revision-changed.
+    documentBridge.setPresentationProvider(null, '/decks/roadmap.pptx')
+    const vAfterNull = documentBridge.getDocVersion()
+    assert.equal(vAfterNull.documentGeneration, vAfter.documentGeneration)
+    assert.equal(vAfterNull.revision, 1)
+    assert.equal(events.filter((e) => e.type === 'revision-changed').length, 1)
+
+    // 5. Switching to a different path increments documentGeneration and resets revision to 0.
+    documentBridge.setPresentationProvider(() => 'Other deck', '/decks/other.pptx')
+    const vOther = documentBridge.getDocVersion()
+    assert.equal(vOther.documentGeneration, vAfter.documentGeneration + 1)
+    assert.equal(vOther.revision, 0)
+    assert.equal(docVersionMatches(vOther, vAfter), false)
+    assert.equal(events.filter((e) => e.type === 'revision-changed').length, 1)
+  } finally {
+    unsubscribe()
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9594,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyPresentationProviderRevisionBumpAndStaleVersion()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
