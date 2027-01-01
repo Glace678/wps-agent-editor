@@ -3671,7 +3671,9 @@ impl AgentRuntime {
                     // per-session entry count and byte budgets, and only when fingerprints stayed
                     // stable.
                     let entry_bytes = signature.len() + context.len();
-                    if fingerprints_stable && entry_bytes <= MAX_ATTACHMENT_CACHE_SESSION_BYTES {
+                    if fingerprints_stable
+                        && entry_bytes <= self.cache_budget.max_attachment_session_bytes
+                    {
                         let mut path_keys = resolved_paths
                             .iter()
                             .map(|path| crate::files::path_key(path))
@@ -3680,7 +3682,7 @@ impl AgentRuntime {
                         path_keys.dedup();
 
                         let mut cache = self.attachment_cache.lock();
-                        if cache.len() >= MAX_ATTACHMENT_CACHE_SESSIONS
+                        if cache.len() >= self.cache_budget.max_attachment_sessions
                             && !cache.contains_key(&session_key)
                         {
                             if let Some(oldest) = cache
@@ -3708,8 +3710,10 @@ impl AgentRuntime {
                                 path_keys,
                             },
                         );
-                        while session.messages.len() > MAX_ATTACHMENT_CACHE_ENTRIES_PER_SESSION
-                            || session.session_bytes > MAX_ATTACHMENT_CACHE_SESSION_BYTES
+                        while session.messages.len()
+                            > self.cache_budget.max_attachment_entries_per_session
+                            || session.session_bytes
+                                > self.cache_budget.max_attachment_session_bytes
                         {
                             let Some(oldest_key) = session
                                 .messages
@@ -4954,7 +4958,7 @@ mod tests {
                     .get(&(owner.to_owned(), conv_id.clone()))
                     .expect("session must exist after burst inserts");
                 assert!(
-                    session.session_bytes <= MAX_ATTACHMENT_CACHE_SESSION_BYTES,
+                    session.session_bytes <= runtime.cache_budget.max_attachment_session_bytes,
                     "iteration {iteration}: session_bytes={} exceeded cap",
                     session.session_bytes
                 );

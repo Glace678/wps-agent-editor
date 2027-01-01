@@ -33,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
+    documents::memory_tier::{current_memory_tier, AgentCacheBudget},
     error::{codes, AppError, AppResult},
     files::{ensure_file_can_be_opened, FileServices},
     providers::store::ProviderStore,
@@ -91,9 +92,6 @@ const MAX_ATTACHMENTS_PER_MESSAGE: usize = 12;
 const MAX_ATTACHMENT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ATTACHMENT_CONTEXT_CHARS: usize = 64 * 1024;
 const MAX_ATTACHMENT_CHARS_PER_FILE: usize = 24 * 1024;
-const MAX_ATTACHMENT_CACHE_SESSIONS: usize = 64;
-const MAX_ATTACHMENT_CACHE_ENTRIES_PER_SESSION: usize = 64;
-const MAX_ATTACHMENT_CACHE_SESSION_BYTES: usize = 256 * 1024;
 const MAX_ATTACHMENT_ARCHIVE_ENTRIES: usize = 4096;
 const MAX_ATTACHMENT_XML_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ATTACHMENT_EXTRACTION_TIME: Duration = Duration::from_secs(20);
@@ -285,11 +283,12 @@ impl AttachmentSession {
     }
 }
 
-#[derive(Default)]
 pub struct AgentRuntime {
     next_instance_id: AtomicU64,
     active_runs: Mutex<HashMap<String, ActiveRun>>,
     pending_documents: Mutex<HashMap<String, PendingDocumentCommand>>,
+    /// Memory-tier-scaled caps for `attachment_cache` and `reference_cache`.
+    cache_budget: AgentCacheBudget,
     /// Window- and conversation-scoped attachment cache keyed by
     /// `(window_label, conversation_id)` so closing one window never leaks or
     /// evicts another window's entries for a shared conversation.
@@ -309,7 +308,27 @@ pub struct AgentRuntime {
     reference_cache: Mutex<reference_tools::ReferenceParseCache>,
 }
 
+impl Default for AgentRuntime {
+    fn default() -> Self {
+        Self::with_cache_budget(AgentCacheBudget::for_tier(current_memory_tier()))
+    }
+}
+
 impl AgentRuntime {
+    fn with_cache_budget(cache_budget: AgentCacheBudget) -> Self {
+        Self {
+            next_instance_id: AtomicU64::new(0),
+            active_runs: Mutex::new(HashMap::new()),
+            pending_documents: Mutex::new(HashMap::new()),
+            cache_budget,
+            attachment_cache: Mutex::new(HashMap::new()),
+            attachment_in_flight: Mutex::new(HashMap::new()),
+            document_locks: Mutex::new(HashMap::new()),
+            reference_cache: Mutex::new(reference_tools::ReferenceParseCache::with_budget(
+                cache_budget,
+            )),
+        }
+    }
     pub fn begin_run(
         &self,
         requested_run_id: &str,
@@ -711,9 +730,25 @@ impl AgentRuntime {
         message_key: &str,
         text: &str,
     ) {
+        self.insert_attachment_session_for_window_for_test(
+            "main",
+            conversation_id,
+            message_key,
+            text,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_attachment_session_for_window_for_test(
+        &self,
+        window_label: &str,
+        conversation_id: &str,
+        message_key: &str,
+        text: &str,
+    ) {
         let mut cache = self.attachment_cache.lock();
         let session = cache
-            .entry(("main".to_owned(), conversation_id.to_owned()))
+            .entry((window_label.to_owned(), conversation_id.to_owned()))
             .or_default();
         session.touched_at = unix_millis();
         let entry_bytes = message_key.len() + text.len();
@@ -740,6 +775,36 @@ impl AgentRuntime {
             .lock()
             .keys()
             .any(|(_, conv_id)| conv_id == conversation_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_attachment_session_for_window(
+        &self,
+        window_label: &str,
+        conversation_id: &str,
+    ) -> bool {
+        self.attachment_cache
+            .lock()
+            .contains_key(&(window_label.to_owned(), conversation_id.to_owned()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_reference_cache_for_window_for_test(
+        &self,
+        window_label: &str,
+        canonical_path_key: &str,
+        text: &str,
+    ) {
+        self.reference_cache
+            .lock()
+            .insert_text_for_test(window_label, canonical_path_key, text);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reference_cache_entry_count_for_window(&self, window_label: &str) -> usize {
+        self.reference_cache
+            .lock()
+            .entry_count_for_window(window_label)
     }
 
     #[cfg(test)]
