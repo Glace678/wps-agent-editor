@@ -144,6 +144,15 @@ export interface CacheVisibilityLifecycleOptions {
 /**
  * Installs `document.visibilitychange`, native window occlusion, and periodic
  * idle TTL eviction hooks (pausing background sweeps while hidden/occluded).
+ *
+ * Foreground periodic sweeps only run frontend TTL-based idle eviction
+ * (`evictIdleCaches`); desktop backend eviction (`documents_evict_idle_caches`)
+ * is invoked only after the window stays hidden/occluded past
+ * `hiddenEvictDelayMs`. While visible, Rust backend caches (`PrepareCache`,
+ * `FontBytesCache`, `DocumentIndexStore`, `attachment_cache`, and
+ * `reference_cache`) rely on their bounded LRU budgets, file-mutation
+ * invalidation, and window-close cleanup.
+ *
  * Safe to call in SSR/Node environments where `document` may be undefined.
  */
 export function installCacheVisibilityLifecycle(
@@ -173,7 +182,6 @@ export function installCacheVisibilityLifecycle(
     sweepTimer = setInterval(() => {
       const ttlMs = options.idleTtlMs ?? getCacheIdleTtlMs()
       evictIdleCaches(ttlMs, Date.now())
-      evictBackendIdleCaches()
     }, sweepIntervalMs)
     if (typeof sweepTimer === 'object' && sweepTimer !== null && 'unref' in sweepTimer) {
       ;(sweepTimer as { unref?: () => void }).unref?.()

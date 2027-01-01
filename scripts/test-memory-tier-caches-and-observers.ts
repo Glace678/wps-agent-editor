@@ -29,6 +29,7 @@ import {
   evictIdleCaches,
   getRegisteredCacheParticipantIds,
   installCacheVisibilityLifecycle,
+  registerCacheEvictionParticipant,
 } from '../src/lib/cache-lifecycle'
 import {
   clearPreparedFileCache,
@@ -333,21 +334,44 @@ async function main() {
   })
 
   fakeDoc.visibilityState = 'visible'
+  let foregroundSweepEvictIdleCalls = 0
+  let foregroundSweepClearCalls = 0
+  const unregisterSweepProbe = registerCacheEvictionParticipant({
+    id: 'test-foreground-sweep-probe',
+    evictIdle: () => {
+      foregroundSweepEvictIdleCalls += 1
+      return 0
+    },
+    clear: () => {
+      foregroundSweepClearCalls += 1
+    },
+  })
   const stopImmediateLifecycle = installCacheVisibilityLifecycle({ hiddenEvictDelayMs: 0, sweepIntervalMs: 60_000 })
   try {
     const activeSweep = capturedIntervals.find((entry) => !entry.cleared)
     assert.ok(activeSweep, 'visible lifecycle must schedule an idle sweep timer')
     activeSweep.fn()
     await Promise.resolve()
-    assert.deepEqual(invokedCommands, ['documents_evict_idle_caches'])
+    assert.equal(
+      foregroundSweepEvictIdleCalls,
+      1,
+      'visible periodic sweep must still invoke frontend idle cache eviction',
+    )
+    assert.deepEqual(
+      invokedCommands,
+      [],
+      'visible periodic sweep must not invoke documents_evict_idle_caches',
+    )
 
     fakeDoc.visibilityState = 'hidden'
     for (const listener of docListeners.get('visibilitychange') ?? []) listener()
     await Promise.resolve()
     assert.equal(getWorkbookSheetsCacheStats().entries, 0, 'visibilitychange hidden with 0ms delay must evict workbook cache')
-    assert.deepEqual(invokedCommands, ['documents_evict_idle_caches', 'documents_evict_idle_caches'])
+    assert.equal(foregroundSweepClearCalls, 1, 'visibilitychange hidden with 0ms delay must clear registered frontend caches')
+    assert.deepEqual(invokedCommands, ['documents_evict_idle_caches'])
   } finally {
     stopImmediateLifecycle()
+    unregisterSweepProbe()
   }
 
   invokedCommands.length = 0
