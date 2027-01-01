@@ -449,6 +449,122 @@ function resolveExcelTarget(
   }
 }
 
+function isValidPdfPageNumber(page: number, knownPageCount: number | undefined): boolean {
+  if (!Number.isInteger(page) || page < 1) {
+    return false
+  }
+  if (knownPageCount !== undefined && knownPageCount > 0 && page > knownPageCount) {
+    return false
+  }
+  return true
+}
+
+function parsePdfSearchResultPage(rawContent: string, searchText: string): number | null {
+  if (!rawContent || !searchText) {
+    return null
+  }
+  const normalized = rawContent.replace(/\r\n?/g, '\n')
+  const searchLower = searchText.toLowerCase()
+  const firstNewlineIndex = normalized.indexOf('\n')
+  const firstLine = firstNewlineIndex >= 0 ? normalized.slice(0, firstNewlineIndex) : normalized
+
+  const isSearchHeader =
+    /^\[PDF Search ".*": \d+ matching page\(s\)[^\n]*\]$/.test(firstLine)
+    || (firstLine.startsWith('[PDF Search "') && firstLine.endsWith(']'))
+
+  let body = normalized
+  if (isSearchHeader) {
+    if (/^\[PDF Search ".*": 0 matching page\(s\)[^\n]*\]$/.test(firstLine)) {
+      return null
+    }
+    if (firstNewlineIndex < 0) {
+      return null
+    }
+    body = normalized.slice(firstNewlineIndex + 1).replace(/^\n+/, '')
+    if (!body) {
+      return null
+    }
+  }
+
+  const separatorPattern = /^--- Page (\d+)(?:\s*\/\s*\d+)? ---$/gm
+  const separators: Array<{ page: number; index: number; bodyStart: number }> = []
+  let match = separatorPattern.exec(body)
+  while (match !== null) {
+    separators.push({
+      page: Number.parseInt(match[1], 10),
+      index: match.index,
+      bodyStart: match.index + match[0].length,
+    })
+    match = separatorPattern.exec(body)
+  }
+
+  if (separators.length > 0) {
+    for (let i = 0; i < separators.length; i += 1) {
+      const current = separators[i]
+      const nextIndex = i + 1 < separators.length ? separators[i + 1].index : body.length
+      const pageBody = body.slice(current.bodyStart, nextIndex)
+      if (
+        Number.isInteger(current.page)
+        && current.page >= 1
+        && pageBody.toLowerCase().includes(searchLower)
+      ) {
+        return current.page
+      }
+    }
+    return null
+  }
+
+  let plainBody = body
+  if (!isSearchHeader && firstLine.startsWith('[PDF Document:') && firstLine.endsWith(']')) {
+    if (firstNewlineIndex < 0) {
+      return null
+    }
+    plainBody = normalized.slice(firstNewlineIndex + 1).replace(/^\n+/, '')
+  }
+
+  if (!plainBody || !plainBody.toLowerCase().includes(searchLower)) {
+    return null
+  }
+  return 1
+}
+
+async function resolvePdfPageBySearch(
+  adapter: PdfDocumentBridgeAdapter,
+  searchText: string,
+  knownPageCount: number | undefined,
+): Promise<number | null> {
+  if (typeof adapter.searchMatches === 'function') {
+    const matches = await adapter.searchMatches(searchText, { maxMatches: 1 })
+    if (!Array.isArray(matches) || matches.length === 0) {
+      return null
+    }
+    const firstPage = matches[0].page
+    if (!isValidPdfPageNumber(firstPage, knownPageCount)) {
+      return null
+    }
+    return firstPage
+  }
+
+  if (typeof adapter.readDocumentStructured === 'function') {
+    const structured = await adapter.readDocumentStructured({ search: searchText })
+    if (!structured.success || structured.code === 'NOT_FOUND') {
+      return null
+    }
+    const parsedPage = parsePdfSearchResultPage(structured.content, searchText)
+    if (parsedPage === null || !isValidPdfPageNumber(parsedPage, knownPageCount)) {
+      return null
+    }
+    return parsedPage
+  }
+
+  const matchedText = await adapter.readDocument({ search: searchText })
+  const parsedPage = parsePdfSearchResultPage(matchedText, searchText)
+  if (parsedPage === null || !isValidPdfPageNumber(parsedPage, knownPageCount)) {
+    return null
+  }
+  return parsedPage
+}
+
 async function resolvePdfTarget(
   snapshot: ReadonlyLocatorBridgeSnapshot,
   request: ReadonlyLocateRequest,
@@ -501,9 +617,12 @@ async function resolvePdfTarget(
     }
   } else if (searchText) {
     if (snapshot.pdfAdapter) {
-      const matchedText = await snapshot.pdfAdapter.readDocument({ search: searchText })
-      const pageMatch = matchedText.match(/(?:--- Page |Page )(\d+)/i)
-      if (!matchedText.toLowerCase().includes(searchText.toLowerCase())) {
+      const matchedPage = await resolvePdfPageBySearch(
+        snapshot.pdfAdapter,
+        searchText,
+        knownPageCount,
+      )
+      if (matchedPage === null) {
         return {
           ok: false,
           errorCode: 'NOT_FOUND',
@@ -511,7 +630,7 @@ async function resolvePdfTarget(
           message: `PDF text not found: "${searchText}"`,
         }
       }
-      resolvedPage = pageMatch ? Number.parseInt(pageMatch[1], 10) : 1
+      resolvedPage = matchedPage
     } else if (snapshot.pdfText.toLowerCase().includes(searchText.toLowerCase())) {
       resolvedPage = 1
     } else {

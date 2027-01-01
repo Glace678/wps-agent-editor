@@ -8363,6 +8363,166 @@ async function verifyReadOutlineSliceVersionAndReadonlyLocator(): Promise<void> 
   assert.equal(pdfValidLocate.resolvedAnchor?.page, 2)
   assert.equal(locatedPdfPage, 2)
 
+  // 5b. PDF searchText定位：优先使用 searchMatches / readDocumentStructured，并加固纯文本解析
+  const pdfSearchQueryWithPageRef = 'see Page 2 for details'
+  const pdfMissingQuery = 'NON_EXISTENT_CLAUSE_XYZ'
+
+  // Case A: searchMatches 优先路径（零匹配返回 NOT_FOUND 且不跳转；命中第 45 页准确跳转）
+  locatedPdfPage = null
+  documentBridge.setPdfAdapter(
+    {
+      readDocument: () => {
+        throw new Error('readDocument should not be called when searchMatches is available')
+      },
+      getPageCount: () => 100,
+      searchMatches: async (query: string) => {
+        if (query === pdfSearchQueryWithPageRef) {
+          return [
+            {
+              page: 45,
+              pageIndex: 44,
+              matchIndex: 0,
+              bbox: { x: 0.1, y: 0.2, width: 0.3, height: 0.05 },
+              rects: [{ x: 0.1, y: 0.2, width: 0.3, height: 0.05 }],
+              snippet: 'Please see Page 2 for details regarding clause 45.',
+            },
+          ]
+        }
+        return []
+      },
+      goToPage: (page: number) => {
+        locatedPdfPage = page
+      },
+    },
+    pdfPath,
+  )
+
+  const pdfSearchMatchesMiss = await readonlyDocumentLocator.locate({
+    filePath: pdfPath,
+    grantId: 'grant-pdf-1',
+    fallback: { searchText: pdfMissingQuery },
+  })
+  assert.equal(pdfSearchMatchesMiss.ok, false)
+  assert.equal(pdfSearchMatchesMiss.errorCode, 'NOT_FOUND')
+  assert.equal(locatedPdfPage, null)
+
+  const pdfSearchMatchesHit = await readonlyDocumentLocator.locate({
+    filePath: pdfPath,
+    grantId: 'grant-pdf-1',
+    fallback: { searchText: pdfSearchQueryWithPageRef },
+  })
+  assert.equal(pdfSearchMatchesHit.ok, true)
+  assert.equal(pdfSearchMatchesHit.resolvedAnchor?.kind, 'pdf-page')
+  assert.equal(pdfSearchMatchesHit.resolvedAnchor?.page, 45)
+  assert.equal(locatedPdfPage, 45)
+
+  // Case B: 仅提供 readDocumentStructured（零匹配 code=NOT_FOUND 不回退首页；有匹配返回正文页码 45）
+  locatedPdfPage = null
+  documentBridge.setPdfAdapter(
+    {
+      readDocument: () => {
+        throw new Error('readDocument should not be called when readDocumentStructured is available')
+      },
+      readDocumentStructured: async (options?: { search?: string }) => {
+        const query = options?.search ?? ''
+        if (query === pdfSearchQueryWithPageRef) {
+          return {
+            success: true,
+            content: `[PDF Search "${query}": 1 matching page(s) in pages 1-100 of 100]\n\n--- Page 45 / 100 ---\nPlease see Page 2 for details regarding clause 45.`,
+            truncated: false,
+            returnedPageRange: [1, 100],
+            totalPages: 100,
+            docVersion: 'v1',
+          }
+        }
+        return {
+          success: false,
+          code: 'NOT_FOUND',
+          error: `No matches found for "${query}" in pages 1-100 of 100.`,
+          content: `[PDF Search "${query}": 0 matching page(s) in pages 1-100 of 100]`,
+          truncated: false,
+          totalPages: 100,
+          docVersion: 'v1',
+        }
+      },
+      getPageCount: () => 100,
+      goToPage: (page: number) => {
+        locatedPdfPage = page
+      },
+    },
+    pdfPath,
+  )
+
+  const pdfStructuredMiss = await readonlyDocumentLocator.locate({
+    filePath: pdfPath,
+    grantId: 'grant-pdf-1',
+    fallback: { searchText: pdfMissingQuery },
+  })
+  assert.equal(pdfStructuredMiss.ok, false)
+  assert.equal(pdfStructuredMiss.errorCode, 'NOT_FOUND')
+  assert.equal(locatedPdfPage, null)
+
+  const pdfStructuredHit = await readonlyDocumentLocator.locate({
+    filePath: pdfPath,
+    grantId: 'grant-pdf-1',
+    fallback: { searchText: pdfSearchQueryWithPageRef },
+  })
+  assert.equal(pdfStructuredHit.ok, true)
+  assert.equal(pdfStructuredHit.resolvedAnchor?.kind, 'pdf-page')
+  assert.equal(pdfStructuredHit.resolvedAnchor?.page, 45)
+  assert.equal(locatedPdfPage, 45)
+
+  // Case C: 仅提供 readDocument（零匹配头部回显查询词返回 NOT_FOUND；查询词含 "Page 2" 不被劫持）
+  locatedPdfPage = null
+  documentBridge.setPdfAdapter(
+    {
+      readDocument: async (options?: { search?: string }) => {
+        const query = options?.search ?? ''
+        if (query === pdfSearchQueryWithPageRef) {
+          return `[PDF Search "${query}": 1 matching page(s) in pages 1-100 of 100]\n\n--- Page 45 / 100 ---\nPlease see Page 2 for details regarding clause 45.`
+        }
+        if (query === 'Risk Factors') {
+          return pdfContent
+        }
+        return `[PDF Search "${query}": 0 matching page(s) in pages 1-100 of 100]`
+      },
+      getPageCount: () => 100,
+      goToPage: (page: number) => {
+        locatedPdfPage = page
+      },
+    },
+    pdfPath,
+  )
+
+  const pdfPlainMiss = await readonlyDocumentLocator.locate({
+    filePath: pdfPath,
+    grantId: 'grant-pdf-1',
+    fallback: { searchText: pdfMissingQuery },
+  })
+  assert.equal(pdfPlainMiss.ok, false)
+  assert.equal(pdfPlainMiss.errorCode, 'NOT_FOUND')
+  assert.equal(locatedPdfPage, null)
+
+  const pdfPlainHitPage45 = await readonlyDocumentLocator.locate({
+    filePath: pdfPath,
+    grantId: 'grant-pdf-1',
+    fallback: { searchText: pdfSearchQueryWithPageRef },
+  })
+  assert.equal(pdfPlainHitPage45.ok, true)
+  assert.equal(pdfPlainHitPage45.resolvedAnchor?.kind, 'pdf-page')
+  assert.equal(pdfPlainHitPage45.resolvedAnchor?.page, 45)
+  assert.equal(locatedPdfPage, 45)
+
+  const pdfPlainCompactSeparatorHit = await readonlyDocumentLocator.locate({
+    filePath: pdfPath,
+    grantId: 'grant-pdf-1',
+    fallback: { searchText: 'Risk Factors' },
+  })
+  assert.equal(pdfPlainCompactSeparatorHit.ok, true)
+  assert.equal(pdfPlainCompactSeparatorHit.resolvedAnchor?.kind, 'pdf-page')
+  assert.equal(pdfPlainCompactSeparatorHit.resolvedAnchor?.page, 2)
+  assert.equal(locatedPdfPage, 2)
+
   // Cleanup
   forgetFileGrant(wordPath)
   forgetFileGrant(pdfPath)
