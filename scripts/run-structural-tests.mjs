@@ -150,6 +150,7 @@ export const STRUCTURAL_TESTS = [
   'test-multi-tables.ts',
   'test-native-dialogs.ts',
   'test-native-menu-guard-and-sync.ts',
+  'test-navigation-guard-queue.ts',
   'test-notepad-clipboard-paste.ts',
   'test-notepad-format-menu-compact.mjs',
   'test-notepad-menubar-narrow.mjs',

@@ -18,6 +18,10 @@ import {
   registerOpenTabsProvider,
 } from './utils/save-as-guard'
 import {
+  createDocumentNavigationGuardHandler,
+  createPendingNavigationQueue,
+} from './utils/navigation-guard-queue'
+import {
   clearExternalChangeNotice,
   getExternalChangeBannerMode,
   matchExternalChangeTab,
@@ -447,9 +451,50 @@ export function LightweightDocumentEditor() {
   const [savePromptTab, setSavePromptTab] = useState<TabItem | null>(null)
   const [navigationPrompt, setNavigationPrompt] = useState<{ tab: TabItem; open: () => void } | null>(null)
   const navigationPromptRef = useRef(navigationPrompt)
+  const pendingNavigationQueueRef = useRef(createPendingNavigationQueue())
   const clearNavigationPrompt = useCallback(() => {
     navigationPromptRef.current = null
     setNavigationPrompt(null)
+  }, [])
+  const cancelNavigationPrompt = useCallback(() => {
+    pendingNavigationQueueRef.current.clear()
+    clearNavigationPrompt()
+  }, [clearNavigationPrompt])
+  const openQueuedDestinations = useCallback(() => {
+    const entries = pendingNavigationQueueRef.current.drain()
+    if (entries.length === 0) {
+      return
+    }
+
+    let nextTabs = tabsRef.current
+    let tabsChanged = false
+    for (const entry of entries) {
+      if (entry.destination) {
+        const destination = entry.destination
+        const existing = nextTabs.find((tab) => sameDocumentPath(tab.path, destination))
+        if (!existing) {
+          if (!tabsChanged) {
+            nextTabs = [...nextTabs]
+            tabsChanged = true
+          }
+          const pendingId = pendingTabRef.current && sameDocumentPath(pendingTabRef.current.path, destination)
+            ? pendingTabRef.current.id
+            : undefined
+          if (pendingId) {
+            pendingTabRef.current = null
+          }
+          nextTabs.push(createTab(destination, pendingId))
+        }
+      }
+    }
+    if (tabsChanged) {
+      tabsRef.current = nextTabs
+      setTabs(nextTabs)
+    }
+
+    for (const entry of entries) {
+      entry.open()
+    }
   }, [])
   const [editorReset, setEditorReset] = useState(0)
   const [externalChangeNotices, setExternalChangeNotices] = useState<Map<string, ExternalChangeNotice>>(
@@ -816,35 +861,30 @@ export function LightweightDocumentEditor() {
   }, [activateTab, resolvedTabId, setIsDirty, updateDirty])
 
   useEffect(() => {
-    let pendingRequest = 0
     let disposed = false
-    const unregister = registerDocumentNavigationGuard((destination, open) => {
-      const path = useEditorStore.getState().currentFile
-      if (!path || (destination && sameDocumentPath(path, destination))) return false
-      syncActiveDirty()
-      const active = tabsRef.current.find((tab) => sameDocumentPath(tab.path, path))
-      if (!active?.dirty) return false
-      const token = ++pendingRequest
-      // Several binary editors first request a Save As destination and then
-      // report save success synchronously. Re-check before showing a prompt.
-      queueMicrotask(() => {
-        const latestPath = useEditorStore.getState().currentFile
-        if (disposed || token !== pendingRequest || !latestPath || !sameDocumentPath(latestPath, path)) return
-        const current = tabsRef.current.find((tab) => tab.id === active.id)
-        if (!current?.dirty) open()
-        else if (!savePromptTab && !guardResolveRef.current && !navigationPromptRef.current) {
-          const prompt = { tab: current, open }
+    const unregister = registerDocumentNavigationGuard(
+      createDocumentNavigationGuardHandler({
+        queue: pendingNavigationQueueRef.current,
+        getCurrentFile: () => useEditorStore.getState().currentFile,
+        syncActiveDirty,
+        findTabByPath: (path) => tabsRef.current.find((tab) => sameDocumentPath(tab.path, path)),
+        findTabById: (id) => tabsRef.current.find((tab) => tab.id === id),
+        isOtherPromptOpen: () => Boolean(savePromptTab || guardResolveRef.current),
+        hasNavigationPrompt: () => Boolean(navigationPromptRef.current),
+        openNavigationPrompt: (tab, open) => {
+          const prompt = { tab, open }
           navigationPromptRef.current = prompt
           setNavigationPrompt(prompt)
-        }
-      })
-      return true
-    })
+        },
+        openQueuedDestinations,
+        isDisposed: () => disposed,
+      }),
+    )
     return () => {
       disposed = true
       unregister()
     }
-  }, [savePromptTab, syncActiveDirty])
+  }, [openQueuedDestinations, savePromptTab, syncActiveDirty])
 
   const saveBeforeNavigate = useCallback(async () => {
     if (!navigationPrompt) return
@@ -1447,7 +1487,7 @@ export function LightweightDocumentEditor() {
           filePath={navigationPrompt.tab.path}
           onSave={saveBeforeNavigate}
           onDontSave={discardBeforeNavigate}
-          onCancel={clearNavigationPrompt}
+          onCancel={cancelNavigationPrompt}
         />
       )}
       {guardPromptTab && (
