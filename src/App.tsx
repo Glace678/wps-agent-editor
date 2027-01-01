@@ -75,28 +75,74 @@ function readLastFocusedEditable(): HTMLElement | null {
   return lastFocusedEditable as HTMLElement
 }
 
+function toElement(target: EventTarget | null): Element | null {
+  if (target instanceof Element) return target
+  if (target instanceof Node) return target.parentElement
+  return null
+}
+
 function isMenuFocusTarget(target: EventTarget | null): boolean {
-  return target instanceof Element
-    && Boolean(target.closest('[role="menubar"], [role="menu"], [role="menuitem"]'))
+  const element = toElement(target)
+  return element !== null
+    && Boolean(element.closest('[role="menubar"], [role="menu"], [role="menuitem"]'))
+}
+
+function isEditableElement(element: Element): element is HTMLElement {
+  if (!(element instanceof HTMLElement)) return false
+  if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+    if (element.disabled || element.readOnly) return false
+    return isEditable(element)
+  }
+  const contentEditable = element.getAttribute('contenteditable')
+  if (contentEditable !== null) {
+    const normalized = contentEditable.toLowerCase()
+    if (normalized === 'false') return false
+    if (normalized === '' || normalized === 'true' || normalized === 'plaintext-only') {
+      return true
+    }
+  }
+  return isEditable(element)
+}
+
+function resolveEditableElement(target: EventTarget | null): HTMLElement | null {
+  const element = toElement(target)
+  if (!element) return null
+  if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+    return isEditableElement(element) ? element : null
+  }
+  let current: Element | null = element
+  while (current) {
+    if (current instanceof HTMLElement) {
+      const contentEditable = current.getAttribute('contenteditable')
+      if (contentEditable !== null) {
+        const normalized = contentEditable.toLowerCase()
+        if (normalized === 'false') return null
+        if (normalized === '' || normalized === 'true' || normalized === 'plaintext-only') {
+          return current
+        }
+      }
+    }
+    current = current.parentElement
+  }
+  return element instanceof HTMLElement && isEditable(element) ? element : null
 }
 
 export function rememberFocusedEditable(target: EventTarget | null): void {
   if (isMenuFocusTarget(target)) return
-  if (target instanceof HTMLElement && isEditable(target)) {
-    setLastFocusedEditable(target)
-  } else {
-    setLastFocusedEditable(null)
-  }
+  setLastFocusedEditable(resolveEditableElement(target))
 }
 
 export function restoreFocusedEditable(): HTMLElement | null {
   const active = document.activeElement
-  if (active instanceof HTMLElement && !isMenuFocusTarget(active) && isEditable(active)) {
-    setLastFocusedEditable(active)
-    return active
+  if (active && !isMenuFocusTarget(active)) {
+    const activeEditable = resolveEditableElement(active)
+    if (activeEditable) {
+      setLastFocusedEditable(activeEditable)
+      return activeEditable
+    }
   }
   const remembered = readLastFocusedEditable()
-  if (remembered && remembered.isConnected && isEditable(remembered)) {
+  if (remembered && remembered.isConnected && isEditableElement(remembered)) {
     try {
       remembered.focus({ preventScroll: true })
     } catch {
@@ -266,13 +312,22 @@ export default function App() {
   // Wire document.visibilitychange, native occlusion, and idle TTL cache eviction.
   useEffect(() => installCacheVisibilityLifecycle(), [])
 
-  // Preserve the last focused editable element before top menu clicks steal focus.
+  // Preserve the last focused editable element before top menu clicks steal focus,
+  // and clear stale references when pointerdown lands on a non-menu non-editable surface.
   useEffect(() => {
     const handleFocusIn = (event: FocusEvent) => {
       rememberFocusedEditable(event.target)
     }
+    const handlePointerDown = (event: PointerEvent) => {
+      if (isMenuFocusTarget(event.target)) return
+      rememberFocusedEditable(event.target)
+    }
     document.addEventListener('focusin', handleFocusIn, true)
-    return () => document.removeEventListener('focusin', handleFocusIn, true)
+    document.addEventListener('pointerdown', handlePointerDown, true)
+    return () => {
+      document.removeEventListener('focusin', handleFocusIn, true)
+      document.removeEventListener('pointerdown', handlePointerDown, true)
+    }
   }, [])
 
   useEffect(() => {
