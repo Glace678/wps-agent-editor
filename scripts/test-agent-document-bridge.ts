@@ -7974,6 +7974,201 @@ async function verifyExcelWorkbookCacheRangeSlicingAndByteBudget(): Promise<void
   documentBridge.endRun('excel-wide-run')
   documentBridge.clear()
   clearExcelWorkbookIndexCache()
+
+  // 5. Wide-sheet deep-column search (>26 cols), multi-page matched columns, zero-match search,
+  // and sparse-sheet pagination cursor column preservation.
+  const searchWideRows = 10
+  const searchWideCols = 35 // A..AI
+  const searchWideData: Array<Array<{ v: string; m: string }>> = []
+  for (let r = 0; r < searchWideRows; r += 1) {
+    const row: Array<{ v: string; m: string }> = []
+    for (let c = 0; c < searchWideCols; c += 1) {
+      let val = r === 0 ? `Header_${c + 1}` : `Cell_R${r + 1}_C${c + 1}`
+      if (r === 6 && c === 28) {
+        // AC7 (0-based row 6, col 28)
+        val = 'NEEDLE_IN_COL_AC'
+      } else if (r === 1) {
+        // A2..AI2 all match ALL_COLS_MATCH_TOKEN
+        val = `ALL_COLS_MATCH_TOKEN_C${c + 1}`
+      }
+      row.push({ v: val, m: val })
+    }
+    searchWideData.push(row)
+  }
+  const searchWideSheet = { id: 'sw1', name: 'WideData', status: 1, data: searchWideData }
+  const searchWideWorkbook = {
+    getAllSheets: () => [searchWideSheet],
+    getSheet: () => searchWideSheet,
+  }
+
+  documentBridge.setExcel(searchWideWorkbook as never, 'wide-search-35x10.xlsx')
+  documentBridge.beginRun('excel-wide-search-run', 'wide-search-35x10.xlsx')
+
+  // 5a. Deep-column search hits AC7 directly on first page under default maxCols=26.
+  const deepColSearch = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-search-run',
+    sheet: 'WideData',
+    search: 'NEEDLE_IN_COL_AC',
+  }) as {
+    success: boolean
+    content: string
+    truncated: boolean
+    nextColRange?: string
+  }
+  assert.equal(deepColSearch.success, true)
+  assert.match(deepColSearch.content, /NEEDLE_IN_COL_AC/)
+  assert.match(deepColSearch.content, /\|\s*AC\s*\|/)
+  assert.equal(deepColSearch.nextColRange, undefined)
+  assert.equal(deepColSearch.truncated, false)
+
+  // 5b. More than 26 matched columns: first page returns 26 matched cols and full-row nextColRange.
+  const multiColSearch = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-search-run',
+    sheet: 'WideData',
+    search: 'ALL_COLS_MATCH_TOKEN',
+  }) as {
+    success: boolean
+    content: string
+    truncated: boolean
+    nextColRange?: string
+  }
+  assert.equal(multiColSearch.success, true)
+  assert.equal(multiColSearch.truncated, true)
+  assert.equal(multiColSearch.nextColRange, 'AA1:AI10')
+  assert.match(multiColSearch.content, /ALL_COLS_MATCH_TOKEN_C26/)
+
+  const multiColSearchPage2 = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-search-run',
+    sheet: 'WideData',
+    range: multiColSearch.nextColRange,
+    search: 'ALL_COLS_MATCH_TOKEN',
+  }) as {
+    success: boolean
+    content: string
+    truncated: boolean
+    nextColRange?: string
+  }
+  assert.equal(multiColSearchPage2.success, true)
+  assert.equal(multiColSearchPage2.truncated, false)
+  assert.equal(multiColSearchPage2.nextColRange, undefined)
+  assert.match(multiColSearchPage2.content, /ALL_COLS_MATCH_TOKEN_C27/)
+  assert.match(multiColSearchPage2.content, /ALL_COLS_MATCH_TOKEN_C35/)
+
+  // 5c. Zero-match search: non-explicit slice emits no degenerate nextColRange; explicit slice returns NOT_FOUND.
+  const zeroMatchNonExplicit = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-search-run',
+    sheet: 'WideData',
+    search: 'NON_EXISTENT_WIDE_NEEDLE',
+  }) as {
+    success: boolean
+    truncated: boolean
+    nextColRange?: string
+  }
+  assert.equal(zeroMatchNonExplicit.success, true)
+  assert.equal(zeroMatchNonExplicit.nextColRange, undefined)
+  assert.equal(zeroMatchNonExplicit.truncated, false)
+
+  const zeroMatchExplicit = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-search-run',
+    sheet: 'WideData',
+    range: 'A1:AI10',
+    search: 'NON_EXISTENT_WIDE_NEEDLE',
+  }) as {
+    success: boolean
+    code?: string
+  }
+  assert.equal(zeroMatchExplicit.success, false)
+  assert.equal(zeroMatchExplicit.code, 'NOT_FOUND')
+
+  documentBridge.endRun('excel-wide-search-run')
+  documentBridge.clear()
+  clearExcelWorkbookIndexCache()
+
+  // 5d. Sparse-sheet pagination keeps requested column window A..H instead of shrinking to C..D.
+  const sparseData: Array<Array<{ v: string; m: string } | null>> = [
+    [null, null, { v: 'C1', m: 'C1' }, { v: 'D1', m: 'D1' }, null, null, null, null],
+    [null, null, { v: 'C2', m: 'C2' }, { v: 'D2', m: 'D2' }, null, null, null, null],
+    [null, null, { v: 'C3', m: 'C3' }, { v: 'D3', m: 'D3' }, null, null, null, null],
+    [null, null, { v: 'C4', m: 'C4' }, { v: 'D4', m: 'D4' }, null, null, null, null],
+    [null, null, { v: 'C5', m: 'C5' }, { v: 'D5', m: 'D5' }, null, null, null, null],
+    [{ v: 'A6_VAL', m: 'A6_VAL' }, null, null, null, null, null, null, { v: 'H6_VAL', m: 'H6_VAL' }],
+    [{ v: 'A7_VAL', m: 'A7_VAL' }, null, null, null, null, null, null, null],
+  ]
+  const sparseSheet = { id: 'sp1', name: 'Sparse', status: 1, data: sparseData }
+  const sparseWorkbook = {
+    getAllSheets: () => [sparseSheet],
+    getSheet: () => sparseSheet,
+  }
+
+  documentBridge.setExcel(sparseWorkbook as never, 'sparse-pagination.xlsx')
+  documentBridge.beginRun('excel-sparse-run', 'sparse-pagination.xlsx')
+
+  const sparseRangePage1 = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-sparse-run',
+    sheet: 'Sparse',
+    range: 'A1:H5',
+    maxRows: 3,
+  }) as {
+    success: boolean
+    returnedRange: string
+    nextRowRange?: string
+  }
+  assert.equal(sparseRangePage1.success, true)
+  assert.equal(sparseRangePage1.returnedRange, 'C1:D3')
+  assert.equal(sparseRangePage1.nextRowRange, 'A4:H5')
+
+  const sparseStartEndPage1 = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-sparse-run',
+    sheet: 'Sparse',
+    startRow: 1,
+    endRow: 5,
+    maxRows: 3,
+  }) as {
+    success: boolean
+    returnedRange: string
+    nextRowRange?: string
+  }
+  assert.equal(sparseStartEndPage1.success, true)
+  assert.equal(sparseStartEndPage1.returnedRange, 'C1:D3')
+  assert.equal(sparseStartEndPage1.nextRowRange, 'A4:H5')
+
+  // Extending to A1:H7 with maxRows=3 and following nextRowRange sequentially reads A6, H6, and A7.
+  const collectedSparsePages: string[] = []
+  let nextSparseRange: string | undefined = 'A1:H7'
+  let sparsePageGuard = 0
+  while (nextSparseRange && sparsePageGuard < 5) {
+    sparsePageGuard += 1
+    const page = await documentBridge.execute({
+      action: 'readDocument',
+      runId: 'excel-sparse-run',
+      sheet: 'Sparse',
+      range: nextSparseRange,
+      maxRows: 3,
+    }) as {
+      success: boolean
+      content: string
+      nextRowRange?: string
+    }
+    assert.equal(page.success, true)
+    collectedSparsePages.push(page.content)
+    nextSparseRange = page.nextRowRange
+  }
+  assert.equal(nextSparseRange, undefined)
+  const combinedSparseContent = collectedSparsePages.join('\n')
+  assert.match(combinedSparseContent, /A6_VAL/)
+  assert.match(combinedSparseContent, /H6_VAL/)
+  assert.match(combinedSparseContent, /A7_VAL/)
+
+  documentBridge.endRun('excel-sparse-run')
+  documentBridge.clear()
+  clearExcelWorkbookIndexCache()
 }
 
 async function verifyReadOutlineSliceVersionAndReadonlyLocator(): Promise<void> {
