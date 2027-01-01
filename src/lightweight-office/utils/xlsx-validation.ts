@@ -230,38 +230,77 @@ function parseRawDataValidationsFromSheetXml(xml: string): Record<string, unknow
   return model
 }
 
+export interface ExtractRawWorksheetDataValidationsOptions {
+  sheetOrders?: ReadonlySet<number>
+  readSheetXml?: (order: number) => Promise<string | undefined>
+}
+
 /** Recover raw OOXML `<dataValidations>` models for worksheets whose `sqref`
  *  contains whole-column (`A:A`) or whole-row (`1:1`) ranges that ExcelJS
  *  collapses to `A1` during `workbook.xlsx.load`. */
 export async function extractRawWorksheetDataValidations(
   buffer: ArrayBuffer,
   existingZip?: JSZip,
+  options?: ExtractRawWorksheetDataValidationsOptions,
 ): Promise<Map<number, Record<string, unknown>> | undefined> {
-  let zip: JSZip
-  if (existingZip) {
-    zip = existingZip
+  let targetOrders: Iterable<number>
+  let readXml: (index: number) => Promise<string | undefined>
+  if (options?.readSheetXml && options.sheetOrders) {
+    targetOrders = options.sheetOrders
+    readXml = options.readSheetXml
   } else {
-    try {
-      zip = await JSZip.loadAsync(buffer)
-    } catch {
-      return undefined
+    let zip: JSZip
+    if (existingZip) {
+      zip = existingZip
+    } else {
+      try {
+        zip = await JSZip.loadAsync(buffer)
+      } catch {
+        return undefined
+      }
+    }
+
+    const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
+    const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
+    const sheetPaths = workbookXml && relsXml
+      ? extractWorkbookWorksheetPaths(workbookXml, relsXml)
+      : []
+
+    const orders: number[] = []
+    if (options?.sheetOrders) {
+      for (const order of options.sheetOrders) {
+        orders.push(order)
+      }
+    } else {
+      for (let index = 0; index < sheetPaths.length; index += 1) {
+        orders.push(index)
+      }
+    }
+    targetOrders = orders
+    readXml = async (index: number) => {
+      if (options?.readSheetXml) {
+        return options.readSheetXml(index)
+      }
+      const primaryPath = sheetPaths[index]
+      const file = (primaryPath ? zip.file(primaryPath) : null)
+        ?? zip.file(`xl/worksheets/sheet${index + 1}.xml`)
+      if (!file) {
+        return undefined
+      }
+      return file.async('string')
     }
   }
 
-  const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
-  const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
-  const sheetPaths = workbookXml && relsXml
-    ? extractWorkbookWorksheetPaths(workbookXml, relsXml)
-    : []
-
   const overrides = new Map<number, Record<string, unknown>>()
-  for (let index = 0; index < sheetPaths.length; index += 1) {
-    const file = zip.file(sheetPaths[index]) ?? zip.file(`xl/worksheets/sheet${index + 1}.xml`)
-    if (!file) continue
-    const xml = await file.async('string')
-    if (!xml.includes('<dataValidations')) continue
+  for (const index of targetOrders) {
+    const xml = await readXml(index)
+    if (!xml || !xml.includes('<dataValidations')) {
+      continue
+    }
     const rawModel = parseRawDataValidationsFromSheetXml(xml)
-    if (rawModel) overrides.set(index, rawModel)
+    if (rawModel) {
+      overrides.set(index, rawModel)
+    }
   }
   return overrides.size > 0 ? overrides : undefined
 }

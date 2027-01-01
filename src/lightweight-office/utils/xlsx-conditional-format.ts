@@ -1583,33 +1583,66 @@ type WritableZip = {
 
 const X14_STANDARD_RULE_ATTRS = new Set(['type', 'operator', 'priority', 'stopIfTrue', 'id'])
 
+export interface ExtractRawWorksheetCfMetadataOptions {
+  sheetOrders?: ReadonlySet<number>
+  readSheetXml?: (order: number) => Promise<string | undefined>
+}
+
 export async function extractRawWorksheetCfMetadata(
   buffer: ArrayBuffer,
   existingZip?: unknown,
+  options?: ExtractRawWorksheetCfMetadataOptions,
 ): Promise<Map<number, RawWorksheetCfMetadata> | undefined> {
-  const { default: JSZip } = await import('jszip')
-  let zip: Awaited<ReturnType<typeof JSZip.loadAsync>>
-  try {
-    zip = (existingZip as Awaited<ReturnType<typeof JSZip.loadAsync>> | undefined)
-      ?? await JSZip.loadAsync(buffer)
-  } catch {
-    return undefined
+  let targetOrders: Iterable<number>
+  let readXml: (index: number) => Promise<string | undefined>
+  if (options?.readSheetXml && options.sheetOrders) {
+    targetOrders = options.sheetOrders
+    readXml = options.readSheetXml
+  } else {
+    const { default: JSZip } = await import('jszip')
+    let zip: Awaited<ReturnType<typeof JSZip.loadAsync>>
+    try {
+      zip = (existingZip as Awaited<ReturnType<typeof JSZip.loadAsync>> | undefined)
+        ?? await JSZip.loadAsync(buffer)
+    } catch {
+      return undefined
+    }
+
+    const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
+    const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
+    const sheetPaths = workbookXml && relsXml
+      ? extractWorkbookWorksheetPaths(workbookXml, relsXml)
+      : []
+
+    const orders: number[] = []
+    if (options?.sheetOrders) {
+      for (const order of options.sheetOrders) {
+        orders.push(order)
+      }
+    } else {
+      for (let index = 0; index < sheetPaths.length; index += 1) {
+        orders.push(index)
+      }
+    }
+    targetOrders = orders
+    readXml = async (index: number) => {
+      if (options?.readSheetXml) {
+        return options.readSheetXml(index)
+      }
+      const primaryPath = sheetPaths[index]
+      const file = (primaryPath ? zip.file(primaryPath) : null)
+        ?? zip.file(`xl/worksheets/sheet${index + 1}.xml`)
+      if (!file) {
+        return undefined
+      }
+      return file.async('string')
+    }
   }
 
-  const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
-  const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
-  const sheetPaths = workbookXml && relsXml
-    ? extractWorkbookWorksheetPaths(workbookXml, relsXml)
-    : []
-
   const metadataBySheet = new Map<number, RawWorksheetCfMetadata>()
-  for (let index = 0; index < sheetPaths.length; index += 1) {
-    const file = zip.file(sheetPaths[index]) ?? zip.file(`xl/worksheets/sheet${index + 1}.xml`)
-    if (!file) {
-      continue
-    }
-    const xml = await file.async('string')
-    if (!xml.includes('<conditionalFormatting') && !xml.includes('conditionalFormattings')) {
+  for (const index of targetOrders) {
+    const xml = await readXml(index)
+    if (!xml || (!xml.includes('<conditionalFormatting') && !xml.includes('conditionalFormattings'))) {
       continue
     }
 
