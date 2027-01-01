@@ -143,8 +143,20 @@ const mockMonacoModule = {
     ModuleKind: { ESNext: 99 },
     ModuleResolutionKind: { NodeJs: 2 },
     JsxEmit: { ReactJSX: 4 },
-    typescriptDefaults: { getCompilerOptions: () => ({}), setCompilerOptions: () => {}, setEagerModelSync: () => {} },
-    javascriptDefaults: { getCompilerOptions: () => ({}), setCompilerOptions: () => {}, setEagerModelSync: () => {} },
+    typescriptDefaults: {
+      getCompilerOptions: () => ({}),
+      setCompilerOptions: () => {},
+      getDiagnosticsOptions: () => ({}),
+      setDiagnosticsOptions: () => {},
+      setEagerModelSync: () => {},
+    },
+    javascriptDefaults: {
+      getCompilerOptions: () => ({}),
+      setCompilerOptions: () => {},
+      getDiagnosticsOptions: () => ({}),
+      setDiagnosticsOptions: () => {},
+      setEagerModelSync: () => {},
+    },
   },
   json: { jsonDefaults: { setDiagnosticsOptions: () => {} } },
   css: {

@@ -42,11 +42,15 @@ const mockMonacoModule = {
     typescriptDefaults: {
       getCompilerOptions: () => ({}),
       setCompilerOptions: () => {},
+      getDiagnosticsOptions: () => ({}),
+      setDiagnosticsOptions: () => {},
       setEagerModelSync: () => {},
     },
     javascriptDefaults: {
       getCompilerOptions: () => ({}),
       setCompilerOptions: () => {},
+      getDiagnosticsOptions: () => ({}),
+      setDiagnosticsOptions: () => {},
       setEagerModelSync: () => {},
     },
   },

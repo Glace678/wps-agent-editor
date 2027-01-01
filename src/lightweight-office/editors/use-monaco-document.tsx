@@ -726,7 +726,7 @@ export function useMonacoDocument({
     configureMonaco()
     const host = editorHostRef.current
     if (!host || !language) return
-    notifyCodeEditorMounted()
+    notifyCodeEditorMounted(language.language)
     baselineStatRef.current = null
     let cancelled = false
     let editor: monaco.editor.IStandaloneCodeEditor | null = null
@@ -1021,7 +1021,7 @@ export function useMonacoDocument({
         modelRef.current = null
       }
       decorationsRef.current = null
-      notifyCodeEditorUnmounted()
+      notifyCodeEditorUnmounted(undefined, language.language)
     }
   }, [filePath, language])
 }

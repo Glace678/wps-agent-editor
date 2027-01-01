@@ -84,14 +84,28 @@ const mockMonacoModule = {
     JsxEmit: { ReactJSX: 4 },
     typescriptDefaults: {
       _opts: {},
+      _diagOpts: {
+        noSemanticValidation: false,
+        noSyntaxValidation: false,
+        onlyVisible: false,
+      } as Record<string, unknown>,
       getCompilerOptions() { return this._opts },
       setCompilerOptions(opts: Record<string, unknown>) { this._opts = opts; defaultsResetCalls.push('ts') },
+      getDiagnosticsOptions() { return this._diagOpts },
+      setDiagnosticsOptions(opts: Record<string, unknown>) { this._diagOpts = opts },
       setEagerModelSync(value: boolean) { eagerSyncCalls.push({ target: 'ts', value }) },
     },
     javascriptDefaults: {
       _opts: {},
+      _diagOpts: {
+        noSemanticValidation: true,
+        noSyntaxValidation: false,
+        onlyVisible: false,
+      } as Record<string, unknown>,
       getCompilerOptions() { return this._opts },
       setCompilerOptions(opts: Record<string, unknown>) { this._opts = opts; defaultsResetCalls.push('js') },
+      getDiagnosticsOptions() { return this._diagOpts },
+      setDiagnosticsOptions(opts: Record<string, unknown>) { this._diagOpts = opts },
       setEagerModelSync(value: boolean) { eagerSyncCalls.push({ target: 'js', value }) },
     },
   },
@@ -160,11 +174,21 @@ moduleWithLoad._load = function patchedLoad(request: string, parent: unknown, is
 
 type MonacoEnvModule = {
   configureMonacoEnvironment: () => void
-  notifyCodeEditorMounted: () => void
-  notifyCodeEditorUnmounted: (timeoutMs?: number) => void
+  normalizeMonacoWorkerLanguage: (languageId: string | undefined) => string | null
+  notifyCodeEditorMounted: (languageId?: string) => void
+  notifyCodeEditorUnmounted: (timeoutMs?: number, languageId?: string) => void
   getActiveCodeEditorCount: () => number
-  getActiveMonacoWorkerCount: () => number
+  getActiveMonacoLanguageEditorCount: (languageId: string) => number
+  getActiveMonacoWorkerCount: (languageId?: string) => number
   reclaimIdleMonacoWorkers: () => number
+  reclaimIdleMonacoLanguageWorkers: (languageId: string) => number
+  reclaimAllIdleMonacoLanguageWorkers: () => number
+}
+
+type CacheLifecycleModule = {
+  evictIdleCaches: (maxAgeMs?: number, now?: number) => number
+  clearAllRegisteredCaches: () => void
+  getRegisteredCacheParticipantIds: () => string[]
 }
 
 type MonacoSetupModule = {
@@ -201,6 +225,7 @@ const MONACO_ENV_PATH = '../src/lightweight-office/utils/code-monaco-environment
 const MONACO_SETUP_PATH = '../src/lightweight-office/utils/code-monaco-setup'
 const MONACO_DOC_PATH = '../src/lightweight-office/editors/use-monaco-document'
 const FILE_IO_PATH = '../src/lightweight-office/utils/file-io'
+const CACHE_LIFECYCLE_PATH = '../src/lib/cache-lifecycle'
 
 // ---------------------------------------------------------------------------
 // 1. Monaco worker tracking, idle teardown, cancellation, and recreation
@@ -764,11 +789,173 @@ function testGetCursorPositionEdgeCases(): void {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 5. 按语言引用计数回收、onlyVisible 诊断选项与 cache-lifecycle 协同治理
+// ---------------------------------------------------------------------------
+async function testPerLanguageReclaimAndCacheLifecycle(): Promise<void> {
+  const env = (await import(MONACO_ENV_PATH)) as MonacoEnvModule
+  const setup = (await import(MONACO_SETUP_PATH)) as MonacoSetupModule
+  const docMod = (await import(MONACO_DOC_PATH)) as MonacoDocModule
+  const cacheLifecycle = (await import(CACHE_LIFECYCLE_PATH)) as CacheLifecycleModule
+
+  env.configureMonacoEnvironment()
+  setup.configureMonaco()
+
+  // 1. configureMonaco() 为 TS/JS 均开启 onlyVisible: true，且严格保留原语义校验配置。
+  assert.deepEqual(mockMonacoModule.typescript.typescriptDefaults.getDiagnosticsOptions(), {
+    noSemanticValidation: false,
+    noSyntaxValidation: false,
+    onlyVisible: true,
+  })
+  assert.deepEqual(mockMonacoModule.typescript.javascriptDefaults.getDiagnosticsOptions(), {
+    noSemanticValidation: true,
+    noSyntaxValidation: false,
+    onlyVisible: true,
+  })
+
+  // 2. 语言键归一与 cache-lifecycle 参与者注册。
+  assert.equal(env.normalizeMonacoWorkerLanguage('typescript'), 'typescript')
+  assert.equal(env.normalizeMonacoWorkerLanguage('javascript'), 'javascript')
+  assert.equal(env.normalizeMonacoWorkerLanguage('json'), 'json')
+  assert.equal(env.normalizeMonacoWorkerLanguage('scss'), 'css')
+  assert.equal(env.normalizeMonacoWorkerLanguage('less'), 'css')
+  assert.equal(env.normalizeMonacoWorkerLanguage('handlebars'), 'html')
+  assert.equal(env.normalizeMonacoWorkerLanguage('razor'), 'html')
+  assert.equal(env.normalizeMonacoWorkerLanguage('python'), null)
+  assert.equal(env.normalizeMonacoWorkerLanguage('markdown'), null)
+  assert.equal(env.normalizeMonacoWorkerLanguage('rust'), null)
+  assert.ok(cacheLifecycle.getRegisteredCacheParticipantIds().includes('monacoLanguageWorkers'))
+
+  const getWorker = g.MonacoEnvironment!.getWorker
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    // 3. 打开 .ts 标签并拉起 ts.worker 后切往 .py 标签：
+    //    全局 activeCodeEditorCount 保持为 1，5000ms 后仅回收 typescript Worker，
+    //    defaultsResetCalls 仅包含 'ts'，EditorWorker 存活，离屏 cachedCodeModels 保持存活。
+    env.notifyCodeEditorMounted('typescript')
+    assert.equal(env.getActiveCodeEditorCount(), 1)
+    assert.equal(env.getActiveMonacoLanguageEditorCount('typescript'), 1)
+
+    const wTs = getWorker('m', 'typescript')
+    const wEditor = getWorker('m', 'plaintext')
+    assert.equal(env.getActiveMonacoWorkerCount('typescript'), 1)
+
+    const warmUri = 'file:///workspace/warm-ts.ts'
+    const warmModel = makeMockModel(warmUri, 'export const warm = 1', 'typescript')
+    docMod.retainMonacoModelRef(warmUri)
+    const warmOutcome = docMod.releaseManagedMonacoModel({
+      model: warmModel as never,
+      cacheKey: '/workspace/warm-ts.ts',
+      dirty: false,
+      nonUtf8: false,
+      stat: { size: 21, modifiedAt: 700 },
+      bytes: 21,
+    })
+    assert.equal(warmOutcome, 'cached')
+    assert.equal(docMod.getCachedCodeModelCount(), 1)
+
+    defaultsResetCalls.length = 0
+    env.notifyCodeEditorUnmounted(5_000, 'typescript')
+    env.notifyCodeEditorMounted('python')
+    assert.equal(env.getActiveCodeEditorCount(), 1)
+    assert.equal(env.getActiveMonacoLanguageEditorCount('typescript'), 0)
+
+    mock.timers.tick(5_000)
+    assert.equal(wTs.terminated, true)
+    assert.equal(wEditor.terminated, false)
+    assert.equal(env.getActiveMonacoWorkerCount('typescript'), 0)
+    assert.deepEqual(defaultsResetCalls, ['ts'])
+    // 离屏暖缓存模型在单语言 Worker 回收后仍保留存活。
+    assert.equal(docMod.getCachedCodeModelCount(), 1)
+    assert.equal(warmModel.isDisposed(), false)
+
+    // 切离 .py 标签后全局归零，触发全量 reclaimIdleMonacoWorkers() 时才清空离屏缓存模型。
+    env.notifyCodeEditorUnmounted(1_000, 'python')
+    assert.equal(env.getActiveCodeEditorCount(), 0)
+    mock.timers.tick(1_000)
+    assert.equal(docMod.getCachedCodeModelCount(), 0)
+    assert.equal(warmModel.isDisposed(), true)
+    assert.equal(wEditor.terminated, false)
+
+    // 4. 两个 .ts 标签并发打开，关闭其一时 ts.worker 不被回收。
+    env.notifyCodeEditorMounted('typescript')
+    env.notifyCodeEditorMounted('typescript')
+    assert.equal(env.getActiveMonacoLanguageEditorCount('typescript'), 2)
+    const wTsConcurrent = getWorker('m', 'typescript')
+    env.notifyCodeEditorUnmounted(5_000, 'typescript')
+    assert.equal(env.getActiveMonacoLanguageEditorCount('typescript'), 1)
+    mock.timers.tick(10_000)
+    assert.equal(wTsConcurrent.terminated, false)
+    assert.equal(env.getActiveMonacoWorkerCount('typescript'), 1)
+
+    // 5. 关闭最后一个 .ts 标签后在宽限期内重新挂载 .ts，取消定时器，ts.worker 仍存活。
+    env.notifyCodeEditorUnmounted(5_000, 'typescript')
+    assert.equal(env.getActiveMonacoLanguageEditorCount('typescript'), 0)
+    mock.timers.tick(2_500)
+    assert.equal(wTsConcurrent.terminated, false)
+    env.notifyCodeEditorMounted('typescript')
+    assert.equal(env.getActiveMonacoLanguageEditorCount('typescript'), 1)
+    mock.timers.tick(10_000)
+    assert.equal(wTsConcurrent.terminated, false)
+    assert.equal(env.getActiveMonacoWorkerCount('typescript'), 1)
+
+    // 6. 存在活跃 .ts 编辑器时，手动按语言回收与 cache-lifecycle 清扫均不得触发 reset 或终止活跃 ts.worker。
+    defaultsResetCalls.length = 0
+    assert.equal(env.reclaimIdleMonacoLanguageWorkers('typescript'), 0)
+    assert.equal(cacheLifecycle.evictIdleCaches(0, Date.now()), 0)
+    cacheLifecycle.clearAllRegisteredCaches()
+    assert.deepEqual(defaultsResetCalls, [])
+    assert.equal(wTsConcurrent.terminated, false)
+    assert.equal(wEditor.terminated, false)
+
+    // 7. 存在空闲 (count=0) 的 typescript Worker 且仍有活跃 python 编辑器时，
+    //    evictIdleCaches() 与 clearAllRegisteredCaches() 均立即回收空闲语言 Worker，不终止 EditorWorker。
+    env.notifyCodeEditorMounted('python')
+    env.notifyCodeEditorUnmounted(15_000, 'typescript')
+    assert.equal(env.getActiveCodeEditorCount(), 1)
+    assert.equal(env.getActiveMonacoLanguageEditorCount('typescript'), 0)
+
+    defaultsResetCalls.length = 0
+    const evictedByIdleSweep = cacheLifecycle.evictIdleCaches(0, Date.now())
+    assert.equal(evictedByIdleSweep, 1)
+    assert.equal(wTsConcurrent.terminated, true)
+    assert.equal(env.getActiveMonacoWorkerCount('typescript'), 0)
+    assert.deepEqual(defaultsResetCalls, ['ts'])
+    assert.equal(wEditor.terminated, false)
+
+    // 同样验证 clearAllRegisteredCaches() 在存在活跃 python 编辑器时立即回收空闲 javascript Worker。
+    env.notifyCodeEditorMounted('javascript')
+    const wJsIdle = getWorker('m', 'javascript')
+    env.notifyCodeEditorUnmounted(15_000, 'javascript')
+    assert.equal(env.getActiveCodeEditorCount(), 1)
+    assert.equal(env.getActiveMonacoLanguageEditorCount('javascript'), 0)
+    assert.equal(env.getActiveMonacoWorkerCount('javascript'), 1)
+
+    defaultsResetCalls.length = 0
+    cacheLifecycle.clearAllRegisteredCaches()
+    assert.equal(wJsIdle.terminated, true)
+    assert.equal(env.getActiveMonacoWorkerCount('javascript'), 0)
+    assert.deepEqual(defaultsResetCalls, ['js'])
+    assert.equal(env.getActiveCodeEditorCount(), 1)
+    assert.equal(wEditor.terminated, false)
+
+    // 清理剩余活跃 python 编辑器并推进定时器恢复干净状态。
+    env.notifyCodeEditorUnmounted(1_000, 'python')
+    mock.timers.tick(1_000)
+    assert.equal(env.getActiveCodeEditorCount(), 0)
+    assert.equal(env.getActiveMonacoWorkerCount(), 0)
+    assert.equal(wEditor.terminated, false)
+  } finally {
+    mock.timers.reset()
+  }
+}
+
 async function main(): Promise<void> {
   await testMonacoWorkerLifecycleAndEagerSync()
   await testMonacoModelRefCountingAndDisposal()
   testNotepadHistoryDeltaAndAggregateCap()
   testGetCursorPositionEdgeCases()
+  await testPerLanguageReclaimAndCacheLifecycle()
   console.log('Monaco worker lifecycle, model refcounting, NotepadHistory deltas, and getCursorPosition regressions passed')
 }
 
