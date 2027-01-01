@@ -128,6 +128,49 @@ pub(super) fn write_relationship(
     writer.write_event(Event::Empty(event)).map_err(xml_error)
 }
 
+pub(super) fn new_relationships_xml(relationships: &[Relationship]) -> AppResult<Vec<u8>> {
+    let mut writer = Writer::new(Vec::with_capacity(256 + relationships.len() * 160));
+    writer
+        .get_mut()
+        .write_all(
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">"
+            )
+            .as_bytes(),
+        )
+        .map_err(AppError::from)?;
+    for relationship in relationships {
+        write_relationship(&mut writer, relationship)?;
+    }
+    writer
+        .get_mut()
+        .write_all(b"</Relationships>")
+        .map_err(AppError::from)?;
+    let output = writer.into_inner();
+    ensure_xml_limit(&output)?;
+    Ok(output)
+}
+
+fn write_missing_content_type_overrides(
+    writer: &mut Writer<Vec<u8>>,
+    additions: &[(String, String)],
+    emitted: &mut HashSet<String>,
+) -> AppResult<()> {
+    for (part, content_type) in additions {
+        let normalized = part.trim_start_matches('/');
+        if !emitted.insert(normalized.to_ascii_lowercase()) {
+            continue;
+        }
+        let part_name = encode_content_type_part_name(normalized)?;
+        let mut item = BytesStart::new("Override");
+        item.push_attribute(("xmlns", PACKAGE_CONTENT_TYPES_NS));
+        item.push_attribute(("PartName", part_name.as_str()));
+        item.push_attribute(("ContentType", content_type.as_str()));
+        writer.write_event(Event::Empty(item)).map_err(xml_error)?;
+    }
+    Ok(())
+}
+
 pub(super) fn modify_content_types(
     xml: &[u8],
     remove_parts: &[String],
@@ -170,18 +213,7 @@ pub(super) fn modify_content_types(
             Event::Empty(event) if local_name(event.name().as_ref()) == b"Types" => {
                 let name = String::from_utf8_lossy(event.name().as_ref()).into_owned();
                 writer.write_event(Event::Start(event)).map_err(xml_error)?;
-                for (part, content_type) in additions {
-                    let normalized = part.trim_start_matches('/');
-                    if !emitted.insert(normalized.to_ascii_lowercase()) {
-                        continue;
-                    }
-                    let part_name = encode_content_type_part_name(normalized)?;
-                    let mut item = BytesStart::new("Override");
-                    item.push_attribute(("xmlns", PACKAGE_CONTENT_TYPES_NS));
-                    item.push_attribute(("PartName", part_name.as_str()));
-                    item.push_attribute(("ContentType", content_type.as_str()));
-                    writer.write_event(Event::Empty(item)).map_err(xml_error)?;
-                }
+                write_missing_content_type_overrides(&mut writer, additions, &mut emitted)?;
                 writer
                     .write_event(Event::End(BytesEnd::new(name)))
                     .map_err(xml_error)?;
@@ -226,18 +258,7 @@ pub(super) fn modify_content_types(
                 }
             }
             Event::End(event) if local_name(event.name().as_ref()) == b"Types" => {
-                for (part, content_type) in additions {
-                    let normalized = part.trim_start_matches('/');
-                    if !emitted.insert(normalized.to_ascii_lowercase()) {
-                        continue;
-                    }
-                    let part_name = encode_content_type_part_name(normalized)?;
-                    let mut item = BytesStart::new("Override");
-                    item.push_attribute(("xmlns", PACKAGE_CONTENT_TYPES_NS));
-                    item.push_attribute(("PartName", part_name.as_str()));
-                    item.push_attribute(("ContentType", content_type.as_str()));
-                    writer.write_event(Event::Empty(item)).map_err(xml_error)?;
-                }
+                write_missing_content_type_overrides(&mut writer, additions, &mut emitted)?;
                 writer.write_event(Event::End(event)).map_err(xml_error)?;
                 found_root = true;
             }

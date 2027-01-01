@@ -292,43 +292,6 @@ fn select_notes_body(shapes: &[ShapeInfo]) -> Option<&ShapeInfo> {
         })
 }
 
-fn is_strict_ooxml_xml(xml: &[u8]) -> AppResult<bool> {
-    ensure_xml_limit(xml)?;
-    let mut reader = NsReader::from_reader(xml);
-    let mut guard = XmlLoopGuard::new();
-    loop {
-        let event = reader.read_event().map_err(xml_error)?;
-        guard.observe(&event)?;
-        match event {
-            Event::Start(root) | Event::Empty(root) => {
-                for attribute in root.attributes() {
-                    let attribute = attribute.map_err(xml_error)?;
-                    let key = attribute.key.as_ref();
-                    if key == b"xmlns" || key.starts_with(b"xmlns:") {
-                        let value = attribute
-                            .decoded_and_normalized_value(
-                                quick_xml::XmlVersion::default(),
-                                reader.decoder(),
-                            )
-                            .map_err(xml_error)?;
-                        if matches!(
-                            value.as_ref(),
-                            STRICT_PRESENTATION_NS
-                                | STRICT_DRAWING_NS
-                                | STRICT_OFFICE_RELATIONSHIPS_NS
-                        ) {
-                            return Ok(true);
-                        }
-                    }
-                }
-                return Ok(false);
-            }
-            Event::Eof => return Ok(false),
-            _ => {}
-        }
-    }
-}
-
 fn next_notes_slide_path(package: &Package<'_>) -> AppResult<String> {
     for index in 1..=MAX_ENTRIES {
         let candidate = format!("ppt/notesSlides/notesSlide{index}.xml");
@@ -343,22 +306,10 @@ fn next_notes_slide_path(package: &Package<'_>) -> AppResult<String> {
     ))
 }
 
-fn new_notes_slide_xml(notes: &str, strict: bool) -> AppResult<Vec<u8>> {
-    let presentation_ns = if strict {
-        STRICT_PRESENTATION_NS
-    } else {
-        PRESENTATION_NS
-    };
-    let drawing_ns = if strict {
-        STRICT_DRAWING_NS
-    } else {
-        DRAWING_NS
-    };
-    let rels_ns = if strict {
-        STRICT_OFFICE_RELATIONSHIPS_NS
-    } else {
-        OFFICE_RELATIONSHIPS_NS
-    };
+fn new_notes_slide_xml(notes: &str, conformance: OoxmlConformance) -> AppResult<Vec<u8>> {
+    let presentation_ns = conformance.presentation_ns();
+    let drawing_ns = conformance.drawing_ns();
+    let rels_ns = conformance.office_relationships_ns();
 
     let paragraphs = split_text_lines(notes)
         .into_iter()
@@ -373,29 +324,6 @@ fn new_notes_slide_xml(notes: &str, strict: bool) -> AppResult<Vec<u8>> {
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:notes xmlns:a=\"{drawing_ns}\" xmlns:r=\"{rels_ns}\" xmlns:p=\"{presentation_ns}\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Slide Image Placeholder 1\"/><p:cNvSpPr><a:spLocks noGrp=\"1\" noRot=\"1\" noChangeAspect=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"sldImg\"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Notes Placeholder 2\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>{paragraphs}</p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>"
     );
     let bytes = xml.into_bytes();
-    ensure_xml_limit(&bytes)?;
-    Ok(bytes)
-}
-
-fn new_relationships_xml(relationships: &[Relationship]) -> AppResult<Vec<u8>> {
-    let mut writer = Writer::new(Vec::with_capacity(256 + relationships.len() * 160));
-    writer
-        .get_mut()
-        .write_all(
-            format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">"
-            )
-            .as_bytes(),
-        )
-        .map_err(AppError::from)?;
-    for relationship in relationships {
-        write_relationship(&mut writer, relationship)?;
-    }
-    writer
-        .get_mut()
-        .write_all(b"</Relationships>")
-        .map_err(AppError::from)?;
-    let bytes = writer.into_inner();
     ensure_xml_limit(&bytes)?;
     Ok(bytes)
 }
@@ -425,26 +353,13 @@ pub(super) fn update_slide_notes(
         return Ok(());
     }
 
-    let strict = is_strict_ooxml_xml(package.part(slide_path)?)?
-        || is_strict_ooxml_xml(package.part(package.presentation_part())?)?;
+    let conformance = detect_presentation_conformance(package)?;
     let notes_path = next_notes_slide_path(package)?;
-    let notes_xml = new_notes_slide_xml(notes, strict)?;
+    let notes_xml = new_notes_slide_xml(notes, conformance)?;
 
-    let slide_rel_type = if strict {
-        STRICT_SLIDE_RELATIONSHIP_TYPE
-    } else {
-        SLIDE_RELATIONSHIP_TYPE
-    };
-    let notes_slide_rel_type = if strict {
-        STRICT_NOTES_SLIDE_RELATIONSHIP_TYPE
-    } else {
-        NOTES_SLIDE_RELATIONSHIP_TYPE
-    };
-    let notes_master_rel_type = if strict {
-        STRICT_NOTES_MASTER_RELATIONSHIP_TYPE
-    } else {
-        NOTES_MASTER_RELATIONSHIP_TYPE
-    };
+    let slide_rel_type = conformance.slide_relationship_type();
+    let notes_slide_rel_type = conformance.notes_slide_relationship_type();
+    let notes_master_rel_type = conformance.notes_master_relationship_type();
 
     let mut notes_rels = vec![Relationship {
         id: "rId1".to_owned(),
@@ -460,7 +375,7 @@ pub(super) fn update_slide_notes(
             target_mode: None,
         });
     }
-    let notes_rels_xml = new_relationships_xml(&notes_rels)?;
+    let notes_rels_xml = opc_edit::new_relationships_xml(&notes_rels)?;
 
     let slide_rels_path = relationships_part_name(slide_path);
     let updated_slide_rels = if let Some(existing_rels_xml) = package
@@ -475,16 +390,14 @@ pub(super) fn update_slide_notes(
             target: relative_target(slide_path, &notes_path)?,
             target_mode: None,
         };
-        let modified = modify_relationships(
+        modify_relationships(
             &existing_rels_xml,
             &HashSet::new(),
             &HashMap::new(),
             &[new_rel],
-        )?;
-        ensure_xml_limit(&modified)?;
-        modified
+        )?
     } else {
-        new_relationships_xml(&[Relationship {
+        opc_edit::new_relationships_xml(&[Relationship {
             id: "rId1".to_owned(),
             relationship_type: notes_slide_rel_type.to_owned(),
             target: relative_target(slide_path, &notes_path)?,
@@ -497,7 +410,6 @@ pub(super) fn update_slide_notes(
         &[],
         &[(notes_path.clone(), NOTES_SLIDE_CONTENT_TYPE.to_owned())],
     )?;
-    ensure_xml_limit(&updated_content_types)?;
 
     package.try_set_part(notes_path.clone(), notes_xml)?;
     package.try_set_part(relationships_part_name(&notes_path), notes_rels_xml)?;

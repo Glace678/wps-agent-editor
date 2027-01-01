@@ -132,6 +132,13 @@ impl OoxmlConformance {
         }
     }
 
+    fn notes_slide_relationship_type(self) -> &'static str {
+        match self {
+            Self::Transitional => NOTES_SLIDE_RELATIONSHIP_TYPE,
+            Self::Strict => STRICT_NOTES_SLIDE_RELATIONSHIP_TYPE,
+        }
+    }
+
     fn notes_master_relationship_type(self) -> &'static str {
         match self {
             Self::Transitional => NOTES_MASTER_RELATIONSHIP_TYPE,
