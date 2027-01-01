@@ -82,6 +82,16 @@ interface TextEditorProps {
 
 export type { SelectionRange, TableDragCandidate } from './text-editor/selection-types'
 
+export function applySyntaxViewPlainPaste(
+  plain: string,
+  replaceSelection: (replacement: string, selectReplacement?: boolean, breakCoalesce?: boolean) => void,
+): boolean {
+  const normalizedPlain = plain.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+  if (!normalizedPlain) return false
+  replaceSelection(normalizedPlain, false, true)
+  return true
+}
+
 interface TextTab {
   id: string
   path: string | null
@@ -427,6 +437,7 @@ export function TextEditor({
       recordHistory: boolean,
       syncToBridge = true,
       updateDirty = true,
+      breakCoalesce = false,
     ) => {
       textRef.current = value
       setText(value)
@@ -434,7 +445,13 @@ export function TextEditor({
       setSelection({ start, end })
 
       if (recordHistory) {
-        history.record(value, start, end)
+        history.record(
+          value,
+          start,
+          end,
+          undefined,
+          breakCoalesce ? { breakCoalesce: true } : undefined,
+        )
         syncHistoryState()
         if (tabsRef.current.length > 1) {
           const bounded = enforceAggregateHistoryBudget(
@@ -918,13 +935,13 @@ export function TextEditor({
   }, [capturePreviewSelection, markdownView, previewSelectionRef])
 
   const replaceSelection = useCallback(
-    (replacement: string, selectReplacement = false) => {
+    (replacement: string, selectReplacement = false, breakCoalesce = false) => {
       const range = currentSelection()
       const next =
         textRef.current.slice(0, range.start) + replacement + textRef.current.slice(range.end)
       const start = range.start
       const end = start + replacement.length
-      applyText(next, selectReplacement ? start : end, end, true)
+      applyText(next, selectReplacement ? start : end, end, true, true, true, breakCoalesce)
       focusSelection(selectReplacement ? start : end, end)
     },
     [applyText, currentSelection, focusSelection],
@@ -991,7 +1008,8 @@ export function TextEditor({
       setSelection({ start, end })
       return
     }
-    applyText(value, start, end, true)
+    const inputType = (event.nativeEvent as InputEvent | undefined)?.inputType
+    applyText(value, start, end, true, true, true, inputType === 'insertFromPaste')
   }
 
   const visitHistory = useCallback((direction: -1 | 1) => {
@@ -1218,7 +1236,7 @@ export function TextEditor({
     })()
   }, [commitCurrentTab, language, showTabBar, t])
 
-  const syncPlainPreviewToSource = useCallback((recordHistory: boolean) => {
+  const syncPlainPreviewToSource = useCallback((recordHistory: boolean, breakCoalesce = false) => {
     const root = previewRef.current
     if (!root) return
 
@@ -1228,10 +1246,10 @@ export function TextEditor({
     livePreviewSourceRef.current = next
     lastPreviewShellRef.current = stripTableRegions(next)
     const selection = selectionRef.current
-    applyText(next, selection.start, selection.end, recordHistory)
+    applyText(next, selection.start, selection.end, recordHistory, true, true, breakCoalesce)
   }, [applyText])
 
-  const syncMarkdownTableToSource = useCallback((table: HTMLTableElement, recordHistory = false) => {
+  const syncMarkdownTableToSource = useCallback((table: HTMLTableElement, recordHistory = false, breakCoalesce = false) => {
     const root = previewRef.current
     if (!root) return
     const rawIndex = table.getAttribute('data-notepad-table-index')
@@ -1252,7 +1270,7 @@ export function TextEditor({
     livePreviewSourceRef.current = next
     lastPreviewShellRef.current = stripTableRegions(next)
     const caret = selectionRef.current
-    applyText(next, caret.start, caret.end, recordHistory)
+    applyText(next, caret.start, caret.end, recordHistory, true, true, breakCoalesce)
   }, [applyText])
 
   const getActivePreviewRange = useCallback((): Range | null => {
@@ -1270,11 +1288,11 @@ export function TextEditor({
     return null
   }, [previewRef, previewSelectionRef])
 
-  const syncPreviewNodesToSource = useCallback((nodes: Array<Node | null>, recordHistory: boolean) => {
+  const syncPreviewNodesToSource = useCallback((nodes: Array<Node | null>, recordHistory: boolean, breakCoalesce = false) => {
     const root = previewRef.current
     if (!root) return
     if (documentType === 'plain') {
-      syncPlainPreviewToSource(recordHistory)
+      syncPlainPreviewToSource(recordHistory, breakCoalesce)
       return
     }
 
@@ -1294,7 +1312,7 @@ export function TextEditor({
     }
 
     for (const table of tables) {
-      syncMarkdownTableToSource(table, recordHistory)
+      syncMarkdownTableToSource(table, recordHistory, breakCoalesce)
     }
     for (const region of regions) {
       const regionIndex = Number.parseInt(
@@ -1310,7 +1328,7 @@ export function TextEditor({
       if (next !== textRef.current) {
         livePreviewSourceRef.current = next
         lastPreviewShellRef.current = stripTableRegions(next)
-        applyText(next, selectionRef.current.start, selectionRef.current.end, recordHistory)
+        applyText(next, selectionRef.current.start, selectionRef.current.end, recordHistory, true, true, breakCoalesce)
       }
     }
   }, [applyText, documentType, previewRef, syncMarkdownTableToSource, syncPlainPreviewToSource])
@@ -1370,9 +1388,9 @@ export function TextEditor({
         }
         previewSelectionRef.current = range.cloneRange()
         setHasPreviewSelection(false)
-        syncPreviewNodesToSource([range.startContainer, cell], true)
+        syncPreviewNodesToSource([range.startContainer, cell], true, true)
       } else {
-        replaceSelection(textToInsert)
+        replaceSelection(textToInsert, false, true)
       }
       return
     }
@@ -1409,7 +1427,7 @@ export function TextEditor({
     setHasPreviewSelection(false)
     livePreviewSourceRef.current = null
     lastPreviewShellRef.current = null
-    applyText(spliced.source, spliced.caret, spliced.caret, true)
+    applyText(spliced.source, spliced.caret, spliced.caret, true, true, true, true)
   }, [
     applyText,
     currentSelection,
@@ -1543,7 +1561,7 @@ export function TextEditor({
       pasteIntoFormattedView({ html, plain }, undefined, { plainTextOnly })
       return
     }
-    replaceSelection(plain.replace(/\r\n/g, '\n').replace(/\r/g, '\n'))
+    applySyntaxViewPlainPaste(plain, replaceSelection)
   }, [documentType, markdownView, pasteIntoFormattedView, replaceSelection, t])
 
   const wrapInline = useCallback(
@@ -1746,14 +1764,14 @@ export function TextEditor({
     setLinkDialogOpen(false)
   }, [currentSelection, formatFormattedPreview, linkText, linkUrl, markdownView, replaceSelection, t])
 
-  const commitTableHistory = useCallback(() => {
+  const commitTableHistory = useCallback((breakCoalesce = false) => {
     if (tableHistoryTimerRef.current) clearTimeout(tableHistoryTimerRef.current)
     tableHistoryTimerRef.current = null
     const last = history.current
     if (last && last.text === textRef.current) return
     const caret = selectionRef.current
     lastPreviewShellRef.current = stripTableRegions(textRef.current)
-    applyText(textRef.current, caret.start, caret.end, true, false)
+    applyText(textRef.current, caret.start, caret.end, true, false, true, breakCoalesce === true)
   }, [applyText])
 
   const scheduleTableHistoryCommit = useCallback(() => {
@@ -1944,6 +1962,7 @@ export function TextEditor({
 
     if (documentType === 'markdown' && !isCell && markdownRegion) {
       if (html.trim()) {
+        if (tableHistoryTimerRef.current) commitTableHistory()
         pasteIntoFormattedView({ html, plain })
         return
       }
@@ -1951,8 +1970,10 @@ export function TextEditor({
 
     const textToInsert = extractPlainTextFromClipboardPayload({ html, plain })
     if (!textToInsert) return
+    if (tableHistoryTimerRef.current) commitTableHistory()
     document.execCommand('insertText', false, textToInsert)
-  }, [documentType, pasteIntoFormattedView, previewRef])
+    commitTableHistory(true)
+  }, [commitTableHistory, documentType, pasteIntoFormattedView, previewRef])
 
   const handlePreviewBlur = useCallback((event: ReactFocusEvent<HTMLElement>) => {
     if (composingRef.current) {

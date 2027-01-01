@@ -568,6 +568,48 @@ async function main() {
     }
   })
 
+  await testAsync('syntax-view plain paste guard preserves selection and history on empty clipboard while allowing whitespace', async () => {
+    const { applySyntaxViewPlainPaste } = await import('../src/lightweight-office/editors/TextEditor')
+    const { NotepadHistory } = await import('../src/lightweight-office/editors/text-editor/history')
+
+    let docText = 'Hello selected world'
+    let selection = { start: 6, end: 14 } // "selected"
+    const history = new NotepadHistory(100_000, 600)
+    history.reset(docText)
+    history.record('Hello selected world!', 21, 21, 1000)
+    docText = 'Hello selected world!'
+
+    const calls: Array<{ replacement: string; selectReplacement?: boolean; breakCoalesce?: boolean }> = []
+    const replaceSelection = (
+      replacement: string,
+      selectReplacement = false,
+      breakCoalesce = false,
+    ) => {
+      calls.push({ replacement, selectReplacement, breakCoalesce })
+      const next = docText.slice(0, selection.start) + replacement + docText.slice(selection.end)
+      const end = selection.start + replacement.length
+      docText = next
+      selection = { start: selectReplacement ? selection.start : end, end }
+      history.record(next, selection.start, selection.end, 1300, breakCoalesce ? { breakCoalesce: true } : undefined)
+    }
+
+    // 1. Empty plain text (e.g. empty or image-only clipboard) must not call replaceSelection or touch selection/history.
+    const snapBefore = history.snapshot
+    assert.equal(applySyntaxViewPlainPaste('', replaceSelection), false)
+    assert.equal(calls.length, 0, 'empty paste must not invoke replaceSelection')
+    assert.equal(docText, 'Hello selected world!')
+    assert.deepEqual(selection, { start: 6, end: 14 })
+    assert.equal(history.snapshot, snapBefore, 'empty paste must not mutate undo stack')
+
+    // 2. Whitespace-only paste (spaces / newlines) must still insert and break coalesce.
+    assert.equal(applySyntaxViewPlainPaste(' \r\n', replaceSelection), true)
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0], { replacement: ' \n', selectReplacement: false, breakCoalesce: true })
+    assert.equal(docText, 'Hello  \n world!')
+    assert.equal(history.snapshot.deltas.length, 2, 'paste must form an independent undo step')
+    assert.equal(history.move(-1)?.text, 'Hello selected world!', 'single undo must revert only the paste')
+  })
+
   if (process.exitCode) {
     process.exit(1)
   }
