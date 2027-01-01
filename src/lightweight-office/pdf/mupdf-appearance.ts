@@ -211,13 +211,14 @@ export function applyTextAppearance(
     const font = loadFont(state, record.font, fontData)
     if (auxFonts) {
       for (const aux of auxFonts) {
-        if (state.fonts.has(aux.descriptor.fontId) || aux.descriptor.fontId.startsWith('builtin:') || (aux.data && aux.data.byteLength > 0)) {
-          pinFont(aux.descriptor.fontId)
-          try {
-            loadFont(state, aux.descriptor, aux.data)
-          } catch (error) {
-            console.warn('Could not load auxiliary PDF font', aux.descriptor.fontId, error)
+        pinFont(aux.descriptor.fontId)
+        try {
+          loadFont(state, aux.descriptor, aux.data)
+        } catch (error) {
+          if (error instanceof PdfWorkerError && error.code === 'font-data-required') {
+            throw error
           }
+          console.warn('Could not load auxiliary PDF font', aux.descriptor.fontId, error)
         }
       }
     }

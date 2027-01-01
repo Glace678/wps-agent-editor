@@ -16,10 +16,11 @@ import {
   mutationResult,
   openResult,
 } from '../src/lightweight-office/pdf/mupdf-annotations'
+import { applyTextAppearance } from '../src/lightweight-office/pdf/mupdf-appearance'
 import { saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
 import { upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
 import { MuPdfClientError } from '../src/lightweight-office/pdf/mupdf-client'
-import type { PdfFontDescriptor, PdfTextAnnotationRecord } from '../src/lightweight-office/pdf/mupdf-protocol'
+import type { PdfAuxFontPayload, PdfFontDescriptor, PdfTextAnnotationRecord } from '../src/lightweight-office/pdf/mupdf-protocol'
 import { createCachedFontReader, createWorkerFontTransfer } from '../src/lightweight-office/pdf/worker-font-transfer'
 import { createPdfWorkerTextFontHelpers } from '../src/lightweight-office/editors/use-pdf-worker-fonts'
 import { PDF_FONT_CACHE_BUDGETS } from '../src/lib/memory-tier'
@@ -574,11 +575,269 @@ function testJournalCheckpointingAndDirtyAccuracy(): void {
   }
 }
 
+async function testEvictedAuxFontRethrowsAndRecoversViaWithFonts(): Promise<void> {
+  const candidateFonts = [
+    'C:/Windows/Fonts/arial.ttf',
+    'C:/Windows/Fonts/arialbd.ttf',
+    'C:/Windows/Fonts/ariali.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf',
+  ].filter((p) => fs.existsSync(p))
+  if (candidateFonts.length < 3) {
+    return
+  }
+
+  const fontBytesRegular = fs.readFileSync(candidateFonts[0]!)
+  const fontBytesBold = fs.readFileSync(candidateFonts[1]!)
+  const fontBytesItalic = fs.readFileSync(candidateFonts[2]!)
+
+  const primaryDesc: PdfFontDescriptor = {
+    fontId: 'sys:aux-rethrow-regular',
+    familyName: 'TestAuxFamily',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+  }
+  const auxBoldDesc: PdfFontDescriptor = {
+    fontId: 'sys:aux-rethrow-bold',
+    familyName: 'TestAuxFamily',
+    faceIndex: 0,
+    weight: 700,
+    style: 'normal',
+  }
+  const auxItalicDesc: PdfFontDescriptor = {
+    fontId: 'sys:aux-rethrow-italic',
+    familyName: 'TestAuxFamily',
+    faceIndex: 0,
+    weight: 400,
+    style: 'italic',
+  }
+  const fillerDesc1: PdfFontDescriptor = {
+    fontId: 'sys:aux-rethrow-filler-1',
+    familyName: 'FillerFamily1',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+  }
+  const fillerDesc2: PdfFontDescriptor = {
+    fontId: 'sys:aux-rethrow-filler-2',
+    familyName: 'FillerFamily2',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+  }
+
+  const fontBytesById = new Map<string, Uint8Array>([
+    [primaryDesc.fontId, Uint8Array.from(fontBytesRegular)],
+    [auxBoldDesc.fontId, Uint8Array.from(fontBytesBold)],
+    [auxItalicDesc.fontId, Uint8Array.from(fontBytesItalic)],
+  ])
+  const readCounts = new Map<string, number>()
+  const transfer = createWorkerFontTransfer(async (fontId) => {
+    readCounts.set(fontId, (readCounts.get(fontId) ?? 0) + 1)
+    const bytes = fontBytesById.get(fontId)
+    if (!bytes) {
+      throw new Error(`Missing test font bytes for ${fontId}`)
+    }
+    return bytes
+  })
+
+  const pdfBytes = createSamplePdf()
+  const doc = new mupdf.PDFDocument(new Uint8Array(pdfBytes))
+  const fontDescriptors = new Map<string, PdfFontDescriptor>()
+  const evictedIds: string[] = []
+  const state: OpenDocumentState = {
+    documentId: 'aux-font-rethrow-recovery',
+    document: doc,
+    encrypted: false,
+    authenticated: true,
+    journalEnabled: false,
+    savedJournalPosition: 0,
+    fonts: new PdfFontLruCache<CachedMuPdfFont>({
+      maxEntries: 3,
+      maxBytes: 64 * 1024 * 1024,
+      onEvict: (id) => {
+        evictedIds.push(id)
+        fontDescriptors.delete(id)
+      },
+    }),
+    fontDescriptors,
+  }
+
+  const styledRecord: PdfTextAnnotationRecord = {
+    ...makeTextAnnotation(crypto.randomUUID(), 'Regular Bold Italic', primaryDesc),
+    lineSpans: [[
+      { text: 'Regular ', bold: false, italic: false },
+      { text: 'Bold ', bold: true, italic: false },
+      { text: 'Italic', bold: false, italic: true },
+    ]],
+  }
+  const owner = {}
+  const allFontIds = [primaryDesc.fontId, auxBoldDesc.fontId, auxItalicDesc.fontId]
+
+  const buildAuxPayloads = (bytesByFontId: Map<string, ArrayBuffer>): PdfAuxFontPayload[] => (
+    [auxBoldDesc, auxItalicDesc].map((descriptor) => {
+      const data = bytesByFontId.get(descriptor.fontId)
+      return data ? { descriptor, data } : { descriptor }
+    })
+  )
+
+  try {
+    openResult(state)
+
+    // 1. Initial load installs primary + both auxiliary fonts on worker and marks all 3 installed.
+    await transfer.withFonts(owner, allFontIds, async (bytesByFontId) => {
+      assert.equal(bytesByFontId.size, 3)
+      withOperation(state, 'Initial styled annotation with aux fonts', () => {
+        upsertTextAnnotation(
+          state,
+          styledRecord,
+          bytesByFontId.get(primaryDesc.fontId),
+          buildAuxPayloads(bytesByFontId),
+        )
+      })
+    })
+    assert.equal(state.fonts.has(primaryDesc.fontId), true)
+    assert.equal(state.fonts.has(auxBoldDesc.fontId), true)
+    assert.equal(state.fonts.has(auxItalicDesc.fontId), true)
+
+    // 2. Keep primary MRU and evict both auxiliary fonts via LRU entry cap (maxEntries = 3).
+    assert.ok(state.fonts.get(primaryDesc.fontId))
+    const fillerAnnotId = crypto.randomUUID()
+    withOperation(state, 'Load filler 1 to evict auxBold', () => {
+      upsertTextAnnotation(state, makeTextAnnotation(fillerAnnotId, 'Filler 1', fillerDesc1), Uint8Array.from(fontBytesRegular).buffer)
+    })
+    withOperation(state, 'Load filler 2 to evict auxItalic', () => {
+      upsertTextAnnotation(state, makeTextAnnotation(fillerAnnotId, 'Filler 2', fillerDesc2), Uint8Array.from(fontBytesBold).buffer)
+    })
+    assert.equal(state.fonts.has(primaryDesc.fontId), true, 'primary font must still be cached')
+    assert.equal(state.fonts.has(auxBoldDesc.fontId), false, 'auxBold must be evicted from worker LRU')
+    assert.equal(state.fonts.has(auxItalicDesc.fontId), false, 'auxItalic must be evicted from worker LRU')
+    assert.deepEqual(evictedIds, [auxBoldDesc.fontId, auxItalicDesc.fontId])
+
+    // 3. Direct applyTextAppearance with evicted aux font and data: undefined must throw font-data-required
+    //    and unpin all pinned fonts in its finally block.
+    assert.throws(
+      () => withOperation(state, 'Direct applyTextAppearance with evicted aux', () => {
+        withPdfHandles((own) => {
+          const page = own(state.document.loadPage(0))
+          const annot = own(page.createAnnotation('FreeText'))
+          applyTextAppearance(state, page, annot, styledRecord, undefined, [
+            { descriptor: auxBoldDesc },
+            { descriptor: auxItalicDesc },
+          ])
+        })
+      }),
+      (err: unknown) => err instanceof PdfWorkerError && err.code === 'font-data-required',
+    )
+    assert.equal(state.fonts.isPinned(primaryDesc.fontId), false, 'primary font must be unpinned after throw')
+    assert.equal(state.fonts.isPinned(auxBoldDesc.fontId), false, 'auxBold must be unpinned after throw')
+    assert.equal(state.fonts.isPinned(auxItalicDesc.fontId), false, 'auxItalic must be unpinned after throw')
+
+    // 4. Corrupted auxiliary font bytes (non-font-data-required) must still degrade gracefully with console.warn.
+    const corruptAuxDesc: PdfFontDescriptor = {
+      fontId: 'sys:aux-rethrow-corrupt',
+      familyName: 'CorruptAux',
+      faceIndex: 0,
+      weight: 700,
+      style: 'normal',
+    }
+    const warnMessages: unknown[][] = []
+    const originalWarn = console.warn
+    console.warn = (...args: unknown[]) => {
+      warnMessages.push(args)
+    }
+    try {
+      withOperation(state, 'Corrupt aux font fallback', () => {
+        withPdfHandles((own) => {
+          const page = own(state.document.loadPage(0))
+          const annot = own(page.createAnnotation('FreeText'))
+          applyTextAppearance(state, page, annot, makeTextAnnotation(crypto.randomUUID(), 'Corrupt aux fallback', primaryDesc), undefined, [
+            { descriptor: corruptAuxDesc, data: Uint8Array.from([0xde, 0xad, 0xbe, 0xef]).buffer },
+          ])
+          page.deleteAnnotation(annot)
+        })
+      })
+    } finally {
+      console.warn = originalWarn
+    }
+    assert.equal(
+      warnMessages.some((args) => args.includes(corruptAuxDesc.fontId)),
+      true,
+      'corrupted aux font must log console.warn and degrade gracefully',
+    )
+    assert.equal(state.fonts.isPinned(primaryDesc.fontId), false)
+    assert.equal(state.fonts.isPinned(corruptAuxDesc.fontId), false)
+
+    // 5. End-to-end withWorkerFont.withFonts: first attempt passes data: undefined for evicted aux fonts,
+    //    applyTextAppearance throws font-data-required, withFonts reloads all custom fonts in one retry,
+    //    and the baked /AP appearance stream embeds all 3 font resources (regular + bold + italic).
+    let attempts = 0
+    await transfer.withFonts(owner, allFontIds, async (bytesByFontId) => {
+      attempts += 1
+      if (attempts === 1) {
+        assert.equal(bytesByFontId.size, 0, 'first attempt must omit bytes for fonts assumed installed')
+      } else {
+        assert.equal(bytesByFontId.size, 3, 'retry attempt must reload primary and both evicted aux fonts together')
+      }
+      withOperation(state, `Retry styled annotation attempt ${attempts}`, () => {
+        upsertTextAnnotation(
+          state,
+          styledRecord,
+          bytesByFontId.get(primaryDesc.fontId),
+          buildAuxPayloads(bytesByFontId),
+        )
+      })
+    })
+    assert.equal(attempts, 2, 'withFonts must retry exactly once on evicted aux font-data-required')
+    assert.equal(readCounts.get(primaryDesc.fontId), 2)
+    assert.equal(readCounts.get(auxBoldDesc.fontId), 2)
+    assert.equal(readCounts.get(auxItalicDesc.fontId), 2)
+    assert.equal(state.fonts.has(primaryDesc.fontId), true)
+    assert.equal(state.fonts.has(auxBoldDesc.fontId), true)
+    assert.equal(state.fonts.has(auxItalicDesc.fontId), true)
+
+    withPdfHandles((own) => {
+      const page = own(state.document.loadPage(0))
+      const annots = page.getAnnotations()
+      try {
+        const target = annots.find((a) => a.getName() === `WAE:${styledRecord.id}`)
+        assert.ok(target, 'styled annotation must exist on page after retry')
+        const annotObj = own(target.getObject())
+        const ap = own(annotObj.get('AP'))
+        assert.equal(ap.isDictionary(), true, 'annotation must have /AP dictionary')
+        const normal = own(ap.get('N'))
+        assert.equal(normal.isStream(), true, 'annotation /AP /N must be a stream')
+        const resources = own(normal.get('Resources'))
+        assert.equal(resources.isDictionary(), true, '/AP /N must have /Resources dictionary')
+        const fontDict = own(resources.get('Font'))
+        assert.equal(fontDict.isDictionary(), true, '/AP /N /Resources must have /Font dictionary')
+        let fontEntryCount = 0
+        fontDict.forEach(() => {
+          fontEntryCount += 1
+        })
+        assert.ok(
+          fontEntryCount >= 3,
+          `expected /AP /N /Resources /Font to embed regular + bold + italic fonts (>= 3), got ${fontEntryCount}`,
+        )
+      } finally {
+        annots.forEach(destroyObject)
+      }
+    })
+  } finally {
+    state.fonts.clear()
+    destroyObject(state.document)
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   testFontLruEvictionPinningAndBuiltins()
   await testTransparentClientRetryOnEvictedFont()
   testRealMuPdfFontPinningAndEviction()
+  await testEvictedAuxFontRethrowsAndRecoversViaWithFonts()
   testJournalCheckpointingAndDirtyAccuracy()
   console.log('test-pdf-font-lru-and-journal-checkpoint: all checks passed')
 }
