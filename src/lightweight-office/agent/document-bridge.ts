@@ -2195,19 +2195,21 @@ async function executeBatchEdits(
 
     if (batchKind === 'pdf') {
       const undoSteps = pdfAdapterSnapshot?.undoSteps
+      const canRollbackPdfBatch = pdfAppliedSteps > 0 || (pdfBatchActive && pdfRollbackDegraded)
       if (
         !pdfAdapterSnapshot
         || typeof undoSteps !== 'function'
         || state.pdfAdapter !== pdfAdapterSnapshot
-        || pdfAppliedSteps <= 0
+        || !canRollbackPdfBatch
       ) {
         return false
       }
+      const stepsToUndo = pdfAppliedSteps > 0 ? pdfAppliedSteps : 1
       try {
         const undone = await invokeWithSyncSuppression(() => (
-          undoSteps.call(pdfAdapterSnapshot, pdfAppliedSteps, [...pdfMutatedBodyPages])
+          undoSteps.call(pdfAdapterSnapshot, stepsToUndo, [...pdfMutatedBodyPages])
         ))
-        return Boolean(undone) && !pdfRollbackDegraded
+        return Boolean(undone) && (pdfBatchActive || !pdfRollbackDegraded)
       } catch {
         return false
       }
@@ -2360,6 +2362,13 @@ async function executeBatchEdits(
           }
           if (batchKind === 'pdf') {
             pdfRollbackDegraded = true
+            if (Array.isArray(normalized.mutatedBodyPages)) {
+              for (const pageIndex of normalized.mutatedBodyPages) {
+                if (typeof pageIndex === 'number' && Number.isInteger(pageIndex)) {
+                  pdfMutatedBodyPages.add(pageIndex)
+                }
+              }
+            }
           }
         }
         const failCancelError = checkCancelled()

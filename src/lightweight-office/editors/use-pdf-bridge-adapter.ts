@@ -1961,7 +1961,7 @@ export function createPdfBridgeAdapter(
               let rolledBack = false
               try {
                 if (typeof client.undo === 'function') {
-                  await client.undo()
+                  await client.undo({ discardRedo: true, rollbackActiveBatch: true })
                   rolledBack = true
                 }
               } catch {
@@ -2004,6 +2004,13 @@ export function createPdfBridgeAdapter(
         const updatedPages = new Set<number>()
         const mutatedBodyPages = new Set<number>()
 
+        const getFailedMutatedBodyPages = (rolledBack: boolean): { mutatedBodyPages?: number[] } => {
+          if (!rolledBack && mutatedBodyPages.size > 0) {
+            return { mutatedBodyPages: [...mutatedBodyPages].sort((a, b) => a - b) }
+          }
+          return {}
+        }
+
         const rollbackAppliedMutations = async (): Promise<boolean> => {
           if (appliedSteps === 0) return true
           let remaining = appliedSteps
@@ -2013,9 +2020,13 @@ export function createPdfBridgeAdapter(
               if (ctx.clientRef.current === client) {
                 ctx.editEpochRef.current += 1
               }
-              const undoResult = await client.undo({ discardRedo: true })
+              const undoResult = await client.undo({ discardRedo: true, rollbackActiveBatch: true })
               if (!undoResult) break
               lastUndoResult = undoResult
+              if (undoResult.batchRolledBack === true) {
+                remaining = 0
+                break
+              }
               remaining -= 1
               if (remaining > 0 && undoResult.canUndo === false) break
             } catch {
@@ -2040,6 +2051,7 @@ export function createPdfBridgeAdapter(
                 success: false,
                 changed: !rolledBack,
                 ...(appliedSteps > 0 ? { rolledBack } : {}),
+                ...getFailedMutatedBodyPages(rolledBack),
                 error: 'PDF changed during edit',
               }
             }
@@ -2060,6 +2072,7 @@ export function createPdfBridgeAdapter(
                   success: false,
                   changed: !rolledBack,
                   rolledBack,
+                  ...getFailedMutatedBodyPages(rolledBack),
                   error: 'PDF changed during edit',
                 }
               }
@@ -2080,6 +2093,7 @@ export function createPdfBridgeAdapter(
                   success: false,
                   changed: !rolledBack,
                   rolledBack,
+                  ...getFailedMutatedBodyPages(rolledBack),
                   error: 'PDF changed during edit',
                 }
               }
@@ -2095,6 +2109,7 @@ export function createPdfBridgeAdapter(
             success: false,
             changed: !rolledBack,
             ...(appliedSteps > 0 ? { rolledBack } : {}),
+            ...getFailedMutatedBodyPages(rolledBack),
             error: cause instanceof Error ? cause.message : String(cause),
           }
         }
@@ -2160,7 +2175,7 @@ export function createPdfBridgeAdapter(
           let rolledBack = false
           try {
             if (typeof client.undo === 'function') {
-              await client.undo()
+              await client.undo({ discardRedo: true, rollbackActiveBatch: true })
               rolledBack = true
             }
           } catch {

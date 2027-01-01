@@ -9490,6 +9490,398 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyPdfActiveBatchRollbackAndInstanceSwitchGuards(): Promise<void> {
+  const fallbackFace: SystemFontFace = {
+    fontId: 'builtin:Helvetica',
+    familyName: 'Helvetica',
+    displayName: 'Helvetica',
+    faceName: 'Regular',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+    stretch: 100,
+    embedding: 'installable',
+    subsetAllowed: true,
+    outlineEmbeddingAllowed: true,
+  }
+
+  const makeTextRecord = (id: string, text: string, idx: number): PdfTextAnnotationRecord => ({
+    id,
+    type: 'text',
+    pageIndex: 0,
+    rect: { x: 0.1, y: 0.1 + idx * 0.08, width: 0.5, height: 0.05 },
+    text,
+    font: {
+      fontId: fallbackFace.fontId,
+      familyName: fallbackFace.familyName,
+      faceIndex: fallbackFace.faceIndex,
+      weight: fallbackFace.weight,
+      style: fallbackFace.style,
+    },
+    fontSize: 12,
+    underline: false,
+    color: '#000000',
+  })
+
+  interface BatchJournalMockState {
+    annotations: PdfTextAnnotationRecord[]
+    journalHistory: PdfTextAnnotationRecord[][]
+    journalPosition: number
+    deferDepth: number
+    batchOperationOpen: boolean
+    batchStartPosition: number | undefined
+    batchSnapshot: PdfTextAnnotationRecord[] | null
+    undoArgs: Array<{ discardRedo?: boolean; rollbackActiveBatch?: boolean } | undefined>
+  }
+
+  const createBatchJournalHarness = (config: {
+    initialAnnotations: PdfTextAnnotationRecord[]
+    preBatchUserEdit?: PdfTextAnnotationRecord
+    withBatchReplaceText?: boolean
+    failFirstUndoOnce?: boolean
+    onBeforeUpsert?: (record: PdfTextAnnotationRecord, callIndex: number, clientRef: { current: MuPdfWorkerClient | null }) => void
+    onAfterBatchReplace?: (clientRef: { current: MuPdfWorkerClient | null }) => void
+  }) => {
+    const state: BatchJournalMockState = {
+      annotations: config.initialAnnotations.map((item) => ({ ...item })),
+      journalHistory: [config.initialAnnotations.map((item) => ({ ...item }))],
+      journalPosition: 0,
+      deferDepth: 0,
+      batchOperationOpen: false,
+      batchStartPosition: undefined,
+      batchSnapshot: null,
+      undoArgs: [],
+    }
+    if (config.preBatchUserEdit) {
+      state.annotations = [...state.annotations, { ...config.preBatchUserEdit }]
+      state.journalHistory.push(state.annotations.map((item) => ({ ...item })))
+      state.journalPosition = 1
+    }
+
+    let upsertCallIndex = 0
+    let failedFirstUndo = false
+    const annotationsRef = { current: state.annotations.map((item) => ({ ...item })) }
+    const pagesRef = { current: [{ index: 0, width: 612, height: 792 }] }
+    const currentPageRef = { current: 1 }
+    const editEpochRef = { current: 1 }
+    const queuedEditsRef = { current: 0 }
+    const mutationQueueRef = { current: Promise.resolve() }
+    const bodyEditedPagesRef = { current: new Set<number>() }
+    const forcedRerenderRef = { current: new Set<number>() }
+    const textLayersRef = { current: new Map<number, PdfTextLayer>() }
+
+    const makeResult = (batchRolledBack?: boolean): PdfMutationResult => ({
+      annotations: state.annotations.map((item) => ({ ...item })),
+      canUndo: state.journalPosition > 0 || state.batchOperationOpen,
+      canRedo: false,
+      dirty: state.journalPosition > 0 || state.batchOperationOpen,
+      ...(batchRolledBack !== undefined ? { batchRolledBack } : {}),
+    })
+
+    const applyAnnotationMutation = (record: PdfTextAnnotationRecord): void => {
+      if (state.deferDepth > 0) {
+        if (!state.batchOperationOpen) {
+          state.batchOperationOpen = true
+          state.batchSnapshot = state.annotations.map((item) => ({ ...item }))
+        }
+      }
+      const existingIdx = state.annotations.findIndex((item) => item.id === record.id)
+      if (existingIdx >= 0) {
+        state.annotations[existingIdx] = { ...record }
+      } else {
+        state.annotations = [...state.annotations, { ...record }]
+      }
+      if (state.deferDepth === 0) {
+        state.journalHistory = state.journalHistory.slice(0, state.journalPosition + 1)
+        state.journalHistory.push(state.annotations.map((item) => ({ ...item })))
+        state.journalPosition += 1
+      }
+    }
+
+    const clientMethods: Partial<MuPdfWorkerClient> = {
+      async extractText() {
+        return ''
+      },
+      async loadTextLayer(pageIndex: number): Promise<PdfTextLayer> {
+        return { pageIndex, lines: [], paragraphs: [], images: [] }
+      },
+      invalidateTextLayer() {},
+      async beginBatch() {
+        if (state.deferDepth === 0) {
+          state.batchOperationOpen = false
+          state.batchStartPosition = state.journalPosition
+          state.batchSnapshot = null
+        }
+        state.deferDepth += 1
+        return { active: true }
+      },
+      async endBatch() {
+        if (state.deferDepth > 0) {
+          state.deferDepth -= 1
+        }
+        if (state.deferDepth === 0) {
+          if (state.batchOperationOpen) {
+            state.batchOperationOpen = false
+            state.journalHistory = state.journalHistory.slice(0, state.journalPosition + 1)
+            state.journalHistory.push(state.annotations.map((item) => ({ ...item })))
+            state.journalPosition += 1
+            state.batchSnapshot = null
+          }
+          state.batchStartPosition = undefined
+        }
+        return makeResult()
+      },
+      async undo(options?: { discardRedo?: boolean; rollbackActiveBatch?: boolean }) {
+        state.undoArgs.push(options)
+        if (config.failFirstUndoOnce && !failedFirstUndo) {
+          failedFirstUndo = true
+          throw new Error('SIMULATED_INNER_UNDO_FAILURE')
+        }
+        if (options?.rollbackActiveBatch === true) {
+          if (state.batchOperationOpen) {
+            state.batchOperationOpen = false
+            if (state.batchSnapshot) {
+              state.annotations = state.batchSnapshot.map((item) => ({ ...item }))
+              state.batchSnapshot = null
+            }
+            return makeResult(true)
+          }
+          if (state.deferDepth > 0) {
+            const batchStart = state.batchStartPosition ?? 0
+            if (state.journalPosition <= batchStart) {
+              return makeResult(true)
+            }
+          }
+        }
+        if (state.journalPosition <= 0) {
+          throw new Error('There are no edits to undo')
+        }
+        state.journalPosition -= 1
+        state.annotations = state.journalHistory[state.journalPosition].map((item) => ({ ...item }))
+        return makeResult(false)
+      },
+    }
+
+    if (config.withBatchReplaceText) {
+      clientMethods.batchReplaceText = async (steps) => {
+        for (const step of steps) {
+          if (step.kind !== 'delete') {
+            applyAnnotationMutation(step.annotation)
+          }
+        }
+        if (config.onAfterBatchReplace) {
+          config.onAfterBatchReplace(clientRef)
+        }
+        return makeResult()
+      }
+    }
+
+    const client: MuPdfWorkerClient = Object.assign(Object.create(null), clientMethods)
+    const clientRef: { current: MuPdfWorkerClient | null } = { current: client }
+
+    const adapter = createPdfBridgeAdapter(() => ({
+      filePath: 'active-batch-rollback.pdf',
+      pages: pagesRef.current,
+      canAnnotate: true,
+      clientRef,
+      pagesRef,
+      currentPageRef,
+      annotationsRef: annotationsRef as UsePdfBridgeAdapterOptions['annotationsRef'],
+      editEpochRef,
+      queuedEditsRef,
+      mutationQueueRef,
+      bodyEditedPagesRef,
+      forcedRerenderRef,
+      textLayersRef,
+      setTextLayerVersion: () => {},
+      setRenderDispatchTick: () => {},
+      applyMutationResult: (res) => {
+        state.annotations = res.annotations.filter((item): item is PdfTextAnnotationRecord => item.type === 'text')
+        annotationsRef.current = state.annotations.map((item) => ({ ...item }))
+      },
+      eligibleFontFaces: [fallbackFace],
+      selectFontFace: () => fallbackFace,
+      upsertText: async (_c, record) => {
+        upsertCallIndex += 1
+        if (config.onBeforeUpsert) {
+          config.onBeforeUpsert(record, upsertCallIndex, clientRef)
+        }
+        applyAnnotationMutation(record)
+        return makeResult()
+      },
+      withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
+    }))
+
+    return { adapter, client, clientRef, state }
+  }
+
+  // Scenario 1a: Phase 2b first-step partial replacement error rolls back active batch cleanly.
+  {
+    const h = createBatchJournalHarness({
+      initialAnnotations: [
+        makeTextRecord('annot-1', 'Alpha one', 0),
+        makeTextRecord('annot-2', 'Alpha two', 1),
+      ],
+      onBeforeUpsert: (_record, callIndex) => {
+        if (callIndex === 2) {
+          throw new Error('SIMULATED_SECOND_ANNOTATION_FAILURE')
+        }
+      },
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/pdf-phase2b-first-step.pdf')
+    const revBefore = documentBridge.getState().revision
+    const res = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'Alpha', replace: 'Beta', all: true } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
+
+    assert.equal(res.success, false)
+    assert.equal(res.changed, false)
+    assert.equal(res.rolledBack, true)
+    assert.equal(res.appliedCount, 0)
+    assert.equal(documentBridge.getState().revision, revBefore, 'failed Phase 2b first step must not advance document revision')
+    assert.equal(h.state.journalPosition, 0, 'failed Phase 2b first step must not commit partial journal step')
+    assert.equal(h.state.batchOperationOpen, false)
+    assert.equal(h.state.deferDepth, 0)
+    assert.equal(h.state.annotations[0]?.text, 'Alpha one', 'first annotation must retain original text')
+    assert.deepEqual(h.state.undoArgs[0], { discardRedo: true, rollbackActiveBatch: true })
+    documentBridge.clear()
+  }
+
+  // Scenario 1b: Phase 2b first-step inner rollback fails once -> document-bridge fallback undoSteps recovers active batch.
+  {
+    const h = createBatchJournalHarness({
+      initialAnnotations: [
+        makeTextRecord('annot-1', 'Alpha one', 0),
+        makeTextRecord('annot-2', 'Alpha two', 1),
+      ],
+      failFirstUndoOnce: true,
+      onBeforeUpsert: (_record, callIndex) => {
+        if (callIndex === 2) {
+          throw new Error('SIMULATED_SECOND_ANNOTATION_FAILURE')
+        }
+      },
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/pdf-phase2b-first-step-degraded.pdf')
+    const revBefore = documentBridge.getState().revision
+    const res = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'Alpha', replace: 'Beta', all: true } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
+
+    assert.equal(res.success, false)
+    assert.equal(res.changed, false)
+    assert.equal(res.rolledBack, true, 'active PDF batch fallback undoSteps must report rolledBack: true')
+    assert.equal(res.appliedCount, 0)
+    assert.equal(documentBridge.getState().revision, revBefore, 'degraded first-step fallback rollback must not advance revision')
+    assert.equal(h.state.journalPosition, 0, 'degraded first-step fallback rollback must not commit partial journal step')
+    assert.equal(h.state.batchOperationOpen, false)
+    assert.equal(h.state.annotations[0]?.text, 'Alpha one')
+    assert.equal(h.state.undoArgs.length, 2)
+    assert.deepEqual(h.state.undoArgs[0], { discardRedo: true, rollbackActiveBatch: true })
+    assert.deepEqual(h.state.undoArgs[1], { discardRedo: true, rollbackActiveBatch: true })
+    documentBridge.clear()
+  }
+
+  // Scenario 2a: Phase 2a (batchReplaceText) instance switch during active batch rolls back old client.
+  {
+    const replacementClient: MuPdfWorkerClient = Object.assign(Object.create(null), {})
+    const h = createBatchJournalHarness({
+      initialAnnotations: [makeTextRecord('annot-2a', 'Phase2a old', 0)],
+      withBatchReplaceText: true,
+      onAfterBatchReplace: (clientRef) => {
+        clientRef.current = replacementClient
+      },
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/pdf-phase2a-switch.pdf')
+    const res = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'Phase2a old', replace: 'Phase2a new' } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean }
+
+    assert.equal(res.success, false)
+    assert.equal(res.changed, false)
+    assert.equal(res.rolledBack, true)
+    assert.equal(h.state.batchOperationOpen, false, 'old client must close Agent batch on Phase 2a instance switch')
+    assert.equal(h.state.annotations[0]?.text, 'Phase2a old', 'old client must revert Phase 2a text mutation')
+    assert.deepEqual(h.state.undoArgs[0], { discardRedo: true, rollbackActiveBatch: true })
+    documentBridge.clear()
+  }
+
+  // Scenario 2b: insertText instance switch during active batch rolls back old client.
+  {
+    const replacementClient: MuPdfWorkerClient = Object.assign(Object.create(null), {})
+    const h = createBatchJournalHarness({
+      initialAnnotations: [],
+      onBeforeUpsert: (_record, _callIndex, clientRef) => {
+        clientRef.current = replacementClient
+      },
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/pdf-insert-switch.pdf')
+    const res = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { text: 'Inserted during switch', position: 'end' } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean }
+
+    assert.equal(res.success, false)
+    assert.equal(res.changed, false)
+    assert.equal(res.rolledBack, true)
+    assert.equal(h.state.batchOperationOpen, false, 'old client must close Agent batch on insertText instance switch')
+    assert.equal(h.state.annotations.length, 0, 'old client must undo inserted annotation on instance switch')
+    assert.deepEqual(h.state.undoArgs[0], { discardRedo: true, rollbackActiveBatch: true })
+    documentBridge.clear()
+  }
+
+  // Scenario 3: Multi-step batch (step 0 succeeds, step 1 Phase 2b partially mutates then throws) with pre-batch user edit.
+  {
+    const h = createBatchJournalHarness({
+      initialAnnotations: [
+        makeTextRecord('annot-step0', 'Step0 old', 0),
+        makeTextRecord('annot-step1a', 'Step1 target A', 1),
+        makeTextRecord('annot-step1b', 'Step1 target B', 2),
+      ],
+      preBatchUserEdit: makeTextRecord('user-edit-0', 'User manual note', 3),
+      onBeforeUpsert: (_record, callIndex) => {
+        if (callIndex === 3) {
+          throw new Error('SIMULATED_STEP1_SECOND_MATCH_FAILURE')
+        }
+      },
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/pdf-multistep-prebatch-guard.pdf')
+    const res = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'Step0 old', replace: 'Step0 new' } },
+        { tool: 'replace_text', args: { search: 'Step1 target', replace: 'Step1 updated', all: true } },
+      ],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; appliedCount?: number }
+
+    assert.equal(res.success, false)
+    assert.equal(res.rolledBack, true)
+    assert.equal(res.changed, false)
+    assert.equal(res.appliedCount, 0)
+    assert.equal(h.state.batchOperationOpen, false)
+    assert.equal(h.state.deferDepth, 0)
+    assert.equal(h.state.journalPosition, 1, 'pre-batch user edit journal position must remain intact')
+    assert.equal(h.state.annotations.find((item) => item.id === 'annot-step0')?.text, 'Step0 old')
+    assert.equal(h.state.annotations.find((item) => item.id === 'annot-step1a')?.text, 'Step1 target A')
+    assert.equal(h.state.annotations.find((item) => item.id === 'user-edit-0')?.text, 'User manual note')
+    assert.ok(h.state.undoArgs.length >= 2, 'both inner Phase 2b rollback and outer restoreSnapshot undoSteps should run')
+    for (const arg of h.state.undoArgs) {
+      assert.deepEqual(arg, { discardRedo: true, rollbackActiveBatch: true })
+    }
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9918,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyPdfActiveBatchRollbackAndInstanceSwitchGuards()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

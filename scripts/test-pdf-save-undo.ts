@@ -1096,12 +1096,82 @@ function verifyBatchJournalAtomicityAndRollbackRedoIsolation(pdfBytes: ArrayBuff
   }
 }
 
+function verifyActiveBatchBoundaryGuardAndIdempotentRollback(pdfBytes: ArrayBuffer): void {
+  const doc = new mupdf.PDFDocument(new Uint8Array(pdfBytes))
+  const state: OpenDocumentState = {
+    documentId: 'test-pdf-active-batch-boundary-guard',
+    document: doc,
+    encrypted: false,
+    authenticated: true,
+    journalEnabled: false,
+    savedJournalPosition: 0,
+    fonts: new PdfFontLruCache(),
+    fontDescriptors: new Map(),
+  }
+
+  try {
+    openResult(state)
+    assert.equal(countPageAnnotations(state.document, 0), 0)
+
+    // Pre-batch user edit at journal position 1.
+    withOperation(state, 'Pre-batch user annotation', () => {
+      upsertTextAnnotation(state, makeTextAnnotation('USER-PRE-BATCH'))
+    })
+    assert.equal(countPageAnnotations(state.document, 0), 1)
+    assert.equal(state.document.getJournal().position, 1)
+    assert.equal(journalState(state).canUndo, true)
+
+    // 1. Empty-batch guard: rollbackActiveBatch on an empty active batch must not cross journalBatchStartPosition.
+    beginJournalBatch(state)
+    const emptyRollback = undoJournalOperation(state, {
+      discardRedo: true,
+      rollbackActiveBatch: true,
+    })
+    endJournalBatch(state)
+
+    assert.equal(emptyRollback.batchRolledBack, true, 'empty active batch rollback must return batchRolledBack === true')
+    assert.equal(state.document.getJournal().position, 1, 'empty active batch rollback must preserve journal position 1')
+    assert.equal(countPageAnnotations(state.document, 0), 1, 'empty active batch rollback must preserve pre-batch user annotation')
+    assert.equal(journalState(state).canUndo, true, 'pre-batch user edit must remain undoable after empty-batch rollback')
+
+    // 2. Double-rollback idempotency: rolling back an active batch twice must undo only the batch and keep pre-batch edit intact.
+    beginJournalBatch(state)
+    withOperation(state, 'In-batch annotation', () => {
+      upsertTextAnnotation(state, makeTextAnnotation('AGENT-IN-BATCH'))
+    })
+    assert.equal(countPageAnnotations(state.document, 0), 2)
+
+    const firstRollback = undoJournalOperation(state, {
+      discardRedo: true,
+      rollbackActiveBatch: true,
+    })
+    const secondRollback = undoJournalOperation(state, {
+      discardRedo: true,
+      rollbackActiveBatch: true,
+    })
+    endJournalBatch(state)
+
+    assert.equal(firstRollback.batchRolledBack, true, 'first active batch rollback must return batchRolledBack === true')
+    assert.equal(secondRollback.batchRolledBack, true, 'second active batch rollback must be idempotent and return batchRolledBack === true')
+    assert.equal(state.document.getJournal().position, 1, 'double active batch rollback must stop at journalBatchStartPosition')
+    assert.equal(countPageAnnotations(state.document, 0), 1, 'in-batch annotation must be undone while pre-batch annotation remains')
+    assert.equal(canRedoJournal(state), false, 'failed batch must not remain redoable after double rollback')
+    assert.equal(journalState(state).canUndo, true, 'pre-batch user edit must remain undoable after double rollback')
+  } finally {
+    for (const font of state.fonts.values()) {
+      destroyObject(font)
+    }
+    destroyObject(state.document)
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
 
   const unencryptedBytes = createSamplePdf()
   verifySaveUndoRedo('unencrypted', unencryptedBytes)
   verifyBatchJournalAtomicityAndRollbackRedoIsolation(unencryptedBytes)
+  verifyActiveBatchBoundaryGuardAndIdempotentRollback(unencryptedBytes)
 
   const userPassword = `user-${crypto.randomUUID()}`
   const ownerPassword = `owner-${crypto.randomUUID()}`
