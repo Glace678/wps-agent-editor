@@ -557,33 +557,39 @@ export function PresentationViewer({
     [filePath, inline.hasDraft, notes.hasDraft],
   )
 
+  const commitPendingEdits = useCallback(async (): Promise<boolean> => {
+    const inlineCommitted = await inline.commit()
+    if (!inlineCommitted) return false
+    return notes.commit()
+  }, [inline.commit, notes.commit])
+
   const canReorderSlides = !isPresenting && editDialogMode === null && !loading && !editBusy && slideCount > 1
 
   const moveSlide = useCallback(async (fromIndex: number, toIndex: number) => {
     if (isPresenting || editDialogMode !== null || loading || slideCount <= 1) return
     if (fromIndex < 0 || fromIndex >= slideCount || toIndex < 0 || toIndex >= slideCount) return
     if (fromIndex === toIndex) return
-    if (inline.hasDraft()) {
-      const committed = await inline.commit()
+    if (inline.hasDraft() || notes.hasDraft()) {
+      const committed = await commitPendingEdits()
       if (!committed) return
     } else if (editBusy) {
       return
     }
     await executeEditOperation({ type: 'moveSlide', fromIndex, toIndex })
-  }, [editBusy, editDialogMode, executeEditOperation, inline, isPresenting, loading, slideCount])
+  }, [commitPendingEdits, editBusy, editDialogMode, executeEditOperation, inline, isPresenting, loading, notes, slideCount])
 
   const addSlide = useCallback(() => {
     const targetSlideIndex = currentSlide
     void (async () => {
-      if (!(await inline.commit())) return
+      if (!(await commitPendingEdits())) return
       await executeEditOperation({ type: 'add', afterSlideIndex: targetSlideIndex })
     })()
-  }, [currentSlide, executeEditOperation, inline.commit])
+  }, [commitPendingEdits, currentSlide, executeEditOperation])
 
   const openSlideTextEditor = useCallback(() => {
     const targetSlideIndex = currentSlide
     void (async () => {
-      if (!(await inline.commit())) return
+      if (!(await commitPendingEdits())) return
       const result = await executeEditOperation({ type: 'inspect', slideIndex: targetSlideIndex })
       if (!result?.slide) return
       setEditSlideIndex(targetSlideIndex)
@@ -591,46 +597,46 @@ export function PresentationViewer({
       setEditBody(result.slide.body)
       setEditDialogMode('text')
     })()
-  }, [currentSlide, executeEditOperation, inline.commit])
+  }, [commitPendingEdits, currentSlide, executeEditOperation])
 
   const openOutlineImporter = useCallback(() => {
     const targetSlideIndex = currentSlide
     void (async () => {
-      if (!(await inline.commit())) return
+      if (!(await commitPendingEdits())) return
       setEditSlideIndex(targetSlideIndex)
       setEditTitle('')
       setEditBody('')
       setEditError('')
       setEditDialogMode('outline')
     })()
-  }, [currentSlide, inline.commit, setEditError])
+  }, [commitPendingEdits, currentSlide, setEditError])
 
   const reuseSlides = useCallback(() => {
     const targetSlideIndex = currentSlide
     void (async () => {
-      if (!(await inline.commit())) return
+      if (!(await commitPendingEdits())) return
       const selectedSource = await desktopApi.files.selectFile('presentation')
       if (!selectedSource) return
       const sourcePath = selectedSource.path
       await executeEditOperation({ type: 'reuseSlides', afterSlideIndex: targetSlideIndex, sourcePath })
     })()
-  }, [currentSlide, executeEditOperation, inline.commit])
+  }, [commitPendingEdits, currentSlide, executeEditOperation])
 
   const duplicateSlide = useCallback(() => {
     const targetSlideIndex = currentSlide
     void (async () => {
-      if (!(await inline.commit())) return
+      if (!(await commitPendingEdits())) return
       await executeEditOperation({ type: 'duplicate', slideIndex: targetSlideIndex })
     })()
-  }, [currentSlide, executeEditOperation, inline.commit])
+  }, [commitPendingEdits, currentSlide, executeEditOperation])
 
   const deleteSlide = useCallback(() => {
     const targetSlideIndex = currentSlide
     void (async () => {
-      if (!(await inline.commit())) return
+      if (!(await commitPendingEdits())) return
       await executeEditOperation({ type: 'delete', slideIndex: targetSlideIndex })
     })()
-  }, [currentSlide, executeEditOperation, inline.commit])
+  }, [commitPendingEdits, currentSlide, executeEditOperation])
 
   const submitEditDialog = useCallback(() => {
     void (async () => {
@@ -1062,7 +1068,7 @@ export function PresentationViewer({
                 aria-label={t('presentationViewer.moveSlideUp')}
                 data-testid="presentation-move-slide-up"
                 onMouseDown={(event) => {
-                  if (inline.hasDraft()) event.preventDefault()
+                  if (inline.hasDraft() || notes.hasDraft()) event.preventDefault()
                 }}
                 onClick={() => void moveSlide(currentSlide, currentSlide - 1)}
               >
@@ -1077,7 +1083,7 @@ export function PresentationViewer({
                 aria-label={t('presentationViewer.moveSlideDown')}
                 data-testid="presentation-move-slide-down"
                 onMouseDown={(event) => {
-                  if (inline.hasDraft()) event.preventDefault()
+                  if (inline.hasDraft() || notes.hasDraft()) event.preventDefault()
                 }}
                 onClick={() => void moveSlide(currentSlide, currentSlide + 1)}
               >
