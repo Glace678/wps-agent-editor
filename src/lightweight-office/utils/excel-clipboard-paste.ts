@@ -140,3 +140,43 @@ export async function readExcelClipboardForPaste(
   }
   return { html: textOnly ? '' : html, text, hasImage }
 }
+
+export interface ExcelAsyncPasteGuardSnapshot<TApi = unknown> {
+  generation: number
+  filePath: string
+  api: TApi
+}
+
+export interface ExcelAsyncPasteGuardState<TApi = unknown> {
+  getGeneration: () => number
+  getFilePath: () => string
+  getWorkbookApi: () => TApi | null
+  isReady: () => boolean
+  overlay: { isConnected: boolean }
+}
+
+export function isExcelAsyncPasteStillCurrent<TApi>(
+  snapshot: ExcelAsyncPasteGuardSnapshot<TApi>,
+  state: ExcelAsyncPasteGuardState<TApi>,
+): boolean {
+  return (
+    state.getGeneration() === snapshot.generation
+    && state.getFilePath() === snapshot.filePath
+    && state.getWorkbookApi() === snapshot.api
+    && state.isReady()
+    && state.overlay.isConnected
+  )
+}
+
+export async function runGuardedExcelAsyncPaste<TApi>(options: {
+  snapshot: ExcelAsyncPasteGuardSnapshot<TApi>
+  state: ExcelAsyncPasteGuardState<TApi>
+  readClipboard: () => Promise<ExcelClipboardPastePayload | null>
+  applyPayload: (payload: ExcelClipboardPastePayload | null) => void
+}): Promise<void> {
+  const payload = await options.readClipboard()
+  if (!isExcelAsyncPasteStillCurrent(options.snapshot, options.state)) {
+    return
+  }
+  options.applyPayload(payload)
+}

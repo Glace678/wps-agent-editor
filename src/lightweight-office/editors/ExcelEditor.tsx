@@ -92,6 +92,7 @@ import {
   EXCEL_IMAGE_PASTE_UNSUPPORTED_HINT,
   isImageOnlyClipboardData,
   readExcelClipboardForPaste,
+  runGuardedExcelAsyncPaste,
 } from '../utils/excel-clipboard-paste'
 import { ensureImeCompositionTracking, isImeComposing } from '@/lib/ime'
 import { runWithoutGlobalOfficeShortcuts } from '@/lib/office-shortcuts'
@@ -527,6 +528,9 @@ function dispatchExcelSyntheticPaste(
   payload: { html: string; text: string },
   textOnly: boolean,
 ): boolean {
+  if (!overlay.isConnected) {
+    return false
+  }
   if (typeof DataTransfer === 'undefined' || typeof ClipboardEvent === 'undefined') {
     return false
   }
@@ -1360,101 +1364,108 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     return () => onRegisterSave(null)
   }, [onRegisterSave, saveWorkbook])
 
-  useEffect(() => registerActiveEditorCommands({
-    ownsNonEditableDocument: true,
-    saveAs: () => saveWorkbook('save-as').catch((error: unknown) => {
-      if (isSaveCancelledError(error, t('errors.cancelled'))) {
-        return
-      }
-      throw error
-    }),
-    undo: () => {
+  useEffect(() => {
+    const runExcelAsyncPaste = (
+      invocation: { pasteHint?: string } | undefined,
+      textOnly: boolean,
+    ): false | Promise<void> => {
       const api = workbookRef.current
       if (!api || !readyRef.current) return false
       if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
-      api.handleUndo()
-      return true
-    },
-    redo: () => {
-      const api = workbookRef.current
-      if (!api || !readyRef.current) return false
-      if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
-      api.handleRedo()
-      return true
-    },
-    selectAll: () => {
-      const api = workbookRef.current
-      if (!api || !readyRef.current) return false
-      if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
-      if (dispatchExcelOverlayKeyChord(shellRef.current, 'a', 'KeyA')) return true
-      const activeSheet = api.getSheet?.()
-      const rows = activeSheet?.data?.length ?? 0
-      const cols = activeSheet?.data?.[0]?.length ?? 0
-      if (rows > 0 && cols > 0 && typeof api.setSelection === 'function') {
-        api.setSelection([{ row: [0, rows - 1], column: [0, cols - 1] }])
+      const overlay = shellRef.current?.querySelector<HTMLElement>('.fortune-sheet-overlay')
+      if (!overlay || !overlay.isConnected) return false
+      const capturedGen = loadGenerationRef.current
+      const capturedPath = targetIdentityRef.current.filePath
+      const capturedApi = api
+      return runGuardedExcelAsyncPaste({
+        snapshot: {
+          generation: capturedGen,
+          filePath: capturedPath,
+          api: capturedApi,
+        },
+        state: {
+          getGeneration: () => loadGenerationRef.current,
+          getFilePath: () => targetIdentityRef.current.filePath,
+          getWorkbookApi: () => workbookRef.current,
+          isReady: () => readyRef.current,
+          overlay,
+        },
+        readClipboard: () => (
+          textOnly
+            ? readExcelClipboardForPaste({ textOnly: true })
+            : readExcelClipboardForPaste()
+        ),
+        applyPayload: (payload) => {
+          if (!payload) {
+            showPasteHint(invocation?.pasteHint ?? 'Press Ctrl+V to paste')
+            return
+          }
+          const hasPasteableContent = textOnly ? Boolean(payload.text) : Boolean(payload.html || payload.text)
+          if (!hasPasteableContent) {
+            if (payload.hasImage) {
+              showPasteHint(EXCEL_IMAGE_PASTE_UNSUPPORTED_HINT)
+            }
+            return
+          }
+          if (!dispatchExcelSyntheticPaste(overlay, payload, textOnly)) {
+            showPasteHint(invocation?.pasteHint ?? 'Press Ctrl+V to paste')
+          }
+        },
+      })
+    }
+
+    return registerActiveEditorCommands({
+      ownsNonEditableDocument: true,
+      saveAs: () => saveWorkbook('save-as').catch((error: unknown) => {
+        if (isSaveCancelledError(error, t('errors.cancelled'))) {
+          return
+        }
+        throw error
+      }),
+      undo: () => {
+        const api = workbookRef.current
+        if (!api || !readyRef.current) return false
+        if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
+        api.handleUndo()
         return true
-      }
-      return false
-    },
-    copy: () => {
-      const api = workbookRef.current
-      if (!api || !readyRef.current) return false
-      if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
-      return dispatchExcelOverlayKeyChord(shellRef.current, 'c', 'KeyC')
-    },
-    cut: () => {
-      const api = workbookRef.current
-      if (!api || !readyRef.current) return false
-      if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
-      return dispatchExcelOverlayKeyChord(shellRef.current, 'x', 'KeyX')
-    },
-    paste: (invocation) => {
-      const api = workbookRef.current
-      if (!api || !readyRef.current) return false
-      if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
-      const overlay = shellRef.current?.querySelector<HTMLElement>('.fortune-sheet-overlay')
-      if (!overlay) return false
-      return (async () => {
-        const payload = await readExcelClipboardForPaste()
-        if (!payload) {
-          showPasteHint(invocation?.pasteHint ?? 'Press Ctrl+V to paste')
-          return
+      },
+      redo: () => {
+        const api = workbookRef.current
+        if (!api || !readyRef.current) return false
+        if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
+        api.handleRedo()
+        return true
+      },
+      selectAll: () => {
+        const api = workbookRef.current
+        if (!api || !readyRef.current) return false
+        if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
+        if (dispatchExcelOverlayKeyChord(shellRef.current, 'a', 'KeyA')) return true
+        const activeSheet = api.getSheet?.()
+        const rows = activeSheet?.data?.length ?? 0
+        const cols = activeSheet?.data?.[0]?.length ?? 0
+        if (rows > 0 && cols > 0 && typeof api.setSelection === 'function') {
+          api.setSelection([{ row: [0, rows - 1], column: [0, cols - 1] }])
+          return true
         }
-        if (!payload.html && !payload.text) {
-          if (payload.hasImage) {
-            showPasteHint(EXCEL_IMAGE_PASTE_UNSUPPORTED_HINT)
-          }
-          return
-        }
-        if (!dispatchExcelSyntheticPaste(overlay, payload, false)) {
-          showPasteHint(invocation?.pasteHint ?? 'Press Ctrl+V to paste')
-        }
-      })()
-    },
-    pasteTextOnly: (invocation) => {
-      const api = workbookRef.current
-      if (!api || !readyRef.current) return false
-      if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
-      const overlay = shellRef.current?.querySelector<HTMLElement>('.fortune-sheet-overlay')
-      if (!overlay) return false
-      return (async () => {
-        const payload = await readExcelClipboardForPaste({ textOnly: true })
-        if (!payload) {
-          showPasteHint(invocation?.pasteHint ?? 'Press Ctrl+V to paste')
-          return
-        }
-        if (!payload.text) {
-          if (payload.hasImage) {
-            showPasteHint(EXCEL_IMAGE_PASTE_UNSUPPORTED_HINT)
-          }
-          return
-        }
-        if (!dispatchExcelSyntheticPaste(overlay, payload, true)) {
-          showPasteHint(invocation?.pasteHint ?? 'Press Ctrl+V to paste')
-        }
-      })()
-    },
-  }), [saveWorkbook, t])
+        return false
+      },
+      copy: () => {
+        const api = workbookRef.current
+        if (!api || !readyRef.current) return false
+        if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
+        return dispatchExcelOverlayKeyChord(shellRef.current, 'c', 'KeyC')
+      },
+      cut: () => {
+        const api = workbookRef.current
+        if (!api || !readyRef.current) return false
+        if (isNonCanvasExcelEditableFocused(shellRef.current, api)) return false
+        return dispatchExcelOverlayKeyChord(shellRef.current, 'x', 'KeyX')
+      },
+      paste: (invocation) => runExcelAsyncPaste(invocation, false),
+      pasteTextOnly: (invocation) => runExcelAsyncPaste(invocation, true),
+    })
+  }, [saveWorkbook, t])
 
   useEffect(() => {
     if (!sheets) {
