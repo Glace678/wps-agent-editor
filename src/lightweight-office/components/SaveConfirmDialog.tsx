@@ -228,7 +228,7 @@ export function SaveConfirmDialog({
           <button
             type="button"
             className="flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground hover:bg-black/[0.06] hover:text-foreground dark:hover:bg-white/10 dark:hover:text-[#f5f5f5] transition-colors"
-            aria-label={cancelText}
+            aria-label={texts.cancel}
             onClick={onCancel}
             disabled={saving}
           >
