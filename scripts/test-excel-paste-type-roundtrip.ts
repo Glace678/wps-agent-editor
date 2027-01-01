@@ -432,12 +432,122 @@ async function runPureImageClipboardFeedbackRegression() {
   console.log('PASS  pure image/png clipboard emits explicit status feedback without falling back to stale copy')
 }
 
+  async function runInternalCopyTsvFallbackRegression() {
+    const table2x2Html =
+      '<table data-type="fortune-copy-action-table"><tr><td>A1</td><td>B1</td></tr><tr><td>A2</td><td>B2</td></tr></table>'
+    const multilineTableHtml =
+      '<table data-type="fortune-copy-action-table"><tr><td>Line1<br>Line2</td><td></td></tr><tr><td>Quote&quot;Cell</td><td>B2</td></tr></table>'
+
+    await withDom(async (dom) => {
+      const copyHost = dom.window.document.createElement('div')
+      copyHost.id = 'fortune-copy-content'
+      copyHost.innerHTML = table2x2Html
+      dom.window.document.body.appendChild(copyHost)
+
+      const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+      const setMockClipboard = (clipboard: unknown) => {
+        Object.defineProperty(globalThis, 'navigator', {
+          configurable: true,
+          value: clipboard === undefined ? {} : { clipboard },
+        })
+      }
+
+      try {
+        // 1. No Clipboard API permission + textOnly: true -> structured 2x2 TSV
+        setMockClipboard(undefined)
+        const fallbackTextOnly = await readExcelClipboardForPaste({ textOnly: true })
+        assert.deepEqual(
+          fallbackTextOnly,
+          { html: '', text: 'A1\tB1\nA2\tB2', hasImage: false },
+          '2x2 internal copy fallback must preserve tab and newline delimiters',
+        )
+
+        // 2. Only readText() available returning 2x2 TSV + textOnly: false -> recovers internal HTML
+        const expected2x2Html = copyHost.innerHTML
+        setMockClipboard({
+          async read() {
+            throw new Error('clipboard.read denied')
+          },
+          async readText() {
+            return 'A1\tB1\nA2\tB2'
+          },
+        })
+        const recovered2x2 = await readExcelClipboardForPaste({ textOnly: false })
+        assert.deepEqual(
+          recovered2x2,
+          { html: expected2x2Html, text: 'A1\tB1\nA2\tB2', hasImage: false },
+          'readText() fallback matching 2x2 internal copy must recover fortune-copy-action-table HTML',
+        )
+
+        // 3. Multiline (<br>), empty cell, and quote cell -> RFC 4180 quoted TSV + readText() recovery
+        copyHost.innerHTML = multilineTableHtml
+        const expectedMultilineHtml = copyHost.innerHTML
+        setMockClipboard(undefined)
+        const multilineTextOnly = await readExcelClipboardForPaste({ textOnly: true })
+        assert.deepEqual(
+          multilineTextOnly,
+          { html: '', text: '"Line1\nLine2"\t\n"Quote""Cell"\tB2', hasImage: false },
+          'multiline and quote cells must serialize as valid RFC 4180 TSV',
+        )
+
+        // Browser plain-text readText() (unquoted) matches rawCompareText and recovers HTML
+        setMockClipboard({
+          async readText() {
+            return 'Line1\nLine2\t\nQuote"Cell\tB2'
+          },
+        })
+        const recoveredMultilinePlain = await readExcelClipboardForPaste({ textOnly: false })
+        assert.equal(
+          recoveredMultilinePlain?.html,
+          expectedMultilineHtml,
+          'unquoted readText() fallback must still match and recover multiline internal HTML',
+        )
+
+        // Quoted TSV readText() also matches and recovers HTML
+        setMockClipboard({
+          async readText() {
+            return '"Line1\nLine2"\t\n"Quote""Cell"\tB2'
+          },
+        })
+        const recoveredMultilineQuoted = await readExcelClipboardForPaste({ textOnly: false })
+        assert.equal(
+          recoveredMultilineQuoted?.html,
+          expectedMultilineHtml,
+          'quoted TSV readText() fallback must also match and recover multiline internal HTML',
+        )
+
+        // 4. Negative control: external clipboard differs from internal buffer -> must NOT recover stale HTML
+        copyHost.innerHTML = table2x2Html
+        setMockClipboard({
+          async readText() {
+            return 'External'
+          },
+        })
+        const externalPayload = await readExcelClipboardForPaste({ textOnly: false })
+        assert.deepEqual(
+          externalPayload,
+          { html: '', text: 'External', hasImage: false },
+          'updated external clipboard must not recover stale internal fortune-copy-action-table HTML',
+        )
+      } finally {
+        if (prevNavigator) {
+          Object.defineProperty(globalThis, 'navigator', prevNavigator)
+        } else {
+          Reflect.deleteProperty(globalThis, 'navigator')
+        }
+      }
+    })
+
+    console.log('PASS  internal copy table serializes as TSV and recovers HTML accurately on readText fallback')
+  }
+
   console.log('PASS  TSV paste type parsing & apostrophe stripping round-trip cleanly through XLSX')
 
   await runHtmlStyleTrailingNewlineRegression()
   await runTdRuleWithoutVerticalAlignRegression()
   await runRowspanOverflowRegression()
   await runPureImageClipboardFeedbackRegression()
+  await runInternalCopyTsvFallbackRegression()
 }
 
 main().catch((err) => {
