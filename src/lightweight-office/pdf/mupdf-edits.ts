@@ -132,10 +132,20 @@ export function undoJournalOperation(
     throw new PdfWorkerError('editing-unavailable', 'PDF editing is unavailable')
   }
   let batchRolledBack = false
-  if (options?.rollbackActiveBatch && state.journalBatchOperationOpen) {
-    state.document.endOperation()
-    state.journalBatchOperationOpen = false
-    batchRolledBack = true
+  if (options?.rollbackActiveBatch === true) {
+    if (state.journalBatchOperationOpen) {
+      state.document.endOperation()
+      state.journalBatchOperationOpen = false
+      batchRolledBack = true
+    } else if ((state.journalCheckpointDeferDepth ?? 0) > 0) {
+      const currentPosition = typeof state.document.getJournal === 'function'
+        ? state.document.getJournal().position
+        : 0
+      const batchStartPosition = state.journalBatchStartPosition ?? 0
+      if (currentPosition <= batchStartPosition) {
+        return { batchRolledBack: true }
+      }
+    }
   }
   if (!state.document.canUndo()) {
     throw new PdfWorkerError('nothing-to-undo', 'There are no edits to undo')
