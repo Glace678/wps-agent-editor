@@ -561,6 +561,8 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('function formatSheetNameForFormula(name)')
       && content.includes('function rewriteFormulaSheetName(formula, oldName, newName)')
       && content.includes('function renameSheetReferences(ctx, oldName, newName)')
+      && content.includes('function isInvalidSheetName(name)')
+      && content.includes('function hasDuplicateSheetName(ctx, candidateName, targetSheetId, targetIndex)')
       && content.includes('function syncCseArrayFormula(cell, rewriteFn)')
       && content.includes('function rewriteSheetConditionalFormatReferences(ctx, rewriteFn)')
       && content.includes('skipRecalcForCseArray: true')

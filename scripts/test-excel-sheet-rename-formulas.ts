@@ -719,6 +719,114 @@ async function testCseArrayAndConditionalFormatOnSheetRename(): Promise<void> {
   )
 }
 
+async function testCaseInsensitiveSheetNameUniqueness(): Promise<void> {
+  const wb = new ExcelJS.Workbook()
+  const ws1 = wb.addWorksheet('Sheet1')
+  ws1.getCell('A1').value = 100
+  ws1.getCell('B1').value = 0.08
+  ws1.getCell('D1').value = { formula: 'Sheet2!A1*10', result: 250 }
+
+  const ws2 = wb.addWorksheet('Sheet2')
+  ws2.getCell('A1').value = 25
+  ws2.getCell('B1').value = { formula: 'Sheet1!A1*TaxRate', result: 8 }
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const rawZip = await JSZip.loadAsync(rawBuf)
+  const rawWbXml = await rawZip.file('xl/workbook.xml')!.async('string')
+  rawZip.file(
+    'xl/workbook.xml',
+    rawWbXml.replace(
+      '</sheets>',
+      '</sheets><definedNames><definedName name="TaxRate">Sheet1!$B$1</definedName></definedNames>',
+    ),
+  )
+  const fixtureBuf = asArrayBuffer(await rawZip.generateAsync({ type: 'arraybuffer' }))
+
+  const imported = await xlsxBufferToSheetsWithMetadata(fixtureBuf)
+  const ctx = mountWorkbook(imported.sheets)
+  const sheet1 = ctx.luckysheetfile[0]
+  const sheet2 = ctx.luckysheetfile[1]
+  assert.equal(sheet1.name, 'Sheet1')
+  assert.equal(sheet2.name, 'Sheet2')
+
+  // 1. Programmatic api.setSheetName rejects cross-sheet case-insensitive & whitespace collisions
+  for (const collidingName of ['sheet1', 'SHEET1', ' sheet1 ']) {
+    assert.throws(
+      () => {
+        api.setSheetName(ctx, collidingName, { id: sheet2.id })
+      },
+      /Duplicate sheet name/,
+      `api.setSheetName must reject case-insensitive collision: ${JSON.stringify(collidingName)}`,
+    )
+  }
+  for (const invalidName of ['', '   ', 'A'.repeat(32), 'Bad:Name', "'Quoted'"]) {
+    assert.throws(
+      () => {
+        api.setSheetName(ctx, invalidName, { id: sheet2.id })
+      },
+      `api.setSheetName must reject invalid sheet name: ${JSON.stringify(invalidName)}`,
+    )
+  }
+  assert.throws(() => {
+    api.setSheetName(ctx, null as unknown as string, { id: sheet2.id })
+  }, 'api.setSheetName must reject non-string sheet name')
+
+  assert.equal(sheet2.name, 'Sheet2')
+  assert.equal(sheet1.data![0][3]?.f, '=Sheet2!A1*10')
+  assert.equal(evalFormula(ctx, sheet1.data![0][3]!.f!, sheet1.id!), 250)
+
+  // 2. UI editSheetName rejects cross-sheet case-insensitive & whitespace collisions without mutating state
+  ctx.currentSheetId = sheet2.id!
+  for (const collidingName of ['sheet1', 'SHEET1', ' sheet1 ']) {
+    const editable = makeEditable('Sheet2', collidingName)
+    editSheetName(ctx, editable)
+    assert.equal(sheet2.name, 'Sheet2', `editSheetName must reject collision ${JSON.stringify(collidingName)}`)
+    assert.equal(editable.innerText, 'Sheet2', 'editSheetName must restore editable.innerText on collision')
+  }
+  const blankEditable = makeEditable('Sheet2', '   ')
+  assert.throws(() => {
+    editSheetName(ctx, blankEditable)
+  }, 'editSheetName must reject whitespace-only sheet name')
+  assert.equal(blankEditable.innerText, 'Sheet2')
+
+  assert.equal(sheet1.data![0][3]?.f, '=Sheet2!A1*10')
+  assert.equal(evalFormula(ctx, sheet1.data![0][3]!.f!, sheet1.id!), 250)
+
+  const exportedAfterReject = await sheetsToXlsxBuffer(ctx.luckysheetfile)
+  const rejectedZip = await JSZip.loadAsync(exportedAfterReject)
+  const rejectedWbXml = await rejectedZip.file('xl/workbook.xml')!.async('string')
+  assert.doesNotMatch(rejectedWbXml, /sheet1 2/i, 'rejected collisions must not produce deduplicated sheet1 2')
+  assert.match(rejectedWbXml, /<definedName name="TaxRate">Sheet1!\$B\$1<\/definedName>/)
+
+  // 3. Same-sheet case-only rename (Sheet1 -> sheet1 via api.setSheetName) succeeds cleanly
+  api.setSheetName(ctx, 'sheet1', { id: sheet1.id })
+  assert.equal(sheet1.name, 'sheet1')
+  assert.equal(sheet1.data![0][3]?.f, '=Sheet2!A1*10')
+  assert.equal(evalFormula(ctx, sheet1.data![0][3]!.f!, sheet1.id!), 250)
+  assert.equal(sheet2.data![0][1]?.f, '=sheet1!A1*TaxRate')
+  assert.equal(evalFormula(ctx, sheet2.data![0][1]!.f!, sheet2.id!), 8)
+
+  const exportedAfterApiCaseRename = await sheetsToXlsxBuffer(ctx.luckysheetfile)
+  const apiCaseZip = await JSZip.loadAsync(exportedAfterApiCaseRename)
+  const apiCaseWbXml = await apiCaseZip.file('xl/workbook.xml')!.async('string')
+  assert.doesNotMatch(apiCaseWbXml, /sheet1 2/i)
+  assert.match(apiCaseWbXml, /name="sheet1"/)
+  assert.match(apiCaseWbXml, /<definedName name="TaxRate">sheet1!\$B\$1<\/definedName>/)
+
+  // 4. Same-sheet case-only rename (sheet1 -> Sheet1 via editSheetName) succeeds cleanly
+  ctx.currentSheetId = sheet1.id!
+  editSheetName(ctx, makeEditable('sheet1', 'Sheet1'))
+  assert.equal(sheet1.name, 'Sheet1')
+  assert.equal(sheet2.data![0][1]?.f, '=Sheet1!A1*TaxRate')
+  assert.equal(evalFormula(ctx, sheet2.data![0][1]!.f!, sheet2.id!), 8)
+
+  const exportedAfterUiCaseRename = await sheetsToXlsxBuffer(ctx.luckysheetfile)
+  const uiCaseZip = await JSZip.loadAsync(exportedAfterUiCaseRename)
+  const uiCaseWbXml = await uiCaseZip.file('xl/workbook.xml')!.async('string')
+  assert.doesNotMatch(uiCaseWbXml, /sheet1 2/i)
+  assert.match(uiCaseWbXml, /<definedName name="TaxRate">Sheet1!\$B\$1<\/definedName>/)
+}
+
 async function run(): Promise<void> {
   // 1. UI path: editSheetName
   const uiCtx = mountWorkbook(createWorkbookFixture())
@@ -769,11 +877,12 @@ async function run(): Promise<void> {
   api.setSheetName(apiCtx, "O'Brien", { id: 'sheet-my-data' })
   assertSummaryAfterPrimaryRenames(apiCtx)
 
-  // 3. Probe P3 (undo/redo cache rebuild), Probe P5 (3D refs), Probe P4 (copySheet), and CSE/CF sheet rename
+  // 3. Probe P3 (undo/redo cache rebuild), Probe P5 (3D refs), Probe P4 (copySheet), CSE/CF sheet rename, and case-insensitive uniqueness
   runProbeP3UndoRedoFormulaCache()
   await runProbeP5ThreeDSheetRefs()
   await testCopySheetCalcChainAndLocalDefinedNames()
   await testCseArrayAndConditionalFormatOnSheetRename()
+  await testCaseInsensitiveSheetNameUniqueness()
 
   // 4. Verify both ESM and CJS @fortune-sheet/core and @fortune-sheet/react bundles contain the patched helpers
   for (const distFile of ['index.esm.js', 'index.js']) {
@@ -784,6 +893,8 @@ async function run(): Promise<void> {
     assert.ok(source.includes('function rewriteFormulaSheetNames(formula, renamedSheets, options)'), `${distFile} must include rewriteFormulaSheetNames`)
     assert.ok(source.includes('function rewriteFormulaSheetName(formula, oldName, newName)'), `${distFile} must include rewriteFormulaSheetName`)
     assert.ok(source.includes('function renameSheetReferences(ctx, oldName, newName)'), `${distFile} must include renameSheetReferences`)
+    assert.ok(source.includes('function isInvalidSheetName(name)'), `${distFile} must include isInvalidSheetName`)
+    assert.ok(source.includes('function hasDuplicateSheetName(ctx, candidateName, targetSheetId, targetIndex)'), `${distFile} must include hasDuplicateSheetName`)
     assert.ok(source.includes('function syncCseArrayFormula(cell, rewriteFn)'), `${distFile} must include syncCseArrayFormula`)
     assert.ok(source.includes('function rewriteSheetConditionalFormatReferences(ctx, rewriteFn)'), `${distFile} must include rewriteSheetConditionalFormatReferences`)
     assert.ok(source.includes('skipRecalcForCseArray: true'), `${distFile} must pass skipRecalcForCseArray in renameSheetReferences`)
