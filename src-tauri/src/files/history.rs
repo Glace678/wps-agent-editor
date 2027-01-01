@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
@@ -7,6 +7,7 @@ use std::{
 };
 
 use sha1::{Digest, Sha1};
+use uuid::Uuid;
 
 use crate::{
     error::{AppError, AppResult},
@@ -390,32 +391,18 @@ impl HistoryStore {
         path: &Path,
         data: &[u8],
     ) -> AppResult<(Option<String>, Option<String>)> {
-        let mut snapshot_version_id: Option<String> = None;
-        let history_warning = match self.prepare_snapshot(path, true) {
+        let mut prepared_snapshot: Option<PreparedSnapshot> = None;
+        let mut reused_snapshot_id: Option<String> = None;
+        let mut history_warning = match self.prepare_snapshot(path, true) {
             Ok(Some(prepared)) => {
-                let id = prepared.entry.id.clone();
-                match self.commit_snapshot(prepared, CommitIndexFailurePolicy::RemoveOrphan) {
-                    Ok(()) => {
-                        snapshot_version_id = Some(id);
-                        None
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "Failed to commit forced pre-write snapshot for {}: {error}",
-                            path.display()
-                        );
-                        Some(format!(
-                            "Local version history could not be saved: {}",
-                            error.message
-                        ))
-                    }
-                }
+                prepared_snapshot = Some(prepared);
+                None
             }
             Ok(None) => {
                 // Content is identical to the latest existing snapshot; reuse its ID as rollback token.
                 let directory = self.directory_for(path);
                 if let Ok(entries) = self.read_index(&directory) {
-                    snapshot_version_id = entries
+                    reused_snapshot_id = entries
                         .first()
                         .filter(|entry| directory.join(&entry.id).is_file())
                         .map(|entry| entry.id.clone());
@@ -433,8 +420,33 @@ impl HistoryStore {
                 ))
             }
         };
-        // Primary commit point: atomic write to disk.
-        write_atomic(path, data)?;
+        // Primary commit point: atomic write to disk. Discard the staged snapshot
+        // on failure so `index.json` is never mutated and old versions are never pruned.
+        if let Err(error) = write_atomic(path, data) {
+            if let Some(prepared) = prepared_snapshot {
+                prepared.discard();
+            }
+            return Err(error);
+        }
+        let snapshot_version_id = if let Some(prepared) = prepared_snapshot {
+            let id = prepared.entry.id.clone();
+            match self.commit_snapshot(prepared, CommitIndexFailurePolicy::RemoveOrphan) {
+                Ok(()) => Some(id),
+                Err(error) => {
+                    log::warn!(
+                        "Failed to commit forced pre-write snapshot for {}: {error}",
+                        path.display()
+                    );
+                    history_warning = Some(format!(
+                        "Local version history could not be saved: {}",
+                        error.message
+                    ));
+                    None
+                }
+            }
+        } else {
+            reused_snapshot_id
+        };
         Ok((snapshot_version_id, history_warning))
     }
 
@@ -461,8 +473,10 @@ impl HistoryStore {
                 notice.path.clone(),
             )
         });
-        let history_warning = match self.snapshot_unlocked(path, false) {
-            Ok(_) => {
+        let mut prepared_snapshot: Option<PreparedSnapshot> = None;
+        let mut history_warning = match self.prepare_snapshot(path, false) {
+            Ok(prepared) => {
+                prepared_snapshot = prepared;
                 let guard = self.notices.lock();
                 guard
                     .last()
@@ -500,7 +514,28 @@ impl HistoryStore {
                 ))
             }
         };
-        write_atomic(path, data)?;
+        // Primary commit point: atomic write to disk. Discard the staged snapshot
+        // on failure so `index.json` is never mutated and old versions are never pruned.
+        if let Err(error) = write_atomic(path, data) {
+            if let Some(prepared) = prepared_snapshot {
+                prepared.discard();
+            }
+            return Err(error);
+        }
+        if let Some(prepared) = prepared_snapshot {
+            if let Err(error) =
+                self.commit_snapshot(prepared, CommitIndexFailurePolicy::RemoveOrphan)
+            {
+                log::warn!(
+                    "Failed to commit pre-write history snapshot for {}: {error}",
+                    path.display()
+                );
+                history_warning = Some(format!(
+                    "Local version history could not be saved: {}",
+                    error.message
+                ));
+            }
+        }
         Ok(history_warning)
     }
 
@@ -634,20 +669,49 @@ impl HistoryStore {
         if old_directory == new_directory {
             return Ok(());
         }
-        if new_directory.exists() {
-            match std::fs::remove_dir_all(&new_directory) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
         if !old_directory.exists() {
             return Ok(());
         }
         if let Some(parent) = new_directory.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::rename(&old_directory, &new_directory)?;
+        let backup_directory = if new_directory.exists() {
+            let backup_name = format!(
+                ".{}.move-bak-{}",
+                new_directory
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("history"),
+                Uuid::new_v4()
+            );
+            let backup = new_directory.with_file_name(backup_name);
+            std::fs::rename(&new_directory, &backup)?;
+            Some(backup)
+        } else {
+            None
+        };
+        if let Err(error) = move_directory_with_exdev_fallback(&old_directory, &new_directory) {
+            if let Some(backup) = backup_directory {
+                if let Err(rollback_error) = std::fs::rename(&backup, &new_directory) {
+                    log::warn!(
+                        "failed to roll back history backup {} to {}: {rollback_error}",
+                        backup.display(),
+                        new_directory.display()
+                    );
+                }
+            }
+            return Err(error.into());
+        }
+        if let Some(backup) = backup_directory {
+            if let Err(cleanup_error) = std::fs::remove_dir_all(&backup) {
+                if cleanup_error.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!(
+                        "failed to remove temporary history move backup {}: {cleanup_error}",
+                        backup.display()
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -783,6 +847,10 @@ impl HistoryStore {
                 );
             }
         }
+        // While holding `self.lock`, sweep any crash-orphaned snapshot files
+        // not referenced by the committed `index.json` (preserving `new_id`,
+        // all other indexed entries, and index metadata files).
+        sweep_orphaned_snapshots(&prepared.directory, &prepared.index);
         Ok(())
     }
 
@@ -910,6 +978,112 @@ fn valid_version_id(value: &str) -> bool {
                         .all(|character| character.is_ascii_alphanumeric())
             })
             .unwrap_or(true)
+}
+
+fn is_cross_device_error(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::EXDEV)
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_NOT_SAME_DEVICE: i32 = 17;
+        error.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+fn copy_dir_recursive(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(destination)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let source_path = entry.path();
+        let dest_path = destination.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&source_path, &dest_path)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&source_path, &dest_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn move_directory_with_exdev_fallback(source: &Path, destination: &Path) -> std::io::Result<()> {
+    match std::fs::rename(source, destination) {
+        Ok(()) => Ok(()),
+        Err(error) if is_cross_device_error(&error) => {
+            let stage_name = format!(
+                ".{}.move-stage-{}",
+                destination
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("history"),
+                Uuid::new_v4()
+            );
+            let stage_dir = destination.with_file_name(stage_name);
+            if let Err(copy_error) = copy_dir_recursive(source, &stage_dir) {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return Err(copy_error);
+            }
+            if let Err(rename_error) = std::fs::rename(&stage_dir, destination) {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return Err(rename_error);
+            }
+            if let Err(remove_error) = std::fs::remove_dir_all(source) {
+                if remove_error.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!(
+                        "failed to remove source history directory {} after cross-device copy: {remove_error}",
+                        source.display()
+                    );
+                }
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn sweep_orphaned_snapshots(directory: &Path, indexed: &[HistoryIndexEntry]) {
+    let indexed_ids: HashSet<&str> = indexed.iter().map(|entry| entry.id.as_str()).collect();
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            log::warn!(
+                "failed to scan history directory {} for orphaned snapshots: {error}",
+                directory.display()
+            );
+            return;
+        }
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !valid_version_id(name) || indexed_ids.contains(name) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|file_type| file_type.is_file()) {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_file(entry.path()) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(
+                    "failed to remove orphaned history snapshot {} in {}: {error}",
+                    name,
+                    directory.display()
+                );
+            }
+        }
+    }
 }
 
 fn now_ms() -> u64 {
@@ -1321,11 +1495,19 @@ mod tests {
             "new path must receive old path's history instead of stale target history"
         );
 
-        // Moving a path without history onto a path with stale history must also clear stale data.
+        // Moving a path without history onto a path with existing history must preserve target history.
         let no_history_doc = temp.path().join("fresh.txt");
         store.move_history(&no_history_doc, &new_doc).await.unwrap();
-        assert!(!new_dir.exists());
-        assert!(store.list(&new_doc).await.unwrap().is_empty());
+        assert!(
+            new_dir.exists(),
+            "missing source history must preserve existing target history directory"
+        );
+        let preserved_versions = store.list(&new_doc).await.unwrap();
+        assert_eq!(preserved_versions.len(), 1);
+        assert_eq!(
+            std::fs::read(new_dir.join(&preserved_versions[0].id)).unwrap(),
+            b"old-doc-v1",
+        );
     }
 
     #[tokio::test]
@@ -1805,6 +1987,201 @@ mod tests {
         assert_eq!(
             std::fs::read(store.directory_for(&document).join(&versions[0].id)).unwrap(),
             b"before owned save"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_with_snapshot_failure_at_max_versions_preserves_oldest_snapshot_and_cleans_staged(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() == 0 } {
+            return;
+        }
+
+        struct RestoreDirMode {
+            dir: PathBuf,
+        }
+        impl Drop for RestoreDirMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let doc_dir = temp.path().join("docs");
+        std::fs::create_dir_all(&doc_dir).unwrap();
+        let document = doc_dir.join("full-history.txt");
+        let store = HistoryStore::new(temp.path().join("history"));
+
+        for idx in 0..MAX_VERSIONS {
+            std::fs::write(&document, format!("version-{idx}")).unwrap();
+            assert!(store.snapshot(&document, true).await.unwrap());
+        }
+        std::fs::write(&document, "current-before-failed-save").unwrap();
+
+        // Backdate the latest index entry so non-forced `write_with_snapshot`
+        // actually stages a pre-write snapshot instead of skipping due to
+        // `MIN_SNAPSHOT_INTERVAL_MS`.
+        let history_dir = store.directory_for(&document);
+        let mut entries = store.read_index(&history_dir).unwrap();
+        entries[0].saved_at = entries[0]
+            .saved_at
+            .saturating_sub(MIN_SNAPSHOT_INTERVAL_MS + 1_000);
+        store.write_index(&history_dir, &entries).unwrap();
+
+        let versions_before = store.list(&document).await.unwrap();
+        assert_eq!(versions_before.len(), MAX_VERSIONS);
+        let oldest = versions_before.last().unwrap().clone();
+        let oldest_path = history_dir.join(&oldest.id);
+        assert!(oldest_path.exists());
+        let history_file_count_before = std::fs::read_dir(&history_dir).unwrap().count();
+
+        std::fs::set_permissions(&doc_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mode_guard = RestoreDirMode {
+            dir: doc_dir.clone(),
+        };
+
+        let result = store.write_with_snapshot(&document, b"new-unsaved").await;
+        drop(mode_guard);
+
+        assert!(
+            result.is_err(),
+            "write_with_snapshot must propagate write_atomic failure"
+        );
+        assert!(
+            oldest_path.exists(),
+            "failed write_with_snapshot must not prune the oldest snapshot"
+        );
+        let versions_after = store.list(&document).await.unwrap();
+        assert_eq!(versions_after.len(), MAX_VERSIONS);
+        assert!(
+            versions_after.iter().any(|entry| entry.id == oldest.id),
+            "failed write_with_snapshot must keep oldest version in index.json"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&document).unwrap(),
+            "current-before-failed-save"
+        );
+        let history_file_count_after = std::fs::read_dir(&history_dir).unwrap().count();
+        assert_eq!(
+            history_file_count_after, history_file_count_before,
+            "failed write_with_snapshot must discard staged snapshot file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_with_forced_snapshot_failure_at_max_versions_preserves_oldest_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() == 0 } {
+            return;
+        }
+
+        struct RestoreDirMode {
+            dir: PathBuf,
+        }
+        impl Drop for RestoreDirMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let doc_dir = temp.path().join("docs");
+        std::fs::create_dir_all(&doc_dir).unwrap();
+        let document = doc_dir.join("forced-full-history.txt");
+        let store = HistoryStore::new(temp.path().join("history"));
+
+        for idx in 0..MAX_VERSIONS {
+            std::fs::write(&document, format!("forced-version-{idx}")).unwrap();
+            assert!(store.snapshot(&document, true).await.unwrap());
+        }
+        std::fs::write(&document, "current-before-failed-forced-save").unwrap();
+
+        let versions_before = store.list(&document).await.unwrap();
+        assert_eq!(versions_before.len(), MAX_VERSIONS);
+        let oldest = versions_before.last().unwrap().clone();
+        let history_dir = store.directory_for(&document);
+        let oldest_path = history_dir.join(&oldest.id);
+        assert!(oldest_path.exists());
+        let history_file_count_before = std::fs::read_dir(&history_dir).unwrap().count();
+
+        std::fs::set_permissions(&doc_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mode_guard = RestoreDirMode {
+            dir: doc_dir.clone(),
+        };
+
+        let result = store
+            .write_with_forced_snapshot_owned(&document, b"forced-new-unsaved".to_vec())
+            .await;
+        drop(mode_guard);
+
+        assert!(
+            result.is_err(),
+            "write_with_forced_snapshot_owned must propagate write_atomic failure"
+        );
+        assert!(
+            oldest_path.exists(),
+            "failed forced write must not prune the oldest snapshot"
+        );
+        let versions_after = store.list(&document).await.unwrap();
+        assert_eq!(versions_after.len(), MAX_VERSIONS);
+        assert!(
+            versions_after.iter().any(|entry| entry.id == oldest.id),
+            "failed forced write must keep oldest version in index.json"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&document).unwrap(),
+            "current-before-failed-forced-save"
+        );
+        let history_file_count_after = std::fs::read_dir(&history_dir).unwrap().count();
+        assert_eq!(
+            history_file_count_after, history_file_count_before,
+            "failed forced write must discard staged snapshot file"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_snapshot_sweeps_unindexed_orphan_snapshots_while_preserving_indexed_and_metadata(
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let document = temp.path().join("orphan-cleanup.txt");
+        let store = HistoryStore::new(temp.path().join("history"));
+
+        std::fs::write(&document, b"version-1").unwrap();
+        assert!(store.snapshot(&document, true).await.unwrap());
+        let history_dir = store.directory_for(&document);
+        let first_id = store.list(&document).await.unwrap().remove(0).id;
+
+        // Simulate a crash-orphaned snapshot file and an index metadata backup.
+        let orphan_path = history_dir.join("1600000000000.txt");
+        std::fs::write(&orphan_path, b"stale-crash-orphan").unwrap();
+        let backup_meta_path = history_dir.join("index.json.bak");
+        std::fs::write(&backup_meta_path, b"{}").unwrap();
+
+        std::fs::write(&document, b"version-2").unwrap();
+        assert!(store.snapshot(&document, true).await.unwrap());
+
+        assert!(
+            !orphan_path.exists(),
+            "unindexed orphan snapshot must be swept during commit_snapshot"
+        );
+        assert!(
+            backup_meta_path.exists(),
+            "index metadata files must not be removed by orphan sweep"
+        );
+        assert!(
+            history_dir.join(&first_id).exists(),
+            "previously indexed snapshot must be preserved"
+        );
+        let versions = store.list(&document).await.unwrap();
+        assert_eq!(versions.len(), 2);
+        assert!(
+            history_dir.join(&versions[0].id).exists(),
+            "newly committed snapshot must be preserved"
         );
     }
 }
