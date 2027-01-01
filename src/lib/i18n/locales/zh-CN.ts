@@ -615,6 +615,8 @@ export const zhCN = {
     environmentVariables: '环境变量：{variables}',
     localNoApiKey: '本地 Ollama 无需 API Key',
     configured: '已配置',
+    authLoadFailed: '无法加载模型服务商凭据状态，已保留当前启用配置。',
+    retry: '重试',
   },
   shortcutSettings: {
     categoryFile: '文件',

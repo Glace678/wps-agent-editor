@@ -8,7 +8,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react'
 import { createPortal } from 'react-dom'
-import { Key } from 'lucide-react'
+import { AlertCircle, Key } from 'lucide-react'
 import type {
   AuthStatus,
   CustomProviderConfig,
@@ -19,6 +19,7 @@ import type {
 import { orderProvidersForSettings } from '@/lib/provider-order'
 import { createProviderSearchIndex, searchProviderIndex } from '@/lib/provider-search'
 import { Button } from '@/components/ui/button'
+import { LiveFeedback } from '@/components/ui/live-feedback'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { useModalDialog } from '@/lib/use-modal-dialog'
 import {
@@ -139,12 +140,15 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
   const [isCustomModelMenuOpen, setIsCustomModelMenuOpen] = useState(false)
   const [isSavingKey, setIsSavingKey] = useState(false)
   const [apiKeyError, setApiKeyError] = useState('')
+  const [authLoadFailed, setAuthLoadFailed] = useState(false)
+  const [isRetryingAuth, setIsRetryingAuth] = useState(false)
   const [isResettingBaseURL, setIsResettingBaseURL] = useState(false)
   const [isCreatingCustom, setIsCreatingCustom] = useState(false)
   const listPanelRef = useRef<HTMLDivElement>(null)
   const listContentRef = useRef<HTMLDivElement>(null)
   const listWidthRef = useRef(DEFAULT_LIST_WIDTH)
   const customConnectionTestRef = useRef(0)
+  const loadRequestIdRef = useRef(0)
   const isMountedRef = useRef(true)
   const activeResizeCleanupRef = useRef<(() => void) | null>(null)
   const [listWidth, setListWidth] = useState(DEFAULT_LIST_WIDTH)
@@ -233,21 +237,55 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
   }, [])
 
   const load = useCallback(async (forceRefresh = false): Promise<ProviderDefinition[]> => {
-    const [list, statuses] = await Promise.all([
+    const requestId = loadRequestIdRef.current + 1
+    loadRequestIdRef.current = requestId
+
+    const [listResult, authResult] = await Promise.allSettled([
       desktopApi.providers.list(forceRefresh),
-      desktopApi.providers.auth.getAll().catch(() => ({} as Record<string, AuthStatus>)),
+      desktopApi.providers.auth.getAll(),
     ])
-    setProviders(list)
-    setAuthStatus(statuses)
-    setEnabledProviderId((current) => {
-      if (!current) return null
-      const status = statuses[current]
-      if (status?.configured && status.type === 'api') return current
-      persistEnabledProviderId(null)
-      return null
-    })
-    return list
+
+    if (!isMountedRef.current || requestId !== loadRequestIdRef.current) {
+      return listResult.status === 'fulfilled' ? listResult.value : []
+    }
+
+    if (listResult.status === 'fulfilled') {
+      setProviders(listResult.value)
+    }
+
+    if (authResult.status === 'fulfilled') {
+      const statuses = authResult.value
+      setAuthLoadFailed(false)
+      setAuthStatus(statuses)
+      setEnabledProviderId((current) => {
+        if (!current) return null
+        const status = statuses[current]
+        if (status?.configured && status.type === 'api') return current
+        persistEnabledProviderId(null)
+        return null
+      })
+    } else {
+      setAuthLoadFailed(true)
+    }
+
+    if (listResult.status === 'rejected') {
+      throw listResult.reason
+    }
+
+    return listResult.value
   }, [])
+
+  const handleRetryAuthLoad = useCallback(async () => {
+    if (isRetryingAuth) return
+    setIsRetryingAuth(true)
+    try {
+      await load()
+    } catch {
+      // Provider list failure does not clear the auth error banner; authLoadFailed tracks auth state.
+    } finally {
+      if (isMountedRef.current) setIsRetryingAuth(false)
+    }
+  }, [isRetryingAuth, load])
 
   useEffect(() => {
     let cancelled = false
@@ -255,7 +293,7 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
       .then(async (initialList) => {
         if (cancelled) return
         const refreshedList = await desktopApi.providers.list(true)
-        if (!cancelled && !areProviderListsEqual(initialList, refreshedList)) {
+        if (!cancelled && isMountedRef.current && !areProviderListsEqual(initialList, refreshedList)) {
           setProviders((current) => (areProviderListsEqual(current, refreshedList) ? current : refreshedList))
         }
       })
@@ -606,6 +644,30 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
           </div>
           <Button variant="outline" size="sm" onClick={onClose}>{t('providerSettings.close')}</Button>
         </div>
+
+        {authLoadFailed && (
+          <LiveFeedback
+            variant="error"
+            data-testid="provider-auth-load-error"
+            className="flex items-center justify-between gap-3 border-b border-destructive/20 bg-destructive/10 px-4 py-2 text-xs text-destructive"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{t('providerSettings.authLoadFailed')}</span>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="provider-auth-retry"
+              className="h-7 shrink-0 border-destructive/30 px-2.5 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+              disabled={isRetryingAuth}
+              onClick={() => void handleRetryAuthLoad()}
+            >
+              {t('providerSettings.retry')}
+            </Button>
+          </LiveFeedback>
+        )}
 
         <div className="flex flex-1 overflow-hidden">
           <ProviderListPanel

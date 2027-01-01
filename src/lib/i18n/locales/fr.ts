@@ -615,6 +615,8 @@ export const fr = {
     environmentVariables: 'Variables d’environnement : {variables}',
     localNoApiKey: 'Ollama local ne nécessite pas de clé API',
     configured: 'Configuré',
+    authLoadFailed: 'Impossible de charger l’état des identifiants des fournisseurs. Le fournisseur activé a été conservé.',
+    retry: 'Réessayer',
   },
   shortcutSettings: {
     categoryFile: 'Fichier',

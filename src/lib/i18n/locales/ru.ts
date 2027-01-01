@@ -615,6 +615,8 @@ export const ru = {
     environmentVariables: 'Переменные среды: {variables}',
     localNoApiKey: 'Для локального Ollama API-ключ не требуется',
     configured: 'Настроено',
+    authLoadFailed: 'Не удалось загрузить статус учётных данных провайдеров. Текущий включённый провайдер сохранён.',
+    retry: 'Повторить',
   },
   shortcutSettings: {
     categoryFile: 'Файл',

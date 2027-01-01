@@ -1319,7 +1319,11 @@ fn normalize_requested(path: &Path) -> AppResult<PathBuf> {
                     app_error(codes::ACCESS_DENIED, "Dangling symlinks are not allowed")
                 });
             }
-            return std::fs::canonicalize(path).map_err(|error| io_error("resolve", path, error));
+            match std::fs::canonicalize(path) {
+                Ok(canonical) => return Ok(canonical),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error("resolve", path, error)),
+            }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(io_error("resolve", path, error)),

@@ -615,6 +615,8 @@ export const es = {
     environmentVariables: 'Variables de entorno: {variables}',
     localNoApiKey: 'Ollama local no requiere una clave API',
     configured: 'Configurado',
+    authLoadFailed: 'No se pudo cargar el estado de credenciales de los proveedores. Se conservó el proveedor habilitado.',
+    retry: 'Reintentar',
   },
   shortcutSettings: {
     categoryFile: 'Archivo',

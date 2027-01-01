@@ -613,6 +613,8 @@ export const en = {
     environmentVariables: 'Environment variables: {variables}',
     localNoApiKey: 'Local Ollama does not require an API key',
     configured: 'Configured',
+    authLoadFailed: 'Could not load provider credential status. Your enabled provider setting was preserved.',
+    retry: 'Retry',
   },
   shortcutSettings: {
     categoryFile: 'File',
