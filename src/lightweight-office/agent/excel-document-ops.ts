@@ -665,6 +665,37 @@ function parsePositiveOneBasedIndex(raw: number | undefined, maxLimit: number): 
   return zeroBased
 }
 
+interface SearchDisplayColumnSelection {
+  displayCols: number[]
+  remainingMatchedCols: number[]
+}
+
+function selectSearchDisplayColumns(
+  allSortedCols: number[],
+  matchedCols: number[],
+  colLimit: number,
+): SearchDisplayColumnSelection {
+  if (matchedCols.length > colLimit) {
+    return {
+      displayCols: matchedCols.slice(0, colLimit),
+      remainingMatchedCols: matchedCols.slice(colLimit),
+    }
+  }
+  const selectedColSet = new Set<number>(matchedCols)
+  for (const col of allSortedCols) {
+    if (selectedColSet.size >= colLimit) {
+      break
+    }
+    if (!selectedColSet.has(col)) {
+      selectedColSet.add(col)
+    }
+  }
+  return {
+    displayCols: [...selectedColSet].sort((a, b) => a - b),
+    remainingMatchedCols: [],
+  }
+}
+
 export interface ReadExcelDocumentOptions {
   mode?: 'outline' | 'slice' | 'search'
   sheet?: string
@@ -958,11 +989,14 @@ export function readExcelDocument(
     }
   }
 
+  const searchNeedle = options?.search?.trim().toLowerCase() ?? ''
+  const isSearchMode = searchNeedle.length > 0
+
   const sliceWindow: CellWindow = {
     startRow: reqStartRow,
     endRow: reqEndRow,
     startCol: reqStartCol,
-    endCol: effectiveEndCol,
+    endCol: isSearchMode ? reqEndCol : effectiveEndCol,
   }
 
   let targetCells: SheetCellEntry[]
@@ -991,32 +1025,50 @@ export function readExcelDocument(
     rowMap.set(cell.c, cell.v)
   }
 
-  const sortedCols = [...usedColsSet].sort((a, b) => a - b)
-  let sortedRows = [...rowsMap.keys()].sort((a, b) => a - b)
+  const allSortedCols = [...usedColsSet].sort((a, b) => a - b)
+  const allSortedRows = [...rowsMap.keys()].sort((a, b) => a - b)
 
-  const searchNeedle = options?.search?.trim().toLowerCase()
-  if (searchNeedle && sortedRows.length > 0) {
-    const headerRow = sortedRows[0]
-    const preserveHeader = !hasExplicitSlice && headerRow === targetSummary.minRow
-    sortedRows = sortedRows.filter((r, idx) => {
-      if (preserveHeader && idx === 0 && r === headerRow) {
-        return true
-      }
+  let displayCols = allSortedCols
+  let sortedRows = allSortedRows
+  let matchedCols: number[] = []
+  let remainingMatchedCols: number[] = []
+
+  if (isSearchMode) {
+    const matchedRowSet = new Set<number>()
+    const matchedColSet = new Set<number>()
+    for (const r of allSortedRows) {
       const rowMap = rowsMap.get(r)
       if (!rowMap) {
-        return false
+        continue
       }
-      for (const cell of rowMap.values()) {
+      for (const [colIndex, cell] of rowMap.entries()) {
         const formatted = formatCellValueForRead(cell).toLowerCase()
         if (formatted.includes(searchNeedle)) {
-          return true
+          matchedRowSet.add(r)
+          matchedColSet.add(colIndex)
         }
       }
-      return false
-    })
+    }
+
+    matchedCols = [...matchedColSet].sort((a, b) => a - b)
+    if (matchedRowSet.size > 0) {
+      const headerRow = allSortedRows[0]
+      const preserveHeader = !hasExplicitSlice && headerRow === targetSummary.minRow
+      if (preserveHeader && headerRow !== undefined) {
+        matchedRowSet.add(headerRow)
+      }
+      sortedRows = [...matchedRowSet].sort((a, b) => a - b)
+      const selection = selectSearchDisplayColumns(allSortedCols, matchedCols, colLimit)
+      displayCols = selection.displayCols
+      remainingMatchedCols = selection.remainingMatchedCols
+    } else {
+      sortedRows = []
+      displayCols = []
+      remainingMatchedCols = []
+    }
   }
 
-  if (hasExplicitSlice && (sortedCols.length === 0 || sortedRows.length === 0)) {
+  if (hasExplicitSlice && (displayCols.length === 0 || sortedRows.length === 0)) {
     return {
       success: false,
       code: 'NOT_FOUND',
@@ -1063,8 +1115,8 @@ export function readExcelDocument(
   const visibleRows: number[] = []
   let byteBudgetTruncated = false
 
-  if (sortedCols.length > 0 && rowLimitedRows.length > 0) {
-    const colLetters = sortedCols.map((c) => indexToColumnLetters(c))
+  if (displayCols.length > 0 && rowLimitedRows.length > 0) {
+    const colLetters = displayCols.map((c) => indexToColumnLetters(c))
     lines.push(`| Row | ${colLetters.join(' | ')} |`)
     lines.push(`| --- | ${colLetters.map(() => '---').join(' | ')} |`)
 
@@ -1086,7 +1138,7 @@ export function readExcelDocument(
 
     for (const r of rowLimitedRows) {
       const rowMap = rowsMap.get(r)
-      const vals = sortedCols.map((c) => formatCellValueForRead(rowMap?.get(c)))
+      const vals = displayCols.map((c) => formatCellValueForRead(rowMap?.get(c)))
       const rowLine = `| ${r + 1} | ${vals.join(' | ')} |`
       const rowJsonBytes = utf8ByteLength(JSON.stringify(rowLine)) + 2
       if (visibleRows.length > 0 && usedBytes + rowJsonBytes > EXCEL_SLICE_SAFE_BYTES) {
@@ -1101,11 +1153,11 @@ export function readExcelDocument(
     lines.push('(no populated cells)')
   }
 
-  const hasPopulatedOutput = sortedCols.length > 0 && visibleRows.length > 0
+  const hasPopulatedOutput = displayCols.length > 0 && visibleRows.length > 0
   const firstVisibleRow = hasPopulatedOutput ? visibleRows[0] : -1
   const lastVisibleRow = hasPopulatedOutput ? visibleRows[visibleRows.length - 1] : -1
-  const firstVisibleCol = hasPopulatedOutput ? sortedCols[0] : -1
-  const lastVisibleCol = hasPopulatedOutput ? sortedCols[sortedCols.length - 1] : -1
+  const firstVisibleCol = hasPopulatedOutput ? displayCols[0] : -1
+  const lastVisibleCol = hasPopulatedOutput ? displayCols[displayCols.length - 1] : -1
 
   const returnedRange = hasPopulatedOutput
     ? `${formatA1Ref(firstVisibleRow, firstVisibleCol)}:${formatA1Ref(lastVisibleRow, lastVisibleCol)}`
@@ -1119,22 +1171,42 @@ export function readExcelDocument(
     : reqEndCol
 
   const hasMoreRows = rowsTruncatedByLimit || byteBudgetTruncated
-  const hasMoreCols = targetSummary.maxCol >= 0 && effectiveEndCol < upperBoundCol
+  let hasMoreCols = false
+  if (isSearchMode) {
+    hasMoreCols = remainingMatchedCols.length > 0
+  } else if (targetSummary.maxCol >= 0) {
+    hasMoreCols = effectiveEndCol < upperBoundCol
+  }
   const truncated = hasMoreRows || hasMoreCols
 
   let nextRowRange: string | undefined
   if (hasMoreRows && hasPopulatedOutput && lastVisibleRow < upperBoundRow) {
     const nextRowStart = lastVisibleRow + 1
-    const rowPageSpan = Math.max(1, visibleRows.length)
-    const nextRowEnd = Math.min(upperBoundRow, nextRowStart + rowPageSpan - 1)
-    nextRowRange = `${formatA1Ref(nextRowStart, firstVisibleCol)}:${formatA1Ref(nextRowEnd, lastVisibleCol)}`
+    const nextRowEnd = upperBoundRow
+    const hasMatchedColsBeyondWindow = isSearchMode
+      && matchedCols.length > 0
+      && matchedCols[matchedCols.length - 1] > effectiveEndCol
+    const nextRowEndCol = hasMatchedColsBeyondWindow
+      ? upperBoundCol
+      : Math.min(effectiveEndCol, upperBoundCol)
+    nextRowRange = `${formatA1Ref(nextRowStart, reqStartCol)}:${formatA1Ref(nextRowEnd, nextRowEndCol)}`
   }
 
   let nextColRange: string | undefined
   if (hasMoreCols && hasPopulatedOutput) {
-    const nextColStart = effectiveEndCol + 1
-    const nextColEnd = Math.min(upperBoundCol, nextColStart + colLimit - 1)
-    nextColRange = `${formatA1Ref(firstVisibleRow, nextColStart)}:${formatA1Ref(lastVisibleRow, nextColEnd)}`
+    if (isSearchMode) {
+      const lastDisplayedMatchedCol = displayCols[displayCols.length - 1]
+      const maxRemainingMatchedCol = remainingMatchedCols[remainingMatchedCols.length - 1]
+      const nextColStart = lastDisplayedMatchedCol + 1
+      const nextColEnd = Math.min(upperBoundCol, maxRemainingMatchedCol, nextColStart + colLimit - 1)
+      if (nextColStart <= nextColEnd) {
+        nextColRange = `${formatA1Ref(reqStartRow, nextColStart)}:${formatA1Ref(upperBoundRow, nextColEnd)}`
+      }
+    } else {
+      const nextColStart = effectiveEndCol + 1
+      const nextColEnd = Math.min(upperBoundCol, nextColStart + colLimit - 1)
+      nextColRange = `${formatA1Ref(reqStartRow, nextColStart)}:${formatA1Ref(upperBoundRow, nextColEnd)}`
+    }
   }
 
   if (truncated) {
