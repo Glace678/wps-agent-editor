@@ -403,6 +403,9 @@ function changeIdentity(kind: DocKind, filePath: string | null): void {
   if (state.kind === kind && samePath) return
   documentGeneration += 1
   cachedWordStructureIndexCache?.invalidate(state.filePath ?? undefined)
+  if (state.filePath !== null) {
+    excelDocumentOpsLoader.peek()?.excelWorkbookIndexCache.invalidateFile(state.filePath)
+  }
   documentFileMeta = null
   operationQueue.clear()
   for (const targets of runTargetBindings.values()) {
@@ -1180,11 +1183,16 @@ export const documentBridge = {
   },
 
   clear() {
+    const previousFilePath = state.filePath
     const wasNone = state.kind === 'none' && state.filePath === null
     changeIdentity('none', null)
+    if (previousFilePath !== null) {
+      excelDocumentOpsLoader.peek()?.excelWorkbookIndexCache.invalidateFile(previousFilePath)
+    }
     if (wasNone) {
       operationQueue.clear()
       cachedWordStructureIndexCache?.clear()
+      excelDocumentOpsLoader.peek()?.excelWorkbookIndexCache.clear()
       notifyIdentityResetListeners()
     }
     state.kind = 'none'

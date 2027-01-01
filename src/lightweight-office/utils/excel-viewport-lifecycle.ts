@@ -36,6 +36,7 @@ export function releaseExcelCanvases(root: CanvasContainerLike | null | undefine
 
 export interface ExcelHiddenEvictionControllerOptions {
   onClearTextCaches: () => void
+  onClearFormulaCaches?: () => void
   isSaving: () => boolean
   isWindowHidden: () => boolean
   releaseCanvases: () => number
@@ -54,6 +55,7 @@ export interface ExcelHiddenEvictionController {
 
 export function createExcelHiddenEvictionController({
   onClearTextCaches,
+  onClearFormulaCaches,
   isSaving,
   isWindowHidden,
   releaseCanvases,
@@ -91,6 +93,7 @@ export function createExcelHiddenEvictionController({
       if (!isWindowHidden()) {
         return
       }
+      onClearFormulaCaches?.()
       cancelPendingRestore()
       const releasedCount = releaseCanvases()
       if (releasedCount > 0) {

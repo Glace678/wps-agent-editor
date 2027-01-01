@@ -11,7 +11,11 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
 import { useModalDialog } from '@/lib/use-modal-dialog'
 import { cn } from '@/lib/utils'
-import { subscribeWindowScaleFactor } from '@/lib/window-events'
+import {
+  isWindowEffectivelyHidden,
+  subscribeWindowOccluded,
+  subscribeWindowScaleFactor,
+} from '@/lib/window-events'
 import { desktopApi } from '@/platform'
 import { errorMessage } from '@/platform/app-error'
 import { alertDialog } from '@/platform/dialogs'
@@ -541,6 +545,24 @@ export type PdfViewerEvictionClient = Partial<
   >
 >
 
+export function releasePdfPageCanvases(
+  root: { querySelectorAll(selector: string): ArrayLike<{ width: number; height: number }> } | null | undefined,
+): number {
+  if (!root) {
+    return 0
+  }
+  const canvases = root.querySelectorAll('canvas[data-pdf-page-canvas]')
+  for (let i = 0; i < canvases.length; i += 1) {
+    const canvas = canvases[i]
+    if (!canvas) {
+      continue
+    }
+    canvas.width = 0
+    canvas.height = 0
+  }
+  return canvases.length
+}
+
 export interface RegisterPdfViewerCacheEvictionOptions {
   filePath: string
   clientRef: React.MutableRefObject<PdfViewerEvictionClient | null>
@@ -559,6 +581,10 @@ export interface RegisterPdfViewerCacheEvictionOptions {
   onPageLinksChanged: () => void
   onPreviewUrlsChanged: () => void
   revokeBlobUrl?: (url: string) => void
+  isWindowHidden?: () => boolean
+  isSaving?: () => boolean
+  releasePageCanvases?: () => number
+  onHiddenVisibleEvicted?: () => void
 }
 
 let nextPdfViewerCacheParticipantSeq = 0
@@ -569,6 +595,8 @@ export function registerPdfViewerCacheEviction(
   nextPdfViewerCacheParticipantSeq += 1
   const participantId = `pdfViewer:${nextPdfViewerCacheParticipantSeq}:${options.filePath}`
   const revokeBlobUrl = options.revokeBlobUrl ?? scheduleBlobUrlRevoke
+  const isWindowHidden = options.isWindowHidden ?? isWindowEffectivelyHidden
+  const isSaving = options.isSaving ?? (() => false)
 
   const evictOutside = (protectedPages: ReadonlySet<number>, cancelAndTrim: boolean): number => {
     const client = options.clientRef.current
@@ -645,6 +673,20 @@ export function registerPdfViewerCacheEviction(
     id: participantId,
     evictIdle: () => evictOutside(options.getIdleProtectedPages(), false),
     clear: () => {
+      if (isSaving()) {
+        evictOutside(options.getVisiblePages(), false)
+        return
+      }
+      if (isWindowHidden()) {
+        const hadRenderedPages = options.renderedPagesRef.current.size > 0
+        const hadInFlightRenders = options.inFlightRendersRef.current.size > 0
+        const releasedCanvases = options.releasePageCanvases?.() ?? 0
+        const evictedCount = evictOutside(new Set(), true)
+        if (hadRenderedPages || hadInFlightRenders || releasedCanvases > 0 || evictedCount > 0) {
+          options.onHiddenVisibleEvicted?.()
+        }
+        return
+      }
       evictOutside(options.getVisiblePages(), true)
     },
   })
@@ -1611,39 +1653,100 @@ export function PdfViewer({
 
   latestRenderTargetsRef.current = renderTargets
 
-  useEffect(() => registerPdfViewerCacheEviction({
-    filePath,
-    clientRef,
-    getVisiblePages: () => {
-      if (visiblePagesRef.current.length > 0) return new Set(visiblePagesRef.current)
-      if (pagesRef.current.length > 0) {
-        const clamped = Math.min(Math.max(currentPageRef.current - 1, 0), pagesRef.current.length - 1)
-        return new Set([clamped])
+  const savingRef = useRef(false)
+  const evictedWhileHiddenRef = useRef(false)
+  const hiddenRestoreFrameRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    const unregisterCache = registerPdfViewerCacheEviction({
+      filePath,
+      clientRef,
+      getVisiblePages: () => {
+        if (visiblePagesRef.current.length > 0) {
+          return new Set(visiblePagesRef.current)
+        }
+        if (pagesRef.current.length > 0) {
+          const clamped = Math.min(Math.max(currentPageRef.current - 1, 0), pagesRef.current.length - 1)
+          return new Set([clamped])
+        }
+        return new Set()
+      },
+      getIdleProtectedPages: () => {
+        const protectedPages = new Set(renderTargetsRef.current)
+        for (const pageIndex of visiblePagesRef.current) {
+          protectedPages.add(pageIndex)
+        }
+        if (protectedPages.size === 0 && pagesRef.current.length > 0) {
+          const clamped = Math.min(Math.max(currentPageRef.current - 1, 0), pagesRef.current.length - 1)
+          protectedPages.add(clamped)
+        }
+        return protectedPages
+      },
+      getPinnedSelectionSpan: () => pinnedSelectionSpanRef.current,
+      getAnnotations: () => annotationsRef.current,
+      renderedPagesRef,
+      inFlightRendersRef,
+      textLayersRef,
+      pageLinksRef,
+      previewUrlsRef,
+      previewRectDimsRef,
+      onRenderedPagesChanged: () => setRenderRevision((value) => value + 1),
+      onTextLayersChanged: () => setTextLayerVersion((value) => value + 1),
+      onPageLinksChanged: () => setPageLinksVersion((value) => value + 1),
+      onPreviewUrlsChanged: () => setPreviewRevision((value) => value + 1),
+      isWindowHidden: isWindowEffectivelyHidden,
+      isSaving: () => savingRef.current,
+      releasePageCanvases: () => releasePdfPageCanvases(scrollRef.current),
+      onHiddenVisibleEvicted: () => {
+        evictedWhileHiddenRef.current = true
+      },
+    })
+
+    const cancelPendingRestore = () => {
+      if (hiddenRestoreFrameRef.current !== null) {
+        cancelAnimationFrame(hiddenRestoreFrameRef.current)
+        hiddenRestoreFrameRef.current = null
       }
-      return new Set()
-    },
-    getIdleProtectedPages: () => {
-      const protectedPages = new Set(renderTargetsRef.current)
-      for (const pageIndex of visiblePagesRef.current) protectedPages.add(pageIndex)
-      if (protectedPages.size === 0 && pagesRef.current.length > 0) {
-        const clamped = Math.min(Math.max(currentPageRef.current - 1, 0), pagesRef.current.length - 1)
-        protectedPages.add(clamped)
+    }
+
+    const onRestoreVisibility = () => {
+      if (isWindowEffectivelyHidden()) {
+        cancelPendingRestore()
+        return
       }
-      return protectedPages
-    },
-    getPinnedSelectionSpan: () => pinnedSelectionSpanRef.current,
-    getAnnotations: () => annotationsRef.current,
-    renderedPagesRef,
-    inFlightRendersRef,
-    textLayersRef,
-    pageLinksRef,
-    previewUrlsRef,
-    previewRectDimsRef,
-    onRenderedPagesChanged: () => setRenderRevision((value) => value + 1),
-    onTextLayersChanged: () => setTextLayerVersion((value) => value + 1),
-    onPageLinksChanged: () => setPageLinksVersion((value) => value + 1),
-    onPreviewUrlsChanged: () => setPreviewRevision((value) => value + 1),
-  }), [filePath])
+      if (!evictedWhileHiddenRef.current) {
+        return
+      }
+      if (hiddenRestoreFrameRef.current !== null) {
+        return
+      }
+      hiddenRestoreFrameRef.current = requestAnimationFrame(() => {
+        hiddenRestoreFrameRef.current = null
+        if (isWindowEffectivelyHidden() || !evictedWhileHiddenRef.current) {
+          return
+        }
+        evictedWhileHiddenRef.current = false
+        setRenderDispatchTick((value) => value + 1)
+      })
+    }
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onRestoreVisibility)
+    }
+    const unsubscribeOccluded = subscribeWindowOccluded(() => {
+      onRestoreVisibility()
+    })
+
+    return () => {
+      cancelPendingRestore()
+      evictedWhileHiddenRef.current = false
+      unsubscribeOccluded()
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onRestoreVisibility)
+      }
+      unregisterCache()
+    }
+  }, [filePath])
 
   // Virtualize off-screen page canvas DOM nodes and bound Stamp preview Blob URLs
   // to a viewport-aware LRU cache; missing visible Stamp previews load lazily.
@@ -3612,6 +3715,7 @@ export function PdfViewer({
     preserveViewForReload, requestReload, getPageCount,
     onSaveSuccess, onJournalState: handleSaveJournalState, onRegisterSave,
   })
+  savingRef.current = saving
 
   const runSaveAs = useCallback(() => {
     void saveAsDocument().catch((cause: unknown) => {

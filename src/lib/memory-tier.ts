@@ -121,6 +121,36 @@ export const PDF_WARM_WORKER_BUDGETS: CacheBudgetTable = Object.freeze({
   high: Object.freeze({ maxEntries: 8, maxBytes: 128 * MIB }),
 })
 
+export const WORD_DETACHED_PAGE_CACHE_CAPACITY: Readonly<Record<MemoryTier, number>> = Object.freeze({
+  low: 4,
+  medium: 8,
+  high: 16,
+})
+
+export function getWordDetachedPageCacheCapacity(deviceMemoryGb?: number | null): number {
+  return WORD_DETACHED_PAGE_CACHE_CAPACITY[detectMemoryTier(deviceMemoryGb)]
+}
+
+export const WORD_STRUCTURE_INDEX_CACHE_CAPACITY: Readonly<Record<MemoryTier, number>> = Object.freeze({
+  low: 4,
+  medium: 8,
+  high: 16,
+})
+
+export function getWordStructureIndexCacheCapacity(deviceMemoryGb?: number | null): number {
+  return WORD_STRUCTURE_INDEX_CACHE_CAPACITY[detectMemoryTier(deviceMemoryGb)]
+}
+
+export const EXCEL_WORKBOOK_INDEX_CACHE_CAPACITY: Readonly<Record<MemoryTier, number>> = Object.freeze({
+  low: 2,
+  medium: 4,
+  high: 8,
+})
+
+export function getExcelWorkbookIndexCacheCapacity(deviceMemoryGb?: number | null): number {
+  return EXCEL_WORKBOOK_INDEX_CACHE_CAPACITY[detectMemoryTier(deviceMemoryGb)]
+}
+
 export const CACHE_IDLE_TTL_MS: Readonly<Record<MemoryTier, number>> = Object.freeze({
   low: 2 * 60 * 1000,
   medium: 5 * 60 * 1000,

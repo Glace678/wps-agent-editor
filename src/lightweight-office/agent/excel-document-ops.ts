@@ -1,6 +1,7 @@
 import type { WorkbookInstance } from '@fortune-sheet/react'
 import type { AgentEditCommand, DocumentOperationResult, ReadDocumentOptions } from '@/types/document'
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
+import { getExcelWorkbookIndexCacheCapacity } from '@/lib/memory-tier'
 import { columnLettersToIndex, indexToColumnLetters } from '../utils/xlsx-coordinates'
 
 const MAX_EXCEL_ROWS = 1_048_576
@@ -12,7 +13,6 @@ export const MAX_EXCEL_READ_ROWS = 1000
 export const DEFAULT_EXCEL_MAX_COLS = 26
 export const MAX_EXCEL_READ_COLS = 64
 
-const EXCEL_WORKBOOK_INDEX_CACHE_MAX_ENTRIES = 8
 const HEADER_PREVIEW_MAX_COLS = 16
 const HEADER_PREVIEW_MAX_CELL_CHARS = 64
 const TRUNCATION_FOOTER_RESERVE_BYTES = 512
@@ -458,10 +458,14 @@ function formatExcelDocVersion(context?: ExcelWorkbookCacheContext): string {
 
 export class ExcelWorkbookIndexCache {
   private readonly entries = new Map<string, CachedExcelWorkbookIndex>()
-  private readonly maxEntries: number
+  private readonly maxEntriesOverride: number | null
 
-  constructor(maxEntries: number = EXCEL_WORKBOOK_INDEX_CACHE_MAX_ENTRIES) {
-    this.maxEntries = Math.max(1, maxEntries)
+  constructor(maxEntries?: number) {
+    this.maxEntriesOverride = maxEntries !== undefined ? Math.max(1, maxEntries) : null
+  }
+
+  private resolveMaxEntries(): number {
+    return this.maxEntriesOverride ?? getExcelWorkbookIndexCacheCapacity()
   }
 
   get(context: ExcelWorkbookCacheContext, now: number = Date.now()): CachedExcelWorkbookIndex | undefined {
@@ -482,7 +486,8 @@ export class ExcelWorkbookIndexCache {
       this.entries.delete(key)
     }
     this.entries.set(key, index)
-    while (this.entries.size > this.maxEntries) {
+    const maxEntries = this.resolveMaxEntries()
+    while (this.entries.size > maxEntries) {
       const oldestKey = this.entries.keys().next().value
       if (oldestKey === undefined) {
         break

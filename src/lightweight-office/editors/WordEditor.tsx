@@ -16,6 +16,7 @@ import type {
 } from '@superdoc-dev/react'
 import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.store'
 import { registerWordEditorCacheEviction } from './word-cache-lifecycle'
+import { getWordDetachedPageCacheCapacity } from '@/lib/memory-tier'
 import { useDocumentZoom } from '@/components/layout/modules/DocumentZoom'
 import {
   WHEEL_ZOOM_GESTURE_IDLE_MS,
@@ -2393,6 +2394,14 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   )
 
   useEffect(() => {
+    const resolveActivePresentationEditor = () => {
+      const activeEditor = resolveWordEditor(editorRef.current, instanceRef.current)
+      return (
+        (activeEditor as { presentationEditor?: ReturnType<typeof resolvePresentationEditor> } | null)?.presentationEditor
+        ?? (instanceRef.current ? resolvePresentationEditor(instanceRef.current) : null)
+      )
+    }
+
     return registerWordEditorCacheEviction({
       filePath,
       isReady: () => isReadyRef.current,
@@ -2404,6 +2413,10 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       hasPendingConflictReload: () => pendingConflictReloadRef.current !== null,
       isAgentMutating: () => documentBridge.isAgentMutating(),
       hasCachedOriginalFile: () => documentRef.current !== null,
+      clearDetachedPageCache: () => resolveActivePresentationEditor()?.clearDetachedPageCache?.() ?? 0,
+      setMaxDetachedPageCacheSize: (limit) => {
+        resolveActivePresentationEditor()?.setMaxDetachedPageCacheSize?.(limit)
+      },
       releaseOriginalFile: () => {
         documentRef.current = null
         setLoadedDocument((current) => {
@@ -3012,6 +3025,9 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
               setEditorInstance(nextInst.activeEditor)
             }
             setSuperdocInstance(event.superdoc)
+            resolvePresentationEditor(event.superdoc)?.setMaxDetachedPageCacheSize?.(
+              getWordDetachedPageCacheCapacity(),
+            )
             documentBridge.setWord(event.superdoc, resolveWordBridgePath(filePath))
             isReadyRef.current = true
             resolvePendingConflictReload(pendingConflictReloadRef, filePath, () => {

@@ -4,6 +4,7 @@ import type {
   DocumentOperationResult,
   WordDocumentVersion,
 } from '@/types/document'
+import { getWordStructureIndexCacheCapacity } from '@/lib/memory-tier'
 import { escapeHtmlText } from '../utils/html-escape'
 
 export const AGENT_EDIT_META_KEY = 'waeAgentEdit'
@@ -805,13 +806,17 @@ function serializeWordCacheKey(key: WordStructureCacheKey): string {
 
 export class WordStructureIndexCache {
   private readonly entries = new Map<string, WordStructureCacheEntry>()
-  private readonly maxEntries: number
+  private readonly maxEntriesOverride: number | null
   private hits = 0
   private misses = 0
   private invalidations = 0
 
-  constructor(maxEntries = 16) {
-    this.maxEntries = Math.max(1, maxEntries)
+  constructor(maxEntries?: number) {
+    this.maxEntriesOverride = maxEntries !== undefined ? Math.max(1, maxEntries) : null
+  }
+
+  private resolveMaxEntries(): number {
+    return this.maxEntriesOverride ?? getWordStructureIndexCacheCapacity()
   }
 
   get(key: WordStructureCacheKey, doc: unknown): WordStructureIndex | null {
@@ -821,6 +826,8 @@ export class WordStructureIndexCache {
       return null
     }
     entry.lastAccessedAt = Date.now()
+    this.entries.delete(serialized)
+    this.entries.set(serialized, entry)
     this.hits += 1
     return entry.index
   }
@@ -836,17 +843,22 @@ export class WordStructureIndexCache {
     const index = buildWordStructureIndex(doc, key ?? null)
     if (key) {
       const serialized = serializeWordCacheKey(key)
-      if (this.entries.size >= this.maxEntries && !this.entries.has(serialized)) {
-        const oldestKey = this.entries.keys().next().value
-        if (typeof oldestKey === 'string') {
-          this.entries.delete(oldestKey)
-        }
+      if (this.entries.has(serialized)) {
+        this.entries.delete(serialized)
       }
       this.entries.set(serialized, {
         docRef: doc,
         index,
         lastAccessedAt: Date.now(),
       })
+      const maxEntries = this.resolveMaxEntries()
+      while (this.entries.size > maxEntries) {
+        const oldestKey = this.entries.keys().next().value
+        if (typeof oldestKey !== 'string') {
+          break
+        }
+        this.entries.delete(oldestKey)
+      }
     }
     return index
   }
