@@ -47,9 +47,10 @@ pub(super) fn start_python(
     };
     let pid = child.id();
     reaper::bind_std_child(&child);
-    let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or_else(|| {
-        AppError::internal("Python debugger stdin was not captured")
-    })?));
+    let stdin: PythonStdin =
+        Arc::new(Mutex::new(Box::new(child.stdin.take().ok_or_else(
+            || AppError::internal("Python debugger stdin was not captured"),
+        )?)));
     let stdout = child
         .stdout
         .take()

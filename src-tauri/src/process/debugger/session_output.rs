@@ -490,7 +490,7 @@ pub(super) fn breakpoint_key(file: &str, line: u32) -> String {
     format!("{path}:{line}")
 }
 
-pub(super) fn write_line(stdin: &Arc<Mutex<ChildStdin>>, line: &str) -> AppResult<()> {
+pub(super) fn write_line(stdin: &PythonStdin, line: &str) -> AppResult<()> {
     let mut stdin = stdin.lock();
     writeln!(stdin, "{line}")?;
     stdin.flush()?;
