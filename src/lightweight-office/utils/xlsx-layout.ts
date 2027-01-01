@@ -822,6 +822,11 @@ function parseRawAutoFilterFromSheetXml(xml: string): RawWorksheetAutoFilter | n
   return { filterColumns, fortuneFilter }
 }
 
+export interface RawWorksheetAutoFilterScanOptions {
+  sheetOrders?: ReadonlySet<number>
+  readSheetXml?: (order: number) => Promise<string | undefined>
+}
+
 /**
  * Extract raw OOXML `<autoFilter>` child criteria (`<filterColumn>` and
  * optional `<extLst>` Fortune filter state) for each worksheet in workbook order.
@@ -829,35 +834,71 @@ function parseRawAutoFilterFromSheetXml(xml: string): RawWorksheetAutoFilter | n
 export async function extractRawWorksheetAutoFilters(
   buffer: ArrayBuffer,
   existingZip?: JSZip,
+  options?: RawWorksheetAutoFilterScanOptions,
 ): Promise<Map<number, RawWorksheetAutoFilter> | undefined> {
-  let zip: JSZip
-  if (existingZip) {
-    zip = existingZip
+  let targetOrders: Iterable<number>
+  let readXml: (order: number) => Promise<string | undefined>
+
+  if (options?.readSheetXml && options.sheetOrders) {
+    targetOrders = options.sheetOrders
+    readXml = options.readSheetXml
   } else {
-    try {
-      zip = await JSZip.loadAsync(buffer)
-    } catch {
-      return undefined
+    let zip: JSZip
+    if (existingZip) {
+      zip = existingZip
+    } else {
+      try {
+        zip = await JSZip.loadAsync(buffer)
+      } catch {
+        return undefined
+      }
+    }
+
+    const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
+    const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
+    const sheetPaths = workbookXml && relsXml
+      ? extractWorkbookWorksheetPaths(workbookXml, relsXml)
+      : []
+
+    if (options?.sheetOrders) {
+      targetOrders = options.sheetOrders
+    } else {
+      const allOrders: number[] = []
+      for (let index = 0; index < sheetPaths.length; index += 1) {
+        allOrders.push(index)
+      }
+      targetOrders = allOrders
+    }
+
+    if (options?.readSheetXml) {
+      readXml = options.readSheetXml
+    } else {
+      readXml = async (order: number) => {
+        const primaryPath = sheetPaths[order]
+        const file = (primaryPath ? zip.file(primaryPath) : null)
+          ?? zip.file(`xl/worksheets/sheet${order + 1}.xml`)
+        if (!file) {
+          return undefined
+        }
+        return file.async('string')
+      }
     }
   }
 
-  const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
-  const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
-  const sheetPaths = workbookXml && relsXml
-    ? extractWorkbookWorksheetPaths(workbookXml, relsXml)
-    : []
-
   const result = new Map<number, RawWorksheetAutoFilter>()
-  for (let index = 0; index < sheetPaths.length; index += 1) {
+  for (const index of targetOrders) {
     try {
-      const primaryPath = sheetPaths[index]
-      const file = (primaryPath ? zip.file(primaryPath) : null)
-        ?? zip.file(`xl/worksheets/sheet${index + 1}.xml`)
-      if (!file) continue
-      const xml = await file.async('string')
-      if (!/autoFilter/i.test(xml)) continue
+      const xml = await readXml(index)
+      if (!xml) {
+        continue
+      }
+      if (!/autoFilter/i.test(xml)) {
+        continue
+      }
       const parsed = parseRawAutoFilterFromSheetXml(xml)
-      if (parsed) result.set(index, parsed)
+      if (parsed) {
+        result.set(index, parsed)
+      }
     } catch {
       // Swallow per-sheet parse failures so workbook opening never crashes.
     }

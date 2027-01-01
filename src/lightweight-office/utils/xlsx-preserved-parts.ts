@@ -85,6 +85,8 @@ export interface PreservedPartsExportAssessment {
 
 export interface CapturePreservedPartsOptions {
   maxBytes?: number
+  readSheetXml?: (order: number, wsPath: string) => Promise<string | undefined>
+  workbookXml?: string
 }
 
 export interface ApplyPreservedPartsOptions {
@@ -380,11 +382,16 @@ export async function capturePreservedXlsxParts(
   }
   const maxBytes = options?.maxBytes ?? DEFAULT_MAX_PRESERVED_PARTS_BYTES
   try {
-    const workbookXmlEntry = findZipEntry(zip, 'xl/workbook.xml')
     const workbookRelsEntry = findZipEntry(zip, 'xl/_rels/workbook.xml.rels')
     const contentTypesEntry = findZipEntry(zip, '[Content_Types].xml')
 
-    const workbookXml = workbookXmlEntry ? await workbookXmlEntry.async('string') : ''
+    let workbookXml: string
+    if (options?.workbookXml) {
+      workbookXml = options.workbookXml
+    } else {
+      const workbookXmlEntry = findZipEntry(zip, 'xl/workbook.xml')
+      workbookXml = workbookXmlEntry ? await workbookXmlEntry.async('string') : ''
+    }
     const workbookRelsXml = workbookRelsEntry ? await workbookRelsEntry.async('string') : ''
     const contentTypesXml = contentTypesEntry ? await contentTypesEntry.async('string') : ''
 
@@ -446,8 +453,6 @@ export async function capturePreservedXlsxParts(
     for (let order = 0; order < sheetIdentities.length; order += 1) {
       const identity = sheetIdentities[order]
       const wsPath = worksheetPathsInOrder[order] ?? `xl/worksheets/sheet${order + 1}.xml`
-      const wsEntry = findZipEntry(zip, wsPath)
-      const wsXml = wsEntry ? await wsEntry.async('string') : ''
       const wsRelsEntry = findZipEntry(zip, getRelsPathForPart(wsPath))
       const wsRelsXml = wsRelsEntry ? await wsRelsEntry.async('string') : ''
       const wsRels = wsRelsXml ? parseRelationshipsXml(wsRelsXml) : []
@@ -504,13 +509,35 @@ export async function capturePreservedXlsxParts(
         }
       }
 
-      const tablePartsXml = capturedSheetRels.some((rel) => /\/table$/i.test(rel.type) || rel.target.toLowerCase().includes('tables/'))
-        ? extractTagBlock(wsXml, 'tableParts')
-        : undefined
-      const drawingTagsXml = extractDrawingTagsForRelIds(wsXml, unmodeledDrawingRelIds)
-      const cellMetadataAttrs = detection.counts.dynamicArrayMetadata > 0
-        ? extractCellMetadataAttrs(wsXml)
-        : undefined
+      const hasTableRel = capturedSheetRels.some(
+        (rel) => /\/table$/i.test(rel.type) || rel.target.toLowerCase().includes('tables/'),
+      )
+      const needsDynamicArrayMetadata = detection.counts.dynamicArrayMetadata > 0
+      const needsWsXml = hasTableRel || unmodeledDrawingRelIds.size > 0 || needsDynamicArrayMetadata
+
+      let tablePartsXml: string | undefined
+      let drawingTagsXml: string[] = []
+      let cellMetadataAttrs: Record<string, string> | undefined
+
+      if (needsWsXml) {
+        let wsXml = ''
+        if (options?.readSheetXml) {
+          wsXml = (await options.readSheetXml(order, wsPath)) ?? ''
+        } else {
+          const wsEntry = findZipEntry(zip, wsPath)
+          wsXml = wsEntry ? await wsEntry.async('string') : ''
+        }
+        if (hasTableRel) {
+          tablePartsXml = extractTagBlock(wsXml, 'tableParts')
+        }
+        if (unmodeledDrawingRelIds.size > 0) {
+          drawingTagsXml = extractDrawingTagsForRelIds(wsXml, unmodeledDrawingRelIds)
+        }
+        if (needsDynamicArrayMetadata) {
+          cellMetadataAttrs = extractCellMetadataAttrs(wsXml)
+        }
+      }
+
       if (cellMetadataAttrs) {
         sheetCategorySet.add('dynamicArrayMetadata')
         sheetCategoryCounts.dynamicArrayMetadata = 1
