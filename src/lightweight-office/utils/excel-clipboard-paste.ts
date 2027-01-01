@@ -54,6 +54,62 @@ export function isImageOnlyClipboardData(
   return false
 }
 
+function extractTableCellText(node: Node): string {
+  if (node.nodeType === 3) {
+    return node.textContent ?? ''
+  }
+  if (node.nodeType === 1) {
+    const element = node as Element
+    if (element.tagName.toUpperCase() === 'BR') {
+      return '\n'
+    }
+    let result = ''
+    for (let i = 0; i < element.childNodes.length; i += 1) {
+      result += extractTableCellText(element.childNodes[i])
+    }
+    return result
+  }
+  return ''
+}
+
+function escapeTsvCell(value: string): string {
+  if (/[\t\n\r"]/.test(value)) {
+    return `"${value.replace(/"/g, '""')}"`
+  }
+  return value
+}
+
+function extractInternalCopyTableData(container: HTMLElement): {
+  tsv: string
+  compareText: string
+} {
+  const rows = container.querySelectorAll('table tr')
+  if (rows.length === 0) {
+    const fallback = container.textContent ?? ''
+    return { tsv: fallback, compareText: fallback }
+  }
+  const tsvRows: string[] = []
+  const compareCells: string[] = []
+  for (let r = 0; r < rows.length; r += 1) {
+    const cells = rows[r].querySelectorAll('td, th')
+    const rowTsvCells: string[] = []
+    for (let c = 0; c < cells.length; c += 1) {
+      const rawText = extractTableCellText(cells[c]).replace(/\r\n?/g, '\n')
+      rowTsvCells.push(escapeTsvCell(rawText))
+      compareCells.push(rawText)
+    }
+    tsvRows.push(rowTsvCells.join('\t'))
+  }
+  return {
+    tsv: tsvRows.join('\n'),
+    compareText: compareCells.join(' '),
+  }
+}
+
+export function extractInternalCopyTableText(container: HTMLElement): string {
+  return extractInternalCopyTableData(container).tsv
+}
+
 export async function readExcelClipboardForPaste(
   options?: { textOnly?: boolean },
 ): Promise<ExcelClipboardPastePayload | null> {
@@ -121,16 +177,23 @@ export async function readExcelClipboardForPaste(
     ? document.getElementById('fortune-copy-content')
     : null
   const internalHtml = internalCopy?.innerHTML ?? ''
-  const internalText = internalCopy?.textContent ?? ''
-  if (!html && !hasImage && internalHtml.includes('fortune-copy-action-table')) {
+  if (!html && !hasImage && internalCopy && internalHtml.includes('fortune-copy-action-table')) {
+    const { tsv: internalTsv, compareText: internalCompareText } =
+      extractInternalCopyTableData(internalCopy)
     const normalizedText = text.replace(/\s+/g, ' ').trim()
-    const normalizedInternal = internalText.replace(/\s+/g, ' ').trim()
-    if (!readable || !normalizedText || normalizedText === normalizedInternal) {
+    const normalizedInternalTsv = internalTsv.replace(/\s+/g, ' ').trim()
+    const normalizedInternalCompare = internalCompareText.replace(/\s+/g, ' ').trim()
+    if (
+      !readable
+      || !normalizedText
+      || normalizedText === normalizedInternalCompare
+      || normalizedText === normalizedInternalTsv
+    ) {
       if (!textOnly) {
         html = internalHtml
       }
       if (!text) {
-        text = internalText
+        text = internalTsv
       }
       readable = true
     }
