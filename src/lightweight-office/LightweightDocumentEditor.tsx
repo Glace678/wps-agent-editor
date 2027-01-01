@@ -4,12 +4,12 @@ import { Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useM
 import { AlertTriangle, FileText, Keyboard, RefreshCw, X } from 'lucide-react'
 import { commitDocumentNavigation, probeDocumentDirty, registerDocumentNavigationGuard, useEditorStore } from '@/stores/editor.store'
 import { useFileSessionStore } from '@/stores/file-session.store'
-import { isEditable } from '@/lib/clipboard-paste'
 import { useGlobalOfficeShortcutListener, useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath, pathKey } from '@/lib/path'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { MODULE_ID, MODULE_VERSION } from './config'
+import { isExternalCodeEditableFocused } from './utils/code-editor-focus'
 import { getDocKind, invalidatePreparedFileCache, isImageFile } from './utils/file-io'
 import { preloadEditorForPath } from './utils/editor-preload'
 import {
@@ -64,19 +64,11 @@ export interface MonacoClipboardEditorLike {
   trigger: (source: string | null | undefined, handlerId: string, payload: unknown) => void
 }
 
-function isExternalEditableActive(): boolean {
-  const active = typeof document !== 'undefined' && document.activeElement instanceof Element
-    ? document.activeElement
-    : null
-  if (!active || !isEditable(active)) return false
-  return !active.closest('[data-code-editor-root], .monaco-editor')
-}
-
 export function delegateCodeEditorClipboardAction(
   action: CodeClipboardAction,
   loadEditors?: () => Promise<readonly MonacoClipboardEditorLike[]>,
 ): boolean | Promise<void> {
-  if (isExternalEditableActive()) return false
+  if (isExternalCodeEditableFocused()) return false
   if (!loadEditors && typeof document !== 'undefined' && !document.querySelector('[data-code-editor-root] .monaco-editor')) {
     return false
   }

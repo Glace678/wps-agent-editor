@@ -37,7 +37,8 @@ import {
 import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import { baseName, isSamePath } from '@/lib/path'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
-import { isEditable, readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
+import { readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
+import { isExternalCodeEditableFocused } from '../utils/code-editor-focus'
 import { invokeOfficeAction } from '@/lib/office-shortcuts'
 import { registerActiveEditorCommands } from '../document-shortcuts'
 import { evictCachedCodeModel, isValidUtf8Bytes, readMonacoAlternativeVersionId, useMonacoDocument } from './use-monaco-document'
@@ -437,15 +438,10 @@ export function CodeEditor({
   }, [onRegisterSave, saveCurrent])
 
   useEffect(() => {
-    const isExternalEditableFocused = () => {
-      const active = document.activeElement
-      if (!(active instanceof Element) || !isEditable(active)) return false
-      return !active.closest('[data-code-editor-root], .monaco-editor')
-    }
     return registerActiveEditorCommands({
       saveAs: saveAsCurrent,
       undo: () => {
-        if (isExternalEditableFocused()) return false
+        if (isExternalCodeEditableFocused()) return false
         const editor = editorRef.current
         if (!editor) return false
         editor.focus()
@@ -453,7 +449,7 @@ export function CodeEditor({
         return true
       },
       redo: () => {
-        if (isExternalEditableFocused()) return false
+        if (isExternalCodeEditableFocused()) return false
         const editor = editorRef.current
         if (!editor) return false
         editor.focus()
@@ -461,7 +457,7 @@ export function CodeEditor({
         return true
       },
       selectAll: () => {
-        if (isExternalEditableFocused()) return false
+        if (isExternalCodeEditableFocused()) return false
         const editor = editorRef.current
         const model = modelRef.current
         if (!editor || !model) return false
@@ -475,7 +471,7 @@ export function CodeEditor({
         return true
       },
       copy: () => {
-        if (isExternalEditableFocused()) return false
+        if (isExternalCodeEditableFocused()) return false
         const editor = editorRef.current
         const model = modelRef.current
         if (!editor || !model) return false
@@ -494,7 +490,7 @@ export function CodeEditor({
         return true
       },
       cut: () => {
-        if (isExternalEditableFocused()) return false
+        if (isExternalCodeEditableFocused()) return false
         const editor = editorRef.current
         const model = modelRef.current
         if (!editor || !model) return false
@@ -531,7 +527,7 @@ export function CodeEditor({
         return true
       },
       paste: (invocation) => {
-        if (isExternalEditableFocused()) return false
+        if (isExternalCodeEditableFocused()) return false
         const editor = editorRef.current
         if (!editor) return false
         editor.focus()
