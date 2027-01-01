@@ -798,6 +798,9 @@ export const documentBridge = {
   },
 
   setPresentationProvider(resolveText: PresentationTextProvider | null, filePath: string) {
+    const isSamePresentation = state.kind === 'presentation'
+      && state.filePath !== null
+      && isSamePath(state.filePath, filePath)
     changeIdentity('presentation', filePath)
     state.kind = 'presentation'
     state.filePath = filePath
@@ -812,6 +815,13 @@ export const documentBridge = {
     state.pdfAdapter = null
     wordEditHandler = null
     notifyWordDocumentModeListeners()
+    if (isSamePresentation && resolveText !== null) {
+      state.revision += 1
+      emitDocumentEvent('revision-changed', { action: 'readDocument' }, {
+        revision: state.revision,
+        message: 'user-edit',
+      })
+    }
   },
 
   setPdfAdapter(adapter: PdfDocumentBridgeAdapter | null, filePath?: string | null) {
