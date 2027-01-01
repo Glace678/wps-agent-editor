@@ -58,6 +58,26 @@ const originalDecorationsPropMap = new WeakMap<
 export function resolveWordLocateRangeFromEvent(
   event: DocumentEvent,
 ): WordLocateHighlightRange | null {
+  const blockKind = event.position?.blockKind
+  if (blockKind === 'table') {
+    const rangeStart = event.range?.start?.offset
+    const rangeEnd = event.range?.end?.offset
+    if (
+      typeof rangeStart === 'number'
+      && Number.isFinite(rangeStart)
+      && typeof rangeEnd === 'number'
+      && Number.isFinite(rangeEnd)
+    ) {
+      const from = Math.max(0, Math.floor(rangeStart))
+      const to = Math.max(from, Math.floor(rangeEnd))
+      return {
+        from,
+        to,
+        blockKind,
+        blockIndex: event.position?.blockIndex,
+      }
+    }
+  }
   const rawFrom = event.position?.offset ?? event.range?.start?.offset
   if (typeof rawFrom !== 'number' || !Number.isFinite(rawFrom)) {
     return null
@@ -70,7 +90,7 @@ export function resolveWordLocateRangeFromEvent(
   return {
     from,
     to,
-    blockKind: event.position?.blockKind,
+    blockKind,
     blockIndex: event.position?.blockIndex,
   }
 }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import {
   AGENT_EDIT_META_KEY,
   beginWordBatchTracking,
+  buildWordStructureIndex,
   collectWordBlocks,
   deleteWordBlockEnhanced,
   editWordTableEnhanced,
@@ -10,6 +11,7 @@ import {
   insertWordContentEnhanced,
   readWordDocument,
   replaceWordTextEnhanced,
+  resolveWordLocateTarget,
   rollbackWordBatch,
   truncateWordFallbackText,
   WORD_MAX_READ_BYTES,
@@ -1926,6 +1928,84 @@ const makeLeaf = (name: string, nodeSize = 1): MockBlockNode => ({
   assert.ok(capped.shownBytes <= WORD_MAX_READ_BYTES, `expected shownBytes <= ${WORD_MAX_READ_BYTES}, got ${capped.shownBytes}`)
   assert.ok(capped.shownBytes < 256 * 1024, 'must remain strictly below 256 KiB IPC cap')
   assert.match(capped.content, /Truncated fallback Word text/)
+}
+
+// 21. Table locate narrows per-cell without cross-cell mis-mapping or unwarranted full-table fallback.
+{
+  const asymmetricTable = makeContainer('table', [
+    makeContainer('tableRow', [
+      makeContainer('tableCell', [makeContainer('paragraph', [makeText('Item')], {}, true)]),
+      makeContainer('tableCell', [makeContainer('paragraph', [makeText('TARGET_Q4')], {}, true)]),
+    ]),
+    makeContainer('tableRow', [
+      makeContainer('tableCell', [makeContainer('paragraph', [makeText('B'.repeat(80))], {}, true)]),
+      makeContainer('tableCell', [makeContainer('paragraph', [makeText('Done')], {}, true)]),
+    ]),
+  ])
+  const tableDoc = makeDoc([asymmetricTable])
+  const index = buildWordStructureIndex(tableDoc)
+  assert.equal(index.blocks.length, 1)
+  const tableBlock = index.blocks[0]!
+  assert.equal(tableBlock.kind, 'table')
+  const cells = tableBlock.cells ?? []
+  assert.equal(cells.length, 4)
+
+  const r1c2 = cells[1]!
+  const r2c2 = cells[3]!
+  assert.equal(r1c2.text, 'TARGET_Q4')
+  assert.equal(r2c2.text, 'Done')
+
+  // 21a. Short R1C2 before long R2C1 resolves to exact R1C2 range [12, 21] instead of cross-cell [19, 43].
+  const r1c2Res = resolveWordLocateTarget(index, {
+    filePath: '/mock/table-locate.docx',
+    engine: 'superdoc',
+    blockIndex: 1,
+    searchText: 'TARGET_Q4',
+  })
+  assert.equal(r1c2Res.status, 'found')
+  assert.equal(r1c2Res.from, 12)
+  assert.equal(r1c2Res.to, 21)
+  assert.equal(r1c2Res.from, r1c2.runs[0]!.from)
+  assert.equal(r1c2Res.to, r1c2.runs[0]!.to)
+  assert.equal(r1c2Res.nodeFrom, tableBlock.nodePos)
+  assert.equal(r1c2Res.nodeTo, tableBlock.nodePos + tableBlock.nodeSize)
+
+  // 21b. R2C2 whose table-text offset exceeds every cell length resolves to exact R2C2 range instead of [table.from, table.to].
+  const r2c2Res = resolveWordLocateTarget(index, {
+    filePath: '/mock/table-locate.docx',
+    engine: 'superdoc',
+    stableRef: { tableIndex: 1 },
+    searchText: 'Done',
+  })
+  assert.equal(r2c2Res.status, 'found')
+  assert.equal(r2c2Res.from, r2c2.runs[0]!.from)
+  assert.equal(r2c2Res.to, r2c2.runs[0]!.to)
+  assert.notEqual(r2c2Res.from, tableBlock.from)
+  assert.notEqual(r2c2Res.to, tableBlock.to)
+
+  // 21c. Normalized mode narrows to matching cell when exact match is absent (e.g. ZWSP difference).
+  const normalizedRes = resolveWordLocateTarget(index, {
+    filePath: '/mock/table-locate.docx',
+    engine: 'superdoc',
+    stableRef: { tableIndex: 1 },
+    searchText: 'TARGET\u200B_Q4',
+  })
+  assert.equal(normalizedRes.status, 'found')
+  assert.equal(normalizedRes.from, r1c2.runs[0]!.from)
+  assert.equal(normalizedRes.to, r1c2.runs[0]!.to)
+
+  // 21d. Cross-cell separator query safely falls back to full table content range [table.from, table.to].
+  const crossCellRes = resolveWordLocateTarget(index, {
+    filePath: '/mock/table-locate.docx',
+    engine: 'superdoc',
+    stableRef: { tableIndex: 1 },
+    searchText: 'Item | TARGET_Q4',
+  })
+  assert.equal(crossCellRes.status, 'found')
+  assert.equal(crossCellRes.from, tableBlock.from)
+  assert.equal(crossCellRes.to, tableBlock.to)
+  assert.equal(crossCellRes.nodeFrom, tableBlock.nodePos)
+  assert.equal(crossCellRes.nodeTo, tableBlock.nodePos + tableBlock.nodeSize)
 }
 
 console.log('word agent ops atomic chain & selection restore: ok')
