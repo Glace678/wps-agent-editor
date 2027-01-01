@@ -503,5 +503,107 @@ await test('invalidates compiled index on saveChordOverrides and cross-window st
   }
 })
 
+await test('routes Ctrl+Shift+V inside Excel .luckysheet-cell-input while preserving editing-state passthrough and non-cell editable guards', async () => {
+  const { dom, cleanup } = setupDomEnv(`
+    <div id="host"></div>
+    <div class="luckysheet-cell-input" id="excel-cell-input" contenteditable="true"></div>
+    <div id="luckysheet-functionbox-cell" contenteditable="true"></div>
+    <input id="external-input" />
+    <div id="external-editable" contenteditable="true"></div>
+  `)
+  let root
+  try {
+    const cellInput = document.getElementById('excel-cell-input')
+    const formulaBar = document.getElementById('luckysheet-functionbox-cell')
+    const externalInput = document.getElementById('external-input')
+    const externalEditable = document.getElementById('external-editable')
+    for (const el of [cellInput, formulaBar, externalEditable]) {
+      Object.defineProperty(el, 'isContentEditable', { configurable: true, value: true })
+    }
+
+    const calls = []
+    let isEditingCell = false
+    __setActiveForTests('excel', {
+      pasteTextOnly: (invocation) => {
+        calls.push({ action: 'pasteTextOnly', source: invocation?.source, isEditingCell })
+        if (isEditingCell) return false
+        return Promise.resolve()
+      },
+      // Simulate runEditMenuCommand keyboard passthrough returning false
+      copy: (invocation) => {
+        calls.push({ action: 'copy', source: invocation?.source })
+        return false
+      },
+      paste: (invocation) => {
+        calls.push({ action: 'paste', source: invocation?.source })
+        return false
+      },
+      undo: (invocation) => {
+        calls.push({ action: 'undo', source: invocation?.source })
+        return false
+      },
+    })
+
+    function ListenerHost() {
+      useGlobalOfficeShortcutListener(true)
+      return null
+    }
+    root = createRoot(document.getElementById('host'))
+    await act(() => root.render(createElement(ListenerHost)))
+
+    // 1. Selection state (isEditingCell === false): Ctrl+Shift+V invokes pasteTextOnly and intercepts
+    let res = dispatchKeyDown(dom, cellInput, { key: 'V', ctrlKey: true, shiftKey: true })
+    assert.equal(res.defaultPrevented, true, 'selection-state Ctrl+Shift+V should preventDefault')
+    assert.equal(res.stopped, true, 'selection-state Ctrl+Shift+V should stopPropagation')
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0], { action: 'pasteTextOnly', source: 'keyboard', isEditingCell: false })
+
+    // 2. Editing state (isEditingCell === true): pasteTextOnly returns false -> browser handles natively
+    isEditingCell = true
+    res = dispatchKeyDown(dom, cellInput, { key: 'V', ctrlKey: true, shiftKey: true })
+    assert.equal(res.defaultPrevented, false, 'editing-state Ctrl+Shift+V must not preventDefault')
+    assert.equal(res.stopped, false, 'editing-state Ctrl+Shift+V must not stopPropagation')
+    assert.equal(calls.length, 2)
+    assert.deepEqual(calls[1], { action: 'pasteTextOnly', source: 'keyboard', isEditingCell: true })
+
+    // 3. Formula bar, external <input>, and generic contenteditable bypass handler directly
+    isEditingCell = false
+    for (const target of [formulaBar, externalInput, externalEditable]) {
+      res = dispatchKeyDown(dom, target, { key: 'V', ctrlKey: true, shiftKey: true })
+      assert.equal(res.defaultPrevented, false, `${target.id} must not preventDefault on Ctrl+Shift+V`)
+      assert.equal(res.stopped, false, `${target.id} must not stopPropagation on Ctrl+Shift+V`)
+    }
+    assert.equal(calls.length, 2, 'non-cell editable targets must not invoke pasteTextOnly')
+
+    // 4. Native keyboard chords (Ctrl+C, Ctrl+V, Ctrl+Z) returning false in .luckysheet-cell-input stay native
+    for (const key of ['c', 'v', 'z']) {
+      res = dispatchKeyDown(dom, cellInput, { key, ctrlKey: true })
+      assert.equal(res.defaultPrevented, false, `Ctrl+${key.toUpperCase()} must not preventDefault when handler returns false`)
+      assert.equal(res.stopped, false, `Ctrl+${key.toUpperCase()} must not stopPropagation when handler returns false`)
+    }
+    assert.deepEqual(
+      calls.slice(2).map((entry) => entry.action),
+      ['copy', 'paste', 'undo'],
+    )
+
+    // 5. Negative control: .luckysheet-cell-input is not exempted when active context is not 'excel'
+    const wordCalls = []
+    __setActiveForTests('word', {
+      pasteTextOnly: () => {
+        wordCalls.push('pasteTextOnly')
+        return true
+      },
+    })
+    res = dispatchKeyDown(dom, cellInput, { key: 'V', ctrlKey: true, shiftKey: true })
+    assert.equal(res.defaultPrevented, false, '.luckysheet-cell-input must not be exempted in word context')
+    assert.equal(res.stopped, false)
+    assert.deepEqual(wordCalls, [])
+  } finally {
+    if (root) await act(() => root.unmount())
+    __setActiveForTests(null)
+    cleanup()
+  }
+})
+
 console.log(`\n${passed} office-shortcuts listener tests passed`)
 if (process.exitCode) process.exit(1)
