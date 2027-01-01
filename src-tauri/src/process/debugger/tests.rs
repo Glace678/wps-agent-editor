@@ -1128,11 +1128,28 @@ fn python_send_command_clears_pending_eval_and_emits_resumed_before_fast_paused(
     let _ = reader.join();
 }
 
+/// Returns a `ChildStdin` backed by a read-only handle so every write fails
+/// deterministically without relying on pipe EOF timing across concurrent test
+/// forks (a sibling test calling `fork()` before `exec()` can briefly keep an
+/// exited child's stdin pipe read-end open, causing small writes to succeed).
+fn failing_child_stdin() -> ChildStdin {
+    let readonly = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        ChildStdin::from(std::os::fd::OwnedFd::from(readonly))
+    }
+    #[cfg(windows)]
+    {
+        ChildStdin::from(std::os::windows::io::OwnedHandle::from(readonly))
+    }
+}
+
 #[test]
 fn python_write_failure_rolls_back_pending_eval_and_last_command() {
     let mut child = spawn_exiting_child();
-    let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+    let _ = child.stdin.take();
     let _ = child.wait();
+    let stdin = Arc::new(Mutex::new(failing_child_stdin()));
 
     let (channel, _events) = capturing_channel();
     let mut parser = PdbParser::new(Vec::new());
