@@ -641,6 +641,197 @@ async function run() {
     assert.equal(terminatedCount, 2)
   }
 
+  const measureZipImportReads = async <T>(
+    runImport: () => Promise<T>,
+  ): Promise<{ result: T; loadAsyncCount: number; entryReadCounts: Map<string, number> }> => {
+    let loadAsyncCount = 0
+    const entryReadCounts = new Map<string, number>()
+    const origLoadAsync = JSZip.loadAsync
+    const probeZip = new JSZip()
+    probeZip.file('__probe__', 'x')
+    const probeEntry = probeZip.file('__probe__')
+    assert.ok(probeEntry)
+    const zipObjProto = Object.getPrototypeOf(probeEntry) as {
+      async: (this: JSZip.JSZipObject, type: string, onUpdate?: unknown) => Promise<unknown>
+    }
+    const origAsync = zipObjProto.async
+
+    JSZip.loadAsync = function patchedLoadAsync(this: typeof JSZip, data, options) {
+      loadAsyncCount += 1
+      return origLoadAsync.call(this, data, options)
+    } as typeof JSZip.loadAsync
+
+    zipObjProto.async = function patchedAsync(type: string, onUpdate?: unknown) {
+      if (type === 'string' || type === 'nodebuffer' || type === 'uint8array') {
+        entryReadCounts.set(this.name, (entryReadCounts.get(this.name) ?? 0) + 1)
+      }
+      return origAsync.call(this, type, onUpdate)
+    }
+
+    try {
+      const result = await runImport()
+      return { result, loadAsyncCount, entryReadCounts }
+    } finally {
+      JSZip.loadAsync = origLoadAsync
+      zipObjProto.async = origAsync
+    }
+  }
+
+  // 16. Multi-feature 2-sheet workbook shares a single scanner XML decompression pass
+  // and skips wsXml decompression in capturePreservedXlsxParts for sheets without unmodeled parts.
+  {
+    const wb = new ExcelJS.Workbook()
+    const ws1 = wb.addWorksheet('Sheet1')
+    ws1.addRow(['Name', 'Score', 'Formula'])
+    ws1.addRow(['Alpha', 10, 'x'])
+    ws1.addRow(['Beta', 20, 'y'])
+    ws1.autoFilter = { from: 'A1', to: 'C3' }
+    ws1.getCell('B2').dataValidation = {
+      type: 'whole',
+      operator: 'between',
+      formulae: [1, 100],
+    }
+    ws1.addConditionalFormatting({
+      ref: 'B2:B3',
+      rules: [
+        {
+          type: 'cellIs',
+          operator: 'greaterThan',
+          formulae: [15],
+          priority: 1,
+          style: {
+            font: { color: { argb: 'FFAA0000' } },
+            fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFEB9C' } },
+          },
+        },
+      ],
+    })
+
+    const ws2 = wb.addWorksheet('Sheet2')
+    ws2.addRow(['Metric', 'Value'])
+    ws2.addRow(['Total', 30])
+
+    const raw = await wb.xlsx.writeBuffer()
+    const zip = await JSZip.loadAsync(raw)
+
+    const sheet1File = zip.file('xl/worksheets/sheet1.xml')
+    assert.ok(sheet1File)
+    let sheet1Xml = await sheet1File.async('string')
+    sheet1Xml = sheet1Xml.replace(
+      /<autoFilter\b([^>]*)\/>/,
+      '<autoFilter$1><filterColumn colId="0"><filters><filter val="Alpha"/></filters></filterColumn></autoFilter>',
+    )
+    sheet1Xml = sheet1Xml.replace('sqref="B2"', 'sqref="B:B"')
+    sheet1Xml = sheet1Xml.replace(
+      '</sheetData>',
+      '<row r="4"><c r="C4" t="str"><f>IF(1=1,"","")</f><v/></c></row></sheetData>',
+    )
+    zip.file('xl/worksheets/sheet1.xml', sheet1Xml)
+
+    const sheet2File = zip.file('xl/worksheets/sheet2.xml')
+    assert.ok(sheet2File)
+    let sheet2Xml = await sheet2File.async('string')
+    sheet2Xml = sheet2Xml.replace(
+      '</worksheet>',
+      '<tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>',
+    )
+    zip.file('xl/worksheets/sheet2.xml', sheet2Xml)
+    zip.file(
+      'xl/worksheets/_rels/sheet2.xml.rels',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>',
+    )
+    zip.file(
+      'xl/tables/table1.xml',
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Table1" displayName="Table1" ref="A1:B2"><tableColumns count="2"><tableColumn id="1" name="Metric"/><tableColumn id="2" name="Value"/></tableColumns></table>',
+    )
+    const ctFile = zip.file('[Content_Types].xml')
+    assert.ok(ctFile)
+    const ctXml = await ctFile.async('string')
+    zip.file(
+      '[Content_Types].xml',
+      ctXml.replace(
+        '</Types>',
+        '<Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/></Types>',
+      ),
+    )
+
+    const multiFeatureBuf = await zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
+    const { result, loadAsyncCount, entryReadCounts } = await measureZipImportReads(
+      () => xlsxBufferToSheetsWithMetadata(multiFeatureBuf),
+    )
+
+    assert.equal(loadAsyncCount, 2, 'Expected exactly 2 JSZip.loadAsync calls (ExcelJS + shared context)')
+    assert.equal(
+      entryReadCounts.get('xl/worksheets/sheet1.xml'),
+      2,
+      'Expected sheet1.xml to be decompressed once by ExcelJS and once by shared scanner context',
+    )
+
+    const importedSheet1 = result.sheets[0]
+    assert.ok(importedSheet1)
+    assert.ok(importedSheet1.dataVerification && Object.keys(importedSheet1.dataVerification).length > 0)
+    assert.ok(importedSheet1.filter && Object.keys(importedSheet1.filter).length > 0)
+    assert.ok(
+      importedSheet1.luckysheet_conditionformat_save
+      && importedSheet1.luckysheet_conditionformat_save.length > 0,
+    )
+    const emptyFormulaCell = importedSheet1.celldata?.find((cell) => cell.r === 3 && cell.c === 2)
+    assert.ok(emptyFormulaCell?.v)
+    assert.equal(emptyFormulaCell.v.v, '')
+    assert.equal(emptyFormulaCell.v.m, '')
+    assert.equal(result.hasUnmodeledParts, true)
+    assert.ok(result.workbookMetadata?.preservedParts)
+    assert.equal(result.workbookMetadata.preservedParts.sheets.length, 1)
+    assert.equal(result.workbookMetadata.preservedParts.sheets[0].originalSheetName, 'Sheet2')
+    assert.ok(result.workbookMetadata.preservedParts.parts['xl/tables/table1.xml'])
+  }
+
+  // 17. Single scanner (autoFilter) + empty-string formula shares one lazy JSZip load,
+  // and plain data-only workbooks still incur zero extra JSZip loads.
+  {
+    const wb = new ExcelJS.Workbook()
+    const ws1 = wb.addWorksheet('Sheet1')
+    ws1.addRow(['Item', 'Formula'])
+    ws1.addRow(['A', 'x'])
+    ws1.addRow(['B', 'y'])
+    ws1.autoFilter = { from: 'A1', to: 'B3' }
+    const raw = await wb.xlsx.writeBuffer()
+    const zip = await JSZip.loadAsync(raw)
+    const sheet1File = zip.file('xl/worksheets/sheet1.xml')
+    assert.ok(sheet1File)
+    let sheet1Xml = await sheet1File.async('string')
+    sheet1Xml = sheet1Xml.replace(
+      /<autoFilter\b([^>]*)\/>/,
+      '<autoFilter$1><filterColumn colId="0"><filters><filter val="A"/></filters></filterColumn></autoFilter>',
+    )
+    sheet1Xml = sheet1Xml.replace(
+      '</sheetData>',
+      '<row r="4"><c r="B4" t="str"><f>IF(1=1,"","")</f><v/></c></row></sheetData>',
+    )
+    zip.file('xl/worksheets/sheet1.xml', sheet1Xml)
+    const singleScannerBuf = await zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
+
+    const singleMeasured = await measureZipImportReads(
+      () => xlsxBufferToSheetsWithMetadata(singleScannerBuf),
+    )
+    assert.equal(singleMeasured.loadAsyncCount, 2, 'Expected 2 JSZip.loadAsync calls instead of 3')
+    assert.equal(
+      singleMeasured.entryReadCounts.get('xl/worksheets/sheet1.xml'),
+      2,
+      'Expected sheet1.xml to be decompressed once by ExcelJS and once by shared scanner context',
+    )
+    const importedSheet = singleMeasured.result.sheets[0]
+    assert.ok(importedSheet?.filter && Object.keys(importedSheet.filter).length > 0)
+    const emptyFormulaCell = importedSheet.celldata?.find((cell) => cell.r === 3 && cell.c === 1)
+    assert.equal(emptyFormulaCell?.v?.v, '')
+
+    const plainBuf = await buildMinimalXlsxBuffer()
+    const plainMeasured = await measureZipImportReads(
+      () => xlsxBufferToSheetsWithMetadata(plainBuf),
+    )
+    assert.equal(plainMeasured.loadAsyncCount, 1, 'Expected plain workbook to trigger only 1 JSZip.loadAsync call')
+  }
+
   console.log('xlsx-import-bounds tests passed')
 }
 
