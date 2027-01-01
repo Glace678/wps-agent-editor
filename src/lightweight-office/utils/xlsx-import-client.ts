@@ -7,11 +7,16 @@ import type { XlsxImportResult } from './xlsx-convert'
 import { loadXlsxConvert } from './xlsx-convert-loader'
 import {
   countSheetCells,
+  decodeXlsxImportChunkedPayloadAsync,
   decodeXlsxImportPayload,
   deserializeXlsxImportError,
+  isXlsxImportAbortError,
   isXlsxImportWorkerResponse,
   toXlsxImportAppError,
+  type XlsxImportChunkedPayload,
+  type XlsxImportSerializedPayload,
   type XlsxImportWorkerRequest,
+  type XlsxImportWorkerSuccessResponse,
 } from './xlsx-import-protocol'
 
 /** Small workbooks (<= 64 KiB) use the main-thread fast path to avoid worker cold-start latency. */
@@ -30,12 +35,16 @@ export interface ImportXlsxWorkbookOptions {
   forceWorker?: boolean
   minWorkerBytes?: number
   createWorker?: () => Worker
+  decodeSliceBudgetMs?: number
+  yieldToMain?: () => Promise<void>
 }
 
 export interface XlsxWorkbookImportResult extends XlsxImportResult {
   provisionalFingerprint: string
   cellCount: number
-  /** Immutable UTF-8 JSON buffer returned by the worker for deferred cache snapshotting. */
+  /** Immutable chunked UTF-8 JSON buffers returned by the worker for deferred cache snapshotting. */
+  serializedChunkPayload?: XlsxImportChunkedPayload
+  /** Legacy single UTF-8 JSON buffer returned by custom/mock workers for deferred cache snapshotting. */
   serializedPayloadBuffer?: ArrayBuffer
   usedWorker: boolean
 }
@@ -174,18 +183,59 @@ export async function importXlsxWorkbook(
 
   return new Promise<XlsxWorkbookImportResult>((resolve, reject) => {
     let settled = false
+    let workerReleased = false
 
-    const cleanup = (terminateWorker: boolean): void => {
+    const releaseWorker = (terminateWorker: boolean): void => {
+      if (workerReleased) {
+        return
+      }
+      workerReleased = true
       worker.removeEventListener('message', handleMessage)
       worker.removeEventListener('error', handleError)
       worker.removeEventListener('messageerror', handleMessageError)
-      if (signal) {
-        signal.removeEventListener('abort', handleAbort)
-      }
       if (terminateWorker || !reusable) {
         worker.terminate()
       } else {
         parkIdleWorker(worker)
+      }
+    }
+
+    const removeAbortListener = (): void => {
+      if (signal) {
+        signal.removeEventListener('abort', handleAbort)
+      }
+    }
+
+    const buildWorkerResult = (
+      responseData: XlsxImportWorkerSuccessResponse,
+      decoded: XlsxImportSerializedPayload,
+    ): XlsxWorkbookImportResult => {
+      const fullMetadata = responseData.preservedParts
+        ? { ...(decoded.workbookMetadata ?? {}), preservedParts: responseData.preservedParts }
+        : decoded.workbookMetadata
+      if (fullMetadata) {
+        attachWorkbookMetadataToSheets(decoded.sheets, fullMetadata)
+      }
+      return {
+        sheets: decoded.sheets,
+        ...(decoded.definedNames && decoded.definedNames.length > 0
+          ? { definedNames: decoded.definedNames }
+          : {}),
+        ...(fullMetadata ? { workbookMetadata: fullMetadata } : {}),
+        hasUnsupportedCharts: responseData.hasUnsupportedCharts,
+        unsupportedChartCount: responseData.unsupportedChartCount,
+        hasUnmodeledParts: responseData.hasUnmodeledParts ?? responseData.hasUnsupportedCharts,
+        unmodeledPartCount: responseData.unmodeledPartCount ?? responseData.unsupportedChartCount,
+        counts: responseData.counts ?? createEmptyUnmodeledPartCounts(),
+        provisionalFingerprint: responseData.provisionalFingerprint,
+        cellCount: responseData.cellCount,
+        ...(responseData.chunkedPayload
+          ? { serializedChunkPayload: responseData.chunkedPayload }
+          : {}),
+        ...(responseData.payloadBuffer
+          ? { serializedPayloadBuffer: responseData.payloadBuffer }
+          : {}),
+        usedWorker: true,
       }
     }
 
@@ -194,7 +244,8 @@ export async function importXlsxWorkbook(
         return
       }
       settled = true
-      cleanup(true)
+      releaseWorker(true)
+      removeAbortListener()
       reject(createAbortError())
     }
 
@@ -203,7 +254,8 @@ export async function importXlsxWorkbook(
         return
       }
       settled = true
-      cleanup(true)
+      releaseWorker(true)
+      removeAbortListener()
       const detail = typeof event.message === 'string' && event.message.length > 0
         ? event.message
         : 'XLSX import worker encountered an unexpected error'
@@ -215,7 +267,8 @@ export async function importXlsxWorkbook(
         return
       }
       settled = true
-      cleanup(true)
+      releaseWorker(true)
+      removeAbortListener()
       reject(new AppError({
         code: 'conversion-failed',
         message: 'XLSX import worker returned an unreadable message',
@@ -232,38 +285,65 @@ export async function importXlsxWorkbook(
       if (event.data.requestId !== requestId) {
         return
       }
-      settled = true
-      cleanup(false)
+      releaseWorker(false)
 
       if (!event.data.ok) {
+        settled = true
+        removeAbortListener()
         reject(deserializeXlsxImportError(event.data.error))
         return
       }
 
+      const responseData = event.data
+      if (responseData.chunkedPayload) {
+        void decodeXlsxImportChunkedPayloadAsync(responseData.chunkedPayload, {
+          signal,
+          sliceBudgetMs: options?.decodeSliceBudgetMs,
+          yieldToMain: options?.yieldToMain,
+        }).then(
+          (decoded) => {
+            if (settled) {
+              return
+            }
+            if (signal?.aborted) {
+              settled = true
+              removeAbortListener()
+              reject(createAbortError())
+              return
+            }
+            settled = true
+            removeAbortListener()
+            resolve(buildWorkerResult(responseData, decoded))
+          },
+          (error: unknown) => {
+            if (settled) {
+              return
+            }
+            settled = true
+            removeAbortListener()
+            if (isXlsxImportAbortError(error)) {
+              reject(error)
+              return
+            }
+            reject(toXlsxImportAppError(error))
+          },
+        )
+        return
+      }
+
+      settled = true
+      removeAbortListener()
+      if (!responseData.payloadBuffer) {
+        reject(new AppError({
+          code: 'conversion-failed',
+          message: 'XLSX import worker returned an empty payload',
+        }))
+        return
+      }
+
       try {
-        const decoded = decodeXlsxImportPayload(event.data.payloadBuffer)
-        const fullMetadata = event.data.preservedParts
-          ? { ...(decoded.workbookMetadata ?? {}), preservedParts: event.data.preservedParts }
-          : decoded.workbookMetadata
-        if (fullMetadata) {
-          attachWorkbookMetadataToSheets(decoded.sheets, fullMetadata)
-        }
-        resolve({
-          sheets: decoded.sheets,
-          ...(decoded.definedNames && decoded.definedNames.length > 0
-            ? { definedNames: decoded.definedNames }
-            : {}),
-          ...(fullMetadata ? { workbookMetadata: fullMetadata } : {}),
-          hasUnsupportedCharts: event.data.hasUnsupportedCharts,
-          unsupportedChartCount: event.data.unsupportedChartCount,
-          hasUnmodeledParts: event.data.hasUnmodeledParts ?? event.data.hasUnsupportedCharts,
-          unmodeledPartCount: event.data.unmodeledPartCount ?? event.data.unsupportedChartCount,
-          counts: event.data.counts ?? createEmptyUnmodeledPartCounts(),
-          provisionalFingerprint: event.data.provisionalFingerprint,
-          cellCount: event.data.cellCount,
-          serializedPayloadBuffer: event.data.payloadBuffer,
-          usedWorker: true,
-        })
+        const decoded = decodeXlsxImportPayload(responseData.payloadBuffer)
+        resolve(buildWorkerResult(responseData, decoded))
       } catch (error) {
         reject(toXlsxImportAppError(error))
       }
@@ -285,7 +365,8 @@ export async function importXlsxWorkbook(
     } catch (error) {
       if (!settled) {
         settled = true
-        cleanup(true)
+        releaseWorker(true)
+        removeAbortListener()
         reject(toXlsxImportAppError(error))
       }
     }
