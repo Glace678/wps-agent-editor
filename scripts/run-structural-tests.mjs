@@ -193,6 +193,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-merge-extract-fidelity.ts',
   'test-pdf-multipage-selection.ts',
   'test-pdf-normalize-rect.ts',
+  'test-pdf-note-no-rotate-bounds.ts',
   'test-pdf-offscreen-rerender.ts',
   'test-pdf-organizer-thumbnails.ts',
   'test-pdf-outline-and-links.ts',

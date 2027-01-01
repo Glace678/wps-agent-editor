@@ -14,7 +14,7 @@ import { DEFAULT_MAX_JOURNAL_STEPS, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, sanitizeH
 import { destroyObject, withPdfHandles } from './worker/handles'
 import { detectImageMime } from './pdf-image-header'
 import { PdfWorkerError, mupdf, trimStore, type OpenDocumentState } from './mupdf-engine'
-import { denormalizeQuad, denormalizeRect, getPageRotation, normalizePdfRotation, pageBounds } from './mupdf-geometry'
+import { denormalizeAnnotationRect, denormalizeQuad, denormalizeRect, getPageRotation, normalizePdfRotation, pageBounds } from './mupdf-geometry'
 import { checkpointDocumentJournal, findAnnotationOnPage, findEditableAnnotation, getJournalStepCount, invalidateAnnotationIndex, isAnnotationIndexReady, readWaeRecord, writeMetadata } from './mupdf-annotations'
 import { applyStampAppearance, applyTextAppearance, updateStampAppearanceRect, updateTextAppearanceRect } from './mupdf-appearance'
 import { collectWaeAnnotationIds, graftPagesWithAnnotations } from './mupdf-graft'
@@ -341,7 +341,7 @@ export function createMarkupAnnotation(
       annotation.setCreationDate(now)
       annotation.setModificationDate(now)
       if (record.type === 'note') {
-        annotation.setRect(denormalizeRect(page, record.rect))
+        annotation.setRect(denormalizeAnnotationRect(page, annotation, record.rect))
         annotation.setIcon(record.icon?.trim() || 'Comment')
       } else {
         const quads = record.quadPoints.length > 0
@@ -394,7 +394,7 @@ export function updateReviewAnnotation(
       annotation.setQuadPoints(patch.quadPoints.map((quad) => denormalizeQuad(page, quad)))
     }
     if (patch.rect !== undefined && annotation.hasRect()) {
-      annotation.setRect(denormalizeRect(page, patch.rect))
+      annotation.setRect(denormalizeAnnotationRect(page, annotation, patch.rect))
     }
     annotation.setModificationDate(new Date())
     annotation.update()
@@ -429,7 +429,7 @@ export function updateAnnotationGeometry(
     } else if (record.type === 'image') {
       updateStampAppearanceRect(state, located.page, located.annotation, record)
     } else if (located.annotation.hasRect()) {
-      located.annotation.setRect(denormalizeRect(located.page, record.rect))
+      located.annotation.setRect(denormalizeAnnotationRect(located.page, located.annotation, record.rect))
       located.annotation.setModificationDate(new Date())
       located.annotation.update()
     }

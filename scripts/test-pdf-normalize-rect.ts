@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { denormalizeRect, normalizeRect } from '../src/lightweight-office/pdf/mupdf-geometry'
+import { denormalizeNoRotateRect, denormalizeRect, normalizeRect } from '../src/lightweight-office/pdf/mupdf-geometry'
 
 type GeometryPage = Parameters<typeof normalizeRect>[0]
 type PdfBox = [number, number, number, number]
@@ -7,11 +7,24 @@ type PdfBox = [number, number, number, number]
 const CROP_BOX: PdfBox = [50, 100, 550, 700] // width = 500, height = 600
 const EPSILON = 1e-9
 
-function makePage(bounds: PdfBox): GeometryPage {
+function makePage(bounds: PdfBox, rotation = 0): GeometryPage {
   return {
     getBounds(box?: string): PdfBox {
       assert.equal(box, 'CropBox')
       return bounds
+    },
+    getObject() {
+      return {
+        getInheritable(key: string) {
+          assert.equal(key, 'Rotate')
+          return {
+            isNumber: () => true,
+            asNumber: () => rotation,
+            destroy() {},
+          }
+        },
+        destroy() {},
+      }
     },
   } as unknown as GeometryPage
 }
@@ -129,4 +142,15 @@ for (const [label, rect] of [
   assert.ok(normalized.x + normalized.width <= 1 + EPSILON, `${label} x + width <= 1`)
   assert.ok(normalized.y + normalized.height <= 1 + EPSILON, `${label} y + height <= 1`)
   assertBoxClose(denormalizeRect(page, normalized), rect, `${label} identity round-trip`)
+}
+
+// 9. denormalizeNoRotateRect applies IS_NO_ROTATE upper-left anchor compensation per /Rotate angle.
+{
+  const target = { x: 0.3, y: 0.25, width: 0.1, height: 0.05 }
+  // CROP_BOX = [50, 100, 550, 700] -> width = 500, height = 600
+  // r = [200, 250, 250, 280], w = 50, h = 30
+  assertBoxClose(denormalizeNoRotateRect(makePage(CROP_BOX, 0), target), [200, 250, 250, 280], 'no-rotate R0')
+  assertBoxClose(denormalizeNoRotateRect(makePage(CROP_BOX, 90), target), [150, 250, 200, 280], 'no-rotate R90')
+  assertBoxClose(denormalizeNoRotateRect(makePage(CROP_BOX, 180), target), [150, 220, 200, 250], 'no-rotate R180')
+  assertBoxClose(denormalizeNoRotateRect(makePage(CROP_BOX, 270), target), [200, 220, 250, 250], 'no-rotate R270')
 }

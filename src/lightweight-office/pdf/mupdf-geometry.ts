@@ -69,6 +69,43 @@ export function denormalizeRect(
   ]
 }
 
+const PDF_ANNOT_FLAG_NO_ROTATE = 16
+
+export function hasNoRotateFlag(annotation: InstanceType<typeof mupdf.PDFAnnotation>): boolean {
+  if (typeof annotation.getFlags !== 'function') return false
+  const noRotateFlag = mupdf?.PDFAnnotation?.IS_NO_ROTATE ?? PDF_ANNOT_FLAG_NO_ROTATE
+  return (annotation.getFlags() & noRotateFlag) !== 0
+}
+
+export function denormalizeNoRotateRect(
+  page: InstanceType<typeof mupdf.PDFPage>,
+  rect: PdfNormalizedRect,
+): [number, number, number, number] {
+  const r = denormalizeRect(page, rect)
+  const w = r[2] - r[0]
+  const h = r[3] - r[1]
+  switch (getPageRotation(page)) {
+    case 90:
+      return [r[0] - w, r[1], r[0], r[3]]
+    case 180:
+      return [r[0] - w, r[1] - h, r[0], r[1]]
+    case 270:
+      return [r[0], r[1] - h, r[2], r[1]]
+    default:
+      return r
+  }
+}
+
+export function denormalizeAnnotationRect(
+  page: InstanceType<typeof mupdf.PDFPage>,
+  annotation: InstanceType<typeof mupdf.PDFAnnotation>,
+  rect: PdfNormalizedRect,
+): [number, number, number, number] {
+  return hasNoRotateFlag(annotation)
+    ? denormalizeNoRotateRect(page, rect)
+    : denormalizeRect(page, rect)
+}
+
 export function normalizeQuad(
   page: InstanceType<typeof mupdf.PDFPage>,
   quad: readonly number[],
