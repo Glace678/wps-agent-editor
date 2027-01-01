@@ -108,6 +108,7 @@ pub async fn run_agent_chat(
 
     let mut executed_tools = Vec::new();
     let mut run_read_cache = RunReadCache::default();
+    let mut message_rounds: Vec<Option<usize>> = vec![None; provider_messages.len()];
     let mut total_usage = AgentCacheUsage::default();
     let mut response_text = String::new();
     for round in 0..=MAX_TOOL_ROUNDS {
@@ -201,6 +202,7 @@ pub async fn run_agent_chat(
         }
 
         let mut tool_entries = Vec::with_capacity(calls.len());
+        let mut pending_read_cache: Vec<(usize, Map<String, Value>, Value)> = Vec::new();
         let mut round_ledger = coordinated_edit::ExecutionLedger::new(run_id);
         let mut round_aborted_index: Option<usize> = None;
         let total_calls = calls.len();
@@ -257,7 +259,22 @@ pub async fn run_agent_chat(
                             )
                             .await;
                         if let Ok(ref live_result) = outcome {
-                            run_read_cache.record_read_result(&call.args, live_result, round + 1);
+                            if live_result.get("errorCode").and_then(Value::as_str)
+                                == Some("STALE_VERSION")
+                            {
+                                run_read_cache.record_read_result(
+                                    &call.args,
+                                    live_result,
+                                    round + 1,
+                                );
+                                pending_read_cache.clear();
+                            } else {
+                                pending_read_cache.push((
+                                    tool_entries.len(),
+                                    call.args.clone(),
+                                    live_result.clone(),
+                                ));
+                            }
                         }
                         outcome
                     }
@@ -268,6 +285,7 @@ pub async fn run_agent_chat(
                     .await;
                 if is_write_doc_tool {
                     run_read_cache.invalidate();
+                    pending_read_cache.clear();
                 }
                 outcome
             } else if is_reference_tool(&call.tool) {
@@ -429,19 +447,36 @@ pub async fn run_agent_chat(
             ledger_event.result = Some(round_ledger.to_value());
             runtime.emit_event(window, instance_id, &ledger_event)?;
         }
-        let tool_context = build_tool_context(&tool_entries, MAX_TOOL_CONTEXT_CHARS)?;
+        let tool_context_build = build_tool_context(&tool_entries, MAX_TOOL_CONTEXT_CHARS)?;
+        for (entry_pos, args, result) in pending_read_cache {
+            if tool_context_build.entry_outcomes.get(entry_pos).copied()
+                == Some(ToolContextEntryOutcome::Intact)
+            {
+                run_read_cache.record_read_result(&args, &result, round + 1);
+            }
+        }
+        let tool_context = tool_context_build.text;
         provider_messages.push(ProviderMessage {
             role: "assistant".to_owned(),
             content: response_text.clone(),
             reasoning_content: round_reasoning,
         });
+        message_rounds.push(Some(round + 1));
         provider_messages.push(ProviderMessage::new(
             "user",
             format!(
                 "The host executed your requested tools. Continue from these authoritative results and do not claim anything beyond them:\n{tool_context}"
             ),
         ));
-        enforce_provider_request_budget(&mut provider_messages, MAX_REQUEST_CHARS);
+        message_rounds.push(Some(round + 1));
+        let affected_rounds = enforce_provider_request_budget_with_rounds(
+            &mut provider_messages,
+            &mut message_rounds,
+            MAX_REQUEST_CHARS,
+        );
+        if !affected_rounds.is_empty() {
+            run_read_cache.evict_rounds(&affected_rounds);
+        }
     }
 
     let result = AgentTaskResult::from_agent(
@@ -625,9 +660,12 @@ const PRESERVED_RESULT_CONTROL_KEYS: &[&str] = &[
     "providerId",
     "model",
     "revision",
+    "baseRevision",
     "source",
+    "mode",
     "dirty",
     "dirtyWarning",
+    "stale",
     "truncated",
     "cacheHit",
     "blockCount",
@@ -635,13 +673,54 @@ const PRESERVED_RESULT_CONTROL_KEYS: &[&str] = &[
     "totalPages",
     "totalSheets",
     "totalSlides",
+    "startBlock",
+    "endBlock",
+    "startPage",
+    "endPage",
+    "startSlide",
+    "endSlide",
     "sheet",
     "activeSheet",
     "returnedRange",
     "totalUsedRange",
     "nextRowRange",
     "nextColRange",
+    "stableRef",
+    "resolvedAnchor",
+];
+
+const DEGRADED_SUMMARY_PRIORITY_KEYS: &[&str] = &[
+    "errorCode",
+    "code",
     "docVersion",
+    "currentVersion",
+    "revision",
+    "baseRevision",
+    "mode",
+    "sheet",
+    "activeSheet",
+    "returnedRange",
+    "totalUsedRange",
+    "nextRowRange",
+    "nextColRange",
+    "startBlock",
+    "endBlock",
+    "startPage",
+    "endPage",
+    "startSlide",
+    "endSlide",
+    "totalBlocks",
+    "totalPages",
+    "totalSlides",
+    "totalSheets",
+    "blockCount",
+    "stableRef",
+    "resolvedAnchor",
+    "partialSuccess",
+    "rollbackToken",
+    "stale",
+    "dirty",
+    "dirtyWarning",
 ];
 
 const MAX_READ_CACHE_SUMMARY_CHARS: usize = 240;
@@ -898,6 +977,11 @@ impl RunReadCache {
         );
     }
 
+    fn evict_rounds(&mut self, evicted_rounds: &HashSet<usize>) {
+        self.entries
+            .retain(|_, entry| !evicted_rounds.contains(&entry.ref_round));
+    }
+
     fn invalidate(&mut self) {
         self.current_doc_version = None;
         self.entries.clear();
@@ -997,9 +1081,27 @@ fn entry_shell_chars(entry: &ToolContextEntry, include_args_summary: bool) -> Ap
     Ok(json_serialized_chars(&shell)?.saturating_sub(4))
 }
 
-fn build_tool_context(entries: &[ToolContextEntry], max_chars: usize) -> AppResult<String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolContextEntryOutcome {
+    Intact,
+    Truncated,
+    Dropped,
+}
+
+struct ToolContextBuildResult {
+    text: String,
+    entry_outcomes: Vec<ToolContextEntryOutcome>,
+}
+
+fn build_tool_context(
+    entries: &[ToolContextEntry],
+    max_chars: usize,
+) -> AppResult<ToolContextBuildResult> {
     if entries.is_empty() {
-        return Ok("[]".to_owned());
+        return Ok(ToolContextBuildResult {
+            text: "[]".to_owned(),
+            entry_outcomes: Vec::new(),
+        });
     }
 
     let array_overhead = 2usize.saturating_add(entries.len().saturating_sub(1));
@@ -1040,7 +1142,10 @@ fn build_tool_context(entries: &[ToolContextEntry], max_chars: usize) -> AppResu
                 build_tool_context_entry_object(entry, include_args_summary, entry.result.clone())
             })
             .collect();
-        return Ok(serde_json::to_string(&items)?);
+        return Ok(ToolContextBuildResult {
+            text: serde_json::to_string(&items)?,
+            entry_outcomes: vec![ToolContextEntryOutcome::Intact; entries.len()],
+        });
     }
 
     // Max-Min Fair Share: satisfy smaller tool results in full first and roll
@@ -1063,12 +1168,17 @@ fn build_tool_context(entries: &[ToolContextEntry], max_chars: usize) -> AppResu
     }
 
     let mut items = Vec::with_capacity(entries.len());
+    let mut entry_outcomes = Vec::with_capacity(entries.len());
     for (idx, entry) in entries.iter().enumerate() {
-        let bounded_result = if orig_result_chars[idx] <= quotas[idx] {
-            entry.result.clone()
+        let (bounded_result, outcome) = if orig_result_chars[idx] <= quotas[idx] {
+            (entry.result.clone(), ToolContextEntryOutcome::Intact)
         } else {
-            truncate_tool_result_value(&entry.result, quotas[idx])?
+            (
+                truncate_tool_result_value(&entry.result, quotas[idx])?,
+                ToolContextEntryOutcome::Truncated,
+            )
         };
+        entry_outcomes.push(outcome);
         items.push(build_tool_context_entry_object(
             entry,
             include_args_summary,
@@ -1078,18 +1188,28 @@ fn build_tool_context(entries: &[ToolContextEntry], max_chars: usize) -> AppResu
 
     let serialized = serde_json::to_string(&items)?;
     if serialized.chars().count() <= max_chars {
-        return Ok(serialized);
+        return Ok(ToolContextBuildResult {
+            text: serialized,
+            entry_outcomes,
+        });
     }
     // Hard post-serialization budget guard: pop trailing degraded entries
     // until the serialized JSON array fits within `max_chars`.
     while !items.is_empty() {
         items.pop();
+        entry_outcomes[items.len()] = ToolContextEntryOutcome::Dropped;
         let candidate = serde_json::to_string(&items)?;
         if candidate.chars().count() <= max_chars {
-            return Ok(candidate);
+            return Ok(ToolContextBuildResult {
+                text: candidate,
+                entry_outcomes,
+            });
         }
     }
-    Ok("[]".to_owned())
+    Ok(ToolContextBuildResult {
+        text: "[]".to_owned(),
+        entry_outcomes,
+    })
 }
 
 fn truncate_array_for_json_budget(arr: &[Value], max_json_chars: usize) -> AppResult<Vec<Value>> {
@@ -1122,29 +1242,44 @@ fn build_degraded_tool_result_summary(
         _ => Value::Null,
     };
     summary.insert("success".to_owned(), success_val);
-    if let Some(error_val) = value.get("error") {
-        if !error_val.is_null() {
-            summary.insert("error".to_owned(), error_val.clone());
-        }
-    }
     summary.insert("truncated".to_owned(), Value::Bool(true));
     summary.insert("originalChars".to_owned(), json!(original_chars));
 
-    // If `error` itself is huge (whether string, object, or array), trim it
-    // into a bounded string preview so metadata + preview fit within `max_chars`.
-    if json_serialized_chars(&summary)? > max_chars {
-        if let Some(err_val) = summary.get("error").cloned() {
-            let err_text = match err_val {
-                Value::String(text) => text,
-                other => serde_json::to_string(&other).unwrap_or_default(),
-            };
-            summary.insert("error".to_owned(), Value::String(String::new()));
-            let base = json_serialized_chars(&summary)?;
-            let err_budget = max_chars.saturating_sub(base).saturating_add(2);
-            summary.insert(
-                "error".to_owned(),
-                Value::String(truncate_string_for_json_budget(&err_text, err_budget)),
-            );
+    for &key in DEGRADED_SUMMARY_PRIORITY_KEYS {
+        let Some(field_val) = value.get(key) else {
+            continue;
+        };
+        if field_val.is_null() {
+            continue;
+        }
+        summary.insert(key.to_owned(), field_val.clone());
+        if json_serialized_chars(&summary)? > max_chars {
+            summary.remove(key);
+        }
+    }
+
+    // Preserve `error` in the remaining budget, trimming it into a bounded
+    // string preview if needed so metadata + preview stay within `max_chars`.
+    if let Some(error_val) = value.get("error") {
+        if !error_val.is_null() {
+            summary.insert("error".to_owned(), error_val.clone());
+            if json_serialized_chars(&summary)? > max_chars {
+                let err_text = match error_val {
+                    Value::String(text) => text.clone(),
+                    other => serde_json::to_string(other)?,
+                };
+                summary.insert("error".to_owned(), Value::String(String::new()));
+                let base = json_serialized_chars(&summary)?;
+                if base <= max_chars {
+                    let err_budget = (max_chars - base).saturating_add(2);
+                    summary.insert(
+                        "error".to_owned(),
+                        Value::String(truncate_string_for_json_budget(&err_text, err_budget)),
+                    );
+                } else {
+                    summary.remove("error");
+                }
+            }
         }
     }
 
@@ -1244,10 +1379,34 @@ fn provider_message_chars(message: &ProviderMessage) -> usize {
 const REQUEST_BUDGET_LOW_WATERMARK_NUM: usize = 65;
 const REQUEST_BUDGET_LOW_WATERMARK_DEN: usize = 100;
 
+fn remove_message_with_round(
+    messages: &mut Vec<ProviderMessage>,
+    message_rounds: &mut Vec<Option<usize>>,
+    index: usize,
+    affected_rounds: &mut HashSet<usize>,
+) -> ProviderMessage {
+    if let Some(round) = message_rounds.remove(index) {
+        affected_rounds.insert(round);
+    }
+    messages.remove(index)
+}
+
+#[cfg(test)]
 fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_chars: usize) {
+    let mut message_rounds = vec![None; messages.len()];
+    let _ = enforce_provider_request_budget_with_rounds(messages, &mut message_rounds, max_chars);
+}
+
+fn enforce_provider_request_budget_with_rounds(
+    messages: &mut Vec<ProviderMessage>,
+    message_rounds: &mut Vec<Option<usize>>,
+    max_chars: usize,
+) -> HashSet<usize> {
+    debug_assert_eq!(messages.len(), message_rounds.len());
+    let mut affected_rounds = HashSet::new();
     let mut total_chars: usize = messages.iter().map(provider_message_chars).sum();
     if total_chars <= max_chars {
-        return;
+        return affected_rounds;
     }
 
     let low_watermark_chars = (max_chars.saturating_mul(REQUEST_BUDGET_LOW_WATERMARK_NUM)
@@ -1272,7 +1431,8 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
             break;
         };
         let drop_index = search_from + relative_drop;
-        let removed = messages.remove(drop_index);
+        let removed =
+            remove_message_with_round(messages, message_rounds, drop_index, &mut affected_rounds);
         total_chars = total_chars.saturating_sub(provider_message_chars(&removed));
         // If we dropped an intermediate assistant turn and its paired tool-result
         // user turn is also before the protected tail, drop it together when still
@@ -1280,7 +1440,12 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
         if total_chars > low_watermark_chars && removed.role == "assistant" {
             let protected_start = messages.len().saturating_sub(2);
             if drop_index < protected_start && messages[drop_index].role == "user" {
-                let paired = messages.remove(drop_index);
+                let paired = remove_message_with_round(
+                    messages,
+                    message_rounds,
+                    drop_index,
+                    &mut affected_rounds,
+                );
                 total_chars = total_chars.saturating_sub(provider_message_chars(&paired));
             }
         }
@@ -1299,49 +1464,79 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
         if !has_later_user {
             break;
         }
-        let removed = messages.remove(first_non_system);
+        let removed = remove_message_with_round(
+            messages,
+            message_rounds,
+            first_non_system,
+            &mut affected_rounds,
+        );
         total_chars = total_chars.saturating_sub(provider_message_chars(&removed));
     }
 
     if total_chars <= max_chars {
-        return;
+        debug_assert_eq!(messages.len(), message_rounds.len());
+        return affected_rounds;
     }
 
     // 2. If still over budget after pruning intermediate rounds, trim the
     // latest assistant turn (reasoning first, then content), then any earlier
     // opening user prompt, and finally the latest user tool-result turn.
     let protected_start = messages.len().saturating_sub(2);
-    for message in messages.iter_mut().skip(protected_start) {
+    for (message, round_opt) in messages
+        .iter_mut()
+        .zip(message_rounds.iter())
+        .skip(protected_start)
+    {
         if total_chars <= max_chars {
             break;
         }
         if message.role != "assistant" {
             continue;
         }
-        trim_message_to_budget(message, &mut total_chars, max_chars);
-    }
-
-    if total_chars > max_chars {
-        for message in messages.iter_mut().take(protected_start) {
-            if total_chars <= max_chars {
-                break;
+        if trim_message_to_budget(message, &mut total_chars, max_chars) {
+            if let Some(round) = *round_opt {
+                affected_rounds.insert(round);
             }
-            if message.role == "system" {
-                continue;
-            }
-            trim_message_to_budget(message, &mut total_chars, max_chars);
         }
     }
 
     if total_chars > max_chars {
-        for message in messages.iter_mut().skip(protected_start) {
+        for (message, round_opt) in messages
+            .iter_mut()
+            .zip(message_rounds.iter())
+            .take(protected_start)
+        {
             if total_chars <= max_chars {
                 break;
             }
             if message.role == "system" {
                 continue;
             }
-            trim_message_to_budget(message, &mut total_chars, max_chars);
+            if trim_message_to_budget(message, &mut total_chars, max_chars) {
+                if let Some(round) = *round_opt {
+                    affected_rounds.insert(round);
+                }
+            }
+        }
+    }
+
+    if total_chars > max_chars {
+        for (message, round_opt) in messages
+            .iter_mut()
+            .zip(message_rounds.iter())
+            .skip(protected_start)
+        {
+            if total_chars <= max_chars {
+                break;
+            }
+            if message.role == "system" {
+                continue;
+            }
+            if trim_message_to_budget(message, &mut total_chars, max_chars) {
+                if let Some(round) = *round_opt {
+                    affected_rounds.insert(round);
+                }
+            }
         }
     }
 
@@ -1364,13 +1559,16 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
         }
         if messages[idx].role == "user" && remaining_users <= 1 {
             messages[idx].content = "[truncated]".to_owned();
+            if let Some(round) = message_rounds[idx] {
+                affected_rounds.insert(round);
+            }
             idx += 1;
             continue;
         }
         if messages[idx].role == "user" {
             remaining_users = remaining_users.saturating_sub(1);
         }
-        messages.remove(idx);
+        remove_message_with_round(messages, message_rounds, idx, &mut affected_rounds);
     }
     while let Some(first_non_system) = messages.iter().position(|message| message.role != "system")
     {
@@ -1383,19 +1581,31 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
         if !has_later_user {
             break;
         }
-        messages.remove(first_non_system);
+        remove_message_with_round(
+            messages,
+            message_rounds,
+            first_non_system,
+            &mut affected_rounds,
+        );
     }
+
+    debug_assert_eq!(messages.len(), message_rounds.len());
+    affected_rounds
 }
 
 fn trim_message_to_budget(
     message: &mut ProviderMessage,
     total_chars: &mut usize,
     max_chars: usize,
-) {
+) -> bool {
+    let mut trimmed = false;
     if let Some(reasoning) = message.reasoning_content.as_deref() {
         let len = reasoning.chars().count();
         let excess = total_chars.saturating_sub(max_chars);
         let keep = len.saturating_sub(excess);
+        if keep < len {
+            trimmed = true;
+        }
         if keep == 0 {
             message.reasoning_content = None;
         } else {
@@ -1407,9 +1617,13 @@ fn trim_message_to_budget(
         let len = message.content.chars().count();
         let excess = total_chars.saturating_sub(max_chars);
         let keep = len.saturating_sub(excess);
+        if keep < len {
+            trimmed = true;
+        }
         message.content = truncate_chars(&message.content, keep);
         *total_chars = total_chars.saturating_sub(len - keep);
     }
+    trimmed
 }
 
 #[cfg(test)]
@@ -1764,7 +1978,8 @@ mod tests {
         }];
 
         let context = build_tool_context(&entries, MAX_TOOL_CONTEXT_CHARS)
-            .expect("build_tool_context should succeed");
+            .expect("build_tool_context should succeed")
+            .text;
         assert!(
             context.chars().count() < 512,
             "expected compact tool context without echoed 64 KiB args, got {} chars",
@@ -1813,7 +2028,8 @@ mod tests {
         ];
 
         let context_80k = build_tool_context(&entries_80k, MAX_TOOL_CONTEXT_CHARS)
-            .expect("80 KiB read_document + replace_text should succeed");
+            .expect("80 KiB read_document + replace_text should succeed")
+            .text;
         assert!(context_80k.chars().count() <= MAX_TOOL_CONTEXT_CHARS);
         let parsed_80k: Vec<Value> =
             serde_json::from_str(&context_80k).expect("80 KiB context must be valid JSON");
@@ -1846,7 +2062,8 @@ mod tests {
         ];
 
         let context_256k = build_tool_context(&entries_256k, MAX_TOOL_CONTEXT_CHARS)
-            .expect("256 KiB read_document + replace_text should succeed");
+            .expect("256 KiB read_document + replace_text should succeed")
+            .text;
         assert!(
             context_256k.chars().count() <= MAX_TOOL_CONTEXT_CHARS,
             "context length {} exceeded MAX_TOOL_CONTEXT_CHARS {}",
@@ -1894,7 +2111,8 @@ mod tests {
             },
         ];
         let context_blocks = build_tool_context(&entries_blocks, MAX_TOOL_CONTEXT_CHARS)
-            .expect("blocks read_document should succeed");
+            .expect("blocks read_document should succeed")
+            .text;
         assert!(context_blocks.chars().count() <= MAX_TOOL_CONTEXT_CHARS);
         let parsed_blocks: Vec<Value> =
             serde_json::from_str(&context_blocks).expect("blocks context must be valid JSON");
@@ -1939,7 +2157,8 @@ mod tests {
         // 5 delegate_task calls (2 KiB task + 14 KiB response each) fit within 128 KiB.
         let five_entries = make_delegation_entries(5, 14 * 1024);
         let five_context = build_tool_context(&five_entries, MAX_TOOL_CONTEXT_CHARS)
-            .expect("5 delegate_task context should succeed");
+            .expect("5 delegate_task context should succeed")
+            .text;
         assert!(five_context.chars().count() <= MAX_TOOL_CONTEXT_CHARS);
         let five_parsed: Vec<Value> =
             serde_json::from_str(&five_context).expect("5 delegate_task must be valid JSON");
@@ -1958,7 +2177,8 @@ mod tests {
         // exceed 128 KiB and must be fairly truncated per peer without dropping any peer.
         let eight_entries = make_delegation_entries(MAX_TOOLS_PER_ROUND, 24 * 1024);
         let eight_context = build_tool_context(&eight_entries, MAX_TOOL_CONTEXT_CHARS)
-            .expect("8 delegate_task context should succeed");
+            .expect("8 delegate_task context should succeed")
+            .text;
         assert!(eight_context.chars().count() <= MAX_TOOL_CONTEXT_CHARS);
         let eight_parsed: Vec<Value> =
             serde_json::from_str(&eight_context).expect("8 delegate_task must be valid JSON");
@@ -1994,8 +2214,9 @@ mod tests {
                 "content": chinese_payload,
             }),
         }];
-        let utf8_context =
-            build_tool_context(&entries_utf8, 1024).expect("UTF-8 truncation should succeed");
+        let utf8_context = build_tool_context(&entries_utf8, 1024)
+            .expect("UTF-8 truncation should succeed")
+            .text;
         assert!(
             utf8_context.chars().count() <= 1024,
             "UTF-8 context {} exceeded 1024 chars",
@@ -2029,8 +2250,9 @@ mod tests {
                 }
             }),
         }];
-        let nested_context =
-            build_tool_context(&nested_entries, 512).expect("nested fallback should succeed");
+        let nested_context = build_tool_context(&nested_entries, 512)
+            .expect("nested fallback should succeed")
+            .text;
         assert!(
             nested_context.chars().count() <= 512,
             "nested fallback {} exceeded 512 chars",
@@ -2139,5 +2361,273 @@ mod tests {
             cache.lookup(&outline_query),
             ReadCacheLookup::Hit(_)
         ));
+    }
+
+    #[test]
+    fn tool_context_reports_intact_truncated_and_dropped_outcomes() {
+        let mut cache = RunReadCache::default();
+        let small_args: Map<String, Value> =
+            serde_json::from_value(json!({ "mode": "outline" })).unwrap();
+        let large_args: Map<String, Value> =
+            serde_json::from_value(json!({ "startBlock": 1, "endBlock": 500 })).unwrap();
+        let dropped_args: Map<String, Value> =
+            serde_json::from_value(json!({ "startBlock": 501, "endBlock": 1000 })).unwrap();
+
+        let small_result = json!({
+            "success": true,
+            "docVersion": { "documentGeneration": 1, "revision": 3 },
+            "content": "Outline heading 1",
+        });
+        let large_result = json!({
+            "success": true,
+            "docVersion": { "documentGeneration": 1, "revision": 3 },
+            "content": "d".repeat(256 * 1024),
+        });
+
+        // Case 1: small result + 256 KiB read_document -> Intact + Truncated.
+        let fair_share_entries = vec![
+            ToolContextEntry {
+                index: 1,
+                tool: "read_document".to_owned(),
+                args_summary: summarize_tool_args(&small_args, MAX_TOOL_ARGS_SUMMARY_CHARS),
+                result: small_result.clone(),
+            },
+            ToolContextEntry {
+                index: 2,
+                tool: "read_document".to_owned(),
+                args_summary: summarize_tool_args(&large_args, MAX_TOOL_ARGS_SUMMARY_CHARS),
+                result: large_result.clone(),
+            },
+        ];
+        let fair_share_build = build_tool_context(&fair_share_entries, MAX_TOOL_CONTEXT_CHARS)
+            .expect("fair share build should succeed");
+        assert_eq!(
+            fair_share_build.entry_outcomes,
+            vec![
+                ToolContextEntryOutcome::Intact,
+                ToolContextEntryOutcome::Truncated,
+            ]
+        );
+
+        let pending = vec![
+            (0usize, small_args.clone(), small_result.clone()),
+            (1usize, large_args.clone(), large_result.clone()),
+        ];
+        for (entry_pos, args, result) in pending {
+            if fair_share_build.entry_outcomes.get(entry_pos).copied()
+                == Some(ToolContextEntryOutcome::Intact)
+            {
+                cache.record_read_result(&args, &result, 1);
+            }
+        }
+        assert!(matches!(cache.lookup(&small_args), ReadCacheLookup::Hit(_)));
+        assert!(matches!(cache.lookup(&large_args), ReadCacheLookup::Miss));
+
+        // Case 2: tight budget forces trailing `items.pop()` -> Dropped.
+        let dropped_result = json!({
+            "success": true,
+            "docVersion": { "documentGeneration": 1, "revision": 3 },
+            "deep": { "blob": "x".repeat(4096) },
+        });
+        let tight_entries = vec![
+            ToolContextEntry {
+                index: 1,
+                tool: "read_document".to_owned(),
+                args_summary: None,
+                result: small_result.clone(),
+            },
+            ToolContextEntry {
+                index: 2,
+                tool: "read_document".to_owned(),
+                args_summary: None,
+                result: dropped_result.clone(),
+            },
+            ToolContextEntry {
+                index: 3,
+                tool: "read_document".to_owned(),
+                args_summary: None,
+                result: dropped_result.clone(),
+            },
+        ];
+        let tight_build = build_tool_context(&tight_entries, 300)
+            .expect("tight budget build should succeed via trailing pop");
+        assert!(tight_build.text.chars().count() <= 300);
+        assert_eq!(tight_build.entry_outcomes.len(), 3);
+        assert_eq!(
+            tight_build.entry_outcomes[2],
+            ToolContextEntryOutcome::Dropped
+        );
+        assert_ne!(
+            tight_build.entry_outcomes[2],
+            ToolContextEntryOutcome::Intact
+        );
+        if tight_build.entry_outcomes[2] == ToolContextEntryOutcome::Intact {
+            cache.record_read_result(&dropped_args, &dropped_result, 2);
+        }
+        assert!(matches!(cache.lookup(&dropped_args), ReadCacheLookup::Miss));
+    }
+
+    #[test]
+    fn provider_request_budget_evicts_dropped_and_trimmed_rounds_from_read_cache() {
+        let mut cache = RunReadCache::default();
+        let query_r1: Map<String, Value> =
+            serde_json::from_value(json!({ "startBlock": 1, "endBlock": 20 })).unwrap();
+        let query_r2: Map<String, Value> =
+            serde_json::from_value(json!({ "startBlock": 21, "endBlock": 40 })).unwrap();
+        let query_r3: Map<String, Value> =
+            serde_json::from_value(json!({ "startBlock": 41, "endBlock": 60 })).unwrap();
+
+        let make_res = |label: &str| {
+            json!({
+                "success": true,
+                "docVersion": { "documentGeneration": 3, "revision": 10 },
+                "content": format!("{label}: content"),
+            })
+        };
+        cache.record_read_result(&query_r1, &make_res("r1"), 1);
+        cache.record_read_result(&query_r2, &make_res("r2"), 2);
+        cache.record_read_result(&query_r3, &make_res("r3"), 3);
+
+        // Build multi-round messages where round 1 is dropped by hysteresis compaction,
+        // while round 3 stays intact.
+        let mut messages = vec![
+            ProviderMessage::new("system", "sys"),
+            ProviderMessage::new("user", "opening request"),
+            ProviderMessage::new("assistant", "a1:".to_owned() + &"x".repeat(250)),
+            ProviderMessage::new("user", "u1:".to_owned() + &"y".repeat(250)),
+            ProviderMessage::new("assistant", "a2:".to_owned() + &"x".repeat(150)),
+            ProviderMessage::new("user", "u2:".to_owned() + &"y".repeat(150)),
+            ProviderMessage::new("assistant", "a3:".to_owned() + &"x".repeat(100)),
+            ProviderMessage::new("user", "u3:".to_owned() + &"y".repeat(100)),
+        ];
+        let mut message_rounds = vec![
+            None,
+            None,
+            Some(1),
+            Some(1),
+            Some(2),
+            Some(2),
+            Some(3),
+            Some(3),
+        ];
+
+        let evicted =
+            enforce_provider_request_budget_with_rounds(&mut messages, &mut message_rounds, 600);
+        assert_eq!(messages.len(), message_rounds.len());
+        assert!(evicted.contains(&1));
+        assert!(!evicted.contains(&3));
+
+        cache.evict_rounds(&evicted);
+        assert!(matches!(cache.lookup(&query_r1), ReadCacheLookup::Miss));
+        assert!(matches!(cache.lookup(&query_r3), ReadCacheLookup::Hit(_)));
+
+        // current_doc_version must remain intact so stale expectedVersion still returns StaleVersion.
+        let stale_query: Map<String, Value> = serde_json::from_value(json!({
+            "startBlock": 41,
+            "endBlock": 60,
+            "expectedVersion": { "documentGeneration": 3, "revision": 9 },
+        }))
+        .unwrap();
+        match cache.lookup(&stale_query) {
+            ReadCacheLookup::StaleVersion { current_version } => {
+                assert_eq!(current_version["revision"], 10);
+            }
+            _ => panic!("expected current_doc_version to be preserved after evict_rounds"),
+        }
+
+        // Also verify that trimming a protected round's message marks that round as affected.
+        let mut trim_messages = vec![
+            ProviderMessage::new("system", "sys"),
+            ProviderMessage::new("user", "opening"),
+            ProviderMessage::new("assistant", "a3"),
+            ProviderMessage::new("user", "u3:".to_owned() + &"z".repeat(400)),
+        ];
+        let mut trim_rounds = vec![None, None, Some(3), Some(3)];
+        let trimmed_evicted =
+            enforce_provider_request_budget_with_rounds(&mut trim_messages, &mut trim_rounds, 100);
+        assert_eq!(trim_messages.len(), trim_rounds.len());
+        assert!(trimmed_evicted.contains(&3));
+        cache.evict_rounds(&trimmed_evicted);
+        assert!(matches!(cache.lookup(&query_r3), ReadCacheLookup::Miss));
+    }
+
+    #[test]
+    fn degraded_tool_result_summary_preserves_version_error_and_pagination_keys() {
+        let entries = vec![ToolContextEntry {
+            index: 1,
+            tool: "read_document".to_owned(),
+            args_summary: None,
+            result: json!({
+                "success": false,
+                "errorCode": "PARTIAL_SLICE",
+                "error": "Nested table payload exceeded limit",
+                "docVersion": { "documentGeneration": 4, "revision": 12 },
+                "mode": "slice",
+                "nextRowRange": "R101:R200",
+                "nextColRange": "C1:C26",
+                "stableRef": { "kind": "word-block", "blockId": "blk-42" },
+                "resolvedAnchor": { "page": 3, "blockIndex": 42 },
+                "deep": {
+                    "level1": {
+                        "level2": {
+                            "blob": "x".repeat(8_000)
+                        }
+                    }
+                }
+            }),
+        }];
+
+        let build =
+            build_tool_context(&entries, 1024).expect("degraded summary build should succeed");
+        assert!(
+            build.text.chars().count() <= 1024,
+            "degraded context {} exceeded 1024 chars",
+            build.text.chars().count()
+        );
+        assert_eq!(
+            build.entry_outcomes,
+            vec![ToolContextEntryOutcome::Truncated]
+        );
+
+        let parsed: Vec<Value> =
+            serde_json::from_str(&build.text).expect("degraded context must be valid JSON");
+        assert_eq!(parsed.len(), 1);
+        let result = &parsed[0]["result"];
+        assert_eq!(result["truncated"], true);
+        assert_eq!(result["errorCode"], "PARTIAL_SLICE");
+        assert_eq!(result["docVersion"]["documentGeneration"], 4);
+        assert_eq!(result["docVersion"]["revision"], 12);
+        assert_eq!(result["mode"], "slice");
+        assert_eq!(result["nextRowRange"], "R101:R200");
+        assert_eq!(result["nextColRange"], "C1:C26");
+        assert_eq!(result["stableRef"]["kind"], "word-block");
+        assert_eq!(result["stableRef"]["blockId"], "blk-42");
+        assert_eq!(result["resolvedAnchor"]["page"], 3);
+        assert_eq!(result["resolvedAnchor"]["blockIndex"], 42);
+    }
+
+    #[test]
+    fn preserved_result_control_keys_has_no_duplicates_and_covers_paging_anchors() {
+        let unique: HashSet<&str> = PRESERVED_RESULT_CONTROL_KEYS.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            PRESERVED_RESULT_CONTROL_KEYS.len(),
+            "PRESERVED_RESULT_CONTROL_KEYS must not contain duplicate keys"
+        );
+        for required in [
+            "docVersion",
+            "mode",
+            "stableRef",
+            "resolvedAnchor",
+            "startBlock",
+            "endBlock",
+            "startPage",
+            "endPage",
+        ] {
+            assert!(
+                unique.contains(required),
+                "PRESERVED_RESULT_CONTROL_KEYS missing required key: {required}"
+            );
+        }
     }
 }
