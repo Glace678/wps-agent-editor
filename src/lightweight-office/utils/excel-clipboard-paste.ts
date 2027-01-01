@@ -1,3 +1,5 @@
+import { readClipboardItemsPayload } from '@/lib/clipboard-paste'
+
 export const EXCEL_IMAGE_PASTE_UNSUPPORTED_HINT =
   '当前电子表格暂不支持直接粘贴剪贴板图片，请使用插入图片功能'
 
@@ -11,15 +13,6 @@ export interface ClipboardDataLike {
   getData: (type: string) => string
   files?: ArrayLike<{ type?: string }> | null
   items?: ArrayLike<{ type?: string }> | null
-}
-
-function clipboardItemHasImageType(types: readonly string[]): boolean {
-  for (let i = 0; i < types.length; i += 1) {
-    if (types[i].startsWith('image/')) {
-      return true
-    }
-  }
-  return false
 }
 
 export function isImageOnlyClipboardData(
@@ -71,42 +64,34 @@ export async function readExcelClipboardForPaste(
       console.debug('[ExcelEditor] clipboard.readText unavailable for textOnly paste:', error)
     }
   }
-  if (textOnly && readable && !text && clipboard && typeof clipboard.read === 'function') {
-    try {
-      const items = await clipboard.read()
-      for (const item of items) {
-        if (clipboardItemHasImageType(item.types)) {
-          hasImage = true
-          break
-        }
-      }
-    } catch (error) {
-      console.debug('[ExcelEditor] clipboard.read unavailable while checking image clipboard:', error)
+  if (textOnly && readable && !text) {
+    const probe = await readClipboardItemsPayload({
+      includeHtml: false,
+      includeText: false,
+      detectImage: true,
+    })
+    if (probe.ok) {
+      hasImage = probe.hasImage
+    } else if (probe.reason === 'error') {
+      console.debug('[ExcelEditor] clipboard.read unavailable while checking image clipboard:', probe.error)
     }
   }
-  if (!readable && clipboard && typeof clipboard.read === 'function') {
-    try {
-      const items = await clipboard.read()
+  if (!readable) {
+    const itemsRead = await readClipboardItemsPayload({
+      includeHtml: !textOnly,
+      includeText: true,
+      detectImage: true,
+      onItemMimeError: (type, error) => {
+        console.debug(`[ExcelEditor] Skipping unreadable clipboard MIME entry (${type}):`, error)
+      },
+    })
+    if (itemsRead.ok) {
       readable = true
-      for (const item of items) {
-        for (const type of item.types) {
-          if (type.startsWith('image/')) {
-            hasImage = true
-            continue
-          }
-          try {
-            if (!textOnly && type === 'text/html') {
-              html += await (await item.getType(type)).text()
-            } else if (type === 'text/plain') {
-              text += await (await item.getType(type)).text()
-            }
-          } catch (error) {
-            console.debug(`[ExcelEditor] Skipping unreadable clipboard MIME entry (${type}):`, error)
-          }
-        }
-      }
-    } catch (error) {
-      console.debug('[ExcelEditor] clipboard.read unavailable, falling back to readText:', error)
+      html = itemsRead.html ?? ''
+      text = itemsRead.text ?? ''
+      hasImage = itemsRead.hasImage
+    } else if (itemsRead.reason === 'error') {
+      console.debug('[ExcelEditor] clipboard.read unavailable, falling back to readText:', itemsRead.error)
     }
   }
   if (!readable && !textOnly && clipboard && typeof clipboard.readText === 'function') {

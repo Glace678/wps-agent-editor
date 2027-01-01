@@ -98,6 +98,32 @@ export async function readClipboardText(): Promise<ClipboardTextReadResult> {
   }
 }
 
+export interface ClipboardItemLike {
+  readonly types: readonly string[]
+  getType(type: string): Promise<Blob>
+}
+
+export interface ReadClipboardItemsOptions {
+  includeHtml?: boolean
+  includeText?: boolean
+  includeImages?: boolean
+  detectImage?: boolean
+  readItems?: () => Promise<Iterable<ClipboardItemLike>>
+  onItemMimeError?: (type: string, error: unknown) => void
+}
+
+export interface ClipboardItemsPayload {
+  html: string | null
+  text: string | null
+  images: File[]
+  hasImage: boolean
+  hasAnyContent: boolean
+}
+
+export type ClipboardItemsReadResult =
+  | ({ ok: true } & ClipboardItemsPayload)
+  | { ok: false; reason: 'unavailable' | 'error'; error?: unknown }
+
 interface ClipboardPayload {
   html: string | null
   text: string | null
@@ -111,58 +137,102 @@ function imageExtensionForMime(mimeType: string): string {
   return cleaned || 'png'
 }
 
-async function readClipboardPayload(): Promise<ClipboardPayload | null> {
+export async function readClipboardItemsPayload(
+  options?: ReadClipboardItemsOptions,
+): Promise<ClipboardItemsReadResult> {
+  const includeHtml = options?.includeHtml ?? true
+  const includeText = options?.includeText ?? true
+  const includeImages = options?.includeImages ?? false
+  const detectImage = options?.detectImage ?? includeImages
   const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
-  if (clipboard && typeof clipboard.read === 'function') {
-    try {
-      const items = await clipboard.read()
-      const payload: ClipboardPayload = {
-        html: null,
-        text: null,
-        images: [],
-        hasAnyContent: false,
-      }
-      for (const item of items) {
-        for (const type of item.types) {
-          try {
-            if (type === 'text/html') {
-              const value = await (await item.getType(type)).text()
-              if (value.length > 0) {
-                payload.html = payload.html ? `${payload.html}${value}` : value
-                payload.hasAnyContent = true
-              }
-            } else if (type === 'text/plain') {
-              const value = await (await item.getType(type)).text()
-              if (value.length > 0) {
-                payload.text = payload.text ? `${payload.text}${value}` : value
-                payload.hasAnyContent = true
-              }
-            } else if (type.startsWith('image/')) {
-              const blob = await item.getType(type)
-              const ext = imageExtensionForMime(type)
-              const file = new File(
-                [blob],
-                `pasted-image-${payload.images.length + 1}.${ext}`,
-                { type },
-              )
-              payload.images.push(file)
-              payload.hasAnyContent = true
-            } else {
-              // Unsupported MIME type still represents non-empty clipboard content.
+  const readItems = options?.readItems
+    ?? (clipboard && typeof clipboard.read === 'function'
+      ? () => clipboard.read()
+      : undefined)
+
+  if (!readItems) {
+    return { ok: false, reason: 'unavailable' }
+  }
+
+  let items: Iterable<ClipboardItemLike>
+  try {
+    items = await readItems()
+  } catch (error) {
+    return { ok: false, reason: 'error', error }
+  }
+
+  const payload: ClipboardItemsPayload = {
+    html: null,
+    text: null,
+    images: [],
+    hasImage: false,
+    hasAnyContent: false,
+  }
+
+  for (const item of items) {
+    for (const type of item.types) {
+      try {
+        if (type === 'text/html') {
+          if (includeHtml) {
+            const value = await (await item.getType(type)).text()
+            if (value.length > 0) {
+              payload.html = payload.html ? `${payload.html}${value}` : value
               payload.hasAnyContent = true
             }
-          } catch {
-            // An unreadable MIME entry still means the clipboard is non-empty.
+          } else {
             payload.hasAnyContent = true
           }
+        } else if (type === 'text/plain') {
+          if (includeText) {
+            const value = await (await item.getType(type)).text()
+            if (value.length > 0) {
+              payload.text = payload.text ? `${payload.text}${value}` : value
+              payload.hasAnyContent = true
+            }
+          } else {
+            payload.hasAnyContent = true
+          }
+        } else if (type.startsWith('image/')) {
+          if (detectImage) {
+            payload.hasImage = true
+          }
+          payload.hasAnyContent = true
+          if (includeImages) {
+            const blob = await item.getType(type)
+            const ext = imageExtensionForMime(type)
+            const file = new File(
+              [blob],
+              `pasted-image-${payload.images.length + 1}.${ext}`,
+              { type },
+            )
+            payload.images.push(file)
+          }
+        } else {
+          // Unsupported MIME type still represents non-empty clipboard content.
+          payload.hasAnyContent = true
         }
+      } catch (error) {
+        // An unreadable MIME entry still means the clipboard is non-empty.
+        payload.hasAnyContent = true
+        options?.onItemMimeError?.(type, error)
       }
-      return payload
-    } catch {
-      // Fall back to readText() when read() is unavailable or rejected.
     }
   }
 
+  return { ok: true, ...payload }
+}
+
+async function readClipboardPayload(): Promise<ClipboardPayload | null> {
+  const itemsRead = await readClipboardItemsPayload({
+    includeHtml: true,
+    includeText: true,
+    includeImages: true,
+  })
+  if (itemsRead.ok) {
+    return itemsRead
+  }
+
+  const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
   if (clipboard && typeof clipboard.readText === 'function') {
     try {
       const text = await clipboard.readText()

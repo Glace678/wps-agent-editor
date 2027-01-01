@@ -4,8 +4,10 @@
 // - Handle image-only and async synthetic paste events without silent drops
 
 import {
+  readClipboardItemsPayload,
   readClipboardText,
   showPasteHint,
+  type ClipboardItemLike,
   type ClipboardTextReadResult,
 } from '@/lib/clipboard-paste'
 import { insertWordPlainText, type WordPlainTextPasteEditor } from './word-plain-text-paste'
@@ -393,10 +395,7 @@ export async function dispatchWordRichPasteEvent(
   return 'async-unconfirmed'
 }
 
-export interface WordClipboardItemLike {
-  readonly types: readonly string[]
-  getType(type: string): Promise<Blob>
-}
+export type WordClipboardItemLike = ClipboardItemLike
 
 export interface WordMenuPasteFallbackOptions {
   hint: string
@@ -411,6 +410,21 @@ export interface WordMenuPasteFallbackOptions {
   asyncPollMs?: number
 }
 
+function insertWordMenuPlainText(
+  options: WordMenuPasteFallbackOptions,
+  text: string,
+): boolean {
+  const currentEditor = options.getEditor()
+  if (!currentEditor) {
+    return false
+  }
+  options.focusEditor(currentEditor)
+  options.armDirtyTracking()
+  const inserted = insertPlainTextWithAtomicFallback(currentEditor, text)
+  options.focusEditor(currentEditor)
+  return inserted
+}
+
 /**
  * Fallback for Word menu Paste when `document.execCommand('paste')` does not
  * modify the document. Prefers rich HTML/image paste via synthetic
@@ -422,119 +436,108 @@ export async function executeWordMenuPasteFallback(
   options: WordMenuPasteFallbackOptions,
 ): Promise<boolean> {
   const notifyHint = options.onHint ?? showPasteHint
-  const readClipboardItems = options.readClipboardItems
-    ?? (typeof navigator !== 'undefined' && typeof navigator.clipboard?.read === 'function'
-      ? () => navigator.clipboard.read()
-      : undefined)
   const readPlainText = options.readPlainText ?? readClipboardText
 
-  let clipboardHadNonTextContent = false
   // Prefer rich HTML/image clipboard via synthetic ClipboardEvent('paste')
   // so ProseMirror/SuperDoc preserves formatting and inline images (#297).
-  if (
-    readClipboardItems
-    && typeof DataTransfer !== 'undefined'
-    && typeof ClipboardEvent !== 'undefined'
-  ) {
-    try {
-      const items = await readClipboardItems()
-      if (!options.isCurrent()) return false
-      let html: string | null = null
-      let text: string | null = null
-      const images: File[] = []
-      for (const item of items) {
-        for (const type of item.types) {
-          try {
-            if (type === 'text/html') {
-              const val = await (await item.getType(type)).text()
-              if (val) html = html ? `${html}${val}` : val
-            } else if (type === 'text/plain') {
-              const val = await (await item.getType(type)).text()
-              if (val) text = text ? `${text}${val}` : val
-            } else if (type.startsWith('image/')) {
-              const blob = await item.getType(type)
-              const ext = type.slice('image/'.length).split(';')[0]?.replace(/[^a-z0-9+.-]/gi, '').toLowerCase() || 'png'
-              images.push(new File([blob], `pasted-image-${images.length + 1}.${ext}`, { type }))
-            }
-          } catch {
-            /* ignore individual unreadable MIME entries */
-          }
-        }
-      }
-      if (!options.isCurrent()) return false
-      const { valid: validImages, rejectedReason } = validateWordClipboardImages(images)
-      const hasBlockedFileUriImage = validImages.length === 0 && hasBlockedFileProtocolImageInHtml(html)
-      if (rejectedReason !== null && validImages.length === 0 && !html && !text) {
-        notifyHint(formatWordClipboardImageRejectionHint(rejectedReason))
-        return false
-      }
-      clipboardHadNonTextContent = Boolean(html || validImages.length > 0)
-      if (clipboardHadNonTextContent) {
-        const currentEditor = options.getEditor()
-        const dom = currentEditor?.view?.dom
-        if (currentEditor && dom) {
-          options.focusEditor(currentEditor)
-          options.armDirtyTracking()
-          const outcome = await dispatchWordRichPasteEvent({
-            editor: currentEditor,
-            dom,
-            html,
-            text,
-            images: validImages,
-            isCurrent: options.isCurrent,
-            asyncSettleMs: options.asyncSettleMs,
-            asyncPollMs: options.asyncPollMs,
-          })
-          if (outcome === 'stale' || !options.isCurrent()) {
-            return false
-          }
-          if (outcome === 'inserted') {
-            options.focusEditor(currentEditor)
-            if (rejectedReason !== null) {
-              notifyHint(formatWordClipboardImageRejectionHint(rejectedReason))
-            } else if (hasBlockedFileUriImage) {
-              notifyHint(WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT)
-            }
-            return true
-          }
-          // When a rich paste listener called preventDefault() ('async-unconfirmed'),
-          // never fall through to plain-text insertion even if text/plain is non-empty,
-          // otherwise the late async rich insert will cause a double-write.
-          if (outcome === 'async-unconfirmed' || !text) {
-            if (rejectedReason !== null) {
-              notifyHint(formatWordClipboardImageRejectionHint(rejectedReason))
-            } else if (hasBlockedFileUriImage) {
-              notifyHint(WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT)
-            } else {
-              notifyHint(options.hint)
-            }
-            return false
-          }
-        }
-      }
-    } catch {
-      /* Fall back to plain-text clipboard read below. */
+  const itemsRead = await readClipboardItemsPayload({
+    includeHtml: true,
+    includeText: true,
+    includeImages: true,
+    readItems: options.readClipboardItems,
+  })
+  if (!options.isCurrent()) {
+    return false
+  }
+
+  if (itemsRead.ok) {
+    const { html, text, images } = itemsRead
+    const { valid: validImages, rejectedReason } = validateWordClipboardImages(images)
+    const hasBlockedFileUriImage = validImages.length === 0 && hasBlockedFileProtocolImageInHtml(html)
+    if (rejectedReason !== null && validImages.length === 0 && !html && !text) {
+      notifyHint(formatWordClipboardImageRejectionHint(rejectedReason))
+      return false
     }
+
+    const clipboardHadNonTextContent = Boolean(html || validImages.length > 0)
+    if (
+      clipboardHadNonTextContent
+      && typeof DataTransfer !== 'undefined'
+      && typeof ClipboardEvent !== 'undefined'
+    ) {
+      const currentEditor = options.getEditor()
+      const dom = currentEditor?.view?.dom
+      if (currentEditor && dom) {
+        options.focusEditor(currentEditor)
+        options.armDirtyTracking()
+        const outcome = await dispatchWordRichPasteEvent({
+          editor: currentEditor,
+          dom,
+          html,
+          text,
+          images: validImages,
+          isCurrent: options.isCurrent,
+          asyncSettleMs: options.asyncSettleMs,
+          asyncPollMs: options.asyncPollMs,
+        })
+        if (outcome === 'stale' || !options.isCurrent()) {
+          return false
+        }
+        if (outcome === 'inserted') {
+          options.focusEditor(currentEditor)
+          if (rejectedReason !== null) {
+            notifyHint(formatWordClipboardImageRejectionHint(rejectedReason))
+          } else if (hasBlockedFileUriImage) {
+            notifyHint(WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT)
+          }
+          return true
+        }
+        // When a rich paste listener called preventDefault() ('async-unconfirmed'),
+        // never fall through to plain-text insertion even if text/plain is non-empty,
+        // otherwise the late async rich insert will cause a double-write.
+        if (outcome === 'async-unconfirmed' || !text) {
+          if (rejectedReason !== null) {
+            notifyHint(formatWordClipboardImageRejectionHint(rejectedReason))
+          } else if (hasBlockedFileUriImage) {
+            notifyHint(WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT)
+          } else {
+            notifyHint(options.hint)
+          }
+          return false
+        }
+        // Rich paste was unhandled and text/plain was already read: reuse it
+        // directly instead of calling readPlainText() a second time.
+        return insertWordMenuPlainText(options, text)
+      }
+    }
+
+    if (text) {
+      return insertWordMenuPlainText(options, text)
+    }
+
+    if (clipboardHadNonTextContent) {
+      if (rejectedReason !== null) {
+        notifyHint(formatWordClipboardImageRejectionHint(rejectedReason))
+      } else if (hasBlockedFileUriImage) {
+        notifyHint(WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT)
+      } else {
+        notifyHint(options.hint)
+      }
+    }
+    return false
   }
 
   const read = await readPlainText()
-  if (!options.isCurrent()) return false
+  if (!options.isCurrent()) {
+    return false
+  }
   if (!read.ok) {
     notifyHint(options.hint)
     return false
   }
   if (!read.text) {
-    if (clipboardHadNonTextContent) {
-      notifyHint(options.hint)
-    }
     return false
   }
 
-  const currentEditor = options.getEditor()
-  if (!currentEditor) return false
-  options.focusEditor(currentEditor)
-  options.armDirtyTracking()
-  const inserted = insertPlainTextWithAtomicFallback(currentEditor, read.text)
-  options.focusEditor(currentEditor)
-  return inserted
+  return insertWordMenuPlainText(options, read.text)
 }
