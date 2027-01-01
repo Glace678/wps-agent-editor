@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import esbuild from 'esbuild'
 import {
   documentBridge,
   setDocumentBridgeModuleLoadersForTesting,
@@ -9490,6 +9491,305 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyExcelSettleWindowInitialOperationsBridge(): Promise<void> {
+  const excelEditorSrc = readFileSync(
+    resolve(process.cwd(), 'src/lightweight-office/editors/ExcelEditor.tsx'),
+    'utf8',
+  )
+
+  // Extract the pure ExcelGuardState helpers directly from ExcelEditor.tsx so
+  // regression tests execute the live production implementation.
+  const guardStart = excelEditorSrc.indexOf('export const EXCEL_SETTLE_WINDOW_MS =')
+  const guardEnd = excelEditorSrc.indexOf('const EXCEL_CELL_CONTEXT_MENU =')
+  assert.ok(guardStart >= 0 && guardEnd > guardStart, 'Expected ExcelGuardState helper section in ExcelEditor.tsx')
+  const guardSource = excelEditorSrc.slice(guardStart, guardEnd)
+  const { code } = esbuild.transformSync(guardSource, {
+    loader: 'ts',
+    format: 'esm',
+    target: 'es2022',
+  })
+  const guardMod = await import(
+    `data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`,
+  ) as {
+    createExcelGuardState: () => {
+      mountedWorkbookKey: string | null
+      ready: boolean
+      suppressDirty: boolean
+      watchInitialEdits: boolean
+      dirtyReported: boolean
+      pendingAgentEcho: boolean
+    }
+    attachWorkbookForKey: (state: {
+      mountedWorkbookKey: string | null
+      ready: boolean
+      suppressDirty: boolean
+      watchInitialEdits: boolean
+      dirtyReported: boolean
+      pendingAgentEcho: boolean
+    }, workbookKey: string) => boolean
+    recordExcelAgentMutationDuringSettle: (
+      state: {
+        mountedWorkbookKey: string | null
+        ready: boolean
+        suppressDirty: boolean
+        watchInitialEdits: boolean
+        dirtyReported: boolean
+        pendingAgentEcho: boolean
+      },
+      event: Pick<DocumentEvent, 'engine' | 'type' | 'message' | 'position' | 'range'>,
+    ) => boolean
+    evaluateInitialOperationsForBridge: (
+      state: {
+        mountedWorkbookKey: string | null
+        ready: boolean
+        suppressDirty: boolean
+        watchInitialEdits: boolean
+        dirtyReported: boolean
+        pendingAgentEcho: boolean
+      },
+      options: { isAgentMutating: boolean },
+    ) => { markUserEditCount: number; consumedPendingEcho: boolean }
+  }
+
+  // Structural contract: handleInitialOperations must call documentBridge.markUserEdit()
+  // exactly once (not both inside consumedPendingEcho and again in !isAgentMutating).
+  const initialOpsStart = excelEditorSrc.indexOf('const handleInitialOperations = useCallback(')
+  const initialOpsEnd = excelEditorSrc.indexOf('const handleWorkbookRef = useCallback(', initialOpsStart)
+  assert.ok(initialOpsStart >= 0 && initialOpsEnd > initialOpsStart, 'Expected handleInitialOperations in ExcelEditor.tsx')
+  const handleInitialOpsBody = excelEditorSrc.slice(initialOpsStart, initialOpsEnd)
+  const markUserEditCalls = handleInitialOpsBody.match(/documentBridge\.markUserEdit\(\)/g) ?? []
+  assert.equal(
+    markUserEditCalls.length,
+    1,
+    'handleInitialOperations must invoke documentBridge.markUserEdit() at most once per onOp callback',
+  )
+  assert.match(
+    handleInitialOpsBody,
+    /if \(echoDecision\.consumedPendingEcho\) \{\s*cancelPendingAgentEcho\(\)\s*\}/,
+    'consumedPendingEcho branch must cancel the pending echo timer without calling markUserEdit() directly',
+  )
+
+  type CellObj = { v: string | number; m: string }
+  const makeMutableWorkbook = (initialA1: string, onSyncMutation?: () => void) => {
+    const data: Array<Array<CellObj | null>> = [
+      [{ v: initialA1, m: initialA1 }, null],
+      [null, null],
+    ]
+    const sheets = [{ id: 's1', name: 'Sheet1', status: 1, data }]
+    const setCell = (r: number, c: number, v: unknown) => {
+      while (data.length <= r) {
+        data.push([])
+      }
+      if (v === null || v === undefined || v === '') {
+        data[r][c] = null
+      } else {
+        const text = String(v)
+        data[r][c] = { v: typeof v === 'number' ? v : text, m: text }
+      }
+      if (onSyncMutation) {
+        onSyncMutation()
+      }
+    }
+    return {
+      data,
+      workbook: {
+        getAllSheets: () => sheets,
+        getSheet: () => sheets[0],
+        getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+          const cell = data[r]?.[c]
+          if (!cell) {
+            return null
+          }
+          if (opts?.type === 'f') {
+            return null
+          }
+          return opts?.type === 'm' ? cell.m : cell.v
+        },
+        setCellValue: setCell,
+        batchCallApis: (calls: Array<{ name: string; args: unknown[] }>) => {
+          for (const call of calls) {
+            if (call.name === 'setCellValue') {
+              setCell(Number(call.args[0]), Number(call.args[1]), call.args[2])
+            }
+          }
+        },
+      },
+    }
+  }
+
+  // Scenario 1: Within the 500ms settle window, an AI write followed by a single async
+  // Fortune Sheet onOp echo must absorb the echo cleanly (revision stays 1) so Batch 2 succeeds.
+  {
+    const { workbook } = makeMutableWorkbook('INIT')
+    const guardState = guardMod.createExcelGuardState()
+    guardMod.attachWorkbookForKey(guardState, 'settle-echo-single.xlsx:0:zh')
+    assert.equal(guardState.suppressDirty, true)
+    assert.equal(guardState.pendingAgentEcho, false)
+
+    const userEditEvents: DocumentEvent[] = []
+    const unsubscribe = documentBridge.subscribeDocumentEvents((event) => {
+      guardMod.recordExcelAgentMutationDuringSettle(guardState, event)
+      if (event.type === 'revision-changed' && event.message === 'user-edit') {
+        userEditEvents.push(event)
+      }
+    })
+    try {
+      documentBridge.setExcel(workbook as never, 'settle-echo-single.xlsx')
+      documentBridge.beginRun('settle-echo-run-1', 'settle-echo-single.xlsx')
+
+      const batch1 = await documentBridge.execute({
+        action: 'batchEdits',
+        runId: 'settle-echo-run-1',
+        baseRevision: 0,
+        edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'AI_BATCH_1' } }],
+      }) as { success: boolean; revision: number }
+      assert.equal(batch1.success, true)
+      assert.equal(batch1.revision, 1)
+      assert.equal(guardState.pendingAgentEcho, true)
+      assert.equal(documentBridge.isAgentMutating(), false)
+
+      // Single async Fortune Sheet onOp echo arrives during settle window.
+      const decision = guardMod.evaluateInitialOperationsForBridge(guardState, {
+        isAgentMutating: documentBridge.isAgentMutating(),
+      })
+      assert.equal(decision.consumedPendingEcho, true)
+      assert.equal(decision.markUserEditCount, 1)
+      assert.equal(guardState.pendingAgentEcho, false)
+      for (let i = 0; i < decision.markUserEditCount; i += 1) {
+        documentBridge.markUserEdit()
+      }
+
+      assert.equal(documentBridge.getState().revision, 1)
+      assert.equal(userEditEvents.length, 0)
+
+      // Batch 2 carrying valid baseRevision: 1 must commit without false REVISION_CONFLICT.
+      const batch2 = await documentBridge.execute({
+        action: 'batchEdits',
+        runId: 'settle-echo-run-1',
+        baseRevision: 1,
+        edits: [{ tool: 'set_cell_value', args: { ref: 'A2', value: 'AI_BATCH_2' } }],
+      }) as { success: boolean; revision: number; error?: string }
+      assert.equal(batch2.success, true, `Expected Batch 2 to succeed, got: ${batch2.error ?? ''}`)
+      assert.equal(batch2.revision, 2)
+    } finally {
+      unsubscribe()
+      documentBridge.endRun('settle-echo-run-1')
+      documentBridge.clear()
+    }
+  }
+
+  // Scenario 2: Within the 500ms settle window, if a genuine user edit occurs after an AI
+  // write before any echo arrives (fingerprint differs from lastAgentWorkbookFingerprint),
+  // a single markUserEdit() still clears the fingerprint and bumps revision by exactly 1.
+  {
+    const { data, workbook } = makeMutableWorkbook('INIT')
+    const guardState = guardMod.createExcelGuardState()
+    guardMod.attachWorkbookForKey(guardState, 'settle-user-before-echo.xlsx:0:zh')
+
+    const userEditEvents: DocumentEvent[] = []
+    const unsubscribe = documentBridge.subscribeDocumentEvents((event) => {
+      guardMod.recordExcelAgentMutationDuringSettle(guardState, event)
+      if (event.type === 'revision-changed' && event.message === 'user-edit') {
+        userEditEvents.push(event)
+      }
+    })
+    try {
+      documentBridge.setExcel(workbook as never, 'settle-user-before-echo.xlsx')
+      documentBridge.beginRun('settle-echo-run-2', 'settle-user-before-echo.xlsx')
+
+      const batch1 = await documentBridge.execute({
+        action: 'batchEdits',
+        runId: 'settle-echo-run-2',
+        baseRevision: 0,
+        edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'AI_VALUE' } }],
+      }) as { success: boolean; revision: number }
+      assert.equal(batch1.success, true)
+      assert.equal(batch1.revision, 1)
+      assert.equal(guardState.pendingAgentEcho, true)
+
+      // Genuine user edit mutates workbook before AI echo arrives.
+      data[0][0] = { v: 'USER_OVERRIDE', m: 'USER_OVERRIDE' }
+      const decision = guardMod.evaluateInitialOperationsForBridge(guardState, {
+        isAgentMutating: documentBridge.isAgentMutating(),
+      })
+      assert.equal(decision.consumedPendingEcho, true)
+      assert.equal(decision.markUserEditCount, 1)
+      assert.equal(guardState.pendingAgentEcho, false)
+      for (let i = 0; i < decision.markUserEditCount; i += 1) {
+        documentBridge.markUserEdit()
+      }
+
+      // Revision must advance by exactly 1 (1 -> 2, not 3), and user-edit must fire once.
+      assert.equal(documentBridge.getState().revision, 2)
+      assert.equal(userEditEvents.length, 1)
+
+      // Subsequent AI batch with stale baseRevision: 1 must detect the real user conflict.
+      const staleBatch = await documentBridge.execute({
+        action: 'batchEdits',
+        runId: 'settle-echo-run-2',
+        baseRevision: 1,
+        edits: [{ tool: 'set_cell_value', args: { ref: 'A2', value: 'STALE_AI' } }],
+      }) as { success: boolean; error?: string }
+      assert.equal(staleBatch.success, false)
+      assert.match(staleBatch.error ?? '', /Document revision conflict: expected 1, current 2/)
+    } finally {
+      unsubscribe()
+      documentBridge.endRun('settle-echo-run-2')
+      documentBridge.clear()
+    }
+  }
+
+  // Scenario 3: Synchronous onOp fired while isAgentMutating() === true must return
+  // markUserEditCount === 0 and must not consume pendingAgentEcho.
+  {
+    const guardState = guardMod.createExcelGuardState()
+    guardMod.attachWorkbookForKey(guardState, 'settle-sync-mutating.xlsx:0:zh')
+    guardState.pendingAgentEcho = true
+
+    const syncDecisions: Array<{ markUserEditCount: number; consumedPendingEcho: boolean; pendingAfter: boolean }> = []
+    const { workbook } = makeMutableWorkbook('INIT', () => {
+      if (documentBridge.isAgentMutating()) {
+        const decision = guardMod.evaluateInitialOperationsForBridge(guardState, {
+          isAgentMutating: documentBridge.isAgentMutating(),
+        })
+        syncDecisions.push({
+          markUserEditCount: decision.markUserEditCount,
+          consumedPendingEcho: decision.consumedPendingEcho,
+          pendingAfter: guardState.pendingAgentEcho,
+        })
+      }
+    })
+    try {
+      documentBridge.setExcel(workbook as never, 'settle-sync-mutating.xlsx')
+      const res = await documentBridge.execute({
+        action: 'setCellValue',
+        ref: 'A1',
+        value: 'SYNC_OP_DURING_MUTATION',
+      }) as { success: boolean; revision: number }
+      assert.equal(res.success, true)
+      assert.equal(res.revision, 1)
+      assert.equal(syncDecisions.length, 1)
+      assert.deepEqual(syncDecisions[0], {
+        markUserEditCount: 0,
+        consumedPendingEcho: false,
+        pendingAfter: true,
+      })
+
+      // Non-echo user edit when pendingAgentEcho is false returns markUserEditCount: 1, consumedPendingEcho: false.
+      guardState.pendingAgentEcho = false
+      const plainDecision = guardMod.evaluateInitialOperationsForBridge(guardState, {
+        isAgentMutating: false,
+      })
+      assert.deepEqual(plainDecision, {
+        markUserEditCount: 1,
+        consumedPendingEcho: false,
+      })
+    } finally {
+      documentBridge.clear()
+    }
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9826,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyExcelSettleWindowInitialOperationsBridge()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

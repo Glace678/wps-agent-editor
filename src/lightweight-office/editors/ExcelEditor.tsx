@@ -305,7 +305,7 @@ export function evaluateInitialOperationsForBridge(
   }
   if (state.pendingAgentEcho) {
     state.pendingAgentEcho = false
-    return { markUserEditCount: 2, consumedPendingEcho: true }
+    return { markUserEditCount: 1, consumedPendingEcho: true }
   }
   return { markUserEditCount: 1, consumedPendingEcho: false }
 }
@@ -1742,7 +1742,6 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     applyGuardState(nextGuard)
     if (echoDecision.consumedPendingEcho) {
       cancelPendingAgentEcho()
-      documentBridge.markUserEdit()
     }
     if (!documentBridge.isAgentMutating()) {
       documentBridge.markUserEdit()
