@@ -1728,9 +1728,10 @@ async function verifyRevisionLatchingRebasingAndEchoScoping(): Promise<void> {
   assert.equal(excelWrite2.success, true)
   assert.equal(excelWrite2.revision, 2)
 
-  // First markUserEdit absorbs echo; second markUserEdit is a genuine user edit.
+  // First markUserEdit absorbs echo; second markUserEdit with modified workbook content is a genuine user edit.
   documentBridge.markUserEdit()
   assert.equal(documentBridge.getState().revision, 2)
+  excelData[1][0] = { v: 35, m: '35' }
   documentBridge.markUserEdit()
   assert.equal(documentBridge.getState().revision, 3)
 
@@ -1972,9 +1973,10 @@ async function verifyExcelHandleReceiptsAndSettleWindowEdits(): Promise<void> {
   }) as { success: boolean; revision: number }
   assert.equal(agentEdit.success, true)
   assert.equal(agentEdit.revision, 3)
-  // Echo from agent edit is absorbed (revision stays 3), then a repeat user edit bumps revision to 4.
+  // Echo from agent edit is absorbed (revision stays 3), then a genuine user edit bumps revision to 4.
   documentBridge.markUserEdit()
   assert.equal(documentBridge.getState().revision, 3)
+  syncData[0][0] = { v: 'UserVal', m: 'UserVal' }
   documentBridge.markUserEdit()
   assert.equal(documentBridge.getState().revision, 4)
   const conflictAfterSettleEdit = await documentBridge.execute({
@@ -3881,7 +3883,8 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
     documentBridge.markUserEdit()
     assert.equal(documentBridge.getState().revision, 0)
 
-    // 2nd markUserEdit: genuine user edit -> bumps revision to 1
+    // 2nd markUserEdit with modified workbook content: genuine user edit -> bumps revision to 1
+    sheetData[0][0] = { v: 'user-after-rollback', m: 'user-after-rollback' }
     documentBridge.markUserEdit()
     assert.equal(documentBridge.getState().revision, 1)
 
@@ -9490,6 +9493,168 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyExcelFingerprintRetentionAndIdempotentEcho(): Promise<void> {
+  interface MockExcelCell {
+    v?: unknown
+    m?: string
+    f?: string
+  }
+
+  interface MockExcelSheet {
+    id: string
+    name: string
+    status: number
+    data: Array<Array<MockExcelCell | undefined>>
+    luckysheet_select_save?: Array<{ row: [number, number]; column: [number, number] }>
+  }
+
+  const createMockExcelWorkbook = (initialRows: Array<Array<MockExcelCell | undefined>>) => {
+    const sheetData = initialRows.map((row) => row.map((cell) => (cell ? { ...cell } : undefined)))
+    const sheets: MockExcelSheet[] = [{ id: 's1', name: 'Sheet1', status: 1, data: sheetData }]
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) {
+          return null
+        }
+        if (opts?.type === 'f') {
+          return cell.f ?? null
+        }
+        return opts?.type === 'm' ? (cell.m ?? cell.v ?? null) : (cell.v ?? null)
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        while (sheetData.length <= r) {
+          sheetData.push([])
+        }
+        sheetData[r][c] = typeof v === 'string' && v.startsWith('=')
+          ? { f: v, v: 0, m: '0' }
+          : { v, m: String(v) }
+      },
+    }
+    return { sheetData, sheets, workbook }
+  }
+
+  // NEW-04 Path A: Batch 1 commits -> Batch 2 fails pre-validation (no change, no rollback) ->
+  // delayed FortuneSheet echo from Batch 1 is still absorbed -> Batch 3 succeeds without false conflict.
+  {
+    const { sheetData, sheets, workbook } = createMockExcelWorkbook([
+      [{ v: 'init', m: 'init' }, { v: 100, m: '100', f: '=SUM(C1:C1)' }],
+    ])
+    documentBridge.setExcel(workbook as never, 'new-04-path-a.xlsx')
+    documentBridge.beginRun('new-04-path-a-run', 'new-04-path-a.xlsx')
+
+    const batch1 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'new-04-path-a-run',
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'agent-b1' } }],
+    }) as { success: boolean; revision?: number }
+    assert.equal(batch1.success, true)
+    assert.equal(batch1.revision, 1)
+    assert.equal(sheetData[0][0]?.v, 'agent-b1')
+
+    // Batch 2 fails pre-validation (FORMULA_OVERWRITE_BLOCKED on B1) without mutating the workbook.
+    const batch2 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'new-04-path-a-run',
+      edits: [{ tool: 'set_cell_value', args: { ref: 'B1', value: '999' } }],
+    }) as { success: boolean; changed?: boolean; rolledBack?: boolean; error?: string; revision?: number }
+    assert.equal(batch2.success, false)
+    assert.equal(batch2.changed, false)
+    assert.notEqual(batch2.rolledBack, true)
+    assert.match(batch2.error ?? '', /FORMULA_OVERWRITE_BLOCKED/)
+    assert.equal(batch2.revision, 1)
+
+    // Delayed async onChange echo from Batch 1 arrives after Batch 2 failed pre-validation.
+    sheets[0].luckysheet_select_save = [{ row: [0, 0], column: [0, 0] }]
+    documentBridge.markUserEdit()
+    assert.equal(
+      documentBridge.getState().revision,
+      1,
+      'delayed Batch 1 echo must be absorbed after a no-change pre-validation failure',
+    )
+
+    // Batch 3 in the same run must succeed cleanly without false REVISION_CONFLICT.
+    const batch3 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'new-04-path-a-run',
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'agent-b3' } }],
+    }) as { success: boolean; revision?: number }
+    assert.equal(batch3.success, true)
+    assert.equal(batch3.revision, 2)
+    assert.equal(sheetData[0][0]?.v, 'agent-b3')
+
+    documentBridge.endRun('new-04-path-a-run')
+    documentBridge.clear()
+  }
+
+  // NEW-04 Path B + real user edit control:
+  // Multiple equivalent async onChange echoes after a single commit must not increment revision,
+  // while a genuine user edit immediately increments revision and blocks Batch 3 with REVISION_CONFLICT.
+  {
+    const { sheetData, sheets, workbook } = createMockExcelWorkbook([
+      [{ v: 'init', m: 'init' }],
+    ])
+    documentBridge.setExcel(workbook as never, 'new-04-path-b.xlsx')
+    documentBridge.beginRun('new-04-path-b-run', 'new-04-path-b.xlsx')
+
+    const batch1 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'new-04-path-b-run',
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'agent-b1' } }],
+    }) as { success: boolean; revision?: number }
+    assert.equal(batch1.success, true)
+    assert.equal(batch1.revision, 1)
+
+    // First equivalent echo (e.g. primary onChange) is absorbed.
+    sheets[0].luckysheet_select_save = [{ row: [0, 0], column: [0, 0] }]
+    documentBridge.markUserEdit()
+    assert.equal(documentBridge.getState().revision, 1)
+
+    // Second equivalent echo (e.g. formula recalc / UI settle) is also absorbed idempotently.
+    sheets[0].luckysheet_select_save = [{ row: [0, 0], column: [1, 1] }]
+    documentBridge.markUserEdit()
+    assert.equal(
+      documentBridge.getState().revision,
+      1,
+      'second equivalent onChange echo must not increment revision',
+    )
+
+    // Batch 2 still succeeds because no real user edit occurred.
+    const batch2 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'new-04-path-b-run',
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'agent-b2' } }],
+    }) as { success: boolean; revision?: number }
+    assert.equal(batch2.success, true)
+    assert.equal(batch2.revision, 2)
+
+    // Genuine user edit immediately changes the workbook content and increments revision.
+    sheetData[0][0] = { v: 'user-override', m: 'user-override' }
+    documentBridge.markUserEdit()
+    assert.equal(
+      documentBridge.getState().revision,
+      3,
+      'genuine user cell edit must immediately increment revision',
+    )
+
+    // Batch 3 must be rejected with REVISION_CONFLICT and must not overwrite the user edit.
+    const batch3 = await documentBridge.execute({
+      action: 'batchEdits',
+      runId: 'new-04-path-b-run',
+      edits: [{ tool: 'set_cell_value', args: { ref: 'A1', value: 'agent-b3-overwrite' } }],
+    }) as { success: boolean; error?: string; revision?: number }
+    assert.equal(batch3.success, false)
+    assert.match(batch3.error ?? '', /Document revision conflict: expected 2, current 3/)
+    assert.equal(batch3.revision, 3)
+    assert.equal(sheetData[0][0]?.v, 'user-override')
+
+    documentBridge.endRun('new-04-path-b-run')
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9691,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyExcelFingerprintRetentionAndIdempotentEcho()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

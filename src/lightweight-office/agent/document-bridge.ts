@@ -1607,7 +1607,6 @@ export const documentBridge = {
             },
           }
           if (isMutatingOp) {
-            lastAgentWorkbookFingerprint = null
             agentMutating = true
             suppressUserRevision = state.kind !== 'pdf'
           }
@@ -1715,14 +1714,15 @@ export const documentBridge = {
   },
 
   markUserEdit(): void {
-    if (suppressUserRevision) return
+    if (suppressUserRevision) {
+      return
+    }
     if (lastAgentWorkbookFingerprint !== null) {
-      const expectedFingerprint = lastAgentWorkbookFingerprint
-      lastAgentWorkbookFingerprint = null
       const currentFingerprint = computeCurrentWorkbookFingerprint()
-      if (currentFingerprint !== null && currentFingerprint === expectedFingerprint) {
+      if (currentFingerprint !== null && currentFingerprint === lastAgentWorkbookFingerprint) {
         return
       }
+      lastAgentWorkbookFingerprint = null
     }
     state.revision += 1
     if (state.kind === 'word') {
