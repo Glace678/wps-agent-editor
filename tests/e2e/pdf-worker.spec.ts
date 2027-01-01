@@ -2857,9 +2857,16 @@ test('Save As completes setCurrentFile to the new path even when an edit occurs 
   await annotationText.press('Tab')
   await expect(annotationText).toHaveText('Initial Save As text')
 
-  // Simulate external disk change so Ctrl+S triggers Save As to /mock/editable-edited.pdf.
+  // Simulate external disk change so Ctrl+S opens the 3-option conflict dialog;
+  // pressing Enter on the dialog container must not trigger Overwrite, and clicking Save As routes to /mock/editable-edited.pdf.
   await page.evaluate(() => (window as unknown as { __WAE_TRIGGER_CONFLICT__: () => void }).__WAE_TRIGGER_CONFLICT__())
   await page.keyboard.press('Control+s')
+
+  const conflictDialog = page.locator('[role="dialog"]')
+  await expect(conflictDialog).toBeVisible()
+  await conflictDialog.press('Enter')
+  await expect(conflictDialog).toBeVisible()
+  await conflictDialog.getByRole('button', { name: /Save As|另存为/ }).click()
 
   await expect.poll(() => page.evaluate(() => (
     (window as unknown as { __WAE_SAVE_IN_FLIGHT__: boolean }).__WAE_SAVE_IN_FLIGHT__

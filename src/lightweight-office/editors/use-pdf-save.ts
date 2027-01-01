@@ -21,6 +21,7 @@ import {
   isFileConflictError,
   resolveFileConflictChoice,
   toSaveBaseline,
+  toSaveDocumentOptions,
 } from '../utils/save-conflict'
 
 export type PdfExportFormat = 'pdf' | 'png'
@@ -366,6 +367,7 @@ export function usePdfSave({
       }
       let writeTargetPath = target.path
       let sameTarget = samePath(writeTargetPath, filePath)
+      const forceOverwriteFromTarget = target.forceOverwrite === true
       const outcome = await enqueuePdfSaveStep(mutationQueueRef, async () => {
         if (!current()) throw staleDocument()
         if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
@@ -378,12 +380,14 @@ export function usePdfSave({
           if (!current()) {
             throw staleDocument()
           }
-          const expectedBaseline = sameTarget ? toSaveBaseline(baselineRef.current) : undefined
+          const expectedBaseline = !forceOverwriteFromTarget && sameTarget
+            ? toSaveBaseline(baselineRef.current)
+            : undefined
           try {
             await saveFileBuffer(
               writeTargetPath,
               result.data,
-              expectedBaseline ? { expectedBaseline } : undefined,
+              toSaveDocumentOptions(expectedBaseline, forceOverwriteFromTarget),
             )
           } catch (error) {
             if (!isFileConflictError(error) || !sameTarget) {
@@ -405,6 +409,9 @@ export function usePdfSave({
             } else if (choice === 'save-as') {
               const selected = await selectGuardedSaveAsPath(editedPdfName(filePath), filePath)
               if (!current()) {
+                if (selected && !samePath(selected, filePath)) {
+                  releaseUnusedTargetGrant(selected)
+                }
                 throw staleDocument()
               }
               if (!selected) {
@@ -412,7 +419,12 @@ export function usePdfSave({
               }
               writeTargetPath = selected
               sameTarget = samePath(writeTargetPath, filePath)
-              await saveFileBuffer(writeTargetPath, result.data)
+              const saveAsExpectedBaseline = sameTarget ? toSaveBaseline(baselineRef.current) : undefined
+              await saveFileBuffer(
+                writeTargetPath,
+                result.data,
+                saveAsExpectedBaseline ? { expectedBaseline: saveAsExpectedBaseline } : undefined,
+              )
             } else {
               throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
             }

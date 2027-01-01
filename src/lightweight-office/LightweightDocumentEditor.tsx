@@ -1477,6 +1477,7 @@ export function LightweightDocumentEditor() {
             secondaryText: t('appShell.saveConflictSaveAs'),
             tertiaryText: t('appShell.externalChangeDiscardAndReload'),
             disableLetterShortcuts: true,
+            disableEnterShortcut: true,
             onTertiary: () => finishConflictPrompt('reload'),
           }}
         />
