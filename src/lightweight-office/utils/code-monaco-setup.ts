@@ -1,52 +1,84 @@
 import * as monaco from './monaco-core'
-import { registerMonacoIdleTeardownHook } from './code-monaco-environment'
+import {
+  normalizeMonacoWorkerLanguage,
+  registerMonacoIdleTeardownHook,
+  registerMonacoLanguageTeardownHook,
+} from './code-monaco-environment'
 
 let themesRegistered = false
 let languageDefaultsConfigured = false
 let idleTeardownRegistered = false
 
-export function resetMonacoLanguageWorkers(): void {
-  const safeRun = (fn: () => void) => {
-    try {
-      fn()
-    } catch {
-      // Ignore if a language service is not registered in the current environment.
-    }
+function safeRun(fn: () => void): void {
+  try {
+    fn()
+  } catch {
+    // Ignore if a language service is not registered in the current environment.
+  }
+}
+
+export function resetMonacoLanguageWorker(languageId: string): void {
+  const normalized = normalizeMonacoWorkerLanguage(languageId)
+  if (!normalized) {
+    return
   }
   // Re-applying current options triggers Monaco's WorkerManager.onDidChange
   // listener, which calls _stopWorker() cleanly so workers recreate on next open.
-  safeRun(() => {
-    monaco.typescript.typescriptDefaults.setCompilerOptions(
-      monaco.typescript.typescriptDefaults.getCompilerOptions(),
-    )
-  })
-  safeRun(() => {
-    monaco.typescript.javascriptDefaults.setCompilerOptions(
-      monaco.typescript.javascriptDefaults.getCompilerOptions(),
-    )
-  })
-  safeRun(() => {
-    monaco.json.jsonDefaults.setDiagnosticsOptions(
-      monaco.json.jsonDefaults.diagnosticsOptions,
-    )
-  })
-  safeRun(() => {
-    monaco.css.cssDefaults.setOptions(monaco.css.cssDefaults.options)
-  })
-  safeRun(() => {
-    monaco.css.scssDefaults.setOptions(monaco.css.scssDefaults.options)
-  })
-  safeRun(() => {
-    monaco.css.lessDefaults.setOptions(monaco.css.lessDefaults.options)
-  })
-  safeRun(() => {
-    monaco.html.htmlDefaults.setOptions(monaco.html.htmlDefaults.options)
-  })
+  if (normalized === 'typescript') {
+    safeRun(() => {
+      monaco.typescript.typescriptDefaults.setCompilerOptions(
+        monaco.typescript.typescriptDefaults.getCompilerOptions(),
+      )
+    })
+    return
+  }
+  if (normalized === 'javascript') {
+    safeRun(() => {
+      monaco.typescript.javascriptDefaults.setCompilerOptions(
+        monaco.typescript.javascriptDefaults.getCompilerOptions(),
+      )
+    })
+    return
+  }
+  if (normalized === 'json') {
+    safeRun(() => {
+      monaco.json.jsonDefaults.setDiagnosticsOptions(
+        monaco.json.jsonDefaults.diagnosticsOptions,
+      )
+    })
+    return
+  }
+  if (normalized === 'css') {
+    safeRun(() => {
+      monaco.css.cssDefaults.setOptions(monaco.css.cssDefaults.options)
+    })
+    safeRun(() => {
+      monaco.css.scssDefaults.setOptions(monaco.css.scssDefaults.options)
+    })
+    safeRun(() => {
+      monaco.css.lessDefaults.setOptions(monaco.css.lessDefaults.options)
+    })
+    return
+  }
+  if (normalized === 'html') {
+    safeRun(() => {
+      monaco.html.htmlDefaults.setOptions(monaco.html.htmlDefaults.options)
+    })
+  }
+}
+
+export function resetMonacoLanguageWorkers(): void {
+  resetMonacoLanguageWorker('typescript')
+  resetMonacoLanguageWorker('javascript')
+  resetMonacoLanguageWorker('json')
+  resetMonacoLanguageWorker('css')
+  resetMonacoLanguageWorker('html')
 }
 
 export function configureMonaco(): void {
   if (!idleTeardownRegistered) {
     registerMonacoIdleTeardownHook(resetMonacoLanguageWorkers)
+    registerMonacoLanguageTeardownHook(resetMonacoLanguageWorker)
     idleTeardownRegistered = true
   }
 
@@ -117,6 +149,14 @@ export function configureMonaco(): void {
     monaco.typescript.javascriptDefaults.setCompilerOptions(options)
     monaco.typescript.typescriptDefaults.setEagerModelSync(false)
     monaco.typescript.javascriptDefaults.setEagerModelSync(false)
+    monaco.typescript.typescriptDefaults.setDiagnosticsOptions({
+      ...monaco.typescript.typescriptDefaults.getDiagnosticsOptions(),
+      onlyVisible: true,
+    })
+    monaco.typescript.javascriptDefaults.setDiagnosticsOptions({
+      ...monaco.typescript.javascriptDefaults.getDiagnosticsOptions(),
+      onlyVisible: true,
+    })
     languageDefaultsConfigured = true
   }
 }
