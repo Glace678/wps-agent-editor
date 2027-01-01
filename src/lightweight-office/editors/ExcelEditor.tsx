@@ -40,7 +40,11 @@ import {
   resolveExcelWorkbookData,
   type LoadedExcelWorkbook,
 } from '../utils/excel-workbook-identity'
-import { excelSheetsShareContentReferences, fingerprintExcelSheets } from '../utils/excel-dirty'
+import {
+  excelSheetsShareContentReferences,
+  fingerprintExcelSheets,
+  fingerprintExcelSheetsAsync,
+} from '../utils/excel-dirty'
 import type {
   XlsxUnmodeledPartCounts,
   XlsxUnmodeledPartsDetectionResult,
@@ -577,6 +581,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
   const dirtyCheckTimerRef = useRef<number | null>(null)
   /** Tracks the 500ms post-mount baseline settle timer so it can be cancelled. */
   const baselineSettleTimerRef = useRef<number | null>(null)
+  /** Aborts any in-flight async baseline fingerprint scan during settle. */
+  const baselineSettleAbortRef = useRef<AbortController | null>(null)
   const dirtyReportedRef = useRef(false)
   /** Tracks whether a settle-window agent mutation armed documentBridge's one-shot echo. */
   const pendingAgentEchoRef = useRef(false)
@@ -693,9 +699,14 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
   useEffect(() => () => cancelPendingDirtyCheck(), [cancelPendingDirtyCheck])
 
   const cancelBaselineSettle = useCallback(() => {
-    if (baselineSettleTimerRef.current === null) return
-    window.clearTimeout(baselineSettleTimerRef.current)
-    baselineSettleTimerRef.current = null
+    if (baselineSettleTimerRef.current !== null) {
+      window.clearTimeout(baselineSettleTimerRef.current)
+      baselineSettleTimerRef.current = null
+    }
+    if (baselineSettleAbortRef.current !== null) {
+      baselineSettleAbortRef.current.abort()
+      baselineSettleAbortRef.current = null
+    }
   }, [])
 
   // Cancel the post-mount baseline settle timer on unmount.
@@ -1327,6 +1338,14 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
           || (!excelSheetsShareContentReferences(snapshot, latest)
             && fingerprintExcelSheets(latest) !== writtenFingerprint)
         cancelPendingDirtyCheck()
+        cancelBaselineSettle()
+        if (suppressDirtyRef.current) {
+          const settledGuard = readGuardState()
+          completeWorkbookSettle(settledGuard)
+          applyGuardState(settledGuard)
+          watchInitialEditsRef.current = false
+          cancelPendingAgentEcho()
+        }
         dirtyReportedRef.current = changed
         if (changed) {
           if (target !== filePath) {
@@ -1353,7 +1372,20 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     // Failure belongs to the individual caller and must not block the next save.
     saveChainRef.current = save.catch(() => undefined)
     return save
-  }, [cancelPendingCacheWrite, cancelPendingDirtyCheck, commitActiveCellEdit, filePath, formatUnmodeledPartsSummary, onSaveSuccess, setCurrentFile, t])
+  }, [
+    applyGuardState,
+    cancelBaselineSettle,
+    cancelPendingAgentEcho,
+    cancelPendingCacheWrite,
+    cancelPendingDirtyCheck,
+    commitActiveCellEdit,
+    filePath,
+    formatUnmodeledPartsSummary,
+    onSaveSuccess,
+    readGuardState,
+    setCurrentFile,
+    t,
+  ])
 
   useEffect(() => {
     onRegisterSave(() => saveWorkbook('save'))
@@ -1780,23 +1812,59 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     // (Single rAF was too short — click/selection still looked "dirty".)
     cancelBaselineSettle()
     const generation = loadGenerationRef.current
-    baselineSettleTimerRef.current = window.setTimeout(() => {
-      baselineSettleTimerRef.current = null
-      // Fortune recreates its imperative handle each time its context updates.
-      // Only a new document invalidates the pending baseline, not a render.
-      if (loadGenerationRef.current !== generation || !workbookRef.current) return
-      const snapshot = workbookRef.current?.getAllSheets?.() ?? sheetsRef.current
-      sheetsRef.current = snapshot
-      lastContentSnapshotRef.current = snapshot
-      // Preserve the imported baseline if a real edit already arrived. If that
-      // early edit was undone during settle, re-check against the baseline now.
-      if (!dirtyReportedRef.current) baselineFingerprintRef.current = fingerprintExcelSheets(snapshot)
+    const finishWorkbookSettle = () => {
       const settledGuard = readGuardState()
       completeWorkbookSettle(settledGuard)
       applyGuardState(settledGuard)
       watchInitialEditsRef.current = false
       cancelPendingAgentEcho()
-      if (dirtyReportedRef.current) scheduleDirtyCheck()
+      if (dirtyReportedRef.current) {
+        scheduleDirtyCheck()
+      }
+    }
+    baselineSettleTimerRef.current = window.setTimeout(() => {
+      baselineSettleTimerRef.current = null
+      // Fortune recreates its imperative handle each time its context updates.
+      // Only a new document invalidates the pending baseline, not a render.
+      if (loadGenerationRef.current !== generation || !workbookRef.current) {
+        return
+      }
+      const snapshot = workbookRef.current?.getAllSheets?.() ?? sheetsRef.current
+      sheetsRef.current = snapshot
+      lastContentSnapshotRef.current = snapshot
+      // Preserve the imported baseline if a real edit already arrived. If that
+      // early edit was undone during settle, re-check against the baseline now.
+      if (dirtyReportedRef.current) {
+        finishWorkbookSettle()
+        return
+      }
+      const settleAbortController = new AbortController()
+      baselineSettleAbortRef.current = settleAbortController
+      const { signal } = settleAbortController
+      void fingerprintExcelSheetsAsync(snapshot, { signal }).then(
+        (settledFingerprint) => {
+          if (baselineSettleAbortRef.current === settleAbortController) {
+            baselineSettleAbortRef.current = null
+          }
+          if (signal.aborted || loadGenerationRef.current !== generation || !workbookRef.current) {
+            return
+          }
+          if (!dirtyReportedRef.current && settledFingerprint !== null) {
+            baselineFingerprintRef.current = settledFingerprint
+          }
+          finishWorkbookSettle()
+        },
+        (error: unknown) => {
+          if (baselineSettleAbortRef.current === settleAbortController) {
+            baselineSettleAbortRef.current = null
+          }
+          if (signal.aborted || loadGenerationRef.current !== generation || !workbookRef.current) {
+            return
+          }
+          console.error('[ExcelEditor] 异步基线指纹计算失败，保留导入临时基线:', error)
+          finishWorkbookSettle()
+        },
+      )
     }, EXCEL_SETTLE_WINDOW_MS)
     onReadyRef.current()
   }, [
@@ -1807,6 +1875,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     filePath,
     readGuardState,
     reloadToken,
+    scheduleDirtyCheck,
     workbookKey,
   ])
 

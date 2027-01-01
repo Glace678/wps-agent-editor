@@ -507,6 +507,72 @@ function hashSheetCells(state: HashState, sheet: Sheet): void {
   mixU32(state, 0xa1)
 }
 
+function hashSheetHeader(state: HashState, sheet: Sheet, order: number): void {
+  mixU32(state, 0xc0)
+  mixString(state, sheet.name ?? `Sheet${order + 1}`)
+  mixString(state, sheet.id ?? `order_${order}`)
+  hashJsonValue(state, sheet.order ?? order)
+  hashJsonValue(state, sheet.row ?? null)
+  hashJsonValue(state, sheet.column ?? null)
+  hashJsonValue(state, sheet.hide ?? 0)
+}
+
+function hashSheetExtras(state: HashState, sheet: Sheet): void {
+  const record = sheet as Sheet & Record<string, unknown>
+  for (let k = 0; k < EXTRA_CONTENT_KEYS.length; k += 1) {
+    const key = EXTRA_CONTENT_KEYS[k]
+    if (VOLATILE_SHEET_KEYS.has(key)) {
+      continue
+    }
+    let extra = record[key]
+    if (key === 'color') {
+      if (typeof extra !== 'string' || extra.trim() === '') {
+        continue
+      }
+    } else if (key === 'showGridLines') {
+      if (extra === 0 || extra === false) {
+        extra = 0
+      } else {
+        continue
+      }
+    }
+    if (extra === undefined) {
+      continue
+    }
+    mixU32(state, 0xc2)
+    mixString(state, key)
+    hashSheetExtraValue(state, extra)
+  }
+  mixU32(state, 0xc1)
+}
+
+function formatHashState(state: HashState): string {
+  return `h64:${state.h1.toString(16).padStart(8, '0')}:${state.h2.toString(16).padStart(8, '0')}`
+}
+
+const DEFAULT_ASYNC_ROWS_PER_SLICE = 500
+const DEFAULT_ASYNC_SLICE_BUDGET_MS = 10
+
+function defaultYieldToMain(): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, 0)
+  })
+}
+
+function getNowMs(): number {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now()
+  }
+  return Date.now()
+}
+
+export interface FingerprintExcelSheetsAsyncOptions {
+  signal?: AbortSignal
+  rowsPerSlice?: number
+  sliceBudgetMs?: number
+  yieldToMain?: () => Promise<void>
+}
+
 /**
  * Content fingerprint for a Fortune workbook snapshot.
  * Selection / scroll / active-sheet UI state is excluded.
@@ -520,37 +586,106 @@ export function fingerprintExcelSheets(sheets: readonly Sheet[] | null | undefin
 
   for (let order = 0; order < sheets.length; order += 1) {
     const sheet = sheets[order]
-    const record = sheet as Sheet & Record<string, unknown>
-
-    mixU32(state, 0xc0)
-    mixString(state, sheet.name ?? `Sheet${order + 1}`)
-    mixString(state, sheet.id ?? `order_${order}`)
-    hashJsonValue(state, sheet.order ?? order)
-    hashJsonValue(state, sheet.row ?? null)
-    hashJsonValue(state, sheet.column ?? null)
-    hashJsonValue(state, sheet.hide ?? 0)
+    hashSheetHeader(state, sheet, order)
     hashSheetCells(state, sheet)
-
-    for (let k = 0; k < EXTRA_CONTENT_KEYS.length; k += 1) {
-      const key = EXTRA_CONTENT_KEYS[k]
-      if (VOLATILE_SHEET_KEYS.has(key)) continue
-      let extra = record[key]
-      if (key === 'color') {
-        if (typeof extra !== 'string' || extra.trim() === '') continue
-      } else if (key === 'showGridLines') {
-        if (extra === 0 || extra === false) extra = 0
-        else continue
-      }
-      if (extra === undefined) continue
-      mixU32(state, 0xc2)
-      mixString(state, key)
-      hashSheetExtraValue(state, extra)
-    }
-    mixU32(state, 0xc1)
+    hashSheetExtras(state, sheet)
   }
 
   mixU32(state, 0xb1)
-  return `h64:${state.h1.toString(16).padStart(8, '0')}:${state.h2.toString(16).padStart(8, '0')}`
+  return formatHashState(state)
+}
+
+/**
+ * Cancelable, time-sliced async content fingerprint for a Fortune workbook
+ * snapshot. Yields to the main thread across dense row slices while warming
+ * `frozenRowHashCache`, and produces a bit-for-bit identical `h64:...`
+ * fingerprint to `fingerprintExcelSheets`. Returns `null` when aborted.
+ */
+export async function fingerprintExcelSheetsAsync(
+  sheets: readonly Sheet[] | null | undefined,
+  options?: FingerprintExcelSheetsAsyncOptions,
+): Promise<string | null> {
+  const signal = options?.signal
+  if (signal?.aborted) {
+    return null
+  }
+  if (!sheets?.length) {
+    return '[]'
+  }
+
+  const rawRowsPerSlice = options?.rowsPerSlice ?? DEFAULT_ASYNC_ROWS_PER_SLICE
+  let rowsPerSlice = DEFAULT_ASYNC_ROWS_PER_SLICE
+  if (Number.isFinite(rawRowsPerSlice) && rawRowsPerSlice >= 1) {
+    rowsPerSlice = Math.floor(rawRowsPerSlice)
+  }
+
+  const rawSliceBudgetMs = options?.sliceBudgetMs ?? DEFAULT_ASYNC_SLICE_BUDGET_MS
+  let sliceBudgetMs = DEFAULT_ASYNC_SLICE_BUDGET_MS
+  if (Number.isFinite(rawSliceBudgetMs) && rawSliceBudgetMs > 0) {
+    sliceBudgetMs = rawSliceBudgetMs
+  }
+
+  const yieldToMain = options?.yieldToMain ?? defaultYieldToMain
+
+  const state = createHashState()
+  mixU32(state, 0xb0)
+  mixU32(state, sheets.length)
+
+  for (let order = 0; order < sheets.length; order += 1) {
+    if (signal?.aborted) {
+      return null
+    }
+    const sheet = sheets[order]
+    hashSheetHeader(state, sheet, order)
+
+    if (Array.isArray(sheet.data)) {
+      mixU32(state, 0xa0)
+      const data: CellMatrix = sheet.data
+      let rowsInSlice = 0
+      let sliceStartMs = getNowMs()
+
+      for (let r = 0; r < data.length; r += 1) {
+        const row = data[r]
+        if (row && row.length > 0) {
+          const rowHash = hashDenseRow(row)
+          if (rowHash.hasAuthored) {
+            mixRowIntoSheet(state, r, rowHash)
+          }
+        }
+        rowsInSlice += 1
+
+        if (r + 1 < data.length) {
+          const budgetExceeded = rowsInSlice >= rowsPerSlice
+            || (getNowMs() - sliceStartMs) >= sliceBudgetMs
+          if (budgetExceeded) {
+            if (signal?.aborted) {
+              return null
+            }
+            await yieldToMain()
+            if (signal?.aborted) {
+              return null
+            }
+            rowsInSlice = 0
+            sliceStartMs = getNowMs()
+          }
+        }
+      }
+      mixU32(state, 0xa1)
+    } else {
+      hashSheetCells(state, sheet)
+    }
+
+    if (signal?.aborted) {
+      return null
+    }
+    hashSheetExtras(state, sheet)
+  }
+
+  if (signal?.aborted) {
+    return null
+  }
+  mixU32(state, 0xb1)
+  return formatHashState(state)
 }
 
 export function excelSheetsContentEqual(

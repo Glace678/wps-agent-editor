@@ -10,6 +10,7 @@ import {
   excelSheetsContentEqual,
   excelSheetsShareContentReferences,
   fingerprintExcelSheets,
+  fingerprintExcelSheetsAsync,
 } from '../src/lightweight-office/utils/excel-dirty.ts'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -276,6 +277,177 @@ test('ExcelEditor wires content fingerprint for dirty (not bare onDirty)', () =>
   assert.match(excelSrc, /setTimeout/)
   assert.match(excelSrc, /excelSheetsShareContentReferences/)
   assert.match(excelSrc, /scheduleDirtyCheck/)
+})
+
+async function testAsync(name, fn) {
+  try {
+    await fn()
+    console.log(`PASS  ${name}`)
+    passed += 1
+  } catch (err) {
+    console.error(`FAIL  ${name}`)
+    console.error(err)
+    process.exitCode = 1
+  }
+}
+
+await testAsync('fingerprintExcelSheetsAsync matches sync across multi-sheet, celldata, frozen and unfrozen data and warms frozenRowHashCache', async () => {
+  let frozenGetterReads = 0
+  const frozenCell = {}
+  Object.defineProperty(frozenCell, 'v', {
+    enumerable: true,
+    get() {
+      frozenGetterReads += 1
+      return 'FROZEN_VAL'
+    },
+  })
+  Object.defineProperty(frozenCell, 'm', {
+    enumerable: true,
+    value: 'FROZEN_VAL',
+  })
+  Object.freeze(frozenCell)
+
+  const frozenRows = [
+    Object.freeze([frozenCell, Object.freeze({ v: 100, m: '100', ct: Object.freeze({ fa: '0', t: 'n' }) })]),
+    Object.freeze([null, Object.freeze({ v: 'Row2', m: 'Row2', bg: '#FFEECC' })]),
+  ]
+  const unfrozenRows = [
+    [{ v: 'U1', m: 'U1' }, { v: 7, m: '7' }],
+    [{ v: 'U2', m: 'U2', bl: 1 }],
+  ]
+  const multiSheets = [
+    {
+      name: 'FrozenDense',
+      id: 's-frozen',
+      order: 0,
+      row: 10,
+      column: 5,
+      data: frozenRows,
+      config: Object.freeze({ columnlen: Object.freeze({ 0: 140 }) }),
+      color: '#112233',
+      showGridLines: 0,
+    },
+    {
+      name: 'UnfrozenDense',
+      id: 's-unfrozen',
+      order: 1,
+      data: unfrozenRows,
+      frozen: { type: 'row', range: { row_focus: 0, column_focus: 0 } },
+    },
+    {
+      name: 'SparseCelldata',
+      id: 's-sparse',
+      order: 2,
+      celldata: [
+        { r: 2, c: 1, v: { v: 'C21', m: 'C21' } },
+        { r: 0, c: 0, v: { v: 'C00', m: 'C00', f: '=1+1' } },
+      ],
+    },
+    {
+      name: 'EmptySheet',
+      id: 's-empty',
+      order: 3,
+    },
+  ]
+
+  const asyncFp = await fingerprintExcelSheetsAsync(multiSheets, { rowsPerSlice: 1 })
+  assert.ok(typeof asyncFp === 'string' && asyncFp.startsWith('h64:'))
+  assert.ok(frozenGetterReads > 0, 'async scan must read frozen row cell once on cold cache')
+
+  // Subsequent sync call must hit frozenRowHashCache without re-reading frozenCell.v
+  frozenGetterReads = 0
+  const syncFp = fingerprintExcelSheets(multiSheets)
+  assert.equal(asyncFp, syncFp)
+  assert.equal(frozenGetterReads, 0, 'subsequent sync call must hit frozenRowHashCache warmed by async scan')
+
+  // Empty / nullish inputs match sync fingerprint
+  assert.equal(await fingerprintExcelSheetsAsync([]), '[]')
+  assert.equal(await fingerprintExcelSheetsAsync(null), '[]')
+  assert.equal(await fingerprintExcelSheetsAsync(undefined), '[]')
+})
+
+await testAsync('fingerprintExcelSheetsAsync yields across row slices via custom yieldToMain', async () => {
+  const rows = Array.from({ length: 25 }, (_, r) =>
+    Object.freeze([
+      Object.freeze({ v: `Cell-${r}`, m: `Cell-${r}` }),
+      Object.freeze({ v: r * 3, m: String(r * 3) }),
+    ]),
+  )
+  const sheets = [{ name: 'Sliced', id: 'sl1', order: 0, data: rows }]
+  let yieldCount = 0
+  const asyncFp = await fingerprintExcelSheetsAsync(sheets, {
+    rowsPerSlice: 5,
+    sliceBudgetMs: 60_000,
+    yieldToMain: async () => {
+      yieldCount += 1
+    },
+  })
+  assert.ok(yieldCount > 1, `expected > 1 yields, got ${yieldCount}`)
+  assert.equal(yieldCount, 4)
+  assert.equal(asyncFp, fingerprintExcelSheets(sheets))
+})
+
+await testAsync('fingerprintExcelSheetsAsync stops promptly and returns null on pre-aborted and mid-flight AbortSignal', async () => {
+  const rows = Array.from({ length: 40 }, (_, r) =>
+    Object.freeze([Object.freeze({ v: r, m: String(r) })]),
+  )
+  const sheets = [{ name: 'Abortable', id: 'ab1', order: 0, data: rows }]
+
+  // 1. Pre-aborted signal returns null with 0 yields
+  const preAborted = new AbortController()
+  preAborted.abort()
+  let preYields = 0
+  const preResult = await fingerprintExcelSheetsAsync(sheets, {
+    signal: preAborted.signal,
+    rowsPerSlice: 4,
+    yieldToMain: async () => {
+      preYields += 1
+    },
+  })
+  assert.equal(preResult, null)
+  assert.equal(preYields, 0)
+
+  // 2. Mid-flight abort during yield stops iteration immediately and returns null
+  const midController = new AbortController()
+  let midYields = 0
+  const midResult = await fingerprintExcelSheetsAsync(sheets, {
+    signal: midController.signal,
+    rowsPerSlice: 4,
+    sliceBudgetMs: 60_000,
+    yieldToMain: async () => {
+      midYields += 1
+      if (midYields === 2) {
+        midController.abort()
+      }
+    },
+  })
+  assert.equal(midResult, null)
+  assert.equal(midYields, 2)
+})
+
+test('ExcelEditor wires async baseline settle with AbortController cancellation and lifecycle guards', () => {
+  assert.match(excelSrc, /const baselineSettleAbortRef = useRef<AbortController \| null>\(null\)/)
+  assert.match(
+    excelSrc,
+    /const cancelBaselineSettle = useCallback\(\(\) => \{[\s\S]*?baselineSettleAbortRef\.current\.abort\(\)/,
+  )
+  assert.match(
+    excelSrc,
+    /baselineSettleTimerRef\.current = window\.setTimeout\(\(\) => \{[\s\S]*?fingerprintExcelSheetsAsync\(snapshot,\s*\{\s*signal\s*\}\)/,
+  )
+  assert.match(
+    excelSrc,
+    /signal\.aborted \|\| loadGenerationRef\.current !== generation \|\| !workbookRef\.current/,
+  )
+  assert.match(
+    excelSrc,
+    /if \(!dirtyReportedRef\.current && settledFingerprint !== null\) \{[\s\S]*?baselineFingerprintRef\.current = settledFingerprint/,
+  )
+  assert.match(excelSrc, /completeWorkbookSettle\(settledGuard\)/)
+  assert.match(
+    excelSrc,
+    /cancelPendingDirtyCheck\(\)\s*cancelBaselineSettle\(\)/,
+  )
 })
 
 if (process.exitCode) {
