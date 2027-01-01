@@ -26,6 +26,7 @@ import {
 import {
   applyProseMirrorLocateDecoration,
   clearProseMirrorLocateDecoration,
+  resolveWordLocateRangeFromEvent,
 } from '../src/lightweight-office/editors/word-locate-highlight'
 import { createWordDirtyState } from '../src/lightweight-office/editors/word-dirty-state'
 import { estimatePayloadBytes, LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
@@ -7662,6 +7663,95 @@ async function verifyWordStructureCacheAndDuplicateParagraphLocate(): Promise<vo
     assert.equal(appliedTable, true)
     activeDecorationsProp!(fakeView.state)
     assert.deepEqual(createdDecorations[1], { kind: 'node', from: 100, to: 220 })
+
+    // 5. Table locate cursor-moved event resolves to exact [nodeFrom, nodeTo] for Decoration.node without dispatch.
+    const tableNode = mkNode('table', [
+      mkNode('tableRow', [
+        mkNode('tableCell', [mkNode('paragraph', [mkText('Item')], {}, true)]),
+        mkNode('tableCell', [mkNode('paragraph', [mkText('TARGET_Q4')], {}, true)]),
+      ]),
+      mkNode('tableRow', [
+        mkNode('tableCell', [mkNode('paragraph', [mkText('B'.repeat(80))], {}, true)]),
+        mkNode('tableCell', [mkNode('paragraph', [mkText('Done')], {}, true)]),
+      ]),
+    ])
+    const tableDoc = mkDoc([tableNode])
+    const tableIndex = buildWordStructureIndex(tableDoc)
+    const tableBlock = tableIndex.blocks[0]!
+    const expectedNodeFrom = tableBlock.nodePos
+    const expectedNodeTo = tableBlock.nodePos + tableBlock.nodeSize
+
+    editor.state.doc = tableDoc
+    wordStructureIndexCache.clear()
+    const eventCountBeforeTableLocate = locateEvents.length
+    const tableLocated = await documentBridge.locate({
+      filePath: '/mock/dup-732.docx',
+      engine: 'superdoc',
+      stableRef: { tableIndex: 1 },
+      searchText: 'TARGET_Q4',
+    })
+    assert.equal(tableLocated, true)
+    assert.equal(locateEvents.length, eventCountBeforeTableLocate + 1)
+
+    const tableEvent = locateEvents[locateEvents.length - 1]!
+    assert.equal(tableEvent.position?.blockKind, 'table')
+    assert.equal(tableEvent.position?.offset, 12, 'position.offset must retain exact cell match start')
+    assert.equal(tableEvent.position?.endOffset, 21, 'position.endOffset must retain exact cell match end')
+    assert.equal(tableEvent.range?.start?.offset, expectedNodeFrom)
+    assert.equal(tableEvent.range?.end?.offset, expectedNodeTo)
+
+    const resolvedTableRange = resolveWordLocateRangeFromEvent(tableEvent)
+    assert.deepEqual(resolvedTableRange, {
+      from: expectedNodeFrom,
+      to: expectedNodeTo,
+      blockKind: 'table',
+      blockIndex: 1,
+    })
+
+    // Table event without range falls back to position.offset/endOffset; non-table event keeps position.offset.
+    assert.deepEqual(
+      resolveWordLocateRangeFromEvent({
+        ...tableEvent,
+        range: undefined,
+      }),
+      {
+        from: 12,
+        to: 21,
+        blockKind: 'table',
+        blockIndex: 1,
+      },
+    )
+    assert.deepEqual(resolveWordLocateRangeFromEvent(ev1), {
+      from: ev1.position?.offset,
+      to: ev1.range?.end?.offset,
+      blockKind: 'paragraph',
+      blockIndex: 584,
+    })
+
+    const tableFakeView = {
+      state: { doc: { content: { size: tableDoc.content.size } } },
+      props: { decorations: undefined as ((state: unknown) => unknown) | undefined },
+      dispatch: () => {
+        dispatchCount += 1
+      },
+      setProps: (props: { decorations?: (state: unknown) => unknown }) => {
+        activeDecorationsProp = props.decorations
+        tableFakeView.props.decorations = props.decorations
+      },
+    }
+    const appliedResolvedTable = applyProseMirrorLocateDecoration(
+      tableFakeView,
+      resolvedTableRange!,
+      fakeDecorationApi,
+    )
+    assert.equal(appliedResolvedTable, true)
+    activeDecorationsProp!(tableFakeView.state)
+    assert.deepEqual(createdDecorations[2], {
+      kind: 'node',
+      from: expectedNodeFrom,
+      to: expectedNodeTo,
+    })
+    clearProseMirrorLocateDecoration(tableFakeView)
 
     clearProseMirrorLocateDecoration(fakeView)
     assert.equal(activeDecorationsProp, undefined)

@@ -938,6 +938,35 @@ function narrowBlockRangeBySearchText(
   searchText: string | undefined,
 ): { from: number; to: number } {
   const trimmed = searchText?.trim()
+  if (trimmed && block.kind === 'table' && block.cells && block.cells.length > 0) {
+    for (const cell of block.cells) {
+      const exactMatches = findMatchesInSegment(
+        block.blockIndex,
+        cell.text,
+        cell.runs,
+        cell.obstacles ?? [],
+        trimmed,
+        'exact',
+      )
+      if (exactMatches.length > 0) {
+        return { from: exactMatches[0]!.from, to: exactMatches[0]!.to }
+      }
+    }
+    for (const cell of block.cells) {
+      const normalizedMatches = findMatchesInSegment(
+        block.blockIndex,
+        cell.text,
+        cell.runs,
+        cell.obstacles ?? [],
+        trimmed,
+        'normalized',
+      )
+      if (normalizedMatches.length > 0) {
+        return { from: normalizedMatches[0]!.from, to: normalizedMatches[0]!.to }
+      }
+    }
+    return { from: block.from, to: block.to }
+  }
   if (trimmed && block.runs.length > 0) {
     const exactMatches = findMatchesInSegment(
       block.blockIndex,
