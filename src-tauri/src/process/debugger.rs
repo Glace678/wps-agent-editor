@@ -22,7 +22,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, OnceLock,
@@ -73,10 +73,12 @@ pub struct DebugStartResult {
     pub session_id: Option<String>,
 }
 
+type PythonStdin = Arc<Mutex<Box<dyn Write + Send>>>;
+
 enum DebugControl {
     Node(tokio::sync::mpsc::Sender<NodeRequest>),
     Python {
-        stdin: Arc<Mutex<ChildStdin>>,
+        stdin: PythonStdin,
         parser: Box<Mutex<PdbParser>>,
     },
 }

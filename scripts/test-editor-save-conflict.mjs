@@ -180,7 +180,11 @@ function createDomEnv() {
     Element: dom.window.Element,
     Node: dom.window.Node,
     Event: dom.window.Event,
+    CustomEvent: dom.window.CustomEvent,
+    MouseEvent: dom.window.MouseEvent,
+    KeyboardEvent: dom.window.KeyboardEvent,
     MutationObserver: dom.window.MutationObserver,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
     ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
     requestAnimationFrame: (cb) => {
       const id = nextRaf++
@@ -429,6 +433,238 @@ async function testTextEditorSaveConflict(tmpDir) {
     assert.ok(statCallCount > 0)
     assert.ok(dirtyCount > 0)
     await act(async () => { rootMulti.unmount() })
+
+    // Cases 6-7: Shell-hosted TextEditor Save As with and without in-flight concurrent edits.
+    const { applySaveAsTabTransition } = await import('../src/lightweight-office/utils/save-as-guard.ts')
+    const { forgetFileGrant, getFileGrantId, registerFileGrant } = await import('../src/platform/grants.ts')
+    const { t: translate } = await import('../src/lib/i18n/translate.ts')
+
+    const saveAsSource = path.join(tmpDir, 'text-save-as-source.txt')
+    const saveAsTargetInflight = path.join(tmpDir, 'text-save-as-inflight.txt')
+    const saveAsTargetClean = path.join(tmpDir, 'text-save-as-clean.txt')
+    const saveAsTargetBg = path.join(tmpDir, 'text-save-as-bg.txt')
+    fs.writeFileSync(saveAsSource, 'initial-text', 'utf8')
+    registerFileGrant({ path: saveAsSource, grantId: 'text-grant-source' }, 'document')
+
+    let shellTabs = [
+      { id: 'tab-text-save-as', path: saveAsSource, name: path.basename(saveAsSource), kind: 'text', dirty: false },
+    ]
+    const shellDraftRevisions = new Map()
+    useEditorStore.getState().setCurrentFile(saveAsSource, path.basename(saveAsSource))
+    useEditorStore.getState().setIsDirty(false)
+
+    function TextSaveAsShellHarness() {
+      const currentFile = useEditorStore((state) => state.currentFile)
+      const setIsDirty = useEditorStore((state) => state.setIsDirty)
+      // Mirror LightweightDocumentEditor.tsx:900-917: navigating to an unknown path without
+      // onSaveSuccess creates a second tab instead of migrating the existing tab.
+      if (currentFile && !shellTabs.some((tab) => tab.path === currentFile)) {
+        shellTabs = [
+          ...shellTabs,
+          { id: `tab-split-${shellTabs.length}`, path: currentFile, name: path.basename(currentFile), kind: 'text', dirty: false },
+        ]
+      }
+      const handleDirty = () => {
+        if (!currentFile) return
+        shellTabs = shellTabs.map((tab) => (
+          tab.path === currentFile ? { ...tab, dirty: true } : tab
+        ))
+        if (useEditorStore.getState().currentFile === currentFile) {
+          setIsDirty(true)
+        }
+      }
+      const handleSaveSuccess = (savedPath) => {
+        if (savedPath && currentFile && savedPath !== currentFile) {
+          const transition = applySaveAsTabTransition({
+            tabs: shellTabs,
+            currentFile,
+            savedPath,
+            draftRevisions: shellDraftRevisions,
+          })
+          shellTabs = transition.tabs
+          setIsDirty(false)
+          return
+        }
+        shellTabs = shellTabs.map((tab) => (
+          tab.path === currentFile ? { ...tab, dirty: false } : tab
+        ))
+        setIsDirty(false)
+      }
+      if (!currentFile) return null
+      return createElement(TextEditor, {
+        filePath: currentFile,
+        showTabBar: false,
+        onReady: () => {},
+        onDirty: handleDirty,
+        onSaveSuccess: handleSaveSuccess,
+        onRegisterSave: (fn) => { registeredSave = fn },
+      })
+    }
+
+    const triggerSaveAsDialogConfirm = async () => {
+      const fileMenuTrigger = container.querySelector('[data-testid="notepad-menu-file"]')
+      assert.ok(fileMenuTrigger, 'File menu trigger should exist')
+      await act(async () => {
+        fileMenuTrigger.dispatchEvent(new env.window.MouseEvent('pointerdown', { bubbles: true, button: 0 }))
+        fileMenuTrigger.click()
+        await flushTicks(2)
+      })
+      const saveAsLabel = translate('notepad.saveAs')
+      const saveAsItem = [...document.querySelectorAll('[role="menuitem"]')].find(
+        (item) => (item.textContent ?? '').includes(saveAsLabel),
+      )
+      assert.ok(saveAsItem, `File menu item "${saveAsLabel}" should be rendered`)
+      await act(async () => {
+        saveAsItem.click()
+        await flushTicks(2)
+      })
+      const continueText = translate('notepad.continue')
+      const continueBtn = [...container.querySelectorAll('button')].find(
+        (btn) => btn.textContent?.trim() === continueText,
+      )
+      assert.ok(continueBtn, 'Save As dialog Continue button should be rendered')
+      await act(async () => {
+        continueBtn.dispatchEvent(new env.window.MouseEvent('click', { bubbles: true }))
+        await flushTicks(2)
+      })
+    }
+
+    const saveAsRoot = createRoot(container)
+    await act(async () => {
+      saveAsRoot.render(createElement(TextSaveAsShellHarness))
+      await flushTicks()
+    })
+
+    desktopApi.files.selectSaveFile = async () => {
+      if (!nextSaveAsPath) return null
+      const grantId = nextSaveAsPath === saveAsSource ? 'text-grant-source' : 'text-grant-target'
+      registerFileGrant({ path: nextSaveAsPath, grantId }, 'document')
+      return { path: nextSaveAsPath, name: path.basename(nextSaveAsPath), grantId }
+    }
+
+    // Case 6: In-flight edit during Save As to a different path keeps single dirty tab A,
+    // writes snapshot to B, releases B's grant, and shows notice.
+    await editTextarea('snapshot-text')
+    assert.equal(shellTabs.length, 1)
+    assert.equal(shellTabs[0].dirty, true)
+    assert.equal(useEditorStore.getState().isDirty, true)
+
+    nextSaveAsPath = saveAsTargetInflight
+    let releaseSaveAsWrite = null
+    let saveAsWriteStarted = null
+    const saveAsWriteStartedPromise = new Promise((resolve) => { saveAsWriteStarted = resolve })
+    desktopApi.documents.saveText = async (p, content) => {
+      if (p === saveAsTargetInflight) {
+        saveAsWriteStarted()
+        await new Promise((resolve) => { releaseSaveAsWrite = resolve })
+      }
+      fs.writeFileSync(p, content, 'utf8')
+      return { success: true }
+    }
+
+    await triggerSaveAsDialogConfirm()
+    await saveAsWriteStartedPromise
+    // User continues typing while Save As write to B is still in flight.
+    await editTextarea('snapshot-text + inflight-edit')
+    releaseSaveAsWrite()
+    await act(async () => { await flushTicks(8) })
+
+    assert.equal(fs.readFileSync(saveAsTargetInflight, 'utf8'), 'snapshot-text', 'Target B must contain the snapshot written at Save As time')
+    assert.equal(fs.readFileSync(saveAsSource, 'utf8'), 'initial-text', 'Source A on disk must remain untouched')
+    assert.equal(shellTabs.length, 1, 'In-flight edit during Save As must NOT split into two shell tabs')
+    assert.equal(shellTabs[0].path, saveAsSource, 'Single tab must remain bound to source A')
+    assert.equal(shellTabs[0].dirty, true, 'Single tab must remain dirty after in-flight Save As edit')
+    assert.equal(useEditorStore.getState().currentFile, saveAsSource, 'Store currentFile must remain on source A')
+    assert.equal(useEditorStore.getState().isDirty, true, 'Store isDirty must remain true after in-flight Save As edit')
+    assert.equal(container.querySelector('textarea').value, 'snapshot-text + inflight-edit', 'In-flight edits must be preserved in textarea')
+    assert.equal(getFileGrantId(saveAsTargetInflight), undefined, 'Unused Save As target document grant B must be released')
+    assert.equal(getFileGrantId(saveAsSource), 'text-grant-source', 'Source document grant A must remain intact')
+    const noticeEl = container.querySelector('[data-testid="text-save-notice"]')
+    assert.ok(noticeEl, 'Status notice banner must render when Save As kept in-flight edits')
+    assert.ok(
+      noticeEl.textContent.includes(translate('codeEditor.saveAsKeptEdits', { name: path.basename(saveAsTargetInflight) })),
+      'Status notice must inform user that snapshot was saved and newer edits were kept',
+    )
+
+    // Case 7: Clean Save As to a different path migrates single tab A -> C, clears dirty and notice.
+    desktopApi.documents.saveText = async (p, content) => {
+      fs.writeFileSync(p, content, 'utf8')
+      return { success: true }
+    }
+    nextSaveAsPath = saveAsTargetClean
+    await triggerSaveAsDialogConfirm()
+    await act(async () => { await flushTicks(8) })
+
+    assert.equal(fs.readFileSync(saveAsTargetClean, 'utf8'), 'snapshot-text + inflight-edit')
+    assert.equal(shellTabs.length, 1, 'Clean Save As must migrate in place without creating a second tab')
+    assert.equal(shellTabs[0].path, saveAsTargetClean, 'Clean Save As must migrate tab path to target C')
+    assert.equal(shellTabs[0].dirty, false, 'Clean Save As must clear tab dirty state')
+    assert.equal(useEditorStore.getState().currentFile, saveAsTargetClean, 'Clean Save As must update store currentFile to target C')
+    assert.equal(useEditorStore.getState().isDirty, false, 'Clean Save As must clear store isDirty')
+    assert.equal(getFileGrantId(saveAsTargetClean), 'text-grant-target', 'Active target grant C must remain registered')
+    assert.equal(container.querySelector('[data-testid="text-save-notice"]'), null, 'Clean Save As must clear prior notice')
+
+    await act(async () => { saveAsRoot.unmount() })
+
+    // Case 8: Multi-tab mode (!stillActive) — switching away during Save As with concurrent edit
+    // keeps background tab bound to original file with dirty=true and releases target grant.
+    const rootBg = createRoot(container)
+    const renderBg = async (filePath) => {
+      await act(async () => {
+        rootBg.render(createElement(TextEditor, {
+          filePath,
+          showTabBar: true,
+          onReady: () => {},
+          onDirty: () => {},
+          onSaveSuccess: () => {},
+          onRegisterSave: (fn) => { registeredSave = fn },
+        }))
+        await flushTicks()
+      })
+    }
+    await renderBg(saveAsSource)
+    await renderBg(fileB)
+    await renderBg(saveAsSource)
+    await editTextarea('bg-snapshot')
+
+    nextSaveAsPath = saveAsTargetBg
+    let releaseBgWrite = null
+    let bgWriteStarted = null
+    const bgWriteStartedPromise = new Promise((resolve) => { bgWriteStarted = resolve })
+    desktopApi.documents.saveText = async (p, content) => {
+      if (p === saveAsTargetBg) {
+        bgWriteStarted()
+        await new Promise((resolve) => { releaseBgWrite = resolve })
+      }
+      fs.writeFileSync(p, content, 'utf8')
+      return { success: true }
+    }
+
+    await triggerSaveAsDialogConfirm()
+    await bgWriteStartedPromise
+    // Edit tab A while write is in flight, then switch to tab B before write finishes.
+    await editTextarea('bg-snapshot + edited-before-switch')
+    await renderBg(fileB)
+    releaseBgWrite()
+    await act(async () => { await flushTicks(8) })
+
+    assert.equal(fs.readFileSync(saveAsTargetBg, 'utf8'), 'bg-snapshot', 'Background Save As target D must contain snapshot')
+    assert.equal(getFileGrantId(saveAsTargetBg), undefined, 'Unused background Save As target grant D must be released')
+    // Switch back to saveAsSource tab: it must still be bound to saveAsSource with the in-flight edits intact.
+    await renderBg(saveAsSource)
+    assert.equal(
+      container.querySelector('textarea').value,
+      'bg-snapshot + edited-before-switch',
+      'Background tab must stay bound to original file and preserve in-flight edits',
+    )
+
+    await act(async () => { rootBg.unmount() })
+    useEditorStore.getState().setCurrentFile(null)
+    useEditorStore.getState().setIsDirty(false)
+    forgetFileGrant(saveAsSource)
+    forgetFileGrant(saveAsTargetInflight)
+    forgetFileGrant(saveAsTargetClean)
+    forgetFileGrant(saveAsTargetBg)
   } finally {
     Object.assign(desktopApi.files, origFiles)
     Object.assign(desktopApi.documents, origDocs)

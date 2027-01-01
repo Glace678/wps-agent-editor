@@ -345,7 +345,7 @@ fn startup_emits_started_before_buffered_python_and_node_output() {
     // 1. Python startup order: immediate buffered stdout + stderr must follow `started`.
     let (py_channel, py_events) = capturing_channel();
     let mut py_child = spawn_exiting_child();
-    let py_stdin = Arc::new(Mutex::new(py_child.stdin.take().unwrap()));
+    let py_stdin: PythonStdin = Arc::new(Mutex::new(Box::new(py_child.stdin.take().unwrap())));
     let py_session = test_session_with_channel(
         "test-start-py",
         "py-order",
@@ -641,7 +641,7 @@ fn readers_exit_immediately_after_channel_send_error_while_pipe_stays_open() {
     // 3. spawn_pdb_reader
     let (pdb_channel, pdb_attempts) = failing_channel();
     let mut pdb_child = spawn_exiting_child();
-    let pdb_stdin = Arc::new(Mutex::new(pdb_child.stdin.take().unwrap()));
+    let pdb_stdin: PythonStdin = Arc::new(Mutex::new(Box::new(pdb_child.stdin.take().unwrap())));
     let mut parser = PdbParser::new(Vec::new());
     parser.last_command = PdbLastCommand::Continue;
     let pdb_session = test_session_with_channel(
@@ -1071,7 +1071,7 @@ fn python_send_command_clears_pending_eval_and_emits_resumed_before_fast_paused(
     let mut child = command.spawn().unwrap();
     reaper::bind_std_child(&child);
 
-    let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+    let stdin: PythonStdin = Arc::new(Mutex::new(Box::new(child.stdin.take().unwrap())));
     let stdout = child.stdout.take().unwrap();
     let (channel, events) = capturing_channel();
     let mut parser = PdbParser::new(Vec::new());
@@ -1130,9 +1130,30 @@ fn python_send_command_clears_pending_eval_and_emits_resumed_before_fast_paused(
 
 #[test]
 fn python_write_failure_rolls_back_pending_eval_and_last_command() {
+    struct BrokenPipeWriter;
+
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "simulated broken python stdin pipe",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "simulated broken python stdin pipe",
+            ))
+        }
+    }
+
     let mut child = spawn_exiting_child();
-    let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
     let _ = child.wait();
+    // Use a deterministic BrokenPipe writer instead of relying on an exited child's
+    // stdin pipe, whose read end can be briefly inherited by concurrent fork/exec
+    // calls from parallel tests on Unix.
+    let stdin: PythonStdin = Arc::new(Mutex::new(Box::new(BrokenPipeWriter)));
 
     let (channel, _events) = capturing_channel();
     let mut parser = PdbParser::new(Vec::new());
