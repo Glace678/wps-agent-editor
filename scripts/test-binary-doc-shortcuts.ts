@@ -438,7 +438,170 @@ async function testUseBinaryDocShortcutsSaveAs(): Promise<void> {
   }
 }
 
+async function testCodeEditorExternalFocusGuard(): Promise<void> {
+  const dom = new JSDOM(
+    `<!doctype html><html><body>
+      <aside><input id="sidebar-input" type="text" /></aside>
+      <div data-code-editor-root>
+        <button id="toolbar-btn" type="button">Run</button>
+        <div data-testid="code-inline-chat">
+          <textarea id="inline-chat-textarea"></textarea>
+        </div>
+        <div class="monaco-editor">
+          <textarea id="monaco-body" class="inputarea"></textarea>
+          <div class="find-widget">
+            <input id="monaco-find-input" type="text" />
+            <input id="monaco-replace-input" type="text" />
+          </div>
+          <div class="rename-box">
+            <input id="monaco-rename-input" type="text" />
+          </div>
+          <div class="zone-widget">
+            <textarea id="monaco-zone-input" class="inputarea"></textarea>
+          </div>
+          <div class="monaco-inputbox">
+            <textarea id="monaco-inputbox-textarea"></textarea>
+          </div>
+        </div>
+      </div>
+    </body></html>`,
+    { url: 'http://localhost/' },
+  )
+  const env: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    navigator: dom.window.navigator,
+    localStorage: dom.window.localStorage,
+    HTMLElement: dom.window.HTMLElement,
+    HTMLInputElement: dom.window.HTMLInputElement,
+    HTMLTextAreaElement: dom.window.HTMLTextAreaElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+  }
+  const savedGlobals = new Map<string, PropertyDescriptor | undefined>()
+  for (const [key, value] of Object.entries(env)) {
+    savedGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key))
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
+  }
+
+  try {
+    const { isExternalCodeEditableFocused } = await import(
+      '../src/lightweight-office/utils/code-editor-focus'
+    )
+    const { delegateCodeEditorClipboardAction } = await import(
+      '../src/lightweight-office/LightweightDocumentEditor'
+    )
+
+    assert.equal(isExternalCodeEditableFocused(null), false, 'null document should return false')
+
+    const makeEditorStub = () => {
+      let loadCalls = 0
+      let focusCalls = 0
+      let runCalls = 0
+      const loadEditors = async () => {
+        loadCalls += 1
+        return [
+          {
+            hasTextFocus: () => true,
+            hasWidgetFocus: () => false,
+            focus: () => {
+              focusCalls += 1
+            },
+            getAction: () => ({
+              isSupported: () => true,
+              run: () => {
+                runCalls += 1
+              },
+            }),
+            trigger: () => undefined,
+          },
+        ]
+      }
+      return {
+        loadEditors,
+        getStats: () => ({ loadCalls, focusCalls, runCalls }),
+      }
+    }
+
+    const focusEl = (id: string) => {
+      const el = dom.window.document.getElementById(id) as HTMLElement | null
+      assert.ok(el, `missing test element #${id}`)
+      el.focus()
+      assert.equal(dom.window.document.activeElement, el, `expected #${id} to be focused`)
+    }
+
+    // 18. External sidebar input yields to native edit menu handling
+    {
+      focusEl('sidebar-input')
+      assert.equal(isExternalCodeEditableFocused(), true)
+      const stub = makeEditorStub()
+      assert.equal(delegateCodeEditorClipboardAction('copy', stub.loadEditors), false)
+      assert.deepEqual(stub.getStats(), { loadCalls: 0, focusCalls: 0, runCalls: 0 })
+    }
+
+    // 19. Inline chat textarea inside [data-code-editor-root] yields and never calls editor.focus()
+    {
+      focusEl('inline-chat-textarea')
+      assert.equal(isExternalCodeEditableFocused(), true)
+      const stub = makeEditorStub()
+      assert.equal(delegateCodeEditorClipboardAction('cut', stub.loadEditors), false)
+      assert.deepEqual(stub.getStats(), { loadCalls: 0, focusCalls: 0, runCalls: 0 })
+    }
+
+    // 20. Monaco find/replace and other auxiliary widget inputs yield without stealing focus
+    for (const id of [
+      'monaco-find-input',
+      'monaco-replace-input',
+      'monaco-rename-input',
+      'monaco-zone-input',
+      'monaco-inputbox-textarea',
+    ]) {
+      focusEl(id)
+      assert.equal(
+        isExternalCodeEditableFocused(),
+        true,
+        `#${id} must be treated as external editable input`,
+      )
+      const stub = makeEditorStub()
+      assert.equal(delegateCodeEditorClipboardAction('paste', stub.loadEditors), false)
+      assert.deepEqual(stub.getStats(), { loadCalls: 0, focusCalls: 0, runCalls: 0 })
+    }
+
+    // 21. Monaco main code body textarea.inputarea remains owned by CodeEditor
+    {
+      focusEl('monaco-body')
+      assert.equal(isExternalCodeEditableFocused(), false)
+      const stub = makeEditorStub()
+      const delegated = delegateCodeEditorClipboardAction('copy', stub.loadEditors)
+      assert.notEqual(delegated, false, 'code body focus should delegate to Monaco editor')
+      await delegated
+      assert.deepEqual(stub.getStats(), { loadCalls: 1, focusCalls: 1, runCalls: 1 })
+    }
+
+    // 22. Non-editable toolbar button continues delegating to Monaco editor
+    {
+      focusEl('toolbar-btn')
+      assert.equal(isExternalCodeEditableFocused(), false)
+      const stub = makeEditorStub()
+      const delegated = delegateCodeEditorClipboardAction('copy', stub.loadEditors)
+      assert.notEqual(delegated, false, 'non-editable button focus should delegate to Monaco editor')
+      await delegated
+      assert.deepEqual(stub.getStats(), { loadCalls: 1, focusCalls: 1, runCalls: 1 })
+    }
+  } finally {
+    for (const [key, descriptor] of savedGlobals.entries()) {
+      if (descriptor) {
+        Object.defineProperty(globalThis, key, descriptor)
+      } else {
+        delete (globalThis as Record<string, unknown>)[key]
+      }
+    }
+    dom.window.close()
+  }
+}
+
   await testUseBinaryDocShortcutsSaveAs()
+  await testCodeEditorExternalFocusGuard()
 
   console.log('binary doc shortcuts save error handling and slide undo/redo wiring: ok')
 }
