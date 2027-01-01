@@ -16,6 +16,20 @@ import {
 } from './file-mutation-guard'
 import type { FileStatInfo, FileVersion, RecentFile } from '@/types/file'
 
+function extractErrorCode(thrown: unknown): string {
+  return typeof thrown === 'object' && thrown !== null && 'code' in thrown
+    ? String((thrown as { code: unknown }).code)
+    : ''
+}
+
+function resolveDialogErrorKey(thrown: unknown) {
+  const code = extractErrorCode(thrown)
+  if (code === 'file-open' || code === 'not-found' || code === 'name-exists' || code === 'invalid-name') {
+    return resolveFileMutationErrorKey(code)
+  }
+  return 'recentFiles.errorOperationFailed' as const
+}
+
 function ModalShell({
   title,
   onClose,
@@ -128,13 +142,26 @@ export function RenameDialog({
     try {
       const message = await onSubmit(value)
       if (message) setError(message)
+    } catch (thrown) {
+      setError(t(resolveDialogErrorKey(thrown)))
     } finally {
       setBusy(false)
     }
   }
 
+  const parentDir = getParentDirectoryPath(file.path)
+
   return (
     <ModalShell title={t('recentFiles.renameTitle')} onClose={onClose} testId="rename-dialog">
+      {parentDir && (
+        <p
+          className="mb-2 truncate font-mono text-[11.5px] text-muted-foreground"
+          title={file.path}
+          data-testid="rename-dialog-file-path"
+        >
+          {parentDir}
+        </p>
+      )}
       <input
         ref={inputRef}
         className="h-8 w-full rounded-lg border border-input bg-background px-3 text-[13px] outline-none focus:ring-2 focus:ring-ring"
@@ -161,7 +188,17 @@ export function RenameDialog({
   )
 }
 
-export function ShareDialog({ files, warning, onClose }: { files: RecentFile[]; warning?: string; onClose: () => void }) {
+export function ShareDialog({
+  files,
+  warning,
+  onRefreshRecent,
+  onClose,
+}: {
+  files: RecentFile[]
+  warning?: string
+  onRefreshRecent?: () => void | Promise<void>
+  onClose: () => void
+}) {
   const { t } = useTranslation()
   const [copied, setCopied] = useState<'file' | 'path' | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -180,12 +217,24 @@ export function ShareDialog({ files, warning, onClose }: { files: RecentFile[]; 
   }
 
   const copyFile = async () => {
-    const result = await desktopApi.files.copyToClipboard(filePaths)
-    if (!result.success) {
-      setError(t('recentFiles.errorNotFound'))
-      return
+    setError(null)
+    try {
+      const result = await desktopApi.files.copyToClipboard(filePaths)
+      if (!result.success) {
+        if (result.errorCode === 'not-found') {
+          void Promise.resolve(onRefreshRecent?.()).catch(() => undefined)
+        }
+        setError(t('recentFiles.errorNotFound'))
+        return
+      }
+      finish(result.method ?? 'file')
+    } catch (thrown) {
+      const code = extractErrorCode(thrown)
+      if (code === 'access-denied' || code === 'not-found') {
+        void Promise.resolve(onRefreshRecent?.()).catch(() => undefined)
+      }
+      setError(t(resolveDialogErrorKey(thrown)))
     }
-    finish(result.method ?? 'file')
   }
 
   const copyPath = async () => {
@@ -449,6 +498,7 @@ export function HistoryDialog({ file, onClose }: { file: RecentFile; onClose: ()
 export function ConfirmDialog({
   title,
   message,
+  filePath,
   confirmLabel,
   danger,
   onCancel,
@@ -456,6 +506,7 @@ export function ConfirmDialog({
 }: {
   title: string
   message: string
+  filePath?: string
   confirmLabel: string
   danger?: boolean
   onCancel: () => void
@@ -463,19 +514,42 @@ export function ConfirmDialog({
 }) {
   const { t } = useTranslation()
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const parentDir = getParentDirectoryPath(filePath)
+
+  const confirm = async () => {
+    if (busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      await onConfirm()
+    } catch (thrown) {
+      setError(t(resolveDialogErrorKey(thrown)))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <ModalShell title={title} onClose={onCancel} testId="confirm-dialog">
       <p className="break-words py-1 text-[13px]">{message}</p>
+      {parentDir && (
+        <p
+          className="mt-1 truncate font-mono text-[11.5px] text-muted-foreground"
+          title={filePath}
+          data-testid="confirm-dialog-file-path"
+        >
+          {parentDir}
+        </p>
+      )}
+      {error && <p role="alert" className="mt-2 text-xs text-destructive">{error}</p>}
       <div className="mt-4 flex justify-end gap-2">
         <Button variant="outline" size="sm" onClick={onCancel}>{t('recentFiles.cancel')}</Button>
         <Button
           variant={danger ? 'destructive' : 'default'}
           size="sm"
           disabled={busy}
-          onClick={() => {
-            setBusy(true)
-            void Promise.resolve(onConfirm()).finally(() => setBusy(false))
-          }}
+          onClick={() => void confirm()}
         >
           {confirmLabel}
         </Button>

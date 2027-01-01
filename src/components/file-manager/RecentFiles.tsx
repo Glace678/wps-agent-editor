@@ -5,6 +5,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type DragEvent as ReactDragEvent,
@@ -20,6 +21,7 @@ import { isOpenInEditor, resolveFileMutationErrorKey } from './file-mutation-gua
 import { RecentFileContextMenu, type RecentFileMenuAction } from './RecentFileContextMenu'
 import type { FileStatInfo, RecentFile } from '@/types/file'
 import { createAgentAttachment, writeAgentAttachmentDragData } from '@/lib/agent-attachments'
+import { computeTabDisambiguations } from '@/lightweight-office/document-tabs'
 import { cancelHoverEditorPreload, scheduleHoverEditorPreload } from '@/lightweight-office/utils/editor-preload'
 
 type RecentFileDialogsModule = typeof import('./RecentFileDialogs')
@@ -45,6 +47,16 @@ const ShareDialog = lazy(() => loadRecentFileDialogs().then((mod) => ({ default:
 
 const EMPTY_RECENT_FILES: RecentFile[] = []
 
+function extractErrorCode(error: unknown): string {
+  return typeof error === 'object' && error !== null && 'code' in error
+    ? String((error as { code: unknown }).code)
+    : ''
+}
+
+function isStaleGrantOrMissingError(code: string): boolean {
+  return code === 'access-denied' || code === 'not-found'
+}
+
 type TranslationLanguage = ReturnType<typeof useTranslation>['language']
 
 interface RecentFilesProps {
@@ -54,6 +66,7 @@ interface RecentFilesProps {
 
 interface RecentFileRowProps {
   file: RecentFile
+  disambiguation?: string
   index: number
   isSelected: boolean
   isActiveTabStop: boolean
@@ -71,6 +84,7 @@ interface RecentFileRowProps {
 
 const RecentFileRow = memo(function RecentFileRow({
   file,
+  disambiguation,
   index,
   isSelected,
   isActiveTabStop,
@@ -89,6 +103,7 @@ const RecentFileRow = memo(function RecentFileRow({
     <div
       data-recent-file-index={index}
       data-agent-attachment-path={file.path}
+      title={file.path}
       draggable
       role="option"
       aria-selected={isSelected}
@@ -161,6 +176,15 @@ const RecentFileRow = memo(function RecentFileRow({
         <p className="truncate text-sm font-medium leading-snug transition-colors group-hover:text-primary">
           {file.name}
         </p>
+        {disambiguation && (
+          <p
+            className="truncate font-mono text-[11px] leading-snug text-muted-foreground"
+            title={file.path}
+            data-testid="recent-file-disambiguation"
+          >
+            {disambiguation}
+          </p>
+        )}
         <p className="flex items-center gap-1.5 text-xs text-muted-foreground whitespace-nowrap">
           <Clock className="h-3.5 w-3.5 shrink-0" />
           <span className="truncate">{formatDate(file.openedAt, language)}</span>
@@ -306,13 +330,22 @@ export const RecentFiles = memo(function RecentFiles({
     t(resolveFileMutationErrorKey(errorCode))
   ), [t])
 
+  const refreshRecentFiles = useCallback(async () => {
+    try {
+      const recent = await desktopApi.files.getRecent()
+      setRecentFiles(recent)
+    } catch {
+      // 刷新失败时保留现有错误提示，避免二次 unhandled rejection。
+    }
+  }, [setRecentFiles])
+
   // 将桌面 API 的 rejection 映射为可见错误文案。
   const mapActionError = useCallback((error: unknown): string => {
-    const code = typeof error === 'object' && error !== null && 'code' in error
-      ? String((error as { code: unknown }).code)
-      : ''
+    const code = extractErrorCode(error)
     if (code === 'file-open') return t('recentFiles.errorFileOpen')
     if (code === 'not-found') return t('recentFiles.errorNotFound')
+    if (code === 'name-exists') return t('recentFiles.errorNameExists')
+    if (code === 'invalid-name') return t('recentFiles.errorInvalidName')
     if (code === 'access-denied' || code === 'permission-denied') return t('recentFiles.errorOperationFailed')
     return t('recentFiles.errorOperationFailed')
   }, [t])
@@ -400,70 +433,109 @@ export const RecentFiles = memo(function RecentFiles({
           break
       }
     } catch (error) {
+      if (isStaleGrantOrMissingError(extractErrorCode(error))) {
+        void refreshRecentFiles()
+      }
       showError(mapActionError(error))
     }
-  }, [files, onOpen, selectedPaths, setRecentFiles, showError, t, mapActionError])
+  }, [files, onOpen, selectedPaths, setRecentFiles, showError, t, mapActionError, refreshRecentFiles])
 
   const submitRename = useCallback(async (file: RecentFile, newName: string) => {
     if (isOpenInEditor(file.path)) return t('recentFiles.errorFileOpen')
-    const result = await desktopApi.files.rename(file.path, newName)
-    if (!result.success) return renameErrorMessage(result.errorCode)
-    if (result.recent) setRecentFiles(result.recent)
-    setDialog(null)
-    return null
-  }, [renameErrorMessage, setRecentFiles, t])
+    try {
+      const result = await desktopApi.files.rename(file.path, newName)
+      if (!result.success) {
+        if (result.errorCode === 'not-found') {
+          void refreshRecentFiles()
+        }
+        return renameErrorMessage(result.errorCode)
+      }
+      if (result.recent) setRecentFiles(result.recent)
+      setDialog(null)
+      return null
+    } catch (error) {
+      if (isStaleGrantOrMissingError(extractErrorCode(error))) {
+        void refreshRecentFiles()
+      }
+      return mapActionError(error)
+    }
+  }, [mapActionError, refreshRecentFiles, renameErrorMessage, setRecentFiles, t])
 
   const confirmDelete = useCallback(async (file: RecentFile) => {
     if (isOpenInEditor(file.path)) {
       showError(t('recentFiles.errorFileOpen'))
       return
     }
-    const result = await desktopApi.files.delete(file.path)
-    if (!result.success) {
+    try {
+      const result = await desktopApi.files.delete(file.path)
+      if (!result.success) {
+        if (result.errorCode === 'not-found') {
+          void refreshRecentFiles()
+        }
+        setDialog({
+          kind: 'message',
+          title: t('recentFiles.deleteTitle'),
+          message: t(resolveFileMutationErrorKey(result.errorCode)),
+        })
+        return
+      }
+      if (result.recent) setRecentFiles(result.recent)
+      setDialog(null)
+    } catch (error) {
+      if (isStaleGrantOrMissingError(extractErrorCode(error))) {
+        void refreshRecentFiles()
+      }
       setDialog({
         kind: 'message',
         title: t('recentFiles.deleteTitle'),
-        message: t(resolveFileMutationErrorKey(result.errorCode)),
+        message: mapActionError(error),
       })
-      return
     }
-    if (result.recent) setRecentFiles(result.recent)
-    setDialog(null)
-  }, [setRecentFiles, showError, t])
+  }, [mapActionError, refreshRecentFiles, setRecentFiles, showError, t])
 
-  if (files.length === 0) {
-    return <p className="px-4 py-2 text-sm text-muted-foreground">{t('recentFiles.noRecentFiles')}</p>
-  }
+  const disambiguations = useMemo(
+    () => computeTabDisambiguations(
+      files.map((file) => ({ id: file.path, name: file.name, path: file.path })),
+    ),
+    [files],
+  )
 
   const clampedActiveIndex = Math.min(activeIndex, Math.max(0, files.length - 1))
 
   return (
-    <div
-      ref={listboxRef}
-      role="listbox"
-      aria-multiselectable="true"
-      aria-label={t('notepad.recentFiles')}
-      className="space-y-0.5 px-1 py-1.5 select-none"
-    >
-      {files.map((file, index) => (
-        <RecentFileRow
-          key={file.path}
-          file={file}
-          index={index}
-          isSelected={selectedPaths.has(file.path)}
-          isActiveTabStop={index === clampedActiveIndex}
-          language={language}
-          moreActionsLabel={`${t('notepad.moreOptions')} - ${file.name}`}
-          onOpen={onOpen}
-          onToggleSelect={handleToggleSelect}
-          onSelectSingle={handleSelectSingle}
-          onFocusRow={handleFocusRow}
-          onNavigateRow={handleNavigateRow}
-          onContextMenu={handleContextMenu}
-          onOpenContextMenuAtElement={handleOpenContextMenuAtElement}
-          onDragStart={handleDragStart}
-        />
-      ))}
+    <>
+      {files.length === 0 ? (
+        <p className="px-4 py-2 text-sm text-muted-foreground">{t('recentFiles.noRecentFiles')}</p>
+      ) : (
+        <div
+          ref={listboxRef}
+          role="listbox"
+          aria-multiselectable="true"
+          aria-label={t('notepad.recentFiles')}
+          className="space-y-0.5 px-1 py-1.5 select-none"
+        >
+          {files.map((file, index) => (
+            <RecentFileRow
+              key={file.path}
+              file={file}
+              disambiguation={disambiguations[file.path]}
+              index={index}
+              isSelected={selectedPaths.has(file.path)}
+              isActiveTabStop={index === clampedActiveIndex}
+              language={language}
+              moreActionsLabel={`${t('notepad.moreOptions')} - ${file.name}`}
+              onOpen={onOpen}
+              onToggleSelect={handleToggleSelect}
+              onSelectSingle={handleSelectSingle}
+              onFocusRow={handleFocusRow}
+              onNavigateRow={handleNavigateRow}
+              onContextMenu={handleContextMenu}
+              onOpenContextMenuAtElement={handleOpenContextMenuAtElement}
+              onDragStart={handleDragStart}
+            />
+          ))}
+        </div>
+      )}
 
       {menu && (
         <RecentFileContextMenu
@@ -487,7 +559,12 @@ export const RecentFiles = memo(function RecentFiles({
             />
           )}
           {dialog.kind === 'share' && (
-            <ShareDialog files={dialog.files} warning={dialog.warning} onClose={() => setDialog(null)} />
+            <ShareDialog
+              files={dialog.files}
+              warning={dialog.warning}
+              onRefreshRecent={refreshRecentFiles}
+              onClose={() => setDialog(null)}
+            />
           )}
           {dialog.kind === 'history' && (
             <HistoryDialog key={dialog.file.path} file={dialog.file} onClose={() => setDialog(null)} />
@@ -496,6 +573,7 @@ export const RecentFiles = memo(function RecentFiles({
             <ConfirmDialog
               title={t('recentFiles.deleteTitle')}
               message={t('recentFiles.deleteMessage', { name: dialog.file.name })}
+              filePath={dialog.file.path}
               confirmLabel={t('recentFiles.deleteConfirm')}
               danger
               onCancel={() => setDialog(null)}
@@ -507,7 +585,7 @@ export const RecentFiles = memo(function RecentFiles({
           )}
         </Suspense>
       )}
-    </div>
+    </>
   )
 })
 RecentFiles.displayName = 'RecentFiles'
