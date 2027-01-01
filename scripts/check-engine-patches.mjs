@@ -319,7 +319,10 @@ for (const chunk of docxZipperChunks) {
       && source.includes('this.zip = new import_jszip_min.default();')
       && source.includes('__superdoc_hydrated_blob_registry__')
       && source.includes('__sdUntouchedMediaKeys')
-      && source.includes('function isPrecompressedMediaPath('),
+      && source.includes('function isPrecompressedMediaPath(')
+      && source.includes('var mediaFilesZippers = new WeakMap();')
+      && source.includes('static resolveRenderBlobUrl(mediaFiles, rawKey)')
+      && source.includes('Object.getOwnPropertyDescriptor(media, key)'),
     `superdoc DocxZipper media-URL cleanup markers missing from ${chunk}`,
   )
 }
@@ -396,6 +399,7 @@ for (const chunk of converterChunks) {
       && source.includes('if (contentElements.length > 0 && contentElements.every((el) => el?.name === "w:commentReference")) {')
       && source.includes('function resolveHydratedImageBlobUrl(')
       && source.includes('__superdoc_hydrated_blob_registry__')
+      && source.includes('.resolveRenderBlobUrl(mediaFiles, rawKey)')
       && source.includes('#appendXml(node, out, insideDeletion = false, isRoot = false)')
       && source.includes('this._transientExportMedia = transientMedia;')
       && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);'),

@@ -1295,6 +1295,242 @@ async function main() {
     )
   }
 
+  // 9. Single-ownership DocxZipper blob URL reuse in hydrateImageBlocks & lazy getter isolation.
+  {
+    const converterFiles = readdirSync(chunksDir)
+      .filter((name) => /^SuperConverter-.*\.es\.js$/.test(name))
+      .sort()
+    assert.equal(converterFiles.length, 1, `Expected one ESM SuperConverter chunk, found ${converterFiles.length}`)
+    const converterMod = (await import(
+      pathToFileURL(path.join(chunksDir, converterFiles[0])).href,
+    )) as Record<string, unknown>
+
+    type FlowBlock = {
+      kind?: string
+      src?: string
+      runs?: Array<{ kind?: string; src?: string }>
+    }
+    const toFlowBlocks = converterMod.qr as (
+      pmDoc: Record<string, unknown>,
+      options?: { mediaFiles?: Record<string, string> },
+    ) => { blocks: FlowBlock[] }
+    assert.equal(typeof toFlowBlocks, 'function', 'SuperConverter must export toFlowBlocks')
+
+    const extractFirstImageSrc = (blocks: FlowBlock[]): string | undefined => {
+      for (const block of blocks) {
+        if (block.kind === 'image' && typeof block.src === 'string') {
+          return block.src
+        }
+        if (block.kind === 'paragraph' && Array.isArray(block.runs)) {
+          for (const run of block.runs) {
+            if (run.kind === 'image' && typeof run.src === 'string') {
+              return run.src
+            }
+          }
+        }
+      }
+      return undefined
+    }
+
+    const imagePmDoc = {
+      type: 'doc',
+      content: [
+        {
+          type: 'paragraph',
+          content: [
+            {
+              type: 'image',
+              attrs: {
+                src: 'word/media/image1.png',
+                width: 40,
+                height: 40,
+              },
+            },
+          ],
+        },
+      ],
+    }
+
+    const docxBytes = await buildDocxWithImages(SAMPLE_PNG_BYTES, { imageCount: 1, compression: 'DEFLATE' })
+    const originalCreate = URL.createObjectURL
+    const originalRevoke = URL.revokeObjectURL
+    const activeUrls = new Set<string>()
+    const createdUrls: string[] = []
+    let seq = 0
+
+    URL.createObjectURL = ((blob: Blob) => {
+      assert.ok(blob instanceof Blob)
+      const url = `blob:test-single-owner/${++seq}`
+      activeUrls.add(url)
+      createdUrls.push(url)
+      return url
+    }) as typeof URL.createObjectURL
+    URL.revokeObjectURL = ((url: string) => {
+      activeUrls.delete(url)
+    }) as typeof URL.revokeObjectURL
+
+    const hydratedBlobSetSymbol = Symbol.for('__superdoc_hydrated_blob_set__')
+    const getControlledBlobSet = (): Set<string> | undefined => {
+      return (globalThis as Record<symbol, unknown>)[hydratedBlobSetSymbol] as Set<string> | undefined
+    }
+
+    try {
+      // 9a. Untouched PNG reuses DocxZipper.media blob URL with 0 lazy getter calls and 1 total createObjectURL.
+      const zipper: DocxZipperInstance = new DocxZipper()
+      await zipper.getDocxData(docxBytes, false)
+      const zipperMedia = zipper.media
+      const zipperMediaFiles = zipper.mediaFiles
+      const initialBlobUrl = zipperMedia['word/media/image1.png']
+      assert.equal(createdUrls.length, 1, 'DocxZipper.getDocxData must create exactly 1 blob URL')
+      assert.ok(
+        getControlledBlobSet()?.has(initialBlobUrl),
+        'DocxZipper blob URL must be registered in __superdoc_hydrated_blob_set__',
+      )
+
+      const origDesc = Object.getOwnPropertyDescriptor(zipperMediaFiles, 'word/media/image1.png')
+      assert.ok(origDesc && typeof origDesc.get === 'function' && typeof origDesc.set === 'function')
+      let lazyGetterCalls = 0
+      Object.defineProperty(zipperMediaFiles, 'word/media/image1.png', {
+        enumerable: origDesc.enumerable,
+        configurable: true,
+        get: () => {
+          lazyGetterCalls += 1
+          return origDesc.get?.call(zipperMediaFiles)
+        },
+        set: (value: string) => {
+          origDesc.set?.call(zipperMediaFiles, value)
+        },
+      })
+
+      const hydratedInitial = toFlowBlocks(imagePmDoc, { mediaFiles: zipperMediaFiles })
+      const resolvedInitialSrc = extractFirstImageSrc(hydratedInitial.blocks)
+      assert.equal(
+        resolvedInitialSrc,
+        initialBlobUrl,
+        'untouched image hydration must reuse DocxZipper.media blob URL directly',
+      )
+      assert.equal(createdUrls.length, 1, 'reusing DocxZipper blob URL must not create a second Blob')
+      assert.equal(lazyGetterCalls, 0, 'reusing DocxZipper blob URL must not trigger lazy Base64 getter')
+
+      // 9b. Overwriting mediaFiles[key] removes __sdUntouchedMediaKeys and falls back to resolveHydratedImageBlobUrl.
+      const replacedPngDataUri = `data:image/png;base64,${SAMPLE_PNG_BASE64}`
+      zipperMediaFiles['word/media/image1.png'] = replacedPngDataUri
+      const hydratedReplaced = toFlowBlocks(imagePmDoc, { mediaFiles: zipperMediaFiles })
+      const resolvedReplacedSrc = extractFirstImageSrc(hydratedReplaced.blocks)
+      assert.ok(
+        typeof resolvedReplacedSrc === 'string' && resolvedReplacedSrc.startsWith('blob:'),
+        'replaced image must hydrate to a new blob: URL',
+      )
+      assert.notEqual(
+        resolvedReplacedSrc,
+        initialBlobUrl,
+        'replaced image must not reuse stale DocxZipper.media blob URL',
+      )
+      assert.equal(createdUrls.length, 2, 'replaced image must allocate one new hydrated blob URL')
+
+      // Clean up zipper from 9a/9b using saved references (matching Editor.options.media & options.mediaFiles).
+      DocxZipper.revokeMediaUrls(zipperMedia)
+      DocxZipper.revokeMediaUrls(zipperMediaFiles)
+      assert.equal(activeUrls.size, 0, 'all blob URLs must be revoked after media + mediaFiles cleanup')
+      assert.equal(
+        getControlledBlobSet()?.has(initialBlobUrl),
+        false,
+        'destroyed DocxZipper blob URL must be removed from __superdoc_hydrated_blob_set__',
+      )
+
+      // 9c. Headless path: revoking zipper.media before hydration safely falls back to resolveHydratedImageBlobUrl.
+      const headlessZipper: DocxZipperInstance = new DocxZipper()
+      await headlessZipper.getDocxData(docxBytes, false)
+      const headlessMedia = headlessZipper.media
+      const headlessMediaFiles = headlessZipper.mediaFiles
+      const revokedHeadlessUrl = headlessMedia['word/media/image1.png']
+      DocxZipper.revokeMediaUrls(headlessMedia)
+      assert.equal(activeUrls.size, 0, 'headless revokeMediaUrls(media) must revoke initial blob URL')
+
+      const hydratedHeadless = toFlowBlocks(imagePmDoc, { mediaFiles: headlessMediaFiles })
+      const resolvedHeadlessSrc = extractFirstImageSrc(hydratedHeadless.blocks)
+      assert.ok(
+        typeof resolvedHeadlessSrc === 'string' && resolvedHeadlessSrc.startsWith('blob:'),
+        'headless fallback hydration must produce a valid blob: URL',
+      )
+      assert.notEqual(
+        resolvedHeadlessSrc,
+        revokedHeadlessUrl,
+        'headless hydration must never return an already-revoked DocxZipper blob URL',
+      )
+      DocxZipper.revokeMediaUrls(headlessMediaFiles)
+      assert.equal(activeUrls.size, 0, 'headless hydrated blob URL must be revoked on mediaFiles cleanup')
+
+      // 9d. Tab close: calling revokeMediaUrls(zipper.media) then revokeMediaUrls(zipper.mediaFiles)
+      //     must not trigger untouched lazy Base64 getters.
+      const closeZipper: DocxZipperInstance = new DocxZipper()
+      await closeZipper.getDocxData(docxBytes, false)
+      const closeMedia = closeZipper.media
+      const closeMediaFiles = closeZipper.mediaFiles
+      const closeUrl = closeMedia['word/media/image1.png']
+      const closeDesc = Object.getOwnPropertyDescriptor(closeMediaFiles, 'word/media/image1.png')
+      assert.ok(closeDesc && typeof closeDesc.get === 'function')
+      let closeGetterCalls = 0
+      Object.defineProperty(closeMediaFiles, 'word/media/image1.png', {
+        enumerable: closeDesc.enumerable,
+        configurable: true,
+        get: () => {
+          closeGetterCalls += 1
+          return closeDesc.get?.call(closeMediaFiles)
+        },
+        set: (value: string) => {
+          closeDesc.set?.call(closeMediaFiles, value)
+        },
+      })
+
+      DocxZipper.revokeMediaUrls(closeMedia)
+      DocxZipper.revokeMediaUrls(closeMediaFiles)
+      assert.equal(closeGetterCalls, 0, 'revokeMediaUrls(mediaFiles) must not trigger untouched lazy Base64 getters')
+      assert.equal(activeUrls.size, 0, 'tab close revocation must leave 0 active blob URLs')
+      assert.equal(
+        getControlledBlobSet()?.has(closeUrl),
+        false,
+        'tab close revocation must remove blob URL from __superdoc_hydrated_blob_set__',
+      )
+    } finally {
+      URL.createObjectURL = originalCreate
+      URL.revokeObjectURL = originalRevoke
+    }
+
+    // 9e. ESM/CJS symmetry check for DocxZipper & SuperConverter single-ownership blob reuse markers.
+    const reuseChunkChecks: Array<{ pattern: RegExp; markers: string[]; label: string }> = [
+      {
+        pattern: /^DocxZipper-.*\.(?:es\.js|cjs)$/,
+        markers: [
+          'var mediaFilesZippers = new WeakMap();',
+          'static resolveRenderBlobUrl(mediaFiles, rawKey)',
+          'Object.getOwnPropertyDescriptor(media, key)',
+        ],
+        label: 'DocxZipper single-ownership blob reuse',
+      },
+      {
+        pattern: /^SuperConverter-.*\.(?:es\.js|cjs)$/,
+        markers: [
+          'const readNormalizedRenderBlobUrl = (normalized) => {',
+          '.resolveRenderBlobUrl(mediaFiles, rawKey)',
+        ],
+        label: 'SuperConverter hydrateImageBlocks blob reuse',
+      },
+    ]
+    for (const spec of reuseChunkChecks) {
+      const matched = readdirSync(chunksDir)
+        .filter((name) => spec.pattern.test(name))
+        .sort()
+      assert.equal(matched.length, 2, `Expected ESM + CJS chunks for ${spec.label}, found ${matched.length}`)
+      for (const fileName of matched) {
+        const content = readFileSync(path.join(chunksDir, fileName), 'utf8')
+        for (const marker of spec.markers) {
+          assert.ok(content.includes(marker), `${spec.label} marker missing from ${fileName}: ${marker}`)
+        }
+      }
+    }
+  }
+
 
   console.log('word memory cleanup regression tests passed')
 }

@@ -64,7 +64,6 @@ index aecd95e..11d01f0 100644
 +
 +  return null;
 +}
-\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js
 index 8618270..e28c273 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js
@@ -178,7 +177,6 @@ index 561ec3e..c5d6409 100644
    return exp1 === exp2;
  }
  func.SYMBOL = SYMBOL;
-\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/formula-function.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/formula-function.js
 index ef5b65b..0345fc2 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/formula-function.js
@@ -257,7 +255,6 @@ index 5134871..e1ae34b 100644
    return exp1 >= exp2;
  }
  func.SYMBOL = SYMBOL;
-\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/greater-than.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/greater-than.js
 index 15b2ddb..a46e285 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/greater-than.js
@@ -275,7 +272,6 @@ index 15b2ddb..a46e285 100644
    return exp1 > exp2;
  }
  func.SYMBOL = SYMBOL;
-\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/less-than-or-equal.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/less-than-or-equal.js
 index 0265fdc..771fa9c 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/less-than-or-equal.js
@@ -293,7 +289,6 @@ index 0265fdc..771fa9c 100644
    return exp1 <= exp2;
  }
  func.SYMBOL = SYMBOL;
-\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/less-than.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/less-than.js
 index 6177837..3a641f9 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/less-than.js
@@ -311,7 +306,6 @@ index 6177837..3a641f9 100644
    return exp1 < exp2;
  }
  func.SYMBOL = SYMBOL;
-\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/minus.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/minus.js
 index e20ea16..4c9ffe4 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/minus.js
@@ -385,7 +379,6 @@ index a344306..cb4822f 100644
    return exp1 !== exp2;
  }
  func.SYMBOL = SYMBOL;
-\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/power.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/power.js
 index 6e2a78c..af75d25 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/power.js
@@ -753,7 +746,6 @@ index e3f8d76..8c928aa 100644
 +var formulajsLib = formulajs.IFERROR ? formulajs : formulajs["default"] || formulajs;
 +var SUPPORTED_FORMULAS = Object.keys(formulajsLib);
  export default SUPPORTED_FORMULAS;
-\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/error.js b/node_modules/@fortune-sheet/formula-parser/lib/error.js
 index 5e72dae..2603405 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/error.js
@@ -827,7 +819,6 @@ index 5e72dae..2603405 100644
 +
 +  return null;
 +}
-\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js
 index eb63c5b..7157121 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js
