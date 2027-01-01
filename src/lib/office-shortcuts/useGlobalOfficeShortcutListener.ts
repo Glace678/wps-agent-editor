@@ -114,6 +114,16 @@ function isWordEditorContentTarget(target: EventTarget | null): boolean {
   return Boolean(target.closest('.ProseMirror'))
 }
 
+function isExcelCellInputTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false
+  }
+  if (isFormControlTag(target)) {
+    return false
+  }
+  return Boolean(target.closest('.luckysheet-cell-input'))
+}
+
 /**
  * Window-level listener that routes key events through the shared Office
  * catalog + active handler registry (Word / Excel / text).
@@ -187,13 +197,15 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
         return
       }
 
+      const activeContext = getActiveShortcutContext()
       const isPrimaryEditorSurface =
         Boolean(target instanceof Element && target.closest('[data-notepad-surface]'))
-        || (getActiveShortcutContext() === 'word' && isWordEditorContentTarget(target))
+        || (activeContext === 'word' && isWordEditorContentTarget(target))
+        || (activeContext === 'excel' && isExcelCellInputTarget(target))
 
       const resolved = resolveActiveOfficeShortcut(
         event,
-        getActiveShortcutContext(),
+        activeContext,
         true,
       )
       if (!resolved) {
