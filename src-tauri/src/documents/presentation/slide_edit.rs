@@ -6,6 +6,8 @@ const SLIDE_MASTER_CONTENT_TYPE: &str =
 const COMMENT_AUTHORS_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.commentAuthors+xml";
 const P14_PRESENTATION_NS: &str = "http://schemas.microsoft.com/office/powerpoint/2010/main";
+const MS_2007_MEDIA_RELATIONSHIP_TYPE: &str =
+    "http://schemas.microsoft.com/office/2007/relationships/media";
 const MIN_SLIDE_MASTER_ID: u32 = 2_147_483_648;
 
 pub(super) fn insert_cloned_slide(
@@ -85,9 +87,10 @@ fn is_shared_part_relationship(relationship_type: &str) -> bool {
         "/video",
         "/audio",
     ];
-    SHARED_SUFFIXES
-        .iter()
-        .any(|suffix| relationship_type.ends_with(suffix))
+    relationship_type.eq_ignore_ascii_case(MS_2007_MEDIA_RELATIONSHIP_TYPE)
+        || SHARED_SUFFIXES
+            .iter()
+            .any(|suffix| relationship_type.ends_with(suffix))
 }
 
 fn clone_slide_notes(
@@ -7221,6 +7224,322 @@ mod tests {
         let ct = parse_content_types(pkg.part(CONTENT_TYPES_PART).unwrap()).unwrap();
         assert!(ct.overrides.contains_key("ppt/theme/themeOverride1.xml"));
         assert!(!ct.overrides.contains_key("ppt/tags/tag1.xml"));
+        assert_no_dangling_internal_relationships(&deleted);
+    }
+
+    #[test]
+    fn is_shared_part_relationship_matches_ms_2007_media_uri_only() {
+        assert!(is_shared_part_relationship(MS_2007_MEDIA_RELATIONSHIP_TYPE));
+        assert!(is_shared_part_relationship(
+            "HTTP://SCHEMAS.MICROSOFT.COM/office/2007/relationships/MEDIA"
+        ));
+        assert!(!is_shared_part_relationship(
+            "http://example.com/custom/media"
+        ));
+        assert!(!is_shared_part_relationship(
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom/media"
+        ));
+    }
+
+    #[test]
+    fn duplicate_and_delete_slide_keeps_notes_slide_2007_media_shared_with_video() {
+        const NOTES_SLIDE_CT: &str =
+            "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml";
+
+        let media_bytes = b"shared-mp4-video-payload".to_vec();
+        let notes_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:notes xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:notes>"
+        )
+        .into_bytes();
+
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            CONTENT_TYPES_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Default Extension=\"mp4\" ContentType=\"video/mp4\"/>\
+<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\
+<Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"{SLIDE_LAYOUT_CT}\"/>\
+<Override PartName=\"/ppt/notesSlides/notesSlide1.xml\" ContentType=\"{NOTES_SLIDE_CT}\"/>\
+</Types>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "_rels/.rels".to_owned(),
+            format!(
+                "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst></p:presentation>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_RELS_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/slide1.xml".to_owned(),
+            simple_slide_xml("Slide 1"),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{OFFICE_RELATIONSHIPS_NS}/notesSlide\" Target=\"../notesSlides/notesSlide1.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slideLayouts/slideLayout1.xml".to_owned(),
+            format!(
+                "<p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sldLayout>"
+            )
+            .into_bytes(),
+        );
+        entries.insert("ppt/notesSlides/notesSlide1.xml".to_owned(), notes_xml);
+        entries.insert(
+            "ppt/notesSlides/_rels/notesSlide1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"../slides/slide1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{OFFICE_RELATIONSHIPS_NS}/video\" Target=\"../media/media1.mp4\"/>\
+<Relationship Id=\"rId3\" Type=\"{MS_2007_MEDIA_RELATIONSHIP_TYPE}\" Target=\"../media/media1.mp4\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert("ppt/media/media1.mp4".to_owned(), media_bytes.clone());
+
+        let deck = zip_entries(entries);
+        let original_pkg = Package::open(&deck).unwrap();
+        let original_part_names: std::collections::BTreeSet<String> =
+            original_pkg.active_names().map(ToOwned::to_owned).collect();
+
+        let duplicated = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::Duplicate { slide_index: 0 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let dup_pkg = Package::open(&duplicated).unwrap();
+        let slide2_rels =
+            parse_relationships(dup_pkg.part("ppt/slides/_rels/slide2.xml.rels").unwrap()).unwrap();
+        let cloned_notes_rel = slide2_rels
+            .iter()
+            .find(|rel| rel.relationship_type.ends_with("/notesSlide"))
+            .expect("duplicated slide must reference a cloned notesSlide");
+        let cloned_notes_path =
+            resolve_relationship_target("ppt/slides/slide2.xml", &cloned_notes_rel.target).unwrap();
+        assert_ne!(cloned_notes_path, "ppt/notesSlides/notesSlide1.xml");
+
+        let cloned_notes_rels = parse_relationships(
+            dup_pkg
+                .part(&relationships_part_name(&cloned_notes_path))
+                .unwrap(),
+        )
+        .unwrap();
+        let video_rel = cloned_notes_rels
+            .iter()
+            .find(|rel| rel.relationship_type.ends_with("/video"))
+            .expect("cloned notesSlide must keep /video relationship");
+        let media_rel = cloned_notes_rels
+            .iter()
+            .find(|rel| {
+                rel.relationship_type
+                    .eq_ignore_ascii_case(MS_2007_MEDIA_RELATIONSHIP_TYPE)
+            })
+            .expect("cloned notesSlide must keep 2007/relationships/media relationship");
+        assert_eq!(video_rel.target, "../media/media1.mp4");
+        assert_eq!(media_rel.target, "../media/media1.mp4");
+
+        let media_parts: Vec<&str> = dup_pkg
+            .active_names()
+            .filter(|name| name.starts_with("ppt/media/"))
+            .collect();
+        assert_eq!(
+            media_parts,
+            vec!["ppt/media/media1.mp4"],
+            "duplicating notesSlide with 2007/relationships/media must not clone media1.mp4"
+        );
+        assert!(!dup_pkg.contains("ppt/media/media1_wae1.mp4"));
+        assert_eq!(dup_pkg.part("ppt/media/media1.mp4").unwrap(), media_bytes);
+        assert_no_dangling_internal_relationships(&duplicated);
+
+        let deleted = edit(
+            PresentationEditRequest {
+                data: duplicated,
+                operation: PresentationEditOperation::Delete { slide_index: 1 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let after_pkg = Package::open(&deleted).unwrap();
+        let after_part_names: std::collections::BTreeSet<String> =
+            after_pkg.active_names().map(ToOwned::to_owned).collect();
+        assert_eq!(
+            after_part_names, original_part_names,
+            "deleting duplicated slide must reclaim cloned notesSlide while keeping original media1.mp4"
+        );
+        assert_eq!(after_pkg.part("ppt/media/media1.mp4").unwrap(), media_bytes);
+        let original_notes_rels = parse_relationships(
+            after_pkg
+                .part("ppt/notesSlides/_rels/notesSlide1.xml.rels")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(original_notes_rels.iter().any(|rel| {
+            rel.relationship_type.ends_with("/video") && rel.target == "../media/media1.mp4"
+        }));
+        assert!(original_notes_rels.iter().any(|rel| {
+            rel.relationship_type
+                .eq_ignore_ascii_case(MS_2007_MEDIA_RELATIONSHIP_TYPE)
+                && rel.target == "../media/media1.mp4"
+        }));
+        assert_no_dangling_internal_relationships(&deleted);
+    }
+
+    #[test]
+    fn delete_slide_preserves_shared_2007_media_referenced_by_notes_slide() {
+        const NOTES_SLIDE_CT: &str =
+            "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml";
+
+        let media_bytes = b"shared-2007-media-audio-payload".to_vec();
+        let notes_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:notes xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:notes>"
+        )
+        .into_bytes();
+
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            CONTENT_TYPES_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Default Extension=\"mp4\" ContentType=\"video/mp4\"/>\
+<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\
+<Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/slides/slide2.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"{SLIDE_LAYOUT_CT}\"/>\
+<Override PartName=\"/ppt/notesSlides/notesSlide1.xml\" ContentType=\"{NOTES_SLIDE_CT}\"/>\
+</Types>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "_rels/.rels".to_owned(),
+            format!(
+                "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/><p:sldId id=\"257\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_RELS_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide2.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/slide1.xml".to_owned(),
+            simple_slide_xml("Slide 1"),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{OFFICE_RELATIONSHIPS_NS}/notesSlide\" Target=\"../notesSlides/notesSlide1.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slides/slide2.xml".to_owned(),
+            simple_slide_xml("Slide 2"),
+        );
+        entries.insert(
+            "ppt/slides/_rels/slide2.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "ppt/slideLayouts/slideLayout1.xml".to_owned(),
+            format!(
+                "<p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sldLayout>"
+            )
+            .into_bytes(),
+        );
+        entries.insert("ppt/notesSlides/notesSlide1.xml".to_owned(), notes_xml);
+        entries.insert(
+            "ppt/notesSlides/_rels/notesSlide1.xml.rels".to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"../slides/slide1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{MS_2007_MEDIA_RELATIONSHIP_TYPE}\" Target=\"../media/media1.mp4\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert("ppt/media/media1.mp4".to_owned(), media_bytes.clone());
+
+        let deck = zip_entries(entries);
+        let deleted = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::Delete { slide_index: 0 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+
+        let pkg = Package::open(&deleted).unwrap();
+        assert!(!pkg.contains("ppt/notesSlides/notesSlide1.xml"));
+        assert_eq!(
+            pkg.part("ppt/media/media1.mp4").unwrap(),
+            media_bytes,
+            "shared 2007/relationships/media part must be preserved when deleting slide"
+        );
         assert_no_dangling_internal_relationships(&deleted);
     }
 }
