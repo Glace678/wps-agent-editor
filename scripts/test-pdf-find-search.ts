@@ -247,6 +247,108 @@ async function testClientCancellation(): Promise<void> {
   }
 }
 
+async function testRealWorkerSearchScopeIsolation(): Promise<void> {
+  const workerSelf = new EventTarget()
+  let activeClientPort: EventTarget | null = null
+  Object.assign(workerSelf, {
+    postMessage(response: unknown) {
+      activeClientPort?.dispatchEvent(new MessageEvent('message', { data: response }))
+    },
+  })
+
+  class InProcessWorker extends EventTarget {
+    postMessage(request: PdfWorkerRequest, transfer?: Transferable[]): void {
+      const cloned = structuredClone(request, transfer ? { transfer } : undefined)
+      workerSelf.dispatchEvent(new MessageEvent('message', { data: cloned }))
+    }
+    terminate(): void {}
+  }
+
+  const originalSelf = Object.getOwnPropertyDescriptor(globalThis, 'self')
+  Object.defineProperty(globalThis, 'self', { value: workerSelf, configurable: true })
+
+  const workerPort = new InProcessWorker()
+  activeClientPort = workerPort
+  const client = new MuPdfWorkerClient('scope-isolation-30p', { worker: workerPort as unknown as Worker })
+
+  try {
+    await import('../src/lightweight-office/pdf/mupdf.worker')
+
+    const pages = Array.from({ length: 30 }, (_, index) =>
+      index === 0 ? 'Alpha Beta page 1' : `Alpha page ${index + 1}`,
+    )
+    const pdfBytes = buildMultiPagePdf(pages)
+    const openBuf = Uint8Array.from(pdfBytes).buffer
+    const opened = await client.open(openBuf)
+    assert.equal(opened.pages.length, 30, 'synthetic PDF must have 30 pages')
+
+    // 1. Concurrent chunked find search (30 pages) + bridge page-1 search: both must fulfill.
+    const [findRes, bridgeRes] = await Promise.all([
+      client.searchText('Alpha', { epoch: 1, scope: 'find' }),
+      client.searchText('Beta', { startPage: 1, endPage: 1, scope: 'bridge' }),
+    ])
+    assert.equal(findRes.matches.length, 30, 'find scope search should return all 30 Alpha matches')
+    assert.equal(bridgeRes.matches.length, 1, 'bridge scope search should return 1 Beta match')
+    assert.equal(bridgeRes.matches[0]?.pageIndex, 0)
+
+    // 2. Concurrent bridge search + find search cancelled by cancelSearch({ scope: 'find' }):
+    //    bridge must fulfill while find rejects with search-cancelled.
+    const bridgePromise = client.searchText('Alpha', { scope: 'bridge' })
+    const findCancelledPromise = client.searchText('Alpha', { epoch: 2, scope: 'find' })
+    client.cancelSearch({ scope: 'find' })
+    await assert.rejects(
+      findCancelledPromise,
+      (error: unknown) => error instanceof Error && 'code' in error && error.code === 'search-cancelled',
+      'find search should be rejected when cancelSearch({ scope: "find" }) is called',
+    )
+    const bridgeAfterFindCancel = await bridgePromise
+    assert.equal(
+      bridgeAfterFindCancel.matches.length,
+      30,
+      'bridge search must not be cancelled by cancelSearch({ scope: "find" })',
+    )
+
+    // 3. Concurrent bridge searches (e.g., searchMatches + locateMatch): no latest-wins cross-cancellation.
+    const [bridgeFull, bridgeLocate] = await Promise.all([
+      client.searchText('Alpha', { scope: 'bridge' }),
+      client.searchText('Beta', { startPage: 1, endPage: 1, scope: 'bridge' }),
+    ])
+    assert.equal(bridgeFull.matches.length, 30)
+    assert.equal(bridgeLocate.matches.length, 1)
+
+    // 4. Same-scope find rapid input (epoch=3 then epoch=4): epoch=3 still cancelled with search-cancelled.
+    const rapid1 = client.searchText('Alpha', { epoch: 3, scope: 'find' })
+    const rapid2 = client.searchText('Beta', { epoch: 4, scope: 'find' })
+    await assert.rejects(
+      rapid1,
+      (error: unknown) => error instanceof Error && 'code' in error && error.code === 'search-cancelled',
+      'older epoch within find scope must still be cancelled',
+    )
+    const rapid2Res = await rapid2
+    assert.equal(rapid2Res.matches.length, 1)
+
+    // 5. Unqualified cancelSearch() (session close / document switch) cancels BOTH scopes.
+    const findAllCancel = client.searchText('Alpha', { epoch: 5, scope: 'find' })
+    const bridgeAllCancel = client.searchText('Alpha', { scope: 'bridge' })
+    client.cancelSearch()
+    await assert.rejects(
+      findAllCancel,
+      (error: unknown) => error instanceof Error && 'code' in error && error.code === 'search-cancelled',
+      'unqualified cancelSearch() must cancel find scope',
+    )
+    await assert.rejects(
+      bridgeAllCancel,
+      (error: unknown) => error instanceof Error && 'code' in error && error.code === 'search-cancelled',
+      'unqualified cancelSearch() must cancel bridge scope',
+    )
+  } finally {
+    client.dispose()
+    activeClientPort = null
+    if (originalSelf) Object.defineProperty(globalThis, 'self', originalSelf)
+    else delete (globalThis as Record<string, unknown>).self
+  }
+}
+
 async function flushUi(act: (fn: () => Promise<void> | void) => Promise<void>, ticks = 6): Promise<void> {
   for (let i = 0; i < ticks; i += 1) {
     await act(async () => {
@@ -302,6 +404,7 @@ async function testPdfViewerFindFlow(): Promise<void> {
     truncated: false,
     hasSelectableText: true,
   }
+  let mockSearchErrorCode: string | null = null
 
   class MockPdfWorker extends EventTarget {
     static latest: MockPdfWorker | undefined
@@ -365,6 +468,17 @@ async function testPdfViewerFindFlow(): Promise<void> {
             result = []
             break
           case 'searchText':
+            if (mockSearchErrorCode) {
+              this.dispatchEvent(new MessageEvent('message', {
+                data: {
+                  requestId: req.requestId,
+                  documentId: req.documentId,
+                  ok: false,
+                  error: { code: mockSearchErrorCode, message: 'Superseded by a newer search request' },
+                },
+              }))
+              return
+            }
             result = { ...mockSearchResponse, query: req.query }
             break
           case 'rotatePages':
@@ -637,11 +751,49 @@ async function testPdfViewerFindFlow(): Promise<void> {
     assert.ok(worker.requests.filter((r) => r.type === 'searchText').length > baselineSearchCount)
     assert.equal(host.querySelector('[data-testid="pdf-find-count"]')?.textContent?.trim(), '1 / 2')
 
+    // 10. All find bar searchText/cancelSearch requests must carry scope: 'find', and
+    //     receiving search-cancelled on the current active epoch must reset findSearching to false.
+    const findSearchRequests = worker.requests.filter((r): r is Extract<PdfWorkerRequest, { type: 'searchText' }> => r.type === 'searchText')
+    assert.ok(findSearchRequests.length > 0)
+    assert.ok(findSearchRequests.every((r) => r.scope === 'find'), 'find bar searchText requests must pass scope: "find"')
+
+    const origConsoleError = console.error
+    const loggedErrors: unknown[][] = []
+    console.error = (...args: unknown[]) => {
+      loggedErrors.push(args)
+    }
+    try {
+      mockSearchErrorCode = 'search-cancelled'
+      await act(async () => {
+        nativeSetter.call(activeFindInput, 'cancel-active-epoch')
+        activeFindInput.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+      })
+      await flushUi(act, 8)
+      const countEl = host.querySelector('[data-testid="pdf-find-count"]')
+      assert.ok(countEl, 'find count element should exist')
+      assert.equal(
+        countEl.querySelector('svg'),
+        null,
+        'findSearching spinner must reset to false when active epoch rejects with search-cancelled',
+      )
+      assert.equal(
+        loggedErrors.filter((args) => String(args[0] ?? '').includes('[PdfViewer] searchText failed:')).length,
+        0,
+        'search-cancelled on active epoch must not log console.error',
+      )
+    } finally {
+      mockSearchErrorCode = null
+      console.error = origConsoleError
+    }
+
     await act(async () => {
       activeFindInput.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
     })
     await flushUi(act, 4)
     assert.equal(host.querySelector('[data-testid="pdf-find-bar"]'), null)
+    const findCancelRequests = worker.requests.filter((r): r is Extract<PdfWorkerRequest, { type: 'cancelSearch' }> => r.type === 'cancelSearch')
+    assert.ok(findCancelRequests.length > 0)
+    assert.ok(findCancelRequests.every((r) => r.scope === 'find'), 'find bar cancelSearch requests must pass scope: "find"')
     const closedLoadCount = worker.requests.filter((r) => r.type === 'loadTextLayer').length
     const closedSearchCount = worker.requests.filter((r) => r.type === 'searchText').length
     const moveDown1 = host.querySelector('[data-testid="pdf-organizer-move-down-1"]') as HTMLButtonElement | null
@@ -685,6 +837,15 @@ function testPdfViewerRevisionDepsContract(): void {
   assert.ok(searchEffectMatch[1].includes('searchRevision'))
   const searchRevisionBumps = source.match(/setSearchRevision\(\(value\) => value \+ 1\)/g) ?? []
   assert.ok(searchRevisionBumps.length >= 6, `expected >= 6 setSearchRevision increments, got ${searchRevisionBumps.length}`)
+  assert.match(source, /activeClient\.searchText\(event\.text\.trim\(\), \{ startPage: page, endPage: page, scope: 'bridge' \}\)/)
+
+  const bridgePath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../src/lightweight-office/editors/use-pdf-bridge-adapter.ts',
+  )
+  const bridgeSource = fs.readFileSync(bridgePath, 'utf8')
+  const bridgeScopeMatches = bridgeSource.match(/scope: 'bridge'/g) ?? []
+  assert.ok(bridgeScopeMatches.length >= 2, `expected >= 2 scope: 'bridge' calls in use-pdf-bridge-adapter.ts, got ${bridgeScopeMatches.length}`)
 }
 
 async function main(): Promise<void> {
@@ -692,6 +853,7 @@ async function main(): Promise<void> {
   testPdfViewerRevisionDepsContract()
   await testMuPdfSearchIntegration()
   await testClientCancellation()
+  await testRealWorkerSearchScopeIsolation()
   await testPdfViewerFindFlow()
   console.log('PDF find bar & MuPDF worker search regression tests passed')
 }

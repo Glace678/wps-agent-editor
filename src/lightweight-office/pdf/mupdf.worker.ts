@@ -1,4 +1,4 @@
-import { resolvePdfRenderScope, type PdfOpenResult, type PdfRenderScope, type PdfWorkerMemoryTelemetry, type PdfWorkerRequest, type PdfWorkerResponse } from './mupdf-protocol'
+import { resolvePdfRenderScope, resolvePdfSearchScope, type PdfOpenResult, type PdfRenderScope, type PdfSearchScope, type PdfWorkerMemoryTelemetry, type PdfWorkerRequest, type PdfWorkerResponse } from './mupdf-protocol'
 import { destroyObject } from './worker/handles'
 import { PdfFontLruCache } from './worker/font-cache'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type CachedMuPdfFont, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
@@ -16,7 +16,11 @@ const latestRenderEpochByScope: Record<PdfRenderScope, { documentId: string; epo
   print: null,
   export: null,
 }
-let latestSearchEpochByDoc: { documentId: string; epoch: number } | null = null
+const PDF_SEARCH_SCOPES: readonly PdfSearchScope[] = ['find', 'bridge']
+const latestSearchEpochByScope: Record<PdfSearchScope, { documentId: string; epoch: number } | null> = {
+  find: null,
+  bridge: null,
+}
 
 function isBarrierRequest(request: PdfWorkerRequest): boolean {
   return request.type !== 'render'
@@ -629,19 +633,33 @@ function clearRenderEpochs(documentId?: string): void {
   }
 }
 
-function recordLatestSearchEpoch(documentId: string, epoch: number | undefined): void {
+function recordLatestSearchEpoch(
+  scope: PdfSearchScope,
+  documentId: string,
+  epoch: number | undefined,
+): void {
   if (epoch === undefined) return
-  if (!latestSearchEpochByDoc || latestSearchEpochByDoc.documentId !== documentId) {
-    latestSearchEpochByDoc = { documentId, epoch }
-  } else if (epoch > latestSearchEpochByDoc.epoch) {
-    latestSearchEpochByDoc.epoch = epoch
+  const currentScopeEpoch = latestSearchEpochByScope[scope]
+  if (!currentScopeEpoch || currentScopeEpoch.documentId !== documentId) {
+    latestSearchEpochByScope[scope] = { documentId, epoch }
+  } else if (epoch > currentScopeEpoch.epoch) {
+    currentScopeEpoch.epoch = epoch
   }
 }
 
-function cancelQueuedSearches(documentId: string, minEpoch?: number): void {
+function clearSearchEpochs(documentId?: string): void {
+  for (const scope of PDF_SEARCH_SCOPES) {
+    if (documentId === undefined || latestSearchEpochByScope[scope]?.documentId === documentId) {
+      latestSearchEpochByScope[scope] = null
+    }
+  }
+}
+
+function cancelQueuedSearches(documentId: string, minEpoch?: number, scope?: PdfSearchScope): void {
   for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
     const existing = pendingQueue[i]
     if (existing.type !== 'searchText' || existing.documentId !== documentId) continue
+    if (scope !== undefined && resolvePdfSearchScope(existing) !== scope) continue
     const staleEpoch = minEpoch === undefined
       || (existing.epoch !== undefined && existing.epoch < minEpoch)
     if (staleEpoch) {
@@ -757,7 +775,8 @@ function dequeueNextRequest(): PdfWorkerRequest | undefined {
       || latestRenderEpochByScope.thumbnail
       || latestRenderEpochByScope.print
       || latestRenderEpochByScope.export
-      || latestSearchEpochByDoc
+      || latestSearchEpochByScope.find
+      || latestSearchEpochByScope.bridge
     ) {
       let evicted = false
       for (let i = readWindowEnd - 1; i >= 0; i -= 1) {
@@ -777,16 +796,19 @@ function dequeueNextRequest(): PdfWorkerRequest | undefined {
             continue
           }
         }
-        if (
-          latestSearchEpochByDoc
-          && item.type === 'searchText'
-          && item.documentId === latestSearchEpochByDoc.documentId
-          && item.epoch !== undefined
-          && item.epoch < latestSearchEpochByDoc.epoch
-        ) {
-          pendingQueue.splice(i, 1)
-          postError(item, 'search-cancelled', 'Superseded by a newer search request')
-          evicted = true
+        if (item.type === 'searchText') {
+          const itemScope = resolvePdfSearchScope(item)
+          const latestForScope = latestSearchEpochByScope[itemScope]
+          if (
+            latestForScope
+            && item.documentId === latestForScope.documentId
+            && item.epoch !== undefined
+            && item.epoch < latestForScope.epoch
+          ) {
+            pendingQueue.splice(i, 1)
+            postError(item, 'search-cancelled', 'Superseded by a newer search request')
+            evicted = true
+          }
         }
       }
       if (evicted) continue
@@ -853,8 +875,15 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
     return
   }
   if (request.type === 'cancelSearch') {
-    recordLatestSearchEpoch(request.documentId, request.minEpoch)
-    cancelQueuedSearches(request.documentId, request.minEpoch)
+    if (request.scope !== undefined) {
+      recordLatestSearchEpoch(request.scope, request.documentId, request.minEpoch)
+      cancelQueuedSearches(request.documentId, request.minEpoch, request.scope)
+    } else {
+      for (const scope of PDF_SEARCH_SCOPES) {
+        recordLatestSearchEpoch(scope, request.documentId, request.minEpoch)
+      }
+      cancelQueuedSearches(request.documentId, request.minEpoch)
+    }
     return
   }
   if (request.type === 'cancelExtractText') {
@@ -879,9 +908,13 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
       }
     }
   } else if (request.type === 'searchText') {
-    recordLatestSearchEpoch(request.documentId, request.epoch)
-    // Latest-request-wins: supersede any older queued search for this document.
-    cancelQueuedSearches(request.documentId)
+    const searchScope = resolvePdfSearchScope(request)
+    recordLatestSearchEpoch(searchScope, request.documentId, request.epoch)
+    // Latest-request-wins applies within the interactive find scope only;
+    // bridge callers (searchMatches/locateMatch/cursor-moved) may run concurrently.
+    if (searchScope === 'find') {
+      cancelQueuedSearches(request.documentId, undefined, 'find')
+    }
   } else if (request.type === 'loadTextLayer') {
     for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
       const existing = pendingQueue[i]
@@ -908,12 +941,10 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
     }
   } else if (request.type === 'open') {
     clearRenderEpochs()
-    latestSearchEpochByDoc = null
+    clearSearchEpochs()
   } else if (request.type === 'close') {
     clearRenderEpochs(request.documentId)
-    if (latestSearchEpochByDoc?.documentId === request.documentId) {
-      latestSearchEpochByDoc = null
-    }
+    clearSearchEpochs(request.documentId)
     for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
       const existing = pendingQueue[i]
       if (existing.documentId === request.documentId && !isBarrierRequest(existing)) {

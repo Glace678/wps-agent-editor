@@ -18,6 +18,7 @@ import type {
   PdfRotation,
   PdfSaveResult,
   PdfSearchMatch,
+  PdfSearchScope,
   PdfSearchTextOptions,
   PdfSearchTextResult,
   PdfStampPreviewResult,
@@ -27,7 +28,7 @@ import type {
 } from './mupdf-protocol'
 import { registerCacheEvictionParticipant } from '../../lib/cache-lifecycle'
 import { PDF_WARM_WORKER_BUDGETS, resolveCacheBudget } from '../../lib/memory-tier'
-import { isPdfMutationResult, isPdfWorkerResponse, resolvePdfRenderScope, validPdfResult } from './mupdf-protocol'
+import { isPdfMutationResult, isPdfWorkerResponse, resolvePdfRenderScope, resolvePdfSearchScope, validPdfResult } from './mupdf-protocol'
 import { DEFAULT_PDF_SEARCH_MAX_HITS, MAX_PDF_SEARCH_MAX_HITS } from './pdf-search'
 import { DEFAULT_EPHEMERAL_SAVE_THRESHOLD_BYTES } from './worker/wae-limits'
 
@@ -39,6 +40,7 @@ interface PendingRequest {
   epoch?: number
   includeWaeAnnotations?: boolean
   scope?: PdfRenderScope
+  searchScope?: PdfSearchScope
   promise?: Promise<unknown>
   resolve: (value: unknown) => void
   reject: (reason: unknown) => void
@@ -302,9 +304,13 @@ export class MuPdfWorkerClient {
   private documentEncrypted = false
   /** Retained strictly in client RAM for ephemeral save worker auth; cleared on open/dispose. */
   private documentSecret: string | undefined = undefined
-  private latestSearchEpoch = Number.NEGATIVE_INFINITY
-  private unqualifiedSearchCancelGen = 0
-  private activeSearchSeq = 0
+  private readonly searchStateByScope: Record<
+    PdfSearchScope,
+    { latestEpoch: number; unqualifiedCancelGen: number; activeSeq: number }
+  > = {
+    find: { latestEpoch: Number.NEGATIVE_INFINITY, unqualifiedCancelGen: 0, activeSeq: 0 },
+    bridge: { latestEpoch: Number.NEGATIVE_INFINITY, unqualifiedCancelGen: 0, activeSeq: 0 },
+  }
   private readonly pending = new Map<string, PendingRequest>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   // 文字层不可变且按页复用；记忆化 Promise 让 StrictMode 双挂载/多调用方共享同一请求，
@@ -652,7 +658,8 @@ export class MuPdfWorkerClient {
       ? request.epoch
       : undefined
     const includeWaeAnnotations = 'includeWaeAnnotations' in request && request.includeWaeAnnotations === true
-    const scope = 'scope' in request ? request.scope : undefined
+    const scope = request.type === 'render' ? request.scope : undefined
+    const searchScope = request.type === 'searchText' ? resolvePdfSearchScope(request) : undefined
     let pendingEntry: PendingRequest | undefined
     const promise = new Promise<TResult>((resolve, reject) => {
       let onAbort: (() => void) | undefined
@@ -678,6 +685,7 @@ export class MuPdfWorkerClient {
         epoch,
         includeWaeAnnotations,
         scope,
+        searchScope,
         resolve: finishResolve,
         reject: finishReject,
       }
@@ -738,8 +746,10 @@ export class MuPdfWorkerClient {
     this.documentEncrypted = false
     this.documentSecret = undefined
     this.documentEpoch += 1
-    this.latestSearchEpoch = Number.NEGATIVE_INFINITY
-    this.activeSearchSeq += 1
+    for (const scope of ['find', 'bridge'] as const) {
+      this.searchStateByScope[scope].latestEpoch = Number.NEGATIVE_INFINITY
+      this.searchStateByScope[scope].activeSeq += 1
+    }
     this.workerStats.cumulativeDocumentBytes += data.byteLength
     this.textLayerCache.clear()
     this.outlineCache = null
@@ -891,23 +901,33 @@ export class MuPdfWorkerClient {
     return stitchExtractTextChunks(chunks, startPage, finalEndPage, finalTotalPages, searchQuery)
   }
 
-  private isSearchCancelled(epoch: number | undefined, startCancelGen: number, mySeq: number): boolean {
-    if (this.unqualifiedSearchCancelGen !== startCancelGen) return true
-    if (epoch !== undefined) return epoch < this.latestSearchEpoch
-    return mySeq !== this.activeSearchSeq
+  private isSearchCancelled(
+    scope: PdfSearchScope,
+    epoch: number | undefined,
+    startCancelGen: number,
+    mySeq: number,
+  ): boolean {
+    const state = this.searchStateByScope[scope]
+    if (state.unqualifiedCancelGen !== startCancelGen) return true
+    if (epoch !== undefined) return epoch < state.latestEpoch
+    if (scope === 'bridge') return false
+    return mySeq !== state.activeSeq
   }
 
   async searchText(query: string, options?: PdfSearchTextOptions): Promise<PdfSearchTextResult> {
+    const scope = resolvePdfSearchScope({ scope: options?.scope })
+    const state = this.searchStateByScope[scope]
     const epoch = options?.epoch
-    const mySeq = ++this.activeSearchSeq
-    if (epoch !== undefined && epoch > this.latestSearchEpoch) {
-      this.latestSearchEpoch = epoch
+    const mySeq = ++state.activeSeq
+    if (epoch !== undefined && epoch > state.latestEpoch) {
+      state.latestEpoch = epoch
     }
-    const startCancelGen = this.unqualifiedSearchCancelGen
+    const startCancelGen = state.unqualifiedCancelGen
     const startDocumentEpoch = this.documentEpoch
-    if (this.isSearchCancelled(epoch, startCancelGen, mySeq)) {
+    if (this.isSearchCancelled(scope, epoch, startCancelGen, mySeq)) {
       throw new MuPdfClientError('search-cancelled', 'Superseded by a newer search request')
     }
+    const scopePayload = options?.scope !== undefined ? { scope: options.scope } : {}
     const totalPages = this.documentPageCount
     const trimmedQuery = query.trim()
     if (totalPages === null || totalPages <= 0 || !trimmedQuery) {
@@ -919,8 +939,9 @@ export class MuPdfWorkerClient {
         startPage: options?.startPage,
         endPage: options?.endPage,
         skipSelectableTextProbe: options?.skipSelectableTextProbe,
+        ...scopePayload,
       })
-      if (this.isSearchCancelled(epoch, startCancelGen, mySeq)) {
+      if (this.isSearchCancelled(scope, epoch, startCancelGen, mySeq)) {
         throw new MuPdfClientError('search-cancelled', 'Superseded by a newer search request')
       }
       return singleResult
@@ -942,13 +963,14 @@ export class MuPdfWorkerClient {
         startPage: options?.startPage,
         endPage: options?.endPage,
         skipSelectableTextProbe: options?.skipSelectableTextProbe,
+        ...scopePayload,
       })
-      if (this.isSearchCancelled(epoch, startCancelGen, mySeq)) {
+      if (this.isSearchCancelled(scope, epoch, startCancelGen, mySeq)) {
         throw new MuPdfClientError('search-cancelled', 'Superseded by a newer search request')
       }
       return singleResult
     }
-    return this.runChunkedSearchText(query, trimmedQuery, startPage, endPage, epoch, startCancelGen, startDocumentEpoch, mySeq, options)
+    return this.runChunkedSearchText(query, trimmedQuery, startPage, endPage, scope, epoch, startCancelGen, startDocumentEpoch, mySeq, options)
   }
 
   private async runChunkedSearchText(
@@ -956,6 +978,7 @@ export class MuPdfWorkerClient {
     trimmedQuery: string,
     startPage: number,
     endPage: number,
+    scope: PdfSearchScope,
     epoch: number | undefined,
     startCancelGen: number,
     startDocumentEpoch: number,
@@ -969,6 +992,7 @@ export class MuPdfWorkerClient {
         MAX_PDF_SEARCH_MAX_HITS,
       ),
     )
+    const scopePayload = options?.scope !== undefined ? { scope: options.scope } : {}
     const matches: PdfSearchMatch[] = []
     let truncated = false
     let hasSelectableText = false
@@ -981,7 +1005,7 @@ export class MuPdfWorkerClient {
       if (this.documentEpoch !== startDocumentEpoch) {
         throw new MuPdfClientError('stale-document', 'The PDF request belongs to a closed document')
       }
-      if (this.isSearchCancelled(epoch, startCancelGen, mySeq)) {
+      if (this.isSearchCancelled(scope, epoch, startCancelGen, mySeq)) {
         throw new MuPdfClientError('search-cancelled', 'Superseded by a newer search request')
       }
       if (this.documentPageCount !== null && chunkStart > this.documentPageCount) {
@@ -999,6 +1023,7 @@ export class MuPdfWorkerClient {
         startPage: chunkStart,
         endPage: chunkEnd,
         skipSelectableTextProbe: options?.skipSelectableTextProbe === true || hasSelectableText || probeOnlyForTruncation,
+        ...scopePayload,
       })
       if (this.disposed) {
         throw new MuPdfClientError('pdf-worker-closed', 'The PDF worker is closed')
@@ -1006,7 +1031,7 @@ export class MuPdfWorkerClient {
       if (this.documentEpoch !== startDocumentEpoch) {
         throw new MuPdfClientError('stale-document', 'The PDF request belongs to a closed document')
       }
-      if (this.isSearchCancelled(epoch, startCancelGen, mySeq)) {
+      if (this.isSearchCancelled(scope, epoch, startCancelGen, mySeq)) {
         throw new MuPdfClientError('search-cancelled', 'Superseded by a newer search request')
       }
       resolvedQuery = chunkResult.query
@@ -1039,19 +1064,26 @@ export class MuPdfWorkerClient {
 
   /**
    * Cancel queued/in-flight searchText requests on both client and worker
-   * without degrading the worker.
+   * without degrading the worker. When `scope` is omitted, cancels all scopes.
    */
-  cancelSearch(options?: { minEpoch?: number }): void {
+  cancelSearch(options?: { minEpoch?: number; scope?: PdfSearchScope }): void {
     const minEpoch = options?.minEpoch
-    if (minEpoch === undefined) {
-      this.unqualifiedSearchCancelGen += 1
-      this.activeSearchSeq += 1
-    } else if (minEpoch > this.latestSearchEpoch) {
-      this.latestSearchEpoch = minEpoch
+    const targetScopes: readonly PdfSearchScope[] = options?.scope !== undefined
+      ? [options.scope]
+      : ['find', 'bridge']
+    for (const scope of targetScopes) {
+      const state = this.searchStateByScope[scope]
+      if (minEpoch === undefined) {
+        state.unqualifiedCancelGen += 1
+        state.activeSeq += 1
+      } else if (minEpoch > state.latestEpoch) {
+        state.latestEpoch = minEpoch
+      }
     }
     if (this.disposed || this.workerFailed || this.degraded) return
     for (const [requestId, pending] of [...this.pending.entries()]) {
       if (pending.type !== 'searchText') continue
+      if (options?.scope !== undefined && (pending.searchScope ?? 'find') !== options.scope) continue
       const staleEpoch = minEpoch === undefined
         || (pending.epoch !== undefined && pending.epoch < minEpoch)
       if (staleEpoch) {
@@ -1066,6 +1098,7 @@ export class MuPdfWorkerClient {
         requestId: crypto.randomUUID(),
         documentId: this.documentId,
         minEpoch,
+        ...(options?.scope !== undefined ? { scope: options.scope } : {}),
       } satisfies PdfWorkerRequest)
     } catch {
       // Ignore if the worker channel is already closing.
@@ -1732,7 +1765,9 @@ export class MuPdfWorkerClient {
     this.documentEncrypted = false
     this.documentSecret = undefined
     this.documentEpoch += 1
-    this.activeSearchSeq += 1
+    for (const scope of ['find', 'bridge'] as const) {
+      this.searchStateByScope[scope].activeSeq += 1
+    }
     const canRecycle = this.pooled
       && !this.workerFailed
       && !this.degraded
