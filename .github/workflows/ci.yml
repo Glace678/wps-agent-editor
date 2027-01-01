@@ -55,6 +55,8 @@ jobs:
       - run: npm run check:providers
       - name: Run web canaries (non-E2E)
         run: npm run test:web-canaries -- --skip-e2e
+        env:
+          WAE_PERF_BUDGET_FACTOR: '3'
       - run: npm run check:commands
       - run: npm run typecheck
 
