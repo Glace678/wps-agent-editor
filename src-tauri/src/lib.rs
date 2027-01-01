@@ -191,13 +191,14 @@ pub fn run() {
             let _ = std::thread::Builder::new()
                 .name("wae-orphan-reap".to_owned())
                 .spawn(move || process::terminal::reap_orphan_sessions(&orphan_handle));
-            update_health::record_startup(app.handle())?;
+            let startup_recovery_notices = update_health::record_startup(app.handle())?;
             let updater_smoke = updater_smoke::SmokeSpec::from_process()?;
             let runtime_smoke = runtime_smoke::SmokeSpec::from_process()?;
             if updater_smoke.is_some() && runtime_smoke.is_some() {
                 return Err(AppError::invalid("Only one acceptance mode may run").into());
             }
             let state = AppState::initialize(app.handle())?;
+            state.record_recovery_notices(startup_recovery_notices);
             if let Some(spec) = updater_smoke {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();

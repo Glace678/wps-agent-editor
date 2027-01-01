@@ -301,6 +301,16 @@ try {
       'browser must be installed before the Playwright steps that use it in each CI job',
     )
   }
+  const ciGeneratedJobs = ciJobBlocks.filter((job) => /npm run check:generated\b/.test(job))
+  assert.ok(ciGeneratedJobs.length >= 1, 'ci.yml must run npm run check:generated in a verification job')
+  for (const job of ciGeneratedJobs) {
+    const installTauriDeps = job.indexOf('libwebkit2gtk-4.1-dev')
+    const checkGenerated = job.indexOf('npm run check:generated')
+    assert.ok(
+      installTauriDeps >= 0 && installTauriDeps < checkGenerated,
+      'Tauri Linux system dependencies must be installed before npm run check:generated (cargo export_bindings)',
+    )
+  }
   const verifyGateJob = ciJobBlocks.find((job) => /^  verify:\s*$/m.test(job))
   assert.ok(verifyGateJob, 'ci.yml must keep the aggregate verify gate job')
   for (const requiredJob of ['verify-frontend-checks', 'verify-rust', 'verify-web-build-smoke', 'verify-e2e']) {

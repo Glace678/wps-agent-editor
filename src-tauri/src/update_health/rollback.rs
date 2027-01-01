@@ -19,6 +19,15 @@ pub(super) fn rollback(
     guardian_secret: &str,
 ) -> AppResult<()> {
     validate_storage_scope(state_path, &state)?;
+    if !matches!(
+        state.stage,
+        HealthStage::AwaitingHealth | HealthStage::Started | HealthStage::RollingBack
+    ) {
+        return Err(AppError::new(
+            codes::UPDATE_HEALTH_STATE_CONFLICT,
+            "Updater health transaction is no longer eligible for rollback",
+        ));
+    }
     state.stage = HealthStage::RollingBack;
     state.rollback_reason = Some("startup-health-failed".to_owned());
     state.error = None;

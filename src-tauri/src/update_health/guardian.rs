@@ -30,7 +30,11 @@ pub(super) fn run_guardian(
     let mut owner_exit_observed = None;
     loop {
         let transaction_lock = lock_transaction(&paths)?;
-        let state = read_state(state_path)?;
+        let state = match read_state(state_path) {
+            Ok(state) => state,
+            Err(error) if error.code == codes::NOT_FOUND => return Ok(()),
+            Err(error) => return Err(error),
+        };
         verify_state_auth(&state, guardian_secret)?;
         validate_guardian_execution(state_path, &state)?;
         if state.transaction_id != transaction_id {
@@ -56,7 +60,14 @@ pub(super) fn run_guardian(
                 // persisted state, not in owner_exit_observed).
                 let absolute_deadline = awaiting_health_deadline(&state);
                 if unix_time_ms().is_ok_and(|now| now >= absolute_deadline) {
-                    rollback(state_path, state, guardian_secret)?;
+                    if let Some(confirmed) = confirm_timeout_rollback_state(
+                        state_path,
+                        &state,
+                        transaction_id,
+                        guardian_secret,
+                    )? {
+                        rollback(state_path, confirmed, guardian_secret)?;
+                    }
                     return Ok(());
                 }
                 if is_same_process(&state.owner_process_identity) {
@@ -66,7 +77,14 @@ pub(super) fn run_guardian(
                     .elapsed()
                     >= HEALTH_TIMEOUT
                 {
-                    rollback(state_path, state, guardian_secret)?;
+                    if let Some(confirmed) = confirm_timeout_rollback_state(
+                        state_path,
+                        &state,
+                        transaction_id,
+                        guardian_secret,
+                    )? {
+                        rollback(state_path, confirmed, guardian_secret)?;
+                    }
                     return Ok(());
                 }
             }
@@ -80,7 +98,14 @@ pub(super) fn run_guardian(
                         .deadline_unix_ms
                         .is_some_and(|deadline| unix_time_ms().is_ok_and(|now| now >= deadline))
                 {
-                    rollback(state_path, state, guardian_secret)?;
+                    if let Some(confirmed) = confirm_timeout_rollback_state(
+                        state_path,
+                        &state,
+                        transaction_id,
+                        guardian_secret,
+                    )? {
+                        rollback(state_path, confirmed, guardian_secret)?;
+                    }
                     return Ok(());
                 }
             }
@@ -91,6 +116,40 @@ pub(super) fn run_guardian(
         }
         drop(transaction_lock);
         thread::sleep(POLL_INTERVAL);
+    }
+}
+
+pub(super) fn confirm_timeout_rollback_state(
+    state_path: &Path,
+    expected: &HealthState,
+    transaction_id: &str,
+    guardian_secret: &str,
+) -> AppResult<Option<HealthState>> {
+    let latest = match read_state(state_path) {
+        Ok(state) => state,
+        Err(error) if error.code == codes::NOT_FOUND => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    verify_state_auth(&latest, guardian_secret)?;
+    if latest.transaction_id != transaction_id || latest.revision != expected.revision {
+        return Ok(None);
+    }
+    match latest.stage {
+        HealthStage::AwaitingHealth | HealthStage::Started if latest.stage == expected.stage => {
+            Ok(Some(latest))
+        }
+        HealthStage::Aborted => {
+            validate_storage_scope(state_path, &latest)?;
+            remove_path_logged(backup_cleanup_target(&latest.backup_path));
+            Ok(None)
+        }
+        HealthStage::Healthy
+        | HealthStage::Finalized
+        | HealthStage::RolledBack
+        | HealthStage::RollbackFailed
+        | HealthStage::AwaitingHealth
+        | HealthStage::Started
+        | HealthStage::RollingBack => Ok(None),
     }
 }
 
