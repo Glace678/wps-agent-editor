@@ -309,6 +309,12 @@ async function testUiSidebarTabsAndLinkOverlay(): Promise<void> {
   URL.revokeObjectURL = () => {}
 
   const openedExternalUrls: string[] = []
+  const heldLinkRequests: Array<{
+    req: Extract<PdfWorkerRequest, { type: 'loadPageLinks' }>
+    resolve: (links: PdfPageLink[]) => void
+  }> = []
+  const cancelPageLinksCalls: Array<Extract<PdfWorkerRequest, { type: 'cancelPageLinks' }>> = []
+  let holdPageLinks = false
   const mockOutline: PdfOutlineItem[] = [
     {
       title: 'Chapter 1',
@@ -324,11 +330,32 @@ async function testUiSidebarTabsAndLinkOverlay(): Promise<void> {
       { kind: 'external', rect: { x: 0.1, y: 0.4, width: 0.3, height: 0.05 }, url: 'https://example.com/spec' },
     ]],
   ])
+  const mockPages = [
+    { index: 0, width: 612, height: 792 },
+    { index: 1, width: 612, height: 792 },
+    { index: 2, width: 612, height: 792 },
+    { index: 3, width: 612, height: 792 },
+  ]
 
   class MockPdfWorker extends EventTarget {
     postMessage(request: PdfWorkerRequest): void {
       const req = structuredClone(request)
-      if (req.type === 'cancelRenders' || req.type === 'cancelTextLayers' || req.type === 'cancelPageLinks' || req.type === 'cancelSearch') return
+      if (req.type === 'cancelPageLinks') {
+        cancelPageLinksCalls.push(req)
+        return
+      }
+      if (req.type === 'cancelRenders' || req.type === 'cancelTextLayers' || req.type === 'cancelSearch') return
+      if (req.type === 'loadPageLinks' && holdPageLinks) {
+        heldLinkRequests.push({
+          req,
+          resolve: (links) => {
+            this.dispatchEvent(new MessageEvent('message', {
+              data: { requestId: req.requestId, documentId: req.documentId, ok: true, result: links },
+            }))
+          },
+        })
+        return
+      }
       queueMicrotask(() => {
         let result: unknown
         switch (req.type) {
@@ -342,12 +369,7 @@ async function testUiSidebarTabsAndLinkOverlay(): Promise<void> {
               canPrint: true,
               canCopy: true,
               hasSignatures: false,
-              pages: [
-                { index: 0, width: 612, height: 792 },
-                { index: 1, width: 612, height: 792 },
-                { index: 2, width: 612, height: 792 },
-                { index: 3, width: 612, height: 792 },
-              ],
+              pages: mockPages.map((p) => ({ ...p })),
               annotations: [],
               canUndo: false,
               canRedo: false,
@@ -384,6 +406,15 @@ async function testUiSidebarTabsAndLinkOverlay(): Promise<void> {
             break
           case 'loadPageLinks':
             result = mockLinksByPage.get(req.pageIndex) ?? []
+            break
+          case 'rotatePages':
+            result = {
+              pages: mockPages.map((p) => ({ ...p })),
+              annotations: [],
+              canUndo: true,
+              canRedo: false,
+              dirty: true,
+            }
             break
           case 'close':
             result = { closed: true }
@@ -565,6 +596,113 @@ async function testUiSidebarTabsAndLinkOverlay(): Promise<void> {
     })
     await flushUi(act, 2)
     assert.ok(host.querySelector('[data-testid="pdf-outline-empty"]'), 'Empty outline should render empty-state message')
+
+    // 5. Structure change cancels in-flight loadPageLinks, rejects stale-epoch responses, and editMode cancels all requestedPages.
+    holdPageLinks = true
+    heldLinkRequests.length = 0
+    cancelPageLinksCalls.length = 0
+    const consoleErrors: unknown[][] = []
+    const origConsoleError = console.error
+    console.error = (...args: unknown[]) => {
+      consoleErrors.push(args)
+    }
+    try {
+      desktopApi.files.registerGrant({ path: '/mock/structure-guard.pdf', grantId: 'mock-structure-guard-grant' })
+      await act(async () => {
+        root.render(createElement(PdfViewer, {
+          key: 'structure-guard',
+          filePath: '/mock/structure-guard.pdf',
+          onReady: () => {},
+          onDirty: () => {},
+          onSaveSuccess: () => {},
+          onRegisterSave: () => {},
+        }))
+      })
+      await flushUi(act, 8)
+
+      const initialPage0Req = heldLinkRequests.find((entry) => entry.req.pageIndex === 0)
+      assert.ok(initialPage0Req, 'Expected an in-flight loadPageLinks request for page 0')
+      assert.equal(host.querySelector('[data-testid="pdf-link-layer-0"]'), null, 'Link layer must not render while loadPageLinks is still in-flight')
+
+      const guardOrganizerBtn = host.querySelector('[data-testid="pdf-toggle-organizer"]') as { click(): void } | null
+      assert.ok(guardOrganizerBtn, 'Organizer toggle button should render')
+      await act(async () => {
+        guardOrganizerBtn.click()
+      })
+      await flushUi(act, 4)
+
+      const cancelCountBeforeRotate = cancelPageLinksCalls.length
+      const heldCountBeforeRotate = heldLinkRequests.length
+      const rotateBtn = host.querySelector('[data-testid="pdf-organizer-rotate-1"]') as { click(): void } | null
+      assert.ok(rotateBtn, 'Rotate page 1 button should render in organizer')
+      await act(async () => {
+        rotateBtn.click()
+      })
+      await flushUi(act, 6)
+
+      // 5a. invalidatePagesAfterStructureChange must call client.cancelPageLinks() without page filter.
+      const postRotateCancels = cancelPageLinksCalls.slice(cancelCountBeforeRotate)
+      assert.ok(
+        postRotateCancels.some((c) => c.pages === undefined && c.keepPages === undefined),
+        'Structure change must call client.cancelPageLinks() without page filter to cancel all in-flight page links',
+      )
+
+      // 5b. Late stale-epoch response must be ignored and not pollute pageLinksRef.
+      await act(async () => {
+        initialPage0Req.resolve([
+          { kind: 'external', rect: { x: 0.1, y: 0.2, width: 0.3, height: 0.05 }, url: 'https://stale.example.com/before-rotate' },
+        ])
+      })
+      await flushUi(act, 3)
+      assert.equal(
+        host.querySelector('[data-testid="pdf-link-layer-0"] a[href="https://stale.example.com/before-rotate"]'),
+        null,
+        'Stale-epoch loadPageLinks response must not be committed after structure change',
+      )
+
+      // 5c. New structure version must re-request page 0 links and render the fresh response cleanly.
+      const freshPage0Req = heldLinkRequests.slice(heldCountBeforeRotate).find((entry) => entry.req.pageIndex === 0)
+      assert.ok(freshPage0Req, 'New structure version must issue a fresh loadPageLinks request for page 0')
+      await act(async () => {
+        freshPage0Req.resolve([
+          { kind: 'external', rect: { x: 0.1, y: 0.2, width: 0.3, height: 0.05 }, url: 'https://fresh.example.com/after-rotate' },
+        ])
+      })
+      await flushUi(act, 4)
+      const freshAnchor = host.querySelector('[data-testid="pdf-link-layer-0"] a[data-pdf-link-kind="external"]') as { getAttribute(name: string): string | null } | null
+      assert.ok(freshAnchor, 'Fresh page links must render after structure change')
+      assert.equal(freshAnchor.getAttribute('href'), 'https://fresh.example.com/after-rotate')
+
+      // 5d. Entering editMode while loadPageLinks is in-flight must cancel all requestedPages (including mounted page 0).
+      const heldCountBeforeSecondRotate = heldLinkRequests.length
+      await act(async () => {
+        rotateBtn.click()
+      })
+      await flushUi(act, 4)
+      assert.ok(
+        heldLinkRequests.slice(heldCountBeforeSecondRotate).some((entry) => entry.req.pageIndex === 0),
+        'Expected in-flight loadPageLinks for page 0 before entering editMode',
+      )
+      const cancelCountRightBeforeEditMode = cancelPageLinksCalls.length
+      const guardEditBtn = host.querySelector('[data-testid="pdf-edit-mode"]') as { click(): void } | null
+      assert.ok(guardEditBtn, 'Edit mode button should render')
+      await act(async () => {
+        guardEditBtn.click()
+      })
+      await flushUi(act, 3)
+      const editModeCancels = cancelPageLinksCalls.slice(cancelCountRightBeforeEditMode)
+      assert.ok(
+        editModeCancels.some((c) => Array.isArray(c.pages) && c.pages.includes(0)),
+        'Switching to editMode must cancel all requestedPages including currently mounted page 0',
+      )
+
+      // 5e. Cancelled page links must not emit console.error logs.
+      const linkErrorLogs = consoleErrors.filter((args) => String(args[0] ?? '').includes('[PdfViewer] page links failed'))
+      assert.equal(linkErrorLogs.length, 0, 'page-links-cancelled must be silently ignored without console.error')
+    } finally {
+      holdPageLinks = false
+      console.error = origConsoleError
+    }
   } finally {
     await act(async () => {
       root.unmount()
@@ -594,6 +732,19 @@ function testSourceGuards(): void {
   const viewerSrc = readSource('src/lightweight-office/editors/PdfViewer.tsx')
   assert.ok(viewerSrc.includes('<PdfOutlinePanel'), 'PdfViewer must render PdfOutlinePanel')
   assert.ok(viewerSrc.includes('<PdfPageLinkLayer'), 'PdfViewer must render PdfPageLinkLayer')
+  assert.ok(
+    viewerSrc.includes('pageLinksRef.current.clear()\n    client.cancelPageLinks?.()'),
+    'invalidatePagesAfterStructureChange must call client.cancelPageLinks?.() after clearing pageLinksRef',
+  )
+  assert.ok(
+    viewerSrc.includes('structureVersionRef.current !== effectStructureVersion')
+      && viewerSrc.includes('pageIndex >= pagesRef.current.length'),
+    'loadPageLinks effect must guard against stale structureVersion and out-of-bounds pageIndex',
+  )
+  assert.ok(
+    viewerSrc.includes('structureVersionRef.current !== effectStructureVersion || editModeRef.current'),
+    'loadPageLinks effect cleanup must cancel all requestedPages on structure change or editMode switch',
+  )
 }
 
 async function main(): Promise<void> {

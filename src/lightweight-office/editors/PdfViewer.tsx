@@ -1202,6 +1202,7 @@ export function PdfViewer({
       client,
     )
     pageLinksRef.current.clear()
+    client.cancelPageLinks?.()
     outlineLoadedRef.current = false
     setOutlineItems([])
     setOutlineVersion((value) => value + 1)
@@ -1905,6 +1906,7 @@ export function PdfViewer({
     const cached = pageLinksRef.current
     const visibleSet = new Set(visiblePages.length > 0 ? visiblePages : [...mountedPages].slice(0, 2))
     const requestedPages = new Set<number>()
+    const effectStructureVersion = structureVersionRef.current
     let changed = false
     for (const pageIndex of mountedPages) {
       const hit = cached.get(pageIndex)
@@ -1926,7 +1928,15 @@ export function PdfViewer({
       requestedPages.add(pageIndex)
       void client.loadPageLinks(pageIndex, priority)
         .then((links) => {
-          if (cancelled || clientRef.current !== client) return
+          if (
+            cancelled
+            || clientRef.current !== client
+            || structureVersionRef.current !== effectStructureVersion
+            || pageIndex < 0
+            || pageIndex >= pagesRef.current.length
+          ) {
+            return
+          }
           cached.delete(pageIndex)
           cached.set(pageIndex, links)
           if (cached.size > MAX_LINK_PAGES) {
@@ -1939,7 +1949,7 @@ export function PdfViewer({
         })
         .catch((cause) => {
           if (cause instanceof MuPdfClientError && ['page-links-cancelled', 'pdf-worker-closed', 'stale-document'].includes(cause.code)) return
-          if (!cancelled && clientRef.current === client) {
+          if (!cancelled && clientRef.current === client && structureVersionRef.current === effectStructureVersion) {
             console.error('[PdfViewer] page links failed:', pageIndex + 1, cause)
           }
         })
@@ -1953,7 +1963,7 @@ export function PdfViewer({
     let prefetchTimer: number | undefined
     if (prefetchPages.length > 0) {
       prefetchTimer = window.setTimeout(() => {
-        if (cancelled || clientRef.current !== client) return
+        if (cancelled || clientRef.current !== client || structureVersionRef.current !== effectStructureVersion) return
         for (const pageIndex of prefetchPages) requestLinks(pageIndex, 'low')
       }, 80)
     }
@@ -1962,8 +1972,9 @@ export function PdfViewer({
       cancelled = true
       if (prefetchTimer !== undefined) window.clearTimeout(prefetchTimer)
       if (requestedPages.size > 0 && clientRef.current === client) {
-        const nextMounted = mountedPagesRef.current
-        const stalePages = [...requestedPages].filter((pageIndex) => !nextMounted.has(pageIndex))
+        const stalePages = (structureVersionRef.current !== effectStructureVersion || editModeRef.current)
+          ? [...requestedPages]
+          : [...requestedPages].filter((pageIndex) => !mountedPagesRef.current.has(pageIndex))
         if (stalePages.length > 0) {
           client.cancelPageLinks?.({ pages: stalePages })
         }
