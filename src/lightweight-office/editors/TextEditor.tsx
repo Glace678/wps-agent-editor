@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, ty
 import { commitDocumentNavigation, useEditorStore } from '@/stores/editor.store'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { baseName, isSamePath } from '@/lib/path'
+import { readClipboardItemsPayload } from '@/lib/clipboard-paste'
 import { isImeComposing } from '@/lib/ime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { LiveFeedback } from '@/components/ui/live-feedback'
@@ -1500,35 +1501,27 @@ export function TextEditor({
     try {
       if (plainTextOnly) {
         plain = await navigator.clipboard.readText()
-        if (!plain && typeof navigator.clipboard.read === 'function') {
-          try {
-            const items = await navigator.clipboard.read()
-            for (const item of items) {
-              if (!html && item.types.includes('text/html')) {
-                html = await (await item.getType('text/html')).text()
-              }
-              if (!plain && item.types.includes('text/plain')) {
-                plain = await (await item.getType('text/plain')).text()
-              }
-            }
-          } catch {
-            // Keep empty plain when optional HTML fallback read is unavailable.
+        if (!plain) {
+          const itemsRead = await readClipboardItemsPayload({
+            includeHtml: true,
+            includeText: true,
+          })
+          if (itemsRead.ok) {
+            html = itemsRead.html ?? ''
+            plain = itemsRead.text ?? ''
           }
         }
         plain = extractPlainTextFromClipboardPayload({ html, plain })
         html = ''
-      } else if (preferHtml && typeof navigator.clipboard.read === 'function') {
-        try {
-          const items = await navigator.clipboard.read()
-          for (const item of items) {
-            if (!html && item.types.includes('text/html')) {
-              html = await (await item.getType('text/html')).text()
-            }
-            if (!plain && item.types.includes('text/plain')) {
-              plain = await (await item.getType('text/plain')).text()
-            }
-          }
-        } catch {
+      } else if (preferHtml) {
+        const itemsRead = await readClipboardItemsPayload({
+          includeHtml: true,
+          includeText: true,
+        })
+        if (itemsRead.ok) {
+          html = itemsRead.html ?? ''
+          plain = itemsRead.text ?? ''
+        } else {
           plain = await navigator.clipboard.readText()
         }
       } else {

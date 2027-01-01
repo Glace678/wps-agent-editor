@@ -568,6 +568,108 @@ async function main() {
     }
   })
 
+  await testAsync('readClipboardItemsPayload and excel-clipboard-paste concatenate multi-item clipboards without truncation and editors share single clipboard.read implementation', async () => {
+    const { readFileSync } = await import('node:fs')
+    const pathMod = await import('node:path')
+    const { fileURLToPath } = await import('node:url')
+    const { readClipboardItemsPayload } = await import('../src/lib/clipboard-paste')
+    const { readExcelClipboardForPaste } = await import('../src/lightweight-office/utils/excel-clipboard-paste')
+
+    const makeTwoItemClipboard = () => [
+      {
+        types: ['text/html', 'text/plain'],
+        getType: async (type: string) => ({
+          text: async () => (type === 'text/html' ? '<p>First</p>' : 'First\n'),
+        }) as unknown as Blob,
+      },
+      {
+        types: ['text/html', 'text/plain'],
+        getType: async (type: string) => ({
+          text: async () => (type === 'text/html' ? '<p>Second</p>' : 'Second'),
+        }) as unknown as Blob,
+      },
+    ]
+
+    const sharedResult = await readClipboardItemsPayload({
+      includeHtml: true,
+      includeText: true,
+      readItems: async () => makeTwoItemClipboard(),
+    })
+    assert.equal(sharedResult.ok, true)
+    if (sharedResult.ok) {
+      assert.equal(sharedResult.html, '<p>First</p><p>Second</p>')
+      assert.equal(sharedResult.text, 'First\nSecond')
+      assert.equal(sharedResult.hasAnyContent, true)
+    }
+
+    const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    try {
+      Object.defineProperty(globalThis, 'navigator', {
+        value: {
+          clipboard: {
+            read: async () => makeTwoItemClipboard(),
+          },
+        },
+        configurable: true,
+        writable: true,
+      })
+
+      const excelPayload = await readExcelClipboardForPaste()
+      assert.deepEqual(excelPayload, {
+        html: '<p>First</p><p>Second</p>',
+        text: 'First\nSecond',
+        hasImage: false,
+      })
+
+      // Throwing read() reports error without faking empty success.
+      Object.defineProperty(globalThis, 'navigator', {
+        value: {
+          clipboard: {
+            read: async () => {
+              throw new Error('denied')
+            },
+          },
+        },
+        configurable: true,
+        writable: true,
+      })
+      const errorResult = await readClipboardItemsPayload()
+      assert.equal(errorResult.ok, false)
+      if (!errorResult.ok) {
+        assert.equal(errorResult.reason, 'error')
+      }
+
+      // Missing clipboard.read reports unavailable.
+      Object.defineProperty(globalThis, 'navigator', {
+        value: { clipboard: {} },
+        configurable: true,
+        writable: true,
+      })
+      const unavailableResult = await readClipboardItemsPayload()
+      assert.equal(unavailableResult.ok, false)
+      if (!unavailableResult.ok) {
+        assert.equal(unavailableResult.reason, 'unavailable')
+      }
+    } finally {
+      if (prevNavigator) {
+        Object.defineProperty(globalThis, 'navigator', prevNavigator)
+      } else {
+        delete (globalThis as Record<string, unknown>).navigator
+      }
+    }
+
+    const repoRoot = pathMod.resolve(pathMod.dirname(fileURLToPath(import.meta.url)), '..')
+    for (const relPath of [
+      'src/lightweight-office/editors/TextEditor.tsx',
+      'src/lightweight-office/editors/word-clipboard.ts',
+      'src/lightweight-office/utils/excel-clipboard-paste.ts',
+    ]) {
+      const src = readFileSync(pathMod.join(repoRoot, relPath), 'utf8')
+      assert.match(src, /readClipboardItemsPayload/, `${relPath} must use shared readClipboardItemsPayload`)
+      assert.doesNotMatch(src, /clipboard\.read\(/, `${relPath} must not duplicate navigator.clipboard.read()`)
+    }
+  })
+
   if (process.exitCode) {
     process.exit(1)
   }

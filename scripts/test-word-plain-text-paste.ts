@@ -15,6 +15,7 @@
  */
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
@@ -562,7 +563,7 @@ async function runAsyncTests() {
         })
 
         assert.equal(result, true)
-        assert.equal(plainTextReadCalls, 1)
+        assert.equal(plainTextReadCalls, 0, 'must reuse already-read text/plain without calling readPlainText again')
         assert.deepEqual(hints, [])
         assert.equal(mock.dispatched.length, 1)
         assert.equal(mock.dispatched[0].kind, 'replaceSelection')
@@ -957,6 +958,338 @@ async function runAsyncTests() {
         } finally {
           g.File = prevFile
         }
+      })
+    },
+  )
+
+  await testAsync(
+    'SuperConverter ESM & CJS chunks do not hijack mixed HTML table + plainText + clipboard.files PNG and still embed pure-image and img-only HTML pastes',
+    async () => {
+      const jsdomSpec = 'jsdom'
+      const jsdomModule = await import(jsdomSpec) as {
+        JSDOM: new (html: string) => { window: { document: Document; Node: unknown } }
+      }
+      const jsdomInstance = new jsdomModule.JSDOM('<!doctype html><html><body></body></html>')
+      const superConverterEsmUrl = pathToFileURL(
+        path.join(root, 'node_modules', 'superdoc', 'dist', 'chunks', 'SuperConverter-SsIUcBUk.es.js'),
+      ).href
+      const esmMod = await import(superConverterEsmUrl) as {
+        sa: (opts: { editor: unknown; rules: unknown[] }) => {
+          props: {
+            handlePaste: (view: unknown, event: unknown, slice: unknown) => boolean
+          }
+        }
+        Tl: new (spec: Record<string, unknown>) => unknown
+      }
+      const cjsRequire = createRequire(import.meta.url)
+      const cjsMod = cjsRequire(
+        path.join(root, 'node_modules', 'superdoc', 'dist', 'chunks', 'SuperConverter-BvRRLlhT.cjs'),
+      ) as {
+        inputRulesPlugin: (opts: { editor: unknown; rules: unknown[] }) => {
+          props: {
+            handlePaste: (view: unknown, event: unknown, slice: unknown) => boolean
+          }
+        }
+        Schema: new (spec: Record<string, unknown>) => unknown
+      }
+
+      const pngBase64 =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0ioAAAAASUVORK5CYII='
+      const pngBytes = Uint8Array.from(Buffer.from(pngBase64, 'base64'))
+
+      const g = globalThis as Record<string, unknown>
+      const prevFileReader = g.FileReader
+      const prevDocument = g.document
+      const prevNode = g.Node
+      let fileReaderCalls = 0
+      class CountingFakeFileReader {
+        result: string | null = null
+        error: Error | null = null
+        onload: (() => void) | null = null
+        onerror: (() => void) | null = null
+        readAsDataURL(file: { type: string }) {
+          fileReaderCalls += 1
+          queueMicrotask(() => {
+            this.result = `data:${file.type};base64,${pngBase64}`
+            if (this.onload) {
+              this.onload()
+            }
+          })
+        }
+      }
+      g.FileReader = CountingFakeFileReader
+      g.document = jsdomInstance.window.document
+      g.Node = jsdomInstance.window.Node
+
+      try {
+        const chunks: Array<{
+          label: string
+          SchemaCtor: new (spec: Record<string, unknown>) => unknown
+          createPlugin: (opts: { editor: unknown; rules: unknown[] }) => {
+            props: {
+              handlePaste: (view: unknown, event: unknown, slice: unknown) => boolean
+            }
+          }
+        }> = [
+          { label: 'ESM', SchemaCtor: esmMod.Tl, createPlugin: esmMod.sa },
+          { label: 'CJS', SchemaCtor: cjsMod.Schema, createPlugin: cjsMod.inputRulesPlugin },
+        ]
+
+        for (const { label, SchemaCtor, createPlugin } of chunks) {
+          fileReaderCalls = 0
+          const testSchema = new SchemaCtor({
+            nodes: {
+              doc: { content: 'block+' },
+              paragraph: {
+                group: 'block',
+                content: 'inline*',
+                parseDOM: [{ tag: 'p' }, { tag: 'td' }, { tag: 'th' }],
+                toDOM: () => ['p', 0],
+              },
+              text: { group: 'inline' },
+            },
+            marks: {},
+          })
+          const dispatchedImages: Array<{ attrs: Record<string, unknown>; scrolled: boolean }> = []
+          const dispatchedRich: Array<{ textContent: string }> = []
+          const rejectedEvents: Array<{ reason?: string; mimeType?: string }> = []
+          const dom = {
+            dispatchEvent(event: Event) {
+              if (event.type === WORD_CLIPBOARD_IMAGE_REJECTED_EVENT) {
+                const detail = (event as CustomEvent<{ reason?: string; mimeType?: string }>).detail
+                rejectedEvents.push(detail)
+              }
+              return true
+            },
+          }
+          const view = {
+            dom,
+            isDestroyed: false,
+            state: {
+              selection: {
+                $from: {
+                  depth: 0,
+                  node: () => ({ type: { name: 'doc' } }),
+                },
+              },
+              schema: {
+                nodes: {
+                  image: {
+                    create(attrs: Record<string, unknown>) {
+                      return { type: { name: 'image' }, attrs }
+                    },
+                  },
+                },
+              },
+              get tr() {
+                return {
+                  doc: { descendants: () => {} },
+                  replaceSelectionWith(node: { type?: { name?: string }; attrs?: Record<string, unknown>; textContent?: string }) {
+                    if (node?.type?.name === 'image' && node.attrs) {
+                      const record = { kind: 'image', attrs: node.attrs, scrolled: false }
+                      return {
+                        scrollIntoView() {
+                          record.scrolled = true
+                          return record
+                        },
+                      }
+                    }
+                    const textContent = typeof node?.textContent === 'string' ? node.textContent : ''
+                    return {
+                      kind: 'rich',
+                      doc: { descendants: () => {}, textContent },
+                      textContent,
+                    }
+                  },
+                }
+              },
+            },
+            dispatch(tr: { kind?: string; attrs?: Record<string, unknown>; scrolled?: boolean; textContent?: string }) {
+              if (tr.kind === 'image' && tr.attrs) {
+                dispatchedImages.push({ attrs: tr.attrs, scrolled: Boolean(tr.scrolled) })
+              } else if (tr.kind === 'rich') {
+                dispatchedRich.push({ textContent: tr.textContent ?? '' })
+              }
+            },
+          }
+          const editor = {
+            isDestroyed: false,
+            options: { mode: 'docx' },
+            schema: testSchema,
+            view,
+          }
+          const plugin = createPlugin({ editor, rules: [] })
+          const emptySlice = { content: { content: [] } }
+          const pngFile = { name: 'excel-snapshot.png', type: 'image/png', size: pngBytes.byteLength }
+
+          // Case 1: Excel/Office mixed HTML table + plainText + clipboard.files PNG must NOT be hijacked as static image.
+          const mixedResult = plugin.props.handlePaste(
+            view,
+            {
+              clipboardData: {
+                getData(type: string) {
+                  if (type === 'text/html') {
+                    return '<table><tr><td>Q1</td><td>100</td></tr></table>'
+                  }
+                  if (type === 'text/plain') {
+                    return 'Q1\t100'
+                  }
+                  return ''
+                },
+                files: [pngFile],
+              },
+            },
+            emptySlice,
+          )
+          await new Promise<void>((resolve) => setTimeout(resolve, 10))
+          assert.equal(mixedResult, true, `${label}: downstream handleClipboardPaste should handle mixed HTML table paste`)
+          assert.equal(fileReaderCalls, 0, `${label}: FileReader must not run for mixed HTML table paste`)
+          assert.equal(dispatchedImages.length, 0, `${label}: mixed HTML table paste must not insert static image node`)
+          assert.equal(dispatchedRich.length, 1, `${label}: downstream handleClipboardPaste should dispatch parsed HTML content`)
+          assert.match(dispatchedRich[0].textContent, /Q1.*100/, `${label}: parsed HTML table text should be preserved`)
+          assert.equal(rejectedEvents.length, 0, `${label}: mixed HTML table paste must not emit image rejection`)
+
+          // Case 2: Pure image paste (empty html & plainText) embeds 1 image node in 1 transaction.
+          const pureHandled = plugin.props.handlePaste(
+            view,
+            {
+              clipboardData: {
+                getData: () => '',
+                files: [pngFile],
+              },
+            },
+            emptySlice,
+          )
+          assert.equal(pureHandled, true, `${label}: pure PNG paste should return true`)
+          await new Promise<void>((resolve) => setTimeout(resolve, 10))
+          assert.equal(dispatchedImages.length, 1, `${label}: pure PNG paste should dispatch 1 image transaction`)
+          assert.equal(dispatchedImages[0].attrs.src, `data:image/png;base64,${pngBase64}`)
+          assert.deepEqual(dispatchedImages[0].attrs.size, { width: 1, height: 1 })
+
+          // Case 3: Browser "Copy Image" HTML containing only <img> + empty plainText + clipboard.files PNG embeds bitmap.
+          const imgOnlyHtmlHandled = plugin.props.handlePaste(
+            view,
+            {
+              clipboardData: {
+                getData(type: string) {
+                  if (type === 'text/html') {
+                    return '<meta charset="utf-8"><!--StartFragment--><img src="https://example.com/pic.png" alt="pic"><!--EndFragment-->'
+                  }
+                  return ''
+                },
+                files: [pngFile],
+              },
+            },
+            emptySlice,
+          )
+          assert.equal(imgOnlyHtmlHandled, true, `${label}: img-only HTML + PNG should return true`)
+          await new Promise<void>((resolve) => setTimeout(resolve, 10))
+          assert.equal(dispatchedImages.length, 2, `${label}: img-only HTML + PNG should dispatch bitmap image node`)
+          assert.equal(dispatchedImages[1].attrs.src, `data:image/png;base64,${pngBase64}`)
+
+          // Rejections still work on both chunks.
+          const svgHandled = plugin.props.handlePaste(
+            view,
+            {
+              clipboardData: {
+                getData: () => '',
+                files: [{ name: 'bad.svg', type: 'image/svg+xml', size: 64 }],
+              },
+            },
+            emptySlice,
+          )
+          assert.equal(svgHandled, true, `${label}: pure SVG rejection should intercept paste`)
+          assert.equal(rejectedEvents.length, 1)
+          assert.equal(rejectedEvents[0].reason, 'unsupported-type')
+        }
+      } finally {
+        if (prevFileReader === undefined) {
+          delete g.FileReader
+        } else {
+          g.FileReader = prevFileReader
+        }
+        if (prevDocument === undefined) {
+          delete g.document
+        } else {
+          g.document = prevDocument
+        }
+        if (prevNode === undefined) {
+          delete g.Node
+        } else {
+          g.Node = prevNode
+        }
+      }
+    },
+  )
+
+  await testAsync(
+    'word-clipboard menu paste reuses already-read multi-item text when rich paste is unhandled even if readPlainText fails, and skips redundant readPlainText on empty clipboard',
+    async () => {
+      await withFakeClipboardGlobals(async () => {
+        const mock = createMockEditor()
+        let capturedHtml = ''
+        let capturedPlain = ''
+        const dom = {
+          dispatchEvent(event: { clipboardData?: { getData(type: string): string } }) {
+            capturedHtml = event.clipboardData?.getData('text/html') ?? ''
+            capturedPlain = event.clipboardData?.getData('text/plain') ?? ''
+            return true
+          },
+        }
+        const editor: WordClipboardEditorLike = {
+          ...(mock.editor as unknown as WordClipboardEditorLike),
+          view: {
+            ...(mock.editor.view as unknown as NonNullable<WordClipboardEditorLike['view']>),
+            dom: dom as unknown as HTMLElement,
+          },
+        }
+
+        let plainTextReadCalls = 0
+        const hints: string[] = []
+        const result = await executeWordMenuPasteFallback({
+          hint: '请按 Ctrl+V 粘贴',
+          isCurrent: () => true,
+          getEditor: () => editor,
+          armDirtyTracking: () => {},
+          focusEditor: () => {},
+          onHint: (msg) => hints.push(msg),
+          readClipboardItems: async () => [
+            makeClipboardItem({ 'text/html': '<p>Part 1</p>', 'text/plain': 'Part 1\n' }),
+            makeClipboardItem({ 'text/html': '<p>Part 2</p>', 'text/plain': 'Part 2' }),
+          ],
+          readPlainText: async () => {
+            plainTextReadCalls += 1
+            return { ok: false }
+          },
+        })
+
+        assert.equal(result, true)
+        assert.equal(plainTextReadCalls, 0, 'must not call readPlainText when readClipboardItems already yielded text')
+        assert.equal(capturedHtml, '<p>Part 1</p><p>Part 2</p>')
+        assert.equal(capturedPlain, 'Part 1\nPart 2')
+        assert.deepEqual(hints, [])
+        assert.equal(mock.dispatched.length, 1)
+        assert.equal(mock.dispatched[0].kind, 'replaceSelection')
+        assert.deepEqual(mock.schemaTextCalls, ['Part 1', 'Part 2'])
+
+        // Empty readClipboardItems must not trigger a redundant readPlainText call.
+        const emptyHints: string[] = []
+        const emptyResult = await executeWordMenuPasteFallback({
+          hint: '请按 Ctrl+V 粘贴',
+          isCurrent: () => true,
+          getEditor: () => editor,
+          armDirtyTracking: () => {},
+          focusEditor: () => {},
+          onHint: (msg) => emptyHints.push(msg),
+          readClipboardItems: async () => [],
+          readPlainText: async () => {
+            plainTextReadCalls += 1
+            return { ok: false }
+          },
+        })
+        assert.equal(emptyResult, false)
+        assert.equal(plainTextReadCalls, 0, 'empty readClipboardItems result must not re-read via readPlainText')
+        assert.deepEqual(emptyHints, [])
       })
     },
   )
