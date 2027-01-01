@@ -537,6 +537,108 @@ const CELL_STR_TYPE_PATTERN = /(?:^|\s)t\s*=\s*(?:"str"|'str')/
 const FORMULA_TAG_PATTERN = /<(?:[A-Za-z_][\w.-]*:)?f(?:\s|>|\/)/
 const EMPTY_VALUE_TAG_PATTERN = /<(?:[A-Za-z_][\w.-]*:)?v\b[^>]*\/>|<(?:[A-Za-z_][\w.-]*:)?v\b[^>]*><\/(?:[A-Za-z_][\w.-]*:)?v>/
 
+const MAX_CACHED_SHEET_XML_CHARS = 12_000_000
+
+interface WorksheetXmlReadContext {
+  readSheetXml: (order: number, fallbackPath?: string) => Promise<string | undefined>
+  getCachedOrders: () => number[]
+  clear: () => void
+}
+
+function findZipFileCaseInsensitive(zip: JSZip, targetPath: string): JSZip.JSZipObject | null {
+  const normalized = targetPath.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+  const direct = zip.file(normalized)
+  if (direct && !direct.dir) {
+    return direct
+  }
+  const lower = normalized.toLowerCase()
+  for (const [entryName, entry] of Object.entries(zip.files)) {
+    if (!entry.dir && entryName.trim().replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase() === lower) {
+      return entry
+    }
+  }
+  return null
+}
+
+function createWorksheetXmlReadContext(
+  getSharedImportZip: () => Promise<JSZip | undefined>,
+  getRawWorkbookXml: () => string | undefined,
+): WorksheetXmlReadContext {
+  const sheetXmlCache = new Map<number, string>()
+  let cachedSheetXmlChars = 0
+  let sheetPathsLoaded = false
+  let sheetPaths: string[] = []
+
+  const ensureSheetPaths = async (zip: JSZip): Promise<string[]> => {
+    if (sheetPathsLoaded) {
+      return sheetPaths
+    }
+    sheetPathsLoaded = true
+    let workbookXml = getRawWorkbookXml()
+    if (!workbookXml) {
+      workbookXml = await findZipFileCaseInsensitive(zip, 'xl/workbook.xml')?.async('string')
+    }
+    const relsXml = await findZipFileCaseInsensitive(zip, 'xl/_rels/workbook.xml.rels')?.async('string')
+    if (workbookXml && relsXml) {
+      sheetPaths = extractWorkbookWorksheetPaths(workbookXml, relsXml)
+    }
+    return sheetPaths
+  }
+
+  const readSheetXml = async (
+    order: number,
+    fallbackPath?: string,
+  ): Promise<string | undefined> => {
+    const cached = sheetXmlCache.get(order)
+    if (cached !== undefined) {
+      return cached
+    }
+    const zip = await getSharedImportZip()
+    if (!zip) {
+      return undefined
+    }
+    const resolvedPaths = await ensureSheetPaths(zip)
+    const primaryPath = resolvedPaths[order]
+    const defaultPath = `xl/worksheets/sheet${order + 1}.xml`
+    const file = (primaryPath ? findZipFileCaseInsensitive(zip, primaryPath) : null)
+      ?? (fallbackPath ? findZipFileCaseInsensitive(zip, fallbackPath) : null)
+      ?? findZipFileCaseInsensitive(zip, defaultPath)
+    if (!file) {
+      return undefined
+    }
+    const xml = await file.async('string')
+    if (xml.length <= MAX_CACHED_SHEET_XML_CHARS) {
+      while (cachedSheetXmlChars + xml.length > MAX_CACHED_SHEET_XML_CHARS && sheetXmlCache.size > 0) {
+        const oldestKey = sheetXmlCache.keys().next().value
+        if (oldestKey === undefined) {
+          break
+        }
+        const oldestXml = sheetXmlCache.get(oldestKey)
+        sheetXmlCache.delete(oldestKey)
+        if (oldestXml !== undefined) {
+          cachedSheetXmlChars -= oldestXml.length
+        }
+      }
+      sheetXmlCache.set(order, xml)
+      cachedSheetXmlChars += xml.length
+    }
+    return xml
+  }
+
+  return {
+    readSheetXml,
+    getCachedOrders: () => [...sheetXmlCache.keys()],
+    clear: () => {
+      sheetXmlCache.clear()
+      cachedSheetXmlChars = 0
+    },
+  }
+}
+
+interface ExtractEmptyStringFormulaOptions {
+  readSheetXml?: (order: number) => Promise<string | undefined>
+}
+
 /**
  * ExcelJS drops empty `<v></v>` / `<v/>` cached values on `<c t="str">` formula
  * cells during `xlsx.load()`. Extract the `(r, c)` coordinates of such cells
@@ -547,46 +649,75 @@ async function extractEmptyStringFormulaCells(
   buffer: ArrayBuffer,
   sheetOrders: ReadonlySet<number>,
   existingZip?: JSZip,
+  options?: ExtractEmptyStringFormulaOptions,
 ): Promise<Map<number, Set<string>>> {
   const result = new Map<number, Set<string>>()
-  if (sheetOrders.size === 0) return result
-
-  let zip: JSZip
-  try {
-    zip = existingZip ?? await JSZip.loadAsync(buffer)
-  } catch {
+  if (sheetOrders.size === 0) {
     return result
   }
 
-  const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
-  const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
-  const sheetPaths = workbookXml && relsXml
-    ? extractWorkbookWorksheetPaths(workbookXml, relsXml)
-    : []
-
-  for (const order of sheetOrders) {
+  let readXml: (order: number) => Promise<string | undefined>
+  if (options?.readSheetXml) {
+    readXml = options.readSheetXml
+  } else {
+    let zip: JSZip
     try {
+      zip = existingZip ?? await JSZip.loadAsync(buffer)
+    } catch {
+      return result
+    }
+
+    const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
+    const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
+    const sheetPaths = workbookXml && relsXml
+      ? extractWorkbookWorksheetPaths(workbookXml, relsXml)
+      : []
+
+    readXml = async (order: number) => {
       const primaryPath = sheetPaths[order]
       const file = (primaryPath ? zip.file(primaryPath) : null)
         ?? zip.file(`xl/worksheets/sheet${order + 1}.xml`)
-      if (!file) continue
-      const xml = await file.async('string')
-      if (!xml.includes('t="str"') && !xml.includes("t='str'")) continue
+      if (!file) {
+        return undefined
+      }
+      return file.async('string')
+    }
+  }
+
+  for (const order of sheetOrders) {
+    try {
+      const xml = await readXml(order)
+      if (!xml) {
+        continue
+      }
+      if (!xml.includes('t="str"') && !xml.includes("t='str'")) {
+        continue
+      }
       const coords = new Set<string>()
       CELL_TAG_PATTERN.lastIndex = 0
       let match: RegExpExecArray | null
       while ((match = CELL_TAG_PATTERN.exec(xml)) !== null) {
         const attrs = match[1] ?? ''
-        if (!CELL_STR_TYPE_PATTERN.test(attrs)) continue
+        if (!CELL_STR_TYPE_PATTERN.test(attrs)) {
+          continue
+        }
         const body = match[2] ?? ''
-        if (!FORMULA_TAG_PATTERN.test(body) || !EMPTY_VALUE_TAG_PATTERN.test(body)) continue
+        if (!FORMULA_TAG_PATTERN.test(body) || !EMPTY_VALUE_TAG_PATTERN.test(body)) {
+          continue
+        }
         const refMatch = CELL_REF_ATTR_PATTERN.exec(attrs)
         const ref = refMatch?.[1] ?? refMatch?.[2]
-        if (!ref) continue
+        if (!ref) {
+          continue
+        }
         const parsed = parseCellAddress(ref)
-        if (parsed) coords.add(`${parsed.r1}_${parsed.c1}`)
+        if (parsed) {
+          coords.add(`${parsed.r1}_${parsed.c1}`)
+        }
       }
-      if (coords.size > 0) result.set(order, coords)
+      if (coords.size > 0) {
+        result.set(order, coords)
+      }
     } catch {
       // Ignore per-sheet XML scan errors so workbook import never fails.
     }
@@ -604,8 +735,54 @@ async function loadValidatedXlsxBufferToSheets(
   workbookMetadata?: XlsxWorkbookMetadata
   unmodeledParts: XlsxUnmodeledPartsDetectionResult
 }> {
+  let sharedImportZipLoaded = false
+  let sharedImportZip: JSZip | undefined
+  const getSharedImportZip = async (): Promise<JSZip | undefined> => {
+    if (sharedImportZipLoaded) {
+      return sharedImportZip
+    }
+    sharedImportZipLoaded = true
+    try {
+      sharedImportZip = await JSZip.loadAsync(buffer)
+    } catch (err) {
+      console.warn('[xlsx-convert] Failed to load shared import ZIP:', err)
+      sharedImportZip = undefined
+    }
+    return sharedImportZip
+  }
+
   const styledWorkbook = new ExcelJS.Workbook()
   const getRawWorkbookXml = installWorkbookXmlTap(styledWorkbook)
+  const worksheetXmlContext = createWorksheetXmlReadContext(getSharedImportZip, getRawWorkbookXml)
+  try {
+    return await loadValidatedXlsxBufferToSheetsWithContext(
+      buffer,
+      styledWorkbook,
+      getRawWorkbookXml,
+      getSharedImportZip,
+      worksheetXmlContext,
+      archiveInfo,
+      options,
+    )
+  } finally {
+    worksheetXmlContext.clear()
+  }
+}
+
+async function loadValidatedXlsxBufferToSheetsWithContext(
+  buffer: ArrayBuffer,
+  styledWorkbook: ExcelJS.Workbook,
+  getRawWorkbookXml: () => string | undefined,
+  getSharedImportZip: () => Promise<JSZip | undefined>,
+  worksheetXmlContext: WorksheetXmlReadContext,
+  archiveInfo?: XlsxArchiveScanInfo,
+  options?: XlsxImportOptions,
+): Promise<{
+  sheets: Sheet[]
+  definedNames: XlsxDefinedName[]
+  workbookMetadata?: XlsxWorkbookMetadata
+  unmodeledParts: XlsxUnmodeledPartsDetectionResult
+}> {
   const collectTappedHyperlinks = installWorksheetHyperlinksTap(styledWorkbook)
   await styledWorkbook.xlsx.load(buffer as never)
   if (!styledWorkbook.worksheets.length) {
@@ -616,76 +793,94 @@ async function loadValidatedXlsxBufferToSheets(
     Math.max(sheet.rowCount + 49, 84), Math.max(sheet.columnCount + 9, 60),
   ] as const))
 
-  const hasAnyDataValidation = styledWorkbook.worksheets.some((styledSheet) => {
+  const dvSheetOrders = new Set<number>()
+  const autoFilterSheetOrders = new Set<number>()
+  const cfSheetOrders = new Set<number>()
+  for (let order = 0; order < styledWorkbook.worksheets.length; order += 1) {
+    const styledSheet = styledWorkbook.worksheets[order]
     const dvModel = (styledSheet as unknown as {
       dataValidations?: { model?: Record<string, unknown> }
     }).dataValidations?.model
-    if (!dvModel) {
-      return false
-    }
-    for (const key in dvModel) {
-      if (Object.prototype.hasOwnProperty.call(dvModel, key)) {
-        return true
+    if (dvModel) {
+      for (const key in dvModel) {
+        if (Object.prototype.hasOwnProperty.call(dvModel, key)) {
+          dvSheetOrders.add(order)
+          break
+        }
       }
     }
-    return false
-  })
-  const hasAnyAutoFilter = styledWorkbook.worksheets.some((styledSheet) => Boolean(styledSheet.autoFilter))
-  const hasAnyConditionalFormatting = styledWorkbook.worksheets.some((styledSheet) => {
-    const entries = (styledSheet as unknown as {
+    if (Boolean(styledSheet.autoFilter)) {
+      autoFilterSheetOrders.add(order)
+    }
+    const cfEntries = (styledSheet as unknown as {
       conditionalFormattings?: Array<{ rules?: unknown[] }>
     }).conditionalFormattings
-    return Boolean(entries && entries.length > 0)
-  })
+    if (cfEntries && cfEntries.length > 0) {
+      cfSheetOrders.add(order)
+    }
+  }
   const shouldScanComments = archiveInfo ? archiveInfo.hasCommentParts : true
   const shouldScanUnmodeledParts = archiveInfo ? archiveInfo.hasUnmodeledPartsCandidate : true
 
-  // Share a single JSZip load when multiple optional import scanners or
-  // unmodeled OOXML part preservation are needed, and skip JSZip entirely on
-  // plain workbooks.
-  const optionalScanCount = (hasAnyDataValidation ? 1 : 0)
-    + (hasAnyAutoFilter ? 1 : 0)
-    + (hasAnyConditionalFormatting ? 1 : 0)
-    + (shouldScanComments ? 1 : 0)
-    + (shouldScanUnmodeledParts ? 1 : 0)
-  let sharedImportZip: JSZip | undefined
-  if (optionalScanCount > 1 || shouldScanUnmodeledParts) {
-    try {
-      sharedImportZip = await JSZip.loadAsync(buffer)
-    } catch (err) {
-      console.warn('[xlsx-convert] Failed to load shared import ZIP:', err)
-      sharedImportZip = undefined
+  let unmodeledParts: XlsxUnmodeledPartsDetectionResult = createEmptyUnmodeledPartsDetection()
+  if (shouldScanUnmodeledParts) {
+    const sharedZip = await getSharedImportZip()
+    if (sharedZip) {
+      unmodeledParts = await detectUnmodeledXlsxPartsFromZip(sharedZip)
     }
   }
 
-  const unmodeledParts: XlsxUnmodeledPartsDetectionResult = shouldScanUnmodeledParts && sharedImportZip
-    ? await detectUnmodeledXlsxPartsFromZip(sharedImportZip)
-    : createEmptyUnmodeledPartsDetection()
+  let rawValidationOverrides: Awaited<ReturnType<typeof extractRawWorksheetDataValidations>>
+  if (dvSheetOrders.size > 0) {
+    rawValidationOverrides = await extractRawWorksheetDataValidations(buffer, undefined, {
+      sheetOrders: dvSheetOrders,
+      readSheetXml: worksheetXmlContext.readSheetXml,
+    })
+  }
 
-  const rawValidationOverrides = hasAnyDataValidation
-    ? await extractRawWorksheetDataValidations(buffer, sharedImportZip)
-    : undefined
-  const rawAutoFilters = hasAnyAutoFilter
-    ? await extractRawWorksheetAutoFilters(buffer, sharedImportZip)
-    : undefined
-  const rawCfMetadata = hasAnyConditionalFormatting
-    ? await extractRawWorksheetCfMetadata(buffer, sharedImportZip)
-    : undefined
+  let rawAutoFilters: Awaited<ReturnType<typeof extractRawWorksheetAutoFilters>>
+  if (autoFilterSheetOrders.size > 0) {
+    rawAutoFilters = await extractRawWorksheetAutoFilters(buffer, undefined, {
+      sheetOrders: autoFilterSheetOrders,
+      readSheetXml: worksheetXmlContext.readSheetXml,
+    })
+  }
+
+  let rawCfMetadata: Awaited<ReturnType<typeof extractRawWorksheetCfMetadata>>
+  if (cfSheetOrders.size > 0) {
+    // ExcelJS populates styledSheet.conditionalFormattings for standard CF rules,
+    // but omits pure <x14:conditionalFormattings> rules. Include any worksheet
+    // already cached by earlier scanners so x14 rules on those sheets are scanned
+    // at zero extra decompression cost.
+    const cfScanOrders = new Set<number>(cfSheetOrders)
+    for (const cachedOrder of worksheetXmlContext.getCachedOrders()) {
+      cfScanOrders.add(cachedOrder)
+    }
+    rawCfMetadata = await extractRawWorksheetCfMetadata(buffer, undefined, {
+      sheetOrders: cfScanOrders,
+      readSheetXml: worksheetXmlContext.readSheetXml,
+    })
+  }
 
   const themeColors = parseThemeColors(styledWorkbook.model.themes)
   const convertStyle = createFortuneStyleConverter(themeColors)
   const convertBorder = createFortuneBorderConverter(themeColors)
+  let commentMetadata: XlsxCommentMetadata = {
+    fallbackCommentsBySheet: new Map(),
+    visibleCommentsBySheet: new Map(),
+    commentDetailsBySheet: new Map(),
+  }
+  if (shouldScanComments) {
+    const sharedZip = await getSharedImportZip()
+    if (sharedZip) {
+      commentMetadata = await extractXlsxCommentMetadata(buffer, sharedZip)
+    }
+  }
   const {
     fallbackCommentsBySheet,
     visibleCommentsBySheet,
     commentDetailsBySheet,
-  }: XlsxCommentMetadata = shouldScanComments
-    ? await extractXlsxCommentMetadata(buffer, sharedImportZip)
-    : {
-        fallbackCommentsBySheet: new Map(),
-        visibleCommentsBySheet: new Map(),
-        commentDetailsBySheet: new Map(),
-      }
+  } = commentMetadata
   const sheetDimensions: Array<[number, number]> = styledWorkbook.worksheets.map((sheet) => [
     Math.max(sheet.rowCount + 49, 84),
     Math.max(sheet.columnCount + 9, 60),
@@ -1065,10 +1260,17 @@ async function loadValidatedXlsxBufferToSheets(
 
   if (pendingUndefinedFormulas.length > 0) {
     const neededOrders = new Set(pendingUndefinedFormulas.map((entry) => entry.order))
-    const emptyStringFormulaCoords = await extractEmptyStringFormulaCells(buffer, neededOrders, sharedImportZip)
+    const emptyStringFormulaCoords = await extractEmptyStringFormulaCells(
+      buffer,
+      neededOrders,
+      undefined,
+      { readSheetXml: worksheetXmlContext.readSheetXml },
+    )
     for (const pending of pendingUndefinedFormulas) {
       const sheetCoords = emptyStringFormulaCoords.get(pending.order)
-      if (!sheetCoords?.has(`${pending.r}_${pending.c}`)) continue
+      if (!sheetCoords?.has(`${pending.r}_${pending.c}`)) {
+        continue
+      }
       const targetSheet = sheets[pending.order]
       const cellEntry = targetSheet?.celldata?.[pending.celldataIndex]
       if (cellEntry?.v) {
@@ -1086,13 +1288,20 @@ async function loadValidatedXlsxBufferToSheets(
   }
 
   let preservedParts: XlsxPreservedPartsSnapshot | undefined
-  if (unmodeledParts.hasUnmodeledParts && sharedImportZip) {
-    preservedParts = await capturePreservedXlsxParts(
-      sharedImportZip,
-      sheetIdentities,
-      unmodeledParts,
-      { maxBytes: options?.maxPreservedPartsBytes },
-    )
+  if (unmodeledParts.hasUnmodeledParts) {
+    const sharedZip = await getSharedImportZip()
+    if (sharedZip) {
+      preservedParts = await capturePreservedXlsxParts(
+        sharedZip,
+        sheetIdentities,
+        unmodeledParts,
+        {
+          maxBytes: options?.maxPreservedPartsBytes,
+          workbookXml: getRawWorkbookXml(),
+          readSheetXml: worksheetXmlContext.readSheetXml,
+        },
+      )
+    }
   }
 
   let workbookMetadata: XlsxWorkbookMetadata | undefined
