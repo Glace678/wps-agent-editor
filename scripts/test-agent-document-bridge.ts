@@ -28,6 +28,10 @@ import {
   clearProseMirrorLocateDecoration,
 } from '../src/lightweight-office/editors/word-locate-highlight'
 import { createWordDirtyState } from '../src/lightweight-office/editors/word-dirty-state'
+import {
+  excelSheetsShareContentReferences,
+  fingerprintExcelSheets,
+} from '../src/lightweight-office/utils/excel-dirty'
 import { estimatePayloadBytes, LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
 import {
   createAgentCommandHandler,
@@ -9490,6 +9494,368 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyExcelSaveMutationBarrier(): Promise<void> {
+  type MockSheet = {
+    id: string
+    name: string
+    status: number
+    data: Array<Array<{ v?: unknown; m?: string; f?: string } | null>>
+  }
+
+  const createWorkbookHarness = (
+    initialA1: string,
+    initialB1: string,
+    onWrite?: (r: number, c: number, v: unknown) => void,
+  ) => {
+    const sheetData: MockSheet['data'] = [
+      [
+        { v: initialA1, m: initialA1 },
+        { v: initialB1, m: initialB1 },
+      ],
+    ]
+    const sheets: MockSheet[] = [{ id: 's1', name: 'Sheet1', status: 1, data: sheetData }]
+    const workbook = {
+      getAllSheets: () => sheets.map((s) => ({
+        ...s,
+        data: s.data.map((row) => row.map((cell) => (cell ? { ...cell } : null))),
+      })),
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        if (opts?.type === 'm') return cell.m ?? cell.v ?? null
+        return cell.v ?? null
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        while (sheetData.length <= r) sheetData.push([])
+        if (v === null) {
+          sheetData[r][c] = null
+        } else if (typeof v === 'object') {
+          sheetData[r][c] = structuredClone(v) as { v?: unknown; m?: string; f?: string }
+        } else {
+          sheetData[r][c] = { v, m: String(v) }
+        }
+        onWrite?.(r, c, v)
+      },
+      calculateFormula: () => {},
+    }
+    return { workbook, sheetData }
+  }
+
+  // 1. Concurrent save + mid-batch cancelRun rollback must never persist half-applied cells
+  //    or poison baselineFingerprintRef.
+  {
+    const filePath = 'barrier-cancel-rollback.xlsx'
+    let current = true
+    let activeSaveCount = 0
+    let diskSnapshot: MockSheet[] | null = null
+    let baselineFingerprint = ''
+    let dirtyReported = false
+    let savePromise: Promise<void> | null = null
+
+    const runSaveWithBarrier = async (workbook: ReturnType<typeof createWorkbookHarness>['workbook']) => {
+      activeSaveCount += 1
+      try {
+        const { snapshot, writtenFingerprint } = await documentBridge.runWithMutationBarrier(async () => {
+          if (!current) throw new Error('CANCELLED')
+          const currentSnapshot = workbook.getAllSheets()
+          return {
+            snapshot: currentSnapshot,
+            writtenFingerprint: fingerprintExcelSheets(currentSnapshot as never),
+          }
+        })
+        if (!current) throw new Error('CANCELLED')
+        // Simulate async serialization & disk write outside the barrier.
+        await Promise.resolve()
+        diskSnapshot = snapshot
+        const latest = workbook.getAllSheets()
+        const changed = !excelSheetsShareContentReferences(snapshot as never, latest as never)
+          && fingerprintExcelSheets(latest as never) !== writtenFingerprint
+        dirtyReported = changed
+        baselineFingerprint = writtenFingerprint
+      } finally {
+        activeSaveCount = Math.max(0, activeSaveCount - 1)
+      }
+    }
+
+    let triggeredMidBatch = false
+    const { workbook, sheetData } = createWorkbookHarness('ORIG', 'ORIG', (r, c, v) => {
+      // Trigger save + cancelRun in the async gap right after Step 0 writes A1='HALF_APPLIED'.
+      if (!triggeredMidBatch && r === 0 && c === 0 && v === 'HALF_APPLIED') {
+        triggeredMidBatch = true
+        savePromise = runSaveWithBarrier(workbook)
+        documentBridge.cancelRun('excel-barrier-cancel-run')
+      }
+    })
+
+    const origFingerprint = fingerprintExcelSheets(workbook.getAllSheets() as never)
+    baselineFingerprint = origFingerprint
+
+    documentBridge.setExcel(workbook as never, filePath)
+    documentBridge.beginRun('excel-barrier-cancel-run', filePath)
+    const settledBefore = documentBridge.getOperationQueueStats().entries
+
+    try {
+      const batchRes = await documentBridge.execute({
+        action: 'batchEdits',
+        runId: 'excel-barrier-cancel-run',
+        operationId: 'excel-barrier-cancel-op',
+        edits: [
+          { tool: 'set_cell_value', args: { ref: 'A1', value: 'HALF_APPLIED' } },
+          { tool: 'set_cell_value', args: { ref: 'B1', value: 'DONE' } },
+        ],
+      }) as { success: boolean; cancelled?: boolean; changed?: boolean; rolledBack?: boolean }
+
+      assert.equal(triggeredMidBatch, true)
+      assert.ok(savePromise, 'save must have been triggered mid-batch')
+      await savePromise
+
+      assert.equal(batchRes.success, false)
+      assert.equal(batchRes.cancelled, true)
+      assert.equal(batchRes.changed, false)
+      assert.equal(batchRes.rolledBack, true)
+
+      // Memory and disk must both reflect the clean rolled-back ORIG state.
+      assert.equal(sheetData[0][0]?.v, 'ORIG')
+      assert.equal(sheetData[0][1]?.v, 'ORIG')
+      assert.ok(diskSnapshot !== null)
+      const persisted = diskSnapshot as MockSheet[]
+      assert.equal(persisted[0].data[0][0]?.v, 'ORIG', 'disk must never contain HALF_APPLIED')
+      assert.equal(persisted[0].data[0][1]?.v, 'ORIG')
+      assert.equal(baselineFingerprint, origFingerprint, 'baselineFingerprint must match clean ORIG state')
+      assert.equal(dirtyReported, false)
+      assert.equal(activeSaveCount, 0)
+      assert.equal(
+        documentBridge.getOperationQueueStats().entries,
+        settledBefore,
+        'barrier task must not write to operationQueue settled cache',
+      )
+    } finally {
+      documentBridge.endRun('excel-barrier-cancel-run')
+      documentBridge.clear()
+    }
+  }
+
+  // 2. Concurrent save + mid-batch normal commit waits for all steps and persists complete result.
+  {
+    const filePath = 'barrier-commit.xlsx'
+    let diskSnapshot: MockSheet[] | null = null
+    let baselineFingerprint = ''
+    let dirtyReported = true
+    let savePromise: Promise<void> | null = null
+    let triggeredMidBatch = false
+
+    const { workbook, sheetData } = createWorkbookHarness('ORIG', 'ORIG', (r, c, v) => {
+      if (!triggeredMidBatch && r === 0 && c === 0 && v === 'HALF_APPLIED') {
+        triggeredMidBatch = true
+        savePromise = (async () => {
+          const { snapshot, writtenFingerprint } = await documentBridge.runWithMutationBarrier(() => {
+            const currentSnapshot = workbook.getAllSheets()
+            return {
+              snapshot: currentSnapshot,
+              writtenFingerprint: fingerprintExcelSheets(currentSnapshot as never),
+            }
+          })
+          await Promise.resolve()
+          diskSnapshot = snapshot
+          const latest = workbook.getAllSheets()
+          dirtyReported = !excelSheetsShareContentReferences(snapshot as never, latest as never)
+            && fingerprintExcelSheets(latest as never) !== writtenFingerprint
+          baselineFingerprint = writtenFingerprint
+        })()
+      }
+    })
+
+    documentBridge.setExcel(workbook as never, filePath)
+    documentBridge.beginRun('excel-barrier-commit-run', filePath)
+
+    try {
+      const batchRes = await documentBridge.execute({
+        action: 'batchEdits',
+        runId: 'excel-barrier-commit-run',
+        operationId: 'excel-barrier-commit-op',
+        edits: [
+          { tool: 'set_cell_value', args: { ref: 'A1', value: 'HALF_APPLIED' } },
+          { tool: 'set_cell_value', args: { ref: 'B1', value: 'DONE' } },
+        ],
+      }) as { success: boolean; changed?: boolean }
+
+      assert.equal(triggeredMidBatch, true)
+      assert.ok(savePromise)
+      await savePromise
+
+      assert.equal(batchRes.success, true)
+      assert.equal(batchRes.changed, true)
+      assert.equal(sheetData[0][0]?.v, 'HALF_APPLIED')
+      assert.equal(sheetData[0][1]?.v, 'DONE')
+      assert.ok(diskSnapshot !== null)
+      const persisted = diskSnapshot as MockSheet[]
+      assert.equal(persisted[0].data[0][0]?.v, 'HALF_APPLIED')
+      assert.equal(persisted[0].data[0][1]?.v, 'DONE')
+      assert.equal(baselineFingerprint, fingerprintExcelSheets(workbook.getAllSheets() as never))
+      assert.equal(dirtyReported, false, 'complete committed save must not falsely report dirty')
+    } finally {
+      documentBridge.endRun('excel-barrier-commit-run')
+      documentBridge.clear()
+    }
+  }
+
+  // 3. Tab switch / reload while waiting on barrier aborts cleanly without disk write or queue deadlock.
+  {
+    const filePath = 'barrier-clear-abort.xlsx'
+    let isCurrent = true
+    let activeSaveCount = 0
+    let saveFileBufferCalls = 0
+    let savePromise: Promise<void> | null = null
+    let triggeredMidBatch = false
+
+    const { workbook } = createWorkbookHarness('ORIG', 'ORIG', (r, c, v) => {
+      if (!triggeredMidBatch && r === 0 && c === 0 && v === 'HALF_APPLIED') {
+        triggeredMidBatch = true
+        savePromise = (async () => {
+          activeSaveCount += 1
+          try {
+            await documentBridge.runWithMutationBarrier(async () => {
+              if (!isCurrent) throw new Error('CANCELLED')
+              await Promise.resolve()
+              if (!isCurrent) throw new Error('CANCELLED')
+              return workbook.getAllSheets()
+            })
+            if (!isCurrent) throw new Error('CANCELLED')
+            saveFileBufferCalls += 1
+          } finally {
+            activeSaveCount = Math.max(0, activeSaveCount - 1)
+          }
+        })()
+        // Simulate tab switch or conflict reload while save is queued behind in-flight batch.
+        isCurrent = false
+        documentBridge.clear()
+      }
+    })
+
+    documentBridge.setExcel(workbook as never, filePath)
+    documentBridge.beginRun('excel-barrier-clear-run', filePath)
+
+    try {
+      const batchRes = await documentBridge.execute({
+        action: 'batchEdits',
+        runId: 'excel-barrier-clear-run',
+        operationId: 'excel-barrier-clear-op',
+        edits: [
+          { tool: 'set_cell_value', args: { ref: 'A1', value: 'HALF_APPLIED' } },
+          { tool: 'set_cell_value', args: { ref: 'B1', value: 'DONE' } },
+        ],
+      }) as { success: boolean; stale?: boolean; error?: string }
+
+      assert.equal(batchRes.success, false)
+      assert.equal(batchRes.stale, true)
+      assert.equal(batchRes.error, 'STALE_DOCUMENT_TARGET')
+      assert.ok(savePromise)
+      await assert.rejects(savePromise, /CANCELLED/)
+      assert.equal(saveFileBufferCalls, 0, 'cancelled save must not invoke saveFileBuffer')
+      assert.equal(activeSaveCount, 0, 'activeSaveCount must return to 0 on cancellation')
+
+      // Subsequent AI command & save barrier on a new document must not be deadlocked.
+      const nextHarness = createWorkbookHarness('NEW_A1', 'NEW_B1')
+      documentBridge.setExcel(nextHarness.workbook as never, 'next-doc.xlsx')
+      const nextEdit = await documentBridge.execute({
+        action: 'setCellValue',
+        ref: 'A1',
+        value: 'UPDATED_NEW',
+      }) as { success: boolean }
+      assert.equal(nextEdit.success, true)
+      assert.equal(nextHarness.sheetData[0][0]?.v, 'UPDATED_NEW')
+      const nextSnap = await documentBridge.runWithMutationBarrier(() => nextHarness.workbook.getAllSheets())
+      assert.equal(nextSnap[0].data[0][0]?.v, 'UPDATED_NEW')
+    } finally {
+      documentBridge.endRun('excel-barrier-clear-run')
+      documentBridge.clear()
+    }
+  }
+
+  // 4. Subsequent AI command waits while barrier is active, and a throwing barrier never wedges the queue.
+  {
+    const filePath = 'barrier-blocks-next-ai.xlsx'
+    const { workbook, sheetData } = createWorkbookHarness('INIT', 'INIT')
+    documentBridge.setExcel(workbook as never, filePath)
+
+    const order: string[] = []
+    let releaseBarrier!: () => void
+    const barrierGate = new Promise<void>((resolve) => {
+      releaseBarrier = resolve
+    })
+
+    try {
+      const barrierPromise = documentBridge.runWithMutationBarrier(async () => {
+        order.push('barrier-start')
+        await barrierGate
+        order.push('barrier-end')
+        return 'ok'
+      })
+
+      const nextAiPromise = documentBridge.execute({
+        action: 'setCellValue',
+        ref: 'A1',
+        value: 'AFTER_BARRIER',
+      }).then((res) => {
+        order.push('ai-done')
+        return res
+      })
+
+      await Promise.resolve()
+      await Promise.resolve()
+      assert.deepEqual(order, ['barrier-start'])
+      assert.equal(sheetData[0][0]?.v, 'INIT', 'AI edit must not interleave while barrier is held')
+
+      releaseBarrier()
+      assert.equal(await barrierPromise, 'ok')
+      const aiRes = await nextAiPromise as { success: boolean }
+      assert.equal(aiRes.success, true)
+      assert.equal(sheetData[0][0]?.v, 'AFTER_BARRIER')
+      assert.deepEqual(order, ['barrier-start', 'barrier-end', 'ai-done'])
+
+      // A throwing barrier must not poison operationQueue.tail.
+      await assert.rejects(
+        documentBridge.runWithMutationBarrier(() => {
+          throw new Error('BARRIER_BOOM')
+        }),
+        /BARRIER_BOOM/,
+      )
+      const afterBoom = await documentBridge.execute({
+        action: 'setCellValue',
+        ref: 'B1',
+        value: 'RECOVERED',
+      }) as { success: boolean }
+      assert.equal(afterBoom.success, true)
+      assert.equal(sheetData[0][1]?.v, 'RECOVERED')
+    } finally {
+      documentBridge.clear()
+    }
+  }
+
+  // 5. Structural guard: ExcelEditor.tsx saveWorkbook wraps only the snapshot critical section
+  //    in documentBridge.runWithMutationBarrier (no modal dialogs or disk I/O inside the barrier).
+  {
+    const excelEditorSource = readFileSync(
+      resolve(process.cwd(), 'src/lightweight-office/editors/ExcelEditor.tsx'),
+      'utf8',
+    )
+    const barrierMatch = excelEditorSource.match(
+      /const\s+\{\s*snapshot,\s*writtenFingerprint\s*\}\s*=\s*await\s+documentBridge\.runWithMutationBarrier\(async\s*\(\)\s*=>\s*\{([\s\S]*?)\n\s*\}\)/,
+    )
+    assert.ok(barrierMatch, 'ExcelEditor.tsx saveWorkbook must use documentBridge.runWithMutationBarrier')
+    const barrierBody = barrierMatch[1]
+    assert.match(barrierBody, /commitActiveCellEdit\(isCurrent\)/)
+    assert.match(barrierBody, /workbookRef\.current\?\.getAllSheets\(\)/)
+    assert.match(barrierBody, /fingerprintExcelSheets\(/)
+    assert.doesNotMatch(barrierBody, /confirmDialog/)
+    assert.doesNotMatch(barrierBody, /selectGuardedSaveAsPath/)
+    assert.doesNotMatch(barrierBody, /exportSheetsToXlsxBuffer/)
+    assert.doesNotMatch(barrierBody, /saveFileBuffer/)
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9892,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyExcelSaveMutationBarrier()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
