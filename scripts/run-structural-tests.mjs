@@ -152,6 +152,7 @@ export const STRUCTURAL_TESTS = [
   'test-native-menu-guard-and-sync.ts',
   'test-notepad-clipboard-paste.ts',
   'test-notepad-format-menu-compact.mjs',
+  'test-notepad-formatted-paste-guard.ts',
   'test-notepad-menubar-narrow.mjs',
   'test-notepad-menubar.mjs',
   'test-notepad-popup-center-fit.mjs',

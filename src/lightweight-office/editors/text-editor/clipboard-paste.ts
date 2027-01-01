@@ -441,6 +441,21 @@ export function convertClipboardPayloadToMarkdown(
 }
 
 /**
+ * Escape Markdown syntax trigger characters so plain-text paste into the
+ * formatted Markdown view renders as literal characters instead of rich
+ * formatting (headings, bold, links, lists, tables, raw HTML tags), while
+ * preserving newlines and ordinary text unchanged.
+ */
+export function escapeMarkdownLiteralText(plain: string): string {
+  const normalized = normalizeNewlines(plain)
+  if (!normalized) return ''
+  return normalized
+    .replace(/([\\*_~`[\]#>|<])/g, '\\$1')
+    .replace(/^([ \t]*)([-+=])(?=[ \t]|$|[-=])/gm, '$1\\$2')
+    .replace(/^([ \t]*\d+)([.)])(?=[ \t]|$)/gm, '$1\\$2')
+}
+
+/**
  * Extract plain text for contexts that only accept plain text (e.g. Notepad
  * table cells or plain-text mode). Uses `payload.plain` when present, and falls
  * back to sanitized text extracted from `payload.html` when `plain` is empty.

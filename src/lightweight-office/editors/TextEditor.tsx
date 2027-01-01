@@ -40,6 +40,7 @@ import { fontStretchValue } from './text-editor/format'
 import { serializeMarkdownBodyRegion } from './text-editor/markdown'
 import {
   convertClipboardPayloadToMarkdown,
+  escapeMarkdownLiteralText,
   extractPlainTextFromClipboardPayload,
   serializeRangeToClipboardHtml,
   spliceMarkdownPaste,
@@ -62,7 +63,7 @@ import {
 import { useNotepadFonts } from './use-notepad-fonts'
 import { useNotepadPreferences } from './use-notepad-preferences'
 import { useNotepadRecent } from './use-notepad-recent'
-import { resolveNotepadTableCaret } from './text-editor/table-caret'
+import { resolveNotepadFormattedRange, resolveNotepadTableCaret } from './text-editor/table-caret'
 
 interface TextEditorProps {
   filePath: string
@@ -159,6 +160,7 @@ export function TextEditor({
   })).filter((tab) => tab.path.length > 0)), [])
   const [activeTabId, setActiveTabId] = useState(createTabId)
   const activeTabIdRef = useRef(activeTabId)
+  const documentSessionTokenRef = useRef(0)
 
   const setCurrentFile = useEditorStore((state) => state.setCurrentFile)
   const setIsDirty = useEditorStore((state) => state.setIsDirty)
@@ -173,6 +175,8 @@ export function TextEditor({
   const [markdownView, setMarkdownView] = useState<'formatted' | 'syntax'>(() =>
     'syntax',
   )
+  const markdownViewRef = useRef(markdownView)
+  markdownViewRef.current = markdownView
   const [settingsInitialSection, setSettingsInitialSection] = useState<
     'theme' | 'font' | 'startup' | 'spelling' | undefined
   >(undefined)
@@ -376,6 +380,7 @@ export function TextEditor({
   }, [])
 
   const restoreTab = useCallback((tab: TextTab) => {
+    documentSessionTokenRef.current += 1
     textRef.current = tab.text
     savedTextRef.current = tab.savedText
     composingRef.current = false
@@ -518,6 +523,7 @@ export function TextEditor({
       baselineStat: FileBaselineStat | null = null,
       bridgeSource: 'system' | 'user' = 'system',
     ) => {
+      documentSessionTokenRef.current += 1
       textRef.current = value
       savedTextRef.current = value
       composingRef.current = false
@@ -709,6 +715,9 @@ export function TextEditor({
         if (!stillActive) return !dirty
 
         savedTextRef.current = value
+        if (currentPathRef.current !== target) {
+          documentSessionTokenRef.current += 1
+        }
         currentPathRef.current = target
         displayNameRef.current = name
         dirtyRef.current = dirty
@@ -839,6 +848,7 @@ export function TextEditor({
     }
 
     let cancelled = false
+    documentSessionTokenRef.current += 1
     setLoading(true)
     setError(false)
     readyOnceRef.current = false
@@ -1163,6 +1173,7 @@ export function TextEditor({
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      documentSessionTokenRef.current += 1
     }
   }, [])
 
@@ -1337,26 +1348,54 @@ export function TextEditor({
     return selectedText
   }, [getActivePreviewRange, previewRef, previewSelectionRef, syncPreviewNodesToSource])
 
+  const captureClipboardSession = useCallback(() => ({
+    tabId: activeTabIdRef.current,
+    path: currentPathRef.current,
+    token: documentSessionTokenRef.current,
+    view: markdownViewRef.current,
+  }), [])
+
+  const isClipboardSessionCurrent = useCallback((captured: {
+    tabId: string
+    path: string | null
+    token: number
+    view: 'formatted' | 'syntax'
+  }) => (
+    mountedRef.current
+    && activeTabIdRef.current === captured.tabId
+    && currentPathRef.current === captured.path
+    && documentSessionTokenRef.current === captured.token
+    && markdownViewRef.current === captured.view
+  ), [])
+
   const pasteIntoFormattedView = useCallback((
     payload: { html?: string; plain?: string },
     explicitRange?: Range | null,
     options?: { plainTextOnly?: boolean },
   ) => {
     const root = previewRef.current
-    const range = explicitRange ?? getActivePreviewRange()
+    const range = explicitRange !== undefined ? explicitRange : getActivePreviewRange()
     const plain = (payload.plain ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-    const anchor = range ? elementForNode(range.startContainer) : null
-    const cell = anchor?.closest?.('th, td') as HTMLTableCellElement | null
-    const inTableCell = Boolean(root && cell && root.contains(cell))
+    const startAnchor = range ? elementForNode(range.startContainer) : null
+    const endAnchor = range ? elementForNode(range.endContainer) : null
+    const startCell = startAnchor?.closest?.('th, td') as HTMLTableCellElement | null
+    const endCell = endAnchor?.closest?.('th, td') as HTMLTableCellElement | null
+    const inSingleTableCell = Boolean(
+      root
+      && startCell
+      && endCell
+      && startCell === endCell
+      && root.contains(startCell),
+    )
 
-    if (inTableCell || documentType === 'plain') {
+    if (inSingleTableCell || documentType === 'plain') {
       const textToInsert = extractPlainTextFromClipboardPayload({
         html: payload.html,
         plain,
       })
       if (!textToInsert) return
       if (root && range && rangeInsideRoot(root, range)) {
-        const host = anchor?.closest?.<HTMLElement>('[contenteditable="true"]')
+        const host = startAnchor?.closest?.<HTMLElement>('[contenteditable="true"]')
         host?.focus({ preventScroll: true })
         if (!range.collapsed) range.deleteContents()
         const textNode = document.createTextNode(textToInsert)
@@ -1370,33 +1409,39 @@ export function TextEditor({
         }
         previewSelectionRef.current = range.cloneRange()
         setHasPreviewSelection(false)
-        syncPreviewNodesToSource([range.startContainer, cell], true)
-      } else {
+        syncPreviewNodesToSource([range.startContainer, startCell], true)
+      } else if (documentType === 'plain') {
         replaceSelection(textToInsert)
       }
       return
     }
 
     const plainTextOnly = Boolean(options?.plainTextOnly)
-    const converted = plainTextOnly
+    const rawPlain = plainTextOnly
       ? extractPlainTextFromClipboardPayload({ html: payload.html, plain })
+      : ''
+    const converted = plainTextOnly
+      ? (documentType === 'markdown' && markdownViewRef.current === 'formatted'
+          ? escapeMarkdownLiteralText(rawPlain)
+          : rawPlain)
       : convertClipboardPayloadToMarkdown(payload)
     if (!converted) return
 
-    let caretRange = range
-    if (root && caretRange && !caretRange.collapsed && rangeInsideRoot(root, caretRange)) {
-      caretRange = caretRange.cloneRange()
-      caretRange.deleteContents()
-      caretRange.collapse(true)
-    }
-
-    const { source, range: sourceRange } = resolveNotepadTableCaret(
+    const resolved = resolveNotepadFormattedRange(
       textRef.current,
-      currentSelection(),
       root,
-      caretRange ?? previewSelectionRef.current,
+      range,
       documentType,
+    ) ?? (
+      explicitRange === undefined
+      && range === null
+      && textRef.current.length === 0
+        ? { source: '', range: { start: 0, end: 0 } }
+        : null
     )
+    if (!resolved) return
+
+    const { source, range: sourceRange } = resolved
     const start = Math.max(0, Math.min(source.length, Math.min(sourceRange.start, sourceRange.end)))
     const end = Math.max(start, Math.min(source.length, Math.max(sourceRange.start, sourceRange.end)))
     const spliced = plainTextOnly
@@ -1412,7 +1457,6 @@ export function TextEditor({
     applyText(spliced.source, spliced.caret, spliced.caret, true)
   }, [
     applyText,
-    currentSelection,
     documentType,
     getActivePreviewRange,
     previewRef,
@@ -1423,6 +1467,7 @@ export function TextEditor({
 
   const copySelection = useCallback(async () => {
     setClipboardIssue(null)
+    const session = captureClipboardSession()
     if (markdownView === 'formatted') {
       const range = getActivePreviewRange()
       const selectedText = range && !range.collapsed ? range.toString() : ''
@@ -1435,7 +1480,9 @@ export function TextEditor({
           await navigator.clipboard.writeText(selectedText)
         }
       } catch {
-        setClipboardIssue(t('errors.clipboard-write-failed'))
+        if (isClipboardSessionCurrent(session)) {
+          setClipboardIssue(t('errors.clipboard-write-failed'))
+        }
       }
       return
     }
@@ -1444,12 +1491,15 @@ export function TextEditor({
     try {
       await navigator.clipboard.writeText(textRef.current.slice(range.start, range.end))
     } catch {
-      setClipboardIssue(t('errors.clipboard-write-failed'))
+      if (isClipboardSessionCurrent(session)) {
+        setClipboardIssue(t('errors.clipboard-write-failed'))
+      }
     }
-  }, [currentSelection, documentType, getActivePreviewRange, markdownView, previewRef, t])
+  }, [captureClipboardSession, currentSelection, documentType, getActivePreviewRange, isClipboardSessionCurrent, markdownView, previewRef, t])
 
   const cutSelection = useCallback(async () => {
     setClipboardIssue(null)
+    const session = captureClipboardSession()
     if (markdownView === 'formatted') {
       const range = getActivePreviewRange()
       const selectedText = range && !range.collapsed ? range.toString() : ''
@@ -1462,9 +1512,12 @@ export function TextEditor({
           await navigator.clipboard.writeText(selectedText)
         }
       } catch {
-        setClipboardIssue(t('errors.clipboard-write-failed'))
+        if (isClipboardSessionCurrent(session)) {
+          setClipboardIssue(t('errors.clipboard-write-failed'))
+        }
         return
       }
+      if (!isClipboardSessionCurrent(session)) return
       deletePreviewSelection()
       return
     }
@@ -1473,11 +1526,14 @@ export function TextEditor({
     try {
       await navigator.clipboard.writeText(textRef.current.slice(range.start, range.end))
     } catch {
-      setClipboardIssue(t('errors.clipboard-write-failed'))
+      if (isClipboardSessionCurrent(session)) {
+        setClipboardIssue(t('errors.clipboard-write-failed'))
+      }
       return
     }
+    if (!isClipboardSessionCurrent(session)) return
     replaceSelection('')
-  }, [currentSelection, deletePreviewSelection, documentType, getActivePreviewRange, markdownView, previewRef, replaceSelection, t])
+  }, [captureClipboardSession, currentSelection, deletePreviewSelection, documentType, getActivePreviewRange, isClipboardSessionCurrent, markdownView, previewRef, replaceSelection, t])
 
   const deleteSelection = useCallback(() => {
     if (markdownView === 'formatted') {
@@ -1493,6 +1549,7 @@ export function TextEditor({
       setClipboardIssue(`${t('errors.clipboard-unavailable')} ${t('menu.pasteHint')}`)
       return
     }
+    const session = captureClipboardSession()
     const plainTextOnly = Boolean(options?.plainTextOnly)
     const preferHtml = !plainTextOnly && markdownView === 'formatted' && documentType === 'markdown'
     let html = ''
@@ -1535,16 +1592,20 @@ export function TextEditor({
         plain = await navigator.clipboard.readText()
       }
     } catch {
-      setClipboardIssue(`${t('errors.clipboard-failed')} ${t('menu.pasteHint')}`)
+      if (isClipboardSessionCurrent(session)) {
+        setClipboardIssue(`${t('errors.clipboard-failed')} ${t('menu.pasteHint')}`)
+      }
       return
     }
+
+    if (!isClipboardSessionCurrent(session)) return
 
     if (markdownView === 'formatted') {
       pasteIntoFormattedView({ html, plain }, undefined, { plainTextOnly })
       return
     }
     replaceSelection(plain.replace(/\r\n/g, '\n').replace(/\r/g, '\n'))
-  }, [documentType, markdownView, pasteIntoFormattedView, replaceSelection, t])
+  }, [captureClipboardSession, documentType, isClipboardSessionCurrent, markdownView, pasteIntoFormattedView, replaceSelection, t])
 
   const wrapInline = useCallback(
     (before: string, after = before) => {
@@ -1933,18 +1994,26 @@ export function TextEditor({
     const editable = target?.closest?.(
       'th, td, [data-notepad-text-region], [data-notepad-markdown-region]',
     )
-    if (!editable || !previewRef.current?.contains(editable)) return
+    const root = previewRef.current
+    if (!editable || !root?.contains(editable)) return
     event.preventDefault()
     setClipboardIssue(null)
 
     const plain = event.clipboardData.getData('text/plain').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
     const html = event.clipboardData.getData('text/html')
-    const isCell = Boolean(target?.closest?.('th, td'))
-    const markdownRegion = target?.closest?.('[data-notepad-markdown-region]')
+    const activeRange = getActivePreviewRange()
+    const startAnchor = activeRange ? elementForNode(activeRange.startContainer) : target
+    const endAnchor = activeRange ? elementForNode(activeRange.endContainer) : target
+    const startCell = startAnchor?.closest?.('th, td') ?? null
+    const endCell = endAnchor?.closest?.('th, td') ?? null
+    const startRegion = startAnchor?.closest?.('[data-notepad-markdown-region]') ?? null
+    const endRegion = endAnchor?.closest?.('[data-notepad-markdown-region]') ?? null
+    const inSingleCell = Boolean(startCell && endCell && startCell === endCell)
+    const inSingleRegion = Boolean(startRegion && endRegion && startRegion === endRegion)
 
-    if (documentType === 'markdown' && !isCell && markdownRegion) {
-      if (html.trim()) {
-        pasteIntoFormattedView({ html, plain })
+    if (documentType === 'markdown' && !inSingleCell) {
+      if (!inSingleRegion || html.trim()) {
+        pasteIntoFormattedView({ html, plain }, activeRange)
         return
       }
     }
@@ -1952,7 +2021,7 @@ export function TextEditor({
     const textToInsert = extractPlainTextFromClipboardPayload({ html, plain })
     if (!textToInsert) return
     document.execCommand('insertText', false, textToInsert)
-  }, [documentType, pasteIntoFormattedView, previewRef])
+  }, [documentType, getActivePreviewRange, pasteIntoFormattedView, previewRef])
 
   const handlePreviewBlur = useCallback((event: ReactFocusEvent<HTMLElement>) => {
     if (composingRef.current) {
