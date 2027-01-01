@@ -100,6 +100,27 @@ function isExternalEditableElement(target: EventTarget | null): boolean {
   return true
 }
 
+function preservesInlineFocus(top: AppMenuTop): boolean {
+  return top === 'edit'
+}
+
+function getInlineFocusReturnTarget(
+  active: Element | null,
+  lastNonMenuFocus: Element | null,
+): HTMLElement | null {
+  const candidate = active && !isMenuElement(active) ? active : lastNonMenuFocus
+  if (!(candidate instanceof HTMLElement) || !candidate.isConnected) {
+    return null
+  }
+  if (isMenuElement(candidate)) {
+    return null
+  }
+  if (!candidate.closest('[data-presentation-inline-edit]') || !isEditable(candidate)) {
+    return null
+  }
+  return candidate
+}
+
 const contentClass = 'z-[10000] min-w-[210px] rounded-xl border border-border bg-popover p-1.5 text-[13px] text-popover-foreground shadow-lg'
 const itemClass = 'flex h-7 cursor-default select-none items-center gap-3 rounded-md px-2.5 outline-none data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50'
 const triggerClass = 'flex h-7 min-w-10 shrink-0 items-center justify-center rounded-md px-2.5 text-[13px] leading-none outline-none hover:bg-accent focus-visible:bg-accent data-[state=open]:bg-accent text-foreground'
@@ -120,6 +141,7 @@ export function AppMenuBar({ className }: { className?: string }) {
   const triggerRefs = useRef<Partial<Record<AppMenuTop, HTMLButtonElement | null>>>({})
   const restoreFocusTopRef = useRef<AppMenuTop | null>(null)
   const lastNonMenuFocusRef = useRef<Element | null>(null)
+  const preservedInlineFocusRef = useRef<HTMLElement | null>(null)
 
   const clearCloseTimer = () => {
     if (closeTimerRef.current === null) return
@@ -128,8 +150,17 @@ export function AppMenuBar({ className }: { className?: string }) {
   }
   const setMenu = (top: AppMenuTop | null) => {
     clearCloseTimer()
-    if (top === null) hoverOpenedMenuRef.current = null
-    else restoreFocusTopRef.current = null
+    if (top === null) {
+      hoverOpenedMenuRef.current = null
+    } else {
+      restoreFocusTopRef.current = null
+      if (openMenuRef.current === null && preservesInlineFocus(top)) {
+        const active = typeof document !== 'undefined' ? document.activeElement : null
+        preservedInlineFocusRef.current = getInlineFocusReturnTarget(active, lastNonMenuFocusRef.current)
+      } else if (openMenuRef.current !== top) {
+        preservedInlineFocusRef.current = null
+      }
+    }
     openMenuRef.current = top
     setOpenMenu(top)
   }
@@ -210,6 +241,7 @@ export function AppMenuBar({ className }: { className?: string }) {
     setMenu(wasOpen ? null : top)
   }
   const handleAction = (action: AppMenuEntryAction) => {
+    preservedInlineFocusRef.current = null
     setMenu(null)
     if (action === 'save-as') {
       invokeOfficeAction('saveAs', { source: 'menu' })
@@ -233,6 +265,7 @@ export function AppMenuBar({ className }: { className?: string }) {
     const nextTop = menus[nextIndex].top
     if (openAdjacent) {
       restoreFocusTopRef.current = null
+      preservedInlineFocusRef.current = null
       setMenu(nextTop)
     } else {
       triggerRefs.current[nextTop]?.focus()
@@ -293,7 +326,7 @@ export function AppMenuBar({ className }: { className?: string }) {
               type='button'
               className={triggerClass}
               data-testid={'app-menu-' + menu.top}
-              data-preserve-inline-focus={menu.top === 'edit' ? 'true' : undefined}
+              data-preserve-inline-focus={preservesInlineFocus(menu.top) ? 'true' : undefined}
               onPointerDown={(event) => handleTriggerPointerDown(menu.top, event)}
               onClick={(event) => handleTriggerClick(menu.top, event)}
               onPointerEnter={() => handlePointerEnter(menu.top)}
@@ -308,10 +341,24 @@ export function AppMenuBar({ className }: { className?: string }) {
               align='start'
               className={contentClass}
               data-testid={'app-menu-content-' + menu.top}
-              data-preserve-inline-focus={menu.top === 'edit' ? 'true' : undefined}
+              data-preserve-inline-focus={preservesInlineFocus(menu.top) ? 'true' : undefined}
               onKeyDown={(event) => handleContentKeyDown(menu.top, event)}
               onCloseAutoFocus={(event) => {
                 event.preventDefault()
+                if (openMenuRef.current === null && preservesInlineFocus(menu.top)) {
+                  const preservedTarget = preservedInlineFocusRef.current
+                  preservedInlineFocusRef.current = null
+                  const active = typeof document !== 'undefined' ? document.activeElement : null
+                  const canRestoreInlineFocus = !active
+                    || active === document.body
+                    || active === document.documentElement
+                    || isMenuElement(active)
+                  if (preservedTarget?.isConnected && canRestoreInlineFocus) {
+                    restoreFocusTopRef.current = null
+                    preservedTarget.focus()
+                    return
+                  }
+                }
                 if (openMenuRef.current === null && restoreFocusTopRef.current === menu.top) {
                   restoreFocusTopRef.current = null
                   triggerRefs.current[menu.top]?.focus()

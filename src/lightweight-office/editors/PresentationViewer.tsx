@@ -1,5 +1,10 @@
 import { usePresentationThumbnailResize } from './use-presentation-thumbnail-resize'
-import { PresentationInlineField, usePresentationInlineField } from './PresentationInlineField'
+import {
+  PresentationInlineField,
+  dispatchPresentationHistoryAction,
+  usePresentationInlineField,
+  type PendingPresentationHistoryAction,
+} from './PresentationInlineField'
 import { PresentationNotesPane, usePresentationNotes } from './PresentationNotesPane'
 import { desktopApi } from '@/platform'
 import { PptxViewer } from '@aiden0z/pptx-renderer'
@@ -174,6 +179,8 @@ export function PresentationViewer({
   }, [])
   const beforeSaveRef = useRef<(() => Promise<void>) | null>(null)
   const inlineCommitRef = useRef<(() => Promise<boolean>) | null>(null)
+  const inlineHasDraftRef = useRef<(() => boolean) | null>(null)
+  const pendingHistoryActionRef = useRef<PendingPresentationHistoryAction | null>(null)
   const readyViewerRef = useRef<PptxViewer | null>(null)
   const loadedRevisionRef = useRef(-1)
   const loadErrorRef = useRef(loadError)
@@ -246,41 +253,58 @@ export function PresentationViewer({
     }
   }, [])
 
+  const runHistoryAction = useCallback((action: 'undo' | 'redo') => (
+    dispatchPresentationHistoryAction(action, pendingHistoryActionRef, {
+      file,
+      getActiveFile: () => activeFileRef.current,
+      hasInlineDraft: () => inlineHasDraftRef.current?.() ?? false,
+      commitInline: inlineCommitRef.current,
+      undo,
+      redo,
+      onError: (failedAction, error) => {
+        console.error(`[PresentationViewer] Presentation ${failedAction} failed:`, error)
+        if (activeFileRef.current === file) {
+          setEditError(t('presentationViewer.editFailedGeneric'))
+        }
+      },
+    })
+  ), [file, redo, setEditError, t, undo])
+
   useEffect(() => {
     if (!onRegisterUndo) return
     const handleUndo = () => {
       const active = document.activeElement
+      const hasDraft = inlineHasDraftRef.current?.() ?? false
       if (
-        !file.canUndo || editDialogMode !== null || isPresentingRef.current || isEditableTarget(active)
+        (!hasDraft && !file.canUndo) || editDialogMode !== null || isPresentingRef.current || hasOpenModalDialog() || isEditableTarget(active)
         || (active instanceof Element
           && Boolean(active.closest('[role="dialog"][aria-modal="true"], [data-testid="terminal-view"], .xterm, .monaco-editor')))
       ) {
         return false
       }
-      void undo()
-      return true
+      return runHistoryAction('undo')
     }
     onRegisterUndo(handleUndo)
     return () => onRegisterUndo(null)
-  }, [editDialogMode, file, onRegisterUndo, undo])
+  }, [editDialogMode, file, onRegisterUndo, runHistoryAction])
 
   useEffect(() => {
     if (!onRegisterRedo) return
     const handleRedo = () => {
       const active = document.activeElement
+      const hasDraft = inlineHasDraftRef.current?.() ?? false
       if (
-        !file.canRedo || editDialogMode !== null || isPresentingRef.current || isEditableTarget(active)
+        (!hasDraft && !file.canRedo) || editDialogMode !== null || isPresentingRef.current || hasOpenModalDialog() || isEditableTarget(active)
         || (active instanceof Element
           && Boolean(active.closest('[role="dialog"][aria-modal="true"], [data-testid="terminal-view"], .xterm, .monaco-editor')))
       ) {
         return false
       }
-      void redo()
-      return true
+      return runHistoryAction('redo')
     }
     onRegisterRedo(handleRedo)
     return () => onRegisterRedo(null)
-  }, [editDialogMode, file, onRegisterRedo, redo])
+  }, [editDialogMode, file, onRegisterRedo, runHistoryAction])
 
   const flushBeforePrint = useCallback(async () => {
     const commitInline = inlineCommitRef.current
@@ -538,6 +562,7 @@ export function PresentationViewer({
 
   useEffect(() => {
     inlineCommitRef.current = inline.commit
+    inlineHasDraftRef.current = inline.hasDraft
     beforeSaveRef.current = async () => {
       const [inlineCommitted, notesCommitted] = await Promise.all([
         inline.commit(),
@@ -548,9 +573,10 @@ export function PresentationViewer({
     }
     return () => {
       inlineCommitRef.current = null
+      inlineHasDraftRef.current = null
       beforeSaveRef.current = null
     }
-  }, [inline.commit, notes.commit])
+  }, [inline.commit, inline.hasDraft, notes.commit])
 
   useEffect(
     () => registerDocumentDirtyProbe(filePath, () => inline.hasDraft() || notes.hasDraft()),

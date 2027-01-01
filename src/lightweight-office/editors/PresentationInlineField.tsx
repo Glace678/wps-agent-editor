@@ -152,7 +152,8 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, st
           close()
         }
         resolveCommit(ok)
-      } catch {
+      } catch (error) {
+        console.error('[PresentationViewer] Inline slide edit commit failed:', error)
         resolveCommit(false)
       } finally {
         if (inFlightCommitRef.current === entry) {
@@ -352,6 +353,62 @@ export function usePresentationInlineField({ viewer, viewerRef, slideHostRef, st
     }
   }
   return { editKey, text, metrics, saving, change, close, commit, hasDraft, onSlideHostMouseDown, suppressStageClickFocusRef }
+}
+
+export interface PresentationHistoryActionContext {
+  file: PresentationFileSession
+  getActiveFile: () => PresentationFileSession
+  hasInlineDraft: () => boolean
+  commitInline: (() => Promise<boolean>) | null
+  undo: () => Promise<boolean>
+  redo: () => Promise<boolean>
+  onError: (action: 'undo' | 'redo', error: unknown) => void
+}
+
+export interface PendingPresentationHistoryAction {
+  file: PresentationFileSession
+  promise: Promise<void>
+}
+
+export function dispatchPresentationHistoryAction(
+  action: 'undo' | 'redo',
+  pendingRef: { current: PendingPresentationHistoryAction | null },
+  context: PresentationHistoryActionContext,
+): boolean {
+  if (pendingRef.current?.file === context.file) {
+    return true
+  }
+  const targetFile = context.file
+  const hasDraft = context.hasInlineDraft()
+  const commitInline = context.commitInline
+  const task = (async () => {
+    if (hasDraft && commitInline) {
+      const committed = await commitInline()
+      if (!committed || context.getActiveFile() !== targetFile) {
+        return
+      }
+    }
+    if (context.getActiveFile() !== targetFile) {
+      return
+    }
+    if (action === 'undo') {
+      if (targetFile.canUndo) {
+        await context.undo()
+      }
+    } else if (targetFile.canRedo) {
+      await context.redo()
+    }
+  })()
+  const entry: PendingPresentationHistoryAction = { file: targetFile, promise: task }
+  pendingRef.current = entry
+  void task.catch((error) => {
+    context.onError(action, error)
+  }).finally(() => {
+    if (pendingRef.current === entry) {
+      pendingRef.current = null
+    }
+  })
+  return true
 }
 
 export function isMenuFocusTransition(relatedTarget: EventTarget | null): boolean {
