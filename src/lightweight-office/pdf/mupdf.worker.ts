@@ -1,4 +1,4 @@
-import { resolvePdfRenderScope, type PdfOpenResult, type PdfRenderScope, type PdfWorkerMemoryTelemetry, type PdfWorkerRequest, type PdfWorkerResponse } from './mupdf-protocol'
+import { PDF_RENDER_SCOPES, resolvePdfRenderScope, type PdfOpenResult, type PdfRenderCancelScope, type PdfRenderScope, type PdfWorkerMemoryTelemetry, type PdfWorkerRequest, type PdfWorkerResponse } from './mupdf-protocol'
 import { destroyObject } from './worker/handles'
 import { PdfFontLruCache } from './worker/font-cache'
 import { PdfWorkerError, emptyStore, getShrinkStoreCalls, getWasmMemoryBytes, initializeMuPdf, mupdf, requireAuthenticated, trimStore, type CachedMuPdfFont, type OpenDocumentState, type WorkerResult } from './mupdf-engine'
@@ -622,7 +622,7 @@ function recordLatestRenderEpoch(
 }
 
 function clearRenderEpochs(documentId?: string): void {
-  for (const scope of ['viewport', 'thumbnail', 'print'] as const) {
+  for (const scope of PDF_RENDER_SCOPES) {
     if (documentId === undefined || latestRenderEpochByScope[scope]?.documentId === documentId) {
       latestRenderEpochByScope[scope] = null
     }
@@ -669,14 +669,19 @@ function cancelQueuedRenders(
   documentId: string,
   keepPages?: readonly number[],
   minEpoch?: number,
-  scope: PdfRenderScope = 'viewport',
+  scope: PdfRenderCancelScope = 'viewport',
 ): void {
   const keepSet = keepPages !== undefined ? new Set(keepPages) : null
   const cancelAllInScope = keepSet === null && minEpoch === undefined
   for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
     const existing = pendingQueue[i]
-    if (existing.type !== 'render' || existing.documentId !== documentId) continue
-    if (resolvePdfRenderScope(existing) !== scope) continue
+    if (existing.type !== 'render' || existing.documentId !== documentId) {
+      continue
+    }
+    const existingScope = resolvePdfRenderScope(existing)
+    if (scope === 'all' ? existingScope === 'exempt' : existingScope !== scope) {
+      continue
+    }
     const outsideViewport = keepSet !== null && !keepSet.has(existing.pageIndex)
     const staleEpoch = minEpoch !== undefined
       && existing.epoch !== undefined
@@ -839,8 +844,14 @@ async function runNextStep(): Promise<void> {
 self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
   const request = event.data
   if (request.type === 'cancelRenders') {
-    const scope: PdfRenderScope = request.scope ?? 'viewport'
-    recordLatestRenderEpoch(scope, request.documentId, request.minEpoch)
+    const scope: PdfRenderCancelScope = request.scope ?? 'viewport'
+    if (scope === 'all') {
+      for (const namedScope of PDF_RENDER_SCOPES) {
+        recordLatestRenderEpoch(namedScope, request.documentId, request.minEpoch)
+      }
+    } else {
+      recordLatestRenderEpoch(scope, request.documentId, request.minEpoch)
+    }
     cancelQueuedRenders(request.documentId, request.keepPages, request.minEpoch, scope)
     return
   }
