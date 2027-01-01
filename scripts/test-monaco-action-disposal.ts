@@ -42,11 +42,15 @@ const mockMonacoModule = {
     typescriptDefaults: {
       getCompilerOptions: () => ({}),
       setCompilerOptions: () => {},
+      getDiagnosticsOptions: () => ({ noSemanticValidation: false, noSyntaxValidation: false }),
+      setDiagnosticsOptions: () => {},
       setEagerModelSync: () => {},
     },
     javascriptDefaults: {
       getCompilerOptions: () => ({}),
       setCompilerOptions: () => {},
+      getDiagnosticsOptions: () => ({ noSemanticValidation: true, noSyntaxValidation: false }),
+      setDiagnosticsOptions: () => {},
       setEagerModelSync: () => {},
     },
   },
