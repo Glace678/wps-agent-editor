@@ -110,6 +110,19 @@ export function usePresentationFileActions({
     invalidatePreparedFileCache(path)
   }, [])
 
+  const reloadPresentation = useCallback(async (path: string) => {
+    invalidatePreparedFileCache(path)
+    const statPromise = readFileBaselineStat(path, (p) => desktopApi.files.stat(p))
+    const { buffer } = await readPresentationBuffer(path, { clone: true })
+    const baselineStat = await statPromise
+    return { bytes: buffer, baselineStat }
+  }, [])
+
+  const handleReloaded = useCallback(() => {
+    contentChanged()
+    onSaveSuccess?.()
+  }, [contentChanged, onSaveSuccess])
+
   const save = useCallback(async () => {
     setEditError('')
     try {
@@ -119,24 +132,17 @@ export function usePresentationFileActions({
         writeAndInvalidate,
         (target) => {
           onSaveSuccess?.(target)
-          if (!isSamePath(target, file.path)) setCurrentFile(target)
+          if (!isSamePath(target, file.path)) {
+            setCurrentFile(target)
+          }
         },
         {
           stat: (path) => desktopApi.files.stat(path),
           confirm: (message) => confirmDialog(message),
           conflictMessage: t('appShell.externalSaveConflict'),
           selectSaveAsTarget: (suggestedPath) => promptSaveAsTarget(suggestedPath, file.path),
-          reload: async (path) => {
-            invalidatePreparedFileCache(path)
-            const statPromise = readFileBaselineStat(path, (p) => desktopApi.files.stat(p))
-            const { buffer } = await readPresentationBuffer(path, { clone: true })
-            const baselineStat = await statPromise
-            return { bytes: buffer, baselineStat }
-          },
-          onReloaded: () => {
-            contentChanged()
-            onSaveSuccess?.()
-          },
+          reload: reloadPresentation,
+          onReloaded: handleReloaded,
         },
       )
       if (!savedPath) {
@@ -154,23 +160,34 @@ export function usePresentationFileActions({
       }
       throw error
     }
-  }, [beforeSaveRef, contentChanged, describeSaveError, file, onSaveSuccess, selectSaveTarget, setCurrentFile, t, writeAndInvalidate])
+  }, [beforeSaveRef, describeSaveError, file, handleReloaded, onSaveSuccess, reloadPresentation, selectSaveTarget, setCurrentFile, t, writeAndInvalidate])
 
   const saveAs = useCallback(async () => {
     setEditError('')
     try {
       await beforeSaveRef?.current?.()
-      await file.save(
+      const savedPath = await file.save(
         (suggestedPath) => promptSaveAsTarget(suggestedPath, file.path),
         writeAndInvalidate,
         (target) => {
           onSaveSuccess?.(target)
-          if (!isSamePath(target, file.path)) setCurrentFile(target)
+          if (!isSamePath(target, file.path)) {
+            setCurrentFile(target)
+          }
         },
         {
           stat: (path) => desktopApi.files.stat(path),
+          reload: reloadPresentation,
+          onReloaded: handleReloaded,
         },
       )
+      if (!savedPath) {
+        throw new AppError({
+          code: 'cancelled',
+          message: t('errors.cancelled'),
+          messageKey: 'errors.cancelled',
+        })
+      }
     } catch (error) {
       const appError = AppError.from(error)
       if (appError.code !== 'cancelled') {
@@ -179,7 +196,7 @@ export function usePresentationFileActions({
       }
       throw error
     }
-  }, [beforeSaveRef, describeSaveError, file, onSaveSuccess, setCurrentFile, writeAndInvalidate])
+  }, [beforeSaveRef, describeSaveError, file, handleReloaded, onSaveSuccess, reloadPresentation, setCurrentFile, t, writeAndInvalidate])
 
   useEffect(() => {
     onRegisterSave?.(save)
