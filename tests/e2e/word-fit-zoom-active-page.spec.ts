@@ -134,23 +134,34 @@ test('fit zoom measures active visible page in mixed portrait and landscape DOCX
     await page.screenshot({ path: `${process.env.WAE_FIT_ZOOM_CAPTURE_DIR}/fit-zoom-portrait-page1.png` })
   }
 
-  // Close zoom popup and reset to 100%, then scroll to landscape page 2.
+  // Close zoom popup and reset to 100%, wait for Escape focus restoration and
+  // SuperDoc's async SelectionSyncCoordinator scroll-to-selection to settle,
+  // then scroll to landscape page 2 and confirm it remains centered in view.
   await page.getByTestId('word-zoom-option-100').click()
   await expect.poll(readZoomPercent, { timeout: 10_000 }).toBe(100)
   await page.keyboard.press('Escape')
+  await expect(page.getByTestId('word-zoom-popup')).toBeHidden()
+  await page.waitForFunction(() => Boolean(document.activeElement?.closest('.ProseMirror')))
+  await page.waitForTimeout(200)
 
-  await page.evaluate(() => {
-    const scroller =
-      document.querySelector<HTMLElement>('.super-editor-container.contained') ??
-      document.querySelector<HTMLElement>('.superdoc__sub-document')
-    const page2 = document.querySelectorAll<HTMLElement>('.superdoc-page')[1]
-    if (!scroller || !page2) return
-    const scrollerRect = scroller.getBoundingClientRect()
-    const page2Rect = page2.getBoundingClientRect()
-    const page2CenterOffset = (page2Rect.top + page2Rect.bottom) / 2 - (scrollerRect.top + scrollerRect.bottom) / 2
-    scroller.scrollTop += page2CenterOffset
-  })
-  await page.waitForTimeout(250)
+  await expect.poll(async () => {
+    return page.evaluate(() => {
+      const scroller =
+        document.querySelector<HTMLElement>('.super-editor-container.contained') ??
+        document.querySelector<HTMLElement>('.superdoc__sub-document')
+      const page2 = document.querySelectorAll<HTMLElement>('.superdoc-page')[1]
+      if (!scroller || !page2) return false
+      const scrollerRect = scroller.getBoundingClientRect()
+      const page2Rect = page2.getBoundingClientRect()
+      const viewportCenterY = (scrollerRect.top + scrollerRect.bottom) / 2
+      if (page2Rect.top <= viewportCenterY && page2Rect.bottom >= viewportCenterY) {
+        return true
+      }
+      const page2CenterOffset = (page2Rect.top + page2Rect.bottom) / 2 - viewportCenterY
+      scroller.scrollTop += page2CenterOffset
+      return false
+    })
+  }, { timeout: 5_000, intervals: [150, 200, 250] }).toBe(true)
 
   // Click fit page-width while viewing landscape page 2: must fit the wider landscape page without overflow.
   await zoomTrigger.click()
