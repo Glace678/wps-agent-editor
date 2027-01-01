@@ -534,6 +534,43 @@ function testNotepadHistoryDeltaAndAggregateCap(): void {
   }
   assert.equal(history.move(1), undefined)
 
+  // Regression: initial record (position < 0) followed by edit within 200ms must push a delta and be undoable.
+  const freshHistory = new NotepadHistory(100_000, 600)
+  freshHistory.record('initial', 0, 0, 1000)
+  assert.equal(freshHistory.canUndo, false)
+  freshHistory.record('initial+edit', 12, 12, 1200)
+  assert.equal(freshHistory.canUndo, true)
+  assert.equal(freshHistory.snapshot.deltas.length, 1)
+  assert.equal(freshHistory.move(-1)?.text, 'initial')
+  assert.equal(freshHistory.canUndo, false)
+
+  // Regression: after characterBudget eviction + undo to position === 0, editing within 200ms must still be undoable.
+  const evictionHistory = new NotepadHistory(10, 600)
+  evictionHistory.reset('base')
+  evictionHistory.record('base-123456', 11, 11, 1000) // delta = 7 chars (<= 10)
+  evictionHistory.record('base-123456-7890', 16, 16, 2000) // delta = 5 chars, total = 12 > 10 -> evicts first delta, baseMeta.at = 1000
+  assert.equal(evictionHistory.snapshot.deltas.length, 1)
+  assert.equal(evictionHistory.move(-1)?.text, 'base-123456')
+  assert.equal(evictionHistory.snapshot.position, 0)
+  assert.equal(evictionHistory.canUndo, false)
+  evictionHistory.record('base-123456-after', 17, 17, 1200) // 200ms after evicted baseMeta.at (1000)
+  assert.equal(evictionHistory.canUndo, true)
+  assert.equal(evictionHistory.snapshot.deltas.length, 1)
+  assert.equal(evictionHistory.move(-1)?.text, 'base-123456')
+
+  // Regression: normal consecutive typing within 600ms still coalesces into one undo step,
+  // while a paste with breakCoalesce: true 300ms after typing forms an independent undo step.
+  const pasteHistory = new NotepadHistory(100_000, 600)
+  pasteHistory.reset('start')
+  pasteHistory.record('start a', 7, 7, 1000)
+  pasteHistory.record('start ab', 8, 8, 1200) // coalesced into typing step
+  assert.equal(pasteHistory.snapshot.deltas.length, 1)
+  pasteHistory.record('start ab[PASTED]', 16, 16, 1500, { breakCoalesce: true }) // 300ms later, independent step
+  assert.equal(pasteHistory.snapshot.deltas.length, 2)
+  assert.equal(pasteHistory.move(-1)?.text, 'start ab')
+  assert.equal(pasteHistory.move(-1)?.text, 'start')
+  assert.equal(pasteHistory.move(-1), undefined)
+
   // Multi-tab parking and large-file delta memory reduction.
   const largeBase = '0123456789'.repeat(50_000) // 500,000 chars
   const tabHistory = new NotepadHistory()
