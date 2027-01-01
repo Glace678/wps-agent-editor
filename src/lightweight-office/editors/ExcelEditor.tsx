@@ -69,6 +69,7 @@ import {
   createExcelHiddenEvictionController,
   getCappedExcelDevicePixelRatio,
   releaseExcelCanvases,
+  retainExcelEditorMeasureTextSession,
 } from '../utils/excel-viewport-lifecycle'
 import { clearExcelPickerWidthCache } from '../utils/excel-picker-width'
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
@@ -1877,6 +1878,8 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
       releaseExcelCanvases(shell)
     }
   }, [filePath, reloadToken, workbookLanguage, sheets])
+
+  useEffect(() => retainExcelEditorMeasureTextSession(clearMeasureTextCache), [])
 
   useEffect(() => {
     const shell = shellRef.current
