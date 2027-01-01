@@ -9490,6 +9490,293 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyNew07MonacoRollbackAndSavedVersionAnchoring(): Promise<void> {
+  const createMonacoHarness = (initialValue: string) => {
+    type StackEntry = { id: number; before: string; after: string; beforeVer: number; afterVer: number }
+    let nextId = 1
+    let versionId = 1
+    let value = initialValue
+    let cursor = { lineNumber: 1, column: 1 }
+    let past: StackEntry[] = []
+    let future: StackEntry[] = []
+    let openElement = false
+    let undoCalls = 0
+    const sources: string[] = []
+    let onAfterEdit: ((source: string, nextValue: string) => void) | null = null
+    let onBeforeEdit: ((source: string) => void) | null = null
+
+    const lines = () => value.split('\n')
+    const offsetOf = (line: number, col: number) => {
+      const arr = lines()
+      let off = 0
+      for (let i = 0; i < line - 1; i++) off += arr[i].length + 1
+      return off + (col - 1)
+    }
+
+    const adapter: CodeEditorAdapter & {
+      redo: () => void
+      getStacks: () => { past: number; future: number }
+      getUndoCalls: () => number
+      getSources: () => string[]
+      setOnBeforeEdit: (fn: ((source: string) => void) | null) => void
+      setOnAfterEdit: (fn: ((source: string, nextValue: string) => void) | null) => void
+    } = {
+      getValue: () => value,
+      getPosition: () => cursor,
+      getLineCount: () => lines().length,
+      getLineMaxColumn: (ln) => (lines()[ln - 1]?.length ?? 0) + 1,
+      pushUndoStop: () => {
+        openElement = false
+      },
+      getAlternativeVersionId: () => versionId,
+      captureHistorySnapshot: () => ({
+        ids: [...past.map((e) => e.id), ...future.slice().reverse().map((e) => e.id)],
+      }),
+      truncateRedoToSnapshot: (snapshot) => {
+        const snap = snapshot as { ids?: number[] } | null
+        if (!snap || !Array.isArray(snap.ids)) return false
+        const allowed = new Set(snap.ids)
+        future = future.filter((entry) => allowed.has(entry.id))
+        return true
+      },
+      executeEdits: (source, edits) => {
+        onBeforeEdit?.(source)
+        sources.push(source)
+        const before = value
+        const beforeVer = versionId
+        let next = value
+        for (const e of edits) {
+          const start = offsetOf(e.range.startLineNumber, e.range.startColumn)
+          const end = offsetOf(e.range.endLineNumber, e.range.endColumn)
+          next = next.slice(0, start) + e.text + next.slice(end)
+        }
+        value = next
+        versionId += 1
+        future = []
+        if (openElement && past.length > 0) {
+          past[past.length - 1].after = value
+          past[past.length - 1].afterVer = versionId
+        } else {
+          past.push({ id: nextId++, before, after: value, beforeVer, afterVer: versionId })
+          openElement = true
+        }
+        onAfterEdit?.(source, value)
+      },
+      undo: () => {
+        undoCalls += 1
+        openElement = false
+        const entry = past.pop()
+        if (!entry) return
+        value = entry.before
+        versionId = entry.beforeVer
+        future.push(entry)
+      },
+      redo: () => {
+        openElement = false
+        const entry = future.pop()
+        if (!entry) return
+        value = entry.after
+        versionId = entry.afterVer
+        past.push(entry)
+      },
+      setPosition: (pos) => { cursor = { ...pos } },
+      revealPositionInCenter: () => {},
+      getStacks: () => ({ past: past.length, future: future.length }),
+      getUndoCalls: () => undoCalls,
+      getSources: () => [...sources],
+      setOnBeforeEdit: (fn) => { onBeforeEdit = fn },
+      setOnAfterEdit: (fn) => { onAfterEdit = fn },
+    }
+
+    return adapter
+  }
+
+  // 1. NEW-07a: Net-zero failed batch (alpha -> beta -> alpha, then Step 3 fails)
+  // must still clean Monaco Undo/Redo history so Ctrl+Z never revives "beta".
+  {
+    const monaco = createMonacoHarness('INITIAL')
+    documentBridge.setPlainText('INITIAL', 'new-07-net-zero.ts', 'system')
+    documentBridge.setCodeEditor(monaco, 'new-07-net-zero.ts')
+
+    const b1 = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ tool: 'replace_text', args: { search: 'INITIAL', replace: 'alpha' } }],
+    }) as { success: boolean }
+    assert.equal(b1.success, true)
+    assert.equal(monaco.getValue(), 'alpha')
+    const versionAfterB1 = monaco.getAlternativeVersionId!()
+    assert.deepEqual(monaco.getStacks(), { past: 1, future: 0 })
+
+    // Force separate undo stops between sub-steps (like multi-step Monaco edits)
+    // and mutate alpha -> beta -> alpha before failing on Step 3.
+    const origExecuteEdits = monaco.executeEdits
+    monaco.executeEdits = (source, edits) => {
+      monaco.pushUndoStop!()
+      origExecuteEdits(source, edits)
+    }
+
+    const b2 = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'alpha', replace: 'beta' } },
+        { tool: 'replace_text', args: { search: 'beta', replace: 'alpha' } },
+        { tool: 'replace_text', args: { search: 'NON_EXISTENT_NEEDLE', replace: 'gamma' } },
+      ],
+    }) as { success: boolean; rolledBack?: boolean; changed?: boolean }
+    assert.equal(b2.success, false)
+    assert.equal(b2.rolledBack, true)
+    assert.equal(b2.changed, false)
+    assert.equal(monaco.getValue(), 'alpha')
+    assert.equal(monaco.getAlternativeVersionId!(), versionAfterB1)
+    assert.deepEqual(monaco.getStacks(), { past: 1, future: 0 }, 'net-zero failed batch must truncate undo/redo history')
+    assert.equal(monaco.getSources().includes('agent-rollback'), false)
+
+    // Redo must be a no-op and Ctrl+Z must go straight to INITIAL (never revive beta).
+    monaco.redo()
+    assert.equal(monaco.getValue(), 'alpha')
+    monaco.undo!()
+    assert.equal(monaco.getValue(), 'INITIAL')
+    documentBridge.clear()
+  }
+
+  // 2. NEW-07b: Step 0 throws after mutating model -> must roll back DIRTY_STEP0 cleanly;
+  // if Step 0 throws before mutating, undo() must not be called;
+  // if rollback fails after Step 0 mutation, changed must be true and revision must increment.
+  {
+    // 2a: Step 0 mutates to DIRTY_STEP0 then throws -> auto-rollback restores CLEAN_CODE.
+    const monaco = createMonacoHarness('CLEAN_CODE')
+    documentBridge.setPlainText('CLEAN_CODE', 'new-07-step0-throw.ts', 'system')
+    documentBridge.setCodeEditor(monaco, 'new-07-step0-throw.ts')
+    const revBefore = documentBridge.getState().revision
+    let threwOnce = false
+    monaco.setOnAfterEdit((source) => {
+      if (!threwOnce && source !== 'agent-rollback') {
+        threwOnce = true
+        throw new Error('STEP0_POST_EDIT_CRASH')
+      }
+    })
+
+    const res = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ tool: 'replace_text', args: { search: 'CLEAN_CODE', replace: 'DIRTY_STEP0' } }],
+    }) as { success: boolean; rolledBack?: boolean; changed?: boolean; failedIndex?: number; error?: string; revision?: number }
+    assert.equal(res.success, false)
+    assert.equal(res.failedIndex, 0)
+    assert.match(res.error ?? '', /STEP0_POST_EDIT_CRASH/)
+    assert.equal(res.rolledBack, true)
+    assert.equal(res.changed, false)
+    assert.equal(res.revision, revBefore)
+    assert.equal(monaco.getValue(), 'CLEAN_CODE', 'Step 0 throw must not leave DIRTY_STEP0')
+    assert.deepEqual(monaco.getStacks(), { past: 0, future: 0 })
+    documentBridge.clear()
+  }
+
+  {
+    // 2b: Step 0 throws BEFORE executeEdits mutates the model -> zero spurious undo() calls.
+    const monaco = createMonacoHarness('UNTOUCHED')
+    documentBridge.setPlainText('UNTOUCHED', 'new-07-step0-pre-throw.ts', 'system')
+    documentBridge.setCodeEditor(monaco, 'new-07-step0-pre-throw.ts')
+    monaco.setOnBeforeEdit(() => {
+      throw new Error('STEP0_PRE_EDIT_CRASH')
+    })
+
+    const res = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ tool: 'replace_text', args: { search: 'UNTOUCHED', replace: 'NEVER_APPLIED' } }],
+    }) as { success: boolean; rolledBack?: boolean; changed?: boolean; failedIndex?: number }
+    assert.equal(res.success, false)
+    assert.equal(res.failedIndex, 0)
+    assert.equal(monaco.getValue(), 'UNTOUCHED')
+    assert.equal(monaco.getUndoCalls(), 0, 'pre-mutation Step 0 throw must not trigger redundant undo()')
+    documentBridge.clear()
+  }
+
+  {
+    // 2c: Step 0 mutates to DIRTY_STEP0 then throws, and rollback fails (adapter swapped on same file)
+    // -> must report changed: true, rolledBack: false, and increment revision.
+    const monaco = createMonacoHarness('CLEAN_CODE')
+    const replacementAdapter = createMonacoHarness('CLEAN_CODE')
+    documentBridge.setPlainText('CLEAN_CODE', 'new-07-step0-no-rollback.ts', 'system')
+    documentBridge.setCodeEditor(monaco, 'new-07-step0-no-rollback.ts')
+    const revBefore = documentBridge.getState().revision
+    monaco.setOnAfterEdit(() => {
+      documentBridge.setCodeEditor(replacementAdapter, 'new-07-step0-no-rollback.ts')
+      throw new Error('STEP0_CRASH_WITH_SWAPPED_EDITOR')
+    })
+
+    const res = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ tool: 'replace_text', args: { search: 'CLEAN_CODE', replace: 'DIRTY_STEP0' } }],
+    }) as { success: boolean; rolledBack?: boolean; changed?: boolean; revision?: number }
+    assert.equal(res.success, false)
+    assert.equal(res.rolledBack, false)
+    assert.equal(res.changed, true, 'unrolled-back Step 0 mutation must report changed: true')
+    assert.equal(res.revision, revBefore + 1, 'unrolled-back Step 0 mutation must increment revision')
+    documentBridge.clear()
+  }
+
+  // 3. NEW-07c: Concurrent save + AI forward rollback that restores identical savedValue
+  // while advancing alternativeVersionId must anchor savedAlternativeVersionIdRef to live
+  // readMonacoAlternativeVersionId(model), so subsequent edit + undo clears dirty back to false.
+  {
+    const codeEditorSrc = readFileSync(
+      resolve(process.cwd(), 'src/lightweight-office/editors/CodeEditor.tsx'),
+      'utf8',
+    )
+    const liveAnchorMatches = codeEditorSrc.match(
+      /savedAlternativeVersionIdRef\.current\s*=\s*readMonacoAlternativeVersionId\(model\)\s*\?\?\s*savedVersionId/g,
+    )
+    assert.ok(
+      liveAnchorMatches && liveAnchorMatches.length >= 3,
+      'CodeEditor.tsx saveCurrent and saveAsCurrent must anchor savedAlternativeVersionIdRef to live readMonacoAlternativeVersionId(model)',
+    )
+
+    // Simulate the exact lifecycle:
+    // Save starts at version 1 ("SAVED_TEXT"), concurrent forward-edit rollback advances
+    // alternativeVersionId to 3 while restoring "SAVED_TEXT", save completes and anchors
+    // savedAlternativeVersionId to live version (3), then user edits (version 4 -> dirty=true)
+    // and presses Ctrl+Z (version 3 -> dirty=false).
+    const monaco = createMonacoHarness('SAVED_TEXT')
+    const savedValue = monaco.getValue()
+    const preSaveVersionId = monaco.getAlternativeVersionId!()
+    assert.equal(preSaveVersionId, 1)
+
+    // Concurrent AI batch mutates then falls back to forward edit restoring SAVED_TEXT
+    monaco.pushUndoStop!()
+    monaco.executeEdits('agent', [{
+      range: { startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 'SAVED_TEXT'.length + 1 },
+      text: 'TEMP_MUTATION',
+    }])
+    monaco.pushUndoStop!()
+    monaco.executeEdits('agent-rollback', [{
+      range: { startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 'TEMP_MUTATION'.length + 1 },
+      text: 'SAVED_TEXT',
+    }])
+    assert.equal(monaco.getValue(), savedValue)
+    assert.notEqual(monaco.getAlternativeVersionId!(), preSaveVersionId)
+
+    // Save completes: anchor to live alternativeVersionId because model.getValue() === savedValue
+    const anchoredSavedVersionId = monaco.getValue() === savedValue
+      ? monaco.getAlternativeVersionId!()
+      : preSaveVersionId
+    const computeDirty = () => monaco.getAlternativeVersionId!() !== anchoredSavedVersionId
+    assert.equal(computeDirty(), false)
+
+    // User makes a new edit -> dirty becomes true
+    monaco.pushUndoStop!()
+    monaco.executeEdits('user', [{
+      range: { startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 'SAVED_TEXT'.length + 1 },
+      text: 'USER_EDIT',
+    }])
+    assert.equal(computeDirty(), true)
+
+    // User presses Ctrl+Z back to SAVED_TEXT -> dirty returns to false
+    monaco.undo!()
+    assert.equal(monaco.getValue(), 'SAVED_TEXT')
+    assert.equal(computeDirty(), false, 'undoing back to saved text after concurrent forward rollback must clear dirty')
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9813,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyNew07MonacoRollbackAndSavedVersionAnchoring()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
