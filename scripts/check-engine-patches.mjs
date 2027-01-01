@@ -108,7 +108,8 @@ for (const file of [
       && source.includes('localColorMapOverride')
       && /\.slide\.colorMapOverride\.has\(/.test(source)
       && source.includes('layoutThemes')
-      && source.includes('slideThemes'),
+      && source.includes('slideThemes')
+      && source.includes('BODY_FAMILY_PLACEHOLDER_TYPES'),
     `pptx-renderer patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
