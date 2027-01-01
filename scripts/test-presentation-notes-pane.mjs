@@ -235,7 +235,148 @@ async function main() {
       'collapse button must hide notes pane',
     )
 
-    // 5. Source wiring checks for no-flicker updateNotes, beforeSaveRef, dirty probe, and keyboard guard.
+    // 5. Revision isolation: deleting slide 0 within the 600ms debounce window must not overwrite shifted slide 0.
+    const opsBeforeDelete = executedOps.length
+    await harness.act(async () => {
+      harness.getNotes().setShowNotes(true)
+    })
+    await harness.render({ ...baseProps, currentSlide: 0, contentRevision: 0, slideCount: 2 })
+    await flushMicrotasks(harness.act)
+
+    slideNotesMap.set(0, 'Slide 0 before delete')
+    slideNotesMap.set(1, 'Slide 1 untouched notes')
+    await harness.render({ ...baseProps, currentSlide: 0, contentRevision: 1, slideCount: 2 })
+    await flushMicrotasks(harness.act)
+    assert.equal(
+      document.querySelector('[data-testid="presentation-notes-textarea"]').value,
+      'Slide 0 before delete',
+    )
+
+    await harness.act(async () => {
+      harness.getNotes().onNotesChange('Stale draft from deleted slide 0')
+    })
+    assert.equal(harness.getNotes().hasDraft(), true)
+
+    // Simulate deleteSlide: slide 1 shifts to index 0 and contentRevision increments while currentSlide stays 0.
+    slideNotesMap.set(0, 'Slide 1 untouched notes')
+    slideNotesMap.delete(1)
+    const opsAtDelete = executedOps.length
+    await harness.render({ ...baseProps, currentSlide: 0, contentRevision: 2, slideCount: 1 })
+    await flushMicrotasks(harness.act)
+
+    // Wait past the 600ms debounce window to confirm no stale timer fires.
+    await harness.act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 700))
+    })
+    assert.equal(
+      executedOps.length,
+      opsAtDelete,
+      'contentRevision change must cancel pending debounce and never overwrite shifted slide 0',
+    )
+    assert.equal(slideNotesMap.get(0), 'Slide 1 untouched notes')
+    assert.equal(
+      document.querySelector('[data-testid="presentation-notes-textarea"]').value,
+      'Slide 1 untouched notes',
+    )
+    assert.equal(harness.getNotes().hasDraft(), false)
+    assert.equal(opsBeforeDelete <= opsAtDelete, true)
+
+    await harness.unmount()
+    file.close()
+
+    // 6. Concurrent onNotesBlur + slide switch must issue exactly 1 updateNotes and 1 undo snapshot.
+    const undoFile = new PresentationFileSession('/tmp/speaker-notes-undo-test.pptx')
+    undoFile.open()
+    const initialBytes = new Uint8Array([10, 20, 30]).buffer
+    undoFile.bytes = initialBytes
+    const undoNotesMap = new Map([
+      [0, 'Slide 0 initial'],
+      [1, 'Slide 1 initial'],
+    ])
+    const undoOps = []
+    let failNextNotesUpdate = false
+    const undoExecute = async (operation) => {
+      undoOps.push(operation)
+      if (operation.type === 'updateNotes' && failNextNotesUpdate) {
+        return null
+      }
+      return undoFile.edit(operation, async (request) => {
+        await new Promise((resolve) => setTimeout(resolve, 15))
+        if (request.operation.type === 'updateNotes') {
+          undoNotesMap.set(request.operation.slideIndex, request.operation.notes)
+        }
+        return {
+          data: new Uint8Array([40, 50, 60]),
+          slideCount: 2,
+          currentSlideIndex: request.operation.slideIndex ?? 0,
+          converter: 'powerpoint',
+          normalizedWmfCount: 0,
+        }
+      }, () => {}, () => {})
+    }
+    const undoProps = {
+      file: undoFile,
+      viewerReady: true,
+      contentRevision: 0,
+      currentSlide: 0,
+      slideCount: 2,
+      loading: false,
+      isPresenting: false,
+      inspectSlide: async (slideIndex) => ({
+        title: `T${slideIndex}`,
+        body: `B${slideIndex}`,
+        notes: undoNotesMap.get(slideIndex) ?? '',
+      }),
+      executeEditOperation: undoExecute,
+    }
+    const undoHarness = await mountHarness(undoProps)
+    await flushMicrotasks(undoHarness.act)
+    await undoHarness.act(async () => {
+      undoHarness.getNotes().setShowNotes(true)
+    })
+
+    await undoHarness.act(async () => {
+      undoHarness.getNotes().onNotesChange('Slide 0 edited once')
+    })
+    // Trigger blur commit and slide switch concurrently while updateNotes is in flight.
+    await undoHarness.act(async () => {
+      undoHarness.getNotes().onNotesBlur()
+    })
+    await undoHarness.render({ ...undoProps, currentSlide: 1 })
+    await undoHarness.act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    })
+
+    const updateNotesCount = undoOps.filter((op) => op.type === 'updateNotes').length
+    assert.equal(
+      updateNotesCount,
+      1,
+      'concurrent onNotesBlur and currentSlide switch must deduplicate to a single updateNotes call',
+    )
+    assert.equal(undoFile.canUndo, true)
+    const undone = await undoFile.undo()
+    assert.ok(undone, 'single undo must revert the notes edit')
+    assert.equal(undoFile.canUndo, false, 'single undo must empty history (no duplicate snapshot)')
+
+    // 7. Failed updateNotes commit must return false and retain the draft.
+    await undoHarness.render({ ...undoProps, currentSlide: 1, contentRevision: 1 })
+    await flushMicrotasks(undoHarness.act)
+    failNextNotesUpdate = true
+    await undoHarness.act(async () => {
+      undoHarness.getNotes().onNotesChange('Unsaved draft on failure')
+    })
+    let failedCommitResult = true
+    await undoHarness.act(async () => {
+      failedCommitResult = await undoHarness.getNotes().commit()
+    })
+    assert.equal(failedCommitResult, false, 'commit() must return false when updateNotes fails')
+    assert.equal(undoHarness.getNotes().hasDraft(), true, 'failed draft must be retained')
+    assert.equal(undoHarness.getNotes().notesText, 'Unsaved draft on failure')
+
+    await undoHarness.unmount()
+    undoFile.close()
+
+    // 8. Source wiring checks for no-flicker updateNotes, beforeSaveRef, dirty probe, structural flush, and keyboard guard.
     const fileActionsSrc = fs.readFileSync(
       path.join(rootDir, 'src/lightweight-office/editors/use-presentation-file-actions.ts'),
       'utf8',
@@ -264,9 +405,40 @@ async function main() {
       /isEditableTarget\(event\.target\)/,
       'PresentationViewer must guard keyboard shortcuts with isEditableTarget',
     )
+    assert.match(
+      viewerSrc,
+      /const commitPendingEdits = useCallback\(async \(\): Promise<boolean> => \{[\s\S]*?await inline\.commit\(\)[\s\S]*?notes\.commit\(\)/,
+      'PresentationViewer must define commitPendingEdits flushing both inline and notes',
+    )
+    for (const handlerName of [
+      'moveSlide',
+      'addSlide',
+      'openSlideTextEditor',
+      'openOutlineImporter',
+      'reuseSlides',
+      'duplicateSlide',
+      'deleteSlide',
+    ]) {
+      const idx = viewerSrc.indexOf(`const ${handlerName} = useCallback`)
+      assert.ok(idx > 0, `PresentationViewer must define ${handlerName}`)
+      const snippet = viewerSrc.slice(idx, idx + 520)
+      assert.match(
+        snippet,
+        /await commitPendingEdits\(\)/,
+        `${handlerName} must flush pending inline and notes edits via commitPendingEdits()`,
+      )
+    }
+    for (const testId of ['presentation-move-slide-up', 'presentation-move-slide-down']) {
+      const idx = viewerSrc.indexOf(`data-testid="${testId}"`)
+      assert.ok(idx > 0, `PresentationViewer must render ${testId}`)
+      const snippet = viewerSrc.slice(idx, idx + 220)
+      assert.match(
+        snippet,
+        /if\s*\(\s*inline\.hasDraft\(\)\s*\|\|\s*notes\.hasDraft\(\)\s*\)\s*event\.preventDefault\(\)/,
+        `${testId} must prevent blur swallow when notes has a draft`,
+      )
+    }
 
-    await harness.unmount()
-    file.close()
     console.log('presentation notes pane: ok')
   } finally {
     cleanup()

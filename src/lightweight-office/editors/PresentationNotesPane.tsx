@@ -138,6 +138,8 @@ export function usePresentationNotes({
   activeFileRef.current = file
   const activeSlideRef = useRef(currentSlide)
   activeSlideRef.current = currentSlide
+  const contentRevisionRef = useRef(contentRevision)
+  contentRevisionRef.current = contentRevision
 
   const loadedSlideRef = useRef<number | null>(null)
   const committedTextRef = useRef('')
@@ -146,7 +148,13 @@ export function usePresentationNotes({
   const inspectTokenRef = useRef(0)
   const notesCacheRef = useRef<Map<number, string>>(new Map())
   const dirtyDraftsRef = useRef<Map<number, { text: string; baseline: string }>>(new Map())
-  const inFlightCommitRef = useRef<{ file: PresentationFileSession; promise: Promise<boolean> } | null>(null)
+  const inFlightCommitRef = useRef<{
+    file: PresentationFileSession
+    slideIndex: number
+    text: string
+    revision: number
+    promise: Promise<boolean>
+  } | null>(null)
 
   const clearDebounce = useCallback(() => {
     if (debounceTimerRef.current !== null) {
@@ -162,14 +170,39 @@ export function usePresentationNotes({
   ): Promise<boolean> => {
     if (text === baseline) return true
     const targetFile = file
-    const previousInFlight = inFlightCommitRef.current
-    if (previousInFlight && previousInFlight.file === targetFile) {
+    const targetRevision = contentRevisionRef.current
+
+    while (true) {
+      const previousInFlight = inFlightCommitRef.current
+      if (!previousInFlight || previousInFlight.file !== targetFile) break
+      if (
+        previousInFlight.slideIndex === slideIndex
+        && previousInFlight.text === text
+        && previousInFlight.revision === targetRevision
+      ) {
+        return previousInFlight.promise
+      }
       await previousInFlight.promise
+      if (activeFileRef.current !== targetFile || contentRevisionRef.current !== targetRevision) {
+        return true
+      }
+    }
+
+    if (activeFileRef.current !== targetFile || contentRevisionRef.current !== targetRevision) {
+      return true
+    }
+
+    const pendingDraft = dirtyDraftsRef.current.get(slideIndex)
+    if (!pendingDraft && notesCacheRef.current.get(slideIndex) === text) {
+      return true
+    }
+    if (pendingDraft && pendingDraft.text !== text) {
+      return true
     }
 
     let resolveCommit!: (ok: boolean) => void
     const promise = new Promise<boolean>((resolve) => { resolveCommit = resolve })
-    const entry = { file: targetFile, promise }
+    const entry = { file: targetFile, slideIndex, text, revision: targetRevision, promise }
     inFlightCommitRef.current = entry
     if (activeFileRef.current === targetFile) {
       setNotesSaving(true)
@@ -183,7 +216,7 @@ export function usePresentationNotes({
           notes: text,
         })
         const ok = Boolean(result)
-        if (activeFileRef.current === targetFile) {
+        if (activeFileRef.current === targetFile && contentRevisionRef.current === targetRevision) {
           if (ok) {
             notesCacheRef.current.set(slideIndex, text)
             const pending = dirtyDraftsRef.current.get(slideIndex)
@@ -207,7 +240,7 @@ export function usePresentationNotes({
         }
         resolveCommit(ok)
       } catch {
-        if (activeFileRef.current === targetFile) {
+        if (activeFileRef.current === targetFile && contentRevisionRef.current === targetRevision) {
           if (!dirtyDraftsRef.current.has(slideIndex)) {
             dirtyDraftsRef.current.set(slideIndex, { text, baseline })
           }
@@ -274,9 +307,10 @@ export function usePresentationNotes({
     }
     clearDebounce()
     if (next === baseline) return
+    const scheduledRevision = contentRevisionRef.current
     debounceTimerRef.current = window.setTimeout(() => {
       debounceTimerRef.current = null
-      if (activeFileRef.current !== file) return
+      if (activeFileRef.current !== file || contentRevisionRef.current !== scheduledRevision) return
       if (loadedSlideRef.current !== targetSlide) return
       const currentDraft = draftTextRef.current
       if (currentDraft === committedTextRef.current) return
@@ -287,6 +321,21 @@ export function usePresentationNotes({
   const onNotesBlur = useCallback(() => {
     void commit()
   }, [commit])
+
+  // Reset cache, debounce timer, and stale drafts when visual content changes
+  // (add/delete/duplicate/move/undo/redo/reload/etc.) before slide-change flush or inspect.
+  const prevContentRevisionRef = useRef(contentRevision)
+  useEffect(() => {
+    if (prevContentRevisionRef.current !== contentRevision) {
+      prevContentRevisionRef.current = contentRevision
+      clearDebounce()
+      notesCacheRef.current.clear()
+      dirtyDraftsRef.current.clear()
+      loadedSlideRef.current = null
+      committedTextRef.current = ''
+      draftTextRef.current = ''
+    }
+  }, [clearDebounce, contentRevision])
 
   // Flush draft when leaving a slide or entering fullscreen presentation.
   const prevFileRef = useRef(file)
@@ -327,15 +376,6 @@ export function usePresentationNotes({
       }
     }
   }, [clearDebounce, currentSlide, file, isPresenting])
-
-  // Reset cache when visual content changes (add/delete/duplicate/reload/etc.).
-  const prevContentRevisionRef = useRef(contentRevision)
-  useEffect(() => {
-    if (prevContentRevisionRef.current !== contentRevision) {
-      prevContentRevisionRef.current = contentRevision
-      notesCacheRef.current.clear()
-    }
-  }, [contentRevision])
 
   // Sync current slide notes via Inspect when slide, file, or content revision changes.
   useEffect(() => {
