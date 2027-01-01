@@ -239,7 +239,9 @@ test('routes top Edit menu actions (Undo, Redo, Select All, Copy, Cut, Paste) to
     if (win.__WAE_MOCK_CLIPBOARD__) win.__WAE_MOCK_CLIPBOARD__.text = ''
   })
   await clickEditMenuItem(page, 'copy')
-  await page.waitForTimeout(150)
+  // Wait past ProseMirror's default 500ms history newGroupDelay so Select All + Cut
+  // always opens its own undo group instead of coalescing with the prior Paste.
+  await page.waitForTimeout(600)
 
   // 5. Edit -> Cut removes selected text and Edit -> Undo restores it.
   await clickEditMenuItem(page, 'cut')

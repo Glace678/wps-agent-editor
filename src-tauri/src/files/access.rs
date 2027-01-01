@@ -1,7 +1,7 @@
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet, VecDeque},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::RwLock,
     time::{Duration, Instant},
 };
@@ -373,12 +373,18 @@ impl AccessRegistry {
         grant_id: &str,
         source: GrantSource,
     ) -> AppResult<GrantedPath> {
-        let requested = normalize_requested(Path::new(path))?;
         let grant = self.checked_grant(source_owner, grant_id, false, None)?;
-        if path_key(&grant.path) != path_key(&requested) {
+        if !requested_matches_grant(Path::new(path), &grant.path) {
             return Err(app_error(
                 codes::ACCESS_DENIED,
                 "The grant does not match the requested path",
+            ));
+        }
+        let current = normalize_requested(&grant.path)?;
+        if path_key(&grant.path) != path_key(&current) {
+            return Err(app_error(
+                codes::ACCESS_DENIED,
+                "The granted path changed after access was authorized",
             ));
         }
         let derived_source = if grant.source == GrantSource::Attachment {
@@ -708,16 +714,16 @@ impl AccessRegistry {
         expect_directory: Option<bool>,
         allow_missing: bool,
     ) -> AppResult<(PathBuf, bool, GrantSource)> {
-        let requested = normalize_requested(Path::new(path))?;
         let grant = self.checked_grant(owner, grant_id, write, expect_directory)?;
-        if path_key(&grant.path) != path_key(&requested) {
+        if !requested_matches_grant(Path::new(path), &grant.path) {
             return Err(app_error(
                 codes::ACCESS_DENIED,
                 "The grant does not match the requested path",
             ));
         }
-        validate_current_grant_path(&grant, &requested, write, expect_directory, allow_missing)?;
-        Ok((requested, grant.writable, grant.source))
+        let current = normalize_requested(&grant.path)?;
+        validate_current_grant_path(&grant, &current, write, expect_directory, allow_missing)?;
+        Ok((current, grant.writable, grant.source))
     }
 
     pub fn resolve_grant(
@@ -1309,6 +1315,34 @@ fn validate_owner(owner: &str) -> AppResult<()> {
 
 fn is_within(path: &Path, root: &Path) -> bool {
     path.strip_prefix(root).is_ok()
+}
+
+fn lexical_normalize_absolute(path: &Path) -> Option<PathBuf> {
+    let simplified = dunce::simplified(path);
+    if !simplified.is_absolute() {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in simplified.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => return None,
+        }
+    }
+    Some(normalized)
+}
+
+fn requested_matches_grant(requested: &Path, grant_path: &Path) -> bool {
+    match (
+        lexical_normalize_absolute(requested),
+        lexical_normalize_absolute(grant_path),
+    ) {
+        (Some(lex_requested), Some(lex_grant)) => path_key(&lex_requested) == path_key(&lex_grant),
+        _ => false,
+    }
 }
 
 fn normalize_requested(path: &Path) -> AppResult<PathBuf> {
@@ -2976,5 +3010,336 @@ mod tests {
                 .code,
             codes::ACCESS_DENIED
         );
+    }
+
+    #[test]
+    fn unauthorized_or_mismatched_grants_do_not_probe_filesystem_or_leak_io_errors() {
+        let temp = temp_dir();
+        let allowed_file = temp.path().join("allowed.txt");
+        std::fs::write(&allowed_file, b"ok").unwrap();
+
+        let access = AccessRegistry::default();
+        let valid_grant = access
+            .grant_existing("main", &allowed_file, true, GrantSource::Dialog)
+            .unwrap();
+        let expired_grant = access
+            .grant_existing_with_expiry(
+                "main",
+                &allowed_file,
+                true,
+                GrantSource::Startup,
+                Some(Duration::ZERO),
+            )
+            .unwrap();
+
+        let missing_parent_path = temp.path().join("missing-parent").join("probe.txt");
+        let mut probe_paths: Vec<String> = vec![
+            missing_parent_path.to_string_lossy().into_owned(),
+            temp.path()
+                .join("sub")
+                .join("..")
+                .join("allowed.txt")
+                .to_string_lossy()
+                .into_owned(),
+            "relative/probe.txt".to_string(),
+            String::new(),
+        ];
+
+        #[cfg(unix)]
+        let restricted_dir = {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+
+            let restricted = temp.path().join("no-access-dir");
+            std::fs::create_dir(&restricted).unwrap();
+            let restricted_child = restricted.join("secret.txt");
+            std::fs::write(&restricted_child, b"secret").unwrap();
+            std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o000)).unwrap();
+            probe_paths.push(restricted_child.to_string_lossy().into_owned());
+
+            let dangling = temp.path().join("dangling-probe.txt");
+            symlink(temp.path().join("does-not-exist.txt"), &dangling).unwrap();
+            probe_paths.push(dangling.to_string_lossy().into_owned());
+            restricted
+        };
+
+        let assert_denied_without_oracle = |err: AppError| {
+            assert_eq!(err.code, codes::ACCESS_DENIED);
+            assert!(
+                !err.message.contains("Dangling symlinks are not allowed"),
+                "unexpected dangling-symlink message leaked before grant/path match: {}",
+                err.message
+            );
+        };
+
+        for probe in &probe_paths {
+            // 1. Invalid grant_id
+            assert_denied_without_oracle(
+                access
+                    .resolve("main", probe, "invalid-grant-id", false, None)
+                    .unwrap_err(),
+            );
+            assert_denied_without_oracle(
+                access
+                    .resolve_allow_missing("main", probe, "invalid-grant-id", false, None)
+                    .unwrap_err(),
+            );
+            assert_denied_without_oracle(
+                access
+                    .derive_for_owner(
+                        "main",
+                        "window-2",
+                        probe,
+                        "invalid-grant-id",
+                        GrantSource::Startup,
+                    )
+                    .unwrap_err(),
+            );
+
+            // 2. Cross-window owner with valid grant_id
+            assert_denied_without_oracle(
+                access
+                    .resolve("other-window", probe, &valid_grant.grant_id, false, None)
+                    .unwrap_err(),
+            );
+            assert_denied_without_oracle(
+                access
+                    .derive_for_owner(
+                        "other-window",
+                        "window-2",
+                        probe,
+                        &valid_grant.grant_id,
+                        GrantSource::Startup,
+                    )
+                    .unwrap_err(),
+            );
+
+            // 3. Expired grant_id
+            assert_denied_without_oracle(
+                access
+                    .resolve("main", probe, &expired_grant.grant_id, false, None)
+                    .unwrap_err(),
+            );
+            assert_denied_without_oracle(
+                access
+                    .derive_for_owner(
+                        "main",
+                        "window-2",
+                        probe,
+                        &expired_grant.grant_id,
+                        GrantSource::Startup,
+                    )
+                    .unwrap_err(),
+            );
+
+            // 4. Valid grant_id paired with unrelated / unnormalized probe path
+            assert_denied_without_oracle(
+                access
+                    .resolve("main", probe, &valid_grant.grant_id, false, None)
+                    .unwrap_err(),
+            );
+            assert_denied_without_oracle(
+                access
+                    .resolve_allow_missing("main", probe, &valid_grant.grant_id, false, None)
+                    .unwrap_err(),
+            );
+            assert_denied_without_oracle(
+                access
+                    .derive_for_owner(
+                        "main",
+                        "window-2",
+                        probe,
+                        &valid_grant.grant_id,
+                        GrantSource::Startup,
+                    )
+                    .unwrap_err(),
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&restricted_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn lexical_matching_handles_separators_curdir_and_rejects_parent_or_relative() {
+        let temp = temp_dir();
+        let subdir = temp.path().join("workspace");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let file = subdir.join("notes.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let canonical_file = std::fs::canonicalize(&file).unwrap();
+        let canonical_dir = std::fs::canonicalize(&subdir).unwrap();
+
+        let access = AccessRegistry::default();
+        let file_grant = access
+            .grant_existing("main", &file, true, GrantSource::Dialog)
+            .unwrap();
+        let dir_grant = access
+            .grant_existing("main", &subdir, true, GrantSource::Dialog)
+            .unwrap();
+
+        let sep = std::path::MAIN_SEPARATOR;
+        let dir_with_trailing = format!("{}{sep}", dir_grant.path);
+        let dir_with_curdir = format!("{}{sep}.{sep}", dir_grant.path);
+        let file_with_curdir_and_dup_sep = format!("{}{sep}{sep}.{sep}notes.txt", dir_grant.path);
+
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    &dir_with_trailing,
+                    &dir_grant.grant_id,
+                    false,
+                    Some(true)
+                )
+                .unwrap(),
+            canonical_dir
+        );
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    &dir_with_curdir,
+                    &dir_grant.grant_id,
+                    false,
+                    Some(true)
+                )
+                .unwrap(),
+            canonical_dir
+        );
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    &file_with_curdir_and_dup_sep,
+                    &file_grant.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap(),
+            canonical_file
+        );
+        assert!(access
+            .derive_for_owner(
+                "main",
+                "window-2",
+                &file_with_curdir_and_dup_sep,
+                &file_grant.grant_id,
+                GrantSource::Startup,
+            )
+            .is_ok());
+
+        // `..` segments must be rejected fail-closed even when lexically resolving to the same file.
+        let nested_dir = subdir.join("nested");
+        std::fs::create_dir(&nested_dir).unwrap();
+        let with_parent_dir = format!("{}{sep}nested{sep}..{sep}notes.txt", dir_grant.path);
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    &with_parent_dir,
+                    &file_grant.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+
+        // Relative paths must be rejected.
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    "notes.txt",
+                    &file_grant.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+
+        #[cfg(windows)]
+        {
+            let verbatim = format!(r"\\?\{}", file_grant.path);
+            assert!(requested_matches_grant(
+                Path::new(&verbatim),
+                &canonical_file
+            ));
+            assert_eq!(
+                access
+                    .resolve("main", &verbatim, &file_grant.grant_id, false, Some(false))
+                    .unwrap(),
+                canonical_file
+            );
+            assert_eq!(
+                access
+                    .resolve(
+                        "main",
+                        r"\\nonexistent-server.invalid\share\probe.txt",
+                        &file_grant.grant_id,
+                        false,
+                        None,
+                    )
+                    .unwrap_err()
+                    .code,
+                codes::ACCESS_DENIED
+            );
+        }
+    }
+
+    #[test]
+    fn derive_for_owner_rejects_parent_directory_link_swap_and_dangling_symlink() {
+        let temp = temp_dir();
+        let selected = temp.path().join("selected");
+        let original = temp.path().join("selected-original");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&selected).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+
+        let access = AccessRegistry::default();
+        let target = selected.join("document.bin");
+        let grant = access.grant_save_target("main", &target).unwrap();
+        std::fs::rename(&selected, &original).unwrap();
+        create_directory_link(&selected, &outside);
+
+        let err = access
+            .derive_for_owner(
+                "main",
+                "window-2",
+                &grant.path,
+                &grant.grant_id,
+                GrantSource::Startup,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, codes::ACCESS_DENIED);
+        remove_directory_link(&selected);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let dangling_dir = temp_dir();
+            let save_file = dangling_dir.path().join("replaced.txt");
+            let save_grant = access.grant_save_target("main", &save_file).unwrap();
+            symlink(dangling_dir.path().join("missing-target.txt"), &save_file).unwrap();
+
+            let err = access
+                .derive_for_owner(
+                    "main",
+                    "window-2",
+                    &save_grant.path,
+                    &save_grant.grant_id,
+                    GrantSource::Startup,
+                )
+                .unwrap_err();
+            assert_eq!(err.code, codes::ACCESS_DENIED);
+        }
     }
 }
