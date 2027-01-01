@@ -18,6 +18,7 @@ import {
   resolveThumbnailLruCapacity,
 } from '../utils/presentation-viewer-constants'
 import { SlideOutlineItem, SlideThumbnail } from './presentation-controls'
+import type { PresentationCacheEvictionReason } from './use-presentation-slides'
 
 export type SidebarView = 'outline' | 'slides'
 interface SlideNavigatorProps {
@@ -34,7 +35,7 @@ interface SlideNavigatorProps {
   canReorderSlides?: boolean
   onMoveSlide?: (fromIndex: number, toIndex: number) => void | Promise<void>
   maxRenderedThumbnails?: number
-  registerThumbnailEvictor?: (evictor: (() => number) | null) => void
+  registerThumbnailEvictor?: (evictor: ((reason: PresentationCacheEvictionReason) => number) | null) => void
 }
 
 export function PresentationSlideNavigator({
@@ -212,11 +213,37 @@ export function PresentationSlideNavigator({
     setMountedSlides((prev) => (areNumberSetsEqual(prev, nextSet) ? prev : nextSet))
   }, [])
 
-  const evictNonCurrentThumbnails = useCallback((): number => {
+  const evictNonCurrentThumbnails = useCallback((
+    reason: PresentationCacheEvictionReason = 'clear',
+  ): number => {
     const { currentSlide: activeIndex, slideCount: totalSlides } = latestStateRef.current
-    const prevCount = lruOrderRef.current.length
+    const prevOrder = lruOrderRef.current
+    const prevCount = prevOrder.length
     if (prevCount === 0) {
       return 0
+    }
+    if (reason === 'idle') {
+      if (typeof IntersectionObserver === 'undefined' || intersectingRef.current.size === 0) {
+        return 0
+      }
+      const retained = prevOrder.filter((index) => (
+        index >= 0
+        && index < totalSlides
+        && (index === activeIndex || intersectingRef.current.has(index))
+      ))
+      const evicted = Math.max(0, prevCount - retained.length)
+      if (evicted === 0) {
+        return 0
+      }
+      lruOrderRef.current = retained
+      const nextSet = new Set(retained)
+      setMountedSlides((prev) => {
+        if (areNumberSetsEqual(prev, nextSet)) {
+          return prev
+        }
+        return nextSet
+      })
+      return evicted
     }
     const retained: number[] = []
     if (activeIndex >= 0 && activeIndex < totalSlides) {

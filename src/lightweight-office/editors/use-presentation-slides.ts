@@ -55,13 +55,15 @@ function classifyPresentationLoadError(
   return 'document'
 }
 
+export type PresentationCacheEvictionReason = 'idle' | 'clear'
+
 export interface PresentationCacheEvictionHooks {
   readonly filePath: string
   readonly getLastActivityAt: () => number
   readonly disposeZipXmlReader: () => number
   readonly clearBridgeTextCache: () => number
   readonly evictUnpinnedMedia: () => number
-  readonly evictDerivedCaches?: (reason: 'idle' | 'clear') => number
+  readonly evictDerivedCaches?: (reason: PresentationCacheEvictionReason) => number
 }
 
 let nextPresentationCacheParticipantSeq = 0
@@ -71,8 +73,9 @@ export function registerPresentationCacheEviction(
 ): () => void {
   nextPresentationCacheParticipantSeq += 1
   const participantId = `presentationSlidesCache:${nextPresentationCacheParticipantSeq}:${hooks.filePath}`
+  let lastIdleEvictedActivityAt: number | null = null
 
-  const evictAll = (reason: 'idle' | 'clear'): number => {
+  const evictAll = (reason: PresentationCacheEvictionReason): number => {
     let evicted = 0
     evicted += hooks.disposeZipXmlReader()
     evicted += hooks.clearBridgeTextCache()
@@ -86,12 +89,18 @@ export function registerPresentationCacheEviction(
   return registerCacheEvictionParticipant({
     id: participantId,
     evictIdle: (maxAgeMs: number, now: number = Date.now()): number => {
-      if (now - hooks.getLastActivityAt() < maxAgeMs) {
+      const lastActivityAt = hooks.getLastActivityAt()
+      if (now - lastActivityAt < maxAgeMs) {
         return 0
       }
+      if (lastIdleEvictedActivityAt === lastActivityAt) {
+        return 0
+      }
+      lastIdleEvictedActivityAt = lastActivityAt
       return evictAll('idle')
     },
     clear: (): void => {
+      lastIdleEvictedActivityAt = hooks.getLastActivityAt()
       evictAll('clear')
     },
   })
@@ -103,7 +112,7 @@ interface SlideDocument {
   retryToken: number
   onReady?: () => void
   isPresentingRef: MutableRefObject<boolean>
-  onEvictDerivedCaches?: (reason: 'idle' | 'clear') => number
+  onEvictDerivedCaches?: (reason: PresentationCacheEvictionReason) => number
 }
 
 /** Own the live renderer, navigation and animation metadata for exactly one document generation. */
