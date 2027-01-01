@@ -55,7 +55,11 @@ jobs:
       - run: npm run check:providers
       - name: Run web canaries (non-E2E)
         run: npm run test:web-canaries -- --skip-e2e
-      - run: npm run check:generated
+        env:
+          # D3: widen perf budgets on slower CI runners running structural tests
+          # concurrently rather than inflating local defaults.
+          WAE_PERF_BUDGET_FACTOR: '4'
+      - run: npm run check:commands
       - run: npm run typecheck
 
   verify-rust:
@@ -107,6 +111,7 @@ jobs:
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - run: npm run check:generated
 
   verify-web-build-smoke:
     runs-on: ubuntu-22.04

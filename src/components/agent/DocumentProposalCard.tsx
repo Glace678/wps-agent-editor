@@ -9,6 +9,7 @@ import {
   Clock,
   Crosshair,
   FileText,
+  RotateCcw,
   ShieldAlert,
   X,
   XCircle,
@@ -67,6 +68,16 @@ function statusBadgeStyle(status: DocumentProposalStatus): {
         tone: 'border-destructive/40 bg-destructive/10 text-destructive',
         Icon: XCircle,
       }
+    case 'expired_local_only':
+      return {
+        tone: 'border-amber-500/45 bg-amber-500/15 text-amber-700 dark:text-amber-300',
+        Icon: AlertTriangle,
+      }
+    case 'rolled_back':
+      return {
+        tone: 'border-muted-foreground/30 bg-muted text-muted-foreground',
+        Icon: RotateCcw,
+      }
   }
 }
 
@@ -78,7 +89,9 @@ export const DocumentProposalCard = memo(function DocumentProposalCard({
   const { t } = useTranslation()
   const approveDocumentProposal = useAgentStore((s) => s.approveDocumentProposal)
   const rejectDocumentProposal = useAgentStore((s) => s.rejectDocumentProposal)
+  const updateDocumentProposalStatus = useAgentStore((s) => s.updateDocumentProposalStatus)
   const isPending = proposal.status === 'pending'
+  const isExpiredLocalOnly = proposal.status === 'expired_local_only'
   const [expanded, setExpanded] = useState(isPending)
 
   const { preview } = proposal
@@ -105,6 +118,10 @@ export const DocumentProposalCard = memo(function DocumentProposalCard({
         return t('agentUi.proposalStatusCancelled')
       case 'failed':
         return t('agentUi.proposalStatusFailed')
+      case 'expired_local_only':
+        return t('agentUi.proposalStatusExpiredLocalOnly')
+      case 'rolled_back':
+        return t('agentUi.proposalStatusRolledBack')
     }
   })()
 
@@ -113,11 +130,28 @@ export const DocumentProposalCard = memo(function DocumentProposalCard({
     void documentBridge.locate(locateTarget)
   }
 
+  const handleUndoLocal = () => {
+    if (!proposal.rollbackToken) return
+    const result = documentBridge.rollbackOperation(proposal.rollbackToken)
+    if (result.success) {
+      updateDocumentProposalStatus(proposal.operationId, 'rolled_back', {
+        updatedAt: Date.now(),
+        rollbackToken: undefined,
+      })
+      return
+    }
+    updateDocumentProposalStatus(proposal.operationId, 'expired_local_only', {
+      updatedAt: Date.now(),
+      error: result.error ?? proposal.error,
+      ...(result.errorCode === 'ROLLBACK_TOKEN_NOT_FOUND' ? { rollbackToken: undefined } : {}),
+    })
+  }
+
   return (
     <div
       className={cn(
         'w-full max-w-full min-w-0 overflow-hidden rounded-xl border bg-card text-card-foreground shadow-xs transition-colors',
-        isPending ? 'border-amber-500/45 ring-1 ring-amber-500/15' : 'border-border/80',
+        isPending || isExpiredLocalOnly ? 'border-amber-500/45 ring-1 ring-amber-500/15' : 'border-border/80',
       )}
       data-testid="document-proposal-card"
       data-proposal-id={proposal.operationId}
@@ -247,6 +281,19 @@ export const DocumentProposalCard = memo(function DocumentProposalCard({
           >
             <Crosshair className="h-3 w-3" />
             <span>{t('agentUi.proposalLocate')}</span>
+          </Button>
+        )}
+        {isExpiredLocalOnly && proposal.rollbackToken && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-6 gap-1 rounded-md border-amber-500/45 px-2 text-[11px] text-amber-700 hover:bg-amber-500/10 dark:text-amber-300"
+            onClick={handleUndoLocal}
+            data-testid="proposal-undo-btn"
+          >
+            <RotateCcw className="h-3 w-3" />
+            <span>{t('agentUi.proposalUndoLocal')}</span>
           </Button>
         )}
         {isPending && (
