@@ -1,5 +1,5 @@
 diff --git a/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts b/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts
-index ff2ba34..71ef111 100644
+index 48724ae..cb6ae1a 100644
 --- a/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts
 +++ b/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts
 @@ -6,6 +6,7 @@ export type WorkbookInstance = ReturnType<typeof generateAPIs>;
@@ -11,7 +11,7 @@ index ff2ba34..71ef111 100644
  declare const Workbook: React.ForwardRefExoticComponent<Settings & AdditionalProps & React.RefAttributes<{
      applyOp: (ops: Op[]) => void;
 diff --git a/node_modules/@fortune-sheet/react/dist/index.esm.js b/node_modules/@fortune-sheet/react/dist/index.esm.js
-index c4486a2..67979fa 100644
+index c4486a2..d7fdee0 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.esm.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.esm.js
 @@ -1047,7 +1047,7 @@ var InputBox = function InputBox() {
@@ -676,7 +676,7 @@ index c4486a2..67979fa 100644
  enablePatches();
  var triggerGroupValuesRefresh = function triggerGroupValuesRefresh(ctx) {
    if (ctx.groupValuesRefreshData.length > 0) {
-@@ -10783,10 +11069,155 @@ var concatProducer = function concatProducer() {
+@@ -10783,15 +11069,164 @@ var concatProducer = function concatProducer() {
      });
    };
  };
@@ -832,7 +832,17 @@ index c4486a2..67979fa 100644
      originalData = _ref.data,
      props = _objectWithoutProperties(_ref, _excluded);
    var globalCache = useRef({
-@@ -10834,6 +11265,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+     undoList: [],
+-    redoList: []
++    redoList: [],
++    historySeq: 0,
++    pendingContextUpdates: 0,
++    contextFlushWaiters: [],
++    unmounted: false
+   });
+   var cellInput = useRef(null);
+   var fxInput = useRef(null);
+@@ -10834,6 +11269,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      _useState6 = _slicedToArray(_useState5, 2),
      calInfo = _useState6[0],
      setCalInfo = _useState6[1];
@@ -844,7 +854,7 @@ index c4486a2..67979fa 100644
    var mergedSettings = useMemo(function () {
      return _.assign(_.cloneDeep(defaultSettings), props);
    }, _toConsumableArray(_.values(props)));
-@@ -10881,10 +11317,10 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -10881,10 +11321,10 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
    }, []);
    var emitOp = useCallback(function (ctx, patches, options) {
      var undo = arguments.length > 3 && arguments[3] !== undefined ? arguments[3] : false;
@@ -857,61 +867,296 @@ index c4486a2..67979fa 100644
    function reduceUndoList(ctx, ctxBefore) {
      var sheetsId = ctx.luckysheetfile.map(function (sheet) {
        return sheet.id;
-@@ -10983,11 +11419,12 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
-             options.addSheet = {};
-             options.addSheet.id = result.luckysheetfile[result.luckysheetfile.length - 1].id;
+@@ -10942,121 +11382,195 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+     }
+     return cellData;
+   }
++  var drainContextFlushWaiters = useCallback(function (flushed) {
++    var cache = globalCache.current;
++    if (!Array.isArray(cache.contextFlushWaiters) || cache.contextFlushWaiters.length === 0) {
++      return;
++    }
++    var waiters = cache.contextFlushWaiters.splice(0);
++    for (var wIdx = 0; wIdx < waiters.length; wIdx += 1) {
++      waiters[wIdx](flushed);
++    }
++  }, []);
++  var beginContextUpdate = useCallback(function () {
++    var cache = globalCache.current;
++    if (cache.unmounted) {
++      return function () {};
++    }
++    cache.pendingContextUpdates = (cache.pendingContextUpdates || 0) + 1;
++    var settled = false;
++    return function () {
++      if (settled) return;
++      settled = true;
++      if (cache.pendingContextUpdates > 0) {
++        cache.pendingContextUpdates -= 1;
++      }
++      if (cache.pendingContextUpdates <= 0) {
++        cache.pendingContextUpdates = 0;
++        drainContextFlushWaiters(!cache.unmounted);
++      }
++    };
++  }, [drainContextFlushWaiters]);
++  useEffect(function () {
++    globalCache.current.unmounted = false;
++    return function () {
++      globalCache.current.unmounted = true;
++      globalCache.current.pendingContextUpdates = 0;
++      drainContextFlushWaiters(false);
++    };
++  }, [drainContextFlushWaiters]);
+   var setContextWithProduce = useCallback(function (recipe) {
+     var options = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : {};
++    var markSettled = beginContextUpdate();
+     setContext(function (ctx_) {
+-      var _produceWithPatches = produceWithPatches(ctx_, concatProducer(recipe, triggerGroupValuesRefresh)),
+-        _produceWithPatches2 = _slicedToArray(_produceWithPatches, 3),
+-        result = _produceWithPatches2[0],
+-        patches = _produceWithPatches2[1],
+-        inversePatches = _produceWithPatches2[2];
+-      if (patches.length > 0 && !options.noHistory) {
+-        if (options.logPatch) {
+-          console.info("patch", patches);
+-        }
+-        var filteredPatches = filterPatch(patches);
+-        var filteredInversePatches = filterPatch(inversePatches);
+-        if (filteredInversePatches.length > 0) {
+-          options.id = ctx_.currentSheetId;
+-          if (options.deleteSheetOp) {
+-            var target = ctx_.luckysheetfile.filter(function (sheet) {
+-              var _options$deleteSheetO;
+-              return sheet.id === ((_options$deleteSheetO = options.deleteSheetOp) === null || _options$deleteSheetO === void 0 ? void 0 : _options$deleteSheetO.id);
+-            });
+-            if (target) {
+-              var index = getSheetIndex(ctx_, options.deleteSheetOp.id);
+-              options.deletedSheet = {
+-                id: options.deleteSheetOp.id,
+-                index: index,
+-                value: _.cloneDeep(ctx_.luckysheetfile[index])
+-              };
+-              options.deletedSheet.value.celldata = dataToCelldata(options.deletedSheet.value.data);
+-              delete options.deletedSheet.value.data;
+-              options.deletedSheet.value.status = 0;
+-              filteredInversePatches = [{
+-                op: "add",
+-                path: ["luckysheetfile", 0],
+-                value: options.deletedSheet.value
+-              }];
++      try {
++        var _produceWithPatches = produceWithPatches(ctx_, concatProducer(recipe, triggerGroupValuesRefresh)),
++          _produceWithPatches2 = _slicedToArray(_produceWithPatches, 3),
++          result = _produceWithPatches2[0],
++          patches = _produceWithPatches2[1],
++          inversePatches = _produceWithPatches2[2];
++        if (patches.length > 0 && !options.noHistory) {
++          if (options.logPatch) {
++            console.info("patch", patches);
++          }
++          var filteredPatches = filterPatch(patches);
++          var filteredInversePatches = filterPatch(inversePatches);
++          if (filteredInversePatches.length > 0) {
++            options.id = ctx_.currentSheetId;
++            if (options.deleteSheetOp) {
++              var target = ctx_.luckysheetfile.filter(function (sheet) {
++                var _options$deleteSheetO;
++                return sheet.id === ((_options$deleteSheetO = options.deleteSheetOp) === null || _options$deleteSheetO === void 0 ? void 0 : _options$deleteSheetO.id);
++              });
++              if (target) {
++                var index = getSheetIndex(ctx_, options.deleteSheetOp.id);
++                options.deletedSheet = {
++                  id: options.deleteSheetOp.id,
++                  index: index,
++                  value: _.cloneDeep(ctx_.luckysheetfile[index])
++                };
++                options.deletedSheet.value.celldata = dataToCelldata(options.deletedSheet.value.data);
++                delete options.deletedSheet.value.data;
++                options.deletedSheet.value.status = 0;
++                filteredInversePatches = [{
++                  op: "add",
++                  path: ["luckysheetfile", 0],
++                  value: options.deletedSheet.value
++                }];
++              }
++            } else if (options.addSheetOp) {
++              options.addSheet = {};
++              options.addSheet.id = result.luckysheetfile[result.luckysheetfile.length - 1].id;
+             }
+-          } else if (options.addSheetOp) {
+-            options.addSheet = {};
+-            options.addSheet.id = result.luckysheetfile[result.luckysheetfile.length - 1].id;
++            pushUndoHistoryEntry(globalCache.current.undoList, {
++              patches: filteredPatches,
++              inversePatches: filteredInversePatches,
++              options: options
++            });
++            trimBoundedUndoList(globalCache.current.undoList);
++            globalCache.current.historySeq = (globalCache.current.historySeq || 0) + 1;
++            globalCache.current.redoList = [];
++            emitOp(result, filteredPatches, options);
++          }
++        } else {
++          var _patches$, _patches$$value, _ctx_$luckysheetfile;
++          if ((patches === null || patches === void 0 ? void 0 : (_patches$ = patches[0]) === null || _patches$ === void 0 ? void 0 : (_patches$$value = _patches$.value) === null || _patches$$value === void 0 ? void 0 : _patches$$value.length) < (ctx_ === null || ctx_ === void 0 ? void 0 : (_ctx_$luckysheetfile = ctx_.luckysheetfile) === null || _ctx_$luckysheetfile === void 0 ? void 0 : _ctx_$luckysheetfile.length)) {
++            reduceUndoList(result, ctx_);
            }
 -          globalCache.current.undoList.push({
-+          pushUndoHistoryEntry(globalCache.current.undoList, {
-             patches: filteredPatches,
-             inversePatches: filteredInversePatches,
-             options: options
-           });
-+          trimBoundedUndoList(globalCache.current.undoList);
-           globalCache.current.redoList = [];
-           emitOp(result, filteredPatches, options);
+-            patches: filteredPatches,
+-            inversePatches: filteredInversePatches,
+-            options: options
+-          });
+-          globalCache.current.redoList = [];
+-          emitOp(result, filteredPatches, options);
+-        }
+-      } else {
+-        var _patches$, _patches$$value, _ctx_$luckysheetfile;
+-        if ((patches === null || patches === void 0 ? void 0 : (_patches$ = patches[0]) === null || _patches$ === void 0 ? void 0 : (_patches$$value = _patches$.value) === null || _patches$$value === void 0 ? void 0 : _patches$$value.length) < (ctx_ === null || ctx_ === void 0 ? void 0 : (_ctx_$luckysheetfile = ctx_.luckysheetfile) === null || _ctx_$luckysheetfile === void 0 ? void 0 : _ctx_$luckysheetfile.length)) {
+-          reduceUndoList(result, ctx_);
          }
-@@ -11039,7 +11476,16 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
-           delete inversedOptions.addSheet.value.data;
-         }
-         emitOp(newContext, history.inversePatches, inversedOptions, true);
--        if (((_history$options4 = history.options) === null || _history$options4 === void 0 ? void 0 : _history$options4.deleteRowColOp) || ((_history$options5 = history.options) === null || _history$options5 === void 0 ? void 0 : _history$options5.insertRowColOp) || ((_history$options6 = history.options) === null || _history$options6 === void 0 ? void 0 : _history$options6.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "undo");
-+        if (((_history$options4 = history.options) === null || _history$options4 === void 0 ? void 0 : _history$options4.deleteRowColOp) || ((_history$options5 = history.options) === null || _history$options5 === void 0 ? void 0 : _history$options5.insertRowColOp) || ((_history$options6 = history.options) === null || _history$options6 === void 0 ? void 0 : _history$options6.restoreDeletedCells)) {
-+          newContext.formulaCache.formulaCellInfoMap = null;
-+        } else {
-+          if (Array.isArray(history.inversePatches) && history.inversePatches.some(function (patch) {
-+            return Boolean(patch && Array.isArray(patch.path) && patch.path.length === 3 && patch.path[0] === "luckysheetfile" && typeof patch.path[1] === "number" && patch.path[2] === "name");
-+          })) {
-+            newContext.formulaCache.formulaCellInfoMap = null;
-+          }
-+          newContext.formulaCache.updateFormulaCache(newContext, history, "undo");
-+        }
-         return newContext;
-       });
-     }
-@@ -11050,9 +11496,19 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
++        return result;
++      } finally {
++        markSettled();
+       }
+-      return result;
+     });
+-  }, [emitOp]);
++  }, [beginContextUpdate, emitOp]);
+   var handleUndo = useCallback(function () {
+     var history = globalCache.current.undoList.pop();
+     if (history) {
++      var markSettled = beginContextUpdate();
        setContext(function (ctx_) {
-         var _history$options7, _history$options8, _history$options9;
-         var newContext = applyPatches(ctx_, history.patches);
--        globalCache.current.undoList.push(history);
-+        pushUndoHistoryEntry(globalCache.current.undoList, history);
-+        trimBoundedUndoList(globalCache.current.undoList);
-         emitOp(newContext, history.patches, history.options);
--        if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "redo");
-+        if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) {
-+          newContext.formulaCache.formulaCellInfoMap = null;
-+        } else {
-+          if (Array.isArray(history.patches) && history.patches.some(function (patch) {
-+            return Boolean(patch && Array.isArray(patch.path) && patch.path.length === 3 && patch.path[0] === "luckysheetfile" && typeof patch.path[1] === "number" && patch.path[2] === "name");
-+          })) {
-+            newContext.formulaCache.formulaCellInfoMap = null;
+-        var _history$options, _history$options3, _history$options4, _history$options5, _history$options6;
+-        if ((_history$options = history.options) === null || _history$options === void 0 ? void 0 : _history$options.deleteSheetOp) {
+-          var _history$options$dele, _history$options$dele2;
+-          history.inversePatches[0].path[1] = ctx_.luckysheetfile.length;
+-          var order = (_history$options$dele = history.options.deletedSheet) === null || _history$options$dele === void 0 ? void 0 : (_history$options$dele2 = _history$options$dele.value) === null || _history$options$dele2 === void 0 ? void 0 : _history$options$dele2.order;
+-          var sheetsRight = ctx_.luckysheetfile.filter(function (sheet) {
+-            var _history$options2, _history$options2$del;
+-            return (sheet === null || sheet === void 0 ? void 0 : sheet.order) >= order && sheet.id !== (history === null || history === void 0 ? void 0 : (_history$options2 = history.options) === null || _history$options2 === void 0 ? void 0 : (_history$options2$del = _history$options2.deleteSheetOp) === null || _history$options2$del === void 0 ? void 0 : _history$options2$del.id);
+-          });
+-          _.forEach(sheetsRight, function (sheet) {
+-            history.inversePatches.push({
+-              op: "replace",
+-              path: ["luckysheetfile", getSheetIndex(ctx_, sheet.id), "order"],
+-              value: (sheet === null || sheet === void 0 ? void 0 : sheet.order) + 1
++        try {
++          var _history$options, _history$options3, _history$options4, _history$options5, _history$options6;
++          if ((_history$options = history.options) === null || _history$options === void 0 ? void 0 : _history$options.deleteSheetOp) {
++            var _history$options$dele, _history$options$dele2;
++            history.inversePatches[0].path[1] = ctx_.luckysheetfile.length;
++            var order = (_history$options$dele = history.options.deletedSheet) === null || _history$options$dele === void 0 ? void 0 : (_history$options$dele2 = _history$options$dele.value) === null || _history$options$dele2 === void 0 ? void 0 : _history$options$dele2.order;
++            var sheetsRight = ctx_.luckysheetfile.filter(function (sheet) {
++              var _history$options2, _history$options2$del;
++              return (sheet === null || sheet === void 0 ? void 0 : sheet.order) >= order && sheet.id !== (history === null || history === void 0 ? void 0 : (_history$options2 = history.options) === null || _history$options2 === void 0 ? void 0 : (_history$options2$del = _history$options2.deleteSheetOp) === null || _history$options2$del === void 0 ? void 0 : _history$options2$del.id);
+             });
+-          });
+-        }
+-        var newContext = applyPatches(ctx_, history.inversePatches);
+-        globalCache.current.redoList.push(history);
+-        var inversedOptions = inverseRowColOptions(history.options);
+-        if (inversedOptions === null || inversedOptions === void 0 ? void 0 : inversedOptions.insertRowColOp) {
+-          inversedOptions.restoreDeletedCells = true;
+-        }
+-        if ((_history$options3 = history.options) === null || _history$options3 === void 0 ? void 0 : _history$options3.addSheetOp) {
+-          var _inversedOptions$addS;
+-          var index = getSheetIndex(ctx_, history.options.addSheet.id);
+-          inversedOptions.addSheet = {
+-            id: history.options.addSheet.id,
+-            index: index,
+-            value: _.cloneDeep(ctx_.luckysheetfile[index])
+-          };
+-          inversedOptions.addSheet.value.celldata = dataToCelldata((_inversedOptions$addS = inversedOptions.addSheet.value) === null || _inversedOptions$addS === void 0 ? void 0 : _inversedOptions$addS.data);
+-          delete inversedOptions.addSheet.value.data;
++            _.forEach(sheetsRight, function (sheet) {
++              history.inversePatches.push({
++                op: "replace",
++                path: ["luckysheetfile", getSheetIndex(ctx_, sheet.id), "order"],
++                value: (sheet === null || sheet === void 0 ? void 0 : sheet.order) + 1
++              });
++            });
 +          }
-+          newContext.formulaCache.updateFormulaCache(newContext, history, "redo");
-+        }
-         return newContext;
++          var newContext = applyPatches(ctx_, history.inversePatches);
++          globalCache.current.redoList.push(history);
++          var inversedOptions = inverseRowColOptions(history.options);
++          if (inversedOptions === null || inversedOptions === void 0 ? void 0 : inversedOptions.insertRowColOp) {
++            inversedOptions.restoreDeletedCells = true;
++          }
++          if ((_history$options3 = history.options) === null || _history$options3 === void 0 ? void 0 : _history$options3.addSheetOp) {
++            var _inversedOptions$addS;
++            var index = getSheetIndex(ctx_, history.options.addSheet.id);
++            inversedOptions.addSheet = {
++              id: history.options.addSheet.id,
++              index: index,
++              value: _.cloneDeep(ctx_.luckysheetfile[index])
++            };
++            inversedOptions.addSheet.value.celldata = dataToCelldata((_inversedOptions$addS = inversedOptions.addSheet.value) === null || _inversedOptions$addS === void 0 ? void 0 : _inversedOptions$addS.data);
++            delete inversedOptions.addSheet.value.data;
++          }
++          emitOp(newContext, history.inversePatches, inversedOptions, true);
++          if (((_history$options4 = history.options) === null || _history$options4 === void 0 ? void 0 : _history$options4.deleteRowColOp) || ((_history$options5 = history.options) === null || _history$options5 === void 0 ? void 0 : _history$options5.insertRowColOp) || ((_history$options6 = history.options) === null || _history$options6 === void 0 ? void 0 : _history$options6.restoreDeletedCells)) {
++            newContext.formulaCache.formulaCellInfoMap = null;
++          } else {
++            if (Array.isArray(history.inversePatches) && history.inversePatches.some(function (patch) {
++              return Boolean(patch && Array.isArray(patch.path) && patch.path.length === 3 && patch.path[0] === "luckysheetfile" && typeof patch.path[1] === "number" && patch.path[2] === "name");
++            })) {
++              newContext.formulaCache.formulaCellInfoMap = null;
++            }
++            newContext.formulaCache.updateFormulaCache(newContext, history, "undo");
++          }
++          return newContext;
++        } finally {
++          markSettled();
+         }
+-        emitOp(newContext, history.inversePatches, inversedOptions, true);
+-        if (((_history$options4 = history.options) === null || _history$options4 === void 0 ? void 0 : _history$options4.deleteRowColOp) || ((_history$options5 = history.options) === null || _history$options5 === void 0 ? void 0 : _history$options5.insertRowColOp) || ((_history$options6 = history.options) === null || _history$options6 === void 0 ? void 0 : _history$options6.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "undo");
+-        return newContext;
        });
      }
-@@ -11089,12 +11545,23 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+-  }, [emitOp]);
++  }, [beginContextUpdate, emitOp]);
+   var handleRedo = useCallback(function () {
+     var history = globalCache.current.redoList.pop();
+     if (history) {
++      var markSettled = beginContextUpdate();
+       setContext(function (ctx_) {
+-        var _history$options7, _history$options8, _history$options9;
+-        var newContext = applyPatches(ctx_, history.patches);
+-        globalCache.current.undoList.push(history);
+-        emitOp(newContext, history.patches, history.options);
+-        if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "redo");
+-        return newContext;
++        try {
++          var _history$options7, _history$options8, _history$options9;
++          var newContext = applyPatches(ctx_, history.patches);
++          pushUndoHistoryEntry(globalCache.current.undoList, history);
++          trimBoundedUndoList(globalCache.current.undoList);
++          globalCache.current.historySeq = (globalCache.current.historySeq || 0) + 1;
++          emitOp(newContext, history.patches, history.options);
++          if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) {
++            newContext.formulaCache.formulaCellInfoMap = null;
++          } else {
++            if (Array.isArray(history.patches) && history.patches.some(function (patch) {
++              return Boolean(patch && Array.isArray(patch.path) && patch.path.length === 3 && patch.path[0] === "luckysheetfile" && typeof patch.path[1] === "number" && patch.path[2] === "name");
++            })) {
++              newContext.formulaCache.formulaCellInfoMap = null;
++            }
++            newContext.formulaCache.updateFormulaCache(newContext, history, "redo");
++          }
++          return newContext;
++        } finally {
++          markSettled();
++        }
+       });
+     }
+-  }, [emitOp]);
++  }, [beginContextUpdate, emitOp]);
+   useEffect(function () {
+     if (context.luckysheet_select_save != null) {
+       var _mergedSettings$hooks, _mergedSettings$hooks2;
+@@ -11089,12 +11603,23 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
            ensureSheetIndex(draftData, mergedSettings.generateSheetId);
          });
          draftCtx.luckysheetfile = newData;
@@ -936,7 +1181,7 @@ index c4486a2..67979fa 100644
          });
        }
        if (mergedSettings.devicePixelRatio > 0) {
-@@ -11127,17 +11594,21 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11127,17 +11652,21 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
        if (_.isEmpty(draftCtx.luckysheet_select_save) && !_.isEmpty(sheet.luckysheet_select_save)) {
          draftCtx.luckysheet_select_save = sheet.luckysheet_select_save;
        }
@@ -961,7 +1206,7 @@ index c4486a2..67979fa 100644
            }];
          }
        }
-@@ -11208,31 +11679,139 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11208,31 +11737,139 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
        if (!clipboardData) {
          clipboardData = window.clipboardData;
        }
@@ -1122,7 +1367,7 @@ index c4486a2..67979fa 100644
          } catch (err) {
            console.error(err);
          }
-@@ -11249,7 +11828,66 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11249,7 +11886,101 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      };
    }, [onPaste]);
    useImperativeHandle(ref, function () {
@@ -1138,8 +1383,43 @@ index c4486a2..67979fa 100644
 +      getHistoryDepth: function getHistoryDepth() {
 +        return {
 +          undo: Array.isArray(globalCache.current.undoList) ? globalCache.current.undoList.length : 0,
-+          redo: Array.isArray(globalCache.current.redoList) ? globalCache.current.redoList.length : 0
++          redo: Array.isArray(globalCache.current.redoList) ? globalCache.current.redoList.length : 0,
++          seq: typeof globalCache.current.historySeq === "number" ? globalCache.current.historySeq : 0
 +        };
++      },
++      waitForHistoryFlush: function waitForHistoryFlush(timeoutMs) {
++        var cache = globalCache.current;
++        if (cache.unmounted) {
++          return Promise.resolve(false);
++        }
++        if (!cache.pendingContextUpdates || cache.pendingContextUpdates <= 0) {
++          return Promise.resolve(true);
++        }
++        var limit = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 2000;
++        return new Promise(function (resolve) {
++          var done = false;
++          var timer = null;
++          var waiter = function (flushed) {
++            if (done) return;
++            done = true;
++            if (timer !== null) {
++              clearTimeout(timer);
++              timer = null;
++            }
++            resolve(Boolean(flushed));
++          };
++          if (!Array.isArray(cache.contextFlushWaiters)) {
++            cache.contextFlushWaiters = [];
++          }
++          cache.contextFlushWaiters.push(waiter);
++          timer = setTimeout(function () {
++            if (Array.isArray(cache.contextFlushWaiters)) {
++              var idx = cache.contextFlushWaiters.indexOf(waiter);
++              if (idx !== -1) cache.contextFlushWaiters.splice(idx, 1);
++            }
++            waiter(false);
++          }, limit);
++        });
 +      },
 +      clearRedoHistory: function clearRedoHistory() {
 +        globalCache.current.redoList = [];
@@ -1190,7 +1470,7 @@ index c4486a2..67979fa 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11279,9 +11917,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11279,9 +12010,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React.createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,
@@ -1205,7 +1485,7 @@ index c4486a2..67979fa 100644
      onClose: onMoreToolbarItemsClose
    }, moreToolbarItems)), !_.isEmpty(context.contextMenu) && (/*#__PURE__*/React.createElement("div", {
 diff --git a/node_modules/@fortune-sheet/react/dist/index.js b/node_modules/@fortune-sheet/react/dist/index.js
-index e404551..3ec41fe 100644
+index e404551..52d34c3 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.js
 @@ -1058,7 +1058,7 @@ var InputBox = function InputBox() {
@@ -1870,7 +2150,7 @@ index e404551..3ec41fe 100644
  produce.enablePatches();
  var triggerGroupValuesRefresh = function triggerGroupValuesRefresh(ctx) {
    if (ctx.groupValuesRefreshData.length > 0) {
-@@ -10794,10 +11080,155 @@ var concatProducer = function concatProducer() {
+@@ -10794,15 +11080,164 @@ var concatProducer = function concatProducer() {
      });
    };
  };
@@ -2026,7 +2306,17 @@ index e404551..3ec41fe 100644
      originalData = _ref.data,
      props = _objectWithoutProperties(_ref, _excluded);
    var globalCache = React.useRef({
-@@ -10845,6 +11276,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+     undoList: [],
+-    redoList: []
++    redoList: [],
++    historySeq: 0,
++    pendingContextUpdates: 0,
++    contextFlushWaiters: [],
++    unmounted: false
+   });
+   var cellInput = React.useRef(null);
+   var fxInput = React.useRef(null);
+@@ -10845,6 +11280,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      _useState6 = _slicedToArray(_useState5, 2),
      calInfo = _useState6[0],
      setCalInfo = _useState6[1];
@@ -2038,7 +2328,7 @@ index e404551..3ec41fe 100644
    var mergedSettings = React.useMemo(function () {
      return ___default['default'].assign(___default['default'].cloneDeep(core.defaultSettings), props);
    }, _toConsumableArray(___default['default'].values(props)));
-@@ -10892,10 +11328,10 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -10892,10 +11332,10 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
    }, []);
    var emitOp = React.useCallback(function (ctx, patches, options) {
      var undo = arguments.length > 3 && arguments[3] !== undefined ? arguments[3] : false;
@@ -2051,61 +2341,296 @@ index e404551..3ec41fe 100644
    function reduceUndoList(ctx, ctxBefore) {
      var sheetsId = ctx.luckysheetfile.map(function (sheet) {
        return sheet.id;
-@@ -10994,11 +11430,12 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
-             options.addSheet = {};
-             options.addSheet.id = result.luckysheetfile[result.luckysheetfile.length - 1].id;
+@@ -10953,121 +11393,195 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+     }
+     return cellData;
+   }
++  var drainContextFlushWaiters = React.useCallback(function (flushed) {
++    var cache = globalCache.current;
++    if (!Array.isArray(cache.contextFlushWaiters) || cache.contextFlushWaiters.length === 0) {
++      return;
++    }
++    var waiters = cache.contextFlushWaiters.splice(0);
++    for (var wIdx = 0; wIdx < waiters.length; wIdx += 1) {
++      waiters[wIdx](flushed);
++    }
++  }, []);
++  var beginContextUpdate = React.useCallback(function () {
++    var cache = globalCache.current;
++    if (cache.unmounted) {
++      return function () {};
++    }
++    cache.pendingContextUpdates = (cache.pendingContextUpdates || 0) + 1;
++    var settled = false;
++    return function () {
++      if (settled) return;
++      settled = true;
++      if (cache.pendingContextUpdates > 0) {
++        cache.pendingContextUpdates -= 1;
++      }
++      if (cache.pendingContextUpdates <= 0) {
++        cache.pendingContextUpdates = 0;
++        drainContextFlushWaiters(!cache.unmounted);
++      }
++    };
++  }, [drainContextFlushWaiters]);
++  React.useEffect(function () {
++    globalCache.current.unmounted = false;
++    return function () {
++      globalCache.current.unmounted = true;
++      globalCache.current.pendingContextUpdates = 0;
++      drainContextFlushWaiters(false);
++    };
++  }, [drainContextFlushWaiters]);
+   var setContextWithProduce = React.useCallback(function (recipe) {
+     var options = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : {};
++    var markSettled = beginContextUpdate();
+     setContext(function (ctx_) {
+-      var _produceWithPatches = produce.produceWithPatches(ctx_, concatProducer(recipe, triggerGroupValuesRefresh)),
+-        _produceWithPatches2 = _slicedToArray(_produceWithPatches, 3),
+-        result = _produceWithPatches2[0],
+-        patches = _produceWithPatches2[1],
+-        inversePatches = _produceWithPatches2[2];
+-      if (patches.length > 0 && !options.noHistory) {
+-        if (options.logPatch) {
+-          console.info("patch", patches);
+-        }
+-        var filteredPatches = core.filterPatch(patches);
+-        var filteredInversePatches = core.filterPatch(inversePatches);
+-        if (filteredInversePatches.length > 0) {
+-          options.id = ctx_.currentSheetId;
+-          if (options.deleteSheetOp) {
+-            var target = ctx_.luckysheetfile.filter(function (sheet) {
+-              var _options$deleteSheetO;
+-              return sheet.id === ((_options$deleteSheetO = options.deleteSheetOp) === null || _options$deleteSheetO === void 0 ? void 0 : _options$deleteSheetO.id);
+-            });
+-            if (target) {
+-              var index = core.getSheetIndex(ctx_, options.deleteSheetOp.id);
+-              options.deletedSheet = {
+-                id: options.deleteSheetOp.id,
+-                index: index,
+-                value: ___default['default'].cloneDeep(ctx_.luckysheetfile[index])
+-              };
+-              options.deletedSheet.value.celldata = dataToCelldata(options.deletedSheet.value.data);
+-              delete options.deletedSheet.value.data;
+-              options.deletedSheet.value.status = 0;
+-              filteredInversePatches = [{
+-                op: "add",
+-                path: ["luckysheetfile", 0],
+-                value: options.deletedSheet.value
+-              }];
++      try {
++        var _produceWithPatches = produce.produceWithPatches(ctx_, concatProducer(recipe, triggerGroupValuesRefresh)),
++          _produceWithPatches2 = _slicedToArray(_produceWithPatches, 3),
++          result = _produceWithPatches2[0],
++          patches = _produceWithPatches2[1],
++          inversePatches = _produceWithPatches2[2];
++        if (patches.length > 0 && !options.noHistory) {
++          if (options.logPatch) {
++            console.info("patch", patches);
++          }
++          var filteredPatches = core.filterPatch(patches);
++          var filteredInversePatches = core.filterPatch(inversePatches);
++          if (filteredInversePatches.length > 0) {
++            options.id = ctx_.currentSheetId;
++            if (options.deleteSheetOp) {
++              var target = ctx_.luckysheetfile.filter(function (sheet) {
++                var _options$deleteSheetO;
++                return sheet.id === ((_options$deleteSheetO = options.deleteSheetOp) === null || _options$deleteSheetO === void 0 ? void 0 : _options$deleteSheetO.id);
++              });
++              if (target) {
++                var index = core.getSheetIndex(ctx_, options.deleteSheetOp.id);
++                options.deletedSheet = {
++                  id: options.deleteSheetOp.id,
++                  index: index,
++                  value: ___default['default'].cloneDeep(ctx_.luckysheetfile[index])
++                };
++                options.deletedSheet.value.celldata = dataToCelldata(options.deletedSheet.value.data);
++                delete options.deletedSheet.value.data;
++                options.deletedSheet.value.status = 0;
++                filteredInversePatches = [{
++                  op: "add",
++                  path: ["luckysheetfile", 0],
++                  value: options.deletedSheet.value
++                }];
++              }
++            } else if (options.addSheetOp) {
++              options.addSheet = {};
++              options.addSheet.id = result.luckysheetfile[result.luckysheetfile.length - 1].id;
+             }
+-          } else if (options.addSheetOp) {
+-            options.addSheet = {};
+-            options.addSheet.id = result.luckysheetfile[result.luckysheetfile.length - 1].id;
++            pushUndoHistoryEntry(globalCache.current.undoList, {
++              patches: filteredPatches,
++              inversePatches: filteredInversePatches,
++              options: options
++            });
++            trimBoundedUndoList(globalCache.current.undoList);
++            globalCache.current.historySeq = (globalCache.current.historySeq || 0) + 1;
++            globalCache.current.redoList = [];
++            emitOp(result, filteredPatches, options);
++          }
++        } else {
++          var _patches$, _patches$$value, _ctx_$luckysheetfile;
++          if ((patches === null || patches === void 0 ? void 0 : (_patches$ = patches[0]) === null || _patches$ === void 0 ? void 0 : (_patches$$value = _patches$.value) === null || _patches$$value === void 0 ? void 0 : _patches$$value.length) < (ctx_ === null || ctx_ === void 0 ? void 0 : (_ctx_$luckysheetfile = ctx_.luckysheetfile) === null || _ctx_$luckysheetfile === void 0 ? void 0 : _ctx_$luckysheetfile.length)) {
++            reduceUndoList(result, ctx_);
            }
 -          globalCache.current.undoList.push({
-+          pushUndoHistoryEntry(globalCache.current.undoList, {
-             patches: filteredPatches,
-             inversePatches: filteredInversePatches,
-             options: options
-           });
-+          trimBoundedUndoList(globalCache.current.undoList);
-           globalCache.current.redoList = [];
-           emitOp(result, filteredPatches, options);
+-            patches: filteredPatches,
+-            inversePatches: filteredInversePatches,
+-            options: options
+-          });
+-          globalCache.current.redoList = [];
+-          emitOp(result, filteredPatches, options);
+-        }
+-      } else {
+-        var _patches$, _patches$$value, _ctx_$luckysheetfile;
+-        if ((patches === null || patches === void 0 ? void 0 : (_patches$ = patches[0]) === null || _patches$ === void 0 ? void 0 : (_patches$$value = _patches$.value) === null || _patches$$value === void 0 ? void 0 : _patches$$value.length) < (ctx_ === null || ctx_ === void 0 ? void 0 : (_ctx_$luckysheetfile = ctx_.luckysheetfile) === null || _ctx_$luckysheetfile === void 0 ? void 0 : _ctx_$luckysheetfile.length)) {
+-          reduceUndoList(result, ctx_);
          }
-@@ -11050,7 +11487,16 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
-           delete inversedOptions.addSheet.value.data;
-         }
-         emitOp(newContext, history.inversePatches, inversedOptions, true);
--        if (((_history$options4 = history.options) === null || _history$options4 === void 0 ? void 0 : _history$options4.deleteRowColOp) || ((_history$options5 = history.options) === null || _history$options5 === void 0 ? void 0 : _history$options5.insertRowColOp) || ((_history$options6 = history.options) === null || _history$options6 === void 0 ? void 0 : _history$options6.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "undo");
-+        if (((_history$options4 = history.options) === null || _history$options4 === void 0 ? void 0 : _history$options4.deleteRowColOp) || ((_history$options5 = history.options) === null || _history$options5 === void 0 ? void 0 : _history$options5.insertRowColOp) || ((_history$options6 = history.options) === null || _history$options6 === void 0 ? void 0 : _history$options6.restoreDeletedCells)) {
-+          newContext.formulaCache.formulaCellInfoMap = null;
-+        } else {
-+          if (Array.isArray(history.inversePatches) && history.inversePatches.some(function (patch) {
-+            return Boolean(patch && Array.isArray(patch.path) && patch.path.length === 3 && patch.path[0] === "luckysheetfile" && typeof patch.path[1] === "number" && patch.path[2] === "name");
-+          })) {
-+            newContext.formulaCache.formulaCellInfoMap = null;
-+          }
-+          newContext.formulaCache.updateFormulaCache(newContext, history, "undo");
-+        }
-         return newContext;
-       });
-     }
-@@ -11061,9 +11507,19 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
++        return result;
++      } finally {
++        markSettled();
+       }
+-      return result;
+     });
+-  }, [emitOp]);
++  }, [beginContextUpdate, emitOp]);
+   var handleUndo = React.useCallback(function () {
+     var history = globalCache.current.undoList.pop();
+     if (history) {
++      var markSettled = beginContextUpdate();
        setContext(function (ctx_) {
-         var _history$options7, _history$options8, _history$options9;
-         var newContext = produce.applyPatches(ctx_, history.patches);
--        globalCache.current.undoList.push(history);
-+        pushUndoHistoryEntry(globalCache.current.undoList, history);
-+        trimBoundedUndoList(globalCache.current.undoList);
-         emitOp(newContext, history.patches, history.options);
--        if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "redo");
-+        if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) {
-+          newContext.formulaCache.formulaCellInfoMap = null;
-+        } else {
-+          if (Array.isArray(history.patches) && history.patches.some(function (patch) {
-+            return Boolean(patch && Array.isArray(patch.path) && patch.path.length === 3 && patch.path[0] === "luckysheetfile" && typeof patch.path[1] === "number" && patch.path[2] === "name");
-+          })) {
-+            newContext.formulaCache.formulaCellInfoMap = null;
+-        var _history$options, _history$options3, _history$options4, _history$options5, _history$options6;
+-        if ((_history$options = history.options) === null || _history$options === void 0 ? void 0 : _history$options.deleteSheetOp) {
+-          var _history$options$dele, _history$options$dele2;
+-          history.inversePatches[0].path[1] = ctx_.luckysheetfile.length;
+-          var order = (_history$options$dele = history.options.deletedSheet) === null || _history$options$dele === void 0 ? void 0 : (_history$options$dele2 = _history$options$dele.value) === null || _history$options$dele2 === void 0 ? void 0 : _history$options$dele2.order;
+-          var sheetsRight = ctx_.luckysheetfile.filter(function (sheet) {
+-            var _history$options2, _history$options2$del;
+-            return (sheet === null || sheet === void 0 ? void 0 : sheet.order) >= order && sheet.id !== (history === null || history === void 0 ? void 0 : (_history$options2 = history.options) === null || _history$options2 === void 0 ? void 0 : (_history$options2$del = _history$options2.deleteSheetOp) === null || _history$options2$del === void 0 ? void 0 : _history$options2$del.id);
+-          });
+-          ___default['default'].forEach(sheetsRight, function (sheet) {
+-            history.inversePatches.push({
+-              op: "replace",
+-              path: ["luckysheetfile", core.getSheetIndex(ctx_, sheet.id), "order"],
+-              value: (sheet === null || sheet === void 0 ? void 0 : sheet.order) + 1
++        try {
++          var _history$options, _history$options3, _history$options4, _history$options5, _history$options6;
++          if ((_history$options = history.options) === null || _history$options === void 0 ? void 0 : _history$options.deleteSheetOp) {
++            var _history$options$dele, _history$options$dele2;
++            history.inversePatches[0].path[1] = ctx_.luckysheetfile.length;
++            var order = (_history$options$dele = history.options.deletedSheet) === null || _history$options$dele === void 0 ? void 0 : (_history$options$dele2 = _history$options$dele.value) === null || _history$options$dele2 === void 0 ? void 0 : _history$options$dele2.order;
++            var sheetsRight = ctx_.luckysheetfile.filter(function (sheet) {
++              var _history$options2, _history$options2$del;
++              return (sheet === null || sheet === void 0 ? void 0 : sheet.order) >= order && sheet.id !== (history === null || history === void 0 ? void 0 : (_history$options2 = history.options) === null || _history$options2 === void 0 ? void 0 : (_history$options2$del = _history$options2.deleteSheetOp) === null || _history$options2$del === void 0 ? void 0 : _history$options2$del.id);
+             });
+-          });
+-        }
+-        var newContext = produce.applyPatches(ctx_, history.inversePatches);
+-        globalCache.current.redoList.push(history);
+-        var inversedOptions = core.inverseRowColOptions(history.options);
+-        if (inversedOptions === null || inversedOptions === void 0 ? void 0 : inversedOptions.insertRowColOp) {
+-          inversedOptions.restoreDeletedCells = true;
+-        }
+-        if ((_history$options3 = history.options) === null || _history$options3 === void 0 ? void 0 : _history$options3.addSheetOp) {
+-          var _inversedOptions$addS;
+-          var index = core.getSheetIndex(ctx_, history.options.addSheet.id);
+-          inversedOptions.addSheet = {
+-            id: history.options.addSheet.id,
+-            index: index,
+-            value: ___default['default'].cloneDeep(ctx_.luckysheetfile[index])
+-          };
+-          inversedOptions.addSheet.value.celldata = dataToCelldata((_inversedOptions$addS = inversedOptions.addSheet.value) === null || _inversedOptions$addS === void 0 ? void 0 : _inversedOptions$addS.data);
+-          delete inversedOptions.addSheet.value.data;
++            ___default['default'].forEach(sheetsRight, function (sheet) {
++              history.inversePatches.push({
++                op: "replace",
++                path: ["luckysheetfile", core.getSheetIndex(ctx_, sheet.id), "order"],
++                value: (sheet === null || sheet === void 0 ? void 0 : sheet.order) + 1
++              });
++            });
 +          }
-+          newContext.formulaCache.updateFormulaCache(newContext, history, "redo");
-+        }
-         return newContext;
++          var newContext = produce.applyPatches(ctx_, history.inversePatches);
++          globalCache.current.redoList.push(history);
++          var inversedOptions = core.inverseRowColOptions(history.options);
++          if (inversedOptions === null || inversedOptions === void 0 ? void 0 : inversedOptions.insertRowColOp) {
++            inversedOptions.restoreDeletedCells = true;
++          }
++          if ((_history$options3 = history.options) === null || _history$options3 === void 0 ? void 0 : _history$options3.addSheetOp) {
++            var _inversedOptions$addS;
++            var index = core.getSheetIndex(ctx_, history.options.addSheet.id);
++            inversedOptions.addSheet = {
++              id: history.options.addSheet.id,
++              index: index,
++              value: ___default['default'].cloneDeep(ctx_.luckysheetfile[index])
++            };
++            inversedOptions.addSheet.value.celldata = dataToCelldata((_inversedOptions$addS = inversedOptions.addSheet.value) === null || _inversedOptions$addS === void 0 ? void 0 : _inversedOptions$addS.data);
++            delete inversedOptions.addSheet.value.data;
++          }
++          emitOp(newContext, history.inversePatches, inversedOptions, true);
++          if (((_history$options4 = history.options) === null || _history$options4 === void 0 ? void 0 : _history$options4.deleteRowColOp) || ((_history$options5 = history.options) === null || _history$options5 === void 0 ? void 0 : _history$options5.insertRowColOp) || ((_history$options6 = history.options) === null || _history$options6 === void 0 ? void 0 : _history$options6.restoreDeletedCells)) {
++            newContext.formulaCache.formulaCellInfoMap = null;
++          } else {
++            if (Array.isArray(history.inversePatches) && history.inversePatches.some(function (patch) {
++              return Boolean(patch && Array.isArray(patch.path) && patch.path.length === 3 && patch.path[0] === "luckysheetfile" && typeof patch.path[1] === "number" && patch.path[2] === "name");
++            })) {
++              newContext.formulaCache.formulaCellInfoMap = null;
++            }
++            newContext.formulaCache.updateFormulaCache(newContext, history, "undo");
++          }
++          return newContext;
++        } finally {
++          markSettled();
+         }
+-        emitOp(newContext, history.inversePatches, inversedOptions, true);
+-        if (((_history$options4 = history.options) === null || _history$options4 === void 0 ? void 0 : _history$options4.deleteRowColOp) || ((_history$options5 = history.options) === null || _history$options5 === void 0 ? void 0 : _history$options5.insertRowColOp) || ((_history$options6 = history.options) === null || _history$options6 === void 0 ? void 0 : _history$options6.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "undo");
+-        return newContext;
        });
      }
-@@ -11100,12 +11556,23 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+-  }, [emitOp]);
++  }, [beginContextUpdate, emitOp]);
+   var handleRedo = React.useCallback(function () {
+     var history = globalCache.current.redoList.pop();
+     if (history) {
++      var markSettled = beginContextUpdate();
+       setContext(function (ctx_) {
+-        var _history$options7, _history$options8, _history$options9;
+-        var newContext = produce.applyPatches(ctx_, history.patches);
+-        globalCache.current.undoList.push(history);
+-        emitOp(newContext, history.patches, history.options);
+-        if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) newContext.formulaCache.formulaCellInfoMap = null;else newContext.formulaCache.updateFormulaCache(newContext, history, "redo");
+-        return newContext;
++        try {
++          var _history$options7, _history$options8, _history$options9;
++          var newContext = produce.applyPatches(ctx_, history.patches);
++          pushUndoHistoryEntry(globalCache.current.undoList, history);
++          trimBoundedUndoList(globalCache.current.undoList);
++          globalCache.current.historySeq = (globalCache.current.historySeq || 0) + 1;
++          emitOp(newContext, history.patches, history.options);
++          if (((_history$options7 = history.options) === null || _history$options7 === void 0 ? void 0 : _history$options7.deleteRowColOp) || ((_history$options8 = history.options) === null || _history$options8 === void 0 ? void 0 : _history$options8.insertRowColOp) || ((_history$options9 = history.options) === null || _history$options9 === void 0 ? void 0 : _history$options9.restoreDeletedCells)) {
++            newContext.formulaCache.formulaCellInfoMap = null;
++          } else {
++            if (Array.isArray(history.patches) && history.patches.some(function (patch) {
++              return Boolean(patch && Array.isArray(patch.path) && patch.path.length === 3 && patch.path[0] === "luckysheetfile" && typeof patch.path[1] === "number" && patch.path[2] === "name");
++            })) {
++              newContext.formulaCache.formulaCellInfoMap = null;
++            }
++            newContext.formulaCache.updateFormulaCache(newContext, history, "redo");
++          }
++          return newContext;
++        } finally {
++          markSettled();
++        }
+       });
+     }
+-  }, [emitOp]);
++  }, [beginContextUpdate, emitOp]);
+   React.useEffect(function () {
+     if (context.luckysheet_select_save != null) {
+       var _mergedSettings$hooks, _mergedSettings$hooks2;
+@@ -11100,12 +11614,23 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
            core.ensureSheetIndex(draftData, mergedSettings.generateSheetId);
          });
          draftCtx.luckysheetfile = newData;
@@ -2130,7 +2655,7 @@ index e404551..3ec41fe 100644
          });
        }
        if (mergedSettings.devicePixelRatio > 0) {
-@@ -11138,17 +11605,21 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11138,17 +11663,21 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
        if (___default['default'].isEmpty(draftCtx.luckysheet_select_save) && !___default['default'].isEmpty(sheet.luckysheet_select_save)) {
          draftCtx.luckysheet_select_save = sheet.luckysheet_select_save;
        }
@@ -2155,7 +2680,7 @@ index e404551..3ec41fe 100644
            }];
          }
        }
-@@ -11219,31 +11690,139 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11219,31 +11748,139 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
        if (!clipboardData) {
          clipboardData = window.clipboardData;
        }
@@ -2316,7 +2841,7 @@ index e404551..3ec41fe 100644
          } catch (err) {
            console.error(err);
          }
-@@ -11260,7 +11839,66 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11260,7 +11897,101 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      };
    }, [onPaste]);
    React.useImperativeHandle(ref, function () {
@@ -2332,8 +2857,43 @@ index e404551..3ec41fe 100644
 +      getHistoryDepth: function getHistoryDepth() {
 +        return {
 +          undo: Array.isArray(globalCache.current.undoList) ? globalCache.current.undoList.length : 0,
-+          redo: Array.isArray(globalCache.current.redoList) ? globalCache.current.redoList.length : 0
++          redo: Array.isArray(globalCache.current.redoList) ? globalCache.current.redoList.length : 0,
++          seq: typeof globalCache.current.historySeq === "number" ? globalCache.current.historySeq : 0
 +        };
++      },
++      waitForHistoryFlush: function waitForHistoryFlush(timeoutMs) {
++        var cache = globalCache.current;
++        if (cache.unmounted) {
++          return Promise.resolve(false);
++        }
++        if (!cache.pendingContextUpdates || cache.pendingContextUpdates <= 0) {
++          return Promise.resolve(true);
++        }
++        var limit = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 2000;
++        return new Promise(function (resolve) {
++          var done = false;
++          var timer = null;
++          var waiter = function (flushed) {
++            if (done) return;
++            done = true;
++            if (timer !== null) {
++              clearTimeout(timer);
++              timer = null;
++            }
++            resolve(Boolean(flushed));
++          };
++          if (!Array.isArray(cache.contextFlushWaiters)) {
++            cache.contextFlushWaiters = [];
++          }
++          cache.contextFlushWaiters.push(waiter);
++          timer = setTimeout(function () {
++            if (Array.isArray(cache.contextFlushWaiters)) {
++              var idx = cache.contextFlushWaiters.indexOf(waiter);
++              if (idx !== -1) cache.contextFlushWaiters.splice(idx, 1);
++            }
++            waiter(false);
++          }, limit);
++        });
 +      },
 +      clearRedoHistory: function clearRedoHistory() {
 +        globalCache.current.redoList = [];
@@ -2384,7 +2944,7 @@ index e404551..3ec41fe 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = core.getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11290,9 +11928,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11290,9 +12021,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React__default['default'].createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,
