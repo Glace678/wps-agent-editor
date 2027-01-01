@@ -652,6 +652,36 @@ async function testPdfViewerFindFlow(): Promise<void> {
     await flushUi(act, 10)
     assert.ok(worker.requests.filter((r) => r.type === 'loadTextLayer').length > closedLoadCount)
     assert.equal(worker.requests.filter((r) => r.type === 'searchText').length, closedSearchCount)
+
+    // Verify documentBridge.locateDetailed + PdfViewer cursor-moved subscriber preserves multi-line rects (2 boxes, not 1 union bbox).
+    const { documentBridge } = await import('../src/lightweight-office/agent/document-bridge')
+    const crossLineRects = [
+      { x: 0.65, y: 0.42, width: 0.25, height: 0.03 },
+      { x: 0.1, y: 0.46, width: 0.3, height: 0.03 },
+    ]
+    mockSearchResponse = {
+      query: 'cross line phrase',
+      matches: [
+        { pageIndex: 0, rects: crossLineRects },
+      ],
+      truncated: false,
+      hasSelectableText: true,
+    }
+    const locateResultRef: { current: Awaited<ReturnType<typeof documentBridge.locateDetailed>> | null } = { current: null }
+    await act(async () => {
+      locateResultRef.current = await documentBridge.locateDetailed({
+        filePath: '/mock/find-bar.pdf',
+        engine: 'pdf',
+        position: { page: 1 },
+        searchText: 'cross line phrase',
+        matchIndex: 0,
+      })
+    })
+    await flushUi(act, 6)
+    assert.equal(locateResultRef.current?.ok, true, 'mounted PdfViewer locateDetailed should succeed')
+    assert.deepEqual(locateResultRef.current?.rects, crossLineRects)
+    const highlightBoxes = host.querySelectorAll('[data-testid="pdf-locate-highlight-0"] [data-pdf-locate-highlight="true"]')
+    assert.equal(highlightBoxes.length, 2, 'PdfViewer cursor-moved subscriber must preserve 2 line rects instead of collapsing to 1 union bbox')
   } finally {
     await act(async () => {
       root.unmount()

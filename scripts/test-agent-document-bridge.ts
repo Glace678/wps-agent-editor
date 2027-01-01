@@ -9490,6 +9490,193 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyPdfPerPageMatchIndexSnippetsAndMultiLineRects(): Promise<void> {
+  documentBridge.clear()
+
+  const pages = [
+    { index: 0, width: 612, height: 792 },
+    { index: 1, width: 612, height: 792 },
+    { index: 2, width: 612, height: 792 },
+  ]
+  const pageTexts = new Map<number, string>([
+    [1, 'P1-Intro clause first-hit. Some filler text in the middle. P1-Outro clause second-hit.'],
+    [2, 'Alpha-P2-First clause context-one. Beta-P2-Second clause context-two. Gamma-P2-Third clause context-three.'],
+    [3, 'Solo-P3-Only clause final-hit. Also spans across a cross line phrase in two lines.'],
+  ])
+  const crossLineRects: PdfNormalizedRect[] = [
+    { x: 0.65, y: 0.42, width: 0.25, height: 0.03 },
+    { x: 0.1, y: 0.46, width: 0.3, height: 0.03 },
+  ]
+  const clauseMatches = [
+    { pageIndex: 0, rects: [{ x: 0.1, y: 0.15, width: 0.12, height: 0.03 }] },
+    { pageIndex: 0, rects: [{ x: 0.1, y: 0.55, width: 0.12, height: 0.03 }] },
+    { pageIndex: 1, rects: [{ x: 0.1, y: 0.1, width: 0.12, height: 0.03 }] },
+    { pageIndex: 1, rects: [{ x: 0.1, y: 0.4, width: 0.12, height: 0.03 }] },
+    { pageIndex: 1, rects: [{ x: 0.1, y: 0.7, width: 0.12, height: 0.03 }] },
+    { pageIndex: 2, rects: [{ x: 0.1, y: 0.2, width: 0.12, height: 0.03 }] },
+  ]
+  const crossLineMatches = [
+    { pageIndex: 2, rects: crossLineRects },
+  ]
+
+  const mockClient = {
+    async extractText(options?: { startPage?: number; endPage?: number }): Promise<string> {
+      const start = Math.max(1, options?.startPage ?? 1)
+      const end = Math.min(3, options?.endPage ?? 3)
+      const sections: string[] = []
+      for (let p = start; p <= end; p += 1) {
+        sections.push(`--- Page ${p} / 3 ---\n${pageTexts.get(p) ?? ''}`)
+      }
+      return `[PDF Document: pages ${start}-${end} of 3]\n\n${sections.join('\n\n')}`
+    },
+    async searchText(query: string, options?: { startPage?: number; endPage?: number }) {
+      const startPage = options?.startPage ?? 1
+      const endPage = options?.endPage ?? 3
+      let source: Array<{ pageIndex: number; rects: PdfNormalizedRect[] }> = []
+      if (query === 'clause') {
+        source = clauseMatches
+      } else if (query === 'cross line phrase') {
+        source = crossLineMatches
+      }
+      return {
+        query,
+        matches: source.filter((m) => (m.pageIndex + 1) >= startPage && (m.pageIndex + 1) <= endPage),
+        truncated: false,
+        hasSelectableText: true,
+      }
+    },
+  } as unknown as MuPdfWorkerClient
+
+  const locatedRegions: Array<{ page: number; bbox?: PdfNormalizedRect; rects?: PdfNormalizedRect[] }> = []
+  const editEpochRef = { current: 1 }
+  const cachedExtractRef: { current: PdfCachedExtractEntry | null } = { current: null }
+  const textLayers = new Map<number, { pageIndex: number; lines: Array<{ text: string; x: number; y: number; width: number; height: number; spans: never[] }>; paragraphs: never[]; images: never[] }>([
+    [0, { pageIndex: 0, lines: [{ text: pageTexts.get(1)!, x: 0, y: 0, width: 1, height: 0.1, spans: [] }], paragraphs: [], images: [] }],
+    [1, { pageIndex: 1, lines: [{ text: pageTexts.get(2)!, x: 0, y: 0, width: 1, height: 0.1, spans: [] }], paragraphs: [], images: [] }],
+    [2, { pageIndex: 2, lines: [{ text: pageTexts.get(3)!, x: 0, y: 0, width: 1, height: 0.1, spans: [] }], paragraphs: [], images: [] }],
+  ])
+  const fallbackFace: SystemFontFace = {
+    fontId: 'builtin:Helvetica',
+    familyName: 'Helvetica',
+    displayName: 'Helvetica',
+    faceName: 'Regular',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+    stretch: 100,
+    embedding: 'installable',
+    subsetAllowed: true,
+    outlineEmbeddingAllowed: true,
+  }
+
+  const adapter = createPdfBridgeAdapter(
+    () => ({
+      filePath: 'multi-page-3.pdf',
+      pages,
+      canAnnotate: true,
+      clientRef: { current: mockClient },
+      pagesRef: { current: pages },
+      currentPageRef: { current: 1 },
+      annotationsRef: { current: [] },
+      editEpochRef,
+      queuedEditsRef: { current: 0 },
+      mutationQueueRef: { current: Promise.resolve() },
+      bodyEditedPagesRef: { current: new Set() },
+      forcedRerenderRef: { current: new Set() },
+      textLayersRef: { current: textLayers },
+      setTextLayerVersion: () => {},
+      setRenderDispatchTick: () => {},
+      applyMutationResult: () => {},
+      eligibleFontFaces: [fallbackFace],
+      selectFontFace: () => fallbackFace,
+      upsertText: async () => ({ annotations: [], canUndo: true, canRedo: false, dirty: true }),
+      withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
+      locateRegion: (target) => {
+        locatedRegions.push(target)
+      },
+    }),
+    cachedExtractRef,
+  )
+
+  documentBridge.setPdfAdapter(adapter, 'multi-page-3.pdf')
+  const docVersion = adapter.getDocVersion!()
+
+  // 1. searchMatches returns 0-based per-page matchIndex and distinct per-occurrence snippets.
+  const allClauseMatches = await adapter.searchMatches!('clause')
+  assert.equal(allClauseMatches.length, 6)
+  assert.deepEqual(
+    allClauseMatches.map((m) => ({ page: m.page, matchIndex: m.matchIndex })),
+    [
+      { page: 1, matchIndex: 0 },
+      { page: 1, matchIndex: 1 },
+      { page: 2, matchIndex: 0 },
+      { page: 2, matchIndex: 1 },
+      { page: 2, matchIndex: 2 },
+      { page: 3, matchIndex: 0 },
+    ],
+  )
+  const page2Matches = allClauseMatches.filter((m) => m.page === 2)
+  assert.equal(page2Matches.length, 3)
+  assert.ok(page2Matches[0]!.snippet.includes('Alpha-P2-First'), `unexpected p2[0] snippet: ${page2Matches[0]!.snippet}`)
+  assert.ok(page2Matches[1]!.snippet.includes('Beta-P2-Second'), `unexpected p2[1] snippet: ${page2Matches[1]!.snippet}`)
+  assert.ok(page2Matches[2]!.snippet.includes('Gamma-P2-Third'), `unexpected p2[2] snippet: ${page2Matches[2]!.snippet}`)
+  assert.equal(new Set(page2Matches.map((m) => m.snippet)).size, 3, 'same-page snippets must be distinct')
+
+  // 2. Passing every searchMatches entry directly into locateDetailed succeeds with exact coordinates.
+  for (let i = 0; i < allClauseMatches.length; i += 1) {
+    const match = allClauseMatches[i]!
+    const res = await documentBridge.locateDetailed({
+      filePath: 'multi-page-3.pdf',
+      engine: 'pdf',
+      position: { page: match.page },
+      searchText: 'clause',
+      matchIndex: match.matchIndex,
+      docVersion,
+    })
+    assert.equal(res.ok, true, `expected match ${i} (page ${match.page}, matchIndex ${match.matchIndex}) to locate`)
+    assert.equal(res.page, match.page)
+    assert.deepEqual(res.bbox, match.bbox)
+    assert.deepEqual(res.rects, match.rects)
+  }
+  // Explicitly assert page 2 match 0 hits y=0.1 and page 3 unique match hits y=0.2.
+  assert.equal(locatedRegions[2]?.page, 2)
+  assert.equal(locatedRegions[2]?.bbox?.y, 0.1)
+  assert.equal(locatedRegions[5]?.page, 3)
+  assert.equal(locatedRegions[5]?.bbox?.y, 0.2)
+
+  // 3. Cross-line match preserves 2 rects in LocateResult and cursor-moved event payload.
+  const cursorEvents: DocumentEvent[] = []
+  const unsubscribe = documentBridge.subscribeDocumentEvents((event) => {
+    if (event.type === 'cursor-moved') {
+      cursorEvents.push(event)
+    }
+  })
+
+  const crossMatches = await adapter.searchMatches!('cross line phrase')
+  assert.equal(crossMatches.length, 1)
+  assert.equal(crossMatches[0]!.page, 3)
+  assert.equal(crossMatches[0]!.matchIndex, 0)
+  assert.equal(crossMatches[0]!.rects.length, 2)
+
+  const crossLocate = await documentBridge.locateDetailed({
+    filePath: 'multi-page-3.pdf',
+    engine: 'pdf',
+    position: { page: crossMatches[0]!.page },
+    searchText: 'cross line phrase',
+    matchIndex: crossMatches[0]!.matchIndex,
+    docVersion,
+  })
+  assert.equal(crossLocate.ok, true)
+  assert.equal(crossLocate.page, 3)
+  assert.deepEqual(crossLocate.rects, crossLineRects)
+  assert.equal(cursorEvents.length, 1)
+  assert.deepEqual(cursorEvents[0]!.rects, crossLineRects)
+  assert.ok(cursorEvents[0]!.bbox, 'cursor-moved should retain union bbox for backward compatibility')
+
+  unsubscribe()
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9521,6 +9708,7 @@ async function main(): Promise<void> {
   await verifyCase03Case04AndPdfAsyncRevisionGuards()
   await verifyCase05And06RollbackHistoryIsolation()
   await verifyPdfPageCacheBudgetOutlineAndLocate()
+  await verifyPdfPerPageMatchIndexSnippetsAndMultiLineRects()
   await verifyWordStructureCacheAndDuplicateParagraphLocate()
   await verifyReadOutlineSliceVersionAndReadonlyLocator()
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()

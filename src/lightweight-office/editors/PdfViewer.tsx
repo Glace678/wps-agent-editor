@@ -3768,6 +3768,10 @@ export function PdfViewer({
       if (typeof page !== 'number' || !Number.isInteger(page) || page < 1 || (totalPages > 0 && page > totalPages)) {
         return
       }
+      if (event.rects && event.rects.length > 0) {
+        locateRegion({ page, rects: event.rects })
+        return
+      }
       if (event.bbox) {
         locateRegion({ page, bbox: event.bbox })
         return
