@@ -1,4 +1,4 @@
-import type { PdfAuxFontPayload, PdfFontDescriptor, PdfImageAnnotationRecord, PdfRotation, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
+import type { PdfAuxFontPayload, PdfFontDescriptor, PdfImageAnnotationRecord, PdfRotation, PdfTextAlign, PdfTextAnnotationRecord, PdfTextSpan } from './mupdf-protocol'
 import { PDF_TEXT_WRAP_TOLERANCE } from './pdf-text-paragraphs'
 import { BUILTIN_PDF_FONTS, MAX_FONT_BYTES } from './worker/wae-limits'
 import { destroyObject, withPdfHandles } from './worker/handles'
@@ -171,6 +171,52 @@ export function wrapText(
   return lines
 }
 
+export function expandAxisRange(
+  start: number,
+  end: number,
+  targetSpan: number,
+  align: PdfTextAlign | undefined,
+  minBound: number,
+  maxBound: number,
+  forward: boolean,
+): [number, number] {
+  const currentSpan = Math.max(1, end - start)
+  if (align === 'right') {
+    if (forward) {
+      const nextStart = Math.max(minBound, end - targetSpan)
+      const nextEnd = Math.min(maxBound, Math.max(end, nextStart + targetSpan))
+      return [nextStart, nextEnd]
+    }
+    const nextEnd = Math.min(maxBound, start + targetSpan)
+    const nextStart = Math.max(minBound, Math.min(start, nextEnd - targetSpan))
+    return [nextStart, nextEnd]
+  }
+  if (align === 'center') {
+    const center = (start + end) / 2
+    const maxSpan = Math.max(currentSpan, maxBound - minBound)
+    const targetW = Math.min(maxSpan, targetSpan)
+    let nextStart = center - targetW / 2
+    let nextEnd = center + targetW / 2
+    if (nextStart < minBound) {
+      nextEnd = Math.min(maxBound, nextEnd + (minBound - nextStart))
+      nextStart = minBound
+    }
+    if (nextEnd > maxBound) {
+      nextStart = Math.max(minBound, nextStart - (nextEnd - maxBound))
+      nextEnd = maxBound
+    }
+    return [nextStart, nextEnd]
+  }
+  if (forward) {
+    const maxSpan = Math.max(currentSpan, maxBound - start)
+    const nextSpan = Math.min(maxSpan, Math.max(currentSpan, targetSpan))
+    return [start, start + nextSpan]
+  }
+  const maxSpan = Math.max(currentSpan, end - minBound)
+  const nextSpan = Math.min(maxSpan, Math.max(currentSpan, targetSpan))
+  return [end - nextSpan, end]
+}
+
 export function buildAppearanceMatrix(
   page: InstanceType<typeof mupdf.PDFPage>,
   rect: [number, number, number, number],
@@ -339,47 +385,32 @@ export function applyTextAppearance(
         Math.max(max, measureVisualLineWidth(visualSpans[idx]) + (idx === 0 ? firstLineIndent : 0) + 2)
       ), width)
       if (neededWidth > width) {
-        if (relativeDelta === 0) {
-          if (record.align === 'right') {
-            const nextLeft = Math.max(bounds[0] + 2, rect[2] - neededWidth)
-            const nextRight = Math.min(bounds[2] - 2, Math.max(rect[2], nextLeft + neededWidth))
-            rect[0] = nextLeft
-            rect[2] = nextRight
-            width = Math.max(1, rect[2] - rect[0])
-          } else if (record.align === 'center') {
-            const center = (rect[0] + rect[2]) / 2
-            const maxSpan = Math.max(width, bounds[2] - bounds[0] - 4)
-            const targetW = Math.min(maxSpan, neededWidth)
-            let nextLeft = center - targetW / 2
-            let nextRight = center + targetW / 2
-            if (nextLeft < bounds[0] + 2) {
-              nextRight = Math.min(bounds[2] - 2, nextRight + (bounds[0] + 2 - nextLeft))
-              nextLeft = bounds[0] + 2
-            }
-            if (nextRight > bounds[2] - 2) {
-              nextLeft = Math.max(bounds[0] + 2, nextLeft - (nextRight - (bounds[2] - 2)))
-              nextRight = bounds[2] - 2
-            }
-            rect[0] = nextLeft
-            rect[2] = nextRight
-            width = Math.max(1, rect[2] - rect[0])
-          } else {
-            const maxPageWidth = Math.max(width, bounds[2] - rect[0] - 2)
-            width = Math.min(maxPageWidth, Math.max(width, neededWidth))
-            rect[2] = rect[0] + width
-          }
-        } else if (relativeDelta === 90) {
-          const maxSpan = Math.max(width, bounds[3] - rect[1] - 2)
-          width = Math.min(maxSpan, neededWidth)
-          rect[3] = rect[1] + width
-        } else if (relativeDelta === 180) {
-          const maxSpan = Math.max(width, rect[2] - bounds[0] - 2)
-          width = Math.min(maxSpan, neededWidth)
-          rect[0] = rect[2] - width
+        if (relativeDelta === 0 || relativeDelta === 180) {
+          const [nextLeft, nextRight] = expandAxisRange(
+            rect[0],
+            rect[2],
+            neededWidth,
+            record.align,
+            bounds[0] + 2,
+            bounds[2] - 2,
+            relativeDelta === 0,
+          )
+          rect[0] = nextLeft
+          rect[2] = nextRight
+          width = Math.max(1, rect[2] - rect[0])
         } else {
-          const maxSpan = Math.max(width, rect[3] - bounds[1] - 2)
-          width = Math.min(maxSpan, neededWidth)
-          rect[1] = rect[3] - width
+          const [nextTop, nextBottom] = expandAxisRange(
+            rect[1],
+            rect[3],
+            neededWidth,
+            record.align,
+            bounds[1] + 2,
+            bounds[3] - 2,
+            relativeDelta === 90,
+          )
+          rect[1] = nextTop
+          rect[3] = nextBottom
+          width = Math.max(1, rect[3] - rect[1])
         }
       }
     } else {
