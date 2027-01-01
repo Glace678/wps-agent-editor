@@ -13,8 +13,11 @@ import { importXlsxWorkbook } from '../src/lightweight-office/utils/xlsx-import-
 import {
   classifyXlsxImportError,
   countSheetCells,
+  decodeXlsxImportChunkedPayloadAsync,
   decodeXlsxImportPayload,
+  encodeXlsxImportChunkedPayload,
   encodeXlsxImportPayload,
+  isXlsxImportWorkerResponse,
   type XlsxImportWorkerRequest,
   type XlsxImportWorkerResponse,
 } from '../src/lightweight-office/utils/xlsx-import-protocol'
@@ -639,6 +642,269 @@ async function run() {
     assert.equal(capturedTransfers.length, 2)
     assert.equal(capturedTransfers[1], ownedBuf)
     assert.equal(terminatedCount, 2)
+  }
+
+  // 16. Chunked Transferable protocol round-trip equivalence (> 1,200 rows, > 4,500 cells)
+  {
+    const wb = new ExcelJS.Workbook()
+    const ws1 = wb.addWorksheet('LargeRows')
+    for (let r = 1; r <= 1250; r += 1) {
+      ws1.getCell(r, 1).value = r
+      ws1.getCell(r, 2).value = `Row-${r}`
+      ws1.getCell(r, 3).value = r * 10
+      ws1.getCell(r, 4).value = r % 2 === 0
+    }
+    ws1.getCell('A1').note = 'first-row-note'
+    const ws2 = wb.addWorksheet('Summary')
+    ws2.getCell('A1').value = { formula: 'SUM(LargeRows!A1:A10)', result: 55 }
+    ws2.getCell('B1').value = 'summary-label'
+    ws2.getCell('B1').note = 'summary-note'
+    wb.definedNames.add('Summary!$A$1', 'SummaryTotal')
+
+    const raw = await wb.xlsx.writeBuffer()
+    const buf = new Uint8Array(raw as ArrayBuffer | Uint8Array).slice().buffer
+    const direct = await xlsxBufferToSheetsWithMetadata(buf)
+
+    const legacyEncoded = encodeXlsxImportPayload({
+      sheets: direct.sheets,
+      definedNames: direct.definedNames,
+      workbookMetadata: direct.workbookMetadata,
+    })
+    const legacyDecoded = decodeXlsxImportPayload(legacyEncoded)
+
+    const chunked = encodeXlsxImportChunkedPayload({
+      sheets: direct.sheets,
+      definedNames: direct.definedNames,
+      workbookMetadata: direct.workbookMetadata,
+    })
+    assert.ok(chunked.metaBuffer instanceof ArrayBuffer)
+    assert.ok(chunked.cellChunks.length >= 2, 'Expected multiple cell chunks for > 1,200 rows / > 4,500 cells')
+    let expectedTotalBytes = chunked.metaBuffer.byteLength
+    for (let i = 0; i < chunked.cellChunks.length; i += 1) {
+      expectedTotalBytes += chunked.cellChunks[i].buffer.byteLength
+    }
+    assert.equal(chunked.totalBytes, expectedTotalBytes)
+
+    const chunkedDecoded = await decodeXlsxImportChunkedPayloadAsync(chunked)
+    assert.equal(
+      fingerprintExcelSheets(chunkedDecoded.sheets),
+      fingerprintExcelSheets(legacyDecoded.sheets),
+    )
+    assert.equal(
+      countSheetCells(chunkedDecoded.sheets),
+      countSheetCells(legacyDecoded.sheets),
+    )
+    assert.deepEqual(chunkedDecoded.definedNames, legacyDecoded.definedNames)
+    assert.deepEqual(
+      extractWorkbookMetadataFromSheets(chunkedDecoded.sheets),
+      extractWorkbookMetadataFromSheets(legacyDecoded.sheets),
+    )
+
+    // 17. Time-slice yielding and AbortSignal cancellation (direct decoder & importXlsxWorkbook)
+    let fullYieldCount = 0
+    await decodeXlsxImportChunkedPayloadAsync(chunked, {
+      sliceBudgetMs: 0,
+      yieldToMain: async () => {
+        fullYieldCount += 1
+      },
+    })
+    assert.equal(
+      fullYieldCount,
+      chunked.cellChunks.length - 1,
+      'sliceBudgetMs=0 must yield between every chunk',
+    )
+
+    const directAbortController = new AbortController()
+    let abortYieldCount = 0
+    await assert.rejects(
+      () => decodeXlsxImportChunkedPayloadAsync(chunked, {
+        signal: directAbortController.signal,
+        sliceBudgetMs: 0,
+        yieldToMain: async () => {
+          abortYieldCount += 1
+          if (abortYieldCount === 1) {
+            directAbortController.abort()
+          }
+        },
+      }),
+      (err: unknown) => err instanceof Error && err.name === 'AbortError',
+    )
+    assert.equal(abortYieldCount, 1, 'Direct decoder must stop after first yield on abort')
+
+    // 18. Chunked Transferable handoff, protocol guard, and client-level abort during decoding
+    const capturedWorkerOutboundTransfers: Transferable[] = []
+    const makeChunkedFakeWorker = (): Worker => {
+      const listeners = new Map<string, Set<(event: Event) => void>>()
+      const fake = {
+        addEventListener(type: string, listener: (event: Event) => void) {
+          let set = listeners.get(type)
+          if (!set) {
+            set = new Set()
+            listeners.set(type, set)
+          }
+          set.add(listener)
+        },
+        removeEventListener(type: string, listener: (event: Event) => void) {
+          listeners.get(type)?.delete(listener)
+        },
+        postMessage(message: XlsxImportWorkerRequest) {
+          void xlsxBufferToSheetsWithMetadata(message.buffer).then((imported) => {
+            const chunkedPayload = encodeXlsxImportChunkedPayload({
+              sheets: imported.sheets,
+              definedNames: imported.definedNames,
+              workbookMetadata: imported.workbookMetadata,
+            })
+            const transferList: Transferable[] = [chunkedPayload.metaBuffer]
+            for (let i = 0; i < chunkedPayload.cellChunks.length; i += 1) {
+              transferList.push(chunkedPayload.cellChunks[i].buffer)
+            }
+            capturedWorkerOutboundTransfers.length = 0
+            for (let i = 0; i < transferList.length; i += 1) {
+              capturedWorkerOutboundTransfers.push(transferList[i])
+            }
+            const response: XlsxImportWorkerResponse = {
+              requestId: message.requestId,
+              ok: true,
+              chunkedPayload,
+              provisionalFingerprint: fingerprintExcelSheets(imported.sheets),
+              hasUnsupportedCharts: imported.hasUnsupportedCharts,
+              unsupportedChartCount: imported.unsupportedChartCount,
+              cellCount: countSheetCells(imported.sheets),
+            }
+            const handlers = listeners.get('message')
+            if (handlers) {
+              for (const handler of handlers) {
+                handler({ data: response } as MessageEvent<XlsxImportWorkerResponse>)
+              }
+            }
+          })
+        },
+        terminate() {
+          // no-op in fake worker
+        },
+      }
+      return fake as unknown as Worker
+    }
+
+    const clientChunkedResult = await importXlsxWorkbook(buf, {
+      forceWorker: true,
+      createWorker: makeChunkedFakeWorker,
+    })
+    assert.equal(clientChunkedResult.usedWorker, true)
+    assert.ok(clientChunkedResult.serializedChunkPayload)
+    assert.equal(
+      capturedWorkerOutboundTransfers.length,
+      1 + clientChunkedResult.serializedChunkPayload.cellChunks.length,
+    )
+    assert.equal(
+      capturedWorkerOutboundTransfers[0],
+      clientChunkedResult.serializedChunkPayload.metaBuffer,
+    )
+    for (let i = 0; i < clientChunkedResult.serializedChunkPayload.cellChunks.length; i += 1) {
+      assert.equal(
+        capturedWorkerOutboundTransfers[i + 1],
+        clientChunkedResult.serializedChunkPayload.cellChunks[i].buffer,
+      )
+    }
+    assert.equal(
+      fingerprintExcelSheets(clientChunkedResult.sheets),
+      clientChunkedResult.provisionalFingerprint,
+    )
+    assert.equal(
+      countSheetCells(clientChunkedResult.sheets),
+      countSheetCells(direct.sheets),
+    )
+    assert.deepEqual(clientChunkedResult.definedNames, direct.definedNames)
+
+    const clientAbortController = new AbortController()
+    let clientAbortYieldCount = 0
+    await assert.rejects(
+      () => importXlsxWorkbook(buf, {
+        forceWorker: true,
+        signal: clientAbortController.signal,
+        createWorker: makeChunkedFakeWorker,
+        decodeSliceBudgetMs: 0,
+        yieldToMain: async () => {
+          clientAbortYieldCount += 1
+          if (clientAbortYieldCount === 1) {
+            clientAbortController.abort()
+          }
+        },
+      }),
+      (err: unknown) => err instanceof Error && err.name === 'AbortError',
+    )
+    assert.equal(clientAbortYieldCount, 1, 'importXlsxWorkbook must stop decoding on first yield abort')
+
+    const validChunkedResponse: XlsxImportWorkerResponse = {
+      requestId: 1,
+      ok: true,
+      chunkedPayload: chunked,
+      provisionalFingerprint: 'h64:abc',
+      hasUnsupportedCharts: false,
+      unsupportedChartCount: 0,
+      cellCount: 5002,
+    }
+    assert.equal(isXlsxImportWorkerResponse(validChunkedResponse), true)
+    assert.equal(
+      isXlsxImportWorkerResponse({
+        requestId: 1,
+        ok: true,
+        provisionalFingerprint: 'h64:abc',
+        hasUnsupportedCharts: false,
+        unsupportedChartCount: 0,
+        cellCount: 0,
+      }),
+      false,
+      'Response missing both chunkedPayload and payloadBuffer must be rejected',
+    )
+    assert.equal(
+      isXlsxImportWorkerResponse({
+        ...validChunkedResponse,
+        chunkedPayload: {
+          metaBuffer: 'not-a-buffer',
+          cellChunks: [],
+          totalBytes: 0,
+        },
+      }),
+      false,
+      'Response with non-ArrayBuffer metaBuffer must be rejected',
+    )
+    assert.equal(
+      isXlsxImportWorkerResponse({
+        ...validChunkedResponse,
+        chunkedPayload: {
+          metaBuffer: chunked.metaBuffer,
+          cellChunks: [{ sheetIndex: -1, buffer: chunked.cellChunks[0].buffer }],
+          totalBytes: chunked.totalBytes,
+        },
+      }),
+      false,
+      'Response with negative sheetIndex must be rejected',
+    )
+    assert.equal(
+      isXlsxImportWorkerResponse({
+        ...validChunkedResponse,
+        chunkedPayload: {
+          metaBuffer: chunked.metaBuffer,
+          cellChunks: [{ sheetIndex: 0, buffer: 'bad' }],
+          totalBytes: chunked.totalBytes,
+        },
+      }),
+      false,
+      'Response with non-ArrayBuffer chunk buffer must be rejected',
+    )
+    assert.equal(
+      isXlsxImportWorkerResponse({
+        ...validChunkedResponse,
+        chunkedPayload: {
+          metaBuffer: chunked.metaBuffer,
+          cellChunks: [],
+          totalBytes: -1,
+        },
+      }),
+      false,
+      'Response with negative totalBytes must be rejected',
+    )
   }
 
   console.log('xlsx-import-bounds tests passed')

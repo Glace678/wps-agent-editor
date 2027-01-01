@@ -3,7 +3,7 @@ import { xlsxBufferToSheetsWithMetadata } from './xlsx-convert'
 import {
   classifyXlsxImportError,
   countSheetCells,
-  encodeXlsxImportPayload,
+  encodeXlsxImportChunkedPayload,
   type XlsxImportWorkerErrorResponse,
   type XlsxImportWorkerRequest,
   type XlsxImportWorkerResponse,
@@ -33,7 +33,7 @@ async function handleImportRequest(request: XlsxImportWorkerRequest): Promise<vo
             : {}),
         }
       : undefined
-    const payloadBuffer = encodeXlsxImportPayload({
+    const chunkedPayload = encodeXlsxImportChunkedPayload({
       sheets: imported.sheets,
       definedNames: imported.definedNames,
       workbookMetadata: jsonSafeMetadata && Object.keys(jsonSafeMetadata).length > 0
@@ -43,7 +43,7 @@ async function handleImportRequest(request: XlsxImportWorkerRequest): Promise<vo
     const response: XlsxImportWorkerSuccessResponse = {
       requestId: request.requestId,
       ok: true,
-      payloadBuffer,
+      chunkedPayload,
       provisionalFingerprint,
       hasUnsupportedCharts: imported.hasUnsupportedCharts,
       unsupportedChartCount: imported.unsupportedChartCount,
@@ -53,7 +53,11 @@ async function handleImportRequest(request: XlsxImportWorkerRequest): Promise<vo
       ...(preservedParts ? { preservedParts } : {}),
       cellCount,
     }
-    workerScope.postMessage(response, [payloadBuffer])
+    const transferList: Transferable[] = [chunkedPayload.metaBuffer]
+    for (let i = 0; i < chunkedPayload.cellChunks.length; i += 1) {
+      transferList.push(chunkedPayload.cellChunks[i].buffer)
+    }
+    workerScope.postMessage(response, transferList)
   } catch (error) {
     const response: XlsxImportWorkerErrorResponse = {
       requestId: request.requestId,
