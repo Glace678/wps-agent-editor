@@ -1128,11 +1128,30 @@ fn python_send_command_clears_pending_eval_and_emits_resumed_before_fast_paused(
     let _ = reader.join();
 }
 
+fn unwritable_child_stdin() -> ChildStdin {
+    #[cfg(unix)]
+    {
+        use std::os::fd::OwnedFd;
+        let file = std::fs::File::open("/dev/null").expect("open /dev/null read-only");
+        ChildStdin::from(OwnedFd::from(file))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::OwnedHandle;
+        let file = std::fs::File::open("NUL").expect("open NUL read-only");
+        ChildStdin::from(OwnedHandle::from(file))
+    }
+}
+
 #[test]
 fn python_write_failure_rolls_back_pending_eval_and_last_command() {
     let mut child = spawn_exiting_child();
-    let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+    let _ = child.stdin.take();
     let _ = child.wait();
+    // Wrap a read-only handle as ChildStdin so every write fails deterministically
+    // instead of depending on a pipe whose read end can be transiently held open
+    // across another parallel test's fork/exec window.
+    let stdin = Arc::new(Mutex::new(unwritable_child_stdin()));
 
     let (channel, _events) = capturing_channel();
     let mut parser = PdbParser::new(Vec::new());

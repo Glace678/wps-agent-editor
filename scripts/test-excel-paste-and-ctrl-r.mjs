@@ -457,18 +457,20 @@ test('TSV paste preserves @ text format verbatim and preserves compatible custom
   assert.equal(data[1][3].v, '#DIV/0!'); assert.equal(data[1][3].ct.t, 'e')
 })
 
-test('@fortune-sheet/react Workbook.onPaste parses HTML once and expands both rows and columns in a single setContextWithProduce transaction', () => {
+test('@fortune-sheet/react Workbook.onPaste parses HTML once and delegates expansion to core handlePaste in a single setContextWithProduce transaction', () => {
   for (const file of ['index.esm.js', 'index.js']) {
     const src = readFileSync(
       path.join(root, 'node_modules', '@fortune-sheet', 'react', 'dist', file),
       'utf8',
     )
-    assert.match(src, /var colToBeAdded = pasteCols \+ range\[0\]\.column\[0\] - curCols;/)
-    assert.match(src, /type:\s*"column"/)
-    assert.match(src, /handlePaste\(draftCtx,\s*e,\s*parsedEle\)/)
     const onPasteMatch = src.match(/var onPaste = (?:React\.)?useCallback\(function \(e\) \{\s*var _document\$activeEleme;[\s\S]*?\}, \[context, setContextWithProduce\]\);/)
     assert.ok(onPasteMatch, `expected Workbook.onPaste in ${file}`)
-    const produceCalls = onPasteMatch[0].match(/setContextWithProduce\(/g) || []
+    const onPasteBody = onPasteMatch[0]
+    assert.match(onPasteBody, /(?:core\.)?handlePaste\(draftCtx,\s*e,\s*parsedEle\)/)
+    assert.doesNotMatch(onPasteBody, /\binsertRowCol\(/)
+    assert.doesNotMatch(onPasteBody, /\bcanExpandForPaste\b/)
+    assert.doesNotMatch(onPasteBody, /\bcolToBeAdded\b/)
+    const produceCalls = onPasteBody.match(/setContextWithProduce\(/g) || []
     assert.equal(produceCalls.length, 1, `expected single setContextWithProduce transaction in ${file}, found ${produceCalls.length}`)
   }
 })
@@ -792,6 +794,195 @@ for (const [label, core] of [
       assert.equal(data[rBase][cBase].ps.value, 'note-0', `${label}: sibling tile (${rBase},${cBase}) ps unaffected`)
       assert.equal(data[rBase][cBase + 1].ct.fa, '0.00', `${label}: sibling tile (${rBase},${cBase}) ct unaffected`)
       assert.equal(data[rBase][cBase + 2].mc.rs, 2, `${label}: sibling tile (${rBase},${cBase}) mc unaffected`)
+    }
+  })
+
+  test(`${label}: out-of-bounds paste rejected by hasPartMC causes zero expansion and empty inversePatches`, () => {
+    const initialCtx = makeContext(4, 3)
+    initialCtx.formulaCache = new core.FormulaCache()
+    initialCtx.config = initialCtx.luckysheetfile[0].config
+    initialCtx.config.merge = { '2_1': { r: 2, c: 1, rs: 2, cs: 2 } }
+    initialCtx.luckysheetfile[0].data[2][1] = { v: 'M', m: 'M', mc: { r: 2, c: 1, rs: 2, cs: 2 } }
+    initialCtx.luckysheetfile[0].data[2][2] = { mc: { r: 2, c: 1 } }
+    initialCtx.luckysheetfile[0].data[3][1] = { mc: { r: 2, c: 1 } }
+    initialCtx.luckysheetfile[0].data[3][2] = { mc: { r: 2, c: 1 } }
+    // Paste 3x3 starting at (3, 2): overlaps merge (2..3, 1..2) partially and would expand to 6x5
+    initialCtx.luckysheet_select_save = [{ row: [3, 3], column: [2, 2], row_focus: 3, column_focus: 2 }]
+
+    const [afterPlain, , inversePlain] = produceWithPatches(initialCtx, (draftCtx) => {
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(draftCtx, makePasteEvent({ plain: 'A\tB\tC\nD\tE\tF\nG\tH\tI' }))
+    })
+    assert.equal(afterPlain.luckysheetfile[0].data.length, 4, `${label}: rows unchanged after hasPartMC plain reject`)
+    assert.equal(afterPlain.luckysheetfile[0].data[0].length, 3, `${label}: cols unchanged after hasPartMC plain reject`)
+    assert.equal(afterPlain.luckysheetfile[0].row, 4)
+    assert.equal(afterPlain.luckysheetfile[0].column, 3)
+    assert.equal(core.filterPatch(inversePlain).length, 0, `${label}: inversePatches empty on hasPartMC plain reject`)
+
+    const mockEle = makeMockHtmlTableEle([
+      ['A', 'B', 'C'],
+      ['D', 'E', 'F'],
+      ['G', 'H', 'I'],
+    ])
+    const [afterHtml, , inverseHtml] = produceWithPatches(initialCtx, (draftCtx) => {
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(draftCtx, makePasteEvent({ html: '<table><tr><td>A</td></tr></table>' }), mockEle)
+    })
+    assert.equal(afterHtml.luckysheetfile[0].data.length, 4, `${label}: rows unchanged after hasPartMC html reject`)
+    assert.equal(afterHtml.luckysheetfile[0].data[0].length, 3, `${label}: cols unchanged after hasPartMC html reject`)
+    assert.equal(core.filterPatch(inverseHtml).length, 0, `${label}: inversePatches empty on hasPartMC html reject`)
+  })
+
+  test(`${label}: out-of-bounds paste rejected by hooks.beforePaste causes zero expansion and empty inversePatches`, () => {
+    const initialCtx = makeContext(3, 2)
+    initialCtx.formulaCache = new core.FormulaCache()
+    let hookCalled = 0
+    initialCtx.hooks = {
+      beforePaste() {
+        hookCalled += 1
+        return false
+      },
+    }
+    initialCtx.luckysheet_select_save = [{ row: [2, 2], column: [1, 1], row_focus: 2, column_focus: 1 }]
+
+    const [afterPaste, , inversePatches] = produceWithPatches(initialCtx, (draftCtx) => {
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(draftCtx, makePasteEvent({ plain: '1\t2\t3\n4\t5\t6\n7\t8\t9' }))
+    })
+    assert.equal(hookCalled, 1)
+    assert.equal(afterPaste.luckysheetfile[0].data.length, 3)
+    assert.equal(afterPaste.luckysheetfile[0].data[0].length, 2)
+    assert.equal(afterPaste.luckysheetfile[0].row, 3)
+    assert.equal(afterPaste.luckysheetfile[0].column, 2)
+    assert.equal(core.filterPatch(inversePatches).length, 0)
+  })
+
+  test(`${label}: dual-axis max-limit rejection does not leave partial row or column expansion`, () => {
+    const initialCtx = makeContext(4, 3)
+    initialCtx.formulaCache = new core.FormulaCache()
+    // Target row 3 + 3 rows = 6 (within 1048576), but col 16383 + 2 cols = 16385 (> 16384)
+    initialCtx.luckysheet_select_save = [{ row: [3, 3], column: [16383, 16383], row_focus: 3, column_focus: 16383 }]
+
+    const [afterPaste, , inversePatches] = produceWithPatches(initialCtx, (draftCtx) => {
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(draftCtx, makePasteEvent({ plain: 'A\tB\nC\tD\nE\tF' }))
+    })
+    assert.equal(afterPaste.luckysheetfile[0].data.length, 4, `${label}: row expansion aborted when col exceeds max`)
+    assert.equal(afterPaste.luckysheetfile[0].data[0].length, 3, `${label}: col expansion aborted when col exceeds max`)
+    assert.equal(core.filterPatch(inversePatches).length, 0, `${label}: no partial patches on max-limit reject`)
+  })
+
+  test(`${label}: out-of-bounds paste succeeds when tail row/column has rowReadOnly/colReadOnly`, () => {
+    const ctx = makeContext(3, 2)
+    ctx.formulaCache = new core.FormulaCache()
+    ctx.config = ctx.luckysheetfile[0].config
+    ctx.config.rowReadOnly = { 2: 1 }
+    ctx.config.colReadOnly = { 1: 1 }
+    // Paste from editable (0, 0) extending past read-only tail row (2) and tail col (1)
+    ctx.luckysheet_select_save = [{ row: [0, 0], column: [0, 0], row_focus: 0, column_focus: 0 }]
+
+    core.selectionCache.isPasteAction = true
+    core.handlePaste(ctx, makePasteEvent({ plain: 'A1\tB1\tC1\tD1\nA2\tB2\tC2\tD2\nA3\tB3\tC3\tD3\nA4\tB4\tC4\tD4' }))
+
+    const sheet = ctx.luckysheetfile[0]
+    assert.equal(sheet.data.length, 4)
+    assert.equal(sheet.data[0].length, 4)
+    assert.equal(sheet.row, 4)
+    assert.equal(sheet.column, 4)
+    assert.equal(sheet.data[0][0].v, 'A1')
+    assert.equal(sheet.data[0][3].v, 'D1')
+    assert.equal(sheet.data[3][0].v, 'A4')
+    assert.equal(sheet.data[3][3].v, 'D4')
+  })
+
+  test(`${label}: core handlePaste expands rows+columns and rolls back atomically in one undo step`, () => {
+    const initialCtx = makeContext(3, 2)
+    initialCtx.formulaCache = new core.FormulaCache()
+    initialCtx.luckysheetfile[0].data[0][0] = { v: 'orig', m: 'orig' }
+    initialCtx.luckysheet_select_save = [{ row: [1, 1], column: [1, 1], row_focus: 1, column_focus: 1 }]
+
+    const [afterPaste, patches, inversePatches] = produceWithPatches(initialCtx, (draftCtx) => {
+      core.selectionCache.isPasteAction = true
+      core.handlePaste(draftCtx, makePasteEvent({ plain: 'P1\tP2\tP3\nP4\tP5\tP6\nP7\tP8\tP9' }))
+    })
+    assert.ok(patches.length > 0)
+    const filteredInverse = core.filterPatch(inversePatches)
+    assert.ok(filteredInverse.length > 0)
+    assert.equal(afterPaste.luckysheetfile[0].data.length, 4)
+    assert.equal(afterPaste.luckysheetfile[0].data[0].length, 4)
+    assert.equal(afterPaste.luckysheetfile[0].row, 4)
+    assert.equal(afterPaste.luckysheetfile[0].column, 4)
+    assert.equal(afterPaste.luckysheetfile[0].data[3][3].v, 'P9')
+
+    const afterUndo = applyPatches(afterPaste, filteredInverse)
+    assert.equal(afterUndo.luckysheetfile[0].data.length, 3)
+    assert.equal(afterUndo.luckysheetfile[0].data[0].length, 2)
+    assert.equal(afterUndo.luckysheetfile[0].row, 3)
+    assert.equal(afterUndo.luckysheetfile[0].column, 2)
+    assert.equal(afterUndo.luckysheetfile[0].data[0][0].v, 'orig')
+    assert.equal(afterUndo.luckysheetfile[0].data[1][1], null)
+  })
+
+  test(`${label}: handlePasteByClick expands out-of-bounds paste and clears luckysheet_selection_range after cut-paste`, () => {
+    const dom = new JSDOM('<!doctype html><html><body><div id="fortune-copy-content"></div></body></html>')
+    dom.window.document.execCommand = () => true
+    const prevDoc = globalThis.document
+    const prevSessionStorage = globalThis.sessionStorage
+    globalThis.document = dom.window.document
+    globalThis.sessionStorage = { setItem() {}, getItem() { return null } }
+    try {
+      // 1) Out-of-bounds plain-text right-click paste expands rows & columns
+      const ctxPlain = makeContext(2, 2)
+      ctxPlain.formulaCache = new core.FormulaCache()
+      ctxPlain.luckysheet_select_save = [{ row: [1, 1], column: [1, 1], row_focus: 1, column_focus: 1 }]
+      const copyEl = dom.window.document.querySelector('#fortune-copy-content')
+      copyEl.innerHTML = 'R1C1\tR1C2\tR1C3\nR2C1\tR2C2\tR2C3'
+      core.handlePasteByClick(ctxPlain, 'R1C1\tR1C2\tR1C3\nR2C1\tR2C2\tR2C3')
+
+      assert.equal(ctxPlain.luckysheetfile[0].data.length, 3)
+      assert.equal(ctxPlain.luckysheetfile[0].data[0].length, 4)
+      assert.equal(ctxPlain.luckysheetfile[0].row, 3)
+      assert.equal(ctxPlain.luckysheetfile[0].column, 4)
+      assert.equal(ctxPlain.luckysheetfile[0].data[1][1].v, 'R1C1')
+      assert.equal(ctxPlain.luckysheetfile[0].data[2][3].v, 'R2C3')
+
+      // 2) Out-of-bounds internal cut-paste via right-click expands sheet and clears luckysheet_selection_range
+      const ctxCut = makeContext(3, 3)
+      ctxCut.formulaCache = new core.FormulaCache()
+      ctxCut.config = ctxCut.luckysheetfile[0].config
+      ctxCut.luckysheetfile[0].data[0][0] = { v: 'cutA', m: 'cutA' }
+      ctxCut.luckysheetfile[0].data[0][1] = { v: 'cutB', m: 'cutB' }
+      ctxCut.luckysheetfile[0].data[1][0] = { v: 'cutC', m: 'cutC' }
+      ctxCut.luckysheetfile[0].data[1][1] = { v: 'cutD', m: 'cutD' }
+      const cutRange = [{ row: [0, 1], column: [0, 1] }]
+      const cutHtml = core.rangeValueToHtml(ctxCut, 'sheet-1', cutRange)
+      copyEl.innerHTML = cutHtml
+
+      ctxCut.luckysheet_copy_save = { dataSheetId: 'sheet-1', copyRange: cutRange, RowlChange: false, HasMC: false }
+      ctxCut.luckysheet_paste_iscut = true
+      ctxCut.luckysheet_selection_range = [{ row: [0, 1], column: [0, 1] }]
+      ctxCut.luckysheet_select_save = [{ row: [2, 2], column: [2, 2], row_focus: 2, column_focus: 2 }]
+
+      core.handlePasteByClick(ctxCut, '')
+
+      assert.equal(ctxCut.luckysheet_paste_iscut, false)
+      assert.deepEqual(ctxCut.luckysheet_selection_range, [])
+      assert.equal(ctxCut.luckysheetfile[0].data.length, 4)
+      assert.equal(ctxCut.luckysheetfile[0].data[0].length, 4)
+      assert.equal(ctxCut.luckysheetfile[0].row, 4)
+      assert.equal(ctxCut.luckysheetfile[0].column, 4)
+      assert.equal(ctxCut.luckysheetfile[0].data[2][2].v, 'cutA')
+      assert.equal(ctxCut.luckysheetfile[0].data[2][3].v, 'cutB')
+      assert.equal(ctxCut.luckysheetfile[0].data[3][2].v, 'cutC')
+      assert.equal(ctxCut.luckysheetfile[0].data[3][3].v, 'cutD')
+      assert.equal(ctxCut.luckysheetfile[0].data[0][0], null)
+      assert.equal(ctxCut.luckysheetfile[0].data[1][1], null)
+    } finally {
+      if (prevDoc === undefined) delete globalThis.document
+      else globalThis.document = prevDoc
+      if (prevSessionStorage === undefined) delete globalThis.sessionStorage
+      else globalThis.sessionStorage = prevSessionStorage
+      dom.window.close()
     }
   })
 }

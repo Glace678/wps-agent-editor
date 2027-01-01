@@ -1,5 +1,5 @@
 diff --git a/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts b/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts
-index ff2ba34..71ef111 100644
+index 48724ae..cb6ae1a 100644
 --- a/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts
 +++ b/node_modules/@fortune-sheet/react/dist/components/Workbook/index.d.ts
 @@ -6,6 +6,7 @@ export type WorkbookInstance = ReturnType<typeof generateAPIs>;
@@ -11,7 +11,7 @@ index ff2ba34..71ef111 100644
  declare const Workbook: React.ForwardRefExoticComponent<Settings & AdditionalProps & React.RefAttributes<{
      applyOp: (ops: Op[]) => void;
 diff --git a/node_modules/@fortune-sheet/react/dist/index.esm.js b/node_modules/@fortune-sheet/react/dist/index.esm.js
-index c4486a2..67979fa 100644
+index c4486a2..f9e5e4e 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.esm.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.esm.js
 @@ -1047,7 +1047,7 @@ var InputBox = function InputBox() {
@@ -961,7 +961,7 @@ index c4486a2..67979fa 100644
            }];
          }
        }
-@@ -11208,31 +11679,139 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11208,34 +11679,19 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
        if (!clipboardData) {
          clipboardData = window.clipboardData;
        }
@@ -971,8 +971,7 @@ index c4486a2..67979fa 100644
 -      var trList = ele.querySelectorAll("table tr");
 -      var maxRow = trList.length + context.luckysheet_select_save[0].row[0];
 -      var rowToBeAdded = maxRow - context.luckysheetfile[getSheetIndex(context, context.currentSheetId)].data.length;
-+      if (!clipboardData) return;
-       var range = context.luckysheet_select_save;
+-      var range = context.luckysheet_select_save;
 -      if (rowToBeAdded > 0) {
 -        var insertRowColOp = {
 -          type: "row",
@@ -987,142 +986,28 @@ index c4486a2..67979fa 100644
 -        }, {
 -          insertRowColOp: insertRowColOp
 -        });
-+      var sheetIdx = getSheetIndex(context, context.currentSheetId);
-+      var sheetData = sheetIdx != null && context.luckysheetfile[sheetIdx] ? context.luckysheetfile[sheetIdx].data : null;
++      if (!clipboardData) return;
 +      var parsedEle = null;
-+      var pasteRows = 0;
-+      var pasteCols = 0;
 +      var htmlData = clipboardData.getData("text/html") || "";
-+      var plainData = clipboardData.getData("text/plain") || "";
 +      if (/<table\b/i.test(htmlData)) {
 +        var ele = document.createElement("div");
 +        ele.innerHTML = htmlData;
 +        var trList = ele.querySelectorAll("table tr");
 +        if (trList.length > 0) {
 +          parsedEle = ele;
-+          pasteRows = trList.length;
-+          var occupied = [];
-+          for (var rIdx = 0; rIdx < trList.length; rIdx += 1) {
-+            var rowOccupied = occupied[rIdx] || (occupied[rIdx] = []);
-+            var colCursor = 0;
-+            var cells = trList[rIdx].querySelectorAll("td, th");
-+            for (var cIdx = 0; cIdx < cells.length; cIdx += 1) {
-+              while (rowOccupied[colCursor]) {
-+                colCursor += 1;
-+              }
-+              var span = cells[cIdx].colSpan;
-+              var cSpan = Number.isFinite(span) && span > 0 ? span : 1;
-+              var rSpanRaw = cells[cIdx].rowSpan;
-+              var rSpan = Number.isFinite(rSpanRaw) && rSpanRaw > 0 ? rSpanRaw : 1;
-+              for (var rp = 0; rp < rSpan && rIdx + rp < trList.length; rp += 1) {
-+                var occRow = occupied[rIdx + rp] || (occupied[rIdx + rp] = []);
-+                for (var cp = 0; cp < cSpan; cp += 1) {
-+                  occRow[colCursor + cp] = true;
-+                }
-+              }
-+              colCursor += cSpan;
-+            }
-+            if (colCursor > pasteCols) pasteCols = colCursor;
-+          }
-+        }
-+      }
-+      if (pasteRows === 0 && plainData.length > 0) {
-+        var rowColCounts = [];
-+        var colsInRow = 1;
-+        var hasContent = false;
-+        var hasQuoted = false;
-+        var inQuotes = false;
-+        var atFieldStart = true;
-+        var pLen = plainData.length;
-+        for (var pIdx = 0; pIdx < pLen; pIdx += 1) {
-+          var ch = plainData.charAt(pIdx);
-+          if (inQuotes) {
-+            if (ch === '"') {
-+              if (pIdx + 1 < pLen && plainData.charAt(pIdx + 1) === '"') {
-+                pIdx += 1;
-+              } else {
-+                inQuotes = false;
-+              }
-+            }
-+          } else if (atFieldStart && ch === '"') {
-+            inQuotes = true;
-+            atFieldStart = false;
-+            hasQuoted = true;
-+            hasContent = true;
-+          } else if (ch === "\t") {
-+            colsInRow += 1;
-+            atFieldStart = true;
-+            hasContent = true;
-+          } else if (ch === "\r" || ch === "\n") {
-+            if (ch === "\r" && pIdx + 1 < pLen && plainData.charAt(pIdx + 1) === "\n") {
-+              pIdx += 1;
-+            }
-+            rowColCounts.push({
-+              cols: colsInRow,
-+              empty: !hasContent && !hasQuoted && colsInRow === 1
-+            });
-+            colsInRow = 1;
-+            hasContent = false;
-+            hasQuoted = false;
-+            atFieldStart = true;
-+          } else {
-+            hasContent = true;
-+            atFieldStart = false;
-+          }
-+        }
-+        if (hasContent || hasQuoted || colsInRow > 1) {
-+          rowColCounts.push({
-+            cols: colsInRow,
-+            empty: false
-+          });
-+        }
-+        while (rowColCounts.length > 0 && rowColCounts[rowColCounts.length - 1].empty) {
-+          rowColCounts.pop();
-+        }
-+        pasteRows = rowColCounts.length;
-+        for (var rcIdx = 0; rcIdx < rowColCounts.length; rcIdx += 1) {
-+          if (rowColCounts[rcIdx].cols > pasteCols) pasteCols = rowColCounts[rcIdx].cols;
 +        }
        }
        setContextWithProduce(function (draftCtx) {
-         try {
+-        try {
 -          handlePaste(draftCtx, e);
-+          var canExpandForPaste = isAllowEdit(draftCtx) && !(Array.isArray(draftCtx.luckysheetCellUpdate) && draftCtx.luckysheetCellUpdate.length > 0);
-+          if (canExpandForPaste && range && range.length === 1 && sheetData && sheetData.length > 0) {
-+            var draftSheetIdx = getSheetIndex(draftCtx, draftCtx.currentSheetId);
-+            var draftSheetData = draftSheetIdx != null && draftCtx.luckysheetfile[draftSheetIdx] ? draftCtx.luckysheetfile[draftSheetIdx].data : null;
-+            if (draftSheetData && draftSheetData.length > 0) {
-+              var curRows = draftSheetData.length;
-+              var curCols = draftSheetData[0] ? draftSheetData[0].length : 0;
-+              var rowToBeAdded = pasteRows + range[0].row[0] - curRows;
-+              var colToBeAdded = pasteCols + range[0].column[0] - curCols;
-+              if (rowToBeAdded > 0) {
-+                insertRowCol(draftCtx, {
-+                  type: "row",
-+                  index: curRows - 1,
-+                  count: rowToBeAdded,
-+                  direction: "rightbottom",
-+                  id: draftCtx.currentSheetId
-+                });
-+                draftCtx.luckysheet_select_save = range;
-+              }
-+              if (colToBeAdded > 0 && curCols > 0) {
-+                insertRowCol(draftCtx, {
-+                  type: "column",
-+                  index: curCols - 1,
-+                  count: colToBeAdded,
-+                  direction: "rightbottom",
-+                  id: draftCtx.currentSheetId
-+                });
-+                draftCtx.luckysheet_select_save = range;
-+              }
-+            }
-+          }
-+          handlePaste(draftCtx, e, parsedEle);
-         } catch (err) {
-           console.error(err);
-         }
-@@ -11249,7 +11828,66 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+-        } catch (err) {
+-          console.error(err);
+-        }
++        handlePaste(draftCtx, e, parsedEle);
+       });
+     }
+   }, [context, setContextWithProduce]);
+@@ -11249,7 +11705,66 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      };
    }, [onPaste]);
    useImperativeHandle(ref, function () {
@@ -1190,7 +1075,7 @@ index c4486a2..67979fa 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11279,9 +11917,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
+@@ -11279,9 +11794,11 @@ var Workbook = /*#__PURE__*/React.forwardRef(function (_ref, ref) {
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React.createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,
@@ -1205,7 +1090,7 @@ index c4486a2..67979fa 100644
      onClose: onMoreToolbarItemsClose
    }, moreToolbarItems)), !_.isEmpty(context.contextMenu) && (/*#__PURE__*/React.createElement("div", {
 diff --git a/node_modules/@fortune-sheet/react/dist/index.js b/node_modules/@fortune-sheet/react/dist/index.js
-index e404551..3ec41fe 100644
+index e404551..63dad84 100644
 --- a/node_modules/@fortune-sheet/react/dist/index.js
 +++ b/node_modules/@fortune-sheet/react/dist/index.js
 @@ -1058,7 +1058,7 @@ var InputBox = function InputBox() {
@@ -2155,7 +2040,7 @@ index e404551..3ec41fe 100644
            }];
          }
        }
-@@ -11219,31 +11690,139 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11219,34 +11690,19 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
        if (!clipboardData) {
          clipboardData = window.clipboardData;
        }
@@ -2165,8 +2050,7 @@ index e404551..3ec41fe 100644
 -      var trList = ele.querySelectorAll("table tr");
 -      var maxRow = trList.length + context.luckysheet_select_save[0].row[0];
 -      var rowToBeAdded = maxRow - context.luckysheetfile[core.getSheetIndex(context, context.currentSheetId)].data.length;
-+      if (!clipboardData) return;
-       var range = context.luckysheet_select_save;
+-      var range = context.luckysheet_select_save;
 -      if (rowToBeAdded > 0) {
 -        var insertRowColOp = {
 -          type: "row",
@@ -2181,142 +2065,28 @@ index e404551..3ec41fe 100644
 -        }, {
 -          insertRowColOp: insertRowColOp
 -        });
-+      var sheetIdx = core.getSheetIndex(context, context.currentSheetId);
-+      var sheetData = sheetIdx != null && context.luckysheetfile[sheetIdx] ? context.luckysheetfile[sheetIdx].data : null;
++      if (!clipboardData) return;
 +      var parsedEle = null;
-+      var pasteRows = 0;
-+      var pasteCols = 0;
 +      var htmlData = clipboardData.getData("text/html") || "";
-+      var plainData = clipboardData.getData("text/plain") || "";
 +      if (/<table\b/i.test(htmlData)) {
 +        var ele = document.createElement("div");
 +        ele.innerHTML = htmlData;
 +        var trList = ele.querySelectorAll("table tr");
 +        if (trList.length > 0) {
 +          parsedEle = ele;
-+          pasteRows = trList.length;
-+          var occupied = [];
-+          for (var rIdx = 0; rIdx < trList.length; rIdx += 1) {
-+            var rowOccupied = occupied[rIdx] || (occupied[rIdx] = []);
-+            var colCursor = 0;
-+            var cells = trList[rIdx].querySelectorAll("td, th");
-+            for (var cIdx = 0; cIdx < cells.length; cIdx += 1) {
-+              while (rowOccupied[colCursor]) {
-+                colCursor += 1;
-+              }
-+              var span = cells[cIdx].colSpan;
-+              var cSpan = Number.isFinite(span) && span > 0 ? span : 1;
-+              var rSpanRaw = cells[cIdx].rowSpan;
-+              var rSpan = Number.isFinite(rSpanRaw) && rSpanRaw > 0 ? rSpanRaw : 1;
-+              for (var rp = 0; rp < rSpan && rIdx + rp < trList.length; rp += 1) {
-+                var occRow = occupied[rIdx + rp] || (occupied[rIdx + rp] = []);
-+                for (var cp = 0; cp < cSpan; cp += 1) {
-+                  occRow[colCursor + cp] = true;
-+                }
-+              }
-+              colCursor += cSpan;
-+            }
-+            if (colCursor > pasteCols) pasteCols = colCursor;
-+          }
-+        }
-+      }
-+      if (pasteRows === 0 && plainData.length > 0) {
-+        var rowColCounts = [];
-+        var colsInRow = 1;
-+        var hasContent = false;
-+        var hasQuoted = false;
-+        var inQuotes = false;
-+        var atFieldStart = true;
-+        var pLen = plainData.length;
-+        for (var pIdx = 0; pIdx < pLen; pIdx += 1) {
-+          var ch = plainData.charAt(pIdx);
-+          if (inQuotes) {
-+            if (ch === '"') {
-+              if (pIdx + 1 < pLen && plainData.charAt(pIdx + 1) === '"') {
-+                pIdx += 1;
-+              } else {
-+                inQuotes = false;
-+              }
-+            }
-+          } else if (atFieldStart && ch === '"') {
-+            inQuotes = true;
-+            atFieldStart = false;
-+            hasQuoted = true;
-+            hasContent = true;
-+          } else if (ch === "\t") {
-+            colsInRow += 1;
-+            atFieldStart = true;
-+            hasContent = true;
-+          } else if (ch === "\r" || ch === "\n") {
-+            if (ch === "\r" && pIdx + 1 < pLen && plainData.charAt(pIdx + 1) === "\n") {
-+              pIdx += 1;
-+            }
-+            rowColCounts.push({
-+              cols: colsInRow,
-+              empty: !hasContent && !hasQuoted && colsInRow === 1
-+            });
-+            colsInRow = 1;
-+            hasContent = false;
-+            hasQuoted = false;
-+            atFieldStart = true;
-+          } else {
-+            hasContent = true;
-+            atFieldStart = false;
-+          }
-+        }
-+        if (hasContent || hasQuoted || colsInRow > 1) {
-+          rowColCounts.push({
-+            cols: colsInRow,
-+            empty: false
-+          });
-+        }
-+        while (rowColCounts.length > 0 && rowColCounts[rowColCounts.length - 1].empty) {
-+          rowColCounts.pop();
-+        }
-+        pasteRows = rowColCounts.length;
-+        for (var rcIdx = 0; rcIdx < rowColCounts.length; rcIdx += 1) {
-+          if (rowColCounts[rcIdx].cols > pasteCols) pasteCols = rowColCounts[rcIdx].cols;
 +        }
        }
        setContextWithProduce(function (draftCtx) {
-         try {
+-        try {
 -          core.handlePaste(draftCtx, e);
-+          var canExpandForPaste = core.isAllowEdit(draftCtx) && !(Array.isArray(draftCtx.luckysheetCellUpdate) && draftCtx.luckysheetCellUpdate.length > 0);
-+          if (canExpandForPaste && range && range.length === 1 && sheetData && sheetData.length > 0) {
-+            var draftSheetIdx = core.getSheetIndex(draftCtx, draftCtx.currentSheetId);
-+            var draftSheetData = draftSheetIdx != null && draftCtx.luckysheetfile[draftSheetIdx] ? draftCtx.luckysheetfile[draftSheetIdx].data : null;
-+            if (draftSheetData && draftSheetData.length > 0) {
-+              var curRows = draftSheetData.length;
-+              var curCols = draftSheetData[0] ? draftSheetData[0].length : 0;
-+              var rowToBeAdded = pasteRows + range[0].row[0] - curRows;
-+              var colToBeAdded = pasteCols + range[0].column[0] - curCols;
-+              if (rowToBeAdded > 0) {
-+                core.insertRowCol(draftCtx, {
-+                  type: "row",
-+                  index: curRows - 1,
-+                  count: rowToBeAdded,
-+                  direction: "rightbottom",
-+                  id: draftCtx.currentSheetId
-+                });
-+                draftCtx.luckysheet_select_save = range;
-+              }
-+              if (colToBeAdded > 0 && curCols > 0) {
-+                core.insertRowCol(draftCtx, {
-+                  type: "column",
-+                  index: curCols - 1,
-+                  count: colToBeAdded,
-+                  direction: "rightbottom",
-+                  id: draftCtx.currentSheetId
-+                });
-+                draftCtx.luckysheet_select_save = range;
-+              }
-+            }
-+          }
-+          core.handlePaste(draftCtx, e, parsedEle);
-         } catch (err) {
-           console.error(err);
-         }
-@@ -11260,7 +11839,66 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+-        } catch (err) {
+-          console.error(err);
+-        }
++        core.handlePaste(draftCtx, e, parsedEle);
+       });
+     }
+   }, [context, setContextWithProduce]);
+@@ -11260,7 +11716,66 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      };
    }, [onPaste]);
    React.useImperativeHandle(ref, function () {
@@ -2384,7 +2154,7 @@ index e404551..3ec41fe 100644
    }, [context, setContextWithProduce, handleUndo, handleRedo, mergedSettings]);
    var i = core.getSheetIndex(context, context.currentSheetId);
    if (i == null) {
-@@ -11290,9 +11928,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
+@@ -11290,9 +11805,11 @@ var Workbook = /*#__PURE__*/React__default['default'].forwardRef(function (_ref,
      className: "fortune-workarea"
    }, mergedSettings.showToolbar && (/*#__PURE__*/React__default['default'].createElement(Toolbar, {
      moreItemsOpen: moreToolbarItems !== null,

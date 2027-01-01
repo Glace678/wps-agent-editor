@@ -460,8 +460,9 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('var hydratedSheets = [];')
       && content.includes('setFormulaCellInfoMap(draftCtx, sheet.calcChain, entry.cellMatrixData || undefined)')
       && content.includes('hasSheetData, dataRowCount, dataColCount, sheet.id')
-      && content.includes('var colToBeAdded = pasteCols + range[0].column[0] - curCols;')
-      && content.includes('var canExpandForPaste =')
+      && !content.includes('var colToBeAdded = pasteCols + range[0].column[0] - curCols;')
+      && !content.includes('var canExpandForPaste =')
+      && /(?:core\.)?handlePaste\(draftCtx,\s*e,\s*parsedEle\)/.test(content)
       && content.includes('runToolbarCommand: function runToolbarCommand')
       && content.includes('sortSelection(draftCtx, ascOrDesc, parseInt(selectedValue, 10), isTitleChange)')
       && content.includes('function resolveFilterFrozenAxes(frozenState)')
@@ -616,7 +617,11 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('this._overflowCacheFlowdata = null;')
       && content.includes('var flushGridSegments = function flushGridSegments(segments)')
       && content.includes('if (Boolean(fillStyle) || isMerge || hasBeforeRenderCell)')
-      && content.includes('var rowMap = map != null ? map[r] : undefined;'),
+      && content.includes('var rowMap = map != null ? map[r] : undefined;')
+      && content.includes('function expandSheetForPaste(ctx, rowToBeAdded, colToBeAdded)')
+      && content.includes('if (!expandSheetForPaste(ctx, addr, addc)) return;')
+      && content.includes('if (!expandSheetForPaste(ctx, _addr, _addc)) return;')
+      && /pasteHandlerOfCutPaste\(ctx, ctx\.luckysheet_copy_save\);\r?\n\s*ctx\.luckysheet_selection_range = \[\];[\s\S]*?pasteHandlerOfCutPaste\(ctx, ctx\.luckysheet_copy_save\);\r?\n\s*ctx\.luckysheet_selection_range = \[\];/.test(content),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
