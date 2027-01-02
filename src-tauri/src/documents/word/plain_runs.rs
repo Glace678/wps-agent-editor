@@ -482,6 +482,12 @@ fn paragraph_is_invisible_text_only(paragraph: &XmlElement) -> bool {
             let XmlNode::Element(child) = node else {
                 continue;
             };
+            if matches!(
+                child.start.local_name().as_ref(),
+                b"oMath" | b"oMathPara" | b"AlternateContent"
+            ) {
+                return false;
+            }
             match child.name() {
                 b"w:tab"
                 | b"w:br"
@@ -507,9 +513,6 @@ fn paragraph_is_invisible_text_only(paragraph: &XmlElement) -> bool {
                 | b"w:control"
                 | b"w:contentPart"
                 | b"w:lastRenderedPageBreak"
-                | b"m:oMath"
-                | b"m:oMathPara"
-                | b"mc:AlternateContent"
                 | b"w:footnoteReference"
                 | b"w:endnoteReference"
                 | b"w:commentReference"
@@ -920,5 +923,74 @@ mod tests {
             reduction_pct >= 15.0,
             "expected at least 15% median latency reduction, got {reduction_pct:.2}% (baseline {base_med_ms:.3}ms -> optimized {opt_med_ms:.3}ms)"
         );
+    }
+
+    #[test]
+    fn paragraph_is_invisible_text_only_rejects_math_and_compat_with_custom_or_default_ns() {
+        let cases = [
+            (
+                "custom prefix omml:oMath",
+                format!(
+                    r#"<w:p xmlns:w="{WORD_NS}" xmlns:omml="http://schemas.openxmlformats.org/officeDocument/2006/math"><omml:oMath><omml:r><omml:t>x</omml:t></omml:r></omml:oMath><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>"#
+                ),
+            ),
+            (
+                "custom prefix omml:oMathPara",
+                format!(
+                    r#"<w:p xmlns:w="{WORD_NS}" xmlns:omml="http://schemas.openxmlformats.org/officeDocument/2006/math"><omml:oMathPara><omml:oMath><omml:r><omml:t>y</omml:t></omml:r></omml:oMath></omml:oMathPara><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>"#
+                ),
+            ),
+            (
+                "custom prefix mce:AlternateContent",
+                format!(
+                    r#"<w:p xmlns:w="{WORD_NS}" xmlns:mce="http://schemas.openxmlformats.org/markup-compatibility/2006"><mce:AlternateContent><mce:Choice Requires="wps"/><mce:Fallback/></mce:AlternateContent><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>"#
+                ),
+            ),
+            (
+                "default namespace oMath",
+                format!(
+                    r#"<w:p xmlns:w="{WORD_NS}"><oMath xmlns="http://schemas.openxmlformats.org/officeDocument/2006/math"><r><t>z</t></r></oMath><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>"#
+                ),
+            ),
+            (
+                "nested omml:oMath inside w:hyperlink",
+                format!(
+                    r#"<w:p xmlns:w="{WORD_NS}" xmlns:omml="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:hyperlink><omml:oMath><omml:r><omml:t>x</omml:t></omml:r></omml:oMath></w:hyperlink><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>"#
+                ),
+            ),
+            (
+                "nested mce:AlternateContent inside w:r",
+                format!(
+                    r#"<w:p xmlns:w="{WORD_NS}" xmlns:mce="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:r><mce:AlternateContent><mce:Choice Requires="wps"/><mce:Fallback/></mce:AlternateContent><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>"#
+                ),
+            ),
+        ];
+
+        for (label, xml) in cases {
+            let doc = XmlDocument::parse(xml.as_bytes()).expect("valid paragraph xml");
+            assert!(
+                !paragraph_is_invisible_text_only(doc.root()),
+                "expected case '{label}' to return false"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_underlines_preserves_blank_underline_with_custom_math_and_compat_prefixes() {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:omml="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:mce="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>
+<w:p><omml:oMath><omml:r><omml:t>x+1</omml:t></omml:r></omml:oMath><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><omml:oMathPara><omml:oMath><omml:r><omml:t>y=2</omml:t></omml:r></omml:oMath></omml:oMathPara><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><mce:AlternateContent><mce:Choice Requires="wps"/><mce:Fallback/></mce:AlternateContent><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+<w:p><oMath xmlns="http://schemas.openxmlformats.org/officeDocument/2006/math"><r><t>z</t></r></oMath><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r></w:p>
+</w:body></w:document>"#
+        );
+
+        let mut doc = XmlDocument::parse(xml.as_bytes()).expect("valid document xml");
+        let removed = normalize_underlines(&mut doc.nodes);
+        assert_eq!(removed, 0);
+
+        let serialized = String::from_utf8(doc.serialize().expect("serialize xml")).expect("utf8");
+        assert_eq!(serialized.matches(r#"<w:u w:val="single"/>"#).count(), 4);
     }
 }
