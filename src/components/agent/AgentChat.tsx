@@ -32,7 +32,7 @@ import {
   SESSION_CACHE_UNMEASURED_KEY,
   summarizeSessionCacheKey,
 } from '@/lib/agent-session-cache'
-import { AgentModelPicker } from './AgentModelPicker'
+import { AgentModelPickerTrigger } from './AgentModelPickerTrigger'
 import { AgentReasoningPicker } from './AgentReasoningPicker'
 import { AgentChatTranscript } from './AgentChatTranscript'
 import { STARTER_PROMPTS } from './starter-prompts'
@@ -464,7 +464,7 @@ export function AgentChat({
 
             {/* Composer Bottom Toolbar - Row 1: Model + Reasoning */}
             <div className="flex min-w-0 items-center gap-1 border-t border-border/40 px-2 py-1">
-              <AgentModelPicker
+              <AgentModelPickerTrigger
                 providerId={providerId}
                 model={model}
                 disabled={isRunning}

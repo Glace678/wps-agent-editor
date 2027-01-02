@@ -294,10 +294,11 @@ export function computeVirtualRange(
   return { startIndex, endIndex, topSpacerHeight, bottomSpacerHeight: Math.max(0, totalHeight - (lastRendered.top + lastRendered.height)) }
 }
 
-interface AgentModelPickerProps {
+export interface AgentModelPickerProps {
   providerId: string
   model: string
   disabled: boolean
+  initialOpen?: boolean
   onSelect: (providerId: string, model: string) => Promise<void>
   onConfigureProviders: () => void
   onEditAgent: () => void
@@ -307,6 +308,7 @@ export function AgentModelPicker({
   providerId,
   model,
   disabled,
+  initialOpen = false,
   onSelect,
   onConfigureProviders,
   onEditAgent,
@@ -324,7 +326,7 @@ export function AgentModelPicker({
   const restoreFocusFrameRef = useRef<number | null>(null)
   const scrollFrameRef = useRef<number | null>(null)
   const repositionFrameRef = useRef<number | null>(null)
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(initialOpen && !disabled)
   const [position, setPosition] = useState<PopoverPosition | null>(null)
   const [query, setQuery] = useState('')
   const [scrollTop, setScrollTop] = useState(0)

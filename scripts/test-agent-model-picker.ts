@@ -135,6 +135,7 @@ interface CompiledPickerModule {
     providerId: string
     model: string
     disabled: boolean
+    initialOpen?: boolean
     onSelect: (providerId: string, model: string) => Promise<void>
     onConfigureProviders: () => void
     onEditAgent: () => void
@@ -254,6 +255,7 @@ async function withDomHarness(
     providers: ProviderDefinition[]
     providerId?: string
     model?: string
+    initialOpen?: boolean
     onSelect?: (providerId: string, model: string) => Promise<void>
   },
   fn: (h: DomHarness) => Promise<void>,
@@ -369,6 +371,7 @@ async function withDomHarness(
           providerId: options.providerId ?? options.providers[0].id,
           model: options.model ?? options.providers[0].models[0].id,
           disabled: false,
+          initialOpen: options.initialOpen,
           onSelect: options.onSelect ?? (async () => {}),
           onConfigureProviders: () => {},
           onEditAgent: () => {},
@@ -854,6 +857,182 @@ async function main() {
       })
       assert.equal(listbox.scrollTop, 0, 'changing query must reset listbox scrollTop to 0')
       assert.equal(h.getOptions()[0]?.getAttribute('data-option-index'), '0')
+    })
+  })
+
+  await runTest('AgentModelPicker initialOpen opens dialog immediately and focuses search input', async () => {
+    const providers = buildLargeProviderList(2, 5)
+    await withDomHarness({ providers, initialOpen: true }, async (h) => {
+      await h.flushMicrotasks()
+      await React.act(async () => {
+        h.raf.flush()
+      })
+      assert.ok(h.getDialog(), 'initialOpen=true must mount dialog without requiring a click')
+      assert.ok(h.getOptions().length > 0, 'initialOpen=true must load and render model options')
+      assert.equal(
+        h.dom.window.document.activeElement,
+        h.getSearchInput(),
+        'initialOpen=true must focus the search input after open rAF',
+      )
+    })
+  })
+
+  await runTest('AgentModelPickerTrigger lazy-loads AgentModelPicker on first click and recovers from load failure', async () => {
+    const triggerSource = fs.readFileSync(
+      path.join(root, 'src/components/agent/AgentModelPickerTrigger.tsx'),
+      'utf8',
+    )
+    assert.doesNotMatch(
+      triggerSource,
+      /^import\s+(?!type\b)[^\n]*from\s+['"]\.\/AgentModelPicker['"]/m,
+      'AgentModelPickerTrigger must not statically value-import AgentModelPicker',
+    )
+    for (const forbidden of ['@/hooks/use-popover', '@/lib/provider-catalog-cache', '@/lib/cache-lifecycle']) {
+      assert.equal(
+        triggerSource.includes(forbidden),
+        false,
+        `AgentModelPickerTrigger must not import ${forbidden}`,
+      )
+    }
+
+    const providers = buildLargeProviderList(2, 5)
+    await withDomHarness({ providers }, async (h) => {
+      const triggerMockPlugin: esbuild.Plugin = {
+        name: 'agent-model-picker-trigger-dom-test-mocks',
+        setup(build) {
+          const shims: Record<string, string> = {
+            react: `const m = globalThis.${GLOBAL_HARNESS_KEY}.react; export const { Component, lazy, Suspense, useCallback, useState, createElement, Fragment } = m; export default m;`,
+            'react/jsx-runtime': `const m = globalThis.${GLOBAL_HARNESS_KEY}.jsxRuntime; export const { jsx, jsxs, Fragment } = m;`,
+            'lucide-react': `const React = globalThis.${GLOBAL_HARNESS_KEY}.react; export const ChevronDown = (props) => React.createElement('svg', props);`,
+            '@/lib/agent-model': `export const { modelDisplayName } = globalThis.${GLOBAL_HARNESS_KEY}.agentModel;`,
+            '@/lib/i18n/runtime': `export const useTranslation = () => ({ language: 'en', t: (key) => key });`,
+            '@/components/agent/ProviderLogo': `const React = globalThis.${GLOBAL_HARNESS_KEY}.react; export const ProviderLogo = (props) => React.createElement('span', { className: props.className });`,
+          }
+          for (const specifier of Object.keys(shims)) {
+            const escaped = specifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+            build.onResolve({ filter: new RegExp(`^${escaped}$`) }, () => ({
+              path: specifier,
+              namespace: 'trigger-dom-mock',
+            }))
+          }
+          build.onLoad({ filter: /.*/, namespace: 'trigger-dom-mock' }, (args) => ({
+            contents: shims[args.path],
+            loader: 'js',
+          }))
+        },
+      }
+
+      const built = await esbuild.build({
+        entryPoints: [path.join(root, 'src/components/agent/AgentModelPickerTrigger.tsx')],
+        bundle: true,
+        write: false,
+        format: 'esm',
+        jsx: 'automatic',
+        platform: 'node',
+        external: ['./AgentModelPicker'],
+        plugins: [triggerMockPlugin],
+      })
+      const triggerUrl = `data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text, 'utf8').toString('base64')}`
+      const triggerMod = await import(triggerUrl) as {
+        AgentModelPickerTrigger: React.ComponentType<{
+          providerId: string
+          model: string
+          disabled: boolean
+          onSelect: (providerId: string, model: string) => Promise<void>
+          onConfigureProviders: () => void
+          onEditAgent: () => void
+        }>
+        __setAgentModelPickerLoaderForTests: (
+          loader: (() => Promise<{ AgentModelPicker: CompiledPickerModule['AgentModelPicker'] }>) | null,
+        ) => void
+      }
+
+      await h.unmount()
+      const { createRoot } = await import('react-dom/client')
+      const triggerHost = h.dom.window.document.createElement('div')
+      h.dom.window.document.body.appendChild(triggerHost)
+      const triggerRoot = createRoot(triggerHost)
+
+      let loadAttempts = 0
+      let shouldFail = true
+      triggerMod.__setAgentModelPickerLoaderForTests(async () => {
+        loadAttempts += 1
+        if (shouldFail) {
+          throw new Error('simulated chunk load failure')
+        }
+        return { AgentModelPicker: h.mod.AgentModelPicker }
+      })
+
+      const prevConsoleError = console.error
+      try {
+        await React.act(async () => {
+          triggerRoot.render(
+            React.createElement(triggerMod.AgentModelPickerTrigger, {
+              providerId: 'provider-00',
+              model: 'model-000',
+              disabled: false,
+              onSelect: async () => {},
+              onConfigureProviders: () => {},
+              onEditAgent: () => {},
+            }),
+          )
+        })
+
+        // Cold start: trigger renders without invoking lazy loader
+        const coldTrigger = triggerHost.querySelector('[data-testid="agent-model-picker-trigger"]') as HTMLButtonElement | null
+        assert.ok(coldTrigger, 'cold-start trigger button must render')
+        assert.equal(coldTrigger.getAttribute('aria-haspopup'), 'dialog')
+        assert.equal(coldTrigger.getAttribute('aria-expanded'), 'false')
+        assert.equal(loadAttempts, 0, 'cold start must not load AgentModelPicker chunk')
+        assert.equal(h.getDialog(), null, 'cold start must not mount picker dialog')
+
+        // First click fails -> resets activated state and displays accessible alert
+        console.error = () => {}
+        await React.act(async () => {
+          coldTrigger.click()
+        })
+        await h.flushMicrotasks()
+        console.error = prevConsoleError
+
+        assert.equal(loadAttempts, 1, 'first click must attempt lazy load once')
+        assert.equal(h.getDialog(), null, 'failed lazy load must not mount dialog')
+        const loadError = triggerHost.querySelector('[data-testid="agent-model-picker-load-error"]')
+        assert.ok(loadError, 'failed lazy load must render error feedback')
+        assert.equal(loadError.getAttribute('role'), 'alert')
+
+        // Second click succeeds -> clears error, loads chunk, and opens dialog in a single click
+        shouldFail = false
+        const retryTrigger = triggerHost.querySelector('[data-testid="agent-model-picker-trigger"]') as HTMLButtonElement | null
+        assert.ok(retryTrigger, 'trigger button must remain clickable after load failure')
+        await React.act(async () => {
+          retryTrigger.click()
+        })
+        await h.flushMicrotasks()
+        await React.act(async () => {
+          h.raf.flush()
+        })
+
+        assert.equal(loadAttempts, 2, 'retry click must invoke lazy loader again')
+        assert.equal(
+          triggerHost.querySelector('[data-testid="agent-model-picker-load-error"]'),
+          null,
+          'successful retry must clear error feedback',
+        )
+        assert.ok(h.getDialog(), 'first successful click must open picker dialog immediately')
+        assert.ok(h.getOptions().length > 0, 'opened lazy picker must render model options')
+        assert.equal(
+          h.dom.window.document.activeElement,
+          h.getSearchInput(),
+          'opened lazy picker must focus search input',
+        )
+      } finally {
+        console.error = prevConsoleError
+        triggerMod.__setAgentModelPickerLoaderForTests(null)
+        await React.act(async () => {
+          triggerRoot.unmount()
+        })
+        triggerHost.remove()
+      }
     })
   })
 
