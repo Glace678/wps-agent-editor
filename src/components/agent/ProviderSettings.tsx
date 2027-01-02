@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react'
 import { createPortal } from 'react-dom'
@@ -38,6 +39,9 @@ import {
   type BaseURLResetResult,
   type BaseURLSaveResult,
 } from './provider-settings/ProviderDetailPanel'
+
+const LIST_KEYBOARD_STEP_PX = 16
+const LIST_KEYBOARD_LARGE_STEP_PX = 48
 
 function areReasoningOptionsEqual(
   left: readonly ProviderReasoningOption[] | undefined,
@@ -230,6 +234,30 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
     document.addEventListener('pointerup', onPointerEnd, true)
     document.addEventListener('pointercancel', onPointerEnd, true)
     window.addEventListener('blur', finishResize)
+  }, [])
+
+  const handleListResizeKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return
+    const step = event.shiftKey ? LIST_KEYBOARD_LARGE_STEP_PX : LIST_KEYBOARD_STEP_PX
+    const currentWidth = listWidthRef.current
+    let targetWidth: number | null = null
+    if (event.key === 'ArrowLeft') targetWidth = currentWidth - step
+    else if (event.key === 'ArrowRight') targetWidth = currentWidth + step
+    else if (event.key === 'Home') targetWidth = MIN_LIST_WIDTH
+    else if (event.key === 'End') targetWidth = MAX_LIST_WIDTH
+    if (targetWidth === null) return
+
+    event.preventDefault()
+    activeResizeCleanupRef.current?.()
+    const nextWidth = Math.max(MIN_LIST_WIDTH, Math.min(MAX_LIST_WIDTH, targetWidth))
+    listWidthRef.current = nextWidth
+    const widthCss = `${nextWidth}px`
+    if (listPanelRef.current) listPanelRef.current.style.width = widthCss
+    if (listContentRef.current) {
+      listContentRef.current.style.width = widthCss
+      listContentRef.current.style.maxWidth = widthCss
+    }
+    setListWidth(nextWidth)
   }, [])
 
   const load = useCallback(async (forceRefresh = false): Promise<ProviderDefinition[]> => {
@@ -629,9 +657,14 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
           <div
             role="separator"
             aria-orientation="vertical"
+            aria-label={t('appShell.resizePanels')}
+            aria-valuemin={MIN_LIST_WIDTH}
+            aria-valuemax={MAX_LIST_WIDTH}
+            aria-valuenow={Math.round(listWidth)}
             tabIndex={0}
             data-testid="provider-list-resizer"
             onPointerDown={startListResize}
+            onKeyDown={handleListResizeKeyDown}
             className="group flex w-1.5 shrink-0 cursor-col-resize touch-none items-stretch justify-center rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <div className="w-0.5 bg-border transition-colors group-hover:bg-primary/40 group-active:bg-primary/60 group-data-[resizing=true]:bg-primary/60" />
