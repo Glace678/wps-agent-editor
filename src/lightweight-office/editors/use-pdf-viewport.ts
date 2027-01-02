@@ -69,16 +69,40 @@ export function usePdfViewport({
   useEffect(() => {
     const el = scrollRef.current
     if (!el) return
+    let frameId: number | null = null
+    let disposed = false
     const measure = () => {
+      if (disposed) return
       const width = el.clientWidth, height = el.clientHeight
       if (width <= 0 || height <= 0) return
       setBox(previous => previous.width === width && previous.height === height ? previous : { width, height })
     }
+    const scheduleMeasure = () => {
+      if (disposed) return
+      if (typeof requestAnimationFrame !== 'function') {
+        measure()
+        return
+      }
+      if (frameId !== null) return
+      frameId = requestAnimationFrame(() => {
+        frameId = null
+        measure()
+      })
+    }
     measure()
     if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(measure)
+    const observer = new ResizeObserver(scheduleMeasure)
     observer.observe(el)
-    return () => observer.disconnect()
+    return () => {
+      disposed = true
+      if (frameId !== null) {
+        if (typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(frameId)
+        }
+        frameId = null
+      }
+      observer.disconnect()
+    }
   }, [scrollRef])
 
   const fitted = pdfFitZoom(fitMode, layout, rotation, pages[currentPage - 1] ?? pages[0], box.width, box.height)
