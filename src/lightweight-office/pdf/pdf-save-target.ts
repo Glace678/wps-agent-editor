@@ -1,4 +1,5 @@
 import type { FileStatInfo } from '@/types/file'
+import { isSamePath } from '@/lib/path'
 
 type Target = { action: 'write'; path: string } | { action: 'reload' } | { action: 'cancelled' } | { action: 'stale' }
 interface SaveTarget {
@@ -34,5 +35,11 @@ export async function resolvePdfSaveTarget(options: SaveTarget): Promise<Target>
   if (!copy) return { action: 'write', path }
   const destination = await chooseCopy()
   if (!current()) return { action: 'stale' }
-  return destination ? { action: 'write', path: destination } : { action: 'cancelled' }
+  if (!destination) return { action: 'cancelled' }
+  if (signed && isSamePath(destination, path)) {
+    await warnSigned()
+    if (!current()) return { action: 'stale' }
+    return { action: 'cancelled' }
+  }
+  return { action: 'write', path: destination }
 }

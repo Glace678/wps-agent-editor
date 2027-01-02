@@ -16,7 +16,7 @@ import {
   cancelPendingConflictReload,
   type PendingConflictReload,
 } from '../pdf/pdf-conflict-reload'
-import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
+import { isPathOpenInTabs, selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import {
   isFileConflictError,
   resolveFileConflictChoice,
@@ -268,7 +268,11 @@ export function usePdfSave({
   }, [dirtyRef, editEpochRef, hasPendingCommentDraft, hasUncommittedText, mutationQueueRef, onJournalState, onSaveSuccess, queuedEditsRef])
 
   const releaseUnusedTargetGrant = useCallback((targetPath: string) => {
-    if (!samePath(targetPath, filePath) && !samePath(useEditorStore.getState().currentFile ?? '', targetPath)) {
+    if (
+      !samePath(targetPath, filePath)
+      && !samePath(useEditorStore.getState().currentFile ?? '', targetPath)
+      && !isPathOpenInTabs(targetPath)
+    ) {
       releaseDocumentGrant(targetPath)
     }
   }, [filePath])
@@ -348,7 +352,14 @@ export function usePdfSave({
         stat: path => desktopApi.files.stat(path),
         warnSigned: () => alertDialog(pdfMessage(language, 'signed')),
         confirmReload: () => confirmDialog(pdfMessage(language, 'conflict')),
-        chooseCopy: async () => selectGuardedSaveAsPath(editedPdfName(filePath), filePath),
+        chooseCopy: async () => {
+          const selected = await selectGuardedSaveAsPath(editedPdfName(filePath), filePath)
+          if (selected && !current()) {
+            releaseUnusedTargetGrant(selected)
+            return null
+          }
+          return selected
+        },
       })
       if (!current() || target.action === 'stale') throw staleDocument()
       if (target.action === 'cancelled') throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
@@ -405,13 +416,14 @@ export function usePdfSave({
             } else if (choice === 'save-as') {
               const selected = await selectGuardedSaveAsPath(editedPdfName(filePath), filePath)
               if (!current()) {
+                if (selected) releaseUnusedTargetGrant(selected)
                 throw staleDocument()
               }
-              if (!selected) {
+              if (!selected || samePath(selected, filePath)) {
                 throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
               }
               writeTargetPath = selected
-              sameTarget = samePath(writeTargetPath, filePath)
+              sameTarget = false
               await saveFileBuffer(writeTargetPath, result.data)
             } else {
               throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
@@ -536,6 +548,7 @@ export function usePdfSave({
       throw new MuPdfClientError('save-unavailable', 'The PDF is not ready to save or a save is already in progress')
     }
     const current = () => clientRef.current === client
+    let awaitingConflictReload = false
     savingOwner.current = client
     setSavingClient(client)
     try {
@@ -547,9 +560,63 @@ export function usePdfSave({
       if (!current()) throw staleDocument()
       if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
       const targetPath = await selectGuardedSaveAsPath(editedPdfName(filePath), filePath)
-      if (!current()) throw staleDocument()
+      if (!current()) {
+        if (targetPath) releaseUnusedTargetGrant(targetPath)
+        throw staleDocument()
+      }
       if (!targetPath) throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
-      const sameTarget = samePath(targetPath, filePath)
+      let writeTargetPath = targetPath
+      let sameTarget = samePath(writeTargetPath, filePath)
+      if (sameTarget && hasSignatures) {
+        await alertDialog(pdfMessage(language, 'signed'))
+        if (!current()) throw staleDocument()
+        throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
+      }
+      let forceOverwrite = false
+      if (sameTarget && baselineRef.current) {
+        const latest = await desktopApi.files.stat(filePath)
+        if (!current()) throw staleDocument()
+        if (
+          latest.exists !== false
+          && (latest.size !== baselineRef.current.size || latest.modifiedAt !== baselineRef.current.modifiedAt)
+        ) {
+          const choice = await resolveFileConflictChoice({
+            fileName: writeTargetPath.split(/[/\\]/).pop() || writeTargetPath,
+            filePath: writeTargetPath,
+            confirm: () => confirmDialog(pdfMessage(language, 'conflict')),
+            conflictMessage: pdfMessage(language, 'conflict'),
+          })
+          if (!current()) throw staleDocument()
+          if (choice === 'reload') {
+            const pendingReload = pendingConflictReloadRef
+              ? beginPendingConflictReload(pendingConflictReloadRef, filePath)
+              : null
+            preserveViewForReload()
+            requestReload()
+            if (pendingReload) {
+              awaitingConflictReload = true
+              await pendingReload.promise
+            }
+            return
+          }
+          if (choice === 'overwrite') {
+            forceOverwrite = true
+          } else if (choice === 'save-as') {
+            const selected = await selectGuardedSaveAsPath(editedPdfName(filePath), filePath)
+            if (!current()) {
+              if (selected) releaseUnusedTargetGrant(selected)
+              throw staleDocument()
+            }
+            if (!selected || samePath(selected, filePath)) {
+              throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
+            }
+            writeTargetPath = selected
+            sameTarget = false
+          } else {
+            throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
+          }
+        }
+      }
       const outcome = await enqueuePdfSaveStep(mutationQueueRef, async () => {
         if (!current()) throw staleDocument()
         if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
@@ -557,13 +624,56 @@ export function usePdfSave({
         try {
           const result = await client.save()
           if (!current()) throw staleDocument()
-          await saveFileBuffer(targetPath, result.data)
+          const expectedBaseline = sameTarget && !forceOverwrite
+            ? toSaveBaseline(baselineRef.current)
+            : undefined
+          try {
+            await saveFileBuffer(
+              writeTargetPath,
+              result.data,
+              forceOverwrite
+                ? { forceOverwrite: true }
+                : (expectedBaseline ? { expectedBaseline } : undefined),
+            )
+          } catch (error) {
+            if (!isFileConflictError(error) || !sameTarget) {
+              throw error
+            }
+            const choice = await resolveFileConflictChoice({
+              fileName: writeTargetPath.split(/[/\\]/).pop() || writeTargetPath,
+              filePath: writeTargetPath,
+              confirm: () => confirmDialog(pdfMessage(language, 'conflict')),
+              conflictMessage: pdfMessage(language, 'conflict'),
+            })
+            if (!current()) {
+              throw staleDocument()
+            }
+            if (choice === 'overwrite') {
+              await saveFileBuffer(writeTargetPath, result.data, { forceOverwrite: true })
+            } else if (choice === 'reload') {
+              return { saved: false, reloaded: true, epoch, needsFollowUp: false, pendingDrain: false }
+            } else if (choice === 'save-as') {
+              const selected = await selectGuardedSaveAsPath(editedPdfName(filePath), filePath)
+              if (!current()) {
+                if (selected) releaseUnusedTargetGrant(selected)
+                throw staleDocument()
+              }
+              if (!selected || samePath(selected, filePath)) {
+                throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
+              }
+              writeTargetPath = selected
+              sameTarget = false
+              await saveFileBuffer(writeTargetPath, result.data)
+            } else {
+              throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
+            }
+          }
           if (!current()) {
-            if (!sameTarget) releaseUnusedTargetGrant(targetPath)
-            return { saved: false, epoch, needsFollowUp: false, pendingDrain: false }
+            if (!sameTarget) releaseUnusedTargetGrant(writeTargetPath)
+            return { saved: false, reloaded: false, epoch, needsFollowUp: false, pendingDrain: false }
           }
           if (!sameTarget) {
-            return { saved: true, epoch, needsFollowUp: !isCleanAtEpoch(epoch), pendingDrain: false }
+            return { saved: true, reloaded: false, epoch, needsFollowUp: !isCleanAtEpoch(epoch), pendingDrain: false }
           }
           try {
             const stat = await desktopApi.files.stat(filePath)
@@ -579,31 +689,43 @@ export function usePdfSave({
                 journalPosition: result.journalPosition,
                 journalEpoch: result.journalEpoch,
               })
-              if (!current()) return { saved: false, epoch, needsFollowUp: false, pendingDrain: false }
+              if (!current()) return { saved: false, reloaded: false, epoch, needsFollowUp: false, pendingDrain: false }
               if (marked && typeof marked.canUndo === 'boolean' && typeof marked.canRedo === 'boolean') {
                 onJournalState?.({ canUndo: marked.canUndo, canRedo: marked.canRedo })
               }
               isCleanAfterSave = marked?.dirty === false
             } catch (cause) {
               console.warn('[PdfViewer] Post-save markSaved failed:', cause)
-              if (!current()) return { saved: false, epoch, needsFollowUp: false, pendingDrain: false }
+              if (!current()) return { saved: false, reloaded: false, epoch, needsFollowUp: false, pendingDrain: false }
               isCleanAfterSave = epoch === editEpochRef.current
             }
           }
           if (!isCleanAfterSave || hasUncommittedText() || hasPendingCommentDraft?.()) {
-            return { saved: false, epoch, needsFollowUp: false, pendingDrain: false }
+            return { saved: false, reloaded: false, epoch, needsFollowUp: false, pendingDrain: false }
           }
           if (queuedEditsRef.current > 0) {
-            return { saved: true, epoch, needsFollowUp: false, pendingDrain: true }
+            return { saved: true, reloaded: false, epoch, needsFollowUp: false, pendingDrain: true }
           }
           dirtyRef.current = false
           onSaveSuccess()
-          return { saved: true, epoch, needsFollowUp: false, pendingDrain: false }
+          return { saved: true, reloaded: false, epoch, needsFollowUp: false, pendingDrain: false }
         } catch (cause) {
-          if (!sameTarget) releaseUnusedTargetGrant(targetPath)
+          if (!sameTarget) releaseUnusedTargetGrant(writeTargetPath)
           throw cause
         }
       })
+      if (outcome.reloaded) {
+        const pendingReload = pendingConflictReloadRef
+          ? beginPendingConflictReload(pendingConflictReloadRef, filePath)
+          : null
+        preserveViewForReload()
+        requestReload()
+        if (pendingReload) {
+          awaitingConflictReload = true
+          await pendingReload.promise
+        }
+        return
+      }
       if (!outcome.saved) return
       if (sameTarget) {
         if (outcome.pendingDrain) {
@@ -611,9 +733,9 @@ export function usePdfSave({
         }
         return
       }
-      await commitSaveAsTarget(targetPath, client, current, outcome.epoch, outcome.needsFollowUp)
+      await commitSaveAsTarget(writeTargetPath, client, current, outcome.epoch, outcome.needsFollowUp)
     } catch (cause) {
-      if (current() && !(cause instanceof MuPdfClientError && cause.code === 'save-cancelled')) {
+      if (!awaitingConflictReload && current() && !(cause instanceof MuPdfClientError && cause.code === 'save-cancelled')) {
         void alertDialog(errorMessage(cause))
       }
       throw cause
@@ -625,8 +747,8 @@ export function usePdfSave({
     }
   }, [baselineRef, blurActiveTextEditor, clientRef, commitSaveAsTarget, dirtyRef, discardFreshAnnotations,
     drainAndSyncSavedDirty, editEpochRef, filePath, flushBodyDrafts, flushCommentDraft, hasPendingCommentDraft,
-    hasUncommittedText, isCleanAtEpoch, language, mutationQueueRef, onJournalState, onSaveSuccess, queuedEditsRef,
-    releaseUnusedTargetGrant])
+    hasSignatures, hasUncommittedText, isCleanAtEpoch, language, mutationQueueRef, onJournalState, onSaveSuccess,
+    pendingConflictReloadRef, preserveViewForReload, queuedEditsRef, releaseUnusedTargetGrant, requestReload])
 
   const exportDocument = useCallback(async ({ format, pageIndices, signal, maxTotalBytes }: PdfExportOptions) => {
     const client = clientRef.current
