@@ -41,7 +41,12 @@ import {
 } from '../src/lightweight-office/agent/readonly-locator'
 import { forgetFileGrant, registerFileGrant } from '../src/platform/grants'
 import { useFileSessionStore } from '../src/stores/file-session.store'
-import { registerDocumentProposalWaiter, useAgentStore } from '../src/stores/agent.store'
+import {
+  getPendingProposalResolverCount,
+  MAX_DOCUMENT_PROPOSALS,
+  registerDocumentProposalWaiter,
+  useAgentStore,
+} from '../src/stores/agent.store'
 import {
   clearAllRegisteredCaches,
   evictIdleCaches,
@@ -9490,6 +9495,123 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyEvictedProposalResolversAndBridgeInFlightCleanup(): Promise<void> {
+  useAgentStore.getState().clearDocumentProposals()
+  documentBridge.clear()
+  documentBridge.setPlainText('Eviction target text', '/mock/eviction-target.txt', 'system')
+  documentBridge.beginRun('run-evict-test', '/mock/eviction-target.txt')
+
+  try {
+    const sentResults = new Map<string, unknown>()
+    const upsertedOrder: string[] = []
+    const handler = createAgentCommandHandler({
+      execute: (cmd) => documentBridge.execute(cmd),
+      sendDocumentResult: async (requestId, result) => {
+        sentResults.set(requestId, result)
+      },
+      getEditPolicy: () => 'confirm',
+      preview: (cmd) => documentBridge.preview(cmd),
+      onProposalUpsert: (proposal) => {
+        upsertedOrder.push(proposal.operationId)
+        useAgentStore.getState().upsertDocumentProposal(proposal)
+      },
+      onProposalStatusChange: (id, status, extra) =>
+        useAgentStore.getState().updateDocumentProposalStatus(id, status, extra),
+      waitForProposalDecision: (id) => registerDocumentProposalWaiter(id),
+      getDocumentRevision: () => documentBridge.getState().revision,
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: () => true,
+    })
+
+    const total = MAX_DOCUMENT_PROPOSALS + 10
+    const overflowCount = total - MAX_DOCUMENT_PROPOSALS
+    const pendingPromises: Promise<void>[] = []
+
+    for (let i = 0; i < total; i++) {
+      const opId = `op-evict-${i}`
+      const reqId = `req-evict-${i}`
+      pendingPromises.push(
+        handler({
+          requestId: reqId,
+          command: {
+            action: 'replaceText',
+            search: 'Eviction',
+            replace: `Edited-${i}`,
+            runId: 'run-evict-test',
+            operationId: opId,
+          },
+        }),
+      )
+      await new Promise((r) => setImmediate(r))
+    }
+
+    assert.equal(upsertedOrder.length, total)
+    assert.equal(
+      useAgentStore.getState().documentProposals.length,
+      MAX_DOCUMENT_PROPOSALS,
+      'documentProposals must stay capped at MAX_DOCUMENT_PROPOSALS',
+    )
+
+    // The first 10 evicted proposals must have settled immediately and answered host RPC.
+    await Promise.all(pendingPromises.slice(0, overflowCount))
+    for (let i = 0; i < overflowCount; i++) {
+      assert.deepEqual(
+        sentResults.get(`req-evict-${i}`),
+        {
+          success: false,
+          changed: false,
+          cancelled: true,
+          operationId: `op-evict-${i}`,
+          error: 'AGENT_RUN_CANCELLED',
+        },
+        `evicted proposal op-evict-${i} must immediately reply with AGENT_RUN_CANCELLED`,
+      )
+    }
+    assert.equal(
+      getPendingProposalResolverCount(),
+      MAX_DOCUMENT_PROPOSALS,
+      'pendingProposalResolvers must not retain evicted proposal resolvers',
+    )
+    assert.equal(
+      handler.getInFlightCount(),
+      MAX_DOCUMENT_PROPOSALS,
+      'inFlight must not retain evicted proposal requests',
+    )
+
+    // Orphaned resolver (registered without a proposal card) settled by cancelDocumentProposalByOperationId.
+    const orphanCancelPromise = registerDocumentProposalWaiter('op-orphan-cancel')
+    assert.equal(getPendingProposalResolverCount(), MAX_DOCUMENT_PROPOSALS + 1)
+    useAgentStore.getState().cancelDocumentProposalByOperationId('op-orphan-cancel')
+    assert.equal(await orphanCancelPromise, 'cancelled')
+    assert.equal(getPendingProposalResolverCount(), MAX_DOCUMENT_PROPOSALS)
+
+    // Orphaned resolver settled by invalidatePendingDocumentProposals with keepFilePath,
+    // while keeping pending proposals on keepFilePath intact.
+    const orphanStalePromise = registerDocumentProposalWaiter('op-orphan-stale')
+    assert.equal(getPendingProposalResolverCount(), MAX_DOCUMENT_PROPOSALS + 1)
+    useAgentStore.getState().invalidatePendingDocumentProposals('stale', '/mock/eviction-target.txt')
+    assert.equal(await orphanStalePromise, 'stale')
+    assert.equal(
+      getPendingProposalResolverCount(),
+      MAX_DOCUMENT_PROPOSALS,
+      'invalidatePendingDocumentProposals with keepFilePath must preserve matching file proposals and drain orphans',
+    )
+
+    // Simulate bridge unmount / identity reset cleanup: clear() then unconditional invalidate.
+    handler.clear()
+    useAgentStore.getState().invalidatePendingDocumentProposals('cancelled')
+    await Promise.all(pendingPromises)
+
+    assert.equal(getPendingProposalResolverCount(), 0, 'all proposal resolvers must drain to 0 after unmount')
+    assert.equal(handler.getInFlightCount(), 0, 'all inFlight bridge requests must drain to 0 after unmount')
+    assert.equal(sentResults.size, total, 'every host RPC must receive a reply')
+  } finally {
+    documentBridge.endRun('run-evict-test')
+    useAgentStore.getState().clearDocumentProposals()
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9648,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyEvictedProposalResolversAndBridgeInFlightCleanup()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

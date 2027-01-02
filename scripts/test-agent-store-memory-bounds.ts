@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import {
+  MAX_COLLABORATION_RUN_IDS,
   MAX_MESSAGES_PER_AGENT,
   capAgentMessages,
   mergePreservedConversationMessages,
@@ -423,11 +424,117 @@ function testSetAgentsPrunesOrphanedStateAndClosesRuns(): void {
   assert.equal(afterEmpty.conversationSummaries.length, 1)
 }
 
+function testCollaborationRunIdsBoundsAndClearCleanup(): void {
+  resetStore()
+  const store = useAgentStore.getState()
+  store.clearDocumentProposals()
+
+  // 1. Writing more than MAX_COLLABORATION_RUN_IDS trims oldest entries while protecting activeRunId.
+  const activeCollabRun = 'collab-protected-active'
+  store.setActiveRunId(activeCollabRun, 'collaboration')
+  const totalRuns = MAX_COLLABORATION_RUN_IDS + 36
+  for (let i = 0; i < totalRuns; i++) {
+    store.markCollaborationRunId(`collab-hist-${i}`)
+  }
+  const afterMark = useAgentStore.getState().collaborationRunIds
+  assert.equal(
+    Object.keys(afterMark).length,
+    MAX_COLLABORATION_RUN_IDS,
+    'collaborationRunIds must stay capped at MAX_COLLABORATION_RUN_IDS',
+  )
+  assert.equal(afterMark[activeCollabRun], true, 'activeRunId must be preserved during eviction')
+  assert.equal(afterMark['collab-hist-0'], undefined, 'oldest collaborationRunId must be evicted first')
+  assert.equal(afterMark[`collab-hist-${totalRuns - 1}`], true, 'newest collaborationRunId must be retained')
+
+  // 2. addCollaborationEvent and addCollaborationEventBatch also respect MAX_COLLABORATION_RUN_IDS.
+  store.setActiveRunId(null)
+  store.addCollaborationEvent({
+    runId: 'collab-event-single',
+    windowLabel: 'main',
+    type: 'run-start',
+    timestamp: 1000,
+  })
+  store.addCollaborationEventBatch([
+    { runId: 'collab-event-batch-1', windowLabel: 'main', type: 'run-start', timestamp: 1001 },
+    { runId: 'collab-event-batch-2', windowLabel: 'main', type: 'run-start', timestamp: 1002 },
+  ])
+  const afterEvents = useAgentStore.getState().collaborationRunIds
+  assert.equal(Object.keys(afterEvents).length, MAX_COLLABORATION_RUN_IDS)
+  assert.equal(afterEvents['collab-event-single'], true)
+  assert.equal(afterEvents['collab-event-batch-1'], true)
+  assert.equal(afterEvents['collab-event-batch-2'], true)
+
+  // 3. clearCollaborationEvents() clears historical run IDs while preserving:
+  //    (a) active collaboration runId (AgentSidebar markCollaborationRunId -> setActiveRunId -> clearCollaborationEvents order)
+  //    (b) runId referenced by a surviving collaboration proposal in documentProposals
+  //    and must NOT mark single-agent proposal runIds as collaboration runs.
+  const proposalCollabRun = 'collab-with-proposal'
+  const singleProposalRun = 'single-with-proposal'
+  const startingCollabRun = 'collab-starting-now'
+  store.markCollaborationRunId(proposalCollabRun)
+  store.upsertDocumentProposal({
+    operationId: 'op-collab-keep',
+    runId: proposalCollabRun,
+    action: 'replaceText',
+    policy: 'confirm',
+    status: 'pending',
+    preview: {
+      action: 'replaceText',
+      engine: 'text',
+      filePath: '/mock/doc.txt',
+      locationLabel: '',
+      summary: 'collab proposal',
+      hunks: [],
+      baseRevision: 0,
+      canApply: true,
+    },
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  })
+  store.upsertDocumentProposal({
+    operationId: 'op-single-keep',
+    runId: singleProposalRun,
+    action: 'replaceText',
+    policy: 'confirm',
+    status: 'pending',
+    preview: {
+      action: 'replaceText',
+      engine: 'text',
+      filePath: '/mock/doc.txt',
+      locationLabel: '',
+      summary: 'single proposal',
+      hunks: [],
+      baseRevision: 0,
+      canApply: true,
+    },
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  })
+  store.markCollaborationRunId(startingCollabRun)
+  store.setActiveRunId(startingCollabRun, 'collaboration')
+  store.clearCollaborationEvents()
+
+  const afterClearActive = useAgentStore.getState().collaborationRunIds
+  assert.deepEqual(
+    Object.keys(afterClearActive).sort(),
+    [proposalCollabRun, startingCollabRun].sort(),
+    'clearCollaborationEvents must preserve active collaboration runId and collaboration proposal runIds only',
+  )
+  assert.equal(afterClearActive[singleProposalRun], undefined, 'single-agent proposal runId must not be tagged as collaboration')
+
+  // 4. Once collaboration finishes and proposals clear, clearCollaborationEvents leaves 0 keys.
+  store.setActiveRunId(null)
+  store.clearDocumentProposals()
+  store.clearCollaborationEvents()
+  assert.deepEqual(useAgentStore.getState().collaborationRunIds, {})
+}
+
 async function main(): Promise<void> {
   testCapAgentMessagesHelper()
   testMessageCappingAcrossStoreActions()
   await testTruncatedConversationPreservesOlderMessagesOnDisk()
   testSetAgentsPrunesOrphanedStateAndClosesRuns()
+  testCollaborationRunIdsBoundsAndClearCleanup()
   console.log('Agent store memory bounds, disk truncation guard, and orphan pruning tests passed')
 }
 
