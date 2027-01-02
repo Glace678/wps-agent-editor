@@ -137,6 +137,7 @@ export {
   MAX_XLSX_COMPRESSION_RATIO,
   validateXlsxZipArchive,
 } from './xlsx-zip-validate'
+export type { XlsxCellProtection } from './xlsx-cell-formats'
 export type { XlsxDefinedName, XlsxWorkbookMetadata } from './xlsx-defined-names'
 export type { CseArrayFormulaMeta } from './xlsx-values'
 
@@ -536,6 +537,150 @@ const CELL_REF_ATTR_PATTERN = /(?:^|\s)r\s*=\s*(?:"([A-Za-z]+\d+)"|'([A-Za-z]+\d
 const CELL_STR_TYPE_PATTERN = /(?:^|\s)t\s*=\s*(?:"str"|'str')/
 const FORMULA_TAG_PATTERN = /<(?:[A-Za-z_][\w.-]*:)?f(?:\s|>|\/)/
 const EMPTY_VALUE_TAG_PATTERN = /<(?:[A-Za-z_][\w.-]*:)?v\b[^>]*\/>|<(?:[A-Za-z_][\w.-]*:)?v\b[^>]*><\/(?:[A-Za-z_][\w.-]*:)?v>/
+const SHEET_PROTECTION_TAG_PATTERN = /<(?:[A-Za-z_][\w.-]*:)?sheetProtection\b([^>]*?)(?:\/>|>\s*<\/(?:[A-Za-z_][\w.-]*:)?sheetProtection>)/i
+// eslint-disable-next-line no-control-regex
+const XML_INVALID_CTRL_PATTERN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g
+
+/**
+ * Extract raw `<sheetProtection .../>` tags from each worksheet XML in the
+ * source XLSX archive, preserving original password hashes, salt, spinCount,
+ * and permission flags verbatim without re-hashing.
+ */
+async function extractRawWorksheetSheetProtections(
+  buffer: ArrayBuffer,
+  worksheetCount: number,
+  existingZip?: JSZip,
+): Promise<Map<number, string>> {
+  const result = new Map<number, string>()
+  if (worksheetCount <= 0) return result
+
+  let zip: JSZip
+  try {
+    zip = existingZip ?? await JSZip.loadAsync(buffer)
+  } catch {
+    return result
+  }
+
+  const workbookXml = await zip.file('xl/workbook.xml')?.async('string')
+  const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string')
+  const sheetPaths = workbookXml && relsXml
+    ? extractWorkbookWorksheetPaths(workbookXml, relsXml)
+    : []
+
+  for (let order = 0; order < worksheetCount; order += 1) {
+    try {
+      const primaryPath = sheetPaths[order]
+      const file = (primaryPath ? zip.file(primaryPath) : null)
+        ?? zip.file(`xl/worksheets/sheet${order + 1}.xml`)
+      if (!file) continue
+      const xml = await file.async('string')
+      if (!xml.includes('sheetProtection')) continue
+      const match = SHEET_PROTECTION_TAG_PATTERN.exec(xml)
+      if (!match) continue
+      const attrs = (match[1] ?? '').replace(XML_INVALID_CTRL_PATTERN, '').trim()
+      result.set(order, attrs ? `<sheetProtection ${attrs}/>` : '<sheetProtection/>')
+    } catch {
+      // Ignore per-sheet XML scan errors so workbook import never fails.
+    }
+  }
+  return result
+}
+
+/**
+ * Inject `<sheetProtection .../>` into a worksheet XML in valid ECMA-376
+ * CT_Worksheet child order: after `<sheetData>` (and `<sheetCalcPr>` if
+ * present) and before `<protectedRanges>`, `<scenarios>`, `<autoFilter>`,
+ * `<mergeCells>`, etc.
+ */
+function injectSheetProtectionIntoWorksheetXml(
+  worksheetXml: string,
+  sheetProtectionXml: string,
+): string {
+  const trimmed = sheetProtectionXml.trim()
+  if (!SHEET_PROTECTION_TAG_PATTERN.test(trimmed)) {
+    return worksheetXml
+  }
+  if (SHEET_PROTECTION_TAG_PATTERN.test(worksheetXml)) {
+    return worksheetXml.replace(SHEET_PROTECTION_TAG_PATTERN, () => trimmed)
+  }
+
+  const afterAnchors = [
+    /<\/(?:[A-Za-z_][\w.-]*:)?sheetCalcPr>/i,
+    /<(?:[A-Za-z_][\w.-]*:)?sheetCalcPr\b[^>]*\/>/i,
+    /<\/(?:[A-Za-z_][\w.-]*:)?sheetData>/i,
+    /<(?:[A-Za-z_][\w.-]*:)?sheetData\b[^>]*\/>/i,
+  ]
+  for (const anchor of afterAnchors) {
+    const match = anchor.exec(worksheetXml)
+    if (match) {
+      const insertAt = match.index + match[0].length
+      return worksheetXml.slice(0, insertAt) + trimmed + worksheetXml.slice(insertAt)
+    }
+  }
+
+  const beforeAnchors = [
+    /<(?:[A-Za-z_][\w.-]*:)?protectedRanges\b/i,
+    /<(?:[A-Za-z_][\w.-]*:)?scenarios\b/i,
+    /<(?:[A-Za-z_][\w.-]*:)?autoFilter\b/i,
+    /<(?:[A-Za-z_][\w.-]*:)?sortState\b/i,
+    /<(?:[A-Za-z_][\w.-]*:)?mergeCells\b/i,
+    /<(?:[A-Za-z_][\w.-]*:)?conditionalFormatting\b/i,
+    /<(?:[A-Za-z_][\w.-]*:)?dataValidations\b/i,
+    /<(?:[A-Za-z_][\w.-]*:)?hyperlinks\b/i,
+    /<(?:[A-Za-z_][\w.-]*:)?printOptions\b/i,
+    /<(?:[A-Za-z_][\w.-]*:)?pageMargins\b/i,
+    /<(?:[A-Za-z_][\w.-]*:)?pageSetup\b/i,
+    /<(?:[A-Za-z_][\w.-]*:)?headerFooter\b/i,
+    /<\/(?:[A-Za-z_][\w.-]*:)?worksheet>/i,
+  ]
+  for (const anchor of beforeAnchors) {
+    const match = anchor.exec(worksheetXml)
+    if (match) {
+      return worksheetXml.slice(0, match.index) + trimmed + worksheetXml.slice(match.index)
+    }
+  }
+
+  return worksheetXml
+}
+
+function collectPendingSheetProtectionPatches(
+  workbook: ExcelJS.Workbook,
+  orderedSheets: readonly Sheet[],
+  metadata: XlsxWorkbookMetadata | undefined,
+): Map<string, string> {
+  const pending = new Map<string, string>()
+  const protections = metadata?.sheetProtections
+  if (!protections) return pending
+
+  for (let index = 0; index < orderedSheets.length; index += 1) {
+    const sheet = orderedSheets[index]
+    const worksheet = workbook.worksheets[index]
+    if (!sheet?.id || !worksheet) continue
+    const rawTag = protections[sheet.id]
+    if (typeof rawTag === 'string' && rawTag.length > 0) {
+      pending.set(`xl/worksheets/sheet${worksheet.id}.xml`, rawTag)
+    }
+  }
+  return pending
+}
+
+async function applySheetProtectionPatchesToZip(
+  zip: JSZip,
+  pendingBySheetPath: ReadonlyMap<string, string>,
+): Promise<boolean> {
+  let modified = false
+  for (const [sheetPath, rawTag] of pendingBySheetPath) {
+    const file = zip.file(sheetPath)
+    if (!file) continue
+    const xml = await file.async('string')
+    const nextXml = injectSheetProtectionIntoWorksheetXml(xml, rawTag)
+    if (nextXml !== xml) {
+      zip.file(sheetPath, nextXml)
+      modified = true
+    }
+  }
+  return modified
+}
 
 /**
  * ExcelJS drops empty `<v></v>` / `<v/>` cached values on `<c t="str">` formula
@@ -637,6 +782,9 @@ async function loadValidatedXlsxBufferToSheets(
     }).conditionalFormattings
     return Boolean(entries && entries.length > 0)
   })
+  const hasAnySheetProtection = styledWorkbook.worksheets.some((styledSheet) =>
+    Boolean((styledSheet as unknown as { sheetProtection?: unknown }).sheetProtection),
+  )
   const shouldScanComments = archiveInfo ? archiveInfo.hasCommentParts : true
   const shouldScanUnmodeledParts = archiveInfo ? archiveInfo.hasUnmodeledPartsCandidate : true
 
@@ -646,6 +794,7 @@ async function loadValidatedXlsxBufferToSheets(
   const optionalScanCount = (hasAnyDataValidation ? 1 : 0)
     + (hasAnyAutoFilter ? 1 : 0)
     + (hasAnyConditionalFormatting ? 1 : 0)
+    + (hasAnySheetProtection ? 1 : 0)
     + (shouldScanComments ? 1 : 0)
     + (shouldScanUnmodeledParts ? 1 : 0)
   let sharedImportZip: JSZip | undefined
@@ -670,6 +819,9 @@ async function loadValidatedXlsxBufferToSheets(
     : undefined
   const rawCfMetadata = hasAnyConditionalFormatting
     ? await extractRawWorksheetCfMetadata(buffer, sharedImportZip)
+    : undefined
+  const rawSheetProtections = hasAnySheetProtection
+    ? await extractRawWorksheetSheetProtections(buffer, styledWorkbook.worksheets.length, sharedImportZip)
     : undefined
 
   const themeColors = parseThemeColors(styledWorkbook.model.themes)
@@ -1095,8 +1247,22 @@ async function loadValidatedXlsxBufferToSheets(
     )
   }
 
+  let sheetProtections: Record<string, string> | undefined
+  if (rawSheetProtections && rawSheetProtections.size > 0) {
+    const mapped: Record<string, string> = {}
+    for (const [order, rawTag] of rawSheetProtections) {
+      const identity = sheetIdentities[order]
+      if (identity?.id && rawTag) {
+        mapped[identity.id] = rawTag
+      }
+    }
+    if (Object.keys(mapped).length > 0) {
+      sheetProtections = mapped
+    }
+  }
+
   let workbookMetadata: XlsxWorkbookMetadata | undefined
-  if (definedNames.length > 0 || preservedParts) {
+  if (definedNames.length > 0 || preservedParts || sheetProtections) {
     const importedSheetNames: Record<string, string> = {}
     for (const identity of sheetIdentities) {
       importedSheetNames[identity.id] = identity.name
@@ -1105,6 +1271,7 @@ async function loadValidatedXlsxBufferToSheets(
       ...(definedNames.length > 0 ? { definedNames } : {}),
       importedSheetNames,
       ...(preservedParts ? { preservedParts } : {}),
+      ...(sheetProtections ? { sheetProtections } : {}),
     }
     attachWorkbookMetadataToSheets(sheets, workbookMetadata)
   }
@@ -1333,6 +1500,11 @@ export async function sheetsToXlsxBufferWithReport(
     options?.definedNames,
   )
   const hasDefinedNamesToPatch = Boolean(workbookMetadata?.definedNames?.length)
+  const pendingSheetProtections = collectPendingSheetProtectionPatches(
+    workbook,
+    orderedSheets,
+    workbookMetadata,
+  )
   const preservationAssessment = evaluatePreservedPartsForExport(orderedSheets, workbookMetadata)
   const hasPreservedPartsToPatch = Boolean(workbookMetadata?.preservedParts)
   if (
@@ -1341,6 +1513,7 @@ export async function sheetsToXlsxBufferWithReport(
     && pendingAutoFilters.size === 0
     && !hasHyperlinksToPatch
     && !hasDefinedNamesToPatch
+    && pendingSheetProtections.size === 0
     && !hasPreservedPartsToPatch
   ) {
     return { buffer: rawBuffer, preservationReport: preservationAssessment }
@@ -1364,6 +1537,12 @@ export async function sheetsToXlsxBufferWithReport(
     modified = true
   }
   if (hasHyperlinksToPatch && await applyHyperlinkPatchesToZip(workbook, zip, deferredHyperlinksBySheetId)) {
+    modified = true
+  }
+  if (
+    pendingSheetProtections.size > 0
+    && await applySheetProtectionPatchesToZip(zip, pendingSheetProtections)
+  ) {
     modified = true
   }
   if (

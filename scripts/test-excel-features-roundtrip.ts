@@ -4490,6 +4490,157 @@ async function assertWorkerUtf8TransferAndDeferredCacheRoundtrip(
   clearWorkbookSheetsCache()
 }
 
+async function assertSheetProtectionAndCellProtectionRoundtrip(): Promise<void> {
+  const wb = new ExcelJS.Workbook()
+  const ws1 = wb.addWorksheet('Protected')
+  ws1.getCell('A1').value = 'Header'
+  ws1.getCell('B1').value = 'Input'
+  ws1.getCell('A2').value = 'UnlockedText'
+  ws1.getCell('A2').protection = { locked: false }
+  ws1.getCell('A3').value = { formula: '1+2', result: 3 }
+  ws1.getCell('A3').protection = { locked: true, hidden: true }
+  ws1.getCell('B2').value = 'UnlockedHiddenBorder'
+  ws1.getCell('B2').protection = { locked: false, hidden: true }
+  ws1.getCell('B2').border = {
+    top: { style: 'thin', color: { argb: 'FF0000FF' } },
+  }
+  // Blank unlocked input cell (no value, no formula, no visible formatting).
+  ws1.getCell('B4').protection = { locked: false }
+  ws1.autoFilter = 'A1:B3'
+  ws1.mergeCells('D1:E1')
+  ws1.getCell('D1').value = 'Merged'
+  await ws1.protect('secret123', {
+    selectLockedCells: true,
+    selectUnlockedCells: true,
+    formatCells: true,
+  })
+
+  const ws2 = wb.addWorksheet('OpenSheet')
+  ws2.getCell('A1').value = 'Unprotected'
+
+  const sourceBuffer = asArrayBuffer(await wb.xlsx.writeBuffer())
+  const sourceZip = await JSZip.loadAsync(sourceBuffer)
+  const sourceSheet1Xml = await sourceZip.file('xl/worksheets/sheet1.xml')?.async('string')
+  assert.ok(sourceSheet1Xml)
+  const sourceProtectionMatch = /<sheetProtection\b[^>]*\/>/.exec(sourceSheet1Xml)
+  assert.ok(sourceProtectionMatch, 'source sheet1.xml should contain <sheetProtection .../>')
+  const originalProtectionTag = sourceProtectionMatch[0]
+
+  // Import and check metadata + cell-level _xlsxProtection.
+  const imported = await xlsxBufferToSheetsWithMetadata(sourceBuffer)
+  assert.equal(imported.sheets.length, 2)
+  const protectedSheetId = imported.sheets[0].id
+  const openSheetId = imported.sheets[1].id
+  assert.ok(protectedSheetId && openSheetId)
+  assert.equal(imported.workbookMetadata?.sheetProtections?.[protectedSheetId], originalProtectionTag)
+  assert.equal(imported.workbookMetadata?.sheetProtections?.[openSheetId], undefined)
+
+  type CellWithProtection = Cell & { _xlsxProtection?: { locked?: boolean; hidden?: boolean } }
+  const findCell = (sheet: Sheet, r: number, c: number): CellWithProtection | undefined =>
+    sheet.celldata?.find((entry) => entry.r === r && entry.c === c)?.v as CellWithProtection | undefined
+
+  assert.equal(findCell(imported.sheets[0], 0, 0)?._xlsxProtection, undefined)
+  assert.deepEqual(findCell(imported.sheets[0], 1, 0)?._xlsxProtection, { locked: false, hidden: false })
+  assert.deepEqual(findCell(imported.sheets[0], 2, 0)?._xlsxProtection, { locked: true, hidden: true })
+  assert.deepEqual(findCell(imported.sheets[0], 1, 1)?._xlsxProtection, { locked: false, hidden: true })
+  assert.deepEqual(findCell(imported.sheets[0], 3, 1)?._xlsxProtection, { locked: false, hidden: false })
+
+  // Round-trip via worker payload codec and re-export without explicit workbookMetadata
+  // (verifying both worker serialization and __waeWorkbookMetadata carrier).
+  const encoded = encodeXlsxImportPayload({
+    sheets: imported.sheets,
+    definedNames: imported.definedNames,
+    workbookMetadata: imported.workbookMetadata,
+  })
+  const decoded = decodeXlsxImportPayload(encoded)
+  const outBuffer = await sheetsToXlsxBuffer(decoded.sheets)
+  const outZip = await JSZip.loadAsync(outBuffer)
+  const outSheet1Xml = await outZip.file('xl/worksheets/sheet1.xml')?.async('string')
+  const outSheet2Xml = await outZip.file('xl/worksheets/sheet2.xml')?.async('string')
+  const outStylesXml = await outZip.file('xl/styles.xml')?.async('string')
+  assert.ok(outSheet1Xml && outSheet2Xml && outStylesXml)
+
+  // Verify exact <sheetProtection> preserved (no re-hashing) and ECMA-376 element order.
+  assert.ok(outSheet1Xml.includes(originalProtectionTag), 'sheet1.xml must preserve exact <sheetProtection> tag')
+  assert.equal(outSheet2Xml.includes('<sheetProtection'), false, 'unprotected sheet2 must not get <sheetProtection>')
+  const sheetDataEndIdx = outSheet1Xml.indexOf('</sheetData>')
+  const protectionIdx = outSheet1Xml.indexOf('<sheetProtection')
+  const autoFilterIdx = outSheet1Xml.indexOf('<autoFilter')
+  const mergeCellsIdx = outSheet1Xml.indexOf('<mergeCells')
+  assert.ok(sheetDataEndIdx > 0 && protectionIdx > sheetDataEndIdx, '<sheetProtection> must follow </sheetData>')
+  assert.ok(autoFilterIdx > protectionIdx, '<sheetProtection> must precede <autoFilter>')
+  assert.ok(mergeCellsIdx > protectionIdx, '<sheetProtection> must precede <mergeCells>')
+
+  // Verify styles.xml carries <protection .../>.
+  assert.ok(outStylesXml.includes('<protection'), 'styles.xml must contain <protection> entries')
+
+  // Reload with ExcelJS and verify parsed protection metadata + cell protection + border.
+  const reloaded = new ExcelJS.Workbook()
+  await reloaded.xlsx.load(outBuffer)
+  const reloadedWs1 = reloaded.getWorksheet('Protected')
+  const reloadedWs2 = reloaded.getWorksheet('OpenSheet')
+  assert.ok(reloadedWs1 && reloadedWs2)
+  const sp1 = (reloadedWs1 as unknown as {
+    sheetProtection?: {
+      sheet?: boolean
+      formatCells?: boolean
+      algorithmName?: string
+      hashValue?: string
+      saltValue?: string
+      spinCount?: number
+    }
+  }).sheetProtection
+  assert.equal(sp1?.sheet, true)
+  assert.equal(sp1?.formatCells, true)
+  assert.equal(sp1?.algorithmName, 'SHA-512')
+  assert.ok(sp1?.hashValue && originalProtectionTag.includes(sp1.hashValue))
+  assert.ok(sp1?.saltValue && originalProtectionTag.includes(sp1.saltValue))
+  assert.equal(sp1?.spinCount, 100000)
+  assert.equal((reloadedWs2 as unknown as { sheetProtection?: unknown }).sheetProtection, undefined)
+
+  assert.equal(reloadedWs1.getCell('A1').protection, undefined)
+  assert.deepEqual(reloadedWs1.getCell('A2').protection, { locked: false, hidden: false })
+  assert.deepEqual(reloadedWs1.getCell('A3').protection, { locked: true, hidden: true })
+  assert.deepEqual(reloadedWs1.getCell('B2').protection, { locked: false, hidden: true })
+  assert.equal(reloadedWs1.getCell('B2').border?.top?.style, 'thin')
+  assert.deepEqual(reloadedWs1.getCell('B4').protection, { locked: false, hidden: false })
+
+  // Edge case 1: Renaming the protected sheet still matches via stable sheet.id.
+  const renamedSheets = imported.sheets.map((s, idx) =>
+    idx === 0 ? { ...s, name: 'RenamedProtected' } : { ...s },
+  )
+  const renamedBuffer = await sheetsToXlsxBuffer(renamedSheets, {
+    workbookMetadata: imported.workbookMetadata,
+  })
+  const renamedZip = await JSZip.loadAsync(renamedBuffer)
+  const renamedSheet1Xml = await renamedZip.file('xl/worksheets/sheet1.xml')?.async('string')
+  assert.ok(renamedSheet1Xml?.includes(originalProtectionTag), 'renamed sheet must retain <sheetProtection>')
+
+  // Edge case 2: Deleting the protected sheet drops its protection metadata.
+  const remainingSheets = [imported.sheets[1]]
+  const deletedBuffer = await sheetsToXlsxBuffer(remainingSheets, {
+    workbookMetadata: imported.workbookMetadata,
+  })
+  const deletedZip = await JSZip.loadAsync(deletedBuffer)
+  const survivingXml = await deletedZip.file('xl/worksheets/sheet1.xml')?.async('string')
+  assert.ok(survivingXml)
+  assert.equal(survivingXml.includes('<sheetProtection'), false, 'deleted sheet protection must be dropped')
+
+  // Edge case 3: Plain unprotected workbook produces no <sheetProtection> or <protection>.
+  const plainWb = new ExcelJS.Workbook()
+  plainWb.addWorksheet('Plain').getCell('A1').value = 'Hello'
+  const plainSource = asArrayBuffer(await plainWb.xlsx.writeBuffer())
+  const plainImported = await xlsxBufferToSheetsWithMetadata(plainSource)
+  assert.equal(plainImported.workbookMetadata, undefined)
+  const plainOut = await sheetsToXlsxBuffer(plainImported.sheets)
+  const plainOutZip = await JSZip.loadAsync(plainOut)
+  const plainSheetXml = await plainOutZip.file('xl/worksheets/sheet1.xml')?.async('string')
+  const plainStylesXml = await plainOutZip.file('xl/styles.xml')?.async('string')
+  assert.ok(plainSheetXml && plainStylesXml)
+  assert.equal(plainSheetXml.includes('<sheetProtection'), false)
+  assert.equal(plainStylesXml.includes('<protection'), false)
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -4521,6 +4672,7 @@ async function main() {
   await assertPageSetupAndHeaderFooterRoundtrip()
   await assertUnmodeledOoxmlPartsPreservationRoundtrip()
   await assertWorkerUtf8TransferAndDeferredCacheRoundtrip(sourceBuffer)
+  await assertSheetProtectionAndCellProtectionRoundtrip()
   console.log('Excel features round-trip passed')
 }
 

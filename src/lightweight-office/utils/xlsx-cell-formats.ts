@@ -1,4 +1,4 @@
-import type { Alignment as ExcelAlignment, Cell as ExcelCell, Color as ExcelColor, FillPattern as ExcelFillPattern, Font as ExcelFont, RichText as ExcelRichText, Style as ExcelStyle } from 'exceljs'
+import type { Alignment as ExcelAlignment, Cell as ExcelCell, Color as ExcelColor, FillPattern as ExcelFillPattern, Font as ExcelFont, Protection as ExcelProtection, RichText as ExcelRichText, Style as ExcelStyle } from 'exceljs'
 import { locale } from '@fortune-sheet/core'
 import type { Cell, Context } from '@fortune-sheet/core'
 import { DEFAULT_SPREADSHEET_FONT, DEFAULT_SPREADSHEET_FONT_SIZE } from './xlsx-defaults'
@@ -213,6 +213,11 @@ export type ExtendedExcelVerticalAlignment = 'justify' | 'distributed'
 export type ExtendedExcelUnderline = 'double'
 export type ExtendedExcelVertAlign = 'superscript' | 'subscript'
 
+export interface XlsxCellProtection {
+  locked?: boolean
+  hidden?: boolean
+}
+
 export interface ExtendedFortuneCellStyle {
   xlsxIndent?: number
   xlsxShrinkToFit?: boolean
@@ -220,6 +225,7 @@ export interface ExtendedFortuneCellStyle {
   xlsxVerticalAlign?: ExtendedExcelVerticalAlignment
   xlsxUnderline?: ExtendedExcelUnderline
   xlsxVertAlign?: ExtendedExcelVertAlign
+  _xlsxProtection?: XlsxCellProtection
 }
 
 export type FortuneCellWithXlsxStyle = Partial<Cell> & ExtendedFortuneCellStyle
@@ -288,6 +294,14 @@ export function toFortuneStyle(cell: ExcelCell, themeColors: string[]): FortuneC
   const numberFormat = cell.numFmt?.trim()
   if (numberFormat && numberFormat.toLowerCase() !== 'general') {
     style.ct = { fa: numberFormat, t: 'g' }
+  }
+
+  const protection = cell.protection
+  if (protection && (protection.locked === false || protection.hidden === true)) {
+    style._xlsxProtection = {
+      locked: protection.locked !== false,
+      hidden: protection.hidden === true,
+    }
   }
 
   return style
@@ -467,7 +481,7 @@ interface ExportStyleCache {
 }
 
 const DEFAULT_FONT_KEY = `${DEFAULT_SPREADSHEET_FONT}\u0000${DEFAULT_SPREADSHEET_FONT_SIZE}\u0000\u00000000\u0000`
-const DEFAULT_STYLE_KEY = `${DEFAULT_FONT_KEY}\u0001\u0001\u0001\u0001`
+const DEFAULT_STYLE_KEY = `${DEFAULT_FONT_KEY}\u0001\u0001\u0001\u0001\u0001`
 
 function createDefaultExcelFont(): Partial<ExcelFont> {
   return {
@@ -676,17 +690,32 @@ export function applyFortuneCellStyle(excelCell: ExcelCell, cell: Cell | null | 
     ? rawNumberFormat
     : undefined
 
+  const rawProtection = extCell._xlsxProtection
+  const protection: Partial<ExcelProtection> | undefined =
+    rawProtection
+    && typeof rawProtection === 'object'
+    && (rawProtection.locked === false || rawProtection.hidden === true)
+      ? {
+          locked: rawProtection.locked !== false,
+          hidden: rawProtection.hidden === true,
+        }
+      : undefined
+  const protectionKey = protection
+    ? `${protection.locked ? 1 : 0}${protection.hidden ? 1 : 0}`
+    : ''
+
   // Share the composite `cell.style` object per workbook pass so ExcelJS's
   // StylesXform WeakMap hits in O(1) during serialization.
   if (cache && !excelCell.border) {
     const dateDiscriminator = !numberFormat && excelCell.value instanceof Date ? 'D' : ''
-    const styleKey = `${fontKey}\u0001${fillColor ?? ''}\u0001${alignmentKey}\u0001${numberFormat ?? ''}\u0001${dateDiscriminator}`
+    const styleKey = `${fontKey}\u0001${fillColor ?? ''}\u0001${alignmentKey}\u0001${numberFormat ?? ''}\u0001${dateDiscriminator}\u0001${protectionKey}`
     let sharedStyle = cache.styles.get(styleKey)
     if (!sharedStyle) {
       sharedStyle = { font }
       if (fill) sharedStyle.fill = fill
       if (alignment) sharedStyle.alignment = alignment
       if (numberFormat) sharedStyle.numFmt = numberFormat
+      if (protection) sharedStyle.protection = protection
       cache.styles.set(styleKey, sharedStyle)
     }
     excelCell.style = sharedStyle
@@ -697,6 +726,7 @@ export function applyFortuneCellStyle(excelCell: ExcelCell, cell: Cell | null | 
   if (fill) excelCell.fill = fill
   if (alignment) excelCell.alignment = alignment
   if (numberFormat) excelCell.numFmt = numberFormat
+  if (protection) excelCell.protection = protection
 }
 
 /** True when an empty cell carries formatting visible on its blank background. */
@@ -708,6 +738,13 @@ export function hasVisibleExplicitStyle(style: FortuneCellWithXlsxStyle): boolea
   if (style.xlsxShrinkToFit === true) return true
   if (style.xlsxHorizontalAlign !== undefined || style.xlsxVerticalAlign !== undefined) return true
   if (style.xlsxUnderline !== undefined || style.xlsxVertAlign !== undefined) return true
+  if (
+    style._xlsxProtection
+    && typeof style._xlsxProtection === 'object'
+    && (style._xlsxProtection.locked === false || style._xlsxProtection.hidden === true)
+  ) {
+    return true
+  }
   if (style.ff !== undefined && style.ff !== DEFAULT_SPREADSHEET_FONT) return true
   if (style.fs !== undefined && style.fs !== DEFAULT_SPREADSHEET_FONT_SIZE) return true
   const rawFa = style.ct?.fa
