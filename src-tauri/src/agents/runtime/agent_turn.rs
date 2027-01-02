@@ -201,22 +201,16 @@ pub async fn run_agent_chat(
         }
 
         let mut tool_entries = Vec::with_capacity(calls.len());
-        let mut round_ledger = coordinated_edit::ExecutionLedger::new(run_id);
+        let mut round_ledger = RoundExecutionLedger::new(run_id, &calls, window.label());
         let mut round_aborted_index: Option<usize> = None;
         let total_calls = calls.len();
-        let mut calls_iter = calls.into_iter().enumerate();
-        while let Some((call_idx, call)) = calls_iter.next() {
+        for (call_idx, call) in calls.into_iter().enumerate() {
             if cancellation.is_cancelled() {
-                if round_ledger.has_applied_writes() {
-                    round_ledger.mark_skipped_from(
-                        0,
-                        Some(coordinated_edit::ERR_CANCELLED),
-                        Some("Operation was cancelled"),
-                    );
+                if round_ledger.mark_cancelled_before_call() {
                     let mut ledger_event =
                         AgentCollaborationEvent::new(run_id, "document-execution-ledger")
                             .for_agent(agent);
-                    ledger_event.result = Some(round_ledger.to_value());
+                    ledger_event.result = Some(round_ledger.ledger.to_value());
                     let _ = runtime.emit_event(window, instance_id, &ledger_event);
                 }
                 return Err(provider::cancelled_error());
@@ -228,13 +222,7 @@ pub async fn run_agent_chat(
             )?;
             let is_doc_tool = is_document_tool(&call.tool);
             let is_write_doc_tool = document_tools::is_document_write_tool(&call.tool);
-            let target_path_label = call
-                .args
-                .get("targetPath")
-                .or_else(|| call.args.get("path"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("active:{}", window.label()));
+            let target_path_label = target_path_label_for_call(&call.args, window.label());
 
             let tool_outcome: AppResult<Value> = if call.tool == "read_document" {
                 match run_read_cache.lookup(&call.args) {
@@ -307,8 +295,8 @@ pub async fn run_agent_chat(
             let result = match tool_outcome {
                 Ok(val) => {
                     if is_doc_tool {
-                        record_doc_tool_result_in_ledger(
-                            &mut round_ledger,
+                        round_ledger.record_doc_tool_result(
+                            call_idx,
                             &target_path_label,
                             is_write_doc_tool,
                             &val,
@@ -318,71 +306,33 @@ pub async fn run_agent_chat(
                 }
                 Err(error) => {
                     if error.code == codes::CANCELLED {
-                        if round_ledger.has_applied_writes() {
+                        if round_ledger.mark_cancelled_during_call(call_idx, error.message.clone())
+                        {
                             let mut ledger_event =
                                 AgentCollaborationEvent::new(run_id, "document-execution-ledger")
                                     .for_agent(agent);
-                            ledger_event.result = Some(round_ledger.to_value());
+                            ledger_event.result = Some(round_ledger.ledger.to_value());
                             let _ = runtime.emit_event(window, instance_id, &ledger_event);
                         }
                         return Err(error);
                     }
                     if is_doc_tool && is_recoverable_doc_tool_error(&error) {
                         let error_code = map_app_error_to_ledger_code(&error);
-                        let entry_idx =
-                            round_ledger.push_entry(coordinated_edit::FileExecutionEntry {
-                                path_key: target_path_label.clone(),
-                                path: target_path_label.clone(),
-                                role: if is_write_doc_tool {
-                                    coordinated_edit::FileRole::WriteTarget
-                                } else {
-                                    coordinated_edit::FileRole::ReadOnlySource
-                                },
-                                status: coordinated_edit::FileExecutionStatus::Planned,
-                                base_revision: None,
-                                new_revision: None,
-                                rollback_token: None,
-                                error_code: None,
-                                error_message: None,
-                                post_commit_warnings: Vec::new(),
-                            });
-                        round_ledger.mark_failed(entry_idx, error_code, error.message.clone());
-                        // Mark all remaining unexecuted write calls in this round as skipped
-                        // so the ledger transparently reports partialSuccess without losing prior state.
-                        for (_, remaining_call) in calls_iter.by_ref() {
-                            if document_tools::is_document_write_tool(&remaining_call.tool) {
-                                let rem_path = remaining_call
-                                    .args
-                                    .get("targetPath")
-                                    .or_else(|| remaining_call.args.get("path"))
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                                    .unwrap_or_else(|| format!("active:{}", window.label()));
-                                round_ledger.push_entry(coordinated_edit::FileExecutionEntry {
-                                    path_key: rem_path.clone(),
-                                    path: rem_path,
-                                    role: coordinated_edit::FileRole::WriteTarget,
-                                    status: coordinated_edit::FileExecutionStatus::Skipped,
-                                    base_revision: None,
-                                    new_revision: None,
-                                    rollback_token: None,
-                                    error_code: None,
-                                    error_message: Some(
-                                        "Skipped due to earlier target failure in round".to_owned(),
-                                    ),
-                                    post_commit_warnings: Vec::new(),
-                                });
-                            }
-                        }
-                        round_ledger.recompute_partial_success();
+                        round_ledger.record_recoverable_error(
+                            call_idx,
+                            &target_path_label,
+                            is_write_doc_tool,
+                            error_code,
+                            error.message.clone(),
+                        );
                         round_aborted_index = Some(call_idx);
                         json!({
                             "success": false,
                             "changed": false,
                             "errorCode": error_code,
                             "error": error.message,
-                            "partialSuccess": round_ledger.partial_success,
-                            "executionLedger": round_ledger.to_value(),
+                            "partialSuccess": round_ledger.ledger.partial_success,
+                            "executionLedger": round_ledger.ledger.to_value(),
                         })
                     } else {
                         return Err(error);
@@ -423,10 +373,10 @@ pub async fn run_agent_chat(
                 break;
             }
         }
-        if total_calls > 1 && round_ledger.partial_success {
+        if total_calls > 1 && round_ledger.ledger.partial_success {
             let mut ledger_event =
                 AgentCollaborationEvent::new(run_id, "document-execution-ledger").for_agent(agent);
-            ledger_event.result = Some(round_ledger.to_value());
+            ledger_event.result = Some(round_ledger.ledger.to_value());
             runtime.emit_event(window, instance_id, &ledger_event)?;
         }
         let tool_context = build_tool_context(&tool_entries, MAX_TOOL_CONTEXT_CHARS)?;
@@ -482,87 +432,236 @@ fn map_app_error_to_ledger_code(error: &AppError) -> &'static str {
     }
 }
 
-fn record_doc_tool_result_in_ledger(
-    ledger: &mut coordinated_edit::ExecutionLedger,
-    target_path: &str,
-    is_write_tool: bool,
-    result: &Value,
-) {
-    let role = if is_write_tool {
-        coordinated_edit::FileRole::WriteTarget
-    } else {
-        coordinated_edit::FileRole::ReadOnlySource
-    };
-    let success = result
-        .get("success")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let base_revision = result.get("baseRevision").and_then(|v| {
-        v.as_u64()
-            .map(|n| n.to_string())
-            .or_else(|| v.as_str().map(str::to_owned))
-    });
-    let new_revision = result.get("revision").and_then(|v| {
-        v.as_u64()
-            .map(|n| n.to_string())
-            .or_else(|| v.as_str().map(str::to_owned))
-    });
-    let rollback_token = result
-        .get("rollbackToken")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let error_code = result
-        .get("errorCode")
+fn target_path_label_for_call(args: &Map<String, Value>, window_label: &str) -> String {
+    args.get("targetPath")
+        .or_else(|| args.get("path"))
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .or_else(|| {
-            if !success {
-                result.get("error").and_then(Value::as_str).map(|err| {
-                    if err.contains("READ_ONLY_PRESENTATION") {
-                        coordinated_edit::ERR_READ_ONLY_PRESENTATION.to_owned()
-                    } else if err.to_ascii_lowercase().contains("revision conflict") {
-                        coordinated_edit::ERR_REVISION_CONFLICT.to_owned()
-                    } else {
-                        err.to_owned()
-                    }
-                })
+        .unwrap_or_else(|| format!("active:{window_label}"))
+}
+
+struct RoundExecutionLedger {
+    ledger: coordinated_edit::ExecutionLedger,
+    write_slots: Vec<Option<usize>>,
+    has_write_targets: bool,
+}
+
+impl RoundExecutionLedger {
+    fn new(run_id: &str, calls: &[ParsedToolCall], window_label: &str) -> Self {
+        let mut ledger = coordinated_edit::ExecutionLedger::new(run_id);
+        let mut write_slots = Vec::with_capacity(calls.len());
+        let mut has_write_targets = false;
+        for call in calls {
+            if document_tools::is_document_write_tool(&call.tool) {
+                let target_path = target_path_label_for_call(&call.args, window_label);
+                let idx = ledger.push_entry(coordinated_edit::FileExecutionEntry {
+                    path_key: target_path.clone(),
+                    path: target_path,
+                    role: coordinated_edit::FileRole::WriteTarget,
+                    status: coordinated_edit::FileExecutionStatus::Planned,
+                    base_revision: None,
+                    new_revision: None,
+                    rollback_token: None,
+                    error_code: None,
+                    error_message: None,
+                    post_commit_warnings: Vec::new(),
+                });
+                write_slots.push(Some(idx));
+                has_write_targets = true;
             } else {
-                None
+                write_slots.push(None);
             }
+        }
+        Self {
+            ledger,
+            write_slots,
+            has_write_targets,
+        }
+    }
+
+    fn record_doc_tool_result(
+        &mut self,
+        call_idx: usize,
+        target_path: &str,
+        is_write_tool: bool,
+        result: &Value,
+    ) {
+        let role = if is_write_tool {
+            coordinated_edit::FileRole::WriteTarget
+        } else {
+            coordinated_edit::FileRole::ReadOnlySource
+        };
+        let success = result
+            .get("success")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let base_revision = result.get("baseRevision").and_then(|v| {
+            v.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(str::to_owned))
         });
-    let error_message = if !success {
-        result
-            .get("error")
+        let new_revision = result.get("revision").and_then(|v| {
+            v.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(str::to_owned))
+        });
+        let rollback_token = result
+            .get("rollbackToken")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let error_code = result
+            .get("errorCode")
             .and_then(Value::as_str)
             .map(str::to_owned)
-    } else {
-        None
-    };
+            .or_else(|| {
+                if !success {
+                    result.get("error").and_then(Value::as_str).map(|err| {
+                        if err.contains("READ_ONLY_PRESENTATION") {
+                            coordinated_edit::ERR_READ_ONLY_PRESENTATION.to_owned()
+                        } else if err.to_ascii_lowercase().contains("revision conflict") {
+                            coordinated_edit::ERR_REVISION_CONFLICT.to_owned()
+                        } else {
+                            err.to_owned()
+                        }
+                    })
+                } else {
+                    None
+                }
+            });
+        let error_message = if !success {
+            result
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        } else {
+            None
+        };
 
-    let status = if !is_write_tool {
-        if success {
-            coordinated_edit::FileExecutionStatus::Planned
+        let status = if !is_write_tool {
+            if success {
+                coordinated_edit::FileExecutionStatus::Planned
+            } else {
+                coordinated_edit::FileExecutionStatus::Failed
+            }
+        } else if success {
+            coordinated_edit::FileExecutionStatus::Applied
         } else {
             coordinated_edit::FileExecutionStatus::Failed
-        }
-    } else if success {
-        coordinated_edit::FileExecutionStatus::Applied
-    } else {
-        coordinated_edit::FileExecutionStatus::Failed
-    };
+        };
 
-    ledger.push_entry(coordinated_edit::FileExecutionEntry {
-        path_key: target_path.to_owned(),
-        path: target_path.to_owned(),
-        role,
-        status,
-        base_revision,
-        new_revision,
-        rollback_token,
-        error_code,
-        error_message,
-        post_commit_warnings: Vec::new(),
-    });
+        if is_write_tool {
+            if let Some(slot_idx) = self.write_slots.get(call_idx).copied().flatten() {
+                if let Some(entry) = self.ledger.entries.get_mut(slot_idx) {
+                    entry.status = status;
+                    entry.base_revision = base_revision;
+                    entry.new_revision = new_revision;
+                    entry.rollback_token = rollback_token;
+                    entry.error_code = error_code;
+                    entry.error_message = error_message;
+                }
+                self.ledger.recompute_partial_success();
+                return;
+            }
+        }
+
+        self.ledger
+            .push_entry(coordinated_edit::FileExecutionEntry {
+                path_key: target_path.to_owned(),
+                path: target_path.to_owned(),
+                role,
+                status,
+                base_revision,
+                new_revision,
+                rollback_token,
+                error_code,
+                error_message,
+                post_commit_warnings: Vec::new(),
+            });
+    }
+
+    fn record_recoverable_error(
+        &mut self,
+        call_idx: usize,
+        target_path: &str,
+        is_write_tool: bool,
+        error_code: &str,
+        error_message: String,
+    ) {
+        if is_write_tool {
+            if let Some(slot_idx) = self.write_slots.get(call_idx).copied().flatten() {
+                self.ledger.mark_failed(slot_idx, error_code, error_message);
+            } else {
+                let entry_idx = self
+                    .ledger
+                    .push_entry(coordinated_edit::FileExecutionEntry {
+                        path_key: target_path.to_owned(),
+                        path: target_path.to_owned(),
+                        role: coordinated_edit::FileRole::WriteTarget,
+                        status: coordinated_edit::FileExecutionStatus::Planned,
+                        base_revision: None,
+                        new_revision: None,
+                        rollback_token: None,
+                        error_code: None,
+                        error_message: None,
+                        post_commit_warnings: Vec::new(),
+                    });
+                self.ledger
+                    .mark_failed(entry_idx, error_code, error_message);
+            }
+        } else {
+            let entry_idx = self
+                .ledger
+                .push_entry(coordinated_edit::FileExecutionEntry {
+                    path_key: target_path.to_owned(),
+                    path: target_path.to_owned(),
+                    role: coordinated_edit::FileRole::ReadOnlySource,
+                    status: coordinated_edit::FileExecutionStatus::Planned,
+                    base_revision: None,
+                    new_revision: None,
+                    rollback_token: None,
+                    error_code: None,
+                    error_message: None,
+                    post_commit_warnings: Vec::new(),
+                });
+            self.ledger
+                .mark_failed(entry_idx, error_code, error_message);
+        }
+        // Mark all remaining unexecuted write calls in this round as skipped
+        // so the ledger transparently reports partialSuccess without losing prior state.
+        self.ledger.mark_skipped_from(
+            0,
+            None,
+            Some("Skipped due to earlier target failure in round"),
+        );
+    }
+
+    fn mark_cancelled_before_call(&mut self) -> bool {
+        if !self.has_write_targets {
+            return false;
+        }
+        self.ledger.mark_skipped_from(
+            0,
+            Some(coordinated_edit::ERR_CANCELLED),
+            Some("Operation was cancelled"),
+        );
+        true
+    }
+
+    fn mark_cancelled_during_call(&mut self, call_idx: usize, error_message: String) -> bool {
+        if !self.has_write_targets {
+            return false;
+        }
+        if let Some(slot_idx) = self.write_slots.get(call_idx).copied().flatten() {
+            self.ledger
+                .mark_failed(slot_idx, coordinated_edit::ERR_CANCELLED, error_message);
+        }
+        self.ledger.mark_skipped_from(
+            0,
+            Some(coordinated_edit::ERR_CANCELLED),
+            Some("Operation was cancelled"),
+        );
+        true
+    }
 }
 
 struct ToolContextEntry {
@@ -2139,5 +2238,212 @@ mod tests {
             cache.lookup(&outline_query),
             ReadCacheLookup::Hit(_)
         ));
+    }
+
+    fn make_tool_call(tool: &str, target_path: Option<&str>) -> ParsedToolCall {
+        let mut args = Map::new();
+        if let Some(path) = target_path {
+            args.insert("targetPath".to_owned(), Value::String(path.to_owned()));
+        }
+        ParsedToolCall {
+            tool: tool.to_owned(),
+            args,
+        }
+    }
+
+    #[test]
+    fn round_ledger_cancel_before_first_write_marks_all_preregistered_writes_skipped() {
+        let calls = vec![
+            make_tool_call("read_document", Some("/docs/ref.md")),
+            make_tool_call("replace_text", Some("/docs/a.md")),
+            make_tool_call("insert_text", Some("/docs/b.md")),
+        ];
+        let mut round_ledger = RoundExecutionLedger::new("run-cancel-pre", &calls, "main");
+        assert_eq!(round_ledger.ledger.entries.len(), 2);
+        assert!(round_ledger.mark_cancelled_before_call());
+        assert!(!round_ledger.ledger.partial_success);
+
+        let entries = &round_ledger.ledger.entries;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, "/docs/a.md");
+        assert_eq!(entries[0].role, coordinated_edit::FileRole::WriteTarget);
+        assert_eq!(
+            entries[0].status,
+            coordinated_edit::FileExecutionStatus::Skipped
+        );
+        assert_eq!(
+            entries[0].error_code.as_deref(),
+            Some(coordinated_edit::ERR_CANCELLED)
+        );
+        assert_eq!(entries[1].path, "/docs/b.md");
+        assert_eq!(entries[1].role, coordinated_edit::FileRole::WriteTarget);
+        assert_eq!(
+            entries[1].status,
+            coordinated_edit::FileExecutionStatus::Skipped
+        );
+        assert_eq!(
+            entries[1].error_code.as_deref(),
+            Some(coordinated_edit::ERR_CANCELLED)
+        );
+    }
+
+    #[test]
+    fn round_ledger_cancel_mid_round_records_applied_cancelled_and_skipped_with_partial_success() {
+        let calls = vec![
+            make_tool_call("replace_text", Some("/docs/first.md")),
+            make_tool_call("replace_text", Some("/docs/second.md")),
+            make_tool_call("insert_text", Some("/docs/third.md")),
+        ];
+        let mut round_ledger = RoundExecutionLedger::new("run-cancel-mid", &calls, "main");
+
+        round_ledger.record_doc_tool_result(
+            0,
+            "/docs/first.md",
+            true,
+            &json!({
+                "success": true,
+                "baseRevision": 1,
+                "revision": 2,
+                "rollbackToken": "rb-first",
+            }),
+        );
+        assert!(round_ledger.mark_cancelled_during_call(1, "Cancelled by user".to_owned()));
+        assert!(round_ledger.ledger.partial_success);
+
+        let entries = &round_ledger.ledger.entries;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].path, "/docs/first.md");
+        assert_eq!(
+            entries[0].status,
+            coordinated_edit::FileExecutionStatus::Applied
+        );
+        assert_eq!(entries[0].new_revision.as_deref(), Some("2"));
+        assert_eq!(entries[0].rollback_token.as_deref(), Some("rb-first"));
+
+        assert_eq!(entries[1].path, "/docs/second.md");
+        assert_eq!(
+            entries[1].status,
+            coordinated_edit::FileExecutionStatus::Failed
+        );
+        assert_eq!(
+            entries[1].error_code.as_deref(),
+            Some(coordinated_edit::ERR_CANCELLED)
+        );
+        assert_eq!(
+            entries[1].error_message.as_deref(),
+            Some("Cancelled by user")
+        );
+
+        assert_eq!(entries[2].path, "/docs/third.md");
+        assert_eq!(
+            entries[2].status,
+            coordinated_edit::FileExecutionStatus::Skipped
+        );
+        assert_eq!(
+            entries[2].error_code.as_deref(),
+            Some(coordinated_edit::ERR_CANCELLED)
+        );
+    }
+
+    #[test]
+    fn round_ledger_readonly_only_round_does_not_emit_on_cancel() {
+        let calls = vec![
+            make_tool_call("read_document", Some("/docs/ref1.md")),
+            make_tool_call("read_document", Some("/docs/ref2.md")),
+        ];
+        let mut round_ledger = RoundExecutionLedger::new("run-ro-cancel", &calls, "main");
+        assert!(round_ledger.ledger.entries.is_empty());
+        assert!(!round_ledger.mark_cancelled_before_call());
+        assert!(!round_ledger.mark_cancelled_during_call(0, "Cancelled".to_owned()));
+        assert!(!round_ledger.ledger.partial_success);
+    }
+
+    #[test]
+    fn round_ledger_same_target_multiple_writes_updates_slots_by_call_index() {
+        let calls = vec![
+            make_tool_call("replace_text", Some("/docs/same.md")),
+            make_tool_call("insert_text", Some("/docs/same.md")),
+            make_tool_call("replace_text", Some("/docs/same.md")),
+        ];
+        let mut round_ledger = RoundExecutionLedger::new("run-same-target", &calls, "main");
+        round_ledger.record_doc_tool_result(
+            0,
+            "/docs/same.md",
+            true,
+            &json!({ "success": true, "revision": 2, "rollbackToken": "rb-0" }),
+        );
+        assert!(round_ledger.mark_cancelled_during_call(1, "Cancelled second".to_owned()));
+        assert!(round_ledger.ledger.partial_success);
+
+        let entries = &round_ledger.ledger.entries;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries[0].status,
+            coordinated_edit::FileExecutionStatus::Applied
+        );
+        assert_eq!(entries[0].rollback_token.as_deref(), Some("rb-0"));
+        assert_eq!(
+            entries[1].status,
+            coordinated_edit::FileExecutionStatus::Failed
+        );
+        assert_eq!(
+            entries[1].error_message.as_deref(),
+            Some("Cancelled second")
+        );
+        assert_eq!(
+            entries[2].status,
+            coordinated_edit::FileExecutionStatus::Skipped
+        );
+        assert_eq!(
+            entries[2].error_code.as_deref(),
+            Some(coordinated_edit::ERR_CANCELLED)
+        );
+    }
+
+    #[test]
+    fn round_ledger_recoverable_error_marks_failed_and_skips_remaining_without_duplicates() {
+        let calls = vec![
+            make_tool_call("replace_text", Some("/docs/a.md")),
+            make_tool_call("replace_text", Some("/docs/b.md")),
+            make_tool_call("insert_text", Some("/docs/c.md")),
+        ];
+        let mut round_ledger = RoundExecutionLedger::new("run-recoverable", &calls, "main");
+        round_ledger.record_doc_tool_result(
+            0,
+            "/docs/a.md",
+            true,
+            &json!({ "success": true, "revision": 2 }),
+        );
+        round_ledger.record_recoverable_error(
+            1,
+            "/docs/b.md",
+            true,
+            coordinated_edit::ERR_ACCESS_DENIED,
+            "Access denied".to_owned(),
+        );
+
+        assert!(round_ledger.ledger.partial_success);
+        let entries = &round_ledger.ledger.entries;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries[0].status,
+            coordinated_edit::FileExecutionStatus::Applied
+        );
+        assert_eq!(
+            entries[1].status,
+            coordinated_edit::FileExecutionStatus::Failed
+        );
+        assert_eq!(
+            entries[1].error_code.as_deref(),
+            Some(coordinated_edit::ERR_ACCESS_DENIED)
+        );
+        assert_eq!(
+            entries[2].status,
+            coordinated_edit::FileExecutionStatus::Skipped
+        );
+        assert_eq!(
+            entries[2].error_message.as_deref(),
+            Some("Skipped due to earlier target failure in round")
+        );
     }
 }
