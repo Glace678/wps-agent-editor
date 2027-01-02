@@ -93,6 +93,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-canvas-transform-cache.ts',
   'test-excel-cut-paste-and-formula-shift.mjs',
   'test-excel-dark-color-preservation.mjs',
+  'test-excel-date-boundary-semantics.mjs',
   'test-excel-defined-names-cse-errors.ts',
   'test-excel-defined-names-runtime.ts',
   'test-excel-delete-sheet-refs.ts',

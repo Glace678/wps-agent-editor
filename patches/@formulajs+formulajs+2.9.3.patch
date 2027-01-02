@@ -1,3 +1,337 @@
+diff --git a/node_modules/@formulajs/formulajs/lib/date-time.js b/node_modules/@formulajs/formulajs/lib/date-time.js
+index 9a28353..b299756 100644
+--- a/node_modules/@formulajs/formulajs/lib/date-time.js
++++ b/node_modules/@formulajs/formulajs/lib/date-time.js
+@@ -83,10 +83,80 @@ exports.DATE = function (year, month, day) {
+   return result;
+ };
+ 
++function clampedDate(year, month, day) {
++  var maxDay = new Date(year, month + 1, 0).getDate();
++  return new Date(year, month, Math.min(day, maxDay));
++}
++
++function parseHolidays(holidays) {
++  if (holidays === undefined || holidays === null) {
++    return [];
++  }
++  if (holidays instanceof Error) {
++    return holidays;
++  }
++  var rawHolidays = Array.isArray(holidays) ? utils.flatten(holidays) : [holidays];
++  var parsed = [];
++  for (var i = 0; i < rawHolidays.length; i++) {
++    var raw = rawHolidays[i];
++    if (raw === undefined || raw === null || raw === '') {
++      continue;
++    }
++    if (raw instanceof Error) {
++      return raw;
++    }
++    var h = utils.parseDate(raw);
++    if (h instanceof Error) {
++      return h;
++    }
++    parsed.push(startOfDay(h));
++  }
++  return parsed;
++}
++
++function isHoliday(date, holidays) {
++  var d = date.getDate();
++  var m = date.getMonth();
++  var y = date.getFullYear();
++  for (var j = 0; j < holidays.length; j++) {
++    var holiday = holidays[j];
++    if (holiday.getDate() === d &&
++      holiday.getMonth() === m &&
++      holiday.getFullYear() === y) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ exports.DATEDIF = function (start_date, end_date, unit) {
+-  unit = unit.toUpperCase();
++  if (start_date instanceof Error) {
++    return start_date;
++  }
++  if (end_date instanceof Error) {
++    return end_date;
++  }
++  if (unit instanceof Error) {
++    return unit;
++  }
+   start_date = utils.parseDate(start_date);
++  if (start_date instanceof Error) {
++    return start_date;
++  }
+   end_date = utils.parseDate(end_date);
++  if (end_date instanceof Error) {
++    return end_date;
++  }
++  if (typeof unit !== 'string') {
++    return error.num;
++  }
++  unit = unit.toUpperCase();
++
++  start_date = startOfDay(start_date);
++  end_date = startOfDay(end_date);
++  if (start_date > end_date) {
++    return error.num;
++  }
+ 
+   var start_date_year = start_date.getFullYear();
+   var start_date_month = start_date.getMonth();
+@@ -98,7 +168,11 @@ exports.DATEDIF = function (start_date, end_date, unit) {
+   var result;
+   switch (unit) {
+     case 'Y':
+-      result = Math.floor(exports.YEARFRAC(start_date, end_date));
++      result = end_date_year - start_date_year;
++      if (end_date_month < start_date_month ||
++        (end_date_month === start_date_month && end_date_day < start_date_day)) {
++        result--;
++      }
+       break;
+     case 'D':
+       result = exports.DAYS(end_date, start_date);
+@@ -113,14 +187,10 @@ exports.DATEDIF = function (start_date, end_date, unit) {
+       if (start_date_day <= end_date_day) {
+         result = end_date_day - start_date_day;
+       } else {
+-        if (end_date_month === 0) {
+-          start_date.setFullYear(end_date_year - 1);
+-          start_date.setMonth(12);
+-        } else {
+-          start_date.setFullYear(end_date_year);
+-          start_date.setMonth(end_date_month - 1);
+-        }
+-        result = exports.DAYS(end_date, start_date);
++        var prevYear = end_date_month === 0 ? end_date_year - 1 : end_date_year;
++        var prevMonth = end_date_month === 0 ? 11 : end_date_month - 1;
++        var anchorMd = clampedDate(prevYear, prevMonth, start_date_day);
++        result = exports.DAYS(end_date, anchorMd);
+       }
+       break;
+     case 'YM':
+@@ -131,14 +201,15 @@ exports.DATEDIF = function (start_date, end_date, unit) {
+       result = result % 12;
+       break;
+     case 'YD':
+-      if (end_date_month > start_date_month || (end_date_month === start_date_month && end_date_day < start_date_day)) {
+-        start_date.setFullYear(end_date_year);
+-      } else {
+-        start_date.setFullYear(end_date_year - 1);
+-      }
+-
+-      result = exports.DAYS(end_date, start_date);
++      var anchorYear = (end_date_month > start_date_month ||
++        (end_date_month === start_date_month && end_date_day >= start_date_day))
++        ? end_date_year
++        : end_date_year - 1;
++      var anchorYd = clampedDate(anchorYear, start_date_month, start_date_day);
++      result = exports.DAYS(end_date, anchorYd);
+       break;
++    default:
++      return error.num;
+   }
+ 
+   return result;
+@@ -336,6 +407,15 @@ exports.NETWORKDAYS = function (start_date, end_date, holidays) {
+ };
+ 
+ exports.NETWORKDAYS.INTL = function (start_date, end_date, weekend, holidays) {
++  if (start_date instanceof Error) {
++    return start_date;
++  }
++  if (end_date instanceof Error) {
++    return end_date;
++  }
++  if (weekend instanceof Error) {
++    return weekend;
++  }
+   start_date = utils.parseDate(start_date);
+ 
+   if (start_date instanceof Error) {
+@@ -351,8 +431,9 @@ exports.NETWORKDAYS.INTL = function (start_date, end_date, weekend, holidays) {
+   var maskDays = [];
+   var maskIndex = [1, 2, 3, 4, 5, 6, 0];
+   var maskRegex = new RegExp('^[0|1]{7}$');
++  var i;
+ 
+-  if (weekend === undefined) {
++  if (weekend === undefined || weekend === null) {
+     weekend = WEEKEND_TYPES[1];
+   } else if (typeof weekend === 'string' && maskRegex.test(weekend)) {
+     isMask = true;
+@@ -368,33 +449,31 @@ exports.NETWORKDAYS.INTL = function (start_date, end_date, weekend, holidays) {
+   if (!(weekend instanceof Array)) {
+     return error.value;
+   }
+-  if (holidays === undefined) {
+-    holidays = [];
+-  } else if (!(holidays instanceof Array)) {
+-    holidays = [holidays];
++
++  holidays = parseHolidays(holidays);
++  if (holidays instanceof Error) {
++    return holidays;
+   }
+ 
+-  for (var i = 0; i < holidays.length; i++) {
+-    var h = utils.parseDate(holidays[i]);
+-    if (h instanceof Error) {
+-      return h;
+-    }
+-    holidays[i] = h;
++  start_date = startOfDay(start_date);
++  end_date = startOfDay(end_date);
++
++  var sign = 1;
++  if (start_date > end_date) {
++    sign = -1;
++    var tmp = start_date;
++    start_date = end_date;
++    end_date = tmp;
+   }
++
+   var days = Math.round((end_date - start_date) / (1000 * 60 * 60 * 24)) + 1;
+   var total = days;
+-  var day = start_date;
++  var day = new Date(start_date.getTime());
+   for (i = 0; i < days; i++) {
+-    var d = (new Date().getTimezoneOffset() > 0) ? day.getUTCDay() : day.getDay();
++    var d = day.getDay();
+     var dec = isMask ? maskDays.includes(d) : (d === weekend[0] || d === weekend[1]);
+-    for (var j = 0; j < holidays.length; j++) {
+-      var holiday = holidays[j];
+-      if (holiday.getDate() === day.getDate() &&
+-        holiday.getMonth() === day.getMonth() &&
+-        holiday.getFullYear() === day.getFullYear()) {
+-        dec = true;
+-        break;
+-      }
++    if (!dec && isHoliday(day, holidays)) {
++      dec = true;
+     }
+     if (dec) {
+       total--;
+@@ -402,7 +481,7 @@ exports.NETWORKDAYS.INTL = function (start_date, end_date, weekend, holidays) {
+     day.setDate(day.getDate() + 1);
+   }
+ 
+-  return total;
++  return total === 0 ? 0 : sign * total;
+ };
+ 
+ exports.NOW = function () {
+@@ -483,6 +562,15 @@ exports.WORKDAY = function (start_date, days, holidays) {
+ };
+ 
+ exports.WORKDAY.INTL = function (start_date, days, weekend, holidays) {
++  if (start_date instanceof Error) {
++    return start_date;
++  }
++  if (days instanceof Error) {
++    return days;
++  }
++  if (weekend instanceof Error) {
++    return weekend;
++  }
+   start_date = utils.parseDate(start_date);
+   if (start_date instanceof Error) {
+     return start_date;
+@@ -491,49 +579,61 @@ exports.WORKDAY.INTL = function (start_date, days, weekend, holidays) {
+   if (days instanceof Error) {
+     return days;
+   }
+-  if (days < 0) {
++  if (!isFinite(days)) {
+     return error.num;
+   }
+-  if (weekend === undefined) {
++  days = Math.trunc(days);
++
++  var isMask = false;
++  var maskDays = [];
++  var maskIndex = [1, 2, 3, 4, 5, 6, 0];
++  var maskRegex = new RegExp('^[0|1]{7}$');
++  if (weekend === undefined || weekend === null) {
+     weekend = WEEKEND_TYPES[1];
++  } else if (typeof weekend === 'string' && maskRegex.test(weekend)) {
++    isMask = true;
++    weekend = weekend.split('');
++    for (var w = 0; w < weekend.length; w++) {
++      if (weekend[w] === '1') {
++        maskDays.push(maskIndex[w]);
++      }
++    }
++    if (maskDays.length === 7) {
++      return error.value;
++    }
+   } else {
+     weekend = WEEKEND_TYPES[weekend];
+   }
+   if (!(weekend instanceof Array)) {
+     return error.value;
+   }
+-  if (holidays === undefined) {
+-    holidays = [];
+-  } else if (!(holidays instanceof Array)) {
+-    holidays = [holidays];
++
++  holidays = parseHolidays(holidays);
++  if (holidays instanceof Error) {
++    return holidays;
+   }
+-  for (var i = 0; i < holidays.length; i++) {
+-    var h = utils.parseDate(holidays[i]);
+-    if (h instanceof Error) {
+-      return h;
+-    }
+-    holidays[i] = h;
++
++  var result = new Date(start_date.getTime());
++  if (days === 0) {
++    return result;
+   }
+-  var d = 0;
+-  while (d < days) {
+-    start_date.setDate(start_date.getDate() + 1);
+-    var day = start_date.getDay();
+-    if (day === weekend[0] || day === weekend[1]) {
++
++  var step = days > 0 ? 1 : -1;
++  var remaining = Math.abs(days);
++  while (remaining > 0) {
++    result.setDate(result.getDate() + step);
++    var day = result.getDay();
++    var isWeekendDay = isMask ? maskDays.includes(day) : (day === weekend[0] || day === weekend[1]);
++    if (isWeekendDay) {
+       continue;
+     }
+-    for (var j = 0; j < holidays.length; j++) {
+-      var holiday = holidays[j];
+-      if (holiday.getDate() === start_date.getDate() &&
+-        holiday.getMonth() === start_date.getMonth() &&
+-        holiday.getFullYear() === start_date.getFullYear()) {
+-        d--;
+-        break;
+-      }
++    if (isHoliday(result, holidays)) {
++      continue;
+     }
+-    d++;
++    remaining--;
+   }
+ 
+-  return start_date;
++  return result;
+ };
+ 
+ exports.YEAR = function (serial_number) {
 diff --git a/node_modules/@formulajs/formulajs/lib/lookup-reference.js b/node_modules/@formulajs/formulajs/lib/lookup-reference.js
 index ee16c86..ba9a0f8 100644
 --- a/node_modules/@formulajs/formulajs/lib/lookup-reference.js
