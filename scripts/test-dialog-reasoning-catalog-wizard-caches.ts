@@ -638,6 +638,105 @@ async function runTests() {
       })
       console.log('PASS  ProviderSettings clears detectedModels and ignores late in-flight results on baseURL edit')
     }
+
+    // -------------------------------------------------------------------------
+    // Test 5: ProviderSettings search summary counts total models across matched
+    // providers while keeping default provider-names scope intact
+    // -------------------------------------------------------------------------
+    {
+      invalidateProviderCatalog()
+      const gatewayProvider: ProviderDefinition = {
+        id: 'openrouter',
+        name: 'OpenRouter',
+        api: 'https://openrouter.test.local/v1',
+        env: ['OPENROUTER_API_KEY'],
+        npm: '@ai-sdk/openai-compatible',
+        protocol: 'openai-compatible',
+        defaultModel: 'openai/gpt-4o',
+        models: [
+          { id: 'openai/gpt-4o', name: 'OpenAI GPT-4o' },
+          { id: 'anthropic/claude-haiku-4-5', name: 'Claude Haiku 4.5' },
+        ],
+      }
+      providersApi.list = async () => [openAiProvider, anthropicProvider, ollamaProvider, gatewayProvider]
+      providersApi.auth.getAll = async () => ({ openai: { configured: true, type: 'api' } })
+
+      const root = createRoot(container)
+      await act(async () => {
+        root.render(React.createElement(ProviderSettings, { onClose: () => {} }))
+      })
+      await flush(act)
+
+      const searchInput = document.querySelector('[data-testid="provider-search"]') as HTMLInputElement | null
+      assert.ok(searchInput, 'Provider search input should render')
+      assert.equal(
+        document.querySelector('[data-testid="provider-search-summary"]'),
+        null,
+        'Empty search query must hide provider-search-summary',
+      )
+
+      // Search "openai" -> matches OpenAI only (not OpenRouter), summary reports 1 provider & 2 models
+      await act(async () => {
+        setInputValue(searchInput, 'openai')
+      })
+      await flush(act)
+      const openAiSummary = document.querySelector('[data-testid="provider-search-summary"]')?.textContent ?? ''
+      assert.ok(
+        openAiSummary.includes('1') && openAiSummary.includes('2'),
+        `Expected OpenAI search summary to report 1 provider and 2 models, got: ${openAiSummary}`,
+      )
+      assert.ok(
+        document.querySelector('[data-testid="provider-option-openai"]'),
+        'OpenAI option should be visible when searching "openai"',
+      )
+      assert.equal(
+        document.querySelector('[data-testid="provider-option-openrouter"]'),
+        null,
+        'OpenRouter gateway must not leak into provider-names search for "openai"',
+      )
+
+      // Search "anthropic" -> 1 provider & 1 model
+      await act(async () => {
+        setInputValue(searchInput, 'anthropic')
+      })
+      await flush(act)
+      const anthropicSummary = document.querySelector('[data-testid="provider-search-summary"]')?.textContent ?? ''
+      assert.ok(
+        anthropicSummary.includes('1') && !anthropicSummary.includes('0'),
+        `Expected Anthropic search summary to report 1 provider and 1 model, got: ${anthropicSummary}`,
+      )
+
+      // Search "ollama" (empty models array) -> 1 provider & 0 models without throwing
+      await act(async () => {
+        setInputValue(searchInput, 'ollama')
+      })
+      await flush(act)
+      const ollamaSummary = document.querySelector('[data-testid="provider-search-summary"]')?.textContent ?? ''
+      assert.ok(
+        ollamaSummary.includes('1') && ollamaSummary.includes('0'),
+        `Expected Ollama search summary to report 1 provider and 0 models, got: ${ollamaSummary}`,
+      )
+
+      // Search non-matching / model-only query -> hides summary and shows empty state
+      await act(async () => {
+        setInputValue(searchInput, 'xyzqnotfound')
+      })
+      await flush(act)
+      assert.equal(
+        document.querySelector('[data-testid="provider-search-summary"]'),
+        null,
+        'Non-matching query must hide provider-search-summary',
+      )
+      assert.ok(
+        document.querySelector('[data-testid="provider-search-empty"]'),
+        'Non-matching query must display provider-search-empty',
+      )
+
+      await act(async () => {
+        root.unmount()
+      })
+      console.log('PASS  ProviderSettings search summary counts matched provider models under provider-names scope')
+    }
   } finally {
     providersApi.list = origList
     providersApi.detectOllama = origDetectOllama
