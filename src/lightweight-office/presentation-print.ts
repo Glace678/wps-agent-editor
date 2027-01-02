@@ -152,7 +152,9 @@ export function createPresentationPrintController(
   let printRoot: HTMLDivElement | null = null
   let printPageStyleEl: HTMLStyleElement | null = null
   let slideHandles: SlideHandle[] = []
+  let plannedSlideCount = 0
   let mountedSlideCount = 0
+  let flushRemainingSlides: (() => void) | null = null
   let pendingReady: Promise<void> | null = null
   let pendingMediaCleanup: (() => void) | null = null
   let pendingRaf: number | null = null
@@ -218,10 +220,27 @@ export function createPresentationPrintController(
     return null
   }
 
-  const prepareForPrint = (): boolean => {
-    if (disposed) return false
+  const flushRemainingSlidesSynchronously = () => {
+    if (disposed || printRoot === null) {
+      return
+    }
+    if (mountedSlideCount >= plannedSlideCount) {
+      return
+    }
+    flushRemainingSlides?.()
+  }
+
+  const prepareForPrintInternal = (synchronous: boolean): boolean => {
+    if (disposed) {
+      return false
+    }
     detachSecondaryCleanup()
-    if (printRoot !== null) return true
+    if (printRoot !== null) {
+      if (synchronous) {
+        flushRemainingSlidesSynchronously()
+      }
+      return printRoot !== null
+    }
 
     if (typeof document === 'undefined' || !document.body) return false
     const viewer = options.getViewer()
@@ -274,14 +293,20 @@ export function createPresentationPrintController(
     const runId = activeRunId
     const handles: SlideHandle[] = []
     const notesBodies = new Map<number, HTMLDivElement>()
+    let resolvedPreloadedNotes: ReadonlyMap<number, string> | null = null
     printRoot = root
     slideHandles = handles
     pendingMediaCleanup = mediaCleanup
-    mountedSlideCount = totalSlides
+    plannedSlideCount = totalSlides
+    mountedSlideCount = 0
+    flushRemainingSlides = null
 
     // Preload all speaker notes once (avoids N sequential full-PPTX IPC copies racing PRINT_READY_TIMEOUT_MS).
     const preloadedNotesPromise = includeNotes && options.preloadAllNotes
-      ? Promise.resolve().then(() => options.preloadAllNotes?.() ?? null).catch((err) => {
+      ? Promise.resolve().then(() => options.preloadAllNotes?.() ?? null).then((map) => {
+          resolvedPreloadedNotes = map
+          return map
+        }).catch((err) => {
           console.warn('[PresentationPrint] Failed to preload speaker notes:', err)
           return null
         })
@@ -366,6 +391,7 @@ export function createPresentationPrintController(
           console.warn(`[PresentationPrint] Failed to render slide ${index + 1} for print:`, err)
           page.remove()
         }
+        mountedSlideCount = index + 1
       }
       return batchReadyPromises
     }
@@ -378,7 +404,7 @@ export function createPresentationPrintController(
       }
     }
 
-    const firstBatchEnd = Math.min(totalSlides, batchSize)
+    const firstBatchEnd = synchronous ? totalSlides : Math.min(totalSlides, batchSize)
     const firstBatchReady = renderBatch(0, firstBatchEnd)
 
     if (firstBatchEnd >= totalSlides) {
@@ -394,6 +420,20 @@ export function createPresentationPrintController(
     }
 
     const isRunActive = () => !disposed && runId === activeRunId && printRoot === root
+    flushRemainingSlides = () => {
+      if (!isRunActive() || mountedSlideCount >= totalSlides) {
+        return
+      }
+      renderBatch(mountedSlideCount, totalSlides)
+      flushRemainingSlides = null
+      if (resolvedPreloadedNotes) {
+        applyPreloadedNotes(resolvedPreloadedNotes)
+      }
+      if (isRunActive() && handles.length === 0) {
+        restoreAfterPrint()
+      }
+    }
+
     pendingReady = (async () => {
       const notesTask = preloadedNotesPromise
         ? preloadedNotesPromise.then((map) => map)
@@ -404,18 +444,29 @@ export function createPresentationPrintController(
           PRINT_BATCH_READY_TIMEOUT_MS,
         )
       }
-      for (let start = firstBatchEnd; start < totalSlides; start += batchSize) {
-        if (!isRunActive()) return
+      while (mountedSlideCount < totalSlides) {
+        if (!isRunActive()) {
+          return
+        }
         await yieldBetweenBatches()
-        if (!isRunActive()) return
+        if (!isRunActive() || mountedSlideCount >= totalSlides) {
+          break
+        }
+        const start = mountedSlideCount
         const end = Math.min(totalSlides, start + batchSize)
         const batchReady = renderBatch(start, end)
+        if (mountedSlideCount >= totalSlides) {
+          flushRemainingSlides = null
+        }
         if (batchReady.length > 0) {
           await waitForReadyWithTimeout(
             Promise.all(batchReady).then(() => undefined),
             PRINT_BATCH_READY_TIMEOUT_MS,
           )
         }
+      }
+      if (isRunActive()) {
+        flushRemainingSlides = null
       }
       if (preloadedNotesPromise) {
         applyPreloadedNotes(await notesTask)
@@ -428,13 +479,17 @@ export function createPresentationPrintController(
     return true
   }
 
+  const prepareForPrint = (): boolean => prepareForPrintInternal(false)
+
   const restoreAfterPrint = () => {
     clearPendingRaf()
     detachSecondaryCleanup()
     activeRunId += 1
     printInFlight = false
     printLifecycleObserved = false
+    plannedSlideCount = 0
     mountedSlideCount = 0
+    flushRemainingSlides = null
     pendingReady = null
 
     const handles = slideHandles
@@ -495,7 +550,7 @@ export function createPresentationPrintController(
       return
     }
     const ready = pendingReady ?? Promise.resolve()
-    const timeoutMs = computePrintReadyTimeoutMs(mountedSlideCount)
+    const timeoutMs = computePrintReadyTimeoutMs(plannedSlideCount)
     void waitForReadyWithTimeout(ready, timeoutMs).then(() => {
       if (disposed || runId !== activeRunId || printRoot === null) return
       pendingRaf = window.requestAnimationFrame(() => {
@@ -572,8 +627,12 @@ export function createPresentationPrintController(
   const onEnterPrintRun = () => {
     printLifecycleObserved = true
     detachSecondaryCleanup()
-    if (printRoot === null) activeRunId += 1
-    prepareForPrint()
+    if (printRoot === null) {
+      activeRunId += 1
+      prepareForPrintInternal(true)
+      return
+    }
+    flushRemainingSlidesSynchronously()
   }
 
   const unbindPrintMedia = bindPrintMediaLifecycle({

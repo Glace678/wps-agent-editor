@@ -8,6 +8,7 @@ import {
   computePrintReadyTimeoutMs,
   computePrintScale,
   createPresentationPrintController,
+  DEFAULT_PRINT_BATCH_SIZE,
   PORTRAIT_NOTES_PRINT_MAX_WIDTH,
   PRESENTATION_PRINT_PAGE_RULES_ATTR,
   resolvePrintOrientation,
@@ -826,6 +827,222 @@ async function main() {
       /@media print[\s\S]*?\.presentation-print-page\s*\+\s*\.presentation-print-page[\s\S]*?break-before:\s*page/,
       'presentation-viewer.css must define @media print pagination rules for .presentation-print-page',
     )
+  }
+
+  // 10. Native print events (beforeprint / matchMedia('print')) synchronously mount all slides
+  //     beyond DEFAULT_PRINT_BATCH_SIZE, remain idempotent across duplicate events, flush
+  //     remaining slides mid-batch, and preserve async batching for normal triggerPrint().
+  {
+    const expectedOrder = Array.from({ length: 12 }, (_, idx) => idx)
+    const expectedIndexAttrs = expectedOrder.map(String)
+    assert.ok(expectedOrder.length > DEFAULT_PRINT_BATCH_SIZE)
+
+    const createMockMatchMedia = () => {
+      const listeners = new Set<(event: MediaQueryListEvent) => void>()
+      let matches = false
+      const original = dom.window.matchMedia
+      dom.window.matchMedia = ((query: string) => ({
+        matches: query === 'print' ? matches : false,
+        media: query,
+        onchange: null,
+        addEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => {
+          if (query === 'print') {
+            listeners.add(listener)
+          }
+        },
+        removeEventListener: (_type: string, listener: (event: MediaQueryListEvent) => void) => {
+          if (query === 'print') {
+            listeners.delete(listener)
+          }
+        },
+        addListener() {},
+        removeListener() {},
+        dispatchEvent() { return true },
+      })) as typeof dom.window.matchMedia
+
+      const emit = (nextMatches: boolean) => {
+        matches = nextMatches
+        for (const listener of listeners) {
+          listener({ matches: nextMatches, media: 'print' } as MediaQueryListEvent)
+        }
+      }
+
+      const restore = () => {
+        dom.window.matchMedia = original
+      }
+
+      return { emit, restore }
+    }
+
+    // 10a. Direct beforeprint on a 12-slide deck synchronously mounts all 12 slides,
+    //      ignores duplicate beforeprint + matchMedia('print'), and disposes all 12 on afterprint.
+    {
+      const media = createMockMatchMedia()
+      const { viewer, renderedOrder, disposedSlides } = createFakeViewer({
+        slideCount: 12,
+        slideWidth: 1280,
+        slideHeight: 720,
+      })
+      const controller = createPresentationPrintController({
+        getViewer: () => viewer,
+      })
+
+      try {
+        dom.window.dispatchEvent(new dom.window.Event('beforeprint'))
+
+        const printRoot = dom.window.document.querySelector('.presentation-print-root') as HTMLElement | null
+        assert.ok(printRoot, 'beforeprint on 12-slide deck must mount .presentation-print-root')
+        const pages = Array.from(printRoot.querySelectorAll('.presentation-print-page')) as HTMLElement[]
+        assert.equal(pages.length, 12, 'beforeprint must synchronously mount all 12 slides before returning')
+        assert.deepEqual(
+          pages.map((page) => page.dataset.slideIndex),
+          expectedIndexAttrs,
+          'beforeprint must mount slide indices 0..11 in order',
+        )
+        assert.deepEqual(renderedOrder, expectedOrder)
+
+        // Consecutive beforeprint and matchMedia('print') must be idempotent without re-rendering.
+        dom.window.dispatchEvent(new dom.window.Event('beforeprint'))
+        media.emit(true)
+        assert.equal(dom.window.document.querySelectorAll('.presentation-print-root').length, 1)
+        assert.equal(printRoot.querySelectorAll('.presentation-print-page').length, 12)
+        assert.deepEqual(renderedOrder, expectedOrder, 'duplicate native print events must not re-render slides')
+
+        dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+        assert.equal(dom.window.document.querySelector('.presentation-print-root'), null)
+        assert.deepEqual(disposedSlides, expectedOrder, 'afterprint must dispose all 12 slide handles')
+      } finally {
+        controller.dispose()
+        media.restore()
+      }
+    }
+
+    // 10b. Direct matchMedia('print') on a 12-slide deck synchronously mounts all 12 slides.
+    {
+      const media = createMockMatchMedia()
+      const { viewer, renderedOrder, disposedSlides } = createFakeViewer({
+        slideCount: 12,
+        slideWidth: 1280,
+        slideHeight: 720,
+      })
+      const controller = createPresentationPrintController({
+        getViewer: () => viewer,
+      })
+
+      try {
+        media.emit(true)
+
+        const printRoot = dom.window.document.querySelector('.presentation-print-root') as HTMLElement | null
+        assert.ok(printRoot, 'matchMedia(print) on 12-slide deck must mount .presentation-print-root')
+        const pages = Array.from(printRoot.querySelectorAll('.presentation-print-page')) as HTMLElement[]
+        assert.equal(pages.length, 12, 'matchMedia(print) must synchronously mount all 12 slides before returning')
+        assert.deepEqual(pages.map((page) => page.dataset.slideIndex), expectedIndexAttrs)
+        assert.deepEqual(renderedOrder, expectedOrder)
+
+        media.emit(false)
+        assert.equal(dom.window.document.querySelector('.presentation-print-root'), null)
+        assert.deepEqual(disposedSlides, expectedOrder, 'matchMedia(print) exit must dispose all 12 slide handles')
+      } finally {
+        controller.dispose()
+        media.restore()
+      }
+    }
+
+    // 10c. beforeprint arriving mid-batch during triggerPrint() synchronously flushes slides 6..11
+    //      without duplicating them when the background batch loop resumes.
+    {
+      const { viewer, renderedOrder, disposedSlides } = createFakeViewer({
+        slideCount: 12,
+        slideWidth: 1280,
+        slideHeight: 720,
+      })
+      printCallCount = 0
+      rafQueue.length = 0
+      const controller = createPresentationPrintController({
+        getViewer: () => viewer,
+      })
+
+      try {
+        controller.triggerPrint()
+        assert.equal(
+          renderedOrder.length,
+          DEFAULT_PRINT_BATCH_SIZE,
+          'triggerPrint() must synchronously mount only the first batch initially',
+        )
+
+        dom.window.dispatchEvent(new dom.window.Event('beforeprint'))
+
+        const printRoot = dom.window.document.querySelector('.presentation-print-root') as HTMLElement | null
+        assert.ok(printRoot)
+        const pages = Array.from(printRoot.querySelectorAll('.presentation-print-page')) as HTMLElement[]
+        assert.equal(pages.length, 12, 'mid-batch beforeprint must synchronously flush remaining slides')
+        assert.deepEqual(pages.map((page) => page.dataset.slideIndex), expectedIndexAttrs)
+        assert.deepEqual(renderedOrder, expectedOrder, 'mid-batch flush must render each slide once in order')
+
+        // Let the suspended async batch loop wake up and confirm no duplicate renders occur.
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        assert.equal(printRoot.querySelectorAll('.presentation-print-page').length, 12)
+        assert.deepEqual(renderedOrder, expectedOrder, 'resumed async batch loop must not duplicate flushed slides')
+
+        dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+        assert.equal(dom.window.document.querySelector('.presentation-print-root'), null)
+        assert.deepEqual(disposedSlides, expectedOrder, 'afterprint must dispose all 12 slide handles after mid-batch flush')
+      } finally {
+        controller.dispose()
+      }
+    }
+
+    // 10d. Normal triggerPrint() on a 12-slide deck still batches 6 slides at a time,
+    //      waits for pendingReady before window.print(), and stays idempotent on beforeprint.
+    {
+      const batch2Ready = createDeferred()
+      const readyPromises = expectedOrder.map((idx) => (idx === 11 ? batch2Ready.promise : Promise.resolve()))
+      const { viewer, renderedOrder, disposedSlides } = createFakeViewer({
+        slideCount: 12,
+        slideWidth: 1280,
+        slideHeight: 720,
+        readyPromises,
+      })
+      printCallCount = 0
+      rafQueue.length = 0
+      const controller = createPresentationPrintController({
+        getViewer: () => viewer,
+      })
+
+      try {
+        controller.triggerPrint()
+        assert.deepEqual(
+          renderedOrder,
+          [0, 1, 2, 3, 4, 5],
+          'normal triggerPrint() must keep synchronous rendering limited to DEFAULT_PRINT_BATCH_SIZE',
+        )
+        assert.equal(printCallCount, 0)
+        assert.equal(rafQueue.length, 0)
+
+        // Allow batch 2 to mount via yieldBetweenBatches(), while slide 12 ready is still pending.
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        assert.deepEqual(renderedOrder, expectedOrder, 'async batch loop must mount remaining slides 6..11')
+        assert.equal(rafQueue.length, 0, 'triggerPrint() must wait for pendingReady before scheduling rAF')
+        assert.equal(printCallCount, 0, 'triggerPrint() must not call window.print() before pendingReady resolves')
+
+        batch2Ready.resolve()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        assert.equal(rafQueue.length, 1, 'triggerPrint() must schedule rAF once pendingReady resolves')
+
+        rafQueue.shift()?.()
+        assert.equal(printCallCount, 1, 'window.print() must be called after rAF')
+
+        // Simulate browser firing beforeprint when window.print() opens.
+        dom.window.dispatchEvent(new dom.window.Event('beforeprint'))
+        assert.deepEqual(renderedOrder, expectedOrder, 'beforeprint after full async mount must be idempotent')
+
+        dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+        assert.equal(dom.window.document.querySelector('.presentation-print-root'), null)
+        assert.deepEqual(disposedSlides, expectedOrder)
+      } finally {
+        controller.dispose()
+      }
+    }
   }
 
   dom.window.close()
