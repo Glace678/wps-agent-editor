@@ -22,6 +22,7 @@ interface Actions {
   contentChanged: () => void
   beforeSaveRef?: MutableRefObject<(() => Promise<void>) | null>
   onDirty?: () => void
+  onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess?: (savedPath?: string) => void
   onRegisterSave?: (fn: (() => Promise<void>) | null) => void
   onRegisterSaveAs?: (fn: (() => Promise<void>) | null) => void
@@ -38,6 +39,7 @@ export function usePresentationFileActions({
   contentChanged,
   beforeSaveRef,
   onDirty,
+  onDirtyChange,
   onSaveSuccess,
   onRegisterSave,
   onRegisterSaveAs,
@@ -221,12 +223,12 @@ export function usePresentationFileActions({
   }, [t])
 
   const syncDirtyState = useCallback(() => {
-    if (file.isDirty) {
+    if (onDirtyChange) {
+      onDirtyChange(file.isDirty)
+    } else if (file.isDirty) {
       onDirty?.()
-    } else {
-      onSaveSuccess?.()
     }
-  }, [file, onDirty, onSaveSuccess])
+  }, [file, onDirty, onDirtyChange])
 
   const undo = useCallback(async (): Promise<boolean> => {
     setEditError('')
@@ -263,14 +265,18 @@ export function usePresentationFileActions({
           )
           contentChanged()
         }
-        onDirty?.()
+        if (onDirtyChange) {
+          onDirtyChange(true)
+        } else {
+          onDirty?.()
+        }
       }, setEditBusy)
     } catch (error) {
       console.error('[PresentationViewer] Presentation edit failed:', error)
       setEditError(describeEditError(error))
       return null
     }
-  }, [adoptEditedSlide, contentChanged, describeEditError, file, onDirty])
+  }, [adoptEditedSlide, contentChanged, describeEditError, file, onDirty, onDirtyChange])
 
   const inspectSlide = useCallback(async (slideIndex: number) => {
     try {
