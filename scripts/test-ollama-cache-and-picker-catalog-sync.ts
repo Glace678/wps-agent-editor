@@ -101,6 +101,8 @@ async function runTests() {
 
   const tooltipPath = '../src/components/ui/tooltip'
   const modelPickerPath = '../src/components/agent/AgentModelPicker'
+  const configDialogPath = '../src/components/agent/AgentConfigDialog'
+  const ollamaCachePath = '../src/lib/ollama-detect-cache'
   const reasoningPickerPath = '../src/components/agent/AgentReasoningPicker'
   const platformPath = '../src/platform'
   const cacheLifecyclePath = '../src/lib/cache-lifecycle'
@@ -119,6 +121,8 @@ async function runTests() {
     getOllamaDetectCacheSize,
     invalidateOllamaDetectCache,
   } = await import(modelPickerPath)
+  const { AgentConfigDialog } = await import(configDialogPath)
+  const directOllamaCache = await import(ollamaCachePath)
   const { AgentReasoningPicker } = await import(reasoningPickerPath)
   const { configureTauriBindings, DESKTOP_COMMANDS, desktopApi } = await import(platformPath)
   const {
@@ -567,6 +571,119 @@ async function runTests() {
         root.unmount()
       })
       console.log('PASS  AgentReasoningPicker refreshes on onProviderCatalogMutated and normalizes invalidated selection')
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 5: AgentModelPicker and AgentConfigDialog share the extracted
+    // ollama-detect-cache module with zero duplicate IPC across components
+    // -------------------------------------------------------------------------
+    {
+      assert.equal(
+        detectOllamaWithCache,
+        directOllamaCache.detectOllamaWithCache,
+        'AgentModelPicker must re-export detectOllamaWithCache from @/lib/ollama-detect-cache',
+      )
+      assert.equal(
+        getCachedOllamaDetection,
+        directOllamaCache.getCachedOllamaDetection,
+        'AgentModelPicker must re-export getCachedOllamaDetection from @/lib/ollama-detect-cache',
+      )
+
+      invalidateProviderCatalog()
+      invalidateOllamaDetectCache()
+
+      const sharedOllamaUrl = 'http://127.0.0.1:11440/v1'
+      let sharedDetectCalls = 0
+
+      providersApi.list = async () => [
+        {
+          id: 'ollama',
+          name: 'Ollama',
+          api: sharedOllamaUrl,
+          npm: '@ai-sdk/openai-compatible',
+          env: [],
+          protocol: 'openai-compatible',
+          isLocal: true,
+          models: [],
+        },
+      ]
+      providersApi.auth.getAll = async () => ({})
+      providersApi.detectOllama = async (api?: string) => {
+        sharedDetectCalls += 1
+        return {
+          available: true,
+          models: ['qwen2.5:14b', 'llama3.2:latest'],
+          baseURL: api ?? sharedOllamaUrl,
+        }
+      }
+
+      // 1) Open AgentModelPicker first to warm the shared cache (1 IPC call)
+      const root = createRoot(container)
+      await act(async () => {
+        root.render(
+          React.createElement(
+            TooltipProvider,
+            null,
+            React.createElement(AgentModelPicker, {
+              providerId: 'ollama',
+              model: '',
+              disabled: false,
+              onSelect: async () => {},
+              onConfigureProviders: () => {},
+              onEditAgent: () => {},
+            }),
+          ),
+        )
+      })
+
+      const pickerTrigger = container.querySelector('[data-testid="agent-model-picker-trigger"]') as HTMLButtonElement
+      assert.ok(pickerTrigger)
+      await act(async () => {
+        pickerTrigger.click()
+      })
+      assert.equal(sharedDetectCalls, 1, 'AgentModelPicker must warm shared cache with 1 detectOllama call')
+
+      // 2) Render AgentConfigDialog for an Ollama agent -> must synchronously hit shared cache (0 extra IPC)
+      await act(async () => {
+        root.render(
+          React.createElement(AgentConfigDialog, {
+            agent: {
+              id: 'agent-shared-ollama',
+              name: 'Shared Ollama Agent',
+              role: 'Assistant',
+              systemPrompt: 'Help edit documents.',
+              providerId: 'ollama',
+              model: '',
+              color: '#2563eb',
+              enabled: true,
+            },
+            onSave: async () => {},
+            onClose: () => {},
+            onConfigureProviders: () => {},
+          }),
+        )
+      })
+      await act(async () => {
+        await new Promise((resolve) => setImmediate(resolve))
+      })
+
+      assert.equal(
+        sharedDetectCalls,
+        1,
+        'AgentConfigDialog must reuse AgentModelPicker warm cache with 0 extra detectOllama calls',
+      )
+      const dialogModelSelect = document.querySelector('[data-testid="agent-model-select"]') as HTMLSelectElement | null
+      assert.ok(dialogModelSelect, 'AgentConfigDialog must render detected Ollama models from shared cache')
+      assert.equal(
+        dialogModelSelect.value,
+        'qwen2.5:14b',
+        'AgentConfigDialog must auto-fill the first cached Ollama model',
+      )
+
+      await act(async () => {
+        root.unmount()
+      })
+      console.log('PASS  AgentModelPicker and AgentConfigDialog share ollama-detect-cache without extra IPC')
     }
   } finally {
     Date.now = realDateNow
