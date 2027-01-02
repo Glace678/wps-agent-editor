@@ -1337,9 +1337,16 @@ export const documentBridge = {
     }
 
     if (state.kind !== 'pdf') {
-      const ok = await this.locate(target)
-      if (ok) {
+      const outcome = await this.locate(target)
+      if (outcome === true) {
         return { ok: true }
+      }
+      if (outcome === 'STALE_VERSION') {
+        return {
+          ok: false,
+          code: 'STALE_VERSION',
+          error: 'Document version has changed since this locate target was created.',
+        }
       }
       return { ok: false, code: 'NOT_FOUND', error: 'Locate target could not be resolved.' }
     }
@@ -1519,7 +1526,7 @@ export const documentBridge = {
         const needsExcelOps = state.kind === 'excel'
           || operation.action === 'setCellValue'
           || operation.action === 'setCells'
-        const needsExcelFingerprint = state.kind === 'excel' && operation.action !== 'readDocument'
+        const needsExcelFingerprint = state.kind === 'excel' && !isReadOnlyAction(operation.action)
         let excelOps: ExcelDocumentOpsModule | undefined
         if (needsExcelOps) {
           if (needsExcelFingerprint) {
@@ -1535,7 +1542,7 @@ export const documentBridge = {
             return stale()
           }
           if (
-            operation.action !== 'readDocument'
+            !isReadOnlyAction(operation.action)
             && expectedRevision !== undefined
             && expectedRevision !== state.revision
           ) {
@@ -2951,14 +2958,15 @@ async function locateDocumentCommand(command: AgentEditCommand): Promise<Documen
     command.stableRef && typeof command.stableRef === 'object'
       ? command.stableRef
       : undefined
-  const expectedVersion: DocVersionKey | undefined =
-    command.expectedVersion && typeof command.expectedVersion === 'object'
+  const expectedVersion: DocVersionKey | string | undefined =
+    typeof command.expectedVersion === 'string'
+      || (command.expectedVersion && typeof command.expectedVersion === 'object')
       ? command.expectedVersion
       : undefined
 
   const result = await readonlyDocumentLocator.locate({
     filePath: targetPath,
-    ...(expectedVersion ? { expectedVersion } : {}),
+    ...(expectedVersion !== undefined ? { expectedVersion } : {}),
     ...(stableRef ? { stableRef } : {}),
     fallback: {
       ...(command.blockIndex !== undefined ? { blockIndex: command.blockIndex } : {}),
@@ -3141,6 +3149,10 @@ async function readDocument(command: AgentEditCommand = { action: 'readDocument'
         return {
           ...structured,
           mode: command.mode ?? 'slice',
+          docVersion: currentVersion,
+          ...(typeof structured.docVersion === 'string'
+            ? { pdfDocVersion: structured.docVersion }
+            : {}),
         }
       }
       const rawContent = await snapshot.pdfAdapter.readDocument({

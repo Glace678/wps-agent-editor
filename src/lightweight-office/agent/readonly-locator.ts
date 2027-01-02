@@ -20,7 +20,7 @@ export type { DocVersionKey, LocateErrorCode, StableNodeRef }
 export interface ReadonlyLocateRequest {
   filePath: string
   grantId?: string
-  expectedVersion?: DocVersionKey
+  expectedVersion?: DocVersionKey | string
   stableRef?: StableNodeRef
   fallback?: {
     blockIndex?: number
