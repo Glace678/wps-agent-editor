@@ -1196,6 +1196,11 @@
     border-color: Highlight !important;
   }
 
+  [aria-selected='true'] *,
+  [aria-pressed='true'] *,
+  [aria-checked='true'] *,
+  [data-active='true'] *,
+  .notepad-settings-toggle.is-checked *,
   button[data-state='open'] *,
   [role='button'][data-state='open'] *,
   [aria-haspopup][data-state='open'] *,
