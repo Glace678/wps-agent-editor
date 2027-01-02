@@ -207,6 +207,17 @@ export function ShareDialog({ files, warning, onClose }: { files: RecentFile[]; 
   const optionClass =
     'flex w-full items-center gap-3 rounded-xl border border-border px-3 py-2.5 text-left hover:bg-accent'
 
+  const formatShareCopyLabel = (
+    isCopied: boolean,
+    baseLabel: string,
+    isMultiFile: boolean,
+    fileCount: number,
+  ): string => {
+    if (isCopied) return t('recentFiles.shareCopied')
+    if (isMultiFile) return `${baseLabel} (${fileCount})`
+    return baseLabel
+  }
+
   return (
     <ModalShell title={t('recentFiles.shareTitle')} onClose={onClose} testId="share-dialog">
       <div className="mb-3 flex items-center gap-2">
@@ -233,11 +244,7 @@ export function ShareDialog({ files, warning, onClose }: { files: RecentFile[]; 
           {copied === 'file' ? <Check className="h-4 w-4 shrink-0 text-green-500" /> : <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />}
           <span className="min-w-0">
             <span className="block text-[13px]">
-              {copied === 'file'
-                ? t('recentFiles.shareCopied')
-                : isMultiFile
-                  ? `${t('recentFiles.shareCopyFile')} (${files.length})`
-                  : t('recentFiles.shareCopyFile')}
+              {formatShareCopyLabel(copied === 'file', t('recentFiles.shareCopyFile'), isMultiFile, files.length)}
             </span>
             <span className="block text-xs text-muted-foreground">{t('recentFiles.shareCopyFileHint')}</span>
           </span>
@@ -246,11 +253,7 @@ export function ShareDialog({ files, warning, onClose }: { files: RecentFile[]; 
           {copied === 'path' ? <Check className="h-4 w-4 shrink-0 text-green-500" /> : <Copy className="h-4 w-4 shrink-0 text-muted-foreground" />}
           <span className="min-w-0">
             <span className="block text-[13px]">
-              {copied === 'path'
-                ? t('recentFiles.shareCopied')
-                : isMultiFile
-                  ? `${t('recentFiles.shareCopyPath')} (${files.length})`
-                  : t('recentFiles.shareCopyPath')}
+              {formatShareCopyLabel(copied === 'path', t('recentFiles.shareCopyPath'), isMultiFile, files.length)}
             </span>
             <span className="block break-all whitespace-pre-wrap text-xs text-muted-foreground">
               {filePaths.join('\n')}

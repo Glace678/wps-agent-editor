@@ -115,19 +115,19 @@ const DebugSidebar = memo(function DebugSidebar() {
   )
 })
 
+const DEFAULT_CONSOLE_LINE_CLASS = 'text-foreground/90'
+
+const CONSOLE_LINE_KIND_CLASS: Record<DebugConsoleLine['kind'], string> = {
+  err: 'text-red-600 dark:text-red-400',
+  eval: 'text-blue-700 dark:text-blue-300',
+  system: 'text-muted-foreground italic',
+  out: DEFAULT_CONSOLE_LINE_CLASS,
+}
+
 const DebugConsoleLineRow = memo(function DebugConsoleLineRow({ line }: { line: DebugConsoleLine }) {
+  const kindClass = CONSOLE_LINE_KIND_CLASS[line.kind] ?? DEFAULT_CONSOLE_LINE_CLASS
   return (
-    <div
-      className={`whitespace-pre-wrap break-all ${
-        line.kind === 'err'
-          ? 'text-red-600 dark:text-red-400'
-          : line.kind === 'eval'
-            ? 'text-blue-700 dark:text-blue-300'
-            : line.kind === 'system'
-              ? 'text-muted-foreground italic'
-              : 'text-foreground/90'
-      }`}
-    >
+    <div className={`whitespace-pre-wrap break-all ${kindClass}`}>
       {line.text}
     </div>
   )
