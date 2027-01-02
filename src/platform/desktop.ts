@@ -1196,28 +1196,79 @@ async function appVoid(
   await desktopTransport.invoke(command, args)
 }
 
+const EXTERNAL_URL_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
+const EXTERNAL_URL_PERCENT_CONTROL_CHAR_RE = /%(?:0[0-9a-f]|1[0-9a-f]|7f)/i
+const EXTERNAL_MAILTO_EMAIL_RE = /^[A-Z0-9.!#$%&'*+=^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)+$/i
+const EXTERNAL_MAILTO_QUERY_KEY_RE = /^[A-Za-z0-9._-]+$/
+const BLOCKED_EXTERNAL_MAILTO_QUERY_KEYS = new Set(['attach', 'attachment'])
+
+function assertSafeMailtoUrl(trimmed: string, parsed: URL): void {
+  const rest = trimmed.slice('mailto:'.length)
+  if (parsed.hostname.length > 0 || rest.startsWith('//')) {
+    throw new AppError({ code: 'invalid-argument', message: 'openUrl rejected: mailto URL must not contain an authority' })
+  }
+  const queryIndex = rest.indexOf('?')
+  const recipientsRaw = queryIndex === -1 ? rest : rest.slice(0, queryIndex)
+  if (recipientsRaw.trim().length === 0) {
+    throw new AppError({ code: 'invalid-argument', message: 'openUrl rejected: mailto URL requires at least one recipient' })
+  }
+  for (const rawRecipient of recipientsRaw.split(',')) {
+    const recipient = rawRecipient.trim()
+    if (!EXTERNAL_MAILTO_EMAIL_RE.test(recipient)) {
+      throw new AppError({ code: 'invalid-argument', message: 'openUrl rejected: mailto URL contains an invalid recipient address' })
+    }
+  }
+  if (queryIndex !== -1) {
+    const queryRaw = rest.slice(queryIndex + 1)
+    if (queryRaw.length === 0) {
+      throw new AppError({ code: 'invalid-argument', message: 'openUrl rejected: mailto URL has an empty query string' })
+    }
+    for (const param of queryRaw.split('&')) {
+      if (param.length === 0) {
+        throw new AppError({ code: 'invalid-argument', message: 'openUrl rejected: mailto URL contains an empty query parameter' })
+      }
+      const eqIndex = param.indexOf('=')
+      const key = eqIndex === -1 ? param : param.slice(0, eqIndex)
+      if (!EXTERNAL_MAILTO_QUERY_KEY_RE.test(key)) {
+        throw new AppError({ code: 'invalid-argument', message: 'openUrl rejected: mailto URL contains an invalid query key' })
+      }
+      if (BLOCKED_EXTERNAL_MAILTO_QUERY_KEYS.has(key.toLowerCase())) {
+        throw new AppError({ code: 'invalid-argument', message: `openUrl rejected: mailto query parameter "${key}" is not allowed` })
+      }
+    }
+  }
+}
+
 // Defense-in-depth for opening external URLs. The Rust `app_open_url` command
-// already restricts the scheme to http/https (src-tauri/src/commands/app.rs),
-// but we re-validate on the frontend wrapper so a malformed / non-web URL never
-// reaches the system opener. This hardening negates the original openUrl finding
-// (the backend check made the candidate non-triggerable).
+// already restricts the scheme to http/https/mailto (src-tauri/src/commands/app.rs),
+// and we re-validate symmetrically on the frontend wrapper so a malformed or
+// disallowed URL never reaches the system opener.
 function assertSafeExternalUrl(url: string): void {
-  if (typeof url !== 'string' || url.length === 0) {
+  if (typeof url !== 'string' || url.trim().length === 0) {
     throw new AppError({ code: 'invalid-argument', message: 'openUrl requires a non-empty URL' })
   }
-  // Reject embedded control characters before any URL parsing.
-  if (/[\u0000-\u001f\u007f]/.test(url)) {
+  // Reject embedded raw or percent-encoded control characters before URL parsing.
+  if (EXTERNAL_URL_CONTROL_CHAR_RE.test(url) || EXTERNAL_URL_PERCENT_CONTROL_CHAR_RE.test(url)) {
     throw new AppError({ code: 'invalid-argument', message: 'openUrl rejected: URL contains control characters' })
   }
+  const trimmed = url.trim()
   let parsed: URL
   try {
-    parsed = new URL(url)
+    parsed = new URL(trimmed)
   } catch {
     throw new AppError({ code: 'invalid-argument', message: 'openUrl rejected: malformed URL' })
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new AppError({ code: 'invalid-argument', message: `openUrl rejected: unsupported scheme "${parsed.protocol}"` })
+  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    if (!parsed.hostname) {
+      throw new AppError({ code: 'invalid-argument', message: 'openUrl rejected: URL requires a host' })
+    }
+    return
   }
+  if (parsed.protocol === 'mailto:') {
+    assertSafeMailtoUrl(trimmed, parsed)
+    return
+  }
+  throw new AppError({ code: 'invalid-argument', message: `openUrl rejected: unsupported scheme "${parsed.protocol}"` })
 }
 
 export interface AppListenOptions {
