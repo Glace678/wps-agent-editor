@@ -405,6 +405,18 @@ export function updateReviewAnnotation(
   }
 }
 
+function hasExistingNormalAppearance(
+  annotation: InstanceType<typeof mupdf.PDFAnnotation>,
+): boolean {
+  return withPdfHandles((own) => {
+    const annotObj = own(annotation.getObject())
+    const ap = own(annotObj.get('AP'))
+    if (!ap.isDictionary()) return false
+    const normal = own(ap.get('N'))
+    return normal.isStream() || normal.isDictionary()
+  })
+}
+
 export function updateAnnotationGeometry(
   state: OpenDocumentState,
   record: PdfAnnotationRecord,
@@ -431,7 +443,12 @@ export function updateAnnotationGeometry(
     } else if (located.annotation.hasRect()) {
       located.annotation.setRect(denormalizeRect(located.page, record.rect))
       located.annotation.setModificationDate(new Date())
-      located.annotation.update()
+      const skipAppearanceRebuild = record.type === 'external'
+        && record.subtype === 'FreeText'
+        && hasExistingNormalAppearance(located.annotation)
+      if (!skipAppearanceRebuild) {
+        located.annotation.update()
+      }
     }
     return located.pageIndex
   } finally {
