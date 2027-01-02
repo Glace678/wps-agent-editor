@@ -211,13 +211,20 @@ where
     #[cfg(unix)]
     if let Some(preserved) = &preserved {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(preserved.0.mode() & 0o777))
-            .map_err(|error| {
-                app_error(
+        let mode = preserved.0.mode() & 0o777;
+        if let Err(error) = file.set_permissions(fs::Permissions::from_mode(mode)) {
+            if is_non_fatal_permission_preserve_error(&error) {
+                log::warn!(
+                    "Could not preserve permissions ({mode:#o}) for {} before atomic replace: {error}",
+                    destination.display()
+                );
+            } else {
+                return Err(app_error(
                     codes::IO_ERROR,
                     format!("Failed to preserve destination permissions: {error}"),
-                )
-            })?;
+                ));
+            }
+        }
     }
     file.sync_all().map_err(|error| {
         app_error(
@@ -295,6 +302,25 @@ impl Drop for RemoveUncommittedFile {
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn is_non_fatal_permission_preserve_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    matches!(
+        error.raw_os_error(),
+        Some(code)
+            if code == libc::EPERM
+                || code == libc::EOPNOTSUPP
+                || code == libc::ENOTSUP
+                || code == libc::EINVAL
+                || code == libc::ENOSYS
+    )
 }
 
 fn replace_error_code(error: &std::io::Error) -> &'static str {
@@ -801,5 +827,59 @@ mod tests {
             after.dacl_protected,
             "SE_DACL_PROTECTED must survive atomic replacement on Windows"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classifies_non_fatal_unix_permission_preserve_errors() {
+        use super::is_non_fatal_permission_preserve_error;
+        use std::io::{Error, ErrorKind};
+
+        for error in [
+            Error::from_raw_os_error(libc::EPERM),
+            Error::from_raw_os_error(libc::EOPNOTSUPP),
+            Error::from_raw_os_error(libc::ENOTSUP),
+            Error::from_raw_os_error(libc::EINVAL),
+            Error::from_raw_os_error(libc::ENOSYS),
+            Error::new(ErrorKind::PermissionDenied, "permission denied"),
+            Error::new(ErrorKind::Unsupported, "chmod unsupported"),
+        ] {
+            assert!(
+                is_non_fatal_permission_preserve_error(&error),
+                "expected non-fatal classification for {error:?}"
+            );
+        }
+
+        for error in [
+            Error::from_raw_os_error(libc::EIO),
+            Error::from_raw_os_error(libc::EROFS),
+            Error::from_raw_os_error(libc::EBADF),
+            Error::from_raw_os_error(libc::ESTALE),
+        ] {
+            assert!(
+                !is_non_fatal_permission_preserve_error(&error),
+                "expected fatal classification for {error:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_group_readable_unix_permissions_across_atomic_replace() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("group-readable.txt");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        write_atomic(&target, b"updated").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"updated");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640,
+            "existing 0o640 permissions must be preserved on POSIX filesystems"
+        );
+        assert_no_temp_files(temp.path());
     }
 }
