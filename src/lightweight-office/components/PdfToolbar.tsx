@@ -8,6 +8,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
+  type RefObject,
 } from 'react'
 import { createPortal } from 'react-dom'
 import {
@@ -218,6 +219,54 @@ function ToolButton({
 
 function Divider() {
   return <div aria-hidden="true" className="mx-1 h-4 w-px shrink-0 bg-black/10 dark:bg-white/10" />
+}
+
+function ToolbarListboxPopup({
+  open,
+  popupRef,
+  position,
+  fallbackWidth,
+  className,
+  ariaLabel,
+  testId,
+  onKeyDown,
+  children,
+}: {
+  open: boolean
+  popupRef: RefObject<HTMLDivElement>
+  position: PopoverPosition | null
+  fallbackWidth: number
+  className: string
+  ariaLabel: string
+  testId: string
+  onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => void
+  children: ReactNode
+}) {
+  if (!open) return null
+  return createPortal(
+    <div
+      ref={popupRef}
+      className={cn(
+        'fixed z-[10000] rounded-md border border-black/10 bg-background shadow-lg dark:border-white/10',
+        className,
+      )}
+      style={{
+        left: position?.left ?? -9999,
+        top: position?.top ?? -9999,
+        width: position?.width ?? fallbackWidth,
+        maxHeight: position?.maxHeight,
+        visibility: position ? 'visible' : 'hidden',
+      }}
+      role="listbox"
+      aria-label={ariaLabel}
+      data-testid={testId}
+      data-pdf-toolbar-popup="true"
+      onKeyDown={onKeyDown}
+    >
+      {children}
+    </div>,
+    document.body,
+  )
 }
 
 const ICON = 'h-4 w-4'
@@ -477,18 +526,24 @@ export const PdfToolbar = memo(function PdfToolbar({
     const currentIndex = options.indexOf(document.activeElement as HTMLElement)
     const active = currentIndex >= 0 ? currentIndex : 0
     let nextIndex: number | null = null
-    if (columns > 1) {
-      if (event.key === 'ArrowRight') nextIndex = (active + 1) % options.length
-      else if (event.key === 'ArrowLeft') nextIndex = (active - 1 + options.length) % options.length
-      else if (event.key === 'ArrowDown') nextIndex = Math.min(options.length - 1, active + columns)
-      else if (event.key === 'ArrowUp') nextIndex = Math.max(0, active - columns)
-      else if (event.key === 'Home') nextIndex = 0
-      else if (event.key === 'End') nextIndex = options.length - 1
-    } else {
-      if (event.key === 'ArrowDown') nextIndex = (active + 1) % options.length
-      else if (event.key === 'ArrowUp') nextIndex = (active - 1 + options.length) % options.length
-      else if (event.key === 'Home') nextIndex = 0
-      else if (event.key === 'End') nextIndex = options.length - 1
+    if (event.key === 'Home') {
+      nextIndex = 0
+    } else if (event.key === 'End') {
+      nextIndex = options.length - 1
+    } else if (columns > 1) {
+      if (event.key === 'ArrowRight') {
+        nextIndex = (active + 1) % options.length
+      } else if (event.key === 'ArrowLeft') {
+        nextIndex = (active - 1 + options.length) % options.length
+      } else if (event.key === 'ArrowDown') {
+        nextIndex = Math.min(options.length - 1, active + columns)
+      } else if (event.key === 'ArrowUp') {
+        nextIndex = Math.max(0, active - columns)
+      }
+    } else if (event.key === 'ArrowDown') {
+      nextIndex = (active + 1) % options.length
+    } else if (event.key === 'ArrowUp') {
+      nextIndex = (active - 1 + options.length) % options.length
     }
     if (nextIndex === null) return
     event.preventDefault()
@@ -736,44 +791,35 @@ export const PdfToolbar = memo(function PdfToolbar({
                       <ChevronDown className="h-3 w-3 opacity-60" />
                     </ListboxTriggerButton>
                   </RichTooltip>
-                  {markupColorDropdownOpen && createPortal(
-                    <div
-                      ref={markupColorListRef}
-                      className="fixed z-[10000] grid grid-cols-6 gap-1.5 rounded-md border border-black/10 bg-background p-2 shadow-lg dark:border-white/10"
-                      style={{
-                        left: markupColorPopupPosition?.left ?? -9999,
-                        top: markupColorPopupPosition?.top ?? -9999,
-                        width: markupColorPopupPosition?.width ?? 176,
-                        maxHeight: markupColorPopupPosition?.maxHeight,
-                        visibility: markupColorPopupPosition ? 'visible' : 'hidden',
-                      }}
-                      role="listbox"
-                      aria-label={t('pdfViewer.toolbarMarkupColor')}
-                      data-testid="pdf-markup-color-menu"
-                      data-pdf-toolbar-popup="true"
-                      onKeyDown={(event) => handleListboxKeyDown(markupColorListRef.current, event, 6)}
-                    >
-                      {PDF_MARKUP_COLORS.map((color) => (
-                        <button
-                          key={color}
-                          type="button"
-                          role="option"
-                          aria-selected={markupColor.toLowerCase() === color.toLowerCase()}
-                          aria-label={color}
-                          className={cn(
-                            'h-5 w-5 rounded-full border border-black/15 outline-none transition-transform hover:scale-110 focus-visible:ring-2 focus-visible:ring-[#0f6cbd] dark:border-white/25',
-                            markupColor.toLowerCase() === color.toLowerCase() && 'ring-2 ring-[#0f6cbd] ring-offset-1 dark:ring-[#60a5fa]',
-                          )}
-                          style={{ backgroundColor: color }}
-                          onClick={() => {
-                            onSetMarkupColor(color)
-                            closeMarkupColorDropdown(true)
-                          }}
-                        />
-                      ))}
-                    </div>,
-                    document.body,
-                  )}
+                  <ToolbarListboxPopup
+                    open={markupColorDropdownOpen}
+                    popupRef={markupColorListRef}
+                    position={markupColorPopupPosition}
+                    fallbackWidth={176}
+                    className="grid grid-cols-6 gap-1.5 p-2"
+                    ariaLabel={t('pdfViewer.toolbarMarkupColor')}
+                    testId="pdf-markup-color-menu"
+                    onKeyDown={(event) => handleListboxKeyDown(markupColorListRef.current, event, 6)}
+                  >
+                    {PDF_MARKUP_COLORS.map((color) => (
+                      <button
+                        key={color}
+                        type="button"
+                        role="option"
+                        aria-selected={markupColor.toLowerCase() === color.toLowerCase()}
+                        aria-label={color}
+                        className={cn(
+                          'h-5 w-5 rounded-full border border-black/15 outline-none transition-transform hover:scale-110 focus-visible:ring-2 focus-visible:ring-[#0f6cbd] dark:border-white/25',
+                          markupColor.toLowerCase() === color.toLowerCase() && 'ring-2 ring-[#0f6cbd] ring-offset-1 dark:ring-[#60a5fa]',
+                        )}
+                        style={{ backgroundColor: color }}
+                        onClick={() => {
+                          onSetMarkupColor(color)
+                          closeMarkupColorDropdown(true)
+                        }}
+                      />
+                    ))}
+                  </ToolbarListboxPopup>
                 </div>
               )}
 
@@ -799,46 +845,37 @@ export const PdfToolbar = memo(function PdfToolbar({
                     <ChevronDown className="h-3 w-3 shrink-0 opacity-60" />
                   </ListboxTriggerButton>
                 </RichTooltip>
-                {fontDropdownOpen && createPortal(
-                  <div
-                    ref={fontListRef}
-                    className="fixed z-[10000] max-h-64 overflow-y-auto rounded-md border border-black/10 bg-background p-1 shadow-lg dark:border-white/10"
-                    style={{
-                      left: fontPopupPosition?.left ?? -9999,
-                      top: fontPopupPosition?.top ?? -9999,
-                      width: fontPopupPosition?.width ?? 192,
-                      maxHeight: fontPopupPosition?.maxHeight,
-                      visibility: fontPopupPosition ? 'visible' : 'hidden',
-                    }}
-                    role="listbox"
-                    aria-label={t('pdfViewer.toolbarFontFamily')}
-                    data-testid="pdf-font-family-menu"
-                    data-pdf-toolbar-popup="true"
-                    onKeyDown={(event) => handleListboxKeyDown(fontListRef.current, event)}
-                  >
-                    {fontFamilies.map((family) => (
-                      <button
-                        key={family}
-                        type="button"
-                        role="option"
-                        aria-selected={fontFamily === family}
-                        className={cn(
-                          'block w-full truncate rounded px-2 py-1 text-left text-[12px] outline-none focus-visible:ring-1 focus-visible:ring-ring',
-                          'hover:bg-black/[0.07] dark:hover:bg-white/[0.08]',
-                          fontFamily === family && 'bg-[#0f6cbd]/10 text-[#0f6cbd] dark:bg-[#60a5fa]/15 dark:text-[#60a5fa]',
-                        )}
-                        style={{ fontFamily: family }}
-                        onClick={() => {
-                          onSetFontFamily(family)
-                          closeFontDropdown(true)
-                        }}
-                      >
-                        {family}
-                      </button>
-                    ))}
-                  </div>,
-                  document.body,
-                )}
+                <ToolbarListboxPopup
+                  open={fontDropdownOpen}
+                  popupRef={fontListRef}
+                  position={fontPopupPosition}
+                  fallbackWidth={192}
+                  className="max-h-64 overflow-y-auto p-1"
+                  ariaLabel={t('pdfViewer.toolbarFontFamily')}
+                  testId="pdf-font-family-menu"
+                  onKeyDown={(event) => handleListboxKeyDown(fontListRef.current, event)}
+                >
+                  {fontFamilies.map((family) => (
+                    <button
+                      key={family}
+                      type="button"
+                      role="option"
+                      aria-selected={fontFamily === family}
+                      className={cn(
+                        'block w-full truncate rounded px-2 py-1 text-left text-[12px] outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                        'hover:bg-black/[0.07] dark:hover:bg-white/[0.08]',
+                        fontFamily === family && 'bg-[#0f6cbd]/10 text-[#0f6cbd] dark:bg-[#60a5fa]/15 dark:text-[#60a5fa]',
+                      )}
+                      style={{ fontFamily: family }}
+                      onClick={() => {
+                        onSetFontFamily(family)
+                        closeFontDropdown(true)
+                      }}
+                    >
+                      {family}
+                    </button>
+                  ))}
+                </ToolbarListboxPopup>
               </div>
 
               {/* 字号选择下拉 */}
@@ -860,45 +897,36 @@ export const PdfToolbar = memo(function PdfToolbar({
                     <ChevronDown className="h-3 w-3 shrink-0 opacity-60" />
                   </ListboxTriggerButton>
                 </RichTooltip>
-                {fontSizeDropdownOpen && createPortal(
-                  <div
-                    ref={fontSizeListRef}
-                    className="fixed z-[10000] max-h-64 overflow-y-auto rounded-md border border-black/10 bg-background p-1 shadow-lg dark:border-white/10"
-                    style={{
-                      left: fontSizePopupPosition?.left ?? -9999,
-                      top: fontSizePopupPosition?.top ?? -9999,
-                      width: fontSizePopupPosition?.width ?? 56,
-                      maxHeight: fontSizePopupPosition?.maxHeight,
-                      visibility: fontSizePopupPosition ? 'visible' : 'hidden',
-                    }}
-                    role="listbox"
-                    aria-label={t('pdfViewer.toolbarFontSize')}
-                    data-testid="pdf-font-size-menu"
-                    data-pdf-toolbar-popup="true"
-                    onKeyDown={(event) => handleListboxKeyDown(fontSizeListRef.current, event)}
-                  >
-                    {FONT_SIZE_OPTIONS.map((size) => (
-                      <button
-                        key={size}
-                        type="button"
-                        role="option"
-                        aria-selected={Math.abs(fontSize - size) < 0.1}
-                        className={cn(
-                          'block w-full rounded px-2 py-1 text-center text-[12px] tabular-nums outline-none focus-visible:ring-1 focus-visible:ring-ring',
-                          'hover:bg-black/[0.07] dark:hover:bg-white/[0.08]',
-                          Math.abs(fontSize - size) < 0.1 && 'bg-[#0f6cbd]/10 text-[#0f6cbd] dark:bg-[#60a5fa]/15 dark:text-[#60a5fa]',
-                        )}
-                        onClick={() => {
-                          onSetFontSize(size)
-                          closeFontSizeDropdown(true)
-                        }}
-                      >
-                        {size}
-                      </button>
-                    ))}
-                  </div>,
-                  document.body,
-                )}
+                <ToolbarListboxPopup
+                  open={fontSizeDropdownOpen}
+                  popupRef={fontSizeListRef}
+                  position={fontSizePopupPosition}
+                  fallbackWidth={56}
+                  className="max-h-64 overflow-y-auto p-1"
+                  ariaLabel={t('pdfViewer.toolbarFontSize')}
+                  testId="pdf-font-size-menu"
+                  onKeyDown={(event) => handleListboxKeyDown(fontSizeListRef.current, event)}
+                >
+                  {FONT_SIZE_OPTIONS.map((size) => (
+                    <button
+                      key={size}
+                      type="button"
+                      role="option"
+                      aria-selected={Math.abs(fontSize - size) < 0.1}
+                      className={cn(
+                        'block w-full rounded px-2 py-1 text-center text-[12px] tabular-nums outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                        'hover:bg-black/[0.07] dark:hover:bg-white/[0.08]',
+                        Math.abs(fontSize - size) < 0.1 && 'bg-[#0f6cbd]/10 text-[#0f6cbd] dark:bg-[#60a5fa]/15 dark:text-[#60a5fa]',
+                      )}
+                      onClick={() => {
+                        onSetFontSize(size)
+                        closeFontSizeDropdown(true)
+                      }}
+                    >
+                      {size}
+                    </button>
+                  ))}
+                </ToolbarListboxPopup>
               </div>
 
               <Divider />
@@ -966,44 +994,35 @@ export const PdfToolbar = memo(function PdfToolbar({
                     />
                   </ListboxTriggerButton>
                 </RichTooltip>
-                {colorDropdownOpen && createPortal(
-                  <div
-                    ref={colorListRef}
-                    className="fixed z-[10000] grid grid-cols-9 gap-1 overflow-y-auto rounded-md border border-black/10 bg-background p-2 shadow-lg dark:border-white/10"
-                    style={{
-                      left: colorPopupPosition?.left ?? -9999,
-                      top: colorPopupPosition?.top ?? -9999,
-                      width: colorPopupPosition?.width ?? 236,
-                      maxHeight: colorPopupPosition?.maxHeight,
-                      visibility: colorPopupPosition ? 'visible' : 'hidden',
-                    }}
-                    role="listbox"
-                    aria-label={t('pdfViewer.toolbarFontColor')}
-                    data-testid="pdf-font-color-menu"
-                    data-pdf-toolbar-popup="true"
-                    onKeyDown={(event) => handleListboxKeyDown(colorListRef.current, event, 9)}
-                  >
-                    {PDF_COLORS.map((color) => (
-                      <button
-                        key={color}
-                        type="button"
-                        role="option"
-                        aria-selected={fontColor === color}
-                        aria-label={color}
-                        className={cn(
-                          'h-5 w-5 rounded border border-black/10 outline-none transition-transform hover:scale-110 focus-visible:ring-2 focus-visible:ring-[#0f6cbd] dark:border-white/20',
-                          fontColor === color && 'ring-2 ring-[#0f6cbd] ring-offset-1 dark:ring-[#60a5fa]',
-                        )}
-                        style={{ backgroundColor: color }}
-                        onClick={() => {
-                          onSetFontColor(color)
-                          closeColorDropdown(true)
-                        }}
-                      />
-                    ))}
-                  </div>,
-                  document.body,
-                )}
+                <ToolbarListboxPopup
+                  open={colorDropdownOpen}
+                  popupRef={colorListRef}
+                  position={colorPopupPosition}
+                  fallbackWidth={236}
+                  className="grid grid-cols-9 gap-1 overflow-y-auto p-2"
+                  ariaLabel={t('pdfViewer.toolbarFontColor')}
+                  testId="pdf-font-color-menu"
+                  onKeyDown={(event) => handleListboxKeyDown(colorListRef.current, event, 9)}
+                >
+                  {PDF_COLORS.map((color) => (
+                    <button
+                      key={color}
+                      type="button"
+                      role="option"
+                      aria-selected={fontColor === color}
+                      aria-label={color}
+                      className={cn(
+                        'h-5 w-5 rounded border border-black/10 outline-none transition-transform hover:scale-110 focus-visible:ring-2 focus-visible:ring-[#0f6cbd] dark:border-white/20',
+                        fontColor === color && 'ring-2 ring-[#0f6cbd] ring-offset-1 dark:ring-[#60a5fa]',
+                      )}
+                      style={{ backgroundColor: color }}
+                      onClick={() => {
+                        onSetFontColor(color)
+                        closeColorDropdown(true)
+                      }}
+                    />
+                  ))}
+                </ToolbarListboxPopup>
               </div>
 
               {onReplaceImage && (
@@ -1299,56 +1318,47 @@ export const PdfToolbar = memo(function PdfToolbar({
                       <Download className={ICON} />
                     </ListboxTriggerButton>
                   </RichTooltip>
-                  {exportDropdownOpen && createPortal(
-                    <div
-                      ref={exportListRef}
-                      className="fixed z-[10000] overflow-y-auto rounded-md border border-black/10 bg-background p-1 shadow-lg dark:border-white/10"
-                      style={{
-                        left: exportPopupPosition?.left ?? -9999,
-                        top: exportPopupPosition?.top ?? -9999,
-                        width: exportPopupPosition?.width ?? 168,
-                        maxHeight: exportPopupPosition?.maxHeight,
-                        visibility: exportPopupPosition ? 'visible' : 'hidden',
-                      }}
-                      role="listbox"
-                      aria-label={t('pdfViewer.toolbarExport')}
-                      data-testid="pdf-export-menu"
-                      data-pdf-toolbar-popup="true"
-                      onKeyDown={(event) => handleListboxKeyDown(exportListRef.current, event)}
-                    >
-                      {onExportPdf && (
-                        <button
-                          type="button"
-                          role="option"
-                          aria-selected={false}
-                          data-testid="pdf-export-pdf"
-                          className="block w-full truncate rounded px-2 py-1.5 text-left text-[12px] outline-none hover:bg-black/[0.07] focus-visible:ring-1 focus-visible:ring-ring dark:hover:bg-white/[0.08]"
-                          onClick={() => {
-                            closeExportDropdown(true)
-                            onExportPdf()
-                          }}
-                        >
-                          {t('pdfViewer.exportSelectedPdf')}
-                        </button>
-                      )}
-                      {onExportPng && (
-                        <button
-                          type="button"
-                          role="option"
-                          aria-selected={false}
-                          data-testid="pdf-export-png"
-                          className="block w-full truncate rounded px-2 py-1.5 text-left text-[12px] outline-none hover:bg-black/[0.07] focus-visible:ring-1 focus-visible:ring-ring dark:hover:bg-white/[0.08]"
-                          onClick={() => {
-                            closeExportDropdown(true)
-                            onExportPng()
-                          }}
-                        >
-                          {t('pdfViewer.exportSelectedPng')}
-                        </button>
-                      )}
-                    </div>,
-                    document.body,
-                  )}
+                  <ToolbarListboxPopup
+                    open={exportDropdownOpen}
+                    popupRef={exportListRef}
+                    position={exportPopupPosition}
+                    fallbackWidth={168}
+                    className="overflow-y-auto p-1"
+                    ariaLabel={t('pdfViewer.toolbarExport')}
+                    testId="pdf-export-menu"
+                    onKeyDown={(event) => handleListboxKeyDown(exportListRef.current, event)}
+                  >
+                    {onExportPdf && (
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={false}
+                        data-testid="pdf-export-pdf"
+                        className="block w-full truncate rounded px-2 py-1.5 text-left text-[12px] outline-none hover:bg-black/[0.07] focus-visible:ring-1 focus-visible:ring-ring dark:hover:bg-white/[0.08]"
+                        onClick={() => {
+                          closeExportDropdown(true)
+                          onExportPdf()
+                        }}
+                      >
+                        {t('pdfViewer.exportSelectedPdf')}
+                      </button>
+                    )}
+                    {onExportPng && (
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={false}
+                        data-testid="pdf-export-png"
+                        className="block w-full truncate rounded px-2 py-1.5 text-left text-[12px] outline-none hover:bg-black/[0.07] focus-visible:ring-1 focus-visible:ring-ring dark:hover:bg-white/[0.08]"
+                        onClick={() => {
+                          closeExportDropdown(true)
+                          onExportPng()
+                        }}
+                      >
+                        {t('pdfViewer.exportSelectedPng')}
+                      </button>
+                    )}
+                  </ToolbarListboxPopup>
                 </div>
               )}
             </>
