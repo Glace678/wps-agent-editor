@@ -397,18 +397,71 @@ fn is_wae_temp_file_name(name: &str) -> bool {
     uuid.len() == 36 && uuid::Uuid::parse_str(uuid).is_ok()
 }
 
-pub(crate) fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+/// Returns `true` when a Windows NTFS reparse tag has the name-surrogate bit
+/// (`IsReparseTagNameSurrogate`, bit 29 / `0x2000_0000`) set, indicating that
+/// the reparse point redirects the path to another file or directory (such as
+/// `IO_REPARSE_TAG_SYMLINK`, `IO_REPARSE_TAG_MOUNT_POINT`, or
+/// `IO_REPARSE_TAG_LX_SYMLINK`). Non-surrogate reparse points such as cloud
+/// placeholders (`IO_REPARSE_TAG_CLOUD*`), CompactOS (`IO_REPARSE_TAG_WOF`),
+/// and NTFS deduplication (`IO_REPARSE_TAG_DEDUP`) return `false`.
+#[cfg(any(windows, test))]
+pub(crate) fn is_name_surrogate_reparse_tag(tag: u32) -> bool {
+    const REPARSE_TAG_NAME_SURROGATE_BIT: u32 = 0x2000_0000;
+    (tag & REPARSE_TAG_NAME_SURROGATE_BIT) != 0
+}
+
+#[cfg(windows)]
+fn query_reparse_tag(path: &Path) -> Option<u32> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_TAG_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    // `access_mode(0)` requests a metadata-only handle without data read
+    // permissions, avoiding cloud-file placeholder hydration, while
+    // `FILE_FLAG_OPEN_REPARSE_POINT` inspects the reparse point itself.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as _,
+            FileAttributeTagInfo,
+            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some(info.ReparseTag)
+}
+
+pub(crate) fn is_reparse_point(path: &Path, metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        // FILE_ATTRIBUTE_REPARSE_POINT covers directory junctions
-        // (IO_REPARSE_TAG_MOUNT_POINT) and symlinks; std's is_symlink() is
-        // false for junctions, so the attribute bit is required.
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        if metadata.file_type().is_symlink() {
+            return true;
+        }
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            return false;
+        }
+        match query_reparse_tag(path) {
+            Some(tag) => is_name_surrogate_reparse_tag(tag),
+            // Fail closed when a reparse point's tag cannot be inspected.
+            None => true,
+        }
     }
     #[cfg(not(windows))]
     {
+        let _ = path;
         metadata.file_type().is_symlink()
     }
 }
@@ -430,7 +483,7 @@ fn remove_if_stale_wae_temp_file(entry: &std::fs::DirEntry, cutoff: std::time::S
     let path = entry.path();
     let is_stale_regular_file = std::fs::symlink_metadata(&path)
         .ok()
-        .filter(|meta| meta.is_file() && !is_reparse_point(meta))
+        .filter(|meta| meta.is_file() && !is_reparse_point(&path, meta))
         .and_then(|meta| meta.modified().ok())
         .is_some_and(|mtime| mtime <= cutoff);
     if !is_stale_regular_file {
@@ -453,7 +506,7 @@ pub fn sweep_stale_temp_files_in_dir(directory: &std::path::Path, cutoff: std::t
     let Ok(dir_meta) = std::fs::symlink_metadata(directory) else {
         return;
     };
-    if is_reparse_point(&dir_meta) || !dir_meta.is_dir() {
+    if is_reparse_point(directory, &dir_meta) || !dir_meta.is_dir() {
         return;
     }
     let Ok(entries) = std::fs::read_dir(directory) else {
@@ -471,12 +524,17 @@ pub fn sweep_stale_temp_files_in_dir(directory: &std::path::Path, cutoff: std::t
     }
 }
 
-fn is_reparse_point_or_unreadable(metadata: std::io::Result<std::fs::Metadata>) -> bool {
-    metadata.map(|meta| is_reparse_point(&meta)).unwrap_or(true)
+fn is_reparse_point_or_unreadable(
+    path: &Path,
+    metadata: std::io::Result<std::fs::Metadata>,
+) -> bool {
+    metadata
+        .map(|meta| is_reparse_point(path, &meta))
+        .unwrap_or(true)
 }
 
 fn should_descend_into_dir(path: &Path, depth: u8, max_depth: u8) -> bool {
-    depth < max_depth && !is_reparse_point_or_unreadable(std::fs::symlink_metadata(path))
+    depth < max_depth && !is_reparse_point_or_unreadable(path, std::fs::symlink_metadata(path))
 }
 
 /// Recursively remove atomic-write temporary files (`.wae.<uuid>.tmp`,
@@ -1077,9 +1135,10 @@ mod temp_sweep_tests {
         let missing_dir = temp.path().join("vanished-subdir");
 
         assert!(
-            is_reparse_point_or_unreadable(Err(std::io::Error::from(
-                std::io::ErrorKind::PermissionDenied
-            ))),
+            is_reparse_point_or_unreadable(
+                &missing_dir,
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            ),
             "symlink_metadata error must fail closed and treat entry as unsafe"
         );
         assert!(
@@ -1094,5 +1153,71 @@ mod temp_sweep_tests {
             !should_descend_into_dir(&valid_dir, 6, 6),
             "directory at max depth must not be enqueued for recursion"
         );
+    }
+
+    #[test]
+    fn is_name_surrogate_reparse_tag_distinguishes_links_from_cloud_and_storage_tags() {
+        // Path-redirecting name-surrogate tags must be blocked.
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+        const IO_REPARSE_TAG_LX_SYMLINK: u32 = 0xA000_001D;
+
+        assert!(is_name_surrogate_reparse_tag(IO_REPARSE_TAG_SYMLINK));
+        assert!(is_name_surrogate_reparse_tag(IO_REPARSE_TAG_MOUNT_POINT));
+        assert!(is_name_surrogate_reparse_tag(IO_REPARSE_TAG_LX_SYMLINK));
+
+        // Non-surrogate storage/cloud reparse tags must be allowed.
+        const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
+        const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
+        const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+        const IO_REPARSE_TAG_CLOUD_1: u32 = 0x9000_101A;
+
+        assert!(!is_name_surrogate_reparse_tag(IO_REPARSE_TAG_CLOUD));
+        assert!(!is_name_surrogate_reparse_tag(IO_REPARSE_TAG_CLOUD_1));
+        assert!(!is_name_surrogate_reparse_tag(IO_REPARSE_TAG_WOF));
+        assert!(!is_name_surrogate_reparse_tag(IO_REPARSE_TAG_DEDUP));
+        assert!(!is_name_surrogate_reparse_tag(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_reparse_point_allows_regular_entries_and_blocks_directory_junction() {
+        let temp = tempfile::tempdir().unwrap();
+        let regular_file = temp.path().join("note.md");
+        std::fs::write(&regular_file, b"hello").unwrap();
+        let target_dir = temp.path().join("real-dir");
+        std::fs::create_dir(&target_dir).unwrap();
+        let junction_dir = temp.path().join("junction-dir");
+
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_dir.to_string_lossy(),
+                &target_dir.to_string_lossy(),
+            ])
+            .status()
+            .expect("invoke cmd mklink /J");
+        assert!(status.success(), "mklink /J must succeed");
+
+        let file_meta = std::fs::symlink_metadata(&regular_file).unwrap();
+        let dir_meta = std::fs::symlink_metadata(&target_dir).unwrap();
+        let junction_meta = std::fs::symlink_metadata(&junction_dir).unwrap();
+
+        assert!(
+            !is_reparse_point(&regular_file, &file_meta),
+            "regular file must not be treated as a reparse link"
+        );
+        assert!(
+            !is_reparse_point(&target_dir, &dir_meta),
+            "regular directory must not be treated as a reparse link"
+        );
+        assert!(
+            is_reparse_point(&junction_dir, &junction_meta),
+            "directory junction (IO_REPARSE_TAG_MOUNT_POINT) must be blocked"
+        );
+
+        let _ = std::fs::remove_dir(&junction_dir);
     }
 }
