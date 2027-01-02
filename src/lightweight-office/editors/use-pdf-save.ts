@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 
 import { desktopApi } from '@/platform'
 import { errorMessage } from '@/platform/app-error'
 import { alertDialog, confirmDialog } from '@/platform/dialogs'
-import { releaseDocumentGrant } from '@/platform/grants'
 import { useEditorStore } from '@/stores/editor.store'
 import type { FileStatInfo } from '@/types/file'
 import type { LanguageCode } from '@/lib/i18n'
@@ -16,7 +15,7 @@ import {
   cancelPendingConflictReload,
   type PendingConflictReload,
 } from '../pdf/pdf-conflict-reload'
-import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
+import { releaseUnusedDocumentGrant, selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import {
   isFileConflictError,
   resolveFileConflictChoice,
@@ -268,9 +267,7 @@ export function usePdfSave({
   }, [dirtyRef, editEpochRef, hasPendingCommentDraft, hasUncommittedText, mutationQueueRef, onJournalState, onSaveSuccess, queuedEditsRef])
 
   const releaseUnusedTargetGrant = useCallback((targetPath: string) => {
-    if (!samePath(targetPath, filePath) && !samePath(useEditorStore.getState().currentFile ?? '', targetPath)) {
-      releaseDocumentGrant(targetPath)
-    }
+    releaseUnusedDocumentGrant(targetPath, filePath)
   }, [filePath])
 
   const commitSaveAsTarget = useCallback(async (

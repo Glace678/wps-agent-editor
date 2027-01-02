@@ -1,6 +1,5 @@
 import { confirmDialog, desktopApi } from '@/platform'
 import { errorMessage } from '@/platform/app-error'
-import { releaseDocumentGrant } from '@/platform/grants'
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import * as monaco from '../utils/monaco-core'
@@ -34,7 +33,7 @@ import {
   toSaveBaseline,
   type FileBaselineStat,
 } from '../utils/save-conflict'
-import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
+import { releaseUnusedDocumentGrant, selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import { baseName, isSamePath } from '@/lib/path'
 import { registerDocumentZoomOverride } from '@/components/layout/modules/DocumentZoom'
 import { isEditable, readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
@@ -378,8 +377,8 @@ export function CodeEditor({
         const defaultName = baseName(requestedPath) || 'file.txt'
         const selected = await selectGuardedSaveAsPath(defaultName, requestedPath)
         if (!selected || !isStillCurrent()) {
-          if (selected && !isSamePath(selected, requestedPath) && !isSamePath(filePathRef.current, selected)) {
-            releaseDocumentGrant(selected)
+          if (selected && !isSamePath(selected, requestedPath)) {
+            releaseUnusedDocumentGrant(selected, unmountedRef.current ? null : filePathRef.current)
           }
           throw new Error(t('errors.cancelled'))
         }
@@ -392,15 +391,15 @@ export function CodeEditor({
 
         const isDifferentPath = !isSamePath(writePath, requestedPath)
         if (unmountedRef.current || !isSamePath(filePathRef.current, requestedPath)) {
-          if (isDifferentPath && !isSamePath(filePathRef.current, writePath)) {
-            releaseDocumentGrant(writePath)
+          if (isDifferentPath) {
+            releaseUnusedDocumentGrant(writePath, unmountedRef.current ? null : filePathRef.current)
           }
           return
         }
         if (isDifferentPath) {
           if (modelRef.current !== model || model.getValue() !== savedValue) {
             onDirtyRef.current()
-            releaseDocumentGrant(writePath)
+            releaseUnusedDocumentGrant(writePath, filePathRef.current)
             setStatus(t('codeEditor.saveAsKeptEdits', { name: baseName(writePath) }))
             return
           }
