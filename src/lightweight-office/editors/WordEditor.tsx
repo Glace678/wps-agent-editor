@@ -15,6 +15,7 @@ import type {
   SuperDocZoomChangeEvent,
 } from '@superdoc-dev/react'
 import { registerDocumentDirtyProbe, useEditorStore } from '@/stores/editor.store'
+import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { registerWordEditorCacheEviction } from './word-cache-lifecycle'
 import { useDocumentZoom } from '@/components/layout/modules/DocumentZoom'
 import {
@@ -460,6 +461,23 @@ function resolveWordEditor(
   if (editor) return editor
   const candidate = superdoc as WordSuperdocWithCleanups | null
   return candidate?.activeEditor ?? candidate?.editor ?? null
+}
+
+type EditorCtorWithMeasurementCache = {
+  clearMeasurementCache?: () => void
+}
+
+let activeWordEditorCount = 0
+
+function resolveSuperdocClearMeasurementCache(
+  editor: Editor | null | undefined,
+  superdoc?: { activeEditor?: Editor | null; editor?: Editor | null } | null,
+): (() => void) | null {
+  const resolvedEditor = editor ?? superdoc?.activeEditor ?? superdoc?.editor ?? null
+  const clearFn = (
+    resolvedEditor?.constructor as EditorCtorWithMeasurementCache | undefined
+  )?.clearMeasurementCache
+  return typeof clearFn === 'function' ? clearFn : null
 }
 
 function cleanupWordInstanceHooks(inst: WordSuperdocWithCleanups | null): void {
@@ -960,6 +978,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   }, [])
   const [editorInstance, setEditorInstance] = useState<Editor | null>(null)
   const editorRef = useRef<Editor | null>(null)
+  const clearMeasurementCacheRef = useRef<(() => void) | null>(null)
   const lastNonMenuFocusRef = useRef<Element | null>(null)
   const [viewMode, setViewMode] = useState<WordViewMode>('page')
   const viewModeRef = useRef<WordViewMode>(viewMode)
@@ -1745,6 +1764,9 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
         exportWorkerClientRef.current = null
       }
       const prevInstance = instanceRef.current as WordSuperdocWithCleanups | null
+      const prevClearMeasurementCache =
+        resolveSuperdocClearMeasurementCache(editorRef.current, prevInstance) ??
+        clearMeasurementCacheRef.current
       if (prevInstance) {
         prevInstance.__wpsDocxPackager = undefined
       }
@@ -1754,17 +1776,24 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       instanceRef.current = null
       editorRef.current = null
       documentBridge.clear()
+      if (activeWordEditorCount <= 1) {
+        prevClearMeasurementCache?.()
+      }
     }
   }, [clearViewSnapshotTimer, filePath, reloadToken])
 
-  useEffect(() => () => {
-    if (exportWorkerClientRef.current) {
-      exportWorkerClientRef.current.dispose()
-      exportWorkerClientRef.current = null
+  useEffect(() => {
+    activeWordEditorCount += 1
+    return () => {
+      activeWordEditorCount = Math.max(0, activeWordEditorCount - 1)
+      if (exportWorkerClientRef.current) {
+        exportWorkerClientRef.current.dispose()
+        exportWorkerClientRef.current = null
+      }
+      cancelPendingConflictReload(pendingConflictReloadRef, {
+        reason: 'Conflict reload cancelled because editor unmounted',
+      })
     }
-    cancelPendingConflictReload(pendingConflictReloadRef, {
-      reason: 'Conflict reload cancelled because editor unmounted',
-    })
   }, [])
 
   // 缩放走 SuperDoc 原生 API：外部 CSS zoom 会破坏它的指针坐标换算（无法编辑）
@@ -2415,6 +2444,29 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       },
     })
   }, [filePath, readWordDocFingerprint])
+
+  useEffect(() => {
+    if (!superdocInstance && !editorInstance) return
+    const resolved = resolveSuperdocClearMeasurementCache(
+      editorRef.current ?? editorInstance,
+      instanceRef.current ?? superdocInstance,
+    )
+    if (resolved) {
+      clearMeasurementCacheRef.current = resolved
+    }
+    return registerCacheEvictionParticipant({
+      id: 'superdoc-measurement-cache',
+      evictIdle: () => 0,
+      clear: () => {
+        const clearFn =
+          resolveSuperdocClearMeasurementCache(
+            editorRef.current ?? editorInstance,
+            instanceRef.current ?? superdocInstance,
+          ) ?? clearMeasurementCacheRef.current
+        clearFn?.()
+      },
+    })
+  }, [editorInstance, superdocInstance])
 
   // Print lifecycle: lazily load the print controller only when the user
   // initiates printing (Ctrl+P / File -> Print) or browser print media activates.

@@ -292,7 +292,15 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('var activeEditorInstanceCount = 0;')
+      && source.includes('#measurementCacheReleased = false;')
+      && source.includes('if (activeEditorInstanceCount <= 1) clearMeasurementCache();')
+      && source.includes('if (activeEditorInstanceCount === 0) clearMeasurementCache();')
+      && source.includes('Editor.clearMeasurementCache = clearMeasurementCache;')
+      && source.includes('typeof fontMetricsCache?.clear === "function"')
+      && source.includes('typeof tableCellMetricsCache?.clear === "function"')
+      && source.includes('typeof autoFitTableResultCache?.clear === "function"'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
