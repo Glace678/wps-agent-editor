@@ -178,14 +178,7 @@ export function installWordToolbarOverflowPolicy(toolbar: SuperToolbarLike | nul
       ":scope > [data-toolbar-position='left'] .sd-toolbar-item-ctn, :scope > [data-toolbar-position='right'] .sd-toolbar-item-ctn",
     )) {
       const measured = wrapperWidths.get(wrapper)
-      if (measured) {
-        sideWrappers.push(measured)
-      } else {
-        const name = readWrapperItemName(wrapper)
-        const cs = getComputedStyle(wrapper)
-        const width = wrapper.getBoundingClientRect().width + numericStyle(cs.marginLeft) + numericStyle(cs.marginRight)
-        sideWrappers.push({ name, width })
-      }
+      if (measured) sideWrappers.push(measured)
     }
     measuredSideWrappers = sideWrappers
     recomputeUncountedSideWidth()
