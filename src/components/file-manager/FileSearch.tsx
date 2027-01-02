@@ -1,14 +1,32 @@
-import { memo, useEffect, useRef } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { Search, X } from 'lucide-react'
 import { Input } from '@/components/ui/input'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { cn } from '@/lib/utils'
+import { onFileMutation } from '@/lib/cache-lifecycle'
+import { isSamePath, pathKey } from '@/lib/path'
 import { desktopApi } from '@/platform'
 import { useFileStore } from '@/stores/file.store'
 import { FileIcon } from './FileIcon'
 import { createAgentAttachment, writeAgentAttachmentDragData } from '@/lib/agent-attachments'
+
+function isPathUnderDirectory(filePath: string, directory: string): boolean {
+  const fileKey = pathKey(filePath)
+  const dirKey = pathKey(directory)
+  if (!fileKey || !dirKey) {
+    return false
+  }
+  if (fileKey === dirKey) {
+    return true
+  }
+  if (dirKey === '/') {
+    return fileKey.startsWith('/') && !fileKey.startsWith('//')
+  }
+  const prefix = dirKey.endsWith('/') ? dirKey : `${dirKey}/`
+  return fileKey.startsWith(prefix)
+}
 
 interface FileSearchProps {
   onOpen: (path: string) => void
@@ -27,6 +45,34 @@ export const FileSearch = memo(function FileSearch({ onOpen, onSearchError }: Fi
     })),
   )
   const searchRequestRef = useRef(0)
+  const [mutationRevision, setMutationRevision] = useState(0)
+
+  useEffect(() => {
+    if (!currentDir) {
+      return
+    }
+    return onFileMutation((mutatedPath) => {
+      if (!isPathUnderDirectory(mutatedPath, currentDir)) {
+        return
+      }
+      const state = useFileStore.getState()
+      const hasGrant = Boolean(desktopApi.files.getGrantId(mutatedPath))
+      if (!hasGrant && state.searchResults.length > 0) {
+        const filtered = state.searchResults.filter(
+          (item) => !isPathUnderDirectory(item.path, mutatedPath),
+        )
+        if (filtered.length !== state.searchResults.length) {
+          setSearchResults(filtered)
+        }
+      }
+      if (!hasGrant && isSamePath(mutatedPath, currentDir)) {
+        return
+      }
+      if (state.searchQuery.trim()) {
+        setMutationRevision((revision) => revision + 1)
+      }
+    })
+  }, [currentDir, setSearchResults])
 
   useEffect(() => {
     // 每次进入 effect 都使上一次进行中的搜索失效（含空查询分支）。
@@ -59,7 +105,7 @@ export const FileSearch = memo(function FileSearch({ onOpen, onSearchError }: Fi
         if (useFileStore.getState().isSearching) setIsSearching(false)
       }
     }
-  }, [searchQuery, currentDir, setSearchResults, setIsSearching, onSearchError])
+  }, [searchQuery, currentDir, mutationRevision, setSearchResults, setIsSearching, onSearchError])
 
   const searchLabel = t('appShell.searchFiles')
   const hasQuery = Boolean(searchQuery)
@@ -123,10 +169,19 @@ export const FileSearch = memo(function FileSearch({ onOpen, onSearchError }: Fi
               className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm hover:bg-accent"
               onClick={() => onOpen(file.path)}
               onDragStart={(event) => {
-                writeAgentAttachmentDragData(
-                  event.dataTransfer,
-                  [createAgentAttachment(file.path, 'browse')],
-                )
+                const grantId = desktopApi.files.getGrantId(file.path)
+                if (!grantId) {
+                  event.preventDefault()
+                  return
+                }
+                try {
+                  writeAgentAttachmentDragData(
+                    event.dataTransfer,
+                    [createAgentAttachment(file.path, 'browse', grantId)],
+                  )
+                } catch {
+                  event.preventDefault()
+                }
               }}
             >
               <FileIcon filePath={file.path} />
