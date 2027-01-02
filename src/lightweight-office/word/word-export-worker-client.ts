@@ -7,6 +7,13 @@ import type {
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 const WORKER_IDLE_TIMEOUT_MS = 30_000
+export const WORKER_REQUEST_TIMEOUT_MS = 60_000
+
+export interface WordExportWorkerClientOptions {
+  requestTimeoutMs?: number
+  idleTimeoutMs?: number
+  createWorker?: () => Worker
+}
 
 export interface WordExportSnapshotPayload {
   declaration: Record<string, string> | null
@@ -24,6 +31,7 @@ export interface WordExportSnapshotPayload {
 interface PendingExportRequest {
   resolve: (blob: Blob | null) => void
   reject: (error: Error) => void
+  timer: ReturnType<typeof setTimeout>
 }
 
 function toIndependentArrayBuffer(source: ArrayBuffer | ArrayBufferView): ArrayBuffer {
@@ -70,15 +78,26 @@ export class WordExportWorkerClient {
   private pending = new Map<number, PendingExportRequest>()
   private idleTimer: ReturnType<typeof setTimeout> | null = null
   private disposed = false
+  private readonly requestTimeoutMs: number
+  private readonly idleTimeoutMs: number
+  private readonly createWorker?: () => Worker
+
+  constructor(options: WordExportWorkerClientOptions = {}) {
+    this.requestTimeoutMs = options.requestTimeoutMs ?? WORKER_REQUEST_TIMEOUT_MS
+    this.idleTimeoutMs = options.idleTimeoutMs ?? WORKER_IDLE_TIMEOUT_MS
+    this.createWorker = options.createWorker
+  }
 
   private ensureWorker(): Worker {
     if (this.worker) {
       return this.worker
     }
-    const worker = new Worker(new URL('./word-export.worker.ts', import.meta.url), {
-      type: 'module',
-      name: 'word-export-worker',
-    })
+    const worker = this.createWorker
+      ? this.createWorker()
+      : new Worker(new URL('./word-export.worker.ts', import.meta.url), {
+          type: 'module',
+          name: 'word-export-worker',
+        })
     worker.addEventListener('message', this.handleMessage)
     worker.addEventListener('error', this.handleError)
     worker.addEventListener('messageerror', this.handleMessageError)
@@ -103,7 +122,7 @@ export class WordExportWorkerClient {
       if (this.pending.size === 0) {
         this.terminateWorker()
       }
-    }, WORKER_IDLE_TIMEOUT_MS)
+    }, this.idleTimeoutMs)
   }
 
   private terminateWorker(): void {
@@ -122,6 +141,9 @@ export class WordExportWorkerClient {
   private failAllPending(error: Error): void {
     const entries = [...this.pending.values()]
     this.pending.clear()
+    for (const entry of entries) {
+      clearTimeout(entry.timer)
+    }
     this.terminateWorker()
     for (const entry of entries) {
       entry.reject(error)
@@ -137,6 +159,7 @@ export class WordExportWorkerClient {
     if (!entry) {
       return
     }
+    clearTimeout(entry.timer)
     this.pending.delete(payload.id)
     if (payload.ok) {
       entry.resolve(new Blob([payload.buffer], { type: DOCX_MIME }))
@@ -210,10 +233,19 @@ export class WordExportWorkerClient {
 
     const worker = this.ensureWorker()
     return await new Promise<Blob | null>((resolve, reject) => {
-      this.pending.set(requestId, { resolve, reject })
+      const timer = setTimeout(() => {
+        if (!this.pending.has(requestId)) {
+          return
+        }
+        this.failAllPending(
+          new Error(`Word export worker timed out after ${this.requestTimeoutMs}ms`),
+        )
+      }, this.requestTimeoutMs)
+      this.pending.set(requestId, { resolve, reject, timer })
       try {
         worker.postMessage(request, [...transferSet])
       } catch (err) {
+        clearTimeout(timer)
         this.pending.delete(requestId)
         const error = err instanceof Error ? err : new Error(String(err))
         this.terminateWorker()
@@ -232,6 +264,9 @@ export class WordExportWorkerClient {
     this.disposed = true
     const entries = [...this.pending.values()]
     this.pending.clear()
+    for (const entry of entries) {
+      clearTimeout(entry.timer)
+    }
     this.terminateWorker()
     for (const entry of entries) {
       entry.resolve(null)

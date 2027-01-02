@@ -289,6 +289,7 @@ export const STRUCTURAL_TESTS = [
   'test-word-color-picker.mjs',
   'test-word-dirty-state.ts',
   'test-word-dom-observers.mjs',
+  'test-word-export-worker-bounds.ts',
   'test-word-fit-zoom-active-page.mjs',
   'test-word-font-search.ts',
   'test-word-font-size-input.ts',
