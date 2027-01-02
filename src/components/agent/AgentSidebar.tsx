@@ -13,7 +13,6 @@ import { AGENT_COLLABORATION_ENABLED } from '@/lib/agent-collaboration'
 import {
   getCachedProvider,
   getCachedProviderCatalog,
-  invalidateProviderCatalog,
   loadProviderById,
   loadProviderCatalog,
   subscribeProviderCatalogCleared,
@@ -1301,7 +1300,6 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         {showProviderSettings && (
           <ProviderSettings onClose={() => {
             setShowProviderSettings(false)
-            invalidateProviderCatalog()
             if (resumeAgentConfig) {
               setResumeAgentConfig(false)
               setShowConfig(true)
