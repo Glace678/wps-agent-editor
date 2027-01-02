@@ -729,22 +729,29 @@ impl ConversationStore {
         // files can be cleaned up through `delete`.
         let path = self.record_path(id);
         let backup = path.with_file_name(format!("{id}.json.bak"));
-        let mut removed_any_file = false;
-        for target in [&path, &backup] {
-            match fs::remove_file(target) {
-                Ok(()) => removed_any_file = true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    if removed_any_file {
-                        self.write_epoch.fetch_add(1, Ordering::AcqRel);
-                    }
+        let removed_primary = match fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        let removed_backup = match fs::remove_file(&backup) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                if removed_primary || present {
+                    log::warn!(
+                        "Could not remove backup file {} while deleting conversation {id}: {error}",
+                        backup.display()
+                    );
+                    false
+                } else {
                     return Err(error.into());
                 }
             }
-        }
+        };
 
         if !present {
-            if !removed_any_file {
+            if !removed_primary && !removed_backup {
                 return Ok(false);
             }
             self.write_epoch.fetch_add(1, Ordering::AcqRel);

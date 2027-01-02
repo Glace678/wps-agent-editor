@@ -2085,3 +2085,95 @@ fn save_enforces_tool_call_count_and_name_caps() {
     assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
     assert_eq!(err.details.as_ref().unwrap()["kind"], "message-tool-action");
 }
+
+#[test]
+fn delete_completes_cleanup_when_backup_removal_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "conv-delete-backup-fail";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Backup Blocked".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "hello".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+
+    // Place a non-empty directory at `{id}.json.bak` so `fs::remove_file`
+    // deterministically returns a non-NotFound error across platforms.
+    let backup_path = root.join(format!("{id}.json.bak"));
+    fs::create_dir_all(&backup_path).unwrap();
+    fs::write(backup_path.join("blocker.txt"), b"block remove_file").unwrap();
+
+    let epoch_before = store.write_epoch.load(Ordering::Acquire);
+    assert!(
+        store.delete(id).unwrap(),
+        "delete must succeed once the primary record is removed even if .bak removal fails"
+    );
+    assert!(!root.join(format!("{id}.json")).exists());
+    assert!(backup_path.is_dir());
+    assert!(store.list().is_empty());
+    assert_eq!(store.write_epoch.load(Ordering::Acquire), epoch_before + 1);
+
+    let get_err = store.get(id).unwrap_err();
+    assert_eq!(get_err.code, crate::error::codes::NOT_FOUND);
+
+    let index_bytes = fs::read(&*store.index_path).unwrap();
+    let parsed_index: ConversationIndex =
+        decode_versioned_json(&index_bytes, "conversation index").unwrap();
+    assert!(parsed_index.conversations.is_empty());
+
+    // A subsequent delete targeting only the orphaned `.bak` (`!removed_primary && !present`)
+    // must still surface the I/O error without advancing `write_epoch`.
+    let epoch_before_orphan_retry = store.write_epoch.load(Ordering::Acquire);
+    assert!(store.delete(id).is_err());
+    assert_eq!(
+        store.write_epoch.load(Ordering::Acquire),
+        epoch_before_orphan_retry
+    );
+}
+
+#[test]
+fn delete_fails_without_clearing_summary_when_primary_removal_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("conversations");
+    let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+    let id = "conv-delete-primary-fail";
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some("Primary Blocked".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "hello".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+        })
+        .unwrap();
+
+    let primary_path = root.join(format!("{id}.json"));
+    fs::remove_file(&primary_path).unwrap();
+    fs::create_dir_all(&primary_path).unwrap();
+    fs::write(primary_path.join("blocker.txt"), b"block remove_file").unwrap();
+
+    let epoch_before = store.write_epoch.load(Ordering::Acquire);
+    assert!(store.delete(id).is_err());
+    assert_eq!(store.list().len(), 1);
+    assert_eq!(store.list()[0].id, id);
+    assert_eq!(store.write_epoch.load(Ordering::Acquire), epoch_before);
+}
