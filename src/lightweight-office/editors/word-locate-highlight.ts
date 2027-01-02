@@ -50,10 +50,48 @@ export interface ProseMirrorViewLike {
   coordsAtPos?: (pos: number) => { left: number; top: number; bottom: number; right?: number }
 }
 
-const originalDecorationsPropMap = new WeakMap<
-  object,
-  ((state: unknown) => unknown) | undefined
->()
+type ProseMirrorDecorationsProp = (state: unknown) => unknown
+
+interface LocateDecorationRecord {
+  original: ProseMirrorDecorationsProp | undefined
+  installed: ProseMirrorDecorationsProp
+}
+
+interface DecorationSetLike {
+  add?: (doc: unknown, decorations: unknown[]) => unknown
+  find?: () => unknown[]
+}
+
+const locateDecorationRecordMap = new WeakMap<object, LocateDecorationRecord>()
+
+function mergeLocateDecoration(
+  baseResult: unknown,
+  currentDoc: unknown,
+  deco: unknown,
+  decorationApi: ProseMirrorDecorationApiLike,
+): unknown {
+  if (baseResult && typeof baseResult === 'object') {
+    const candidate = baseResult as DecorationSetLike
+    if (typeof candidate.add === 'function') {
+      try {
+        return candidate.add(currentDoc, [deco])
+      } catch (error) {
+        console.debug('[WordLocateHighlight] Failed to add locate decoration to base DecorationSet:', error)
+      }
+    }
+    if (typeof candidate.find === 'function') {
+      try {
+        const existing = candidate.find()
+        if (Array.isArray(existing)) {
+          return decorationApi.DecorationSet.create(currentDoc, [...existing, deco])
+        }
+      } catch (error) {
+        console.debug('[WordLocateHighlight] Failed to read decorations from base DecorationSet:', error)
+      }
+    }
+  }
+  return decorationApi.DecorationSet.create(currentDoc, [deco])
+}
 
 export function resolveWordLocateRangeFromEvent(
   event: DocumentEvent,
@@ -99,9 +137,11 @@ export function applyProseMirrorLocateDecoration(
     return false
   }
 
-  if (!originalDecorationsPropMap.has(view)) {
-    originalDecorationsPropMap.set(view, view.props?.decorations)
-  }
+  const existingRecord = locateDecorationRecordMap.get(view)
+  const currentDecorationsProp = view.props?.decorations
+  const baseDecorations = existingRecord && currentDecorationsProp === existingRecord.installed
+    ? existingRecord.original
+    : currentDecorationsProp
 
   const attrs = {
     class: range.blockKind === 'table'
@@ -110,23 +150,36 @@ export function applyProseMirrorLocateDecoration(
     'data-wae-locate-highlight': 'true',
   }
 
+  const installedWrapper: ProseMirrorDecorationsProp = (state: unknown) => {
+    let baseResult: unknown
+    if (typeof baseDecorations === 'function') {
+      try {
+        baseResult = baseDecorations(state)
+      } catch (error) {
+        console.debug('[WordLocateHighlight] Failed to evaluate base ProseMirror decorations:', error)
+      }
+    }
+
+    const currentDoc = (state as { doc?: { content?: { size?: number } } } | null)?.doc ?? doc
+    const currentMax = typeof currentDoc?.content?.size === 'number'
+      ? currentDoc.content.size
+      : maxPos
+    const clampedFrom = Math.max(0, Math.min(from, currentMax))
+    const clampedTo = Math.max(clampedFrom, Math.min(to, currentMax))
+    if (!currentDoc || clampedTo <= clampedFrom) {
+      return baseResult ?? decorationApi.DecorationSet.empty
+    }
+    const deco = range.blockKind === 'table'
+      ? decorationApi.Decoration.node(clampedFrom, clampedTo, attrs)
+      : decorationApi.Decoration.inline(clampedFrom, clampedTo, attrs)
+    return mergeLocateDecoration(baseResult, currentDoc, deco, decorationApi)
+  }
+
   try {
-    view.setProps({
-      decorations: (state: unknown) => {
-        const currentDoc = (state as { doc?: { content?: { size?: number } } } | null)?.doc ?? doc
-        const currentMax = typeof currentDoc?.content?.size === 'number'
-          ? currentDoc.content.size
-          : maxPos
-        const clampedFrom = Math.max(0, Math.min(from, currentMax))
-        const clampedTo = Math.max(clampedFrom, Math.min(to, currentMax))
-        if (!currentDoc || clampedTo <= clampedFrom) {
-          return decorationApi.DecorationSet.empty
-        }
-        const deco = range.blockKind === 'table'
-          ? decorationApi.Decoration.node(clampedFrom, clampedTo, attrs)
-          : decorationApi.Decoration.inline(clampedFrom, clampedTo, attrs)
-        return decorationApi.DecorationSet.create(currentDoc, [deco])
-      },
+    view.setProps({ decorations: installedWrapper })
+    locateDecorationRecordMap.set(view, {
+      original: baseDecorations,
+      installed: installedWrapper,
     })
     return true
   } catch (error) {
@@ -141,13 +194,16 @@ export function clearProseMirrorLocateDecoration(
   if (!view || typeof view.setProps !== 'function') {
     return
   }
-  if (!originalDecorationsPropMap.has(view)) {
+  const record = locateDecorationRecordMap.get(view)
+  if (!record) {
     return
   }
-  const previous = originalDecorationsPropMap.get(view)
-  originalDecorationsPropMap.delete(view)
+  locateDecorationRecordMap.delete(view)
+  if (view.props?.decorations !== record.installed) {
+    return
+  }
   try {
-    view.setProps({ decorations: previous })
+    view.setProps({ decorations: record.original })
   } catch (error) {
     console.debug('[WordLocateHighlight] Failed to clear ProseMirror decoration:', error)
   }

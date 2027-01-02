@@ -7666,6 +7666,151 @@ async function verifyWordStructureCacheAndDuplicateParagraphLocate(): Promise<vo
     clearProseMirrorLocateDecoration(fakeView)
     assert.equal(activeDecorationsProp, undefined)
     assert.equal(dispatchCount, 0)
+
+    // 4b. Existing view.props.decorations must be composed with locate highlights
+    //     and clearProseMirrorLocateDecoration must guard against external overrides.
+    type FakeDecorationItem = {
+      kind: string
+      from: number
+      to: number
+      attrs?: Record<string, string>
+    }
+    type FakeDecorationSet = {
+      decos: FakeDecorationItem[]
+      add: (doc: unknown, extra: unknown[]) => FakeDecorationSet
+      find: () => FakeDecorationItem[]
+    }
+    const makeFakeDecorationSet = (decos: FakeDecorationItem[]): FakeDecorationSet => ({
+      decos,
+      add: (_doc: unknown, extra: unknown[]) =>
+        makeFakeDecorationSet([...decos, ...(extra as FakeDecorationItem[])]),
+      find: () => decos,
+    })
+    const existingDeco: FakeDecorationItem = {
+      kind: 'existing',
+      from: 10,
+      to: 25,
+      attrs: { class: 'existing-superdoc-deco' },
+    }
+    const originalDecorationsProp = (_state: unknown) => makeFakeDecorationSet([existingDeco])
+    let composedDispatchCount = 0
+    const composedDecorationApi = {
+      Decoration: fakeDecorationApi.Decoration,
+      DecorationSet: {
+        empty: makeFakeDecorationSet([]),
+        create: (_doc: unknown, decos: unknown[]) =>
+          makeFakeDecorationSet(decos as FakeDecorationItem[]),
+      },
+    }
+    const composedView = {
+      state: { doc: { content: { size: baseDoc.content.size } } },
+      props: {
+        decorations: originalDecorationsProp as ((state: unknown) => unknown) | undefined,
+      },
+      dispatch: () => {
+        composedDispatchCount += 1
+      },
+      setProps: (props: { decorations?: (state: unknown) => unknown }) => {
+        composedView.props.decorations = props.decorations
+      },
+    }
+
+    // (1) Pre-existing decorations with .add() are preserved alongside locate highlight.
+    assert.equal(
+      applyProseMirrorLocateDecoration(
+        composedView,
+        { from: p584.from, to: p584.to, blockKind: 'paragraph' },
+        composedDecorationApi,
+      ),
+      true,
+    )
+    assert.equal(composedDispatchCount, 0)
+    const firstMerged = composedView.props.decorations!(composedView.state) as FakeDecorationSet
+    assert.equal(firstMerged.decos.length, 2)
+    assert.deepEqual(firstMerged.decos[0], existingDeco)
+    assert.equal(firstMerged.decos[1]?.kind, 'inline')
+    assert.equal(firstMerged.decos[1]?.from, p584.from)
+    assert.equal(firstMerged.decos[1]?.to, p584.to)
+
+    // (2) Consecutive apply switches locate range without stacking old highlight.
+    assert.equal(
+      applyProseMirrorLocateDecoration(
+        composedView,
+        { from: 100, to: 220, blockKind: 'table' },
+        composedDecorationApi,
+      ),
+      true,
+    )
+    const secondMerged = composedView.props.decorations!(composedView.state) as FakeDecorationSet
+    assert.equal(secondMerged.decos.length, 2)
+    assert.deepEqual(secondMerged.decos[0], existingDeco)
+    assert.equal(secondMerged.decos[1]?.kind, 'node')
+    assert.equal(secondMerged.decos[1]?.from, 100)
+    assert.equal(secondMerged.decos[1]?.to, 220)
+
+    // (3) Document shrinkage (clampedTo <= clampedFrom) preserves existing decorations.
+    const shrunkResult = composedView.props.decorations!({
+      doc: { content: { size: 50 } },
+    }) as FakeDecorationSet
+    assert.equal(shrunkResult.decos.length, 1)
+    assert.deepEqual(shrunkResult.decos[0], existingDeco)
+
+    // (5) Clearing without external takeover restores exact originalDecorationsProp.
+    clearProseMirrorLocateDecoration(composedView)
+    assert.equal(composedView.props.decorations, originalDecorationsProp)
+    assert.equal(composedDispatchCount, 0)
+
+    // (4) External replacement during active highlight is not overwritten by clear.
+    assert.equal(
+      applyProseMirrorLocateDecoration(
+        composedView,
+        { from: 100, to: 220, blockKind: 'paragraph' },
+        composedDecorationApi,
+      ),
+      true,
+    )
+    const newerDecorations = (_state: unknown) =>
+      makeFakeDecorationSet([{ kind: 'newer', from: 1, to: 5 }])
+    composedView.setProps({ decorations: newerDecorations })
+    clearProseMirrorLocateDecoration(composedView)
+    assert.equal(composedView.props.decorations, newerDecorations)
+    assert.equal(composedDispatchCount, 0)
+
+    // Fallback: base decorations without .add() but with .find(), and throwing base.
+    const findOnlyBase = (_state: unknown) => ({ find: () => [existingDeco] })
+    composedView.setProps({ decorations: findOnlyBase })
+    assert.equal(
+      applyProseMirrorLocateDecoration(
+        composedView,
+        { from: 100, to: 220, blockKind: 'paragraph' },
+        composedDecorationApi,
+      ),
+      true,
+    )
+    const findMerged = composedView.props.decorations!(composedView.state) as FakeDecorationSet
+    assert.equal(findMerged.decos.length, 2)
+    assert.deepEqual(findMerged.decos[0], existingDeco)
+    assert.equal(findMerged.decos[1]?.from, 100)
+    clearProseMirrorLocateDecoration(composedView)
+    assert.equal(composedView.props.decorations, findOnlyBase)
+
+    const throwingBase = (_state: unknown) => {
+      throw new Error('upstream decoration failure')
+    }
+    composedView.setProps({ decorations: throwingBase })
+    assert.equal(
+      applyProseMirrorLocateDecoration(
+        composedView,
+        { from: 100, to: 220, blockKind: 'paragraph' },
+        composedDecorationApi,
+      ),
+      true,
+    )
+    const recovered = composedView.props.decorations!(composedView.state) as FakeDecorationSet
+    assert.equal(recovered.decos.length, 1)
+    assert.equal(recovered.decos[0]?.from, 100)
+    clearProseMirrorLocateDecoration(composedView)
+    assert.equal(composedView.props.decorations, throwingBase)
   } finally {
     unsub()
     documentBridge.clear()
