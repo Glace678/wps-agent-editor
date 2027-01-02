@@ -11,16 +11,14 @@ import { pdfMessage } from '../pdf/pdf-messages'
 import { editedPdfName, exportedImageName, exportedPdfName, samePath } from '../pdf/pdf-viewer-utils'
 import { resolvePdfSaveTarget } from '../pdf/pdf-save-target'
 import { saveFileBuffer, toArrayBuffer } from '../utils/file-io'
+import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import {
   beginPendingConflictReload,
   cancelPendingConflictReload,
-  type PendingConflictReload,
-} from '../pdf/pdf-conflict-reload'
-import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
-import {
   isFileConflictError,
   resolveFileConflictChoice,
   toSaveBaseline,
+  type PendingConflictReload,
 } from '../utils/save-conflict'
 
 export type PdfExportFormat = 'pdf' | 'png'
