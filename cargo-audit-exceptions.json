@@ -1,0 +1,144 @@
+{
+  "exceptions": [
+    {
+      "id": "RUSTSEC-2026-0338",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked quinn-proto 0.11.17 (patched >=0.11.18); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0340",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked quinn-proto 0.11.17 (patched >=0.11.18); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0343",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked quinn-proto 0.11.17 (patched >=0.11.18); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0346",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked rustls 0.23.45 (patched >=0.23.46); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0347",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked rustls 0.23.45 (patched >=0.23.46); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0348",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked rustls 0.23.45 (patched >=0.23.46); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0349",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked rustls 0.23.45 (patched >=0.23.46); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0367",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in zip 4.6.1 (patched >=9.0.0); src-tauri only uses ZipArchive::new/by_name and ZipWriter (not ZipArchive::extract); requires major zip 4->9 migration."
+    },
+    {
+      "id": "RUSTSEC-2026-0368",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in zip 4.6.1 (patched >=9.0.0); src-tauri only uses ZipArchive::new/by_name and ZipWriter (not ZipArchive::extract); requires major zip 4->9 migration."
+    },
+    {
+      "id": "RUSTSEC-2026-0369",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in zip 4.6.1 (patched >=9.0.0); src-tauri only uses ZipArchive::new/by_name and ZipWriter (not ZipArchive::extract); requires major zip 4->9 migration."
+    },
+    {
+      "id": "RUSTSEC-2026-0381",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked webpki-roots 1.0.9 (patched >=1.0.10); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0382",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked rustls-webpki 0.103.15 (patched >=0.103.16); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0383",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked webpki-root-certs 1.0.9 (patched >=1.0.10); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0429",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in zip 4.6.1 (patched >=9.0.0); src-tauri does not call ZipArchive::extract; requires major zip 4->9 migration."
+    },
+    {
+      "id": "RUSTSEC-2026-0523",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked quinn-proto 0.11.17 (patched >=0.11.19); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0524",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked quinn-proto 0.11.17 (patched >=0.11.19); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0538",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked quinn-udp 0.5.15 (patched >=0.5.16); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0545",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in zip 4.6.1 (patched >=9.0.0); src-tauri builds zip with default-features=false and deflate-flate2-zlib-rs only (AES feature disabled); requires major zip 4->9 migration."
+    },
+    {
+      "id": "RUSTSEC-2026-0548",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in zip 4.6.1 (patched >=9.0.5); src-tauri does not use ZipStreamReader; requires major zip 4->9 migration."
+    },
+    {
+      "id": "RUSTSEC-2026-0592",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked url 2.5.8 (patched >=2.5.9); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0594",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked cookie 0.18.2 (patched >=0.18.3); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0649",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked serde_json 1.0.151 (patched >=1.0.157); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0650",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked serde_json 1.0.151 (patched >=1.0.157); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0659",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked serde_json 1.0.151 (patched >=1.0.156); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0724",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked zbus 5.19.0 (patched >=5.19.1); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0740",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked zbus 5.19.0 (patched >=5.19.2); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0741",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked zvariant 5.15.0 (patched >=5.15.2); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    },
+    {
+      "id": "RUSTSEC-2026-0752",
+      "expires": "2027-04-06",
+      "reason": "Baseline pre-existing advisory in locked zbus 5.19.0 (patched >=5.19.3); scheduled for dedicated Cargo.lock upgrade with full Tauri build/test verification."
+    }
+  ]
+}
