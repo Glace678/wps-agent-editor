@@ -116,6 +116,27 @@ pub struct RecoveryNotice {
     pub message: String,
 }
 
+#[derive(Default)]
+struct ActiveFileDialogs {
+    next_token: u64,
+    active: HashMap<String, u64>,
+}
+
+pub struct FileDialogGuard {
+    active_file_dialogs: Arc<parking_lot::Mutex<ActiveFileDialogs>>,
+    window_label: String,
+    token: u64,
+}
+
+impl Drop for FileDialogGuard {
+    fn drop(&mut self) {
+        let mut dialogs = self.active_file_dialogs.lock();
+        if dialogs.active.get(&self.window_label) == Some(&self.token) {
+            dialogs.active.remove(&self.window_label);
+        }
+    }
+}
+
 pub struct AppState {
     pub files: FileServices,
     pub agents: AgentStore,
@@ -131,6 +152,7 @@ pub struct AppState {
         parking_lot::Mutex<HashMap<String, HashMap<String, crate::files::models::GrantedPath>>>,
     current_files_seq: parking_lot::Mutex<HashMap<String, u64>>,
     active_files: parking_lot::Mutex<HashMap<String, String>>,
+    active_file_dialogs: Arc<parking_lot::Mutex<ActiveFileDialogs>>,
     pub(crate) window_guard: parking_lot::Mutex<crate::window_guard::WindowGuard>,
     window_lifecycle: parking_lot::Mutex<WindowLifecycleFence>,
 }
@@ -192,6 +214,7 @@ impl AppState {
             current_files: parking_lot::Mutex::new(HashMap::new()),
             current_files_seq: parking_lot::Mutex::new(HashMap::new()),
             active_files: parking_lot::Mutex::new(HashMap::new()),
+            active_file_dialogs: Arc::new(parking_lot::Mutex::new(ActiveFileDialogs::default())),
             window_guard: parking_lot::Mutex::new(crate::window_guard::WindowGuard::default()),
             window_lifecycle: parking_lot::Mutex::new(WindowLifecycleFence::default()),
         })
@@ -653,6 +676,21 @@ impl AppState {
         self.files.cancel_window_search(window_label);
     }
 
+    pub fn try_acquire_file_dialog_guard(&self, window_label: &str) -> Option<FileDialogGuard> {
+        let mut dialogs = self.active_file_dialogs.lock();
+        if dialogs.active.contains_key(window_label) {
+            return None;
+        }
+        let token = dialogs.next_token;
+        dialogs.next_token = dialogs.next_token.wrapping_add(1);
+        dialogs.active.insert(window_label.to_owned(), token);
+        Some(FileDialogGuard {
+            active_file_dialogs: Arc::clone(&self.active_file_dialogs),
+            window_label: window_label.to_owned(),
+            token,
+        })
+    }
+
     pub fn revoke_window(&self, window_label: &str) {
         {
             let mut fence = self.window_lifecycle.lock();
@@ -660,6 +698,7 @@ impl AppState {
             *epoch = epoch.saturating_add(1);
             fence.revoked.insert(window_label.to_owned());
         }
+        self.active_file_dialogs.lock().active.remove(window_label);
         crate::process::terminal::kill_window(window_label);
         crate::process::debugger::stop_window(window_label);
         crate::process::runner::cancel_window(window_label);
@@ -2842,5 +2881,63 @@ mod tests {
         state.evict_idle_caches("win-a");
         assert!(!state.agent_runtime.has_attachment_session("conv-idle"));
         assert_eq!(state.agent_runtime.attachment_cache_stats(), (0, 0));
+    }
+
+    #[test]
+    fn file_dialog_guard_blocks_same_window_reentrancy_and_allows_other_windows() {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        let guard_a = state
+            .try_acquire_file_dialog_guard("win-a")
+            .expect("first dialog guard for win-a should succeed");
+        assert!(
+            state.try_acquire_file_dialog_guard("win-a").is_none(),
+            "reentrant dialog acquisition on the same window should be rejected"
+        );
+
+        let guard_b = state
+            .try_acquire_file_dialog_guard("win-b")
+            .expect("independent window win-b should acquire its own dialog guard");
+        assert!(state.try_acquire_file_dialog_guard("win-b").is_none());
+
+        drop(guard_a);
+        let guard_a_again = state
+            .try_acquire_file_dialog_guard("win-a")
+            .expect("dropping guard_a should release win-a for subsequent dialogs");
+        assert!(state.try_acquire_file_dialog_guard("win-b").is_none());
+
+        drop(guard_a_again);
+        drop(guard_b);
+    }
+
+    #[test]
+    fn revoke_window_clears_active_file_dialog_and_ignores_stale_guard_drop() {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        let stale_guard = state
+            .try_acquire_file_dialog_guard("win-a")
+            .expect("initial guard should succeed");
+        assert!(state.try_acquire_file_dialog_guard("win-a").is_none());
+
+        state.revoke_window("win-a");
+
+        let fresh_guard = state
+            .try_acquire_file_dialog_guard("win-a")
+            .expect("revoke_window should clear active file dialog state");
+        assert!(state.try_acquire_file_dialog_guard("win-a").is_none());
+
+        // Dropping the pre-revoke guard must not release the newly acquired guard.
+        drop(stale_guard);
+        assert!(
+            state.try_acquire_file_dialog_guard("win-a").is_none(),
+            "stale guard drop must not clobber a newer guard for the same window label"
+        );
+
+        drop(fresh_guard);
+        assert!(state.try_acquire_file_dialog_guard("win-a").is_some());
     }
 }

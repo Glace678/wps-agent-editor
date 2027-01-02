@@ -1393,10 +1393,10 @@ pub async fn files_select_folder(
     state: State<'_, AppState>,
 ) -> AppResult<Option<GrantedPath>> {
     let owner = window.label().to_owned();
-    let app = window.app_handle().clone();
-    let selected = tauri::async_runtime::spawn_blocking(move || dialogs::select_folder(&app))
-        .await
-        .map_err(|error| AppError::internal(format!("Folder dialog failed: {error}")))??;
+    let Some(_dialog_guard) = state.try_acquire_file_dialog_guard(&owner) else {
+        return Ok(None);
+    };
+    let selected = dialogs::select_folder(&window).await?;
     selected
         .map(|path| {
             state
@@ -1414,12 +1414,10 @@ pub async fn files_select_file(
     state: State<'_, AppState>,
 ) -> AppResult<Option<GrantedPath>> {
     let owner = window.label().to_owned();
-    let app = window.app_handle().clone();
-    let selected = tauri::async_runtime::spawn_blocking(move || {
-        dialogs::select_file(&app, kind.unwrap_or(FileDialogKind::All))
-    })
-    .await
-    .map_err(|error| AppError::internal(format!("File dialog failed: {error}")))??;
+    let Some(_dialog_guard) = state.try_acquire_file_dialog_guard(&owner) else {
+        return Ok(None);
+    };
+    let selected = dialogs::select_file(&window, kind.unwrap_or(FileDialogKind::All)).await?;
     selected
         .map(|path| {
             ensure_file_can_be_opened(&path)?;
@@ -1437,11 +1435,12 @@ pub async fn files_select_attachments(
     state: State<'_, AppState>,
 ) -> AppResult<Vec<GrantedPath>> {
     let owner = window.label().to_owned();
-    let app = window.app_handle().clone();
+    let Some(_dialog_guard) = state.try_acquire_file_dialog_guard(&owner) else {
+        return Ok(Vec::new());
+    };
     let mut seen = HashSet::new();
-    let selected = tauri::async_runtime::spawn_blocking(move || dialogs::select_attachments(&app))
-        .await
-        .map_err(|error| AppError::internal(format!("Attachment dialog failed: {error}")))??
+    let selected = dialogs::select_attachments(&window)
+        .await?
         .into_iter()
         .filter(|path| seen.insert(path_key(path)))
         .collect::<Vec<_>>();
@@ -1467,12 +1466,11 @@ pub async fn files_select_save_file(
     state: State<'_, AppState>,
 ) -> AppResult<Option<GrantedPath>> {
     let owner = window.label().to_owned();
-    let app = window.app_handle().clone();
-    let selected = tauri::async_runtime::spawn_blocking(move || {
-        dialogs::select_save_file(&app, default_name.as_deref(), filters.as_deref())
-    })
-    .await
-    .map_err(|error| AppError::internal(format!("Save dialog failed: {error}")))??;
+    let Some(_dialog_guard) = state.try_acquire_file_dialog_guard(&owner) else {
+        return Ok(None);
+    };
+    let selected =
+        dialogs::select_save_file(&window, default_name.as_deref(), filters.as_deref()).await?;
     selected
         .map(|path| state.files.access.grant_save_target(&owner, &path))
         .transpose()

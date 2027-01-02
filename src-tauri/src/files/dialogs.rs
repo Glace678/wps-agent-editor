@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use tauri::AppHandle;
+use tauri::{Manager, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 
 use crate::error::{codes, AppResult};
@@ -10,13 +10,25 @@ use super::{
     models::{FileDialogKind, SaveFileFilter},
 };
 
-pub fn select_folder(app: &AppHandle) -> AppResult<Option<PathBuf>> {
-    app.dialog()
+pub async fn select_folder(window: &WebviewWindow) -> AppResult<Option<PathBuf>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window
+        .app_handle()
+        .dialog()
         .file()
+        .set_parent(window)
         .set_title("Select folder")
-        .blocking_pick_folder()
-        .map(file_path_to_path)
-        .transpose()
+        .pick_folder(move |selected| {
+            let _ = tx.send(selected);
+        });
+    let selected = match rx.await {
+        Ok(selected) => selected,
+        Err(_) => {
+            log::warn!("Folder selection dialog channel closed before returning a result");
+            None
+        }
+    };
+    selected.map(file_path_to_path).transpose()
 }
 
 const PRESENTATION_EXTENSIONS: &[&str] = &["pptx", "ppt", "odp"];
@@ -27,8 +39,16 @@ const SUPPORTED_FILE_EXTENSIONS: &[&str] = &[
     "css", "xml", "yaml", "yml", "toml", "sh", "ps1", "bat",
 ];
 
-pub fn select_file(app: &AppHandle, kind: FileDialogKind) -> AppResult<Option<PathBuf>> {
-    let dialog = app.dialog().file().set_title("Open file");
+pub async fn select_file(
+    window: &WebviewWindow,
+    kind: FileDialogKind,
+) -> AppResult<Option<PathBuf>> {
+    let dialog = window
+        .app_handle()
+        .dialog()
+        .file()
+        .set_parent(window)
+        .set_title("Open file");
     let dialog = match kind {
         FileDialogKind::Text => {
             dialog.add_filter("Text", &["txt", "md", "markdown", "json", "log"])
@@ -38,22 +58,40 @@ pub fn select_file(app: &AppHandle, kind: FileDialogKind) -> AppResult<Option<Pa
             .add_filter("Supported files", SUPPORTED_FILE_EXTENSIONS)
             .add_filter("All files", &["*"]),
     };
-    dialog
-        .blocking_pick_file()
-        .map(file_path_to_path)
-        .transpose()
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    dialog.pick_file(move |selected| {
+        let _ = tx.send(selected);
+    });
+    let selected = match rx.await {
+        Ok(selected) => selected,
+        Err(_) => {
+            log::warn!("File selection dialog channel closed before returning a result");
+            None
+        }
+    };
+    selected.map(file_path_to_path).transpose()
 }
 
-pub fn select_attachments(app: &AppHandle) -> AppResult<Vec<PathBuf>> {
-    app.dialog()
+pub async fn select_attachments(window: &WebviewWindow) -> AppResult<Vec<PathBuf>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window
+        .app_handle()
+        .dialog()
         .file()
+        .set_parent(window)
         .set_title("Select attachments")
         .add_filter("All files", &["*"])
-        .blocking_pick_files()
-        .unwrap_or_default()
-        .into_iter()
-        .map(file_path_to_path)
-        .collect()
+        .pick_files(move |selected| {
+            let _ = tx.send(selected);
+        });
+    let selected = match rx.await {
+        Ok(selected) => selected.unwrap_or_default(),
+        Err(_) => {
+            log::warn!("Attachment selection dialog channel closed before returning a result");
+            Vec::new()
+        }
+    };
+    selected.into_iter().map(file_path_to_path).collect()
 }
 
 fn make_filter(name: &str, extensions: &[&str]) -> SaveFileFilter {
@@ -230,13 +268,18 @@ pub fn resolve_save_file_filters(
     filters
 }
 
-pub fn select_save_file(
-    app: &AppHandle,
+pub async fn select_save_file(
+    window: &WebviewWindow,
     default_name: Option<&str>,
     filters: Option<&[SaveFileFilter]>,
 ) -> AppResult<Option<PathBuf>> {
     let resolved_filters = resolve_save_file_filters(default_name, filters);
-    let mut dialog = app.dialog().file().set_title("Save file");
+    let mut dialog = window
+        .app_handle()
+        .dialog()
+        .file()
+        .set_parent(window)
+        .set_title("Save file");
     for filter in &resolved_filters {
         let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
         dialog = dialog.add_filter(&filter.name, &extensions);
@@ -244,10 +287,18 @@ pub fn select_save_file(
     if let Some(file_name) = default_name.and_then(extract_file_name) {
         dialog = dialog.set_file_name(file_name);
     }
-    dialog
-        .blocking_save_file()
-        .map(file_path_to_path)
-        .transpose()
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    dialog.save_file(move |selected| {
+        let _ = tx.send(selected);
+    });
+    let selected = match rx.await {
+        Ok(selected) => selected,
+        Err(_) => {
+            log::warn!("Save file dialog channel closed before returning a result");
+            None
+        }
+    };
+    selected.map(file_path_to_path).transpose()
 }
 
 fn file_path_to_path(path: FilePath) -> AppResult<PathBuf> {
