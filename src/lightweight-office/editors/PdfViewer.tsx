@@ -96,7 +96,7 @@ import {
   rejectPendingConflictReload,
   resolvePendingConflictReload,
   type PendingConflictReload,
-} from '../pdf/pdf-conflict-reload'
+} from '../utils/save-conflict'
 
 interface PdfViewerProps {
   filePath: string
