@@ -487,6 +487,15 @@ try {
     assert.ok(ciVerifyJob.includes(`'${viteInput}'`), `ci.yml Vite cache key must hash ${viteInput}`)
   }
 
+  // Ensure vite.config.ts does not unconditionally merge lucide-react into vendor-lucide,
+  // while preserving vendor-react, vendor-radix, and superdoc chunk naming contracts.
+  const viteConfigSource = await readFile(join(root, 'vite.config.ts'), 'utf8')
+  assert.doesNotMatch(viteConfigSource, /['"]vendor-lucide['"]/, 'vite.config.ts must not define an unconditional vendor-lucide manual chunk')
+  assert.doesNotMatch(viteConfigSource, /normalized\.includes\(\s*['"]\/node_modules\/lucide-react\/['"]\s*\)/, 'vite.config.ts manualChunks must not unconditionally capture /node_modules/lucide-react/')
+  assert.match(viteConfigSource, /return\s+['"]vendor-react['"]/, 'vite.config.ts must preserve vendor-react chunking')
+  assert.match(viteConfigSource, /return\s+['"]vendor-radix['"]/, 'vite.config.ts must preserve vendor-radix chunking')
+  assert.match(viteConfigSource, /return\s+['"]assets\/superdoc-\[hash\]\.js['"]/, 'vite.config.ts must preserve superdoc-[hash].js chunk naming')
+
   console.log('Release contract tests passed')
 } finally {
   await rm(temporaryRoot, { recursive: true, force: true })
