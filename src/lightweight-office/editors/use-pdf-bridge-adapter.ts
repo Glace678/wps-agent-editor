@@ -345,6 +345,7 @@ type PdfMatchCandidate =
       sourceText: string
       start: number
       end: number
+      overlapsActiveDraft: boolean
     }
   | {
       kind: 'body'
@@ -354,6 +355,7 @@ type PdfMatchCandidate =
       sourceText: string
       start: number
       end: number
+      overlapsActiveDraft: boolean
     }
 
 type PlannedPdfMutation =
@@ -1597,12 +1599,12 @@ export function createPdfBridgeAdapter(
               sourceText: annot.text,
               start: range.start,
               end: range.end,
+              overlapsActiveDraft: false,
             })
           }
         }
 
         const pageCount = ctx.pagesRef.current.length
-        let skippedDraftMatches = 0
         for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
           const layer = await loadTextLayerForBridge(
             client,
@@ -1618,10 +1620,7 @@ export function createPdfBridgeAdapter(
             if (blockFilter !== undefined && blockIndex !== blockFilter) continue
             const ranges = findPdfTextMatches(paragraph.text, search)
             if (ranges.length === 0) continue
-            if (paragraphOverlapsDrafts(paragraph, pageDraftRects)) {
-              skippedDraftMatches += ranges.length
-              continue
-            }
+            const overlapsActiveDraft = paragraphOverlapsDrafts(paragraph, pageDraftRects)
             for (const range of ranges) {
               rawCandidates.push({
                 kind: 'body',
@@ -1631,6 +1630,7 @@ export function createPdfBridgeAdapter(
                 sourceText: paragraph.text,
                 start: range.start,
                 end: range.end,
+                overlapsActiveDraft,
               })
             }
           }
@@ -1640,7 +1640,7 @@ export function createPdfBridgeAdapter(
         const selection = selectPdfMatchCandidates(anchored, {
           all,
           occurrence: options?.occurrence,
-          skippedDraftMatches,
+          skippedDraftMatches: 0,
         })
         if (!selection.ok) {
           if (selection.error === 'ACTIVE_DRAFT_CONFLICT') {

@@ -2530,18 +2530,149 @@ async function verifyPdfBridgeReplaceParityAndDraftSafety(): Promise<void> {
   assert.equal(allCoveredHarness.bodyCalls.length, 0, 'must not create a FreeText annotation over an active user body draft')
   assert.equal(allCoveredHarness.upsertCalls.length, 0)
 
-  // When another paragraph on the same page is NOT covered by a draft, only the uncovered paragraph is replaced
+  // When another paragraph on the same page is NOT covered by a draft, all:true refuses silent partial omission
   const partialCoveredHarness = createPdfHarness({
     annotations: [activeDraftEntry.annotation as PdfTextAnnotationRecord],
     bodyDraftEntries: [['active-body-draft-1', activeDraftEntry]],
     layers: [makeLayer(0, [coveredParagraph, untouchedParagraph])],
   })
-  const partialRes = await partialCoveredHarness.adapter.replaceText!('Total due', 'Amount due', true)
-  assert.equal(partialRes.success, true)
-  assert.equal(partialRes.replaced, 1)
-  assert.equal(partialCoveredHarness.bodyCalls.length, 1)
-  assert.equal(partialCoveredHarness.bodyCalls[0].record.text, 'Amount due: $200')
-  assert.equal(partialCoveredHarness.bodyCalls[0].record.rect.y, 0.35)
+  const partialRes = await partialCoveredHarness.adapter.replaceText!('Total due', 'Amount due', true) as {
+    success: boolean
+    changed: boolean
+    replaced?: number
+    error?: string
+    skippedDraftMatches?: number
+  }
+  assert.equal(partialRes.success, false)
+  assert.equal(partialRes.changed, false)
+  assert.equal(partialRes.replaced, 0)
+  assert.equal(partialRes.error, 'ACTIVE_DRAFT_CONFLICT')
+  assert.equal(partialRes.skippedDraftMatches, 1)
+  assert.equal(partialCoveredHarness.bodyCalls.length, 0)
+  assert.equal(partialCoveredHarness.upsertCalls.length, 0)
+
+  // 3c. Partial active-draft overlap preserves candidate numbering, ambiguity, and anchor targeting
+  const q1DraftParagraph = makeParagraph('Q1 Total due: $100 (draft)', { y: 0.1 })
+  const q2NormalParagraph = makeParagraph('Q2 Total due: $200 (final)', { y: 0.35 })
+
+  // (a) Default single replace sees both candidates and returns AMBIGUOUS_MATCH (matchCount === 2)
+  const ambigDraftHarness = createPdfHarness({
+    annotations: [activeDraftEntry.annotation as PdfTextAnnotationRecord],
+    bodyDraftEntries: [['active-body-draft-1', activeDraftEntry]],
+    layers: [makeLayer(0, [q1DraftParagraph, q2NormalParagraph])],
+  })
+  const ambigDraftRes = await ambigDraftHarness.adapter.replaceText!('Total due', 'Amount due', false) as {
+    success: boolean
+    changed: boolean
+    replaced?: number
+    error?: string
+    matchCount?: number
+    candidates?: Array<{ occurrence: number; blockIndex: number; source: string }>
+  }
+  assert.equal(ambigDraftRes.success, false)
+  assert.equal(ambigDraftRes.changed, false)
+  assert.equal(ambigDraftRes.replaced, 0)
+  assert.equal(ambigDraftRes.error, 'AMBIGUOUS_MATCH')
+  assert.equal(ambigDraftRes.matchCount, 2)
+  assert.deepEqual(
+    ambigDraftRes.candidates?.map((c) => ({ occ: c.occurrence, block: c.blockIndex, source: c.source })),
+    [
+      { occ: 1, block: 1, source: 'body' },
+      { occ: 2, block: 2, source: 'body' },
+    ],
+  )
+  assert.equal(ambigDraftHarness.bodyCalls.length, 0)
+  assert.equal(ambigDraftHarness.upsertCalls.length, 0)
+
+  // (b) occurrence: 1 targets Q1 (draft) -> ACTIVE_DRAFT_CONFLICT without modifying Q2
+  const occ1DraftHarness = createPdfHarness({
+    annotations: [activeDraftEntry.annotation as PdfTextAnnotationRecord],
+    bodyDraftEntries: [['active-body-draft-1', activeDraftEntry]],
+    layers: [makeLayer(0, [q1DraftParagraph, q2NormalParagraph])],
+  })
+  const occ1Res = await occ1DraftHarness.adapter.replaceText!('Total due', 'Amount due', false, {
+    occurrence: 1,
+  }) as {
+    success: boolean
+    changed: boolean
+    replaced?: number
+    error?: string
+    skippedDraftMatches?: number
+  }
+  assert.equal(occ1Res.success, false)
+  assert.equal(occ1Res.changed, false)
+  assert.equal(occ1Res.replaced, 0)
+  assert.equal(occ1Res.error, 'ACTIVE_DRAFT_CONFLICT')
+  assert.equal(occ1Res.skippedDraftMatches, 1)
+  assert.equal(occ1DraftHarness.bodyCalls.length, 0)
+  assert.equal(occ1DraftHarness.upsertCalls.length, 0)
+
+  // (c) occurrence: 2 targets Q2 (non-draft) -> succeeds and modifies only Q2
+  const occ2DraftHarness = createPdfHarness({
+    annotations: [activeDraftEntry.annotation as PdfTextAnnotationRecord],
+    bodyDraftEntries: [['active-body-draft-1', activeDraftEntry]],
+    layers: [makeLayer(0, [q1DraftParagraph, q2NormalParagraph])],
+  })
+  const occ2Res = await occ2DraftHarness.adapter.replaceText!('Total due', 'Amount due', false, {
+    occurrence: 2,
+  })
+  assert.equal(occ2Res.success, true)
+  assert.equal(occ2Res.replaced, 1)
+  assert.equal(occ2DraftHarness.bodyCalls.length, 1)
+  assert.equal(occ2DraftHarness.bodyCalls[0].record.text, 'Q2 Amount due: $200 (final)')
+  assert.equal(occ2DraftHarness.bodyCalls[0].record.rect.y, 0.35)
+
+  // (d) before/after anchors targeting Q2 succeed (single & all:true), targeting Q1 returns ACTIVE_DRAFT_CONFLICT
+  const anchorQ2Harness = createPdfHarness({
+    annotations: [activeDraftEntry.annotation as PdfTextAnnotationRecord],
+    bodyDraftEntries: [['active-body-draft-1', activeDraftEntry]],
+    layers: [makeLayer(0, [q1DraftParagraph, q2NormalParagraph])],
+  })
+  const anchorQ2Res = await anchorQ2Harness.adapter.replaceText!('Total due', 'Amount due', false, {
+    before: 'Q2 ',
+    after: ': $200',
+  })
+  assert.equal(anchorQ2Res.success, true)
+  assert.equal(anchorQ2Res.replaced, 1)
+  assert.equal(anchorQ2Harness.bodyCalls.length, 1)
+  assert.equal(anchorQ2Harness.bodyCalls[0].record.text, 'Q2 Amount due: $200 (final)')
+  assert.equal(anchorQ2Harness.bodyCalls[0].record.rect.y, 0.35)
+
+  const anchorQ2AllHarness = createPdfHarness({
+    annotations: [activeDraftEntry.annotation as PdfTextAnnotationRecord],
+    bodyDraftEntries: [['active-body-draft-1', activeDraftEntry]],
+    layers: [makeLayer(0, [q1DraftParagraph, q2NormalParagraph])],
+  })
+  const anchorQ2AllRes = await anchorQ2AllHarness.adapter.replaceText!('Total due', 'Amount due', true, {
+    before: 'Q2 ',
+  })
+  assert.equal(anchorQ2AllRes.success, true)
+  assert.equal(anchorQ2AllRes.replaced, 1)
+  assert.equal(anchorQ2AllHarness.bodyCalls.length, 1)
+  assert.equal(anchorQ2AllHarness.bodyCalls[0].record.text, 'Q2 Amount due: $200 (final)')
+
+  const anchorQ1Harness = createPdfHarness({
+    annotations: [activeDraftEntry.annotation as PdfTextAnnotationRecord],
+    bodyDraftEntries: [['active-body-draft-1', activeDraftEntry]],
+    layers: [makeLayer(0, [q1DraftParagraph, q2NormalParagraph])],
+  })
+  const anchorQ1Res = await anchorQ1Harness.adapter.replaceText!('Total due', 'Amount due', false, {
+    before: 'Q1 ',
+    after: ': $100',
+  }) as {
+    success: boolean
+    changed: boolean
+    replaced?: number
+    error?: string
+    skippedDraftMatches?: number
+  }
+  assert.equal(anchorQ1Res.success, false)
+  assert.equal(anchorQ1Res.changed, false)
+  assert.equal(anchorQ1Res.replaced, 0)
+  assert.equal(anchorQ1Res.error, 'ACTIVE_DRAFT_CONFLICT')
+  assert.equal(anchorQ1Res.skippedDraftMatches, 1)
+  assert.equal(anchorQ1Harness.bodyCalls.length, 0)
+  assert.equal(anchorQ1Harness.upsertCalls.length, 0)
 
   // 4. Candidate-level disambiguation through documentBridge.execute
   const disambigHarness = createPdfHarness({
@@ -9326,6 +9457,101 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
     assert.equal(exec.error, 'ACTIVE_DRAFT_CONFLICT')
     assert.equal(h.getMutationCalls(), 0)
     documentBridge.clear()
+  }
+
+  // 12b. Partial active bodyDrafts overlap: preview and execute stay in lockstep across ambiguity, occurrence, all, and anchors.
+  {
+    const makePartialDraftHarness = () => {
+      const drafts = new Map<string, PdfBodyDraftGuardEntry>([
+        [
+          'draft-q1',
+          {
+            pageIndex: 0,
+            redactionRect: { x: 0.08, y: 0.08, width: 0.65, height: 0.08 },
+          },
+        ],
+      ])
+      return createRealPdfBatchHarness({
+        initialAnnotations: [{ id: 'draft-q1', pageIndex: 0, text: 'Draft overlay text' }],
+        pageParagraphs: [[
+          { text: 'Q1 Total due: $100', rect: { x: 0.1, y: 0.1, width: 0.6, height: 0.05 } },
+          { text: 'Q2 Total due: $200', rect: { x: 0.1, y: 0.35, width: 0.6, height: 0.05 } },
+        ]],
+        bodyDrafts: drafts,
+      })
+    }
+
+    const expectedFailures: Array<{
+      label: string
+      args: Record<string, unknown>
+      expectedError: string
+    }> = [
+      {
+        label: 'default single replace returns AMBIGUOUS_MATCH',
+        args: { search: 'Total due', replace: 'Amount due' },
+        expectedError: 'AMBIGUOUS_MATCH',
+      },
+      {
+        label: 'occurrence: 1 returns ACTIVE_DRAFT_CONFLICT',
+        args: { search: 'Total due', replace: 'Amount due', occurrence: 1 },
+        expectedError: 'ACTIVE_DRAFT_CONFLICT',
+      },
+      {
+        label: 'all: true returns ACTIVE_DRAFT_CONFLICT',
+        args: { search: 'Total due', replace: 'Amount due', all: true },
+        expectedError: 'ACTIVE_DRAFT_CONFLICT',
+      },
+      {
+        label: 'before anchor targeting Q1 returns ACTIVE_DRAFT_CONFLICT',
+        args: { search: 'Total due', replace: 'Amount due', before: 'Q1 ' },
+        expectedError: 'ACTIVE_DRAFT_CONFLICT',
+      },
+    ]
+
+    for (const tc of expectedFailures) {
+      const h = makePartialDraftHarness()
+      documentBridge.setPdfAdapter(h.adapter, '/virtual/partial-draft-conflict.pdf')
+      const cmd = {
+        action: 'batchEdits' as const,
+        edits: [{ tool: 'replace_text', args: tc.args }],
+      }
+      const preview = await documentBridge.preview(cmd)
+      assert.equal(preview.canApply, false, `${tc.label} (preview.canApply)`)
+      assert.equal(preview.error, tc.expectedError, `${tc.label} (preview.error)`)
+      const exec = await documentBridge.execute(cmd) as {
+        success: boolean
+        failedIndex?: number
+        error?: string
+      }
+      assert.equal(exec.success, false, `${tc.label} (exec.success)`)
+      assert.equal(exec.failedIndex, 0, `${tc.label} (exec.failedIndex)`)
+      assert.equal(exec.error, tc.expectedError, `${tc.label} (exec.error)`)
+      assert.equal(h.getMutationCalls(), 0, `${tc.label} (zero mutations)`)
+      documentBridge.clear()
+    }
+
+    // occurrence: 2 and Q2 anchor succeed in both preview and execute, editing only Q2
+    for (const args of [
+      { search: 'Total due', replace: 'Amount due', occurrence: 2 },
+      { search: 'Total due', replace: 'Amount due', before: 'Q2 ', after: ': $200' },
+    ]) {
+      const h = makePartialDraftHarness()
+      documentBridge.setPdfAdapter(h.adapter, '/virtual/partial-draft-ok.pdf')
+      const cmd = {
+        action: 'batchEdits' as const,
+        edits: [{ tool: 'replace_text', args }],
+      }
+      const preview = await documentBridge.preview(cmd)
+      assert.equal(preview.canApply, true)
+      assert.equal(preview.hunks?.length, 1)
+      assert.equal(preview.hunks?.[0].before, 'Q2 Total due: $200')
+      assert.equal(preview.hunks?.[0].after, 'Q2 Amount due: $200')
+      const exec = await documentBridge.execute(cmd) as { success: boolean; appliedCount?: number }
+      assert.equal(exec.success, true)
+      assert.equal(exec.appliedCount, 1)
+      assert.equal(h.getMutationCalls(), 1)
+      documentBridge.clear()
+    }
   }
 
   // 13. Read-only PDF intercepted pre-write in both preview and execute.

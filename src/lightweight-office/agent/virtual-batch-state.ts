@@ -651,6 +651,7 @@ export interface PdfSelectableCandidate extends PdfAnchorMatchCandidate {
   readonly kind: 'annotation' | 'body'
   readonly blockIndex: number
   readonly pageIndex: number
+  readonly overlapsActiveDraft?: boolean
 }
 
 export interface PdfReplaceCandidateSummary {
@@ -819,15 +820,16 @@ export function selectPdfMatchCandidates<T extends PdfSelectableCandidate>(
   options: {
     all?: boolean
     occurrence?: number
-    skippedDraftMatches: number
+    skippedDraftMatches?: number
   },
 ): PdfCandidateSelectionResult<T> {
   if (anchored.length === 0) {
-    if (options.skippedDraftMatches > 0) {
+    const skippedDraftMatches = options.skippedDraftMatches ?? 0
+    if (skippedDraftMatches > 0) {
       return {
         ok: false,
         error: 'ACTIVE_DRAFT_CONFLICT',
-        skippedDraftMatches: options.skippedDraftMatches,
+        skippedDraftMatches,
       }
     }
     return {
@@ -837,6 +839,19 @@ export function selectPdfMatchCandidates<T extends PdfSelectableCandidate>(
   }
 
   if (options.all) {
+    let conflictingCount = 0
+    for (const candidate of anchored) {
+      if (candidate.overlapsActiveDraft === true) {
+        conflictingCount += 1
+      }
+    }
+    if (conflictingCount > 0) {
+      return {
+        ok: false,
+        error: 'ACTIVE_DRAFT_CONFLICT',
+        skippedDraftMatches: conflictingCount,
+      }
+    }
     return {
       ok: true,
       selected: [...anchored],
@@ -853,9 +868,17 @@ export function selectPdfMatchCandidates<T extends PdfSelectableCandidate>(
         requestedOccurrence: occ,
       }
     }
+    const target = anchored[occ - 1]
+    if (target.overlapsActiveDraft === true) {
+      return {
+        ok: false,
+        error: 'ACTIVE_DRAFT_CONFLICT',
+        skippedDraftMatches: 1,
+      }
+    }
     return {
       ok: true,
-      selected: [anchored[occ - 1]],
+      selected: [target],
     }
   }
 
@@ -872,6 +895,14 @@ export function selectPdfMatchCandidates<T extends PdfSelectableCandidate>(
       error: 'AMBIGUOUS_MATCH',
       matchCount: anchored.length,
       candidates,
+    }
+  }
+
+  if (anchored[0].overlapsActiveDraft === true) {
+    return {
+      ok: false,
+      error: 'ACTIVE_DRAFT_CONFLICT',
+      skippedDraftMatches: 1,
     }
   }
 
@@ -941,6 +972,7 @@ type VirtualPdfCandidate =
       readonly sourceText: string
       readonly start: number
       readonly end: number
+      readonly overlapsActiveDraft: boolean
     }
   | {
       readonly kind: 'body'
@@ -950,6 +982,7 @@ type VirtualPdfCandidate =
       readonly sourceText: string
       readonly start: number
       readonly end: number
+      readonly overlapsActiveDraft: boolean
     }
 
 function resolvePdfInsertTargetPage(
@@ -1001,11 +1034,11 @@ export function stepVirtualPdfBatch(
           sourceText: annot.text,
           start: range.start,
           end: range.end,
+          overlapsActiveDraft: false,
         })
       }
     }
 
-    let skippedDraftMatches = 0
     for (let paraIdx = 0; paraIdx < state.bodyParagraphs.length; paraIdx += 1) {
       const paragraph = state.bodyParagraphs[paraIdx]
       blockIndex += 1
@@ -1016,10 +1049,7 @@ export function stepVirtualPdfBatch(
       if (ranges.length === 0) {
         continue
       }
-      if (paragraph.overlapsActiveDraft) {
-        skippedDraftMatches += ranges.length
-        continue
-      }
+      const overlapsActiveDraft = Boolean(paragraph.overlapsActiveDraft)
       for (const range of ranges) {
         rawCandidates.push({
           kind: 'body',
@@ -1029,6 +1059,7 @@ export function stepVirtualPdfBatch(
           sourceText: paragraph.text,
           start: range.start,
           end: range.end,
+          overlapsActiveDraft,
         })
       }
     }
@@ -1037,7 +1068,7 @@ export function stepVirtualPdfBatch(
     const selection = selectPdfMatchCandidates(anchored, {
       all: command.all,
       occurrence: command.occurrence,
-      skippedDraftMatches,
+      skippedDraftMatches: 0,
     })
     if (!selection.ok) {
       return { ok: false, error: selection.error }
