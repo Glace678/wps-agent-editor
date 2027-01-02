@@ -167,6 +167,10 @@ async function main() {
   const { createRoot } = await import('react-dom/client')
   const { desktopApi } = await import('../src/platform')
   const { setAppLanguage } = await import('../src/lib/i18n/runtime')
+  const {
+    OLLAMA_DETECT_NEGATIVE_CACHE_TTL_MS,
+    invalidateOllamaDetectCache,
+  } = await import('../src/lib/ollama-detect-cache')
   const dialogModulePath = '../src/components/agent/AgentConfigDialog'
   const { AgentConfigDialog } = await import(dialogModulePath) as {
     AgentConfigDialog: React.ComponentType<{
@@ -181,6 +185,7 @@ async function main() {
   const origAuthGetAll = desktopApi.providers.auth.getAll
   const origDetectOllama = desktopApi.providers.detectOllama
   const origSetLanguage = desktopApi.app.setLanguage
+  const realDateNow = Date.now
 
   let providerListCalls = 0
   let detectOllamaCalls: Array<string | undefined> = []
@@ -351,8 +356,9 @@ async function main() {
       `typing in name, role, and systemPrompt must trigger 0 re-renders of AgentProviderPicker (got ${renderCounts.AgentProviderPicker ?? 0})`,
     )
 
-    // 4. Edge case: switching away from Ollama and back re-triggers detectOllama,
-    //    and when detectOllama succeeds with models and current.model is empty, it fills the first model.
+    // 4. Shared cache: switching away from Ollama and back or reopening within the 30s positive TTL
+    //    hits the shared ollama-detect-cache (still 1 IPC call); after invalidation it probes again
+    //    and populates the detected models.
     const providerTrigger = jsdomWindow.document.querySelector('[data-testid="agent-provider-select"]') as (Element & { click: () => void }) | null
     assert.ok(providerTrigger, 'provider picker trigger must exist')
 
@@ -368,7 +374,7 @@ async function main() {
     await flushAsync(act)
     assert.equal(detectOllamaCalls.length, 1, 'switching away from Ollama must not call detectOllama')
 
-    // Switch back to ollama with models available now
+    // Switch back to ollama within 30s TTL: must hit shared cache with 0 extra detectOllama IPC calls
     detectOllamaResult = {
       available: true,
       models: ['qwen2.5:7b', 'llama3.2:latest'],
@@ -386,8 +392,34 @@ async function main() {
 
     assert.equal(
       detectOllamaCalls.length,
+      1,
+      'switching away from Ollama and back within positive TTL must reuse shared cache without extra detectOllama IPC',
+    )
+
+    // Reopen dialog within 30s TTL: still hits shared cache (1 IPC call total)
+    await renderDialog(null)
+    await renderDialog({ ...ollamaAgent, id: 'agent-ollama-reopen-cached' })
+    assert.equal(
+      detectOllamaCalls.length,
+      1,
+      'reopening dialog within positive TTL must reuse shared cache without extra detectOllama IPC',
+    )
+
+    // Invalidate shared cache and reopen: must probe again and populate detected models
+    invalidateOllamaDetectCache()
+    await renderDialog(null)
+    await renderDialog({ ...ollamaAgent, id: 'agent-ollama-after-invalidate', model: '' })
+    assert.equal(
+      detectOllamaCalls.length,
       2,
-      'switching away from Ollama and back must allow detectOllama to run again',
+      'reopening dialog after invalidateOllamaDetectCache must trigger a fresh detectOllama probe',
+    )
+    const invalidatedModelSelect = jsdomWindow.document.querySelector('[data-testid="agent-model-select"]') as (Element & { value: string }) | null
+    assert.ok(invalidatedModelSelect, 'fresh probe after invalidation must populate the model select')
+    assert.equal(
+      invalidatedModelSelect.value,
+      'qwen2.5:7b',
+      'fresh probe after invalidation must auto-fill the first detected model when current.model is empty',
     )
 
     // 5. Edge case: changing Ollama endpoint URL triggers detectOllama for the new endpoint
@@ -441,8 +473,67 @@ async function main() {
       'when detectOllama succeeds and current.model is empty, form.model must fall back to the first detected model',
     )
 
+    // 6. Edge case: offline/throwing detectOllama enters the 2s negative cache so rapid reopen
+    //    does not spam IPC, and recovers automatically once the negative TTL expires.
+    let fakeNow = 1_760_000_000_000
+    Date.now = () => fakeNow
+    ollamaApiUrl = 'http://127.0.0.1:11436/v1'
+    invalidateProviderCatalog()
+    invalidateOllamaDetectCache()
+    let offlineShouldThrow = true
+    customDetectOllama = async (baseURL?: string) => {
+      if (offlineShouldThrow) {
+        throw new Error('ECONNREFUSED')
+      }
+      return {
+        available: true,
+        models: ['deepseek-r1:8b'],
+        baseURL: baseURL ?? ollamaApiUrl,
+      }
+    }
+
+    await renderDialog(null)
+    await renderDialog({ ...ollamaAgent, id: 'agent-ollama-offline-1', model: '' })
+    assert.equal(
+      detectOllamaCalls.length,
+      4,
+      'first open on offline endpoint must probe detectOllama once',
+    )
+
+    // Reopen within 2s negative TTL -> must hit negative cache with 0 extra IPC calls
+    fakeNow += OLLAMA_DETECT_NEGATIVE_CACHE_TTL_MS - 500
+    await renderDialog(null)
+    await renderDialog({ ...ollamaAgent, id: 'agent-ollama-offline-2', model: '' })
+    assert.equal(
+      detectOllamaCalls.length,
+      4,
+      'reopening within 2s negative cache TTL after rejected detectOllama must not trigger extra IPC',
+    )
+
+    // Advance past 2s negative TTL and bring Ollama online -> must re-probe and populate model
+    fakeNow += 600
+    offlineShouldThrow = false
+    await renderDialog(null)
+    await renderDialog({ ...ollamaAgent, id: 'agent-ollama-recovered', model: '' })
+    customDetectOllama = null
+    assert.equal(
+      detectOllamaCalls.length,
+      5,
+      'reopening after 2s negative cache TTL expires must re-probe detectOllama',
+    )
+    const recoveredSelect = jsdomWindow.document.querySelector('[data-testid="agent-model-select"]') as (Element & {
+      value: string
+      querySelector: (selector: string) => Element | null
+    }) | null
+    assert.ok(recoveredSelect, 'recovered Ollama models must populate the model select')
+    assert.ok(
+      recoveredSelect.querySelector('option[value="deepseek-r1:8b"]'),
+      'recovered probe must populate the detected Ollama model option',
+    )
+
     console.log('PASS agent config dialog effects and provider picker memoization')
   } finally {
+    Date.now = realDateNow
     await act(async () => {
       root.unmount()
     })
@@ -450,6 +541,7 @@ async function main() {
     desktopApi.providers.auth.getAll = origAuthGetAll
     desktopApi.providers.detectOllama = origDetectOllama
     desktopApi.app.setLanguage = origSetLanguage
+    invalidateOllamaDetectCache()
   }
 }
 

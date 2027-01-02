@@ -11,6 +11,11 @@ import {
   normalizeReasoningForProfile,
   resolveAgentReasoningProfile,
 } from '@/lib/agent-reasoning'
+import {
+  detectOllamaWithCache,
+  getCachedOllamaDetection,
+  type OllamaDetectResult,
+} from '@/lib/ollama-detect-cache'
 import { loadProviderCatalog } from '@/lib/provider-catalog-cache'
 import { localizeAgentDefaults } from '@/lib/i18n/agent-defaults'
 import { useTranslation } from '@/lib/i18n/runtime'
@@ -85,12 +90,25 @@ export function AgentConfigDialog({
           || (authStatus[provider.id]?.configured === true
             && authStatus[provider.id]?.type === 'api'),
       )
-      setProviders(configuredProviders)
+      const ollama = configuredProviders.find(
+        (provider) => provider.id === 'ollama' && provider.models.length === 0,
+      )
+      const cachedOllama = ollama ? getCachedOllamaDetection(ollama.api) : null
+      const initialProviders = cachedOllama?.available && cachedOllama.models.length > 0
+        ? configuredProviders.map((provider) => (
+            provider.id === 'ollama'
+              ? { ...provider, models: cachedOllama.models.map((id) => ({ id, name: id })) }
+              : provider
+          ))
+        : configuredProviders
+      setProviders(initialProviders)
       setForm((current) => {
-        if (!current) return current
-        const isCurrentConfigured = configuredProviders.some((provider) => provider.id === current.providerId)
+        if (!current) {
+          return current
+        }
+        const isCurrentConfigured = initialProviders.some((provider) => provider.id === current.providerId)
         if (isCurrentConfigured) {
-          const selected = configuredProviders.find((provider) => provider.id === current.providerId)
+          const selected = initialProviders.find((provider) => provider.id === current.providerId)
           const nextModel = current.model || selected?.defaultModel || selected?.models[0]?.id || 'default'
           return {
             ...current,
@@ -98,7 +116,7 @@ export function AgentConfigDialog({
             reasoning: normalizeDialogReasoning(selected, nextModel, current.reasoning),
           }
         }
-        const fallback = configuredProviders[0]
+        const fallback = initialProviders[0]
         if (fallback) {
           const nextModel = fallback.defaultModel || fallback.models[0]?.id || 'default'
           return {
@@ -134,30 +152,65 @@ export function AgentConfigDialog({
       probedOllamaApiRef.current = null
       return
     }
-    if (!hasOllamaProvider || ollamaModelCount > 0) return
+    if (!hasOllamaProvider || ollamaModelCount > 0) {
+      return
+    }
     const probeKey = ollamaApi ?? ''
-    if (probedOllamaApiRef.current === probeKey) return
+    if (probedOllamaApiRef.current === probeKey) {
+      return
+    }
     probedOllamaApiRef.current = probeKey
-    let cancelled = false
-    void desktopApi.providers.detectOllama(ollamaApi).then((detected) => {
-      if (cancelled || !detected.available) return
+
+    const applyDetectedOllama = (detected: OllamaDetectResult) => {
+      if (!detected.available || detected.models.length === 0) {
+        return
+      }
       const models = detected.models.map((id) => ({ id, name: id }))
       setProviders((current) => current.map((provider) => (
-        provider.id === 'ollama' ? { ...provider, models } : provider
+        provider.id === 'ollama' && provider.api === ollamaApi
+          ? { ...provider, models }
+          : provider
       )))
-      setForm((current) => current && !current.model
-        ? {
+      setForm((current) => {
+        if (!current || current.providerId !== 'ollama' || current.model) {
+          return current
+        }
+        const nextModel = models[0]?.id || ''
+        return {
           ...current,
-          model: models[0]?.id || '',
+          model: nextModel,
           reasoning: normalizeDialogReasoning(
             ollamaProvider ? { ...ollamaProvider, models } : null,
-            models[0]?.id || '',
+            nextModel,
             current.reasoning,
           ),
         }
-        : current)
-    }).catch(() => {})
-    return () => { cancelled = true }
+      })
+    }
+
+    const cached = getCachedOllamaDetection(ollamaApi)
+    if (cached) {
+      applyDetectedOllama(cached)
+      return
+    }
+
+    let cancelled = false
+    void detectOllamaWithCache(ollamaApi, async () => {
+      try {
+        return await desktopApi.providers.detectOllama(ollamaApi)
+      } catch {
+        // 离线或异常探测落入短负向缓存，避免短时间重复打满 IPC。
+        return { available: false, models: [] }
+      }
+    }).then((detected) => {
+      if (cancelled) {
+        return
+      }
+      applyDetectedOllama(detected)
+    })
+    return () => {
+      cancelled = true
+    }
   }, [agent, form?.providerId, hasOllamaProvider, ollamaApi, ollamaModelCount])
 
   const selectedProvider = useMemo(
