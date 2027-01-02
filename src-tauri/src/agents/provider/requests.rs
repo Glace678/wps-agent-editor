@@ -1330,6 +1330,15 @@ fn is_request_constraint_error(lower: &str) -> bool {
         || lower.contains("thinking block")
         || lower.contains("redacted_thinking")
         || lower.contains("must start with")
+        || lower.contains("unsupported value")
+        || lower.contains("invalid value")
+        || lower.contains("supported values")
+        || lower.contains("valid values")
+        || lower.contains("allowed values")
+        || lower.contains("expected one of")
+        || (!lower.contains("role must be one of")
+            && !mentions_identifier(lower, "role")
+            && lower.contains("must be one of"))
 }
 
 /// Returns `true` when an HTTP 400 message explicitly signals an unsupported or
@@ -1696,6 +1705,154 @@ mod tests {
         let out = body["messages"].as_array().unwrap();
         assert!(out[0]["content"].is_string());
         assert!(out[1]["content"].is_string());
+    }
+
+    #[test]
+    fn enum_value_400_errors_do_not_persist_disable_features_while_preserving_field_and_role_downgrades(
+    ) {
+        let err_400 = |msg: &str| {
+            AppError::new(
+                codes::PROVIDER_HTTP_ERROR,
+                format!("Provider returned HTTP 400 Bad Request: {msg}"),
+            )
+            .with_details(json!({ "status": 400 }))
+        };
+
+        let openai_body = json!({
+            "model": "gpt-5",
+            "reasoning_effort": "none",
+            "messages": [
+                { "role": "developer", "content": "rules" },
+                { "role": "user", "content": "hello" }
+            ]
+        });
+        let openai_xhigh_body = json!({
+            "model": "gpt-5",
+            "reasoning_effort": "xhigh",
+            "messages": [
+                { "role": "user", "content": "hello" }
+            ]
+        });
+        let anthropic_effort_body = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 4096,
+            "output_config": { "effort": "max" },
+            "messages": [{ "role": "user", "content": "hello" }]
+        });
+        let anthropic_adaptive_body = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 4096,
+            "thinking": { "type": "adaptive" },
+            "messages": [{ "role": "user", "content": "hello" }]
+        });
+
+        // OpenAI reasoning_effort enum-value HTTP 400s must not poison the persistent cache.
+        for msg in [
+            "Unsupported value: 'none' is not supported for 'reasoning_effort'. Supported values are: 'low', 'medium', 'high'.",
+            "Invalid value 'none' for reasoning_effort: model does not support this value.",
+            "reasoning_effort: 'none' is not supported; valid values are ['low', 'medium', 'high']",
+            "reasoning_effort: 'none' is not supported; allowed values are low, medium, high",
+            "reasoning_effort: 'none' is not supported; expected one of ['low', 'medium', 'high']",
+            "reasoning_effort: 'none' does not support this level; must be one of ['low', 'medium', 'high']",
+        ] {
+            let rejected = detect_rejected_openai_features(&err_400(msg), &openai_body, 0);
+            assert_eq!(
+                rejected.persistent, 0,
+                "expected no persistent downgrade for OpenAI reasoning_effort='none' error: {msg}"
+            );
+            assert_eq!(rejected.transient, 0);
+        }
+
+        for msg in [
+            "Unsupported value: 'xhigh' is not supported for 'reasoning_effort'. Supported values are: 'low', 'medium', 'high'.",
+            "reasoning_effort: invalid value 'xhigh'; must be one of ['low', 'medium', 'high']",
+        ] {
+            let rejected = detect_rejected_openai_features(&err_400(msg), &openai_xhigh_body, 0);
+            assert_eq!(
+                rejected.persistent, 0,
+                "expected no persistent downgrade for OpenAI reasoning_effort='xhigh' error: {msg}"
+            );
+            assert_eq!(rejected.transient, 0);
+        }
+
+        // Anthropic output_config.effort='max' and thinking.type='adaptive' enum-value 400s
+        // must not persistently disable FEAT_OUTPUT_CONFIG or FEAT_THINKING.
+        for msg in [
+            "output_config.effort: unsupported value 'max' (model does not support max effort)",
+            "output_config.effort: invalid value 'max'; supported values are low, medium, high",
+            "effort: 'max' is not supported; must be one of ['low', 'medium', 'high']",
+        ] {
+            let rejected =
+                detect_rejected_anthropic_features(&err_400(msg), &anthropic_effort_body, 0);
+            assert_eq!(
+                rejected.persistent, 0,
+                "expected no persistent downgrade for Anthropic output_config.effort='max' error: {msg}"
+            );
+            assert_eq!(rejected.transient, 0);
+        }
+
+        for msg in [
+            "thinking.type: unsupported value 'adaptive' (does not support adaptive thinking)",
+            "thinking.type: invalid value 'adaptive'; allowed values are ['enabled', 'disabled']",
+            "thinking.type: 'adaptive' is not supported; expected one of ['enabled', 'disabled']",
+            "thinking.type: 'adaptive' is not supported; must be one of ['enabled', 'disabled']",
+        ] {
+            let rejected =
+                detect_rejected_anthropic_features(&err_400(msg), &anthropic_adaptive_body, 0);
+            assert_eq!(
+                rejected.persistent, 0,
+                "expected no persistent downgrade for Anthropic thinking.type='adaptive' error: {msg}"
+            );
+            assert_eq!(rejected.transient, 0);
+        }
+
+        // Genuine unsupported-field errors must still produce persistent feature downgrades.
+        assert_eq!(
+            detect_rejected_openai_features(
+                &err_400("unsupported field: reasoning_effort"),
+                &openai_body,
+                0
+            ),
+            RejectedFeatures {
+                persistent: FEAT_REASONING_EFFORT,
+                transient: 0,
+            }
+        );
+        assert_eq!(
+            detect_rejected_anthropic_features(
+                &err_400("thinking: Extra inputs are not permitted"),
+                &anthropic_adaptive_body,
+                0
+            ),
+            RejectedFeatures {
+                persistent: FEAT_THINKING,
+                transient: 0,
+            }
+        );
+        assert_eq!(
+            detect_rejected_anthropic_features(
+                &err_400("unsupported parameter: output_config"),
+                &anthropic_effort_body,
+                0
+            ),
+            RejectedFeatures {
+                persistent: FEAT_OUTPUT_CONFIG,
+                transient: 0,
+            }
+        );
+
+        // Developer role rejection using `role must be one of` must still downgrade to system role.
+        assert_eq!(
+            detect_rejected_openai_features(
+                &err_400("messages[0].role: developer role must be one of ['system', 'user', 'assistant']"),
+                &openai_body,
+                0
+            ),
+            RejectedFeatures {
+                persistent: FEAT_DEVELOPER_ROLE,
+                transient: 0,
+            }
+        );
     }
 }
 
