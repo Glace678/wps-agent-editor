@@ -330,36 +330,110 @@ test('RecentFiles, RecentFileDialogs, FileSearch, and FileTree keyboard navigati
   await page.setViewportSize({ width: 1366, height: 820 })
   await page.goto('/')
 
-  // 1. Switch to Recent tab and verify RecentFiles checkbox Space toggles selection without opening the file.
+  // 1. Switch to Recent tab and verify RecentFiles WAI-ARIA grid structure & zero nested interactive controls.
   await page.getByRole('tab').nth(1).click()
-  const firstRow = page.locator('[data-recent-file-index="0"]')
-  await expect(firstRow).toBeVisible()
+  const recentGrid = page.locator('[role="grid"]').first()
+  await expect(recentGrid).toBeVisible()
+  await expect(recentGrid).toHaveAttribute('aria-multiselectable', 'true')
+  await expect(recentGrid).toHaveAttribute('aria-rowcount', '3')
+  await expect(recentGrid).toHaveAttribute('aria-colcount', '3')
+
+  const gridRows = recentGrid.locator('[role="row"]')
+  await expect(gridRows).toHaveCount(3)
+  const firstRow = recentGrid.locator('[data-recent-file-index="0"]')
+  const secondRow = recentGrid.locator('[data-recent-file-index="1"]')
+  const thirdRow = recentGrid.locator('[data-recent-file-index="2"]')
+  await expect(firstRow.locator(':scope > [role="gridcell"]')).toHaveCount(3)
+
+  const nestedInteractiveCount = await recentGrid.evaluate((grid) => {
+    const interactiveSelector = 'button, a[href], input, select, textarea, [role="button"], [role="checkbox"], [role="menuitem"], [role="option"]'
+    const controls = grid.querySelectorAll(interactiveSelector)
+    let nested = 0
+    for (const control of controls) {
+      if (control.querySelector(interactiveSelector)) {
+        nested += 1
+      }
+    }
+    return nested
+  })
+  expect(nestedInteractiveCount).toBe(0)
+
+  // Verify single Tab stop across the entire 3-row grid (defaults to row 0, col 1 open button).
   const firstCheckbox = firstRow.locator('[data-recent-file-select]')
-  await firstCheckbox.focus()
+  const firstOpenBtn = firstRow.locator('[data-recent-file-open]')
+  const firstActionsBtn = firstRow.locator('[data-recent-file-actions]')
+  const secondOpenBtn = secondRow.locator('[data-recent-file-open]')
+  const thirdOpenBtn = thirdRow.locator('[data-recent-file-open]')
+
+  await expect(recentGrid.locator('[tabindex="0"]')).toHaveCount(1)
+  await expect(firstOpenBtn).toHaveAttribute('tabindex', '0')
+  await expect(firstCheckbox).toHaveAttribute('tabindex', '-1')
+  await expect(firstActionsBtn).toHaveAttribute('tabindex', '-1')
+
+  // Pressing Tab once from the active cell must leave the 3-row grid completely.
+  await firstOpenBtn.focus()
+  await page.keyboard.press('Tab')
+  const stillInsideGridAfterTab = await recentGrid.evaluate((grid) => grid.contains(document.activeElement))
+  expect(stillInsideGridAfterTab).toBe(false)
+
+  // 2. Verify 2D roving tabIndex and arrow, Home, and End navigation across rows and columns.
+  await firstOpenBtn.focus()
+  await page.keyboard.press('ArrowLeft')
+  await expect(firstCheckbox).toBeFocused()
+  await expect(firstCheckbox).toHaveAttribute('tabindex', '0')
+  await expect(firstOpenBtn).toHaveAttribute('tabindex', '-1')
+  await expect(recentGrid.locator('[tabindex="0"]')).toHaveCount(1)
+
+  // Clamped at left boundary (col 0).
+  await page.keyboard.press('ArrowLeft')
+  await expect(firstCheckbox).toBeFocused()
+
+  // Checkbox Space toggles selection without opening the file.
   await page.keyboard.press('Space')
   await expect(firstCheckbox).toHaveAttribute('aria-checked', 'true')
   const openedAfterCheckbox = await page.evaluate(() => (window as unknown as { __A11Y_OPENED_FILES__: string[] }).__A11Y_OPENED_FILES__.length)
   expect(openedAfterCheckbox).toBe(0)
 
-  // 2. RecentFiles listbox roving tabIndex and arrow navigation.
-  await firstRow.focus()
-  await expect(firstRow).toHaveAttribute('tabindex', '0')
-  await page.keyboard.press('ArrowDown')
-  const secondRow = page.locator('[data-recent-file-index="1"]')
-  await expect(secondRow).toBeFocused()
-  await expect(secondRow).toHaveAttribute('tabindex', '0')
-  await expect(firstRow).toHaveAttribute('tabindex', '-1')
-  await page.keyboard.press('End')
-  await expect(page.locator('[data-recent-file-index="2"]')).toBeFocused()
-  await page.keyboard.press('Home')
-  await expect(firstRow).toBeFocused()
+  // Move right to open button (col 1) and actions button (col 2), clamped at right boundary.
+  await page.keyboard.press('ArrowRight')
+  await expect(firstOpenBtn).toBeFocused()
+  await page.keyboard.press('ArrowRight')
+  await expect(firstActionsBtn).toBeFocused()
+  await page.keyboard.press('ArrowRight')
+  await expect(firstActionsBtn).toBeFocused()
+  await page.keyboard.press('ArrowLeft')
+  await expect(firstOpenBtn).toBeFocused()
 
-  // 3. Shift+F10 opens RecentFileContextMenu and focuses first menuitem.
+  // Vertical navigation & Home/End stay in the current column.
+  await page.keyboard.press('ArrowDown')
+  await expect(secondOpenBtn).toBeFocused()
+  await expect(secondOpenBtn).toHaveAttribute('tabindex', '0')
+  await expect(firstOpenBtn).toHaveAttribute('tabindex', '-1')
+  await page.keyboard.press('Space')
+  await expect(secondRow.locator('[data-recent-file-select]')).toHaveAttribute('aria-checked', 'true')
+  const openedAfterRowSpace = await page.evaluate(() => (window as unknown as { __A11Y_OPENED_FILES__: string[] }).__A11Y_OPENED_FILES__.length)
+  expect(openedAfterRowSpace).toBe(0)
+
+  await page.keyboard.press('ArrowUp')
+  await expect(firstOpenBtn).toBeFocused()
+  await page.keyboard.press('End')
+  await expect(thirdOpenBtn).toBeFocused()
+  await page.keyboard.press('Home')
+  await expect(firstOpenBtn).toBeFocused()
+
+  // 3. Shift+F10 opens RecentFileContextMenu, focuses first menuitem, and Escape restores focus to trigger cell.
   await page.keyboard.press('Shift+F10')
   const contextMenu = page.getByTestId('recent-file-context-menu')
   await expect(contextMenu).toBeVisible()
   const focusedRole = await page.evaluate(() => document.activeElement?.getAttribute('role'))
   expect(focusedRole).toBe('menuitem')
+  await page.keyboard.press('Escape')
+  await expect(contextMenu).toBeHidden()
+  await expect(firstOpenBtn).toBeFocused()
+
+  // Re-open menu via Shift+F10 for step 4 (RenameDialog).
+  await page.keyboard.press('Shift+F10')
+  await expect(contextMenu).toBeVisible()
 
   // 4. Open RenameDialog via keyboard from context menu, verify accessible name and role="alert".
   await page.getByTestId('recent-menu-rename').focus()
