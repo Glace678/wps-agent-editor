@@ -14,12 +14,15 @@ import {
   execFunctionGroup,
   execfunction,
   filterPatch,
+  getDropdownList,
   getSheetIndex,
   getcellrange,
+  goToLink,
   groupValuesRefresh,
   rewriteFormulaSheetNames,
   setCellValue,
   setFormulaCellInfoMap,
+  validateCellData,
   type Cell,
   type CellMatrix,
   type Context,
@@ -717,6 +720,280 @@ async function testCseArrayAndConditionalFormatOnSheetRename(): Promise<void> {
     130000,
     'Summary!B4 must recalculate and invalidate cached value when referenced sheet is deleted',
   )
+
+  // Conditional formatting on Q1_Renamed must also invalidate references to deleted Q2_Renamed
+  const cfAfterDelete = q1Sheet.luckysheet_conditionformat_save as unknown as CfRuleShape[]
+  const exprRuleAfterDelete = cfAfterDelete.find((r) => r.conditionName === 'formula')
+  const cellIsRuleAfterDelete = cfAfterDelete.find((r) => r.conditionName === 'greaterThan')
+  assert.equal(exprRuleAfterDelete?.conditionValue?.[0], 'B2>#REF!')
+  assert.equal(cellIsRuleAfterDelete?.conditionValue?.[0], '100')
+  assert.deepEqual(cfAfterDelete[0]._xlsxCfvo, [
+    { type: 'formula', value: '#REF!' },
+    { type: 'formula', value: '=#REF!' },
+    { type: 'num', value: 100 },
+  ])
+}
+
+async function testDataVerificationAndHyperlinkSheetSync(): Promise<void> {
+  type DvEntry = {
+    type: string
+    type2?: string
+    value1?: string
+    value2?: string
+    listFormula?: boolean
+    allowBlank?: boolean
+    prohibitInput?: boolean
+  }
+  type LinkEntry = {
+    linkType: string
+    linkAddress: string
+    linkTooltip?: string
+  }
+
+  const wb = new ExcelJS.Workbook()
+  const wsMain = wb.addWorksheet('Main')
+  wsMain.getCell('A1').value = 'Alpha'
+  wsMain.getCell('A2').value = 'Beta'
+  wsMain.getCell('B1').value = 25
+  wsMain.getCell('C1').value = 20
+  wsMain.getCell('D1').value = 'Bar'
+  wsMain.getCell('E1').value = 'Keep1'
+  wsMain.getCell('F1').value = 1
+  wsMain.getCell('G1').value = 'GoCell'
+  wsMain.getCell('G2').value = 'GoSheet'
+  wsMain.getCell('G3').value = 'GoWeb'
+  wsMain.getCell('G4').value = 'GoOther'
+
+  const mainDataValidations = (wsMain as unknown as {
+    dataValidations: { add: (address: string, validation: ExcelJS.DataValidation) => void }
+  }).dataValidations
+  mainDataValidations.add('A1:A2', {
+    type: 'list',
+    allowBlank: true,
+    formulae: ['Source!$A$1:$A$3'],
+  })
+  mainDataValidations.add('B1', {
+    type: 'whole',
+    operator: 'between',
+    allowBlank: true,
+    formulae: ['Source!$B$1', 'Source!$B$2'],
+  })
+  mainDataValidations.add('C1', {
+    type: 'custom',
+    allowBlank: true,
+    formulae: ['C1>Source!$B$1'],
+  })
+  mainDataValidations.add('D1', {
+    type: 'list',
+    allowBlank: true,
+    formulae: ['"Source!foo,Bar"'],
+  })
+  mainDataValidations.add('E1', {
+    type: 'list',
+    allowBlank: true,
+    formulae: ['Source2!$A$1:$A$2'],
+  })
+  mainDataValidations.add('F1', {
+    type: 'custom',
+    allowBlank: true,
+    formulae: ["F1>'[1]Source'!$A$1"],
+  })
+
+  const wsSource = wb.addWorksheet('Source')
+  wsSource.getCell('A1').value = 'Alpha'
+  wsSource.getCell('A2').value = 'Beta'
+  wsSource.getCell('A3').value = 'Gamma'
+  wsSource.getCell('B1').value = 10
+  wsSource.getCell('B2').value = 50
+
+  const wsSource2 = wb.addWorksheet('Source2')
+  wsSource2.getCell('A1').value = 'Keep1'
+  wsSource2.getCell('A2').value = 'Keep2'
+
+  const fixtureBuf = asArrayBuffer(await wb.xlsx.writeBuffer())
+  const imported = await xlsxBufferToSheetsWithMetadata(fixtureBuf)
+  const importedMainDv = imported.sheets[0].dataVerification as Record<string, DvEntry>
+  assert.ok(importedMainDv, 'Main must have imported dataVerification')
+  assert.equal(importedMainDv['0_0'], importedMainDv['1_0'], 'Imported A1:A2 must share one frozen rule object')
+  assert.ok(Object.isFrozen(importedMainDv['0_0']), 'Imported rule object must be frozen')
+  assert.equal(importedMainDv['0_3']?.listFormula, false, 'Literal dropdown must have listFormula: false')
+
+  // Mount without losing frozen shared object identity on dataVerification
+  const ctx = mountWorkbook(imported.sheets)
+  const mainSheet = ctx.luckysheetfile[0]
+  const sourceSheet = ctx.luckysheetfile[1]
+  mainSheet.dataVerification = { ...importedMainDv } as Sheet['dataVerification']
+  mainSheet.hyperlink = {
+    '0_6': { linkType: 'cellrange', linkAddress: 'Source!B2' },
+    '1_6': { linkType: 'sheet', linkAddress: 'Source' },
+    '2_6': { linkType: 'webpage', linkAddress: 'https://example.com/#!Source!A1' },
+    '3_6': { linkType: 'cellrange', linkAddress: 'Source2!A1' },
+  } as Sheet['hyperlink']
+  ctx.visibledatarow = Array.from({ length: 20 }, (_, i) => (i + 1) * 20)
+  ctx.visibledatacolumn = Array.from({ length: 10 }, (_, i) => (i + 1) * 80)
+
+  // 1. Rename Source -> "Renamed Target" (space) via editSheetName
+  ctx.currentSheetId = sourceSheet.id!
+  editSheetName(ctx, makeEditable('Source', 'Renamed Target'))
+  assert.equal(sourceSheet.name, 'Renamed Target')
+
+  const dvAfterRename1 = mainSheet.dataVerification as Record<string, DvEntry>
+  assert.equal(dvAfterRename1['0_0'], dvAfterRename1['1_0'], 'Shared DV rule identity must be preserved across cells')
+  assert.ok(Object.isFrozen(dvAfterRename1['0_0']), 'Rewritten DV rule must remain frozen')
+  assert.equal(dvAfterRename1['0_0'].value1, "'Renamed Target'!$A$1:$A$3")
+  assert.deepEqual(getDropdownList(ctx, dvAfterRename1['0_0'].value1!), ['Alpha', 'Beta', 'Gamma'])
+  assert.equal(validateCellData(ctx, dvAfterRename1['0_0'], 'Beta'), true)
+  assert.equal(validateCellData(ctx, dvAfterRename1['0_0'], 'Invalid'), false)
+  assert.equal(dvAfterRename1['0_1'].value1, "'Renamed Target'!$B$1")
+  assert.equal(dvAfterRename1['0_1'].value2, "'Renamed Target'!$B$2")
+  assert.equal(dvAfterRename1['0_2'].value1, "C1>'Renamed Target'!$B$1")
+  // Guardrails untouched
+  assert.equal(dvAfterRename1['0_3'].value1, 'Source!foo,Bar')
+  assert.equal(dvAfterRename1['0_3'].listFormula, false)
+  assert.equal(dvAfterRename1['0_4'].value1, 'Source2!$A$1:$A$2')
+  assert.equal(dvAfterRename1['0_5'].value1, "F1>'[1]Source'!$A$1")
+
+  const linksAfterRename1 = mainSheet.hyperlink as Record<string, LinkEntry>
+  assert.equal(linksAfterRename1['0_6'].linkAddress, "'Renamed Target'!B2")
+  assert.equal(linksAfterRename1['1_6'].linkAddress, 'Renamed Target')
+  assert.equal(linksAfterRename1['2_6'].linkAddress, 'https://example.com/#!Source!A1')
+  assert.equal(linksAfterRename1['3_6'].linkAddress, 'Source2!A1')
+
+  // 2. Rename "Renamed Target" -> "O'Brien's Sheet" (apostrophe + space) via api.setSheetName
+  api.setSheetName(ctx, "O'Brien's Sheet", { id: sourceSheet.id })
+  assert.equal(sourceSheet.name, "O'Brien's Sheet")
+
+  const dvAfterRename2 = mainSheet.dataVerification as Record<string, DvEntry>
+  assert.equal(dvAfterRename2['0_0'], dvAfterRename2['1_0'])
+  assert.ok(Object.isFrozen(dvAfterRename2['0_0']))
+  assert.equal(dvAfterRename2['0_0'].value1, "'O''Brien''s Sheet'!$A$1:$A$3")
+  assert.deepEqual(getDropdownList(ctx, dvAfterRename2['0_0'].value1!), ['Alpha', 'Beta', 'Gamma'])
+  assert.equal(dvAfterRename2['0_1'].value1, "'O''Brien''s Sheet'!$B$1")
+  assert.equal(dvAfterRename2['0_1'].value2, "'O''Brien''s Sheet'!$B$2")
+  assert.equal(dvAfterRename2['0_2'].value1, "C1>'O''Brien''s Sheet'!$B$1")
+
+  const linksAfterRename2 = mainSheet.hyperlink as Record<string, LinkEntry>
+  assert.equal(linksAfterRename2['0_6'].linkAddress, "'O''Brien''s Sheet'!B2")
+  assert.equal(linksAfterRename2['1_6'].linkAddress, "O'Brien's Sheet")
+  assert.equal(linksAfterRename2['2_6'].linkAddress, 'https://example.com/#!Source!A1')
+
+  // Runtime goToLink jumps to renamed sheet for both cellrange and sheet links
+  const scrollX = { scrollLeft: 0 } as unknown as HTMLDivElement
+  const scrollY = { scrollLeft: 0 } as unknown as HTMLDivElement
+  ctx.currentSheetId = mainSheet.id!
+  goToLink(ctx, 0, 6, linksAfterRename2['0_6'].linkType, linksAfterRename2['0_6'].linkAddress, scrollX, scrollY)
+  assert.equal(ctx.currentSheetId, sourceSheet.id, 'cellrange goToLink must navigate to renamed sheet')
+  ctx.currentSheetId = mainSheet.id!
+  goToLink(ctx, 1, 6, linksAfterRename2['1_6'].linkType, linksAfterRename2['1_6'].linkAddress, scrollX, scrollY)
+  assert.equal(ctx.currentSheetId, sourceSheet.id, 'sheet goToLink must navigate to renamed sheet')
+
+  // 3. Save & reopen XLSX round-trip preserves rewritten DV & hyperlinks
+  const exportedBuf = await sheetsToXlsxBuffer(ctx.luckysheetfile, {
+    workbookMetadata: imported.workbookMetadata,
+  })
+  const reopened = await xlsxBufferToSheetsWithMetadata(exportedBuf)
+  const reopenedMain = reopened.sheets[0]
+  const reopenedDv = reopenedMain.dataVerification as Record<string, DvEntry>
+  assert.equal(reopenedDv['0_0'].value1, "'O''Brien''s Sheet'!$A$1:$A$3")
+  assert.equal(reopenedDv['0_1'].value1, "'O''Brien''s Sheet'!$B$1")
+  assert.equal(reopenedDv['0_1'].value2, "'O''Brien''s Sheet'!$B$2")
+  assert.equal(reopenedDv['0_2'].value1, "C1>'O''Brien''s Sheet'!$B$1")
+  assert.equal(reopenedDv['0_3'].value1, 'Source!foo,Bar')
+  assert.equal(reopenedDv['0_3'].listFormula, false)
+  const reopenedLinks = reopenedMain.hyperlink as Record<string, LinkEntry>
+  assert.equal(reopenedLinks['0_6']?.linkAddress, "'O''Brien''s Sheet'!B2")
+  assert.equal(reopenedLinks['1_6']?.linkAddress, "'O''Brien''s Sheet'!A1")
+  assert.equal(reopenedLinks['2_6']?.linkAddress, 'https://example.com/#!Source!A1')
+
+  // 4. Delete "O'Brien's Sheet" -> invalidate DV and hyperlinks; recreating same-name sheet must not hijack
+  deleteSheet(ctx, sourceSheet.id!)
+  const dvAfterDelete = mainSheet.dataVerification as Record<string, DvEntry>
+  assert.equal(dvAfterDelete['0_0'], dvAfterDelete['1_0'])
+  assert.ok(Object.isFrozen(dvAfterDelete['0_0']))
+  assert.equal(dvAfterDelete['0_0'].value1, '#REF!')
+  assert.equal(dvAfterDelete['0_1'].value1, '#REF!')
+  assert.equal(dvAfterDelete['0_1'].value2, '#REF!')
+  assert.equal(dvAfterDelete['0_2'].value1, 'C1>#REF!')
+  assert.equal(dvAfterDelete['0_3'].value1, 'Source!foo,Bar', 'Literal dropdown must survive sheet deletion')
+  assert.equal(dvAfterDelete['0_4'].value1, 'Source2!$A$1:$A$2', 'Unrelated sheet DV must survive deletion')
+
+  const linksAfterDelete = mainSheet.hyperlink as Record<string, LinkEntry>
+  assert.equal(linksAfterDelete['0_6'].linkAddress, '#REF!')
+  assert.equal(linksAfterDelete['1_6'].linkAddress, '')
+  assert.equal(linksAfterDelete['2_6'].linkAddress, 'https://example.com/#!Source!A1')
+  assert.equal(linksAfterDelete['3_6'].linkAddress, 'Source2!A1')
+
+  // Recreate a new sheet with the deleted name; stale rules & links must NOT bind to it
+  const recreatedSheet: Sheet = {
+    id: 'sheet-recreated',
+    name: "O'Brien's Sheet",
+    order: ctx.luckysheetfile.length,
+    celldata: [{ r: 0, c: 0, v: makeCell('Hijacked') }],
+  }
+  hydrateSheetMatrix(recreatedSheet)
+  ctx.luckysheetfile.push(recreatedSheet)
+  assert.equal(
+    getDropdownList(ctx, dvAfterDelete['0_0'].value1!).includes('Hijacked'),
+    false,
+    'Deleted DV must not silently bind to newly created same-name sheet',
+  )
+  assert.equal(validateCellData(ctx, dvAfterDelete['0_0'], 'Hijacked'), false)
+
+  ctx.currentSheetId = mainSheet.id!
+  goToLink(ctx, 0, 6, linksAfterDelete['0_6'].linkType, linksAfterDelete['0_6'].linkAddress, scrollX, scrollY)
+  assert.equal(ctx.currentSheetId, mainSheet.id, 'Invalidated cellrange link must not jump to recreated sheet')
+  goToLink(ctx, 1, 6, linksAfterDelete['1_6'].linkType, linksAfterDelete['1_6'].linkAddress, scrollX, scrollY)
+  assert.equal(ctx.currentSheetId, mainSheet.id, 'Cleared sheet link must not jump to recreated sheet')
+
+  // 5. Undo/redo consistency with Immer produceWithPatches on frozen DV & hyperlinks
+  enablePatches()
+  const undoCtx = mountWorkbook(imported.sheets)
+  undoCtx.luckysheetfile[0].dataVerification = { ...importedMainDv } as Sheet['dataVerification']
+  undoCtx.luckysheetfile[0].hyperlink = {
+    '0_6': { linkType: 'cellrange', linkAddress: 'Source!B2' },
+    '1_6': { linkType: 'sheet', linkAddress: 'Source' },
+  } as Sheet['hyperlink']
+  undoCtx.currentSheetId = undoCtx.luckysheetfile[1].id!
+
+  const [renamedUndoCtx, rawPatches, rawInversePatches] = produceWithPatches(undoCtx, (draftCtx) => {
+    editSheetName(draftCtx, makeEditable('Source', 'Undo Target'))
+  })
+  assert.equal(
+    (renamedUndoCtx.luckysheetfile[0].dataVerification as Record<string, DvEntry>)['0_0'].value1,
+    "'Undo Target'!$A$1:$A$3",
+  )
+  assert.equal(
+    (renamedUndoCtx.luckysheetfile[0].hyperlink as Record<string, LinkEntry>)['0_6'].linkAddress,
+    "'Undo Target'!B2",
+  )
+  assert.equal(
+    (renamedUndoCtx.luckysheetfile[0].hyperlink as Record<string, LinkEntry>)['1_6'].linkAddress,
+    'Undo Target',
+  )
+
+  const undoneCtx = applyPatches(renamedUndoCtx, filterPatch(rawInversePatches))
+  assert.equal(
+    (undoneCtx.luckysheetfile[0].dataVerification as Record<string, DvEntry>)['0_0'].value1,
+    'Source!$A$1:$A$3',
+  )
+  assert.equal(
+    (undoneCtx.luckysheetfile[0].hyperlink as Record<string, LinkEntry>)['0_6'].linkAddress,
+    'Source!B2',
+  )
+  assert.equal(
+    (undoneCtx.luckysheetfile[0].hyperlink as Record<string, LinkEntry>)['1_6'].linkAddress,
+    'Source',
+  )
+
+  const redoneCtx = applyPatches(undoneCtx, filterPatch(rawPatches))
+  assert.equal(
+    (redoneCtx.luckysheetfile[0].dataVerification as Record<string, DvEntry>)['0_0'].value1,
+    "'Undo Target'!$A$1:$A$3",
+  )
+  assert.equal(
+    (redoneCtx.luckysheetfile[0].hyperlink as Record<string, LinkEntry>)['0_6'].linkAddress,
+    "'Undo Target'!B2",
+  )
 }
 
 async function run(): Promise<void> {
@@ -769,11 +1046,12 @@ async function run(): Promise<void> {
   api.setSheetName(apiCtx, "O'Brien", { id: 'sheet-my-data' })
   assertSummaryAfterPrimaryRenames(apiCtx)
 
-  // 3. Probe P3 (undo/redo cache rebuild), Probe P5 (3D refs), Probe P4 (copySheet), and CSE/CF sheet rename
+  // 3. Probe P3 (undo/redo cache rebuild), Probe P5 (3D refs), Probe P4 (copySheet), CSE/CF, and DV/hyperlink sync
   runProbeP3UndoRedoFormulaCache()
   await runProbeP5ThreeDSheetRefs()
   await testCopySheetCalcChainAndLocalDefinedNames()
   await testCseArrayAndConditionalFormatOnSheetRename()
+  await testDataVerificationAndHyperlinkSheetSync()
 
   // 4. Verify both ESM and CJS @fortune-sheet/core and @fortune-sheet/react bundles contain the patched helpers
   for (const distFile of ['index.esm.js', 'index.js']) {
@@ -786,6 +1064,8 @@ async function run(): Promise<void> {
     assert.ok(source.includes('function renameSheetReferences(ctx, oldName, newName)'), `${distFile} must include renameSheetReferences`)
     assert.ok(source.includes('function syncCseArrayFormula(cell, rewriteFn)'), `${distFile} must include syncCseArrayFormula`)
     assert.ok(source.includes('function rewriteSheetConditionalFormatReferences(ctx, rewriteFn)'), `${distFile} must include rewriteSheetConditionalFormatReferences`)
+    assert.ok(source.includes('function rewriteSheetDataVerificationReferences(ctx, rewriteFn)'), `${distFile} must include rewriteSheetDataVerificationReferences`)
+    assert.ok(source.includes('function rewriteSheetHyperlinkReferences(ctx, oldName, newName, isDelete)'), `${distFile} must include rewriteSheetHyperlinkReferences`)
     assert.ok(source.includes('skipRecalcForCseArray: true'), `${distFile} must pass skipRecalcForCseArray in renameSheetReferences`)
     assert.ok(source.includes('delete sheetData.__waeWorkbookMetadata;'), `${distFile} must strip __waeWorkbookMetadata in copySheet`)
     assert.ok(source.includes('sheetData.__copiedFromSheetId = sourceSheet.__copiedFromSheetId || sheetId;'), `${distFile} must record __copiedFromSheetId in copySheet`)
