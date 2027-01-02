@@ -168,7 +168,7 @@ export function resolvePdfScrollTop(
   const pageIndex = Math.min(Math.max(Math.round(anchor.pageIndex), 0), bands.length - 1)
   const band = bands[pageIndex]
   const rawTop = anchor.align === 'top'
-    ? band.top - PAGE_GAP
+    ? band.top - PAGE_GAP + clampUnit(anchor.offsetRatio) * band.height
     : band.top + clampUnit(anchor.offsetRatio) * band.height - clientHeight / 2
 
   const lastRow = rowBoundsAt(bands, bands.length - 1)

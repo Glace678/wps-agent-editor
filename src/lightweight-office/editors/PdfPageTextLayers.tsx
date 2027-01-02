@@ -16,6 +16,7 @@ export function PdfSelectableTextLayer({
   canonicalHeight,
   textEntryVisible,
   documentSelected = false,
+  cursorOverride,
 }: {
   pageIndex: number
   lines: PdfTextLine[]
@@ -26,6 +27,7 @@ export function PdfSelectableTextLayer({
   canonicalHeight: number
   textEntryVisible: InViewport
   documentSelected?: boolean
+  cursorOverride?: React.CSSProperties['cursor']
 }) {
   const interactive = (!editMode && canCopy) || allowSelection
   const verticalFontRefWidth = canonicalWidth ?? canonicalHeight
@@ -36,7 +38,7 @@ export function PdfSelectableTextLayer({
       data-pdf-document-selected={documentSelected && canCopy ? 'true' : undefined}
       style={{
         pointerEvents: interactive ? 'auto' : 'none',
-        cursor: interactive ? 'text' : 'default',
+        cursor: cursorOverride ?? (interactive ? 'text' : 'default'),
         userSelect: canCopy ? undefined : 'none',
       }}
       onCopy={(event) => {

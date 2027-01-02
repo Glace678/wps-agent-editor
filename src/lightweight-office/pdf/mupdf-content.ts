@@ -1504,10 +1504,97 @@ export function extractPages(
   }
 }
 
+function parseMuPdfLinkUriY(uri: string): number | undefined {
+  const hashIndex = uri.indexOf('#')
+  const fragment = hashIndex >= 0 ? uri.slice(hashIndex + 1) : uri
+  if (!fragment) return undefined
+  for (const part of fragment.split('&')) {
+    const eqIndex = part.indexOf('=')
+    if (eqIndex <= 0) continue
+    const key = part.slice(0, eqIndex).toLowerCase()
+    const rawValue = part.slice(eqIndex + 1)
+    if (key === 'zoom') {
+      const fields = rawValue.split(',')
+      if (fields.length >= 3) {
+        const y = Number(fields[2])
+        if (Number.isFinite(y)) return y
+      }
+    } else if (key === 'view') {
+      const fields = rawValue.split(',')
+      const mode = fields[0]?.toLowerCase()
+      if ((mode === 'fith' || mode === 'fitbh') && fields.length >= 2) {
+        const y = Number(fields[1])
+        if (Number.isFinite(y)) return y
+      }
+    } else if (key === 'viewrect') {
+      const fields = rawValue.split(',')
+      if (fields.length >= 2) {
+        const y = Number(fields[1])
+        if (Number.isFinite(y)) return y
+      }
+    }
+  }
+  return undefined
+}
+
+function getCachedPageBounds(
+  document: InstanceType<typeof mupdf.PDFDocument>,
+  pageIndex: number,
+  cache: Map<number, [number, number, number, number] | null>,
+): [number, number, number, number] | null {
+  if (cache.has(pageIndex)) {
+    return cache.get(pageIndex) ?? null
+  }
+  let targetPage: InstanceType<typeof mupdf.PDFPage> | undefined
+  try {
+    targetPage = document.loadPage(pageIndex)
+    const bounds = pageBounds(targetPage)
+    cache.set(pageIndex, bounds)
+    return bounds
+  } catch {
+    cache.set(pageIndex, null)
+    return null
+  } finally {
+    destroyObject(targetPage)
+  }
+}
+
+function resolveNormalizedDestY(
+  document: InstanceType<typeof mupdf.PDFDocument>,
+  linkOrUri: string | InstanceType<typeof mupdf.Link>,
+  fallbackUri: string | undefined,
+  targetPageIndex: number,
+  pageBoundsCache: Map<number, [number, number, number, number] | null>,
+): number | undefined {
+  let rawY: number | undefined
+  try {
+    if (typeof document.resolveLinkDestination === 'function') {
+      const dest = document.resolveLinkDestination(linkOrUri)
+      if (dest && typeof dest.y === 'number' && Number.isFinite(dest.y)) {
+        rawY = dest.y
+      }
+    }
+  } catch {
+    // Fall back to parsing the MuPDF URI fragment below.
+  }
+  if (rawY === undefined && typeof fallbackUri === 'string' && fallbackUri.length > 0) {
+    rawY = parseMuPdfLinkUriY(fallbackUri)
+  }
+  if (rawY === undefined || !Number.isFinite(rawY)) return undefined
+  const bounds = getCachedPageBounds(document, targetPageIndex, pageBoundsCache)
+  if (!bounds) return undefined
+  const pageHeight = bounds[3] - bounds[1]
+  if (!Number.isFinite(pageHeight) || pageHeight <= 0) return undefined
+  const normalized = (rawY - bounds[1]) / pageHeight
+  if (!Number.isFinite(normalized)) return undefined
+  return Math.min(1, Math.max(0, normalized))
+}
+
 export function loadOutline(state: OpenDocumentState): PdfOutlineItem[] {
   const raw = state.document.loadOutline() as RawMuPdfOutlineItem[] | null
   if (!Array.isArray(raw) || raw.length === 0) return []
   const pageCount = state.document.countPages()
+  const pageBoundsCache = new Map<number, [number, number, number, number] | null>()
   let visitedNodes = 0
 
   const convert = (items: RawMuPdfOutlineItem[], depth: number): PdfOutlineItem[] => {
@@ -1518,6 +1605,11 @@ export function loadOutline(state: OpenDocumentState): PdfOutlineItem[] {
       if (!item || typeof item !== 'object') continue
       visitedNodes += 1
       const title = typeof item.title === 'string' ? item.title.trim() : ''
+      const internalUri = typeof item.uri === 'string'
+        && item.uri.length > 0
+        && !EXTERNAL_URI_SCHEME_RE.test(item.uri)
+        ? item.uri
+        : undefined
       let pageIndex: number | null = null
       if (
         typeof item.page === 'number'
@@ -1526,13 +1618,9 @@ export function loadOutline(state: OpenDocumentState): PdfOutlineItem[] {
         && item.page < pageCount
       ) {
         pageIndex = item.page
-      } else if (
-        typeof item.uri === 'string'
-        && item.uri.length > 0
-        && !EXTERNAL_URI_SCHEME_RE.test(item.uri)
-      ) {
+      } else if (internalUri) {
         try {
-          const resolved = state.document.resolveLink(item.uri)
+          const resolved = state.document.resolveLink(internalUri)
           if (Number.isInteger(resolved) && resolved >= 0 && resolved < pageCount) {
             pageIndex = resolved
           }
@@ -1540,6 +1628,9 @@ export function loadOutline(state: OpenDocumentState): PdfOutlineItem[] {
           // Ignore unresolvable outline destinations so sibling bookmarks still load.
         }
       }
+      const destY = pageIndex !== null && internalUri
+        ? resolveNormalizedDestY(state.document, internalUri, internalUri, pageIndex, pageBoundsCache)
+        : undefined
       const children = Array.isArray(item.down) && item.down.length > 0
         ? convert(item.down, depth + 1)
         : []
@@ -1547,6 +1638,7 @@ export function loadOutline(state: OpenDocumentState): PdfOutlineItem[] {
       out.push({
         title,
         pageIndex,
+        ...(destY !== undefined ? { destY } : {}),
         ...(typeof item.open === 'boolean' ? { open: item.open } : {}),
         children,
       })
@@ -1564,6 +1656,12 @@ export function loadPageLinks(state: OpenDocumentState, pageIndex: number): PdfP
   }
   const page = state.document.loadPage(pageIndex)
   try {
+    const pageBoundsCache = new Map<number, [number, number, number, number] | null>()
+    try {
+      pageBoundsCache.set(pageIndex, pageBounds(page))
+    } catch {
+      // Ignore invalid CropBox here; normalizeRect below handles bounds per link.
+    }
     const links = page.getLinks()
     try {
       const results: PdfPageLink[] = []
@@ -1584,7 +1682,13 @@ export function loadPageLinks(state: OpenDocumentState, pageIndex: number): PdfP
         try {
           const targetPage = state.document.resolveLink(link)
           if (Number.isInteger(targetPage) && targetPage >= 0 && targetPage < pageCount) {
-            results.push({ kind: 'internal', rect, pageIndex: targetPage })
+            const destY = resolveNormalizedDestY(state.document, link, uri, targetPage, pageBoundsCache)
+            results.push({
+              kind: 'internal',
+              rect,
+              pageIndex: targetPage,
+              ...(destY !== undefined ? { destY } : {}),
+            })
           }
         } catch {
           // Ignore unresolvable internal link targets.

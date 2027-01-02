@@ -120,22 +120,40 @@ function testUrlAndProtocolValidation(): void {
     {
       title: 'Chapter 1',
       pageIndex: 0,
+      destY: 0,
       open: true,
-      children: [{ title: 'Section 1.1', pageIndex: 1, children: [] }],
+      children: [{ title: 'Section 1.1', pageIndex: 1, destY: 0.62, children: [] }],
     },
     { title: 'Group', pageIndex: null, children: [] },
   ]
   assert.equal(validPdfResult('loadOutline', sampleOutline), true)
   assert.equal(validPdfResult('loadOutline', [{ title: 'Bad', pageIndex: -1, children: [] }]), false)
   assert.equal(validPdfResult('loadOutline', [{ title: 123, pageIndex: 0, children: [] }]), false)
+  assert.equal(validPdfResult('loadOutline', [{ title: 'BadDestYLow', pageIndex: 0, destY: -0.1, children: [] }]), false)
+  assert.equal(validPdfResult('loadOutline', [{ title: 'BadDestYHigh', pageIndex: 0, destY: 1.05, children: [] }]), false)
+  assert.equal(validPdfResult('loadOutline', [{ title: 'BadDestYNaN', pageIndex: 0, destY: Number.NaN, children: [] }]), false)
 
   // validPdfResult for loadPageLinks.
   const validLinks: PdfPageLink[] = [
-    { kind: 'internal', rect: { x: 0.1, y: 0.2, width: 0.3, height: 0.05 }, pageIndex: 2 },
+    { kind: 'internal', rect: { x: 0.1, y: 0.2, width: 0.3, height: 0.05 }, pageIndex: 2, destY: 0.62 },
     { kind: 'external', rect: { x: 0.1, y: 0.3, width: 0.4, height: 0.05 }, url: 'https://example.com/spec' },
     { kind: 'external', rect: { x: 0.1, y: 0.4, width: 0.4, height: 0.05 }, url: 'mailto:docs@example.com' },
   ]
   assert.equal(validPdfResult('loadPageLinks', validLinks), true)
+  assert.equal(
+    validPdfResult('loadPageLinks', [
+      { kind: 'internal', rect: { x: 0.1, y: 0.2, width: 0.2, height: 0.05 }, pageIndex: 1, destY: 1.2 },
+    ]),
+    false,
+    'validPdfResult must reject out-of-range destY on internal links',
+  )
+  assert.equal(
+    validPdfResult('loadPageLinks', [
+      { kind: 'internal', rect: { x: 0.1, y: 0.2, width: 0.2, height: 0.05 }, pageIndex: 1, destY: -0.01 },
+    ]),
+    false,
+    'validPdfResult must reject negative destY on internal links',
+  )
   assert.equal(
     validPdfResult('loadPageLinks', [
       { kind: 'external', rect: { x: 0.1, y: 0.2, width: 0.2, height: 0.05 }, url: 'javascript:alert(1)' },
@@ -197,6 +215,72 @@ async function testMuPdfOutlineAndLinksIntegration(): Promise<void> {
 
     // Out-of-range page index throws invalid-page.
     assert.throws(() => loadPageLinks(state, 99), /out of range/i)
+  } finally {
+    state.document.destroy()
+  }
+}
+
+async function testMuPdfDestYExtraction(): Promise<void> {
+  await initializeMuPdf()
+  // Page height = 792pt.
+  // PDF /XYZ 0 300 null -> MuPDF top-down y = 792 - 300 = 492 -> #page=2&zoom=nan,0,492 -> destY = 492 / 792
+  // PDF /FitH 200 -> MuPDF top-down y = 792 - 200 = 592 -> #page=2&view=FitH,592 -> destY = 592 / 792
+  // PDF /Fit -> no vertical coordinate -> destY omitted
+  const objects: string[] = [
+    '<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [5 0 R 6 0 R 7 0 R] >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>',
+    '<< /Type /Annot /Subtype /Link /Rect [40 700 220 740] /Dest [4 0 R /XYZ 0 300 null] >>',
+    '<< /Type /Annot /Subtype /Link /Rect [40 640 220 680] /Dest [4 0 R /FitH 200] >>',
+    '<< /Type /Annot /Subtype /Link /Rect [40 580 220 620] /Dest [4 0 R /Fit] >>',
+    '<< /Type /Outlines /First 9 0 R /Last 11 0 R /Count 3 >>',
+    '<< /Title (Section XYZ 492) /Parent 8 0 R /Next 10 0 R /Dest [4 0 R /XYZ 0 300 null] >>',
+    '<< /Title (Section FitH 592) /Parent 8 0 R /Prev 9 0 R /Next 11 0 R /Dest [4 0 R /FitH 200] >>',
+    '<< /Title (Section Fit) /Parent 8 0 R /Prev 10 0 R /Dest [4 0 R /Fit] >>',
+  ]
+  let pdf = '%PDF-1.4\n'
+  const offsets: number[] = []
+  objects.forEach((body, index) => {
+    offsets[index] = pdf.length
+    pdf += `${index + 1} 0 obj\n${body}\nendobj\n`
+  })
+  const xref = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (const offset of offsets) pdf += `${String(offset).padStart(10, '0')} 00000 n \n`
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+
+  const state = makeDocState(new TextEncoder().encode(pdf))
+  try {
+    const outline = loadOutline(state)
+    assert.equal(validPdfResult('loadOutline', outline), true)
+    assert.equal(outline.length, 3)
+    assert.equal(outline[0]!.pageIndex, 1)
+    assert.ok(typeof outline[0]!.destY === 'number' && outline[0]!.destY > 0 && outline[0]!.destY < 1)
+    assert.ok(Math.abs(outline[0]!.destY - (492 / 792)) < 1e-4, `expected ~${492 / 792}, got ${outline[0]!.destY}`)
+    assert.ok(typeof outline[1]!.destY === 'number' && Math.abs(outline[1]!.destY - (592 / 792)) < 1e-4)
+    assert.equal(outline[2]!.destY, undefined, '/Fit outline item should omit destY')
+    assert.equal('destY' in outline[2]!, false)
+
+    const links = loadPageLinks(state, 0)
+    assert.equal(validPdfResult('loadPageLinks', links), true)
+    assert.equal(links.length, 3)
+    const [xyzLink, fitHLink, fitLink] = links
+    assert.equal(xyzLink!.kind, 'internal')
+    if (xyzLink!.kind === 'internal') {
+      assert.equal(xyzLink.pageIndex, 1)
+      assert.ok(typeof xyzLink.destY === 'number' && xyzLink.destY > 0 && xyzLink.destY < 1)
+      assert.ok(Math.abs(xyzLink.destY - (492 / 792)) < 1e-4, `expected ~${492 / 792}, got ${xyzLink.destY}`)
+    }
+    assert.equal(fitHLink!.kind, 'internal')
+    if (fitHLink!.kind === 'internal') {
+      assert.ok(typeof fitHLink.destY === 'number' && Math.abs(fitHLink.destY - (592 / 792)) < 1e-4)
+    }
+    assert.equal(fitLink!.kind, 'internal')
+    if (fitLink!.kind === 'internal') {
+      assert.equal(fitLink.destY, undefined, '/Fit internal link should omit destY')
+      assert.equal('destY' in fitLink, false)
+    }
   } finally {
     state.document.destroy()
   }
@@ -314,13 +398,13 @@ async function testUiSidebarTabsAndLinkOverlay(): Promise<void> {
       title: 'Chapter 1',
       pageIndex: 0,
       open: false,
-      children: [{ title: 'Section 1.1', pageIndex: 1, children: [] }],
+      children: [{ title: 'Section 1.1', pageIndex: 1, destY: 0.55, children: [] }],
     },
-    { title: 'Chapter 4', pageIndex: 3, children: [] },
+    { title: 'Chapter 4', pageIndex: 3, destY: 0.62, children: [] },
   ]
   const mockLinksByPage = new Map<number, PdfPageLink[]>([
     [0, [
-      { kind: 'internal', rect: { x: 0.1, y: 0.2, width: 0.3, height: 0.05 }, pageIndex: 2 },
+      { kind: 'internal', rect: { x: 0.1, y: 0.2, width: 0.3, height: 0.05 }, pageIndex: 2, destY: 0.6 },
       { kind: 'external', rect: { x: 0.1, y: 0.4, width: 0.3, height: 0.05 }, url: 'https://example.com/spec' },
     ]],
   ])
@@ -482,25 +566,58 @@ async function testUiSidebarTabsAndLinkOverlay(): Promise<void> {
     // 1. Browse mode renders PdfPageLinkLayer for page 0 with both internal and external hotspots.
     const linkLayer = host.querySelector('[data-testid="pdf-link-layer-0"]')
     assert.ok(linkLayer, 'PdfPageLinkLayer must mount in Browse mode')
-    const internalBtn = linkLayer.querySelector('[data-pdf-link-kind="internal"]') as { click(): void } | null
-    const externalAnchor = linkLayer.querySelector('[data-pdf-link-kind="external"]') as { click(): void } | null
+    const textLayer0 = host.querySelector('[data-testid="pdf-text-layer-0"]')
+    assert.ok(textLayer0, 'PdfSelectableTextLayer must mount in Browse mode')
+    assert.ok(
+      (linkLayer.compareDocumentPosition(textLayer0) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
+      'PdfPageLinkLayer must be placed before PdfSelectableTextLayer so it does not intercept text drag',
+    )
+    const internalBtn = linkLayer.querySelector('[data-pdf-link-kind="internal"]') as HTMLElement | null
+    const externalAnchor = linkLayer.querySelector('[data-pdf-link-kind="external"]') as HTMLElement | null
     assert.ok(internalBtn, 'Internal link button should render')
     assert.ok(externalAnchor, 'External link anchor should render')
+    assert.equal(internalBtn.style.pointerEvents, 'none', 'Internal link hotspot must be pointerEvents: none')
+    assert.equal(externalAnchor.style.pointerEvents, 'none', 'External link hotspot must be pointerEvents: none')
 
-    // Clicking external link routes through desktopApi.app.openUrl.
+    // Non-blocking collapsed click on page 1 container hits link coordinates; drag (>4px) suppresses it.
+    const page1El = host.querySelector('[data-page-num="1"]') as HTMLElement | null
+    const scrollContainer = host.querySelector('[data-pdf-scroll-container]') as HTMLElement | null
+    assert.ok(page1El && scrollContainer, 'Page 1 container and scroll container must render')
+    page1El.getBoundingClientRect = () => ({
+      x: 0, y: 0, left: 0, top: 0, right: 400, bottom: 500, width: 400, height: 500, toJSON() { return {} },
+    }) as DOMRect
+
+    // Hover over internal link (x=0.2*400=80, y=0.22*500=110) updates hover highlight and cursor.
     await act(async () => {
-      externalAnchor.click()
+      page1El.dispatchEvent(new dom.window.MouseEvent('pointermove', { bubbles: true, clientX: 80, clientY: 110, buttons: 0 }))
+    })
+    assert.equal(internalBtn.getAttribute('data-pdf-link-hovered'), 'true', 'Hovering over link rect should highlight it')
+    assert.equal(page1El.style.cursor, 'pointer', 'Hovering over link rect should show pointer cursor')
+
+    // Drag (>4px) across external link rect (y=0.42*500=210) must NOT open external link.
+    await act(async () => {
+      page1El.dispatchEvent(new dom.window.MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 80, clientY: 210 }))
+      page1El.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, button: 0, detail: 1, clientX: 110, clientY: 210 }))
+    })
+    await flushUi(act, 2)
+    assert.deepEqual(openedExternalUrls, [], 'Dragging > 4px across a link must not open it')
+
+    // Collapsed click (<=4px) on external link rect opens external link.
+    await act(async () => {
+      page1El.dispatchEvent(new dom.window.MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 80, clientY: 210 }))
+      page1El.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, button: 0, detail: 1, clientX: 82, clientY: 211 }))
     })
     await flushUi(act, 2)
     assert.deepEqual(openedExternalUrls, ['https://example.com/spec'])
 
-    // Clicking internal link jumps to page 3 via goToPage.
+    // Keyboard / programmatic activation on internal link jumps to page 3 with destY offset.
     await act(async () => {
       internalBtn.click()
     })
     await flushUi(act, 3)
     const pageInput = host.querySelector('[data-testid="pdf-page-input"]') as { value?: string } | null
     assert.equal(pageInput?.value, '3', 'Clicking internal link should navigate to page 3')
+    assert.ok(scrollContainer.scrollTop > 0, `Expected non-zero scrollTop for destY=0.6, got ${scrollContainer.scrollTop}`)
 
     // 2. Entering Edit mode hides/disables PdfPageLinkLayer so links cannot intercept editing.
     const editBtn = host.querySelector('[data-testid="pdf-edit-mode"]') as { click(): void } | null
@@ -545,7 +662,8 @@ async function testUiSidebarTabsAndLinkOverlay(): Promise<void> {
     await flushUi(act, 2)
     assert.ok(host.querySelector('[data-testid="pdf-outline-item-0.0"]'), 'Expanding Chapter 1 should reveal Section 1.1')
 
-    // Click Chapter 4 -> navigates to page 4.
+    // Click Chapter 4 (with destY=0.62) -> navigates to page 4 with vertical offset.
+    scrollContainer.scrollTop = 0
     const chapter4Btn = host.querySelector('[data-testid="pdf-outline-item-1"]') as { click(): void } | null
     assert.ok(chapter4Btn, 'Chapter 4 outline item should render')
     await act(async () => {
@@ -553,6 +671,7 @@ async function testUiSidebarTabsAndLinkOverlay(): Promise<void> {
     })
     await flushUi(act, 3)
     assert.equal(pageInput?.value, '4', 'Clicking Chapter 4 outline item should navigate to page 4')
+    assert.ok(scrollContainer.scrollTop > 0, `Expected non-zero scrollTop for outline destY=0.62, got ${scrollContainer.scrollTop}`)
 
     // 4. Empty state feedback in PdfOutlinePanel.
     await act(async () => {
@@ -599,6 +718,7 @@ function testSourceGuards(): void {
 async function main(): Promise<void> {
   testUrlAndProtocolValidation()
   await testMuPdfOutlineAndLinksIntegration()
+  await testMuPdfDestYExtraction()
   await testWorkerClientOutlineAndLinkCaching()
   await testUiSidebarTabsAndLinkOverlay()
   testSourceGuards()
