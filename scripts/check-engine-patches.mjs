@@ -480,7 +480,9 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('function resolveUndoHistoryBudget()')
       && content.includes('function pushUndoHistoryEntry(undoList, entry)')
       && content.includes('tableCanvasRef.current = tableCanvas;')
-      && content.includes('tableCanvas.sheetCtx = context;'),
+      && content.includes('tableCanvas.sheetCtx = context;')
+      && content.includes('listFormula: item.listFormula')
+      && content.includes('listFormula: regulation.listFormula'),
     `@fortune-sheet/react patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -616,7 +618,11 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('this._overflowCacheFlowdata = null;')
       && content.includes('var flushGridSegments = function flushGridSegments(segments)')
       && content.includes('if (Boolean(fillStyle) || isMerge || hasBeforeRenderCell)')
-      && content.includes('var rowMap = map != null ? map[r] : undefined;'),
+      && content.includes('var rowMap = map != null ? map[r] : undefined;')
+      && content.includes('function unwrapOuterParens(raw)')
+      && content.includes('function resolveNumericValidationBound(ctx, raw)')
+      && content.includes('function getDropdownList(ctx, txt, options)')
+      && content.includes('listFormula: item.listFormula'),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -639,6 +645,16 @@ check(
     'export declare function sortSelection(ctx: Context, isAsc: boolean, colIndex?: number, hasHeader?: boolean): void;',
   ),
   '@fortune-sheet/core patch markers missing from dist/modules/sort.d.ts',
+)
+const fortuneCoreDataVerificationTypesTarget = path.join(fortuneCoreDist, 'modules', 'dataVerification.d.ts')
+const fortuneCoreDataVerificationTypesSource = existsSync(fortuneCoreDataVerificationTypesTarget)
+  ? readText(fortuneCoreDataVerificationTypesTarget)
+  : ''
+check(
+  fortuneCoreDataVerificationTypesSource.includes(
+    'export declare function getDropdownList(ctx: Context, txt: string, options?: { listFormula?: boolean }): (string | number | boolean)[];',
+  ),
+  '@fortune-sheet/core patch markers missing from dist/modules/dataVerification.d.ts',
 )
 
 const fortuneCoreParity = runFortuneCoreParityCheck(root)
