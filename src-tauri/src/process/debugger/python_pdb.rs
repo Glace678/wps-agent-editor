@@ -152,9 +152,7 @@ pub(super) fn spawn_pdb_reader(
                                 "pdb reader stopping after event channel send failure for session {}",
                                 session.id
                             );
-                            if keep < count && !session.stopping.swap(true, Ordering::SeqCst) {
-                                let _ = terminate_child(&session);
-                            }
+                            abort_session_from_reader(&session);
                             break;
                         }
                         if keep < count {
