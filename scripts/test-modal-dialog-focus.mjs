@@ -729,6 +729,138 @@ function testAllModalDialogFilesAdoptUseModalDialog() {
     'utf8',
   )
   assert.match(saveConfirmSrc, /useModalDialog<HTMLElement>\(\{\s*open:\s*isOpen,\s*closeOnEsc:\s*false\s*\}\)/)
+
+  const providerSettingsSrc = fs.readFileSync(
+    path.join(repoRoot, 'src/components/agent/ProviderSettings.tsx'),
+    'utf8',
+  )
+  assert.match(
+    providerSettingsSrc,
+    /useModalDialog<HTMLDivElement>\(\{[\s\S]*?onClose[\s\S]*?closeOnEsc:\s*!isCustomModelMenuOpen/,
+    'ProviderSettings must pass closeOnEsc: !isCustomModelMenuOpen to useModalDialog',
+  )
+}
+
+async function testRadixPopperPortalEscapeAndTab() {
+  function ModalWithControls({ onClose }) {
+    const ref = useModalDialog({ onClose })
+    return createElement(
+      'div',
+      { ref, id: 'radix-host-modal', role: 'dialog', 'aria-modal': 'true', tabIndex: -1 },
+      createElement('button', { id: 'host-first', type: 'button' }, 'First'),
+      createElement('button', { id: 'host-last', type: 'button' }, 'Last'),
+    )
+  }
+
+  await withModalDom({ supportsCheckVisibility: true }, async (h) => {
+    let closeCalls = 0
+    await act(async () => {
+      h.root.render(createElement(ModalWithControls, { onClose: () => { closeCalls += 1 } }))
+    })
+
+    const doc = h.dom.window.document
+    const firstBtn = doc.getElementById('host-first')
+    const lastBtn = doc.getElementById('host-last')
+
+    // Mount a simulated Radix DropdownMenu.Portal directly under document.body
+    const popperWrapper = doc.createElement('div')
+    popperWrapper.setAttribute('data-radix-popper-content-wrapper', '')
+    const menuContent = doc.createElement('div')
+    menuContent.setAttribute('role', 'menu')
+    menuContent.setAttribute('data-state', 'open')
+    menuContent.tabIndex = -1
+    const menuItem = doc.createElement('button')
+    menuItem.id = 'radix-menu-item'
+    menuItem.type = 'button'
+    menuItem.setAttribute('role', 'menuitem')
+    menuItem.textContent = 'gpt-4o'
+    menuContent.appendChild(menuItem)
+    popperWrapper.appendChild(menuContent)
+    doc.body.appendChild(popperWrapper)
+
+    // 1. Focus inside open Radix Popper: Escape must NOT close the outer modal
+    menuItem.focus()
+    assert.equal(doc.activeElement, menuItem)
+    const escInPopper = new h.dom.window.KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    })
+    menuItem.dispatchEvent(escInPopper)
+    assert.equal(closeCalls, 0, 'Escape inside open Radix popper must not close outer modal')
+    assert.equal(escInPopper.defaultPrevented, false, 'Escape inside open Radix popper must not be prevented by modal')
+
+    // 2. Focus inside open Radix Popper: Tab and Shift+Tab must NOT be hijacked back into modal
+    const tabInPopper = new h.dom.window.KeyboardEvent('keydown', {
+      key: 'Tab',
+      bubbles: true,
+      cancelable: true,
+    })
+    menuItem.dispatchEvent(tabInPopper)
+    assert.equal(tabInPopper.defaultPrevented, false, 'Tab inside open Radix popper must not be intercepted by modal')
+    assert.equal(doc.activeElement, menuItem, 'Tab inside open Radix popper must not pull focus to modal first control')
+
+    const shiftTabInPopper = new h.dom.window.KeyboardEvent('keydown', {
+      key: 'Tab',
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    menuItem.dispatchEvent(shiftTabInPopper)
+    assert.equal(shiftTabInPopper.defaultPrevented, false, 'Shift+Tab inside open Radix popper must not be intercepted')
+    assert.equal(doc.activeElement, menuItem, 'Shift+Tab inside open Radix popper must not pull focus to modal last control')
+
+    // 3. Closed Radix Popper (data-state="closed"): modal focus trap and Escape still apply
+    menuContent.setAttribute('data-state', 'closed')
+    const tabInClosedPopper = new h.dom.window.KeyboardEvent('keydown', {
+      key: 'Tab',
+      bubbles: true,
+      cancelable: true,
+    })
+    menuItem.dispatchEvent(tabInClosedPopper)
+    assert.equal(tabInClosedPopper.defaultPrevented, true, 'Tab inside closed Radix popper should be trapped back into modal')
+    assert.equal(doc.activeElement, firstBtn, 'Tab from closed Radix popper should focus modal first control')
+
+    // 4. Ordinary outside element (non-popper background button): focus trap must remain strict
+    const outsideBtn = doc.createElement('button')
+    outsideBtn.id = 'background-outside-btn'
+    outsideBtn.type = 'button'
+    doc.body.appendChild(outsideBtn)
+    outsideBtn.focus()
+    assert.equal(doc.activeElement, outsideBtn)
+
+    const tabOutside = new h.dom.window.KeyboardEvent('keydown', {
+      key: 'Tab',
+      bubbles: true,
+      cancelable: true,
+    })
+    outsideBtn.dispatchEvent(tabOutside)
+    assert.equal(tabOutside.defaultPrevented, true, 'Tab on ordinary outside element must still be trapped')
+    assert.equal(doc.activeElement, firstBtn, 'Tab on ordinary outside element should pull focus back to modal first control')
+
+    outsideBtn.focus()
+    const shiftTabOutside = new h.dom.window.KeyboardEvent('keydown', {
+      key: 'Tab',
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    outsideBtn.dispatchEvent(shiftTabOutside)
+    assert.equal(shiftTabOutside.defaultPrevented, true, 'Shift+Tab on ordinary outside element must still be trapped')
+    assert.equal(doc.activeElement, lastBtn, 'Shift+Tab on ordinary outside element should pull focus back to modal last control')
+
+    // 5. After popper is removed, Escape closes the modal normally
+    popperWrapper.remove()
+    firstBtn.focus()
+    const escAfterClose = new h.dom.window.KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    })
+    firstBtn.dispatchEvent(escAfterClose)
+    assert.equal(closeCalls, 1, 'Escape after Radix popper closes must close the outer modal')
+    assert.equal(h.getOffsetParentReads(), 0)
+  })
 }
 
 async function main() {
@@ -740,6 +872,7 @@ async function main() {
   await testNestedModalStack()
   await testWordInsertTableDialogEnterOnCancel()
   await testWordInsertTableDialogFocusRestoreControl()
+  await testRadixPopperPortalEscapeAndTab()
   testAllModalDialogFilesAdoptUseModalDialog()
   console.log('All modal dialog focus checks passed.')
 }
