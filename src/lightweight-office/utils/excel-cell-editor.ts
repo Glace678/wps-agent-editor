@@ -17,18 +17,22 @@ export type ExcelCellEditorTextSelection = {
   end: number
 }
 
+export function isExcelCellEditorBoxActive(box: HTMLElement | null | undefined): boolean {
+  if (!box) return false
+  const style = getComputedStyle(box)
+  if (style.display === 'none' || style.visibility === 'hidden' || box.getClientRects().length === 0) {
+    return false
+  }
+  const editorZIndex = Number.parseInt(style.zIndex, 10)
+  return Number.isFinite(editorZIndex) && editorZIndex >= 0
+}
+
 export function getActiveExcelCellEditor(shell: HTMLElement) {
   const editor = shell.querySelector<HTMLElement>(
     '.luckysheet-input-box .luckysheet-cell-input',
   )
   const box = editor?.closest<HTMLElement>('.luckysheet-input-box')
-  if (!editor || !box) return null
-  const style = getComputedStyle(box)
-  if (style.display === 'none' || style.visibility === 'hidden' || box.getClientRects().length === 0) {
-    return null
-  }
-  const editorZIndex = Number.parseInt(style.zIndex, 10)
-  if (!Number.isFinite(editorZIndex) || editorZIndex < 0) return null
+  if (!editor || !isExcelCellEditorBoxActive(box)) return null
   return editor
 }
 
@@ -296,13 +300,23 @@ function setStyleIfChanged(
   }
 }
 
+export interface ExcelCellEditorElements {
+  inner?: HTMLElement | null
+  input?: HTMLElement | null
+}
+
 export function syncExcelCellEditorLayout(
   shell: HTMLElement,
   cell: Cell | null | undefined,
   defaultFontSize: number,
+  elements?: ExcelCellEditorElements,
 ) {
-  const inner = shell.querySelector<HTMLElement>('.luckysheet-input-box-inner')
-  const input = inner?.querySelector<HTMLElement>('.luckysheet-cell-input')
+  const inner = elements && 'inner' in elements
+    ? elements.inner
+    : shell.querySelector<HTMLElement>('.luckysheet-input-box-inner')
+  const input = elements && 'input' in elements
+    ? elements.input
+    : inner?.querySelector<HTMLElement>('.luckysheet-cell-input')
   if (!inner || !input) return
 
   const liveCtx = getFortuneLiveContext(shell)
