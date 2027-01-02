@@ -96,8 +96,10 @@ export interface PresentationNotesController {
   currentSlide: number
   slideCount: number
   disabled: boolean
-  onNotesChange: (next: string) => void
-  onNotesBlur: () => void
+  onNotesChange: (next: string, isComposing?: boolean) => void
+  onNotesCompositionStart: () => void
+  onNotesCompositionEnd: (finalValue: string) => void
+  onNotesBlur: (finalValue?: string) => void
   commit: () => Promise<boolean>
   hasDraft: () => boolean
   getNotesSync: (slideIndex: number) => string | undefined
@@ -142,6 +144,7 @@ export function usePresentationNotes({
   const loadedSlideRef = useRef<number | null>(null)
   const committedTextRef = useRef('')
   const draftTextRef = useRef('')
+  const composingRef = useRef(false)
   const debounceTimerRef = useRef<number | null>(null)
   const inspectTokenRef = useRef(0)
   const notesCacheRef = useRef<Map<number, string>>(new Map())
@@ -259,7 +262,7 @@ export function usePresentationNotes({
     [file],
   )
 
-  const onNotesChange = useCallback((next: string) => {
+  const syncDraftAndScheduleCommit = useCallback((next: string) => {
     draftTextRef.current = next
     setNotesText(next)
     const targetSlide = loadedSlideRef.current ?? activeSlideRef.current
@@ -273,20 +276,59 @@ export function usePresentationNotes({
       dirtyDraftsRef.current.set(targetSlide, { text: next, baseline })
     }
     clearDebounce()
-    if (next === baseline) return
+    if (next === baseline) {
+      return
+    }
     debounceTimerRef.current = window.setTimeout(() => {
       debounceTimerRef.current = null
-      if (activeFileRef.current !== file) return
-      if (loadedSlideRef.current !== targetSlide) return
+      if (composingRef.current) {
+        return
+      }
+      if (activeFileRef.current !== file) {
+        return
+      }
+      if (loadedSlideRef.current !== targetSlide) {
+        return
+      }
       const currentDraft = draftTextRef.current
-      if (currentDraft === committedTextRef.current) return
+      if (currentDraft === committedTextRef.current) {
+        return
+      }
       void commitForSlideRef.current(targetSlide, currentDraft, committedTextRef.current)
     }, NOTES_COMMIT_DEBOUNCE_MS)
   }, [clearDebounce, file])
 
-  const onNotesBlur = useCallback(() => {
+  const onNotesCompositionStart = useCallback(() => {
+    composingRef.current = true
+    clearDebounce()
+  }, [clearDebounce])
+
+  const onNotesCompositionEnd = useCallback((finalValue: string) => {
+    composingRef.current = false
+    syncDraftAndScheduleCommit(finalValue)
+  }, [syncDraftAndScheduleCommit])
+
+  const onNotesChange = useCallback((next: string, isComposing = false) => {
+    if (composingRef.current || isComposing) {
+      if (!composingRef.current) {
+        composingRef.current = true
+      }
+      clearDebounce()
+      setNotesText(next)
+      return
+    }
+    syncDraftAndScheduleCommit(next)
+  }, [clearDebounce, syncDraftAndScheduleCommit])
+
+  const onNotesBlur = useCallback((finalValue?: string) => {
+    if (composingRef.current) {
+      composingRef.current = false
+      if (typeof finalValue === 'string') {
+        syncDraftAndScheduleCommit(finalValue)
+      }
+    }
     void commit()
-  }, [commit])
+  }, [commit, syncDraftAndScheduleCommit])
 
   // Flush draft when leaving a slide or entering fullscreen presentation.
   const prevFileRef = useRef(file)
@@ -304,6 +346,7 @@ export function usePresentationNotes({
     prevPresentingRef.current = isPresenting
 
     if (fileChanged) {
+      composingRef.current = false
       clearDebounce()
       inspectTokenRef.current += 1
       notesCacheRef.current.clear()
@@ -318,6 +361,7 @@ export function usePresentationNotes({
     }
 
     if (slideChanged || startedPresenting) {
+      composingRef.current = false
       clearDebounce()
       if (loadedSlideRef.current === previousSlide && draftTextRef.current !== committedTextRef.current) {
         const pendingText = draftTextRef.current
@@ -363,9 +407,11 @@ export function usePresentationNotes({
       if (token !== inspectTokenRef.current || activeFileRef.current !== file) return
       const nextNotes = slide?.notes ?? ''
       const pendingDraft = dirtyDraftsRef.current.get(targetSlide)
-      // Preserve active user typing or any unpersisted failed draft instead of overwriting with stale disk notes.
-      const userEditedCurrentSlide = loadedSlideRef.current === targetSlide
+      // Preserve active user typing, IME composition, or any unpersisted failed draft instead of overwriting with stale disk notes.
+      const userEditedCurrentSlide = (
+        loadedSlideRef.current === targetSlide
         && draftTextRef.current !== committedTextRef.current
+      ) || composingRef.current
       loadedSlideRef.current = targetSlide
       if (pendingDraft) {
         notesCacheRef.current.set(targetSlide, pendingDraft.text)
@@ -452,6 +498,8 @@ export function usePresentationNotes({
     slideCount,
     disabled: loading || slideCount <= 0,
     onNotesChange,
+    onNotesCompositionStart,
+    onNotesCompositionEnd,
     onNotesBlur,
     commit,
     hasDraft,
@@ -506,8 +554,13 @@ export function PresentationNotesPane({ notes, isPresenting }: PresentationNotes
         data-testid="presentation-notes-textarea"
         value={notes.notesText}
         disabled={notes.disabled}
-        onChange={(event) => notes.onNotesChange(event.target.value)}
-        onBlur={notes.onNotesBlur}
+        onCompositionStart={notes.onNotesCompositionStart}
+        onCompositionEnd={(event) => notes.onNotesCompositionEnd(event.currentTarget.value)}
+        onChange={(event) => notes.onNotesChange(
+          event.currentTarget.value,
+          Boolean((event.nativeEvent as InputEvent | undefined)?.isComposing),
+        )}
+        onBlur={(event) => notes.onNotesBlur(event.currentTarget.value)}
       />
     </section>
   )

@@ -265,6 +265,119 @@ async function main() {
       'PresentationViewer must guard keyboard shortcuts with isEditableTarget',
     )
 
+    // 6. IME 组合态保护：组字期间抑制标脏与 600ms 防抖提交，Esc 取消不写入，上屏或失焦兜底后再提交。
+    await harness.act(async () => {
+      harness.getNotes().setShowNotes(true)
+    })
+    const imeTextarea = document.querySelector('[data-testid="presentation-notes-textarea"]')
+    assert.ok(imeTextarea, 're-expanding notes pane must render textarea')
+    const baselineNotes = 'Slide 2 before fullscreen'
+    assert.equal(imeTextarea.value, baselineNotes)
+    assert.equal(harness.getNotes().hasDraft(), false)
+
+    const opsCountBeforeIme = executedOps.length
+
+    // 6a. 组合态中输入生拼音并等待超过 600ms：仅更新受控回显，不标脏、不触发 updateNotes。
+    await harness.act(async () => {
+      harness.getNotes().onNotesCompositionStart()
+      harness.getNotes().onNotesChange(`${baselineNotes} nihao`, true)
+    })
+    assert.equal(imeTextarea.value, `${baselineNotes} nihao`)
+    assert.equal(harness.getNotes().hasDraft(), false, 'IME composition must not mark draft dirty')
+
+    await harness.act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 700))
+    })
+    assert.equal(
+      executedOps.length,
+      opsCountBeforeIme,
+      'waiting >600ms during IME composition must not trigger updateNotes',
+    )
+    assert.equal(harness.getNotes().hasDraft(), false)
+
+    // 6b. 按 Esc 取消组字并回到基线文本：不标脏、不触发 updateNotes。
+    await harness.act(async () => {
+      harness.getNotes().onNotesCompositionEnd(baselineNotes)
+    })
+    assert.equal(imeTextarea.value, baselineNotes)
+    assert.equal(harness.getNotes().hasDraft(), false)
+    await harness.act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 700))
+    })
+    assert.equal(
+      executedOps.length,
+      opsCountBeforeIme,
+      'canceling IME composition back to baseline must not trigger updateNotes',
+    )
+
+    // 6c. 组合态结束后确认中文文本：标脏并在 600ms 防抖后正常提交一次 updateNotes。
+    const confirmedChineseNotes = `${baselineNotes} 你好世界`
+    await harness.act(async () => {
+      harness.getNotes().onNotesCompositionStart()
+      harness.getNotes().onNotesChange(`${baselineNotes} nihaoshijie`, true)
+      harness.getNotes().onNotesCompositionEnd(confirmedChineseNotes)
+    })
+    assert.equal(imeTextarea.value, confirmedChineseNotes)
+    assert.equal(harness.getNotes().hasDraft(), true, 'confirmed IME text must mark draft dirty')
+
+    await harness.act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 700))
+    })
+    await flushMicrotasks(harness.act)
+    assert.equal(executedOps.length, opsCountBeforeIme + 1)
+    assert.deepEqual(executedOps[opsCountBeforeIme], {
+      type: 'updateNotes',
+      slideIndex: 1,
+      notes: confirmedChineseNotes,
+    })
+    assert.equal(harness.getNotes().hasDraft(), false)
+
+    // 6d. 组合态前已有未提交草稿时，进入 compositionstart 应取消旧定时器，避免组字期间提前提交。
+    const opsCountBeforeDraftIme = executedOps.length
+    await harness.act(async () => {
+      harness.getNotes().onNotesChange(`${confirmedChineseNotes} a`)
+      harness.getNotes().onNotesCompositionStart()
+      harness.getNotes().onNotesChange(`${confirmedChineseNotes} a pinyin`, true)
+    })
+    await harness.act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 700))
+    })
+    assert.equal(
+      executedOps.length,
+      opsCountBeforeDraftIme,
+      'entering composition must cancel pending debounce timer from prior non-IME edit',
+    )
+
+    // 6e. 组合态中失焦（模拟 WKWebView 未补发 compositionend）：复位组合态并提交最终文本，后续输入恢复正常。
+    const blurFallbackNotes = `${confirmedChineseNotes} a 失焦确认`
+    await harness.act(async () => {
+      harness.getNotes().onNotesBlur(blurFallbackNotes)
+    })
+    await flushMicrotasks(harness.act)
+    assert.equal(executedOps.length, opsCountBeforeDraftIme + 1)
+    assert.deepEqual(executedOps[opsCountBeforeDraftIme], {
+      type: 'updateNotes',
+      slideIndex: 1,
+      notes: blurFallbackNotes,
+    })
+    assert.equal(harness.getNotes().hasDraft(), false)
+
+    const postBlurNotes = `${blurFallbackNotes} 后续输入`
+    await harness.act(async () => {
+      harness.getNotes().onNotesChange(postBlurNotes)
+    })
+    assert.equal(harness.getNotes().hasDraft(), true, 'normal input after blur must mark draft dirty')
+    await harness.act(async () => {
+      const ok = await harness.getNotes().commit()
+      assert.equal(ok, true)
+    })
+    assert.equal(executedOps.length, opsCountBeforeDraftIme + 2)
+    assert.deepEqual(executedOps[opsCountBeforeDraftIme + 1], {
+      type: 'updateNotes',
+      slideIndex: 1,
+      notes: postBlurNotes,
+    })
+
     await harness.unmount()
     file.close()
     console.log('presentation notes pane: ok')
