@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import {
   AGENT_EDIT_META_KEY,
   beginWordBatchTracking,
+  buildWordStructureIndex,
   collectWordBlocks,
   deleteWordBlockEnhanced,
   editWordTableEnhanced,
@@ -10,12 +11,17 @@ import {
   insertWordContentEnhanced,
   readWordDocument,
   replaceWordTextEnhanced,
+  resolveWordLocateTarget,
   rollbackWordBatch,
   truncateWordFallbackText,
   WORD_MAX_READ_BYTES,
   WORD_MAX_READ_CHARS,
   wordStructureIndexCache,
 } from '../src/lightweight-office/agent/word-document-ops'
+import {
+  advanceVirtualWordBlocks,
+  createVirtualWordBlocks,
+} from '../src/lightweight-office/agent/virtual-batch-state'
 
 interface MockTextNode {
   isText: true
@@ -704,12 +710,15 @@ const chainedEditor = {
   const blocks = collectWordBlocks(listDoc)
   assert.equal(blocks.length, 5)
 
-  // Outer listItem1 starts at pos 1 (inside outerList at pos 0).
+  // Composite listItem1 starts at pos 1 (inside outerList at pos 0), so its first paragraph starts at pos 2.
+  // Because listItem1 has multiple children, b1 uses its own paragraph bounds so it never overlaps b2/b3.
   const b1 = blocks[0]
   assert.equal(b1.kind, 'listItem')
   assert.equal(b1.text, 'First item')
-  assert.equal(b1.nodePos, 1, 'primary listItem block must store enclosing listItem nodePos')
-  assert.equal(b1.nodeSize, listItem1.nodeSize, 'primary listItem block must store enclosing listItem nodeSize')
+  assert.equal(b1.nodePos, 2, 'composite listItem lead block must use its own paragraph nodePos')
+  assert.equal(b1.nodeSize, item1Para1.nodeSize, 'composite listItem lead block must use its own paragraph nodeSize')
+  assert.equal(b1.compositeListItemLead, true)
+  assert.equal(b1.compositeListItemNextSiblingType, 'paragraph')
   assert.equal(b1.contentFrom, 3, 'contentFrom must stay anchored to inner paragraph')
   assert.equal(b1.contentTo, 3 + 'First item'.length, 'contentTo must stay anchored to inner paragraph')
   assert.equal(b1.runs[0].from, 3)
@@ -1926,6 +1935,256 @@ const makeLeaf = (name: string, nodeSize = 1): MockBlockNode => ({
   assert.ok(capped.shownBytes <= WORD_MAX_READ_BYTES, `expected shownBytes <= ${WORD_MAX_READ_BYTES}, got ${capped.shownBytes}`)
   assert.ok(capped.shownBytes < 256 * 1024, 'must remain strictly below 256 KiB IPC cap')
   assert.match(capped.content, /Truncated fallback Word text/)
+}
+
+// 21. Composite listItem non-overlapping bounds, schema-safe delete, afterBlock insert, and virtual batch sync.
+{
+  // (1) Multi-paragraph listItem: deleteBlock(1) removes only Block 1's paragraph, leaving Block 2 & nested list intact.
+  const p1 = makeContainer('paragraph', [makeText('Lead paragraph')], {}, true)
+  const p2 = makeContainer('paragraph', [makeText('Follow-up paragraph')], {}, true)
+  const nestedLeafPara = makeContainer('paragraph', [makeText('Nested child')], {}, true)
+  const nestedLeafItem = makeContainer('listItem', [nestedLeafPara])
+  const nestedSubList = makeContainer('bulletList', [nestedLeafItem])
+  const multiChildItem = makeContainer('listItem', [p1, p2, nestedSubList])
+  const singleLeafPara = makeContainer('paragraph', [makeText('Single-leaf sibling')], {}, true)
+  const singleLeafItem = makeContainer('listItem', [singleLeafPara])
+  const rootList = makeContainer('bulletList', [multiChildItem, singleLeafItem])
+  const compositeDoc = makeDoc([rootList])
+
+  const blocks = collectWordBlocks(compositeDoc)
+  assert.equal(blocks.length, 4)
+  // Verify all block intervals [nodePos, nodePos + nodeSize] are strictly non-overlapping.
+  for (let i = 1; i < blocks.length; i++) {
+    assert.ok(
+      blocks[i - 1].nodePos + blocks[i - 1].nodeSize <= blocks[i].nodePos,
+      `block ${i} (${blocks[i - 1].nodePos}..${blocks[i - 1].nodePos + blocks[i - 1].nodeSize}) overlaps block ${i + 1} (${blocks[i].nodePos}..${blocks[i].nodePos + blocks[i].nodeSize})`,
+    )
+  }
+
+  // Offset localization inside Block 2 and Block 3 must hit Block 2 and Block 3 (never Block 1).
+  const compositeIndex = buildWordStructureIndex(compositeDoc)
+  const locB2 = resolveWordLocateTarget(compositeIndex, { engine: 'superdoc', position: { offset: blocks[1].contentFrom } })
+  assert.equal(locB2.status, 'found')
+  assert.equal(locB2.block?.blockIndex, 2)
+  const locB3 = resolveWordLocateTarget(compositeIndex, { engine: 'superdoc', position: { offset: blocks[2].contentFrom } })
+  assert.equal(locB3.status, 'found')
+  assert.equal(locB3.block?.blockIndex, 3)
+
+  // Deleting Block 1 deletes ONLY p1 [2, 2 + p1.nodeSize], NOT the entire multiChildItem.
+  const deletedRanges: Array<[number, number]> = []
+  const deleteEditor = {
+    state: {
+      doc: compositeDoc,
+      tr: {
+        setMeta() { return this },
+        delete(from: number, to: number) {
+          deletedRanges.push([from, to])
+          return this
+        },
+      },
+    },
+    view: { dispatch() {} },
+  }
+  const delB1 = deleteWordBlockEnhanced(deleteEditor, {
+    action: 'deleteBlock',
+    blockIndex: 1,
+  }) as { success: boolean; changed?: boolean; deletedText?: string; clearedOnly?: boolean; offset?: number }
+  assert.equal(delB1.success, true)
+  assert.equal(delB1.changed, true)
+  assert.equal(delB1.clearedOnly, undefined)
+  assert.equal(delB1.deletedText, 'Lead paragraph')
+  assert.deepEqual(deletedRanges, [[2, 2 + p1.nodeSize]], 'deleteBlock(1) must only delete p1, preserving p2 and nested list')
+
+  // (3) insertText(afterBlock: 1) inserts immediately after p1 (before p2), NOT after multiChildItem.
+  const insertedPositions: number[] = []
+  const insertEditor = {
+    state: { doc: compositeDoc, selection: { from: 3, to: 3 } },
+    commands: {
+      insertContentAt(pos: number) {
+        insertedPositions.push(pos)
+        return true
+      },
+      setTextSelection() {},
+    },
+  }
+  const insAfterB1 = insertWordContentEnhanced(insertEditor, {
+    action: 'insertText',
+    text: 'Inserted between p1 and p2',
+    afterBlock: 1,
+  }) as { success: boolean; offset?: number }
+  assert.equal(insAfterB1.success, true)
+  assert.equal(insAfterB1.offset, 2 + p1.nodeSize)
+  assert.deepEqual(insertedPositions, [2 + p1.nodeSize])
+
+  // (5) Negative control: single-paragraph listItem (Block 4) still deletes the entire listItem node.
+  deletedRanges.length = 0
+  const expectedSingleItemPos = 1 + multiChildItem.nodeSize
+  const delSingle = deleteWordBlockEnhanced(deleteEditor, {
+    action: 'deleteBlock',
+    blockIndex: 4,
+  }) as { success: boolean; changed?: boolean; clearedOnly?: boolean }
+  assert.equal(delSingle.success, true)
+  assert.equal(delSingle.changed, true)
+  assert.equal(delSingle.clearedOnly, undefined)
+  assert.deepEqual(
+    deletedRanges,
+    [[expectedSingleItemPos, expectedSingleItemPos + singleLeafItem.nodeSize]],
+    'single-paragraph listItem must still delete its enclosing listItem node',
+  )
+
+  // (4a) batch_edits virtual state alignment on multi-paragraph listItem:
+  // deleteBlock(1) -> Block 2 ("Follow-up paragraph") shifts to Block 1, matching real post-delete doc.
+  const realPostDeleteDoc = makeDoc([
+    makeContainer('bulletList', [
+      makeContainer('listItem', [p2, nestedSubList]),
+      singleLeafItem,
+    ]),
+  ])
+  const realPostDeleteBlocks = collectWordBlocks(realPostDeleteDoc)
+  const vStart = createVirtualWordBlocks({ state: { doc: compositeDoc } })
+  const vAfterDel = advanceVirtualWordBlocks(vStart, { action: 'deleteBlock', blockIndex: 1 })
+  assert.deepEqual(
+    vAfterDel.blocks.map((b) => [b.blockIndex, b.text]),
+    realPostDeleteBlocks.map((b) => [b.blockIndex, b.text]),
+    'virtual batch state after deleteBlock(1) must match real post-delete block indices 1:1',
+  )
+  const vAfterReplace = advanceVirtualWordBlocks(vAfterDel, {
+    action: 'replaceText',
+    blockIndex: 1,
+    search: 'Follow-up paragraph',
+    replace: 'Updated follow-up',
+  })
+  assert.equal(vAfterReplace.blocks[0].text, 'Updated follow-up')
+  const vAfterSecondDel = advanceVirtualWordBlocks(vAfterReplace, { action: 'deleteBlock', blockIndex: 3 })
+  assert.equal(vAfterSecondDel.blocks.length, 2)
+
+  // (2) Nested-list directly after lead paragraph: listItem(paragraph, bulletList).
+  // Deleting Block 1 must clear only Block 1's text (clearedOnly: true) to keep listItem schema-valid
+  // and avoid swallowing the nested bulletList.
+  const parentPara = makeContainer('paragraph', [makeText('Parent heading item')], {}, true)
+  const childPara = makeContainer('paragraph', [makeText('Child bullet')], {}, true)
+  const childList = makeContainer('bulletList', [makeContainer('listItem', [childPara])])
+  const parentItem = makeContainer('listItem', [parentPara, childList])
+  const nestedDoc = makeDoc([makeContainer('bulletList', [parentItem])])
+
+  const nestedBlocks = collectWordBlocks(nestedDoc)
+  assert.equal(nestedBlocks.length, 2)
+  assert.equal(nestedBlocks[0].compositeListItemLead, true)
+  assert.equal(nestedBlocks[0].compositeListItemNextSiblingType, 'bulletlist')
+  assert.ok(nestedBlocks[0].nodePos + nestedBlocks[0].nodeSize <= nestedBlocks[1].nodePos)
+
+  const nestedDeletedRanges: Array<[number, number]> = []
+  let nestedDispatchCount = 0
+  const nestedDeleteEditor = {
+    state: {
+      doc: nestedDoc,
+      tr: {
+        setMeta() { return this },
+        delete(from: number, to: number) {
+          nestedDeletedRanges.push([from, to])
+          return this
+        },
+      },
+    },
+    view: {
+      dispatch() {
+        nestedDispatchCount += 1
+      },
+    },
+  }
+  const delNestedLead = deleteWordBlockEnhanced(nestedDeleteEditor, {
+    action: 'deleteBlock',
+    blockIndex: 1,
+  }) as { success: boolean; changed?: boolean; clearedOnly?: boolean; deletedText?: string }
+  assert.equal(delNestedLead.success, true)
+  assert.equal(delNestedLead.changed, true)
+  assert.equal(delNestedLead.clearedOnly, true)
+  assert.equal(delNestedLead.deletedText, 'Parent heading item')
+  assert.equal(nestedDispatchCount, 1)
+  assert.deepEqual(
+    nestedDeletedRanges,
+    [[nestedBlocks[0].contentFrom, nestedBlocks[0].contentTo]],
+    'deleting lead paragraph before nested bulletList must clear only its text span',
+  )
+
+  // (4b) Virtual batch state alignment for clear-only nested-list lead delete:
+  // Block 1 is cleared in-place so Block 2 ("Child bullet") keeps blockIndex 2.
+  const vNestedStart = createVirtualWordBlocks({ state: { doc: nestedDoc } })
+  const vNestedAfterDel = advanceVirtualWordBlocks(vNestedStart, { action: 'deleteBlock', blockIndex: 1 })
+  assert.deepEqual(
+    vNestedAfterDel.blocks.map((b) => [b.blockIndex, b.text]),
+    [
+      [1, ''],
+      [2, 'Child bullet'],
+    ],
+    'virtual batch state must mirror clearedOnly for composite listItem lead before nested list',
+  )
+  const vNestedAfterReplace = advanceVirtualWordBlocks(vNestedAfterDel, {
+    action: 'replaceText',
+    blockIndex: 2,
+    search: 'Child bullet',
+    replace: 'Edited child',
+  })
+  assert.equal(vNestedAfterReplace.blocks[1].text, 'Edited child')
+
+  // Already-empty lead paragraph before nested bulletList: returns clearedOnly with changed: false and no dispatch.
+  const emptyLeadDoc = makeDoc([
+    makeContainer('bulletList', [
+      makeContainer('listItem', [makeContainer('paragraph', [], {}, true), childList]),
+    ]),
+  ])
+  nestedDeletedRanges.length = 0
+  nestedDispatchCount = 0
+  const emptyLeadEditor = {
+    state: {
+      doc: emptyLeadDoc,
+      tr: {
+        setMeta() { return this },
+        delete(from: number, to: number) {
+          nestedDeletedRanges.push([from, to])
+          return this
+        },
+      },
+    },
+    view: {
+      dispatch() {
+        nestedDispatchCount += 1
+      },
+    },
+  }
+  const delEmptyLead = deleteWordBlockEnhanced(emptyLeadEditor, {
+    action: 'deleteBlock',
+    blockIndex: 1,
+  }) as { success: boolean; changed?: boolean; clearedOnly?: boolean }
+  assert.equal(delEmptyLead.success, true)
+  assert.equal(delEmptyLead.changed, false)
+  assert.equal(delEmptyLead.clearedOnly, true)
+  assert.equal(nestedDispatchCount, 0)
+  assert.equal(nestedDeletedRanges.length, 0)
+
+  // Edge cases: 3-level nested list + heading-lead composite listItem remain strictly non-overlapping.
+  const l3Para = makeContainer('paragraph', [makeText('Level 3 leaf')], {}, true)
+  const l3Item = makeContainer('listItem', [l3Para])
+  const l3List = makeContainer('bulletList', [l3Item])
+  const l2Heading = makeContainer('heading', [makeText('Level 2 heading')], { level: 3 }, true)
+  const l2Item = makeContainer('listItem', [l2Heading, l3List])
+  const l2List = makeContainer('orderedList', [l2Item])
+  const l1Para = makeContainer('paragraph', [makeText('Level 1 lead')], {}, true)
+  const l1Item = makeContainer('listItem', [l1Para, l2List])
+  const deepDoc = makeDoc([makeContainer('bulletList', [l1Item])])
+
+  const deepBlocks = collectWordBlocks(deepDoc)
+  assert.equal(deepBlocks.length, 3)
+  assert.equal(deepBlocks[0].compositeListItemLead, true)
+  assert.equal(deepBlocks[0].compositeListItemNextSiblingType, 'orderedlist')
+  assert.equal(deepBlocks[1].kind, 'heading')
+  assert.equal(deepBlocks[1].compositeListItemLead, true)
+  assert.equal(deepBlocks[1].compositeListItemNextSiblingType, 'bulletlist')
+  assert.equal(deepBlocks[2].compositeListItemLead, undefined, 'deepest single-leaf listItem keeps whole-item bounds')
+  assert.equal(deepBlocks[2].nodeSize, l3Item.nodeSize)
+  for (let i = 1; i < deepBlocks.length; i++) {
+    assert.ok(deepBlocks[i - 1].nodePos + deepBlocks[i - 1].nodeSize <= deepBlocks[i].nodePos)
+  }
 }
 
 console.log('word agent ops atomic chain & selection restore: ok')

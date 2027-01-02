@@ -12,6 +12,7 @@ import {
 } from './excel-document-ops'
 import {
   collectWordBlocks,
+  isCompositeListItemClearOnlyDelete,
   validateWordBatchCommand,
   type WordBlockInfo,
 } from './word-document-ops'
@@ -42,6 +43,8 @@ export interface VirtualWordBlock {
   readonly colCount?: number
   readonly cells?: readonly VirtualWordTableCell[]
   readonly synthetic?: boolean
+  readonly compositeListItemLead?: boolean
+  readonly compositeListItemNextSiblingType?: string
 }
 
 export interface VirtualWordBlocks {
@@ -90,6 +93,10 @@ export function createVirtualWordBlocks(editor: any): VirtualWordBlocks {
     colCount: b.colCount,
     cells: b.cells?.map((c) => ({ row: c.row, col: c.col, text: c.text })),
     synthetic: false,
+    ...(b.compositeListItemLead ? { compositeListItemLead: true } : {}),
+    ...(b.compositeListItemNextSiblingType !== undefined
+      ? { compositeListItemNextSiblingType: b.compositeListItemNextSiblingType }
+      : {}),
   }))
 
   return {
@@ -380,18 +387,23 @@ export function advanceVirtualWordBlocks(
       : -1
     const pos = blocks.findIndex((b) => b.blockIndex === idx)
     if (pos < 0) return state
-    if (blocks.length === 1) {
-      const sole = blocks[0]
-      const cleared: VirtualWordBlock = sole.kind === 'table'
+    if (blocks.length === 1 || isCompositeListItemClearOnlyDelete(blocks[pos])) {
+      const target = blocks[pos]
+      const cleared: VirtualWordBlock = target.kind === 'table'
         ? {
-            ...sole,
+            ...target,
             text: '',
-            cells: sole.cells?.map((c) => ({ ...c, text: '' })),
+            cells: target.cells?.map((c) => ({ ...c, text: '' })),
           }
-        : { ...sole, text: '' }
+        : { ...target, text: '' }
+      const nextBlocks = [
+        ...blocks.slice(0, pos),
+        cleared,
+        ...blocks.slice(pos + 1),
+      ]
       return {
-        blocks: [cleared],
-        fallbackText: '',
+        blocks: nextBlocks,
+        fallbackText: nextBlocks.map((b) => b.text).join('\n'),
         hasStructuredBlocks,
       }
     }

@@ -66,6 +66,20 @@ export interface WordBlockInfo {
   cells?: WordTableCellInfo[]
   rowCount?: number
   colCount?: number
+  /** Internal: true when this block is the leading child of a composite listItem (childCount > 1). */
+  compositeListItemLead?: boolean
+  /**
+   * Internal: lowercase ProseMirror node type name of the immediately following sibling inside
+   * the same composite listItem (e.g. 'paragraph', 'bulletlist', 'table').
+   */
+  compositeListItemNextSiblingType?: string
+}
+
+export function isCompositeListItemClearOnlyDelete(block: {
+  compositeListItemLead?: boolean
+  compositeListItemNextSiblingType?: string
+}): boolean {
+  return Boolean(block.compositeListItemLead) && block.compositeListItemNextSiblingType !== 'paragraph'
 }
 
 export interface WordSectionInfo {
@@ -511,6 +525,7 @@ export function collectWordBlocks(doc: any): WordBlockInfo[] {
       pos: number,
       listContext?: { ordered: boolean; index: number },
       outerBounds?: { nodePos: number; nodeSize: number },
+      compositeMeta?: { compositeListItemLead: true; compositeListItemNextSiblingType?: string },
     ) => {
       const nodeSize = typeof node.nodeSize === 'number' ? node.nodeSize : 2
       const { text, runs, obstacles } = collectRunsFromNode(node, pos)
@@ -540,6 +555,7 @@ export function collectWordBlocks(doc: any): WordBlockInfo[] {
         text,
         runs,
         obstacles,
+        ...(compositeMeta ?? {}),
       })
     }
 
@@ -555,13 +571,33 @@ export function collectWordBlocks(doc: any): WordBlockInfo[] {
         const itemSize = typeof item.nodeSize === 'number' ? item.nodeSize : 2
         const itemBounds = { nodePos: itemPos, nodeSize: itemSize }
         if (typeof item.forEach === 'function') {
-          let emitted = false
+          const itemChildren: Array<{ node: any; pos: number; name: string }> = []
           item.forEach((inner: any, innerOffset: number) => {
-            const innerPos = itemPos + 1 + innerOffset
-            const innerName = nodeTypeName(inner).toLowerCase()
+            itemChildren.push({
+              node: inner,
+              pos: itemPos + 1 + innerOffset,
+              name: nodeTypeName(inner).toLowerCase(),
+            })
+          })
+          const isSingleLeafListItem = itemChildren.length === 1
+            && (itemChildren[0].name === 'paragraph' || itemChildren[0].name === 'heading')
+          const blocksBeforeItem = blocks.length
+          let emitted = false
+          for (let childIdx = 0; childIdx < itemChildren.length; childIdx++) {
+            const { node: inner, pos: innerPos, name: innerName } = itemChildren[childIdx]
             if (innerName === 'paragraph' || innerName === 'heading') {
               if (!emitted) {
-                pushLeafBlock(inner, innerPos, { ordered, index: idx }, itemBounds)
+                if (isSingleLeafListItem) {
+                  pushLeafBlock(inner, innerPos, { ordered, index: idx }, itemBounds)
+                } else {
+                  const compositeMeta = childIdx === 0 && itemChildren.length > 1
+                    ? {
+                        compositeListItemLead: true as const,
+                        compositeListItemNextSiblingType: itemChildren[1]?.name,
+                      }
+                    : undefined
+                  pushLeafBlock(inner, innerPos, { ordered, index: idx }, undefined, compositeMeta)
+                }
                 emitted = true
               } else {
                 pushLeafBlock(inner, innerPos)
@@ -571,8 +607,10 @@ export function collectWordBlocks(doc: any): WordBlockInfo[] {
             } else {
               walk(inner, innerPos, false)
             }
-          })
-          if (!emitted) pushLeafBlock(item, itemPos, { ordered, index: idx }, itemBounds)
+          }
+          if (!emitted && blocks.length === blocksBeforeItem) {
+            pushLeafBlock(item, itemPos, { ordered, index: idx }, itemBounds)
+          }
         } else {
           pushLeafBlock(item, itemPos, { ordered, index: idx }, itemBounds)
         }
@@ -3398,6 +3436,7 @@ export function deleteWordBlockEnhanced(
 
   const tr = editor.state.tr
   tr.setMeta?.(AGENT_EDIT_META_KEY, true)
+  let clearedOnly = false
   if (blocks.length === 1) {
     if (target.kind === 'table') {
       const paragraphType = editor.state.schema?.nodes?.paragraph
@@ -3433,6 +3472,18 @@ export function deleteWordBlockEnhanced(
       if (clearTo > clearFrom) tr.delete(clearFrom, clearTo)
       else return { success: true, changed: false, deletedBlock: idx, clearedOnly: true }
     }
+  } else if (isCompositeListItemClearOnlyDelete(target)) {
+    // Keep listItem schema-valid (e.g. `paragraph block*`): when the leading block of a composite
+    // listItem is followed directly by a nested list or non-paragraph block, clear its text content
+    // instead of removing the node or swallowing trailing siblings.
+    const clearFrom = target.runs.length > 0 ? target.runs[0].from : target.contentFrom
+    const clearTo = target.runs.length > 0 ? target.runs[target.runs.length - 1].to : target.contentTo
+    if (clearTo > clearFrom) {
+      tr.delete(clearFrom, clearTo)
+      clearedOnly = true
+    } else {
+      return { success: true, changed: false, deletedBlock: idx, clearedOnly: true }
+    }
   } else {
     tr.delete(target.nodePos, target.nodePos + target.nodeSize)
   }
@@ -3446,5 +3497,6 @@ export function deleteWordBlockEnhanced(
     deletedBlock: idx,
     deletedText: target.text.slice(0, 160),
     offset: target.nodePos,
+    ...(clearedOnly ? { clearedOnly: true } : {}),
   }
 }
