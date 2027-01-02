@@ -105,6 +105,9 @@ pub async fn run_agent_chat(
     )
     .await?;
     let invocation_token = invocation_token.as_str();
+    let mut active_user_idx = provider_messages
+        .iter()
+        .rposition(|message| message.role == "user");
 
     let mut executed_tools = Vec::new();
     let mut run_read_cache = RunReadCache::default();
@@ -441,7 +444,11 @@ pub async fn run_agent_chat(
                 "The host executed your requested tools. Continue from these authoritative results and do not claim anything beyond them:\n{tool_context}"
             ),
         ));
-        enforce_provider_request_budget(&mut provider_messages, MAX_REQUEST_CHARS);
+        enforce_provider_request_budget(
+            &mut provider_messages,
+            MAX_REQUEST_CHARS,
+            &mut active_user_idx,
+        );
     }
 
     let result = AgentTaskResult::from_agent(
@@ -1244,7 +1251,27 @@ fn provider_message_chars(message: &ProviderMessage) -> usize {
 const REQUEST_BUDGET_LOW_WATERMARK_NUM: usize = 65;
 const REQUEST_BUDGET_LOW_WATERMARK_DEN: usize = 100;
 
-fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_chars: usize) {
+fn remove_provider_message(
+    messages: &mut Vec<ProviderMessage>,
+    removed_idx: usize,
+    active_user_idx: &mut Option<usize>,
+) -> ProviderMessage {
+    let removed = messages.remove(removed_idx);
+    if let Some(idx) = active_user_idx.as_mut() {
+        if removed_idx < *idx {
+            *idx -= 1;
+        } else if removed_idx == *idx {
+            *active_user_idx = None;
+        }
+    }
+    removed
+}
+
+fn enforce_provider_request_budget(
+    messages: &mut Vec<ProviderMessage>,
+    max_chars: usize,
+    active_user_idx: &mut Option<usize>,
+) {
     let mut total_chars: usize = messages.iter().map(provider_message_chars).sum();
     if total_chars <= max_chars {
         return;
@@ -1255,32 +1282,78 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
         .max(1)
         .min(max_chars);
 
-    // 1. Preserve the opening user request and all system prompts while
-    // dropping the oldest intermediate tool rounds before the latest pair
-    // down to the 65% low watermark so subsequent appended tool rounds keep
-    // a byte-identical prefix for LLM prompt caching.
+    // 1. Preserve the active user request and all system prompts while
+    // dropping stale history turns before the active user anchor first, and
+    // only then dropping the oldest intermediate tool rounds after the anchor
+    // before the latest pair, down to the 65% low watermark so subsequent
+    // appended tool rounds keep a byte-identical prefix for LLM prompt caching.
     while total_chars > low_watermark_chars {
         let protected_start = messages.len().saturating_sub(2);
-        let first_user_idx = messages[..protected_start]
+        let anchor_idx = active_user_idx
+            .filter(|&idx| idx < protected_start && messages[idx].role == "user")
+            .or_else(|| {
+                messages[..protected_start]
+                    .iter()
+                    .position(|message| message.role == "user")
+            });
+
+        if let Some(anchor) = anchor_idx {
+            if let Some(drop_index) = messages[..anchor]
+                .iter()
+                .position(|message| message.role != "system")
+            {
+                let removed = remove_provider_message(messages, drop_index, active_user_idx);
+                total_chars = total_chars.saturating_sub(provider_message_chars(&removed));
+                let shifted_anchor = anchor - 1;
+                // If we dropped a stale history user turn and its paired
+                // assistant reply is still before the active user anchor,
+                // drop it together when still above the low watermark.
+                if total_chars > low_watermark_chars
+                    && removed.role == "user"
+                    && drop_index < shifted_anchor
+                    && messages[drop_index].role == "assistant"
+                {
+                    let paired = remove_provider_message(messages, drop_index, active_user_idx);
+                    total_chars = total_chars.saturating_sub(provider_message_chars(&paired));
+                }
+                continue;
+            }
+
+            let search_from = anchor + 1;
+            let Some(relative_drop) = messages
+                .get(search_from..protected_start)
+                .and_then(|slice| slice.iter().position(|message| message.role != "system"))
+            else {
+                break;
+            };
+            let drop_index = search_from + relative_drop;
+            let removed = remove_provider_message(messages, drop_index, active_user_idx);
+            total_chars = total_chars.saturating_sub(provider_message_chars(&removed));
+            // If we dropped an intermediate assistant turn and its paired tool-result
+            // user turn is also before the protected tail, drop it together when still
+            // above the low watermark to keep alternating rounds compact.
+            if total_chars > low_watermark_chars && removed.role == "assistant" {
+                let protected_start = messages.len().saturating_sub(2);
+                if drop_index < protected_start && messages[drop_index].role == "user" {
+                    let paired = remove_provider_message(messages, drop_index, active_user_idx);
+                    total_chars = total_chars.saturating_sub(provider_message_chars(&paired));
+                }
+            }
+            continue;
+        }
+
+        let Some(drop_index) = messages[..protected_start]
             .iter()
-            .position(|message| message.role == "user");
-        let search_from = first_user_idx.map_or(0, |idx| idx + 1);
-        let Some(relative_drop) = messages
-            .get(search_from..protected_start)
-            .and_then(|slice| slice.iter().position(|message| message.role != "system"))
+            .position(|message| message.role != "system")
         else {
             break;
         };
-        let drop_index = search_from + relative_drop;
-        let removed = messages.remove(drop_index);
+        let removed = remove_provider_message(messages, drop_index, active_user_idx);
         total_chars = total_chars.saturating_sub(provider_message_chars(&removed));
-        // If we dropped an intermediate assistant turn and its paired tool-result
-        // user turn is also before the protected tail, drop it together when still
-        // above the low watermark to keep alternating rounds compact.
         if total_chars > low_watermark_chars && removed.role == "assistant" {
             let protected_start = messages.len().saturating_sub(2);
             if drop_index < protected_start && messages[drop_index].role == "user" {
-                let paired = messages.remove(drop_index);
+                let paired = remove_provider_message(messages, drop_index, active_user_idx);
                 total_chars = total_chars.saturating_sub(provider_message_chars(&paired));
             }
         }
@@ -1299,7 +1372,7 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
         if !has_later_user {
             break;
         }
-        let removed = messages.remove(first_non_system);
+        let removed = remove_provider_message(messages, first_non_system, active_user_idx);
         total_chars = total_chars.saturating_sub(provider_message_chars(&removed));
     }
 
@@ -1309,7 +1382,7 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
 
     // 2. If still over budget after pruning intermediate rounds, trim the
     // latest assistant turn (reasoning first, then content), then any earlier
-    // opening user prompt, and finally the latest user tool-result turn.
+    // protected user prompt, and finally the latest user tool-result turn.
     let protected_start = messages.len().saturating_sub(2);
     for message in messages.iter_mut().skip(protected_start) {
         if total_chars <= max_chars {
@@ -1370,7 +1443,7 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
         if messages[idx].role == "user" {
             remaining_users = remaining_users.saturating_sub(1);
         }
-        messages.remove(idx);
+        remove_provider_message(messages, idx, active_user_idx);
     }
     while let Some(first_non_system) = messages.iter().position(|message| message.role != "system")
     {
@@ -1383,7 +1456,7 @@ fn enforce_provider_request_budget(messages: &mut Vec<ProviderMessage>, max_char
         if !has_later_user {
             break;
         }
-        messages.remove(first_non_system);
+        remove_provider_message(messages, first_non_system, active_user_idx);
     }
 }
 
@@ -1461,7 +1534,8 @@ mod tests {
             "test fixture should exceed MAX_REQUEST_CHARS before budget enforcement"
         );
 
-        enforce_provider_request_budget(&mut messages, MAX_REQUEST_CHARS);
+        let mut active_user_idx = Some(2);
+        enforce_provider_request_budget(&mut messages, MAX_REQUEST_CHARS, &mut active_user_idx);
 
         let after_chars: usize = messages.iter().map(provider_message_chars).sum();
         assert!(
@@ -1505,7 +1579,8 @@ mod tests {
             ProviderMessage::new("user", "t".repeat(150)),
         ];
 
-        enforce_provider_request_budget(&mut messages, 200);
+        let mut active_user_idx = Some(1);
+        enforce_provider_request_budget(&mut messages, 200, &mut active_user_idx);
 
         let after_chars: usize = messages.iter().map(provider_message_chars).sum();
         assert!(after_chars <= 200);
@@ -1535,7 +1610,8 @@ mod tests {
             ProviderMessage::new("user", "t".repeat(150)),
         ];
 
-        enforce_provider_request_budget(&mut messages, 200);
+        let mut active_user_idx = Some(1);
+        enforce_provider_request_budget(&mut messages, 200, &mut active_user_idx);
 
         let after_chars: usize = messages.iter().map(provider_message_chars).sum();
         assert!(after_chars <= 200);
@@ -1563,7 +1639,8 @@ mod tests {
         let mut messages = original.clone();
         let total_chars: usize = messages.iter().map(provider_message_chars).sum();
 
-        enforce_provider_request_budget(&mut messages, total_chars);
+        let mut active_user_idx = Some(1);
+        enforce_provider_request_budget(&mut messages, total_chars, &mut active_user_idx);
 
         assert_eq!(messages.len(), original.len());
         for (actual, expected) in messages.iter().zip(original.iter()) {
@@ -1585,6 +1662,7 @@ mod tests {
 
         // Append tool rounds of 100 chars each (50 assistant + 50 user) until
         // crossing max_chars to trigger the first hysteresis compaction.
+        let mut active_user_idx = Some(1);
         let mut round = 0usize;
         loop {
             messages.push(ProviderMessage::new(
@@ -1597,7 +1675,7 @@ mod tests {
             ));
             round += 1;
             let current_chars: usize = messages.iter().map(provider_message_chars).sum();
-            enforce_provider_request_budget(&mut messages, max_chars);
+            enforce_provider_request_budget(&mut messages, max_chars, &mut active_user_idx);
             if current_chars > max_chars {
                 break;
             }
@@ -1628,7 +1706,7 @@ mod tests {
                 pre_chars <= max_chars,
                 "expected subsequent round to stay within max_chars headroom"
             );
-            enforce_provider_request_budget(&mut messages, max_chars);
+            enforce_provider_request_budget(&mut messages, max_chars, &mut active_user_idx);
             for (actual, expected) in messages.iter().zip(pinned_prefix.iter()) {
                 assert_eq!(actual.role, expected.role);
                 assert_eq!(actual.content, expected.content);
@@ -1662,7 +1740,8 @@ mod tests {
             ProviderMessage::new("user", latest_user.clone()),
         ];
 
-        enforce_provider_request_budget(&mut messages, max_chars);
+        let mut active_user_idx = Some(2);
+        enforce_provider_request_budget(&mut messages, max_chars, &mut active_user_idx);
 
         let after_chars: usize = messages.iter().map(provider_message_chars).sum();
         assert!(after_chars > low_watermark);
@@ -1699,7 +1778,8 @@ mod tests {
         assert_eq!(before_chars, 555_000);
         assert!(before_chars > MAX_REQUEST_CHARS);
 
-        enforce_provider_request_budget(&mut messages, MAX_REQUEST_CHARS);
+        let mut active_user_idx = Some(1);
+        enforce_provider_request_budget(&mut messages, MAX_REQUEST_CHARS, &mut active_user_idx);
 
         let after_chars: usize = messages.iter().map(provider_message_chars).sum();
         assert!(
@@ -1736,7 +1816,8 @@ mod tests {
             ProviderMessage::new("user", "latest tool result"),
         ];
 
-        enforce_provider_request_budget(&mut messages, 200);
+        let mut active_user_idx = Some(1);
+        enforce_provider_request_budget(&mut messages, 200, &mut active_user_idx);
 
         let non_system: Vec<&ProviderMessage> = messages
             .iter()
@@ -1748,6 +1829,278 @@ mod tests {
             !non_system[0].content.trim().is_empty(),
             "last remaining user turn must keep a non-empty fallback"
         );
+    }
+
+    #[test]
+    fn provider_request_budget_multi_turn_drops_stale_history_and_preserves_active_user_with_attachment(
+    ) {
+        // 13-message multi-turn payload (>512 KiB) matching the production
+        // reproduction where stale Turn 1 precedes the active Turn N + attachment
+        // and multi-round tool calls.
+        let stale_turn_1 = format!("STALE_TURN_1:{}", "h".repeat(60_000));
+        let current_request = format!(
+            "CURRENT_ACTIVE_REQUEST: 请根据附件核对并重写第三章\n\n[Attachment: spec.docx]\n{}",
+            "c".repeat(40_000)
+        );
+        let latest_tool_result = format!("LATEST_TOOL_RESULT:{}", "t".repeat(55_000));
+        let mut messages = vec![
+            ProviderMessage::new("system", DOCUMENT_PROTOCOL),
+            ProviderMessage::new("system", "You are a helpful document specialist."),
+            // Turn 1 (stale history)
+            ProviderMessage::new("user", stale_turn_1.clone()),
+            ProviderMessage::new("assistant", format!("stale_reply_1:{}", "a".repeat(60_000))),
+            // Turn 2 (stale history)
+            ProviderMessage::new("user", format!("stale_turn_2:{}", "u".repeat(55_000))),
+            ProviderMessage::new("assistant", format!("stale_reply_2:{}", "b".repeat(55_000))),
+            // Active Turn 3 with attachment context (index 6)
+            ProviderMessage::new("user", current_request.clone()),
+            // Intermediate tool rounds within Turn 3
+            ProviderMessage::new("assistant", format!("tool_call_1:{}", "x".repeat(45_000))),
+            ProviderMessage::new("user", format!("tool_result_1:{}", "y".repeat(45_000))),
+            ProviderMessage::new("assistant", format!("tool_call_2:{}", "m".repeat(40_000))),
+            ProviderMessage::new("user", format!("tool_result_2:{}", "n".repeat(40_000))),
+            // Protected latest pair
+            ProviderMessage::new("assistant", format!("tool_call_3:{}", "p".repeat(45_000))),
+            ProviderMessage::new("user", latest_tool_result.clone()),
+        ];
+        assert_eq!(messages.len(), 13);
+        let before_chars: usize = messages.iter().map(provider_message_chars).sum();
+        assert!(
+            before_chars > MAX_REQUEST_CHARS,
+            "fixture must exceed MAX_REQUEST_CHARS, got {before_chars}"
+        );
+
+        let mut active_user_idx = Some(6);
+        enforce_provider_request_budget(&mut messages, MAX_REQUEST_CHARS, &mut active_user_idx);
+
+        let after_chars: usize = messages.iter().map(provider_message_chars).sum();
+        assert!(
+            after_chars <= MAX_REQUEST_CHARS,
+            "total chars {after_chars} exceeded MAX_REQUEST_CHARS ({MAX_REQUEST_CHARS})"
+        );
+        let has_stale_turn_1 = messages
+            .iter()
+            .any(|message| message.content.contains("STALE_TURN_1:"));
+        let has_current_request = messages
+            .iter()
+            .any(|message| message.content == current_request);
+        assert!(
+            !has_stale_turn_1,
+            "stale Turn 1 should be pruned before the active user turn"
+        );
+        assert!(
+            has_current_request,
+            "active user request and attachment context must be preserved intact"
+        );
+        let updated_idx = active_user_idx.expect("active_user_idx must stay tracked");
+        assert_eq!(messages[updated_idx].role, "user");
+        assert_eq!(messages[updated_idx].content, current_request);
+        assert_eq!(messages.last().unwrap().content, latest_tool_result);
+        let first_non_system = messages
+            .iter()
+            .find(|message| message.role != "system")
+            .expect("must retain at least one non-system message");
+        assert_eq!(first_non_system.role, "user");
+    }
+
+    #[test]
+    fn provider_request_budget_preserves_active_user_and_prefix_across_two_over_budget_trims() {
+        let max_chars = 1_000usize;
+        let low_watermark =
+            max_chars * REQUEST_BUDGET_LOW_WATERMARK_NUM / REQUEST_BUDGET_LOW_WATERMARK_DEN;
+        let active_prompt = "ACTIVE_USER_PROMPT: keep me across both trims";
+        let mut messages = vec![
+            ProviderMessage::new("system", "sys-prompt"),
+            ProviderMessage::new("user", format!("old-u1:{}", "h".repeat(180))),
+            ProviderMessage::new("assistant", format!("old-a1:{}", "r".repeat(180))),
+            ProviderMessage::new("user", active_prompt),
+        ];
+        let mut active_user_idx = messages.iter().rposition(|message| message.role == "user");
+        assert_eq!(active_user_idx, Some(3));
+
+        // Append tool rounds until the first over-budget trim triggers.
+        let mut round = 0usize;
+        loop {
+            messages.push(ProviderMessage::new(
+                "assistant",
+                format!("a{round:02}:{}", "x".repeat(76)),
+            ));
+            messages.push(ProviderMessage::new(
+                "user",
+                format!("u{round:02}:{}", "y".repeat(76)),
+            ));
+            round += 1;
+            let current_chars: usize = messages.iter().map(provider_message_chars).sum();
+            enforce_provider_request_budget(&mut messages, max_chars, &mut active_user_idx);
+            if current_chars > max_chars {
+                break;
+            }
+        }
+
+        let after_first: usize = messages.iter().map(provider_message_chars).sum();
+        assert!(after_first <= low_watermark);
+        let idx_after_first = active_user_idx.expect("active_user_idx after first trim");
+        assert_eq!(messages[idx_after_first].content, active_prompt);
+        let pinned_prefix = messages.clone();
+
+        // Append one more round that stays within max_chars: prefix must remain
+        // byte-identical for prompt-cache stability.
+        messages.push(ProviderMessage::new(
+            "assistant",
+            format!("a{round:02}:{}", "x".repeat(76)),
+        ));
+        messages.push(ProviderMessage::new(
+            "user",
+            format!("u{round:02}:{}", "y".repeat(76)),
+        ));
+        round += 1;
+        let mid_chars: usize = messages.iter().map(provider_message_chars).sum();
+        assert!(mid_chars <= max_chars);
+        enforce_provider_request_budget(&mut messages, max_chars, &mut active_user_idx);
+        for (actual, expected) in messages.iter().zip(pinned_prefix.iter()) {
+            assert_eq!(actual.role, expected.role);
+            assert_eq!(actual.content, expected.content);
+        }
+
+        // Keep appending rounds until a second over-budget trim triggers.
+        loop {
+            messages.push(ProviderMessage::new(
+                "assistant",
+                format!("a{round:02}:{}", "x".repeat(76)),
+            ));
+            messages.push(ProviderMessage::new(
+                "user",
+                format!("u{round:02}:{}", "y".repeat(76)),
+            ));
+            round += 1;
+            let current_chars: usize = messages.iter().map(provider_message_chars).sum();
+            enforce_provider_request_budget(&mut messages, max_chars, &mut active_user_idx);
+            if current_chars > max_chars {
+                break;
+            }
+        }
+
+        let after_second: usize = messages.iter().map(provider_message_chars).sum();
+        assert!(after_second <= low_watermark);
+        let idx_after_second = active_user_idx.expect("active_user_idx after second trim");
+        assert_eq!(messages[idx_after_second].role, "user");
+        assert_eq!(messages[idx_after_second].content, active_prompt);
+        let first_non_system = messages
+            .iter()
+            .find(|message| message.role != "system")
+            .expect("must retain at least one non-system message");
+        assert_eq!(first_non_system.role, "user");
+        assert_eq!(first_non_system.content, active_prompt);
+    }
+
+    #[test]
+    fn provider_request_budget_retains_later_history_when_first_turn_drop_reaches_low_watermark() {
+        let max_chars = 1_000usize;
+        // Turn 1 user alone (500 chars) pushes total (1050) over max_chars,
+        // and dropping it drops total to 550 <= 650 low_watermark. The leading
+        // assistant cleanup must still drop orphaned Turn 1 assistant reply
+        // while keeping Turn 2 and the active Turn 3 intact.
+        let mut messages = vec![
+            ProviderMessage::new("system", "S".repeat(50)),
+            ProviderMessage::new("user", format!("turn1-u:{}", "1".repeat(492))),
+            ProviderMessage::new("assistant", format!("turn1-a:{}", "a".repeat(92))),
+            ProviderMessage::new("user", format!("turn2-u:{}", "2".repeat(92))),
+            ProviderMessage::new("assistant", format!("turn2-a:{}", "b".repeat(92))),
+            ProviderMessage::new("user", "active-turn-3"),
+            ProviderMessage::new("assistant", "t".repeat(100)),
+            ProviderMessage::new("user", "r".repeat(100)),
+        ];
+        let mut active_user_idx = Some(5);
+
+        enforce_provider_request_budget(&mut messages, max_chars, &mut active_user_idx);
+
+        assert!(!messages
+            .iter()
+            .any(|message| message.content.starts_with("turn1-")));
+        assert!(messages
+            .iter()
+            .any(|message| message.content.starts_with("turn2-u:")));
+        assert!(messages
+            .iter()
+            .any(|message| message.content.starts_with("turn2-a:")));
+        let idx = active_user_idx.expect("active_user_idx should remain valid");
+        assert_eq!(messages[idx].content, "active-turn-3");
+        let first_non_system = messages
+            .iter()
+            .find(|message| message.role != "system")
+            .expect("must retain at least one non-system message");
+        assert_eq!(first_non_system.role, "user");
+        assert!(first_non_system.content.starts_with("turn2-u:"));
+    }
+
+    #[test]
+    fn provider_request_budget_preserves_continuation_system_marker_and_handles_none_anchor_fallback(
+    ) {
+        let max_chars = 600usize;
+        let continuation_marker = "[host-continuation-marker]";
+        let mut messages = vec![
+            ProviderMessage::new("system", "sys-prompt"),
+            ProviderMessage::new("user", format!("hist-u1:{}", "1".repeat(180))),
+            ProviderMessage::new("assistant", format!("hist-a1:{}", "a".repeat(180))),
+            ProviderMessage::new("system", continuation_marker),
+            ProviderMessage::new("user", "active-user-after-continuation"),
+            ProviderMessage::new("assistant", "t".repeat(120)),
+            ProviderMessage::new("user", "r".repeat(120)),
+        ];
+        let mut active_user_idx = Some(4);
+
+        enforce_provider_request_budget(&mut messages, max_chars, &mut active_user_idx);
+
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.role == "system" && message.content == continuation_marker),
+            "host continuation system marker must never be pruned"
+        );
+        let idx = active_user_idx.expect("active_user_idx should remain valid");
+        assert_eq!(messages[idx].content, "active-user-after-continuation");
+        let first_non_system = messages
+            .iter()
+            .find(|message| message.role != "system")
+            .expect("must retain at least one non-system message");
+        assert_eq!(first_non_system.role, "user");
+
+        // Passing `None` or an out-of-bounds anchor must safely fall back to
+        // the first user message without panicking or breaking role order.
+        let mut fallback_messages = vec![
+            ProviderMessage::new("system", "sys-prompt"),
+            ProviderMessage::new("user", "opening-user"),
+            ProviderMessage::new("assistant", "x".repeat(250)),
+            ProviderMessage::new("user", "y".repeat(250)),
+            ProviderMessage::new("assistant", "t".repeat(120)),
+            ProviderMessage::new("user", "r".repeat(120)),
+        ];
+        let mut none_anchor = None;
+        enforce_provider_request_budget(&mut fallback_messages, max_chars, &mut none_anchor);
+        assert_eq!(none_anchor, None);
+        let first_fallback = fallback_messages
+            .iter()
+            .find(|message| message.role != "system")
+            .expect("must retain at least one non-system message");
+        assert_eq!(first_fallback.role, "user");
+        assert_eq!(first_fallback.content, "opening-user");
+
+        let mut oob_messages = vec![
+            ProviderMessage::new("system", "sys-prompt"),
+            ProviderMessage::new("user", "opening-user"),
+            ProviderMessage::new("assistant", "x".repeat(250)),
+            ProviderMessage::new("user", "y".repeat(250)),
+            ProviderMessage::new("assistant", "t".repeat(120)),
+            ProviderMessage::new("user", "r".repeat(120)),
+        ];
+        let mut oob_anchor = Some(99);
+        enforce_provider_request_budget(&mut oob_messages, max_chars, &mut oob_anchor);
+        let first_oob = oob_messages
+            .iter()
+            .find(|message| message.role != "system")
+            .expect("must retain at least one non-system message");
+        assert_eq!(first_oob.role, "user");
+        assert_eq!(first_oob.content, "opening-user");
     }
 
     #[test]
