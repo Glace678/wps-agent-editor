@@ -407,12 +407,153 @@ function testDefinedNamesIndexAndThreeD(): void {
   )
 }
 
+async function testPrintAreaAndTitlesShiftExportRoundTrip(): Promise<void> {
+  const wb = new ExcelJS.Workbook()
+  const ws = wb.addWorksheet('Sheet1')
+  ws.getCell('A1').value = 'Header'
+  ws.getCell('B2').value = 42
+  ws.pageSetup = {
+    printArea: 'A1:C5',
+    printTitlesRow: '1:2',
+    printTitlesColumn: 'A:B',
+  }
+  const initialBuf = asArrayBuffer(await wb.xlsx.writeBuffer())
+  const imported = await xlsxBufferToSheetsWithMetadata(initialBuf)
+  const ctx = mountWorkbook(imported.sheets)
+  const sheet1 = ctx.luckysheetfile[0]
+
+  // 1. Insert 1 row at top and 1 col at left: Print_Area shifts A1:C5 -> B2:D6, Print_Titles col shifts A:B -> B:C.
+  insertRowCol(ctx, { type: 'row', index: 0, count: 1, direction: 'lefttop', id: sheet1.id! })
+  insertRowCol(ctx, { type: 'column', index: 0, count: 1, direction: 'lefttop', id: sheet1.id! })
+
+  const exportedAfterInsert = await sheetsToXlsxBuffer(ctx.luckysheetfile, {
+    workbookMetadata: imported.workbookMetadata,
+  })
+  const wbXmlAfterInsert = await readZipEntry(exportedAfterInsert, 'xl/workbook.xml')
+  assert.match(
+    wbXmlAfterInsert,
+    /<definedName name="_xlnm\.Print_Area" localSheetId="0">(?:'Sheet1'|Sheet1)!\$B\$?2:\$D\$?6<\/definedName>/,
+    'shifted _xlnm.Print_Area must override stale pageSetup after insertRowCol',
+  )
+  assert.match(
+    wbXmlAfterInsert,
+    /<definedName name="_xlnm\.Print_Titles" localSheetId="0">(?:'Sheet1'|Sheet1)!\$B:\$C,(?:'Sheet1'|Sheet1)!\$1:\$2<\/definedName>/,
+    'shifted _xlnm.Print_Titles must override stale pageSetup after insertRowCol',
+  )
+  assert.ok(
+    !wbXmlAfterInsert.includes('$A1:$C5') && !wbXmlAfterInsert.includes('$A$1:$C$5'),
+    'stale pre-insert Print_Area must not leak into xl/workbook.xml',
+  )
+
+  const reopenedAfterInsert = await xlsxBufferToSheetsWithMetadata(exportedAfterInsert)
+  const reopenedInsertSetup = (reopenedAfterInsert.sheets[0] as Sheet & {
+    pageSetup?: { printArea?: string; printTitlesRow?: string; printTitlesColumn?: string }
+  }).pageSetup
+  assert.equal(reopenedInsertSetup?.printArea, 'B2:D6')
+  assert.equal(reopenedInsertSetup?.printTitlesRow, '1:2')
+  assert.equal(reopenedInsertSetup?.printTitlesColumn, 'B:C')
+  assert.equal(
+    reopenedAfterInsert.definedNames?.find((entry) => entry.name === '_xlnm.Print_Area')?.formula,
+    "'Sheet1'!$B2:$D6",
+  )
+  assert.equal(
+    reopenedAfterInsert.definedNames?.find((entry) => entry.name === '_xlnm.Print_Titles')?.formula,
+    "'Sheet1'!$B:$C,'Sheet1'!$1:$2",
+  )
+
+  // 2. Partial delete inside Print_Area (row index 2) and before Print_TitlesColumn (col index 0).
+  deleteRowCol(ctx, { type: 'row', start: 2, end: 2, id: sheet1.id! })
+  deleteRowCol(ctx, { type: 'column', start: 0, end: 0, id: sheet1.id! })
+
+  const exportedAfterPartialDel = await sheetsToXlsxBuffer(ctx.luckysheetfile, {
+    workbookMetadata: imported.workbookMetadata,
+  })
+  const wbXmlAfterPartialDel = await readZipEntry(exportedAfterPartialDel, 'xl/workbook.xml')
+  assert.match(
+    wbXmlAfterPartialDel,
+    /<definedName name="_xlnm\.Print_Area" localSheetId="0">(?:'Sheet1'|Sheet1)!\$A\$?2:\$C\$?5<\/definedName>/,
+    'shrunk _xlnm.Print_Area must be written after deleteRowCol',
+  )
+  assert.match(
+    wbXmlAfterPartialDel,
+    /<definedName name="_xlnm\.Print_Titles" localSheetId="0">(?:'Sheet1'|Sheet1)!\$A:\$B,(?:'Sheet1'|Sheet1)!\$1:\$2<\/definedName>/,
+    'shifted _xlnm.Print_Titles must be written after deleteRowCol',
+  )
+  const reopenedAfterPartialDel = await xlsxBufferToSheetsWithMetadata(exportedAfterPartialDel)
+  const reopenedDelSetup = (reopenedAfterPartialDel.sheets[0] as Sheet & {
+    pageSetup?: { printArea?: string; printTitlesRow?: string; printTitlesColumn?: string }
+  }).pageSetup
+  assert.equal(reopenedDelSetup?.printArea, 'A2:C5')
+  assert.equal(reopenedDelSetup?.printTitlesRow, '1:2')
+  assert.equal(reopenedDelSetup?.printTitlesColumn, 'A:B')
+
+  // 3. Deleting the entire Print_Area rows and Print_TitlesColumn cols turns them into #REF!:
+  // _xlnm.Print_Area must be omitted (not written as #REF! or stale range), and _xlnm.Print_Titles keeps only valid row titles.
+  deleteRowCol(ctx, { type: 'row', start: 1, end: 4, id: sheet1.id! })
+  deleteRowCol(ctx, { type: 'column', start: 0, end: 1, id: sheet1.id! })
+
+  const exportedAfterFullDel = await sheetsToXlsxBuffer(ctx.luckysheetfile, {
+    workbookMetadata: imported.workbookMetadata,
+  })
+  const wbXmlAfterFullDel = await readZipEntry(exportedAfterFullDel, 'xl/workbook.xml')
+  assert.ok(
+    !wbXmlAfterFullDel.includes('_xlnm.Print_Area'),
+    'fully deleted _xlnm.Print_Area (#REF!) must be omitted rather than writing #REF! or stale coordinates',
+  )
+  assert.ok(!wbXmlAfterFullDel.includes('#REF!'), 'invalid #REF! print range must not be serialized to xl/workbook.xml')
+  assert.match(
+    wbXmlAfterFullDel,
+    /<definedName name="_xlnm\.Print_Titles" localSheetId="0">(?:'Sheet1'|Sheet1)!\$1:\$2<\/definedName>/,
+    'partially invalidated _xlnm.Print_Titles must retain remaining valid row title segment',
+  )
+  const reopenedAfterFullDel = await xlsxBufferToSheetsWithMetadata(exportedAfterFullDel)
+  const reopenedFullDelSetup = (reopenedAfterFullDel.sheets[0] as Sheet & {
+    pageSetup?: { printArea?: string; printTitlesRow?: string; printTitlesColumn?: string }
+  }).pageSetup
+  assert.equal(reopenedFullDelSetup?.printArea, undefined)
+  assert.equal(reopenedFullDelSetup?.printTitlesRow, '1:2')
+  assert.equal(reopenedFullDelSetup?.printTitlesColumn, undefined)
+
+  // 4. Positive control: sheet with pageSetup.printArea/printTitlesRow set without definedNames metadata preserves ExcelJS output.
+  const pageSetupOnlySheets: Sheet[] = [
+    {
+      id: 'sheet_plain',
+      name: 'PlainSheet',
+      order: 0,
+      row: 10,
+      column: 10,
+      celldata: [{ r: 0, c: 0, v: { v: 'OK', m: 'OK', ct: { fa: 'General', t: 'g' } } }],
+      pageSetup: {
+        printArea: 'A1:B4',
+        printTitlesRow: '1:1',
+      },
+    } as Sheet,
+  ]
+  const exportedPlain = await sheetsToXlsxBuffer(pageSetupOnlySheets)
+  const plainWbXml = await readZipEntry(exportedPlain, 'xl/workbook.xml')
+  assert.match(
+    plainWbXml,
+    /<definedName name="_xlnm\.Print_Area" localSheetId="0">(?:(?:'|&apos;)PlainSheet(?:'|&apos;)|PlainSheet)!\$A\$?1:\$B\$?4<\/definedName>/,
+  )
+  assert.match(
+    plainWbXml,
+    /<definedName name="_xlnm\.Print_Titles" localSheetId="0">(?:(?:'|&apos;)PlainSheet(?:'|&apos;)|PlainSheet)!\$1:\$1<\/definedName>/,
+  )
+  const reopenedPlain = await xlsxBufferToSheetsWithMetadata(exportedPlain)
+  const reopenedPlainSetup = (reopenedPlain.sheets[0] as Sheet & {
+    pageSetup?: { printArea?: string; printTitlesRow?: string }
+  }).pageSetup
+  assert.equal(reopenedPlainSetup?.printArea, 'A1:B4')
+  assert.equal(reopenedPlainSetup?.printTitlesRow, '1:1')
+}
+
 async function main(): Promise<void> {
   await testRuntimeEvalDependencyAndScoping()
   await testRowInsertRenameAndExportSync()
   testLexicalSafetyCyclesAndUnknownNames()
   testDefinedNameCacheAndEscapedQuoteCacheKey()
   testDefinedNamesIndexAndThreeD()
+  await testPrintAreaAndTitlesShiftExportRoundTrip()
   testBothCoreBundlesPatched()
   console.log('excel definedNames runtime eval and structural sync tests passed')
 }
