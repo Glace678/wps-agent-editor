@@ -124,6 +124,26 @@ impl AccessRegistryState {
         self.touch_seq
     }
 
+    fn touch_grant(&mut self, grant_id: &str) {
+        let Some((owner, source)) = self
+            .grants
+            .get(grant_id)
+            .map(|grant| (grant.owner.clone(), grant.source))
+        else {
+            return;
+        };
+        let seq = self.next_touch_seq();
+        if let Some(grant) = self.grants.get_mut(grant_id) {
+            grant.last_touched = seq;
+        }
+        let bucket = self
+            .owner_buckets
+            .entry((owner.clone(), source))
+            .or_default();
+        bucket.queue.push_back((grant_id.to_owned(), seq));
+        self.maybe_compact_bucket_queue(&owner, source);
+    }
+
     fn maybe_compact_bucket_queue(&mut self, owner: &str, source: GrantSource) {
         let cap = source.max_per_owner();
         let bucket_key = (owner.to_owned(), source);
@@ -708,8 +728,33 @@ impl AccessRegistry {
         expect_directory: Option<bool>,
         allow_missing: bool,
     ) -> AppResult<(PathBuf, bool, GrantSource)> {
-        let requested = normalize_requested(Path::new(path))?;
         let grant = self.checked_grant(owner, grant_id, write, expect_directory)?;
+        let requested_path = Path::new(path);
+        let requested = match normalize_requested_inner(requested_path) {
+            Ok(requested) => requested,
+            Err(NormalizeFailure::MissingParent(_))
+                if allow_missing
+                    && !write
+                    && !grant.is_directory
+                    && expect_directory != Some(true) =>
+            {
+                if has_relative_navigation_components(requested_path) {
+                    return Err(app_error(codes::INVALID_PATH, "Invalid path"));
+                }
+                if path_key(dunce::simplified(requested_path))
+                    != path_key(dunce::simplified(&grant.path))
+                {
+                    return Err(app_error(
+                        codes::ACCESS_DENIED,
+                        "The grant does not match the requested path",
+                    ));
+                }
+                grant.path.clone()
+            }
+            Err(NormalizeFailure::MissingParent(error) | NormalizeFailure::Other(error)) => {
+                return Err(error);
+            }
+        };
         if path_key(&grant.path) != path_key(&requested) {
             return Err(app_error(
                 codes::ACCESS_DENIED,
@@ -717,6 +762,7 @@ impl AccessRegistry {
             ));
         }
         validate_current_grant_path(&grant, &requested, write, expect_directory, allow_missing)?;
+        self.touch_grant(owner, grant_id);
         Ok((requested, grant.writable, grant.source))
     }
 
@@ -730,6 +776,7 @@ impl AccessRegistry {
         let grant = self.checked_grant(owner, grant_id, write, expect_directory)?;
         let current = normalize_requested(&grant.path)?;
         validate_current_grant_path(&grant, &current, write, expect_directory, false)?;
+        self.touch_grant(owner, grant_id);
         Ok(current)
     }
 
@@ -790,6 +837,7 @@ impl AccessRegistry {
         }
         let current = normalize_requested(&grant.path)?;
         validate_current_grant_path(&grant, &current, false, Some(true), false)?;
+        self.touch_grant(owner, grant_id);
         Ok(current)
     }
 
@@ -1085,6 +1133,18 @@ impl AccessRegistry {
         Ok(grant)
     }
 
+    fn touch_grant(&self, owner: &str, grant_id: &str) {
+        if let Ok(mut state) = self.state.write() {
+            if state
+                .grants
+                .get(grant_id)
+                .is_some_and(|grant| grant.owner == owner)
+            {
+                state.touch_grant(grant_id);
+            }
+        }
+    }
+
     fn insert(
         &self,
         owner: &str,
@@ -1146,17 +1206,21 @@ impl AccessRegistry {
                 let mut renewed = false;
                 if let Some(existing) = state.grants.get_mut(&existing_id) {
                     existing.last_touched = seq;
-                    if let Some(new_deadline) = expires_at {
-                        if existing
-                            .expires_at
-                            .is_some_and(|current| new_deadline > current)
-                        {
+                    match (existing.expires_at, expires_at) {
+                        (None, _) => {}
+                        (Some(_), None) => {
+                            existing.expires_at = None;
+                            state.live_expiring = state.live_expiring.saturating_sub(1);
+                            renewed = true;
+                        }
+                        (Some(current), Some(new_deadline)) if new_deadline > current => {
                             existing.expires_at = Some(new_deadline);
                             state
                                 .expiring
                                 .push(Reverse((new_deadline, existing_id.clone())));
                             renewed = true;
                         }
+                        (Some(_), Some(_)) => {}
                     }
                 }
                 let bucket = state
@@ -1227,6 +1291,28 @@ fn source_expiry(source: GrantSource) -> Option<Duration> {
     }
 }
 
+/// Strips a safe Windows verbatim prefix (`//?/<Drive>:/...` or
+/// `//?/unc/<host>/<share>/...`) from a slash-normalized lowercase path.
+/// Returns `None` for device namespaces such as `//?/volume{...}` or
+/// `//?/globalroot/...`.
+fn strip_safe_windows_verbatim_prefix(lower: &str) -> Option<String> {
+    let rest = lower.strip_prefix("//?/")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        return Some(rest.to_owned());
+    }
+    if let Some(unc_rest) = rest.strip_prefix("unc/") {
+        let mut parts = unc_rest.splitn(3, '/');
+        let host = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        let valid_segment = |seg: &str| !seg.is_empty() && seg != "." && seg != ".." && seg != "?";
+        if valid_segment(host) && valid_segment(share) {
+            return Some(format!("//{unc_rest}"));
+        }
+    }
+    None
+}
+
 /// Blocks OS system files and common user credential/key locations after
 /// canonicalization so drag-and-drop (including via symlinks) cannot mint a
 /// grant to sensitive host files.
@@ -1234,6 +1320,21 @@ pub(crate) fn is_sensitive_drag_drop_path(canonical: &Path) -> bool {
     let simplified = dunce::simplified(canonical);
     let normalized = simplified.to_string_lossy().replace('\\', "/");
     let lower = normalized.to_ascii_lowercase();
+
+    // Windows device namespaces are always blocked; regular verbatim drive and
+    // UNC paths (`\\?\<Drive>:\...` and `\\?\UNC\<host>\<share>\...`) are
+    // stripped and validated against the regular sensitive-path rules below.
+    if lower.starts_with("//./") {
+        return true;
+    }
+    let effective_lower = if lower.starts_with("//?/") {
+        match strip_safe_windows_verbatim_prefix(&lower) {
+            Some(stripped) => stripped,
+            None => return true,
+        }
+    } else {
+        lower
+    };
 
     // Unix pseudo-filesystems and privileged system credential files.
     const BLOCKED_UNIX_PREFIXES: &[&str] = &[
@@ -1252,42 +1353,37 @@ pub(crate) fn is_sensitive_drag_drop_path(canonical: &Path) -> bool {
     ];
     if BLOCKED_UNIX_PREFIXES.iter().any(|prefix| {
         if prefix.ends_with('/') {
-            lower.starts_with(prefix)
+            effective_lower.starts_with(prefix)
         } else {
-            lower == *prefix
-                || lower.starts_with(&format!("{prefix}/"))
-                || lower.starts_with(&format!("{prefix}."))
+            effective_lower == *prefix
+                || effective_lower.starts_with(&format!("{prefix}/"))
+                || effective_lower.starts_with(&format!("{prefix}."))
         }
     }) {
         return true;
     }
 
     // Windows SAM/SYSTEM/SECURITY registry hives and AD database.
-    if lower.contains("/windows/system32/config/")
-        || lower.contains("/windows/ntds/")
-        || lower.starts_with("//./")
-        || lower.starts_with("//?/")
+    if effective_lower.contains("/windows/system32/config/")
+        || effective_lower.contains("/windows/ntds/")
     {
         return true;
     }
 
     // User credential directories and sensitive dotfiles on any OS.
-    let components: Vec<String> = simplified
-        .components()
-        .filter_map(|component| component.as_os_str().to_str())
-        .map(|part| part.to_ascii_lowercase())
+    let components: Vec<&str> = effective_lower
+        .split('/')
+        .filter(|part| !part.is_empty())
         .collect();
-    if components.iter().any(|part| {
-        matches!(
-            part.as_str(),
-            ".ssh" | ".gnupg" | ".netrc" | ".npmrc" | ".pypirc"
-        )
-    }) {
+    if components
+        .iter()
+        .any(|part| matches!(*part, ".ssh" | ".gnupg" | ".netrc" | ".npmrc" | ".pypirc"))
+    {
         return true;
     }
     for pair in components.windows(2) {
         if matches!(
-            (pair[0].as_str(), pair[1].as_str()),
+            (pair[0], pair[1]),
             (".aws", "credentials")
                 | (".aws", "config")
                 | (".kube", "config")
@@ -1311,32 +1407,89 @@ fn is_within(path: &Path, root: &Path) -> bool {
     path.strip_prefix(root).is_ok()
 }
 
+enum NormalizeFailure {
+    MissingParent(AppError),
+    Other(AppError),
+}
+
+fn has_relative_navigation_components(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    }) || path
+        .to_string_lossy()
+        .split(['/', '\\'])
+        .any(|segment| segment == "." || segment == "..")
+}
+
 fn normalize_requested(path: &Path) -> AppResult<PathBuf> {
+    normalize_requested_inner(path).map_err(|failure| match failure {
+        NormalizeFailure::MissingParent(error) | NormalizeFailure::Other(error) => error,
+    })
+}
+
+fn normalize_requested_inner(path: &Path) -> Result<PathBuf, NormalizeFailure> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() {
                 return std::fs::canonicalize(path).map_err(|_| {
-                    app_error(codes::ACCESS_DENIED, "Dangling symlinks are not allowed")
+                    NormalizeFailure::Other(app_error(
+                        codes::ACCESS_DENIED,
+                        "Dangling symlinks are not allowed",
+                    ))
                 });
             }
-            return std::fs::canonicalize(path).map_err(|error| io_error("resolve", path, error));
+            return std::fs::canonicalize(path)
+                .map_err(|error| NormalizeFailure::Other(io_error("resolve", path, error)));
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(io_error("resolve", path, error)),
+        Err(error) => return Err(NormalizeFailure::Other(io_error("resolve", path, error))),
     }
     let name = path
         .file_name()
         .filter(|name| !name.is_empty())
-        .ok_or_else(|| app_error(codes::INVALID_PATH, "Invalid path"))?;
+        .ok_or_else(|| NormalizeFailure::Other(app_error(codes::INVALID_PATH, "Invalid path")))?;
     if name == "." || name == ".." {
-        return Err(app_error(codes::INVALID_PATH, "Invalid path"));
+        return Err(NormalizeFailure::Other(app_error(
+            codes::INVALID_PATH,
+            "Invalid path",
+        )));
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| app_error(codes::INVALID_PATH, "The path has no parent"))?;
-    Ok(std::fs::canonicalize(parent)
-        .map_err(|error| io_error("resolve", parent, error))?
-        .join(name))
+    let parent = path.parent().ok_or_else(|| {
+        NormalizeFailure::Other(app_error(codes::INVALID_PATH, "The path has no parent"))
+    })?;
+    match std::fs::canonicalize(parent) {
+        Ok(canonical_parent) => Ok(canonical_parent.join(name)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            for ancestor in parent.ancestors() {
+                if ancestor.as_os_str().is_empty() {
+                    break;
+                }
+                match std::fs::symlink_metadata(ancestor) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() && std::fs::canonicalize(ancestor).is_err()
+                        {
+                            return Err(NormalizeFailure::Other(app_error(
+                                codes::ACCESS_DENIED,
+                                "Dangling symlinks are not allowed",
+                            )));
+                        }
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(NormalizeFailure::Other(io_error("resolve", ancestor, err)));
+                    }
+                }
+            }
+            Err(NormalizeFailure::MissingParent(io_error(
+                "resolve", parent, error,
+            )))
+        }
+        Err(error) => Err(NormalizeFailure::Other(io_error("resolve", parent, error))),
+    }
 }
 
 fn validate_current_grant_path(
@@ -2226,9 +2379,8 @@ mod tests {
                     false,
                     Some(false)
                 )
-                .unwrap_err()
-                .code,
-            codes::IO_ERROR
+                .unwrap(),
+            expected_canonical
         );
     }
 
@@ -2976,5 +3128,364 @@ mod tests {
                 .code,
             codes::ACCESS_DENIED
         );
+    }
+
+    #[test]
+    fn insert_unlocked_upgrades_timed_grant_to_permanent_and_replaces_expired_entries() {
+        let temp = temp_dir();
+        let file = temp.path().join("upgrade.md");
+        std::fs::write(&file, b"hello").unwrap();
+        let access = AccessRegistry::default();
+
+        // 1. Live timed grant upgraded to permanent (`expires_at == None`) keeps the
+        //    same grant_id, clears its deadline, and decrements `live_expiring`.
+        let timed = access
+            .grant_existing_with_expiry(
+                "main",
+                &file,
+                true,
+                GrantSource::CurrentDocument,
+                Some(Duration::from_secs(60)),
+            )
+            .unwrap();
+        assert_eq!(access.live_expiring_count(), 1);
+
+        let upgraded = access
+            .grant_existing_with_expiry("main", &file, true, GrantSource::CurrentDocument, None)
+            .unwrap();
+        assert_eq!(upgraded.grant_id, timed.grant_id);
+        assert_eq!(access.live_expiring_count(), 0);
+        {
+            let state = access.state.read().unwrap();
+            assert!(state
+                .grants
+                .get(&upgraded.grant_id)
+                .unwrap()
+                .expires_at
+                .is_none());
+        }
+
+        // 2. Subsequent timed grant for the same key must NOT downgrade the permanent grant.
+        let still_permanent = access
+            .grant_existing_with_expiry(
+                "main",
+                &file,
+                true,
+                GrantSource::CurrentDocument,
+                Some(Duration::from_secs(10)),
+            )
+            .unwrap();
+        assert_eq!(still_permanent.grant_id, upgraded.grant_id);
+        assert_eq!(access.live_expiring_count(), 0);
+        {
+            let state = access.state.read().unwrap();
+            assert!(state
+                .grants
+                .get(&still_permanent.grant_id)
+                .unwrap()
+                .expires_at
+                .is_none());
+        }
+
+        // 3. An already-expired entry must be removed and replaced rather than revived.
+        let expired_file = temp.path().join("expired.md");
+        std::fs::write(&expired_file, b"old").unwrap();
+        let expired = access
+            .grant_existing_with_expiry(
+                "main",
+                &expired_file,
+                false,
+                GrantSource::Startup,
+                Some(Duration::ZERO),
+            )
+            .unwrap();
+        let replacement = access
+            .grant_existing_with_expiry("main", &expired_file, false, GrantSource::Startup, None)
+            .unwrap();
+        assert_ne!(replacement.grant_id, expired.grant_id);
+        assert!(access
+            .resolve(
+                "main",
+                &replacement.path,
+                &replacement.grant_id,
+                false,
+                Some(false)
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn active_document_kept_alive_by_resolve_lru_under_budget_pressure() {
+        let temp = temp_dir();
+        let access = AccessRegistry::default();
+
+        let mut grants = Vec::with_capacity(MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER);
+        for i in 0..MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER {
+            let file = temp.path().join(format!("active-lru-{i}.md"));
+            std::fs::write(&file, b"doc").unwrap();
+            let granted = access
+                .grant_existing("main", &file, true, GrantSource::CurrentDocument)
+                .unwrap();
+            grants.push(granted);
+        }
+
+        // Repeatedly resolve the oldest grant (index 0) without re-granting it.
+        for _ in 0..(MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER * 3) {
+            assert!(access
+                .resolve(
+                    "main",
+                    &grants[0].path,
+                    &grants[0].grant_id,
+                    true,
+                    Some(false)
+                )
+                .is_ok());
+        }
+        assert!(
+            access.owner_source_queue_len("main", GrantSource::CurrentDocument)
+                <= MAX_CURRENT_DOCUMENT_GRANTS_PER_OWNER * 2,
+            "resolve LRU touches must keep queue length bounded"
+        );
+
+        // Insert a new grant to trigger eviction at the 128 budget cap.
+        let extra = temp.path().join("active-lru-extra.md");
+        std::fs::write(&extra, b"extra").unwrap();
+        let extra_grant = access
+            .grant_existing("main", &extra, true, GrantSource::CurrentDocument)
+            .unwrap();
+
+        // Active grant 0 must survive; untouched grant 1 must be evicted.
+        assert!(access
+            .resolve(
+                "main",
+                &grants[0].path,
+                &grants[0].grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    &grants[1].path,
+                    &grants[1].grant_id,
+                    true,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+        assert!(access
+            .resolve(
+                "main",
+                &extra_grant.path,
+                &extra_grant.grant_id,
+                true,
+                Some(false)
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn drag_drop_verbatim_prefix_allows_windows_long_and_unc_paths_but_blocks_devices_and_sensitive(
+    ) {
+        // Allowed: regular Windows verbatim drive long path (>260 chars) and verbatim UNC path.
+        let long_segment = "a".repeat(260);
+        let long_drive_path = format!(r"\\?\C:\Users\alice\Documents\{long_segment}\report.md");
+        assert!(!is_sensitive_drag_drop_path(Path::new(&long_drive_path)));
+        assert!(!is_sensitive_drag_drop_path(Path::new(
+            r"\\?\UNC\fileserver\team-share\docs\quarterly-notes.md"
+        )));
+
+        // Blocked: Windows device namespaces and malformed UNC verbatim paths.
+        assert!(is_sensitive_drag_drop_path(Path::new(
+            r"\\.\PhysicalDrive0"
+        )));
+        assert!(is_sensitive_drag_drop_path(Path::new(
+            r"\\.\pipe\docker_engine"
+        )));
+        assert!(is_sensitive_drag_drop_path(Path::new(
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\report.md"
+        )));
+        assert!(is_sensitive_drag_drop_path(Path::new(
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\Users\alice\report.md"
+        )));
+        assert!(is_sensitive_drag_drop_path(Path::new(
+            r"\\?\UNC\fileserver"
+        )));
+        assert!(is_sensitive_drag_drop_path(Path::new(
+            r"\\?\UNC\.\share\report.md"
+        )));
+
+        // Blocked: sensitive system and credential paths behind verbatim drive or UNC prefixes.
+        assert!(is_sensitive_drag_drop_path(Path::new(
+            r"\\?\C:\Windows\System32\config\SAM"
+        )));
+        assert!(is_sensitive_drag_drop_path(Path::new(
+            r"\\?\C:\Users\alice\.ssh\id_rsa"
+        )));
+        assert!(is_sensitive_drag_drop_path(Path::new(
+            r"\\?\UNC\fileserver\share\.aws\credentials"
+        )));
+        assert!(is_sensitive_drag_drop_path(Path::new(
+            r"\\?\UNC\fileserver\c$\Windows\NTDS\ntds.dit"
+        )));
+    }
+
+    #[test]
+    fn resolve_allow_missing_handles_deleted_parent_safely_and_rejects_writes_and_traversal() {
+        let temp = temp_dir();
+        let parent = temp.path().join("removable-parent");
+        std::fs::create_dir_all(&parent).unwrap();
+        let file = parent.join("history.md");
+        std::fs::write(&file, b"v1").unwrap();
+        let expected_canonical = std::fs::canonicalize(&file).unwrap();
+
+        let access = AccessRegistry::default();
+        let read_grant = access
+            .grant_existing("main", &file, false, GrantSource::Recent)
+            .unwrap();
+        let write_grant = access
+            .grant_existing("main", &file, true, GrantSource::CurrentDocument)
+            .unwrap();
+
+        // Remove both the file and its parent directory.
+        std::fs::remove_dir_all(&parent).unwrap();
+
+        // Read-only `resolve_allow_missing` succeeds for the exact granted path.
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "main",
+                    &read_grant.path,
+                    &read_grant.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap(),
+            expected_canonical
+        );
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "main",
+                    &write_grant.path,
+                    &write_grant.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap(),
+            expected_canonical
+        );
+
+        // Write mode with missing parent must still fail.
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "main",
+                    &write_grant.path,
+                    &write_grant.grant_id,
+                    true,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::IO_ERROR
+        );
+
+        // Strict `resolve` (allow_missing = false) must still fail.
+        assert_eq!(
+            access
+                .resolve(
+                    "main",
+                    &read_grant.path,
+                    &read_grant.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::IO_ERROR
+        );
+
+        // Relative traversal components (`..` and `.`) must be rejected.
+        let dotdot_path = format!(
+            "{}/../removable-parent/history.md",
+            parent.to_string_lossy()
+        );
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "main",
+                    &dotdot_path,
+                    &read_grant.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::INVALID_PATH
+        );
+        let dot_path = format!("{}/./history.md", parent.to_string_lossy());
+        assert_eq!(
+            access
+                .resolve_allow_missing("main", &dot_path, &read_grant.grant_id, false, Some(false))
+                .unwrap_err()
+                .code,
+            codes::INVALID_PATH
+        );
+
+        // Mismatched sibling path in the deleted parent must be rejected.
+        let sibling_path = parent.join("other.md");
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "main",
+                    sibling_path.to_str().unwrap(),
+                    &read_grant.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+
+        // Wrong owner must be rejected before path normalization.
+        assert_eq!(
+            access
+                .resolve_allow_missing(
+                    "other-window",
+                    &read_grant.path,
+                    &read_grant.grant_id,
+                    false,
+                    Some(false)
+                )
+                .unwrap_err()
+                .code,
+            codes::ACCESS_DENIED
+        );
+
+        // If the deleted parent is replaced by a dangling symlink, reject it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(temp.path().join("nonexistent-target"), &parent).unwrap();
+            assert_eq!(
+                access
+                    .resolve_allow_missing(
+                        "main",
+                        &read_grant.path,
+                        &read_grant.grant_id,
+                        false,
+                        Some(false)
+                    )
+                    .unwrap_err()
+                    .code,
+                codes::ACCESS_DENIED
+            );
+        }
     }
 }
