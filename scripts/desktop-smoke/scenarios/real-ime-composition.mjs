@@ -1,10 +1,10 @@
-import { createScenarioIsolation } from '../lib/isolation.mjs'
 import {
   assertCondition,
   createPendingRealDeviceCheck,
   sleep,
   waitForCondition,
 } from '../lib/webdriver.mjs'
+import { runIsolatedScenario } from './lifecycle.mjs'
 
 export const SCENARIO_ID = 'real-ime-composition'
 export const IME_COMPOSITION_END_GRACE_MS = 50
@@ -44,26 +44,17 @@ export const SCENARIO_METADATA = {
 }
 
 export async function runScenario(harness, options = {}) {
-  const startedAt = new Date().toISOString()
-  const startedMs = Date.now()
-  const isolation = createScenarioIsolation(SCENARIO_ID, {
-    baseTempDir: options.baseTempDir,
-    keepTempDir: options.keepTempDir === true,
-  })
-
-  const assertions = []
-  let session = null
-
-  try {
+  return runIsolatedScenario(SCENARIO_METADATA, options, async ({ isolation, assertions, setSession }) => {
     const fixtureContent = '测试一\n测试二\n测试三\n'
     const documentPath = isolation.writeWorkspaceFixture('ime-real-composition.txt', fixtureContent)
 
-    session = await harness.launch({
+    const session = await harness.launch({
       scenarioId: SCENARIO_ID,
       args: [documentPath],
       env: isolation.env,
       isolation,
     })
+    setSession(session)
 
     await waitForCondition(
       async () => {
@@ -162,30 +153,12 @@ export async function runScenario(harness, options = {}) {
     })
 
     return {
-      id: SCENARIO_ID,
-      prGroup: SCENARIO_METADATA.prGroup,
-      riskPriority: SCENARIO_METADATA.riskPriority,
-      status: 'passed',
-      platform: process.platform,
-      startedAt,
-      finishedAt: new Date().toISOString(),
-      durationMs: Date.now() - startedMs,
-      isolationDir: isolation.rootDir,
-      assertions,
-      backendProof: {
-        fixturePath: documentPath,
-        graceWindowMs: IME_COMPOSITION_END_GRACE_MS,
-        observedEventSequence: eventTypes,
-        withinGraceElapsedMs: traceResult.withinGraceElapsedMs,
-        afterGraceElapsedMs: traceResult.afterGraceElapsedMs,
-        containerAlive: await session.isAlive(),
-      },
-      pendingRealDeviceChecks: SCENARIO_METADATA.pendingRealDeviceChecks,
+      fixturePath: documentPath,
+      graceWindowMs: IME_COMPOSITION_END_GRACE_MS,
+      observedEventSequence: eventTypes,
+      withinGraceElapsedMs: traceResult.withinGraceElapsedMs,
+      afterGraceElapsedMs: traceResult.afterGraceElapsedMs,
+      containerAlive: await session.isAlive(),
     }
-  } finally {
-    if (session) {
-      await session.close()
-    }
-    isolation.cleanup()
-  }
+  })
 }

@@ -2,7 +2,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  createScenarioIsolation,
   decodeWae1Envelope,
   readRecentFilesProof,
   sha256Buffer,
@@ -13,6 +12,7 @@ import {
   createPendingRealDeviceCheck,
   waitForCondition,
 } from '../lib/webdriver.mjs'
+import { runIsolatedScenario } from './lifecycle.mjs'
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 
@@ -54,18 +54,9 @@ export const SCENARIO_METADATA = {
 }
 
 export async function runScenario(harness, options = {}) {
-  const startedAt = new Date().toISOString()
-  const startedMs = Date.now()
   const repoRoot = options.repoRoot ? path.resolve(options.repoRoot) : REPO_ROOT
-  const isolation = createScenarioIsolation(SCENARIO_ID, {
-    baseTempDir: options.baseTempDir,
-    keepTempDir: options.keepTempDir === true,
-  })
 
-  const assertions = []
-  let session = null
-
-  try {
+  return runIsolatedScenario(SCENARIO_METADATA, options, async ({ isolation, assertions, setSession }) => {
     const securityConfig = verifyProductionSecurityConfig(repoRoot)
     assertions.push({
       name: 'production-csp-and-capabilities-strict',
@@ -80,12 +71,13 @@ export async function runScenario(harness, options = {}) {
     const authorizedBinaryPath = isolation.writeWorkspaceFixture('authorized-binary.bin', binaryPayload)
     const unauthorizedPath = isolation.writeUnauthorizedFixture('secret-outside-grant.txt', 'TOP-SECRET-UNGRANTED')
 
-    session = await harness.launch({
+    const session = await harness.launch({
       scenarioId: SCENARIO_ID,
       args: [authorizedTextPath],
       env: isolation.env,
       isolation,
     })
+    setSession(session)
 
     const runtimeSecurity = await session.evaluate(`() => {
       const violations = [];
@@ -262,29 +254,11 @@ export async function runScenario(harness, options = {}) {
     })
 
     return {
-      id: SCENARIO_ID,
-      prGroup: SCENARIO_METADATA.prGroup,
-      riskPriority: SCENARIO_METADATA.riskPriority,
-      status: 'passed',
-      platform: process.platform,
-      startedAt,
-      finishedAt: new Date().toISOString(),
-      durationMs: Date.now() - startedMs,
-      isolationDir: isolation.rootDir,
-      assertions,
-      backendProof: {
-        savedFilePath: authorizedTextPath,
-        savedFileSha256: sha256Buffer(savedDiskBytes),
-        wae1BinaryPath: authorizedBinaryPath,
-        wae1PayloadBytes: decodedWae1.payload.byteLength,
-        recentFiles: recentProof,
-      },
-      pendingRealDeviceChecks: SCENARIO_METADATA.pendingRealDeviceChecks,
+      savedFilePath: authorizedTextPath,
+      savedFileSha256: sha256Buffer(savedDiskBytes),
+      wae1BinaryPath: authorizedBinaryPath,
+      wae1PayloadBytes: decodedWae1.payload.byteLength,
+      recentFiles: recentProof,
     }
-  } finally {
-    if (session) {
-      await session.close()
-    }
-    isolation.cleanup()
-  }
+  })
 }

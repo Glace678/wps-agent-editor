@@ -1,6 +1,5 @@
 import fs from 'node:fs'
 import {
-  createScenarioIsolation,
   findResidualLockOrTempFiles,
   sha256Buffer,
 } from '../lib/isolation.mjs'
@@ -9,6 +8,7 @@ import {
   createPendingRealDeviceCheck,
   waitForCondition,
 } from '../lib/webdriver.mjs'
+import { runIsolatedScenario } from './lifecycle.mjs'
 
 export const SCENARIO_ID = 'unsaved-close-guard'
 
@@ -47,27 +47,18 @@ export const SCENARIO_METADATA = {
 }
 
 export async function runScenario(harness, options = {}) {
-  const startedAt = new Date().toISOString()
-  const startedMs = Date.now()
-  const isolation = createScenarioIsolation(SCENARIO_ID, {
-    baseTempDir: options.baseTempDir,
-    keepTempDir: options.keepTempDir === true,
-  })
-
-  const assertions = []
-  let session = null
-
-  try {
+  return runIsolatedScenario(SCENARIO_METADATA, options, async ({ isolation, assertions, setSession }) => {
     const initialContent = 'PR-B clean baseline content\n'
     const dirtyContent = `PR-B unsaved modification (${Date.now()})\n`
     const documentPath = isolation.writeWorkspaceFixture('dirty-close-guard.txt', initialContent)
 
-    session = await harness.launch({
+    const session = await harness.launch({
       scenarioId: SCENARIO_ID,
       args: [documentPath],
       env: isolation.env,
       isolation,
     })
+    setSession(session)
 
     await waitForCondition(
       async () => {
@@ -215,28 +206,10 @@ export async function runScenario(harness, options = {}) {
     })
 
     return {
-      id: SCENARIO_ID,
-      prGroup: SCENARIO_METADATA.prGroup,
-      riskPriority: SCENARIO_METADATA.riskPriority,
-      status: 'passed',
-      platform: process.platform,
-      startedAt,
-      finishedAt: new Date().toISOString(),
-      durationMs: Date.now() - startedMs,
-      isolationDir: isolation.rootDir,
-      assertions,
-      backendProof: {
-        savedFilePath: documentPath,
-        savedFileSha256: sha256Buffer(finalDiskBytes),
-        exitCode: exitOutcome.exitCode,
-        residualLockOrTempFiles: residualFiles,
-      },
-      pendingRealDeviceChecks: SCENARIO_METADATA.pendingRealDeviceChecks,
+      savedFilePath: documentPath,
+      savedFileSha256: sha256Buffer(finalDiskBytes),
+      exitCode: exitOutcome.exitCode,
+      residualLockOrTempFiles: residualFiles,
     }
-  } finally {
-    if (session) {
-      await session.close()
-    }
-    isolation.cleanup()
-  }
+  })
 }
