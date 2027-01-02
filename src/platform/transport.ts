@@ -105,6 +105,14 @@ export function configureTauriBindings(value: TauriBindings | undefined): void {
   configuredBindings = value
 }
 
+export function getCurrentDesktopWindowLabel(): string | undefined {
+  const internals = desktopGlobal()?.__TAURI_INTERNALS__
+  const webviewLabel = currentWebviewWindowLabel(internals)
+  if (webviewLabel) return webviewLabel
+  const windowLabel = internals?.metadata?.currentWindow?.label
+  return typeof windowLabel === 'string' && windowLabel.length > 0 ? windowLabel : undefined
+}
+
 export function isTauriAvailable(): boolean {
   return Boolean(bindings())
 }

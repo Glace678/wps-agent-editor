@@ -15,6 +15,7 @@ export type ErrorCode =
   | 'clipboard-unavailable'
   | 'clipboard-write-failed'
   | 'connection-failed'
+  | 'conversation-conflict'
   | 'conversation-corrupt'
   | 'conversion-failed'
   | 'credential-not-found'

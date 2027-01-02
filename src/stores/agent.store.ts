@@ -208,6 +208,22 @@ export function mergePreservedConversationMessages(
   if (overlap > 0) {
     return [...onDisk.slice(0, onDisk.length - overlap), ...incoming]
   }
+
+  const findCommonPrefix = (strictTimestamp: boolean): number => {
+    let prefix = 0
+    while (
+      prefix < maxOverlap
+      && sameConversationMessage(onDisk[prefix]!, incoming[prefix]!, strictTimestamp)
+    ) {
+      prefix++
+    }
+    return prefix
+  }
+
+  const commonPrefix = findCommonPrefix(true) || findCommonPrefix(false)
+  if (commonPrefix > 0) {
+    return [...onDisk, ...incoming.slice(commonPrefix)]
+  }
   return [...onDisk, ...incoming]
 }
 
@@ -340,6 +356,8 @@ interface AgentState {
   archivedMessageCounts: Record<string, number>
   /** Conversations whose in-memory history was trimmed below full disk length. */
   truncatedConversationIds: Record<string, true>
+  /** Last loaded or saved monotonic revision per conversationId in this window. */
+  conversationRevisions: Record<string, number>
   conversationSummaries: ConversationSummary[]
   codexImportResult: CodexImportResult | null
   isImportingCodex: boolean
@@ -376,8 +394,11 @@ interface AgentState {
   ensureConversationId: (agentId: string) => string
   isConversationTruncated: (conversationId: string) => boolean
   loadConversation: (agentId: string, conversation: ConversationRecord) => void
+  syncConversationRecord: (conversation: ConversationRecord) => void
+  setConversationRevision: (conversationId: string, revision: number) => void
   setConversationSummaries: (summaries: ConversationSummary[]) => void
   upsertConversationSummary: (summary: ConversationSummary) => void
+  removeConversationSummary: (conversationId: string) => void
   setCodexImportResult: (result: CodexImportResult | null) => void
   setIsImportingCodex: (value: boolean) => void
   setIsRunning: (v: boolean) => void
@@ -536,6 +557,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   conversationIds: {},
   archivedMessageCounts: {},
   truncatedConversationIds: {},
+  conversationRevisions: {},
   conversationSummaries: [],
   codexImportResult: null,
   isImportingCodex: false,
@@ -581,6 +603,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       conversationIds: nextConversationIds,
       archivedMessageCounts: pruneRecordByKeys(state.archivedMessageCounts, validIds),
       truncatedConversationIds: pruneRecordByKeys(state.truncatedConversationIds, validConversationIds),
+      conversationRevisions: pruneRecordByKeys(state.conversationRevisions, validConversationIds),
       drafts: pruneRecordByKeys(state.drafts, validIds),
       attachmentDrafts: pruneRecordByKeys(state.attachmentDrafts, validIds),
       lastRetryableRequest: nextLastRetryableRequest,
@@ -810,19 +833,27 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         }
       }
       const prevConversationId = state.conversationIds[agentId]
-      const nextTruncated = prevConversationId
-        && !isConversationReferencedByOtherAgent(state.conversationIds, agentId, prevConversationId)
+      const nextConversationId = crypto.randomUUID()
+      const shouldDropPrev = Boolean(
+        prevConversationId
+        && !isConversationReferencedByOtherAgent(state.conversationIds, agentId, prevConversationId),
+      )
+      const nextTruncated = shouldDropPrev && prevConversationId
         ? omitRecordKey(state.truncatedConversationIds, prevConversationId)
         : state.truncatedConversationIds
+      const baseRevisions = shouldDropPrev && prevConversationId
+        ? omitRecordKey(state.conversationRevisions, prevConversationId)
+        : state.conversationRevisions
       const nextLastRetryableRequest = state.lastRetryableRequest?.kind === 'single'
         && state.lastRetryableRequest.agentId === agentId
         ? null
         : state.lastRetryableRequest
       return {
         messages: { ...state.messages, [agentId]: [] },
-        conversationIds: { ...state.conversationIds, [agentId]: crypto.randomUUID() },
+        conversationIds: { ...state.conversationIds, [agentId]: nextConversationId },
         archivedMessageCounts: omitRecordKey(state.archivedMessageCounts, agentId),
         truncatedConversationIds: nextTruncated,
+        conversationRevisions: { ...baseRevisions, [nextConversationId]: 0 },
         lastRetryableRequest: nextLastRetryableRequest,
       }
     }),
@@ -835,6 +866,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     const existing = current.conversationIds[agentId]
     if (
       existing
+      && existing in current.conversationRevisions
       && !((current.archivedMessageCounts[agentId] ?? 0) > 0 && !current.truncatedConversationIds[existing])
     ) {
       return existing
@@ -844,10 +876,12 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       const hasArchived = (state.archivedMessageCounts[agentId] ?? 0) > 0
       const needsConversationId = !state.conversationIds[agentId]
       const needsTruncatedFlag = hasArchived && !state.truncatedConversationIds[id]
-      if (!needsConversationId && !needsTruncatedFlag) return state
+      const needsRevisionBaseline = !(id in state.conversationRevisions)
+      if (!needsConversationId && !needsTruncatedFlag && !needsRevisionBaseline) return state
       return {
         ...(needsConversationId ? { conversationIds: { ...state.conversationIds, [agentId]: id } } : {}),
         ...(needsTruncatedFlag ? { truncatedConversationIds: { ...state.truncatedConversationIds, [id]: true } } : {}),
+        ...(needsRevisionBaseline ? { conversationRevisions: { ...state.conversationRevisions, [id]: 0 } } : {}),
       }
     })
     return get().conversationIds[agentId]
@@ -878,12 +912,14 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     const convId = conversation.summary.id
     const prevConversationId = state.conversationIds[agentId]
     let nextTruncated = state.truncatedConversationIds
+    let nextRevisions = state.conversationRevisions
     if (
       prevConversationId
       && prevConversationId !== convId
       && !isConversationReferencedByOtherAgent(state.conversationIds, agentId, prevConversationId)
     ) {
       nextTruncated = omitRecordKey(nextTruncated, prevConversationId)
+      nextRevisions = omitRecordKey(nextRevisions, prevConversationId)
     }
     if (droppedPersistedCount > 0) {
       nextTruncated = nextTruncated[convId]
@@ -909,9 +945,77 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         ? { ...state.archivedMessageCounts, [agentId]: droppedPersistedCount }
         : omitRecordKey(state.archivedMessageCounts, agentId),
       truncatedConversationIds: nextTruncated,
+      conversationRevisions: {
+        ...nextRevisions,
+        [convId]: conversation.summary.revision ?? 0,
+      },
       lastRetryableRequest: nextLastRetryableRequest,
     }
   }),
+  syncConversationRecord: (conversation) => set((state) => {
+    const convId = conversation.summary.id
+    const persistedMapped: ChatMessage[] = conversation.messages.map(
+      ({ attachments, cacheUsage, providerId, model, ...message }) => ({
+        ...message,
+        attachmentPreviews: attachments,
+        ...(cacheUsage !== undefined ? { cacheUsage } : {}),
+        ...(providerId !== undefined ? { providerId } : {}),
+        ...(model !== undefined ? { model } : {}),
+        id: crypto.randomUUID(),
+      }),
+    )
+    const nextMessages = { ...state.messages }
+    const nextArchived = { ...state.archivedMessageCounts }
+    let nextTruncated = state.truncatedConversationIds
+    let anyTruncatedForConv = false
+
+    for (const [agentId, activeConvId] of Object.entries(state.conversationIds)) {
+      if (activeConvId !== convId) continue
+      const inFlightStreaming = (state.messages[agentId] || []).filter(isInFlightStreamingMessage)
+      const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats([
+        ...persistedMapped,
+        ...inFlightStreaming,
+      ])
+      nextMessages[agentId] = capped
+      if (droppedPersistedCount > 0) {
+        nextArchived[agentId] = droppedPersistedCount
+        anyTruncatedForConv = true
+      } else {
+        delete nextArchived[agentId]
+      }
+    }
+    if (anyTruncatedForConv) {
+      nextTruncated = nextTruncated[convId]
+        ? nextTruncated
+        : { ...nextTruncated, [convId]: true }
+    } else {
+      nextTruncated = omitRecordKey(nextTruncated, convId)
+    }
+
+    return {
+      messages: nextMessages,
+      archivedMessageCounts: nextArchived,
+      truncatedConversationIds: nextTruncated,
+      conversationRevisions: {
+        ...state.conversationRevisions,
+        [convId]: conversation.summary.revision ?? 0,
+      },
+      conversationSummaries: [
+        conversation.summary,
+        ...state.conversationSummaries.filter((item) => item.id !== convId),
+      ].sort((left, right) => right.updatedAt - left.updatedAt),
+    }
+  }),
+  setConversationRevision: (conversationId, revision) => set((state) => (
+    state.conversationRevisions[conversationId] === revision
+      ? state
+      : {
+          conversationRevisions: {
+            ...state.conversationRevisions,
+            [conversationId]: revision,
+          },
+        }
+  )),
   setConversationSummaries: (conversationSummaries) => set({ conversationSummaries }),
   upsertConversationSummary: (summary) => set((state) => ({
     conversationSummaries: [
@@ -919,6 +1023,12 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       ...state.conversationSummaries.filter((item) => item.id !== summary.id),
     ].sort((left, right) => right.updatedAt - left.updatedAt),
   })),
+  removeConversationSummary: (conversationId) => set((state) => {
+    const nextSummaries = state.conversationSummaries.filter((item) => item.id !== conversationId)
+    return nextSummaries.length === state.conversationSummaries.length
+      ? state
+      : { conversationSummaries: nextSummaries }
+  }),
   setCodexImportResult: (codexImportResult) => set({ codexImportResult }),
   setIsImportingCodex: (isImportingCodex) => set({ isImportingCodex }),
   setIsRunning: (v) => set({ isRunning: v }),

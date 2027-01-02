@@ -14,7 +14,31 @@ use crate::{
     error::{AppError, AppResult},
     state::AppState,
 };
-use tauri::{ipc::Channel, State, WebviewWindow};
+use serde::Serialize;
+use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State, WebviewWindow};
+
+pub const AGENT_CONVERSATIONS_CHANGED_EVENT: &str = "agents:conversations-changed";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentConversationsChangedPayload {
+    action: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conversation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<ConversationSummary>,
+    source_window_label: String,
+}
+
+fn broadcast_conversations_changed(app: &AppHandle, payload: AgentConversationsChangedPayload) {
+    for label in app.webview_windows().keys() {
+        if let Err(error) = app.emit_to(label, AGENT_CONVERSATIONS_CHANGED_EVENT, payload.clone()) {
+            log::warn!(
+                "Failed to emit {AGENT_CONVERSATIONS_CHANGED_EVENT} to window {label}: {error}"
+            );
+        }
+    }
+}
 
 #[tauri::command]
 pub async fn agents_list(state: State<'_, AppState>) -> AppResult<Vec<AgentConfig>> {
@@ -64,12 +88,24 @@ pub async fn agents_conversations_get(
 #[tauri::command]
 pub async fn agents_conversations_save(
     request: ConversationSaveRequest,
+    app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<ConversationRecord> {
     let store = state.conversations.clone();
-    tokio::task::spawn_blocking(move || store.save(request))
+    let record = tokio::task::spawn_blocking(move || store.save(request))
         .await
-        .map_err(|error| AppError::internal(format!("Conversation save task failed: {error}")))?
+        .map_err(|error| AppError::internal(format!("Conversation save task failed: {error}")))??;
+    broadcast_conversations_changed(
+        &app,
+        AgentConversationsChangedPayload {
+            action: "saved",
+            conversation_id: Some(record.summary.id.clone()),
+            summary: Some(record.summary.clone()),
+            source_window_label: window.label().to_owned(),
+        },
+    );
+    Ok(record)
 }
 
 async fn delete_conversation_and_evict_cache(
@@ -92,19 +128,50 @@ async fn delete_conversation_and_evict_cache(
 #[tauri::command]
 pub async fn agents_conversations_delete(
     id: String,
+    app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<bool> {
-    delete_conversation_and_evict_cache(&state.conversations, &state.agent_runtime, &id).await
+    let trimmed_id = id.trim().to_owned();
+    let deleted =
+        delete_conversation_and_evict_cache(&state.conversations, &state.agent_runtime, &id)
+            .await?;
+    if deleted {
+        broadcast_conversations_changed(
+            &app,
+            AgentConversationsChangedPayload {
+                action: "deleted",
+                conversation_id: Some(trimmed_id),
+                summary: None,
+                source_window_label: window.label().to_owned(),
+            },
+        );
+    }
+    Ok(deleted)
 }
 
 #[tauri::command]
 pub async fn agents_conversations_import_codex(
+    app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<CodexImportResult> {
     let store = state.conversations.clone();
-    tokio::task::spawn_blocking(move || store.import_codex())
+    let result = tokio::task::spawn_blocking(move || store.import_codex())
         .await
-        .map_err(|error| AppError::internal(format!("Codex import task failed: {error}")))?
+        .map_err(|error| AppError::internal(format!("Codex import task failed: {error}")))??;
+    if result.imported > 0 || result.updated > 0 {
+        broadcast_conversations_changed(
+            &app,
+            AgentConversationsChangedPayload {
+                action: "imported",
+                conversation_id: None,
+                summary: None,
+                source_window_label: window.label().to_owned(),
+            },
+        );
+    }
+    Ok(result)
 }
 
 fn validate_incoming_chat_messages(messages: &[ChatMessage]) -> AppResult<()> {
@@ -306,6 +373,7 @@ mod tests {
                     provider_id: None,
                     model: None,
                 }],
+                expected_revision: None,
             })
             .unwrap();
 
@@ -372,6 +440,7 @@ mod tests {
                     provider_id: None,
                     model: None,
                 }],
+                expected_revision: None,
             })
             .unwrap();
         let saved_b = store
@@ -388,6 +457,7 @@ mod tests {
                     provider_id: None,
                     model: None,
                 }],
+                expected_revision: None,
             })
             .unwrap();
 
@@ -426,6 +496,7 @@ mod tests {
                     provider_id: None,
                     model: None,
                 }],
+                expected_revision: None,
             })
             .unwrap();
         runtime.insert_attachment_session_for_test(&saved.summary.id, "sig-a", &"x".repeat(2048));

@@ -248,6 +248,7 @@ async function testMidStreamFailureAtMessageCapPersistsPartialAndPreservesOlderH
         archived: false,
         sourceSize: 0,
         sourceModifiedAt: 0,
+        revision: 0,
       },
       messages: diskMessages.map((m) => ({ ...m })),
     })
@@ -357,6 +358,7 @@ async function testMidStreamFailureAtMessageCapPersistsPartialAndPreservesOlderH
         archived: false,
         sourceSize: 0,
         sourceModifiedAt: 0,
+        revision: 0,
       },
       messages: Array.from({ length: MAX_MESSAGES_PER_AGENT }, (_, i) => ({
         role: i % 2 === 0 ? 'user' : 'assistant',
@@ -815,6 +817,7 @@ function testPersistedMessagesAndLoadConversationPreserveCacheMetadata(): void {
       archived: false,
       sourceSize: 0,
       sourceModifiedAt: 0,
+      revision: 0,
     },
     messages: saved,
   })
@@ -839,6 +842,7 @@ function testPersistedMessagesAndLoadConversationPreserveCacheMetadata(): void {
       archived: false,
       sourceSize: 0,
       sourceModifiedAt: 0,
+      revision: 0,
     },
     messages: [{ role: 'assistant', content: 'Old message', timestamp: 1_700_000_000_001 }],
   })
@@ -1055,6 +1059,7 @@ async function testMultiRoundStreamingIsolationToolCallsAndBadge(): Promise<void
       archived: false,
       sourceSize: 0,
       sourceModifiedAt: 0,
+      revision: 0,
     },
     messages: persistedSnapshots[0],
   }

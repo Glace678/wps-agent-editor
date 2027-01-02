@@ -316,6 +316,7 @@ pub(super) fn parse_codex_rollout_with_limits(
         archived,
         source_size: metadata.len(),
         source_modified_at: modified_at,
+        revision: 0,
     };
     Ok(ConversationRecord { summary, messages })
 }
@@ -806,6 +807,7 @@ mod tests {
             archived,
             source_size: metadata.len(),
             source_modified_at: modified_at,
+            revision: 0,
         };
         Ok(ConversationRecord { summary, messages })
     }

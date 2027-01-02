@@ -456,6 +456,7 @@ mod tests {
                     archived: false,
                     source_size: 4096,
                     source_modified_at: 2_000,
+                    revision: 0,
                 },
                 messages,
             },

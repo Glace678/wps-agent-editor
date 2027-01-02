@@ -131,6 +131,7 @@ fn damaged_index_is_rebuilt_from_valid_records() {
         archived: false,
         source_size: 0,
         source_modified_at: 0,
+        revision: 0,
     };
     atomic_write_json(
         &root.join(format!("{id}.json")),
@@ -224,6 +225,7 @@ fn delete_removes_record_and_backup_file() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
     // Second save triggers atomic_write_json backup creation (`{id}.json.bak`).
@@ -241,6 +243,7 @@ fn delete_removes_record_and_backup_file() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
     let record_path = root.join(format!("{id}.json"));
@@ -274,6 +277,7 @@ fn save_commits_primary_and_syncs_memory_when_index_write_fails() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
 
@@ -308,6 +312,7 @@ fn save_commits_primary_and_syncs_memory_when_index_write_fails() {
                     model: None,
                 },
             ],
+            expected_revision: None,
         })
         .unwrap();
     assert_eq!(updated.summary.title, "Committed Update");
@@ -327,6 +332,7 @@ fn save_commits_primary_and_syncs_memory_when_index_write_fails() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
     assert_eq!(inserted.summary.title, "Committed New");
@@ -371,6 +377,7 @@ fn save_commits_primary_and_syncs_memory_when_index_write_fails() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
 
@@ -414,6 +421,7 @@ fn save_returns_err_and_leaves_summaries_unchanged_when_primary_record_write_fai
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap_err();
     assert!(!err.message.is_empty());
@@ -443,6 +451,7 @@ fn scan_conversation_records_skips_concurrently_deleted_records() {
             archived: false,
             source_size: 0,
             source_modified_at: 0,
+            revision: 0,
         };
         atomic_write_json(
             &root.join(format!("{id}.json")),
@@ -523,6 +532,7 @@ fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
     // Second save populates `{id}.json.bak` with v1 before replacing `{id}.json` with v2.
@@ -540,6 +550,7 @@ fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
 
@@ -624,6 +635,7 @@ fn get_preserves_corrupt_primary_when_quarantine_fails_before_backup_restore() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
     store
@@ -640,6 +652,7 @@ fn get_preserves_corrupt_primary_when_quarantine_fails_before_backup_restore() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
 
@@ -695,6 +708,7 @@ fn get_does_not_fall_back_to_backup_on_unsupported_data_version() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
     store
@@ -711,6 +725,7 @@ fn get_does_not_fall_back_to_backup_on_unsupported_data_version() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
 
@@ -749,6 +764,7 @@ fn get_does_not_fall_back_to_backup_when_primary_is_missing() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
     store
@@ -765,6 +781,7 @@ fn get_does_not_fall_back_to_backup_when_primary_is_missing() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
 
@@ -826,6 +843,7 @@ fn corrupt_record_is_quarantined_once_and_second_startup_uses_fast_path() {
                     provider_id: None,
                     model: None,
                 }],
+                expected_revision: None,
             })
             .unwrap();
     }
@@ -906,6 +924,7 @@ fn id_mismatch_is_quarantined_and_unsupported_version_is_fatal() {
                     archived: false,
                     source_size: 0,
                     source_modified_at: 0,
+                    revision: 0,
                 },
                 messages: Vec::new(),
             },
@@ -1007,6 +1026,7 @@ fn background_reconcile_does_not_quarantine_concurrently_saved_record() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
 
@@ -1092,6 +1112,7 @@ fn delete_updates_summaries_and_write_epoch_when_index_write_fails() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
 
@@ -1172,6 +1193,7 @@ fn import_codex_commits_and_syncs_memory_when_index_write_fails() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
 
@@ -1264,6 +1286,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
             id: "too-many-msgs".into(),
             title: Some("Overflow".into()),
             messages: too_many_messages,
+            expected_revision: None,
         })
         .unwrap_err();
     assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
@@ -1286,6 +1309,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap_err();
     assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
@@ -1311,6 +1335,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap_err();
     assert_eq!(err.code, crate::error::codes::TOO_MANY_ATTACHMENTS);
@@ -1330,6 +1355,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                     provider_id: None,
                     model: None,
                 }],
+                expected_revision: None,
             })
             .unwrap();
     }
@@ -1349,6 +1375,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
 
@@ -1366,6 +1393,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap_err();
     assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
@@ -1392,6 +1420,7 @@ fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
                     provider_id: None,
                     model: None,
                 }],
+                expected_revision: None,
             })
             .unwrap();
     }
@@ -1421,6 +1450,7 @@ fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
 
@@ -1461,6 +1491,7 @@ fn reopen_with_corrupt_primary_and_valid_backup_recovers_via_startup_scan() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
     store
@@ -1477,6 +1508,7 @@ fn reopen_with_corrupt_primary_and_valid_backup_recovers_via_startup_scan() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
     drop(store);
@@ -1543,6 +1575,7 @@ fn reopen_with_corrupt_primary_and_valid_backup_recovers_via_background_reconcil
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
     store
@@ -1559,6 +1592,7 @@ fn reopen_with_corrupt_primary_and_valid_backup_recovers_via_background_reconcil
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
     drop(store);
@@ -1644,6 +1678,7 @@ fn directory_ids_match_index_rejects_duplicate_ids_and_reopen_preserves_all_conv
                     provider_id: None,
                     model: None,
                 }],
+                expected_revision: None,
             })
             .unwrap();
     }
@@ -1707,6 +1742,7 @@ fn get_backup_restore_succeeds_when_index_rewrite_fails() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap();
     let v2 = store
@@ -1735,6 +1771,7 @@ fn get_backup_restore_succeeds_when_index_rewrite_fails() {
                     model: None,
                 },
             ],
+            expected_revision: None,
         })
         .unwrap();
 
@@ -1770,6 +1807,7 @@ fn summaries_match_detects_drift_in_any_metadata_field() {
         archived: false,
         source_size: 1024,
         source_modified_at: 1_700_000_005_000,
+        revision: 0,
     };
 
     let left = vec![Arc::new(base.clone())];
@@ -1887,6 +1925,7 @@ fn save_and_reload_preserves_cache_usage_provider_id_and_model() {
                     model: Some("gemini-2.5-pro".into()),
                 },
             ],
+            expected_revision: None,
         })
         .unwrap();
 
@@ -1977,6 +2016,7 @@ fn save_and_load_preserves_structured_tool_calls_and_legacy_messages_deserialize
                     model: None,
                 },
             ],
+            expected_revision: None,
         })
         .unwrap();
 
@@ -2036,6 +2076,7 @@ fn save_enforces_tool_call_count_and_name_caps() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap_err();
     assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
@@ -2058,6 +2099,7 @@ fn save_enforces_tool_call_count_and_name_caps() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap_err();
     assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
@@ -2080,8 +2122,293 @@ fn save_enforces_tool_call_count_and_name_caps() {
                 provider_id: None,
                 model: None,
             }],
+            expected_revision: None,
         })
         .unwrap_err();
     assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
     assert_eq!(err.details.as_ref().unwrap()["kind"], "message-tool-action");
+}
+
+#[test]
+fn save_rejects_stale_expected_revision_without_overwriting_disk() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(temp.path().join("data"), temp.path()).unwrap();
+
+    let missing_err = store
+        .save(ConversationSaveRequest {
+            id: "conv-cas-missing".into(),
+            title: None,
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "ghost".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: Some(1),
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+            expected_revision: Some(1),
+        })
+        .unwrap_err();
+    assert_eq!(missing_err.code, crate::error::codes::CONVERSATION_CONFLICT);
+    let missing_details = missing_err.details.as_ref().unwrap();
+    assert_eq!(missing_details["conversationId"], "conv-cas-missing");
+    assert_eq!(missing_details["expectedRevision"], 1);
+    assert_eq!(missing_details["actualRevision"], 0);
+    assert_eq!(missing_details["actualMessageCount"], 0);
+
+    let first = store
+        .save(ConversationSaveRequest {
+            id: "conv-cas-1".into(),
+            title: Some("CAS Conversation".into()),
+            messages: vec![ConversationMessage {
+                role: ChatRole::User,
+                content: "Turn 1".into(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: Some(1_000),
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            }],
+            expected_revision: Some(0),
+        })
+        .unwrap();
+    assert_eq!(first.summary.revision, 1);
+
+    let window_a = store
+        .save(ConversationSaveRequest {
+            id: "conv-cas-1".into(),
+            title: None,
+            messages: vec![
+                ConversationMessage {
+                    role: ChatRole::User,
+                    content: "Turn 1".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: Some(1_000),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                },
+                ConversationMessage {
+                    role: ChatRole::Assistant,
+                    content: "Window A reply".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: Some(2_000),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                },
+            ],
+            expected_revision: Some(1),
+        })
+        .unwrap();
+    assert_eq!(window_a.summary.revision, 2);
+    assert!(window_a.summary.updated_at > first.summary.updated_at);
+
+    // Window B attempts to save with stale expected_revision = 1
+    let conflict = store
+        .save(ConversationSaveRequest {
+            id: "conv-cas-1".into(),
+            title: None,
+            messages: vec![
+                ConversationMessage {
+                    role: ChatRole::User,
+                    content: "Turn 1".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: Some(1_000),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                },
+                ConversationMessage {
+                    role: ChatRole::User,
+                    content: "Window B stale overwrite".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: Some(3_000),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                },
+            ],
+            expected_revision: Some(1),
+        })
+        .unwrap_err();
+    assert_eq!(conflict.code, crate::error::codes::CONVERSATION_CONFLICT);
+    let details = conflict.details.as_ref().unwrap();
+    assert_eq!(details["conversationId"], "conv-cas-1");
+    assert_eq!(details["expectedRevision"], 1);
+    assert_eq!(details["actualRevision"], 2);
+    assert_eq!(details["actualUpdatedAt"], window_a.summary.updated_at);
+    assert_eq!(details["actualMessageCount"], 2);
+
+    // Disk must still hold Window A's saved turns untouched
+    let on_disk = store.get("conv-cas-1").unwrap();
+    assert_eq!(on_disk.summary.revision, 2);
+    assert_eq!(on_disk.messages.len(), 2);
+    assert_eq!(on_disk.messages[1].content, "Window A reply");
+}
+
+#[test]
+fn save_clamps_imported_message_count_and_preserves_codex_continuation() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let sessions = home.join(".codex/sessions/2026/08/30");
+    fs::create_dir_all(&sessions).unwrap();
+
+    let id = "01a0508c-c581-73f1-80e2-111111111111";
+    let rollout_path = sessions.join(format!("rollout-2026-08-30T01-00-00-{id}.jsonl"));
+    let initial_rollout = format!(
+        concat!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":\"/work\",\"model_provider\":\"openai\"}}}}\n",
+            "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"U1\"}}}}\n",
+            "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"agent_message\",\"message\":\"A1\"}}}}\n",
+            "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"U2\"}}}}\n",
+            "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"agent_message\",\"message\":\"A2\"}}}}\n"
+        ),
+        id = id
+    );
+    fs::write(&rollout_path, &initial_rollout).unwrap();
+
+    let store = ConversationStore::with_codex_home(
+        temp.path().join("data"),
+        home.join(".codex"),
+        new_recovery_notices(),
+    )
+    .unwrap();
+    let imported = store.import_codex().unwrap();
+    assert_eq!(imported.imported, 1);
+
+    let after_import = store.get(id).unwrap();
+    assert_eq!(after_import.summary.imported_message_count, 4);
+    assert_eq!(after_import.summary.message_count, 4);
+    assert_eq!(after_import.summary.revision, 1);
+
+    // Save with fewer messages than previous imported_message_count (4 -> 2)
+    let clamped = store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: None,
+            messages: after_import.messages[..2].to_vec(),
+            expected_revision: Some(1),
+        })
+        .unwrap();
+    assert_eq!(clamped.summary.message_count, 2);
+    assert_eq!(clamped.summary.imported_message_count, 2);
+    assert!(clamped.summary.imported_message_count <= clamped.summary.message_count);
+    assert_eq!(clamped.summary.revision, 2);
+
+    // Append a local continuation turn on top of the clamped conversation
+    let mut with_local = clamped.messages.clone();
+    with_local.push(ConversationMessage {
+        role: ChatRole::User,
+        content: "Local continuation after clamp".into(),
+        attachments: None,
+        tool_calls: None,
+        timestamp: Some(5_000),
+        cache_usage: None,
+        provider_id: None,
+        model: None,
+    });
+    let saved_local = store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: None,
+            messages: with_local,
+            expected_revision: Some(2),
+        })
+        .unwrap();
+    assert_eq!(saved_local.summary.imported_message_count, 2);
+    assert_eq!(saved_local.summary.message_count, 3);
+    assert_eq!(saved_local.summary.revision, 3);
+
+    // Update upstream Codex rollout and re-import; local continuation must survive
+    let updated_rollout = format!(
+        "{initial_rollout}{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"U3 upstream\"}}}}\n"
+    );
+    fs::write(&rollout_path, updated_rollout).unwrap();
+
+    let reimported = store.import_codex().unwrap();
+    assert_eq!(reimported.updated, 1);
+    let final_record = store.get(id).unwrap();
+    assert_eq!(final_record.summary.revision, 4);
+    assert_eq!(final_record.summary.imported_message_count, 5);
+    assert_eq!(final_record.summary.message_count, 6);
+    assert!(
+        final_record
+            .messages
+            .iter()
+            .any(|msg| msg.content == "Local continuation after clamp"),
+        "local continuation must be preserved on Codex re-import"
+    );
+}
+
+#[test]
+fn legacy_json_without_revision_deserializes_as_zero_and_upgrades_on_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    fs::create_dir_all(&root).unwrap();
+
+    let legacy_id = "legacy-conv-no-rev";
+    let legacy_json = serde_json::json!({
+        "version": DATA_SCHEMA_VERSION,
+        "conversation": {
+            "summary": {
+                "id": legacy_id,
+                "title": "Legacy Chat",
+                "source": "native",
+                "createdAt": 1_700_000_000_000u64,
+                "updatedAt": 1_700_000_000_500u64,
+                "messageCount": 1,
+                "importedMessageCount": 0,
+                "archived": false,
+                "sourceSize": 0,
+                "sourceModifiedAt": 0
+            },
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Hello legacy",
+                    "timestamp": 1_700_000_000_000u64
+                }
+            ]
+        }
+    });
+    fs::write(
+        root.join(format!("{legacy_id}.json")),
+        serde_json::to_vec_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+
+    let store = ConversationStore::new(root, temp.path()).unwrap();
+    let loaded = store.get(legacy_id).unwrap();
+    assert_eq!(loaded.summary.revision, 0);
+
+    let upgraded = store
+        .save(ConversationSaveRequest {
+            id: legacy_id.into(),
+            title: None,
+            messages: vec![
+                loaded.messages[0].clone(),
+                ConversationMessage {
+                    role: ChatRole::Assistant,
+                    content: "Upgraded reply".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: Some(1_700_000_001_000),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                },
+            ],
+            expected_revision: Some(0),
+        })
+        .unwrap();
+    assert_eq!(upgraded.summary.revision, 1);
+    assert_eq!(upgraded.summary.message_count, 2);
 }
