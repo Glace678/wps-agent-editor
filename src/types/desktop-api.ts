@@ -157,7 +157,11 @@ export interface FilesApi {
   selectFolder: () => Promise<GrantedPath | null>
   selectFile: (kind?: FileDialogKind) => Promise<GrantedPath | null>
   selectAttachments: () => Promise<GrantedPath[]>
-  selectSaveFile: (defaultName?: string, filters?: SaveFileFilter[]) => Promise<GrantedPath | null>
+  selectSaveFile: (
+    defaultName?: string,
+    filters?: SaveFileFilter[],
+    strictFilters?: boolean,
+  ) => Promise<GrantedPath | null>
   stat: (filePath: string) => Promise<FileStatInfo>
   rename: (filePath: string, newName: string) => Promise<FileMutationResult>
   delete: (filePath: string) => Promise<FileMutationResult>

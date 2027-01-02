@@ -80,6 +80,7 @@ export const fr = {
     documentZoom: 'Zoom du document {percent}%',
     externalSaveConflict: 'Ce fichier a été modifié par un autre programme. OK le recharge et abandonne ces modifications ; Annuler enregistre les modifications sous un nouveau nom.',
     saveAsDirtyTabBlocked: 'Le fichier cible est déjà ouvert dans cette fenêtre avec des modifications non enregistrées. Enregistrez ou fermez d’abord cet onglet, ou choisissez un autre nom de fichier.',
+    saveAsUnsupportedExtension: 'Ce document ne peut pas être enregistré avec l’extension sélectionnée. Veuillez choisir un format pris en charge ({formats}).',
     externalChangeCleanNotice: 'Ce fichier a été mis à jour en externe. Rechargez-le pour afficher la dernière version.',
     externalChangeDirtyNotice: 'Ce fichier a été modifié en externe alors que vous avez des modifications non enregistrées.',
     externalChangeReload: 'Recharger',

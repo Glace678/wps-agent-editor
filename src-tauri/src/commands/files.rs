@@ -1464,12 +1464,14 @@ pub async fn files_select_save_file(
     window: WebviewWindow,
     default_name: Option<String>,
     filters: Option<Vec<SaveFileFilter>>,
+    strict_filters: Option<bool>,
     state: State<'_, AppState>,
 ) -> AppResult<Option<GrantedPath>> {
     let owner = window.label().to_owned();
     let app = window.app_handle().clone();
+    let strict = strict_filters.unwrap_or(false);
     let selected = tauri::async_runtime::spawn_blocking(move || {
-        dialogs::select_save_file(&app, default_name.as_deref(), filters.as_deref())
+        dialogs::select_save_file(&app, default_name.as_deref(), filters.as_deref(), strict)
     })
     .await
     .map_err(|error| AppError::internal(format!("Save dialog failed: {error}")))??;

@@ -1223,6 +1223,7 @@ async function testSelectSaveFileFilterContract(): Promise<void> {
     { name: 'CSV', extensions: ['csv'] },
   ])
   await desktopApi.files.selectSaveFile('notes.txt', [])
+  await desktopApi.files.selectSaveFile('report.docx', undefined, true)
 
   assert.deepEqual(capturedCalls, [
     { command: 'files_select_save_file', args: undefined },
@@ -1241,6 +1242,10 @@ async function testSelectSaveFileFilterContract(): Promise<void> {
       },
     },
     { command: 'files_select_save_file', args: { defaultName: 'notes.txt' } },
+    {
+      command: 'files_select_save_file',
+      args: { defaultName: 'report.docx', strictFilters: true },
+    },
   ])
 }
 

@@ -1188,7 +1188,9 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
           || (isLegacySource && target === resolveSavePathForSpreadsheet(filePath))
         ) {
           const defaultName = target.split(/[/\\]/).pop() || 'workbook.xlsx'
-          const selected = await selectGuardedSaveAsPath(defaultName, filePath)
+          const selected = await selectGuardedSaveAsPath(defaultName, filePath, {
+            allowedExtensions: ['xlsx', 'csv'],
+          })
           if (!selected || !isCurrent()) throw new Error(t('errors.cancelled'))
           target = selected
         }
@@ -1281,8 +1283,13 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
               await pendingReload.promise
               return
             } else if (choice === 'save-as') {
-              const defaultName = wroteTarget.split(/[/\\]/).pop() || 'workbook.xlsx'
-              const selected = await selectGuardedSaveAsPath(defaultName, filePath)
+              const defaultName = wroteTarget.split(/[/\\]/).pop() || (isCsvTarget ? 'workbook.csv' : 'workbook.xlsx')
+              const selected = await selectGuardedSaveAsPath(defaultName, filePath, {
+                allowedExtensions: isCsvTarget ? ['csv'] : ['xlsx'],
+                filters: isCsvTarget
+                  ? [{ name: 'CSV', extensions: ['csv'] }]
+                  : [{ name: 'Excel Workbook', extensions: ['xlsx'] }],
+              })
               if (!selected || !isCurrent()) {
                 throw new Error(t('errors.cancelled'))
               }
