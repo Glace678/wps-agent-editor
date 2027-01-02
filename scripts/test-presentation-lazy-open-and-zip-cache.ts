@@ -354,9 +354,248 @@ async function testUsePresentationSlidesLazyOpenAndZipCache() {
   }
 }
 
+async function buildSyntheticDeckWithMedia(slideCount: number, mediaCount: number): Promise<ArrayBuffer> {
+  const baseBuffer = await buildSyntheticDeck(slideCount)
+  const zip = await JSZip.loadAsync(baseBuffer)
+  for (let i = 1; i <= mediaCount; i += 1) {
+    zip.file(`ppt/media/image${i}.bin`, new Uint8Array(4096).fill(i % 251))
+  }
+  zip.file('ppt/charts/chart1.xml', '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>')
+  zip.file('ppt/embeddings/embedded1.bin', new Uint8Array(2048).fill(7))
+  return zip.generateAsync({ type: 'arraybuffer', compression: 'STORE' })
+}
+
+async function testZipXmlReaderPrunesNonSlideEntriesAndHandlesDisposeRace() {
+  const env = createDomEnv()
+  const buffer = await buildSyntheticDeckWithMedia(4, 3)
+  const originalLoadAsync = JSZip.loadAsync
+  const capturedZips: JSZip[] = []
+  JSZip.loadAsync = (async (...args: Parameters<typeof JSZip.loadAsync>) => {
+    const zip = await originalLoadAsync.apply(JSZip, args)
+    capturedZips.push(zip)
+    return zip
+  }) as typeof JSZip.loadAsync
+
+  try {
+    const reader = createPptxZipXmlReader(buffer)
+
+    const xml0 = await reader.readSlideXml(0)
+    assert.match(xml0, /Slide 1 Heading/)
+    assert.equal(parsePresentationSlideMotion(xml0).steps.length, 1)
+    assert.equal(parsePresentationSlideMotion(xml0).transition.kind, 'push')
+
+    assert.equal(capturedZips.length, 1)
+    const openedZipKeys = Object.keys(capturedZips[0].files).sort()
+    assert.deepEqual(
+      openedZipKeys,
+      [
+        'ppt/slides/slide1.xml',
+        'ppt/slides/slide2.xml',
+        'ppt/slides/slide3.xml',
+        'ppt/slides/slide4.xml',
+      ],
+      '打开归档后应仅保留幻灯片 XML 条目，剔除 ppt/media/*、图表与嵌入对象等非幻灯片条目',
+    )
+    assert.equal(
+      openedZipKeys.filter((name) => name.startsWith('ppt/media/')).length,
+      0,
+      '不得保留任何 ppt/media/* 条目',
+    )
+    for (const slidePath of openedZipKeys) {
+      const entry = capturedZips[0].files[slidePath] as unknown as {
+        _data?: { compressedContent?: Uint8Array }
+      }
+      const compressed = entry._data?.compressedContent
+      if (compressed instanceof Uint8Array) {
+        assert.equal(
+          compressed.buffer.byteLength,
+          compressed.byteLength,
+          `${slidePath} 的压缩视图应与完整 PPTX ArrayBuffer 脱离，避免常驻媒体缓冲`,
+        )
+      }
+    }
+
+    // 裁剪后仍可正常读取其余幻灯片与批量读取。
+    const xml3 = await reader.readSlideXml(3)
+    assert.match(xml3, /Slide 4 Heading/)
+    const batch = await reader.readSlideXmlBatch([0, 2])
+    assert.equal(batch.length, 4)
+    assert.match(batch[0], /Slide 1 Heading/)
+    assert.equal(batch[1], '')
+    assert.match(batch[2], /Slide 3 Heading/)
+    reader.dispose()
+
+    // 并发竞态：ensureOpen 异步解析尚未完成时立即 dispose，必须丢弃临时归档并返回空字符串。
+    let resolveLoad!: (zip: JSZip) => void
+    const pendingZip = await originalLoadAsync.call(JSZip, buffer)
+    JSZip.loadAsync = (() => new Promise<JSZip>((resolve) => {
+      resolveLoad = resolve
+    })) as typeof JSZip.loadAsync
+
+    const raceReader = createPptxZipXmlReader(buffer)
+    const readPromise = raceReader.readSlideXml(0)
+    raceReader.dispose()
+    resolveLoad(pendingZip)
+
+    assert.equal(await readPromise, '')
+    assert.equal(
+      Object.keys(pendingZip.files).length,
+      0,
+      'ensureOpen 完成前被 dispose 时，应清空临时 JSZip 条目并阻止写回',
+    )
+  } finally {
+    JSZip.loadAsync = originalLoadAsync
+    env.cleanup()
+  }
+}
+
+async function testPresentationExitReleaseAndReentryRebuild() {
+  const env = createDomEnv()
+  const deckBuffer = await buildSyntheticDeckWithMedia(6, 4)
+  const revisedDeckBuffer = await buildSyntheticDeckWithMedia(3, 2)
+  const originalLoadAsync = JSZip.loadAsync
+  let loadAsyncCalls = 0
+  const capturedZips: JSZip[] = []
+  JSZip.loadAsync = (async (...args: Parameters<typeof JSZip.loadAsync>) => {
+    loadAsyncCalls += 1
+    const zip = await originalLoadAsync.apply(JSZip, args)
+    capturedZips.push(zip)
+    return zip
+  }) as typeof JSZip.loadAsync
+
+  try {
+    const { act, createElement } = await import('react')
+    const { createRoot } = await import('react-dom/client')
+    const { usePresentationSlides } = await import('../src/lightweight-office/editors/use-presentation-slides')
+
+    const file = new PresentationFileSession('/mock/exit-release-and-reentry.pptx')
+    file.bytes = deckBuffer
+    const isPresentingRef = { current: false }
+    let latest!: ReturnType<typeof usePresentationSlides>
+    let currentRevision = 0
+
+    function Harness({ revision }: { revision: number }) {
+      latest = usePresentationSlides({
+        file,
+        contentRevision: revision,
+        retryToken: 0,
+        isPresentingRef,
+      })
+      return createElement('div', { ref: latest.slideHostRef })
+    }
+
+    const container = document.getElementById('root')!
+    const root = createRoot(container)
+    await act(async () => {
+      root.render(createElement(Harness, { revision: currentRevision }))
+    })
+
+    const waitReady = async () => {
+      const deadline = Date.now() + 10_000
+      while (latest.loading && Date.now() < deadline) {
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 15))
+        })
+      }
+      assert.equal(latest.loading, false)
+      assert.equal(latest.loadError, null)
+    }
+
+    await waitReady()
+    const loadAsyncAfterOpen = loadAsyncCalls
+
+    // 首次进入放映模式：惰性创建读取器并加载第 1 页动画 XML。
+    isPresentingRef.current = true
+    await act(async () => {
+      latest.prepareSlideRuntime(latest.viewer!, 0, true)
+      await new Promise((resolve) => setTimeout(resolve, 40))
+    })
+    assert.equal(loadAsyncCalls, loadAsyncAfterOpen + 1)
+    const readerZip = capturedZips[capturedZips.length - 1]
+    assert.equal(
+      Object.keys(readerZip.files).filter((name) => name.startsWith('ppt/media/')).length,
+      0,
+      '放映模式下创建的读取器不得保留 ppt/media/* 条目',
+    )
+
+    // 退出放映模式：释放读取器与幻灯片 XML 缓存。
+    isPresentingRef.current = false
+    const evictedOnExit = latest.releasePresentationXmlReader()
+    assert.ok(evictedOnExit >= 2, `退出放映应释放读取器与缓存条目，实际返回 ${evictedOnExit}`)
+    assert.equal(latest.releasePresentationXmlReader(), 0, '重复调用 releasePresentationXmlReader 应幂等')
+
+    // 退回普通模式翻页不应触发重建或额外 JSZip.loadAsync。
+    await act(async () => {
+      await latest.goToSlide(1)
+    })
+    assert.equal(loadAsyncCalls, loadAsyncAfterOpen + 1)
+
+    // 再次进入放映模式：依据 file.bytes 透明重建读取器并正常读取动画 XML。
+    isPresentingRef.current = true
+    await act(async () => {
+      await latest.goToSlide(0)
+      latest.prepareSlideRuntime(latest.viewer!, 0, true)
+      await new Promise((resolve) => setTimeout(resolve, 40))
+    })
+    assert.equal(
+      loadAsyncCalls,
+      loadAsyncAfterOpen + 2,
+      '再次进入放映模式应透明重建 PptxZipXmlReader',
+    )
+    const rebuiltZip = capturedZips[capturedZips.length - 1]
+    assert.equal(
+      Object.keys(rebuiltZip.files).filter((name) => name.startsWith('ppt/media/')).length,
+      0,
+      '重建后的读取器同样不得保留 ppt/media/* 条目',
+    )
+    // 验证重建后第 1 页点击动画仍可正常推进。
+    let advanced = false
+    await act(async () => {
+      latest.advancePresentation()
+      // 第 1 页有 1 个点击动画，推进一次动画时应停留在第 0 页而非直接翻页。
+      advanced = latest.currentSlide === 0
+    })
+    assert.equal(advanced, true, '重新进入放映模式后动画步骤应完整可用')
+
+    // 编辑导致 contentRevision 更新后，再次放映应读取最新 file.bytes。
+    isPresentingRef.current = false
+    latest.releasePresentationXmlReader()
+    file.bytes = revisedDeckBuffer
+    currentRevision = 1
+    await act(async () => {
+      root.render(createElement(Harness, { revision: currentRevision }))
+    })
+    await waitReady()
+    assert.equal(latest.slideCount, 3)
+
+    const loadAsyncAfterRevision = loadAsyncCalls
+    isPresentingRef.current = true
+    await act(async () => {
+      latest.prepareSlideRuntime(latest.viewer!, 0, true)
+      await new Promise((resolve) => setTimeout(resolve, 40))
+    })
+    assert.equal(loadAsyncCalls, loadAsyncAfterRevision + 1)
+    const revisedZip = capturedZips[capturedZips.length - 1]
+    assert.deepEqual(
+      Object.keys(revisedZip.files).sort(),
+      ['ppt/slides/slide1.xml', 'ppt/slides/slide2.xml', 'ppt/slides/slide3.xml'],
+      'contentRevision 更新后重建的读取器应使用最新 file.bytes',
+    )
+
+    await act(async () => {
+      root.unmount()
+    })
+  } finally {
+    JSZip.loadAsync = originalLoadAsync
+    env.cleanup()
+  }
+}
+
 async function main() {
   await testZipXmlReaderSingleOpenAndGuards()
   await testUsePresentationSlidesLazyOpenAndZipCache()
+  await testZipXmlReaderPrunesNonSlideEntriesAndHandlesDisposeRace()
+  await testPresentationExitReleaseAndReentryRebuild()
   console.log('Presentation lazy open and cached ZIP XML reader regressions passed')
 }
 
