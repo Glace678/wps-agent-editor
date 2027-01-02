@@ -301,6 +301,25 @@ try {
       'browser must be installed before the Playwright steps that use it in each CI job',
     )
   }
+  const verifyFrontendJob = ciJobBlocks.find((job) => /^  verify-frontend-checks:\s*$/m.test(job))
+  const verifyRustJob = ciJobBlocks.find((job) => /^  verify-rust:\s*$/m.test(job))
+  assert.ok(verifyFrontendJob, 'ci.yml must define verify-frontend-checks')
+  assert.ok(verifyRustJob, 'ci.yml must define verify-rust')
+  assert.doesNotMatch(
+    verifyFrontendJob,
+    /\bnpm run check:generated\b/,
+    'verify-frontend-checks does not install Tauri system libs and must not run check:generated',
+  )
+  assert.match(
+    verifyFrontendJob,
+    /\bnpm run check:commands\b/,
+    'verify-frontend-checks should still verify the Node-only command contract',
+  )
+  assert.match(
+    verifyRustJob,
+    /\bnpm run check:generated\b/,
+    'verify-rust must run check:generated where Rust and Tauri system libs are installed',
+  )
   const verifyGateJob = ciJobBlocks.find((job) => /^  verify:\s*$/m.test(job))
   assert.ok(verifyGateJob, 'ci.yml must keep the aggregate verify gate job')
   for (const requiredJob of ['verify-frontend-checks', 'verify-rust', 'verify-web-build-smoke', 'verify-e2e']) {

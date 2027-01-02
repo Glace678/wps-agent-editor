@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,7 @@ pub const ERR_READ_ONLY_PRESENTATION: &str = "READ_ONLY_PRESENTATION";
 pub const ERR_UNSUPPORTED_INACTIVE_FORMAT: &str = "UNSUPPORTED_INACTIVE_FORMAT";
 pub const ERR_CANCELLED: &str = "CANCELLED";
 pub const ERR_IO_FAILURE: &str = "IO_FAILURE";
+pub const ERR_DUPLICATE_WRITE_TARGET: &str = "DUPLICATE_WRITE_TARGET";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -288,6 +290,7 @@ pub fn preflight_coordinated_plan(
 ) -> PreparedCoordinatedPlan {
     let mut ledger = ExecutionLedger::new(run_id);
     let mut targets = Vec::new();
+    let mut seen_write_keys = HashSet::new();
 
     for req in requests {
         let raw_path = Path::new(&req.path);
@@ -392,6 +395,21 @@ pub fn preflight_coordinated_plan(
             };
 
         let key = path_key(&resolved);
+        if seen_write_keys.contains(&key) {
+            ledger.push_entry(FileExecutionEntry {
+                path_key: key,
+                path: req.path.clone(),
+                role: FileRole::WriteTarget,
+                status: FileExecutionStatus::Failed,
+                base_revision: None,
+                new_revision: None,
+                rollback_token: None,
+                error_code: Some(ERR_DUPLICATE_WRITE_TARGET.to_owned()),
+                error_message: Some("Duplicate write target in coordinated plan".to_owned()),
+                post_commit_warnings: Vec::new(),
+            });
+            continue;
+        }
         if is_presentation_path(&resolved) {
             ledger.push_entry(FileExecutionEntry {
                 path_key: key,
@@ -464,6 +482,7 @@ pub fn preflight_coordinated_plan(
             }
         };
 
+        seen_write_keys.insert(key.clone());
         let ledger_index = ledger.push_entry(FileExecutionEntry {
             path_key: key.clone(),
             path: req.path.clone(),
@@ -1040,5 +1059,221 @@ mod tests {
             plan.ledger.entries[0].error_code.as_deref(),
             Some(ERR_READ_ONLY_PRESENTATION)
         );
+    }
+
+    #[tokio::test]
+    async fn duplicate_canonical_write_target_rejected_in_preflight_without_aborting_downstream() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = test_file_services(temp.path());
+        let runtime = AgentRuntime::default();
+
+        let sub_dir = temp.path().join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let notes = temp.path().join("notes.md");
+        let summary = temp.path().join("summary.md");
+        std::fs::write(&notes, "initial-notes").unwrap();
+        std::fs::write(&summary, "initial-summary").unwrap();
+
+        let notes_grant = files
+            .access
+            .grant_existing("main", &notes, true, GrantSource::CurrentDocument)
+            .unwrap();
+        let summary_grant = files
+            .access
+            .grant_existing("main", &summary, true, GrantSource::CurrentDocument)
+            .unwrap();
+
+        let notes_alias = sub_dir.join("..").join("notes.md");
+
+        // 场景 1：同一文件连续多次作为 WriteTarget（含直接重复与相对路径别名），后跟独立正常文件 summary.md。
+        let plan = preflight_coordinated_plan(
+            &files,
+            "main",
+            "run-dup-write",
+            &[
+                CoordinatedTargetRequest {
+                    path: notes.to_string_lossy().into_owned(),
+                    grant_id: notes_grant.grant_id.clone(),
+                    role: FileRole::WriteTarget,
+                    new_content: Some("first-write".to_owned()),
+                },
+                CoordinatedTargetRequest {
+                    path: notes.to_string_lossy().into_owned(),
+                    grant_id: notes_grant.grant_id.clone(),
+                    role: FileRole::WriteTarget,
+                    new_content: Some("second-direct-duplicate".to_owned()),
+                },
+                CoordinatedTargetRequest {
+                    path: notes_alias.to_string_lossy().into_owned(),
+                    grant_id: notes_grant.grant_id.clone(),
+                    role: FileRole::WriteTarget,
+                    new_content: Some("third-alias-duplicate".to_owned()),
+                },
+                CoordinatedTargetRequest {
+                    path: summary.to_string_lossy().into_owned(),
+                    grant_id: summary_grant.grant_id.clone(),
+                    role: FileRole::WriteTarget,
+                    new_content: Some("updated-summary".to_owned()),
+                },
+            ],
+        );
+
+        assert_eq!(plan.targets.len(), 2);
+        assert_eq!(plan.ledger.entries.len(), 4);
+        assert_eq!(plan.ledger.entries[0].status, FileExecutionStatus::Planned);
+        assert_eq!(plan.ledger.entries[1].status, FileExecutionStatus::Failed);
+        assert_eq!(
+            plan.ledger.entries[1].error_code.as_deref(),
+            Some(ERR_DUPLICATE_WRITE_TARGET)
+        );
+        assert_eq!(plan.ledger.entries[2].status, FileExecutionStatus::Failed);
+        assert_eq!(
+            plan.ledger.entries[2].error_code.as_deref(),
+            Some(ERR_DUPLICATE_WRITE_TARGET)
+        );
+        assert_eq!(plan.ledger.entries[3].status, FileExecutionStatus::Planned);
+
+        let cancel = CancellationToken::new();
+        let ledger =
+            execute_approved_coordinated_plan(&files, &runtime, "main", plan, &cancel, |_| Ok(()))
+                .await;
+
+        assert!(ledger.partial_success);
+        assert_eq!(ledger.entries[0].status, FileExecutionStatus::Applied);
+        assert_eq!(ledger.entries[1].status, FileExecutionStatus::Failed);
+        assert_eq!(
+            ledger.entries[1].error_code.as_deref(),
+            Some(ERR_DUPLICATE_WRITE_TARGET)
+        );
+        assert_eq!(ledger.entries[2].status, FileExecutionStatus::Failed);
+        assert_eq!(
+            ledger.entries[2].error_code.as_deref(),
+            Some(ERR_DUPLICATE_WRITE_TARGET)
+        );
+        assert_eq!(ledger.entries[3].status, FileExecutionStatus::Applied);
+        assert!(ledger
+            .entries
+            .iter()
+            .all(|e| e.status != FileExecutionStatus::Skipped
+                && e.error_code.as_deref() != Some(ERR_REVISION_CONFLICT)));
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "first-write");
+        assert_eq!(
+            std::fs::read_to_string(&summary).unwrap(),
+            "updated-summary"
+        );
+
+        // 场景 2：首个写目标因缺 new_content 或权限失败未入队时，后续同路径合法写目标仍可正常入队执行。
+        let recovery_plan = preflight_coordinated_plan(
+            &files,
+            "main",
+            "run-dup-after-failed-first",
+            &[
+                CoordinatedTargetRequest {
+                    path: notes.to_string_lossy().into_owned(),
+                    grant_id: "forged-grant".to_owned(),
+                    role: FileRole::WriteTarget,
+                    new_content: Some("unauthorized-write".to_owned()),
+                },
+                CoordinatedTargetRequest {
+                    path: notes.to_string_lossy().into_owned(),
+                    grant_id: notes_grant.grant_id.clone(),
+                    role: FileRole::WriteTarget,
+                    new_content: None,
+                },
+                CoordinatedTargetRequest {
+                    path: notes_alias.to_string_lossy().into_owned(),
+                    grant_id: notes_grant.grant_id.clone(),
+                    role: FileRole::WriteTarget,
+                    new_content: Some("valid-after-failures".to_owned()),
+                },
+            ],
+        );
+
+        assert_eq!(recovery_plan.targets.len(), 1);
+        assert_eq!(
+            recovery_plan.ledger.entries[0].error_code.as_deref(),
+            Some(ERR_ACCESS_DENIED)
+        );
+        assert_eq!(
+            recovery_plan.ledger.entries[1].error_code.as_deref(),
+            Some(ERR_IO_FAILURE)
+        );
+        assert_eq!(
+            recovery_plan.ledger.entries[2].status,
+            FileExecutionStatus::Planned
+        );
+
+        let recovery_ledger = execute_approved_coordinated_plan(
+            &files,
+            &runtime,
+            "main",
+            recovery_plan,
+            &cancel,
+            |_| Ok(()),
+        )
+        .await;
+        assert_eq!(
+            recovery_ledger.entries[2].status,
+            FileExecutionStatus::Applied
+        );
+        assert_eq!(
+            std::fs::read_to_string(&notes).unwrap(),
+            "valid-after-failures"
+        );
+
+        // 场景 3：同路径同时以 ReadOnlySource 与 WriteTarget 出现时，不受重复写拦截影响。
+        let mixed_role_plan = preflight_coordinated_plan(
+            &files,
+            "main",
+            "run-ro-and-write-same-path",
+            &[
+                CoordinatedTargetRequest {
+                    path: notes.to_string_lossy().into_owned(),
+                    grant_id: notes_grant.grant_id.clone(),
+                    role: FileRole::ReadOnlySource,
+                    new_content: None,
+                },
+                CoordinatedTargetRequest {
+                    path: notes_alias.to_string_lossy().into_owned(),
+                    grant_id: notes_grant.grant_id.clone(),
+                    role: FileRole::WriteTarget,
+                    new_content: Some("mixed-role-write".to_owned()),
+                },
+            ],
+        );
+
+        assert_eq!(mixed_role_plan.targets.len(), 1);
+        assert_eq!(
+            mixed_role_plan.ledger.entries[0].role,
+            FileRole::ReadOnlySource
+        );
+        assert_eq!(
+            mixed_role_plan.ledger.entries[0].status,
+            FileExecutionStatus::Planned
+        );
+        assert_eq!(
+            mixed_role_plan.ledger.entries[1].role,
+            FileRole::WriteTarget
+        );
+        assert_eq!(
+            mixed_role_plan.ledger.entries[1].status,
+            FileExecutionStatus::Planned
+        );
+
+        let mixed_role_ledger = execute_approved_coordinated_plan(
+            &files,
+            &runtime,
+            "main",
+            mixed_role_plan,
+            &cancel,
+            |_| Ok(()),
+        )
+        .await;
+        assert!(!mixed_role_ledger.partial_success);
+        assert_eq!(
+            mixed_role_ledger.entries[1].status,
+            FileExecutionStatus::Applied
+        );
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "mixed-role-write");
     }
 }
