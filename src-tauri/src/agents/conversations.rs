@@ -778,18 +778,19 @@ impl ConversationStore {
             true,
             &mut sources,
         )?;
-        sources.sort_by(|left, right| left.path.cmp(&right.path));
+        let sources = Self::deduplicate_codex_sources(sources);
 
         let mut result = CodexImportResult {
             discovered: sources.len(),
             ..CodexImportResult::default()
         };
-        let known = Arc::clone(&*self.summaries.read())
+        let mut known = Arc::clone(&*self.summaries.read())
             .iter()
             .map(|summary| (summary.id.clone(), Arc::clone(summary)))
             .collect::<HashMap<_, _>>();
+        let mut seen_in_run: HashMap<String, bool> = HashMap::new();
         let mut any_changed = false;
-        let mut pending_summaries: Vec<ConversationSummary> = Vec::new();
+        let mut pending_summaries: Vec<Arc<ConversationSummary>> = Vec::new();
 
         for source in sources {
             let metadata = match fs::metadata(&source.path) {
@@ -807,12 +808,8 @@ impl ConversationStore {
                 .unwrap_or_default();
             let filename_id = codex_thread_id_from_path(&source.path);
             if let Some(existing) = filename_id.as_ref().and_then(|id| known.get(id)) {
-                if existing.source == ConversationSource::Codex
-                    && existing.source_size == size
-                    && existing.source_modified_at == modified_at
-                    && existing.archived == source.archived
-                    && self.record_path(&existing.id).is_file()
-                {
+                if self.is_unchanged_codex_summary(existing, size, modified_at, source.archived) {
+                    seen_in_run.insert(existing.id.clone(), source.archived);
                     result.skipped += 1;
                     result.messages = result.messages.saturating_add(existing.message_count);
                     continue;
@@ -821,6 +818,31 @@ impl ConversationStore {
 
             match parse_codex_rollout(&source.path, source.archived, &title_index) {
                 Ok(mut record) => {
+                    if source.archived
+                        && seen_in_run
+                            .get(&record.summary.id)
+                            .is_some_and(|seen_archived| !seen_archived)
+                    {
+                        result.skipped += 1;
+                        continue;
+                    }
+                    if filename_id.is_none() {
+                        if let Some(existing) = known.get(&record.summary.id) {
+                            if self.is_unchanged_codex_summary(
+                                existing,
+                                size,
+                                modified_at,
+                                source.archived,
+                            ) {
+                                seen_in_run.insert(existing.id.clone(), source.archived);
+                                result.skipped += 1;
+                                result.messages =
+                                    result.messages.saturating_add(existing.message_count);
+                                continue;
+                            }
+                        }
+                    }
+
                     record.summary.source_size = size;
                     record.summary.source_modified_at = modified_at;
                     record.summary.updated_at = modified_at.max(record.summary.created_at);
@@ -906,13 +928,16 @@ impl ConversationStore {
                     } else {
                         result.imported += 1;
                     }
+                    let committed_summary = Arc::new(record.summary);
+                    known.insert(committed_summary.id.clone(), Arc::clone(&committed_summary));
+                    seen_in_run.insert(committed_summary.id.clone(), committed_summary.archived);
                     if let Some(slot) = pending_summaries
                         .iter_mut()
-                        .find(|summary| summary.id == record.summary.id)
+                        .find(|summary| summary.id == committed_summary.id)
                     {
-                        *slot = record.summary;
+                        *slot = committed_summary;
                     } else {
-                        pending_summaries.push(record.summary);
+                        pending_summaries.push(committed_summary);
                     }
                     self.write_epoch.fetch_add(1, Ordering::AcqRel);
                     any_changed = true;
@@ -929,7 +954,7 @@ impl ConversationStore {
                 current.iter().cloned().collect();
             for summary in pending_summaries {
                 if self.record_path(&summary.id).is_file() {
-                    upsert_summary_into(&mut next_summaries, Arc::new(summary));
+                    upsert_summary_into(&mut next_summaries, summary);
                 }
             }
             let next = Arc::new(next_summaries);
@@ -944,6 +969,64 @@ impl ConversationStore {
             );
         }
         Ok(result)
+    }
+
+    fn codex_source_freshness(path: &Path) -> Option<(u64, u64)> {
+        let metadata = fs::metadata(path).ok()?;
+        let modified_at = metadata
+            .modified()
+            .ok()
+            .map(system_time_millis)
+            .unwrap_or_default();
+        Some((modified_at, metadata.len()))
+    }
+
+    fn deduplicate_codex_sources(mut sources: Vec<CodexSource>) -> Vec<CodexSource> {
+        sources
+            .sort_by(|left, right| (left.archived, &left.path).cmp(&(right.archived, &right.path)));
+        let mut deduped: Vec<CodexSource> = Vec::with_capacity(sources.len());
+        let mut by_thread_id: HashMap<String, usize> = HashMap::new();
+
+        for source in sources {
+            let Some(thread_id) = codex_thread_id_from_path(&source.path) else {
+                deduped.push(source);
+                continue;
+            };
+            if let Some(&existing_index) = by_thread_id.get(&thread_id) {
+                let existing = &deduped[existing_index];
+                // Active sources are sorted before archived sources; never let an
+                // archived copy displace an active copy for the same thread ID.
+                if existing.archived != source.archived {
+                    continue;
+                }
+                let existing_key = (Self::codex_source_freshness(&existing.path), &existing.path);
+                let candidate_key = (Self::codex_source_freshness(&source.path), &source.path);
+                if candidate_key > existing_key {
+                    deduped[existing_index] = source;
+                }
+            } else {
+                by_thread_id.insert(thread_id, deduped.len());
+                deduped.push(source);
+            }
+        }
+
+        deduped
+            .sort_by(|left, right| (left.archived, &left.path).cmp(&(right.archived, &right.path)));
+        deduped
+    }
+
+    fn is_unchanged_codex_summary(
+        &self,
+        existing: &ConversationSummary,
+        size: u64,
+        modified_at: u64,
+        archived: bool,
+    ) -> bool {
+        existing.source == ConversationSource::Codex
+            && existing.source_size == size
+            && existing.source_modified_at == modified_at
+            && existing.archived == archived
+            && self.record_path(&existing.id).is_file()
     }
 
     fn persist_index_best_effort(&self, summaries: &[Arc<ConversationSummary>], context: &str) {
