@@ -552,7 +552,7 @@ export function extractText(
     Math.max(startPage, Number.isFinite(options?.endPage) ? Math.floor(options!.endPage!) : totalPages),
     totalPages,
   )
-  const searchLower = searchQuery.toLowerCase()
+  const searchLower = normalizePdfUnicodeText(searchQuery).toLowerCase()
   const sections: string[] = []
   let processedPages = 0
   try {
@@ -564,7 +564,7 @@ export function extractText(
         let bodyText = ''
         let hasImages = false
         try {
-          bodyText = structuredText.asText().trim()
+          bodyText = normalizePdfUnicodeText(structuredText.asText().trim())
           if (!plain && !bodyText) {
             structuredText.walk({
               onImageBlock(_bbox, _matrix, image) {

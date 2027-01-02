@@ -26,6 +26,7 @@ import {
 } from '../agent/virtual-batch-state'
 import { MuPdfClientError, type MuPdfWorkerClient } from '../pdf/mupdf-client'
 import { matchPdfBodyFont } from '../pdf/pdf-body-font'
+import { normalizePdfUnicodeText } from '../pdf/pdf-text-normalize'
 import type {
   PdfAuxFontPayload,
   PdfBatchReplaceStep,
@@ -1304,7 +1305,7 @@ export function createPdfBridgeAdapter(
       }
 
       if (searchQuery) {
-        const searchLower = searchQuery.toLowerCase()
+        const searchLower = normalizePdfUnicodeText(searchQuery).toLowerCase()
         const matchedPages: Array<{ page: number; section: string }> = []
         let truncated = false
         let lastScannedPage = effectiveStart - 1
