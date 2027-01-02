@@ -37,6 +37,7 @@ import {
   canApplyConversationDeleteClear,
   canApplyConversationLoad,
   createStopIntentLatch,
+  hasRunLevelCollaborationError,
   isCollaborationRunAlreadyFinished,
   parseStreamOperation,
   persistedMessages,
@@ -948,9 +949,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
           clearLastRetryableRequest()
         }
         const currentEvents = useAgentStore.getState().collaborationEvents
-        const hasRecordedError = currentEvents.some(
-          (event) => event.runId === runId && event.type === 'error',
-        )
+        const hasRecordedError = hasRunLevelCollaborationError(currentEvents, runId)
         if (!hasRecordedError) {
           const existingRunEvent = currentEvents.find((event) => event.runId === runId)
           addCollaborationEvent({

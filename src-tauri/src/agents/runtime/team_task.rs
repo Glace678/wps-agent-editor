@@ -498,7 +498,7 @@ fn finalize_parallel_synthesis(
                 error = error.with_details(Value::Object(detail_map));
             }
 
-            let mut terminal_event = AgentCollaborationEvent::new(run_id, "error").for_agent(root);
+            let mut terminal_event = AgentCollaborationEvent::new(run_id, "error");
             terminal_event.error = Some(error.message.clone());
             if let Ok(content) = build_run_complete_content(&results, &[], &all_failures) {
                 terminal_event.content = Some(content);
@@ -890,7 +890,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn synthesis_failure_preserves_peer_failures_and_emits_scoped_error() {
+    async fn synthesis_failure_preserves_peer_failures_and_emits_run_level_error() {
         use tauri::ipc::InvokeResponseBody;
 
         let runtime = AgentRuntime::default();
@@ -956,8 +956,14 @@ mod tests {
         let frames = delivered.lock().clone();
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0]["type"], "error");
-        assert_eq!(frames[0]["agentId"], "root");
-        assert_eq!(frames[0]["agentName"], "Root");
+        assert!(
+            frames[0].get("agentId").is_none(),
+            "run-level synthesis terminal error must omit agentId so frontend settles all nodes"
+        );
+        assert!(
+            frames[0].get("agentName").is_none(),
+            "run-level synthesis terminal error must omit agentName"
+        );
         assert!(frames[0]["error"]
             .as_str()
             .unwrap()

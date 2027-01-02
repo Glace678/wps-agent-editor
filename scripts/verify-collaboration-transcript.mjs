@@ -14,6 +14,7 @@ import { loadVerifierEntry } from './lib/load-verifier-entry.mjs'
 const root = fileURLToPath(new URL('..', import.meta.url))
 const mod = await loadVerifierEntry("export * from './src/lib/collaboration-transcript.ts'", root)
 const sessionCacheMod = await loadVerifierEntry("export * from './src/lib/agent-session-cache.ts'", root)
+const turnSettlementMod = await loadVerifierEntry("export * from './src/lib/agent-turn-settlement.ts'", root)
 const {
   buildCollaborationTranscript,
   createCollaborationTranscriptBuilder,
@@ -24,6 +25,7 @@ const {
   isSystemLineKey,
 } = mod
 const { computeSessionCacheMetrics } = sessionCacheMod
+const { hasRunLevelCollaborationError } = turnSettlementMod
 
 const AGENTS = [
   { id: 'doubao', name: '豆包', providerId: 'custom-uuid', model: 'custom-uuid/doubao-pro', color: '#1f6bff', enabled: true },
@@ -1150,6 +1152,92 @@ for (const testCase of CASES) {
     fail(`cache clearCaches :: expected 0 entries after clearCaches(), got ${remainingAfterClear}`)
   }
   console.log('PASS: cache byte budget, oversized skip, empty reset, fullRebuild live clear, and idle eviction')
+}
+
+// ---------------------------------------------------------------------------
+// Run-level error detection & settleActive non-running settlement regression
+// ---------------------------------------------------------------------------
+{
+  const scopedPeerErrorEvents = [
+    { runId: 'run-1', type: 'error', agentId: 'a' },
+    { runId: 'run-2', type: 'error' },
+  ]
+  const runLevelErrorEvents = [
+    { runId: 'run-1', type: 'error', agentId: 'a' },
+    { runId: 'run-1', type: 'error' },
+  ]
+  const emptyAgentIdErrorEvents = [
+    { runId: 'run-1', type: 'error', agentId: '' },
+  ]
+
+  totalAssertions += 4
+  if (hasRunLevelCollaborationError(scopedPeerErrorEvents, 'run-1') !== false) {
+    fail('hasRunLevelCollaborationError :: scoped peer error with agentId must not count as run-level error')
+  }
+  if (hasRunLevelCollaborationError(scopedPeerErrorEvents, 'run-2') !== true) {
+    fail('hasRunLevelCollaborationError :: unattributed error for matching runId must return true')
+  }
+  if (hasRunLevelCollaborationError(runLevelErrorEvents, 'run-1') !== true) {
+    fail('hasRunLevelCollaborationError :: unattributed error alongside peer error must return true')
+  }
+  if (hasRunLevelCollaborationError(emptyAgentIdErrorEvents, 'run-1') !== true) {
+    fail('hasRunLevelCollaborationError :: empty string agentId must be treated as run-level error')
+  }
+
+  const stuckEvents = [
+    { type: 'run-start', runId: 'settle-r', content: '并行任务' },
+    { type: 'agent-start', runId: 'settle-r', agentId: 'root', agentName: '主管', operationId: 'op-root' },
+    { type: 'agent-stream', runId: 'settle-r', agentId: 'root', agentName: '主管', operationId: 'op-root', content: '主控正在输出' },
+    { type: 'agent-start', runId: 'settle-r', agentId: 'a', agentName: '阿A', operationId: 'op-a' },
+    { type: 'agent-stream', runId: 'settle-r', agentId: 'a', agentName: '阿A', operationId: 'op-a', content: '阿A部分输出' },
+    { type: 'agent-start', runId: 'settle-r', agentId: 'b', agentName: '阿B', operationId: 'op-b' },
+    // Peer-scoped error only settles agent a, leaving root streaming and agent b typing.
+    { type: 'error', runId: 'settle-r', agentId: 'a', agentName: '阿A', error: 'peer timeout' },
+  ]
+
+  const activeItems = buildCollaborationTranscript(stuckEvents, AGENTS3, 'parallel')
+  const settledItems = buildCollaborationTranscript(stuckEvents, AGENTS3, 'parallel', { settleActive: true })
+  totalAssertions += 4
+  if (!speechOf(activeItems, 'root').some((i) => i.streaming === true)) {
+    fail('settleActive default :: root bubble must remain streaming when settleActive is false')
+  }
+  if (!activeItems.some((i) => i.kind === 'typing' && i.agent.agentId === 'b')) {
+    fail('settleActive default :: agent b typing row must remain visible when settleActive is false')
+  }
+  if (settledItems.some((i) => i.kind === 'speech' && i.streaming === true)) {
+    fail('settleActive true :: all speech bubbles must settle to streaming: false')
+  }
+  if (settledItems.some((i) => i.kind === 'typing')) {
+    fail('settleActive true :: all typing rows must be filtered out')
+  }
+
+  // Incremental builder must break same-ref cache when settleActive flips false -> true
+  // and preserve underlying ctx items if flipped back true -> false.
+  const settleBuilder = createCollaborationTranscriptBuilder()
+  const runningOut = settleBuilder.update(stuckEvents, AGENTS3, 'parallel', { settleActive: false })
+  const stoppedOut = settleBuilder.update(stuckEvents, AGENTS3, 'parallel', { settleActive: true })
+  const stoppedOutCached = settleBuilder.update(stuckEvents, AGENTS3, 'parallel', { settleActive: true })
+  const resumedOut = settleBuilder.update(stuckEvents, AGENTS3, 'parallel', { settleActive: false })
+  totalAssertions += 6
+  if (!speechOf(runningOut, 'root').some((i) => i.streaming === true)) {
+    fail('builder settleActive :: runningOut should still show root streaming')
+  }
+  if (stoppedOut === runningOut) {
+    fail('builder settleActive :: flipping settleActive false -> true must not return stale cached reference')
+  }
+  if (stoppedOut.some((i) => i.kind === 'speech' && i.streaming === true)) {
+    fail('builder settleActive :: stoppedOut must settle all streaming speech bubbles')
+  }
+  if (stoppedOut.some((i) => i.kind === 'typing')) {
+    fail('builder settleActive :: stoppedOut must filter out all typing rows')
+  }
+  if (stoppedOutCached !== stoppedOut) {
+    fail('builder settleActive :: repeated same-ref call with same settleActive should hit cache')
+  }
+  if (!speechOf(resumedOut, 'root').some((i) => i.streaming === true) || !resumedOut.some((i) => i.kind === 'typing')) {
+    fail('builder settleActive :: settling must not mutate underlying ctx items')
+  }
+  console.log('PASS: hasRunLevelCollaborationError and settleActive non-running transcript settlement')
 }
 
 console.log(`\n${CASES.length} golden cases, ${totalAssertions} assertions, ${failures} failure(s)`)

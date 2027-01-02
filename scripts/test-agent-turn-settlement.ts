@@ -8,6 +8,7 @@ import {
   createStopIntentLatch,
   formatInvocationStreamKey,
   hasNewSettledMessage,
+  hasRunLevelCollaborationError,
   isCollaborationRunAlreadyFinished,
   parseStreamOperation,
   parseStreamOperationKey,
@@ -1396,6 +1397,32 @@ async function testResolvedChatWithStopLatchedPreservesAuthoritativeResultAndUsa
       cancelAlreadyFinished: false,
       events: [{ runId: 'other-run', type: 'run-complete' }],
     }),
+    false,
+  )
+
+  // Peer-scoped error events with agentId must not mask missing run-level terminal errors.
+  assert.equal(
+    hasRunLevelCollaborationError(
+      [{ runId: 'collab-1', type: 'error', agentId: 'peer-a' }],
+      'collab-1',
+    ),
+    false,
+  )
+  assert.equal(
+    hasRunLevelCollaborationError(
+      [
+        { runId: 'collab-1', type: 'error', agentId: 'peer-a' },
+        { runId: 'collab-1', type: 'error' },
+      ],
+      'collab-1',
+    ),
+    true,
+  )
+  assert.equal(
+    hasRunLevelCollaborationError(
+      [{ runId: 'other-run', type: 'error' }],
+      'collab-1',
+    ),
     false,
   )
 }

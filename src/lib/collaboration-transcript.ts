@@ -793,23 +793,42 @@ const TRANSCRIPT_HANDLERS: Partial<
 function materializeVisibleTranscript(
   items: readonly InternalItem[],
   cloneItems: boolean,
+  settleActive = false,
 ): TranscriptItem[] {
   const visible: TranscriptItem[] = []
   // Cluster consecutive bubbles/typing rows of the same agent (WeChat style).
   let previousSpeaker: string | undefined
   for (const item of items) {
-    if (item.hidden) continue
+    if (item.hidden) {
+      continue
+    }
+    if (settleActive && item.kind === 'typing') {
+      continue
+    }
     if (item.kind === 'speech' || item.kind === 'typing') {
       const speaker = item.agent.agentId
       const clusterHead = speaker !== previousSpeaker
-      item.clusterHead = clusterHead
       previousSpeaker = speaker
-    } else {
-      previousSpeaker = undefined
+      if (settleActive && item.kind === 'speech' && item.streaming) {
+        visible.push({ ...item, clusterHead, streaming: false } as TranscriptItem)
+        continue
+      }
+      if (cloneItems) {
+        visible.push({ ...item, clusterHead } as TranscriptItem)
+      } else {
+        item.clusterHead = clusterHead
+        visible.push(item as TranscriptItem)
+      }
+      continue
     }
+    previousSpeaker = undefined
     visible.push(cloneItems ? ({ ...item } as TranscriptItem) : (item as TranscriptItem))
   }
   return visible
+}
+
+export interface CollaborationTranscriptUpdateOptions {
+  settleActive?: boolean
 }
 
 /**
@@ -821,12 +840,13 @@ export function buildCollaborationTranscript(
   events: AgentCollaborationEvent[],
   agents: AgentConfig[],
   mode: CollaborationMode,
+  options?: CollaborationTranscriptUpdateOptions,
 ): TranscriptItem[] {
   const ctx = createTranscriptContext(agents, mode)
   for (const event of events) {
     TRANSCRIPT_HANDLERS[event.type]?.(event, ctx)
   }
-  return materializeVisibleTranscript(ctx.items, false)
+  return materializeVisibleTranscript(ctx.items, false, Boolean(options?.settleActive))
 }
 
 export interface CollaborationTranscriptBuilderOptions {
@@ -840,6 +860,7 @@ export interface CollaborationTranscriptBuilder {
     events: AgentCollaborationEvent[],
     agents: AgentConfig[],
     mode: CollaborationMode,
+    options?: CollaborationTranscriptUpdateOptions,
   ): TranscriptItem[]
   evictIdleCaches(maxAgeMs: number, now?: number): number
   clearCaches(): void
@@ -924,6 +945,7 @@ export function createCollaborationTranscriptBuilder(
   let prevEventsSnapshot: AgentCollaborationEvent[] = []
   let prevAgents: AgentConfig[] | null = null
   let prevMode: CollaborationMode | null = null
+  let prevSettleActive = false
   let prevVisible: TranscriptItem[] = []
   let visibleIndexByKey = new Map<string, number>()
 
@@ -939,6 +961,7 @@ export function createCollaborationTranscriptBuilder(
     events: AgentCollaborationEvent[],
     agents: AgentConfig[],
     mode: CollaborationMode,
+    settleActive: boolean,
   ): TranscriptItem[] => {
     liveFenceCache.clear()
     const nextCtx = createTranscriptContext(agents, mode, sanitizers)
@@ -950,7 +973,8 @@ export function createCollaborationTranscriptBuilder(
     prevEventsSnapshot = events.slice()
     prevAgents = agents
     prevMode = mode
-    prevVisible = materializeVisibleTranscript(nextCtx.items, true)
+    prevSettleActive = settleActive
+    prevVisible = materializeVisibleTranscript(nextCtx.items, true, settleActive)
     rebuildVisibleIndex(prevVisible)
     return prevVisible
   }
@@ -961,6 +985,7 @@ export function createCollaborationTranscriptBuilder(
     prevEventsSnapshot = []
     prevAgents = null
     prevMode = null
+    prevSettleActive = false
     prevVisible = []
     visibleIndexByKey = new Map()
     fenceCache.clear()
@@ -968,7 +993,9 @@ export function createCollaborationTranscriptBuilder(
   }
 
   return {
-    update(events, agents, mode) {
+    update(events, agents, mode, options) {
+      const settleActive = Boolean(options?.settleActive)
+
       if (events.length === 0) {
         reset()
         return prevVisible
@@ -981,6 +1008,12 @@ export function createCollaborationTranscriptBuilder(
         && agents === prevAgents
         && mode === prevMode
       ) {
+        if (settleActive === prevSettleActive) {
+          return prevVisible
+        }
+        prevSettleActive = settleActive
+        prevVisible = materializeVisibleTranscript(ctx.items, true, settleActive)
+        rebuildVisibleIndex(prevVisible)
         return prevVisible
       }
 
@@ -990,7 +1023,7 @@ export function createCollaborationTranscriptBuilder(
         || mode !== prevMode
         || events.length < prevEventsSnapshot.length
       ) {
-        return fullRebuild(events, agents, mode)
+        return fullRebuild(events, agents, mode, settleActive)
       }
 
       const prevLen = prevEventsSnapshot.length
@@ -1008,10 +1041,12 @@ export function createCollaborationTranscriptBuilder(
         for (let i = firstDiff; i < prevLen; i++) {
           const nextEvent = events[i]
           const prevEvent = prevEventsSnapshot[i]
-          if (nextEvent === prevEvent) continue
+          if (nextEvent === prevEvent) {
+            continue
+          }
           const update = canUpdateStreamInPlace(prevEvent, nextEvent, ctx, sanitizers)
           if (!update) {
-            return fullRebuild(events, agents, mode)
+            return fullRebuild(events, agents, mode, settleActive)
           }
           if (update.kind === 'noop') {
             noopIndexes.push(i)
@@ -1028,6 +1063,22 @@ export function createCollaborationTranscriptBuilder(
           for (const idx of noopIndexes) {
             prevEventsSnapshot[idx] = events[idx]
           }
+          if (settleActive !== prevSettleActive) {
+            prevSettleActive = settleActive
+            prevVisible = materializeVisibleTranscript(ctx.items, true, settleActive)
+            rebuildVisibleIndex(prevVisible)
+          }
+          return prevVisible
+        }
+        if (settleActive !== prevSettleActive) {
+          for (const { item, visible } of streamUpdates) {
+            item.text = visible
+          }
+          prevEventsRef = events
+          prevEventsSnapshot = events.slice()
+          prevSettleActive = settleActive
+          prevVisible = materializeVisibleTranscript(ctx.items, true, settleActive)
+          rebuildVisibleIndex(prevVisible)
           return prevVisible
         }
         const nextVisible = prevVisible.slice()
@@ -1035,9 +1086,13 @@ export function createCollaborationTranscriptBuilder(
           item.text = visible
           const visIdx = visibleIndexByKey.get(item.key)
           if (visIdx === undefined) {
-            return fullRebuild(events, agents, mode)
+            return fullRebuild(events, agents, mode, settleActive)
           }
-          nextVisible[visIdx] = { ...item } as TranscriptItem
+          if (settleActive && item.streaming) {
+            nextVisible[visIdx] = { ...item, streaming: false } as TranscriptItem
+          } else {
+            nextVisible[visIdx] = { ...item } as TranscriptItem
+          }
         }
         prevEventsRef = events
         prevEventsSnapshot = events.slice()
@@ -1054,7 +1109,8 @@ export function createCollaborationTranscriptBuilder(
       }
       prevEventsRef = events
       prevEventsSnapshot = events.slice()
-      prevVisible = materializeVisibleTranscript(ctx.items, true)
+      prevSettleActive = settleActive
+      prevVisible = materializeVisibleTranscript(ctx.items, true, settleActive)
       rebuildVisibleIndex(prevVisible)
       return prevVisible
     },
