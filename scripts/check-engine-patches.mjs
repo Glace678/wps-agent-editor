@@ -292,7 +292,13 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('const resolveEmphasisCssStyle = (em) => {')
+      && source.includes('const resolveCombineBracketsPair = (brackets) => {')
+      && source.includes('const resolveCharacterBorderCss = (borders, fallbackColor) => {')
+      && source.includes('const renderCombineTextContent = (elem, text, run, doc) => {')
+      && source.includes('element.style.textCombineUpright = "all";')
+      && source.includes('element.dataset.eastAsianCombine = "true";'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -398,7 +404,10 @@ for (const chunk of converterChunks) {
       && source.includes('__superdoc_hydrated_blob_registry__')
       && source.includes('#appendXml(node, out, insideDeletion = false, isRoot = false)')
       && source.includes('this._transientExportMedia = transientMedia;')
-      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);'),
+      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);')
+      && source.includes('em: typeof runProps.em === "string"')
+      && source.includes('name: "w:eastAsianLayout",')
+      && source.includes('name: "w:bdr",'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
