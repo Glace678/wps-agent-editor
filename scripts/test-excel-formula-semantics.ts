@@ -42,7 +42,18 @@ function runParserSemanticsSuite(label: string, Parser: ParserCtor): void {
     [100, 200, 300, 400],
   ]
 
+  // Filter include flags: col 4 (E2:E5 = [true, false, true, false], E6:E9 = [false, false, false, false]),
+  // col 9 (J2:J5 = [1, 0, 1, 0])
+  const flagColE: Array<unknown> = [null, true, false, true, false, false, false, false, false]
+  const flagColJ: Array<unknown> = [null, 1, 0, 1, 0]
+
   function readCell(r: number, c: number): unknown {
+    if (c === 4) {
+      return flagColE[r]
+    }
+    if (c === 9) {
+      return flagColJ[r]
+    }
     if (c >= 5 && c <= 8 && r >= 0 && r <= 1) {
       return hTable[r][c - 5]
     }
@@ -155,6 +166,160 @@ function runParserSemanticsSuite(label: string, Parser: ParserCtor): void {
   assert.deepEqual(parser.parse('COUNTIF(D2:D8, "a~*b")'), { error: null, result: 1 }, `${label}: COUNTIF escaped ~*`)
   assert.deepEqual(parser.parse('COUNTIF(B2:B8, ">=50")'), { error: null, result: 3 }, `${label}: COUNTIF >=50`)
   assert.deepEqual(parser.parse('COUNTIF(A2:A8, 0)'), { error: null, result: 1 }, `${label}: COUNTIF numeric 0 excludes blanks`)
+
+  // Phase A: ERROR.TYPE (dotted formula registration), XLOOKUP, XMATCH, TEXTJOIN, MAXIFS, MINIFS, FILTER.
+  assert.deepEqual(parser.parse('ERROR.TYPE(#DIV/0!)'), { error: null, result: 2 }, `${label}: ERROR.TYPE(#DIV/0!)`)
+  assert.deepEqual(parser.parse('ERROR.TYPE(1/0)'), { error: null, result: 2 }, `${label}: ERROR.TYPE(1/0)`)
+  assert.deepEqual(parser.parse('ERROR.TYPE(#N/A)'), { error: null, result: 7 }, `${label}: ERROR.TYPE(#N/A)`)
+  assert.deepEqual(parser.parse('ERROR.TYPE(#VALUE!)'), { error: null, result: 3 }, `${label}: ERROR.TYPE(#VALUE!)`)
+  assert.deepEqual(parser.parse('ERROR.TYPE(42)'), { error: '#N/A', result: null }, `${label}: ERROR.TYPE(42)`)
+
+  assert.deepEqual(
+    parser.parse('XLOOKUP("Banana", A2:A5, B2:B5)'),
+    { error: null, result: 20 },
+    `${label}: XLOOKUP exact match`,
+  )
+  assert.deepEqual(
+    parser.parse('XLOOKUP("Missing", A2:A5, B2:B5, "NotFound")'),
+    { error: null, result: 'NotFound' },
+    `${label}: XLOOKUP if_not_found fallback`,
+  )
+  assert.deepEqual(
+    parser.parse('XLOOKUP("Missing", A2:A5, B2:B5)'),
+    { error: '#N/A', result: null },
+    `${label}: XLOOKUP missing default #N/A`,
+  )
+  assert.deepEqual(
+    parser.parse('XLOOKUP("Ap*t", A2:A5, B2:B5, "NF", 2)'),
+    { error: null, result: 30 },
+    `${label}: XLOOKUP wildcard match`,
+  )
+  assert.deepEqual(
+    parser.parse('XLOOKUP("Ap*", A2:A5, B2:B5, "NF", 2, -1)'),
+    { error: null, result: 30 },
+    `${label}: XLOOKUP reverse wildcard search`,
+  )
+  assert.deepEqual(
+    parser.parse('XLOOKUP(25, B2:B5, A2:A5, "NF", -1)'),
+    { error: null, result: 'Banana' },
+    `${label}: XLOOKUP exact or next smaller`,
+  )
+  assert.deepEqual(
+    parser.parse('XLOOKUP(25, B2:B5, A2:A5, "NF", 1)'),
+    { error: null, result: 'Apricot' },
+    `${label}: XLOOKUP exact or next larger`,
+  )
+  assert.deepEqual(
+    parser.parse('XLOOKUP("Apricot", F1:I1, F2:I2)'),
+    { error: null, result: 300 },
+    `${label}: XLOOKUP horizontal range`,
+  )
+
+  assert.deepEqual(parser.parse('XMATCH("Apricot", A2:A5)'), { error: null, result: 3 }, `${label}: XMATCH exact`)
+  assert.deepEqual(parser.parse('XMATCH(25, B2:B5, -1)'), { error: null, result: 2 }, `${label}: XMATCH next smaller`)
+  assert.deepEqual(parser.parse('XMATCH(25, B2:B5, 1)'), { error: null, result: 3 }, `${label}: XMATCH next larger`)
+  assert.deepEqual(parser.parse('XMATCH("Ap*", A2:A5, 2, -1)'), { error: null, result: 3 }, `${label}: XMATCH reverse wildcard`)
+  assert.deepEqual(parser.parse('XMATCH("None", A2:A5)'), { error: '#N/A', result: null }, `${label}: XMATCH missing`)
+
+  assert.deepEqual(
+    parser.parse('TEXTJOIN(",", TRUE, A2:A7)'),
+    { error: null, result: 'Apple,Banana,Apricot,Grape' },
+    `${label}: TEXTJOIN ignore_empty=TRUE skips empty/null`,
+  )
+  assert.deepEqual(
+    parser.parse('TEXTJOIN(",", FALSE, A5:A7)'),
+    { error: null, result: 'Grape,,' },
+    `${label}: TEXTJOIN ignore_empty=FALSE preserves delimiters`,
+  )
+  assert.deepEqual(
+    parser.parse('TEXTJOIN("-", TRUE, "X", 1/0, "Y")'),
+    { error: '#DIV/0!', result: null },
+    `${label}: TEXTJOIN propagates errors`,
+  )
+
+  assert.deepEqual(
+    parser.parse('MAXIFS(B2:B5, A2:A5, "Ap*")'),
+    { error: null, result: 30 },
+    `${label}: MAXIFS wildcard criteria`,
+  )
+  assert.deepEqual(
+    parser.parse('MINIFS(B2:B5, A2:A5, "Ap*")'),
+    { error: null, result: 10 },
+    `${label}: MINIFS wildcard criteria`,
+  )
+  assert.deepEqual(
+    parser.parse('MAXIFS(B2:B5, A2:A5, "Ap*", C2:C5, ">2")'),
+    { error: null, result: 30 },
+    `${label}: MAXIFS multi-criteria`,
+  )
+  assert.deepEqual(
+    parser.parse('MINIFS(B2:B5, A2:A5, "NoSuch")'),
+    { error: null, result: 0 },
+    `${label}: MINIFS no match returns 0`,
+  )
+  assert.deepEqual(
+    parser.parse('MAXIFS(B2:B5, A2:A4, "Ap*")'),
+    { error: '#VALUE!', result: null },
+    `${label}: MAXIFS mismatched range dimensions returns #VALUE!`,
+  )
+
+  assert.deepEqual(
+    parser.parse('FILTER(A2:A5, E2:E5)'),
+    { error: null, result: [['Apple'], ['Apricot']] },
+    `${label}: FILTER single column`,
+  )
+  assert.deepEqual(
+    parser.parse('FILTER(A2:B5, J2:J5)'),
+    { error: null, result: [['Apple', 10], ['Apricot', 30]] },
+    `${label}: FILTER multi-column`,
+  )
+  assert.deepEqual(
+    parser.parse('COUNTA(FILTER(A2:A5, E2:E5))'),
+    { error: null, result: 2 },
+    `${label}: COUNTA(FILTER(...))`,
+  )
+  assert.deepEqual(
+    parser.parse('INDEX(FILTER(B2:B5, E2:E5), 2)'),
+    { error: null, result: 30 },
+    `${label}: INDEX(FILTER(...), 2)`,
+  )
+  assert.deepEqual(
+    parser.parse('FILTER(A2:A5, E6:E9, "Empty")'),
+    { error: null, result: 'Empty' },
+    `${label}: FILTER empty with if_empty`,
+  )
+  assert.deepEqual(
+    parser.parse('FILTER(A2:A5, E6:E9)'),
+    { error: '#CALC!', result: null },
+    `${label}: FILTER empty without if_empty returns #CALC!`,
+  )
+
+  // Phase B: Union ranges inside aggregate functions.
+  assert.deepEqual(
+    parser.parse('SUM((B2:B3,B5:B6))'),
+    { error: null, result: 120 },
+    `${label}: SUM((B2:B3,B5:B6))`,
+  )
+  assert.deepEqual(
+    parser.parse('AVERAGE((B2:B3,B5:B6))'),
+    { error: null, result: 30 },
+    `${label}: AVERAGE((B2:B3,B5:B6))`,
+  )
+  assert.deepEqual(
+    parser.parse('MIN((B2:B3,B5:B6))'),
+    { error: null, result: 10 },
+    `${label}: MIN((B2:B3,B5:B6))`,
+  )
+  assert.deepEqual(
+    parser.parse('MAX((B2:B3,B5:B6))'),
+    { error: null, result: 50 },
+    `${label}: MAX((B2:B3,B5:B6))`,
+  )
+  assert.deepEqual(
+    parser.parse('COUNT((B2:B3,B5:B6))'),
+    { error: null, result: 4 },
+    `${label}: COUNT((B2:B3,B5:B6))`,
+  )
 }
 
 function runCoreExecSuite(): void {
@@ -162,11 +327,19 @@ function runCoreExecSuite(): void {
     v === null ? null : { v, m: String(v) }
 
   const flowdata: Array<Array<Cell | null>> = [
-    [makeCell('Apple'), makeCell(10), null],
-    [makeCell('Banana'), makeCell(20), null],
-    [makeCell('Apricot'), makeCell(30), null],
-    [makeCell(''), makeCell(40), null],
-    [null, makeCell(50), null],
+    [makeCell('Apple'), makeCell(10), null, makeCell(true)],
+    [makeCell('Banana'), makeCell(20), null, makeCell(false)],
+    [makeCell('Apricot'), makeCell(30), null, makeCell(true)],
+    [makeCell(''), makeCell(40), null, makeCell(false)],
+    [null, makeCell(50), null, makeCell(false)],
+  ]
+
+  const sheet2Data: Array<Array<Cell | null>> = [
+    [{ v: 777, m: '777', ct: { fa: 'General', t: 'n' } }, { v: 111, m: '111', ct: { fa: 'General', t: 'n' } }],
+    [{ v: 222, m: '222', ct: { fa: 'General', t: 'n' } }, { v: 333, m: '333', ct: { fa: 'General', t: 'n' } }],
+  ]
+  const sheet3Data: Array<Array<Cell | null>> = [
+    [{ v: 888, m: '888', ct: { fa: 'General', t: 'n' } }],
   ]
 
   const ctx = {
@@ -176,6 +349,16 @@ function runCoreExecSuite(): void {
         id: 'sheet-semantics',
         name: 'Semantics',
         data: flowdata,
+      },
+      {
+        id: 'sheet-two',
+        name: 'Sheet2',
+        data: sheet2Data,
+      },
+      {
+        id: 'sheet-three',
+        name: 'Sales Data',
+        data: sheet3Data,
       },
     ],
     formulaCache: new FormulaCache(),
@@ -195,6 +378,33 @@ function runCoreExecSuite(): void {
     { formula: '=COUNTIF(A1:A5, "Ap*")', expected: 2 },
     { formula: '=COUNTIF(A1:A5, "")', expected: 2 },
     { formula: '=IFS(1=2, "no", TRUE, "ok")', expected: 'ok' },
+    // Phase A via core execfunction
+    { formula: '=ERROR.TYPE(#DIV/0!)', expected: 2 },
+    { formula: '=ERROR.TYPE(#N/A)', expected: 7 },
+    { formula: '=XLOOKUP("Apricot", A1:A5, B1:B5, "NF")', expected: 30 },
+    { formula: '=XMATCH("Banana", A1:A5)', expected: 2 },
+    { formula: '=TEXTJOIN(",", TRUE, A1:A5)', expected: 'Apple,Banana,Apricot' },
+    { formula: '=MAXIFS(B1:B5, A1:A5, "Ap*")', expected: 30 },
+    { formula: '=MINIFS(B1:B5, A1:A5, "Ap*")', expected: 10 },
+    { formula: '=SUM(FILTER(B1:B3, D1:D3))', expected: 40 },
+    { formula: '=FILTER(B1:B2, D4:D5, "None")', expected: 'None' },
+    { formula: '=FILTER(B1:B2, D4:D5)', expected: '#CALC!' },
+    // Phase B: INDIRECT, OFFSET, and union ranges via core execfunction
+    { formula: '=INDIRECT("B2")', expected: 20 },
+    { formula: '=INDIRECT("B" & 3)', expected: 30 },
+    { formula: '=INDIRECT("Sheet2!A1")', expected: 777 },
+    { formula: '=INDIRECT("\'Sales Data\'!A1")', expected: 888 },
+    { formula: '=SUM(INDIRECT("Sheet2!A1:B2"))', expected: 1443 },
+    { formula: '=INDIRECT("InvalidRef")', expected: '#REF!' },
+    { formula: '=INDIRECT("NoSheet!A1")', expected: '#REF!' },
+    { formula: '=OFFSET(A1, 1, 1)', expected: 20 },
+    { formula: '=SUM(OFFSET(A1, 1, 1, 3, 1))', expected: 90 },
+    { formula: '=SUM(OFFSET(Sheet2!A1, 0, 0, 2, 2))', expected: 1443 },
+    { formula: '=OFFSET(INDIRECT("Sheet2!A1"), 1, 1)', expected: 333 },
+    { formula: '=OFFSET(A1, -1, 0)', expected: '#REF!' },
+    { formula: '=OFFSET(A1, 0, 0, 0, 1)', expected: '#REF!' },
+    { formula: '=SUM((B1:B2,B4:B5))', expected: 120 },
+    { formula: '=AVERAGE((B1:B2,B4:B5))', expected: 30 },
   ]
 
   for (let row = 0; row < cases.length; row += 1) {

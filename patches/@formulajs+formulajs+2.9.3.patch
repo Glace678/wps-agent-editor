@@ -1,5 +1,5 @@
 diff --git a/node_modules/@formulajs/formulajs/lib/lookup-reference.js b/node_modules/@formulajs/formulajs/lib/lookup-reference.js
-index ee16c86..ba9a0f8 100644
+index ee16c86..f4cbb77 100644
 --- a/node_modules/@formulajs/formulajs/lib/lookup-reference.js
 +++ b/node_modules/@formulajs/formulajs/lib/lookup-reference.js
 @@ -20,40 +20,63 @@ exports.MATCH = function (lookupValue, lookupArray, matchType) {
@@ -116,6 +116,433 @@ index ee16c86..ba9a0f8 100644
        exactMatchOnly = true;
      }
    }
+@@ -146,3 +181,426 @@ exports.INDEX = function (cellRange, rowNumber, columnNumber) {
+ 
+   return error.ref;
+ };
++
++function extractLookupVector(arr) {
++  if (!Array.isArray(arr) || arr.length === 0) {
++    return null;
++  }
++  var firstIsArr = Array.isArray(arr[0]);
++  if (!firstIsArr) {
++    return { values: arr, isHorizontal: false, is2D: false };
++  }
++  var rowCount = arr.length;
++  var colCount = arr[0].length;
++  if (colCount === 0) {
++    return null;
++  }
++  if (rowCount > 1 && colCount > 1) {
++    return null;
++  }
++  var values = [];
++  if (rowCount === 1) {
++    for (var c = 0; c < colCount; c += 1) {
++      values.push(arr[0][c]);
++    }
++    return { values: values, isHorizontal: colCount > 1, is2D: true };
++  }
++  for (var r = 0; r < rowCount; r += 1) {
++    if (!Array.isArray(arr[r]) || arr[r].length !== 1) {
++      return null;
++    }
++    values.push(arr[r][0]);
++  }
++  return { values: values, isHorizontal: false, is2D: true };
++}
++
++function compareLookupValues(a, b) {
++  if (typeof a === 'number' && typeof b === 'number') {
++    if (a < b) {
++      return -1;
++    }
++    if (a > b) {
++      return 1;
++    }
++    return 0;
++  }
++  if (typeof a === 'string' && typeof b === 'string') {
++    var aLower = a.toLowerCase();
++    var bLower = b.toLowerCase();
++    if (aLower < bLower) {
++      return -1;
++    }
++    if (aLower > bLower) {
++      return 1;
++    }
++    return 0;
++  }
++  if (typeof a === 'boolean' && typeof b === 'boolean') {
++    if (a === b) {
++      return 0;
++    }
++    return a ? 1 : -1;
++  }
++  return null;
++}
++
++function isExactLookupMatch(candidate, lookupValue, lookupLower, isStringLookup) {
++  if (isStringLookup) {
++    return typeof candidate === 'string' && candidate.toLowerCase() === lookupLower;
++  }
++  return candidate === lookupValue;
++}
++
++function xmatchIndex(lookupValue, values, matchMode, searchMode) {
++  var len = values.length;
++  if (len === 0) {
++    return -1;
++  }
++  var isStringLookup = typeof lookupValue === 'string';
++  var lookupLower = isStringLookup ? lookupValue.toLowerCase() : null;
++
++  if (searchMode === 2 || searchMode === -2) {
++    var isAsc = searchMode === 2;
++    var lo = 0;
++    var hi = len - 1;
++    var bestIdx = -1;
++    while (lo <= hi) {
++      var mid = Math.floor((lo + hi) / 2);
++      var cmp = compareLookupValues(values[mid], lookupValue);
++      if (cmp === 0) {
++        return mid;
++      }
++      if (cmp === null) {
++        break;
++      }
++      if (isAsc) {
++        if (cmp < 0) {
++          if (matchMode === -1) {
++            bestIdx = mid;
++          }
++          lo = mid + 1;
++        } else {
++          if (matchMode === 1) {
++            bestIdx = mid;
++          }
++          hi = mid - 1;
++        }
++      } else {
++        if (cmp > 0) {
++          if (matchMode === 1) {
++            bestIdx = mid;
++          }
++          lo = mid + 1;
++        } else {
++          if (matchMode === -1) {
++            bestIdx = mid;
++          }
++          hi = mid - 1;
++        }
++      }
++    }
++    if (matchMode === 0) {
++      return -1;
++    }
++    return bestIdx;
++  }
++
++  var wildcardRegex = (matchMode === 2 && isStringLookup) ? utils.excelWildcardToRegExp(lookupValue) : null;
++  var step = searchMode === -1 ? -1 : 1;
++  var start = searchMode === -1 ? len - 1 : 0;
++  var approxIdx = -1;
++  var approxVal;
++
++  for (var i = start; i >= 0 && i < len; i += step) {
++    var cand = values[i];
++    if (cand instanceof Error) {
++      continue;
++    }
++    if (matchMode === 2) {
++      if (wildcardRegex) {
++        if (typeof cand === 'string' && wildcardRegex.test(cand)) {
++          return i;
++        }
++      } else if (isExactLookupMatch(cand, lookupValue, lookupLower, isStringLookup)) {
++        return i;
++      }
++      continue;
++    }
++    if (isExactLookupMatch(cand, lookupValue, lookupLower, isStringLookup)) {
++      return i;
++    }
++    if (matchMode === -1) {
++      var cmpLess = compareLookupValues(cand, lookupValue);
++      if (cmpLess !== null && cmpLess < 0) {
++        if (approxIdx === -1 || compareLookupValues(cand, approxVal) > 0) {
++          approxIdx = i;
++          approxVal = cand;
++        }
++      }
++    } else if (matchMode === 1) {
++      var cmpGreater = compareLookupValues(cand, lookupValue);
++      if (cmpGreater !== null && cmpGreater > 0) {
++        if (approxIdx === -1 || compareLookupValues(cand, approxVal) < 0) {
++          approxIdx = i;
++          approxVal = cand;
++        }
++      }
++    }
++  }
++
++  return approxIdx;
++}
++
++function parseLookupMode(val, defaultVal) {
++  if (val === undefined || val === null || val === '') {
++    return defaultVal;
++  }
++  if (val instanceof Error) {
++    return val;
++  }
++  var num = utils.parseNumber(val);
++  if (num instanceof Error) {
++    return error.value;
++  }
++  return Math.trunc(num);
++}
++
++exports.XMATCH = function (lookupValue, lookupArray, matchMode, searchMode) {
++  if (arguments.length < 2) {
++    return error.value;
++  }
++  if (lookupValue instanceof Error) {
++    return lookupValue;
++  }
++  var parsedMatchMode = parseLookupMode(matchMode, 0);
++  if (parsedMatchMode instanceof Error) {
++    return parsedMatchMode;
++  }
++  var parsedSearchMode = parseLookupMode(searchMode, 1);
++  if (parsedSearchMode instanceof Error) {
++    return parsedSearchMode;
++  }
++  if (parsedMatchMode !== 0 && parsedMatchMode !== -1 && parsedMatchMode !== 1 && parsedMatchMode !== 2) {
++    return error.value;
++  }
++  if (parsedSearchMode !== 1 && parsedSearchMode !== -1 && parsedSearchMode !== 2 && parsedSearchMode !== -2) {
++    return error.value;
++  }
++  if (parsedMatchMode === 2 && (parsedSearchMode === 2 || parsedSearchMode === -2)) {
++    return error.value;
++  }
++  var vector = extractLookupVector(lookupArray);
++  if (!vector) {
++    return error.value;
++  }
++  var matchedIdx = xmatchIndex(lookupValue, vector.values, parsedMatchMode, parsedSearchMode);
++  if (matchedIdx < 0) {
++    return error.na;
++  }
++  return matchedIdx + 1;
++};
++
++exports.XLOOKUP = function (lookupValue, lookupArray, returnArray, ifNotFound, matchMode, searchMode) {
++  if (arguments.length < 3) {
++    return error.value;
++  }
++  if (lookupValue instanceof Error) {
++    return lookupValue;
++  }
++  var parsedMatchMode = parseLookupMode(matchMode, 0);
++  if (parsedMatchMode instanceof Error) {
++    return parsedMatchMode;
++  }
++  var parsedSearchMode = parseLookupMode(searchMode, 1);
++  if (parsedSearchMode instanceof Error) {
++    return parsedSearchMode;
++  }
++  if (parsedMatchMode !== 0 && parsedMatchMode !== -1 && parsedMatchMode !== 1 && parsedMatchMode !== 2) {
++    return error.value;
++  }
++  if (parsedSearchMode !== 1 && parsedSearchMode !== -1 && parsedSearchMode !== 2 && parsedSearchMode !== -2) {
++    return error.value;
++  }
++  if (parsedMatchMode === 2 && (parsedSearchMode === 2 || parsedSearchMode === -2)) {
++    return error.value;
++  }
++  var vector = extractLookupVector(lookupArray);
++  if (!vector || !Array.isArray(returnArray) || returnArray.length === 0) {
++    return error.value;
++  }
++  var expectedLen = vector.values.length;
++  var returnIs2D = Array.isArray(returnArray[0]);
++  if (!returnIs2D) {
++    if (returnArray.length !== expectedLen) {
++      return error.value;
++    }
++  } else if (vector.isHorizontal) {
++    if (returnArray[0].length !== expectedLen) {
++      return error.value;
++    }
++  } else {
++    if (returnArray.length !== expectedLen) {
++      if (expectedLen === 1 && returnArray.length === 1) {
++        // 1x1 lookup with 1xN return
++      } else {
++        return error.value;
++      }
++    }
++  }
++
++  var matchedIdx = xmatchIndex(lookupValue, vector.values, parsedMatchMode, parsedSearchMode);
++  if (matchedIdx < 0) {
++    if (arguments.length >= 4 && ifNotFound !== undefined) {
++      return ifNotFound;
++    }
++    return error.na;
++  }
++
++  if (!returnIs2D) {
++    return returnArray[matchedIdx];
++  }
++  if (vector.isHorizontal) {
++    if (returnArray.length === 1) {
++      return returnArray[0][matchedIdx];
++    }
++    var colSlice = [];
++    for (var r = 0; r < returnArray.length; r += 1) {
++      colSlice.push([returnArray[r][matchedIdx]]);
++    }
++    return colSlice;
++  }
++  var matchedRow = returnArray[matchedIdx];
++  if (matchedRow.length === 1) {
++    return matchedRow[0];
++  }
++  return [matchedRow.slice()];
++};
++
++function evalFilterIncludeFlag(val) {
++  if (val instanceof Error) {
++    return val;
++  }
++  if (typeof val === 'boolean') {
++    return val;
++  }
++  if (typeof val === 'number') {
++    if (isNaN(val)) {
++      return error.value;
++    }
++    return val !== 0;
++  }
++  if (val === null || val === undefined || val === '') {
++    return false;
++  }
++  return error.value;
++}
++
++exports.FILTER = function (array, include, ifEmpty) {
++  if (arguments.length < 2) {
++    return error.value;
++  }
++  if (array instanceof Error) {
++    return array;
++  }
++  if (include instanceof Error) {
++    return include;
++  }
++  if (!Array.isArray(array) || array.length === 0 || !Array.isArray(include) || include.length === 0) {
++    return error.value;
++  }
++
++  var arrayIs2D = Array.isArray(array[0]);
++  var includeIs2D = Array.isArray(include[0]);
++
++  if (!arrayIs2D) {
++    var incFlat = includeIs2D ? utils.flatten(include) : include;
++    if (incFlat.length !== array.length) {
++      return error.value;
++    }
++    var filtered1D = [];
++    for (var i = 0; i < array.length; i += 1) {
++      var flag1D = evalFilterIncludeFlag(incFlat[i]);
++      if (flag1D instanceof Error) {
++        return flag1D;
++      }
++      if (flag1D) {
++        filtered1D.push(array[i]);
++      }
++    }
++    if (filtered1D.length === 0) {
++      return (arguments.length >= 3 && ifEmpty !== undefined) ? ifEmpty : error.calc;
++    }
++    return filtered1D;
++  }
++
++  var rowCount = array.length;
++  var colCount = array[0].length;
++  var filterByRow = false;
++  var flags = [];
++
++  if (includeIs2D) {
++    var incRows = include.length;
++    var incCols = include[0].length;
++    if (incRows === rowCount && incCols === 1) {
++      filterByRow = true;
++      for (var ir = 0; ir < incRows; ir += 1) {
++        flags.push(include[ir][0]);
++      }
++    } else if (incRows === 1 && incCols === colCount) {
++      filterByRow = false;
++      for (var ic = 0; ic < incCols; ic += 1) {
++        flags.push(include[0][ic]);
++      }
++    } else {
++      return error.value;
++    }
++  } else if (include.length === rowCount) {
++    filterByRow = true;
++    flags = include;
++  } else if (include.length === colCount) {
++    filterByRow = false;
++    flags = include;
++  } else {
++    return error.value;
++  }
++
++  var parsedFlags = [];
++  for (var f = 0; f < flags.length; f += 1) {
++    var parsedFlag = evalFilterIncludeFlag(flags[f]);
++    if (parsedFlag instanceof Error) {
++      return parsedFlag;
++    }
++    parsedFlags.push(parsedFlag);
++  }
++
++  var result = [];
++  if (filterByRow) {
++    for (var r = 0; r < rowCount; r += 1) {
++      if (parsedFlags[r]) {
++        result.push(array[r].slice());
++      }
++    }
++  } else {
++    var keptCols = [];
++    for (var c = 0; c < colCount; c += 1) {
++      if (parsedFlags[c]) {
++        keptCols.push(c);
++      }
++    }
++    if (keptCols.length > 0) {
++      for (var r2 = 0; r2 < rowCount; r2 += 1) {
++        var nextRow = [];
++        for (var k = 0; k < keptCols.length; k += 1) {
++          nextRow.push(array[r2][keptCols[k]]);
++        }
++        result.push(nextRow);
++      }
++    }
++  }
++
++  if (result.length === 0) {
++    return (arguments.length >= 3 && ifEmpty !== undefined) ? ifEmpty : error.calc;
++  }
++  return result;
++};
++
 diff --git a/node_modules/@formulajs/formulajs/lib/math-trig.js b/node_modules/@formulajs/formulajs/lib/math-trig.js
 index e73e801..86a04e5 100644
 --- a/node_modules/@formulajs/formulajs/lib/math-trig.js
@@ -156,7 +583,7 @@ index e73e801..86a04e5 100644
    }
  
 diff --git a/node_modules/@formulajs/formulajs/lib/statistical.js b/node_modules/@formulajs/formulajs/lib/statistical.js
-index aa758d8..9694954 100644
+index aa758d8..39baba9 100644
 --- a/node_modules/@formulajs/formulajs/lib/statistical.js
 +++ b/node_modules/@formulajs/formulajs/lib/statistical.js
 @@ -491,21 +491,18 @@ exports.COUNTBLANK = function() {
@@ -188,8 +615,101 @@ index aa758d8..9694954 100644
        matches++;
      }
    }
+@@ -1901,3 +1898,92 @@ exports.Z.TEST = function(range, x, sd) {
+   var n = range.length;
+   return 1 - exports.NORM.S.DIST((exports.AVERAGE(range) - x) / (sd / Math.sqrt(n)), true);
+ };
++
++function flattenRangeWithShape(range) {
++  if (!Array.isArray(range)) {
++    return { rows: 1, cols: 1, flat: [range] };
++  }
++  if (range.length === 0) {
++    return { rows: 0, cols: 0, flat: [] };
++  }
++  if (Array.isArray(range[0])) {
++    var rows = range.length;
++    var cols = range[0].length;
++    var flat = [];
++    for (var r = 0; r < rows; r += 1) {
++      var row = range[r];
++      if (!Array.isArray(row) || row.length !== cols) {
++        return null;
++      }
++      for (var c = 0; c < cols; c += 1) {
++        flat.push(row[c]);
++      }
++    }
++    return { rows: rows, cols: cols, flat: flat };
++  }
++  return { rows: range.length, cols: 1, flat: range };
++}
++
++function evalExtremumIfs(isMax, args) {
++  if (args.length < 3 || (args.length - 1) % 2 !== 0) {
++    return error.value;
++  }
++  var target = flattenRangeWithShape(args[0]);
++  if (!target) {
++    return error.value;
++  }
++  var pairCount = (args.length - 1) / 2;
++  var critRanges = [];
++  var matchers = [];
++  for (var p = 0; p < pairCount; p += 1) {
++    var critRangeRaw = args[1 + p * 2];
++    var criteria = args[2 + p * 2];
++    if (criteria instanceof Error) {
++      return criteria;
++    }
++    var critShape = flattenRangeWithShape(critRangeRaw);
++    if (!critShape || critShape.rows !== target.rows || critShape.cols !== target.cols) {
++      return error.value;
++    }
++    critRanges.push(critShape.flat);
++    matchers.push(utils.compileExcelCriteria(criteria));
++  }
++
++  var found = false;
++  var best = 0;
++  var len = target.flat.length;
++  for (var i = 0; i < len; i += 1) {
++    var matched = true;
++    for (var k = 0; k < pairCount; k += 1) {
++      if (!matchers[k](critRanges[k][i])) {
++        matched = false;
++        break;
++      }
++    }
++    if (!matched) {
++      continue;
++    }
++    var val = target.flat[i];
++    if (val instanceof Error) {
++      return val;
++    }
++    if (typeof val === 'number' && !isNaN(val)) {
++      if (!found) {
++        best = val;
++        found = true;
++      } else if (isMax ? val > best : val < best) {
++        best = val;
++      }
++    }
++  }
++  return found ? best : 0;
++}
++
++exports.MAXIFS = function() {
++  return evalExtremumIfs(true, utils.argsToArray(arguments));
++};
++
++exports.MINIFS = function() {
++  return evalExtremumIfs(false, utils.argsToArray(arguments));
++};
++
 diff --git a/node_modules/@formulajs/formulajs/lib/text.js b/node_modules/@formulajs/formulajs/lib/text.js
-index af630af..d054e0a 100644
+index af630af..f9c2a45 100644
 --- a/node_modules/@formulajs/formulajs/lib/text.js
 +++ b/node_modules/@formulajs/formulajs/lib/text.js
 @@ -321,9 +321,445 @@ exports.T = function(value) {
@@ -641,6 +1161,68 @@ index af630af..d054e0a 100644
  };
  
  exports.TRIM = function(text) {
+@@ -379,3 +815,61 @@ exports.VALUE = function(num) {
+ 
+   return output;
+ };
++
++function collectTextJoinValues(item, target) {
++  if (Array.isArray(item)) {
++    for (var i = 0; i < item.length; i += 1) {
++      collectTextJoinValues(item[i], target);
++    }
++  } else {
++    target.push(item);
++  }
++}
++
++exports.TEXTJOIN = function(delimiter, ignore_empty) {
++  if (arguments.length < 3) {
++    return error.value;
++  }
++  if (delimiter instanceof Error) {
++    return delimiter;
++  }
++  if (ignore_empty instanceof Error) {
++    return ignore_empty;
++  }
++  var delimStr = (delimiter === null || delimiter === undefined) ? '' : String(delimiter);
++  var ignoreEmptyFlag;
++  if (ignore_empty === null || ignore_empty === undefined || ignore_empty === '') {
++    ignoreEmptyFlag = false;
++  } else {
++    ignoreEmptyFlag = utils.parseBool(ignore_empty);
++    if (ignoreEmptyFlag instanceof Error) {
++      return ignoreEmptyFlag;
++    }
++  }
++
++  var flatItems = [];
++  for (var a = 2; a < arguments.length; a += 1) {
++    collectTextJoinValues(arguments[a], flatItems);
++  }
++
++  var parts = [];
++  for (var i = 0; i < flatItems.length; i += 1) {
++    var val = flatItems[i];
++    if (val instanceof Error) {
++      return val;
++    }
++    var isEmpty = val === null || val === undefined || val === '';
++    if (isEmpty && ignoreEmptyFlag) {
++      continue;
++    }
++    if (val === null || val === undefined) {
++      parts.push('');
++    } else if (typeof val === 'boolean') {
++      parts.push(val ? 'TRUE' : 'FALSE');
++    } else {
++      parts.push(String(val));
++    }
++  }
++  return parts.join(delimStr);
++};
++
 diff --git a/node_modules/@formulajs/formulajs/lib/utils/common.js b/node_modules/@formulajs/formulajs/lib/utils/common.js
 index ddb2c8b..5d558b1 100644
 --- a/node_modules/@formulajs/formulajs/lib/utils/common.js
@@ -831,3 +1413,13 @@ index ddb2c8b..5d558b1 100644
 +    return false;
 +  };
 +};
+diff --git a/node_modules/@formulajs/formulajs/lib/utils/error.js b/node_modules/@formulajs/formulajs/lib/utils/error.js
+index c87496b..8b7baab 100644
+--- a/node_modules/@formulajs/formulajs/lib/utils/error.js
++++ b/node_modules/@formulajs/formulajs/lib/utils/error.js
+@@ -7,3 +7,5 @@ exports.num = new Error('#NUM!');
+ exports.na = new Error('#N/A');
+ exports.error = new Error('#ERROR!');
+ exports.data = new Error('#GETTING_DATA');
++exports.calc = new Error('#CALC!');
++

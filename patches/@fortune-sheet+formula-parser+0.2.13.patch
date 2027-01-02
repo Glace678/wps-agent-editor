@@ -1,5 +1,5 @@
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/error.js b/node_modules/@fortune-sheet/formula-parser/es/error.js
-index aecd95e..11d01f0 100644
+index aecd95e..e61b38a 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/error.js
 +++ b/node_modules/@fortune-sheet/formula-parser/es/error.js
 @@ -1,3 +1,4 @@
@@ -7,10 +7,13 @@ index aecd95e..11d01f0 100644
  var _errors;
  
  function _defineProperty(obj, key, value) { if (key in obj) { Object.defineProperty(obj, key, { value: value, enumerable: true, configurable: true, writable: true }); } else { obj[key] = value; } return obj; }
-@@ -11,6 +12,17 @@ export var ERROR_NUM = "NUM";
+@@ -10,7 +11,20 @@ export var ERROR_NULL = "NULL";
+ export var ERROR_NUM = "NUM";
  export var ERROR_REF = "REF";
  export var ERROR_VALUE = "VALUE";
- var errors = (_errors = {}, _defineProperty(_errors, ERROR, "#ERROR!"), _defineProperty(_errors, ERROR_DIV_ZERO, "#DIV/0!"), _defineProperty(_errors, ERROR_NAME, "#NAME?"), _defineProperty(_errors, ERROR_NOT_AVAILABLE, "#N/A"), _defineProperty(_errors, ERROR_NULL, "#NULL!"), _defineProperty(_errors, ERROR_NUM, "#NUM!"), _defineProperty(_errors, ERROR_REF, "#REF!"), _defineProperty(_errors, ERROR_VALUE, "#VALUE!"), _errors);
+-var errors = (_errors = {}, _defineProperty(_errors, ERROR, "#ERROR!"), _defineProperty(_errors, ERROR_DIV_ZERO, "#DIV/0!"), _defineProperty(_errors, ERROR_NAME, "#NAME?"), _defineProperty(_errors, ERROR_NOT_AVAILABLE, "#N/A"), _defineProperty(_errors, ERROR_NULL, "#NULL!"), _defineProperty(_errors, ERROR_NUM, "#NUM!"), _defineProperty(_errors, ERROR_REF, "#REF!"), _defineProperty(_errors, ERROR_VALUE, "#VALUE!"), _errors);
++export var ERROR_CALC = "CALC";
++var errors = (_errors = {}, _defineProperty(_errors, ERROR, "#ERROR!"), _defineProperty(_errors, ERROR_DIV_ZERO, "#DIV/0!"), _defineProperty(_errors, ERROR_NAME, "#NAME?"), _defineProperty(_errors, ERROR_NOT_AVAILABLE, "#N/A"), _defineProperty(_errors, ERROR_NULL, "#NULL!"), _defineProperty(_errors, ERROR_NUM, "#NUM!"), _defineProperty(_errors, ERROR_REF, "#REF!"), _defineProperty(_errors, ERROR_VALUE, "#VALUE!"), _defineProperty(_errors, ERROR_CALC, "#CALC!"), _errors);
 +var formulajsErrors = (formulajs.utils || (formulajs["default"] && formulajs["default"].utils) || {}).errors || {};
 +var formulaErrorMap = {
 +  "#ERROR!": formulajsErrors.error,
@@ -20,12 +23,13 @@ index aecd95e..11d01f0 100644
 +  "#NULL!": formulajsErrors.nil,
 +  "#NUM!": formulajsErrors.num,
 +  "#REF!": formulajsErrors.ref,
-+  "#VALUE!": formulajsErrors.value
++  "#VALUE!": formulajsErrors.value,
++  "#CALC!": formulajsErrors.calc
 +};
  /**
   * Return error type based on provided error id.
   *
-@@ -47,3 +59,38 @@ export function isValidStrict(type) {
+@@ -47,3 +61,38 @@ export function isValidStrict(type) {
  
    return valid;
  }
@@ -64,7 +68,6 @@ index aecd95e..11d01f0 100644
 +
 +  return null;
 +}
-\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js
 index 8618270..e28c273 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js
@@ -411,7 +414,7 @@ index 6e2a78c..af75d25 100644
  
    return result;
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/grammar-parser/grammar-parser.js b/node_modules/@fortune-sheet/formula-parser/es/grammar-parser/grammar-parser.js
-index 9f98237..fe944a8 100644
+index 9f98237..52c37d0 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/grammar-parser/grammar-parser.js
 +++ b/node_modules/@fortune-sheet/formula-parser/es/grammar-parser/grammar-parser.js
 @@ -74,14 +74,17 @@
@@ -480,7 +483,30 @@ index 9f98237..fe944a8 100644
          }
  
          break;
-@@ -1529,6 +1544,10 @@ var lexer = function () {
+@@ -321,6 +336,12 @@ var parser = {
+         break;
+ 
+       case 38:
++        this.$ = [$$[$0]];
++        if (yy.onArgListStart) {
++          yy.onArgListStart(this.$);
++        }
++        break;
++
+       case 42:
+         this.$ = [$$[$0]];
+         break;
+@@ -333,6 +354,9 @@ var parser = {
+       case 41:
+         $$[$0 - 2].push($$[$0]);
+         this.$ = $$[$0 - 2];
++        if (yy.onArgListPush) {
++          yy.onArgListPush(this.$);
++        }
+         break;
+ 
+       case 43:
+@@ -1529,6 +1553,10 @@ var lexer = function () {
            break;
  
          case 8:
@@ -491,7 +517,7 @@ index 9f98237..fe944a8 100644
            return 25;
            break;
  
-@@ -1645,7 +1664,7 @@ var lexer = function () {
+@@ -1645,7 +1673,7 @@ var lexer = function () {
            break;
        }
      },
@@ -595,27 +621,211 @@ index cf6c632..d6c01de 100644
  /**
   * Convert row and column indexes into cell label.
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/parser.js b/node_modules/@fortune-sheet/formula-parser/es/parser.js
-index 132fba5..efd1d80 100644
+index 132fba5..525ae7d 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/parser.js
 +++ b/node_modules/@fortune-sheet/formula-parser/es/parser.js
-@@ -37,7 +37,7 @@ import evaluateByOperator from "./evaluate-by-operator/evaluate-by-operator";
+@@ -37,8 +37,124 @@ import evaluateByOperator from "./evaluate-by-operator/evaluate-by-operator";
  import { Parser as GrammarParser } from "./grammar-parser/grammar-parser";
  import { trimEdges } from "./helper/string";
  import { toNumber, invertNumber } from "./helper/number";
 -import errorParser, { isValidStrict as isErrorValid, ERROR, ERROR_NAME, ERROR_VALUE } from "./error";
 +import errorParser, { isValidStrict as isErrorValid, createError, toFormulaError, ERROR, ERROR_NAME, ERROR_VALUE } from "./error";
  import { extractLabel, toLabel } from "./helper/cell";
++
++function rewriteUnionRanges(expression) {
++  if (typeof expression !== "string" || expression.indexOf("(") === -1 || expression.indexOf(",") === -1) {
++    return expression;
++  }
++  var len = expression.length;
++  var out = "";
++  var i = 0;
++  while (i < len) {
++    var ch = expression.charAt(i);
++    if (ch === '"') {
++      var startStr = i;
++      i += 1;
++      while (i < len) {
++        if (expression.charAt(i) === '"') {
++          if (i + 1 < len && expression.charAt(i + 1) === '"') {
++            i += 2;
++            continue;
++          }
++          i += 1;
++          break;
++        }
++        i += 1;
++      }
++      out += expression.slice(startStr, i);
++      continue;
++    }
++    if (ch === "'") {
++      var startQuote = i;
++      i += 1;
++      while (i < len) {
++        if (expression.charAt(i) === "'") {
++          if (i + 1 < len && expression.charAt(i + 1) === "'") {
++            i += 2;
++            continue;
++          }
++          i += 1;
++          break;
++        }
++        i += 1;
++      }
++      out += expression.slice(startQuote, i);
++      continue;
++    }
++    if (ch === "(") {
++      var prevIdx = i - 1;
++      while (prevIdx >= 0 && /\s/.test(expression.charAt(prevIdx))) {
++        prevIdx -= 1;
++      }
++      var isFuncCall = prevIdx >= 0 && /[A-Za-z0-9_.]/.test(expression.charAt(prevIdx));
++      var depth = 1;
++      var j = i + 1;
++      var hasTopLevelComma = false;
++      while (j < len && depth > 0) {
++        var c = expression.charAt(j);
++        if (c === '"') {
++          j += 1;
++          while (j < len) {
++            if (expression.charAt(j) === '"') {
++              if (j + 1 < len && expression.charAt(j + 1) === '"') {
++                j += 2;
++                continue;
++              }
++              j += 1;
++              break;
++            }
++            j += 1;
++          }
++          continue;
++        }
++        if (c === "'") {
++          j += 1;
++          while (j < len) {
++            if (expression.charAt(j) === "'") {
++              if (j + 1 < len && expression.charAt(j + 1) === "'") {
++                j += 2;
++                continue;
++              }
++              j += 1;
++              break;
++            }
++            j += 1;
++          }
++          continue;
++        }
++        if (c === "(" || c === "{") {
++          depth += 1;
++        } else if (c === ")" || c === "}") {
++          depth -= 1;
++        } else if (c === "," && depth === 1) {
++          hasTopLevelComma = true;
++        }
++        j += 1;
++      }
++      if (!isFuncCall && depth === 0 && hasTopLevelComma) {
++        var inner = rewriteUnionRanges(expression.slice(i + 1, j - 1));
++        out += "X_UNION_(" + inner + ")";
++        i = j;
++        continue;
++      }
++    }
++    out += ch;
++    i += 1;
++  }
++  return out;
++}
++
++function flattenUnionArg(item, target) {
++  if (Array.isArray(item)) {
++    for (var i = 0; i < item.length; i += 1) {
++      flattenUnionArg(item[i], target);
++    }
++  } else {
++    target.push(item);
++  }
++}
  /**
   * @class Parser
-@@ -59,6 +59,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
-       toNumber: toNumber,
-       trimEdges: trimEdges,
-       invertNumber: invertNumber,
+  */
+@@ -55,17 +171,33 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+ 
+     _this = _super.call(this);
+     _this.parser = new GrammarParser();
++    _this._lastRefMeta = null;
++    _this._argMetaMap = typeof WeakMap === "function" ? new WeakMap() : null;
+     _this.parser.yy = {
+-      toNumber: toNumber,
+-      trimEdges: trimEdges,
+-      invertNumber: invertNumber,
++      toNumber: function (val) {
++        _this._lastRefMeta = null;
++        return toNumber(val);
++      },
++      trimEdges: function (val) {
++        _this._lastRefMeta = null;
++        return trimEdges(val);
++      },
++      invertNumber: function (val) {
++        _this._lastRefMeta = null;
++        return invertNumber(val);
++      },
 +      toFormulaError: toFormulaError,
        throwError: function throwError(errorName) {
          return _this._throwError(errorName);
        },
-@@ -165,6 +166,15 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+       callVariable: function callVariable(variable) {
++        _this._lastRefMeta = null;
+         return _this._callVariable(variable);
+       },
+-      evaluateByOperator: evaluateByOperator,
++      evaluateByOperator: function (operator, params) {
++        _this._lastRefMeta = null;
++        return evaluateByOperator(operator, params);
++      },
+       callFunction: function callFunction(name, params) {
+         return _this._callFunction(name, params);
+       },
+@@ -74,6 +206,21 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+       },
+       rangeValue: function rangeValue(start, end) {
+         return _this._callRangeValue(start, end);
++      },
++      onArgListStart: function onArgListStart(argList) {
++        if (_this._argMetaMap && argList) {
++          _this._argMetaMap.set(argList, [_this._lastRefMeta]);
++        }
++        _this._lastRefMeta = null;
++      },
++      onArgListPush: function onArgListPush(argList) {
++        if (_this._argMetaMap && argList) {
++          var list = _this._argMetaMap.get(argList);
++          if (list) {
++            list.push(_this._lastRefMeta);
++          }
++        }
++        _this._lastRefMeta = null;
+       }
+     };
+     _this.variables = Object.create(null);
+@@ -100,12 +247,13 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+       var result = null;
+       var error = null;
+       this.options = options;
++      this._lastRefMeta = null;
+ 
+       try {
+         if (expression === "") {
+           result = "";
+         } else {
+-          result = this.parser.parse(expression);
++          result = this.parser.parse(rewriteUnionRanges(expression));
+         }
+       } catch (ex) {
+         var message = errorParser(ex.message);
+@@ -165,6 +313,15 @@ var Parser = /*#__PURE__*/function (_Emitter) {
      key: "_callVariable",
      value: function _callVariable(name) {
        var value = this.getVariable(name);
@@ -631,7 +841,20 @@ index 132fba5..efd1d80 100644
        this.emit("callVariable", name, function (newValue) {
          if (newValue !== void 0) {
            value = newValue;
-@@ -242,10 +252,11 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+@@ -216,6 +373,12 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+     key: "_callFunction",
+     value: function _callFunction(name) {
+       var params = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : [];
++      if (typeof name === "string" && name.toUpperCase() === "X_UNION_") {
++        this._lastRefMeta = null;
++        var unionValues = [];
++        flattenUnionArg(params, unionValues);
++        return unionValues;
++      }
+       var fn = this.getFunction(name);
+       var value;
+ 
+@@ -242,10 +405,11 @@ var Parser = /*#__PURE__*/function (_Emitter) {
      key: "_callCellValue",
      value: function _callCellValue(label) {
        var _extractLabel = extractLabel(label),
@@ -645,7 +868,7 @@ index 132fba5..efd1d80 100644
  
        if ((column === null || column === void 0 ? void 0 : column.index) === -1) {
          if (row.isAbsolute || column.isAbsolute) {
-@@ -254,9 +265,46 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+@@ -254,9 +418,46 @@ var Parser = /*#__PURE__*/function (_Emitter) {
  
          return row.index + 1;
        } else if ((row === null || row === void 0 ? void 0 : row.index) === -1) {
@@ -692,7 +915,7 @@ index 132fba5..efd1d80 100644
        var value = void 0;
        this.emit("callCellValue", {
          label: label,
-@@ -281,24 +329,36 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+@@ -281,24 +482,36 @@ var Parser = /*#__PURE__*/function (_Emitter) {
      key: "_callRangeValue",
      value: function _callRangeValue(startLabel, endLabel) {
        var _extractLabel3 = extractLabel(startLabel),
@@ -734,7 +957,7 @@ index 132fba5..efd1d80 100644
  
        if (startRow.index <= endRow.index) {
          startCell.row = startRow;
-@@ -338,7 +398,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+@@ -338,7 +551,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
      key: "_throwError",
      value: function _throwError(errorName) {
        if (isErrorValid(errorName)) {
@@ -744,22 +967,48 @@ index 132fba5..efd1d80 100644
  
        throw Error(ERROR);
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/supported-formulas.js b/node_modules/@fortune-sheet/formula-parser/es/supported-formulas.js
-index e3f8d76..8c928aa 100644
+index e3f8d76..8f75a5f 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/supported-formulas.js
 +++ b/node_modules/@fortune-sheet/formula-parser/es/supported-formulas.js
-@@ -1,3 +1,4 @@
+@@ -1,3 +1,27 @@
  import * as formulajs from "@formulajs/formulajs";
 -var SUPPORTED_FORMULAS = Object.keys(formulajs);
 +var formulajsLib = formulajs.IFERROR ? formulajs : formulajs["default"] || formulajs;
-+var SUPPORTED_FORMULAS = Object.keys(formulajsLib);
++function collectSupportedFormulas(source, prefix, result) {
++  var keys = Object.keys(source);
++  for (var i = 0; i < keys.length; i += 1) {
++    var key = keys[i];
++    if (key === "utils" || key === "default") {
++      continue;
++    }
++    var val = source[key];
++    var fullName = prefix ? prefix + "." + key : key;
++    if (typeof val === "function") {
++      result.push(fullName);
++    } else if (val && typeof val === "object" && !Array.isArray(val)) {
++      collectSupportedFormulas(val, fullName, result);
++    }
++  }
++  return result;
++}
++var SUPPORTED_FORMULAS = collectSupportedFormulas(formulajsLib, "", []);
++if (SUPPORTED_FORMULAS.indexOf("INDIRECT") === -1) {
++  SUPPORTED_FORMULAS.push("INDIRECT");
++}
++if (SUPPORTED_FORMULAS.indexOf("OFFSET") === -1) {
++  SUPPORTED_FORMULAS.push("OFFSET");
++}
  export default SUPPORTED_FORMULAS;
-\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/error.js b/node_modules/@fortune-sheet/formula-parser/lib/error.js
-index 5e72dae..2603405 100644
+index 5e72dae..4f4e69e 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/error.js
 +++ b/node_modules/@fortune-sheet/formula-parser/lib/error.js
-@@ -6,6 +6,11 @@ Object.defineProperty(exports, "__esModule", {
- exports.ERROR_VALUE = exports.ERROR_REF = exports.ERROR_NUM = exports.ERROR_NULL = exports.ERROR_NOT_AVAILABLE = exports.ERROR_NAME = exports.ERROR_DIV_ZERO = exports.ERROR = void 0;
+@@ -3,9 +3,14 @@
+ Object.defineProperty(exports, "__esModule", {
+   value: true
+ });
+-exports.ERROR_VALUE = exports.ERROR_REF = exports.ERROR_NUM = exports.ERROR_NULL = exports.ERROR_NOT_AVAILABLE = exports.ERROR_NAME = exports.ERROR_DIV_ZERO = exports.ERROR = void 0;
++exports.ERROR_CALC = exports.ERROR_VALUE = exports.ERROR_REF = exports.ERROR_NUM = exports.ERROR_NULL = exports.ERROR_NOT_AVAILABLE = exports.ERROR_NAME = exports.ERROR_DIV_ZERO = exports.ERROR = void 0;
  exports["default"] = error;
  exports.isValidStrict = isValidStrict;
 +exports.createError = createError;
@@ -770,10 +1019,14 @@ index 5e72dae..2603405 100644
  
  var _errors;
  
-@@ -28,6 +33,17 @@ exports.ERROR_REF = ERROR_REF;
+@@ -27,7 +32,21 @@ var ERROR_REF = "REF";
+ exports.ERROR_REF = ERROR_REF;
  var ERROR_VALUE = "VALUE";
  exports.ERROR_VALUE = ERROR_VALUE;
- var errors = (_errors = {}, _defineProperty(_errors, ERROR, "#ERROR!"), _defineProperty(_errors, ERROR_DIV_ZERO, "#DIV/0!"), _defineProperty(_errors, ERROR_NAME, "#NAME?"), _defineProperty(_errors, ERROR_NOT_AVAILABLE, "#N/A"), _defineProperty(_errors, ERROR_NULL, "#NULL!"), _defineProperty(_errors, ERROR_NUM, "#NUM!"), _defineProperty(_errors, ERROR_REF, "#REF!"), _defineProperty(_errors, ERROR_VALUE, "#VALUE!"), _errors);
+-var errors = (_errors = {}, _defineProperty(_errors, ERROR, "#ERROR!"), _defineProperty(_errors, ERROR_DIV_ZERO, "#DIV/0!"), _defineProperty(_errors, ERROR_NAME, "#NAME?"), _defineProperty(_errors, ERROR_NOT_AVAILABLE, "#N/A"), _defineProperty(_errors, ERROR_NULL, "#NULL!"), _defineProperty(_errors, ERROR_NUM, "#NUM!"), _defineProperty(_errors, ERROR_REF, "#REF!"), _defineProperty(_errors, ERROR_VALUE, "#VALUE!"), _errors);
++var ERROR_CALC = "CALC";
++exports.ERROR_CALC = ERROR_CALC;
++var errors = (_errors = {}, _defineProperty(_errors, ERROR, "#ERROR!"), _defineProperty(_errors, ERROR_DIV_ZERO, "#DIV/0!"), _defineProperty(_errors, ERROR_NAME, "#NAME?"), _defineProperty(_errors, ERROR_NOT_AVAILABLE, "#N/A"), _defineProperty(_errors, ERROR_NULL, "#NULL!"), _defineProperty(_errors, ERROR_NUM, "#NUM!"), _defineProperty(_errors, ERROR_REF, "#REF!"), _defineProperty(_errors, ERROR_VALUE, "#VALUE!"), _defineProperty(_errors, ERROR_CALC, "#CALC!"), _errors);
 +var formulajsErrors = (_formulajs.utils || {}).errors || {};
 +var formulaErrorMap = {
 +  "#ERROR!": formulajsErrors.error,
@@ -783,12 +1036,13 @@ index 5e72dae..2603405 100644
 +  "#NULL!": formulajsErrors.nil,
 +  "#NUM!": formulajsErrors.num,
 +  "#REF!": formulajsErrors.ref,
-+  "#VALUE!": formulajsErrors.value
++  "#VALUE!": formulajsErrors.value,
++  "#CALC!": formulajsErrors.calc
 +};
  /**
   * Return error type based on provided error id.
   *
-@@ -65,3 +81,38 @@ function isValidStrict(type) {
+@@ -65,3 +84,38 @@ function isValidStrict(type) {
  
    return valid;
  }
@@ -827,7 +1081,6 @@ index 5e72dae..2603405 100644
 +
 +  return null;
 +}
-\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js
 index eb63c5b..7157121 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js
@@ -1200,7 +1453,7 @@ index 51fae85..32f28e7 100644
  
    return result;
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/grammar-parser/grammar-parser.js b/node_modules/@fortune-sheet/formula-parser/lib/grammar-parser/grammar-parser.js
-index 3b3c220..6d9120d 100644
+index 3b3c220..d0b2e7a 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/grammar-parser/grammar-parser.js
 +++ b/node_modules/@fortune-sheet/formula-parser/lib/grammar-parser/grammar-parser.js
 @@ -81,14 +81,17 @@ exports.Parser = Parser;
@@ -1269,7 +1522,30 @@ index 3b3c220..6d9120d 100644
          }
  
          break;
-@@ -1536,6 +1551,10 @@ var lexer = function () {
+@@ -328,6 +343,12 @@ var parser = {
+         break;
+ 
+       case 38:
++        this.$ = [$$[$0]];
++        if (yy.onArgListStart) {
++          yy.onArgListStart(this.$);
++        }
++        break;
++
+       case 42:
+         this.$ = [$$[$0]];
+         break;
+@@ -340,6 +361,9 @@ var parser = {
+       case 41:
+         $$[$0 - 2].push($$[$0]);
+         this.$ = $$[$0 - 2];
++        if (yy.onArgListPush) {
++          yy.onArgListPush(this.$);
++        }
+         break;
+ 
+       case 43:
+@@ -1536,6 +1560,10 @@ var lexer = function () {
            break;
  
          case 8:
@@ -1280,7 +1556,7 @@ index 3b3c220..6d9120d 100644
            return 25;
            break;
  
-@@ -1652,7 +1671,7 @@ var lexer = function () {
+@@ -1652,7 +1680,7 @@ var lexer = function () {
            break;
        }
      },
@@ -1384,18 +1660,208 @@ index a36ebdc..95b18f7 100644
  /**
   * Convert row and column indexes into cell label.
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/parser.js b/node_modules/@fortune-sheet/formula-parser/lib/parser.js
-index a028739..4fc7827 100644
+index a028739..54d69de 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/parser.js
 +++ b/node_modules/@fortune-sheet/formula-parser/lib/parser.js
-@@ -78,6 +78,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
-       toNumber: _number.toNumber,
-       trimEdges: _string.trimEdges,
-       invertNumber: _number.invertNumber,
+@@ -62,6 +62,122 @@ function _getPrototypeOf(o) { _getPrototypeOf = Object.setPrototypeOf ? Object.g
+ /**
+  * @class Parser
+  */
++function rewriteUnionRanges(expression) {
++  if (typeof expression !== "string" || expression.indexOf("(") === -1 || expression.indexOf(",") === -1) {
++    return expression;
++  }
++  var len = expression.length;
++  var out = "";
++  var i = 0;
++  while (i < len) {
++    var ch = expression.charAt(i);
++    if (ch === '"') {
++      var startStr = i;
++      i += 1;
++      while (i < len) {
++        if (expression.charAt(i) === '"') {
++          if (i + 1 < len && expression.charAt(i + 1) === '"') {
++            i += 2;
++            continue;
++          }
++          i += 1;
++          break;
++        }
++        i += 1;
++      }
++      out += expression.slice(startStr, i);
++      continue;
++    }
++    if (ch === "'") {
++      var startQuote = i;
++      i += 1;
++      while (i < len) {
++        if (expression.charAt(i) === "'") {
++          if (i + 1 < len && expression.charAt(i + 1) === "'") {
++            i += 2;
++            continue;
++          }
++          i += 1;
++          break;
++        }
++        i += 1;
++      }
++      out += expression.slice(startQuote, i);
++      continue;
++    }
++    if (ch === "(") {
++      var prevIdx = i - 1;
++      while (prevIdx >= 0 && /\s/.test(expression.charAt(prevIdx))) {
++        prevIdx -= 1;
++      }
++      var isFuncCall = prevIdx >= 0 && /[A-Za-z0-9_.]/.test(expression.charAt(prevIdx));
++      var depth = 1;
++      var j = i + 1;
++      var hasTopLevelComma = false;
++      while (j < len && depth > 0) {
++        var c = expression.charAt(j);
++        if (c === '"') {
++          j += 1;
++          while (j < len) {
++            if (expression.charAt(j) === '"') {
++              if (j + 1 < len && expression.charAt(j + 1) === '"') {
++                j += 2;
++                continue;
++              }
++              j += 1;
++              break;
++            }
++            j += 1;
++          }
++          continue;
++        }
++        if (c === "'") {
++          j += 1;
++          while (j < len) {
++            if (expression.charAt(j) === "'") {
++              if (j + 1 < len && expression.charAt(j + 1) === "'") {
++                j += 2;
++                continue;
++              }
++              j += 1;
++              break;
++            }
++            j += 1;
++          }
++          continue;
++        }
++        if (c === "(" || c === "{") {
++          depth += 1;
++        } else if (c === ")" || c === "}") {
++          depth -= 1;
++        } else if (c === "," && depth === 1) {
++          hasTopLevelComma = true;
++        }
++        j += 1;
++      }
++      if (!isFuncCall && depth === 0 && hasTopLevelComma) {
++        var inner = rewriteUnionRanges(expression.slice(i + 1, j - 1));
++        out += "X_UNION_(" + inner + ")";
++        i = j;
++        continue;
++      }
++    }
++    out += ch;
++    i += 1;
++  }
++  return out;
++}
++
++function flattenUnionArg(item, target) {
++  if (Array.isArray(item)) {
++    for (var i = 0; i < item.length; i += 1) {
++      flattenUnionArg(item[i], target);
++    }
++  } else {
++    target.push(item);
++  }
++}
++
+ var Parser = /*#__PURE__*/function (_Emitter) {
+   _inherits(Parser, _Emitter);
+ 
+@@ -74,17 +190,33 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+ 
+     _this = _super.call(this);
+     _this.parser = new _grammarParser.Parser();
++    _this._lastRefMeta = null;
++    _this._argMetaMap = typeof WeakMap === "function" ? new WeakMap() : null;
+     _this.parser.yy = {
+-      toNumber: _number.toNumber,
+-      trimEdges: _string.trimEdges,
+-      invertNumber: _number.invertNumber,
++      toNumber: function (val) {
++        _this._lastRefMeta = null;
++        return (0, _number.toNumber)(val);
++      },
++      trimEdges: function (val) {
++        _this._lastRefMeta = null;
++        return (0, _string.trimEdges)(val);
++      },
++      invertNumber: function (val) {
++        _this._lastRefMeta = null;
++        return (0, _number.invertNumber)(val);
++      },
 +      toFormulaError: _error.toFormulaError,
        throwError: function throwError(errorName) {
          return _this._throwError(errorName);
        },
-@@ -184,6 +185,15 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+       callVariable: function callVariable(variable) {
++        _this._lastRefMeta = null;
+         return _this._callVariable(variable);
+       },
+-      evaluateByOperator: _evaluateByOperator["default"],
++      evaluateByOperator: function (operator, params) {
++        _this._lastRefMeta = null;
++        return (0, _evaluateByOperator["default"])(operator, params);
++      },
+       callFunction: function callFunction(name, params) {
+         return _this._callFunction(name, params);
+       },
+@@ -93,6 +225,21 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+       },
+       rangeValue: function rangeValue(start, end) {
+         return _this._callRangeValue(start, end);
++      },
++      onArgListStart: function onArgListStart(argList) {
++        if (_this._argMetaMap && argList) {
++          _this._argMetaMap.set(argList, [_this._lastRefMeta]);
++        }
++        _this._lastRefMeta = null;
++      },
++      onArgListPush: function onArgListPush(argList) {
++        if (_this._argMetaMap && argList) {
++          var list = _this._argMetaMap.get(argList);
++          if (list) {
++            list.push(_this._lastRefMeta);
++          }
++        }
++        _this._lastRefMeta = null;
+       }
+     };
+     _this.variables = Object.create(null);
+@@ -119,12 +266,13 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+       var result = null;
+       var error = null;
+       this.options = options;
++      this._lastRefMeta = null;
+ 
+       try {
+         if (expression === "") {
+           result = "";
+         } else {
+-          result = this.parser.parse(expression);
++          result = this.parser.parse(rewriteUnionRanges(expression));
+         }
+       } catch (ex) {
+         var message = (0, _error["default"])(ex.message);
+@@ -184,6 +332,15 @@ var Parser = /*#__PURE__*/function (_Emitter) {
      key: "_callVariable",
      value: function _callVariable(name) {
        var value = this.getVariable(name);
@@ -1411,7 +1877,20 @@ index a028739..4fc7827 100644
        this.emit("callVariable", name, function (newValue) {
          if (newValue !== void 0) {
            value = newValue;
-@@ -261,10 +271,11 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+@@ -235,6 +392,12 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+     key: "_callFunction",
+     value: function _callFunction(name) {
+       var params = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : [];
++      if (typeof name === "string" && name.toUpperCase() === "X_UNION_") {
++        this._lastRefMeta = null;
++        var unionValues = [];
++        flattenUnionArg(params, unionValues);
++        return unionValues;
++      }
+       var fn = this.getFunction(name);
+       var value;
+ 
+@@ -261,10 +424,11 @@ var Parser = /*#__PURE__*/function (_Emitter) {
      key: "_callCellValue",
      value: function _callCellValue(label) {
        var _extractLabel = (0, _cell.extractLabel)(label),
@@ -1425,7 +1904,7 @@ index a028739..4fc7827 100644
  
        if ((column === null || column === void 0 ? void 0 : column.index) === -1) {
          if (row.isAbsolute || column.isAbsolute) {
-@@ -273,9 +284,46 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+@@ -273,9 +437,46 @@ var Parser = /*#__PURE__*/function (_Emitter) {
  
          return row.index + 1;
        } else if ((row === null || row === void 0 ? void 0 : row.index) === -1) {
@@ -1472,7 +1951,7 @@ index a028739..4fc7827 100644
        var value = void 0;
        this.emit("callCellValue", {
          label: label,
-@@ -300,24 +348,36 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+@@ -300,24 +501,36 @@ var Parser = /*#__PURE__*/function (_Emitter) {
      key: "_callRangeValue",
      value: function _callRangeValue(startLabel, endLabel) {
        var _extractLabel3 = (0, _cell.extractLabel)(startLabel),
@@ -1514,7 +1993,7 @@ index a028739..4fc7827 100644
  
        if (startRow.index <= endRow.index) {
          startCell.row = startRow;
-@@ -357,7 +417,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
+@@ -357,7 +570,7 @@ var Parser = /*#__PURE__*/function (_Emitter) {
      key: "_throwError",
      value: function _throwError(errorName) {
        if ((0, _error.isValidStrict)(errorName)) {
@@ -1523,3 +2002,39 @@ index a028739..4fc7827 100644
        }
  
        throw Error(_error.ERROR);
+diff --git a/node_modules/@fortune-sheet/formula-parser/lib/supported-formulas.js b/node_modules/@fortune-sheet/formula-parser/lib/supported-formulas.js
+index fda4cad..2f6617d 100644
+--- a/node_modules/@fortune-sheet/formula-parser/lib/supported-formulas.js
++++ b/node_modules/@fortune-sheet/formula-parser/lib/supported-formulas.js
+@@ -13,6 +13,30 @@ function _getRequireWildcardCache(nodeInterop) { if (typeof WeakMap !== "functio
+ 
+ function _interopRequireWildcard(obj, nodeInterop) { if (!nodeInterop && obj && obj.__esModule) { return obj; } if (obj === null || _typeof(obj) !== "object" && typeof obj !== "function") { return { "default": obj }; } var cache = _getRequireWildcardCache(nodeInterop); if (cache && cache.has(obj)) { return cache.get(obj); } var newObj = {}; var hasPropertyDescriptor = Object.defineProperty && Object.getOwnPropertyDescriptor; for (var key in obj) { if (key !== "default" && Object.prototype.hasOwnProperty.call(obj, key)) { var desc = hasPropertyDescriptor ? Object.getOwnPropertyDescriptor(obj, key) : null; if (desc && (desc.get || desc.set)) { Object.defineProperty(newObj, key, desc); } else { newObj[key] = obj[key]; } } } newObj["default"] = obj; if (cache) { cache.set(obj, newObj); } return newObj; }
+ 
+-var SUPPORTED_FORMULAS = Object.keys(formulajs);
++var formulajsLib = formulajs.IFERROR ? formulajs : formulajs["default"] || formulajs;
++function collectSupportedFormulas(source, prefix, result) {
++  var keys = Object.keys(source);
++  for (var i = 0; i < keys.length; i += 1) {
++    var key = keys[i];
++    if (key === "utils" || key === "default") {
++      continue;
++    }
++    var val = source[key];
++    var fullName = prefix ? prefix + "." + key : key;
++    if (typeof val === "function") {
++      result.push(fullName);
++    } else if (val && typeof val === "object" && !Array.isArray(val)) {
++      collectSupportedFormulas(val, fullName, result);
++    }
++  }
++  return result;
++}
++var SUPPORTED_FORMULAS = collectSupportedFormulas(formulajsLib, "", []);
++if (SUPPORTED_FORMULAS.indexOf("INDIRECT") === -1) {
++  SUPPORTED_FORMULAS.push("INDIRECT");
++}
++if (SUPPORTED_FORMULAS.indexOf("OFFSET") === -1) {
++  SUPPORTED_FORMULAS.push("OFFSET");
++}
+ var _default = SUPPORTED_FORMULAS;
+ exports["default"] = _default;
