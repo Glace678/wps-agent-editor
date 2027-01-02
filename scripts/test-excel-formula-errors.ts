@@ -292,6 +292,92 @@ async function runBooleanLiteralCoreSuite(): Promise<void> {
   }
 }
 
+async function runAggregateErrorPropagationSuite(): Promise<void> {
+  // 构造测试表：
+  // C2:C5 = ["Fruit", "Fruit", "Veg", "Fruit"]
+  // D2:D6 = [100, #N/A, 300, #DIV/0!, 500]
+  const data: Array<Array<Cell | null>> = Array.from({ length: 30 }, () => Array.from({ length: 6 }, () => null))
+  data[0][2] = { v: 'Category', m: 'Category' }
+  data[0][3] = { v: 'Amount', m: 'Amount' }
+  const categories = ['Fruit', 'Fruit', 'Veg', 'Fruit']
+  for (let i = 0; i < categories.length; i += 1) {
+    data[i + 1][2] = { v: categories[i], m: categories[i] }
+  }
+  const amounts: Array<{ v: number | string; t: 'n' | 'e' }> = [
+    { v: 100, t: 'n' },
+    { v: '#N/A', t: 'e' },
+    { v: 300, t: 'n' },
+    { v: '#DIV/0!', t: 'e' },
+    { v: 500, t: 'n' },
+  ]
+  for (let i = 0; i < amounts.length; i += 1) {
+    const item = amounts[i]
+    data[i + 1][3] = { v: item.v, m: String(item.v), ct: { fa: 'General', t: item.t } }
+  }
+
+  const ctx = {
+    currentSheetId: 'sheet-agg-errors',
+    luckysheetfile: [
+      {
+        id: 'sheet-agg-errors',
+        name: 'AggErrors',
+        data,
+      },
+    ],
+    formulaCache: new FormulaCache(),
+  }
+
+  const cases: Array<{ formula: string; expected: string | number | boolean }> = [
+    // 11 项聚合错误传播核心用例
+    { formula: '=SUM(D2:D4)', expected: '#N/A' },
+    { formula: '=SUM(D2,D3,D4)', expected: '#N/A' },
+    { formula: '=AVERAGE(D2:D4)', expected: '#N/A' },
+    { formula: '=MIN(D2:D4)', expected: '#N/A' },
+    { formula: '=MAX(D2:D4)', expected: '#N/A' },
+    { formula: '=MEDIAN(D2:D4)', expected: '#N/A' },
+    { formula: '=STDEV(D2:D4)', expected: '#N/A' },
+    { formula: '=STDEVS(D2:D4)', expected: '#N/A' },
+    { formula: '=STDEVP(D2:D4)', expected: '#N/A' },
+    { formula: '=VARS(D2:D4)', expected: '#N/A' },
+    { formula: '=VARP(D2:D4)', expected: '#N/A' },
+    { formula: '=SUBTOTAL(9,D2:D4)', expected: '#N/A' },
+    { formula: '=SUBTOTAL(1,D2:D4)', expected: '#N/A' },
+    { formula: '=SUBTOTAL(4,D2:D4)', expected: '#N/A' },
+    { formula: '=SUBTOTAL(5,D2:D4)', expected: '#N/A' },
+    { formula: '=SUBTOTAL(7,D2:D4)', expected: '#N/A' },
+    { formula: '=SUMIF(C2:C5,"Fruit",D2:D5)', expected: '#N/A' },
+    { formula: '=SUM(D4:D6)', expected: '#DIV/0!' },
+    // 错误检查与兜底函数
+    { formula: '=ISERROR(SUM(D2:D4))', expected: true },
+    { formula: '=ISNA(SUM(D2:D4))', expected: true },
+    { formula: '=IFERROR(SUM(D2:D4), -1)', expected: -1 },
+    { formula: '=IFNA(SUM(D2:D4), -2)', expected: -2 },
+    { formula: '=IFERROR(D3, 0)', expected: 0 },
+    { formula: '=ISNA(D3)', expected: true },
+    // 对照组与未命中行的条件汇总
+    { formula: '=SUM(1,NA())', expected: '#N/A' },
+    { formula: '=SUM(100,300)', expected: 400 },
+    { formula: '=SUMIF(C2:C5,"Veg",D2:D5)', expected: 300 },
+    { formula: '=SUMIF(C2:C5,NA(),D2:D5)', expected: '#N/A' },
+    // 条件计数统计错误值不被误转为公式执行错误
+    { formula: '=COUNTIF(D2:D6,"#N/A")', expected: 1 },
+    { formula: '=COUNTIF(D2:D6,"#DIV/0!")', expected: 1 },
+    { formula: '=COUNTIF(D2:D6,"<>#N/A")', expected: 4 },
+    { formula: '=COUNTIFS(D2:D6,"#N/A")', expected: 1 },
+    // AGGREGATE 按 options 控制是否忽略错误值
+    { formula: '=AGGREGATE(9, 4, D2:D4)', expected: '#N/A' },
+    { formula: '=AGGREGATE(9, 6, D2:D4)', expected: 400 },
+    { formula: '=AGGREGATE(1, 6, D2:D4)', expected: 200 },
+  ]
+
+  for (let i = 0; i < cases.length; i += 1) {
+    const { formula, expected } = cases[i]
+    const [ok, evaluated] = execfunction(ctx as never, formula, 10 + i, 0, 'sheet-agg-errors', undefined, false, true)
+    assert.equal(ok, true, `execfunction ok for ${formula}`)
+    assert.equal(evaluated, expected, `execfunction result for ${formula}`)
+  }
+}
+
 async function main(): Promise<void> {
   const cjsMod = require('@fortune-sheet/formula-parser') as { Parser: ParserCtor }
   const esmEntry = pathToFileURL(
@@ -303,6 +389,7 @@ async function main(): Promise<void> {
   runParserSuite('esm', esmMod.Parser)
   await runCoreAndRoundtripSuite()
   await runBooleanLiteralCoreSuite()
+  await runAggregateErrorPropagationSuite()
   console.log('excel formula error regression tests passed')
 }
 

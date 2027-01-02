@@ -117,10 +117,49 @@ index ee16c86..ba9a0f8 100644
      }
    }
 diff --git a/node_modules/@formulajs/formulajs/lib/math-trig.js b/node_modules/@formulajs/formulajs/lib/math-trig.js
-index e73e801..86a04e5 100644
+index e73e801..31ee82e 100644
 --- a/node_modules/@formulajs/formulajs/lib/math-trig.js
 +++ b/node_modules/@formulajs/formulajs/lib/math-trig.js
-@@ -744,7 +744,7 @@ exports.ROUND = function(number, digits) {
+@@ -66,12 +66,34 @@ exports.ACOTH = function(number) {
+   return result;
+ };
+ 
+-//TODO: use options
++function stripAggregateErrors(value) {
++  if (Array.isArray(value)) {
++    var out = [];
++    for (var i = 0; i < value.length; i++) {
++      var item = value[i];
++      if (item instanceof Error) {
++        continue;
++      }
++      if (Array.isArray(item)) {
++        out.push(stripAggregateErrors(item));
++      } else {
++        out.push(item);
++      }
++    }
++    return out;
++  }
++  return value instanceof Error ? undefined : value;
++}
++
+ exports.AGGREGATE = function(function_num, options, ref1, ref2) {
+   function_num = utils.parseNumber(function_num);
+-  options = utils.parseNumber(function_num);
+-  if (utils.anyIsError(function_num, options)) {
+-    return error.value;
++  options = utils.parseNumber(options);
++  var optErr = utils.anyError(function_num, options);
++  if (optErr) {
++    return optErr;
++  }
++  if (options === 2 || options === 3 || options === 6 || options === 7) {
++    ref1 = stripAggregateErrors(ref1);
+   }
+   switch (function_num) {
+     case 1:
+@@ -744,7 +766,7 @@ exports.ROUND = function(number, digits) {
    if (anyError) {
      return anyError;
    }
@@ -129,8 +168,18 @@ index e73e801..86a04e5 100644
  };
  
  exports.ROUNDDOWN = function(number, digits) {
-@@ -1153,19 +1153,14 @@ exports.SUMIF = function (range, criteria, sumRange) {
-   if (criteria === undefined || criteria === null || criteria instanceof Error) {
+@@ -1150,22 +1172,26 @@ exports.SUMIF = function (range, criteria, sumRange) {
+   if (range instanceof Error) {
+     return range;
+   }
+-  if (criteria === undefined || criteria === null || criteria instanceof Error) {
++  if (sumRange instanceof Error) {
++    return sumRange;
++  }
++  if (criteria instanceof Error) {
++    return criteria;
++  }
++  if (criteria === undefined || criteria === null) {
      return 0;
    }
 +  var matcher = utils.compileExcelCriteria(criteria);
@@ -149,6 +198,9 @@ index e73e801..86a04e5 100644
 -      result += evalExpression.compute(tokens) ? sumValue : 0;
 +    if (matcher(range[i])) {
 +      var sumValue = sumRange[i];
++      if (sumValue instanceof Error) {
++        return sumValue;
++      }
 +      if (typeof sumValue === 'number' && !isNaN(sumValue)) {
 +        result += sumValue;
 +      }
@@ -156,7 +208,7 @@ index e73e801..86a04e5 100644
    }
  
 diff --git a/node_modules/@formulajs/formulajs/lib/statistical.js b/node_modules/@formulajs/formulajs/lib/statistical.js
-index aa758d8..9694954 100644
+index aa758d8..e4ad86b 100644
 --- a/node_modules/@formulajs/formulajs/lib/statistical.js
 +++ b/node_modules/@formulajs/formulajs/lib/statistical.js
 @@ -491,21 +491,18 @@ exports.COUNTBLANK = function() {
@@ -188,6 +240,124 @@ index aa758d8..9694954 100644
        matches++;
      }
    }
+@@ -522,18 +519,17 @@ exports.COUNTIFS = function() {
+   }
+   for (i = 0; i < args.length; i += 2) {
+     var range = utils.flatten(args[i]);
++    if (range instanceof Error) {
++      return range;
++    }
+     var criteria = args[i + 1];
+-    var isWildcard = criteria === void 0 || criteria === '*';
+-
+-    if (!isWildcard) {
+-      var tokenizedCriteria = evalExpression.parse(criteria + '');
+-
+-      for (var j = 0; j < range.length; j++) {
+-        var value = range[j];
+-        var tokens = [evalExpression.createToken(value, evalExpression.TOKEN_TYPE_LITERAL)].concat(tokenizedCriteria);
++    if (criteria === undefined || criteria === null || criteria instanceof Error) {
++      return 0;
++    }
++    var matcher = utils.compileExcelCriteria(criteria);
+ 
+-        results[j] = results[j] && evalExpression.compute(tokens);
+-      }
++    for (var j = 0; j < range.length; j++) {
++      results[j] = results[j] && matcher(range[j]);
+     }
+   }
+   var result = 0;
+@@ -1606,6 +1602,9 @@ exports.STDEV = {};
+ 
+ exports.STDEV.P = function() {
+   var v = exports.VAR.P.apply(this, arguments);
++  if (v instanceof Error) {
++    return v;
++  }
+   var result = Math.sqrt(v);
+ 
+   if (isNaN(result)) {
+@@ -1617,6 +1616,9 @@ exports.STDEV.P = function() {
+ 
+ exports.STDEV.S = function() {
+   var v = exports.VAR.S.apply(this, arguments);
++  if (v instanceof Error) {
++    return v;
++  }
+   var result = Math.sqrt(v);
+ 
+   return result;
+@@ -1624,6 +1626,9 @@ exports.STDEV.S = function() {
+ 
+ exports.STDEVA = function() {
+   var v = exports.VARA.apply(this, arguments);
++  if (v instanceof Error) {
++    return v;
++  }
+   var result = Math.sqrt(v);
+ 
+   return result;
+@@ -1631,6 +1636,9 @@ exports.STDEVA = function() {
+ 
+ exports.STDEVPA = function() {
+   var v = exports.VARPA.apply(this, arguments);
++  if (v instanceof Error) {
++    return v;
++  }
+   var result = Math.sqrt(v);
+ 
+   if (isNaN(result)) {
+@@ -1795,7 +1803,12 @@ exports.TRIMMEAN = function(range, percent) {
+ exports.VAR = {};
+ 
+ exports.VAR.P = function() {
+-  var range = utils.numbers(utils.flatten(arguments));
++  var flatArguments = utils.flatten(arguments);
++  var someError = utils.anyError.apply(undefined, flatArguments);
++  if (someError) {
++    return someError;
++  }
++  var range = utils.numbers(flatArguments);
+   var n = range.length;
+   var sigma = 0;
+   var mean = exports.AVERAGE(range);
+@@ -1813,7 +1826,12 @@ exports.VAR.P = function() {
+ };
+ 
+ exports.VAR.S = function() {
+-  var range = utils.numbers(utils.flatten(arguments));
++  var flatArguments = utils.flatten(arguments);
++  var someError = utils.anyError.apply(undefined, flatArguments);
++  if (someError) {
++    return someError;
++  }
++  var range = utils.numbers(flatArguments);
+   var n = range.length;
+   var sigma = 0;
+   var mean = exports.AVERAGE(range);
+@@ -1825,6 +1843,10 @@ exports.VAR.S = function() {
+ 
+ exports.VARA = function() {
+   var range = utils.flatten(arguments);
++  var someError = utils.anyError.apply(undefined, range);
++  if (someError) {
++    return someError;
++  }
+   var n = range.length;
+   var sigma = 0;
+   var count = 0;
+@@ -1848,6 +1870,10 @@ exports.VARA = function() {
+ 
+ exports.VARPA = function() {
+   var range = utils.flatten(arguments);
++  var someError = utils.anyError.apply(undefined, range);
++  if (someError) {
++    return someError;
++  }
+   var n = range.length;
+   var sigma = 0;
+   var count = 0;
 diff --git a/node_modules/@formulajs/formulajs/lib/text.js b/node_modules/@formulajs/formulajs/lib/text.js
 index af630af..d054e0a 100644
 --- a/node_modules/@formulajs/formulajs/lib/text.js
@@ -642,10 +812,10 @@ index af630af..d054e0a 100644
  
  exports.TRIM = function(text) {
 diff --git a/node_modules/@formulajs/formulajs/lib/utils/common.js b/node_modules/@formulajs/formulajs/lib/utils/common.js
-index ddb2c8b..5d558b1 100644
+index ddb2c8b..192a516 100644
 --- a/node_modules/@formulajs/formulajs/lib/utils/common.js
 +++ b/node_modules/@formulajs/formulajs/lib/utils/common.js
-@@ -335,3 +335,185 @@ exports.transpose = function(matrix) {
+@@ -335,3 +335,194 @@ exports.transpose = function(matrix) {
      });
    });
  };
@@ -781,6 +951,15 @@ index ddb2c8b..5d558b1 100644
 +      var targetBool = upper === 'TRUE';
 +      return function(value) {
 +        var eq = value === targetBool;
++        return op === '=' ? eq : !eq;
++      };
++    }
++    if (/^#(?:N\/A|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|NULL!|ERROR!)$/.test(upper)) {
++      return function(value) {
++        var valErr = value instanceof Error
++          ? String(value.message || '').toUpperCase()
++          : (typeof value === 'string' ? value.toUpperCase() : '');
++        var eq = valErr === upper;
 +        return op === '=' ? eq : !eq;
 +      };
 +    }
