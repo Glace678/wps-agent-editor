@@ -922,25 +922,40 @@ export const documentBridge = {
   },
 
   async preview(command: AgentEditCommand): Promise<DocumentOperationPreview> {
-    if (
-      command.action !== 'readDocument'
-      && command.baseRevision !== undefined
-      && command.baseRevision !== state.revision
-    ) {
-      const message = `Document revision conflict: expected ${command.baseRevision}, current ${state.revision}`
-      return {
-        canApply: false,
-        action: command.action,
-        filePath: state.filePath,
-        engine: engineForKind(state.kind),
-        baseRevision: state.revision,
-        locationLabel: '',
-        summary: message,
-        hunks: [],
-        error: message,
+    const buildRevisionConflictPreview = (): DocumentOperationPreview | null => {
+      if (
+        command.action !== 'readDocument'
+        && command.baseRevision !== undefined
+        && command.baseRevision !== state.revision
+      ) {
+        const message = `Document revision conflict: expected ${command.baseRevision}, current ${state.revision}`
+        return {
+          canApply: false,
+          action: command.action,
+          filePath: state.filePath,
+          engine: engineForKind(state.kind),
+          baseRevision: state.revision,
+          locationLabel: '',
+          summary: message,
+          hunks: [],
+          error: message,
+        }
       }
+      return null
     }
+
+    const preLoadConflict = buildRevisionConflictPreview()
+    if (preLoadConflict !== null) {
+      return preLoadConflict
+    }
+
     const { generateDocumentPreview } = await documentPreviewLoader.load()
+
+    const postLoadConflict = buildRevisionConflictPreview()
+    if (postLoadConflict !== null) {
+      return postLoadConflict
+    }
+
     return generateDocumentPreview(
       {
         kind: state.kind,

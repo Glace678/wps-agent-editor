@@ -9490,6 +9490,431 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyConfirmBaseRevisionFidelityAndPreviewFailFast(): Promise<void> {
+  // 1a. Concurrent user edit while documentPreviewLoader.load() is pending must be caught post-load.
+  {
+    documentBridge.clear()
+    documentBridge.setPlainText('Original text', '/mock/async-preview-drift.txt', 'system')
+    assert.equal(documentBridge.getState().revision, 0)
+
+    let releaseLoader!: () => void
+    const loaderGate = new Promise<void>((resolve) => {
+      releaseLoader = resolve
+    })
+    let loaderInvoked!: () => void
+    const loaderStarted = new Promise<void>((resolve) => {
+      loaderInvoked = resolve
+    })
+
+    setDocumentBridgeModuleLoadersForTesting({
+      documentPreview: async () => {
+        loaderInvoked()
+        await loaderGate
+        return import('../src/lightweight-office/agent/document-preview')
+      },
+    })
+
+    try {
+      const previewPromise = documentBridge.preview({
+        action: 'replaceText',
+        baseRevision: 0,
+        search: 'Original',
+        replace: 'Agent',
+      })
+      await loaderStarted
+      documentBridge.setPlainText('User edited text', '/mock/async-preview-drift.txt', 'user')
+      assert.equal(documentBridge.getState().revision, 1)
+      releaseLoader()
+
+      const preview = await previewPromise
+      assert.equal(preview.canApply, false)
+      assert.equal(preview.baseRevision, 1)
+      assert.match(preview.error ?? '', /Document revision conflict: expected 0, current 1/)
+    } finally {
+      setDocumentBridgeModuleLoadersForTesting(null)
+      documentBridge.clear()
+    }
+  }
+
+  // 1b. Confirm flow preserves explicit caller baseRevision even if custom preview returns a drifted baseRevision.
+  {
+    documentBridge.clear()
+    documentBridge.setPlainText('Initial body', '/mock/drifted-preview.txt', 'system')
+    documentBridge.beginRun('run-drifted-preview', '/mock/drifted-preview.txt')
+
+    let executeCalls = 0
+    const emittedEvents: Array<{ type: string; baseRevision?: number; revision?: number }> = []
+    const statuses = new Map<string, string>()
+    const sentResults = new Map<string, unknown>()
+    const handler = createAgentCommandHandler({
+      execute: async (cmd) => {
+        executeCalls += 1
+        return documentBridge.execute(cmd)
+      },
+      sendDocumentResult: async (requestId, result) => {
+        sentResults.set(requestId, result)
+      },
+      getEditPolicy: () => 'confirm',
+      preview: async (cmd) => {
+        documentBridge.setPlainText('User concurrent body', '/mock/drifted-preview.txt', 'user')
+        return {
+          action: cmd.action,
+          engine: 'text',
+          filePath: '/mock/drifted-preview.txt',
+          locationLabel: 'Line 1',
+          summary: 'Drifted preview',
+          hunks: [],
+          baseRevision: documentBridge.getState().revision,
+          canApply: true,
+        }
+      },
+      onProposalUpsert: (proposal) => {
+        statuses.set(proposal.operationId, proposal.status)
+      },
+      onProposalStatusChange: (id, status) => {
+        statuses.set(id, status)
+      },
+      waitForProposalDecision: async () => 'approved',
+      emitDocumentEvent: (type, _cmd, extra) => {
+        emittedEvents.push({ type, baseRevision: extra?.baseRevision, revision: extra?.revision })
+      },
+      getDocumentRevision: () => documentBridge.getState().revision,
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: () => true,
+    })
+
+    await handler({
+      requestId: 'req-drifted-preview-1',
+      command: {
+        action: 'replaceText',
+        baseRevision: 0,
+        search: 'User concurrent',
+        replace: 'Stale overwrite',
+        runId: 'run-drifted-preview',
+        operationId: 'op-drifted-preview-1',
+      },
+    })
+
+    const res1 = sentResults.get('req-drifted-preview-1') as {
+      success?: boolean
+      changed?: boolean
+      errorCode?: string
+      revision?: number
+      error?: string
+    }
+    assert.equal(executeCalls, 0, 'executeApprovedProposal guard must block before deps.execute')
+    assert.equal(res1.success, false)
+    assert.equal(res1.changed, false)
+    assert.equal(res1.errorCode, 'REVISION_CONFLICT')
+    assert.equal(res1.revision, 1)
+    assert.match(res1.error ?? '', /Document revision conflict: expected 0, current 1/)
+    assert.equal(statuses.get('op-drifted-preview-1'), 'conflict')
+    assert.ok(emittedEvents.some((ev) => ev.type === 'conflict' && ev.baseRevision === 0 && ev.revision === 1))
+    assert.equal(documentBridge.getState().plainText, 'User concurrent body')
+
+    // Even without getDocumentRevision, deps.execute must still receive original baseRevision: 0.
+    let forwardedBaseRevision: number | undefined
+    const sentResultsNoRev = new Map<string, unknown>()
+    const handlerWithoutGetRev = createAgentCommandHandler({
+      execute: async (cmd) => {
+        forwardedBaseRevision = cmd.baseRevision
+        return documentBridge.execute(cmd)
+      },
+      sendDocumentResult: async (requestId, result) => {
+        sentResultsNoRev.set(requestId, result)
+      },
+      getEditPolicy: () => 'confirm',
+      preview: async (cmd) => ({
+        action: cmd.action,
+        engine: 'text',
+        filePath: '/mock/drifted-preview.txt',
+        locationLabel: 'Line 1',
+        summary: 'Drifted preview',
+        hunks: [],
+        baseRevision: documentBridge.getState().revision,
+        canApply: true,
+      }),
+      waitForProposalDecision: async () => 'approved',
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: () => true,
+    })
+
+    await handlerWithoutGetRev({
+      requestId: 'req-drifted-preview-2',
+      command: {
+        action: 'replaceText',
+        baseRevision: 0,
+        search: 'User concurrent',
+        replace: 'Stale overwrite 2',
+        runId: 'run-drifted-preview',
+        operationId: 'op-drifted-preview-2',
+      },
+    })
+
+    const res2 = sentResultsNoRev.get('req-drifted-preview-2') as {
+      success?: boolean
+      errorCode?: string
+    }
+    assert.equal(forwardedBaseRevision, 0)
+    assert.equal(res2.success, false)
+    assert.equal(res2.errorCode, 'REVISION_CONFLICT')
+    assert.equal(documentBridge.getState().plainText, 'User concurrent body')
+    documentBridge.endRun('run-drifted-preview')
+    documentBridge.clear()
+  }
+
+  // 1c. Preview throwing during a concurrent user edit falls back to initialRevision / caller baseRevision.
+  for (const explicitBaseRevision of [0, undefined] as const) {
+    const runId = `run-fallback-rev-${String(explicitBaseRevision)}`
+    documentBridge.clear()
+    documentBridge.setPlainText('Fallback initial', '/mock/fallback-rev.txt', 'system')
+    documentBridge.beginRun(runId, '/mock/fallback-rev.txt')
+
+    const sentResults = new Map<string, unknown>()
+    const statuses = new Map<string, string>()
+    const handler = createAgentCommandHandler({
+      execute: (cmd) => documentBridge.execute(cmd),
+      sendDocumentResult: async (requestId, result) => {
+        sentResults.set(requestId, result)
+      },
+      getEditPolicy: () => 'confirm',
+      preview: async () => {
+        documentBridge.setPlainText('User edit during throwing preview', '/mock/fallback-rev.txt', 'user')
+        throw new Error('SIMULATED_PREVIEW_THROW')
+      },
+      onProposalUpsert: (proposal) => {
+        statuses.set(proposal.operationId, proposal.status)
+      },
+      onProposalStatusChange: (id, status) => {
+        statuses.set(id, status)
+      },
+      waitForProposalDecision: async () => 'approved',
+      getDocumentRevision: () => documentBridge.getState().revision,
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: () => true,
+    })
+
+    const opId = `op-fallback-rev-${String(explicitBaseRevision)}`
+    await handler({
+      requestId: `req-fallback-rev-${String(explicitBaseRevision)}`,
+      command: {
+        action: 'replaceText',
+        ...(explicitBaseRevision !== undefined ? { baseRevision: explicitBaseRevision } : {}),
+        search: 'User edit',
+        replace: 'Clobbered',
+        runId,
+        operationId: opId,
+      },
+    })
+
+    const res = sentResults.get(`req-fallback-rev-${String(explicitBaseRevision)}`) as {
+      success?: boolean
+      changed?: boolean
+      errorCode?: string
+    }
+    assert.equal(res.success, false)
+    assert.equal(res.changed, false)
+    assert.equal(res.errorCode, 'REVISION_CONFLICT')
+    assert.equal(statuses.get(opId), 'conflict')
+    assert.equal(documentBridge.getState().plainText, 'User edit during throwing preview')
+    documentBridge.endRun(runId)
+    documentBridge.clear()
+  }
+
+  // 2A & 2B. canApply === false short-circuits without waiting for approval (conflict and non-conflict).
+  {
+    documentBridge.clear()
+    documentBridge.setPlainText('Hello fail-fast world', '/mock/fail-fast.txt', 'system')
+    documentBridge.beginRun('run-fail-fast', '/mock/fail-fast.txt')
+
+    let waiterCalls = 0
+    const emittedEvents: Array<{ type: string; operationId?: string; baseRevision?: number; revision?: number }> = []
+    const upsertedProposals: Array<{ operationId: string; status: string; error?: string }> = []
+    const sentResults = new Map<string, unknown>()
+
+    const handler = createAgentCommandHandler({
+      execute: (cmd) => documentBridge.execute(cmd),
+      sendDocumentResult: async (requestId, result) => {
+        sentResults.set(requestId, result)
+      },
+      getEditPolicy: () => 'confirm',
+      preview: (cmd) => documentBridge.preview(cmd),
+      onProposalUpsert: (proposal) => {
+        upsertedProposals.push({
+          operationId: proposal.operationId,
+          status: proposal.status,
+          error: proposal.error,
+        })
+      },
+      waitForProposalDecision: () => {
+        waiterCalls += 1
+        return new Promise(() => {})
+      },
+      emitDocumentEvent: (type, cmd, extra) => {
+        emittedEvents.push({
+          type,
+          operationId: cmd.operationId,
+          baseRevision: extra?.baseRevision,
+          revision: extra?.revision,
+        })
+      },
+      getDocumentRevision: () => documentBridge.getState().revision,
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: () => true,
+    })
+
+    // Case A: revision conflict (baseRevision: -1 while current revision is 0)
+    await handler({
+      requestId: 'req-fail-fast-conflict',
+      command: {
+        action: 'replaceText',
+        baseRevision: -1,
+        search: 'fail-fast',
+        replace: 'never',
+        runId: 'run-fail-fast',
+        operationId: 'op-fail-fast-conflict',
+      },
+    })
+
+    const conflictResult = sentResults.get('req-fail-fast-conflict') as {
+      success?: boolean
+      changed?: boolean
+      operationId?: string
+      revision?: number
+      errorCode?: string
+      rejectedByUser?: boolean
+      error?: string
+    }
+    assert.equal(waiterCalls, 0, 'revision conflict preview must not wait for proposal decision')
+    assert.equal(emittedEvents.some((ev) => ev.type === 'approval-required'), false)
+    assert.equal(emittedEvents.some((ev) => ev.type === 'run-paused'), false)
+    assert.equal(
+      emittedEvents.some(
+        (ev) => ev.type === 'conflict' && ev.operationId === 'op-fail-fast-conflict' && ev.baseRevision === -1 && ev.revision === 0,
+      ),
+      true,
+      'revision conflict short-circuit must emit conflict event',
+    )
+    const conflictProposal = upsertedProposals.find((p) => p.operationId === 'op-fail-fast-conflict')
+    assert.equal(conflictProposal?.status, 'conflict')
+    assert.equal(conflictResult.success, false)
+    assert.equal(conflictResult.changed, false)
+    assert.equal(conflictResult.operationId, 'op-fail-fast-conflict')
+    assert.equal(conflictResult.revision, 0)
+    assert.equal(conflictResult.errorCode, 'REVISION_CONFLICT')
+    assert.equal(conflictResult.rejectedByUser, undefined)
+    assert.match(conflictResult.error ?? '', /Document revision conflict: expected -1, current 0/)
+
+    // Case B: non-conflict failure (target text missing -> MATCH_NOT_FOUND)
+    await handler({
+      requestId: 'req-fail-fast-missing',
+      command: {
+        action: 'replaceText',
+        search: 'DOES_NOT_EXIST_TEXT',
+        replace: 'never',
+        runId: 'run-fail-fast',
+        operationId: 'op-fail-fast-missing',
+      },
+    })
+
+    const missingResult = sentResults.get('req-fail-fast-missing') as {
+      success?: boolean
+      changed?: boolean
+      operationId?: string
+      errorCode?: string
+      rejectedByUser?: boolean
+      error?: string
+    }
+    assert.equal(waiterCalls, 0, 'non-conflict unapplicable preview must not wait for proposal decision')
+    assert.equal(emittedEvents.some((ev) => ev.operationId === 'op-fail-fast-missing'), false)
+    const missingProposal = upsertedProposals.find((p) => p.operationId === 'op-fail-fast-missing')
+    assert.equal(missingProposal?.status, 'failed')
+    assert.equal(missingResult.success, false)
+    assert.equal(missingResult.changed, false)
+    assert.equal(missingResult.operationId, 'op-fail-fast-missing')
+    assert.equal(missingResult.errorCode, undefined)
+    assert.equal(missingResult.error, 'MATCH_NOT_FOUND')
+    assert.equal(missingResult.rejectedByUser, undefined)
+
+    documentBridge.endRun('run-fail-fast')
+    documentBridge.clear()
+  }
+
+  // 3. Normal confirm path regression: canApply === true enters waitForProposalDecision for approve & reject.
+  {
+    documentBridge.clear()
+    documentBridge.setPlainText('Confirm normal text', '/mock/confirm-normal.txt', 'system')
+    documentBridge.beginRun('run-confirm-normal', '/mock/confirm-normal.txt')
+
+    let waiterCalls = 0
+    const statuses = new Map<string, string>()
+    const sentResults = new Map<string, unknown>()
+    let nextDecision: 'approved' | 'rejected' = 'rejected'
+
+    const handler = createAgentCommandHandler({
+      execute: (cmd) => documentBridge.execute(cmd),
+      sendDocumentResult: async (requestId, result) => {
+        sentResults.set(requestId, result)
+      },
+      getEditPolicy: () => 'confirm',
+      preview: (cmd) => documentBridge.preview(cmd),
+      onProposalUpsert: (proposal) => {
+        statuses.set(proposal.operationId, proposal.status)
+      },
+      onProposalStatusChange: (id, status) => {
+        statuses.set(id, status)
+      },
+      waitForProposalDecision: async () => {
+        waiterCalls += 1
+        return nextDecision
+      },
+      getDocumentRevision: () => documentBridge.getState().revision,
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: () => true,
+    })
+
+    nextDecision = 'rejected'
+    await handler({
+      requestId: 'req-normal-reject',
+      command: {
+        action: 'replaceText',
+        search: 'normal',
+        replace: 'rejected',
+        runId: 'run-confirm-normal',
+        operationId: 'op-normal-reject',
+      },
+    })
+    assert.equal(waiterCalls, 1)
+    assert.equal(statuses.get('op-normal-reject'), 'rejected')
+    assert.deepEqual(sentResults.get('req-normal-reject'), {
+      success: false,
+      changed: false,
+      rejectedByUser: true,
+      operationId: 'op-normal-reject',
+    })
+    assert.equal(documentBridge.getState().plainText, 'Confirm normal text')
+
+    nextDecision = 'approved'
+    await handler({
+      requestId: 'req-normal-approve',
+      command: {
+        action: 'replaceText',
+        search: 'normal',
+        replace: 'approved',
+        runId: 'run-confirm-normal',
+        operationId: 'op-normal-approve',
+      },
+    })
+    assert.equal(waiterCalls, 2)
+    assert.equal(statuses.get('op-normal-approve'), 'applied')
+    assert.equal((sentResults.get('req-normal-approve') as { success?: boolean }).success, true)
+    assert.equal(documentBridge.getState().plainText, 'Confirm approved text')
+
+    documentBridge.endRun('run-confirm-normal')
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9951,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyConfirmBaseRevisionFidelityAndPreviewFailFast()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
