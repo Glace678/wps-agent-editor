@@ -8,20 +8,42 @@ import {
 import type { AgentConfig } from '../src/types/agent'
 
 type P = { id: string; models: Array<{ id: string; name: string }> }
+const uuid = 'custom-01234567-89ab-cdef-0123-456789abcdef'
 const providers = [
-  { id: 'deepseek', models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] },
+  {
+    id: 'deepseek',
+    models: [
+      { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+      { id: 'deepseek/deepseek-reasoner', name: 'DeepSeek Reasoner' },
+    ],
+  },
   { id: 'openai', models: [{ id: 'gpt-4o', name: 'gpt-4o' }] },
+  {
+    id: 'openrouter',
+    models: [{ id: 'openai/gpt-4o', name: 'OpenRouter GPT-4o' }],
+  },
+  {
+    id: uuid,
+    models: [{ id: `${uuid}/my-v2-pro`, name: 'My V2 Pro Enterprise' }],
+  },
   { id: 'a', models: [{ id: 'shared', name: 'Name A' }] },
   { id: 'b', models: [{ id: 'shared', name: 'Name B' }] },
   { id: 'c', models: [{ id: 'unique-x', name: 'Unique X' }] },
 ] as P[] as never
 
-const uuid = 'custom-01234567-89ab-cdef-0123-456789abcdef'
 const cases: Array<[string | undefined, string | undefined, string]> = [
   ['deepseek', 'deepseek-chat', 'DeepSeek Chat'],
+  ['deepseek', 'deepseek/deepseek-chat', 'DeepSeek Chat'],
+  ['deepseek', 'deepseek-reasoner', 'DeepSeek Reasoner'],
+  ['deepseek', 'deepseek/', 'Deepseek'],
+  [uuid, 'my-v2-pro', 'My V2 Pro Enterprise'],
+  [uuid, `${uuid}/my-v2-pro`, 'My V2 Pro Enterprise'],
   [uuid, `${uuid}/doubao-pro`, 'Doubao Pro'],
   ['qwen', 'qwen-max', 'Qwen Max'],
   ['openai', 'gpt-4o', 'GPT 4o'],
+  ['openai', 'openai/gpt-4o', 'GPT 4o'],
+  ['openrouter', 'openai/gpt-4o', 'OpenRouter GPT-4o'],
+  ['openrouter', 'openai/gpt-4o-mini', 'GPT 4o Mini'],
   ['missing', 'foo/bar_model_2', 'Bar Model 2'],
   ['a', 'shared', 'Name A'],
   ['b', 'shared', 'Name B'],
@@ -93,7 +115,7 @@ for (const blank of [undefined, '', '   '] as const) {
   )
 }
 
-// 3. Partial event metadata preserves the recorded field and falls back safely for the missing field.
+// 3. Partial event metadata that conflicts with updated saved config does not stitch mismatched provider/model pairs.
 assert.deepEqual(
   resolveAgentIdentity(
     {
@@ -108,6 +130,64 @@ assert.deepEqual(
     agentId: 'writer',
     agentName: 'Writer Live',
     providerId: 'deepseek',
+    model: undefined,
+    color: '#22c55e',
+  },
+)
+
+assert.deepEqual(
+  resolveAgentIdentity(
+    {
+      agentId: 'writer',
+      agentName: 'Writer Event',
+      providerId: '',
+      model: 'gpt-4o',
+    },
+    savedAgents,
+  ),
+  {
+    agentId: 'writer',
+    agentName: 'Writer Live',
+    providerId: undefined,
+    model: 'gpt-4o',
+    color: '#22c55e',
+  },
+)
+
+// 3b. Partial event metadata that still matches saved config safely fills in the missing field.
+assert.deepEqual(
+  resolveAgentIdentity(
+    {
+      agentId: 'writer',
+      agentName: 'Writer Event',
+      providerId: 'anthropic',
+      model: '',
+    },
+    savedAgents,
+  ),
+  {
+    agentId: 'writer',
+    agentName: 'Writer Live',
+    providerId: 'anthropic',
+    model: 'claude-sonnet-4-6',
+    color: '#22c55e',
+  },
+)
+
+assert.deepEqual(
+  resolveAgentIdentity(
+    {
+      agentId: 'writer',
+      agentName: 'Writer Event',
+      providerId: '',
+      model: 'claude-sonnet-4-6',
+    },
+    savedAgents,
+  ),
+  {
+    agentId: 'writer',
+    agentName: 'Writer Live',
+    providerId: 'anthropic',
     model: 'claude-sonnet-4-6',
     color: '#22c55e',
   },
