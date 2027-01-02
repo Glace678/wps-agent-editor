@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react'
 import {
@@ -83,6 +84,49 @@ function ReviewKindIcon({ kind, className }: { kind: ReviewVisualKind; className
   }
 }
 
+type Translator = ReturnType<typeof useTranslation>['t']
+
+function annotationKindLabel(kind: ReviewVisualKind, t: Translator): string {
+  switch (kind) {
+    case 'highlight':
+      return t('pdfViewer.annotationTypeHighlight')
+    case 'underline':
+      return t('pdfViewer.annotationTypeUnderline')
+    case 'strikeout':
+      return t('pdfViewer.annotationTypeStrikeout')
+    case 'note':
+      return t('pdfViewer.annotationTypeNote')
+    case 'freetext':
+      return t('pdfViewer.annotationTypeFreeText')
+  }
+}
+
+function annotationColorLabel(swatch: string, t: Translator): string {
+  switch (swatch.toLowerCase()) {
+    case '#ffe066':
+      return t('pdfViewer.annotationColorYellow')
+    case '#8ce99a':
+      return t('pdfViewer.annotationColorGreen')
+    case '#74c0fc':
+      return t('pdfViewer.annotationColorBlue')
+    case '#ffa8a8':
+      return t('pdfViewer.annotationColorRed')
+    case '#e599f7':
+      return t('pdfViewer.annotationColorPurple')
+    case '#ffc078':
+      return t('pdfViewer.annotationColorOrange')
+    default:
+      return swatch
+  }
+}
+
+function buildAnnotationAccessibleLabel(record: PdfReviewAnnotationRecord, t: Translator): string {
+  const kindText = annotationKindLabel(reviewVisualKind(record), t)
+  const pageText = `P.${record.pageIndex + 1}`
+  const summary = record.contents.trim().replace(/\s+/g, ' ').slice(0, 80)
+  return summary ? `${kindText} ${pageText}: ${summary}` : `${kindText} ${pageText}`
+}
+
 export function PdfReviewAnnotationOverlay({
   annotation,
   selected,
@@ -98,8 +142,10 @@ export function PdfReviewAnnotationOverlay({
   onSelect: (annotation: PdfReviewAnnotationRecord) => void
   onPointerDown?: (event: ReactPointerEvent<HTMLDivElement>, annotation: PdfReviewAnnotationRecord) => void
 }) {
+  const { t } = useTranslation()
   const kind = reviewVisualKind(annotation)
   const color = annotation.color || '#ffe066'
+  const overlayLabel = buildAnnotationAccessibleLabel(annotation, t)
   const pointerDownPosRef = useRef<{ x: number; y: number } | null>(null)
 
   const wasClick = (clientX: number, clientY: number): boolean => {
@@ -107,6 +153,15 @@ export function PdfReviewAnnotationOverlay({
     pointerDownPosRef.current = null
     if (!start) return true
     return Math.hypot(clientX - start.x, clientY - start.y) <= 4
+  }
+
+  const handleOverlayKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!pointerEnabled) return
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault()
+      event.stopPropagation()
+      onSelect(annotation)
+    }
   }
 
   if (kind === 'highlight' || kind === 'underline' || kind === 'strikeout') {
@@ -161,29 +216,38 @@ export function PdfReviewAnnotationOverlay({
             )
           })}
         </svg>
-        {rects.map((rect, index) => (
-          <div
-            key={index}
-            title={annotation.contents || undefined}
-            className={cn(
-              'absolute rounded-[2px]',
-              interactiveQuads && 'cursor-pointer',
-              selected && 'ring-2 ring-[#0f6cbd] ring-offset-1 dark:ring-[#60a5fa]',
-            )}
-            style={{
-              left: `${rect.x * 100}%`,
-              top: `${rect.y * 100}%`,
-              width: `${rect.width * 100}%`,
-              height: `${rect.height * 100}%`,
-              pointerEvents: interactiveQuads ? 'auto' : 'none',
-            }}
-            onPointerDown={(event) => {
-              if (!interactiveQuads) return
-              event.stopPropagation()
-              onSelect(annotation)
-            }}
-          />
-        ))}
+        {rects.map((rect, index) => {
+          const isFocusStop = index === 0
+          return (
+            <div
+              key={index}
+              role={isFocusStop ? 'button' : undefined}
+              tabIndex={isFocusStop ? (pointerEnabled ? 0 : -1) : undefined}
+              aria-label={isFocusStop ? overlayLabel : undefined}
+              aria-pressed={isFocusStop ? selected : undefined}
+              title={annotation.contents || undefined}
+              className={cn(
+                'absolute rounded-[2px]',
+                isFocusStop && 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0f6cbd] focus-visible:ring-offset-1 dark:focus-visible:ring-[#60a5fa]',
+                interactiveQuads && 'cursor-pointer',
+                selected && 'ring-2 ring-[#0f6cbd] ring-offset-1 dark:ring-[#60a5fa]',
+              )}
+              style={{
+                left: `${rect.x * 100}%`,
+                top: `${rect.y * 100}%`,
+                width: `${rect.width * 100}%`,
+                height: `${rect.height * 100}%`,
+                pointerEvents: interactiveQuads ? 'auto' : 'none',
+              }}
+              onPointerDown={(event) => {
+                if (!interactiveQuads) return
+                event.stopPropagation()
+                onSelect(annotation)
+              }}
+              onKeyDown={isFocusStop ? handleOverlayKeyDown : undefined}
+            />
+          )
+        })}
       </div>
     )
   }
@@ -193,9 +257,13 @@ export function PdfReviewAnnotationOverlay({
       <div
         data-annot-id={annotation.id}
         data-review-annot-type={annotation.type}
+        role="button"
+        tabIndex={pointerEnabled ? 0 : -1}
+        aria-label={overlayLabel}
+        aria-pressed={selected}
         title={annotation.contents || undefined}
         className={cn(
-          'absolute flex items-center justify-center rounded-md border border-black/20 shadow-sm transition-transform hover:scale-105',
+          'absolute flex items-center justify-center rounded-md border border-black/20 shadow-sm transition-transform hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0f6cbd] focus-visible:ring-offset-1 dark:focus-visible:ring-[#60a5fa]',
           pointerEnabled && 'cursor-pointer',
           selected && 'ring-2 ring-[#0f6cbd] ring-offset-1 dark:ring-[#60a5fa]',
         )}
@@ -225,6 +293,7 @@ export function PdfReviewAnnotationOverlay({
             onSelect(annotation)
           }
         }}
+        onKeyDown={handleOverlayKeyDown}
       >
         <StickyNote className="h-3.5 w-3.5 text-black/75" />
       </div>
@@ -237,9 +306,13 @@ export function PdfReviewAnnotationOverlay({
     <div
       data-annot-id={annotation.id}
       data-review-annot-type={annotation.type}
+      role="button"
+      tabIndex={pointerEnabled ? 0 : -1}
+      aria-label={overlayLabel}
+      aria-pressed={selected}
       title={annotation.contents || undefined}
       className={cn(
-        'absolute rounded-[2px] border border-transparent bg-transparent transition-colors hover:border-black/25',
+        'absolute rounded-[2px] border border-transparent bg-transparent transition-colors hover:border-black/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0f6cbd] focus-visible:ring-offset-1 dark:focus-visible:ring-[#60a5fa]',
         pointerEnabled && 'cursor-pointer',
         selected && 'border-[#0f6cbd] ring-2 ring-[#0f6cbd] ring-offset-1 dark:border-[#60a5fa] dark:ring-[#60a5fa]',
       )}
@@ -265,6 +338,7 @@ export function PdfReviewAnnotationOverlay({
           onSelect(annotation)
         }
       }}
+      onKeyDown={handleOverlayKeyDown}
     />
   )
 }
@@ -325,6 +399,7 @@ export const PdfAnnotationSidebar = forwardRef<PdfAnnotationSidebarHandle, PdfAn
   })
   const lastCommittedRef = useRef<{ id: string; contents: string } | null>(null)
   const skipNextBlurCommitRef = useRef(false)
+  const deleteButtonRef = useRef<HTMLButtonElement | null>(null)
 
   // Keep the active record metadata fresh while preserving any uncommitted draft for the same ID.
   if (selectedRecord && draftStateRef.current.record?.id === selectedRecord.id) {
@@ -388,21 +463,6 @@ export const PdfAnnotationSidebar = forwardRef<PdfAnnotationSidebarHandle, PdfAn
     },
   }), [commitDraft])
 
-  const kindLabel = (kind: ReviewVisualKind): string => {
-    switch (kind) {
-      case 'highlight':
-        return t('pdfViewer.annotationTypeHighlight')
-      case 'underline':
-        return t('pdfViewer.annotationTypeUnderline')
-      case 'strikeout':
-        return t('pdfViewer.annotationTypeStrikeout')
-      case 'note':
-        return t('pdfViewer.annotationTypeNote')
-      case 'freetext':
-        return t('pdfViewer.annotationTypeFreeText')
-    }
-  }
-
   const commitComment = (record: PdfReviewAnnotationRecord) => {
     const draft = draftStateRef.current.record?.id === record.id
       ? draftStateRef.current.draft
@@ -435,7 +495,7 @@ export const PdfAnnotationSidebar = forwardRef<PdfAnnotationSidebarHandle, PdfAn
           type="button"
           data-testid="pdf-annotation-sidebar-close"
           aria-label={t('appShell.close')}
-          className="flex h-6 w-6 items-center justify-center rounded-[4px] text-muted-foreground hover:bg-black/[0.07] hover:text-foreground dark:hover:bg-white/[0.08]"
+          className="flex h-6 w-6 items-center justify-center rounded-[4px] text-muted-foreground hover:bg-black/[0.07] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0f6cbd] dark:hover:bg-white/[0.08]"
           onClick={onClose}
         >
           <X className="h-3.5 w-3.5" />
@@ -465,73 +525,70 @@ export const PdfAnnotationSidebar = forwardRef<PdfAnnotationSidebarHandle, PdfAn
               const kind = reviewVisualKind(record)
               const isSelected = record.id === selectedId
               const commentChanged = isSelected && commentDraft !== record.contents
+              const cardLabel = buildAnnotationAccessibleLabel(record, t)
               return (
                 <div
                   key={record.id}
-                  role="button"
-                  tabIndex={0}
+                  role="group"
                   data-testid={`pdf-annotation-item-${record.id}`}
                   data-selected={isSelected ? 'true' : undefined}
+                  aria-label={cardLabel}
                   className={cn(
-                    'rounded-md border p-2.5 text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[#0f6cbd]',
+                    'rounded-md border text-xs transition-colors',
                     isSelected
                       ? 'border-[#0f6cbd] bg-[#0f6cbd]/[0.05] dark:border-[#60a5fa] dark:bg-[#60a5fa]/[0.08]'
                       : 'border-black/10 bg-background hover:bg-black/[0.03] dark:border-white/10 dark:hover:bg-white/[0.04]',
                   )}
-                  onClick={() => {
-                    onSelect(record)
-                    onGoToPage(record.pageIndex + 1)
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.target !== event.currentTarget) return
-                    if (event.key === 'Enter' || event.key === ' ') {
-                      event.preventDefault()
+                >
+                  <button
+                    type="button"
+                    aria-expanded={isSelected}
+                    className="block w-full rounded-md p-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0f6cbd]"
+                    onClick={() => {
                       onSelect(record)
                       onGoToPage(record.pageIndex + 1)
-                    }
-                  }}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span
-                        className="h-2.5 w-2.5 shrink-0 rounded-full border border-black/20 dark:border-white/25"
-                        style={{ backgroundColor: record.color || '#ffe066' }}
-                        aria-hidden="true"
-                      />
-                      <ReviewKindIcon kind={kind} className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                      <span className="truncate font-medium text-foreground">
-                        {kindLabel(kind)}
-                      </span>
-                      {record.origin === 'external' && (
-                        <span className="shrink-0 rounded bg-black/[0.07] px-1 py-0.5 text-[10px] font-medium text-muted-foreground dark:bg-white/10">
-                          {t('pdfViewer.annotationOriginExternal')}
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          className="h-2.5 w-2.5 shrink-0 rounded-full border border-black/20 dark:border-white/25"
+                          style={{ backgroundColor: record.color || '#ffe066' }}
+                          aria-hidden="true"
+                        />
+                        <ReviewKindIcon kind={kind} className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                        <span className="truncate font-medium text-foreground">
+                          {annotationKindLabel(kind, t)}
                         </span>
-                      )}
+                        {record.origin === 'external' && (
+                          <span className="shrink-0 rounded bg-black/[0.07] px-1 py-0.5 text-[10px] font-medium text-muted-foreground dark:bg-white/10">
+                            {t('pdfViewer.annotationOriginExternal')}
+                          </span>
+                        )}
+                      </div>
+                      <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                        P.{record.pageIndex + 1}
+                      </span>
                     </div>
-                    <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
-                      P.{record.pageIndex + 1}
-                    </span>
-                  </div>
 
-                  {record.author && (
-                    <p className="mt-1 truncate text-[11px] text-muted-foreground">
-                      {record.author}
-                    </p>
-                  )}
+                    {record.author && (
+                      <p className="mt-1 truncate text-[11px] text-muted-foreground">
+                        {record.author}
+                      </p>
+                    )}
 
-                  {!isSelected && record.contents && (
-                    <p className="mt-1.5 line-clamp-2 whitespace-pre-wrap break-words text-[11px] text-foreground/80">
-                      {record.contents}
-                    </p>
-                  )}
+                    {!isSelected && record.contents && (
+                      <p className="mt-1.5 line-clamp-2 whitespace-pre-wrap break-words text-[11px] text-foreground/80">
+                        {record.contents}
+                      </p>
+                    )}
+                  </button>
 
                   {isSelected && (
-                    <div
-                      className="mt-2 flex flex-col gap-2"
-                      onClick={(event) => event.stopPropagation()}
-                    >
+                    <div className="flex flex-col gap-2 px-2.5 pb-2.5">
                       <textarea
                         data-testid="pdf-annotation-comment-input"
+                        aria-label={t('pdfViewer.annotationCommentLabel')}
                         value={commentDraft}
                         readOnly={!canAnnotate}
                         rows={3}
@@ -544,9 +601,16 @@ export const PdfAnnotationSidebar = forwardRef<PdfAnnotationSidebarHandle, PdfAn
                           skipNextBlurCommitRef.current = false
                         }}
                         onChange={(event) => handleCommentDraftChange(record, event.target.value)}
-                        onBlur={() => {
+                        onBlur={(event) => {
                           if (skipNextBlurCommitRef.current) {
                             skipNextBlurCommitRef.current = false
+                            return
+                          }
+                          const relatedTarget = event.relatedTarget
+                          if (
+                            relatedTarget instanceof Node
+                            && deleteButtonRef.current?.contains(relatedTarget)
+                          ) {
                             return
                           }
                           commitComment(record)
@@ -563,21 +627,25 @@ export const PdfAnnotationSidebar = forwardRef<PdfAnnotationSidebarHandle, PdfAn
                       {canAnnotate && (
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-1" role="group" aria-label={t('pdfViewer.toolbarMarkupColor')}>
-                            {PDF_MARKUP_COLORS.map((swatch) => (
-                              <button
-                                key={swatch}
-                                type="button"
-                                aria-label={swatch}
-                                data-testid={`pdf-annotation-swatch-${swatch.slice(1)}`}
-                                className={cn(
-                                  'h-4 w-4 rounded-full border border-black/20 transition-transform hover:scale-110 dark:border-white/25',
-                                  record.color.toLowerCase() === swatch.toLowerCase()
-                                    && 'ring-2 ring-[#0f6cbd] ring-offset-1 dark:ring-[#60a5fa]',
-                                )}
-                                style={{ backgroundColor: swatch }}
-                                onClick={() => onUpdate(record.id, { color: swatch }, record.pageIndex)}
-                              />
-                            ))}
+                            {PDF_MARKUP_COLORS.map((swatch) => {
+                              const isCurrentColor = record.color.toLowerCase() === swatch.toLowerCase()
+                              return (
+                                <button
+                                  key={swatch}
+                                  type="button"
+                                  aria-label={annotationColorLabel(swatch, t)}
+                                  aria-pressed={isCurrentColor}
+                                  data-testid={`pdf-annotation-swatch-${swatch.slice(1)}`}
+                                  className={cn(
+                                    'h-4 w-4 rounded-full border border-black/20 transition-transform hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0f6cbd] focus-visible:ring-offset-1 dark:border-white/25',
+                                    isCurrentColor
+                                      && 'ring-2 ring-[#0f6cbd] ring-offset-1 dark:ring-[#60a5fa]',
+                                  )}
+                                  style={{ backgroundColor: swatch }}
+                                  onClick={() => onUpdate(record.id, { color: swatch }, record.pageIndex)}
+                                />
+                              )
+                            })}
                           </div>
 
                           <div className="flex items-center gap-1">
@@ -586,7 +654,7 @@ export const PdfAnnotationSidebar = forwardRef<PdfAnnotationSidebarHandle, PdfAn
                               data-testid="pdf-annotation-save-comment"
                               disabled={!commentChanged}
                               className={cn(
-                                'rounded bg-[#0f6cbd] px-2 py-1 text-[11px] font-medium text-white hover:bg-[#0f6cbd]/90',
+                                'rounded bg-[#0f6cbd] px-2 py-1 text-[11px] font-medium text-white hover:bg-[#0f6cbd]/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0f6cbd]',
                                 !commentChanged && 'cursor-default opacity-40 hover:bg-[#0f6cbd]',
                               )}
                               onClick={() => commitComment(record)}
@@ -594,11 +662,12 @@ export const PdfAnnotationSidebar = forwardRef<PdfAnnotationSidebarHandle, PdfAn
                               {t('pdfViewer.annotationSaveComment')}
                             </button>
                             <button
+                              ref={deleteButtonRef}
                               type="button"
                               data-testid="pdf-annotation-delete"
                               title={t('pdfViewer.annotationDelete')}
                               aria-label={t('pdfViewer.annotationDelete')}
-                              className="flex h-6 w-6 items-center justify-center rounded border border-black/15 text-destructive hover:bg-destructive/10 dark:border-white/20"
+                              className="flex h-6 w-6 items-center justify-center rounded border border-black/15 text-destructive hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0f6cbd] dark:border-white/20"
                               onPointerDown={() => {
                                 skipNextBlurCommitRef.current = true
                               }}
