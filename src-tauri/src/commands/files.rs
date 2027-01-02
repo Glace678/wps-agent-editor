@@ -91,12 +91,12 @@ pub async fn files_list(
     .await
 }
 
-pub(crate) fn resolve_open_target(
-    access: &crate::files::access::AccessRegistry,
+fn resolve_open_target_access(
+    access: &AccessRegistry,
     owner: &str,
     path: &str,
     grant_id: &str,
-) -> AppResult<std::path::PathBuf> {
+) -> AppResult<(PathBuf, bool, GrantSource)> {
     let (file, writable, source) =
         access.resolve_with_source(owner, path, grant_id, false, Some(false))?;
     if source == GrantSource::Attachment && !writable {
@@ -106,7 +106,47 @@ pub(crate) fn resolve_open_target(
         ));
     }
     ensure_file_can_be_opened(&file)?;
-    Ok(file)
+    Ok((file, writable, source))
+}
+
+pub(crate) fn resolve_open_target(
+    access: &AccessRegistry,
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+) -> AppResult<PathBuf> {
+    resolve_open_target_access(access, owner, path, grant_id).map(|(file, _, _)| file)
+}
+
+async fn open_file_for_owner(
+    owner: &str,
+    files: &FileServices,
+    path: &str,
+    grant_id: &str,
+) -> AppResult<(GrantedPath, Vec<crate::files::models::StoredRecentFile>)> {
+    let (file, writable, source) =
+        resolve_open_target_access(&files.access, owner, path, grant_id)?;
+    // Strictly inherit the source grant's writable attribute so read-only Home,
+    // Child, DragDrop, and Recent grants cannot be silently escalated into
+    // writable/deletable CurrentDocument grants without an explicit native
+    // open/save dialog confirmation.
+    let open_grant =
+        files
+            .access
+            .grant_existing(owner, &file, writable, GrantSource::CurrentDocument)?;
+    // Keep recent-file persistence aligned with `files_open_external` and
+    // `resolve_session_path`: transient DragDrop grants are not persisted to
+    // recent files, and all other sources record their true `writable` state.
+    let recent = if source == GrantSource::DragDrop {
+        files.recent.list().await?
+    } else {
+        files.recent.add(&file, writable).await?
+    };
+    // Offload the non-forced snapshot off the file-open critical path;
+    // HistoryStore drains any pending background snapshot for this path before
+    // saves, history listings, restores, renames, or deletes.
+    files.history.snapshot_background(&file);
+    Ok((open_grant, recent))
 }
 
 #[tauri::command]
@@ -116,26 +156,11 @@ pub async fn files_open(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<OpenedFile> {
-    let file = resolve_open_target(&state.files.access, window.label(), &path, &grant_id)?;
-    // Opening a document in the editor is an explicit user gesture: mint a
-    // writable grant scoped to THIS ONE file, even though the directory/child
-    // grant it was browsed through is read-only (wps_01 N-1). Attachment-only
-    // grants are rejected above so read-only chat attachments cannot be
-    // escalated into writable/deletable document grants.
-    let write_grant = state.files.access.grant_existing(
-        window.label(),
-        &file,
-        true,
-        GrantSource::CurrentDocument,
-    )?;
-    let recent = state.files.recent.add(&file, true).await?;
-    // Offload the non-forced snapshot off the file-open critical path;
-    // HistoryStore drains any pending background snapshot for this path before
-    // saves, history listings, restores, renames, or deletes.
-    state.files.history.snapshot_background(&file);
+    let (open_grant, recent) =
+        open_file_for_owner(window.label(), &state.files, &path, &grant_id).await?;
     Ok(OpenedFile {
-        path: write_grant.path,
-        grant_id: write_grant.grant_id,
+        path: open_grant.path,
+        grant_id: open_grant.grant_id,
         recent: grant_recent_async(&window, recent).await?,
     })
 }
@@ -304,11 +329,10 @@ pub async fn files_get_home(window: WebviewWindow) -> AppResult<GrantedPath> {
     run_blocking_file_task("Home directory grant task", move || {
         let state = app.state::<AppState>();
         // Threat-model decision (wps_01 N-1): the home grant is READ-ONLY. Browsing
-        // only needs read; child grants minted during `files_list` inherit that, so
-        // a compromised renderer cannot write/delete arbitrary files under $HOME by
-        // simply walking the tree. Write capability for one explicitly opened file
-        // is minted in `files_open` (GrantSource::CurrentDocument), and every other
-        // write path keeps its own dialog/save-dialog grant.
+        // only needs read; child grants minted during `files_list` inherit that, and
+        // `files_open` preserves the source grant's `writable` flag, so a compromised
+        // renderer cannot write/delete arbitrary files under $HOME without an explicit
+        // native open/save dialog grant.
         state
             .files
             .access
@@ -5048,6 +5072,173 @@ mod tests {
             notified_success.lock().unwrap().as_slice(),
             &[canonical],
             "successful history restore must invoke peer notification with canonical path"
+        );
+    }
+
+    #[tokio::test]
+    async fn files_open_inherits_readonly_from_home_child_and_recent_grants() {
+        let temp = tempfile::tempdir().unwrap();
+        let home_dir = temp.path().join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let file = home_dir.join("notes.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let services = FileServices::new(temp.path().join("data"), home_dir.clone()).unwrap();
+
+        let home = services
+            .access
+            .grant_existing("main", &home_dir, false, GrantSource::Home)
+            .unwrap();
+        let child = services
+            .access
+            .grant_child("main", &home.grant_id, &home_dir, &file)
+            .unwrap();
+
+        let (opened_child, recent_after_child) =
+            open_file_for_owner("main", &services, &child.path, &child.grant_id)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            services
+                .access
+                .resolve(
+                    "main",
+                    &opened_child.path,
+                    &opened_child.grant_id,
+                    true,
+                    Some(false),
+                )
+                .unwrap_err()
+                .code,
+            crate::error::codes::ACCESS_DENIED,
+            "CurrentDocument grant derived from read-only Home/Child must reject write access"
+        );
+        assert!(services
+            .access
+            .resolve(
+                "main",
+                &opened_child.path,
+                &opened_child.grant_id,
+                false,
+                Some(false),
+            )
+            .is_ok());
+        assert_eq!(recent_after_child.len(), 1);
+        assert!(
+            !recent_after_child[0].writable,
+            "read-only Home/Child open must not persist writable = true in recent files"
+        );
+
+        let readonly_recent = services
+            .access
+            .grant_existing("main", &file, false, GrantSource::Recent)
+            .unwrap();
+        let (opened_recent, recent_after_recent) = open_file_for_owner(
+            "main",
+            &services,
+            &readonly_recent.path,
+            &readonly_recent.grant_id,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            services
+                .access
+                .resolve(
+                    "main",
+                    &opened_recent.path,
+                    &opened_recent.grant_id,
+                    true,
+                    Some(false),
+                )
+                .unwrap_err()
+                .code,
+            crate::error::codes::ACCESS_DENIED,
+            "CurrentDocument grant derived from read-only Recent must reject write access"
+        );
+        assert!(services
+            .access
+            .resolve(
+                "main",
+                &opened_recent.path,
+                &opened_recent.grant_id,
+                false,
+                Some(false),
+            )
+            .is_ok());
+        assert_eq!(recent_after_recent.len(), 1);
+        assert!(!recent_after_recent[0].writable);
+    }
+
+    #[tokio::test]
+    async fn files_open_keeps_drag_drop_readonly_and_does_not_persist_recent() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let dropped = workspace.join("dropped.md");
+        std::fs::write(&dropped, b"# Dropped").unwrap();
+        let services = FileServices::new(temp.path().join("data"), workspace.clone()).unwrap();
+
+        let drag_drop = services
+            .access
+            .grant_existing("main", &dropped, false, GrantSource::DragDrop)
+            .unwrap();
+
+        let (opened, recent) =
+            open_file_for_owner("main", &services, &drag_drop.path, &drag_drop.grant_id)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            services
+                .access
+                .resolve("main", &opened.path, &opened.grant_id, true, Some(false))
+                .unwrap_err()
+                .code,
+            crate::error::codes::ACCESS_DENIED,
+            "CurrentDocument grant derived from read-only DragDrop must reject write access"
+        );
+        assert!(services
+            .access
+            .resolve("main", &opened.path, &opened.grant_id, false, Some(false))
+            .is_ok());
+        assert!(
+            recent.is_empty(),
+            "transient DragDrop open must not add an entry to recent files"
+        );
+        assert!(services.recent.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn files_open_preserves_writable_for_dialog_grant_and_persists_recent() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let file = workspace.join("editable.txt");
+        std::fs::write(&file, b"editable").unwrap();
+        let services = FileServices::new(temp.path().join("data"), workspace.clone()).unwrap();
+
+        let dialog = services
+            .access
+            .grant_existing("main", &file, true, GrantSource::Dialog)
+            .unwrap();
+
+        let (opened, recent) =
+            open_file_for_owner("main", &services, &dialog.path, &dialog.grant_id)
+                .await
+                .unwrap();
+
+        assert!(
+            services
+                .access
+                .resolve("main", &opened.path, &opened.grant_id, true, Some(false))
+                .is_ok(),
+            "CurrentDocument grant derived from writable Dialog must remain writable"
+        );
+        assert_eq!(recent.len(), 1);
+        assert!(
+            recent[0].writable,
+            "writable Dialog open must persist writable = true in recent files"
         );
     }
 }
