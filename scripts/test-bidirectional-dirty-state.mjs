@@ -1,7 +1,7 @@
 /**
  * Integration & structural tests for bidirectional onDirtyChange(dirty) across
  * LightweightDocumentEditor shell, TextEditor, CodeEditor (useMonacoDocument),
- * ExcelEditor, and WordEditor.
+ * ExcelEditor, WordEditor, and PresentationViewer.
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -294,6 +294,59 @@ function testShellAndExcelContracts() {
   )
   assert.match(excelSrc, /onDirtyChangeRef\.current\(nextDirty\)/, 'Excel must report bidirectional nextDirty')
   console.log('PASS  Shell and ExcelEditor bidirectional dirty contracts')
+}
+
+function testPresentationDirtyContracts() {
+  const presentationViewerSrc = fs.readFileSync(
+    path.join(rootDir, 'src/lightweight-office/editors/PresentationViewer.tsx'),
+    'utf8',
+  )
+  const presentationActionsSrc = fs.readFileSync(
+    path.join(rootDir, 'src/lightweight-office/editors/use-presentation-file-actions.ts'),
+    'utf8',
+  )
+
+  const propsDestructureMatch = presentationViewerSrc.match(
+    /export function PresentationViewer\(\{([\s\S]*?)\}:\s*PresentationViewerProps\)/,
+  )
+  assert.ok(propsDestructureMatch, 'PresentationViewer must destructure PresentationViewerProps')
+  assert.match(
+    propsDestructureMatch[1],
+    /\bonDirtyChange\b/,
+    'PresentationViewer must destructure onDirtyChange from props',
+  )
+
+  const actionsCallMatch = presentationViewerSrc.match(
+    /usePresentationFileActions\(\{([\s\S]*?)\}\)/,
+  )
+  assert.ok(actionsCallMatch, 'PresentationViewer must call usePresentationFileActions')
+  assert.match(
+    actionsCallMatch[1],
+    /\bonDirtyChange\b/,
+    'PresentationViewer must pass onDirtyChange to usePresentationFileActions',
+  )
+
+  const syncDirtyMatch = presentationActionsSrc.match(
+    /const syncDirtyState = useCallback\(\(\) => \{([\s\S]*?)\},\s*\[([^\]]*)\]\)/,
+  )
+  assert.ok(syncDirtyMatch, 'use-presentation-file-actions must define syncDirtyState')
+  assert.match(
+    syncDirtyMatch[1],
+    /onDirtyChange\(file\.isDirty\)/,
+    'syncDirtyState must report bidirectional file.isDirty via onDirtyChange',
+  )
+  assert.doesNotMatch(
+    syncDirtyMatch[1],
+    /onSaveSuccess/,
+    'syncDirtyState must never call onSaveSuccess when returning to clean state',
+  )
+  assert.match(
+    syncDirtyMatch[2],
+    /\bonDirtyChange\b/,
+    'syncDirtyState dependency array must include onDirtyChange',
+  )
+
+  console.log('PASS  PresentationViewer and usePresentationFileActions bidirectional dirty contracts')
 }
 
 // ---------------------------------------------------------------------------
@@ -598,7 +651,254 @@ async function testCodeAndTextEditorsInDom() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 5. PresentationViewer file-actions undo/redo dirty state & external notice
+// ---------------------------------------------------------------------------
+
+async function testPresentationFileActionsUndoRedoDirtyState() {
+  const env = createDomEnv()
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wae-pptx-dirty-'))
+
+  const { act, createElement } = await import('react')
+  const { createRoot } = await import('react-dom/client')
+  const { desktopApi } = await import('../src/platform/index.ts')
+  const { PresentationFileSession } = await import('../src/lightweight-office/utils/presentation-file-session.ts')
+  const { usePresentationFileActions } = await import('../src/lightweight-office/editors/use-presentation-file-actions.ts')
+  const {
+    clearExternalChangeNotice,
+    getExternalChangeBannerMode,
+    recordExternalChangeNotice,
+  } = await import('../src/lightweight-office/utils/external-change.ts')
+
+  const origStat = desktopApi.files.stat
+  const origGetGrantId = desktopApi.files.getGrantId
+  const origEditPresentation = desktopApi.documents.editPresentation
+  const origSaveBinary = desktopApi.documents.saveBinary
+
+  let diskSaves = 0
+  let editSeq = 1
+  const makeBytes = (tag) => {
+    const arr = new Uint8Array(16)
+    arr.fill(tag)
+    return arr
+  }
+
+  desktopApi.files.stat = async (p) => statRealFile(p)
+  desktopApi.files.getGrantId = () => 'grant-pptx-test'
+  desktopApi.documents.editPresentation = async () => {
+    editSeq += 1
+    return {
+      data: makeBytes(editSeq),
+      slideCount: editSeq,
+      currentSlideIndex: editSeq - 1,
+      converter: 'powerpoint',
+      normalizedWmfCount: 0,
+    }
+  }
+  desktopApi.documents.saveBinary = async (p, bytes) => {
+    diskSaves += 1
+    fs.writeFileSync(p, Buffer.from(bytes))
+    return { success: true }
+  }
+
+  try {
+    const pptxPath = path.join(tmpDir, 'deck.pptx')
+    fs.writeFileSync(pptxPath, Buffer.from(makeBytes(1)))
+
+    const container = document.getElementById('root')
+    const root = createRoot(container)
+
+    // --- 5A. Full shell wiring: onDirtyChange + onDirty + onSaveSuccess ---
+    const session = new PresentationFileSession(pptxPath)
+    session.open()
+    session.bytes = makeBytes(1).buffer
+    session.setSlideState(0, 1)
+
+    const tab = { id: 'tab-pptx', path: pptxPath, dirty: false }
+    let notices = recordExternalChangeNotice(new Map(), tab.id, {
+      path: pptxPath,
+      sourceWindow: 'external',
+      source: 'disk-watcher',
+      action: 'modified',
+    })
+    const dirtyEvents = []
+    let saveSuccessCalls = 0
+    let cacheInvalidations = 0
+    let actionsApi = null
+
+    const updateDirty = (dirty) => {
+      dirtyEvents.push(dirty)
+      tab.dirty = dirty
+    }
+    const handleSaveSuccess = () => {
+      saveSuccessCalls += 1
+      cacheInvalidations += 1
+      notices = clearExternalChangeNotice(notices, tab.id)
+      tab.dirty = false
+    }
+
+    function Harness({ withDirtyChange }) {
+      actionsApi = usePresentationFileActions({
+        file: session,
+        adoptEditedSlide: () => {},
+        contentChanged: () => {},
+        onDirty: () => updateDirty(true),
+        ...(withDirtyChange ? { onDirtyChange: updateDirty } : {}),
+        onSaveSuccess: handleSaveSuccess,
+      })
+      return null
+    }
+
+    await act(async () => {
+      root.render(createElement(Harness, { withDirtyChange: true }))
+      await flushTicks(2)
+    })
+
+    // Edit 1 & Edit 2 -> dirty, no save, external notice preserved
+    await act(async () => {
+      await actionsApi.executeEditOperation({ type: 'add', afterSlideIndex: 0 })
+      await actionsApi.executeEditOperation({ type: 'add', afterSlideIndex: 1 })
+      await flushTicks(2)
+    })
+    assert.equal(tab.dirty, true, 'Presentation edits must mark shell tab dirty')
+    assert.equal(diskSaves, 0)
+    assert.equal(saveSuccessCalls, 0)
+    assert.equal(cacheInvalidations, 0)
+    assert.equal(getExternalChangeBannerMode(tab, notices), 'dirty')
+
+    // Partial undo (still dirty) -> onDirtyChange(true), no onSaveSuccess
+    await act(async () => {
+      const ok = await actionsApi.undo()
+      assert.equal(ok, true)
+      await flushTicks(2)
+    })
+    assert.equal(tab.dirty, true, 'Partial undo must keep tab dirty')
+    assert.equal(dirtyEvents.at(-1), true)
+    assert.equal(saveSuccessCalls, 0)
+    assert.equal(cacheInvalidations, 0)
+    assert.equal(notices.has(tab.id), true)
+
+    // Undo back to clean -> tab dirty=false, 0 disk saves, 0 cache invalidations, banner preserved
+    await act(async () => {
+      const ok = await actionsApi.undo()
+      assert.equal(ok, true)
+      await flushTicks(2)
+    })
+    assert.equal(tab.dirty, false, 'Undoing to base must clear shell tab dirty via onDirtyChange(false)')
+    assert.equal(dirtyEvents.at(-1), false)
+    assert.equal(diskSaves, 0, 'Undo back to clean must not write to disk')
+    assert.equal(saveSuccessCalls, 0, 'Undo back to clean must not invoke onSaveSuccess')
+    assert.equal(cacheInvalidations, 0, 'Undo back to clean must not invalidate prepared file cache')
+    assert.equal(notices.has(tab.id), true, 'Undo back to clean must preserve externalChangeNotices')
+    assert.equal(getExternalChangeBannerMode(tab, notices), 'clean')
+
+    // Redo -> dirty again, then real save -> clears notice & invalidates cache
+    await act(async () => {
+      const ok = await actionsApi.redo()
+      assert.equal(ok, true)
+      await flushTicks(2)
+    })
+    assert.equal(tab.dirty, true)
+    assert.equal(notices.has(tab.id), true)
+
+    await act(async () => {
+      await actionsApi.save()
+      await flushTicks(2)
+    })
+    assert.equal(tab.dirty, false, 'Real save must clear dirty state')
+    assert.equal(diskSaves, 1, 'Real save must write to disk once')
+    assert.equal(saveSuccessCalls, 1, 'Real save must invoke onSaveSuccess')
+    assert.equal(cacheInvalidations, 1, 'Real save must invalidate prepared file cache')
+    assert.equal(notices.has(tab.id), false, 'Real save must clear externalChangeNotices')
+
+    // Post-save external change -> undo past save -> redo back to saved cursor -> clean, banner preserved
+    notices = recordExternalChangeNotice(notices, tab.id, {
+      path: pptxPath,
+      sourceWindow: 'external',
+      source: 'disk-watcher',
+      action: 'modified',
+    })
+    await act(async () => {
+      const ok = await actionsApi.undo()
+      assert.equal(ok, true)
+      await flushTicks(2)
+    })
+    assert.equal(tab.dirty, true, 'Undoing past saved cursor must mark tab dirty')
+    assert.equal(getExternalChangeBannerMode(tab, notices), 'dirty')
+
+    await act(async () => {
+      const ok = await actionsApi.redo()
+      assert.equal(ok, true)
+      await flushTicks(2)
+    })
+    assert.equal(tab.dirty, false, 'Redoing back to saved cursor must clear tab dirty')
+    assert.equal(diskSaves, 1, 'Redo back to saved cursor must not write to disk')
+    assert.equal(saveSuccessCalls, 1, 'Redo back to saved cursor must not invoke onSaveSuccess')
+    assert.equal(cacheInvalidations, 1, 'Redo back to saved cursor must not invalidate cache')
+    assert.equal(notices.has(tab.id), true, 'Redo back to saved cursor must preserve externalChangeNotices')
+    assert.equal(getExternalChangeBannerMode(tab, notices), 'clean')
+
+    session.close()
+
+    // --- 5B. Degraded caller without onDirtyChange: undo to clean stays silent, never calls onSaveSuccess ---
+    const degradedSession = new PresentationFileSession(pptxPath)
+    degradedSession.open()
+    degradedSession.bytes = makeBytes(1).buffer
+    degradedSession.setSlideState(0, 1)
+
+    let degradedDirtyCalls = 0
+    let degradedSaveSuccessCalls = 0
+    let degradedApi = null
+
+    function DegradedHarness() {
+      degradedApi = usePresentationFileActions({
+        file: degradedSession,
+        adoptEditedSlide: () => {},
+        contentChanged: () => {},
+        onDirty: () => { degradedDirtyCalls += 1 },
+        onSaveSuccess: () => { degradedSaveSuccessCalls += 1 },
+      })
+      return null
+    }
+
+    await act(async () => {
+      root.render(createElement(DegradedHarness))
+      await flushTicks(2)
+    })
+
+    await act(async () => {
+      await degradedApi.executeEditOperation({ type: 'add', afterSlideIndex: 0 })
+      await flushTicks(2)
+    })
+    assert.equal(degradedDirtyCalls, 1, 'Degraded caller should still receive onDirty on edit')
+
+    await act(async () => {
+      const ok = await degradedApi.undo()
+      assert.equal(ok, true)
+      await flushTicks(2)
+    })
+    assert.equal(degradedSession.isDirty, false)
+    assert.equal(degradedSaveSuccessCalls, 0, 'Degraded caller without onDirtyChange must never receive onSaveSuccess on undo')
+
+    degradedSession.close()
+    await act(async () => {
+      root.unmount()
+      await flushTicks(2)
+    })
+    console.log('PASS  PresentationViewer undo/redo bidirectional dirty state preserves external change notice')
+  } finally {
+    desktopApi.files.stat = origStat
+    desktopApi.files.getGrantId = origGetGrantId
+    desktopApi.documents.editPresentation = origEditPresentation
+    desktopApi.documents.saveBinary = origSaveBinary
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+    env.cleanup()
+  }
+}
+
 testShellAndExcelContracts()
+testPresentationDirtyContracts()
 await testExcelBidirectionalDirtyBehavior()
 await testCodeAndTextEditorsInDom()
+await testPresentationFileActionsUndoRedoDirtyState()
 console.log('PASS  All bidirectional dirty-state tests passed')
