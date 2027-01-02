@@ -3,6 +3,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
+import { act, createElement } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import {
+  __setActiveForTests,
+  saveChordOverrides,
+  useGlobalOfficeShortcutListener,
+} from '../src/lib/office-shortcuts'
 import {
   buildPresentationPrintPageRuleCss,
   computePrintReadyTimeoutMs,
@@ -826,9 +833,193 @@ async function main() {
       /@media print[\s\S]*?\.presentation-print-page\s*\+\s*\.presentation-print-page[\s\S]*?break-before:\s*page/,
       'presentation-viewer.css must define @media print pagination rules for .presentation-print-page',
     )
+    const printSrc = fs.readFileSync(
+      path.join(rootDir, 'src/lightweight-office/presentation-print.ts'),
+      'utf8',
+    )
+    assert.doesNotMatch(
+      printSrc,
+      /window\.addEventListener\(\s*['"]keydown['"]/,
+      'presentation-print.ts must not register its own global window keydown listener',
+    )
   }
 
   dom.window.close()
+
+  // 10. Print shortcut single source of truth: macOS physical Ctrl+P in textarea & recorder
+  //     must not be hijacked, and file.print override must disable the old Ctrl/Cmd+P chord.
+  {
+    const shortcutDom = new JSDOM(
+      `<!doctype html><html><body>
+        <div id="host"></div>
+        <textarea id="agent-input"></textarea>
+        <div data-shortcut-recorder><input id="recorder-input" /></div>
+        <div id="stage" tabindex="-1"></div>
+      </body></html>`,
+      { url: 'http://localhost/' },
+    )
+    const globals: Record<string, unknown> = {
+      window: shortcutDom.window,
+      document: shortcutDom.window.document,
+      navigator: shortcutDom.window.navigator,
+      Element: shortcutDom.window.Element,
+      HTMLElement: shortcutDom.window.HTMLElement,
+      HTMLInputElement: shortcutDom.window.HTMLInputElement,
+      HTMLTextAreaElement: shortcutDom.window.HTMLTextAreaElement,
+      HTMLSelectElement: shortcutDom.window.HTMLSelectElement,
+      Node: shortcutDom.window.Node,
+      Event: shortcutDom.window.Event,
+      KeyboardEvent: shortcutDom.window.KeyboardEvent,
+      CustomEvent: shortcutDom.window.CustomEvent,
+      localStorage: shortcutDom.window.localStorage,
+      IS_REACT_ACT_ENVIRONMENT: true,
+    }
+    const originals = Object.entries(globals).map(([key, value]) => {
+      const desc = Object.getOwnPropertyDescriptor(globalThis, key)
+      Object.defineProperty(globalThis, key, { value, configurable: true, writable: true })
+      return [key, desc] as const
+    })
+
+    const setNavigatorPlatform = (platform: string, userAgent: string) => {
+      Object.defineProperty(shortcutDom.window.navigator, 'platform', {
+        value: platform,
+        configurable: true,
+      })
+      Object.defineProperty(shortcutDom.window.navigator, 'userAgent', {
+        value: userAgent,
+        configurable: true,
+      })
+    }
+
+    let root: Root | undefined
+    const { viewer } = createFakeViewer({ slideCount: 1, slideWidth: 960, slideHeight: 540 })
+    const controller = createPresentationPrintController({ getViewer: () => viewer })
+    let triggerPrintCalls = 0
+    const spiedTriggerPrint = () => {
+      triggerPrintCalls += 1
+      controller.triggerPrint()
+    }
+
+    try {
+      shortcutDom.window.print = () => {}
+      shortcutDom.window.requestAnimationFrame = () => 1
+      shortcutDom.window.cancelAnimationFrame = () => {}
+
+      __setActiveForTests('text', { print: spiedTriggerPrint })
+      function ListenerHost() {
+        useGlobalOfficeShortcutListener(true)
+        return null
+      }
+      root = createRoot(shortcutDom.window.document.getElementById('host')!)
+      await act(async () => {
+        root!.render(createElement(ListenerHost))
+      })
+
+      // 10a. macOS (MacIntel): physical Ctrl+P in <textarea> and [data-shortcut-recorder]
+      //      must not preventDefault or call triggerPrint.
+      setNavigatorPlatform('MacIntel', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)')
+      const textarea = shortcutDom.window.document.getElementById('agent-input')!
+      const recorderInput = shortcutDom.window.document.getElementById('recorder-input')!
+      const stage = shortcutDom.window.document.getElementById('stage')!
+
+      for (const [label, target] of [
+        ['textarea', textarea],
+        ['shortcut recorder', recorderInput],
+      ] as const) {
+        const ctrlP = new shortcutDom.window.KeyboardEvent('keydown', {
+          key: 'p',
+          ctrlKey: true,
+          metaKey: false,
+          bubbles: true,
+          cancelable: true,
+        })
+        target.dispatchEvent(ctrlP)
+        assert.equal(ctrlP.defaultPrevented, false, `macOS Ctrl+P in ${label} must not call preventDefault`)
+      }
+      assert.equal(triggerPrintCalls, 0, 'macOS physical Ctrl+P must not invoke triggerPrint')
+
+      // macOS Cmd+P on stage triggers print via useGlobalOfficeShortcutListener.
+      const cmdP = new shortcutDom.window.KeyboardEvent('keydown', {
+        key: 'p',
+        metaKey: true,
+        ctrlKey: false,
+        bubbles: true,
+        cancelable: true,
+      })
+      stage.dispatchEvent(cmdP)
+      assert.equal(cmdP.defaultPrevented, true, 'macOS Cmd+P on stage must trigger file.print')
+      assert.equal(triggerPrintCalls, 1, 'macOS Cmd+P must invoke triggerPrint once')
+
+      // 10b. Rebinding file.print to Ctrl+Shift+P disables old Cmd+P / Ctrl+P and activates the new chord.
+      saveChordOverrides({ 'file.print': 'Ctrl+Shift+P' })
+      triggerPrintCalls = 0
+
+      const oldCmdP = new shortcutDom.window.KeyboardEvent('keydown', {
+        key: 'p',
+        metaKey: true,
+        ctrlKey: false,
+        bubbles: true,
+        cancelable: true,
+      })
+      stage.dispatchEvent(oldCmdP)
+      assert.equal(oldCmdP.defaultPrevented, false, 'old Cmd+P must not trigger print after rebinding file.print')
+      assert.equal(triggerPrintCalls, 0, 'old Cmd+P must not invoke triggerPrint after rebinding')
+
+      const newCmdShiftP = new shortcutDom.window.KeyboardEvent('keydown', {
+        key: 'p',
+        metaKey: true,
+        shiftKey: true,
+        ctrlKey: false,
+        bubbles: true,
+        cancelable: true,
+      })
+      stage.dispatchEvent(newCmdShiftP)
+      assert.equal(newCmdShiftP.defaultPrevented, true, 'rebound Cmd+Shift+P must trigger print on macOS')
+      assert.equal(triggerPrintCalls, 1, 'rebound Cmd+Shift+P must invoke triggerPrint once')
+
+      // Non-macOS (Win32): old Ctrl+P is also disabled while rebound Ctrl+Shift+P works.
+      setNavigatorPlatform('Win32', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)')
+      triggerPrintCalls = 0
+
+      const oldCtrlP = new shortcutDom.window.KeyboardEvent('keydown', {
+        key: 'p',
+        ctrlKey: true,
+        metaKey: false,
+        bubbles: true,
+        cancelable: true,
+      })
+      stage.dispatchEvent(oldCtrlP)
+      assert.equal(oldCtrlP.defaultPrevented, false, 'old Ctrl+P must not trigger print on Windows after rebinding')
+      assert.equal(triggerPrintCalls, 0, 'old Ctrl+P must not invoke triggerPrint on Windows after rebinding')
+
+      const newCtrlShiftP = new shortcutDom.window.KeyboardEvent('keydown', {
+        key: 'p',
+        ctrlKey: true,
+        shiftKey: true,
+        metaKey: false,
+        bubbles: true,
+        cancelable: true,
+      })
+      stage.dispatchEvent(newCtrlShiftP)
+      assert.equal(newCtrlShiftP.defaultPrevented, true, 'rebound Ctrl+Shift+P must trigger print on Windows')
+      assert.equal(triggerPrintCalls, 1, 'rebound Ctrl+Shift+P must invoke triggerPrint once on Windows')
+    } finally {
+      saveChordOverrides({})
+      if (root) {
+        await act(async () => {
+          root!.unmount()
+        })
+      }
+      __setActiveForTests(null)
+      controller.dispose()
+      for (const [key, desc] of originals) {
+        if (desc) Object.defineProperty(globalThis, key, desc)
+        else Reflect.deleteProperty(globalThis, key)
+      }
+      shortcutDom.window.close()
+    }
+  }
+
   console.log('presentation print controller lifecycle: ok')
 }
 

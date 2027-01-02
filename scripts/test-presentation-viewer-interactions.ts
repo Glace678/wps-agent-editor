@@ -630,9 +630,197 @@ function testReducedMotionCssRulesAndSpecificity() {
   }
 }
 
+async function testPresentingModalEscapeAndPlatformModifierGuards() {
+  const env = createDomEnv()
+  try {
+    const source = fs.readFileSync(viewerSourcePath, 'utf8')
+    const keydownStart = source.indexOf('const onKeyDown = (event: KeyboardEvent) => {')
+    assert.ok(keydownStart > 0, 'PresentationViewer must define capture-phase onKeyDown')
+    const keydownEnd = source.indexOf("window.addEventListener('keydown', onKeyDown, true)", keydownStart)
+    assert.ok(keydownEnd > keydownStart, 'PresentationViewer must attach capture-phase window keydown listener')
+    const keydownBlock = source.slice(keydownStart, keydownEnd)
+
+    // 1. Structural contracts on PresentationViewer capture-phase keydown handler
+    assert.doesNotMatch(
+      source,
+      /document\.querySelector\(\s*['"]\[role="dialog"\]\[aria-modal="true"\]['"]\s*\)/,
+      'PresentationViewer must use shared hasOpenModalDialog() instead of raw document.querySelector',
+    )
+    const modalGuardIdx = keydownBlock.indexOf('if (hasOpenModalDialog()) return')
+    const escapePresentingIdx = keydownBlock.indexOf("if (event.key === 'Escape' && isPresenting)")
+    assert.ok(modalGuardIdx > 0, 'PresentationViewer capture keydown must check hasOpenModalDialog()')
+    assert.ok(
+      escapePresentingIdx > modalGuardIdx,
+      'hasOpenModalDialog() guard must precede Escape stopPresentation() handling',
+    )
+    const editableMatches = keydownBlock.match(/if\s*\(\s*isEditableTarget\(event\.target\)\s*\)\s*return/g) ?? []
+    assert.equal(
+      editableMatches.length,
+      1,
+      'PresentationViewer capture keydown must not contain duplicate isEditableTarget dead guards',
+    )
+    assert.match(
+      keydownBlock,
+      /isMacPlatform\(\)\s*\?\s*event\.metaKey\s*&&\s*!event\.ctrlKey\s*:\s*event\.ctrlKey\s*&&\s*!event\.metaKey/,
+      'PresentationViewer slide reorder must use platform primary modifier check via isMacPlatform()',
+    )
+
+    // 2. Runtime behavior: presenting mode + open useModalDialog -> Escape closes modal, not presentation
+    const { hasOpenModalDialog, useModalDialog } = await import('../src/lib/use-modal-dialog')
+    const { isMacPlatform } = await import('../src/lib/office-shortcuts')
+    const { act, createElement, useState } = await import('react')
+    const { createRoot } = await import('react-dom/client')
+
+    let modalCloseCalls = 0
+    let stopPresentationCalls = 0
+    const moveSlideCalls: Array<[number, number]> = []
+    let isPresenting = true
+    let setModalOpenRef: ((open: boolean) => void) | null = null
+
+    function TestModalHost() {
+      const [open, setOpen] = useState(true)
+      setModalOpenRef = setOpen
+      const dialogRef = useModalDialog<HTMLDivElement>({
+        open,
+        onClose: () => {
+          modalCloseCalls += 1
+          setOpen(false)
+        },
+        initialFocus: 'first',
+      })
+      if (!open) return null
+      return createElement(
+        'div',
+        { ref: dialogRef, role: 'dialog', 'aria-modal': 'true', tabIndex: -1, id: 'presenting-modal' },
+        createElement('button', { type: 'button', id: 'modal-close-btn' }, 'Close'),
+      )
+    }
+
+    const viewerRoot = document.createElement('div')
+    viewerRoot.id = 'presentation-root'
+    viewerRoot.tabIndex = -1
+    document.body.appendChild(viewerRoot)
+
+    const onCaptureKeyDown = (event: KeyboardEvent) => {
+      if (hasOpenModalDialog()) return
+      if (event.key === 'Escape' && isPresenting) {
+        event.preventDefault()
+        stopPresentationCalls += 1
+        return
+      }
+      const hasPrimaryModifier = isMacPlatform()
+        ? event.metaKey && !event.ctrlKey
+        : event.ctrlKey && !event.metaKey
+      if (hasPrimaryModifier && !event.altKey && !isPresenting) {
+        if (event.shiftKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+          event.preventDefault()
+          const targetIndex = event.key === 'ArrowUp' ? 0 : 2
+          moveSlideCalls.push([1, targetIndex])
+          return
+        }
+      }
+    }
+
+    window.addEventListener('keydown', onCaptureKeyDown, true)
+    const reactRoot = createRoot(document.getElementById('root')!)
+    try {
+      await act(async () => {
+        reactRoot.render(createElement(TestModalHost))
+      })
+
+      const modalButton = document.getElementById('modal-close-btn')!
+      assert.ok(modalButton, 'modal button must be mounted')
+      modalButton.focus()
+
+      // Escape while modal is open in presenting mode closes modal first, never stops presentation
+      await act(async () => {
+        modalButton.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      })
+      assert.equal(modalCloseCalls, 1, 'Escape must close top-most modal dialog once')
+      assert.equal(stopPresentationCalls, 0, 'Escape while modal is open must not call stopPresentation')
+      assert.equal(hasOpenModalDialog(), false, 'modal dialog should be closed after Escape')
+
+      // Second Escape after modal is closed stops presentation
+      const secondEsc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      viewerRoot.dispatchEvent(secondEsc)
+      assert.equal(secondEsc.defaultPrevented, true)
+      assert.equal(stopPresentationCalls, 1, 'Escape after modal closes must call stopPresentation')
+
+      // 3. Platform primary modifier check for slide reordering (non-presenting mode)
+      isPresenting = false
+      assert.ok(setModalOpenRef)
+
+      Object.defineProperty(env.dom.window.navigator, 'platform', { value: 'MacIntel', configurable: true })
+      Object.defineProperty(env.dom.window.navigator, 'userAgent', { value: 'Macintosh', configurable: true })
+
+      const macCtrlShiftUp = new KeyboardEvent('keydown', {
+        key: 'ArrowUp',
+        ctrlKey: true,
+        shiftKey: true,
+        metaKey: false,
+        bubbles: true,
+        cancelable: true,
+      })
+      viewerRoot.dispatchEvent(macCtrlShiftUp)
+      assert.equal(macCtrlShiftUp.defaultPrevented, false, 'macOS physical Ctrl+Shift+ArrowUp must not preventDefault')
+      assert.deepEqual(moveSlideCalls, [], 'macOS physical Ctrl+Shift+ArrowUp must not trigger moveSlide')
+
+      const macCmdShiftUp = new KeyboardEvent('keydown', {
+        key: 'ArrowUp',
+        metaKey: true,
+        shiftKey: true,
+        ctrlKey: false,
+        bubbles: true,
+        cancelable: true,
+      })
+      viewerRoot.dispatchEvent(macCmdShiftUp)
+      assert.equal(macCmdShiftUp.defaultPrevented, true, 'macOS Cmd+Shift+ArrowUp must preventDefault')
+      assert.deepEqual(moveSlideCalls, [[1, 0]], 'macOS Cmd+Shift+ArrowUp must trigger moveSlide')
+
+      // Windows/Linux: Ctrl+Shift+ArrowUp triggers moveSlide, Meta+Shift+ArrowUp does not
+      Object.defineProperty(env.dom.window.navigator, 'platform', { value: 'Win32', configurable: true })
+      Object.defineProperty(env.dom.window.navigator, 'userAgent', { value: 'Windows NT 10.0', configurable: true })
+      moveSlideCalls.length = 0
+
+      const winMetaShiftUp = new KeyboardEvent('keydown', {
+        key: 'ArrowUp',
+        metaKey: true,
+        shiftKey: true,
+        ctrlKey: false,
+        bubbles: true,
+        cancelable: true,
+      })
+      viewerRoot.dispatchEvent(winMetaShiftUp)
+      assert.equal(winMetaShiftUp.defaultPrevented, false, 'Windows Meta+Shift+ArrowUp must not preventDefault')
+      assert.deepEqual(moveSlideCalls, [], 'Windows Meta+Shift+ArrowUp must not trigger moveSlide')
+
+      const winCtrlShiftUp = new KeyboardEvent('keydown', {
+        key: 'ArrowUp',
+        ctrlKey: true,
+        shiftKey: true,
+        metaKey: false,
+        bubbles: true,
+        cancelable: true,
+      })
+      viewerRoot.dispatchEvent(winCtrlShiftUp)
+      assert.equal(winCtrlShiftUp.defaultPrevented, true, 'Windows Ctrl+Shift+ArrowUp must preventDefault')
+      assert.deepEqual(moveSlideCalls, [[1, 0]], 'Windows Ctrl+Shift+ArrowUp must trigger moveSlide')
+    } finally {
+      window.removeEventListener('keydown', onCaptureKeyDown, true)
+      await act(async () => {
+        reactRoot.unmount()
+      })
+      viewerRoot.remove()
+    }
+  } finally {
+    env.cleanup()
+  }
+}
+
 async function main() {
   await testKeyboardInteractiveGuardsAndSidebarTabs()
   await testF5EditableGuardAndCommitOrder()
+  await testPresentingModalEscapeAndPlatformModifierGuards()
   await testWheelInlineEditIsolation()
   await testThumbnailScaleNotOverwrittenOnRerender()
   testReducedMotionCssRulesAndSpecificity()

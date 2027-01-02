@@ -9,6 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent a
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isImeComposing } from '@/lib/ime'
+import { isMacPlatform } from '@/lib/office-shortcuts'
 import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
 import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
@@ -791,6 +792,7 @@ export function PresentationViewer({
     const onKeyDown = (event: KeyboardEvent) => {
       if (editDialogMode !== null) return
       if (isImeComposing(event)) return
+      if (hasOpenModalDialog()) return
       const root = rootRef.current
       if (!root) return
       const target = event.target
@@ -802,11 +804,6 @@ export function PresentationViewer({
         || target === window
       )
       if (!isPresenting && !isInside && !isBodyOrDocument) return
-      if (
-        !isInside
-        && isBodyOrDocument
-        && document.querySelector('[role="dialog"][aria-modal="true"]')
-      ) return
       if (
         target instanceof HTMLElement
         && target.closest('[data-presentation-thumbnail-resizer]')
@@ -828,8 +825,10 @@ export function PresentationViewer({
         })()
         return
       }
-      if (isEditableTarget(event.target)) return
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && !isPresenting) {
+      const hasPrimaryModifier = isMacPlatform()
+        ? event.metaKey && !event.ctrlKey
+        : event.ctrlKey && !event.metaKey
+      if (hasPrimaryModifier && !event.altKey && !isPresenting) {
         if (event.shiftKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
           if (canReorderSlides) {
             event.preventDefault()

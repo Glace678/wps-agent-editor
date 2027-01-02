@@ -1,6 +1,4 @@
 import type { MediaCacheSnapshot, SlideHandle } from '@aiden0z/pptx-renderer'
-import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
-import { isImeComposing } from '@/lib/ime'
 import { bindPrintMediaLifecycle, isPrintMediaActive } from './utils/print-media-lifecycle'
 import { normalizeRenderedPresentationSpaces } from './utils/presentation-spaces'
 
@@ -549,26 +547,6 @@ export function createPresentationPrintController(
     continuePrint(runId)
   }
 
-  const onKeyDown = (event: KeyboardEvent) => {
-    if (
-      event.defaultPrevented
-      || isImeComposing(event)
-      || hasOpenModalDialog()
-      || !(event.ctrlKey || event.metaKey)
-      || event.altKey
-      || event.shiftKey
-      || event.key.toLowerCase() !== 'p'
-    ) {
-      return
-    }
-    event.preventDefault()
-    triggerPrint()
-  }
-
-  if (typeof window !== 'undefined') {
-    window.addEventListener('keydown', onKeyDown)
-  }
-
   const onEnterPrintRun = () => {
     printLifecycleObserved = true
     detachSecondaryCleanup()
@@ -584,9 +562,6 @@ export function createPresentationPrintController(
   const dispose = () => {
     if (disposed) return
     disposed = true
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('keydown', onKeyDown)
-    }
     unbindPrintMedia()
     restoreAfterPrint()
   }
