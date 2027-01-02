@@ -200,236 +200,30 @@ pub async fn run_agent_chat(
             ));
         }
 
-        let mut tool_entries = Vec::with_capacity(calls.len());
-        let mut round_ledger = coordinated_edit::ExecutionLedger::new(run_id);
-        let mut round_aborted_index: Option<usize> = None;
-        let total_calls = calls.len();
-        let mut calls_iter = calls.into_iter().enumerate();
-        while let Some((call_idx, call)) = calls_iter.next() {
-            if cancellation.is_cancelled() {
-                if round_ledger.has_applied_writes() {
-                    round_ledger.mark_skipped_from(
-                        0,
-                        Some(coordinated_edit::ERR_CANCELLED),
-                        Some("Operation was cancelled"),
-                    );
-                    let mut ledger_event =
-                        AgentCollaborationEvent::new(run_id, "document-execution-ledger")
-                            .for_agent(agent);
-                    ledger_event.result = Some(round_ledger.to_value());
-                    let _ = runtime.emit_event(window, instance_id, &ledger_event);
-                }
-                return Err(provider::cancelled_error());
-            }
-            ensure_json_size(
-                &Value::Object(call.args.clone()),
-                MAX_TOOL_ARGUMENT_CHARS,
-                "Tool arguments",
-            )?;
-            let is_doc_tool = is_document_tool(&call.tool);
-            let is_write_doc_tool = document_tools::is_document_write_tool(&call.tool);
-            let target_path_label = call
-                .args
-                .get("targetPath")
-                .or_else(|| call.args.get("path"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("active:{}", window.label()));
-
-            let tool_outcome: AppResult<Value> = if call.tool == "read_document" {
-                match run_read_cache.lookup(&call.args) {
-                    ReadCacheLookup::Hit(cached) => Ok(cached),
-                    ReadCacheLookup::StaleVersion { current_version } => Ok(json!({
-                        "success": false,
-                        "errorCode": "STALE_VERSION",
-                        "error": "STALE_VERSION",
-                        "currentVersion": current_version,
-                    })),
-                    ReadCacheLookup::Miss => {
-                        let outcome = runtime
-                            .execute_document_tool(
-                                window,
-                                run_id,
-                                instance_id,
-                                agent,
-                                &call,
-                                cancellation,
-                            )
-                            .await;
-                        if let Ok(ref live_result) = outcome {
-                            run_read_cache.record_read_result(&call.args, live_result, round + 1);
-                        }
-                        outcome
-                    }
-                }
-            } else if is_doc_tool {
-                let outcome = runtime
-                    .execute_document_tool(window, run_id, instance_id, agent, &call, cancellation)
-                    .await;
-                if is_write_doc_tool {
-                    run_read_cache.invalidate();
-                }
-                outcome
-            } else if is_reference_tool(&call.tool) {
-                reference_tools::execute_reference_tool(runtime, files, window, &call, cancellation)
-                    .await
-            } else if call.tool == "delegate_task" {
-                match delegation.as_ref() {
-                    Some(capability) => {
-                        execute_delegation(
-                            AgentExecutionContext {
-                                runtime,
-                                provider_store,
-                                files,
-                                window,
-                                run_id,
-                                instance_id,
-                                cancellation,
-                            },
-                            agent,
-                            &call,
-                            capability,
-                        )
-                        .await
-                    }
-                    None => Ok(json!({
-                        "success": false,
-                        "error": "delegate_task is not available outside a multi-agent collaboration",
-                    })),
-                }
-            } else {
-                Ok(json!({
-                    "success": false,
-                    "error": format!("Unsupported tool: {}", call.tool)
-                }))
-            };
-
-            let result = match tool_outcome {
-                Ok(val) => {
-                    if is_doc_tool {
-                        record_doc_tool_result_in_ledger(
-                            &mut round_ledger,
-                            &target_path_label,
-                            is_write_doc_tool,
-                            &val,
-                        );
-                    }
-                    val
-                }
-                Err(error) => {
-                    if error.code == codes::CANCELLED {
-                        if round_ledger.has_applied_writes() {
-                            let mut ledger_event =
-                                AgentCollaborationEvent::new(run_id, "document-execution-ledger")
-                                    .for_agent(agent);
-                            ledger_event.result = Some(round_ledger.to_value());
-                            let _ = runtime.emit_event(window, instance_id, &ledger_event);
-                        }
-                        return Err(error);
-                    }
-                    if is_doc_tool && is_recoverable_doc_tool_error(&error) {
-                        let error_code = map_app_error_to_ledger_code(&error);
-                        let entry_idx =
-                            round_ledger.push_entry(coordinated_edit::FileExecutionEntry {
-                                path_key: target_path_label.clone(),
-                                path: target_path_label.clone(),
-                                role: if is_write_doc_tool {
-                                    coordinated_edit::FileRole::WriteTarget
-                                } else {
-                                    coordinated_edit::FileRole::ReadOnlySource
-                                },
-                                status: coordinated_edit::FileExecutionStatus::Planned,
-                                base_revision: None,
-                                new_revision: None,
-                                rollback_token: None,
-                                error_code: None,
-                                error_message: None,
-                                post_commit_warnings: Vec::new(),
-                            });
-                        round_ledger.mark_failed(entry_idx, error_code, error.message.clone());
-                        // Mark all remaining unexecuted write calls in this round as skipped
-                        // so the ledger transparently reports partialSuccess without losing prior state.
-                        for (_, remaining_call) in calls_iter.by_ref() {
-                            if document_tools::is_document_write_tool(&remaining_call.tool) {
-                                let rem_path = remaining_call
-                                    .args
-                                    .get("targetPath")
-                                    .or_else(|| remaining_call.args.get("path"))
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                                    .unwrap_or_else(|| format!("active:{}", window.label()));
-                                round_ledger.push_entry(coordinated_edit::FileExecutionEntry {
-                                    path_key: rem_path.clone(),
-                                    path: rem_path,
-                                    role: coordinated_edit::FileRole::WriteTarget,
-                                    status: coordinated_edit::FileExecutionStatus::Skipped,
-                                    base_revision: None,
-                                    new_revision: None,
-                                    rollback_token: None,
-                                    error_code: None,
-                                    error_message: Some(
-                                        "Skipped due to earlier target failure in round".to_owned(),
-                                    ),
-                                    post_commit_warnings: Vec::new(),
-                                });
-                            }
-                        }
-                        round_ledger.recompute_partial_success();
-                        round_aborted_index = Some(call_idx);
-                        json!({
-                            "success": false,
-                            "changed": false,
-                            "errorCode": error_code,
-                            "error": error.message,
-                            "partialSuccess": round_ledger.partial_success,
-                            "executionLedger": round_ledger.to_value(),
-                        })
-                    } else {
-                        return Err(error);
-                    }
-                }
-            };
-            // Encode >2^53 integers as strings before the result is emitted over
-            // IPC, stored, or echoed to the model (wps_03 D10).
-            let result = stringify_unsafe_ints(result);
-            let mut tool_event =
-                AgentCollaborationEvent::new(run_id, "agent-tool").for_agent(agent);
-            tool_event.tool = Some(call.tool.clone());
-            // wps_03 D10: sanitize args at the IPC choke point as well, so
-            // integers above the JS safe range survive as strings in the UI.
-            // The same safe copy rides along in the command result.
-            let safe_args = stringify_unsafe_ints(Value::Object(call.args.clone()))
-                .as_object()
-                .expect("stringify_unsafe_ints preserves object shape")
-                .clone();
-            tool_event.args = Some(safe_args.clone());
-            tool_event.result = Some(result.clone());
-            runtime.emit_event(window, instance_id, &tool_event)?;
-            let args_summary = summarize_tool_args(&safe_args, MAX_TOOL_ARGS_SUMMARY_CHARS);
-            if is_doc_tool {
-                executed_tools.push(ExecutedToolCall {
-                    tool: call.tool.clone(),
-                    args: safe_args,
-                    result: result.clone(),
-                });
-            }
-            tool_entries.push(ToolContextEntry {
-                index: call_idx + 1,
-                tool: call.tool,
-                args_summary,
-                result,
-            });
-            if round_aborted_index.is_some() {
-                break;
-            }
-        }
-        if total_calls > 1 && round_ledger.partial_success {
-            let mut ledger_event =
-                AgentCollaborationEvent::new(run_id, "document-execution-ledger").for_agent(agent);
-            ledger_event.result = Some(round_ledger.to_value());
-            runtime.emit_event(window, instance_id, &ledger_event)?;
-        }
-        let tool_context = build_tool_context(&tool_entries, MAX_TOOL_CONTEXT_CHARS)?;
+        let mut executor = LiveToolRoundExecutor {
+            runtime,
+            provider_store,
+            files,
+            window,
+            run_id,
+            instance_id,
+            cancellation,
+            agent,
+            delegation: delegation.as_ref(),
+            round,
+            run_read_cache: &mut run_read_cache,
+        };
+        let round_outcome = execute_tool_round(
+            window.label(),
+            run_id,
+            agent,
+            cancellation,
+            calls,
+            &mut executor,
+        )
+        .await?;
+        executed_tools.extend(round_outcome.executed_doc_tools);
+        let tool_context = build_tool_context(&round_outcome.tool_entries, MAX_TOOL_CONTEXT_CHARS)?;
         provider_messages.push(ProviderMessage {
             role: "assistant".to_owned(),
             content: response_text.clone(),
@@ -460,6 +254,388 @@ pub async fn run_agent_chat(
         .emit_terminal_event(window, instance_id, &complete)
         .await?;
     Ok(result)
+}
+
+struct ToolRoundOutcome {
+    tool_entries: Vec<ToolContextEntry>,
+    executed_doc_tools: Vec<ExecutedToolCall>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    ledger: coordinated_edit::ExecutionLedger,
+    #[cfg_attr(not(test), allow(dead_code))]
+    aborted_index: Option<usize>,
+}
+
+trait ToolRoundExecutor {
+    async fn execute_tool(
+        &mut self,
+        call: &ParsedToolCall,
+        is_doc_tool: bool,
+        is_write_doc_tool: bool,
+    ) -> AppResult<Value>;
+
+    fn emit_event(&mut self, event: &AgentCollaborationEvent) -> AppResult<()>;
+}
+
+struct LiveToolRoundExecutor<'a> {
+    runtime: &'a AgentRuntime,
+    provider_store: &'a ProviderStore,
+    files: &'a FileServices,
+    window: &'a WebviewWindow,
+    run_id: &'a str,
+    instance_id: u64,
+    cancellation: &'a CancellationToken,
+    agent: &'a AgentConfig,
+    delegation: Option<&'a DelegationCapability<'a>>,
+    round: usize,
+    run_read_cache: &'a mut RunReadCache,
+}
+
+impl ToolRoundExecutor for LiveToolRoundExecutor<'_> {
+    async fn execute_tool(
+        &mut self,
+        call: &ParsedToolCall,
+        is_doc_tool: bool,
+        is_write_doc_tool: bool,
+    ) -> AppResult<Value> {
+        if call.tool == "read_document" {
+            match self.run_read_cache.lookup(&call.args) {
+                ReadCacheLookup::Hit(cached) => Ok(cached),
+                ReadCacheLookup::StaleVersion { current_version } => Ok(json!({
+                    "success": false,
+                    "errorCode": "STALE_VERSION",
+                    "error": "STALE_VERSION",
+                    "currentVersion": current_version,
+                })),
+                ReadCacheLookup::Miss => {
+                    let outcome = self
+                        .runtime
+                        .execute_document_tool(
+                            self.window,
+                            self.run_id,
+                            self.instance_id,
+                            self.agent,
+                            call,
+                            self.cancellation,
+                        )
+                        .await;
+                    if let Ok(ref live_result) = outcome {
+                        self.run_read_cache.record_read_result(
+                            &call.args,
+                            live_result,
+                            self.round + 1,
+                        );
+                    }
+                    outcome
+                }
+            }
+        } else if is_doc_tool {
+            let outcome = self
+                .runtime
+                .execute_document_tool(
+                    self.window,
+                    self.run_id,
+                    self.instance_id,
+                    self.agent,
+                    call,
+                    self.cancellation,
+                )
+                .await;
+            if is_write_doc_tool {
+                self.run_read_cache.invalidate();
+            }
+            outcome
+        } else if is_reference_tool(&call.tool) {
+            reference_tools::execute_reference_tool(
+                self.runtime,
+                self.files,
+                self.window,
+                call,
+                self.cancellation,
+            )
+            .await
+        } else if call.tool == "delegate_task" {
+            match self.delegation {
+                Some(capability) => {
+                    execute_delegation(
+                        AgentExecutionContext {
+                            runtime: self.runtime,
+                            provider_store: self.provider_store,
+                            files: self.files,
+                            window: self.window,
+                            run_id: self.run_id,
+                            instance_id: self.instance_id,
+                            cancellation: self.cancellation,
+                        },
+                        self.agent,
+                        call,
+                        capability,
+                    )
+                    .await
+                }
+                None => Ok(json!({
+                    "success": false,
+                    "error": "delegate_task is not available outside a multi-agent collaboration",
+                })),
+            }
+        } else {
+            Ok(json!({
+                "success": false,
+                "error": format!("Unsupported tool: {}", call.tool)
+            }))
+        }
+    }
+
+    fn emit_event(&mut self, event: &AgentCollaborationEvent) -> AppResult<()> {
+        self.runtime
+            .emit_event(self.window, self.instance_id, event)
+    }
+}
+
+fn tool_call_target_path_label(call: &ParsedToolCall, window_label: &str) -> String {
+    call.args
+        .get("targetPath")
+        .or_else(|| call.args.get("path"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("active:{window_label}"))
+}
+
+fn record_remaining_writes_skipped(
+    ledger: &mut coordinated_edit::ExecutionLedger,
+    window_label: &str,
+    current_call: Option<&ParsedToolCall>,
+    remaining_calls: impl Iterator<Item = ParsedToolCall>,
+    error_code: Option<&str>,
+    error_message: Option<&str>,
+) {
+    let mut push_skipped = |call: &ParsedToolCall| {
+        if document_tools::is_document_write_tool(&call.tool) {
+            let rem_path = tool_call_target_path_label(call, window_label);
+            ledger.push_entry(coordinated_edit::FileExecutionEntry {
+                path_key: rem_path.clone(),
+                path: rem_path,
+                role: coordinated_edit::FileRole::WriteTarget,
+                status: coordinated_edit::FileExecutionStatus::Skipped,
+                base_revision: None,
+                new_revision: None,
+                rollback_token: None,
+                error_code: error_code.map(str::to_owned),
+                error_message: error_message.map(str::to_owned),
+                post_commit_warnings: Vec::new(),
+            });
+        }
+    };
+    if let Some(call) = current_call {
+        push_skipped(call);
+    }
+    for remaining_call in remaining_calls {
+        push_skipped(&remaining_call);
+    }
+    ledger.recompute_partial_success();
+}
+
+fn should_abort_round_on_write_result(result: &Value) -> bool {
+    if result.get("success").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    if result.get("outcomeUnknown").and_then(Value::as_bool) == Some(true)
+        || result.get("rejectedByUser").and_then(Value::as_bool) == Some(true)
+        || result.get("stale").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    if matches!(
+        result.get("errorCode").and_then(Value::as_str),
+        Some(
+            coordinated_edit::ERR_REVISION_CONFLICT
+                | "STALE_DOCUMENT_TARGET"
+                | coordinated_edit::ERR_READ_ONLY_PRESENTATION
+        )
+    ) {
+        return true;
+    }
+    matches!(
+        result.get("error").and_then(Value::as_str),
+        Some("STALE_DOCUMENT_TARGET")
+    )
+}
+
+async fn execute_tool_round<E: ToolRoundExecutor>(
+    window_label: &str,
+    run_id: &str,
+    agent: &AgentConfig,
+    cancellation: &CancellationToken,
+    calls: Vec<ParsedToolCall>,
+    executor: &mut E,
+) -> AppResult<ToolRoundOutcome> {
+    let mut tool_entries = Vec::with_capacity(calls.len());
+    let mut executed_doc_tools = Vec::new();
+    let mut round_ledger = coordinated_edit::ExecutionLedger::new(run_id);
+    let mut round_aborted_index: Option<usize> = None;
+    let total_calls = calls.len();
+    let mut calls_iter = calls.into_iter().enumerate();
+    while let Some((call_idx, call)) = calls_iter.next() {
+        if cancellation.is_cancelled() {
+            record_remaining_writes_skipped(
+                &mut round_ledger,
+                window_label,
+                Some(&call),
+                calls_iter.by_ref().map(|(_, remaining)| remaining),
+                Some(coordinated_edit::ERR_CANCELLED),
+                Some("Operation was cancelled"),
+            );
+            if round_ledger.has_applied_writes() {
+                let mut ledger_event =
+                    AgentCollaborationEvent::new(run_id, "document-execution-ledger")
+                        .for_agent(agent);
+                ledger_event.result = Some(round_ledger.to_value());
+                let _ = executor.emit_event(&ledger_event);
+            }
+            return Err(provider::cancelled_error());
+        }
+        ensure_json_size(
+            &Value::Object(call.args.clone()),
+            MAX_TOOL_ARGUMENT_CHARS,
+            "Tool arguments",
+        )?;
+        let is_doc_tool = is_document_tool(&call.tool);
+        let is_write_doc_tool = document_tools::is_document_write_tool(&call.tool);
+        let target_path_label = tool_call_target_path_label(&call, window_label);
+
+        let tool_outcome = executor
+            .execute_tool(&call, is_doc_tool, is_write_doc_tool)
+            .await;
+
+        let result = match tool_outcome {
+            Ok(val) => {
+                if is_doc_tool {
+                    record_doc_tool_result_in_ledger(
+                        &mut round_ledger,
+                        &target_path_label,
+                        is_write_doc_tool,
+                        &val,
+                    );
+                }
+                if is_write_doc_tool && should_abort_round_on_write_result(&val) {
+                    record_remaining_writes_skipped(
+                        &mut round_ledger,
+                        window_label,
+                        None,
+                        calls_iter.by_ref().map(|(_, remaining)| remaining),
+                        None,
+                        Some("Skipped due to earlier target failure in round"),
+                    );
+                    round_aborted_index = Some(call_idx);
+                }
+                val
+            }
+            Err(error) => {
+                if error.code == codes::CANCELLED {
+                    record_remaining_writes_skipped(
+                        &mut round_ledger,
+                        window_label,
+                        Some(&call),
+                        calls_iter.by_ref().map(|(_, remaining)| remaining),
+                        Some(coordinated_edit::ERR_CANCELLED),
+                        Some("Operation was cancelled"),
+                    );
+                    if round_ledger.has_applied_writes() {
+                        let mut ledger_event =
+                            AgentCollaborationEvent::new(run_id, "document-execution-ledger")
+                                .for_agent(agent);
+                        ledger_event.result = Some(round_ledger.to_value());
+                        let _ = executor.emit_event(&ledger_event);
+                    }
+                    return Err(error);
+                }
+                if is_doc_tool && is_recoverable_doc_tool_error(&error) {
+                    let error_code = map_app_error_to_ledger_code(&error);
+                    let entry_idx = round_ledger.push_entry(coordinated_edit::FileExecutionEntry {
+                        path_key: target_path_label.clone(),
+                        path: target_path_label.clone(),
+                        role: if is_write_doc_tool {
+                            coordinated_edit::FileRole::WriteTarget
+                        } else {
+                            coordinated_edit::FileRole::ReadOnlySource
+                        },
+                        status: coordinated_edit::FileExecutionStatus::Planned,
+                        base_revision: None,
+                        new_revision: None,
+                        rollback_token: None,
+                        error_code: None,
+                        error_message: None,
+                        post_commit_warnings: Vec::new(),
+                    });
+                    round_ledger.mark_failed(entry_idx, error_code, error.message.clone());
+                    // Mark all remaining unexecuted write calls in this round as skipped
+                    // so the ledger transparently reports partialSuccess without losing prior state.
+                    record_remaining_writes_skipped(
+                        &mut round_ledger,
+                        window_label,
+                        None,
+                        calls_iter.by_ref().map(|(_, remaining)| remaining),
+                        None,
+                        Some("Skipped due to earlier target failure in round"),
+                    );
+                    round_aborted_index = Some(call_idx);
+                    json!({
+                        "success": false,
+                        "changed": false,
+                        "errorCode": error_code,
+                        "error": error.message,
+                        "partialSuccess": round_ledger.partial_success,
+                        "executionLedger": round_ledger.to_value(),
+                    })
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        // Encode >2^53 integers as strings before the result is emitted over
+        // IPC, stored, or echoed to the model (wps_03 D10).
+        let result = stringify_unsafe_ints(result);
+        let mut tool_event = AgentCollaborationEvent::new(run_id, "agent-tool").for_agent(agent);
+        tool_event.tool = Some(call.tool.clone());
+        // wps_03 D10: sanitize args at the IPC choke point as well, so
+        // integers above the JS safe range survive as strings in the UI.
+        // The same safe copy rides along in the command result.
+        let safe_args = stringify_unsafe_ints(Value::Object(call.args.clone()))
+            .as_object()
+            .expect("stringify_unsafe_ints preserves object shape")
+            .clone();
+        tool_event.args = Some(safe_args.clone());
+        tool_event.result = Some(result.clone());
+        executor.emit_event(&tool_event)?;
+        let args_summary = summarize_tool_args(&safe_args, MAX_TOOL_ARGS_SUMMARY_CHARS);
+        if is_doc_tool {
+            executed_doc_tools.push(ExecutedToolCall {
+                tool: call.tool.clone(),
+                args: safe_args,
+                result: result.clone(),
+            });
+        }
+        tool_entries.push(ToolContextEntry {
+            index: call_idx + 1,
+            tool: call.tool,
+            args_summary,
+            result,
+        });
+        if round_aborted_index.is_some() {
+            break;
+        }
+    }
+    if total_calls > 1 && round_ledger.partial_success {
+        let mut ledger_event =
+            AgentCollaborationEvent::new(run_id, "document-execution-ledger").for_agent(agent);
+        ledger_event.result = Some(round_ledger.to_value());
+        executor.emit_event(&ledger_event)?;
+    }
+    Ok(ToolRoundOutcome {
+        tool_entries,
+        executed_doc_tools,
+        ledger: round_ledger,
+        aborted_index: round_aborted_index,
+    })
 }
 
 fn is_recoverable_doc_tool_error(error: &AppError) -> bool {
@@ -2139,5 +2315,397 @@ mod tests {
             cache.lookup(&outline_query),
             ReadCacheLookup::Hit(_)
         ));
+    }
+
+    fn test_agent() -> AgentConfig {
+        AgentConfig {
+            id: "writer".to_owned(),
+            name: "Writer".to_owned(),
+            role: String::new(),
+            system_prompt: String::new(),
+            provider_id: "openai".to_owned(),
+            model: "gpt-test".to_owned(),
+            reasoning: None,
+            color: String::new(),
+            enabled: true,
+            description: None,
+        }
+    }
+
+    fn make_write_call(target_path: &str) -> ParsedToolCall {
+        let mut args = Map::new();
+        args.insert(
+            "targetPath".to_owned(),
+            Value::String(target_path.to_owned()),
+        );
+        args.insert("search".to_owned(), Value::String("old".to_owned()));
+        args.insert("replace".to_owned(), Value::String("new".to_owned()));
+        ParsedToolCall {
+            tool: "replace_text".to_owned(),
+            args,
+        }
+    }
+
+    fn make_read_call(target_path: &str) -> ParsedToolCall {
+        let mut args = Map::new();
+        args.insert(
+            "targetPath".to_owned(),
+            Value::String(target_path.to_owned()),
+        );
+        ParsedToolCall {
+            tool: "read_document".to_owned(),
+            args,
+        }
+    }
+
+    struct MockToolRoundExecutor<F> {
+        handler: F,
+        executed_targets: Vec<String>,
+        emitted_events: Vec<AgentCollaborationEvent>,
+    }
+
+    impl<F> MockToolRoundExecutor<F>
+    where
+        F: FnMut(&ParsedToolCall, bool, bool) -> AppResult<Value>,
+    {
+        fn new(handler: F) -> Self {
+            Self {
+                handler,
+                executed_targets: Vec::new(),
+                emitted_events: Vec::new(),
+            }
+        }
+
+        fn ledger_events(&self) -> Vec<&Value> {
+            self.emitted_events
+                .iter()
+                .filter(|event| event.event_type == "document-execution-ledger")
+                .filter_map(|event| event.result.as_ref())
+                .collect()
+        }
+    }
+
+    impl<F> ToolRoundExecutor for MockToolRoundExecutor<F>
+    where
+        F: FnMut(&ParsedToolCall, bool, bool) -> AppResult<Value>,
+    {
+        async fn execute_tool(
+            &mut self,
+            call: &ParsedToolCall,
+            is_doc_tool: bool,
+            is_write_doc_tool: bool,
+        ) -> AppResult<Value> {
+            let target = tool_call_target_path_label(call, "main");
+            self.executed_targets.push(target);
+            (self.handler)(call, is_doc_tool, is_write_doc_tool)
+        }
+
+        fn emit_event(&mut self, event: &AgentCollaborationEvent) -> AppResult<()> {
+            self.emitted_events.push(event.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_before_second_write_drains_remaining_writes_and_sets_partial_success() {
+        let agent = test_agent();
+        let cancellation = CancellationToken::new();
+        let cancel_handle = cancellation.clone();
+        let mut executor = MockToolRoundExecutor::new(move |call, _, _| {
+            let target = tool_call_target_path_label(call, "main");
+            if target == "doc-1.docx" {
+                cancel_handle.cancel();
+                Ok(json!({ "success": true, "revision": 2 }))
+            } else {
+                panic!("unexpected execution of cancelled write {target}");
+            }
+        });
+
+        let calls = vec![
+            make_write_call("doc-1.docx"),
+            make_write_call("doc-2.docx"),
+            make_read_call("ref.docx"),
+            make_write_call("doc-3.docx"),
+        ];
+        let err = execute_tool_round(
+            "main",
+            "run-cancel-pre",
+            &agent,
+            &cancellation,
+            calls,
+            &mut executor,
+        )
+        .await
+        .err()
+        .expect("round should return CANCELLED error");
+        assert_eq!(err.code, codes::CANCELLED);
+        assert_eq!(executor.executed_targets, vec!["doc-1.docx"]);
+
+        let ledgers = executor.ledger_events();
+        assert_eq!(
+            ledgers.len(),
+            1,
+            "expected one document-execution-ledger event"
+        );
+        let ledger = ledgers[0];
+        assert_eq!(ledger["partialSuccess"], true);
+        let entries = ledger["entries"]
+            .as_array()
+            .expect("ledger entries must be an array");
+        assert_eq!(
+            entries.len(),
+            3,
+            "read-only call should not be recorded as skipped write"
+        );
+        assert_eq!(entries[0]["path"], "doc-1.docx");
+        assert_eq!(entries[0]["status"], "applied");
+        assert_eq!(entries[1]["path"], "doc-2.docx");
+        assert_eq!(entries[1]["status"], "skipped");
+        assert_eq!(entries[1]["errorCode"], coordinated_edit::ERR_CANCELLED);
+        assert_eq!(entries[2]["path"], "doc-3.docx");
+        assert_eq!(entries[2]["status"], "skipped");
+        assert_eq!(entries[2]["errorCode"], coordinated_edit::ERR_CANCELLED);
+    }
+
+    #[tokio::test]
+    async fn cancel_during_second_write_records_current_and_remaining_writes_skipped() {
+        let agent = test_agent();
+        let cancellation = CancellationToken::new();
+        let mut executor = MockToolRoundExecutor::new(|call, _, _| {
+            let target = tool_call_target_path_label(call, "main");
+            match target.as_str() {
+                "doc-1.docx" => Ok(json!({ "success": true, "revision": 2 })),
+                "doc-2.docx" => Err(provider::cancelled_error()),
+                other => panic!("unexpected execution of remaining write {other}"),
+            }
+        });
+
+        let calls = vec![
+            make_write_call("doc-1.docx"),
+            make_write_call("doc-2.docx"),
+            make_write_call("doc-3.docx"),
+        ];
+        let err = execute_tool_round(
+            "main",
+            "run-cancel-mid",
+            &agent,
+            &cancellation,
+            calls,
+            &mut executor,
+        )
+        .await
+        .err()
+        .expect("round should return CANCELLED error");
+        assert_eq!(err.code, codes::CANCELLED);
+        assert_eq!(executor.executed_targets, vec!["doc-1.docx", "doc-2.docx"]);
+
+        let ledgers = executor.ledger_events();
+        assert_eq!(
+            ledgers.len(),
+            1,
+            "expected one document-execution-ledger event"
+        );
+        let ledger = ledgers[0];
+        assert_eq!(ledger["partialSuccess"], true);
+        let entries = ledger["entries"]
+            .as_array()
+            .expect("ledger entries must be an array");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["path"], "doc-1.docx");
+        assert_eq!(entries[0]["status"], "applied");
+        assert_eq!(entries[1]["path"], "doc-2.docx");
+        assert_eq!(entries[1]["status"], "skipped");
+        assert_eq!(entries[1]["errorCode"], coordinated_edit::ERR_CANCELLED);
+        assert_eq!(entries[2]["path"], "doc-3.docx");
+        assert_eq!(entries[2]["status"], "skipped");
+        assert_eq!(entries[2]["errorCode"], coordinated_edit::ERR_CANCELLED);
+    }
+
+    #[tokio::test]
+    async fn outcome_unknown_and_rejected_by_user_abort_remaining_writes_in_round() {
+        let agent = test_agent();
+        let cancellation = CancellationToken::new();
+
+        for (case_name, failure_result) in [
+            (
+                "outcomeUnknown",
+                json!({ "success": false, "outcomeUnknown": true, "error": "timed out" }),
+            ),
+            (
+                "rejectedByUser",
+                json!({ "success": false, "changed": false, "rejectedByUser": true }),
+            ),
+        ] {
+            let mut executor = MockToolRoundExecutor::new(|call, _, _| {
+                let target = tool_call_target_path_label(call, "main");
+                if target == "doc-1.docx" {
+                    Ok(failure_result.clone())
+                } else {
+                    panic!("{case_name}: write_2 ({target}) should not be executed after abort");
+                }
+            });
+
+            let calls = vec![make_write_call("doc-1.docx"), make_write_call("doc-2.docx")];
+            let outcome = execute_tool_round(
+                "main",
+                "run-abort-1",
+                &agent,
+                &cancellation,
+                calls,
+                &mut executor,
+            )
+            .await
+            .expect("structured write abort should return round outcome for model recovery");
+            assert_eq!(executor.executed_targets, vec!["doc-1.docx"], "{case_name}");
+            assert_eq!(outcome.aborted_index, Some(0), "{case_name}");
+            assert_eq!(outcome.ledger.entries.len(), 2, "{case_name}");
+            assert_eq!(
+                outcome.ledger.entries[0].status,
+                coordinated_edit::FileExecutionStatus::Failed,
+                "{case_name}"
+            );
+            assert_eq!(outcome.ledger.entries[1].path, "doc-2.docx", "{case_name}");
+            assert_eq!(
+                outcome.ledger.entries[1].status,
+                coordinated_edit::FileExecutionStatus::Skipped,
+                "{case_name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn revision_conflict_stale_and_read_only_presentation_abort_remaining_writes_in_round() {
+        let agent = test_agent();
+        let cancellation = CancellationToken::new();
+
+        let cases = [
+            (
+                "REVISION_CONFLICT",
+                json!({ "success": false, "errorCode": "REVISION_CONFLICT", "error": "conflict" }),
+            ),
+            (
+                "stale_bool",
+                json!({ "success": false, "stale": true, "error": "target changed" }),
+            ),
+            (
+                "READ_ONLY_PRESENTATION",
+                json!({ "success": false, "errorCode": "READ_ONLY_PRESENTATION", "error": "read only" }),
+            ),
+            (
+                "STALE_DOCUMENT_TARGET_code",
+                json!({ "success": false, "errorCode": "STALE_DOCUMENT_TARGET" }),
+            ),
+            (
+                "STALE_DOCUMENT_TARGET_error",
+                json!({ "success": false, "error": "STALE_DOCUMENT_TARGET" }),
+            ),
+        ];
+
+        for (case_name, failure_result) in cases {
+            let mut executor = MockToolRoundExecutor::new(|call, _, _| {
+                let target = tool_call_target_path_label(call, "main");
+                match target.as_str() {
+                    "doc-0.docx" => Ok(json!({ "success": true, "revision": 2 })),
+                    "doc-1.docx" => Ok(failure_result.clone()),
+                    other => panic!("{case_name}: remaining write {other} must not execute"),
+                }
+            });
+
+            let calls = vec![
+                make_write_call("doc-0.docx"),
+                make_write_call("doc-1.docx"),
+                make_write_call("doc-2.docx"),
+            ];
+            let outcome = execute_tool_round(
+                "main",
+                "run-abort-2",
+                &agent,
+                &cancellation,
+                calls,
+                &mut executor,
+            )
+            .await
+            .expect("structured write abort should return round outcome");
+            assert_eq!(
+                executor.executed_targets,
+                vec!["doc-0.docx", "doc-1.docx"],
+                "{case_name}"
+            );
+            assert_eq!(outcome.aborted_index, Some(1), "{case_name}");
+            assert!(outcome.ledger.partial_success, "{case_name}");
+            assert_eq!(outcome.ledger.entries.len(), 3, "{case_name}");
+            assert_eq!(
+                outcome.ledger.entries[0].status,
+                coordinated_edit::FileExecutionStatus::Applied,
+                "{case_name}"
+            );
+            assert_eq!(
+                outcome.ledger.entries[1].status,
+                coordinated_edit::FileExecutionStatus::Failed,
+                "{case_name}"
+            );
+            assert_eq!(outcome.ledger.entries[2].path, "doc-2.docx", "{case_name}");
+            assert_eq!(
+                outcome.ledger.entries[2].status,
+                coordinated_edit::FileExecutionStatus::Skipped,
+                "{case_name}"
+            );
+            let ledgers = executor.ledger_events();
+            assert_eq!(
+                ledgers.len(),
+                1,
+                "{case_name}: should emit ledger on partialSuccess"
+            );
+            assert_eq!(ledgers[0]["partialSuccess"], true, "{case_name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_critical_write_miss_and_readonly_failure_do_not_abort_remaining_writes() {
+        let agent = test_agent();
+        let cancellation = CancellationToken::new();
+        let mut executor = MockToolRoundExecutor::new(|call, _, _| {
+            if call.tool == "read_document" {
+                Ok(json!({ "success": false, "stale": true, "errorCode": "STALE_DOCUMENT_TARGET" }))
+            } else {
+                let target = tool_call_target_path_label(call, "main");
+                if target == "doc-1.docx" {
+                    Ok(
+                        json!({ "success": false, "errorCode": "MATCH_NOT_FOUND", "error": "no match" }),
+                    )
+                } else {
+                    Ok(json!({ "success": true, "revision": 3 }))
+                }
+            }
+        });
+
+        let calls = vec![
+            make_read_call("ref.docx"),
+            make_write_call("doc-1.docx"),
+            make_write_call("doc-2.docx"),
+        ];
+        let outcome = execute_tool_round(
+            "main",
+            "run-no-abort",
+            &agent,
+            &cancellation,
+            calls,
+            &mut executor,
+        )
+        .await
+        .expect("non-critical failures should allow remaining writes to execute");
+        assert_eq!(outcome.aborted_index, None);
+        assert_eq!(
+            executor.executed_targets,
+            vec!["ref.docx", "doc-1.docx", "doc-2.docx"]
+        );
+        assert_eq!(
+            outcome.ledger.entries[1].status,
+            coordinated_edit::FileExecutionStatus::Failed
+        );
+        assert_eq!(
+            outcome.ledger.entries[2].status,
+            coordinated_edit::FileExecutionStatus::Applied
+        );
     }
 }
