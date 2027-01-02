@@ -9,6 +9,8 @@ async function main() {
     createWordPrintController: (options: {
       getSuperdoc: () => unknown
       getRoot: () => HTMLElement | null
+      postDialogRecoveryTimeoutMs?: number
+      focusGraceMs?: number
     }) => {
       prepareForPrint: () => boolean
       restoreAfterPrint: () => void
@@ -156,8 +158,10 @@ async function main() {
     }
   }
 
-  // 4. Non-blocking triggerPrint() does NOT prematurely restore after 1000ms,
-  //    and restores on focus recovery when a dialog cancels silently.
+  // 4. Non-blocking triggerPrint() protects virtualization against early focus/visibility
+  //    jitter during the 1500ms default grace window, restores immediately on afterprint,
+  //    restores on post-grace focus recovery when a dialog cancels silently, and falls back
+  //    to postDialogRecoveryTimeoutMs if no events fire.
   {
     let mode: 'vertical' | 'horizontal' | 'book' = 'vertical'
     const virtualization: { enabled?: boolean } = { enabled: true }
@@ -177,6 +181,11 @@ async function main() {
     const origRaf = dom.window.requestAnimationFrame
     const origCancelRaf = dom.window.cancelAnimationFrame
     const origPrint = dom.window.print
+    const origVisibilityDesc = Object.getOwnPropertyDescriptor(dom.window.document, 'visibilityState')
+    Object.defineProperty(dom.window.document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    })
     dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => {
       cb(0)
       return 1
@@ -186,34 +195,98 @@ async function main() {
       printCalls += 1
     }
 
-    const controller = createWordPrintController({
+    const defaultController = createWordPrintController({
       getSuperdoc: () => fakeSuperdoc,
       getRoot: () => dom.window.document.querySelector('.word-editor-panel'),
     })
+    const shortGraceController = createWordPrintController({
+      getSuperdoc: () => fakeSuperdoc,
+      getRoot: () => dom.window.document.querySelector('.word-editor-panel'),
+      focusGraceMs: 40,
+    })
+    const fallbackController = createWordPrintController({
+      getSuperdoc: () => fakeSuperdoc,
+      getRoot: () => dom.window.document.querySelector('.word-editor-panel'),
+      postDialogRecoveryTimeoutMs: 30,
+      focusGraceMs: 200,
+    })
 
     try {
-      controller.triggerPrint()
+      // 4a. Default 1500ms grace window ignores focus & visibilitychange jitter at 0ms and 1150ms.
+      defaultController.triggerPrint()
       assert.equal(printCalls, 1)
       assert.equal(virtualization.enabled, false)
 
-      await new Promise((resolve) => setTimeout(resolve, 1150))
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
       assert.equal(
         virtualization.enabled,
         false,
-        'non-blocking print session must NOT prematurely restore virtualization after 1000ms',
+        'immediate focus/visibility jitter must NOT prematurely restore virtualization',
       )
+
+      await new Promise((resolve) => setTimeout(resolve, 1150))
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+      assert.equal(
+        virtualization.enabled,
+        false,
+        'focus/visibility jitter within the 1500ms grace period must NOT prematurely restore virtualization',
+      )
+
+      // afterprint must still restore immediately even during the grace period.
+      dom.window.dispatchEvent(new dom.window.Event('afterprint'))
+      assert.equal(
+        virtualization.enabled,
+        true,
+        'afterprint must restore virtualization immediately without waiting for focusGraceMs',
+      )
+      defaultController.dispose()
+
+      // 4b. Short focusGraceMs ignores early focus and restores cleanly on focus after grace elapses.
+      shortGraceController.triggerPrint()
+      assert.equal(printCalls, 2)
+      assert.equal(virtualization.enabled, false)
 
       dom.window.dispatchEvent(new dom.window.Event('focus'))
       assert.equal(
         virtualization.enabled,
+        false,
+        'focus before short focusGraceMs elapses must NOT restore virtualization',
+      )
+
+      await new Promise((resolve) => setTimeout(resolve, 65))
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.equal(
+        virtualization.enabled,
         true,
-        'focus recovery after non-blocking print dialog must restore virtualization',
+        'focus recovery after focusGraceMs must restore virtualization',
+      )
+      shortGraceController.dispose()
+
+      // 4c. Safety fallback timeout restores virtualization if neither afterprint nor focus fires.
+      fallbackController.triggerPrint()
+      assert.equal(printCalls, 3)
+      assert.equal(virtualization.enabled, false)
+
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      assert.equal(
+        virtualization.enabled,
+        true,
+        'postDialogRecoveryTimeoutMs fallback must restore virtualization when no events fire',
       )
     } finally {
-      controller.dispose()
+      defaultController.dispose()
+      shortGraceController.dispose()
+      fallbackController.dispose()
       dom.window.requestAnimationFrame = origRaf
       dom.window.cancelAnimationFrame = origCancelRaf
       dom.window.print = origPrint
+      if (origVisibilityDesc) {
+        Object.defineProperty(dom.window.document, 'visibilityState', origVisibilityDesc)
+      } else {
+        delete (dom.window.document as unknown as Record<string, unknown>).visibilityState
+      }
     }
   }
 
