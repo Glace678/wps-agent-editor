@@ -80,9 +80,43 @@ interface IndexedModel {
   readonly text: IndexedText
 }
 
+interface BlobPair {
+  readonly normalized: string
+  readonly compact: string
+}
+
+const EMPTY_BLOB_PAIR: BlobPair = {
+  normalized: '',
+  compact: '',
+}
+
+interface PreparedVariant {
+  readonly text: IndexedText
+  readonly normExact: string
+  readonly normPrefix: string
+  readonly normContains: string
+  readonly compExact: string
+  readonly compPrefix: string
+}
+
 interface QueryPart {
   readonly primary: IndexedText
   readonly variants: readonly IndexedText[]
+  readonly preparedVariants: readonly PreparedVariant[]
+}
+
+export interface ProviderSearchIndexOptions {
+  /**
+   * When `false`, skips normalizing model metadata and family aliases so
+   * provider-name-only pickers avoid unnecessary index construction work.
+   * Passing an index built with `includeModels: false` to
+   * `searchProviderIndex(..., { scope: 'provider-names-and-models' })` is safe
+   * and predictable: `familyBlob` and `modelsBlob` are empty, and
+   * `matchedModels` is always `[]`.
+   *
+   * @default true
+   */
+  readonly includeModels?: boolean
 }
 
 export interface ProviderSearchIndexEntry {
@@ -93,6 +127,11 @@ export interface ProviderSearchIndexEntry {
   readonly localizedAliasText: readonly IndexedText[]
   readonly familyText: readonly IndexedText[]
   readonly localizedFamilyText: readonly IndexedText[]
+  readonly aliasBlob: BlobPair
+  readonly localizedAliasBlob: BlobPair
+  readonly familyBlob: BlobPair
+  readonly localizedFamilyBlob: BlobPair
+  readonly modelsBlob: BlobPair
   readonly models: readonly IndexedModel[]
   readonly relevanceBoost: number
   readonly language: ProviderSearchLocale
@@ -120,29 +159,104 @@ export function normalizeProviderSearchText(value: string): string {
 }
 
 function indexText(value: string | undefined): IndexedText | null {
-  if (!value?.trim()) return null
+  if (!value?.trim()) {
+    return null
+  }
   const normalized = normalizeProviderSearchText(value)
-  if (!normalized) return null
+  if (!normalized) {
+    return null
+  }
   return { raw: value, normalized, compact: normalized.replace(/\s+/g, '') }
 }
 
-function uniqueTexts(values: readonly (string | undefined)[]): readonly IndexedText[] {
+function memoizedIndexText(
+  value: string | undefined,
+  cache: Map<string, IndexedText | null>,
+): IndexedText | null {
+  if (!value) {
+    return null
+  }
+  const cached = cache.get(value)
+  if (cached !== undefined) {
+    return cached
+  }
+  const indexed = indexText(value)
+  cache.set(value, indexed)
+  return indexed
+}
+
+function uniqueTexts(
+  values: readonly (string | undefined)[],
+  cache?: Map<string, IndexedText | null>,
+): readonly IndexedText[] {
   const seen = new Set<string>()
   const result: IndexedText[] = []
   for (const value of values) {
-    const indexed = indexText(value)
-    if (!indexed || seen.has(indexed.normalized)) continue
+    const indexed = cache ? memoizedIndexText(value, cache) : indexText(value)
+    if (!indexed || seen.has(indexed.normalized)) {
+      continue
+    }
     seen.add(indexed.normalized)
     result.push(indexed)
   }
   return result
 }
 
-function uniqueAliasTexts(terms: readonly ProviderSearchAliasTerm[], language?: ProviderSearchLocale): readonly IndexedText[] {
-  const values = terms
-    .filter((term) => language === undefined || term.locale === undefined || term.locale === language)
-    .map((term) => term.value)
-  return uniqueTexts(values)
+function uniqueAliasTexts(
+  terms: readonly ProviderSearchAliasTerm[],
+  language?: ProviderSearchLocale,
+  cache?: Map<string, IndexedText | null>,
+): readonly IndexedText[] {
+  const seen = new Set<string>()
+  const result: IndexedText[] = []
+  for (const term of terms) {
+    if (language !== undefined && term.locale !== undefined && term.locale !== language) {
+      continue
+    }
+    const indexed = cache ? memoizedIndexText(term.value, cache) : indexText(term.value)
+    if (!indexed || seen.has(indexed.normalized)) {
+      continue
+    }
+    seen.add(indexed.normalized)
+    result.push(indexed)
+  }
+  return result
+}
+
+function sanitizeBlobSegment(segment: string): string {
+  return segment.includes('\0') ? segment.replace(/\0+/g, ' ') : segment
+}
+
+function buildBlobPair(fields: readonly IndexedText[]): BlobPair {
+  if (fields.length === 0) {
+    return EMPTY_BLOB_PAIR
+  }
+  const normalizedParts = new Array<string>(fields.length)
+  const compactParts = new Array<string>(fields.length)
+  for (let index = 0; index < fields.length; index += 1) {
+    normalizedParts[index] = sanitizeBlobSegment(fields[index].normalized)
+    compactParts[index] = sanitizeBlobSegment(fields[index].compact)
+  }
+  return {
+    normalized: `\0${normalizedParts.join('\0')}\0`,
+    compact: `\0${compactParts.join('\0')}\0`,
+  }
+}
+
+function buildModelBlobPair(models: readonly IndexedModel[]): BlobPair {
+  if (models.length === 0) {
+    return EMPTY_BLOB_PAIR
+  }
+  const normalizedParts = new Array<string>(models.length)
+  const compactParts = new Array<string>(models.length)
+  for (let index = 0; index < models.length; index += 1) {
+    normalizedParts[index] = sanitizeBlobSegment(models[index].text.normalized)
+    compactParts[index] = sanitizeBlobSegment(models[index].text.compact)
+  }
+  return {
+    normalized: `\0${normalizedParts.join('\0')}\0`,
+    compact: `\0${compactParts.join('\0')}\0`,
+  }
 }
 
 interface CompiledAliasReplacement {
@@ -210,17 +324,40 @@ function queryVariants(value: string): readonly IndexedText[] {
   return uniqueTexts(values)
 }
 
+function prepareVariant(text: IndexedText): PreparedVariant {
+  const normalized = sanitizeBlobSegment(text.normalized)
+  const compact = sanitizeBlobSegment(text.compact)
+  return {
+    text,
+    normExact: `\0${normalized}\0`,
+    normPrefix: `\0${normalized}`,
+    normContains: normalized,
+    compExact: `\0${compact}\0`,
+    compPrefix: `\0${compact}`,
+  }
+}
+
 function createQueryParts(queryValue: string): { full: QueryPart; parts: readonly QueryPart[] } {
   const fullPrimary = indexText(queryValue) as IndexedText
+  const fullVariants = queryVariants(queryValue)
   const parts = queryValue
     .split(' ')
     .filter(Boolean)
     .map((part) => {
       const primary = indexText(part) as IndexedText
-      return { primary, variants: queryVariants(part) }
+      const variants = queryVariants(part)
+      return {
+        primary,
+        variants,
+        preparedVariants: variants.map(prepareVariant),
+      }
     })
   return {
-    full: { primary: fullPrimary, variants: queryVariants(queryValue) },
+    full: {
+      primary: fullPrimary,
+      variants: fullVariants,
+      preparedVariants: fullVariants.map(prepareVariant),
+    },
     parts,
   }
 }
@@ -236,12 +373,20 @@ interface ScoreOptions {
 }
 
 function scoreText(text: IndexedText, query: IndexedText, weights: SearchWeights, options?: ScoreOptions): number {
-  if (text.normalized === query.normalized || text.compact === query.compact) return weights.exact
-  if (text.normalized.startsWith(query.normalized) || text.compact.startsWith(query.compact)) return weights.prefix
+  if (text.normalized === query.normalized || text.compact === query.compact) {
+    return weights.exact
+  }
+  if (text.normalized.startsWith(query.normalized) || text.compact.startsWith(query.compact)) {
+    return weights.prefix
+  }
   // Do not use compact substring matching here: joining word boundaries made
   // "MiMo" match "Kimi Modell" and produced many unrelated suggestions.
-  if (text.normalized.includes(query.normalized)) return weights.contains
-  if (options?.allowCompactSubstring && text.compact.includes(query.compact)) return weights.contains
+  if (text.normalized.includes(query.normalized)) {
+    return weights.contains
+  }
+  if (options?.allowCompactSubstring && text.compact.includes(query.compact)) {
+    return weights.contains
+  }
   return 0
 }
 
@@ -250,31 +395,77 @@ function bestTextScore(
   queries: readonly IndexedText[],
   weights: SearchWeights,
   options?: ScoreOptions,
-): { score: number; field: IndexedText | null } {
+): number {
   let score = 0
-  let field: IndexedText | null = null
   for (const candidate of fields) {
     for (const query of queries) {
       const candidateScore = scoreText(candidate, query, weights, options)
       if (candidateScore > score) {
         score = candidateScore
-        field = candidate
+        if (score === weights.exact) {
+          return score
+        }
       }
     }
   }
-  return { score, field }
+  return score
 }
 
-function localizedScore(
-  allFields: readonly IndexedText[],
-  localizedFields: readonly IndexedText[],
-  queries: readonly IndexedText[],
+function blobScore(
+  blob: BlobPair,
+  variants: readonly PreparedVariant[],
   weights: SearchWeights,
-): { score: number; field: IndexedText | null } {
-  const all = bestTextScore(allFields, queries, weights)
-  const localized = bestTextScore(localizedFields, queries, weights)
-  if (localized.score > 0 && localized.score + LOCALIZED_ALIAS_BONUS > all.score) {
-    return { score: localized.score + LOCALIZED_ALIAS_BONUS, field: localized.field }
+): number {
+  if (!blob.normalized) {
+    return 0
+  }
+  let best = 0
+  for (let index = 0; index < variants.length; index += 1) {
+    const variant = variants[index]
+    if (best === weights.prefix) {
+      if (blob.normalized.includes(variant.normExact) || blob.compact.includes(variant.compExact)) {
+        return weights.exact
+      }
+      continue
+    }
+    if (blob.normalized.includes(variant.normContains)) {
+      if (best === 0) {
+        best = weights.contains
+      }
+      if (blob.normalized.includes(variant.normPrefix)) {
+        best = weights.prefix
+        if (blob.normalized.includes(variant.normExact)) {
+          return weights.exact
+        }
+      }
+    }
+    if (best < weights.prefix) {
+      if (blob.compact.includes(variant.compPrefix)) {
+        best = weights.prefix
+        if (blob.compact.includes(variant.compExact)) {
+          return weights.exact
+        }
+      }
+    } else if (blob.compact.includes(variant.compExact)) {
+      return weights.exact
+    }
+  }
+  return best
+}
+
+function localizedBlobScore(
+  allBlob: BlobPair,
+  localizedBlob: BlobPair,
+  variants: readonly PreparedVariant[],
+  weights: SearchWeights,
+): number {
+  const all = blobScore(allBlob, variants, weights)
+  if (all === 0) {
+    return 0
+  }
+  const localized = blobScore(localizedBlob, variants, weights)
+  if (localized > 0 && localized + LOCALIZED_ALIAS_BONUS > all) {
+    return localized + LOCALIZED_ALIAS_BONUS
   }
   return all
 }
@@ -288,8 +479,6 @@ interface ScoredModelMatch {
 }
 
 interface ProviderModelEvaluation {
-  readonly bestFullScore: number
-  readonly bestPartScores: readonly number[]
   readonly matches: readonly ScoredModelMatch[]
   readonly hasFullMatch: boolean
   readonly maxMatchingParts: number
@@ -301,7 +490,9 @@ function bestModelTextScore(text: IndexedText, queries: readonly IndexedText[]):
     const score = scoreText(text, query, MODEL_WEIGHTS)
     if (score > best) {
       best = score
-      if (best === MODEL_WEIGHTS.exact) break
+      if (best === MODEL_WEIGHTS.exact) {
+        break
+      }
     }
   }
   return best
@@ -311,34 +502,34 @@ function evaluateProviderModels(
   entry: ProviderSearchIndexEntry,
   full: QueryPart,
   queryParts: readonly QueryPart[],
+  hasFullModelHit: boolean,
+  modelPartHits: readonly boolean[],
 ): ProviderModelEvaluation {
   const partCount = queryParts.length
   const singlePartMatchesFull = partCount === 1 && queryParts[0].primary.normalized === full.primary.normalized
-  const bestPartScores = new Array<number>(partCount).fill(0)
   const matches: ScoredModelMatch[] = []
-  let bestFullScore = 0
   let hasFullMatch = false
   let maxMatchingParts = 0
 
   for (let position = 0; position < entry.models.length; position += 1) {
     const { model, text } = entry.models[position]
-    const fullScore = bestModelTextScore(text, full.variants)
-    if (fullScore > bestFullScore) bestFullScore = fullScore
+    const fullScore = hasFullModelHit ? bestModelTextScore(text, full.variants) : 0
 
     let matchingParts = 0
     let partScoreSum = 0
 
     if (singlePartMatchesFull) {
       if (fullScore > 0) {
-        if (fullScore > bestPartScores[0]) bestPartScores[0] = fullScore
         matchingParts = 1
         partScoreSum = fullScore
       }
     } else {
       for (let partIndex = 0; partIndex < partCount; partIndex += 1) {
+        if (!modelPartHits[partIndex]) {
+          continue
+        }
         const partScore = bestModelTextScore(text, queryParts[partIndex].variants)
         if (partScore > 0) {
-          if (partScore > bestPartScores[partIndex]) bestPartScores[partIndex] = partScore
           matchingParts += 1
           partScoreSum += partScore
         }
@@ -346,8 +537,12 @@ function evaluateProviderModels(
     }
 
     if (fullScore > 0 || matchingParts > 0) {
-      if (fullScore > 0) hasFullMatch = true
-      if (matchingParts > maxMatchingParts) maxMatchingParts = matchingParts
+      if (fullScore > 0) {
+        hasFullMatch = true
+      }
+      if (matchingParts > maxMatchingParts) {
+        maxMatchingParts = matchingParts
+      }
       matches.push({
         model,
         position,
@@ -359,8 +554,6 @@ function evaluateProviderModels(
   }
 
   return {
-    bestFullScore,
-    bestPartScores,
     matches,
     hasFullMatch,
     maxMatchingParts,
@@ -368,7 +561,9 @@ function evaluateProviderModels(
 }
 
 function rankScoredModels(evaluation: ProviderModelEvaluation): readonly ProviderModel[] {
-  if (evaluation.matches.length === 0) return []
+  if (evaluation.matches.length === 0) {
+    return []
+  }
   const relevantMatches = evaluation.hasFullMatch
     ? evaluation.matches.filter(({ fullScore }) => fullScore > 0)
     : evaluation.matches.filter(({ matchingParts }) => matchingParts === evaluation.maxMatchingParts)
@@ -381,23 +576,58 @@ function rankScoredModels(evaluation: ProviderModelEvaluation): readonly Provide
 export function createProviderSearchIndex(
   providers: readonly ProviderDefinition[],
   language: ProviderSearchLocale = 'zh-CN',
+  options?: ProviderSearchIndexOptions,
 ): ProviderSearchIndex {
+  const includeModels = options?.includeModels !== false
+  const textCache = new Map<string, IndexedText | null>()
+
   return providers.map((provider, position) => {
     const bundle = getProviderSearchAliasBundle(provider)
+    const providerText = uniqueTexts([provider.name, provider.id], textCache)
+    const aliasText = uniqueAliasTexts(bundle.provider, undefined, textCache)
+    const localizedAliasText = uniqueAliasTexts(bundle.provider, language, textCache)
+    const aliasBlob = buildBlobPair(aliasText)
+    const localizedAliasBlob = buildBlobPair(localizedAliasText)
+
+    let familyText: readonly IndexedText[] = []
+    let localizedFamilyText: readonly IndexedText[] = []
+    let familyBlob = EMPTY_BLOB_PAIR
+    let localizedFamilyBlob = EMPTY_BLOB_PAIR
+    let models: IndexedModel[] = []
+    let modelsBlob = EMPTY_BLOB_PAIR
+
+    if (includeModels) {
+      familyText = uniqueAliasTexts(bundle.family, undefined, textCache)
+      localizedFamilyText = uniqueAliasTexts(bundle.family, language, textCache)
+      familyBlob = buildBlobPair(familyText)
+      localizedFamilyBlob = buildBlobPair(localizedFamilyText)
+
+      const rawModels = provider.models ?? []
+      models = []
+      for (let index = 0; index < rawModels.length; index += 1) {
+        const model = rawModels[index]
+        const text = memoizedIndexText(`${model.id} ${model.name}`, textCache)
+        if (text) {
+          models.push({ model, text })
+        }
+      }
+      modelsBlob = buildModelBlobPair(models)
+    }
+
     return {
       provider,
       position,
-      providerText: uniqueTexts([provider.name, provider.id]),
-      aliasText: uniqueAliasTexts(bundle.provider),
-      localizedAliasText: uniqueAliasTexts(bundle.provider, language),
-      familyText: uniqueAliasTexts(bundle.family),
-      localizedFamilyText: uniqueAliasTexts(bundle.family, language),
-      models: (provider.models ?? [])
-        .map((model) => {
-          const text = indexText(`${model.id} ${model.name}`)
-          return text ? { model, text } : null
-        })
-        .filter((entry): entry is IndexedModel => entry !== null),
+      providerText,
+      aliasText,
+      localizedAliasText,
+      familyText,
+      localizedFamilyText,
+      aliasBlob,
+      localizedAliasBlob,
+      familyBlob,
+      localizedFamilyBlob,
+      modelsBlob,
+      models,
       relevanceBoost: bundle.relevanceBoost,
       language,
     }
@@ -416,8 +646,6 @@ export interface ProviderSearchOptions {
   readonly scope?: ProviderSearchScope
 }
 
-const NO_FIELD_SCORE: { score: number; field: IndexedText | null } = { score: 0, field: null }
-
 export function searchProviderIndex(
   index: ProviderSearchIndex,
   rawQuery: string,
@@ -435,69 +663,121 @@ export function searchProviderIndex(
   }
 
   const { full, parts } = createQueryParts(queryValue)
+  const singlePartMatchesFull = parts.length === 1 && parts[0].primary.normalized === full.primary.normalized
+  const modelPartHits = new Array<boolean>(parts.length)
   const results: Array<ProviderSearchResult & { position: number }> = []
 
   for (const entry of index) {
-    const directFull = bestTextScore(entry.providerText, full.variants, TEXT_WEIGHTS, { allowCompactSubstring: true })
-    const aliasFull = localizedScore(entry.aliasText, entry.localizedAliasText, full.variants, ALIAS_WEIGHTS)
-    const familyFull = includeModelMatches
-      ? localizedScore(entry.familyText, entry.localizedFamilyText, full.variants, FAMILY_WEIGHTS)
-      : NO_FIELD_SCORE
-    const modelEvaluation = includeModelMatches && entry.models.length > 0
-      ? evaluateProviderModels(entry, full, parts)
-      : null
-    const modelFullScore = modelEvaluation ? modelEvaluation.bestFullScore : 0
     let tokenScore = 0
     let bestKind: ProviderSearchMatchKind | null = null
     let bestKindScore = 0
     let allPartsMatch = true
     let providerMatchedParts = 0
+    let anyModelPartMatched = false
+    let firstPartDirect = 0
+    let firstPartAlias = 0
+    let firstPartFamily = 0
+    let firstPartModel = 0
 
     for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
       const part = parts[partIndex]
       const direct = bestTextScore(entry.providerText, part.variants, TEXT_WEIGHTS, { allowCompactSubstring: true })
-      const alias = localizedScore(entry.aliasText, entry.localizedAliasText, part.variants, ALIAS_WEIGHTS)
+      const alias = localizedBlobScore(entry.aliasBlob, entry.localizedAliasBlob, part.preparedVariants, ALIAS_WEIGHTS)
       const family = includeModelMatches
-        ? localizedScore(entry.familyText, entry.localizedFamilyText, part.variants, FAMILY_WEIGHTS)
-        : NO_FIELD_SCORE
-      const modelPartScore = modelEvaluation ? modelEvaluation.bestPartScores[partIndex] : 0
-      const partScore = Math.max(direct.score, alias.score, family.score, modelPartScore)
+        ? localizedBlobScore(entry.familyBlob, entry.localizedFamilyBlob, part.preparedVariants, FAMILY_WEIGHTS)
+        : 0
+      const modelPartScore = includeModelMatches
+        ? blobScore(entry.modelsBlob, part.preparedVariants, MODEL_WEIGHTS)
+        : 0
+      const partScore = Math.max(direct, alias, family, modelPartScore)
       if (!partScore) {
         allPartsMatch = false
         break
       }
+      if (partIndex === 0) {
+        firstPartDirect = direct
+        firstPartAlias = alias
+        firstPartFamily = family
+        firstPartModel = modelPartScore
+      }
+      if (modelPartScore > 0) {
+        modelPartHits[partIndex] = true
+        anyModelPartMatched = true
+      } else {
+        modelPartHits[partIndex] = false
+      }
       tokenScore += partScore
-      if (direct.score > 0 || alias.score > 0) providerMatchedParts += 1
-      if (direct.score >= bestKindScore) {
+      if (direct > 0 || alias > 0) {
+        providerMatchedParts += 1
+      }
+      if (direct >= bestKindScore) {
         bestKind = 'provider'
-        bestKindScore = direct.score
+        bestKindScore = direct
       }
-      if (alias.score > bestKindScore) {
+      if (alias > bestKindScore) {
         bestKind = 'alias'
-        bestKindScore = alias.score
+        bestKindScore = alias
       }
-      if (family.score > bestKindScore) {
+      if (family > bestKindScore) {
         bestKind = 'alias'
-        bestKindScore = family.score
+        bestKindScore = family
       }
       if (modelPartScore > bestKindScore) {
         bestKind = 'model'
         bestKindScore = modelPartScore
       }
     }
-    if (!allPartsMatch) continue
+    if (!allPartsMatch) {
+      continue
+    }
 
-    const strongestFull = Math.max(directFull.score, aliasFull.score, familyFull.score, modelFullScore)
-    if (!strongestFull && !tokenScore) continue
-    if (directFull.score >= aliasFull.score && directFull.score >= familyFull.score && directFull.score >= modelFullScore && directFull.score > 0) bestKind = 'provider'
-    else if (aliasFull.score >= familyFull.score && aliasFull.score >= modelFullScore && aliasFull.score > 0) bestKind = 'alias'
-    else if (familyFull.score >= modelFullScore && familyFull.score > 0) bestKind = 'alias'
-    else if (modelFullScore > 0) bestKind = 'model'
+    const directFull = singlePartMatchesFull
+      ? firstPartDirect
+      : bestTextScore(entry.providerText, full.variants, TEXT_WEIGHTS, { allowCompactSubstring: true })
+    const aliasFull = singlePartMatchesFull
+      ? firstPartAlias
+      : localizedBlobScore(entry.aliasBlob, entry.localizedAliasBlob, full.preparedVariants, ALIAS_WEIGHTS)
+    let familyFull = 0
+    let modelFullScore = 0
+    if (includeModelMatches) {
+      familyFull = singlePartMatchesFull
+        ? firstPartFamily
+        : localizedBlobScore(entry.familyBlob, entry.localizedFamilyBlob, full.preparedVariants, FAMILY_WEIGHTS)
+      modelFullScore = singlePartMatchesFull
+        ? firstPartModel
+        : blobScore(entry.modelsBlob, full.preparedVariants, MODEL_WEIGHTS)
+    }
 
-    const hasDirectProviderMatch = directFull.score > 0 || aliasFull.score > 0 || providerMatchedParts > 0
+    const strongestFull = Math.max(directFull, aliasFull, familyFull, modelFullScore)
+    if (!strongestFull && !tokenScore) {
+      continue
+    }
+    if (directFull >= aliasFull && directFull >= familyFull && directFull >= modelFullScore && directFull > 0) {
+      bestKind = 'provider'
+    } else if (aliasFull >= familyFull && aliasFull >= modelFullScore && aliasFull > 0) {
+      bestKind = 'alias'
+    } else if (familyFull >= modelFullScore && familyFull > 0) {
+      bestKind = 'alias'
+    } else if (modelFullScore > 0) {
+      bestKind = 'model'
+    }
+
+    const hasDirectProviderMatch = directFull > 0 || aliasFull > 0 || providerMatchedParts > 0
     const providerCoverageBonus = providerMatchedParts === parts.length
       ? providerMatchedParts * 45
       : 0
+
+    let matchedModels: readonly ProviderModel[] = []
+    if (includeModelMatches && entry.models.length > 0 && (modelFullScore > 0 || anyModelPartMatched)) {
+      const modelEvaluation = evaluateProviderModels(
+        entry,
+        full,
+        parts,
+        modelFullScore > 0,
+        modelPartHits,
+      )
+      matchedModels = rankScoredModels(modelEvaluation)
+    }
 
     results.push({
       provider: entry.provider,
@@ -506,7 +786,7 @@ export function searchProviderIndex(
         + providerCoverageBonus
         + (hasDirectProviderMatch ? entry.relevanceBoost : 0),
       matchKind: bestKind,
-      matchedModels: modelEvaluation ? rankScoredModels(modelEvaluation) : [],
+      matchedModels,
       position: entry.position,
     })
   }
@@ -522,7 +802,8 @@ export function searchProviders(
   language: ProviderSearchLocale = 'zh-CN',
   options?: ProviderSearchOptions,
 ): ProviderSearchResult[] {
-  return searchProviderIndex(createProviderSearchIndex(providers, language), query, options)
+  const includeModels = options?.scope === 'provider-names-and-models'
+  return searchProviderIndex(createProviderSearchIndex(providers, language, { includeModels }), query, options)
 }
 
 export function normalizeProviderSearchQuery(query: string): string {
