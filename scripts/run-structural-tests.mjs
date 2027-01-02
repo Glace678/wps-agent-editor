@@ -100,6 +100,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-features-roundtrip.ts',
   'test-excel-fill-regressions.mjs',
   'test-excel-font-picker-search-pin.mjs',
+  'test-excel-format-ct-and-zero-decimal.ts',
   'test-excel-format-picker-width.mjs',
   'test-excel-formula-cycles-and-volatile.ts',
   'test-excel-formula-errors.ts',
