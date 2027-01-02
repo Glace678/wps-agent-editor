@@ -14,7 +14,11 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createWordDirtyState, fingerprintWordDoc } from '../src/lightweight-office/editors/word-dirty-state'
+import {
+  createWordDirtyState,
+  fingerprintWordDoc,
+  isExternalCommentMutationEvent,
+} from '../src/lightweight-office/editors/word-dirty-state'
 import { hasUnreportedDraft, registerDocumentDirtyProbe } from '../src/stores/editor.store'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -454,6 +458,7 @@ test('WordEditor wires WordDirtyState, dirty probe, epoch-guarded save, and relo
   assert.match(wordEditorSrc, /dirtyStateRef\.current\.recordTransaction\(/)
   assert.match(wordEditorSrc, /dirtyStateRef\.current\.consumeEditorUpdate\(/)
   assert.match(wordEditorSrc, /dirtyStateRef\.current\.recordExternalMutation\(/)
+  assert.match(wordEditorSrc, /isExternalCommentMutationEvent\(commentEvent\)/)
   assert.match(wordEditorSrc, /dirtyStateRef\.current\.reset\(\)/)
   assert.match(wordEditorSrc, /onDirtyRef\.current\(\)/)
   assert.match(wordEditorSrc, /onDirtyChangeRef\.current\?\.\(false\)/)
@@ -664,6 +669,117 @@ test('incremental WeakMap fingerprint outperforms uncached full-tree hashing on 
     incrementalMs < uncachedMs * 0.5,
     `Expected incremental 20-edit time (${incrementalMs.toFixed(2)}ms) to be < 50% of uncached full-tree time (${uncachedMs.toFixed(2)}ms)`,
   )
+})
+
+test('isExternalCommentMutationEvent ignores trackedChange mirror bubbles and keeps real comments/replies', () => {
+  // Non-mutating or malformed events are ignored
+  assert.equal(isExternalCommentMutationEvent(undefined), false)
+  assert.equal(isExternalCommentMutationEvent(null), false)
+  assert.equal(isExternalCommentMutationEvent({}), false)
+  assert.equal(isExternalCommentMutationEvent({ type: 'pending' }), false)
+  assert.equal(isExternalCommentMutationEvent({ type: 'ready' }), false)
+  assert.equal(isExternalCommentMutationEvent({ type: 'active' }), false)
+
+  // Tracked-change mirror bubble events (including debounced update) are ignored
+  for (const type of ['add', 'new', 'update', 'deleted', 'resolved', 'change-accepted', 'change-rejected']) {
+    assert.equal(
+      isExternalCommentMutationEvent({
+        type,
+        comment: { trackedChange: true, trackedChangeType: 'trackInsert' },
+      }),
+      false,
+      `trackedChange: true mirror event (${type}) must be ignored`,
+    )
+  }
+
+  // trackedChangeType without independent reply parent IDs is also treated as a mirror bubble
+  assert.equal(
+    isExternalCommentMutationEvent({
+      type: 'update',
+      comment: { trackedChangeType: 'trackDelete' },
+    }),
+    false,
+  )
+
+  // Independent text replies on tracked-change bubbles still trigger external mutation
+  assert.equal(
+    isExternalCommentMutationEvent({
+      type: 'add',
+      comment: {
+        trackedChange: false,
+        parentCommentId: 'tc-101',
+      },
+    }),
+    true,
+  )
+  assert.equal(
+    isExternalCommentMutationEvent({
+      type: 'add',
+      comment: {
+        trackedChange: false,
+        trackedChangeType: 'trackInsert',
+        trackedChangeParentId: 'tc-101',
+      },
+    }),
+    true,
+  )
+
+  // Standalone comment add/new/update/deleted/resolved events still trigger external mutation
+  for (const type of ['add', 'new', 'update', 'deleted', 'resolved']) {
+    assert.equal(
+      isExternalCommentMutationEvent({
+        type,
+        comment: { trackedChange: false, trackedChangeType: null },
+      }),
+      true,
+      `standalone comment event (${type}) must trigger recordExternalMutation`,
+    )
+  }
+  assert.equal(isExternalCommentMutationEvent({ type: 'deleted' }), true)
+})
+
+test('fingerprintWordDoc ignores SuperDoc non-semantic sdBlockRev and inherited-only runProperties on undo', () => {
+  const makeRunDoc = (sdBlockRev: number, runAttrs: Record<string, unknown>) => ({
+    type: { name: 'doc' },
+    childCount: 1,
+    child: () => ({
+      type: { name: 'paragraph' },
+      attrs: { paraId: '00000001', sdBlockRev },
+      childCount: 1,
+      child: () => ({
+        type: { name: 'run' },
+        attrs: runAttrs,
+        childCount: 1,
+        child: () => ({ type: { name: 'text' }, text: 'Original' }),
+      }),
+    }),
+  })
+
+  const baseline = fingerprintWordDoc(
+    makeRunDoc(0, {
+      runProperties: { fontSize: 22, fontSizeCs: 22 },
+      runPropertiesInlineKeys: [],
+      runPropertiesOverrideKeys: null,
+    }),
+  )
+  const afterUndo = fingerprintWordDoc(
+    makeRunDoc(1, {
+      runProperties: null,
+      runPropertiesInlineKeys: [],
+      runPropertiesOverrideKeys: null,
+    }),
+  )
+  const withInlineRunProp = fingerprintWordDoc(
+    makeRunDoc(1, {
+      runProperties: { bold: true },
+      runPropertiesInlineKeys: ['bold'],
+      runPropertiesOverrideKeys: null,
+    }),
+  )
+
+  assert.ok(baseline && afterUndo && withInlineRunProp)
+  assert.equal(afterUndo, baseline)
+  assert.notEqual(withInlineRunProp, baseline)
 })
 
 if (process.exitCode) {

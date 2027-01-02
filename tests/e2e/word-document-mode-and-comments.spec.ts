@@ -1208,3 +1208,120 @@ test('Word Modern Comments preserve w:id, initials, paraId, durableId, zero w: n
   expect(errors).toEqual([])
 })
 
+test('Suggesting mode trackedChange mirror bubbles do not stick dirty dot after Ctrl+Z or fast Ctrl+S, while standalone comment add/resolve still marks dirty', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(120_000))
+  const errors: Error[] = []
+  page.on('pageerror', (error) => errors.push(error))
+
+  const initialDocx = await createMinimalPagedDocx(2)
+  const store = await installWordSaveRoundTripMock(page, initialDocx)
+
+  await page.goto('/')
+  await waitForWordReady(page)
+
+  // Switch documentMode to Suggesting (2nd option: Editing, Suggesting, Viewing)
+  const modeButton = page.locator('.superdoc-toolbar .sd-toolbar-item--doc-mode').first()
+  await modeButton.click()
+  const modeOptions = page.locator('[data-item="btn-documentMode-option"]')
+  await expect(modeOptions).toHaveCount(3)
+  await modeOptions.nth(1).click()
+  await expect(page.locator('.word-editor-panel')).toHaveAttribute('data-word-document-mode', 'suggesting')
+  await expect(modeOptions).toHaveCount(0)
+
+  // 1. Type in Suggesting mode, then Ctrl+Z back to baseline -> dirty dot must clear and stay clean past 1000ms debounce
+  await clickFirstWordParagraph(page)
+  await page.keyboard.type('Z', { delay: 10 })
+  await expectDirtyDot(page, true)
+  await page.keyboard.press('Control+z')
+  await expectDirtyDot(page, false)
+  await page.waitForTimeout(1500)
+  await expectDirtyDot(page, false)
+
+  // 2. Type in Suggesting mode, Ctrl+S within 150ms, wait 1500ms -> delayed mirror bubble must NOT re-dirty document
+  await page.keyboard.type('FAST_SAVE_OK ', { delay: 5 })
+  await expectDirtyDot(page, true)
+  await page.waitForTimeout(100)
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(1)
+  await expectDirtyDot(page, false)
+  await page.waitForTimeout(1500)
+  await expectDirtyDot(page, false)
+
+  const suggestCleanScreenshotPath = process.env.WAE_SUGGESTING_DIRTY_SCREENSHOT_PATH
+  if (suggestCleanScreenshotPath) {
+    await page.screenshot({ path: suggestCleanScreenshotPath })
+  }
+
+  // 3. Standalone comment add -> dirty dot = 1 -> Ctrl+S -> dirty dot = 0 -> resolve -> dirty dot = 1 -> Ctrl+S -> dirty dot = 0
+  await selectFirstWordText(page)
+  const addCommentBtn = page.locator('.superdoc-toolbar [data-item="btn-addComment"]').first()
+  await expect(addCommentBtn).toBeVisible()
+  await addCommentBtn.click()
+
+  const commentSidebar = page.locator('.superdoc__right-sidebar, .superdoc__compact-comment-popover').first()
+  await expect(commentSidebar).toBeVisible()
+  const commentInput = commentSidebar.locator('.ProseMirror, textarea, [contenteditable="true"]').first()
+  await expect(commentInput).toBeVisible()
+  await commentInput.click()
+  const commentBody = 'Standalone review comment for dirty check.'
+  await page.keyboard.type(commentBody, { delay: 12 })
+
+  const submitBtn = commentSidebar.locator('button[data-test="comment-submit"], button.primary, button[type="submit"], button').filter({
+    hasText: /Comment|Post|Submit|Add|Save|评论|批注|发布|提交|保存/i,
+  }).first()
+  if (await submitBtn.count()) {
+    await submitBtn.click()
+  } else {
+    await page.keyboard.press('Control+Enter')
+  }
+
+  await expect.poll(async () => {
+    return page.evaluate(() => {
+      const superdocEl = document.querySelector('.superdoc') as (HTMLElement & {
+        __vueParentComponent?: { proxy?: { $superdoc?: { commentsStore?: { commentsList?: Array<{ commentText?: string }> } } } }
+      }) | null
+      const list = superdocEl?.__vueParentComponent?.proxy?.$superdoc?.commentsStore?.commentsList ?? []
+      return list.map((c) => c.commentText ?? '').join('\n')
+    })
+  }).toContain(commentBody)
+  await expectDirtyDot(page, true)
+
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(2)
+  await expectDirtyDot(page, false)
+
+  // Resolve standalone comment via SuperDoc commentsStore API -> must mark dirty again
+  await page.evaluate((targetText) => {
+    const superdocEl = document.querySelector('.superdoc') as (HTMLElement & {
+      __vueParentComponent?: {
+        proxy?: {
+          $superdoc?: {
+            commentsStore?: {
+              commentsList?: Array<{
+                commentText?: string
+                trackedChange?: boolean
+                resolveComment?: (params: { superdoc: unknown; name: string; email: string }) => void
+              }>
+            }
+          }
+        }
+      }
+    }) | null
+    const superdoc = superdocEl?.__vueParentComponent?.proxy?.$superdoc
+    const target = superdoc?.commentsStore?.commentsList?.find(
+      (c) => !c.trackedChange && (c.commentText ?? '').includes(targetText),
+    )
+    if (target && typeof target.resolveComment === 'function') {
+      target.resolveComment({ superdoc, name: 'Reviewer', email: 'reviewer@example.com' })
+    }
+  }, commentBody)
+
+  await expectDirtyDot(page, true)
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(3)
+  await expectDirtyDot(page, false)
+
+  expect(errors).toEqual([])
+})
+
+
