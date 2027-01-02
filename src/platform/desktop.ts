@@ -372,17 +372,26 @@ const files: FilesApi = {
     )
     return values.map((value) => grantedPath(value, 'files.selectAttachments'))
   },
-  async selectSaveFile(defaultName, filters) {
+  async selectSaveFile(defaultName, filters, options) {
     const hasFilters = Boolean(filters && filters.length > 0)
+    const strictFilters = Boolean(options?.strictFilters)
     const value = await invokeDesktop<unknown>(
       DESKTOP_COMMANDS.files.selectSaveFile,
-      defaultName && hasFilters
-        ? { defaultName, filters }
-        : defaultName
-          ? { defaultName }
-          : hasFilters
-            ? { filters }
-            : undefined,
+      strictFilters
+        ? defaultName && hasFilters
+          ? { defaultName, filters, strictFilters: true }
+          : defaultName
+            ? { defaultName, strictFilters: true }
+            : hasFilters
+              ? { filters, strictFilters: true }
+              : { strictFilters: true }
+        : defaultName && hasFilters
+          ? { defaultName, filters }
+          : defaultName
+            ? { defaultName }
+            : hasFilters
+              ? { filters }
+              : undefined,
     )
     return optionalGrantedPath(value, 'files.selectSaveFile', 'document')
   },

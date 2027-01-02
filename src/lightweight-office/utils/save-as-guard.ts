@@ -1,11 +1,15 @@
 import { isSamePath } from '@/lib/path'
 import { t } from '@/lib/i18n/translate'
+import type { TranslationParams } from '@/lib/i18n/types'
 import { desktopApi } from '@/platform'
 import { alertDialog } from '@/platform/dialogs'
 import { hasUnreportedDraft, useEditorStore } from '@/stores/editor.store'
+import type { SaveFileFilter, SelectSaveFileOptions } from '@/types/desktop-api'
 import { getDocKind } from './file-io'
 
-export type SaveAsGuardErrorKey = 'appShell.saveAsDirtyTabBlocked'
+export type SaveAsGuardErrorKey =
+  | 'appShell.saveAsDirtyTabBlocked'
+  | 'appShell.saveAsUnsupportedExtension'
 
 export interface OpenDocumentTabState {
   id: string
@@ -18,12 +22,23 @@ export interface SaveAsMergeTabItem extends OpenDocumentTabState {
   kind: 'word' | 'excel' | 'slide' | 'pdf' | 'text' | 'code' | 'unknown'
 }
 
+export interface CanSaveAsToPathOptions {
+  allowedExtensions?: readonly string[]
+}
+
 export type SaveAsPathCheckResult =
   | { allowed: true }
   | {
       allowed: false
+      reason: 'unsupported-extension'
+      errorKey: 'appShell.saveAsUnsupportedExtension'
+      extension: string
+      allowedExtensions: readonly string[]
+    }
+  | {
+      allowed: false
       reason: 'dirty-open-tab'
-      errorKey: SaveAsGuardErrorKey
+      errorKey: 'appShell.saveAsDirtyTabBlocked'
       tabId: string
       tabPath: string
     }
@@ -39,54 +54,89 @@ export function registerOpenTabsProvider(provider: OpenTabsProvider): () => void
   }
 }
 
+function normalizeAllowedExtensions(allowedExtensions?: readonly string[]): string[] {
+  if (!allowedExtensions || allowedExtensions.length === 0) return []
+  const normalized: string[] = []
+  for (const raw of allowedExtensions) {
+    const cleaned = raw.trim().replace(/^\.+/, '').toLowerCase()
+    if (cleaned && !normalized.includes(cleaned)) {
+      normalized.push(cleaned)
+    }
+  }
+  return normalized
+}
+
+function extractTargetExtension(targetPath: string): string {
+  const fileName = targetPath.trim().split(/[/\\]/).pop() ?? ''
+  const dotIndex = fileName.lastIndexOf('.')
+  if (dotIndex <= 0 || dotIndex === fileName.length - 1) {
+    return ''
+  }
+  return fileName.slice(dotIndex + 1).toLowerCase()
+}
+
 /**
  * Check whether a Save As operation may overwrite `targetPath` without
- * silently discarding unsaved edits in another open tab of the current window.
+ * silently discarding unsaved edits in another open tab of the current window
+ * or writing a serialized format to an unsupported file extension.
  */
 export function canSaveAsToPath(
   targetPath: string,
   sourcePath?: string | null,
+  options?: CanSaveAsToPathOptions,
 ): SaveAsPathCheckResult {
   const effectiveSource = sourcePath === undefined
     ? useEditorStore.getState().currentFile
     : sourcePath
+  const isSameAsSource = Boolean(effectiveSource && isSamePath(targetPath, effectiveSource))
 
-  if (effectiveSource && isSamePath(targetPath, effectiveSource)) {
-    return { allowed: true }
-  }
-
-  if (openTabsProviders.size > 0) {
-    for (const provider of openTabsProviders) {
-      const existingTargetTab = provider().find(
-        (tab) => isSamePath(tab.path, targetPath)
-          && (!effectiveSource || !isSamePath(tab.path, effectiveSource)),
-      )
-      if (existingTargetTab && (existingTargetTab.dirty || hasUnreportedDraft(existingTargetTab.path))) {
+  if (!isSameAsSource) {
+    if (openTabsProviders.size > 0) {
+      for (const provider of openTabsProviders) {
+        const existingTargetTab = provider().find(
+          (tab) => isSamePath(tab.path, targetPath)
+            && (!effectiveSource || !isSamePath(tab.path, effectiveSource)),
+        )
+        if (existingTargetTab && (existingTargetTab.dirty || hasUnreportedDraft(existingTargetTab.path))) {
+          return {
+            allowed: false,
+            reason: 'dirty-open-tab',
+            errorKey: 'appShell.saveAsDirtyTabBlocked',
+            tabId: existingTargetTab.id,
+            tabPath: existingTargetTab.path,
+          }
+        }
+      }
+    } else {
+      const { currentFile, isDirty } = useEditorStore.getState()
+      if (
+        currentFile
+        && isSamePath(currentFile, targetPath)
+        && (!effectiveSource || !isSamePath(currentFile, effectiveSource))
+        && (isDirty || hasUnreportedDraft(currentFile))
+      ) {
         return {
           allowed: false,
           reason: 'dirty-open-tab',
           errorKey: 'appShell.saveAsDirtyTabBlocked',
-          tabId: existingTargetTab.id,
-          tabPath: existingTargetTab.path,
+          tabId: currentFile,
+          tabPath: currentFile,
         }
       }
     }
-    return { allowed: true }
   }
 
-  const { currentFile, isDirty } = useEditorStore.getState()
-  if (
-    currentFile
-    && isSamePath(currentFile, targetPath)
-    && (!effectiveSource || !isSamePath(currentFile, effectiveSource))
-    && (isDirty || hasUnreportedDraft(currentFile))
-  ) {
-    return {
-      allowed: false,
-      reason: 'dirty-open-tab',
-      errorKey: 'appShell.saveAsDirtyTabBlocked',
-      tabId: currentFile,
-      tabPath: currentFile,
+  const normalizedAllowed = normalizeAllowedExtensions(options?.allowedExtensions)
+  if (normalizedAllowed.length > 0) {
+    const targetExtension = extractTargetExtension(targetPath)
+    if (!targetExtension || !normalizedAllowed.includes(targetExtension)) {
+      return {
+        allowed: false,
+        reason: 'unsupported-extension',
+        errorKey: 'appShell.saveAsUnsupportedExtension',
+        extension: targetExtension,
+        allowedExtensions: normalizedAllowed,
+      }
     }
   }
 
@@ -98,15 +148,23 @@ function defaultNotify(message: string): void {
 }
 
 export interface SelectGuardedSaveAsPathOptions {
-  selectSaveFile?: (defaultName?: string) => Promise<{ path: string } | null>
+  allowedExtensions?: readonly string[]
+  filters?: SaveFileFilter[]
+  strictFilters?: boolean
+  selectSaveFile?: (
+    defaultName?: string,
+    filters?: SaveFileFilter[],
+    options?: SelectSaveFileOptions,
+  ) => Promise<{ path: string } | null>
   wrapSelectPromise?: (promise: Promise<{ path: string } | null>) => Promise<{ path: string } | null>
   notify?: (message: string) => void
-  translate?: (key: SaveAsGuardErrorKey) => string
+  translate?: (key: SaveAsGuardErrorKey, params?: TranslationParams) => string
 }
 
 /**
  * Prompt the user for a Save As target path and guard against overwriting
- * another open tab in the same window that has unsaved changes.
+ * another open tab in the same window that has unsaved changes or saving
+ * into an unsupported file extension.
  *
  * Returns `null` if the user cancelled or if the target is blocked (after
  * showing a localized error message), so callers skip any disk writes.
@@ -116,17 +174,43 @@ export async function selectGuardedSaveAsPath(
   sourcePath: string | null,
   options?: SelectGuardedSaveAsPathOptions,
 ): Promise<string | null> {
-  const selectFile = options?.selectSaveFile ?? ((name?: string) => desktopApi.files.selectSaveFile(name))
-  const selectPromise = selectFile(defaultName)
+  const normalizedAllowed = normalizeAllowedExtensions(options?.allowedExtensions)
+  const strictFilters = options?.strictFilters ?? normalizedAllowed.length > 0
+  const selectOptions: SelectSaveFileOptions | undefined = strictFilters
+    ? { strictFilters: true }
+    : undefined
+  const selectFile = options?.selectSaveFile
+    ?? ((
+      name?: string,
+      filters?: SaveFileFilter[],
+      saveOptions?: SelectSaveFileOptions,
+    ) => (
+      filters !== undefined || saveOptions !== undefined
+        ? desktopApi.files.selectSaveFile(name, filters, saveOptions)
+        : desktopApi.files.selectSaveFile(name)
+    ))
+  const selectPromise = options?.filters !== undefined || selectOptions !== undefined
+    ? selectFile(defaultName, options?.filters, selectOptions)
+    : selectFile(defaultName)
   const selected = await (options?.wrapSelectPromise ? options.wrapSelectPromise(selectPromise) : selectPromise)
   const targetPath = selected?.path ?? null
   if (!targetPath) return null
 
-  const check = canSaveAsToPath(targetPath, sourcePath)
+  const check = canSaveAsToPath(
+    targetPath,
+    sourcePath,
+    normalizedAllowed.length > 0 ? { allowedExtensions: normalizedAllowed } : undefined,
+  )
   if (!check.allowed) {
-    const translate = options?.translate ?? ((key: SaveAsGuardErrorKey) => t(key))
+    const translate = options?.translate
+      ?? ((key: SaveAsGuardErrorKey, params?: TranslationParams) => t(key, params))
     const notify = options?.notify ?? defaultNotify
-    notify(translate(check.errorKey))
+    if (check.reason === 'unsupported-extension') {
+      const formats = check.allowedExtensions.map((ext) => `.${ext}`).join(' / ')
+      notify(translate(check.errorKey, { formats }))
+    } else {
+      notify(translate(check.errorKey))
+    }
     return null
   }
 

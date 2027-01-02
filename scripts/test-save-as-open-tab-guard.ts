@@ -91,7 +91,8 @@ async function run(): Promise<void> {
     try {
       const check = canSaveAsToPath('c:/work/docb.docx', 'C:\\Work\\DocA.docx')
       assert.equal(check.allowed, false)
-      assert.equal(check.allowed ? null : check.tabId, 'tab-b')
+      assert.equal(check.reason, 'dirty-open-tab')
+      assert.equal(check.tabId, 'tab-b')
 
       // Saving tab A onto itself (different slash/case variant) is allowed.
       const selfCheck = canSaveAsToPath('c:/work/doca.docx', 'C:\\Work\\DocA.docx')
@@ -183,7 +184,129 @@ async function run(): Promise<void> {
     assert.equal(transition.tabs[0]?.dirty, false)
   })
 
-  // 6. Structural verification: all 6 editors route Save As through selectGuardedSaveAsPath with no unguarded selectSaveFile calls.
+  // 6. Legacy Office/ODF extensions are blocked even when targeting sourcePath itself, while modern extensions pass.
+  await withPlatform('Linux x86_64', async () => {
+    const legacyCases: Array<{
+      sourcePath: string
+      sameTarget: string
+      otherTarget: string
+      allowedExtensions: readonly string[]
+      validTargets: readonly string[]
+      expectedExt: string
+    }> = [
+      {
+        sourcePath: '/tmp/wae-save-as/report.doc',
+        sameTarget: '/tmp/wae-save-as/report.doc',
+        otherTarget: '/tmp/wae-save-as/other.DOC',
+        allowedExtensions: ['.docx'],
+        validTargets: ['/tmp/wae-save-as/report.docx', '/tmp/wae-save-as/REPORT.DOCX'],
+        expectedExt: 'doc',
+      },
+      {
+        sourcePath: '/tmp/wae-save-as/notes.odt',
+        sameTarget: '/tmp/wae-save-as/notes.odt',
+        otherTarget: '/tmp/wae-save-as/copy.odt',
+        allowedExtensions: ['docx'],
+        validTargets: ['/tmp/wae-save-as/notes.docx'],
+        expectedExt: 'odt',
+      },
+      {
+        sourcePath: '/tmp/wae-save-as/budget.xls',
+        sameTarget: '/tmp/wae-save-as/budget.xls',
+        otherTarget: '/tmp/wae-save-as/copy.xls',
+        allowedExtensions: ['xlsx', 'csv'],
+        validTargets: ['/tmp/wae-save-as/budget.xlsx', '/tmp/wae-save-as/budget.csv'],
+        expectedExt: 'xls',
+      },
+      {
+        sourcePath: '/tmp/wae-save-as/sheet.ods',
+        sameTarget: '/tmp/wae-save-as/sheet.ods',
+        otherTarget: '/tmp/wae-save-as/copy.ods',
+        allowedExtensions: ['xlsx', 'csv'],
+        validTargets: ['/tmp/wae-save-as/sheet.xlsx', '/tmp/wae-save-as/sheet.CSV'],
+        expectedExt: 'ods',
+      },
+      {
+        sourcePath: '/tmp/wae-save-as/deck.ppt',
+        sameTarget: '/tmp/wae-save-as/deck.ppt',
+        otherTarget: '/tmp/wae-save-as/copy.ppt',
+        allowedExtensions: ['pptx'],
+        validTargets: ['/tmp/wae-save-as/deck.pptx'],
+        expectedExt: 'ppt',
+      },
+      {
+        sourcePath: '/tmp/wae-save-as/slides.odp',
+        sameTarget: '/tmp/wae-save-as/slides.odp',
+        otherTarget: '/tmp/wae-save-as/copy.odp',
+        allowedExtensions: ['pptx'],
+        validTargets: ['/tmp/wae-save-as/slides.pptx'],
+        expectedExt: 'odp',
+      },
+    ]
+
+    for (const testCase of legacyCases) {
+      for (const blockedTarget of [testCase.sameTarget, testCase.otherTarget]) {
+        const check = canSaveAsToPath(blockedTarget, testCase.sourcePath, {
+          allowedExtensions: testCase.allowedExtensions,
+        })
+        assert.equal(check.allowed, false, `${blockedTarget} must be blocked`)
+        assert.equal(check.reason, 'unsupported-extension')
+        assert.equal(check.errorKey, 'appShell.saveAsUnsupportedExtension')
+        assert.equal(check.extension, testCase.expectedExt)
+
+        const notifications: string[] = []
+        let writeCalls = 0
+        let capturedStrictFilters: boolean | undefined
+        const selected = await selectGuardedSaveAsPath('export', testCase.sourcePath, {
+          allowedExtensions: testCase.allowedExtensions,
+          selectSaveFile: async (_defaultName, _filters, selectOptions) => {
+            capturedStrictFilters = selectOptions?.strictFilters
+            return { path: blockedTarget }
+          },
+          notify: (message) => notifications.push(message),
+        })
+        assert.equal(selected, null, `${blockedTarget} must return null before write`)
+        if (selected) {
+          writeCalls += 1
+        }
+        assert.equal(writeCalls, 0, 'disk write callback must never run for blocked legacy extension')
+        assert.equal(capturedStrictFilters, true, 'allowedExtensions must enable strictFilters in save dialog')
+        assert.equal(notifications.length, 1, 'blocked extension must emit localized notification')
+        assert.ok(notifications[0] && notifications[0].length > 0)
+      }
+
+      for (const validTarget of testCase.validTargets) {
+        const check = canSaveAsToPath(validTarget, testCase.sourcePath, {
+          allowedExtensions: testCase.allowedExtensions,
+        })
+        assert.deepEqual(check, { allowed: true }, `${validTarget} must be allowed`)
+
+        const notifications: string[] = []
+        let writeCalls = 0
+        const selected = await selectGuardedSaveAsPath('export', testCase.sourcePath, {
+          allowedExtensions: testCase.allowedExtensions,
+          selectSaveFile: async () => ({ path: validTarget }),
+          notify: (message) => notifications.push(message),
+        })
+        assert.equal(selected, validTarget)
+        if (selected) {
+          writeCalls += 1
+        }
+        assert.equal(writeCalls, 1)
+        assert.deepEqual(notifications, [])
+      }
+    }
+
+    // Extensionless and dotfile targets are also rejected when allowedExtensions is specified.
+    const noExtCheck = canSaveAsToPath('/tmp/wae-save-as/report', '/tmp/wae-save-as/report.doc', {
+      allowedExtensions: ['docx'],
+    })
+    assert.equal(noExtCheck.allowed, false)
+    assert.equal(noExtCheck.reason, 'unsupported-extension')
+    assert.equal(noExtCheck.extension, '')
+  })
+
+  // 7. Structural verification: all 6 editors route Save As through selectGuardedSaveAsPath with no unguarded selectSaveFile calls.
   const editorFiles = [
     'src/lightweight-office/editors/WordEditor.tsx',
     'src/lightweight-office/editors/ExcelEditor.tsx',
@@ -203,6 +326,19 @@ async function run(): Promise<void> {
       content,
       /\bdesktopApi\.files\.selectSaveFile\s*\(/,
       `${relPath} must not bypass selectGuardedSaveAsPath with raw desktopApi.files.selectSaveFile`,
+    )
+  }
+
+  for (const relPath of [
+    'src/lightweight-office/editors/WordEditor.tsx',
+    'src/lightweight-office/editors/ExcelEditor.tsx',
+    'src/lightweight-office/editors/use-presentation-file-actions.ts',
+  ]) {
+    const content = fs.readFileSync(path.join(root, relPath), 'utf8')
+    assert.match(
+      content,
+      /\ballowedExtensions\s*:/,
+      `${relPath} must declare allowedExtensions when calling selectGuardedSaveAsPath`,
     )
   }
 

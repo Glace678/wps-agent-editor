@@ -145,6 +145,10 @@ export interface FileClipboardResult extends FileRevealResult {
   method?: 'file' | 'path'
 }
 
+export interface SelectSaveFileOptions {
+  strictFilters?: boolean
+}
+
 export interface FilesApi {
   list: (dirPath: string) => Promise<GrantedFileEntry[]>
   open: (filePath: string) => Promise<OpenedFile>
@@ -157,7 +161,11 @@ export interface FilesApi {
   selectFolder: () => Promise<GrantedPath | null>
   selectFile: (kind?: FileDialogKind) => Promise<GrantedPath | null>
   selectAttachments: () => Promise<GrantedPath[]>
-  selectSaveFile: (defaultName?: string, filters?: SaveFileFilter[]) => Promise<GrantedPath | null>
+  selectSaveFile: (
+    defaultName?: string,
+    filters?: SaveFileFilter[],
+    options?: SelectSaveFileOptions,
+  ) => Promise<GrantedPath | null>
   stat: (filePath: string) => Promise<FileStatInfo>
   rename: (filePath: string, newName: string) => Promise<FileMutationResult>
   delete: (filePath: string) => Promise<FileMutationResult>
