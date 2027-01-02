@@ -162,68 +162,45 @@ export function parseSmokeArgs(argv, { platform = process.platform, env = proces
       flagValue = token.slice(eqIndex + 1)
     }
 
-    if (flagName === '--scenario') {
-      const value = flagValue !== null ? flagValue : consumeFlagValue(argv, i, flagName)
-      if (flagValue === null) {
-        i += 1
+    const readFlagValue = () => {
+      if (flagValue !== null) {
+        return flagValue
       }
-      options.scenario = value.trim()
-      continue
-    }
-    if (flagName === '--binary') {
-      const value = flagValue !== null ? flagValue : consumeFlagValue(argv, i, flagName)
-      if (flagValue === null) {
-        i += 1
-      }
-      options.binary = value.trim()
-      continue
-    }
-    if (flagName === '--profile') {
-      const value = flagValue !== null ? flagValue : consumeFlagValue(argv, i, flagName)
-      if (flagValue === null) {
-        i += 1
-      }
-      const normalized = value.trim()
-      if (!VALID_PROFILES.has(normalized)) {
-        throw new Error(`Invalid --profile "${normalized}"; expected one of: release, debug, bundle`)
-      }
-      options.profile = normalized
-      continue
-    }
-    if (flagName === '--report') {
-      const value = flagValue !== null ? flagValue : consumeFlagValue(argv, i, flagName)
-      if (flagValue === null) {
-        i += 1
-      }
-      options.report = value.trim()
-      continue
-    }
-    if (flagName === '--renderer-dir') {
-      const value = flagValue !== null ? flagValue : consumeFlagValue(argv, i, flagName)
-      if (flagValue === null) {
-        i += 1
-      }
-      options.rendererDir = value.trim()
-      continue
-    }
-    if (flagName === '--observe-ms') {
-      const value = flagValue !== null ? flagValue : consumeFlagValue(argv, i, flagName)
-      if (flagValue === null) {
-        i += 1
-      }
-      options.observeMs = parseBoundedInteger(value, '--observe-ms', 200, 120_000)
-      continue
-    }
-    if (flagName === '--timeout-ms') {
-      const value = flagValue !== null ? flagValue : consumeFlagValue(argv, i, flagName)
-      if (flagValue === null) {
-        i += 1
-      }
-      options.timeoutMs = parseBoundedInteger(value, '--timeout-ms', 1_000, 300_000)
-      continue
+      const value = consumeFlagValue(argv, i, flagName)
+      i += 1
+      return value
     }
 
-    throw new Error(`Unknown or unsupported argument: ${token}`)
+    switch (flagName) {
+      case '--scenario':
+        options.scenario = readFlagValue().trim()
+        continue
+      case '--binary':
+        options.binary = readFlagValue().trim()
+        continue
+      case '--profile': {
+        const normalized = readFlagValue().trim()
+        if (!VALID_PROFILES.has(normalized)) {
+          throw new Error(`Invalid --profile "${normalized}"; expected one of: release, debug, bundle`)
+        }
+        options.profile = normalized
+        continue
+      }
+      case '--report':
+        options.report = readFlagValue().trim()
+        continue
+      case '--renderer-dir':
+        options.rendererDir = readFlagValue().trim()
+        continue
+      case '--observe-ms':
+        options.observeMs = parseBoundedInteger(readFlagValue(), '--observe-ms', 200, 120_000)
+        continue
+      case '--timeout-ms':
+        options.timeoutMs = parseBoundedInteger(readFlagValue(), '--timeout-ms', 1_000, 300_000)
+        continue
+      default:
+        throw new Error(`Unknown or unsupported argument: ${token}`)
+    }
   }
 
   if (!options.help && !options.listScenarios) {
@@ -288,6 +265,54 @@ function writeReportIfRequested(reportPath, report) {
   writeFileSync(resolvedPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8')
 }
 
+function buildSmokeReport({
+  ok,
+  scenario,
+  platform,
+  commit,
+  buildProfile,
+  binaryPath,
+  cspSha256,
+  processTree = {
+    rootPid: null,
+    observedAt: new Date().toISOString(),
+    processes: [],
+    webviewProcesses: [],
+    residualPidsAfterTeardown: [],
+  },
+  backendProof,
+  cspViolations = [],
+  startedAt,
+  diagnostics,
+}) {
+  return {
+    schemaVersion: REPORT_SCHEMA_VERSION,
+    ok,
+    scenario,
+    platform,
+    commit,
+    buildProfile,
+    binaryPath,
+    cspContract: {
+      source: 'src-tauri/tauri.conf.json',
+      sha256: cspSha256,
+      enforcedVia: buildProfile === 'debug' ? 'serve-prod-renderer' : 'embedded',
+    },
+    processTree,
+    backendProof,
+    cspViolations,
+    elapsedMs: Date.now() - startedAt,
+    diagnostics: {
+      exitCode: diagnostics.exitCode,
+      signal: diagnostics.signal ?? null,
+      missingPrerequisites: diagnostics.missingPrerequisites ?? [],
+      errors: diagnostics.errors,
+      stdoutTail: diagnostics.stdoutTail ?? '',
+      stderrTail: diagnostics.stderrTail ?? '',
+    },
+  }
+}
+
 export function formatUsage() {
   return [
     'Usage: npm run test:desktop:smoke -- [options]',
@@ -350,38 +375,22 @@ export async function runDesktopSmoke(options, {
   const prerequisites = checkHostPrerequisites(prereqArgs)
 
   if (!prerequisites.ok) {
-    const report = {
-      schemaVersion: REPORT_SCHEMA_VERSION,
+    const report = buildSmokeReport({
       ok: false,
       scenario: scenario.name,
       platform: platformInfo,
       commit,
       buildProfile: options.profile,
       binaryPath,
-      cspContract: {
-        source: 'src-tauri/tauri.conf.json',
-        sha256: tauriConfig.cspSha256,
-        enforcedVia: options.profile === 'debug' ? 'serve-prod-renderer' : 'embedded',
-      },
-      processTree: {
-        rootPid: null,
-        observedAt: new Date().toISOString(),
-        processes: [],
-        webviewProcesses: [],
-        residualPidsAfterTeardown: [],
-      },
+      cspSha256: tauriConfig.cspSha256,
       backendProof: buildEmptyBackendProof('<not-created>'),
-      cspViolations: [],
-      elapsedMs: Date.now() - startedAt,
+      startedAt,
       diagnostics: {
         exitCode: EXIT_CODES.MISSING_PREREQUISITE,
-        signal: null,
         missingPrerequisites: prerequisites.missing,
         errors: prerequisites.diagnostics,
-        stdoutTail: '',
-        stderrTail: '',
       },
-    }
+    })
     writeReportIfRequested(options.report, report)
     return { exitCode: EXIT_CODES.MISSING_PREREQUISITE, report }
   }
@@ -523,19 +532,14 @@ export async function runDesktopSmoke(options, {
     const allErrors = [...runtimeErrors, ...teardown.errors, ...evaluation.failures]
     const ok = evaluation.ok && runtimeErrors.length === 0
 
-    const report = {
-      schemaVersion: REPORT_SCHEMA_VERSION,
+    const report = buildSmokeReport({
       ok,
       scenario: scenario.name,
       platform: platformInfo,
       commit,
       buildProfile: options.profile,
       binaryPath,
-      cspContract: {
-        source: 'src-tauri/tauri.conf.json',
-        sha256: tauriConfig.cspSha256,
-        enforcedVia: options.profile === 'debug' ? 'serve-prod-renderer' : 'embedded',
-      },
+      cspSha256: tauriConfig.cspSha256,
       processTree: {
         rootPid: processTreeSnapshot.rootPid,
         observedAt: processTreeSnapshot.observedAt,
@@ -545,16 +549,15 @@ export async function runDesktopSmoke(options, {
       },
       backendProof,
       cspViolations,
-      elapsedMs: Date.now() - startedAt,
+      startedAt,
       diagnostics: {
         exitCode: processExitCode,
         signal: processSignal,
-        missingPrerequisites: [],
         errors: allErrors,
         stdoutTail,
         stderrTail,
       },
-    }
+    })
 
     const schemaCheck = validateSmokeReport(report)
     if (!schemaCheck.valid) {
