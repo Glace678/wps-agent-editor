@@ -107,7 +107,7 @@ import {
   type XlsxPreservedPartsSnapshot,
 } from './xlsx-preserved-parts'
 import {
-  inspectAndValidateXlsxZipArchive,
+  inspectAndValidateXlsxZipArchiveStreaming,
   type XlsxArchiveScanInfo,
 } from './xlsx-zip-validate'
 export { DEFAULT_SPREADSHEET_FONT } from './xlsx-cell-formats'
@@ -136,6 +136,7 @@ export {
   MAX_XLSX_UNCOMPRESSED_BYTES,
   MAX_XLSX_COMPRESSION_RATIO,
   validateXlsxZipArchive,
+  validateXlsxZipArchiveStreaming,
 } from './xlsx-zip-validate'
 export type { XlsxDefinedName, XlsxWorkbookMetadata } from './xlsx-defined-names'
 export type { CseArrayFormulaMeta } from './xlsx-values'
@@ -514,8 +515,8 @@ export async function xlsxBufferToSheetsWithMetadata(
   buffer: ArrayBuffer,
   options?: XlsxImportOptions,
 ): Promise<XlsxImportResult> {
-  // Enforce pre-decompression ZIP bounds BEFORE ExcelJS or any JSZip scanning runs.
-  const archiveInfo = inspectAndValidateXlsxZipArchive(buffer)
+  // Enforce streaming bounded decompression BEFORE ExcelJS or any JSZip scanning runs.
+  const archiveInfo = await inspectAndValidateXlsxZipArchiveStreaming(buffer)
   const loaded = await loadValidatedXlsxBufferToSheets(buffer, archiveInfo, options)
   return {
     sheets: loaded.sheets,
@@ -526,7 +527,7 @@ export async function xlsxBufferToSheetsWithMetadata(
 }
 
 export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> {
-  const archiveInfo = inspectAndValidateXlsxZipArchive(buffer)
+  const archiveInfo = await inspectAndValidateXlsxZipArchiveStreaming(buffer)
   const { sheets } = await loadValidatedXlsxBufferToSheets(buffer, archiveInfo)
   return sheets
 }

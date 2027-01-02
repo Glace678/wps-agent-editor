@@ -9,12 +9,17 @@ const ZIP_EOCD_SIGNATURE = 0x06054b50
 const ZIP64_EOCD_LOCATOR_SIGNATURE = 0x07064b50
 const ZIP64_EOCD_SIGNATURE = 0x06064b50
 const ZIP_CD_HEADER_SIGNATURE = 0x02014b50
+const ZIP_LFH_SIGNATURE = 0x04034b50
 const ZIP64_EXTRA_FIELD_ID = 0x0001
 const ZIP_EOCD_MIN_SIZE = 22
 const ZIP_MAX_COMMENT_LENGTH = 0xffff
 const ZIP_CD_HEADER_MIN_SIZE = 46
+const ZIP_LFH_MIN_SIZE = 30
 const ZIP64_EOCD_LOCATOR_SIZE = 20
 const ZIP64_EOCD_MIN_SIZE = 56
+const ZIP_COMPRESSION_STORED = 0
+const ZIP_COMPRESSION_DEFLATE = 8
+const STREAM_FEED_CHUNK_BYTES = 64 * 1024
 const UINT16_MAX = 0xffff
 const UINT32_MAX = 0xffffffff
 
@@ -32,6 +37,20 @@ export interface XlsxArchiveScanInfo {
   hasUnmodeledPartsCandidate: boolean
 }
 
+interface XlsxZipEntryMeta {
+  compressionMethod: number
+  compressedSize: number
+  uncompressedSize: number
+  localHeaderOffset: number
+}
+
+interface ParsedXlsxCentralDirectory {
+  view: DataView
+  cdOffset: number
+  scanInfo: XlsxArchiveScanInfo
+  entries: XlsxZipEntryMeta[]
+}
+
 function isUnmodeledCandidateEntryName(lowerNormalized: string): boolean {
   if (lowerNormalized === 'xl/metadata.xml') {
     return true
@@ -44,9 +63,9 @@ function isUnmodeledCandidateEntryName(lowerNormalized: string): boolean {
     || lowerNormalized.startsWith('xl/drawings/')
 }
 
-export function inspectAndValidateXlsxZipArchive(
+function parseAndValidateXlsxCentralDirectory(
   buffer: ArrayBuffer | ArrayBufferView,
-): XlsxArchiveScanInfo {
+): ParsedXlsxCentralDirectory {
   const view = ArrayBuffer.isView(buffer)
     ? new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength)
     : new DataView(buffer)
@@ -135,6 +154,7 @@ export function inspectAndValidateXlsxZipArchive(
   let totalUncompressedBytes = 0
   let hasCommentParts = false
   let hasUnmodeledPartsCandidate = false
+  const entries: XlsxZipEntryMeta[] = []
 
   while (cursor < cdEnd) {
     if (cursor + ZIP_CD_HEADER_MIN_SIZE > cdEnd) {
@@ -149,11 +169,13 @@ export function inspectAndValidateXlsxZipArchive(
       throw new Error(`XLSX archive exceeds maximum ZIP entry count (${MAX_XLSX_ZIP_ENTRIES})`)
     }
 
+    const compressionMethod = view.getUint16(cursor + 10, true)
     let compressedSize = view.getUint32(cursor + 20, true)
     let uncompressedSize = view.getUint32(cursor + 24, true)
     const fileNameLength = view.getUint16(cursor + 28, true)
     const extraFieldLength = view.getUint16(cursor + 30, true)
     const fileCommentLength = view.getUint16(cursor + 32, true)
+    let localHeaderOffset = view.getUint32(cursor + 42, true)
     const nextCursor = cursor + ZIP_CD_HEADER_MIN_SIZE + fileNameLength + extraFieldLength + fileCommentLength
 
     if (nextCursor > cdEnd) {
@@ -178,11 +200,16 @@ export function inspectAndValidateXlsxZipArchive(
       }
     }
 
-    if (uncompressedSize === UINT32_MAX || compressedSize === UINT32_MAX) {
+    if (
+      uncompressedSize === UINT32_MAX
+      || compressedSize === UINT32_MAX
+      || localHeaderOffset === UINT32_MAX
+    ) {
       let extraPos = cursor + ZIP_CD_HEADER_MIN_SIZE + fileNameLength
       const extraEnd = extraPos + extraFieldLength
       let resolvedUncompressed = uncompressedSize !== UINT32_MAX
       let resolvedCompressed = compressedSize !== UINT32_MAX
+      let resolvedLocalHeaderOffset = localHeaderOffset !== UINT32_MAX
 
       while (extraPos + 4 <= extraEnd) {
         const headerId = view.getUint16(extraPos, true)
@@ -210,12 +237,20 @@ export function inspectAndValidateXlsxZipArchive(
             fieldPos += 8
             resolvedCompressed = true
           }
+          if (!resolvedLocalHeaderOffset) {
+            if (fieldPos + 8 > fieldEnd) {
+              throw new Error('Invalid XLSX archive: truncated ZIP64 extra field')
+            }
+            localHeaderOffset = readUint64(view, fieldPos)
+            fieldPos += 8
+            resolvedLocalHeaderOffset = true
+          }
           break
         }
         extraPos += dataSize
       }
 
-      if (!resolvedUncompressed || !resolvedCompressed) {
+      if (!resolvedUncompressed || !resolvedCompressed || !resolvedLocalHeaderOffset) {
         throw new Error('Invalid XLSX archive: missing ZIP64 extended size metadata')
       }
     }
@@ -234,12 +269,216 @@ export function inspectAndValidateXlsxZipArchive(
       throw new Error(`XLSX archive entry exceeds maximum compression ratio (${MAX_XLSX_COMPRESSION_RATIO}:1)`)
     }
 
+    entries.push({
+      compressionMethod,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+    })
+
     cursor = nextCursor
   }
 
-  return { hasCommentParts, hasUnmodeledPartsCandidate }
+  return {
+    view,
+    cdOffset,
+    scanInfo: { hasCommentParts, hasUnmodeledPartsCandidate },
+    entries,
+  }
+}
+
+async function cancelReaderSafely(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): Promise<void> {
+  try {
+    await reader.cancel()
+  } catch {
+    // Ignore stream cancellation errors when aborting an over-limit entry.
+  }
+}
+
+async function validateDeflateEntryStream(
+  compressedBytes: Uint8Array,
+  declaredUncompressedSize: number,
+  priorTotalBytes: number,
+): Promise<number> {
+  if (typeof DecompressionStream !== 'function') {
+    throw new Error('Cannot validate XLSX archive: DecompressionStream is unavailable in this environment')
+  }
+
+  let offset = 0
+  const source = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset >= compressedBytes.byteLength) {
+        controller.close()
+        return
+      }
+      const end = Math.min(offset + STREAM_FEED_CHUNK_BYTES, compressedBytes.byteLength)
+      controller.enqueue(compressedBytes.subarray(offset, end))
+      offset = end
+    },
+  })
+
+  const decompressionStream = new DecompressionStream('deflate-raw')
+  const decompressed = source.pipeThrough(
+    decompressionStream as unknown as ReadableWritablePair<Uint8Array, Uint8Array>,
+  )
+  const reader = decompressed.getReader()
+  let actualEntryBytes = 0
+  let limitError: Error | null = null
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) {
+        break
+      }
+      if (!value || value.byteLength === 0) {
+        continue
+      }
+
+      actualEntryBytes += value.byteLength
+      const projectedTotalBytes = priorTotalBytes + actualEntryBytes
+
+      if (actualEntryBytes > MAX_XLSX_ENTRY_BYTES) {
+        limitError = new Error(
+          `XLSX archive entry exceeds maximum uncompressed size (${MAX_XLSX_ENTRY_BYTES} bytes)`,
+        )
+        await cancelReaderSafely(reader)
+        throw limitError
+      }
+      if (projectedTotalBytes > MAX_XLSX_UNCOMPRESSED_BYTES) {
+        limitError = new Error(
+          `XLSX archive exceeds maximum total uncompressed size (${MAX_XLSX_UNCOMPRESSED_BYTES} bytes)`,
+        )
+        await cancelReaderSafely(reader)
+        throw limitError
+      }
+      if (
+        actualEntryBytes > MIN_XLSX_RATIO_CHECK_BYTES
+        && (
+          compressedBytes.byteLength === 0
+          || actualEntryBytes / compressedBytes.byteLength > MAX_XLSX_COMPRESSION_RATIO
+        )
+      ) {
+        limitError = new Error(
+          `XLSX archive entry exceeds maximum compression ratio (${MAX_XLSX_COMPRESSION_RATIO}:1)`,
+        )
+        await cancelReaderSafely(reader)
+        throw limitError
+      }
+      if (actualEntryBytes > declaredUncompressedSize) {
+        limitError = new Error(
+          `XLSX archive entry exceeds maximum uncompressed size declared in central directory (${declaredUncompressedSize} bytes)`,
+        )
+        await cancelReaderSafely(reader)
+        throw limitError
+      }
+    }
+  } catch (err) {
+    if (limitError && err === limitError) {
+      throw limitError
+    }
+    throw new Error('Invalid XLSX archive: failed to decompress ZIP entry')
+  } finally {
+    reader.releaseLock()
+  }
+
+  return actualEntryBytes
+}
+
+export function inspectAndValidateXlsxZipArchive(
+  buffer: ArrayBuffer | ArrayBufferView,
+): XlsxArchiveScanInfo {
+  return parseAndValidateXlsxCentralDirectory(buffer).scanInfo
 }
 
 export function validateXlsxZipArchive(buffer: ArrayBuffer | ArrayBufferView): void {
   inspectAndValidateXlsxZipArchive(buffer)
+}
+
+export async function inspectAndValidateXlsxZipArchiveStreaming(
+  buffer: ArrayBuffer | ArrayBufferView,
+): Promise<XlsxArchiveScanInfo> {
+  const { view, cdOffset, scanInfo, entries } = parseAndValidateXlsxCentralDirectory(buffer)
+  let actualTotalBytes = 0
+
+  for (const entry of entries) {
+    if (
+      !Number.isSafeInteger(entry.localHeaderOffset)
+      || entry.localHeaderOffset < 0
+      || entry.localHeaderOffset + ZIP_LFH_MIN_SIZE > cdOffset
+    ) {
+      throw new Error('Invalid XLSX archive: ZIP local file header out of bounds')
+    }
+    if (view.getUint32(entry.localHeaderOffset, true) !== ZIP_LFH_SIGNATURE) {
+      throw new Error('Invalid XLSX archive: invalid ZIP local file header')
+    }
+
+    const lfhFileNameLength = view.getUint16(entry.localHeaderOffset + 26, true)
+    const lfhExtraFieldLength = view.getUint16(entry.localHeaderOffset + 28, true)
+    const dataStart = entry.localHeaderOffset + ZIP_LFH_MIN_SIZE + lfhFileNameLength + lfhExtraFieldLength
+    const dataEnd = dataStart + entry.compressedSize
+
+    if (
+      !Number.isSafeInteger(entry.compressedSize)
+      || entry.compressedSize < 0
+      || !Number.isSafeInteger(dataEnd)
+      || dataStart > cdOffset
+      || dataEnd > cdOffset
+    ) {
+      throw new Error('Invalid XLSX archive: ZIP entry data out of bounds')
+    }
+
+    if (entry.compressionMethod === ZIP_COMPRESSION_STORED) {
+      const actualEntryBytes = entry.compressedSize
+      if (actualEntryBytes > MAX_XLSX_ENTRY_BYTES) {
+        throw new Error(
+          `XLSX archive entry exceeds maximum uncompressed size (${MAX_XLSX_ENTRY_BYTES} bytes)`,
+        )
+      }
+      if (actualTotalBytes + actualEntryBytes > MAX_XLSX_UNCOMPRESSED_BYTES) {
+        throw new Error(
+          `XLSX archive exceeds maximum total uncompressed size (${MAX_XLSX_UNCOMPRESSED_BYTES} bytes)`,
+        )
+      }
+      if (actualEntryBytes > entry.uncompressedSize) {
+        throw new Error(
+          `XLSX archive entry exceeds maximum uncompressed size declared in central directory (${entry.uncompressedSize} bytes)`,
+        )
+      }
+      if (actualEntryBytes !== entry.uncompressedSize) {
+        throw new Error('Invalid XLSX archive: stored ZIP entry size mismatch')
+      }
+      actualTotalBytes += actualEntryBytes
+      continue
+    }
+
+    if (entry.compressionMethod === ZIP_COMPRESSION_DEFLATE) {
+      const compressedBytes = new Uint8Array(
+        view.buffer,
+        view.byteOffset + dataStart,
+        entry.compressedSize,
+      )
+      const actualEntryBytes = await validateDeflateEntryStream(
+        compressedBytes,
+        entry.uncompressedSize,
+        actualTotalBytes,
+      )
+      actualTotalBytes += actualEntryBytes
+      continue
+    }
+
+    throw new Error(
+      `Invalid XLSX archive: unsupported ZIP compression method (${entry.compressionMethod})`,
+    )
+  }
+
+  return scanInfo
+}
+
+export async function validateXlsxZipArchiveStreaming(
+  buffer: ArrayBuffer | ArrayBufferView,
+): Promise<void> {
+  await inspectAndValidateXlsxZipArchiveStreaming(buffer)
 }
