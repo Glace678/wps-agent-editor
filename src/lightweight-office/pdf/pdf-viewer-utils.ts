@@ -35,18 +35,6 @@ export function isEditableTarget(target: EventTarget | null): boolean {
     || target.tagName === 'SELECT'
 }
 
-export function isZoomInKey(event: KeyboardEvent): boolean {
-  return event.key === '+' || event.key === '=' || event.code === 'Equal' || event.code === 'NumpadAdd'
-}
-
-export function isZoomOutKey(event: KeyboardEvent): boolean {
-  return event.key === '-' || event.key === '_' || event.code === 'Minus' || event.code === 'NumpadSubtract'
-}
-
-export function isZoomResetKey(event: KeyboardEvent): boolean {
-  return event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0'
-}
-
 export function isDigitKey(event: KeyboardEvent, digit: 1 | 2): boolean {
   return event.key === String(digit)
     || event.code === `Digit${digit}`
