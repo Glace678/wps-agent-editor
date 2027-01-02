@@ -1530,3 +1530,136 @@ export async function createCjkCircledNumberingDocx(
 
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
 }
+
+export async function createCharScaleFitTextDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr>
+          <w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:eastAsia="Noto Sans CJK SC"/>
+          <w:sz w:val="24"/>
+          <w:szCs w:val="24"/>
+        </w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  const longWords = 'Alpha Beta Gamma Delta Epsilon Zeta Eta Theta Iota Kappa Lambda Mu Nu Xi'
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p>
+          <w:r><w:t>Scale100SampleText</w:t></w:r>
+          <w:r><w:t>[END100]</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:rPr><w:w w:val="200"/></w:rPr><w:t>Scale100SampleText</w:t></w:r>
+          <w:r><w:t>[END200]</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:rPr><w:w w:val="50"/></w:rPr><w:t>Scale100SampleText</w:t></w:r>
+          <w:r><w:t>[END50]</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:t>${longWords}</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:rPr><w:w w:val="200"/></w:rPr><w:t>${longWords}</w:t></w:r>
+        </w:p>
+        <w:tbl>
+          <w:tblPr>
+            <w:tblW w:w="8000" w:type="dxa"/>
+            <w:tblBorders>
+              <w:top w:val="single" w:sz="4" w:space="0" w:color="333333"/>
+              <w:left w:val="single" w:sz="4" w:space="0" w:color="333333"/>
+              <w:bottom w:val="single" w:sz="4" w:space="0" w:color="333333"/>
+              <w:right w:val="single" w:sz="4" w:space="0" w:color="333333"/>
+              <w:insideH w:val="single" w:sz="4" w:space="0" w:color="333333"/>
+              <w:insideV w:val="single" w:sz="4" w:space="0" w:color="333333"/>
+            </w:tblBorders>
+          </w:tblPr>
+          <w:tblGrid>
+            <w:gridCol w:w="3600"/>
+            <w:gridCol w:w="4400"/>
+          </w:tblGrid>
+          <w:tr>
+            <w:tc>
+              <w:tcPr><w:tcW w:w="3600" w:type="dxa"/></w:tcPr>
+              <w:p><w:r><w:rPr><w:fitText w:val="2880"/></w:rPr><w:t>姓名</w:t></w:r></w:p>
+            </w:tc>
+            <w:tc>
+              <w:tcPr><w:tcW w:w="4400" w:type="dxa"/></w:tcPr>
+              <w:p><w:r><w:t>张三</w:t></w:r></w:p>
+            </w:tc>
+          </w:tr>
+          <w:tr>
+            <w:tc>
+              <w:tcPr><w:tcW w:w="3600" w:type="dxa"/></w:tcPr>
+              <w:p><w:r><w:rPr><w:fitText w:val="2880"/></w:rPr><w:t>联系电话</w:t></w:r></w:p>
+            </w:tc>
+            <w:tc>
+              <w:tcPr><w:tcW w:w="4400" w:type="dxa"/></w:tcPr>
+              <w:p><w:r><w:t>138-0013-8000</w:t></w:r></w:p>
+            </w:tc>
+          </w:tr>
+          <w:tr>
+            <w:tc>
+              <w:tcPr><w:tcW w:w="3600" w:type="dxa"/></w:tcPr>
+              <w:p><w:r><w:rPr><w:fitText w:val="2880"/></w:rPr><w:t>注</w:t></w:r></w:p>
+            </w:tc>
+            <w:tc>
+              <w:tcPr><w:tcW w:w="4400" w:type="dxa"/></w:tcPr>
+              <w:p><w:r><w:t>单字居中</w:t></w:r></w:p>
+            </w:tc>
+          </w:tr>
+          <w:tr>
+            <w:tc>
+              <w:tcPr><w:tcW w:w="3600" w:type="dxa"/></w:tcPr>
+              <w:p><w:r><w:rPr><w:fitText w:val="2880"/></w:rPr><w:t>超长中文审批表栏位名称压缩测试文本</w:t></w:r></w:p>
+            </w:tc>
+            <w:tc>
+              <w:tcPr><w:tcW w:w="4400" w:type="dxa"/></w:tcPr>
+              <w:p><w:r><w:t>压缩适配</w:t></w:r></w:p>
+            </w:tc>
+          </w:tr>
+          <w:tr>
+            <w:tc>
+              <w:tcPr><w:tcW w:w="3600" w:type="dxa"/></w:tcPr>
+              <w:p>
+                <w:r><w:rPr><w:b/><w:fitText w:val="2880" w:id="99"/></w:rPr><w:t>审批</w:t></w:r>
+                <w:r><w:rPr><w:fitText w:val="2880" w:id="99"/></w:rPr><w:t>意见</w:t></w:r>
+              </w:p>
+            </w:tc>
+            <w:tc>
+              <w:tcPr><w:tcW w:w="4400" w:type="dxa"/></w:tcPr>
+              <w:p><w:r><w:t>同意</w:t></w:r></w:p>
+            </w:tc>
+          </w:tr>
+        </w:tbl>
+        <w:p>
+          <w:r><w:t>Roundtrip marker</w:t></w:r>
+        </w:p>
+        <w:sectPr>
+          <w:pgSz w:w="11906" w:h="16838"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
