@@ -692,18 +692,14 @@ impl AppState {
         let has_remaining_windows =
             has_remaining_grants || has_remaining_startup_files || has_remaining_current_files;
         if !has_remaining_windows {
-            crate::documents::converter::clear_prepare_cache();
-            crate::documents::fonts::clear_font_bytes_cache();
-            self.agent_runtime.clear_attachment_cache();
-            self.document_index.clear_memory();
+            self.clear_all_caches();
             return;
         }
 
         for path in unshared_paths {
             let key = simplified_canonical_key(&path);
             if !remaining_current_file_keys.contains(&key) {
-                crate::documents::converter::evict_prepare_cache_path(&path);
-                self.document_index.evict_memory_for_path(&path);
+                self.evict_caches_for_path(&path);
             }
         }
         if let Some(removed_files) = removed_current_files {
@@ -713,8 +709,7 @@ impl AppState {
                 if !remaining_current_file_keys.contains(&current_key)
                     && !self.files.access.has_any_grant_for_path(&current_path)
                 {
-                    crate::documents::converter::evict_prepare_cache_path(&current_path);
-                    self.document_index.evict_memory_for_path(&current_path);
+                    self.evict_caches_for_path(&current_path);
                 }
             }
         }
@@ -765,18 +760,14 @@ impl AppState {
         let has_active_other_windows =
             has_active_other_grants || has_active_other_startup || has_active_other_current;
         if !has_active_other_windows {
-            crate::documents::converter::clear_prepare_cache();
-            crate::documents::fonts::clear_font_bytes_cache();
-            self.agent_runtime.clear_attachment_cache();
-            self.document_index.clear_memory();
+            self.clear_all_caches();
             return;
         }
 
         for path in unshared_paths {
             let key = simplified_canonical_key(&path);
             if !active_other_current_keys.contains(&key) {
-                crate::documents::converter::evict_prepare_cache_path(&path);
-                self.document_index.evict_memory_for_path(&path);
+                self.evict_caches_for_path(&path);
             }
         }
         for current_path in caller_current_paths {
@@ -788,10 +779,21 @@ impl AppState {
                     |other| !occluded.contains(other),
                 )
             {
-                crate::documents::converter::evict_prepare_cache_path(&current_path);
-                self.document_index.evict_memory_for_path(&current_path);
+                self.evict_caches_for_path(&current_path);
             }
         }
+    }
+
+    fn clear_all_caches(&self) {
+        crate::documents::converter::clear_prepare_cache();
+        crate::documents::fonts::clear_font_bytes_cache();
+        self.agent_runtime.clear_attachment_cache();
+        self.document_index.clear_memory();
+    }
+
+    fn evict_caches_for_path(&self, path: &Path) {
+        crate::documents::converter::evict_prepare_cache_path(path);
+        self.document_index.evict_memory_for_path(path);
     }
 }
 
