@@ -583,6 +583,8 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('blk: "#BLOCKED!"')
       && content.includes('unk: "#UNKNOWN!"')
       && content.includes('if (vupdate === "" && cell.f != null && cell.f !== "") {')
+      && content.includes('t: existingFa === "@" ? "s" : "g"')
+      && content.includes('var fFormatted = update(cell.ct.fa, fvp);')
       && content.includes('var isUnsafeIntStr = /^\\s*[+-]?\\d+\\s*$/.test(vupdate) && !Number.isSafeInteger(parsedNum);')
       && content.includes('if (Number.isFinite(parsedNum) && !isUnsafeIntStr) {')
       && content.includes('function decodePasteHtmlText(raw)')
