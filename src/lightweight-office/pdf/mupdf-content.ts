@@ -863,14 +863,14 @@ const EXTRACT_INFO_KEYS = [
   'ModDate',
 ] as const
 
-interface PrunedOutlineNode {
+export interface PrunedOutlineNode {
   title: string
   destPageIndex: number | null
   open?: boolean
   children: PrunedOutlineNode[]
 }
 
-function collectPrunedOutlines(
+export function collectPrunedOutlines(
   sourceDoc: InstanceType<typeof mupdf.PDFDocument>,
   pageIndices: readonly number[],
 ): { hadOutlines: boolean; nodes: PrunedOutlineNode[] } {
@@ -947,7 +947,7 @@ function collectPrunedOutlines(
   return { hadOutlines: true, nodes: prune(raw, 0) }
 }
 
-function writePrunedOutlines(
+export function writePrunedOutlines(
   destDoc: InstanceType<typeof mupdf.PDFDocument>,
   destRoot: InstanceType<typeof mupdf.PDFObject>,
   nodes: readonly PrunedOutlineNode[],
@@ -1072,7 +1072,7 @@ function copyExtractedDocumentStructure(
   }
 }
 
-function pruneAcroFormFieldInPlace(
+export function pruneAcroFormFieldInPlace(
   doc: InstanceType<typeof mupdf.PDFDocument>,
   fieldObj: InstanceType<typeof mupdf.PDFObject>,
   keptAnnotIndirects: ReadonlySet<number>,
@@ -1126,6 +1126,49 @@ function pruneAcroFormFieldInPlace(
       visited.delete(indirect)
     }
   }
+}
+
+export function pruneAcroFormForKeptPages(
+  doc: InstanceType<typeof mupdf.PDFDocument>,
+  root: InstanceType<typeof mupdf.PDFObject>,
+  acroForm: InstanceType<typeof mupdf.PDFObject>,
+  keptAnnotIndirects: ReadonlySet<number>,
+): void {
+  withPdfHandles((own) => {
+    const srcFields = own(acroForm.get('Fields'))
+    const keptFieldIndirects = new Set<number>()
+    const newFields = own(doc.newArray())
+    if (srcFields.isArray()) {
+      for (let i = 0; i < srcFields.length; i += 1) {
+        const field = own(srcFields.get(i))
+        if (pruneAcroFormFieldInPlace(doc, field, keptAnnotIndirects, keptFieldIndirects, new Set(), 0)) {
+          newFields.push(field)
+        }
+      }
+    }
+
+    if (newFields.length > 0) {
+      acroForm.put('Fields', newFields)
+      const srcCo = own(acroForm.get('CO'))
+      if (srcCo.isArray()) {
+        const newCo = own(doc.newArray())
+        for (let i = 0; i < srcCo.length; i += 1) {
+          const entry = own(srcCo.get(i))
+          if (entry.isIndirect() && keptFieldIndirects.has(entry.asIndirect())) {
+            newCo.push(entry)
+          }
+        }
+        if (newCo.length > 0) {
+          acroForm.put('CO', newCo)
+        } else {
+          acroForm.delete('CO')
+        }
+      }
+      root.put('AcroForm', acroForm)
+    } else {
+      root.delete('AcroForm')
+    }
+  })
 }
 
 function breakParentCycle(
@@ -1234,37 +1277,7 @@ function rearrangeEncryptedPagesPreservingStructure(
         })
       }
 
-      const srcFields = own(savedAcroForm.get('Fields'))
-      const keptFieldIndirects = new Set<number>()
-      const newFields = own(doc.newArray())
-      if (srcFields.isArray()) {
-        for (let i = 0; i < srcFields.length; i += 1) {
-          const field = own(srcFields.get(i))
-          if (pruneAcroFormFieldInPlace(doc, field, keptAnnotIndirects, keptFieldIndirects, new Set(), 0)) {
-            newFields.push(field)
-          }
-        }
-      }
-
-      if (newFields.length > 0) {
-        savedAcroForm.put('Fields', newFields)
-        const srcCo = own(savedAcroForm.get('CO'))
-        if (srcCo.isArray()) {
-          const newCo = own(doc.newArray())
-          for (let i = 0; i < srcCo.length; i += 1) {
-            const entry = own(srcCo.get(i))
-            if (entry.isIndirect() && keptFieldIndirects.has(entry.asIndirect())) {
-              newCo.push(entry)
-            }
-          }
-          if (newCo.length > 0) {
-            savedAcroForm.put('CO', newCo)
-          } else {
-            savedAcroForm.delete('CO')
-          }
-        }
-        newRoot.put('AcroForm', savedAcroForm)
-      }
+      pruneAcroFormForKeptPages(doc, newRoot, savedAcroForm, keptAnnotIndirects)
     }
   })
 }
