@@ -15,9 +15,9 @@ let nextWordEditorCacheParticipantSeq = 0
 
 /**
  * Registers a WordEditor instance with `cache-lifecycle.ts` so hidden-window
- * eviction can safely release the cached original DOCX `File` reference once
- * the document is ready, clean, and has no in-flight save, conflict reload, or
- * agent mutation.
+ * eviction can safely release both React-side and SuperDoc/Editor-side strong
+ * references to the cached original DOCX `File` once the document is ready,
+ * clean, and has no in-flight save, conflict reload, or agent mutation.
  */
 export function registerWordEditorCacheEviction(
   options: WordEditorCacheEvictionOptions,

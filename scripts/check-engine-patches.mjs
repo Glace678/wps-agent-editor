@@ -292,7 +292,9 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('releaseOriginalFileSource() {')
+      && source.includes('fileSource.value = null;'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -421,6 +423,11 @@ for (const name of wordAppChunks) {
   check(
     source.includes('isProgressive: Boolean(isProgressive)'),
     'SuperDoc progressive pagination forwarding missing from ' + name,
+  )
+  check(
+    source.includes('releaseOriginalFileSource() {')
+      && source.includes('function initConversations(initialConversations)'),
+    'SuperDoc releaseOriginalFileSource cleanup missing from ' + name,
   )
 }
 const superdocPatchPath = path.join(root, 'patches', 'superdoc+1.44.0.patch')

@@ -1295,6 +1295,197 @@ async function main() {
     )
   }
 
+  // 7. SuperDoc original File strong-reference release on hidden eviction (ESM/CJS patches,
+  //    WordSuperDocHost closure safety, and runtime SuperDoc/Editor idempotency).
+  {
+    const srcChunks = readdirSync(chunksDir)
+      .filter((name) => /^src-.*\.(?:es\.js|cjs)$/.test(name))
+      .sort()
+    const createThemeChunks = readdirSync(chunksDir)
+      .filter((name) => /^create-theme-.*\.(?:es\.js|cjs)$/.test(name))
+      .sort()
+    assert.equal(srcChunks.length, 2, 'expected ESM and CJS SuperDoc src chunks')
+    assert.equal(createThemeChunks.length, 2, 'expected ESM and CJS SuperDoc create-theme chunks')
+
+    for (const chunk of srcChunks) {
+      const content = readFileSync(path.join(chunksDir, chunk), 'utf8')
+      assert.ok(
+        content.includes('releaseOriginalFileSource() {')
+          && content.includes('this.options.fileSource = null;')
+          && content.includes('this.converter.fileSource = null;'),
+        `${chunk} must expose Editor.releaseOriginalFileSource() clearing options.fileSource and converter.fileSource`,
+      )
+      assert.ok(
+        content.includes('fileSource.value = null;'),
+        `${chunk} SuperEditor must clear fileSource.value after constructing Editor`,
+      )
+      assert.ok(
+        content.includes('hasOriginalDocxFile: Boolean(this.options.fileSource)')
+          && content.includes('!this.options.fileSource && !Array.isArray(this.options.content) ? await this.#getBaseDocxEntriesForExport() : this.options.content'),
+        `${chunk} must preserve exportDocx fallback contract when options.fileSource is null`,
+      )
+    }
+
+    for (const chunk of createThemeChunks) {
+      const content = readFileSync(path.join(chunksDir, chunk), 'utf8')
+      assert.ok(
+        content.includes('releaseOriginalFileSource() {')
+          && content.includes('function initConversations(initialConversations)'),
+        `${chunk} must expose SuperDoc.releaseOriginalFileSource() and avoid retaining params in useDocument closure`,
+      )
+    }
+
+    const wordEditorSource = readFileSync(
+      path.join(root, 'src', 'lightweight-office', 'editors', 'WordEditor.tsx'),
+      'utf8',
+    )
+    assert.ok(
+      !wordEditorSource.includes('const initialDocument = initialDocumentRef.current'),
+      'WordSuperDocHost useEffect must not capture initialDocument in outer closure scope',
+    )
+    assert.ok(
+      wordEditorSource.includes('delete config.document'),
+      'WordSuperDocHost must clear config.document immediately after constructing SuperDoc',
+    )
+    assert.ok(
+      wordEditorSource.includes('hasSuperdocOriginalFileRef.current')
+        && wordEditorSource.includes('superdocWithRelease?.releaseOriginalFileSource?.()')
+        && wordEditorSource.includes('activeWordEditor?.releaseOriginalFileSource?.()'),
+      'WordEditor hidden eviction must release both SuperDoc and Editor original file sources',
+    )
+
+    // Runtime verification against patched SuperDoc & Editor prototypes.
+    const superdocMod = await import('superdoc')
+    const editorProto = superdocMod.Editor?.prototype as
+      | (typeof superdocMod.Editor.prototype & { releaseOriginalFileSource?: () => boolean })
+      | undefined
+    const superdocProto = superdocMod.SuperDoc?.prototype as
+      | (typeof superdocMod.SuperDoc.prototype & { releaseOriginalFileSource?: () => boolean })
+      | undefined
+    assert.equal(
+      typeof editorProto?.releaseOriginalFileSource,
+      'function',
+      'patched SuperDoc Editor.prototype.releaseOriginalFileSource must be a function',
+    )
+    assert.equal(
+      typeof superdocProto?.releaseOriginalFileSource,
+      'function',
+      'patched SuperDoc.prototype.releaseOriginalFileSource must be a function',
+    )
+
+    const originalDocxFile = new File(
+      [new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00])],
+      'hidden-evict-runtime.docx',
+      { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
+    )
+    const activeMedia = { 'word/media/image1.png': 'blob:keep-me' }
+    const activeMediaFiles = { 'word/media/image1.png': 'blob:keep-me' }
+    const fakeEditor = Object.create(superdocMod.Editor.prototype) as {
+      options: { fileSource: File | null; media: Record<string, string>; mediaFiles: Record<string, string> }
+      storage: { image: { media: Record<string, string>; mediaFiles: Record<string, string> } }
+      converter: { fileSource: File | null; tag: string }
+      releaseOriginalFileSource: () => boolean
+    }
+    fakeEditor.options = {
+      fileSource: originalDocxFile,
+      media: activeMedia,
+      mediaFiles: activeMediaFiles,
+    }
+    fakeEditor.storage = {
+      image: { media: activeMedia, mediaFiles: activeMediaFiles },
+    }
+    fakeEditor.converter = {
+      fileSource: originalDocxFile,
+      tag: 'live-converter',
+    }
+
+    const fakeSuperDoc = Object.create(superdocMod.SuperDoc.prototype) as {
+      config: {
+        document: File | null
+        documents: Array<{ id: string; type: string; name: string; data: File | null }>
+      }
+      superdocStore: {
+        documents: Array<{
+          id: string
+          type: string
+          data: File | null
+          getEditor: () => typeof fakeEditor
+          getPresentationEditor: () => null
+        }>
+      }
+      activeEditor: typeof fakeEditor
+      releaseOriginalFileSource: () => boolean
+    }
+    fakeSuperDoc.config = {
+      document: originalDocxFile,
+      documents: [
+        {
+          id: 'doc-1',
+          type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          name: 'hidden-evict-runtime.docx',
+          data: originalDocxFile,
+        },
+      ],
+    }
+    fakeSuperDoc.superdocStore = {
+      documents: [
+        {
+          id: 'doc-1',
+          type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          data: originalDocxFile,
+          getEditor: () => fakeEditor,
+          getPresentationEditor: () => null,
+        },
+      ],
+    }
+    fakeSuperDoc.activeEditor = fakeEditor
+
+    let reactDocumentRef: File | null = originalDocxFile
+    let hasSuperdocOriginalFile = true
+    let superdocReleaseCalls = 0
+    const trackedReleaseSuperdoc = () => {
+      superdocReleaseCalls += 1
+      return fakeSuperDoc.releaseOriginalFileSource()
+    }
+    const unregisterRuntime = registerWordEditorCacheEviction({
+      filePath: '/tmp/hidden-evict-runtime.docx',
+      isReady: () => true,
+      isDirty: () => false,
+      isSaving: () => false,
+      hasPendingConflictReload: () => false,
+      isAgentMutating: () => false,
+      hasCachedOriginalFile: () => reactDocumentRef !== null || hasSuperdocOriginalFile,
+      releaseOriginalFile: () => {
+        reactDocumentRef = null
+        hasSuperdocOriginalFile = false
+        trackedReleaseSuperdoc()
+        fakeEditor.releaseOriginalFileSource()
+      },
+    })
+    try {
+      clearAllRegisteredCaches()
+      assert.equal(superdocReleaseCalls, 1)
+      assert.equal(reactDocumentRef, null)
+      assert.equal(fakeSuperDoc.config.document, null)
+      assert.equal(fakeSuperDoc.config.documents[0].data, null)
+      assert.equal(fakeSuperDoc.config.documents[0].id, 'doc-1', 'document metadata/id must be preserved')
+      assert.equal(fakeSuperDoc.superdocStore.documents[0].data, null)
+      assert.equal(fakeEditor.options.fileSource, null)
+      assert.equal(fakeEditor.converter.fileSource, null)
+      assert.equal(fakeEditor.options.media, activeMedia, 'active editor media must remain intact')
+      assert.equal(fakeEditor.options.mediaFiles, activeMediaFiles, 'active editor mediaFiles must remain intact')
+      assert.equal(fakeEditor.converter.tag, 'live-converter', 'live converter must remain intact')
+
+      // Repeated eviction and direct calls remain idempotent and return false.
+      clearAllRegisteredCaches()
+      assert.equal(superdocReleaseCalls, 1)
+      assert.equal(fakeSuperDoc.releaseOriginalFileSource(), false)
+      assert.equal(fakeEditor.releaseOriginalFileSource(), false)
+    } finally {
+      unregisterRuntime()
+    }
+  }
+
 
   console.log('word memory cleanup regression tests passed')
 }
