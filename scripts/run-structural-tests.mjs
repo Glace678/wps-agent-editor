@@ -164,6 +164,7 @@ export const STRUCTURAL_TESTS = [
   'test-notepad-table-newlines.mjs',
   'test-notepad-toolbar-language.mjs',
   'test-notepad-toolbar-no-document-zoom.mjs',
+  'test-occluded-css-and-word-caret.ts',
   'test-office-shortcuts-catalog.mjs',
   'test-office-shortcuts-dispatch.mjs',
   'test-office-shortcuts-listener.mjs',
