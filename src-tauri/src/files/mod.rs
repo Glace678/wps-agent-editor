@@ -964,6 +964,7 @@ mod temp_sweep_tests {
                 open_files: vec![session::StoredSessionPath {
                     path: path_string(&session_doc).unwrap(),
                     writable: true,
+                    source: None,
                 }],
                 ..session::StoredFileSession::default()
             })

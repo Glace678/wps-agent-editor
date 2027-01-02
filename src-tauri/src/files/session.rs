@@ -14,12 +14,22 @@ use crate::{
 pub const MAX_SESSION_DIRECTORIES: usize = 20;
 pub const MAX_SESSION_FILES: usize = 100;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StoredSessionSource {
+    Session,
+    Home,
+    Child,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredSessionPath {
     pub path: String,
     #[serde(default)]
     pub writable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<StoredSessionSource>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +118,7 @@ mod tests {
             main_directory: Some(StoredSessionPath {
                 path: temp.path().to_string_lossy().into_owned(),
                 writable: true,
+                source: Some(StoredSessionSource::Session),
             }),
             open_files: vec![StoredSessionPath {
                 path: temp
@@ -116,6 +127,7 @@ mod tests {
                     .to_string_lossy()
                     .into_owned(),
                 writable: false,
+                source: None,
             }],
             active_file: Some(
                 temp.path()
@@ -198,6 +210,7 @@ mod tests {
             Some(StoredSessionPath {
                 path: main_dir,
                 writable: false,
+                source: None,
             })
         );
         assert_eq!(
@@ -205,10 +218,75 @@ mod tests {
             vec![StoredSessionPath {
                 path: open_file,
                 writable: false,
+                source: None,
             }]
         );
         assert!(notices.lock().is_empty());
         assert!(path.exists());
+        assert!(!has_quarantined_file(temp.path()));
+    }
+
+    #[test]
+    fn session_store_round_trips_source_and_loads_legacy_entries_without_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file-session.json");
+        let notices = new_recovery_notices();
+        let store = FileSessionStore::new_with_recovery(path.clone(), notices.clone());
+
+        let home_dir = temp.path().join("home").to_string_lossy().into_owned();
+        let child_dir = temp
+            .path()
+            .join("home")
+            .join("docs")
+            .to_string_lossy()
+            .into_owned();
+        let workspace_dir = temp.path().join("workspace").to_string_lossy().into_owned();
+
+        let session = StoredFileSession {
+            main_directory: Some(StoredSessionPath {
+                path: home_dir.clone(),
+                writable: false,
+                source: Some(StoredSessionSource::Home),
+            }),
+            current_directory: Some(StoredSessionPath {
+                path: child_dir.clone(),
+                writable: false,
+                source: Some(StoredSessionSource::Child),
+            }),
+            recent_directories: vec![StoredSessionPath {
+                path: workspace_dir.clone(),
+                writable: true,
+                source: Some(StoredSessionSource::Session),
+            }],
+            open_files: Vec::new(),
+            active_file: None,
+        };
+        store.save(&session).unwrap();
+        assert_eq!(store.load().unwrap(), session);
+
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["version"], DATA_SCHEMA_VERSION);
+        assert_eq!(raw["session"]["mainDirectory"]["source"], "home");
+        assert_eq!(raw["session"]["currentDirectory"]["source"], "child");
+        assert_eq!(raw["session"]["recentDirectories"][0]["source"], "session");
+
+        let legacy_payload = serde_json::json!({
+            "version": 1,
+            "session": {
+                "mainDirectory": { "path": home_dir, "writable": false },
+                "currentDirectory": { "path": child_dir, "writable": false },
+                "recentDirectories": [{ "path": workspace_dir, "writable": true }],
+                "openFiles": []
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec(&legacy_payload).unwrap()).unwrap();
+
+        let legacy_loaded = store.load().unwrap();
+        assert_eq!(legacy_loaded.main_directory.unwrap().source, None);
+        assert_eq!(legacy_loaded.current_directory.unwrap().source, None);
+        assert_eq!(legacy_loaded.recent_directories[0].source, None);
+        assert!(notices.lock().is_empty());
         assert!(!has_quarantined_file(temp.path()));
     }
 

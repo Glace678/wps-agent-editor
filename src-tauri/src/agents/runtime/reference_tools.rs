@@ -15,7 +15,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     error::{codes, AppError, AppResult},
-    files::{access::GrantSource, ensure_file_can_be_opened, FileServices},
+    files::{
+        access::{is_sensitive_path, GrantSource},
+        ensure_file_can_be_opened, FileServices,
+    },
     state::AppState,
 };
 
@@ -501,6 +504,12 @@ impl<'a> LocalWhitelistReferenceProvider<'a> {
             .resolve_workspace_directory(owner, parent_grant_id)?;
         let candidate = root.join(&clean_rel);
         validate_no_symlink_escape(&root, &clean_rel)?;
+        let canonical_candidate = std::fs::canonicalize(&candidate)?;
+        if is_sensitive_path(&canonical_candidate) {
+            return Err(access_denied(
+                "Sensitive system or credential paths cannot be accessed via reference tools",
+            ));
+        }
 
         let child_granted =
             self.files
@@ -1949,6 +1958,88 @@ mod tests {
             .unwrap_err();
         assert_eq!(err5.code, codes::ACCESS_DENIED);
         assert!(!err5.message.contains("TOP_SECRET_HOME_CONTENT"));
+
+        // Vector 6: Sensitive credential files inside an authorized Dialog workspace
+        // must be blocked before minting child grants, with zero content leak.
+        let ssh_dir = workspace.join(".ssh");
+        let aws_dir = workspace.join(".aws");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::create_dir_all(&aws_dir).unwrap();
+        std::fs::write(ssh_dir.join("id_rsa"), b"PRIVATE_SSH_KEY_MATERIAL").unwrap();
+        std::fs::write(
+            aws_dir.join("credentials"),
+            b"AWS_SECRET_ACCESS_KEY=SUPER_SECRET_AWS",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join(".npmrc"),
+            b"//registry/:_authToken=NPM_SECRET",
+        )
+        .unwrap();
+        std::fs::write(workspace.join(".env"), b"DATABASE_URL=DOTENV_SECRET_VALUE").unwrap();
+        std::fs::write(
+            workspace.join(".env.local"),
+            b"API_TOKEN=DOTENV_LOCAL_SECRET",
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join(".env.example"),
+            b"DATABASE_URL=postgres://example",
+        )
+        .unwrap();
+
+        let child_grants_before = state
+            .files
+            .access
+            .owner_source_grant_count("window-a", GrantSource::Child);
+        for (rel_path, secret_marker) in [
+            (".ssh/id_rsa", "PRIVATE_SSH_KEY_MATERIAL"),
+            (".aws/credentials", "SUPER_SECRET_AWS"),
+            (".npmrc", "NPM_SECRET"),
+            (".env", "DOTENV_SECRET_VALUE"),
+            (".env.local", "DOTENV_LOCAL_SECRET"),
+        ] {
+            let err = provider
+                .read_slice(
+                    "window-a",
+                    &ReferenceReadRequest {
+                        parent_grant_id: Some(ws_grant.grant_id.clone()),
+                        relative_path: Some(rel_path.to_owned()),
+                        ..ReferenceReadRequest::default()
+                    },
+                    &cancel,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                codes::ACCESS_DENIED,
+                "{rel_path} must be denied by sensitive path guard"
+            );
+            assert!(!err.message.contains(secret_marker));
+        }
+        assert_eq!(
+            state
+                .files
+                .access
+                .owner_source_grant_count("window-a", GrantSource::Child),
+            child_grants_before,
+            "sensitive path denial must not mint any child grant"
+        );
+
+        let env_example_res = provider
+            .read_slice(
+                "window-a",
+                &ReferenceReadRequest {
+                    parent_grant_id: Some(ws_grant.grant_id.clone()),
+                    relative_path: Some(".env.example".to_owned()),
+                    ..ReferenceReadRequest::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(env_example_res["success"], true);
 
         // Positive check: legitimate workspace child file succeeds read-only
         let ok_res = provider
