@@ -262,6 +262,7 @@ export const STRUCTURAL_TESTS = [
   'test-structural-runner.mjs',
   'test-superdoc-cjk-justify-distribute.mjs',
   'test-superdoc-cjk-line-breaking.mjs',
+  'test-superdoc-docgrid.mjs',
   'test-superdoc-float-available-width.mjs',
   'test-superdoc-footnote-layout.mjs',
   'test-superdoc-gutter-and-mirror-margins.mjs',
