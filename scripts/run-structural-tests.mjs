@@ -91,6 +91,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-autofilter-dollar-replacers.ts',
   'test-excel-autofilter-roundtrip.ts',
   'test-excel-canvas-transform-cache.ts',
+  'test-excel-cf-databar-color-gradation.mjs',
   'test-excel-cut-paste-and-formula-shift.mjs',
   'test-excel-dark-color-preservation.mjs',
   'test-excel-defined-names-cse-errors.ts',
