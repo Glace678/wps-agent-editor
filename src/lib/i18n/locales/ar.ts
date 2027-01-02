@@ -123,7 +123,7 @@ export const ar = {
     cancel: 'إلغاء',
     applying: 'جارٍ التطبيق...',
     cannotDeleteOnlySlide: 'يجب أن يحتوي العرض التقديمي على شريحة واحدة على الأقل.',
-    editorUnavailable: 'يتطلب التحرير البسيط Microsoft PowerPoint أو WPS Presentation.',
+    editorUnavailable: 'لم يتم العثور على محول Office متوافق لهذه العملية. ثبّت LibreOffice أو Microsoft PowerPoint أو WPS Presentation وحاول مرة أخرى، أو حوّل الملف إلى صيغة .pptx.',
     reuseFailed: 'تعذرت إعادة استخدام الشرائح المحددة.',
     reuseConformanceMismatch: 'لا يمكن إعادة استخدام الشرائح لأن العرض التقديمي المصدر يستخدم تنسيق {source} بينما يستخدم العرض التقديمي الحالي تنسيق {destination}. احفظ كلا الملفين بنفس تنسيق OOXML ثم أعد المحاولة.',
     editFailed: 'تعذر تحرير العرض التقديمي: {error}',

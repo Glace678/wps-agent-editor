@@ -123,7 +123,7 @@ export const ru = {
     cancel: 'Отмена',
     applying: 'Применение...',
     cannotDeleteOnlySlide: 'Презентация должна содержать хотя бы один слайд.',
-    editorUnavailable: 'Для простого редактирования требуется Microsoft PowerPoint или WPS Presentation.',
+    editorUnavailable: 'Не найден совместимый конвертер Office для этой операции. Установите LibreOffice, Microsoft PowerPoint или WPS Presentation и повторите попытку либо преобразуйте файл в формат .pptx.',
     reuseFailed: 'Не удалось повторно использовать выбранные слайды.',
     reuseConformanceMismatch: 'Невозможно повторно использовать слайды: исходная презентация использует формат {source}, а текущая — {destination}. Сохраните оба файла в одном формате OOXML и повторите попытку.',
     editFailed: 'Не удалось изменить презентацию: {error}',

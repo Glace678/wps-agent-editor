@@ -123,7 +123,7 @@ export const zhCN = {
     cancel: '取消',
     applying: '正在应用...',
     cannotDeleteOnlySlide: '演示文稿至少需要保留一张幻灯片。',
-    editorUnavailable: '简单编辑需要本机已安装 Microsoft PowerPoint 或 WPS 演示。',
+    editorUnavailable: '未找到可用于此操作的兼容 Office 转换程序。请安装 LibreOffice、Microsoft PowerPoint 或 WPS 演示后重试，也可以先将文件转换为 .pptx。',
     reuseFailed: '无法从所选演示文稿中重用幻灯片。',
     reuseConformanceMismatch: '无法重用幻灯片：源演示文稿为 {source} 格式，而当前演示文稿为 {destination} 格式。请先将两份文档另存为统一的 OOXML 格式后再导入。',
     editFailed: '无法修改演示文稿：{error}',

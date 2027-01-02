@@ -123,7 +123,7 @@ export const fr = {
     cancel: 'Annuler',
     applying: 'Application...',
     cannotDeleteOnlySlide: 'La présentation doit contenir au moins une diapositive.',
-    editorUnavailable: 'La modification simple nécessite Microsoft PowerPoint ou WPS Presentation.',
+    editorUnavailable: 'Aucun convertisseur Office compatible n’a été trouvé pour cette opération. Installez LibreOffice, Microsoft PowerPoint ou WPS Presentation et réessayez, ou convertissez le fichier au format .pptx.',
     reuseFailed: 'Impossible de réutiliser les diapositives sélectionnées.',
     reuseConformanceMismatch: 'Impossible de réutiliser les diapositives, car la présentation source utilise {source} tandis que la présentation actuelle utilise {destination}. Enregistrez les deux fichiers dans le même format OOXML, puis réessayez.',
     editFailed: 'Impossible de modifier la présentation : {error}',

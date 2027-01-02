@@ -123,7 +123,7 @@ export const pt = {
     cancel: 'Cancelar',
     applying: 'Aplicando...',
     cannotDeleteOnlySlide: 'A apresentação deve conter pelo menos um slide.',
-    editorUnavailable: 'A edição simples requer Microsoft PowerPoint ou WPS Presentation.',
+    editorUnavailable: 'Nenhum conversor do Office compatível foi encontrado para esta operação. Instale LibreOffice, Microsoft PowerPoint ou WPS Presentation e tente novamente, ou converta o arquivo para .pptx.',
     reuseFailed: 'Não foi possível reutilizar os slides selecionados.',
     reuseConformanceMismatch: 'Não é possível reutilizar os slides porque a apresentação de origem usa {source} enquanto a apresentação atual usa {destination}. Salve ambos os arquivos no mesmo formato OOXML e tente novamente.',
     editFailed: 'Não foi possível editar a apresentação: {error}',
