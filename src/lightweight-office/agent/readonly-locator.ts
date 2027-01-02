@@ -12,7 +12,7 @@ import type {
   StableNodeRef,
 } from '@/types/document'
 import type { PdfNormalizedRect } from '../pdf/mupdf-protocol'
-import { formatA1Ref, parseA1Range } from './excel-document-ops'
+import { formatA1Ref, parseA1Range, resolveExcelSheetReference } from './excel-document-ops'
 import { collectWordBlocks } from './word-document-ops'
 
 export type { DocVersionKey, LocateErrorCode, StableNodeRef }
@@ -357,7 +357,18 @@ function resolveExcelTarget(
     }
   }
 
-  const requestedSheet = (ref?.sheet ?? fb?.sheet ?? parsedRange?.sheet)?.trim()
+  const explicitSheet = ref?.sheet?.trim() || fb?.sheet?.trim() || undefined
+  const sheetResolution = resolveExcelSheetReference(explicitSheet, parsedRange?.sheet)
+  if (!sheetResolution.ok) {
+    return {
+      ok: false,
+      errorCode: 'NOT_FOUND',
+      resolvedVersion: version,
+      message: `Conflicting sheet "${sheetResolution.explicitSheet}" and range sheet "${sheetResolution.refSheet}"`,
+    }
+  }
+
+  const requestedSheet = sheetResolution.sheet
   const row = parsedRange?.startRow ?? ref?.row
   const col = parsedRange?.startCol ?? ref?.col
   const endRow = parsedRange?.endRow ?? row
