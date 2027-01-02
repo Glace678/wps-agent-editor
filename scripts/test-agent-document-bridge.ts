@@ -9490,6 +9490,276 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyPreviewWordMatchingAndCodeRangeParity(): Promise<void> {
+  // Helper: mutable structured Word editor for preview vs execute parity checks.
+  const createStructuredWordEditor = (initialParagraphs: string[]) => {
+    let paragraphs = [...initialParagraphs]
+    const buildDoc = () => {
+      const blocks = paragraphs.map((text) => ({
+        type: { name: 'paragraph' },
+        attrs: {},
+        isTextblock: true,
+        nodeSize: text.length + 2,
+        childCount: 1,
+        forEach(fn: (child: any, offset: number, idx: number) => void) {
+          fn({ isText: true, text, marks: [], nodeSize: text.length }, 0, 0)
+        },
+      }))
+      const contentSize = blocks.reduce((acc, b) => acc + b.nodeSize, 0)
+      return {
+        childCount: blocks.length,
+        content: { size: contentSize },
+        textContent: paragraphs.join('\n'),
+        forEach(fn: (child: any, offset: number, idx: number) => void) {
+          let offset = 0
+          for (let i = 0; i < blocks.length; i++) {
+            fn(blocks[i], offset, i)
+            offset += blocks[i].nodeSize
+          }
+        },
+      }
+    }
+    const editor = {
+      state: {
+        get doc() { return buildDoc() },
+        selection: { from: 1, to: 1 },
+        get tr() {
+          const ops: Array<{ text: string; from: number; to: number }> = []
+          return {
+            ops,
+            setMeta() { return this },
+            insertText(text: string, from: number, to: number) {
+              ops.push({ text, from, to })
+              return this
+            },
+          }
+        },
+      },
+      view: {
+        dispatch(tr: { ops?: Array<{ text: string; from: number; to: number }> }) {
+          for (const op of tr.ops ?? []) {
+            let offset = 0
+            for (let i = 0; i < paragraphs.length; i++) {
+              const size = paragraphs[i].length + 2
+              const contentFrom = offset + 1
+              const contentTo = offset + 1 + paragraphs[i].length
+              if (op.from >= contentFrom && op.to <= contentTo) {
+                const localStart = op.from - contentFrom
+                const localEnd = op.to - contentFrom
+                paragraphs = [
+                  ...paragraphs.slice(0, i),
+                  paragraphs[i].slice(0, localStart) + op.text + paragraphs[i].slice(localEnd),
+                  ...paragraphs.slice(i + 1),
+                ]
+                break
+              }
+              offset += size
+            }
+          }
+        },
+      },
+      commands: {},
+    }
+    return {
+      editor,
+      getParagraphs: () => [...paragraphs],
+    }
+  }
+
+  // A1: Word replaceText with before/after context anchors targets Block #2 (Section B), not Block #1.
+  {
+    const h = createStructuredWordEditor([
+      'Section A: status is draft for review.',
+      'Section B: status is draft for signoff.',
+    ])
+    documentBridge.setWord({ activeEditor: h.editor } as never, '/mock/a1-anchor.docx')
+    const cmd = {
+      action: 'replaceText' as const,
+      search: 'draft',
+      replace: 'final',
+      before: 'Section B: status is ',
+      after: ' for signoff.',
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, true, 'A1: anchored preview should be applicable')
+    assert.equal(preview.locationLabel, 'Block #2', 'A1: preview must point to Block #2')
+    assert.equal(preview.hunks.length, 1)
+    assert.equal(preview.hunks[0]?.label, 'Block #2')
+    assert.equal(preview.hunks[0]?.before, 'Section B: status is draft for signoff.')
+    assert.equal(preview.hunks[0]?.after, 'Section B: status is final for signoff.')
+    assert.equal(preview.target?.blockIndex, 2)
+
+    const exec = await documentBridge.execute(cmd) as { success: boolean }
+    assert.equal(exec.success, true)
+    assert.deepEqual(h.getParagraphs(), [
+      'Section A: status is draft for review.',
+      'Section B: status is final for signoff.',
+    ])
+    documentBridge.clear()
+  }
+
+  // A2: Ambiguous Word replaceText (multiple matches without all or occurrence) returns canApply: false.
+  {
+    const h = createStructuredWordEditor([
+      'Section A: status is draft.',
+      'Section B: status is draft.',
+    ])
+    documentBridge.setWord({ activeEditor: h.editor } as never, '/mock/a2-ambiguous.docx')
+    const cmd = {
+      action: 'replaceText' as const,
+      search: 'draft',
+      replace: 'final',
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, false, 'A2: ambiguous preview must return canApply: false')
+    assert.equal(preview.error, 'AMBIGUOUS_MATCH')
+
+    const exec = await documentBridge.execute(cmd) as { success: boolean; error?: string }
+    assert.equal(exec.success, false)
+    assert.equal(exec.error, 'AMBIGUOUS_MATCH')
+
+    // Valid all: true still succeeds in both preview and execute.
+    const allPreview = await documentBridge.preview({ ...cmd, all: true })
+    assert.equal(allPreview.canApply, true)
+    assert.equal(allPreview.hunks.length, 2)
+    assert.equal(allPreview.hunks[0]?.label, 'Block #1')
+    assert.equal(allPreview.hunks[1]?.label, 'Block #2')
+    documentBridge.clear()
+  }
+
+  // A3: Out-of-range occurrence returns canApply: false (never falls back to matchingBlocks[0]),
+  // and valid occurrence uses occurrence-level indexing within and across blocks.
+  {
+    const h = createStructuredWordEditor([
+      'First draft and second draft here.',
+      'Third draft in block two.',
+    ])
+    documentBridge.setWord({ activeEditor: h.editor } as never, '/mock/a3-occurrence.docx')
+
+    for (const badOcc of [99, 0, -1]) {
+      const badCmd = {
+        action: 'replaceText' as const,
+        search: 'draft',
+        replace: 'final',
+        occurrence: badOcc,
+      }
+      const badPreview = await documentBridge.preview(badCmd)
+      assert.equal(badPreview.canApply, false, `A3: occurrence=${badOcc} preview must return canApply: false`)
+      assert.equal(badPreview.error, 'OCCURRENCE_OUT_OF_RANGE')
+
+      const badExec = await documentBridge.execute(badCmd) as { success: boolean; error?: string }
+      assert.equal(badExec.success, false)
+      assert.equal(badExec.error, 'OCCURRENCE_OUT_OF_RANGE')
+    }
+
+    // Occurrence #2 is the second "draft" inside Block #1 (occurrence-level, not Block #2).
+    const occ2Cmd = {
+      action: 'replaceText' as const,
+      search: 'draft',
+      replace: 'final',
+      occurrence: 2,
+    }
+    const occ2Preview = await documentBridge.preview(occ2Cmd)
+    assert.equal(occ2Preview.canApply, true)
+    assert.equal(occ2Preview.locationLabel, 'Block #1')
+    assert.equal(occ2Preview.hunks[0]?.after, 'First draft and second final here.')
+
+    const occ2Exec = await documentBridge.execute(occ2Cmd) as { success: boolean }
+    assert.equal(occ2Exec.success, true)
+    assert.deepEqual(h.getParagraphs(), [
+      'First draft and second final here.',
+      'Third draft in block two.',
+    ])
+    documentBridge.clear()
+  }
+
+  // A4: blockIndex filter miss returns canApply: false (never bypassed by fallbackText.includes).
+  {
+    const h = createStructuredWordEditor([
+      'Only block one mentions alpha.',
+      'Block two has unrelated content.',
+    ])
+    documentBridge.setWord({ activeEditor: h.editor } as never, '/mock/a4-block-filter.docx')
+    const cmd = {
+      action: 'replaceText' as const,
+      search: 'alpha',
+      replace: 'beta',
+      blockIndex: 2,
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, false, 'A4: blockIndex miss preview must return canApply: false')
+    assert.equal(preview.error, 'MATCH_NOT_FOUND')
+
+    const exec = await documentBridge.execute(cmd) as { success: boolean; error?: string }
+    assert.equal(exec.success, false)
+    assert.equal(exec.error, 'MATCH_NOT_FOUND')
+    documentBridge.clear()
+  }
+
+  // B1 & B2: CodeEditor preview validates reversed ranges and out-of-bounds line/column (matches executeCodeCommand).
+  {
+    let codeLines = ['line one', 'line two', 'line three']
+    let codePos = { lineNumber: 1, column: 1 }
+    const editor: CodeEditorAdapter = {
+      getValue: () => codeLines.join('\n'),
+      getPosition: () => codePos,
+      getLineCount: () => codeLines.length,
+      getLineMaxColumn: (line) => (codeLines[line - 1]?.length ?? 0) + 1,
+      executeEdits: () => {
+        throw new Error('invalid code range must never execute edits')
+      },
+      setPosition: (p) => { codePos = p },
+      revealPositionInCenter: () => {},
+    }
+    documentBridge.setCodeEditor(editor, '/mock/b1-b2-range.ts')
+
+    // B1: Reversed ranges (multi-line L3:1 -> L1:1 and same-line L1:6 -> L1:2).
+    for (const reversedCmd of [
+      { action: 'replaceCodeRange' as const, line: 3, column: 1, endLine: 1, endColumn: 1, replace: 'X' },
+      { action: 'deleteCodeRange' as const, line: 1, column: 6, endLine: 1, endColumn: 2 },
+    ]) {
+      const preview = await documentBridge.preview(reversedCmd)
+      assert.equal(preview.canApply, false, 'B1: reversed code range preview must return canApply: false')
+      assert.equal(preview.error, 'INVALID_RANGE')
+
+      const exec = await documentBridge.execute(reversedCmd) as { success: boolean; error?: string }
+      assert.equal(exec.success, false)
+      assert.equal(exec.error, 'INVALID_RANGE')
+    }
+
+    // B2: Out-of-bounds line/column (line: 999, line: 0, column: 999, missing column).
+    for (const oobCmd of [
+      { action: 'insertCodeText' as const, line: 999, column: 1, text: 'oops' },
+      { action: 'insertCodeText' as const, line: 0, column: 1, text: 'oops' },
+      { action: 'replaceCodeRange' as const, line: 1, column: 999, endLine: 1, endColumn: 999, replace: 'oops' },
+      { action: 'deleteCodeRange' as const, line: 1, column: 1, endLine: 999, endColumn: 1 },
+    ]) {
+      const preview = await documentBridge.preview(oobCmd)
+      assert.equal(preview.canApply, false, 'B2: out-of-bounds code range preview must return canApply: false')
+      assert.equal(preview.error, 'INVALID_RANGE')
+
+      const exec = await documentBridge.execute(oobCmd) as { success: boolean; error?: string }
+      assert.equal(exec.success, false)
+      assert.equal(exec.error, 'INVALID_RANGE')
+    }
+
+    // Positive control: valid code range preview still succeeds with preserved format.
+    const validPreview = await documentBridge.preview({
+      action: 'replaceCodeRange',
+      line: 1,
+      column: 1,
+      endLine: 2,
+      endColumn: 5,
+      replace: 'updated',
+    })
+    assert.equal(validPreview.canApply, true)
+    assert.equal(validPreview.locationLabel, 'L1:1-L2:5')
+    assert.equal(validPreview.hunks[0]?.before, 'line one\nline')
+    assert.equal(validPreview.hunks[0]?.after, 'updated')
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9796,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyPreviewWordMatchingAndCodeRangeParity()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

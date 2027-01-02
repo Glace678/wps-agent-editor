@@ -10,6 +10,7 @@ import type {
   PdfDocumentBridgeAdapter,
 } from '@/types/document'
 import { formatA1Ref, parseA1Ref } from './excel-document-ops'
+import { buildNormalizedMapping } from './word-document-ops'
 import {
   applyExcelWritesToOverlay,
   applyTextRanges,
@@ -26,6 +27,7 @@ import {
   type PdfBatchStepRecord,
   type VirtualExcelSheetOverlay,
   type VirtualPdfDocument,
+  type VirtualWordBlock,
   type VirtualWordBlocks,
 } from './virtual-batch-state'
 
@@ -300,6 +302,110 @@ function previewExcelCommand(
   }
 }
 
+interface WordPreviewMatchCandidate {
+  block: VirtualWordBlock
+  charStart: number
+  charEnd: number
+}
+
+function findWordPreviewMatchesInText(
+  text: string,
+  search: string,
+  mode: 'exact' | 'normalized',
+): Array<{ charStart: number; charEnd: number }> {
+  const results: Array<{ charStart: number; charEnd: number }> = []
+  if (!search) return results
+
+  if (mode === 'exact') {
+    let idx = 0
+    while (idx <= text.length - search.length) {
+      const found = text.indexOf(search, idx)
+      if (found < 0) break
+      results.push({ charStart: found, charEnd: found + search.length })
+      idx = found + Math.max(1, search.length)
+    }
+    return results
+  }
+
+  const normNeedle = buildNormalizedMapping(search).normalized
+  if (!normNeedle) return results
+  const map = buildNormalizedMapping(text)
+  let idx = 0
+  while (idx <= map.normalized.length - normNeedle.length) {
+    const found = map.normalized.indexOf(normNeedle, idx)
+    if (found < 0) break
+    const rawStart = map.rawStarts[found]
+    const rawEnd = map.rawEnds[found + normNeedle.length - 1]
+    if (rawStart !== undefined && rawEnd !== undefined && rawEnd >= rawStart) {
+      results.push({ charStart: rawStart, charEnd: rawEnd })
+    }
+    idx = found + Math.max(1, normNeedle.length)
+  }
+  return results
+}
+
+function collectWordPreviewCandidates(
+  blocks: readonly VirtualWordBlock[],
+  search: string,
+  blockFilter?: number,
+): WordPreviewMatchCandidate[] {
+  const targetBlocks = blockFilter !== undefined
+    ? blocks.filter((b) => b.blockIndex === blockFilter)
+    : blocks
+
+  const scan = (mode: 'exact' | 'normalized'): WordPreviewMatchCandidate[] => {
+    const out: WordPreviewMatchCandidate[] = []
+    for (const block of targetBlocks) {
+      for (const hit of findWordPreviewMatchesInText(block.text, search, mode)) {
+        out.push({ block, charStart: hit.charStart, charEnd: hit.charEnd })
+      }
+    }
+    return out
+  }
+
+  const exact = scan('exact')
+  if (exact.length > 0) return exact
+  return scan('normalized')
+}
+
+function matchesWordAnchors(
+  text: string,
+  charStart: number,
+  charEnd: number,
+  before?: string,
+  after?: string,
+): boolean {
+  if (!before && !after) return true
+  if (before) {
+    const left = text.slice(Math.max(0, charStart - before.length - 48), charStart)
+    const normBefore = buildNormalizedMapping(before).normalized
+    if (!left.includes(before) && !buildNormalizedMapping(left).normalized.includes(normBefore)) {
+      return false
+    }
+  }
+  if (after) {
+    const right = text.slice(charEnd, Math.min(text.length, charEnd + after.length + 48))
+    const normAfter = buildNormalizedMapping(after).normalized
+    if (!right.includes(after) && !buildNormalizedMapping(right).normalized.includes(normAfter)) {
+      return false
+    }
+  }
+  return true
+}
+
+function applySpansToText(
+  text: string,
+  spans: ReadonlyArray<{ charStart: number; charEnd: number }>,
+  replace: string,
+): string {
+  let result = text
+  const ordered = [...spans].sort((a, b) => b.charStart - a.charStart)
+  for (const span of ordered) {
+    result = `${result.slice(0, span.charStart)}${replace}${result.slice(span.charEnd)}`
+  }
+  return result
+}
+
 function previewWordCommand(
   snapshot: DocumentPreviewSnapshot,
   command: AgentEditCommand,
@@ -328,19 +434,69 @@ function previewWordCommand(
     const blockFilter = typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)
       ? Math.floor(command.blockIndex)
       : undefined
-    const matchingBlocks = blocks.filter((b) => {
-      if (blockFilter !== undefined && b.blockIndex !== blockFilter) return false
-      return b.text.includes(search)
-    })
-    if (matchingBlocks.length > 0) {
-      const selected = command.all ? matchingBlocks : [matchingBlocks[Math.max(0, (command.occurrence ?? 1) - 1)] ?? matchingBlocks[0]!]
-      const hunks: DocumentDiffHunk[] = selected.slice(0, MAX_BATCH_HUNKS).map((block) => {
-        const idx = block.text.indexOf(search)
-        const afterText = command.all
-          ? block.text.split(search).join(replace)
-          : block.text.replace(search, () => replace)
+    const locationOnMiss = blockFilter !== undefined ? `Block #${blockFilter}` : 'Document'
+
+    if (currentState.hasStructuredBlocks || blocks.length > 0) {
+      const rawCandidates = collectWordPreviewCandidates(blocks, search, blockFilter)
+      const anchored = rawCandidates.filter((c) =>
+        matchesWordAnchors(c.block.text, c.charStart, c.charEnd, command.before, command.after),
+      )
+
+      if (anchored.length === 0) {
+        return {
+          ...base,
+          canApply: false,
+          locationLabel: locationOnMiss,
+          summary: `Match not found for "${clipSnippet(search, 30)}"`,
+          hunks: [],
+          error: 'MATCH_NOT_FOUND',
+        }
+      }
+
+      let selected: WordPreviewMatchCandidate[]
+      if (command.all) {
+        selected = anchored
+      } else if (typeof command.occurrence === 'number' && Number.isFinite(command.occurrence)) {
+        const occ = Math.floor(command.occurrence)
+        if (occ < 1 || occ > anchored.length) {
+          return {
+            ...base,
+            canApply: false,
+            locationLabel: locationOnMiss,
+            summary: `Occurrence #${occ} out of range (found ${anchored.length})`,
+            hunks: [],
+            error: 'OCCURRENCE_OUT_OF_RANGE',
+          }
+        }
+        selected = [anchored[occ - 1]!]
+      } else if (anchored.length > 1) {
+        return {
+          ...base,
+          canApply: false,
+          locationLabel: locationOnMiss,
+          summary: `Ambiguous match for "${clipSnippet(search, 30)}" (${anchored.length} occurrences)`,
+          hunks: [],
+          error: 'AMBIGUOUS_MATCH',
+        }
+      } else {
+        selected = [anchored[0]!]
+      }
+
+      const byBlock = new Map<number, { block: VirtualWordBlock; matches: WordPreviewMatchCandidate[] }>()
+      for (const match of selected) {
+        const existing = byBlock.get(match.block.blockIndex)
+        if (existing) {
+          existing.matches.push(match)
+        } else {
+          byBlock.set(match.block.blockIndex, { block: match.block, matches: [match] })
+        }
+      }
+
+      const hunks: DocumentDiffHunk[] = [...byBlock.values()].slice(0, MAX_BATCH_HUNKS).map(({ block, matches }) => {
+        const firstMatch = matches[0]!
+        const afterText = applySpansToText(block.text, matches, replace)
         const offset = typeof block.contentFrom === 'number'
-          ? (idx >= 0 ? block.contentFrom + idx : block.contentFrom)
+          ? block.contentFrom + firstMatch.charStart
           : undefined
         const target: DocumentLocateTarget = {
           filePath: snapshot.filePath ?? undefined,
@@ -366,9 +522,20 @@ function previewWordCommand(
           target,
         }
       })
+
       if (virtualWord) {
-        virtualWord.value = step.nextState
+        const nextBlocks = blocks.map((b) => {
+          const entry = byBlock.get(b.blockIndex)
+          if (!entry) return b
+          return { ...b, text: applySpansToText(b.text, entry.matches, replace) }
+        })
+        virtualWord.value = {
+          blocks: nextBlocks,
+          fallbackText: nextBlocks.map((b) => b.text).join('\n'),
+          hasStructuredBlocks: currentState.hasStructuredBlocks,
+        }
       }
+
       return {
         ...base,
         canApply: true,
@@ -378,19 +545,83 @@ function previewWordCommand(
         target: hunks[0]?.target,
       }
     }
+
+    // Unstructured fallback Word document (e.g. lightweight descendants-only mock doc).
+    if (blockFilter !== undefined && blockFilter !== 1) {
+      return {
+        ...base,
+        canApply: false,
+        locationLabel: locationOnMiss,
+        summary: `Match not found for "${clipSnippet(search, 30)}"`,
+        hunks: [],
+        error: 'MATCH_NOT_FOUND',
+      }
+    }
+
+    const fallbackExact = findWordPreviewMatchesInText(fallbackText, search, 'exact')
+    const fallbackRaw = fallbackExact.length > 0
+      ? fallbackExact
+      : findWordPreviewMatchesInText(fallbackText, search, 'normalized')
+    const fallbackAnchored = fallbackRaw.filter((hit) =>
+      matchesWordAnchors(fallbackText, hit.charStart, hit.charEnd, command.before, command.after),
+    )
+
+    if (fallbackAnchored.length === 0) {
+      return {
+        ...base,
+        canApply: false,
+        locationLabel: locationOnMiss,
+        summary: `Match not found for "${clipSnippet(search, 30)}"`,
+        hunks: [],
+        error: 'MATCH_NOT_FOUND',
+      }
+    }
+
+    let selectedFallback: Array<{ charStart: number; charEnd: number }>
+    if (command.all) {
+      selectedFallback = fallbackAnchored
+    } else if (typeof command.occurrence === 'number' && Number.isFinite(command.occurrence)) {
+      const occ = Math.floor(command.occurrence)
+      if (occ < 1 || occ > fallbackAnchored.length) {
+        return {
+          ...base,
+          canApply: false,
+          locationLabel: locationOnMiss,
+          summary: `Occurrence #${occ} out of range (found ${fallbackAnchored.length})`,
+          hunks: [],
+          error: 'OCCURRENCE_OUT_OF_RANGE',
+        }
+      }
+      selectedFallback = [fallbackAnchored[occ - 1]!]
+    } else if (fallbackAnchored.length > 1) {
+      return {
+        ...base,
+        canApply: false,
+        locationLabel: locationOnMiss,
+        summary: `Ambiguous match for "${clipSnippet(search, 30)}" (${fallbackAnchored.length} occurrences)`,
+        hunks: [],
+        error: 'AMBIGUOUS_MATCH',
+      }
+    } else {
+      selectedFallback = [fallbackAnchored[0]!]
+    }
+
     const target: DocumentLocateTarget = {
       filePath: snapshot.filePath ?? undefined,
       engine: 'superdoc',
       blockIndex: command.blockIndex,
       searchText: search,
     }
-    const canApply = fallbackText.includes(search) || blocks.length === 0
-    if (canApply && virtualWord) {
-      virtualWord.value = step.nextState
+    if (virtualWord) {
+      virtualWord.value = {
+        blocks,
+        fallbackText: applySpansToText(fallbackText, selectedFallback, replace),
+        hasStructuredBlocks: currentState.hasStructuredBlocks,
+      }
     }
     return {
       ...base,
-      canApply,
+      canApply: true,
       locationLabel: command.blockIndex ? `Block #${command.blockIndex}` : 'Document',
       summary: `Replace "${clipSnippet(search, 30)}"`,
       hunks: [{ label: command.blockIndex ? `Block #${command.blockIndex}` : undefined, before: clipSnippet(search), after: clipSnippet(replace), target }],
@@ -890,11 +1121,69 @@ function previewTextOrCodeCommand(
     if (!snapshot.codeEditor) {
       return { ...base, canApply: false, locationLabel: '', summary: 'Code editor not ready', hunks: [], error: 'Code editor not ready' }
     }
-    const cursor = snapshot.codeEditor.getPosition() ?? { lineNumber: 1, column: 1 }
-    const startLine = command.line ?? (command.position === 'start' ? 1 : command.position === 'end' ? snapshot.codeEditor.getLineCount() : cursor.lineNumber)
-    const startCol = command.column ?? (command.position === 'start' ? 1 : command.position === 'end' ? snapshot.codeEditor.getLineMaxColumn(startLine) : cursor.column)
-    const endLine = command.endLine ?? startLine
-    const endCol = command.endColumn ?? startCol
+    const sourceLines = virtualText ? source.split('\n') : null
+    const lineCount = Math.max(1, sourceLines ? sourceLines.length : snapshot.codeEditor.getLineCount())
+    const getMaxColumn = (lineNumber: number): number => {
+      if (sourceLines) {
+        const rawLine = sourceLines[lineNumber - 1] ?? ''
+        return Math.max(1, rawLine.replace(/\r$/, '').length + 1)
+      }
+      return Math.max(1, snapshot.codeEditor!.getLineMaxColumn(lineNumber))
+    }
+    const validatePos = (
+      line: unknown,
+      column: unknown,
+    ): { lineNumber: number; column: number } | null => {
+      if (typeof line !== 'number' || !Number.isInteger(line)) return null
+      if (typeof column !== 'number' || !Number.isInteger(column)) return null
+      if (line < 1 || line > lineCount) return null
+      const maxColumn = getMaxColumn(line)
+      if (column < 1 || column > maxColumn) return null
+      return { lineNumber: line, column }
+    }
+    const invalidRangePreview = (): DocumentOperationPreview => ({
+      ...base,
+      canApply: false,
+      locationLabel: '',
+      summary: 'INVALID_RANGE',
+      hunks: [],
+      error: 'INVALID_RANGE',
+    })
+
+    let start: { lineNumber: number; column: number }
+    if (command.line !== undefined || command.column !== undefined) {
+      const validated = validatePos(command.line, command.column)
+      if (!validated) return invalidRangePreview()
+      start = validated
+    } else {
+      const cursor = snapshot.codeEditor.getPosition() ?? { lineNumber: 1, column: 1 }
+      const defaultPos = command.position === 'start'
+        ? { lineNumber: 1, column: 1 }
+        : command.position === 'end'
+          ? { lineNumber: lineCount, column: getMaxColumn(lineCount) }
+          : cursor
+      const validated = validatePos(defaultPos.lineNumber, defaultPos.column)
+      if (!validated) return invalidRangePreview()
+      start = validated
+    }
+
+    let end: { lineNumber: number; column: number }
+    if (command.endLine !== undefined || command.endColumn !== undefined) {
+      const validatedEnd = validatePos(command.endLine, command.endColumn)
+      const ordered = validatedEnd !== null && (
+        validatedEnd.lineNumber > start.lineNumber
+        || (validatedEnd.lineNumber === start.lineNumber && validatedEnd.column >= start.column)
+      )
+      if (!validatedEnd || !ordered) return invalidRangePreview()
+      end = validatedEnd
+    } else {
+      end = { ...start }
+    }
+
+    const startLine = start.lineNumber
+    const startCol = start.column
+    const endLine = end.lineNumber
+    const endCol = end.column
     const startOffset = lineColumnToOffset(source, startLine, startCol)
     const endOffset = lineColumnToOffset(source, endLine, endCol)
     const replacement = command.action === 'deleteCodeRange'
