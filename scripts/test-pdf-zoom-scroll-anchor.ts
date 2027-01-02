@@ -184,14 +184,144 @@ async function main(): Promise<void> {
     }
   }
 
-  // 5. Source wiring & audit fix guards
+  // 5. 50-page portrait PDF at page 40 under custom zoom: single <-> two-page layout toggle
+  {
+    const pages50 = makePortraitPages(50)
+    const displayWidth = 800
+    const clientHeight = 800
+    const targetPageIndex = 39 // page 40 (1-indexed, even page in two-page spread [39, 40])
+    const singleBands = computePdfPageBands(pages50, 0, displayWidth, 'single')
+    const twoBands = computePdfPageBands(pages50, 0, displayWidth, 'two')
+
+    for (const ratio of [0.2, 0.5, 0.8]) {
+      const bandSingle = singleBands[targetPageIndex]
+      const initialScrollTop = bandSingle.top + ratio * bandSingle.height - clientHeight / 2
+
+      // Without scroll anchor restoration, keeping initialScrollTop in two-page layout
+      // would clamp near the end of the 50-page document (page 49/50).
+      const twoLastBottom = twoBands[twoBands.length - 1].bottom
+      const unclampedTwoScrollTop = Math.min(
+        Math.max(0, twoLastBottom + CONTAINER_PADDING - clientHeight),
+        initialScrollTop,
+      )
+      const brokenVisible = computeVisiblePageRange(
+        twoBands,
+        unclampedTwoScrollTop,
+        unclampedTwoScrollTop + clientHeight,
+        targetPageIndex,
+        pages50.length,
+      )
+      assert.ok(brokenVisible.nearest >= 47, `expected unanchored layout switch to jump near end, got page ${brokenVisible.nearest + 1}`)
+
+      // With scroll anchor restoration: single -> two stays on page 39-40 (exact page 40)
+      const anchorSingle = capturePdfScrollAnchor(singleBands, initialScrollTop, clientHeight, targetPageIndex)
+      assert.ok(anchorSingle && anchorSingle.pageIndex === targetPageIndex)
+      const scrollTopTwo = resolvePdfScrollTop(twoBands, anchorSingle, clientHeight)
+      const visibleTwo = computeVisiblePageRange(
+        twoBands,
+        scrollTopTwo,
+        scrollTopTwo + clientHeight,
+        targetPageIndex,
+        pages50.length,
+      )
+      assert.ok(
+        visibleTwo.nearest === targetPageIndex || visibleTwo.nearest === targetPageIndex - 1,
+        `expected page 39-40 after switching to two-page layout, got page ${visibleTwo.nearest + 1}`,
+      )
+      assert.equal(visibleTwo.nearest, targetPageIndex)
+
+      // Returning from even page 40 in two-page spread -> single stays anchored on page 40
+      const anchorTwo = capturePdfScrollAnchor(twoBands, scrollTopTwo, clientHeight, targetPageIndex)
+      assert.ok(anchorTwo && anchorTwo.pageIndex === targetPageIndex)
+      const scrollTopBack = resolvePdfScrollTop(singleBands, anchorTwo, clientHeight)
+      const visibleBack = computeVisiblePageRange(
+        singleBands,
+        scrollTopBack,
+        scrollTopBack + clientHeight,
+        targetPageIndex,
+        pages50.length,
+      )
+      assert.equal(visibleBack.nearest, targetPageIndex)
+      assert.ok(Math.abs(scrollTopBack - initialScrollTop) <= 1)
+    }
+  }
+
+  // 6. 50-page portrait PDF at page 40 under custom zoom: 0° <-> 90° view rotation
+  {
+    const pages50 = makePortraitPages(50)
+    const displayWidth = 800
+    const clientWidth = 1000
+    const clientHeight = 800
+    const targetPageIndex = 39 // page 40
+    const bands0 = computePdfPageBands(pages50, 0, displayWidth, 'single')
+    const bands90 = computePdfPageBands(pages50, 90, displayWidth, 'single')
+
+    for (const ratio of [0.2, 0.5, 0.8]) {
+      const band0 = bands0[targetPageIndex]
+      const initialScrollTop = band0.top + ratio * band0.height - clientHeight / 2
+
+      // Without scroll anchor restoration, rotating 0° -> 90° shrinks total height
+      // and clamps scrollTop near page 49/50.
+      const rot90LastBottom = bands90[bands90.length - 1].bottom
+      const unclampedRot90ScrollTop = Math.min(
+        Math.max(0, rot90LastBottom + CONTAINER_PADDING - clientHeight),
+        initialScrollTop,
+      )
+      const brokenVisible = computeVisiblePageRange(
+        bands90,
+        unclampedRot90ScrollTop,
+        unclampedRot90ScrollTop + clientHeight,
+        targetPageIndex,
+        pages50.length,
+      )
+      assert.ok(brokenVisible.nearest >= 47, `expected unanchored rotation to jump near end, got page ${brokenVisible.nearest + 1}`)
+
+      // With scroll anchor restoration: 0° -> 90° stays anchored on page 40
+      const anchor0 = capturePdfScrollAnchor(bands0, initialScrollTop, clientHeight, targetPageIndex)
+      assert.ok(anchor0 && anchor0.pageIndex === targetPageIndex)
+      const scrollTop90 = resolvePdfScrollTop(bands90, anchor0, clientHeight)
+      const visible90 = computeVisiblePageRange(
+        bands90,
+        scrollTop90,
+        scrollTop90 + clientHeight,
+        targetPageIndex,
+        pages50.length,
+      )
+      assert.equal(visible90.nearest, targetPageIndex)
+
+      // 90° -> 0° restores back to page 40 at the same offset
+      const anchor90 = capturePdfScrollAnchor(bands90, scrollTop90, clientHeight, targetPageIndex)
+      assert.ok(anchor90 && anchor90.pageIndex === targetPageIndex)
+      const scrollTopBack = resolvePdfScrollTop(bands0, anchor90, clientHeight)
+      const visibleBack = computeVisiblePageRange(
+        bands0,
+        scrollTopBack,
+        scrollTopBack + clientHeight,
+        targetPageIndex,
+        pages50.length,
+      )
+      assert.equal(visibleBack.nearest, targetPageIndex)
+      assert.ok(Math.abs(scrollTopBack - initialScrollTop) <= 1)
+    }
+
+    // Horizontal scroll clamping when rotating in zoomed / fit-page views
+    const zoomedScrollLeft = resolvePdfScrollLeft(500, clientWidth, 1600, 1600, 'single', 'single')
+    assert.ok(zoomedScrollLeft >= 0 && zoomedScrollLeft <= 1600 + CONTAINER_H_PADDING - clientWidth)
+    const narrowedScrollLeft = resolvePdfScrollLeft(500, clientWidth, 1600, 800, 'single', 'single')
+    assert.equal(narrowedScrollLeft, 0)
+  }
+
+  // 7. Source wiring & audit fix guards
   {
     const viewerSrc = fs.readFileSync(path.join(repoRoot, 'src', 'lightweight-office', 'editors', 'PdfViewer.tsx'), 'utf8')
     assert.ok(viewerSrc.includes('computePdfPageBands(pages, rotation, displayWidth, layout)'))
     assert.ok(viewerSrc.includes('capturePdfScrollAnchor(') && viewerSrc.includes('resolvePdfScrollTop('))
     assert.ok(viewerSrc.includes('resolvePdfScrollLeft('))
     assert.ok(viewerSrc.includes('justRestoredScrollRef.current = true'))
-    assert.ok(viewerSrc.includes('previous.rotation === rotation'))
+    assert.ok(viewerSrc.includes('previous.displayWidth !== displayWidth'))
+    assert.ok(viewerSrc.includes('previous.layout !== layout'))
+    assert.ok(viewerSrc.includes('previous.rotation !== rotation'))
+    assert.ok(!viewerSrc.includes('previous.rotation === rotation'), 'scroll anchor effect must not exclude rotation changes')
     assert.ok(!viewerSrc.includes('pendingZoomSnapshotRef'), 'must not mutate pendingZoomSnapshotRef during render')
 
     const viewportSrc = fs.readFileSync(path.join(repoRoot, 'src', 'lightweight-office', 'editors', 'use-pdf-viewport.ts'), 'utf8')
