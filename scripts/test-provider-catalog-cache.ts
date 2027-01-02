@@ -714,6 +714,128 @@ async function testProviderCatalogClearedSubscription() {
   }
 }
 
+async function testSlowListDoesNotResurrectDeletedProvider() {
+  invalidateProviderCatalog()
+
+  const slowList = createDeferred<ProviderDefinition[]>()
+  const deletedById = createDeferred<ProviderDefinition | null>()
+  let getCalls = 0
+  let deletedExists = false
+
+  desktopApi.providers.list = () => slowList.promise
+  desktopApi.providers.get = (id) => {
+    if (id === 'custom-deleted') {
+      getCalls += 1
+      if (getCalls === 1) {
+        return deletedById.promise
+      }
+      return Promise.resolve(deletedExists ? makeProvider('custom-deleted', 'Recreated Custom', true) : null)
+    }
+    return Promise.resolve(null)
+  }
+
+  // Older list() starts first (seq=1), then loadProviderById('custom-deleted') starts (seq=2) and resolves null.
+  const listPromise = loadProviderCatalog()
+  const deletedPromise = loadProviderById('custom-deleted', { force: true })
+
+  deletedById.resolve(null)
+  assert.equal(await deletedPromise, null)
+
+  // Older list() resolves afterwards containing the already-deleted provider.
+  slowList.resolve([
+    makeProvider('custom-deleted', 'Deleted Custom', true),
+    makeProvider('openai', 'OpenAI'),
+  ])
+  await listPromise
+
+  // Fallback to cachedCatalog must respect providerLatestResolvedSeq and must not resurrect custom-deleted.
+  assert.equal(
+    getCachedProvider('custom-deleted'),
+    null,
+    'getCachedProvider must not resurrect deleted provider from older cachedCatalog',
+  )
+  assert.equal(
+    getCachedProvider('openai')?.name,
+    'OpenAI',
+    'unrelated providers from cachedCatalog must still hit cache normally',
+  )
+
+  // Subsequent non-forced loadProviderById must not return stale cachedCatalog entry either.
+  assert.equal(await loadProviderById('custom-deleted'), null)
+  assert.equal(getCalls, 2)
+  assert.equal(getCachedProvider('custom-deleted'), null)
+
+  // Once recreated, forced catalog refresh or subsequent lookup sees the new provider normally.
+  deletedExists = true
+  desktopApi.providers.list = async () => [
+    makeProvider('openai', 'OpenAI'),
+    makeProvider('custom-deleted', 'Recreated Custom', true),
+  ]
+  await loadProviderCatalog({ force: true })
+  assert.equal(getCachedProvider('custom-deleted')?.name, 'Recreated Custom')
+}
+
+async function testNullProviderByIdPrunesWarmCachedCatalog() {
+  invalidateProviderCatalog()
+
+  const openai = makeProvider('openai', 'OpenAI')
+  const deletedCustom = makeProvider('custom-deleted', 'Deleted Custom', true)
+  let getCalls = 0
+
+  desktopApi.providers.list = async () => [openai, deletedCustom]
+  desktopApi.providers.get = async (id) => {
+    getCalls += 1
+    if (id === 'custom-deleted') {
+      return null
+    }
+    return null
+  }
+
+  // Warm cachedCatalog with both providers.
+  await loadProviderCatalog()
+  assert.equal(getCachedProvider('custom-deleted')?.name, 'Deleted Custom')
+  assert.equal(getCachedProvider('openai')?.name, 'OpenAI')
+
+  // Single forced lookup confirms custom-deleted no longer exists.
+  assert.equal(await loadProviderById('custom-deleted', { force: true }), null)
+  assert.equal(getCalls, 1)
+
+  // Both providerByIdCache and cachedCatalog must no longer contain custom-deleted.
+  assert.equal(
+    getCachedProvider('custom-deleted'),
+    null,
+    'getCachedProvider must not resurrect provider pruned by null loadProviderById',
+  )
+  assert.deepEqual(
+    getCachedProviderCatalog()?.map((provider) => provider.id),
+    ['openai'],
+    'cachedCatalog must synchronously remove provider confirmed null by newer loadProviderById',
+  )
+  assert.equal(
+    await loadProviderById('custom-deleted'),
+    null,
+    'non-forced loadProviderById must not resurrect pruned provider from cachedCatalog',
+  )
+  assert.equal(getCalls, 2)
+  assert.equal(getCachedProvider('openai')?.name, 'OpenAI')
+
+  // If the pruned provider was the sole entry in cachedCatalog, cachedCatalog must reset to null (not []).
+  invalidateProviderCatalog()
+  desktopApi.providers.list = async () => [deletedCustom]
+  await loadProviderCatalog()
+  assert.deepEqual(
+    getCachedProviderCatalog()?.map((provider) => provider.id),
+    ['custom-deleted'],
+  )
+  assert.equal(await loadProviderById('custom-deleted', { force: true }), null)
+  assert.equal(
+    getCachedProviderCatalog(),
+    null,
+    'pruning the last provider from cachedCatalog must clear cachedCatalog instead of caching []',
+  )
+  assert.equal(getCachedProvider('custom-deleted'), null)
+}
+
 async function main() {
   const originalList = desktopApi.providers.list
   const originalGet = desktopApi.providers.get
@@ -734,6 +856,8 @@ async function main() {
     await testDesktopProviderMutationsInvalidateCache()
     await testCacheLifecycleRegistrationAndEviction()
     await testProviderCatalogClearedSubscription()
+    await testSlowListDoesNotResurrectDeletedProvider()
+    await testNullProviderByIdPrunesWarmCachedCatalog()
     console.log('Provider catalog cache regression checks passed')
   } finally {
     desktopApi.providers.list = originalList
