@@ -27,7 +27,6 @@ import { configureMonacoEnvironment } from '../utils/code-monaco-environment'
 import { clampCodeFontSize, CODE_FONT_SIZE_DEFAULT, DEBUGGER_EXTENSIONS, decodeSource, escapeRegExp, getDarkTheme, LEGACY_CODE_FONT_SIZE_KEY, NO_BREAKPOINTS } from '../utils/code-editor-constants'
 import { invalidatePreparedFileCache, readFileBytes } from '../utils/file-io'
 import {
-  checkSaveConflict,
   isFileConflictError,
   readFileBaselineStat,
   resolveFileConflictChoice,
@@ -256,30 +255,6 @@ export function CodeEditor({
         onSaveSuccess()
       }
       try {
-        if (targetPath) {
-          const decision = await checkSaveConflict({
-            filePath: targetPath,
-            baseline: baselineStatRef.current,
-            stat: (path) => desktopApi.files.stat(path),
-            confirm: (message) => confirmDialog(message),
-            conflictMessage: t('appShell.externalSaveConflict'),
-          })
-          if (!isStillCurrent()) return
-          if (decision === 'reload') {
-            await reloadCodeFromDisk()
-            return
-          }
-          if (decision === 'save-as') {
-            const defaultName = baseName(targetPath) || 'file.txt'
-            const selected = await selectGuardedSaveAsPath(defaultName, targetPath)
-            if (!selected || !isStillCurrent()) {
-              cancelledSaveAs = true
-              throw new Error(t('errors.cancelled'))
-            }
-            writePath = selected
-          }
-        }
-
         const savedValue = model.getValue()
         const savedVersionId = readMonacoAlternativeVersionId(model)
         const expectedBaseline = isSamePath(writePath, targetPath)

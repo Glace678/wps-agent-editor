@@ -3,11 +3,19 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { AppError } from '../src/platform/app-error'
 import { desktopApi } from '../src/platform/desktop'
 import { configureTauriBindings } from '../src/platform/transport'
 import { getExtension, saveFileBuffer } from '../src/lightweight-office/utils/file-io'
 import { resolveSavePathForWord } from '../src/lightweight-office/utils/doc-compat'
-import { checkSaveConflict, type FileBaselineStat } from '../src/lightweight-office/utils/save-conflict'
+import {
+  isFileConflictError,
+  registerSaveConflictDialogHandler,
+  resolveFileConflictChoice,
+  toSaveBaseline,
+  type FileBaselineStat,
+  type SaveConflictResolution,
+} from '../src/lightweight-office/utils/save-conflict'
 
 function createDeferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void
@@ -43,7 +51,7 @@ interface HarnessOptions {
 
 /**
  * Mirrors WordEditor's registered save lifecycle using the real desktopApi,
- * saveFileBuffer, checkSaveConflict, and resolveSavePathForWord modules.
+ * saveFileBuffer, resolveFileConflictChoice, and resolveSavePathForWord modules.
  */
 function createWordSaveHarness(options: HarnessOptions) {
   const instanceRef: { current: MockWordInstance | null } = { current: options.instance }
@@ -80,29 +88,10 @@ function createWordSaveHarness(options: HarnessOptions) {
       const blob = await instance.export({ triggerDownload: false })
       if (instanceRef.current !== instance) return
 
-      let decision: 'proceed' | 'reload' | 'save-as' = mode === 'save-as' ? 'save-as' : 'proceed'
-      if (mode === 'save') {
-        decision = await checkSaveConflict({
-          filePath,
-          baseline: baselineStatRef.current,
-          stat: (p) => desktopApi.files.stat(p),
-          confirm: (message) => (options.confirmConflict ? options.confirmConflict(message) : true),
-          conflictMessage: 'externalSaveConflict',
-        })
-        if (instanceRef.current !== instance) return
-        if (decision === 'reload') {
-          saveSuccessCalls += 1
-          options.onSaveSuccess?.()
-          reloadCalls += 1
-          options.setReloadToken?.()
-          return
-        }
-      }
-
       let target = savePathRef.current
       const isLegacySource = ['doc', 'odt'].includes(getExtension(filePath))
       if (
-        decision === 'save-as'
+        mode === 'save-as'
         || !desktopApi.files.getGrantId(target)
         || (isLegacySource && target === resolveSavePathForWord(filePath))
       ) {
@@ -117,7 +106,41 @@ function createWordSaveHarness(options: HarnessOptions) {
       }
       const bytes = await blob.arrayBuffer()
       if (instanceRef.current !== instance) return
-      await saveFileBuffer(target, bytes)
+      const expectedBaseline = target === filePath ? toSaveBaseline(baselineStatRef.current) : undefined
+      try {
+        await saveFileBuffer(target, bytes, expectedBaseline ? { expectedBaseline } : undefined)
+      } catch (error) {
+        if (!isFileConflictError(error) || !expectedBaseline) {
+          throw error
+        }
+        const choice = await resolveFileConflictChoice({
+          fileName: target.split(/[/\\]/).pop() || target,
+          filePath: target,
+          confirm: (message) => (options.confirmConflict ? options.confirmConflict(message) : true),
+          conflictMessage: 'externalSaveConflict',
+        })
+        if (instanceRef.current !== instance) return
+        if (choice === 'overwrite') {
+          await saveFileBuffer(target, bytes, { forceOverwrite: true })
+        } else if (choice === 'reload') {
+          saveSuccessCalls += 1
+          options.onSaveSuccess?.()
+          reloadCalls += 1
+          options.setReloadToken?.()
+          return
+        } else if (choice === 'save-as') {
+          const defaultName = target.split(/[/\\]/).pop() || 'document.docx'
+          const selected = await desktopApi.files.selectSaveFile(defaultName)
+          if (instanceRef.current !== instance) return
+          if (!selected) {
+            throw new Error('Operation cancelled')
+          }
+          target = selected.path
+          await saveFileBuffer(target, bytes)
+        } else {
+          throw new Error('Operation cancelled')
+        }
+      }
       if (instanceRef.current !== instance) return
       const previousBaselineStat = baselineStatRef.current
       let nextBaselineStat: FileBaselineStat | null = null
@@ -232,6 +255,22 @@ async function runTests() {
         const grantId = options?.headers?.['x-wae-grant-id']
         const targetPath = grantId ? grantToPath.get(grantId) : undefined
         if (!targetPath) throw new Error('Missing grant for binary save')
+        const forceOverwrite = options?.headers?.['x-wae-force-overwrite'] === 'true'
+        const expectedModifiedAt = options?.headers?.['x-wae-expected-modified-at']
+        const expectedSize = options?.headers?.['x-wae-expected-size']
+        if (!forceOverwrite && expectedModifiedAt !== undefined && expectedSize !== undefined) {
+          const currentStat = statSyntheticFile(targetPath)
+          if (
+            !currentStat.exists
+            || currentStat.size !== Number(expectedSize)
+            || currentStat.modifiedAt !== Number(expectedModifiedAt)
+          ) {
+            throw new AppError({
+              code: 'file-conflict',
+              message: 'File was modified externally since it was loaded',
+            })
+          }
+        }
         const bytes = args as Uint8Array
         if (writeHook) await writeHook(targetPath, bytes)
         fs.writeFileSync(targetPath, bytes)
@@ -244,6 +283,16 @@ async function runTests() {
   try {
     // 1. Source-level contract checks on WordEditor.tsx (INV-9 + fallback fixes).
     {
+      assert.doesNotMatch(
+        wordEditorSrc,
+        /\bcheckSaveConflict\b/,
+        'WordEditor must not run legacy pre-write checkSaveConflict',
+      )
+      assert.match(
+        wordEditorSrc,
+        /resolveFileConflictChoice\(/,
+        'WordEditor must delegate backend file-conflict to resolveFileConflictChoice',
+      )
       assert.match(
         wordEditorSrc,
         /const saveChainRef = useRef<Promise<void>>\(Promise\.resolve\(\)\)/,
@@ -545,7 +594,7 @@ async function runTests() {
 
       await harness.triggerSave()
       assert.deepEqual(selectSaveCalls, [`legacy-${ext}.docx`])
-      assert.deepEqual(statCalls, [legacyPath, chosenDocx], `must only stat granted source .${ext} and saved target, never ungranted candidate paths`)
+      assert.deepEqual(statCalls, [chosenDocx], `must only stat saved target for .${ext}, never ungranted candidate paths`)
       assert.equal(fs.readFileSync(chosenDocx, 'utf8'), `converted-${ext}`)
       assert.equal(fs.readFileSync(derivedDocx, 'utf8'), 'existing-docx-must-not-be-overwritten')
       assert.deepEqual(harness.currentFileUpdates, [chosenDocx])
@@ -569,9 +618,107 @@ async function runTests() {
 
       await harnessWithDerivedGrant.triggerSave()
       assert.deepEqual(selectSaveCalls, [`legacy-${ext}.docx`])
-      assert.deepEqual(statCalls, [legacyPath, chosenDocx2], `must not probe ungranted " (1).docx" candidates for .${ext}`)
+      assert.deepEqual(statCalls, [chosenDocx2], `must not probe ungranted " (1).docx" candidates for .${ext}`)
       assert.equal(fs.readFileSync(chosenDocx2, 'utf8'), `converted-2-${ext}`)
       assert.equal(fs.readFileSync(derivedDocx, 'utf8'), 'existing-docx-must-not-be-overwritten')
+    }
+
+    // 5b. Backend file-conflict drives unified 3-way SaveConfirmDialog (overwrite / save-as / reload / cancel) with 0 legacy confirmDialog calls.
+    {
+      const docxPath = path.join(tempDir, 'conflict-4way.docx')
+      const saveAsPath = path.join(tempDir, 'conflict-4way-copy.docx')
+      fs.writeFileSync(docxPath, 'v0')
+      grantPath(docxPath, 'grant-conflict-4way')
+
+      let nextChoice: SaveConflictResolution = 'cancel'
+      let dialogCalls = 0
+      let legacyConfirmCalls = 0
+      const unregister = registerSaveConflictDialogHandler(async () => {
+        dialogCalls += 1
+        return nextChoice
+      })
+      try {
+        let exportCount = 0
+        const harness = createWordSaveHarness({
+          filePath: docxPath,
+          baselineStat: statSyntheticFile(docxPath),
+          confirmConflict: () => {
+            legacyConfirmCalls += 1
+            return false
+          },
+          instance: {
+            id: 'doc-conflict-4way',
+            export: async () => {
+              exportCount += 1
+              return new Blob([`local-word-${exportCount}`])
+            },
+          },
+        })
+
+        // External edit on disk
+        fs.writeFileSync(docxPath, 'external-word-change-longer')
+
+        // Cancel: aborts save, does not open Save As, keeps original disk file intact
+        nextChoice = 'cancel'
+        selectSaveCalls.length = 0
+        await assert.rejects(() => harness.triggerSave(), /Operation cancelled/)
+        assert.equal(dialogCalls, 1)
+        assert.equal(legacyConfirmCalls, 0)
+        assert.equal(selectSaveCalls.length, 0, 'cancel must not trigger Save As')
+        assert.equal(fs.readFileSync(docxPath, 'utf8'), 'external-word-change-longer')
+
+        // Save As: writes local content to new path, leaves external file untouched, does not re-export
+        nextChoice = 'save-as'
+        selectSaveHandler = async () => ({ path: saveAsPath, grantId: 'grant-conflict-4way-copy' })
+        const exportsBeforeSaveAs = exportCount
+        await harness.triggerSave()
+        assert.equal(dialogCalls, 2)
+        assert.equal(legacyConfirmCalls, 0)
+        assert.equal(exportCount, exportsBeforeSaveAs + 1, 'Save As retry must reuse exported bytes')
+        assert.equal(fs.readFileSync(docxPath, 'utf8'), 'external-word-change-longer')
+        assert.equal(fs.readFileSync(saveAsPath, 'utf8'), `local-word-${exportCount}`)
+
+        // Reload: discards local edits and triggers reload
+        const reloadHarness = createWordSaveHarness({
+          filePath: docxPath,
+          baselineStat: { size: 2, modifiedAt: 1 },
+          confirmConflict: () => {
+            legacyConfirmCalls += 1
+            return false
+          },
+          instance: {
+            id: 'doc-conflict-reload',
+            export: async () => new Blob(['local-discarded']),
+          },
+        })
+        nextChoice = 'reload'
+        await reloadHarness.triggerSave()
+        assert.equal(dialogCalls, 3)
+        assert.equal(legacyConfirmCalls, 0)
+        assert.equal(reloadHarness.reloadCalls, 1)
+
+        // Overwrite: retries with forceOverwrite: true and updates disk & baseline
+        const overwriteHarness = createWordSaveHarness({
+          filePath: docxPath,
+          baselineStat: { size: 2, modifiedAt: 1 },
+          confirmConflict: () => {
+            legacyConfirmCalls += 1
+            return false
+          },
+          instance: {
+            id: 'doc-conflict-overwrite',
+            export: async () => new Blob(['local-overwrite-wins']),
+          },
+        })
+        nextChoice = 'overwrite'
+        await overwriteHarness.triggerSave()
+        assert.equal(dialogCalls, 4)
+        assert.equal(legacyConfirmCalls, 0)
+        assert.equal(fs.readFileSync(docxPath, 'utf8'), 'local-overwrite-wins')
+        assert.equal(overwriteHarness.saveSuccessCalls, 1)
+      } finally {
+        unregister()
+      }
     }
 
     // 6. Switching document / unmounting mid-save aborts cleanly without mutating the new document.

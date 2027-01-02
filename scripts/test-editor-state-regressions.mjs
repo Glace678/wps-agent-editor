@@ -642,18 +642,14 @@ async function presentationWritesUseOneOrderedDocumentGeneration() {
   f.close()
 }
 async function pdfConflictAndCopyStayInTheirOriginalDocument() {
-  let current = true, released, confirms = 0, chooses = 0
-  const file = { size: 32, modifiedAt: 12 }
-  const options = { path: 'a.pdf', baseline: file, signed: false, current: () => current,
-    stat: () => new Promise(done => { released = done }), warnSigned: () => {},
-    confirmReload: () => { confirms++; return true }, chooseCopy: async () => { chooses++; return 'copy.pdf' } }
-  const stale = resolvePdfSaveTarget(options)
-  current = false; released({size:33,modifiedAt:13})
-  assert.deepEqual(await stale, {action:'stale'})
-  assert.equal(confirms,0); assert.equal(chooses,0)
+  let current = true, warns = 0, chooses = 0
+  const options = { path: 'a.pdf', signed: false, current: () => current,
+    warnSigned: () => { warns++ }, chooseCopy: async () => { chooses++; return 'copy.pdf' } }
+  assert.deepEqual(await resolvePdfSaveTarget(options), {action:'write',path:'a.pdf'})
+  assert.equal(warns,0); assert.equal(chooses,0)
+  current = false
+  assert.deepEqual(await resolvePdfSaveTarget(options), {action:'stale'})
   current = true
-  const direct=resolvePdfSaveTarget(options);released(file);assert.deepEqual(await direct,{action:'write',path:'a.pdf'})
-  const reload=resolvePdfSaveTarget(options);released({...file,size:50});assert.deepEqual(await reload,{action:'reload'})
   let releasePicker, pickerStarted
   const pickerReady = new Promise(r => { pickerStarted = r })
   const lateDialog=resolvePdfSaveTarget({...options,signed:true,chooseCopy:()=>{pickerStarted();return new Promise(r=>{releasePicker=r})}})

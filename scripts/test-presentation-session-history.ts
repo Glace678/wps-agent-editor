@@ -4,6 +4,8 @@ import {
   DEFAULT_PRESENTATION_HISTORY_MAX_ENTRIES,
   PresentationFileSession,
 } from '../src/lightweight-office/utils/presentation-file-session'
+import { registerSaveConflictDialogHandler } from '../src/lightweight-office/utils/save-conflict'
+import { AppError } from '../src/platform/app-error'
 import type { PresentationEditOperation, PresentationEditResult } from '../src/types/presentation'
 
 function makeBuffer(tag: number, size = 16): ArrayBuffer {
@@ -309,18 +311,35 @@ async function testQueueSerializationAndConflictReloadReset(): Promise<void> {
   assert.equal(session.isDirty, true)
 
   let reloadedCalled = false
-  await session.save(
-    async (p) => p,
-    async () => { assert.fail('reload conflict path must not write') },
-    () => { assert.fail('reload conflict path must not call saved') },
-    {
-      stat: async () => ({ exists: true, size: 32, modifiedAt: 200, createdAt: 100, extension: 'pptx' }),
-      confirm: () => true,
-      conflictMessage: 'External change',
-      reload: async () => ({ bytes: makeBuffer(99), baselineStat: { size: 32, modifiedAt: 200 } }),
-      onReloaded: () => { reloadedCalled = true },
-    },
-  )
+  let writeAttempts = 0
+  let legacyConfirmCalls = 0
+  const unregisterDialog = registerSaveConflictDialogHandler(async () => 'reload')
+  try {
+    await session.save(
+      async (p) => p,
+      async (_target, _bytes, writeOptions) => {
+        writeAttempts += 1
+        assert.ok(writeOptions?.expectedBaseline, 'conflict save must pass expectedBaseline to backend')
+        assert.notEqual(writeOptions?.forceOverwrite, true, 'initial save must not forceOverwrite')
+        throw new AppError({ code: 'file-conflict', message: 'File was modified externally' })
+      },
+      () => { assert.fail('reload conflict path must not call saved') },
+      {
+        stat: async () => ({ exists: true, size: 32, modifiedAt: 200, createdAt: 100, extension: 'pptx' }),
+        confirm: () => {
+          legacyConfirmCalls += 1
+          return true
+        },
+        conflictMessage: 'External change',
+        reload: async () => ({ bytes: makeBuffer(99), baselineStat: { size: 32, modifiedAt: 200 } }),
+        onReloaded: () => { reloadedCalled = true },
+      },
+    )
+  } finally {
+    unregisterDialog()
+  }
+  assert.equal(writeAttempts, 1, 'reload conflict path must stop after backend file-conflict rejection')
+  assert.equal(legacyConfirmCalls, 0, 'registered 3-way SaveConfirmDialog must not call legacy confirm')
   assert.equal(reloadedCalled, true)
   assert.equal(readTag(session.bytes), 99)
   assert.equal(session.canUndo, false, 'conflict reload must reset history')

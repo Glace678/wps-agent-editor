@@ -4,7 +4,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
-import { checkSaveConflict } from '../src/lightweight-office/utils/save-conflict'
+import { AppError } from '../src/platform/app-error'
+import {
+  registerSaveConflictDialogHandler,
+  resolveFileConflictChoice,
+  type PendingConflictReloadSlot,
+  type SaveConflictResolution,
+} from '../src/lightweight-office/utils/save-conflict'
 import { resolvePdfSaveTarget } from '../src/lightweight-office/pdf/pdf-save-target'
 import type { FileStatInfo } from '../src/types/file'
 
@@ -25,90 +31,55 @@ function statTempFile(filePath: string): FileStatInfo {
   }
 }
 
-async function testCheckSaveConflictWithTempFiles(tempDir: string): Promise<void> {
-  const docxPath = path.join(tempDir, 'draft.docx')
-  fs.writeFileSync(docxPath, 'initial-word-content')
-  const baseline = statTempFile(docxPath)
-  assert.equal(baseline.exists, true)
-
+async function testResolveFileConflictChoiceDialogAndFallback(): Promise<void> {
   let confirmCalls = 0
-  const unchanged = await checkSaveConflict({
-    filePath: docxPath,
-    baseline,
-    stat: async (p) => statTempFile(p),
-    confirm: () => {
-      confirmCalls += 1
-      return true
-    },
-    conflictMessage: 'External change detected',
+  let dialogChoice: SaveConflictResolution = 'overwrite'
+  const dialogRequests: Array<{ fileName: string; filePath: string }> = []
+  const unregister = registerSaveConflictDialogHandler(async (req) => {
+    dialogRequests.push(req)
+    return dialogChoice
   })
-  assert.equal(unchanged, 'proceed')
-  assert.equal(confirmCalls, 0)
+  try {
+    for (const expected of ['overwrite', 'save-as', 'reload', 'cancel'] as const) {
+      dialogChoice = expected
+      const result = await resolveFileConflictChoice({
+        fileName: 'draft.docx',
+        filePath: '/tmp/draft.docx',
+        confirm: () => {
+          confirmCalls += 1
+          return true
+        },
+        conflictMessage: 'External change detected',
+      })
+      assert.equal(result, expected)
+    }
+    assert.equal(dialogRequests.length, 4)
+    assert.equal(confirmCalls, 0, 'registered 3-way SaveConfirmDialog handler must never invoke legacy confirmDialog')
+  } finally {
+    unregister()
+  }
 
-  // Modify file externally -> prompt user
-  fs.writeFileSync(docxPath, 'externally-modified-word-content-longer')
-  const reloadDecision = await checkSaveConflict({
-    filePath: docxPath,
-    baseline,
-    stat: async (p) => statTempFile(p),
-    confirm: () => {
-      confirmCalls += 1
-      return true
-    },
-    conflictMessage: 'External change detected',
+  // Fallback when no dialog handler is registered
+  const cancelWithoutConfirm = await resolveFileConflictChoice({
+    fileName: 'draft.docx',
+    filePath: '/tmp/draft.docx',
   })
-  assert.equal(reloadDecision, 'reload')
-  assert.equal(confirmCalls, 1)
-
-  const saveAsOnDecline = await checkSaveConflict({
-    filePath: docxPath,
-    baseline,
-    stat: async (p) => statTempFile(p),
-    confirm: () => {
-      confirmCalls += 1
-      return false
-    },
-    conflictMessage: 'External change detected',
-  })
-  assert.equal(saveAsOnDecline, 'save-as')
-  assert.equal(confirmCalls, 2)
-
-  // Delete file externally -> route directly to save-as without calling confirm
-  fs.unlinkSync(docxPath)
-  confirmCalls = 0
-  const deletedDecision = await checkSaveConflict({
-    filePath: docxPath,
-    baseline,
-    stat: async (p) => statTempFile(p),
-    confirm: () => {
-      confirmCalls += 1
-      return true
-    },
-    conflictMessage: 'External change detected',
-  })
-  assert.equal(deletedDecision, 'save-as', 'missing file must route to save-as')
-  assert.equal(confirmCalls, 0, 'missing file must never prompt for reload')
+  assert.equal(cancelWithoutConfirm, 'cancel')
 }
 
 async function testResolvePdfSaveTargetWithTempFiles(tempDir: string): Promise<void> {
   const pdfPath = path.join(tempDir, 'report.pdf')
   const copyPath = path.join(tempDir, 'report-copy.pdf')
   fs.writeFileSync(pdfPath, '%PDF-1.4 initial')
-  const baseline = statTempFile(pdfPath)
-  assert.equal(baseline.exists, true)
 
-  let confirmReloadCalls = 0
+  let warnSignedCalls = 0
   let chooseCopyCalls = 0
   const baseOptions = {
     path: pdfPath,
     signed: false,
-    baseline,
     current: () => true,
-    stat: async (p: string) => statTempFile(p),
-    warnSigned: () => {},
-    confirmReload: () => {
-      confirmReloadCalls += 1
-      return true
+    warnSigned: () => {
+      warnSignedCalls += 1
     },
     chooseCopy: async () => {
       chooseCopyCalls += 1
@@ -116,36 +87,33 @@ async function testResolvePdfSaveTargetWithTempFiles(tempDir: string): Promise<v
     },
   }
 
-  // Unchanged file -> write directly
-  const unchanged = await resolvePdfSaveTarget(baseOptions)
-  assert.deepEqual(unchanged, { action: 'write', path: pdfPath })
-  assert.equal(confirmReloadCalls, 0)
+  // Unsigned PDF -> write directly (external conflict check is deferred to backend expectedBaseline)
+  const direct = await resolvePdfSaveTarget(baseOptions)
+  assert.deepEqual(direct, { action: 'write', path: pdfPath })
+  assert.equal(warnSignedCalls, 0)
   assert.equal(chooseCopyCalls, 0)
 
-  // Externally modified existing file -> prompt confirmReload
+  // Even if file was modified externally, unsigned resolvePdfSaveTarget still proceeds to backend CAS write
   fs.writeFileSync(pdfPath, '%PDF-1.4 externally-modified-body')
-  const modifiedReload = await resolvePdfSaveTarget(baseOptions)
-  assert.deepEqual(modifiedReload, { action: 'reload' })
-  assert.equal(confirmReloadCalls, 1)
+  const afterExternalEdit = await resolvePdfSaveTarget(baseOptions)
+  assert.deepEqual(afterExternalEdit, { action: 'write', path: pdfPath })
+  assert.equal(warnSignedCalls, 0)
   assert.equal(chooseCopyCalls, 0)
 
-  // Externally deleted file -> skip confirmReload and proceed directly to chooseCopy
-  fs.unlinkSync(pdfPath)
-  confirmReloadCalls = 0
-  chooseCopyCalls = 0
-  const deletedCopy = await resolvePdfSaveTarget(baseOptions)
-  assert.deepEqual(deletedCopy, { action: 'write', path: copyPath })
-  assert.equal(confirmReloadCalls, 0, 'missing PDF must not call confirmReload')
-  assert.equal(chooseCopyCalls, 1, 'missing PDF must proceed to chooseCopy')
+  // Signed PDF -> warn and choose copy path
+  const signedCopy = await resolvePdfSaveTarget({ ...baseOptions, signed: true })
+  assert.deepEqual(signedCopy, { action: 'write', path: copyPath })
+  assert.equal(warnSignedCalls, 1)
+  assert.equal(chooseCopyCalls, 1)
 
-  // Externally deleted file with cancelled Save As dialog -> cancelled without confirmReload
-  confirmReloadCalls = 0
-  const deletedCancelled = await resolvePdfSaveTarget({
+  // Signed PDF with cancelled Save As dialog -> cancelled
+  const signedCancelled = await resolvePdfSaveTarget({
     ...baseOptions,
+    signed: true,
     chooseCopy: async () => null,
   })
-  assert.deepEqual(deletedCancelled, { action: 'cancelled' })
-  assert.equal(confirmReloadCalls, 0)
+  assert.deepEqual(signedCancelled, { action: 'cancelled' })
+  assert.equal(warnSignedCalls, 2)
 }
 
 async function testUsePdfSaveReloadAndBaselineClear(tempDir: string): Promise<void> {
@@ -204,10 +172,26 @@ async function testUsePdfSaveReloadAndBaselineClear(tempDir: string): Promise<vo
         return statTempFile(target) as unknown as T
       }
       if (command === 'documents_save_binary') {
-        writeCount += 1
         const grantId = options?.headers?.['x-wae-grant-id'] ?? ''
         const target = grantPaths.get(grantId)
         assert.ok(target, `unexpected grantId for saveBinary: ${grantId}`)
+        const forceOverwrite = options?.headers?.['x-wae-force-overwrite'] === 'true'
+        const expectedModifiedAt = options?.headers?.['x-wae-expected-modified-at']
+        const expectedSize = options?.headers?.['x-wae-expected-size']
+        if (!forceOverwrite && expectedModifiedAt !== undefined && expectedSize !== undefined) {
+          const currentStat = statTempFile(target)
+          if (
+            !currentStat.exists
+            || currentStat.size !== Number(expectedSize)
+            || currentStat.modifiedAt !== Number(expectedModifiedAt)
+          ) {
+            throw new AppError({
+              code: 'file-conflict',
+              message: 'File was modified externally since it was loaded',
+            })
+          }
+        }
+        writeCount += 1
         const bytes = args instanceof Uint8Array ? args : new Uint8Array(args as ArrayBuffer)
         fs.writeFileSync(target, Buffer.from(bytes))
         return undefined as unknown as T
@@ -237,14 +221,25 @@ async function testUsePdfSaveReloadAndBaselineClear(tempDir: string): Promise<vo
   const rootEl = dom.window.document.querySelector('#host')!
   const reactRoot = createRoot(rootEl)
 
+  let nextConflictChoice: SaveConflictResolution = 'reload'
+  let conflictDialogCalls = 0
+  const unregisterDialog = registerSaveConflictDialogHandler(async () => {
+    conflictDialogCalls += 1
+    return nextConflictChoice
+  })
+
   try {
     let registeredSave: (() => Promise<void>) | null = null
     let saveSuccessCalls = 0
     let reloadRequests = 0
     let markSavedCalls = 0
+    let clientSaveCalls = 0
     const mockClient = {
       isDegraded: false,
-      save: async () => ({ data: new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52]).buffer }),
+      save: async () => {
+        clientSaveCalls += 1
+        return { data: new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52]).buffer }
+      },
       markSaved: async () => {
         markSavedCalls += 1
         return { canUndo: false, canRedo: false, dirty: false }
@@ -253,7 +248,7 @@ async function testUsePdfSaveReloadAndBaselineClear(tempDir: string): Promise<vo
     const clientRef = { current: mockClient as never }
     const dirtyRef = { current: true }
     const baselineRef = { current: initialStat as FileStatInfo | null }
-    const pendingConflictReloadRef = { current: null }
+    const pendingConflictReloadRef: PendingConflictReloadSlot = { current: null }
     const editEpochRef = { current: 1 }
     const queuedEditsRef = { current: 0 }
     const mutationQueueRef = { current: Promise.resolve() }
@@ -275,7 +270,10 @@ async function testUsePdfSaveReloadAndBaselineClear(tempDir: string): Promise<vo
         blurActiveTextEditor: () => {},
         flushBodyDrafts: () => {},
         preserveViewForReload: () => {},
-        requestReload: () => { reloadRequests += 1 },
+        requestReload: () => {
+          reloadRequests += 1
+          pendingConflictReloadRef.current?.resolve()
+        },
         onSaveSuccess: () => { saveSuccessCalls += 1 },
         onRegisterSave: (fn) => { registeredSave = fn },
       })
@@ -287,16 +285,42 @@ async function testUsePdfSaveReloadAndBaselineClear(tempDir: string): Promise<vo
     })
     assert.ok(registeredSave, 'usePdfSave must register a save callback')
 
-    // Case 1: Conflict reload must NOT clear dirtyRef or call onSaveSuccess before reload finishes
+    // Case 1a: Conflict cancel -> aborts save without opening Save As or calling legacy confirmDialog
     fs.writeFileSync(pdfPath, '%PDF-1.4 externally-changed-v2')
+    nextConflictChoice = 'cancel'
+    await assert.rejects(async () => {
+      await act(async () => {
+        await registeredSave!()
+      })
+    })
+    assert.equal(conflictDialogCalls, 1)
+    assert.equal(confirmCalls, 0, 'PDF conflict must never call legacy confirmDialog')
+    assert.equal(selectSaveCalls, 0, 'cancel must not trigger Save As')
+    assert.equal(dirtyRef.current, true, 'cancel must keep dirtyRef=true')
+
+    // Case 1b: Conflict reload -> triggers requestReload and does not clear dirtyRef before reload finishes
+    nextConflictChoice = 'reload'
     await act(async () => {
       await registeredSave!()
     })
-    assert.equal(confirmCalls, 1)
+    assert.equal(conflictDialogCalls, 2)
+    assert.equal(confirmCalls, 0)
     assert.equal(reloadRequests, 1, 'conflict reload must trigger requestReload')
     assert.equal(dirtyRef.current, true, 'dirtyRef must remain true until conflict reload succeeds')
     assert.equal(saveSuccessCalls, 0, 'onSaveSuccess must not be called before conflict reload finishes')
-    assert.equal(pendingConflictReloadRef.current, pdfPath, 'pendingConflictReloadRef must record filePath')
+
+    // Case 1c: Conflict overwrite -> retries with forceOverwrite: true without re-exporting PDF bytes
+    nextConflictChoice = 'overwrite'
+    const savesBeforeOverwrite = clientSaveCalls
+    await act(async () => {
+      await registeredSave!()
+    })
+    assert.equal(conflictDialogCalls, 3)
+    assert.equal(confirmCalls, 0)
+    assert.equal(clientSaveCalls, savesBeforeOverwrite + 1, 'overwrite retry must reuse exported PDF bytes')
+    assert.equal(writeCount, 1)
+    assert.equal(dirtyRef.current, false)
+    assert.equal(saveSuccessCalls, 1)
 
     // Case 2: Post-save stat throws -> baselineRef.current must be cleared to null
     pendingConflictReloadRef.current = null
@@ -308,10 +332,10 @@ async function testUsePdfSaveReloadAndBaselineClear(tempDir: string): Promise<vo
       await registeredSave!()
     })
     assert.equal(writeCount, 1)
-    assert.equal(markSavedCalls, 1, 'same-target save must checkpoint journal via markSaved after disk write')
+    assert.equal(markSavedCalls, 2, 'same-target save must checkpoint journal via markSaved after disk write')
     assert.equal(baselineRef.current, null, 'post-save stat throw must clear baselineRef to null')
     assert.equal(dirtyRef.current, false)
-    assert.equal(saveSuccessCalls, 1)
+    assert.equal(saveSuccessCalls, 2)
 
     // Case 3: Post-save stat reports exists: false -> baselineRef.current must be cleared to null
     baselineRef.current = statTempFile(pdfPath)
@@ -322,11 +346,11 @@ async function testUsePdfSaveReloadAndBaselineClear(tempDir: string): Promise<vo
       await registeredSave!()
     })
     assert.equal(writeCount, 1)
-    assert.equal(markSavedCalls, 2)
+    assert.equal(markSavedCalls, 3)
     assert.equal(baselineRef.current, null, 'post-save missing stat must clear baselineRef to null')
-    assert.equal(saveSuccessCalls, 2)
+    assert.equal(saveSuccessCalls, 3)
 
-    // Case 4: File deleted before save -> Save As without confirmReload
+    // Case 4: File deleted before save -> backend returns file-conflict -> 3-way dialog chooses Save As without confirmDialog
     statMode = 'real'
     baselineRef.current = statTempFile(pdfPath)
     fs.unlinkSync(pdfPath)
@@ -334,13 +358,15 @@ async function testUsePdfSaveReloadAndBaselineClear(tempDir: string): Promise<vo
     confirmCalls = 0
     selectSaveCalls = 0
     writeCount = 0
+    nextConflictChoice = 'save-as'
     await act(async () => {
       await registeredSave!()
     })
-    assert.equal(confirmCalls, 0, 'deleted PDF must not invoke confirmReload')
-    assert.equal(selectSaveCalls, 1, 'deleted PDF must open Save As dialog')
+    assert.equal(confirmCalls, 0, 'deleted PDF must not invoke legacy confirmDialog')
+    assert.equal(selectSaveCalls, 1, 'deleted PDF Save As choice must open Save As dialog')
     assert.equal(fs.existsSync(copyPath), true, 'deleted PDF Save As must write to chosen copy path')
   } finally {
+    unregisterDialog()
     await act(async () => {
       reactRoot.unmount()
     })
@@ -376,61 +402,41 @@ function testEditorConflictReloadContracts(): void {
     'utf8',
   )
 
+  // All 6 editors must NOT invoke legacy checkSaveConflict
+  for (const relPath of [
+    'src/lightweight-office/editors/TextEditor.tsx',
+    'src/lightweight-office/editors/CodeEditor.tsx',
+    'src/lightweight-office/editors/WordEditor.tsx',
+    'src/lightweight-office/editors/ExcelEditor.tsx',
+    'src/lightweight-office/editors/use-pdf-save.ts',
+    'src/lightweight-office/utils/presentation-file-session.ts',
+  ]) {
+    const src = fs.readFileSync(path.join(root, relPath), 'utf8')
+    assert.doesNotMatch(src, /\bcheckSaveConflict\b/, `${relPath} must not call legacy checkSaveConflict`)
+    assert.match(src, /resolveFileConflictChoice\(/, `${relPath} must use unified resolveFileConflictChoice`)
+  }
+
   // WordEditor: reload branch must not call onSaveSuccess() before setReloadToken; onReady clears it
-  const wordReloadBranch = /if \(decision === 'reload'\) \{[\s\S]*?\n      \}/.exec(wordSrc)?.[0]
+  const wordReloadBranch = /else if \(choice === 'reload'\) \{[\s\S]*?\n        \}/.exec(wordSrc)?.[0]
   assert.ok(wordReloadBranch, 'WordEditor must have a conflict reload branch')
   assert.equal(wordReloadBranch.includes('onSaveSuccess('), false, 'WordEditor must not call onSaveSuccess before reload finishes')
-  assert.ok(wordReloadBranch.includes('pendingConflictReloadRef.current = filePath'), 'WordEditor must mark pending conflict reload')
+  assert.ok(wordReloadBranch.includes('beginPendingConflictReload(pendingConflictReloadRef, filePath)'), 'WordEditor must mark pending conflict reload')
   assert.ok(wordReloadBranch.includes('setReloadToken('), 'WordEditor must preserve setReloadToken reload flow')
-  assert.match(
-    wordSrc,
-    /if \(pendingConflictReloadRef\.current !== filePath\) \{\s*pendingConflictReloadRef\.current = null\s*dirtyStateRef\.current\.reset\(\)\s*\}/,
-    'WordEditor load effect must preserve dirtyStateRef during pending conflict reload',
-  )
-  assert.match(
-    wordSrc,
-    /isReadyRef\.current = false\s*isInitializedRef\.current = false\s*if \(pendingConflictReloadRef\.current !== filePath\) \{\s*dirtyStateRef\.current\.reset\(\)\s*\}/,
-    'WordEditor load effect cleanup must preserve dirtyStateRef during pending conflict reload',
-  )
-  assert.match(
-    wordSrc,
-    /if \(pendingConflictReloadRef\.current === filePath\) \{\s*pendingConflictReloadRef\.current = null\s*(?:dirtyStateRef\.current\.reset\(\)\s*)?onSaveSuccess\(\)\s*\}/,
-    'WordEditor must clear dirty state only when reload finishes mounting in onReady',
-  )
 
   // ExcelEditor: reload branch must not call onSaveSuccess() before setReloadToken; handleWorkbookRef clears it
-  const excelReloadBranch = /if \(decision === 'reload'\) \{[\s\S]*?\n        \}/.exec(excelSrc)?.[0]
+  const excelReloadBranch = /else if \(choice === 'reload'\) \{[\s\S]*?\n            \}/.exec(excelSrc)?.[0]
   assert.ok(excelReloadBranch, 'ExcelEditor must have a conflict reload branch')
   assert.equal(excelReloadBranch.includes('onSaveSuccess('), false, 'ExcelEditor must not call onSaveSuccess before reload finishes')
-  assert.ok(excelReloadBranch.includes('pendingConflictReloadRef.current = filePath'), 'ExcelEditor must mark pending conflict reload')
+  assert.ok(excelReloadBranch.includes('beginPendingConflictReload(pendingConflictReloadRef, filePath)'), 'ExcelEditor must mark pending conflict reload')
   assert.ok(excelReloadBranch.includes('setReloadToken('), 'ExcelEditor must preserve setReloadToken reload flow')
-  assert.match(
-    excelSrc,
-    /if \(pendingConflictReloadRef\.current !== filePath\) \{\s*pendingConflictReloadRef\.current = null\s*dirtyReportedRef\.current = false\s*\}/,
-    'ExcelEditor load effect must preserve dirtyReportedRef during pending conflict reload',
-  )
-  assert.match(
-    excelSrc,
-    /if \(pendingConflictReloadRef\.current === filePath\) \{\s*pendingConflictReloadRef\.current = null\s*dirtyReportedRef\.current = false\s*onSaveSuccessRef\.current\(\)\s*\}/,
-    'ExcelEditor must clear dirty state only when reloaded workbook mounts',
-  )
 
   // PdfViewer & usePdfSave: reload branch must not clear dirtyRef or call onSaveSuccess(); ready() clears it
-  const pdfReloadBranch = /if \(target\.action === 'reload'\) \{[\s\S]*?\n      \}/.exec(pdfSaveSrc)?.[0]
+  const pdfReloadBranch = /if \(outcome\.reloaded\) \{[\s\S]*?\n      \}/.exec(pdfSaveSrc)?.[0]
   assert.ok(pdfReloadBranch, 'usePdfSave must have a conflict reload branch')
   assert.equal(pdfReloadBranch.includes('dirtyRef.current = false'), false, 'usePdfSave must not clear dirtyRef before reload finishes')
   assert.equal(pdfReloadBranch.includes('onSaveSuccess('), false, 'usePdfSave must not call onSaveSuccess before reload finishes')
   assert.ok(pdfReloadBranch.includes('requestReload()'), 'usePdfSave must preserve requestReload flow')
-  assert.match(
-    pdfViewerSrc,
-    /if \(pendingConflictReloadRef\.current !== filePath\) \{\s*pendingConflictReloadRef\.current = null\s*dirtyRef\.current = false\s*\}/,
-    'PdfViewer reset() must preserve dirtyRef during pending conflict reload',
-  )
-  assert.match(
-    pdfViewerSrc,
-    /if \(pendingConflictReloadRef\.current === filePath\) \{\s*pendingConflictReloadRef\.current = null\s*dirtyRef\.current = false\s*onSaveSuccess\(\)\s*\}/,
-    'PdfViewer ready() must clear dirtyRef and invoke onSaveSuccess after reload succeeds',
-  )
+  assert.ok(pdfViewerSrc.includes('resolvePendingConflictReload'), 'PdfViewer must resolve pending conflict reload when reload finishes')
 }
 
 async function testUsePdfSaveJournalSyncCopyHandoffAndExport(tempDir: string): Promise<void> {
@@ -727,8 +733,8 @@ async function testSubscribeDocumentExternalChangeLifecycle(): Promise<void> {
       received.push(payload)
     })
 
-    // Allow the async listen() promise to resolve
-    await Promise.resolve()
+    // Allow the async listen() promise chain (transport + binding) to settle
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
     const listeners = activeListeners.get('document:external-change')
     assert.ok(listeners && listeners.size === 1, 'must register exactly one document:external-change listener')
 
@@ -777,7 +783,7 @@ async function testSubscribeDocumentExternalChangeLifecycle(): Promise<void> {
     deferredResolvers[0](() => {
       deferredUnlistenCalls += 1
     })
-    await Promise.resolve()
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
     assert.equal(deferredUnlistenCalls, 1, 'early unsubscribe must invoke unlisten when listen resolves')
   } finally {
     configureTauriBindings(undefined)
@@ -867,7 +873,7 @@ async function testAtomicCasSaveAndFileConflictOverwriteRetry(tempDir: string): 
       }
       if (command === 'documents_save_text') {
         recordedTextInvocations.push((args ?? {}) as Record<string, unknown>)
-        return undefined as unknown as T
+        return { success: true } as unknown as T
       }
       if (command === 'documents_save_binary') {
         const headers = options?.headers ?? {}
@@ -924,7 +930,7 @@ async function testAtomicCasSaveAndFileConflictOverwriteRetry(tempDir: string): 
     const clientRef = { current: mockClient as never }
     const dirtyRef = { current: true }
     const baselineRef = { current: initialPdfStat as FileStatInfo | null }
-    const pendingConflictReloadRef = { current: null }
+    const pendingConflictReloadRef: PendingConflictReloadSlot = { current: null }
     const editEpochRef = { current: 1 }
     const queuedEditsRef = { current: 0 }
     const mutationQueueRef = { current: Promise.resolve() }
@@ -959,9 +965,14 @@ async function testAtomicCasSaveAndFileConflictOverwriteRetry(tempDir: string): 
     assert.ok(registeredSave, 'usePdfSave must register save handler')
 
     // Case A: Backend returns FILE_CONFLICT, user cancels -> must NOT retry with forceOverwrite
+    const { MuPdfClientError } = await import('../src/lightweight-office/pdf/mupdf-client')
     nextDialogChoice = 'cancel'
     await act(async () => {
-      await registeredSave!()
+      await assert.rejects(
+        () => registeredSave!(),
+        (err: unknown) => err instanceof MuPdfClientError && err.code === 'save-cancelled',
+        'cancel must reject with save-cancelled without retrying',
+      )
     })
     assert.equal(dialogCalls, 1)
     assert.equal(recordedBinaryHeaders.length, 1, 'cancel must not retry saveBinary')
@@ -974,15 +985,20 @@ async function testAtomicCasSaveAndFileConflictOverwriteRetry(tempDir: string): 
     // Case B: Backend returns FILE_CONFLICT, user chooses reload -> must NOT retry, triggers reload
     nextDialogChoice = 'reload'
     await act(async () => {
-      await registeredSave!()
+      const savePromise = registeredSave!()
+      // Wait for requestReload to be called and resolve the pending conflict reload slot
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      assert.equal(pendingConflictReloadRef.current?.filePath, pdfPath)
+      const slot = pendingConflictReloadRef.current
+      pendingConflictReloadRef.current = null
+      slot?.resolve()
+      await savePromise
     })
     assert.equal(dialogCalls, 2)
     assert.equal(recordedBinaryHeaders.length, 2, 'reload must not retry saveBinary')
     assert.equal(reloadRequests, 1)
-    assert.equal(pendingConflictReloadRef.current, pdfPath)
 
     // Case C: Backend returns FILE_CONFLICT, user confirms overwrite -> retries with x-wae-force-overwrite: true
-    pendingConflictReloadRef.current = null
     nextDialogChoice = 'overwrite'
     await act(async () => {
       await registeredSave!()
@@ -1015,7 +1031,7 @@ async function testAtomicCasSaveAndFileConflictOverwriteRetry(tempDir: string): 
 async function main(): Promise<void> {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wae-save-conflict-'))
   try {
-    await testCheckSaveConflictWithTempFiles(tempDir)
+    await testResolveFileConflictChoiceDialogAndFallback()
     await testResolvePdfSaveTargetWithTempFiles(tempDir)
     await testUsePdfSaveReloadAndBaselineClear(tempDir)
     await testUsePdfSaveJournalSyncCopyHandoffAndExport(tempDir)
