@@ -7,6 +7,7 @@ import {
   type RefObject,
 } from 'react'
 import type { Editor, SuperDocInstance } from '@superdoc-dev/react'
+import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
 
 export interface WordCaretProps {
   editorRootRef: RefObject<HTMLElement | null>
@@ -72,7 +73,7 @@ export function WordCaret({
   )
 
   const isEditorFocused = useCallback((root: HTMLElement, proseMirror: HTMLElement): boolean => {
-    if (document.visibilityState === 'hidden') return false
+    if (isWindowEffectivelyHidden()) return false
     if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false
     const activeEl = document.activeElement
     return (
@@ -290,12 +291,20 @@ export function WordCaret({
     }
 
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
+      if (isWindowEffectivelyHidden()) {
         hideCaretImmediately()
       } else {
         scheduleUpdate()
       }
     }
+
+    const unsubscribeOccluded = subscribeWindowOccluded((occluded) => {
+      if (occluded || isWindowEffectivelyHidden()) {
+        hideCaretImmediately()
+      } else {
+        scheduleUpdate()
+      }
+    })
 
     document.addEventListener('selectionchange', onSelectionChange)
     document.addEventListener('visibilitychange', onVisibilityChange)
@@ -312,6 +321,7 @@ export function WordCaret({
     scheduleUpdate()
 
     return () => {
+      unsubscribeOccluded()
       document.removeEventListener('selectionchange', onSelectionChange)
       document.removeEventListener('visibilitychange', onVisibilityChange)
       root.removeEventListener('keydown', onKeyDown, true)
