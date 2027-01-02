@@ -15,6 +15,7 @@ import {
   getSheetIndex,
   groupValuesRefresh,
   insertRowCol,
+  iscelldata,
   setCellValue,
   setFormulaCellInfoMap,
   type CellMatrix,
@@ -407,12 +408,129 @@ function testDefinedNamesIndexAndThreeD(): void {
   )
 }
 
+async function testAbsoluteFullRowRegexAndDefinedNameShift(): Promise<void> {
+  // 1. Direct iscelldata matrix for absolute, mixed, quoted-sheet, and invalid full-row refs.
+  assert.equal(iscelldata('Sheet1!$2:$2'), true)
+  assert.equal(iscelldata("'Sheet1'!$1:$1"), true)
+  assert.equal(iscelldata("'Sheet1'!$1:$2"), true)
+  assert.equal(iscelldata("'Q1 Data'!$1:$2"), true)
+  assert.equal(iscelldata('$1:2'), true)
+  assert.equal(iscelldata('1:$2'), true)
+  assert.equal(iscelldata('Sheet1!$1:2'), true)
+  assert.equal(iscelldata('Sheet1!1:$2'), true)
+  assert.equal(iscelldata('Sheet1!$2s:$2s'), false)
+  assert.equal(iscelldata('$2s:$2s'), false)
+
+  // Non-regression on standard cells, ranges, full columns, and relative full rows.
+  assert.equal(iscelldata('Sheet1!A1'), true)
+  assert.equal(iscelldata('Sheet1!$A$1:$B$2'), true)
+  assert.equal(iscelldata('Sheet1!$A:$B'), true)
+  assert.equal(iscelldata('Sheet1!1:2'), true)
+
+  // 2. End-to-end fixture with RowAbs, _xlnm.Print_Titles, mixed full-row, and quoted sheet name.
+  const wb = new ExcelJS.Workbook()
+  const ws1 = wb.addWorksheet('Sheet1')
+  ws1.getCell('A1').value = 5
+  ws1.getCell('A2').value = 30
+  ws1.getCell('B2').value = 50
+  ws1.getCell('A3').value = 9
+
+  const ws2 = wb.addWorksheet('Sheet2')
+  ws2.getCell('A1').value = { formula: 'SUM(RowAbs)', result: 80 }
+
+  const ws3 = wb.addWorksheet('Q1 Data')
+  ws3.getCell('A1').value = 11
+  ws3.getCell('A2').value = 22
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const zip = await JSZip.loadAsync(rawBuf)
+  let workbookXml = await zip.file('xl/workbook.xml')!.async('string')
+  workbookXml = workbookXml.replace(
+    '</sheets>',
+    '</sheets><definedNames>'
+      + '<definedName name="RowAbs">Sheet1!$2:$2</definedName>'
+      + '<definedName name="_xlnm.Print_Titles" localSheetId="0">\'Sheet1\'!$1:$2</definedName>'
+      + '<definedName name="RowMixStart">Sheet1!$1:2</definedName>'
+      + '<definedName name="RowMixEnd">Sheet1!1:$2</definedName>'
+      + '<definedName name="Q1Rows">\'Q1 Data\'!$1:$2</definedName>'
+      + '</definedNames>',
+  )
+  zip.file('xl/workbook.xml', workbookXml)
+  const fixture = asArrayBuffer(await zip.generateAsync({ type: 'arraybuffer' }))
+
+  const imported = await xlsxBufferToSheetsWithMetadata(fixture)
+  const ctx = mountWorkbook(imported.sheets)
+  const sheet1 = ctx.luckysheetfile[0]
+  const sheet2 = ctx.luckysheetfile[1]
+  const q1Sheet = ctx.luckysheetfile[2]
+
+  // Verify initial cross-sheet =SUM(RowAbs) evaluates to 80.
+  assert.equal(execfunction(ctx, '=SUM(RowAbs)', 0, 0, sheet2.id!)[1], 80)
+
+  // Insert 1 row at top (index 0, lefttop) on Sheet1 and Q1 Data.
+  insertRowCol(ctx, { type: 'row', index: 0, count: 1, direction: 'lefttop', id: sheet1.id! })
+  insertRowCol(ctx, { type: 'row', index: 0, count: 1, direction: 'lefttop', id: q1Sheet.id! })
+
+  // Verify runtime workbookMetadata.definedNames migrated all full-row refs including _xlnm.Print_Titles.
+  const getRuntimeDefinedName = (name: string): string | undefined => {
+    const carrier = (sheet1 as Sheet & {
+      __waeWorkbookMetadata?: { definedNames?: Array<{ name: string; formula: string }> }
+    }).__waeWorkbookMetadata
+    return carrier?.definedNames?.find((entry) => entry.name === name)?.formula
+  }
+  assert.equal(getRuntimeDefinedName('RowAbs'), 'Sheet1!$3:$3')
+  assert.equal(getRuntimeDefinedName('_xlnm.Print_Titles'), "'Sheet1'!$2:$3")
+  assert.equal(getRuntimeDefinedName('RowMixStart'), 'Sheet1!$2:3')
+  assert.equal(getRuntimeDefinedName('RowMixEnd'), 'Sheet1!2:$3')
+  assert.equal(getRuntimeDefinedName('Q1Rows'), "'Q1 Data'!$2:$3")
+
+  // Cross-sheet =SUM(RowAbs) must recalculate and retain its original sum 80.
+  assert.equal(sheet2.data?.[0]?.[0]?.f, '=SUM(RowAbs)')
+  assert.equal(sheet2.data?.[0]?.[0]?.v, 80, 'cross-sheet =SUM(RowAbs) must retain 80 after insertRowCol')
+  assert.equal(
+    execfunction(ctx, '=SUM(RowAbs)', 0, 0, sheet2.id!, undefined, false, true)[1],
+    80,
+    'full recalc of =SUM(RowAbs) after insertRowCol must match 80',
+  )
+
+  // Exported xl/workbook.xml must reflect shifted absolute, mixed, and quoted-sheet full-row refs.
+  const exportedAfterInsert = await sheetsToXlsxBuffer(ctx.luckysheetfile, {
+    workbookMetadata: imported.workbookMetadata,
+  })
+  const xmlAfterInsert = await readZipEntry(exportedAfterInsert, 'xl/workbook.xml')
+  assert.match(xmlAfterInsert, /<definedName name="RowAbs">Sheet1!\$3:\$3<\/definedName>/)
+  assert.match(xmlAfterInsert, /<definedName name="RowMixStart">Sheet1!\$2:3<\/definedName>/)
+  assert.match(xmlAfterInsert, /<definedName name="RowMixEnd">Sheet1!2:\$3<\/definedName>/)
+  assert.match(xmlAfterInsert, /<definedName name="Q1Rows">'Q1 Data'!\$2:\$3<\/definedName>/)
+
+  // Delete the inserted top row (index 0) on both sheets and verify reverse coordinate migration.
+  deleteRowCol(ctx, { type: 'row', start: 0, end: 0, id: sheet1.id! })
+  deleteRowCol(ctx, { type: 'row', start: 0, end: 0, id: q1Sheet.id! })
+
+  assert.equal(getRuntimeDefinedName('RowAbs'), 'Sheet1!$2:$2')
+  assert.equal(getRuntimeDefinedName('_xlnm.Print_Titles'), "'Sheet1'!$1:$2")
+  assert.equal(getRuntimeDefinedName('RowMixStart'), 'Sheet1!$1:2')
+  assert.equal(getRuntimeDefinedName('RowMixEnd'), 'Sheet1!1:$2')
+  assert.equal(getRuntimeDefinedName('Q1Rows'), "'Q1 Data'!$1:$2")
+
+  assert.equal(sheet2.data?.[0]?.[0]?.v, 80, 'cross-sheet =SUM(RowAbs) must retain 80 after deleteRowCol')
+  const exportedAfterDelete = await sheetsToXlsxBuffer(ctx.luckysheetfile, {
+    workbookMetadata: imported.workbookMetadata,
+  })
+  const xmlAfterDelete = await readZipEntry(exportedAfterDelete, 'xl/workbook.xml')
+  assert.match(xmlAfterDelete, /<definedName name="RowAbs">Sheet1!\$2:\$2<\/definedName>/)
+  assert.match(xmlAfterDelete, /<definedName name="RowMixStart">Sheet1!\$1:2<\/definedName>/)
+  assert.match(xmlAfterDelete, /<definedName name="RowMixEnd">Sheet1!1:\$2<\/definedName>/)
+  assert.match(xmlAfterDelete, /<definedName name="Q1Rows">'Q1 Data'!\$1:\$2<\/definedName>/)
+}
+
 async function main(): Promise<void> {
   await testRuntimeEvalDependencyAndScoping()
   await testRowInsertRenameAndExportSync()
   testLexicalSafetyCyclesAndUnknownNames()
   testDefinedNameCacheAndEscapedQuoteCacheKey()
   testDefinedNamesIndexAndThreeD()
+  await testAbsoluteFullRowRegexAndDefinedNameShift()
   testBothCoreBundlesPatched()
   console.log('excel definedNames runtime eval and structural sync tests passed')
 }
