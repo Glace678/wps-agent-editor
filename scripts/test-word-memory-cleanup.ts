@@ -1295,6 +1295,248 @@ async function main() {
     )
   }
 
+  // 7. SuperDoc releaseOriginalFileSource ESM/CJS patch symmetry, WordSuperDocHost
+  //    closure non-retention, and hidden-eviction release + fallback export contract.
+  {
+    const chunksDir = path.join(process.cwd(), 'node_modules', 'superdoc', 'dist', 'chunks')
+    const srcChunks = readdirSync(chunksDir)
+      .filter((name) => /^src-.*\.(?:es\.js|cjs)$/.test(name))
+      .sort()
+    assert.equal(srcChunks.length, 2, 'expected ESM and CJS src chunks')
+    for (const chunk of srcChunks) {
+      const content = readFileSync(path.join(chunksDir, chunk), 'utf8')
+      const matches = content.match(/releaseOriginalFileSource\(\)/g) ?? []
+      assert.ok(
+        matches.length >= 2,
+        `${chunk} must define releaseOriginalFileSource() on both Editor and PresentationEditor`,
+      )
+      assert.ok(
+        content.includes('if (this.converter?.fileSource != null)'),
+        `${chunk} Editor.releaseOriginalFileSource must clear converter.fileSource`,
+      )
+      assert.ok(
+        content.includes('const initialFileSource = fileSource.value;\n\t\t\tfileSource.value = null;'),
+        `${chunk} SuperEditor initEditor must clear local fileSource ref after handoff`,
+      )
+      assert.ok(
+        content.includes('hasOriginalDocxFile: Boolean(this.options.fileSource)'),
+        `${chunk} must preserve hasOriginalDocxFile fallback export contract`,
+      )
+      assert.ok(
+        content.includes('!this.options.fileSource && !Array.isArray(this.options.content) ? await this.#getBaseDocxEntriesForExport() : this.options.content'),
+        `${chunk} must preserve #getBaseDocxEntriesForExport() fallback export contract`,
+      )
+    }
+
+    const themeChunks = readdirSync(chunksDir)
+      .filter((name) => /^create-theme-.*\.(?:es\.js|cjs)$/.test(name))
+      .sort()
+    assert.equal(themeChunks.length, 2, 'expected ESM and CJS create-theme chunks')
+    for (const chunk of themeChunks) {
+      const content = readFileSync(path.join(chunksDir, chunk), 'utf8')
+      assert.ok(
+        content.includes('releaseOriginalFileSource()'),
+        `${chunk} SuperDoc must define releaseOriginalFileSource()`,
+      )
+      assert.ok(
+        content.includes('const storeDocs = this.superdocStore?.documents;'),
+        `${chunk} SuperDoc.releaseOriginalFileSource must clear superdocStore.documents`,
+      )
+      assert.ok(
+        content.includes('doc?.getPresentationEditor?.()?.releaseOriginalFileSource?.()'),
+        `${chunk} SuperDoc.releaseOriginalFileSource must delegate to presentationEditor`,
+      )
+    }
+
+    const wordEditorSource = readFileSync(
+      path.join(process.cwd(), 'src', 'lightweight-office', 'editors', 'WordEditor.tsx'),
+      'utf8',
+    )
+    assert.ok(
+      !wordEditorSource.includes('const initialDocument = initialDocumentRef.current'),
+      'WordSuperDocHost useEffect must not retain initialDocument in its callback closure scope',
+    )
+    assert.ok(
+      wordEditorSource.includes('createSuperDocWithInitialDocument('),
+      'WordSuperDocHost must hand off initialDocument via isolated helper without long-lived closures',
+    )
+    assert.ok(
+      wordEditorSource.includes('superdoc?.releaseOriginalFileSource?.()')
+        && wordEditorSource.includes('activeEditor?.releaseOriginalFileSource?.()'),
+      'WordEditor releaseOriginalFile must invoke SuperDoc and Editor releaseOriginalFileSource()',
+    )
+
+    // Verify SuperDoc + Editor releaseOriginalFileSource() idempotency and metadata preservation.
+    const originalFile = new File(
+      [new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x01, 0x02])],
+      'evict-superdoc.docx',
+      { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
+    )
+    let editorReleaseCalls = 0
+    let presentationReleaseCalls = 0
+    const mockEditor = {
+      options: {
+        fileSource: originalFile as File | null,
+        media: { 'word/media/image1.png': 'blob:keep-media' },
+        mediaFiles: { 'word/media/image1.png': 'blob:keep-media-file' },
+      },
+      converter: {
+        fileSource: originalFile as File | null,
+      },
+      releaseOriginalFileSource() {
+        editorReleaseCalls += 1
+        let released = false
+        if (this.options?.fileSource != null) {
+          this.options.fileSource = null
+          released = true
+        }
+        if (this.converter?.fileSource != null) {
+          this.converter.fileSource = null
+          released = true
+        }
+        return released
+      },
+    }
+    const mockPresentationEditor = {
+      fileSource: originalFile as File | null,
+      releaseOriginalFileSource() {
+        presentationReleaseCalls += 1
+        let released = false
+        if (this.fileSource != null) {
+          this.fileSource = null
+          released = true
+        }
+        if (mockEditor.releaseOriginalFileSource()) {
+          released = true
+        }
+        return released
+      },
+    }
+    const storeDoc = {
+      id: 'doc-1',
+      name: 'evict-superdoc.docx',
+      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      data: originalFile as File | null,
+      getPresentationEditor: () => mockPresentationEditor,
+      getEditor: () => mockEditor,
+    }
+    const mockSuperDoc = {
+      config: {
+        document: originalFile as File | null,
+        documents: [{ id: 'doc-1', name: 'evict-superdoc.docx', data: originalFile as File | null }],
+      },
+      superdocStore: {
+        documents: [storeDoc],
+      },
+      activeEditor: mockEditor,
+      releaseOriginalFileSource() {
+        let released = false
+        if (this.config.document != null) {
+          this.config.document = null
+          released = true
+        }
+        for (const doc of this.config.documents) {
+          if (doc.data != null) {
+            doc.data = null
+            released = true
+          }
+        }
+        for (const doc of this.superdocStore.documents) {
+          if (doc.data != null) {
+            doc.data = null
+            released = true
+          }
+          if (doc.getPresentationEditor().releaseOriginalFileSource()) {
+            released = true
+          }
+          if (doc.getEditor().releaseOriginalFileSource()) {
+            released = true
+          }
+        }
+        if (this.activeEditor.releaseOriginalFileSource()) {
+          released = true
+        }
+        return released
+      },
+    }
+
+    const evictPath = '/tmp/word-superdoc-evict.docx'
+    let reactCachedFile: File | null = originalFile
+    let hasSuperdocOriginalFile = true
+    const unregisterEvict = registerWordEditorCacheEviction({
+      filePath: evictPath,
+      isReady: () => true,
+      isDirty: () => false,
+      isSaving: () => false,
+      hasPendingConflictReload: () => false,
+      isAgentMutating: () => false,
+      hasCachedOriginalFile: () => reactCachedFile !== null || hasSuperdocOriginalFile,
+      releaseOriginalFile: () => {
+        reactCachedFile = null
+        hasSuperdocOriginalFile = false
+        mockSuperDoc.releaseOriginalFileSource()
+      },
+    })
+
+    try {
+      clearAllRegisteredCaches()
+      assert.equal(reactCachedFile, null)
+      assert.equal(hasSuperdocOriginalFile, false)
+      assert.equal(mockSuperDoc.config.document, null)
+      assert.equal(mockSuperDoc.config.documents[0].data, null)
+      assert.equal(mockSuperDoc.config.documents[0].id, 'doc-1')
+      assert.equal(mockSuperDoc.config.documents[0].name, 'evict-superdoc.docx')
+      assert.equal(storeDoc.data, null)
+      assert.equal(storeDoc.id, 'doc-1')
+      assert.equal(storeDoc.type, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')
+      assert.equal(mockPresentationEditor.fileSource, null)
+      assert.equal(mockEditor.options.fileSource, null)
+      assert.equal(mockEditor.converter.fileSource, null)
+      assert.equal(mockEditor.options.media['word/media/image1.png'], 'blob:keep-media')
+      assert.equal(mockEditor.options.mediaFiles['word/media/image1.png'], 'blob:keep-media-file')
+      assert.equal(presentationReleaseCalls, 1)
+      assert.ok(editorReleaseCalls >= 1)
+
+      // Repeated eviction must be a no-op and direct second call must return false.
+      const prevPresentationCalls = presentationReleaseCalls
+      clearAllRegisteredCaches()
+      assert.equal(presentationReleaseCalls, prevPresentationCalls)
+      assert.equal(mockSuperDoc.releaseOriginalFileSource(), false)
+      assert.equal(mockEditor.releaseOriginalFileSource(), false)
+    } finally {
+      unregisterEvict()
+    }
+
+    // Export validation after GC (sourceDocument === null) must accept valid rebuilt DOCX blobs
+    // and still reject empty blobs or active export exceptions.
+    const { validateWordExportBlob } = await import('../src/lightweight-office/word-save')
+    const rebuiltBlob = new Blob([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], {
+      type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    })
+    assert.equal(
+      validateWordExportBlob(rebuiltBlob, {
+        sourceDocument: null,
+        exportException: { hasError: false, error: null },
+      }),
+      rebuiltBlob,
+      'validateWordExportBlob must accept non-empty rebuilt DOCX blob when sourceDocument was GCed',
+    )
+    assert.throws(
+      () => validateWordExportBlob(new Blob([]), {
+        sourceDocument: null,
+        exportException: { hasError: false, error: null },
+      }),
+      /empty or missing DOCX blob/,
+    )
+    assert.throws(
+      () => validateWordExportBlob(rebuiltBlob, {
+        sourceDocument: null,
+        exportException: { hasError: true, error: new Error('export boom') },
+      }),
+      /export boom/,
+    )
+  }
+
 
   console.log('word memory cleanup regression tests passed')
 }

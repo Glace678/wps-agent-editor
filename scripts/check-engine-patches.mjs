@@ -33,7 +33,16 @@ const committedPatches = [
   'patches/superdoc+1.44.0.patch',
 ]
 for (const patchFile of committedPatches) {
-  check(existsSync(path.join(root, patchFile)), `missing committed engine patch: ${patchFile}`)
+  const fullPatchPath = path.join(root, patchFile)
+  const exists = existsSync(fullPatchPath)
+  check(exists, `missing committed engine patch: ${patchFile}`)
+  if (exists) {
+    const patchText = readText(fullPatchPath)
+    check(
+      !/^\+[^\n]*\n\\ No newline at end of file$/m.test(patchText),
+      `${patchFile} has an added line immediately followed by '\\ No newline at end of file' (patch-package@8.0.1 drops the added line on npm ci)`,
+    )
+  }
 }
 const patchesDir = path.join(root, 'patches')
 const committedPatchSet = new Set(committedPatches)
@@ -292,7 +301,9 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('releaseOriginalFileSource()')
+      && source.includes('const initialFileSource = fileSource.value;'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -421,6 +432,10 @@ for (const name of wordAppChunks) {
   check(
     source.includes('isProgressive: Boolean(isProgressive)'),
     'SuperDoc progressive pagination forwarding missing from ' + name,
+  )
+  check(
+    source.includes('releaseOriginalFileSource()'),
+    'SuperDoc releaseOriginalFileSource() missing from ' + name,
   )
 }
 const superdocPatchPath = path.join(root, 'patches', 'superdoc+1.44.0.patch')

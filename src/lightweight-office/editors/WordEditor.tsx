@@ -441,6 +441,7 @@ type WordSuperdocWithCleanups = Omit<SuperDocInstance, 'toolbar'> & {
   __wordDocumentModeCleanup?: () => void
   __wordCommentsDirtyCleanup?: () => void
   __wpsDocxPackager?: (payload: WordExportSnapshotPayload) => Promise<Blob | null>
+  releaseOriginalFileSource?: () => boolean
   toolbar?: (SuperDocInstance['toolbar'] & WordColorToolbar & {
     config?: { texts?: Record<string, string> }
     emitCommand?: (payload: {
@@ -451,6 +452,11 @@ type WordSuperdocWithCleanups = Omit<SuperDocInstance, 'toolbar'> & {
   }) | null
   activeEditor?: Editor | null
   editor?: Editor | null
+}
+
+type WordReleasableEditor = Editor & {
+  releaseOriginalFileSource?: () => boolean
+  presentationEditor?: { releaseOriginalFileSource?: () => boolean } | null
 }
 
 function resolveWordEditor(
@@ -668,6 +674,19 @@ type WordSuperDocInitConfig = SuperDocConfig & {
   onPaginationUpdate?: (event: { totalPages?: number; isProgressive?: boolean; isFinal?: boolean }) => void
 }
 
+function createSuperDocWithInitialDocument(
+  SuperDocCtor: new (config: WordSuperDocInitConfig) => SuperDocInstance,
+  baseConfig: WordSuperDocInitConfig,
+  initialDocument: File | null,
+): SuperDocInstance {
+  const initConfig: WordSuperDocInitConfig = initialDocument !== null
+    ? { ...baseConfig, document: initialDocument }
+    : baseConfig
+  const created = new SuperDocCtor(initConfig)
+  initConfig.document = undefined
+  return created
+}
+
 function WordSuperDocHost({
   className,
   style,
@@ -734,7 +753,6 @@ function WordSuperDocHost({
     initializingRef.current = true
     let cancelled = false
     let instance: SuperDocInstance | null = null
-    const initialDocument = initialDocumentRef.current
     const initialMode = prevModeRef.current
 
     void (async () => {
@@ -796,16 +814,17 @@ function WordSuperDocHost({
         if (toolbarRef.current) {
           config.toolbar = `#${CSS.escape(toolbarId)}`
         }
-        if (initialDocument !== null) {
-          config.document = initialDocument
-        }
         if (user) {
           config.user = user
         }
         if (modules) {
           config.modules = modules
         }
-        instance = new superdocMod.SuperDoc(config)
+        instance = createSuperDocWithInitialDocument(
+          superdocMod.SuperDoc,
+          config,
+          initialDocumentRef.current,
+        )
         superdocRef.current = instance
       } catch (initError: unknown) {
         if (!cancelled) {
@@ -892,6 +911,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   const document = currentLoadedDocument?.file ?? null
   const documentRef = useRef<File | null>(null)
   documentRef.current = document
+  const hasSuperdocOriginalFileRef = useRef(false)
   const sourceDocumentWeakRef = useRef<WeakRef<File> | null>(null)
   const saveInFlightCountRef = useRef(0)
   const activeExportRef = useRef<ActiveWordExport | null>(null)
@@ -1641,6 +1661,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     const loadKey = `${filePath}:${reloadToken}`
     activeLoadKeyRef.current = loadKey
     setLoadedDocument(null)
+    hasSuperdocOriginalFileRef.current = false
     sourceDocumentWeakRef.current = null
     setError(null)
     setErrorDetail('')
@@ -1708,6 +1729,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
         } else {
           sourceDocumentWeakRef.current = null
         }
+        hasSuperdocOriginalFileRef.current = true
         setLoadedDocument({
           path: filePath,
           reloadToken,
@@ -1749,6 +1771,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
         prevInstance.__wpsDocxPackager = undefined
       }
       cleanupWordInstanceHooks(prevInstance)
+      hasSuperdocOriginalFileRef.current = false
       sourceDocumentWeakRef.current = null
       activeExportRef.current = null
       instanceRef.current = null
@@ -2403,15 +2426,26 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       isSaving: () => saveInFlightCountRef.current > 0 || activeExportRef.current !== null,
       hasPendingConflictReload: () => pendingConflictReloadRef.current !== null,
       isAgentMutating: () => documentBridge.isAgentMutating(),
-      hasCachedOriginalFile: () => documentRef.current !== null,
+      hasCachedOriginalFile: () => (
+        documentRef.current !== null || hasSuperdocOriginalFileRef.current
+      ),
       releaseOriginalFile: () => {
         documentRef.current = null
+        hasSuperdocOriginalFileRef.current = false
         setLoadedDocument((current) => {
           if (!current || current.path !== filePath || current.file === null) {
             return current
           }
           return { ...current, file: null }
         })
+        const superdoc = instanceRef.current as WordSuperdocWithCleanups | null
+        superdoc?.releaseOriginalFileSource?.()
+        const activeEditor = resolveWordEditor(
+          editorRef.current,
+          instanceRef.current,
+        ) as WordReleasableEditor | null
+        activeEditor?.presentationEditor?.releaseOriginalFileSource?.()
+        activeEditor?.releaseOriginalFileSource?.()
       },
     })
   }, [filePath, readWordDocFingerprint])
