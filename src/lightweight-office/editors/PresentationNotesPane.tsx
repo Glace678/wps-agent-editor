@@ -4,14 +4,36 @@ import { ChevronDown, StickyNote } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { PresentationEditOperation, PresentationEditResult, PresentationSlideText } from '@/types/presentation'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
+import { validateXlsxZipArchive } from '../utils/xlsx-zip-validate'
 
 const OFFICE_REL_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 const NOTES_SLIDE_REL_RE = /\/notesSlide$/i
 
+export const MAX_NOTES_INPUT_BYTES = 100 * 1024 * 1024 // 100 MiB
+export const MAX_NOTES_SLIDES = 1_000
+export const MAX_NOTES_XML_ENTRY_BYTES = 2 * 1024 * 1024 // 2 MiB
+export const MAX_NOTES_TOTAL_DECOMPRESSED_BYTES = 16 * 1024 * 1024 // 16 MiB
+
+export interface ReadSlideNotesOptions {
+  maxInputBytes?: number
+  maxSlides?: number
+  maxXmlEntryBytes?: number
+  maxTotalDecompressedBytes?: number
+}
+
+type StreamableZipObject = JSZip.JSZipObject & {
+  internalStream?: (type: 'uint8array') => JSZip.JSZipStreamHelper<Uint8Array>
+}
+
+interface DecompressionBudget {
+  remaining: number
+}
+
+const NOTES_UTF8_DECODER = new TextDecoder('utf-8')
+
 function resolveZipTarget(baseDir: string, target: string): string {
   const cleaned = target.replace(/\\/g, '/')
-  if (cleaned.startsWith('/')) return cleaned.replace(/^\/+/, '')
-  const parts = `${baseDir}/${cleaned}`.split('/')
+  const parts = (cleaned.startsWith('/') ? cleaned : `${baseDir}/${cleaned}`).split('/')
   const out: string[] = []
   for (const seg of parts) {
     if (!seg || seg === '.') continue
@@ -19,6 +41,60 @@ function resolveZipTarget(baseDir: string, target: string): string {
     else out.push(seg)
   }
   return out.join('/')
+}
+
+async function readBoundedZipText(
+  entry: JSZip.JSZipObject,
+  maxEntryBytes: number,
+  budget: DecompressionBudget,
+): Promise<string | null> {
+  const streamable = entry as StreamableZipObject
+  if (typeof streamable.internalStream !== 'function') {
+    return null
+  }
+  return new Promise<string | null>((resolve) => {
+    const stream = streamable.internalStream!('uint8array')
+    const chunks: Uint8Array[] = []
+    let entryBytes = 0
+    let settled = false
+
+    const abort = () => {
+      if (settled) return
+      settled = true
+      chunks.length = 0
+      stream.pause()
+      resolve(null)
+    }
+
+    stream
+      .on('data', (chunk) => {
+        if (settled) return
+        const len = chunk.byteLength
+        entryBytes += len
+        if (entryBytes > maxEntryBytes || len > budget.remaining) {
+          abort()
+          return
+        }
+        budget.remaining -= len
+        chunks.push(chunk)
+      })
+      .on('error', () => {
+        abort()
+      })
+      .on('end', () => {
+        if (settled) return
+        settled = true
+        const combined = new Uint8Array(entryBytes)
+        let offset = 0
+        for (const chunk of chunks) {
+          combined.set(chunk, offset)
+          offset += chunk.byteLength
+        }
+        chunks.length = 0
+        resolve(NOTES_UTF8_DECODER.decode(combined))
+      })
+      .resume()
+  })
 }
 
 function extractNotesPlainTextFromXml(xml: string): string {
@@ -45,16 +121,53 @@ function extractNotesPlainTextFromXml(xml: string): string {
   return paragraphs.join('\n')
 }
 
-async function readAllSlideNotesFromBuffer(buffer: ArrayBuffer): Promise<Map<number, string> | null> {
+export async function readAllSlideNotesFromBuffer(
+  buffer: ArrayBuffer,
+  options?: ReadSlideNotesOptions,
+): Promise<Map<number, string> | null> {
   if (typeof DOMParser === 'undefined') return null
+
+  const maxInputBytes = options?.maxInputBytes ?? MAX_NOTES_INPUT_BYTES
+  const maxSlides = options?.maxSlides ?? MAX_NOTES_SLIDES
+  const maxXmlEntryBytes = options?.maxXmlEntryBytes ?? MAX_NOTES_XML_ENTRY_BYTES
+  const maxTotalDecompressedBytes = options?.maxTotalDecompressedBytes ?? MAX_NOTES_TOTAL_DECOMPRESSED_BYTES
+
+  if (buffer.byteLength > maxInputBytes) {
+    console.warn(`[PresentationNotes] Aborting notes preload: input size ${buffer.byteLength} exceeds limit ${maxInputBytes}`)
+    return null
+  }
+
+  try {
+    validateXlsxZipArchive(buffer)
+  } catch (err) {
+    console.warn('[PresentationNotes] Aborting notes preload: ZIP archive validation failed:', err)
+    return null
+  }
+
   const zip = await JSZip.loadAsync(buffer)
-  const presXml = await zip.file('ppt/presentation.xml')?.async('string')
-  const presRelsXml = await zip.file('ppt/_rels/presentation.xml.rels')?.async('string')
+  const budget: DecompressionBudget = { remaining: maxTotalDecompressedBytes }
+
+  const presEntry = zip.file('ppt/presentation.xml')
+  const presRelsEntry = zip.file('ppt/_rels/presentation.xml.rels')
+  if (!presEntry || !presRelsEntry) return null
+
+  const presXml = await readBoundedZipText(presEntry, maxXmlEntryBytes, budget)
+  if (presXml === null) {
+    console.warn('[PresentationNotes] Aborting notes preload: presentation.xml exceeded decompression bounds')
+    return null
+  }
+  const presRelsXml = await readBoundedZipText(presRelsEntry, maxXmlEntryBytes, budget)
+  if (presRelsXml === null) {
+    console.warn('[PresentationNotes] Aborting notes preload: presentation.xml.rels exceeded decompression bounds')
+    return null
+  }
   if (!presXml || !presRelsXml) return null
+
   const parser = new DOMParser()
   const presDoc = parser.parseFromString(presXml, 'application/xml')
   const relsDoc = parser.parseFromString(presRelsXml, 'application/xml')
   if (presDoc.querySelector('parsererror') || relsDoc.querySelector('parsererror')) return null
+
   const targets = new Map<string, string>()
   for (const el of Array.from(relsDoc.getElementsByTagName('*'))) {
     if (el.localName !== 'Relationship') continue
@@ -62,8 +175,17 @@ async function readAllSlideNotesFromBuffer(buffer: ArrayBuffer): Promise<Map<num
     const target = el.getAttribute('Target')
     if (id && target) targets.set(id, resolveZipTarget('ppt', target))
   }
-  const result = new Map<number, string>()
+
   const sldIds = Array.from(presDoc.getElementsByTagName('*')).filter((el) => el.localName === 'sldId')
+  if (sldIds.length > maxSlides) {
+    console.warn(`[PresentationNotes] Aborting notes preload: slide count ${sldIds.length} exceeds limit ${maxSlides}`)
+    return null
+  }
+
+  const result = new Map<number, string>()
+  const slideRelsCache = new Map<string, string | null>()
+  const notesTextCache = new Map<string, string>()
+
   for (let i = 0; i < sldIds.length; i += 1) {
     const rId = sldIds[i].getAttributeNS(OFFICE_REL_NS, 'id') || sldIds[i].getAttribute('r:id')
     const slidePath = rId ? targets.get(rId) : undefined
@@ -71,16 +193,55 @@ async function readAllSlideNotesFromBuffer(buffer: ArrayBuffer): Promise<Map<num
     const slash = slidePath.lastIndexOf('/')
     const slideDir = slash >= 0 ? slidePath.slice(0, slash) : ''
     const slideName = slash >= 0 ? slidePath.slice(slash + 1) : slidePath
-    const slideRelsXml = await zip.file(`${slideDir}/_rels/${slideName}.rels`)?.async('string')
-    if (!slideRelsXml) { result.set(i, ''); continue }
-    const slideRelsDoc = parser.parseFromString(slideRelsXml, 'application/xml')
-    const notesRel = Array.from(slideRelsDoc.getElementsByTagName('*')).find(
-      (el) => el.localName === 'Relationship' && NOTES_SLIDE_REL_RE.test(el.getAttribute('Type') ?? ''),
-    )
-    const notesTarget = notesRel?.getAttribute('Target')
-    if (!notesTarget) { result.set(i, ''); continue }
-    const notesXml = await zip.file(resolveZipTarget(slideDir, notesTarget))?.async('string')
-    result.set(i, notesXml ? extractNotesPlainTextFromXml(notesXml) : '')
+    const slideRelsPath = resolveZipTarget(slideDir, `_rels/${slideName}.rels`)
+
+    let notesPath = slideRelsCache.get(slideRelsPath)
+    if (notesPath === undefined) {
+      const slideRelsEntry = zip.file(slideRelsPath)
+      if (!slideRelsEntry) {
+        notesPath = null
+      } else {
+        const slideRelsXml = await readBoundedZipText(slideRelsEntry, maxXmlEntryBytes, budget)
+        if (slideRelsXml === null) {
+          console.warn(`[PresentationNotes] Aborting notes preload: ${slideRelsPath} exceeded decompression bounds`)
+          return null
+        }
+        const slideRelsDoc = parser.parseFromString(slideRelsXml, 'application/xml')
+        if (slideRelsDoc.querySelector('parsererror')) {
+          notesPath = null
+        } else {
+          const notesRel = Array.from(slideRelsDoc.getElementsByTagName('*')).find(
+            (el) => el.localName === 'Relationship' && NOTES_SLIDE_REL_RE.test(el.getAttribute('Type') ?? ''),
+          )
+          const notesTarget = notesRel?.getAttribute('Target')
+          notesPath = notesTarget ? resolveZipTarget(slideDir, notesTarget) : null
+        }
+      }
+      slideRelsCache.set(slideRelsPath, notesPath)
+    }
+
+    if (!notesPath) {
+      result.set(i, '')
+      continue
+    }
+
+    let notesText = notesTextCache.get(notesPath)
+    if (notesText === undefined) {
+      const notesEntry = zip.file(notesPath)
+      if (!notesEntry) {
+        notesText = ''
+      } else {
+        const notesXml = await readBoundedZipText(notesEntry, maxXmlEntryBytes, budget)
+        if (notesXml === null) {
+          console.warn(`[PresentationNotes] Aborting notes preload: ${notesPath} exceeded decompression bounds`)
+          return null
+        }
+        notesText = notesXml ? extractNotesPlainTextFromXml(notesXml) : ''
+      }
+      notesTextCache.set(notesPath, notesText)
+    }
+
+    result.set(i, notesText)
   }
   return result
 }
