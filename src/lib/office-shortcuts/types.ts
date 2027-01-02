@@ -1,5 +1,5 @@
 /** Editor surfaces that share the Office-style shortcut catalog. */
-export type ShortcutContext = 'word' | 'excel' | 'text'
+export type ShortcutContext = 'word' | 'excel' | 'text' | 'code'
 
 export type ShortcutCategory =
   | 'file'

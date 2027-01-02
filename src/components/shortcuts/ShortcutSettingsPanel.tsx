@@ -68,6 +68,8 @@ function formatShortcutContext(
       return 'Word'
     case 'excel':
       return 'Excel'
+    case 'code':
+      return t('codeEditor.title')
     case 'all':
       return t('shortcutSettings.allContexts')
     case 'text':

@@ -138,7 +138,7 @@ await test('still suppresses shortcuts inside recorder, code editor, and termina
   const { dom, cleanup } = setupDomEnv(`
     <div id="host"></div>
     <div data-shortcut-recorder><input id="rec" /></div>
-    <div data-code-editor-root><textarea id="code"></textarea></div>
+    <div data-code-editor-root><div class="monaco-editor"><textarea id="code"></textarea></div></div>
     <div data-testid="terminal-view"><div class="xterm"><textarea id="term"></textarea></div></div>
   `)
   let root
