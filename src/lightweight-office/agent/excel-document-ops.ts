@@ -1704,15 +1704,6 @@ export function resolveExcelBatchWrites(
   return { ok: true, writes: [] }
 }
 
-export function validateExcelBatchCommand(
-  workbook: WorkbookInstance,
-  command: AgentEditCommand,
-  lookupVirtualCell?: ExcelVirtualCellLookup,
-): string | null {
-  const res = resolveExcelBatchWrites(workbook, command, lookupVirtualCell)
-  return res.ok ? null : res.error
-}
-
 export function captureExcelCommandRollbackEntries(
   workbook: WorkbookInstance,
   command: AgentEditCommand,
