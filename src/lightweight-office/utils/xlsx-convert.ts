@@ -1366,12 +1366,6 @@ export async function sheetsToXlsxBufferWithReport(
   if (hasHyperlinksToPatch && await applyHyperlinkPatchesToZip(workbook, zip, deferredHyperlinksBySheetId)) {
     modified = true
   }
-  if (
-    hasDefinedNamesToPatch
-    && await applyDefinedNamesPatchesToZip(zip, orderedSheets, exportedSheetNames, workbookMetadata)
-  ) {
-    modified = true
-  }
   let finalPreservationReport = preservationAssessment
   if (hasPreservedPartsToPatch) {
     const preservedResult = await applyPreservedPartsPatchesToZip(
@@ -1384,6 +1378,12 @@ export async function sheetsToXlsxBufferWithReport(
     if (preservedResult.modified) {
       modified = true
     }
+  }
+  if (
+    hasDefinedNamesToPatch
+    && await applyDefinedNamesPatchesToZip(zip, orderedSheets, exportedSheetNames, workbookMetadata)
+  ) {
+    modified = true
   }
   if (!modified) {
     return { buffer: rawBuffer, preservationReport: finalPreservationReport }

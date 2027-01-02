@@ -407,6 +407,165 @@ function testDefinedNamesIndexAndThreeD(): void {
   )
 }
 
+async function buildChartsheetDefinedNamesFixture(options: {
+  worksheets: Array<{ name: string; value: number }>
+  chartsheets: Array<{ name: string; sheetId: number; ordinal: number; fileName: string; relId: string }>
+  definedNames: Array<{ name: string; localSheetId?: number; formula: string }>
+}): Promise<ArrayBuffer> {
+  const wb = new ExcelJS.Workbook()
+  for (const wsDef of options.worksheets) {
+    const ws = wb.addWorksheet(wsDef.name)
+    ws.getCell('A1').value = wsDef.value
+  }
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const zip = await JSZip.loadAsync(rawBuf)
+
+  let workbookXml = await zip.file('xl/workbook.xml')!.async('string')
+  let workbookRelsXml = await zip.file('xl/_rels/workbook.xml.rels')!.async('string')
+  let contentTypesXml = await zip.file('[Content_Types].xml')!.async('string')
+
+  const sheetsContainerRe = /(<sheets\b[^>]*>)([\s\S]*?)(<\/sheets>)/i
+  const containerMatch = sheetsContainerRe.exec(workbookXml)
+  assert.ok(containerMatch, 'fixture workbook.xml must contain <sheets>')
+  const sheetTagRe = /<sheet\b[^>]*\/>/gi
+  const sheetTags = containerMatch[2].match(sheetTagRe) ?? []
+
+  const sortedCharts = [...options.chartsheets].sort((a, b) => a.ordinal - b.ordinal)
+  for (const cs of sortedCharts) {
+    zip.file(
+      `xl/chartsheets/${cs.fileName}`,
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        + '<chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>',
+    )
+    const chartTag = `<sheet name="${cs.name}" sheetId="${cs.sheetId}" r:id="${cs.relId}"/>`
+    const insertIdx = Math.max(0, Math.min(cs.ordinal, sheetTags.length))
+    sheetTags.splice(insertIdx, 0, chartTag)
+    workbookRelsXml = workbookRelsXml.replace(
+      '</Relationships>',
+      `<Relationship Id="${cs.relId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/${cs.fileName}"/></Relationships>`,
+    )
+    contentTypesXml = contentTypesXml.replace(
+      '</Types>',
+      `<Override PartName="/xl/chartsheets/${cs.fileName}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml"/></Types>`,
+    )
+  }
+
+  const definedNamesXml = options.definedNames
+    .map((dn) => {
+      const scopeAttr = dn.localSheetId !== undefined ? ` localSheetId="${dn.localSheetId}"` : ''
+      return `<definedName name="${dn.name}"${scopeAttr}>${dn.formula}</definedName>`
+    })
+    .join('')
+
+  workbookXml = workbookXml.replace(
+    sheetsContainerRe,
+    (_match, openTag: string, _inner: string, closeTag: string) =>
+      `${openTag}${sheetTags.join('')}${closeTag}<definedNames>${definedNamesXml}</definedNames>`,
+  )
+  zip.file('xl/workbook.xml', workbookXml)
+  zip.file('xl/_rels/workbook.xml.rels', workbookRelsXml)
+  zip.file('[Content_Types].xml', contentTypesXml)
+  return asArrayBuffer(await zip.generateAsync({ type: 'arraybuffer' }))
+}
+
+async function testChartsheetLocalSheetIdRoundTrip(): Promise<void> {
+  // 1. Leading chartsheet (Chart1 at ordinal 0, DataSheet at ordinal 1): two-pass round-trip.
+  const leadingFixture = await buildChartsheetDefinedNamesFixture({
+    worksheets: [{ name: 'DataSheet', value: 100 }],
+    chartsheets: [
+      { name: 'Chart1', sheetId: 99, ordinal: 0, fileName: 'sheet1.xml', relId: 'rIdChart1' },
+    ],
+    definedNames: [
+      { name: 'LocalTax', localSheetId: 1, formula: '0.15' },
+      { name: '_xlnm.Print_Area', localSheetId: 1, formula: 'DataSheet!$A$1:$A$1' },
+    ],
+  })
+
+  const pass1Import = await xlsxBufferToSheetsWithMetadata(leadingFixture)
+  assert.equal(pass1Import.sheets.length, 1)
+  assert.equal(pass1Import.sheets[0].name, 'DataSheet')
+  assert.equal(pass1Import.definedNames?.length, 2)
+
+  const pass1Export = await sheetsToXlsxBuffer(pass1Import.sheets, {
+    workbookMetadata: pass1Import.workbookMetadata,
+  })
+  const pass1WbXml = await readZipEntry(pass1Export, 'xl/workbook.xml')
+  const chartIdx = pass1WbXml.indexOf('name="Chart1"')
+  const dataIdx = pass1WbXml.indexOf('name="DataSheet"')
+  assert.ok(chartIdx >= 0 && dataIdx > chartIdx, 'Chart1 must precede DataSheet in exported <sheets>')
+  assert.match(pass1WbXml, /<definedName name="LocalTax" localSheetId="1">0\.15<\/definedName>/)
+  assert.match(
+    pass1WbXml,
+    /<definedName name="_xlnm\.Print_Area" localSheetId="1">DataSheet!\$A\$1:\$A\$1<\/definedName>/,
+  )
+
+  const pass2Import = await xlsxBufferToSheetsWithMetadata(pass1Export)
+  const pass2Names = pass2Import.definedNames ?? []
+  const localTax = pass2Names.find((n) => n.name === 'LocalTax')
+  const printArea = pass2Names.find((n) => n.name === '_xlnm.Print_Area')
+  assert.ok(localTax, 'Pass 2 re-import must preserve LocalTax')
+  assert.equal(localTax.localSheetId, 0)
+  assert.equal(localTax.localSheetRefName, 'DataSheet')
+  assert.equal(localTax.formula, '0.15')
+  assert.ok(printArea, 'Pass 2 re-import must preserve _xlnm.Print_Area')
+  assert.equal(printArea.localSheetId, 0)
+  assert.equal(printArea.localSheetRefName, 'DataSheet')
+  assert.equal(printArea.formula, 'DataSheet!$A$1:$A$1')
+
+  // 2. Rename DataSheet while leading chartsheet is preserved -> still maps to ordinal 1.
+  const renamedSheets = structuredClone(pass1Import.sheets)
+  renamedSheets[0].name = 'SalesSummary'
+  const renamedExport = await sheetsToXlsxBuffer(renamedSheets, {
+    workbookMetadata: pass1Import.workbookMetadata,
+  })
+  const renamedWbXml = await readZipEntry(renamedExport, 'xl/workbook.xml')
+  assert.match(renamedWbXml, /<definedName name="LocalTax" localSheetId="1">0\.15<\/definedName>/)
+  assert.match(
+    renamedWbXml,
+    /<definedName name="_xlnm\.Print_Area" localSheetId="1">SalesSummary!\$A\$1:\$A\$1<\/definedName>/,
+  )
+  const renamedReimport = await xlsxBufferToSheetsWithMetadata(renamedExport)
+  assert.equal(renamedReimport.definedNames?.length, 2)
+  assert.equal(renamedReimport.definedNames?.find((n) => n.name === 'LocalTax')?.localSheetRefName, 'SalesSummary')
+
+  // 3. Multiple chartsheets (leading + middle) + XML-special-character sheet name.
+  //    Final <sheets>: [ChartLead (0), R&D '26 (1), ChartMid (2), Summary (3)]
+  const multiChartFixture = await buildChartsheetDefinedNamesFixture({
+    worksheets: [
+      { name: "R&D '26", value: 42 },
+      { name: 'Summary', value: 84 },
+    ],
+    chartsheets: [
+      { name: 'ChartLead', sheetId: 91, ordinal: 0, fileName: 'sheet1.xml', relId: 'rIdChartLead' },
+      { name: 'ChartMid', sheetId: 92, ordinal: 2, fileName: 'sheet2.xml', relId: 'rIdChartMid' },
+    ],
+    definedNames: [
+      { name: 'GlobalRate', formula: '0.05' },
+      { name: 'RdLocal', localSheetId: 1, formula: "'R&amp;D ''26'!$A$1" },
+      { name: 'SummaryLocal', localSheetId: 3, formula: 'Summary!$A$1' },
+    ],
+  })
+  const multiImport = await xlsxBufferToSheetsWithMetadata(multiChartFixture)
+  assert.equal(multiImport.sheets.length, 2)
+  assert.equal(multiImport.definedNames?.length, 3)
+
+  const multiExport = await sheetsToXlsxBuffer(multiImport.sheets, {
+    workbookMetadata: multiImport.workbookMetadata,
+  })
+  const multiWbXml = await readZipEntry(multiExport, 'xl/workbook.xml')
+  assert.match(multiWbXml, /<definedName name="GlobalRate">0\.05<\/definedName>/)
+  assert.match(multiWbXml, /<definedName name="RdLocal" localSheetId="1">'R&amp;D ''26'!\$A\$1<\/definedName>/)
+  assert.match(multiWbXml, /<definedName name="SummaryLocal" localSheetId="3">Summary!\$A\$1<\/definedName>/)
+
+  const multiReimport = await xlsxBufferToSheetsWithMetadata(multiExport)
+  const rdReimported = multiReimport.definedNames?.find((n) => n.name === 'RdLocal')
+  const summaryReimported = multiReimport.definedNames?.find((n) => n.name === 'SummaryLocal')
+  assert.equal(rdReimported?.localSheetId, 0)
+  assert.equal(rdReimported?.localSheetRefName, "R&D '26")
+  assert.equal(summaryReimported?.localSheetId, 1)
+  assert.equal(summaryReimported?.localSheetRefName, 'Summary')
+}
+
 async function main(): Promise<void> {
   await testRuntimeEvalDependencyAndScoping()
   await testRowInsertRenameAndExportSync()
@@ -414,6 +573,7 @@ async function main(): Promise<void> {
   testDefinedNameCacheAndEscapedQuoteCacheKey()
   testDefinedNamesIndexAndThreeD()
   testBothCoreBundlesPatched()
+  await testChartsheetLocalSheetIdRoundTrip()
   console.log('excel definedNames runtime eval and structural sync tests passed')
 }
 
