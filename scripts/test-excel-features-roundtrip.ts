@@ -4490,6 +4490,64 @@ async function assertWorkerUtf8TransferAndDeferredCacheRoundtrip(
   clearWorkbookSheetsCache()
 }
 
+function assertCsvExportSkipsEmptyStyledCells() {
+  // Distant style-only cell and cleared cell with residual style must not expand CSV bounds.
+  const styledBoundaryCsv = new TextDecoder().decode(sheetsToCsvBuffer([{
+    name: 'StyledBoundary',
+    id: 'styled-boundary',
+    status: 1,
+    celldata: [
+      { r: 0, c: 0, v: { v: 'Name', m: 'Name' } },
+      { r: 0, c: 1, v: { v: 'Score', m: 'Score' } },
+      { r: 1, c: 0, v: { v: 'Alice', m: 'Alice' } },
+      { r: 1, c: 1, v: { v: 95, m: '95' } },
+      { r: 3, c: 3, v: { v: '', m: '', bg: '#eeeeee' } },
+      { r: 5, c: 4, v: { bg: '#ffff00' } },
+      { r: 6, c: 5, v: { ct: { fa: 'General', t: 'inlineStr', s: [{ v: '' }] } } },
+    ],
+  }]))
+  assert.equal(styledBoundaryCsv, 'Name,Score\r\nAlice,95')
+
+  // Sheet containing only style-only empty cells must export an empty ArrayBuffer(0).
+  const onlyStyledEmpty = sheetsToCsvBuffer([{
+    name: 'OnlyStyled',
+    id: 'only-styled',
+    status: 1,
+    celldata: [
+      { r: 2, c: 3, v: { bg: '#ffff00', ff: 'Arial' } },
+      { r: 4, c: 1, v: { v: '', m: '', fc: '#ff0000' } },
+    ],
+  }])
+  assert.equal(onlyStyledEmpty.byteLength, 0)
+
+  // Live data matrix with trailing style-only cells must also trim trailing empties.
+  const matrixStyledCsv = new TextDecoder().decode(sheetsToCsvBuffer([{
+    name: 'MatrixStyled',
+    id: 'matrix-styled',
+    status: 1,
+    data: [
+      [{ v: 'A' }, { v: 'B' }, { bg: '#00ff00' }],
+      [{ bg: '#00ff00' }, null, { bg: '#00ff00' }],
+    ],
+  }]))
+  assert.equal(matrixStyledCsv, 'A,B')
+
+  // Falsy values (0, false), single space, formula cached 0, and interior gaps must be preserved.
+  const edgeValuesCsv = new TextDecoder().decode(sheetsToCsvBuffer([{
+    name: 'EdgeValues',
+    id: 'edge-values',
+    status: 1,
+    celldata: [
+      { r: 0, c: 0, v: { v: 0 } },
+      { r: 0, c: 1, v: { v: false } },
+      { r: 0, c: 2, v: { v: ' ' } },
+      { r: 2, c: 2, v: { f: '=0', v: 0 } },
+      { r: 4, c: 5, v: { bg: '#ffff00' } },
+    ],
+  }]))
+  assert.equal(edgeValuesCsv, '0,false, \r\n,,\r\n,,0')
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -4521,6 +4579,7 @@ async function main() {
   await assertPageSetupAndHeaderFooterRoundtrip()
   await assertUnmodeledOoxmlPartsPreservationRoundtrip()
   await assertWorkerUtf8TransferAndDeferredCacheRoundtrip(sourceBuffer)
+  assertCsvExportSkipsEmptyStyledCells()
   console.log('Excel features round-trip passed')
 }
 
