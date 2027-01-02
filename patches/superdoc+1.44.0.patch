@@ -8963,7 +8963,7 @@ index f75de18..8e58db5 100644
  					if (exported) return exported;
  				} catch (error) {
 diff --git a/node_modules/superdoc/dist/chunks/src-CcBJnYZd.es.js b/node_modules/superdoc/dist/chunks/src-CcBJnYZd.es.js
-index 8784efb..251bbd8 100644
+index 8784efb..848f1e4 100644
 --- a/node_modules/superdoc/dist/chunks/src-CcBJnYZd.es.js
 +++ b/node_modules/superdoc/dist/chunks/src-CcBJnYZd.es.js
 @@ -1,4 +1,5 @@
@@ -10604,7 +10604,7 @@ index 8784efb..251bbd8 100644
  	if (hasVerticalPositioning(run)) element.style.lineHeight = "1";
  	const explicitBaselineShift = normalizeBaselineShift(run.baselineShift);
  	if (explicitBaselineShift != null) {
-@@ -93958,10 +94575,28 @@ var applyRunVerticalPositioning = (element, run) => {
+@@ -93958,10 +94575,18 @@ var applyRunVerticalPositioning = (element, run) => {
  		element.style.verticalAlign = `${-(baseFontSize * DEFAULT_SUBSCRIPT_LOWER_RATIO)}px`;
  		return;
  	}
@@ -10621,22 +10621,12 @@ index 8784efb..251bbd8 100644
  };
 -const applyRunStyles = (element, run, _isLink = false, resolvePhysical = resolvePhysicalFamily) => {
 -	if (run.kind === "tab" || run.kind === "image" || run.kind === "lineBreak" || run.kind === "break" || run.kind === "fieldAnnotation" || run.kind === "math") return;
-+var applyPositionedRunVerticalAlignment = (element, run, paragraphTextAlignment) => {
-+	if (paragraphTextAlignment !== "top" && paragraphTextAlignment !== "center" && paragraphTextAlignment !== "bottom") return;
-+	if (normalizeBaselineShift(run.baselineShift) != null || run.vertAlign === "superscript" || run.vertAlign === "subscript" || run.vertAlign === "baseline") return;
-+	element.style.lineHeight = "normal";
-+	if (paragraphTextAlignment === "top") element.style.top = "0px";
-+	else if (paragraphTextAlignment === "center") {
-+		element.style.top = "50%";
-+		element.style.transform = "translateY(-50%)";
-+	} else if (paragraphTextAlignment === "bottom") element.style.bottom = "0px";
-+};
 +const applyRunStyles = (element, run, _isLink = false, resolvePhysical = resolvePhysicalFamily, paragraphTextAlignment) => {
 +	if (run.kind === "tab" || run.kind === "image" || run.kind === "lineBreak" || run.kind === "break" || run.kind === "fieldAnnotation" || run.kind === "math" || run.kind === "ruby" || run.kind === "ruby") return;
  	element.style.fontFamily = resolvePhysical(run.fontFamily, {
  		weight: run.bold ? "700" : "400",
  		style: run.italic ? "italic" : "normal"
-@@ -93984,7 +94619,7 @@ const applyRunStyles = (element, run, _isLink = false, resolvePhysical = resolve
+@@ -93984,7 +94609,7 @@ const applyRunStyles = (element, run, _isLink = false, resolvePhysical = resolve
  	}
  	if (run.strike) decorations.push("line-through");
  	if (decorations.length > 0) element.style.textDecorationLine = decorations.join(" ");
@@ -10645,7 +10635,7 @@ index 8784efb..251bbd8 100644
  };
  const resolveRunText = (run, context) => {
  	const runToken = "token" in run ? run.token : void 0;
-@@ -94022,12 +94657,12 @@ const resolveRunText = (run, context) => {
+@@ -94022,12 +94647,12 @@ const resolveRunText = (run, context) => {
  	return run.text ?? "";
  };
  const extractLinkData = (run) => {
@@ -10660,7 +10650,7 @@ index 8784efb..251bbd8 100644
  	if (!run.text) return null;
  	const linkData = extractLinkData(run);
  	const isActiveLink = !!(linkData && !linkData.blocked && linkData.href);
-@@ -94047,7 +94682,7 @@ const renderTextRun = (run, context, renderContext, trackedConfig) => {
+@@ -94047,7 +94672,7 @@ const renderTextRun = (run, context, renderContext, trackedConfig) => {
  		enhanceAccessibility(elem, linkData, text);
  		if (linkData.tooltip) renderContext.pendingTooltips.set(elem, linkData.tooltip);
  	}
@@ -10669,7 +10659,7 @@ index 8784efb..251bbd8 100644
  	const dirAttr = resolveRunDirectionAttribute({
  		runText: run.text,
  		effectiveText,
-@@ -95098,8 +95733,58 @@ const isImageRun$1 = (run) => run.kind === "image";
+@@ -95098,8 +95723,58 @@ const isImageRun$1 = (run) => run.kind === "image";
  const isLineBreakRun$2 = (run) => run.kind === "lineBreak";
  const isBreakRun = (run) => run.kind === "break";
  const isFieldAnnotationRun$1 = (run) => run.kind === "fieldAnnotation";
@@ -10729,7 +10719,7 @@ index 8784efb..251bbd8 100644
  	const elem = renderContext.doc.createElement("span");
  	elem.classList.add("superdoc-empty-sdt-placeholder");
  	if (run.visualPlaceholder === "emptyInlineSdt") elem.classList.add("superdoc-empty-inline-sdt-placeholder");
-@@ -95110,18 +95795,19 @@ var renderEmptySdtPlaceholderRun = (run, renderContext) => {
+@@ -95110,18 +95785,19 @@ var renderEmptySdtPlaceholderRun = (run, renderContext) => {
  	if (run.pmStart != null) elem.dataset.pmStart = String(run.pmStart);
  	if (run.pmEnd != null) elem.dataset.pmEnd = String(run.pmEnd);
  	renderContext.applySdtDataset(elem, run.sdt);
@@ -10753,7 +10743,7 @@ index 8784efb..251bbd8 100644
  };
  var getRunUnderline = (run) => "underline" in run ? run.underline : void 0;
  var getRunFontSize = (run) => "fontSize" in run && typeof run.fontSize === "number" ? run.fontSize : 16;
-@@ -95165,15 +95851,26 @@ const renderInlineTabRun = (run, line, doc$1, layoutEpoch, styleId$1, paintUnder
+@@ -95165,15 +95841,26 @@ const renderInlineTabRun = (run, line, doc$1, layoutEpoch, styleId$1, paintUnder
  	tabEl.dataset.layoutEpoch = String(layoutEpoch);
  	return tabEl;
  };
@@ -10785,7 +10775,7 @@ index 8784efb..251bbd8 100644
  	const shouldPaintUnderline = paintUnderline && canPaintUnderlineAsBorder(run);
  	tabEl.style.height = shouldPaintUnderline ? `${underlineOffsetFromLineTop(line)}px` : `${line.lineHeight}px`;
  	tabEl.style.display = "inline-block";
-@@ -95212,13 +95909,53 @@ var countSpaces$1 = (text) => {
+@@ -95212,13 +95899,53 @@ var countSpaces$1 = (text) => {
  	for (let i = 0; i < text.length; i += 1) if (SPACE_CHARS.has(text[i])) count += 1;
  	return count;
  };
@@ -10840,7 +10830,7 @@ index 8784efb..251bbd8 100644
  	if (run.kind !== "text" && run.kind !== void 0 || !("text" in run)) return;
  	const textRun = run;
  	if (normalizeBaselineShift(textRun.baselineShift) != null || textRun.vertAlign != null) return;
-@@ -95315,17 +96052,24 @@ var appendUnderlineOverlaySpan = (spans, from$1, to, border) => {
+@@ -95315,17 +96042,24 @@ var appendUnderlineOverlaySpan = (spans, from$1, to, border) => {
  		border
  	});
  };
@@ -10868,7 +10858,7 @@ index 8784efb..251bbd8 100644
  	const segmentsByRun = /* @__PURE__ */ new Map();
  	line.segments?.forEach((segment) => {
  		const segments = segmentsByRun.get(segment.runIndex);
-@@ -95333,11 +96077,12 @@ var buildInlineUnderlineSpans = (block, line, spacingPerSpace, lineTextStartOffs
+@@ -95333,11 +96067,12 @@ var buildInlineUnderlineSpans = (block, line, spacingPerSpace, lineTextStartOffs
  		else segmentsByRun.set(segment.runIndex, [segment]);
  	});
  	const spans = [];
@@ -10882,7 +10872,7 @@ index 8784efb..251bbd8 100644
  		if (canPaintUnderlineOverlay(run)) appendUnderlineOverlaySpan(spans, currentX, currentX + width, underlineBorderForRun(run));
  		currentX += width;
  	}
-@@ -95374,6 +96119,11 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95374,6 +96109,11 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  	if (styleId$1) el.setAttribute("styleid", styleId$1);
  	const pAttrs = block.attrs;
  	const isRtl = applyRtlStyles(el, pAttrs);
@@ -10894,7 +10884,7 @@ index 8784efb..251bbd8 100644
  	if (lineRange.pmStart != null) el.dataset.pmStart = String(lineRange.pmStart);
  	if (lineRange.pmEnd != null) el.dataset.pmEnd = String(lineRange.pmEnd);
  	const trackedConfig = runContext.resolveTrackedChangesConfig(block);
-@@ -95386,13 +96136,22 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95386,13 +96126,22 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  		span.innerHTML = "&nbsp;";
  		el.appendChild(span);
  	}
@@ -10919,7 +10909,7 @@ index 8784efb..251bbd8 100644
  		const baselineOffset = Math.max(1, Math.round(Math.max(1, line.descent * .5)));
  		leaderEl.style.bottom = `${baselineOffset}px`;
  		leaderEl.style.height = ld.style === "heavy" ? "2px" : "1px";
-@@ -95408,7 +96167,8 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95408,7 +96157,8 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  		const barEl = runContext.doc.createElement("div");
  		barEl.classList.add("superdoc-tab-bar");
  		barEl.style.position = "absolute";
@@ -10929,7 +10919,7 @@ index 8784efb..251bbd8 100644
  		barEl.style.top = "0px";
  		barEl.style.bottom = "0px";
  		barEl.style.width = "1px";
-@@ -95419,7 +96179,6 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95419,7 +96169,6 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  	});
  	const hasExplicitPositioning = line.segments?.some((seg) => seg.x !== void 0);
  	const hasMultipleExplicitPositionedSegments = (line.segments?.filter((seg) => seg.x !== void 0).length ?? 0) > 1;
@@ -10937,7 +10927,7 @@ index 8784efb..251bbd8 100644
  	const justifyShouldApply = shouldApplyJustify({
  		alignment: block.attrs?.alignment,
  		hasExplicitPositioning: hasExplicitPositioning ?? false,
-@@ -95433,12 +96192,24 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95433,12 +96182,24 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  		if (run.kind !== "text" && run.kind !== void 0 || !("text" in run) || run.text == null) return sum;
  		return sum + countSpaces$1(run.text);
  	}, 0);
@@ -10964,7 +10954,7 @@ index 8784efb..251bbd8 100644
  	const lineContainsInlineImage = runsForLine.some((run) => isImageRun$1(run));
  	const useSegmentPositioning = shouldUseSegmentPositioning(hasExplicitPositioning ?? false, Boolean(line.segments), isRtl);
  	const overlayAlignment = block.attrs?.alignment;
-@@ -95459,9 +96230,21 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95459,9 +96220,21 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  		const fallbackListTextStartPx = typeof wordLayout?.marker?.textStartX === "number" && Number.isFinite(wordLayout.marker.textStartX) ? wordLayout.marker.textStartX : typeof wordLayout?.textStartPx === "number" && Number.isFinite(wordLayout.textStartPx) ? wordLayout.textStartPx : void 0;
  		return isListParagraph$1 ? isFirstLineOfPara ? resolvedListTextStartPx ?? fallbackListTextStartPx ?? indentLeft : indentLeft : indentLeft + firstLineOffsetForCumX;
  	};
@@ -10986,7 +10976,7 @@ index 8784efb..251bbd8 100644
  	const underlineSpans = [];
  	if (useSegmentPositioning) renderExplicitlyPositionedRuns({
  		block,
-@@ -95469,13 +96252,19 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95469,13 +96242,19 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  		context,
  		el,
  		lineTextStartOffsetPx,
@@ -11007,7 +10997,7 @@ index 8784efb..251bbd8 100644
  	});
  	else {
  		renderInlineRuns({
-@@ -95487,9 +96276,11 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95487,9 +96266,11 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  			runContext,
  			trackedConfig,
  			lineContainsInlineImage,
@@ -11021,7 +11011,7 @@ index 8784efb..251bbd8 100644
  	}
  	if (useLineUnderlineOverlay && underlineSpans.length > 0) renderUnderlineSpans(underlineSpans, underlineOffsetFromLineTop(line), el, runContext.doc);
  	appendFormattingParagraphMark(el, line, expandedBlock.runs, paragraphMarkLeftOffsetPx, availableWidth, hasExplicitPositioning ?? false, runContext.doc, runContext.showFormattingMarks);
-@@ -95502,9 +96293,20 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95502,9 +96283,30 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  	});
  	return el;
  };
@@ -11035,6 +11025,16 @@ index 8784efb..251bbd8 100644
 +		const safeWidth = Math.max(0, width ?? 0);
 +		const maxStart = Math.max(0, maxRtlRightExtent - safeWidth);
 +		return Math.max(0, Math.min(rawRight, maxStart));
++	};
++	const applyPositionedRunVerticalAlignment = (element, run, alignment) => {
++		if (alignment !== "top" && alignment !== "center" && alignment !== "bottom") return;
++		if (typeof run.baselineShift === "number" && Number.isFinite(run.baselineShift) && Math.abs(run.baselineShift) > 1e-4 || run.vertAlign === "superscript" || run.vertAlign === "subscript" || run.vertAlign === "baseline") return;
++		element.style.lineHeight = "normal";
++		if (alignment === "top") element.style.top = "0px";
++		else if (alignment === "center") {
++			element.style.top = "50%";
++			element.style.transform = "translateY(-50%)";
++		} else if (alignment === "bottom") element.style.bottom = "0px";
 +	};
 +	const rtlPositioning = isRtl ? {
 +		ltrIndentOffset: indentOffset,
@@ -17701,7 +17701,7 @@ index 8784efb..251bbd8 100644
  export { map as $, getStarterExtensions as A, getFileObject as B, caret_down_solid_default as C, comment_solid_default as D, check_solid_default as E, createOrUpdateTrackedChangeComment as F, isNode as G, createUint8ArrayFromArrayBuffer as H, SectionHelpers as I, varStorage as J, offChange as K, seedEditorStateToYDoc as L, fieldAnnotationHelpers_exports as M, AnnotatorHelpers as N, AIWriter_default as O, CommentsPluginKey as P, removeAwarenessStates as Q, onCollaborationProviderSynced as R, Toolbar_default as S, xmark_solid_default as T, fromBase64 as U, comments_module_events as V, toBase64 as W, applyAwarenessUpdate as X, Awareness as Y, encodeAwarenessUpdate as Z, makeTrackedChangeAnchorKey as _, isMarkType as _t, SuperEditor_default as a, readVarUint as at, BLANK_DOCX_BASE64 as b, Editor as c, length as ct, getTrackedChangeIndex as d, writeVarUint8Array as dt, ObservableV2 as et, COMMENT_ANCHOR_KEY_PREFIX as f, create$2 as ft, makeCommentAnchorKey as g, defineNode as gt, isTrackedChangeAnchorKey as h, defineMark as ht, SuperInput_default as i, readVarString as it, trackChangesHelpers_exports as j, getRichTextExtensions as k, initPartsRuntime as l, toUint8Array as lt, isCommentAnchorKey as m, pow as mt, SlashMenu as n, getUnixTime as nt, ContextMenu_default as o, readVarUint8Array as ot, TRACKED_CHANGE_ANCHOR_KEY_PREFIX as p, min$1 as pt, onChange as q, encodeCollaborationCursorFromSelectionTarget as r, createDecoder as rt, PresentationEditor as s, createEncoder as st, Extensions as t, setIfUndefined as tt, getDocumentApiAdapters as u, writeVarUint as ut, parseTrackedChangeAnchorKey as v, assertNodeType as vt, ellipsis_vertical_solid_default as w, SuperToolbar as x, syncCommentEntitiesFromCollaboration as y, isNodeType as yt, v_click_outside_default as z };
 +export { buildSelectionClipboardHtml };
 diff --git a/node_modules/superdoc/dist/chunks/src-VzGe-_l_.cjs b/node_modules/superdoc/dist/chunks/src-VzGe-_l_.cjs
-index 9fb9d99..5bad5fb 100644
+index 9fb9d99..d902367 100644
 --- a/node_modules/superdoc/dist/chunks/src-VzGe-_l_.cjs
 +++ b/node_modules/superdoc/dist/chunks/src-VzGe-_l_.cjs
 @@ -8949,8 +8949,8 @@ const FontSize = require_create_headless_toolbar.Extension.create({
@@ -19336,7 +19336,7 @@ index 9fb9d99..5bad5fb 100644
  	if (hasVerticalPositioning(run)) element.style.lineHeight = "1";
  	const explicitBaselineShift = require_SuperConverter.normalizeBaselineShift(run.baselineShift);
  	if (explicitBaselineShift != null) {
-@@ -94037,10 +94653,28 @@ var applyRunVerticalPositioning = (element, run) => {
+@@ -94037,10 +94653,18 @@ var applyRunVerticalPositioning = (element, run) => {
  		element.style.verticalAlign = `${-(baseFontSize * DEFAULT_SUBSCRIPT_LOWER_RATIO)}px`;
  		return;
  	}
@@ -19353,22 +19353,12 @@ index 9fb9d99..5bad5fb 100644
  };
 -const applyRunStyles = (element, run, _isLink = false, resolvePhysical = require_SuperConverter.resolvePhysicalFamily) => {
 -	if (run.kind === "tab" || run.kind === "image" || run.kind === "lineBreak" || run.kind === "break" || run.kind === "fieldAnnotation" || run.kind === "math") return;
-+var applyPositionedRunVerticalAlignment = (element, run, paragraphTextAlignment) => {
-+	if (paragraphTextAlignment !== "top" && paragraphTextAlignment !== "center" && paragraphTextAlignment !== "bottom") return;
-+	if (require_SuperConverter.normalizeBaselineShift(run.baselineShift) != null || run.vertAlign === "superscript" || run.vertAlign === "subscript" || run.vertAlign === "baseline") return;
-+	element.style.lineHeight = "normal";
-+	if (paragraphTextAlignment === "top") element.style.top = "0px";
-+	else if (paragraphTextAlignment === "center") {
-+		element.style.top = "50%";
-+		element.style.transform = "translateY(-50%)";
-+	} else if (paragraphTextAlignment === "bottom") element.style.bottom = "0px";
-+};
 +const applyRunStyles = (element, run, _isLink = false, resolvePhysical = require_SuperConverter.resolvePhysicalFamily, paragraphTextAlignment) => {
 +	if (run.kind === "tab" || run.kind === "image" || run.kind === "lineBreak" || run.kind === "break" || run.kind === "fieldAnnotation" || run.kind === "math" || run.kind === "ruby" || run.kind === "ruby") return;
  	element.style.fontFamily = resolvePhysical(run.fontFamily, {
  		weight: run.bold ? "700" : "400",
  		style: run.italic ? "italic" : "normal"
-@@ -94063,7 +94697,7 @@ const applyRunStyles = (element, run, _isLink = false, resolvePhysical = require
+@@ -94063,7 +94687,7 @@ const applyRunStyles = (element, run, _isLink = false, resolvePhysical = require
  	}
  	if (run.strike) decorations.push("line-through");
  	if (decorations.length > 0) element.style.textDecorationLine = decorations.join(" ");
@@ -19377,7 +19367,7 @@ index 9fb9d99..5bad5fb 100644
  };
  const resolveRunText = (run, context) => {
  	const runToken = "token" in run ? run.token : void 0;
-@@ -94101,12 +94735,12 @@ const resolveRunText = (run, context) => {
+@@ -94101,12 +94725,12 @@ const resolveRunText = (run, context) => {
  	return run.text ?? "";
  };
  const extractLinkData = (run) => {
@@ -19392,7 +19382,7 @@ index 9fb9d99..5bad5fb 100644
  	if (!run.text) return null;
  	const linkData = extractLinkData(run);
  	const isActiveLink = !!(linkData && !linkData.blocked && linkData.href);
-@@ -94126,7 +94760,7 @@ const renderTextRun = (run, context, renderContext, trackedConfig) => {
+@@ -94126,7 +94750,7 @@ const renderTextRun = (run, context, renderContext, trackedConfig) => {
  		enhanceAccessibility(elem, linkData, text);
  		if (linkData.tooltip) renderContext.pendingTooltips.set(elem, linkData.tooltip);
  	}
@@ -19401,7 +19391,7 @@ index 9fb9d99..5bad5fb 100644
  	const dirAttr = resolveRunDirectionAttribute({
  		runText: run.text,
  		effectiveText,
-@@ -95177,8 +95811,58 @@ const isImageRun$1 = (run) => run.kind === "image";
+@@ -95177,8 +95801,58 @@ const isImageRun$1 = (run) => run.kind === "image";
  const isLineBreakRun$2 = (run) => run.kind === "lineBreak";
  const isBreakRun = (run) => run.kind === "break";
  const isFieldAnnotationRun$1 = (run) => run.kind === "fieldAnnotation";
@@ -19461,7 +19451,7 @@ index 9fb9d99..5bad5fb 100644
  	const elem = renderContext.doc.createElement("span");
  	elem.classList.add("superdoc-empty-sdt-placeholder");
  	if (run.visualPlaceholder === "emptyInlineSdt") elem.classList.add("superdoc-empty-inline-sdt-placeholder");
-@@ -95189,18 +95873,19 @@ var renderEmptySdtPlaceholderRun = (run, renderContext) => {
+@@ -95189,18 +95863,19 @@ var renderEmptySdtPlaceholderRun = (run, renderContext) => {
  	if (run.pmStart != null) elem.dataset.pmStart = String(run.pmStart);
  	if (run.pmEnd != null) elem.dataset.pmEnd = String(run.pmEnd);
  	renderContext.applySdtDataset(elem, run.sdt);
@@ -19485,7 +19475,7 @@ index 9fb9d99..5bad5fb 100644
  };
  var getRunUnderline = (run) => "underline" in run ? run.underline : void 0;
  var getRunFontSize = (run) => "fontSize" in run && typeof run.fontSize === "number" ? run.fontSize : 16;
-@@ -95244,15 +95929,26 @@ const renderInlineTabRun = (run, line, doc$1, layoutEpoch, styleId$1, paintUnder
+@@ -95244,15 +95919,26 @@ const renderInlineTabRun = (run, line, doc$1, layoutEpoch, styleId$1, paintUnder
  	tabEl.dataset.layoutEpoch = String(layoutEpoch);
  	return tabEl;
  };
@@ -19517,7 +19507,7 @@ index 9fb9d99..5bad5fb 100644
  	const shouldPaintUnderline = paintUnderline && canPaintUnderlineAsBorder(run);
  	tabEl.style.height = shouldPaintUnderline ? `${underlineOffsetFromLineTop(line)}px` : `${line.lineHeight}px`;
  	tabEl.style.display = "inline-block";
-@@ -95291,13 +95987,53 @@ var countSpaces$1 = (text) => {
+@@ -95291,13 +95977,53 @@ var countSpaces$1 = (text) => {
  	for (let i = 0; i < text.length; i += 1) if (require_SuperConverter.SPACE_CHARS.has(text[i])) count += 1;
  	return count;
  };
@@ -19572,7 +19562,7 @@ index 9fb9d99..5bad5fb 100644
  	if (run.kind !== "text" && run.kind !== void 0 || !("text" in run)) return;
  	const textRun = run;
  	if (require_SuperConverter.normalizeBaselineShift(textRun.baselineShift) != null || textRun.vertAlign != null) return;
-@@ -95394,17 +96130,24 @@ var appendUnderlineOverlaySpan = (spans, from$1, to, border) => {
+@@ -95394,17 +96120,24 @@ var appendUnderlineOverlaySpan = (spans, from$1, to, border) => {
  		border
  	});
  };
@@ -19600,7 +19590,7 @@ index 9fb9d99..5bad5fb 100644
  	const segmentsByRun = /* @__PURE__ */ new Map();
  	line.segments?.forEach((segment) => {
  		const segments = segmentsByRun.get(segment.runIndex);
-@@ -95412,11 +96155,12 @@ var buildInlineUnderlineSpans = (block, line, spacingPerSpace, lineTextStartOffs
+@@ -95412,11 +96145,12 @@ var buildInlineUnderlineSpans = (block, line, spacingPerSpace, lineTextStartOffs
  		else segmentsByRun.set(segment.runIndex, [segment]);
  	});
  	const spans = [];
@@ -19614,7 +19604,7 @@ index 9fb9d99..5bad5fb 100644
  		if (canPaintUnderlineOverlay(run)) appendUnderlineOverlaySpan(spans, currentX, currentX + width, underlineBorderForRun(run));
  		currentX += width;
  	}
-@@ -95453,6 +96197,11 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95453,6 +96187,11 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  	if (styleId$1) el.setAttribute("styleid", styleId$1);
  	const pAttrs = block.attrs;
  	const isRtl = applyRtlStyles(el, pAttrs);
@@ -19626,7 +19616,7 @@ index 9fb9d99..5bad5fb 100644
  	if (lineRange.pmStart != null) el.dataset.pmStart = String(lineRange.pmStart);
  	if (lineRange.pmEnd != null) el.dataset.pmEnd = String(lineRange.pmEnd);
  	const trackedConfig = runContext.resolveTrackedChangesConfig(block);
-@@ -95465,13 +96214,22 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95465,13 +96204,22 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  		span.innerHTML = "&nbsp;";
  		el.appendChild(span);
  	}
@@ -19651,7 +19641,7 @@ index 9fb9d99..5bad5fb 100644
  		const baselineOffset = Math.max(1, Math.round(Math.max(1, line.descent * .5)));
  		leaderEl.style.bottom = `${baselineOffset}px`;
  		leaderEl.style.height = ld.style === "heavy" ? "2px" : "1px";
-@@ -95487,7 +96245,8 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95487,7 +96235,8 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  		const barEl = runContext.doc.createElement("div");
  		barEl.classList.add("superdoc-tab-bar");
  		barEl.style.position = "absolute";
@@ -19661,7 +19651,7 @@ index 9fb9d99..5bad5fb 100644
  		barEl.style.top = "0px";
  		barEl.style.bottom = "0px";
  		barEl.style.width = "1px";
-@@ -95498,7 +96257,6 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95498,7 +96247,6 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  	});
  	const hasExplicitPositioning = line.segments?.some((seg) => seg.x !== void 0);
  	const hasMultipleExplicitPositionedSegments = (line.segments?.filter((seg) => seg.x !== void 0).length ?? 0) > 1;
@@ -19669,7 +19659,7 @@ index 9fb9d99..5bad5fb 100644
  	const justifyShouldApply = require_SuperConverter.shouldApplyJustify({
  		alignment: block.attrs?.alignment,
  		hasExplicitPositioning: hasExplicitPositioning ?? false,
-@@ -95512,12 +96270,24 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95512,12 +96260,24 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  		if (run.kind !== "text" && run.kind !== void 0 || !("text" in run) || run.text == null) return sum;
  		return sum + countSpaces$1(run.text);
  	}, 0);
@@ -19696,7 +19686,7 @@ index 9fb9d99..5bad5fb 100644
  	const lineContainsInlineImage = runsForLine.some((run) => isImageRun$1(run));
  	const useSegmentPositioning = shouldUseSegmentPositioning(hasExplicitPositioning ?? false, Boolean(line.segments), isRtl);
  	const overlayAlignment = block.attrs?.alignment;
-@@ -95538,9 +96308,21 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95538,9 +96298,21 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  		const fallbackListTextStartPx = typeof wordLayout?.marker?.textStartX === "number" && Number.isFinite(wordLayout.marker.textStartX) ? wordLayout.marker.textStartX : typeof wordLayout?.textStartPx === "number" && Number.isFinite(wordLayout.textStartPx) ? wordLayout.textStartPx : void 0;
  		return isListParagraph$1 ? isFirstLineOfPara ? resolvedListTextStartPx ?? fallbackListTextStartPx ?? indentLeft : indentLeft : indentLeft + firstLineOffsetForCumX;
  	};
@@ -19718,7 +19708,7 @@ index 9fb9d99..5bad5fb 100644
  	const underlineSpans = [];
  	if (useSegmentPositioning) renderExplicitlyPositionedRuns({
  		block,
-@@ -95548,13 +96330,19 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95548,13 +96320,19 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  		context,
  		el,
  		lineTextStartOffsetPx,
@@ -19739,7 +19729,7 @@ index 9fb9d99..5bad5fb 100644
  	});
  	else {
  		renderInlineRuns({
-@@ -95566,9 +96354,11 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95566,9 +96344,11 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  			runContext,
  			trackedConfig,
  			lineContainsInlineImage,
@@ -19753,7 +19743,7 @@ index 9fb9d99..5bad5fb 100644
  	}
  	if (useLineUnderlineOverlay && underlineSpans.length > 0) renderUnderlineSpans(underlineSpans, underlineOffsetFromLineTop(line), el, runContext.doc);
  	appendFormattingParagraphMark(el, line, expandedBlock.runs, paragraphMarkLeftOffsetPx, availableWidth, hasExplicitPositioning ?? false, runContext.doc, runContext.showFormattingMarks);
-@@ -95581,9 +96371,20 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
+@@ -95581,9 +96361,30 @@ const renderLine = ({ block, line, context, availableWidthOverride, lineIndex, s
  	});
  	return el;
  };
@@ -19767,6 +19757,16 @@ index 9fb9d99..5bad5fb 100644
 +		const safeWidth = Math.max(0, width ?? 0);
 +		const maxStart = Math.max(0, maxRtlRightExtent - safeWidth);
 +		return Math.max(0, Math.min(rawRight, maxStart));
++	};
++	const applyPositionedRunVerticalAlignment = (element, run, alignment) => {
++		if (alignment !== "top" && alignment !== "center" && alignment !== "bottom") return;
++		if (typeof run.baselineShift === "number" && Number.isFinite(run.baselineShift) && Math.abs(run.baselineShift) > 1e-4 || run.vertAlign === "superscript" || run.vertAlign === "subscript" || run.vertAlign === "baseline") return;
++		element.style.lineHeight = "normal";
++		if (alignment === "top") element.style.top = "0px";
++		else if (alignment === "center") {
++			element.style.top = "50%";
++			element.style.transform = "translateY(-50%)";
++		} else if (alignment === "bottom") element.style.bottom = "0px";
 +	};
 +	const rtlPositioning = isRtl ? {
 +		ltrIndentOffset: indentOffset,
