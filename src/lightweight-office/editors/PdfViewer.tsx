@@ -2821,6 +2821,21 @@ export function PdfViewer({
     return () => window.removeEventListener('pointerup', onPointerUp)
   }, [createMarkupFromSelection, currentTool, editMode])
 
+  useEffect(() => {
+    if (canCopy || (editMode && canAnnotate && isMarkupTool(currentTool))) return
+    const scroller = scrollRef.current
+    const selection = window.getSelection()
+    if (!scroller || !selection || selection.rangeCount === 0) return
+    const anchorInside = selection.anchorNode !== null && scroller.contains(selection.anchorNode)
+    const focusInside = selection.focusNode !== null && scroller.contains(selection.focusNode)
+    if (!anchorInside && !focusInside) return
+    const anchorElement = selection.anchorNode instanceof Element
+      ? selection.anchorNode
+      : selection.anchorNode?.parentElement
+    if (anchorElement && isEditableTarget(anchorElement)) return
+    selection.removeAllRanges()
+  }, [canAnnotate, canCopy, currentTool, editMode])
+
   const handleImageFile = useCallback(async (file: File) => {
     const client = clientRef.current
     if (!client) return
@@ -4359,7 +4374,7 @@ export function PdfViewer({
                               pageIndex={pageIndex}
                               lines={textLayer.lines}
                               editMode={editMode}
-                              allowSelection={editMode && isMarkupTool(currentTool)}
+                              allowSelection={editMode && canAnnotate && isMarkupTool(currentTool)}
                               canCopy={canCopy}
                               canonicalWidth={canonicalWidth}
                               canonicalHeight={canonicalHeight}

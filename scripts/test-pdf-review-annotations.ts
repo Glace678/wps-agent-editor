@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import {
   initializeMuPdf,
   mupdf,
+  PdfWorkerError,
   type OpenDocumentState,
 } from '../src/lightweight-office/pdf/mupdf-engine'
 import {
@@ -13,7 +14,7 @@ import {
   mutationResult,
   openResult,
 } from '../src/lightweight-office/pdf/mupdf-annotations'
-import { renderPage, saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
+import { extractText, renderPage, saveDocument, textLayerForPage } from '../src/lightweight-office/pdf/mupdf-content'
 import {
   createMarkupAnnotation,
   deleteAnnotation,
@@ -367,6 +368,95 @@ async function main(): Promise<void> {
     destroyState(state)
   }
 
+  // 5b. Encrypted PDF with PDF_PERM_ANNOTATE only (permissions=32: copy=false, edit=false, annotate=true)
+  // must expose text lines for markup selection and allow Highlight creation while still blocking extractText.
+  {
+    const userPwd = crypto.randomUUID()
+    const ownerPwd = crypto.randomUUID()
+    const annotateOnlyBytes = withPdfHandles((own) => {
+      const doc = own(new mupdf.PDFDocument())
+      const font = own(doc.addSimpleFont(own(new mupdf.Font('Helvetica'))))
+      const pageObj = own(
+        doc.addPage(
+          [0, 0, 400, 500],
+          0,
+          { Font: { F1: font } },
+          'BT /F1 12 Tf 40 440 Td (Annotate only encrypted sentence.) Tj ET',
+        ),
+      )
+      doc.insertPage(-1, pageObj)
+      const buf = own(
+        doc.saveToBuffer(`encrypt=aes-256,permissions=32,user-password=${userPwd},owner-password=${ownerPwd}`),
+      )
+      return Uint8Array.from(buf.asUint8Array())
+    })
+    const annotateState: OpenDocumentState = {
+      documentId: 'review-annotate-only',
+      document: new mupdf.PDFDocument(annotateOnlyBytes),
+      encrypted: true,
+      authenticated: false,
+      journalEnabled: false,
+      savedJournalPosition: 0,
+      fonts: new PdfFontLruCache(),
+      fontDescriptors: new Map(),
+      annotationsByPage: new Map(),
+      annotationPageById: new Map(),
+    }
+    try {
+      assert.equal(annotateState.document.needsPassword(), true)
+      assert.ok(annotateState.document.authenticatePassword(userPwd) > 0)
+      annotateState.authenticated = true
+      annotateState.password = userPwd
+
+      const openedAnnotate = openResult(annotateState)
+      assert.equal(openedAnnotate.canAnnotate, true, 'permissions=32 must allow annotate')
+      assert.equal(openedAnnotate.canEdit, false, 'permissions=32 must forbid edit')
+      assert.equal(openedAnnotate.canCopy, false, 'permissions=32 must forbid copy')
+
+      const layer = textLayerForPage(annotateState, 0)
+      assert.ok(layer.lines.length > 0, 'annotate-only PDF must return non-empty textLayer lines')
+      assert.ok(
+        layer.lines.some((line) => line.text.includes('Annotate only encrypted sentence.')),
+        'textLayerForPage must include the page text for markup selection',
+      )
+
+      const firstLine = layer.lines[0]!
+      const annotateHighlight: PdfMarkupAnnotationRecord = {
+        id: crypto.randomUUID(),
+        type: 'highlight',
+        pageIndex: 0,
+        rect: { x: firstLine.x, y: firstLine.y, width: firstLine.width, height: firstLine.height },
+        quadPoints: [[
+          firstLine.x,
+          firstLine.y,
+          firstLine.x + firstLine.width,
+          firstLine.y,
+          firstLine.x,
+          firstLine.y + firstLine.height,
+          firstLine.x + firstLine.width,
+          firstLine.y + firstLine.height,
+        ]],
+        color: '#ffe066',
+        opacity: 0.4,
+        contents: 'Highlight on annotate-only PDF',
+        origin: 'wae',
+      }
+      withOperation(annotateState, 'Create highlight on annotate-only PDF', () => {
+        createMarkupAnnotation(annotateState, annotateHighlight)
+      }, 'annotate')
+      const created = listAnnotations(annotateState).find((record) => record.id === annotateHighlight.id)
+      assert.ok(created && created.type === 'highlight', 'Highlight annotation must be created on annotate-only PDF')
+
+      assert.throws(
+        () => extractText(annotateState),
+        (err: unknown) => err instanceof PdfWorkerError && err.code === 'copy-not-permitted',
+        'extractText must still throw copy-not-permitted on annotate-only PDF',
+      )
+    } finally {
+      destroyState(annotateState)
+    }
+  }
+
   // 6. UI source guards for toolbar, sidebar, and read-only gating
   const toolbarSource = fs.readFileSync(
     path.join(REPO_ROOT, 'src/lightweight-office/components/PdfToolbar.tsx'),
@@ -621,6 +711,58 @@ async function runSidebarUnitTests(): Promise<void> {
     })
     assert.equal(updates.length, 1)
     assert.deepEqual(updates[0], { id: 'note-a', contents: 'Committed on unmount', pageIndex: 0 })
+
+    // 7g. PdfSelectableTextLayer allows markup selection when canCopy=false & allowSelection=true while blocking copy
+    const { PdfSelectableTextLayer } = await import(
+      '../src/lightweight-office/editors/PdfPageTextLayers'
+    )
+    const textLayerRoot = createRoot(container)
+    const sampleLines = [
+      { text: 'Annotate only line', x: 0.1, y: 0.1, width: 0.5, height: 0.04 },
+    ]
+    await React.act(async () => {
+      textLayerRoot.render(
+        React.createElement(PdfSelectableTextLayer, {
+          pageIndex: 0,
+          lines: sampleLines,
+          editMode: true,
+          allowSelection: true,
+          canCopy: false,
+          canonicalHeight: 500,
+          textEntryVisible: () => true,
+        }),
+      )
+    })
+    const layerEl = container.querySelector('[data-testid="pdf-text-layer-0"]') as HTMLDivElement
+    const lineEl = container.querySelector('[data-pdf-text-line]') as HTMLDivElement
+    assert.ok(layerEl && lineEl)
+    assert.equal(layerEl.style.pointerEvents, 'auto')
+    assert.notEqual(layerEl.style.userSelect, 'none')
+    assert.ok(lineEl.className.includes('select-text'), 'markup selection must enable select-text when canCopy=false')
+    const copyEvent = new dom.window.Event('copy', { bubbles: true, cancelable: true })
+    layerEl.dispatchEvent(copyEvent)
+    assert.equal(copyEvent.defaultPrevented, true, 'copy event must still be prevented when canCopy=false')
+
+    // Exiting markup mode back to view mode disables selection again when canCopy=false
+    await React.act(async () => {
+      textLayerRoot.render(
+        React.createElement(PdfSelectableTextLayer, {
+          pageIndex: 0,
+          lines: sampleLines,
+          editMode: false,
+          allowSelection: false,
+          canCopy: false,
+          canonicalHeight: 500,
+          textEntryVisible: () => true,
+        }),
+      )
+    })
+    assert.equal(layerEl.style.pointerEvents, 'none')
+    assert.equal(layerEl.style.userSelect, 'none')
+    assert.ok(lineEl.className.includes('select-none'), 'view mode must disable selection when canCopy=false')
+    await React.act(async () => {
+      textLayerRoot.unmount()
+    })
   } finally {
     Object.assign(globalThis, {
       window: prevWindow,

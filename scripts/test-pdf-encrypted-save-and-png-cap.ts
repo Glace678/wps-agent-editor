@@ -749,6 +749,43 @@ async function testPermissionMatrixGating(): Promise<void> {
         (err: unknown) => err instanceof PdfWorkerError && err.code === 'copy-not-permitted',
         'extractText must throw copy-not-permitted',
       )
+      // Annotate-only PDFs still expose the text layer so users can select text for markup annotations.
+      const annotateLayer = textLayerForPage(state, 0)
+      assert.ok(annotateLayer.lines.length > 0, 'permissions=32 (annotate-only) must expose text lines for markup selection')
+    } finally {
+      for (const font of state.fonts.values()) destroyObject(font)
+      destroyObject(state.document)
+    }
+  }
+
+  // 5b-ii. AES-256 PDF with permissions=0 (deny-all: no copy, edit, or annotate) must still return an empty text layer.
+  {
+    const denyAllBytes = createMultiPagePdf(
+      1,
+      `encrypt=aes-256,permissions=0,user-password=${userSecret},owner-password=${ownerSecret}`,
+    )
+    const doc = new mupdf.PDFDocument(new Uint8Array(denyAllBytes))
+    const state: OpenDocumentState = {
+      documentId: 'perm-deny-all-doc',
+      document: doc,
+      encrypted: true,
+      authenticated: false,
+      journalEnabled: false,
+      savedJournalPosition: 0,
+      fonts: new PdfFontLruCache(),
+      fontDescriptors: new Map(),
+    }
+    try {
+      assert.equal(doc.needsPassword(), true)
+      assert.ok(doc.authenticatePassword(userSecret) > 0)
+      state.authenticated = true
+      state.password = userSecret
+
+      const info = openResult(state)
+      assert.equal(info.canAnnotate, false, 'permissions=0 must forbid annotate')
+      assert.equal(info.canEdit, false, 'permissions=0 must forbid edit')
+      assert.equal(info.canCopy, false, 'permissions=0 must forbid copy')
+
       const emptyLayer = textLayerForPage(state, 0)
       assert.deepEqual(emptyLayer, { pageIndex: 0, lines: [], paragraphs: [], images: [] })
     } finally {

@@ -167,7 +167,11 @@ export function textLayerForPage(
   state: OpenDocumentState,
   pageIndex: number,
 ): PdfTextLayer {
-  if (!state.document.hasPermission('copy') && !state.document.hasPermission('edit')) {
+  if (
+    !state.document.hasPermission('copy')
+    && !state.document.hasPermission('edit')
+    && !state.document.hasPermission('annotate')
+  ) {
     return { pageIndex, lines: [], paragraphs: [], images: [] }
   }
   const page = state.document.loadPage(pageIndex)
