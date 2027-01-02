@@ -36,29 +36,59 @@ const DEFAULT_WARMUP_COUNT = 1
 const DEFAULT_BOOT_TIMEOUT_MS = 25_000
 const DEFAULT_SETTLE_DELAY_MS = 1_500
 
+const PLATFORM_DESCRIPTORS = Object.freeze([
+  Object.freeze({
+    platformKey: 'linux-x86_64-xvfb',
+    platform: 'linux',
+    arch: 'x86_64',
+    nodeArch: 'x64',
+  }),
+  Object.freeze({
+    platformKey: 'windows-x86_64-webview2',
+    platform: 'win32',
+    arch: 'x64',
+    nodeArch: 'x64',
+  }),
+  Object.freeze({
+    platformKey: 'macos-aarch64-wkwebview',
+    platform: 'darwin',
+    arch: 'arm64',
+    nodeArch: 'arm64',
+  }),
+])
+
+const identityValue = (value) => value
+const parseBase10Int = (value) => Number.parseInt(value, 10)
+
+const VALUE_FLAG_SPECS = Object.freeze({
+  '--mode': { key: 'mode', parse: identityValue },
+  '--profile': { key: 'buildProfile', parse: identityValue },
+  '--platform': { key: 'platformKey', parse: identityValue },
+  '--binary': { key: 'binaryPath', parse: path.resolve },
+  '--samples': { key: 'samples', parse: parseBase10Int },
+  '--warmup': { key: 'warmup', parse: parseBase10Int },
+  '--fixtures-dir': { key: 'fixturesDir', parse: path.resolve },
+  '--baseline': { key: 'baselinePath', parse: path.resolve },
+  '--report': { key: 'reportPath', parse: path.resolve },
+  '--boot-timeout-ms': { key: 'bootTimeoutMs', parse: parseBase10Int },
+  '--settle-delay-ms': { key: 'settleDelayMs', parse: parseBase10Int },
+})
+
 export function resolvePlatformDescriptor(platformOverride, nodePlatform = process.platform, nodeArch = process.arch) {
   if (platformOverride) {
-    if (platformOverride === 'linux-x86_64-xvfb') {
-      return { platformKey: 'linux-x86_64-xvfb', platform: 'linux', arch: 'x86_64' }
-    }
-    if (platformOverride === 'windows-x86_64-webview2') {
-      return { platformKey: 'windows-x86_64-webview2', platform: 'win32', arch: 'x64' }
-    }
-    if (platformOverride === 'macos-aarch64-wkwebview') {
-      return { platformKey: 'macos-aarch64-wkwebview', platform: 'darwin', arch: 'arm64' }
+    const matched = PLATFORM_DESCRIPTORS.find((item) => item.platformKey === platformOverride)
+    if (matched) {
+      return { platformKey: matched.platformKey, platform: matched.platform, arch: matched.arch }
     }
     throw new Error(
       `Unknown platform key "${platformOverride}". Expected linux-x86_64-xvfb, windows-x86_64-webview2, or macos-aarch64-wkwebview`,
     )
   }
-  if (nodePlatform === 'linux' && nodeArch === 'x64') {
-    return { platformKey: 'linux-x86_64-xvfb', platform: 'linux', arch: 'x86_64' }
-  }
-  if (nodePlatform === 'win32' && nodeArch === 'x64') {
-    return { platformKey: 'windows-x86_64-webview2', platform: 'win32', arch: 'x64' }
-  }
-  if (nodePlatform === 'darwin' && nodeArch === 'arm64') {
-    return { platformKey: 'macos-aarch64-wkwebview', platform: 'darwin', arch: 'arm64' }
+  const matched = PLATFORM_DESCRIPTORS.find(
+    (item) => item.platform === nodePlatform && item.nodeArch === nodeArch,
+  )
+  if (matched) {
+    return { platformKey: matched.platformKey, platform: matched.platform, arch: matched.arch }
   }
   return {
     platformKey: `${nodePlatform}-${nodeArch}`,
@@ -85,38 +115,9 @@ export function parseCliArgs(argv) {
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     const next = argv[index + 1]
-    if (arg === '--mode' && next) {
-      options.mode = next
-      index += 1
-    } else if (arg === '--profile' && next) {
-      options.buildProfile = next
-      index += 1
-    } else if (arg === '--platform' && next) {
-      options.platformKey = next
-      index += 1
-    } else if (arg === '--binary' && next) {
-      options.binaryPath = path.resolve(next)
-      index += 1
-    } else if (arg === '--samples' && next) {
-      options.samples = Number.parseInt(next, 10)
-      index += 1
-    } else if (arg === '--warmup' && next) {
-      options.warmup = Number.parseInt(next, 10)
-      index += 1
-    } else if (arg === '--fixtures-dir' && next) {
-      options.fixturesDir = path.resolve(next)
-      index += 1
-    } else if (arg === '--baseline' && next) {
-      options.baselinePath = path.resolve(next)
-      index += 1
-    } else if (arg === '--report' && next) {
-      options.reportPath = path.resolve(next)
-      index += 1
-    } else if (arg === '--boot-timeout-ms' && next) {
-      options.bootTimeoutMs = Number.parseInt(next, 10)
-      index += 1
-    } else if (arg === '--settle-delay-ms' && next) {
-      options.settleDelayMs = Number.parseInt(next, 10)
+    if (Object.hasOwn(VALUE_FLAG_SPECS, arg) && next) {
+      const spec = VALUE_FLAG_SPECS[arg]
+      options[spec.key] = spec.parse(next)
       index += 1
     } else if (arg === '--help' || arg === '-h') {
       options.help = true
@@ -474,6 +475,24 @@ function loadBaselineFile(platformKey, overridePath) {
   }
 }
 
+function evaluateAgainstBaseline(report, descriptor, options) {
+  const { baseline } = loadBaselineFile(descriptor.platformKey, options.baselinePath)
+  return evaluateMeasurementReport(report, baseline, {
+    platformKey: descriptor.platformKey,
+    platform: descriptor.platform,
+    arch: descriptor.arch,
+    buildProfile: options.buildProfile,
+  })
+}
+
+function outputGateResultAndExitIfFailed(outputPayload, gateResult) {
+  console.log(JSON.stringify(outputPayload, null, 2))
+  if (!gateResult.passed) {
+    console.error(gateResult.failureReport)
+    process.exit(1)
+  }
+}
+
 function printHelp() {
   const lines = [
     'Usage: npm run test:desktop:perf -- [options]',
@@ -512,18 +531,8 @@ async function main() {
       throw new Error('--mode check-report requires an existing --report <path> JSON file')
     }
     const report = JSON.parse(readFileSync(options.reportPath, 'utf8'))
-    const { baseline } = loadBaselineFile(descriptor.platformKey, options.baselinePath)
-    const gateResult = evaluateMeasurementReport(report, baseline, {
-      platformKey: descriptor.platformKey,
-      platform: descriptor.platform,
-      arch: descriptor.arch,
-      buildProfile: options.buildProfile,
-    })
-    console.log(JSON.stringify(gateResult, null, 2))
-    if (!gateResult.passed) {
-      console.error(gateResult.failureReport)
-      process.exit(1)
-    }
+    const gateResult = evaluateAgainstBaseline(report, descriptor, options)
+    outputGateResultAndExitIfFailed(gateResult, gateResult)
     return
   }
 
@@ -640,19 +649,8 @@ async function main() {
     writeFileSync(options.reportPath, JSON.stringify(report, null, 2))
   }
 
-  const { baseline } = loadBaselineFile(descriptor.platformKey, options.baselinePath)
-  const gateResult = evaluateMeasurementReport(report, baseline, {
-    platformKey: descriptor.platformKey,
-    platform: descriptor.platform,
-    arch: descriptor.arch,
-    buildProfile: options.buildProfile,
-  })
-
-  console.log(JSON.stringify({ report, gateResult }, null, 2))
-  if (!gateResult.passed) {
-    console.error(gateResult.failureReport)
-    process.exit(1)
-  }
+  const gateResult = evaluateAgainstBaseline(report, descriptor, options)
+  outputGateResultAndExitIfFailed({ report, gateResult }, gateResult)
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
