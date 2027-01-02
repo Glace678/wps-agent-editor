@@ -40,6 +40,7 @@ import {
   PAGE_GAP,
   capturePdfScrollAnchor,
   computePdfPageBands,
+  createPdfSearchJumpAnchor,
   isPdfTextInVisibleBand,
   resolvePdfScrollLeft,
   resolvePdfScrollTop,
@@ -3129,13 +3130,16 @@ export function PdfViewer({
       ? pageRect.left - scrollerRect.left + scroller.scrollLeft
       : 0
     const pageWidth = pageRect?.width || previousGeometryRef.current?.displayWidth || 0
-    const targetTop = computeMatchScrollTop(
+    const rawTargetTop = computeMatchScrollTop(
       pageTop,
       pageHeight,
       match.rects[0],
       rotationRef.current,
       scroller.clientHeight,
     )
+    const targetTop = scroller.scrollHeight > 0
+      ? Math.min(Math.max(0, scroller.scrollHeight - scroller.clientHeight), rawTargetTop)
+      : rawTargetTop
     const targetLeft = computeMatchScrollLeft(
       pageLeft,
       pageWidth,
@@ -3144,10 +3148,29 @@ export function PdfViewer({
       scroller.clientWidth,
       scroller.scrollWidth,
     )
-    scroller.scrollTo({ top: targetTop, left: targetLeft })
+    const previousPage = currentPageRef.current
     currentPageRef.current = pageNumber
+    anchoredPageRef.current = { pageNumber, scrollTop: targetTop }
+    scrollPosRef.current = { top: targetTop, left: targetLeft }
+    lastScrollViewportRef.current = {
+      scrollTop: targetTop,
+      scrollLeft: targetLeft,
+      clientHeight: scroller.clientHeight,
+      clientWidth: scroller.clientWidth,
+    }
+    const activeFitMode = getViewportSnapshot().fitMode
+    if (activeFitMode === 'page' && pageNumber !== previousPage) {
+      pendingJumpAnchorRef.current = createPdfSearchJumpAnchor(
+        match.pageIndex,
+        match.rects[0],
+        rotationRef.current,
+      )
+    } else {
+      pendingJumpAnchorRef.current = null
+    }
+    scroller.scrollTo({ top: targetTop, left: targetLeft })
     setCurrentPage(pageNumber)
-  }, [])
+  }, [getViewportSnapshot])
 
   const clearLocateHighlight = useCallback(() => {
     setLocateHighlight(null)
