@@ -292,7 +292,10 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('replaceSearchMatch: (replacement) => ({ editor, state, dispatch, commands: commands$1 }) => {')
+      && source.includes('replaceAllSearchMatches: (replacement) => ({ editor, state, dispatch, commands: commands$1 }) => {')
+      && source.includes('if (editor && (!editor.isEditable || editor.options?.documentMode === "viewing")) return { replacedCount: 0 };'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -421,6 +424,11 @@ for (const name of wordAppChunks) {
   check(
     source.includes('isProgressive: Boolean(isProgressive)'),
     'SuperDoc progressive pagination forwarding missing from ' + name,
+  )
+  check(
+    source.includes('function isEditorReplaceAllowed(editor)')
+      && source.includes('function syncReplaceEnabled()'),
+    'SuperDoc find-replace viewing mode read-only guard missing from ' + name,
   )
 }
 const superdocPatchPath = path.join(root, 'patches', 'superdoc+1.44.0.patch')

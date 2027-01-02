@@ -551,6 +551,193 @@ test('Word Viewing mode blocks mutating shortcuts and Edit menu writes while pre
   expect(errors).toEqual([])
 })
 
+test('Word Viewing mode hides find-replace mutations and blocks direct replace commands', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(120_000))
+  const errors: Error[] = []
+  page.on('pageerror', (error) => errors.push(error))
+
+  const initialDocx = await createMinimalPagedDocx(2)
+  const store = await installWordSaveRoundTripMock(page, initialDocx)
+
+  await page.setViewportSize({ width: 1366, height: 800 })
+  await page.goto('/')
+  await waitForWordReady(page)
+
+  // Seed repeatable tokens in Editing mode and save so dirty dot starts clean.
+  await clickFirstWordParagraph(page)
+  const seedText = 'FIND_GUARD_TOKEN one FIND_GUARD_TOKEN two '
+  await page.keyboard.type(seedText, { delay: 10 })
+  await expectDirtyDot(page, true)
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(1)
+  await expectDirtyDot(page, false)
+
+  const switchDocumentMode = async (optionIndex: 0 | 1 | 2, expected: 'editing' | 'suggesting' | 'viewing') => {
+    const modeButton = page.locator('.superdoc-toolbar .sd-toolbar-item--doc-mode').first()
+    await modeButton.click()
+    const modeOptions = page.locator('[data-item="btn-documentMode-option"]')
+    await expect(modeOptions).toHaveCount(3)
+    await modeOptions.nth(optionIndex).click()
+    await expect(page.locator('.word-editor-panel')).toHaveAttribute('data-word-document-mode', expected)
+    await expect(modeOptions).toHaveCount(0)
+  }
+
+  const readWordDom = () => page.evaluate(() => {
+    const pm = document.querySelector('.ProseMirror')
+    return {
+      text: pm?.textContent ?? '',
+      html: (pm?.innerHTML ?? '').replace(/\s+style=""/g, ''),
+    }
+  })
+
+  const surface = page.locator('.sd-find-replace')
+  const inputs = surface.locator('.sd-find-replace__input')
+  const toggleReplaceBtn = surface.locator('button[aria-label="Toggle replace"]')
+  const matchCaseBtn = surface.locator('.sd-find-replace__options button.sd-find-replace__btn--toggle').first()
+
+  // 1. Viewing mode: Ctrl+F opens find-only surface without Toggle replace or replace input.
+  await switchDocumentMode(2, 'viewing')
+  const baselineDom = await readWordDom()
+  expect(baselineDom.text).toContain('FIND_GUARD_TOKEN')
+
+  await page.keyboard.press('Control+f')
+  await expect(surface).toBeVisible({ timeout: 10_000 })
+  await expect(toggleReplaceBtn).toHaveCount(0)
+  await expect(inputs).toHaveCount(1)
+  await expect(matchCaseBtn).not.toHaveClass(/sd-find-replace__btn--active/)
+
+  // Read-only find matching & navigation still work in Viewing mode.
+  await inputs.first().fill('FIND_GUARD_TOKEN')
+  await expect(surface.locator('.sd-find-replace__count')).toHaveText('1 of 2')
+  await surface.locator('.sd-find-replace__nav button').nth(1).click()
+  await expect(surface.locator('.sd-find-replace__count')).toHaveText('2 of 2')
+
+  const viewingFindScreenshotPath = process.env.WAE_VIEWING_FIND_SCREENSHOT_PATH
+  if (viewingFindScreenshotPath) {
+    await page.screenshot({ path: viewingFindScreenshotPath })
+  }
+
+  await page.keyboard.press('Escape')
+  await expect(surface).toHaveCount(0)
+
+  // 2. Viewing mode: F3 (host openFindReplace(false)) opens find-only surface, and Ctrl+H stays blocked.
+  await page.keyboard.press('Control+h')
+  await page.waitForTimeout(150)
+  await expect(surface).toHaveCount(0)
+
+  const searchBtn = page.locator('.superdoc-toolbar [data-item="btn-search"]').first()
+  if (await searchBtn.isVisible().catch(() => false)) {
+    await searchBtn.click()
+  } else {
+    await page.keyboard.press('F3')
+  }
+  await expect(surface).toBeVisible({ timeout: 10_000 })
+  await expect(toggleReplaceBtn).toHaveCount(0)
+  await expect(inputs).toHaveCount(1)
+  await page.keyboard.press('Escape')
+  await expect(surface).toHaveCount(0)
+
+  // 3. Editing mode Ctrl+H expands replace row; switching to Viewing collapses replace row while keeping query.
+  await switchDocumentMode(0, 'editing')
+  await page.keyboard.press('Control+h')
+  await expect(surface).toBeVisible({ timeout: 10_000 })
+  await expect(toggleReplaceBtn).toHaveCount(1)
+  await expect(inputs).toHaveCount(2)
+  await inputs.first().fill('FIND_GUARD_TOKEN')
+  await expect(surface.locator('.sd-find-replace__count')).toHaveText('1 of 2')
+
+  await switchDocumentMode(2, 'viewing')
+  await expect(surface).toBeVisible()
+  await expect(toggleReplaceBtn).toHaveCount(0)
+  await expect(inputs).toHaveCount(1)
+  await expect(inputs.first()).toHaveValue('FIND_GUARD_TOKEN')
+  await expect(surface.locator('.sd-find-replace__count')).toHaveText('1 of 2')
+
+  // 4. Direct SuperDoc command invocations in Viewing mode must be no-ops.
+  const beforeBypassDom = await readWordDom()
+  const directResults = await page.evaluate(() => {
+    const superdocEl = document.querySelector('.superdoc') as (HTMLElement & {
+      __vueParentComponent?: {
+        proxy?: {
+          $superdoc?: {
+            activeEditor?: {
+              commands?: {
+                replaceSearchMatch?: (replacement: string) => { matches?: unknown[]; activeMatchIndex?: number }
+                replaceAllSearchMatches?: (replacement: string) => { replacedCount?: number }
+              }
+            }
+          }
+        }
+      }
+    }) | null
+    const cmds = superdocEl?.__vueParentComponent?.proxy?.$superdoc?.activeEditor?.commands
+    if (!cmds?.replaceSearchMatch || !cmds?.replaceAllSearchMatches) {
+      return { hasCommands: false }
+    }
+    const single = cmds.replaceSearchMatch('VIEWING_BYPASS')
+    const all = cmds.replaceAllSearchMatches('VIEWING_BYPASS')
+    return {
+      hasCommands: true,
+      singleMatchCount: Array.isArray(single?.matches) ? single.matches.length : -1,
+      allReplacedCount: all?.replacedCount ?? -1,
+    }
+  })
+  expect(directResults).toEqual({
+    hasCommands: true,
+    singleMatchCount: 2,
+    allReplacedCount: 0,
+  })
+
+  const afterBypassDom = await readWordDom()
+  expect(afterBypassDom.text).toBe(baselineDom.text)
+  expect(afterBypassDom.html).toBe(beforeBypassDom.html)
+  await expectDirtyDot(page, false)
+
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(2)
+  const viewingZip = await JSZip.loadAsync(store.bytes)
+  const viewingXml = await viewingZip.file('word/document.xml')?.async('string')
+  expect(viewingXml).toBeTruthy()
+  expect(viewingXml).not.toContain('VIEWING_BYPASS')
+  expect(viewingXml).toContain('FIND_GUARD_TOKEN')
+
+  // 5. Switch back to Editing mode: Toggle replace reappears; Replace and All work and persist on Ctrl+S.
+  await switchDocumentMode(0, 'editing')
+  await expect(surface).toBeVisible()
+  await expect(toggleReplaceBtn).toHaveCount(1)
+  await toggleReplaceBtn.click()
+  await expect(inputs).toHaveCount(2)
+
+  // Replace single match first.
+  await inputs.nth(1).fill('REPLACED_ONE')
+  await surface.locator('button.sd-find-replace__btn--action').first().click()
+  await expect(surface.locator('.sd-find-replace__count')).toHaveText('1 of 1')
+  await expectDirtyDot(page, true)
+
+  // Replace remaining match via All.
+  await inputs.nth(1).fill('REPLACED_ALL')
+  await surface.locator('button.sd-find-replace__btn--action').nth(1).click()
+  await expect.poll(async () => (await readWordDom()).text).toContain('REPLACED_ONE')
+  await expect.poll(async () => (await readWordDom()).text).toContain('REPLACED_ALL')
+  await expect.poll(async () => (await readWordDom()).text).not.toContain('FIND_GUARD_TOKEN')
+
+  const editingReplaceScreenshotPath = process.env.WAE_EDITING_REPLACE_SCREENSHOT_PATH
+  if (editingReplaceScreenshotPath) {
+    await page.screenshot({ path: editingReplaceScreenshotPath })
+  }
+
+  await page.keyboard.press('Control+s')
+  await expect.poll(() => store.saveCount).toBe(3)
+  const editingZip = await JSZip.loadAsync(store.bytes)
+  const editingXml = await editingZip.file('word/document.xml')?.async('string')
+  expect(editingXml).toBeTruthy()
+  expect(editingXml).toContain('REPLACED_ONE')
+  expect(editingXml).toContain('REPLACED_ALL')
+  expect(editingXml).not.toContain('FIND_GUARD_TOKEN')
+
+  expect(errors).toEqual([])
+})
+
 async function createTablePropertyRevisionsDocx(): Promise<Uint8Array> {
   const zip = new JSZip()
   zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
