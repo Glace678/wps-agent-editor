@@ -27,7 +27,7 @@ import {
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isImeComposing, isImeCompositionActive } from '@/lib/ime'
 import { hasOpenModalDialog } from '@/lib/use-modal-dialog'
-import { isSamePath } from '@/lib/path'
+import { extensionOf, isSamePath } from '@/lib/path'
 import { runWithoutGlobalOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import type { LanguageCode } from '@/lib/i18n'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
@@ -46,7 +46,7 @@ import {
   type WordClipboardEditorLike,
   type WordClipboardImageRejectedDetail,
 } from './word-clipboard'
-import { getExtension, readWordBuffer, saveFileBuffer } from '../utils/file-io'
+import { readWordBuffer, saveFileBuffer } from '../utils/file-io'
 import { prepareWordBytes, resolveSavePathForWord } from '../utils/doc-compat'
 import {
   beginPendingConflictReload,
@@ -190,7 +190,7 @@ export function startPopoverRafPoll(
 }
 
 function isLegacyWordFile(filePath: string): boolean {
-  return LEGACY_WORD_EXTENSIONS.has(getExtension(filePath))
+  return LEGACY_WORD_EXTENSIONS.has(extensionOf(filePath))
 }
 
 function classifyWordLoadError(filePath: string, error: unknown): Exclude<WordLoadError, null> {

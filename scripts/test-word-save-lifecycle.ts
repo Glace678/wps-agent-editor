@@ -5,7 +5,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { desktopApi } from '../src/platform/desktop'
 import { configureTauriBindings } from '../src/platform/transport'
-import { getExtension, saveFileBuffer } from '../src/lightweight-office/utils/file-io'
+import { extensionOf } from '../src/lib/path'
+import { saveFileBuffer } from '../src/lightweight-office/utils/file-io'
 import { resolveSavePathForWord } from '../src/lightweight-office/utils/doc-compat'
 import { checkSaveConflict, type FileBaselineStat } from '../src/lightweight-office/utils/save-conflict'
 
@@ -100,7 +101,7 @@ function createWordSaveHarness(options: HarnessOptions) {
       }
 
       let target = savePathRef.current
-      const isLegacySource = ['doc', 'odt'].includes(getExtension(filePath))
+      const isLegacySource = ['doc', 'odt'].includes(extensionOf(filePath))
       if (
         decision === 'save-as'
         || !desktopApi.files.getGrantId(target)
@@ -179,7 +180,7 @@ function statSyntheticFile(filePath: string) {
       size: 0,
       modifiedAt: 0,
       createdAt: 0,
-      extension: getExtension(filePath),
+      extension: extensionOf(filePath),
     }
   }
   const st = fs.statSync(filePath)
@@ -188,7 +189,7 @@ function statSyntheticFile(filePath: string) {
     size: st.size,
     modifiedAt: Math.round(st.mtimeMs),
     createdAt: Math.round(st.birthtimeMs),
-    extension: getExtension(filePath),
+    extension: extensionOf(filePath),
   }
 }
 

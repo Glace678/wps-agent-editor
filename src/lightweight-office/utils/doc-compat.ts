@@ -1,4 +1,4 @@
-import { getExtension } from './file-io'
+import { extensionOf } from '@/lib/path'
 
 export type PrepareWordResult = {
   bytes: Uint8Array
@@ -91,7 +91,7 @@ export async function prepareWordBytes(
     throw new Error('The converted file is not a valid Word (.docx) package')
   }
   const rawName = filePath.split(/[/\\]/).pop() || 'document.docx'
-  const extension = getExtension(filePath)
+  const extension = extensionOf(filePath)
   return {
     bytes,
     displayName: ['doc', 'odt'].includes(extension)
@@ -103,7 +103,7 @@ export async function prepareWordBytes(
 
 /** Converted formats are saved to a new DOCX target chosen by the user. */
 export function resolveSavePathForWord(filePath: string): string {
-  return ['doc', 'odt'].includes(getExtension(filePath))
+  return ['doc', 'odt'].includes(extensionOf(filePath))
     ? filePath.replace(/\.(?:doc|odt)$/i, '.docx')
     : filePath
 }
