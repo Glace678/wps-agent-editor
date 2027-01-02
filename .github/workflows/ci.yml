@@ -55,7 +55,6 @@ jobs:
       - run: npm run check:providers
       - name: Run web canaries (non-E2E)
         run: npm run test:web-canaries -- --skip-e2e
-      - run: npm run check:generated
       - run: npm run typecheck
 
   verify-rust:
@@ -104,6 +103,7 @@ jobs:
             libxdo-dev patchelf
       - run: npm ci
       - run: npm run prepare:sidecar
+      - run: npm run check:generated
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path src-tauri/Cargo.toml

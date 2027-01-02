@@ -317,12 +317,6 @@ test('Excel overlays (font picker, circular color picker, Find & Replace) dismis
   await expect(bgColorButton).toBeVisible({ timeout: 5_000 })
   await bgColorButton.click()
   const circularPicker = shell.locator('.excel-circular-color-picker').first()
-  if (!(await circularPicker.isVisible().catch(() => false))) {
-    const customColorTrigger = shell.locator('.fortune-toolbar-combo-popup button, .fortune-toolbar-combo-popup .fortune-toolbar-select-option').first()
-    if (await customColorTrigger.isVisible().catch(() => false)) {
-      await customColorTrigger.click()
-    }
-  }
   await expect(circularPicker).toBeVisible({ timeout: 5_000 })
   const hexInput = circularPicker.locator('.excel-color-hex-input')
   await hexInput.focus()
