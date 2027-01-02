@@ -1567,6 +1567,234 @@ async function testIncompleteOutcomeAndModelRequestHistoryFiltering(): Promise<v
   assert.match(sidebarSrc, /messages:\s*buildModelRequestMessages\(history\)/)
 }
 
+async function testIncompletePersistenceRoundtripReloadAndRetryPrePersist(): Promise<void> {
+  resetStore()
+  const store = useAgentStore.getState()
+  const agentId = 'writer'
+  const conversationId = 'conv-incomplete-roundtrip'
+
+  // 1. Produce error-incomplete, cancelled-incomplete, and normal assistant messages.
+  store.addMessage(agentId, {
+    id: 'u-rt-1',
+    role: 'user',
+    content: 'Write opening paragraph',
+    timestamp: 20_000,
+  })
+  const errRunId = 'run-rt-error'
+  store.setActiveRunId(errRunId, 'single')
+  store.appendAssistantStream(agentId, errRunId, errRunId, 'Truncated failed output')
+  store.settleStreamingMessages(errRunId, 'error')
+
+  const cancelRunId = 'run-rt-cancel'
+  store.setActiveRunId(cancelRunId, 'single')
+  store.appendAssistantStream(agentId, cancelRunId, cancelRunId, 'Stopped partial output')
+  store.settleStreamingMessages(cancelRunId, 'cancelled')
+
+  const okRunId = 'run-rt-ok'
+  store.setActiveRunId(okRunId, 'single')
+  store.appendAssistantStream(agentId, okRunId, okRunId, 'Working...')
+  store.completeAssistantStream(agentId, okRunId, {
+    role: 'assistant',
+    content: 'Completed valid output',
+  })
+
+  const inMemory = useAgentStore.getState().messages[agentId] || []
+  const savedMessages = persistedMessages(inMemory)
+  assert.equal(savedMessages.length, 4)
+  assert.equal(savedMessages[0].incomplete, undefined)
+  assert.equal(savedMessages[1].incomplete, 'error')
+  assert.equal(savedMessages[2].incomplete, 'cancelled')
+  assert.equal(savedMessages[3].incomplete, undefined)
+
+  // Simulate JSON roundtrip + loadConversation reload.
+  const roundtrippedMessages = JSON.parse(JSON.stringify(savedMessages)) as ConversationMessage[]
+  store.clearMessages(agentId)
+  store.loadConversation(agentId, {
+    summary: {
+      id: conversationId,
+      title: 'Incomplete roundtrip',
+      source: 'native',
+      createdAt: 20_000,
+      updatedAt: 20_100,
+      messageCount: roundtrippedMessages.length,
+      importedMessageCount: 0,
+      archived: false,
+      sourceSize: 0,
+      sourceModifiedAt: 0,
+    },
+    messages: roundtrippedMessages,
+  })
+
+  const reloaded = useAgentStore.getState().messages[agentId] || []
+  assert.equal(reloaded.length, 4)
+  assert.equal(reloaded[0].incomplete, undefined)
+  assert.equal(reloaded[1].incomplete, 'error')
+  assert.equal(reloaded[2].incomplete, 'cancelled')
+  assert.equal(reloaded[3].incomplete, undefined)
+
+  // After reload, buildModelRequestMessages still filters only `error` incomplete assistant messages.
+  const followUpUser: ChatMessage = {
+    id: 'u-rt-2',
+    role: 'user',
+    content: 'Continue from valid context',
+    timestamp: 21_000,
+  }
+  const requestMessages = buildModelRequestMessages([...reloaded, followUpUser])
+  assert.deepEqual(
+    requestMessages.map((m) => [m.role, m.content, m.incomplete]),
+    [
+      ['user', 'Write opening paragraph', undefined],
+      ['assistant', 'Stopped partial output', 'cancelled'],
+      ['assistant', 'Completed valid output', undefined],
+      ['user', 'Continue from valid context', undefined],
+    ],
+  )
+
+  // After reload, AgentMessageList still renders the incomplete badges for error & cancelled only.
+  const { createRequire } = await import('node:module')
+  const nodeRequire = createRequire(import.meta.url)
+  const previousSvg = nodeRequire.extensions['.svg']
+  nodeRequire.extensions['.svg'] = (mod, filename) => {
+    mod.exports = filename
+  }
+  try {
+    const messageListModulePath = '../src/components/agent/AgentMessageList.tsx'
+    const { AgentMessageList } = (await import(messageListModulePath)) as {
+      AgentMessageList: React.ComponentType<{
+        agentId?: string | null
+        messages: ChatMessage[]
+        agentName: string
+        agentColor: string
+      }>
+    }
+    const reloadedErrorHtml = renderToStaticMarkup(
+      React.createElement(AgentMessageList, {
+        agentId,
+        agentName: 'Writer',
+        agentColor: '#3b82f6',
+        messages: [reloaded[1]],
+      }),
+    )
+    assert.match(reloadedErrorHtml, /data-testid="agent-message-incomplete"/)
+    assert.match(reloadedErrorHtml, /data-incomplete-reason="error"/)
+
+    const reloadedCancelledHtml = renderToStaticMarkup(
+      React.createElement(AgentMessageList, {
+        agentId,
+        agentName: 'Writer',
+        agentColor: '#3b82f6',
+        messages: [reloaded[2]],
+      }),
+    )
+    assert.match(reloadedCancelledHtml, /data-testid="agent-message-incomplete"/)
+    assert.match(reloadedCancelledHtml, /data-incomplete-reason="cancelled"/)
+
+    const reloadedNormalHtml = renderToStaticMarkup(
+      React.createElement(AgentMessageList, {
+        agentId,
+        agentName: 'Writer',
+        agentColor: '#3b82f6',
+        messages: [reloaded[3]],
+      }),
+    )
+    assert.doesNotMatch(reloadedNormalHtml, /data-testid="agent-message-incomplete"/)
+  } finally {
+    if (previousSvg) {
+      nodeRequire.extensions['.svg'] = previousSvg
+    } else {
+      delete nodeRequire.extensions['.svg']
+    }
+  }
+
+  // 2. Truncation merge must not treat same-content messages with different `incomplete` states as identical.
+  const merged = mergePreservedConversationMessages(
+    [{ role: 'assistant', content: 'Same text', timestamp: 100, incomplete: 'error' }],
+    [{ role: 'assistant', content: 'Same text', timestamp: 100 }],
+  )
+  assert.equal(merged.length, 2)
+  assert.equal(merged[0].incomplete, 'error')
+  assert.equal(merged[1].incomplete, undefined)
+
+  // 3. Unedited retry (`reuseResult.removedCount > 0 && !overrideChanged`) pre-persists stripped history
+  // before running chat so a pre-token 503 error does not resurrect the old failed fragment on reload.
+  const sidebarSrc = readFileSync(path.resolve(process.cwd(), 'src/components/agent/AgentSidebar.tsx'), 'utf8')
+  assert.match(
+    sidebarSrc,
+    /initialPersist\s*=\s*\(overrideChanged\s*\|\|\s*reuseResult\.removedCount\s*>\s*0\)\s*\?\s*persistConversation\(conversationId,\s*history\)/,
+  )
+
+  resetStore()
+  const retryStore = useAgentStore.getState()
+  const retryConvId = 'conv-unedited-retry-503'
+  let diskSnapshot: ConversationMessage[] = []
+  const fakePersist = async (_id: string, msgs: ChatMessage[]) => {
+    diskSnapshot = persistedMessages(msgs)
+  }
+
+  retryStore.addMessage(agentId, {
+    id: 'u-retry-503',
+    role: 'user',
+    content: 'Summarize Q4 metrics',
+    timestamp: 30_000,
+  })
+  const firstRunId = 'run-first-partial-error'
+  retryStore.setActiveRunId(firstRunId, 'single')
+  retryStore.appendAssistantStream(agentId, firstRunId, firstRunId, 'Old broken partial')
+  retryStore.settleStreamingMessages(firstRunId, 'error')
+  await fakePersist(retryConvId, useAgentStore.getState().messages[agentId] || [])
+  assert.equal(diskSnapshot.length, 2)
+  assert.equal(diskSnapshot[1].incomplete, 'error')
+
+  // Unedited retry removes the trailing failed assistant bubble.
+  const beforeRetry = useAgentStore.getState().messages[agentId] || []
+  const overrideChanged = false
+  const reuseResult = prepareRetryHistory(beforeRetry, 'u-retry-503', undefined)
+  assert.equal(reuseResult.reused, true)
+  assert.equal(reuseResult.removedCount, 1)
+  assert.equal(reuseResult.history.length, 1)
+
+  retryStore.replaceAgentMessages(agentId, reuseResult.history)
+  const initialPersist = (overrideChanged || reuseResult.removedCount > 0)
+    ? fakePersist(retryConvId, reuseResult.history)
+    : Promise.resolve()
+
+  const retryRunId = 'run-retry-503-pre-token'
+  retryStore.setIsRunning(true)
+  retryStore.setActiveRunId(retryRunId, 'single')
+  const retryOutcome = await settleSingleAgentTurn({
+    agentId,
+    conversationId: retryConvId,
+    runId: retryRunId,
+    history: reuseResult.history,
+    initialPersist,
+    executeChat: async () => {
+      throw new Error(JSON.stringify({
+        code: 'provider-unavailable',
+        messageKey: 'errors.provider-unavailable',
+        message: 'HTTP 503 Service Unavailable',
+        retryable: true,
+      }))
+    },
+    isStopLatched: () => false,
+    flushPendingStreamDeltas: () => {},
+    completeAssistantStream: retryStore.completeAssistantStream,
+    settleStreamingMessages: retryStore.settleStreamingMessages,
+    getAgentMessages: (id) => useAgentStore.getState().messages[id] || [],
+    persistConversation: fakePersist,
+    setTaskStatus: retryStore.setTaskStatus,
+    labels,
+  })
+  assert.equal(retryOutcome.kind, 'failed')
+
+  const memoryAfter503 = useAgentStore.getState().messages[agentId] || []
+  assert.equal(memoryAfter503.length, 1)
+  assert.equal(diskSnapshot.length, 1)
+  assert.deepEqual(
+    diskSnapshot.map((m) => [m.role, m.content]),
+    [['user', 'Summarize Q4 metrics']],
+  )
+}
+
 async function main(): Promise<void> {
   await testMidStreamFailurePreservesPartialAndSurfacesAppError()
   await testPreTokenFailureLeavesNoEmptyAssistantBubble()
@@ -1582,6 +1810,7 @@ async function main(): Promise<void> {
   testSingleAgentToolStatusResolution()
   await testResolvedChatWithStopLatchedPreservesAuthoritativeResultAndUsage()
   await testIncompleteOutcomeAndModelRequestHistoryFiltering()
+  await testIncompletePersistenceRoundtripReloadAndRetryPrePersist()
   console.log('PASS agent turn settlement & stream key parsing tests')
 }
 

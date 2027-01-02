@@ -149,6 +149,7 @@ function sameConversationMessage(
   strictTimestamp: boolean,
 ): boolean {
   if (left.role !== right.role || left.content !== right.content) return false
+  if ((left.incomplete ?? undefined) !== (right.incomplete ?? undefined)) return false
   if (strictTimestamp && left.timestamp !== right.timestamp) return false
   const leftAttachments = left.attachments ?? []
   const rightAttachments = right.attachments ?? []
@@ -866,12 +867,13 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     // ConversationMessage has no renderer id; mint one for the session so
     // loaded bubbles have stable keys for as long as they stay in the store.
     const { messages: capped, droppedPersistedCount } = capAgentMessagesWithStats(
-      conversation.messages.map(({ attachments, cacheUsage, providerId, model, ...message }) => ({
+      conversation.messages.map(({ attachments, cacheUsage, providerId, model, incomplete, ...message }) => ({
         ...message,
         attachmentPreviews: attachments,
         ...(cacheUsage !== undefined ? { cacheUsage } : {}),
         ...(providerId !== undefined ? { providerId } : {}),
         ...(model !== undefined ? { model } : {}),
+        ...(incomplete !== undefined ? { incomplete } : {}),
         id: crypto.randomUUID(),
       })),
     )

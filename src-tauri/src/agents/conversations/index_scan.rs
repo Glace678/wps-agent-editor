@@ -436,6 +436,7 @@ mod tests {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             })
             .collect();
         ConversationFile {

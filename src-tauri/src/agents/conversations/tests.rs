@@ -147,6 +147,7 @@ fn damaged_index_is_rebuilt_from_valid_records() {
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 }],
             },
         },
@@ -223,6 +224,7 @@ fn delete_removes_record_and_backup_file() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -240,6 +242,7 @@ fn delete_removes_record_and_backup_file() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -273,6 +276,7 @@ fn save_commits_primary_and_syncs_memory_when_index_write_fails() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -296,6 +300,7 @@ fn save_commits_primary_and_syncs_memory_when_index_write_fails() {
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 },
                 ConversationMessage {
                     role: ChatRole::Assistant,
@@ -306,6 +311,7 @@ fn save_commits_primary_and_syncs_memory_when_index_write_fails() {
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 },
             ],
         })
@@ -326,6 +332,7 @@ fn save_commits_primary_and_syncs_memory_when_index_write_fails() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -370,6 +377,7 @@ fn save_commits_primary_and_syncs_memory_when_index_write_fails() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -413,6 +421,7 @@ fn save_returns_err_and_leaves_summaries_unchanged_when_primary_record_write_fai
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap_err();
@@ -459,6 +468,7 @@ fn scan_conversation_records_skips_concurrently_deleted_records() {
                         cache_usage: None,
                         provider_id: None,
                         model: None,
+                        incomplete: None,
                     }],
                 },
             },
@@ -522,6 +532,7 @@ fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -539,6 +550,7 @@ fn get_recovers_corrupt_record_from_valid_backup_and_restores_primary() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -623,6 +635,7 @@ fn get_preserves_corrupt_primary_when_quarantine_fails_before_backup_restore() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -639,6 +652,7 @@ fn get_preserves_corrupt_primary_when_quarantine_fails_before_backup_restore() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -694,6 +708,7 @@ fn get_does_not_fall_back_to_backup_on_unsupported_data_version() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -710,6 +725,7 @@ fn get_does_not_fall_back_to_backup_on_unsupported_data_version() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -748,6 +764,7 @@ fn get_does_not_fall_back_to_backup_when_primary_is_missing() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -764,6 +781,7 @@ fn get_does_not_fall_back_to_backup_when_primary_is_missing() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -825,6 +843,7 @@ fn corrupt_record_is_quarantined_once_and_second_startup_uses_fast_path() {
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 }],
             })
             .unwrap();
@@ -1006,6 +1025,7 @@ fn background_reconcile_does_not_quarantine_concurrently_saved_record() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -1091,6 +1111,7 @@ fn delete_updates_summaries_and_write_epoch_when_index_write_fails() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -1171,6 +1192,7 @@ fn import_codex_commits_and_syncs_memory_when_index_write_fails() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -1257,6 +1279,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
             cache_usage: None,
             provider_id: None,
             model: None,
+            incomplete: None,
         })
         .collect();
     let err = store
@@ -1285,6 +1308,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap_err();
@@ -1310,6 +1334,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap_err();
@@ -1329,6 +1354,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 }],
             })
             .unwrap();
@@ -1348,6 +1374,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -1365,6 +1392,7 @@ fn save_enforces_message_content_attachment_and_summary_caps() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap_err();
@@ -1391,6 +1419,7 @@ fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 }],
             })
             .unwrap();
@@ -1420,6 +1449,7 @@ fn list_shares_arc_snapshots_without_deep_cloning_summaries() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -1460,6 +1490,7 @@ fn reopen_with_corrupt_primary_and_valid_backup_recovers_via_startup_scan() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -1476,6 +1507,7 @@ fn reopen_with_corrupt_primary_and_valid_backup_recovers_via_startup_scan() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -1542,6 +1574,7 @@ fn reopen_with_corrupt_primary_and_valid_backup_recovers_via_background_reconcil
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -1558,6 +1591,7 @@ fn reopen_with_corrupt_primary_and_valid_backup_recovers_via_background_reconcil
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -1643,6 +1677,7 @@ fn directory_ids_match_index_rejects_duplicate_ids_and_reopen_preserves_all_conv
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 }],
             })
             .unwrap();
@@ -1706,6 +1741,7 @@ fn get_backup_restore_succeeds_when_index_rewrite_fails() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap();
@@ -1723,6 +1759,7 @@ fn get_backup_restore_succeeds_when_index_rewrite_fails() {
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 },
                 ConversationMessage {
                     role: ChatRole::Assistant,
@@ -1733,6 +1770,7 @@ fn get_backup_restore_succeeds_when_index_rewrite_fails() {
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 },
             ],
         })
@@ -1875,6 +1913,7 @@ fn save_and_reload_preserves_cache_usage_provider_id_and_model() {
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 },
                 ConversationMessage {
                     role: ChatRole::Assistant,
@@ -1885,6 +1924,7 @@ fn save_and_reload_preserves_cache_usage_provider_id_and_model() {
                     cache_usage: Some(usage),
                     provider_id: Some("google".into()),
                     model: Some("gemini-2.5-pro".into()),
+                    incomplete: None,
                 },
             ],
         })
@@ -1956,6 +1996,7 @@ fn save_and_load_preserves_structured_tool_calls_and_legacy_messages_deserialize
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 },
                 ConversationMessage {
                     role: ChatRole::Assistant,
@@ -1975,6 +2016,7 @@ fn save_and_load_preserves_structured_tool_calls_and_legacy_messages_deserialize
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 },
             ],
         })
@@ -2035,6 +2077,7 @@ fn save_enforces_tool_call_count_and_name_caps() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap_err();
@@ -2057,6 +2100,7 @@ fn save_enforces_tool_call_count_and_name_caps() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap_err();
@@ -2079,9 +2123,99 @@ fn save_enforces_tool_call_count_and_name_caps() {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             }],
         })
         .unwrap_err();
     assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
     assert_eq!(err.details.as_ref().unwrap()["kind"], "message-tool-action");
+}
+
+#[test]
+fn save_and_load_preserves_incomplete_markers_and_omits_when_none() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ConversationStore::new(temp.path().join("conversations"), temp.path()).unwrap();
+
+    let saved = store
+        .save(ConversationSaveRequest {
+            id: "conv-incomplete-markers".into(),
+            title: Some("Incomplete Markers".into()),
+            messages: vec![
+                ConversationMessage {
+                    role: ChatRole::User,
+                    content: "Draft summary".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: Some(1_700_000_000_001),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                    incomplete: None,
+                },
+                ConversationMessage {
+                    role: ChatRole::Assistant,
+                    content: "Partial failed output".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: Some(1_700_000_000_002),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                    incomplete: Some(ConversationMessageIncomplete::Error),
+                },
+                ConversationMessage {
+                    role: ChatRole::Assistant,
+                    content: "Partial cancelled output".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: Some(1_700_000_000_003),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                    incomplete: Some(ConversationMessageIncomplete::Cancelled),
+                },
+            ],
+        })
+        .unwrap();
+
+    assert_eq!(saved.messages[0].incomplete, None);
+    assert_eq!(
+        saved.messages[1].incomplete,
+        Some(ConversationMessageIncomplete::Error)
+    );
+    assert_eq!(
+        saved.messages[2].incomplete,
+        Some(ConversationMessageIncomplete::Cancelled)
+    );
+
+    let reloaded = store.get("conv-incomplete-markers").unwrap();
+    assert_eq!(reloaded.messages[0].incomplete, None);
+    assert_eq!(
+        reloaded.messages[1].incomplete,
+        Some(ConversationMessageIncomplete::Error)
+    );
+    assert_eq!(
+        reloaded.messages[2].incomplete,
+        Some(ConversationMessageIncomplete::Cancelled)
+    );
+
+    // Ensure `incomplete: None` is omitted from serialized JSON and enum values are lowercase.
+    let serialized_user = serde_json::to_value(&reloaded.messages[0]).unwrap();
+    assert!(serialized_user.get("incomplete").is_none());
+    let serialized_error = serde_json::to_value(&reloaded.messages[1]).unwrap();
+    assert_eq!(
+        serialized_error.get("incomplete"),
+        Some(&serde_json::json!("error"))
+    );
+    let serialized_cancelled = serde_json::to_value(&reloaded.messages[2]).unwrap();
+    assert_eq!(
+        serialized_cancelled.get("incomplete"),
+        Some(&serde_json::json!("cancelled"))
+    );
+
+    // Ensure legacy JSON without `incomplete` deserializes cleanly to `None`.
+    let legacy_json = r#"{"role":"assistant","content":"Legacy reply","timestamp":1700000000004}"#;
+    let legacy_msg: ConversationMessage = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy_msg.content, "Legacy reply");
+    assert_eq!(legacy_msg.incomplete, None);
 }
