@@ -9,7 +9,7 @@ import type {
   DocumentPosition,
   PdfDocumentBridgeAdapter,
 } from '@/types/document'
-import { formatA1Ref, parseA1Ref } from './excel-document-ops'
+import { formatA1Ref, parseA1Ref, readRawCellFromSheet } from './excel-document-ops'
 import {
   applyExcelWritesToOverlay,
   applyTextRanges,
@@ -51,6 +51,7 @@ export interface DocumentPreviewSnapshot {
 
 const MAX_SNIPPET_CHARS = 600
 const MAX_BATCH_HUNKS = 40
+const MAX_PREVIEW_SHEET_LABELS = 3
 
 function clipSnippet(value: string, maxChars = MAX_SNIPPET_CHARS): string {
   if (value.length <= maxChars) return value
@@ -130,8 +131,8 @@ function readExcelCellPreview(
       rawCell = undefined
     }
   }
-  if (rawCell === undefined && Array.isArray(sheetObj?.data)) {
-    rawCell = sheetObj.data[row]?.[col]
+  if (rawCell == null && sheetObj) {
+    rawCell = readRawCellFromSheet(sheetObj, row, col)
   }
   return {
     sheetName,
@@ -228,11 +229,8 @@ function previewExcelCommand(
 
   const hunks: DocumentDiffHunk[] = []
   let firstPos: DocumentPosition | undefined
-  let minRow = Number.POSITIVE_INFINITY
-  let maxRow = -1
-  let minCol = Number.POSITIVE_INFINITY
-  let maxCol = -1
   let firstSheet: string | undefined
+  const sheetBounds = new Map<string, { minRow: number; maxRow: number; minCol: number; maxCol: number }>()
   let workingOverlay = currentOverlay
 
   for (const write of step.writes) {
@@ -240,11 +238,19 @@ function previewExcelCommand(
       firstPos = { sheet: write.sheetName, row: write.row, col: write.col, ref: write.ref }
       firstSheet = write.sheetName
     }
-    if (write.sheetName === firstSheet) {
-      minRow = Math.min(minRow, write.row)
-      maxRow = Math.max(maxRow, write.row)
-      minCol = Math.min(minCol, write.col)
-      maxCol = Math.max(maxCol, write.col)
+    const existingBounds = sheetBounds.get(write.sheetName)
+    if (existingBounds) {
+      existingBounds.minRow = Math.min(existingBounds.minRow, write.row)
+      existingBounds.maxRow = Math.max(existingBounds.maxRow, write.row)
+      existingBounds.minCol = Math.min(existingBounds.minCol, write.col)
+      existingBounds.maxCol = Math.max(existingBounds.maxCol, write.col)
+    } else {
+      sheetBounds.set(write.sheetName, {
+        minRow: write.row,
+        maxRow: write.row,
+        minCol: write.col,
+        maxCol: write.col,
+      })
     }
     if (hunks.length < MAX_BATCH_HUNKS) {
       const label = `${write.sheetName}!${write.ref}`
@@ -267,23 +273,43 @@ function previewExcelCommand(
     virtualExcel.value = step.nextOverlay
   }
 
-  const hasRange = maxRow >= 0 && (maxRow > minRow || maxCol > minCol)
-  const rangeLabel = firstSheet && maxRow >= 0
-    ? (hasRange
-      ? `${firstSheet}!${formatA1Ref(minRow, minCol)}:${formatA1Ref(maxRow, maxCol)}`
-      : `${firstSheet}!${formatA1Ref(minRow, minCol)}`)
+  const sheetRangeLabels = Array.from(sheetBounds.entries()).map(([sheetName, bounds]) => {
+    const isRange = bounds.maxRow > bounds.minRow || bounds.maxCol > bounds.minCol
+    return isRange
+      ? `${sheetName}!${formatA1Ref(bounds.minRow, bounds.minCol)}:${formatA1Ref(bounds.maxRow, bounds.maxCol)}`
+      : `${sheetName}!${formatA1Ref(bounds.minRow, bounds.minCol)}`
+  })
+  const extraSheetCount = sheetRangeLabels.length - MAX_PREVIEW_SHEET_LABELS
+  const rangeLabel = sheetRangeLabels.length > 0
+    ? (extraSheetCount > 0
+      ? `${sheetRangeLabels.slice(0, MAX_PREVIEW_SHEET_LABELS).join(', ')}, +${extraSheetCount} ${extraSheetCount === 1 ? 'sheet' : 'sheets'}`
+      : sheetRangeLabels.join(', '))
     : (command.sheet ?? '')
+
+  const firstBounds = firstSheet ? sheetBounds.get(firstSheet) : undefined
+  const hasRange = firstBounds !== undefined
+    && (firstBounds.maxRow > firstBounds.minRow || firstBounds.maxCol > firstBounds.minCol)
 
   const target: DocumentLocateTarget | undefined = firstPos
     ? {
         filePath: snapshot.filePath ?? undefined,
         engine: 'excel',
         position: firstPos,
-        ...(hasRange
+        ...(hasRange && firstBounds
           ? {
               range: {
-                start: { sheet: firstSheet, row: minRow, col: minCol, ref: formatA1Ref(minRow, minCol) },
-                end: { sheet: firstSheet, row: maxRow, col: maxCol, ref: formatA1Ref(maxRow, maxCol) },
+                start: {
+                  sheet: firstSheet,
+                  row: firstBounds.minRow,
+                  col: firstBounds.minCol,
+                  ref: formatA1Ref(firstBounds.minRow, firstBounds.minCol),
+                },
+                end: {
+                  sheet: firstSheet,
+                  row: firstBounds.maxRow,
+                  col: firstBounds.maxCol,
+                  ref: formatA1Ref(firstBounds.maxRow, firstBounds.maxCol),
+                },
               },
             }
           : {}),

@@ -254,7 +254,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return null
 }
 
-function extractInlineStringText(cell: unknown): string | null {
+export function extractInlineStringText(cell: unknown): string | null {
   const cellRecord = asRecord(cell)
   const ctRecord = asRecord(cellRecord?.ct)
   const runs = ctRecord?.s
@@ -1291,7 +1291,7 @@ function extractPlainScalarIfUnstyled(
   return { ok: false }
 }
 
-function readRawCellFromSheet(sheetObj: any, row: number, col: number): unknown {
+export function readRawCellFromSheet(sheetObj: any, row: number, col: number): unknown {
   const hasMatrixData = Array.isArray(sheetObj?.data) && sheetObj.data.length > 0
   if (hasMatrixData) {
     const fromData = sheetObj.data[row]?.[col]

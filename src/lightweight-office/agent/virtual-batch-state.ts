@@ -6,6 +6,7 @@ import type {
   PdfVirtualSnapshot,
 } from '@/types/document'
 import {
+  extractInlineStringText,
   resolveExcelBatchWrites,
   type ExcelVirtualCellLookup,
   type ResolvedExcelWriteSummary,
@@ -563,6 +564,10 @@ export function formatVirtualExcelValue(raw: unknown): string {
     if (typeof obj.f === 'string' && obj.f.trim()) {
       const f = obj.f.trim()
       return f.startsWith('=') ? f : `=${f}`
+    }
+    const inlineStr = extractInlineStringText(obj)
+    if (inlineStr !== null) {
+      return inlineStr
     }
     if (obj.m !== undefined && obj.m !== null && String(obj.m) !== '') {
       return String(obj.m)
