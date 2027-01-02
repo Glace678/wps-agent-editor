@@ -244,10 +244,10 @@ export function withOperation(
   maybeCheckpointDocumentJournal(state)
 }
 
-function openValidatedPdfImage(
+function assertValidPdfImageHeader(
   imageData: ArrayBuffer,
   expectedMimeType: PdfImageAnnotationRecord['mimeType'],
-): InstanceType<typeof mupdf.Image> {
+): void {
   if (imageData.byteLength === 0 || imageData.byteLength > MAX_IMAGE_BYTES) {
     throw new PdfWorkerError('image-too-large', 'Images must be no larger than 25 MiB')
   }
@@ -255,6 +255,11 @@ function openValidatedPdfImage(
   if (!detectedType || detectedType !== expectedMimeType) {
     throw new PdfWorkerError('invalid-image', 'The image MIME type does not match its file signature')
   }
+}
+
+function decodeValidatedPdfImage(
+  imageData: ArrayBuffer,
+): InstanceType<typeof mupdf.Image> {
   const image = new mupdf.Image(imageData)
   try {
     if (image.getWidth() * image.getHeight() > MAX_IMAGE_PIXELS) {
@@ -265,6 +270,14 @@ function openValidatedPdfImage(
     destroyObject(image)
     throw error
   }
+}
+
+function openValidatedPdfImage(
+  imageData: ArrayBuffer,
+  expectedMimeType: PdfImageAnnotationRecord['mimeType'],
+): InstanceType<typeof mupdf.Image> {
+  assertValidPdfImageHeader(imageData, expectedMimeType)
+  return decodeValidatedPdfImage(imageData)
 }
 
 function attachImageStamp(
@@ -682,24 +695,15 @@ export function replaceImageAnnotation(
   record: PdfImageAnnotationRecord,
   imageData: ArrayBuffer,
 ): number {
-  if (imageData.byteLength === 0 || imageData.byteLength > MAX_IMAGE_BYTES) {
-    throw new PdfWorkerError('image-too-large', 'Images must be no larger than 25 MiB')
-  }
-  const detectedType = detectImageMime(new Uint8Array(imageData))
-  if (!detectedType || detectedType !== record.mimeType) {
-    throw new PdfWorkerError('invalid-image', 'The image MIME type does not match its file signature')
-  }
+  assertValidPdfImageHeader(imageData, record.mimeType)
   const located = findEditableAnnotation(state, record.id, record.pageIndex)
   if (!located) throw new PdfWorkerError('annotation-not-found', 'The annotation no longer exists')
   try {
     if (located.annotation.getType() !== 'Stamp') {
       throw new PdfWorkerError('invalid-annotation', 'Only image annotations can be replaced')
     }
-    const image = new mupdf.Image(imageData)
+    const image = decodeValidatedPdfImage(imageData)
     try {
-      if (image.getWidth() * image.getHeight() > MAX_IMAGE_PIXELS) {
-        throw new PdfWorkerError('image-too-large', 'Images must contain no more than 40 million pixels')
-      }
       const normalizedRecord: PdfImageAnnotationRecord = {
         ...record,
         pageIndex: located.pageIndex,
