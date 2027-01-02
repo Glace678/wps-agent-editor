@@ -604,7 +604,11 @@ function stepWordFontSizePt(currentPt: number, direction: 1 | -1): number {
 function focusFindReplaceInputs(surface: Element, expandReplace: boolean): void {
   const inputs = surface.querySelectorAll<HTMLInputElement>('.sd-find-replace__input')
   if (expandReplace) {
-    const toggleBtn = surface.querySelector<HTMLButtonElement>('.sd-find-replace__options button.sd-find-replace__btn--toggle')
+    const toggleButtons = surface.querySelectorAll<HTMLButtonElement>('.sd-find-replace__options button.sd-find-replace__btn--toggle')
+    const toggleBtn = Array.from(toggleButtons).find((btn) => {
+      const label = `${btn.getAttribute('aria-label') ?? ''} ${btn.getAttribute('title') ?? ''}`.toLowerCase()
+      return label.includes('toggle replace') || (btn.textContent ?? '').includes('⇅')
+    }) ?? null
     if (inputs.length < 2 && toggleBtn && !toggleBtn.classList.contains('sd-find-replace__btn--active')) {
       toggleBtn.click()
       requestAnimationFrame(() => {
@@ -2547,10 +2551,11 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
 
     const openFindReplace = (expandReplace: boolean): boolean => {
       if (hasOpenModalDialog()) return false
+      const effectiveExpandReplace = expandReplace && !isViewingMode()
       const existing = globalThis.document.querySelector('.sd-find-replace')
       if (existing) {
         cancelPopoverRafSlot(popoverPollRafIdsRef.current, 'findReplace')
-        focusFindReplaceInputs(existing, expandReplace)
+        focusFindReplaceInputs(existing, effectiveExpandReplace)
         return true
       }
 
@@ -2588,7 +2593,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       startPopoverRafPoll(popoverPollRafIdsRef.current, 'findReplace', 30, () => {
         const surface = globalThis.document.querySelector('.sd-find-replace')
         if (!surface) return false
-        focusFindReplaceInputs(surface, expandReplace)
+        focusFindReplaceInputs(surface, effectiveExpandReplace)
         return true
       })
       return true
