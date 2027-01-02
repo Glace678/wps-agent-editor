@@ -489,6 +489,10 @@ impl DocumentIndexStore {
     pub(crate) fn evict_path_key(&mut self, path_key: &str) {
         self.evict_memory_only(path_key);
         self.disk.remove(path_key);
+        self.window_refs.retain(|_, paths| {
+            paths.remove(path_key);
+            !paths.is_empty()
+        });
         self.editor_states
             .retain(|(_, entry_path_key), _| entry_path_key != path_key);
         self.bump_path_epoch(path_key);
@@ -499,6 +503,8 @@ impl DocumentIndexStore {
         self.total_bytes = 0;
         self.global_epoch = self.global_epoch.wrapping_add(1);
         self.path_epochs.clear();
+        self.window_refs.clear();
+        self.editor_states.clear();
     }
 
     fn is_referenced_by_any_window(&self, path_key: &str) -> bool {
@@ -507,7 +513,7 @@ impl DocumentIndexStore {
             .any(|paths| paths.contains(path_key))
     }
 
-    fn evict_if_unreferenced_dirty(&mut self, path_key: &str) {
+    fn evict_if_unreferenced(&mut self, path_key: &str) {
         if self.is_referenced_by_any_window(path_key) {
             return;
         }
@@ -515,8 +521,8 @@ impl DocumentIndexStore {
             .entries
             .iter()
             .any(|entry| entry.path_key == path_key && entry.index.doc_version.dirty);
+        self.evict_memory_only(path_key);
         if is_dirty {
-            self.evict_memory_only(path_key);
             self.bump_path_epoch(path_key);
         }
     }
@@ -532,7 +538,7 @@ impl DocumentIndexStore {
         }
         for key in removed_path_keys {
             self.editor_states.remove(&(owner.to_owned(), key.clone()));
-            self.evict_if_unreferenced_dirty(key);
+            self.evict_if_unreferenced(key);
         }
     }
 
@@ -545,7 +551,7 @@ impl DocumentIndexStore {
         self.editor_states
             .retain(|(entry_owner, _), _| entry_owner != owner);
         for key in &removed_paths {
-            self.evict_if_unreferenced_dirty(key);
+            self.evict_if_unreferenced(key);
         }
         removed_paths
     }
@@ -569,6 +575,26 @@ impl DocumentIndexStore {
         self.window_refs
             .get(owner)
             .is_some_and(|paths| paths.contains(path_key))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_window_bucket(&self, owner: &str) -> bool {
+        self.window_refs.contains_key(owner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn window_refs_is_empty(&self) -> bool {
+        self.window_refs.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn editor_states_is_empty(&self) -> bool {
+        self.editor_states.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path_epochs_is_empty(&self) -> bool {
+        self.path_epochs.is_empty()
     }
 
     #[cfg(test)]

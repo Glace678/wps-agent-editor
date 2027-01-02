@@ -250,14 +250,15 @@ impl AppState {
             Some((map, sole_key))
         };
 
-        let (evict_paths, removed_keys) = {
+        let (open_keys, evict_paths, removed_keys) = {
             let mut current = self.current_files.lock();
             if !accept_and_commit_seq(&self.current_files_seq, window_label, seq) {
                 return false;
             }
             let mut active = self.active_files.lock();
-            let previous = match prepared {
+            let (open_keys, previous) = match prepared {
                 Some((map, sole_key)) => {
+                    let open_keys: Vec<String> = map.keys().cloned().collect();
                     if map.len() == 1 {
                         if let Some(key) = sole_key {
                             active.insert(window_label.to_owned(), key);
@@ -268,11 +269,11 @@ impl AppState {
                     {
                         active.remove(window_label);
                     }
-                    current.insert(window_label.to_owned(), map)
+                    (open_keys, current.insert(window_label.to_owned(), map))
                 }
                 None => {
                     active.remove(window_label);
-                    current.remove(window_label)
+                    (Vec::new(), current.remove(window_label))
                 }
             };
             drop(active);
@@ -284,18 +285,22 @@ impl AppState {
                 for (key, granted) in old_files {
                     let still_in_window =
                         current_window_tabs.is_some_and(|tabs| tabs.contains_key(&key));
-                    if !still_in_window {
-                        removed_keys.push(key.clone());
-                    }
                     let still_open = current.values().any(|tabs| tabs.contains_key(&key));
                     if !still_open {
                         evict_paths.push(PathBuf::from(granted.path));
                     }
+                    if !still_in_window {
+                        removed_keys.push(key);
+                    }
                 }
             }
-            (evict_paths, removed_keys)
+            (open_keys, evict_paths, removed_keys)
         };
 
+        if !open_keys.is_empty() {
+            self.document_index
+                .record_window_refs(window_label, &open_keys);
+        }
         for path in evict_paths {
             crate::documents::converter::evict_prepare_cache_path(&path);
         }
@@ -319,8 +324,10 @@ impl AppState {
 
     /// Monotonic-sequence variant of [`Self::set_window_current_file`].
     /// Computes the canonical key outside the `current_files` lock so zero
-    /// disk I/O occurs while the mutex is held. Returns `false` if `seq` is
-    /// stale and the write was silently ignored.
+    /// disk I/O occurs while the mutex is held. Clearing (`None`) evicts
+    /// unshared `PrepareCache` entries and releases window references from
+    /// `DocumentIndexService` after dropping state locks. Returns `false` if
+    /// `seq` is stale and the write was silently ignored.
     pub fn set_window_current_file_with_seq(
         &self,
         window_label: &str,
@@ -332,20 +339,48 @@ impl AppState {
             (key, granted)
         });
 
-        let mut current = self.current_files.lock();
-        if !accept_and_commit_seq(&self.current_files_seq, window_label, seq) {
-            return false;
+        let (added_key, evict_paths, removed_keys) = {
+            let mut current = self.current_files.lock();
+            if !accept_and_commit_seq(&self.current_files_seq, window_label, seq) {
+                return false;
+            }
+            let mut active = self.active_files.lock();
+            if let Some((key, granted)) = entry {
+                active.insert(window_label.to_owned(), key.clone());
+                current
+                    .entry(window_label.to_owned())
+                    .or_default()
+                    .insert(key.clone(), granted);
+                (Some(key), Vec::new(), Vec::new())
+            } else {
+                active.remove(window_label);
+                let previous = current.remove(window_label);
+                drop(active);
+
+                let mut evict_paths = Vec::new();
+                let mut removed_keys = Vec::new();
+                if let Some(old_files) = previous {
+                    for (key, granted) in old_files {
+                        let still_open = current.values().any(|tabs| tabs.contains_key(&key));
+                        if !still_open {
+                            evict_paths.push(PathBuf::from(granted.path));
+                        }
+                        removed_keys.push(key);
+                    }
+                }
+                (None, evict_paths, removed_keys)
+            }
+        };
+
+        if let Some(key) = added_key {
+            self.document_index.record_window_ref(window_label, &key);
         }
-        let mut active = self.active_files.lock();
-        if let Some((key, granted)) = entry {
-            active.insert(window_label.to_owned(), key.clone());
-            current
-                .entry(window_label.to_owned())
-                .or_default()
-                .insert(key, granted);
-        } else {
-            active.remove(window_label);
-            current.remove(window_label);
+        for path in evict_paths {
+            crate::documents::converter::evict_prepare_cache_path(&path);
+        }
+        if !removed_keys.is_empty() {
+            self.document_index
+                .release_window_paths(window_label, &removed_keys);
         }
         true
     }
@@ -368,49 +403,62 @@ impl AppState {
             (new_key, granted.clone())
         });
 
-        let mut current = self.current_files.lock();
-        let Some(open_files) = current.get_mut(window_label) else {
-            return false;
-        };
-        let matched_keys: Vec<String> = open_files
-            .iter()
-            .filter_map(|(entry_key, granted)| {
-                let entry_raw = crate::files::path_key(dunce::simplified(Path::new(&granted.path)));
-                if entry_key == &old_key
-                    || entry_key == &old_raw
-                    || entry_raw == old_key
-                    || entry_raw == old_raw
-                {
-                    Some(entry_key.clone())
-                } else {
-                    None
+        let (matched_keys, migrated_new_key) = {
+            let mut current = self.current_files.lock();
+            let Some(open_files) = current.get_mut(window_label) else {
+                return false;
+            };
+            let matched_keys: Vec<String> = open_files
+                .iter()
+                .filter_map(|(entry_key, granted)| {
+                    let entry_raw =
+                        crate::files::path_key(dunce::simplified(Path::new(&granted.path)));
+                    if entry_key == &old_key
+                        || entry_key == &old_raw
+                        || entry_raw == old_key
+                        || entry_raw == old_raw
+                    {
+                        Some(entry_key.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if matched_keys.is_empty() {
+                return false;
+            }
+            for key in &matched_keys {
+                open_files.remove(key);
+            }
+            let mut active = self.active_files.lock();
+            let active_matched = active.get(window_label).is_some_and(|active_key| {
+                active_key == &old_key
+                    || active_key == &old_raw
+                    || matched_keys.iter().any(|key| key == active_key)
+            });
+            let migrated_new_key = if let Some((new_key, granted)) = new_entry {
+                open_files.insert(new_key.clone(), granted);
+                if active_matched {
+                    active.insert(window_label.to_owned(), new_key.clone());
                 }
-            })
-            .collect();
-        if matched_keys.is_empty() {
-            return false;
-        }
-        for key in &matched_keys {
-            open_files.remove(key);
-        }
-        let mut active = self.active_files.lock();
-        let active_matched = active.get(window_label).is_some_and(|active_key| {
-            active_key == &old_key
-                || active_key == &old_raw
-                || matched_keys.iter().any(|key| key == active_key)
-        });
-        if let Some((new_key, granted)) = new_entry {
-            open_files.insert(new_key.clone(), granted);
-            if active_matched {
-                active.insert(window_label.to_owned(), new_key);
-            }
-        } else {
-            if active_matched {
-                active.remove(window_label);
-            }
-            if open_files.is_empty() {
-                current.remove(window_label);
-            }
+                Some(new_key)
+            } else {
+                if active_matched {
+                    active.remove(window_label);
+                }
+                if open_files.is_empty() {
+                    current.remove(window_label);
+                }
+                None
+            };
+            (matched_keys, migrated_new_key)
+        };
+
+        self.document_index
+            .release_window_paths(window_label, &matched_keys);
+        if let Some(new_key) = migrated_new_key {
+            self.document_index
+                .record_window_ref(window_label, &new_key);
         }
         true
     }
@@ -2842,5 +2890,116 @@ mod tests {
         state.evict_idle_caches("win-a");
         assert!(!state.agent_runtime.has_attachment_session("conv-idle"));
         assert_eq!(state.agent_runtime.attachment_cache_stats(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn set_window_current_file_none_evicts_unshared_prepare_cache_and_index_with_seq_guard() {
+        let _cache_guard = crate::documents::converter::global_cache_test_lock()
+            .lock()
+            .await;
+
+        crate::documents::converter::clear_prepare_cache();
+
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        writer.start_file("[Content_Types].xml", opts).unwrap();
+        std::io::Write::write_all(&mut writer, b"<Types/>").unwrap();
+        writer.start_file("word/document.xml", opts).unwrap();
+        std::io::Write::write_all(
+            &mut writer,
+            br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>shared-current</w:t></w:r></w:p></w:body></w:document>"#,
+        )
+        .unwrap();
+        let docx_bytes = writer.finish().unwrap().into_inner();
+        let shared_path = temp.path().join("current-shared.docx");
+        tokio::fs::write(&shared_path, &docx_bytes).await.unwrap();
+
+        let grant_w1 = state
+            .files
+            .access
+            .grant_existing(
+                "win-1",
+                &shared_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+        let grant_w2 = state
+            .files
+            .access
+            .grant_existing(
+                "win-2",
+                &shared_path,
+                true,
+                crate::files::access::GrantSource::Dialog,
+            )
+            .unwrap();
+
+        assert!(state.set_window_current_file_with_seq("win-1", Some(grant_w1.clone()), Some(1)));
+        assert!(state.set_window_current_file_with_seq("win-2", Some(grant_w2), Some(2)));
+
+        crate::documents::converter::seed_word_cache(&shared_path, &docx_bytes).await;
+        state
+            .document_index
+            .build_or_load(
+                &state.files.access,
+                "win-1",
+                &grant_w1.path,
+                &grant_w1.grant_id,
+                crate::documents::index::DocumentFormat::Word,
+                |_, version| async move {
+                    Ok(crate::documents::index::DocumentIndex::new(
+                        version,
+                        crate::documents::index::DocumentFormat::Word,
+                        vec![crate::documents::index::IndexedNode {
+                            node_key: "w:h1:0".to_owned(),
+                            title: "Overview".to_owned(),
+                            text: "shared-current".to_owned(),
+                            locator: crate::documents::index::NodeLocator::Word {
+                                node_id: Some("node-1".to_owned()),
+                                heading_path: vec!["Overview".to_owned()],
+                                block_kind: crate::documents::index::WordBlockKind::Paragraph,
+                                occurrence: 0,
+                                context_hash: "ctx-1".to_owned(),
+                                fallback_block_index: 0,
+                            },
+                        }],
+                    ))
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(crate::documents::converter::prepare_cache_contains_path(
+            &shared_path
+        ));
+        assert_eq!(state.document_index.stats().memory_entries, 1);
+
+        // Clearing win-1 keeps both PrepareCache and DocumentIndex alive because win-2 still holds the file.
+        assert!(state.set_window_current_file_with_seq("win-1", None, Some(2)));
+        assert!(crate::documents::converter::prepare_cache_contains_path(
+            &shared_path
+        ));
+        assert_eq!(state.document_index.stats().memory_entries, 1);
+
+        // Stale seq on win-2 must be ignored without evicting caches.
+        assert!(!state.set_window_current_file_with_seq("win-2", None, Some(1)));
+        assert!(crate::documents::converter::prepare_cache_contains_path(
+            &shared_path
+        ));
+        assert_eq!(state.document_index.stats().memory_entries, 1);
+
+        // Valid seq on win-2 evicts both PrepareCache and DocumentIndex memory entries.
+        assert!(state.set_window_current_file_with_seq("win-2", None, Some(3)));
+        assert!(!crate::documents::converter::prepare_cache_contains_path(
+            &shared_path
+        ));
+        assert_eq!(crate::documents::converter::prepare_cache_stats(), (0, 0));
+        assert_eq!(state.document_index.stats().memory_entries, 0);
+        assert_eq!(state.document_index.stats().memory_bytes, 0);
     }
 }
