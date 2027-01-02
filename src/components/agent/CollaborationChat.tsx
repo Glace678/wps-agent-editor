@@ -34,6 +34,7 @@ import {
 } from '@/lib/collaboration-transcript'
 import { modelDisplayName, type AgentIdentity } from '@/lib/agent-model'
 import { computeSessionCacheMetrics, SESSION_CACHE_TONE_CLASS } from '@/lib/agent-session-cache'
+import type { AgentRunMode } from '@/lib/agent-turn-settlement'
 import type {
   AgentCollaborationEvent,
   AgentConfig,
@@ -73,6 +74,100 @@ export function estimateTranscriptItemHeight(item: TranscriptItem): number {
         (item.clusterHead ? 48 : 32) + Math.ceil(Math.max(1, item.text.length) / 38) * 18,
       )
   }
+}
+
+const HEAD_FINGERPRINT_TEXT_LIMIT = 64
+
+function describeTranscriptHeadItem(item: TranscriptItem): string {
+  switch (item.kind) {
+    case 'task':
+      return `task:${item.text.length}:${item.text.slice(0, HEAD_FINGERPRINT_TEXT_LIMIT)}`
+    case 'system': {
+      const detail =
+        item.params.count
+        ?? item.params.agent
+        ?? item.params.detail
+        ?? item.params.error
+        ?? ''
+      return `system:${item.messageKey}:${detail}`
+    }
+    case 'delegation':
+      return `delegation:${item.from.agentId}->${item.to.agentId}:${item.text.slice(0, HEAD_FINGERPRINT_TEXT_LIMIT)}`
+    case 'typing':
+      return `typing:${item.agent.agentId}`
+    case 'speech':
+      return `speech:${item.agent.agentId}:${item.text.slice(0, HEAD_FINGERPRINT_TEXT_LIMIT)}`
+  }
+}
+
+/**
+ * Computes a stable fingerprint for the head of the collaboration transcript.
+ *
+ * `createCollaborationTranscriptBuilder` resets its sequential key counter to
+ * `item-0` on every full rebuild (such as event truncation or switching to a
+ * new run), so tracking `items[0].key` alone never detects head shifts.
+ * Normal tail appends leave this fingerprint unchanged so measured row heights
+ * remain cached, while truncation or a new collaboration run changes it
+ * immediately so stale measurements are evicted.
+ */
+export function computeTranscriptHeadFingerprint(
+  items: readonly TranscriptItem[],
+  events: readonly AgentCollaborationEvent[],
+): string | undefined {
+  if (items.length === 0) {
+    return undefined
+  }
+  const firstItem = items[0]!
+  const firstEvent = events[0]
+  const secondEvent = events[1]
+  const secondItem = items[1]
+
+  let truncationMarker = ''
+  if (firstEvent?.type === 'events-truncated') {
+    truncationMarker = firstEvent.content ?? 'truncated'
+  } else if (secondEvent?.type === 'events-truncated') {
+    truncationMarker = secondEvent.content ?? 'truncated'
+  } else if (secondItem?.kind === 'system' && secondItem.messageKey === 'eventsTruncated') {
+    truncationMarker = secondItem.params.count ?? 'truncated'
+  }
+
+  return [
+    firstItem.key,
+    describeTranscriptHeadItem(firstItem),
+    firstEvent?.runId ?? '',
+    firstEvent?.type ?? '',
+    firstEvent?.timestamp !== undefined ? String(firstEvent.timestamp) : '',
+    firstEvent?.agentId ?? firstEvent?.fromAgentId ?? '',
+    firstEvent?.operationId ?? '',
+    truncationMarker,
+  ].join('|')
+}
+
+/**
+ * Resolves the active collaboration run ID for matching document proposals.
+ *
+ * Prefers the latest `runId` present in `events` (including after a run has
+ * finished), and falls back to the store's `activeRunId` during the initial
+ * frame of a collaboration run before the first event is flushed. Single-agent
+ * runs are explicitly excluded from the fallback so they cannot leak into the
+ * collaboration view.
+ */
+export function resolveActiveCollaborationRunId(
+  events: readonly AgentCollaborationEvent[],
+  storeActiveRunId: string | null,
+  storeActiveRunMode: AgentRunMode | null,
+  isRunning: boolean,
+): string | undefined {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const runId = events[i]?.runId
+    if (runId) {
+      return runId
+    }
+  }
+  if (isRunning && storeActiveRunId && storeActiveRunMode === 'collaboration') {
+    return storeActiveRunId
+  }
+  return undefined
 }
 
 export function computeTranscriptWindow(
@@ -395,7 +490,7 @@ export function CollaborationChat({
   const measuredHeightsRef = useRef<Map<string, number>>(new Map())
   const rowElementsRef = useRef<Map<string, HTMLDivElement>>(new Map())
   const rowResizeObserverRef = useRef<ResizeObserver | null>(null)
-  const firstItemKeyRef = useRef<string | undefined>(undefined)
+  const firstItemFingerprintRef = useRef<string | undefined>(undefined)
   const itemsLengthRef = useRef(0)
 
   const [scrollMetrics, setScrollMetrics] = useState({
@@ -437,11 +532,12 @@ export function CollaborationChat({
   )
   itemsLengthRef.current = items.length
 
-  // Reset cached measurements and re-pin when a fresh run starts.
-  const firstItemKey = items[0]?.key
+  // Reset cached measurements and re-pin when the transcript head changes
+  // (empty list, truncation rebuild, or fresh collaboration run).
+  const firstItemFingerprint = computeTranscriptHeadFingerprint(items, events)
   const isAboveWindowThreshold = items.length > COLLABORATION_WINDOW_THRESHOLD
-  if (items.length === 0 || firstItemKey !== firstItemKeyRef.current) {
-    firstItemKeyRef.current = firstItemKey
+  if (items.length === 0 || firstItemFingerprint !== firstItemFingerprintRef.current) {
+    firstItemFingerprintRef.current = firstItemFingerprint
     measuredHeightsRef.current.clear()
     pinnedToBottomRef.current = true
     lastScrollTopRef.current = 0
@@ -450,12 +546,12 @@ export function CollaborationChat({
   const editPolicy = useAgentStore((s) => s.editPolicy)
   const setEditPolicy = useAgentStore((s) => s.setEditPolicy)
   const documentProposals = useAgentStore((s) => s.documentProposals)
-  const activeCollabRunId = useMemo(() => {
-    for (let i = events.length - 1; i >= 0; i -= 1) {
-      if (events[i]?.runId) return events[i]!.runId
-    }
-    return undefined
-  }, [events])
+  const storeActiveRunId = useAgentStore((s) => s.activeRunId)
+  const storeActiveRunMode = useAgentStore((s) => s.activeRunMode)
+  const activeCollabRunId = useMemo(
+    () => resolveActiveCollaborationRunId(events, storeActiveRunId, storeActiveRunMode, isRunning),
+    [events, storeActiveRunId, storeActiveRunMode, isRunning],
+  )
   const visibleProposals = useMemo(
     () => (activeCollabRunId
       ? documentProposals.filter((proposal) => proposal.runId === activeCollabRunId)
@@ -713,7 +809,7 @@ export function CollaborationChat({
       pinnedToBottom: true,
       heightVersion: prev.heightVersion + 1,
     }))
-  }, [firstItemKey])
+  }, [firstItemFingerprint])
 
   useEffect(() => {
     scheduleScrollToBottom()
