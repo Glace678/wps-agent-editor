@@ -544,6 +544,8 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('function recalcAffectedFormulasAfterRowCol(ctx, affectedFormulas)')
       && content.includes('var MAX_INSERT_ROWS = 1048576;')
       && content.includes('var MAX_INSERT_COLS = 16384;')
+      && content.includes('var MAX_EXPAND_ROWS = 1048576;')
+      && content.includes('var MAX_EXPAND_COLS = 16384;')
       && content.includes('ctx.luckysheet_filter_save = newFilterObj.filter_select;')
       && content.includes('ctx.filter = newFilterObj.filter || {};')
       && content.includes('function isVolatileFormula(formulaStr)')
