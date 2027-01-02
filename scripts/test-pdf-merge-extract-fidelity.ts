@@ -21,6 +21,7 @@ import type {
   PdfNormalizedRect,
   PdfTextAnnotationRecord,
 } from '../src/lightweight-office/pdf/mupdf-protocol'
+import { pageBounds } from '../src/lightweight-office/pdf/mupdf-geometry'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
 import { destroyObject, withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
 import { MAX_SAVE_BYTES, parseWaePayload, WAE_NAME_PATTERN } from '../src/lightweight-office/pdf/worker/wae-limits'
@@ -1348,10 +1349,290 @@ function testMergeEncryptionAndPermissionGates(): void {
   }
 }
 
+function buildCustomPagesTreePdf(options: {
+  label: string
+  rootMediaBox?: [number, number, number, number]
+  rootCropBox?: [number, number, number, number]
+  rootRotate?: number
+  pageMediaBox?: [number, number, number, number]
+  pageCropBox?: [number, number, number, number]
+  pageRotate?: number
+}): ArrayBuffer {
+  return withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const font = own(doc.addSimpleFont(own(new mupdf.Font('Helvetica'))))
+    const makeRect = (rect: [number, number, number, number]) => {
+      const arr = own(doc.newArray())
+      for (const value of rect) {
+        arr.push(own(doc.newReal(value)))
+      }
+      return arr
+    }
+
+    const rootPages = own(doc.addObject(own(doc.newDictionary())))
+    const page0 = own(doc.addObject(own(doc.newDictionary())))
+    const stream = own(
+      doc.addStream(`BT /F1 14 Tf 60 200 Td (${options.label}) Tj ET`, own(doc.newDictionary())),
+    )
+
+    const resources = own(doc.newDictionary())
+    const fonts = own(doc.newDictionary())
+    fonts.put('F1', font)
+    resources.put('Font', fonts)
+
+    page0.put('Type', own(doc.newName('Page')))
+    page0.put('Parent', rootPages)
+    page0.put('Resources', resources)
+    page0.put('Contents', stream)
+    if (options.pageMediaBox) {
+      page0.put('MediaBox', makeRect(options.pageMediaBox))
+    }
+    if (options.pageCropBox) {
+      page0.put('CropBox', makeRect(options.pageCropBox))
+    }
+    if (options.pageRotate !== undefined) {
+      page0.put('Rotate', own(doc.newInteger(options.pageRotate)))
+    }
+
+    const kids = own(doc.newArray())
+    kids.push(page0)
+    rootPages.put('Type', own(doc.newName('Pages')))
+    rootPages.put('Kids', kids)
+    rootPages.put('Count', own(doc.newInteger(1)))
+    if (options.rootMediaBox) {
+      rootPages.put('MediaBox', makeRect(options.rootMediaBox))
+    }
+    if (options.rootCropBox) {
+      rootPages.put('CropBox', makeRect(options.rootCropBox))
+    }
+    if (options.rootRotate !== undefined) {
+      rootPages.put('Rotate', own(doc.newInteger(options.rootRotate)))
+    }
+
+    const catalog = own(doc.addObject(own(doc.newDictionary())))
+    catalog.put('Type', own(doc.newName('Catalog')))
+    catalog.put('Pages', rootPages)
+    own(doc.getTrailer()).put('Root', catalog)
+
+    const buf = own(doc.saveToBuffer(''))
+    return Uint8Array.from(buf.asUint8Array()).buffer
+  })
+}
+
+function readPageDimensionsAndRotate(
+  doc: InstanceType<typeof mupdf.PDFDocument>,
+  pageIndex: number,
+): { width: number; height: number; rotate: number; directRotate: number | null; text: string } {
+  return withPdfHandles((own) => {
+    const page = own(doc.loadPage(pageIndex))
+    const bounds = pageBounds(page)
+    const pageObj = own(doc.findPage(pageIndex))
+    const inheritableRotateObj = own(pageObj.getInheritable('Rotate'))
+    const rotate = inheritableRotateObj.isNumber() ? inheritableRotateObj.asNumber() : 0
+    const directRotateObj = own(pageObj.get('Rotate'))
+    const directRotate = directRotateObj.isNumber() ? directRotateObj.asNumber() : null
+    const text = own(page.toStructuredText('')).asText().trim()
+    return {
+      width: bounds[2] - bounds[0],
+      height: bounds[3] - bounds[1],
+      rotate,
+      directRotate,
+      text,
+    }
+  })
+}
+
+function testMergeCrossDocInheritedPageAttributes(): void {
+  // Standard portrait A4 source page with explicit MediaBox only (no /Rotate, no /CropBox).
+  const standardA4Bytes = buildCustomPagesTreePdf({
+    label: 'SOURCE_STANDARD_A4',
+    pageMediaBox: [0, 0, 595, 842],
+  })
+
+  // Sanity check that the source page really has no direct /Rotate or /CropBox.
+  withPdfHandles((own) => {
+    const srcProbe = own(new mupdf.PDFDocument(new Uint8Array(standardA4Bytes)))
+    const p0 = own(srcProbe.findPage(0))
+    assert.equal(own(p0.get('Rotate')).isNull(), true, 'source A4 page must omit direct /Rotate')
+    assert.equal(own(p0.get('CropBox')).isNull(), true, 'source A4 page must omit direct /CropBox')
+    const geom = readPageDimensionsAndRotate(srcProbe, 0)
+    assert.equal(geom.width, 595)
+    assert.equal(geom.height, 842)
+    assert.equal(geom.rotate, 0)
+  })
+
+  // 1. Host root /Pages carries both /Rotate 90 and /CropBox [50, 50, 450, 650].
+  {
+    const hostBytes = buildCustomPagesTreePdf({
+      label: 'HOST_ROT90_CROP',
+      rootMediaBox: [0, 0, 595, 842],
+      rootCropBox: [50, 50, 450, 650],
+      rootRotate: 90,
+    })
+    const hostState = openState(hostBytes, 'merge-host-rot90-crop')
+    try {
+      withOperation(hostState, 'Merge A4 into Rotate 90 + CropBox host', () => {
+        mergePdf(hostState, standardA4Bytes)
+      })
+      const saved = saveDocument(hostState)
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(saved.data)))
+        assert.equal(reopened.countPages(), 2)
+        const hostPage = readPageDimensionsAndRotate(reopened, 0)
+        assert.equal(hostPage.width, 600, 'host page 0 must keep rotated cropped width')
+        assert.equal(hostPage.height, 400, 'host page 0 must keep rotated cropped height')
+        assert.equal(hostPage.rotate, 90, 'host page 0 must keep rotate 90')
+
+        const mergedPage = readPageDimensionsAndRotate(reopened, 1)
+        assert.equal(mergedPage.width, 595, 'merged A4 page must stay 595pt wide')
+        assert.equal(mergedPage.height, 842, 'merged A4 page must stay 842pt tall')
+        assert.equal(mergedPage.rotate, 0, 'merged A4 page must not inherit host /Rotate 90')
+        assert.equal(mergedPage.directRotate, 0, 'merged A4 page must materialize direct /Rotate 0')
+        assert.ok(mergedPage.text.includes('SOURCE_STANDARD_A4'))
+      })
+    } finally {
+      destroyState(hostState)
+    }
+  }
+
+  // 2. Host root /Pages carries only /Rotate 180.
+  {
+    const hostBytes = buildCustomPagesTreePdf({
+      label: 'HOST_ROT180_ONLY',
+      rootMediaBox: [0, 0, 595, 842],
+      rootRotate: 180,
+    })
+    const hostState = openState(hostBytes, 'merge-host-rot180')
+    try {
+      withOperation(hostState, 'Merge A4 into Rotate 180 host', () => {
+        mergePdf(hostState, standardA4Bytes)
+      })
+      const saved = saveDocument(hostState)
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(saved.data)))
+        assert.equal(reopened.countPages(), 2)
+        const hostPage = readPageDimensionsAndRotate(reopened, 0)
+        assert.equal(hostPage.rotate, 180, 'host page 0 must keep rotate 180')
+
+        const mergedPage = readPageDimensionsAndRotate(reopened, 1)
+        assert.equal(mergedPage.width, 595, 'merged A4 page must stay 595pt wide')
+        assert.equal(mergedPage.height, 842, 'merged A4 page must stay 842pt tall')
+        assert.equal(mergedPage.rotate, 0, 'merged A4 page must not inherit host /Rotate 180')
+        assert.equal(mergedPage.directRotate, 0, 'merged A4 page must materialize direct /Rotate 0')
+        assert.ok(mergedPage.text.includes('SOURCE_STANDARD_A4'))
+      })
+    } finally {
+      destroyState(hostState)
+    }
+  }
+
+  // 3. Host root /Pages carries only /CropBox [50, 50, 300, 400].
+  {
+    const hostBytes = buildCustomPagesTreePdf({
+      label: 'HOST_CROP_ONLY',
+      rootMediaBox: [0, 0, 595, 842],
+      rootCropBox: [50, 50, 300, 400],
+    })
+    const hostState = openState(hostBytes, 'merge-host-crop-only')
+    try {
+      withOperation(hostState, 'Merge A4 into CropBox-only host', () => {
+        mergePdf(hostState, standardA4Bytes)
+      })
+      const saved = saveDocument(hostState)
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(saved.data)))
+        assert.equal(reopened.countPages(), 2)
+        const hostPage = readPageDimensionsAndRotate(reopened, 0)
+        assert.equal(hostPage.width, 250, 'host page 0 must keep cropped width 250')
+        assert.equal(hostPage.height, 350, 'host page 0 must keep cropped height 350')
+        assert.equal(hostPage.rotate, 0)
+
+        const mergedPage = readPageDimensionsAndRotate(reopened, 1)
+        assert.equal(mergedPage.width, 595, 'merged A4 page must not inherit host /CropBox width')
+        assert.equal(mergedPage.height, 842, 'merged A4 page must not inherit host /CropBox height')
+        assert.equal(mergedPage.rotate, 0)
+        assert.ok(mergedPage.text.includes('SOURCE_STANDARD_A4'))
+      })
+    } finally {
+      destroyState(hostState)
+    }
+  }
+
+  // 4. Reverse case: source page inherits /MediaBox, /CropBox, and /Rotate 90 from source /Pages
+  //    and is merged into a normal host (no /Rotate or /CropBox on host /Pages).
+  {
+    const inheritedSourceBytes = buildCustomPagesTreePdf({
+      label: 'SOURCE_INHERITED_ROT90',
+      rootMediaBox: [0, 0, 595, 842],
+      rootCropBox: [50, 50, 450, 650],
+      rootRotate: 90,
+    })
+    const normalHostBytes = buildCustomPagesTreePdf({
+      label: 'NORMAL_HOST',
+      pageMediaBox: [0, 0, 595, 842],
+    })
+    const hostState = openState(normalHostBytes, 'merge-normal-host-inherited-source')
+    try {
+      withOperation(hostState, 'Merge source with inherited Rotate 90 into normal host', () => {
+        mergePdf(hostState, inheritedSourceBytes)
+      })
+      const saved = saveDocument(hostState)
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(saved.data)))
+        assert.equal(reopened.countPages(), 2)
+        const hostPage = readPageDimensionsAndRotate(reopened, 0)
+        assert.equal(hostPage.width, 595)
+        assert.equal(hostPage.height, 842)
+        assert.equal(hostPage.rotate, 0)
+
+        const mergedPage = readPageDimensionsAndRotate(reopened, 1)
+        assert.equal(mergedPage.width, 600, 'merged page must preserve source inherited rotated/cropped width')
+        assert.equal(mergedPage.height, 400, 'merged page must preserve source inherited rotated/cropped height')
+        assert.equal(mergedPage.rotate, 90, 'merged page must preserve source inherited /Rotate 90')
+        assert.equal(mergedPage.directRotate, 90, 'merged page must materialize direct /Rotate 90')
+        assert.ok(mergedPage.text.includes('SOURCE_INHERITED_ROT90'))
+      })
+    } finally {
+      destroyState(hostState)
+    }
+  }
+
+  // 5. Edge case: source page with negative /Rotate (-90) preserves integer value verbatim.
+  {
+    const negativeRotateSourceBytes = buildCustomPagesTreePdf({
+      label: 'SOURCE_NEG_ROT90',
+      rootMediaBox: [0, 0, 595, 842],
+      rootRotate: -90,
+    })
+    const normalHostBytes = buildCustomPagesTreePdf({
+      label: 'NORMAL_HOST_NEG',
+      pageMediaBox: [0, 0, 595, 842],
+    })
+    const hostState = openState(normalHostBytes, 'merge-neg-rotate-source')
+    try {
+      withOperation(hostState, 'Merge negative-rotate source into normal host', () => {
+        mergePdf(hostState, negativeRotateSourceBytes)
+      })
+      const saved = saveDocument(hostState)
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(saved.data)))
+        assert.equal(reopened.countPages(), 2)
+        const mergedPage = readPageDimensionsAndRotate(reopened, 1)
+        assert.equal(mergedPage.directRotate, -90, 'merged page must preserve negative /Rotate integer verbatim')
+        assert.equal(mergedPage.width, 842)
+        assert.equal(mergedPage.height, 595)
+      })
+    } finally {
+      destroyState(hostState)
+    }
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   testMergeFidelityAndUndoRedo()
   testMergeEncryptionAndPermissionGates()
+  testMergeCrossDocInheritedPageAttributes()
   testSelfMergeUuidDeduplication()
   testUnencryptedExtractPagesFidelity()
   testEncryptedExtractPagesFidelity()

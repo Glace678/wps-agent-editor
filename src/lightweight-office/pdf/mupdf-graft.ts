@@ -485,8 +485,76 @@ function rebuildAcroFormWithGraftMap(
   })
 }
 
+function readPdfRect(
+  obj: InstanceType<typeof mupdf.PDFObject>,
+  own: <V extends { destroy(): void }>(handle: V) => V,
+): [number, number, number, number] | null {
+  if (!obj.isArray() || obj.length !== 4) {
+    return null
+  }
+  const values: [number, number, number, number] = [0, 0, 0, 0]
+  for (let i = 0; i < 4; i += 1) {
+    const item = own(obj.get(i))
+    if (!item.isNumber()) {
+      return null
+    }
+    const num = item.asNumber()
+    if (!Number.isFinite(num)) {
+      return null
+    }
+    values[i] = num
+  }
+  return values
+}
+
+function createPdfRectArray(
+  destDoc: InstanceType<typeof mupdf.PDFDocument>,
+  own: <V extends { destroy(): void }>(handle: V) => V,
+  rect: readonly [number, number, number, number],
+): InstanceType<typeof mupdf.PDFObject> {
+  const arr = own(destDoc.newArray())
+  for (const value of rect) {
+    arr.push(own(destDoc.newReal(value)))
+  }
+  return arr
+}
+
+/**
+ * Materialize the source page's effective `/MediaBox`, `/CropBox`, and `/Rotate`
+ * onto the grafted destination page dictionary using destination-owned objects so
+ * the grafted page never silently inherits attributes from the destination `/Pages` tree.
+ */
+function materializeGraftedPageAttributes(
+  destDoc: InstanceType<typeof mupdf.PDFDocument>,
+  sourceDoc: InstanceType<typeof mupdf.PDFDocument>,
+  sourcePageIndex: number,
+  destPageIndex: number,
+): void {
+  withPdfHandles((own) => {
+    const srcPageObj = own(sourceDoc.findPage(sourcePageIndex))
+    const destPageObj = own(destDoc.findPage(destPageIndex))
+
+    const srcMediaBox = readPdfRect(own(srcPageObj.getInheritable('MediaBox')), own)
+    if (srcMediaBox !== null) {
+      destPageObj.put('MediaBox', createPdfRectArray(destDoc, own, srcMediaBox))
+    }
+
+    const srcCropBox = readPdfRect(own(srcPageObj.getInheritable('CropBox')), own)
+    const effectiveCropBox = srcCropBox ?? srcMediaBox
+    if (effectiveCropBox !== null) {
+      destPageObj.put('CropBox', createPdfRectArray(destDoc, own, effectiveCropBox))
+    }
+
+    const srcRotateObj = own(srcPageObj.getInheritable('Rotate'))
+    const rawRotation = srcRotateObj.isNumber() ? srcRotateObj.asNumber() : 0
+    const rotation = Number.isFinite(rawRotation) ? Math.trunc(rawRotation) : 0
+    destPageObj.put('Rotate', own(destDoc.newInteger(rotation)))
+  })
+}
+
 /**
  * Graft pages from `sourceDoc` into `destDoc` using a single shared `PDFGraftMap`,
+ * materializing each source page's effective `/MediaBox`, `/CropBox`, and `/Rotate`,
  * copying each source page's `/Annots` entries with remapped `/P` references,
  * rebuilding a filtered `/AcroForm` field tree for copied widgets, and
  * optional WAE UUID deduplication.
@@ -507,6 +575,12 @@ export function graftPagesWithAnnotations({
       const resolvedDestIndex = destPageIndex < 0
         ? destDoc.countPages() - 1
         : destPageIndex
+      materializeGraftedPageAttributes(
+        destDoc,
+        sourceDoc,
+        sourcePageIndex,
+        resolvedDestIndex,
+      )
       copyPageAnnotationsWithGraftMap(
         destDoc,
         sourceDoc,
