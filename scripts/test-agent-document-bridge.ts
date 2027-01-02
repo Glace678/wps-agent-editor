@@ -9490,6 +9490,255 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyConfirmGateShortCircuitAndWordPreviewErrors(): Promise<void> {
+  // 1. Confirm mode short-circuits when preview.canApply === false (MATCH_NOT_FOUND)
+  {
+    const emittedEvents: Array<{ type: string; phase?: string }> = []
+    const upsertedProposals: Array<{ operationId: string; status: string; policy: string; error?: string }> = []
+    const sentResults = new Map<string, unknown>()
+    let waitCalls = 0
+    let executeCalls = 0
+
+    const handler = createAgentCommandHandler({
+      execute: async () => {
+        executeCalls += 1
+        return { success: true, changed: true }
+      },
+      sendDocumentResult: async (requestId, result) => {
+        sentResults.set(requestId, result)
+      },
+      getEditPolicy: () => 'confirm',
+      preview: async (cmd) => ({
+        action: cmd.action,
+        engine: 'text',
+        filePath: '/mock/short-circuit.txt',
+        locationLabel: '',
+        summary: 'MATCH_NOT_FOUND',
+        hunks: [],
+        baseRevision: 0,
+        canApply: false,
+        error: 'MATCH_NOT_FOUND',
+      }),
+      onProposalUpsert: (proposal) => {
+        upsertedProposals.push({
+          operationId: proposal.operationId,
+          status: proposal.status,
+          policy: proposal.policy,
+          error: proposal.error,
+        })
+      },
+      waitForProposalDecision: async () => {
+        waitCalls += 1
+        return 'rejected'
+      },
+      emitDocumentEvent: (type, _cmd, extra) => {
+        emittedEvents.push({ type, phase: extra?.phase })
+      },
+      getDocumentRevision: () => 0,
+      getDocumentGeneration: () => 1,
+      getCurrentFilePath: () => '/mock/short-circuit.txt',
+      isTargetSelected: () => true,
+      isRunCancelled: () => false,
+      isOperationCancelled: () => false,
+    })
+
+    await handler({
+      requestId: 'req-sc-1',
+      command: {
+        action: 'replaceText',
+        search: 'missing-needle',
+        replace: 'replacement',
+        runId: 'run-sc-1',
+        operationId: 'op-sc-1',
+      },
+    })
+
+    assert.equal(waitCalls, 0, 'waitForProposalDecision must not be called when preview.canApply === false')
+    assert.equal(executeCalls, 0, 'execute must not be called when preview.canApply === false')
+    assert.equal(
+      emittedEvents.filter((e) => e.type === 'approval-required' || e.type === 'run-paused').length,
+      0,
+      'approval-required and run-paused must not be emitted when short-circuiting',
+    )
+    assert.equal(upsertedProposals.length, 1)
+    assert.deepEqual(upsertedProposals[0], {
+      operationId: 'op-sc-1',
+      status: 'failed',
+      policy: 'confirm',
+      error: 'MATCH_NOT_FOUND',
+    })
+    const result = sentResults.get('req-sc-1') as Record<string, unknown>
+    assert.equal(result.rejectedByUser, undefined, 'short-circuited failure must not set rejectedByUser')
+    assert.deepEqual(result, {
+      success: false,
+      changed: false,
+      operationId: 'op-sc-1',
+      error: 'MATCH_NOT_FOUND',
+    })
+  }
+
+  // 2. Confirm mode short-circuit fallback error when preview.error is empty/omitted
+  {
+    const upsertedProposals: Array<{ status: string; error?: string }> = []
+    const sentResults = new Map<string, unknown>()
+    let waitCalls = 0
+    const handler = createAgentCommandHandler({
+      execute: async () => ({ success: true, changed: true }),
+      sendDocumentResult: async (requestId, result) => { sentResults.set(requestId, result) },
+      getEditPolicy: () => 'confirm',
+      preview: async (cmd) => ({
+        action: cmd.action,
+        engine: 'text',
+        filePath: '/mock/short-circuit-fallback.txt',
+        locationLabel: '',
+        summary: '   ',
+        hunks: [],
+        baseRevision: 0,
+        canApply: false,
+      }),
+      onProposalUpsert: (proposal) => {
+        upsertedProposals.push({ status: proposal.status, error: proposal.error })
+      },
+      waitForProposalDecision: async () => {
+        waitCalls += 1
+        return 'rejected'
+      },
+      getDocumentRevision: () => 0,
+      getDocumentGeneration: () => 1,
+      getCurrentFilePath: () => '/mock/short-circuit-fallback.txt',
+      isTargetSelected: () => true,
+      isRunCancelled: () => false,
+      isOperationCancelled: () => false,
+    })
+
+    await handler({
+      requestId: 'req-sc-fallback',
+      command: {
+        action: 'replaceText',
+        search: 'missing',
+        replace: 'x',
+        runId: 'run-sc-2',
+        operationId: 'op-sc-fallback',
+      },
+    })
+
+    assert.equal(waitCalls, 0)
+    assert.deepEqual(upsertedProposals, [{ status: 'failed', error: 'PREVIEW_CANNOT_APPLY' }])
+    assert.deepEqual(sentResults.get('req-sc-fallback'), {
+      success: false,
+      changed: false,
+      operationId: 'op-sc-fallback',
+      error: 'PREVIEW_CANNOT_APPLY',
+    })
+  }
+
+  // 3. Confirm mode normal reject regression: canApply === true still pauses and returns rejectedByUser: true
+  {
+    const emittedEvents: Array<{ type: string; phase?: string }> = []
+    const statuses: string[] = []
+    const sentResults = new Map<string, unknown>()
+    const pendingResolvers: Array<(decision: 'approved' | 'rejected' | 'cancelled' | 'stale') => void> = []
+
+    const handler = createAgentCommandHandler({
+      execute: async () => ({ success: true, changed: true }),
+      sendDocumentResult: async (requestId, result) => { sentResults.set(requestId, result) },
+      getEditPolicy: () => 'confirm',
+      preview: async (cmd) => ({
+        action: cmd.action,
+        engine: 'text',
+        filePath: '/mock/normal-reject.txt',
+        locationLabel: 'L1:1',
+        summary: 'Replace "Alpha" -> "Beta"',
+        hunks: [{ label: 'L1:1', before: 'Alpha', after: 'Beta' }],
+        baseRevision: 0,
+        canApply: true,
+      }),
+      onProposalUpsert: (proposal) => { statuses.push(proposal.status) },
+      onProposalStatusChange: (_id, status) => { statuses.push(status) },
+      waitForProposalDecision: () => new Promise((resolve) => { pendingResolvers.push(resolve) }),
+      emitDocumentEvent: (type, _cmd, extra) => { emittedEvents.push({ type, phase: extra?.phase }) },
+      getDocumentRevision: () => 0,
+      getDocumentGeneration: () => 1,
+      getCurrentFilePath: () => '/mock/normal-reject.txt',
+      isTargetSelected: () => true,
+      isRunCancelled: () => false,
+      isOperationCancelled: () => false,
+    })
+
+    const promise = handler({
+      requestId: 'req-normal-reject',
+      command: {
+        action: 'replaceText',
+        search: 'Alpha',
+        replace: 'Beta',
+        runId: 'run-normal-reject',
+        operationId: 'op-normal-reject',
+      },
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    assert.ok(emittedEvents.some((e) => e.type === 'approval-required'))
+    assert.ok(emittedEvents.some((e) => e.type === 'run-paused' && e.phase === 'paused'))
+    assert.equal(pendingResolvers.length, 1, 'waitForProposalDecision must be called for canApply === true')
+    pendingResolvers[0]!('rejected')
+    await promise
+
+    assert.deepEqual(statuses, ['pending', 'rejected'])
+    assert.ok(emittedEvents.some((e) => e.type === 'run-paused' && e.phase === 'resumed'))
+    assert.deepEqual(sentResults.get('req-normal-reject'), {
+      success: false,
+      changed: false,
+      rejectedByUser: true,
+      operationId: 'op-normal-reject',
+    })
+  }
+
+  // 4. Word preview error population for non-matching replaceText and invalid blockIndex deleteBlock
+  {
+    const paraNode = {
+      type: { name: 'paragraph' },
+      isTextblock: true,
+      nodeSize: 13,
+      childCount: 1,
+      forEach(fn: (child: any, offset: number, idx: number) => void) {
+        fn({ isText: true, text: 'Hello World', nodeSize: 11 }, 0, 0)
+      },
+    }
+    const doc = {
+      childCount: 1,
+      content: { size: 13 },
+      textContent: 'Hello World',
+      forEach(fn: (child: any, offset: number, idx: number) => void) {
+        fn(paraNode, 0, 0)
+      },
+    }
+    const activeEditor = {
+      state: { doc },
+      view: { dispatch() {} },
+    }
+    documentBridge.clear()
+    documentBridge.setWord({ activeEditor } as never, '/mock/word-preview-errors.docx')
+
+    const replacePreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'NonExistentPhrase',
+      replace: 'Updated',
+    })
+    assert.equal(replacePreview.canApply, false, 'Word replaceText miss must set canApply: false')
+    assert.equal(typeof replacePreview.error, 'string')
+    assert.equal(replacePreview.error, 'MATCH_NOT_FOUND')
+
+    const deletePreview = await documentBridge.preview({
+      action: 'deleteBlock',
+      blockIndex: 99,
+    })
+    assert.equal(deletePreview.canApply, false, 'Word deleteBlock invalid blockIndex must set canApply: false')
+    assert.equal(typeof deletePreview.error, 'string')
+    assert.ok((deletePreview.error ?? '').length > 0, 'Word deleteBlock invalid blockIndex must populate error')
+
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9775,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyConfirmGateShortCircuitAndWordPreviewErrors()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

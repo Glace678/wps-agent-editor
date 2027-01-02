@@ -395,6 +395,7 @@ function previewWordCommand(
       summary: `Replace "${clipSnippet(search, 30)}"`,
       hunks: [{ label: command.blockIndex ? `Block #${command.blockIndex}` : undefined, before: clipSnippet(search), after: clipSnippet(replace), target }],
       target,
+      ...(!canApply ? { error: 'MATCH_NOT_FOUND' } : {}),
     }
   }
 
@@ -463,6 +464,9 @@ function previewWordCommand(
     if (canApply && virtualWord) {
       virtualWord.value = step.nextState
     }
+    const error = !canApply
+      ? (idx !== undefined ? `Block #${idx} not found` : 'BLOCK_NOT_FOUND')
+      : undefined
     return {
       ...base,
       canApply,
@@ -470,6 +474,7 @@ function previewWordCommand(
       summary: `Delete ${label}`,
       hunks: [{ label, before: clipSnippet(block?.text ?? ''), after: '', target }],
       target,
+      ...(error ? { error } : {}),
     }
   }
 
