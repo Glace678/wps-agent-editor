@@ -9490,9 +9490,293 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyWordTableMergedCellsAndInlineObstacles(): Promise<void> {
+  interface MockTextNode {
+    isText: true
+    text: string
+    marks: Array<{ type: string }>
+    nodeSize: number
+  }
+  interface MockAtomNode {
+    type: { name: string; spec?: { atom?: boolean } }
+    isAtom: true
+    isLeaf: true
+    childCount: 0
+    nodeSize: number
+    attrs?: Record<string, unknown>
+  }
+  interface MockBlockNode {
+    type: { name: string }
+    attrs?: Record<string, unknown>
+    isTextblock?: boolean
+    children: any[]
+    childCount: number
+    nodeSize: number
+    forEach: (fn: (child: any, offset: number, idx: number) => void) => void
+  }
+
+  const makeText = (text: string, marks: Array<{ type: string }> = []): MockTextNode => ({
+    isText: true,
+    text,
+    marks,
+    nodeSize: text.length,
+  })
+
+  const makeInlineAtom = (name: string, attrs?: Record<string, unknown>): MockAtomNode => ({
+    type: { name, spec: { atom: true } },
+    isAtom: true,
+    isLeaf: true,
+    childCount: 0,
+    nodeSize: 1,
+    attrs,
+  })
+
+  const makeContainer = (
+    name: string,
+    children: any[],
+    attrs?: Record<string, unknown>,
+    isTextblock = false,
+  ): MockBlockNode => {
+    const innerSize = children.reduce((acc, c) => acc + (c.nodeSize ?? 1), 0)
+    return {
+      type: { name },
+      attrs,
+      isTextblock,
+      children,
+      childCount: children.length,
+      nodeSize: innerSize + 2,
+      forEach(fn) {
+        let offset = 0
+        for (let i = 0; i < this.children.length; i++) {
+          fn(this.children[i], offset, i)
+          offset += this.children[i].nodeSize ?? 1
+        }
+      },
+    }
+  }
+
+  const makeDoc = (topBlocks: MockBlockNode[]) => {
+    const contentSize = topBlocks.reduce((acc, b) => acc + b.nodeSize, 0)
+    return {
+      childCount: topBlocks.length,
+      content: { size: contentSize },
+      textContent: '',
+      forEach(fn: (child: any, offset: number, idx: number) => void) {
+        let offset = 0
+        for (let i = 0; i < topBlocks.length; i++) {
+          fn(topBlocks[i], offset, i)
+          offset += topBlocks[i].nodeSize
+        }
+      },
+    }
+  }
+
+  // 1. 3x3 table with colspan=2 at R1C1 and rowspan=2 at R2C1
+  const r1c1 = makeContainer('tableCell', [makeContainer('paragraph', [makeText('Merged Header')], {}, true)], { colspan: 2, rowspan: 1 })
+  const r1c3 = makeContainer('tableCell', [makeContainer('paragraph', [makeText('Right Header')], {}, true)])
+  const r2c1 = makeContainer('tableCell', [makeContainer('paragraph', [makeText('Tall Left')], {}, true)], { colspan: 1, rowspan: 2 })
+  const r2c2 = makeContainer('tableCell', [makeContainer('paragraph', [makeText('Mid 2')], {}, true)])
+  const r2c3 = makeContainer('tableCell', [makeContainer('paragraph', [makeText('Right 2')], {}, true)])
+  const r3c2 = makeContainer('tableCell', [makeContainer('paragraph', [makeText('Mid 3')], {}, true)])
+  const r3c3 = makeContainer('tableCell', [makeContainer('paragraph', [makeText('Right 3')], {}, true)])
+
+  const mergedTable = makeContainer('table', [
+    makeContainer('tableRow', [r1c1, r1c3]),
+    makeContainer('tableRow', [r2c1, r2c2, r2c3]),
+    makeContainer('tableRow', [r3c2, r3c3]),
+  ])
+
+  const recordedOps: Array<{ kind: string; args: unknown[] }> = []
+  let dispatchCount = 0
+  const makeTr = () => {
+    const tr = {
+      setMeta() { return tr },
+      insertText(text: string, from: number, to: number) {
+        recordedOps.push({ kind: 'insertText', args: [text, from, to] })
+        return tr
+      },
+    }
+    return tr
+  }
+
+  const activeEditor = {
+    state: {
+      doc: makeDoc([mergedTable]),
+      get tr() { return makeTr() },
+    },
+    view: {
+      dispatch() {
+        dispatchCount += 1
+        recordedOps.push({ kind: 'dispatch', args: [] })
+      },
+    },
+  }
+
+  documentBridge.setWord({ activeEditor } as never, 'merged-table.docx')
+
+  const readRes = await documentBridge.execute({ action: 'readDocument' }) as {
+    success: boolean
+    content: string
+  }
+  assert.equal(readRes.success, true)
+  assert.match(readRes.content, /Table T1 \(3x3\)/)
+  assert.match(readRes.content, /\[T1 R1C1\] Merged Header \| \[T1 R1C3\] Right Header/)
+  assert.match(readRes.content, /\[T1 R2C1\] Tall Left \| \[T1 R2C2\] Mid 2 \| \[T1 R2C3\] Right 2/)
+  assert.match(readRes.content, /\[T1 R3C2\] Mid 3 \| \[T1 R3C3\] Right 3/)
+
+  // Compute expected ProseMirror range of R3C2 vs R3C3 to verify exact targeting.
+  const index = buildWordStructureIndex(activeEditor.state.doc)
+  const tableBlock = index.blocks[0]
+  assert.equal(tableBlock.rowCount, 3)
+  assert.equal(tableBlock.colCount, 3)
+  const cellR3C2 = tableBlock.cells!.find((c) => c.row === 3 && c.col === 2)
+  const cellR3C3 = tableBlock.cells!.find((c) => c.row === 3 && c.col === 3)
+  assert.ok(cellR3C2, 'expected logical cell R3C2')
+  assert.ok(cellR3C3, 'expected logical cell R3C3')
+  assert.equal(cellR3C2!.text, 'Mid 3')
+  assert.equal(cellR3C3!.text, 'Right 3')
+
+  // set_cell(row=3, col=2) must modify R3C2 and leave R3C3 untouched.
+  recordedOps.length = 0
+  dispatchCount = 0
+  const setR3C2 = await documentBridge.execute({
+    action: 'editTable',
+    operation: 'set_cell',
+    tableIndex: 1,
+    row: 3,
+    col: 2,
+    text: 'Updated Mid 3',
+  }) as { success: boolean; changed: boolean; before: string; after: string; offset: number }
+  assert.equal(setR3C2.success, true)
+  assert.equal(setR3C2.changed, true)
+  assert.equal(setR3C2.before, 'Mid 3')
+  assert.equal(setR3C2.after, 'Updated Mid 3')
+  assert.equal(dispatchCount, 1)
+  const insertR3C2 = recordedOps.find((o) => o.kind === 'insertText')
+  assert.ok(insertR3C2)
+  assert.deepEqual(insertR3C2!.args, ['Updated Mid 3', cellR3C2!.runs[0].from, cellR3C2!.runs[0].to])
+  assert.notEqual(insertR3C2!.args[1], cellR3C3!.runs[0].from)
+
+  // Requesting covered merged coordinates (R1C2 covered by R1C1 colspan=2, R3C1 covered by R2C1 rowspan=2)
+  // must fail with a clear diagnostic and dispatch no transaction.
+  dispatchCount = 0
+  const coveredCol = await documentBridge.execute({
+    action: 'editTable',
+    operation: 'set_cell',
+    tableIndex: 1,
+    row: 1,
+    col: 2,
+    text: 'Should Fail',
+  }) as { success: boolean; changed: boolean; error?: string }
+  assert.equal(coveredCol.success, false)
+  assert.equal(coveredCol.changed, false)
+  assert.match(coveredCol.error ?? '', /CELL_NOT_FOUND: T1 R1C2 is covered by merged cell R1C1/)
+  assert.equal(dispatchCount, 0)
+
+  const coveredRow = await documentBridge.execute({
+    action: 'editTable',
+    operation: 'set_cell',
+    tableIndex: 1,
+    row: 3,
+    col: 1,
+    text: 'Should Fail',
+  }) as { success: boolean; changed: boolean; error?: string }
+  assert.equal(coveredRow.success, false)
+  assert.equal(coveredRow.changed, false)
+  assert.match(coveredRow.error ?? '', /CELL_NOT_FOUND: T1 R3C1 is covered by merged cell R2C1/)
+  assert.equal(dispatchCount, 0)
+
+  // 2. Malformed colspan/rowspan (0, negative, NaN, undefined) safely fall back to 1.
+  const malformedSpanTable = makeContainer('table', [
+    makeContainer('tableRow', [
+      makeContainer('tableCell', [makeContainer('paragraph', [makeText('Zero')], {}, true)], { colspan: 0, rowspan: -2 }),
+      makeContainer('tableCell', [makeContainer('paragraph', [makeText('NaN')], {}, true)], { colspan: Number.NaN, rowspan: undefined }),
+    ]),
+  ])
+  activeEditor.state.doc = makeDoc([malformedSpanTable])
+  const malformedRead = await documentBridge.execute({ action: 'readDocument' }) as { success: boolean; content: string }
+  assert.equal(malformedRead.success, true)
+  assert.match(malformedRead.content, /Table T1 \(1x2\)/)
+  assert.match(malformedRead.content, /\[T1 R1C1\] Zero \| \[T1 R1C2\] NaN/)
+
+  // 3. Inline obstacle guard in set_cell:
+  //    - R1C1: text + inline <image> + text
+  //    - R1C2: inline <image> only (zero text runs)
+  //    - R1C3: plain text (no obstacles)
+  const obstacleTable = makeContainer('table', [
+    makeContainer('tableRow', [
+      makeContainer('tableCell', [
+        makeContainer('paragraph', [
+          makeText('Before '),
+          makeInlineAtom('image', { src: 'logo.png' }),
+          makeText(' After'),
+        ], {}, true),
+      ]),
+      makeContainer('tableCell', [
+        makeContainer('paragraph', [
+          makeInlineAtom('image', { src: 'only.png' }),
+        ], {}, true),
+      ]),
+      makeContainer('tableCell', [
+        makeContainer('paragraph', [makeText('Plain')], {}, true),
+      ]),
+    ]),
+  ])
+  activeEditor.state.doc = makeDoc([obstacleTable])
+
+  recordedOps.length = 0
+  dispatchCount = 0
+  const blockedMixed = await documentBridge.execute({
+    action: 'editTable',
+    operation: 'set_cell',
+    tableIndex: 1,
+    row: 1,
+    col: 1,
+    text: 'Overwrite All',
+  }) as { success: boolean; changed: boolean; errorCode?: string; error?: string }
+  assert.equal(blockedMixed.success, false)
+  assert.equal(blockedMixed.changed, false)
+  assert.equal(blockedMixed.errorCode, 'INLINE_NODE_OBSTACLE')
+  assert.match(blockedMixed.error ?? '', /^INLINE_NODE_OBSTACLE:/)
+  assert.equal(dispatchCount, 0)
+  assert.equal(recordedOps.length, 0)
+
+  const blockedImageOnly = await documentBridge.execute({
+    action: 'editTable',
+    operation: 'set_cell',
+    tableIndex: 1,
+    row: 1,
+    col: 2,
+    text: 'Overwrite Image Only',
+  }) as { success: boolean; changed: boolean; errorCode?: string; error?: string }
+  assert.equal(blockedImageOnly.success, false)
+  assert.equal(blockedImageOnly.changed, false)
+  assert.equal(blockedImageOnly.errorCode, 'INLINE_NODE_OBSTACLE')
+  assert.match(blockedImageOnly.error ?? '', /^INLINE_NODE_OBSTACLE:/)
+  assert.equal(dispatchCount, 0)
+  assert.equal(recordedOps.length, 0)
+
+  const plainOk = await documentBridge.execute({
+    action: 'editTable',
+    operation: 'set_cell',
+    tableIndex: 1,
+    row: 1,
+    col: 3,
+    text: 'Updated Plain',
+  }) as { success: boolean; changed: boolean; before: string; after: string }
+  assert.equal(plainOk.success, true)
+  assert.equal(plainOk.changed, true)
+  assert.equal(plainOk.before, 'Plain')
+  assert.equal(plainOk.after, 'Updated Plain')
+  assert.equal(dispatchCount, 1)
+
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
+  await verifyWordTableMergedCellsAndInlineObstacles()
   await verifyExcelAndPdfAdapters()
   await verifyExcelWorkbookCacheRangeSlicingAndByteBudget()
   await verifyReadOnlyPresentationAdapter()
