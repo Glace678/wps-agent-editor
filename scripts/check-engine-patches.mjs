@@ -689,6 +689,47 @@ for (const dir of ['es', 'lib']) {
       `@fortune-sheet/formula-parser patch marker 'firstError' missing from ${dir}/evaluate-by-operator/operator/${op}.js`,
     )
   }
+  const numberFile = path.join(formulaParserRoot, dir, 'helper', 'number.js')
+  const numberSrc = existsSync(numberFile) ? readText(numberFile) : ''
+  check(
+    numberSrc.includes('var STRICT_NUMBER_REGEXP =')
+      && numberSrc.includes('if (number === undefined || number === null)')
+      && numberSrc.includes('if (typeof number === "boolean")')
+      && numberSrc.includes('STRICT_NUMBER_REGEXP.test(trimmed)'),
+    `@fortune-sheet/formula-parser patch markers missing from ${dir}/helper/number.js`,
+  )
+  const compareFile = path.join(formulaParserRoot, dir, 'helper', 'compare.js')
+  const compareSrc = existsSync(compareFile) ? readText(compareFile) : ''
+  check(
+    compareSrc.includes('function compareValues(left, right)')
+      && compareSrc.includes('function coerceEmptyForComparison(other)')
+      && compareSrc.includes('function getTypeRank(value)'),
+    `@fortune-sheet/formula-parser patch markers missing from ${dir}/helper/compare.js`,
+  )
+  const addFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', 'add.js')
+  const addSrc = existsSync(addFile) ? readText(addFile) : ''
+  check(
+    !addSrc.includes('toNumber(value || 0)')
+      && !addSrc.includes('toNumber(first || 0)')
+      && !addSrc.includes('toNumber)(value || 0)')
+      && !addSrc.includes('toNumber)(first || 0)'),
+    `@fortune-sheet/formula-parser add.js must not use || 0 fallback in ${dir}/evaluate-by-operator/operator/add.js`,
+  )
+  const ampFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', 'ampersand.js')
+  const ampSrc = existsSync(ampFile) ? readText(ampFile) : ''
+  check(
+    ampSrc.includes('function toConcatString(value)')
+      && ampSrc.includes('toConcatString(value)'),
+    `@fortune-sheet/formula-parser patch markers missing from ${dir}/evaluate-by-operator/operator/ampersand.js`,
+  )
+  for (const cmpOp of ['equal', 'not-equal', 'greater-than', 'greater-than-or-equal', 'less-than', 'less-than-or-equal']) {
+    const cmpFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', `${cmpOp}.js`)
+    const cmpSrc = existsSync(cmpFile) ? readText(cmpFile) : ''
+    check(
+      cmpSrc.includes('compareValues'),
+      `@fortune-sheet/formula-parser patch marker 'compareValues' missing from ${dir}/evaluate-by-operator/operator/${cmpOp}.js`,
+    )
+  }
   const gpFile = path.join(formulaParserRoot, dir, 'grammar-parser', 'grammar-parser.js')
   const gpSrc = existsSync(gpFile) ? readText(gpFile) : ''
   check(
@@ -696,7 +737,8 @@ for (const dir of ['es', 'lib']) {
       && gpSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";')
       && gpSrc.includes('var threeDSheetName =')
       && gpSrc.includes('var BUILTIN_LITERAL = /^(?:TRUE|FALSE|NULL)$/i;')
-      && gpSrc.includes('if (BUILTIN_LITERAL.test(yy_.yytext))'),
+      && gpSrc.includes('if (BUILTIN_LITERAL.test(yy_.yytext))')
+      && gpSrc.includes('o($Vl, [2, 19]), o($Vl, [2, 20])'),
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/grammar-parser/grammar-parser.js`,
   )
   const parserFile = path.join(formulaParserRoot, dir, 'parser.js')
