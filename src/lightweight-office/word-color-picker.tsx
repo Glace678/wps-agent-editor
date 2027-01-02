@@ -217,6 +217,7 @@ export interface WordColorToolbar extends SuperToolbarLike {
   activeEditor?: Editor | null
   getToolbarItemByName?: (name: string) => WordColorToolbarItem | undefined
   emitCommand?: (payload: { item: WordColorToolbarItem; argument?: string | null }) => void
+  updateToolbarState?: () => void
 }
 
 export interface InstallWordFontColorPickerOptions {
@@ -257,12 +258,12 @@ function isVisibleMenu(menu: HTMLElement): boolean {
   return style.display !== 'none' && style.visibility !== 'hidden'
 }
 
-function invokeEditorCommand(editor: Editor | null, name: string, argument?: string): boolean {
+function invokeEditorCommand(editor: Editor | null, name: string, ...args: unknown[]): boolean {
   const commands = editor?.commands as unknown as Record<string, unknown> | undefined
   const command = commands?.[name]
   if (typeof command !== 'function' || !editor?.commands) return false
-  ;(command as (value?: string) => unknown).call(editor.commands, argument)
-  return true
+  const result = (command as (...commandArgs: unknown[]) => unknown).apply(editor.commands, args)
+  return result !== false
 }
 
 /**
@@ -350,25 +351,32 @@ export function installWordFontColorPicker({
   const resetColor = (menu: HTMLElement) => {
     const item = findColorItem(toolbar)
     const previousIconColor = item?.iconColor ? readRef(item.iconColor) : undefined
+    const editor = getActiveEditor()
+    if (!editor || editor.isEditable === false) {
+      return
+    }
     let applied = false
     try {
-      // Passing null through emitCommand follows the same pending-mark path as
-      // a normal color selection and maps to SuperDoc's unsetColor behavior.
-      if (item && toolbar.emitCommand) {
-        toolbar.emitCommand({ item, argument: null })
-        applied = true
-      } else {
-        applied = invokeEditorCommand(getActiveEditor(), 'unsetColor')
-      }
+      // SuperDoc's headless toolbar text-color command rejects non-string
+      // payloads and maps 'none' to 'inherit' (which SuperConverter exports as
+      // invalid <w:color w:val="inherit" />). Call editor.commands.unsetColor()
+      // directly so the textStyle color attribute is cleanly removed.
+      applied = invokeEditorCommand(editor, 'unsetColor')
     } catch (error) {
       console.warn('[WordEditor] unsetColor failed:', error)
-      applied = invokeEditorCommand(getActiveEditor(), 'unsetColor')
+      applied = false
     }
     if (!applied) {
       if (item?.iconColor && previousIconColor !== undefined) {
         item.iconColor.value = previousIconColor
       }
       return
+    }
+    try {
+      invokeEditorCommand(editor, 'setFieldAnnotationsTextColor', null, true)
+      toolbar.updateToolbarState?.()
+    } catch (error) {
+      console.warn('[WordEditor] post-unsetColor sync failed:', error)
     }
     if (item?.iconColor) item.iconColor.value = '#000000'
     closeMenu(menu, item)
