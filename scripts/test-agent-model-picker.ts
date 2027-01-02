@@ -156,6 +156,9 @@ interface CompiledPickerModule {
     topSpacerHeight: number
     bottomSpacerHeight: number
   }
+  __setProviderSearchLoaderForTests: (
+    loader: (() => Promise<typeof realProviderSearch>) | null,
+  ) => void
 }
 
 interface PickerHarnessEnv {
@@ -255,6 +258,8 @@ async function withDomHarness(
     providerId?: string
     model?: string
     onSelect?: (providerId: string, model: string) => Promise<void>
+    loadProviderCatalog?: () => Promise<ProviderDefinition[]>
+    providerSearchLoader?: () => Promise<typeof realProviderSearch>
   },
   fn: (h: DomHarness) => Promise<void>,
 ) {
@@ -310,7 +315,7 @@ async function withDomHarness(
       usePopover: realUsePopover,
       agentModel: realAgentModel,
       providerSearch: realProviderSearch,
-      loadProviderCatalog: async () => envState.providers,
+      loadProviderCatalog: options.loadProviderCatalog ?? (async () => envState.providers),
       desktopApi: {
         providers: {
           auth: { getAll: async () => envState.authStatus },
@@ -321,6 +326,9 @@ async function withDomHarness(
   })
 
   const mod = await compilePickerModule()
+  if (options.providerSearchLoader) {
+    mod.__setProviderSearchLoaderForTests(options.providerSearchLoader)
+  }
   const host = dom.window.document.getElementById('host')!
   const root = createRoot(host)
   let unmounted = false
@@ -405,6 +413,9 @@ async function withDomHarness(
       getOptions,
     })
   } finally {
+    if (options.providerSearchLoader) {
+      mod.__setProviderSearchLoaderForTests(null)
+    }
     await unmount()
     if (prevHarnessDesc) Object.defineProperty(globalThis, GLOBAL_HARNESS_KEY, prevHarnessDesc)
     else delete (globalThis as Record<string, unknown>)[GLOBAL_HARNESS_KEY]
@@ -855,6 +866,73 @@ async function main() {
       assert.equal(listbox.scrollTop, 0, 'changing query must reset listbox scrollTop to 0')
       assert.equal(h.getOptions()[0]?.getAttribute('data-option-index'), '0')
     })
+  })
+
+  await runTest('ArrowDown during async load queues option 0 focus and option loading does not steal focus back to search', async () => {
+    const providers = buildLargeProviderList(1, 3)
+    let resolveCatalog!: (value: ProviderDefinition[]) => void
+    const catalogPromise = new Promise<ProviderDefinition[]>((resolve) => {
+      resolveCatalog = resolve
+    })
+    let resolveSearchModule!: (value: typeof realProviderSearch) => void
+    const searchModulePromise = new Promise<typeof realProviderSearch>((resolve) => {
+      resolveSearchModule = resolve
+    })
+
+    await withDomHarness(
+      {
+        providers,
+        loadProviderCatalog: () => catalogPromise,
+        providerSearchLoader: () => searchModulePromise,
+      },
+      async (h) => {
+        await React.act(async () => {
+          h.getTrigger().click()
+        })
+        await React.act(async () => {
+          h.raf.flushOnce()
+        })
+        const searchInput = h.getSearchInput()
+        assert.equal(h.dom.window.document.activeElement, searchInput, 'search input must receive initial open focus')
+        assert.equal(h.getOptions().length, 0, 'options must not be mounted before async load resolves')
+
+        // Press ArrowDown while catalog and search module are still loading.
+        await React.act(async () => {
+          searchInput.dispatchEvent(
+            new h.dom.window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }),
+          )
+        })
+
+        // Resolve async loads; option 0 should receive focus and no spurious open-focus rAF should be scheduled.
+        h.raf.resetCounts()
+        await React.act(async () => {
+          resolveCatalog(providers)
+          resolveSearchModule(realProviderSearch)
+        })
+        await h.flushMicrotasks()
+
+        const firstOption = h.getOptions()[0]
+        assert.ok(firstOption, 'first option must render after async load resolves')
+        assert.equal(
+          h.dom.window.document.activeElement,
+          firstOption,
+          'queued ArrowDown must focus first option once options finish loading',
+        )
+        assert.equal(
+          h.raf.pendingCount,
+          0,
+          'options loading must not schedule a duplicate open-focus rAF that steals focus back to search',
+        )
+        await React.act(async () => {
+          h.raf.flush()
+        })
+        assert.equal(
+          h.dom.window.document.activeElement,
+          firstOption,
+          'flushing animation frames must keep focus on the first option',
+        )
+      },
+    )
   })
 
   if (process.exitCode) {

@@ -589,6 +589,17 @@ export function AgentModelPicker({
   useEffect(() => {
     if (!open) return
     cancelFrame(restoreFocusFrameRef)
+    openFocusFrameRef.current = requestAnimationFrame(() => {
+      openFocusFrameRef.current = null
+      searchRef.current?.focus()
+    })
+    return () => {
+      cancelFrame(openFocusFrameRef)
+    }
+  }, [cancelFrame, open])
+
+  useEffect(() => {
+    if (!open) return
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null
       if (!target) return
@@ -616,12 +627,7 @@ export function AgentModelPicker({
       window.addEventListener('resize', handleResize)
       window.addEventListener('scroll', handleExternalScroll, true)
     }
-    openFocusFrameRef.current = requestAnimationFrame(() => {
-      openFocusFrameRef.current = null
-      searchRef.current?.focus()
-    })
-  return () => {
-      cancelFrame(openFocusFrameRef)
+    return () => {
       cancelFrame(scrollFrameRef)
       cancelFrame(repositionFrameRef)
       document.removeEventListener('pointerdown', handlePointerDown)
@@ -647,8 +653,10 @@ export function AgentModelPicker({
     if (targetButton && !targetButton.disabled) {
       pendingFocusOptionIndexRef.current = null
       targetButton.focus({ preventScroll: true })
+    } else if (!loading && !searchModuleLoading && optionRows.length === 0) {
+      pendingFocusOptionIndexRef.current = null
     }
-  }, [open, visibleRows, scrollTop])
+  }, [open, visibleRows, scrollTop, loading, searchModuleLoading, optionRows.length])
 
   const selectedProvider = useMemo(
     () => providers.find((provider) => provider.id === providerId),
@@ -666,7 +674,15 @@ export function AgentModelPicker({
     || t('providerSettings.defaultModel')
 
   const focusOption = useCallback((index: number) => {
-    if (optionRows.length === 0 || savingModel) return
+    if (savingModel) return
+    if (optionRows.length === 0) {
+      if (loading || searchModuleLoading) {
+        cancelFrame(openFocusFrameRef)
+        pendingFocusOptionIndexRef.current = Math.max(0, index)
+      }
+      return
+    }
+    cancelFrame(openFocusFrameRef)
     const wrappedIndex = ((index % optionRows.length) + optionRows.length) % optionRows.length
     const targetRow = optionRows[wrappedIndex]
     activeOptionIndexRef.current = wrappedIndex
@@ -690,7 +706,7 @@ export function AgentModelPicker({
     } else {
       pendingFocusOptionIndexRef.current = wrappedIndex
     }
-  }, [optionRows, savingModel, scrollTop, viewportHeight])
+  }, [cancelFrame, loading, optionRows, savingModel, scrollTop, searchModuleLoading, viewportHeight])
 
   const handleListboxKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (optionRows.length === 0) return
