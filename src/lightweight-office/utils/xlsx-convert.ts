@@ -806,7 +806,10 @@ async function loadValidatedXlsxBufferToSheets(
                 : { formula: normalizedFormula }
             }
           }
-          if ('hyperlink' in rawValue) {
+          const isCoveredMergeCell = Boolean(
+            styledCell.isMerged && styledCell.master && styledCell.master !== styledCell,
+          )
+          if (!isCoveredMergeCell && 'hyperlink' in rawValue) {
             const rawHyperlink = (rawValue as { hyperlink?: unknown }).hyperlink
             const rawTooltip = (rawValue as { tooltip?: unknown }).tooltip ?? rawSheetHyperlink?.tooltip
             if (typeof rawHyperlink === 'string') {
@@ -950,6 +953,26 @@ async function loadValidatedXlsxBufferToSheets(
       })
     })
 
+    const merge = collectFortuneMerges(styledSheet)
+    const mergeList = merge ? Object.values(merge) : undefined
+    const isCoveredMergeCoord = (coordKey: string): boolean => {
+      if (!mergeList || mergeList.length === 0) return false
+      const sep = coordKey.indexOf('_')
+      if (sep <= 0) return false
+      const r = Number(coordKey.slice(0, sep))
+      const c = Number(coordKey.slice(sep + 1))
+      for (const mc of mergeList) {
+        if (
+          r >= mc.r && r < mc.r + mc.rs
+          && c >= mc.c && c < mc.c + mc.cs
+          && (r !== mc.r || c !== mc.c)
+        ) {
+          return true
+        }
+      }
+      return false
+    }
+
     if (rawSheetHyperlinks) {
       for (const [coordKey, rawLink] of rawSheetHyperlinks) {
         const existing = hyperlink[coordKey]
@@ -962,7 +985,13 @@ async function loadValidatedXlsxBufferToSheets(
           }
           continue
         }
-        if (rawLink.location) {
+        if (isCoveredMergeCoord(coordKey)) continue
+        if (rawLink.target) {
+          const importedLink = importHyperlink(rawLink.target, rawLink.tooltip)
+          if (importedLink) {
+            hyperlink[coordKey] = importedLink
+          }
+        } else if (rawLink.location) {
           const locationTarget = rawLink.location.startsWith('#')
             ? rawLink.location
             : `#${rawLink.location}`
@@ -988,7 +1017,6 @@ async function loadValidatedXlsxBufferToSheets(
     const config: NonNullable<Sheet['config']> = {
       ...collectFortuneColumnConfig(styledSheet),
     }
-    const merge = collectFortuneMerges(styledSheet)
     if (merge) {
       config.merge = merge
       applyMergesToCelldata(celldata, merge)
@@ -1241,7 +1269,15 @@ export async function sheetsToXlsxBufferWithReport(
             )
           ),
         )
-        if (address && !cellValue?.f && !isInternalLink && !isRichTextCell) {
+        const isNonStringValueCell = Boolean(
+          cellValue?.ct?.t === 'n'
+          || cellValue?.ct?.t === 'b'
+          || cellValue?.ct?.t === 'd'
+          || cellValue?.ct?.t === 'e'
+          || typeof cellValue?.v === 'number'
+          || typeof cellValue?.v === 'boolean',
+        )
+        if (address && !cellValue?.f && !isInternalLink && !isRichTextCell && !isNonStringValueCell) {
           const inlineText = inlineRuns
             ? inlineRuns.map((run: { v?: unknown }) => String(run?.v ?? '')).join('')
             : undefined

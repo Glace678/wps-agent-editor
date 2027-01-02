@@ -3842,6 +3842,213 @@ async function assertHyperlinkTooltipsNativeLinksFormulasAndRichText(): Promise<
   })
 }
 
+async function assertTypedHyperlinksRangeRelsAndBareUrls(): Promise<void> {
+  // 1. Numeric, boolean, and date cells with external hyperlinks preserve value types and numFmt on import & export.
+  const typedWb = new ExcelJS.Workbook()
+  const typedWs = typedWb.addWorksheet('TypedLinks')
+  typedWs.getCell('A1').value = 1234.5
+  typedWs.getCell('A1').numFmt = '#,##0.00'
+  typedWs.getCell('A2').value = true
+  const dateVal = new Date('2026-01-15T00:00:00.000Z')
+  typedWs.getCell('A3').value = dateVal
+  typedWs.getCell('A3').numFmt = 'yyyy-mm-dd'
+  typedWs.mergeCells('A4:B4')
+  typedWs.getCell('A4').value = 'Merged Link'
+  typedWs.getCell('A5').value = 'Range 1'
+  typedWs.getCell('B5').value = 'Range 2'
+  typedWs.getCell('A6').value = 'Dangling rId'
+  typedWs.getCell('A7').value = 'Unsafe Range'
+  typedWs.getCell('B7').value = 'Unsafe Range 2'
+
+  const typedBaseBuf = asArrayBuffer((await typedWb.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+  const typedZip = await JSZip.loadAsync(typedBaseBuf)
+  const typedSheetXml = await typedZip.file('xl/worksheets/sheet1.xml')?.async('string')
+  assert.ok(typedSheetXml)
+  const injectedTypedXml = typedSheetXml.replace(
+    /<pageMargins\b/i,
+    '<hyperlinks>'
+      + '<hyperlink ref="A1" r:id="rId1" tooltip="Num tip"/>'
+      + '<hyperlink ref="A2" r:id="rId2"/>'
+      + '<hyperlink ref="A3" r:id="rId3" tooltip="Date tip"/>'
+      + '<hyperlink ref="A4:B4" r:id="rId4" tooltip="Merged external"/>'
+      + '<hyperlink ref="A5:B5" r:id="rId5"/>'
+      + '<hyperlink ref="A6" r:id="rId999"/>'
+      + '<hyperlink ref="A7:B7" r:id="rId6"/>'
+      + '</hyperlinks><pageMargins',
+  )
+  typedZip.file('xl/worksheets/sheet1.xml', injectedTypedXml)
+  typedZip.file(
+    'xl/worksheets/_rels/sheet1.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+      + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/num" TargetMode="External"/>'
+      + '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/bool" TargetMode="External"/>'
+      + '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/date" TargetMode="External"/>'
+      + '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/merged?x=1&amp;y=2" TargetMode="External"/>'
+      + '<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/range" TargetMode="External"/>'
+      + '<Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="javascript:alert(1)" TargetMode="External"/>'
+      + '</Relationships>',
+  )
+  const typedInputBuf = await typedZip.generateAsync({ type: 'arraybuffer' })
+
+  const imported = await xlsxBufferToSheets(typedInputBuf)
+  const sheet = imported[0]
+  const cA1 = sheet.celldata?.find((cell) => cell.r === 0 && cell.c === 0)?.v
+  const cA2 = sheet.celldata?.find((cell) => cell.r === 1 && cell.c === 0)?.v
+  const cA3 = sheet.celldata?.find((cell) => cell.r === 2 && cell.c === 0)?.v
+  assert.equal(cA1?.v, 1234.5)
+  assert.equal(cA1?.ct?.t, 'n')
+  assert.equal(cA1?.ct?.fa, '#,##0.00')
+  assert.deepEqual(sheet.hyperlink?.['0_0'], {
+    linkType: 'webpage',
+    linkAddress: 'https://example.org/num',
+    linkTooltip: 'Num tip',
+  })
+  assert.equal(cA2?.v, true)
+  assert.equal(cA2?.ct?.t, 'b')
+  assert.deepEqual(sheet.hyperlink?.['1_0'], {
+    linkType: 'webpage',
+    linkAddress: 'https://example.org/bool',
+  })
+  assert.equal(cA3?.v, utcDateToExcelSerial(dateVal))
+  assert.equal(cA3?.m, '2026-01-15')
+  assert.equal(cA3?.ct?.t, 'd')
+  assert.equal(cA3?.ct?.fa, 'yyyy-mm-dd')
+  assert.deepEqual(sheet.hyperlink?.['2_0'], {
+    linkType: 'webpage',
+    linkAddress: 'https://example.org/date',
+    linkTooltip: 'Date tip',
+  })
+  // Merged external range hyperlink attaches ONLY to master cell A4 (3_0), not covered B4 (3_1).
+  assert.deepEqual(sheet.hyperlink?.['3_0'], {
+    linkType: 'webpage',
+    linkAddress: 'https://example.org/merged?x=1&y=2',
+    linkTooltip: 'Merged external',
+  })
+  assert.equal(sheet.hyperlink?.['3_1'], undefined)
+  // Non-merged range external hyperlink attaches to each cell in range A5:B5.
+  assert.deepEqual(sheet.hyperlink?.['4_0'], {
+    linkType: 'webpage',
+    linkAddress: 'https://example.org/range',
+  })
+  assert.deepEqual(sheet.hyperlink?.['4_1'], {
+    linkType: 'webpage',
+    linkAddress: 'https://example.org/range',
+  })
+  // Dangling rId and unsafe target in rels are silently skipped.
+  assert.equal(sheet.hyperlink?.['5_0'], undefined)
+  assert.equal(sheet.hyperlink?.['6_0'], undefined)
+  assert.equal(sheet.hyperlink?.['6_1'], undefined)
+
+  // Export and verify ExcelJS + re-import preserve native numeric/boolean/date types (never stringified).
+  const exportedBuf = await sheetsToXlsxBuffer(imported)
+  const exportedWb = new ExcelJS.Workbook()
+  await exportedWb.xlsx.load(exportedBuf as never)
+  const exportedWs = exportedWb.getWorksheet('TypedLinks')
+  assert.ok(exportedWs)
+  assert.deepEqual(exportedWs.getCell('A1').value, {
+    text: 1234.5,
+    hyperlink: 'https://example.org/num',
+  })
+  assert.equal(exportedWs.getCell('A1').numFmt, '#,##0.00')
+  assert.deepEqual(exportedWs.getCell('A2').value, {
+    text: true,
+    hyperlink: 'https://example.org/bool',
+  })
+  assert.deepEqual(exportedWs.getCell('A3').value, {
+    text: dateVal,
+    hyperlink: 'https://example.org/date',
+  })
+  assert.equal(exportedWs.getCell('A3').numFmt, 'yyyy-mm-dd')
+
+  const reimported = await xlsxBufferToSheets(exportedBuf)
+  const reSheet = reimported[0]
+  const reA1 = reSheet.celldata?.find((cell) => cell.r === 0 && cell.c === 0)?.v
+  const reA2 = reSheet.celldata?.find((cell) => cell.r === 1 && cell.c === 0)?.v
+  const reA3 = reSheet.celldata?.find((cell) => cell.r === 2 && cell.c === 0)?.v
+  assert.equal(reA1?.v, 1234.5)
+  assert.equal(reA1?.ct?.t, 'n')
+  assert.equal(reA1?.ct?.fa, '#,##0.00')
+  assert.deepEqual(reSheet.hyperlink?.['0_0'], sheet.hyperlink?.['0_0'])
+  assert.equal(reA2?.v, true)
+  assert.equal(reA2?.ct?.t, 'b')
+  assert.deepEqual(reSheet.hyperlink?.['1_0'], sheet.hyperlink?.['1_0'])
+  assert.equal(reA3?.v, utcDateToExcelSerial(dateVal))
+  assert.equal(reA3?.m, '2026-01-15')
+  assert.equal(reA3?.ct?.t, 'd')
+  assert.equal(reA3?.ct?.fa, 'yyyy-mm-dd')
+  assert.deepEqual(reSheet.hyperlink?.['2_0'], sheet.hyperlink?.['2_0'])
+  assert.deepEqual(reSheet.hyperlink?.['3_0'], sheet.hyperlink?.['3_0'])
+  assert.equal(reSheet.hyperlink?.['3_1'], undefined)
+
+  // Missing sheet1.xml.rels with an external r:id range hyperlink must silently skip without throwing.
+  const missingRelsWb = new ExcelJS.Workbook()
+  const missingRelsWs = missingRelsWb.addWorksheet('NoRels')
+  missingRelsWs.mergeCells('A1:B1')
+  missingRelsWs.getCell('A1').value = 'NoRelsMerged'
+  const missingRelsBase = asArrayBuffer((await missingRelsWb.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+  const missingRelsZip = await JSZip.loadAsync(missingRelsBase)
+  const missingRelsXml = await missingRelsZip.file('xl/worksheets/sheet1.xml')?.async('string')
+  assert.ok(missingRelsXml)
+  missingRelsZip.file(
+    'xl/worksheets/sheet1.xml',
+    missingRelsXml.replace(/<pageMargins\b/i, '<hyperlinks><hyperlink ref="A1:B1" r:id="rId1"/></hyperlinks><pageMargins'),
+  )
+  missingRelsZip.remove('xl/worksheets/_rels/sheet1.xml.rels')
+  const missingRelsImported = await xlsxBufferToSheets(await missingRelsZip.generateAsync({ type: 'arraybuffer' }))
+  assert.equal(missingRelsImported[0].hyperlink, undefined)
+
+  // 2. Protocol-less webpage URLs allowed by Fortune Sheet UI export with https:// prefix while unsafe schemes stay blocked.
+  assert.equal(
+    exportHyperlink({ linkType: 'webpage', linkAddress: 'www.example.com' }, 'Sheet1'),
+    'https://www.example.com',
+  )
+  assert.equal(
+    exportHyperlink({ linkType: 'webpage', linkAddress: 'example.org/docs?a=1&b=2#top' }, 'Sheet1'),
+    'https://example.org/docs?a=1&b=2#top',
+  )
+  assert.equal(
+    exportHyperlink({ linkType: 'webpage', linkAddress: 'sub.example.com:8443/path' }, 'Sheet1'),
+    'https://sub.example.com:8443/path',
+  )
+  for (const invalidBare of [
+    'javascript:alert(1)',
+    'vbscript:msgbox(1)',
+    'data:text/html,test',
+    'file:///etc/passwd',
+    'ftp://example.com',
+    '//www.example.com',
+    'user:pass@www.example.com',
+    'not a url',
+    'example.com:99999',
+  ]) {
+    assert.equal(
+      exportHyperlink({ linkType: 'webpage', linkAddress: invalidBare }, 'Sheet1'),
+      undefined,
+      `exportHyperlink must reject ${invalidBare}`,
+    )
+  }
+
+  const bareSheets: Sheet[] = [{
+    name: 'BareLinks',
+    id: 'bare_0',
+    order: 0,
+    status: 1,
+    row: 84,
+    column: 60,
+    celldata: [{ r: 0, c: 0, v: { v: 'Example', m: 'Example', ct: { fa: 'General', t: 'g' } } }],
+    hyperlink: {
+      '0_0': { linkType: 'webpage', linkAddress: 'www.example.com' },
+    },
+  }]
+  const bareExportedBuf = await sheetsToXlsxBuffer(bareSheets)
+  const bareReimported = await xlsxBufferToSheets(bareExportedBuf)
+  assert.deepEqual(bareReimported[0].hyperlink?.['0_0'], {
+    linkType: 'webpage',
+    linkAddress: 'https://www.example.com',
+  })
+}
+
 async function assertPageSetupAndHeaderFooterRoundtrip(): Promise<void> {
   const wb = new ExcelJS.Workbook()
   const ws = wb.addWorksheet('PrintReport')
@@ -4518,6 +4725,7 @@ async function main() {
   await assertDataValidationConstraintsListFormulasAndCustomTime()
   await assertImageAnchorGeometryHiddenTracksAndSheetDefaults()
   await assertHyperlinkTooltipsNativeLinksFormulasAndRichText()
+  await assertTypedHyperlinksRangeRelsAndBareUrls()
   await assertPageSetupAndHeaderFooterRoundtrip()
   await assertUnmodeledOoxmlPartsPreservationRoundtrip()
   await assertWorkerUtf8TransferAndDeferredCacheRoundtrip(sourceBuffer)

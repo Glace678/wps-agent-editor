@@ -13,6 +13,7 @@ export interface RawWorksheetHyperlink {
   location?: string
   tooltip?: string
   rId?: string
+  target?: string
   formula?: string
 }
 
@@ -35,6 +36,8 @@ const CELL_LIKE_SHEET_RE = /^(?:[A-Z]{1,3}\d+|R\d*C\d*)$/i
 // XML 1.0 legal characters exclude C0 control chars except TAB (0x09), LF (0x0A), CR (0x0D), plus 0x7F and U+FFFE/U+FFFF.
 const XML_INVALID_CTRL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uFFFE\uFFFF]/g
 const HYPERLINK_REL_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink'
+const BARE_WEB_HOST_RE = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}(?::\d{1,5})?(?:[/?#].*)?$/
+const WHITESPACE_OR_CTRL_RE = /[\s\u0000-\u001f\u007f]/
 const WORKSHEET_POST_HYPERLINKS_TAG_RE = /<(?:[A-Za-z_][\w.-]*:)?(?:printOptions|pageMargins|pageSetup|headerFooter|rowBreaks|colBreaks|customProperties|cellWatches|ignoredErrors|smartTags|drawing|legacyDrawing|legacyDrawingHF|drawingHF|picture|oleObjects|controls|webPublishItems|tableParts|extLst)\b/i
 const MAX_HYPERLINK_RANGE_CELLS = 1000
 
@@ -164,8 +167,19 @@ export function importHyperlink(linkAddress: string, tooltip?: unknown): SheetLi
 }
 
 export function exportHyperlink(link: SheetLink, sheetName: string): string | undefined {
-  if (link.linkType === 'webpage' && (isWebHyperlink(link.linkAddress) || isMailtoHyperlink(link.linkAddress))) {
-    return link.linkAddress
+  if (link.linkType === 'webpage') {
+    const trimmed = typeof link.linkAddress === 'string' ? link.linkAddress.trim() : ''
+    if (!trimmed) return undefined
+    if (isWebHyperlink(trimmed) || isMailtoHyperlink(trimmed)) {
+      return trimmed
+    }
+    if (!WHITESPACE_OR_CTRL_RE.test(trimmed) && BARE_WEB_HOST_RE.test(trimmed)) {
+      const candidate = `https://${trimmed}`
+      if (isWebHyperlink(candidate)) {
+        return candidate
+      }
+    }
+    return undefined
   }
   if (link.linkType === 'sheet') {
     const rawSheet = link.linkAddress.replace(/^#/, '')
@@ -261,19 +275,63 @@ function parseRawHyperlinksFromSheetXml(xml: string): Map<string, RawWorksheetHy
   return byCoord.size > 0 ? byCoord : null
 }
 
+function parseHyperlinkTargetsFromRelsXml(relsXml: string): Map<string, string> {
+  const targets = new Map<string, string>()
+  const relRe = /<(?:[A-Za-z_][\w.-]*:)?Relationship\b([^>]*?)\/?>/gi
+  let match: RegExpExecArray | null
+  while ((match = relRe.exec(relsXml)) !== null) {
+    const attrs = parseXmlAttributes(match[1] ?? '')
+    const id = (attrs.Id ?? attrs.id)?.trim()
+    const type = (attrs.Type ?? attrs.type)?.trim() ?? ''
+    const target = (attrs.Target ?? attrs.target)?.trim()
+    const targetMode = (attrs.TargetMode ?? attrs.targetMode)?.trim().toLowerCase() ?? ''
+    if (!id || !target) continue
+    if (type.toLowerCase() !== HYPERLINK_REL_TYPE && !/\/hyperlink$/i.test(type)) continue
+    if (targetMode && targetMode !== 'external') continue
+    targets.set(id, target)
+  }
+  return targets
+}
+
+function attachTargetsToRawHyperlinks(
+  parsed: Map<string, RawWorksheetHyperlink>,
+  targets: ReadonlyMap<string, string> | undefined,
+): Map<string, RawWorksheetHyperlink> {
+  if (!targets || targets.size === 0) return parsed
+  let resolved: Map<string, RawWorksheetHyperlink> | undefined
+  for (const [coordKey, link] of parsed) {
+    const target = link.rId ? targets.get(link.rId) : undefined
+    if (target && !link.target) {
+      if (!resolved) resolved = new Map(parsed)
+      resolved.set(coordKey, { ...link, target })
+    }
+  }
+  return resolved ?? parsed
+}
+
+function worksheetRelsPathForSheet(sheetPath: string): string {
+  const normalized = sheetPath.replace(/\\/g, '/')
+  const lastSlash = normalized.lastIndexOf('/')
+  if (lastSlash === -1) return `_rels/${normalized}.rels`
+  return `${normalized.slice(0, lastSlash)}/_rels/${normalized.slice(lastSlash + 1)}.rels`
+}
+
 /**
  * Extract raw OOXML `<hyperlinks>` entries per worksheet in workbook order so
  * native internal `location` links (which omit `r:id` and are ignored by
- * ExcelJS 4.4.0), hyperlink tooltips, and formulas on external-hyperlink cells
- * are preserved on import.
+ * ExcelJS 4.4.0), hyperlink tooltips, external range/merged-cell targets from
+ * worksheet `.rels`, and formulas on external-hyperlink cells are preserved on
+ * import.
  */
 export function installWorksheetHyperlinksTap(
   styledWorkbook: ExcelJS.Workbook,
 ): () => Map<number, Map<string, RawWorksheetHyperlink>> {
   const capturedByModel: Array<{
     model: { id?: number } | undefined
+    sheetNo: string
     parsed: Map<string, RawWorksheetHyperlink>
   }> = []
+  const hyperlinkTargetsBySheetNo = new Map<string, Map<string, string>>()
   const xlsx = styledWorkbook.xlsx as unknown as {
     _processWorksheetEntry?: (
       stream: AsyncIterable<unknown>,
@@ -282,6 +340,29 @@ export function installWorksheetHyperlinksTap(
       options: unknown,
       path: string,
     ) => Promise<unknown>
+    _processWorksheetRelsEntry?: (
+      stream: AsyncIterable<unknown>,
+      model: {
+        worksheetRels?: Record<
+          string,
+          Array<{ Id?: unknown; Type?: unknown; Target?: unknown; TargetMode?: unknown }>
+        >
+      },
+      sheetNo: string,
+    ) => Promise<unknown>
+    reconcile?: (
+      model: {
+        worksheets?: Array<{
+          sheetNo?: string
+          hyperlinks?: Array<{ rId?: unknown }>
+        }>
+        worksheetRels?: Record<
+          string,
+          Array<{ Id?: unknown; Target?: unknown }>
+        >
+      },
+      options: unknown,
+    ) => unknown
   }
   if (typeof xlsx?._processWorksheetEntry !== 'function') {
     return () => new Map()
@@ -331,9 +412,59 @@ export function installWorksheetHyperlinksTap(
     }
     const res = await originalProcessWorksheet(replay(), model, sheetNo, options, path)
     if (parsed && parsed.size > 0) {
-      capturedByModel.push({ model: model?.worksheetHash?.[path], parsed })
+      capturedByModel.push({ model: model?.worksheetHash?.[path], sheetNo, parsed })
     }
     return res
+  }
+
+  if (typeof xlsx._processWorksheetRelsEntry === 'function') {
+    const originalProcessWorksheetRels = xlsx._processWorksheetRelsEntry.bind(xlsx)
+    xlsx._processWorksheetRelsEntry = async (stream, model, sheetNo) => {
+      const res = await originalProcessWorksheetRels(stream, model, sheetNo)
+      const rels = model?.worksheetRels?.[sheetNo]
+      if (Array.isArray(rels) && rels.length > 0) {
+        const targets = new Map<string, string>()
+        for (const rel of rels) {
+          if (!rel || typeof rel !== 'object') continue
+          const id = typeof rel.Id === 'string' ? rel.Id.trim() : ''
+          const type = typeof rel.Type === 'string' ? rel.Type.trim() : ''
+          const target = typeof rel.Target === 'string' ? rel.Target.trim() : ''
+          const targetMode = typeof rel.TargetMode === 'string' ? rel.TargetMode.trim().toLowerCase() : ''
+          if (!id || !target) continue
+          if (type.toLowerCase() !== HYPERLINK_REL_TYPE && !/\/hyperlink$/i.test(type)) continue
+          if (targetMode && targetMode !== 'external') continue
+          targets.set(id, target)
+        }
+        if (targets.size > 0) {
+          hyperlinkTargetsBySheetNo.set(sheetNo, targets)
+        }
+      }
+      return res
+    }
+  }
+
+  if (typeof xlsx.reconcile === 'function') {
+    const originalReconcile = xlsx.reconcile.bind(xlsx)
+    xlsx.reconcile = (model, options) => {
+      if (Array.isArray(model?.worksheets)) {
+        for (const ws of model.worksheets) {
+          if (!ws || !Array.isArray(ws.hyperlinks) || ws.hyperlinks.length === 0) continue
+          const rels = ws.sheetNo !== undefined ? model.worksheetRels?.[ws.sheetNo] : undefined
+          const validRelIds = new Set<string>()
+          if (Array.isArray(rels)) {
+            for (const rel of rels) {
+              if (rel && typeof rel.Id === 'string' && typeof rel.Target === 'string') {
+                validRelIds.add(rel.Id)
+              }
+            }
+          }
+          ws.hyperlinks = ws.hyperlinks.filter(
+            (hl) => !hl || typeof hl.rId !== 'string' || !hl.rId || validRelIds.has(hl.rId),
+          )
+        }
+      }
+      return originalReconcile(model, options)
+    }
   }
 
   return () => {
@@ -347,7 +478,9 @@ export function installWorksheetHyperlinksTap(
       const id = entry.model?.id
       if (typeof id !== 'number') continue
       const order = orderBySheetId.get(id)
-      if (order !== undefined) byOrder.set(order, entry.parsed)
+      if (order !== undefined) {
+        byOrder.set(order, attachTargetsToRawHyperlinks(entry.parsed, hyperlinkTargetsBySheetNo.get(entry.sheetNo)))
+      }
     }
     return byOrder
   }
@@ -374,13 +507,17 @@ export async function extractRawWorksheetHyperlinks(
   for (let index = 0; index < sheetPaths.length; index += 1) {
     try {
       const primaryPath = sheetPaths[index]
-      const file = (primaryPath ? zip.file(primaryPath) : null)
-        ?? zip.file(`xl/worksheets/sheet${index + 1}.xml`)
+      const fallbackPath = `xl/worksheets/sheet${index + 1}.xml`
+      const resolvedSheetPath = primaryPath && zip.file(primaryPath) ? primaryPath : fallbackPath
+      const file = zip.file(resolvedSheetPath)
       if (!file) continue
       const xml = await file.async('string')
       if (!/<(?:[A-Za-z_][\w.-]*:)?hyperlinks\b/i.test(xml)) continue
       const parsed = parseRawHyperlinksFromSheetXml(xml)
-      if (parsed) result.set(index, parsed)
+      if (!parsed) continue
+      const sheetRelsXml = await zip.file(worksheetRelsPathForSheet(resolvedSheetPath))?.async('string')
+      const targets = sheetRelsXml ? parseHyperlinkTargetsFromRelsXml(sheetRelsXml) : undefined
+      result.set(index, attachTargetsToRawHyperlinks(parsed, targets))
     } catch {
       // Swallow per-sheet parse failures so workbook opening never crashes.
     }
