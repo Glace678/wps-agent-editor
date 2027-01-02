@@ -19,6 +19,7 @@ import { checkpointDocumentJournal, findAnnotationOnPage, findEditableAnnotation
 import { applyStampAppearance, applyTextAppearance, updateStampAppearanceRect, updateTextAppearanceRect } from './mupdf-appearance'
 import { collectWaeAnnotationIds, graftPagesWithAnnotations } from './mupdf-graft'
 import { removeTargetedPageImage } from './mupdf-image-delete'
+import { collectPrunedOutlines, pruneDeletedPageLinks, writePrunedOutlines } from './mupdf-outlines'
 
 /**
  * Temporarily detach all pre-existing `/Annots` entries on a page while running
@@ -837,9 +838,39 @@ export function deletePages(
   if (unique.length >= count) {
     throw new PdfWorkerError('cannot-delete-last-page', 'Cannot delete the last remaining page of a PDF document')
   }
+  const deletedPageObjNums = new Set<number>()
+  withPdfHandles((own) => {
+    for (const pageIndex of unique) {
+      const pageObj = own(state.document.findPage(pageIndex))
+      if (pageObj.isIndirect()) {
+        deletedPageObjNums.add(pageObj.asIndirect())
+      }
+    }
+  })
+  const survivingPageIndices: number[] = []
+  for (let i = 0; i < count; i += 1) {
+    if (!seen.has(i)) {
+      survivingPageIndices.push(i)
+    }
+  }
+  const prunedOutlines = collectPrunedOutlines(state.document, survivingPageIndices)
+
   unique.sort((a, b) => b - a)
   for (const pageIndex of unique) {
     state.document.deletePage(pageIndex)
+  }
+
+  if (prunedOutlines.hadOutlines) {
+    withPdfHandles((own) => {
+      const trailer = own(state.document.getTrailer())
+      const root = own(trailer.get('Root'))
+      if (root.isDictionary()) {
+        writePrunedOutlines(state.document, root, prunedOutlines.nodes)
+      }
+    })
+  }
+  if (deletedPageObjNums.size > 0) {
+    pruneDeletedPageLinks(state.document, deletedPageObjNums)
   }
   invalidateAnnotationIndex(state)
 }
