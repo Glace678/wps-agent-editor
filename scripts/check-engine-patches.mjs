@@ -292,7 +292,10 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('renderPageBorders(pageEl, page, pageWidth, pageHeight, pageIndex)')
+      && source.includes('borderEl.className = "superdoc-page-borders";')
+      && source.includes('state.page.sectionPageIndex = Math.max(0, state.page.number - firstSectionPageNum);'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -398,7 +401,8 @@ for (const chunk of converterChunks) {
       && source.includes('__superdoc_hydrated_blob_registry__')
       && source.includes('#appendXml(node, out, insideDeletion = false, isRoot = false)')
       && source.includes('this._transientExportMedia = transientMedia;')
-      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);'),
+      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);')
+      && source.includes('const pgBorders = readSectPrPageBorders({ elements: sectPrElements });'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }

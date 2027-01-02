@@ -2306,6 +2306,12 @@ body .link-input-ctn .go-to-anchor a:hover {
   .word-editor-panel .superdoc-page * {
     visibility: visible !important;
   }
+
+  .word-editor-panel .superdoc-page .superdoc-page-borders {
+    visibility: visible !important;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
 }
 
 @media (forced-colors: active) {
