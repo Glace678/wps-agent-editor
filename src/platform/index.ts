@@ -18,6 +18,7 @@ export {
   configureTauriBindings,
   desktopTransport,
   detectDesktopRuntime,
+  getCurrentDesktopWindowLabel,
   isTauriAvailable,
 } from './transport'
 export type * from '@/types/desktop-api'

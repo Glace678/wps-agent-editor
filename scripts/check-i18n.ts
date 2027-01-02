@@ -299,7 +299,8 @@ const englishKeys = [...english.keys()].sort()
 // 1006 -> 1010: #725 added appShell recoveryNotice detail toggle & copy-path keys (+4).
 // 1010 -> 1019: added excelEditor unmodeled OOXML parts banner, confirm & category label keys (+9).
 // 1019 -> 1029: added errors.file-conflict (+1) and appShell external-change / save-conflict keys (+9).
-assert(englishKeys.length === 1029, `Expected 1029 translation keys, received ${englishKeys.length}.`)
+// 1029 -> 1031: added errors.conversation-conflict and agentUi.conversationConflictReloaded (+2).
+assert(englishKeys.length === 1031, `Expected 1031 translation keys, received ${englishKeys.length}.`)
 
 const flattenedByLocale = new Map<LanguageCode, Map<string, string>>()
 const localeBodies = {} as Record<LanguageCode, string>

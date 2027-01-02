@@ -8,6 +8,7 @@ import {
   createStreamFlushScheduler,
   flushActiveAgentRun,
   getLastConversationId,
+  isMainDesktopWindow,
   readLastActiveAgentId,
   registerAgentLifecycleFlusher,
   restoreLastAgentConversation,
@@ -57,6 +58,7 @@ function makeSummary(id: string, title = 'Saved Chat'): ConversationSummary {
     archived: false,
     sourceSize: 128,
     sourceModifiedAt: 1_700_000_000_000,
+    revision: 1,
   }
 }
 
@@ -387,9 +389,10 @@ async function testLastConversationPersistenceAndRestore(): Promise<void> {
   assert.equal(outcomeStale, 'skipped-stale')
   assert.equal(appliedStale, false)
 
-  // Missing from summaries -> clears stored pointer cleanly without calling getConversation
-  setLastConversationId('agent-a', 'conv-deleted-on-disk', storage)
+  // Missing from stale local summaries, but backend getConversation succeeds -> restores without clearing pointer
+  setLastConversationId('agent-a', 'conv-created-in-other-window', storage)
   let getMissingCalled = false
+  let restoredFromBackend: ConversationRecord | null = null
   const outcomeMissingSummary = await restoreLastAgentConversation({
     agentId: 'agent-a',
     summaries: [makeSummary('conv-other')],
@@ -401,14 +404,52 @@ async function testLastConversationPersistenceAndRestore(): Promise<void> {
     isCurrentLoadRequest: (s) => s === seq,
     getConversation: async (id) => {
       getMissingCalled = true
-      return makeConversationRecord(id)
+      return makeConversationRecord(id, 'Created in main window')
     },
-    applyConversation: () => {},
+    applyConversation: (_agentId, conv) => { restoredFromBackend = conv },
     storage,
   })
-  assert.equal(outcomeMissingSummary, 'cleared-missing')
-  assert.equal(getMissingCalled, false)
-  assert.equal(getLastConversationId('agent-a', storage), null, 'Missing summary pointer must be cleared')
+  assert.equal(outcomeMissingSummary, 'restored')
+  assert.equal(getMissingCalled, true, 'must query backend even when local summaries are stale')
+  assert.equal((restoredFromBackend as ConversationRecord | null)?.summary.id, 'conv-created-in-other-window')
+  assert.equal(
+    getLastConversationId('agent-a', storage),
+    'conv-created-in-other-window',
+    'pointer must NOT be cleared when conversation exists on backend',
+  )
+
+  // Secondary window (document-*) must not auto-restore or overwrite/clear shared pointer
+  assert.equal(isMainDesktopWindow('main'), true)
+  assert.equal(isMainDesktopWindow(undefined), true)
+  assert.equal(isMainDesktopWindow('document-1234-5678'), false)
+  setLastConversationId('agent-a', 'conv-main-active', storage)
+  let secondaryGetCalled = false
+  const outcomeSecondary = await restoreLastAgentConversation({
+    agentId: 'agent-a',
+    windowLabel: 'document-1234-5678',
+    summaries: [makeSummary('conv-main-active')],
+    hasUserInteracted: () => false,
+    isRunning: () => false,
+    hasExistingMessages: () => false,
+    isStillActiveAgent: () => true,
+    beginLoadRequest: () => ++seq,
+    isCurrentLoadRequest: (s) => s === seq,
+    getConversation: async (id) => {
+      secondaryGetCalled = true
+      return makeConversationRecord(id)
+    },
+    applyConversation: () => {
+      throw new Error('secondary window must not auto-apply main window conversation')
+    },
+    storage,
+  })
+  assert.equal(outcomeSecondary, 'skipped-secondary-window')
+  assert.equal(secondaryGetCalled, false)
+  assert.equal(
+    getLastConversationId('agent-a', storage),
+    'conv-main-active',
+    'secondary window startup must leave shared lastConversationId untouched',
+  )
 
   // Present in summaries, but getConversation rejects with ENOENT/not-found -> clears pointer cleanly
   setLastConversationId('agent-a', 'conv-raced-delete', storage)
@@ -541,6 +582,9 @@ function testSidebarSourceWiring(): void {
   assert.ok(sidebarSource.includes('streamFlushTimerRef'), 'AgentSidebar must schedule fallback timer alongside rAF')
   assert.ok(sidebarSource.includes("addEventListener('visibilitychange'"), 'AgentSidebar must flush on visibilitychange')
   assert.ok(sidebarSource.includes('restoreLastAgentConversation('), 'AgentSidebar must restore last conversation on mount')
+  assert.ok(sidebarSource.includes('isMainDesktopWindow('), 'AgentSidebar must isolate secondary windows from shared restore pointers')
+  assert.ok(sidebarSource.includes("subscribeDesktopEvent<AgentConversationsChangedEvent>(\n      'agents:conversations-changed'"), 'AgentSidebar must subscribe to cross-window agents:conversations-changed events')
+  assert.ok(sidebarSource.includes('persistConversationWithCas('), 'AgentSidebar must use CAS conflict-merging persistence')
 }
 
 async function main(): Promise<void> {

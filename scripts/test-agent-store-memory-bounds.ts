@@ -35,6 +35,7 @@ function makeSummary(id: string, title: string, messageCount: number): Conversat
     archived: false,
     sourceSize: 0,
     sourceModifiedAt: 0,
+    revision: 0,
   }
 }
 

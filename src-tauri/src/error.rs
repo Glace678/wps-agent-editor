@@ -35,6 +35,7 @@ pub mod codes {
     pub const AGENT_RUN_EXPIRED: &str = "agent-run-expired";
     pub const AGENT_UNAVAILABLE: &str = "agent-unavailable";
     pub const CANCELLED: &str = "cancelled";
+    pub const CONVERSATION_CONFLICT: &str = "conversation-conflict";
     pub const CONVERSATION_CORRUPT: &str = "conversation-corrupt";
     pub const DOCUMENT_PROCESSING_LIMIT: &str = "document-processing-limit";
     pub const DOCUMENT_REQUEST_EXPIRED: &str = "document-request-expired";
@@ -169,6 +170,7 @@ pub mod codes {
         AGENT_RUN_EXPIRED,
         AGENT_UNAVAILABLE,
         CANCELLED,
+        CONVERSATION_CONFLICT,
         CONVERSATION_CORRUPT,
         DOCUMENT_PROCESSING_LIMIT,
         DOCUMENT_REQUEST_EXPIRED,

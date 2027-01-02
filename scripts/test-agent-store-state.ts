@@ -3,10 +3,17 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  persistConversationWithCas,
+} from '../src/lib/agent-session-lifecycle'
+import {
   canApplyConversationDeleteClear,
   canApplyConversationLoad,
 } from '../src/lib/agent-turn-settlement'
-import { useAgentStore } from '../src/stores/agent.store'
+import {
+  mergePreservedConversationMessages,
+  useAgentStore,
+} from '../src/stores/agent.store'
+import type { ConversationRecord, ConversationSaveRequest } from '../src/types/generated'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -217,6 +224,7 @@ async function testDeleteAndLoadRaceWithSendPreservesActiveStream(): Promise<voi
         archived: false,
         sourceSize: 0,
         sourceModifiedAt: 0,
+        revision: 1,
       },
       messages: [{ role: 'user', content: 'stale history', timestamp: 1 }],
     })
@@ -492,6 +500,144 @@ function testCompleteAssistantStreamImmediateSealing(): void {
   assert.equal(useAgentStore.getState().messages['peer-b'][0].content, 'B-1 B-2')
 }
 
+async function testConversationRevisionCasConflictMergeAndRetry(): Promise<void> {
+  resetStore()
+  const store = useAgentStore.getState()
+  const agentId = 'assistant'
+  store.setActiveAgentId(agentId)
+
+  // New conversation starts at revision baseline 0
+  const freshId = store.ensureConversationId(agentId)
+  assert.equal(useAgentStore.getState().conversationRevisions[freshId], 0)
+
+  // Loading an existing conversation records its revision
+  const sharedConvId = 'conv-cas-shared'
+  const baseRecord: ConversationRecord = {
+    summary: {
+      id: sharedConvId,
+      title: 'Shared Chat',
+      source: 'native',
+      createdAt: 1_000,
+      updatedAt: 2_000,
+      messageCount: 2,
+      importedMessageCount: 0,
+      archived: false,
+      sourceSize: 0,
+      sourceModifiedAt: 0,
+      revision: 1,
+    },
+    messages: [
+      { role: 'user', content: 'U1', timestamp: 1_000 },
+      { role: 'assistant', content: 'A1', timestamp: 1_500 },
+    ],
+  }
+  store.loadConversation(agentId, baseRecord)
+  assert.equal(useAgentStore.getState().conversationRevisions[sharedConvId], 1)
+
+  // Simulate main window advancing disk to revision 2 with [U1, A1, U2_main, A2_main]
+  let diskRecord: ConversationRecord = {
+    summary: {
+      ...baseRecord.summary,
+      updatedAt: 3_000,
+      messageCount: 4,
+      revision: 2,
+    },
+    messages: [
+      { role: 'user', content: 'U1', timestamp: 1_000 },
+      { role: 'assistant', content: 'A1', timestamp: 1_500 },
+      { role: 'user', content: 'U2_main', timestamp: 2_500 },
+      { role: 'assistant', content: 'A2_main', timestamp: 3_000 },
+    ],
+  }
+
+  // Secondary window adds local turn U2_secondary on top of stale revision 1
+  const localMessages = [
+    { role: 'user' as const, content: 'U1', timestamp: 1_000 },
+    { role: 'assistant' as const, content: 'A1', timestamp: 1_500 },
+    { role: 'user' as const, content: 'U2_secondary', timestamp: 3_500 },
+  ]
+  const seenRequests: ConversationSaveRequest[] = []
+
+  const result = await persistConversationWithCas({
+    conversationId: sharedConvId,
+    localMessages,
+    resolveInitialMessages: async (_id, incoming) => incoming,
+    getExpectedRevision: (id) => useAgentStore.getState().conversationRevisions[id],
+    saveConversation: async (request) => {
+      seenRequests.push(request)
+      if (request.expectedRevision !== diskRecord.summary.revision) {
+        const conflictErr = Object.assign(new Error('Conversation conflict'), {
+          code: 'conversation-conflict',
+        })
+        throw conflictErr
+      }
+      diskRecord = {
+        summary: {
+          ...diskRecord.summary,
+          updatedAt: diskRecord.summary.updatedAt + 100,
+          messageCount: request.messages.length,
+          revision: diskRecord.summary.revision + 1,
+        },
+        messages: request.messages,
+      }
+      return diskRecord
+    },
+    getConversation: async () => diskRecord,
+    mergeMessages: mergePreservedConversationMessages,
+    onSaved: (record) => {
+      useAgentStore.getState().setConversationRevision(record.summary.id, record.summary.revision)
+      useAgentStore.getState().upsertConversationSummary(record.summary)
+    },
+    onMergedSaved: (record) => {
+      useAgentStore.getState().syncConversationRecord(record)
+    },
+  })
+
+  assert.equal(result.status, 'merged-retry')
+  assert.equal(seenRequests.length, 2, 'must attempt initial save then retry once with latest revision')
+  assert.equal(seenRequests[0].expectedRevision, 1)
+  assert.equal(seenRequests[1].expectedRevision, 2)
+  assert.deepEqual(
+    result.record.messages.map((m) => m.content),
+    ['U1', 'A1', 'U2_main', 'A2_main', 'U2_secondary'],
+    'merged retry must preserve both windows turns without duplicating shared prefix',
+  )
+  assert.equal(useAgentStore.getState().conversationRevisions[sharedConvId], 3)
+  assert.deepEqual(
+    (useAgentStore.getState().messages[agentId] || []).map((m) => m.content),
+    ['U1', 'A1', 'U2_main', 'A2_main', 'U2_secondary'],
+    'current window messages must refresh to merged history after conflict retry',
+  )
+
+  // Double conflict: if retry ALSO hits conversation-conflict, reload latest disk record without overwriting
+  let conflictNotified = false
+  const doubleConflictResult = await persistConversationWithCas({
+    conversationId: sharedConvId,
+    localMessages: [
+      ...result.record.messages,
+      { role: 'user', content: 'U3_lost_race', timestamp: 4_000 },
+    ],
+    resolveInitialMessages: async (_id, incoming) => incoming,
+    getExpectedRevision: (id) => useAgentStore.getState().conversationRevisions[id],
+    saveConversation: async () => {
+      throw Object.assign(new Error('Persistent conflict'), { code: 'conversation-conflict' })
+    },
+    getConversation: async () => ({
+      ...diskRecord,
+      summary: { ...diskRecord.summary, revision: 9 },
+    }),
+    mergeMessages: mergePreservedConversationMessages,
+    onSaved: () => {},
+    onConflictReloaded: (latest) => {
+      conflictNotified = true
+      useAgentStore.getState().syncConversationRecord(latest)
+    },
+  })
+  assert.equal(doubleConflictResult.status, 'reloaded-after-conflict')
+  assert.equal(conflictNotified, true, 'double conflict must trigger non-silent reload callback')
+  assert.equal(useAgentStore.getState().conversationRevisions[sharedConvId], 9)
+}
+
 async function main(): Promise<void> {
   testStaleStreamDeltaGating()
   testCompleteAssistantStreamSettlesAllRunBubbles()
@@ -499,6 +645,7 @@ async function main(): Promise<void> {
   await testDeleteAndLoadRaceWithSendPreservesActiveStream()
   testCollaborationEventStaleRunGating()
   testCompleteAssistantStreamImmediateSealing()
+  await testConversationRevisionCasConflictMergeAndRetry()
   console.log('Agent store state-machine tests passed')
 }
 

@@ -1,5 +1,11 @@
+import { getCurrentDesktopWindowLabel } from '@/platform/transport'
 import type { ChatMessage } from '@/types/agent'
-import type { ConversationRecord, ConversationSummary } from '@/types/generated'
+import type {
+  ConversationMessage,
+  ConversationRecord,
+  ConversationSaveRequest,
+  ConversationSummary,
+} from '@/types/generated'
 
 export type AgentLifecycleFlusher = () => Promise<void>
 
@@ -385,6 +391,13 @@ export function clearLastConversationIdIfMatches(
   }
 }
 
+export function isMainDesktopWindow(windowLabel?: string | null): boolean {
+  const resolved = windowLabel !== undefined
+    ? (windowLabel?.trim() || undefined)
+    : getCurrentDesktopWindowLabel()
+  return !resolved || resolved === 'main'
+}
+
 export function isConversationNotFoundError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error)
   const code = typeof error === 'object' && error !== null && 'code' in error
@@ -393,9 +406,17 @@ export function isConversationNotFoundError(error: unknown): boolean {
   return code === 'not-found' || /not found|enoent|no such file/i.test(message)
 }
 
+export function isConversationConflictError(error: unknown): boolean {
+  const code = typeof error === 'object' && error !== null && 'code' in error
+    ? String((error as { code?: unknown }).code)
+    : ''
+  return code === 'conversation-conflict'
+}
+
 export type RestoreConversationOutcome =
   | 'restored'
   | 'skipped-no-pointer'
+  | 'skipped-secondary-window'
   | 'skipped-user-active'
   | 'skipped-stale'
   | 'cleared-missing'
@@ -403,7 +424,8 @@ export type RestoreConversationOutcome =
 
 export interface RestoreLastAgentConversationParams {
   agentId: string
-  summaries: readonly ConversationSummary[]
+  summaries?: readonly ConversationSummary[]
+  windowLabel?: string | null
   hasUserInteracted: () => boolean
   isRunning: () => boolean
   hasExistingMessages: () => boolean
@@ -417,13 +439,16 @@ export interface RestoreLastAgentConversationParams {
 }
 
 /**
- * Restores the last active conversation for `agentId` after agents and summaries
- * have loaded on mount, skipping if the user already started a new chat or active run,
- * and clearing the stored pointer cleanly if the conversation no longer exists on disk.
+ * Restores the last active conversation for `agentId` after agents load on mount
+ * in the main window, skipping if the user already started a new chat or active run,
+ * and clearing the stored pointer only when the backend confirms `not-found`.
  */
 export async function restoreLastAgentConversation(
   params: RestoreLastAgentConversationParams,
 ): Promise<RestoreConversationOutcome> {
+  if (!isMainDesktopWindow(params.windowLabel)) {
+    return 'skipped-secondary-window'
+  }
   if (params.hasUserInteracted() || params.isRunning() || params.hasExistingMessages()) {
     return 'skipped-user-active'
   }
@@ -431,12 +456,6 @@ export async function restoreLastAgentConversation(
   const savedConversationId = getLastConversationId(params.agentId, params.storage)
   if (!savedConversationId) {
     return 'skipped-no-pointer'
-  }
-
-  const existsInSummaries = params.summaries.some((summary) => summary.id === savedConversationId)
-  if (!existsInSummaries) {
-    clearLastConversationId(params.agentId, params.storage)
-    return 'cleared-missing'
   }
 
   const requestSeq = params.beginLoadRequest()
@@ -460,5 +479,71 @@ export async function restoreLastAgentConversation(
     }
     params.onError?.(error)
     return 'failed'
+  }
+}
+
+export interface PersistConversationWithCasParams {
+  conversationId: string
+  localMessages: ConversationMessage[]
+  resolveInitialMessages: (
+    conversationId: string,
+    incoming: ConversationMessage[],
+  ) => Promise<ConversationMessage[]>
+  getExpectedRevision: (conversationId: string) => number | undefined
+  saveConversation: (request: ConversationSaveRequest) => Promise<ConversationRecord>
+  getConversation: (conversationId: string) => Promise<ConversationRecord>
+  mergeMessages: (
+    onDisk: readonly ConversationMessage[],
+    incoming: readonly ConversationMessage[],
+  ) => ConversationMessage[]
+  onSaved: (record: ConversationRecord) => void
+  onMergedSaved?: (record: ConversationRecord) => void
+  onConflictReloaded?: (latest: ConversationRecord) => void
+}
+
+export interface PersistConversationWithCasResult {
+  record: ConversationRecord
+  status: 'saved' | 'merged-retry' | 'reloaded-after-conflict'
+}
+
+export async function persistConversationWithCas(
+  params: PersistConversationWithCasParams,
+): Promise<PersistConversationWithCasResult> {
+  const messagesToSave = await params.resolveInitialMessages(
+    params.conversationId,
+    params.localMessages,
+  )
+  const expectedRevision = params.getExpectedRevision(params.conversationId) ?? 0
+  try {
+    const record = await params.saveConversation({
+      id: params.conversationId,
+      messages: messagesToSave,
+      expectedRevision,
+    })
+    params.onSaved(record)
+    return { record, status: 'saved' }
+  } catch (error) {
+    if (!isConversationConflictError(error)) {
+      throw error
+    }
+    const latest = await params.getConversation(params.conversationId)
+    const mergedMessages = params.mergeMessages(latest.messages, params.localMessages)
+    try {
+      const retried = await params.saveConversation({
+        id: params.conversationId,
+        messages: mergedMessages,
+        expectedRevision: latest.summary.revision,
+      })
+      params.onSaved(retried)
+      params.onMergedSaved?.(retried)
+      return { record: retried, status: 'merged-retry' }
+    } catch (retryError) {
+      if (!isConversationConflictError(retryError)) {
+        throw retryError
+      }
+      const freshest = await params.getConversation(params.conversationId).catch(() => latest)
+      params.onConflictReloaded?.(freshest)
+      return { record: freshest, status: 'reloaded-after-conflict' }
+    }
   }
 }

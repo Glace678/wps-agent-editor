@@ -134,6 +134,9 @@ pub struct ConversationSummary {
     #[serde(default)]
     #[cfg_attr(test, ts(type = "number"))]
     pub source_modified_at: u64,
+    #[serde(default)]
+    #[cfg_attr(test, ts(type = "number"))]
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -155,6 +158,9 @@ pub struct ConversationSaveRequest {
     #[cfg_attr(test, ts(optional))]
     pub title: Option<String>,
     pub messages: Vec<ConversationMessage>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub expected_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -633,6 +639,37 @@ impl ConversationStore {
             .iter()
             .find(|summary| summary.id == request.id)
             .cloned();
+        if let Some(expected_revision) = request.expected_revision {
+            match existing.as_ref() {
+                Some(existing_summary) if existing_summary.revision != expected_revision => {
+                    return Err(AppError::new(
+                        crate::error::codes::CONVERSATION_CONFLICT,
+                        "Conversation was updated in another window before saving",
+                    )
+                    .with_details(serde_json::json!({
+                        "conversationId": request.id,
+                        "expectedRevision": expected_revision,
+                        "actualRevision": existing_summary.revision,
+                        "actualUpdatedAt": existing_summary.updated_at,
+                        "actualMessageCount": existing_summary.message_count,
+                    })));
+                }
+                None if expected_revision != 0 => {
+                    return Err(AppError::new(
+                        crate::error::codes::CONVERSATION_CONFLICT,
+                        "Conversation does not exist at the expected revision",
+                    )
+                    .with_details(serde_json::json!({
+                        "conversationId": request.id,
+                        "expectedRevision": expected_revision,
+                        "actualRevision": 0u64,
+                        "actualUpdatedAt": 0u64,
+                        "actualMessageCount": 0usize,
+                    })));
+                }
+                _ => {}
+            }
+        }
         if existing.is_none() && current.len() >= self.max_conversations {
             return Err(AppError::new(
                 crate::error::codes::REQUEST_TOO_LARGE,
@@ -666,11 +703,14 @@ impl ConversationStore {
                 .as_ref()
                 .map(|summary| summary.created_at)
                 .unwrap_or(now),
-            updated_at: now,
+            updated_at: existing
+                .as_ref()
+                .map(|summary| now.max(summary.updated_at.saturating_add(1)))
+                .unwrap_or(now),
             message_count: request.messages.len(),
             imported_message_count: existing
                 .as_ref()
-                .map(|summary| summary.imported_message_count)
+                .map(|summary| summary.imported_message_count.min(request.messages.len()))
                 .unwrap_or(0),
             source_thread_id: existing
                 .as_ref()
@@ -693,6 +733,10 @@ impl ConversationStore {
                 .as_ref()
                 .map(|summary| summary.source_modified_at)
                 .unwrap_or(0),
+            revision: existing
+                .as_ref()
+                .map(|summary| summary.revision.saturating_add(1))
+                .unwrap_or(1),
         };
         let record = ConversationRecord {
             summary: summary.clone(),
@@ -874,10 +918,14 @@ impl ConversationStore {
                             MAX_CONVERSATION_RECORD_BYTES,
                             false,
                         ) {
+                            let safe_imported_count = existing_record
+                                .summary
+                                .imported_message_count
+                                .min(existing_record.messages.len());
                             let continuation = existing_record
                                 .messages
                                 .into_iter()
-                                .skip(existing_record.summary.imported_message_count);
+                                .skip(safe_imported_count);
                             for message in continuation {
                                 if record.messages.len() >= MAX_MESSAGES_PER_CONVERSATION {
                                     break;
@@ -892,6 +940,13 @@ impl ConversationStore {
                     }
                     record.summary.imported_message_count = imported_message_count;
                     record.summary.message_count = record.messages.len();
+                    let previous_revision = pending_existing
+                        .as_ref()
+                        .map(|summary| summary.revision)
+                        .or_else(|| existing_summary.as_ref().map(|summary| summary.revision));
+                    record.summary.revision = previous_revision
+                        .map(|revision| revision.saturating_add(1))
+                        .unwrap_or(1);
                     if let Some(existing) = existing_summary.as_ref() {
                         record.summary.updated_at =
                             record.summary.updated_at.max(existing.updated_at);
@@ -1277,6 +1332,7 @@ mod concurrency_tests {
                         provider_id: None,
                         model: None,
                     }],
+                    expected_revision: None,
                 })
                 .unwrap();
         }
@@ -1340,6 +1396,7 @@ mod concurrency_tests {
                     provider_id: None,
                     model: None,
                 }],
+                expected_revision: None,
             })
             .unwrap();
 
@@ -1404,6 +1461,7 @@ mod concurrency_tests {
                 id: target_id.into(),
                 title: None,
                 messages: local_messages,
+                expected_revision: None,
             })
             .unwrap();
 
@@ -1439,6 +1497,7 @@ mod concurrency_tests {
             archived: true,
             source_size: 4096,
             source_modified_at: 1_700_000_000_500,
+            revision: 1,
         };
         let record = ConversationRecord {
             summary: summary.clone(),
@@ -1525,6 +1584,7 @@ mod concurrency_tests {
             archived: false,
             source_size: 128,
             source_modified_at: updated_at,
+            revision: 0,
         })
     }
 

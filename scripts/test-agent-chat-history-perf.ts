@@ -126,6 +126,7 @@ function makeConversations(count: number, nowMs: number): ConversationSummary[] 
       archived: idx % 7 === 0,
       sourceSize: 1024,
       sourceModifiedAt: updatedAt,
+      revision: 0,
     }
   })
 }
@@ -208,6 +209,7 @@ async function main() {
       archived: false,
       sourceSize: 512,
       sourceModifiedAt: recentTs,
+      revision: 0,
     },
     {
       id: 'conv-old',
@@ -223,6 +225,7 @@ async function main() {
       archived: true,
       sourceSize: 2048,
       sourceModifiedAt: oldTs,
+      revision: 0,
     },
     {
       id: 'conv-plain',
@@ -235,6 +238,7 @@ async function main() {
       archived: false,
       sourceSize: 128,
       sourceModifiedAt: recentTs - 1000,
+      revision: 0,
     },
   ]
 
