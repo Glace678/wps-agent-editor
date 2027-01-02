@@ -1,7 +1,6 @@
 import type ExcelJS from 'exceljs'
-import JSZip from 'jszip'
+import type JSZip from 'jszip'
 import { rewriteFormulaSheetNames, type Sheet } from '@fortune-sheet/core'
-import { asArrayBuffer } from './xlsx-coordinates'
 import type { XlsxPreservedPartsSnapshot } from './xlsx-preserved-parts'
 import { parseXmlAttributes, unescapeXmlText } from './xlsx-xml'
 
@@ -618,31 +617,4 @@ export async function applyDefinedNamesPatchesToZip(
 
   zip.file(entry.name, patchedXml)
   return true
-}
-
-/**
- * Patch `<definedNames>` into `xl/workbook.xml` after ExcelJS serialization so
- * global and sheet-scoped defined names (including formulas, constants, hidden
- * flags, and remapped `localSheetId` indices) survive round-trip cleanly.
- */
-export async function patchDefinedNamesInXlsxBuffer(
-  buffer: ArrayBuffer,
-  orderedSheets: readonly Sheet[],
-  exportedSheetNames: readonly string[],
-  metadata: XlsxWorkbookMetadata | undefined,
-): Promise<ArrayBuffer> {
-  const resolved = resolveDefinedNamesForExport(orderedSheets, exportedSheetNames, metadata)
-  if (resolved.length === 0) return buffer
-
-  const zip = await JSZip.loadAsync(buffer)
-  const modified = await applyDefinedNamesPatchesToZip(
-    zip,
-    orderedSheets,
-    exportedSheetNames,
-    metadata,
-  )
-  if (!modified) return buffer
-
-  const out = await zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
-  return asArrayBuffer(out)
 }

@@ -2206,17 +2206,3 @@ export async function applyDuplicateValuePatchesToZip(
   }
   return modified
 }
-
-export async function patchDuplicateValueRulesInXlsxBuffer(
-  workbook: ExcelJS.Workbook,
-  buffer: ArrayBuffer,
-): Promise<ArrayBuffer> {
-  const pendingBySheetPath = collectPendingDuplicateValuePatches(workbook)
-  if (pendingBySheetPath.size === 0) return buffer
-
-  const { default: JSZip } = await import('jszip')
-  const zip = await JSZip.loadAsync(buffer)
-  const modified = await applyDuplicateValuePatchesToZip(zip, pendingBySheetPath)
-  if (!modified) return buffer
-  return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
-}

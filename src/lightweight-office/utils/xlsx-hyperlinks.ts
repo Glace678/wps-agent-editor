@@ -545,24 +545,3 @@ export async function applyHyperlinkPatchesToZip(
 
   return modified
 }
-
-/**
- * Patch exported XLSX worksheet XML (and `.rels` for external formula links)
- * after `workbook.xlsx.writeBuffer()` to emit standard OOXML internal
- * `<hyperlink ref="..." location="..." tooltip="..."/>` elements without bogus
- * `r:id` relationships, and attach hyperlinks to formula cells without altering
- * `<f>` or `<v>`.
- */
-export async function patchHyperlinksInXlsxBuffer(
-  workbook: ExcelJS.Workbook,
-  _sheets: readonly Sheet[],
-  deferredHyperlinks: ReadonlyMap<number, readonly DeferredWorksheetHyperlink[]>,
-  buffer: ArrayBuffer,
-): Promise<ArrayBuffer> {
-  if (!hasPendingHyperlinkPatches(deferredHyperlinks)) return buffer
-
-  const zip = await JSZip.loadAsync(buffer)
-  const modified = await applyHyperlinkPatchesToZip(workbook, zip, deferredHyperlinks)
-  if (!modified) return buffer
-  return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' })
-}
