@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict'
 import { initializeMuPdf, mupdf, PdfWorkerError, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
 import { createImageAnnotation, updateAnnotationGeometry, upsertTextAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
-import { readWaeRecord } from '../src/lightweight-office/pdf/mupdf-annotations'
+import { listAnnotations, readWaeRecord } from '../src/lightweight-office/pdf/mupdf-annotations'
+import { renderPage } from '../src/lightweight-office/pdf/mupdf-content'
+import { denormalizeRect } from '../src/lightweight-office/pdf/mupdf-geometry'
 import { withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
-import type { PdfImageAnnotationRecord, PdfTextAnnotationRecord } from '../src/lightweight-office/pdf/mupdf-protocol'
+import type {
+  PdfExternalAnnotationRecord,
+  PdfImageAnnotationRecord,
+  PdfNormalizedRect,
+  PdfTextAnnotationRecord,
+} from '../src/lightweight-office/pdf/mupdf-protocol'
 
 interface AppearanceSnapshot {
   rect: [number, number, number, number]
@@ -293,11 +300,325 @@ async function testUncachedCustomFontThrowsInsteadOfCorrupting(): Promise<void> 
   }
 }
 
+function openStateFromBytes(pdfBytes: Uint8Array, documentId: string): OpenDocumentState {
+  const document = new mupdf.PDFDocument(pdfBytes)
+  document.enableJournal()
+  return {
+    documentId,
+    document,
+    encrypted: false,
+    authenticated: true,
+    journalEnabled: true,
+    savedJournalPosition: 0,
+    fonts: new PdfFontLruCache(),
+    fontDescriptors: new Map(),
+  }
+}
+
+function saveStateToBytes(state: OpenDocumentState): Uint8Array {
+  return withPdfHandles((own) => {
+    const buf = own(state.document.saveToBuffer(''))
+    return Uint8Array.from(buf.asUint8Array())
+  })
+}
+
+function readFirstAnnotationApStream(state: OpenDocumentState, pageIndex: number): string | null {
+  return withPdfHandles((own) => {
+    const page = own(state.document.loadPage(pageIndex))
+    const annotations = page.getAnnotations()
+    try {
+      assert.equal(annotations.length, 1, `expected exactly one annotation on page ${pageIndex}`)
+      const annotObj = own(annotations[0]!.getObject())
+      const ap = own(annotObj.get('AP'))
+      if (!ap.isDictionary()) return null
+      const normal = own(ap.get('N'))
+      if (!normal.isStream()) return null
+      return own(normal.readStream()).asString()
+    } finally {
+      for (const a of annotations) a.destroy()
+    }
+  })
+}
+
+interface RenderedInkMetrics {
+  nonWhitePixels: number
+  normalizedBounds: PdfNormalizedRect | null
+}
+
+async function measureRenderedInk(state: OpenDocumentState, pageIndex: number, targetWidth = 400): Promise<RenderedInkMetrics> {
+  const rendered = await renderPage(state, pageIndex, targetWidth, 0)
+  assert.ok(rendered.rgba, `expected RGBA render output for page ${pageIndex}`)
+  const bytes = new Uint8Array(rendered.rgba)
+  const { width, height } = rendered
+  let nonWhitePixels = 0
+  let minX = width
+  let minY = height
+  let maxX = -1
+  let maxY = -1
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const idx = (y * width + x) * 4
+      if (bytes[idx]! < 245 || bytes[idx + 1]! < 245 || bytes[idx + 2]! < 245) {
+        nonWhitePixels += 1
+        if (x < minX) minX = x
+        if (y < minY) minY = y
+        if (x > maxX) maxX = x
+        if (y > maxY) maxY = y
+      }
+    }
+  }
+  if (nonWhitePixels === 0) {
+    return { nonWhitePixels: 0, normalizedBounds: null }
+  }
+  return {
+    nonWhitePixels,
+    normalizedBounds: {
+      x: minX / width,
+      y: minY / height,
+      width: (maxX - minX + 1) / width,
+      height: (maxY - minY + 1) / height,
+    },
+  }
+}
+
+function assertNormalizedRectClose(
+  actual: PdfNormalizedRect | null,
+  expected: PdfNormalizedRect,
+  tolerance: number,
+  label: string,
+): void {
+  assert.ok(actual, `${label}: expected non-empty rendered ink bounds`)
+  assert.ok(
+    Math.abs(actual.x - expected.x) < tolerance,
+    `${label}: x mismatch actual=${actual.x.toFixed(4)} expected=${expected.x.toFixed(4)}`,
+  )
+  assert.ok(
+    Math.abs(actual.y - expected.y) < tolerance,
+    `${label}: y mismatch actual=${actual.y.toFixed(4)} expected=${expected.y.toFixed(4)}`,
+  )
+  assert.ok(
+    Math.abs(actual.width - expected.width) < tolerance,
+    `${label}: width mismatch actual=${actual.width.toFixed(4)} expected=${expected.width.toFixed(4)}`,
+  )
+  assert.ok(
+    Math.abs(actual.height - expected.height) < tolerance,
+    `${label}: height mismatch actual=${actual.height.toFixed(4)} expected=${expected.height.toFixed(4)}`,
+  )
+}
+
+function createExternalFreeTextFixturePdf(options: {
+  mediaBox: [number, number, number, number]
+  cropBox?: [number, number, number, number]
+  rotate?: 0 | 90 | 180 | 270
+  userUnit?: number
+  initialRect: PdfNormalizedRect
+  customApStream?: string
+}): Uint8Array {
+  return withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const pageObj = own(doc.addPage(options.mediaBox, options.rotate ?? 0, {}, ''))
+    if (options.cropBox) {
+      const crop = own(doc.newArray())
+      for (const value of options.cropBox) crop.push(value)
+      pageObj.put('CropBox', crop)
+    }
+    if (options.userUnit !== undefined) {
+      pageObj.put('UserUnit', options.userUnit)
+    }
+    doc.insertPage(-1, pageObj)
+
+    const page = own(doc.loadPage(0))
+    const rawRect = denormalizeRect(page, options.initialRect)
+    if (options.customApStream !== undefined) {
+      const annot = own(page.createAnnotation('FreeText'))
+      annot.setRect(rawRect)
+      annot.setContents('External FreeText')
+      annot.setColor([0.92, 0.35, 0.15])
+      const resources = own(doc.newDictionary())
+      const streamBuf = own(new mupdf.Buffer())
+      streamBuf.writeLine(options.customApStream)
+      annot.setAppearance(null, null, [1, 0, 0, 1, 0, 0], [0, 0, 120, 40], resources, streamBuf)
+    } else {
+      // Build a raw FreeText annotation dictionary with no /AP entry so saveToBuffer
+      // preserves the missing appearance stream (matching third-party PDFs without /AP).
+      const mediaH = options.mediaBox[3] - options.mediaBox[1]
+      const pdfRect = own(doc.newArray())
+      pdfRect.push(rawRect[0])
+      pdfRect.push(options.mediaBox[1] + mediaH - rawRect[3])
+      pdfRect.push(rawRect[2])
+      pdfRect.push(options.mediaBox[1] + mediaH - rawRect[1])
+      const colorArr = own(doc.newArray())
+      colorArr.push(0.92)
+      colorArr.push(0.35)
+      colorArr.push(0.15)
+      const annotDict = own(doc.newDictionary())
+      annotDict.put('Type', own(doc.newName('Annot')))
+      annotDict.put('Subtype', own(doc.newName('FreeText')))
+      annotDict.put('Rect', pdfRect)
+      annotDict.put('Contents', own(doc.newString('External FreeText')))
+      annotDict.put('DA', own(doc.newString('0 0 0 rg /Helv 12 Tf')))
+      annotDict.put('C', colorArr)
+      const annotRef = own(doc.addObject(annotDict))
+      const annotsArr = own(doc.newArray())
+      annotsArr.push(annotRef)
+      pageObj.put('Annots', annotsArr)
+    }
+
+    const buf = own(doc.saveToBuffer(''))
+    return Uint8Array.from(buf.asUint8Array())
+  })
+}
+
+async function testExternalFreeTextPreservesCustomAppearance(): Promise<void> {
+  const customApStream = '0.92 0.35 0.15 rg 0 0 120 40 re f 0.12 0.24 0.78 RG 2 w 1 1 118 38 re S'
+  const cases: Array<{
+    name: string
+    mediaBox: [number, number, number, number]
+    cropBox?: [number, number, number, number]
+    rotate?: 0 | 90 | 180 | 270
+    userUnit?: number
+    initialRect: PdfNormalizedRect
+    targetRect: PdfNormalizedRect
+  }> = [
+    {
+      name: 'control page (Rotate=0)',
+      mediaBox: [0, 0, 400, 500],
+      rotate: 0,
+      initialRect: { x: 0.1, y: 0.15, width: 0.3, height: 0.1 },
+      targetRect: { x: 0.45, y: 0.55, width: 0.3, height: 0.1 },
+    },
+    {
+      name: 'negative-origin CropBox + Rotate=90 page',
+      mediaBox: [-120, -80, 480, 520],
+      cropBox: [-80, -40, 320, 460],
+      rotate: 90,
+      initialRect: { x: 0.12, y: 0.18, width: 0.24, height: 0.16 },
+      targetRect: { x: 0.48, y: 0.42, width: 0.24, height: 0.16 },
+    },
+    {
+      name: 'UserUnit=2 + Rotate=90 page',
+      mediaBox: [0, 0, 400, 500],
+      rotate: 90,
+      userUnit: 2,
+      initialRect: { x: 0.15, y: 0.2, width: 0.25, height: 0.15 },
+      targetRect: { x: 0.5, y: 0.45, width: 0.25, height: 0.15 },
+    },
+  ]
+
+  for (const testCase of cases) {
+    const initialBytes = createExternalFreeTextFixturePdf({
+      mediaBox: testCase.mediaBox,
+      cropBox: testCase.cropBox,
+      rotate: testCase.rotate,
+      userUnit: testCase.userUnit,
+      initialRect: testCase.initialRect,
+      customApStream,
+    })
+
+    const state = openStateFromBytes(initialBytes, `ext-ft-${testCase.name}`)
+    let reopened: OpenDocumentState | null = null
+    try {
+      const annotations = listAnnotations(state, false)
+      assert.equal(annotations.length, 1, `${testCase.name}: expected 1 external annotation`)
+      const extRecord = annotations[0]!
+      assert.equal(extRecord.type, 'external', `${testCase.name}: expected external annotation`)
+      assert.equal(extRecord.subtype, 'FreeText', `${testCase.name}: expected FreeText subtype`)
+
+      const beforeApStream = readFirstAnnotationApStream(state, 0)
+      assert.ok(beforeApStream && beforeApStream.includes('0.92 0.35 0.15 rg'), `${testCase.name}: expected custom /AP/N stream before move`)
+      const beforeInk = await measureRenderedInk(state, 0)
+      assert.ok(beforeInk.nonWhitePixels > 500, `${testCase.name}: expected substantial filled ink before move, got ${beforeInk.nonWhitePixels}`)
+      assertNormalizedRectClose(beforeInk.normalizedBounds, testCase.initialRect, 0.01, `${testCase.name} before move`)
+
+      const movedRecord: PdfExternalAnnotationRecord = {
+        ...extRecord,
+        rect: testCase.targetRect,
+      }
+      withOperation(state, `Move external FreeText (${testCase.name})`, () => {
+        updateAnnotationGeometry(state, movedRecord)
+      })
+
+      const inMemoryApStream = readFirstAnnotationApStream(state, 0)
+      assert.equal(inMemoryApStream, beforeApStream, `${testCase.name}: /AP/N stream must not be overwritten in memory`)
+      const inMemoryInk = await measureRenderedInk(state, 0)
+      assert.ok(
+        Math.abs(inMemoryInk.nonWhitePixels - beforeInk.nonWhitePixels) / beforeInk.nonWhitePixels < 0.05,
+        `${testCase.name}: in-memory non-white pixel count changed unexpectedly (${beforeInk.nonWhitePixels} -> ${inMemoryInk.nonWhitePixels})`,
+      )
+      assertNormalizedRectClose(inMemoryInk.normalizedBounds, testCase.targetRect, 0.01, `${testCase.name} in-memory after move`)
+
+      const savedBytes = saveStateToBytes(state)
+      reopened = openStateFromBytes(savedBytes, `ext-ft-reopened-${testCase.name}`)
+
+      const reopenedApStream = readFirstAnnotationApStream(reopened, 0)
+      assert.equal(reopenedApStream, beforeApStream, `${testCase.name}: /AP/N stream must be preserved after save and reopen`)
+      const reopenedInk = await measureRenderedInk(reopened, 0)
+      assert.ok(
+        Math.abs(reopenedInk.nonWhitePixels - beforeInk.nonWhitePixels) / beforeInk.nonWhitePixels < 0.05,
+        `${testCase.name}: reopened non-white pixel count changed unexpectedly (${beforeInk.nonWhitePixels} -> ${reopenedInk.nonWhitePixels})`,
+      )
+      assertNormalizedRectClose(reopenedInk.normalizedBounds, testCase.targetRect, 0.01, `${testCase.name} reopened after move`)
+    } finally {
+      if (reopened) destroyState(reopened)
+      destroyState(state)
+    }
+  }
+}
+
+async function testExternalFreeTextWithoutAppearanceStillRebuilds(): Promise<void> {
+  const initialRect: PdfNormalizedRect = { x: 0.1, y: 0.15, width: 0.35, height: 0.1 }
+  const targetRect: PdfNormalizedRect = { x: 0.4, y: 0.5, width: 0.35, height: 0.1 }
+  const initialBytes = createExternalFreeTextFixturePdf({
+    mediaBox: [0, 0, 400, 500],
+    rotate: 0,
+    initialRect,
+  })
+
+  const state = openStateFromBytes(initialBytes, 'ext-ft-missing-ap')
+  let reopened: OpenDocumentState | null = null
+  try {
+    assert.equal(readFirstAnnotationApStream(state, 0), null, 'expected fixture external FreeText to have no /AP/N before move')
+    const annotations = listAnnotations(state, false)
+    assert.equal(annotations.length, 1)
+    const extRecord = annotations[0]!
+    assert.equal(extRecord.type, 'external')
+    assert.equal(extRecord.subtype, 'FreeText')
+
+    withOperation(state, 'Move external FreeText without /AP', () => {
+      updateAnnotationGeometry(state, {
+        ...extRecord,
+        rect: targetRect,
+      })
+    })
+
+    const savedBytes = saveStateToBytes(state)
+    reopened = openStateFromBytes(savedBytes, 'ext-ft-missing-ap-reopened')
+
+    const rebuiltApStream = readFirstAnnotationApStream(reopened, 0)
+    assert.ok(rebuiltApStream && rebuiltApStream.length > 0, 'expected update() to generate a renderable /AP/N stream when missing')
+    const reopenedInk = await measureRenderedInk(reopened, 0)
+    assert.ok(reopenedInk.nonWhitePixels > 0, 'expected rebuilt external FreeText to render visible pixels')
+    assert.ok(reopenedInk.normalizedBounds, 'expected ink bounds for rebuilt external FreeText')
+    assert.ok(
+      reopenedInk.normalizedBounds.x >= targetRect.x - 0.02
+      && reopenedInk.normalizedBounds.y >= targetRect.y - 0.02
+      && reopenedInk.normalizedBounds.x + reopenedInk.normalizedBounds.width <= targetRect.x + targetRect.width + 0.02
+      && reopenedInk.normalizedBounds.y + reopenedInk.normalizedBounds.height <= targetRect.y + targetRect.height + 0.02,
+      `expected rebuilt ink bounds ${JSON.stringify(reopenedInk.normalizedBounds)} inside target rect ${JSON.stringify(targetRect)}`,
+    )
+  } finally {
+    if (reopened) destroyState(reopened)
+    destroyState(state)
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   await testFreeTextGeometryUpdatePreservesCustomAppearance()
   await testStampImageGeometryUpdateStillWorks()
   await testUncachedCustomFontThrowsInsteadOfCorrupting()
+  await testExternalFreeTextPreservesCustomAppearance()
+  await testExternalFreeTextWithoutAppearanceStillRebuilds()
   console.log('PASS: FreeText geometry update preserves custom appearance')
 }
 
