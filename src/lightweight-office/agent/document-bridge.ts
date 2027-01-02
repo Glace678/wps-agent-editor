@@ -1902,6 +1902,9 @@ function validateBatchSubCommand(
       if (!state.pdfAdapter.insertText) {
         return 'PDF text insertion is not available for this document'
       }
+      if (typeof state.pdfAdapter.canAnnotate === 'function' && !state.pdfAdapter.canAnnotate()) {
+        return 'This PDF does not permit annotation changes.'
+      }
       if (!(sub.text ?? '').trim()) {
         return 'Empty text'
       }

@@ -806,6 +806,10 @@ async function previewPdfCommand(
   }
 
   if (command.action === 'insertText' || command.action === 'appendParagraph') {
+    if (typeof snapshot.pdfAdapter.canAnnotate === 'function' && !snapshot.pdfAdapter.canAnnotate()) {
+      const error = 'This PDF does not permit annotation changes.'
+      return { ...base, canApply: false, locationLabel: '', summary: error, hunks: [], error }
+    }
     const text = (command.text ?? '').trim()
     if (!text) {
       return { ...base, canApply: false, locationLabel: '', summary: 'Empty text', hunks: [], error: 'Empty text' }

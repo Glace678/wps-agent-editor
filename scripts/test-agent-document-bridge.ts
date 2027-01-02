@@ -50,6 +50,10 @@ import {
 } from '../src/lib/cache-lifecycle'
 import { AGENT_BRIDGE_SETTLED_CACHE_BUDGETS } from '../src/lib/memory-tier'
 import {
+  createVirtualPdfDocument,
+  stepVirtualPdfBatch,
+} from '../src/lightweight-office/agent/virtual-batch-state'
+import {
   computeNonOverlappingInsertRect,
   createPdfBridgeAdapter,
   PDF_SLICE_SAFE_BYTES,
@@ -8813,26 +8817,32 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
     initialAnnotations?: Array<{ id: string; pageIndex: number; text: string }>
     currentPage?: number
     canAnnotate?: boolean
+    canEdit?: boolean
     bodyDrafts?: Map<string, PdfBodyDraftGuardEntry>
     onBeforeStepReplace?: (callIndex: number) => void
   }) => {
-    let annotations: PdfTextAnnotationRecord[] = (config.initialAnnotations ?? []).map((item, idx) => ({
-      id: item.id,
-      type: 'text',
-      pageIndex: item.pageIndex,
-      rect: { x: 0.1, y: 0.1 + idx * 0.08, width: 0.5, height: 0.05 },
-      text: item.text,
-      font: {
-        fontId: fallbackFace.fontId,
-        familyName: fallbackFace.familyName,
-        faceIndex: fallbackFace.faceIndex,
-        weight: fallbackFace.weight,
-        style: fallbackFace.style,
-      },
-      fontSize: 12,
-      underline: false,
-      color: '#000000',
-    }))
+    const sortHarnessAnnotations = (list: PdfTextAnnotationRecord[]): PdfTextAnnotationRecord[] =>
+      [...list].sort((a, b) => a.pageIndex - b.pageIndex)
+
+    let annotations: PdfTextAnnotationRecord[] = sortHarnessAnnotations(
+      (config.initialAnnotations ?? []).map((item, idx) => ({
+        id: item.id,
+        type: 'text',
+        pageIndex: item.pageIndex,
+        rect: { x: 0.1, y: 0.1 + idx * 0.08, width: 0.5, height: 0.05 },
+        text: item.text,
+        font: {
+          fontId: fallbackFace.fontId,
+          familyName: fallbackFace.familyName,
+          faceIndex: fallbackFace.faceIndex,
+          weight: fallbackFace.weight,
+          style: fallbackFace.style,
+        },
+        fontSize: 12,
+        underline: false,
+        color: '#000000',
+      })),
+    )
     let pagesBody: HarnessPageParagraph[][] = config.pageParagraphs.map((page) =>
       page.map((p) => ({ text: p.text, rect: p.rect ? { ...p.rect } : undefined })),
     )
@@ -8905,7 +8915,9 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
           const rect = item.rect ?? { x: 0.1, y: 0.2 + idx * 0.1, width: 0.6, height: 0.05 }
           return !(Math.abs(rect.x - redactionRect.x) < 1e-6 && Math.abs(rect.y - redactionRect.y) < 1e-6)
         })
-        annotations = [...annotations, record]
+        if (record.text) {
+          annotations = sortHarnessAnnotations([...annotations, record])
+        }
         return makeResult()
       },
       async undo() {
@@ -8924,6 +8936,7 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
       filePath: 'virtual-pdf-test.pdf',
       pages: pagesRef.current,
       canAnnotate: config.canAnnotate ?? true,
+      ...(config.canEdit !== undefined ? { canEdit: config.canEdit } : {}),
       clientRef,
       pagesRef,
       currentPageRef,
@@ -8953,7 +8966,7 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
         if (existingIdx >= 0) {
           annotations[existingIdx] = record
         } else {
-          annotations = [...annotations, record]
+          annotations = sortHarnessAnnotations([...annotations, record])
         }
         return makeResult()
       },
@@ -9486,6 +9499,281 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
       () => Promise.resolve(h.adapter.captureVirtualSnapshot!()),
       /PDF changed during snapshot capture/,
     )
+    documentBridge.clear()
+  }
+
+  // 18. Multi-page annotation page-order parity: Page 1 insertText / body replace sorts ahead of existing Page 2 annotation.
+  {
+    const unsortedDoc = createVirtualPdfDocument({
+      pageCount: 3,
+      currentPage: 1,
+      annotations: [
+        { id: 'a-p3', pageIndex: 2, text: 'Page 3 note' },
+        { id: 'a-p1-a', pageIndex: 0, text: 'Page 1 note A' },
+        { id: 'a-p1-b', pageIndex: 0, text: 'Page 1 note B' },
+      ],
+      bodyParagraphs: [],
+    })
+    assert.deepEqual(
+      unsortedDoc.annotations.map((a) => a.id),
+      ['a-p1-a', 'a-p1-b', 'a-p3'],
+      'createVirtualPdfDocument must stably sort annotations by ascending pageIndex',
+    )
+
+    // 18a. insertText(position: 'start') on Page 1 with existing Page 2 annotation, then replace occurrence: 1.
+    const hInsert = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Body P1' }], [{ text: 'Body P2' }]],
+      initialAnnotations: [{ id: 'p2-existing', pageIndex: 1, text: 'SharedTag on page 2' }],
+      currentPage: 2,
+    })
+    documentBridge.setPdfAdapter(hInsert.adapter, '/virtual/page-order-insert.pdf')
+    const insertBatchCmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'insert_text', args: { text: 'SharedTag on page 1', position: 'start' } },
+        { tool: 'replace_text', args: { search: 'SharedTag', replace: 'UpdatedTag', occurrence: 1 } },
+      ],
+    }
+    const insertPreview = await documentBridge.preview(insertBatchCmd)
+    assert.equal(insertPreview.canApply, true)
+    assert.equal(insertPreview.hunks.length, 2)
+    assert.equal(insertPreview.hunks[0]?.target?.position?.page, 1)
+    assert.equal(insertPreview.hunks[0]?.target?.blockIndex, 1, 'insertText on Page 1 must get blockIndex 1 ahead of Page 2 annotation')
+    assert.equal(insertPreview.hunks[1]?.target?.position?.page, 1, 'occurrence: 1 must hit Page 1 inserted annotation')
+    assert.equal(insertPreview.hunks[1]?.target?.blockIndex, 1)
+    assert.equal(insertPreview.hunks[1]?.before, 'SharedTag on page 1')
+    assert.equal(insertPreview.hunks[1]?.after, 'UpdatedTag on page 1')
+
+    const insertExec = await documentBridge.execute(insertBatchCmd) as { success: boolean; appliedCount?: number }
+    assert.equal(insertExec.success, true)
+    assert.equal(insertExec.appliedCount, 2)
+    assert.equal(hInsert.getAnnotations().length, 2)
+    assert.equal(hInsert.getAnnotations()[0]?.pageIndex, 0)
+    assert.equal(hInsert.getAnnotations()[0]?.text, 'UpdatedTag on page 1')
+    assert.equal(hInsert.getAnnotations()[1]?.pageIndex, 1)
+    assert.equal(hInsert.getAnnotations()[1]?.text, 'SharedTag on page 2')
+    documentBridge.clear()
+
+    // 18b. Body replace on Page 1 with existing Page 2 annotation, then replace occurrence: 1.
+    const hBody = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'DraftMarker intro' }], [{ text: 'Body P2' }]],
+      initialAnnotations: [{ id: 'p2-note', pageIndex: 1, text: 'Marker on page 2' }],
+      currentPage: 1,
+    })
+    documentBridge.setPdfAdapter(hBody.adapter, '/virtual/page-order-body.pdf')
+    const bodyBatchCmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'DraftMarker', replace: 'Marker' } },
+        { tool: 'replace_text', args: { search: 'Marker', replace: 'FinalMarker', occurrence: 1 } },
+      ],
+    }
+    const bodyPreview = await documentBridge.preview(bodyBatchCmd)
+    assert.equal(bodyPreview.canApply, true)
+    assert.equal(bodyPreview.hunks.length, 2)
+    assert.equal(bodyPreview.hunks[1]?.target?.position?.page, 1)
+    assert.equal(bodyPreview.hunks[1]?.target?.blockIndex, 1)
+    assert.equal(bodyPreview.hunks[1]?.before, 'Marker intro')
+    assert.equal(bodyPreview.hunks[1]?.after, 'FinalMarker intro')
+
+    const bodyExec = await documentBridge.execute(bodyBatchCmd) as { success: boolean; appliedCount?: number }
+    assert.equal(bodyExec.success, true)
+    assert.equal(bodyExec.appliedCount, 2)
+    assert.equal(hBody.getAnnotations()[0]?.pageIndex, 0)
+    assert.equal(hBody.getAnnotations()[0]?.text, 'FinalMarker intro')
+    assert.equal(hBody.getAnnotations()[1]?.pageIndex, 1)
+    assert.equal(hBody.getAnnotations()[1]?.text, 'Marker on page 2')
+    documentBridge.clear()
+  }
+
+  // 19. Empty-string body deletion does not append a ghost empty annotation or shift subsequent blockIndex.
+  {
+    const initialDoc = createVirtualPdfDocument({
+      pageCount: 1,
+      currentPage: 1,
+      annotations: [],
+      bodyParagraphs: [
+        { pageIndex: 0, text: 'Delete me completely', overlapsActiveDraft: false },
+        { pageIndex: 0, text: 'Keep and update me', overlapsActiveDraft: false },
+      ],
+    })
+    const step1 = stepVirtualPdfBatch(initialDoc, {
+      action: 'replaceText',
+      search: 'Delete me completely',
+      replace: '',
+    })
+    assert.equal(step1.ok, true)
+    if (step1.ok) {
+      assert.equal(step1.nextState.annotations.length, 0, 'empty body deletion must not create a ghost annotation')
+      assert.equal(step1.nextState.bodyParagraphs.length, 1)
+      const step2 = stepVirtualPdfBatch(step1.nextState, {
+        action: 'replaceText',
+        search: 'Keep and update me',
+        replace: 'Updated second paragraph',
+        blockIndex: 1,
+      })
+      assert.equal(step2.ok, true)
+      if (step2.ok) {
+        assert.equal(step2.blockIndex, 1)
+        assert.equal(step2.hunks[0]?.after, 'Updated second paragraph')
+      }
+    }
+
+    const h = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Delete me completely' }, { text: 'Keep and update me' }]],
+    })
+    documentBridge.setPdfAdapter(h.adapter, '/virtual/empty-body-delete.pdf')
+    const cmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'Delete me completely', replace: '' } },
+        { tool: 'replace_text', args: { search: 'Keep and update me', replace: 'Updated second paragraph', blockIndex: 1 } },
+      ],
+    }
+    const preview = await documentBridge.preview(cmd)
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.hunks.length, 2)
+    assert.equal(preview.hunks[0]?.after, '')
+    assert.equal(preview.hunks[1]?.target?.blockIndex, 1)
+    assert.equal(preview.hunks[1]?.after, 'Updated second paragraph')
+
+    const exec = await documentBridge.execute(cmd) as { success: boolean; appliedCount?: number }
+    assert.equal(exec.success, true)
+    assert.equal(exec.appliedCount, 2)
+    assert.equal(h.getAnnotations().length, 1)
+    assert.equal(h.getAnnotations()[0]?.text, 'Updated second paragraph')
+    documentBridge.clear()
+  }
+
+  // 20. Fine-grained permissions (canAnnotate vs canEdit) enforced in preview, batch preflight, and non-snapshot fallback.
+  {
+    // 20a. Annotate-only PDF (canAnnotate: true, canEdit: false): allows insertText/annotation replace, blocks body replace.
+    const hAnnotOnly = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Protected body text' }]],
+      initialAnnotations: [{ id: 'a1', pageIndex: 0, text: 'Editable note' }],
+      canAnnotate: true,
+      canEdit: false,
+    })
+    assert.equal(hAnnotOnly.adapter.canEdit?.(), true)
+    assert.equal(hAnnotOnly.adapter.canAnnotate?.(), true)
+    assert.equal(hAnnotOnly.adapter.canEditContent?.(), false)
+    documentBridge.setPdfAdapter(hAnnotOnly.adapter, '/virtual/annotate-only.pdf')
+
+    const allowInsertPreview = await documentBridge.preview({
+      action: 'insertText',
+      text: 'Allowed note',
+      position: 'start',
+    })
+    assert.equal(allowInsertPreview.canApply, true)
+
+    const denyBodyPreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'Protected body text',
+      replace: 'Tampered',
+    })
+    assert.equal(denyBodyPreview.canApply, false)
+    assert.equal(denyBodyPreview.error, 'This PDF does not permit content modifications.')
+
+    const denyBodyBatchPreview = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { text: 'First allowed note' } },
+        { tool: 'replace_text', args: { search: 'Protected body text', replace: 'Tampered' } },
+      ],
+    })
+    assert.equal(denyBodyBatchPreview.canApply, false)
+    assert.equal(denyBodyBatchPreview.error, 'This PDF does not permit content modifications.')
+
+    const denyBodyBatchExec = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'insert_text', args: { text: 'First allowed note' } },
+        { tool: 'replace_text', args: { search: 'Protected body text', replace: 'Tampered' } },
+      ],
+    }) as { success: boolean; appliedCount?: number; failedIndex?: number; error?: string }
+    assert.equal(denyBodyBatchExec.success, false)
+    assert.equal(denyBodyBatchExec.appliedCount, 0)
+    assert.equal(denyBodyBatchExec.failedIndex, 1)
+    assert.equal(denyBodyBatchExec.error, 'This PDF does not permit content modifications.')
+    assert.equal(hAnnotOnly.getMutationCalls(), 0, 'preflight must reject before mutating Step 1')
+    documentBridge.clear()
+
+    // 20b. Content-edit-only PDF (canAnnotate: false, canEdit: true): allows body replace, blocks insertText and annotation replace.
+    const hContentOnly = createRealPdfBatchHarness({
+      pageParagraphs: [[{ text: 'Editable body text' }]],
+      initialAnnotations: [{ id: 'a1', pageIndex: 0, text: 'Locked note' }],
+      canAnnotate: false,
+      canEdit: true,
+    })
+    assert.equal(hContentOnly.adapter.canEdit?.(), true)
+    assert.equal(hContentOnly.adapter.canAnnotate?.(), false)
+    assert.equal(hContentOnly.adapter.canEditContent?.(), true)
+    documentBridge.setPdfAdapter(hContentOnly.adapter, '/virtual/content-only.pdf')
+
+    const allowBodyPreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'Editable body text',
+      replace: 'Updated body text',
+    })
+    assert.equal(allowBodyPreview.canApply, true)
+
+    const denyInsertPreview = await documentBridge.preview({
+      action: 'insertText',
+      text: 'Blocked note',
+    })
+    assert.equal(denyInsertPreview.canApply, false)
+    assert.equal(denyInsertPreview.error, 'This PDF does not permit annotation changes.')
+
+    const denyAnnotReplacePreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'Locked note',
+      replace: 'Modified note',
+    })
+    assert.equal(denyAnnotReplacePreview.canApply, false)
+    assert.equal(denyAnnotReplacePreview.error, 'This PDF does not permit annotation changes.')
+
+    const denyAnnotBatchExec = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'Editable body text', replace: 'Updated body text' } },
+        { tool: 'insert_text', args: { text: 'Blocked note' } },
+      ],
+    }) as { success: boolean; appliedCount?: number; failedIndex?: number; error?: string }
+    assert.equal(denyAnnotBatchExec.success, false)
+    assert.equal(denyAnnotBatchExec.appliedCount, 0)
+    assert.equal(denyAnnotBatchExec.failedIndex, 1)
+    assert.equal(denyAnnotBatchExec.error, 'This PDF does not permit annotation changes.')
+    assert.equal(hContentOnly.getMutationCalls(), 0, 'preflight must reject before mutating Step 1')
+    documentBridge.clear()
+
+    // 20c. Non-snapshot fallback adapter with canAnnotate() === false blocks insertText/appendParagraph in preview and batch preflight.
+    let fallbackInsertCalls = 0
+    documentBridge.setPdfAdapter({
+      readDocument: async () => '--- Page 1 / 1 ---\nBody text',
+      insertText: async () => {
+        fallbackInsertCalls += 1
+        return { success: true, changed: true }
+      },
+      isReady: () => true,
+      canEdit: () => true,
+      canAnnotate: () => false,
+    }, '/virtual/fallback-no-annotate.pdf')
+
+    const fallbackPreview = await documentBridge.preview({
+      action: 'insertText',
+      text: 'Should be blocked',
+    })
+    assert.equal(fallbackPreview.canApply, false)
+    assert.equal(fallbackPreview.error, 'This PDF does not permit annotation changes.')
+
+    const fallbackBatch = await documentBridge.execute({
+      action: 'batchEdits',
+      edits: [{ tool: 'append_paragraph', args: { text: 'Should be blocked' } }],
+    }) as { success: boolean; appliedCount?: number; error?: string }
+    assert.equal(fallbackBatch.success, false)
+    assert.equal(fallbackBatch.appliedCount, 0)
+    assert.equal(fallbackBatch.error, 'This PDF does not permit annotation changes.')
+    assert.equal(fallbackInsertCalls, 0)
     documentBridge.clear()
   }
 }
