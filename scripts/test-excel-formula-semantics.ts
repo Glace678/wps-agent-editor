@@ -155,6 +155,60 @@ function runParserSemanticsSuite(label: string, Parser: ParserCtor): void {
   assert.deepEqual(parser.parse('COUNTIF(D2:D8, "a~*b")'), { error: null, result: 1 }, `${label}: COUNTIF escaped ~*`)
   assert.deepEqual(parser.parse('COUNTIF(B2:B8, ">=50")'), { error: null, result: 3 }, `${label}: COUNTIF >=50`)
   assert.deepEqual(parser.parse('COUNTIF(A2:A8, 0)'), { error: null, result: 1 }, `${label}: COUNTIF numeric 0 excludes blanks`)
+
+  // 7. 空单元格（null / undefined）比较、拼接与算术强制转换
+  // A7 为 null，D7 为 undefined，Z9 为越界 undefined 空单元格
+  for (const emptyRef of ['A7', 'D7', 'Z9']) {
+    assert.deepEqual(parser.parse(`${emptyRef}=""`), { error: null, result: true }, `${label}: ${emptyRef}=""`)
+    assert.deepEqual(parser.parse(`${emptyRef}=0`), { error: null, result: true }, `${label}: ${emptyRef}=0`)
+    assert.deepEqual(parser.parse(`${emptyRef}=FALSE`), { error: null, result: true }, `${label}: ${emptyRef}=FALSE`)
+    assert.deepEqual(
+      parser.parse(`IF(${emptyRef}="","empty","not-empty")`),
+      { error: null, result: 'empty' },
+      `${label}: IF(${emptyRef}="","empty","not-empty")`,
+    )
+    assert.deepEqual(parser.parse(`"Prefix:"&${emptyRef}`), { error: null, result: 'Prefix:' }, `${label}: "Prefix:"&${emptyRef}`)
+    assert.deepEqual(parser.parse(`${emptyRef}*5`), { error: null, result: 0 }, `${label}: ${emptyRef}*5`)
+    assert.deepEqual(parser.parse(`${emptyRef}+1`), { error: null, result: 1 }, `${label}: ${emptyRef}+1`)
+    assert.deepEqual(parser.parse(`${emptyRef}<1`), { error: null, result: true }, `${label}: ${emptyRef}<1`)
+    assert.deepEqual(parser.parse(`${emptyRef}>-1`), { error: null, result: true }, `${label}: ${emptyRef}>-1`)
+  }
+  assert.deepEqual(parser.parse('A7=D7'), { error: null, result: true }, `${label}: empty=empty`)
+  assert.deepEqual(parser.parse('A7<>D7'), { error: null, result: false }, `${label}: empty<>empty`)
+
+  // 8. 大小写不敏感文本比较与跨类型排序（number < string < boolean）
+  assert.deepEqual(parser.parse('"abc"="ABC"'), { error: null, result: true }, `${label}: "abc"="ABC"`)
+  assert.deepEqual(parser.parse('"abc"<>"ABC"'), { error: null, result: false }, `${label}: "abc"<>"ABC"`)
+  assert.deepEqual(parser.parse('"apple"<"Banana"'), { error: null, result: true }, `${label}: "apple"<"Banana"`)
+  assert.deepEqual(parser.parse('1<"a"'), { error: null, result: true }, `${label}: 1<"a"`)
+  assert.deepEqual(parser.parse('"z"<TRUE'), { error: null, result: true }, `${label}: "z"<TRUE`)
+  assert.deepEqual(parser.parse('100<FALSE'), { error: null, result: true }, `${label}: 100<FALSE`)
+  assert.deepEqual(parser.parse('"1"=1'), { error: null, result: false }, `${label}: "1"=1`)
+  assert.deepEqual(parser.parse('""=0'), { error: null, result: false }, `${label}: ""=0`)
+  assert.deepEqual(parser.parse('0<""'), { error: null, result: true }, `${label}: 0<""`)
+  assert.deepEqual(parser.parse('TRUE=1'), { error: null, result: false }, `${label}: TRUE=1`)
+  assert.deepEqual(parser.parse('TRUE>FALSE'), { error: null, result: true }, `${label}: TRUE>FALSE`)
+
+  // 9. 布尔值拼接、布尔算术与严格数字字符串转换
+  assert.deepEqual(parser.parse('TRUE&"!"'), { error: null, result: 'TRUE!' }, `${label}: TRUE&"!"`)
+  assert.deepEqual(parser.parse('FALSE&"!"'), { error: null, result: 'FALSE!' }, `${label}: FALSE&"!"`)
+  assert.deepEqual(parser.parse('TRUE+1'), { error: null, result: 2 }, `${label}: TRUE+1`)
+  assert.deepEqual(parser.parse('TRUE*10'), { error: null, result: 10 }, `${label}: TRUE*10`)
+  assert.deepEqual(parser.parse('FALSE+5'), { error: null, result: 5 }, `${label}: FALSE+5`)
+  assert.deepEqual(parser.parse('"1e3"+0'), { error: null, result: 1000 }, `${label}: "1e3"+0`)
+  assert.deepEqual(parser.parse('" 42.5 "+0.5'), { error: null, result: 43 }, `${label}: " 42.5 "+0.5`)
+  assert.deepEqual(parser.parse('"10abc"+5'), { error: '#VALUE!', result: null }, `${label}: "10abc"+5`)
+  assert.deepEqual(parser.parse('""+1'), { error: '#VALUE!', result: null }, `${label}: ""+1`)
+  assert.deepEqual(parser.parse('"   "+1'), { error: '#VALUE!', result: null }, `${label}: "   "+1`)
+
+  // 10. 一元正负号优先级高于幂运算、乘除与字符串拼接
+  assert.deepEqual(parser.parse('-2^2'), { error: null, result: 4 }, `${label}: -2^2`)
+  assert.deepEqual(parser.parse('0-2^2'), { error: null, result: -4 }, `${label}: 0-2^2`)
+  assert.deepEqual(parser.parse('2^-3'), { error: null, result: 0.125 }, `${label}: 2^-3`)
+  assert.deepEqual(parser.parse('-(2^2)'), { error: null, result: -4 }, `${label}: -(2^2)`)
+  assert.deepEqual(parser.parse('+2^2'), { error: null, result: 4 }, `${label}: +2^2`)
+  assert.deepEqual(parser.parse('--2^2'), { error: null, result: 4 }, `${label}: --2^2`)
+  assert.deepEqual(parser.parse('-2&"a"'), { error: null, result: '-2a' }, `${label}: -2&"a"`)
 }
 
 function runCoreExecSuite(): void {
