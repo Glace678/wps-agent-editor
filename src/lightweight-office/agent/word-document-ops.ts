@@ -36,6 +36,8 @@ export interface WordInlineObstacle {
 export interface WordTableCellInfo {
   row: number // 1-based
   col: number // 1-based
+  colspan?: number
+  rowspan?: number
   nodePos: number
   nodeSize: number
   contentFrom: number
@@ -415,6 +417,49 @@ function collectRunsFromNode(
   return { text, runs, obstacles }
 }
 
+function normalizeTableSpan(raw: unknown): number {
+  const value = Number(raw)
+  if (!Number.isFinite(value) || value < 1) {
+    return 1
+  }
+  return Math.floor(value)
+}
+
+function findCoveringMergedCell<T extends { row: number; col: number; colspan?: number; rowspan?: number }>(
+  cells: readonly T[],
+  targetRow: number,
+  targetCol: number,
+): T | undefined {
+  return cells.find((c) => {
+    const rowspan = normalizeTableSpan(c.rowspan)
+    const colspan = normalizeTableSpan(c.colspan)
+    return (
+      (rowspan > 1 || colspan > 1)
+      && targetRow >= c.row
+      && targetRow < c.row + rowspan
+      && targetCol >= c.col
+      && targetCol < c.col + colspan
+    )
+  })
+}
+
+function formatMissingCellError(
+  tableIdx: number,
+  rowLabel: string,
+  colLabel: string,
+  targetRow: number,
+  targetCol: number,
+  table: { rowCount?: number; colCount?: number; cells?: readonly WordBlockValidationCellLike[] },
+): string {
+  const coveringCell = table.cells ? findCoveringMergedCell(table.cells, targetRow, targetCol) : undefined
+  if (coveringCell) {
+    const rowspan = normalizeTableSpan(coveringCell.rowspan)
+    const colspan = normalizeTableSpan(coveringCell.colspan)
+    return `CELL_NOT_FOUND: T${tableIdx} R${rowLabel}C${colLabel} is covered by merged cell R${coveringCell.row}C${coveringCell.col} (${rowspan}x${colspan})`
+  }
+  return `CELL_NOT_FOUND: T${tableIdx} R${rowLabel}C${colLabel} out of bounds (${table.rowCount ?? 0}x${table.colCount ?? 0})`
+}
+
 function collectTableCells(tableNode: any, tablePos: number): {
   cells: WordTableCellInfo[]
   rowCount: number
@@ -423,6 +468,8 @@ function collectTableCells(tableNode: any, tablePos: number): {
   const cells: WordTableCellInfo[] = []
   let rowIndex = 0
   let maxCols = 0
+  // Maps 1-based logical column -> inclusive last row occupied by an active rowspan.
+  const colOccupiedUntilRow = new Map<number, number>()
 
   const walkRows = (container: any, containerPos: number) => {
     if (typeof container?.forEach !== 'function') return
@@ -431,7 +478,7 @@ function collectTableCells(tableNode: any, tablePos: number): {
       const rowPos = containerPos + 1 + rowOffset
       if (rName === 'tablerow' || rName === 'table_row' || rName === 'tr') {
         rowIndex += 1
-        let colIndex = 0
+        let colIndex = 1
         if (typeof rowNode.forEach === 'function') {
           rowNode.forEach((cellNode: any, cellOffset: number) => {
             const cName = nodeTypeName(cellNode).toLowerCase()
@@ -442,7 +489,21 @@ function collectTableCells(tableNode: any, tablePos: number): {
               || cName === 'table_header'
               || cName === 'tc'
             ) {
-              colIndex += 1
+              while ((colOccupiedUntilRow.get(colIndex) ?? 0) >= rowIndex) {
+                colIndex += 1
+              }
+              const colspan = normalizeTableSpan(cellNode.attrs?.colspan ?? cellNode.attrs?.colSpan)
+              const rowspan = normalizeTableSpan(cellNode.attrs?.rowspan ?? cellNode.attrs?.rowSpan)
+              const logicalCol = colIndex
+              const occupiedEndRow = rowIndex + rowspan - 1
+              for (let c = logicalCol; c < logicalCol + colspan; c += 1) {
+                const prevEnd = colOccupiedUntilRow.get(c) ?? 0
+                if (occupiedEndRow > prevEnd) {
+                  colOccupiedUntilRow.set(c, occupiedEndRow)
+                }
+              }
+              colIndex = logicalCol + colspan
+
               const cellPos = rowPos + 1 + cellOffset
               const cellSize = typeof cellNode.nodeSize === 'number' ? cellNode.nodeSize : 2
               const paragraphs: string[] = []
@@ -478,7 +539,9 @@ function collectTableCells(tableNode: any, tablePos: number): {
               }
               cells.push({
                 row: rowIndex,
-                col: colIndex,
+                col: logicalCol,
+                colspan,
+                rowspan,
                 nodePos: cellPos,
                 nodeSize: cellSize,
                 contentFrom: cellPos + 1,
@@ -490,7 +553,7 @@ function collectTableCells(tableNode: any, tablePos: number): {
             }
           })
         }
-        if (colIndex > maxCols) maxCols = colIndex
+        if (colIndex - 1 > maxCols) maxCols = colIndex - 1
       } else if (typeof rowNode.forEach === 'function') {
         walkRows(rowNode, rowPos)
       }
@@ -1759,7 +1822,7 @@ function findOverlappingInlineObstacles(
 }
 
 function buildInlineObstacleRejection(
-  operation: 'replaceText' | 'formatText',
+  operation: 'replaceText' | 'formatText' | 'set_cell',
   blockIndex: number | undefined,
   obstacles: WordInlineObstacle[],
 ): DocumentOperationResult {
@@ -1767,6 +1830,7 @@ function buildInlineObstacleRejection(
   const base: DocumentOperationResult = {
     success: false,
     changed: false,
+    errorCode: 'INLINE_NODE_OBSTACLE',
     error: `INLINE_NODE_OBSTACLE: Cannot ${operation} across non-text inline node(s) (${kinds}). Split the edit into separate text-only edits on each side of the node.`,
     blockIndex,
     obstacles: obstacles.map((o) => ({
@@ -2540,6 +2604,8 @@ const WORD_TABLE_COMMAND_MAP: Record<string, string> = {
 export interface WordBlockValidationCellLike {
   row: number
   col: number
+  colspan?: number
+  rowspan?: number
 }
 
 export interface WordBlockValidationLike {
@@ -2640,7 +2706,7 @@ export function validateWordBatchCommand(
       const targetCol = typeof command.col === 'number' && Number.isFinite(command.col) ? Math.floor(command.col) : -1
       const cell = table.cells.find((c) => c.row === targetRow && c.col === targetCol)
       if (!cell) {
-        return `CELL_NOT_FOUND: T${tableIdx} R${targetRow}C${targetCol} out of bounds (${table.rowCount ?? 0}x${table.colCount ?? 0})`
+        return formatMissingCellError(tableIdx, String(targetRow), String(targetCol), targetRow, targetCol, table)
       }
       return null
     }
@@ -2673,7 +2739,7 @@ export function validateWordBatchCommand(
         const colLabel = hasExplicitCol && (typeof command.col !== 'number' || !Number.isFinite(command.col))
           ? String(command.col)
           : String(targetCol)
-        return `CELL_NOT_FOUND: T${tableIdx} R${rowLabel}C${colLabel} out of bounds (${table.rowCount ?? 0}x${table.colCount ?? 0})`
+        return formatMissingCellError(tableIdx, rowLabel, colLabel, targetRow, targetCol, table)
       }
     }
     return null
@@ -3250,14 +3316,27 @@ export function editWordTableEnhanced(
       return {
         success: false,
         changed: false,
-        error: `CELL_NOT_FOUND: T${tableIdx} R${targetRow}C${targetCol} out of bounds (${table.rowCount ?? 0}x${table.colCount ?? 0})`,
+        error: formatMissingCellError(tableIdx, String(targetRow), String(targetCol), targetRow, targetCol, table),
       }
     }
     const newText = command.text ?? (typeof command.value === 'string' ? command.value : String(command.value ?? ''))
-    const tr = editor.state.tr
-    tr.setMeta?.(AGENT_EDIT_META_KEY, true)
     const replaceFrom = cell.runs.length > 0 ? cell.runs[0].from : Math.min(cell.contentFrom + 1, cell.contentTo)
     const replaceTo = cell.runs.length > 0 ? cell.runs[cell.runs.length - 1].to : replaceFrom
+    const cellObstacles = cell.obstacles ?? []
+    const overlappingObstacles = cell.runs.length > 0
+      ? findOverlappingInlineObstacles(cellObstacles, replaceFrom, replaceTo)
+      : cellObstacles
+    if (overlappingObstacles.length > 0) {
+      return {
+        ...buildInlineObstacleRejection('set_cell', table.blockIndex, overlappingObstacles),
+        operation: 'set_cell',
+        tableIndex: tableIdx,
+        row: targetRow,
+        col: targetCol,
+      }
+    }
+    const tr = editor.state.tr
+    tr.setMeta?.(AGENT_EDIT_META_KEY, true)
     tr.insertText(newText, replaceFrom, replaceTo)
     const inverseSteps = extractInverseSteps(tr)
     editor.view.dispatch(tr)
@@ -3309,7 +3388,7 @@ export function editWordTableEnhanced(
     return {
       success: false,
       changed: false,
-      error: `CELL_NOT_FOUND: T${tableIdx} R${rowLabel}C${colLabel} out of bounds (${table.rowCount ?? 0}x${table.colCount ?? 0})`,
+      error: formatMissingCellError(tableIdx, rowLabel, colLabel, anchorRow, anchorCol, table),
     }
   }
   const anchorCell = matchedCell ?? table.cells[0]
