@@ -98,6 +98,7 @@ export const DESKTOP_COMMANDS = {
     checkForUpdate: 'app_update_check',
     installUpdate: 'app_update_install',
     markStartupHealthy: 'app_startup_healthy',
+    markGraphicsRendererReady: 'graphics_mark_renderer_ready',
     takeStartupFiles: 'app_take_startup_files',
     takeRecoveryNotices: 'app_take_recovery_notices',
     dialogConfirm: 'app_dialog_confirm',

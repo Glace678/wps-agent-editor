@@ -74,6 +74,7 @@ async function installDesktopMock(page: Page): Promise<void> {
       if (command === 'app_i18n_set_language'
         || command === 'app_theme_set'
         || command === 'app_startup_healthy'
+        || command === 'graphics_mark_renderer_ready'
         || command === 'documents_set_current_file'
         || command === 'documents_set_open_files') {
         return { success: true }

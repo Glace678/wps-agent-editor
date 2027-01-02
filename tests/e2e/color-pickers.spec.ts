@@ -36,6 +36,7 @@ const MODELED_COMMANDS = new Set([
   'app_i18n_set_language',
   'app_theme_set',
   'app_startup_healthy',
+  'graphics_mark_renderer_ready',
   'app_take_recovery_notices',
   'documents_set_current_file',
   'documents_set_open_files',
@@ -111,6 +112,7 @@ async function installWordDesktopMock(page: Page, workbook: number[] | null = nu
         case 'app_i18n_set_language':
         case 'app_theme_set':
         case 'app_startup_healthy':
+        case 'graphics_mark_renderer_ready':
         case 'documents_set_current_file':
         case 'documents_set_open_files': return { success: true }
         default:

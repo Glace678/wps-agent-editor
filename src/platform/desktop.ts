@@ -1298,6 +1298,7 @@ const app: AppApi = {
   },
   installUpdate: () => desktopTransport.invoke(DESKTOP_COMMANDS.app.installUpdate),
   markStartupHealthy: () => desktopTransport.invoke(DESKTOP_COMMANDS.app.markStartupHealthy),
+  markGraphicsRendererReady: () => desktopTransport.invoke(DESKTOP_COMMANDS.app.markGraphicsRendererReady),
   async takeStartupFiles() {
     const values = await desktopTransport.invoke<unknown[]>(DESKTOP_COMMANDS.app.takeStartupFiles)
     return values.map((value) => grantedPath(value, 'app.takeStartupFiles'))

@@ -374,6 +374,7 @@ export interface AppApi {
   checkForUpdate: () => Promise<UpdateInfo>
   installUpdate: () => Promise<{ success: boolean }>
   markStartupHealthy: () => Promise<{ success: boolean }>
+  markGraphicsRendererReady: () => Promise<{ success: boolean }>
   takeStartupFiles: () => Promise<GrantedPath[]>
   takeRecoveryNotices: () => Promise<RecoveryNotice[]>
   confirm: (message: string, title?: string) => Promise<boolean>

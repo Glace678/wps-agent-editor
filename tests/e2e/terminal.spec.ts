@@ -101,7 +101,8 @@ async function installTerminalDesktopMock(
       if (command === 'app_take_startup_files' || command === 'app_take_recovery_notices') return []
       if (command === 'app_i18n_set_language'
         || command === 'app_theme_set'
-        || command === 'app_startup_healthy') {
+        || command === 'app_startup_healthy'
+        || command === 'graphics_mark_renderer_ready') {
         return { success: true }
       }
       if (command === 'documents_set_current_file' || command === 'documents_set_open_files') return { success: true }

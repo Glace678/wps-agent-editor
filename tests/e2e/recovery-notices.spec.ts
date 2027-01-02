@@ -105,6 +105,7 @@ async function installRecoveryDesktopMock(page: Page): Promise<void> {
         command === 'app_i18n_set_language'
         || command === 'app_theme_set'
         || command === 'app_startup_healthy'
+        || command === 'graphics_mark_renderer_ready'
         || command === 'app_dialog_alert'
         || command === 'app_menu_perform'
         || command === 'documents_set_current_file'

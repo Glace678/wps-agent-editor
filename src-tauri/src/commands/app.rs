@@ -1530,6 +1530,16 @@ pub async fn app_startup_healthy(app: tauri::AppHandle) -> AppResult<SuccessResu
     Ok(success())
 }
 
+#[tauri::command]
+pub async fn graphics_mark_renderer_ready() -> AppResult<SuccessResult> {
+    tokio::task::spawn_blocking(crate::graphics_safe_mode::mark_renderer_ready)
+        .await
+        .map_err(|error| {
+            AppError::internal(format!("Graphics renderer ready task failed: {error}"))
+        })?;
+    Ok(success())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TargetWindowCandidate<'a> {
     label: &'a str,

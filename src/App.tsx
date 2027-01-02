@@ -164,6 +164,46 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    if (!isTauriAvailable()) {
+      return
+    }
+    let cancelled = false
+    let firstFrameId = 0
+    let secondFrameId = 0
+    const reportRendererReady = (): void => {
+      if (cancelled) {
+        return
+      }
+      void desktopApi.app.markGraphicsRendererReady().catch((error: unknown) => {
+        console.warn('[graphics-safe-mode] Failed to clear startup sentinel', error)
+      })
+    }
+    if (typeof window.requestAnimationFrame === 'function') {
+      // Wait for two animation frames so layout and initial paint complete
+      // before clearing the GPU startup crash sentinel.
+      firstFrameId = window.requestAnimationFrame(() => {
+        if (cancelled) {
+          return
+        }
+        secondFrameId = window.requestAnimationFrame(() => {
+          reportRendererReady()
+        })
+      })
+    } else {
+      reportRendererReady()
+    }
+    return () => {
+      cancelled = true
+      if (firstFrameId !== 0 && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(firstFrameId)
+      }
+      if (secondFrameId !== 0 && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(secondFrameId)
+      }
+    }
+  }, [])
+
+  useEffect(() => {
     if (!isTauriAvailable()) return
     let disposed = false
     let unlisten: (() => void) | undefined
