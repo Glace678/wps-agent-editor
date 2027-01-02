@@ -386,6 +386,96 @@ assert.deepEqual(
   'multi-token matchedModels should rank prefix full matches ahead of contains matches and preserve tie-breaker order',
 )
 
+// Multi-token queries in provider-names-and-models scope must require a single
+// model to cover every token not already covered by provider identity/aliases.
+// Different models hosted by an aggregator (e.g. OpenRouter) must not combine
+// to satisfy unrelated cross-family queries such as "gpt flash" or "claude 4o".
+const aggregatorFixture: readonly ProviderDefinition[] = [
+  {
+    id: 'openrouter',
+    name: 'OpenRouter',
+    api: 'https://openrouter.ai/api/v1',
+    env: [],
+    npm: '@ai-sdk/openai-compatible',
+    protocol: 'openai-compatible',
+    models: [
+      { id: 'openai/gpt-4o', name: 'OpenAI GPT-4o' },
+      { id: 'google/gemini-2.5-flash', name: 'Google Gemini 2.5 Flash' },
+      { id: 'anthropic/claude-sonnet-4', name: 'Anthropic Claude Sonnet 4' },
+      { id: 'openrouter/auto', name: 'OpenRouter Auto' },
+    ],
+  },
+]
+const aggregatorIndex = createProviderSearchIndex(aggregatorFixture, 'zh-CN')
+
+for (const impossibleQuery of ['gpt flash', 'claude 4o', 'gpt claude']) {
+  assert.deepEqual(
+    searchProviderIndex(aggregatorIndex, impossibleQuery, { scope: 'provider-names-and-models' }),
+    [],
+    `aggregator must not combine different models to match "${impossibleQuery}"`,
+  )
+}
+
+const openRouterFlash = searchProviderIndex(aggregatorIndex, 'openrouter flash', { scope: 'provider-names-and-models' })
+assert.deepEqual(
+  openRouterFlash.map(({ provider, matchedModels }) => ({
+    id: provider.id,
+    models: matchedModels.map((model) => model.id),
+  })),
+  [{ id: 'openrouter', models: ['google/gemini-2.5-flash'] }],
+  'provider identity + single model token must return only models matching the remaining token',
+)
+
+const openRouterGeminiFlash = searchProviderIndex(aggregatorIndex, 'openrouter gemini flash', { scope: 'provider-names-and-models' })
+assert.deepEqual(
+  openRouterGeminiFlash.map(({ provider, matchedModels }) => ({
+    id: provider.id,
+    models: matchedModels.map((model) => model.id),
+  })),
+  [{ id: 'openrouter', models: ['google/gemini-2.5-flash'] }],
+  'provider identity + multiple model tokens must require a single model to cover all remaining tokens',
+)
+
+for (const catalogCrossFamilyQuery of ['gpt flash', 'claude 4o', 'gpt claude']) {
+  const catalogCrossResults = searchProviderIndex(CATALOG_INDEX, catalogCrossFamilyQuery, { scope: 'provider-names-and-models' })
+  assert.equal(
+    catalogCrossResults.some(({ provider }) => provider.id === 'openrouter'),
+    false,
+    `bundled OpenRouter must not falsely match cross-family query "${catalogCrossFamilyQuery}"`,
+  )
+}
+
+const catalogOpenRouterFlash = searchProviderIndex(CATALOG_INDEX, 'openrouter flash', { scope: 'provider-names-and-models' })
+  .find(({ provider }) => provider.id === 'openrouter')
+assert.ok(catalogOpenRouterFlash, 'bundled OpenRouter must still match "openrouter flash"')
+assert.ok(
+  catalogOpenRouterFlash.matchedModels.some((model) => model.id === 'google/gemini-2.5-flash'),
+  'bundled OpenRouter "openrouter flash" must include google/gemini-2.5-flash',
+)
+assert.ok(
+  catalogOpenRouterFlash.matchedModels.every((model) => `${model.id} ${model.name}`.toLowerCase().includes('flash')),
+  'bundled OpenRouter "openrouter flash" must only return models matching flash',
+)
+
+const catalogOpenAi4o = searchProviderIndex(CATALOG_INDEX, 'openai 4o', { scope: 'provider-names-and-models' })
+  .find(({ provider }) => provider.id === 'openai')
+assert.ok(catalogOpenAi4o, 'bundled OpenAI must still match "openai 4o"')
+assert.ok(
+  catalogOpenAi4o.matchedModels.length > 0
+    && catalogOpenAi4o.matchedModels.every((model) => `${model.id} ${model.name}`.toLowerCase().includes('4o')),
+  'bundled OpenAI "openai 4o" must return only 4o models',
+)
+
+const catalogClaudeSonnet = searchProviderIndex(CATALOG_INDEX, 'claude sonnet', { scope: 'provider-names-and-models' })
+assert.ok(
+  catalogClaudeSonnet.some(({ provider }) => provider.id === 'anthropic'),
+  'bundled Anthropic must still match "claude sonnet"',
+)
+assert.ok(
+  catalogClaudeSonnet.some(({ provider }) => provider.id === 'openrouter'),
+  'bundled OpenRouter must still match "claude sonnet"',
+)
+
 console.log(
   `PASS provider search covers ${BUNDLED_PROVIDER_CATALOG.length} providers, ${bundledModelCount} models, `
     + `${PROVIDER_SEARCH_LOCALES.length} locales, and ${qwenResults.length} Qwen hosts`,
