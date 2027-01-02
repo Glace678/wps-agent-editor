@@ -487,16 +487,24 @@ function TableInsertGrid({
                   onKeyDown={(event) => {
                     let nextRow = row
                     let nextColumn = column
-                    if (event.key === 'ArrowRight') nextColumn = Math.min(columns, column + 1)
-                    else if (event.key === 'ArrowLeft') nextColumn = Math.max(1, column - 1)
-                    else if (event.key === 'ArrowDown') nextRow = Math.min(rows, row + 1)
-                    else if (event.key === 'ArrowUp') nextRow = Math.max(1, row - 1)
-                    else if (event.key === 'Home') {
+                    if (event.key === 'ArrowRight') {
+                      nextColumn = Math.min(columns, column + 1)
+                    } else if (event.key === 'ArrowLeft') {
+                      nextColumn = Math.max(1, column - 1)
+                    } else if (event.key === 'ArrowDown') {
+                      nextRow = Math.min(rows, row + 1)
+                    } else if (event.key === 'ArrowUp') {
+                      nextRow = Math.max(1, row - 1)
+                    } else if (event.key === 'Home') {
                       nextColumn = 1
-                      if (event.ctrlKey) nextRow = 1
+                      if (event.ctrlKey) {
+                        nextRow = 1
+                      }
                     } else if (event.key === 'End') {
                       nextColumn = columns
-                      if (event.ctrlKey) nextRow = rows
+                      if (event.ctrlKey) {
+                        nextRow = rows
+                      }
                     } else {
                       return
                     }
@@ -760,16 +768,21 @@ export const NotepadCommandBar = memo(function NotepadCommandBar(props: NotepadC
     setMenuState(menubarDismiss())
   }
 
+  const focusOrOpenMenubarTop = (targetTop: MenubarTop, openMenu: boolean) => {
+    if (openMenu) {
+      setMenubar(targetTop)
+    } else {
+      menubarTriggerRefs.current[targetTop]?.focus()
+    }
+  }
+
   const moveAdjacentMenubarTop = (currentTop: MenubarTop, delta: -1 | 1, openAdjacent: boolean) => {
     const currentIndex = MENUBAR_TOPS.indexOf(currentTop)
-    if (currentIndex === -1) return
-    const nextTop = MENUBAR_TOPS[(currentIndex + delta + MENUBAR_TOPS.length) % MENUBAR_TOPS.length]
-    if (openAdjacent) {
-      restoreMenubarFocusTopRef.current = null
-      setMenubar(nextTop)
-    } else {
-      menubarTriggerRefs.current[nextTop]?.focus()
+    if (currentIndex === -1) {
+      return
     }
+    const nextTop = MENUBAR_TOPS[(currentIndex + delta + MENUBAR_TOPS.length) % MENUBAR_TOPS.length]
+    focusOrOpenMenubarTop(nextTop, openAdjacent)
   }
 
   const handleMenubarTriggerKeyDown = (
@@ -784,14 +797,10 @@ export const NotepadCommandBar = memo(function NotepadCommandBar(props: NotepadC
       moveAdjacentMenubarTop(top, -1, openMenuRef.current !== null)
     } else if (event.key === 'Home') {
       event.preventDefault()
-      const firstTop = MENUBAR_TOPS[0]
-      if (openMenuRef.current !== null) setMenubar(firstTop)
-      else menubarTriggerRefs.current[firstTop]?.focus()
+      focusOrOpenMenubarTop(MENUBAR_TOPS[0], openMenuRef.current !== null)
     } else if (event.key === 'End') {
       event.preventDefault()
-      const lastTop = MENUBAR_TOPS[MENUBAR_TOPS.length - 1]
-      if (openMenuRef.current !== null) setMenubar(lastTop)
-      else menubarTriggerRefs.current[lastTop]?.focus()
+      focusOrOpenMenubarTop(MENUBAR_TOPS[MENUBAR_TOPS.length - 1], openMenuRef.current !== null)
     }
   }
 
