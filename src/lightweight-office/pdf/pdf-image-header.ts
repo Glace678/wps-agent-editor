@@ -1,8 +1,22 @@
-import { PNG_SIGNATURE, type PdfImageAnnotationRecord } from './mupdf-protocol'
+import { isPdfImageMimeType, PNG_SIGNATURE, type PdfImageAnnotationRecord } from './mupdf-protocol'
 
 // 图片字节/像素上限的唯一出处在 worker/wae-limits（worker 侧 WAE 校验与 UI 预检必须一致），
 // 这里仅 re-export 以兼容既有从本模块引入的调用方。
 export { MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS } from './worker/wae-limits'
+
+function hasWebpSignature(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 12
+    && bytes[0] === 0x52
+    && bytes[1] === 0x49
+    && bytes[2] === 0x46
+    && bytes[3] === 0x46
+    && bytes[8] === 0x57
+    && bytes[9] === 0x45
+    && bytes[10] === 0x42
+    && bytes[11] === 0x50
+  )
+}
 
 export function detectImageMime(bytes: Uint8Array): PdfImageAnnotationRecord['mimeType'] | null {
   if (
@@ -12,11 +26,7 @@ export function detectImageMime(bytes: Uint8Array): PdfImageAnnotationRecord['mi
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
     return 'image/jpeg'
   }
-  if (
-    bytes.length >= 12
-    && String.fromCharCode(...bytes.subarray(0, 4)) === 'RIFF'
-    && String.fromCharCode(...bytes.subarray(8, 12)) === 'WEBP'
-  ) return 'image/webp'
+  if (hasWebpSignature(bytes)) return 'image/webp'
   return null
 }
 
@@ -122,11 +132,7 @@ export function readImageHeaderDimensions(
     return null
   }
   if (mimeType === 'image/webp') {
-    if (
-      bytes.length < 20
-      || bytes[0] !== 0x52 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x46
-      || bytes[8] !== 0x57 || bytes[9] !== 0x45 || bytes[10] !== 0x42 || bytes[11] !== 0x50
-    ) return null
+    if (bytes.length < 20 || !hasWebpSignature(bytes)) return null
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
     let offset = 12
     while (offset + 8 <= bytes.length) {
@@ -177,13 +183,11 @@ export function readImageHeaderDimensions(
   return null
 }
 
-const SUPPORTED_HEADER_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp'])
-
 export async function readImageDimensions(data: ArrayBuffer, mimeType: string): Promise<{ width: number; height: number }> {
   // Prefer cheap header parsing so oversized images are rejected before decoding.
   const header = readImageHeaderDimensions(new Uint8Array(data), mimeType)
   if (header && header.width > 0 && header.height > 0) return header
-  if (SUPPORTED_HEADER_IMAGE_MIMES.has(mimeType)) {
+  if (isPdfImageMimeType(mimeType)) {
     throw new Error(`Could not read valid image dimensions from ${mimeType} header`)
   }
   const blob = new Blob([data], { type: mimeType })
