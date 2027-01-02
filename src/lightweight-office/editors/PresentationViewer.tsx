@@ -163,6 +163,7 @@ export function PresentationViewer({
   const {
     slideHostRef, viewerRef, viewer, loadedRevision, loading, loadError, slideCount, currentSlide, aspectRatio,
     goToSlide, prepareSlideRuntime, adoptEditedSlide, advancePresentation, beginPrintMediaScope,
+    releasePresentationXmlReader,
   } = usePresentationSlides({
     file, contentRevision, retryToken, onReady, isPresentingRef, onEvictDerivedCaches,
   })
@@ -453,14 +454,19 @@ export function PresentationViewer({
     const onFullscreenChange = () => {
       const active = document.fullscreenElement === rootRef.current
       isPresentingRef.current = active
+      if (!active) {
+        releasePresentationXmlReader()
+      }
       setIsPresenting(active)
       setControlsVisible(true)
       const activeViewer = viewerRef.current
-      if (activeViewer) prepareSlideRuntime(activeViewer, activeViewer.currentSlideIndex, active)
+      if (activeViewer) {
+        prepareSlideRuntime(activeViewer, activeViewer.currentSlideIndex, active)
+      }
     }
     document.addEventListener('fullscreenchange', onFullscreenChange)
     return () => document.removeEventListener('fullscreenchange', onFullscreenChange)
-  }, [prepareSlideRuntime])
+  }, [prepareSlideRuntime, releasePresentationXmlReader])
 
   const clearControlsTimer = useCallback(() => {
     if (controlsTimerRef.current !== null) {
@@ -501,8 +507,11 @@ export function PresentationViewer({
   const stopPresentation = useCallback(async () => {
     clearControlsTimer()
     isPresentingRef.current = false
+    releasePresentationXmlReader()
     const activeViewer = viewerRef.current
-    if (activeViewer) prepareSlideRuntime(activeViewer, activeViewer.currentSlideIndex, false)
+    if (activeViewer) {
+      prepareSlideRuntime(activeViewer, activeViewer.currentSlideIndex, false)
+    }
     setIsPresenting(false)
     setControlsVisible(true)
     if (document.fullscreenElement === rootRef.current) {
@@ -512,7 +521,7 @@ export function PresentationViewer({
         console.warn('[PresentationViewer] Unable to exit fullscreen:', error)
       }
     }
-  }, [clearControlsTimer, prepareSlideRuntime])
+  }, [clearControlsTimer, prepareSlideRuntime, releasePresentationXmlReader])
 
   const setClampedZoom = useCallback((next: number) => {
     setZoom(clamp(next, MIN_ZOOM, MAX_ZOOM))

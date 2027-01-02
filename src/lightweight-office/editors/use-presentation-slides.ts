@@ -164,6 +164,10 @@ export function usePresentationSlides({
     return (hadReader ? 1 : 0) + cachedXmlCount
   }, [])
 
+  const releasePresentationXmlReader = useCallback((): void => {
+    disposeZipXmlReader()
+  }, [disposeZipXmlReader])
+
   const ensureZipXmlReader = useCallback((): PptxZipXmlReader | null => {
     if (zipXmlReaderRef.current) {
       return zipXmlReaderRef.current
@@ -281,7 +285,9 @@ export function usePresentationSlides({
 
     void loadSlideXml(activeViewer, slideIndex)
       .then((source) => {
-        if (viewerRef.current !== activeViewer || source === undefined) return
+        if (viewerRef.current !== activeViewer || !isPresentingRef.current || !source) {
+          return
+        }
         if (activeViewer.currentSlideIndex === slideIndex) {
           motion.prepare(
             activeViewer,
@@ -467,7 +473,6 @@ export function usePresentationSlides({
         desiredSlideIndexRef.current = desiredSlide
         lastActivityAtRef.current = Date.now()
         file.setSlideState(desiredSlide, count)
-        zipXmlReaderRef.current = createPptxZipXmlReader(buffer)
         setSlideCount(count)
         setCurrentSlide(desiredSlide)
         setAspectRatio(
@@ -566,5 +571,6 @@ export function usePresentationSlides({
   return {
     slideHostRef, viewerRef, viewer, loadedRevision, loading, loadError, slideCount, currentSlide, aspectRatio,
     goToSlide, prepareSlideRuntime, adoptEditedSlide, advancePresentation, beginPrintMediaScope,
+    releasePresentationXmlReader,
   }
 }
