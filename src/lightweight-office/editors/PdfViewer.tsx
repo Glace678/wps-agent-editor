@@ -766,6 +766,7 @@ export function PdfViewer({
   const [findTruncated, setFindTruncated] = useState(false)
   const [findHasSelectableText, setFindHasSelectableText] = useState(true)
   const [searchRevision, setSearchRevision] = useState(0)
+  const [historyRevision, setHistoryRevision] = useState(0)
   const [locateHighlight, setLocateHighlight] = useState<{
     pageIndex: number
     rects: PdfNormalizedRect[]
@@ -951,9 +952,10 @@ export function PdfViewer({
     () => annotationSidebarRef.current?.hasPendingCommentDraft() ?? false,
     [],
   )
-  const flushCommentDraft = useCallback(() => {
-    annotationSidebarRef.current?.flushCommentDraft()
-  }, [])
+  const flushCommentDraft = useCallback(
+    () => annotationSidebarRef.current?.flushCommentDraft() ?? false,
+    [],
+  )
   const hasLocalEdits = useCallback(() => dirtyRef.current || queuedEditsRef.current > 0
     || Boolean(clientRef.current?.hasUnsettledEdits) || hasUncommittedText()
     || hasPendingCommentDraft(), [hasPendingCommentDraft, hasUncommittedText])
@@ -2900,23 +2902,32 @@ export function PdfViewer({
   const undoEdit = useCallback(() => {
     discardFreshAnnotations()
     blurActiveTextEditor()
+    flushCommentDraft()
     flushBodyDrafts()
     const client = clientRef.current
     if (client) {
-      queueMutation(client, () => client.undo(), 'undo', true, () => refreshPagesAfterHistory(client))
+      queueMutation(client, () => client.undo(), 'undo', true, () => {
+        setHistoryRevision((value) => value + 1)
+        refreshPagesAfterHistory(client)
+      })
     }
-  }, [blurActiveTextEditor, discardFreshAnnotations, flushBodyDrafts, queueMutation, refreshPagesAfterHistory])
+  }, [blurActiveTextEditor, discardFreshAnnotations, flushBodyDrafts, flushCommentDraft, queueMutation, refreshPagesAfterHistory])
 
   const redoEdit = useCallback(() => {
     if (!canRedoEditRef.current) return
     discardFreshAnnotations()
     blurActiveTextEditor()
+    const flushedComment = flushCommentDraft()
     flushBodyDrafts()
+    if (flushedComment) return
     const client = clientRef.current
     if (client) {
-      queueMutation(client, () => client.redo(), 'redo', true, () => refreshPagesAfterHistory(client))
+      queueMutation(client, () => client.redo(), 'redo', true, () => {
+        setHistoryRevision((value) => value + 1)
+        refreshPagesAfterHistory(client)
+      })
     }
-  }, [blurActiveTextEditor, discardFreshAnnotations, flushBodyDrafts, queueMutation, refreshPagesAfterHistory])
+  }, [blurActiveTextEditor, discardFreshAnnotations, flushBodyDrafts, flushCommentDraft, queueMutation, refreshPagesAfterHistory])
 
   useEffect(() => {
     if (!onRegisterUndo) return
@@ -3328,8 +3339,9 @@ export function PdfViewer({
     // 工具栏铅笔按钮会阻止 mousedown 失焦：退出时主动收尾编辑框并清理空框
     discardFreshAnnotations()
     blurActiveTextEditor()
+    flushCommentDraft()
     flushBodyDrafts()
-  }, [blurActiveTextEditor, discardFreshAnnotations, editMode, flushBodyDrafts, selectPageImage])
+  }, [blurActiveTextEditor, discardFreshAnnotations, editMode, flushBodyDrafts, flushCommentDraft, selectPageImage])
 
   const handleTriggerReplaceImage = useCallback(() => {
     const pageImageTarget = selectedPageImageRef.current
@@ -3444,6 +3456,7 @@ export function PdfViewer({
     }
     discardFreshAnnotations()
     blurActiveTextEditor()
+    flushCommentDraft()
     flushBodyDrafts()
     structureEditedRef.current = true
     queueMutation(
@@ -3453,7 +3466,7 @@ export function PdfViewer({
       false,
       () => invalidatePagesAfterStructureChange(client),
     )
-  }, [blurActiveTextEditor, canAssemble, discardFreshAnnotations, flushBodyDrafts, invalidatePagesAfterStructureChange, queueMutation])
+  }, [blurActiveTextEditor, canAssemble, discardFreshAnnotations, flushBodyDrafts, flushCommentDraft, invalidatePagesAfterStructureChange, queueMutation])
 
   const handleInsertBlankPage = useCallback((index: number) => {
     const client = clientRef.current
@@ -3462,6 +3475,7 @@ export function PdfViewer({
     }
     discardFreshAnnotations()
     blurActiveTextEditor()
+    flushCommentDraft()
     flushBodyDrafts()
     structureEditedRef.current = true
     queueMutation(
@@ -3471,7 +3485,7 @@ export function PdfViewer({
       false,
       () => invalidatePagesAfterStructureChange(client),
     )
-  }, [blurActiveTextEditor, canAssemble, discardFreshAnnotations, flushBodyDrafts, invalidatePagesAfterStructureChange, queueMutation])
+  }, [blurActiveTextEditor, canAssemble, discardFreshAnnotations, flushBodyDrafts, flushCommentDraft, invalidatePagesAfterStructureChange, queueMutation])
 
   const handleDeletePages = useCallback((pageIndices: number[]) => {
     const client = clientRef.current
@@ -3486,6 +3500,7 @@ export function PdfViewer({
     }
     discardFreshAnnotations()
     blurActiveTextEditor()
+    flushCommentDraft()
     flushBodyDrafts()
     setSelectedAnnotationId(null)
     selectPageImage(null)
@@ -3497,7 +3512,7 @@ export function PdfViewer({
       false,
       () => invalidatePagesAfterStructureChange(client),
     )
-  }, [blurActiveTextEditor, canAssemble, discardFreshAnnotations, flushBodyDrafts, invalidatePagesAfterStructureChange, language, queueMutation, selectPageImage, setSelectedAnnotationId])
+  }, [blurActiveTextEditor, canAssemble, discardFreshAnnotations, flushBodyDrafts, flushCommentDraft, invalidatePagesAfterStructureChange, language, queueMutation, selectPageImage, setSelectedAnnotationId])
 
   const handleReorderPages = useCallback((order: number[]) => {
     const client = clientRef.current
@@ -3506,6 +3521,7 @@ export function PdfViewer({
     }
     discardFreshAnnotations()
     blurActiveTextEditor()
+    flushCommentDraft()
     flushBodyDrafts()
     structureEditedRef.current = true
     queueMutation(
@@ -3515,7 +3531,7 @@ export function PdfViewer({
       false,
       () => invalidatePagesAfterStructureChange(client),
     )
-  }, [blurActiveTextEditor, canAssemble, discardFreshAnnotations, flushBodyDrafts, invalidatePagesAfterStructureChange, queueMutation])
+  }, [blurActiveTextEditor, canAssemble, discardFreshAnnotations, flushBodyDrafts, flushCommentDraft, invalidatePagesAfterStructureChange, queueMutation])
 
   const handleTriggerMergePdf = useCallback((insertAt: number) => {
     if (!canAssemble) {
@@ -3538,6 +3554,7 @@ export function PdfViewer({
       if (!current()) return
       discardFreshAnnotations()
       blurActiveTextEditor()
+      flushCommentDraft()
       flushBodyDrafts()
       queueMutation(
         client,
@@ -3552,7 +3569,7 @@ export function PdfViewer({
     } catch (cause) {
       if (current()) showOperationError('merge pdf', cause)
     }
-  }, [blurActiveTextEditor, canAssemble, discardFreshAnnotations, flushBodyDrafts, invalidatePagesAfterStructureChange, queueMutation, showOperationError])
+  }, [blurActiveTextEditor, canAssemble, discardFreshAnnotations, flushBodyDrafts, flushCommentDraft, invalidatePagesAfterStructureChange, queueMutation, showOperationError])
 
   // Toolbar and shortcut rotation remain view-only; persistent page rotation is
   // triggered explicitly from the Page Organizer panel.
@@ -3999,6 +4016,7 @@ export function PdfViewer({
           onSetTool={(tool) => {
             discardFreshAnnotations()
             blurActiveTextEditor()
+            flushCommentDraft()
             flushBodyDrafts()
             selectPageImage(null)
             setCurrentTool(tool)
@@ -4531,6 +4549,7 @@ export function PdfViewer({
             annotations={reviewAnnotations}
             selectedId={selectedAnnotId}
             canAnnotate={canAnnotate}
+            historyRevision={historyRevision}
             onSelect={(record) => selectAnnotation(record)}
             onGoToPage={goToPage}
             onUpdate={handleUpdateReviewAnnotation}

@@ -270,7 +270,7 @@ export function PdfReviewAnnotationOverlay({
 }
 
 export interface PdfAnnotationSidebarHandle {
-  flushCommentDraft: () => void
+  flushCommentDraft: () => boolean
   hasPendingCommentDraft: () => boolean
 }
 
@@ -278,6 +278,7 @@ interface PdfAnnotationSidebarProps {
   annotations: PdfReviewAnnotationRecord[]
   selectedId: string | null
   canAnnotate: boolean
+  historyRevision?: number
   onSelect: (annotation: PdfReviewAnnotationRecord) => void
   onGoToPage: (pageNumber: number) => void
   onUpdate: (annotationId: string, patch: PdfReviewAnnotationPatch, pageIndex: number) => void
@@ -289,6 +290,7 @@ export const PdfAnnotationSidebar = forwardRef<PdfAnnotationSidebarHandle, PdfAn
   annotations,
   selectedId,
   canAnnotate,
+  historyRevision = 0,
   onSelect,
   onGoToPage,
   onUpdate,
@@ -324,6 +326,7 @@ export const PdfAnnotationSidebar = forwardRef<PdfAnnotationSidebarHandle, PdfAn
     draft: selectedRecord?.contents ?? '',
   })
   const lastCommittedRef = useRef<{ id: string; contents: string } | null>(null)
+  const prevHistoryRevisionRef = useRef(historyRevision)
   const skipNextBlurCommitRef = useRef(false)
 
   // Keep the active record metadata fresh while preserving any uncommitted draft for the same ID.
@@ -331,25 +334,30 @@ export const PdfAnnotationSidebar = forwardRef<PdfAnnotationSidebarHandle, PdfAn
     draftStateRef.current.record = selectedRecord
   }
 
-  const commitDraft = useCallback((record: PdfReviewAnnotationRecord | null, draft: string) => {
-    if (!canAnnotateRef.current || !record) return
-    if (draft === record.contents) return
-    if (!annotationsRef.current.some((item) => item.id === record.id)) return
+  const commitDraft = useCallback((record: PdfReviewAnnotationRecord | null, draft: string): boolean => {
+    if (!canAnnotateRef.current || !record) return false
+    if (draft === record.contents) return false
+    if (!annotationsRef.current.some((item) => item.id === record.id)) return false
     if (
       lastCommittedRef.current?.id === record.id
       && lastCommittedRef.current.contents === draft
     ) {
-      return
+      return false
     }
     lastCommittedRef.current = { id: record.id, contents: draft }
     onUpdateRef.current(record.id, { contents: draft }, record.pageIndex)
+    return true
   }, [])
 
   useEffect(() => {
+    const historyChanged = prevHistoryRevisionRef.current !== historyRevision
+    prevHistoryRevisionRef.current = historyRevision
     const previous = draftStateRef.current
     const nextId = selectedRecord?.id ?? null
     const nextContents = selectedRecord?.contents ?? ''
-    if (previous.record && previous.record.id !== nextId) {
+    if (historyChanged) {
+      lastCommittedRef.current = null
+    } else if (previous.record && previous.record.id !== nextId) {
       commitDraft(previous.record, previous.draft)
       lastCommittedRef.current = null
     } else if (
@@ -360,7 +368,7 @@ export const PdfAnnotationSidebar = forwardRef<PdfAnnotationSidebarHandle, PdfAn
     }
     draftStateRef.current = { record: selectedRecord, draft: nextContents }
     setCommentDraft(nextContents)
-  }, [commitDraft, selectedRecord?.id, selectedRecord?.contents])
+  }, [commitDraft, historyRevision, selectedRecord?.id, selectedRecord?.contents])
 
   useEffect(() => () => {
     const { record, draft } = draftStateRef.current
@@ -370,7 +378,7 @@ export const PdfAnnotationSidebar = forwardRef<PdfAnnotationSidebarHandle, PdfAn
   useImperativeHandle(ref, () => ({
     flushCommentDraft: () => {
       const { record, draft } = draftStateRef.current
-      commitDraft(record, draft)
+      return commitDraft(record, draft)
     },
     hasPendingCommentDraft: () => {
       if (!canAnnotateRef.current) return false
