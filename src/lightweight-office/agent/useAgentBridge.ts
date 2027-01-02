@@ -75,6 +75,18 @@ interface SettledCommandEntry {
   lastAccessedAt: number
 }
 
+function extractCancellationErrorCode(
+  message: string,
+): 'AGENT_RUN_CANCELLED' | 'AGENT_OPERATION_CANCELLED' | null {
+  if (message === 'AGENT_RUN_CANCELLED' || message.includes('AGENT_RUN_CANCELLED')) {
+    return 'AGENT_RUN_CANCELLED'
+  }
+  if (message === 'AGENT_OPERATION_CANCELLED' || message.includes('AGENT_OPERATION_CANCELLED')) {
+    return 'AGENT_OPERATION_CANCELLED'
+  }
+  return null
+}
+
 function classifyExecutionOutcome(result: unknown): { status: DocumentProposalStatus; error?: string } {
   if (!result || typeof result !== 'object') {
     return { status: 'applied' }
@@ -270,14 +282,40 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
   const isRunCancelled = deps.isRunCancelled ?? ((runId?: string) => documentBridge.isRunCancelled(runId))
   const isOperationCancelled = deps.isOperationCancelled ?? ((operationId?: string) => documentBridge.isOperationCancelled(operationId))
 
+  const isStaleDocumentTarget = (
+    initialFilePath: string | null,
+    initialGeneration: number,
+    previewFilePath: string | null | undefined,
+  ): { stale: boolean; currentFilePath: string | null; targetFilePath: string | null } => {
+    const currentGeneration = getDocumentGeneration()
+    const currentFilePath = deps.getCurrentFilePath?.() ?? null
+    const pathChanged = (initialFilePath === null) !== (currentFilePath === null)
+      || (initialFilePath !== null && currentFilePath !== null && !isSamePath(initialFilePath, currentFilePath))
+    const targetFilePath = previewFilePath ?? initialFilePath
+    const targetUnselected = Boolean(
+      targetFilePath
+      && (
+        (deps.isTargetSelected && !deps.isTargetSelected(targetFilePath))
+        || (currentFilePath !== null && !isSamePath(targetFilePath, currentFilePath))
+      ),
+    )
+    return {
+      stale: currentGeneration !== initialGeneration || pathChanged || targetUnselected,
+      currentFilePath,
+      targetFilePath,
+    }
+  }
+
   const executeWithPolicy = async (
     command: Parameters<typeof documentBridge.execute>[0],
+    onOperationId?: (operationId: string) => void,
   ): Promise<unknown> => {
     if (command.action === 'readDocument' || command.action === 'locateDocument') {
       return deps.execute(command)
     }
 
     const operationId = command.operationId ?? crypto.randomUUID()
+    onOperationId?.(operationId)
     const normalizedCommand = { ...command, operationId }
     const policy = deps.getEditPolicy?.() ?? 'auto-apply'
     const initialFilePath = deps.getCurrentFilePath?.() ?? null
@@ -293,6 +331,17 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     }
 
     if (policy !== 'confirm' || !deps.waitForProposalDecision) {
+      const targetCheck = isStaleDocumentTarget(initialFilePath, initialGeneration, preview?.filePath)
+      if (targetCheck.stale) {
+        return {
+          success: false,
+          changed: false,
+          stale: true,
+          operationId,
+          errorCode: 'STALE_DOCUMENT_TARGET',
+          error: 'STALE_DOCUMENT_TARGET',
+        }
+      }
       const result = await deps.execute(normalizedCommand)
       if (preview && deps.onProposalUpsert) {
         const outcome = classifyExecutionOutcome(result)
@@ -334,19 +383,12 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
       }
     }
 
-    const currentGeneration = getDocumentGeneration()
-    const currentFilePath = deps.getCurrentFilePath?.() ?? null
-    const pathChanged = (initialFilePath === null) !== (currentFilePath === null)
-      || (initialFilePath !== null && currentFilePath !== null && !isSamePath(initialFilePath, currentFilePath))
-    const targetFilePath = preview?.filePath ?? initialFilePath
-    const targetUnselected = Boolean(
-      targetFilePath
-      && (
-        (deps.isTargetSelected && !deps.isTargetSelected(targetFilePath))
-        || (currentFilePath !== null && !isSamePath(targetFilePath, currentFilePath))
-      ),
+    const { stale, currentFilePath, targetFilePath } = isStaleDocumentTarget(
+      initialFilePath,
+      initialGeneration,
+      preview?.filePath,
     )
-    if (currentGeneration !== initialGeneration || pathChanged || targetUnselected) {
+    if (stale) {
       return {
         success: false,
         changed: false,
@@ -416,10 +458,39 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     }
 
     deps.onProposalStatusChange?.(operationId, 'applying', { updatedAt: Date.now() })
-    const result = await deps.execute({
-      ...normalizedCommand,
-      ...(baseRevision !== undefined ? { baseRevision } : {}),
-    })
+    let result: unknown
+    try {
+      result = await deps.execute({
+        ...normalizedCommand,
+        ...(baseRevision !== undefined ? { baseRevision } : {}),
+      })
+    } catch (error) {
+      const message = errorMessage(error)
+      const cancellationCode = extractCancellationErrorCode(message)
+      if (cancellationCode) {
+        deps.onProposalStatusChange?.(operationId, 'cancelled', {
+          updatedAt: Date.now(),
+          error: cancellationCode,
+        })
+        return {
+          success: false,
+          changed: false,
+          cancelled: true,
+          operationId,
+          error: cancellationCode,
+        }
+      }
+      deps.onProposalStatusChange?.(operationId, 'failed', {
+        updatedAt: Date.now(),
+        error: message,
+      })
+      return {
+        success: false,
+        changed: false,
+        operationId,
+        error: message,
+      }
+    }
     const outcome = classifyExecutionOutcome(result)
     deps.onProposalStatusChange?.(operationId, outcome.status, {
       updatedAt: Date.now(),
@@ -551,10 +622,31 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     const epoch = invalidationEpoch
     const run = (async () => {
       let result: unknown
+      let knownOperationId = typeof command.operationId === 'string' && command.operationId.trim().length > 0
+        ? command.operationId
+        : undefined
       try {
-        result = await executeWithPolicy(command)
+        result = await executeWithPolicy(command, (id) => {
+          knownOperationId = id
+        })
       } catch (error) {
-        result = { success: false, error: errorMessage(error) }
+        const message = errorMessage(error)
+        const cancellationCode = extractCancellationErrorCode(message)
+        if (cancellationCode) {
+          result = {
+            success: false,
+            changed: false,
+            cancelled: true,
+            ...(knownOperationId ? { operationId: knownOperationId } : {}),
+            error: cancellationCode,
+          }
+        } else {
+          result = {
+            success: false,
+            ...(knownOperationId ? { operationId: knownOperationId } : {}),
+            error: message,
+          }
+        }
       }
       if (requestKey && epoch === invalidationEpoch) {
         recordSettled(requestKey, result)
