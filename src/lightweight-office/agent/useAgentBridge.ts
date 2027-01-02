@@ -282,6 +282,7 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     const policy = deps.getEditPolicy?.() ?? 'auto-apply'
     const initialFilePath = deps.getCurrentFilePath?.() ?? null
     const initialGeneration = getDocumentGeneration()
+    const initialRevision = deps.getDocumentRevision?.()
 
     let preview: DocumentOperationPreview | null = null
     if (deps.preview) {
@@ -360,9 +361,47 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
       ?? buildFallbackPreview(
         normalizedCommand,
         currentFilePath,
-        deps.getDocumentRevision?.(),
+        normalizedCommand.baseRevision ?? initialRevision,
       )
-    const baseRevision = effectivePreview.baseRevision ?? deps.getDocumentRevision?.()
+    const baseRevision = normalizedCommand.baseRevision ?? effectivePreview.baseRevision ?? initialRevision
+
+    if (effectivePreview.canApply === false) {
+      const error = effectivePreview.error ?? 'PREVIEW_CANNOT_APPLY'
+      const isRevisionConflict = /revision conflict/i.test(error)
+      const currentRevision = deps.getDocumentRevision?.()
+      if (isRevisionConflict) {
+        deps.emitDocumentEvent?.('conflict', normalizedCommand, {
+          baseRevision,
+          revision: currentRevision,
+          message: error,
+        })
+      }
+      const result = {
+        success: false,
+        changed: false,
+        operationId,
+        ...(currentRevision !== undefined ? { revision: currentRevision } : {}),
+        ...(isRevisionConflict ? { errorCode: 'REVISION_CONFLICT' as const } : {}),
+        error,
+      }
+      const outcome = classifyExecutionOutcome(result)
+      const now = Date.now()
+      deps.onProposalUpsert?.({
+        operationId,
+        runId: normalizedCommand.runId,
+        agentId: normalizedCommand.agentId,
+        agentName: normalizedCommand.agentName,
+        action: normalizedCommand.action,
+        policy: 'confirm',
+        status: outcome.status,
+        preview: effectivePreview,
+        target: effectivePreview.target,
+        createdAt: now,
+        updatedAt: now,
+        ...(outcome.error ? { error: outcome.error } : {}),
+      })
+      return result
+    }
 
     const decisionPromise = deps.waitForProposalDecision(operationId)
     const createdAt = Date.now()
@@ -377,9 +416,6 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
       status: 'pending',
       preview: effectivePreview,
       target: effectivePreview.target,
-      ...(effectivePreview.canApply === false && effectivePreview.error
-        ? { error: effectivePreview.error }
-        : {}),
       createdAt,
       updatedAt: createdAt,
     })
@@ -410,6 +446,7 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
           changed: false,
           operationId,
           revision: currentRevision,
+          errorCode: 'REVISION_CONFLICT',
           error: message,
         }
       }
