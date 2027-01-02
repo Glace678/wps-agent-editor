@@ -473,6 +473,9 @@ pub(super) fn read_codex_title_index_with_limits(
     max_file_bytes: u64,
     max_entries: usize,
 ) -> HashMap<String, String> {
+    if max_entries == 0 {
+        return HashMap::new();
+    }
     let Ok(file) = File::open(path) else {
         return HashMap::new();
     };
@@ -482,9 +485,6 @@ pub(super) fn read_codex_title_index_with_limits(
     let mut total_bytes_read = 0u64;
 
     loop {
-        if titles.len() >= max_entries {
-            break;
-        }
         match read_bounded_line(
             &mut reader,
             &mut line_buf,
@@ -1241,6 +1241,38 @@ mod tests {
         assert!(!titles.contains_key(id2));
         assert_eq!(titles.get(id3).map(String::as_str), Some("Third"));
         assert!(!titles.contains_key(id4));
+    }
+
+    #[test]
+    fn read_codex_title_index_applies_renames_for_existing_entries_at_capacity() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session_index.jsonl");
+        let id1 = "019dd33c-0a04-7843-9b8e-26a7040aeb11";
+        let id2 = "019dd33c-0a04-7843-9b8e-26a7040aeb12";
+        let id3 = "019dd33c-0a04-7843-9b8e-26a7040aeb13";
+        let prefix = format!(
+            "{{\"id\":\"{id1}\",\"thread_name\":\"Initial One\"}}\n\
+             {{\"id\":\"{id2}\",\"thread_name\":\"Initial Two\"}}\n\
+             {{\"id\":\"{id3}\",\"thread_name\":\"Should Be Skipped\"}}\n\
+             {{\"id\":\"{id1}\",\"thread_name\":\"Renamed One\"}}\n\
+             {{\"id\":\"{id1}\",\"thread_name\":\"   \"}}\n"
+        );
+        let trailing_rename = format!("{{\"id\":\"{id1}\",\"thread_name\":\"Final One\"}}\n");
+        let full_body = format!("{prefix}{trailing_rename}");
+        fs::write(&path, &full_body).unwrap();
+
+        let titles = read_codex_title_index_with_limits(&path, 256, 16 * 1024, 2);
+        assert_eq!(titles.len(), 2);
+        assert_eq!(titles.get(id1).map(String::as_str), Some("Final One"));
+        assert_eq!(titles.get(id2).map(String::as_str), Some("Initial Two"));
+        assert!(!titles.contains_key(id3));
+
+        // Existing max_file_bytes bound still truncates trailing lines beyond the byte cap.
+        let truncated = read_codex_title_index_with_limits(&path, 256, prefix.len() as u64, 2);
+        assert_eq!(truncated.len(), 2);
+        assert_eq!(truncated.get(id1).map(String::as_str), Some("Renamed One"));
+        assert_eq!(truncated.get(id2).map(String::as_str), Some("Initial Two"));
+        assert!(!truncated.contains_key(id3));
     }
 
     #[test]
