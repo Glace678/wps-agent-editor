@@ -1535,15 +1535,6 @@ fn write_rewritten_paragraphs(
     Ok(())
 }
 
-fn write_tab_element(writer: &mut Writer<Vec<u8>>, drawing: &NamespaceBinding) -> AppResult<()> {
-    let tab = drawing.tag("tab");
-    let xmlns = drawing.local_xmlns_attr();
-    writer
-        .get_mut()
-        .write_all(format!("<{tab}{xmlns}/>").as_bytes())
-        .map_err(AppError::from)
-}
-
 fn write_inline_text_run(
     writer: &mut Writer<Vec<u8>>,
     line: &str,
@@ -1553,23 +1544,13 @@ fn write_inline_text_run(
     let r = drawing.tag("r");
     let t = drawing.tag("t");
     let xmlns = drawing.local_xmlns_attr();
-    let segments: Vec<&str> = sanitized.as_ref().split('\t').collect();
-    for (index, segment) in segments.iter().enumerate() {
-        if index > 0 {
-            write_tab_element(writer, drawing)?;
-        }
-        if segments.len() == 1 || !segment.is_empty() {
-            let escaped = quick_xml::escape::escape(*segment);
-            writer
-                .get_mut()
-                .write_all(
-                    format!("<{r}{xmlns}><{t} xml:space=\"preserve\">{escaped}</{t}></{r}>")
-                        .as_bytes(),
-                )
-                .map_err(AppError::from)?;
-        }
-    }
-    Ok(())
+    let escaped = quick_xml::escape::escape(sanitized.as_ref());
+    writer
+        .get_mut()
+        .write_all(
+            format!("<{r}{xmlns}><{t} xml:space=\"preserve\">{escaped}</{t}></{r}>").as_bytes(),
+        )
+        .map_err(AppError::from)
 }
 
 struct ParagraphFieldLayout {
@@ -1749,43 +1730,19 @@ fn write_slot_text_in_t_element(
     writer: &mut Writer<Vec<u8>>,
     t_start: &BytesStart<'_>,
     slot_text: &str,
-    current_r_start: Option<&BytesStart<'_>>,
-    current_r_pr: &[Event<'static>],
     decoder: quick_xml::Decoder,
-    drawing: &NamespaceBinding,
 ) -> AppResult<()> {
     let t_tag_name = String::from_utf8_lossy(t_start.name().as_ref()).into_owned();
     let preserved_t = replace_attribute(t_start, b"xml:space", "preserve", decoder)?;
-    let segments: Vec<&str> = slot_text.split('\t').collect();
-    for (seg_idx, segment) in segments.iter().enumerate() {
-        if seg_idx > 0 {
-            if let Some(r_start) = current_r_start {
-                let r_tag_name = String::from_utf8_lossy(r_start.name().as_ref()).into_owned();
-                writer
-                    .write_event(Event::End(BytesEnd::new(r_tag_name)))
-                    .map_err(xml_error)?;
-                write_tab_element(writer, drawing)?;
-                writer
-                    .write_event(Event::Start(r_start.clone()))
-                    .map_err(xml_error)?;
-                for rpr_event in current_r_pr {
-                    writer.write_event(rpr_event.clone()).map_err(xml_error)?;
-                }
-            } else {
-                write_tab_element(writer, drawing)?;
-            }
-        }
-        writer
-            .write_event(Event::Start(preserved_t.clone()))
-            .map_err(xml_error)?;
-        writer
-            .write_event(Event::Text(BytesText::new(segment)))
-            .map_err(xml_error)?;
-        writer
-            .write_event(Event::End(BytesEnd::new(t_tag_name.clone())))
-            .map_err(xml_error)?;
-    }
-    Ok(())
+    writer
+        .write_event(Event::Start(preserved_t))
+        .map_err(xml_error)?;
+    writer
+        .write_event(Event::Text(BytesText::new(slot_text)))
+        .map_err(xml_error)?;
+    writer
+        .write_event(Event::End(BytesEnd::new(t_tag_name)))
+        .map_err(xml_error)
 }
 
 fn write_paragraph_with_line(
@@ -1825,9 +1782,6 @@ fn write_paragraph_with_line(
     let mut fld_depth = 0_usize;
     let mut alt_content_depth = 0_usize;
     let mut ppr_depth = 0_usize;
-    let mut current_r_start: Option<BytesStart<'static>> = None;
-    let mut current_r_pr: Vec<Event<'static>> = Vec::new();
-    let mut rpr_depth = 0_usize;
     let last_index = events.len().saturating_sub(1);
 
     for (index, captured) in events.iter().enumerate() {
@@ -1936,75 +1890,11 @@ fn write_paragraph_with_line(
             }
             Event::Start(start)
                 if captured.namespace == CapturedNamespace::Drawing
-                    && local_name(start.name().as_ref()) == b"r" =>
-            {
-                current_r_start = Some(start.clone());
-                current_r_pr.clear();
-                rpr_depth = 0;
-                writer
-                    .write_event(Event::Start(start.clone()))
-                    .map_err(xml_error)?;
-            }
-            Event::End(end)
-                if captured.namespace == CapturedNamespace::Drawing
-                    && local_name(end.name().as_ref()) == b"r" =>
-            {
-                current_r_start = None;
-                current_r_pr.clear();
-                rpr_depth = 0;
-                writer
-                    .write_event(Event::End(end.clone()))
-                    .map_err(xml_error)?;
-            }
-            Event::Start(start)
-                if current_r_start.is_some()
-                    && (rpr_depth > 0
-                        || (captured.namespace == CapturedNamespace::Drawing
-                            && local_name(start.name().as_ref()) == b"rPr")) =>
-            {
-                rpr_depth += 1;
-                current_r_pr.push(Event::Start(start.clone()));
-                writer
-                    .write_event(Event::Start(start.clone()))
-                    .map_err(xml_error)?;
-            }
-            Event::Empty(empty)
-                if current_r_start.is_some()
-                    && (rpr_depth > 0
-                        || (captured.namespace == CapturedNamespace::Drawing
-                            && local_name(empty.name().as_ref()) == b"rPr")) =>
-            {
-                current_r_pr.push(Event::Empty(empty.clone()));
-                writer
-                    .write_event(Event::Empty(empty.clone()))
-                    .map_err(xml_error)?;
-            }
-            Event::End(end) if rpr_depth > 0 => {
-                rpr_depth -= 1;
-                current_r_pr.push(Event::End(end.clone()));
-                writer
-                    .write_event(Event::End(end.clone()))
-                    .map_err(xml_error)?;
-            }
-            other if rpr_depth > 0 => {
-                current_r_pr.push(other.clone());
-                writer.write_event(other.clone()).map_err(xml_error)?;
-            }
-            Event::Start(start)
-                if captured.namespace == CapturedNamespace::Drawing
                     && local_name(start.name().as_ref()) == b"t" =>
             {
                 let tag_name = String::from_utf8_lossy(start.name().as_ref()).into_owned();
                 if !slot_written[slot_index] {
-                    write_slot_text_in_t_element(
-                        writer,
-                        start,
-                        slots[slot_index],
-                        current_r_start.as_ref(),
-                        &current_r_pr,
-                        decoder,
-                        drawing,
-                    )?;
+                    write_slot_text_in_t_element(writer, start, slots[slot_index], decoder)?;
                     slot_written[slot_index] = true;
                 } else {
                     writer
@@ -2030,15 +1920,7 @@ fn write_paragraph_with_line(
                     && local_name(empty.name().as_ref()) == b"t" =>
             {
                 if !slot_written[slot_index] {
-                    write_slot_text_in_t_element(
-                        writer,
-                        empty,
-                        slots[slot_index],
-                        current_r_start.as_ref(),
-                        &current_r_pr,
-                        decoder,
-                        drawing,
-                    )?;
+                    write_slot_text_in_t_element(writer, empty, slots[slot_index], decoder)?;
                     slot_written[slot_index] = true;
                 } else {
                     writer
@@ -2119,24 +2001,14 @@ fn write_generated_text_paragraph(
     let p = drawing.tag("p");
     let r = drawing.tag("r");
     let t = drawing.tag("t");
-    let tab = drawing.tag("tab");
     let xmlns = drawing.local_xmlns_attr();
-    let segments: Vec<&str> = sanitized.as_ref().split('\t').collect();
-    let mut inner = String::new();
-    for (index, segment) in segments.iter().enumerate() {
-        if index > 0 {
-            inner.push_str(&format!("<{tab}/>"));
-        }
-        if segments.len() == 1 || !segment.is_empty() {
-            let escaped = quick_xml::escape::escape(*segment);
-            inner.push_str(&format!(
-                "<{r}><{t} xml:space=\"preserve\">{escaped}</{t}></{r}>"
-            ));
-        }
-    }
+    let escaped = quick_xml::escape::escape(sanitized.as_ref());
     writer
         .get_mut()
-        .write_all(format!("<{p}{xmlns}>{inner}</{p}>").as_bytes())
+        .write_all(
+            format!("<{p}{xmlns}><{r}><{t} xml:space=\"preserve\">{escaped}</{t}></{r}></{p}>")
+                .as_bytes(),
+        )
         .map_err(AppError::from)
 }
 
@@ -2312,26 +2184,15 @@ fn format_text_paragraphs(text: &str, drawing: &NamespaceBinding) -> String {
     let a_r = drawing.tag("r");
     let a_r_pr = drawing.tag("rPr");
     let a_t = drawing.tag("t");
-    let a_tab = drawing.tag("tab");
     let a_end_para_r_pr = drawing.tag("endParaRPr");
     split_text_lines(text)
         .into_iter()
         .map(|line| {
             let sanitized = sanitize_xml_text(line);
-            let segments: Vec<&str> = sanitized.as_ref().split('\t').collect();
-            let mut runs = String::new();
-            for (index, segment) in segments.iter().enumerate() {
-                if index > 0 {
-                    runs.push_str(&format!("<{a_tab}/>"));
-                }
-                if segments.len() == 1 || !segment.is_empty() {
-                    let escaped = quick_xml::escape::escape(*segment);
-                    runs.push_str(&format!(
-                        "<{a_r}><{a_r_pr} lang=\"zh-CN\"/><{a_t} xml:space=\"preserve\">{escaped}</{a_t}></{a_r}>"
-                    ));
-                }
-            }
-            format!("<{a_p}>{runs}<{a_end_para_r_pr} lang=\"zh-CN\"/></{a_p}>")
+            let escaped = quick_xml::escape::escape(sanitized.as_ref());
+            format!(
+                "<{a_p}><{a_r}><{a_r_pr} lang=\"zh-CN\"/><{a_t} xml:space=\"preserve\">{escaped}</{a_t}></{a_r}><{a_end_para_r_pr} lang=\"zh-CN\"/></{a_p}>"
+            )
         })
         .collect::<String>()
 }
@@ -2478,6 +2339,78 @@ mod tests {
                         "unbound prefix on element: {}",
                         String::from_utf8_lossy(tag.name().as_ref())
                     );
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+    }
+
+    fn assert_valid_text_paragraph_children(xml: &[u8]) {
+        let mut reader = NsReader::from_reader(xml);
+        reader.config_mut().check_end_names = true;
+        // Stack of (is_drawing_paragraph, depth_inside_current_paragraph)
+        // Tracks only direct children of any DrawingML <a:p> (Transitional or Strict).
+        let mut paragraph_depth_stack: Vec<usize> = Vec::new();
+        loop {
+            let (resolved, event) = reader.read_resolved_event().expect("well-formed XML");
+            let is_drawing = matches!(
+                resolved,
+                ResolveResult::Bound(ns)
+                    if ns.as_ref() == DRAWING_NS.as_bytes()
+                        || ns.as_ref() == STRICT_DRAWING_NS.as_bytes()
+            );
+            let is_mc = matches!(
+                resolved,
+                ResolveResult::Bound(ns) if ns.as_ref() == MARKUP_COMPATIBILITY_NS.as_bytes()
+            );
+            match event {
+                Event::Start(ref tag) => {
+                    let qname = tag.name();
+                    let name = local_name(qname.as_ref());
+                    if let Some(depth) = paragraph_depth_stack.last_mut() {
+                        if *depth == 0 {
+                            let allowed = (is_drawing
+                                && matches!(name, b"pPr" | b"r" | b"br" | b"fld" | b"endParaRPr"))
+                                || (is_mc && name == b"AlternateContent");
+                            assert!(
+                                allowed,
+                                "illegal CT_TextParagraph direct child <{}> in XML: {}",
+                                String::from_utf8_lossy(qname.as_ref()),
+                                String::from_utf8_lossy(xml)
+                            );
+                        }
+                        *depth += 1;
+                    }
+                    if is_drawing && name == b"p" {
+                        paragraph_depth_stack.push(0);
+                    }
+                }
+                Event::Empty(ref tag) => {
+                    let qname = tag.name();
+                    let name = local_name(qname.as_ref());
+                    if let Some(depth) = paragraph_depth_stack.last() {
+                        if *depth == 0 {
+                            let allowed = (is_drawing
+                                && matches!(name, b"pPr" | b"r" | b"br" | b"fld" | b"endParaRPr"))
+                                || (is_mc && name == b"AlternateContent");
+                            assert!(
+                                allowed,
+                                "illegal CT_TextParagraph direct child <{}/> in XML: {}",
+                                String::from_utf8_lossy(qname.as_ref()),
+                                String::from_utf8_lossy(xml)
+                            );
+                        }
+                    }
+                }
+                Event::End(ref tag) => {
+                    let qname = tag.name();
+                    let name = local_name(qname.as_ref());
+                    if is_drawing && name == b"p" && paragraph_depth_stack.last() == Some(&0) {
+                        paragraph_depth_stack.pop();
+                    } else if let Some(depth) = paragraph_depth_stack.last_mut() {
+                        *depth = depth.saturating_sub(1);
+                    }
                 }
                 Event::Eof => break,
                 _ => {}
@@ -3080,9 +3013,13 @@ mod tests {
         let updated =
             update_slide_text(slide.as_bytes(), "A\tB\tC", "Row1\tVal1\nRow2\tVal2").unwrap();
         assert_valid_ns_xml(&updated);
+        assert_valid_text_paragraph_children(&updated);
         let xml_str = std::str::from_utf8(&updated).unwrap();
         assert!(xml_str.contains(r#"<a:tabLst><a:tab pos="914400" algn="l"/></a:tabLst>"#));
-        assert!(xml_str.contains("<a:tab/>"));
+        assert!(!xml_str.contains("<a:tab/>"));
+        assert!(xml_str.contains("<a:t xml:space=\"preserve\">A\tB\tC</a:t>"));
+        assert!(xml_str.contains("<a:t xml:space=\"preserve\">Row1\tVal1</a:t>"));
+        assert!(xml_str.contains("<a:t xml:space=\"preserve\">Row2\tVal2</a:t>"));
 
         let reparsed = parse_shapes(&updated).unwrap();
         assert_eq!(reparsed[0].text, "A\tB\tC");
@@ -3091,6 +3028,7 @@ mod tests {
         let no_tabs =
             rewrite_shape_text(&updated, &[("2".to_owned(), "Plain text".to_owned())]).unwrap();
         assert_valid_ns_xml(&no_tabs);
+        assert_valid_text_paragraph_children(&no_tabs);
         let reparsed_no_tabs = parse_shapes(&no_tabs).unwrap();
         assert_eq!(reparsed_no_tabs[0].text, "Plain text");
     }
@@ -3198,9 +3136,12 @@ mod tests {
         )
         .unwrap();
         assert_valid_ns_xml(&rewritten);
+        assert_valid_text_paragraph_children(&rewritten);
         let xml_str = std::str::from_utf8(&rewritten).unwrap();
         assert!(xml_str.contains("<m:t>z</m:t>"));
-        assert!(xml_str.contains("<dml:tab/>"));
+        assert!(!xml_str.contains("<dml:tab/>"));
+        assert!(xml_str.contains("<dml:t xml:space=\"preserve\">X\t</dml:t>"));
+        assert!(xml_str.contains("<dml:t xml:space=\"preserve\">Z\tW</dml:t>"));
         assert!(!xml_str.contains("<a:"));
         assert_eq!(
             xml_str
@@ -3253,5 +3194,131 @@ mod tests {
         assert_eq!(reparsed_first.len(), 2);
         assert_eq!(reparsed_first[0].text, "Only Title");
         assert_eq!(reparsed_first[1].text, "Body Old");
+    }
+
+    #[test]
+    fn all_text_write_paths_and_notes_emit_literal_tabs_without_invalid_paragraph_tab_children() {
+        let tabbed_cases = [
+            "\t",
+            "\tLeading",
+            "Trailing\t",
+            "Col1\t\tCol2",
+            "Row1\tVal1\n\tRow2\t",
+        ];
+
+        // 1. write_slot_text_in_t_element (existing <a:r><a:t>),
+        // 2. write_inline_text_run (empty <a:p/>),
+        // 3. write_generated_text_paragraph (empty <p:txBody/>).
+        let base_slide = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Slot"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr b="1"/><a:t>Old</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Inline"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="4" name="GenPara"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody/></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+
+        for case in tabbed_cases {
+            let rewritten = rewrite_shape_text(
+                base_slide.as_bytes(),
+                &[
+                    ("2".to_owned(), case.to_owned()),
+                    ("3".to_owned(), case.to_owned()),
+                    ("4".to_owned(), case.to_owned()),
+                ],
+            )
+            .unwrap();
+            assert_valid_ns_xml(&rewritten);
+            assert_valid_text_paragraph_children(&rewritten);
+            let xml_str = std::str::from_utf8(&rewritten).unwrap();
+            assert!(!xml_str.contains("<a:tab/>"));
+            let reparsed = parse_shapes(&rewritten).unwrap();
+            assert_eq!(reparsed[0].text, case);
+            assert_eq!(reparsed[1].text, case);
+            assert_eq!(reparsed[2].text, case);
+        }
+
+        // 4. format_text_paragraphs (appended placeholder shape & inheriting placeholder shape).
+        let minimal_slide = format!(
+            r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld></p:sld>"#
+        );
+        let appended =
+            update_slide_text(minimal_slide.as_bytes(), "\tTitle\t", "A\t\tB\nTrailing\t").unwrap();
+        assert_valid_ns_xml(&appended);
+        assert_valid_text_paragraph_children(&appended);
+        let appended_str = std::str::from_utf8(&appended).unwrap();
+        assert!(!appended_str.contains("<a:tab/>"));
+        assert!(appended_str.contains("<a:t xml:space=\"preserve\">\tTitle\t</a:t>"));
+        assert!(appended_str.contains("<a:t xml:space=\"preserve\">A\t\tB</a:t>"));
+        assert!(appended_str.contains("<a:t xml:space=\"preserve\">Trailing\t</a:t>"));
+        let reparsed_appended = parse_shapes(&appended).unwrap();
+        assert_eq!(reparsed_appended[0].text, "\tTitle\t");
+        assert_eq!(reparsed_appended[1].text, "A\t\tB\nTrailing\t");
+
+        let mut placeholder_writer = Writer::new(Vec::new());
+        placeholder_writer
+            .get_mut()
+            .write_all(
+                format!(
+                    r#"<p:sld xmlns:p="{PRESENTATION_NS}" xmlns:a="{DRAWING_NS}"><p:cSld><p:spTree>"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        write_inheriting_placeholder_shape(
+            &mut placeholder_writer,
+            2,
+            &PlaceholderSpec {
+                placeholder_type: Some("body".to_owned()),
+                idx: Some("1".to_owned()),
+            },
+            "\tCell1\tCell2",
+        )
+        .unwrap();
+        placeholder_writer
+            .get_mut()
+            .write_all(b"</p:spTree></p:cSld></p:sld>")
+            .unwrap();
+        let placeholder_xml = placeholder_writer.into_inner();
+        assert_valid_ns_xml(&placeholder_xml);
+        assert_valid_text_paragraph_children(&placeholder_xml);
+        let placeholder_str = std::str::from_utf8(&placeholder_xml).unwrap();
+        assert!(!placeholder_str.contains("<a:tab/>"));
+        assert!(placeholder_str.contains("<a:t xml:space=\"preserve\">\tCell1\tCell2</a:t>"));
+        assert_eq!(
+            parse_shapes(&placeholder_xml).unwrap()[0].text,
+            "\tCell1\tCell2"
+        );
+
+        // 5. update_slide_notes (existing notes part with legacy <a:tab/> self-healing + new notes part).
+        let slide_path = "ppt/slides/slide1.xml";
+        let notes_path = "ppt/notesSlides/notesSlide1.xml";
+        let slide_rels = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="{PACKAGE_RELATIONSHIPS_NS}"><Relationship Id="rId1" Type="{NOTES_SLIDE_RELATIONSHIP_TYPE}" Target="../notesSlides/notesSlide1.xml"/></Relationships>"#
+        );
+        let legacy_notes = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:notes xmlns:a="{DRAWING_NS}" xmlns:p="{PRESENTATION_NS}"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/><p:sp><p:nvSpPr><p:cNvPr id="3" name="Notes"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:tabLst><a:tab pos="457200" algn="l"/></a:tabLst></a:pPr><a:r><a:t>Old</a:t></a:r><a:tab/><a:r><a:t>Note</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"#
+        );
+        let mut package = Package::from_test_parts([
+            (
+                "ppt/presentation.xml".to_owned(),
+                format!(r#"<p:presentation xmlns:p="{PRESENTATION_NS}"/>"#).into_bytes(),
+            ),
+            (slide_path.to_owned(), minimal_slide.into_bytes()),
+            (
+                "ppt/slides/_rels/slide1.xml.rels".to_owned(),
+                slide_rels.into_bytes(),
+            ),
+            (notes_path.to_owned(), legacy_notes.into_bytes()),
+        ]);
+
+        update_slide_notes(&mut package, slide_path, "Speaker\tNote 1\n\tLine 2").unwrap();
+        let updated_notes = package.part(notes_path).unwrap();
+        assert_valid_ns_xml(updated_notes);
+        assert_valid_text_paragraph_children(updated_notes);
+        let notes_str = std::str::from_utf8(updated_notes).unwrap();
+        assert!(!notes_str.contains("<a:tab/>"));
+        assert!(notes_str.contains(r#"<a:tabLst><a:tab pos="457200" algn="l"/></a:tabLst>"#));
+        assert!(notes_str.contains("<a:t xml:space=\"preserve\">Speaker\tNote 1</a:t>"));
+        assert!(notes_str.contains("<a:t xml:space=\"preserve\">\tLine 2</a:t>"));
+        assert_eq!(
+            parse_shapes(updated_notes).unwrap()[0].text,
+            "Speaker\tNote 1\n\tLine 2"
+        );
     }
 }
