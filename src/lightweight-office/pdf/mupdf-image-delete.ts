@@ -9,6 +9,10 @@ type Rect = [number, number, number, number]
 const IDENTITY_MATRIX: Matrix = [1, 0, 0, 1, 0, 0]
 const EMPTY_RECT: Rect = [0, 0, 0, 0]
 const MAX_FORM_DEPTH = 16
+const MAX_PAGE_CONTENT_STREAMS = 256
+const MAX_TOTAL_STREAM_BYTES = 32 * 1024 * 1024
+const MAX_FORM_VISITS = 256
+const MAX_IMAGE_CANDIDATES = 2_048
 const STREAM_DERIVED_KEYS = new Set([
   'Length',
   'Filter',
@@ -63,6 +67,22 @@ interface ImageCandidate {
   isolatable: boolean
   order: number
   formChain: FormFrame[]
+}
+
+interface ScanBudget {
+  formVisits: number
+  totalStreamBytes: number
+  exhausted: boolean
+  formBytesCache: Map<number, Uint8Array>
+}
+
+function createScanBudget(): ScanBudget {
+  return {
+    formVisits: 0,
+    totalStreamBytes: 0,
+    exhausted: false,
+    formBytesCache: new Map<number, Uint8Array>(),
+  }
 }
 
 type Token =
@@ -495,10 +515,19 @@ function readRectFromPdfArray(obj: InstanceType<typeof mupdf.PDFObject>): Rect |
   return normalizeRectBox([values[0], values[1], values[2], values[3]])
 }
 
-function readStreamBytes(streamObj: InstanceType<typeof mupdf.PDFObject>): Uint8Array {
+function readBoundedStreamBytes(
+  streamObj: InstanceType<typeof mupdf.PDFObject>,
+  budget: ScanBudget,
+): Uint8Array | null {
+  if (budget.exhausted) return null
   const buffer = streamObj.readStream()
   try {
     const view = buffer.asUint8Array()
+    if (budget.totalStreamBytes + view.byteLength > MAX_TOTAL_STREAM_BYTES) {
+      budget.exhausted = true
+      return null
+    }
+    budget.totalStreamBytes += view.byteLength
     const copy = new Uint8Array(view.byteLength)
     copy.set(view)
     return copy
@@ -553,6 +582,7 @@ function rectsOverlap(a: Rect, b: Rect): boolean {
 
 function collectPageStreams(
   pageObj: InstanceType<typeof mupdf.PDFObject>,
+  budget: ScanBudget,
   own: <V extends { destroy(): void }>(handle: V) => V,
 ): CollectedPageStreams {
   const contents = own(pageObj.get('Contents'))
@@ -560,20 +590,32 @@ function collectPageStreams(
     return { kind: 'none', slices: [], arrayEntries: [] }
   }
   if (contents.isStream()) {
+    const bytes = readBoundedStreamBytes(contents, budget)
+    if (bytes === null) {
+      return { kind: 'none', slices: [], arrayEntries: [] }
+    }
     return {
       kind: 'single',
-      slices: [{ streamObj: contents, bytes: readStreamBytes(contents), arrayIndex: null }],
+      slices: [{ streamObj: contents, bytes, arrayIndex: null }],
       arrayEntries: [],
     }
   }
   if (contents.isArray()) {
+    if (contents.length > MAX_PAGE_CONTENT_STREAMS) {
+      budget.exhausted = true
+      return { kind: 'none', slices: [], arrayEntries: [] }
+    }
     const arrayEntries: InstanceType<typeof mupdf.PDFObject>[] = []
     const slices: StreamSlice[] = []
     for (let i = 0; i < contents.length; i += 1) {
       const entry = own(contents.get(i))
       arrayEntries.push(entry)
       if (entry.isStream()) {
-        slices.push({ streamObj: entry, bytes: readStreamBytes(entry), arrayIndex: i })
+        const bytes = readBoundedStreamBytes(entry, budget)
+        if (bytes === null) {
+          return { kind: 'none', slices: [], arrayEntries: [] }
+        }
+        slices.push({ streamObj: entry, bytes, arrayIndex: i })
       }
     }
     return { kind: 'array', slices, arrayEntries }
@@ -582,21 +624,30 @@ function collectPageStreams(
 }
 
 function lookupXObjectEntry(
-  xobjects: InstanceType<typeof mupdf.PDFObject>,
+  xobjects: InstanceType<typeof mupdf.PDFObject> | null,
   name: string,
-  own: <V extends { destroy(): void }>(handle: V) => V,
 ): { subtype: 'Image' | 'Form'; entry: InstanceType<typeof mupdf.PDFObject> } | null {
-  if (!xobjects.isDictionary()) return null
-  const entry = own(xobjects.get(name))
-  if (entry.isNull()) return null
+  if (xobjects === null || !xobjects.isDictionary()) return null
+  const entry = xobjects.get(name)
+  if (entry.isNull()) {
+    destroyObject(entry)
+    return null
+  }
   const subtype = entry.get('Subtype')
   try {
-    if (!subtype.isName()) return null
+    if (!subtype.isName()) {
+      destroyObject(entry)
+      return null
+    }
     const subtypeName = subtype.asName()
     if (subtypeName === 'Image' || subtypeName === 'Form') {
       return { subtype: subtypeName, entry }
     }
+    destroyObject(entry)
     return null
+  } catch (error) {
+    destroyObject(entry)
+    throw error
   } finally {
     destroyObject(subtype)
   }
@@ -623,7 +674,7 @@ function clipAndClampImageBbox(
 function scanStreamImageCandidates(
   slices: StreamSlice[],
   resources: InstanceType<typeof mupdf.PDFObject>,
-  xobjects: InstanceType<typeof mupdf.PDFObject>,
+  xobjects: InstanceType<typeof mupdf.PDFObject> | null,
   pageTransform: Matrix,
   bounds: Rect,
   initialCtm: Matrix,
@@ -633,8 +684,10 @@ function scanStreamImageCandidates(
   depth: number,
   orderRef: { value: number },
   candidates: ImageCandidate[],
+  budget: ScanBudget,
   own: <V extends { destroy(): void }>(handle: V) => V,
 ): void {
+  if (budget.exhausted) return
   const stateStack: GraphicsState[] = []
   let ctm: Matrix = [...initialCtm]
   let clipRect: Rect | null = initialClipRect ? [...initialClipRect] : null
@@ -644,10 +697,10 @@ function scanStreamImageCandidates(
   let pendingClip: Rect | null = null
   let operands: Token[] = []
 
-  for (let streamIndex = 0; streamIndex < slices.length; streamIndex += 1) {
+  for (let streamIndex = 0; streamIndex < slices.length && !budget.exhausted; streamIndex += 1) {
     const { bytes } = slices[streamIndex]
     let pos = 0
-    while (pos < bytes.length) {
+    while (pos < bytes.length && !budget.exhausted) {
       const next = readNextToken(bytes, pos, streamIndex)
       if (!next) break
       pos = next.nextPos
@@ -774,97 +827,151 @@ function scanStreamImageCandidates(
       } else if (op === 'Do') {
         const last = operands[operands.length - 1]
         if (last && last.type === 'name') {
-          const resolved = lookupXObjectEntry(xobjects, last.value, own)
+          const resolved = lookupXObjectEntry(xobjects, last.value)
           if (resolved?.subtype === 'Image') {
-            const bbox = clipAndClampImageBbox(ctm, pageTransform, clipRect, bounds)
-            if (bbox !== null) {
-              const spans: ByteSpan[] = last.streamIndex === token.streamIndex
-                ? [{ streamIndex: token.streamIndex, start: last.start, end: token.end }]
-                : [
-                    { streamIndex: last.streamIndex, start: last.start, end: last.end },
-                    { streamIndex: token.streamIndex, start: token.start, end: token.end },
-                  ]
-              candidates.push({
-                kind: 'xobject-image',
-                spans,
-                bbox,
-                isolatable: true,
-                order: orderRef.value,
-                formChain: [...formChain],
-              })
-              orderRef.value += 1
+            try {
+              const bbox = clipAndClampImageBbox(ctm, pageTransform, clipRect, bounds)
+              if (bbox !== null) {
+                if (candidates.length >= MAX_IMAGE_CANDIDATES) {
+                  budget.exhausted = true
+                  return
+                }
+                const spans: ByteSpan[] = last.streamIndex === token.streamIndex
+                  ? [{ streamIndex: token.streamIndex, start: last.start, end: token.end }]
+                  : [
+                      { streamIndex: last.streamIndex, start: last.start, end: last.end },
+                      { streamIndex: token.streamIndex, start: token.start, end: token.end },
+                    ]
+                candidates.push({
+                  kind: 'xobject-image',
+                  spans,
+                  bbox,
+                  isolatable: true,
+                  order: orderRef.value,
+                  formChain: [...formChain],
+                })
+                orderRef.value += 1
+              }
+            } finally {
+              destroyObject(resolved.entry)
             }
-          } else if (resolved?.subtype === 'Form' && resolved.entry.isStream() && depth < MAX_FORM_DEPTH) {
+          } else if (resolved?.subtype === 'Form') {
             const formObj = resolved.entry
-            const formObjNum = formObj.isIndirect() ? formObj.asIndirect() : null
-            if (formObjNum === null || !visitedForms.has(formObjNum)) {
-              const matrixObj = formObj.get('Matrix')
-              const formMatrix = (() => {
-                try {
-                  return readMatrixFromPdfArray(matrixObj)
-                } finally {
-                  destroyObject(matrixObj)
-                }
-              })()
-              const formCtm = mupdf.Matrix.concat(formMatrix, ctm)
-              const formFullMatrix = mupdf.Matrix.concat(formCtm, pageTransform)
+            let keepFormObj = false
+            try {
+              if (formObj.isStream() && depth < MAX_FORM_DEPTH) {
+                const formObjNum = formObj.isIndirect() ? formObj.asIndirect() : null
+                if (formObjNum === null || !visitedForms.has(formObjNum)) {
+                  if (budget.formVisits >= MAX_FORM_VISITS) {
+                    budget.exhausted = true
+                    return
+                  }
+                  budget.formVisits += 1
 
-              const bboxObj = formObj.get('BBox')
-              const formRawBbox = (() => {
-                try {
-                  return readRectFromPdfArray(bboxObj)
-                } finally {
-                  destroyObject(bboxObj)
-                }
-              })()
+                  const matrixObj = formObj.get('Matrix')
+                  const formMatrix = (() => {
+                    try {
+                      return readMatrixFromPdfArray(matrixObj)
+                    } finally {
+                      destroyObject(matrixObj)
+                    }
+                  })()
+                  const formCtm = mupdf.Matrix.concat(formMatrix, ctm)
+                  const formFullMatrix = mupdf.Matrix.concat(formCtm, pageTransform)
 
-              let formClipRect: Rect | null = clipRect ? [...clipRect] : null
-              let formVisible = true
-              if (formRawBbox !== null) {
-                const transformedFormBbox = mupdf.Rect.transform(formRawBbox, formFullMatrix)
-                if (formClipRect === null) {
-                  formClipRect = transformedFormBbox
-                } else {
-                  const intersected = intersectRects(formClipRect, transformedFormBbox)
-                  if (intersected === null) {
-                    formVisible = false
-                  } else {
-                    formClipRect = intersected
+                  const bboxObj = formObj.get('BBox')
+                  const formRawBbox = (() => {
+                    try {
+                      return readRectFromPdfArray(bboxObj)
+                    } finally {
+                      destroyObject(bboxObj)
+                    }
+                  })()
+
+                  let formClipRect: Rect | null = clipRect ? [...clipRect] : null
+                  let formVisible = true
+                  if (formRawBbox !== null) {
+                    const transformedFormBbox = mupdf.Rect.transform(formRawBbox, formFullMatrix)
+                    if (formClipRect === null) {
+                      formClipRect = transformedFormBbox
+                    } else {
+                      const intersected = intersectRects(formClipRect, transformedFormBbox)
+                      if (intersected === null) {
+                        formVisible = false
+                      } else {
+                        formClipRect = intersected
+                      }
+                    }
+                  }
+
+                  if (formVisible) {
+                    let formBytes: Uint8Array | null
+                    if (formObjNum !== null) {
+                      const cached = budget.formBytesCache.get(formObjNum)
+                      if (cached !== undefined) {
+                        formBytes = cached
+                      } else {
+                        formBytes = readBoundedStreamBytes(formObj, budget)
+                        if (formBytes !== null) {
+                          budget.formBytesCache.set(formObjNum, formBytes)
+                        }
+                      }
+                    } else {
+                      formBytes = readBoundedStreamBytes(formObj, budget)
+                    }
+                    if (formBytes === null) return
+
+                    const localResources = formObj.get('Resources')
+                    let keepLocalResources = false
+                    const localResourcesIsDict = localResources.isDictionary()
+                    const effectiveResources = localResourcesIsDict ? localResources : resources
+                    const formXObjects = effectiveResources.isDictionary()
+                      ? effectiveResources.get('XObject')
+                      : null
+                    try {
+                      const formSlices: StreamSlice[] = [{ streamObj: formObj, bytes: formBytes, arrayIndex: null }]
+                      const nextVisited = new Set(visitedForms)
+                      if (formObjNum !== null) nextVisited.add(formObjNum)
+                      const frame: FormFrame = {
+                        formObj,
+                        slices: formSlices,
+                        parentNameSpan: { streamIndex: last.streamIndex, start: last.start, end: last.end },
+                        parentResources: resources,
+                      }
+                      const candidatesBefore = candidates.length
+                      scanStreamImageCandidates(
+                        formSlices,
+                        effectiveResources,
+                        formXObjects,
+                        pageTransform,
+                        bounds,
+                        formCtm,
+                        formClipRect,
+                        [...formChain, frame],
+                        nextVisited,
+                        depth + 1,
+                        orderRef,
+                        candidates,
+                        budget,
+                        own,
+                      )
+                      if (candidates.length > candidatesBefore && !budget.exhausted) {
+                        keepFormObj = true
+                        own(formObj)
+                        if (localResourcesIsDict) {
+                          keepLocalResources = true
+                          own(localResources)
+                        }
+                      }
+                    } finally {
+                      if (formXObjects !== null) destroyObject(formXObjects)
+                      if (!keepLocalResources) destroyObject(localResources)
+                    }
                   }
                 }
               }
-
-              if (formVisible) {
-                const localResources = own(formObj.get('Resources'))
-                const effectiveResources = localResources.isDictionary() ? localResources : resources
-                const formXObjects = effectiveResources.isDictionary()
-                  ? own(effectiveResources.get('XObject'))
-                  : mupdf.PDFObject.Null
-                const formSlices: StreamSlice[] = [{ streamObj: formObj, bytes: readStreamBytes(formObj), arrayIndex: null }]
-                const nextVisited = new Set(visitedForms)
-                if (formObjNum !== null) nextVisited.add(formObjNum)
-                const frame: FormFrame = {
-                  formObj,
-                  slices: formSlices,
-                  parentNameSpan: { streamIndex: last.streamIndex, start: last.start, end: last.end },
-                  parentResources: resources,
-                }
-                scanStreamImageCandidates(
-                  formSlices,
-                  effectiveResources,
-                  formXObjects,
-                  pageTransform,
-                  bounds,
-                  formCtm,
-                  formClipRect,
-                  [...formChain, frame],
-                  nextVisited,
-                  depth + 1,
-                  orderRef,
-                  candidates,
-                  own,
-                )
-              }
+            } finally {
+              if (!keepFormObj) destroyObject(formObj)
             }
           }
         }
@@ -875,6 +982,10 @@ function scanStreamImageCandidates(
         if (!consumed) break
         const bbox = clipAndClampImageBbox(ctm, pageTransform, clipRect, bounds)
         if (bbox !== null) {
+          if (candidates.length >= MAX_IMAGE_CANDIDATES) {
+            budget.exhausted = true
+            return
+          }
           candidates.push({
             kind: 'inline-image',
             spans: [{ streamIndex, start: token.start, end: consumed.endPos }],
@@ -1139,6 +1250,7 @@ export function removeTargetedPageImage(
   let bounds: Rect
   let hasOverlap = false
   let removedDirectly = false
+  const budget = createScanBudget()
 
   try {
     bounds = pageBounds(page)
@@ -1150,8 +1262,9 @@ export function removeTargetedPageImage(
       const resources = own(pageObj.getInheritable('Resources'))
       const xobjects = resources.isDictionary()
         ? own(resources.get('XObject'))
-        : mupdf.PDFObject.Null
-      const collected = collectPageStreams(pageObj, own)
+        : null
+      const collected = collectPageStreams(pageObj, budget, own)
+      if (budget.exhausted) return
       const { slices } = collected
       const candidates: ImageCandidate[] = []
       scanStreamImageCandidates(
@@ -1167,8 +1280,10 @@ export function removeTargetedPageImage(
         0,
         { value: 0 },
         candidates,
+        budget,
         own,
       )
+      if (budget.exhausted) return
       const matched = selectBestCandidate(candidates, sourceRect, bounds)
 
       if (matched && matched.isolatable) {
@@ -1208,7 +1323,7 @@ export function removeTargetedPageImage(
       }
     })
 
-    if (!removedDirectly) {
+    if (!removedDirectly && !budget.exhausted) {
       hasOverlap = hasOtherOverlappingPageImage(page, sourceRect, bounds)
     }
   } finally {
@@ -1216,6 +1331,16 @@ export function removeTargetedPageImage(
   }
 
   if (removedDirectly) return
+
+  if (budget.exhausted) {
+    console.warn(
+      `[pdf] Aborted image isolation scan on page ${pageIndex + 1} because content-stream scan budget was exceeded.`,
+    )
+    throw new PdfWorkerError(
+      'image-not-isolatable',
+      'Cannot delete this image because the page content stream exceeds safe isolation limits',
+    )
+  }
 
   if (hasOverlap) {
     console.warn(
