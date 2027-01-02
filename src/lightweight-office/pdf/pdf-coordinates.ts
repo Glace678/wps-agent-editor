@@ -144,6 +144,81 @@ export function pdfQuadToRect(quad: PdfNormalizedQuad): PdfNormalizedRect {
   }
 }
 
+const POINT_ON_SEGMENT_EPSILON = 1e-9
+
+function isPointOnSegment(
+  point: PdfNormalizedPoint,
+  start: PdfNormalizedPoint,
+  end: PdfNormalizedPoint,
+): boolean {
+  const minX = Math.min(start.x, end.x) - POINT_ON_SEGMENT_EPSILON
+  const maxX = Math.max(start.x, end.x) + POINT_ON_SEGMENT_EPSILON
+  const minY = Math.min(start.y, end.y) - POINT_ON_SEGMENT_EPSILON
+  const maxY = Math.max(start.y, end.y) + POINT_ON_SEGMENT_EPSILON
+  if (point.x < minX || point.x > maxX || point.y < minY || point.y > maxY) {
+    return false
+  }
+  const dx = end.x - start.x
+  const dy = end.y - start.y
+  const length = Math.hypot(dx, dy)
+  if (length <= POINT_ON_SEGMENT_EPSILON) {
+    return Math.hypot(point.x - start.x, point.y - start.y) <= POINT_ON_SEGMENT_EPSILON
+  }
+  const cross = Math.abs((point.x - start.x) * dy - (point.y - start.y) * dx)
+  return cross / length <= POINT_ON_SEGMENT_EPSILON
+}
+
+/** Check whether a normalized point lies inside (or on the boundary of) a normalized rect. */
+export function isPointInPdfRect(
+  point: PdfNormalizedPoint,
+  rect: PdfNormalizedRect,
+): boolean {
+  if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+    return false
+  }
+  const normalized = normalizePdfRect(rect)
+  return (
+    point.x >= normalized.x - POINT_ON_SEGMENT_EPSILON
+    && point.x <= normalized.x + normalized.width + POINT_ON_SEGMENT_EPSILON
+    && point.y >= normalized.y - POINT_ON_SEGMENT_EPSILON
+    && point.y <= normalized.y + normalized.height + POINT_ON_SEGMENT_EPSILON
+  )
+}
+
+/** Check whether a normalized point lies inside (or on the boundary of) a normalized 4-vertex quad. */
+export function isPointInPdfQuad(
+  point: PdfNormalizedPoint,
+  quad: PdfNormalizedQuad,
+): boolean {
+  if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+    return false
+  }
+  const poly = pdfQuadPolygonPoints(quad)
+  let twiceArea = 0
+  for (let i = 0; i < poly.length; i += 1) {
+    const current = poly[i]!
+    const next = poly[(i + 1) % poly.length]!
+    twiceArea += current.x * next.y - next.x * current.y
+  }
+  if (Math.abs(twiceArea) < 1e-12) {
+    return isPointInPdfRect(point, pdfQuadToRect(quad))
+  }
+  let inside = false
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i, i += 1) {
+    const a = poly[i]!
+    const b = poly[j]!
+    if (isPointOnSegment(point, a, b)) {
+      return true
+    }
+    const intersects = (a.y > point.y) !== (b.y > point.y)
+      && point.x < ((b.x - a.x) * (point.y - a.y)) / (b.y - a.y) + a.x
+    if (intersects) {
+      inside = !inside
+    }
+  }
+  return inside
+}
+
 /** Quad vertices in perimeter polygon order (TL -> TR -> BR -> BL) for SVG highlight fill. */
 export function pdfQuadPolygonPoints(
   quad: PdfNormalizedQuad,

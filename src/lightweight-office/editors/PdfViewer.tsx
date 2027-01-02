@@ -30,6 +30,7 @@ import {
   pdfCanonicalToViewRect,
   pdfSelectionViewRectToCanonicalQuad,
   pdfViewSize,
+  pdfViewToCanonicalPoint,
   pdfViewToCanonicalRect,
   resolvePdfTextAngleForRect,
 } from '../pdf/pdf-coordinates'
@@ -83,6 +84,7 @@ import { PdfOutlinePanel } from './PdfOutlinePanel'
 import { PdfPageLinkLayer } from './PdfPageLinkLayer'
 import { PdfPageOrganizer } from './PdfPageOrganizer'
 import {
+  hitTestReviewMarkupAtPoint,
   isReviewAnnotation,
   PdfAnnotationSidebar,
   PdfReviewAnnotationOverlay,
@@ -908,6 +910,7 @@ export function PdfViewer({
   const pendingGeometryRef = useRef(new Map<string, { token: number; rect: PdfNormalizedRect }>())
   const pendingGeometrySeqRef = useRef(0)
   const annotationSidebarRef = useRef<PdfAnnotationSidebarHandle | null>(null)
+  const browsePointerDownRef = useRef<{ pageIndex: number; x: number; y: number } | null>(null)
 
   const setSelectedAnnotationId = useCallback((annotationId: string | null) => {
     selectedAnnotIdRef.current = annotationId
@@ -4251,6 +4254,55 @@ export function PdfViewer({
                       data-page-num={pageIndex + 1}
                       className="relative w-full overflow-hidden bg-white shadow-md"
                       style={{ height: pageHeight }}
+                      onPointerDown={(event) => {
+                        if (editMode || !isPageMounted || event.button !== 0) {
+                          browsePointerDownRef.current = null
+                          return
+                        }
+                        browsePointerDownRef.current = {
+                          pageIndex,
+                          x: event.clientX,
+                          y: event.clientY,
+                        }
+                      }}
+                      onClick={(event) => {
+                        const pointerDown = browsePointerDownRef.current
+                        browsePointerDownRef.current = null
+                        if (editMode || !isPageMounted || pageAnnotations.length === 0) {
+                          return
+                        }
+                        const target = event.target instanceof Element ? event.target : null
+                        if (target?.closest('[data-pdf-link-kind], [data-annot-id], a, button')) {
+                          return
+                        }
+                        if (pointerDown) {
+                          if (
+                            pointerDown.pageIndex !== pageIndex
+                            || Math.hypot(event.clientX - pointerDown.x, event.clientY - pointerDown.y) > 4
+                          ) {
+                            return
+                          }
+                        }
+                        if (window.getSelection()?.isCollapsed === false) {
+                          return
+                        }
+                        const rect = event.currentTarget.getBoundingClientRect()
+                        if (rect.width <= 0 || rect.height <= 0) {
+                          return
+                        }
+                        const viewX = (event.clientX - rect.left) / rect.width
+                        const viewY = (event.clientY - rect.top) / rect.height
+                        if (viewX < 0 || viewX > 1 || viewY < 0 || viewY > 1) {
+                          return
+                        }
+                        const canonicalPoint = pdfViewToCanonicalPoint({ x: viewX, y: viewY }, rotation)
+                        const hit = hitTestReviewMarkupAtPoint(pageAnnotations, canonicalPoint)
+                        if (!hit) {
+                          return
+                        }
+                        selectAnnotation(hit)
+                        setAnnotationsOpen(true)
+                      }}
                     >
                       {!isPageMounted ? (
                         <div

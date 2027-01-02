@@ -30,11 +30,14 @@ import type {
   PdfReviewAnnotationRecord,
 } from '../pdf/mupdf-protocol'
 import {
+  isPointInPdfQuad,
+  isPointInPdfRect,
   pdfQuadPolygonPoints,
   pdfQuadStrikeoutSegment,
   pdfQuadToRect,
   pdfQuadUnderlineSegment,
   pdfRectToOrientedQuad,
+  type PdfNormalizedPoint,
 } from '../pdf/pdf-coordinates'
 
 type ReviewVisualKind = 'highlight' | 'underline' | 'strikeout' | 'note' | 'freetext'
@@ -66,6 +69,45 @@ function externalSubtypeToKind(subtype: PdfExternalAnnotationSubtype): ReviewVis
 
 export function reviewVisualKind(record: PdfReviewAnnotationRecord): ReviewVisualKind {
   return record.type === 'external' ? externalSubtypeToKind(record.subtype) : record.type
+}
+
+/**
+ * Hit-test highlight / underline / strikeout review annotations at a canonical
+ * normalized page point `(0..1, 0..1)`, iterating in reverse draw order so
+ * overlapping markups select the topmost annotation.
+ */
+export function hitTestReviewMarkupAtPoint(
+  annotations: readonly { type: PdfAnnotationRecord['type'] }[],
+  normalizedPoint: PdfNormalizedPoint,
+): PdfReviewAnnotationRecord | null {
+  if (
+    !Number.isFinite(normalizedPoint.x)
+    || !Number.isFinite(normalizedPoint.y)
+    || normalizedPoint.x < 0
+    || normalizedPoint.x > 1
+    || normalizedPoint.y < 0
+    || normalizedPoint.y > 1
+  ) {
+    return null
+  }
+  for (let i = annotations.length - 1; i >= 0; i -= 1) {
+    const annotation = annotations[i]
+    if (!annotation || !isReviewAnnotation(annotation)) {
+      continue
+    }
+    const kind = reviewVisualKind(annotation)
+    if (kind !== 'highlight' && kind !== 'underline' && kind !== 'strikeout') {
+      continue
+    }
+    if (annotation.quadPoints && annotation.quadPoints.length > 0) {
+      if (annotation.quadPoints.some((quad) => isPointInPdfQuad(normalizedPoint, quad))) {
+        return annotation
+      }
+    } else if (isPointInPdfRect(normalizedPoint, annotation.rect)) {
+      return annotation
+    }
+  }
+  return null
 }
 
 function ReviewKindIcon({ kind, className }: { kind: ReviewVisualKind; className?: string }) {
