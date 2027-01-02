@@ -173,7 +173,8 @@ export function installCacheVisibilityLifecycle(
     sweepTimer = setInterval(() => {
       const ttlMs = options.idleTtlMs ?? getCacheIdleTtlMs()
       evictIdleCaches(ttlMs, Date.now())
-      evictBackendIdleCaches()
+      // Rust `documents_evict_idle_caches` has no TTL check and performs full
+      // eviction meant for hidden/occluded states, so keep it out of foreground sweeps.
     }, sweepIntervalMs)
     if (typeof sweepTimer === 'object' && sweepTimer !== null && 'unref' in sweepTimer) {
       ;(sweepTimer as { unref?: () => void }).unref?.()
