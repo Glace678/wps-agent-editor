@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { initializeMuPdf, mupdf, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
 import { openResult } from '../src/lightweight-office/pdf/mupdf-annotations'
 import { saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
-import { insertBlankPage, reorderPages, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
+import { deletePages, insertBlankPage, reorderPages, undoJournalOperation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
 import { pageBounds } from '../src/lightweight-office/pdf/mupdf-geometry'
 import { destroyObject, withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
@@ -400,12 +400,431 @@ function testInsertBlankPageWithInheritedCropBox(): void {
   }
 }
 
+function collectAllDecompressedPdfText(doc: InstanceType<typeof mupdf.PDFDocument>): string {
+  const parts: string[] = []
+  const count = doc.countObjects()
+  for (let objNum = 1; objNum < count; objNum += 1) {
+    withPdfHandles((own) => {
+      const obj = own(doc.newIndirect(objNum))
+      if (obj.isNull()) {
+        return
+      }
+      parts.push(obj.toString(true))
+      if (obj.isStream()) {
+        const streamBuf = own(obj.readStream())
+        parts.push(Buffer.from(streamBuf.asUint8Array()).toString('latin1'))
+      }
+    })
+  }
+  return parts.join('\n')
+}
+
+function buildDanglingRefsDeletePagesPdf(): ArrayBuffer {
+  return withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const font = own(doc.addSimpleFont(own(new mupdf.Font('Helvetica'))))
+
+    const rootPages = own(doc.addObject(own(doc.newDictionary())))
+    const page0 = own(doc.addObject(own(doc.newDictionary())))
+    const page1 = own(doc.addObject(own(doc.newDictionary())))
+    const page2 = own(doc.addObject(own(doc.newDictionary())))
+
+    const res = own(doc.newDictionary())
+    const fonts = own(doc.newDictionary())
+    fonts.put('F1', font)
+    res.put('Font', fonts)
+
+    const stream0 = own(doc.addStream('BT /F1 12 Tf 72 720 Td (KEEP_PAGE_0_TEXT) Tj ET', own(doc.newDictionary())))
+    const stream1 = own(doc.addStream('BT /F1 12 Tf 72 720 Td (SECRET_FORM_PAGE_1) Tj ET', own(doc.newDictionary())))
+    const stream2 = own(doc.addStream('BT /F1 12 Tf 72 720 Td (SECRET_OUTLINE_PAGE_2) Tj ET', own(doc.newDictionary())))
+
+    // Page 0: Link with /Dest -> page1 (should be cleared), Link with /A /GoTo -> page1 (should be cleared),
+    // Link with /A /URI + /Next /GoTo -> page1 (Next should be cleared, URI kept),
+    // Link with /Dest -> page0 (should be kept).
+    const linkDestToDeleted = own(doc.addObject(own(doc.newDictionary())))
+    linkDestToDeleted.put('Type', own(doc.newName('Annot')))
+    linkDestToDeleted.put('Subtype', own(doc.newName('Link')))
+    linkDestToDeleted.put('Rect', makeRectArray(doc, own, [50, 700, 150, 730]))
+    const danglingDest = own(doc.newArray())
+    danglingDest.push(page1)
+    danglingDest.push(own(doc.newName('Fit')))
+    linkDestToDeleted.put('Dest', danglingDest)
+
+    const linkGoToDeleted = own(doc.addObject(own(doc.newDictionary())))
+    linkGoToDeleted.put('Type', own(doc.newName('Annot')))
+    linkGoToDeleted.put('Subtype', own(doc.newName('Link')))
+    linkGoToDeleted.put('Rect', makeRectArray(doc, own, [50, 650, 150, 680]))
+    const danglingAction = own(doc.newDictionary())
+    danglingAction.put('S', own(doc.newName('GoTo')))
+    const danglingActionDest = own(doc.newArray())
+    danglingActionDest.push(page1)
+    danglingActionDest.push(own(doc.newName('Fit')))
+    danglingAction.put('D', danglingActionDest)
+    linkGoToDeleted.put('A', danglingAction)
+
+    const linkWithNextChain = own(doc.addObject(own(doc.newDictionary())))
+    linkWithNextChain.put('Type', own(doc.newName('Annot')))
+    linkWithNextChain.put('Subtype', own(doc.newName('Link')))
+    linkWithNextChain.put('Rect', makeRectArray(doc, own, [50, 600, 150, 630]))
+    const uriAction = own(doc.newDictionary())
+    uriAction.put('S', own(doc.newName('URI')))
+    uriAction.put('URI', own(doc.newString('https://example.com')))
+    const nextDanglingGoTo = own(doc.newDictionary())
+    nextDanglingGoTo.put('S', own(doc.newName('GoTo')))
+    const nextDanglingDest = own(doc.newArray())
+    nextDanglingDest.push(page1)
+    nextDanglingDest.push(own(doc.newName('Fit')))
+    nextDanglingGoTo.put('D', nextDanglingDest)
+    uriAction.put('Next', nextDanglingGoTo)
+    linkWithNextChain.put('A', uriAction)
+
+    const linkDestToKept = own(doc.addObject(own(doc.newDictionary())))
+    linkDestToKept.put('Type', own(doc.newName('Annot')))
+    linkDestToKept.put('Subtype', own(doc.newName('Link')))
+    linkDestToKept.put('Rect', makeRectArray(doc, own, [50, 550, 150, 580]))
+    const keptDest = own(doc.newArray())
+    keptDest.push(page0)
+    keptDest.push(own(doc.newName('Fit')))
+    linkDestToKept.put('Dest', keptDest)
+
+    const page0Annots = own(doc.newArray())
+    page0Annots.push(linkDestToDeleted)
+    page0Annots.push(linkGoToDeleted)
+    page0Annots.push(linkWithNextChain)
+    page0Annots.push(linkDestToKept)
+
+    // Page 1: AcroForm Widget field
+    const widgetPage1 = own(doc.addObject(own(doc.newDictionary())))
+    widgetPage1.put('Type', own(doc.newName('Annot')))
+    widgetPage1.put('Subtype', own(doc.newName('Widget')))
+    widgetPage1.put('FT', own(doc.newName('Tx')))
+    widgetPage1.put('T', own(doc.newString('SecretFieldPage1')))
+    widgetPage1.put('V', own(doc.newString('SECRET_FIELD_VALUE_1')))
+    widgetPage1.put('Rect', makeRectArray(doc, own, [72, 650, 272, 680]))
+    widgetPage1.put('P', page1)
+
+    const page1Annots = own(doc.newArray())
+    page1Annots.push(widgetPage1)
+
+    for (const [pageObj, streamObj, annotsObj] of [
+      [page0, stream0, page0Annots],
+      [page1, stream1, page1Annots],
+      [page2, stream2, null],
+    ] as const) {
+      pageObj.put('Type', own(doc.newName('Page')))
+      pageObj.put('Parent', rootPages)
+      pageObj.put('MediaBox', makeRectArray(doc, own, [0, 0, 612, 792]))
+      pageObj.put('Resources', res)
+      pageObj.put('Contents', streamObj)
+      if (annotsObj !== null) {
+        pageObj.put('Annots', annotsObj)
+      }
+    }
+
+    const rootKids = own(doc.newArray())
+    rootKids.push(page0)
+    rootKids.push(page1)
+    rootKids.push(page2)
+    rootPages.put('Type', own(doc.newName('Pages')))
+    rootPages.put('Kids', rootKids)
+    rootPages.put('Count', own(doc.newInteger(3)))
+
+    // AcroForm referencing widgetPage1 in /Fields and /CO
+    const acroForm = own(doc.addObject(own(doc.newDictionary())))
+    const fields = own(doc.newArray())
+    fields.push(widgetPage1)
+    acroForm.put('Fields', fields)
+    const co = own(doc.newArray())
+    co.push(widgetPage1)
+    acroForm.put('CO', co)
+
+    // Outlines referencing page2
+    const outlinesRoot = own(doc.addObject(own(doc.newDictionary())))
+    const outlineItem = own(doc.addObject(own(doc.newDictionary())))
+    outlineItem.put('Title', own(doc.newString('Secret Chapter Page 2')))
+    outlineItem.put('Parent', outlinesRoot)
+    const outlineDest = own(doc.newArray())
+    outlineDest.push(page2)
+    outlineDest.push(own(doc.newName('Fit')))
+    outlineItem.put('Dest', outlineDest)
+    outlinesRoot.put('Type', own(doc.newName('Outlines')))
+    outlinesRoot.put('First', outlineItem)
+    outlinesRoot.put('Last', outlineItem)
+    outlinesRoot.put('Count', own(doc.newInteger(1)))
+
+    const catalog = own(doc.addObject(own(doc.newDictionary())))
+    catalog.put('Type', own(doc.newName('Catalog')))
+    catalog.put('Pages', rootPages)
+    catalog.put('AcroForm', acroForm)
+    catalog.put('Outlines', outlinesRoot)
+
+    const trailer = own(doc.getTrailer())
+    trailer.put('Root', catalog)
+
+    const buf = own(doc.saveToBuffer(''))
+    return Uint8Array.from(buf.asUint8Array()).buffer
+  })
+}
+
+function buildPartialDeleteHierarchicalFormAndOutlinesPdf(): ArrayBuffer {
+  return withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const font = own(doc.addSimpleFont(own(new mupdf.Font('Helvetica'))))
+
+    const rootPages = own(doc.addObject(own(doc.newDictionary())))
+    const page0 = own(doc.addObject(own(doc.newDictionary())))
+    const page1 = own(doc.addObject(own(doc.newDictionary())))
+    const page2 = own(doc.addObject(own(doc.newDictionary())))
+
+    const res = own(doc.newDictionary())
+    const fonts = own(doc.newDictionary())
+    fonts.put('F1', font)
+    res.put('Font', fonts)
+
+    const stream0 = own(doc.addStream('BT /F1 12 Tf 72 720 Td (KEPT_FIRST_PAGE) Tj ET', own(doc.newDictionary())))
+    const stream1 = own(doc.addStream('BT /F1 12 Tf 72 720 Td (DELETED_MIDDLE_PAGE) Tj ET', own(doc.newDictionary())))
+    const stream2 = own(doc.addStream('BT /F1 12 Tf 72 720 Td (KEPT_LAST_PAGE) Tj ET', own(doc.newDictionary())))
+
+    // Parent field with one widget on page0 (kept) and one widget on page1 (deleted)
+    const parentField = own(doc.addObject(own(doc.newDictionary())))
+    parentField.put('FT', own(doc.newName('Tx')))
+    parentField.put('T', own(doc.newString('GroupField')))
+
+    const childKept = own(doc.addObject(own(doc.newDictionary())))
+    childKept.put('Type', own(doc.newName('Annot')))
+    childKept.put('Subtype', own(doc.newName('Widget')))
+    childKept.put('Parent', parentField)
+    childKept.put('Rect', makeRectArray(doc, own, [72, 650, 200, 680]))
+    childKept.put('P', page0)
+
+    const childDeleted = own(doc.addObject(own(doc.newDictionary())))
+    childDeleted.put('Type', own(doc.newName('Annot')))
+    childDeleted.put('Subtype', own(doc.newName('Widget')))
+    childDeleted.put('Parent', parentField)
+    childDeleted.put('Rect', makeRectArray(doc, own, [72, 650, 200, 680]))
+    childDeleted.put('P', page1)
+
+    const parentKids = own(doc.newArray())
+    parentKids.push(childKept)
+    parentKids.push(childDeleted)
+    parentField.put('Kids', parentKids)
+
+    const page0Annots = own(doc.newArray())
+    page0Annots.push(childKept)
+    const page1Annots = own(doc.newArray())
+    page1Annots.push(childDeleted)
+
+    for (const [pageObj, streamObj, annotsObj] of [
+      [page0, stream0, page0Annots],
+      [page1, stream1, page1Annots],
+      [page2, stream2, null],
+    ] as const) {
+      pageObj.put('Type', own(doc.newName('Page')))
+      pageObj.put('Parent', rootPages)
+      pageObj.put('MediaBox', makeRectArray(doc, own, [0, 0, 612, 792]))
+      pageObj.put('Resources', res)
+      pageObj.put('Contents', streamObj)
+      if (annotsObj !== null) {
+        pageObj.put('Annots', annotsObj)
+      }
+    }
+
+    const rootKids = own(doc.newArray())
+    rootKids.push(page0)
+    rootKids.push(page1)
+    rootKids.push(page2)
+    rootPages.put('Type', own(doc.newName('Pages')))
+    rootPages.put('Kids', rootKids)
+    rootPages.put('Count', own(doc.newInteger(3)))
+
+    const acroForm = own(doc.addObject(own(doc.newDictionary())))
+    const fields = own(doc.newArray())
+    fields.push(parentField)
+    acroForm.put('Fields', fields)
+    const co = own(doc.newArray())
+    co.push(parentField)
+    co.push(childDeleted)
+    acroForm.put('CO', co)
+
+    // Outlines: item0 -> page1 (deleted), item1 -> page2 (kept, remapped to index 1)
+    const outlinesRoot = own(doc.addObject(own(doc.newDictionary())))
+    const item0 = own(doc.addObject(own(doc.newDictionary())))
+    const item1 = own(doc.addObject(own(doc.newDictionary())))
+    item0.put('Title', own(doc.newString('Deleted Middle Bookmark')))
+    item0.put('Parent', outlinesRoot)
+    item0.put('Next', item1)
+    const dest0 = own(doc.newArray())
+    dest0.push(page1)
+    dest0.push(own(doc.newName('Fit')))
+    item0.put('Dest', dest0)
+
+    item1.put('Title', own(doc.newString('Kept Last Bookmark')))
+    item1.put('Parent', outlinesRoot)
+    item1.put('Prev', item0)
+    const dest1 = own(doc.newArray())
+    dest1.push(page2)
+    dest1.push(own(doc.newName('Fit')))
+    item1.put('Dest', dest1)
+
+    outlinesRoot.put('Type', own(doc.newName('Outlines')))
+    outlinesRoot.put('First', item0)
+    outlinesRoot.put('Last', item1)
+    outlinesRoot.put('Count', own(doc.newInteger(2)))
+
+    const catalog = own(doc.addObject(own(doc.newDictionary())))
+    catalog.put('Type', own(doc.newName('Catalog')))
+    catalog.put('Pages', rootPages)
+    catalog.put('AcroForm', acroForm)
+    catalog.put('Outlines', outlinesRoot)
+
+    const trailer = own(doc.getTrailer())
+    trailer.put('Root', catalog)
+
+    const buf = own(doc.saveToBuffer(''))
+    return Uint8Array.from(buf.asUint8Array()).buffer
+  })
+}
+
+function testDeletePagesPrunesDanglingAcroFormOutlinesAndLinksWithUndo(): void {
+  const bytes = buildDanglingRefsDeletePagesPdf()
+  const state = createStateFromBytes('delete-pages-dangling-refs', bytes)
+  try {
+    assert.equal(state.document.countPages(), 3)
+    const initialOutline = state.document.loadOutline() as Array<{ title?: string; page?: number }> | null
+    assert.equal(Array.isArray(initialOutline) ? initialOutline.length : 0, 1)
+
+    withOperation(state, 'Delete PDF pages', () => {
+      deletePages(state, [1, 2])
+    }, 'assemble')
+
+    const saved = saveDocument(state)
+    withPdfHandles((own) => {
+      const reopened = own(new mupdf.PDFDocument(new Uint8Array(saved.data)))
+      assert.equal(reopened.countPages(), 1)
+      assert.ok(readPageGeometry(reopened, 0).text.includes('KEEP_PAGE_0_TEXT'))
+
+      // Verify deleted pages' secret text is completely gone from raw bytes and all PDF objects/streams
+      const rawBytesText = Buffer.from(new Uint8Array(saved.data)).toString('latin1')
+      const allObjectText = collectAllDecompressedPdfText(reopened)
+      assert.equal(rawBytesText.includes('SECRET_FORM_PAGE_1'), false, 'raw saved PDF must not contain deleted page 1 text')
+      assert.equal(rawBytesText.includes('SECRET_OUTLINE_PAGE_2'), false, 'raw saved PDF must not contain deleted page 2 text')
+      assert.equal(allObjectText.includes('SECRET_FORM_PAGE_1'), false, 'decompressed PDF objects must not contain deleted page 1 text')
+      assert.equal(allObjectText.includes('SECRET_OUTLINE_PAGE_2'), false, 'decompressed PDF objects must not contain deleted page 2 text')
+      assert.equal(allObjectText.includes('SECRET_FIELD_VALUE_1'), false, 'decompressed PDF objects must not contain deleted widget value')
+
+      // Verify /AcroForm and /Outlines are pruned to 0
+      const root = own(reopened.getTrailer().get('Root'))
+      const acroForm = own(root.get('AcroForm'))
+      assert.equal(acroForm.isNull(), true, '/AcroForm should be removed when no fields remain')
+      const outlinesObj = own(root.get('Outlines'))
+      assert.equal(outlinesObj.isNull(), true, '/Outlines should be removed when no bookmarks remain')
+      const reopenedOutline = reopened.loadOutline() as Array<unknown> | null
+      assert.equal(Array.isArray(reopenedOutline) ? reopenedOutline.length : 0, 0)
+
+      // Verify page 0 link annotations: dangling /Dest, /A, and /Next cleared; kept /Dest preserved
+      const keptPage0Obj = own(reopened.findPage(0))
+      const keptPage0Num = keptPage0Obj.asIndirect()
+      const annots = own(keptPage0Obj.get('Annots'))
+      assert.equal(annots.isArray(), true)
+      assert.equal(annots.length, 4)
+
+      const link0 = own(annots.get(0))
+      assert.equal(own(link0.get('Dest')).isNull(), true, 'dangling /Dest on page 0 must be deleted')
+
+      const link1 = own(annots.get(1))
+      assert.equal(own(link1.get('A')).isNull(), true, 'dangling /A /GoTo on page 0 must be deleted')
+
+      const link2 = own(annots.get(2))
+      const link2Action = own(link2.get('A'))
+      assert.equal(link2Action.isDictionary(), true, 'valid /URI action should be preserved')
+      assert.equal(own(link2Action.get('S')).asName(), 'URI')
+      assert.equal(own(link2Action.get('Next')).isNull(), true, 'dangling /Next /GoTo must be deleted')
+
+      const link3 = own(annots.get(3))
+      const link3Dest = own(link3.get('Dest'))
+      assert.equal(link3Dest.isArray(), true, 'valid /Dest pointing to kept page 0 should be preserved')
+      assert.equal(own(link3Dest.get(0)).asIndirect(), keptPage0Num)
+    })
+
+    // Undo and verify complete restoration of pages, AcroForm fields, Outlines, and Link /Dest
+    undoJournalOperation(state)
+    assert.equal(state.document.countPages(), 3)
+    assert.ok(readPageGeometry(state.document, 1).text.includes('SECRET_FORM_PAGE_1'))
+    assert.ok(readPageGeometry(state.document, 2).text.includes('SECRET_OUTLINE_PAGE_2'))
+    const restoredOutline = state.document.loadOutline() as Array<{ title?: string; page?: number }> | null
+    assert.equal(Array.isArray(restoredOutline) ? restoredOutline.length : 0, 1)
+    assert.equal(restoredOutline?.[0]?.title, 'Secret Chapter Page 2')
+    withPdfHandles((own) => {
+      const root = own(state.document.getTrailer().get('Root'))
+      const acroForm = own(root.get('AcroForm'))
+      assert.equal(acroForm.isDictionary(), true, '/AcroForm must be restored on undo')
+      const fields = own(acroForm.get('Fields'))
+      assert.equal(fields.isArray(), true)
+      assert.equal(fields.length, 1)
+      const page0Obj = own(state.document.findPage(0))
+      const annots = own(page0Obj.get('Annots'))
+      const link0 = own(annots.get(0))
+      assert.equal(own(link0.get('Dest')).isArray(), true, 'page 0 link /Dest must be restored on undo')
+    })
+  } finally {
+    disposeState(state)
+  }
+}
+
+function testDeletePagesPreservesKeptHierarchicalFormAndRemappedOutlines(): void {
+  const bytes = buildPartialDeleteHierarchicalFormAndOutlinesPdf()
+  const state = createStateFromBytes('delete-pages-partial-preserve', bytes)
+  try {
+    withOperation(state, 'Delete PDF pages', () => {
+      deletePages(state, [1])
+    }, 'assemble')
+
+    const saved = saveDocument(state)
+    withPdfHandles((own) => {
+      const reopened = own(new mupdf.PDFDocument(new Uint8Array(saved.data)))
+      assert.equal(reopened.countPages(), 2)
+      assert.ok(readPageGeometry(reopened, 0).text.includes('KEPT_FIRST_PAGE'))
+      assert.ok(readPageGeometry(reopened, 1).text.includes('KEPT_LAST_PAGE'))
+
+      const allObjectText = collectAllDecompressedPdfText(reopened)
+      assert.equal(allObjectText.includes('DELETED_MIDDLE_PAGE'), false)
+
+      // Parent field preserved with only the kept child widget; /CO retains parentField only
+      const root = own(reopened.getTrailer().get('Root'))
+      const acroForm = own(root.get('AcroForm'))
+      assert.equal(acroForm.isDictionary(), true)
+      const fields = own(acroForm.get('Fields'))
+      assert.equal(fields.isArray(), true)
+      assert.equal(fields.length, 1)
+      const parentField = own(fields.get(0))
+      const kids = own(parentField.get('Kids'))
+      assert.equal(kids.isArray(), true)
+      assert.equal(kids.length, 1)
+      const co = own(acroForm.get('CO'))
+      assert.equal(co.isArray(), true)
+      assert.equal(co.length, 1)
+      assert.equal(own(co.get(0)).asIndirect(), parentField.asIndirect())
+
+      // Outline keeps only the bookmark for old page 2, remapped to new page 1
+      const outline = reopened.loadOutline() as Array<{ title?: string; page?: number }> | null
+      assert.equal(Array.isArray(outline), true)
+      assert.equal(outline?.length, 1)
+      assert.equal(outline?.[0]?.title, 'Kept Last Bookmark')
+      assert.equal(outline?.[0]?.page, 1)
+    })
+  } finally {
+    disposeState(state)
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   testCrossSubtreeReorderPreservesInheritedAttributes()
   testReverseInheritanceBlocksTargetCropBoxAndRotate()
   testInsertBlankPageWithInheritedCropBox()
-  console.log('test-pdf-page-organization: all inherited attribute materialization and blank-page CropBox checks passed')
+  testDeletePagesPrunesDanglingAcroFormOutlinesAndLinksWithUndo()
+  testDeletePagesPreservesKeptHierarchicalFormAndRemappedOutlines()
+  console.log('test-pdf-page-organization: all inherited attribute materialization, blank-page CropBox, and deletePages dangling-ref cleanup checks passed')
 }
 
 main().catch((error) => {
