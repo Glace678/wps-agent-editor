@@ -4,7 +4,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
 import { initializeMuPdf, mupdf, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
-import { extractText, searchDocumentText } from '../src/lightweight-office/pdf/mupdf-content'
+import { extractText, searchDocumentText, textLayerForPage } from '../src/lightweight-office/pdf/mupdf-content'
+import { normalizePdfUnicodeText } from '../src/lightweight-office/pdf/pdf-text-normalize'
 import { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
 import {
@@ -687,10 +688,126 @@ function testPdfViewerRevisionDepsContract(): void {
   assert.ok(searchRevisionBumps.length >= 6, `expected >= 6 setSearchRevision increments, got ${searchRevisionBumps.length}`)
 }
 
+function buildToUnicodeCMapPdf(codePoints: number[]): Uint8Array {
+  const bfEntries = codePoints
+    .map((cp, idx) => {
+      const charCode = (0x41 + idx).toString(16).toUpperCase().padStart(2, '0')
+      const unicodeHex = cp.toString(16).toUpperCase().padStart(4, '0')
+      return `<${charCode}> <${unicodeHex}>`
+    })
+    .join('\n')
+  const cmapStream = [
+    '/CIDInit /ProcSet findresource begin',
+    '12 dict begin',
+    'begincmap',
+    '/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def',
+    '/CMapName /Adobe-Identity-UCS def',
+    '/CMapType 2 def',
+    '1 begincodespacerange',
+    '<41> <5A>',
+    'endcodespacerange',
+    `${codePoints.length} beginbfchar`,
+    bfEntries,
+    'endbfchar',
+    'endcmap',
+    'CMapName currentdict /CMap defineresource pop',
+    'end',
+    'end',
+    '',
+  ].join('\n')
+  const hexText = codePoints
+    .map((_, idx) => (0x41 + idx).toString(16).toUpperCase().padStart(2, '0'))
+    .join('')
+  const contentStream = `BT /F1 18 Tf 40 340 Td <${hexText}> Tj ET\n`
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 5 0 R >>',
+    `<< /Length ${cmapStream.length} >>\nstream\n${cmapStream}endstream`,
+    `<< /Length ${contentStream.length} >>\nstream\n${contentStream}endstream`,
+  ]
+  let pdf = '%PDF-1.4\n'
+  const offsets: number[] = []
+  objects.forEach((body, index) => {
+    offsets[index] = pdf.length
+    pdf += `${index + 1} 0 obj\n${body}\nendobj\n`
+  })
+  const xref = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (const offset of offsets) {
+    pdf += `${String(offset).padStart(10, '0')} 00000 n \n`
+  }
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  return new TextEncoder().encode(pdf)
+}
+
+async function testExtractTextCjkCompatNormalization(): Promise<void> {
+  await initializeMuPdf()
+
+  // 康熙部首（U+2F00/U+2F63/U+2F74）与 CJK 兼容汉字（U+F900/U+F92C）
+  const compatState = makeDocState(
+    buildToUnicodeCMapPdf([0x2F00, 0x2F63, 0x2F74, 0xF900, 0xF92C]),
+  )
+  try {
+    const layer = textLayerForPage(compatState, 0)
+    const layerText = layer.lines.map((line) => line.text).join('')
+    const plainText = extractText(compatState, { plain: true })
+    assert.equal(layerText, '一生立豈郎', 'textLayerForPage 应输出标准汉字')
+    assert.equal(plainText, layerText, 'extractText({ plain: true }) 应与 textLayerForPage 输出一致')
+    assert.deepEqual(
+      Array.from(plainText).map((ch) => ch.codePointAt(0)),
+      [0x4E00, 0x751F, 0x7ACB, 0x8C48, 0x90CE],
+      '归一化后的码位应为标准 CJK 统一表意文字',
+    )
+
+    const structured = extractText(compatState)
+    assert.ok(structured.includes('一生立豈郎'), '结构化 extractText 应包含归一化后的标准汉字')
+
+    const standardSearch = extractText(compatState, { search: '一生立' })
+    assert.ok(
+      standardSearch.includes('[PDF Search "一生立": 1 matching page(s)'),
+      '标准汉字关键词应命中兼容汉字页面并保留查询头',
+    )
+    assert.ok(standardSearch.includes('一生立豈郎'))
+
+    const compatQuery = '\u2F00\u2F63\u2F74'
+    const compatSearch = extractText(compatState, { search: compatQuery })
+    assert.ok(
+      compatSearch.includes(`[PDF Search "${compatQuery}": 1 matching page(s)`),
+      '兼容汉字关键词应命中归一化页面并原样回显查询头',
+    )
+    assert.ok(compatSearch.includes('一生立豈郎'))
+  } finally {
+    compatState.document.destroy()
+  }
+
+  // 非兼容字符（ASCII、全角标点、拉丁连字）应保持原样，不被误改写
+  assert.equal(
+    normalizePdfUnicodeText('ABC，（）\uFB01\uFB02'),
+    'ABC，（）\uFB01\uFB02',
+    'normalizePdfUnicodeText 不应改写 ASCII、全角标点与拉丁连字',
+  )
+  const preserveState = makeDocState(
+    buildToUnicodeCMapPdf([0x0041, 0x0042, 0x0043, 0xFF0C, 0xFF08, 0xFF09]),
+  )
+  try {
+    const preserveLayerText = textLayerForPage(preserveState, 0).lines.map((line) => line.text).join('')
+    const plainPreserved = extractText(preserveState, { plain: true })
+    assert.equal(plainPreserved, 'ABC，（）', 'MuPDF extractText 中 ASCII 与全角标点应保持原样')
+    assert.equal(plainPreserved, preserveLayerText, '非兼容字符提取结果应与 textLayerForPage 保持一致')
+    const preservedSearch = extractText(preserveState, { search: 'ABC，（）' })
+    assert.ok(preservedSearch.includes('[PDF Search "ABC，（）": 1 matching page(s)'))
+  } finally {
+    preserveState.document.destroy()
+  }
+}
+
 async function main(): Promise<void> {
   testPureHelpers()
   testPdfViewerRevisionDepsContract()
   await testMuPdfSearchIntegration()
+  await testExtractTextCjkCompatNormalization()
   await testClientCancellation()
   await testPdfViewerFindFlow()
   console.log('PDF find bar & MuPDF worker search regression tests passed')
