@@ -249,6 +249,7 @@ async function testFitModeScrollRestoreForMode(fitMode) {
     clientWidth = 1400
     await act(async () => {
       env.triggerResize()
+      await new Promise((resolve) => setTimeout(resolve, 0))
     })
     assert.equal(prevWidthRef.current, 0, `${fitMode}: resize while loading must not seed previousDisplayWidthRef`)
 

@@ -197,7 +197,11 @@ export function useNotepadZoom({
     const viewport = editorViewportRef.current
     if (!viewport) return
 
+    let frameId: number | null = null
+    let disposed = false
+
     const syncViewportWidth = () => {
+      if (disposed) return
       const width = viewport.getBoundingClientRect().width
       if (width > 0) {
         const nextWidth = `${Math.round(width * 100) / 100}px`
@@ -214,10 +218,33 @@ export function useNotepadZoom({
       }
     }
 
-    const resizeObserver = new ResizeObserver(syncViewportWidth)
-    resizeObserver.observe(viewport)
+    const scheduleSyncViewportWidth = () => {
+      if (disposed) return
+      if (typeof requestAnimationFrame !== 'function') {
+        syncViewportWidth()
+        return
+      }
+      if (frameId !== null) return
+      frameId = requestAnimationFrame(() => {
+        frameId = null
+        syncViewportWidth()
+      })
+    }
+
     syncViewportWidth()
-    return () => resizeObserver.disconnect()
+    if (typeof ResizeObserver === 'undefined') return
+    const resizeObserver = new ResizeObserver(scheduleSyncViewportWidth)
+    resizeObserver.observe(viewport)
+    return () => {
+      disposed = true
+      if (frameId !== null) {
+        if (typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(frameId)
+        }
+        frameId = null
+      }
+      resizeObserver.disconnect()
+    }
   }, [loading, markdownView, wordWrap])
 
   useEffect(() => {
