@@ -165,6 +165,32 @@ export function transformEsmBodyToCjs(esmBody) {
   let lastToken = ''
   const templateBraceDepths = []
 
+  function scanTemplateBody() {
+    while (index < length) {
+      const tplChar = esmBody[index]
+      if (tplChar === '\\') {
+        chunks.push(esmBody.slice(index, index + 2))
+        index += 2
+        continue
+      }
+      if (tplChar === '`') {
+        chunks.push('`')
+        index += 1
+        lastToken = 'STR'
+        break
+      }
+      if (tplChar === '$' && esmBody[index + 1] === '{') {
+        chunks.push('${')
+        index += 2
+        templateBraceDepths.push(0)
+        lastToken = '${'
+        break
+      }
+      chunks.push(tplChar)
+      index += 1
+    }
+  }
+
   while (index < length) {
     const ch = esmBody[index]
 
@@ -175,29 +201,7 @@ export function transformEsmBodyToCjs(esmBody) {
         templateBraceDepths.pop()
         chunks.push('}')
         index += 1
-        while (index < length) {
-          const tplChar = esmBody[index]
-          if (tplChar === '\\') {
-            chunks.push(esmBody.slice(index, index + 2))
-            index += 2
-            continue
-          }
-          if (tplChar === '`') {
-            chunks.push('`')
-            index += 1
-            lastToken = 'STR'
-            break
-          }
-          if (tplChar === '$' && esmBody[index + 1] === '{') {
-            chunks.push('${')
-            index += 2
-            templateBraceDepths.push(0)
-            lastToken = '${'
-            break
-          }
-          chunks.push(tplChar)
-          index += 1
-        }
+        scanTemplateBody()
         continue
       }
       templateBraceDepths[topIndex] -= 1
@@ -249,34 +253,7 @@ export function transformEsmBodyToCjs(esmBody) {
     if (ch === '`') {
       chunks.push('`')
       index += 1
-      let enteredInterpolation = false
-      while (index < length) {
-        const tplChar = esmBody[index]
-        if (tplChar === '\\') {
-          chunks.push(esmBody.slice(index, index + 2))
-          index += 2
-          continue
-        }
-        if (tplChar === '`') {
-          chunks.push('`')
-          index += 1
-          lastToken = 'STR'
-          break
-        }
-        if (tplChar === '$' && esmBody[index + 1] === '{') {
-          chunks.push('${')
-          index += 2
-          templateBraceDepths.push(0)
-          lastToken = '${'
-          enteredInterpolation = true
-          break
-        }
-        chunks.push(tplChar)
-        index += 1
-      }
-      if (enteredInterpolation) {
-        continue
-      }
+      scanTemplateBody()
       continue
     }
 
@@ -618,38 +595,41 @@ export function verifyPatchParity(patchText) {
   }
 }
 
+function locateParityAnchors(esmLines, cjsLines) {
+  const esmBodyStart = findUniqueLineIndex(
+    esmLines,
+    (line) => line === BODY_START_ANCHOR,
+    'ESM body start',
+  )
+  const cjsBodyStart = findUniqueLineIndex(
+    cjsLines,
+    (line) => line === BODY_START_ANCHOR,
+    'CJS body start',
+  )
+  const esmExportIndex = findUniqueLineIndex(
+    esmLines,
+    (line) => ESM_EXPORT_LINE_RE.test(line),
+    'ESM export statement',
+  )
+  const cjsExportStart = cjsLines.findIndex((line) => CJS_EXPORT_LINE_RE.test(line))
+  if (cjsExportStart === -1) {
+    throw new Error('Anchor not found (CJS export block start)')
+  }
+  return { esmBodyStart, cjsBodyStart, esmExportIndex, cjsExportStart }
+}
+
 export function verifyInstalledParity(esmText, cjsText) {
   const failures = []
   const esmLines = normalizeNewlines(esmText).split('\n')
   const cjsLines = normalizeNewlines(cjsText).split('\n')
 
-  let esmBodyStart
-  let cjsBodyStart
-  let esmExportIndex
-  let cjsExportStart
+  let anchors
   try {
-    esmBodyStart = findUniqueLineIndex(
-      esmLines,
-      (line) => line === BODY_START_ANCHOR,
-      'ESM body start',
-    )
-    cjsBodyStart = findUniqueLineIndex(
-      cjsLines,
-      (line) => line === BODY_START_ANCHOR,
-      'CJS body start',
-    )
-    esmExportIndex = findUniqueLineIndex(
-      esmLines,
-      (line) => ESM_EXPORT_LINE_RE.test(line),
-      'ESM export statement',
-    )
-    cjsExportStart = cjsLines.findIndex((line) => CJS_EXPORT_LINE_RE.test(line))
-    if (cjsExportStart === -1) {
-      throw new Error('Anchor not found (CJS export block start)')
-    }
+    anchors = locateParityAnchors(esmLines, cjsLines)
   } catch (error) {
     return { ok: false, failures: [`installed parity anchor error: ${error.message}`] }
   }
+  const { esmBodyStart, cjsBodyStart, esmExportIndex, cjsExportStart } = anchors
 
   const esmBodyLines = esmLines.slice(esmBodyStart, esmExportIndex)
   const cjsBodyLines = cjsLines.slice(cjsBodyStart, cjsExportStart)
@@ -693,25 +673,10 @@ export function generateCjsFromEsm(esmText, cjsTemplateText) {
   const esmLines = normalizeNewlines(esmText).split('\n')
   const cjsLines = normalizeNewlines(cjsTemplateText).split('\n')
 
-  const esmBodyStart = findUniqueLineIndex(
+  const { esmBodyStart, cjsBodyStart, esmExportIndex, cjsExportStart } = locateParityAnchors(
     esmLines,
-    (line) => line === BODY_START_ANCHOR,
-    'ESM body start',
-  )
-  const cjsBodyStart = findUniqueLineIndex(
     cjsLines,
-    (line) => line === BODY_START_ANCHOR,
-    'CJS body start',
   )
-  const esmExportIndex = findUniqueLineIndex(
-    esmLines,
-    (line) => ESM_EXPORT_LINE_RE.test(line),
-    'ESM export statement',
-  )
-  const cjsExportStart = cjsLines.findIndex((line) => CJS_EXPORT_LINE_RE.test(line))
-  if (cjsExportStart === -1) {
-    throw new Error('Anchor not found (CJS export block start)')
-  }
 
   // Validate ESM import header strictly so unmapped new imports fail loudly.
   const actualEsmImports = esmLines.slice(0, esmBodyStart).filter((line) => line.trim().length > 0)
