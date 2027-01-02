@@ -7976,6 +7976,198 @@ async function verifyExcelWorkbookCacheRangeSlicingAndByteBudget(): Promise<void
   clearExcelWorkbookIndexCache()
 }
 
+async function verifyExcelWideSheetSearchColumnWindowAndBounds(): Promise<void> {
+  clearExcelWorkbookIndexCache()
+
+  const buildSheetData = (rows: number, cols: number): Array<Array<{ v: string; m: string }>> => {
+    const data: Array<Array<{ v: string; m: string }>> = []
+    for (let r = 0; r < rows; r += 1) {
+      const row: Array<{ v: string; m: string }> = []
+      for (let c = 0; c < cols; c += 1) {
+        const text = r === 0 ? `HDR_C${c + 1}` : `VAL_R${r + 1}_C${c + 1}`
+        row.push({ v: text, m: text })
+      }
+      data.push(row)
+    }
+    return data
+  }
+
+  // 1. 30-col (A..AD) x 40-row wide sheet: default search hits AC35 (col 29, 0-based 28) on first call,
+  //    preserves AC header, and does not emit a header-only AA1:AD1 nextColRange.
+  const data30 = buildSheetData(40, 30)
+  data30[34][28] = { v: 'TARGET_AC35_NEEDLE', m: 'TARGET_AC35_NEEDLE' }
+  const sheet30 = { id: 'ws30', name: 'WideSearch30', status: 1, data: data30 }
+  const wb30 = {
+    getAllSheets: () => [sheet30],
+    getSheet: () => sheet30,
+  }
+
+  documentBridge.setExcel(wb30 as never, 'wide-search-30x40.xlsx')
+  documentBridge.beginRun('excel-wide-search-30-run', 'wide-search-30x40.xlsx')
+
+  // Cold cache call
+  const coldSearch30 = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-search-30-run',
+    sheet: 'WideSearch30',
+    search: 'TARGET_AC35_NEEDLE',
+  }) as {
+    success: boolean
+    content: string
+    returnedRange: string
+    totalUsedRange: string
+    truncated: boolean
+    nextColRange?: string
+  }
+  assert.equal(coldSearch30.success, true)
+  assert.equal(coldSearch30.totalUsedRange, 'A1:AD40')
+  assert.equal(coldSearch30.returnedRange, 'E1:AD35')
+  assert.equal(coldSearch30.truncated, false)
+  assert.equal(coldSearch30.nextColRange, undefined, 'single-window AA+ hit must not emit header-only nextColRange')
+  assert.match(coldSearch30.content, /TARGET_AC35_NEEDLE/)
+  assert.match(coldSearch30.content, /HDR_C29/, 'shifted search window must preserve header for AC column')
+
+  // Warm cache call (hits excelWorkbookIndexCache -> collectSheetCellsInWindow)
+  const warmSearch30 = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-search-30-run',
+    sheet: 'WideSearch30',
+    search: 'TARGET_AC35_NEEDLE',
+  }) as {
+    success: boolean
+    content: string
+    returnedRange: string
+    truncated: boolean
+    nextColRange?: string
+  }
+  assert.equal(warmSearch30.success, true)
+  assert.equal(warmSearch30.returnedRange, coldSearch30.returnedRange)
+  assert.equal(warmSearch30.truncated, false)
+  assert.equal(warmSearch30.nextColRange, undefined)
+  assert.match(warmSearch30.content, /TARGET_AC35_NEEDLE/)
+  assert.match(warmSearch30.content, /HDR_C29/)
+
+  // 2. Zero-match default search on 30-col sheet returns header row only and no nextColRange.
+  const zeroMatch30 = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-search-30-run',
+    sheet: 'WideSearch30',
+    search: 'NON_EXISTENT_NEEDLE_XYZ',
+  }) as {
+    success: boolean
+    content: string
+    returnedRange: string
+    truncated: boolean
+    nextColRange?: string
+  }
+  assert.equal(zeroMatch30.success, true)
+  assert.equal(zeroMatch30.returnedRange, 'A1:Z1')
+  assert.equal(zeroMatch30.truncated, false)
+  assert.equal(zeroMatch30.nextColRange, undefined, 'zero-match wide search must not emit nextColRange')
+
+  // 3. Header-only match in AA+ column (AC1) still shifts display window to include AC1.
+  const headerOnlyMatch30 = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-search-30-run',
+    sheet: 'WideSearch30',
+    search: 'HDR_C29',
+  }) as {
+    success: boolean
+    content: string
+    returnedRange: string
+    truncated: boolean
+    nextColRange?: string
+  }
+  assert.equal(headerOnlyMatch30.success, true)
+  assert.equal(headerOnlyMatch30.returnedRange, 'E1:AD1')
+  assert.equal(headerOnlyMatch30.truncated, false)
+  assert.equal(headerOnlyMatch30.nextColRange, undefined)
+  assert.match(headerOnlyMatch30.content, /HDR_C29/)
+
+  // 4. Explicit narrow range (A1:Z40) searching AC35 must still return NOT_FOUND.
+  const narrowRangeMiss = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-search-30-run',
+    sheet: 'WideSearch30',
+    range: 'A1:Z40',
+    search: 'TARGET_AC35_NEEDLE',
+  }) as {
+    success: boolean
+    code?: string
+  }
+  assert.equal(narrowRangeMiss.success, false)
+  assert.equal(narrowRangeMiss.code, 'NOT_FOUND')
+
+  documentBridge.endRun('excel-wide-search-30-run')
+
+  // 5. 80-col (A..CB) x 40-row wide sheet with dual hits at AC35 (col 28) and BZ35 (col 77):
+  //    first call focuses around AC35 with <= 26 cols and < 256 KiB JSON;
+  //    nextColRange spans full data row bounds and follow-up search hits BZ35.
+  const data80 = buildSheetData(40, 80)
+  data80[34][28] = { v: 'DUAL_HIT_TOKEN_AC35', m: 'DUAL_HIT_TOKEN_AC35' }
+  data80[34][77] = { v: 'DUAL_HIT_TOKEN_BZ35', m: 'DUAL_HIT_TOKEN_BZ35' }
+  const sheet80 = { id: 'ws80', name: 'WideSearch80', status: 1, data: data80 }
+  const wb80 = {
+    getAllSheets: () => [sheet80],
+    getSheet: () => sheet80,
+  }
+
+  documentBridge.setExcel(wb80 as never, 'wide-search-80x40.xlsx')
+  documentBridge.beginRun('excel-wide-search-80-run', 'wide-search-80x40.xlsx')
+
+  const dualFirst = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-search-80-run',
+    sheet: 'WideSearch80',
+    search: 'DUAL_HIT_TOKEN',
+  }) as {
+    success: boolean
+    content: string
+    returnedRange: string
+    totalUsedRange: string
+    truncated: boolean
+    nextColRange?: string
+  }
+  assert.equal(dualFirst.success, true)
+  assert.equal(dualFirst.totalUsedRange, 'A1:CB40')
+  assert.equal(dualFirst.returnedRange, 'P1:AO35')
+  assert.equal(dualFirst.truncated, true)
+  assert.equal(dualFirst.nextColRange, 'AP1:CB40', 'nextColRange must cover full data row bounds and remaining cols')
+  assert.match(dualFirst.content, /DUAL_HIT_TOKEN_AC35/)
+  assert.match(dualFirst.content, /HDR_C29/)
+
+  const dualFirstHeaderLine = dualFirst.content.split('\n').find((line) => line.startsWith('| Row | '))
+  assert.ok(dualFirstHeaderLine, 'dual hit response must render markdown table header')
+  const dualFirstColCount = (dualFirstHeaderLine ?? '').split(' | ').length - 1
+  assert.ok(dualFirstColCount <= 26, `displayed columns (${dualFirstColCount}) must not exceed DEFAULT_EXCEL_MAX_COLS (26)`)
+  const dualFirstBytes = Buffer.byteLength(JSON.stringify(dualFirst), 'utf8')
+  assert.ok(dualFirstBytes < 256 * 1024, `dual hit JSON (${dualFirstBytes} bytes) must stay below 256 KiB IPC limit`)
+
+  // Follow nextColRange with same search to retrieve BZ35.
+  const dualSecond = await documentBridge.execute({
+    action: 'readDocument',
+    runId: 'excel-wide-search-80-run',
+    sheet: 'WideSearch80',
+    range: dualFirst.nextColRange,
+    search: 'DUAL_HIT_TOKEN',
+  }) as {
+    success: boolean
+    content: string
+    returnedRange: string
+    truncated: boolean
+    nextColRange?: string
+  }
+  assert.equal(dualSecond.success, true)
+  assert.equal(dualSecond.returnedRange, 'BC35:CB35')
+  assert.equal(dualSecond.truncated, false)
+  assert.equal(dualSecond.nextColRange, undefined)
+  assert.match(dualSecond.content, /DUAL_HIT_TOKEN_BZ35/)
+
+  documentBridge.endRun('excel-wide-search-80-run')
+  documentBridge.clear()
+  clearExcelWorkbookIndexCache()
+}
+
 async function verifyReadOutlineSliceVersionAndReadonlyLocator(): Promise<void> {
   // 1. Word outline + sectionHeading + tableIndex + expectedVersion STALE_VERSION guard
   const makeTextNode = (text: string) => ({ isText: true, text, nodeSize: text.length, marks: [] })
@@ -9495,6 +9687,7 @@ async function main(): Promise<void> {
   await verifyEnhancedWordOperations()
   await verifyExcelAndPdfAdapters()
   await verifyExcelWorkbookCacheRangeSlicingAndByteBudget()
+  await verifyExcelWideSheetSearchColumnWindowAndBounds()
   await verifyReadOnlyPresentationAdapter()
   await verifyVisibleCodeRangeOperation()
   await verifyDocumentTargetAcrossTabChanges()
