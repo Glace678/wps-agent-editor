@@ -357,6 +357,163 @@ async function run() {
     })
     root = null
 
+    // --- Test 5: Concurrent Agent write with stale baseRevision hits REVISION_CONFLICT on compositionstart ---
+    dirtyCalls = 0
+    root = createRoot(host)
+    await act(async () => {
+      root.render(createElement(TextEditor, {
+        filePath: txtFile,
+        showTabBar: false,
+        onReady: () => {},
+        onDirty: () => { dirtyCalls += 1 },
+        onSaveSuccess: () => {},
+        onRegisterSave: () => {},
+      }))
+    })
+    const textarea5 = await waitForTextarea()
+    assert.equal(textarea5.value, 'Hello ')
+    const revBeforeComposition = documentBridge.getState().revision
+
+    await act(async () => {
+      textarea5.dispatchEvent(new dom.window.CompositionEvent('compositionstart', { bubbles: true, data: '' }))
+      setTextareaValue(textarea5, 'Hello zhong')
+      fireInput(textarea5, true)
+    })
+    assert.ok(
+      documentBridge.getState().revision > revBeforeComposition,
+      'compositionstart must notify documentBridge via markUserEdit so revision advances',
+    )
+
+    const conflictResult = await documentBridge.execute({
+      action: 'insertText',
+      text: 'WPS',
+      baseRevision: revBeforeComposition,
+    })
+    assert.equal(conflictResult.success, false, 'stale baseRevision Agent write during IME composition must fail')
+    assert.equal(conflictResult.errorCode, 'REVISION_CONFLICT', 'stale baseRevision Agent write must return REVISION_CONFLICT')
+    assert.equal(textarea5.value, 'Hello zhong', 'rejected Agent write must not overwrite IME preedit')
+    assert.equal(dirtyCalls, 0)
+
+    // --- Test 6: Concurrent Agent write without baseRevision is deferred during composition and does not pollute history ---
+    await act(async () => {
+      const agentRes = await documentBridge.execute({
+        action: 'insertText',
+        text: 'WPS',
+      })
+      assert.equal(agentRes.success, true)
+    })
+    assert.equal(textarea5.value, 'Hello zhong', 'bridge plain-text push during composition must not overwrite textarea preedit')
+    assert.equal(dirtyCalls, 0, 'deferred bridge push during composition must not trigger onDirty')
+    assert.equal(useEditorStore.getState().isDirty, false, 'deferred bridge push during composition must not mark store dirty')
+
+    fakeNow += 1000
+    await act(async () => {
+      setTextareaValue(textarea5, 'Hello 中文')
+      fireInput(textarea5, true)
+      textarea5.dispatchEvent(new dom.window.CompositionEvent('compositionend', { bubbles: true, data: '中文' }))
+      fireInput(textarea5, false)
+    })
+    assert.equal(textarea5.value, 'Hello 中文', 'committed IME text must remain in textarea')
+    assert.equal(documentBridge.getState().plainText, 'Hello 中文', 'committed IME text must converge to documentBridge')
+    assert.equal(dirtyCalls, 1, 'committing IME composition must mark dirty once')
+
+    await act(async () => {
+      pressCtrlZ(textarea5)
+    })
+    assert.equal(
+      textarea5.value,
+      'Hello ',
+      'single Ctrl+Z after IME commit must restore pre-composition baseline without mid-composition Agent history entry',
+    )
+
+    // --- Test 7: Escape/cancel IME composition converges pending bridge update cleanly ---
+    fakeNow += 1000
+    await act(async () => {
+      textarea5.dispatchEvent(new dom.window.CompositionEvent('compositionstart', { bubbles: true, data: '' }))
+      setTextareaValue(textarea5, 'Hello pinyin')
+      fireInput(textarea5, true)
+    })
+    await act(async () => {
+      const agentRes = await documentBridge.execute({
+        action: 'insertText',
+        text: 'WPS',
+      })
+      assert.equal(agentRes.success, true)
+    })
+    assert.equal(textarea5.value, 'Hello pinyin', 'preedit must remain intact before Escape')
+
+    fakeNow += 1000
+    await act(async () => {
+      setTextareaValue(textarea5, 'Hello ')
+      textarea5.dispatchEvent(new dom.window.CompositionEvent('compositionend', { bubbles: true, data: '' }))
+    })
+    assert.equal(textarea5.value, 'Hello WPS', 'cancelling IME with pending bridge update must converge textarea to bridge text')
+    assert.equal(documentBridge.getState().plainText, 'Hello WPS')
+
+    await act(async () => {
+      pressCtrlZ(textarea5)
+    })
+    assert.equal(textarea5.value, 'Hello ', 'single Ctrl+Z after converged bridge update must restore pre-composition baseline')
+
+    // --- Test 8: Blur during composition with pending bridge update settles consistently ---
+    fakeNow += 1000
+    await act(async () => {
+      textarea5.dispatchEvent(new dom.window.CompositionEvent('compositionstart', { bubbles: true, data: '' }))
+      setTextareaValue(textarea5, 'Hello abc')
+      fireInput(textarea5, true)
+    })
+    await act(async () => {
+      const agentRes = await documentBridge.execute({
+        action: 'insertText',
+        text: 'AGENT',
+      })
+      assert.equal(agentRes.success, true)
+    })
+    assert.equal(textarea5.value, 'Hello abc', 'preedit must remain intact before blur')
+
+    fakeNow += 1000
+    await act(async () => {
+      textarea5.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }))
+    })
+    assert.equal(textarea5.value, 'Hello abc', 'blur must flush user preedit text')
+    assert.equal(documentBridge.getState().plainText, 'Hello abc', 'blur must sync flushed text to documentBridge')
+    await act(async () => {
+      pressCtrlZ(textarea5)
+    })
+    assert.equal(textarea5.value, 'Hello ', 'single Ctrl+Z after blur-settled IME must restore pre-composition baseline')
+
+    // --- Test 9: Unmount / file switch during composition clears pending bridge update without cross-file leakage ---
+    fakeNow += 1000
+    await act(async () => {
+      textarea5.dispatchEvent(new dom.window.CompositionEvent('compositionstart', { bubbles: true, data: '' }))
+      setTextareaValue(textarea5, 'Hello draft')
+      fireInput(textarea5, true)
+    })
+    await act(async () => {
+      await documentBridge.execute({
+        action: 'insertText',
+        text: 'LEAKED',
+      })
+    })
+    await act(async () => {
+      root.render(createElement(TextEditor, {
+        filePath: mdFile,
+        showTabBar: false,
+        onReady: () => {},
+        onDirty: () => {},
+        onSaveSuccess: () => {},
+        onRegisterSave: () => {},
+      }))
+    })
+    const switchedTextarea = await waitForTextarea()
+    assert.equal(switchedTextarea.value, 'Hello ', 'switching file mid-composition must not leak pending bridge text')
+    assert.equal(documentBridge.getState().plainText, 'Hello ', 'switched file must have clean bridge state')
+
+    await act(async () => {
+      root.unmount()
+    })
+    root = null
+
     console.log('TextEditor IME composition history regressions passed')
   } finally {
     Date.now = originalDateNow

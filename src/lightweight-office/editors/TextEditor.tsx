@@ -137,6 +137,7 @@ export function TextEditor({
   const savedTextRef = useRef('')
   const composingRef = useRef(false)
   const compositionBaselineRef = useRef<string | null>(null)
+  const pendingBridgeTextRef = useRef<string | null>(null)
   const currentPathRef = useRef<string | null>(filePath)
   const encodingRef = useRef<TextEncoding>('utf-8')
   const lineEndingRef = useRef<LineEnding>('crlf')
@@ -380,6 +381,7 @@ export function TextEditor({
     savedTextRef.current = tab.savedText
     composingRef.current = false
     compositionBaselineRef.current = null
+    pendingBridgeTextRef.current = null
     currentPathRef.current = tab.path
     displayNameRef.current = tab.name
     dirtyRef.current = tab.dirty
@@ -457,7 +459,13 @@ export function TextEditor({
   )
 
   useEffect(() => documentBridge.subscribePlainText((value) => {
-    if (value === textRef.current) return
+    if (composingRef.current) {
+      pendingBridgeTextRef.current = value
+      return
+    }
+    if (value === textRef.current) {
+      return
+    }
     const cursor = Math.min(selectionRef.current.start, value.length)
     applyText(value, cursor, cursor, true, false)
   }), [applyText])
@@ -522,6 +530,7 @@ export function TextEditor({
       savedTextRef.current = value
       composingRef.current = false
       compositionBaselineRef.current = null
+      pendingBridgeTextRef.current = null
       currentPathRef.current = path
       displayNameRef.current = name
       dirtyRef.current = false
@@ -791,6 +800,11 @@ export function TextEditor({
         tableHistoryTimerRef.current = null
       }
     }
+    const clearCompositionState = () => {
+      composingRef.current = false
+      compositionBaselineRef.current = null
+      pendingBridgeTextRef.current = null
+    }
 
     if (
       tabsRef.current.length > 0
@@ -803,6 +817,7 @@ export function TextEditor({
       onReady()
       return () => {
         clearTableTimer()
+        clearCompositionState()
         documentBridge.clear()
       }
     }
@@ -819,6 +834,7 @@ export function TextEditor({
         onReady()
         return () => {
           clearTableTimer()
+          clearCompositionState()
           documentBridge.clear()
         }
       }
@@ -872,6 +888,7 @@ export function TextEditor({
     return () => {
       cancelled = true
       clearTableTimer()
+      clearCompositionState()
       documentBridge.clear()
       onRegisterSave(null)
     }
@@ -937,17 +954,24 @@ export function TextEditor({
   const handleTextareaCompositionStart = useCallback(() => {
     composingRef.current = true
     compositionBaselineRef.current = textRef.current
+    pendingBridgeTextRef.current = null
+    documentBridge.markUserEdit()
   }, [])
 
   const finishTextareaComposition = useCallback((target: HTMLTextAreaElement) => {
     composingRef.current = false
     const baseline = compositionBaselineRef.current ?? history.current?.text ?? textRef.current
     compositionBaselineRef.current = null
+    const pendingBridgeText = pendingBridgeTextRef.current
+    pendingBridgeTextRef.current = null
     const finalValue = target.value
     const start = target.selectionStart
     const end = target.selectionEnd
     if (finalValue !== baseline) {
       applyText(finalValue, start, end, true, true, true)
+    } else if (pendingBridgeText !== null && pendingBridgeText !== baseline) {
+      const cursor = Math.min(start, pendingBridgeText.length)
+      applyText(pendingBridgeText, cursor, cursor, true, false, true)
     } else if (finalValue !== textRef.current) {
       applyText(finalValue, start, end, false, false, false)
     } else {
@@ -982,6 +1006,8 @@ export function TextEditor({
       if (!composingRef.current) {
         composingRef.current = true
         compositionBaselineRef.current = textRef.current
+        pendingBridgeTextRef.current = null
+        documentBridge.markUserEdit()
       }
       applyText(value, start, end, false, false, false)
       return
@@ -1163,6 +1189,9 @@ export function TextEditor({
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      composingRef.current = false
+      compositionBaselineRef.current = null
+      pendingBridgeTextRef.current = null
     }
   }, [])
 
@@ -1807,12 +1836,16 @@ export function TextEditor({
     }
     composingRef.current = true
     compositionBaselineRef.current = textRef.current
+    pendingBridgeTextRef.current = null
+    documentBridge.markUserEdit()
   }, [commitTableHistory])
 
   const finishPreviewComposition = useCallback((target: HTMLElement | null) => {
     composingRef.current = false
     const baseline = compositionBaselineRef.current ?? history.current?.text ?? textRef.current
     compositionBaselineRef.current = null
+    const pendingBridgeText = pendingBridgeTextRef.current
+    pendingBridgeTextRef.current = null
     if (tableHistoryTimerRef.current) {
       clearTimeout(tableHistoryTimerRef.current)
       tableHistoryTimerRef.current = null
@@ -1823,6 +1856,10 @@ export function TextEditor({
       livePreviewSourceRef.current = next
       lastPreviewShellRef.current = stripTableRegions(next)
       applyText(next, caret.start, caret.end, true, true, true)
+    } else if (pendingBridgeText !== null && pendingBridgeText !== baseline) {
+      lastPreviewShellRef.current = null
+      const cursor = Math.min(caret.start, pendingBridgeText.length)
+      applyText(pendingBridgeText, cursor, cursor, true, false, true)
     } else if (next !== textRef.current) {
       livePreviewSourceRef.current = next
       lastPreviewShellRef.current = stripTableRegions(next)
@@ -1846,6 +1883,8 @@ export function TextEditor({
         }
         composingRef.current = true
         compositionBaselineRef.current = textRef.current
+        pendingBridgeTextRef.current = null
+        documentBridge.markUserEdit()
       }
       if (next !== null && next !== textRef.current) {
         livePreviewSourceRef.current = next
