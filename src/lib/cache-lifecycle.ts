@@ -172,8 +172,10 @@ export function installCacheVisibilityLifecycle(
     if (sweepTimer !== null) return
     sweepTimer = setInterval(() => {
       const ttlMs = options.idleTtlMs ?? getCacheIdleTtlMs()
+      // Only run TTL-aware frontend eviction while visible. Rust
+      // `documents_evict_idle_caches` performs an unconditional full eviction
+      // with no TTL check, so it is reserved for hidden/occluded cleanup paths.
       evictIdleCaches(ttlMs, Date.now())
-      evictBackendIdleCaches()
     }, sweepIntervalMs)
     if (typeof sweepTimer === 'object' && sweepTimer !== null && 'unref' in sweepTimer) {
       ;(sweepTimer as { unref?: () => void }).unref?.()
