@@ -191,11 +191,13 @@ pub(crate) fn app_error(code: &'static str, message: impl Into<String>) -> crate
 #[cfg(windows)]
 const BLOCKED_WINDOWS_EXTENSIONS: &[&str] = &["exe", "msi", "scr", "com", "pif", "cpl"];
 
-/// Extensions that Windows Explorer / ShellExecute can execute directly as
-/// binaries, scripts, shortcuts, or installers. Shared by Windows external
-/// launch and cross-platform rename validation so writable documents cannot be
-/// turned into launchers or executed externally.
+/// Extensions that Windows Explorer / ShellExecute, macOS Launch Services, or
+/// Linux desktop openers can execute directly as binaries, scripts, shortcuts,
+/// or installers. Shared by cross-platform external launch and rename
+/// validation so writable documents cannot be turned into launchers or
+/// executed externally.
 pub(crate) const BLOCKED_LAUNCHER_EXTENSIONS: &[&str] = &[
+    // Windows / Java launchers, scripts, shortcuts, and installers
     "exe",
     "msi",
     "scr",
@@ -228,6 +230,24 @@ pub(crate) const BLOCKED_LAUNCHER_EXTENSIONS: &[&str] = &[
     "shb",
     "shs",
     "chm",
+    // macOS launchers, shortcuts, scripts, workflows, and installers
+    "terminal",
+    "command",
+    "webloc",
+    "inetloc",
+    "scpt",
+    "scptd",
+    "applescript",
+    "workflow",
+    "pkg",
+    "mpkg",
+    "dmg",
+    "app",
+    "action",
+    // Linux desktop launchers and application bundles
+    "desktop",
+    "appimage",
+    "flatpakref",
 ];
 
 pub(crate) fn is_blocked_launcher_extension(path: &std::path::Path) -> bool {
@@ -240,7 +260,6 @@ pub(crate) fn is_blocked_launcher_extension(path: &std::path::Path) -> bool {
         .any(|blocked| extension.eq_ignore_ascii_case(blocked))
 }
 
-#[cfg(any(windows, test))]
 fn ensure_not_blocked_launcher_extension(path: &std::path::Path) -> AppResult<()> {
     if is_blocked_launcher_extension(path) {
         return Err(app_error(
@@ -298,7 +317,6 @@ pub(crate) fn ensure_file_can_be_opened(path: &std::path::Path) -> AppResult<()>
 
 pub(crate) fn ensure_file_can_be_launched_externally(path: &std::path::Path) -> AppResult<()> {
     ensure_file_can_be_opened(path)?;
-    #[cfg(windows)]
     ensure_not_blocked_launcher_extension(path)?;
     Ok(())
 }
@@ -567,6 +585,20 @@ mod executable_policy_tests {
                 is_blocked_launcher_extension(Path::new(&upper)),
                 "{upper} must be blocked by launcher policy"
             );
+            let lower_launch_err =
+                ensure_file_can_be_launched_externally(Path::new(&lower)).unwrap_err();
+            assert_eq!(lower_launch_err.code, codes::EXECUTABLE_FILE_BLOCKED);
+            assert_eq!(
+                lower_launch_err.message_key,
+                "errors.executable-file-blocked"
+            );
+            let upper_launch_err =
+                ensure_file_can_be_launched_externally(Path::new(&upper)).unwrap_err();
+            assert_eq!(upper_launch_err.code, codes::EXECUTABLE_FILE_BLOCKED);
+            assert_eq!(
+                upper_launch_err.message_key,
+                "errors.executable-file-blocked"
+            );
         }
 
         for name in [
@@ -577,22 +609,37 @@ mod executable_policy_tests {
             "app.hta",
             "shortcut.lnk",
             "shortcut.LnK",
+            "shortcut.url",
             "job.wsf",
             "code.js",
             "bundle.jar",
             "console.msc",
             "import.reg",
+            "Launch.TERMINAL",
+            "run.command",
+            "go.webloc",
+            "link.inetloc",
+            "script.scpt",
+            "bundle.scptd",
+            "script.applescript",
+            "auto.workflow",
+            "setup.pkg",
+            "setup.mpkg",
+            "disk.dmg",
+            "Launcher.app",
+            "step.action",
+            "evil.Desktop",
+            "app.AppImage",
+            "repo.flatpakref",
         ] {
             let path = Path::new(name);
             assert!(is_blocked_launcher_extension(path), "{name} must match");
             let error = ensure_not_blocked_launcher_extension(path).unwrap_err();
             assert_eq!(error.code, codes::EXECUTABLE_FILE_BLOCKED);
             assert_eq!(error.message_key, "errors.executable-file-blocked");
-            #[cfg(windows)]
-            {
-                let launch_err = ensure_file_can_be_launched_externally(path).unwrap_err();
-                assert_eq!(launch_err.code, codes::EXECUTABLE_FILE_BLOCKED);
-            }
+            let launch_err = ensure_file_can_be_launched_externally(path).unwrap_err();
+            assert_eq!(launch_err.code, codes::EXECUTABLE_FILE_BLOCKED);
+            assert_eq!(launch_err.message_key, "errors.executable-file-blocked");
         }
 
         for allowed in [
@@ -602,6 +649,7 @@ mod executable_policy_tests {
             "manual.pdf",
             "notes.txt",
             "installer.exe.txt",
+            "notes.desktop.txt",
             "script.vbs.md",
             "README",
         ] {
@@ -611,7 +659,6 @@ mod executable_policy_tests {
                 "{allowed} must not be blocked by launcher policy"
             );
             assert!(ensure_not_blocked_launcher_extension(path).is_ok());
-            #[cfg(windows)]
             assert!(ensure_file_can_be_launched_externally(path).is_ok());
         }
     }
