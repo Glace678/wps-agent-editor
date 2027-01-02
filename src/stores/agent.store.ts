@@ -279,30 +279,33 @@ function isConversationReferencedByOtherAgent(
   return false
 }
 
-function markRunClosed(runId: string | null | undefined): void {
-  if (!runId) return
-  if (closedRunIds.has(runId)) {
-    closedRunIds.delete(runId)
+function recordBoundedClosedId(
+  target: Set<string>,
+  id: string | null | undefined,
+  maxSize: number,
+): void {
+  if (!id) {
+    return
   }
-  closedRunIds.add(runId)
-  while (closedRunIds.size > MAX_CLOSED_RUN_IDS) {
-    const oldest = closedRunIds.values().next().value
-    if (oldest === undefined) break
-    closedRunIds.delete(oldest)
+  if (target.has(id)) {
+    target.delete(id)
+  }
+  target.add(id)
+  while (target.size > maxSize) {
+    const oldest = target.values().next().value
+    if (oldest === undefined) {
+      break
+    }
+    target.delete(oldest)
   }
 }
 
+function markRunClosed(runId: string | null | undefined): void {
+  recordBoundedClosedId(closedRunIds, runId, MAX_CLOSED_RUN_IDS)
+}
+
 function markStreamKeyClosed(streamKey: string | null | undefined): void {
-  if (!streamKey) return
-  if (closedStreamKeys.has(streamKey)) {
-    closedStreamKeys.delete(streamKey)
-  }
-  closedStreamKeys.add(streamKey)
-  while (closedStreamKeys.size > MAX_CLOSED_STREAM_KEYS) {
-    const oldest = closedStreamKeys.values().next().value
-    if (oldest === undefined) break
-    closedStreamKeys.delete(oldest)
-  }
+  recordBoundedClosedId(closedStreamKeys, streamKey, MAX_CLOSED_STREAM_KEYS)
 }
 
 function isStaleStreamRun(activeRunId: string | null, runId: string): boolean {
@@ -948,7 +951,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       taskStatus: status,
       taskStatusTone: nextTone,
       taskStatusRetryable: nextRetryable,
-      ...(nextRetryable ? {} : (state.lastRetryableRequest === null ? {} : { lastRetryableRequest: null })),
+      ...(!nextRetryable && state.lastRetryableRequest !== null ? { lastRetryableRequest: null } : {}),
     }
   }),
   setLastRetryableRequest: (snapshot) => set({ lastRetryableRequest: snapshot }),
@@ -1004,16 +1007,9 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       attachmentDrafts: { ...state.attachmentDrafts, [agentId]: [] },
     }
   }),
-  addCollaborationEvent: (event) => set((state) => (
-    isStaleStreamRun(state.activeRunId, event.runId)
-      ? state
-      : {
-          collaborationEvents: applyCollaborationEvents(state.collaborationEvents, [event]),
-          ...(event.runId && !state.collaborationRunIds[event.runId]
-            ? { collaborationRunIds: { ...state.collaborationRunIds, [event.runId]: true } }
-            : {}),
-        }
-  )),
+  addCollaborationEvent: (event) => {
+    get().addCollaborationEventBatch([event])
+  },
   addCollaborationEventBatch: (events) => set((state) => {
     if (events.length === 0) return state
     const activeEvents = events.filter((event) => !isStaleStreamRun(state.activeRunId, event.runId))
@@ -1043,9 +1039,13 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   },
   upsertDocumentProposal: (proposal) => set((state) => {
     const idx = state.documentProposals.findIndex((item) => item.operationId === proposal.operationId)
-    const next = idx >= 0
-      ? state.documentProposals.map((item, i) => (i === idx ? proposal : item))
-      : [...state.documentProposals, proposal]
+    let next: DocumentEditProposal[]
+    if (idx >= 0) {
+      next = [...state.documentProposals]
+      next[idx] = proposal
+    } else {
+      next = [...state.documentProposals, proposal]
+    }
     const trimmed = next.length > MAX_DOCUMENT_PROPOSALS
       ? next.slice(next.length - MAX_DOCUMENT_PROPOSALS)
       : next
