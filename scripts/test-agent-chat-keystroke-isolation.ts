@@ -234,7 +234,13 @@ const sentMessages: Array<{ content: string; attachments: unknown[] }> = []
 const noopAsync = async () => {}
 const noop = () => {}
 
-function makeProps(agentId: string) {
+function makeProps(
+  agentId: string,
+  overrides: Partial<{
+    isRunning: boolean
+    onSend: (content: string, attachments: unknown[]) => void | boolean | Promise<void | boolean>
+  }> = {},
+) {
   const agent = agents.find((a) => a.id === agentId)!
   return {
     agentId,
@@ -246,11 +252,11 @@ function makeProps(agentId: string) {
     activeConversationId: `conv-${agentId}`,
     isImportingCodex: false,
     codexImportResult: null,
-    isRunning: false,
+    isRunning: overrides.isRunning ?? false,
     onStop: noop,
-    onSend: (content: string, attachments: unknown[]) => {
+    onSend: overrides.onSend ?? ((content: string, attachments: unknown[]) => {
       sentMessages.push({ content, attachments })
-    },
+    }),
     onSelectModel: noopAsync,
     onSelectReasoning: noopAsync,
     onConfigureProviders: noop,
@@ -265,13 +271,19 @@ function makeProps(agentId: string) {
 const container = jsdomWindow.document.getElementById('root')!
 const root = createRoot(container)
 
-function renderChat(agentId: string) {
+function renderChat(
+  agentId: string,
+  overrides: Partial<{
+    isRunning: boolean
+    onSend: (content: string, attachments: unknown[]) => void | boolean | Promise<void | boolean>
+  }> = {},
+) {
   act(() => {
     root.render(
       React.createElement(
         TooltipProvider,
         null,
-        React.createElement(AgentChat, makeProps(agentId)),
+        React.createElement(AgentChat, makeProps(agentId, overrides)),
       ),
     )
   })
@@ -426,11 +438,108 @@ const activeTextarea = container.querySelector('[data-testid="agent-message-inpu
 assert.equal(activeTextarea.value, promptDraft, 'textarea must display starter prompt text')
 assert.equal(jsdomWindow.document.activeElement, activeTextarea, 'clicking a starter prompt must focus the textarea')
 
+// --- Test 5: Store isRunning guard preserves draft text & attachments even when prop isRunning is stale (false) ---
+const sampleAttachment = {
+  path: '/tmp/sample-report.docx',
+  name: 'sample-report.docx',
+  source: 'picker' as const,
+}
+
+renderChat('agent-1', { isRunning: false })
+flushAnimationFrames()
+
+const sentBeforeRunningGuard = sentMessages.length
+act(() => {
+  useAgentStore.setState({
+    isRunning: true,
+    drafts: { ...useAgentStore.getState().drafts, 'agent-1': 'Rapid follow-up draft' },
+    attachmentDrafts: { ...useAgentStore.getState().attachmentDrafts, 'agent-1': [sampleAttachment] },
+  })
+})
+
+const runningGuardTextarea = container.querySelector('[data-testid="agent-message-input"]') as (Element & { value: string; dispatchEvent: (event: Event) => boolean })
+act(() => {
+  runningGuardTextarea.dispatchEvent(new jsdomWindow.KeyboardEvent('keydown', {
+    key: 'Enter',
+    bubbles: true,
+    cancelable: true,
+  }))
+})
+
+assert.equal(sentMessages.length, sentBeforeRunningGuard, 'handleSend must not call onSend when store.isRunning is true despite stale prop isRunning=false')
+assert.equal(useAgentStore.getState().drafts['agent-1'], 'Rapid follow-up draft', 'text draft must be preserved when store.isRunning is true')
+assert.equal(useAgentStore.getState().attachmentDrafts['agent-1']?.length, 1, 'draft attachments must be preserved when store.isRunning is true')
+
+// Attachment-only draft must also be preserved when store.isRunning is true (click send button path)
+act(() => {
+  useAgentStore.setState({
+    isRunning: true,
+    drafts: { ...useAgentStore.getState().drafts, 'agent-1': '' },
+    attachmentDrafts: { ...useAgentStore.getState().attachmentDrafts, 'agent-1': [sampleAttachment] },
+  })
+})
+const sendBtnWhileStoreRunning = container.querySelector('[data-testid="agent-send"]') as (Element & { click: () => void }) | null
+assert.ok(sendBtnWhileStoreRunning, 'send button should still be rendered while prop isRunning is stale false')
+act(() => {
+  sendBtnWhileStoreRunning.click()
+})
+assert.equal(sentMessages.length, sentBeforeRunningGuard, 'send button click must not call onSend when store.isRunning is true')
+assert.equal(useAgentStore.getState().attachmentDrafts['agent-1']?.length, 1, 'attachment-only draft must be preserved when store.isRunning is true')
+
+// --- Test 6: Returning false from onSend preserves draft text & attachments; undefined/true still clears them ---
+let rejectedCalls = 0
+act(() => {
+  useAgentStore.setState({
+    isRunning: false,
+    drafts: { ...useAgentStore.getState().drafts, 'agent-1': 'Rejected draft text' },
+    attachmentDrafts: { ...useAgentStore.getState().attachmentDrafts, 'agent-1': [sampleAttachment] },
+  })
+})
+renderChat('agent-1', {
+  isRunning: false,
+  onSend: () => {
+    rejectedCalls += 1
+    return false
+  },
+})
+flushAnimationFrames()
+
+const rejectTextarea = container.querySelector('[data-testid="agent-message-input"]') as (Element & { value: string; dispatchEvent: (event: Event) => boolean })
+act(() => {
+  rejectTextarea.dispatchEvent(new jsdomWindow.KeyboardEvent('keydown', {
+    key: 'Enter',
+    bubbles: true,
+    cancelable: true,
+  }))
+})
+assert.equal(rejectedCalls, 1, 'onSend should be invoked when store.isRunning is false')
+assert.equal(useAgentStore.getState().drafts['agent-1'], 'Rejected draft text', 'text draft must be preserved when onSend returns false')
+assert.equal(useAgentStore.getState().attachmentDrafts['agent-1']?.length, 1, 'draft attachments must be preserved when onSend returns false')
+
+// Normal idle send returning undefined (void) must clear both text draft and attachments
+let acceptedCalls = 0
+renderChat('agent-1', {
+  isRunning: false,
+  onSend: () => {
+    acceptedCalls += 1
+  },
+})
+flushAnimationFrames()
+
+const acceptSendBtn = container.querySelector('[data-testid="agent-send"]') as (Element & { click: () => void }) | null
+assert.ok(acceptSendBtn, 'send button must be rendered in idle state')
+act(() => {
+  acceptSendBtn.click()
+})
+assert.equal(acceptedCalls, 1, 'onSend should be invoked on normal idle send')
+assert.equal(useAgentStore.getState().drafts['agent-1'], '', 'text draft must be cleared after accepted send')
+assert.equal(useAgentStore.getState().attachmentDrafts['agent-1']?.length ?? 0, 0, 'draft attachments must be cleared after accepted send')
+
 act(() => {
   root.unmount()
 })
 
-console.log('PASS agent chat keystroke isolation (0 transcript/message-list/reasoning-picker renders, rAF resize, IME guard, per-agent drafts, starter prompt focus)')
+console.log('PASS agent chat keystroke isolation (0 transcript/message-list/reasoning-picker renders, rAF resize, IME guard, per-agent drafts, starter prompt focus, send guard preserves drafts)')
 }
 
 main().catch((error) => {

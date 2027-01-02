@@ -233,7 +233,7 @@ interface AgentChatProps {
   isRunning: boolean
   isStopping?: boolean
   onStop: () => void
-  onSend: (content: string, attachments: AgentAttachment[]) => void
+  onSend: (content: string, attachments: AgentAttachment[]) => void | boolean | Promise<void | boolean>
   onSelectModel: (providerId: string, model: string) => Promise<void>
   onSelectReasoning: (selection: AgentReasoningSelection) => Promise<void>
   onConfigureProviders: () => void
@@ -296,13 +296,23 @@ export function AgentChat({
   )
 
   const handleSend = useCallback(() => {
-    if (!agentId || isRunning) return
+    if (!agentId) {
+      return
+    }
     const store = useAgentStore.getState()
+    if (isRunning || store.isRunning) {
+      return
+    }
     const currentInput = store.drafts[agentId] ?? ''
     const currentAttachments = store.attachmentDrafts[agentId] ?? EMPTY_AGENT_ATTACHMENTS
     const trimmed = currentInput.trim()
-    if (!trimmed && currentAttachments.length === 0) return
-    onSend(trimmed, currentAttachments)
+    if (!trimmed && currentAttachments.length === 0) {
+      return
+    }
+    const accepted = onSend(trimmed, currentAttachments)
+    if (accepted === false) {
+      return
+    }
     store.setDraft(agentId, '')
     store.clearDraftAttachments(agentId)
   }, [agentId, isRunning, onSend])
