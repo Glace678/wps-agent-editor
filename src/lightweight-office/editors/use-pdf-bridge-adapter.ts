@@ -463,11 +463,20 @@ function ensurePageTextCache(
     && existing.pages instanceof Map
   ) {
     existing.lastAccessedAt = Date.now()
-    return {
-      ...existing,
-      pages: existing.pages,
-      totalBytes: existing.totalBytes ?? 0,
-      flagSuffix: existing.flagSuffix ?? '',
+    if (existing.totalBytes === undefined) {
+      let computedBytes = 0
+      for (const pageEntry of existing.pages.values()) {
+        computedBytes += pageEntry.bytes
+      }
+      existing.totalBytes = computedBytes
+    }
+    if (existing.flagSuffix === undefined) {
+      existing.flagSuffix = ''
+    }
+    return existing as PdfCachedExtractEntry & {
+      pages: Map<number, PdfCachedPageEntry>
+      totalBytes: number
+      flagSuffix: string
     }
   }
   const fresh: PdfCachedExtractEntry & {
