@@ -292,7 +292,11 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('strike: ["setStrike", "unsetStrike"]')
+      && source.includes('highlight: ["setHighlight", "unsetHighlight"]')
+      && source.includes('color: ["setColor", "unsetColor"]')
+      && source.includes('const highlightColor = markToApply?.attrs?.color;'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
