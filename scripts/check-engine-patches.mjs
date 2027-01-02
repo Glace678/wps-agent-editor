@@ -769,8 +769,22 @@ const formulajsMathSrc = existsSync(path.join(formulajsLib, 'math-trig.js'))
   : ''
 check(
   formulajsMathSrc.includes('return utils.roundHalfAwayFromZero(number, digits);')
-    && formulajsMathSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
+    && formulajsMathSrc.includes('var matcher = utils.compileExcelCriteria(criteria);')
+    && formulajsMathSrc.includes('function getDecimalPrecision(value)')
+    && formulajsMathSrc.includes('function divideExactRatio(absNumber, absSignificance)')
+    && formulajsMathSrc.includes('var result = dividend - divisor * Math.floor(quotient);')
+    && formulajsMathSrc.includes('if (number > 0 && significance < 0)')
+    && formulajsMathSrc.includes('if ((number > 0 && significance < 0) || (number < 0 && significance > 0))'),
   '@formulajs/formulajs patch markers missing from lib/math-trig.js',
+)
+const formulajsCompatSrc = existsSync(path.join(formulajsLib, 'compatibility.js'))
+  ? readText(path.join(formulajsLib, 'compatibility.js'))
+  : ''
+check(
+  formulajsCompatSrc.includes('exports.CEILING = mathTrig.CEILING;')
+    && formulajsCompatSrc.includes('exports.ISOCEILING = mathTrig.CEILING.PRECISE;')
+    && formulajsCompatSrc.includes('exports.FLOOR = mathTrig.FLOOR;'),
+  '@formulajs/formulajs patch markers missing from lib/compatibility.js',
 )
 const formulajsLookupSrc = existsSync(path.join(formulajsLib, 'lookup-reference.js'))
   ? readText(path.join(formulajsLib, 'lookup-reference.js'))

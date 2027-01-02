@@ -1,3 +1,26 @@
+diff --git a/node_modules/@formulajs/formulajs/lib/compatibility.js b/node_modules/@formulajs/formulajs/lib/compatibility.js
+index f6fd06b..c9ab13c 100644
+--- a/node_modules/@formulajs/formulajs/lib/compatibility.js
++++ b/node_modules/@formulajs/formulajs/lib/compatibility.js
+@@ -16,7 +16,8 @@ function set(fn, root) {
+ exports.BETADIST = statistical.BETA.DIST;
+ exports.BETAINV = statistical.BETA.INV;
+ exports.BINOMDIST = statistical.BINOM.DIST;
+-exports.CEILING = exports.ISOCEILING = set(mathTrig.CEILING.MATH, mathTrig.CEILING);
++exports.CEILING = mathTrig.CEILING;
++exports.ISOCEILING = mathTrig.CEILING.PRECISE;
+ exports.CEILINGMATH = mathTrig.CEILING.MATH;
+ exports.CEILINGPRECISE = mathTrig.CEILING.PRECISE;
+ exports.CHIDIST = statistical.CHISQ.DIST;
+@@ -36,7 +37,7 @@ exports.FDIST = statistical.F.DIST;
+ exports.FDISTRT = statistical.F.DIST.RT;
+ exports.FINVRT = statistical.F.INV.RT;
+ exports.FINV = statistical.F.INV;
+-exports.FLOOR = set(mathTrig.FLOOR.MATH, mathTrig.FLOOR);
++exports.FLOOR = mathTrig.FLOOR;
+ exports.FLOORMATH = mathTrig.FLOOR.MATH;
+ exports.FLOORPRECISE = mathTrig.FLOOR.PRECISE;
+ exports.FTEST = statistical.F.TEST;
 diff --git a/node_modules/@formulajs/formulajs/lib/lookup-reference.js b/node_modules/@formulajs/formulajs/lib/lookup-reference.js
 index ee16c86..ba9a0f8 100644
 --- a/node_modules/@formulajs/formulajs/lib/lookup-reference.js
@@ -117,10 +140,232 @@ index ee16c86..ba9a0f8 100644
      }
    }
 diff --git a/node_modules/@formulajs/formulajs/lib/math-trig.js b/node_modules/@formulajs/formulajs/lib/math-trig.js
-index e73e801..86a04e5 100644
+index e73e801..39a4f6a 100644
 --- a/node_modules/@formulajs/formulajs/lib/math-trig.js
 +++ b/node_modules/@formulajs/formulajs/lib/math-trig.js
-@@ -744,7 +744,7 @@ exports.ROUND = function(number, digits) {
+@@ -216,7 +216,70 @@ exports.BASE = function(number, radix, min_length) {
+   return new Array(Math.max(min_length + 1 - result.length, 0)).join('0') + result;
+ };
+ 
+-exports.CEILING = function(number, significance, mode) {
++function getDecimalPrecision(value) {
++  if (!isFinite(value) || value === 0 || Math.floor(value) === value) {
++    return 0;
++  }
++  var str = value.toString();
++  var expIdx = str.indexOf('e');
++  if (expIdx === -1) {
++    expIdx = str.indexOf('E');
++  }
++  if (expIdx !== -1) {
++    var coeff = str.slice(0, expIdx);
++    var exp = parseInt(str.slice(expIdx + 1), 10);
++    var dotIdx = coeff.indexOf('.');
++    var fracLen = dotIdx === -1 ? 0 : coeff.length - dotIdx - 1;
++    return Math.max(0, fracLen - exp);
++  }
++  var dot = str.indexOf('.');
++  return dot === -1 ? 0 : str.length - dot - 1;
++}
++
++function divideExactRatio(absNumber, absSignificance) {
++  var ratio = absNumber / absSignificance;
++  var rounded = Math.round(ratio);
++  if (
++    rounded !== 0 &&
++    Math.abs(absNumber - absSignificance * rounded) <= 4 * Number.EPSILON * Math.max(absNumber, absSignificance * rounded)
++  ) {
++    return rounded;
++  }
++  return ratio;
++}
++
++exports.CEILING = function(number, significance) {
++  number = utils.parseNumber(number);
++  significance = utils.parseNumber(significance);
++  var anyError = utils.anyError(number, significance);
++  if (anyError) {
++    return anyError;
++  }
++  if (significance === 0 || number === 0) {
++    return 0;
++  }
++  if (number > 0 && significance < 0) {
++    return error.num;
++  }
++  var absSignificance = Math.abs(significance);
++  var precision = getDecimalPrecision(absSignificance);
++  var ratio = divideExactRatio(Math.abs(number), absSignificance);
++  if (number > 0) {
++    return exports.ROUND(Math.ceil(ratio) * absSignificance, precision);
++  }
++  var roundedAbs;
++  if (significance < 0) {
++    roundedAbs = exports.ROUND(Math.ceil(ratio) * absSignificance, precision);
++  } else {
++    roundedAbs = exports.ROUND(Math.floor(ratio) * absSignificance, precision);
++  }
++  return roundedAbs === 0 ? 0 : -roundedAbs;
++};
++
++exports.CEILING.MATH = function(number, significance, mode) {
++  if (significance === undefined) {
++    significance = 1;
++  }
+   number = utils.parseNumber(number);
+   significance = utils.parseNumber(significance);
+   mode = utils.parseNumber(mode);
+@@ -224,25 +287,27 @@ exports.CEILING = function(number, significance, mode) {
+   if (anyError) {
+     return anyError;
+   }
+-  if (significance === 0) {
++  if (significance === 0 || number === 0) {
+     return 0;
+   }
+-  significance = Math.abs(significance);
+-  var precision = -Math.floor(Math.log(significance) / Math.log(10));
+-  if (number >= 0) {
+-    return exports.ROUND(Math.ceil(number / significance) * significance, precision);
++  var absSignificance = Math.abs(significance);
++  var precision = getDecimalPrecision(absSignificance);
++  var ratio = divideExactRatio(Math.abs(number), absSignificance);
++  if (number > 0) {
++    return exports.ROUND(Math.ceil(ratio) * absSignificance, precision);
++  }
++  var roundedAbs;
++  if (mode === 0) {
++    roundedAbs = exports.ROUND(Math.floor(ratio) * absSignificance, precision);
+   } else {
+-    if (mode === 0) {
+-      return -exports.ROUND(Math.floor(Math.abs(number) / significance) * significance, precision);
+-    } else {
+-      return -exports.ROUND(Math.ceil(Math.abs(number) / significance) * significance, precision);
+-    }
++    roundedAbs = exports.ROUND(Math.ceil(ratio) * absSignificance, precision);
+   }
++  return roundedAbs === 0 ? 0 : -roundedAbs;
+ };
+ 
+-exports.CEILING.MATH = exports.CEILING;
+-
+-exports.CEILING.PRECISE = exports.CEILING;
++exports.CEILING.PRECISE = function(number, significance) {
++  return exports.CEILING.MATH(number, significance, 0);
++};
+ 
+ exports.COMBIN = function(number, number_chosen) {
+   number = utils.parseNumber(number);
+@@ -420,29 +485,29 @@ exports.FLOOR = function(number, significance) {
+   if (anyError) {
+     return anyError;
+   }
+-  if (significance === 0) {
++  if (significance === 0 || number === 0) {
+     return 0;
+   }
+ 
+-  if (!(number >= 0 && significance > 0) && !(number <= 0 && significance < 0)) {
++  if ((number > 0 && significance < 0) || (number < 0 && significance > 0)) {
+     return error.num;
+   }
+ 
+-  significance = Math.abs(significance);
+-  var precision = -Math.floor(Math.log(significance) / Math.log(10));
+-  if (number >= 0) {
+-    return exports.ROUND(Math.floor(number / significance) * significance, precision);
+-  } else {
+-    return -exports.ROUND(Math.ceil(Math.abs(number) / significance), precision);
++  var absSignificance = Math.abs(significance);
++  var precision = getDecimalPrecision(absSignificance);
++  var ratio = divideExactRatio(Math.abs(number), absSignificance);
++  var roundedAbs = exports.ROUND(Math.floor(ratio) * absSignificance, precision);
++  if (number > 0) {
++    return roundedAbs;
+   }
++  return roundedAbs === 0 ? 0 : -roundedAbs;
+ };
+ 
+ //TODO: Verify
+ exports.FLOOR.MATH = function(number, significance, mode) {
+-  if (significance instanceof Error) {
+-    return significance;
++  if (significance === undefined) {
++    significance = 1;
+   }
+-  significance = (significance === undefined) ? 0 : significance;
+ 
+   number = utils.parseNumber(number);
+   significance = utils.parseNumber(significance);
+@@ -451,22 +516,29 @@ exports.FLOOR.MATH = function(number, significance, mode) {
+   if (anyError) {
+     return anyError;
+   }
+-  if (significance === 0) {
++  if (significance === 0 || number === 0) {
+     return 0;
+   }
+ 
+-  significance = significance ? Math.abs(significance) : 1;
+-  var precision = -Math.floor(Math.log(significance) / Math.log(10));
+-  if (number >= 0) {
+-    return exports.ROUND(Math.floor(number / significance) * significance, precision);
+-  } else if (mode === 0 || mode === undefined) {
+-    return -exports.ROUND(Math.ceil(Math.abs(number) / significance) * significance, precision);
++  var absSignificance = Math.abs(significance);
++  var precision = getDecimalPrecision(absSignificance);
++  var ratio = divideExactRatio(Math.abs(number), absSignificance);
++  if (number > 0) {
++    return exports.ROUND(Math.floor(ratio) * absSignificance, precision);
++  }
++  var roundedAbs;
++  if (mode === 0) {
++    roundedAbs = exports.ROUND(Math.ceil(ratio) * absSignificance, precision);
++  } else {
++    roundedAbs = exports.ROUND(Math.floor(ratio) * absSignificance, precision);
+   }
+-  return -exports.ROUND(Math.floor(Math.abs(number) / significance) * significance, precision);
++  return roundedAbs === 0 ? 0 : -roundedAbs;
+ };
+ 
+ // Deprecated
+-exports.FLOOR.PRECISE = exports.FLOOR.MATH;
++exports.FLOOR.PRECISE = function(number, significance) {
++  return exports.FLOOR.MATH(number, significance, 0);
++};
+ 
+ // adapted http://rosettacode.org/wiki/Greatest_common_divisor#JavaScript
+ exports.GCD = function() {
+@@ -503,7 +575,7 @@ exports.INT = function(number) {
+ 
+ //TODO: verify
+ exports.ISO = {
+-  CEILING: exports.CEILING
++  CEILING: exports.CEILING.PRECISE
+ };
+ 
+ exports.LCM = function() {
+@@ -596,9 +668,16 @@ exports.MOD = function(dividend, divisor) {
+   if (divisor === 0) {
+     return error.div0;
+   }
+-  var modulus = Math.abs(dividend % divisor);
+-  modulus = dividend < 0 ? divisor - modulus : modulus;
+-  return (divisor > 0) ? modulus : -modulus;
++  var quotient = dividend / divisor;
++  var roundedQuotient = Math.round(quotient);
++  if (
++    roundedQuotient !== 0 &&
++    Math.abs(dividend - divisor * roundedQuotient) <= 4 * Number.EPSILON * Math.max(Math.abs(dividend), Math.abs(divisor * roundedQuotient))
++  ) {
++    return 0;
++  }
++  var result = dividend - divisor * Math.floor(quotient);
++  return result === 0 ? 0 : result;
+ };
+ 
+ exports.MROUND = function(number, multiple) {
+@@ -744,7 +823,7 @@ exports.ROUND = function(number, digits) {
    if (anyError) {
      return anyError;
    }
@@ -129,7 +374,7 @@ index e73e801..86a04e5 100644
  };
  
  exports.ROUNDDOWN = function(number, digits) {
-@@ -1153,19 +1153,14 @@ exports.SUMIF = function (range, criteria, sumRange) {
+@@ -1153,19 +1232,14 @@ exports.SUMIF = function (range, criteria, sumRange) {
    if (criteria === undefined || criteria === null || criteria instanceof Error) {
      return 0;
    }
