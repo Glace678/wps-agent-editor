@@ -5,6 +5,8 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import {
   buildModelRequestMessages,
+  canApplyConversationDeleteClear,
+  canApplyConversationDeleteTargetClear,
   createStopIntentLatch,
   formatInvocationStreamKey,
   hasNewSettledMessage,
@@ -14,6 +16,7 @@ import {
   persistedMessages,
   prepareRetryHistory,
   resolveAgentError,
+  resolveConversationDeleteClear,
   resolveSingleAgentToolStatus,
   resolveTaskStatusTone,
   restoreFailedDraftToStore,
@@ -1567,6 +1570,139 @@ async function testIncompleteOutcomeAndModelRequestHistoryFiltering(): Promise<v
   assert.match(sidebarSrc, /messages:\s*buildModelRequestMessages\(history\)/)
 }
 
+function testSplitConversationDeleteClearDecisionAndCrossAgentSwitch(): void {
+  // Regression 1 (pure contract): user switched from Agent A to Agent B and bumped loadRequestSeq
+  // while delete IPC was in flight, but Agent A is idle and still bound to targetConversationId.
+  const switchedAgentParams = {
+    currentSeq: 2,
+    expectedSeq: 1,
+    activeAgentId: 'agent-b',
+    targetAgentId: 'agent-a',
+    isRunning: false,
+    activeConversationId: 'conv-a',
+    targetConversationId: 'conv-a',
+  }
+  assert.equal(
+    canApplyConversationDeleteClear(switchedAgentParams),
+    false,
+    'legacy active-UI guard must return false when activeAgentId or seq changed',
+  )
+  assert.equal(
+    canApplyConversationDeleteTargetClear(switchedAgentParams),
+    true,
+    'target-agent memory clear must proceed when target agent is idle and still bound to deleted conversationId',
+  )
+  assert.deepEqual(resolveConversationDeleteClear(switchedAgentParams), {
+    clearTargetAgent: true,
+    clearActiveUi: false,
+  })
+
+  // Same agent and matching seq while idle clears both target memory and active UI.
+  assert.deepEqual(
+    resolveConversationDeleteClear({
+      currentSeq: 3,
+      expectedSeq: 3,
+      activeAgentId: 'agent-a',
+      targetAgentId: 'agent-a',
+      isRunning: false,
+      activeConversationId: 'conv-a',
+      targetConversationId: 'conv-a',
+    }),
+    { clearTargetAgent: true, clearActiveUi: true },
+  )
+
+  // Regression 2 (boundary guards): target agent switched to a newer conversation, lost binding,
+  // or is currently running -> neither target memory nor active UI may be cleared.
+  assert.deepEqual(
+    resolveConversationDeleteClear({
+      currentSeq: 1,
+      expectedSeq: 1,
+      activeAgentId: 'agent-a',
+      targetAgentId: 'agent-a',
+      isRunning: false,
+      activeConversationId: 'conv-a-new',
+      targetConversationId: 'conv-a',
+    }),
+    { clearTargetAgent: false, clearActiveUi: false },
+  )
+  assert.deepEqual(
+    resolveConversationDeleteClear({
+      currentSeq: 2,
+      expectedSeq: 1,
+      activeAgentId: 'agent-b',
+      targetAgentId: 'agent-a',
+      isRunning: false,
+      activeConversationId: undefined,
+      targetConversationId: 'conv-a',
+    }),
+    { clearTargetAgent: false, clearActiveUi: false },
+  )
+  assert.deepEqual(
+    resolveConversationDeleteClear({
+      currentSeq: 1,
+      expectedSeq: 1,
+      activeAgentId: 'agent-a',
+      targetAgentId: 'agent-a',
+      isRunning: true,
+      activeConversationId: 'conv-a',
+      targetConversationId: 'conv-a',
+    }),
+    { clearTargetAgent: false, clearActiveUi: false },
+  )
+
+  // End-to-end store simulation: delete Agent A's conversation, switch to Agent B before IPC resolves,
+  // verify Agent A's memory and conversationId are cleared while Agent B's messages and UI state stay intact.
+  resetStore()
+  const store = useAgentStore.getState()
+  const agentA = 'agent-a'
+  const agentB = 'agent-b'
+  const convA = store.ensureConversationId(agentA)
+  const convB = store.ensureConversationId(agentB)
+  store.addMessage(agentA, { id: 'a-1', role: 'user', content: 'deleted message on A', timestamp: 1_000 })
+  store.addMessage(agentB, { id: 'b-1', role: 'user', content: 'active work on B', timestamp: 2_000 })
+  store.setActiveAgentId(agentB)
+  store.setTaskStatus('Working on B', 'success')
+  store.addCollaborationEvent({
+    runId: 'run-b',
+    type: 'run-start',
+    windowLabel: 'main',
+    timestamp: 2_001,
+    content: 'B collab event',
+  })
+
+  const stateBeforeClear = useAgentStore.getState()
+  const decision = resolveConversationDeleteClear({
+    currentSeq: 2,
+    expectedSeq: 1,
+    activeAgentId: stateBeforeClear.activeAgentId,
+    targetAgentId: agentA,
+    isRunning: stateBeforeClear.isRunning,
+    activeConversationId: stateBeforeClear.conversationIds[agentA],
+    targetConversationId: convA,
+  })
+  assert.deepEqual(decision, { clearTargetAgent: true, clearActiveUi: false })
+  if (decision.clearTargetAgent) {
+    store.clearMessages(agentA)
+  }
+  if (decision.clearActiveUi) {
+    store.clearCollaborationEvents()
+    store.clearDocumentProposals()
+    store.setTaskStatus('')
+  }
+
+  const stateAfterClear = useAgentStore.getState()
+  assert.deepEqual(stateAfterClear.messages[agentA], [], 'Agent A deleted messages must be cleared in memory')
+  assert.notEqual(
+    stateAfterClear.conversationIds[agentA],
+    convA,
+    'Agent A must be detached from deleted conversationId',
+  )
+  assert.equal(stateAfterClear.conversationIds[agentB], convB, 'Agent B conversationId must remain untouched')
+  assert.equal((stateAfterClear.messages[agentB] || []).length, 1, 'Agent B messages must remain untouched')
+  assert.equal(stateAfterClear.taskStatus, 'Working on B', 'Agent B taskStatus must remain untouched')
+  assert.equal(stateAfterClear.collaborationEvents.length, 1, 'Agent B collaboration events must remain untouched')
+}
+
 async function main(): Promise<void> {
   await testMidStreamFailurePreservesPartialAndSurfacesAppError()
   await testPreTokenFailureLeavesNoEmptyAssistantBubble()
@@ -1582,6 +1718,7 @@ async function main(): Promise<void> {
   testSingleAgentToolStatusResolution()
   await testResolvedChatWithStopLatchedPreservesAuthoritativeResultAndUsage()
   await testIncompleteOutcomeAndModelRequestHistoryFiltering()
+  testSplitConversationDeleteClearDecisionAndCrossAgentSwitch()
   console.log('PASS agent turn settlement & stream key parsing tests')
 }
 

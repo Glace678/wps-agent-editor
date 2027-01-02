@@ -35,6 +35,7 @@ import { TaskStatus } from './TaskStatus'
 import {
   buildModelRequestMessages,
   canApplyConversationDeleteClear,
+  canApplyConversationDeleteTargetClear,
   canApplyConversationLoad,
   createStopIntentLatch,
   isCollaborationRunAlreadyFinished,
@@ -828,7 +829,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         console.warn('[AgentSidebar] Failed to refresh conversations after delete:', error)
       }
       const state = useAgentStore.getState()
-      if (canApplyConversationDeleteClear({
+      const deleteClearGuardParams = {
         currentSeq: loadRequestSeqRef.current,
         expectedSeq: deleteSeq,
         activeAgentId: state.activeAgentId,
@@ -836,8 +837,13 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
         isRunning: state.isRunning,
         activeConversationId: state.conversationIds[targetAgentId],
         targetConversationId,
-      })) {
+      }
+      const clearTargetAgent = canApplyConversationDeleteTargetClear(deleteClearGuardParams)
+      const clearActiveUi = canApplyConversationDeleteClear(deleteClearGuardParams)
+      if (clearTargetAgent) {
         clearMessages(targetAgentId)
+      }
+      if (clearActiveUi) {
         clearCollaborationEvents()
         clearDocumentProposals()
         setTaskStatus('')
