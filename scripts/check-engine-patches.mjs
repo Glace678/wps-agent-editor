@@ -292,7 +292,10 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('if (s.documentGridLinePitch !== void 0) parts.push(`dg:${s.documentGridLinePitch}`);')
+      && source.includes('if (s.documentGridCharSpace !== void 0) parts.push(`dcg:${s.documentGridCharSpace}`);')
+      && source.includes('a.documentGridLinePitch === b$1.documentGridLinePitch && a.documentGridCharSpace === b$1.documentGridCharSpace'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -398,7 +401,12 @@ for (const chunk of converterChunks) {
       && source.includes('__superdoc_hydrated_blob_registry__')
       && source.includes('#appendXml(node, out, insideDeletion = false, isRoot = false)')
       && source.includes('this._transientExportMedia = transientMedia;')
-      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);'),
+      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);')
+      && source.includes('const charSpaceAttr = element.attributes["w:charSpace"];')
+      && source.includes('if (hasCharSpace) docGrid.charSpacePx = charSpaceRaw / 4096 * (96 / 72);')
+      && source.includes('if (shouldUseDocumentGrid) spacing.documentGridLinePitch = gridLinePitchPx;')
+      && source.includes('if (shouldUseCharGrid) spacing.documentGridCharSpace = gridCharSpacePx;')
+      && source.includes('function applyDocumentGridCharSpaceToRuns(runs, charSpacePx)'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
