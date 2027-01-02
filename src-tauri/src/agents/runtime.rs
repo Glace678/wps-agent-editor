@@ -375,23 +375,26 @@ impl AgentRuntime {
         }
     }
 
-    fn take_pending_documents_for_instance(
+    fn cancel_pending_documents_where(
         &self,
-        run_id: &str,
-        instance_id: u64,
-    ) -> Vec<PendingDocumentCommand> {
-        let mut commands = self.pending_documents.lock();
-        let request_ids = commands
-            .iter()
-            .filter_map(|(request_id, pending)| {
-                (pending.run_id == run_id && pending.instance_id == instance_id)
-                    .then_some(request_id.clone())
-            })
-            .collect::<Vec<_>>();
-        request_ids
-            .into_iter()
-            .filter_map(|request_id| commands.remove(&request_id))
-            .collect()
+        mut predicate: impl FnMut(&PendingDocumentCommand) -> bool,
+    ) {
+        let pending = {
+            let mut commands = self.pending_documents.lock();
+            let request_ids = commands
+                .iter()
+                .filter_map(|(request_id, pending)| {
+                    predicate(pending).then_some(request_id.clone())
+                })
+                .collect::<Vec<_>>();
+            request_ids
+                .into_iter()
+                .filter_map(|request_id| commands.remove(&request_id))
+                .collect::<Vec<_>>()
+        };
+        for command in pending {
+            let _ = command.sender.send(Err(provider::cancelled_error()));
+        }
     }
 
     fn abort_run_instance(&self, run_id: &str, instance_id: u64) {
@@ -400,10 +403,9 @@ impl AgentRuntime {
             run.cancellation.cancel();
             run.forwarder.abort();
         }
-        let pending = self.take_pending_documents_for_instance(run_id, instance_id);
-        for command in pending {
-            let _ = command.sender.send(Err(provider::cancelled_error()));
-        }
+        self.cancel_pending_documents_where(|pending| {
+            pending.run_id == run_id && pending.instance_id == instance_id
+        });
     }
 
     pub async fn finish_run(&self, run_id: &str, instance_id: u64) {
@@ -418,10 +420,9 @@ impl AgentRuntime {
         drain_timeout: Duration,
     ) {
         let removed = self.take_active_run_instance(run_id, instance_id);
-        let pending = self.take_pending_documents_for_instance(run_id, instance_id);
-        for command in pending {
-            let _ = command.sender.send(Err(provider::cancelled_error()));
-        }
+        self.cancel_pending_documents_where(|pending| {
+            pending.run_id == run_id && pending.instance_id == instance_id
+        });
         let Some(ActiveRun {
             control_tx,
             stream_buffer,
@@ -521,25 +522,11 @@ impl AgentRuntime {
         }
         cancellation.cancel();
 
-        let pending = {
-            let mut commands = self.pending_documents.lock();
-            let request_ids = commands
-                .iter()
-                .filter_map(|(request_id, pending)| {
-                    (pending.run_id == run_id
-                        && pending.instance_id == instance_id
-                        && pending.window_label == window_label)
-                        .then_some(request_id.clone())
-                })
-                .collect::<Vec<_>>();
-            request_ids
-                .into_iter()
-                .filter_map(|request_id| commands.remove(&request_id))
-                .collect::<Vec<_>>()
-        };
-        for command in pending {
-            let _ = command.sender.send(Err(provider::cancelled_error()));
-        }
+        self.cancel_pending_documents_where(|pending| {
+            pending.run_id == run_id
+                && pending.instance_id == instance_id
+                && pending.window_label == window_label
+        });
         emit_cancel()?;
         Ok(true)
     }
@@ -554,16 +541,7 @@ impl AgentRuntime {
             run.forwarder.abort();
         }
 
-        let pending = {
-            let mut commands = self.pending_documents.lock();
-            commands
-                .drain()
-                .map(|(_, pending)| pending)
-                .collect::<Vec<_>>()
-        };
-        for command in pending {
-            let _ = command.sender.send(Err(provider::cancelled_error()));
-        }
+        self.cancel_pending_documents_where(|_| true);
         removed_runs.len()
     }
 
@@ -590,24 +568,10 @@ impl AgentRuntime {
             .iter()
             .map(|(_, run)| run.instance_id)
             .collect::<HashSet<_>>();
-        let pending = {
-            let mut commands = self.pending_documents.lock();
-            let request_ids = commands
-                .iter()
-                .filter_map(|(request_id, pending)| {
-                    (pending.window_label == window_label
-                        || removed_instance_ids.contains(&pending.instance_id))
-                    .then_some(request_id.clone())
-                })
-                .collect::<Vec<_>>();
-            request_ids
-                .into_iter()
-                .filter_map(|request_id| commands.remove(&request_id))
-                .collect::<Vec<_>>()
-        };
-        for command in pending {
-            let _ = command.sender.send(Err(provider::cancelled_error()));
-        }
+        self.cancel_pending_documents_where(|pending| {
+            pending.window_label == window_label
+                || removed_instance_ids.contains(&pending.instance_id)
+        });
         removed_runs.len()
     }
 
