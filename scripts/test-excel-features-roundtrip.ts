@@ -2307,7 +2307,7 @@ async function assertDateValidationOperatorsAndErrorMessages(): Promise<void> {
     assert.equal(dv['0_0']?.error, 'Must be earlier than 2025-06-01')
     assert.equal(dv['0_0']?.errorStyle, 'stop')
     assert.equal(dv['0_0']?.promptTitle, 'Deadline')
-    assert.equal(dv['0_0']?.hintText, 'Enter a date before June 1')
+    assert.equal(dv['0_0']?.hintValue, 'Enter a date before June 1')
 
     assert.equal(dv['1_0']?.type2, 'noLaterThan')
     assert.equal(dv['1_0']?.value1, '2025-06-01')
@@ -3090,7 +3090,7 @@ async function assertDataValidationConstraintsListFormulasAndCustomTime(): Promi
   assert.equal(dv['1_1']?.errorStyle, 'information')
 
   assert.equal(dv['0_2']?.hintShow, true)
-  assert.equal(dv['0_2']?.hintText, undefined)
+  assert.equal(dv['0_2']?.hintValue, undefined)
   assert.equal(dv['0_2']?.promptTitle, 'Required ID')
 
   assert.equal(dv['0_3']?.value1, 'Sheet2!$A:$A')

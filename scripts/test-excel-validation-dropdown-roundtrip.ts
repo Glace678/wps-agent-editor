@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import ExcelJS from 'exceljs'
 import JSZip from 'jszip'
-import type { Sheet } from '@fortune-sheet/core'
+import { getHintText, type Context, type Sheet } from '@fortune-sheet/core'
 import {
   sheetsToXlsxBuffer,
   xlsxBufferToSheets,
@@ -277,10 +277,257 @@ async function testDirectFortuneEntriesOmitAllowBlankDefaultsTrue(): Promise<voi
   assert.match(a4Tag, /<formula1>\$1:\$1<\/formula1>/)
 }
 
+async function testPromptHintValueRoundTripAndCoreGetHintText(): Promise<void> {
+  const wb = new ExcelJS.Workbook()
+  const ws = wb.addWorksheet('Hints')
+  const dvApi = (ws as unknown as {
+    dataValidations: { add(address: string, validation: unknown): void }
+  }).dataValidations
+
+  dvApi.add('A1', {
+    type: 'whole',
+    operator: 'between',
+    allowBlank: true,
+    showInputMessage: true,
+    promptTitle: '数量提示',
+    prompt: '请输入 1 到 100 的整数',
+    formulae: [1, 100],
+  })
+  dvApi.add('A2', {
+    type: 'whole',
+    operator: 'greaterThan',
+    allowBlank: true,
+    showInputMessage: true,
+    promptTitle: '仅标题提示',
+    formulae: [0],
+  })
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const sourceBuf = Uint8Array.from(new Uint8Array(rawBuf)).buffer
+  const sheets = await xlsxBufferToSheets(sourceBuf)
+  const imported = sheets[0]
+  const dv = imported.dataVerification as Record<string, Record<string, unknown>> | undefined
+  assert.ok(dv, 'Expected imported dataVerification entries for Hints sheet')
+
+  // Import populates hintValue so @fortune-sheet/core getHintText reads the workbook prompt directly.
+  assert.equal(dv['0_0']?.hintShow, true)
+  assert.equal(dv['0_0']?.hintValue, '请输入 1 到 100 的整数')
+  assert.equal(dv['0_0']?.promptTitle, '数量提示')
+
+  const ctx = { lang: 'en' } as unknown as Context
+  assert.equal(getHintText(ctx, dv['0_0']), '请输入 1 到 100 的整数')
+
+  // promptTitle-only rule keeps hintShow=true and undefined hintValue.
+  assert.equal(dv['1_0']?.hintShow, true)
+  assert.equal(dv['1_0']?.hintValue, undefined)
+  assert.equal(dv['1_0']?.promptTitle, '仅标题提示')
+
+  // Export back to XLSX and verify XML attributes.
+  const exportedBuf = await sheetsToXlsxBuffer(sheets)
+  const exportedXml = await readSheetXml(exportedBuf)
+
+  const a1Tag = extractValidationTagBySqref(exportedXml, 'A1')
+  assert.match(a1Tag, /showInputMessage="1"/)
+  assert.match(a1Tag, /promptTitle="数量提示"/)
+  assert.match(a1Tag, /prompt="请输入 1 到 100 的整数"/)
+
+  const a2Tag = extractValidationTagBySqref(exportedXml, 'A2')
+  assert.match(a2Tag, /showInputMessage="1"/)
+  assert.match(a2Tag, /promptTitle="仅标题提示"/)
+  assert.doesNotMatch(a2Tag, /\bprompt="/)
+
+  // Direct Fortune UI entries: hintValue export, legacy hintText fallback, and hintShow=false suppression.
+  const uiSheets: Sheet[] = [
+    {
+      name: 'UiHints',
+      id: 'ui-hints',
+      order: 0,
+      status: 1,
+      celldata: [],
+      dataVerification: {
+        '0_0': {
+          type: 'number_integer',
+          type2: 'between',
+          value1: '1',
+          value2: '10',
+          hintShow: true,
+          hintValue: '来自界面弹窗的输入提示',
+        },
+        '1_0': {
+          type: 'number_integer',
+          type2: 'between',
+          value1: '1',
+          value2: '10',
+          hintShow: true,
+          hintText: '兼容旧版 hintText 字段',
+        },
+        '2_0': {
+          type: 'number_integer',
+          type2: 'between',
+          value1: '1',
+          value2: '10',
+          hintShow: false,
+          hintValue: '关闭提示时不应导出',
+        },
+      },
+    } as Sheet,
+  ]
+
+  const uiExportedBuf = await sheetsToXlsxBuffer(uiSheets)
+  const uiExportedXml = await readSheetXml(uiExportedBuf)
+
+  const uiA1 = extractValidationTagBySqref(uiExportedXml, 'A1')
+  assert.match(uiA1, /showInputMessage="1"/)
+  assert.match(uiA1, /prompt="来自界面弹窗的输入提示"/)
+
+  const uiA2 = extractValidationTagBySqref(uiExportedXml, 'A2')
+  assert.match(uiA2, /showInputMessage="1"/)
+  assert.match(uiA2, /prompt="兼容旧版 hintText 字段"/)
+
+  const uiA3 = extractValidationTagBySqref(uiExportedXml, 'A3')
+  assert.doesNotMatch(uiA3, /showInputMessage="1"/)
+  assert.doesNotMatch(uiA3, /\bprompt="/)
+}
+
+async function testTextContentCheckboxAndValidityExport(): Promise<void> {
+  const sharedIncludeRule = {
+    type: 'text_content',
+    type2: 'include',
+    value1: 'VIP"A"',
+    value2: '',
+    hintShow: true,
+    hintValue: '必须包含 VIP"A"',
+  }
+
+  const sheets: Sheet[] = [
+    {
+      name: 'UiRules',
+      id: 'ui-rules',
+      order: 0,
+      status: 1,
+      celldata: [],
+      dataVerification: {
+        // Multi-cell rectangle B2:C3 -> top-left anchor must be B2
+        '1_1': sharedIncludeRule,
+        '1_2': sharedIncludeRule,
+        '2_1': sharedIncludeRule,
+        '2_2': sharedIncludeRule,
+        // Single-cell text_content exclude at A1
+        '0_0': {
+          type: 'text_content',
+          type2: 'exclude',
+          value1: 'test',
+          value2: '',
+        },
+        // Single-cell text_content equal with double quotes at A2
+        '1_0': {
+          type: 'text_content',
+          type2: 'equal',
+          value1: 'say "ok"',
+          value2: '',
+        },
+        // Checkbox with custom values at D1
+        '0_3': {
+          type: 'checkbox',
+          type2: '',
+          value1: '已通过',
+          value2: '未通过',
+        },
+        // Checkbox with empty values defaults to TRUE,FALSE at D2
+        '1_3': {
+          type: 'checkbox',
+          type2: '',
+          value1: '',
+          value2: '',
+        },
+        // Validity phoneNumber at E2
+        '1_4': {
+          type: 'validity',
+          type2: 'phoneNumber',
+          value1: '',
+          value2: '',
+        },
+        // Validity identificationNumber at E3
+        '2_4': {
+          type: 'validity',
+          type2: 'identificationNumber',
+          value1: '',
+          value2: '',
+        },
+      },
+    } as Sheet,
+  ]
+
+  const exportedBuf = await sheetsToXlsxBuffer(sheets)
+  const exportedXml = await readSheetXml(exportedBuf)
+
+  // Multi-cell text_content include anchored at B2 with escaped quotes
+  const b2c3Tag = extractValidationTagBySqref(exportedXml, 'B2:C3')
+  assert.match(b2c3Tag, /type="custom"/)
+  assert.match(b2c3Tag, /showInputMessage="1"/)
+  assert.match(b2c3Tag, /prompt="必须包含 VIP&quot;A&quot;"/)
+  assert.match(
+    b2c3Tag,
+    /<formula1>ISNUMBER\(SEARCH\(&quot;VIP&quot;&quot;A&quot;&quot;&quot;,B2\)\)<\/formula1>/,
+  )
+
+  // text_content exclude at A1
+  const a1Tag = extractValidationTagBySqref(exportedXml, 'A1')
+  assert.match(a1Tag, /type="custom"/)
+  assert.match(a1Tag, /<formula1>ISERROR\(SEARCH\(&quot;test&quot;,A1\)\)<\/formula1>/)
+
+  // text_content equal at A2 with escaped quotes
+  const a2Tag = extractValidationTagBySqref(exportedXml, 'A2')
+  assert.match(a2Tag, /type="custom"/)
+  assert.match(a2Tag, /<formula1>A2=&quot;say &quot;&quot;ok&quot;&quot;&quot;<\/formula1>/)
+
+  // checkbox custom values at D1
+  const d1Tag = extractValidationTagBySqref(exportedXml, 'D1')
+  assert.match(d1Tag, /type="list"/)
+  assert.match(d1Tag, /<formula1>&quot;已通过,未通过&quot;<\/formula1>/)
+
+  // checkbox default TRUE,FALSE at D2
+  const d2Tag = extractValidationTagBySqref(exportedXml, 'D2')
+  assert.match(d2Tag, /type="list"/)
+  assert.match(d2Tag, /<formula1>&quot;TRUE,FALSE&quot;<\/formula1>/)
+
+  // validity phoneNumber at E2
+  const e2Tag = extractValidationTagBySqref(exportedXml, 'E2')
+  assert.match(e2Tag, /type="custom"/)
+  assert.match(e2Tag, /<formula1>AND\(LEN\(E2\)=11,ISNUMBER\(--E2\),--E2&gt;=13000000000,--E2&lt;=19999999999,INT\(--E2\)=--E2\)<\/formula1>/)
+
+  // validity identificationNumber at E3
+  const e3Tag = extractValidationTagBySqref(exportedXml, 'E3')
+  assert.match(e3Tag, /type="custom"/)
+  assert.match(e3Tag, /<formula1>OR\(AND\(LEN\(E3\)=15,ISNUMBER\(--E3\)\),AND\(LEN\(E3\)=18,ISNUMBER\(--LEFT\(E3,17\)\),OR\(ISNUMBER\(--RIGHT\(E3,1\)\),UPPER\(RIGHT\(E3,1\)\)=&quot;X&quot;\)\)\)<\/formula1>/)
+
+  // Reload via ExcelJS to verify valid OOXML decoding of escaped quotes and formulas
+  const reloaded = new ExcelJS.Workbook()
+  await reloaded.xlsx.load(exportedBuf as never)
+  const ws = reloaded.getWorksheet('UiRules')
+  assert.ok(ws)
+  const model = (ws as unknown as {
+    dataValidations: { model: Record<string, { type: string; formulae: unknown[]; prompt?: string }> }
+  }).dataValidations.model
+  assert.equal(model.B2?.type, 'custom')
+  assert.equal(model.B2?.prompt, '必须包含 VIP"A"')
+  assert.deepEqual(model.B2?.formulae, ['ISNUMBER(SEARCH("VIP""A""",B2))'])
+  assert.equal(model.A1?.type, 'custom')
+  assert.deepEqual(model.A1?.formulae, ['ISERROR(SEARCH("test",A1))'])
+  assert.equal(model.A2?.type, 'custom')
+  assert.deepEqual(model.A2?.formulae, ['A2="say ""ok"""'])
+  assert.equal(model.D1?.type, 'list')
+  assert.deepEqual(model.D1?.formulae, ['"已通过,未通过"'])
+  assert.equal(model.D2?.type, 'list')
+  assert.deepEqual(model.D2?.formulae, ['"TRUE,FALSE"'])
+}
+
 async function main(): Promise<void> {
   await testRoundTripPreservesDropdownRangesNamedRangesAndAllowBlank()
   await testDirectFortuneEntriesOmitAllowBlankDefaultsTrue()
-  console.log('Excel validation dropdown ranges, named ranges, and allowBlank round-trip passed')
+  await testPromptHintValueRoundTripAndCoreGetHintText()
+  await testTextContentCheckboxAndValidityExport()
+  console.log('Excel validation dropdown ranges, named ranges, allowBlank, hintValue, and UI rule export passed')
 }
 
 void main().catch((error) => {

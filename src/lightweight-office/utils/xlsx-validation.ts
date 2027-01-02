@@ -421,7 +421,9 @@ function toFortuneDataVerificationEntry(
   if (typeof validation.showErrorMessage === 'boolean') {
     entry.showErrorMessage = validation.showErrorMessage
   }
-  if (entry.hintShow && hasPrompt) entry.hintText = validation.prompt
+  if (entry.hintShow && hasPrompt) {
+    entry.hintValue = validation.prompt
+  }
   if (hasPromptTitle) {
     entry.promptTitle = validation.promptTitle
   }
@@ -688,10 +690,74 @@ function buildCustomDateFormula(
   }
 }
 
+type TextContentMode = 'include' | 'exclude' | 'equal'
+type ValidityMode = 'phoneNumber' | 'identificationNumber'
+
+type DeferredCustomRule =
+  | { kind: 'text_content'; mode: TextContentMode; text: string }
+  | { kind: 'validity'; mode: ValidityMode }
+
+interface ConvertedDataValidation {
+  validation: DataValidation
+  deferredCustom?: DeferredCustomRule
+}
+
+function escapeExcelStringLiteral(text: string): string {
+  return `"${text.replace(/"/g, '""')}"`
+}
+
+function resolvePromptText(entry: Record<string, unknown>): string | undefined {
+  if (entry.hintShow !== true) {
+    return undefined
+  }
+  if (typeof entry.hintValue === 'string' && entry.hintValue.length > 0) {
+    return entry.hintValue
+  }
+  if (typeof entry.hintText === 'string' && entry.hintText.length > 0) {
+    return entry.hintText
+  }
+  return undefined
+}
+
+function buildTextContentFormula(
+  cellRef: string,
+  mode: TextContentMode,
+  text: string,
+): string {
+  const quoted = escapeExcelStringLiteral(text)
+  switch (mode) {
+    case 'include':
+      return `ISNUMBER(SEARCH(${quoted},${cellRef}))`
+    case 'exclude':
+      return `ISERROR(SEARCH(${quoted},${cellRef}))`
+    case 'equal':
+      return `${cellRef}=${quoted}`
+  }
+}
+
+function buildValidityFormula(
+  cellRef: string,
+  mode: ValidityMode,
+): string {
+  switch (mode) {
+    case 'phoneNumber':
+      return `AND(LEN(${cellRef})=11,ISNUMBER(--${cellRef}),--${cellRef}>=13000000000,--${cellRef}<=19999999999,INT(--${cellRef})=--${cellRef})`
+    case 'identificationNumber':
+      return `OR(AND(LEN(${cellRef})=15,ISNUMBER(--${cellRef})),AND(LEN(${cellRef})=18,ISNUMBER(--LEFT(${cellRef},17)),OR(ISNUMBER(--RIGHT(${cellRef},1)),UPPER(RIGHT(${cellRef},1))="X")))`
+  }
+}
+
 function materializeExcelDataValidation(
-  validation: DataValidation,
+  converted: ConvertedDataValidation,
   startAddr: string,
 ): DataValidation | null {
+  const { validation, deferredCustom } = converted
+  if (deferredCustom) {
+    const customFormula = deferredCustom.kind === 'text_content'
+      ? buildTextContentFormula(startAddr, deferredCustom.mode, deferredCustom.text)
+      : buildValidityFormula(startAddr, deferredCustom.mode)
+    return { ...validation, type: 'custom', formulae: [customFormula] }
+  }
   if (validation.type === 'date') {
     const formulae = validation.formulae ?? []
     const hasFormulaBound = formulae.some((item) => typeof item !== 'string' || !isLiteralDateBound(item))
@@ -705,10 +771,10 @@ function materializeExcelDataValidation(
   return { ...validation, formulae: [...validation.formulae] }
 }
 
-/** One Fortune dataVerification entry → an ExcelJS DataValidation. */
+/** One Fortune dataVerification entry → an ExcelJS DataValidation (or deferred anchor-relative custom rule). */
 function toExcelDataValidation(
   entry: Record<string, unknown> | undefined,
-): DataValidation | null {
+): ConvertedDataValidation | null {
   if (!entry || typeof entry.type !== 'string') return null
   const value1 = String(entry.value1 ?? '')
   const value2 = String(entry.value2 ?? '')
@@ -721,7 +787,7 @@ function toExcelDataValidation(
     promptTitle: typeof entry.promptTitle === 'string' && entry.promptTitle.length > 0
       ? entry.promptTitle
       : undefined,
-    prompt: typeof entry.hintText === 'string' ? entry.hintText : undefined,
+    prompt: resolvePromptText(entry),
     errorTitle: typeof entry.errorTitle === 'string' && entry.errorTitle.length > 0
       ? entry.errorTitle
       : undefined,
@@ -737,55 +803,104 @@ function toExcelDataValidation(
     case 'dropdown': {
       if (!value1) return null
       const listFormula = typeof entry.listFormula === 'boolean' ? entry.listFormula : undefined
-      return { ...base, type: 'list', formulae: [dropdownListFormula(value1, listFormula)] }
+      return {
+        validation: { ...base, type: 'list', formulae: [dropdownListFormula(value1, listFormula)] },
+      }
+    }
+    case 'checkbox': {
+      const checkedVal = value1.length > 0 ? value1 : 'TRUE'
+      const uncheckedVal = value2.length > 0 ? value2 : 'FALSE'
+      return {
+        validation: {
+          ...base,
+          type: 'list',
+          formulae: [escapeExcelStringLiteral(`${checkedVal},${uncheckedVal}`)],
+        },
+      }
     }
     case 'number_integer':
       return {
-        ...base,
-        type: 'whole',
-        operator,
-        formulae: buildNumericDvFormulae(operator, value1, value2),
+        validation: {
+          ...base,
+          type: 'whole',
+          operator,
+          formulae: buildNumericDvFormulae(operator, value1, value2),
+        },
       }
     case 'number':
     case 'number_decimal':
       return {
-        ...base,
-        type: 'decimal',
-        operator,
-        formulae: buildNumericDvFormulae(operator, value1, value2),
+        validation: {
+          ...base,
+          type: 'decimal',
+          operator,
+          formulae: buildNumericDvFormulae(operator, value1, value2),
+        },
       }
+    case 'text_content': {
+      if (!value1) {
+        return null
+      }
+      const mode = String(entry.type2)
+      if (mode !== 'include' && mode !== 'exclude' && mode !== 'equal') {
+        return null
+      }
+      return {
+        validation: { ...base, type: 'custom', formulae: [] },
+        deferredCustom: { kind: 'text_content', mode, text: value1 },
+      }
+    }
     case 'text_length':
       return {
-        ...base,
-        type: 'textLength',
-        operator,
-        formulae: buildNumericDvFormulae(operator, value1, value2),
+        validation: {
+          ...base,
+          type: 'textLength',
+          operator,
+          formulae: buildNumericDvFormulae(operator, value1, value2),
+        },
       }
     case 'date':
       return {
-        ...base,
-        type: 'date',
-        operator,
-        formulae: buildNumericDvFormulae(operator, value1, value2),
+        validation: {
+          ...base,
+          type: 'date',
+          operator,
+          formulae: buildNumericDvFormulae(operator, value1, value2),
+        },
       }
     case 'time':
       return {
-        ...base,
-        type: 'time' as DataValidation['type'],
-        operator,
-        formulae: buildNumericDvFormulae(operator, value1, value2),
+        validation: {
+          ...base,
+          type: 'time' as DataValidation['type'],
+          operator,
+          formulae: buildNumericDvFormulae(operator, value1, value2),
+        },
       }
+    case 'validity': {
+      const mode = String(entry.type2)
+      if (mode !== 'phoneNumber' && mode !== 'identificationNumber') {
+        return null
+      }
+      return {
+        validation: { ...base, type: 'custom', formulae: [] },
+        deferredCustom: { kind: 'validity', mode },
+      }
+    }
     case 'custom': {
       const formula = value1.replace(/^=/, '').trim()
       if (!formula) return null
-      return { ...base, type: 'custom', formulae: [formula] }
+      return {
+        validation: { ...base, type: 'custom', formulae: [formula] },
+      }
     }
     default:
       return null
   }
 }
 
-function validationSignature(validation: DataValidation): string {
+function validationSignature(converted: ConvertedDataValidation): string {
+  const { validation, deferredCustom } = converted
   return JSON.stringify([
     validation.type,
     validation.operator ?? '',
@@ -798,6 +913,7 @@ function validationSignature(validation: DataValidation): string {
     validation.error ?? '',
     validation.errorStyle ?? '',
     validation.formulae ?? [],
+    deferredCustom ?? null,
   ])
 }
 
@@ -868,8 +984,8 @@ export function applyFortuneDataValidations(
     dataValidations: { add(address: string, validation: DataValidation): void }
   }).dataValidations
 
-  const entryCache = new Map<object, { signature: string; validation: DataValidation } | null>()
-  const groups = new Map<string, { validation: DataValidation; rows: Map<number, number[]> }>()
+  const entryCache = new Map<object, { signature: string; converted: ConvertedDataValidation } | null>()
+  const groups = new Map<string, { converted: ConvertedDataValidation; rows: Map<number, number[]> }>()
 
   for (const key in dataVerification) {
     if (!Object.prototype.hasOwnProperty.call(dataVerification, key)) continue
@@ -882,20 +998,20 @@ export function applyFortuneDataValidations(
     const entry = dataVerification[key] as Record<string, unknown> | undefined
     if (!entry || typeof entry !== 'object') continue
 
-    let converted = entryCache.get(entry)
-    if (converted === undefined) {
-      const validation = toExcelDataValidation(entry)
-      converted = validation
-        ? { signature: validationSignature(validation), validation }
+    let cached = entryCache.get(entry)
+    if (cached === undefined) {
+      const converted = toExcelDataValidation(entry)
+      cached = converted
+        ? { signature: validationSignature(converted), converted }
         : null
-      entryCache.set(entry, converted)
+      entryCache.set(entry, cached)
     }
-    if (!converted) continue
+    if (!cached) continue
 
-    let group = groups.get(converted.signature)
+    let group = groups.get(cached.signature)
     if (!group) {
-      group = { validation: converted.validation, rows: new Map<number, number[]>() }
-      groups.set(converted.signature, group)
+      group = { converted: cached.converted, rows: new Map<number, number[]>() }
+      groups.set(cached.signature, group)
     }
     let cols = group.rows.get(r)
     if (!cols) {
@@ -906,14 +1022,14 @@ export function applyFortuneDataValidations(
     }
   }
 
-  for (const { validation, rows } of groups.values()) {
+  for (const { converted, rows } of groups.values()) {
     const rectangles = coalesceRowCellsToRectangles(rows)
     for (const rect of rectangles) {
       const startAddr = `${indexToColumnLetters(rect.c1)}${rect.r1 + 1}`
       const address = rect.r1 === rect.r2 && rect.c1 === rect.c2
         ? startAddr
         : `${startAddr}:${indexToColumnLetters(rect.c2)}${rect.r2 + 1}`
-      const materialized = materializeExcelDataValidation(validation, startAddr)
+      const materialized = materializeExcelDataValidation(converted, startAddr)
       if (materialized) {
         validations.add(address, materialized)
       }
