@@ -624,3 +624,103 @@ test('Ctrl+K expands overflow menu and persists hyperlink at 760x800 narrow view
     reopenedHref.some((entry) => entry.href === targetUrl && entry.text.includes('AlignmentTargetParagraph')),
   ).toBe(true)
 })
+
+test('LinkInput text input submits hyperlink on Enter and persists custom display text in OOXML', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  await installWordShortcutsMock(page, { persistAcrossReload: true })
+  await page.setViewportSize({ width: 1366, height: 900 })
+  await page.goto('/')
+  await page.locator('.superdoc-toolbar').waitFor({ timeout: 30_000 })
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(600)
+
+  // Select body text and open the hyperlink popover via Ctrl+K.
+  await clickLineContaining(page, 'AlignmentTargetParagraph')
+  await page.keyboard.press('Home')
+  await page.keyboard.press('Shift+End')
+  await page.waitForTimeout(100)
+  await page.keyboard.press('Control+k')
+
+  const linkPopover = page.locator('.link-input-ctn')
+  await expect(linkPopover).toBeVisible({ timeout: 5_000 })
+  const textInput = linkPopover.locator('input[name="text"]')
+  const urlInput = linkPopover.locator('input[name="link"]')
+  await expect(textInput).toBeVisible()
+  await expect(urlInput).toBeVisible()
+
+  // Edge case: pressing Enter in input[name="text"] with an invalid URL must trigger validation
+  // rather than closing the popover.
+  await urlInput.fill('javascript:alert(1)')
+  await textInput.fill('InvalidLinkShouldNotSubmit')
+  await textInput.focus()
+  await page.keyboard.press('Enter')
+  await expect(linkPopover).toBeVisible()
+  await expect(urlInput).toHaveClass(/sd-error/)
+
+  // Fill a valid URL and custom display text, then press Enter while focused in input[name="text"].
+  const targetUrl = 'https://example.com/text-enter-submit'
+  const customDisplayText = 'CustomEnterSubmittedLink'
+  await urlInput.fill(targetUrl)
+  await textInput.fill(customDisplayText)
+  await textInput.focus()
+
+  if (process.env.WAE_WORD_SHORTCUTS_SCREENSHOT_DIR) {
+    await page.screenshot({
+      path: `${process.env.WAE_WORD_SHORTCUTS_SCREENSHOT_DIR}/word-link-input-text-before-enter.png`,
+    })
+  }
+
+  await page.keyboard.press('Enter')
+  await expect(linkPopover).toBeHidden({ timeout: 5_000 })
+  await page.waitForTimeout(200)
+
+  if (process.env.WAE_WORD_SHORTCUTS_SCREENSHOT_DIR) {
+    await page.screenshot({
+      path: `${process.env.WAE_WORD_SHORTCUTS_SCREENSHOT_DIR}/word-link-input-text-after-enter.png`,
+    })
+  }
+
+  // Save the document (Ctrl+Shift+S) and inspect the exported OOXML.
+  await page.keyboard.press('Control+Shift+S')
+  await expect.poll(async () => {
+    return page.evaluate(() => {
+      const mock = (window as unknown as {
+        __WORD_SHORTCUT_MOCK__?: { getSelectSaveFileCalls: () => number; getSavedWrites: () => Array<{ bytes: number[] }> }
+      }).__WORD_SHORTCUT_MOCK__
+      return {
+        selectCalls: mock?.getSelectSaveFileCalls() ?? 0,
+        writes: mock?.getSavedWrites().length ?? 0,
+      }
+    })
+  }, { timeout: 15_000 }).toEqual({ selectCalls: 1, writes: 1 })
+
+  const exportedBytes = await page.evaluate(() => {
+    const mock = (window as unknown as {
+      __WORD_SHORTCUT_MOCK__?: { getSavedWrites: () => Array<{ bytes: number[] }> }
+    }).__WORD_SHORTCUT_MOCK__
+    return mock?.getSavedWrites().at(-1)?.bytes ?? []
+  })
+  expect(exportedBytes.length).toBeGreaterThan(500)
+
+  const exportedZip = await JSZip.loadAsync(Uint8Array.from(exportedBytes))
+  const docXml = await exportedZip.file('word/document.xml')?.async('string')
+  const relsXml = await exportedZip.file('word/_rels/document.xml.rels')?.async('string')
+  expect(docXml).toBeTruthy()
+  expect(relsXml).toBeTruthy()
+  expect(docXml).toMatch(/<w:hyperlink\b/)
+  expect(docXml).toContain(customDisplayText)
+  expect(relsXml).toContain(targetUrl)
+
+  // Reopen the saved document via reload and confirm the hyperlink and custom text persisted.
+  await page.reload()
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await page.waitForTimeout(600)
+  const reopenedHref = await page.evaluate(() => {
+    const anchors = Array.from(document.querySelectorAll<HTMLAnchorElement>('.ProseMirror a[href]'))
+    return anchors.map((a) => ({ href: a.getAttribute('href'), text: a.textContent ?? '' }))
+  })
+  expect(
+    reopenedHref.some((entry) => entry.href === targetUrl && entry.text.includes(customDisplayText)),
+  ).toBe(true)
+})
+

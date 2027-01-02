@@ -8961,7 +8961,7 @@ index f75de18..8e58db5 100644
  					if (exported) return exported;
  				} catch (error) {
 diff --git a/node_modules/superdoc/dist/chunks/src-CcBJnYZd.es.js b/node_modules/superdoc/dist/chunks/src-CcBJnYZd.es.js
-index 8784efb..f09ee00 100644
+index 8784efb..1a85298 100644
 --- a/node_modules/superdoc/dist/chunks/src-CcBJnYZd.es.js
 +++ b/node_modules/superdoc/dist/chunks/src-CcBJnYZd.es.js
 @@ -1,4 +1,5 @@
@@ -9409,6 +9409,15 @@ index 8784efb..f09ee00 100644
  		PassthroughInline,
  		PassthroughBlock,
  		Diffing
+@@ -52024,7 +52254,7 @@ var LinkInput_default = /* @__PURE__ */ __plugin_vue_export_helper_default({
+ 					placeholder: "Text",
+ 					"onUpdate:modelValue": _cache[0] || (_cache[0] = ($event) => text.value = $event),
+ 					readonly: isViewingMode.value,
+-					onKeydown: _cache[1] || (_cache[1] = withKeys(withModifiers(($event) => !isViewingMode.value && handleSubmit, ["stop", "prevent"]), ["enter"]))
++					onKeydown: _cache[1] || (_cache[1] = withKeys(withModifiers(($event) => !isViewingMode.value && handleSubmit(), ["stop", "prevent"]), ["enter"]))
+ 				}, null, 40, _hoisted_7$3), [[vModelText, text.value]])]),
+ 				createElementVNode("div", _hoisted_8$1, [
+ 					createElementVNode("div", {
 @@ -52606,76 +52836,46 @@ function composeToolbarFontOptions(documentOptions, configFonts, activation = BA
  	return merged.sort(compareToolbarFontOptions);
  }
@@ -17567,7 +17576,7 @@ index 8784efb..f09ee00 100644
  export { map as $, getStarterExtensions as A, getFileObject as B, caret_down_solid_default as C, comment_solid_default as D, check_solid_default as E, createOrUpdateTrackedChangeComment as F, isNode as G, createUint8ArrayFromArrayBuffer as H, SectionHelpers as I, varStorage as J, offChange as K, seedEditorStateToYDoc as L, fieldAnnotationHelpers_exports as M, AnnotatorHelpers as N, AIWriter_default as O, CommentsPluginKey as P, removeAwarenessStates as Q, onCollaborationProviderSynced as R, Toolbar_default as S, xmark_solid_default as T, fromBase64 as U, comments_module_events as V, toBase64 as W, applyAwarenessUpdate as X, Awareness as Y, encodeAwarenessUpdate as Z, makeTrackedChangeAnchorKey as _, isMarkType as _t, SuperEditor_default as a, readVarUint as at, BLANK_DOCX_BASE64 as b, Editor as c, length as ct, getTrackedChangeIndex as d, writeVarUint8Array as dt, ObservableV2 as et, COMMENT_ANCHOR_KEY_PREFIX as f, create$2 as ft, makeCommentAnchorKey as g, defineNode as gt, isTrackedChangeAnchorKey as h, defineMark as ht, SuperInput_default as i, readVarString as it, trackChangesHelpers_exports as j, getRichTextExtensions as k, initPartsRuntime as l, toUint8Array as lt, isCommentAnchorKey as m, pow as mt, SlashMenu as n, getUnixTime as nt, ContextMenu_default as o, readVarUint8Array as ot, TRACKED_CHANGE_ANCHOR_KEY_PREFIX as p, min$1 as pt, onChange as q, encodeCollaborationCursorFromSelectionTarget as r, createDecoder as rt, PresentationEditor as s, createEncoder as st, Extensions as t, setIfUndefined as tt, getDocumentApiAdapters as u, writeVarUint as ut, parseTrackedChangeAnchorKey as v, assertNodeType as vt, ellipsis_vertical_solid_default as w, SuperToolbar as x, syncCommentEntitiesFromCollaboration as y, isNodeType as yt, v_click_outside_default as z };
 +export { buildSelectionClipboardHtml };
 diff --git a/node_modules/superdoc/dist/chunks/src-VzGe-_l_.cjs b/node_modules/superdoc/dist/chunks/src-VzGe-_l_.cjs
-index 9fb9d99..884dd18 100644
+index 9fb9d99..12adc97 100644
 --- a/node_modules/superdoc/dist/chunks/src-VzGe-_l_.cjs
 +++ b/node_modules/superdoc/dist/chunks/src-VzGe-_l_.cjs
 @@ -8949,8 +8949,8 @@ const FontSize = require_create_headless_toolbar.Extension.create({
@@ -18009,6 +18018,15 @@ index 9fb9d99..884dd18 100644
  		PassthroughInline,
  		PassthroughBlock,
  		Diffing
+@@ -52073,7 +52302,7 @@ var _sfc_main$24 = {
+ 					placeholder: "Text",
+ 					"onUpdate:modelValue": _cache[0] || (_cache[0] = ($event) => text.value = $event),
+ 					readonly: isViewingMode.value,
+-					onKeydown: _cache[1] || (_cache[1] = (0, vue.withKeys)((0, vue.withModifiers)(($event) => !isViewingMode.value && handleSubmit, ["stop", "prevent"]), ["enter"]))
++					onKeydown: _cache[1] || (_cache[1] = (0, vue.withKeys)((0, vue.withModifiers)(($event) => !isViewingMode.value && handleSubmit(), ["stop", "prevent"]), ["enter"]))
+ 				}, null, 40, _hoisted_7$3), [[vue.vModelText, text.value]])]),
+ 				(0, vue.createElementVNode)("div", _hoisted_8$1, [
+ 					(0, vue.createElementVNode)("div", {
 @@ -52661,76 +52890,46 @@ function composeToolbarFontOptions(documentOptions, configFonts, activation = re
  	return merged.sort(compareToolbarFontOptions);
  }
