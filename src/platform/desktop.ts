@@ -24,6 +24,7 @@ import type {
   PreparedWordDocument,
   ProcessApi,
   ProvidersApi,
+  SaveBaseline,
   SaveDocumentOptions,
   SaveDocumentResult,
   SystemFontFace,
@@ -581,6 +582,22 @@ function extractHistoryWarning(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined
 }
 
+function extractSavedBaseline(value: unknown): SaveBaseline | undefined {
+  if (!isRecord(value) || !isRecord(value.savedBaseline)) return undefined
+  const { modifiedAtMs, size } = value.savedBaseline
+  if (
+    typeof modifiedAtMs !== 'number'
+    || !Number.isFinite(modifiedAtMs)
+    || modifiedAtMs < 0
+    || typeof size !== 'number'
+    || !Number.isFinite(size)
+    || size < 0
+  ) {
+    return undefined
+  }
+  return { modifiedAtMs, size }
+}
+
 const DOCUMENT_EXTERNAL_CHANGE_EVENT = 'document:external-change'
 
 function isDocumentExternalChangePayload(value: unknown): value is DocumentExternalChangePayload {
@@ -637,8 +654,12 @@ async function saveBinary(
   }
   const success = isRecord(value) && typeof value.success === 'boolean' ? value.success : true
   const historyWarning = extractHistoryWarning(value)
+  const savedBaseline = extractSavedBaseline(value)
   reportSaveHistoryWarning(historyWarning ?? null)
-  return historyWarning ? { success, historyWarning } : { success }
+  const result: SaveDocumentResult = { success }
+  if (historyWarning) result.historyWarning = historyWarning
+  if (savedBaseline) result.savedBaseline = savedBaseline
+  return result
 }
 
 function pngDataUrlBytes(dataUrl: string): Uint8Array {
@@ -735,13 +756,17 @@ const documents: DocumentsApi = {
         forceOverwrite,
       },
     )
-    // Backend resolves to `{ success: true, historyWarning?: string }` (commands/documents.rs).
+    // Backend resolves to `{ success: true, historyWarning?: string, savedBaseline?: SaveBaseline }` (commands/documents.rs).
     if (!isRecord(value) || typeof value.success !== 'boolean') {
       throw new AppError({ code: 'invalid-response', message: 'documents.saveText returned invalid data', details: value })
     }
     const historyWarning = extractHistoryWarning(value)
+    const savedBaseline = extractSavedBaseline(value)
     reportSaveHistoryWarning(historyWarning ?? null)
-    return historyWarning ? { success: value.success, historyWarning } : { success: value.success }
+    const result: SaveDocumentResult = { success: value.success }
+    if (historyWarning) result.historyWarning = historyWarning
+    if (savedBaseline) result.savedBaseline = savedBaseline
+    return result
   },
   async listFonts(language) {
     const value = await invokeDesktop<unknown>(

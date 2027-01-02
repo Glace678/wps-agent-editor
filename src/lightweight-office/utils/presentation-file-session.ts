@@ -2,10 +2,11 @@ import { PPT_HISTORY_BUDGETS, resolveCacheBudget } from '@/lib/memory-tier'
 import type { FileStatInfo } from '@/types/generated/FileStatInfo'
 import type { PresentationEditOperation, PresentationEditRequest, PresentationEditResult } from '@/types/presentation'
 import { copyBinaryData, resolvePresentationSavePath } from './presentation-viewer-constants'
-import type { SaveDocumentOptions } from '@/types/desktop-api'
+import type { SaveDocumentOptions, SaveDocumentResult } from '@/types/desktop-api'
 import { isSamePath } from '@/lib/path'
 import {
   checkSaveConflict,
+  fromSaveBaseline,
   isFileConflictError,
   readFileBaselineStat,
   resolveFileConflictChoice,
@@ -254,7 +255,11 @@ export class PresentationFileSession {
 
   save(
     selectTarget: (suggestedPath: string) => Promise<string | null>,
-    write: (path: string, buffer: ArrayBuffer, options?: SaveDocumentOptions) => Promise<void>,
+    write: (
+      path: string,
+      buffer: ArrayBuffer,
+      options?: SaveDocumentOptions,
+    ) => Promise<SaveDocumentResult | void>,
     saved: (path: string) => void,
     options?: PresentationSaveOptions,
   ): Promise<string | null> {
@@ -301,8 +306,9 @@ export class PresentationFileSession {
       const expectedBaseline = !forceSaveAs && !isUnpromotedLegacy && isSamePath(path, this.target)
         ? toSaveBaseline(this.baselineStat)
         : undefined
+      let saveResult: SaveDocumentResult | void
       try {
-        await write(path, buffer, expectedBaseline ? { expectedBaseline } : undefined)
+        saveResult = await write(path, buffer, expectedBaseline ? { expectedBaseline } : undefined)
       } catch (error) {
         if (!isFileConflictError(error) || forceSaveAs || isUnpromotedLegacy) {
           throw error
@@ -317,7 +323,7 @@ export class PresentationFileSession {
           return null
         }
         if (choice === 'overwrite') {
-          await write(path, buffer, { forceOverwrite: true })
+          saveResult = await write(path, buffer, { forceOverwrite: true })
         } else if (choice === 'reload') {
           if (!options?.reload) {
             return null
@@ -339,7 +345,7 @@ export class PresentationFileSession {
             return null
           }
           path = selected
-          await write(path, buffer)
+          saveResult = await write(path, buffer)
         } else {
           return null
         }
@@ -350,7 +356,10 @@ export class PresentationFileSession {
       if (this.history.length > 0) {
         this.savedCursor = this.cursor
       }
-      if (options?.stat) {
+      const savedBaseline = fromSaveBaseline(saveResult?.savedBaseline)
+      if (savedBaseline) {
+        this.baselineStat = savedBaseline
+      } else if (options?.stat) {
         const nextBaseline = await readFileBaselineStat(path, options.stat)
         if (!current()) return null
         this.baselineStat = nextBaseline

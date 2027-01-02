@@ -230,6 +230,7 @@ export interface DocumentExternalChangePayload {
 export interface SaveDocumentResult {
   success: boolean
   historyWarning?: string
+  savedBaseline?: SaveBaseline
 }
 
 export interface DocumentsApi {

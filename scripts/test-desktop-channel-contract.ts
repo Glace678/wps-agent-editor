@@ -1153,6 +1153,12 @@ async function testSaveHistoryWarningContract(): Promise<void> {
             historyWarning: 'Local version history could not be saved: Permission denied',
           } as T
         }
+        if (textSaveCount === 3) {
+          return {
+            success: true,
+            savedBaseline: { modifiedAtMs: 1700000001234, size: 42 },
+          } as T
+        }
         return { success: true } as T
       }
       if (command === 'documents_save_binary') {
@@ -1161,6 +1167,12 @@ async function testSaveHistoryWarningContract(): Promise<void> {
           return {
             success: true,
             historyWarning: 'Local version history index was recovered: invalid json',
+          } as T
+        }
+        if (binarySaveCount === 3) {
+          return {
+            success: true,
+            savedBaseline: { modifiedAtMs: 1700000005678, size: 128 },
           } as T
         }
         return null as T
@@ -1198,6 +1210,18 @@ async function testSaveHistoryWarningContract(): Promise<void> {
   const legacyNullBinary = await desktopApi.documents.saveBinary('/mock/warning-doc.txt', new Uint8Array([4, 5, 6]))
   assert.deepEqual(legacyNullBinary, { success: true })
   assert.equal(useEditorStore.getState().saveWarning, null)
+
+  const textWithBaseline = await desktopApi.documents.saveText('/mock/warning-doc.txt', 'hello 3', 'utf-8')
+  assert.deepEqual(textWithBaseline, {
+    success: true,
+    savedBaseline: { modifiedAtMs: 1700000001234, size: 42 },
+  })
+
+  const binaryWithBaseline = await desktopApi.documents.saveBinary('/mock/warning-doc.txt', new Uint8Array([7, 8, 9]))
+  assert.deepEqual(binaryWithBaseline, {
+    success: true,
+    savedBaseline: { modifiedAtMs: 1700000005678, size: 128 },
+  })
 }
 
 async function testSelectSaveFileFilterContract(): Promise<void> {

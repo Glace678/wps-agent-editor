@@ -28,6 +28,7 @@ import { clampCodeFontSize, CODE_FONT_SIZE_DEFAULT, DEBUGGER_EXTENSIONS, decodeS
 import { invalidatePreparedFileCache, readFileBytes } from '../utils/file-io'
 import {
   checkSaveConflict,
+  fromSaveBaseline,
   isFileConflictError,
   readFileBaselineStat,
   resolveFileConflictChoice,
@@ -285,8 +286,9 @@ export function CodeEditor({
         const expectedBaseline = isSamePath(writePath, targetPath)
           ? toSaveBaseline(baselineStatRef.current)
           : undefined
+        let saveResult: import('@/types/desktop-api').SaveDocumentResult | undefined
         try {
-          await desktopApi.documents.saveText(
+          saveResult = await desktopApi.documents.saveText(
             writePath,
             savedValue,
             'utf-8',
@@ -306,7 +308,7 @@ export function CodeEditor({
             return
           }
           if (choice === 'overwrite') {
-            await desktopApi.documents.saveText(writePath, savedValue, 'utf-8', { forceOverwrite: true })
+            saveResult = await desktopApi.documents.saveText(writePath, savedValue, 'utf-8', { forceOverwrite: true })
           } else if (choice === 'reload') {
             await reloadCodeFromDisk()
             return
@@ -318,14 +320,15 @@ export function CodeEditor({
               throw new Error(t('errors.cancelled'))
             }
             writePath = selected
-            await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
+            saveResult = await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
           } else {
             cancelledSaveAs = true
             throw new Error(t('errors.cancelled'))
           }
         }
         invalidatePreparedFileCache(writePath)
-        const nextBaseline = await readFileBaselineStat(writePath, (path) => desktopApi.files.stat(path))
+        const nextBaseline = fromSaveBaseline(saveResult?.savedBaseline)
+          ?? await readFileBaselineStat(writePath, (path) => desktopApi.files.stat(path))
 
         // Only report success if we are still mounted on the same file and no
         // newer edits arrived while the disk write was in flight.
@@ -386,9 +389,10 @@ export function CodeEditor({
         const writePath = selected
         const savedValue = model.getValue()
         const savedVersionId = readMonacoAlternativeVersionId(model)
-        await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
+        const saveResult = await desktopApi.documents.saveText(writePath, savedValue, 'utf-8')
         invalidatePreparedFileCache(writePath)
-        const nextBaseline = await readFileBaselineStat(writePath, (path) => desktopApi.files.stat(path))
+        const nextBaseline = fromSaveBaseline(saveResult?.savedBaseline)
+          ?? await readFileBaselineStat(writePath, (path) => desktopApi.files.stat(path))
 
         const isDifferentPath = !isSamePath(writePath, requestedPath)
         if (unmountedRef.current || !isSamePath(filePathRef.current, requestedPath)) {

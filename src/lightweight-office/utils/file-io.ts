@@ -662,10 +662,11 @@ export async function saveFileBuffer(
   filePath: string,
   data: ArrayBuffer | Uint8Array,
   options?: import('@/types/desktop-api').SaveDocumentOptions,
-): Promise<void> {
+): Promise<import('@/types/desktop-api').SaveDocumentResult> {
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data)
-  await desktopApi.documents.saveBinary(filePath, bytes, options)
+  const result = await desktopApi.documents.saveBinary(filePath, bytes, options)
   invalidatePreparedFileCache(filePath)
+  return result
 }
 
 /** 从完整路径安全提取扩展名（不含点、小写）；逻辑单一出处在 @/lib/path。extensionOf 对无扩展名/隐藏文件返回 ''。 */

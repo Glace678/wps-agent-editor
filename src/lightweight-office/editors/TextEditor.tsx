@@ -15,6 +15,7 @@ import { documentBridge } from '../agent/document-bridge'
 import { invalidatePreparedFileCache, readFileBuffer } from '../utils/file-io'
 import {
   checkSaveConflict,
+  fromSaveBaseline,
   isFileConflictError,
   readFileBaselineStat,
   resolveFileConflictChoice,
@@ -647,8 +648,9 @@ export function TextEditor({
         const expectedBaseline = !needsSaveAs && requested.path && isSamePath(target, requested.path)
           ? toSaveBaseline(requested.baselineStat)
           : undefined
+        let saveResult: import('@/types/desktop-api').SaveDocumentResult | undefined
         try {
-          await desktopApi.documents.saveText(
+          saveResult = await desktopApi.documents.saveText(
             target,
             encodedText,
             targetEncoding,
@@ -669,7 +671,7 @@ export function TextEditor({
             return false
           }
           if (choice === 'overwrite') {
-            await desktopApi.documents.saveText(target, encodedText, targetEncoding, { forceOverwrite: true })
+            saveResult = await desktopApi.documents.saveText(target, encodedText, targetEncoding, { forceOverwrite: true })
           } else if (choice === 'reload') {
             return reloadTabFromDisk(target)
           } else if (choice === 'save-as') {
@@ -681,13 +683,14 @@ export function TextEditor({
               return false
             }
             target = selected
-            await desktopApi.documents.saveText(target, encodedText, targetEncoding)
+            saveResult = await desktopApi.documents.saveText(target, encodedText, targetEncoding)
           } else {
             return false
           }
         }
         invalidatePreparedFileCache(target)
-        const nextBaseline = await readFileBaselineStat(target, (path) => desktopApi.files.stat(path))
+        const nextBaseline = fromSaveBaseline(saveResult?.savedBaseline)
+          ?? await readFileBaselineStat(target, (path) => desktopApi.files.stat(path))
 
         const latest = tabsRef.current.find((tab) => tab.id === tabId)
         if (!latest || latest.path !== requested.path) return false
