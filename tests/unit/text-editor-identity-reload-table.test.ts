@@ -113,7 +113,7 @@ async function main() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wae-text-bridge-'))
   const env = createDomEnv()
 
-  const { desktopApi } = await import('../../src/platform/index.ts')
+  const { AppError, desktopApi } = await import('../../src/platform/index.ts')
   const { documentBridge } = await import('../../src/lightweight-office/agent/document-bridge.ts')
   const { invalidatePreparedFileCache } = await import('../../src/lightweight-office/utils/file-io.ts')
   const { act, createElement } = await import('react')
@@ -136,7 +136,26 @@ async function main() {
   desktopApi.files.open = async (p: string) => ({ path: p, grantId: 'tmp', recent: [] })
   desktopApi.files.getRecent = async () => []
   desktopApi.documents.readFile = async (p: string) => new Uint8Array(fs.readFileSync(p))
-  desktopApi.documents.saveText = async (p: string, content: string) => {
+  desktopApi.documents.saveText = async (
+    p: string,
+    content: string,
+    _encoding?: string,
+    options?: { expectedBaseline?: { modifiedAtMs: number; size: number } | null; forceOverwrite?: boolean },
+  ) => {
+    if (!options?.forceOverwrite && options?.expectedBaseline) {
+      const current = statRealFile(p)
+      if (
+        !current.exists
+        || current.size !== options.expectedBaseline.size
+        || current.modifiedAt !== options.expectedBaseline.modifiedAtMs
+      ) {
+        throw new AppError({
+          code: 'file-conflict',
+          message: 'File was modified externally since it was loaded',
+          details: { modifiedAt: current.modifiedAt, size: current.size, exists: current.exists },
+        })
+      }
+    }
     fs.writeFileSync(p, content, 'utf8')
     return { success: true }
   }

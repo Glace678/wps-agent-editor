@@ -642,25 +642,30 @@ async function presentationWritesUseOneOrderedDocumentGeneration() {
   f.close()
 }
 async function pdfConflictAndCopyStayInTheirOriginalDocument() {
-  let current = true, released, confirms = 0, chooses = 0
-  const file = { size: 32, modifiedAt: 12 }
-  const options = { path: 'a.pdf', baseline: file, signed: false, current: () => current,
-    stat: () => new Promise(done => { released = done }), warnSigned: () => {},
-    confirmReload: () => { confirms++; return true }, chooseCopy: async () => { chooses++; return 'copy.pdf' } }
-  const stale = resolvePdfSaveTarget(options)
-  current = false; released({size:33,modifiedAt:13})
-  assert.deepEqual(await stale, {action:'stale'})
-  assert.equal(confirms,0); assert.equal(chooses,0)
+  let current = true, chooses = 0
+  const options = {
+    path: 'a.pdf',
+    signed: false,
+    current: () => current,
+    warnSigned: () => {},
+    chooseCopy: async () => { chooses++; return 'copy.pdf' },
+  }
+  current = false
+  assert.deepEqual(await resolvePdfSaveTarget(options), { action: 'stale' })
+  assert.equal(chooses, 0)
   current = true
-  const direct=resolvePdfSaveTarget(options);released(file);assert.deepEqual(await direct,{action:'write',path:'a.pdf'})
-  const reload=resolvePdfSaveTarget(options);released({...file,size:50});assert.deepEqual(await reload,{action:'reload'})
+  assert.deepEqual(await resolvePdfSaveTarget(options), { action: 'write', path: 'a.pdf' })
   let releasePicker, pickerStarted
   const pickerReady = new Promise(r => { pickerStarted = r })
-  const lateDialog=resolvePdfSaveTarget({...options,signed:true,chooseCopy:()=>{pickerStarted();return new Promise(r=>{releasePicker=r})}})
-  await pickerReady; current=false; releasePicker('outdated.pdf'); assert.deepEqual(await lateDialog,{action:'stale'})
-  current=true
-  assert.deepEqual(await resolvePdfSaveTarget({...options,signed:true}), {action:'write',path:'copy.pdf'})
-  assert.deepEqual(await resolvePdfSaveTarget({...options,signed:true,chooseCopy:async()=>null}), {action:'cancelled'})
+  const lateDialog = resolvePdfSaveTarget({
+    ...options,
+    signed: true,
+    chooseCopy: () => { pickerStarted(); return new Promise(r => { releasePicker = r }) },
+  })
+  await pickerReady; current = false; releasePicker('outdated.pdf'); assert.deepEqual(await lateDialog, { action: 'stale' })
+  current = true
+  assert.deepEqual(await resolvePdfSaveTarget({ ...options, signed: true }), { action: 'write', path: 'copy.pdf' })
+  assert.deepEqual(await resolvePdfSaveTarget({ ...options, signed: true, chooseCopy: async () => null }), { action: 'cancelled' })
 }
 function repeatedSlidePreparationKeepsClickProgress() {
   const dom = new JSDOM('<style>.presentation-animation-target--entrance{animation-duration:360ms}.presentation-animation-target--exit{animation-duration:.32s}</style><main><div></div></main>')
