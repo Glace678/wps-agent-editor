@@ -780,11 +780,20 @@ check(
     && formulajsLookupSrc.includes('utils.excelWildcardToRegExp(needle)'),
   '@formulajs/formulajs patch markers missing from lib/lookup-reference.js',
 )
+const formulajsInfoSrc = existsSync(path.join(formulajsLib, 'information.js'))
+  ? readText(path.join(formulajsLib, 'information.js'))
+  : ''
+check(
+  formulajsInfoSrc.includes('return value === null || value === undefined;'),
+  '@formulajs/formulajs patch markers missing from lib/information.js',
+)
 const formulajsStatSrc = existsSync(path.join(formulajsLib, 'statistical.js'))
   ? readText(path.join(formulajsLib, 'statistical.js'))
   : ''
 check(
-  formulajsStatSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
+  formulajsStatSrc.includes('var matcher = utils.compileExcelCriteria(criteria);')
+    && formulajsStatSrc.includes('if (element !== undefined && element !== null)')
+    && !formulajsStatSrc.includes('flatArguments.length - exports.COUNTBLANK(flatArguments)'),
   '@formulajs/formulajs patch markers missing from lib/statistical.js',
 )
 
