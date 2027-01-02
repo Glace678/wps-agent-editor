@@ -789,7 +789,6 @@ impl ConversationStore {
             .map(|summary| (summary.id.clone(), Arc::clone(summary)))
             .collect::<HashMap<_, _>>();
         let mut any_changed = false;
-        let mut pending_summaries: Vec<ConversationSummary> = Vec::new();
 
         for source in sources {
             let metadata = match fs::metadata(&source.path) {
@@ -836,28 +835,12 @@ impl ConversationStore {
                         .iter()
                         .find(|summary| summary.id == record.summary.id)
                         .cloned();
-                    let pending_existing = pending_summaries
-                        .iter()
-                        .find(|summary| summary.id == record.summary.id)
-                        .cloned();
-                    let existed = existing_summary.is_some() || pending_existing.is_some();
+                    let existed = existing_summary.is_some();
                     if was_known && !existed {
                         result.skipped += 1;
                         continue;
                     }
-                    let pending_new_count = pending_summaries
-                        .iter()
-                        .filter(|pending| {
-                            pending.id != record.summary.id
-                                && !current_summaries
-                                    .iter()
-                                    .any(|existing| existing.id == pending.id)
-                        })
-                        .count();
-                    if !existed
-                        && current_summaries.len().saturating_add(pending_new_count)
-                            >= self.max_conversations
-                    {
+                    if !existed && current_summaries.len() >= self.max_conversations {
                         record_import_failure(
                             &mut result,
                             &source.path,
@@ -906,14 +889,10 @@ impl ConversationStore {
                     } else {
                         result.imported += 1;
                     }
-                    if let Some(slot) = pending_summaries
-                        .iter_mut()
-                        .find(|summary| summary.id == record.summary.id)
-                    {
-                        *slot = record.summary;
-                    } else {
-                        pending_summaries.push(record.summary);
-                    }
+                    let mut candidate: Vec<Arc<ConversationSummary>> =
+                        current_summaries.iter().cloned().collect();
+                    upsert_summary_into(&mut candidate, Arc::new(record.summary));
+                    let _old = std::mem::replace(&mut *self.summaries.write(), Arc::new(candidate));
                     self.write_epoch.fetch_add(1, Ordering::AcqRel);
                     any_changed = true;
                 }
@@ -925,18 +904,8 @@ impl ConversationStore {
         if any_changed {
             let _gate = self.write_gate.lock();
             let current = Arc::clone(&*self.summaries.read());
-            let mut next_summaries: Vec<Arc<ConversationSummary>> =
-                current.iter().cloned().collect();
-            for summary in pending_summaries {
-                if self.record_path(&summary.id).is_file() {
-                    upsert_summary_into(&mut next_summaries, Arc::new(summary));
-                }
-            }
-            let next = Arc::new(next_summaries);
-            let _old = std::mem::replace(&mut *self.summaries.write(), Arc::clone(&next));
-            self.write_epoch.fetch_add(1, Ordering::AcqRel);
             self.persist_index_best_effort(
-                next.as_slice(),
+                current.as_slice(),
                 &format!(
                     "import_codex (imported={}, updated={})",
                     result.imported, result.updated
@@ -1417,6 +1386,148 @@ mod concurrency_tests {
         assert_eq!(merged.messages.len(), 4);
         assert_eq!(merged.messages[2].content, "New upstream turn");
         assert_eq!(merged.messages[3].content, "Local continuation message");
+    }
+
+    #[test]
+    fn import_codex_does_not_clobber_interleaved_save_or_duplicate_on_reimport() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let sessions = home.join(".codex/sessions/2026/08/30");
+        fs::create_dir_all(&sessions).unwrap();
+
+        // Use an ID that sorts first so `import_codex` commits `target_id` before
+        // processing the remaining rollout files in the batch.
+        let target_id = "01a0508c-c581-73f1-80e2-000000000000";
+        let target_path = write_rollout_file(&sessions, target_id, 1);
+
+        let store = ConversationStore::with_codex_home(
+            temp.path().join("data"),
+            home.join(".codex"),
+            new_recovery_notices(),
+        )
+        .unwrap();
+
+        let initial = store.import_codex().unwrap();
+        assert_eq!(initial.imported, 1);
+        assert_eq!(
+            store.get(target_id).unwrap().summary.imported_message_count,
+            2
+        );
+
+        // Add extra rollout files to keep the batch busy after `target_id` is written.
+        for index in 1..=40 {
+            let id = format!("01a0508c-c581-73f1-80e2-{index:012}");
+            write_rollout_file(&sessions, &id, 40);
+        }
+
+        // Upstream appends 2 new messages (total 4 imported messages).
+        let mut updated_rollout = fs::read_to_string(&target_path).unwrap();
+        updated_rollout.push_str(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Upstream turn 3\"}}\n",
+        );
+        updated_rollout.push_str(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"Upstream reply 4\"}}\n",
+        );
+        fs::write(&target_path, &updated_rollout).unwrap();
+
+        let import_store = store.clone();
+        let import_handle = std::thread::spawn(move || import_store.import_codex().unwrap());
+
+        // Wait until `import_codex` has committed `target_id` (4 messages) while the
+        // rest of the batch is still running, then perform an interleaved `save()`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut imported_messages = loop {
+            if let Ok(record) = store.get(target_id) {
+                if record.messages.len() == 4 {
+                    break record.messages;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for import_codex to write updated target_id record"
+            );
+            std::thread::yield_now();
+        };
+        imported_messages.push(ConversationMessage {
+            role: ChatRole::User,
+            content: "Local continuation after import".into(),
+            attachments: None,
+            tool_calls: None,
+            timestamp: Some(1_700_000_001_000),
+            cache_usage: None,
+            provider_id: None,
+            model: None,
+        });
+
+        let saved = store
+            .save(ConversationSaveRequest {
+                id: target_id.into(),
+                title: Some("User Renamed Title".into()),
+                messages: imported_messages,
+            })
+            .unwrap();
+        assert_eq!(saved.summary.title, "User Renamed Title");
+        assert_eq!(saved.summary.message_count, 5);
+        assert_eq!(saved.summary.imported_message_count, 4);
+
+        let second = import_handle.join().unwrap();
+        assert_eq!(second.imported, 40);
+        assert_eq!(second.updated, 1);
+
+        // Both in-memory `list()` and on-disk `index.json` must retain the concurrent
+        // `save()` title, message_count == 5, and imported_message_count == 4.
+        let listed = store.list();
+        let listed_target = listed
+            .iter()
+            .find(|item| item.id == target_id)
+            .expect("target conversation should remain in list()");
+        assert_eq!(listed_target.title, "User Renamed Title");
+        assert_eq!(listed_target.message_count, 5);
+        assert_eq!(listed_target.imported_message_count, 4);
+
+        let index_bytes = fs::read(&*store.index_path).unwrap();
+        let parsed_index: ConversationIndex =
+            decode_versioned_json(&index_bytes, "conversation index").unwrap();
+        let indexed_target = parsed_index
+            .conversations
+            .iter()
+            .find(|item| item.id == target_id)
+            .expect("target conversation should remain in index.json");
+        assert_eq!(indexed_target.title, "User Renamed Title");
+        assert_eq!(indexed_target.message_count, 5);
+        assert_eq!(indexed_target.imported_message_count, 4);
+
+        let on_disk = store.get(target_id).unwrap();
+        assert_eq!(on_disk.summary.title, "User Renamed Title");
+        assert_eq!(on_disk.summary.message_count, 5);
+        assert_eq!(on_disk.summary.imported_message_count, 4);
+        assert_eq!(on_disk.messages.len(), 5);
+
+        // A subsequent upstream message + re-import must merge cleanly to 6 messages
+        // without duplicating the 3rd/4th previously imported messages.
+        updated_rollout.push_str(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Upstream turn 5\"}}\n",
+        );
+        fs::write(&target_path, &updated_rollout).unwrap();
+
+        let third = store.import_codex().unwrap();
+        assert_eq!(third.updated, 1);
+
+        let merged = store.get(target_id).unwrap();
+        assert_eq!(merged.summary.imported_message_count, 5);
+        assert_eq!(merged.summary.message_count, 6);
+        let contents: Vec<&str> = merged.messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec![
+                format!("Question {target_id}-0").as_str(),
+                format!("Answer {target_id}-0").as_str(),
+                "Upstream turn 3",
+                "Upstream reply 4",
+                "Upstream turn 5",
+                "Local continuation after import",
+            ]
+        );
     }
 
     #[test]
