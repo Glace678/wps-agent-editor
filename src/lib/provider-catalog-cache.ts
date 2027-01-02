@@ -71,6 +71,9 @@ export function getCachedProvider(providerId: string): ProviderDefinition | null
     return entry.provider
   }
   if (cachedCatalog && isFresh(cachedCatalogAt, now)) {
+    if ((providerLatestResolvedSeq.get(providerId) ?? 0) > cachedCatalogStartSeq) {
+      return null
+    }
     cachedCatalogLastAccessedAt = now
     const found = cachedCatalog.find((item) => item.id === providerId) ?? null
     if (found) {
@@ -178,6 +181,21 @@ export function loadProviderById(
           })
         } else {
           providerByIdCache.delete(providerId)
+          if (
+            cachedCatalog
+            && cachedCatalogStartSeq < requestSeq
+            && cachedCatalog.some((item) => item.id === providerId)
+          ) {
+            const nextCatalog = cachedCatalog.filter((item) => item.id !== providerId)
+            if (nextCatalog.length > 0) {
+              cachedCatalog = nextCatalog
+            } else {
+              cachedCatalog = null
+              cachedCatalogAt = 0
+              cachedCatalogLastAccessedAt = 0
+              cachedCatalogStartSeq = 0
+            }
+          }
         }
       }
       return provider
