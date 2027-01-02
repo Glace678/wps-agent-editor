@@ -64,7 +64,7 @@ extern "system" {
     ) -> isize;
 }
 
-/// Opens an http(s) URL through the Windows shell directly, without routing it
+/// Opens an http(s)/mailto URL through the Windows shell directly, without routing it
 /// through `cmd.exe`. The URL is passed structurally as `lpFile` (never spliced
 /// into a command line), so shell metacharacters in the URL cannot be
 /// interpreted by a command interpreter. A return value greater than 32 is the
@@ -93,21 +93,209 @@ fn open_url_with_windows_shell(url: &str) -> AppResult<()> {
     Ok(())
 }
 
-#[tauri::command]
-pub async fn app_open_url(url: String) -> AppResult<SuccessResult> {
-    let parsed = url::Url::parse(&url).map_err(|error| {
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn contains_percent_encoded_control_char(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            if let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(bytes[i + 1]),
+                decode_hex_nibble(bytes[i + 2]),
+            ) {
+                let decoded = (hi << 4) | lo;
+                if decoded <= 0x1f || decoded == 0x7f {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_valid_mailto_email_address(recipient: &str) -> bool {
+    let Some((local, domain)) = recipient.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    let local_valid = local.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'.' | b'!'
+                    | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'='
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'{'
+                    | b'|'
+                    | b'}'
+                    | b'~'
+                    | b'-'
+            )
+    });
+    if !local_valid {
+        return false;
+    }
+    let mut label_count = 0usize;
+    for label in domain.split('.') {
+        label_count += 1;
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    label_count >= 2
+}
+
+fn validate_mailto_url(trimmed: &str, parsed: &url::Url) -> AppResult<()> {
+    let rest = &trimmed["mailto:".len()..];
+    if parsed.has_host() || rest.starts_with("//") {
+        return Err(AppError::new(
+            crate::error::codes::INVALID_ARGUMENT,
+            "mailto URL must not contain an authority",
+        ));
+    }
+    let (recipients_raw, query_opt) = match rest.find('?') {
+        Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+        None => (rest, None),
+    };
+    if recipients_raw.trim().is_empty() {
+        return Err(AppError::new(
+            crate::error::codes::INVALID_ARGUMENT,
+            "mailto URL requires at least one recipient",
+        ));
+    }
+    for raw_recipient in recipients_raw.split(',') {
+        let recipient = raw_recipient.trim();
+        if !is_valid_mailto_email_address(recipient) {
+            return Err(AppError::new(
+                crate::error::codes::INVALID_ARGUMENT,
+                "mailto URL contains an invalid recipient address",
+            ));
+        }
+    }
+    if let Some(query_raw) = query_opt {
+        if query_raw.is_empty() {
+            return Err(AppError::new(
+                crate::error::codes::INVALID_ARGUMENT,
+                "mailto URL has an empty query string",
+            ));
+        }
+        for param in query_raw.split('&') {
+            if param.is_empty() {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ARGUMENT,
+                    "mailto URL contains an empty query parameter",
+                ));
+            }
+            let key = match param.find('=') {
+                Some(idx) => &param[..idx],
+                None => param,
+            };
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ARGUMENT,
+                    "mailto URL contains an invalid query key",
+                ));
+            }
+            if key.eq_ignore_ascii_case("attach") || key.eq_ignore_ascii_case("attachment") {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ARGUMENT,
+                    format!("mailto query parameter \"{key}\" is not allowed"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_external_url(raw: &str) -> AppResult<url::Url> {
+    if raw
+        .chars()
+        .any(|c| matches!(c, '\u{0000}'..='\u{001f}' | '\u{007f}'))
+        || contains_percent_encoded_control_char(raw)
+    {
+        return Err(AppError::new(
+            crate::error::codes::INVALID_ARGUMENT,
+            "URL contains control characters",
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::new(
+            crate::error::codes::INVALID_ARGUMENT,
+            "URL must not be empty",
+        ));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|error| {
         AppError::new(
             crate::error::codes::INVALID_ARGUMENT,
             format!("Invalid URL: {error}"),
         )
     })?;
-    // The scheme allowlist is defense in depth, not the only injection barrier.
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+    if contains_percent_encoded_control_char(parsed.as_str()) {
         return Err(AppError::new(
             crate::error::codes::INVALID_ARGUMENT,
-            "Only http(s) URLs can be opened externally",
+            "URL contains control characters",
         ));
     }
+    // The scheme allowlist is defense in depth, not the only injection barrier.
+    match parsed.scheme() {
+        "http" | "https" => {
+            if !parsed.has_host() {
+                return Err(AppError::new(
+                    crate::error::codes::INVALID_ARGUMENT,
+                    "http(s) URL requires a host",
+                ));
+            }
+            Ok(parsed)
+        }
+        "mailto" => {
+            validate_mailto_url(trimmed, &parsed)?;
+            Ok(parsed)
+        }
+        _ => Err(AppError::new(
+            crate::error::codes::INVALID_ARGUMENT,
+            "Only http(s) and mailto URLs can be opened externally",
+        )),
+    }
+}
+
+#[tauri::command]
+pub async fn app_open_url(url: String) -> AppResult<SuccessResult> {
+    let parsed = validate_external_url(&url)?;
 
     tokio::task::spawn_blocking(move || -> AppResult<()> {
         #[cfg(target_os = "windows")]
@@ -3549,5 +3737,68 @@ mod tests {
             |peer| notified.push(peer.to_owned()),
         ));
         assert!(notified.is_empty());
+    }
+
+    #[test]
+    fn validate_external_url_allows_valid_http_https_and_mailto() {
+        assert_eq!(
+            validate_external_url("https://example.com/spec")
+                .expect("https URL should be allowed")
+                .as_str(),
+            "https://example.com/spec"
+        );
+        assert_eq!(
+            validate_external_url("http://example.org/docs?q=hello%20world")
+                .expect("http URL should be allowed")
+                .as_str(),
+            "http://example.org/docs?q=hello%20world"
+        );
+        assert_eq!(
+            validate_external_url("mailto:docs@example.com")
+                .expect("basic mailto URL should be allowed")
+                .as_str(),
+            "mailto:docs@example.com"
+        );
+        assert_eq!(
+            validate_external_url(
+                "mailto:alice@example.com,bob@example.org?subject=Test%20Mail&body=%E4%B8%AD%E6%96%87"
+            )
+            .expect("multi-recipient mailto with UTF-8 query should be allowed")
+            .as_str(),
+            "mailto:alice@example.com,bob@example.org?subject=Test%20Mail&body=%E4%B8%AD%E6%96%87"
+        );
+    }
+
+    #[test]
+    fn validate_external_url_rejects_disallowed_schemes_and_malformed_mailto() {
+        let rejected = [
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "mailto:",
+            "mailto:   ",
+            "mailto:?subject=Empty",
+            "mailto:not-an-email",
+            "mailto:a@b.com,",
+            "mailto://a@b.com",
+            "mailto:a@b.com?subject=hi%0d%0aBcc:x@y.com",
+            "mailto:a@b.com?subject=hi%0ABcc:x@y.com",
+            "mailto:a@b.com?subject=hi%7f",
+            "mailto:a@b.com\nBcc:x@y.com",
+            "mailto:a@b.com?attach=/etc/passwd",
+            "mailto:a@b.com?ATTACHMENT=/etc/passwd",
+            "mailto:a@b.com?%61ttach=/etc/passwd",
+            "https://example.com/%0d%0a",
+        ];
+        for candidate in rejected {
+            let err = validate_external_url(candidate)
+                .expect_err(&format!("expected URL to be rejected: {candidate:?}"));
+            assert_eq!(
+                err.code,
+                crate::error::codes::INVALID_ARGUMENT,
+                "unexpected error code for {candidate:?}"
+            );
+        }
     }
 }

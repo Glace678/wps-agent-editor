@@ -12,7 +12,7 @@ import { isSamePath } from '@/lib/path'
 import { useModalDialog } from '@/lib/use-modal-dialog'
 import { cn } from '@/lib/utils'
 import { subscribeWindowScaleFactor } from '@/lib/window-events'
-import { desktopApi } from '@/platform'
+import { desktopApi, isTauriAvailable } from '@/platform'
 import { errorMessage } from '@/platform/app-error'
 import { alertDialog } from '@/platform/dialogs'
 import { registerDocumentDirtyProbe } from '@/stores/editor.store'
@@ -1972,7 +1972,10 @@ export function PdfViewer({
   }, [editMode, error, loading, mountedPages, pages.length, structureVersion, visiblePages])
 
   const handleOpenExternalLink = useCallback((url: string) => {
-    void openSafePdfExternalUrl(url, (safeUrl) => desktopApi.app.openUrl(safeUrl))
+    const openDesktopUrl = isTauriAvailable()
+      ? (safeUrl: string) => desktopApi.app.openUrl(safeUrl)
+      : undefined
+    void openSafePdfExternalUrl(url, openDesktopUrl)
   }, [])
 
   const queueMutation = useCallback((

@@ -8,7 +8,7 @@ import { initializeMuPdf, mupdf, type OpenDocumentState } from '../src/lightweig
 import { loadOutline, loadPageLinks } from '../src/lightweight-office/pdf/mupdf-content'
 import { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
-import { isSafePdfExternalUrl, normalizeSafePdfExternalUrl } from '../src/lightweight-office/pdf/pdf-links'
+import { isSafePdfExternalUrl, normalizeSafePdfExternalUrl, openSafePdfExternalUrl } from '../src/lightweight-office/pdf/pdf-links'
 import {
   validPdfResult,
   type PdfOpenResult,
@@ -106,13 +106,26 @@ function testUrlAndProtocolValidation(): void {
   assert.equal(normalizeSafePdfExternalUrl('https://example.com/spec'), 'https://example.com/spec')
   assert.equal(normalizeSafePdfExternalUrl('http://example.org/docs'), 'http://example.org/docs')
   assert.equal(normalizeSafePdfExternalUrl('mailto:docs@example.com'), 'mailto:docs@example.com')
+  assert.equal(
+    normalizeSafePdfExternalUrl('mailto:alice@example.com,bob@example.org?subject=Test%20Mail&body=%E4%B8%AD%E6%96%87'),
+    'mailto:alice@example.com,bob@example.org?subject=Test%20Mail&body=%E4%B8%AD%E6%96%87',
+  )
 
-  // Disallowed external schemes and control characters.
+  // Disallowed external schemes, control characters, and malformed/injected mailto URIs.
   assert.equal(isSafePdfExternalUrl('javascript:alert(1)'), false)
   assert.equal(isSafePdfExternalUrl('file:///etc/passwd'), false)
   assert.equal(isSafePdfExternalUrl('data:text/html,<script>alert(1)</script>'), false)
   assert.equal(isSafePdfExternalUrl('https://example.com/\nnewline'), false)
+  assert.equal(isSafePdfExternalUrl('https://example.com/%0d%0a'), false)
   assert.equal(isSafePdfExternalUrl('mailto:'), false)
+  assert.equal(isSafePdfExternalUrl('mailto://a@b.com'), false)
+  assert.equal(isSafePdfExternalUrl('mailto:not-an-email'), false)
+  assert.equal(isSafePdfExternalUrl('mailto:?subject=MissingRecipient'), false)
+  assert.equal(isSafePdfExternalUrl('mailto:a@b.com?subject=hi%0d%0aBcc:x@y.com'), false)
+  assert.equal(isSafePdfExternalUrl('mailto:a@b.com?subject=hi%7f'), false)
+  assert.equal(isSafePdfExternalUrl('mailto:a@b.com?attach=/etc/passwd'), false)
+  assert.equal(isSafePdfExternalUrl('mailto:a@b.com?ATTACHMENT=/etc/passwd'), false)
+  assert.equal(isSafePdfExternalUrl('mailto:a@b.com?%61ttach=/etc/passwd'), false)
   assert.equal(isSafePdfExternalUrl(''), false)
 
   // validPdfResult for loadOutline.
@@ -322,6 +335,7 @@ async function testUiSidebarTabsAndLinkOverlay(): Promise<void> {
     [0, [
       { kind: 'internal', rect: { x: 0.1, y: 0.2, width: 0.3, height: 0.05 }, pageIndex: 2 },
       { kind: 'external', rect: { x: 0.1, y: 0.4, width: 0.3, height: 0.05 }, url: 'https://example.com/spec' },
+      { kind: 'external', rect: { x: 0.1, y: 0.5, width: 0.3, height: 0.05 }, url: 'mailto:docs@example.com' },
     ]],
   ])
 
@@ -479,20 +493,52 @@ async function testUiSidebarTabsAndLinkOverlay(): Promise<void> {
     await flushUi(act, 8)
     assert.equal(ready, true, 'PdfViewer should open cleanly')
 
-    // 1. Browse mode renders PdfPageLinkLayer for page 0 with both internal and external hotspots.
+    // 1. Browse mode renders PdfPageLinkLayer for page 0 with internal, https, and mailto hotspots.
     const linkLayer = host.querySelector('[data-testid="pdf-link-layer-0"]')
     assert.ok(linkLayer, 'PdfPageLinkLayer must mount in Browse mode')
     const internalBtn = linkLayer.querySelector('[data-pdf-link-kind="internal"]') as { click(): void } | null
-    const externalAnchor = linkLayer.querySelector('[data-pdf-link-kind="external"]') as { click(): void } | null
+    const externalAnchors = Array.from(
+      linkLayer.querySelectorAll('[data-pdf-link-kind="external"]'),
+    ) as Array<{ click(): void; getAttribute(name: string): string | null }>
+    const httpsAnchor = externalAnchors.find((el) => el.getAttribute('href') === 'https://example.com/spec') ?? null
+    const mailtoAnchor = externalAnchors.find((el) => el.getAttribute('href') === 'mailto:docs@example.com') ?? null
     assert.ok(internalBtn, 'Internal link button should render')
-    assert.ok(externalAnchor, 'External link anchor should render')
+    assert.ok(httpsAnchor, 'HTTPS external link anchor should render')
+    assert.ok(mailtoAnchor, 'Mailto external link anchor should render')
 
-    // Clicking external link routes through desktopApi.app.openUrl.
-    await act(async () => {
-      externalAnchor.click()
-    })
-    await flushUi(act, 2)
-    assert.deepEqual(openedExternalUrls, ['https://example.com/spec'])
+    const windowOpenCalls: string[] = []
+    const origWindowOpen = dom.window.open
+    dom.window.open = ((url?: string | URL) => {
+      windowOpenCalls.push(String(url ?? ''))
+      return null
+    }) as typeof dom.window.open
+
+    try {
+      // Clicking https and mailto links in Tauri mode routes both through desktopApi.app.openUrl without window.open.
+      await act(async () => {
+        httpsAnchor.click()
+      })
+      await flushUi(act, 2)
+      await act(async () => {
+        mailtoAnchor.click()
+      })
+      await flushUi(act, 2)
+      assert.deepEqual(openedExternalUrls, ['https://example.com/spec', 'mailto:docs@example.com'])
+      assert.deepEqual(windowOpenCalls, [], 'Tauri mode must not fall back to window.open')
+
+      // desktopApi.app.openUrl itself rejects malformed/injected mailto URIs before invoking Tauri.
+      for (const badMailto of [
+        'mailto://a@b.com',
+        'mailto:a@b.com?subject=hi%0d%0aBcc:x@y.com',
+        'mailto:a@b.com?attach=/etc/passwd',
+        'mailto:a@b.com?ATTACHMENT=/etc/passwd',
+      ]) {
+        await assert.rejects(() => desktopApi.app.openUrl(badMailto))
+      }
+      assert.deepEqual(openedExternalUrls, ['https://example.com/spec', 'mailto:docs@example.com'])
+    } finally {
+      dom.window.open = origWindowOpen
+    }
 
     // Clicking internal link jumps to page 3 via goToPage.
     await act(async () => {
@@ -596,8 +642,55 @@ function testSourceGuards(): void {
   assert.ok(viewerSrc.includes('<PdfPageLinkLayer'), 'PdfViewer must render PdfPageLinkLayer')
 }
 
+async function testExternalUrlOpeningSemantics(): Promise<void> {
+  const windowOpenCalls: Array<[string, string, string]> = []
+  const prevWindowDesc = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    writable: true,
+    value: {
+      open: (url: string, target: string, features: string) => {
+        windowOpenCalls.push([url, target, features])
+        return null
+      },
+    },
+  })
+
+  try {
+    // Desktop mode: mailto routes through openDesktopUrl and never calls window.open.
+    const desktopCalls: string[] = []
+    const mailtoOpened = await openSafePdfExternalUrl('mailto:docs@example.com', async (safeUrl) => {
+      desktopCalls.push(safeUrl)
+    })
+    assert.equal(mailtoOpened, true)
+    assert.deepEqual(desktopCalls, ['mailto:docs@example.com'])
+    assert.deepEqual(windowOpenCalls, [])
+
+    // Desktop mode: opener failure returns false and must NOT fall back to window.open.
+    const failedOpen = await openSafePdfExternalUrl('mailto:docs@example.com', async () => {
+      throw new Error('OPEN_FAILED')
+    })
+    assert.equal(failedOpen, false)
+    assert.deepEqual(windowOpenCalls, [])
+
+    // Web mode (no openDesktopUrl): falls back to window.open.
+    const webOpened = await openSafePdfExternalUrl('mailto:docs@example.com?subject=Test%20Mail')
+    assert.equal(webOpened, true)
+    assert.deepEqual(windowOpenCalls, [
+      ['mailto:docs@example.com?subject=Test%20Mail', '_blank', 'noopener,noreferrer'],
+    ])
+  } finally {
+    if (prevWindowDesc) {
+      Object.defineProperty(globalThis, 'window', prevWindowDesc)
+    } else {
+      delete (globalThis as Record<string, unknown>).window
+    }
+  }
+}
+
 async function main(): Promise<void> {
   testUrlAndProtocolValidation()
+  await testExternalUrlOpeningSemantics()
   await testMuPdfOutlineAndLinksIntegration()
   await testWorkerClientOutlineAndLinkCaching()
   await testUiSidebarTabsAndLinkOverlay()
