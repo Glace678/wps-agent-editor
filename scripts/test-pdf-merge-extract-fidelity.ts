@@ -1348,6 +1348,491 @@ function testMergeEncryptionAndPermissionGates(): void {
   }
 }
 
+function sampleCenterRgb(
+  doc: InstanceType<typeof mupdf.PDFDocument>,
+  pageIndex: number,
+): [number, number, number] {
+  const page = doc.loadPage(pageIndex)
+  try {
+    const pm = page.toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false, true)
+    try {
+      const w = pm.getWidth()
+      const h = pm.getHeight()
+      const px = pm.getPixels()
+      const cx = Math.floor(w / 2)
+      const cy = Math.floor(h / 2)
+      const idx = (cy * w + cx) * 3
+      return [px[idx]!, px[idx + 1]!, px[idx + 2]!]
+    } finally {
+      destroyObject(pm)
+    }
+  } finally {
+    destroyObject(page)
+  }
+}
+
+function hasRootOcProperties(doc: InstanceType<typeof mupdf.PDFDocument>): boolean {
+  return withPdfHandles((own) => {
+    const root = own(own(doc.getTrailer()).get('Root'))
+    if (!root.isDictionary()) return false
+    return own(root.get('OCProperties')).isDictionary()
+  })
+}
+
+function buildLayeredPdf(options?: {
+  pageCount?: number
+  baseState?: 'ON' | 'OFF' | 'Unchanged'
+  visibleLayerName?: string
+  hiddenLayerName?: string
+  useOcmd?: boolean
+  includeAuxiliaryConfig?: boolean
+}): ArrayBuffer {
+  const pageCount = options?.pageCount ?? 2
+  const baseState = options?.baseState ?? 'ON'
+  const visibleLayerName = options?.visibleLayerName ?? 'VisibleBlue'
+  const hiddenLayerName = options?.hiddenLayerName ?? 'HiddenRed'
+  const useOcmd = options?.useOcmd ?? false
+  const includeAuxiliaryConfig = options?.includeAuxiliaryConfig ?? false
+
+  return withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+
+    const ocgVisible = own(doc.addObject(own(doc.newDictionary())))
+    ocgVisible.put('Type', own(doc.newName('OCG')))
+    ocgVisible.put('Name', own(doc.newString(visibleLayerName)))
+
+    const ocgHidden = own(doc.addObject(own(doc.newDictionary())))
+    ocgHidden.put('Type', own(doc.newName('OCG')))
+    ocgHidden.put('Name', own(doc.newString(hiddenLayerName)))
+
+    let ocmdHidden: InstanceType<typeof mupdf.PDFObject> | null = null
+    if (useOcmd) {
+      ocmdHidden = own(doc.addObject(own(doc.newDictionary())))
+      ocmdHidden.put('Type', own(doc.newName('OCMD')))
+      const ocmdOcgs = own(doc.newArray())
+      ocmdOcgs.push(ocgHidden)
+      ocmdHidden.put('OCGs', ocmdOcgs)
+      ocmdHidden.put('P', own(doc.newName('AnyOn')))
+    }
+
+    for (let i = 0; i < pageCount; i += 1) {
+      const hiddenPropKey = useOcmd ? 'OCMD1' : 'OC2'
+      const props: Record<string, InstanceType<typeof mupdf.PDFObject>> = {
+        OC1: ocgVisible,
+        [hiddenPropKey]: useOcmd ? ocmdHidden! : ocgHidden,
+      }
+      const content = [
+        '/OC /OC1 BDC',
+        '0 0 1 rg 0 0 300 400 re f',
+        'EMC',
+        `/OC /${hiddenPropKey} BDC`,
+        '1 0 0 rg 0 0 300 400 re f',
+        'EMC',
+      ].join('\n')
+      const page = own(doc.addPage([0, 0, 300, 400], 0, { Properties: props }, content))
+      doc.insertPage(-1, page)
+    }
+
+    const root = own(own(doc.getTrailer()).get('Root'))
+    const ocProps = own(doc.addObject(own(doc.newDictionary())))
+    const ocgsArr = own(doc.newArray())
+    ocgsArr.push(ocgVisible)
+    ocgsArr.push(ocgHidden)
+    ocProps.put('OCGs', ocgsArr)
+
+    const dDict = own(doc.newDictionary())
+    dDict.put('BaseState', own(doc.newName(baseState)))
+    if (baseState === 'ON') {
+      const offArr = own(doc.newArray())
+      offArr.push(ocgHidden)
+      dDict.put('OFF', offArr)
+    } else if (baseState === 'OFF') {
+      const onArr = own(doc.newArray())
+      onArr.push(ocgVisible)
+      dDict.put('ON', onArr)
+    } else {
+      const onArr = own(doc.newArray())
+      onArr.push(ocgVisible)
+      dDict.put('ON', onArr)
+      const offArr = own(doc.newArray())
+      offArr.push(ocgHidden)
+      dDict.put('OFF', offArr)
+    }
+
+    if (includeAuxiliaryConfig) {
+      dDict.put('Name', own(doc.newString('DefaultConfig')))
+      dDict.put('Creator', own(doc.newString('WAE-OCG-Test')))
+      dDict.put('ListMode', own(doc.newName('VisiblePages')))
+
+      const orderArr = own(doc.newArray())
+      orderArr.push(own(doc.newString(`${visibleLayerName} Group`)))
+      const nestedOrder = own(doc.newArray())
+      nestedOrder.push(ocgVisible)
+      nestedOrder.push(ocgHidden)
+      orderArr.push(nestedOrder)
+      dDict.put('Order', orderArr)
+
+      const lockedArr = own(doc.newArray())
+      lockedArr.push(ocgHidden)
+      dDict.put('Locked', lockedArr)
+
+      const rbGroups = own(doc.newArray())
+      const rbGroup = own(doc.newArray())
+      rbGroup.push(ocgVisible)
+      rbGroup.push(ocgHidden)
+      rbGroups.push(rbGroup)
+      dDict.put('RBGroups', rbGroups)
+
+      const asArr = own(doc.newArray())
+      const asDict = own(doc.newDictionary())
+      asDict.put('Event', own(doc.newName('View')))
+      const asOcgs = own(doc.newArray())
+      asOcgs.push(ocgHidden)
+      asDict.put('OCGs', asOcgs)
+      const asCat = own(doc.newArray())
+      asCat.push(own(doc.newName('View')))
+      asDict.put('Category', asCat)
+      asArr.push(asDict)
+      dDict.put('AS', asArr)
+    }
+
+    ocProps.put('D', dDict)
+    root.put('OCProperties', ocProps)
+
+    const buf = own(doc.saveToBuffer(''))
+    return Uint8Array.from(buf.asUint8Array()).buffer
+  })
+}
+
+function testOcgLayerPreservationAndNormalization(): void {
+  // Case 1: Unencrypted extractPages & extractPagesFromBuffer preserve /OCProperties and keep hidden layer off.
+  {
+    const layeredBytes = buildLayeredPdf({ pageCount: 2, baseState: 'ON' })
+    const state = openState(layeredBytes, 'ocg-extract')
+    try {
+      assert.deepEqual(sampleCenterRgb(state.document, 0), [0, 0, 255], 'source page 0 must render blue')
+
+      const viaState = extractPages(state, [0])
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(viaState.data)))
+        assert.equal(reopened.countPages(), 1)
+        assert.equal(hasRootOcProperties(reopened), true, 'extractPages must preserve /Root /OCProperties')
+        assert.equal(reopened.countLayers(), 2, 'extractPages must retain both OCG layers')
+        assert.deepEqual(
+          sampleCenterRgb(reopened, 0),
+          [0, 0, 255],
+          'extractPages must keep hidden red layer off',
+        )
+      })
+
+      const viaBuffer = extractPagesFromBuffer(layeredBytes, [0])
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(viaBuffer.data)))
+        assert.equal(reopened.countPages(), 1)
+        assert.equal(hasRootOcProperties(reopened), true, 'extractPagesFromBuffer must preserve /Root /OCProperties')
+        assert.equal(reopened.countLayers(), 2, 'extractPagesFromBuffer must retain both OCG layers')
+        assert.deepEqual(
+          sampleCenterRgb(reopened, 0),
+          [0, 0, 255],
+          'extractPagesFromBuffer must keep hidden red layer off',
+        )
+      })
+    } finally {
+      destroyState(state)
+    }
+  }
+
+  // Case 2: mergePdf into plain PDF preserves hidden layer in live + reopened render and supports undo/redo.
+  {
+    const plainBytes = createMultiPagePdf(['Plain Host Page'])
+    const layeredBytes = buildLayeredPdf({ pageCount: 2, baseState: 'ON' })
+    const destState = openState(plainBytes, 'ocg-merge-plain')
+    try {
+      assert.equal(hasRootOcProperties(destState.document), false, 'plain host initially has no /OCProperties')
+
+      withOperation(destState, 'Merge layered PDF into plain host', () => {
+        mergePdf(destState, layeredBytes)
+      })
+      assert.equal(destState.document.countPages(), 3)
+      assert.equal(hasRootOcProperties(destState.document), true, 'mergePdf must create /Root /OCProperties')
+      assert.deepEqual(
+        sampleCenterRgb(destState.document, 1),
+        [0, 0, 255],
+        'live render after merge into plain PDF must keep hidden red layer off',
+      )
+
+      const saved = saveDocument(destState)
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(saved.data)))
+        assert.equal(hasRootOcProperties(reopened), true)
+        assert.equal(reopened.countLayers(), 2)
+        assert.deepEqual(
+          sampleCenterRgb(reopened, 1),
+          [0, 0, 255],
+          'reopened render after merge into plain PDF must keep hidden red layer off',
+        )
+      })
+
+      assert.equal(destState.document.canUndo(), true)
+      destState.document.undo()
+      assert.equal(destState.document.countPages(), 1, 'undo must revert merged pages')
+      assert.equal(
+        hasRootOcProperties(destState.document),
+        false,
+        'undo must revert /Root /OCProperties back to absent',
+      )
+
+      assert.equal(destState.document.canRedo(), true)
+      destState.document.redo()
+      assert.equal(destState.document.countPages(), 3, 'redo must restore merged pages')
+      assert.equal(
+        hasRootOcProperties(destState.document),
+        true,
+        'redo must restore /Root /OCProperties',
+      )
+      assert.deepEqual(
+        sampleCenterRgb(destState.document, 1),
+        [0, 0, 255],
+        'redo render must keep hidden red layer off',
+      )
+    } finally {
+      destroyState(destState)
+    }
+  }
+
+  // Case 3: mergePdf into host PDF that already has /OCProperties merges both sets of layers cleanly.
+  {
+    const hostBytes = buildLayeredPdf({
+      pageCount: 1,
+      baseState: 'ON',
+      visibleLayerName: 'HostBlue',
+      hiddenLayerName: 'HostRed',
+    })
+    const sourceBytes = buildLayeredPdf({
+      pageCount: 2,
+      baseState: 'ON',
+      visibleLayerName: 'SourceBlue',
+      hiddenLayerName: 'SourceRed',
+    })
+    const hostState = openState(hostBytes, 'ocg-merge-existing')
+    try {
+      withOperation(hostState, 'Merge layered PDF into layered host', () => {
+        mergePdf(hostState, sourceBytes)
+      })
+      const saved = saveDocument(hostState)
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(saved.data)))
+        assert.equal(reopened.countPages(), 3)
+        assert.equal(reopened.countLayers(), 4, 'merged layered host must expose all 4 OCG layers after reopen')
+        assert.deepEqual(sampleCenterRgb(reopened, 0), [0, 0, 255], 'host page 0 must remain blue')
+        assert.deepEqual(sampleCenterRgb(reopened, 1), [0, 0, 255], 'merged page 1 must remain blue')
+      })
+    } finally {
+      destroyState(hostState)
+    }
+  }
+
+  // Case 4: Cross-/BaseState normalization (/ON + /OFF, /OFF + /ON, /Unchanged + /OFF).
+  {
+    const combos: Array<{
+      label: string
+      destBase: 'ON' | 'OFF' | 'Unchanged'
+      srcBase: 'ON' | 'OFF' | 'Unchanged'
+    }> = [
+      { label: 'dest=/ON + src=/OFF', destBase: 'ON', srcBase: 'OFF' },
+      { label: 'dest=/OFF + src=/ON', destBase: 'OFF', srcBase: 'ON' },
+      { label: 'dest=/Unchanged + src=/OFF', destBase: 'Unchanged', srcBase: 'OFF' },
+    ]
+    for (const { label, destBase, srcBase } of combos) {
+      const hostBytes = buildLayeredPdf({
+        pageCount: 1,
+        baseState: destBase,
+        visibleLayerName: `HostBlue-${destBase}`,
+        hiddenLayerName: `HostRed-${destBase}`,
+      })
+      const sourceBytes = buildLayeredPdf({
+        pageCount: 1,
+        baseState: srcBase,
+        visibleLayerName: `SrcBlue-${srcBase}`,
+        hiddenLayerName: `SrcRed-${srcBase}`,
+      })
+      const hostState = openState(hostBytes, `ocg-basestate-${destBase}-${srcBase}`)
+      try {
+        withOperation(hostState, `Merge ${label}`, () => {
+          mergePdf(hostState, sourceBytes)
+        })
+        const saved = saveDocument(hostState)
+        withPdfHandles((own) => {
+          const reopened = own(new mupdf.PDFDocument(new Uint8Array(saved.data)))
+          assert.equal(reopened.countLayers(), 4, `${label}: expected 4 layers`)
+          const root = own(own(reopened.getTrailer()).get('Root'))
+          const ocProps = own(root.get('OCProperties'))
+          const dDict = own(ocProps.get('D'))
+          assert.equal(
+            own(dDict.get('BaseState')).asName(),
+            destBase,
+            `${label}: destination /BaseState must remain unchanged`,
+          )
+          assert.deepEqual(sampleCenterRgb(reopened, 0), [0, 0, 255], `${label}: host page must remain blue`)
+          assert.deepEqual(sampleCenterRgb(reopened, 1), [0, 0, 255], `${label}: merged page must remain blue`)
+        })
+      } finally {
+        destroyState(hostState)
+      }
+    }
+  }
+
+  // Case 5: /OCMD and auxiliary /D fields (/Order, /Locked, /RBGroups, /AS) on extractPages & mergePdf.
+  {
+    const richOcgBytes = buildLayeredPdf({
+      pageCount: 2,
+      baseState: 'ON',
+      visibleLayerName: 'RichBlue',
+      hiddenLayerName: 'RichRed',
+      useOcmd: true,
+      includeAuxiliaryConfig: true,
+    })
+
+    // 5a: extractPages preserves /OCMD visibility and all auxiliary /D fields with valid indirect refs.
+    const state = openState(richOcgBytes, 'ocg-ocmd-extract')
+    try {
+      const exported = extractPages(state, [0])
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(exported.data)))
+        assert.deepEqual(
+          sampleCenterRgb(reopened, 0),
+          [0, 0, 255],
+          'extractPages with /OCMD must keep hidden layer off',
+        )
+        const root = own(own(reopened.getTrailer()).get('Root'))
+        const ocProps = own(root.get('OCProperties'))
+        const ocgs = own(ocProps.get('OCGs'))
+        assert.equal(ocgs.isArray(), true)
+        const ocgIndirects = new Set<number>()
+        for (let i = 0; i < ocgs.length; i += 1) {
+          const item = own(ocgs.get(i))
+          assert.equal(item.isIndirect(), true)
+          ocgIndirects.add(item.asIndirect())
+        }
+        assert.equal(ocgIndirects.size, 2)
+
+        const dDict = own(ocProps.get('D'))
+        assert.equal(own(dDict.get('Name')).asString(), 'DefaultConfig')
+        assert.equal(own(dDict.get('Creator')).asString(), 'WAE-OCG-Test')
+        assert.equal(own(dDict.get('ListMode')).asName(), 'VisiblePages')
+
+        const order = own(dDict.get('Order'))
+        assert.equal(order.isArray(), true, '/D /Order must be preserved')
+        assert.equal(order.length, 2, '/D /Order must keep label + nested array')
+        assert.equal(own(order.get(0)).asString(), 'RichBlue Group')
+        const nestedOrder = own(order.get(1))
+        assert.equal(nestedOrder.isArray(), true)
+        assert.equal(nestedOrder.length, 2)
+        for (let i = 0; i < nestedOrder.length; i += 1) {
+          assert.equal(ocgIndirects.has(own(nestedOrder.get(i)).asIndirect()), true)
+        }
+
+        const locked = own(dDict.get('Locked'))
+        assert.equal(locked.isArray(), true, '/D /Locked must be preserved')
+        assert.equal(locked.length, 1)
+        assert.equal(ocgIndirects.has(own(locked.get(0)).asIndirect()), true)
+
+        const rbGroups = own(dDict.get('RBGroups'))
+        assert.equal(rbGroups.isArray(), true, '/D /RBGroups must be preserved')
+        assert.equal(rbGroups.length, 1)
+        const rbGroup0 = own(rbGroups.get(0))
+        assert.equal(rbGroup0.isArray(), true)
+        assert.equal(rbGroup0.length, 2)
+        for (let i = 0; i < rbGroup0.length; i += 1) {
+          assert.equal(ocgIndirects.has(own(rbGroup0.get(i)).asIndirect()), true)
+        }
+
+        const asArr = own(dDict.get('AS'))
+        assert.equal(asArr.isArray(), true, '/D /AS must be preserved')
+        assert.equal(asArr.length, 1)
+        const as0 = own(asArr.get(0))
+        assert.equal(own(as0.get('Event')).asName(), 'View')
+        const asOcgs = own(as0.get('OCGs'))
+        assert.equal(asOcgs.isArray(), true)
+        assert.equal(asOcgs.length, 1)
+        assert.equal(ocgIndirects.has(own(asOcgs.get(0)).asIndirect()), true)
+      })
+    } finally {
+      destroyState(state)
+    }
+
+    // 5b: mergePdf appends auxiliary /D fields cleanly into a host that also has auxiliary fields.
+    const hostRichBytes = buildLayeredPdf({
+      pageCount: 1,
+      baseState: 'ON',
+      visibleLayerName: 'HostRichBlue',
+      hiddenLayerName: 'HostRichRed',
+      includeAuxiliaryConfig: true,
+    })
+    const hostState = openState(hostRichBytes, 'ocg-ocmd-merge')
+    try {
+      withOperation(hostState, 'Merge OCMD + auxiliary OCG PDF', () => {
+        mergePdf(hostState, richOcgBytes)
+      })
+      const saved = saveDocument(hostState)
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(saved.data)))
+        assert.equal(reopened.countLayers(), 4)
+        assert.deepEqual(sampleCenterRgb(reopened, 0), [0, 0, 255], 'host page must remain blue')
+        assert.deepEqual(sampleCenterRgb(reopened, 1), [0, 0, 255], 'merged /OCMD page must remain blue')
+
+        const root = own(own(reopened.getTrailer()).get('Root'))
+        const ocProps = own(root.get('OCProperties'))
+        const ocgs = own(ocProps.get('OCGs'))
+        const ocgIndirects = new Set<number>()
+        for (let i = 0; i < ocgs.length; i += 1) {
+          ocgIndirects.add(own(ocgs.get(i)).asIndirect())
+        }
+        assert.equal(ocgIndirects.size, 4)
+
+        const dDict = own(ocProps.get('D'))
+        assert.equal(own(dDict.get('Order')).length, 4, 'merged /Order must append source entries')
+        assert.equal(own(dDict.get('Locked')).length, 2, 'merged /Locked must append source entries')
+        assert.equal(own(dDict.get('RBGroups')).length, 2, 'merged /RBGroups must append source entries')
+        assert.equal(own(dDict.get('AS')).length, 2, 'merged /AS must append source entries')
+      })
+    } finally {
+      destroyState(hostState)
+    }
+  }
+
+  // Case 6: Malformed /OCProperties degrades safely without throwing during extractPages or mergePdf.
+  {
+    const malformedBytes = withPdfHandles((own) => {
+      const doc = own(new mupdf.PDFDocument())
+      const page = own(doc.addPage([0, 0, 300, 400], 0, {}, ''))
+      doc.insertPage(-1, page)
+      const root = own(own(doc.getTrailer()).get('Root'))
+      const badOcProps = own(doc.addObject(own(doc.newDictionary())))
+      badOcProps.put('OCGs', own(doc.newName('NotAnArray')))
+      root.put('OCProperties', badOcProps)
+      const buf = own(doc.saveToBuffer(''))
+      return Uint8Array.from(buf.asUint8Array()).buffer
+    })
+
+    const extracted = extractPagesFromBuffer(malformedBytes, [0])
+    withPdfHandles((own) => {
+      const reopened = own(new mupdf.PDFDocument(new Uint8Array(extracted.data)))
+      assert.equal(reopened.countPages(), 1, 'malformed /OCProperties must not break extractPagesFromBuffer')
+    })
+
+    const plainHost = openState(createMultiPagePdf(['Plain']), 'ocg-malformed-merge')
+    try {
+      withOperation(plainHost, 'Merge malformed OCProperties PDF', () => {
+        mergePdf(plainHost, malformedBytes)
+      })
+      assert.equal(plainHost.document.countPages(), 2, 'malformed /OCProperties must not break mergePdf')
+    } finally {
+      destroyState(plainHost)
+    }
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   testMergeFidelityAndUndoRedo()
@@ -1357,6 +1842,7 @@ async function main(): Promise<void> {
   testEncryptedExtractPagesFidelity()
   testEphemeralExtractPagesFidelity()
   testCrossPageWidgetLeakAndStructurePreservation()
+  testOcgLayerPreservationAndNormalization()
   console.log('PDF merge/extract annotation & encryption fidelity tests passed.')
 }
 
