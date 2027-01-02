@@ -3,8 +3,10 @@ import { deflateRawSync } from 'node:zlib'
 import ExcelJS from 'exceljs'
 import JSZip from 'jszip'
 import {
+  detectUnmodeledXlsxParts,
   sheetsToXlsxBuffer,
   validateXlsxZipArchive,
+  validateXlsxZipArchiveStreaming,
   xlsxBufferToSheets,
   xlsxBufferToSheetsWithMetadata,
 } from '../src/lightweight-office/utils/xlsx-convert'
@@ -135,6 +137,74 @@ function buildSyntheticCentralDirectoryZip(
   eocdView.setUint32(16, localOffset, true)
   eocdView.setUint16(20, comment.byteLength, true)
   eocd.set(comment, 22)
+
+  return concatBytes([...localParts, cdBytes, eocd]).slice().buffer
+}
+
+interface RealZipEntry {
+  name: string
+  payload: Uint8Array
+  compressionMethod: number
+  declaredUncompressedSize: number
+  useDataDescriptor?: boolean
+}
+
+function buildRealPayloadZip(entries: RealZipEntry[]): ArrayBuffer {
+  const encoder = new TextEncoder()
+  const localParts: Uint8Array[] = []
+  const cdParts: Uint8Array[] = []
+  let localOffset = 0
+
+  for (const entry of entries) {
+    const nameBytes = encoder.encode(entry.name)
+    const generalPurposeFlag = entry.useDataDescriptor ? 0x0008 : 0x0000
+    const lfh = new Uint8Array(30 + nameBytes.byteLength)
+    const lfhView = new DataView(lfh.buffer)
+    lfhView.setUint32(0, 0x04034b50, true)
+    lfhView.setUint16(4, 20, true)
+    lfhView.setUint16(6, generalPurposeFlag, true)
+    lfhView.setUint16(8, entry.compressionMethod, true)
+    lfhView.setUint32(18, entry.useDataDescriptor ? 0 : entry.payload.byteLength, true)
+    lfhView.setUint32(22, entry.useDataDescriptor ? 0 : entry.declaredUncompressedSize, true)
+    lfhView.setUint16(26, nameBytes.byteLength, true)
+    lfh.set(nameBytes, 30)
+    localParts.push(lfh, entry.payload)
+
+    let dataDescriptor = new Uint8Array(0)
+    if (entry.useDataDescriptor) {
+      dataDescriptor = new Uint8Array(16)
+      const ddView = new DataView(dataDescriptor.buffer)
+      ddView.setUint32(0, 0x08074b50, true)
+      ddView.setUint32(8, entry.payload.byteLength, true)
+      ddView.setUint32(12, entry.declaredUncompressedSize, true)
+      localParts.push(dataDescriptor)
+    }
+
+    const cdh = new Uint8Array(46 + nameBytes.byteLength)
+    const cdView = new DataView(cdh.buffer)
+    cdView.setUint32(0, 0x02014b50, true)
+    cdView.setUint16(4, 20, true)
+    cdView.setUint16(6, 20, true)
+    cdView.setUint16(8, generalPurposeFlag, true)
+    cdView.setUint16(10, entry.compressionMethod, true)
+    cdView.setUint32(20, entry.payload.byteLength, true)
+    cdView.setUint32(24, entry.declaredUncompressedSize, true)
+    cdView.setUint16(28, nameBytes.byteLength, true)
+    cdView.setUint32(42, localOffset, true)
+    cdh.set(nameBytes, 46)
+    cdParts.push(cdh)
+
+    localOffset += lfh.byteLength + entry.payload.byteLength + dataDescriptor.byteLength
+  }
+
+  const cdBytes = concatBytes(cdParts)
+  const eocd = new Uint8Array(22)
+  const eocdView = new DataView(eocd.buffer)
+  eocdView.setUint32(0, 0x06054b50, true)
+  eocdView.setUint16(8, entries.length, true)
+  eocdView.setUint16(10, entries.length, true)
+  eocdView.setUint32(12, cdBytes.byteLength, true)
+  eocdView.setUint32(16, localOffset, true)
 
   return concatBytes([...localParts, cdBytes, eocd]).slice().buffer
 }
@@ -639,6 +709,155 @@ async function run() {
     assert.equal(capturedTransfers.length, 2)
     assert.equal(capturedTransfers[1], ownedBuf)
     assert.equal(terminatedCount, 2)
+  }
+
+  // 16. Spoofed Central Directory uncompressedSize=100 on a real 40 MiB Deflate bomb (~40 KiB compressed)
+  //     must be rejected deterministically by streaming decompression BEFORE JSZip.loadAsync runs.
+  {
+    const bombUncompressedBytes = 40 * 1024 * 1024
+    const deflatedBomb = new Uint8Array(deflateRawSync(new Uint8Array(bombUncompressedBytes), { level: 9 }))
+    assert.ok(
+      deflatedBomb.byteLength < 64 * 1024,
+      `Expected 40 MiB zero payload to compress below 64 KiB, got ${deflatedBomb.byteLength}`,
+    )
+
+    const chartXmlBytes = new TextEncoder().encode('<c:chartSpace/>')
+    const deflatedChartXml = new Uint8Array(deflateRawSync(chartXmlBytes))
+
+    const spoofedBombBuf = buildRealPayloadZip([
+      {
+        name: 'xl/charts/chart1.xml',
+        payload: deflatedChartXml,
+        compressionMethod: 8,
+        declaredUncompressedSize: chartXmlBytes.byteLength,
+      },
+      {
+        name: 'xl/bomb.bin',
+        payload: deflatedBomb,
+        compressionMethod: 8,
+        declaredUncompressedSize: 100,
+      },
+    ])
+
+    // Sync header-only check cannot see past the spoofed CD size and remains backward-compatible.
+    validateXlsxZipArchive(spoofedBombBuf)
+
+    // Streaming guard must reject immediately with an "exceeds maximum" error classified as file-too-large.
+    let streamingErr: unknown = null
+    try {
+      await validateXlsxZipArchiveStreaming(spoofedBombBuf)
+    } catch (err) {
+      streamingErr = err
+    }
+    assert.ok(streamingErr instanceof Error, 'validateXlsxZipArchiveStreaming must reject spoofed Deflate bomb')
+    assert.match(streamingErr.message, /exceeds maximum/i)
+    assert.equal(classifyXlsxImportError(streamingErr).code, 'file-too-large')
+
+    // Production async entrypoints must reject BEFORE calling JSZip.loadAsync.
+    const origLoadAsync = JSZip.loadAsync
+    let jsZipCalls = 0
+    JSZip.loadAsync = ((...args: Parameters<typeof JSZip.loadAsync>) => {
+      jsZipCalls += 1
+      return origLoadAsync.apply(JSZip, args)
+    }) as typeof JSZip.loadAsync
+    try {
+      await assert.rejects(
+        () => xlsxBufferToSheets(spoofedBombBuf),
+        /exceeds maximum/i,
+        'xlsxBufferToSheets must reject spoofed Deflate bomb in streaming guard',
+      )
+      await assert.rejects(
+        () => detectUnmodeledXlsxParts(spoofedBombBuf),
+        /exceeds maximum/i,
+        'detectUnmodeledXlsxParts must reject spoofed Deflate bomb in streaming guard',
+      )
+      assert.equal(jsZipCalls, 0, 'JSZip.loadAsync must not be invoked when streaming guard rejects')
+    } finally {
+      JSZip.loadAsync = origLoadAsync
+    }
+  }
+
+  // 17. Streaming validation accepts valid multi-sheet + image XLSX, Stored entries, and data-descriptor entries,
+  //     and rejects mismatched Stored entries and unsupported compression methods.
+  {
+    const wb = new ExcelJS.Workbook()
+    const ws1 = wb.addWorksheet('Summary')
+    ws1.getCell('A1').value = 'Q1'
+    ws1.getCell('B1').value = 100
+    const ws2 = wb.addWorksheet('Assets')
+    ws2.getCell('A1').value = 'Logo'
+    const pngId = wb.addImage({ extension: 'png', base64: PNG_1X1_BASE64 })
+    ws2.addImage(pngId, { tl: { col: 0, row: 1 }, ext: { width: 24, height: 24 } })
+    const rawMulti = await wb.xlsx.writeBuffer()
+    const multiSheetBuf = new Uint8Array(rawMulti as ArrayBuffer | Uint8Array).slice().buffer
+
+    await validateXlsxZipArchiveStreaming(multiSheetBuf)
+    const importedSheets = await xlsxBufferToSheets(multiSheetBuf)
+    assert.equal(importedSheets.length, 2)
+    assert.equal(importedSheets[1].images?.length, 1)
+
+    // Stored (method 0) + Deflate with data descriptor (bit 3, LFH sizes = 0)
+    const storedText = new TextEncoder().encode('stored-entry-content')
+    const deflateText = new TextEncoder().encode('<workbook/>')
+    const validMixedZip = buildRealPayloadZip([
+      {
+        name: 'xl/stored.txt',
+        payload: storedText,
+        compressionMethod: 0,
+        declaredUncompressedSize: storedText.byteLength,
+      },
+      {
+        name: 'xl/workbook.xml',
+        payload: new Uint8Array(deflateRawSync(deflateText)),
+        compressionMethod: 8,
+        declaredUncompressedSize: deflateText.byteLength,
+        useDataDescriptor: true,
+      },
+    ])
+    await validateXlsxZipArchiveStreaming(validMixedZip)
+
+    // Stored entry with spoofed smaller declared uncompressedSize must be rejected
+    const spoofedStoredZip = buildRealPayloadZip([
+      {
+        name: 'xl/spoofed-stored.bin',
+        payload: new Uint8Array(512),
+        compressionMethod: 0,
+        declaredUncompressedSize: 16,
+      },
+    ])
+    await assert.rejects(
+      () => validateXlsxZipArchiveStreaming(spoofedStoredZip),
+      /exceeds maximum/i,
+      'Stored entry larger than declared uncompressedSize must be rejected',
+    )
+
+    // Unsupported compression method (e.g. 9 = Deflate64) must be rejected explicitly
+    const unsupportedMethodZip = buildRealPayloadZip([
+      {
+        name: 'xl/unsupported.bin',
+        payload: new Uint8Array([1, 2, 3, 4]),
+        compressionMethod: 9,
+        declaredUncompressedSize: 4,
+      },
+    ])
+    await assert.rejects(
+      () => validateXlsxZipArchiveStreaming(unsupportedMethodZip),
+      /unsupported ZIP compression method/i,
+      'Unsupported ZIP compression method must be rejected explicitly',
+    )
+
+    // Missing DecompressionStream must fail closed instead of silently skipping validation
+    const origDecompressionStream = globalThis.DecompressionStream
+    try {
+      ;(globalThis as { DecompressionStream?: unknown }).DecompressionStream = undefined
+      await assert.rejects(
+        () => validateXlsxZipArchiveStreaming(validMixedZip),
+        /DecompressionStream is unavailable/i,
+        'Missing DecompressionStream must throw an explicit validation error',
+      )
+    } finally {
+      globalThis.DecompressionStream = origDecompressionStream
+    }
   }
 
   console.log('xlsx-import-bounds tests passed')

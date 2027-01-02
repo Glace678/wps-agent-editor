@@ -1,5 +1,5 @@
 import type JSZip from 'jszip'
-import { inspectAndValidateXlsxZipArchive } from './xlsx-zip-validate'
+import { inspectAndValidateXlsxZipArchiveStreaming } from './xlsx-zip-validate'
 
 export interface XlsxChartDetectionResult {
   hasUnsupportedCharts: boolean
@@ -209,7 +209,7 @@ export async function detectUnmodeledXlsxParts(
 
   let scanInfo: { hasUnmodeledPartsCandidate: boolean }
   try {
-    scanInfo = inspectAndValidateXlsxZipArchive(buffer)
+    scanInfo = await inspectAndValidateXlsxZipArchiveStreaming(buffer)
   } catch (err) {
     const message = err instanceof Error ? err.message : ''
     if (/exceeds maximum/i.test(message)) {
