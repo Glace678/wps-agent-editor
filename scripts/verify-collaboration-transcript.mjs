@@ -692,6 +692,37 @@ const CASES = [
       ]
     },
   },
+  {
+    name: 'tool fence with nested code block does not leak JSON tail in live or finalized speech',
+    events: [
+      { type: 'run-start', runId: 'r-fence', content: '插入一段示例代码' },
+      { type: 'agent-start', runId: 'r-fence', agentId: 'doubao', agentName: '豆包', operationId: 'start:doubao:1' },
+      {
+        type: 'agent-stream',
+        runId: 'r-fence',
+        agentId: 'doubao',
+        agentName: '豆包',
+        operationId: 'stream:doubao:1',
+        content: '我来写入代码。\n```tool\n{"tool":"insert_text","args":{"content":"```python\\nprint(\'hello\')\\n```',
+      },
+      {
+        type: 'agent-message',
+        runId: 'r-fence',
+        agentId: 'doubao',
+        agentName: '豆包',
+        operationId: 'message:doubao:1',
+        content: '我来写入代码。\n```tool\n{"tool":"insert_text","args":{"content":"```python\nprint(\'hello\')\n```"}}\n```\n已完成写入。',
+      },
+    ],
+    expect: (items) => {
+      const speeches = speechOf(items, 'doubao')
+      return [
+        [speeches.length === 1, 'single finalized speech bubble'],
+        [speeches[0].streaming === false, 'speech bubble finalized'],
+        [speeches[0].text === '我来写入代码。\n\n已完成写入。', 'nested code block inside tool JSON does not leak tail into transcript'],
+      ]
+    },
+  },
 ]
 
 let failures = 0
@@ -765,11 +796,75 @@ const cacheSummaryWithWrite = summarizeCollaborationCacheUsage([
   },
 ])
 
+const nestedCodeToolBlock = [
+  '准备写入文档。',
+  '```tool',
+  '{"tool":"insert_text","args":{"content":"line1 \\"quoted\\" \\\\\\"\n```python\nprint(\'hello\')\n```\nend\\\\"}}',
+  '```',
+  '写入完成。',
+].join('\n')
+
+const nestedCodeToolBlockCrlf = [
+  '准备写入文档。',
+  '```tool',
+  '{"tool":"insert_text","args":{"content":"```python\r\nprint(\'hello\')\r\n```"}}',
+  '```',
+  '写入完成。',
+].join('\r\n')
+
+const inlineMentionWithJsonFence = [
+  '系统协议使用 ```tool 围栏发起调用，参数示例如下：',
+  '```json',
+  '{"tool": "demo", "ok": true}',
+  '```',
+  '以上是格式说明。',
+].join('\n')
+
+const lineStartProseToolFence = [
+  '```tool 协议说明如下：',
+  '正文中紧跟说明文字时不应被剥离。',
+  '```',
+].join('\n')
+
+const streamingNestedToolUpper = [
+  '正在准备调用',
+  '```TOOL',
+  '{"tool":"insert_text","args":{"content":"```python\nprint(\'hello\')\n```',
+].join('\n')
+
+const streamingUnclosedPythonFence = [
+  '代码示例：',
+  '```python',
+  'def hello():',
+  '    return "world"',
+].join('\n')
+
+const malformedUnclosedRepeated = '前言\n' + '```tool\n{"tool":"x","args":{"body":"unclosed\n'.repeat(2000)
+const malformedStartMs = performance.now()
+const malformedFinalResult = stripToolFences(malformedUnclosedRepeated)
+const malformedLiveResult = stripToolFencesLive(malformedUnclosedRepeated)
+const malformedElapsedMs = performance.now() - malformedStartMs
+
 const unitAssertions = [
   [stripToolFences('```tool {"tool":"x"}\n```\n\n你好') === '你好', 'stripToolFences keeps prose after a closed fence'],
   [stripToolFences('纯文本') === '纯文本', 'stripToolFences passes plain text through'],
   [stripToolFencesLive('正文\n```tool {"tool":"de') === '正文', 'stripToolFencesLive hides the unclosed fence tail'],
   [stripToolFencesLive('```tool {"tool":"x"}\n```') === '', 'stripToolFencesLive returns empty for a fence-only stream'],
+  [stripToolFences(nestedCodeToolBlock) === '准备写入文档。\n\n写入完成。', 'stripToolFences strips tool block with nested code fence, escapes, and literal newlines'],
+  [stripToolFencesLive(nestedCodeToolBlock) === '准备写入文档。\n\n写入完成。', 'stripToolFencesLive strips closed tool block with nested code fence without leaking JSON tail'],
+  [stripToolFences(nestedCodeToolBlockCrlf) === '准备写入文档。\r\n\r\n写入完成。', 'stripToolFences handles CRLF tool fence with nested code block'],
+  [stripToolFences(inlineMentionWithJsonFence) === inlineMentionWithJsonFence, 'stripToolFences preserves inline ```tool mention and following ```json block'],
+  [stripToolFencesLive(inlineMentionWithJsonFence) === inlineMentionWithJsonFence, 'stripToolFencesLive preserves inline ```tool mention and following ```json block'],
+  [stripToolFences(lineStartProseToolFence) === lineStartProseToolFence, 'stripToolFences does not strip line-start ```tool followed by prose text'],
+  [stripToolFencesLive(lineStartProseToolFence) === lineStartProseToolFence, 'stripToolFencesLive does not strip line-start ```tool followed by prose text'],
+  [stripToolFencesLive(streamingNestedToolUpper) === '正在准备调用', 'stripToolFencesLive hides unclosed uppercase ```TOOL block containing nested code fence'],
+  [stripToolFencesLive('思考中\n```to') === '思考中', 'stripToolFencesLive hides partial ```to prefix at EOF'],
+  [stripToolFencesLive('思考中\n```T') === '思考中', 'stripToolFencesLive hides case-insensitive partial ```T prefix at EOF'],
+  [stripToolFencesLive(streamingUnclosedPythonFence) === streamingUnclosedPythonFence, 'stripToolFencesLive keeps unclosed ordinary ```python fence visible'],
+  [stripToolFences('前文\n```tool\nnot-json\n```\n后文') === '前文\n\n后文', 'stripToolFences closes malformed non-JSON tool block at first line-start closing fence'],
+  [malformedFinalResult === malformedUnclosedRepeated.trim(), 'stripToolFences preserves repeated unclosed malformed tool blocks verbatim'],
+  [malformedLiveResult === '前言', 'stripToolFencesLive drops repeated unclosed malformed tool tail cleanly'],
+  [malformedElapsedMs < 500, `repeated unclosed malformed tool blocks complete in linear time (${malformedElapsedMs.toFixed(1)}ms)`],
   [isSystemLineKey('error') === true, 'isSystemLineKey accepts a known key'],
   [isSystemLineKey('notAKey') === false, 'isSystemLineKey rejects an unknown key'],
   [isSystemLineKey(undefined) === false, 'isSystemLineKey rejects undefined'],
