@@ -18,18 +18,25 @@ import {
   pdfQuadUnderlineSegment,
   pdfRectToOrientedQuad,
   pdfSelectionViewRectToCanonicalQuad,
+  pdfViewToCanonicalPoint,
   pdfViewToCanonicalRect,
   resolvePdfTextAngleForRect,
 } from '../src/lightweight-office/pdf/pdf-coordinates'
 import type {
+  PdfAnnotationRecord,
+  PdfExternalAnnotationRecord,
   PdfMarkupAnnotationRecord,
   PdfNormalizedQuad,
   PdfNormalizedRect,
+  PdfNoteAnnotationRecord,
   PdfRotation,
 } from '../src/lightweight-office/pdf/mupdf-protocol'
 import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
 import { destroyObject, withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
-import { PdfReviewAnnotationOverlay } from '../src/lightweight-office/editors/PdfAnnotationSidebar'
+import {
+  hitTestReviewMarkupAtPoint,
+  PdfReviewAnnotationOverlay,
+} from '../src/lightweight-office/editors/PdfAnnotationSidebar'
 
 const EPSILON = 1e-6
 
@@ -297,6 +304,174 @@ function testOverlaySsrRendering(): void {
   // Browse mode keeps hit targets pointer-events: none so text drag-selection is never blocked
   assert.match(hlMarkup, /pointer-events:none/)
   assert.doesNotMatch(hlMarkup, /pointer-events:auto/)
+
+  for (const kind of ['underline', 'strikeout'] as const) {
+    const browseMarkup = renderToStaticMarkup(
+      React.createElement(PdfReviewAnnotationOverlay, {
+        annotation: { ...highlightRecord, id: `browse-${kind}`, type: kind },
+        selected: false,
+        pointerEnabled: true,
+        editMode: false,
+        onSelect: () => {},
+      }),
+    )
+    assert.match(browseMarkup, /pointer-events:none/, `browse ${kind} must not intercept text selection`)
+    assert.doesNotMatch(browseMarkup, /pointer-events:auto/, `browse ${kind} must not enable quad pointer-events`)
+
+    const editMarkup = renderToStaticMarkup(
+      React.createElement(PdfReviewAnnotationOverlay, {
+        annotation: { ...highlightRecord, id: `edit-${kind}`, type: kind },
+        selected: false,
+        pointerEnabled: true,
+        editMode: true,
+        onSelect: () => {},
+      }),
+    )
+    assert.match(editMarkup, /pointer-events:auto/, `edit ${kind} should enable quad pointer-events`)
+  }
+}
+
+function testReviewMarkupHitTest(): void {
+  const bottomHighlightRect: PdfNormalizedRect = { x: 0.1, y: 0.2, width: 0.35, height: 0.06 }
+  const topUnderlineRect: PdfNormalizedRect = { x: 0.25, y: 0.21, width: 0.3, height: 0.04 }
+  const strikeoutRect: PdfNormalizedRect = { x: 0.15, y: 0.5, width: 0.4, height: 0.05 }
+  const skewedQuad: PdfNormalizedQuad = [0.2, 0.7, 0.5, 0.8, 0.15, 0.8, 0.45, 0.9]
+  const fallbackRect: PdfNormalizedRect = { x: 0.65, y: 0.15, width: 0.2, height: 0.05 }
+
+  const bottomHighlight: PdfMarkupAnnotationRecord = {
+    id: 'hl-bottom',
+    type: 'highlight',
+    pageIndex: 0,
+    rect: bottomHighlightRect,
+    quadPoints: [pdfRectToOrientedQuad(bottomHighlightRect, 0)],
+    color: '#ffe066',
+    opacity: 0.4,
+    contents: 'bottom',
+    origin: 'wae',
+  }
+  const topUnderline: PdfMarkupAnnotationRecord = {
+    id: 'ul-top',
+    type: 'underline',
+    pageIndex: 0,
+    rect: topUnderlineRect,
+    quadPoints: [pdfRectToOrientedQuad(topUnderlineRect, 0)],
+    color: '#0000ff',
+    opacity: 1,
+    contents: 'top',
+    origin: 'wae',
+  }
+  const strikeout: PdfMarkupAnnotationRecord = {
+    id: 'so-mid',
+    type: 'strikeout',
+    pageIndex: 0,
+    rect: strikeoutRect,
+    quadPoints: [pdfRectToOrientedQuad(strikeoutRect, 0)],
+    color: '#ff0000',
+    opacity: 1,
+    contents: 'strikeout',
+    origin: 'wae',
+  }
+  const skewedHighlight: PdfMarkupAnnotationRecord = {
+    id: 'hl-skewed',
+    type: 'highlight',
+    pageIndex: 0,
+    rect: pdfQuadToRect(skewedQuad),
+    quadPoints: [skewedQuad],
+    color: '#ffe066',
+    opacity: 0.4,
+    contents: 'skewed',
+    origin: 'wae',
+  }
+  const externalRectFallback: PdfExternalAnnotationRecord = {
+    id: 'ext-fallback',
+    type: 'external',
+    subtype: 'Highlight',
+    pageIndex: 0,
+    rect: fallbackRect,
+    quadPoints: [],
+    color: '#ffe066',
+    opacity: 0.4,
+    contents: 'external without quads',
+    origin: 'external',
+  }
+  const noteOverlay: PdfNoteAnnotationRecord = {
+    id: 'note-ignored',
+    type: 'note',
+    pageIndex: 0,
+    rect: bottomHighlightRect,
+    color: '#ffd43b',
+    opacity: 1,
+    contents: 'sticky note',
+    origin: 'wae',
+  }
+  const externalFreeText: PdfExternalAnnotationRecord = {
+    id: 'ext-freetext-ignored',
+    type: 'external',
+    subtype: 'FreeText',
+    pageIndex: 0,
+    rect: strikeoutRect,
+    color: '#111111',
+    opacity: 1,
+    contents: 'freetext',
+    origin: 'external',
+  }
+
+  const annotations: PdfAnnotationRecord[] = [
+    bottomHighlight,
+    topUnderline,
+    strikeout,
+    skewedHighlight,
+    externalRectFallback,
+    noteOverlay,
+    externalFreeText,
+  ]
+
+  // 1. Overlapping markups return the topmost (last-drawn) markup; non-markup records are ignored
+  assert.equal(hitTestReviewMarkupAtPoint(annotations, { x: 0.3, y: 0.23 })?.id, 'ul-top')
+  assert.equal(hitTestReviewMarkupAtPoint(annotations, { x: 0.15, y: 0.23 })?.id, 'hl-bottom')
+  assert.equal(hitTestReviewMarkupAtPoint(annotations, { x: 0.35, y: 0.525 })?.id, 'so-mid')
+  assert.equal(hitTestReviewMarkupAtPoint(annotations, { x: 0.75, y: 0.175 })?.id, 'ext-fallback')
+  assert.equal(hitTestReviewMarkupAtPoint(annotations, { x: 0.02, y: 0.02 }), null)
+  assert.equal(hitTestReviewMarkupAtPoint(annotations, { x: -0.1, y: 0.23 }), null)
+  assert.equal(hitTestReviewMarkupAtPoint(annotations, { x: Number.NaN, y: 0.23 }), null)
+
+  // 2. Skewed quad: inside polygon hits, AABB corner outside polygon misses
+  assert.equal(hitTestReviewMarkupAtPoint(annotations, { x: 0.325, y: 0.8 })?.id, 'hl-skewed')
+  assert.equal(hitTestReviewMarkupAtPoint(annotations, { x: 0.48, y: 0.71 }), null)
+
+  // 3. Normal (0°) and rotated (90°/180°/270°) page view coordinates round-trip into canonical hits
+  const targets: Array<{ id: string; rect: PdfNormalizedRect }> = [
+    { id: 'hl-bottom', rect: { x: 0.12, y: 0.21, width: 0.08, height: 0.04 } },
+    { id: 'ul-top', rect: topUnderlineRect },
+    { id: 'so-mid', rect: strikeoutRect },
+    { id: 'ext-fallback', rect: fallbackRect },
+  ]
+  for (const rotation of [0, 90, 180, 270] as const) {
+    for (const target of targets) {
+      const viewRect = pdfCanonicalToViewRect(target.rect, rotation)
+      const viewClickPoint = {
+        x: viewRect.x + viewRect.width / 2,
+        y: viewRect.y + viewRect.height / 2,
+      }
+      const canonicalClickPoint = pdfViewToCanonicalPoint(viewClickPoint, rotation)
+      const hit = hitTestReviewMarkupAtPoint(annotations, canonicalClickPoint)
+      assert.equal(
+        hit?.id,
+        target.id,
+        `rotation=${rotation}: expected view click (${viewClickPoint.x.toFixed(3)}, ${viewClickPoint.y.toFixed(3)}) to hit ${target.id}`,
+      )
+    }
+    const emptyViewRect = pdfCanonicalToViewRect({ x: 0.9, y: 0.9, width: 0.05, height: 0.05 }, rotation)
+    const emptyCanonicalPoint = pdfViewToCanonicalPoint(
+      { x: emptyViewRect.x + emptyViewRect.width / 2, y: emptyViewRect.y + emptyViewRect.height / 2 },
+      rotation,
+    )
+    assert.equal(
+      hitTestReviewMarkupAtPoint(annotations, emptyCanonicalPoint),
+      null,
+      `rotation=${rotation}: expected empty area click to return null`,
+    )
+  }
 }
 
 async function testEndToEndMuPdfAlignment(): Promise<void> {
@@ -548,6 +723,7 @@ async function testEndToEndMuPdfAlignment(): Promise<void> {
 async function main(): Promise<void> {
   testPureQuadGeometry()
   testOverlaySsrRendering()
+  testReviewMarkupHitTest()
   await testEndToEndMuPdfAlignment()
   console.log('test-pdf-quadpoints-overlay-and-selection: ok')
 }
