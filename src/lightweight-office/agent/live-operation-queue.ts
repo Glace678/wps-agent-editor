@@ -140,6 +140,128 @@ export function estimatePayloadBytes(value: unknown, maxBytes?: number): number 
   return total
 }
 
+const COMPACT_CORE_KEYS = [
+  'success',
+  'changed',
+  'revision',
+  'operationId',
+  'kind',
+  'error',
+  'errorCode',
+  'cancelled',
+  'rolledBack',
+  'rollbackToken',
+  'stale',
+  'appliedCount',
+  'replaced',
+] as const
+
+const COMPACT_OMITTED_KEYS = new Set<string>(['content'])
+const COMPACT_MAX_FIELD_BYTES = 4096
+
+function estimatePrimitivePropertyBytes(key: string, value: unknown): number {
+  const valueBytes = typeof value === 'string'
+    ? value.length * 2
+    : ESTIMATED_PRIMITIVE_BYTES
+  return key.length * 2 + ESTIMATED_PROPERTY_OVERHEAD_BYTES + valueBytes
+}
+
+function isCompactableRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) return false
+  if (Array.isArray(value)) return false
+  if (
+    value instanceof Date
+    || value instanceof Error
+    || value instanceof Map
+    || value instanceof Set
+    || value instanceof RegExp
+  ) {
+    return false
+  }
+  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return false
+  if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) return false
+  return true
+}
+
+/**
+ * Produces a bounded, non-mutating deduplication summary for settled operation payloads
+ * that exceed `maxEntryBytes`, stripping oversized fields (such as full document `content`)
+ * and nested objects/arrays while preserving core protocol and deduplication metadata.
+ */
+export function compactSettledValue(value: unknown, maxEntryBytes: number): unknown {
+  const minimalSummary = { deduplicated: true, payloadTruncated: true }
+
+  if (value instanceof Error) {
+    const baseOverhead = ESTIMATED_ERROR_OVERHEAD_BYTES + value.name.length * 2
+    const remainingForMessage = maxEntryBytes - baseOverhead
+    if (remainingForMessage >= 0) {
+      const maxChars = Math.floor(remainingForMessage / 2)
+      const compactError = new Error(value.message.slice(0, maxChars))
+      compactError.name = value.name
+      compactError.stack = undefined
+      if (estimatePayloadBytes(compactError, maxEntryBytes + 1) <= maxEntryBytes) {
+        return compactError
+      }
+    }
+    return minimalSummary
+  }
+
+  if (!isCompactableRecord(value)) {
+    return minimalSummary
+  }
+
+  const compact: Record<string, unknown> = { payloadTruncated: true }
+  let usedBytes = ESTIMATED_CONTAINER_OVERHEAD_BYTES
+    + estimatePrimitivePropertyBytes('payloadTruncated', true)
+
+  if (usedBytes > maxEntryBytes) {
+    return minimalSummary
+  }
+
+  const maxFieldBytes = Math.min(COMPACT_MAX_FIELD_BYTES, Math.max(64, Math.floor(maxEntryBytes / 2)))
+  const coreKeySet = new Set<string>(COMPACT_CORE_KEYS)
+
+  const tryAddPrimitiveField = (key: string, fieldValue: unknown): boolean => {
+    if (COMPACT_OMITTED_KEYS.has(key) || key === 'payloadTruncated') return false
+    if (fieldValue !== null && typeof fieldValue === 'object') return false
+    if (typeof fieldValue === 'function') return false
+    const valueBytes = typeof fieldValue === 'string'
+      ? fieldValue.length * 2
+      : ESTIMATED_PRIMITIVE_BYTES
+    if (valueBytes > maxFieldBytes) return false
+    const propBytes = key.length * 2 + ESTIMATED_PROPERTY_OVERHEAD_BYTES + valueBytes
+    if (usedBytes + propBytes > maxEntryBytes) return false
+    compact[key] = fieldValue
+    usedBytes += propBytes
+    return true
+  }
+
+  for (const key of COMPACT_CORE_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(value, key)) {
+      tryAddPrimitiveField(key, value[key])
+    }
+  }
+
+  let visitedKeys = 0
+  for (const key in value) {
+    if (visitedKeys >= MAX_ESTIMATE_VISITS) break
+    visitedKeys += 1
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue
+    if (coreKeySet.has(key)) continue
+    tryAddPrimitiveField(key, value[key])
+  }
+
+  if (Object.keys(compact).length <= 1) {
+    return minimalSummary
+  }
+
+  if (estimatePayloadBytes(compact, maxEntryBytes + 1) <= maxEntryBytes) {
+    return compact
+  }
+
+  return minimalSummary
+}
+
 function isFailedOperationResult(value: unknown): boolean {
   return typeof value === 'object'
     && value !== null
@@ -269,17 +391,22 @@ export class LiveOperationQueue {
       return
     }
 
-    const estimatedBytes = estimatePayloadBytes(payload, maxEntryBytes + 1)
+    let settledPayload = payload
+    let estimatedBytes = estimatePayloadBytes(settledPayload, maxEntryBytes + 1)
     if (estimatedBytes > maxEntryBytes) {
-      this.deleteSettledEntry(operationKey)
-      return
+      settledPayload = compactSettledValue(payload, maxEntryBytes)
+      estimatedBytes = estimatePayloadBytes(settledPayload, maxEntryBytes + 1)
+      if (estimatedBytes > maxEntryBytes) {
+        this.deleteSettledEntry(operationKey)
+        return
+      }
     }
 
     this.deleteSettledEntry(operationKey)
     const now = Date.now()
     const entry: SettledOperationResult = status === 'fulfilled'
-      ? { status: 'fulfilled', value: payload, estimatedBytes, lastAccessedAt: now }
-      : { status: 'rejected', reason: payload, estimatedBytes, lastAccessedAt: now }
+      ? { status: 'fulfilled', value: settledPayload, estimatedBytes, lastAccessedAt: now }
+      : { status: 'rejected', reason: settledPayload, estimatedBytes, lastAccessedAt: now }
 
     this.settled.set(operationKey, entry)
     this.settledBytes += estimatedBytes
