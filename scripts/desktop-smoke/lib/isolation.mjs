@@ -76,8 +76,8 @@ export function createScenarioIsolation(scenarioId, options = {}) {
     WEBKIT_DISABLE_COMPOSITING_MODE: '1',
   }
 
-  function writeWorkspaceFixture(relativeName, content) {
-    const targetPath = path.join(workspaceDir, relativeName)
+  function writeFixtureUnder(baseDir, relativeName, content) {
+    const targetPath = path.join(baseDir, relativeName)
     fs.mkdirSync(path.dirname(targetPath), { recursive: true })
     if (Buffer.isBuffer(content) || content instanceof Uint8Array) {
       fs.writeFileSync(targetPath, Buffer.from(content))
@@ -87,15 +87,12 @@ export function createScenarioIsolation(scenarioId, options = {}) {
     return targetPath
   }
 
+  function writeWorkspaceFixture(relativeName, content) {
+    return writeFixtureUnder(workspaceDir, relativeName, content)
+  }
+
   function writeUnauthorizedFixture(relativeName, content) {
-    const targetPath = path.join(unauthorizedDir, relativeName)
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true })
-    if (Buffer.isBuffer(content) || content instanceof Uint8Array) {
-      fs.writeFileSync(targetPath, Buffer.from(content))
-    } else {
-      fs.writeFileSync(targetPath, String(content), 'utf8')
-    }
-    return targetPath
+    return writeFixtureUnder(unauthorizedDir, relativeName, content)
   }
 
   function cleanup() {
@@ -173,17 +170,20 @@ export function decodeWae1Envelope(rawInput) {
   }
 }
 
-export function readRecentFilesProof(recentFilesPath, expectedFilePath) {
-  if (!fs.existsSync(recentFilesPath)) {
-    throw new Error(`Backend proof missing: ${recentFilesPath} does not exist`)
+function readJsonProofFile(proofPath) {
+  if (!fs.existsSync(proofPath)) {
+    throw new Error(`Backend proof missing: ${proofPath} does not exist`)
   }
-  const raw = fs.readFileSync(recentFilesPath, 'utf8')
-  let parsed
+  const raw = fs.readFileSync(proofPath, 'utf8')
   try {
-    parsed = JSON.parse(raw)
+    return JSON.parse(raw)
   } catch (error) {
-    throw new Error(`Backend proof invalid JSON in ${recentFilesPath}: ${error instanceof Error ? error.message : String(error)}`)
+    throw new Error(`Backend proof invalid JSON in ${proofPath}: ${error instanceof Error ? error.message : String(error)}`)
   }
+}
+
+export function readRecentFilesProof(recentFilesPath, expectedFilePath) {
+  const parsed = readJsonProofFile(recentFilesPath)
   if (typeof parsed.version !== 'number' || !Array.isArray(parsed.entries)) {
     throw new Error(`Backend proof schema mismatch in ${recentFilesPath}: expected { version, entries[] }`)
   }
@@ -206,16 +206,7 @@ export function readRecentFilesProof(recentFilesPath, expectedFilePath) {
 }
 
 export function readFileSessionProof(fileSessionPath, expectedPaths) {
-  if (!fs.existsSync(fileSessionPath)) {
-    throw new Error(`Backend proof missing: ${fileSessionPath} does not exist`)
-  }
-  const raw = fs.readFileSync(fileSessionPath, 'utf8')
-  let parsed
-  try {
-    parsed = JSON.parse(raw)
-  } catch (error) {
-    throw new Error(`Backend proof invalid JSON in ${fileSessionPath}: ${error instanceof Error ? error.message : String(error)}`)
-  }
+  const parsed = readJsonProofFile(fileSessionPath)
   if (typeof parsed.version !== 'number' || !parsed.session || typeof parsed.session !== 'object') {
     throw new Error(`Backend proof schema mismatch in ${fileSessionPath}: expected { version, session }`)
   }
