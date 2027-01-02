@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import React from 'react'
 import { documentBridge } from '../src/lightweight-office/agent/document-bridge'
 import {
+  createPdfBatchMutationGate,
   createPdfBridgeAdapter,
   usePdfBridgeAdapter,
   type UsePdfBridgeAdapterOptions,
@@ -280,10 +281,86 @@ async function testInsertTextRollbackOnClientSwitch(): Promise<void> {
   }
 }
 
+async function testBatchMutationGateReleasedOnErrorsAndUnmount(): Promise<void> {
+  // Case A: beginBatch throws -> gate must be released immediately so user edits are not blocked.
+  {
+    const batchGate = createPdfBatchMutationGate()
+    const failingBeginClient = {
+      beginBatch: async () => {
+        throw new Error('simulated beginBatch failure')
+      },
+      endBatch: async () => ({ annotations: [], canUndo: false, canRedo: false, dirty: false }),
+    } as unknown as MuPdfWorkerClient
+    const fixture = createOptionsFixture({ client: failingBeginClient })
+    fixture.options.batchMutationGate = batchGate
+    const adapter = createPdfBridgeAdapter(() => fixture.options)
+    await assert.rejects(async () => { await adapter.beginBatch!() }, /simulated beginBatch failure/)
+    assert.equal(batchGate.isBatchActive(), false)
+    let userRan = false
+    await batchGate.enqueueUserMutation(fixture.options.mutationQueueRef, async () => {
+      userRan = true
+    })
+    assert.equal(userRan, true)
+  }
+
+  // Case B: endBatch throws -> gate must be released in finally so queued user edits still run.
+  {
+    const batchGate = createPdfBatchMutationGate()
+    const failingEndClient = {
+      beginBatch: async () => ({ active: true }),
+      endBatch: async () => {
+        throw new Error('simulated endBatch failure')
+      },
+    } as unknown as MuPdfWorkerClient
+    const fixture = createOptionsFixture({ client: failingEndClient })
+    fixture.options.batchMutationGate = batchGate
+    const adapter = createPdfBridgeAdapter(() => fixture.options)
+    await adapter.beginBatch!()
+    assert.equal(batchGate.isBatchActive(), true)
+    let userRan = false
+    const userPromise = batchGate.enqueueUserMutation(fixture.options.mutationQueueRef, async () => {
+      userRan = true
+    })
+    assert.equal(userRan, false)
+    await assert.rejects(async () => { await adapter.endBatch!() }, /simulated endBatch failure/)
+    assert.equal(batchGate.isBatchActive(), false)
+    await userPromise
+    assert.equal(userRan, true)
+  }
+
+  // Case C: component unmount mid-batch -> gate must reset so pending user tasks unblock.
+  {
+    documentBridge.clear()
+    const harness = createHookHarness()
+    const batchGate = createPdfBatchMutationGate()
+    const batchClient = {
+      beginBatch: async () => ({ active: true }),
+      endBatch: async () => ({ annotations: [], canUndo: false, canRedo: false, dirty: false }),
+    } as unknown as MuPdfWorkerClient
+    const fixture = createOptionsFixture({ filePath: 'unmount-batch.pdf', client: batchClient })
+    fixture.options.batchMutationGate = batchGate
+    harness.render(() => usePdfBridgeAdapter(fixture.options))
+    const adapter = documentBridge.getState().pdfAdapter
+    assert.ok(adapter)
+    await adapter.beginBatch!()
+    assert.equal(batchGate.isBatchActive(), true)
+    let userRan = false
+    const userPromise = batchGate.enqueueUserMutation(fixture.options.mutationQueueRef, async () => {
+      userRan = true
+    })
+    harness.unmount()
+    assert.equal(batchGate.isBatchActive(), false)
+    await userPromise
+    assert.equal(userRan, true)
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await testCase08BatchEditsRollbackAcrossPageCountGrowth()
   await testUsePdfBridgeAdapterLifecycleEdgeCases()
   await testInsertTextRollbackOnClientSwitch()
+  await testBatchMutationGateReleasedOnErrorsAndUnmount()
   console.log('pdf-bridge-adapter-reregister-rollback: all tests passed')
 }
 
