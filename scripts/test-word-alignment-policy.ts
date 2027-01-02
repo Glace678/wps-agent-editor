@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import { JSDOM } from 'jsdom'
-import { installWordAlignmentPolicy } from '../src/lightweight-office/word-alignment-policy'
+import {
+  getActiveAlignment,
+  installWordAlignmentPolicy,
+  normalizeAlignmentValue,
+} from '../src/lightweight-office/word-alignment-policy'
 
 type AlignmentKey = 'left' | 'center' | 'right' | 'justify'
 
@@ -252,6 +256,154 @@ async function runTests() {
       assert.equal(alignCenter.getAttribute('aria-selected'), null)
     } finally {
       h.cleanup()
+    }
+  }
+
+  // 4. normalizeAlignmentValue covers standard, OOXML justification, and invalid inputs.
+  {
+    assert.equal(normalizeAlignmentValue('left'), 'left')
+    assert.equal(normalizeAlignmentValue('start'), 'left')
+    assert.equal(normalizeAlignmentValue('center'), 'center')
+    assert.equal(normalizeAlignmentValue('right'), 'right')
+    assert.equal(normalizeAlignmentValue('end'), 'right')
+    assert.equal(normalizeAlignmentValue('justify'), 'justify')
+    assert.equal(normalizeAlignmentValue('both'), 'justify')
+    assert.equal(normalizeAlignmentValue('  BOTH  '), 'justify')
+    assert.equal(normalizeAlignmentValue('Center'), 'center')
+    assert.equal(normalizeAlignmentValue(''), null)
+    assert.equal(normalizeAlignmentValue('distribute'), null)
+    assert.equal(normalizeAlignmentValue(null), null)
+    assert.equal(normalizeAlignmentValue(undefined), null)
+    assert.equal(normalizeAlignmentValue(42), null)
+  }
+
+  // 5. getActiveAlignment reads SuperDoc paragraphProperties.justification from getAttributes('paragraph').
+  {
+    const cases: ReadonlyArray<{ justification: string; expected: AlignmentKey }> = [
+      { justification: 'left', expected: 'left' },
+      { justification: 'start', expected: 'left' },
+      { justification: 'center', expected: 'center' },
+      { justification: 'right', expected: 'right' },
+      { justification: 'end', expected: 'right' },
+      { justification: 'both', expected: 'justify' },
+      { justification: 'justify', expected: 'justify' },
+    ]
+    for (const item of cases) {
+      const editor = {
+        // Even if Tiptap-style isActive reports left, SuperDoc paragraphProperties.justification must win.
+        isActive: (query: string | { textAlign: string }) =>
+          typeof query === 'object' && query !== null && query.textAlign === 'left',
+        getAttributes: (name: string) => {
+          if (name === 'paragraph') {
+            return { paragraphProperties: { justification: item.justification } }
+          }
+          return {}
+        },
+      }
+      assert.equal(
+        getActiveAlignment(editor),
+        item.expected,
+        `justification=${item.justification} must resolve to ${item.expected}`,
+      )
+    }
+  }
+
+  // 6. getActiveAlignment traverses selection.$from ancestors when getAttributes('paragraph') lacks justification.
+  {
+    const ancestorNodes = [
+      { attrs: {} }, // depth 0: doc
+      { attrs: {} }, // depth 1: table
+      { attrs: {} }, // depth 2: tableCell
+      { attrs: { paragraphProperties: { justification: 'right' } } }, // depth 3: paragraph inside table cell
+      { attrs: {} }, // depth 4: custom inline/wrapper node
+    ]
+    const editor = {
+      getAttributes: () => ({}),
+      state: {
+        selection: {
+          $from: {
+            depth: ancestorNodes.length - 1,
+            node: (depth?: number) => ancestorNodes[depth ?? 0],
+          },
+        },
+      },
+      isActive: () => false,
+    }
+    assert.equal(getActiveAlignment(editor), 'right')
+
+    // Missing attributes and invalid editors fall back cleanly to 'left'.
+    assert.equal(getActiveAlignment(null), 'left')
+    assert.equal(getActiveAlignment(undefined), 'left')
+    assert.equal(getActiveAlignment({}), 'left')
+    assert.equal(
+      getActiveAlignment({
+        getAttributes: () => ({ paragraphProperties: { justification: 'unknown' } }),
+      }),
+      'left',
+    )
+    assert.equal(
+      getActiveAlignment({
+        getAttributes: (name: string) => (name === 'heading' ? { textAlign: 'center' } : {}),
+      }),
+      'center',
+    )
+  }
+
+  // 7. DOM integration: installWordAlignmentPolicy highlights Justify when SuperDoc reports justification: 'both'.
+  {
+    const dom = new JSDOM('<!doctype html><html><body></body></html>')
+    const { window } = dom
+    const { document } = window
+    Object.assign(globalThis, {
+      window,
+      document,
+      Element: window.Element,
+      HTMLElement: window.HTMLElement,
+      Node: window.Node,
+      MutationObserver: window.MutationObserver,
+      requestAnimationFrame: (cb: (time: number) => void) => {
+        cb(16)
+        return 1
+      },
+      cancelAnimationFrame: () => {},
+    })
+
+    const container = document.createElement('div')
+    container.className = 'alignment-buttons'
+    const buttons = ALIGNMENT_ITEMS.map((item) => {
+      const btn = document.createElement('div')
+      btn.className = 'sd-button-icon'
+      btn.setAttribute('aria-label', item.ariaLabel)
+      container.appendChild(btn)
+      return btn
+    })
+    document.body.appendChild(container)
+
+    const superDocLikeEditor = {
+      getAttributes: (name: string) => {
+        if (name === 'paragraph') {
+          return { paragraphProperties: { justification: 'both' } }
+        }
+        return {}
+      },
+      isActive: () => false,
+    }
+    const dispose = installWordAlignmentPolicy({
+      getEditor: () => superDocLikeEditor as never,
+    })
+    try {
+      const [alignLeft, alignCenter, alignRight, alignJustify] = buttons
+      assert.equal(alignJustify.getAttribute('aria-selected'), 'true')
+      assert.equal(alignJustify.getAttribute('data-active'), 'true')
+      assert.equal(alignJustify.classList.contains('sd-selected'), true)
+      for (const other of [alignLeft, alignCenter, alignRight]) {
+        assert.equal(other.getAttribute('aria-selected'), null)
+        assert.equal(other.getAttribute('data-active'), null)
+        assert.equal(other.classList.contains('sd-selected'), false)
+      }
+    } finally {
+      dispose()
+      window.close()
     }
   }
 }
