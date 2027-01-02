@@ -1,3 +1,4 @@
+import { registerCacheEvictionParticipant } from '../../lib/cache-lifecycle'
 import type {
   BaseDocxEntry,
   WordExportWorkerRequest,
@@ -7,6 +8,8 @@ import type {
 
 const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 const WORKER_IDLE_TIMEOUT_MS = 30_000
+
+let nextWordExportWorkerParticipantSeq = 0
 
 export interface WordExportSnapshotPayload {
   declaration: Record<string, string> | null
@@ -69,7 +72,38 @@ export class WordExportWorkerClient {
   private nextRequestId = 1
   private pending = new Map<number, PendingExportRequest>()
   private idleTimer: ReturnType<typeof setTimeout> | null = null
+  private lastIdleAt: number | null = null
+  private evictAfterDrain = false
   private disposed = false
+  private unregisterCacheEviction: (() => void) | null = null
+
+  constructor() {
+    nextWordExportWorkerParticipantSeq += 1
+    const participantId = `wordExportWorker:${nextWordExportWorkerParticipantSeq}`
+    this.unregisterCacheEviction = registerCacheEvictionParticipant({
+      id: participantId,
+      evictIdle: (maxAgeMs, now = Date.now()) => {
+        if (!this.worker || this.pending.size > 0) {
+          return 0
+        }
+        if (maxAgeMs <= 0 || (this.lastIdleAt !== null && now - this.lastIdleAt >= maxAgeMs)) {
+          this.terminateWorker()
+          return 1
+        }
+        return 0
+      },
+      clear: () => {
+        if (!this.worker) {
+          return
+        }
+        if (this.pending.size === 0) {
+          this.terminateWorker()
+        } else {
+          this.evictAfterDrain = true
+        }
+      },
+    })
+  }
 
   private ensureWorker(): Worker {
     if (this.worker) {
@@ -108,6 +142,8 @@ export class WordExportWorkerClient {
 
   private terminateWorker(): void {
     this.clearIdleTimer()
+    this.lastIdleAt = null
+    this.evictAfterDrain = false
     const worker = this.worker
     if (!worker) {
       return
@@ -143,7 +179,14 @@ export class WordExportWorkerClient {
     } else {
       entry.reject(new Error(payload.error || 'Word export worker failed'))
     }
-    this.scheduleIdleTermination()
+    if (this.pending.size === 0 && this.worker) {
+      if (this.evictAfterDrain) {
+        this.terminateWorker()
+      } else {
+        this.lastIdleAt = Date.now()
+        this.scheduleIdleTermination()
+      }
+    }
   }
 
   private handleError = (event: ErrorEvent): void => {
@@ -160,6 +203,8 @@ export class WordExportWorkerClient {
       return null
     }
     this.clearIdleTimer()
+    this.lastIdleAt = null
+    this.evictAfterDrain = false
 
     const originalDocxBuffer = await resolveOriginalDocxBuffer(snapshot.originalDocxFile)
     if (this.disposed) {
@@ -208,16 +253,16 @@ export class WordExportWorkerClient {
       compression: snapshot.compression === 'STORE' ? 'STORE' : 'DEFLATE',
     }
 
+    this.lastIdleAt = null
+    this.evictAfterDrain = false
     const worker = this.ensureWorker()
     return await new Promise<Blob | null>((resolve, reject) => {
       this.pending.set(requestId, { resolve, reject })
       try {
         worker.postMessage(request, [...transferSet])
       } catch (err) {
-        this.pending.delete(requestId)
         const error = err instanceof Error ? err : new Error(String(err))
-        this.terminateWorker()
-        reject(error)
+        this.failAllPending(error)
       }
     })
   }
@@ -230,6 +275,9 @@ export class WordExportWorkerClient {
    */
   dispose(): void {
     this.disposed = true
+    const unregister = this.unregisterCacheEviction
+    this.unregisterCacheEviction = null
+    unregister?.()
     const entries = [...this.pending.values()]
     this.pending.clear()
     this.terminateWorker()
