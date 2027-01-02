@@ -330,9 +330,16 @@ fn run_drag_drop_grant_check(root: &Path, state: &crate::state::AppState) -> App
     #[cfg(not(unix))]
     let batch = vec![nested_dir, dropped_file.clone()];
 
+    struct SmokeWindowGuard<'a>(&'a crate::state::AppState, &'a str);
+    impl Drop for SmokeWindowGuard<'_> {
+        fn drop(&mut self) {
+            self.0.revoke_window(self.1);
+        }
+    }
+    let _smoke_guard = SmokeWindowGuard(state, smoke_window);
+
     let granted_count = crate::enqueue_drag_drop_files(state, smoke_window, &batch);
     if granted_count != 1 {
-        state.revoke_window(smoke_window);
         return Err(AppError::new(
             codes::RUNTIME_SMOKE_FAILED,
             format!("Expected 1 drag-drop grant, got {granted_count}"),
@@ -341,7 +348,6 @@ fn run_drag_drop_grant_check(root: &Path, state: &crate::state::AppState) -> App
 
     let queued = state.take_startup_files(smoke_window);
     if queued.len() != 1 {
-        state.revoke_window(smoke_window);
         return Err(AppError::new(
             codes::RUNTIME_SMOKE_FAILED,
             format!("Expected 1 queued drag-drop file, got {}", queued.len()),
@@ -355,7 +361,6 @@ fn run_drag_drop_grant_check(root: &Path, state: &crate::state::AppState) -> App
         &grant.grant_id,
     )?;
     if fs::read(&resolved)? != b"# DragDrop Smoke\n" {
-        state.revoke_window(smoke_window);
         return Err(AppError::new(
             codes::RUNTIME_SMOKE_FAILED,
             "Opened drag-dropped file content did not match fixture",
@@ -372,7 +377,6 @@ fn run_drag_drop_grant_check(root: &Path, state: &crate::state::AppState) -> App
     ) {
         Err(error) if error.code == codes::ACCESS_DENIED => {}
         other => {
-            state.revoke_window(smoke_window);
             return Err(AppError::new(
                 codes::RUNTIME_SMOKE_FAILED,
                 format!("Expected access-denied for sibling file, got {other:?}"),
@@ -389,7 +393,6 @@ fn run_drag_drop_grant_check(root: &Path, state: &crate::state::AppState) -> App
     ) {
         Err(error) if error.code == codes::ACCESS_DENIED => {}
         other => {
-            state.revoke_window(smoke_window);
             return Err(AppError::new(
                 codes::RUNTIME_SMOKE_FAILED,
                 format!("Expected access-denied for cross-window grant reuse, got {other:?}"),
@@ -402,14 +405,12 @@ fn run_drag_drop_grant_check(root: &Path, state: &crate::state::AppState) -> App
         .map(|_| dropped_file.clone())
         .collect();
     if crate::enqueue_drag_drop_files(state, smoke_window, &over_limit) != 0 {
-        state.revoke_window(smoke_window);
         return Err(AppError::new(
             codes::RUNTIME_SMOKE_FAILED,
             "Over-limit drag-drop batch was not rejected",
         ));
     }
 
-    state.revoke_window(smoke_window);
     Ok(())
 }
 
