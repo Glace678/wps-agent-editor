@@ -297,6 +297,104 @@ test.describe('toolbar, popover, and shortcut controls', () => {
     await expect(menu).toBeHidden()
   })
 
+  test('AgentProviderPicker resets search query on select, outside click, Escape, and trigger toggle close', async ({ page }) => {
+    const providers = [
+      {
+        id: 'openai',
+        name: 'OpenAI',
+        api: 'https://api.openai.com/v1',
+        npm: '',
+        env: [],
+        protocol: 'openaiCompatible',
+        models: [{ id: 'gpt-4o', name: 'GPT-4o' }],
+        isCustom: false,
+        isLocal: true,
+      },
+      {
+        id: 'deepseek',
+        name: 'DeepSeek',
+        api: 'https://api.deepseek.com/v1',
+        npm: '',
+        env: [],
+        protocol: 'openaiCompatible',
+        models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+        isCustom: false,
+        isLocal: true,
+      },
+      {
+        id: 'anthropic',
+        name: 'Anthropic',
+        api: 'https://api.anthropic.com/v1',
+        npm: '',
+        env: [],
+        protocol: 'anthropic',
+        models: [{ id: 'claude-3-7-sonnet', name: 'Claude 3.7 Sonnet' }],
+        isCustom: false,
+        isLocal: true,
+      },
+    ]
+    await installDesktopMock(page, { providers })
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await page.goto('/')
+
+    await page.evaluate(() => {
+      window.dispatchEvent(new CustomEvent('app-menu:new-agent'))
+    })
+
+    const trigger = page.getByTestId('agent-provider-select')
+    const menu = page.getByTestId('agent-provider-menu')
+    const search = page.getByTestId('agent-provider-search')
+    const options = menu.locator('[role="option"]')
+
+    await expect(trigger).toBeVisible()
+
+    // (a) Select an option after filtering -> reopen shows empty search and all providers
+    await trigger.click()
+    await expect(menu).toBeVisible()
+    await search.fill('deepseek')
+    await expect(options).toHaveCount(1)
+    await page.getByTestId('agent-provider-option-deepseek').click()
+    await expect(menu).toBeHidden()
+
+    await trigger.click()
+    await expect(menu).toBeVisible()
+    await expect(search).toHaveValue('')
+    await expect(options).toHaveCount(3)
+
+    // (b) Click outside popover after filtering -> reopen shows empty search and all providers
+    await search.fill('deepseek')
+    await expect(options).toHaveCount(1)
+    await page.mouse.click(10, 10)
+    await expect(menu).toBeHidden()
+
+    await trigger.click()
+    await expect(menu).toBeVisible()
+    await expect(search).toHaveValue('')
+    await expect(options).toHaveCount(3)
+
+    // (c) Press Escape after filtering -> reopen shows empty search and all providers
+    await search.fill('deepseek')
+    await expect(options).toHaveCount(1)
+    await page.keyboard.press('Escape')
+    await expect(menu).toBeHidden()
+
+    await trigger.click()
+    await expect(menu).toBeVisible()
+    await expect(search).toHaveValue('')
+    await expect(options).toHaveCount(3)
+
+    // (d) Click trigger button to close after filtering -> reopen shows empty search and all providers
+    await search.fill('deepseek')
+    await expect(options).toHaveCount(1)
+    await trigger.click()
+    await expect(menu).toBeHidden()
+
+    await trigger.click()
+    await expect(menu).toBeVisible()
+    await expect(search).toHaveValue('')
+    await expect(options).toHaveCount(3)
+  })
+
   test('PdfToolbar popup clamps in short viewport and dismisses when trigger scrolls out', async ({ page }) => {
     test.setTimeout(e2eTestTimeout(60_000))
     const pdfBytes = await buildMinimalPdfBytes()

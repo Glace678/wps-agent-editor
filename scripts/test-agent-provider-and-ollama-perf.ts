@@ -108,6 +108,18 @@ async function loadAgentProviderPickerHarness(env: ProviderPickerHarnessEnv) {
       }
       return hookStates[idx] as { current: T }
     },
+    useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void {
+      const idx = hookIndex++
+      const prev = hookStates[idx] as { deps?: readonly unknown[]; cleanup?: void | (() => void) } | undefined
+      if (prev && deps && prev.deps && depsEqual(prev.deps, deps)) {
+        return
+      }
+      if (typeof prev?.cleanup === 'function') {
+        prev.cleanup()
+      }
+      const cleanup = effect()
+      hookStates[idx] = { deps, cleanup }
+    },
     memo<T>(component: T): T {
       return component
     },
@@ -176,7 +188,7 @@ async function loadAgentProviderPickerHarness(env: ProviderPickerHarnessEnv) {
     name: 'agent-provider-picker-mocks',
     setup(build) {
       const shims: Record<string, string> = {
-        react: `const m = globalThis.${globalKey}.react; export const { memo, useState, useMemo, useCallback, useRef } = m; export default m;`,
+        react: `const m = globalThis.${globalKey}.react; export const { memo, useState, useMemo, useCallback, useRef, useEffect } = m; export default m;`,
         'react/jsx-runtime': `const m = globalThis.${globalKey}.jsxRuntime; export const { jsx, jsxs, Fragment } = m;`,
         'react-dom': `export const createPortal = (node) => node;`,
         'lucide-react': `
