@@ -252,7 +252,7 @@ export function CodeEditor({
           suppressDirtyRef.current = false
         }
         savedAlternativeVersionIdRef.current = readMonacoAlternativeVersionId(model)
-        documentBridge.setPlainText(nextText, targetPath, 'system')
+        documentBridge.setPlainText(model.getValue(), targetPath, 'user')
         onSaveSuccess()
       }
       try {
