@@ -1,7 +1,21 @@
-import { useCallback, type MouseEvent as ReactMouseEvent } from 'react'
+import { useCallback, useEffect, useRef, type MouseEvent as ReactMouseEvent } from 'react'
 import { focusMarkdownBodyRegion, focusPlainTextBodyRegion } from './text-editor/preview-dom'
-import { clearTableRowSelection, markTableRowInsertTarget, markTableRowRangeSelected, markTableSelected, tableRowAtPoint } from './text-editor/table'
+import {
+  clearTableRowSelection,
+  getDirectRows,
+  markTableRowInsertTarget,
+  markTableRowRangeSelected,
+  markTableSelected,
+  measureTableRowBounds,
+  tableRowAtCachedPoint,
+} from './text-editor/table'
 import type { TableDragCandidate } from './text-editor/selection-types'
+
+interface PendingDragMove {
+  clientX: number
+  clientY: number
+  target: HTMLElement | null
+}
 
 interface NotepadPointerSelectionOptions {
   handleLinkCtrlClick: (event: ReactMouseEvent<HTMLElement>) => void
@@ -16,6 +30,99 @@ export function useNotepadPointerSelection({
     handleLinkCtrlClick, previewRef, selectedTableRef, tableDragCandidateRef, rowInsertTargetRef,
     documentType
 }: NotepadPointerSelectionOptions) {
+  const rafIdRef = useRef<number | null>(null)
+  const pendingMoveRef = useRef<PendingDragMove | null>(null)
+  const scrollListenerRootRef = useRef<HTMLElement | null>(null)
+
+  const handlePreviewScroll = useCallback(() => {
+    const candidate = tableDragCandidateRef.current
+    if (candidate) {
+      candidate.cachedRowBounds = null
+    }
+  }, [tableDragCandidateRef])
+
+  const detachScrollListener = useCallback(() => {
+    const attachedRoot = scrollListenerRootRef.current
+    if (!attachedRoot) return
+    attachedRoot.removeEventListener('scroll', handlePreviewScroll)
+    scrollListenerRootRef.current = null
+  }, [handlePreviewScroll])
+
+  const attachScrollListener = useCallback((root: HTMLElement) => {
+    if (scrollListenerRootRef.current === root) return
+    detachScrollListener()
+    root.addEventListener('scroll', handlePreviewScroll, { passive: true })
+    scrollListenerRootRef.current = root
+  }, [detachScrollListener, handlePreviewScroll])
+
+  const cancelScheduledMove = useCallback(() => {
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current)
+      rafIdRef.current = null
+    }
+    pendingMoveRef.current = null
+  }, [])
+
+  const applyPendingDragMove = useCallback((
+    candidate: TableDragCandidate,
+    root: HTMLElement,
+    move: PendingDragMove,
+  ) => {
+    if (!candidate.selected) {
+      const distance = Math.hypot(
+        move.clientX - candidate.startX,
+        move.clientY - candidate.startY,
+      )
+      if (distance < 5) return
+    }
+
+    const currentCell = move.target?.closest?.('th, td') as HTMLTableCellElement | null
+    let currentRow: HTMLTableRowElement | null
+    if (currentCell && candidate.table.contains(currentCell)) {
+      currentRow = currentCell.closest('tr') as HTMLTableRowElement | null
+    } else {
+      if (!candidate.cachedRows) {
+        candidate.cachedRows = getDirectRows(candidate.table)
+      }
+      if (!candidate.cachedRowBounds) {
+        candidate.cachedRowBounds = measureTableRowBounds(candidate.table, candidate.cachedRows)
+      }
+      currentRow = tableRowAtCachedPoint(candidate.cachedRowBounds, move.clientY)
+    }
+    if (!currentRow || !candidate.startRow) return
+
+    const crossedCellBoundary = candidate.startCell
+      ? currentCell !== candidate.startCell || currentRow !== candidate.startRow
+      : true
+    if (!crossedCellBoundary && !candidate.row) return
+
+    if (candidate.selected && currentRow === candidate.currentRow) return
+
+    const wasSelected = candidate.selected
+    candidate.selected = true
+    candidate.currentRow = currentRow
+    if (!candidate.cachedRows) {
+      candidate.cachedRows = getDirectRows(candidate.table)
+    }
+    if (!wasSelected) {
+      markTableRowInsertTarget(rowInsertTargetRef.current, null)
+      rowInsertTargetRef.current = null
+    }
+    markTableRowRangeSelected(candidate.table, candidate.startRow, currentRow, candidate.cachedRows)
+    selectedTableRef.current = candidate.table
+    if (!wasSelected) {
+      root.focus({ preventScroll: true })
+      window.getSelection()?.removeAllRanges()
+    }
+  }, [rowInsertTargetRef, selectedTableRef])
+
+  useEffect(() => {
+    return () => {
+      cancelScheduledMove()
+      detachScrollListener()
+    }
+  }, [cancelScheduledMove, detachScrollListener])
+
   const handlePreviewMouseDown = useCallback((event: ReactMouseEvent<HTMLElement>) => {
     // Ctrl+点击链接：优先处理链接跳转
     handleLinkCtrlClick(event)
@@ -35,6 +142,8 @@ export function useNotepadPointerSelection({
       && event.clientY >= rootRect.bottom - horizontalScrollbarHeight
     if (onVerticalScrollbar || onHorizontalScrollbar) return
 
+    cancelScheduledMove()
+    detachScrollListener()
     markTableSelected(selectedTableRef.current, null)
     clearTableRowSelection(selectedTableRef.current)
     selectedTableRef.current = null
@@ -55,7 +164,10 @@ export function useNotepadPointerSelection({
           startX: event.clientX,
           startY: event.clientY,
           selected: false,
+          cachedRows: undefined,
+          cachedRowBounds: null,
         }
+        attachScrollListener(root)
         root.setAttribute('data-notepad-dragging', 'true')
       }
       return
@@ -99,7 +211,10 @@ export function useNotepadPointerSelection({
           startX: event.clientX,
           startY: event.clientY,
           selected: false,
+          cachedRows: undefined,
+          cachedRowBounds: null,
         }
+        attachScrollListener(root)
         root.setAttribute('data-notepad-dragging', 'true')
         return
       }
@@ -125,51 +240,73 @@ export function useNotepadPointerSelection({
     rowInsertTargetRef.current = null
     event.preventDefault()
     event.stopPropagation()
-  }, [documentType, handleLinkCtrlClick])
+  }, [attachScrollListener, cancelScheduledMove, detachScrollListener, documentType, handleLinkCtrlClick, previewRef, rowInsertTargetRef, selectedTableRef, tableDragCandidateRef])
 
   const handlePreviewMouseMove = useCallback((event: ReactMouseEvent<HTMLElement>) => {
     const candidate = tableDragCandidateRef.current
     const root = previewRef.current
     if (!candidate || !root || (event.buttons & 1) === 0 || !root.contains(candidate.table)) return
 
-    const distance = Math.hypot(
-      event.clientX - candidate.startX,
-      event.clientY - candidate.startY,
-    )
-    if (distance < 5) return
-
     const target = event.target as HTMLElement | null
-    const currentCell = target?.closest?.('th, td') as HTMLTableCellElement | null
-    const currentRow = currentCell && candidate.table.contains(currentCell)
-      ? currentCell.closest('tr') as HTMLTableRowElement | null
-      : tableRowAtPoint(candidate.table, event.clientY)
-    if (!currentRow || !candidate.startRow) return
+    if (!candidate.selected && pendingMoveRef.current === null) {
+      const distance = Math.hypot(
+        event.clientX - candidate.startX,
+        event.clientY - candidate.startY,
+      )
+      if (distance < 5) return
 
-    const crossedCellBoundary = candidate.startCell
-      ? currentCell !== candidate.startCell || currentRow !== candidate.startRow
-      : true
-    if (!crossedCellBoundary && !candidate.row) return
-
-    candidate.selected = true
-    candidate.currentRow = currentRow
-    markTableRowInsertTarget(rowInsertTargetRef.current, null)
-    rowInsertTargetRef.current = null
-    markTableRowRangeSelected(candidate.table, candidate.startRow, currentRow)
-    selectedTableRef.current = candidate.table
-    root.focus({ preventScroll: true })
-    window.getSelection()?.removeAllRanges()
+      const currentCell = target?.closest?.('th, td') as HTMLTableCellElement | null
+      const enteringTableDrag = Boolean(
+        candidate.row || (candidate.startCell && currentCell !== candidate.startCell),
+      )
+      if (!enteringTableDrag) return
+    }
     event.preventDefault()
     event.stopPropagation()
-  }, [])
+
+    pendingMoveRef.current = {
+      clientX: event.clientX,
+      clientY: event.clientY,
+      target,
+    }
+    if (rafIdRef.current === null) {
+      rafIdRef.current = requestAnimationFrame(() => {
+        rafIdRef.current = null
+        const move = pendingMoveRef.current
+        pendingMoveRef.current = null
+        const activeCandidate = tableDragCandidateRef.current
+        const activeRoot = previewRef.current
+        if (!move || !activeCandidate || !activeRoot || !activeRoot.contains(activeCandidate.table)) {
+          return
+        }
+        applyPendingDragMove(activeCandidate, activeRoot, move)
+      })
+    }
+  }, [applyPendingDragMove, previewRef, tableDragCandidateRef])
 
   const handlePreviewMouseUp = useCallback((event: ReactMouseEvent<HTMLElement>) => {
+    const pendingMove = pendingMoveRef.current
+    cancelScheduledMove()
+    detachScrollListener()
+
     const candidate = tableDragCandidateRef.current
     tableDragCandidateRef.current = null
     if (!candidate) return
 
     const root = previewRef.current
     root?.removeAttribute('data-notepad-dragging')
-    if (!root || !root.contains(candidate.table)) return
+    if (!root || !root.contains(candidate.table)) {
+      candidate.cachedRows = undefined
+      candidate.cachedRowBounds = null
+      return
+    }
+
+    if (pendingMove) {
+      applyPendingDragMove(candidate, root, pendingMove)
+    }
+    candidate.cachedRows = undefined
+    candidate.cachedRowBounds = null
+
     if (candidate.selected || selectedTableRef.current === candidate.table) {
       root.focus({ preventScroll: true })
       window.getSelection()?.removeAllRanges()
@@ -186,6 +323,6 @@ export function useNotepadPointerSelection({
       event.preventDefault()
       event.stopPropagation()
     }
-  }, [])
+  }, [applyPendingDragMove, cancelScheduledMove, detachScrollListener, previewRef, rowInsertTargetRef, selectedTableRef, tableDragCandidateRef])
   return { handlePreviewMouseDown, handlePreviewMouseMove, handlePreviewMouseUp }
 }
