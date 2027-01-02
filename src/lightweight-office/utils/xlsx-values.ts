@@ -176,7 +176,13 @@ export function normalizeExcelValue(value: unknown, depth = 0): SpreadsheetValue
       .join('')
   }
   if ('result' in record) return normalizeExcelValue(record.result, depth + 1)
-  if (typeof record.text === 'string') return record.text
+  if (
+    typeof record.text === 'string'
+    || typeof record.text === 'number'
+    || typeof record.text === 'boolean'
+  ) {
+    return record.text
+  }
   if (record.text && typeof record.text === 'object') {
     const textRecord = record.text as Record<string, unknown>
     if (
