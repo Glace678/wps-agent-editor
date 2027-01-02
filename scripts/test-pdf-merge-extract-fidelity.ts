@@ -7,7 +7,7 @@ import {
   type OpenDocumentState,
 } from '../src/lightweight-office/pdf/mupdf-engine'
 import { listAnnotations, mutationResult, openResult } from '../src/lightweight-office/pdf/mupdf-annotations'
-import { extractPages, extractPagesFromBuffer, saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
+import { extractPages, extractPagesFromBuffer, loadPageLinks, saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
 import {
   createImageAnnotation,
   deleteAnnotation,
@@ -1348,6 +1348,227 @@ function testMergeEncryptionAndPermissionGates(): void {
   }
 }
 
+function buildLinkedThreePagePdf(): ArrayBuffer {
+  return withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const font = own(doc.addSimpleFont(own(new mupdf.Font('Helvetica'))))
+    const labels = [
+      'Public Page 0 Summary',
+      'Confidential Page 1 Payroll',
+      'Top Secret Page 2 Keys',
+    ]
+
+    for (const label of labels) {
+      const page = own(
+        doc.addPage(
+          [0, 0, 300, 400],
+          0,
+          { Font: { F1: font } },
+          `BT /F1 14 Tf 36 340 Td (${label}) Tj ET`,
+        ),
+      )
+      doc.insertPage(-1, page)
+    }
+
+    const page0 = own(doc.findPage(0))
+    const page1 = own(doc.findPage(1))
+    const page2 = own(doc.findPage(2))
+
+    const makeRect = (x0: number, y0: number, x1: number, y1: number) => {
+      const rect = own(doc.newArray())
+      rect.push(own(doc.newInteger(x0)))
+      rect.push(own(doc.newInteger(y0)))
+      rect.push(own(doc.newInteger(x1)))
+      rect.push(own(doc.newInteger(y1)))
+      return rect
+    }
+
+    // 1. /Link with explicit /Dest array pointing to page 1.
+    const destLink = own(doc.addObject(own(doc.newDictionary())))
+    destLink.put('Type', own(doc.newName('Annot')))
+    destLink.put('Subtype', own(doc.newName('Link')))
+    destLink.put('Rect', makeRect(36, 260, 180, 285))
+    destLink.put('P', page0)
+    const destArr = own(doc.newArray())
+    destArr.push(page1)
+    destArr.push(own(doc.newName('XYZ')))
+    destArr.push(own(doc.newInteger(0)))
+    destArr.push(own(doc.newInteger(400)))
+    destArr.push(own(doc.newInteger(0)))
+    destLink.put('Dest', destArr)
+
+    // 2. /Link with /A << /S /GoTo /D [page1 /Fit] >> pointing to page 1.
+    const gotoPage1Link = own(doc.addObject(own(doc.newDictionary())))
+    gotoPage1Link.put('Type', own(doc.newName('Annot')))
+    gotoPage1Link.put('Subtype', own(doc.newName('Link')))
+    gotoPage1Link.put('Rect', makeRect(36, 220, 180, 245))
+    gotoPage1Link.put('P', page0)
+    const gotoPage1Action = own(doc.newDictionary())
+    gotoPage1Action.put('S', own(doc.newName('GoTo')))
+    const gotoPage1Dest = own(doc.newArray())
+    gotoPage1Dest.push(page1)
+    gotoPage1Dest.push(own(doc.newName('Fit')))
+    gotoPage1Action.put('D', gotoPage1Dest)
+    gotoPage1Link.put('A', gotoPage1Action)
+
+    // 3. /Link with /A << /S /GoTo /D [page2 /Fit] >> pointing to page 2.
+    const gotoPage2Link = own(doc.addObject(own(doc.newDictionary())))
+    gotoPage2Link.put('Type', own(doc.newName('Annot')))
+    gotoPage2Link.put('Subtype', own(doc.newName('Link')))
+    gotoPage2Link.put('Rect', makeRect(36, 180, 180, 205))
+    gotoPage2Link.put('P', page0)
+    const gotoPage2Action = own(doc.newDictionary())
+    gotoPage2Action.put('S', own(doc.newName('GoTo')))
+    const gotoPage2Dest = own(doc.newArray())
+    gotoPage2Dest.push(page2)
+    gotoPage2Dest.push(own(doc.newName('Fit')))
+    gotoPage2Action.put('D', gotoPage2Dest)
+    gotoPage2Link.put('A', gotoPage2Action)
+
+    // 4. /Link with external /URI and a /Next /GoTo pointing to page 2 (must prune /Next when page 2 is not exported).
+    const uriWithNextLink = own(doc.addObject(own(doc.newDictionary())))
+    uriWithNextLink.put('Type', own(doc.newName('Annot')))
+    uriWithNextLink.put('Subtype', own(doc.newName('Link')))
+    uriWithNextLink.put('Rect', makeRect(36, 140, 180, 165))
+    uriWithNextLink.put('P', page0)
+    const uriAction = own(doc.newDictionary())
+    uriAction.put('S', own(doc.newName('URI')))
+    uriAction.put('URI', own(doc.newString('https://example.com/docs')))
+    const nextGotoPage2 = own(doc.newDictionary())
+    nextGotoPage2.put('S', own(doc.newName('GoTo')))
+    const nextDest = own(doc.newArray())
+    nextDest.push(page2)
+    nextDest.push(own(doc.newName('Fit')))
+    nextGotoPage2.put('D', nextDest)
+    uriAction.put('Next', nextGotoPage2)
+    uriWithNextLink.put('A', uriAction)
+
+    const annots = own(doc.newArray())
+    annots.push(destLink)
+    annots.push(gotoPage1Link)
+    annots.push(gotoPage2Link)
+    annots.push(uriWithNextLink)
+    page0.put('Annots', annots)
+
+    const buf = own(doc.saveToBuffer(''))
+    return Uint8Array.from(buf.asUint8Array()).buffer
+  })
+}
+
+function testLinkDestinationRemappingAndNoPageLeak(): void {
+  const srcBytes = buildLinkedThreePagePdf()
+  const srcState = openState(srcBytes, 'linked-three-page-src')
+  try {
+    // Sanity-check source links on page 0 before extract/merge.
+    const srcLinks = loadPageLinks(srcState, 0)
+    const srcInternalTargets = srcLinks
+      .filter((l) => l.kind === 'internal')
+      .map((l) => l.pageIndex)
+    const srcExternalUrls = srcLinks
+      .filter((l) => l.kind === 'external')
+      .map((l) => l.url)
+    assert.deepEqual(srcInternalTargets, [1, 1, 2], 'source page 0 must have internal links to [1, 1, 2]')
+    assert.deepEqual(srcExternalUrls, ['https://example.com/docs'], 'source page 0 must have external URI link')
+
+    // 1. extractPages(srcState, [0]) and extractPagesFromBuffer(srcBytes, [0]):
+    //    must contain 1 page and zero leaked text from unexported pages 1 & 2.
+    for (const [label, exported] of [
+      ['extractPages([0])', extractPages(srcState, [0])],
+      ['extractPagesFromBuffer([0])', extractPagesFromBuffer(srcBytes, [0])],
+    ] as const) {
+      const reopenedState = openState(exported.data, `link-${label}`)
+      try {
+        assert.equal(reopenedState.document.countPages(), 1, `${label}: countPages() must be 1`)
+        const xrefCheck = inspectXrefPagesAndLeaks(
+          reopenedState.document,
+          exported.data,
+          ['Confidential Page 1 Payroll', 'Top Secret Page 2 Keys'],
+        )
+        assert.equal(xrefCheck.pageObjectCount, 1, `${label}: must have exactly 1 /Type /Page object`)
+        assert.deepEqual(xrefCheck.leakedTexts, [], `${label}: must not leak unexported page 1 or 2 content`)
+
+        const links = loadPageLinks(reopenedState, 0)
+        assert.deepEqual(
+          links.filter((l) => l.kind === 'internal'),
+          [],
+          `${label}: internal links to unexported pages must be pruned`,
+        )
+        assert.deepEqual(
+          links.filter((l) => l.kind === 'external').map((l) => l.url),
+          ['https://example.com/docs'],
+          `${label}: external /URI link must be preserved`,
+        )
+      } finally {
+        destroyState(reopenedState)
+      }
+    }
+
+    // 2. extractPages(srcState, [0, 1]):
+    //    must not leak page 2, and page 0 internal links must resolve to [1, 1].
+    {
+      const exported = extractPages(srcState, [0, 1])
+      const reopenedState = openState(exported.data, 'link-extract-0-1')
+      try {
+        assert.equal(reopenedState.document.countPages(), 2, 'extractPages([0, 1]) must have 2 pages')
+        const xrefCheck = inspectXrefPagesAndLeaks(
+          reopenedState.document,
+          exported.data,
+          ['Top Secret Page 2 Keys'],
+        )
+        assert.equal(xrefCheck.pageObjectCount, 2, 'extractPages([0, 1]) must have exactly 2 /Type /Page objects')
+        assert.deepEqual(xrefCheck.leakedTexts, [], 'extractPages([0, 1]) must not leak page 2 content')
+
+        const links = loadPageLinks(reopenedState, 0)
+        const internalTargets = links.filter((l) => l.kind === 'internal').map((l) => l.pageIndex)
+        const externalUrls = links.filter((l) => l.kind === 'external').map((l) => l.url)
+        assert.deepEqual(internalTargets, [1, 1], 'extractPages([0, 1]) page 0 internal links must point to [1, 1]')
+        assert.deepEqual(externalUrls, ['https://example.com/docs'], 'extractPages([0, 1]) must preserve external URI')
+      } finally {
+        destroyState(reopenedState)
+      }
+    }
+
+    // 3. mergePdf appending the 3-page sample after a 1-page destination PDF:
+    //    original page 0 (now merged page 1) internal links must shift to [2, 2, 3],
+    //    and external /URI link must be preserved.
+    {
+      const destBase = createMultiPagePdf(['Dest Cover Page 0'])
+      const destState = openState(destBase, 'link-merge-dest')
+      try {
+        withOperation(destState, 'Merge 3-page linked PDF', () => {
+          mergePdf(destState, srcBytes)
+        })
+        assert.equal(destState.document.countPages(), 4, 'merged PDF must have 4 pages')
+
+        const saved = saveDocument(destState)
+        const reopenedState = openState(saved.data, 'link-merge-reopened')
+        try {
+          assert.equal(reopenedState.document.countPages(), 4)
+          const links = loadPageLinks(reopenedState, 1)
+          const internalTargets = links.filter((l) => l.kind === 'internal').map((l) => l.pageIndex)
+          const externalUrls = links.filter((l) => l.kind === 'external').map((l) => l.url)
+          assert.deepEqual(
+            internalTargets,
+            [2, 2, 3],
+            'merged page 1 internal links must shift accurately to [2, 2, 3]',
+          )
+          assert.deepEqual(
+            externalUrls,
+            ['https://example.com/docs'],
+            'merged page 1 must preserve external /URI link',
+          )
+        } finally {
+          destroyState(reopenedState)
+        }
+      } finally {
+        destroyState(destState)
+      }
+    }
+  } finally {
+    destroyState(srcState)
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   testMergeFidelityAndUndoRedo()
@@ -1357,6 +1578,7 @@ async function main(): Promise<void> {
   testEncryptedExtractPagesFidelity()
   testEphemeralExtractPagesFidelity()
   testCrossPageWidgetLeakAndStructurePreservation()
+  testLinkDestinationRemappingAndNoPageLeak()
   console.log('PDF merge/extract annotation & encryption fidelity tests passed.')
 }
 
