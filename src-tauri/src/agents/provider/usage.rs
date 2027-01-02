@@ -67,27 +67,21 @@ pub(super) fn merge_openai_stream_usage(usage: &mut AgentCacheUsage, reported: &
     let prev_cache_read_tokens = usage.cache_read_tokens;
     let prev_cache_write_tokens = usage.cache_write_tokens;
     usage.measured |= incoming.measured;
-    if incoming.prompt_tokens > 0 {
-        usage.prompt_tokens = incoming.prompt_tokens;
-    }
-    if incoming.cache_read_tokens > 0 {
-        usage.cache_read_tokens = incoming.cache_read_tokens;
-    }
-    if incoming.cache_write_tokens > 0 {
-        usage.cache_write_tokens = incoming.cache_write_tokens;
-    }
-    if incoming.completion_tokens > 0 {
-        usage.completion_tokens = incoming.completion_tokens;
-    }
-    if incoming.reasoning_tokens > 0 {
-        usage.reasoning_tokens = incoming.reasoning_tokens;
-    }
+    usage.prompt_tokens = usage.prompt_tokens.max(incoming.prompt_tokens);
+    usage.cache_read_tokens = usage.cache_read_tokens.max(incoming.cache_read_tokens);
+    usage.cache_write_tokens = usage.cache_write_tokens.max(incoming.cache_write_tokens);
+    usage.completion_tokens = usage.completion_tokens.max(incoming.completion_tokens);
+    usage.reasoning_tokens = usage.reasoning_tokens.max(incoming.reasoning_tokens);
     let prompt_or_cache_changed = usage.prompt_tokens != prev_prompt_tokens
         || usage.cache_read_tokens != prev_cache_read_tokens
         || usage.cache_write_tokens != prev_cache_write_tokens;
     if usage.measured {
-        if let Some(miss) = explicit_miss {
-            usage.cache_miss_tokens = miss;
+        if let Some(miss) = explicit_miss.filter(|&miss| miss > 0 || !was_measured) {
+            usage.cache_miss_tokens = if prompt_or_cache_changed || !was_measured {
+                miss
+            } else {
+                usage.cache_miss_tokens.max(miss)
+            };
         } else if !was_measured || prompt_or_cache_changed {
             usage.cache_miss_tokens = usage
                 .prompt_tokens
@@ -240,5 +234,121 @@ mod tests {
             "totalTokenCount": 0
         })));
         assert_eq!(all_zero.total_tokens, 0);
+    }
+
+    #[test]
+    fn merge_openai_stream_usage_ignores_trailing_zero_explicit_cache_miss() {
+        let mut usage = AgentCacheUsage {
+            requests: 1,
+            ..AgentCacheUsage::default()
+        };
+        merge_openai_stream_usage(
+            &mut usage,
+            &json!({
+                "prompt_tokens": 1000,
+                "prompt_cache_hit_tokens": 800,
+                "prompt_cache_miss_tokens": 200
+            }),
+        );
+        assert!(usage.measured);
+        assert_eq!(usage.cache_miss_tokens, 200);
+        assert!((usage.hit_rate - 0.8).abs() < 1e-9);
+
+        // Trailing chunk carries protobuf/Go default zero for
+        // prompt_cache_miss_tokens alongside completion_tokens.
+        merge_openai_stream_usage(
+            &mut usage,
+            &json!({
+                "completion_tokens": 50,
+                "prompt_cache_miss_tokens": 0
+            }),
+        );
+        assert_eq!(usage.completion_tokens, 50);
+        assert_eq!(usage.cache_miss_tokens, 200);
+        assert!((usage.hit_rate - 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn merge_openai_stream_usage_keeps_monotonic_totals_on_smaller_trailing_chunk() {
+        let mut usage = AgentCacheUsage {
+            requests: 1,
+            ..AgentCacheUsage::default()
+        };
+        merge_openai_stream_usage(
+            &mut usage,
+            &json!({
+                "prompt_tokens": 1000,
+                "prompt_cache_hit_tokens": 800,
+                "prompt_cache_miss_tokens": 200,
+                "completion_tokens": 120,
+                "completion_tokens_details": { "reasoning_tokens": 60 }
+            }),
+        );
+
+        // Trailing chunk emits smaller chunk-local counters.
+        merge_openai_stream_usage(
+            &mut usage,
+            &json!({
+                "prompt_tokens": 100,
+                "prompt_cache_hit_tokens": 50,
+                "prompt_cache_miss_tokens": 10,
+                "completion_tokens": 5,
+                "completion_tokens_details": { "reasoning_tokens": 2 }
+            }),
+        );
+        assert_eq!(usage.prompt_tokens, 1000);
+        assert_eq!(usage.cache_read_tokens, 800);
+        assert_eq!(usage.cache_miss_tokens, 200);
+        assert_eq!(usage.completion_tokens, 120);
+        assert_eq!(usage.reasoning_tokens, 60);
+        assert!((usage.hit_rate - 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn merge_openai_stream_usage_records_initial_full_cache_hit_with_zero_miss() {
+        let mut usage = AgentCacheUsage {
+            requests: 1,
+            ..AgentCacheUsage::default()
+        };
+        merge_openai_stream_usage(
+            &mut usage,
+            &json!({
+                "prompt_tokens": 1000,
+                "prompt_cache_hit_tokens": 1000,
+                "prompt_cache_miss_tokens": 0
+            }),
+        );
+        assert!(usage.measured);
+        assert_eq!(usage.prompt_tokens, 1000);
+        assert_eq!(usage.cache_read_tokens, 1000);
+        assert_eq!(usage.cache_miss_tokens, 0);
+        assert!((usage.hit_rate - 1.0).abs() < 1e-9);
+
+        // Also verify that when cache_read_tokens later settles upward from an
+        // initial pre-cache miss chunk, a trailing zero explicit miss recomputes
+        // to 0 instead of latching the stale miss count.
+        let mut settled = AgentCacheUsage {
+            requests: 1,
+            ..AgentCacheUsage::default()
+        };
+        merge_openai_stream_usage(
+            &mut settled,
+            &json!({
+                "prompt_tokens": 1000,
+                "prompt_cache_miss_tokens": 1000
+            }),
+        );
+        assert_eq!(settled.cache_miss_tokens, 1000);
+        merge_openai_stream_usage(
+            &mut settled,
+            &json!({
+                "prompt_tokens": 1000,
+                "prompt_cache_hit_tokens": 1000,
+                "prompt_cache_miss_tokens": 0
+            }),
+        );
+        assert_eq!(settled.cache_read_tokens, 1000);
+        assert_eq!(settled.cache_miss_tokens, 0);
+        assert!((settled.hit_rate - 1.0).abs() < 1e-9);
     }
 }
