@@ -5,8 +5,29 @@ import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
 import type { PptxViewer } from '@aiden0z/pptx-renderer'
 import { PresentationFileSession } from '../src/lightweight-office/utils/presentation-file-session'
+import { measureThumbnailPaneScale } from '../src/lightweight-office/utils/presentation-interactions'
+import {
+  THUMBNAIL_RENDER_WIDTH,
+  THUMBNAIL_ROW_CHROME_WIDTH,
+} from '../src/lightweight-office/utils/presentation-viewer-constants'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+function extractCssBlock(css: string, header: string): string {
+  const start = css.indexOf(header)
+  assert.ok(start !== -1, `Expected ${header} block in presentation-viewer.css`)
+  const openBrace = css.indexOf('{', start)
+  assert.ok(openBrace !== -1, `Expected opening brace for ${header}`)
+  let depth = 0
+  for (let i = openBrace; i < css.length; i += 1) {
+    if (css[i] === '{') depth += 1
+    else if (css[i] === '}') {
+      depth -= 1
+      if (depth === 0) return css.slice(openBrace + 1, i)
+    }
+  }
+  assert.fail(`Unbalanced braces for ${header}`)
+}
 
 function testPresentationViewerCssGuards() {
   const css = fs.readFileSync(
@@ -22,6 +43,23 @@ function testPresentationViewerCssGuards() {
     '.presentation-thumbnail-host must not declare static will-change',
   )
 
+  const entranceBlock = extractCssBlock(css, '@keyframes presentation-object-entrance')
+  assert.doesNotMatch(
+    entranceBlock,
+    /\bfilter\s*:/,
+    '@keyframes presentation-object-entrance must not animate filter',
+  )
+  assert.match(entranceBlock, /\bopacity\s*:/)
+  assert.match(entranceBlock, /\b(?:translate|transform)\s*:/)
+
+  const emphasisBlock = extractCssBlock(css, '@keyframes presentation-object-emphasis')
+  assert.doesNotMatch(
+    emphasisBlock,
+    /\bfilter\s*:/,
+    '@keyframes presentation-object-emphasis must not animate filter',
+  )
+  assert.match(emphasisBlock, /\b(?:scale|transform)\s*:/)
+
   const reducedMotionStart = css.indexOf('@media (prefers-reduced-motion: reduce)')
   assert.ok(reducedMotionStart !== -1, 'Expected @media (prefers-reduced-motion: reduce) block')
   const reducedMotionSection = css.slice(reducedMotionStart, reducedMotionStart + 800)
@@ -29,6 +67,74 @@ function testPresentationViewerCssGuards() {
   assert.match(reducedMotionSection, /\.presentation-animation-target--emphasis/)
   assert.match(reducedMotionSection, /animation\s*:\s*none/)
   assert.match(reducedMotionSection, /filter\s*:\s*none/)
+}
+
+function testResizeObserverRafBatchingAndCleanupSource() {
+  const source = fs.readFileSync(
+    path.join(root, 'src/lightweight-office/editors/PresentationViewer.tsx'),
+    'utf8',
+  )
+
+  const observerMatches = Array.from(source.matchAll(/new ResizeObserver\(/g))
+  assert.equal(
+    observerMatches.length,
+    2,
+    'Expected two ResizeObserver instances in PresentationViewer.tsx',
+  )
+
+  for (const match of observerMatches) {
+    const idx = match.index ?? 0
+    const windowStart = Math.max(0, idx - 800)
+    const windowEnd = Math.min(source.length, idx + 300)
+    const snippet = source.slice(windowStart, windowEnd)
+    assert.match(
+      snippet,
+      /requestAnimationFrame\(/,
+      'ResizeObserver effect must coalesce updates with requestAnimationFrame',
+    )
+    assert.match(
+      snippet,
+      /cancelAnimationFrame\(/,
+      'ResizeObserver effect must cancel pending animation frames on cleanup',
+    )
+  }
+
+  assert.match(
+    source,
+    /Math\.abs\(nextScale\s*-\s*lastAppliedScale\)\s*<\s*0\.001/,
+    'Thumbnail scale updates must skip writes when delta is below 0.001',
+  )
+}
+
+function testMeasureThumbnailPaneScaleUsesResizeEntryWithoutReflow() {
+  const mockPane = {
+    querySelector() {
+      throw new Error('querySelector must not be called when ResizeObserverEntry provides width')
+    },
+    get clientWidth() {
+      throw new Error('clientWidth must not be read when ResizeObserverEntry provides width')
+    },
+  } as unknown as HTMLElement
+
+  const entryFromContentBox = {
+    contentBoxSize: [{ inlineSize: 280, blockSize: 600 }],
+    contentRect: { width: 200 },
+  } as unknown as ResizeObserverEntry
+  const expectedFromBox = (280 - THUMBNAIL_ROW_CHROME_WIDTH) / THUMBNAIL_RENDER_WIDTH
+  assert.equal(
+    measureThumbnailPaneScale(mockPane, 200, entryFromContentBox),
+    expectedFromBox,
+  )
+
+  const entryFromContentRect = {
+    contentBoxSize: [],
+    contentRect: { width: 240 },
+  } as unknown as ResizeObserverEntry
+  const expectedFromRect = (240 - THUMBNAIL_ROW_CHROME_WIDTH) / THUMBNAIL_RENDER_WIDTH
+  assert.equal(
+    measureThumbnailPaneScale(mockPane, 200, entryFromContentRect),
+    expectedFromRect,
+  )
 }
 
 function testWheelCoalescingAndPassiveNavigationSource() {
@@ -210,6 +316,8 @@ async function testAnimateSlideRestartsWithoutOffsetWidthReflow() {
 
 async function main() {
   testPresentationViewerCssGuards()
+  testResizeObserverRafBatchingAndCleanupSource()
+  testMeasureThumbnailPaneScaleUsesResizeEntryWithoutReflow()
   testWheelCoalescingAndPassiveNavigationSource()
   await testAnimateSlideRestartsWithoutOffsetWidthReflow()
   console.log('presentation rendering performance guards: all tests passed')
