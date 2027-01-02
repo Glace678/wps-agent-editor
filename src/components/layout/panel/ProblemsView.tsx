@@ -113,7 +113,7 @@ export function ProblemsView({
   const [items, setItems] = useState<MarkerItem[]>([])
   const [loading, setLoading] = useState(true)
   const [loadFailed, setLoadFailed] = useState(false)
-  const [scrollTop, setScrollTop] = useState(0)
+  const [scrollRowIndex, setScrollRowIndex] = useState(0)
   const [viewportHeight, setViewportHeight] = useState(0)
   const currentFileRef = useRef<string | null>(currentFile)
   currentFileRef.current = currentFile
@@ -122,6 +122,10 @@ export function ProblemsView({
   const refreshRef = useRef<(() => void) | null>(null)
   const retryRef = useRef<() => void>(() => {})
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
+  const scrollRafRef = useRef<number | null>(null)
+  const latestScrollTopRef = useRef(0)
+  const scrollRowIndexRef = useRef(0)
+  const viewportHeightRef = useRef(0)
 
   useEffect(() => {
     let cancelled = false
@@ -290,10 +294,18 @@ export function ProblemsView({
 
   useEffect(() => {
     currentFileRef.current = currentFile
+    if (scrollRafRef.current !== null) {
+      window.cancelAnimationFrame(scrollRafRef.current)
+      scrollRafRef.current = null
+    }
+    latestScrollTopRef.current = 0
     if (scrollContainerRef.current) {
       scrollContainerRef.current.scrollTop = 0
     }
-    setScrollTop((prev) => (prev === 0 ? prev : 0))
+    if (scrollRowIndexRef.current !== 0) {
+      scrollRowIndexRef.current = 0
+      setScrollRowIndex(0)
+    }
     refreshRef.current?.()
   }, [currentFile])
 
@@ -302,17 +314,64 @@ export function ProblemsView({
   }, [items.length, onCountChange])
 
   useEffect(() => {
+    const cancelPendingScrollRaf = () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current)
+        scrollRafRef.current = null
+      }
+    }
+
+    if (loading || loadFailed) {
+      cancelPendingScrollRaf()
+      return
+    }
+
     const el = scrollContainerRef.current
     if (!el) return
-    const updateHeight = () => {
-      const next = el.clientHeight
-      setViewportHeight((prev) => (prev === next ? prev : next))
+
+    const commitHeight = (rawHeight: number) => {
+      const next = Math.round(rawHeight)
+      if (viewportHeightRef.current === next) return
+      viewportHeightRef.current = next
+      setViewportHeight(next)
     }
-    updateHeight()
-    if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(updateHeight)
+
+    commitHeight(el.clientHeight)
+
+    if (typeof ResizeObserver === 'undefined') {
+      return () => {
+        cancelPendingScrollRaf()
+      }
+    }
+
+    let resizeRafId: number | null = null
+    let pendingHeight: number | null = null
+
+    const observer = new ResizeObserver((entries) => {
+      const entryHeight = entries[0]?.contentRect?.height
+      pendingHeight =
+        typeof entryHeight === 'number' && Number.isFinite(entryHeight)
+          ? entryHeight
+          : null
+      if (resizeRafId !== null) return
+      resizeRafId = window.requestAnimationFrame(() => {
+        resizeRafId = null
+        const nextHeight = pendingHeight !== null ? pendingHeight : el.clientHeight
+        pendingHeight = null
+        commitHeight(nextHeight)
+      })
+    })
     observer.observe(el)
-    return () => observer.disconnect()
+
+    return () => {
+      if (resizeRafId !== null) {
+        window.cancelAnimationFrame(resizeRafId)
+        resizeRafId = null
+      }
+      pendingHeight = null
+      observer.disconnect()
+      cancelPendingScrollRaf()
+    }
   }, [loading, loadFailed])
 
   if (loading) {
@@ -342,8 +401,8 @@ export function ProblemsView({
   const effectiveViewportHeight = viewportHeight > 0 ? viewportHeight : DEFAULT_VIEWPORT_HEIGHT
   const totalHeight = items.length * ROW_HEIGHT
   const maxScrollTop = Math.max(0, totalHeight - effectiveViewportHeight)
-  const clampedScrollTop = Math.min(scrollTop, maxScrollTop)
-  const firstVisibleIndex = Math.floor(clampedScrollTop / ROW_HEIGHT)
+  const maxFirstVisibleIndex = Math.floor(maxScrollTop / ROW_HEIGHT)
+  const firstVisibleIndex = Math.min(scrollRowIndex, maxFirstVisibleIndex)
   const visibleCount = Math.ceil(effectiveViewportHeight / ROW_HEIGHT)
   const startIndex = Math.max(0, firstVisibleIndex - OVERSCAN)
   const endIndex = Math.min(items.length, firstVisibleIndex + visibleCount + OVERSCAN)
@@ -355,8 +414,19 @@ export function ProblemsView({
       ref={scrollContainerRef}
       className="min-h-0 flex-1 overflow-auto"
       onScroll={(event) => {
-        const nextTop = event.currentTarget.scrollTop
-        setScrollTop((prev) => (prev === nextTop ? prev : nextTop))
+        latestScrollTopRef.current = event.currentTarget.scrollTop
+        if (scrollRafRef.current !== null) return
+        scrollRafRef.current = window.requestAnimationFrame(() => {
+          scrollRafRef.current = null
+          const effectiveHeight =
+            viewportHeightRef.current > 0 ? viewportHeightRef.current : DEFAULT_VIEWPORT_HEIGHT
+          const maxTop = Math.max(0, itemsRef.current.length * ROW_HEIGHT - effectiveHeight)
+          const clampedTop = Math.min(Math.max(0, latestScrollTopRef.current), maxTop)
+          const nextFirstVisibleIndex = Math.floor(clampedTop / ROW_HEIGHT)
+          if (scrollRowIndexRef.current === nextFirstVisibleIndex) return
+          scrollRowIndexRef.current = nextFirstVisibleIndex
+          setScrollRowIndex(nextFirstVisibleIndex)
+        })
       }}
       data-testid="problems-list-viewport"
     >
