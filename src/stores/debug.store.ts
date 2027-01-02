@@ -49,6 +49,11 @@ const MAX_CONSOLE_LINES = 2000
 
 let consoleId = 0
 
+function createConsoleLine(line: Omit<DebugConsoleLine, 'id'>): DebugConsoleLine {
+  consoleId += 1
+  return { ...line, id: `c${consoleId}` }
+}
+
 type ScheduledFlush =
   | { kind: 'raf'; id: number }
   | { kind: 'microtask'; token: number }
@@ -150,8 +155,7 @@ function enqueueOutputLine(sessionId: string, line: Omit<DebugConsoleLine, 'id'>
     discardPendingOutput()
   }
   pendingOutputSessionId = sessionId
-  consoleId += 1
-  pendingOutputLines.push({ ...line, id: `c${consoleId}` })
+  pendingOutputLines.push(createConsoleLine(line))
   if (pendingOutputLines.length > MAX_CONSOLE_LINES * 2) {
     pendingOutputLines = pendingOutputLines.slice(-MAX_CONSOLE_LINES)
   }
@@ -227,7 +231,6 @@ export const useDebugStore = create<DebugState>((set, get) => ({
   beginSession: (sessionId, file) => {
     if (get().status !== 'idle' || get().pendingStartId) return false
     discardPendingOutput()
-    consoleId += 1
     set({
       status: 'starting',
       sessionId,
@@ -291,9 +294,8 @@ export const useDebugStore = create<DebugState>((set, get) => ({
 
   endSession: (message) => {
     const pending = takePendingOutputForSession(get().sessionId)
-    consoleId += 1
     const incoming = message
-      ? [...pending, { id: `c${consoleId}`, kind: 'system' as const, text: message }]
+      ? [...pending, createConsoleLine({ kind: 'system', text: message })]
       : pending
     set((state) => ({
       status: 'idle',
@@ -305,16 +307,13 @@ export const useDebugStore = create<DebugState>((set, get) => ({
       frames: [],
       variables: [],
       statusMessage: message ?? '',
-      consoleLines: incoming.length > 0
-        ? appendLinesCapped(state.consoleLines, incoming)
-        : state.consoleLines,
+      consoleLines: appendLinesCapped(state.consoleLines, incoming),
     }))
   },
 
   addConsoleLine: (line) => {
     const pending = takePendingOutputForSession(get().sessionId)
-    consoleId += 1
-    const nextLine: DebugConsoleLine = { ...line, id: `c${consoleId}` }
+    const nextLine = createConsoleLine(line)
     const incoming = pending.length > 0 ? [...pending, nextLine] : [nextLine]
     set((state) => ({
       consoleLines: appendLinesCapped(state.consoleLines, incoming),
