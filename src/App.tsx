@@ -1,11 +1,17 @@
-import { parentDirectory } from '@/lib/path'
+import { isSamePath, parentDirectory } from '@/lib/path'
 import { desktopApi, isTauriAvailable } from '@/platform'
+import { releaseDocumentGrant } from '@/platform/grants'
 import { subscribeDesktopEvent } from '@/lib/desktop-events'
 import { useEffect, useRef, useState } from 'react'
 import { Check, ChevronDown, ChevronUp, Copy, TriangleAlert, X } from 'lucide-react'
 import { AppLayout } from '@/components/layout/AppLayout'
 import { useFileStore } from '@/stores/file.store'
-import { useEditorStore } from '@/stores/editor.store'
+import {
+  createSerialDocumentOpenQueue,
+  requestDocumentNavigation,
+  useEditorStore,
+  type DocumentNavigationOutcome,
+} from '@/stores/editor.store'
 import { usePanelStore } from '@/stores/panel.store'
 import { selectFileSession, useFileSessionStore } from '@/stores/file-session.store'
 import type { FileSessionState } from '@/types/desktop-api'
@@ -291,54 +297,98 @@ export default function App() {
     let disposed = false
     let unlistenOpenFile: (() => void) | undefined
     let unlistenFilesDropped: (() => void) | undefined
-    let drainingStartupFiles = false
-    let pendingStartupDrain = false
+    let pullingStartupFiles = false
+    let pendingStartupPull = false
 
-    const openGrantedFile = async (filePath: string) => {
-      if (disposed) return
+    const openGrantedFile = async (filePath: string): Promise<DocumentNavigationOutcome> => {
+      if (disposed) {
+        return 'cancelled'
+      }
       const fileSeq = ++fileOpenSeqRef.current
       if (isImageFile(filePath)) {
         await desktopApi.files.openExternal(filePath)
-        return
+        return 'committed'
       }
       preloadEditorForPath(filePath)
       const opened = await desktopApi.files.open(filePath)
-      if (disposed || fileOpenSeqRef.current !== fileSeq) return
-      useEditorStore.getState().setCurrentFile(filePath)
+      if (disposed || fileOpenSeqRef.current !== fileSeq) {
+        return 'cancelled'
+      }
+      const outcome = await requestDocumentNavigation(filePath)
+      if (disposed) {
+        return 'cancelled'
+      }
+      if (outcome === 'cancelled') {
+        const currentFile = useEditorStore.getState().currentFile
+        const openFiles = useFileSessionStore.getState().openFiles
+        const alreadyOpen = (currentFile !== null && isSamePath(currentFile, filePath))
+          || openFiles.some((openPath) => isSamePath(openPath, filePath))
+        if (!alreadyOpen) {
+          releaseDocumentGrant(filePath)
+        }
+        return 'cancelled'
+      }
       setRecentFiles(opened.recent)
+      return 'committed'
+    }
+
+    const documentOpenQueue = createSerialDocumentOpenQueue({
+      openDocument: openGrantedFile,
+      onError: (filePath, error) => {
+        console.error('[startup-files] Failed to open startup file', filePath, error)
+      },
+      isDisposed: () => disposed,
+    })
+
+    const pullIncomingStartupFiles = async (): Promise<number> => {
+      if (disposed) {
+        return 0
+      }
+      if (pullingStartupFiles) {
+        pendingStartupPull = true
+        return 0
+      }
+      pullingStartupFiles = true
+      let totalPulled = 0
+      try {
+        do {
+          pendingStartupPull = false
+          const startupFiles = await desktopApi.app.takeStartupFiles()
+          if (disposed) {
+            return totalPulled
+          }
+          totalPulled += startupFiles.length
+          const documentPaths: string[] = []
+          for (const startupFile of startupFiles) {
+            if (disposed) {
+              return totalPulled
+            }
+            if (isImageFile(startupFile.path)) {
+              // Isolate each image file and open externally without blocking
+              // the serial document queue.
+              try {
+                await desktopApi.files.openExternal(startupFile.path)
+              } catch (error) {
+                console.error('[startup-files] Failed to open startup file', startupFile.path, error)
+              }
+              continue
+            }
+            documentPaths.push(startupFile.path)
+          }
+          if (documentPaths.length > 0) {
+            void documentOpenQueue.enqueue(documentPaths)
+          }
+        } while (pendingStartupPull && !disposed)
+      } finally {
+        pullingStartupFiles = false
+      }
+      return totalPulled
     }
 
     const drainStartupFiles = async (): Promise<number> => {
-      if (disposed) return 0
-      if (drainingStartupFiles) {
-        pendingStartupDrain = true
-        return 0
-      }
-      drainingStartupFiles = true
-      let totalOpened = 0
-      try {
-        do {
-          pendingStartupDrain = false
-          const startupFiles = await desktopApi.app.takeStartupFiles()
-          if (disposed) return totalOpened
-          totalOpened += startupFiles.length
-          for (const startupFile of startupFiles) {
-            if (disposed) return totalOpened
-            // Isolate each file: one open()/openExternal() failure must not abort
-            // the rest of the batch. The native one-shot queue is already drained
-            // here, so a failed path is logged (and retried on the next explicit
-            // open) rather than silently dropping the remaining files.
-            try {
-              await openGrantedFile(startupFile.path)
-            } catch (error) {
-              console.error('[startup-files] Failed to open startup file', startupFile.path, error)
-            }
-          }
-        } while (pendingStartupDrain && !disposed)
-      } finally {
-        drainingStartupFiles = false
-      }
-      return totalOpened
+      const totalPulled = await pullIncomingStartupFiles()
+      await documentOpenQueue.waitUntilIdle()
+      return totalPulled
     }
 
     let startupHydrated = false
@@ -403,6 +453,7 @@ export default function App() {
 
     return () => {
       disposed = true
+      documentOpenQueue.clear()
       unlistenOpenFile?.()
       unlistenFilesDropped?.()
     }

@@ -62,6 +62,7 @@
     "test:file-session": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-file-session-persistence.ts",
     "test:presentation-session-history": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-presentation-session-history.ts",
     "test:open-tab-mutation-guard": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-open-tab-mutation-guard.ts",
+    "test:batch-open-navigation-guard": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-batch-open-navigation-guard.ts",
     "test:desktop-channel": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-desktop-channel-contract.ts",
     "test:desktop:perf": "node scripts/desktop-perf/run-desktop-perf.mjs",
     "test:provider-contract": "node --import ./scripts/lib/tsx-web-register.mjs scripts/test-provider-desktop-contract.ts",

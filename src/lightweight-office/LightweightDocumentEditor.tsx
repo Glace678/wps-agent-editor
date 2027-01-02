@@ -445,12 +445,33 @@ export function LightweightDocumentEditor() {
   }, [])
 
   const [savePromptTab, setSavePromptTab] = useState<TabItem | null>(null)
-  const [navigationPrompt, setNavigationPrompt] = useState<{ tab: TabItem; open: () => void } | null>(null)
+  const savePromptTabRef = useRef<TabItem | null>(null)
+  savePromptTabRef.current = savePromptTab
+  const [navigationPrompt, setNavigationPrompt] = useState<{
+    tab: TabItem
+    destination: string | null
+    open: () => void
+    cancel?: () => void
+  } | null>(null)
   const navigationPromptRef = useRef(navigationPrompt)
+  const queuedNavigationRequestsRef = useRef<Array<{
+    destination: string | null
+    open: () => void
+    cancel?: () => void
+  }>>([])
   const clearNavigationPrompt = useCallback(() => {
     navigationPromptRef.current = null
     setNavigationPrompt(null)
   }, [])
+  const cancelNavigationPrompt = useCallback(() => {
+    const activePrompt = navigationPromptRef.current
+    const queued = queuedNavigationRequestsRef.current.splice(0)
+    clearNavigationPrompt()
+    activePrompt?.cancel?.()
+    for (const item of queued) {
+      item.cancel?.()
+    }
+  }, [clearNavigationPrompt])
   const [editorReset, setEditorReset] = useState(0)
   const [externalChangeNotices, setExternalChangeNotices] = useState<Map<string, ExternalChangeNotice>>(
     () => new Map(),
@@ -816,50 +837,75 @@ export function LightweightDocumentEditor() {
   }, [activateTab, resolvedTabId, setIsDirty, updateDirty])
 
   useEffect(() => {
-    let pendingRequest = 0
     let disposed = false
-    const unregister = registerDocumentNavigationGuard((destination, open) => {
+    const unregister = registerDocumentNavigationGuard((destination, open, cancel) => {
       const path = useEditorStore.getState().currentFile
       if (!path || (destination && sameDocumentPath(path, destination))) return false
       syncActiveDirty()
       const active = tabsRef.current.find((tab) => sameDocumentPath(tab.path, path))
       if (!active?.dirty) return false
-      const token = ++pendingRequest
       // Several binary editors first request a Save As destination and then
       // report save success synchronously. Re-check before showing a prompt.
       queueMicrotask(() => {
         const latestPath = useEditorStore.getState().currentFile
-        if (disposed || token !== pendingRequest || !latestPath || !sameDocumentPath(latestPath, path)) return
-        const current = tabsRef.current.find((tab) => tab.id === active.id)
-        if (!current?.dirty) open()
-        else if (!savePromptTab && !guardResolveRef.current && !navigationPromptRef.current) {
-          const prompt = { tab: current, open }
-          navigationPromptRef.current = prompt
-          setNavigationPrompt(prompt)
+        if (disposed || !latestPath || !sameDocumentPath(latestPath, path)) {
+          cancel?.()
+          return
         }
+        const current = tabsRef.current.find((tab) => tab.id === active.id)
+        if (!current?.dirty) {
+          open()
+          return
+        }
+        if (savePromptTabRef.current || guardResolveRef.current) {
+          cancel?.()
+          return
+        }
+        if (navigationPromptRef.current) {
+          queuedNavigationRequestsRef.current.push({ destination, open, cancel })
+          return
+        }
+        const prompt = { tab: current, destination, open, cancel }
+        navigationPromptRef.current = prompt
+        setNavigationPrompt(prompt)
       })
       return true
     })
     return () => {
       disposed = true
       unregister()
+      const activePrompt = navigationPromptRef.current
+      const queued = queuedNavigationRequestsRef.current.splice(0)
+      navigationPromptRef.current = null
+      activePrompt?.cancel?.()
+      for (const item of queued) {
+        item.cancel?.()
+      }
     }
-  }, [savePromptTab, syncActiveDirty])
+  }, [syncActiveDirty])
 
   const saveBeforeNavigate = useCallback(async () => {
     if (!navigationPrompt) return
     await saveTab(navigationPrompt.tab, () => navigationPromptRef.current === navigationPrompt)
     if (navigationPromptRef.current !== navigationPrompt) return
+    const queued = queuedNavigationRequestsRef.current.splice(0)
     clearNavigationPrompt()
     navigationPrompt.open()
+    for (const item of queued) {
+      item.open()
+    }
   }, [clearNavigationPrompt, navigationPrompt, saveTab])
 
   const discardBeforeNavigate = useCallback(() => {
     if (!navigationPrompt) return
+    const queued = queuedNavigationRequestsRef.current.splice(0)
     updateDirty(false)
     setEditorReset((reset) => reset + 1)
     clearNavigationPrompt()
     navigationPrompt.open()
+    for (const item of queued) {
+      item.open()
+    }
   }, [clearNavigationPrompt, navigationPrompt, updateDirty])
 
   useEffect(() => {
@@ -897,24 +943,38 @@ export function LightweightDocumentEditor() {
     setCurrentFile,
   ])
 
+  const ensureTabForPath = useCallback((targetPath: string) => {
+    const existing = tabsRef.current.find((tab) => sameDocumentPath(tab.path, targetPath))
+    if (!existing) {
+      const pendingId = pendingTabRef.current && sameDocumentPath(pendingTabRef.current.path, targetPath)
+        ? pendingTabRef.current.id
+        : undefined
+      pendingTabRef.current = null
+      const newTab = createTab(targetPath, pendingId)
+      const nextTabs = [...tabsRef.current, newTab]
+      tabsRef.current = nextTabs
+      setTabs(nextTabs)
+      activateTab(newTab.id)
+    } else if (activeTabIdRef.current !== existing.id) {
+      activateTab(existing.id)
+    }
+  }, [activateTab])
+
+  useEffect(() => {
+    return useEditorStore.subscribe((state, prevState) => {
+      const nextPath = state.currentFile
+      if (!nextPath || nextPath === prevState.currentFile) {
+        return
+      }
+      ensureTabForPath(nextPath)
+    })
+  }, [ensureTabForPath])
+
   useLayoutEffect(() => {
     if (currentFile) {
-      const existing = tabsRef.current.find((tab) => sameDocumentPath(tab.path, currentFile))
-      if (!existing) {
-        const pendingId = pendingTabRef.current && sameDocumentPath(pendingTabRef.current.path, currentFile)
-          ? pendingTabRef.current.id
-          : undefined
-        pendingTabRef.current = null
-        const newTab = createTab(currentFile, pendingId)
-        const nextTabs = [...tabsRef.current, newTab]
-        tabsRef.current = nextTabs
-        setTabs(nextTabs)
-        activateTab(newTab.id)
-      } else if (activeTabIdRef.current !== existing.id) {
-        activateTab(existing.id)
-      }
+      ensureTabForPath(currentFile)
     }
-  }, [activateTab, currentFile, resolvedTabId])
+  }, [currentFile, ensureTabForPath, resolvedTabId])
 
   useEffect(() => {
     if (!sessionReadyToPersist) return
@@ -1447,7 +1507,7 @@ export function LightweightDocumentEditor() {
           filePath={navigationPrompt.tab.path}
           onSave={saveBeforeNavigate}
           onDontSave={discardBeforeNavigate}
-          onCancel={clearNavigationPrompt}
+          onCancel={cancelNavigationPrompt}
         />
       )}
       {guardPromptTab && (
