@@ -88,8 +88,13 @@ function getTabButtons(doc) {
   return [...doc.querySelectorAll('[data-testid="shell-document-tab-bar"] [role="tab"]')]
 }
 
+function getTabId(tabEl) {
+  return tabEl.closest('[data-document-tab-id]')?.getAttribute('data-document-tab-id') ?? tabEl.getAttribute('data-document-tab-id')
+}
+
 function getTabCloseButton(tabEl) {
-  return tabEl.querySelector('button[aria-label]') ?? tabEl.querySelector('button')
+  const wrapper = tabEl.closest('[data-document-tab-id]') ?? tabEl
+  return wrapper.querySelector('button:not([role="tab"])')
 }
 
 function isTabDirty(tabEl) {
@@ -132,7 +137,7 @@ async function run() {
     await flushRender(act)
 
     assert.equal(getTabButtons(document).length, 1, 'opening /ws/doc.md creates tab-1')
-    const tab1Id = getTabButtons(document)[0].getAttribute('data-document-tab-id')
+    const tab1Id = getTabId(getTabButtons(document)[0])
     assert.ok(tab1Id, 'tab-1 must have a data-document-tab-id')
     const tab1Props = spyRegistry.byKind.text.at(-1)
     assert.ok(tab1Props, 'TextEditor must have rendered for tab-1')
@@ -155,7 +160,7 @@ async function run() {
     await flushRender(act)
 
     assert.equal(getTabButtons(document).length, 1, 'reopening /ws/doc.md creates tab-2')
-    const tab2Id = getTabButtons(document)[0].getAttribute('data-document-tab-id')
+    const tab2Id = getTabId(getTabButtons(document)[0])
     assert.ok(tab2Id, 'tab-2 must have a data-document-tab-id')
     assert.notEqual(tab1Id, tab2Id, 'reopening the same path must mint a new unique tab.id')
     const tab2Props = spyRegistry.byKind.text.at(-1)

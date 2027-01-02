@@ -24,6 +24,10 @@ export interface DocumentTabBarItem {
   kind?: 'word' | 'excel' | 'slide' | 'pdf' | 'text' | 'code' | 'unknown'
 }
 
+export function getDocumentTabDomId(tabIdPrefix: string, tabId: string): string {
+  return `${tabIdPrefix}-tab-${encodeURIComponent(tabId)}`
+}
+
 interface DocumentTabBarProps {
   tabs: DocumentTabBarItem[]
   activeTabId: string
@@ -34,6 +38,10 @@ interface DocumentTabBarProps {
   /** Show recognizable file-type badges (LightweightDocumentEditor shell). */
   showKindIcons?: boolean
   testId?: string
+  /** DOM id of the controlled tabpanel element, wired to each tab's aria-controls. */
+  panelId?: string
+  /** Prefix used to derive stable per-tab DOM ids (defaults to testId). */
+  tabIdPrefix?: string
 }
 
 interface FileTypeBadgeProps {
@@ -145,28 +153,44 @@ export const DocumentTabBar = memo(function DocumentTabBar({
   onNew,
   showKindIcons = false,
   testId = 'document-tab-bar',
+  panelId,
+  tabIdPrefix,
 }: DocumentTabBarProps) {
   const { t } = useTranslation()
   const [draggingId, setDraggingId] = useState<string | null>(null)
   const [dropTargetId, setDropTargetId] = useState<string | null>(null)
   const [tabWidths, setTabWidths] = useState<Record<string, number>>({})
   const dragIdRef = useRef<string | null>(null)
-  const tabListRef = useRef<HTMLDivElement | null>(null)
   const stripRef = useRef<HTMLDivElement | null>(null)
-  const tabElementsRef = useRef<Map<string, HTMLDivElement>>(new Map())
-  const tabRefCallbacksRef = useRef<Map<string, (el: HTMLDivElement | null) => void>>(new Map())
+  const tabElementsRef = useRef<Map<string, HTMLButtonElement>>(new Map())
+  const tabWrapperElementsRef = useRef<Map<string, HTMLDivElement>>(new Map())
+  const tabRefCallbacksRef = useRef<Map<string, (el: HTMLButtonElement | null) => void>>(new Map())
+  const tabWrapperRefCallbacksRef = useRef<Map<string, (el: HTMLDivElement | null) => void>>(new Map())
   const focusFrameRef = useRef<number | null>(null)
   const pendingCloseFocusRef = useRef<{ closedId: string; fallbackId: string | null } | null>(null)
   const hasTabs = tabs.length > 0
+  const resolvedTabIdPrefix = tabIdPrefix ?? testId
 
   const getTabRefCallback = useCallback((tabId: string) => {
     let callback = tabRefCallbacksRef.current.get(tabId)
     if (!callback) {
-      callback = (el: HTMLDivElement | null) => {
+      callback = (el: HTMLButtonElement | null) => {
         if (el) tabElementsRef.current.set(tabId, el)
         else tabElementsRef.current.delete(tabId)
       }
       tabRefCallbacksRef.current.set(tabId, callback)
+    }
+    return callback
+  }, [])
+
+  const getTabWrapperRefCallback = useCallback((tabId: string) => {
+    let callback = tabWrapperRefCallbacksRef.current.get(tabId)
+    if (!callback) {
+      callback = (el: HTMLDivElement | null) => {
+        if (el) tabWrapperElementsRef.current.set(tabId, el)
+        else tabWrapperElementsRef.current.delete(tabId)
+      }
+      tabWrapperRefCallbacksRef.current.set(tabId, callback)
     }
     return callback
   }, [])
@@ -176,6 +200,11 @@ export const DocumentTabBar = memo(function DocumentTabBar({
     for (const id of tabRefCallbacksRef.current.keys()) {
       if (!liveIds.has(id)) {
         tabRefCallbacksRef.current.delete(id)
+      }
+    }
+    for (const id of tabWrapperRefCallbacksRef.current.keys()) {
+      if (!liveIds.has(id)) {
+        tabWrapperRefCallbacksRef.current.delete(id)
       }
     }
   }, [tabs])
@@ -191,7 +220,7 @@ export const DocumentTabBar = memo(function DocumentTabBar({
       if (!el) return
       el.focus({ preventScroll: true })
       if (options?.scrollIntoView) {
-        el.scrollIntoView?.({
+        ;(tabWrapperElementsRef.current.get(tabId) ?? el).scrollIntoView?.({
           block: 'nearest',
           inline: 'nearest',
         })
@@ -231,7 +260,7 @@ export const DocumentTabBar = memo(function DocumentTabBar({
       if (!pendingCloseFocusRef.current) return
       const target = event.target
       if (!target || target === document.body || target === document.documentElement) return
-      if (isNodeInsideElement(tabListRef.current, target)) return
+      if (isNodeInsideElement(stripRef.current, target)) return
       if (isDialogElement(target)) return
       pendingCloseFocusRef.current = null
     }
@@ -244,7 +273,7 @@ export const DocumentTabBar = memo(function DocumentTabBar({
 
   useEffect(() => {
     if (!activeTabId) return
-    tabElementsRef.current.get(activeTabId)?.scrollIntoView?.({
+    ;(tabWrapperElementsRef.current.get(activeTabId) ?? tabElementsRef.current.get(activeTabId))?.scrollIntoView?.({
       block: 'nearest',
       inline: 'nearest',
     })
@@ -261,7 +290,7 @@ export const DocumentTabBar = memo(function DocumentTabBar({
       activeEl == null
       || activeEl === document.body
       || activeEl === document.documentElement
-      || isNodeInsideElement(tabListRef.current, activeEl)
+      || isNodeInsideElement(stripRef.current, activeEl)
     if (!canHandoffFocus) return
     const targetId = pending.fallbackId && tabs.some((tab) => tab.id === pending.fallbackId)
       ? pending.fallbackId
@@ -272,11 +301,14 @@ export const DocumentTabBar = memo(function DocumentTabBar({
   const requestCloseTab = useCallback(
     (tabId: string) => {
       const tabEl = tabElementsRef.current.get(tabId)
+      const wrapperEl = tabWrapperElementsRef.current.get(tabId)
       const activeEl = typeof document !== 'undefined' ? document.activeElement : null
       const tabHasFocus = Boolean(
-        tabEl
-        && activeEl
-        && (activeEl === tabEl || (typeof tabEl.contains === 'function' && tabEl.contains(activeEl as Node))),
+        activeEl
+        && (
+          (tabEl && (activeEl === tabEl || (typeof tabEl.contains === 'function' && tabEl.contains(activeEl as Node))))
+          || (wrapperEl && (activeEl === wrapperEl || (typeof wrapperEl.contains === 'function' && wrapperEl.contains(activeEl as Node))))
+        ),
       )
       if (tabHasFocus) {
         const index = tabs.findIndex((tab) => tab.id === tabId)
@@ -309,7 +341,7 @@ export const DocumentTabBar = memo(function DocumentTabBar({
 
     // Snapshot measured widths of all tabs for fluid displacement calculations
     const widths: Record<string, number> = {}
-    tabElementsRef.current.forEach((el, id) => {
+    tabWrapperElementsRef.current.forEach((el, id) => {
       if (el) widths[id] = el.offsetWidth
     })
     setTabWidths(widths)
@@ -373,6 +405,11 @@ export const DocumentTabBar = memo(function DocumentTabBar({
       onSelect(tabId)
       return
     }
+    if (event.key === 'Delete') {
+      event.preventDefault()
+      requestCloseTab(tabId)
+      return
+    }
     // Ctrl+Shift+Arrow: move tab in the strip (keyboard reorder). This must be
     // checked before the plain arrow-key branches, which would otherwise intercept
     // the same keys and switch tabs instead of reordering.
@@ -416,15 +453,14 @@ export const DocumentTabBar = memo(function DocumentTabBar({
   return (
     <TooltipProvider delayDuration={200}>
       <div
-        ref={tabListRef}
         className="flex min-h-[38px] shrink-0 items-center gap-1.5 border-b border-border bg-muted/40 px-2 select-none"
-        role="tablist"
-        aria-label={t('notepad.documentTabs')}
         data-testid={testId}
         dir="ltr"
       >
         <div
           ref={stripRef}
+          role="tablist"
+          aria-label={t('notepad.documentTabs')}
           className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto overflow-y-hidden py-1 [scrollbar-width:thin] [&::-webkit-scrollbar]:h-1.5 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-muted-foreground/30 hover:[&::-webkit-scrollbar-thumb]:bg-muted-foreground/50"
           data-testid={`${testId}-strip`}
         >
@@ -446,15 +482,13 @@ export const DocumentTabBar = memo(function DocumentTabBar({
 
             const disambiguation = disambiguations[tab.id]
             const accessibleTabName = disambiguation ? `${tab.name} (${disambiguation})` : tab.name
+            const tabDomId = getDocumentTabDomId(resolvedTabIdPrefix, tab.id)
 
             return (
               <Tooltip key={tab.id} open={draggingId ? false : undefined}>
                 <TooltipTrigger asChild>
                   <div
-                    ref={getTabRefCallback(tab.id)}
-                    role="tab"
-                    aria-selected={active}
-                    tabIndex={active ? 0 : -1}
+                    ref={getTabWrapperRefCallback(tab.id)}
                     draggable
                     data-document-tab-id={tab.id}
                     data-agent-attachment-path={tab.path}
@@ -466,7 +500,7 @@ export const DocumentTabBar = memo(function DocumentTabBar({
                         : 'background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease',
                     }}
                     className={cn(
-                      'group relative flex h-[30px] flex-1 min-w-[112px] max-w-[200px] shrink-0 cursor-grab items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-all active:cursor-grabbing select-none',
+                      'group relative flex h-[30px] flex-1 min-w-[112px] max-w-[200px] shrink-0 cursor-grab items-center gap-1 rounded-lg border pr-2 text-xs transition-all active:cursor-grabbing select-none has-[[role="tab"]:focus-visible]:ring-2 has-[[role="tab"]:focus-visible]:ring-ring has-[[role="tab"]:focus-visible]:ring-inset',
                       draggingId !== null && 'will-change-transform',
                       active
                         ? 'border-border bg-card text-card-foreground font-medium shadow-xs'
@@ -474,10 +508,6 @@ export const DocumentTabBar = memo(function DocumentTabBar({
                       isDragging && 'opacity-30 border-dashed border-primary/50 bg-primary/5 scale-[0.98]',
                       isDropTarget && 'ring-1 ring-inset ring-primary/80',
                     )}
-                    onClick={() => {
-                      pendingCloseFocusRef.current = null
-                      onSelect(tab.id)
-                    }}
                     onMouseDown={(event: ReactMouseEvent<HTMLDivElement>) => {
                       if (event.button === 1) {
                         event.preventDefault()
@@ -488,7 +518,6 @@ export const DocumentTabBar = memo(function DocumentTabBar({
                       event.preventDefault()
                       requestCloseTab(tab.id)
                     }}
-                    onKeyDown={(event) => onTabKeyDown(event, tab.id)}
                     onDragStart={(event) => onDragStart(event, tab.id)}
                     onDragEnd={onDragEnd}
                     onDragOver={(event) => onDragOver(event, tab.id)}
@@ -500,29 +529,46 @@ export const DocumentTabBar = memo(function DocumentTabBar({
                       }
                     }}
                   >
-                    <div className="flex shrink-0 items-center justify-center">
-                      {showKindIcons ? <KindIcon tab={tab} /> : null}
-                    </div>
-                    <span className="flex min-w-0 flex-1 items-baseline gap-1 overflow-hidden text-xs">
-                      <span className="min-w-0 shrink truncate">{tab.name}</span>
-                      {disambiguation ? (
-                        <span
-                          className="min-w-0 max-w-[45%] shrink-0 truncate text-[11px] font-normal text-muted-foreground/80"
-                          data-testid={`document-tab-disambiguation-${tab.id}`}
-                        >
-                          {disambiguation}
-                        </span>
-                      ) : null}
-                    </span>
+                    <button
+                      ref={getTabRefCallback(tab.id)}
+                      type="button"
+                      role="tab"
+                      id={tabDomId}
+                      aria-selected={active}
+                      aria-controls={panelId}
+                      tabIndex={active ? 0 : -1}
+                      className="flex h-full min-w-0 flex-1 cursor-grab items-center gap-1.5 pl-2.5 text-left active:cursor-grabbing focus-visible:outline-none"
+                      onClick={() => {
+                        pendingCloseFocusRef.current = null
+                        onSelect(tab.id)
+                      }}
+                      onKeyDown={(event) => onTabKeyDown(event, tab.id)}
+                    >
+                      <span className="flex shrink-0 items-center justify-center">
+                        {showKindIcons ? <KindIcon tab={tab} /> : null}
+                      </span>
+                      <span className="flex min-w-0 flex-1 items-baseline gap-1 overflow-hidden text-xs">
+                        <span className="min-w-0 shrink truncate">{tab.name}</span>
+                        {disambiguation ? (
+                          <span
+                            className="min-w-0 max-w-[45%] shrink-0 truncate text-[11px] font-normal text-muted-foreground/80"
+                            data-testid={`document-tab-disambiguation-${tab.id}`}
+                          >
+                            {disambiguation}
+                          </span>
+                        ) : null}
+                      </span>
+                    </button>
                     <div className="relative flex h-full w-[18px] shrink-0 items-center justify-center -mr-0.5">
                       <button
                         type="button"
+                        tabIndex={-1}
                         className={cn(
-                          'group/btn relative flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full',
+                          'group/btn relative flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                           tab.dirty
-                            ? 'opacity-85 hover:opacity-100 hover:bg-red-500/20 text-foreground hover:text-red-600 dark:hover:text-red-400'
+                            ? 'opacity-85 hover:opacity-100 focus-visible:opacity-100 hover:bg-red-500/20 text-foreground hover:text-red-600 dark:hover:text-red-400'
                             : active
-                              ? 'opacity-70 hover:opacity-100 hover:bg-red-500/20 text-foreground hover:text-red-600 dark:hover:text-red-400'
+                              ? 'opacity-70 hover:opacity-100 focus-visible:opacity-100 hover:bg-red-500/20 text-foreground hover:text-red-600 dark:hover:text-red-400'
                               : 'opacity-0 group-hover:opacity-60 focus-visible:opacity-100 hover:!opacity-100 hover:bg-red-500/20 text-muted-foreground hover:text-red-600 dark:hover:text-red-400',
                         )}
                         aria-label={t('notepad.closeFile', { name: accessibleTabName })}
@@ -540,16 +586,16 @@ export const DocumentTabBar = memo(function DocumentTabBar({
                         {tab.dirty ? (
                           <>
                             <span
-                              className="h-2 w-2 shrink-0 rounded-full bg-foreground/75 group-hover/btn:hidden"
+                              className="h-2 w-2 shrink-0 rounded-full bg-foreground/75 group-hover/btn:hidden group-focus-visible/btn:hidden"
                               aria-hidden="true"
                             />
                             <X
-                              className="hidden h-3.5 w-3.5 text-red-600 dark:text-red-400 group-hover/btn:block"
+                              className="hidden h-3.5 w-3.5 text-red-600 dark:text-red-400 group-hover/btn:block group-focus-visible/btn:block"
                               aria-hidden="true"
                             />
                           </>
                         ) : (
-                          <X className="h-3.5 w-3.5" />
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
                         )}
                       </button>
                     </div>

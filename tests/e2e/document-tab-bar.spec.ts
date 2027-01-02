@@ -113,7 +113,7 @@ test('Enter and Space on focused tab close button close the tab and hand focus t
   await expect(tabBar.getByRole('tab')).toHaveCount(4)
 
   // Press Enter on beta.txt's close button -> closes beta.txt, focuses adjacent gamma.txt
-  const betaClose = tabBar.getByRole('tab').filter({ hasText: 'beta.txt' }).locator('button')
+  const betaClose = tabBar.locator('[data-document-tab-id]').filter({ hasText: 'beta.txt' }).locator('button:not([role="tab"])')
   await betaClose.focus()
   await page.keyboard.press('Enter')
   await expect(tabBar.getByRole('tab')).toHaveCount(3)
@@ -121,7 +121,7 @@ test('Enter and Space on focused tab close button close the tab and hand focus t
   await expect(tabBar.getByRole('tab').filter({ hasText: 'gamma.txt' })).toBeFocused()
 
   // Press Space on delta.txt's close button (last tab) -> closes delta.txt, focuses previous gamma.txt
-  const deltaClose = tabBar.getByRole('tab').filter({ hasText: 'delta.txt' }).locator('button')
+  const deltaClose = tabBar.locator('[data-document-tab-id]').filter({ hasText: 'delta.txt' }).locator('button:not([role="tab"])')
   await deltaClose.focus()
   await page.keyboard.press('Space')
   await expect(tabBar.getByRole('tab')).toHaveCount(2)
@@ -145,15 +145,15 @@ test('14 open tabs scroll horizontally, keep close buttons readable, pin new-tab
   const metrics = await page.evaluate(() => {
     const bar = document.querySelector<HTMLElement>('[data-testid="shell-document-tab-bar"]')!
     const stripEl = document.querySelector<HTMLElement>('[data-testid="shell-document-tab-bar-strip"]')!
-    const tabs = Array.from(stripEl.querySelectorAll<HTMLElement>('[role="tab"]'))
-    const closeButtons = tabs.map((tab) => tab.querySelector<HTMLButtonElement>('button')!)
+    const tabItems = Array.from(stripEl.querySelectorAll<HTMLElement>('[data-document-tab-id]'))
+    const closeButtons = tabItems.map((item) => item.querySelector<HTMLButtonElement>('button:not([role="tab"])')!)
     const newBtn = bar.querySelector<HTMLButtonElement>(':scope > button')!
     const stripStyle = getComputedStyle(stripEl)
     return {
       overflowX: stripStyle.overflowX,
       scrollWidth: stripEl.scrollWidth,
       clientWidth: stripEl.clientWidth,
-      minTabWidth: Math.min(...tabs.map((tab) => tab.getBoundingClientRect().width)),
+      minTabWidth: Math.min(...tabItems.map((item) => item.getBoundingClientRect().width)),
       minCloseBtnWidth: Math.min(...closeButtons.map((btn) => btn.getBoundingClientRect().width)),
       minCloseBtnHeight: Math.min(...closeButtons.map((btn) => btn.getBoundingClientRect().height)),
       newBtnRight: newBtn.getBoundingClientRect().right,
@@ -217,7 +217,7 @@ test('middle-click closes target tab once and Notepad File > Close tab removes t
   await expect(tabBar.getByRole('tab').filter({ hasText: 'two.txt' })).toHaveCount(0)
 
   // Middle-click directly on three.txt's close button closes only three.txt (does not double-close)
-  await tabBar.getByRole('tab').filter({ hasText: 'three.txt' }).locator('button').click({ button: 'middle' })
+  await tabBar.locator('[data-document-tab-id]').filter({ hasText: 'three.txt' }).locator('button:not([role="tab"])').click({ button: 'middle' })
   await expect(tabBar.getByRole('tab')).toHaveCount(1)
   await expect(tabBar.getByRole('tab').filter({ hasText: 'one.txt' })).toHaveCount(1)
 
@@ -244,7 +244,7 @@ test('closing a dirty tab via keyboard close button waits for SaveConfirmDialog 
   await expect(editor).toHaveValue('initial')
   await editor.fill('unsaved change')
 
-  const dirtyClose = tabBar.getByRole('tab').filter({ hasText: 'dirty.txt' }).locator('button')
+  const dirtyClose = tabBar.locator('[data-document-tab-id]').filter({ hasText: 'dirty.txt' }).locator('button:not([role="tab"])')
   await dirtyClose.focus()
   await page.keyboard.press('Enter')
 
@@ -259,4 +259,88 @@ test('closing a dirty tab via keyboard close button waits for SaveConfirmDialog 
   await expect(dialog).toBeHidden()
   await expect(tabBar.getByRole('tab')).toHaveCount(1)
   await expect(tabBar.getByRole('tab').filter({ hasText: 'next.txt' })).toBeFocused()
+})
+
+test('WAI-ARIA tabs structure: single Tab exit, tabpanel association, Delete close, click switch, and drag reorder', async ({ page }) => {
+  const files: MockFileSpec[] = [
+    { path: '/mock/first.txt', content: 'first body' },
+    { path: '/mock/second.txt', content: 'second body' },
+    { path: '/mock/third.txt', content: 'third body' },
+    { path: '/mock/fourth.txt', content: 'fourth body' },
+  ]
+  await installTextTabsDesktopMock(page, files, '/mock/first.txt')
+  await page.goto('/')
+
+  const tabBar = page.getByTestId('shell-document-tab-bar')
+  const tabList = tabBar.getByRole('tablist')
+  await expect(tabBar.getByRole('tab')).toHaveCount(4)
+
+  // Structural WAI-ARIA assertions
+  const ariaCheck = await page.evaluate(() => {
+    const bar = document.querySelector<HTMLElement>('[data-testid="shell-document-tab-bar"]')!
+    const list = bar.querySelector<HTMLElement>('[role="tablist"]')!
+    const nestedButtonsInTabs = bar.querySelectorAll('[role="tab"] button').length
+    const directButtonsInTablist = list.querySelectorAll(':scope > button').length
+    const activeTab = list.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')!
+    const panelId = activeTab.getAttribute('aria-controls')
+    const panel = panelId ? document.getElementById(panelId) : null
+    const closeButtons = Array.from(list.querySelectorAll<HTMLButtonElement>('button:not([role="tab"])'))
+    return {
+      nestedButtonsInTabs,
+      directButtonsInTablist,
+      activeTabId: activeTab.id,
+      panelId,
+      panelRole: panel?.getAttribute('role'),
+      panelLabelledBy: panel?.getAttribute('aria-labelledby'),
+      allCloseButtonsTabIndexMinusOne: closeButtons.length === 4 && closeButtons.every((b) => b.tabIndex === -1),
+    }
+  })
+
+  expect(ariaCheck.nestedButtonsInTabs).toBe(0)
+  expect(ariaCheck.directButtonsInTablist).toBe(0)
+  expect(ariaCheck.activeTabId).toBeTruthy()
+  expect(ariaCheck.panelId).toBeTruthy()
+  expect(ariaCheck.panelRole).toBe('tabpanel')
+  expect(ariaCheck.panelLabelledBy).toBe(ariaCheck.activeTabId)
+  expect(ariaCheck.allCloseButtonsTabIndexMinusOne).toBe(true)
+
+  // Focusing the active tab and pressing Tab once exits role="tablist" directly
+  const firstTab = tabList.getByRole('tab').filter({ hasText: 'first.txt' })
+  await firstTab.focus()
+  await expect(firstTab).toBeFocused()
+  await page.keyboard.press('Tab')
+
+  const focusOutsideTablist = await page.evaluate(() => {
+    const list = document.querySelector<HTMLElement>('[data-testid="shell-document-tab-bar"] [role="tablist"]')!
+    const active = document.activeElement
+    return Boolean(active && !list.contains(active))
+  })
+  expect(focusOutsideTablist).toBe(true)
+
+  // Mouse click switches tab and updates tabpanel aria-labelledby
+  const secondTab = tabList.getByRole('tab').filter({ hasText: 'second.txt' })
+  await secondTab.click()
+  await expect(secondTab).toHaveAttribute('aria-selected', 'true')
+  await expect(page.getByTestId('text-editor-input')).toHaveValue('second body')
+  const secondTabId = await secondTab.getAttribute('id')
+  await expect(page.locator('#shell-document-tabpanel')).toHaveAttribute('aria-labelledby', secondTabId!)
+
+  // ArrowRight roving focus + Delete closes focused tab and transfers focus to adjacent tab
+  await secondTab.focus()
+  await page.keyboard.press('ArrowRight')
+  const thirdTab = tabList.getByRole('tab').filter({ hasText: 'third.txt' })
+  await expect(thirdTab).toBeFocused()
+  await page.keyboard.press('Delete')
+  await expect(tabList.getByRole('tab')).toHaveCount(3)
+  await expect(tabList.getByRole('tab').filter({ hasText: 'third.txt' })).toHaveCount(0)
+  await expect(tabList.getByRole('tab').filter({ hasText: 'fourth.txt' })).toBeFocused()
+
+  // Drag reorder moves first.txt after fourth.txt
+  const firstWrapper = tabBar.locator('[data-document-tab-id]').filter({ hasText: 'first.txt' })
+  const fourthWrapper = tabBar.locator('[data-document-tab-id]').filter({ hasText: 'fourth.txt' })
+  await firstWrapper.dragTo(fourthWrapper)
+  const orderedPaths = await tabList.locator('[data-document-tab-id]').evaluateAll(
+    (els) => els.map((el) => el.getAttribute('data-agent-attachment-path')),
+  )
+  expect(orderedPaths).toEqual(['/mock/second.txt', '/mock/fourth.txt', '/mock/first.txt'])
 })

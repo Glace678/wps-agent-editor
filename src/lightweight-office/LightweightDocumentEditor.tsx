@@ -32,7 +32,7 @@ import {
 import { tabIndexByOffset } from './document-tabs'
 
 export { canSaveAsToPath }
-import { DocumentTabBar } from './components/DocumentTabBar'
+import { DocumentTabBar, getDocumentTabDomId } from './components/DocumentTabBar'
 import { SaveConfirmDialog } from './components/SaveConfirmDialog'
 import { registerCloseGuardHandler } from '@/lib/close-guard'
 import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window-events'
@@ -1364,6 +1364,10 @@ export function LightweightDocumentEditor() {
     )
   }
 
+  const shellTabIdPrefix = 'shell-document-tab-bar'
+  const shellPanelId = 'shell-document-tabpanel'
+  const activeTabDomId = activeTabId ? getDocumentTabDomId(shellTabIdPrefix, activeTabId) : undefined
+
   return (
     <EditorPanel>
       <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
@@ -1377,6 +1381,8 @@ export function LightweightDocumentEditor() {
             onNew={newDocument}
             showKindIcons
             testId="shell-document-tab-bar"
+            panelId={shellPanelId}
+            tabIdPrefix={shellTabIdPrefix}
           />
         )}
         {externalChangeBannerMode && activeTab && (
@@ -1423,7 +1429,14 @@ export function LightweightDocumentEditor() {
         )}
         {/* Distinct editor engines own distinct DOM and observer lifetimes.
             Do not hide the previous engine inside a reused, suspended boundary. */}
-        <Fragment key={(kind ?? 'empty') + ':' + editorReset}>{renderContent()}</Fragment>
+        <div
+          id={tabs.length > 0 ? shellPanelId : undefined}
+          role={tabs.length > 0 ? 'tabpanel' : undefined}
+          aria-labelledby={tabs.length > 0 ? activeTabDomId : undefined}
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+        >
+          <Fragment key={(kind ?? 'empty') + ':' + editorReset}>{renderContent()}</Fragment>
+        </div>
       </div>
       {shortcutSettingsOpen && (
         <ShortcutSettingsModal onClose={() => setShortcutSettingsOpen(false)} />

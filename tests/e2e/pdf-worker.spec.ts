@@ -1388,7 +1388,7 @@ test('MuPDF worker trims store during extractText, caps warm worker recycling, a
   await expect(page.locator('[data-page-num="1"] canvas')).toBeVisible({ timeout: 30_000 })
 
   // 1. Closing the last PDF tab must clear MuPdfWorkerClient.hasWarmWorker promptly.
-  const tabCloseButton = page.getByTestId('shell-document-tab-bar').locator('[role="tab"] button').first()
+  const tabCloseButton = page.getByTestId('shell-document-tab-bar').locator('[data-document-tab-id] button:not([role="tab"])').first()
   await expect(tabCloseButton).toBeVisible()
   await tabCloseButton.click()
   await expect(page.getByTestId('shell-document-tab-bar')).toHaveCount(0)
@@ -2891,7 +2891,7 @@ test('Save As completes setCurrentFile to the new path even when an edit occurs 
   // proving the dirty state was accurately cleared after persisting the mid-save edit.
   // Because copy-save updates the tab in place without leaving a duplicate tab, the tab bar unmounts.
   const activeTabClose = page.getByTestId('shell-document-tab-bar')
-    .locator('[role="tab"][aria-selected="true"] button')
+    .locator('[data-document-tab-id]:has([role="tab"][aria-selected="true"]) button:not([role="tab"])')
     .first()
   await activeTabClose.click()
   await expect(page.getByTestId('shell-document-tab-bar')).toHaveCount(0)

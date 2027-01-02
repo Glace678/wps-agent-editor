@@ -220,7 +220,7 @@ async function selectFirstWordText(page: Page): Promise<void> {
 }
 
 async function expectDirtyDot(page: Page, expectedDirty: boolean): Promise<void> {
-  const dirtyDot = page.locator('[aria-label="Document tabs"] [role="tab"][aria-selected="true"] button span.rounded-full')
+  const dirtyDot = page.locator('[aria-label="Document tabs"] [data-document-tab-id]:has([role="tab"][aria-selected="true"]) button:not([role="tab"]) span.rounded-full')
   if (expectedDirty) {
     await expect(dirtyDot).toBeVisible()
   } else {
