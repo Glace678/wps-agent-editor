@@ -28,7 +28,11 @@ import {
   clearProseMirrorLocateDecoration,
 } from '../src/lightweight-office/editors/word-locate-highlight'
 import { createWordDirtyState } from '../src/lightweight-office/editors/word-dirty-state'
-import { estimatePayloadBytes, LiveOperationQueue } from '../src/lightweight-office/agent/live-operation-queue'
+import {
+  compactSettledValue,
+  estimatePayloadBytes,
+  LiveOperationQueue,
+} from '../src/lightweight-office/agent/live-operation-queue'
 import {
   createAgentCommandHandler,
   createExecutionLedger,
@@ -2041,7 +2045,7 @@ async function verifyByteBoundedCachesCloseEvictionAndCrossKindClears(): Promise
   assert.equal(await byteQueue.enqueue({ operationId: 'b1' }, () => 're-run'), 'a'.repeat(100))
   assert.equal(await byteQueue.enqueue({ operationId: 'b2' }, () => 'b2-re-run'), 'b2-re-run')
 
-  // Oversized payload (> maxEntryBytes) skips settled cache while keeping inFlight deduplication active.
+  // Oversized payload (> maxEntryBytes) preserves full result for inFlight callers and stores a bounded compact deduplication summary.
   let oversizedCalls = 0
   let releaseOversized!: () => void
   const oversizedGate = new Promise<void>((resolve) => { releaseOversized = resolve })
@@ -2062,13 +2066,14 @@ async function verifyByteBoundedCachesCloseEvictionAndCrossKindClears(): Promise
   assert.equal(rBig2, oversizedPayload)
   assert.equal(oversizedCalls, 1)
 
-  // Re-running big-op after settlement executes again because it was not cached.
+  // Re-running big-op after settlement hits the compact summary instead of re-executing.
   const rBig3 = await byteQueue.enqueue({ operationId: 'big-op' }, () => {
     oversizedCalls += 1
     return oversizedPayload
   })
-  assert.equal(rBig3, oversizedPayload)
-  assert.equal(oversizedCalls, 2)
+  assert.deepEqual(rBig3, { deduplicated: true, payloadTruncated: true })
+  assert.equal(oversizedCalls, 1)
+  assert.ok(byteQueue.getSettledStats().bytes <= 500)
 
   // evictIdle removes aged entries and clear() preserves cancelledRuns.
   byteQueue.cancelRun('keep-cancelled-run')
@@ -9490,6 +9495,197 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyOversizedSettledSummaryCompactionAndLargeDocReplay(): Promise<void> {
+  // 1. Unit test: oversized object payload compacts into a bounded deduplication summary
+  //    without mutating the original result returned to the first caller.
+  {
+    const maxEntryBytes = 512
+    const queue = new LiveOperationQueue({
+      maxSettledOperations: 4,
+      maxSettledBytes: 1024,
+      maxEntryBytes,
+    })
+
+    let execCount = 0
+    const largeContent = 'A'.repeat(2_000) // 4000 bytes > 512 maxEntryBytes
+    const firstResult = await queue.enqueue({ operationId: 'compact-obj-op' }, () => {
+      execCount += 1
+      return {
+        success: true,
+        changed: true,
+        revision: 4,
+        operationId: 'compact-obj-op',
+        kind: 'text',
+        content: largeContent,
+        nestedItems: Array.from({ length: 100 }, (_, i) => `item-${i}`),
+      }
+    })
+
+    // First caller receives the complete, unmutated result.
+    assert.equal(execCount, 1)
+    assert.equal(firstResult.content, largeContent)
+    assert.equal('payloadTruncated' in firstResult, false)
+
+    const stats = queue.getSettledStats()
+    assert.equal(stats.entries, 1)
+    assert.ok(stats.bytes > 0 && stats.bytes <= maxEntryBytes)
+
+    // Replay with the same operationId does NOT re-execute and returns the compact summary.
+    const replayResult = await queue.enqueue({ operationId: 'compact-obj-op' }, () => {
+      execCount += 1
+      return {
+        success: true,
+        changed: true,
+        revision: 5,
+        operationId: 'compact-obj-op',
+        kind: 'text',
+        content: 'should-not-run',
+        nestedItems: [],
+      }
+    }) as Record<string, unknown>
+
+    assert.equal(execCount, 1)
+    assert.equal(replayResult.success, true)
+    assert.equal(replayResult.changed, true)
+    assert.equal(replayResult.revision, 4)
+    assert.equal(replayResult.operationId, 'compact-obj-op')
+    assert.equal(replayResult.kind, 'text')
+    assert.equal(replayResult.payloadTruncated, true)
+    assert.equal('content' in replayResult, false)
+    assert.equal('nestedItems' in replayResult, false)
+    // Original result object must remain untouched.
+    assert.equal(firstResult.content, largeContent)
+  }
+
+  // 2. Edge cases: circular reference object, deeply nested object, and bare oversized string.
+  {
+    const maxEntryBytes = 400
+    const queue = new LiveOperationQueue({
+      maxSettledOperations: 2,
+      maxSettledBytes: 800,
+      maxEntryBytes,
+    })
+
+    // Circular reference + oversized content must not throw RangeError or mutate original.
+    let circCalls = 0
+    const circPayload: Record<string, unknown> = {
+      success: true,
+      revision: 2,
+      operationId: 'circ-op',
+      content: 'C'.repeat(1_000),
+    }
+    circPayload.self = circPayload
+
+    const rCirc1 = await queue.enqueue({ operationId: 'circ-op' }, () => {
+      circCalls += 1
+      return circPayload
+    })
+    assert.strictEqual(rCirc1, circPayload)
+    assert.strictEqual(circPayload.self, circPayload)
+    assert.equal((circPayload.content as string).length, 1_000)
+
+    const rCirc2 = await queue.enqueue({ operationId: 'circ-op' }, () => {
+      circCalls += 1
+      return { success: true }
+    }) as Record<string, unknown>
+    assert.equal(circCalls, 1)
+    assert.equal(rCirc2.success, true)
+    assert.equal(rCirc2.revision, 2)
+    assert.equal(rCirc2.operationId, 'circ-op')
+    assert.equal(rCirc2.payloadTruncated, true)
+    assert.equal('self' in rCirc2, false)
+    assert.equal('content' in rCirc2, false)
+
+    // Deeply nested object must compact safely without stack overflow.
+    let deep: Record<string, unknown> = { leaf: 'x' }
+    for (let i = 0; i < 200; i += 1) {
+      deep = { child: deep }
+    }
+    deep.success = true
+    deep.revision = 9
+    deep.operationId = 'deep-op'
+    deep.content = 'D'.repeat(1_000)
+
+    const compactedDeep = compactSettledValue(deep, maxEntryBytes) as Record<string, unknown>
+    assert.equal(compactedDeep.success, true)
+    assert.equal(compactedDeep.revision, 9)
+    assert.equal(compactedDeep.payloadTruncated, true)
+    assert.equal('child' in compactedDeep, false)
+    assert.ok(estimatePayloadBytes(compactedDeep) <= maxEntryBytes)
+
+    // LRU eviction still enforces maxSettledOperations on compact entries.
+    await queue.enqueue({ operationId: 'deep-op' }, () => deep)
+    assert.equal(queue.getSettledStats().entries, 2)
+    await queue.enqueue({ operationId: 'bare-op' }, () => 'B'.repeat(500))
+    assert.equal(queue.getSettledStats().entries, 2)
+    assert.ok(queue.getSettledStats().bytes <= 800)
+  }
+
+  // 3. Integration test: 550K-char document replay with the same operationId
+  //    must not append the paragraph twice or increment revision beyond 1.
+  {
+    const baseDoc = 'L'.repeat(550_000)
+    const marker = 'UNIQUE_OVERSIZED_REPLAY_PARAGRAPH_MARKER'
+    const opId = 'large-doc-append-op-1'
+
+    documentBridge.setPlainText(baseDoc, 'large-replay-doc.txt', 'system')
+    documentBridge.beginRun('large-replay-run', 'large-replay-doc.txt')
+
+    try {
+      const first = await documentBridge.execute({
+        action: 'appendParagraph',
+        text: marker,
+        runId: 'large-replay-run',
+        operationId: opId,
+      }) as {
+        success: boolean
+        revision: number
+        operationId: string
+        content?: string
+        payloadTruncated?: boolean
+      }
+
+      assert.equal(first.success, true)
+      assert.equal(first.revision, 1)
+      assert.equal(first.operationId, opId)
+      assert.equal(typeof first.content, 'string')
+      assert.ok(first.content!.endsWith(marker))
+      assert.equal(first.payloadTruncated, undefined)
+
+      const queueStats = documentBridge.getOperationQueueStats()
+      assert.equal(queueStats.entries, 1)
+      assert.ok(queueStats.bytes > 0 && queueStats.bytes <= AGENT_BRIDGE_SETTLED_CACHE_BUDGETS.low.maxEntryBytes!)
+
+      // Replay the exact same operationId (e.g. duplicate IPC delivery / retry).
+      const replay = await documentBridge.execute({
+        action: 'appendParagraph',
+        text: marker,
+        runId: 'large-replay-run',
+        operationId: opId,
+      }) as {
+        success: boolean
+        revision: number
+        operationId: string
+        content?: string
+        payloadTruncated?: boolean
+      }
+
+      assert.equal(replay.success, true)
+      assert.equal(replay.revision, 1)
+      assert.equal(replay.operationId, opId)
+      assert.equal(replay.payloadTruncated, true)
+      assert.equal(replay.content, undefined)
+
+      assert.equal(documentBridge.getState().revision, 1)
+      const occurrences = documentBridge.getState().plainText.split(marker).length - 1
+      assert.equal(occurrences, 1, 'replayed operationId must not append paragraph a second time')
+    } finally {
+      documentBridge.endRun('large-replay-run')
+      documentBridge.clear()
+    }
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9722,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyOversizedSettledSummaryCompactionAndLargeDocReplay()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
