@@ -12,11 +12,13 @@ import {
   execFunctionGroup,
   execfunction,
   getcellrange,
+  getDropdownList,
   getSheetIndex,
   groupValuesRefresh,
   insertRowCol,
   setCellValue,
   setFormulaCellInfoMap,
+  validateCellData,
   type CellMatrix,
   type Context,
   type Sheet,
@@ -343,6 +345,9 @@ function testBothCoreBundlesPatched(): void {
     assert.ok(content.includes('function renameDefinedNamesSheetReferences('), `${distFile} missing renameDefinedNamesSheetReferences`)
     assert.ok(content.includes('function getOrBuildDefinedNameCache(ctx, definedNames)'), `${distFile} missing getOrBuildDefinedNameCache`)
     assert.ok(content.includes('function normalizeCellRangeCacheKey(txt)'), `${distFile} missing normalizeCellRangeCacheKey`)
+    assert.ok(content.includes('function unwrapOuterParens(raw)'), `${distFile} missing unwrapOuterParens`)
+    assert.ok(content.includes('function resolveNumericValidationBound(ctx, raw)'), `${distFile} missing resolveNumericValidationBound`)
+    assert.ok(content.includes('function getDropdownList(ctx, txt, options)'), `${distFile} missing getDropdownList options signature`)
   }
 }
 
@@ -407,12 +412,185 @@ function testDefinedNamesIndexAndThreeD(): void {
   )
 }
 
+async function buildDataValidationDefinedNameFixtureBuffer(): Promise<ArrayBuffer> {
+  const wb = new ExcelJS.Workbook()
+  const ws1 = wb.addWorksheet('Sheet1')
+  ws1.getCell('A1').dataValidation = {
+    type: 'list',
+    allowBlank: true,
+    formulae: ['=DeptList'],
+  }
+  ws1.getCell('A2').dataValidation = {
+    type: 'list',
+    allowBlank: true,
+    formulae: ['=ScopeList'],
+  }
+  ws1.getCell('A3').dataValidation = {
+    type: 'whole',
+    operator: 'lessThanOrEqual',
+    allowBlank: true,
+    formulae: ['=MaxLimit'],
+  }
+  ws1.getCell('A4').dataValidation = {
+    type: 'list',
+    allowBlank: true,
+    formulae: ['=Lists!$A$1:$A$3'],
+  }
+  ws1.getCell('A5').dataValidation = {
+    type: 'list',
+    allowBlank: true,
+    formulae: ['"DeptList,Other"'],
+  }
+
+  const ws2 = wb.addWorksheet('Sheet2')
+  ws2.getCell('A2').dataValidation = {
+    type: 'list',
+    allowBlank: true,
+    formulae: ['=ScopeList'],
+  }
+
+  const wsLists = wb.addWorksheet('Lists')
+  wsLists.getCell('A1').value = 'Engineering'
+  wsLists.getCell('A2').value = 'Sales'
+  wsLists.getCell('A3').value = 'Ops'
+  wsLists.getCell('B1').value = 'North'
+  wsLists.getCell('B2').value = 'South'
+  wsLists.getCell('B3').value = 'East'
+  wsLists.getCell('B4').value = 'West'
+  wsLists.getCell('C1').value = 100
+
+  const rawBuf = await wb.xlsx.writeBuffer()
+  const zip = await JSZip.loadAsync(rawBuf)
+  let workbookXml = await zip.file('xl/workbook.xml')!.async('string')
+  workbookXml = workbookXml.replace(
+    '</sheets>',
+    '</sheets><definedNames>'
+      + '<definedName name="DeptList">Lists!$A$1:$A$3</definedName>'
+      + '<definedName name="ScopeList" localSheetId="0">Lists!$B$1:$B$2</definedName>'
+      + '<definedName name="ScopeList" localSheetId="1">Lists!$B$3:$B$4</definedName>'
+      + '<definedName name="MaxLimit">Lists!$C$1</definedName>'
+      + '</definedNames>',
+  )
+  zip.file('xl/workbook.xml', workbookXml)
+  return asArrayBuffer(await zip.generateAsync({ type: 'arraybuffer' }))
+}
+
+async function testDataValidationDefinedNamesAndNumericBounds(): Promise<void> {
+  const fixture = await buildDataValidationDefinedNameFixtureBuffer()
+  const imported = await xlsxBufferToSheetsWithMetadata(fixture)
+  const ctx = mountWorkbook(imported.sheets)
+  const sheet1 = ctx.luckysheetfile[0]
+  const sheet2 = ctx.luckysheetfile[1]
+  const listsSheet = ctx.luckysheetfile[2]
+  const dv1 = (sheet1.dataVerification ?? {}) as Record<string, { type: string; type2: string | number; value1: string; value2: string; listFormula?: boolean }>
+  const dv2 = (sheet2.dataVerification ?? {}) as Record<string, { type: string; type2: string | number; value1: string; value2: string; listFormula?: boolean }>
+
+  // 1. Global defined-name dropdown (=DeptList)
+  ctx.currentSheetId = sheet1.id!
+  assert.equal(dv1['0_0'].listFormula, true)
+  assert.deepEqual(
+    getDropdownList(ctx, dv1['0_0'].value1, { listFormula: dv1['0_0'].listFormula }),
+    ['Engineering', 'Sales', 'Ops'],
+  )
+  assert.deepEqual(getDropdownList(ctx, '=DeptList', { listFormula: true }), ['Engineering', 'Sales', 'Ops'])
+  assert.equal(validateCellData(ctx, dv1['0_0'], 'Engineering'), true)
+  assert.equal(validateCellData(ctx, dv1['0_0'], 'Ops'), true)
+  assert.equal(validateCellData(ctx, dv1['0_0'], 'DeptList'), false)
+  assert.equal(validateCellData(ctx, dv1['0_0'], 'Finance'), false)
+
+  // 2. Two-sheet local-shadowed defined-name dropdown (=ScopeList)
+  ctx.currentSheetId = sheet1.id!
+  assert.deepEqual(
+    getDropdownList(ctx, dv1['1_0'].value1, { listFormula: dv1['1_0'].listFormula }),
+    ['North', 'South'],
+  )
+  assert.equal(validateCellData(ctx, dv1['1_0'], 'North'), true)
+  assert.equal(validateCellData(ctx, dv1['1_0'], 'East'), false)
+
+  ctx.currentSheetId = sheet2.id!
+  assert.deepEqual(
+    getDropdownList(ctx, dv2['1_0'].value1, { listFormula: dv2['1_0'].listFormula }),
+    ['East', 'West'],
+  )
+  assert.equal(validateCellData(ctx, dv2['1_0'], 'East'), true)
+  assert.equal(validateCellData(ctx, dv2['1_0'], 'North'), false)
+
+  // 3. Numeric bound defined name (=MaxLimit -> Lists!$C$1 = 100) + dynamic update
+  ctx.currentSheetId = sheet1.id!
+  assert.equal(validateCellData(ctx, dv1['2_0'], 50), true)
+  assert.equal(validateCellData(ctx, dv1['2_0'], 100), true)
+  assert.equal(validateCellData(ctx, dv1['2_0'], 101), false)
+  assert.equal(validateCellData(ctx, dv1['2_0'], 50.5), false)
+  // Direct cell reference and leading '=' bound also evaluate properly.
+  assert.equal(validateCellData(ctx, { type: 'number', type2: 'lessThanOrEqualTo', value1: '=MaxLimit', value2: '' }, 100), true)
+  assert.equal(validateCellData(ctx, { type: 'number', type2: 'lessThanOrEqualTo', value1: '=MaxLimit', value2: '' }, 101), false)
+  assert.equal(validateCellData(ctx, { type: 'number', type2: 'lessThanOrEqualTo', value1: 'Lists!$C$1', value2: '' }, 100), true)
+  assert.equal(validateCellData(ctx, { type: 'number', type2: 'lessThanOrEqualTo', value1: 'Lists!$C$1', value2: '' }, 101), false)
+  // Pure numeric bound keeps working with zero regression.
+  assert.equal(validateCellData(ctx, { type: 'number', type2: 'between', value1: '10', value2: '20' }, 15), true)
+  assert.equal(validateCellData(ctx, { type: 'number', type2: 'between', value1: '10', value2: '20' }, 25), false)
+  // Mutating Lists!$C$1 from 100 to 50 dynamically tightens MaxLimit validation.
+  listsSheet.data![0][2] = { v: 50, m: '50', ct: { fa: 'General', t: 'n' } }
+  assert.equal(validateCellData(ctx, dv1['2_0'], 50), true)
+  assert.equal(validateCellData(ctx, dv1['2_0'], 75), false)
+
+  // 4. Counterexample: direct range dropdown (=Lists!$A$1:$A$3)
+  assert.deepEqual(
+    getDropdownList(ctx, dv1['3_0'].value1, { listFormula: dv1['3_0'].listFormula }),
+    ['Engineering', 'Sales', 'Ops'],
+  )
+  assert.deepEqual(getDropdownList(ctx, '=Lists!$A$1:$A$3', { listFormula: true }), ['Engineering', 'Sales', 'Ops'])
+  assert.equal(validateCellData(ctx, dv1['3_0'], 'Sales'), true)
+  assert.equal(validateCellData(ctx, dv1['3_0'], 'Unknown'), false)
+
+  // 5. Counterexample: quoted literal list ("DeptList,Other") with listFormula === false must NOT expand DeptList
+  assert.equal(dv1['4_0'].listFormula, false)
+  assert.deepEqual(
+    getDropdownList(ctx, dv1['4_0'].value1, { listFormula: dv1['4_0'].listFormula }),
+    ['DeptList', 'Other'],
+  )
+  assert.deepEqual(getDropdownList(ctx, 'DeptList', { listFormula: false }), ['DeptList'])
+  assert.equal(validateCellData(ctx, dv1['4_0'], 'DeptList'), true)
+  assert.equal(validateCellData(ctx, dv1['4_0'], 'Other'), true)
+  assert.equal(validateCellData(ctx, dv1['4_0'], 'Engineering'), false)
+
+  // 6. Edge cases: #REF!, cyclic defined names, nested defined names, and sheet name with parentheses
+  const edgeCtx = defaultContext({} as Parameters<typeof defaultContext>[0])
+  const parenGrid: CellMatrix = Array.from({ length: 4 }, () => Array.from({ length: 4 }, () => null))
+  parenGrid[0][0] = { v: 'Alpha', m: 'Alpha', ct: { fa: 'General', t: 'g' } }
+  parenGrid[1][0] = { v: 'Beta', m: 'Beta', ct: { fa: 'General', t: 'g' } }
+  edgeCtx.luckysheetfile = [
+    { id: 's-edge', name: 'Data (2026)', order: 0, row: 4, column: 4, data: parenGrid, calcChain: [] },
+  ]
+  edgeCtx.currentSheetId = 's-edge'
+  ;(edgeCtx as Context & { workbookMetadata?: { definedNames: Array<{ name: string; formula: string }> } }).workbookMetadata = {
+    definedNames: [
+      { name: 'ParenList', formula: "'Data (2026)'!$A$1:$A$2" },
+      { name: 'NestedList', formula: 'ParenList' },
+      { name: 'BrokenRef', formula: '#REF!' },
+      { name: 'SelfLoop', formula: 'SelfLoop' },
+      { name: 'BrokenBound', formula: '#REF!' },
+      { name: 'LoopBound', formula: 'LoopBound+1' },
+    ],
+  }
+
+  assert.deepEqual(getDropdownList(edgeCtx, 'NestedList', { listFormula: true }), ['Alpha', 'Beta'])
+  assert.deepEqual(getDropdownList(edgeCtx, 'BrokenRef', { listFormula: true }), [])
+  assert.deepEqual(getDropdownList(edgeCtx, 'SelfLoop', { listFormula: true }), [])
+  assert.equal(validateCellData(edgeCtx, { type: 'dropdown', type2: 0, value1: 'BrokenRef', value2: '', listFormula: true }, 'BrokenRef'), false)
+  assert.equal(validateCellData(edgeCtx, { type: 'dropdown', type2: 0, value1: 'SelfLoop', value2: '', listFormula: true }, 'SelfLoop'), false)
+  assert.equal(validateCellData(edgeCtx, { type: 'number', type2: 'lessThanOrEqualTo', value1: 'BrokenBound', value2: '' }, 10), false)
+  assert.equal(validateCellData(edgeCtx, { type: 'number', type2: 'lessThanOrEqualTo', value1: 'LoopBound', value2: '' }, 10), false)
+  assert.equal(validateCellData(edgeCtx, { type: 'number', type2: 'between', value1: '0', value2: 'BrokenBound' }, 5), false)
+}
+
 async function main(): Promise<void> {
   await testRuntimeEvalDependencyAndScoping()
   await testRowInsertRenameAndExportSync()
   testLexicalSafetyCyclesAndUnknownNames()
   testDefinedNameCacheAndEscapedQuoteCacheKey()
   testDefinedNamesIndexAndThreeD()
+  await testDataValidationDefinedNamesAndNumericBounds()
   testBothCoreBundlesPatched()
   console.log('excel definedNames runtime eval and structural sync tests passed')
 }
