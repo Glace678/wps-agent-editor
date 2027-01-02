@@ -1530,3 +1530,119 @@ export async function createCjkCircledNumberingDocx(
 
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
 }
+
+export async function createCharScaleAndFitTextDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+
+  const bodyXml = `
+    <w:p>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>SCALE_SAMPLE_100</w:t></w:r>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>|TAIL100</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/><w:w w:val="200"/></w:rPr><w:t>SCALE_SAMPLE_200</w:t></w:r>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>|TAIL200</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/><w:w w:val="50"/></w:rPr><w:t>SCALE_SAMPLE_050</w:t></w:r>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>|TAIL050</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/><w:w w:val="200"/></w:rPr><w:t>ABCDEFGH_WRAP_CHECK_200_PERCENT_HORIZONTAL_SCALE_LONG_LINE_SHOULD_WRAP_PROPERLY</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/><w:fitText w:val="2880"/></w:rPr><w:t>姓名</w:t></w:r>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>：张三</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/><w:fitText w:val="2880"/></w:rPr><w:t>联系电话</w:t></w:r>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>：13800138000</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/><w:fitText w:val="2880"/></w:rPr><w:t>男</w:t></w:r>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>：单字居中</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/><w:fitText w:val="2880"/></w:rPr><w:t>这是一段超宽需要横向压缩适配的中文表单标签文本</w:t></w:r>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>：压缩适配</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/><w:b/><w:fitText w:val="2880" w:id="9001"/></w:rPr><w:t>部</w:t></w:r>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/><w:fitText w:val="2880" w:id="9001"/></w:rPr><w:t>门</w:t></w:r>
+      <w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>：研发中心</w:t></w:r>
+    </w:p>
+    <w:tbl>
+      <w:tblPr>
+        <w:tblW w:w="8640" w:type="dxa"/>
+        <w:tblBorders>
+          <w:top w:val="single" w:sz="4" w:space="0" w:color="333333"/>
+          <w:left w:val="single" w:sz="4" w:space="0" w:color="333333"/>
+          <w:bottom w:val="single" w:sz="4" w:space="0" w:color="333333"/>
+          <w:right w:val="single" w:sz="4" w:space="0" w:color="333333"/>
+          <w:insideH w:val="single" w:sz="4" w:space="0" w:color="333333"/>
+          <w:insideV w:val="single" w:sz="4" w:space="0" w:color="333333"/>
+        </w:tblBorders>
+      </w:tblPr>
+      <w:tblGrid>
+        <w:gridCol w:w="3200"/>
+        <w:gridCol w:w="5440"/>
+      </w:tblGrid>
+      <w:tr>
+        <w:tc>
+          <w:tcPr><w:tcW w:w="3200" w:type="dxa"/></w:tcPr>
+          <w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/><w:fitText w:val="2880"/></w:rPr><w:t>姓名</w:t></w:r></w:p>
+        </w:tc>
+        <w:tc>
+          <w:tcPr><w:tcW w:w="5440" w:type="dxa"/></w:tcPr>
+          <w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>审批人李四</w:t></w:r></w:p>
+        </w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc>
+          <w:tcPr><w:tcW w:w="3200" w:type="dxa"/></w:tcPr>
+          <w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/><w:fitText w:val="2880"/></w:rPr><w:t>联系电话</w:t></w:r></w:p>
+        </w:tc>
+        <w:tc>
+          <w:tcPr><w:tcW w:w="5440" w:type="dxa"/></w:tcPr>
+          <w:p><w:r><w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr><w:t>010-88886666</w:t></w:r></w:p>
+        </w:tc>
+      </w:tr>
+    </w:tbl>
+  `
+
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        ${bodyXml}
+        <w:sectPr>
+          <w:pgSz w:w="11906" w:h="16838"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
