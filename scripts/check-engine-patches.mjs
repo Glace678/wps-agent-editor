@@ -616,7 +616,10 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('this._overflowCacheFlowdata = null;')
       && content.includes('var flushGridSegments = function flushGridSegments(segments)')
       && content.includes('if (Boolean(fillStyle) || isMerge || hasBeforeRenderCell)')
-      && content.includes('var rowMap = map != null ? map[r] : undefined;'),
+      && content.includes('var rowMap = map != null ? map[r] : undefined;')
+      && content.includes('function parseIndirectRefText(refText)')
+      && content.includes('function evalExcelIndirect(that, context, params)')
+      && content.includes('function evalExcelOffset(that, context, params)'),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -668,7 +671,9 @@ for (const dir of ['es', 'lib']) {
   check(
     errSrc.includes('function firstError(')
       && errSrc.includes('function createError(')
-      && errSrc.includes('function toFormulaError('),
+      && errSrc.includes('function toFormulaError(')
+      && errSrc.includes('ERROR_CALC')
+      && errSrc.includes('"#CALC!"'),
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/error.js`,
   )
   const divFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', 'divide.js')
@@ -696,7 +701,9 @@ for (const dir of ['es', 'lib']) {
       && gpSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";')
       && gpSrc.includes('var threeDSheetName =')
       && gpSrc.includes('var BUILTIN_LITERAL = /^(?:TRUE|FALSE|NULL)$/i;')
-      && gpSrc.includes('if (BUILTIN_LITERAL.test(yy_.yytext))'),
+      && gpSrc.includes('if (BUILTIN_LITERAL.test(yy_.yytext))')
+      && gpSrc.includes('yy.onArgListStart(this.$)')
+      && gpSrc.includes('yy.onArgListPush(this.$)'),
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/grammar-parser/grammar-parser.js`,
   )
   const parserFile = path.join(formulaParserRoot, dir, 'parser.js')
@@ -705,7 +712,10 @@ for (const dir of ['es', 'lib']) {
     parserSrc.includes('upperName === "TRUE" || upperName === "FALSE" || upperName === "NULL"')
       && parserSrc.includes('upperLabel === "TRUE" || upperLabel === "FALSE" || upperLabel === "NULL"')
       && parserSrc.includes('endCell.sheetName = resolvedEndSheetName;')
-      && !parserSrc.includes('if (endSheetName != null && startSheetName != endSheetName)'),
+      && !parserSrc.includes('if (endSheetName != null && startSheetName != endSheetName)')
+      && parserSrc.includes('function rewriteUnionRanges(expression)')
+      && parserSrc.includes('name.toUpperCase() === "X_UNION_"')
+      && parserSrc.includes('onArgListStart: function onArgListStart'),
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/parser.js`,
   )
   const cellFile = path.join(formulaParserRoot, dir, 'helper', 'cell.js')
@@ -737,15 +747,26 @@ for (const dir of ['es', 'lib']) {
     )
   }
 }
-const supportedFormulasFile = path.join(formulaParserRoot, 'es', 'supported-formulas.js')
-const supportedFormulasSrc = existsSync(supportedFormulasFile) ? readText(supportedFormulasFile) : ''
-check(
-  supportedFormulasSrc.includes('var formulajsLib = formulajs.IFERROR ? formulajs : formulajs["default"] || formulajs;')
-    && supportedFormulasSrc.includes('Object.keys(formulajsLib)'),
-  '@fortune-sheet/formula-parser patch markers missing from es/supported-formulas.js',
-)
+for (const dir of ['es', 'lib']) {
+  const supportedFormulasFile = path.join(formulaParserRoot, dir, 'supported-formulas.js')
+  const supportedFormulasSrc = existsSync(supportedFormulasFile) ? readText(supportedFormulasFile) : ''
+  check(
+    supportedFormulasSrc.includes('var formulajsLib = formulajs.IFERROR ? formulajs : formulajs["default"] || formulajs;')
+      && supportedFormulasSrc.includes('function collectSupportedFormulas(source, prefix, result)')
+      && supportedFormulasSrc.includes('SUPPORTED_FORMULAS.push("INDIRECT")')
+      && supportedFormulasSrc.includes('SUPPORTED_FORMULAS.push("OFFSET")'),
+    `@fortune-sheet/formula-parser patch markers missing from ${dir}/supported-formulas.js`,
+  )
+}
 
 const formulajsLib = path.join(root, 'node_modules', '@formulajs', 'formulajs', 'lib')
+const formulajsErrorSrc = existsSync(path.join(formulajsLib, 'utils', 'error.js'))
+  ? readText(path.join(formulajsLib, 'utils', 'error.js'))
+  : ''
+check(
+  formulajsErrorSrc.includes("exports.calc = new Error('#CALC!');"),
+  '@formulajs/formulajs patch markers missing from lib/utils/error.js',
+)
 const formulajsCommonSrc = existsSync(path.join(formulajsLib, 'utils', 'common.js'))
   ? readText(path.join(formulajsLib, 'utils', 'common.js'))
   : ''
@@ -761,6 +782,7 @@ const formulajsTextSrc = existsSync(path.join(formulajsLib, 'text.js'))
 check(
   formulajsTextSrc.includes('function formatExcelDateSection(')
     && formulajsTextSrc.includes('function formatExcelNumberSection(')
+    && formulajsTextSrc.includes('exports.TEXTJOIN = function(')
     && !formulajsTextSrc.includes("throw new Error('TEXT is not implemented')"),
   '@formulajs/formulajs patch markers missing from lib/text.js',
 )
@@ -777,14 +799,19 @@ const formulajsLookupSrc = existsSync(path.join(formulajsLib, 'lookup-reference.
   : ''
 check(
   formulajsLookupSrc.includes('utils.excelWildcardToRegExp(lookupValue)')
-    && formulajsLookupSrc.includes('utils.excelWildcardToRegExp(needle)'),
+    && formulajsLookupSrc.includes('utils.excelWildcardToRegExp(needle)')
+    && formulajsLookupSrc.includes('exports.XLOOKUP = function')
+    && formulajsLookupSrc.includes('exports.XMATCH = function')
+    && formulajsLookupSrc.includes('exports.FILTER = function'),
   '@formulajs/formulajs patch markers missing from lib/lookup-reference.js',
 )
 const formulajsStatSrc = existsSync(path.join(formulajsLib, 'statistical.js'))
   ? readText(path.join(formulajsLib, 'statistical.js'))
   : ''
 check(
-  formulajsStatSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
+  formulajsStatSrc.includes('var matcher = utils.compileExcelCriteria(criteria);')
+    && formulajsStatSrc.includes('exports.MAXIFS = function(')
+    && formulajsStatSrc.includes('exports.MINIFS = function('),
   '@formulajs/formulajs patch markers missing from lib/statistical.js',
 )
 

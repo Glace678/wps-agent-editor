@@ -294,6 +294,103 @@ function runUpdateCellCycleSuite(label: string, core: CoreModule): void {
   assert.equal(lastHookNewVal, null, `${label}: afterUpdateCell is deferred via setTimeout`)
 }
 
+function runDynamicRefVolatileSuite(label: string, core: CoreModule): void {
+  const sheet1Id = 'sheet_dyn_1'
+  const sheet2Id = 'sheet_dyn_2'
+  const makeGrid = (rows: number, cols: number): CellMatrix =>
+    Array.from({ length: rows }, () => Array.from({ length: cols }, () => null))
+
+  const s1Data = makeGrid(10, 8)
+  const s2Data = makeGrid(6, 4)
+
+  const setNum = (grid: CellMatrix, r: number, c: number, v: number): void => {
+    grid[r][c] = { v, m: String(v), ct: { fa: 'General', t: 'n' } }
+  }
+  const calcChain: NonNullable<Sheet['calcChain']> = []
+  const setFormula = (grid: CellMatrix, sheetId: string, r: number, c: number, f: string, v: number): void => {
+    grid[r][c] = { v, m: String(v), f, ct: { fa: 'General', t: 'n' } }
+    calcChain.push({ r, c, id: sheetId, func: [true, v, f] })
+  }
+
+  // Sheet1: B1=5, B2=10, B3=20, B4=30, C1=2
+  setNum(s1Data, 0, 1, 5)
+  setNum(s1Data, 1, 1, 10)
+  setNum(s1Data, 2, 1, 20)
+  setNum(s1Data, 3, 1, 30)
+  setNum(s1Data, 0, 2, 2)
+
+  // Sheet2: A1=100
+  setNum(s2Data, 0, 0, 100)
+
+  // Dynamic formulas on Sheet1:
+  // D1 = INDIRECT("B2") -> initially 10
+  // D2 = INDIRECT("B" & C1) -> initially 10
+  // D3 = INDIRECT("Sheet2!A1") -> initially 100
+  // D4 = SUM(OFFSET(A1, 1, 1, 3, 1)) -> B2:B4 = 60
+  // D5 = OFFSET(A1, 0, 1) -> B1 = 5
+  // E1 = D1 * 2 -> downstream dependent of INDIRECT
+  setFormula(s1Data, sheet1Id, 0, 3, '=INDIRECT("B2")', 0)
+  setFormula(s1Data, sheet1Id, 1, 3, '=INDIRECT("B" & C1)', 0)
+  setFormula(s1Data, sheet1Id, 2, 3, '=INDIRECT("Sheet2!A1")', 0)
+  setFormula(s1Data, sheet1Id, 3, 3, '=SUM(OFFSET(A1, 1, 1, 3, 1))', 0)
+  setFormula(s1Data, sheet1Id, 4, 3, '=OFFSET(A1, 0, 1)', 0)
+  setFormula(s1Data, sheet1Id, 0, 4, '=D1*2', 0)
+
+  const ctx = core.defaultContext({} as Parameters<CoreModule['defaultContext']>[0])
+  ctx.luckysheetfile = [
+    {
+      id: sheet1Id,
+      name: 'Sheet1',
+      order: 0,
+      status: 1,
+      row: 10,
+      column: 8,
+      data: s1Data,
+      calcChain,
+    },
+    {
+      id: sheet2Id,
+      name: 'Sheet2',
+      order: 1,
+      status: 0,
+      row: 6,
+      column: 4,
+      data: s2Data,
+      calcChain: [],
+    },
+  ]
+  ctx.currentSheetId = sheet1Id
+  core.setFormulaCellInfoMap(ctx, calcChain, s1Data)
+
+  // Initial recalc triggered by editing B2 to 15.
+  editAndRecalc(core, ctx, sheet1Id, 1, 1, 15)
+  assert.equal(cellVal(ctx, 0, 3), 15, `${label}: INDIRECT("B2") updates when B2 changes`)
+  assert.equal(cellVal(ctx, 1, 3), 15, `${label}: INDIRECT("B" & C1) updates when B2 changes`)
+  assert.equal(cellVal(ctx, 2, 3), 100, `${label}: INDIRECT("Sheet2!A1") reads Sheet2!A1`)
+  assert.equal(cellVal(ctx, 3, 3), 65, `${label}: SUM(OFFSET(A1, 1, 1, 3, 1)) reflects B2=15`)
+  assert.equal(cellVal(ctx, 4, 3), 5, `${label}: OFFSET(A1, 0, 1) reads B1=5`)
+  assert.equal(cellVal(ctx, 0, 4), 30, `${label}: downstream dependent E1=D1*2 updates`)
+
+  // Change C1 from 2 to 3 -> INDIRECT("B" & C1) switches from B2 to B3 (20).
+  editAndRecalc(core, ctx, sheet1Id, 0, 2, 3)
+  assert.equal(cellVal(ctx, 1, 3), 20, `${label}: INDIRECT("B" & C1) updates when C1 changes`)
+
+  // Change Sheet2!A1 from 100 to 250 -> INDIRECT("Sheet2!A1") automatically recalculates.
+  editAndRecalc(core, ctx, sheet2Id, 0, 0, 250)
+  assert.equal(cellVal(ctx, 2, 3), 250, `${label}: cross-sheet INDIRECT updates when Sheet2!A1 changes`)
+
+  // Change B1 from 5 to 9 -> OFFSET(A1, 0, 1) automatically recalculates.
+  editAndRecalc(core, ctx, sheet1Id, 0, 1, 9)
+  assert.equal(cellVal(ctx, 4, 3), 9, `${label}: OFFSET(A1, 0, 1) updates when B1 changes`)
+
+  // Verify volatileKeys registration.
+  const reverseIdx = (ctx.formulaCache as unknown as { reverseDepIndex?: { volatileKeys?: Set<string> } }).reverseDepIndex
+  assert.ok(reverseIdx?.volatileKeys instanceof Set, `${label}: volatileKeys populated for INDIRECT/OFFSET`)
+  assert.equal(reverseIdx.volatileKeys.has(`r0c3i${sheet1Id}`), true, `${label}: INDIRECT in volatileKeys`)
+  assert.equal(reverseIdx.volatileKeys.has(`r3c3i${sheet1Id}`), true, `${label}: OFFSET in volatileKeys`)
+  assert.equal(reverseIdx.volatileKeys.has(`r0c4i${sheet1Id}`), false, `${label}: non-volatile E1 not in volatileKeys`)
+}
+
 function main(): void {
   runCycleSuite('esm', esmCore)
   runCycleSuite('cjs', cjsCore)
@@ -301,6 +398,8 @@ function main(): void {
   runUpdateCellCycleSuite('cjs', cjsCore)
   runVolatileSuite('esm', esmCore)
   runVolatileSuite('cjs', cjsCore)
+  runDynamicRefVolatileSuite('esm', esmCore)
+  runDynamicRefVolatileSuite('cjs', cjsCore)
   console.log('test-excel-formula-cycles-and-volatile passed')
 }
 
