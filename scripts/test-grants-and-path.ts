@@ -243,4 +243,115 @@ function withNavigatorPlatform(platform: string | undefined, fn: () => void): vo
   }
 }
 
+// 7. Windows verbatim prefix stripping (`\\?\C:\...` and `\\?\UNC\...`) with
+// cross-form equivalence, root-slash preservation, non-drive/POSIX safety, and
+// grant ancestor compatibility.
+{
+  // Verbatim drive paths normalize identically to ordinary drive paths.
+  assert.equal(
+    normalizePath('\\\\?\\C:\\workspace\\long\\file.docx'),
+    'C:/workspace/long/file.docx',
+  )
+  assert.equal(
+    normalizePath('//?/C:/workspace/long/file.docx'),
+    'C:/workspace/long/file.docx',
+  )
+  assert.equal(normalizePath('\\\\?\\C:\\'), 'C:/')
+  assert.equal(normalizePath('//?/c:/'), 'c:/')
+  assert.equal(normalizePath('\\\\?\\C:'), 'C:')
+  assert.equal(
+    isSamePath('\\\\?\\C:\\workspace\\file.docx', 'C:\\workspace\\file.docx'),
+    true,
+  )
+  assert.equal(isSamePath('\\\\?\\C:\\', 'C:\\'), true)
+
+  // Verbatim UNC paths normalize identically to ordinary UNC paths.
+  assert.equal(
+    normalizePath('\\\\?\\UNC\\srv\\share\\dir\\a.docx'),
+    '//srv/share/dir/a.docx',
+  )
+  assert.equal(
+    normalizePath('\\\\?\\unc\\SRV\\Share\\'),
+    '//SRV/Share',
+  )
+  assert.equal(
+    normalizePath('//?/UNC/srv/share/dir/a.docx'),
+    '//srv/share/dir/a.docx',
+  )
+  assert.equal(
+    isSamePath('\\\\?\\UNC\\srv\\share\\dir\\a.docx', '\\\\srv\\share\\dir\\a.docx'),
+    true,
+  )
+  assert.equal(
+    isSamePath('\\\\?\\UNC\\srv\\share\\', '\\\\srv\\share'),
+    true,
+  )
+
+  // Non-drive Windows device namespaces and POSIX `/?/` paths must not be stripped.
+  assert.equal(
+    normalizePath('\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\doc.docx'),
+    '//?/Volume{01234567-89ab-cdef-0123-456789abcdef}/doc.docx',
+  )
+  assert.equal(normalizePath('/?/foo'), '/?/foo')
+  assert.equal(normalizePath('/?/C:/foo'), '/?/C:/foo')
+  assert.equal(normalizePath('/?/UNC/srv/share/a.docx'), '/?/UNC/srv/share/a.docx')
+
+  withNavigatorPlatform('Win32', () => {
+    assert.equal(
+      pathKey('\\\\?\\C:\\Workspace\\File.docx'),
+      'c:/workspace/file.docx',
+    )
+    assert.equal(pathKey('\\\\?\\C:\\'), 'c:/')
+    assert.equal(
+      isSamePath('\\\\?\\C:\\Workspace\\File.docx', 'c:/workspace/file.docx'),
+      true,
+    )
+    assert.equal(
+      pathKey('\\\\?\\UNC\\SRV\\Share\\Dir\\File.docx'),
+      '//srv/share/dir/file.docx',
+    )
+    assert.equal(
+      isSamePath('\\\\?\\unc\\SRV\\Share\\Dir\\File.docx', '\\\\srv\\share\\dir\\file.docx'),
+      true,
+    )
+
+    // Grants registered under ordinary drive/UNC roots match verbatim children
+    // and propagate ancestor refresh and invalidation properly.
+    const driveRoot = 'C:\\workspace-verbatim'
+    const driveDoc = '\\\\?\\C:\\workspace-verbatim\\sub\\long.docx'
+    const uncRoot = '\\\\srv\\share'
+    const uncDoc = '\\\\?\\UNC\\srv\\share\\sub\\long.docx'
+    try {
+      registerFileGrant({ path: driveRoot, grantId: 'g-win-drive-root' }, 'browse')
+      registerFileGrant({ path: driveDoc, grantId: 'g-win-drive-doc' }, 'document')
+      assert.equal(getFileGrantId('C:\\workspace-verbatim\\sub\\long.docx'), 'g-win-drive-doc')
+      assert.equal(getFileGrantId('\\\\?\\C:\\workspace-verbatim'), 'g-win-drive-root')
+
+      registerFileGrant({ path: uncRoot, grantId: 'g-win-unc-root' }, 'browse')
+      registerFileGrant({ path: uncDoc, grantId: 'g-win-unc-doc' }, 'document')
+      assert.equal(getFileGrantId('\\\\srv\\share\\sub\\long.docx'), 'g-win-unc-doc')
+      assert.equal(getFileGrantId('\\\\?\\UNC\\srv\\share\\'), 'g-win-unc-root')
+
+      // Ancestor invalidation on ordinary root clears verbatim descendants.
+      forgetFileGrant(driveRoot)
+      assert.equal(getFileGrantId(driveDoc), undefined)
+      forgetFileGrant(uncRoot)
+      assert.equal(getFileGrantId(uncDoc), undefined)
+
+      // Drive root (`C:\` / `\\?\C:\`) keeps its root slash so descendant lookup
+      // and ancestor invalidation match verbatim children under the drive root.
+      registerFileGrant({ path: 'C:\\', grantId: 'g-win-c-root' }, 'browse')
+      registerFileGrant({ path: '\\\\?\\C:\\root-child.docx', grantId: 'g-win-c-child' }, 'document')
+      assert.equal(getFileGrantId('\\\\?\\C:\\'), 'g-win-c-root')
+      assert.equal(getFileGrantId('C:\\root-child.docx'), 'g-win-c-child')
+      forgetFileGrant('C:\\')
+      assert.equal(getFileGrantId('\\\\?\\C:\\root-child.docx'), undefined)
+    } finally {
+      forgetFileGrant('C:\\')
+      forgetFileGrant(driveRoot)
+      forgetFileGrant(uncRoot)
+    }
+  })
+}
+
 console.log('grants and path regression tests passed')
