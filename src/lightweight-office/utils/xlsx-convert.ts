@@ -35,6 +35,7 @@ import {
   importHyperlink,
   installWorksheetHyperlinksTap,
   normalizeHyperlinkTooltip,
+  splitExternalHyperlinkFragment,
   type DeferredWorksheetHyperlink,
   type SheetLink,
   type SheetLinks,
@@ -810,8 +811,14 @@ async function loadValidatedXlsxBufferToSheets(
             const rawHyperlink = (rawValue as { hyperlink?: unknown }).hyperlink
             const rawTooltip = (rawValue as { tooltip?: unknown }).tooltip ?? rawSheetHyperlink?.tooltip
             if (typeof rawHyperlink === 'string') {
-              const link = importHyperlink(rawHyperlink, rawTooltip)
-              if (link) hyperlink[coordKey] = link
+              const rawFragment = rawSheetHyperlink?.location?.replace(/^#/, '')
+              const resolvedHyperlink = rawFragment && /^https?:\/\//i.test(rawHyperlink) && !rawHyperlink.includes('#')
+                ? `${rawHyperlink}#${rawFragment}`
+                : rawHyperlink
+              const link = importHyperlink(resolvedHyperlink, rawTooltip)
+              if (link) {
+                hyperlink[coordKey] = link
+              }
             }
           }
         }
@@ -962,7 +969,7 @@ async function loadValidatedXlsxBufferToSheets(
           }
           continue
         }
-        if (rawLink.location) {
+        if (!rawLink.rId && rawLink.location) {
           const locationTarget = rawLink.location.startsWith('#')
             ? rawLink.location
             : `#${rawLink.location}`
@@ -1241,7 +1248,11 @@ export async function sheetsToXlsxBufferWithReport(
             )
           ),
         )
-        if (address && !cellValue?.f && !isInternalLink && !isRichTextCell) {
+        const externalParts = address && !isInternalLink
+          ? splitExternalHyperlinkFragment(address)
+          : undefined
+        const hasExternalFragment = Boolean(externalParts?.location)
+        if (address && !cellValue?.f && !isInternalLink && !isRichTextCell && !hasExternalFragment) {
           const inlineText = inlineRuns
             ? inlineRuns.map((run: { v?: unknown }) => String(run?.v ?? '')).join('')
             : undefined
@@ -1258,7 +1269,7 @@ export async function sheetsToXlsxBufferWithReport(
             exportedHyperlinkCoords!.add(coordKey)
             queueDeferredHyperlink(worksheet.id, {
               ref: `${indexToColumnLetters(entry.c)}${entry.r + 1}`,
-              ...(isInternalLink ? { location: address.slice(1) } : { target: address }),
+              ...(isInternalLink ? { location: address.slice(1) } : externalParts),
               ...(tooltip ? { tooltip } : {}),
             })
           }
@@ -1302,9 +1313,20 @@ export async function sheetsToXlsxBufferWithReport(
             ...(tooltip ? { tooltip } : {}),
           })
         } else {
-          worksheet.getCell(r + 1, c + 1).value = tooltip
-            ? { text: link.linkAddress || address, hyperlink: address, tooltip }
-            : { text: link.linkAddress || address, hyperlink: address }
+          const externalParts = splitExternalHyperlinkFragment(address)
+          if (externalParts.location) {
+            worksheet.getCell(r + 1, c + 1).value = link.linkAddress || address
+            queueDeferredHyperlink(worksheet.id, {
+              ref: `${indexToColumnLetters(c)}${r + 1}`,
+              target: externalParts.target,
+              location: externalParts.location,
+              ...(tooltip ? { tooltip } : {}),
+            })
+          } else {
+            worksheet.getCell(r + 1, c + 1).value = tooltip
+              ? { text: link.linkAddress || address, hyperlink: address, tooltip }
+              : { text: link.linkAddress || address, hyperlink: address }
+          }
         }
         wroteContent = true
       }
