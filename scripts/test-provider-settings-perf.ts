@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import Module from 'node:module'
+import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { JSDOM } from 'jsdom'
 import React, { act } from 'react'
 import type { Root } from 'react-dom/client'
 import catalog from '../src-tauri/resources/provider-catalog.json'
-import type { AuthStatus, ProviderDefinition } from '../src/types/provider'
+import type { AuthStatus, CustomProviderConfig, ProviderDefinition } from '../src/types/provider'
 
 declare global {
   var __PROVIDER_SEARCH_INDEX_CALLS__: number
@@ -222,6 +224,10 @@ async function main() {
 
   const { createRoot } = await import('react-dom/client')
   const { desktopApi } = await import('../src/platform')
+  const {
+    getCachedProviderCatalog,
+    invalidateProviderCatalog,
+  } = await import('../src/lib/provider-catalog-cache')
   const providerSettingsModulePath = '../src/components/agent/ProviderSettings'
   const { ProviderSettings } = await import(providerSettingsModulePath) as {
     ProviderSettings: React.ComponentType<{ onClose: () => void }>
@@ -239,31 +245,18 @@ async function main() {
   // Track desktopApi calls for behavioral assertions.
   let savedBaseURLCalls: Array<{ id: string; url: string }> = []
   let savedKeyCalls: Array<{ id: string; key: string }> = []
-  let activeInitialCatalog: ProviderDefinition[] = benchmarkCatalog
-  let activeRefreshedCatalog: ProviderDefinition[] = benchmarkCatalog
-
-  let resolvePendingRefresh: (() => void) | null = null
-  let pendingRefreshPromise: Promise<void> | null = null
-
-  const resetRefreshGate = () => {
-    pendingRefreshPromise = new Promise<void>((resolve) => {
-      resolvePendingRefresh = resolve
-    })
-  }
+  let savedCustomCalls: CustomProviderConfig[] = []
+  let listCalls: Array<{ forceRefresh?: boolean }> = []
+  let activeCatalog: ProviderDefinition[] = benchmarkCatalog
 
   desktopApi.providers.list = async (forceRefresh?: boolean) => {
-    if (forceRefresh) {
-      // Wait for the test harness to release the background refresh after the
-      // initial cached list has committed, mirroring real IPC/network latency.
-      if (pendingRefreshPromise) await pendingRefreshPromise
-      return cloneProviders(activeRefreshedCatalog)
-    }
-    return cloneProviders(activeInitialCatalog)
+    listCalls.push({ forceRefresh })
+    return cloneProviders(activeCatalog)
   }
   desktopApi.providers.auth.getAll = async () => ({ ...defaultAuth })
   desktopApi.providers.setBaseURL = async (id: string, url: string) => {
     savedBaseURLCalls.push({ id, url })
-    activeInitialCatalog = activeInitialCatalog.map((p) => (
+    activeCatalog = activeCatalog.map((p) => (
       p.id === id
         ? {
             ...p,
@@ -273,7 +266,6 @@ async function main() {
           }
         : p
     ))
-    activeRefreshedCatalog = activeInitialCatalog
     return { success: true }
   }
   desktopApi.providers.auth.set = async (id: string, key: string) => {
@@ -281,19 +273,29 @@ async function main() {
     return { success: true }
   }
   desktopApi.providers.auth.remove = async () => ({ success: true })
+  desktopApi.providers.custom.save = async (provider: CustomProviderConfig) => {
+    savedCustomCalls.push(provider)
+    const nextProvider: ProviderDefinition = {
+      id: provider.id,
+      name: provider.name,
+      api: provider.baseURL,
+      env: [],
+      npm: '@ai-sdk/openai-compatible',
+      protocol: provider.protocol,
+      defaultModel: provider.defaultModel,
+      models: provider.models ?? [{ id: provider.defaultModel, name: provider.defaultModel }],
+      isCustom: true,
+    }
+    activeCatalog = [...activeCatalog.filter((item) => item.id !== provider.id), nextProvider]
+    return [...savedCustomCalls]
+  }
 
   const mountModal = async (): Promise<{ container: HTMLDivElement; root: Root }> => {
-    resetRefreshGate()
     const container = dom.window.document.createElement('div')
     dom.window.document.body.appendChild(container)
     const root = createRoot(container)
     await act(async () => {
       root.render(React.createElement(ProviderSettings, { onClose: () => {} }))
-      await flushMicrotasks(12)
-    })
-    // Release the background list(true) refresh in a separate act() turn.
-    await act(async () => {
-      resolvePendingRefresh?.()
       await flushMicrotasks(12)
     })
     return { container, root }
@@ -306,14 +308,14 @@ async function main() {
     container.remove()
   }
 
-  // 1. A/B Benchmark: 9 trials of mount index-build latency over 175 providers / 5,425 models
-  //    when list(true) matches list(false).
+  // 1. A/B Benchmark: 9 trials of cold mount index-build latency over 175 providers / 5,425 models.
   const TRIALS = 9
   const trialTotalsMs: number[] = []
   const trialBuildCounts: number[] = []
   for (let trial = 0; trial < TRIALS; trial += 1) {
-    activeInitialCatalog = benchmarkCatalog
-    activeRefreshedCatalog = benchmarkCatalog
+    invalidateProviderCatalog()
+    activeCatalog = benchmarkCatalog
+    listCalls = []
     resetCounters()
     const { container, root } = await mountModal()
     const totalIndexMs = globalThis.__PROVIDER_SEARCH_INDEX_DURATIONS_MS__.reduce((a, b) => a + b, 0)
@@ -331,26 +333,42 @@ async function main() {
   )
 
   if (benchmarkOnly) {
+    invalidateProviderCatalog()
     dom.window.close()
     return
   }
 
-  // 2. Regression assertion 1: Only one createProviderSearchIndex call on mount
-  //    when list(true) equals list(false).
-  activeInitialCatalog = benchmarkCatalog
-  activeRefreshedCatalog = benchmarkCatalog
+  // 2. Regression assertion 1: First cold mount triggers exactly 1 non-forced
+  //    desktopApi.providers.list call and 1 createProviderSearchIndex call.
+  invalidateProviderCatalog()
+  activeCatalog = benchmarkCatalog
+  listCalls = []
   resetCounters()
   const { container, root } = await mountModal()
 
   assert.equal(
+    listCalls.length,
+    1,
+    `Expected exactly 1 desktopApi.providers.list call on cold mount, got ${listCalls.length}`,
+  )
+  assert.notEqual(
+    listCalls[0].forceRefresh,
+    true,
+    'Cold mount must not issue a forced desktopApi.providers.list(true) call',
+  )
+  assert.equal(
     globalThis.__PROVIDER_SEARCH_INDEX_CALLS__,
     1,
-    `Expected exactly 1 createProviderSearchIndex call on mount when list(true) equals list(false), got ${globalThis.__PROVIDER_SEARCH_INDEX_CALLS__}`,
+    `Expected exactly 1 createProviderSearchIndex call on cold mount, got ${globalThis.__PROVIDER_SEARCH_INDEX_CALLS__}`,
   )
   assert.equal(
     globalThis.__PROVIDER_SEARCH_INDEX_POPULATED_CALLS__,
     1,
-    `Expected exactly 1 populated createProviderSearchIndex call on mount, got ${globalThis.__PROVIDER_SEARCH_INDEX_POPULATED_CALLS__}`,
+    `Expected exactly 1 populated createProviderSearchIndex call on cold mount, got ${globalThis.__PROVIDER_SEARCH_INDEX_POPULATED_CALLS__}`,
+  )
+  assert.ok(
+    getCachedProviderCatalog(),
+    'ProviderSettings mount must populate shared provider-catalog-cache',
   )
 
   // 3. Regression assertion 2: Zero ProviderListPanel re-renders across 10 baseURL
@@ -387,8 +405,10 @@ async function main() {
     `Expected 0 ProviderListPanel re-renders across 10 baseURL + 10 apiKey keystrokes, got ${rendersAfterApiKey}`,
   )
 
-  // 4. Behavioral edge cases: Save Base URL, Reset Base URL, Save API Key, and switch selectedId.
+  // 4. Behavioral edge cases: Save Base URL, Reset Base URL, Save API Key, switch selectedId, and Save Custom Provider.
   savedBaseURLCalls = []
+  const listCallsBeforeBaseUrlSave = listCalls.length
+  const indexBuildsBeforeBaseUrlSave = globalThis.__PROVIDER_SEARCH_INDEX_POPULATED_CALLS__
   const saveBaseUrlBtn = modalRoot.querySelector('[data-testid="provider-save-base-url"]') as HTMLButtonElement | null
   assert.ok(saveBaseUrlBtn, 'save base URL button must exist')
   await act(async () => {
@@ -397,6 +417,26 @@ async function main() {
   })
   assert.equal(savedBaseURLCalls.length, 1, 'saving base URL should invoke desktopApi.providers.setBaseURL')
   assert.equal(savedBaseURLCalls[0].url, `${baseDraftPrefix}9`)
+  assert.equal(
+    listCalls.length,
+    listCallsBeforeBaseUrlSave + 1,
+    'saving base URL should trigger a forced catalog refresh',
+  )
+  assert.equal(
+    listCalls[listCalls.length - 1].forceRefresh,
+    true,
+    'saving base URL should pass forceRefresh=true to desktopApi.providers.list',
+  )
+  assert.equal(
+    globalThis.__PROVIDER_SEARCH_INDEX_POPULATED_CALLS__,
+    indexBuildsBeforeBaseUrlSave + 1,
+    'saving base URL should rebuild the provider search index with refreshed catalog data',
+  )
+  assert.equal(
+    getCachedProviderCatalog()?.find((provider) => provider.id === 'deepseek')?.api,
+    `${baseDraftPrefix}9`,
+    'shared catalog cache should reflect the updated base URL',
+  )
   assert.ok(
     modalRoot.querySelector('[data-testid="provider-base-url-saved"]'),
     'saved indicator should remain visible after saving base URL',
@@ -442,28 +482,103 @@ async function main() {
   assert.equal(baseUrlInput.value, secondProvider.api || '', 'baseURL should sync to newly selected provider')
   assert.equal(apiKeyInput.value, '', 'apiKey draft should reset when switching selectedId')
 
-  await unmountModal(container, root)
-
-  // 5. Edge case: When list(true) returns changed models/providers, setProviders MUST run.
-  const changedCatalog = cloneProviders(benchmarkCatalog)
-  changedCatalog[0] = {
-    ...changedCatalog[0],
-    models: [
-      ...changedCatalog[0].models,
-      { id: 'deepseek-r2-preview', name: 'DeepSeek R2 Preview' },
-    ],
-  }
-  activeInitialCatalog = benchmarkCatalog
-  activeRefreshedCatalog = changedCatalog
-  resetCounters()
-  const changedMount = await mountModal()
+  // Creating a custom provider should force-refresh the catalog and rebuild the index.
+  savedCustomCalls = []
+  const listCallsBeforeCustomSave = listCalls.length
+  const indexBuildsBeforeCustomSave = globalThis.__PROVIDER_SEARCH_INDEX_POPULATED_CALLS__
+  const addCustomBtn = modalRoot.querySelector('[data-testid="add-custom-provider"]') as HTMLButtonElement | null
+  assert.ok(addCustomBtn, 'add-custom-provider button must exist')
+  await act(async () => {
+    addCustomBtn.click()
+    await flushMicrotasks(6)
+  })
+  const customBaseUrlInput = modalRoot.querySelector('[data-testid="custom-provider-base-url"]') as HTMLInputElement | null
+  const customModelInput = modalRoot.querySelector('[data-testid="custom-provider-default-model"]') as HTMLInputElement | null
+  const createCustomBtn = modalRoot.querySelector('[data-testid="custom-provider-create"]') as HTMLButtonElement | null
+  assert.ok(customBaseUrlInput && customModelInput && createCustomBtn, 'custom provider form inputs must exist')
+  await act(async () => {
+    setNativeInputValue(customBaseUrlInput, 'https://custom-gateway.example.com/v1')
+    setNativeInputValue(customModelInput, 'custom-model-v1')
+  })
+  await act(async () => {
+    createCustomBtn.click()
+    await flushMicrotasks(12)
+  })
+  assert.equal(savedCustomCalls.length, 1, 'creating custom provider should invoke desktopApi.providers.custom.save')
+  assert.equal(
+    listCalls.length,
+    listCallsBeforeCustomSave + 1,
+    'saving custom provider should trigger a forced catalog refresh',
+  )
+  assert.equal(
+    listCalls[listCalls.length - 1].forceRefresh,
+    true,
+    'saving custom provider should pass forceRefresh=true to desktopApi.providers.list',
+  )
   assert.equal(
     globalThis.__PROVIDER_SEARCH_INDEX_POPULATED_CALLS__,
-    2,
-    `Expected 2 populated createProviderSearchIndex calls when list(true) returns updated models, got ${globalThis.__PROVIDER_SEARCH_INDEX_POPULATED_CALLS__}`,
+    indexBuildsBeforeCustomSave + 1,
+    'saving custom provider should rebuild search index with newly created provider',
   )
-  await unmountModal(changedMount.container, changedMount.root)
+  const createdCustomId = savedCustomCalls[0].id
+  assert.ok(
+    getCachedProviderCatalog()?.some((provider) => provider.id === createdCustomId),
+    'shared catalog cache should include newly created custom provider',
+  )
+  assert.ok(
+    modalRoot.querySelector(`[data-testid="provider-option-${createdCustomId}"]`),
+    'provider list should render the newly created custom provider',
+  )
 
+  await unmountModal(container, root)
+
+  // 5. Cache reuse on reopen within 60s TTL: unmounting without mutations retains
+  //    shared cache and reopening triggers 0 extra desktopApi.providers.list calls.
+  assert.ok(
+    getCachedProviderCatalog(),
+    'closing ProviderSettings without mutations must preserve shared provider-catalog-cache',
+  )
+  listCalls = []
+  resetCounters()
+  const warmMount = await mountModal()
+  assert.equal(
+    listCalls.length,
+    0,
+    `Expected 0 desktopApi.providers.list calls when reopening ProviderSettings within 60s TTL, got ${listCalls.length}`,
+  )
+  assert.equal(
+    globalThis.__PROVIDER_SEARCH_INDEX_CALLS__,
+    1,
+    `Expected exactly 1 createProviderSearchIndex call on warm reopen, got ${globalThis.__PROVIDER_SEARCH_INDEX_CALLS__}`,
+  )
+  assert.equal(
+    globalThis.__PROVIDER_SEARCH_INDEX_POPULATED_CALLS__,
+    1,
+    `Expected exactly 1 populated createProviderSearchIndex call on warm reopen, got ${globalThis.__PROVIDER_SEARCH_INDEX_POPULATED_CALLS__}`,
+  )
+  assert.ok(
+    dom.window.document.body.querySelector('[data-testid="provider-option-deepseek"]'),
+    'warm reopen should render cached providers immediately',
+  )
+  await unmountModal(warmMount.container, warmMount.root)
+  assert.ok(
+    getCachedProviderCatalog(),
+    'closing warm ProviderSettings without mutations must still preserve shared provider-catalog-cache',
+  )
+
+  // 6. Contract check: AgentSidebar onClose for ProviderSettings must not unconditionally
+  //    call invalidateProviderCatalog().
+  const agentSidebarSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/agent/AgentSidebar.tsx'),
+    'utf8',
+  )
+  assert.equal(
+    agentSidebarSource.includes('invalidateProviderCatalog'),
+    false,
+    'AgentSidebar.tsx must not unconditionally call invalidateProviderCatalog when closing ProviderSettings',
+  )
+
+  invalidateProviderCatalog()
   dom.window.close()
   console.log('PASS provider settings performance and isolation regressions')
 }

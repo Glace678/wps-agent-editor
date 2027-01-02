@@ -14,8 +14,8 @@ import type {
   CustomProviderConfig,
   ProviderDefinition,
   ProviderModel,
-  ProviderReasoningOption,
 } from '@/types/provider'
+import { loadProviderCatalog } from '@/lib/provider-catalog-cache'
 import { orderProvidersForSettings } from '@/lib/provider-order'
 import { createProviderSearchIndex, searchProviderIndex } from '@/lib/provider-search'
 import { Button } from '@/components/ui/button'
@@ -38,86 +38,6 @@ import {
   type BaseURLResetResult,
   type BaseURLSaveResult,
 } from './provider-settings/ProviderDetailPanel'
-
-function areReasoningOptionsEqual(
-  left: readonly ProviderReasoningOption[] | undefined,
-  right: readonly ProviderReasoningOption[] | undefined,
-): boolean {
-  if (left === right) return true
-  if (!left || !right || left.length !== right.length) return false
-  for (let i = 0; i < left.length; i += 1) {
-    const a = left[i]
-    const b = right[i]
-    if (a.type !== b.type) return false
-    if (a.type === 'effort' && b.type === 'effort') {
-      if (a.values.length !== b.values.length) return false
-      for (let j = 0; j < a.values.length; j += 1) {
-        if (a.values[j] !== b.values[j]) return false
-      }
-    } else if (a.type === 'budget_tokens' && b.type === 'budget_tokens') {
-      if (a.min !== b.min || a.max !== b.max) return false
-    }
-  }
-  return true
-}
-
-function areProviderModelsEqual(
-  left: readonly ProviderModel[],
-  right: readonly ProviderModel[],
-): boolean {
-  if (left === right) return true
-  if (left.length !== right.length) return false
-  for (let i = 0; i < left.length; i += 1) {
-    const a = left[i]
-    const b = right[i]
-    if (a === b) continue
-    if (
-      a.id !== b.id
-      || a.name !== b.name
-      || a.family !== b.family
-      || a.reasoning !== b.reasoning
-      || !areReasoningOptionsEqual(a.reasoningOptions, b.reasoningOptions)
-    ) {
-      return false
-    }
-  }
-  return true
-}
-
-function areProviderListsEqual(
-  left: readonly ProviderDefinition[],
-  right: readonly ProviderDefinition[],
-): boolean {
-  if (left === right) return true
-  if (left.length !== right.length) return false
-  for (let i = 0; i < left.length; i += 1) {
-    const a = left[i]
-    const b = right[i]
-    if (a === b) continue
-    if (
-      a.id !== b.id
-      || a.name !== b.name
-      || a.sortName !== b.sortName
-      || a.api !== b.api
-      || a.npm !== b.npm
-      || a.protocol !== b.protocol
-      || a.doc !== b.doc
-      || a.defaultModel !== b.defaultModel
-      || a.defaultApi !== b.defaultApi
-      || a.isApiOverridden !== b.isApiOverridden
-      || a.isCustom !== b.isCustom
-      || a.isLocal !== b.isLocal
-      || a.env.length !== b.env.length
-    ) {
-      return false
-    }
-    for (let j = 0; j < a.env.length; j += 1) {
-      if (a.env[j] !== b.env[j]) return false
-    }
-    if (!areProviderModelsEqual(a.models, b.models)) return false
-  }
-  return true
-}
 
 interface ProviderSettingsProps {
   onClose: () => void
@@ -234,15 +154,22 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
 
   const load = useCallback(async (forceRefresh = false): Promise<ProviderDefinition[]> => {
     const [list, statuses] = await Promise.all([
-      desktopApi.providers.list(forceRefresh),
+      loadProviderCatalog({ force: forceRefresh }),
       desktopApi.providers.auth.getAll().catch(() => ({} as Record<string, AuthStatus>)),
     ])
+    if (!isMountedRef.current) {
+      return list
+    }
     setProviders(list)
     setAuthStatus(statuses)
     setEnabledProviderId((current) => {
-      if (!current) return null
+      if (!current) {
+        return null
+      }
       const status = statuses[current]
-      if (status?.configured && status.type === 'api') return current
+      if (status?.configured && status.type === 'api') {
+        return current
+      }
       persistEnabledProviderId(null)
       return null
     })
@@ -251,15 +178,11 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
 
   useEffect(() => {
     let cancelled = false
-    void load()
-      .then(async (initialList) => {
-        if (cancelled) return
-        const refreshedList = await desktopApi.providers.list(true)
-        if (!cancelled && !areProviderListsEqual(initialList, refreshedList)) {
-          setProviders((current) => (areProviderListsEqual(current, refreshedList) ? current : refreshedList))
-        }
-      })
-      .catch(() => {})
+    void load().catch((loadError) => {
+      if (!cancelled && isMountedRef.current) {
+        console.error('[ProviderSettings] Failed to load providers:', loadError)
+      }
+    })
     return () => {
       cancelled = true
     }
@@ -298,7 +221,7 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
         throw new Error('INVALID_PROVIDER_BASE_URL')
       }
       await desktopApi.providers.setBaseURL(selectedId, value)
-      const list = await load()
+      const list = await load(true)
       const savedBaseURL = list.find((provider) => provider.id === selectedId)?.api || value
       return { ok: true, savedBaseURL }
     } catch {
@@ -452,7 +375,7 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
       if (customApiKey.trim()) {
         await desktopApi.providers.auth.set(provider.id, customApiKey.trim())
       }
-      await load()
+      await load(true)
       // 全部成功后才关闭弹窗并切到新 provider。
       closeCustomForm()
       setSelectedId(provider.id)
