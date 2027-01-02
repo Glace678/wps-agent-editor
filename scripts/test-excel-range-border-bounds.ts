@@ -594,6 +594,120 @@ async function test50kBorderViewportSpatialIndex(): Promise<void> {
   }
 }
 
+async function testWholeSheetBorderNoneClearsRowBorders(): Promise<void> {
+  // Case 1: Whole-row border-all on row 1 followed by whole-sheet border-none
+  // must clear ctx.rowBorders so reloaded row 1 has no ghost row.style.border.
+  const clearRowSheet: Sheet = {
+    name: 'WholeSheetClearRow',
+    row: 100,
+    column: 30,
+    celldata: [
+      { r: 0, c: 0, v: { v: 'Header1', m: 'Header1' } },
+      { r: 0, c: 1, v: { v: 'Header2', m: 'Header2' } },
+      { r: 1, c: 0, v: { v: 'Data1', m: 'Data1' } },
+    ],
+    config: {
+      borderInfo: [
+        {
+          rangeType: 'range',
+          borderType: 'border-all',
+          style: 1,
+          color: '#111111',
+          range: [{ row: [0, 0], column: [0, 29] }],
+        },
+        {
+          rangeType: 'range',
+          borderType: 'border-none',
+          range: [{ row: [0, 99], column: [0, 29] }],
+        },
+      ],
+    },
+  }
+
+  const clearRowBuf = await sheetsToXlsxBuffer([clearRowSheet])
+  const clearRowWb = new ExcelJS.Workbook()
+  await clearRowWb.xlsx.load(clearRowBuf as never)
+  const clearRowWs = clearRowWb.getWorksheet('WholeSheetClearRow')
+  assert.ok(clearRowWs)
+  const row1 = clearRowWs.getRow(1) as ExcelJS.Row & { style?: Partial<ExcelJS.Style> }
+  assert.equal(row1.style?.border, undefined, 'whole-sheet border-none must clear row 1 style.border')
+  assert.equal(clearRowWs.getCell('A1').border?.top, undefined, 'A1 border must be cleared')
+  assert.equal(clearRowWs.getCell('B1').border?.bottom, undefined, 'B1 border must be cleared')
+  assert.equal(clearRowWs.getCell('Z1').border?.top, undefined, 'trailing Z1 must not inherit ghost row border')
+
+  // Case 2: Sheet with simultaneous whole-row, whole-column, and single-cell borders;
+  // whole-sheet border-none clears all of them, and a subsequent local border applies cleanly.
+  const mixedSheet: Sheet = {
+    name: 'WholeSheetClearMixed',
+    row: 100,
+    column: 30,
+    celldata: [
+      { r: 0, c: 0, v: { v: 'A1', m: 'A1' } },
+      { r: 1, c: 1, v: { v: 'B2', m: 'B2' } },
+      { r: 2, c: 2, v: { v: 'C3', m: 'C3' } },
+    ],
+    config: {
+      borderInfo: [
+        {
+          rangeType: 'range',
+          borderType: 'border-all',
+          style: 1,
+          color: '#222222',
+          range: [{ row: [0, 0], column: [0, 29] }],
+        },
+        {
+          rangeType: 'range',
+          borderType: 'border-all',
+          style: 1,
+          color: '#333333',
+          range: [{ row: [0, 99], column: [0, 0] }],
+        },
+        {
+          rangeType: 'cell',
+          value: {
+            row_index: 2,
+            col_index: 2,
+            t: { style: 8, color: '#444444' },
+            b: { style: 8, color: '#444444' },
+            l: { style: 8, color: '#444444' },
+            r: { style: 8, color: '#444444' },
+          },
+        },
+        {
+          rangeType: 'range',
+          borderType: 'border-none',
+          range: [{ row: [0, 99], column: [0, 29] }],
+        },
+        {
+          rangeType: 'range',
+          borderType: 'border-all',
+          style: 8,
+          color: '#00AA00',
+          range: [{ row: [1, 1], column: [1, 1] }],
+        },
+      ],
+    },
+  }
+
+  const mixedBuf = await sheetsToXlsxBuffer([mixedSheet])
+  const mixedWb = new ExcelJS.Workbook()
+  await mixedWb.xlsx.load(mixedBuf as never)
+  const mixedWs = mixedWb.getWorksheet('WholeSheetClearMixed')
+  assert.ok(mixedWs)
+  const mixedRow1 = mixedWs.getRow(1) as ExcelJS.Row & { style?: Partial<ExcelJS.Style> }
+  const mixedCol1 = mixedWs.getColumn(1) as ExcelJS.Column & { style?: Partial<ExcelJS.Style> }
+  assert.equal(mixedRow1.style?.border, undefined, 'mixed: row 1 style.border must be cleared')
+  assert.equal(mixedCol1.style?.border, undefined, 'mixed: col 1 style.border must be cleared')
+  assert.equal(mixedWs.getCell('A1').border?.top, undefined, 'mixed: A1 border cleared')
+  assert.equal(mixedWs.getCell('C3').border?.top, undefined, 'mixed: single-cell C3 border cleared')
+  assert.equal(mixedWs.getCell('Z1').border?.bottom, undefined, 'mixed: trailing row cell Z1 has no ghost border')
+  assert.equal(mixedWs.getCell('A50').border?.left, undefined, 'mixed: trailing col cell A50 has no ghost border')
+  assert.equal(mixedWs.getCell('B2').border?.top?.style, 'medium', 'mixed: subsequent local B2 top border applies')
+  assert.equal(mixedWs.getCell('B2').border?.bottom?.style, 'medium', 'mixed: subsequent local B2 bottom border applies')
+  assert.equal(mixedWs.getCell('B2').border?.left?.style, 'medium', 'mixed: subsequent local B2 left border applies')
+  assert.equal(mixedWs.getCell('B2').border?.right?.style, 'medium', 'mixed: subsequent local B2 right border applies')
+}
+
 async function main(): Promise<void> {
   await testAllBorderTypesInPrintAndExport()
   await testBorderNoneNeighborEdgeClearing()
@@ -602,6 +716,7 @@ async function main(): Promise<void> {
   await testHiddenRowsColsAndMergedCells()
   await test10001x31RangeClampingPrintAndExport()
   await testWholeRowBordersExport()
+  await testWholeSheetBorderNoneClearsRowBorders()
   await test50kBorderViewportSpatialIndex()
   console.log('excel range border bounds: ok')
 }
