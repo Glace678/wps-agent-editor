@@ -292,7 +292,11 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('function normalizeStyleRefKey(')
+      && source.includes('function buildStyleRefIndexByPage(')
+      && source.includes('function resolveStyleRefValue(')
+      && source.includes('run.token === "styleRef"'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -398,7 +402,10 @@ for (const chunk of converterChunks) {
       && source.includes('__superdoc_hydrated_blob_registry__')
       && source.includes('#appendXml(node, out, insideDeletion = false, isRoot = false)')
       && source.includes('this._transientExportMedia = transientMedia;')
-      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);'),
+      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);')
+      && source.includes('case "STYLEREF": return preProcessStylerefInstruction;')
+      && source.includes('function parseStyleRefSwitches(')
+      && source.includes('run$1.token = "styleRef";'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
