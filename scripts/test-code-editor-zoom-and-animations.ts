@@ -341,6 +341,378 @@ async function main(): Promise<void> {
   fallbackGuard.dispose()
   assert.equal(fallbackVisibility, null)
 
+  // ---------------------------------------------------------------------------
+  // 3. Fixed vertical scrollbar hot-path caching & translate3d positioning
+  // ---------------------------------------------------------------------------
+  const codeDebugCss = fs.readFileSync(
+    path.join(root, 'src', 'lightweight-office', 'editors', 'code-debug.css'),
+    'utf8',
+  )
+  const thumbRuleMatch = codeDebugCss.match(/\.officeagentic-code-fixed-scrollbar-thumb\s*\{([\s\S]*?)\}/)
+  assert.ok(thumbRuleMatch, 'code-debug.css must define .officeagentic-code-fixed-scrollbar-thumb')
+  assert.match(thumbRuleMatch[1], /\btop:\s*0\s*;/, '.officeagentic-code-fixed-scrollbar-thumb must anchor top: 0')
+  assert.ok(
+    !/\bwill-change\b/.test(thumbRuleMatch[1]),
+    '.officeagentic-code-fixed-scrollbar-thumb must not set static will-change',
+  )
+
+  type FixedScrollbarExports = {
+    installFixedVerticalScrollbar: (
+      editor: unknown,
+      host: HTMLElement,
+    ) => { dispose: () => void }
+  }
+  const { installFixedVerticalScrollbar } = (await import(
+    '../src/lightweight-office/utils/code-fixed-scrollbar'
+  )) as FixedScrollbarExports
+
+  interface FakeClassList {
+    add: (cls: string) => void
+    remove: (cls: string) => void
+    has: (cls: string) => boolean
+  }
+
+  function createFakeClassList(): FakeClassList {
+    const classes = new Set<string>()
+    return {
+      add(cls: string) {
+        classes.add(cls)
+      },
+      remove(cls: string) {
+        classes.delete(cls)
+      },
+      has(cls: string) {
+        return classes.has(cls)
+      },
+    }
+  }
+
+  const globals = globalThis as unknown as Record<string, unknown>
+  const prevDocument = globals.document
+  const prevRaf = globals.requestAnimationFrame
+  const prevCancelRaf = globals.cancelAnimationFrame
+  const prevResizeObserver = globals.ResizeObserver
+  const prevMutationObserver = globals.MutationObserver
+
+  try {
+    let nextRafId = 1
+    const rafQueue = new Map<number, () => void>()
+    const flushRaf = () => {
+      const pending = Array.from(rafQueue.entries())
+      rafQueue.clear()
+      for (const [, cb] of pending) {
+        cb()
+      }
+    }
+
+    const resizeCallbacks: Array<() => void> = []
+    class FakeResizeObserver {
+      private cb: () => void
+      constructor(cb: () => void) {
+        this.cb = cb
+        resizeCallbacks.push(cb)
+      }
+      observe() {}
+      disconnect() {
+        const idx = resizeCallbacks.indexOf(this.cb)
+        if (idx >= 0) {
+          resizeCallbacks.splice(idx, 1)
+        }
+      }
+    }
+
+    class FakeMutationObserver {
+      constructor(_cb: () => void) {}
+      observe() {}
+      disconnect() {}
+    }
+
+    globals.requestAnimationFrame = (cb: () => void) => {
+      const id = nextRafId++
+      rafQueue.set(id, cb)
+      return id
+    }
+    globals.cancelAnimationFrame = (id: number) => {
+      rafQueue.delete(id)
+    }
+    globals.ResizeObserver = FakeResizeObserver
+    globals.MutationObserver = FakeMutationObserver
+
+    let trackHeightValue = 448
+    let editorRootHeightValue = 448
+    let trackClientHeightReads = 0
+    let trackHiddenWrites = 0
+    let thumbHeightWrites = 0
+    let thumbTransformWrites = 0
+    let thumbTopWrites = 0
+    let createdCount = 0
+
+    let currentTrack: {
+      hidden: boolean
+      removed: boolean
+    } | null = null
+    let currentThumbStyle: {
+      height: string
+      transform: string
+      top: string
+    } | null = null
+
+    globals.document = {
+      createElement(_tag: string) {
+        createdCount += 1
+        const isTrack = createdCount % 2 === 1
+        if (isTrack) {
+          let hiddenState = false
+          const trackEl = {
+            className: '',
+            dataset: {} as Record<string, string>,
+            removed: false,
+            get hidden() {
+              return hiddenState
+            },
+            set hidden(val: boolean) {
+              trackHiddenWrites += 1
+              hiddenState = val
+            },
+            get clientHeight() {
+              trackClientHeightReads += 1
+              return hiddenState ? 0 : trackHeightValue
+            },
+            setAttribute() {},
+            appendChild() {},
+            addEventListener() {},
+            removeEventListener() {},
+            remove() {
+              this.removed = true
+            },
+          }
+          currentTrack = trackEl
+          return trackEl
+        }
+
+        let heightVal = ''
+        let transformVal = ''
+        let topVal = ''
+        const styleObj = {
+          get height() {
+            return heightVal
+          },
+          set height(val: string) {
+            thumbHeightWrites += 1
+            heightVal = val
+          },
+          get transform() {
+            return transformVal
+          },
+          set transform(val: string) {
+            thumbTransformWrites += 1
+            transformVal = val
+          },
+          get top() {
+            return topVal
+          },
+          set top(val: string) {
+            thumbTopWrites += 1
+            topVal = val
+          },
+        }
+        currentThumbStyle = styleObj
+        return {
+          className: '',
+          dataset: {} as Record<string, string>,
+          classList: createFakeClassList(),
+          style: styleObj,
+          addEventListener() {},
+          removeEventListener() {},
+          setPointerCapture() {},
+        }
+      },
+    }
+
+    let querySelectorAllCalls = 0
+    let nativeSlider = {
+      isConnected: true,
+      classList: createFakeClassList(),
+    }
+    const nativeScrollbar = {
+      clientHeight: 448,
+      querySelector(selector: string) {
+        if (selector === ':scope > .slider') {
+          return nativeSlider
+        }
+        return null
+      },
+    }
+    const fakeEditorRoot = {
+      get clientHeight() {
+        return editorRootHeightValue
+      },
+      appendChild() {},
+      querySelectorAll(selector: string) {
+        if (selector === '.monaco-scrollable-element > .scrollbar.vertical') {
+          querySelectorAllCalls += 1
+          return [nativeScrollbar]
+        }
+        return []
+      },
+    }
+
+    let scrollTop = 0
+    let scrollHeight = 2448
+    let layoutHeight = 448
+    const scrollbarListeners: {
+      scroll: (() => void) | null
+      layout: (() => void) | null
+      content: (() => void) | null
+    } = {
+      scroll: null,
+      layout: null,
+      content: null,
+    }
+
+    const fakeMonacoEditor = {
+      getDomNode: () => fakeEditorRoot,
+      getScrollTop: () => scrollTop,
+      setScrollTop: (v: number) => {
+        scrollTop = v
+      },
+      getScrollHeight: () => scrollHeight,
+      getLayoutInfo: () => ({ height: layoutHeight }),
+      onDidScrollChange: (cb: () => void) => {
+        scrollbarListeners.scroll = cb
+        return {
+          dispose: () => {
+            scrollbarListeners.scroll = null
+          },
+        }
+      },
+      onDidLayoutChange: (cb: () => void) => {
+        scrollbarListeners.layout = cb
+        return {
+          dispose: () => {
+            scrollbarListeners.layout = null
+          },
+        }
+      },
+      onDidChangeModelContent: (cb: () => void) => {
+        scrollbarListeners.content = cb
+        return {
+          dispose: () => {
+            scrollbarListeners.content = null
+          },
+        }
+      },
+    }
+
+    const scrollbarDisposable = installFixedVerticalScrollbar(
+      fakeMonacoEditor,
+      {} as HTMLElement,
+    )
+
+    // Initial rAF runs refreshGeometry + syncScrollPosition once
+    flushRaf()
+    assert.equal(querySelectorAllCalls, 1)
+    assert.equal(trackClientHeightReads, 1)
+    assert.equal(nativeSlider.classList.has('officeagentic-code-native-scrollbar-thumb'), true)
+    assert.equal(currentTrack!.hidden, false)
+    assert.equal(currentThumbStyle!.height, '48px')
+    assert.equal(currentThumbStyle!.transform, 'translate3d(0, 0px, 0)')
+    assert.equal(thumbTopWrites, 0)
+
+    const hiddenWritesAfterInit = trackHiddenWrites
+    const heightWritesAfterInit = thumbHeightWrites
+
+    // Consecutive scroll frames must not query DOM, read track.clientHeight, or rewrite unchanged styles
+    for (const [nextScrollTop, expectedY] of [
+      [500, 100],
+      [1000, 200],
+      [1500, 300],
+      [2000, 400],
+    ] as const) {
+      scrollTop = nextScrollTop
+      scrollbarListeners.scroll?.()
+      flushRaf()
+      assert.equal(currentThumbStyle!.transform, `translate3d(0, ${expectedY}px, 0)`)
+    }
+    assert.equal(querySelectorAllCalls, 1, 'scroll frames must not call querySelectorAll')
+    assert.equal(trackClientHeightReads, 1, 'scroll frames must not read track.clientHeight')
+    assert.equal(trackHiddenWrites, hiddenWritesAfterInit, 'scroll frames must skip unchanged track.hidden')
+    assert.equal(thumbHeightWrites, heightWritesAfterInit, 'scroll frames must skip unchanged thumb.style.height')
+    assert.equal(thumbTopWrites, 0, 'scroll frames must never write thumb.style.top')
+
+    // Duplicate scrollTop skips redundant transform write
+    const transformWritesBeforeDup = thumbTransformWrites
+    scrollbarListeners.scroll?.()
+    flushRaf()
+    assert.equal(thumbTransformWrites, transformWritesBeforeDup)
+
+    // Layout change refreshes cachedTrackHeight and recalculates thumb transform
+    trackHeightValue = 648
+    editorRootHeightValue = 648
+    layoutHeight = 648
+    scrollHeight = 2648
+    scrollTop = 1000
+    scrollbarListeners.layout?.()
+    flushRaf()
+    assert.equal(querySelectorAllCalls, 2, 'onDidLayoutChange must refresh geometry')
+    assert.equal(trackClientHeightReads, 2, 'onDidLayoutChange must refresh cachedTrackHeight')
+    assert.equal(currentThumbStyle!.transform, 'translate3d(0, 300px, 0)')
+
+    // Detached native slider triggers re-query on next sync and hides replacement slider
+    nativeSlider.isConnected = false
+    const replacementSlider = {
+      isConnected: true,
+      classList: createFakeClassList(),
+    }
+    nativeSlider = replacementSlider
+    scrollTop = 1500
+    scrollbarListeners.scroll?.()
+    flushRaf()
+    assert.equal(querySelectorAllCalls, 3, 'detached native thumb must trigger refreshGeometry')
+    assert.equal(replacementSlider.classList.has('officeagentic-code-native-scrollbar-thumb'), true)
+
+    // Model content change uses cached geometry without DOM query
+    scrollHeight = 3648
+    scrollbarListeners.content?.()
+    flushRaf()
+    assert.equal(querySelectorAllCalls, 3, 'onDidChangeModelContent must not trigger querySelectorAll')
+
+    scrollbarDisposable.dispose()
+    assert.equal(replacementSlider.classList.has('officeagentic-code-native-scrollbar-thumb'), false)
+    assert.equal(currentTrack!.removed, true)
+
+    // Hidden-tab mount (track.clientHeight === 0) recovers when ResizeObserver fires after becoming visible
+    trackHeightValue = 0
+    editorRootHeightValue = 0
+    layoutHeight = 400
+    scrollHeight = 2400
+    scrollTop = 500
+    const hiddenTabDisposable = installFixedVerticalScrollbar(
+      fakeMonacoEditor,
+      {} as HTMLElement,
+    )
+    flushRaf()
+    assert.equal(currentTrack!.hidden, true, 'scrollbar starts hidden when container height is 0')
+
+    trackHeightValue = 448
+    editorRootHeightValue = 448
+    for (const cb of [...resizeCallbacks]) {
+      cb()
+    }
+    flushRaf()
+    assert.equal(currentTrack!.hidden, false, 'scrollbar must recover visibility after ResizeObserver')
+    assert.equal(currentThumbStyle!.height, '48px')
+    assert.equal(currentThumbStyle!.transform, 'translate3d(0, 100px, 0)')
+
+    hiddenTabDisposable.dispose()
+  } finally {
+    globals.document = prevDocument
+    globals.requestAnimationFrame = prevRaf
+    globals.cancelAnimationFrame = prevCancelRaf
+    globals.ResizeObserver = prevResizeObserver
+    globals.MutationObserver = prevMutationObserver
+  }
+
   console.log('code editor native zoom and animation guards: ok')
 }
 

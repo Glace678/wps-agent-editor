@@ -51,6 +51,7 @@
 
 .officeagentic-code-fixed-scrollbar-thumb {
   position: absolute;
+  top: 0;
   right: 2px;
   width: 10px;
   background: var(--vscode-scrollbarSlider-background);
