@@ -258,6 +258,87 @@ function testPdfViewerWiringHasNoRawGuardedMarkUserEdit(): void {
   assert.equal(recordCalls.length, 5)
 }
 
+async function testConcurrentUserEditDuringPdfBatchImmediatelyBumpsRevisionAndAborts(): Promise<void> {
+  documentBridge.clear()
+  const tracker = createDeferredPdfUserEditTracker(documentBridge)
+  const detach = tracker.attach()
+
+  let insertCalls = 0
+  let undoCalls = 0
+  let beginBatchCalls = 0
+  let endBatchCalls = 0
+  const step0Entered = createDeferred<void>()
+  const step0Gate = createDeferred<DocumentEditResult>()
+
+  const adapter: PdfDocumentBridgeAdapter = {
+    readDocument: () => 'Batch test PDF',
+    beginBatch: async () => {
+      beginBatchCalls += 1
+    },
+    endBatch: async () => {
+      endBatchCalls += 1
+    },
+    insertText: async () => {
+      insertCalls += 1
+      if (insertCalls === 1) {
+        step0Entered.resolve()
+        return step0Gate.promise
+      }
+      return { success: true, changed: true }
+    },
+    undoSteps: async () => {
+      undoCalls += 1
+      return true
+    },
+  }
+
+  documentBridge.setPdfAdapter(adapter, 'batch-conflict.pdf')
+  documentBridge.beginRun('batch-conflict-run', 'batch-conflict.pdf')
+
+  const batchPromise = documentBridge.execute({
+    action: 'batchEdits',
+    runId: 'batch-conflict-run',
+    operationId: 'batch-conflict-op-1',
+    edits: [
+      { tool: 'insert_text', args: { text: 'AI step 0', position: 'end' } },
+      { tool: 'insert_text', args: { text: 'AI step 1', position: 'end' } },
+    ],
+  })
+
+  await step0Entered.promise
+  assert.equal(documentBridge.isAgentMutating(), true)
+  assert.equal(documentBridge.isBatchMutating(), true)
+  assert.equal(documentBridge.getState().revision, 0)
+
+  tracker.recordUserEdit()
+  assert.equal(tracker.hasPendingUserEdit(), false)
+  assert.equal(documentBridge.getState().revision, 1)
+
+  step0Gate.resolve({ success: true, changed: true })
+  const batchResult = await batchPromise as DocumentEditResult & {
+    rolledBack?: boolean
+    appliedCount?: number
+    failedIndex?: number
+  }
+
+  assert.equal(batchResult.success, false)
+  assert.equal(batchResult.rolledBack, true)
+  assert.equal(batchResult.changed, false)
+  assert.equal(batchResult.appliedCount, 0)
+  assert.equal(batchResult.failedIndex, 1)
+  assert.match(String(batchResult.error ?? ''), /Document revision conflict: expected 0, current 1/)
+  assert.equal(insertCalls, 1)
+  assert.equal(undoCalls, 1)
+  assert.equal(beginBatchCalls, 1)
+  assert.equal(endBatchCalls, 1)
+  assert.equal(documentBridge.isBatchMutating(), false)
+  assert.equal(documentBridge.isAgentMutating(), false)
+
+  documentBridge.endRun('batch-conflict-run')
+  detach()
+  documentBridge.clear()
+}
+
 async function main(): Promise<void> {
   await testCase07ConcurrentUserEditTriggersConflictOnSecondWrite()
   await testConcurrentUserEditFlushesAfterRejectedOperation()
@@ -265,6 +346,7 @@ async function main(): Promise<void> {
   await testSynchronousUserEditOutsideAgentMutation()
   await testDocumentSwitchClearsPendingUserEdit()
   await testExplicitResetCancelsScheduledMicrotaskFlush()
+  await testConcurrentUserEditDuringPdfBatchImmediatelyBumpsRevisionAndAborts()
   testPdfViewerWiringHasNoRawGuardedMarkUserEdit()
   console.log('PASS PDF concurrent user-edit deferred reporting tests')
 }

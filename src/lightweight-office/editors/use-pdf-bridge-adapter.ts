@@ -83,6 +83,7 @@ export interface UsePdfBridgeAdapterOptions {
   applyMutationResult: (result: PdfMutationResult) => void
   setDirty?: (dirty: boolean) => void
   onJournalState?: (state: { canUndo: boolean; canRedo: boolean }) => void
+  onBatchLifecycle?: (active: boolean) => void
   eligibleFontFaces: SystemFontFace[]
   selectFontFace: (family: string, bold: boolean, italic: boolean) => SystemFontFace
   upsertText: (client: MuPdfWorkerClient, record: PdfTextAnnotationRecord) => Promise<PdfMutationResult>
@@ -911,24 +912,38 @@ export function createPdfBridgeAdapter(
     async beginBatch(): Promise<void> {
       const ctx = getOptions()
       const client = ctx.clientRef.current
-      if (!client || typeof client.beginBatch !== 'function') return
-      await enqueueAgentMutation(ctx, client, async () => {
-        await client.beginBatch()
-        return { success: true, changed: false }
-      })
+      if (!client || typeof client.beginBatch !== 'function') {
+        return
+      }
+      ctx.onBatchLifecycle?.(true)
+      try {
+        await enqueueAgentMutation(ctx, client, async () => {
+          await client.beginBatch()
+          return { success: true, changed: false }
+        })
+      } catch (cause) {
+        ctx.onBatchLifecycle?.(false)
+        throw cause
+      }
     },
 
     async endBatch(): Promise<void> {
       const ctx = getOptions()
       const client = ctx.clientRef.current
-      if (!client || typeof client.endBatch !== 'function') return
-      await enqueueAgentMutation(ctx, client, async (applyResult) => {
-        const result = await client.endBatch()
-        if (ctx.clientRef.current === client) {
-          applyResult(result)
-        }
-        return { success: true, changed: false }
-      })
+      if (!client || typeof client.endBatch !== 'function') {
+        return
+      }
+      try {
+        await enqueueAgentMutation(ctx, client, async (applyResult) => {
+          const result = await client.endBatch()
+          if (ctx.clientRef.current === client) {
+            applyResult(result)
+          }
+          return { success: true, changed: false }
+        })
+      } finally {
+        ctx.onBatchLifecycle?.(false)
+      }
     },
 
     async undoSteps(count: number, mutatedBodyPages: number[] = []): Promise<boolean> {
