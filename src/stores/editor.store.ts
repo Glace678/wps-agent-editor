@@ -15,9 +15,108 @@ interface EditorState {
   setSaveWarning: (warning: string | null) => void
 }
 
-type NavigationGuard = (path: string | null, open: () => void) => boolean
+export type DocumentNavigationOutcome = 'committed' | 'cancelled'
+
+type NavigationGuard = (
+  path: string | null,
+  open: () => void,
+  cancel?: () => void,
+) => boolean
 let navigationGuard: NavigationGuard | null = null
 const dirtyProbes = new Map<string, () => boolean>()
+
+export interface SerialDocumentOpenQueueOptions {
+  openDocument: (filePath: string) => Promise<DocumentNavigationOutcome>
+  onError?: (filePath: string, error: unknown) => void
+  isDisposed?: () => boolean
+}
+
+export interface SerialDocumentOpenQueue {
+  enqueue: (paths: readonly string[]) => Promise<void>
+  waitUntilIdle: () => Promise<void>
+  clear: () => void
+  getPendingPaths: () => string[]
+}
+
+/**
+ * Coordinates ordered, single-flight document opening across drag-drop and
+ * startup batches so an active unsaved-changes confirmation pauses subsequent
+ * files instead of dropping them, while merging concurrent batches without
+ * duplicates and clearing remaining items on explicit cancellation.
+ */
+export function createSerialDocumentOpenQueue({
+  openDocument,
+  onError,
+  isDisposed = () => false,
+}: SerialDocumentOpenQueueOptions): SerialDocumentOpenQueue {
+  const queue: string[] = []
+  let activePath: string | null = null
+  let runningPromise: Promise<void> | null = null
+
+  const isQueuedOrActive = (filePath: string): boolean => {
+    if (activePath !== null && isSamePath(activePath, filePath)) {
+      return true
+    }
+    return queue.some((queuedPath) => isSamePath(queuedPath, filePath))
+  }
+
+  const drain = async (): Promise<void> => {
+    try {
+      while (queue.length > 0 && !isDisposed()) {
+        const nextPath = queue.shift()
+        if (!nextPath) {
+          continue
+        }
+        activePath = nextPath
+        let outcome: DocumentNavigationOutcome = 'committed'
+        try {
+          outcome = await openDocument(nextPath)
+        } catch (error) {
+          onError?.(nextPath, error)
+          continue
+        } finally {
+          if (activePath === nextPath) {
+            activePath = null
+          }
+        }
+        if (outcome === 'cancelled') {
+          queue.length = 0
+          break
+        }
+      }
+    } finally {
+      activePath = null
+      runningPromise = null
+    }
+  }
+
+  return {
+    enqueue(paths: readonly string[]): Promise<void> {
+      if (isDisposed()) {
+        return Promise.resolve()
+      }
+      for (const filePath of paths) {
+        if (!filePath || isQueuedOrActive(filePath)) {
+          continue
+        }
+        queue.push(filePath)
+      }
+      if (!runningPromise && queue.length > 0) {
+        runningPromise = drain()
+      }
+      return runningPromise ?? Promise.resolve()
+    },
+    waitUntilIdle(): Promise<void> {
+      return runningPromise ?? Promise.resolve()
+    },
+    clear(): void {
+      queue.length = 0
+    },
+    getPendingPaths(): string[] {
+      return [...queue]
+    },
+  }
+}
 
 /** Detect work not yet reported by an editor's asynchronous dirty callback. */
 export function registerDocumentDirtyProbe(path: string, probe: () => boolean): () => void {
@@ -58,6 +157,40 @@ export function commitDocumentNavigation(path: string | null, name?: string | nu
   useEditorStore.setState({ currentFile: path, fileName: nextFileName })
 }
 
+/**
+ * Request navigation to a document path and resolve with `'committed'` once the
+ * navigation takes effect or `'cancelled'` if the active unsaved-changes guard
+ * rejects/cancels the switch.
+ */
+export function requestDocumentNavigation(
+  path: string | null,
+  name?: string | null,
+): Promise<DocumentNavigationOutcome> {
+  return new Promise<DocumentNavigationOutcome>((resolve) => {
+    let settled = false
+    const finish = (outcome: DocumentNavigationOutcome) => {
+      if (settled) {
+        return
+      }
+      settled = true
+      resolve(outcome)
+    }
+    const open = () => {
+      commitDocumentNavigation(path, name)
+      finish('committed')
+    }
+    const cancel = () => {
+      finish('cancelled')
+    }
+    const current = useEditorStore.getState().currentFile
+    const same = current === path || (current !== null && path !== null && isSamePath(current, path))
+    if (!same && navigationGuard?.(path, open, cancel)) {
+      return
+    }
+    open()
+  })
+}
+
 export const useEditorStore = create<EditorState>((set) => ({
   currentFile: null,
   fileName: null,
@@ -68,11 +201,7 @@ export const useEditorStore = create<EditorState>((set) => ({
   // wps_09 C-3: reuse the shared baseName (handles trailing separators and
   // mixed slash styles consistently with the rest of the frontend).
   setCurrentFile: (path, name) => {
-    const open = () => commitDocumentNavigation(path, name)
-    const current = useEditorStore.getState().currentFile
-    const same = current === path || (current !== null && path !== null && isSamePath(current, path))
-    if (!same && navigationGuard?.(path, open)) return
-    open()
+    void requestDocumentNavigation(path, name)
   },
   setEditorReady: (v) => set((state) => (state.editorReady === v ? state : { editorReady: v })),
   setIsDirty: (v) => set((state) => (state.isDirty === v ? state : { isDirty: v })),

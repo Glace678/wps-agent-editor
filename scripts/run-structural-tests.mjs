@@ -56,6 +56,7 @@ export const STRUCTURAL_TESTS = [
   'test-agent-turn-settlement.ts',
   'test-app-async-ipc-guards.mjs',
   'test-app-error-contract.ts',
+  'test-batch-open-navigation-guard.ts',
   'test-bidirectional-dirty-state.mjs',
   'test-bottom-panel-drag-and-subscriptions.ts',
   'test-bottom-panel-output-and-height.ts',
