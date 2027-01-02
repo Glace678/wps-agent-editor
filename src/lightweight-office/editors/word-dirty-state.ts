@@ -165,13 +165,32 @@ function hasToJsonMethod(value: unknown): value is { toJSON: () => unknown } {
   return typeof (value as { toJSON?: unknown }).toJSON === 'function'
 }
 
+const NON_SEMANTIC_NODE_ATTR_KEYS = new Set([
+  'sdBlockRev',
+])
+
 function computeAttrsHash(attrs: object): CachedNodeHash {
   const cached = attrsHashCache.get(attrs)
   if (cached !== undefined) {
     return cached
   }
   const state: DualHash = { h1: 0x811c9dc5 | 0, h2: 0x9e3779b1 | 0 }
-  hashUnknown(state, attrs)
+  const record = attrs as Record<string, unknown>
+  const hasEmptyInlineRunKeys =
+    Array.isArray(record.runPropertiesInlineKeys) &&
+    record.runPropertiesInlineKeys.length === 0 &&
+    record.runPropertiesOverrideKeys == null
+  const keys = Object.keys(record).sort()
+  hashStep(state, 0x08)
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i]
+    if (NON_SEMANTIC_NODE_ATTR_KEYS.has(key)) continue
+    const field = key === 'runProperties' && hasEmptyInlineRunKeys ? null : record[key]
+    if (field === undefined) continue
+    hashString(state, key)
+    hashUnknown(state, field)
+  }
+  hashStep(state, 0x09)
   const result: CachedNodeHash = { h1: state.h1, h2: state.h2 }
   attrsHashCache.set(attrs, result)
   return result
@@ -476,3 +495,65 @@ export class WordDirtyState {
 export function createWordDirtyState(): WordDirtyState {
   return new WordDirtyState()
 }
+
+export const MUTATING_COMMENT_EVENTS: ReadonlySet<string> = new Set([
+  'add',
+  'new',
+  'update',
+  'deleted',
+  'resolved',
+  'change-accepted',
+  'change-rejected',
+])
+
+export interface WordCommentEventPayload {
+  type?: unknown
+  comment?: {
+    trackedChange?: unknown
+    trackedChangeType?: unknown
+    parentCommentId?: unknown
+    trackedChangeParentId?: unknown
+  } | null
+}
+
+function hasNonEmptyCommentId(value: unknown): boolean {
+  if (typeof value === 'string') return value.trim().length > 0
+  if (typeof value === 'number') return Number.isFinite(value)
+  return false
+}
+
+/**
+ * Returns `true` when a SuperDoc `comments-update` event represents an external
+ * comment-store mutation (standalone comments or independent text replies to
+ * tracked-change bubbles) rather than a tracked-change mirror bubble synced
+ * from ProseMirror.
+ */
+export function isExternalCommentMutationEvent(
+  commentEvent?: WordCommentEventPayload | null,
+): boolean {
+  const eventType = typeof commentEvent?.type === 'string' ? commentEvent.type : ''
+  if (!MUTATING_COMMENT_EVENTS.has(eventType)) return false
+
+  const comment = commentEvent?.comment
+  if (!comment || typeof comment !== 'object') {
+    return true
+  }
+
+  if (comment.trackedChange === true) {
+    return false
+  }
+
+  const hasTrackedChangeType =
+    typeof comment.trackedChangeType === 'string' && comment.trackedChangeType.trim().length > 0
+  if (hasTrackedChangeType) {
+    const isIndependentReply =
+      hasNonEmptyCommentId(comment.parentCommentId) ||
+      hasNonEmptyCommentId(comment.trackedChangeParentId)
+    if (!isIndependentReply) {
+      return false
+    }
+  }
+
+  return true
+}
+

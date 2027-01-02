@@ -35,7 +35,12 @@ import { LiveFeedback } from '@/components/ui/live-feedback'
 import { readClipboardText, showPasteHint } from '@/lib/clipboard-paste'
 import { documentBridge, type WordEditMenuAction } from '../agent/document-bridge'
 import { AGENT_EDIT_META_KEY } from '../agent/word-document-ops'
-import { createWordDirtyState, fingerprintWordDoc } from './word-dirty-state'
+import {
+  createWordDirtyState,
+  fingerprintWordDoc,
+  isExternalCommentMutationEvent,
+  type WordCommentEventPayload,
+} from './word-dirty-state'
 import {
   WORD_CLIPBOARD_IMAGE_REJECTED_EVENT,
   executeWordMenuCutFallback,
@@ -423,16 +428,6 @@ const WORD_FONT_EMPTY_TEXTS: Record<LanguageCode, string> = {
 }
 
 const SUPERDOC_TELEMETRY_DISABLED = { enabled: false }
-
-const MUTATING_COMMENT_EVENTS = new Set([
-  'add',
-  'new',
-  'update',
-  'deleted',
-  'resolved',
-  'change-accepted',
-  'change-rejected',
-])
 
 type WordSuperdocWithCleanups = Omit<SuperDocInstance, 'toolbar'> & {
   __wordToolbarResizeCleanup?: () => void
@@ -3050,10 +3045,9 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
               uninstallDocumentModeCommandPolicy()
             }
 
-            const handleCommentsUpdate = (commentEvent?: { type?: unknown }) => {
+            const handleCommentsUpdate = (commentEvent?: WordCommentEventPayload) => {
               if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
-              const eventType = typeof commentEvent?.type === 'string' ? commentEvent.type : ''
-              if (!MUTATING_COMMENT_EVENTS.has(eventType)) return
+              if (!isExternalCommentMutationEvent(commentEvent)) return
               if (!isInitializedRef.current) return
               if (!documentBridge.isAgentMutating()) {
                 documentBridge.markUserEdit()
