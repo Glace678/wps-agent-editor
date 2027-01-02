@@ -368,12 +368,16 @@ export function LightweightDocumentEditor() {
   const [tabs, setTabs] = useState<TabItem[]>([])
   const [activeTabId, setActiveTabId] = useState<string>('')
   const activeTabIdRef = useRef('')
+  const resolvedTabIdRef = useRef('')
   const tabsRef = useRef<TabItem[]>([])
   const pendingTabRef = useRef<{ path: string; id: string } | null>(null)
   const sessionRestoreAppliedRef = useRef(false)
   const [sessionReadyToPersist, setSessionReadyToPersist] = useState(false)
   const sessionReadyToPersistRef = useRef(false)
   sessionReadyToPersistRef.current = sessionReadyToPersist
+  const [externalChangeNotices, setExternalChangeNotices] = useState<Map<string, ExternalChangeNotice>>(
+    () => new Map(),
+  )
 
   let resolvedTabId = ''
   if (currentFile) {
@@ -392,8 +396,26 @@ export function LightweightDocumentEditor() {
   } else {
     pendingTabRef.current = null
   }
+  resolvedTabIdRef.current = resolvedTabId
 
   const activateTab = useCallback((tabId: string) => {
+    const prevTabId = activeTabIdRef.current
+    if (prevTabId !== tabId) {
+      const prevTab = prevTabId
+        ? tabsRef.current.find((tab) => tab.id === prevTabId)
+        : undefined
+      const shouldClearPrev = Boolean(prevTabId && (!prevTab || !prevTab.dirty))
+      setExternalChangeNotices((prev) => {
+        let next = prev
+        if (shouldClearPrev && next.has(prevTabId)) {
+          next = clearExternalChangeNotice(next, prevTabId)
+        }
+        if (tabId && next.has(tabId)) {
+          next = clearExternalChangeNotice(next, tabId)
+        }
+        return next
+      })
+    }
     activeTabIdRef.current = tabId
     setActiveTabId(tabId)
   }, [])
@@ -452,9 +474,6 @@ export function LightweightDocumentEditor() {
     setNavigationPrompt(null)
   }, [])
   const [editorReset, setEditorReset] = useState(0)
-  const [externalChangeNotices, setExternalChangeNotices] = useState<Map<string, ExternalChangeNotice>>(
-    () => new Map(),
-  )
   const [conflictPrompt, setConflictPrompt] = useState<SaveConflictDialogRequest | null>(null)
   const conflictResolveRef = useRef<((choice: SaveConflictResolution) => void) | null>(null)
 
@@ -679,7 +698,8 @@ export function LightweightDocumentEditor() {
     return subscribeDocumentExternalChange((payload) => {
       invalidatePreparedFileCache(payload.path)
       const matched = matchExternalChangeTab(tabsRef.current, payload)
-      if (!matched) {
+      const currentActiveTabId = activeTabIdRef.current || resolvedTabIdRef.current
+      if (!matched || !currentActiveTabId || matched.id !== currentActiveTabId) {
         return
       }
       setExternalChangeNotices((prev) => recordExternalChangeNotice(prev, matched.id, payload))

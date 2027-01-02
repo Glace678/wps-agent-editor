@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { registerHooks } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -830,6 +831,301 @@ async function testExternalChangeTabMatchingAndBannerModes(): Promise<void> {
   assert.equal(getExternalChangeBannerMode(tabs[1], notices), 'dirty')
 }
 
+async function testLightweightEditorExternalChangeBannerLifecycle(): Promise<void> {
+  interface TextEditorSpyProps {
+    filePath: string
+    onDirty?: () => void
+    onSaveSuccess?: (savedPath?: string) => void
+  }
+  const spyGlobal = globalThis as Record<string, unknown>
+  const previousSpy = spyGlobal.__extChangeEditorSpy
+  const spyState: { latestProps: TextEditorSpyProps | null } = { latestProps: null }
+  spyGlobal.__extChangeEditorSpy = spyState
+
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith('.css')) {
+        return { format: 'module', shortCircuit: true, source: 'export default {}' }
+      }
+      if (url.endsWith('src/lightweight-office/editors/TextEditor.tsx')) {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source: `
+            import { createElement } from 'react'
+            export function TextEditor(props) {
+              globalThis.__extChangeEditorSpy.latestProps = props
+              return createElement('div', { 'data-testid': 'stub-text-editor', 'data-file-path': props.filePath })
+            }
+          `,
+        }
+      }
+      return nextLoad(url, context)
+    },
+  })
+
+  const dom = new JSDOM('<!doctype html><html><body><div id="ext-host"></div></body></html>', {
+    url: 'http://localhost/',
+  })
+  const globals: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    Element: dom.window.Element,
+    HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node,
+    Event: dom.window.Event,
+    CustomEvent: dom.window.CustomEvent,
+    KeyboardEvent: dom.window.KeyboardEvent,
+    MouseEvent: dom.window.MouseEvent,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+    IS_REACT_ACT_ENVIRONMENT: true,
+  }
+  const previousGlobals = Object.entries(globals).map(([key, value]) => {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
+    return [key, desc] as const
+  })
+
+  type ListenerFn = (event: { event: string; id: number; payload: unknown }) => void
+  const activeListeners = new Map<string, Set<ListenerFn>>()
+
+  const { configureTauriBindings } = await import('../src/platform')
+  configureTauriBindings({
+    invoke: async <T,>(command: string): Promise<T> => {
+      if (command === 'documents_set_open_files') {
+        return { success: true } as unknown as T
+      }
+      return undefined as unknown as T
+    },
+    listen: async <T,>(
+      eventName: string,
+      handler: (event: { event: string; id: number; payload: T }) => void,
+    ) => {
+      let set = activeListeners.get(eventName)
+      if (!set) {
+        set = new Set()
+        activeListeners.set(eventName, set)
+      }
+      const wrapped = handler as ListenerFn
+      set.add(wrapped)
+      return () => {
+        set?.delete(wrapped)
+      }
+    },
+  })
+
+  const { act, createElement } = await import('react')
+  const { createRoot } = await import('react-dom/client')
+  const { useEditorStore } = await import('../src/stores/editor.store')
+  const { useFileSessionStore } = await import('../src/stores/file-session.store')
+  const { TooltipProvider } = await import('../src/components/ui/tooltip')
+  const { onPreparedFileCacheInvalidate } = await import('../src/lightweight-office/utils/file-io')
+  const { LightweightDocumentEditor } = await import('../src/lightweight-office/LightweightDocumentEditor')
+
+  const invalidatedPaths: Array<string | undefined> = []
+  const unsubscribeInvalidate = onPreparedFileCacheInvalidate((filePath) => {
+    invalidatedPaths.push(filePath)
+  })
+
+  const emitExternalChange = async (filePath: string) => {
+    const listeners = activeListeners.get('document:external-change')
+    assert.ok(listeners && listeners.size > 0, 'LightweightDocumentEditor 应已订阅 document:external-change')
+    await act(async () => {
+      for (const listener of listeners) {
+        listener({
+          event: 'document:external-change',
+          id: 1,
+          payload: { path: filePath, sourceWindow: 'win-2', source: 'save', action: 'write' },
+        })
+      }
+      await Promise.resolve()
+    })
+  }
+
+  const flush = async () => {
+    await act(async () => {
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+  }
+
+  const getTabByPathName = (name: string): HTMLElement => {
+    const tabs = [...dom.window.document.querySelectorAll('[data-testid="shell-document-tab-bar"] [role="tab"]')]
+    const found = tabs.find((el) => (el.textContent ?? '').includes(name))
+    assert.ok(found, `应存在标签 ${name}`)
+    return found as HTMLElement
+  }
+
+  const host = dom.window.document.querySelector('#ext-host')!
+  const reactRoot = createRoot(host)
+
+  try {
+    useFileSessionStore.setState({ hydrated: true, openFiles: [], activeFile: null })
+    useEditorStore.getState().setCurrentFile(null)
+    useEditorStore.getState().setIsDirty(false)
+    useEditorStore.getState().setEditorReady(false)
+
+    await act(async () => {
+      reactRoot.render(createElement(TooltipProvider, null, createElement(LightweightDocumentEditor)))
+    })
+    await flush()
+
+    const pathA = '/workspace/docs/alpha.txt'
+    const pathB = '/workspace/docs/beta.txt'
+
+    await act(async () => {
+      useEditorStore.getState().setCurrentFile(pathA)
+    })
+    await flush()
+    await act(async () => {
+      useEditorStore.getState().setCurrentFile(pathB)
+    })
+    await flush()
+
+    // 1. 非活跃标签 alpha.txt 收到外部变更：缓存仍会失效，但不产生横幅，切入后保持静默，首次编辑后也不升级为 dirty 横幅
+    invalidatedPaths.length = 0
+    await emitExternalChange(pathA)
+    assert.deepEqual(
+      invalidatedPaths,
+      [pathA],
+      '非活跃标签收到外部变更时必须保持先执行 invalidatePreparedFileCache',
+    )
+    assert.equal(dom.window.document.querySelector('[data-testid="external-change-banner-clean"]'), null)
+    assert.equal(dom.window.document.querySelector('[data-testid="external-change-banner-dirty"]'), null)
+
+    await act(async () => {
+      getTabByPathName('alpha.txt').click()
+    })
+    await flush()
+    assert.equal(spyState.latestProps?.filePath, pathA)
+    assert.equal(
+      dom.window.document.querySelector('[data-testid="external-change-banner-clean"]'),
+      null,
+      '切入曾收到外部变更的非活跃干净标签时不应展示过期 clean 横幅',
+    )
+    await act(async () => {
+      spyState.latestProps?.onDirty?.()
+    })
+    await flush()
+    assert.equal(
+      dom.window.document.querySelector('[data-testid="external-change-banner-dirty"]'),
+      null,
+      '切入后首次编辑不应误升级为 dirty 态放弃并重载横幅',
+    )
+    await act(async () => {
+      spyState.latestProps?.onSaveSuccess?.()
+    })
+    await flush()
+
+    // 2. 活跃干净标签收到外部变更后切走再切回：旧横幅被清理
+    await emitExternalChange(pathA)
+    assert.ok(
+      dom.window.document.querySelector('[data-testid="external-change-banner-clean"]'),
+      '活跃干净标签收到外部变更应展示 clean 横幅',
+    )
+    await act(async () => {
+      getTabByPathName('beta.txt').click()
+    })
+    await flush()
+    assert.equal(dom.window.document.querySelector('[data-testid="external-change-banner-clean"]'), null)
+
+    await act(async () => {
+      getTabByPathName('alpha.txt').click()
+    })
+    await flush()
+    assert.equal(
+      dom.window.document.querySelector('[data-testid="external-change-banner-clean"]'),
+      null,
+      '活跃干净标签切走再切回后旧横幅必须被清理',
+    )
+    await act(async () => {
+      spyState.latestProps?.onDirty?.()
+    })
+    await flush()
+    assert.equal(
+      dom.window.document.querySelector('[data-testid="external-change-banner-dirty"]'),
+      null,
+      '切走再切回后编辑不应触发过期 dirty 横幅',
+    )
+    await act(async () => {
+      spyState.latestProps?.onSaveSuccess?.()
+    })
+    await flush()
+
+    // 3. 活跃标签未切换时按原契约保持 clean -> dirty -> 重载 / 关闭 / 保存清理
+    await emitExternalChange(pathA)
+    assert.ok(dom.window.document.querySelector('[data-testid="external-change-banner-clean"]'))
+    await act(async () => {
+      spyState.latestProps?.onDirty?.()
+    })
+    await flush()
+    assert.ok(
+      dom.window.document.querySelector('[data-testid="external-change-banner-dirty"]'),
+      '活跃标签未切换且编辑后应升级为 dirty 横幅',
+    )
+    const reloadBtn = dom.window.document.querySelector('[data-testid="external-change-reload-btn"]') as HTMLButtonElement | null
+    assert.ok(reloadBtn, '应存在重新加载按钮')
+    await act(async () => {
+      reloadBtn.click()
+    })
+    await flush()
+    assert.equal(dom.window.document.querySelector('[data-testid="external-change-banner-dirty"]'), null)
+    assert.equal(dom.window.document.querySelector('[data-testid="external-change-banner-clean"]'), null)
+
+    await emitExternalChange(pathA)
+    assert.ok(dom.window.document.querySelector('[data-testid="external-change-banner-clean"]'))
+    const dismissBtn = dom.window.document.querySelector('[data-testid="external-change-dismiss-btn"]') as HTMLButtonElement | null
+    assert.ok(dismissBtn, '应存在关闭横幅按钮')
+    await act(async () => {
+      dismissBtn.click()
+    })
+    await flush()
+    assert.equal(dom.window.document.querySelector('[data-testid="external-change-banner-clean"]'), null)
+
+    await emitExternalChange(pathA)
+    assert.ok(dom.window.document.querySelector('[data-testid="external-change-banner-clean"]'))
+    await act(async () => {
+      spyState.latestProps?.onSaveSuccess?.()
+    })
+    await flush()
+    assert.equal(dom.window.document.querySelector('[data-testid="external-change-banner-clean"]'), null)
+
+    // 4. 切入新标签后到达的并发外部变更仍被正常记录
+    await act(async () => {
+      getTabByPathName('beta.txt').click()
+    })
+    await flush()
+    await emitExternalChange(pathB)
+    assert.ok(
+      dom.window.document.querySelector('[data-testid="external-change-banner-clean"]'),
+      '切入激活后到达的并发外部变更仍应展示横幅',
+    )
+  } finally {
+    unsubscribeInvalidate()
+    await act(async () => {
+      reactRoot.unmount()
+    })
+    useEditorStore.getState().setCurrentFile(null)
+    useEditorStore.getState().setIsDirty(false)
+    useEditorStore.getState().setEditorReady(false)
+    configureTauriBindings(undefined)
+    hooks.deregister()
+    if (previousSpy === undefined) {
+      delete spyGlobal.__extChangeEditorSpy
+    } else {
+      spyGlobal.__extChangeEditorSpy = previousSpy
+    }
+    for (const [key, desc] of previousGlobals) {
+      if (desc) {
+        Object.defineProperty(globalThis, key, desc)
+      } else {
+        delete (globalThis as Record<string, unknown>)[key]
+      }
+    }
+    dom.window.close()
+  }
+}
+
 async function testAtomicCasSaveAndFileConflictOverwriteRetry(tempDir: string): Promise<void> {
   const dom = new JSDOM('<div id="host3"></div>', { url: 'http://localhost/' })
   const globals: Record<string, unknown> = {
@@ -1017,10 +1313,11 @@ async function main(): Promise<void> {
   try {
     await testCheckSaveConflictWithTempFiles(tempDir)
     await testResolvePdfSaveTargetWithTempFiles(tempDir)
+    await testExternalChangeTabMatchingAndBannerModes()
+    await testLightweightEditorExternalChangeBannerLifecycle()
     await testUsePdfSaveReloadAndBaselineClear(tempDir)
     await testUsePdfSaveJournalSyncCopyHandoffAndExport(tempDir)
     await testSubscribeDocumentExternalChangeLifecycle()
-    await testExternalChangeTabMatchingAndBannerModes()
     await testAtomicCasSaveAndFileConflictOverwriteRetry(tempDir)
     testEditorConflictReloadContracts()
     console.log('test-save-conflict-reload: all save conflict, missing-file, CAS, and external-change checks passed')
