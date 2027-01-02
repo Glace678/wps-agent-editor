@@ -36,7 +36,7 @@ import { applyLineEnding, countLines, decodeTextFile, encodingLabel, getCursorPo
 import { findTableRegions, insertHtmlTableAtSelection, replaceMarkdownBodyRegion, replaceTableInSource, serializePlainTextTableDocument, serializeTableElement, stripTableRegions } from './notepad-tables'
 import { isSafeNotepadLink } from './text-editor/escape'
 import { formatMarkdownLine, formatPreview, stripMarkdownLinePrefix } from './text-editor/preview-format'
-import { fontStretchValue } from './text-editor/format'
+import { fontStretchValue, isMarkdownFileName, textDocumentTypeForName } from './text-editor/format'
 import { serializeMarkdownBodyRegion } from './text-editor/markdown'
 import {
   convertClipboardPayloadToMarkdown,
@@ -168,7 +168,7 @@ export function TextEditor({
   const [encoding, setEncoding] = useState<TextEncoding>('utf-8')
   const [lineEnding, setLineEnding] = useState<LineEnding>('crlf')
   const [documentType, setDocumentType] = useState<'plain' | 'markdown'>(() =>
-    filePath.toLowerCase().match(/\.(?:md|markdown)$/) ? 'markdown' : 'plain',
+    textDocumentTypeForName(filePath),
   )
   const [markdownView, setMarkdownView] = useState<'formatted' | 'syntax'>(() =>
     'syntax',
@@ -398,7 +398,7 @@ export function TextEditor({
     setIsDirty(tab.dirty)
     setEncoding(tab.encoding)
     setLineEnding(tab.lineEnding)
-    setDocumentType(tab.name.toLowerCase().match(/\.(?:md|markdown)$/) ? 'markdown' : 'plain')
+    setDocumentType(textDocumentTypeForName(tab.name))
     setSelection({ ...tab.selection })
     syncHistoryState()
     documentBridge.setPlainText(tab.text, resolveTextEditorBridgePath(tab.path, tab.name), 'system')
@@ -539,7 +539,7 @@ export function TextEditor({
       setDisplayName(name)
       setEncoding(nextEncoding)
       setLineEnding(nextEnding)
-      const isMd = Boolean(name.toLowerCase().match(/\.(?:md|markdown)$/))
+      const isMd = isMarkdownFileName(name)
       setDocumentType(isMd ? 'markdown' : 'plain')
       if (isMd) setMarkdownView('syntax')
       setSelection({ start: 0, end: 0 })
@@ -718,7 +718,7 @@ export function TextEditor({
         setIsDirty(dirty)
         setEncoding(targetEncoding)
         setLineEnding(targetLineEnding)
-        setDocumentType(/\.(?:md|markdown)$/i.test(name) ? 'markdown' : 'plain')
+        setDocumentType(textDocumentTypeForName(name))
         documentBridge.setPlainText(textRef.current, target, 'system')
         if (!isSamePath(target, filePath)) {
           if (dirty) {

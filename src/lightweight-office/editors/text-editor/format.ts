@@ -1,5 +1,15 @@
 export type SpellCheckFormat = 'txt' | 'markdown' | 'subtitles' | 'lrc' | 'lic'
 
+const MARKDOWN_FILE_EXTENSION_RE = /\.(?:md|markdown)$/i
+
+export function isMarkdownFileName(name: string): boolean {
+  return MARKDOWN_FILE_EXTENSION_RE.test(name)
+}
+
+export function textDocumentTypeForName(name: string): 'plain' | 'markdown' {
+  return isMarkdownFileName(name) ? 'markdown' : 'plain'
+}
+
 export function fontStretchValue(stretch: number): string {
   return [
     'normal',
