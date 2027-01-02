@@ -887,30 +887,26 @@ pub(super) async fn complete_google(
                 payload = Some(value);
                 break;
             }
-            Err(error)
-                if unsupported & FEAT_THINKING == 0
-                    && body.pointer("/generationConfig/thinkingConfig").is_some()
-                    && is_http_400(&error)
-                    && (error
-                        .message
-                        .to_ascii_lowercase()
-                        .contains("thinkingconfig")
-                        || error.message.to_ascii_lowercase().contains("thinkinglevel")
-                        || error
-                            .message
-                            .to_ascii_lowercase()
-                            .contains("thinkingbudget")) =>
-            {
-                log::warn!(
-                    "google provider {} model {} rejected thinkingConfig with HTTP 400; retrying without it: {error}",
-                    provider.id,
-                    model
-                );
-                unsupported |= FEAT_THINKING;
-                record_unsupported_features(provider, model, &cred_fp, FEAT_THINKING);
-                last_error = Some(error);
+            Err(error) => {
+                let rejected = detect_rejected_google_features(&error, &body, unsupported);
+                if !rejected.is_empty() {
+                    let mask = rejected.all();
+                    log::warn!(
+                        "google provider {} model {} rejected optional field(s) (mask {mask:#x}, persistent {:#x}, transient {:#x}) with HTTP 400; downgrading and retrying: {error}",
+                        provider.id,
+                        model,
+                        rejected.persistent,
+                        rejected.transient
+                    );
+                    unsupported |= mask;
+                    if rejected.persistent != 0 {
+                        record_unsupported_features(provider, model, &cred_fp, rejected.persistent);
+                    }
+                    last_error = Some(error);
+                    continue;
+                }
+                return Err(error);
             }
-            Err(error) => return Err(error),
         }
     }
     let payload = match payload {
@@ -1341,6 +1337,8 @@ fn has_unsupported_feature_signal(lower: &str) -> bool {
         || lower.contains("unknown key")
         || lower.contains("unknown argument")
         || lower.contains("unknown option")
+        || lower.contains("unknown name")
+        || lower.contains("cannot find field")
         || lower.contains("unrecognized field")
         || lower.contains("unrecognized parameter")
         || lower.contains("unrecognized request argument")
@@ -1532,6 +1530,37 @@ pub(super) fn detect_rejected_anthropic_features(
     RejectedFeatures {
         persistent: persistent & !already_disabled,
         transient: transient & !already_disabled,
+    }
+}
+
+pub(super) fn detect_rejected_google_features(
+    error: &AppError,
+    body: &Value,
+    already_disabled: u32,
+) -> RejectedFeatures {
+    if !is_http_400(error) {
+        return RejectedFeatures::default();
+    }
+    let lower = error.message.to_ascii_lowercase();
+    let mut persistent = 0u32;
+    let is_constraint = is_request_constraint_error(&lower);
+    let can_persist = !is_constraint && has_unsupported_feature_signal(&lower);
+
+    if can_persist
+        && body.pointer("/generationConfig/thinkingConfig").is_some()
+        && (mentions_identifier(&lower, "thinkingconfig")
+            || mentions_identifier(&lower, "thinkinglevel")
+            || mentions_identifier(&lower, "thinkingbudget")
+            || mentions_identifier(&lower, "thinking_config")
+            || mentions_identifier(&lower, "thinking_level")
+            || mentions_identifier(&lower, "thinking_budget"))
+    {
+        persistent |= FEAT_THINKING;
+    }
+
+    RejectedFeatures {
+        persistent: persistent & !already_disabled,
+        transient: 0,
     }
 }
 
