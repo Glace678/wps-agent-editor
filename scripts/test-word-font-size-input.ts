@@ -45,13 +45,17 @@ function createHarness(initialValue = '11') {
   const blurInput = () => {
     input.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }))
   }
-  const pressKey = (key: string, opts?: { isComposing?: boolean; keyCode?: number }) => {
+  const pressKey = (
+    key: string,
+    opts?: { isComposing?: boolean; keyCode?: number; shiftKey?: boolean },
+  ) => {
     const ev = new dom.window.KeyboardEvent('keydown', {
       key,
       code: key,
       bubbles: true,
       cancelable: true,
       isComposing: opts?.isComposing ?? false,
+      shiftKey: opts?.shiftKey ?? false,
       view: dom.window,
     })
     if (typeof opts?.keyCode === 'number') {
@@ -238,4 +242,136 @@ function createHarness(initialValue = '11') {
   }
 }
 
-console.log('word font size input blur commit: ok')
+// 7. Pressing Tab / Shift+Tab must not steal focus back to .ProseMirror and must commit once,
+// while Enter still restores focus to .ProseMirror.
+async function runTabFocusScenario() {
+  // Drain any queued microtasks from earlier synchronous JSDOM scenarios before swapping globalThis.document.
+  await Promise.resolve()
+  const h = createHarness('12')
+  const prevRaf = globalThis.requestAnimationFrame
+  const rafQueue: FrameRequestCallback[] = []
+  globalThis.requestAnimationFrame = (cb: FrameRequestCallback) => {
+    rafQueue.push(cb)
+    return rafQueue.length
+  }
+  const flushFrames = async () => {
+    await Promise.resolve()
+    while (rafQueue.length > 0) {
+      const cb = rafQueue.shift()
+      if (cb) {
+        cb(0)
+      }
+    }
+    await Promise.resolve()
+  }
+
+  try {
+    const panel = h.dom.window.document.createElement('div')
+    panel.className = 'word-editor-panel'
+    const prevButton = h.dom.window.document.createElement('button')
+    prevButton.type = 'button'
+    prevButton.textContent = 'Font Family'
+    const nextButton = h.dom.window.document.createElement('button')
+    nextButton.type = 'button'
+    nextButton.textContent = 'Bold'
+    const editor = h.dom.window.document.createElement('div')
+    editor.className = 'ProseMirror'
+    editor.tabIndex = 0
+    panel.append(prevButton, h.input, nextButton, editor)
+    h.dom.window.document.body.append(panel)
+
+    // Tab moves focus to next toolbar button; .ProseMirror must not steal focus.
+    h.input.focus()
+    h.focusInput()
+    h.typeValue('小二')
+    h.pressKey('Tab')
+    nextButton.focus()
+    h.blurInput()
+    await flushFrames()
+    assert.equal(
+      h.dom.window.document.activeElement,
+      nextButton,
+      'Tab must allow focus to stay on next toolbar button instead of jumping to .ProseMirror',
+    )
+    assert.notEqual(h.dom.window.document.activeElement, editor)
+    assert.deepEqual(h.committed, ['18'], 'Tab edit must commit exactly once')
+
+    // Shift+Tab moves focus to previous toolbar button; .ProseMirror must not steal focus.
+    h.input.focus()
+    h.focusInput()
+    h.typeValue('16')
+    h.pressKey('Tab', { shiftKey: true })
+    prevButton.focus()
+    h.blurInput()
+    await flushFrames()
+    assert.equal(
+      h.dom.window.document.activeElement,
+      prevButton,
+      'Shift+Tab must allow focus to stay on previous toolbar button instead of jumping to .ProseMirror',
+    )
+    assert.notEqual(h.dom.window.document.activeElement, editor)
+    assert.deepEqual(h.committed, ['18', '16'], 'Shift+Tab edit must commit exactly once')
+
+    // Positive control: Enter must still schedule focus back to .ProseMirror.
+    h.input.focus()
+    h.focusInput()
+    h.typeValue('20')
+    h.pressKey('Enter')
+    h.blurInput()
+    await flushFrames()
+    assert.equal(
+      h.dom.window.document.activeElement,
+      editor,
+      'Enter must still restore focus to .ProseMirror',
+    )
+    assert.deepEqual(h.committed, ['18', '16', '20'], 'Enter edit must commit exactly once')
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf
+    h.cleanup()
+  }
+}
+
+// 8. Within the Safari / Chinese IME post-compositionend grace window, trailing Tab
+// (isComposing: false, keyCode: 9) must not normalize '小四' early or set keyboardSubmitted=true.
+{
+  const h = createHarness('11')
+  try {
+    h.focusInput()
+    h.typeValue('小四')
+    h.startComposition()
+    h.endComposition()
+
+    const commitsBeforeTab = h.committed.length
+    h.pressKey('Tab', { isComposing: false, keyCode: 9 })
+    assert.equal(
+      h.input.value,
+      '小四',
+      'trailing post-compositionend Tab must not normalize Chinese font size early',
+    )
+
+    // Blur afterwards must still normalize '小四' -> '12' and commit because keyboardSubmitted stayed false.
+    const commitsBeforeBlur = h.committed.length
+    assert.ok(commitsBeforeBlur >= commitsBeforeTab)
+    h.blurInput()
+    assert.equal(
+      h.input.value,
+      '12',
+      'blur after post-compositionend Tab must still normalize Chinese font size to pt',
+    )
+    assert.equal(
+      h.committed.length,
+      commitsBeforeBlur + 1,
+      'blur must still commit because post-compositionend Tab did not set keyboardSubmitted',
+    )
+    assert.equal(h.committed.at(-1), '12')
+  } finally {
+    h.cleanup()
+  }
+}
+
+runTabFocusScenario().then(() => {
+  console.log('word font size input blur commit: ok')
+}).catch((error) => {
+  console.error(error)
+  process.exitCode = 1
+})
