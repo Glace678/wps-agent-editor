@@ -1,4 +1,5 @@
 import { isSamePath, parentDirectory } from '@/lib/path'
+import { onFileMutation } from '@/lib/cache-lifecycle'
 import { desktopApi } from '@/platform'
 import { useEffect, useCallback, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
@@ -93,11 +94,13 @@ export function FileManager({ onCollapse }: FileManagerProps) {
     }
   }, [setRecentFiles, t])
 
-  const loadDir = useCallback(async (dir: string) => {
+  const loadDir = useCallback(async (dir: string): Promise<boolean> => {
     const requestId = ++loadRequestRef.current
     try {
       const list = await desktopApi.files.list(dir)
-      if (requestId !== loadRequestRef.current) return
+      if (requestId !== loadRequestRef.current) {
+        return false
+      }
       const previousDir = useFileStore.getState().currentDir
       const isDifferentDirectory = !previousDir || !sameDirectoryPath(previousDir, dir)
       setEntries(list)
@@ -107,10 +110,14 @@ export function FileManager({ onCollapse }: FileManagerProps) {
         browseScrollRef.current.scrollTop = 0
       }
       setOperationError(null)
+      return true
     } catch (error) {
       // 授权失效/目录不存在/传输错误：保留旧目录，仅提示，不推进状态。
-      if (requestId !== loadRequestRef.current) return
+      if (requestId !== loadRequestRef.current) {
+        return false
+      }
       setOperationError(describeFileError(error))
+      return false
     }
   }, [setCurrentDir, setEntries, visitSessionDirectory, describeFileError])
 
@@ -200,17 +207,65 @@ export function FileManager({ onCollapse }: FileManagerProps) {
     goUp()
   }, [goUp])
 
+  useEffect(() => {
+    if (!currentDir) {
+      return
+    }
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null
+    const unsubscribe = onFileMutation((mutatedPath) => {
+      const parent = parentDirectory(mutatedPath, desktopApi.app.platform === 'win32')
+      if (!parent || !sameDirectoryPath(parent, currentDir)) {
+        return
+      }
+      if (!desktopApi.files.getGrantId(mutatedPath)) {
+        const currentEntries = useFileStore.getState().entries
+        const filtered = currentEntries.filter((entry) => !sameDirectoryPath(entry.path, mutatedPath))
+        if (filtered.length !== currentEntries.length) {
+          setEntries(filtered)
+        }
+      }
+      if (!desktopApi.files.getGrantId(currentDir)) {
+        return
+      }
+      if (refreshTimer !== null) {
+        return
+      }
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null
+        const latestDir = useFileStore.getState().currentDir
+        if (!latestDir || !sameDirectoryPath(latestDir, currentDir)) {
+          return
+        }
+        if (!desktopApi.files.getGrantId(latestDir)) {
+          return
+        }
+        void loadDir(latestDir)
+      }, 0)
+    })
+    return () => {
+      unsubscribe()
+      if (refreshTimer !== null) {
+        clearTimeout(refreshTimer)
+        refreshTimer = null
+      }
+    }
+  }, [currentDir, loadDir, setEntries])
+
   const effectiveMainDirectory = mainDirectory ?? systemHome
 
-  const applyMainDirectory = useCallback((dir: string) => {
-    setSessionMainDirectory(dir)
+  const applyMainDirectory = useCallback(async (dir: string) => {
     setHomeMenuOpen(false)
-    void loadDir(dir)
+    const ok = await loadDir(dir)
+    if (ok) {
+      setSessionMainDirectory(dir)
+    }
   }, [loadDir, setSessionMainDirectory])
 
   const handleHomeClick = useCallback(() => {
     setHomeMenuOpen(false)
-    if (effectiveMainDirectory) void loadDir(effectiveMainDirectory)
+    if (effectiveMainDirectory) {
+      void loadDir(effectiveMainDirectory)
+    }
   }, [effectiveMainDirectory, loadDir])
 
   const handleHomeContextMenu = useCallback((event: ReactMouseEvent) => {
@@ -221,7 +276,9 @@ export function FileManager({ onCollapse }: FileManagerProps) {
   const chooseHomeFolder = useCallback(async () => {
     try {
       const folder = await desktopApi.files.selectFolder()
-      if (folder) applyMainDirectory(folder.path)
+      if (folder) {
+        await applyMainDirectory(folder.path)
+      }
     } catch (error) {
       setOperationError(describeFileError(error))
     }
@@ -296,7 +353,11 @@ export function FileManager({ onCollapse }: FileManagerProps) {
                     <DropdownMenu.Item
                       className={homeMenuItemClass}
                       disabled={!systemHome}
-                      onSelect={() => { if (systemHome) applyMainDirectory(systemHome) }}
+                      onSelect={() => {
+                        if (systemHome) {
+                          void applyMainDirectory(systemHome)
+                        }
+                      }}
                       data-testid="home-menu-default"
                     >
                       <span className="flex w-4 shrink-0 items-center justify-center">
@@ -320,7 +381,9 @@ export function FileManager({ onCollapse }: FileManagerProps) {
                         <DropdownMenu.Item
                           key={dir}
                           className={homeMenuItemClass}
-                          onSelect={() => applyMainDirectory(dir)}
+                          onSelect={() => {
+                            void applyMainDirectory(dir)
+                          }}
                           data-testid={`home-menu-recent-${index}`}
                         >
                           <span className="flex w-4 shrink-0 items-center justify-center">

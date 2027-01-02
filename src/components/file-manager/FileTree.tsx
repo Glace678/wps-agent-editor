@@ -16,6 +16,7 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { cn } from '@/lib/utils'
 import { useFileStore } from '@/stores/file.store'
 import type { FileEntry } from '@/types/file'
+import { desktopApi } from '@/platform'
 import { createAgentAttachment, writeAgentAttachmentDragData } from '@/lib/agent-attachments'
 import { cancelHoverEditorPreload, scheduleHoverEditorPreload } from '@/lightweight-office/utils/editor-preload'
 
@@ -180,10 +181,19 @@ const FileRow = memo(function FileRow({
         onPointerEnter={() => scheduleHoverEditorPreload(entry.path)}
         onPointerLeave={cancelHoverEditorPreload}
         onDragStart={(event) => {
-          writeAgentAttachmentDragData(
-            event.dataTransfer,
-            [createAgentAttachment(entry.path, 'browse')],
-          )
+          const grantId = desktopApi.files.getGrantId(entry.path)
+          if (!grantId) {
+            event.preventDefault()
+            return
+          }
+          try {
+            writeAgentAttachmentDragData(
+              event.dataTransfer,
+              [createAgentAttachment(entry.path, 'browse', grantId)],
+            )
+          } catch {
+            event.preventDefault()
+          }
         }}
       >
         <FileIcon filePath={entry.path} />
