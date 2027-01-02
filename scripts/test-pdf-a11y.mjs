@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { JSDOM } from 'jsdom'
 import { act, createElement, useState } from 'react'
 import { createRoot } from 'react-dom/client'
+import { PdfOutlinePanel } from '../src/lightweight-office/editors/PdfOutlinePanel.tsx'
 import { PdfPageOrganizer } from '../src/lightweight-office/editors/PdfPageOrganizer.tsx'
 import { PdfPageImageLayer } from '../src/lightweight-office/editors/PdfPageTextLayers.tsx'
 
@@ -305,11 +306,211 @@ function testPdfViewerPrintModalWiring() {
   assert.match(viewerSource, /role="progressbar"[\s\S]*?aria-valuemin=\{0\}[\s\S]*?aria-valuemax=\{100\}[\s\S]*?aria-valuenow=\{printPercent\}/, 'pdf-print-progress must expose progressbar semantics with live aria-valuenow')
 }
 
+async function testPdfOutlinePanelA11y() {
+  await withDom(async (dom) => {
+    const container = dom.window.document.getElementById('root')
+    const root = createRoot(container)
+    const navigatedPages = []
+    const outlineItems = [
+      {
+        title: 'Chapter 1',
+        pageIndex: 0,
+        open: false,
+        children: [
+          { title: 'Section 1.1', pageIndex: 1, children: [] },
+          { title: 'Section 1.2', pageIndex: 2, children: [] },
+        ],
+      },
+      {
+        title: 'Chapter 2',
+        pageIndex: 3,
+        children: [],
+      },
+      {
+        title: 'Appendix Group',
+        pageIndex: null,
+        open: false,
+        children: [
+          { title: 'Appendix A', pageIndex: 4, children: [] },
+        ],
+      },
+    ]
+
+    function Harness() {
+      const [currentPage, setCurrentPage] = useState(1)
+      return createElement(PdfOutlinePanel, {
+        items: outlineItems,
+        loading: false,
+        currentPage,
+        onGoToPage: (pageNumber) => {
+          navigatedPages.push(pageNumber)
+          setCurrentPage(pageNumber)
+        },
+      })
+    }
+
+    await act(async () => {
+      root.render(createElement(Harness))
+    })
+
+    // 1. Direct <ul role="tree"> ownership without intermediate implicit list or outer <div role="tree">
+    const tree = container.querySelector('[role="tree"]')
+    assert.ok(tree, 'PdfOutlinePanel must render a role="tree" container')
+    assert.equal(tree.tagName, 'UL', 'role="tree" must be on the top-level <ul> itself')
+    assert.ok((tree.getAttribute('aria-label') ?? '').trim().length > 0, 'role="tree" must have aria-label')
+    const directTreeItems = Array.from(tree.children)
+    assert.equal(directTreeItems.length, 3, 'Top-level <ul> must directly own 3 treeitem children')
+    for (const child of directTreeItems) {
+      assert.equal(child.tagName, 'LI')
+      assert.equal(child.getAttribute('role'), 'treeitem')
+    }
+
+    // 2. Zero nested <button> elements inside the tree
+    assert.equal(tree.querySelectorAll('button').length, 0, 'PdfOutlinePanel must not nest <button> inside treeitem')
+
+    // 3. Verify ARIA metadata, roving tabIndex, and focus-visible ring
+    assert.equal(directTreeItems[0].getAttribute('tabindex'), '0')
+    assert.equal(directTreeItems[1].getAttribute('tabindex'), '-1')
+    assert.equal(directTreeItems[2].getAttribute('tabindex'), '-1')
+    assert.equal(directTreeItems[0].getAttribute('aria-level'), '1')
+    assert.equal(directTreeItems[0].getAttribute('aria-setsize'), '3')
+    assert.equal(directTreeItems[0].getAttribute('aria-posinset'), '1')
+    assert.equal(directTreeItems[0].getAttribute('aria-expanded'), 'false')
+    assert.equal(directTreeItems[0].getAttribute('aria-selected'), 'true')
+    assert.equal(directTreeItems[1].getAttribute('aria-expanded'), null)
+    assert.equal(directTreeItems[1].getAttribute('aria-selected'), 'false')
+    assert.match(directTreeItems[0].className, /focus-visible:ring-2/)
+    assert.doesNotMatch(
+      container.querySelector('[data-testid="pdf-outline-item-0"]').className,
+      /(^|\s)outline-none(\s|$)/,
+      'Outline item row must not hide focus with bare outline-none',
+    )
+
+    // 4. ArrowRight expands collapsed parent; second ArrowRight moves focus to first child
+    await act(async () => {
+      directTreeItems[0].focus()
+      directTreeItems[0].dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
+    })
+    assert.equal(directTreeItems[0].getAttribute('aria-expanded'), 'true')
+    const subGroup = directTreeItems[0].querySelector('ul[role="group"]')
+    assert.ok(subGroup, 'Expanded node must render child <ul role="group">')
+    const childItems = Array.from(subGroup.children)
+    assert.equal(childItems.length, 2)
+    assert.equal(childItems[0].getAttribute('aria-level'), '2')
+    assert.equal(childItems[0].getAttribute('aria-setsize'), '2')
+    assert.equal(childItems[0].getAttribute('aria-posinset'), '1')
+
+    await act(async () => {
+      directTreeItems[0].dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
+    })
+    assert.equal(dom.window.document.activeElement, childItems[0])
+    assert.equal(childItems[0].getAttribute('tabindex'), '0')
+    assert.equal(directTreeItems[0].getAttribute('tabindex'), '-1')
+
+    // 5. ArrowDown moves to Section 1.2, Enter navigates to page 3
+    await act(async () => {
+      childItems[0].dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+    })
+    assert.equal(dom.window.document.activeElement, childItems[1])
+    await act(async () => {
+      childItems[1].dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    })
+    assert.equal(navigatedPages[navigatedPages.length - 1], 3)
+    assert.equal(childItems[1].getAttribute('aria-selected'), 'true')
+
+    // 6. Collapsing an ancestor while a child is focused falls back roving tabIndex to the ancestor
+    const toggleChapter1 = container.querySelector('[data-testid="pdf-outline-toggle-0"]')
+    assert.ok(toggleChapter1)
+    await act(async () => {
+      toggleChapter1.click()
+    })
+    assert.equal(directTreeItems[0].getAttribute('aria-expanded'), 'false')
+    assert.equal(directTreeItems[0].getAttribute('tabindex'), '0')
+    assert.equal(tree.querySelectorAll('[role="treeitem"][tabindex="0"]').length, 1)
+
+    // 7. Re-expand, move to child, ArrowLeft returns to parent, second ArrowLeft collapses parent
+    await act(async () => {
+      directTreeItems[0].focus()
+      directTreeItems[0].dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
+    })
+    await act(async () => {
+      directTreeItems[0].dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
+    })
+    const section11 = directTreeItems[0].querySelector('ul[role="group"] > li[role="treeitem"]')
+    assert.equal(dom.window.document.activeElement, section11)
+    await act(async () => {
+      section11.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }))
+    })
+    assert.equal(dom.window.document.activeElement, directTreeItems[0])
+    await act(async () => {
+      directTreeItems[0].dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }))
+    })
+    assert.equal(directTreeItems[0].getAttribute('aria-expanded'), 'false')
+
+    // 8. End moves to last visible node (Appendix Group), Space toggles destination-less group, Home returns to first node
+    await act(async () => {
+      directTreeItems[0].dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }))
+    })
+    assert.equal(dom.window.document.activeElement, directTreeItems[2])
+    await act(async () => {
+      directTreeItems[2].dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }))
+    })
+    assert.equal(directTreeItems[2].getAttribute('aria-expanded'), 'true')
+    await act(async () => {
+      directTreeItems[2].dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }))
+    })
+    assert.equal(dom.window.document.activeElement, directTreeItems[1])
+    await act(async () => {
+      directTreeItems[1].dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }))
+    })
+    assert.equal(dom.window.document.activeElement, directTreeItems[0])
+
+    await act(async () => {
+      root.unmount()
+    })
+  })
+}
+
+function testPdfSidebarTablistA11y() {
+  const viewerSource = fs.readFileSync(
+    path.join(repoRoot, 'src', 'lightweight-office', 'editors', 'PdfViewer.tsx'),
+    'utf8',
+  )
+  assert.match(viewerSource, /const sidebarTabsId = useId\(\)/, 'PdfViewer must use useId() for sidebar tab/panel IDs')
+  assert.match(
+    viewerSource,
+    /handleSidebarTabKeyDown[\s\S]*?ArrowLeft[\s\S]*?Home[\s\S]*?thumbnails[\s\S]*?ArrowRight[\s\S]*?End[\s\S]*?outline/,
+    'PdfViewer sidebar tablist must handle ArrowLeft/Home and ArrowRight/End keyboard switching',
+  )
+  assert.match(
+    viewerSource,
+    /id=\{thumbnailsTabId\}[\s\S]*?role="tab"[\s\S]*?aria-selected=\{sidebarTab === 'thumbnails'\}[\s\S]*?aria-controls=\{thumbnailsPanelId\}[\s\S]*?tabIndex=\{sidebarTab === 'thumbnails' \? 0 : -1\}[\s\S]*?data-testid="pdf-sidebar-tab-thumbnails"[\s\S]*?focus-visible:ring-2[\s\S]*?onKeyDown=\{handleSidebarTabKeyDown\}/,
+    'Thumbnails tab must wire id, aria-controls, roving tabIndex, focus-visible ring, and onKeyDown',
+  )
+  assert.match(
+    viewerSource,
+    /id=\{outlineTabId\}[\s\S]*?role="tab"[\s\S]*?aria-selected=\{sidebarTab === 'outline'\}[\s\S]*?aria-controls=\{outlinePanelId\}[\s\S]*?tabIndex=\{sidebarTab === 'outline' \? 0 : -1\}[\s\S]*?data-testid="pdf-sidebar-tab-outline"[\s\S]*?focus-visible:ring-2[\s\S]*?onKeyDown=\{handleSidebarTabKeyDown\}/,
+    'Outline tab must wire id, aria-controls, roving tabIndex, focus-visible ring, and onKeyDown',
+  )
+  assert.match(
+    viewerSource,
+    /id=\{thumbnailsPanelId\}[\s\S]*?role="tabpanel"[\s\S]*?aria-labelledby=\{thumbnailsTabId\}/,
+    'Thumbnails panel must wrap PdfPageOrganizer in role="tabpanel" with aria-labelledby',
+  )
+  assert.match(
+    viewerSource,
+    /id=\{outlinePanelId\}[\s\S]*?role="tabpanel"[\s\S]*?aria-labelledby=\{outlineTabId\}/,
+    'Outline panel must wrap PdfOutlinePanel in role="tabpanel" with aria-labelledby',
+  )
+}
+
 async function main() {
   await testPdfPageOrganizerA11y()
   await testPdfPageImageLayerA11y()
+  await testPdfOutlinePanelA11y()
+  testPdfSidebarTablistA11y()
   testPdfViewerPrintModalWiring()
-  console.log('pdf a11y listbox, print modal, and sibling image actions: ok')
+  console.log('pdf a11y listbox, outline tree, sidebar tablist, print modal, and sibling image actions: ok')
 }
 
 main().catch((err) => {

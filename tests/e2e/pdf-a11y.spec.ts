@@ -470,3 +470,155 @@ test('PdfViewer layers Escape priority (toolbar dropdown > find bar > selection)
   await expect(scrollContainer).toBeFocused()
 })
 
+function buildOutlinedPdf(): number[] {
+  const pageCount = 6
+  const pageObjStart = 4
+  const outlineRootObj = pageObjStart + pageCount // 10
+  const chapter1Obj = outlineRootObj + 1 // 11
+  const section11Obj = outlineRootObj + 2 // 12
+  const chapter2Obj = outlineRootObj + 3 // 13
+  const appendixGroupObj = outlineRootObj + 4 // 14
+  const appendixAObj = outlineRootObj + 5 // 15
+  const contentObjStart = appendixAObj + 1 // 16
+
+  const kids = Array.from({ length: pageCount }, (_, i) => `${pageObjStart + i} 0 R`).join(' ')
+  const objects: string[] = [
+    `<< /Type /Catalog /Pages 2 0 R /Outlines ${outlineRootObj} 0 R >>`,
+    `<< /Type /Pages /Kids [${kids}] /Count ${pageCount} >>`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ]
+
+  for (let i = 0; i < pageCount; i += 1) {
+    objects.push(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentObjStart + i} 0 R >>`,
+    )
+  }
+
+  objects.push(
+    `<< /Type /Outlines /First ${chapter1Obj} 0 R /Last ${appendixGroupObj} 0 R /Count 3 >>`,
+    `<< /Title (Chapter 1) /Parent ${outlineRootObj} 0 R /Next ${chapter2Obj} 0 R /First ${section11Obj} 0 R /Last ${section11Obj} 0 R /Count -1 /Dest [${pageObjStart} 0 R /Fit] >>`,
+    `<< /Title (Section 1.1) /Parent ${chapter1Obj} 0 R /Dest [${pageObjStart + 1} 0 R /Fit] >>`,
+    `<< /Title (Chapter 2) /Parent ${outlineRootObj} 0 R /Prev ${chapter1Obj} 0 R /Next ${appendixGroupObj} 0 R /Dest [${pageObjStart + 3} 0 R /Fit] >>`,
+    `<< /Title (Appendix Group) /Parent ${outlineRootObj} 0 R /Prev ${chapter2Obj} 0 R /First ${appendixAObj} 0 R /Last ${appendixAObj} 0 R /Count -1 >>`,
+    `<< /Title (Appendix A) /Parent ${appendixGroupObj} 0 R /Dest [${pageObjStart + 5} 0 R /Fit] >>`,
+  )
+
+  for (let i = 0; i < pageCount; i += 1) {
+    const stream = `BT /F1 20 Tf 72 740 Td (PDF Outline A11y Page ${i + 1}) Tj ET`
+    objects.push(`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`)
+  }
+
+  let pdf = '%PDF-1.4\n'
+  const offsets: number[] = []
+  objects.forEach((body, index) => {
+    offsets[index] = pdf.length
+    pdf += `${index + 1} 0 obj\n${body}\nendobj\n`
+  })
+  const xref = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (const offset of offsets) {
+    pdf += `${String(offset).padStart(10, '0')} 00000 n \n`
+  }
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  return Array.from(new TextEncoder().encode(pdf))
+}
+
+test('PdfViewer sidebar tablist and PdfOutlinePanel support full keyboard navigation without hijacking scroll keys', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  await installPdfMock(page, buildOutlinedPdf())
+  await page.setViewportSize({ width: 1360, height: 820 })
+  await page.goto('/')
+  await expect(page.locator('[data-page-num="1"] > canvas')).toBeVisible({ timeout: 30_000 })
+
+  // Open navigation sidebar
+  await page.getByTestId('pdf-toggle-organizer').click()
+  const sidebar = page.getByTestId('pdf-navigation-sidebar')
+  await expect(sidebar).toBeVisible({ timeout: 10_000 })
+
+  const thumbTab = page.getByTestId('pdf-sidebar-tab-thumbnails')
+  const outlineTab = page.getByTestId('pdf-sidebar-tab-outline')
+  await expect(thumbTab).toHaveAttribute('role', 'tab')
+  await expect(thumbTab).toHaveAttribute('aria-selected', 'true')
+  await expect(thumbTab).toHaveAttribute('tabindex', '0')
+  await expect(outlineTab).toHaveAttribute('tabindex', '-1')
+
+  const thumbControls = await thumbTab.getAttribute('aria-controls')
+  const outlineControls = await outlineTab.getAttribute('aria-controls')
+  expect(thumbControls).toBeTruthy()
+  expect(outlineControls).toBeTruthy()
+  await expect(sidebar.locator(`[id="${thumbControls}"][role="tabpanel"]`)).toBeVisible()
+
+  // Switch from Thumbnails to Outline using ArrowRight
+  await thumbTab.focus()
+  await expect(thumbTab).toBeFocused()
+  await page.keyboard.press('ArrowRight')
+  await expect(outlineTab).toBeFocused()
+  await expect(outlineTab).toHaveAttribute('aria-selected', 'true')
+  await expect(outlineTab).toHaveAttribute('tabindex', '0')
+  await expect(thumbTab).toHaveAttribute('tabindex', '-1')
+
+  const outlineTabpanel = sidebar.locator(`[id="${outlineControls}"][role="tabpanel"]`)
+  await expect(outlineTabpanel).toBeVisible()
+  const outlinePanel = page.getByTestId('pdf-outline-panel')
+  await expect(outlinePanel).toBeVisible()
+
+  // Wait for outline tree to load and verify direct <ul role="tree"> ownership & zero nested buttons
+  const tree = outlinePanel.locator('ul[role="tree"]')
+  await expect(tree).toBeVisible({ timeout: 10_000 })
+  const treeAudit = await page.evaluate(() => {
+    const treeEl = document.querySelector('[data-testid="pdf-outline-panel"] [role="tree"]')
+    if (!treeEl) {
+      return null
+    }
+    return {
+      tagName: treeEl.tagName,
+      directChildRoles: Array.from(treeEl.children).map((el) => el.getAttribute('role')),
+      nestedButtons: treeEl.querySelectorAll('button').length,
+    }
+  })
+  expect(treeAudit).toEqual({
+    tagName: 'UL',
+    directChildRoles: ['treeitem', 'treeitem', 'treeitem'],
+    nestedButtons: 0,
+  })
+
+  // Tab from Outline tab into the first treeitem (Chapter 1)
+  await page.keyboard.press('Tab')
+  const chapter1 = tree.locator('> li[role="treeitem"]').nth(0)
+  const chapter2 = tree.locator('> li[role="treeitem"]').nth(1)
+  const appendixGroup = tree.locator('> li[role="treeitem"]').nth(2)
+  await expect(chapter1).toBeFocused()
+  await expect(chapter1).toHaveAttribute('aria-expanded', 'false')
+
+  // Expand Chapter 1 with ArrowRight, then move into Section 1.1 with second ArrowRight
+  await page.keyboard.press('ArrowRight')
+  await expect(chapter1).toHaveAttribute('aria-expanded', 'true')
+  await page.keyboard.press('ArrowRight')
+  const section11 = chapter1.locator('ul[role="group"] > li[role="treeitem"]').first()
+  await expect(section11).toBeFocused()
+
+  if (process.env.WAE_E2E_SCREENSHOTS === '1') {
+    await page.screenshot({ path: '/tmp/pdf-a11y-outline-tree-focus.png' })
+  }
+
+  // Press Enter on Section 1.1 -> navigates to page 2
+  await page.keyboard.press('Enter')
+  const pageInput = page.getByTestId('pdf-page-input')
+  await expect(pageInput).toHaveValue('2', { timeout: 10_000 })
+
+  // Press End and PageDown while focus is inside the outline tree -> main PDF scroll viewport must NOT jump
+  const scrollContainer = page.locator('[data-pdf-scroll-container]')
+  const scrollTopBefore = await scrollContainer.evaluate((el) => el.scrollTop)
+  await page.keyboard.press('End')
+  await expect(appendixGroup).toBeFocused()
+  await page.keyboard.press('PageDown')
+  const scrollTopAfter = await scrollContainer.evaluate((el) => el.scrollTop)
+  expect(Math.abs(scrollTopAfter - scrollTopBefore)).toBeLessThanOrEqual(2)
+
+  // ArrowUp moves to Chapter 2, Enter jumps to page 4
+  await page.keyboard.press('ArrowUp')
+  await expect(chapter2).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(pageInput).toHaveValue('4', { timeout: 10_000 })
+})
+

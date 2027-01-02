@@ -33,6 +33,18 @@ function isForeignInteractivePanel(root: HTMLElement | null, target: EventTarget
   return Boolean(target.closest('aside, [role="complementary"], [role="dialog"], [role="menu"], [role="menubar"]'))
 }
 
+/** True when focus is inside a PDF-internal sidebar or composite widget that handles its own Home/End/PageUp/PageDown keys. */
+function isPdfLocalNavigationWidget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) {
+    return false
+  }
+  return Boolean(
+    target.closest(
+      '[role="listbox"], [role="tree"], [role="tablist"], [data-testid="pdf-navigation-sidebar"], [data-testid="pdf-annotation-sidebar"]',
+    ),
+  )
+}
+
 function hasOpenPdfToolbarPopup(): boolean {
   return typeof document !== 'undefined' && Boolean(document.querySelector('[data-pdf-toolbar-popup="true"]'))
 }
@@ -277,7 +289,9 @@ export function usePdfViewShortcuts({
 
       if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
         if (editable || isForeignInteractivePanel(rootRef.current, event.target)) return
-        if (event.target instanceof Element && event.target.closest('[role="listbox"]')) return
+        if (isPdfLocalNavigationWidget(event.target)) {
+          return
+        }
         const scroller = scrollRef?.current
         if (!scroller) return
         if (event.key === 'PageDown' || event.key === 'PageUp') {

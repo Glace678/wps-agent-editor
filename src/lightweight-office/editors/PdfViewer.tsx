@@ -2,7 +2,7 @@ import { placeCaretAtPoint } from '../pdf/pdf-caret'
 import { usePdfViewport, type PdfGoToPageEvent } from './use-pdf-viewport'
 import { usePdfWorkerFonts } from './use-pdf-worker-fonts'
 import { RefreshCw } from 'lucide-react'
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { LiveFeedback } from '@/components/ui/live-feedback'
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
@@ -3692,6 +3692,31 @@ export function PdfViewer({
   }, [])
 
   const printDialogTitleId = useId()
+  const sidebarTabsId = useId()
+  const thumbnailsTabId = `${sidebarTabsId}-tab-thumbnails`
+  const outlineTabId = `${sidebarTabsId}-tab-outline`
+  const thumbnailsPanelId = `${sidebarTabsId}-panel-thumbnails`
+  const outlinePanelId = `${sidebarTabsId}-panel-outline`
+  const thumbnailsTabRef = useRef<HTMLButtonElement>(null)
+  const outlineTabRef = useRef<HTMLButtonElement>(null)
+  const handleSidebarTabKeyDown = useCallback((event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    let nextTab: 'thumbnails' | 'outline' | null = null
+    if (event.key === 'ArrowLeft' || event.key === 'Home') {
+      nextTab = 'thumbnails'
+    } else if (event.key === 'ArrowRight' || event.key === 'End') {
+      nextTab = 'outline'
+    }
+    if (!nextTab) {
+      return
+    }
+    event.preventDefault()
+    setSidebarTab(nextTab)
+    if (nextTab === 'thumbnails') {
+      thumbnailsTabRef.current?.focus()
+    } else {
+      outlineTabRef.current?.focus()
+    }
+  }, [])
   const printDialogRef = useModalDialog<HTMLDivElement>({
     open: Boolean(printProgress),
     onClose: cancelPrint,
@@ -4108,65 +4133,89 @@ export function PdfViewer({
               className="grid shrink-0 grid-cols-2 border-b border-black/10 p-1 dark:border-white/10"
             >
               <button
+                ref={thumbnailsTabRef}
                 type="button"
+                id={thumbnailsTabId}
                 role="tab"
                 aria-selected={sidebarTab === 'thumbnails'}
+                aria-controls={thumbnailsPanelId}
+                tabIndex={sidebarTab === 'thumbnails' ? 0 : -1}
                 data-testid="pdf-sidebar-tab-thumbnails"
                 className={cn(
-                  'rounded-[4px] px-2 py-1 text-xs font-medium transition-colors',
+                  'rounded-[4px] px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',
                   sidebarTab === 'thumbnails'
                     ? 'bg-black/[0.08] text-foreground dark:bg-white/[0.12]'
                     : 'text-muted-foreground hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.06]',
                 )}
                 onClick={() => setSidebarTab('thumbnails')}
+                onKeyDown={handleSidebarTabKeyDown}
               >
                 {t('pdfViewer.sidebarThumbnailsTab')}
               </button>
               <button
+                ref={outlineTabRef}
                 type="button"
+                id={outlineTabId}
                 role="tab"
                 aria-selected={sidebarTab === 'outline'}
+                aria-controls={outlinePanelId}
+                tabIndex={sidebarTab === 'outline' ? 0 : -1}
                 data-testid="pdf-sidebar-tab-outline"
                 className={cn(
-                  'rounded-[4px] px-2 py-1 text-xs font-medium transition-colors',
+                  'rounded-[4px] px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',
                   sidebarTab === 'outline'
                     ? 'bg-black/[0.08] text-foreground dark:bg-white/[0.12]'
                     : 'text-muted-foreground hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.06]',
                 )}
                 onClick={() => setSidebarTab('outline')}
+                onKeyDown={handleSidebarTabKeyDown}
               >
                 {t('pdfViewer.sidebarOutlineTab')}
               </button>
             </div>
             {sidebarTab === 'thumbnails' ? (
-              <PdfPageOrganizer
-                embedded
-                pages={pages}
-                currentPage={currentPage}
-                selectedPages={selectedOrganizerPages}
-                canAssemble={canAssemble}
-                canExport={canCopy}
-                busy={saving}
-                clientRef={clientRef}
-                thumbnailVersion={thumbnailVersion}
-                thumbnailPageVersions={thumbnailPageVersions}
-                rotation={rotation}
-                onSelectPages={setSelectedOrganizerPages}
-                onGoToPage={goToPage}
-                onInsertBlankPage={handleInsertBlankPage}
-                onMergePdf={handleTriggerMergePdf}
-                onRotatePages={rotatePagesPersistent}
-                onDeletePages={handleDeletePages}
-                onReorderPages={handleReorderPages}
-                onExportPages={(format, indices) => runExport(format, indices)}
-              />
+              <div
+                id={thumbnailsPanelId}
+                role="tabpanel"
+                aria-labelledby={thumbnailsTabId}
+                className="flex min-h-0 flex-1 flex-col"
+              >
+                <PdfPageOrganizer
+                  embedded
+                  pages={pages}
+                  currentPage={currentPage}
+                  selectedPages={selectedOrganizerPages}
+                  canAssemble={canAssemble}
+                  canExport={canCopy}
+                  busy={saving}
+                  clientRef={clientRef}
+                  thumbnailVersion={thumbnailVersion}
+                  thumbnailPageVersions={thumbnailPageVersions}
+                  rotation={rotation}
+                  onSelectPages={setSelectedOrganizerPages}
+                  onGoToPage={goToPage}
+                  onInsertBlankPage={handleInsertBlankPage}
+                  onMergePdf={handleTriggerMergePdf}
+                  onRotatePages={rotatePagesPersistent}
+                  onDeletePages={handleDeletePages}
+                  onReorderPages={handleReorderPages}
+                  onExportPages={(format, indices) => runExport(format, indices)}
+                />
+              </div>
             ) : (
-              <PdfOutlinePanel
-                items={outlineItems}
-                loading={outlineLoading}
-                currentPage={currentPage}
-                onGoToPage={goToPage}
-              />
+              <div
+                id={outlinePanelId}
+                role="tabpanel"
+                aria-labelledby={outlineTabId}
+                className="flex min-h-0 flex-1 flex-col"
+              >
+                <PdfOutlinePanel
+                  items={outlineItems}
+                  loading={outlineLoading}
+                  currentPage={currentPage}
+                  onGoToPage={goToPage}
+                />
+              </div>
             )}
           </div>
         )}

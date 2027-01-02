@@ -265,6 +265,45 @@ async function run(): Promise<void> {
     assert.equal(termPageUp.defaultPrevented, false, 'PageUp in terminal must not be intercepted')
     assert.equal(scroller.scrollTop, 500, 'PageUp in terminal must not scroll PDF')
 
+    // 5b. PDF-internal navigation sidebar (tablist + outline tree) and annotation sidebar inside #pdf-root must NOT be hijacked.
+    const navSidebar = dom.window.document.createElement('div')
+    navSidebar.setAttribute('data-testid', 'pdf-navigation-sidebar')
+    const tablist = dom.window.document.createElement('div')
+    tablist.setAttribute('role', 'tablist')
+    const tabBtn = dom.window.document.createElement('button')
+    tabBtn.setAttribute('role', 'tab')
+    tablist.appendChild(tabBtn)
+    const outlineTree = dom.window.document.createElement('ul')
+    outlineTree.setAttribute('role', 'tree')
+    const outlineItem = dom.window.document.createElement('li')
+    outlineItem.setAttribute('role', 'treeitem')
+    outlineItem.setAttribute('tabindex', '0')
+    outlineTree.appendChild(outlineItem)
+    navSidebar.appendChild(tablist)
+    navSidebar.appendChild(outlineTree)
+    container.appendChild(navSidebar)
+
+    const annotationSidebar = dom.window.document.createElement('aside')
+    annotationSidebar.setAttribute('data-testid', 'pdf-annotation-sidebar')
+    const annotationCard = dom.window.document.createElement('button')
+    annotationSidebar.appendChild(annotationCard)
+    container.appendChild(annotationSidebar)
+
+    for (const [label, target] of [
+      ['sidebar tablist', tabBtn],
+      ['outline tree', outlineItem],
+      ['annotation sidebar', annotationCard],
+    ] as const) {
+      for (const key of ['Home', 'End', 'PageUp', 'PageDown'] as const) {
+        const navEvent = new dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })
+        target.dispatchEvent(navEvent)
+        assert.equal(navEvent.defaultPrevented, false, `${key} in ${label} must not be intercepted`)
+        assert.equal(scroller.scrollTop, 500, `${key} in ${label} must not scroll PDF`)
+      }
+    }
+    navSidebar.remove()
+    annotationSidebar.remove()
+
     // 6. Ctrl+Equal / Ctrl+Minus trigger zoomInPdf / zoomOutPdf via physical code.
     const zoomInBefore = zoomInCalls
     const zoomOutBefore = zoomOutCalls
