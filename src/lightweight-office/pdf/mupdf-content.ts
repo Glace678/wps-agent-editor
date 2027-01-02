@@ -1519,6 +1519,7 @@ export function loadOutline(state: OpenDocumentState): PdfOutlineItem[] {
       visitedNodes += 1
       const title = typeof item.title === 'string' ? item.title.trim() : ''
       let pageIndex: number | null = null
+      let url: string | undefined
       if (
         typeof item.page === 'number'
         && Number.isInteger(item.page)
@@ -1526,18 +1527,24 @@ export function loadOutline(state: OpenDocumentState): PdfOutlineItem[] {
         && item.page < pageCount
       ) {
         pageIndex = item.page
-      } else if (
-        typeof item.uri === 'string'
-        && item.uri.length > 0
-        && !EXTERNAL_URI_SCHEME_RE.test(item.uri)
-      ) {
-        try {
-          const resolved = state.document.resolveLink(item.uri)
-          if (Number.isInteger(resolved) && resolved >= 0 && resolved < pageCount) {
-            pageIndex = resolved
+      } else if (typeof item.uri === 'string') {
+        const trimmedUri = item.uri.trim()
+        if (trimmedUri.length > 0) {
+          if (EXTERNAL_URI_SCHEME_RE.test(trimmedUri)) {
+            const safeUrl = normalizeSafePdfExternalUrl(trimmedUri)
+            if (safeUrl) {
+              url = safeUrl
+            }
+          } else {
+            try {
+              const resolved = state.document.resolveLink(item.uri)
+              if (Number.isInteger(resolved) && resolved >= 0 && resolved < pageCount) {
+                pageIndex = resolved
+              }
+            } catch {
+              // Ignore unresolvable outline destinations so sibling bookmarks still load.
+            }
           }
-        } catch {
-          // Ignore unresolvable outline destinations so sibling bookmarks still load.
         }
       }
       const children = Array.isArray(item.down) && item.down.length > 0
@@ -1547,6 +1554,7 @@ export function loadOutline(state: OpenDocumentState): PdfOutlineItem[] {
       out.push({
         title,
         pageIndex,
+        ...(url ? { url } : {}),
         ...(typeof item.open === 'boolean' ? { open: item.open } : {}),
         children,
       })

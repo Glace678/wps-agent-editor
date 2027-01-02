@@ -279,6 +279,7 @@ export interface PdfSearchTextResult {
 export interface PdfOutlineItem {
   title: string
   pageIndex: number | null
+  url?: string
   open?: boolean
   children: PdfOutlineItem[]
 }
@@ -833,6 +834,9 @@ function validOutlineItem(value: unknown, depth = 0): boolean {
   if (depth > MAX_OUTLINE_VALIDATION_DEPTH || !record(value)) return false
   if (typeof value.title !== 'string') return false
   if (value.pageIndex !== null && (!Number.isInteger(value.pageIndex) || (value.pageIndex as number) < 0)) {
+    return false
+  }
+  if (value.url !== undefined && (typeof value.url !== 'string' || !isSafePdfExternalUrl(value.url))) {
     return false
   }
   if (value.open !== undefined && typeof value.open !== 'boolean') return false

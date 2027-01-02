@@ -4166,6 +4166,7 @@ export function PdfViewer({
                 loading={outlineLoading}
                 currentPage={currentPage}
                 onGoToPage={goToPage}
+                onOpenExternalLink={handleOpenExternalLink}
               />
             )}
           </div>
