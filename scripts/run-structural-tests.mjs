@@ -106,6 +106,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-formula-recalc.ts',
   'test-excel-formula-semantics.ts',
   'test-excel-frame-scroll.mjs',
+  'test-excel-input-style-batching.ts',
   'test-excel-live-resize.mjs',
   'test-excel-paste-and-ctrl-r.mjs',
   'test-excel-paste-type-roundtrip.ts',

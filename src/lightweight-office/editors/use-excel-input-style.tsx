@@ -3,7 +3,7 @@ import type { WorkbookInstance } from '@fortune-sheet/react'
 import type { Sheet } from '@fortune-sheet/core'
 import { DEFAULT_SPREADSHEET_FONT_SIZE } from '../utils/xlsx-defaults'
 import { getExcelCellFromSheet, isExcelInlineStringCell, resolveExcelCellEditorColors } from '../utils/excel-color'
-import { getActiveExcelCellEditor, syncExcelCellEditorLayout } from '../utils/excel-cell-editor'
+import { isExcelCellEditorBoxActive, syncExcelCellEditorLayout } from '../utils/excel-cell-editor'
 
 interface ExcelInputStyleOptions {
   shellRef: React.RefObject<HTMLDivElement>
@@ -73,7 +73,17 @@ export function useExcelInputStyle({
       isSyncingEditor = true
       try {
         const cell = getExcelCellFromSheet(api, row, column)
-        syncExcelCellEditorLayout(shell, cell, DEFAULT_SPREADSHEET_FONT_SIZE)
+        const spans = input && !isExcelInlineStringCell(cell)
+          ? input.querySelectorAll<HTMLElement>('span')
+          : null
+        const isEditorActive = spans && spans.length > 0
+          ? isExcelCellEditorBoxActive(inputBox)
+          : false
+
+        syncExcelCellEditorLayout(shell, cell, DEFAULT_SPREADSHEET_FONT_SIZE, {
+          inner: editor,
+          input,
+        })
         const colors = resolveExcelCellEditorColors(
           cell,
           document.documentElement.classList.contains('dark'),
@@ -92,8 +102,8 @@ export function useExcelInputStyle({
           }
         }
 
-        if (!getActiveExcelCellEditor(shell) && !isExcelInlineStringCell(cell)) {
-          input?.querySelectorAll<HTMLElement>('span').forEach((span) => {
+        if (!isEditorActive && spans && spans.length > 0) {
+          spans.forEach((span) => {
             if (span.classList.contains('fortune-formula-functionrange-cell')
               || span.classList.contains('luckysheet-formula-text-color')) return
             if (span.dataset.excelSpanForeground !== colors.foreground) {
@@ -109,13 +119,13 @@ export function useExcelInputStyle({
     }
 
     const scheduleActiveCellColorSync = () => {
-      if (syncFrame !== null) cancelAnimationFrame(syncFrame)
+      if (syncFrame !== null) return
       syncFrame = requestAnimationFrame(syncActiveCellColors)
     }
     activeCellColorSyncRef.current = scheduleActiveCellColorSync
 
     const inputBoxStyleObserver = new MutationObserver(() => {
-      if (!isSyncingEditor) syncActiveCellColors()
+      if (!isSyncingEditor) scheduleActiveCellColorSync()
     })
     const editorObserver = new MutationObserver(scheduleActiveCellColorSync)
     ensureShellObserver()
