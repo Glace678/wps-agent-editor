@@ -1530,3 +1530,104 @@ export async function createCjkCircledNumberingDocx(
 
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
 }
+
+export async function createCjkTextAlignmentDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+
+  const makeMixedParagraph = (alignment: 'top' | 'center' | 'baseline' | 'bottom', tag: string): string => `
+    <w:p>
+      <w:pPr>
+        <w:textAlignment w:val="${alignment}"/>
+        <w:spacing w:after="240"/>
+      </w:pPr>
+      <w:r>
+        <w:rPr><w:sz w:val="72"/><w:szCs w:val="72"/></w:rPr>
+        <w:t>大字${tag}</w:t>
+      </w:r>
+      <w:r>
+        <w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>
+        <w:t>小字${tag}</w:t>
+      </w:r>
+    </w:p>`
+
+  const makeTabPositionedParagraph = (alignment: 'top' | 'bottom', tag: string): string => `
+    <w:p>
+      <w:pPr>
+        <w:textAlignment w:val="${alignment}"/>
+        <w:tabs><w:tab w:val="left" w:pos="3600"/></w:tabs>
+        <w:spacing w:after="240"/>
+      </w:pPr>
+      <w:r>
+        <w:rPr><w:sz w:val="72"/><w:szCs w:val="72"/></w:rPr>
+        <w:t>大字${tag}</w:t>
+      </w:r>
+      <w:r><w:tab/></w:r>
+      <w:r>
+        <w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>
+        <w:t>小字${tag}</w:t>
+      </w:r>
+    </w:p>`
+
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        ${makeMixedParagraph('top', 'TOP')}
+        ${makeMixedParagraph('center', 'CENTER')}
+        ${makeMixedParagraph('baseline', 'BASELINE')}
+        ${makeMixedParagraph('bottom', 'BOTTOM')}
+        <w:p>
+          <w:pPr>
+            <w:textAlignment w:val="top"/>
+            <w:spacing w:after="240"/>
+          </w:pPr>
+          <w:r>
+            <w:rPr><w:sz w:val="72"/><w:szCs w:val="72"/></w:rPr>
+            <w:t>大字CTRL</w:t>
+          </w:r>
+          <w:r>
+            <w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>
+            <w:t>普通CTRL</w:t>
+          </w:r>
+          <w:r>
+            <w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/><w:vertAlign w:val="superscript"/></w:rPr>
+            <w:t>上标CTRL</w:t>
+          </w:r>
+          <w:r>
+            <w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/><w:vertAlign w:val="subscript"/></w:rPr>
+            <w:t>下标CTRL</w:t>
+          </w:r>
+        </w:p>
+        ${makeTabPositionedParagraph('top', 'TABTOP')}
+        ${makeTabPositionedParagraph('bottom', 'TABBOT')}
+        <w:sectPr>
+          <w:pgSz w:w="11906" w:h="16838"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
