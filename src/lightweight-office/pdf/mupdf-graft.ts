@@ -485,11 +485,416 @@ function rebuildAcroFormWithGraftMap(
   })
 }
 
+const MAX_OCG_ORDER_DEPTH = 64
+
+type OcBaseState = 'ON' | 'OFF' | 'Unchanged'
+
+const SAFE_OC_DEFAULT_SCALAR_KEYS = [
+  'Name',
+  'Creator',
+  'Intent',
+  'ListMode',
+] as const
+
+interface GraftedOcgRecord {
+  srcIndirect: number | null
+  destIndirect: number
+}
+
+function normalizeOcBaseState(obj: InstanceType<typeof mupdf.PDFObject>): OcBaseState {
+  if (obj.isName()) {
+    const name = obj.asName()
+    if (name === 'OFF' || name === 'Unchanged') {
+      return name
+    }
+  }
+  return 'ON'
+}
+
+function collectIndirectNumbers(arr: InstanceType<typeof mupdf.PDFObject>): Set<number> {
+  const result = new Set<number>()
+  if (!arr.isArray()) {
+    return result
+  }
+  for (let i = 0; i < arr.length; i += 1) {
+    withPdfHandles((own) => {
+      const item = own(arr.get(i))
+      if (item.isIndirect()) {
+        result.add(item.asIndirect())
+      }
+    })
+  }
+  return result
+}
+
+function resolveSourceOcgState(
+  srcIndirect: number | null,
+  srcBaseState: OcBaseState,
+  srcOnSet: ReadonlySet<number>,
+  srcOffSet: ReadonlySet<number>,
+): 'ON' | 'OFF' {
+  if (srcBaseState === 'OFF') {
+    return srcIndirect !== null && srcOnSet.has(srcIndirect) ? 'ON' : 'OFF'
+  }
+  if (srcBaseState === 'Unchanged') {
+    if (srcIndirect !== null && srcOffSet.has(srcIndirect)) {
+      return 'OFF'
+    }
+    if (srcIndirect !== null && srcOnSet.has(srcIndirect)) {
+      return 'ON'
+    }
+    return 'ON'
+  }
+  // BaseState === 'ON' (default per ISO 32000-1 §8.11.4.2)
+  return srcIndirect !== null && srcOffSet.has(srcIndirect) ? 'OFF' : 'ON'
+}
+
+function appendGraftedIndirectOcgRefs(
+  graftMap: InstanceType<typeof mupdf.PDFGraftMap>,
+  srcArr: InstanceType<typeof mupdf.PDFObject>,
+  destArr: InstanceType<typeof mupdf.PDFObject>,
+  seenDestIndirects: Set<number>,
+): boolean {
+  if (!srcArr.isArray()) {
+    return false
+  }
+  let added = false
+  for (let i = 0; i < srcArr.length; i += 1) {
+    withPdfHandles((own) => {
+      const item = own(srcArr.get(i))
+      if (!item.isDictionary()) {
+        return
+      }
+      const grafted = own(graftMap.graftObject(item))
+      if (!grafted.isIndirect()) {
+        return
+      }
+      const destNum = grafted.asIndirect()
+      if (!seenDestIndirects.has(destNum)) {
+        seenDestIndirects.add(destNum)
+        destArr.push(grafted)
+        added = true
+      }
+    })
+  }
+  return added
+}
+
+function appendGraftedOrderArray(
+  destDoc: InstanceType<typeof mupdf.PDFDocument>,
+  graftMap: InstanceType<typeof mupdf.PDFGraftMap>,
+  srcArr: InstanceType<typeof mupdf.PDFObject>,
+  destArr: InstanceType<typeof mupdf.PDFObject>,
+  depth: number,
+): boolean {
+  if (!srcArr.isArray() || depth > MAX_OCG_ORDER_DEPTH) {
+    return false
+  }
+  let added = false
+  for (let i = 0; i < srcArr.length; i += 1) {
+    withPdfHandles((own) => {
+      const item = own(srcArr.get(i))
+      if (item.isString()) {
+        destArr.push(own(graftMap.graftObject(item)))
+        added = true
+        return
+      }
+      if (item.isDictionary()) {
+        destArr.push(own(graftMap.graftObject(item)))
+        added = true
+        return
+      }
+      if (item.isArray() && depth < MAX_OCG_ORDER_DEPTH) {
+        const subArr = own(destDoc.newArray())
+        if (appendGraftedOrderArray(destDoc, graftMap, item, subArr, depth + 1)) {
+          destArr.push(subArr)
+          added = true
+        }
+      }
+    })
+  }
+  return added
+}
+
+function appendGraftedRBGroups(
+  destDoc: InstanceType<typeof mupdf.PDFDocument>,
+  graftMap: InstanceType<typeof mupdf.PDFGraftMap>,
+  srcRBGroups: InstanceType<typeof mupdf.PDFObject>,
+  destRBGroups: InstanceType<typeof mupdf.PDFObject>,
+): boolean {
+  if (!srcRBGroups.isArray()) {
+    return false
+  }
+  let added = false
+  for (let i = 0; i < srcRBGroups.length; i += 1) {
+    withPdfHandles((own) => {
+      const srcGroup = own(srcRBGroups.get(i))
+      if (!srcGroup.isArray()) {
+        return
+      }
+      const destGroup = own(destDoc.newArray())
+      const seenInGroup = new Set<number>()
+      if (appendGraftedIndirectOcgRefs(graftMap, srcGroup, destGroup, seenInGroup)) {
+        destRBGroups.push(destGroup)
+        added = true
+      }
+    })
+  }
+  return added
+}
+
+function appendGraftedUsageAppDicts(
+  graftMap: InstanceType<typeof mupdf.PDFGraftMap>,
+  srcAs: InstanceType<typeof mupdf.PDFObject>,
+  destAs: InstanceType<typeof mupdf.PDFObject>,
+): boolean {
+  if (!srcAs.isArray()) {
+    return false
+  }
+  let added = false
+  for (let i = 0; i < srcAs.length; i += 1) {
+    withPdfHandles((own) => {
+      const item = own(srcAs.get(i))
+      if (!item.isDictionary()) {
+        return
+      }
+      destAs.push(own(graftMap.graftObject(item)))
+      added = true
+    })
+  }
+  return added
+}
+
+function mergeOcPropertiesWithGraftMap(
+  destDoc: InstanceType<typeof mupdf.PDFDocument>,
+  sourceDoc: InstanceType<typeof mupdf.PDFDocument>,
+  graftMap: InstanceType<typeof mupdf.PDFGraftMap>,
+): void {
+  withPdfHandles((own) => {
+    const srcTrailer = own(sourceDoc.getTrailer())
+    const srcRoot = own(srcTrailer.get('Root'))
+    if (!srcRoot.isDictionary()) {
+      return
+    }
+    const srcOcProps = own(srcRoot.get('OCProperties'))
+    if (!srcOcProps.isDictionary()) {
+      return
+    }
+    const srcOcgs = own(srcOcProps.get('OCGs'))
+    if (!srcOcgs.isArray() || srcOcgs.length === 0) {
+      return
+    }
+
+    const destTrailer = own(destDoc.getTrailer())
+    const destRoot = own(destTrailer.get('Root'))
+    if (!destRoot.isDictionary()) {
+      return
+    }
+
+    // Graft all valid source OCG dictionaries via the shared PDFGraftMap so their
+    // destination indirect object numbers match page/XObject/OCMD/annot references.
+    const graftedOcgs: GraftedOcgRecord[] = []
+    const seenGraftedDestIndirects = new Set<number>()
+    for (let i = 0; i < srcOcgs.length; i += 1) {
+      withPdfHandles((ownOcg) => {
+        const srcOcg = ownOcg(srcOcgs.get(i))
+        if (!srcOcg.isDictionary()) {
+          return
+        }
+        const srcIndirect = srcOcg.isIndirect() ? srcOcg.asIndirect() : null
+        const graftedOcg = ownOcg(graftMap.graftObject(srcOcg))
+        if (!graftedOcg.isIndirect()) {
+          return
+        }
+        const destIndirect = graftedOcg.asIndirect()
+        if (!seenGraftedDestIndirects.has(destIndirect)) {
+          seenGraftedDestIndirects.add(destIndirect)
+          graftedOcgs.push({ srcIndirect, destIndirect })
+        }
+      })
+    }
+
+    if (graftedOcgs.length === 0) {
+      return
+    }
+
+    const existingDestOcProps = own(destRoot.get('OCProperties'))
+    const destHadOcProps = existingDestOcProps.isDictionary()
+    const destOcProps = destHadOcProps
+      ? existingDestOcProps
+      : own(destDoc.addObject(own(destDoc.newDictionary())))
+    if (!destHadOcProps) {
+      destRoot.put('OCProperties', destOcProps)
+    }
+
+    // Merge /OCGs array deduplicated by destination indirect object number.
+    const existingDestOcgs = own(destOcProps.get('OCGs'))
+    const destOcgs = existingDestOcgs.isArray() ? existingDestOcgs : own(destDoc.newArray())
+    const existingDestOcgIndirects = collectIndirectNumbers(destOcgs)
+    for (const { destIndirect } of graftedOcgs) {
+      if (!existingDestOcgIndirects.has(destIndirect)) {
+        existingDestOcgIndirects.add(destIndirect)
+        destOcgs.push(own(destDoc.newIndirect(destIndirect)))
+      }
+    }
+    if (!existingDestOcgs.isArray()) {
+      destOcProps.put('OCGs', destOcgs)
+    }
+
+    // Parse source /D default configuration.
+    const srcD = own(srcOcProps.get('D'))
+    const srcDIsDict = srcD.isDictionary()
+    const srcBaseState: OcBaseState = srcDIsDict
+      ? normalizeOcBaseState(own(srcD.get('BaseState')))
+      : 'ON'
+    const srcOnSet = srcDIsDict ? collectIndirectNumbers(own(srcD.get('ON'))) : new Set<number>()
+    const srcOffSet = srcDIsDict ? collectIndirectNumbers(own(srcD.get('OFF'))) : new Set<number>()
+
+    // Prepare or create destination /D dictionary.
+    const existingDestD = own(destOcProps.get('D'))
+    const destD = destHadOcProps && existingDestD.isDictionary()
+      ? existingDestD
+      : own(destDoc.newDictionary())
+    if (!destHadOcProps || !existingDestD.isDictionary()) {
+      destOcProps.put('D', destD)
+    }
+
+    if (!destHadOcProps) {
+      // Destination had no /OCProperties: migrate source /D settings directly.
+      destD.put('BaseState', own(destDoc.newName(srcBaseState)))
+      if (srcDIsDict) {
+        for (const key of SAFE_OC_DEFAULT_SCALAR_KEYS) {
+          withPdfHandles((ownKey) => {
+            const val = ownKey(srcD.get(key))
+            if (!val.isNull()) {
+              destD.put(key, ownKey(graftMap.graftObject(val)))
+            }
+          })
+        }
+
+        const srcOnArr = own(srcD.get('ON'))
+        if (srcOnArr.isArray() && srcOnArr.length > 0) {
+          const destOnArr = own(destDoc.newArray())
+          if (appendGraftedIndirectOcgRefs(graftMap, srcOnArr, destOnArr, new Set<number>())) {
+            destD.put('ON', destOnArr)
+          }
+        }
+
+        const srcOffArr = own(srcD.get('OFF'))
+        if (srcOffArr.isArray() && srcOffArr.length > 0) {
+          const destOffArr = own(destDoc.newArray())
+          if (appendGraftedIndirectOcgRefs(graftMap, srcOffArr, destOffArr, new Set<number>())) {
+            destD.put('OFF', destOffArr)
+          }
+        }
+      }
+    } else {
+      // Destination already had /OCProperties: preserve its /BaseState and normalize
+      // each grafted source OCG's effective initial visibility into dest /ON or /OFF.
+      const destBaseState = normalizeOcBaseState(own(destD.get('BaseState')))
+      const existingDestOn = own(destD.get('ON'))
+      const destOn = existingDestOn.isArray() ? existingDestOn : own(destDoc.newArray())
+      const destOnIndirects = collectIndirectNumbers(destOn)
+      let addedOn = false
+
+      const existingDestOff = own(destD.get('OFF'))
+      const destOff = existingDestOff.isArray() ? existingDestOff : own(destDoc.newArray())
+      const destOffIndirects = collectIndirectNumbers(destOff)
+      let addedOff = false
+
+      for (const { srcIndirect, destIndirect } of graftedOcgs) {
+        const effectiveState = resolveSourceOcgState(srcIndirect, srcBaseState, srcOnSet, srcOffSet)
+        if (destBaseState === 'ON') {
+          if (effectiveState === 'OFF' && !destOffIndirects.has(destIndirect)) {
+            destOffIndirects.add(destIndirect)
+            destOff.push(own(destDoc.newIndirect(destIndirect)))
+            addedOff = true
+          }
+        } else if (destBaseState === 'OFF') {
+          if (effectiveState === 'ON' && !destOnIndirects.has(destIndirect)) {
+            destOnIndirects.add(destIndirect)
+            destOn.push(own(destDoc.newIndirect(destIndirect)))
+            addedOn = true
+          }
+        } else {
+          // destBaseState === 'Unchanged'
+          if (effectiveState === 'ON' && !destOnIndirects.has(destIndirect)) {
+            destOnIndirects.add(destIndirect)
+            destOn.push(own(destDoc.newIndirect(destIndirect)))
+            addedOn = true
+          } else if (effectiveState === 'OFF' && !destOffIndirects.has(destIndirect)) {
+            destOffIndirects.add(destIndirect)
+            destOff.push(own(destDoc.newIndirect(destIndirect)))
+            addedOff = true
+          }
+        }
+      }
+
+      if (addedOn && !existingDestOn.isArray()) {
+        destD.put('ON', destOn)
+      }
+      if (addedOff && !existingDestOff.isArray()) {
+        destD.put('OFF', destOff)
+      }
+    }
+
+    // Preserve auxiliary /D configuration arrays (/Order, /RBGroups, /Locked, /AS).
+    if (srcDIsDict) {
+      const srcOrder = own(srcD.get('Order'))
+      if (srcOrder.isArray() && srcOrder.length > 0) {
+        const existingOrder = own(destD.get('Order'))
+        const destOrder = existingOrder.isArray() ? existingOrder : own(destDoc.newArray())
+        const addedOrder = appendGraftedOrderArray(destDoc, graftMap, srcOrder, destOrder, 0)
+        if (addedOrder && !existingOrder.isArray()) {
+          destD.put('Order', destOrder)
+        }
+      }
+
+      const srcRBGroups = own(srcD.get('RBGroups'))
+      if (srcRBGroups.isArray() && srcRBGroups.length > 0) {
+        const existingRBGroups = own(destD.get('RBGroups'))
+        const destRBGroups = existingRBGroups.isArray() ? existingRBGroups : own(destDoc.newArray())
+        const addedRBGroups = appendGraftedRBGroups(destDoc, graftMap, srcRBGroups, destRBGroups)
+        if (addedRBGroups && !existingRBGroups.isArray()) {
+          destD.put('RBGroups', destRBGroups)
+        }
+      }
+
+      const srcLocked = own(srcD.get('Locked'))
+      if (srcLocked.isArray() && srcLocked.length > 0) {
+        const existingLocked = own(destD.get('Locked'))
+        const destLocked = existingLocked.isArray() ? existingLocked : own(destDoc.newArray())
+        const existingLockedIndirects = collectIndirectNumbers(destLocked)
+        const addedLocked = appendGraftedIndirectOcgRefs(
+          graftMap,
+          srcLocked,
+          destLocked,
+          existingLockedIndirects,
+        )
+        if (addedLocked && !existingLocked.isArray()) {
+          destD.put('Locked', destLocked)
+        }
+      }
+
+      const srcAs = own(srcD.get('AS'))
+      if (srcAs.isArray() && srcAs.length > 0) {
+        const existingAs = own(destD.get('AS'))
+        const destAs = existingAs.isArray() ? existingAs : own(destDoc.newArray())
+        const addedAs = appendGraftedUsageAppDicts(graftMap, srcAs, destAs)
+        if (addedAs && !existingAs.isArray()) {
+          destD.put('AS', destAs)
+        }
+      }
+    }
+  })
+}
+
 /**
  * Graft pages from `sourceDoc` into `destDoc` using a single shared `PDFGraftMap`,
  * copying each source page's `/Annots` entries with remapped `/P` references,
- * rebuilding a filtered `/AcroForm` field tree for copied widgets, and
- * optional WAE UUID deduplication.
+ * rebuilding a filtered `/AcroForm` field tree for copied widgets, merging
+ * `/Root /OCProperties` with `/BaseState` normalization, and optional WAE UUID
+ * deduplication.
  */
 export function graftPagesWithAnnotations({
   destDoc,
@@ -521,6 +926,7 @@ export function graftPagesWithAnnotations({
       }
     }
     rebuildAcroFormWithGraftMap(destDoc, sourceDoc, graftMap, copiedWidgets)
+    mergeOcPropertiesWithGraftMap(destDoc, sourceDoc, graftMap)
   } finally {
     destroyObject(graftMap)
   }
