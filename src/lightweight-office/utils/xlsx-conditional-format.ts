@@ -395,9 +395,93 @@ function extractSearchFormulaText(formula: string): string | undefined {
   return undefined
 }
 
+const STRICT_NUMERIC_LITERAL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
+
 function extractQuotedStringLiteral(formula: string): string | undefined {
   const match = /^"((?:[^"]|"")*)"$/.exec(formula.trim())
   return match ? match[1].replace(/""/g, '"') : undefined
+}
+
+function isFiniteNumericLiteral(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0 || !STRICT_NUMERIC_LITERAL_RE.test(trimmed)) {
+    return false
+  }
+  return Number.isFinite(Number(trimmed))
+}
+
+function quoteExcelStringLiteral(text: string): string {
+  return `"${text.replace(/"/g, '""')}"`
+}
+
+function decodeCellIsFormulaOperands(rawFormulae: unknown[] | undefined): {
+  conditionValue: string[]
+  literalValues?: Array<string | null>
+} {
+  const conditionValue: string[] = []
+  const literalValues: Array<string | null> = []
+  let hasAmbiguousLiteral = false
+
+  for (const rawValue of (rawFormulae ?? []).slice(0, 2)) {
+    if (typeof rawValue === 'number' && Number.isFinite(rawValue)) {
+      conditionValue.push(String(rawValue))
+      literalValues.push(null)
+      continue
+    }
+    const raw = String(rawValue ?? '')
+    const trimmed = raw.trim()
+    const unquoted = extractQuotedStringLiteral(trimmed)
+    if (unquoted !== undefined) {
+      conditionValue.push(unquoted)
+      if (unquoted.trim().startsWith('=') || isFiniteNumericLiteral(unquoted)) {
+        literalValues.push(unquoted)
+        hasAmbiguousLiteral = true
+      } else {
+        literalValues.push(null)
+      }
+      continue
+    }
+    if (isFiniteNumericLiteral(trimmed)) {
+      conditionValue.push(trimmed)
+      literalValues.push(null)
+      continue
+    }
+    if (trimmed.length === 0) {
+      conditionValue.push('')
+      literalValues.push(null)
+      continue
+    }
+    conditionValue.push(trimmed.startsWith('=') ? trimmed : `=${trimmed}`)
+    literalValues.push(null)
+  }
+
+  return hasAmbiguousLiteral
+    ? { conditionValue, literalValues }
+    : { conditionValue }
+}
+
+function encodeCellIsFormulaOperand(
+  rawValue: unknown,
+  preservedLiteral?: string | null,
+): string {
+  if (typeof rawValue === 'number' && Number.isFinite(rawValue)) {
+    return String(rawValue)
+  }
+  const raw = String(rawValue ?? '')
+  if (preservedLiteral !== undefined && preservedLiteral !== null && raw === preservedLiteral) {
+    return quoteExcelStringLiteral(raw)
+  }
+  const trimmed = raw.trim()
+  if (isFiniteNumericLiteral(trimmed)) {
+    return trimmed
+  }
+  if (trimmed.startsWith('=')) {
+    const stripped = stripLeadingEquals(trimmed)
+    if (stripped.length > 0) {
+      return stripped
+    }
+  }
+  return quoteExcelStringLiteral(raw)
 }
 
 function firstCellFromRef(ref: string): string {
@@ -659,12 +743,16 @@ function buildFortuneRuleFromX14(
   let conditionName = 'formula'
   let conditionValue: string[] = x14Rule.formulae.slice(0, 1)
 
+  let x14CellIsLiteralValues: Array<string | null> | undefined
+
   if (x14Rule.type === 'cellIs') {
     const mapped = CELLIS_OPERATOR_TO_CONDITION[x14Rule.operator ?? '']
     if (mapped) {
       conditionName = mapped
     }
-    conditionValue = x14Rule.formulae.slice(0, 2)
+    const decoded = decodeCellIsFormulaOperands(x14Rule.formulae)
+    conditionValue = decoded.conditionValue
+    x14CellIsLiteralValues = decoded.literalValues
   } else if (x14Rule.type === 'duplicateValues' || x14Rule.type === 'uniqueValues') {
     conditionName = 'duplicateValue'
     conditionValue = [x14Rule.type === 'uniqueValues' ? '1' : '0']
@@ -701,6 +789,7 @@ function buildFortuneRuleFromX14(
     cellrange,
     format,
     _xlsxX14: x14Meta,
+    ...(x14CellIsLiteralValues ? { _xlsxCellIsLiteralValues: x14CellIsLiteralValues } : {}),
     ...(x14Rule.stopIfTrue === true ? { _xlsxStopIfTrue: true } : {}),
   }
 }
@@ -928,7 +1017,11 @@ export function collectFortuneConditionalFormats(
             continue
           }
           conditionName = mapped
-          conditionValue = (r.formulae ?? []).slice(0, 2).map((value) => String(value))
+          const decoded = decodeCellIsFormulaOperands(r.formulae)
+          conditionValue = decoded.conditionValue
+          if (decoded.literalValues) {
+            extraMeta._xlsxCellIsLiteralValues = decoded.literalValues
+          }
         }
         pushRule({
           type: 'default',
@@ -1190,6 +1283,7 @@ type ExportedCfEntry = {
   _xlsxEqualAverage?: boolean
   _xlsxStdDev?: number
   _xlsxX14?: PreservedX14Metadata
+  _xlsxCellIsLiteralValues?: Array<string | null>
 }
 
 type PendingX14CfPatch = {
@@ -1276,7 +1370,11 @@ export function applyFortuneConditionalFormats(
 
     if (entry._xlsxX14 && typeof entry._xlsxX14 === 'object' && typeof entry._xlsxX14.type === 'string') {
       const formulae = (entry.conditionValue ?? [])
-        .map((value) => stripLeadingEquals(String(value ?? '')))
+        .map((value, idx) => (
+          entry._xlsxX14?.type === 'cellIs'
+            ? encodeCellIsFormulaOperand(value, entry._xlsxCellIsLiteralValues?.[idx])
+            : stripLeadingEquals(String(value ?? ''))
+        ))
         .filter((value) => value.length > 0)
       pendingX14Patches.push({
         kind: 'x14ConditionalFormatting',
@@ -1509,7 +1607,9 @@ export function applyFortuneConditionalFormats(
           type: 'cellIs',
           operator,
           priority,
-          formulae: (entry.conditionValue ?? []).map((value: unknown) => String(value)),
+          formulae: (entry.conditionValue ?? []).map((value: unknown, idx: number) =>
+            encodeCellIsFormulaOperand(value, entry._xlsxCellIsLiteralValues?.[idx]),
+          ),
           style,
           ...extraRuleMeta,
         } as unknown as ExcelJS.ConditionalFormattingRule
