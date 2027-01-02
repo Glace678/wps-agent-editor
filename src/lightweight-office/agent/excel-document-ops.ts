@@ -1720,7 +1720,7 @@ export function captureExcelCommandRollbackEntries(
   if (typeof workbook.setCellValue !== 'function') return null
   if (command.action === 'setCellValue') {
     const resolved = resolveSingleWrite(workbook, command)
-    if ('error' in resolved) return []
+    if ('error' in resolved) return null
     return [{
       row: resolved.row,
       col: resolved.col,
@@ -1731,6 +1731,9 @@ export function captureExcelCommandRollbackEntries(
   if (command.action === 'setCells') {
     const items = Array.isArray(command.cells) ? command.cells : []
     if (items.length === 0) return []
+    const localOverlay = new Map<string, ExcelVirtualCellStateLike>()
+    const lookupLocal: ExcelVirtualCellLookup = (sheetName, row, col) =>
+      localOverlay.get(makeLocalOverlayKey(sheetName, row, col))
     const entries: ExcelCellRollbackEntry[] = []
     for (let i = 0; i < items.length; i++) {
       const resolved = resolveSingleWrite(
@@ -1740,13 +1743,23 @@ export function captureExcelCommandRollbackEntries(
           allowOverwriteFormula: items[i].allowOverwriteFormula ?? command.allowOverwriteFormula,
         },
         command.sheet,
+        lookupLocal,
       )
-      if ('error' in resolved) return []
-      entries.push({
-        row: resolved.row,
-        col: resolved.col,
-        sheetId: resolved.sheetId,
-        previousValue: snapshotCellValue(workbook, resolved.sheetObj, resolved.sheetId, resolved.row, resolved.col),
+      if ('error' in resolved) return null
+      const cellKey = makeLocalOverlayKey(resolved.sheetName, resolved.row, resolved.col)
+      if (!localOverlay.has(cellKey)) {
+        entries.push({
+          row: resolved.row,
+          col: resolved.col,
+          sheetId: resolved.sheetId,
+          previousValue: snapshotCellValue(workbook, resolved.sheetObj, resolved.sheetId, resolved.row, resolved.col),
+        })
+      }
+      const classified = classifyExcelWriteValue(resolved.value)
+      localOverlay.set(cellKey, {
+        isFormula: classified.isFormula,
+        formula: classified.normalizedFormula,
+        value: classified.writeValue,
       })
     }
     return entries
