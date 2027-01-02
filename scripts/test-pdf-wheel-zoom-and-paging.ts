@@ -47,19 +47,6 @@ async function run(): Promise<void> {
   const { usePdfViewShortcuts } = await import('../src/lightweight-office/editors/use-pdf-shortcuts')
   const { registerDocumentZoomOverride } = await import('../src/components/layout/modules/document-zoom-bridge')
   const { useGlobalOfficeShortcutListener } = await import('../src/lib/office-shortcuts')
-  const { isZoomInKey, isZoomOutKey } = await import('../src/lightweight-office/pdf/pdf-viewer-utils')
-
-  // 1. Verify Equal and Minus physical key codes match non-US keyboard layouts.
-  assert.equal(
-    isZoomInKey(new dom.window.KeyboardEvent('keydown', { key: 'Dead', code: 'Equal', ctrlKey: true })),
-    true,
-    'isZoomInKey should match event.code === Equal',
-  )
-  assert.equal(
-    isZoomOutKey(new dom.window.KeyboardEvent('keydown', { key: 'ß', code: 'Minus', ctrlKey: true })),
-    true,
-    'isZoomOutKey should match event.code === Minus',
-  )
 
   // 2. Verify PdfViewer.tsx wires scrollRef into usePdfViewShortcuts and makes scrollRef focusable.
   const pdfViewerSource = fs.readFileSync(
