@@ -1748,6 +1748,12 @@
   flex-shrink: 0;
   cursor: crosshair;
   touch-action: none;
+  outline: none;
+}
+
+.excel-color-wheel-wrap:focus-visible {
+  outline: 2px solid #0188fb;
+  outline-offset: 2px;
 }
 
 .excel-color-wheel-disk {
@@ -1810,6 +1816,12 @@
   cursor: pointer;
   touch-action: none;
   box-sizing: border-box;
+  outline: none;
+}
+
+.excel-color-slider:focus-visible {
+  outline: 2px solid #0188fb;
+  outline-offset: 2px;
 }
 
 .excel-color-slider-thumb {
@@ -1863,7 +1875,7 @@
 .excel-color-mode-select {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   width: 100%;
   height: 24px;
   background: #363636;
@@ -1874,11 +1886,6 @@
   padding: 0 8px;
   box-sizing: border-box;
   cursor: default;
-}
-
-.excel-color-chevron {
-  font-size: 10px;
-  color: #999999;
 }
 
 .excel-color-channel-row {

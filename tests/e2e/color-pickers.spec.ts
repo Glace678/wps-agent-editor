@@ -433,3 +433,99 @@ test('Word color picker works inside the editor', async ({ page }, testInfo) => 
 
   expect(errors).toEqual([])
 })
+
+test('Color picker keyboard sliders, static RGB label, and Word 8x8 grid roving focus work end to end', async ({ page }) => {
+  await installWordDesktopMock(page)
+  const errors: Error[] = []
+  page.on('pageerror', (error) => errors.push(error))
+  await page.setViewportSize({ width: 1600, height: 1000 })
+  await page.goto('/?session=word', { waitUntil: 'domcontentloaded' })
+
+  const trigger = page.locator(".word-editor-panel [data-item='btn-color']").first()
+  await expect(trigger).toBeVisible({ timeout: 30_000 })
+
+  // 1. Word 8x8 palette: grid/row/gridcell semantics, roving tabIndex, arrow navigation, Enter apply
+  await trigger.click()
+  const picker = page.locator('body [data-word-font-color-picker="true"]')
+  await expect(picker).toBeVisible()
+  await expect(picker.locator('[role="row"]')).toHaveCount(8)
+  await expect(picker.locator('[role="gridcell"]')).toHaveCount(64)
+  await expect(picker.locator('[role="gridcell"][tabindex="0"]')).toHaveCount(1)
+
+  const cell00 = picker.locator('[role="gridcell"][data-row="0"][data-col="0"]')
+  await expect(cell00).toBeFocused()
+  await page.keyboard.press('ArrowRight')
+  const cell01 = picker.locator('[role="gridcell"][data-row="0"][data-col="1"]')
+  await expect(cell01).toBeFocused()
+  await expect(picker.locator('[role="gridcell"][tabindex="0"]')).toHaveCount(1)
+
+  await page.keyboard.press('ArrowDown')
+  const cell11 = picker.locator('[role="gridcell"][data-row="1"][data-col="1"]')
+  await expect(cell11).toBeFocused()
+  const expectedSwatchColor = await cell11.getAttribute('data-word-color-swatch')
+  expect(expectedSwatchColor).toBe('#F90F90')
+
+  if (process.env.WAE_COLOR_PICKER_PALETTE_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_COLOR_PICKER_PALETTE_SCREENSHOT })
+  }
+
+  await page.keyboard.press('Enter')
+  await expect(picker).toBeHidden()
+
+  // 2. Reopen -> active swatch matches applied color (#F90F90 at row 1, col 1), then enter custom wheel
+  await trigger.click()
+  await expect(picker).toBeVisible()
+  await expect(picker.locator('[role="gridcell"][data-row="1"][data-col="1"]')).toBeFocused()
+  await picker.locator('[data-word-color-custom]').click()
+
+  const circularPicker = picker.locator('.excel-circular-color-picker')
+  await expect(circularPicker).toBeVisible()
+
+  // 3. Static RGB mode label has no fake dropdown chevron
+  const modeSelect = circularPicker.locator('.excel-color-mode-select')
+  await expect(modeSelect).toHaveText('RGB')
+  await expect(modeSelect.locator('.excel-color-chevron')).toHaveCount(0)
+
+  // 4. Color wheel auto-focuses on mount and responds to keyboard arrow keys
+  const wheel = circularPicker.locator('.excel-color-wheel-wrap')
+  const hexInput = circularPicker.locator('.excel-color-hex-input')
+  await expect(wheel).toHaveAttribute('role', 'slider')
+  await expect(wheel).toBeFocused()
+  const initialHex = await hexInput.inputValue()
+  expect(initialHex).toBe('#F90F90')
+
+  await page.keyboard.press('Shift+ArrowRight')
+  await expect(hexInput).not.toHaveValue(initialHex)
+  const afterWheelHex = await hexInput.inputValue()
+  await expect(circularPicker).toHaveAttribute('data-selected-color', afterWheelHex)
+
+  // 5. Brightness slider ARIA attributes and keyboard keys (ArrowDown, ArrowUp, Home, End)
+  const slider = circularPicker.locator('.excel-color-slider')
+  await expect(slider).toHaveAttribute('role', 'slider')
+  await expect(slider).toHaveAttribute('aria-orientation', 'vertical')
+  await slider.focus()
+  await expect(slider).toBeFocused()
+
+  const beforeSliderValue = Number(await slider.getAttribute('aria-valuenow'))
+  await page.keyboard.press('ArrowDown')
+  const afterDownValue = Number(await slider.getAttribute('aria-valuenow'))
+  expect(afterDownValue).toBeLessThan(beforeSliderValue)
+
+  await page.keyboard.press('ArrowUp')
+  const afterUpValue = Number(await slider.getAttribute('aria-valuenow'))
+  expect(afterUpValue).toBeGreaterThan(afterDownValue)
+
+  if (process.env.WAE_COLOR_PICKER_CUSTOM_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_COLOR_PICKER_CUSTOM_SCREENSHOT })
+  }
+
+  await page.keyboard.press('Home')
+  await expect(slider).toHaveAttribute('aria-valuenow', '0')
+  await expect(hexInput).toHaveValue('#000000')
+
+  await page.keyboard.press('End')
+  await expect(slider).toHaveAttribute('aria-valuenow', '100')
+  await expect(hexInput).not.toHaveValue('#000000')
+
+  expect(errors).toEqual([])
+})

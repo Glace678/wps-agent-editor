@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { ArrowLeft, Palette, RotateCcw } from 'lucide-react'
 import type { Editor } from '@superdoc-dev/react'
@@ -70,6 +70,18 @@ function isLightSwatch(color: string): boolean {
   return (rgb.r * 299 + rgb.g * 587 + rgb.b * 114) / 1000 > 170
 }
 
+function findPaletteCell(targetColor: string): { row: number; col: number } {
+  for (let rowIndex = 0; rowIndex < EXCEL_COLOR_PALETTE.length; rowIndex += 1) {
+    const row = EXCEL_COLOR_PALETTE[rowIndex]
+    for (let columnIndex = 0; columnIndex < row.length; columnIndex += 1) {
+      if (normalizeWordColor(row[columnIndex]) === targetColor) {
+        return { row: rowIndex, col: columnIndex }
+      }
+    }
+  }
+  return { row: 0, col: 0 }
+}
+
 export interface WordFontColorPickerProps {
   initialColor?: string
   language?: LanguageCode
@@ -91,6 +103,107 @@ export function WordFontColorPicker({
   const labels = useMemo(() => getWordColorPickerLabels(language), [language])
   const selectedColor = useMemo(() => normalizeWordColor(initialColor), [initialColor])
   const [customOpen, setCustomOpen] = useState(false)
+  const [activeCell, setActiveCell] = useState<{ row: number; col: number }>(() => findPaletteCell(selectedColor))
+  const cellRefs = useRef<Record<string, HTMLButtonElement | null>>({})
+  const activeCellRef = useRef(activeCell)
+  activeCellRef.current = activeCell
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
+  useEffect(() => {
+    setActiveCell(findPaletteCell(selectedColor))
+  }, [selectedColor])
+
+  // Move focus to the active swatch cell when the palette mounts or returns from custom view.
+  useEffect(() => {
+    if (customOpen) {
+      return
+    }
+    let rafId: number | null = null
+    const focusActiveCell = () => {
+      const { row, col } = activeCellRef.current
+      cellRefs.current[`${row}-${col}`]?.focus({ preventScroll: true })
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        focusActiveCell()
+      })
+    } else {
+      focusActiveCell()
+    }
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+      }
+    }
+  }, [customOpen])
+
+  // Capture-phase Escape fallback while palette view is active (custom view
+  // delegates Escape handling to ExcelCircularColorPicker).
+  useEffect(() => {
+    if (customOpen || typeof window === 'undefined') {
+      return
+    }
+    const handleWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isImeComposing(event) || event.key !== 'Escape') {
+        return
+      }
+      if (hasOpenModalDialog() || !onCloseRef.current) {
+        return
+      }
+      event.preventDefault()
+      event.stopPropagation()
+      onCloseRef.current()
+    }
+    window.addEventListener('keydown', handleWindowKeyDown, true)
+    return () => {
+      window.removeEventListener('keydown', handleWindowKeyDown, true)
+    }
+  }, [customOpen])
+
+  const focusCell = (nextRow: number, nextCol: number) => {
+    setActiveCell({ row: nextRow, col: nextCol })
+    cellRefs.current[`${nextRow}-${nextCol}`]?.focus({ preventScroll: true })
+  }
+
+  const handleSwatchKeyDown = (
+    event: React.KeyboardEvent<HTMLButtonElement>,
+    row: number,
+    col: number,
+  ) => {
+    if (isImeComposing(event)) {
+      return
+    }
+    const rowCount = EXCEL_COLOR_PALETTE.length
+    const colCount = EXCEL_COLOR_PALETTE[row]?.length ?? 8
+    let nextRow = row
+    let nextCol = col
+    if (event.key === 'ArrowRight') {
+      nextCol = Math.min(colCount - 1, col + 1)
+    } else if (event.key === 'ArrowLeft') {
+      nextCol = Math.max(0, col - 1)
+    } else if (event.key === 'ArrowDown') {
+      nextRow = Math.min(rowCount - 1, row + 1)
+    } else if (event.key === 'ArrowUp') {
+      nextRow = Math.max(0, row - 1)
+    } else if (event.key === 'Home') {
+      nextCol = 0
+      if (event.ctrlKey) {
+        nextRow = 0
+      }
+    } else if (event.key === 'End') {
+      nextCol = colCount - 1
+      if (event.ctrlKey) {
+        nextRow = rowCount - 1
+      }
+    } else {
+      return
+    }
+    event.preventDefault()
+    event.stopPropagation()
+    focusCell(nextRow, nextCol)
+  }
 
   const openCustomPicker = () => {
     setCustomOpen(true)
@@ -113,6 +226,9 @@ export function WordFontColorPicker({
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => {
         if (!isImeComposing(event) && event.key === 'Escape') {
+          if (hasOpenModalDialog()) {
+            return
+          }
           event.preventDefault()
           event.stopPropagation()
           onClose?.()
@@ -124,33 +240,45 @@ export function WordFontColorPicker({
       {!customOpen ? (
         <>
           <div className="word-font-color-picker__palette" role="grid" aria-label={labels.color}>
-            {EXCEL_COLOR_PALETTE.flatMap((row, rowIndex) => row.map((color, columnIndex) => {
-              const normalized = normalizeWordColor(color)
-              const selected = normalized === selectedColor
-              return (
-                <button
-                  key={`${rowIndex}-${columnIndex}-${color}`}
-                  type="button"
-                  className="word-font-color-picker__swatch"
-                  data-word-color-swatch={normalized}
-                  aria-label={`${labels.color} ${normalized}`}
-                  aria-pressed={selected}
-                  title={normalized}
-                  style={{ backgroundColor: normalized }}
-                  onClick={() => onApply(normalized)}
-                >
-                  {selected && (
-                    <span
-                      className="word-font-color-picker__check"
-                      style={{ color: isLightSwatch(normalized) ? '#1f2937' : '#ffffff' }}
-                      aria-hidden="true"
+            {EXCEL_COLOR_PALETTE.map((row, rowIndex) => (
+              <div key={rowIndex} role="row" className="word-font-color-picker__row">
+                {row.map((color, columnIndex) => {
+                  const normalized = normalizeWordColor(color)
+                  const selected = normalized === selectedColor
+                  const isActiveCell = rowIndex === activeCell.row && columnIndex === activeCell.col
+                  return (
+                    <button
+                      ref={(node) => { cellRefs.current[`${rowIndex}-${columnIndex}`] = node }}
+                      key={`${rowIndex}-${columnIndex}-${color}`}
+                      type="button"
+                      role="gridcell"
+                      tabIndex={isActiveCell ? 0 : -1}
+                      className="word-font-color-picker__swatch"
+                      data-row={rowIndex}
+                      data-col={columnIndex}
+                      data-word-color-swatch={normalized}
+                      aria-label={`${labels.color} ${normalized}`}
+                      aria-selected={selected}
+                      title={normalized}
+                      style={{ backgroundColor: normalized }}
+                      onFocus={() => setActiveCell({ row: rowIndex, col: columnIndex })}
+                      onClick={() => onApply(normalized)}
+                      onKeyDown={(event) => handleSwatchKeyDown(event, rowIndex, columnIndex)}
                     >
-                      ✓
-                    </span>
-                  )}
-                </button>
-              )
-            }))}
+                      {selected && (
+                        <span
+                          className="word-font-color-picker__check"
+                          style={{ color: isLightSwatch(normalized) ? '#1f2937' : '#ffffff' }}
+                          aria-hidden="true"
+                        >
+                          ✓
+                        </span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            ))}
           </div>
           <div className="word-font-color-picker__actions">
             <button
@@ -191,6 +319,7 @@ export function WordFontColorPicker({
           </div>
           <ExcelCircularColorPicker
             initialColor={selectedColor}
+            language={language}
             onConfirm={onApply}
             onReset={onReset}
             onClose={onClose}
