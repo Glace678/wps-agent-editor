@@ -639,7 +639,6 @@ fn attachment_signature_changes_when_file_size_or_mtime_changes() {
         &attachments,
         &resolved_paths,
         &display_names,
-        8192,
         &[(100, 1_000_000)],
     );
     let size_changed = attachment_signature(
@@ -647,7 +646,6 @@ fn attachment_signature_changes_when_file_size_or_mtime_changes() {
         &attachments,
         &resolved_paths,
         &display_names,
-        8192,
         &[(101, 1_000_000)],
     );
     let mtime_changed = attachment_signature(
@@ -655,7 +653,6 @@ fn attachment_signature_changes_when_file_size_or_mtime_changes() {
         &attachments,
         &resolved_paths,
         &display_names,
-        8192,
         &[(100, 2_000_000)],
     );
     assert_ne!(initial, size_changed);
