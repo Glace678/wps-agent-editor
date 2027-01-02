@@ -29,18 +29,23 @@ function isWindowsLikePath(normalizedPath: string): boolean {
   return /^[a-z]:(?:\/|$)/i.test(normalizedPath) || normalizedPath.startsWith('//')
 }
 
-function canonicalPathKey(normalizedPath: string): string {
-  return isWindowsLikePath(normalizedPath) ? normalizedPath.toLowerCase() : normalizedPath
+function toComparisonKey(value: string, windowsLike: boolean): string {
+  return windowsLike ? value.toLowerCase() : value
 }
 
-function extractParentSegments(rawPath: string): string[] {
-  const normalized = normalizePathForTab(rawPath)
-  if (!normalized) return []
-  const segments = normalized.split('/').filter(Boolean)
+function extractParentSegments(normalizedPath: string): string[] {
+  if (!normalizedPath) return []
+  const segments = normalizedPath.split('/').filter(Boolean)
   if (segments.length <= 1) {
-    return normalized.startsWith('/') && segments.length === 1 ? ['/'] : []
+    return normalizedPath.startsWith('/') && segments.length === 1 ? ['/'] : []
   }
   return segments.slice(0, -1)
+}
+
+function compactParentSlice(slice: string[]): string {
+  return slice.length > 2
+    ? `${slice[0]}/…/${slice[slice.length - 1]}`
+    : slice.join('/')
 }
 
 function truncateDisambiguation(label: string, maxLength: number): string {
@@ -101,12 +106,10 @@ export function computeTabDisambiguations<T extends DocumentTabDisambiguationIte
 
     const entries = group.map((tab) => {
       const normalized = tab.path ? normalizePathForTab(tab.path) : ''
-      const parentSegments = tab.path ? extractParentSegments(tab.path) : []
+      const parentSegments = extractParentSegments(normalized)
       const windowsLike = isWindowsLikePath(normalized)
-      const canonicalPath = normalized ? canonicalPathKey(normalized) : ''
-      const canonicalParent = parentSegments.length > 0
-        ? (windowsLike ? parentSegments.join('/').toLowerCase() : parentSegments.join('/'))
-        : ''
+      const canonicalPath = toComparisonKey(normalized, windowsLike)
+      const canonicalParent = toComparisonKey(parentSegments.join('/'), windowsLike)
       return {
         tab,
         parentSegments,
@@ -125,14 +128,15 @@ export function computeTabDisambiguations<T extends DocumentTabDisambiguationIte
 
       let chosenDepth = segs.length
       for (let depth = 1; depth <= segs.length; depth++) {
-        const candidateRaw = segs.slice(-depth).join('/')
-        const candidateKey = entry.windowsLike ? candidateRaw.toLowerCase() : candidateRaw
+        const candidateKey = toComparisonKey(segs.slice(-depth).join('/'), entry.windowsLike)
         let collides = false
         for (const other of entries) {
           if (other.canonicalParent === entry.canonicalParent) continue
           if (other.parentSegments.length === 0) continue
-          const otherRaw = other.parentSegments.slice(-depth).join('/')
-          const otherKey = other.windowsLike ? otherRaw.toLowerCase() : otherRaw
+          const otherKey = toComparisonKey(
+            other.parentSegments.slice(-depth).join('/'),
+            other.windowsLike,
+          )
           if (otherKey === candidateKey) {
             collides = true
             break
@@ -153,17 +157,17 @@ export function computeTabDisambiguations<T extends DocumentTabDisambiguationIte
 
       let label = slice.join('/')
       if (slice.length > 2) {
-        const compacted = `${slice[0]}/…/${slice[slice.length - 1]}`
-        const compactedKey = entry.windowsLike ? compacted.toLowerCase() : compacted
+        const compacted = compactParentSlice(slice)
+        const compactedKey = toComparisonKey(compacted, entry.windowsLike)
         let compactCollides = false
         for (let j = 0; j < entries.length; j++) {
           if (entries[j].canonicalParent === entry.canonicalParent) continue
           const otherSlice = rawSlices[j]
           if (!otherSlice || otherSlice.length === 0) continue
-          const otherCandidate = otherSlice.length > 2
-            ? `${otherSlice[0]}/…/${otherSlice[otherSlice.length - 1]}`
-            : otherSlice.join('/')
-          const otherKey = entries[j].windowsLike ? otherCandidate.toLowerCase() : otherCandidate
+          const otherKey = toComparisonKey(
+            compactParentSlice(otherSlice),
+            entries[j].windowsLike,
+          )
           if (otherKey === compactedKey) {
             compactCollides = true
             break
