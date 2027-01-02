@@ -100,6 +100,9 @@ pub(super) fn parse_openai_events(
         }
         validate_response_text(&text)?;
     }
+    if !saw_done && finish_reason.is_none() {
+        return Err(truncated_sse_stream_error("OpenAI-compatible"));
+    }
     if text.is_empty() {
         let message = if finish_reason.as_deref() == Some("length") && !reasoning.is_empty() {
             "Model exhausted its output token limit while reasoning and produced no final answer; try lowering reasoning effort or budget"
@@ -110,9 +113,6 @@ pub(super) fn parse_openai_events(
             crate::error::codes::INVALID_PROVIDER_RESPONSE,
             message,
         ));
-    }
-    if !saw_done && finish_reason.is_none() {
-        return Err(truncated_sse_stream_error("OpenAI-compatible"));
     }
     Ok((text, (!reasoning.is_empty()).then_some(reasoning), usage))
 }
@@ -266,15 +266,15 @@ pub(super) fn parse_anthropic_events(
         }
         validate_response_text(&text)?;
     }
+    if !saw_message_stop && stop_reason.is_none() {
+        return Err(truncated_sse_stream_error("Anthropic"));
+    }
     if text.is_empty() {
         return Err(anthropic_empty_response_error(
             stop_reason.as_deref(),
             saw_thinking,
             true,
         ));
-    }
-    if !saw_message_stop && stop_reason.is_none() {
-        return Err(truncated_sse_stream_error("Anthropic"));
     }
     usage.refresh_hit_rate();
     Ok((text, usage))
@@ -316,6 +316,9 @@ pub(super) fn parse_google_events(
         }
         validate_response_text(&text)?;
     }
+    if finish_reason.is_none() && block_reason.is_none() {
+        return Err(truncated_sse_stream_error("Google"));
+    }
     if text.is_empty() {
         let saw_thought = saw_thought_parts || usage.reasoning_tokens > 0;
         return Err(google_empty_response_error(
@@ -324,9 +327,6 @@ pub(super) fn parse_google_events(
             saw_thought,
             true,
         ));
-    }
-    if finish_reason.is_none() {
-        return Err(truncated_sse_stream_error("Google"));
     }
     Ok((text, usage))
 }
@@ -900,5 +900,99 @@ mod tests {
         let (text, _) =
             parse_google_events(events).expect("Google stream with finishReason should succeed");
         assert_eq!(text, "google ok");
+    }
+
+    #[tokio::test]
+    async fn openai_truncated_sse_before_text_with_reasoning_only_returns_retryable_error() {
+        let (events, saw_done) = fetch_sse_events(concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking step 1\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\" thinking step 2\"}}]}\n\n",
+        ))
+        .await;
+        assert!(!saw_done);
+
+        let err = parse_openai_events(events, saw_done)
+            .expect_err("truncated OpenAI SSE stream before text must fail");
+        assert_eq!(err.code, crate::error::codes::PROVIDER_ERROR);
+        assert!(err.retryable, "truncated stream error must be retryable");
+        assert!(err.message.contains("unexpectedly before completion"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_truncated_sse_before_text_with_thinking_only_returns_retryable_error() {
+        let (events, _) = fetch_sse_events(concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"working...\"}}\n\n",
+        ))
+        .await;
+
+        let err = parse_anthropic_events(events)
+            .expect_err("truncated Anthropic SSE stream before text must fail");
+        assert_eq!(err.code, crate::error::codes::PROVIDER_ERROR);
+        assert!(err.retryable, "truncated stream error must be retryable");
+        assert!(err.message.contains("unexpectedly before completion"));
+    }
+
+    #[tokio::test]
+    async fn google_truncated_sse_before_text_with_thought_only_returns_retryable_error() {
+        let (events, _) = fetch_sse_events(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"internal reasoning\"}]}}]}\n\n",
+        )
+        .await;
+
+        let err = parse_google_events(events)
+            .expect_err("truncated Google SSE stream before text must fail");
+        assert_eq!(err.code, crate::error::codes::PROVIDER_ERROR);
+        assert!(err.retryable, "truncated stream error must be retryable");
+        assert!(err.message.contains("unexpectedly before completion"));
+    }
+
+    #[tokio::test]
+    async fn terminated_or_blocked_empty_sse_streams_remain_non_retryable() {
+        // Negative control 1: Google promptFeedback.blockReason: "SAFETY" without finishReason.
+        let (events, _) =
+            fetch_sse_events("data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n").await;
+        let err =
+            parse_google_events(events).expect_err("Google SAFETY block without text must fail");
+        assert_eq!(err.code, crate::error::codes::INVALID_PROVIDER_RESPONSE);
+        assert!(!err.retryable, "SAFETY block must not be retryable");
+        assert!(err.message.contains("blockReason: SAFETY"));
+
+        // Negative control 2: OpenAI finish_reason: "length" after reasoning with no assistant text.
+        let (events, saw_done) = fetch_sse_events(concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"deep thought\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ))
+        .await;
+        assert!(saw_done);
+        let err = parse_openai_events(events, saw_done)
+            .expect_err("OpenAI length exhaustion without text must fail");
+        assert_eq!(err.code, crate::error::codes::INVALID_PROVIDER_RESPONSE);
+        assert!(!err.retryable, "length exhaustion must not be retryable");
+        assert!(err.message.contains("output token limit while reasoning"));
+
+        // Negative control 3: Anthropic stop_reason: "max_tokens" after thinking with no assistant text.
+        let (events, _) = fetch_sse_events(concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"still thinking\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ))
+        .await;
+        let err = parse_anthropic_events(events)
+            .expect_err("Anthropic max_tokens exhaustion without text must fail");
+        assert_eq!(err.code, crate::error::codes::INVALID_PROVIDER_RESPONSE);
+        assert!(
+            !err.retryable,
+            "max_tokens exhaustion must not be retryable"
+        );
+        assert!(err.message.contains("stop_reason: max_tokens"));
     }
 }

@@ -1704,24 +1704,37 @@ fn parse_anthropic_events_reports_stop_reasons_and_thinking_without_leaking_thou
     assert_eq!(other_reason.code, codes::INVALID_PROVIDER_RESPONSE);
     assert!(other_reason.message.contains("stop_reason: end_turn"));
 
-    let thinking_only = parse_anthropic_events(vec![(
-        "content_block_delta".to_owned(),
-        json!({
-            "type": "content_block_delta",
-            "delta": { "type": "thinking_delta", "thinking": secret }
-        }),
-    )])
+    let thinking_only = parse_anthropic_events(vec![
+        (
+            "content_block_delta".to_owned(),
+            json!({
+                "type": "content_block_delta",
+                "delta": { "type": "thinking_delta", "thinking": secret }
+            }),
+        ),
+        ("message_stop".to_owned(), json!({ "type": "message_stop" })),
+    ])
     .unwrap_err();
     assert_eq!(thinking_only.code, codes::INVALID_PROVIDER_RESPONSE);
+    assert!(!thinking_only.retryable);
     assert!(thinking_only.message.contains("thinking"));
     assert!(!thinking_only.message.contains(secret));
 
-    let missing_reason = parse_anthropic_events(vec![]).unwrap_err();
+    let missing_reason = parse_anthropic_events(vec![(
+        "message_stop".to_owned(),
+        json!({ "type": "message_stop" }),
+    )])
+    .unwrap_err();
     assert_eq!(missing_reason.code, codes::INVALID_PROVIDER_RESPONSE);
+    assert!(!missing_reason.retryable);
     assert_eq!(
         missing_reason.message,
         "Anthropic SSE response did not contain assistant text"
     );
+
+    let truncated_empty = parse_anthropic_events(vec![]).unwrap_err();
+    assert_eq!(truncated_empty.code, codes::PROVIDER_ERROR);
+    assert!(truncated_empty.retryable);
 }
 
 #[test]
@@ -1806,11 +1819,8 @@ fn parse_google_events_reports_finish_reasons_block_reasons_and_thoughts() {
     assert!(!thought_only.message.contains(secret));
 
     let missing_reason = parse_google_events(vec![]).unwrap_err();
-    assert_eq!(missing_reason.code, codes::INVALID_PROVIDER_RESPONSE);
-    assert_eq!(
-        missing_reason.message,
-        "Google SSE response did not contain assistant text"
-    );
+    assert_eq!(missing_reason.code, codes::PROVIDER_ERROR);
+    assert!(missing_reason.retryable);
 }
 
 #[tokio::test]
