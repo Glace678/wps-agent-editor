@@ -937,7 +937,7 @@ test('exposes WAI-ARIA tablist/tab/tabpanel semantics without nested buttons and
   h.unmount()
 })
 
-test('supports ArrowLeft/ArrowRight/Home/End/Enter/Space tab navigation without xterm stealing focus and hands off focus on keyboard close', async () => {
+test('supports ArrowLeft, ArrowRight, Home, End, Enter, and Space tab navigation without xterm stealing focus and hands off focus on keyboard close', async () => {
   const h = createLifecycleHarness()
   await h.mount(true)
   await h.flushAnimationFrames()
