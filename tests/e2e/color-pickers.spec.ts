@@ -1,8 +1,10 @@
 import { expect, test, type Page } from './support/browser-acceptance'
 import path from 'node:path'
 import ExcelJS from 'exceljs'
+import JSZip from 'jszip'
 import { createMinimalPagedDocx } from './support/minimal-docx'
 import { selfValidateMockPayloads, validateMockResponses } from './support/mock-payloads'
+import { e2eTestTimeout } from './support/timeouts'
 
 function sourceUrl(relativePath: string): string {
   return `/@fs/${path.resolve(relativePath).replaceAll('\\', '/')}`
@@ -432,4 +434,400 @@ test('Word color picker works inside the editor', async ({ page }, testInfo) => 
   expect(contractErrors, `mock payload contract violations:\n${contractErrors.join('\n')}`).toEqual([])
 
   expect(errors).toEqual([])
+})
+
+async function buildHighlightShadingDocx(bodyParagraphsXml: string): Promise<Uint8Array> {
+  const zip = new JSZip()
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>${bodyParagraphsXml}
+        <w:sectPr>
+          <w:pgSz w:w="12240" w:h="15840"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
+async function installStatefulWordMock(page: Page, initialDocxBytes: Uint8Array): Promise<void> {
+  await page.addInitScript((initialBytes: number[]) => {
+    const win = window as unknown as {
+      __WAE_CURRENT_DOCX__?: number[]
+      __WAE_SAVE_COUNT__?: number
+      __WAE_LAST_SAVED_DOCX__?: number[] | null
+      __TAURI_INTERNALS__?: unknown
+      __TAURI_EVENT_PLUGIN_INTERNALS__?: unknown
+    }
+    const stored = sessionStorage.getItem('__WAE_MOCK_DOCX_B64__')
+    if (stored) {
+      const bin = atob(stored)
+      const arr = new Array<number>(bin.length)
+      for (let i = 0; i < bin.length; i += 1) {
+        arr[i] = bin.charCodeAt(i)
+      }
+      win.__WAE_CURRENT_DOCX__ = arr
+    } else {
+      win.__WAE_CURRENT_DOCX__ = initialBytes
+    }
+    win.__WAE_SAVE_COUNT__ = 0
+    win.__WAE_LAST_SAVED_DOCX__ = null
+
+    const encodeWae1 = (metadata: unknown, payload: Uint8Array) => {
+      const meta = new TextEncoder().encode(JSON.stringify(metadata))
+      const out = new Uint8Array(8 + meta.length + payload.length)
+      out.set([0x57, 0x41, 0x45, 0x31], 0)
+      new DataView(out.buffer).setUint32(4, meta.length, true)
+      out.set(meta, 8)
+      out.set(payload, 8 + meta.length)
+      return out
+    }
+    const bytesToBase64 = (bytes: number[]) => {
+      let binary = ''
+      for (let i = 0; i < bytes.length; i += 1) {
+        binary += String.fromCharCode(bytes[i])
+      }
+      return btoa(binary)
+    }
+
+    const invoke = async (command: string, args?: unknown): Promise<unknown> => {
+      if (command === 'plugin:event|listen') {
+        return 1
+      }
+      if (command === 'plugin:event|unlisten') {
+        return null
+      }
+      if (command === 'files_get_home') {
+        return { path: '/mock/home', grantId: 'home-grant' }
+      }
+      if (command === 'files_session_load') {
+        return {
+          mainDirectory: null,
+          currentDirectory: null,
+          recentDirectories: [],
+          openFiles: [{ path: '/mock/highlight-roundtrip.docx', grantId: 'word-grant' }],
+          activeFile: '/mock/highlight-roundtrip.docx',
+        }
+      }
+      if (command === 'files_stat') {
+        return {
+          exists: true,
+          size: (win.__WAE_CURRENT_DOCX__ ?? initialBytes).length,
+          modifiedAt: 1_788_825_600_000,
+          createdAt: 1_788_825_600_000,
+          extension: 'docx',
+        }
+      }
+      if (command === 'documents_prepare_word') {
+        const current = win.__WAE_CURRENT_DOCX__ ?? initialBytes
+        return encodeWae1(
+          {
+            convertedFromLegacy: false,
+            converter: null,
+            nativeConversionFailed: false,
+            normalizedLegacyImageCount: 0,
+            normalizedTableCount: 0,
+            removedUnderlineRunCount: 0,
+          },
+          Uint8Array.from(current),
+        )
+      }
+      if (command === 'documents_read_file') {
+        return Uint8Array.from(win.__WAE_CURRENT_DOCX__ ?? initialBytes)
+      }
+      if (command === 'documents_save_binary') {
+        let saved: number[] = []
+        if (args instanceof Uint8Array) {
+          saved = Array.from(args)
+        } else if (args instanceof ArrayBuffer) {
+          saved = Array.from(new Uint8Array(args))
+        } else if (Array.isArray(args)) {
+          saved = args.map(Number)
+        }
+        win.__WAE_CURRENT_DOCX__ = saved
+        win.__WAE_LAST_SAVED_DOCX__ = saved
+        win.__WAE_SAVE_COUNT__ = (win.__WAE_SAVE_COUNT__ ?? 0) + 1
+        sessionStorage.setItem('__WAE_MOCK_DOCX_B64__', bytesToBase64(saved))
+        return null
+      }
+      if (command === 'providers_auth_status') {
+        return {}
+      }
+      if (command === 'agents_conversations_import_codex') {
+        return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+      }
+      if ([
+        'files_list', 'files_search', 'files_get_recent', 'agents_list',
+        'agents_conversations_list', 'providers_list', 'documents_list_fonts',
+        'app_take_startup_files', 'app_take_recovery_notices',
+      ].includes(command)) {
+        return []
+      }
+      return { success: true }
+    }
+    Object.assign(window, {
+      __TAURI_INTERNALS__: { invoke, transformCallback: () => 1, unregisterCallback() {} },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
+    })
+  }, Array.from(initialDocxBytes))
+}
+
+async function saveAndExtractDocumentXml(page: Page): Promise<string> {
+  const prevCount = await page.evaluate(() => (
+    (window as unknown as { __WAE_SAVE_COUNT__?: number }).__WAE_SAVE_COUNT__ ?? 0
+  ))
+  await page.keyboard.press('Control+s')
+  await expect.poll(
+    async () => page.evaluate(() => (
+      (window as unknown as { __WAE_SAVE_COUNT__?: number }).__WAE_SAVE_COUNT__ ?? 0
+    )),
+    { timeout: 15_000, message: 'Expected Ctrl+S to persist DOCX via documents_save_binary' },
+  ).toBeGreaterThan(prevCount)
+
+  const savedBytes = await page.evaluate(() => (
+    (window as unknown as { __WAE_LAST_SAVED_DOCX__: number[] }).__WAE_LAST_SAVED_DOCX__
+  ))
+  const zip = await JSZip.loadAsync(Uint8Array.from(savedBytes))
+  const xml = await zip.file('word/document.xml')?.async('string')
+  expect(xml).toBeTruthy()
+  return xml!
+}
+
+function extractRunsMatching(docXml: string, textNeedle: string): string[] {
+  const matches = docXml.match(/<w:r\b[^>]*>[\s\S]*?<\/w:r>/g) ?? []
+  return matches.filter((runXml) => runXml.includes(textNeedle))
+}
+
+async function clickHighlightMenuOption(page: Page, selector: string): Promise<void> {
+  const trigger = page.locator(".word-editor-panel [data-item='btn-highlight']").first()
+  await expect(trigger).toBeVisible({ timeout: 20_000 })
+  await trigger.click()
+  const option = page.locator(`.toolbar-dropdown-menu ${selector}`).first()
+  await expect(option).toBeVisible({ timeout: 10_000 })
+  await option.click()
+  await expect(page.locator('.toolbar-dropdown-menu')).toBeHidden({ timeout: 10_000 })
+}
+
+test('Word non-standard highlight clears cleanly in same session and after save/reopen (full and partial selection)', async ({ page }, testInfo) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const docxBytes = await buildHighlightShadingDocx(`
+    <w:p><w:r><w:t>ALPHA_SAME_SESSION_LINE</w:t></w:r></w:p>
+    <w:p><w:r><w:t>BETA_FIRST_HALF BETA_SECOND_HALF</w:t></w:r></w:p>
+  `)
+  await installStatefulWordMock(page, docxBytes)
+  await page.setViewportSize({ width: 1440, height: 960 })
+  await page.goto('/?session=word', { waitUntil: 'domcontentloaded' })
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await page.locator('.superdoc-text-run').first().waitFor({ timeout: 30_000 })
+
+  // 1. Same-session apply #E7C302 -> save -> verify <w:shd w:fill="E7C302">
+  const line1Run = page.locator('.superdoc-text-run', { hasText: 'ALPHA_SAME_SESSION_LINE' }).first()
+  await line1Run.click()
+  await page.keyboard.press('Home')
+  await page.keyboard.press('Shift+End')
+  await clickHighlightMenuOption(page, '.sd-option[aria-label="mustard yellow"]')
+
+  let docXml = await saveAndExtractDocumentXml(page)
+  let line1Runs = extractRunsMatching(docXml, 'ALPHA_SAME_SESSION_LINE')
+  expect(line1Runs.length).toBeGreaterThan(0)
+  expect(line1Runs.some((r) => r.includes('<w:shd') && r.includes('w:fill="E7C302"'))).toBe(true)
+
+  // 2. Same-session clear via .none-option -> save -> verify no <w:shd> or <w:highlight>
+  await line1Run.click()
+  await page.keyboard.press('Home')
+  await page.keyboard.press('Shift+End')
+  await clickHighlightMenuOption(page, '.none-option')
+
+  docXml = await saveAndExtractDocumentXml(page)
+  line1Runs = extractRunsMatching(docXml, 'ALPHA_SAME_SESSION_LINE')
+  expect(line1Runs.length).toBeGreaterThan(0)
+  for (const runXml of line1Runs) {
+    expect(runXml).not.toContain('<w:shd')
+    expect(runXml).not.toContain('<w:highlight')
+  }
+
+  // 3. Apply #E7C302 to Line 2 -> save -> reload to reopen saved DOCX
+  const line2Run = page.locator('.superdoc-text-run', { hasText: 'BETA_FIRST_HALF' }).first()
+  await line2Run.click()
+  await page.keyboard.press('Home')
+  await page.keyboard.press('Shift+End')
+  await clickHighlightMenuOption(page, '.sd-option[aria-label="mustard yellow"]')
+
+  docXml = await saveAndExtractDocumentXml(page)
+  const line2BeforeReopen = extractRunsMatching(docXml, 'BETA_FIRST_HALF')
+  expect(line2BeforeReopen.some((r) => r.includes('<w:shd') && r.includes('w:fill="E7C302"'))).toBe(true)
+
+  await page.goto('/?session=word', { waitUntil: 'domcontentloaded' })
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  const reopenedLine2 = page.locator('.superdoc-text-run', { hasText: 'BETA_FIRST_HALF' }).first()
+  await reopenedLine2.waitFor({ timeout: 30_000 })
+
+  // 4. Partial selection clear: select only BETA_FIRST_HALF (15 chars) and click .none-option
+  await reopenedLine2.click()
+  await page.keyboard.press('Home')
+  for (let i = 0; i < 'BETA_FIRST_HALF'.length; i += 1) {
+    await page.keyboard.press('Shift+ArrowRight')
+  }
+  await clickHighlightMenuOption(page, '.none-option')
+
+  docXml = await saveAndExtractDocumentXml(page)
+  const firstHalfRuns = extractRunsMatching(docXml, 'BETA_FIRST_HALF')
+  const secondHalfRuns = extractRunsMatching(docXml, 'BETA_SECOND_HALF')
+  expect(firstHalfRuns.length).toBeGreaterThan(0)
+  expect(secondHalfRuns.length).toBeGreaterThan(0)
+  for (const runXml of firstHalfRuns) {
+    expect(runXml).not.toContain('<w:shd')
+    expect(runXml).not.toContain('<w:highlight')
+  }
+  expect(secondHalfRuns.some((r) => r.includes('<w:shd') && r.includes('w:fill="E7C302"'))).toBe(true)
+
+  // Verify rendered background color is cleared on BETA_FIRST_HALF
+  const firstHalfBg = await page.locator('.superdoc-text-run', { hasText: 'BETA_FIRST_HALF' }).first().evaluate((el) => (
+    getComputedStyle(el).backgroundColor
+  ))
+  expect(['rgba(0, 0, 0, 0)', 'transparent']).toContain(firstHalfBg)
+  await page.locator('.superdoc-page').first().screenshot({ path: testInfo.outputPath('word-highlight-partial-clear.png') })
+
+  // 5. Clear remaining BETA_SECOND_HALF -> save -> verify entire Line 2 has no <w:shd> or <w:highlight>
+  const remainingRun = page.locator('.superdoc-text-run', { hasText: 'BETA_SECOND_HALF' }).first()
+  await remainingRun.click()
+  await page.keyboard.press('Home')
+  await page.keyboard.press('Shift+End')
+  await clickHighlightMenuOption(page, '.none-option')
+
+  docXml = await saveAndExtractDocumentXml(page)
+  for (const needle of ['BETA_FIRST_HALF', 'BETA_SECOND_HALF']) {
+    const runs = extractRunsMatching(docXml, needle)
+    expect(runs.length).toBeGreaterThan(0)
+    for (const runXml of runs) {
+      expect(runXml).not.toContain('<w:shd')
+      expect(runXml).not.toContain('<w:highlight')
+    }
+  }
+  await page.locator('.superdoc-page').first().screenshot({ path: testInfo.outputPath('word-highlight-full-clear.png') })
+})
+
+test('Word reopened non-standard highlight overwrite and patterned/theme shading preservation', async ({ page }, testInfo) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const docxBytes = await buildHighlightShadingDocx(`
+    <w:p>
+      <w:r>
+        <w:rPr><w:shd w:color="auto" w:val="clear" w:fill="E7C302"/></w:rPr>
+        <w:t>OVERWRITE_NONSTD_LINE</w:t>
+      </w:r>
+    </w:p>
+    <w:p>
+      <w:r>
+        <w:rPr><w:shd w:color="auto" w:val="clear" w:fill="E7C302"/></w:rPr>
+        <w:t>OVERWRITE_STD_LINE</w:t>
+      </w:r>
+    </w:p>
+    <w:p>
+      <w:r>
+        <w:rPr><w:shd w:val="pct25" w:color="FF0000" w:fill="E7C302"/></w:rPr>
+        <w:t>PATTERN_SHADING_LINE</w:t>
+      </w:r>
+    </w:p>
+    <w:p>
+      <w:r>
+        <w:rPr><w:shd w:val="clear" w:themeFill="accent1" w:themeFillTint="33"/></w:rPr>
+        <w:t>THEME_SHADING_LINE</w:t>
+      </w:r>
+    </w:p>
+  `)
+  await installStatefulWordMock(page, docxBytes)
+  await page.setViewportSize({ width: 1440, height: 960 })
+  await page.goto('/?session=word', { waitUntil: 'domcontentloaded' })
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await page.locator('.superdoc-text-run').first().waitFor({ timeout: 30_000 })
+
+  // 1. Overwrite E7C302 with another non-standard color (#07834F green)
+  const nonStdRun = page.locator('.superdoc-text-run', { hasText: 'OVERWRITE_NONSTD_LINE' }).first()
+  await nonStdRun.click()
+  await page.keyboard.press('Home')
+  await page.keyboard.press('Shift+End')
+  await clickHighlightMenuOption(page, '.sd-option[aria-label="green"]')
+
+  // 2. Overwrite E7C302 with a 16-standard OOXML keyword color (#FFFFFF white)
+  const stdRun = page.locator('.superdoc-text-run', { hasText: 'OVERWRITE_STD_LINE' }).first()
+  await stdRun.click()
+  await page.keyboard.press('Home')
+  await page.keyboard.press('Shift+End')
+  await clickHighlightMenuOption(page, '.sd-option[aria-label="white"]')
+
+  // 3. Unrelated Bold edit on patterned shading run (do not touch highlight)
+  const patternRun = page.locator('.superdoc-text-run', { hasText: 'PATTERN_SHADING_LINE' }).first()
+  await patternRun.click()
+  await page.keyboard.press('Home')
+  await page.keyboard.press('Shift+End')
+  await page.keyboard.press('Control+b')
+
+  // 4. Unrelated Bold edit on theme shading run (do not touch highlight)
+  const themeRun = page.locator('.superdoc-text-run', { hasText: 'THEME_SHADING_LINE' }).first()
+  await themeRun.click()
+  await page.keyboard.press('Home')
+  await page.keyboard.press('Shift+End')
+  await page.keyboard.press('Control+b')
+
+  const docXml = await saveAndExtractDocumentXml(page)
+
+  // Assert P1: single <w:shd ... w:fill="07834F"/>, no E7C302, no <w:highlight>
+  const p1Runs = extractRunsMatching(docXml, 'OVERWRITE_NONSTD_LINE')
+  expect(p1Runs.length).toBe(1)
+  expect((p1Runs[0].match(/<w:shd\b/g) ?? []).length).toBe(1)
+  expect(p1Runs[0]).toContain('w:fill="07834F"')
+  expect(p1Runs[0]).not.toContain('E7C302')
+  expect(p1Runs[0]).not.toContain('<w:highlight')
+
+  // Assert P2: <w:highlight w:val="white"/>, no <w:shd>, no E7C302
+  const p2Runs = extractRunsMatching(docXml, 'OVERWRITE_STD_LINE')
+  expect(p2Runs.length).toBe(1)
+  expect(p2Runs[0]).toContain('<w:highlight')
+  expect(p2Runs[0]).toContain('w:val="white"')
+  expect(p2Runs[0]).not.toContain('<w:shd')
+  expect(p2Runs[0]).not.toContain('E7C302')
+
+  // Assert P3: patterned shading preserved verbatim + bold applied, no duplicate <w:shd> or <w:highlight>
+  const p3Runs = extractRunsMatching(docXml, 'PATTERN_SHADING_LINE')
+  expect(p3Runs.length).toBe(1)
+  expect(p3Runs[0]).toContain('<w:b')
+  expect((p3Runs[0].match(/<w:shd\b/g) ?? []).length).toBe(1)
+  expect(p3Runs[0]).toContain('w:val="pct25"')
+  expect(p3Runs[0]).toContain('w:color="FF0000"')
+  expect(p3Runs[0]).toContain('w:fill="E7C302"')
+  expect(p3Runs[0]).not.toContain('<w:highlight')
+
+  // Assert P4: theme shading preserved verbatim + bold applied, no duplicate <w:shd> or <w:highlight>
+  const p4Runs = extractRunsMatching(docXml, 'THEME_SHADING_LINE')
+  expect(p4Runs.length).toBe(1)
+  expect(p4Runs[0]).toContain('<w:b')
+  expect((p4Runs[0].match(/<w:shd\b/g) ?? []).length).toBe(1)
+  expect(p4Runs[0]).toContain('w:val="clear"')
+  expect(p4Runs[0]).toContain('w:themeFill="accent1"')
+  expect(p4Runs[0]).toContain('w:themeFillTint="33"')
+  expect(p4Runs[0]).not.toContain('<w:highlight')
+
+  await page.locator('.superdoc-page').first().screenshot({ path: testInfo.outputPath('word-highlight-overwrite-and-shading-preserve.png') })
 })
