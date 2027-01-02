@@ -70,6 +70,7 @@ export const STRUCTURAL_TESTS = [
   'test-collaboration-history-isolation.ts',
   'test-collaboration-stream-batching.ts',
   'test-command-contract-drift.ts',
+  'test-conflict-reload-abort-close.ts',
   'test-ctrl-w-close-tab.mjs',
   'test-debug-console-batching-and-isolation.ts',
   'test-desktop-perf-stats.mjs',

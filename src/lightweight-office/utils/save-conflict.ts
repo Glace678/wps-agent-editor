@@ -9,6 +9,10 @@ export type SaveConflictDecision = 'proceed' | 'reload' | 'save-as'
 
 export type SaveConflictResolution = 'overwrite' | 'save-as' | 'reload' | 'cancel'
 
+export type DocumentSaveOutcome = 'saved' | 'reloaded'
+
+export type DocumentSaveHandler = () => Promise<DocumentSaveOutcome | void>
+
 export interface SaveConflictDialogRequest {
   fileName: string
   filePath: string

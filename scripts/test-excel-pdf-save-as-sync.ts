@@ -206,7 +206,7 @@ async function testPdfSaveAsRuntimeFlows(): Promise<void> {
   const rootEl = dom.window.document.querySelector('#host')!
   const reactRoot = createRoot(rootEl)
 
-  let registeredSave: (() => Promise<void>) | null = null
+  let registeredSave: (() => Promise<unknown>) | null = null
   let saveAsDoc: (() => Promise<void>) | null = null
   let markSavedCalls = 0
 

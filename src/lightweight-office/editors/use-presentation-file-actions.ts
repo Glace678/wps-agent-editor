@@ -9,7 +9,11 @@ import type { PresentationEditOperation, PresentationEditResult } from '@/types/
 import { registerActiveEditorCommands } from '../document-shortcuts'
 import { invalidatePreparedFileCache, readPresentationBuffer, saveFileBuffer } from '../utils/file-io'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
-import { readFileBaselineStat } from '../utils/save-conflict'
+import {
+  readFileBaselineStat,
+  type DocumentSaveHandler,
+  type DocumentSaveOutcome,
+} from '../utils/save-conflict'
 import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 
 interface Actions {
@@ -23,7 +27,7 @@ interface Actions {
   beforeSaveRef?: MutableRefObject<(() => Promise<void>) | null>
   onDirty?: () => void
   onSaveSuccess?: (savedPath?: string) => void
-  onRegisterSave?: (fn: (() => Promise<void>) | null) => void
+  onRegisterSave?: (fn: DocumentSaveHandler | null) => void
   onRegisterSaveAs?: (fn: (() => Promise<void>) | null) => void
 }
 
@@ -110,10 +114,11 @@ export function usePresentationFileActions({
     invalidatePreparedFileCache(path)
   }, [])
 
-  const save = useCallback(async () => {
+  const save = useCallback(async (): Promise<DocumentSaveOutcome> => {
     setEditError('')
     try {
       await beforeSaveRef?.current?.()
+      let reloaded = false
       const savedPath = await file.save(
         selectSaveTarget,
         writeAndInvalidate,
@@ -134,6 +139,7 @@ export function usePresentationFileActions({
             return { bytes: buffer, baselineStat }
           },
           onReloaded: () => {
+            reloaded = true
             contentChanged()
             onSaveSuccess?.()
           },
@@ -146,6 +152,7 @@ export function usePresentationFileActions({
           messageKey: 'errors.cancelled',
         })
       }
+      return reloaded ? 'reloaded' : 'saved'
     } catch (error) {
       const appError = AppError.from(error)
       if (appError.code !== 'cancelled') {

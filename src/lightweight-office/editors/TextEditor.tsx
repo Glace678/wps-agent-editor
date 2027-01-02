@@ -19,6 +19,8 @@ import {
   readFileBaselineStat,
   resolveFileConflictChoice,
   toSaveBaseline,
+  type DocumentSaveHandler,
+  type DocumentSaveOutcome,
   type FileBaselineStat,
 } from '../utils/save-conflict'
 import { registerOpenTabsProvider, selectGuardedSaveAsPath } from '../utils/save-as-guard'
@@ -71,7 +73,7 @@ interface TextEditorProps {
   onDirty: () => void
   onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess: (savedPath?: string) => void
-  onRegisterSave: (fn: (() => Promise<void>) | null) => void
+  onRegisterSave: (fn: DocumentSaveHandler | null) => void
   showTabBar?: boolean
   /** When embedded under the shell tab strip, tab shortcuts operate on outer document tabs. */
   onShellNextTab?: () => void
@@ -569,14 +571,16 @@ export function TextEditor({
       saveAs: boolean,
       options?: { encoding: TextEncoding; lineEnding: LineEnding },
       tabId = activeTabIdRef.current,
-    ): Promise<boolean> => {
-      const runSave = async (): Promise<boolean> => {
+    ): Promise<DocumentSaveOutcome | 'cancelled'> => {
+      const runSave = async (): Promise<DocumentSaveOutcome | 'cancelled'> => {
         const requested = tabsRef.current.find((tab) => tab.id === tabId)
-        if (!requested) return false
+        if (!requested) {
+          return 'cancelled'
+        }
         let target = requested.path
         let needsSaveAs = saveAs || !target
 
-        const reloadTabFromDisk = async (reloadPath: string): Promise<boolean> => {
+        const reloadTabFromDisk = async (reloadPath: string): Promise<DocumentSaveOutcome | 'cancelled'> => {
           invalidatePreparedFileCache(reloadPath)
           const [reloadedStat, buffer] = await Promise.all([
             readFileBaselineStat(reloadPath, (path) => desktopApi.files.stat(path)),
@@ -584,7 +588,7 @@ export function TextEditor({
           ])
           const latestAfterReload = tabsRef.current.find((tab) => tab.id === tabId)
           if (!latestAfterReload || latestAfterReload.path !== requested.path) {
-            return false
+            return 'cancelled'
           }
           const decoded = decodeTextFile(buffer)
           const name = baseName(reloadPath)
@@ -608,7 +612,7 @@ export function TextEditor({
                 }
               : tab))
           }
-          return true
+          return 'reloaded'
         }
 
         if (!needsSaveAs && target) {
@@ -620,7 +624,9 @@ export function TextEditor({
             conflictMessage: t('appShell.externalSaveConflict'),
           })
           const afterCheck = tabsRef.current.find((tab) => tab.id === tabId)
-          if (!afterCheck || afterCheck.path !== requested.path) return false
+          if (!afterCheck || afterCheck.path !== requested.path) {
+            return 'cancelled'
+          }
           if (decision === 'reload') {
             return reloadTabFromDisk(target)
           }
@@ -635,7 +641,9 @@ export function TextEditor({
           target = await selectGuardedSaveAsPath(defaultName, requested.path ?? filePath)
         }
         const current = tabsRef.current.find((tab) => tab.id === tabId)
-        if (!target || !current || current.path !== requested.path) return false
+        if (!target || !current || current.path !== requested.path) {
+          return 'cancelled'
+        }
 
         // The queue serializes disk writes, not typing or tab navigation.
         // Remember only what was actually written, even for background tabs.
@@ -666,7 +674,7 @@ export function TextEditor({
           })
           const afterConflict = tabsRef.current.find((tab) => tab.id === tabId)
           if (!afterConflict || afterConflict.path !== requested.path) {
-            return false
+            return 'cancelled'
           }
           if (choice === 'overwrite') {
             await desktopApi.documents.saveText(target, encodedText, targetEncoding, { forceOverwrite: true })
@@ -678,19 +686,21 @@ export function TextEditor({
             const selected = await selectGuardedSaveAsPath(defaultName, requested.path ?? filePath)
             const latestBeforeSaveAs = tabsRef.current.find((tab) => tab.id === tabId)
             if (!selected || !latestBeforeSaveAs || latestBeforeSaveAs.path !== requested.path) {
-              return false
+              return 'cancelled'
             }
             target = selected
             await desktopApi.documents.saveText(target, encodedText, targetEncoding)
           } else {
-            return false
+            return 'cancelled'
           }
         }
         invalidatePreparedFileCache(target)
         const nextBaseline = await readFileBaselineStat(target, (path) => desktopApi.files.stat(path))
 
         const latest = tabsRef.current.find((tab) => tab.id === tabId)
-        if (!latest || latest.path !== requested.path) return false
+        if (!latest || latest.path !== requested.path) {
+          return 'cancelled'
+        }
         const stillActive = activeTabIdRef.current === tabId
         const dirty = (stillActive ? textRef.current : latest.text) !== value
         const name = baseName(target)
@@ -706,7 +716,9 @@ export function TextEditor({
               baselineStat: nextBaseline,
             }
           : tab))
-        if (!stillActive) return !dirty
+        if (!stillActive) {
+          return dirty ? 'cancelled' : 'saved'
+        }
 
         savedTextRef.current = value
         currentPathRef.current = target
@@ -738,7 +750,7 @@ export function TextEditor({
         }
         // Recent-file bookkeeping is independent of the durable write.
         rememberSavedFile(target)
-        return !dirty
+        return dirty ? 'cancelled' : 'saved'
       }
 
       const result = saveChainRef.current.then(runSave, runSave)
@@ -753,8 +765,10 @@ export function TextEditor({
     // Save by identity without borrowing focus or restoring a stale tab.
     const dirtyTabs = tabsRef.current.filter((tab) => tab.dirty)
     for (const tab of dirtyTabs) {
-      const saved = await saveDocument(false, undefined, tab.id)
-      if (!saved && !tab.path) break
+      const outcome = await saveDocument(false, undefined, tab.id)
+      if (outcome === 'cancelled' && !tab.path) {
+        break
+      }
     }
   }, [commitCurrentTab, saveDocument])
 
@@ -879,9 +893,11 @@ export function TextEditor({
 
   useEffect(() => {
     onRegisterSave(async () => {
-      if (!await saveDocument(false)) {
+      const outcome = await saveDocument(false)
+      if (outcome === 'cancelled') {
         throw new Error(t('errors.cancelled'))
       }
+      return outcome
     })
   }, [onRegisterSave, saveDocument, t])
 
@@ -1129,9 +1145,17 @@ export function TextEditor({
   }, [closeTab, onShellCloseTab, showTabBar])
 
   const handleDialogSave = useCallback(async () => {
-    if (!savePrompt) return
-    const saved = await saveDocument(false, undefined, savePrompt.tab.id)
-    if (!saved) return
+    if (!savePrompt) {
+      return
+    }
+    const outcome = await saveDocument(false, undefined, savePrompt.tab.id)
+    if (outcome === 'reloaded') {
+      setSavePrompt(null)
+      return
+    }
+    if (outcome !== 'saved') {
+      return
+    }
     if (savePrompt.action === 'new-draft') {
       resetToFreshDraft(savePrompt.kind)
     } else {
