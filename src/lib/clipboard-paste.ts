@@ -8,6 +8,14 @@
 // (canvas editors such as Excel, or clipboard permission denied), a transient
 // hint tells the user to press Ctrl+V — the one path that always works.
 
+import {
+  base64ToBytes,
+  desktopApi,
+  isTauriAvailable,
+  type DesktopPlatform,
+  type NativeClipboardPayload,
+} from '@/platform'
+
 type DomPurifyModule = typeof import('dompurify')
 type DomPurifyInstance = DomPurifyModule['default']
 
@@ -54,7 +62,16 @@ const CLIPBOARD_INSERT_HTML_PURIFY_CONFIG = {
 
 let hintTimer: ReturnType<typeof setTimeout> | null = null
 
+export function formatPlatformPasteHint(
+  message: string,
+  platform: DesktopPlatform = desktopApi.app.platform,
+): string {
+  if (platform !== 'darwin') return message
+  return message.replace(/\b(?:Ctrl|Strg)\+V\b/gi, 'Cmd+V')
+}
+
 export function showPasteHint(message: string): void {
+  const formattedMessage = formatPlatformPasteHint(message)
   let host = document.getElementById(HINT_ID)
   if (!host) {
     host = document.createElement('div')
@@ -65,7 +82,7 @@ export function showPasteHint(message: string): void {
     host.setAttribute('aria-live', 'polite')
     document.body.appendChild(host)
   }
-  host.textContent = message
+  host.textContent = formattedMessage
 
   if (hintTimer) clearTimeout(hintTimer)
   hintTimer = setTimeout(() => {
@@ -87,22 +104,75 @@ export type ClipboardTextReadResult =
   | { ok: true; text: string }
   | { ok: false }
 
-export async function readClipboardText(): Promise<ClipboardTextReadResult> {
-  try {
-    const text = await navigator.clipboard.readText()
-    return { ok: true, text }
-  } catch {
-    // Permission denied / unavailable (non-secure context): the native
-    // shortcut is the remaining option.
-    return { ok: false }
-  }
-}
-
-interface ClipboardPayload {
+export interface ClipboardPayload {
   html: string | null
   text: string | null
   images: File[]
   hasAnyContent: boolean
+}
+
+type NativeClipboardReader = () => Promise<NativeClipboardPayload | null>
+
+let nativeClipboardReaderOverride: NativeClipboardReader | null = null
+
+export function __setNativeClipboardReaderForTests(
+  reader: NativeClipboardReader | null,
+): void {
+  nativeClipboardReaderOverride = reader
+}
+
+export async function readNativeClipboardPayload(): Promise<ClipboardPayload | null> {
+  const reader: NativeClipboardReader | null = nativeClipboardReaderOverride
+    ?? (isTauriAvailable() ? () => desktopApi.app.readClipboard() : null)
+  if (!reader) return null
+
+  try {
+    const raw = await reader()
+    if (!raw) return null
+    const html = typeof raw.html === 'string' && raw.html.length > 0 ? raw.html : null
+    const text = typeof raw.text === 'string' && raw.text.length > 0 ? raw.text : null
+    const images: File[] = []
+    if (typeof raw.imagePngBase64 === 'string' && raw.imagePngBase64.length > 0 && typeof File !== 'undefined') {
+      try {
+        const bytes = base64ToBytes(raw.imagePngBase64)
+        if (bytes.byteLength > 0) {
+          const copy = new Uint8Array(bytes.byteLength)
+          copy.set(bytes)
+          images.push(new File([copy], 'pasted-image-1.png', { type: 'image/png' }))
+        }
+      } catch {
+        // Ignore malformed image base64 while preserving any text/HTML fields.
+      }
+    }
+    return {
+      html,
+      text,
+      images,
+      hasAnyContent: Boolean(html || text || images.length > 0),
+    }
+  } catch {
+    return null
+  }
+}
+
+export async function readClipboardText(): Promise<ClipboardTextReadResult> {
+  const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
+  if (clipboard && typeof clipboard.readText === 'function') {
+    try {
+      const text = await clipboard.readText()
+      return { ok: true, text }
+    } catch {
+      // Fall through to native desktop clipboard fallback when WebView rejects
+      // navigator.clipboard (e.g. macOS WKWebView via native menu accelerator).
+    }
+  }
+
+  const native = await readNativeClipboardPayload()
+  if (native) {
+    return { ok: true, text: native.text ?? '' }
+  }
+
+  return { ok: false }
 }
 
 function imageExtensionForMime(mimeType: string): string {
@@ -173,11 +243,11 @@ async function readClipboardPayload(): Promise<ClipboardPayload | null> {
         hasAnyContent: text.length > 0,
       }
     } catch {
-      return null
+      // Fall through to native desktop clipboard fallback.
     }
   }
 
-  return null
+  return readNativeClipboardPayload()
 }
 
 function resolveEditableTarget(targetOverride?: Element | null): Element | null {
@@ -214,6 +284,40 @@ function dispatchSyntheticPaste(target: Element, payload: ClipboardPayload): boo
     })
     const notCanceled = target.dispatchEvent(event)
     return !notCanceled || event.defaultPrevented
+  } catch {
+    return false
+  }
+}
+
+function insertTextIntoPlainInput(
+  target: HTMLInputElement | HTMLTextAreaElement,
+  text: string,
+): boolean {
+  if (target.disabled || target.readOnly) return false
+  try {
+    const current = target.value
+    const start = target.selectionStart ?? current.length
+    const end = target.selectionEnd ?? start
+    const nextValue = `${current.slice(0, start)}${text}${current.slice(end)}`
+    const proto = target instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : HTMLInputElement.prototype
+    const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set
+    if (nativeSetter) {
+      nativeSetter.call(target, nextValue)
+    } else {
+      target.value = nextValue
+    }
+    const caret = start + text.length
+    if (typeof target.setSelectionRange === 'function') {
+      try {
+        target.setSelectionRange(caret, caret)
+      } catch {
+        // Input types like email/number do not support setSelectionRange.
+      }
+    }
+    target.dispatchEvent(new Event('input', { bubbles: true }))
+    return true
   } catch {
     return false
   }
@@ -265,6 +369,9 @@ export async function performClipboardPaste(
         }
       } else if ((isPlainTextInput || isPlainPdfAnnotation) && payload.text) {
         if (document.execCommand('insertText', false, payload.text)) {
+          return
+        }
+        if (isPlainTextInput && insertTextIntoPlainInput(target, payload.text)) {
           return
         }
       }

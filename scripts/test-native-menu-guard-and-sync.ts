@@ -221,6 +221,12 @@ test('App.tsx and AgentSidebar.tsx guard all non-lifecycle native menu listeners
   assert.match(sidebarSrc, /shouldIgnoreNativeMenuAction/)
   assert.match(sidebarSrc, /openNewAgent\s*=\s*\(\)\s*=>\s*\{\s*if\s*\(\s*shouldIgnoreNativeMenuAction\(\)\s*\)\s*return/)
   assert.match(sidebarSrc, /runMultiAgent\s*=\s*\(\)\s*=>\s*\{\s*if\s*\(\s*shouldIgnoreNativeMenuAction\(\)\s*\)\s*return/)
+  assert.match(appSrc, /runModalEditableEditMenuAction/)
+  assert.match(appSrc, /desktopApi\.app\.platform === 'darwin'\s*\?\s*t\('errors\.clipboard-unavailable'\)/)
+
+  const rustAppSrc = fs.readFileSync(path.join(rootDir, 'src-tauri/src/commands/app.rs'), 'utf8')
+  assert.match(rustAppSrc, /const MACOS_EDIT_MENU_ITEMS:\s*&\[NativeMenuItemSpec\]/)
+  assert.match(rustAppSrc, /MacosTopLevelSubmenu::Edit\s*=>\s*\{[\s\S]*?for &spec in MACOS_EDIT_MENU_ITEMS/)
 })
 
 if (!process.exitCode) {

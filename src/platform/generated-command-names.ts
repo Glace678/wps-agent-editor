@@ -23,6 +23,7 @@ export const REGISTERED_DESKTOP_COMMANDS = [
   'app_quit_ack',
   'app_quit_cancelled',
   'app_quit_confirmed',
+  'app_read_clipboard',
   'app_reload_confirmed',
   'app_startup_healthy',
   'app_take_recovery_notices',

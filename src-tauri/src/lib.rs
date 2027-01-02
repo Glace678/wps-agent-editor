@@ -309,6 +309,7 @@ pub fn run() {
             commands::app::app_i18n_set_language,
             commands::app::app_menu_perform,
             commands::app::sync_native_menu_accelerators,
+            commands::app::app_read_clipboard,
             commands::app::app_take_startup_files,
             commands::app::app_take_recovery_notices,
             commands::app::app_update_check,

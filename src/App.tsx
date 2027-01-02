@@ -32,12 +32,15 @@ import {
   type OfficeActionId,
 } from '@/lib/office-shortcuts'
 import { invokeDocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
-import { isEditable, performClipboardPaste } from '@/lib/clipboard-paste'
+import { formatPlatformPasteHint, isEditable, performClipboardPaste } from '@/lib/clipboard-paste'
+import { isDocumentImeComposing } from '@/lib/ime'
+import { hasActiveModalDialog } from '@/lib/office-shortcuts/useGlobalOfficeShortcutListener'
 import { hasActiveNonEditableDocumentOwner } from '@/lightweight-office/document-shortcuts'
 import { AGENT_COLLABORATION_ENABLED } from '@/lib/agent-collaboration'
 import {
   APP_MENU_NEW_AGENT_EVENT,
   APP_MENU_RUN_MULTI_AGENT_EVENT,
+  isShortcutRecorderFocused,
   shouldIgnoreNativeMenuAction,
 } from '@/lib/app-menu-events'
 import type { RecoveryNotice } from '@/types/desktop-api'
@@ -108,6 +111,59 @@ export function restoreFocusedEditable(): HTMLElement | null {
   return null
 }
 
+function resolveActiveModalEditable(): HTMLElement | null {
+  const active = document.activeElement
+  if (
+    active instanceof HTMLElement
+    && !isMenuFocusTarget(active)
+    && isEditable(active)
+    && Boolean(active.closest('[role="dialog"][aria-modal="true"]'))
+  ) {
+    setLastFocusedEditable(active)
+    return active
+  }
+  const remembered = readLastFocusedEditable()
+  if (
+    remembered
+    && remembered.isConnected
+    && isEditable(remembered)
+    && Boolean(remembered.closest('[role="dialog"][aria-modal="true"]'))
+  ) {
+    try {
+      remembered.focus({ preventScroll: true })
+    } catch {
+      remembered.focus()
+    }
+    return remembered
+  }
+  return null
+}
+
+/**
+ * Handles native Edit menu actions when an active modal dialog (e.g. Settings)
+ * owns focus inside an editable control, without routing the action to any
+ * background document editor.
+ */
+export function runModalEditableEditMenuAction(
+  action: EditMenuAction,
+  fallbackCommand: string,
+  pasteHint?: string,
+): boolean {
+  if (!hasActiveModalDialog()) return false
+  if (isShortcutRecorderFocused() || isDocumentImeComposing()) return false
+  const modalTarget = resolveActiveModalEditable()
+  if (!modalTarget) return false
+  if (action === 'paste') {
+    void performClipboardPaste(
+      pasteHint ?? formatPlatformPasteHint('Press Ctrl+V to paste'),
+      modalTarget,
+    )
+    return true
+  }
+  document.execCommand(fallbackCommand)
+  return true
+}
+
 export function runEditMenuAction(
   action: EditMenuAction,
   fallbackCommand: string,
@@ -120,7 +176,10 @@ export function runEditMenuAction(
     if (action === 'paste') {
       // execCommand('paste') is rejected by Chromium: read the clipboard and
       // insert ourselves, or hint the user to press Ctrl+V.
-      void performClipboardPaste(pasteHint ?? 'Press Ctrl+V to paste', restoredTarget)
+      void performClipboardPaste(
+        pasteHint ?? formatPlatformPasteHint('Press Ctrl+V to paste'),
+        restoredTarget,
+      )
       return
     }
     if (action === 'selectAll' && !restoredTarget && hasActiveNonEditableDocumentOwner()) {
@@ -508,27 +567,40 @@ export default function App() {
       }
     })
 
+    const resolveMenuPasteHint = (): string => (
+      desktopApi.app.platform === 'darwin'
+        ? t('errors.clipboard-unavailable')
+        : formatPlatformPasteHint(t('menu.pasteHint'))
+    )
+
     const disposeUndo = subscribeDesktopEvent('menu:undo', () => {
+      if (runModalEditableEditMenuAction('undo', 'undo')) return
       if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('undo', 'undo')
     })
     const disposeRedo = subscribeDesktopEvent('menu:redo', () => {
+      if (runModalEditableEditMenuAction('redo', 'redo')) return
       if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('redo', 'redo')
     })
     const disposeCut = subscribeDesktopEvent('menu:cut', () => {
+      if (runModalEditableEditMenuAction('cut', 'cut')) return
       if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('cut', 'cut')
     })
     const disposeCopy = subscribeDesktopEvent('menu:copy', () => {
+      if (runModalEditableEditMenuAction('copy', 'copy')) return
       if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('copy', 'copy')
     })
     const disposePaste = subscribeDesktopEvent('menu:paste', () => {
+      const pasteHint = resolveMenuPasteHint()
+      if (runModalEditableEditMenuAction('paste', 'paste', pasteHint)) return
       if (shouldIgnoreNativeMenuAction()) return
-      runEditMenuAction('paste', 'paste', t('menu.pasteHint'))
+      runEditMenuAction('paste', 'paste', pasteHint)
     })
     const disposeSelectAll = subscribeDesktopEvent('menu:select-all', () => {
+      if (runModalEditableEditMenuAction('selectAll', 'selectAll')) return
       if (shouldIgnoreNativeMenuAction()) return
       runEditMenuAction('selectAll', 'selectAll')
     })

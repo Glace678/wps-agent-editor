@@ -348,12 +348,19 @@ export interface TerminalEvent {
   windowLabel: string
 }
 
+export interface NativeClipboardPayload {
+  html: string | null
+  text: string | null
+  imagePngBase64: string | null
+}
+
 export interface AppApi {
   readonly platform: DesktopPlatform
   setLanguage: (language: LanguageCode) => Promise<{ success: true }>
   setTheme: (preference: ThemePreference) => Promise<{ success: true }>
   performMenuAction: (action: AppMenuAction) => Promise<{ success: true }>
   syncNativeMenuAccelerators: (accelerators: Record<string, string | null>) => Promise<{ success: true }>
+  readClipboard: () => Promise<NativeClipboardPayload>
   minimize: () => Promise<void>
   maximize: () => Promise<void>
   newWindow: (filePath?: string) => Promise<void>

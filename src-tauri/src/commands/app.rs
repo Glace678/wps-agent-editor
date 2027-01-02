@@ -1740,6 +1740,44 @@ const MACOS_FILE_MENU_LIFECYCLE_ITEMS: &[NativeMenuItemSpec] = &[NativeMenuItemS
     accelerator: Some("CmdOrCtrl+Shift+W"),
 }];
 
+// Custom edit items (not Cocoa PredefinedMenuItem selectors): native handling
+// must route through `handle_native_menu` -> `route_menu_action` -> `menu:*`
+// so canvas/code/office editors receive their registered edit commands and
+// Select All respects the non-editable canvas guard on macOS too.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_EDIT_MENU_ITEMS: &[NativeMenuItemSpec] = &[
+    NativeMenuItemSpec {
+        id: "undo",
+        label: "Undo",
+        accelerator: Some("CmdOrCtrl+Z"),
+    },
+    NativeMenuItemSpec {
+        id: "redo",
+        label: "Redo",
+        accelerator: Some("CmdOrCtrl+Shift+Z"),
+    },
+    NativeMenuItemSpec {
+        id: "cut",
+        label: "Cut",
+        accelerator: Some("CmdOrCtrl+X"),
+    },
+    NativeMenuItemSpec {
+        id: "copy",
+        label: "Copy",
+        accelerator: Some("CmdOrCtrl+C"),
+    },
+    NativeMenuItemSpec {
+        id: "paste",
+        label: "Paste",
+        accelerator: Some("CmdOrCtrl+V"),
+    },
+    NativeMenuItemSpec {
+        id: "select-all",
+        label: "Select All",
+        accelerator: Some("CmdOrCtrl+A"),
+    },
+];
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MACOS_VIEW_MENU_ITEMS: &[NativeMenuItemSpec] = &[
     NativeMenuItemSpec {
@@ -1843,15 +1881,17 @@ pub(crate) fn build_application_menu(app: &tauri::AppHandle) -> tauri::Result<Me
                 }
                 builder.build()?
             }
-            MacosTopLevelSubmenu::Edit => SubmenuBuilder::new(app, submenu.title())
-                .undo()
-                .redo()
-                .separator()
-                .cut()
-                .copy()
-                .paste()
-                .select_all()
-                .build()?,
+            MacosTopLevelSubmenu::Edit => {
+                let mut builder = SubmenuBuilder::new(app, submenu.title());
+                for &spec in MACOS_EDIT_MENU_ITEMS {
+                    if matches!(spec.id, "cut" | "select-all") {
+                        builder = builder.separator();
+                    }
+                    let item = build_native_menu_item(app, spec)?;
+                    builder = builder.item(&item);
+                }
+                builder.build()?
+            }
             MacosTopLevelSubmenu::View => {
                 let mut builder = SubmenuBuilder::new(app, submenu.title());
                 for &spec in MACOS_VIEW_MENU_ITEMS {
@@ -1880,6 +1920,9 @@ pub(crate) fn build_application_menu(app: &tauri::AppHandle) -> tauri::Result<Me
     menu_builder.build()
 }
 
+// Edit menu items (`undo`..`select-all`) intentionally stay on standard macOS
+// accelerators in phase 1 (avoiding `edit.redo` Ctrl+Y vs `edit.redo.shiftZ`
+// Cmd+Shift+Z conflicts and preserving lifecycle reserved keys).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const SYNCABLE_NATIVE_MENU_IDS: &[&str] = &[
     "open-file",
@@ -2076,6 +2119,116 @@ pub fn sync_native_menu_accelerators(
         let _ = (&accelerators, &app);
     }
     Ok(success())
+}
+
+const MAX_CLIPBOARD_TEXT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_CLIPBOARD_IMAGE_PIXELS: u64 = 25_000_000;
+const MAX_CLIPBOARD_IMAGE_PNG_BYTES: usize = 25 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeClipboardPayload {
+    pub html: Option<String>,
+    pub text: Option<String>,
+    pub image_png_base64: Option<String>,
+}
+
+fn sanitize_clipboard_string(raw: String, max_bytes: usize) -> Option<String> {
+    if raw.is_empty() || raw.len() > max_bytes {
+        return None;
+    }
+    Some(raw)
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn encode_rgba_to_png_base64(width: usize, height: usize, rgba: &[u8]) -> Option<String> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let width_u32 = u32::try_from(width).ok()?;
+    let height_u32 = u32::try_from(height).ok()?;
+    let pixels = u64::from(width_u32).checked_mul(u64::from(height_u32))?;
+    if pixels > MAX_CLIPBOARD_IMAGE_PIXELS {
+        return None;
+    }
+    let expected_bytes = width.checked_mul(height)?.checked_mul(4)?;
+    if rgba.len() != expected_bytes {
+        return None;
+    }
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, width_u32, height_u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(rgba).ok()?;
+    }
+    if png_bytes.is_empty() || png_bytes.len() > MAX_CLIPBOARD_IMAGE_PNG_BYTES {
+        return None;
+    }
+    Some(encode_base64(&png_bytes))
+}
+
+fn read_native_clipboard_blocking() -> AppResult<NativeClipboardPayload> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|error| {
+        AppError::new(
+            crate::error::codes::CLIPBOARD_UNAVAILABLE,
+            error.to_string(),
+        )
+    })?;
+    let html = clipboard
+        .get()
+        .html()
+        .ok()
+        .and_then(|value| sanitize_clipboard_string(value, MAX_CLIPBOARD_TEXT_BYTES));
+    let text = clipboard
+        .get()
+        .text()
+        .ok()
+        .and_then(|value| sanitize_clipboard_string(value, MAX_CLIPBOARD_TEXT_BYTES));
+    let image_png_base64 =
+        if html.is_none() && text.is_none() {
+            clipboard.get().image().ok().and_then(|image| {
+                encode_rgba_to_png_base64(image.width, image.height, &image.bytes)
+            })
+        } else {
+            None
+        };
+    Ok(NativeClipboardPayload {
+        html,
+        text,
+        image_png_base64,
+    })
+}
+
+#[tauri::command]
+pub async fn app_read_clipboard() -> AppResult<NativeClipboardPayload> {
+    tokio::task::spawn_blocking(read_native_clipboard_blocking)
+        .await
+        .map_err(|error| AppError::internal(format!("Clipboard read task failed: {error}")))?
 }
 
 #[cfg(target_os = "macos")]
@@ -3155,6 +3308,60 @@ mod tests {
                 ("zoom-out", Some("CmdOrCtrl+-")),
             ]
         );
+    }
+
+    #[test]
+    fn macos_application_menu_uses_custom_edit_items_routed_to_menu_events() {
+        let expected = vec![
+            ("undo", "Undo", Some("CmdOrCtrl+Z")),
+            ("redo", "Redo", Some("CmdOrCtrl+Shift+Z")),
+            ("cut", "Cut", Some("CmdOrCtrl+X")),
+            ("copy", "Copy", Some("CmdOrCtrl+C")),
+            ("paste", "Paste", Some("CmdOrCtrl+V")),
+            ("select-all", "Select All", Some("CmdOrCtrl+A")),
+        ];
+        let actual: Vec<(&str, &str, Option<&str>)> = MACOS_EDIT_MENU_ITEMS
+            .iter()
+            .map(|spec| (spec.id, spec.label, spec.accelerator))
+            .collect();
+        assert_eq!(actual, expected);
+
+        for spec in MACOS_EDIT_MENU_ITEMS {
+            assert!(
+                spec.accelerator.is_some_and(|acc| !acc.trim().is_empty()),
+                "edit menu item '{}' must have a non-empty accelerator",
+                spec.id
+            );
+            assert_eq!(
+                route_menu_action(spec.id),
+                Some(MenuActionDispatch::EmitMenuEvent(spec.id)),
+                "edit menu item '{}' must route to EmitMenuEvent",
+                spec.id
+            );
+        }
+    }
+
+    #[test]
+    fn native_clipboard_helpers_enforce_bounds_and_encode_png_base64() {
+        assert_eq!(sanitize_clipboard_string(String::new(), 16), None);
+        assert_eq!(
+            sanitize_clipboard_string("hello".to_owned(), 16),
+            Some("hello".to_owned())
+        );
+        assert_eq!(sanitize_clipboard_string("x".repeat(17), 16), None);
+
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+
+        // 1x1 red RGBA pixel encodes cleanly to a PNG base64 payload.
+        let encoded = encode_rgba_to_png_base64(1, 1, &[255, 0, 0, 255])
+            .expect("1x1 RGBA pixel must encode to PNG base64");
+        assert!(encoded.starts_with("iVBORw0KGgo"));
+        // Reject mismatched buffer size or zero dimensions.
+        assert_eq!(encode_rgba_to_png_base64(0, 1, &[]), None);
+        assert_eq!(encode_rgba_to_png_base64(1, 1, &[255, 0, 0]), None);
     }
 
     #[test]

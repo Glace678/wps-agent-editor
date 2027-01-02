@@ -1265,6 +1265,24 @@ const app: AppApi = {
     )
     return { success: true }
   },
+  async readClipboard() {
+    const value = await desktopTransport.invoke<unknown>(DESKTOP_COMMANDS.app.readClipboard)
+    if (!isRecord(value)) {
+      throw new AppError({
+        code: 'invalid-response',
+        message: 'app.readClipboard returned invalid data',
+        details: value,
+      })
+    }
+    return {
+      html: typeof value.html === 'string' && value.html.length > 0 ? value.html : null,
+      text: typeof value.text === 'string' && value.text.length > 0 ? value.text : null,
+      imagePngBase64:
+        typeof value.imagePngBase64 === 'string' && value.imagePngBase64.length > 0
+          ? value.imagePngBase64
+          : null,
+    }
+  },
   minimize: () => appVoid(DESKTOP_COMMANDS.app.minimize),
   maximize: () => appVoid(DESKTOP_COMMANDS.app.maximize),
   newWindow: (filePath) => appVoid(
