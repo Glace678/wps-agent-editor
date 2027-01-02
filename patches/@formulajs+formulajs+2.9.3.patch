@@ -1,3 +1,16 @@
+diff --git a/node_modules/@formulajs/formulajs/lib/information.js b/node_modules/@formulajs/formulajs/lib/information.js
+index 25aa625..c7c7954 100644
+--- a/node_modules/@formulajs/formulajs/lib/information.js
++++ b/node_modules/@formulajs/formulajs/lib/information.js
+@@ -26,7 +26,7 @@ exports.INFO = function() {
+ };
+ 
+ exports.ISBLANK = function(value) {
+-  return value === null;
++  return value === null || value === undefined;
+ };
+ 
+ exports.ISBINARY = function (number) {
 diff --git a/node_modules/@formulajs/formulajs/lib/lookup-reference.js b/node_modules/@formulajs/formulajs/lib/lookup-reference.js
 index ee16c86..ba9a0f8 100644
 --- a/node_modules/@formulajs/formulajs/lib/lookup-reference.js
@@ -156,10 +169,27 @@ index e73e801..86a04e5 100644
    }
  
 diff --git a/node_modules/@formulajs/formulajs/lib/statistical.js b/node_modules/@formulajs/formulajs/lib/statistical.js
-index aa758d8..9694954 100644
+index aa758d8..ad55406 100644
 --- a/node_modules/@formulajs/formulajs/lib/statistical.js
 +++ b/node_modules/@formulajs/formulajs/lib/statistical.js
-@@ -491,21 +491,18 @@ exports.COUNTBLANK = function() {
+@@ -459,7 +459,15 @@ exports.COUNT = function() {
+ 
+ exports.COUNTA = function() {
+   var flatArguments = utils.flatten(arguments);
+-  return flatArguments.length - exports.COUNTBLANK(flatArguments);
++  var count = 0;
++  var element;
++  for (var i = 0; i < flatArguments.length; i++) {
++    element = flatArguments[i];
++    if (element !== undefined && element !== null) {
++      count++;
++    }
++  }
++  return count;
+ };
+ 
+ exports.COUNTIN = function (range, value) {
+@@ -491,21 +499,18 @@ exports.COUNTBLANK = function() {
  
  exports.COUNTIF = function(range, criteria) {
    range = utils.flatten(range);

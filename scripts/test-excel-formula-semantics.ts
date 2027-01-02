@@ -42,9 +42,29 @@ function runParserSemanticsSuite(label: string, Parser: ParserCtor): void {
     [100, 200, 300, 400],
   ]
 
+  // Mixed blank / empty-string / scalar / error column in J1:J8 (col 9, rows 0..7)
+  // and all-blank column in K1:K3 (col 10, rows 0..2).
+  const blankCountaCol: Array<unknown> = [
+    undefined,
+    null,
+    '',
+    0,
+    false,
+    'text',
+    '#N/A',
+    new Error('#DIV/0!'),
+  ]
+  const allBlankCol: Array<unknown> = [undefined, null, undefined]
+
   function readCell(r: number, c: number): unknown {
     if (c >= 5 && c <= 8 && r >= 0 && r <= 1) {
       return hTable[r][c - 5]
+    }
+    if (c === 9 && r >= 0 && r < blankCountaCol.length) {
+      return blankCountaCol[r]
+    }
+    if (c === 10 && r >= 0 && r < allBlankCol.length) {
+      return allBlankCol[r]
     }
     return grid[r]?.[c]
   }
@@ -155,6 +175,29 @@ function runParserSemanticsSuite(label: string, Parser: ParserCtor): void {
   assert.deepEqual(parser.parse('COUNTIF(D2:D8, "a~*b")'), { error: null, result: 1 }, `${label}: COUNTIF escaped ~*`)
   assert.deepEqual(parser.parse('COUNTIF(B2:B8, ">=50")'), { error: null, result: 3 }, `${label}: COUNTIF >=50`)
   assert.deepEqual(parser.parse('COUNTIF(A2:A8, 0)'), { error: null, result: 1 }, `${label}: COUNTIF numeric 0 excludes blanks`)
+
+  // 7. ISBLANK, COUNTA, and COUNTBLANK: empty cell (undefined/null) vs "" vs scalars/errors.
+  assert.deepEqual(parser.parse('ISBLANK(J1)'), { error: null, result: true }, `${label}: ISBLANK(undefined cell)`)
+  assert.deepEqual(parser.parse('ISBLANK(J2)'), { error: null, result: true }, `${label}: ISBLANK(null cell)`)
+  assert.deepEqual(parser.parse('ISBLANK(J3)'), { error: null, result: false }, `${label}: ISBLANK("" cell)`)
+  assert.deepEqual(parser.parse('ISBLANK("")'), { error: null, result: false }, `${label}: ISBLANK("") literal`)
+  assert.deepEqual(parser.parse('ISBLANK(J4)'), { error: null, result: false }, `${label}: ISBLANK(0)`)
+  assert.deepEqual(parser.parse('ISBLANK(J5)'), { error: null, result: false }, `${label}: ISBLANK(FALSE)`)
+  assert.deepEqual(parser.parse('ISBLANK(J6)'), { error: null, result: false }, `${label}: ISBLANK(text)`)
+  assert.deepEqual(parser.parse('ISBLANK(J7)'), { error: null, result: false }, `${label}: ISBLANK(#N/A cell)`)
+  assert.deepEqual(parser.parse('ISBLANK(J8)'), { error: null, result: false }, `${label}: ISBLANK(Error cell)`)
+  assert.deepEqual(parser.parse('ISBLANK(NA())'), { error: null, result: false }, `${label}: ISBLANK(NA())`)
+  assert.deepEqual(parser.parse('IF(ISBLANK(J1), "empty", "filled")'), { error: null, result: 'empty' }, `${label}: IF(ISBLANK(blank))`)
+  assert.deepEqual(parser.parse('IF(ISBLANK(J3), "empty", "filled")'), { error: null, result: 'filled' }, `${label}: IF(ISBLANK(""))`)
+
+  assert.deepEqual(parser.parse('COUNTA(J1:J8)'), { error: null, result: 6 }, `${label}: COUNTA counts "", 0, FALSE, text, errors`)
+  assert.deepEqual(parser.parse('COUNTA(K1:K3)'), { error: null, result: 0 }, `${label}: COUNTA all-blank range`)
+  assert.deepEqual(parser.parse('COUNTA("")'), { error: null, result: 1 }, `${label}: COUNTA("") literal`)
+  assert.deepEqual(parser.parse('COUNTA()'), { error: null, result: 0 }, `${label}: COUNTA() zero args`)
+  assert.deepEqual(parser.parse('COUNTA(J1, J2)'), { error: null, result: 0 }, `${label}: COUNTA(blank, blank)`)
+
+  assert.deepEqual(parser.parse('COUNTBLANK(J1:J8)'), { error: null, result: 3 }, `${label}: COUNTBLANK counts undefined, null, ""`)
+  assert.deepEqual(parser.parse('COUNTBLANK(K1:K3)'), { error: null, result: 3 }, `${label}: COUNTBLANK all-blank range`)
 }
 
 function runCoreExecSuite(): void {
@@ -205,6 +248,60 @@ function runCoreExecSuite(): void {
   }
 }
 
+function runCoreBlankAndCountaSuite(): void {
+  const flowdata: Array<Array<Cell | null>> = [
+    [null, null, null],
+    [{} as Cell, null, null],
+    [{ v: '', m: '' }, null, null],
+    [{ v: '', m: '', f: '=""' }, null, null],
+    [{ v: 0, m: '0', ct: { fa: 'General', t: 'n' } }, null, null],
+    [{ v: false, m: 'FALSE', ct: { fa: 'General', t: 'b' } }, null, null],
+    [{ v: 'hello', m: 'hello', ct: { fa: 'General', t: 'g' } }, null, null],
+    [{ v: '#N/A', m: '#N/A', ct: { fa: 'General', t: 'e' } }, null, null],
+    [{ v: '#DIV/0!', m: '#DIV/0!', ct: { fa: 'General', t: 'e' } }, null, null],
+  ]
+
+  const ctx = {
+    currentSheetId: 'sheet-blank-counta',
+    luckysheetfile: [
+      {
+        id: 'sheet-blank-counta',
+        name: 'BlankCounta',
+        data: flowdata,
+      },
+    ],
+    formulaCache: new FormulaCache(),
+  }
+
+  const cases: Array<{ formula: string; expected: string | number | boolean }> = [
+    { formula: '=ISBLANK(A1)', expected: true },
+    { formula: '=ISBLANK(A2)', expected: true },
+    { formula: '=ISBLANK(A3)', expected: false },
+    { formula: '=ISBLANK(A4)', expected: false },
+    { formula: '=ISBLANK("")', expected: false },
+    { formula: '=ISBLANK(A5)', expected: false },
+    { formula: '=ISBLANK(A6)', expected: false },
+    { formula: '=ISBLANK(A7)', expected: false },
+    { formula: '=ISBLANK(A8)', expected: false },
+    { formula: '=ISBLANK(NA())', expected: false },
+    { formula: '=IF(ISBLANK(A1), "empty", "filled")', expected: 'empty' },
+    { formula: '=IF(ISBLANK(A4), "empty", "filled")', expected: 'filled' },
+    { formula: '=COUNTA(A1:A9)', expected: 7 },
+    { formula: '=COUNTA(B1:B3)', expected: 0 },
+    { formula: '=COUNTA("")', expected: 1 },
+    { formula: '=COUNTA(A1, A2)', expected: 0 },
+    { formula: '=COUNTBLANK(A1:A9)', expected: 4 },
+    { formula: '=COUNTBLANK(B1:B3)', expected: 3 },
+  ]
+
+  for (let row = 0; row < cases.length; row += 1) {
+    const { formula, expected } = cases[row]
+    const [ok, evaluated] = execfunction(ctx as never, formula, row, 2, 'sheet-blank-counta', undefined, false, true)
+    assert.equal(ok, true, `core blank/counta execfunction ok for ${formula}`)
+    assert.equal(evaluated, expected, `core blank/counta execfunction result for ${formula}`)
+  }
+}
+
 async function main(): Promise<void> {
   const cjsMod = require('@fortune-sheet/formula-parser') as { Parser: ParserCtor }
   const esmEntry = pathToFileURL(
@@ -215,6 +312,7 @@ async function main(): Promise<void> {
   runParserSemanticsSuite('cjs', cjsMod.Parser)
   runParserSemanticsSuite('esm', esmMod.Parser)
   runCoreExecSuite()
+  runCoreBlankAndCountaSuite()
   console.log('excel formula semantics regression tests passed')
 }
 
