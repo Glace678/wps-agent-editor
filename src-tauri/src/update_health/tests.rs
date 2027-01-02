@@ -1121,3 +1121,181 @@ fn abort_logged_transitions_to_aborted_and_handles_missing_state_without_panic()
         codes::NOT_FOUND
     );
 }
+
+fn persist_rolled_back_fixture(root: &Path) -> (HealthPaths, HealthState, PathBuf) {
+    let (paths, mut state) = test_state(root, PayloadKind::File);
+    state.stage = HealthStage::RolledBack;
+    state.rollback_reason = Some("startup-health-failed".to_owned());
+    state.rolled_back_at_unix_ms = Some(2);
+    state.authentication_tag = state_authentication_tag(&state, TEST_SECRET).unwrap();
+    let tx_dir = state.backup_path.parent().unwrap().to_path_buf();
+    fs::create_dir_all(&tx_dir).unwrap();
+    fs::write(&state.backup_path, b"old-payload").unwrap();
+    fs::write(&state.guardian_path, b"guardian-payload").unwrap();
+    persist(&paths, &state);
+    (paths, state, tx_dir)
+}
+
+#[test]
+fn record_startup_cleans_rolled_back_transaction_and_backup_on_restored_version() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state, tx_dir) = persist_rolled_back_fixture(root.path());
+
+    startup::record_startup_with(&paths, &state.from_version, |_| false, |_| Ok(())).unwrap();
+
+    assert!(!paths.state.exists());
+    assert!(!paths.secret.exists());
+    assert!(!tx_dir.exists());
+    assert!(!state.guardian_path.exists());
+    assert_eq!(fs::read_dir(&paths.backups).unwrap().count(), 0);
+}
+
+#[test]
+fn record_startup_cleans_rolled_back_transaction_after_manual_upgrade() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state, tx_dir) = persist_rolled_back_fixture(root.path());
+
+    // User manually installed a newer fixed release (2.1.0) after rollback to 2.0.0.
+    startup::record_startup_with(
+        &paths,
+        "2.1.0",
+        |_| false,
+        |_| Err(AppError::denied("install path changed")),
+    )
+    .unwrap();
+
+    assert!(!paths.state.exists());
+    assert!(!paths.secret.exists());
+    assert!(!tx_dir.exists());
+    assert!(!state.guardian_path.exists());
+}
+
+#[test]
+fn record_startup_cleans_rolled_back_transaction_when_install_directory_moved() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state, tx_dir) = persist_rolled_back_fixture(root.path());
+
+    // Restored version matches, but the user moved the app directory so payload verification fails.
+    startup::record_startup_with(
+        &paths,
+        &state.from_version,
+        |_| false,
+        |_| {
+            Err(AppError::denied(
+                "The running executable does not match the update transaction payload",
+            ))
+        },
+    )
+    .unwrap();
+
+    assert!(!paths.state.exists());
+    assert!(!paths.secret.exists());
+    assert!(!tx_dir.exists());
+    assert!(!state.guardian_path.exists());
+}
+
+#[test]
+fn record_startup_preserves_rolled_back_transaction_for_smoke_verification_then_verifies() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state, tx_dir) = persist_rolled_back_fixture(root.path());
+
+    startup::record_startup_with(
+        &paths,
+        &state.from_version,
+        |tx_id| tx_id == state.transaction_id,
+        |_| Ok(()),
+    )
+    .unwrap();
+
+    // Smoke rollback verification expects transaction.json to remain intact for verify_rollback.
+    assert!(paths.state.exists());
+    assert!(tx_dir.exists());
+
+    let expected_from = Version::parse(&state.from_version).unwrap();
+    let expected_to = Version::parse(&state.to_version).unwrap();
+    let verified = startup::verify_rollback_with(
+        &paths,
+        &state.from_version,
+        &state.transaction_id,
+        &expected_from,
+        &expected_to,
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(verified.transaction_id, state.transaction_id);
+    assert_eq!(verified.stage, HealthStage::RolledBack);
+
+    // Subsequent cleanup_terminal_payloads removes backup & guardian payloads.
+    assert!(cleanup_terminal_payloads(&paths.state, &state.transaction_id).unwrap());
+    assert!(!tx_dir.exists());
+    assert!(!state.guardian_path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn record_startup_removes_transaction_state_even_when_backup_deletion_is_denied() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state, tx_dir) = persist_rolled_back_fixture(root.path());
+
+    // Make backups/ read-only so removing backups/<tx_id> fails with PermissionDenied.
+    fs::set_permissions(&paths.backups, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let first_startup =
+        startup::record_startup_with(&paths, &state.from_version, |_| false, |_| Ok(()));
+    let second_startup =
+        startup::record_startup_with(&paths, &state.from_version, |_| false, |_| Ok(()));
+
+    // Restore writable permissions before assertions so TempDir cleanup always succeeds.
+    let _ = fs::set_permissions(&paths.backups, fs::Permissions::from_mode(0o700));
+
+    first_startup.unwrap();
+    second_startup.unwrap();
+    assert!(!paths.state.exists());
+    assert!(!paths.secret.exists());
+    // Backup could not be deleted while backups/ was read-only, yet startup did not loop or fail.
+    assert!(tx_dir.exists());
+}
+
+#[test]
+fn record_startup_does_not_clean_active_rolling_back_or_started_transactions() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, mut state) = test_state(root.path(), PayloadKind::File);
+    let current = current_process_identity().unwrap();
+    let tx_dir = state.backup_path.parent().unwrap().to_path_buf();
+    fs::create_dir_all(&tx_dir).unwrap();
+    fs::write(&state.backup_path, b"old-payload").unwrap();
+    fs::write(&state.guardian_path, b"guardian-payload").unwrap();
+
+    // RollingBack with live guardian identity returns UPDATE_ROLLBACK_IN_PROGRESS and preserves files.
+    state.stage = HealthStage::RollingBack;
+    state.rollback_reason = Some("startup-health-failed".to_owned());
+    state.guardian_pid = Some(current.pid);
+    state.guardian_process_identity = Some(current.clone());
+    state.authentication_tag = state_authentication_tag(&state, TEST_SECRET).unwrap();
+    persist(&paths, &state);
+
+    let err =
+        startup::record_startup_with(&paths, &state.to_version, |_| false, |_| Ok(())).unwrap_err();
+    assert_eq!(err.code, codes::UPDATE_ROLLBACK_IN_PROGRESS);
+    assert!(paths.state.exists());
+    assert!(tx_dir.exists());
+
+    // Started with active startup owner preserves transaction and backup.
+    let root2 = tempfile::tempdir().unwrap();
+    let (paths2, mut state2) = test_state(root2.path(), PayloadKind::File);
+    let tx_dir2 = state2.backup_path.parent().unwrap().to_path_buf();
+    fs::create_dir_all(&tx_dir2).unwrap();
+    fs::write(&state2.backup_path, b"old-payload").unwrap();
+    fs::write(&state2.guardian_path, b"guardian-payload").unwrap();
+    make_started(&mut state2, current.clone(), unix_time_ms().unwrap());
+    state2.guardian_pid = Some(current.pid);
+    state2.guardian_process_identity = Some(current);
+    state2.authentication_tag = state_authentication_tag(&state2, TEST_SECRET).unwrap();
+    persist(&paths2, &state2);
+
+    startup::record_startup_with(&paths2, &state2.to_version, |_| false, |_| Ok(())).unwrap();
+    assert!(paths2.state.exists());
+    assert!(tx_dir2.exists());
+}

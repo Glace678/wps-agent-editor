@@ -46,6 +46,40 @@ pub(crate) fn health_failure_injection_active() -> bool {
     saw_health_failure && saw_smoke && environment_armed
 }
 
+/// Returns true only when this process is explicitly running the updater smoke
+/// rollback-verification launch for `transaction_id`, so `record_startup`
+/// preserves `transaction.json` until `updater_smoke::run` calls
+/// `update_health::verify_rollback`. Production launches never pass
+/// `--wae-updater-smoke` and therefore always clean up terminal `RolledBack`
+/// transactions during startup.
+pub(crate) fn rollback_verification_active(transaction_id: &str) -> bool {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if !rollback_verification_matches_args(&args, transaction_id) {
+        return false;
+    }
+    if std::env::var("WAE_UPDATER_SMOKE").as_deref() == Ok("1") {
+        return true;
+    }
+    SmokeSpec::from_process()
+        .ok()
+        .flatten()
+        .is_some_and(|spec| spec.rollback_transaction_id.as_deref() == Some(transaction_id))
+}
+
+fn rollback_verification_matches_args(args: &[OsString], transaction_id: &str) -> bool {
+    let expected_rollback_arg = format!("{ROLLBACK_PREFIX}{transaction_id}");
+    let mut saw_smoke = false;
+    let mut saw_rollback = false;
+    for argument in args {
+        if argument == SMOKE_FLAG {
+            saw_smoke = true;
+        } else if argument == expected_rollback_arg.as_str() {
+            saw_rollback = true;
+        }
+    }
+    saw_smoke && saw_rollback
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct SmokeSpec {
     report_path: PathBuf,
@@ -642,5 +676,33 @@ mod tests {
         assert!(validate_fixture_base(&parse("http://example.com/")).is_err());
         // Embedded credentials are rejected.
         assert!(validate_fixture_base(&parse("https://user:pass@example.com/")).is_err());
+    }
+
+    #[test]
+    fn rollback_verification_matches_only_smoke_launches_with_matching_transaction() {
+        let tx_id = "0123456789abcdef0123456789abcdef";
+        let rollback_arg = OsString::from(format!("{ROLLBACK_PREFIX}{tx_id}"));
+        let smoke_arg = OsString::from(SMOKE_FLAG);
+
+        // Production rollback relaunch passes only --wae-update-rollback=<tx_id>, never --wae-updater-smoke.
+        assert!(!rollback_verification_matches_args(
+            std::slice::from_ref(&rollback_arg),
+            tx_id
+        ));
+        // Smoke launch without matching rollback flag does not preserve RolledBack state.
+        assert!(!rollback_verification_matches_args(
+            std::slice::from_ref(&smoke_arg),
+            tx_id
+        ));
+        // Mismatched transaction ID does not preserve RolledBack state.
+        assert!(!rollback_verification_matches_args(
+            &[smoke_arg.clone(), rollback_arg.clone()],
+            "fedcba9876543210fedcba9876543210"
+        ));
+        // Both flags with matching transaction ID preserve RolledBack state for verify_rollback.
+        assert!(rollback_verification_matches_args(
+            &[smoke_arg, rollback_arg],
+            tx_id
+        ));
     }
 }
