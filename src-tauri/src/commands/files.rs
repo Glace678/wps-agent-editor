@@ -637,15 +637,107 @@ struct RenamedFileGrant {
     granted: Option<GrantedPath>,
 }
 
+fn read_only_grant_error() -> AppError {
+    AppError::new(crate::error::codes::ACCESS_DENIED, "The grant is read-only")
+}
+
+fn is_writable_recent_entry(
+    entries: &[crate::files::models::StoredRecentFile],
+    resolved: &Path,
+) -> bool {
+    let target_key = path_key(dunce::simplified(resolved));
+    entries.iter().any(|entry| {
+        entry.writable && path_key(dunce::simplified(Path::new(&entry.path))) == target_key
+    })
+}
+
+/// Resolves a target path for explicit user file-management mutations
+/// (`files_rename`, `files_delete`). Writable grants pass directly; read-only
+/// `GrantSource::Recent` grants are permitted only when `RecentStore` records
+/// the canonical path as `writable == true`. All other read-only sources
+/// (`Attachment`, `Home`, read-only `Child`, etc.) remain rejected.
+fn resolve_user_file_mutation_target(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    files: &FileServices,
+) -> AppResult<PathBuf> {
+    let (resolved, writable, source) = files.access.resolve_with_source_allow_missing(
+        owner,
+        path,
+        grant_id,
+        false,
+        Some(false),
+    )?;
+    if writable {
+        return Ok(resolved);
+    }
+    if source == GrantSource::Recent {
+        let entries = files.recent.list_sync()?;
+        if is_writable_recent_entry(&entries, &resolved) {
+            return Ok(resolved);
+        }
+    }
+    Err(read_only_grant_error())
+}
+
+async fn resolve_user_file_mutation_target_async(
+    owner: &str,
+    path: &str,
+    grant_id: &str,
+    files: &FileServices,
+) -> AppResult<PathBuf> {
+    let (resolved, writable, source) = files.access.resolve_with_source_allow_missing(
+        owner,
+        path,
+        grant_id,
+        false,
+        Some(false),
+    )?;
+    if writable {
+        return Ok(resolved);
+    }
+    if source == GrantSource::Recent {
+        let entries = files.recent.list().await?;
+        if is_writable_recent_entry(&entries, &resolved) {
+            return Ok(resolved);
+        }
+    }
+    Err(read_only_grant_error())
+}
+
+async fn ensure_user_file_mutation_grant_active(
+    owner: &str,
+    grant_id: &str,
+    expected_path: &Path,
+    files: &FileServices,
+) -> AppResult<()> {
+    let (writable, source) = files.access.ensure_grant_active_with_source(
+        owner,
+        grant_id,
+        expected_path,
+        false,
+        Some(false),
+    )?;
+    if writable {
+        return Ok(());
+    }
+    if source == GrantSource::Recent {
+        let entries = files.recent.list().await?;
+        if is_writable_recent_entry(&entries, expected_path) {
+            return Ok(());
+        }
+    }
+    Err(read_only_grant_error())
+}
+
 fn resolve_rename_source(
     owner: &str,
     path: &str,
     grant_id: &str,
     files: &FileServices,
 ) -> AppResult<PathBuf> {
-    files
-        .access
-        .resolve(owner, path, grant_id, true, Some(false))
+    resolve_user_file_mutation_target(owner, path, grant_id, files)
 }
 
 fn compute_rename_lock_target(old_path: &Path, new_name: &str) -> PathBuf {
@@ -896,9 +988,7 @@ fn resolve_delete_target(
     grant_id: &str,
     files: &FileServices,
 ) -> AppResult<PathBuf> {
-    files
-        .access
-        .resolve(owner, path, grant_id, true, Some(false))
+    resolve_user_file_mutation_target(owner, path, grant_id, files)
 }
 
 fn delete_file_with_resolve(
@@ -1294,21 +1384,19 @@ async fn restore_file_history_for_owner_with_notifier(
     is_open_elsewhere: impl Fn(&Path) -> bool,
     notify_peers: impl FnOnce(&Path),
 ) -> AppResult<FileOperationResult> {
-    let file = files.access.resolve(
+    let file = resolve_user_file_mutation_target_async(
         request.owner,
         request.path,
         request.grant_id,
-        true,
-        Some(false),
-    )?;
+        files,
+    )
+    .await?;
     if is_open_elsewhere(&file) {
         return Ok(FileOperationResult::failure(FILE_OPEN_ERROR_CODE));
     }
     let path_lock = path_locks::path_lock(&file);
     let _path_guard = path_lock.lock_owned().await;
-    files
-        .access
-        .ensure_grant_active(request.owner, request.grant_id, &file, true, Some(false))?;
+    ensure_user_file_mutation_grant_active(request.owner, request.grant_id, &file, files).await?;
     if is_open_elsewhere(&file) {
         return Ok(FileOperationResult::failure(FILE_OPEN_ERROR_CODE));
     }
@@ -5049,5 +5137,302 @@ mod tests {
             &[canonical],
             "successful history restore must invoke peer notification with canonical path"
         );
+    }
+
+    #[tokio::test]
+    async fn recent_grant_allows_rename_delete_and_history_restore_for_writable_recent_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let state = AppState::for_test(temp.path().join("app-data"), workspace.clone()).unwrap();
+
+        // File 1: simulate opening a file, recording a history version, closing the tab
+        // (revoking CurrentDocument), and operating solely with the read-only GrantSource::Recent.
+        let file_one = workspace.join("recent-doc.txt");
+        std::fs::write(&file_one, b"v1-initial").unwrap();
+        let canonical_one = std::fs::canonicalize(&file_one).unwrap();
+
+        let doc_grant = state
+            .files
+            .access
+            .grant_existing("main", &canonical_one, true, GrantSource::CurrentDocument)
+            .unwrap();
+        state
+            .files
+            .history
+            .write_with_snapshot(&canonical_one, b"v2-edited")
+            .await
+            .unwrap();
+        let versions = state.files.history.list(&canonical_one).await.unwrap();
+        let v1_id = versions[0].id.clone();
+
+        let recent_entries = state.files.recent.add(&canonical_one, true).await.unwrap();
+        let granted_recent = grant_recent("main", &state.files, recent_entries);
+        let recent_one = granted_recent
+            .iter()
+            .find(|entry| entry.name == "recent-doc.txt")
+            .expect("recent entry for file_one")
+            .clone();
+
+        // Closing the tab releases the writable CurrentDocument grant, leaving only GrantSource::Recent.
+        state.files.access.revoke("main", &doc_grant.grant_id);
+
+        // General write resolution must remain strictly read-only for GrantSource::Recent.
+        assert_eq!(
+            state
+                .files
+                .access
+                .resolve(
+                    "main",
+                    &recent_one.path,
+                    &recent_one.grant_id,
+                    true,
+                    Some(false),
+                )
+                .unwrap_err()
+                .code,
+            "access-denied"
+        );
+
+        // 1. History restore succeeds using GrantSource::Recent for a writable recent entry.
+        let restored = restore_file_history_for_owner(
+            "main",
+            &recent_one.path,
+            &recent_one.grant_id,
+            &v1_id,
+            &state.files,
+            &state.agent_runtime,
+            |_| false,
+        )
+        .await
+        .unwrap();
+        assert!(restored.success);
+        assert_eq!(std::fs::read(&canonical_one).unwrap(), b"v1-initial");
+
+        // 2. Rename succeeds using GrantSource::Recent for a writable recent entry.
+        let (rename_result, renamed) = rename_file_with_grant(
+            "main",
+            &recent_one.path,
+            &recent_one.grant_id,
+            "recent-doc-renamed.txt",
+            &state.files,
+            |_| false,
+        )
+        .unwrap();
+        assert!(rename_result.success);
+        let renamed_info = renamed.expect("renamed file info");
+        assert!(renamed_info.new_path.exists());
+        assert!(!canonical_one.exists());
+
+        // 3. Delete succeeds on a cold-start writable recent entry using GrantSource::Recent.
+        let file_two = workspace.join("recent-delete.txt");
+        std::fs::write(&file_two, b"to-delete").unwrap();
+        let canonical_two = std::fs::canonicalize(&file_two).unwrap();
+        let recent_entries = state.files.recent.add(&canonical_two, true).await.unwrap();
+        let granted_recent = grant_recent("main", &state.files, recent_entries);
+        let recent_two = granted_recent
+            .iter()
+            .find(|entry| entry.name == "recent-delete.txt")
+            .expect("recent entry for file_two");
+
+        let (_, delete_result) = delete_file_with_resolve(
+            "main",
+            &recent_two.path,
+            &recent_two.grant_id,
+            &state.files,
+            |_| false,
+        )
+        .unwrap();
+        assert!(delete_result.success);
+        assert!(!canonical_two.exists());
+    }
+
+    #[tokio::test]
+    async fn recent_grant_rejects_readonly_or_removed_entries_and_non_recent_readonly_sources() {
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let state =
+            Arc::new(AppState::for_test(temp.path().join("app-data"), workspace.clone()).unwrap());
+
+        // Case A: RecentStore entry with writable == false must be rejected by all three commands.
+        let ro_file = workspace.join("readonly-recent.txt");
+        std::fs::write(&ro_file, b"v1").unwrap();
+        let canonical_ro = std::fs::canonicalize(&ro_file).unwrap();
+        state
+            .files
+            .history
+            .write_with_snapshot(&canonical_ro, b"v2")
+            .await
+            .unwrap();
+        let ro_version_id = state.files.history.list(&canonical_ro).await.unwrap()[0]
+            .id
+            .clone();
+
+        let ro_entries = state.files.recent.add(&canonical_ro, false).await.unwrap();
+        let ro_recent = grant_recent("main", &state.files, ro_entries)
+            .into_iter()
+            .find(|entry| entry.name == "readonly-recent.txt")
+            .expect("readonly recent entry");
+
+        assert_eq!(
+            rename_file_with_grant(
+                "main",
+                &ro_recent.path,
+                &ro_recent.grant_id,
+                "should-fail.txt",
+                &state.files,
+                |_| false,
+            )
+            .err()
+            .expect("readonly recent rename must fail")
+            .code,
+            "access-denied"
+        );
+        assert_eq!(
+            delete_file_with_resolve(
+                "main",
+                &ro_recent.path,
+                &ro_recent.grant_id,
+                &state.files,
+                |_| false,
+            )
+            .unwrap_err()
+            .code,
+            "access-denied"
+        );
+        assert_eq!(
+            restore_file_history_for_owner(
+                "main",
+                &ro_recent.path,
+                &ro_recent.grant_id,
+                &ro_version_id,
+                &state.files,
+                &state.agent_runtime,
+                |_| false,
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "access-denied"
+        );
+
+        // Case B: Non-Recent read-only grants (Attachment, read-only Child derived from Home)
+        // must remain rejected even when the same path is recorded as writable in RecentStore.
+        let shared_file = workspace.join("shared-file.txt");
+        std::fs::write(&shared_file, b"v1").unwrap();
+        let canonical_shared = std::fs::canonicalize(&shared_file).unwrap();
+        state
+            .files
+            .history
+            .write_with_snapshot(&canonical_shared, b"v2")
+            .await
+            .unwrap();
+        let shared_version_id = state.files.history.list(&canonical_shared).await.unwrap()[0]
+            .id
+            .clone();
+        let shared_entries = state
+            .files
+            .recent
+            .add(&canonical_shared, true)
+            .await
+            .unwrap();
+        let shared_recent = grant_recent("main", &state.files, shared_entries)
+            .into_iter()
+            .find(|entry| entry.name == "shared-file.txt")
+            .expect("writable recent entry");
+
+        let attachment_grant = state
+            .files
+            .access
+            .grant_existing("main", &canonical_shared, false, GrantSource::Attachment)
+            .unwrap();
+        let home_grant = state
+            .files
+            .access
+            .grant_existing("main", &workspace, false, GrantSource::Home)
+            .unwrap();
+        let readonly_child = state
+            .files
+            .access
+            .grant_child("main", &home_grant.grant_id, &workspace, &canonical_shared)
+            .unwrap();
+
+        for grant in [&attachment_grant, &readonly_child] {
+            assert_eq!(
+                rename_file_with_grant(
+                    "main",
+                    &grant.path,
+                    &grant.grant_id,
+                    "blocked.txt",
+                    &state.files,
+                    |_| false,
+                )
+                .err()
+                .expect("non-recent readonly rename must fail")
+                .code,
+                "access-denied"
+            );
+            assert_eq!(
+                delete_file_with_resolve(
+                    "main",
+                    &grant.path,
+                    &grant.grant_id,
+                    &state.files,
+                    |_| false,
+                )
+                .unwrap_err()
+                .code,
+                "access-denied"
+            );
+            assert_eq!(
+                restore_file_history_for_owner(
+                    "main",
+                    &grant.path,
+                    &grant.grant_id,
+                    &shared_version_id,
+                    &state.files,
+                    &state.agent_runtime,
+                    |_| false,
+                )
+                .await
+                .unwrap_err()
+                .code,
+                "access-denied"
+            );
+        }
+
+        // Case C: Post-lock re-validation during history restore rejects if the RecentStore
+        // entry is removed while waiting on path_lock.
+        let lock = path_locks::path_lock(&canonical_shared);
+        let guard = lock.lock_owned().await;
+        let state_for_task = Arc::clone(&state);
+        let recent_path = shared_recent.path.clone();
+        let recent_grant_id = shared_recent.grant_id.clone();
+        let version_for_task = shared_version_id.clone();
+        let restore_task = tokio::spawn(async move {
+            restore_file_history_for_owner(
+                "main",
+                &recent_path,
+                &recent_grant_id,
+                &version_for_task,
+                &state_for_task.files,
+                &state_for_task.agent_runtime,
+                |_| false,
+            )
+            .await
+        });
+
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        state.files.recent.remove(&canonical_shared).await.unwrap();
+        drop(guard);
+
+        let err = restore_task.await.unwrap().unwrap_err();
+        assert_eq!(err.code, "access-denied");
+        assert_eq!(std::fs::read(&canonical_shared).unwrap(), b"v2");
     }
 }
