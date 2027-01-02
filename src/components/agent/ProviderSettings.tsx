@@ -39,6 +39,27 @@ import {
   type BaseURLSaveResult,
 } from './provider-settings/ProviderDetailPanel'
 
+type CustomConnectionErrorKey =
+  | 'invalidBaseUrl'
+  | 'customApiKeyRequired'
+  | 'testConnectionUnauthorized'
+  | 'testConnectionNoModels'
+  | 'testConnectionFailed'
+
+const CUSTOM_CONNECTION_ERROR_KEYS: Record<string, CustomConnectionErrorKey> = {
+  'invalid-base-url': 'invalidBaseUrl',
+  'missing-api-key': 'customApiKeyRequired',
+  unauthorized: 'testConnectionUnauthorized',
+  'no-models': 'testConnectionNoModels',
+}
+
+function getCustomConnectionErrorKey(error: string | undefined): CustomConnectionErrorKey {
+  if (error && Object.prototype.hasOwnProperty.call(CUSTOM_CONNECTION_ERROR_KEYS, error)) {
+    return CUSTOM_CONNECTION_ERROR_KEYS[error]
+  }
+  return 'testConnectionFailed'
+}
+
 function areReasoningOptionsEqual(
   left: readonly ProviderReasoningOption[] | undefined,
   right: readonly ProviderReasoningOption[] | undefined,
@@ -404,15 +425,7 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
       // Ignore a late response after the user has edited the URL or API key.
       if (requestId !== customConnectionTestRef.current) return
       if (!result.success) {
-        const errorKey = result.error === 'invalid-base-url'
-          ? 'invalidBaseUrl'
-          : result.error === 'missing-api-key'
-            ? 'customApiKeyRequired'
-            : result.error === 'unauthorized'
-              ? 'testConnectionUnauthorized'
-              : result.error === 'no-models'
-                ? 'testConnectionNoModels'
-                : 'testConnectionFailed'
+        const errorKey = getCustomConnectionErrorKey(result.error)
         setCustomTestError(t(`providerSettings.${errorKey}`))
         return
       }

@@ -13,7 +13,7 @@ import {
   resolveAgentReasoningProfile,
   type AgentReasoningProfile,
 } from '@/lib/agent-reasoning'
-import { useTranslation } from '@/lib/i18n/runtime'
+import { useTranslation, type TranslationApi } from '@/lib/i18n/runtime'
 import type { AgentReasoningSelection } from '@/types/agent'
 
 interface AgentReasoningPickerProps {
@@ -28,6 +28,24 @@ function formatBudget(tokens: number): string {
   if (tokens < 1_024) return String(tokens)
   const value = tokens / 1_024
   return `${Number.isInteger(value) ? value : value.toFixed(1)}K`
+}
+
+function getReasoningTooltip(
+  error: string | null,
+  fixed: boolean,
+  unsupported: boolean,
+  t: TranslationApi['t'],
+): string {
+  if (error) {
+    return error
+  }
+  if (fixed) {
+    return t('agentUi.reasoningFixed')
+  }
+  if (unsupported) {
+    return t('agentUi.reasoningUnsupported')
+  }
+  return t('agentUi.reasoningEffort')
 }
 
 export const AgentReasoningPicker = memo(function AgentReasoningPicker({
@@ -106,12 +124,7 @@ export const AgentReasoningPicker = memo(function AgentReasoningPicker({
     ? t('agentUi.reasoningFixed')
     : labelForSelection(selection)
   const configurable = Boolean(profile && profile.selections.length > 1)
-  const tooltip = error
-    || (fixed
-      ? t('agentUi.reasoningFixed')
-      : unsupported
-        ? t('agentUi.reasoningUnsupported')
-        : t('agentUi.reasoningEffort'))
+  const tooltip = getReasoningTooltip(error, fixed, unsupported, t)
 
   const handleSelect = async (nextSelection: AgentReasoningSelection) => {
     if (saving || reasoningSelectionsEqual(nextSelection, selection)) return
