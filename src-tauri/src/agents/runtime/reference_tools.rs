@@ -521,6 +521,7 @@ impl<'a> LocalWhitelistReferenceProvider<'a> {
         &self,
         owner: &str,
         path: &Path,
+        request: &ReferenceReadRequest,
         cancellation: &CancellationToken,
     ) -> AppResult<(Arc<ParsedReferenceDocument>, bool)> {
         if cancellation.is_cancelled() {
@@ -542,8 +543,15 @@ impl<'a> LocalWhitelistReferenceProvider<'a> {
             modified_nanos,
         };
 
-        if let Some(cached) = self.runtime.reference_cache.lock().get(&cache_key) {
-            return Ok((cached, true));
+        let cached = self.runtime.reference_cache.lock().get(&cache_key);
+        if let Some(cached) = cached {
+            if !truncated_pdf_requires_targeted_parse(&cached, request) {
+                return Ok((cached, true));
+            }
+            let targeted = parse_targeted_pdf_document(path, request, cancellation).await?;
+            #[cfg(test)]
+            self.runtime.reference_cache.lock().record_parse();
+            return Ok((Arc::new(targeted), false));
         }
 
         let parsed = parse_reference_document_at_path(path, cancellation).await?;
@@ -558,6 +566,14 @@ impl<'a> LocalWhitelistReferenceProvider<'a> {
                 .lock()
                 .insert(cache_key, Arc::clone(&doc));
         }
+
+        if truncated_pdf_requires_targeted_parse(&doc, request) {
+            let targeted = parse_targeted_pdf_document(path, request, cancellation).await?;
+            #[cfg(test)]
+            self.runtime.reference_cache.lock().record_parse();
+            return Ok((Arc::new(targeted), false));
+        }
+
         Ok((doc, false))
     }
 }
@@ -668,7 +684,7 @@ impl ReadOnlyReferenceProvider for LocalWhitelistReferenceProvider<'_> {
                 .clamp(256, MAX_REFERENCE_READ_CHARS);
 
             let (doc, cache_hit) = self
-                .load_or_parse_document(owner, &resolved, cancellation)
+                .load_or_parse_document(owner, &resolved, request, cancellation)
                 .await?;
             Ok(render_reference_slice(
                 &doc,
@@ -824,6 +840,88 @@ fn validate_no_symlink_escape(root: &Path, clean_rel: &Path) -> AppResult<()> {
         }
     }
     Ok(())
+}
+
+fn truncated_pdf_requires_targeted_parse(
+    doc: &ParsedReferenceDocument,
+    request: &ReferenceReadRequest,
+) -> bool {
+    let ParsedReferenceDocument::Pdf(pdf) = doc else {
+        return false;
+    };
+    if !pdf.truncated {
+        return false;
+    }
+
+    if let Some(start_page) = request.start_page {
+        if pdf.total_pages > 0 && (start_page as usize) > pdf.total_pages {
+            return false;
+        }
+        if let Some(end_page) = request.end_page {
+            if start_page > end_page {
+                return false;
+            }
+        }
+    }
+
+    let has_search = request
+        .search
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    if has_search {
+        return true;
+    }
+
+    let start_page = request.start_page.unwrap_or(1).max(1);
+    let end_page = request
+        .end_page
+        .unwrap_or_else(|| start_page.saturating_add(DEFAULT_PAGE_WINDOW as u32 - 1));
+    if start_page > end_page {
+        return false;
+    }
+
+    let max_cached_page = pdf
+        .pages
+        .iter()
+        .map(|page| page.page_number)
+        .max()
+        .unwrap_or(0);
+    if max_cached_page == 0 {
+        return true;
+    }
+
+    let effective_end_page = if pdf.total_pages > 0 {
+        u32::try_from(pdf.total_pages).map_or(end_page, |total| end_page.min(total))
+    } else {
+        end_page
+    };
+
+    start_page > max_cached_page || effective_end_page > max_cached_page
+}
+
+async fn parse_targeted_pdf_document(
+    path: &Path,
+    request: &ReferenceReadRequest,
+    cancellation: &CancellationToken,
+) -> AppResult<ParsedReferenceDocument> {
+    let search = request
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let (start_page, end_page) = if search.is_some() {
+        (request.start_page, request.end_page)
+    } else {
+        let start = request.start_page.unwrap_or(1).max(1);
+        let end = request
+            .end_page
+            .unwrap_or_else(|| start.saturating_add(DEFAULT_PAGE_WINDOW as u32 - 1));
+        (Some(start), Some(end))
+    };
+    let parsed =
+        pdf_worker::extract_pdf_pages_via_worker(path, start_page, end_page, search, cancellation)
+            .await?;
+    Ok(ParsedReferenceDocument::Pdf(parsed))
 }
 
 async fn parse_reference_document_at_path(
@@ -2051,5 +2149,415 @@ mod tests {
             .agent_runtime
             .evict_attachment_cache_for_window("window-a");
         assert_eq!(state.agent_runtime.reference_cache.lock().entry_count(), 0);
+    }
+
+    #[test]
+    fn truncated_pdf_bypass_predicate_handles_boundaries_and_non_truncated_docs() {
+        let make_pdf = |total_pages: usize, cached_pages: &[u32], truncated: bool| {
+            ParsedReferenceDocument::Pdf(ParsedPdfDocument {
+                total_pages,
+                pages: cached_pages
+                    .iter()
+                    .map(|&page_number| attachments::ParsedPdfPage {
+                        page_number,
+                        text: format!("Page {page_number}"),
+                        annotations: Vec::new(),
+                    })
+                    .collect(),
+                truncated,
+            })
+        };
+
+        let non_truncated = make_pdf(25, &(1..=25).collect::<Vec<_>>(), false);
+        assert!(!truncated_pdf_requires_targeted_parse(
+            &non_truncated,
+            &ReferenceReadRequest {
+                search: Some("needle".to_owned()),
+                ..ReferenceReadRequest::default()
+            }
+        ));
+        assert!(!truncated_pdf_requires_targeted_parse(
+            &non_truncated,
+            &ReferenceReadRequest {
+                start_page: Some(20),
+                end_page: Some(22),
+                ..ReferenceReadRequest::default()
+            }
+        ));
+
+        let truncated_prefix = make_pdf(25, &[1, 2, 3, 4, 5], true);
+        // Reads inside cached prefix hit cache.
+        assert!(!truncated_pdf_requires_targeted_parse(
+            &truncated_prefix,
+            &ReferenceReadRequest::default()
+        ));
+        assert!(!truncated_pdf_requires_targeted_parse(
+            &truncated_prefix,
+            &ReferenceReadRequest {
+                start_page: Some(1),
+                end_page: Some(3),
+                search: Some("   ".to_owned()),
+                ..ReferenceReadRequest::default()
+            }
+        ));
+        // Search or out-of-prefix ranges bypass cache.
+        assert!(truncated_pdf_requires_targeted_parse(
+            &truncated_prefix,
+            &ReferenceReadRequest {
+                search: Some("needle".to_owned()),
+                ..ReferenceReadRequest::default()
+            }
+        ));
+        assert!(truncated_pdf_requires_targeted_parse(
+            &truncated_prefix,
+            &ReferenceReadRequest {
+                start_page: Some(20),
+                end_page: Some(22),
+                ..ReferenceReadRequest::default()
+            }
+        ));
+        assert!(truncated_pdf_requires_targeted_parse(
+            &truncated_prefix,
+            &ReferenceReadRequest {
+                start_page: Some(4),
+                end_page: None,
+                ..ReferenceReadRequest::default()
+            }
+        ));
+        // Out-of-bounds or inverted page ranges do not trigger redundant re-parses.
+        assert!(!truncated_pdf_requires_targeted_parse(
+            &truncated_prefix,
+            &ReferenceReadRequest {
+                start_page: Some(99),
+                end_page: Some(100),
+                ..ReferenceReadRequest::default()
+            }
+        ));
+        assert!(!truncated_pdf_requires_targeted_parse(
+            &truncated_prefix,
+            &ReferenceReadRequest {
+                start_page: Some(22),
+                end_page: Some(20),
+                ..ReferenceReadRequest::default()
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn truncated_pdf_bypasses_prefix_cache_for_search_and_tail_pages_without_overwriting_cache(
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let app_data = temp.path().join("app-data");
+        let home_dir = temp.path().join("home");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        // Build a 25-page PDF whose first 5 pages exceed the 256 KiB worker prefix budget
+        // (~55k chars/page * 5 = ~275k chars > 262,144 chars), forcing `truncated == true`
+        // while pages 20..=25 hold unique tail anchors and an annotation on page 20.
+        let heavy_padding = "PREFIX_FILLER_0123456789 ".repeat(2200); // 55,000 chars
+        let pdf_pages: Vec<String> = (1..=25)
+            .map(|page| {
+                if page <= 5 {
+                    format!("Prefix page {page} {heavy_padding}")
+                } else {
+                    format!("Tail page {page} PDF_TRUNCATED_PAGE{page}_ANCHOR summary text")
+                }
+            })
+            .collect();
+        let pdf_path = workspace.join("large-truncated.pdf");
+        std::fs::write(
+            &pdf_path,
+            build_multipage_pdf_with_annotation(&pdf_pages, 20, "TAIL_ANNOT_PAGE20_9911"),
+        )
+        .unwrap();
+
+        let state = AppState::for_test(app_data, home_dir).unwrap();
+        let pdf_grant = state
+            .files
+            .access
+            .grant_existing("window-a", &pdf_path, false, GrantSource::CurrentDocument)
+            .unwrap();
+        state.set_window_open_files("window-a", vec![pdf_grant.clone()]);
+
+        let provider =
+            LocalWhitelistReferenceProvider::new(&state.agent_runtime, &state.files, Some(&state));
+        let cancel = CancellationToken::new();
+
+        // 1. Initial unbounded read populates the truncated prefix cache (pages 1..=5).
+        let initial = provider
+            .read_slice(
+                "window-a",
+                &ReferenceReadRequest {
+                    grant_id: Some(pdf_grant.grant_id.clone()),
+                    ..ReferenceReadRequest::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial["success"], true);
+        assert_eq!(initial["cacheHit"], false);
+        assert_eq!(initial["truncated"], true);
+        assert_eq!(initial["totalPages"], 25);
+        assert_eq!(state.agent_runtime.reference_cache.lock().parse_count(), 1);
+
+        // 2. Reading pages 1..=3 still hits the cached prefix without re-parsing.
+        let prefix_read = provider
+            .read_slice(
+                "window-a",
+                &ReferenceReadRequest {
+                    grant_id: Some(pdf_grant.grant_id.clone()),
+                    start_page: Some(1),
+                    end_page: Some(3),
+                    ..ReferenceReadRequest::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(prefix_read["cacheHit"], true);
+        assert!(prefix_read["content"]
+            .as_str()
+            .unwrap()
+            .contains("Prefix page 1"));
+        assert_eq!(state.agent_runtime.reference_cache.lock().parse_count(), 1);
+
+        // 3. Reading tail pages 20..=22 bypasses the truncated prefix cache and returns real content.
+        let tail_read = provider
+            .read_slice(
+                "window-a",
+                &ReferenceReadRequest {
+                    grant_id: Some(pdf_grant.grant_id.clone()),
+                    start_page: Some(20),
+                    end_page: Some(22),
+                    ..ReferenceReadRequest::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tail_read["cacheHit"], false);
+        assert_eq!(tail_read["totalPages"], 25);
+        assert_eq!(tail_read["startPage"], 20);
+        assert_eq!(tail_read["endPage"], 22);
+        let tail_content = tail_read["content"].as_str().unwrap();
+        assert!(tail_content.contains("PDF_TRUNCATED_PAGE20_ANCHOR"));
+        assert!(tail_content.contains("PDF_TRUNCATED_PAGE21_ANCHOR"));
+        assert!(tail_content.contains("PDF_TRUNCATED_PAGE22_ANCHOR"));
+        assert!(tail_content.contains("TAIL_ANNOT_PAGE20_9911"));
+        assert_eq!(state.agent_runtime.reference_cache.lock().parse_count(), 2);
+
+        // 4. Searching for a keyword on page 20 bypasses the truncated prefix cache.
+        let search_body = provider
+            .read_slice(
+                "window-a",
+                &ReferenceReadRequest {
+                    grant_id: Some(pdf_grant.grant_id.clone()),
+                    search: Some("PDF_TRUNCATED_PAGE20_ANCHOR".to_owned()),
+                    ..ReferenceReadRequest::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_body["cacheHit"], false);
+        assert_eq!(search_body["startPage"], 20);
+        assert_eq!(search_body["endPage"], 20);
+        assert!(search_body["content"]
+            .as_str()
+            .unwrap()
+            .contains("PDF_TRUNCATED_PAGE20_ANCHOR"));
+        assert_eq!(state.agent_runtime.reference_cache.lock().parse_count(), 3);
+
+        // 5. Searching for a FreeText annotation on page 20 also succeeds.
+        let search_annot = provider
+            .read_slice(
+                "window-a",
+                &ReferenceReadRequest {
+                    grant_id: Some(pdf_grant.grant_id.clone()),
+                    search: Some("TAIL_ANNOT_PAGE20_9911".to_owned()),
+                    ..ReferenceReadRequest::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_annot["cacheHit"], false);
+        assert!(search_annot["content"]
+            .as_str()
+            .unwrap()
+            .contains("TAIL_ANNOT_PAGE20_9911"));
+        assert_eq!(state.agent_runtime.reference_cache.lock().parse_count(), 4);
+
+        // 6. Targeted parses did not overwrite the prefix cache: pages 1..=3 still hit cache.
+        let prefix_again = provider
+            .read_slice(
+                "window-a",
+                &ReferenceReadRequest {
+                    grant_id: Some(pdf_grant.grant_id.clone()),
+                    start_page: Some(1),
+                    end_page: Some(3),
+                    ..ReferenceReadRequest::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(prefix_again["cacheHit"], true);
+        assert!(prefix_again["content"]
+            .as_str()
+            .unwrap()
+            .contains("Prefix page 1"));
+        assert_eq!(state.agent_runtime.reference_cache.lock().parse_count(), 4);
+
+        // 7. Requesting start_page beyond total_pages returns empty cleanly without re-parsing.
+        let out_of_bounds = provider
+            .read_slice(
+                "window-a",
+                &ReferenceReadRequest {
+                    grant_id: Some(pdf_grant.grant_id.clone()),
+                    start_page: Some(99),
+                    end_page: Some(100),
+                    ..ReferenceReadRequest::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out_of_bounds["success"], true);
+        assert_eq!(out_of_bounds["cacheHit"], true);
+        assert_eq!(out_of_bounds["totalPages"], 25);
+        assert!(out_of_bounds["startPage"].is_null());
+        assert!(out_of_bounds["endPage"].is_null());
+        assert_eq!(out_of_bounds["content"], "");
+        assert_eq!(state.agent_runtime.reference_cache.lock().parse_count(), 4);
+
+        // 8. Concurrent reads of different tail ranges execute independently without thrashing cache.
+        let req_a = ReferenceReadRequest {
+            grant_id: Some(pdf_grant.grant_id.clone()),
+            start_page: Some(20),
+            end_page: Some(21),
+            ..ReferenceReadRequest::default()
+        };
+        let req_b = ReferenceReadRequest {
+            grant_id: Some(pdf_grant.grant_id.clone()),
+            start_page: Some(23),
+            end_page: Some(25),
+            ..ReferenceReadRequest::default()
+        };
+        let (res_a, res_b) = tokio::join!(
+            provider.read_slice("window-a", &req_a, &cancel),
+            provider.read_slice("window-a", &req_b, &cancel),
+        );
+        let res_a = res_a.unwrap();
+        let res_b = res_b.unwrap();
+        assert_eq!(res_a["cacheHit"], false);
+        assert_eq!(res_b["cacheHit"], false);
+        assert!(res_a["content"]
+            .as_str()
+            .unwrap()
+            .contains("PDF_TRUNCATED_PAGE20_ANCHOR"));
+        assert!(res_b["content"]
+            .as_str()
+            .unwrap()
+            .contains("PDF_TRUNCATED_PAGE25_ANCHOR"));
+        assert_eq!(state.agent_runtime.reference_cache.lock().entry_count(), 1);
+        let prefix_after_concurrent = provider
+            .read_slice(
+                "window-a",
+                &ReferenceReadRequest {
+                    grant_id: Some(pdf_grant.grant_id.clone()),
+                    start_page: Some(1),
+                    end_page: Some(3),
+                    ..ReferenceReadRequest::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(prefix_after_concurrent["cacheHit"], true);
+    }
+
+    #[tokio::test]
+    async fn cold_cache_tail_read_on_truncated_pdf_returns_target_pages_and_caches_prefix() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_data = temp.path().join("app-data");
+        let home_dir = temp.path().join("home");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let heavy_padding = "PREFIX_FILLER_0123456789 ".repeat(2200);
+        let pdf_pages: Vec<String> = (1..=25)
+            .map(|page| {
+                if page <= 5 {
+                    format!("Prefix page {page} {heavy_padding}")
+                } else {
+                    format!("Tail page {page} COLD_CACHE_PAGE{page}_ANCHOR")
+                }
+            })
+            .collect();
+        let pdf_path = workspace.join("cold-truncated.pdf");
+        std::fs::write(
+            &pdf_path,
+            build_multipage_pdf_with_annotation(&pdf_pages, 20, "COLD_ANNOT_20"),
+        )
+        .unwrap();
+
+        let state = AppState::for_test(app_data, home_dir).unwrap();
+        let pdf_grant = state
+            .files
+            .access
+            .grant_existing("window-a", &pdf_path, false, GrantSource::CurrentDocument)
+            .unwrap();
+        state.set_window_open_files("window-a", vec![pdf_grant.clone()]);
+
+        let provider =
+            LocalWhitelistReferenceProvider::new(&state.agent_runtime, &state.files, Some(&state));
+        let cancel = CancellationToken::new();
+
+        // First request goes directly to tail pages 20..=22 on a cold cache.
+        let tail = provider
+            .read_slice(
+                "window-a",
+                &ReferenceReadRequest {
+                    grant_id: Some(pdf_grant.grant_id.clone()),
+                    start_page: Some(20),
+                    end_page: Some(22),
+                    ..ReferenceReadRequest::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tail["cacheHit"], false);
+        assert_eq!(tail["startPage"], 20);
+        assert_eq!(tail["endPage"], 22);
+        assert!(tail["content"]
+            .as_str()
+            .unwrap()
+            .contains("COLD_CACHE_PAGE20_ANCHOR"));
+
+        // Prefix cache was still populated and serves pages 1..=3 from cache.
+        let prefix = provider
+            .read_slice(
+                "window-a",
+                &ReferenceReadRequest {
+                    grant_id: Some(pdf_grant.grant_id.clone()),
+                    start_page: Some(1),
+                    end_page: Some(3),
+                    ..ReferenceReadRequest::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(prefix["cacheHit"], true);
+        assert!(prefix["content"]
+            .as_str()
+            .unwrap()
+            .contains("Prefix page 1"));
     }
 }
