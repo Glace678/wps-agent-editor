@@ -354,9 +354,209 @@ async function testUsePresentationSlidesLazyOpenAndZipCache() {
   }
 }
 
+async function buildSyntheticDeckWithMedia(slideCount: number, mediaCount: number): Promise<ArrayBuffer> {
+  const baseBuffer = await buildSyntheticDeck(slideCount)
+  const zip = await JSZip.loadAsync(baseBuffer)
+  for (let i = 1; i <= mediaCount; i += 1) {
+    zip.file(`ppt/media/image${i}.bin`, new Uint8Array(4096).fill(i & 0xff))
+  }
+  zip.file(
+    'ppt/charts/chart1.xml',
+    '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>',
+  )
+  zip.file('ppt/embeddings/oleObject1.bin', new Uint8Array(2048).fill(0x5a))
+  return zip.generateAsync({ type: 'arraybuffer', compression: 'STORE' })
+}
+
+async function testZipXmlReaderPrunesNonSlideMediaAndHandlesInFlightDispose() {
+  const env = createDomEnv()
+  const buffer = await buildSyntheticDeckWithMedia(6, 4)
+  const originalLoadAsync = JSZip.loadAsync
+  const capturedZips: JSZip[] = []
+  JSZip.loadAsync = (async (...args: Parameters<typeof JSZip.loadAsync>) => {
+    const zip = await originalLoadAsync.apply(JSZip, args)
+    capturedZips.push(zip)
+    return zip
+  }) as typeof JSZip.loadAsync
+
+  try {
+    const reader = createPptxZipXmlReader(buffer)
+
+    const xml0 = await reader.readSlideXml(0)
+    assert.match(xml0, /Slide 1 Heading/)
+    assert.equal(parsePresentationSlideMotion(xml0).steps.length, 1)
+    assert.equal(capturedZips.length, 1)
+
+    const remainingEntries = Object.keys(capturedZips[0].files).sort()
+    const expectedSlideEntries = [1, 2, 3, 4, 5, 6].map((index) => `ppt/slides/slide${index}.xml`)
+    assert.deepEqual(
+      remainingEntries,
+      expectedSlideEntries,
+      'Opened JSZip must prune all ppt/media/* and non-slide entries immediately after resolving slidePaths',
+    )
+    assert.equal(
+      remainingEntries.filter((name) => name.startsWith('ppt/media/')).length,
+      0,
+      'No ppt/media/* entry may remain retained in reader zip',
+    )
+
+    // All slides remain readable after pruning.
+    for (let i = 0; i < 6; i += 1) {
+      const slideXml = await reader.readSlideXml(i)
+      assert.match(slideXml, new RegExp(`Slide ${i + 1} Heading`))
+    }
+    const batch = await reader.readSlideXmlBatch([0, 5])
+    assert.equal(batch.length, 6)
+    assert.match(batch[0], /Slide 1 Heading/)
+    assert.match(batch[5], /Slide 6 Heading/)
+    reader.dispose()
+
+    // In-flight dispose during ensureOpen must discard loaded zip entries and return empty string.
+    let resolveDeferred!: (zip: JSZip) => void
+    const deferredZip = await originalLoadAsync.call(JSZip, buffer)
+    JSZip.loadAsync = (() => new Promise<JSZip>((resolve) => {
+      resolveDeferred = resolve
+    })) as typeof JSZip.loadAsync
+
+    const racingReader = createPptxZipXmlReader(buffer)
+    const pendingRead = racingReader.readSlideXml(0)
+    racingReader.dispose()
+    resolveDeferred(deferredZip)
+    const racedResult = await pendingRead
+    assert.equal(racedResult, '')
+    assert.equal(
+      Object.keys(deferredZip.files).length,
+      0,
+      'Disposing reader during in-flight ensureOpen must clear temporary JSZip entries',
+    )
+  } finally {
+    JSZip.loadAsync = originalLoadAsync
+    env.cleanup()
+  }
+}
+
+async function testPresentationExitReleasesReaderAndReentersCleanly() {
+  const env = createDomEnv()
+  const deckBuffer = await buildSyntheticDeckWithMedia(8, 3)
+  const originalLoadAsync = JSZip.loadAsync
+  let loadAsyncCalls = 0
+  const capturedZips: JSZip[] = []
+  JSZip.loadAsync = (async (...args: Parameters<typeof JSZip.loadAsync>) => {
+    loadAsyncCalls += 1
+    const zip = await originalLoadAsync.apply(JSZip, args)
+    capturedZips.push(zip)
+    return zip
+  }) as typeof JSZip.loadAsync
+
+  try {
+    const { act, createElement } = await import('react')
+    const { createRoot } = await import('react-dom/client')
+    const { usePresentationSlides } = await import('../src/lightweight-office/editors/use-presentation-slides')
+
+    const file = new PresentationFileSession('/mock/exit-release-8-slides.pptx')
+    file.bytes = deckBuffer
+    const isPresentingRef = { current: false }
+    let latest!: ReturnType<typeof usePresentationSlides>
+
+    function Harness() {
+      latest = usePresentationSlides({
+        file,
+        contentRevision: 0,
+        retryToken: 0,
+        isPresentingRef,
+      })
+      return createElement('div', { ref: latest.slideHostRef })
+    }
+
+    const container = document.getElementById('root')!
+    const root = createRoot(container)
+    await act(async () => {
+      root.render(createElement(Harness))
+    })
+
+    const deadline = Date.now() + 10_000
+    while (latest.loading && Date.now() < deadline) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15))
+      })
+    }
+    assert.equal(latest.loading, false)
+    assert.ok(latest.viewer)
+
+    const loadAsyncAfterOpen = loadAsyncCalls
+
+    // First presentation session: lazily creates and prunes reader.
+    isPresentingRef.current = true
+    await act(async () => {
+      latest.prepareSlideRuntime(latest.viewer!, 0, true)
+      await new Promise((resolve) => setTimeout(resolve, 30))
+    })
+    assert.equal(loadAsyncCalls, loadAsyncAfterOpen + 1)
+    const firstReaderZip = capturedZips[capturedZips.length - 1]
+    assert.equal(
+      Object.keys(firstReaderZip.files).filter((name) => name.startsWith('ppt/media/')).length,
+      0,
+      'Presentation reader must not retain ppt/media/* entries during slideshow',
+    )
+
+    // Exit presentation mode: release reader and slide XML cache.
+    isPresentingRef.current = false
+    await act(async () => {
+      latest.releasePresentationXmlReader()
+      latest.prepareSlideRuntime(latest.viewer!, 0, false)
+      await latest.goToSlide(1)
+    })
+    assert.equal(
+      loadAsyncCalls,
+      loadAsyncAfterOpen + 1,
+      'Normal navigation after exiting presentation must not reopen zip XML reader',
+    )
+
+    // Re-enter presentation mode: lazily rebuilds reader from file.bytes and reloads slide 0 animation XML.
+    isPresentingRef.current = true
+    await act(async () => {
+      await latest.goToSlide(0)
+      latest.prepareSlideRuntime(latest.viewer!, 0, true)
+      await new Promise((resolve) => setTimeout(resolve, 30))
+    })
+    assert.equal(
+      loadAsyncCalls,
+      loadAsyncAfterOpen + 2,
+      'Re-entering presentation after exit release must lazily rebuild PptxZipXmlReader once',
+    )
+    const rebuiltReaderZip = capturedZips[capturedZips.length - 1]
+    assert.equal(
+      Object.keys(rebuiltReaderZip.files).filter((name) => name.startsWith('ppt/media/')).length,
+      0,
+      'Rebuilt presentation reader must also prune ppt/media/* entries',
+    )
+    assert.equal(
+      latest.slideHostRef.current?.querySelectorAll('.presentation-animation-target--pending').length,
+      1,
+      'Slide 0 entrance animation must still be prepared after exiting and re-entering presentation mode',
+    )
+
+    // Navigating further in the second session reuses the rebuilt reader without re-opening.
+    await act(async () => {
+      await latest.goToSlide(2)
+      await latest.goToSlide(3)
+    })
+    assert.equal(loadAsyncCalls, loadAsyncAfterOpen + 2)
+
+    await act(async () => {
+      root.unmount()
+    })
+  } finally {
+    JSZip.loadAsync = originalLoadAsync
+    env.cleanup()
+  }
+}
+
 async function main() {
   await testZipXmlReaderSingleOpenAndGuards()
   await testUsePresentationSlidesLazyOpenAndZipCache()
+  await testZipXmlReaderPrunesNonSlideMediaAndHandlesInFlightDispose()
+  await testPresentationExitReleasesReaderAndReentersCleanly()
   console.log('Presentation lazy open and cached ZIP XML reader regressions passed')
 }
 

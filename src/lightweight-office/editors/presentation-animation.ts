@@ -87,8 +87,14 @@ export interface PptxZipXmlReader {
 }
 
 interface OpenedPptxZip {
-  zip: JSZip
   slidePaths: string[]
+  slideEntries: ReadonlyMap<string, JSZip.JSZipObject>
+}
+
+function clearZipEntries(zip: JSZip): void {
+  for (const name of Object.keys(zip.files)) {
+    delete zip.files[name]
+  }
 }
 
 export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
@@ -98,9 +104,15 @@ export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
   let openPromise: Promise<OpenedPptxZip | null> | null = null
 
   const ensureOpen = (): Promise<OpenedPptxZip | null> => {
-    if (disposed) return Promise.resolve(null)
-    if (openedZip) return Promise.resolve(openedZip)
-    if (openPromise) return openPromise
+    if (disposed) {
+      return Promise.resolve(null)
+    }
+    if (openedZip) {
+      return Promise.resolve(openedZip)
+    }
+    if (openPromise) {
+      return openPromise
+    }
 
     const buffer = sourceInput
     // Fail closed on obviously oversized input to avoid zip-bomb / memory blowups.
@@ -112,14 +124,19 @@ export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
 
     openPromise = (async () => {
       const zip = await JSZip.loadAsync(buffer)
-      if (disposed) return null
+      if (disposed) {
+        clearZipEntries(zip)
+        return null
+      }
       if (Object.keys(zip.files).length > MAX_PPTX_ENTRIES) {
+        clearZipEntries(zip)
         sourceInput = null
         return null
       }
       const presentationEntry = zip.file('ppt/presentation.xml')
       const relationshipsEntry = zip.file('ppt/_rels/presentation.xml.rels')
       if (!presentationEntry || !relationshipsEntry || typeof DOMParser === 'undefined') {
+        clearZipEntries(zip)
         sourceInput = null
         return null
       }
@@ -128,12 +145,16 @@ export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
         presentationEntry.async('string'),
         relationshipsEntry.async('string'),
       ])
-      if (disposed) return null
+      if (disposed) {
+        clearZipEntries(zip)
+        return null
+      }
 
       const parser = new DOMParser()
       const presentationDocument = parser.parseFromString(presentationXml, 'application/xml')
       const relationshipsDocument = parser.parseFromString(relationshipsXml, 'application/xml')
       if (presentationDocument.querySelector('parsererror') || relationshipsDocument.querySelector('parsererror')) {
+        clearZipEntries(zip)
         sourceInput = null
         return null
       }
@@ -144,7 +165,9 @@ export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
       )) {
         const id = relationship.getAttribute('Id')
         const target = relationship.getAttribute('Target')
-        if (id && target) relationshipTargets.set(id, target)
+        if (id && target) {
+          relationshipTargets.set(id, target)
+        }
       }
 
       const orderedPaths = allElements(presentationDocument)
@@ -171,15 +194,38 @@ export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
             return leftNumber - rightNumber
           })
 
-      if (disposed) return null
+      const slidePaths = paths.slice(0, MAX_PPTX_SLIDES)
+      const slideEntries = new Map<string, JSZip.JSZipObject>()
+      for (const slidePath of slidePaths) {
+        if (slideEntries.has(slidePath)) {
+          continue
+        }
+        const entry = zip.file(slidePath)
+        if (entry) {
+          slideEntries.set(slidePath, entry)
+        }
+      }
+      // 仅保留幻灯片 XML 条目，立即剔除 ppt/media/*、图表、嵌入对象及关系/清单等非幻灯片条目。
+      for (const name of Object.keys(zip.files)) {
+        if (!slideEntries.has(name)) {
+          delete zip.files[name]
+        }
+      }
+
+      if (disposed) {
+        clearZipEntries(zip)
+        return null
+      }
       openedZip = {
-        zip,
-        slidePaths: paths.slice(0, MAX_PPTX_SLIDES),
+        slidePaths,
+        slideEntries,
       }
       sourceInput = null
       return openedZip
     })().catch((error) => {
-      if (disposed) return null
+      if (disposed) {
+        return null
+      }
       openPromise = null
       throw error
     })
@@ -193,27 +239,45 @@ export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
         return ''
       }
       const opened = await ensureOpen()
-      if (disposed || !opened) return ''
+      if (disposed || !opened) {
+        return ''
+      }
       const slidePath = opened.slidePaths[slideIndex]
-      if (!slidePath) return ''
-      const entry = opened.zip.file(slidePath)
-      if (!entry) return ''
+      if (!slidePath) {
+        return ''
+      }
+      const entry = opened.slideEntries.get(slidePath)
+      if (!entry) {
+        return ''
+      }
       const text = await entry.async('string')
-      if (disposed) return ''
+      if (disposed) {
+        return ''
+      }
       return text.length > MAX_SLIDE_XML_BYTES ? '' : text
     },
 
     async readSlideXmlBatch(slideIndexes?: readonly number[]): Promise<string[]> {
-      if (disposed) return []
+      if (disposed) {
+        return []
+      }
       const opened = await ensureOpen()
-      if (disposed || !opened) return []
+      if (disposed || !opened) {
+        return []
+      }
       const requested = slideIndexes ? new Set(slideIndexes) : null
       return boundedMap(opened.slidePaths, ZIP_EXTRACT_CONCURRENCY, async (slidePath, index) => {
-        if (disposed || (requested && !requested.has(index))) return ''
-        const entry = opened.zip.file(slidePath)
-        if (!entry) return ''
+        if (disposed || (requested && !requested.has(index))) {
+          return ''
+        }
+        const entry = opened.slideEntries.get(slidePath)
+        if (!entry) {
+          return ''
+        }
         const text = await entry.async('string')
-        if (disposed) return ''
+        if (disposed) {
+          return ''
+        }
         return text.length > MAX_SLIDE_XML_BYTES ? '' : text
       })
     },
