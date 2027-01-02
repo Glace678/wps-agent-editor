@@ -23,6 +23,7 @@ import {
   beginPendingConflictReload,
   cancelPendingConflictReload,
   checkSaveConflict,
+  fromSaveBaseline,
   isFileConflictError,
   rejectPendingConflictReload,
   resolveFileConflictChoice,
@@ -1256,9 +1257,10 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         const expectedBaseline = mode === 'save' && overwritesOriginal
           ? toSaveBaseline(baselineStatRef.current)
           : undefined
+        let saveResult: import('@/types/desktop-api').SaveDocumentResult | undefined
         try {
           try {
-            await saveFileBuffer(wroteTarget, buffer, expectedBaseline ? { expectedBaseline } : undefined)
+            saveResult = await saveFileBuffer(wroteTarget, buffer, expectedBaseline ? { expectedBaseline } : undefined)
           } catch (error) {
             if (!isFileConflictError(error) || mode !== 'save' || !overwritesOriginal) {
               throw error
@@ -1273,7 +1275,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
               throw new Error(t('errors.cancelled'))
             }
             if (choice === 'overwrite') {
-              await saveFileBuffer(wroteTarget, buffer, { forceOverwrite: true })
+              saveResult = await saveFileBuffer(wroteTarget, buffer, { forceOverwrite: true })
             } else if (choice === 'reload') {
               const pendingReload = beginPendingConflictReload(pendingConflictReloadRef, filePath)
               cancelPendingDirtyCheck()
@@ -1288,7 +1290,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
               }
               wroteTarget = selected
               overwritesOriginalTarget = normalizeWorkbookCacheKey(wroteTarget) === normalizeWorkbookCacheKey(filePath)
-              await saveFileBuffer(wroteTarget, buffer)
+              saveResult = await saveFileBuffer(wroteTarget, buffer)
             } else {
               throw new Error(t('errors.cancelled'))
             }
@@ -1313,14 +1315,19 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
           setUnmodeledPartsAtRisk(false)
         }
         const previousBaselineStat = baselineStatRef.current
-        try {
-          const stat = await desktopApi.files.stat(target)
-          if (!isCurrent()) throw new Error(t('errors.cancelled'))
-          baselineStatRef.current = stat.exists ? stat : null
-        } catch (statError) {
-          if (!isCurrent()) throw statError
-          baselineStatRef.current = null
-          // A transient post-save stat failure must not reject a completed write.
+        const nextBaselineFromSave = fromSaveBaseline(saveResult?.savedBaseline)
+        if (nextBaselineFromSave) {
+          baselineStatRef.current = nextBaselineFromSave
+        } else {
+          try {
+            const stat = await desktopApi.files.stat(target)
+            if (!isCurrent()) throw new Error(t('errors.cancelled'))
+            baselineStatRef.current = stat.exists ? stat : null
+          } catch (statError) {
+            if (!isCurrent()) throw statError
+            baselineStatRef.current = null
+            // A transient post-save stat failure must not reject a completed write.
+          }
         }
         const latest = workbookRef.current?.getAllSheets()
         const changed = !latest

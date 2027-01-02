@@ -289,14 +289,21 @@ pub async fn documents_read_font(font_id: String) -> AppResult<Response> {
     Ok(Response::new(data))
 }
 
-fn save_document_response(history_warning: Option<String>) -> Value {
-    match history_warning {
-        Some(warning) => serde_json::json!({
-            "success": true,
-            "historyWarning": warning,
-        }),
-        None => serde_json::json!({ "success": true }),
+fn save_document_response(
+    history_warning: Option<String>,
+    saved_baseline: Option<SaveBaseline>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("success".to_owned(), Value::Bool(true));
+    if let Some(warning) = history_warning {
+        obj.insert("historyWarning".to_owned(), Value::String(warning));
     }
+    if let Some(baseline) = saved_baseline {
+        if let Ok(baseline_value) = serde_json::to_value(baseline) {
+            obj.insert("savedBaseline".to_owned(), baseline_value);
+        }
+    }
+    Value::Object(obj)
 }
 
 #[cfg(test)]
@@ -315,11 +322,28 @@ pub(crate) async fn save_binary_and_seed_cache(
     Ok(history_warning)
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveBaseline {
     pub modified_at_ms: u64,
     pub size: u64,
+}
+
+fn sample_saved_baseline(path: &Path) -> Option<SaveBaseline> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Some(SaveBaseline {
+            modified_at_ms: crate::files::operations::system_time_ms(metadata.modified().ok()),
+            size: metadata.len(),
+        }),
+        Err(error) => {
+            log::warn!(
+                "Failed to sample saved baseline for {}: {}",
+                path.display(),
+                error
+            );
+            None
+        }
+    }
 }
 
 fn verify_save_baseline(
@@ -372,7 +396,7 @@ async fn save_binary_with_grant_resolved(
     data: &[u8],
     expected_baseline: Option<SaveBaseline>,
     force_overwrite: bool,
-) -> AppResult<(Option<String>, PathBuf)> {
+) -> AppResult<(Option<String>, PathBuf, Option<SaveBaseline>)> {
     let path = files
         .access
         .resolve_grant(owner, grant_id, true, Some(false))?;
@@ -383,6 +407,9 @@ async fn save_binary_with_grant_resolved(
         .ensure_grant_active(owner, grant_id, &path, true, Some(false))?;
     verify_save_baseline(&path, expected_baseline, force_overwrite)?;
     let history_warning = files.history.write_with_snapshot(&path, data).await?;
+    // Sample on-disk baseline while still holding `_save_guard` so concurrent
+    // writes from peer windows cannot slip into this window's new baseline.
+    let saved_baseline = sample_saved_baseline(&path);
     converter::seed_word_cache(&path, data).await;
     agent_runtime.evict_attachment_cache_for_path(&path);
     crate::documents::index::evict_document_index_for_path(&path);
@@ -396,7 +423,7 @@ async fn save_binary_with_grant_resolved(
             error
         );
     }
-    Ok((history_warning, path))
+    Ok((history_warning, path, saved_baseline))
 }
 
 #[cfg(test)]
@@ -407,7 +434,7 @@ pub(crate) async fn save_binary_with_grant(
     grant_id: &str,
     data: &[u8],
 ) -> AppResult<Option<String>> {
-    let (history_warning, _) =
+    let (history_warning, _, _) =
         save_binary_with_grant_resolved(files, agent_runtime, owner, grant_id, data, None, false)
             .await?;
     Ok(history_warning)
@@ -423,7 +450,7 @@ pub async fn documents_save_binary(
     let grant_id = raw_request_grant_id(&request)?;
     let expected_baseline = raw_request_expected_baseline(&request)?;
     let force_overwrite = raw_request_force_overwrite(&request)?;
-    let (history_warning, path) = save_binary_with_grant_resolved(
+    let (history_warning, path, saved_baseline) = save_binary_with_grant_resolved(
         &state.files,
         &state.agent_runtime,
         window.label(),
@@ -434,7 +461,7 @@ pub async fn documents_save_binary(
     )
     .await?;
     state.notify_peer_windows_by_path(&window, &path, "save-binary", None);
-    Ok(save_document_response(history_warning))
+    Ok(save_document_response(history_warning, saved_baseline))
 }
 
 fn raw_binary_body(body: &InvokeBody) -> AppResult<&[u8]> {
@@ -470,7 +497,7 @@ async fn save_text_with_grant_resolved(
     encoding: String,
     expected_baseline: Option<SaveBaseline>,
     force_overwrite: bool,
-) -> AppResult<(Option<String>, PathBuf)> {
+) -> AppResult<(Option<String>, PathBuf, Option<SaveBaseline>)> {
     let resolved = files
         .access
         .resolve(owner, path, grant_id, true, Some(false))?;
@@ -490,6 +517,9 @@ async fn save_text_with_grant_resolved(
         .history
         .write_with_snapshot_owned(&resolved, data)
         .await?;
+    // Sample on-disk baseline while still holding `_save_guard` so concurrent
+    // writes from peer windows cannot slip into this window's new baseline.
+    let saved_baseline = sample_saved_baseline(&resolved);
     agent_runtime.evict_attachment_cache_for_path(&resolved);
     crate::documents::index::evict_document_index_for_path(&resolved);
     if let Err(error) = files
@@ -502,7 +532,7 @@ async fn save_text_with_grant_resolved(
             error
         );
     }
-    Ok((history_warning, resolved))
+    Ok((history_warning, resolved, saved_baseline))
 }
 
 #[cfg(test)]
@@ -515,7 +545,7 @@ pub(crate) async fn save_text_with_grant(
     text: String,
     encoding: String,
 ) -> AppResult<Option<String>> {
-    let (history_warning, _) = save_text_with_grant_resolved(
+    let (history_warning, _, _) = save_text_with_grant_resolved(
         files,
         agent_runtime,
         owner,
@@ -542,7 +572,7 @@ pub async fn documents_save_text(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Value> {
-    let (history_warning, resolved) = save_text_with_grant_resolved(
+    let (history_warning, resolved, saved_baseline) = save_text_with_grant_resolved(
         &state.files,
         &state.agent_runtime,
         window.label(),
@@ -555,7 +585,7 @@ pub async fn documents_save_text(
     )
     .await?;
     state.notify_peer_windows_by_path(&window, &resolved, "save-text", None);
-    Ok(save_document_response(history_warning))
+    Ok(save_document_response(history_warning, saved_baseline))
 }
 
 fn resolve_current_file_grant(
@@ -1468,18 +1498,21 @@ mod tests {
 
     #[test]
     fn save_document_response_includes_optional_history_warning() {
-        let clean = save_document_response(None);
+        let clean = save_document_response(None, None);
         assert_eq!(clean, serde_json::json!({ "success": true }));
         assert!(clean.get("historyWarning").is_none());
+        assert!(clean.get("savedBaseline").is_none());
 
-        let degraded = save_document_response(Some(
-            "Local version history could not be saved: Permission denied".to_owned(),
-        ));
+        let degraded = save_document_response(
+            Some("Local version history could not be saved: Permission denied".to_owned()),
+            None,
+        );
         assert_eq!(degraded["success"], true);
         assert_eq!(
             degraded["historyWarning"],
             "Local version history could not be saved: Permission denied"
         );
+        assert!(degraded.get("savedBaseline").is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2447,5 +2480,173 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(std::fs::read(&canonical).unwrap(), loser_bytes);
+    }
+
+    #[tokio::test]
+    async fn save_text_returns_saved_baseline_and_detects_peer_overwrite_conflict() {
+        use crate::files::{access::GrantSource, operations::stat_file, FileServices};
+
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let runtime = crate::agents::runtime::AgentRuntime::default();
+
+        let target = temp.path().join("notes.txt");
+        tokio::fs::write(&target, "v0").await.unwrap();
+        let canonical = tokio::fs::canonicalize(&target).await.unwrap();
+        let initial_stat = stat_file(&canonical).unwrap();
+        let initial_baseline = SaveBaseline {
+            modified_at_ms: initial_stat.modified_at,
+            size: initial_stat.size,
+        };
+
+        let grant_w1 = files
+            .access
+            .grant_existing("win-1", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+        let grant_w2 = files
+            .access
+            .grant_existing("win-2", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+
+        let (warning, _, saved_baseline) = save_text_with_grant_resolved(
+            &files,
+            &runtime,
+            "win-1",
+            &grant_w1.path,
+            &grant_w1.grant_id,
+            "edit-e1-from-w1".to_owned(),
+            "utf-8".to_owned(),
+            Some(initial_baseline),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(warning.is_none());
+        let b1 = saved_baseline.expect("save_text must return sampled savedBaseline");
+        let stat_after_e1 = stat_file(&canonical).unwrap();
+        assert_eq!(b1.modified_at_ms, stat_after_e1.modified_at);
+        assert_eq!(b1.size, stat_after_e1.size);
+
+        let response = save_document_response(Some("hist warn".to_owned()), Some(b1));
+        assert_eq!(response["success"], true);
+        assert_eq!(response["historyWarning"], "hist warn");
+        assert_eq!(response["savedBaseline"]["modifiedAtMs"], b1.modified_at_ms);
+        assert_eq!(response["savedBaseline"]["size"], b1.size);
+
+        // Peer window W2 overwrites with E2 after W1 releases path_lock.
+        let (_, _, b2) = save_text_with_grant_resolved(
+            &files,
+            &runtime,
+            "win-2",
+            &grant_w2.path,
+            &grant_w2.grant_id,
+            "edit-e2-from-peer-window-w2-longer".to_owned(),
+            "utf-8".to_owned(),
+            Some(b1),
+            false,
+        )
+        .await
+        .unwrap();
+        let b2 = b2.expect("peer save_text must return sampled savedBaseline");
+        assert_ne!(b2.size, b1.size);
+
+        // W1 saves E3 carrying its own E1 baseline b1 -> must fail with FILE_CONFLICT.
+        let conflict = save_text_with_grant_resolved(
+            &files,
+            &runtime,
+            "win-1",
+            &grant_w1.path,
+            &grant_w1.grant_id,
+            "edit-e3-from-w1".to_owned(),
+            "utf-8".to_owned(),
+            Some(b1),
+            false,
+        )
+        .await
+        .expect_err("W1 save E3 with stale E1 baseline must fail with FILE_CONFLICT");
+        assert_eq!(conflict.code, crate::error::codes::FILE_CONFLICT);
+        assert_eq!(
+            std::fs::read_to_string(&canonical).unwrap(),
+            "edit-e2-from-peer-window-w2-longer"
+        );
+    }
+
+    #[tokio::test]
+    async fn save_binary_returns_saved_baseline_and_detects_peer_overwrite_conflict() {
+        use crate::files::{access::GrantSource, operations::stat_file, FileServices};
+
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let runtime = crate::agents::runtime::AgentRuntime::default();
+
+        let target = temp.path().join("doc.bin");
+        tokio::fs::write(&target, b"v0").await.unwrap();
+        let canonical = tokio::fs::canonicalize(&target).await.unwrap();
+        let initial_stat = stat_file(&canonical).unwrap();
+        let initial_baseline = SaveBaseline {
+            modified_at_ms: initial_stat.modified_at,
+            size: initial_stat.size,
+        };
+
+        let grant_w1 = files
+            .access
+            .grant_existing("win-1", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+        let grant_w2 = files
+            .access
+            .grant_existing("win-2", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+
+        let (warning, _, saved_baseline) = save_binary_with_grant_resolved(
+            &files,
+            &runtime,
+            "win-1",
+            &grant_w1.grant_id,
+            b"binary-e1-w1",
+            Some(initial_baseline),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(warning.is_none());
+        let b1 = saved_baseline.expect("save_binary must return sampled savedBaseline");
+        let stat_after_e1 = stat_file(&canonical).unwrap();
+        assert_eq!(b1.modified_at_ms, stat_after_e1.modified_at);
+        assert_eq!(b1.size, stat_after_e1.size);
+
+        // Peer window W2 overwrites with E2 after W1 releases path_lock.
+        let (_, _, b2) = save_binary_with_grant_resolved(
+            &files,
+            &runtime,
+            "win-2",
+            &grant_w2.grant_id,
+            b"binary-e2-from-peer-window-w2-longer",
+            Some(b1),
+            false,
+        )
+        .await
+        .unwrap();
+        let b2 = b2.expect("peer save_binary must return sampled savedBaseline");
+        assert_ne!(b2.size, b1.size);
+
+        // W1 saves E3 carrying its own E1 baseline b1 -> must fail with FILE_CONFLICT.
+        let conflict = save_binary_with_grant_resolved(
+            &files,
+            &runtime,
+            "win-1",
+            &grant_w1.grant_id,
+            b"binary-e3-w1",
+            Some(b1),
+            false,
+        )
+        .await
+        .expect_err("W1 binary save E3 with stale E1 baseline must fail with FILE_CONFLICT");
+        assert_eq!(conflict.code, crate::error::codes::FILE_CONFLICT);
+        assert_eq!(
+            std::fs::read(&canonical).unwrap(),
+            b"binary-e2-from-peer-window-w2-longer"
+        );
     }
 }

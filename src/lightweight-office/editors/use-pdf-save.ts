@@ -379,8 +379,9 @@ export function usePdfSave({
             throw staleDocument()
           }
           const expectedBaseline = sameTarget ? toSaveBaseline(baselineRef.current) : undefined
+          let saveResult: import('@/types/desktop-api').SaveDocumentResult | undefined
           try {
-            await saveFileBuffer(
+            saveResult = await saveFileBuffer(
               writeTargetPath,
               result.data,
               expectedBaseline ? { expectedBaseline } : undefined,
@@ -399,7 +400,7 @@ export function usePdfSave({
               throw staleDocument()
             }
             if (choice === 'overwrite') {
-              await saveFileBuffer(writeTargetPath, result.data, { forceOverwrite: true })
+              saveResult = await saveFileBuffer(writeTargetPath, result.data, { forceOverwrite: true })
             } else if (choice === 'reload') {
               return { saved: false, reloaded: true, epoch, needsFollowUp: false, pendingDrain: false }
             } else if (choice === 'save-as') {
@@ -412,7 +413,7 @@ export function usePdfSave({
               }
               writeTargetPath = selected
               sameTarget = samePath(writeTargetPath, filePath)
-              await saveFileBuffer(writeTargetPath, result.data)
+              saveResult = await saveFileBuffer(writeTargetPath, result.data)
             } else {
               throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
             }
@@ -424,16 +425,26 @@ export function usePdfSave({
             return { saved: false, reloaded: false, epoch, needsFollowUp: false, pendingDrain: false }
           }
           if (sameTarget) {
-            try {
-              const stat = await desktopApi.files.stat(filePath)
-              if (!current()) {
-                return { saved: false, reloaded: false, epoch, needsFollowUp: false, pendingDrain: false }
+            if (saveResult?.savedBaseline) {
+              baselineRef.current = {
+                exists: true,
+                size: saveResult.savedBaseline.size,
+                modifiedAt: saveResult.savedBaseline.modifiedAtMs,
+                createdAt: baselineRef.current?.createdAt ?? 0,
+                extension: baselineRef.current?.extension ?? 'pdf',
               }
-              baselineRef.current = stat.exists ? stat : null
-            } catch (cause) {
-              console.warn('[PdfViewer] Post-save stat failed:', cause)
-              if (current()) {
-                baselineRef.current = null
+            } else {
+              try {
+                const stat = await desktopApi.files.stat(filePath)
+                if (!current()) {
+                  return { saved: false, reloaded: false, epoch, needsFollowUp: false, pendingDrain: false }
+                }
+                baselineRef.current = stat.exists ? stat : null
+              } catch (cause) {
+                console.warn('[PdfViewer] Post-save stat failed:', cause)
+                if (current()) {
+                  baselineRef.current = null
+                }
               }
             }
             let isCleanAfterSave = epoch === editEpochRef.current
@@ -557,7 +568,7 @@ export function usePdfSave({
         try {
           const result = await client.save()
           if (!current()) throw staleDocument()
-          await saveFileBuffer(targetPath, result.data)
+          const saveResult = await saveFileBuffer(targetPath, result.data)
           if (!current()) {
             if (!sameTarget) releaseUnusedTargetGrant(targetPath)
             return { saved: false, epoch, needsFollowUp: false, pendingDrain: false }
@@ -565,12 +576,22 @@ export function usePdfSave({
           if (!sameTarget) {
             return { saved: true, epoch, needsFollowUp: !isCleanAtEpoch(epoch), pendingDrain: false }
           }
-          try {
-            const stat = await desktopApi.files.stat(filePath)
-            if (current()) baselineRef.current = stat.exists ? stat : null
-          } catch (cause) {
-            console.warn('[PdfViewer] Post-save stat failed:', cause)
-            if (current()) baselineRef.current = null
+          if (saveResult?.savedBaseline) {
+            baselineRef.current = {
+              exists: true,
+              size: saveResult.savedBaseline.size,
+              modifiedAt: saveResult.savedBaseline.modifiedAtMs,
+              createdAt: baselineRef.current?.createdAt ?? 0,
+              extension: baselineRef.current?.extension ?? 'pdf',
+            }
+          } else {
+            try {
+              const stat = await desktopApi.files.stat(filePath)
+              if (current()) baselineRef.current = stat.exists ? stat : null
+            } catch (cause) {
+              console.warn('[PdfViewer] Post-save stat failed:', cause)
+              if (current()) baselineRef.current = null
+            }
           }
           let isCleanAfterSave = epoch === editEpochRef.current
           if (typeof client.markSaved === 'function') {

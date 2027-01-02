@@ -43,6 +43,18 @@ export function toSaveBaseline(
   }
 }
 
+export function fromSaveBaseline(
+  baseline: SaveBaseline | null | undefined,
+): FileBaselineStat | null {
+  if (!baseline) {
+    return null
+  }
+  return {
+    modifiedAt: baseline.modifiedAtMs,
+    size: baseline.size,
+  }
+}
+
 export function isFileConflictError(error: unknown): boolean {
   return AppError.from(error).code === 'file-conflict'
 }

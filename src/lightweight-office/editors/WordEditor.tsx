@@ -52,6 +52,7 @@ import {
   beginPendingConflictReload,
   cancelPendingConflictReload,
   checkSaveConflict,
+  fromSaveBaseline,
   isFileConflictError,
   rejectPendingConflictReload,
   resolveFileConflictChoice,
@@ -2300,8 +2301,9 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       const expectedBaseline = mode === 'save' && isSamePath(target, filePath)
         ? toSaveBaseline(baselineStatRef.current)
         : undefined
+      let saveResult: import('@/types/desktop-api').SaveDocumentResult | undefined
       try {
-        await saveFileBuffer(target, bytes, expectedBaseline ? { expectedBaseline } : undefined)
+        saveResult = await saveFileBuffer(target, bytes, expectedBaseline ? { expectedBaseline } : undefined)
       } catch (error) {
         if (!isFileConflictError(error) || mode !== 'save' || !isSamePath(target, filePath)) {
           throw error
@@ -2316,7 +2318,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
           return
         }
         if (choice === 'overwrite') {
-          await saveFileBuffer(target, bytes, { forceOverwrite: true })
+          saveResult = await saveFileBuffer(target, bytes, { forceOverwrite: true })
         } else if (choice === 'reload') {
           const pendingReload = beginPendingConflictReload(pendingConflictReloadRef, filePath)
           setReloadToken((value) => value + 1)
@@ -2332,24 +2334,26 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
             throw new Error(t('errors.cancelled'))
           }
           target = selected
-          await saveFileBuffer(target, bytes)
+          saveResult = await saveFileBuffer(target, bytes)
         } else {
           throw new Error(t('errors.cancelled'))
         }
       }
       if (instanceRef.current !== instance) return
       const previousBaselineStat = baselineStatRef.current
-      let nextBaselineStat: FileBaselineStat | null = null
-      // Our write becomes the new conflict baseline once committed. Never fail
-      // an already completed save if the follow-up stat call fails.
-      try {
-        const nextStat = await desktopApi.files.stat(target)
-        if (instanceRef.current !== instance) return
-        nextBaselineStat = nextStat.exists ? nextStat : null
-      } catch (err) {
-        console.warn('[WordEditor] post-save stat failed:', err)
-        if (instanceRef.current !== instance) return
-        nextBaselineStat = null
+      let nextBaselineStat: FileBaselineStat | null = fromSaveBaseline(saveResult?.savedBaseline)
+      if (!nextBaselineStat) {
+        // Our write becomes the new conflict baseline once committed. Never fail
+        // an already completed save if the follow-up stat call fails.
+        try {
+          const nextStat = await desktopApi.files.stat(target)
+          if (instanceRef.current !== instance) return
+          nextBaselineStat = nextStat.exists ? nextStat : null
+        } catch (err) {
+          console.warn('[WordEditor] post-save stat failed:', err)
+          if (instanceRef.current !== instance) return
+          nextBaselineStat = null
+        }
       }
       dirtyStateRef.current.syncContentFingerprint(readWordDocFingerprint())
       if (!isSamePath(target, filePath)) {

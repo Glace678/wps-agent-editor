@@ -255,6 +255,7 @@ export const STRUCTURAL_TESTS = [
   'test-resize-layout-raf-coalescing.mjs',
   'test-save-as-open-tab-guard.ts',
   'test-save-conflict-reload.ts',
+  'test-save-returned-baseline.ts',
   'test-session-cache-rate.ts',
   'test-shell-tab-identity-callbacks.mjs',
   'test-shortcut-settings-tab-navigation.mjs',

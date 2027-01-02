@@ -106,8 +106,9 @@ export function usePresentationFileActions({
     buffer: ArrayBuffer,
     options?: import('@/types/desktop-api').SaveDocumentOptions,
   ) => {
-    await saveFileBuffer(path, buffer, options)
+    const result = await saveFileBuffer(path, buffer, options)
     invalidatePreparedFileCache(path)
+    return result
   }, [])
 
   const save = useCallback(async () => {
