@@ -434,6 +434,10 @@ const MUTATING_COMMENT_EVENTS = new Set([
   'change-rejected',
 ])
 
+type WordEditorWithOriginalFileRelease = Editor & {
+  releaseOriginalFileSource?: () => boolean
+}
+
 type WordSuperdocWithCleanups = Omit<SuperDocInstance, 'toolbar'> & {
   __wordToolbarResizeCleanup?: () => void
   __wordToolbarOverflowCleanup?: () => void
@@ -441,6 +445,7 @@ type WordSuperdocWithCleanups = Omit<SuperDocInstance, 'toolbar'> & {
   __wordDocumentModeCleanup?: () => void
   __wordCommentsDirtyCleanup?: () => void
   __wpsDocxPackager?: (payload: WordExportSnapshotPayload) => Promise<Blob | null>
+  releaseOriginalFileSource?: () => boolean
   toolbar?: (SuperDocInstance['toolbar'] & WordColorToolbar & {
     config?: { texts?: Record<string, string> }
     emitCommand?: (payload: {
@@ -734,7 +739,6 @@ function WordSuperDocHost({
     initializingRef.current = true
     let cancelled = false
     let instance: SuperDocInstance | null = null
-    const initialDocument = initialDocumentRef.current
     const initialMode = prevModeRef.current
 
     void (async () => {
@@ -796,8 +800,8 @@ function WordSuperDocHost({
         if (toolbarRef.current) {
           config.toolbar = `#${CSS.escape(toolbarId)}`
         }
-        if (initialDocument !== null) {
-          config.document = initialDocument
+        if (initialDocumentRef.current !== null) {
+          config.document = initialDocumentRef.current
         }
         if (user) {
           config.user = user
@@ -806,6 +810,7 @@ function WordSuperDocHost({
           config.modules = modules
         }
         instance = new superdocMod.SuperDoc(config)
+        delete config.document
         superdocRef.current = instance
       } catch (initError: unknown) {
         if (!cancelled) {
@@ -892,6 +897,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
   const document = currentLoadedDocument?.file ?? null
   const documentRef = useRef<File | null>(null)
   documentRef.current = document
+  const hasSuperdocOriginalFileRef = useRef(false)
   const sourceDocumentWeakRef = useRef<WeakRef<File> | null>(null)
   const saveInFlightCountRef = useRef(0)
   const activeExportRef = useRef<ActiveWordExport | null>(null)
@@ -1641,6 +1647,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     const loadKey = `${filePath}:${reloadToken}`
     activeLoadKeyRef.current = loadKey
     setLoadedDocument(null)
+    hasSuperdocOriginalFileRef.current = false
     sourceDocumentWeakRef.current = null
     setError(null)
     setErrorDetail('')
@@ -1708,6 +1715,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
         } else {
           sourceDocumentWeakRef.current = null
         }
+        hasSuperdocOriginalFileRef.current = true
         setLoadedDocument({
           path: filePath,
           reloadToken,
@@ -1749,6 +1757,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
         prevInstance.__wpsDocxPackager = undefined
       }
       cleanupWordInstanceHooks(prevInstance)
+      hasSuperdocOriginalFileRef.current = false
       sourceDocumentWeakRef.current = null
       activeExportRef.current = null
       instanceRef.current = null
@@ -2403,15 +2412,24 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       isSaving: () => saveInFlightCountRef.current > 0 || activeExportRef.current !== null,
       hasPendingConflictReload: () => pendingConflictReloadRef.current !== null,
       isAgentMutating: () => documentBridge.isAgentMutating(),
-      hasCachedOriginalFile: () => documentRef.current !== null,
+      hasCachedOriginalFile: () =>
+        documentRef.current !== null || hasSuperdocOriginalFileRef.current,
       releaseOriginalFile: () => {
         documentRef.current = null
+        hasSuperdocOriginalFileRef.current = false
         setLoadedDocument((current) => {
           if (!current || current.path !== filePath || current.file === null) {
             return current
           }
           return { ...current, file: null }
         })
+        const superdocWithRelease = instanceRef.current as WordSuperdocWithCleanups | null
+        superdocWithRelease?.releaseOriginalFileSource?.()
+        const activeWordEditor = resolveWordEditor(
+          editorRef.current,
+          instanceRef.current,
+        ) as WordEditorWithOriginalFileRelease | null
+        activeWordEditor?.releaseOriginalFileSource?.()
       },
     })
   }, [filePath, readWordDocFingerprint])
