@@ -33,7 +33,16 @@ const committedPatches = [
   'patches/superdoc+1.44.0.patch',
 ]
 for (const patchFile of committedPatches) {
-  check(existsSync(path.join(root, patchFile)), `missing committed engine patch: ${patchFile}`)
+  const patchPath = path.join(root, patchFile)
+  const exists = existsSync(patchPath)
+  check(exists, `missing committed engine patch: ${patchFile}`)
+  if (exists) {
+    const patchSource = readText(patchPath)
+    check(
+      !/^\+[^\n]*\n\\ No newline at end of file$/m.test(patchSource),
+      `committed engine patch ${patchFile} has '\\ No newline at end of file' after an added '+' line (patch-package@8.0.1 drops that added line on fresh npm ci)`,
+    )
+  }
 }
 const patchesDir = path.join(root, 'patches')
 const committedPatchSet = new Set(committedPatches)
@@ -677,8 +686,9 @@ for (const dir of ['es', 'lib']) {
   check(
     errSrc.includes('function firstError(')
       && errSrc.includes('function createError(')
-      && errSrc.includes('function toFormulaError('),
-    `@fortune-sheet/formula-parser patch markers missing from ${dir}/error.js`,
+      && errSrc.includes('function toFormulaError(')
+      && /return null;\n\}\s*$/.test(errSrc),
+    `@fortune-sheet/formula-parser patch markers missing or truncated in ${dir}/error.js`,
   )
   const divFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', 'divide.js')
   const divSrc = existsSync(divFile) ? readText(divFile) : ''
