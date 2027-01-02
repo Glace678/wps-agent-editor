@@ -631,13 +631,13 @@ test.describe('Excel worksheet clarity & in-place cell editor alignment', () => 
       }
 
       // Close first Excel tab -> second Excel tab mounts.
-      const tabs = page.locator('[data-testid="shell-document-tab-bar"] [role="tab"]')
-      expect(await tabs.count()).toBe(2)
-      await tabs.first().locator('button').click()
+      const tabItems = page.locator('[data-testid="shell-document-tab-bar"] [data-document-tab-id]')
+      expect(await tabItems.count()).toBe(2)
+      await tabItems.first().locator('button:not([role="tab"])').click()
       await waitForWorksheetCanvas(page)
 
       // Close remaining Excel tab -> ExcelEditor unmounts completely.
-      await tabs.first().locator('button').click()
+      await tabItems.first().locator('button:not([role="tab"])').click()
       await expect(page.locator('.excel-editor-shell')).toHaveCount(0, { timeout: 10_000 })
       await page.waitForTimeout(200)
 

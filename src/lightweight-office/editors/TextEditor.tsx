@@ -22,7 +22,7 @@ import {
   type FileBaselineStat,
 } from '../utils/save-conflict'
 import { registerOpenTabsProvider, selectGuardedSaveAsPath } from '../utils/save-as-guard'
-import { DocumentTabBar } from '../components/DocumentTabBar'
+import { DocumentTabBar, getDocumentTabDomId } from '../components/DocumentTabBar'
 import { SaveConfirmDialog } from '../components/SaveConfirmDialog'
 import { GoToLineDialog } from './text-editor/dialogs/GoToLineDialog'
 import { InsertLinkDialog } from './text-editor/dialogs/InsertLinkDialog'
@@ -2344,6 +2344,8 @@ export function TextEditor({
           }}
           onNew={newDocument}
           testId="notepad-document-tab-bar"
+          panelId="notepad-document-tabpanel"
+          tabIdPrefix="notepad-document-tab-bar"
         />
       )}
 
@@ -2422,6 +2424,13 @@ export function TextEditor({
 
       <div
         ref={editorViewportRef}
+        id={showTabBar && tabs.length > 0 ? 'notepad-document-tabpanel' : undefined}
+        role={showTabBar && tabs.length > 0 ? 'tabpanel' : undefined}
+        aria-labelledby={
+          showTabBar && tabs.length > 0 && activeTabId
+            ? getDocumentTabDomId('notepad-document-tab-bar', activeTabId)
+            : undefined
+        }
         className="relative min-h-0 min-w-0 w-full max-w-full flex-1 self-stretch overflow-hidden bg-white dark:bg-[#1e1e1e]"
         data-testid="text-editor-viewport"
       >

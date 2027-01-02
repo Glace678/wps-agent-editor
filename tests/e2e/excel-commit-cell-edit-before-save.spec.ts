@@ -237,9 +237,9 @@ test.describe('Excel commit active cell edit before save and dirty probe', () =>
 
     // Closing the tab right after saving should NOT open SaveConfirmDialog because the document is clean.
     const tabCloseButton = page.getByTestId('shell-document-tab-bar')
-      .getByRole('tab')
+      .locator('[data-document-tab-id]')
       .filter({ hasText: 'commit-cell-edit.xlsx' })
-      .locator('button')
+      .locator('button:not([role="tab"])')
     await tabCloseButton.click()
     await expect(page.getByRole('dialog')).toHaveCount(0)
   })
@@ -257,9 +257,9 @@ test.describe('Excel commit active cell edit before save and dirty probe', () =>
 
     // Click the tab close button while cell edit is still uncommitted.
     const tabCloseButton = page.getByTestId('shell-document-tab-bar')
-      .getByRole('tab')
+      .locator('[data-document-tab-id]')
       .filter({ hasText: 'commit-cell-edit.xlsx' })
-      .locator('button')
+      .locator('button:not([role="tab"])')
     await tabCloseButton.click()
 
     // SaveConfirmDialog must appear because the dirty probe detects the uncommitted cell edit.
