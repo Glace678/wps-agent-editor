@@ -1295,6 +1295,215 @@ async function main() {
     )
   }
 
+  // 9. SuperDoc module-level measurement caches (text, font, table cell, autofit) clear on
+  //    clearMeasurementCache(), multi-instance Editor destroy only clears on last instance,
+  //    ESM & CJS chunks stay in parity, and WordEditor wires hidden-window eviction without
+  //    importing superdoc at top level.
+  {
+    const wordEditorSrc = readFileSync(
+      path.join(root, 'src', 'lightweight-office', 'editors', 'WordEditor.tsx'),
+      'utf8',
+    )
+    assert.doesNotMatch(
+      wordEditorSrc,
+      /import\s+[^'"]*from\s+['"]superdoc['"]/,
+      'WordEditor must not statically import superdoc at module top level',
+    )
+    assert.match(
+      wordEditorSrc,
+      /registerCacheEvictionParticipant\(\{\s*id:\s*'superdoc-measurement-cache'/,
+      'WordEditor must register superdoc-measurement-cache eviction participant',
+    )
+    assert.match(
+      wordEditorSrc,
+      /\.clearMeasurementCache/,
+      'WordEditor must resolve Editor.clearMeasurementCache via mounted editor constructor',
+    )
+
+    const srcChunks = readdirSync(chunksDir)
+      .filter((name) => /^src-.*\.(?:es\.js|cjs)$/.test(name))
+      .sort()
+    assert.equal(srcChunks.length, 2, `Expected ESM and CJS src chunks, found ${srcChunks.length}`)
+
+    for (const chunkName of srcChunks) {
+      const srcCode = readFileSync(path.join(chunksDir, chunkName), 'utf8')
+      for (const marker of [
+        'var activeEditorInstanceCount = 0;',
+        '#measurementCacheReleased = false;',
+        'activeEditorInstanceCount += 1;',
+        'if (activeEditorInstanceCount <= 1) clearMeasurementCache();',
+        'if (activeEditorInstanceCount === 0) clearMeasurementCache();',
+        'Editor.clearMeasurementCache = clearMeasurementCache;',
+        'typeof fontMetricsCache?.clear === "function"',
+        'typeof tableCellMetricsCache?.clear === "function"',
+        'typeof autoFitTableResultCache?.clear === "function"',
+      ]) {
+        assert.ok(
+          srcCode.includes(marker),
+          `${chunkName} missing measurement cache cleanup marker: ${marker}`,
+        )
+      }
+
+      // Extract the real measurement cache block from each chunk and verify behavior.
+      const measureStart = srcCode.indexOf('var maxSize = 32768;')
+      const measureEnd = srcCode.indexOf('\nfunction clearFontMetricsCache()', measureStart)
+      assert.ok(measureStart > 0 && measureEnd > measureStart, `Failed to locate measurement caches in ${chunkName}`)
+      const measureSnippet = srcCode.slice(measureStart, measureEnd)
+
+      const buildHarness = new Function(
+        'tableCellMetricsCache',
+        'autoFitTableResultCache',
+        `
+        ${measureSnippet}
+        return {
+          getMeasuredTextWidth,
+          getFontMetrics,
+          clearMeasurementCache,
+          getSizes: () => ({
+            cache: cache.size,
+            prevCache: prevCache.size,
+            fontMetricsCache: fontMetricsCache.size,
+          }),
+          promoteGeneration: () => {
+            prevCache = cache;
+            cache = new Map();
+          },
+        };
+        `,
+      ) as (
+        tableCache: Map<string, unknown>,
+        autoFitCache: Map<string, unknown>,
+      ) => {
+        getMeasuredTextWidth: (
+          text: string,
+          font: string,
+          letterSpacing: number,
+          ctx: { font: string; measureText: (t: string) => { width: number; actualBoundingBoxAscent?: number; actualBoundingBoxDescent?: number } },
+        ) => number
+        getFontMetrics: (
+          ctx: { font: string; measureText: (t: string) => { width: number; actualBoundingBoxAscent?: number; actualBoundingBoxDescent?: number } },
+          fontInfo: { fontFamily: string; fontSize: number; bold?: boolean; italic?: boolean },
+          mode: string,
+          fonts: { fallbackStack: string[]; deterministicFamily: string },
+        ) => { ascent: number; descent: number }
+        clearMeasurementCache: () => void
+        getSizes: () => { cache: number; prevCache: number; fontMetricsCache: number }
+        promoteGeneration: () => void
+      }
+
+      const mockTableCellCache = new Map<string, unknown>()
+      const mockAutoFitCache = new Map<string, unknown>()
+      const harness = buildHarness(mockTableCellCache, mockAutoFitCache)
+      const mockCtx = {
+        font: '',
+        measureText: (text: string) => ({
+          width: text.length * 8,
+          actualBoundingBoxAscent: 11,
+          actualBoundingBoxDescent: 3,
+        }),
+      }
+
+      // Populate prevCache, cache, fontMetricsCache, tableCellMetricsCache, autoFitTableResultCache.
+      harness.getMeasuredTextWidth('prev-gen-text', '12px Arial', 0, mockCtx)
+      harness.promoteGeneration()
+      harness.getMeasuredTextWidth('curr-gen-text', '12px Arial', 0, mockCtx)
+      harness.getFontMetrics(
+        mockCtx,
+        { fontFamily: 'Arial', fontSize: 12 },
+        'browser',
+        { fallbackStack: [], deterministicFamily: 'Noto Sans' },
+      )
+      mockTableCellCache.set('cell-1', { width: 100 })
+      mockAutoFitCache.set('tbl-1', { colWidths: [100] })
+
+      assert.deepEqual(harness.getSizes(), { cache: 1, prevCache: 1, fontMetricsCache: 1 })
+      assert.equal(mockTableCellCache.size, 1)
+      assert.equal(mockAutoFitCache.size, 1)
+
+      // clearMeasurementCache() must clear all 5 caches to 0.
+      harness.clearMeasurementCache()
+      assert.deepEqual(
+        harness.getSizes(),
+        { cache: 0, prevCache: 0, fontMetricsCache: 0 },
+        `[${chunkName}] clearMeasurementCache() must clear cache, prevCache, and fontMetricsCache`,
+      )
+      assert.equal(mockTableCellCache.size, 0, `[${chunkName}] clearMeasurementCache() must clear tableCellMetricsCache`)
+      assert.equal(mockAutoFitCache.size, 0, `[${chunkName}] clearMeasurementCache() must clear autoFitTableResultCache`)
+
+      // Multi-instance activeEditorInstanceCount & idempotent destroy() contract:
+      // destroying 1 of 2 instances must preserve caches; repeated destroy() must be idempotent;
+      // destroying the final instance must clear caches.
+      const buildMultiInstanceHarness = new Function(
+        'clearMeasurementCache',
+        `
+        var activeEditorInstanceCount = 0;
+        class MockEditor {
+          #measurementCacheReleased = false;
+          #editorLifecycleState = "ready";
+          constructor() {
+            activeEditorInstanceCount += 1;
+          }
+          unloadDocument() {
+            if (activeEditorInstanceCount <= 1) clearMeasurementCache();
+          }
+          destroy() {
+            if (this.#editorLifecycleState === "ready") {
+              this.unloadDocument();
+              this.#editorLifecycleState = "closed";
+            }
+            if (this.#editorLifecycleState === "destroyed") return;
+            this.#editorLifecycleState = "destroyed";
+            if (!this.#measurementCacheReleased) {
+              this.#measurementCacheReleased = true;
+              activeEditorInstanceCount = Math.max(0, activeEditorInstanceCount - 1);
+              if (activeEditorInstanceCount === 0) clearMeasurementCache();
+            }
+          }
+        }
+        MockEditor.clearMeasurementCache = clearMeasurementCache;
+        return { MockEditor, getCount: () => activeEditorInstanceCount };
+        `,
+      ) as (clearFn: () => void) => {
+        MockEditor: (new () => { unloadDocument: () => void; destroy: () => void }) & {
+          clearMeasurementCache: () => void
+        }
+        getCount: () => number
+      }
+
+      const { MockEditor, getCount } = buildMultiInstanceHarness(harness.clearMeasurementCache)
+      const ed1 = new MockEditor()
+      const ed2 = new MockEditor()
+      assert.equal(getCount(), 2)
+
+      harness.getMeasuredTextWidth('shared-doc-text', '12px Arial', 0, mockCtx)
+      mockTableCellCache.set('cell-live', { width: 50 })
+      assert.equal(harness.getSizes().cache, 1)
+
+      // Destroying first editor while second is still active must NOT clear caches.
+      ed1.destroy()
+      assert.equal(getCount(), 1)
+      assert.equal(harness.getSizes().cache, 1, `[${chunkName}] destroying 1 of 2 editors must keep shared cache warm`)
+      assert.equal(mockTableCellCache.size, 1)
+
+      // Repeated destroy() on first editor must be idempotent.
+      ed1.destroy()
+      assert.equal(getCount(), 1)
+      assert.equal(harness.getSizes().cache, 1)
+
+      // Destroying final active editor must clear all measurement caches.
+      ed2.destroy()
+      assert.equal(getCount(), 0)
+      assert.equal(harness.getSizes().cache, 0, `[${chunkName}] destroying final editor must clear text cache`)
+      assert.equal(mockTableCellCache.size, 0, `[${chunkName}] destroying final editor must clear table cell cache`)
+
+      // Static Editor.clearMeasurementCache clears cache on demand (e.g. hidden-window eviction).
+      harness.getMeasuredTextWidth('hidden-evict-text', '12px Arial', 0, mockCtx)
+      assert.equal(harness.getSizes().cache, 1)
+      MockEditor.clearMeasurementCache()
+      assert.equal(harness.getSizes().cache, 0)
+    }
+  }
+
 
   console.log('word memory cleanup regression tests passed')
 }
