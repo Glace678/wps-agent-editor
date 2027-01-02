@@ -483,6 +483,367 @@ assert.ok(
   candidateViewportUpdates <= 5,
   `expected candidate textViewport updates <= 5, got ${candidateViewportUpdates}`,
 )
+
+// ---------------------------------------------------------------------------
+// 6. Analytical computePdfPageBands vs DOM measurePageBands parity (single &
+//    two-page, mixed page sizes, 0/90/180/270 rotations)
+// ---------------------------------------------------------------------------
+{
+  const { computePdfPageBands } = (await import('../src/lightweight-office/editors/pdf-view-layout')) as {
+    computePdfPageBands: (
+      pages: ReadonlyArray<{ index: number; width: number; height: number }>,
+      rotation: 0 | 90 | 180 | 270,
+      displayWidth: number,
+      layout: 'single' | 'two',
+    ) => Array<{ index: number; top: number; height: number; bottom: number }>
+  }
+
+  const mixedPages = [
+    { index: 0, width: 612, height: 792 }, // A4/Letter portrait
+    { index: 1, width: 792, height: 612 }, // landscape
+    { index: 2, width: 595, height: 842 }, // A4 portrait
+    { index: 3, width: 842, height: 595 }, // A4 landscape
+    { index: 4, width: 400, height: 900 }, // tall narrow
+    { index: 5, width: 900, height: 300 }, // short wide
+    { index: 6, width: 612, height: 792 }, // odd trailing page
+  ]
+
+  function buildSimulatedDomElement(
+    pages: ReadonlyArray<{ index: number; width: number; height: number }>,
+    rotation: 0 | 90 | 180 | 270,
+    displayWidth: number,
+    layout: 'single' | 'two',
+    scrollTop: number,
+  ): HTMLElement {
+    const viewportTop = 48
+    const heights = pages.map((page) => {
+      const rotatedWidth = rotation === 90 || rotation === 270 ? page.height : page.width
+      const rotatedHeight = rotation === 90 || rotation === 270 ? page.width : page.height
+      return Math.max(64, Math.round(displayWidth * rotatedHeight / rotatedWidth))
+    })
+    const domBands = layout === 'two' ? buildTwoPageBands(heights) : buildSinglePageBands(heights)
+    const nodes = domBands.map((band) => ({
+      dataset: { pageNum: String(band.index + 1) },
+      getBoundingClientRect: () => ({
+        top: band.top - scrollTop + viewportTop,
+        bottom: band.bottom - scrollTop + viewportTop,
+        height: band.bottom - band.top,
+      }),
+    }))
+    return {
+      scrollTop,
+      clientHeight: 800,
+      getBoundingClientRect: () => ({ top: viewportTop, bottom: viewportTop + 800, height: 800 }),
+      querySelectorAll: () => nodes,
+    } as unknown as HTMLElement
+  }
+
+  for (const layout of ['single', 'two'] as const) {
+    for (const rotation of [0, 90, 180, 270] as const) {
+      for (const displayWidth of [640, 960]) {
+        const analytical = computePdfPageBands(mixedPages, rotation, displayWidth, layout)
+        const simulatedEl = buildSimulatedDomElement(mixedPages, rotation, displayWidth, layout, 320)
+        const measured = measurePageBands(simulatedEl)
+
+        assert.equal(analytical.length, measured.length, `${layout}/rot=${rotation}: band count mismatch`)
+        for (let i = 0; i < analytical.length; i += 1) {
+          assert.equal(analytical[i].index, measured[i].index, `${layout}/rot=${rotation}[${i}]: index mismatch`)
+          assert.ok(
+            Math.abs(analytical[i].top - measured[i].top) <= 1,
+            `${layout}/rot=${rotation}[${i}]: top diff > 1px (${analytical[i].top} vs ${measured[i].top})`,
+          )
+          assert.ok(
+            Math.abs(analytical[i].bottom - measured[i].bottom) <= 1,
+            `${layout}/rot=${rotation}[${i}]: bottom diff > 1px (${analytical[i].bottom} vs ${measured[i].bottom})`,
+          )
+        }
+
+        const maxBottom = Math.max(...measured.map((band) => band.bottom))
+        for (let viewTop = 0; viewTop <= maxBottom + 100; viewTop += 150) {
+          const expected = computeVisiblePageRange(measured, viewTop, viewTop + 800, 0, mixedPages.length)
+          const actual = computeVisiblePageRange(analytical, viewTop, viewTop + 800, 0, mixedPages.length)
+          assert.deepEqual(
+            actual,
+            expected,
+            `${layout}/rot=${rotation}/w=${displayWidth}@${viewTop}: computeVisiblePageRange mismatch`,
+          )
+        }
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 7. React hook test: analytical pageBands triggers 0 DOM queries; mismatched
+//    or omitted pageBands falls back to measurePageBands
+// ---------------------------------------------------------------------------
+{
+  const { JSDOM } = await import('jsdom')
+  const { computePdfPageBands } = (await import('../src/lightweight-office/editors/pdf-view-layout')) as {
+    computePdfPageBands: (
+      pages: ReadonlyArray<{ index: number; width: number; height: number }>,
+      rotation: 0 | 90 | 180 | 270,
+      displayWidth: number,
+      layout: 'single' | 'two',
+    ) => Array<{ index: number; top: number; height: number; bottom: number }>
+  }
+  const { usePdfPageVisibility } = (await import(visibilityModulePath)) as {
+    usePdfPageVisibility: (options: Record<string, unknown>) => void
+  }
+
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://localhost/',
+    pretendToBeVisual: true,
+  })
+  const saved = new Map<string, PropertyDescriptor | undefined>()
+  const env: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    navigator: dom.window.navigator,
+    HTMLElement: dom.window.HTMLElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    requestAnimationFrame: (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0),
+    cancelAnimationFrame: (id: number) => clearTimeout(id),
+    IS_REACT_ACT_ENVIRONMENT: true,
+  }
+  for (const [key, value] of Object.entries(env)) {
+    saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key))
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
+  }
+
+  const { act, createElement, useRef, useState } = await import('react')
+  const { createRoot } = await import('react-dom/client')
+  const root = createRoot(dom.window.document.getElementById('root')!)
+
+  const testPages = [
+    { index: 0, width: 612, height: 792 },
+    { index: 1, width: 792, height: 612 },
+    { index: 2, width: 612, height: 792 },
+    { index: 3, width: 612, height: 792 },
+  ]
+
+  let querySelectorAllCount = 0
+  let getBoundingClientRectCount = 0
+  let latestCurrentPage = 1
+  let latestVisiblePages: number[] = []
+  let scrollEl: HTMLDivElement | null = null
+
+  function HookHarness({
+    displayWidth,
+    layout,
+    rotation,
+    passedBands,
+  }: {
+    displayWidth: number
+    layout: 'single' | 'two'
+    rotation: 0 | 90 | 180 | 270
+    passedBands?: readonly PdfPageBand[]
+  }) {
+    const scrollRef = useRef<HTMLDivElement | null>(null)
+    const [currentPage, setCurrentPage] = useState(1)
+    const currentPageRef = useRef(currentPage)
+    currentPageRef.current = currentPage
+    const [, setTextViewport] = useState({ top: 0, bottom: 800 })
+    const [visiblePages, setVisiblePages] = useState<number[]>([])
+    const [, setRenderTargets] = useState<number[]>([])
+
+    latestCurrentPage = currentPage
+    latestVisiblePages = visiblePages
+
+    usePdfPageVisibility({
+      scrollRef,
+      pages: testPages,
+      pageBands: passedBands,
+      currentPageRef,
+      setCurrentPage,
+      setTextViewport,
+      setVisiblePages,
+      setRenderTargets,
+      displayWidth,
+      viewportHeight: 800,
+      layout,
+      rotation,
+    })
+
+    const expectedBands = computePdfPageBands(testPages, rotation, displayWidth, layout)
+
+    return createElement(
+      'div',
+      {
+        ref: (node: HTMLDivElement | null) => {
+          scrollRef.current = node
+          scrollEl = node
+          if (!node) {
+            return
+          }
+          Object.defineProperty(node, 'clientHeight', { configurable: true, value: 800 })
+          const origQuerySelectorAll = node.querySelectorAll.bind(node)
+          node.querySelectorAll = ((selector: string) => {
+            querySelectorAllCount += 1
+            return origQuerySelectorAll(selector)
+          }) as typeof node.querySelectorAll
+          node.getBoundingClientRect = () => {
+            getBoundingClientRectCount += 1
+            return { top: 0, bottom: 800, left: 0, right: 1000, width: 1000, height: 800, x: 0, y: 0, toJSON: () => ({}) }
+          }
+        },
+      },
+      testPages.map((page, index) => {
+        const band = expectedBands[index]
+        return createElement('div', {
+          key: page.index,
+          'data-page-num': String(index + 1),
+          ref: (el: HTMLDivElement | null) => {
+            if (!el) {
+              return
+            }
+            el.getBoundingClientRect = () => {
+              getBoundingClientRectCount += 1
+              const st = scrollEl?.scrollTop ?? 0
+              return {
+                top: band.top - st,
+                bottom: band.bottom - st,
+                left: 0,
+                right: displayWidth,
+                width: displayWidth,
+                height: band.height,
+                x: 0,
+                y: band.top - st,
+                toJSON: () => ({}),
+              }
+            }
+          },
+        })
+      }),
+    )
+  }
+
+  try {
+    // 7a. Passing valid analytical pageBands: 0 DOM queries across zoom, rotation, layout switch, and scroll
+    const bands800 = computePdfPageBands(testPages, 0, 800, 'single')
+    await act(async () => {
+      root.render(createElement(HookHarness, { displayWidth: 800, layout: 'single', rotation: 0, passedBands: bands800 }))
+    })
+    assert.equal(querySelectorAllCount, 0, 'analytical pageBands must not call querySelectorAll on mount')
+    assert.equal(getBoundingClientRectCount, 0, 'analytical pageBands must not call getBoundingClientRect on mount')
+    assert.equal(latestCurrentPage, 1)
+    assert.deepEqual(latestVisiblePages, [0])
+
+    // Zoom + rotation + two-page switch
+    const bands1200Rot = computePdfPageBands(testPages, 90, 1200, 'two')
+    await act(async () => {
+      root.render(createElement(HookHarness, { displayWidth: 1200, layout: 'two', rotation: 90, passedBands: bands1200Rot }))
+    })
+    assert.equal(querySelectorAllCount, 0, 'analytical pageBands must not call querySelectorAll on zoom/rotate/layout')
+    assert.equal(getBoundingClientRectCount, 0, 'analytical pageBands must not call getBoundingClientRect on zoom/rotate/layout')
+    assert.deepEqual(latestVisiblePages, [0, 1])
+
+    // Scroll to second spread
+    await act(async () => {
+      scrollEl!.scrollTop = bands1200Rot[2].top
+      scrollEl!.dispatchEvent(new dom.window.Event('scroll'))
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    })
+    assert.equal(querySelectorAllCount, 0, 'analytical pageBands must not call querySelectorAll on scroll')
+    assert.equal(getBoundingClientRectCount, 0, 'analytical pageBands must not call getBoundingClientRect on scroll')
+    assert.equal(latestCurrentPage, 3)
+
+    // 7b. Mismatched length pageBands must safely fall back to measurePageBands
+    const staleBands = bands1200Rot.slice(0, 2)
+    await act(async () => {
+      root.render(createElement(HookHarness, { displayWidth: 900, layout: 'single', rotation: 0, passedBands: staleBands }))
+    })
+    assert.ok(querySelectorAllCount > 0, 'mismatched pageBands length must fall back to measurePageBands')
+    assert.ok(getBoundingClientRectCount > 0, 'mismatched pageBands length must measure DOM rects')
+
+    // 7c. Omitted pageBands preserves backward-compatible fallback
+    querySelectorAllCount = 0
+    getBoundingClientRectCount = 0
+    await act(async () => {
+      root.render(createElement(HookHarness, { displayWidth: 700, layout: 'single', rotation: 0, passedBands: undefined }))
+    })
+    assert.ok(querySelectorAllCount > 0, 'omitted pageBands must fall back to measurePageBands')
+    assert.ok(getBoundingClientRectCount > 0, 'omitted pageBands must measure DOM rects')
+  } finally {
+    await act(async () => {
+      root.unmount()
+    })
+    for (const [key, desc] of saved) {
+      if (desc) {
+        Object.defineProperty(globalThis, key, desc)
+      } else {
+        delete (globalThis as Record<string, unknown>)[key]
+      }
+    }
+    dom.window.close()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 8. 5-run A/B zoom benchmark: 200-page PDF x 10 zoom steps
+// ---------------------------------------------------------------------------
+{
+  const { computePdfPageBands } = (await import('../src/lightweight-office/editors/pdf-view-layout')) as {
+    computePdfPageBands: (
+      pages: ReadonlyArray<{ index: number; width: number; height: number }>,
+      rotation: 0 | 90 | 180 | 270,
+      displayWidth: number,
+      layout: 'single' | 'two',
+    ) => Array<{ index: number; top: number; height: number; bottom: number }>
+  }
+
+  const ZOOM_PAGE_COUNT = 200
+  const ZOOM_STEPS = [600, 680, 760, 840, 920, 1000, 1080, 1160, 1240, 1320]
+  const ZOOM_RUNS = 5
+  const pages200 = Array.from({ length: ZOOM_PAGE_COUNT }, (_, index) => ({
+    index,
+    width: index % 5 === 0 ? 792 : 612,
+    height: index % 5 === 0 ? 612 : 792,
+  }))
+
+  const baselineZoomTimes: number[] = []
+  const analyticalZoomTimes: number[] = []
+  let baselineZoomDomQueries = 0
+  let analyticalZoomDomQueries = 0
+
+  for (let run = 0; run < ZOOM_RUNS; run += 1) {
+    const dom = createMock500PageDom(ZOOM_PAGE_COUNT, 1000, VIEWPORT_HEIGHT)
+    const t0 = performance.now()
+    for (let step = 0; step < ZOOM_STEPS.length; step += 1) {
+      const bands = measurePageBands(dom.element)
+      computeVisiblePageRange(bands, 2400, 2400 + VIEWPORT_HEIGHT, 0, ZOOM_PAGE_COUNT)
+    }
+    const t1 = performance.now()
+    baselineZoomTimes.push(t1 - t0)
+    if (run === 0) {
+      baselineZoomDomQueries = dom.getDomQueryCount()
+    }
+
+    const precomputedSteps = ZOOM_STEPS.map((width) => computePdfPageBands(pages200, 0, width, 'single'))
+    const t2 = performance.now()
+    for (let step = 0; step < precomputedSteps.length; step += 1) {
+      computeVisiblePageRange(precomputedSteps[step], 2400, 2400 + VIEWPORT_HEIGHT, 0, ZOOM_PAGE_COUNT)
+    }
+    const t3 = performance.now()
+    analyticalZoomTimes.push(t3 - t2)
+  }
+
+  baselineZoomTimes.sort((a, b) => a - b)
+  analyticalZoomTimes.sort((a, b) => a - b)
+  const baseZoomMedian = percentile(baselineZoomTimes, 50)
+  const candZoomMedian = percentile(analyticalZoomTimes, 50)
+
+  console.log(
+    `[pdf-page-visibility-zoom-perf] ${ZOOM_RUNS} runs x ${ZOOM_STEPS.length} zoom steps (${ZOOM_PAGE_COUNT} pages):\n`
+    + `  baseline (measurePageBands): queries=${baselineZoomDomQueries}, median=${baseZoomMedian.toFixed(4)}ms\n`
+    + `  analytical (reuse pageBands): queries=${analyticalZoomDomQueries}, median=${candZoomMedian.toFixed(4)}ms`,
+  )
+
+  assert.equal(baselineZoomDomQueries, ZOOM_PAGE_COUNT * ZOOM_STEPS.length)
+  assert.equal(analyticalZoomDomQueries, 0)
+  assert.ok(candZoomMedian < 1, `expected analytical 10-step zoom median < 1ms, got ${candZoomMedian.toFixed(4)}ms`)
+}
 }
 
 main().catch((error) => {
