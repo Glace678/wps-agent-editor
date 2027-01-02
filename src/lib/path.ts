@@ -45,12 +45,18 @@ export function extensionOf(path: string): string {
  * Backslashes → forward slashes; repeated interior separators collapsed to one;
  * trailing slashes stripped from non-root paths (POSIX `/` and Windows drive
  * roots like `C:/` keep their root slash, while UNC share roots converge to
- * `//server/share`). Leading UNC prefixes (`\\host` or `//host`) keep their
- * leading `//` so UNC share paths never collide with POSIX root paths.
+ * `//server/share`). Windows verbatim prefixes (`\\?\C:\...` and `\\?\UNC\...`)
+ * are stripped before UNC detection so verbatim and ordinary paths normalize
+ * identically, while non-drive device namespaces (`\\?\Volume{...}\`) and
+ * leading UNC prefixes (`\\host` or `//host`) keep their leading `//` so UNC
+ * share paths never collide with POSIX root paths.
  */
 export function normalizePath(path: string): string {
-  const isUnc = /^(?:\\\\|\/\/)[^\\/]/.test(path)
-  const collapsed = path.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
+  const stripped = path
+    .replace(/^(?:\\\\|\/\/)\?(?:\\|\/)UNC(?:\\|\/)/i, '//')
+    .replace(/^(?:\\\\|\/\/)\?(?:\\|\/)([a-z]:(?:\\|\/|$))/i, '$1')
+  const isUnc = /^(?:\\\\|\/\/)[^\\/]/.test(stripped)
+  const collapsed = stripped.replace(/\\/g, '/').replace(/\/{2,}/g, '/')
   const withPrefix = isUnc ? `/${collapsed}` : collapsed
   if (withPrefix === '/' || /^[a-z]:\/$/i.test(withPrefix)) {
     return withPrefix
