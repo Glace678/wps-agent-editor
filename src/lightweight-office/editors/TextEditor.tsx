@@ -375,11 +375,15 @@ export function TextEditor({
     })
   }, [])
 
+  const resetCompositionState = useCallback(() => {
+    composingRef.current = false
+    compositionBaselineRef.current = null
+  }, [])
+
   const restoreTab = useCallback((tab: TextTab) => {
     textRef.current = tab.text
     savedTextRef.current = tab.savedText
-    composingRef.current = false
-    compositionBaselineRef.current = null
+    resetCompositionState()
     currentPathRef.current = tab.path
     displayNameRef.current = tab.name
     dirtyRef.current = tab.dirty
@@ -403,7 +407,7 @@ export function TextEditor({
     syncHistoryState()
     documentBridge.setPlainText(tab.text, resolveTextEditorBridgePath(tab.path, tab.name), 'system')
     requestAnimationFrame(() => focusSelection(tab.selection.start, tab.selection.end))
-  }, [focusSelection, setIsDirty, syncHistoryState])
+  }, [focusSelection, resetCompositionState, setIsDirty, syncHistoryState])
 
   const syncBridge = useCallback((value: string) => {
     const bridgePath = resolveTextEditorBridgePath(currentPathRef.current, displayNameRef.current)
@@ -520,8 +524,7 @@ export function TextEditor({
     ) => {
       textRef.current = value
       savedTextRef.current = value
-      composingRef.current = false
-      compositionBaselineRef.current = null
+      resetCompositionState()
       currentPathRef.current = path
       displayNameRef.current = name
       dirtyRef.current = false
@@ -548,7 +551,7 @@ export function TextEditor({
       documentBridge.setPlainText(value, resolveTextEditorBridgePath(path, name), bridgeSource)
       registerLoadedTab(value, path, name, nextEncoding, nextEnding, baselineStat)
     },
-    [registerLoadedTab, setIsDirty, syncHistoryState],
+    [registerLoadedTab, resetCompositionState, setIsDirty, syncHistoryState],
   )
 
   // Menu and keyboard handlers have no awaiting caller. Keep the draft intact
@@ -911,11 +914,16 @@ export function TextEditor({
     if (markdownView !== 'formatted') {
       previewSelectionRef.current = null
       setHasPreviewSelection(false)
-      return
+      return () => {
+        resetCompositionState()
+      }
     }
     document.addEventListener('selectionchange', capturePreviewSelection)
-    return () => document.removeEventListener('selectionchange', capturePreviewSelection)
-  }, [capturePreviewSelection, markdownView, previewSelectionRef])
+    return () => {
+      document.removeEventListener('selectionchange', capturePreviewSelection)
+      resetCompositionState()
+    }
+  }, [capturePreviewSelection, markdownView, previewSelectionRef, resetCompositionState])
 
   const replaceSelection = useCallback(
     (replacement: string, selectReplacement = false) => {
@@ -940,9 +948,8 @@ export function TextEditor({
   }, [])
 
   const finishTextareaComposition = useCallback((target: HTMLTextAreaElement) => {
-    composingRef.current = false
     const baseline = compositionBaselineRef.current ?? history.current?.text ?? textRef.current
-    compositionBaselineRef.current = null
+    resetCompositionState()
     const finalValue = target.value
     const start = target.selectionStart
     const end = target.selectionEnd
@@ -954,7 +961,7 @@ export function TextEditor({
       selectionRef.current = { start, end }
       setSelection({ start, end })
     }
-  }, [applyText, history])
+  }, [applyText, history, resetCompositionState])
 
   const handleTextareaCompositionEnd = useCallback(
     (event: ReactCompositionEvent<HTMLTextAreaElement>) => {
@@ -1560,7 +1567,106 @@ export function TextEditor({
     [applyText, currentSelection, focusSelection],
   )
 
+  const readPreviewSourceForTarget = useCallback((target: HTMLElement | null): string | null => {
+    const root = previewRef.current
+    if (!root) return null
+    const cell = target?.closest?.('th, td') as HTMLTableCellElement | null
+    const markdownRegion = target?.closest?.(
+      '[data-notepad-markdown-region]',
+    ) as HTMLElement | null
+
+    if (documentType === 'markdown' && cell && root.contains(cell)) {
+      const table = cell.closest('table') as HTMLTableElement | null
+      if (!table) return null
+      const rawIndex = table.getAttribute('data-notepad-table-index')
+      const tableIndex = rawIndex !== null
+        ? Number.parseInt(rawIndex, 10)
+        : Array.from(root.querySelectorAll('table')).indexOf(table)
+      if (tableIndex < 0) return null
+      return replaceTableInSource(
+        textRef.current,
+        tableIndex,
+        serializeTableElement(table),
+      )
+    }
+    if (documentType === 'markdown' && markdownRegion && root.contains(markdownRegion)) {
+      const regionIndex = Number.parseInt(
+        markdownRegion.getAttribute('data-notepad-markdown-region') ?? '',
+        10,
+      )
+      if (!Number.isInteger(regionIndex)) return null
+      return replaceMarkdownBodyRegion(
+        textRef.current,
+        regionIndex,
+        serializeMarkdownBodyRegion(markdownRegion),
+      )
+    }
+    if (documentType === 'plain') {
+      return serializePlainTextTableDocument(root)
+    }
+    return null
+  }, [documentType, previewRef])
+
+  const finishPreviewComposition = useCallback((target: HTMLElement | null) => {
+    const baseline = compositionBaselineRef.current ?? history.current?.text ?? textRef.current
+    resetCompositionState()
+    if (tableHistoryTimerRef.current) {
+      clearTimeout(tableHistoryTimerRef.current)
+      tableHistoryTimerRef.current = null
+    }
+    const next = readPreviewSourceForTarget(target) ?? textRef.current
+    const caret = selectionRef.current
+    if (next !== baseline) {
+      livePreviewSourceRef.current = next
+      lastPreviewShellRef.current = stripTableRegions(next)
+      applyText(next, caret.start, caret.end, true, true, true)
+    } else if (next !== textRef.current) {
+      livePreviewSourceRef.current = next
+      lastPreviewShellRef.current = stripTableRegions(next)
+      applyText(next, caret.start, caret.end, false, false, false)
+    }
+  }, [applyText, history, lastPreviewShellRef, livePreviewSourceRef, readPreviewSourceForTarget, resetCompositionState])
+
+  const flushActiveComposition = useCallback(() => {
+    if (!composingRef.current) {
+      return
+    }
+    if (markdownView === 'formatted') {
+      const root = previewRef.current
+      let previewTarget: HTMLElement | null = root
+      if (root) {
+        const activeEl = document.activeElement
+        const currentSel = window.getSelection()
+        const selectionEl = currentSel?.anchorNode ? elementForNode(currentSel.anchorNode) : null
+        if (activeEl instanceof HTMLElement && root.contains(activeEl)) {
+          previewTarget = activeEl
+        } else if (selectionEl instanceof HTMLElement && root.contains(selectionEl)) {
+          previewTarget = selectionEl
+        } else {
+          previewTarget = root.querySelector<HTMLElement>('[data-notepad-markdown-region]') ?? root
+        }
+      }
+      finishPreviewComposition(previewTarget)
+      return
+    }
+    const editor = textareaRef.current
+    if (editor) {
+      finishTextareaComposition(editor)
+      return
+    }
+    resetCompositionState()
+  }, [finishPreviewComposition, finishTextareaComposition, markdownView, previewRef, resetCompositionState])
+
+  const switchMarkdownView = useCallback((next: 'formatted' | 'syntax') => {
+    if (next === markdownView) {
+      return
+    }
+    flushActiveComposition()
+    setMarkdownView(next)
+  }, [flushActiveComposition, markdownView])
+
   const insertTable = useCallback((rows: number, columns: number) => {
+    flushActiveComposition()
     const { source, range } = resolveNotepadTableCaret(
       textRef.current, currentSelection(), markdownView === 'formatted' ? previewRef.current : null,
       previewSelectionRef.current, documentType,
@@ -1584,8 +1690,8 @@ export function TextEditor({
     livePreviewSourceRef.current = null
     lastPreviewShellRef.current = null
     applyText(insertion.source, insertion.caret, insertion.caret, true)
-    setMarkdownView('formatted')
-  }, [applyText, currentSelection, documentType, markdownView])
+    switchMarkdownView('formatted')
+  }, [applyText, currentSelection, documentType, flushActiveComposition, markdownView, switchMarkdownView])
 
   const formatFormattedPreview = useCallback((command: string, link?: { url: string; text: string }): void => {
     const root = previewRef.current
@@ -1685,17 +1791,30 @@ export function TextEditor({
       ) {
         if (documentType === 'plain') {
           const range = currentSelection()
-          if (range.start === range.end) return
-          pendingPlainFormatRef.current = { command, start: range.start, end: range.end }
+          if (range.start === range.end) {
+            return
+          }
+          flushActiveComposition()
+          const settledRange = currentSelection()
+          if (settledRange.start === settledRange.end) {
+            return
+          }
+          pendingPlainFormatRef.current = { command, start: settledRange.start, end: settledRange.end }
           keepPlainFormattedRef.current = true
-          setMarkdownView('formatted')
+          switchMarkdownView('formatted')
           return
         }
-        if (command === 'bold') wrapInline('**')
-        else if (command === 'italic') wrapInline('*')
-        else if (command === 'underline') wrapInline('<u>', '</u>')
-        else wrapInline('~~')
-        setMarkdownView('formatted')
+        flushActiveComposition()
+        if (command === 'bold') {
+          wrapInline('**')
+        } else if (command === 'italic') {
+          wrapInline('*')
+        } else if (command === 'underline') {
+          wrapInline('<u>', '</u>')
+        } else {
+          wrapInline('~~')
+        }
+        switchMarkdownView('formatted')
         return
       }
       if (command === 'clear-format') {
@@ -1711,7 +1830,17 @@ export function TextEditor({
       }
       formatLines(command)
     },
-    [currentSelection, documentType, formatFormattedPreview, formatLines, markdownView, replaceSelection, wrapInline],
+    [
+      currentSelection,
+      documentType,
+      flushActiveComposition,
+      formatFormattedPreview,
+      formatLines,
+      markdownView,
+      replaceSelection,
+      switchMarkdownView,
+      wrapInline,
+    ],
   )
 
   const confirmInsertLink = useCallback(() => {
@@ -1761,46 +1890,6 @@ export function TextEditor({
     tableHistoryTimerRef.current = setTimeout(commitTableHistory, 450)
   }, [commitTableHistory])
 
-  const readPreviewSourceForTarget = useCallback((target: HTMLElement | null): string | null => {
-    const root = previewRef.current
-    if (!root) return null
-    const cell = target?.closest?.('th, td') as HTMLTableCellElement | null
-    const markdownRegion = target?.closest?.(
-      '[data-notepad-markdown-region]',
-    ) as HTMLElement | null
-
-    if (documentType === 'markdown' && cell && root.contains(cell)) {
-      const table = cell.closest('table') as HTMLTableElement | null
-      if (!table) return null
-      const rawIndex = table.getAttribute('data-notepad-table-index')
-      const tableIndex = rawIndex !== null
-        ? Number.parseInt(rawIndex, 10)
-        : Array.from(root.querySelectorAll('table')).indexOf(table)
-      if (tableIndex < 0) return null
-      return replaceTableInSource(
-        textRef.current,
-        tableIndex,
-        serializeTableElement(table),
-      )
-    }
-    if (documentType === 'markdown' && markdownRegion && root.contains(markdownRegion)) {
-      const regionIndex = Number.parseInt(
-        markdownRegion.getAttribute('data-notepad-markdown-region') ?? '',
-        10,
-      )
-      if (!Number.isInteger(regionIndex)) return null
-      return replaceMarkdownBodyRegion(
-        textRef.current,
-        regionIndex,
-        serializeMarkdownBodyRegion(markdownRegion),
-      )
-    }
-    if (documentType === 'plain') {
-      return serializePlainTextTableDocument(root)
-    }
-    return null
-  }, [documentType, previewRef])
-
   const handlePreviewCompositionStart = useCallback(() => {
     if (tableHistoryTimerRef.current) {
       commitTableHistory()
@@ -1808,27 +1897,6 @@ export function TextEditor({
     composingRef.current = true
     compositionBaselineRef.current = textRef.current
   }, [commitTableHistory])
-
-  const finishPreviewComposition = useCallback((target: HTMLElement | null) => {
-    composingRef.current = false
-    const baseline = compositionBaselineRef.current ?? history.current?.text ?? textRef.current
-    compositionBaselineRef.current = null
-    if (tableHistoryTimerRef.current) {
-      clearTimeout(tableHistoryTimerRef.current)
-      tableHistoryTimerRef.current = null
-    }
-    const next = readPreviewSourceForTarget(target) ?? textRef.current
-    const caret = selectionRef.current
-    if (next !== baseline) {
-      livePreviewSourceRef.current = next
-      lastPreviewShellRef.current = stripTableRegions(next)
-      applyText(next, caret.start, caret.end, true, true, true)
-    } else if (next !== textRef.current) {
-      livePreviewSourceRef.current = next
-      lastPreviewShellRef.current = stripTableRegions(next)
-      applyText(next, caret.start, caret.end, false, false, false)
-    }
-  }, [applyText, history, lastPreviewShellRef, livePreviewSourceRef, readPreviewSourceForTarget])
 
   const handlePreviewCompositionEnd = useCallback((event: ReactCompositionEvent<HTMLElement>) => {
     finishPreviewComposition(event.target as HTMLElement | null)
@@ -2392,7 +2460,7 @@ export function TextEditor({
         onZoomIn={zoomIn}
         onZoomOut={zoomOut}
         onZoomReset={zoomReset}
-        onMarkdownView={setMarkdownView}
+        onMarkdownView={switchMarkdownView}
         onFormat={formatText}
         onInsertTable={insertTable}
         onSettings={handleSettings}
@@ -2512,8 +2580,10 @@ export function TextEditor({
               formattedLabel={t('notepad.formattedView')}
               syntaxLabel={t('notepad.syntaxView')}
               onChange={(next) => {
-                if (next === 'formatted') keepPlainFormattedRef.current = true
-                setMarkdownView(next)
+                if (next === 'formatted') {
+                  keepPlainFormattedRef.current = true
+                }
+                switchMarkdownView(next)
               }}
             />
           ) : (

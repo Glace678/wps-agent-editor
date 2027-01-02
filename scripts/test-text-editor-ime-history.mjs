@@ -357,6 +357,189 @@ async function run() {
     })
     root = null
 
+    // --- Test 5: Syntax view IME composition -> click Bold button (no blur/compositionend) -> formatted view normal input ---
+    dirtyCalls = 0
+    root = createRoot(host)
+    await act(async () => {
+      root.render(createElement(TextEditor, {
+        filePath: mdFile,
+        showTabBar: false,
+        onReady: () => {},
+        onDirty: () => { dirtyCalls += 1 },
+        onSaveSuccess: () => {},
+        onRegisterSave: () => {},
+      }))
+    })
+    const syntaxTextarea = await waitForTextarea()
+    assert.equal(syntaxTextarea.value, 'Hello ')
+    assert.equal(dirtyCalls, 0)
+    assert.equal(useEditorStore.getState().isDirty, false)
+
+    // Ensure the Bold toolbar button is mounted (in narrow JSDOM layout open format brush panel first).
+    let boldButton = host.querySelector('button[aria-label*="Ctrl+B"]')
+    if (!boldButton) {
+      const brushButton = host.querySelector('[data-testid="notepad-format-brush-button"]')
+      assert.ok(brushButton, 'format brush button should exist when toolbar is compact')
+      await act(async () => {
+        brushButton.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      boldButton = host.querySelector('button[aria-label*="Ctrl+B"]')
+    }
+    assert.ok(boldButton, 'bold toolbar button should be rendered')
+
+    // Start IME composition in syntax view and type preedit text without ending composition or blurring.
+    fakeNow += 1000
+    await act(async () => {
+      syntaxTextarea.dispatchEvent(new dom.window.CompositionEvent('compositionstart', { bubbles: true, data: '' }))
+      setTextareaValue(syntaxTextarea, 'Hello 中文')
+      syntaxTextarea.setSelectionRange(6, 8)
+      fireInput(syntaxTextarea, true)
+    })
+    assert.equal(dirtyCalls, 0, 'preedit in syntax view must not mark dirty')
+    assert.equal(documentBridge.getState().plainText, 'Hello ', 'preedit in syntax view must not sync bridge')
+
+    // Click Bold button: mousedown must preventDefault (preserving selection, no blur/compositionend).
+    let boldMouseDown = null
+    await act(async () => {
+      boldMouseDown = new dom.window.MouseEvent('mousedown', { bubbles: true, cancelable: true })
+      boldButton.dispatchEvent(boldMouseDown)
+      boldButton.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    assert.equal(boldMouseDown.defaultPrevented, true, 'ToolbarButton mousedown must keep preventDefault contract')
+
+    const formattedAfterBold = host.querySelector('[data-testid="text-editor-formatted-view"]')
+    assert.ok(formattedAfterBold, 'clicking Bold in syntax view must switch to formatted view')
+    assert.equal(host.querySelector('[data-testid="text-editor-input"]'), null, 'textarea must be unmounted in formatted view')
+    assert.equal(documentBridge.getState().plainText.trim(), 'Hello **中文**', 'settled composition and bold format must sync to bridge')
+    assert.equal(useEditorStore.getState().isDirty, true, 'document must be marked dirty after settling and formatting')
+
+    // Now type normal (non-composing) input in formatted view: must NOT be stuck in composing branch.
+    const formattedRegion = formattedAfterBold.querySelector('[data-notepad-markdown-region]')
+    assert.ok(formattedRegion, 'formatted view must contain an editable markdown region')
+    const dirtyBeforeFormattedInput = dirtyCalls
+    fakeNow += 1000
+    await act(async () => {
+      formattedRegion.textContent = 'Hello 中文 世界'
+      fireInput(formattedRegion, false)
+    })
+    assert.ok(
+      documentBridge.getState().plainText.includes('世界'),
+      'normal input in formatted view after view switch must sync to documentBridge',
+    )
+    assert.equal(useEditorStore.getState().isDirty, true, 'normal input in formatted view must keep dirty state true')
+    assert.ok(dirtyCalls >= dirtyBeforeFormattedInput, 'onDirty should remain active')
+
+    // Wait for scheduled history commit (450ms) and verify Ctrl+Z undoes the formatted view normal input.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 520))
+    })
+    await act(async () => {
+      pressCtrlZ(formattedAfterBold)
+    })
+    assert.equal(
+      documentBridge.getState().plainText.includes('世界'),
+      false,
+      'Ctrl+Z must undo the normal formatted-view input recorded after view switch',
+    )
+    assert.equal(
+      documentBridge.getState().plainText.trim(),
+      'Hello **中文**',
+      'Ctrl+Z after formatted-view edit must restore the bold-formatted settled text',
+    )
+
+    await act(async () => {
+      root.unmount()
+    })
+    root = null
+
+    // --- Test 6: Reverse path: formatted view IME composition -> switch to syntax view -> normal change event ---
+    dirtyCalls = 0
+    root = createRoot(host)
+    await act(async () => {
+      root.render(createElement(TextEditor, {
+        filePath: mdFile,
+        showTabBar: false,
+        onReady: () => {},
+        onDirty: () => { dirtyCalls += 1 },
+        onSaveSuccess: () => {},
+        onRegisterSave: () => {},
+      }))
+    })
+    await waitForTextarea()
+
+    const switchViewViaStatusMenu = async (targetIndex) => {
+      const trigger = host.querySelector('[data-testid="notepad-status-view-mode"]')
+      assert.ok(trigger, 'markdown view mode trigger button should exist')
+      await act(async () => {
+        trigger.dispatchEvent(new dom.window.PointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          pointerType: 'mouse',
+        }))
+        trigger.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      const items = Array.from(dom.window.document.querySelectorAll('[role="menuitemcheckbox"]'))
+      assert.ok(items.length >= 2, 'markdown view menu should render formatted and syntax items')
+      const item = items[targetIndex]
+      assert.ok(item, 'target markdown view menu item should exist')
+      await act(async () => {
+        item.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+    }
+
+    await switchViewViaStatusMenu(0)
+    const reverseFormatted = host.querySelector('[data-testid="text-editor-formatted-view"]')
+    assert.ok(reverseFormatted, 'formatted view should mount')
+    const reverseRegion = reverseFormatted.querySelector('[data-notepad-markdown-region]')
+    assert.ok(reverseRegion, 'formatted view should contain editable markdown region')
+
+    // Start IME composition in formatted view without blur/compositionend.
+    fakeNow += 1000
+    await act(async () => {
+      reverseRegion.dispatchEvent(new dom.window.CompositionEvent('compositionstart', { bubbles: true, data: '' }))
+      reverseRegion.textContent = 'Hello 预览'
+      fireInput(reverseRegion, true)
+    })
+    assert.equal(dirtyCalls, 0, 'preedit in formatted view must not mark dirty')
+    assert.equal(documentBridge.getState().plainText, 'Hello ', 'preedit in formatted view must not sync bridge')
+
+    // Switch back to syntax view without firing blur or compositionend.
+    await switchViewViaStatusMenu(1)
+    const syntaxAfterReverse = await waitForTextarea()
+    assert.equal(syntaxAfterReverse.value.trim(), 'Hello 预览', 'switching back to syntax view must settle formatted-view composition')
+    assert.equal(documentBridge.getState().plainText.trim(), 'Hello 预览', 'settled formatted-view composition must sync to bridge')
+    assert.equal(useEditorStore.getState().isDirty, true, 'settled formatted-view composition must mark dirty')
+
+    // Dispatch a normal change/input event in syntax view: must record history, sync bridge, and keep dirty=true.
+    const settledSyntaxValue = syntaxAfterReverse.value
+    const nextSyntaxValue = `${settledSyntaxValue}!`
+    fakeNow += 1000
+    await act(async () => {
+      setTextareaValue(syntaxAfterReverse, nextSyntaxValue)
+      fireInput(syntaxAfterReverse, false)
+    })
+    assert.equal(
+      documentBridge.getState().plainText,
+      nextSyntaxValue,
+      'normal change in syntax view after reverse switch must sync to documentBridge',
+    )
+    assert.equal(useEditorStore.getState().isDirty, true, 'normal change in syntax view must mark dirty')
+
+    await act(async () => {
+      pressCtrlZ(syntaxAfterReverse)
+    })
+    assert.equal(
+      syntaxAfterReverse.value,
+      settledSyntaxValue,
+      'Ctrl+Z must undo the normal syntax-view change after reverse view switch',
+    )
+
+    await act(async () => {
+      root.unmount()
+    })
+    root = null
+
     console.log('TextEditor IME composition history regressions passed')
   } finally {
     Date.now = originalDateNow
