@@ -767,9 +767,15 @@ check(
 const formulajsMathSrc = existsSync(path.join(formulajsLib, 'math-trig.js'))
   ? readText(path.join(formulajsLib, 'math-trig.js'))
   : ''
+const sumifsStart = formulajsMathSrc.indexOf('exports.SUMIFS = function()')
+const sumifsEnd = sumifsStart === -1 ? -1 : formulajsMathSrc.indexOf('exports.SUMPRODUCT =', sumifsStart)
+const sumifsSlice = sumifsStart !== -1 && sumifsEnd !== -1 ? formulajsMathSrc.slice(sumifsStart, sumifsEnd) : ''
 check(
   formulajsMathSrc.includes('return utils.roundHalfAwayFromZero(number, digits);')
-    && formulajsMathSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
+    && formulajsMathSrc.includes('var matcher = utils.compileExcelCriteria(criteria);')
+    && sumifsSlice.includes('matchers.push(utils.compileExcelCriteria(criteria));')
+    && sumifsSlice.includes('criteriaRange.length !== sumRange.length')
+    && !sumifsSlice.includes('evalExpression.parse'),
   '@formulajs/formulajs patch markers missing from lib/math-trig.js',
 )
 const formulajsLookupSrc = existsSync(path.join(formulajsLib, 'lookup-reference.js'))
@@ -783,8 +789,26 @@ check(
 const formulajsStatSrc = existsSync(path.join(formulajsLib, 'statistical.js'))
   ? readText(path.join(formulajsLib, 'statistical.js'))
   : ''
+const averageifsStart = formulajsStatSrc.indexOf('exports.AVERAGEIFS = function()')
+const averageifsEnd = averageifsStart === -1 ? -1 : formulajsStatSrc.indexOf('exports.BETA =', averageifsStart)
+const averageifsSlice = averageifsStart !== -1 && averageifsEnd !== -1
+  ? formulajsStatSrc.slice(averageifsStart, averageifsEnd)
+  : ''
+const countifsStart = formulajsStatSrc.indexOf('exports.COUNTIFS = function()')
+const countifsEnd = countifsStart === -1 ? -1 : formulajsStatSrc.indexOf('exports.COUNTUNIQUE =', countifsStart)
+const countifsSlice = countifsStart !== -1 && countifsEnd !== -1
+  ? formulajsStatSrc.slice(countifsStart, countifsEnd)
+  : ''
 check(
-  formulajsStatSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
+  formulajsStatSrc.includes('var matcher = utils.compileExcelCriteria(criteria);')
+    && averageifsSlice.includes('matchers.push(utils.compileExcelCriteria(criteria));')
+    && averageifsSlice.includes('utils.flatten(rawCriteriaRange)')
+    && averageifsSlice.includes('criteriaRange.length !== averageRange.length')
+    && averageifsSlice.includes('return error.div0;')
+    && !averageifsSlice.includes('evalExpression.parse')
+    && countifsSlice.includes('matchers.push(utils.compileExcelCriteria(criteria));')
+    && countifsSlice.includes('range.length !== expectedLength')
+    && !countifsSlice.includes('evalExpression.parse'),
   '@formulajs/formulajs patch markers missing from lib/statistical.js',
 )
 

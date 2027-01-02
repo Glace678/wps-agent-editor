@@ -155,6 +155,141 @@ function runParserSemanticsSuite(label: string, Parser: ParserCtor): void {
   assert.deepEqual(parser.parse('COUNTIF(D2:D8, "a~*b")'), { error: null, result: 1 }, `${label}: COUNTIF escaped ~*`)
   assert.deepEqual(parser.parse('COUNTIF(B2:B8, ">=50")'), { error: null, result: 3 }, `${label}: COUNTIF >=50`)
   assert.deepEqual(parser.parse('COUNTIF(A2:A8, 0)'), { error: null, result: 1 }, `${label}: COUNTIF numeric 0 excludes blanks`)
+
+  // 7. SUMIFS, COUNTIFS, and AVERAGEIFS: wildcards, escaped wildcards, case-insensitive, blanks (""), non-blanks ("<>"),
+  //    multi-criteria AND, 2D ranges, dimension mismatch (#VALUE!), and AVERAGEIFS zero-match (#DIV/0!).
+  assert.deepEqual(
+    parser.parse('SUMIFS(B2:B8, A2:A8, "Ap*", C2:C8, ">1")'),
+    { error: null, result: 40 },
+    `${label}: SUMIFS wildcard + numeric`,
+  )
+  assert.deepEqual(
+    parser.parse('SUMIFS(B2:B8, A2:A8, "apple", C2:C8, ">=1.5")'),
+    { error: null, result: 10 },
+    `${label}: SUMIFS case-insensitive`,
+  )
+  assert.deepEqual(
+    parser.parse('SUMIFS(B2:B8, A2:A8, "", C2:C8, ">=5.5")'),
+    { error: null, result: 110 },
+    `${label}: SUMIFS blank ""`,
+  )
+  assert.deepEqual(
+    parser.parse('SUMIFS(B2:B8, A2:A8, "<>", C2:C8, "<=4.5")'),
+    { error: null, result: 100 },
+    `${label}: SUMIFS non-blank "<>"`,
+  )
+  assert.deepEqual(
+    parser.parse('SUMIFS(B2:B8, D2:D8, "a~*b", B2:B8, ">0")'),
+    { error: null, result: 10 },
+    `${label}: SUMIFS escaped wildcard ~*`,
+  )
+  assert.deepEqual(
+    parser.parse('SUMIFS(B2:B8, A2:A8, "NoSuchItem")'),
+    { error: null, result: 0 },
+    `${label}: SUMIFS zero match returns 0`,
+  )
+  assert.deepEqual(
+    parser.parse('SUMIFS(B2:C3, A2:B3, ">=10")'),
+    { error: null, result: 4 },
+    `${label}: SUMIFS 2D ranges`,
+  )
+  assert.deepEqual(
+    parser.parse('SUMIFS(B2:B8, A2:A7, "Ap*")'),
+    { error: '#VALUE!', result: null },
+    `${label}: SUMIFS mismatched range length`,
+  )
+  assert.deepEqual(
+    parser.parse('SUMIFS(B2:B8, A2:A8)'),
+    { error: '#VALUE!', result: null },
+    `${label}: SUMIFS invalid arg count`,
+  )
+
+  assert.deepEqual(
+    parser.parse('COUNTIFS(A2:A8, "Ap*", B2:B8, ">=10")'),
+    { error: null, result: 2 },
+    `${label}: COUNTIFS wildcard + numeric`,
+  )
+  assert.deepEqual(
+    parser.parse('COUNTIFS(D2:D8, "apple", B2:B8, ">50")'),
+    { error: null, result: 1 },
+    `${label}: COUNTIFS case-insensitive`,
+  )
+  assert.deepEqual(
+    parser.parse('COUNTIFS(A2:A8, "", B2:B8, ">=50")'),
+    { error: null, result: 2 },
+    `${label}: COUNTIFS blank "" excludes 0`,
+  )
+  assert.deepEqual(
+    parser.parse('COUNTIFS(A2:A8, "<>", D2:D8, "<>")'),
+    { error: null, result: 5 },
+    `${label}: COUNTIFS non-blank "<>"`,
+  )
+  assert.deepEqual(
+    parser.parse('COUNTIFS(D2:D8, "a~?b", B2:B8, 20)'),
+    { error: null, result: 1 },
+    `${label}: COUNTIFS escaped wildcard ~?`,
+  )
+  assert.deepEqual(
+    parser.parse('COUNTIFS(A2:B3, "<>", B2:C3, ">1")'),
+    { error: null, result: 4 },
+    `${label}: COUNTIFS 2D ranges`,
+  )
+  assert.deepEqual(
+    parser.parse('COUNTIFS(A2:A8, "Ap*", B2:B7, ">0")'),
+    { error: '#VALUE!', result: null },
+    `${label}: COUNTIFS mismatched range length`,
+  )
+  assert.deepEqual(
+    parser.parse('COUNTIFS(A2:A8)'),
+    { error: '#VALUE!', result: null },
+    `${label}: COUNTIFS invalid arg count`,
+  )
+
+  assert.deepEqual(
+    parser.parse('AVERAGEIFS(B2:B8, A2:A8, "Ap*", C2:C8, ">1")'),
+    { error: null, result: 20 },
+    `${label}: AVERAGEIFS wildcard + numeric`,
+  )
+  assert.deepEqual(
+    parser.parse('AVERAGEIFS(B2:B8, A2:A8, "apple", C2:C8, ">=1.5")'),
+    { error: null, result: 10 },
+    `${label}: AVERAGEIFS case-insensitive`,
+  )
+  assert.deepEqual(
+    parser.parse('AVERAGEIFS(B2:B8, A2:A8, "", C2:C8, ">=5.5")'),
+    { error: null, result: 55 },
+    `${label}: AVERAGEIFS blank ""`,
+  )
+  assert.deepEqual(
+    parser.parse('AVERAGEIFS(B2:B8, A2:A8, "<>", C2:C8, "<=4.5")'),
+    { error: null, result: 25 },
+    `${label}: AVERAGEIFS non-blank "<>"`,
+  )
+  assert.deepEqual(
+    parser.parse('AVERAGEIFS(B2:B8, A2:A8, "NoSuchItem")'),
+    { error: '#DIV/0!', result: null },
+    `${label}: AVERAGEIFS zero match returns #DIV/0!`,
+  )
+  assert.deepEqual(
+    parser.parse('AVERAGEIFS(A2:A8, A2:A8, "Ap*")'),
+    { error: '#DIV/0!', result: null },
+    `${label}: AVERAGEIFS non-numeric matches return #DIV/0!`,
+  )
+  assert.deepEqual(
+    parser.parse('AVERAGEIFS(B2:C3, A2:B3, ">=10")'),
+    { error: null, result: 2 },
+    `${label}: AVERAGEIFS 2D ranges`,
+  )
+  assert.deepEqual(
+    parser.parse('AVERAGEIFS(B2:B8, A2:A7, "Ap*")'),
+    { error: '#VALUE!', result: null },
+    `${label}: AVERAGEIFS mismatched range length`,
+  )
+  assert.deepEqual(
+    parser.parse('AVERAGEIFS(B2:B8, A2:A8)'),
+    { error: '#VALUE!', result: null },
+    `${label}: AVERAGEIFS invalid arg count`,
+  )
 }
 
 function runCoreExecSuite(): void {
@@ -195,6 +330,13 @@ function runCoreExecSuite(): void {
     { formula: '=COUNTIF(A1:A5, "Ap*")', expected: 2 },
     { formula: '=COUNTIF(A1:A5, "")', expected: 2 },
     { formula: '=IFS(1=2, "no", TRUE, "ok")', expected: 'ok' },
+    { formula: '=SUMIFS(B1:B5, A1:A5, "Ap*", B1:B5, ">=10")', expected: 40 },
+    { formula: '=SUMIFS(B1:B5, A1:A5, "")', expected: 90 },
+    { formula: '=COUNTIFS(A1:A5, "Ap*", B1:B5, ">0")', expected: 2 },
+    { formula: '=COUNTIFS(A1:A5, "<>", B1:B5, ">=20")', expected: 2 },
+    { formula: '=AVERAGEIFS(B1:B5, A1:A5, "Ap*")', expected: 20 },
+    { formula: '=AVERAGEIFS(B1:B5, A1:A5, "Missing")', expected: '#DIV/0!' },
+    { formula: '=SUMIFS(B1:B5, A1:A4, "Ap*")', expected: '#VALUE!' },
   ]
 
   for (let row = 0; row < cases.length; row += 1) {
@@ -203,6 +345,52 @@ function runCoreExecSuite(): void {
     assert.equal(ok, true, `core execfunction ok for ${formula}`)
     assert.equal(evaluated, expected, `core execfunction result for ${formula}`)
   }
+}
+
+function runDirectFormulajsMultiCriteriaSuite(): void {
+  const formulajs = require('@formulajs/formulajs') as {
+    SUMIFS: (...args: unknown[]) => unknown
+    COUNTIFS: (...args: unknown[]) => unknown
+    AVERAGEIFS: (...args: unknown[]) => unknown
+  }
+  const errNa = new Error('#N/A')
+
+  // Non-numeric text & booleans in sumRange / averageRange must be skipped; Error on matched cell must propagate.
+  assert.equal(
+    formulajs.SUMIFS([10, 'text', true, 30, errNa], ['Apple', 'Apricot', 'Apex', 'Apple', 'Banana'], 'Ap*'),
+    40,
+    'SUMIFS skips text/booleans and ignores Error in unmatched row',
+  )
+  assert.equal(
+    formulajs.SUMIFS([10, errNa, 30], ['Apple', 'Apricot', 'Banana'], 'Ap*'),
+    errNa,
+    'SUMIFS propagates Error in matched row',
+  )
+  assert.equal(
+    formulajs.AVERAGEIFS([10, 'text', false, 30, errNa], ['Apple', 'Apricot', 'Apex', 'Apple', 'Banana'], 'Ap*'),
+    20,
+    'AVERAGEIFS skips text/booleans and ignores Error in unmatched row',
+  )
+  assert.equal(
+    formulajs.AVERAGEIFS([10, errNa, 30], ['Apple', 'Apricot', 'Banana'], 'Ap*'),
+    errNa,
+    'AVERAGEIFS propagates Error in matched row',
+  )
+  assert.equal(
+    (formulajs.AVERAGEIFS(['text', true], ['Apple', 'Apricot'], 'Ap*') as Error).message,
+    '#DIV/0!',
+    'AVERAGEIFS returns #DIV/0! when all matched cells are non-numeric',
+  )
+  assert.equal(
+    formulajs.COUNTIFS([['Apple', 'Banana'], ['Apricot', '']], 'Ap*'),
+    2,
+    'COUNTIFS flattens 2D criteria range',
+  )
+  assert.equal(
+    formulajs.AVERAGEIFS([[10, 20], [30, 40]], [['Apple', 'Banana'], ['Apricot', '']], 'Ap*'),
+    20,
+    'AVERAGEIFS flattens 2D averageRange and criteriaRange',
+  )
 }
 
 async function main(): Promise<void> {
@@ -215,6 +403,7 @@ async function main(): Promise<void> {
   runParserSemanticsSuite('cjs', cjsMod.Parser)
   runParserSemanticsSuite('esm', esmMod.Parser)
   runCoreExecSuite()
+  runDirectFormulajsMultiCriteriaSuite()
   console.log('excel formula semantics regression tests passed')
 }
 
