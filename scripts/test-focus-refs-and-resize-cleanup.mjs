@@ -2,6 +2,7 @@
 // 1. src/App.tsx: lastFocusedEditable WeakRef storage and immediate clearing on disconnect/non-editable
 // 2. src/lib/use-modal-dialog.ts: previouslyFocusedRef clearing on open->false and effect cleanup
 // 3. src/components/agent/ProviderSettings.tsx: startListResize unmount cleanup (4 listeners, rAF, body styles)
+// 4. src/components/agent/ProviderSettings.tsx: provider-list-resizer keyboard resize & ARIA semantics
 
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -568,10 +569,199 @@ async function testProviderSettingsUnmountMidDragCleanup() {
   }
 }
 
+async function testProviderSettingsResizerKeyboardAndAria() {
+  const env = createDomEnv('<!doctype html><html><body><div id="root"></div></body></html>')
+  try {
+    const { act, createElement } = await import('react')
+    const { createRoot } = await import('react-dom/client')
+    const { desktopApi } = await import('../src/platform/index.ts')
+    const { ProviderSettings } = await import('../src/components/agent/ProviderSettings.tsx')
+
+    const doc = env.dom.window.document
+    const win = env.dom.window
+    const rootEl = doc.getElementById('root')
+
+    let nextRafId = 1
+    const pendingRafs = new Map()
+    globalThis.requestAnimationFrame = (cb) => {
+      const id = nextRafId++
+      pendingRafs.set(id, cb)
+      return id
+    }
+    globalThis.cancelAnimationFrame = (id) => {
+      pendingRafs.delete(id)
+    }
+
+    const origList = desktopApi.providers.list
+    const origAuthGetAll = desktopApi.providers.auth.getAll
+    desktopApi.providers.list = async () => ([
+      {
+        id: 'deepseek',
+        name: 'DeepSeek',
+        sortName: 'deepseek',
+        api: 'https://api.deepseek.com',
+        npm: '@ai-sdk/openai-compatible',
+        protocol: 'openai',
+        doc: 'https://api-docs.deepseek.com',
+        defaultModel: 'deepseek-chat',
+        env: ['DEEPSEEK_API_KEY'],
+        models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+      },
+    ])
+    desktopApi.providers.auth.getAll = async () => ({})
+
+    try {
+      const root = createRoot(rootEl)
+      let closeCount = 0
+      await act(async () => {
+        root.render(createElement(ProviderSettings, { onClose: () => { closeCount += 1 } }))
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      const resizer = doc.querySelector('[data-testid="provider-list-resizer"]')
+      const listPanel = doc.querySelector('[data-testid="provider-list"]')
+      assert.ok(resizer, 'provider-list-resizer must be rendered')
+      assert.ok(listPanel, 'provider-list must be rendered')
+
+      // Initial ARIA attributes and width
+      assert.equal(resizer.getAttribute('role'), 'separator')
+      assert.equal(resizer.getAttribute('aria-orientation'), 'vertical')
+      assert.ok((resizer.getAttribute('aria-label') ?? '').trim().length > 0, 'aria-label must be non-empty')
+      assert.equal(resizer.getAttribute('aria-valuemin'), '168')
+      assert.equal(resizer.getAttribute('aria-valuemax'), '336')
+      assert.equal(resizer.getAttribute('aria-valuenow'), '224')
+      assert.equal(listPanel.style.width, '224px')
+
+      const dispatchKey = async (key, init = {}) => {
+        let ev
+        await act(async () => {
+          ev = new win.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init })
+          resizer.dispatchEvent(ev)
+        })
+        return ev
+      }
+
+      // ArrowRight: 224 -> 240
+      let ev = await dispatchKey('ArrowRight')
+      assert.equal(ev.defaultPrevented, true, 'ArrowRight must be prevented')
+      assert.equal(resizer.getAttribute('aria-valuenow'), '240')
+      assert.equal(listPanel.style.width, '240px')
+
+      // Shift+ArrowRight: 240 -> 288
+      ev = await dispatchKey('ArrowRight', { shiftKey: true })
+      assert.equal(ev.defaultPrevented, true, 'Shift+ArrowRight must be prevented')
+      assert.equal(resizer.getAttribute('aria-valuenow'), '288')
+      assert.equal(listPanel.style.width, '288px')
+
+      // ArrowLeft: 288 -> 272
+      ev = await dispatchKey('ArrowLeft')
+      assert.equal(ev.defaultPrevented, true, 'ArrowLeft must be prevented')
+      assert.equal(resizer.getAttribute('aria-valuenow'), '272')
+      assert.equal(listPanel.style.width, '272px')
+
+      // End: -> 336, and ArrowRight at max clamps at 336
+      ev = await dispatchKey('End')
+      assert.equal(ev.defaultPrevented, true, 'End must be prevented')
+      assert.equal(resizer.getAttribute('aria-valuenow'), '336')
+      assert.equal(listPanel.style.width, '336px')
+
+      await dispatchKey('ArrowRight')
+      assert.equal(resizer.getAttribute('aria-valuenow'), '336')
+      assert.equal(listPanel.style.width, '336px')
+
+      // Home: -> 168, and ArrowLeft at min clamps at 168
+      ev = await dispatchKey('Home')
+      assert.equal(ev.defaultPrevented, true, 'Home must be prevented')
+      assert.equal(resizer.getAttribute('aria-valuenow'), '168')
+      assert.equal(listPanel.style.width, '168px')
+
+      await dispatchKey('ArrowLeft')
+      assert.equal(resizer.getAttribute('aria-valuenow'), '168')
+      assert.equal(listPanel.style.width, '168px')
+
+      // Modifier combinations must be ignored and not prevented
+      for (const mod of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }]) {
+        ev = await dispatchKey('ArrowRight', mod)
+        assert.equal(ev.defaultPrevented, false, `ArrowRight with ${JSON.stringify(mod)} must not be prevented`)
+        assert.equal(resizer.getAttribute('aria-valuenow'), '168')
+      }
+
+      // Keyboard resize -> subsequent pointer drag starts from updated width (168 + 32 = 200)
+      await act(async () => {
+        resizer.dispatchEvent(new win.PointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          isPrimary: true,
+          pointerId: 21,
+          clientX: 200,
+        }))
+        doc.dispatchEvent(new win.PointerEvent('pointermove', {
+          bubbles: true,
+          pointerId: 21,
+          clientX: 232,
+        }))
+        doc.dispatchEvent(new win.PointerEvent('pointerup', {
+          bubbles: true,
+          pointerId: 21,
+          clientX: 232,
+        }))
+      })
+      assert.equal(resizer.getAttribute('aria-valuenow'), '200')
+      assert.equal(listPanel.style.width, '200px')
+
+      // Mid-drag keyboard resize cleans up active drag and syncs DOM even if returning to prior React state (200)
+      doc.body.style.cursor = 'default'
+      doc.body.style.userSelect = 'auto'
+      await act(async () => {
+        resizer.dispatchEvent(new win.PointerEvent('pointerdown', {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          isPrimary: true,
+          pointerId: 22,
+          clientX: 200,
+        }))
+        doc.dispatchEvent(new win.PointerEvent('pointermove', {
+          bubbles: true,
+          pointerId: 22,
+          clientX: 216,
+        }))
+      })
+      assert.equal(resizer.getAttribute('data-resizing'), 'true')
+      await dispatchKey('ArrowLeft')
+      assert.equal(resizer.hasAttribute('data-resizing'), false, 'keyboard resize mid-drag must clear data-resizing')
+      assert.equal(doc.body.style.cursor, 'default', 'keyboard resize mid-drag must restore body cursor')
+      assert.equal(doc.body.style.userSelect, 'auto', 'keyboard resize mid-drag must restore body userSelect')
+      assert.equal(resizer.getAttribute('aria-valuenow'), '200')
+      assert.equal(listPanel.style.width, '200px')
+
+      // Tab and Escape are not intercepted by resizer onKeyDown
+      ev = await dispatchKey('Tab')
+      assert.equal(ev.defaultPrevented, false, 'Tab must not be prevented by resizer')
+      assert.equal(closeCount, 0)
+
+      ev = await dispatchKey('Escape')
+      assert.equal(closeCount, 1, 'Escape must still propagate and close ProviderSettings')
+
+      await act(async () => {
+        root.unmount()
+      })
+    } finally {
+      desktopApi.providers.list = origList
+      desktopApi.providers.auth.getAll = origAuthGetAll
+    }
+  } finally {
+    env.cleanup()
+  }
+}
+
 async function main() {
   await testAppLastFocusedEditableCleanup()
   await testUseModalDialogRefCleanup()
   await testProviderSettingsUnmountMidDragCleanup()
+  await testProviderSettingsResizerKeyboardAndAria()
   console.log('PASS focus refs and ProviderSettings resize cleanup regressions')
 }
 
