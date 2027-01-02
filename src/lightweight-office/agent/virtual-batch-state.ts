@@ -158,6 +158,159 @@ function buildInsertedVirtualBlocks(
   })
 }
 
+export function rebuildVirtualWordTableText(cells: readonly VirtualWordTableCell[]): string {
+  const rowGroups = new Map<number, VirtualWordTableCell[]>()
+  for (const cell of cells) {
+    const list = rowGroups.get(cell.row) ?? []
+    list.push(cell)
+    rowGroups.set(cell.row, list)
+  }
+  return [...rowGroups.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, rowCells]) =>
+      [...rowCells]
+        .sort((a, b) => a.col - b.col)
+        .map((c) => c.text.replace(/\n/g, ' '))
+        .join(' | '),
+    )
+    .join('\n')
+}
+
+export interface PlannedVirtualWordBlockReplacement {
+  readonly blockArrayIndex: number
+  readonly beforeBlock: VirtualWordBlock
+  readonly afterBlock: VirtualWordBlock
+}
+
+interface VirtualWordTextMatch {
+  readonly kind: 'block' | 'table-cell'
+  readonly blockArrayIndex: number
+  readonly row?: number
+  readonly col?: number
+  readonly matchIdx: number
+}
+
+export function planVirtualWordTextReplacements(
+  blocks: readonly VirtualWordBlock[],
+  command: AgentEditCommand,
+): {
+  readonly matched: boolean
+  readonly nextBlocks: readonly VirtualWordBlock[]
+  readonly replacements: readonly PlannedVirtualWordBlockReplacement[]
+} {
+  const search = command.search ?? ''
+  const replace = command.replace ?? ''
+  if (!search) {
+    return { matched: false, nextBlocks: blocks, replacements: [] }
+  }
+
+  const blockFilter = typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)
+    ? Math.floor(command.blockIndex)
+    : undefined
+
+  const matches: VirtualWordTextMatch[] = []
+  for (let i = 0; i < blocks.length; i += 1) {
+    const b = blocks[i]
+    if (blockFilter !== undefined && b.blockIndex !== blockFilter) {
+      continue
+    }
+    if (b.kind === 'table' && Array.isArray(b.cells)) {
+      const sortedCells = [...b.cells].sort((a, c) => a.row - c.row || a.col - c.col)
+      for (const cell of sortedCells) {
+        let fromIdx = 0
+        while (fromIdx <= cell.text.length) {
+          const matchIdx = cell.text.indexOf(search, fromIdx)
+          if (matchIdx < 0) {
+            break
+          }
+          matches.push({
+            kind: 'table-cell',
+            blockArrayIndex: i,
+            row: cell.row,
+            col: cell.col,
+            matchIdx,
+          })
+          fromIdx = matchIdx + search.length
+        }
+      }
+    } else {
+      const matchIdx = b.text.indexOf(search)
+      if (matchIdx >= 0) {
+        matches.push({
+          kind: 'block',
+          blockArrayIndex: i,
+          matchIdx,
+        })
+      }
+    }
+  }
+
+  if (matches.length === 0) {
+    return { matched: false, nextBlocks: blocks, replacements: [] }
+  }
+
+  let selectedMatches: VirtualWordTextMatch[]
+  if (command.all) {
+    selectedMatches = matches
+  } else {
+    const rawOccurrence = typeof command.occurrence === 'number' && Number.isFinite(command.occurrence)
+      ? Math.floor(command.occurrence)
+      : 1
+    const picked = matches[Math.max(0, rawOccurrence - 1)] ?? matches[0]
+    selectedMatches = [picked]
+  }
+
+  const selectedByBlock = new Map<number, VirtualWordTextMatch[]>()
+  for (const m of selectedMatches) {
+    const list = selectedByBlock.get(m.blockArrayIndex) ?? []
+    list.push(m)
+    selectedByBlock.set(m.blockArrayIndex, list)
+  }
+
+  const replacements: PlannedVirtualWordBlockReplacement[] = []
+  const nextBlocks = blocks.map((b, i) => {
+    const blockMatches = selectedByBlock.get(i)
+    if (!blockMatches || blockMatches.length === 0) {
+      return b
+    }
+    if (b.kind === 'table' && Array.isArray(b.cells)) {
+      let nextCells: VirtualWordTableCell[]
+      if (command.all) {
+        nextCells = b.cells.map((cell) => {
+          if (!cell.text.includes(search)) {
+            return cell
+          }
+          return { ...cell, text: cell.text.split(search).join(replace) }
+        })
+      } else {
+        const target = blockMatches[0]
+        nextCells = b.cells.map((cell) => {
+          if (cell.row !== target.row || cell.col !== target.col) {
+            return cell
+          }
+          const nextCellText = `${cell.text.slice(0, target.matchIdx)}${replace}${cell.text.slice(target.matchIdx + search.length)}`
+          return { ...cell, text: nextCellText }
+        })
+      }
+      const afterBlock: VirtualWordBlock = {
+        ...b,
+        cells: nextCells,
+        text: rebuildVirtualWordTableText(nextCells),
+      }
+      replacements.push({ blockArrayIndex: i, beforeBlock: b, afterBlock })
+      return afterBlock
+    }
+    const nextText = command.all
+      ? b.text.split(search).join(replace)
+      : b.text.replace(search, () => replace)
+    const afterBlock: VirtualWordBlock = { ...b, text: nextText }
+    replacements.push({ blockArrayIndex: i, beforeBlock: b, afterBlock })
+    return afterBlock
+  })
+
+  return { matched: true, nextBlocks, replacements }
+}
+
 function buildSyntheticTableBlock(command: AgentEditCommand): VirtualWordBlock {
   const dataRows = Array.isArray(command.data) ? command.data.length : 0
   const hasHeaders = Array.isArray(command.headers) && command.headers.length > 0
@@ -178,33 +331,26 @@ function buildSyntheticTableBlock(command: AgentEditCommand): VirtualWordBlock {
   )
 
   const cells: VirtualWordTableCell[] = []
-  const rowTexts: string[] = []
   let dataStartRow = 0
   if (hasHeaders) {
-    const headerRowTexts: string[] = []
     for (let c = 0; c < cols; c++) {
       const cellText = String(command.headers?.[c] ?? '')
       cells.push({ row: 1, col: c + 1, text: cellText })
-      headerRowTexts.push(cellText)
     }
-    rowTexts.push(headerRowTexts.join(' | '))
     dataStartRow = 1
   }
   for (let r = dataStartRow; r < rows; r++) {
     const rowData = Array.isArray(command.data) ? command.data[r - dataStartRow] : undefined
-    const curRowTexts: string[] = []
     for (let c = 0; c < cols; c++) {
       const cellText = String(rowData?.[c] ?? '')
       cells.push({ row: r + 1, col: c + 1, text: cellText })
-      curRowTexts.push(cellText)
     }
-    rowTexts.push(curRowTexts.join(' | '))
   }
 
   return {
     blockIndex: 0,
     kind: 'table',
-    text: rowTexts.join('\n'),
+    text: rebuildVirtualWordTableText(cells),
     rowCount: rows,
     colCount: cols,
     cells,
@@ -280,7 +426,11 @@ function advanceVirtualWordTable(
     const nextCells = (table.cells ?? []).map((cell) =>
       cell.row === targetRow && cell.col === targetCol ? { ...cell, text: newText } : cell,
     )
-    const updatedTable: VirtualWordBlock = { ...table, cells: nextCells }
+    const updatedTable: VirtualWordBlock = {
+      ...table,
+      cells: nextCells,
+      text: rebuildVirtualWordTableText(nextCells),
+    }
     return [
       ...blocks.slice(0, blockArrayIdx),
       updatedTable,
@@ -307,10 +457,12 @@ function advanceVirtualWordTable(
       col: idx + 1,
       text: '',
     }))
+    const nextCells = [...shifted, ...added]
     const updatedTable: VirtualWordBlock = {
       ...table,
       rowCount: currentRows + 1,
-      cells: [...shifted, ...added],
+      cells: nextCells,
+      text: rebuildVirtualWordTableText(nextCells),
     }
     return [...blocks.slice(0, blockArrayIdx), updatedTable, ...blocks.slice(blockArrayIdx + 1)]
   }
@@ -323,6 +475,7 @@ function advanceVirtualWordTable(
       ...table,
       rowCount: currentRows - 1,
       cells: remaining,
+      text: rebuildVirtualWordTableText(remaining),
     }
     return [...blocks.slice(0, blockArrayIdx), updatedTable, ...blocks.slice(blockArrayIdx + 1)]
   }
@@ -344,10 +497,12 @@ function advanceVirtualWordTable(
       col: insertCol,
       text: '',
     }))
+    const nextCells = [...shifted, ...added]
     const updatedTable: VirtualWordBlock = {
       ...table,
       colCount: currentCols + 1,
-      cells: [...shifted, ...added],
+      cells: nextCells,
+      text: rebuildVirtualWordTableText(nextCells),
     }
     return [...blocks.slice(0, blockArrayIdx), updatedTable, ...blocks.slice(blockArrayIdx + 1)]
   }
@@ -360,6 +515,7 @@ function advanceVirtualWordTable(
       ...table,
       colCount: currentCols - 1,
       cells: remaining,
+      text: rebuildVirtualWordTableText(remaining),
     }
     return [...blocks.slice(0, blockArrayIdx), updatedTable, ...blocks.slice(blockArrayIdx + 1)]
   }
@@ -446,39 +602,22 @@ export function advanceVirtualWordBlocks(
   if (command.action === 'replaceText') {
     const search = command.search ?? ''
     const replace = command.replace ?? ''
-    if (!search) return state
+    if (!search) {
+      return state
+    }
     if (!hasStructuredBlocks) {
       const nextFallback = command.all
         ? fallbackText.split(search).join(replace)
         : fallbackText.replace(search, () => replace)
       return { blocks, fallbackText: nextFallback, hasStructuredBlocks }
     }
-    const blockFilter = typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)
-      ? Math.floor(command.blockIndex)
-      : undefined
-    const matchingIndexes: number[] = []
-    for (let i = 0; i < blocks.length; i++) {
-      const b = blocks[i]
-      if (blockFilter !== undefined && b.blockIndex !== blockFilter) continue
-      if (b.text.includes(search)) {
-        matchingIndexes.push(i)
-      }
+    const planned = planVirtualWordTextReplacements(blocks, command)
+    if (!planned.matched) {
+      return state
     }
-    if (matchingIndexes.length === 0) return state
-    const targetArrayIndexes = command.all
-      ? matchingIndexes
-      : [matchingIndexes[Math.max(0, (command.occurrence ?? 1) - 1)] ?? matchingIndexes[0]]
-    const targetSet = new Set(targetArrayIndexes)
-    const nextBlocks = blocks.map((b, i) => {
-      if (!targetSet.has(i)) return b
-      const nextText = command.all
-        ? b.text.split(search).join(replace)
-        : b.text.replace(search, () => replace)
-      return { ...b, text: nextText }
-    })
     return {
-      blocks: nextBlocks,
-      fallbackText: nextBlocks.map((b) => b.text).join('\n'),
+      blocks: planned.nextBlocks,
+      fallbackText: planned.nextBlocks.map((b) => b.text).join('\n'),
       hasStructuredBlocks,
     }
   }

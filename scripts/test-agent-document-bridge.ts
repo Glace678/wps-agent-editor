@@ -9490,6 +9490,335 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyWordVirtualTableCellSyncAndPreviewParity(): Promise<void> {
+  interface MockTextNode {
+    isText: true
+    text: string
+    marks: Array<{ type: string }>
+    nodeSize: number
+  }
+  interface MockContainerNode {
+    type: { name: string }
+    attrs?: Record<string, unknown>
+    isTextblock?: boolean
+    children: Array<MockTextNode | MockContainerNode>
+    childCount: number
+    nodeSize: number
+    forEach: (fn: (child: MockTextNode | MockContainerNode, offset: number, idx: number) => void) => void
+  }
+
+  const makeText = (text: string): MockTextNode => ({
+    isText: true,
+    text,
+    marks: [],
+    nodeSize: text.length,
+  })
+
+  const makeContainer = (
+    name: string,
+    children: Array<MockTextNode | MockContainerNode>,
+    attrs?: Record<string, unknown>,
+    isTextblock = false,
+  ): MockContainerNode => {
+    const innerSize = children.reduce((acc, c) => acc + c.nodeSize, 0)
+    return {
+      type: { name },
+      attrs,
+      isTextblock,
+      children,
+      childCount: children.length,
+      nodeSize: innerSize + 2,
+      forEach(fn) {
+        let offset = 0
+        for (let i = 0; i < this.children.length; i += 1) {
+          fn(this.children[i], offset, i)
+          offset += this.children[i].nodeSize
+        }
+      },
+    }
+  }
+
+  const makeTableNode = (grid: string[][]): MockContainerNode => {
+    return makeContainer(
+      'table',
+      grid.map((row) =>
+        makeContainer(
+          'tableRow',
+          row.map((cellText) => {
+            const paragraphs = cellText.split('\n').map((line) =>
+              makeContainer('paragraph', line ? [makeText(line)] : [], {}, true),
+            )
+            return makeContainer('tableCell', paragraphs)
+          }),
+        ),
+      ),
+    )
+  }
+
+  const createTableWordEditor = (grid: string[][], extraParagraphs: string[] = []) => {
+    const topBlocks: MockContainerNode[] = [
+      ...extraParagraphs.map((line) => makeContainer('paragraph', [makeText(line)], {}, true)),
+      makeTableNode(grid),
+    ]
+    const contentSize = topBlocks.reduce((acc, b) => acc + b.nodeSize, 0)
+    const doc = {
+      childCount: topBlocks.length,
+      content: { size: contentSize },
+      textContent: [
+        ...extraParagraphs,
+        ...grid.map((row) => row.map((cell) => cell.replace(/\n/g, ' ')).join(' ')),
+      ].join('\n'),
+      forEach(fn: (child: MockContainerNode, offset: number, idx: number) => void) {
+        let offset = 0
+        for (let i = 0; i < topBlocks.length; i += 1) {
+          fn(topBlocks[i], offset, i)
+          offset += topBlocks[i].nodeSize
+        }
+      },
+    }
+    const tableCommandStubs = {
+      addRowAfter: () => true,
+      addRowBefore: () => true,
+      deleteRow: () => true,
+      addColumnAfter: () => true,
+      addColumnBefore: () => true,
+      deleteColumn: () => true,
+    }
+    return {
+      state: {
+        doc,
+        selection: { from: 1, to: 1 },
+      },
+      view: {
+        dispatch: () => {
+          throw new Error('preview must not dispatch mutations')
+        },
+      },
+      commands: tableCommandStubs,
+      chain: () => ({
+        ...tableCommandStubs,
+        run: () => true,
+      }),
+    }
+  }
+
+  // 1. set_cell / setcell / update_cell (including `value` alias) -> replaceText preview returns canApply: true and shows updated cell value.
+  {
+    const editor = createTableWordEditor([
+      ['Item', 'Amount'],
+      ['Alpha', 'OLD_VAL'],
+    ])
+    documentBridge.setWord({ activeEditor: editor } as never, '/virtual/table-set-then-replace.docx')
+
+    const preview = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'edit_table', args: { operation: 'set_cell', tableIndex: 1, row: 2, col: 2, text: 'NEW_VAL' } },
+        { tool: 'replace_text', args: { search: 'NEW_VAL', replace: 'FINAL_VAL' } },
+      ],
+    })
+    assert.equal(preview.canApply, true, 'set_cell -> replaceText preview must be applicable')
+    assert.equal(preview.hunks.length, 2)
+    assert.equal(preview.hunks[0]?.before, 'OLD_VAL')
+    assert.equal(preview.hunks[0]?.after, 'NEW_VAL')
+    assert.equal(preview.hunks[1]?.before, 'Item | Amount\nAlpha | NEW_VAL')
+    assert.equal(preview.hunks[1]?.after, 'Item | Amount\nAlpha | FINAL_VAL')
+
+    const aliasPreview = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'edit_table', args: { operation: 'update_cell', tableIndex: 1, row: 2, col: 2, value: 'ALIAS_VAL' } },
+        { tool: 'replace_text', args: { search: 'ALIAS_VAL', replace: 'DONE_VAL' } },
+      ],
+    })
+    assert.equal(aliasPreview.canApply, true, 'update_cell with value -> replaceText preview must be applicable')
+    assert.equal(aliasPreview.hunks[0]?.before, 'OLD_VAL')
+    assert.equal(aliasPreview.hunks[0]?.after, 'ALIAS_VAL')
+    assert.equal(aliasPreview.hunks[1]?.before, 'Item | Amount\nAlpha | ALIAS_VAL')
+    assert.equal(aliasPreview.hunks[1]?.after, 'Item | Amount\nAlpha | DONE_VAL')
+    documentBridge.clear()
+  }
+
+  // 2. replaceText -> set_cell / setcell: Step 2 preview `before` reflects the replaced cell value, not stale OLD_VAL.
+  {
+    const editor = createTableWordEditor([
+      ['Item', 'Amount'],
+      ['Alpha', 'OLD_VAL'],
+    ])
+    documentBridge.setWord({ activeEditor: editor } as never, '/virtual/table-replace-then-set.docx')
+
+    const preview = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'OLD_VAL', replace: 'MID_VAL' } },
+        { tool: 'edit_table', args: { operation: 'setcell', tableIndex: 1, row: 2, col: 2, value: 'END_VAL' } },
+      ],
+    })
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.hunks.length, 2)
+    assert.equal(preview.hunks[0]?.before, 'Item | Amount\nAlpha | OLD_VAL')
+    assert.equal(preview.hunks[0]?.after, 'Item | Amount\nAlpha | MID_VAL')
+    assert.equal(preview.hunks[1]?.before, 'MID_VAL', 'Step 2 set_cell preview must show replaced cell value MID_VAL')
+    assert.equal(preview.hunks[1]?.after, 'END_VAL')
+    documentBridge.clear()
+  }
+
+  // 3. add_row / delete_row / add_col / delete_col followed by replaceText match & miss, plus 1x1 guard no-op.
+  {
+    const editor = createTableWordEditor([
+      ['Item', 'Amount'],
+      ['Alpha', '100'],
+    ])
+    documentBridge.setWord({ activeEditor: editor } as never, '/virtual/table-row-col-ops.docx')
+
+    // add_row -> set_cell on newly added row -> replaceText matches new row cell and preserves sorted row/col order
+    const addRowPreview = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'edit_table', args: { operation: 'add_row', tableIndex: 1, row: 1 } },
+        { tool: 'edit_table', args: { operation: 'set_cell', tableIndex: 1, row: 2, col: 1, text: 'InsertedRow' } },
+        { tool: 'replace_text', args: { search: 'InsertedRow', replace: 'ConfirmedRow' } },
+      ],
+    })
+    assert.equal(addRowPreview.canApply, true)
+    assert.equal(addRowPreview.hunks[2]?.before, 'Item | Amount\nInsertedRow | \nAlpha | 100')
+    assert.equal(addRowPreview.hunks[2]?.after, 'Item | Amount\nConfirmedRow | \nAlpha | 100')
+
+    // delete_row removes row 2 ('Alpha', '100') -> replaceText for 'Alpha' must fail canApply: false
+    const deleteRowMiss = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'edit_table', args: { operation: 'delete_row', tableIndex: 1, row: 2 } },
+        { tool: 'replace_text', args: { search: 'Alpha', replace: 'Beta' } },
+      ],
+    })
+    assert.equal(deleteRowMiss.canApply, false, 'replaceText targeting deleted row text must be rejected')
+
+    // add_col -> set_cell on newly added col -> replaceText matches new col cell in proper column order
+    const addColPreview = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'edit_table', args: { operation: 'add_col', tableIndex: 1, col: 1 } },
+        { tool: 'edit_table', args: { operation: 'set_cell', tableIndex: 1, row: 1, col: 2, text: 'Unit' } },
+        { tool: 'replace_text', args: { search: 'Unit', replace: 'Qty' } },
+      ],
+    })
+    assert.equal(addColPreview.canApply, true)
+    assert.equal(addColPreview.hunks[2]?.before, 'Item | Unit | Amount\nAlpha |  | 100')
+    assert.equal(addColPreview.hunks[2]?.after, 'Item | Qty | Amount\nAlpha |  | 100')
+
+    // delete_col removes col 2 ('Amount', '100') -> replaceText for 'Amount' must fail canApply: false
+    const deleteColMiss = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'edit_table', args: { operation: 'delete_col', tableIndex: 1, col: 2 } },
+        { tool: 'replace_text', args: { search: 'Amount', replace: 'Price' } },
+      ],
+    })
+    assert.equal(deleteColMiss.canApply, false, 'replaceText targeting deleted column text must be rejected')
+    documentBridge.clear()
+
+    // 1x1 table: delete_row and delete_col are guarded no-ops and must preserve existing cell text cleanly
+    const singleCellEditor = createTableWordEditor([['OnlyCell']])
+    documentBridge.setWord({ activeEditor: singleCellEditor } as never, '/virtual/table-1x1-guard.docx')
+    const guardPreview = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'edit_table', args: { operation: 'delete_row', tableIndex: 1, row: 1 } },
+        { tool: 'edit_table', args: { operation: 'delete_col', tableIndex: 1, col: 1 } },
+        { tool: 'replace_text', args: { search: 'OnlyCell', replace: 'StillHere' } },
+      ],
+    })
+    assert.equal(guardPreview.canApply, true)
+    assert.equal(guardPreview.hunks[2]?.before, 'OnlyCell')
+    assert.equal(guardPreview.hunks[2]?.after, 'StillHere')
+    documentBridge.clear()
+  }
+
+  // 4. Cross-column search containing ' | ' display separator must NOT match table cells (even after set_cell refreshes fallbackText).
+  {
+    const editor = createTableWordEditor([
+      ['Item', 'Amount'],
+      ['Alpha', '100'],
+    ])
+    documentBridge.setWord({ activeEditor: editor } as never, '/virtual/table-cross-col-separator.docx')
+
+    const directCrossCol = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'Item | Amount',
+      replace: 'Broken',
+    })
+    assert.equal(directCrossCol.canApply, false, 'replaceText with " | " separator must not match across table columns')
+
+    const afterSetCellCrossCol = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'edit_table', args: { operation: 'set_cell', tableIndex: 1, row: 2, col: 2, text: '200' } },
+        { tool: 'replace_text', args: { search: 'Alpha | 200', replace: 'Broken' } },
+      ],
+    })
+    assert.equal(
+      afterSetCellCrossCol.canApply,
+      false,
+      'replaceText with " | " separator must not match fallbackText after set_cell',
+    )
+    documentBridge.clear()
+  }
+
+  // 5. Multiple matching cells in the same table: all: true vs occurrence > 1, plus multiline cell text preservation.
+  {
+    const editor = createTableWordEditor([
+      ['Tag', 'Other'],
+      ['Tag', 'LineA\nLineB'],
+    ])
+    documentBridge.setWord({ activeEditor: editor } as never, '/virtual/table-multi-cell-occ.docx')
+
+    // occurrence: 2 replaces ONLY R2C1, leaving R1C1 untouched
+    const occ2Preview = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'Tag', replace: 'SecondTag', occurrence: 2 } },
+        { tool: 'edit_table', args: { operation: 'set_cell', tableIndex: 1, row: 1, col: 1, text: 'CheckR1' } },
+        { tool: 'edit_table', args: { operation: 'set_cell', tableIndex: 1, row: 2, col: 1, text: 'CheckR2' } },
+      ],
+    })
+    assert.equal(occ2Preview.canApply, true)
+    assert.equal(occ2Preview.hunks[0]?.before, 'Tag | Other\nTag | LineA LineB')
+    assert.equal(occ2Preview.hunks[0]?.after, 'Tag | Other\nSecondTag | LineA LineB')
+    assert.equal(occ2Preview.hunks[1]?.before, 'Tag', 'R1C1 must remain untouched when occurrence: 2')
+    assert.equal(occ2Preview.hunks[2]?.before, 'SecondTag', 'R2C1 must reflect occurrence: 2 replacement')
+
+    // all: true replaces BOTH R1C1 and R2C1
+    const allPreview = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'Tag', replace: 'AllTag', all: true } },
+        { tool: 'edit_table', args: { operation: 'set_cell', tableIndex: 1, row: 1, col: 1, text: 'AfterAll1' } },
+        { tool: 'edit_table', args: { operation: 'set_cell', tableIndex: 1, row: 2, col: 1, text: 'AfterAll2' } },
+      ],
+    })
+    assert.equal(allPreview.canApply, true)
+    assert.equal(allPreview.hunks[0]?.before, 'Tag | Other\nTag | LineA LineB')
+    assert.equal(allPreview.hunks[0]?.after, 'AllTag | Other\nAllTag | LineA LineB')
+    assert.equal(allPreview.hunks[1]?.before, 'AllTag')
+    assert.equal(allPreview.hunks[2]?.before, 'AllTag')
+
+    // Multiline cell preserves '\n' inside cell.text while flattening '\n' -> ' ' in table.text
+    const multilinePreview = await documentBridge.preview({
+      action: 'batchEdits',
+      edits: [
+        { tool: 'replace_text', args: { search: 'LineA\nLineB', replace: 'MergedLine' } },
+        { tool: 'edit_table', args: { operation: 'set_cell', tableIndex: 1, row: 2, col: 2, text: 'FinalLine' } },
+      ],
+    })
+    assert.equal(multilinePreview.canApply, true)
+    assert.equal(multilinePreview.hunks[0]?.before, 'Tag | Other\nTag | LineA LineB')
+    assert.equal(multilinePreview.hunks[0]?.after, 'Tag | Other\nTag | MergedLine')
+    assert.equal(multilinePreview.hunks[1]?.before, 'MergedLine')
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9855,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyWordVirtualTableCellSyncAndPreviewParity()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

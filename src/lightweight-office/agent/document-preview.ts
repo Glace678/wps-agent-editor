@@ -20,6 +20,7 @@ import {
   findPdfTextMatches,
   formatVirtualExcelValue,
   getVirtualExcelCell,
+  planVirtualWordTextReplacements,
   stepVirtualExcelBatch,
   stepVirtualPdfBatch,
   stepVirtualWordBatch,
@@ -328,31 +329,25 @@ function previewWordCommand(
     const blockFilter = typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)
       ? Math.floor(command.blockIndex)
       : undefined
-    const matchingBlocks = blocks.filter((b) => {
-      if (blockFilter !== undefined && b.blockIndex !== blockFilter) return false
-      return b.text.includes(search)
-    })
-    if (matchingBlocks.length > 0) {
-      const selected = command.all ? matchingBlocks : [matchingBlocks[Math.max(0, (command.occurrence ?? 1) - 1)] ?? matchingBlocks[0]!]
-      const hunks: DocumentDiffHunk[] = selected.slice(0, MAX_BATCH_HUNKS).map((block) => {
-        const idx = block.text.indexOf(search)
-        const afterText = command.all
-          ? block.text.split(search).join(replace)
-          : block.text.replace(search, () => replace)
-        const offset = typeof block.contentFrom === 'number'
-          ? (idx >= 0 ? block.contentFrom + idx : block.contentFrom)
-          : undefined
+    const planned = planVirtualWordTextReplacements(blocks, command)
+    if (planned.matched && planned.replacements.length > 0) {
+      const hunks: DocumentDiffHunk[] = planned.replacements.slice(0, MAX_BATCH_HUNKS).map(({ beforeBlock, afterBlock }) => {
+        const idx = beforeBlock.text.indexOf(search)
+        let offset: number | undefined
+        if (typeof beforeBlock.contentFrom === 'number') {
+          offset = idx >= 0 ? beforeBlock.contentFrom + idx : beforeBlock.contentFrom
+        }
         const target: DocumentLocateTarget = {
           filePath: snapshot.filePath ?? undefined,
           engine: 'superdoc',
-          blockIndex: block.blockIndex,
+          blockIndex: beforeBlock.blockIndex,
           docVersion: { filePath: snapshot.filePath ?? undefined, revision: snapshot.revision },
-          ...(block.contextHash
+          ...(beforeBlock.contextHash
             ? {
                 stableRef: {
-                  headingPath: block.headingPath ? [...block.headingPath] : undefined,
-                  occurrence: block.occurrence,
-                  contextHash: block.contextHash,
+                  headingPath: beforeBlock.headingPath ? [...beforeBlock.headingPath] : undefined,
+                  occurrence: beforeBlock.occurrence,
+                  contextHash: beforeBlock.contextHash,
                 },
               }
             : {}),
@@ -360,9 +355,9 @@ function previewWordCommand(
           searchText: search,
         }
         return {
-          label: `Block #${block.blockIndex}`,
-          before: clipSnippet(block.text),
-          after: clipSnippet(afterText),
+          label: `Block #${beforeBlock.blockIndex}`,
+          before: clipSnippet(beforeBlock.text),
+          after: clipSnippet(afterBlock.text),
           target,
         }
       })
@@ -384,7 +379,26 @@ function previewWordCommand(
       blockIndex: command.blockIndex,
       searchText: search,
     }
-    const canApply = fallbackText.includes(search) || blocks.length === 0
+    let canApply = false
+    if (!currentState.hasStructuredBlocks || blocks.length === 0) {
+      canApply = fallbackText.includes(search) || blocks.length === 0
+    } else if (search.includes('\n') && blockFilter === undefined) {
+      const contiguousSegment: string[] = []
+      for (const block of blocks) {
+        if (block.kind === 'table') {
+          if (contiguousSegment.length >= 2 && contiguousSegment.join('\n').includes(search)) {
+            canApply = true
+            break
+          }
+          contiguousSegment.length = 0
+        } else {
+          contiguousSegment.push(block.text)
+        }
+      }
+      if (!canApply && contiguousSegment.length >= 2 && contiguousSegment.join('\n').includes(search)) {
+        canApply = true
+      }
+    }
     if (canApply && virtualWord) {
       virtualWord.value = step.nextState
     }
@@ -525,6 +539,7 @@ function previewWordCommand(
 
   if (command.action === 'editTable') {
     const op = command.operation ?? 'edit'
+    const normalizedOp = String(op).trim().toLowerCase()
     const tableBlocks = blocks.filter((b) => b.kind === 'table')
     const table = command.tableIndex !== undefined
       ? (tableBlocks.find((t) => t.tableIndex === Math.floor(command.tableIndex!)) ?? tableBlocks[Math.max(0, Math.floor(command.tableIndex!) - 1)])
@@ -532,11 +547,21 @@ function previewWordCommand(
     const label = command.tableIndex ? `Table #${command.tableIndex}` : 'Table'
     let before = ''
     let after = ''
-    if (op === 'set_cell' && table?.cells && command.row && command.col) {
-      const cell = table.cells.find((c) => c.row === command.row && c.col === command.col)
+    if (
+      (normalizedOp === 'set_cell' || normalizedOp === 'setcell' || normalizedOp === 'update_cell')
+      && table?.cells
+      && typeof command.row === 'number'
+      && Number.isFinite(command.row)
+      && typeof command.col === 'number'
+      && Number.isFinite(command.col)
+    ) {
+      const targetRow = Math.floor(command.row)
+      const targetCol = Math.floor(command.col)
+      const cell = table.cells.find((c) => c.row === targetRow && c.col === targetCol)
+      const nextValue = command.text ?? (typeof command.value === 'string' ? command.value : String(command.value ?? ''))
       before = clipSnippet(cell?.text ?? '')
-      after = clipSnippet(command.text ?? '')
-    } else if (op === 'insert') {
+      after = clipSnippet(nextValue)
+    } else if (normalizedOp === 'insert' || normalizedOp === 'create' || normalizedOp === 'insert_table') {
       const headers = Array.isArray(command.headers) ? command.headers.join(' | ') : ''
       const rows = Array.isArray(command.data) ? command.data.map((r) => r.join(' | ')).join('\n') : ''
       after = clipSnippet([headers, rows].filter(Boolean).join('\n') || `${command.rows ?? 2}x${command.cols ?? 2} table`)
