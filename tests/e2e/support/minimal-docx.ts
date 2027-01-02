@@ -1530,3 +1530,73 @@ export async function createCjkCircledNumberingDocx(
 
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
 }
+
+export async function createRunDstrikeAndEffectsDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p>
+          <w:r><w:t>PLAIN_CONTROL_RUN</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:rPr><w:strike/></w:rPr><w:t>SINGLE_STRIKE_RUN</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:rPr><w:dstrike/></w:rPr><w:t>DOUBLE_STRIKE_RUN</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:rPr><w:strike w:val="0"/><w:dstrike w:val="1"/></w:rPr><w:t>STRIKE_OFF_DSTRIKE_ON_RUN</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:rPr><w:dstrike/><w:u w:val="single"/></w:rPr><w:t>DSTRIKE_UNDERLINE_RUN</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:rPr><w:outline/></w:rPr><w:t>OUTLINE_EFFECT_RUN</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:rPr><w:shadow/></w:rPr><w:t>SHADOW_EFFECT_RUN</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:rPr><w:emboss/></w:rPr><w:t>EMBOSS_EFFECT_RUN</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:rPr><w:imprint/></w:rPr><w:t>IMPRINT_EFFECT_RUN</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:t xml:space="preserve">ADJ_PLAIN </w:t></w:r>
+          <w:r><w:rPr><w:dstrike/></w:rPr><w:t xml:space="preserve">ADJ_DSTRIKE </w:t></w:r>
+          <w:r><w:rPr><w:shadow/></w:rPr><w:t>ADJ_SHADOW</w:t></w:r>
+        </w:p>
+        <w:sectPr>
+          <w:pgSz w:w="12240" w:h="15840"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
