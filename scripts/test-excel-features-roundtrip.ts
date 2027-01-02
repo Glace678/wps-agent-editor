@@ -42,7 +42,10 @@ import {
   collectFortuneDataVerification,
   MAX_DATA_VERIFICATION_CELLS,
 } from '../src/lightweight-office/utils/xlsx-validation'
-import { collectFortuneColumnConfig } from '../src/lightweight-office/utils/xlsx-layout'
+import {
+  applyMergesToCelldata,
+  collectFortuneColumnConfig,
+} from '../src/lightweight-office/utils/xlsx-layout'
 import { exportHyperlink, importHyperlink } from '../src/lightweight-office/utils/xlsx-hyperlinks'
 import {
   asArrayBuffer,
@@ -4490,6 +4493,142 @@ async function assertWorkerUtf8TransferAndDeferredCacheRoundtrip(
   clearWorkbookSheetsCache()
 }
 
+async function assertMergedSlaveCellsSkipValuesAndHyperlinks(): Promise<void> {
+  const workbook = new ExcelJS.Workbook()
+  const worksheet = workbook.addWorksheet('MergedSlaves')
+
+  // 1. Merged numeric cell A1:B2 with outer border on B2 and independent slave fill on B1.
+  worksheet.mergeCells('A1:B2')
+  worksheet.getCell('A1').value = 100
+  worksheet.getCell('B1').fill = {
+    type: 'pattern',
+    pattern: 'solid',
+    fgColor: { argb: 'FFFFEEAA' },
+  }
+  worksheet.getCell('B2').border = {
+    right: { style: 'medium', color: { argb: 'FF112233' } },
+    bottom: { style: 'thin', color: { argb: 'FF445566' } },
+  }
+
+  // 2. Merged formula cell A4:B5.
+  worksheet.mergeCells('A4:B5')
+  worksheet.getCell('A4').value = { formula: 'A1+23', result: 123 }
+
+  // 3. Merged hyperlink cell A7:B7.
+  worksheet.mergeCells('A7:B7')
+  worksheet.getCell('A7').value = {
+    text: 'Docs',
+    hyperlink: 'https://example.com/docs',
+    tooltip: 'Open docs',
+  }
+
+  const buffer = asArrayBuffer((await workbook.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+  const importedSheets = await xlsxBufferToSheets(buffer)
+  assert.equal(importedSheets.length, 1)
+  const sheet = importedSheets[0]
+
+  const findCell = (r: number, c: number) =>
+    sheet.celldata?.find((entry) => entry.r === r && entry.c === c)?.v
+
+  const assertSlaveClean = (r: number, c: number, masterR: number, masterC: number) => {
+    const cell = findCell(r, c)
+    assert.ok(cell, `expected merged slave cell at (${r}, ${c})`)
+    assert.deepEqual(cell.mc, { r: masterR, c: masterC })
+    assert.equal(cell.v, undefined, `merged slave (${r}, ${c}) must not have v`)
+    assert.equal(cell.m, undefined, `merged slave (${r}, ${c}) must not have m`)
+    assert.equal(cell.f, undefined, `merged slave (${r}, ${c}) must not have f`)
+    assert.equal(cell.ct, undefined, `merged slave (${r}, ${c}) must not have ct`)
+    return cell
+  }
+
+  // Verify merged numeric A1:B2.
+  const a1 = findCell(0, 0)
+  assert.equal(a1?.v, 100)
+  assert.equal(a1?.m, '100')
+  assert.deepEqual(a1?.mc, { r: 0, c: 0, rs: 2, cs: 2 })
+  const b1 = assertSlaveClean(0, 1, 0, 0)
+  assert.equal(b1.bg, '#FFEEAA')
+  assertSlaveClean(1, 0, 0, 0)
+  assertSlaveClean(1, 1, 0, 0)
+
+  const b2Border = (sheet.config?.borderInfo ?? []).find(
+    (entry) =>
+      entry.rangeType === 'cell'
+      && entry.value?.row_index === 1
+      && entry.value?.col_index === 1,
+  ) as { value?: { r?: { style: number; color: string }; b?: { style: number; color: string } } } | undefined
+  assert.ok(b2Border, 'expected outer border on merged slave B2')
+  assert.equal(b2Border.value?.r?.style, 8)
+  assert.equal(b2Border.value?.r?.color, '#112233')
+  assert.equal(b2Border.value?.b?.style, 1)
+  assert.equal(b2Border.value?.b?.color, '#445566')
+
+  // Verify merged formula A4:B5.
+  const a4 = findCell(3, 0)
+  assert.equal(a4?.v, 123)
+  assert.equal(a4?.m, '123')
+  assert.equal(a4?.f, '=A1+23')
+  assert.deepEqual(a4?.mc, { r: 3, c: 0, rs: 2, cs: 2 })
+  assertSlaveClean(3, 1, 3, 0)
+  assertSlaveClean(4, 0, 3, 0)
+  assertSlaveClean(4, 1, 3, 0)
+  const formulaChainCoords = (sheet.calcChain ?? []).map((entry) => `${entry.r}_${entry.c}`)
+  assert.deepEqual(formulaChainCoords, ['3_0'])
+
+  // Verify merged hyperlink A7:B7.
+  const a7 = findCell(6, 0)
+  assert.equal(a7?.v, 'Docs')
+  assert.equal(a7?.m, 'Docs')
+  assert.deepEqual(a7?.mc, { r: 6, c: 0, rs: 1, cs: 2 })
+  assertSlaveClean(6, 1, 6, 0)
+  assert.equal(sheet.hyperlink?.['6_0']?.linkType, 'webpage')
+  assert.equal(sheet.hyperlink?.['6_0']?.linkAddress, 'https://example.com/docs')
+  assert.equal((sheet.hyperlink?.['6_0'] as { linkTooltip?: string } | undefined)?.linkTooltip, 'Open docs')
+  assert.equal(sheet.hyperlink?.['6_1'], undefined)
+
+  // Verify CSV export only emits master values without duplicating into slave cells.
+  const csvText = new TextDecoder().decode(sheetsToCsvBuffer(importedSheets)).replace(/^\uFEFF/, '')
+  const csvLines = csvText.split('\r\n')
+  assert.equal(csvLines[0], '100,')
+  assert.equal(csvLines[1], ',')
+  assert.equal(csvLines[3], '123,')
+  assert.equal(csvLines[4], ',')
+  assert.equal(csvLines[6], 'Docs,')
+  assert.equal(csvText.includes('[object Object]'), false)
+
+  // Verify applyMergesToCelldata directly strips residual v/m/f/ct on non-master entries while keeping style.
+  const directCelldata: NonNullable<Sheet['celldata']> = [
+    { r: 0, c: 0, v: { v: 42, m: '42', f: '=40+2', ct: { fa: 'General', t: 'n' }, bg: '#CCCCCC' } },
+    { r: 0, c: 1, v: { v: 'stale', m: 'stale', f: '=1', ct: { fa: '0.00', t: 'n' }, bg: '#DDEEFF' } },
+  ]
+  applyMergesToCelldata(directCelldata, { '0_0': { r: 0, c: 0, rs: 2, cs: 2 } })
+  const directMaster = directCelldata.find((entry) => entry.r === 0 && entry.c === 0)?.v
+  assert.equal(directMaster?.v, 42)
+  assert.equal(directMaster?.m, '42')
+  assert.equal(directMaster?.f, '=40+2')
+  assert.deepEqual(directMaster?.ct, { fa: 'General', t: 'n' })
+  assert.equal(directMaster?.bg, '#CCCCCC')
+  assert.deepEqual(directMaster?.mc, { r: 0, c: 0, rs: 2, cs: 2 })
+  const directSlave = directCelldata.find((entry) => entry.r === 0 && entry.c === 1)?.v
+  assert.equal(directSlave?.v, undefined)
+  assert.equal(directSlave?.m, undefined)
+  assert.equal(directSlave?.f, undefined)
+  assert.equal(directSlave?.ct, undefined)
+  assert.equal(directSlave?.bg, '#DDEEFF')
+  assert.deepEqual(directSlave?.mc, { r: 0, c: 0 })
+
+  // Verify round-trip export -> re-import keeps master values/formulas/hyperlinks and clean slaves.
+  const reexported = await sheetsToXlsxBuffer(importedSheets)
+  const reopenedSheets = await xlsxBufferToSheets(reexported)
+  const reopened = reopenedSheets[0]
+  assert.equal(reopened.celldata?.find((entry) => entry.r === 0 && entry.c === 0)?.v?.v, 100)
+  assert.equal(reopened.celldata?.find((entry) => entry.r === 0 && entry.c === 1)?.v?.v, undefined)
+  assert.equal(reopened.celldata?.find((entry) => entry.r === 3 && entry.c === 0)?.v?.f, '=A1+23')
+  assert.equal(reopened.celldata?.find((entry) => entry.r === 3 && entry.c === 1)?.v?.m, undefined)
+  assert.equal(reopened.hyperlink?.['6_0']?.linkAddress, 'https://example.com/docs')
+  assert.equal(reopened.hyperlink?.['6_1'], undefined)
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -4521,6 +4660,7 @@ async function main() {
   await assertPageSetupAndHeaderFooterRoundtrip()
   await assertUnmodeledOoxmlPartsPreservationRoundtrip()
   await assertWorkerUtf8TransferAndDeferredCacheRoundtrip(sourceBuffer)
+  await assertMergedSlaveCellsSkipValuesAndHyperlinks()
   console.log('Excel features round-trip passed')
 }
 

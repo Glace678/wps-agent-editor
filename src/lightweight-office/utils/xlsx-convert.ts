@@ -23,6 +23,7 @@ import {
   applyFortuneCellStyle,
   createFortuneStyleConverter,
   fortuneColorToArgb,
+  hasVisibleExplicitStyle,
   parseThemeColors,
   resolveExcelColor,
   toFortuneInlineStringRuns,
@@ -755,6 +756,7 @@ async function loadValidatedXlsxBufferToSheets(
     const calcChain: NonNullable<Sheet['calcChain']> = []
     const borderInfo: FortuneBorderInfoEntry[] = []
     const hyperlink: SheetLinks = {}
+    const mergedSlaveCoords = new Set<string>()
     const visibleCommentCoords = visibleCommentsBySheet.get(order)
     const rawSheetHyperlinks = rawHyperlinksBySheet.get(order)
     const sheetCommentDetails = commentDetailsBySheet.get(order)
@@ -782,6 +784,21 @@ async function loadValidatedXlsxBufferToSheets(
         if (borderEntry) borderInfo.push(borderEntry)
 
         const coordKey = `${r}_${c}`
+        const isMergedSlave = Boolean(
+          styledCell.isMerged && styledCell.master && styledCell.master !== styledCell,
+        )
+        if (isMergedSlave) {
+          mergedSlaveCoords.add(coordKey)
+          const { style, visible } = convertStyle(styledCell)
+          if (visible) {
+            const { ct: _ignoredCt, ...slaveStyle } = style
+            if (hasVisibleExplicitStyle(slaveStyle)) {
+              celldata.push({ r, c, v: slaveStyle })
+            }
+          }
+          return
+        }
+
         const rawSheetHyperlink = rawSheetHyperlinks?.get(coordKey)
         const ps = extractFortuneCellComment(
           styledCell,
@@ -950,8 +967,24 @@ async function loadValidatedXlsxBufferToSheets(
       })
     })
 
+    const merge = collectFortuneMerges(styledSheet)
+    if (merge) {
+      for (const rect of Object.values(merge)) {
+        if (!rect) continue
+        const { r, c, rs, cs } = rect
+        if (!validCellCoord(r, c) || !validCellCoord(r + rs - 1, c + cs - 1)) continue
+        for (let row = r; row < r + rs; row += 1) {
+          for (let col = c; col < c + cs; col += 1) {
+            if (row === r && col === c) continue
+            mergedSlaveCoords.add(`${row}_${col}`)
+          }
+        }
+      }
+    }
+
     if (rawSheetHyperlinks) {
       for (const [coordKey, rawLink] of rawSheetHyperlinks) {
+        if (mergedSlaveCoords.has(coordKey)) continue
         const existing = hyperlink[coordKey]
         if (existing) {
           if (!existing.linkTooltip && rawLink.tooltip) {
@@ -988,7 +1021,6 @@ async function loadValidatedXlsxBufferToSheets(
     const config: NonNullable<Sheet['config']> = {
       ...collectFortuneColumnConfig(styledSheet),
     }
-    const merge = collectFortuneMerges(styledSheet)
     if (merge) {
       config.merge = merge
       applyMergesToCelldata(celldata, merge)

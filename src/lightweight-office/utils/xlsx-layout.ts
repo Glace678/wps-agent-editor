@@ -144,12 +144,18 @@ export function applyMergesToCelldata(
     if (!validCellCoord(r, c) || !validCellCoord(r + rs - 1, c + cs - 1)) continue
     for (let row = r; row < r + rs; row += 1) {
       for (let col = c; col < c + cs; col += 1) {
-        const mc = row === r && col === c ? { r, c, rs, cs } : { r, c }
+        const isMaster = row === r && col === c
+        const mc = isMaster ? { r, c, rs, cs } : { r, c }
         const key = `${row}_${col}`
         const existingIdx = indexByCoord.get(key)
         if (existingIdx !== undefined) {
           const entry = celldata[existingIdx]
-          celldata[existingIdx] = { ...entry, v: { ...(entry.v ?? {}), mc } }
+          if (isMaster) {
+            celldata[existingIdx] = { ...entry, v: { ...(entry.v ?? {}), mc } }
+          } else {
+            const { v: _v, m: _m, f: _f, ct: _ct, ...rest } = entry.v ?? {}
+            celldata[existingIdx] = { ...entry, v: { ...rest, mc } }
+          }
         } else {
           indexByCoord.set(key, celldata.length)
           celldata.push({ r: row, c: col, v: { mc } })
