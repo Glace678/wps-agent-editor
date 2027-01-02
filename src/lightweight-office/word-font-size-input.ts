@@ -74,7 +74,9 @@ export function installWordFontSizeApplyOnBlur(): () => void {
   const onKeyDown = (event: KeyboardEvent) => {
     if (dispatchingSyntheticEnter) return
     if (!isFontSizeInput(event.target)) return
-    if (isImeComposing(event)) return
+    if (isImeComposing(event, { includeTab: true })) {
+      return
+    }
     if (event.key === 'Escape') {
       event.preventDefault()
       const input = event.target
@@ -87,9 +89,13 @@ export function installWordFontSizeApplyOnBlur(): () => void {
     if (event.key === 'Enter' || event.key === 'Tab') {
       const input = event.target
       const chinesePt = resolveChineseFontSizePt(input.value)
-      if (chinesePt !== null) setInputNumericValue(input, chinesePt)
+      if (chinesePt !== null) {
+        setInputNumericValue(input, chinesePt)
+      }
       keyboardSubmitted = true
-      scheduleProseMirrorFocus(input, true)
+      if (event.key === 'Enter') {
+        scheduleProseMirrorFocus(input, true)
+      }
     }
   }
 
