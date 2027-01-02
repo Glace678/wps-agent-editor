@@ -414,6 +414,9 @@ async function main(): Promise<void> {
   // 7. Behavioral unit tests for PdfAnnotationSidebar auto-commit, IME guard, delete skip & ref handle
   await runSidebarUnitTests()
 
+  // 8. Visibility flag regression tests (IS_HIDDEN / IS_NO_VIEW / IS_PRINT / flags=0 / IS_PRINT|IS_NO_VIEW / IS_INVISIBLE)
+  await runVisibilityFlagsRegressionTests()
+
   console.log('test-pdf-review-annotations: ok')
 }
 
@@ -635,6 +638,218 @@ async function runSidebarUnitTests(): Promise<void> {
       Object.defineProperty(globalThis, 'navigator', prevNavigator)
     }
     dom.window.close()
+  }
+}
+
+interface FlaggedAnnotationSpec {
+  key: string
+  subtype: 'Highlight' | 'Underline' | 'StrikeOut' | 'Text' | 'FreeText'
+  flags: number
+  expectedVisible: boolean
+}
+
+function buildVisibilityFlagSpecs(): FlaggedAnnotationSpec[] {
+  return [
+    {
+      key: 'hidden-highlight',
+      subtype: 'Highlight',
+      flags: mupdf.PDFAnnotation.IS_HIDDEN,
+      expectedVisible: false,
+    },
+    {
+      key: 'noview-underline',
+      subtype: 'Underline',
+      flags: mupdf.PDFAnnotation.IS_NO_VIEW,
+      expectedVisible: false,
+    },
+    {
+      key: 'print-noview-strikeout',
+      subtype: 'StrikeOut',
+      flags: mupdf.PDFAnnotation.IS_PRINT | mupdf.PDFAnnotation.IS_NO_VIEW,
+      expectedVisible: false,
+    },
+    {
+      key: 'print-only-text',
+      subtype: 'Text',
+      flags: mupdf.PDFAnnotation.IS_PRINT,
+      expectedVisible: true,
+    },
+    {
+      key: 'screen-only-freetext',
+      subtype: 'FreeText',
+      flags: 0,
+      expectedVisible: true,
+    },
+    {
+      key: 'invisible-highlight',
+      subtype: 'Highlight',
+      flags: mupdf.PDFAnnotation.IS_INVISIBLE,
+      expectedVisible: true,
+    },
+  ]
+}
+
+function populateFlaggedAnnotationsOnPage(
+  page: InstanceType<typeof mupdf.PDFPage>,
+  pageTag: string,
+  specs: readonly FlaggedAnnotationSpec[],
+): void {
+  withPdfHandles((own) => {
+    for (let i = 0; i < specs.length; i += 1) {
+      const spec = specs[i]!
+      const annot = own(page.createAnnotation(spec.subtype))
+      const y0 = 40 + i * 48
+      const y1 = y0 + 24
+      if (spec.subtype === 'Text' || spec.subtype === 'FreeText') {
+        annot.setRect([40, y0, 200, y1])
+      } else {
+        annot.setQuadPoints([[40, y0, 200, y0, 40, y1, 200, y1]])
+      }
+      annot.setColor([0.9, 0.2, 0.2])
+      annot.setContents(`${pageTag}:${spec.key}`)
+      annot.setFlags(spec.flags)
+      annot.update()
+    }
+  })
+}
+
+function createVisibilityFlagsTestPdf(specs: readonly FlaggedAnnotationSpec[]): Uint8Array {
+  return withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+
+    // Page 0: normal control page
+    const p0Obj = own(doc.addPage([0, 0, 400, 500], 0, {}, ''))
+    doc.insertPage(-1, p0Obj)
+
+    // Page 1: negative-origin cropped & rotated page
+    const p1Obj = own(doc.addPage([-60, -80, 340, 420], 0, {}, ''))
+    const cropBox = own(doc.newArray())
+    for (const value of [-40, -60, 320, 400]) {
+      cropBox.push(own(doc.newReal(value)))
+    }
+    p1Obj.put('CropBox', cropBox)
+    p1Obj.put('Rotate', own(doc.newInteger(90)))
+    doc.insertPage(-1, p1Obj)
+
+    const p0 = own(doc.loadPage(0))
+    populateFlaggedAnnotationsOnPage(p0, 'p0', specs)
+
+    const p1 = own(doc.loadPage(1))
+    populateFlaggedAnnotationsOnPage(p1, 'p1', specs)
+
+    const buf = own(doc.saveToBuffer(''))
+    return Uint8Array.from(buf.asUint8Array())
+  })
+}
+
+function readRawPageAnnotationFlags(
+  doc: InstanceType<typeof mupdf.PDFDocument>,
+  pageIndex: number,
+): Map<string, number> {
+  return withPdfHandles((own) => {
+    const page = own(doc.loadPage(pageIndex))
+    const rawAnnots = page.getAnnotations()
+    const map = new Map<string, number>()
+    try {
+      for (const annot of rawAnnots) {
+        map.set(annot.getContents(), annot.getFlags())
+      }
+      return map
+    } finally {
+      rawAnnots.forEach(destroyObject)
+    }
+  })
+}
+
+async function runVisibilityFlagsRegressionTests(): Promise<void> {
+  const specs = buildVisibilityFlagSpecs()
+  const expectedKeysPerPage = specs.filter((spec) => spec.expectedVisible).map((spec) => spec.key)
+  const pdfBytes = createVisibilityFlagsTestPdf(specs)
+  const state = createState(pdfBytes, 'visibility-flags-test')
+
+  try {
+    const assertFilteredList = (records: ReturnType<typeof listAnnotations>, phase: string) => {
+      for (const [pageIndex, pageTag] of [[0, 'p0'], [1, 'p1']] as const) {
+        const pageRecords = records.filter((record) => record.pageIndex === pageIndex)
+        const contents = pageRecords
+          .map((record) => (record.type === 'external' ? record.contents : ''))
+          .sort()
+        const expected = expectedKeysPerPage.map((key) => `${pageTag}:${key}`).sort()
+        assert.deepEqual(
+          contents,
+          expected,
+          `${phase} (${pageTag}): expected only screen-visible annotations`,
+        )
+      }
+    }
+
+    const opened = openResult(state)
+    assertFilteredList(opened.annotations, 'openResult')
+    assertFilteredList(listAnnotations(state), 'listAnnotations')
+
+    const visibilityMask =
+      mupdf.PDFAnnotation.IS_HIDDEN
+      | mupdf.PDFAnnotation.IS_NO_VIEW
+      | mupdf.PDFAnnotation.IS_PRINT
+      | mupdf.PDFAnnotation.IS_INVISIBLE
+    const rawFlagsBeforeByPage = new Map<number, Map<string, number>>([
+      [0, readRawPageAnnotationFlags(state.document, 0)],
+      [1, readRawPageAnnotationFlags(state.document, 1)],
+    ])
+
+    // Verify hidden/noview annotations remain untouched in raw PDF document after save & reopen
+    const saved = saveDocument(state)
+    const reopened = createState(new Uint8Array(saved.data), 'visibility-flags-reopen')
+    try {
+      assertFilteredList(openResult(reopened).annotations, 'reopened openResult')
+      assertFilteredList(listAnnotations(reopened), 'reopened listAnnotations')
+
+      for (const [pageIndex, pageTag] of [[0, 'p0'], [1, 'p1']] as const) {
+        const rawFlagsBefore = rawFlagsBeforeByPage.get(pageIndex)!
+        const rawFlagsAfter = readRawPageAnnotationFlags(reopened.document, pageIndex)
+        assert.equal(
+          rawFlagsAfter.size,
+          specs.length,
+          `reopened ${pageTag}: all ${specs.length} raw annotation objects must be preserved`,
+        )
+        for (const spec of specs) {
+          const fullKey = `${pageTag}:${spec.key}`
+          const actualFlags = rawFlagsAfter.get(fullKey)
+          assert.equal(
+            actualFlags,
+            rawFlagsBefore.get(fullKey),
+            `reopened ${fullKey}: raw annotation flags must be preserved across save/reopen`,
+          )
+          assert.equal(
+            (actualFlags ?? -1) & visibilityMask,
+            spec.flags & visibilityMask,
+            `reopened ${fullKey}: visibility flag bits must match specification`,
+          )
+        }
+      }
+    } finally {
+      destroyState(reopened)
+    }
+
+    // Verify renderPage delegates Hidden/NoView to MuPDF and outputs 0 ink pixels for hidden-only pages
+    const hiddenOnlySpecs = specs.filter((spec) => !spec.expectedVisible)
+    const hiddenOnlyState = createState(createVisibilityFlagsTestPdf(hiddenOnlySpecs), 'hidden-only-render')
+    try {
+      assert.equal(listAnnotations(hiddenOnlyState).length, 0, 'hidden-only PDF must return 0 interactive annotations')
+      for (const pageIndex of [0, 1]) {
+        const rendered = await renderPage(hiddenOnlyState, pageIndex, 300, 0, { includeWaeAnnotations: false })
+        assert.ok(rendered.rgba)
+        assert.equal(
+          countNonWhitePixels(rendered.rgba),
+          0,
+          `hidden-only page ${pageIndex}: renderPage must output 0 ink pixels`,
+        )
+      }
+    } finally {
+      destroyState(hiddenOnlyState)
+    }
+  } finally {
+    destroyState(state)
   }
 }
 

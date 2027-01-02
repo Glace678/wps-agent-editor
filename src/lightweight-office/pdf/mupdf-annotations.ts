@@ -228,8 +228,9 @@ function stableExternalAnnotationId(
  * Unified annotation reader: parses WAE FreeText/Stamp records first, then
  * WAE-authored review markup/note annotations, and finally standard third-party
  * PDF review annotations (FreeText, Highlight, Underline, StrikeOut, Text).
- * Unsupported third-party subtypes (Ink, Stamp, Link, Widget, etc.) return null
- * so renderPage rasterizes them safely onto the page bitmap.
+ * Unsupported third-party subtypes (Ink, Stamp, Link, Widget, etc.) and
+ * Hidden/NoView annotations return null so renderPage delegates them safely to
+ * MuPDF.
  */
 export function readAnnotationRecord(
   page: InstanceType<typeof mupdf.PDFPage>,
@@ -244,6 +245,10 @@ export function readAnnotationRecord(
   try {
     const rawType = annotation.getType()
     if (!INTERACTIVE_EXTERNAL_SUBTYPES.has(rawType as PdfExternalAnnotationSubtype)) {
+      return null
+    }
+    const flags = annotation.getFlags()
+    if ((flags & (mupdf.PDFAnnotation.IS_HIDDEN | mupdf.PDFAnnotation.IS_NO_VIEW)) !== 0) {
       return null
     }
     const subtype = rawType as PdfExternalAnnotationSubtype
