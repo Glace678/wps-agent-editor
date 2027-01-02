@@ -478,18 +478,30 @@ async fn run(app: &AppHandle, spec: &SmokeSpec) -> Result<(), AppError> {
     let health = UpdateHealthTransaction::prepare(app, &spec.expected_version.to_string())?;
     report.update_transaction_id = Some(health.id().to_owned());
     report.stage = "installing".to_owned();
-    write_report(&spec.report_path, &report)?;
-
-    if let Err(error) = valid.install(&payload) {
-        let error: AppError = error.into();
-        health.abort_logged(error.to_string());
-        return Err(error);
-    }
+    abort_on_preinstall_error(
+        || {
+            write_report(&spec.report_path, &report)?;
+            valid.install(&payload).map_err(AppError::from)
+        },
+        |reason| health.abort_logged(reason),
+    )?;
     report.installed = true;
     report.stage = "installed".to_owned();
     report.event("installed");
     write_report(&spec.report_path, &report)?;
     app.request_restart();
+    Ok(())
+}
+
+fn abort_on_preinstall_error<F, A>(step: F, abort: A) -> Result<(), AppError>
+where
+    F: FnOnce() -> Result<(), AppError>,
+    A: FnOnce(String),
+{
+    if let Err(error) = step() {
+        abort(error.to_string());
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -642,5 +654,69 @@ mod tests {
         assert!(validate_fixture_base(&parse("http://example.com/")).is_err());
         // Embedded credentials are rejected.
         assert!(validate_fixture_base(&parse("https://user:pass@example.com/")).is_err());
+    }
+
+    #[test]
+    fn preinstall_write_report_error_aborts_health_and_propagates_error() {
+        let mut aborted_reason = None;
+        let mut install_called = false;
+
+        let result = abort_on_preinstall_error(
+            || {
+                let write_result: Result<(), AppError> = Err(AppError::new(
+                    codes::IO_ERROR,
+                    "failed to write pre-install smoke report",
+                ));
+                write_result?;
+                install_called = true;
+                Ok(())
+            },
+            |reason| {
+                aborted_reason = Some(reason);
+            },
+        );
+
+        let error = result.expect_err("pre-install write_report failure should propagate");
+        assert_eq!(error.code, codes::IO_ERROR);
+        assert_eq!(error.message, "failed to write pre-install smoke report");
+        assert!(!install_called);
+        assert_eq!(aborted_reason.as_deref(), Some(error.to_string().as_str()));
+    }
+
+    #[test]
+    fn preinstall_install_error_aborts_health_and_propagates_error() {
+        let mut aborted_reason = None;
+
+        let result = abort_on_preinstall_error(
+            || Err(AppError::new(codes::UPDATE_FAILED, "install failed")),
+            |reason| {
+                aborted_reason = Some(reason);
+            },
+        );
+
+        let error = result.expect_err("install failure should propagate");
+        assert_eq!(error.code, codes::UPDATE_FAILED);
+        assert_eq!(error.message, "install failed");
+        assert_eq!(aborted_reason.as_deref(), Some(error.to_string().as_str()));
+    }
+
+    #[test]
+    fn preinstall_success_does_not_abort_health() {
+        let mut aborted = false;
+        let mut install_called = false;
+
+        let result = abort_on_preinstall_error(
+            || {
+                install_called = true;
+                Ok(())
+            },
+            |_| {
+                aborted = true;
+            },
+        );
+
+        assert!(result.is_ok());
+        assert!(install_called);
+        assert!(!aborted);
     }
 }
