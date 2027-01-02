@@ -506,9 +506,11 @@ impl AgentRuntime {
                 run.window_label.clone(),
                 run.cancellation.clone(),
                 run.completing,
+                run.run_terminal_emitted,
             )
         });
-        let Some((instance_id, owner_label, cancellation, completing)) = run else {
+        let Some((instance_id, owner_label, cancellation, completing, run_terminal_emitted)) = run
+        else {
             return Ok(false);
         };
         if owner_label != window_label {
@@ -516,7 +518,7 @@ impl AgentRuntime {
                 "An Agent run can only be cancelled by its owning window",
             ));
         }
-        if completing {
+        if completing || run_terminal_emitted {
             return Ok(false);
         }
         cancellation.cancel();
@@ -817,8 +819,17 @@ impl AgentRuntime {
         instance_id: u64,
         error: &AppError,
     ) {
-        if self.has_emitted_run_terminal_event(run_id, instance_id) {
-            return;
+        {
+            let mut runs = self.active_runs.lock();
+            if let Some(run) = runs
+                .get_mut(run_id)
+                .filter(|run| run.instance_id == instance_id && run.window_label == window_label)
+            {
+                run.completing = true;
+                if run.run_terminal_emitted {
+                    return;
+                }
+            }
         }
         if error.code == codes::CANCELLED {
             if let Err(emit_error) = self
@@ -926,7 +937,7 @@ impl AgentRuntime {
             "run-complete" | "run-cancelled" | "error"
         );
         let (control_tx, _stream_buffer, seq, outbound) =
-            self.prepare_outbound_event(window_label, instance_id, event)?;
+            self.prepare_outbound_event(window_label, instance_id, event, is_run_terminal)?;
         match control_tx
             .send_timeout(
                 ControlFrame {
@@ -986,41 +997,41 @@ impl AgentRuntime {
         window_label: &str,
         instance_id: u64,
         event: &AgentCollaborationEvent,
+        mark_completing: bool,
     ) -> AppResult<(
         mpsc::Sender<ControlFrame>,
         Arc<StreamBuffer>,
         u64,
         AgentCollaborationEvent,
     )> {
-        let (run_instance_id, run_window_label, control_tx, stream_buffer) = self
-            .active_runs
-            .lock()
-            .get(&event.run_id)
-            .map(|run| {
-                (
-                    run.instance_id,
-                    run.window_label.clone(),
-                    run.control_tx.clone(),
-                    Arc::clone(&run.stream_buffer),
-                )
-            })
-            .ok_or_else(|| {
+        let (run_window_label, control_tx, stream_buffer) = {
+            let mut runs = self.active_runs.lock();
+            let run = runs.get_mut(&event.run_id).ok_or_else(|| {
                 AppError::new(
                     codes::AGENT_RUN_EXPIRED,
                     "The Agent run is no longer active",
                 )
             })?;
-        if run_instance_id != instance_id {
-            return Err(AppError::new(
-                codes::AGENT_RUN_EXPIRED,
-                "The Agent run is no longer active",
-            ));
-        }
-        if run_window_label != window_label {
-            return Err(AppError::denied(
-                "Agent events can only be sent to the run's owning window",
-            ));
-        }
+            if run.instance_id != instance_id {
+                return Err(AppError::new(
+                    codes::AGENT_RUN_EXPIRED,
+                    "The Agent run is no longer active",
+                ));
+            }
+            if run.window_label != window_label {
+                return Err(AppError::denied(
+                    "Agent events can only be sent to the run's owning window",
+                ));
+            }
+            if mark_completing {
+                run.completing = true;
+            }
+            (
+                run.window_label.clone(),
+                run.control_tx.clone(),
+                Arc::clone(&run.stream_buffer),
+            )
+        };
         let mut outbound = event.clone();
         outbound.window_label = run_window_label;
         let seq = stream_buffer.next_seq();
@@ -1078,7 +1089,7 @@ impl AgentRuntime {
         event: &AgentCollaborationEvent,
     ) -> AppResult<()> {
         let (control_tx, stream_buffer, seq, outbound) =
-            self.prepare_outbound_event(window_label, instance_id, event)?;
+            self.prepare_outbound_event(window_label, instance_id, event, false)?;
         if outbound.event_type == "agent-stream" {
             if control_tx.is_closed() {
                 return Err(AppError::new(
