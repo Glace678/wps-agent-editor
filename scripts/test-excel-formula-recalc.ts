@@ -707,12 +707,19 @@ async function main(): Promise<void> {
     { label: 'ESM', core: esmCore },
     { label: 'CJS', core: cjsCore },
   ]
+  const dottedResultsByVariant: Record<string, Record<string, unknown>> = {}
   for (const { label, core } of coreVariants) {
     runIndexDependencySuite(core, label)
     runThreeDReferenceSuite(core, label)
     runCellTextToIndexListInvalidationSuite(core, label)
     runSevenScenarioFullRecalcParitySuite(core, label)
+    dottedResultsByVariant[label] = runDottedFormulasAndPercentileSuite(core, label)
   }
+  assert.deepEqual(
+    dottedResultsByVariant.ESM,
+    dottedResultsByVariant.CJS,
+    'ESM and CJS must evaluate dotted formulas and PERCENTILE identically',
+  )
 
   console.log('test-excel-formula-recalc passed')
 }
@@ -1277,6 +1284,89 @@ function runSevenScenarioFullRecalcParitySuite(core: CoreModule, label: string):
     assert.equal(m[0][1]?.v, 60)
     assertFullRecalcParity(core, ctx, `${label}-scenario7-defined-names`)
   }
+}
+
+function assertClose(actual: unknown, expected: number, label: string, eps = 1e-9): void {
+  assert.equal(typeof actual, 'number', `${label}: expected number, got ${String(actual)}`)
+  assert.ok(
+    Math.abs((actual as number) - expected) <= eps,
+    `${label}: expected ~${expected}, got ${String(actual)}`,
+  )
+}
+
+function runDottedFormulasAndPercentileSuite(core: CoreModule, label: string): Record<string, unknown> {
+  const sid = 'sheet_dotted_formulas'
+  const m = makeMatrix(8, 6)
+  // A1:A4 = [10, 20, 30, 40]
+  m[0][0] = makeNumCell(10)
+  m[1][0] = makeNumCell(20)
+  m[2][0] = makeNumCell(30)
+  m[3][0] = makeNumCell(40)
+  // B1:B4 = [2, 4, 6, 8]
+  m[0][1] = makeNumCell(2)
+  m[1][1] = makeNumCell(4)
+  m[2][1] = makeNumCell(6)
+  m[3][1] = makeNumCell(8)
+  // C1:C5 = [10, 20, 20, 30, 40]
+  m[0][2] = makeNumCell(10)
+  m[1][2] = makeNumCell(20)
+  m[2][2] = makeNumCell(20)
+  m[3][2] = makeNumCell(30)
+  m[4][2] = makeNumCell(40)
+
+  const sheet: Sheet = {
+    id: sid,
+    name: 'DottedFormulas',
+    order: 0,
+    row: 8,
+    column: 6,
+    data: m,
+    calcChain: [],
+  }
+  const ctx = createCoreContext(core, [sheet])
+  const evalFormula = (formula: string): unknown =>
+    core.execfunction(ctx, formula, 6, 4, sid, undefined, false, true)[1]
+
+  const results: Record<string, unknown> = {}
+  const record = (formula: string): unknown => {
+    const val = evalFormula(formula)
+    results[formula] = val
+    return val
+  }
+
+  assertClose(record('=STDEV.S(A1:A4)'), Math.sqrt(500 / 3), `${label} STDEV.S`)
+  assertClose(record('=STDEV.P(A1:A4)'), Math.sqrt(125), `${label} STDEV.P`)
+  assertClose(record('=VAR.S(A1:A4)'), 500 / 3, `${label} VAR.S`)
+  assertClose(record('=VAR.P(A1:A4)'), 125, `${label} VAR.P`)
+
+  // PERCENTILE must align with PERCENTILE.INC (17.5), not PERCENTILE.EXC (12.5).
+  assertClose(record('=PERCENTILE(A1:A4,0.25)'), 17.5, `${label} PERCENTILE`)
+  assertClose(record('=PERCENTILE.INC(A1:A4,0.25)'), 17.5, `${label} PERCENTILE.INC`)
+  assertClose(record('=PERCENTILE.EXC(A1:A4,0.25)'), 12.5, `${label} PERCENTILE.EXC`)
+  assertClose(record('=QUARTILE.INC(A1:A4,1)'), 17.5, `${label} QUARTILE.INC`)
+
+  assert.equal(record('=RANK.EQ(20,C1:C5,1)'), 2, `${label} RANK.EQ`)
+  assert.equal(record('=RANK.AVG(20,C1:C5,1)'), 2.5, `${label} RANK.AVG`)
+  assert.equal(record('=MODE.SNGL(C1:C5)'), 20, `${label} MODE.SNGL`)
+
+  const workdayVal = record('=WORKDAY.INTL(DATE(2024,1,1),5,1)')
+  assert.notEqual(workdayVal, '#NAME?', `${label} WORKDAY.INTL must not return #NAME?`)
+  assert.equal(
+    record('=WORKDAY.INTL(DATE(2024,1,1),5,1)'),
+    evalFormula('=WORKDAY(DATE(2024,1,1),5)'),
+    `${label} WORKDAY.INTL(weekend=1) must match WORKDAY`,
+  )
+  assert.equal(record('=NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,10),1)'), 8, `${label} NETWORKDAYS.INTL`)
+
+  assert.equal(record('=CEILING.MATH(4.3,1)'), 5, `${label} CEILING.MATH`)
+  assert.equal(record('=FLOOR.MATH(4.7,1)'), 4, `${label} FLOOR.MATH`)
+  assertClose(record('=NORM.DIST(0,0,1,TRUE)'), 0.5, `${label} NORM.DIST`)
+  assertClose(record('=NORM.S.DIST(0,TRUE)'), 0.5, `${label} NORM.S.DIST`)
+  assertClose(record('=COVARIANCE.P(A1:A4,B1:B4)'), 25, `${label} COVARIANCE.P`)
+  assertClose(record('=COVARIANCE.S(A1:A4,B1:B4)'), 100 / 3, `${label} COVARIANCE.S`)
+  assertClose(record('=BINOM.DIST.RANGE(10,0.5,5)'), 252 / 1024, `${label} BINOM.DIST.RANGE`)
+
+  return results
 }
 
 main().catch((err) => {

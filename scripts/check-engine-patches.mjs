@@ -668,8 +668,9 @@ for (const dir of ['es', 'lib']) {
   check(
     errSrc.includes('function firstError(')
       && errSrc.includes('function createError(')
-      && errSrc.includes('function toFormulaError('),
-    `@fortune-sheet/formula-parser patch markers missing from ${dir}/error.js`,
+      && errSrc.includes('function toFormulaError(')
+      && errSrc.trimEnd().endsWith('}'),
+    `@fortune-sheet/formula-parser patch markers missing or truncated in ${dir}/error.js`,
   )
   const divFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', 'divide.js')
   const divSrc = existsSync(divFile) ? readText(divFile) : ''
@@ -737,13 +738,16 @@ for (const dir of ['es', 'lib']) {
     )
   }
 }
-const supportedFormulasFile = path.join(formulaParserRoot, 'es', 'supported-formulas.js')
-const supportedFormulasSrc = existsSync(supportedFormulasFile) ? readText(supportedFormulasFile) : ''
-check(
-  supportedFormulasSrc.includes('var formulajsLib = formulajs.IFERROR ? formulajs : formulajs["default"] || formulajs;')
-    && supportedFormulasSrc.includes('Object.keys(formulajsLib)'),
-  '@fortune-sheet/formula-parser patch markers missing from es/supported-formulas.js',
-)
+for (const dir of ['es', 'lib']) {
+  const supportedFormulasFile = path.join(formulaParserRoot, dir, 'supported-formulas.js')
+  const supportedFormulasSrc = existsSync(supportedFormulasFile) ? readText(supportedFormulasFile) : ''
+  check(
+    supportedFormulasSrc.includes('var formulajsLib = formulajs.IFERROR ? formulajs : formulajs["default"] || formulajs;')
+      && supportedFormulasSrc.includes('function collectSupportedFormulas(root)')
+      && supportedFormulasSrc.includes('var SUPPORTED_FORMULAS = collectSupportedFormulas(formulajsLib);'),
+    `@fortune-sheet/formula-parser patch markers missing from ${dir}/supported-formulas.js`,
+  )
+}
 
 const formulajsLib = path.join(root, 'node_modules', '@formulajs', 'formulajs', 'lib')
 const formulajsCommonSrc = existsSync(path.join(formulajsLib, 'utils', 'common.js'))
@@ -786,6 +790,13 @@ const formulajsStatSrc = existsSync(path.join(formulajsLib, 'statistical.js'))
 check(
   formulajsStatSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
   '@formulajs/formulajs patch markers missing from lib/statistical.js',
+)
+const formulajsCompatSrc = existsSync(path.join(formulajsLib, 'compatibility.js'))
+  ? readText(path.join(formulajsLib, 'compatibility.js'))
+  : ''
+check(
+  formulajsCompatSrc.includes('exports.PERCENTILE = set(statistical.PERCENTILE.INC, statistical.PERCENTILE);'),
+  '@formulajs/formulajs patch markers missing from lib/compatibility.js',
 )
 
 if (failures.length > 0) {
