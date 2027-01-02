@@ -97,13 +97,221 @@ function deduplicateWaeAnnotationId(
 
 const MAX_ACROFORM_DEPTH = 64
 
-const SAFE_ACROFORM_TOP_KEYS = [
-  'DR',
+const SAFE_ACROFORM_INHERITED_DEFAULT_KEYS = [
   'DA',
   'Q',
-  'NeedAppearances',
-  'SigFlags',
 ] as const
+
+const DA_FONT_TOKEN_PATTERN =
+  /%[^\r\n]*|\/([^\s()<>[\]{}/%]+)(?=\s+[+-]?(?:\d+\.?\d*|\.\d+)\s+Tf(?=$|[\s()<>[\]{}/%]))/g
+
+function rewriteDaFontAliases(
+  da: string,
+  fontAliasMap: ReadonlyMap<string, string>,
+): string {
+  if (fontAliasMap.size === 0 || !da.includes('/')) {
+    return da
+  }
+  return da.replace(DA_FONT_TOKEN_PATTERN, (fullMatch, fontName: string | undefined) => {
+    if (fontName === undefined) {
+      return fullMatch
+    }
+    const alias = fontAliasMap.get(fontName)
+    if (alias === undefined) {
+      return fullMatch
+    }
+    return `/${alias}`
+  })
+}
+
+function mergeAcroFormDr(
+  destDoc: InstanceType<typeof mupdf.PDFDocument>,
+  destAcroForm: InstanceType<typeof mupdf.PDFObject>,
+  srcAcroForm: InstanceType<typeof mupdf.PDFObject>,
+  graftMap: InstanceType<typeof mupdf.PDFGraftMap>,
+): Map<string, string> {
+  const fontAliasMap = new Map<string, string>()
+  withPdfHandles((own) => {
+    const srcDr = own(srcAcroForm.get('DR'))
+    if (!srcDr.isDictionary()) {
+      return
+    }
+    const destDr = own(destAcroForm.get('DR'))
+    if (!destDr.isDictionary()) {
+      destAcroForm.put('DR', own(graftMap.graftObject(srcDr)))
+      return
+    }
+
+    // Build a fresh /DR dictionary so direct dicts or indirect dicts shared with
+    // page /Resources are never mutated in place.
+    const mergedDr = own(destDoc.newDictionary())
+    destDr.forEach((val, key) => {
+      const ownedVal = own(val)
+      if (typeof key === 'string') {
+        mergedDr.put(key, ownedVal)
+      }
+    })
+
+    srcDr.forEach((srcCatVal, category) => {
+      withPdfHandles((ownCat) => {
+        const ownedSrcCat = ownCat(srcCatVal)
+        if (typeof category !== 'string') {
+          return
+        }
+        const existingDestCat = ownCat(destDr.get(category))
+        if (existingDestCat.isNull()) {
+          mergedDr.put(category, ownCat(graftMap.graftObject(ownedSrcCat)))
+          return
+        }
+        if (!existingDestCat.isDictionary() || !ownedSrcCat.isDictionary()) {
+          return
+        }
+
+        const mergedCat = ownCat(destDoc.newDictionary())
+        const destKeys = new Set<string>()
+        const reservedKeys = new Set<string>()
+        existingDestCat.forEach((dVal, dKey) => {
+          const ownedDVal = ownCat(dVal)
+          if (typeof dKey === 'string') {
+            mergedCat.put(dKey, ownedDVal)
+            destKeys.add(dKey)
+            reservedKeys.add(dKey)
+          }
+        })
+        ownedSrcCat.forEach((sVal, sKey) => {
+          ownCat(sVal)
+          if (typeof sKey === 'string') {
+            reservedKeys.add(sKey)
+          }
+        })
+
+        ownedSrcCat.forEach((sVal, sKey) => {
+          withPdfHandles((ownRes) => {
+            const ownedSVal = ownRes(sVal)
+            if (typeof sKey !== 'string') {
+              return
+            }
+            if (!destKeys.has(sKey)) {
+              mergedCat.put(sKey, ownRes(graftMap.graftObject(ownedSVal)))
+              return
+            }
+            if (category === 'Font') {
+              let suffix = 1
+              let alias = `${sKey}_m${suffix}`
+              while (reservedKeys.has(alias)) {
+                suffix += 1
+                alias = `${sKey}_m${suffix}`
+              }
+              reservedKeys.add(alias)
+              mergedCat.put(alias, ownRes(graftMap.graftObject(ownedSVal)))
+              fontAliasMap.set(sKey, alias)
+            }
+          })
+        })
+
+        mergedDr.put(category, mergedCat)
+      })
+    })
+
+    destAcroForm.put('DR', mergedDr)
+  })
+  return fontAliasMap
+}
+
+function mergeAcroFormFlags(
+  destDoc: InstanceType<typeof mupdf.PDFDocument>,
+  destAcroForm: InstanceType<typeof mupdf.PDFObject>,
+  srcAcroForm: InstanceType<typeof mupdf.PDFObject>,
+  graftMap: InstanceType<typeof mupdf.PDFGraftMap>,
+): void {
+  withPdfHandles((own) => {
+    const existingNeed = own(destAcroForm.get('NeedAppearances'))
+    const srcNeed = own(srcAcroForm.get('NeedAppearances'))
+    const destNeedTrue = existingNeed.isBoolean() && existingNeed.asBoolean()
+    const srcNeedTrue = srcNeed.isBoolean() && srcNeed.asBoolean()
+    if (destNeedTrue || srcNeedTrue) {
+      destAcroForm.put('NeedAppearances', own(destDoc.newBoolean(true)))
+    } else if (existingNeed.isNull() && !srcNeed.isNull()) {
+      destAcroForm.put('NeedAppearances', own(graftMap.graftObject(srcNeed)))
+    }
+
+    const existingSig = own(destAcroForm.get('SigFlags'))
+    const srcSig = own(srcAcroForm.get('SigFlags'))
+    if (existingSig.isNumber() && srcSig.isNumber()) {
+      const mergedSigFlags = existingSig.asNumber() | srcSig.asNumber()
+      destAcroForm.put('SigFlags', own(destDoc.newInteger(mergedSigFlags)))
+    } else if (existingSig.isNull() && !srcSig.isNull()) {
+      destAcroForm.put('SigFlags', own(graftMap.graftObject(srcSig)))
+    }
+  })
+}
+
+function solidifyInheritedDefaultsOnTopLevelFields(
+  destDoc: InstanceType<typeof mupdf.PDFDocument>,
+  srcAcroForm: InstanceType<typeof mupdf.PDFObject>,
+  topLevelFieldIndirects: readonly number[],
+): void {
+  withPdfHandles((own) => {
+    const srcDaObj = own(srcAcroForm.get('DA'))
+    const srcDefaultDa = srcDaObj.isString() ? srcDaObj.asString() : null
+    const srcQObj = own(srcAcroForm.get('Q'))
+    const srcDefaultQ = srcQObj.isNumber() ? Math.trunc(srcQObj.asNumber()) : null
+    if (srcDefaultDa === null && srcDefaultQ === null) {
+      return
+    }
+
+    for (const fieldIndirect of topLevelFieldIndirects) {
+      withPdfHandles((ownField) => {
+        const fieldObj = ownField(destDoc.newIndirect(fieldIndirect))
+        if (!fieldObj.isDictionary()) {
+          return
+        }
+        if (srcDefaultDa !== null && ownField(fieldObj.get('DA')).isNull()) {
+          fieldObj.put('DA', ownField(destDoc.newString(srcDefaultDa)))
+        }
+        if (srcDefaultQ !== null && ownField(fieldObj.get('Q')).isNull()) {
+          fieldObj.put('Q', ownField(destDoc.newInteger(srcDefaultQ)))
+        }
+      })
+    }
+  })
+}
+
+function applyFontAliasesToMergedFields(
+  destDoc: InstanceType<typeof mupdf.PDFDocument>,
+  rebuiltFields: ReadonlyMap<number, number>,
+  copiedWidgets: readonly CopiedWidgetRecord[],
+  fontAliasMap: ReadonlyMap<string, string>,
+): void {
+  if (fontAliasMap.size === 0) {
+    return
+  }
+  const mergedObjectIndirects = new Set<number>()
+  for (const destFieldIndirect of rebuiltFields.values()) {
+    mergedObjectIndirects.add(destFieldIndirect)
+  }
+  for (const widget of copiedWidgets) {
+    mergedObjectIndirects.add(widget.destWidgetIndirect)
+  }
+
+  for (const destIndirect of mergedObjectIndirects) {
+    withPdfHandles((ownObj) => {
+      const obj = ownObj(destDoc.newIndirect(destIndirect))
+      if (!obj.isDictionary()) {
+        return
+      }
+      const daObj = ownObj(obj.get('DA'))
+      if (!daObj.isString()) {
+        return
+      }
+      const originalDa = daObj.asString()
+      const rewrittenDa = rewriteDaFontAliases(originalDa, fontAliasMap)
+      if (rewrittenDa !== originalDa) {
+        obj.put('DA', ownObj(destDoc.newString(rewrittenDa)))
+      }
+    })
+  }
+}
 
 const SAFE_ACROFORM_FIELD_KEYS = new Set<string>([
   'FT',
@@ -409,15 +617,19 @@ function rebuildAcroFormWithGraftMap(
     }
 
     const existingDestAcroForm = own(destRoot.get('AcroForm'))
-    const destAcroForm = existingDestAcroForm.isDictionary()
+    const hadExistingDestAcroForm = existingDestAcroForm.isDictionary()
+    const destAcroForm = hadExistingDestAcroForm
       ? existingDestAcroForm
       : own(destDoc.addObject(own(destDoc.newDictionary())))
-    if (!existingDestAcroForm.isDictionary()) {
+    if (!hadExistingDestAcroForm) {
       destRoot.put('AcroForm', destAcroForm)
     }
 
-    // Copy safe top-level AcroForm settings/resources without grafting original /Fields.
-    for (const key of SAFE_ACROFORM_TOP_KEYS) {
+    // Merge /DR resources (with /Font conflict aliasing), logical flags, and
+    // fill missing host /DA and /Q defaults without disturbing host inheritance.
+    const fontAliasMap = mergeAcroFormDr(destDoc, destAcroForm, srcAcroForm, graftMap)
+    mergeAcroFormFlags(destDoc, destAcroForm, srcAcroForm, graftMap)
+    for (const key of SAFE_ACROFORM_INHERITED_DEFAULT_KEYS) {
       withPdfHandles((ownKey) => {
         const existingVal = ownKey(destAcroForm.get(key))
         if (!existingVal.isNull()) {
@@ -428,6 +640,16 @@ function rebuildAcroFormWithGraftMap(
           destAcroForm.put(key, ownKey(graftMap.graftObject(srcVal)))
         }
       })
+    }
+
+    // When merging into a host that already has an /AcroForm, solidify inherited
+    // source /DA and /Q onto merged top-level fields before appending to /Fields,
+    // then remap any colliding /DR /Font aliases in merged field/widget /DA strings.
+    if (hadExistingDestAcroForm) {
+      solidifyInheritedDefaultsOnTopLevelFields(destDoc, srcAcroForm, topLevelFieldIndirects)
+    }
+    if (fontAliasMap.size > 0) {
+      applyFontAliasesToMergedFields(destDoc, rebuiltFields, copiedWidgets, fontAliasMap)
     }
 
     // Append rebuilt top-level fields to /AcroForm /Fields (preserving existing fields on merge).
