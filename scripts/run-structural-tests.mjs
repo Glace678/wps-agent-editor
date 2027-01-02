@@ -254,6 +254,7 @@ export const STRUCTURAL_TESTS = [
   'test-resize-handle-scrollbar-hit-area.mjs',
   'test-resize-layout-raf-coalescing.mjs',
   'test-save-as-open-tab-guard.ts',
+  'test-save-conflict-abort-close.ts',
   'test-save-conflict-reload.ts',
   'test-session-cache-rate.ts',
   'test-shell-tab-identity-callbacks.mjs',

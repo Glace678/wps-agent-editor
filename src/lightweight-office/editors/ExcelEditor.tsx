@@ -28,6 +28,8 @@ import {
   resolveFileConflictChoice,
   resolvePendingConflictReload,
   toSaveBaseline,
+  type DocumentSaveHandler,
+  type DocumentSaveOutcome,
   type FileBaselineStat,
   type PendingConflictReload,
 } from '../utils/save-conflict'
@@ -105,7 +107,7 @@ interface ExcelEditorProps {
   onDirty: () => void
   onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess: (savedPath?: string) => void
-  onRegisterSave: (fn: (() => Promise<void>) | null) => void
+  onRegisterSave: (fn: DocumentSaveHandler | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
 }
 
@@ -1170,7 +1172,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
           cancelPendingDirtyCheck()
           setReloadToken((value) => value + 1)
           await pendingReload.promise
-          return
+          return 'reloaded' as DocumentSaveOutcome
         }
 
         // Commit any active cell edit before Save As / confirmation dialogs so
@@ -1279,7 +1281,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
               cancelPendingDirtyCheck()
               setReloadToken((value) => value + 1)
               await pendingReload.promise
-              return
+              return 'reloaded' as DocumentSaveOutcome
             } else if (choice === 'save-as') {
               const defaultName = wroteTarget.split(/[/\\]/).pop() || 'workbook.xlsx'
               const selected = await selectGuardedSaveAsPath(defaultName, filePath)
@@ -1351,7 +1353,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
       }
     })
     // Failure belongs to the individual caller and must not block the next save.
-    saveChainRef.current = save.catch(() => undefined)
+    saveChainRef.current = save.then(() => undefined, () => undefined)
     return save
   }, [cancelPendingCacheWrite, cancelPendingDirtyCheck, commitActiveCellEdit, filePath, formatUnmodeledPartsSummary, onSaveSuccess, setCurrentFile, t])
 
@@ -1362,7 +1364,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
 
   useEffect(() => registerActiveEditorCommands({
     ownsNonEditableDocument: true,
-    saveAs: () => saveWorkbook('save-as').catch((error: unknown) => {
+    saveAs: () => saveWorkbook('save-as').then(() => undefined).catch((error: unknown) => {
       if (isSaveCancelledError(error, t('errors.cancelled'))) {
         return
       }

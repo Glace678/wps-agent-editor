@@ -57,6 +57,8 @@ import {
   resolveFileConflictChoice,
   resolvePendingConflictReload,
   toSaveBaseline,
+  type DocumentSaveHandler,
+  type DocumentSaveOutcome,
   type FileBaselineStat,
   type PendingConflictReload,
   type SaveConflictDecision,
@@ -226,7 +228,7 @@ interface WordEditorProps {
   onDirty: () => void
   onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess: (savedPath?: string) => void
-  onRegisterSave: (fn: (() => Promise<void>) | null) => void
+  onRegisterSave: (fn: DocumentSaveHandler | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
   onRegisterShortcuts?: (handlers: ShortcutHandlerMap | null) => void
 }
@@ -2231,7 +2233,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     return fingerprint
   }, [])
 
-  const enqueueWordSave = useCallback((mode: 'save' | 'save-as'): Promise<void> => {
+  const enqueueWordSave = useCallback((mode: 'save' | 'save-as'): Promise<DocumentSaveOutcome | void> => {
     const instance = instanceRef.current
     if (!instance) return Promise.resolve()
     saveInFlightCountRef.current += 1
@@ -2273,7 +2275,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
           const pendingReload = beginPendingConflictReload(pendingConflictReloadRef, filePath)
           setReloadToken((value) => value + 1)
           await pendingReload.promise
-          return
+          return 'reloaded' as DocumentSaveOutcome
         }
       }
 
@@ -2321,7 +2323,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
           const pendingReload = beginPendingConflictReload(pendingConflictReloadRef, filePath)
           setReloadToken((value) => value + 1)
           await pendingReload.promise
-          return
+          return 'reloaded' as DocumentSaveOutcome
         } else if (choice === 'save-as') {
           const defaultName = target.split(/[/\\]/).pop() || 'document.docx'
           const selected = await selectGuardedSaveAsPath(defaultName, filePath)
@@ -2375,7 +2377,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       saveInFlightCountRef.current = Math.max(0, saveInFlightCountRef.current - 1)
     })
     // Failure belongs to the individual caller and must not block the next save.
-    saveChainRef.current = save.catch(() => undefined)
+    saveChainRef.current = save.then(() => undefined, () => undefined)
     return save
   }, [filePath, onSaveSuccess, readWordDocFingerprint, setCurrentFile, t])
 
@@ -2752,7 +2754,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       })
     }
 
-    const saveAs = (): Promise<void> => enqueueWordSave('save-as')
+    const saveAs = (): Promise<void> => enqueueWordSave('save-as').then(() => undefined)
 
     const runMutatingCommand = (runner: (editor: Editor) => boolean): boolean => {
       if (!canRunEditingCommand()) return false

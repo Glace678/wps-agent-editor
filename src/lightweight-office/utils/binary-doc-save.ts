@@ -1,6 +1,7 @@
 import { AppError, errorMessage } from '@/platform/app-error'
 import { alertDialog } from '@/platform/dialogs'
 import type { TranslationKey } from '@/lib/i18n/types'
+import type { DocumentSaveHandler } from './save-conflict'
 
 export type BinaryDocKind = 'word' | 'excel' | 'slide' | 'pdf'
 
@@ -43,7 +44,7 @@ export function formatBinarySaveError(error: unknown, fallbackMessage: string): 
 }
 
 export function handleBinaryDocSave(
-  save: (() => Promise<void>) | null | undefined,
+  save: DocumentSaveHandler | null | undefined,
   options: {
     kind: BinaryDocKind
     t: (key: TranslationKey) => string
@@ -67,7 +68,7 @@ export function handleBinaryDocSave(
       logError('Document save alert failed', notifyError)
     }
   }
-  let pending: Promise<void> | undefined
+  let pending: ReturnType<DocumentSaveHandler> | undefined
   try {
     pending = save()
   } catch (error) {
@@ -75,5 +76,5 @@ export function handleBinaryDocSave(
     return undefined
   }
   if (!pending) return undefined
-  return pending.catch(reportFailure)
+  return pending.then(() => undefined, reportFailure)
 }

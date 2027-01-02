@@ -238,7 +238,7 @@ async function testUsePdfSaveReloadAndBaselineClear(tempDir: string): Promise<vo
   const reactRoot = createRoot(rootEl)
 
   try {
-    let registeredSave: (() => Promise<void>) | null = null
+    let registeredSave: (() => Promise<unknown>) | null = null
     let saveSuccessCalls = 0
     let reloadRequests = 0
     let markSavedCalls = 0
@@ -537,7 +537,7 @@ async function testUsePdfSaveJournalSyncCopyHandoffAndExport(tempDir: string): P
   const reactRoot = createRoot(rootEl)
 
   try {
-    let registeredSave: (() => Promise<void>) | null = null
+    let registeredSave: (() => Promise<unknown>) | null = null
     let saveAsFn: (() => Promise<void>) | null = null
     let exportFn: ((opts: { format: 'pdf' | 'png'; pageIndices: number[] }) => Promise<void>) | null = null
     const markSavedPayloads: Array<{ journalPosition?: number; journalEpoch?: number } | undefined> = []
@@ -913,7 +913,7 @@ async function testAtomicCasSaveAndFileConflictOverwriteRetry(tempDir: string): 
     assert.equal(recordedTextInvocations[0]?.forceOverwrite, undefined)
     assert.equal(recordedTextInvocations[1]?.forceOverwrite, true)
 
-    let registeredSave: (() => Promise<void>) | null = null
+    let registeredSave: (() => Promise<unknown>) | null = null
     let saveSuccessCalls = 0
     let reloadRequests = 0
     const mockClient = {

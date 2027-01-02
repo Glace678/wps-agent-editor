@@ -21,6 +21,8 @@ import {
   isFileConflictError,
   resolveFileConflictChoice,
   toSaveBaseline,
+  type DocumentSaveHandler,
+  type DocumentSaveOutcome,
 } from '../utils/save-conflict'
 
 export type PdfExportFormat = 'pdf' | 'png'
@@ -102,7 +104,7 @@ interface PdfSaveInputs {
   getPageCount?: () => number
   onSaveSuccess: (savedPath?: string) => void
   onJournalState?: (state: { canUndo: boolean; canRedo: boolean }) => void
-  onRegisterSave: (save: (() => Promise<void>) | null) => void
+  onRegisterSave: (save: DocumentSaveHandler | null) => void
 }
 
 export async function buildPdfExportBytes({
@@ -362,7 +364,7 @@ export function usePdfSave({
           awaitingConflictReload = true
           await pendingReload.promise
         }
-        return
+        return 'reloaded' as DocumentSaveOutcome
       }
       let writeTargetPath = target.path
       let sameTarget = samePath(writeTargetPath, filePath)
@@ -484,7 +486,7 @@ export function usePdfSave({
           awaitingConflictReload = true
           await pendingReload.promise
         }
-        return
+        return 'reloaded' as DocumentSaveOutcome
       }
       if (!outcome.saved) return
       if (sameTarget) {

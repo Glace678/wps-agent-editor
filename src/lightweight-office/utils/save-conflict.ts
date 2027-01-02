@@ -9,6 +9,22 @@ export type SaveConflictDecision = 'proceed' | 'reload' | 'save-as'
 
 export type SaveConflictResolution = 'overwrite' | 'save-as' | 'reload' | 'cancel'
 
+/**
+ * Outcome returned by a document editor's registered save handler.
+ * - `'saved'` (or `void` for backward compatibility): content was written to disk.
+ * - `'reloaded'`: local edits were discarded and replaced by the disk version
+ *   during conflict resolution; pending close/quit/navigation must be aborted.
+ */
+export type DocumentSaveOutcome = 'saved' | 'reloaded'
+
+export type DocumentSaveHandler = () => Promise<DocumentSaveOutcome | void>
+
+export function normalizeDocumentSaveOutcome(
+  outcome: DocumentSaveOutcome | void,
+): DocumentSaveOutcome {
+  return outcome === 'reloaded' ? 'reloaded' : 'saved'
+}
+
 export interface SaveConflictDialogRequest {
   fileName: string
   filePath: string
