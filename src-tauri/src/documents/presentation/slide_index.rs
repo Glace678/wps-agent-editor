@@ -46,9 +46,24 @@ pub(super) fn slide_order(package: &Package<'_>) -> AppResult<Vec<String>> {
         .collect()
 }
 
+const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+
+pub(super) fn utf8_bom_len(xml: &[u8]) -> usize {
+    if xml.starts_with(UTF8_BOM) {
+        UTF8_BOM.len()
+    } else {
+        0
+    }
+}
+
+pub(super) fn ns_reader_with_base_offset(xml: &[u8]) -> (NsReader<&[u8]>, usize) {
+    let base_offset = utf8_bom_len(xml);
+    (NsReader::from_reader(&xml[base_offset..]), base_offset)
+}
+
 pub(super) fn parse_slide_refs(xml: &[u8]) -> AppResult<SlideList> {
     ensure_xml_limit(xml)?;
-    let mut reader = NsReader::from_reader(xml);
+    let (mut reader, base_offset) = ns_reader_with_base_offset(xml);
     let mut refs = Vec::new();
     let mut slide_ids = HashSet::new();
     let mut relationship_ids = HashSet::new();
@@ -57,7 +72,7 @@ pub(super) fn parse_slide_refs(xml: &[u8]) -> AppResult<SlideList> {
     let mut end_offset = None;
     let mut open_slide = None;
     for _ in 0..MAX_XML_EVENTS {
-        let start = reader.buffer_position() as usize;
+        let start = base_offset + reader.buffer_position() as usize;
         let event = reader.read_event().map_err(xml_error)?;
         match event {
             Event::Start(ref tag) | Event::Empty(ref tag) => {
@@ -122,7 +137,7 @@ pub(super) fn parse_slide_refs(xml: &[u8]) -> AppResult<SlideList> {
                     refs.push(SlideRef {
                         id,
                         relationship_id,
-                        span: start..reader.buffer_position() as usize,
+                        span: start..(base_offset + reader.buffer_position() as usize),
                     });
                     if is_start {
                         open_slide = Some(refs.len() - 1);
@@ -140,7 +155,7 @@ pub(super) fn parse_slide_refs(xml: &[u8]) -> AppResult<SlideList> {
             Event::End(_) => {
                 if depth == 3 {
                     if let Some(index) = open_slide.take() {
-                        refs[index].span.end = reader.buffer_position() as usize;
+                        refs[index].span.end = base_offset + reader.buffer_position() as usize;
                     }
                 } else if depth == 2 && list_name.is_some() && end_offset.is_none() {
                     end_offset = Some(start);
@@ -642,5 +657,35 @@ mod tests {
         let err = parse_content_types(xml.as_bytes()).unwrap_err();
         assert_eq!(err.code, "invalid-presentation");
         assert!(err.message.contains("Duplicate content type override"));
+    }
+
+    #[test]
+    fn utf8_bom_len_handles_empty_short_plain_and_bom_slices() {
+        assert_eq!(utf8_bom_len(b""), 0);
+        assert_eq!(utf8_bom_len(&[0xEF, 0xBB]), 0);
+        assert_eq!(utf8_bom_len(b"<?xml version=\"1.0\"?>"), 0);
+        assert_eq!(utf8_bom_len(&[0xEF, 0xBB, 0xBF]), 3);
+        assert_eq!(utf8_bom_len("\u{FEFF}<p:presentation/>".as_bytes()), 3);
+    }
+
+    #[test]
+    fn parse_slide_refs_with_utf8_bom_returns_exact_byte_spans() {
+        let slide1 = r#"<p:sldId id="256" r:id="rId1"/>"#;
+        let slide2 = r#"<p:sldId id="257" r:id="rId2"></p:sldId>"#;
+        let xml = format!(
+            "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:sldIdLst>{slide1}{slide2}</p:sldIdLst></p:presentation>"
+        );
+        let bytes = xml.as_bytes();
+        assert!(bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+
+        let list = parse_slide_refs(bytes).unwrap();
+        assert_eq!(list.refs.len(), 2);
+        assert_eq!(&bytes[list.refs[0].span.clone()], slide1.as_bytes());
+        assert_eq!(&bytes[list.refs[1].span.clone()], slide2.as_bytes());
+        assert!(
+            bytes[list.end_offset..].starts_with(b"</p:sldIdLst>"),
+            "expected end_offset to point at </p:sldIdLst>, got: {:?}",
+            String::from_utf8_lossy(&bytes[list.end_offset..])
+        );
     }
 }

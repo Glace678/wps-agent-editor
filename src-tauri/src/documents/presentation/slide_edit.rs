@@ -619,7 +619,7 @@ fn reorder_section_slide_id(
     insert_after: bool,
 ) -> AppResult<Vec<u8>> {
     ensure_xml_limit(xml)?;
-    let mut reader = NsReader::from_reader(xml);
+    let (mut reader, base_offset) = ns_reader_with_base_offset(xml);
     let mut depth = 0_usize;
     let mut stack: Vec<(bool, Vec<u8>)> = Vec::new();
     let mut moved_span: Option<std::ops::Range<usize>> = None;
@@ -627,7 +627,7 @@ fn reorder_section_slide_id(
     let mut open_slide: Option<(usize, u32, usize)> = None;
 
     for _ in 0..MAX_XML_EVENTS {
-        let start = reader.buffer_position() as usize;
+        let start = base_offset + reader.buffer_position() as usize;
         let event = reader.read_event().map_err(xml_error)?;
         match event {
             Event::Start(ref tag) | Event::Empty(ref tag) => {
@@ -653,7 +653,7 @@ fn reorder_section_slide_id(
                             if is_start {
                                 open_slide = Some((depth + 1, id, start));
                             } else {
-                                let span = start..reader.buffer_position() as usize;
+                                let span = start..(base_offset + reader.buffer_position() as usize);
                                 if id == moved_slide_id && moved_span.is_none() {
                                     moved_span = Some(span);
                                 } else if id == target_slide_id && target_span.is_none() {
@@ -677,7 +677,7 @@ fn reorder_section_slide_id(
             Event::End(_) => {
                 if let Some((target_depth, id, span_start)) = open_slide {
                     if depth == target_depth {
-                        let span = span_start..reader.buffer_position() as usize;
+                        let span = span_start..(base_offset + reader.buffer_position() as usize);
                         if id == moved_slide_id && moved_span.is_none() {
                             moved_span = Some(span);
                         } else if id == target_slide_id && target_span.is_none() {
@@ -722,14 +722,14 @@ fn scrub_deleted_slide_references(
     relationship_id: &str,
 ) -> AppResult<Vec<u8>> {
     ensure_xml_limit(xml)?;
-    let mut reader = NsReader::from_reader(xml);
+    let (mut reader, base_offset) = ns_reader_with_base_offset(xml);
     let mut depth = 0_usize;
     let mut stack: Vec<(bool, bool, Vec<u8>)> = Vec::new();
     let mut removal_spans: Vec<std::ops::Range<usize>> = Vec::new();
     let mut open_removal: Option<(usize, usize)> = None;
 
     for _ in 0..MAX_XML_EVENTS {
-        let start = reader.buffer_position() as usize;
+        let start = base_offset + reader.buffer_position() as usize;
         let event = reader.read_event().map_err(xml_error)?;
         match event {
             Event::Start(ref tag) | Event::Empty(ref tag) => {
@@ -793,7 +793,8 @@ fn scrub_deleted_slide_references(
                         if is_start {
                             open_removal = Some((depth + 1, start));
                         } else {
-                            removal_spans.push(start..reader.buffer_position() as usize);
+                            removal_spans
+                                .push(start..(base_offset + reader.buffer_position() as usize));
                         }
                     }
                 }
@@ -811,7 +812,8 @@ fn scrub_deleted_slide_references(
             Event::End(_) => {
                 if let Some((target_depth, span_start)) = open_removal {
                     if depth == target_depth {
-                        removal_spans.push(span_start..reader.buffer_position() as usize);
+                        removal_spans
+                            .push(span_start..(base_offset + reader.buffer_position() as usize));
                         open_removal = None;
                     }
                 }
@@ -864,7 +866,7 @@ fn sync_section_list_on_insert(
     }
 
     ensure_xml_limit(xml)?;
-    let mut reader = NsReader::from_reader(xml);
+    let (mut reader, base_offset) = ns_reader_with_base_offset(xml);
     let mut depth = 0_usize;
     let mut stack: Vec<(bool, Vec<u8>)> = Vec::new();
     let mut section_lists: Vec<SectionSlideList> = Vec::new();
@@ -874,7 +876,7 @@ fn sync_section_list_on_insert(
     let mut before_anchor: Option<(usize, String)> = None;
 
     for _ in 0..MAX_XML_EVENTS {
-        let start = reader.buffer_position() as usize;
+        let start = base_offset + reader.buffer_position() as usize;
         let event = reader.read_event().map_err(xml_error)?;
         match event {
             Event::Start(ref tag) | Event::Empty(ref tag) => {
@@ -902,7 +904,7 @@ fn sync_section_list_on_insert(
                         || "sldId".to_owned(),
                         |(prefix, _)| format!("{prefix}:sldId"),
                     );
-                    let end = reader.buffer_position() as usize;
+                    let end = base_offset + reader.buffer_position() as usize;
                     section_lists.push(SectionSlideList {
                         list_name,
                         child_name,
@@ -940,8 +942,10 @@ fn sync_section_list_on_insert(
                         if is_start {
                             open_after_anchor = Some((depth + 1, start, elem_name));
                         } else {
-                            after_anchor =
-                                Some((start..reader.buffer_position() as usize, elem_name));
+                            after_anchor = Some((
+                                start..(base_offset + reader.buffer_position() as usize),
+                                elem_name,
+                            ));
                         }
                     } else if before_anchor.is_none()
                         && before_slide_id.is_some()
@@ -970,7 +974,7 @@ fn sync_section_list_on_insert(
                 if let Some((target_depth, span_start, elem_name)) = open_after_anchor.as_ref() {
                     if depth == *target_depth {
                         after_anchor = Some((
-                            *span_start..reader.buffer_position() as usize,
+                            *span_start..(base_offset + reader.buffer_position() as usize),
                             elem_name.clone(),
                         ));
                         open_after_anchor = None;
@@ -2436,7 +2440,7 @@ fn insert_slide_master_id(
     conformance: OoxmlConformance,
 ) -> AppResult<Vec<u8>> {
     ensure_xml_limit(xml)?;
-    let mut reader = NsReader::from_reader(xml);
+    let (mut reader, base_offset) = ns_reader_with_base_offset(xml);
     let mut depth = 0_usize;
     let mut prefix: Option<String> = None;
     let mut list_name: Option<String> = None;
@@ -2450,7 +2454,7 @@ fn insert_slide_master_id(
     let mut root_end_offset: Option<usize> = None;
 
     for _ in 0..MAX_XML_EVENTS {
-        let start = reader.buffer_position() as usize;
+        let start = base_offset + reader.buffer_position() as usize;
         let event = reader.read_event().map_err(xml_error)?;
         match event {
             Event::Start(ref tag) | Event::Empty(ref tag) => {
@@ -2488,8 +2492,9 @@ fn insert_slide_master_id(
                                 if is_start {
                                     in_sld_master = true;
                                 } else {
-                                    empty_list_span =
-                                        Some(start..reader.buffer_position() as usize);
+                                    empty_list_span = Some(
+                                        start..(base_offset + reader.buffer_position() as usize),
+                                    );
                                 }
                             }
                             b"notesMasterIdLst" if before_notes_master.is_none() => {
@@ -2653,7 +2658,7 @@ fn insert_notes_master_id_lst(
     conformance: OoxmlConformance,
 ) -> AppResult<Vec<u8>> {
     ensure_xml_limit(xml)?;
-    let mut reader = NsReader::from_reader(xml);
+    let (mut reader, base_offset) = ns_reader_with_base_offset(xml);
     let mut depth = 0_usize;
     let mut prefix: Option<String> = None;
     let mut after_sld_master: Option<usize> = None;
@@ -2664,7 +2669,7 @@ fn insert_notes_master_id_lst(
     let mut before_sld_id_lst: Option<usize> = None;
 
     for _ in 0..MAX_XML_EVENTS {
-        let start = reader.buffer_position() as usize;
+        let start = base_offset + reader.buffer_position() as usize;
         let event = reader.read_event().map_err(xml_error)?;
         match event {
             Event::Start(ref tag) | Event::Empty(ref tag) => {
@@ -2691,11 +2696,12 @@ fn insert_notes_master_id_lst(
                             if is_start {
                                 in_sld_master = true;
                             } else {
-                                after_sld_master = Some(reader.buffer_position() as usize);
+                                after_sld_master =
+                                    Some(base_offset + reader.buffer_position() as usize);
                             }
                         }
                         b"notesMasterIdLst" => {
-                            let end = reader.buffer_position() as usize;
+                            let end = base_offset + reader.buffer_position() as usize;
                             existing_notes_master_span = Some(start..end);
                             if is_start {
                                 in_notes_master = true;
@@ -2722,11 +2728,11 @@ fn insert_notes_master_id_lst(
             Event::End(_) => {
                 if depth == 2 {
                     if in_sld_master {
-                        after_sld_master = Some(reader.buffer_position() as usize);
+                        after_sld_master = Some(base_offset + reader.buffer_position() as usize);
                         in_sld_master = false;
                     } else if in_notes_master {
                         if let Some(span) = existing_notes_master_span.as_mut() {
-                            span.end = reader.buffer_position() as usize;
+                            span.end = base_offset + reader.buffer_position() as usize;
                         }
                         in_notes_master = false;
                     }
@@ -4646,7 +4652,8 @@ mod tests {
         let mut depth = 0_usize;
         let mut section_depth: Option<usize> = None;
         loop {
-            match reader.read_event().unwrap() {
+            let event = reader.read_event().unwrap();
+            match event {
                 Event::Start(ref tag) | Event::Empty(ref tag) => {
                     let is_start = matches!(
                         reader
@@ -4657,7 +4664,7 @@ mod tests {
                     );
                     let local = tag.local_name();
                     let local = local.as_ref();
-                    let event_is_start = matches!(xml.get(reader.buffer_position() as usize - 2), Some(b) if *b != b'/');
+                    let event_is_start = matches!(event, Event::Start(_));
                     if is_start && local == b"section" && event_is_start {
                         current = Some(Vec::new());
                         section_depth = Some(depth + 1);
@@ -7222,5 +7229,344 @@ mod tests {
         assert!(ct.overrides.contains_key("ppt/theme/themeOverride1.xml"));
         assert!(!ct.overrides.contains_key("ppt/tags/tag1.xml"));
         assert_no_dangling_internal_relationships(&deleted);
+    }
+
+    fn assert_strict_well_formed_xml_with_bom(xml: &[u8]) {
+        assert!(
+            xml.starts_with(&[0xEF, 0xBB, 0xBF]),
+            "edited XML must preserve leading UTF-8 BOM"
+        );
+        let text = std::str::from_utf8(&xml[3..]).expect("XML body must be valid UTF-8");
+        assert!(
+            !text.contains('\u{FEFF}'),
+            "XML body must not contain stray BOM characters"
+        );
+        let mut reader = NsReader::from_reader(xml);
+        reader.config_mut().check_end_names = true;
+        let mut depth = 0_usize;
+        let mut saw_root = false;
+        loop {
+            let (ns, event) = reader
+                .read_resolved_event()
+                .unwrap_or_else(|err| panic!("malformed XML: {err}\n{text}"));
+            match event {
+                Event::Start(tag) => {
+                    assert!(
+                        !matches!(ns, ResolveResult::Unknown(_)),
+                        "unresolved namespace on <{}> in:\n{text}",
+                        String::from_utf8_lossy(tag.name().as_ref())
+                    );
+                    if depth == 0 {
+                        saw_root = true;
+                    }
+                    depth += 1;
+                }
+                Event::Empty(tag) => {
+                    assert!(
+                        !matches!(ns, ResolveResult::Unknown(_)),
+                        "unresolved namespace on <{}/> in:\n{text}",
+                        String::from_utf8_lossy(tag.name().as_ref())
+                    );
+                    if depth == 0 {
+                        saw_root = true;
+                    }
+                }
+                Event::End(_) => {
+                    depth = depth
+                        .checked_sub(1)
+                        .unwrap_or_else(|| panic!("unexpected closing tag in:\n{text}"));
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        assert!(saw_root && depth == 0, "unbalanced XML tags in:\n{text}");
+    }
+
+    fn build_bom_deck_with_sections_and_cust_show() -> Vec<u8> {
+        const SLIDE_LAYOUT_CT: &str =
+            "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml";
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            CONTENT_TYPES_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"{PACKAGE_CONTENT_TYPES_NS}\">\
+<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\
+<Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/slides/slide2.xml\" ContentType=\"{SLIDE_CONTENT_TYPE}\"/>\
+<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"{SLIDE_LAYOUT_CT}\"/>\
+</Types>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            "_rels/.rels".to_owned(),
+            format!(
+                "<Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\"><Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_PART.to_owned(),
+            format!(
+                "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<p:presentation xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\">\
+<p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/><p:sldId id=\"257\" r:id=\"rId2\"/></p:sldIdLst>\
+<p:custShowLst><p:custShow name=\"Show1\" id=\"0\"><p:sldLst><p:sld r:id=\"rId1\"/><p:sld r:id=\"rId2\"/></p:sldLst></p:custShow></p:custShowLst>\
+<p:extLst><p:ext uri=\"{{521415D9-36F7-43E2-AB2F-B90AF26B5E84}}\">\
+<p14:sectionLst xmlns:p14=\"{P14_PRESENTATION_NS}\">\
+<p14:section name=\"Main\" id=\"{{00000000-0000-0000-0000-000000000001}}\">\
+<p14:sldIdLst><p14:sldId id=\"256\"/><p14:sldId id=\"257\"/></p14:sldIdLst>\
+</p14:section>\
+</p14:sectionLst></p:ext></p:extLst>\
+</p:presentation>"
+            )
+            .into_bytes(),
+        );
+        entries.insert(
+            PRESENTATION_RELS_PART.to_owned(),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide1.xml\"/>\
+<Relationship Id=\"rId2\" Type=\"{SLIDE_RELATIONSHIP_TYPE}\" Target=\"slides/slide2.xml\"/>\
+</Relationships>"
+            )
+            .into_bytes(),
+        );
+        for (idx, title) in [(1, "Slide 1"), (2, "Slide 2")] {
+            entries.insert(
+                format!("ppt/slides/slide{idx}.xml"),
+                simple_slide_xml(title),
+            );
+            entries.insert(
+                format!("ppt/slides/_rels/slide{idx}.xml.rels"),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"{PACKAGE_RELATIONSHIPS_NS}\">\
+<Relationship Id=\"rId1\" Type=\"{OFFICE_RELATIONSHIPS_NS}/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/>\
+</Relationships>"
+                )
+                .into_bytes(),
+            );
+        }
+        entries.insert(
+            "ppt/slideLayouts/slideLayout1.xml".to_owned(),
+            format!(
+                "<p:sldLayout xmlns:a=\"{DRAWING_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\" xmlns:p=\"{PRESENTATION_NS}\"><p:cSld><p:spTree/></p:cSld></p:sldLayout>"
+            )
+            .into_bytes(),
+        );
+        zip_entries(entries)
+    }
+
+    #[test]
+    fn utf8_bom_presentation_xml_survives_add_duplicate_delete_and_move() {
+        let deck = build_bom_deck_with_sections_and_cust_show();
+
+        // Add
+        let added = edit(
+            PresentationEditRequest {
+                data: deck.clone(),
+                operation: PresentationEditOperation::Add {
+                    after_slide_index: 0,
+                },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        let pkg = Package::open(&added).unwrap();
+        let pres = pkg.part(PRESENTATION_PART).unwrap();
+        assert_strict_well_formed_xml_with_bom(pres);
+        assert_eq!(slide_order(&pkg).unwrap().len(), 3);
+        let added_ids: Vec<u32> = parse_slide_refs(pres)
+            .unwrap()
+            .refs
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(section_slide_ids(pres), vec![added_ids]);
+
+        // Duplicate
+        let duplicated = edit(
+            PresentationEditRequest {
+                data: deck.clone(),
+                operation: PresentationEditOperation::Duplicate { slide_index: 1 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        let pkg = Package::open(&duplicated).unwrap();
+        let pres = pkg.part(PRESENTATION_PART).unwrap();
+        assert_strict_well_formed_xml_with_bom(pres);
+        assert_eq!(slide_order(&pkg).unwrap().len(), 3);
+        let dup_ids: Vec<u32> = parse_slide_refs(pres)
+            .unwrap()
+            .refs
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(section_slide_ids(pres), vec![dup_ids]);
+
+        // Delete
+        let deleted = edit(
+            PresentationEditRequest {
+                data: deck.clone(),
+                operation: PresentationEditOperation::Delete { slide_index: 0 },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        let pkg = Package::open(&deleted).unwrap();
+        let pres = pkg.part(PRESENTATION_PART).unwrap();
+        assert_strict_well_formed_xml_with_bom(pres);
+        assert_eq!(slide_order(&pkg).unwrap(), vec!["ppt/slides/slide2.xml"]);
+        assert_eq!(section_slide_ids(pres), vec![vec![257]]);
+        let pres_str = std::str::from_utf8(&pres[3..]).unwrap();
+        assert!(!pres_str.contains(r#"<p:sld r:id="rId1"/>"#));
+        assert!(pres_str.contains(r#"<p:sld r:id="rId2"/>"#));
+
+        // MoveSlide
+        let moved = edit(
+            PresentationEditRequest {
+                data: deck,
+                operation: PresentationEditOperation::MoveSlide {
+                    from_index: 1,
+                    to_index: 0,
+                },
+            },
+            None,
+        )
+        .unwrap()
+        .data
+        .unwrap();
+        let pkg = Package::open(&moved).unwrap();
+        let pres = pkg.part(PRESENTATION_PART).unwrap();
+        assert_strict_well_formed_xml_with_bom(pres);
+        assert_eq!(
+            slide_order(&pkg).unwrap(),
+            vec!["ppt/slides/slide2.xml", "ppt/slides/slide1.xml"]
+        );
+        assert_eq!(section_slide_ids(pres), vec![vec![257, 256]]);
+    }
+
+    #[test]
+    fn utf8_bom_xml_splicers_handle_sections_and_masters_without_offset_drift() {
+        // 1. reorder_section_slide_id (self-closing and non-self-closing)
+        let section_xml = format!(
+            "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<p:presentation xmlns:p=\"{PRESENTATION_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\">\
+<p:extLst><p:ext uri=\"{{521415D9-36F7-43E2-AB2F-B90AF26B5E84}}\">\
+<p14:sectionLst xmlns:p14=\"{P14_PRESENTATION_NS}\">\
+<p14:section name=\"S1\" id=\"{{1}}\"><p14:sldIdLst>\
+<p14:sldId id=\"256\"></p14:sldId><p14:sldId id=\"257\"/>\
+</p14:sldIdLst></p14:section></p14:sectionLst></p:ext></p:extLst></p:presentation>"
+        );
+        let reordered = reorder_section_slide_id(section_xml.as_bytes(), 257, 256, false).unwrap();
+        assert_strict_well_formed_xml_with_bom(&reordered);
+        assert_eq!(section_slide_ids(&reordered), vec![vec![257, 256]]);
+
+        // 2. scrub_deleted_slide_references (custShow + sectionLst, non-self-closing & self-closing)
+        let scrub_xml = format!(
+            "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<p:presentation xmlns:p=\"{PRESENTATION_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\">\
+<p:custShowLst><p:custShow name=\"C\" id=\"0\"><p:sldLst>\
+<p:sld r:id=\"rId1\"></p:sld><p:sld r:id=\"rId2\"/>\
+</p:sldLst></p:custShow></p:custShowLst>\
+<p:extLst><p:ext uri=\"{{521415D9-36F7-43E2-AB2F-B90AF26B5E84}}\">\
+<p14:sectionLst xmlns:p14=\"{P14_PRESENTATION_NS}\">\
+<p14:section name=\"S1\" id=\"{{1}}\"><p14:sldIdLst>\
+<p14:sldId id=\"256\"/><p14:sldId id=\"257\"/>\
+</p14:sldIdLst></p14:section></p14:sectionLst></p:ext></p:extLst></p:presentation>"
+        );
+        let scrubbed = scrub_deleted_slide_references(scrub_xml.as_bytes(), 256, "rId1").unwrap();
+        assert_strict_well_formed_xml_with_bom(&scrubbed);
+        assert_eq!(section_slide_ids(&scrubbed), vec![vec![257]]);
+        let scrubbed_str = std::str::from_utf8(&scrubbed[3..]).unwrap();
+        assert!(!scrubbed_str.contains("rId1"));
+        assert!(scrubbed_str.contains(r#"<p:sld r:id="rId2"/>"#));
+
+        // 3. sync_section_list_on_insert (empty self-closing sldIdLst & after_slide_id anchor)
+        let empty_sec_xml = format!(
+            "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<p:presentation xmlns:p=\"{PRESENTATION_NS}\">\
+<p:extLst><p:ext uri=\"{{521415D9-36F7-43E2-AB2F-B90AF26B5E84}}\">\
+<p14:sectionLst xmlns:p14=\"{P14_PRESENTATION_NS}\">\
+<p14:section name=\"S1\" id=\"{{1}}\"><p14:sldIdLst/></p14:section>\
+</p14:sectionLst></p:ext></p:extLst></p:presentation>"
+        );
+        let synced_empty =
+            sync_section_list_on_insert(empty_sec_xml.as_bytes(), 256, None, None, false).unwrap();
+        assert_strict_well_formed_xml_with_bom(&synced_empty);
+        assert_eq!(section_slide_ids(&synced_empty), vec![vec![256]]);
+
+        let synced_after =
+            sync_section_list_on_insert(section_xml.as_bytes(), 258, Some(256), Some(257), false)
+                .unwrap();
+        assert_strict_well_formed_xml_with_bom(&synced_after);
+        assert_eq!(section_slide_ids(&synced_after), vec![vec![256, 258, 257]]);
+
+        // 4. insert_slide_master_id (existing sldMasterIdLst + empty self-closing sldMasterIdLst)
+        let master_xml = format!(
+            "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<p:presentation xmlns:p=\"{PRESENTATION_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\">\
+<p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst>\
+<p:sldIdLst><p:sldId id=\"256\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>"
+        );
+        let mut master_ids = NumericIds::new(2_147_483_648, u32::MAX);
+        let with_master = insert_slide_master_id(
+            master_xml.as_bytes(),
+            "rId9",
+            &mut master_ids,
+            OoxmlConformance::Transitional,
+        )
+        .unwrap();
+        assert_strict_well_formed_xml_with_bom(&with_master);
+        assert!(std::str::from_utf8(&with_master[3..])
+            .unwrap()
+            .contains(r#"r:id="rId9""#));
+
+        let empty_master_xml = format!(
+            "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<p:presentation xmlns:p=\"{PRESENTATION_NS}\" xmlns:r=\"{OFFICE_RELATIONSHIPS_NS}\">\
+<p:sldMasterIdLst/><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId2\"/></p:sldIdLst></p:presentation>"
+        );
+        let mut master_ids2 = NumericIds::new(2_147_483_648, u32::MAX);
+        let with_master2 = insert_slide_master_id(
+            empty_master_xml.as_bytes(),
+            "rId10",
+            &mut master_ids2,
+            OoxmlConformance::Transitional,
+        )
+        .unwrap();
+        assert_strict_well_formed_xml_with_bom(&with_master2);
+        assert!(std::str::from_utf8(&with_master2[3..])
+            .unwrap()
+            .contains(r#"r:id="rId10""#));
+
+        // 5. insert_notes_master_id_lst (insert after sldMasterIdLst & replace existing notesMasterIdLst)
+        let with_notes_master = insert_notes_master_id_lst(
+            master_xml.as_bytes(),
+            "rId20",
+            OoxmlConformance::Transitional,
+        )
+        .unwrap();
+        assert_strict_well_formed_xml_with_bom(&with_notes_master);
+        let with_notes_str = std::str::from_utf8(&with_notes_master[3..]).unwrap();
+        assert!(with_notes_str.contains(r#"r:id="rId20""#));
+
+        let replaced_notes_master =
+            insert_notes_master_id_lst(&with_notes_master, "rId21", OoxmlConformance::Transitional)
+                .unwrap();
+        assert_strict_well_formed_xml_with_bom(&replaced_notes_master);
+        let replaced_str = std::str::from_utf8(&replaced_notes_master[3..]).unwrap();
+        assert!(!replaced_str.contains(r#"r:id="rId20""#));
+        assert!(replaced_str.contains(r#"r:id="rId21""#));
     }
 }
