@@ -198,6 +198,49 @@ function runSuite(label, core) {
       `${label}: unhiding row 1 recalculates cross-sheet SUBTOTAL(109) to 105`,
     )
   }
+
+  // 4. SUBTOTAL error propagation with visible, manually hidden, and filter-hidden error cells
+  {
+    const data = makeEmptyMatrix(14, 5)
+    data[0][0] = { v: 'Item', m: 'Item' }
+    data[0][1] = { v: 'Value', m: 'Value' }
+    data[1][0] = { v: 'A', m: 'A' }
+    data[1][1] = { v: 100, m: '100', ct: { fa: 'General', t: 'n' } }
+    data[2][0] = { v: 'B', m: 'B' }
+    data[2][1] = { v: '#N/A', m: '#N/A', ct: { fa: 'General', t: 'e' } }
+    data[3][0] = { v: 'C', m: 'C' }
+    data[3][1] = { v: 300, m: '300', ct: { fa: 'General', t: 'n' } }
+
+    const ctx = makeSheetCtx(core, [
+      { id: 's1', name: 'ErrSheet', status: 1, order: 0, data, calcChain: [], config: {} },
+    ])
+
+    // All rows visible: SUBTOTAL(9/109/1/4/5/7) propagate #N/A; COUNT(2) ignores errors; COUNTA(3) counts errors
+    assert.equal(setFormulaCell(core, ctx, 's1', 5, 1, '=SUBTOTAL(9, B2:B4)'), '#N/A', `${label}: visible SUBTOTAL(9) propagates #N/A`)
+    assert.equal(setFormulaCell(core, ctx, 's1', 6, 1, '=SUBTOTAL(109, B2:B4)'), '#N/A', `${label}: visible SUBTOTAL(109) propagates #N/A`)
+    assert.equal(setFormulaCell(core, ctx, 's1', 7, 1, '=SUBTOTAL(1, B2:B4)'), '#N/A', `${label}: visible SUBTOTAL(1) propagates #N/A`)
+    assert.equal(setFormulaCell(core, ctx, 's1', 8, 1, '=SUBTOTAL(7, B2:B4)'), '#N/A', `${label}: visible SUBTOTAL(7) propagates #N/A`)
+    assert.equal(setFormulaCell(core, ctx, 's1', 9, 1, '=SUBTOTAL(2, B2:B4)'), 2, `${label}: SUBTOTAL(2) COUNT ignores error cell`)
+    assert.equal(setFormulaCell(core, ctx, 's1', 10, 1, '=SUBTOTAL(3, B2:B4)'), 3, `${label}: SUBTOTAL(3) COUNTA counts error cell`)
+    core.setFormulaCellInfoMap(ctx, ctx.luckysheetfile[0].calcChain, data)
+
+    // Manually hide row 3 (0-based index 2, containing #N/A):
+    // SUBTOTAL(9) still includes manually hidden row -> #N/A
+    // SUBTOTAL(109) skips manually hidden row -> 400
+    core.api.hideRowOrColumn(ctx, ['2'], 'row')
+    assert.equal(data[5][1].v, '#N/A', `${label}: SUBTOTAL(9) still propagates manually hidden #N/A`)
+    assert.equal(data[6][1].v, 400, `${label}: SUBTOTAL(109) skips manually hidden #N/A`)
+
+    // Unhide row 3, then hide row 3 via AutoFilter -> BOTH SUBTOTAL(9) and SUBTOTAL(109) skip it -> 400
+    core.api.showRowOrColumn(ctx, ['2'], 'row')
+    assert.equal(data[6][1].v, '#N/A', `${label}: unhiding #N/A row restores SUBTOTAL(109) #N/A`)
+    core.saveFilter(ctx, true, { 2: 0 }, {}, 0, 3, 0, 0, 1)
+    assert.equal(data[5][1].v, 400, `${label}: AutoFilter-hidden #N/A skipped by SUBTOTAL(9)`)
+    assert.equal(data[6][1].v, 400, `${label}: AutoFilter-hidden #N/A skipped by SUBTOTAL(109)`)
+    core.clearFilter(ctx)
+    assert.equal(data[5][1].v, '#N/A', `${label}: clearFilter restores SUBTOTAL(9) #N/A`)
+    assert.equal(data[6][1].v, '#N/A', `${label}: clearFilter restores SUBTOTAL(109) #N/A`)
+  }
 }
 
 runSuite('ESM', coreEsm)

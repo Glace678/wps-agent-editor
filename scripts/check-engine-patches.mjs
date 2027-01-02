@@ -522,6 +522,7 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('var subtotalRangeMeta =')
       && content.includes('function isSubtotalFormula(formula)')
       && content.includes('function evalExcelSubtotal(')
+      && content.includes('function toStrictExcelError(val)')
       && content.includes('function recalcSubtotalFormulas(ctx)')
       && content.includes('var priorFilterHiddenRows =')
       && content.includes('function evalExcelAggregate(upperName, params)')
@@ -717,21 +718,21 @@ for (const dir of ['es', 'lib']) {
   )
   const fnFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', 'formula-function.js')
   const fnSrc = existsSync(fnFile) ? readText(fnFile) : ''
-  const fnBaseMarkers = fnSrc.includes('var ERROR_INSPECTING_FORMULAS =')
-    && fnSrc.includes('if (ERROR_INSPECTING_FORMULAS[symbol] && arguments.length > 0)')
-    && fnSrc.includes('callArgs[0] = normalizedError;')
+  const fnBaseMarkers = fnSrc.includes('function shouldPreserveCriteriaString(symbol, argIndex)')
+    && fnSrc.includes('function normalizeFormulaArgErrors(arg)')
+    && fnSrc.includes('shouldPreserveCriteriaString(symbol, argIdx)')
   if (dir === 'es') {
     check(
       fnBaseMarkers
         && fnSrc.includes('var formulajsLib = formulajs.IFERROR ? formulajs : formulajs["default"] || formulajs;')
-        && fnSrc.includes('toFormulaError(callArgs[0])')
+        && fnSrc.includes('return toFormulaError(arg) || arg;')
         && fnSrc.includes('formulajsLib[symbolParts[0]].apply(formulajsLib, callArgs)'),
       `@fortune-sheet/formula-parser patch markers missing from ${dir}/evaluate-by-operator/operator/formula-function.js`,
     )
   } else {
     check(
       fnBaseMarkers
-        && fnSrc.includes('(0, _error.toFormulaError)(callArgs[0])')
+        && fnSrc.includes('return (0, _error.toFormulaError)(arg) || arg;')
         && fnSrc.includes('formulajs[symbolParts[0]].apply(formulajs, callArgs)'),
       `@fortune-sheet/formula-parser patch markers missing from ${dir}/evaluate-by-operator/operator/formula-function.js`,
     )
@@ -769,7 +770,9 @@ const formulajsMathSrc = existsSync(path.join(formulajsLib, 'math-trig.js'))
   : ''
 check(
   formulajsMathSrc.includes('return utils.roundHalfAwayFromZero(number, digits);')
-    && formulajsMathSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
+    && formulajsMathSrc.includes('var matcher = utils.compileExcelCriteria(criteria);')
+    && formulajsMathSrc.includes('if (sumValue instanceof Error) {')
+    && formulajsMathSrc.includes('options = utils.parseNumber(options);'),
   '@formulajs/formulajs patch markers missing from lib/math-trig.js',
 )
 const formulajsLookupSrc = existsSync(path.join(formulajsLib, 'lookup-reference.js'))
@@ -784,7 +787,8 @@ const formulajsStatSrc = existsSync(path.join(formulajsLib, 'statistical.js'))
   ? readText(path.join(formulajsLib, 'statistical.js'))
   : ''
 check(
-  formulajsStatSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
+  formulajsStatSrc.includes('var matcher = utils.compileExcelCriteria(criteria);')
+    && formulajsStatSrc.includes('var v = exports.VAR.S.apply(this, arguments);\n  if (v instanceof Error) {'),
   '@formulajs/formulajs patch markers missing from lib/statistical.js',
 )
 

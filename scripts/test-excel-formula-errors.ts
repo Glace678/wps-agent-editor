@@ -292,6 +292,148 @@ async function runBooleanLiteralCoreSuite(): Promise<void> {
   }
 }
 
+function runAggregationErrorPropagationParserSuite(label: string, Parser: ParserCtor): void {
+  const parser = new Parser()
+  // C2:C5 = ["Fruit", "Fruit", "Veg", "Fruit"]
+  // D2:D6 = [100, #N/A, 300, #DIV/0!, 500]
+  const grid: Array<Array<unknown>> = [
+    [null, null, 'Category', 'Amount'],
+    [null, null, 'Fruit', 100],
+    [null, null, 'Fruit', '#N/A'],
+    [null, null, 'Veg', 300],
+    [null, null, 'Fruit', '#DIV/0!'],
+    [null, null, 'Veg', 500],
+  ]
+
+  parser.on('callCellValue', (coord, _opts, done) => {
+    const cellCoord = coord as { row: { index: number }; column: { index: number } }
+    const cb = done as (value: unknown) => void
+    cb(grid[cellCoord.row.index]?.[cellCoord.column.index])
+  })
+
+  parser.on('callRangeValue', (startCell, endCell, _opts, done) => {
+    const s = startCell as { row: { index: number }; column: { index: number } }
+    const e = endCell as { row: { index: number }; column: { index: number } }
+    const cb = done as (value: unknown[][]) => void
+    const fragment: unknown[][] = []
+    for (let r = s.row.index; r <= e.row.index; r += 1) {
+      const row: unknown[] = []
+      for (let c = s.column.index; c <= e.column.index; c += 1) {
+        row.push(grid[r]?.[c])
+      }
+      fragment.push(row)
+    }
+    cb(fragment)
+  })
+
+  for (const expr of [
+    'SUM(D2:D4)',
+    'SUM(D2,D3,D4)',
+    'AVERAGE(D2:D4)',
+    'MIN(D2:D4)',
+    'MAX(D2:D4)',
+    'MEDIAN(D2:D4)',
+    'STDEV(D2:D4)',
+    'STDEVS(D2:D4)',
+    'STDEVP(D2:D4)',
+    'VAR(D2:D4)',
+    'VARS(D2:D4)',
+    'VARP(D2:D4)',
+    'SUBTOTAL(9,D2:D4)',
+    'SUMIF(C2:C5,"Fruit",D2:D5)',
+    'SUMIF(C2:C5,NA(),D2:D5)',
+    'SUM(1,NA())',
+    'AGGREGATE(9,4,D2:D4)',
+  ]) {
+    assert.deepEqual(parser.parse(expr), { error: '#N/A', result: null }, `${label}: ${expr}`)
+  }
+
+  assert.deepEqual(parser.parse('SUM(D4:D6)'), { error: '#DIV/0!', result: null }, `${label}: SUM(D4:D6)`)
+  assert.deepEqual(parser.parse('ISERROR(SUM(D2:D4))'), { error: null, result: true }, `${label}: ISERROR(SUM(D2:D4))`)
+  assert.deepEqual(parser.parse('ISNA(SUM(D2:D4))'), { error: null, result: true }, `${label}: ISNA(SUM(D2:D4))`)
+  assert.deepEqual(parser.parse('IFERROR(SUM(D2:D4), -1)'), { error: null, result: -1 }, `${label}: IFERROR(SUM(D2:D4), -1)`)
+  assert.deepEqual(parser.parse('IFNA(SUM(D2:D4), -2)'), { error: null, result: -2 }, `${label}: IFNA(SUM(D2:D4), -2)`)
+  assert.deepEqual(parser.parse('SUM(100,300)'), { error: null, result: 400 }, `${label}: SUM(100,300)`)
+  assert.deepEqual(parser.parse('SUMIF(C2:C5,"Veg",D2:D5)'), { error: null, result: 300 }, `${label}: SUMIF unmatched error row ignored`)
+  assert.deepEqual(parser.parse('COUNTIF(D2:D6,"#N/A")'), { error: null, result: 1 }, `${label}: COUNTIF #N/A`)
+  assert.deepEqual(parser.parse('COUNTIF(D2:D6,"#DIV/0!")'), { error: null, result: 1 }, `${label}: COUNTIF #DIV/0!`)
+  assert.deepEqual(parser.parse('AGGREGATE(9,6,D2:D4)'), { error: null, result: 400 }, `${label}: AGGREGATE ignore errors`)
+}
+
+async function runAggregationErrorPropagationCoreSuite(): Promise<void> {
+  const makeCell = (v: string | number | null): Cell | null => {
+    if (v === null) {
+      return null
+    }
+    const isErr = typeof v === 'string' && EXCEL_ERROR_TOKENS.has(v)
+    return {
+      v,
+      m: String(v),
+      ct: isErr
+        ? { fa: 'General', t: 'e' }
+        : typeof v === 'number'
+          ? { fa: 'General', t: 'n' }
+          : { fa: 'General', t: 'g' },
+    }
+  }
+
+  // Row 1 (index 0): headers; Row 2..6 (indices 1..5): C2:C6, D2:D6
+  const data: Array<Array<Cell | null>> = [
+    [null, null, makeCell('Category'), makeCell('Amount')],
+    [null, null, makeCell('Fruit'), makeCell(100)],
+    [null, null, makeCell('Fruit'), makeCell('#N/A')],
+    [null, null, makeCell('Veg'), makeCell(300)],
+    [null, null, makeCell('Fruit'), makeCell('#DIV/0!')],
+    [null, null, makeCell('Veg'), makeCell(500)],
+  ]
+
+  const ctx = {
+    currentSheetId: 'sheet-agg-errors',
+    luckysheetfile: [
+      {
+        id: 'sheet-agg-errors',
+        name: 'AggErrors',
+        data,
+      },
+    ],
+    formulaCache: new FormulaCache(),
+  }
+
+  const cases: Array<{ formula: string; expected: string | number | boolean }> = [
+    { formula: '=SUM(D2:D4)', expected: '#N/A' },
+    { formula: '=SUM(D2,D3,D4)', expected: '#N/A' },
+    { formula: '=AVERAGE(D2:D4)', expected: '#N/A' },
+    { formula: '=MIN(D2:D4)', expected: '#N/A' },
+    { formula: '=MAX(D2:D4)', expected: '#N/A' },
+    { formula: '=MEDIAN(D2:D4)', expected: '#N/A' },
+    { formula: '=STDEV(D2:D4)', expected: '#N/A' },
+    { formula: '=STDEVS(D2:D4)', expected: '#N/A' },
+    { formula: '=STDEVP(D2:D4)', expected: '#N/A' },
+    { formula: '=SUBTOTAL(9,D2:D4)', expected: '#N/A' },
+    { formula: '=SUMIF(C2:C5,"Fruit",D2:D5)', expected: '#N/A' },
+    { formula: '=SUM(D4:D6)', expected: '#DIV/0!' },
+    { formula: '=ISERROR(SUM(D2:D4))', expected: true },
+    { formula: '=ISNA(SUM(D2:D4))', expected: true },
+    { formula: '=IFERROR(SUM(D2:D4), -1)', expected: -1 },
+    { formula: '=IFNA(SUM(D2:D4), -2)', expected: -2 },
+    { formula: '=SUM(1,NA())', expected: '#N/A' },
+    { formula: '=SUM(100,300)', expected: 400 },
+    { formula: '=SUMIF(C2:C5,"Veg",D2:D5)', expected: 300 },
+    { formula: '=SUMIF(C2:C5,NA(),D2:D5)', expected: '#N/A' },
+    { formula: '=COUNTIF(D2:D6,"#N/A")', expected: 1 },
+    { formula: '=COUNTIF(D2:D6,"#DIV/0!")', expected: 1 },
+    { formula: '=AGGREGATE(9,4,D2:D4)', expected: '#N/A' },
+    { formula: '=AGGREGATE(9,6,D2:D4)', expected: 400 },
+  ]
+
+  for (let i = 0; i < cases.length; i += 1) {
+    const { formula, expected } = cases[i]
+    const [ok, evaluated] = execfunction(ctx as never, formula, 12 + i, 0, 'sheet-agg-errors', undefined, false, true)
+    assert.equal(ok, true, `core execfunction ok for ${formula}`)
+    assert.equal(evaluated, expected, `core execfunction result for ${formula}`)
+  }
+}
+
 async function main(): Promise<void> {
   const cjsMod = require('@fortune-sheet/formula-parser') as { Parser: ParserCtor }
   const esmEntry = pathToFileURL(
@@ -301,8 +443,11 @@ async function main(): Promise<void> {
 
   runParserSuite('cjs', cjsMod.Parser)
   runParserSuite('esm', esmMod.Parser)
+  runAggregationErrorPropagationParserSuite('cjs', cjsMod.Parser)
+  runAggregationErrorPropagationParserSuite('esm', esmMod.Parser)
   await runCoreAndRoundtripSuite()
   await runBooleanLiteralCoreSuite()
+  await runAggregationErrorPropagationCoreSuite()
   console.log('excel formula error regression tests passed')
 }
 
