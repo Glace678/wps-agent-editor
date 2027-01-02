@@ -14,10 +14,6 @@ import { collectSystemFontDisplayNames, fitExcelToolbarPickerWidth, orderExcelFo
 import { getExcelSheet, isExcelBgColorCombo, isExcelColorCombo, isExcelFontColorCombo, scheduleExcelCanvasRefresh } from '../utils/excel-color'
 import { CHINESE_FONT_SIZES, EXCEL_NUMERIC_FONT_SIZES, parseChineseOrNumericFontSize } from '../utils/chinese-font-sizes'
 
-function normalizeExcelPickerSearchText(value: string) {
-  return normalizeFontSearchText(value)
-}
-
 function parseExcelFontSizeForPicker(value: string): number | null {
   return parseChineseOrNumericFontSize(value, EXCEL_FONT_SIZE_MIN, EXCEL_FONT_SIZE_MAX)
 }
@@ -322,7 +318,7 @@ export function useExcelFontPickers({
       }
 
       const filterOptions = (resetActive = false) => {
-        const query = normalizeExcelPickerSearchText(input.value)
+        const query = normalizeFontSearchText(input.value)
         const visibleOptions: HTMLElement[] = []
 
         for (const option of getOptions()) {
@@ -331,7 +327,7 @@ export function useExcelFontPickers({
             ? [name, ...(fontSearchTerms.get(normalizeSystemFontFamilyName(name)) || [])]
             : [name]
           const matches = !query || searchableTerms.some(
-            (term) => normalizeExcelPickerSearchText(term).includes(query),
+            (term) => normalizeFontSearchText(term).includes(query),
           )
           option.hidden = !matches
           option.setAttribute('aria-hidden', String(!matches))
@@ -339,17 +335,17 @@ export function useExcelFontPickers({
         }
 
         if (resetActive || !activeOption || activeOption.hidden) {
-          const current = normalizeExcelPickerSearchText(comboText)
+          const current = normalizeFontSearchText(comboText)
           const exact = query && kind === 'font'
             ? visibleOptions.find((option) => {
               const name = option.textContent?.trim() || ''
               const terms = [name, ...(fontSearchTerms.get(normalizeSystemFontFamilyName(name)) || [])]
-              return terms.some((term) => normalizeExcelPickerSearchText(term) === query)
+              return terms.some((term) => normalizeFontSearchText(term) === query)
             })
             : undefined
           const selected = !query && current
             ? visibleOptions.find(
-              (option) => normalizeExcelPickerSearchText(option.textContent?.trim() || '') === current,
+              (option) => normalizeFontSearchText(option.textContent?.trim() || '') === current,
             )
             : undefined
           setActiveOption(exact || selected || visibleOptions[0] || null)
