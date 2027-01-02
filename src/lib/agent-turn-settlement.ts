@@ -385,25 +385,50 @@ export function canApplyConversationLoad(params: ConversationLoadGuardParams): b
   )
 }
 
-export interface ConversationDeleteClearGuardParams {
+export interface ConversationDeleteTargetClearGuardParams {
+  isRunning: boolean
+  activeConversationId: string | undefined
+  targetConversationId: string
+}
+
+export interface ConversationDeleteClearGuardParams
+  extends ConversationDeleteTargetClearGuardParams {
   currentSeq: number
   expectedSeq: number
   activeAgentId: string | null
   targetAgentId: string
-  isRunning: boolean
-  activeConversationId: string | undefined
-  targetConversationId: string
+}
+
+export interface ConversationDeleteClearDecision {
+  clearTargetAgent: boolean
+  clearActiveUi: boolean
+}
+
+export function canApplyConversationDeleteTargetClear(
+  params: ConversationDeleteTargetClearGuardParams,
+): boolean {
+  return (
+    !params.isRunning
+    && params.activeConversationId === params.targetConversationId
+  )
 }
 
 export function canApplyConversationDeleteClear(
   params: ConversationDeleteClearGuardParams,
 ): boolean {
   return (
-    params.currentSeq === params.expectedSeq
+    canApplyConversationDeleteTargetClear(params)
+    && params.currentSeq === params.expectedSeq
     && params.activeAgentId === params.targetAgentId
-    && !params.isRunning
-    && params.activeConversationId === params.targetConversationId
   )
+}
+
+export function resolveConversationDeleteClear(
+  params: ConversationDeleteClearGuardParams,
+): ConversationDeleteClearDecision {
+  const clearTargetAgent = canApplyConversationDeleteTargetClear(params)
+  const clearActiveUi = canApplyConversationDeleteClear(params)
+  return { clearTargetAgent, clearActiveUi }
 }
 
 export function isCollaborationRunAlreadyFinished(params: {
