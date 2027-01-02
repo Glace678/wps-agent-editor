@@ -292,7 +292,14 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('function getRunCharScaleFactor(run)')
+      && source.includes('function getRunFitTextTargetPx(run)')
+      && source.includes('function resolveParagraphFitTextMetrics(runs, ctx$1, fontContext)')
+      && source.includes('function measureRunPrefixWidth(run, displayText, charIndex, runLength, ctx$1)')
+      && source.includes('function applyRunHorizontalGeometry(element, run, resolvePhysical)')
+      && source.includes('function findCharIndexInSpanElement(targetEl, targetX, rtl)')
+      && source.includes('function getMeasuredTextWidth(text, font, letterSpacing, ctx$1, charScale)'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -398,7 +405,10 @@ for (const chunk of converterChunks) {
       && source.includes('__superdoc_hydrated_blob_registry__')
       && source.includes('#appendXml(node, out, insideDeletion = false, isRoot = false)')
       && source.includes('this._transientExportMedia = transientMedia;')
-      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);'),
+      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);')
+      && source.includes('const normalizeCharScale = (raw) => {')
+      && source.includes('const normalizeFitText = (raw) => {')
+      && source.includes('var fitTextCompatibleForMerge = (a, b) => {'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
