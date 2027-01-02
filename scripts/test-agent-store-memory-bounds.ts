@@ -335,6 +335,122 @@ async function testTruncatedConversationPreservesOlderMessagesOnDisk(): Promise<
     mergedDirect.map((m) => m.content),
     ['a', 'b', 'c', 'd'],
   )
+
+  // 6. Truncated conversation divergent-tail retry (207 on disk, 200 in memory with retried tail)
+  const onDisk207: ConversationMessage[] = Array.from({ length: MAX_MESSAGES_PER_AGENT + 7 }, (_, i) => ({
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    content: i === MAX_MESSAGES_PER_AGENT + 6 ? 'PARTIAL_FAILED_REPLY' : `turn-${i}`,
+    timestamp: 100_000 + i,
+  }))
+  const incomingRetried200: ConversationMessage[] = [
+    ...onDisk207.slice(7, MAX_MESSAGES_PER_AGENT + 6).map((m) => ({ ...m })),
+    {
+      role: 'assistant',
+      content: 'RETRIED_COMPLETE_REPLY',
+      timestamp: 200_000,
+    },
+  ]
+  const mergedRetry = mergePreservedConversationMessages(onDisk207, incomingRetried200)
+  assert.equal(
+    mergedRetry.length,
+    MAX_MESSAGES_PER_AGENT + 7,
+    'truncated retry must preserve 207 total messages instead of doubling to 407',
+  )
+  assert.equal(mergedRetry[0]!.content, 'turn-0')
+  assert.equal(mergedRetry[6]!.content, 'turn-6')
+  assert.equal(mergedRetry[7]!.content, 'turn-7')
+  assert.equal(mergedRetry[mergedRetry.length - 1]!.content, 'RETRIED_COMPLETE_REPLY')
+  assert.equal(
+    mergedRetry.some((m) => m.content === 'PARTIAL_FAILED_REPLY'),
+    false,
+    'failed partial reply must not be resurrected after retry',
+  )
+
+  // 7. Truncated conversation retry before new reply arrives (failed tail removed: 207 -> 206)
+  const incomingDroppedTail199: ConversationMessage[] = onDisk207
+    .slice(7, MAX_MESSAGES_PER_AGENT + 6)
+    .map((m) => ({ ...m }))
+  const mergedDroppedTail = mergePreservedConversationMessages(onDisk207, incomingDroppedTail199)
+  assert.equal(mergedDroppedTail.length, MAX_MESSAGES_PER_AGENT + 6)
+  assert.equal(mergedDroppedTail[0]!.content, 'turn-0')
+  assert.equal(mergedDroppedTail[6]!.content, 'turn-6')
+  assert.equal(mergedDroppedTail[mergedDroppedTail.length - 1]!.content, `turn-${MAX_MESSAGES_PER_AGENT + 5}`)
+  assert.equal(mergedDroppedTail.some((m) => m.content === 'PARTIAL_FAILED_REPLY'), false)
+
+  // 8. Truncated conversation editing an earlier turn (replaces multiple diverged tail messages)
+  const incomingEditedTurn: ConversationMessage[] = [
+    ...onDisk207.slice(7, MAX_MESSAGES_PER_AGENT + 4).map((m) => ({ ...m })),
+    {
+      role: 'user',
+      content: 'EDITED_EARLIER_USER_TURN',
+      timestamp: 200_100,
+    },
+  ]
+  const mergedEdited = mergePreservedConversationMessages(onDisk207, incomingEditedTurn)
+  assert.equal(mergedEdited.length, MAX_MESSAGES_PER_AGENT + 5)
+  assert.equal(mergedEdited[0]!.content, 'turn-0')
+  assert.equal(mergedEdited[6]!.content, 'turn-6')
+  assert.equal(mergedEdited[mergedEdited.length - 1]!.content, 'EDITED_EARLIER_USER_TURN')
+  assert.equal(mergedEdited.some((m) => m.content === 'PARTIAL_FAILED_REPLY'), false)
+
+  // 9. Repeated short prompt ("继续") earlier in history must not mis-anchor and drop archived turns
+  const onDiskRepeated: ConversationMessage[] = Array.from({ length: MAX_MESSAGES_PER_AGENT + 7 }, (_, i) => {
+    let content = `rep-${i}`
+    if (i === 0 || i === 7) {
+      content = '继续'
+    } else if (i === MAX_MESSAGES_PER_AGENT + 6) {
+      content = 'PARTIAL_FAILED_REPLY'
+    }
+    return {
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content,
+      timestamp: 300_000 + i,
+    }
+  })
+  const incomingRepeated: ConversationMessage[] = [
+    ...onDiskRepeated.slice(7, MAX_MESSAGES_PER_AGENT + 6).map((m) => ({ ...m })),
+    {
+      role: 'assistant',
+      content: 'RETRIED_AFTER_REPEAT',
+      timestamp: 400_000,
+    },
+  ]
+  const mergedRepeated = mergePreservedConversationMessages(onDiskRepeated, incomingRepeated)
+  assert.equal(mergedRepeated.length, MAX_MESSAGES_PER_AGENT + 7)
+  assert.equal(mergedRepeated[0]!.content, '继续')
+  assert.equal(mergedRepeated[0]!.timestamp, 300_000)
+  assert.equal(mergedRepeated[7]!.content, '继续')
+  assert.equal(mergedRepeated[7]!.timestamp, 300_007)
+  assert.equal(mergedRepeated[mergedRepeated.length - 1]!.content, 'RETRIED_AFTER_REPEAT')
+
+  // 9b. Repeated short prompt without timestamps on incoming still anchors at longest common prefix
+  const incomingRepeatedNoTs: ConversationMessage[] = [
+    ...onDiskRepeated.slice(7, MAX_MESSAGES_PER_AGENT + 6).map(({ role, content }) => ({ role, content })),
+    {
+      role: 'assistant',
+      content: 'RETRIED_NO_TS',
+    },
+  ]
+  const mergedRepeatedNoTs = mergePreservedConversationMessages(onDiskRepeated, incomingRepeatedNoTs)
+  assert.equal(mergedRepeatedNoTs.length, MAX_MESSAGES_PER_AGENT + 7)
+  assert.equal(mergedRepeatedNoTs[0]!.content, '继续')
+  assert.equal(mergedRepeatedNoTs[0]!.timestamp, 300_000)
+  assert.equal(mergedRepeatedNoTs[mergedRepeatedNoTs.length - 1]!.content, 'RETRIED_NO_TS')
+
+  // 10. Completely unrelated incoming segment (even with repeated short text at a newer timestamp) still appends
+  const disjointOnDisk: ConversationMessage[] = [
+    { role: 'user', content: '继续', timestamp: 10 },
+    { role: 'assistant', content: 'old-reply', timestamp: 11 },
+  ]
+  const disjointIncoming: ConversationMessage[] = [
+    { role: 'user', content: '继续', timestamp: 999 },
+    { role: 'assistant', content: 'brand-new-reply', timestamp: 1000 },
+  ]
+  const mergedDisjoint = mergePreservedConversationMessages(disjointOnDisk, disjointIncoming)
+  assert.deepEqual(
+    mergedDisjoint.map((m) => m.content),
+    ['继续', 'old-reply', '继续', 'brand-new-reply'],
+  )
 }
 
 function testSetAgentsPrunesOrphanedStateAndClosesRuns(): void {

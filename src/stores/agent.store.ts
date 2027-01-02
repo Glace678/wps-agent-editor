@@ -180,6 +180,13 @@ function sameConversationMessage(
  * (`onDisk`) by aligning the longest matching suffix of `onDisk` with a prefix
  * of `incoming`, so older turns beyond `MAX_MESSAGES_PER_AGENT` are preserved
  * on disk without duplication or silent truncation.
+ *
+ * When a truncated conversation diverges at the tail (e.g. retrying a failed
+ * assistant reply or editing an earlier user turn), exact suffix-prefix overlap
+ * drops to `0`. In that case, falls back to scanning `onDisk` from the tail for
+ * the best common-prefix anchor matching `incoming[0..]` via
+ * `sameConversationMessage` (never `id`, since persisted messages omit UI ids)
+ * so the unloaded prefix is preserved and the diverged tail is replaced.
  */
 export function mergePreservedConversationMessages(
   onDisk: readonly ConversationMessage[],
@@ -208,6 +215,39 @@ export function mergePreservedConversationMessages(
   if (overlap > 0) {
     return [...onDisk.slice(0, onDisk.length - overlap), ...incoming]
   }
+
+  const findDivergentAnchor = (strictTimestamp: boolean): number => {
+    const minMatchedLen = strictTimestamp ? 1 : 2
+    let bestAnchor = -1
+    let bestMatchedLen = 0
+    for (let anchorIdx = onDisk.length - 1; anchorIdx >= 0; anchorIdx--) {
+      if (!sameConversationMessage(onDisk[anchorIdx]!, incoming[0]!, strictTimestamp)) {
+        continue
+      }
+      const maxLen = Math.min(onDisk.length - anchorIdx, incoming.length)
+      let matchedLen = 1
+      while (
+        matchedLen < maxLen
+        && sameConversationMessage(onDisk[anchorIdx + matchedLen]!, incoming[matchedLen]!, strictTimestamp)
+      ) {
+        matchedLen++
+      }
+      if (matchedLen >= minMatchedLen && matchedLen > bestMatchedLen) {
+        bestAnchor = anchorIdx
+        bestMatchedLen = matchedLen
+      }
+    }
+    return bestAnchor
+  }
+
+  let anchorIdx = findDivergentAnchor(true)
+  if (anchorIdx < 0) {
+    anchorIdx = findDivergentAnchor(false)
+  }
+  if (anchorIdx >= 0) {
+    return [...onDisk.slice(0, anchorIdx), ...incoming]
+  }
+
   return [...onDisk, ...incoming]
 }
 
