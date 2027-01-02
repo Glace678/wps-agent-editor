@@ -14,7 +14,7 @@
  */
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
-import React, { act } from 'react'
+import React, { Profiler, act } from 'react'
 import { createRoot } from 'react-dom/client'
 
 const require = createRequire(import.meta.url)
@@ -459,6 +459,7 @@ async function main() {
   await act(async () => {
     viewport.scrollTop = 12000
     viewport.dispatchEvent(new dom.window.Event('scroll', { bubbles: false }))
+    flushRaf()
   })
   const mountedButtonsDeep = Array.from(viewport.querySelectorAll('button'))
   assert.ok(
@@ -499,6 +500,248 @@ async function main() {
   assert.equal(rafCancelCount, 1, 'Unmounting must cancel pending rAF')
   assert.equal(rafQueue.size, 0, 'No pending rAF should remain after unmount')
   assert.equal(mock.getStats().activeListeners, 0, 'Unmounting must dispose marker subscription')
+
+  // =========================================================================
+  // 3b. rAF scroll batching, row-window deduplication, ResizeObserver batching,
+  //     list-shrink clamping, and unmount rAF cancellation
+  // =========================================================================
+  type MockResizeCallback = (entries: Array<{ contentRect: { height: number } }>) => void
+  const resizeObservers: Array<{
+    callback: MockResizeCallback
+    disconnected: boolean
+    observed: Element[]
+  }> = []
+
+  class MockResizeObserver {
+    private record: {
+      callback: MockResizeCallback
+      disconnected: boolean
+      observed: Element[]
+    }
+
+    constructor(callback: MockResizeCallback) {
+      this.record = { callback, disconnected: false, observed: [] }
+      resizeObservers.push(this.record)
+    }
+
+    observe(target: Element) {
+      this.record.observed.push(target)
+    }
+
+    unobserve() {}
+
+    disconnect() {
+      this.record.disconnected = true
+    }
+  }
+
+  const origResizeObserver = globalThis.ResizeObserver
+  const origWinResizeObserver = dom.window.ResizeObserver
+  Object.defineProperty(globalThis, 'ResizeObserver', {
+    value: MockResizeObserver,
+    configurable: true,
+    writable: true,
+  })
+  Object.defineProperty(dom.window, 'ResizeObserver', {
+    value: MockResizeObserver,
+    configurable: true,
+    writable: true,
+  })
+
+  const scrollTestContainer = document.createElement('div')
+  document.body.appendChild(scrollTestContainer)
+  const scrollTestRoot = createRoot(scrollTestContainer)
+
+  try {
+    const scrollFile = '/workspace/src/scroll-dedup.ts'
+    const scrollUri = { path: scrollFile, toString: () => `file://${scrollFile}` }
+    const fiveHundredMarkers: MarkerEntry[] = []
+    for (let i = 0; i < 500; i += 1) {
+      fiveHundredMarkers.push({
+        resource: scrollUri,
+        severity: 8,
+        startLineNumber: i + 1,
+        startColumn: 1,
+        message: `Scroll diagnostic #${i + 1}`,
+        source: 'ts',
+      })
+    }
+    let scrollMarkers = fiveHundredMarkers
+    const scrollMock = createMockMonaco(() => scrollMarkers)
+    let commitCount = 0
+
+    useEditorStore.setState({ currentFile: scrollFile })
+    resetRaf()
+
+    await act(async () => {
+      scrollTestRoot.render(
+        React.createElement(
+          Profiler,
+          {
+            id: 'ProblemsView-scroll-dedup',
+            onRender: () => {
+              commitCount += 1
+            },
+          },
+          React.createElement(ProblemsView, {
+            onCountChange: () => {},
+            loadMonaco: async () => scrollMock.monacoModule,
+          }),
+        ),
+      )
+      await flushMicrotasks()
+    })
+
+    const scrollViewport = scrollTestContainer.querySelector('[data-testid="problems-list-viewport"]') as HTMLElement | null
+    assert.ok(scrollViewport, 'Scroll test viewport must be rendered')
+    assert.equal(resizeObservers.length, 1, 'ProblemsView must attach one ResizeObserver')
+
+    // Track clientHeight reads to confirm ResizeObserver prefers entries[0].contentRect.height
+    let clientHeightReads = 0
+    let mockedClientHeight = 240
+    Object.defineProperty(scrollViewport, 'clientHeight', {
+      configurable: true,
+      get: () => {
+        clientHeightReads += 1
+        return mockedClientHeight
+      },
+    })
+
+    // ResizeObserver batches multiple callbacks in a single frame into 1 rAF
+    resetRaf()
+    const commitsBeforeResize = commitCount
+    await act(async () => {
+      resizeObservers[0].callback([{ contentRect: { height: 240.2 } }])
+      resizeObservers[0].callback([{ contentRect: { height: 240.4 } }])
+      resizeObservers[0].callback([{ contentRect: { height: 240.1 } }])
+    })
+    assert.equal(rafScheduleCount, 1, 'Multiple ResizeObserver callbacks in one frame must coalesce into 1 rAF')
+    assert.equal(clientHeightReads, 0, 'ResizeObserver with contentRect.height must not force el.clientHeight read')
+    await act(async () => {
+      flushRaf()
+    })
+    assert.equal(commitCount, commitsBeforeResize + 1, 'First rounded height 240 update should commit once')
+
+    // Sub-pixel change rounding to same integer (240) triggers 0 commits
+    const commitsAfter240 = commitCount
+    resetRaf()
+    await act(async () => {
+      resizeObservers[0].callback([{ contentRect: { height: 240.4 } }])
+      flushRaf()
+    })
+    assert.equal(commitCount, commitsAfter240, 'Sub-pixel resize with unchanged Math.round(height) must trigger 0 commits')
+
+    // Resizing panel taller (240 -> 480) updates visible slice count
+    const countAt240 = scrollViewport.querySelectorAll('button').length
+    resetRaf()
+    await act(async () => {
+      resizeObservers[0].callback([{ contentRect: { height: 480 } }])
+      flushRaf()
+    })
+    const countAt480 = scrollViewport.querySelectorAll('button').length
+    assert.ok(
+      countAt480 > countAt240,
+      `Taller viewport (480px -> ${countAt480} rows) must render more rows than 240px (${countAt240} rows)`,
+    )
+
+    // Restore viewportHeight to 240 for smooth-scroll test
+    await act(async () => {
+      resizeObservers[0].callback([{ contentRect: { height: 240 } }])
+      flushRaf()
+    })
+
+    // Intra-row 6px scrolls (6px, 12px, 18px within 24px row 0) must trigger 0 React commits
+    const commitsBeforeIntraRow = commitCount
+    for (const px of [6, 12, 18]) {
+      await act(async () => {
+        scrollViewport.scrollTop = px
+        scrollViewport.dispatchEvent(new dom.window.Event('scroll', { bubbles: false }))
+        flushRaf()
+      })
+    }
+    assert.equal(
+      commitCount,
+      commitsBeforeIntraRow,
+      'Continuous 6px scrolling within the same 24px row must trigger 0 React re-renders',
+    )
+
+    // 180-step x 6px smooth scroll from 0 -> 1080px must trigger exactly 45 commits (-75%)
+    const commitsBeforeSmooth = commitCount
+    for (let step = 1; step <= 180; step += 1) {
+      await act(async () => {
+        scrollViewport.scrollTop = step * 6
+        scrollViewport.dispatchEvent(new dom.window.Event('scroll', { bubbles: false }))
+        flushRaf()
+      })
+    }
+    assert.equal(
+      commitCount - commitsBeforeSmooth,
+      45,
+      `180 steps x 6px smooth scroll must trigger exactly 45 commits, got ${commitCount - commitsBeforeSmooth}`,
+    )
+
+    // Fast scroll straight to bottom within a single frame -> 1 rAF, renders final bottom row
+    resetRaf()
+    const maxScrollTop500 = 500 * 24 - 240
+    await act(async () => {
+      scrollViewport.scrollTop = 4000
+      scrollViewport.dispatchEvent(new dom.window.Event('scroll', { bubbles: false }))
+      scrollViewport.scrollTop = 8000
+      scrollViewport.dispatchEvent(new dom.window.Event('scroll', { bubbles: false }))
+      scrollViewport.scrollTop = maxScrollTop500
+      scrollViewport.dispatchEvent(new dom.window.Event('scroll', { bubbles: false }))
+    })
+    assert.equal(rafScheduleCount, 1, 'Multiple scroll events in one frame must coalesce into 1 rAF')
+    await act(async () => {
+      flushRaf()
+    })
+    const bottomTexts = Array.from(scrollViewport.querySelectorAll('button')).map((b) => b.textContent ?? '')
+    assert.ok(
+      bottomTexts.some((txt) => txt.includes('Scroll diagnostic #500')),
+      'Fast scroll to bottom must render the final diagnostic row (#500)',
+    )
+
+    // Sudden list shrinkage while scrolled at bottom clamps cleanly without blank slice
+    scrollMarkers = fiveHundredMarkers.slice(0, 5)
+    await act(async () => {
+      scrollMock.emit([scrollUri])
+      flushRaf()
+      await flushMicrotasks(2)
+    })
+    const shrunkButtons = Array.from(scrollViewport.querySelectorAll('button'))
+    assert.equal(shrunkButtons.length, 5, 'Shrunk list (5 items) must clamp scrollTop and render all 5 rows')
+    assert.ok(
+      shrunkButtons[0].textContent?.includes('Scroll diagnostic #1'),
+      'Shrunk list must render from first diagnostic without blank offset',
+    )
+
+    // Unmount cancels pending scroll rAF, pending resize rAF, and disconnects ResizeObserver
+    resetRaf()
+    await act(async () => {
+      scrollViewport.scrollTop = 48
+      scrollViewport.dispatchEvent(new dom.window.Event('scroll', { bubbles: false }))
+      resizeObservers[0].callback([{ contentRect: { height: 320 } }])
+    })
+    assert.equal(rafQueue.size, 2, 'Expected pending scroll rAF and resize rAF before unmount')
+    act(() => {
+      scrollTestRoot.unmount()
+    })
+    assert.equal(rafCancelCount, 2, 'Unmounting must cancel both pending scroll and resize rAFs')
+    assert.equal(rafQueue.size, 0, 'No pending rAF should remain after unmount')
+    assert.equal(resizeObservers[0].disconnected, true, 'Unmounting must disconnect ResizeObserver')
+  } finally {
+    scrollTestContainer.remove()
+    Object.defineProperty(globalThis, 'ResizeObserver', {
+      value: origResizeObserver,
+      configurable: true,
+      writable: true,
+    })
+    Object.defineProperty(dom.window, 'ResizeObserver', {
+      value: origWinResizeObserver,
+      configurable: true,
+      writable: true,
+    })
+  }
 
   // =========================================================================
   // 4. Micro-benchmark (7 trials): 1000-marker burst (50 events/frame)
