@@ -292,7 +292,9 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('if (editor?.isEditable === false) {')
+      && source.includes('code: "READ_ONLY",'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -417,6 +419,13 @@ for (const name of wordAppChunks) {
     source.includes('!e.metaKey && !e.ctrlKey && e.altKey && e.shiftKey && (e.code === "Digit8" || e.key === "8" || e.key === "*")')
       && source.includes('docxPackager: this.__wpsDocxPackager'),
     'SuperDoc formatting marks shortcut rebind (Alt+Shift+8) or docxPackager delegation missing from ' + name,
+  )
+  check(
+    source.includes('const isReadOnlyReview = () => {')
+      && source.includes('if (superdoc?.config?.documentMode === "viewing") return { ok: false };')
+      && source.includes('if (!activeEditor || !activeEditor.isEditable) return { ok: false };')
+      && source.includes('this.commentsStore?.setViewingVisibility?.({ documentMode: "viewing" });'),
+    'SuperDoc viewing read-only sidebar/decision guard markers missing from ' + name,
   )
   check(
     source.includes('isProgressive: Boolean(isProgressive)'),
