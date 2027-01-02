@@ -1517,3 +1517,74 @@ fn concurrent_debug_starts_on_same_window_retain_only_latest_generation() {
     stop_window(label);
     assert_eq!(active_session_count_for_window(label), 0);
 }
+
+#[test]
+fn spawn_pdb_reader_aborts_session_and_terminates_child_on_channel_disconnect() {
+    let (channel, attempts) = failing_channel();
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("cmd.exe");
+        command.args(["/D", "/C", "ping -n 31 127.0.0.1 >NUL"]);
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 30"]);
+        command
+    };
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    reaper::configure_std_process_group(&mut command);
+    let mut child = command.spawn().unwrap();
+    reaper::bind_std_child(&child);
+
+    let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
+    let mut parser = PdbParser::new(Vec::new());
+    parser.last_command = PdbLastCommand::Continue;
+    let session = test_session_with_channel(
+        "test-pdb-chan-close-kill",
+        "pdb-chan-close-kill",
+        child,
+        channel,
+        DebugControl::Python {
+            stdin,
+            parser: Box::new(Mutex::new(parser)),
+        },
+    );
+    let key = session_key(&session.window_label, &session.id);
+    sessions().lock().insert(key.clone(), session.clone());
+
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let stdout_pipe = OpenPipeReader {
+        initial: Some(b"hello from python\n(Pdb) ".to_vec()),
+        release: release_rx,
+    };
+
+    let started = Instant::now();
+    let monitor = start_python_io(session.clone(), stdout_pipe, std::io::empty()).unwrap();
+    monitor.join().unwrap();
+    let _ = release_tx.send(());
+
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "pdb reader channel disconnect must abort session and wake monitor promptly: {:?}",
+        started.elapsed()
+    );
+    // 1 failed `started` event + 1 failed pdb output event + 1 failed `exit` event from monitor.
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert!(
+        session.stopping.load(Ordering::SeqCst),
+        "session.stopping must be set when pdb reader encounters channel disconnect"
+    );
+    assert!(
+        try_reap_child(&session).unwrap().is_some(),
+        "long-lived child process must be terminated and reaped when pdb channel disconnects"
+    );
+    assert!(
+        sessions().lock().get(&key).is_none(),
+        "session must be removed from active sessions table when pdb channel disconnects"
+    );
+}

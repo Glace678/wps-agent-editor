@@ -36,7 +36,7 @@ pub(super) fn join_readers_with_timeout(mut readers: Vec<JoinHandle<()>>, timeou
     }
 }
 
-fn abort_session_from_reader(session: &DebugSession) {
+pub(super) fn abort_session_from_reader(session: &DebugSession) {
     if !session.stopping.swap(true, Ordering::SeqCst) {
         if let DebugControl::Node(sender) = &session.control {
             let _ = sender.try_send(NodeRequest::Stop);
