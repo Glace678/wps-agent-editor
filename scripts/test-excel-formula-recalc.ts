@@ -712,6 +712,7 @@ async function main(): Promise<void> {
     runThreeDReferenceSuite(core, label)
     runCellTextToIndexListInvalidationSuite(core, label)
     runSevenScenarioFullRecalcParitySuite(core, label)
+    runMergeCellsRegressionSuite(core, label)
   }
 
   console.log('test-excel-formula-recalc passed')
@@ -1276,6 +1277,229 @@ function runSevenScenarioFullRecalcParitySuite(core: CoreModule, label: string):
     core.updateCell(ctx, 1, 0, undefined, '50')
     assert.equal(m[0][1]?.v, 60)
     assertFullRecalcParity(core, ctx, `${label}-scenario7-defined-names`)
+  }
+}
+
+function makeBoolCell(val: boolean): Cell {
+  return { v: val, m: val ? 'TRUE' : 'FALSE', ct: { fa: 'General', t: 'b' } }
+}
+
+function makeInlineStrCell(text: string): Cell {
+  return { ct: { fa: 'General', t: 'inlineStr', s: [{ v: text }] } }
+}
+
+function runMergeCellsRegressionSuite(core: CoreModule, label: string): void {
+  // 1. Exact defect reproduction: A1=10, B1=20, C1="=B1*3", D1="=SUM(B1)*3" -> merge-all A1:B1
+  //    preserves A1=10 and recalculates C1 & D1 off their stale value 60.
+  {
+    const sid = 'merge_repro'
+    const m = makeMatrix(4, 5)
+    m[0][0] = makeNumCell(10)
+    m[0][1] = makeNumCell(20)
+    m[0][2] = makeFormulaCell('=B1*3', 60)
+    m[0][3] = makeFormulaCell('=SUM(B1)*3', 60)
+    const s: Sheet = {
+      id: sid,
+      name: 'MergeRepro',
+      order: 0,
+      row: 4,
+      column: 5,
+      data: m,
+      calcChain: [
+        { r: 0, c: 2, id: sid, func: [true, 60, '=B1*3'] },
+        { r: 0, c: 3, id: sid, func: [true, 60, '=SUM(B1)*3'] },
+      ],
+    }
+    const ctx = createCoreContext(core, [s])
+    assert.equal(m[0][2]?.v, 60, `[${label}] C1 initial value`)
+    assert.equal(m[0][3]?.v, 60, `[${label}] D1 initial value`)
+    core.mergeCells(ctx, sid, [{ row: [0, 0], column: [0, 1] }], 'merge-all')
+    assert.equal(m[0][0]?.v, 10, `[${label}] merge-all must preserve numeric A1=10`)
+    assert.deepEqual(m[0][0]?.mc, { r: 0, c: 0, rs: 1, cs: 2 })
+    assert.deepEqual(m[0][1], { mc: { r: 0, c: 0 } })
+    assert.notEqual(m[0][2]?.v, 60, `[${label}] merge-all must recalculate downstream C1=B1*3 off stale 60`)
+    assert.equal(m[0][3]?.v, 0, `[${label}] merge-all must recalculate downstream D1=SUM(B1)*3 to 0`)
+    assertFullRecalcParity(core, ctx, `${label}-merge-repro`)
+  }
+
+  // 2. Preserving 0, negative numbers, booleans (true/false), text, and inlineStr
+  //    across merge-all, merge-vertical, and merge-horizontal.
+  {
+    const sid = 'merge_types'
+    const m = makeMatrix(6, 6)
+    // merge-all with 0
+    m[0][0] = makeNumCell(0)
+    m[0][1] = makeNumCell(99)
+    // merge-all with false
+    m[1][0] = makeBoolCell(false)
+    m[1][1] = makeStrCell('discarded')
+    // merge-vertical: col 0 has -42, col 1 has true, col 2 has inlineStr
+    m[2][0] = makeNumCell(-42)
+    m[3][0] = makeNumCell(100)
+    m[2][1] = makeBoolCell(true)
+    m[3][1] = makeNumCell(200)
+    m[2][2] = makeInlineStrCell('RichVertical')
+    m[3][2] = makeStrCell('ignored')
+    // merge-horizontal: row 4 has 0, row 5 has inlineStr (after leading empty cell)
+    m[4][0] = makeNumCell(0)
+    m[4][1] = makeNumCell(77)
+    m[5][0] = null
+    m[5][1] = makeInlineStrCell('RichHorizontal')
+    m[5][2] = makeStrCell('ignored2')
+
+    const s: Sheet = { id: sid, name: 'MergeTypes', order: 0, row: 6, column: 6, data: m }
+    const ctx = createCoreContext(core, [s])
+
+    core.mergeCells(ctx, sid, [{ row: [0, 0], column: [0, 1] }], 'merge-all')
+    assert.equal(m[0][0]?.v, 0, `[${label}] merge-all must preserve 0`)
+
+    core.mergeCells(ctx, sid, [{ row: [1, 1], column: [0, 1] }], 'merge-all')
+    assert.equal(m[1][0]?.v, false, `[${label}] merge-all must preserve boolean false`)
+
+    core.mergeCells(ctx, sid, [{ row: [2, 3], column: [0, 2] }], 'merge-vertical')
+    assert.equal(m[2][0]?.v, -42, `[${label}] merge-vertical must preserve negative number -42`)
+    assert.equal(m[2][1]?.v, true, `[${label}] merge-vertical must preserve boolean true`)
+    assert.equal(m[2][2]?.ct?.t, 'inlineStr', `[${label}] merge-vertical must preserve inlineStr`)
+    assert.equal(m[2][2]?.ct?.s?.[0]?.v, 'RichVertical')
+
+    core.mergeCells(ctx, sid, [{ row: [4, 5], column: [0, 2] }], 'merge-horizontal')
+    assert.equal(m[4][0]?.v, 0, `[${label}] merge-horizontal must preserve 0`)
+    assert.equal((m[5][0] as Cell | null)?.ct?.t, 'inlineStr', `[${label}] merge-horizontal must preserve inlineStr`)
+    assert.equal((m[5][0] as Cell | null)?.ct?.s?.[0]?.v, 'RichHorizontal')
+
+    // merge-cancel still unmerges cleanly without losing the master value
+    core.mergeCells(ctx, sid, [{ row: [0, 0], column: [0, 1] }], 'merge-cancel')
+    assert.equal(m[0][0]?.v, 0, `[${label}] merge-cancel must keep master value 0`)
+    assert.equal(m[0][0]?.mc, undefined, `[${label}] merge-cancel must remove mc`)
+  }
+
+  // 3. First non-empty cell at a non-master position (A1 empty, B1=20):
+  //    value moves to A1, B1 becomes empty, formulas referencing A1 AND B1 both recalculate.
+  {
+    const sid = 'merge_shift_value'
+    const m = makeMatrix(4, 5)
+    m[0][0] = null
+    m[0][1] = makeNumCell(20)
+    m[0][2] = makeFormulaCell('=A1*2', 0)
+    m[0][3] = makeFormulaCell('=SUM(B1)*3', 60)
+    // Also test vertical shift: A2 empty, A3=15, B2="=A2+1", B3="=A3+1"
+    m[1][0] = null
+    m[2][0] = makeNumCell(15)
+    m[1][1] = makeFormulaCell('=A2+1', 1)
+    m[2][1] = makeFormulaCell('=A3+1', 16)
+    const s: Sheet = {
+      id: sid,
+      name: 'MergeShiftVal',
+      order: 0,
+      row: 4,
+      column: 5,
+      data: m,
+      calcChain: [
+        { r: 0, c: 2, id: sid, func: [true, 0, '=A1*2'] },
+        { r: 0, c: 3, id: sid, func: [true, 60, '=SUM(B1)*3'] },
+        { r: 1, c: 1, id: sid, func: [true, 1, '=A2+1'] },
+        { r: 2, c: 1, id: sid, func: [true, 16, '=A3+1'] },
+      ],
+    }
+    const ctx = createCoreContext(core, [s])
+    core.mergeCells(ctx, sid, [{ row: [0, 0], column: [0, 1] }], 'merge-horizontal')
+    assert.equal((m[0][0] as Cell | null)?.v, 20, `[${label}] merge-horizontal must move B1=20 to A1`)
+    assert.equal(m[0][2]?.v, 40, `[${label}] C1=A1*2 must recalculate to 40`)
+    assert.equal(m[0][3]?.v, 0, `[${label}] D1=SUM(B1)*3 must recalculate to 0`)
+
+    core.mergeCells(ctx, sid, [{ row: [1, 2], column: [0, 0] }], 'merge-vertical')
+    assert.equal((m[1][0] as Cell | null)?.v, 15, `[${label}] merge-vertical must move A3=15 to A2`)
+    assert.equal(m[1][1]?.v, 16, `[${label}] B2=A2+1 must recalculate to 16`)
+    assert.equal(m[2][1]?.v, 1, `[${label}] B3=A3+1 must recalculate to 1`)
+    assertFullRecalcParity(core, ctx, `${label}-merge-shift-value`)
+  }
+
+  // 4. Overwritten formula cleanup: A1=10, B1="=D1*2", C1="=B1+1", D1=5.
+  //    Merging A1:B1 removes B1 from calcChain & formulaCellInfoMap, updates C1 to 1,
+  //    and subsequent edits to D1 must NOT corrupt merged child cell B1.
+  {
+    const sid = 'merge_del_formula'
+    const m = makeMatrix(3, 5)
+    m[0][0] = makeNumCell(10)
+    m[0][1] = makeFormulaCell('=D1*2', 10)
+    m[0][2] = makeFormulaCell('=B1+1', 11)
+    m[0][3] = makeNumCell(5)
+    const s: Sheet = {
+      id: sid,
+      name: 'MergeDelFormula',
+      order: 0,
+      row: 3,
+      column: 5,
+      data: m,
+      calcChain: [
+        { r: 0, c: 1, id: sid, func: [true, 10, '=D1*2'] },
+        { r: 0, c: 2, id: sid, func: [true, 11, '=B1+1'] },
+      ],
+    }
+    const ctx = createCoreContext(core, [s])
+    core.mergeCells(ctx, sid, [{ row: [0, 0], column: [0, 1] }], 'merge-all')
+    assert.equal(m[0][0]?.v, 10)
+    assert.equal(m[0][2]?.v, 1, `[${label}] C1=B1+1 must recalculate to 1 after B1 formula is overwritten`)
+    assert.equal(
+      s.calcChain?.some((entry) => entry.r === 0 && entry.c === 1),
+      false,
+      `[${label}] overwritten formula B1 must be removed from calcChain`,
+    )
+    assert.equal(
+      ctx.formulaCache.formulaCellInfoMap?.[`r0c1i${sid}`],
+      undefined,
+      `[${label}] overwritten formula B1 must be removed from formulaCellInfoMap`,
+    )
+    // Subsequent edit to D1 must not write back into merged child cell B1
+    core.updateCell(ctx, 0, 3, undefined, '100')
+    assert.deepEqual(m[0][1], { mc: { r: 0, c: 0 } }, `[${label}] merged child B1 must remain untouched after D1 edit`)
+    assert.equal(m[0][2]?.v, 1, `[${label}] C1 must stay 1 after D1 edit`)
+    assertFullRecalcParity(core, ctx, `${label}-merge-del-formula`)
+  }
+
+  // 5. Formula migrated from non-master cell to master cell:
+  //    A1 empty, B1="=D1*2", C1="=A1+B1", D1=5 -> merge A1:B1 moves formula to A1,
+  //    cleans B1 from calcChain, registers A1 in calcChain, and subsequent edit to D1 updates A1 & C1.
+  {
+    const sid = 'merge_move_formula'
+    const m = makeMatrix(3, 5)
+    m[0][0] = null
+    m[0][1] = makeFormulaCell('=D1*2', 10)
+    m[0][2] = makeFormulaCell('=A1+B1', 10)
+    m[0][3] = makeNumCell(5)
+    const s: Sheet = {
+      id: sid,
+      name: 'MergeMoveFormula',
+      order: 0,
+      row: 3,
+      column: 5,
+      data: m,
+      calcChain: [
+        { r: 0, c: 1, id: sid, func: [true, 10, '=D1*2'] },
+        { r: 0, c: 2, id: sid, func: [true, 10, '=A1+B1'] },
+      ],
+    }
+    const ctx = createCoreContext(core, [s])
+    core.mergeCells(ctx, sid, [{ row: [0, 0], column: [0, 1] }], 'merge-all')
+    assert.equal((m[0][0] as Cell | null)?.f, '=D1*2', `[${label}] moved formula must be preserved at A1`)
+    assert.equal((m[0][0] as Cell | null)?.v, 10)
+    assert.equal(m[0][2]?.v, 10)
+    assert.equal(
+      s.calcChain?.some((entry) => entry.r === 0 && entry.c === 1),
+      false,
+      `[${label}] old formula position B1 must be removed from calcChain`,
+    )
+    assert.equal(
+      s.calcChain?.some((entry) => entry.r === 0 && entry.c === 0),
+      true,
+      `[${label}] new formula position A1 must be added to calcChain`,
+    )
+    // Subsequent edit to D1 (5 -> 20) must recalculate moved formula A1 (=40) and C1 (=40)
+    core.updateCell(ctx, 0, 3, undefined, '20')
+    assert.equal((m[0][0] as Cell | null)?.v, 40, `[${label}] moved formula A1 must recalculate on D1 edit`)
+    assert.equal(m[0][2]?.v, 40, `[${label}] downstream C1 must recalculate on D1 edit`)
+    assert.deepEqual(m[0][1], { mc: { r: 0, c: 0 } }, `[${label}] B1 must remain a merged child cell`)
+    assertFullRecalcParity(core, ctx, `${label}-merge-move-formula`)
   }
 }
 
