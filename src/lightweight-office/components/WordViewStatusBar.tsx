@@ -70,28 +70,6 @@ type FitZoomChoice = Extract<ZoomChoice, 'page-width' | 'text-width' | 'whole-pa
 const MIN_ZOOM_PERCENT = 10
 const MAX_ZOOM_PERCENT = 500
 const MAX_TEXT_WIDTH_SAMPLES = 24
-const MAX_SANITIZE_CACHE_ENTRIES = 4
-const ALTERNATE_HTML_SANITIZE_CACHE = new Map<string, string>()
-
-export function sanitizeAlternateHtml(rawHtml: string): string {
-  const cached = ALTERNATE_HTML_SANITIZE_CACHE.get(rawHtml)
-  if (cached !== undefined) {
-    ALTERNATE_HTML_SANITIZE_CACHE.delete(rawHtml)
-    ALTERNATE_HTML_SANITIZE_CACHE.set(rawHtml, cached)
-    return cached
-  }
-  const clean = DOMPurify.sanitize(rawHtml, {
-    USE_PROFILES: { html: true },
-    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'base'],
-    FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover'],
-  })
-  ALTERNATE_HTML_SANITIZE_CACHE.set(rawHtml, clean)
-  if (ALTERNATE_HTML_SANITIZE_CACHE.size > MAX_SANITIZE_CACHE_ENTRIES) {
-    const oldestKey = ALTERNATE_HTML_SANITIZE_CACHE.keys().next().value
-    if (oldestKey !== undefined) ALTERNATE_HTML_SANITIZE_CACHE.delete(oldestKey)
-  }
-  return clean
-}
 const ZOOM_SLIDER_VALUES = [
   10, 20, 30, 40, 50, 60, 70, 75, 80, 90, 100,
   110, 120, 130, 140, 150, 175, 200, 250, 350, 500,
