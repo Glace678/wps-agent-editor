@@ -19,16 +19,37 @@ const EXCEL_TOOLBAR_NESTED_POPUP_SELECTOR = [
   '.fortune-border-select-menu',
 ].join(',')
 
+const EXCEL_TOOLBAR_INTERACTIVE_SELECTOR = [
+  EXCEL_TOOLBAR_POPUP_SELECTOR,
+  '.fortune-toolbar',
+  '.fortune-toolbar-button',
+  '.fortune-toolbar-combo',
+  '.fortune-toobar-combo-container',
+].join(',')
+
 const EXCEL_BORDER_OPTION_SELECTOR = '.fortune-border-select-option'
 const EXCEL_BORDER_SUBMENU_SELECTOR = '.fortune-border-select-menu'
+const EXCEL_BORDER_SCOPE_SELECTOR = '.fortune-toolbar-combo-popup, .fortune-border-select-menu'
 const EXCEL_TOOLBAR_OPTION_SELECTOR = '.fortune-toolbar-select-option'
 const EXCEL_BORDER_SUBMENU_CLOSE_DELAY_MS = 500
 
 export const EXCEL_TOOLBAR_POPUP_EDGE_INSET = 8
 
+type TrackedStyleProperty =
+  | 'maxWidth'
+  | 'minWidth'
+  | 'width'
+  | 'translate'
+  | 'position'
+  | 'right'
+  | 'bottom'
+  | 'left'
+  | 'top'
+  | 'zIndex'
+
 function setStyleValue(
   style: CSSStyleDeclaration,
-  property: 'maxWidth' | 'minWidth' | 'width' | 'translate',
+  property: TrackedStyleProperty,
   value: string,
 ) {
   if (style[property] !== value) style[property] = value
@@ -41,10 +62,14 @@ function readFiniteNumber(value: string | undefined): number | null {
 }
 
 function isVisiblePopup(popup: HTMLElement): boolean {
+  if (popup.style.display === 'none' || popup.style.visibility === 'hidden') {
+    return false
+  }
+  if (popup.getClientRects().length === 0) {
+    return false
+  }
   const style = getComputedStyle(popup)
-  return style.display !== 'none'
-    && style.visibility !== 'hidden'
-    && popup.getClientRects().length > 0
+  return style.display !== 'none' && style.visibility !== 'hidden'
 }
 
 function getBorderOptionFromEventTarget(target: EventTarget | null): HTMLElement | null {
@@ -91,6 +116,7 @@ function placeNestedPopup(
   _shell: HTMLElement,
   popup: HTMLElement,
   shellRect: DOMRect,
+  availableWidth: number,
 ): boolean {
   if (!popup.matches(EXCEL_TOOLBAR_NESTED_POPUP_SELECTOR)) return false
 
@@ -102,63 +128,148 @@ function placeNestedPopup(
     ) ?? popup.parentElement
   if (!(trigger instanceof HTMLElement)) return false
 
-  const initialPopupRect = popup.getBoundingClientRect()
-  const initialTriggerRect = trigger.getBoundingClientRect()
-  if (isBorderSubmenu) {
-    popup.dataset.excelPopupAnchorSide = 'left'
-    popup.dataset.excelPopupAnchorTopOffset = '0'
-  } else if (!popup.dataset.excelPopupAnchorSide) {
-    popup.dataset.excelPopupAnchorSide = initialPopupRect.left < initialTriggerRect.left
-      ? 'left'
-      : 'right'
-  }
-  if (!isBorderSubmenu && !popup.dataset.excelPopupAnchorTopOffset) {
-    popup.dataset.excelPopupAnchorTopOffset = String(
-      initialPopupRect.top - initialTriggerRect.top,
-    )
-  }
-
-  setStyleValue(popup.style, 'translate', '')
-  if (popup.style.position !== 'fixed') popup.style.position = 'fixed'
-  if (popup.style.right !== 'auto') popup.style.right = 'auto'
-  if (popup.style.bottom !== 'auto') popup.style.bottom = 'auto'
-  if (!popup.style.left) popup.style.left = '0px'
-  if (!popup.style.top) popup.style.top = '0px'
-
+  // Read Phase: gather all layout metrics before mutating any inline style.
   const popupRect = popup.getBoundingClientRect()
+  const triggerRect = trigger.getBoundingClientRect()
+  const scrollWidth = popup.scrollWidth
+  const alreadyEscaped = popup.dataset.excelPopupEscapedClip === 'true'
+  const currentLeft = alreadyEscaped ? (readFiniteNumber(popup.style.left) ?? 0) : 0
+  const currentTop = alreadyEscaped ? (readFiniteNumber(popup.style.top) ?? 0) : 0
+
+  const anchorSide = isBorderSubmenu
+    ? 'left'
+    : popup.dataset.excelPopupAnchorSide
+      || (popupRect.left < triggerRect.left ? 'left' : 'right')
+  const anchorTopOffset = isBorderSubmenu
+    ? '0'
+    : popup.dataset.excelPopupAnchorTopOffset
+      || String(popupRect.top - triggerRect.top)
+
   // Cap the (possibly wide) flyout to the available shell width so nested menus
   // cannot overflow the editor viewport; allow internal scrolling beyond that.
-  const maxPopupWidth = Math.max(
-    1,
-    Math.floor(shellRect.width - EXCEL_TOOLBAR_POPUP_EDGE_INSET * 2),
-  )
-  const popupWidth = Math.min(Math.max(popupRect.width, popup.scrollWidth), maxPopupWidth)
-  const triggerRect = trigger.getBoundingClientRect()
+  const maxPopupWidth = availableWidth
+  const popupWidth = Math.min(Math.max(popupRect.width, scrollWidth), maxPopupWidth)
   const leftBoundary = shellRect.left + EXCEL_TOOLBAR_POPUP_EDGE_INSET
   const rightBoundary = shellRect.right - EXCEL_TOOLBAR_POPUP_EDGE_INSET
   const topBoundary = shellRect.top + EXCEL_TOOLBAR_POPUP_EDGE_INSET
   const bottomBoundary = shellRect.bottom - EXCEL_TOOLBAR_POPUP_EDGE_INSET
-  const naturalLeft = popup.dataset.excelPopupAnchorSide === 'left'
+  const naturalLeft = anchorSide === 'left'
     ? triggerRect.left - popupWidth
     : triggerRect.right
   const rightmostLeft = Math.max(leftBoundary, rightBoundary - popupWidth)
   const targetLeft = Math.min(Math.max(naturalLeft, leftBoundary), rightmostLeft)
-  const topOffset = readFiniteNumber(popup.dataset.excelPopupAnchorTopOffset) ?? 0
+  const topOffset = readFiniteNumber(anchorTopOffset) ?? 0
   const naturalTop = triggerRect.top + topOffset
   const bottommostTop = Math.max(topBoundary, bottomBoundary - popupRect.height)
   const targetTop = Math.min(Math.max(naturalTop, topBoundary), bottommostTop)
-  const currentLeft = readFiniteNumber(popup.style.left) ?? 0
-  const currentTop = readFiniteNumber(popup.style.top) ?? 0
-  const nextLeft = Math.round((currentLeft + targetLeft - popupRect.left) * 100) / 100
-  const nextTop = Math.round((currentTop + targetTop - popupRect.top) * 100) / 100
+  const nextLeft = alreadyEscaped
+    ? Math.round((currentLeft + targetLeft - popupRect.left) * 100) / 100
+    : Math.round(targetLeft * 100) / 100
+  const nextTop = alreadyEscaped
+    ? Math.round((currentTop + targetTop - popupRect.top) * 100) / 100
+    : Math.round(targetTop * 100) / 100
 
+  // Write Phase: apply all dataset and inline style updates together.
+  if (popup.dataset.excelPopupBoundary !== 'true') popup.dataset.excelPopupBoundary = 'true'
+  const availableWidthCss = `${availableWidth}px`
+  if (popup.style.getPropertyValue('--excel-popup-available-width') !== availableWidthCss) {
+    popup.style.setProperty('--excel-popup-available-width', availableWidthCss)
+  }
+  if (popup.dataset.excelPopupAnchorSide !== anchorSide) {
+    popup.dataset.excelPopupAnchorSide = anchorSide
+  }
+  if (popup.dataset.excelPopupAnchorTopOffset !== anchorTopOffset) {
+    popup.dataset.excelPopupAnchorTopOffset = anchorTopOffset
+  }
+  setStyleValue(popup.style, 'maxWidth', `${maxPopupWidth}px`)
+  setStyleValue(popup.style, 'translate', '')
+  setStyleValue(popup.style, 'position', 'fixed')
+  setStyleValue(popup.style, 'right', 'auto')
+  setStyleValue(popup.style, 'bottom', 'auto')
   setStyleValue(popup.style, 'width', `${popupWidth}px`)
-  if (popup.style.left !== `${nextLeft}px`) popup.style.left = `${nextLeft}px`
-  if (popup.style.top !== `${nextTop}px`) popup.style.top = `${nextTop}px`
-  popup.dataset.excelPopupShiftX = '0'
-  popup.dataset.excelPopupEscapedClip = 'true'
-  if (isBorderSubmenu) popup.style.zIndex = '10001'
+  setStyleValue(popup.style, 'left', `${nextLeft}px`)
+  setStyleValue(popup.style, 'top', `${nextTop}px`)
+  if (popup.dataset.excelPopupShiftX !== '0') popup.dataset.excelPopupShiftX = '0'
+  if (popup.dataset.excelPopupEscapedClip !== 'true') popup.dataset.excelPopupEscapedClip = 'true'
+  if (isBorderSubmenu) setStyleValue(popup.style, 'zIndex', '10001')
   return true
+}
+
+function fitVisiblePopupToShell(
+  shell: HTMLElement,
+  popup: HTMLElement,
+  shellRect: DOMRect,
+): void {
+  const availableWidth = Math.max(
+    1,
+    Math.floor(shellRect.width - EXCEL_TOOLBAR_POPUP_EDGE_INSET * 2),
+  )
+
+  if (placeNestedPopup(shell, popup, shellRect, availableWidth)) return
+
+  // Read Phase: measure popup geometry and natural maxWidth before any style writes.
+  const preferredWidth = readFiniteNumber(popup.dataset.excelPopupPreferredWidth)
+  let naturalMaxWidthStr = popup.dataset.excelPopupNaturalMaxWidth
+  if (preferredWidth === null && !naturalMaxWidthStr) {
+    const computedMaxWidth = getComputedStyle(popup).maxWidth
+    const parsedNaturalMaxWidth = computedMaxWidth === 'none'
+      ? null
+      : readFiniteNumber(computedMaxWidth)
+    naturalMaxWidthStr = parsedNaturalMaxWidth === null ? 'none' : String(parsedNaturalMaxWidth)
+  }
+
+  const previousShift = readFiniteNumber(popup.dataset.excelPopupShiftX) ?? 0
+  const popupRect = popup.getBoundingClientRect()
+
+  const width = preferredWidth !== null
+    ? Math.min(preferredWidth, availableWidth)
+    : null
+  const naturalMaxWidth = preferredWidth === null
+    ? readFiniteNumber(naturalMaxWidthStr)
+    : null
+  const maxWidth = preferredWidth === null
+    ? (naturalMaxWidth === null ? availableWidth : Math.min(naturalMaxWidth, availableWidth))
+    : null
+  const effectiveWidth = width !== null
+    ? width
+    : Math.min(popupRect.width, maxWidth!)
+
+  const naturalLeft = popupRect.left - previousShift
+  const leftBoundary = shellRect.left + EXCEL_TOOLBAR_POPUP_EDGE_INSET
+  const rightBoundary = shellRect.right - EXCEL_TOOLBAR_POPUP_EDGE_INSET
+  const rightmostLeft = Math.max(leftBoundary, rightBoundary - effectiveWidth)
+  const desiredLeft = Math.min(Math.max(naturalLeft, leftBoundary), rightmostLeft)
+  const nextShift = Math.round((desiredLeft - naturalLeft) * 100) / 100
+  const translate = Math.abs(nextShift) < 0.01 ? '' : `${nextShift}px 0px`
+
+  // Write Phase: commit all dataset and style mutations without triggering reflow reads.
+  if (popup.dataset.excelPopupBoundary !== 'true') popup.dataset.excelPopupBoundary = 'true'
+  const availableWidthCss = `${availableWidth}px`
+  if (popup.style.getPropertyValue('--excel-popup-available-width') !== availableWidthCss) {
+    popup.style.setProperty('--excel-popup-available-width', availableWidthCss)
+  }
+
+  if (width !== null) {
+    const widthCss = `${width}px`
+    setStyleValue(popup.style, 'minWidth', widthCss)
+    setStyleValue(popup.style, 'width', widthCss)
+    setStyleValue(popup.style, 'maxWidth', widthCss)
+    const widthStr = String(width)
+    if (popup.dataset.excelPickerContentWidth !== widthStr) {
+      popup.dataset.excelPickerContentWidth = widthStr
+    }
+  } else {
+    if (popup.dataset.excelPopupNaturalMaxWidth !== naturalMaxWidthStr) {
+      popup.dataset.excelPopupNaturalMaxWidth = naturalMaxWidthStr!
+    }
+    setStyleValue(popup.style, 'maxWidth', `${maxWidth!}px`)
+  }
+
+  setStyleValue(popup.style, 'translate', translate)
+  const nextShiftStr = String(nextShift)
+  if (popup.dataset.excelPopupShiftX !== nextShiftStr) {
+    popup.dataset.excelPopupShiftX = nextShiftStr
+  }
 }
 
 /**
@@ -166,60 +277,14 @@ function placeNestedPopup(
  * Fortune normally compares combo popups with window.innerWidth, which ignores
  * the space occupied by the resizable Agent sidebar.
  */
-export function fitExcelToolbarPopupToShell(shell: HTMLElement, popup: HTMLElement): void {
+export function fitExcelToolbarPopupToShell(
+  shell: HTMLElement,
+  popup: HTMLElement,
+  premeasuredShellRect?: DOMRect,
+): void {
   if (!shell.contains(popup) || !isVisiblePopup(popup)) return
-
-  const shellRect = shell.getBoundingClientRect()
-  const availableWidth = Math.max(
-    1,
-    Math.floor(shellRect.width - EXCEL_TOOLBAR_POPUP_EDGE_INSET * 2),
-  )
-
-  popup.dataset.excelPopupBoundary = 'true'
-  const availableWidthCss = `${availableWidth}px`
-  if (popup.style.getPropertyValue('--excel-popup-available-width') !== availableWidthCss) {
-    popup.style.setProperty('--excel-popup-available-width', availableWidthCss)
-  }
-
-  const preferredWidth = readFiniteNumber(popup.dataset.excelPopupPreferredWidth)
-  if (preferredWidth !== null) {
-    const width = Math.min(preferredWidth, availableWidth)
-    const widthCss = `${width}px`
-    setStyleValue(popup.style, 'minWidth', widthCss)
-    setStyleValue(popup.style, 'width', widthCss)
-    setStyleValue(popup.style, 'maxWidth', widthCss)
-    popup.dataset.excelPickerContentWidth = String(width)
-  } else {
-    if (!popup.dataset.excelPopupNaturalMaxWidth) {
-      const computedMaxWidth = getComputedStyle(popup).maxWidth
-      const naturalMaxWidth = computedMaxWidth === 'none'
-        ? null
-        : readFiniteNumber(computedMaxWidth)
-      popup.dataset.excelPopupNaturalMaxWidth = naturalMaxWidth === null
-        ? 'none'
-        : String(naturalMaxWidth)
-    }
-    const naturalMaxWidth = readFiniteNumber(popup.dataset.excelPopupNaturalMaxWidth)
-    const maxWidth = naturalMaxWidth === null
-      ? availableWidth
-      : Math.min(naturalMaxWidth, availableWidth)
-    setStyleValue(popup.style, 'maxWidth', `${maxWidth}px`)
-  }
-
-  if (placeNestedPopup(shell, popup, shellRect)) return
-
-  const previousShift = readFiniteNumber(popup.dataset.excelPopupShiftX) ?? 0
-  const popupRect = popup.getBoundingClientRect()
-  const naturalLeft = popupRect.left - previousShift
-  const leftBoundary = shellRect.left + EXCEL_TOOLBAR_POPUP_EDGE_INSET
-  const rightBoundary = shellRect.right - EXCEL_TOOLBAR_POPUP_EDGE_INSET
-  const rightmostLeft = Math.max(leftBoundary, rightBoundary - popupRect.width)
-  const desiredLeft = Math.min(Math.max(naturalLeft, leftBoundary), rightmostLeft)
-  const nextShift = Math.round((desiredLeft - naturalLeft) * 100) / 100
-  const translate = Math.abs(nextShift) < 0.01 ? '' : `${nextShift}px 0px`
-
-  setStyleValue(popup.style, 'translate', translate)
-  popup.dataset.excelPopupShiftX = String(nextShift)
+  const shellRect = premeasuredShellRect ?? shell.getBoundingClientRect()
+  fitVisiblePopupToShell(shell, popup, shellRect)
 }
 
 /**
@@ -228,6 +293,8 @@ export function fitExcelToolbarPopupToShell(shell: HTMLElement, popup: HTMLEleme
  */
 export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void {
   let frame: number | null = null
+  let pendingFullScan = false
+  const pendingTargets = new Set<HTMLElement>()
   const borderSubmenuCloseTimers = new Map<HTMLElement, number>()
   let pointerX = Number.NaN
   let pointerY = Number.NaN
@@ -274,16 +341,42 @@ export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void 
 
   const fitOpenPopups = () => {
     frame = null
+    const fullScan = pendingFullScan
+    const targets = fullScan
+      ? Array.from(shell.querySelectorAll<HTMLElement>(EXCEL_TOOLBAR_POPUP_SELECTOR))
+      : Array.from(pendingTargets)
+    pendingFullScan = false
+    pendingTargets.clear()
+
     for (const popup of touchedPopups.keys()) {
       if (!popup.isConnected) touchedPopups.delete(popup)
     }
-    shell.querySelectorAll<HTMLElement>(EXCEL_TOOLBAR_POPUP_SELECTOR).forEach((popup) => {
+
+    let shellRect: DOMRect | null = null
+    let didMutate = false
+    for (const popup of targets) {
+      if (!shell.contains(popup) || !isVisiblePopup(popup)) continue
+      if (shellRect === null) {
+        shellRect = shell.getBoundingClientRect()
+      }
       trackPopup(popup)
-      fitExcelToolbarPopupToShell(shell, popup)
-    })
+      fitVisiblePopupToShell(shell, popup, shellRect)
+      didMutate = true
+    }
+
+    if (didMutate) {
+      // Discard MutationObserver records produced by our own style/dataset writes.
+      popupObserver.takeRecords()
+    }
   }
 
-  const scheduleFit = () => {
+  const scheduleFit = (hint?: HTMLElement | null) => {
+    if (hint instanceof HTMLElement) {
+      if (!pendingFullScan) pendingTargets.add(hint)
+    } else {
+      pendingFullScan = true
+      pendingTargets.clear()
+    }
     if (frame !== null) return
     frame = requestAnimationFrame(fitOpenPopups)
   }
@@ -383,7 +476,13 @@ export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void 
   // Fortune queries below event.target, which is commonly the inner label,
   // preview, or chevron. Delegate from the shell so the entire row works.
   const handleBorderSubmenuOpen = (event: MouseEvent) => {
-    if (event.target instanceof Element && event.target.closest(EXCEL_BORDER_SUBMENU_SELECTOR)) {
+    if (
+      !(event.target instanceof Element)
+      || !event.target.closest(EXCEL_BORDER_SCOPE_SELECTOR)
+    ) {
+      return
+    }
+    if (event.target.closest(EXCEL_BORDER_SUBMENU_SELECTOR)) {
       const submenu = event.target.closest<HTMLElement>(EXCEL_BORDER_SUBMENU_SELECTOR)
       const option = submenu?.parentElement?.closest<HTMLElement>(EXCEL_BORDER_OPTION_SELECTOR)
       if (option) {
@@ -403,18 +502,21 @@ export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void 
       cancelBorderSubmenuClose(activeBorderOption)
       return
     }
-    if (option && shell.contains(option) && openBorderSubmenu(option)) {
-      activeBorderOption = option
-      if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
-        previousPointerX = Number.isFinite(pointerX) ? pointerX : event.clientX
-        pointerX = event.clientX
-        pointerY = event.clientY
+    if (option && shell.contains(option)) {
+      const openedSubmenu = openBorderSubmenu(option)
+      if (openedSubmenu) {
+        activeBorderOption = option
+        if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
+          previousPointerX = Number.isFinite(pointerX) ? pointerX : event.clientX
+          pointerX = event.clientX
+          pointerY = event.clientY
+        }
+        cancelBorderSubmenuClose(option)
+        closeBorderSubmenus(option)
+        syncBorderPointerTracking()
+        scheduleFit(openedSubmenu)
+        return
       }
-      cancelBorderSubmenuClose(option)
-      closeBorderSubmenus(option)
-      syncBorderPointerTracking()
-      scheduleFit()
-      return
     }
 
     // A regular border command (for example, diagonal border) is an explicit
@@ -437,7 +539,7 @@ export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void 
   // Fortune treats the fixed-position flyout as outside its trigger row and
   // hides both border submenus while the pointer crosses the gap to the flyout.
   const handleBorderSubmenuMouseOut = (event: MouseEvent) => {
-    if (!(event.target instanceof Element)) return
+    if (!activeBorderOption || !(event.target instanceof Element)) return
     const option = event.target.closest<HTMLElement>(EXCEL_BORDER_OPTION_SELECTOR)
     if (!option || !shell.contains(option)) return
     const activeOption = activeBorderOption
@@ -487,17 +589,36 @@ export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void 
     }
   }
 
-  const isPopupMutationTarget = (node: Node): boolean => (
-    node instanceof Element
-    && (
-      node.matches(EXCEL_TOOLBAR_MUTATION_SELECTOR)
-      || Boolean(node.closest(EXCEL_TOOLBAR_POPUP_SELECTOR))
-    )
-  )
+  const handleScopedClick = (event: MouseEvent) => {
+    if (event.target instanceof Element && event.target.closest(EXCEL_TOOLBAR_INTERACTIVE_SELECTOR)) {
+      scheduleFit(null)
+    }
+  }
 
-  const hasRelevantPopupMutation = (records: MutationRecord[]): boolean => {
+  const handleScopedPointerOver = (event: PointerEvent) => {
+    if (!(event.target instanceof Element)) return
+    const control = event.target.closest<HTMLElement>(EXCEL_TOOLBAR_INTERACTIVE_SELECTOR)
+    if (!control) return
+
+    const tooltip = control.querySelector<HTMLElement>(':scope > .fortune-tooltip')
+    if (tooltip) {
+      scheduleFit(tooltip)
+    }
+    if (control.matches(EXCEL_TOOLBAR_POPUP_SELECTOR)) {
+      scheduleFit(control)
+      control
+        .querySelectorAll<HTMLElement>(EXCEL_TOOLBAR_NESTED_POPUP_SELECTOR)
+        .forEach((nested) => scheduleFit(nested))
+    }
+  }
+
+  const handleWindowResize = () => {
+    scheduleFit(null)
+  }
+
+  const collectMutatedPopups = (records: MutationRecord[]): Set<HTMLElement> | null => {
+    const popups = new Set<HTMLElement>()
     for (const record of records) {
-      if (isPopupMutationTarget(record.target)) return true
       if (record.type === 'childList') {
         for (const added of record.addedNodes) {
           if (
@@ -507,12 +628,22 @@ export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void 
               || Boolean(added.querySelector(EXCEL_TOOLBAR_POPUP_SELECTOR))
             )
           ) {
-            return true
+            return null
           }
         }
       }
+      if (record.target instanceof Element) {
+        const popup = record.target.closest<HTMLElement>(EXCEL_TOOLBAR_POPUP_SELECTOR)
+        if (popup) {
+          popups.add(popup)
+          continue
+        }
+        if (record.target.matches(EXCEL_TOOLBAR_MUTATION_SELECTOR)) {
+          return null
+        }
+      }
     }
-    return false
+    return popups
   }
 
   const popupObserver = new MutationObserver((records) => {
@@ -524,8 +655,11 @@ export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void 
         cancelBorderSubmenuClose(staleOption)
       }
     }
-    if (hasRelevantPopupMutation(records)) {
-      scheduleFit()
+    const affected = collectMutatedPopups(records)
+    if (affected === null) {
+      scheduleFit(null)
+    } else if (affected.size > 0) {
+      affected.forEach((popup) => scheduleFit(popup))
     }
   })
   popupObserver.observe(shell, {
@@ -535,26 +669,29 @@ export function attachExcelToolbarPopupBoundary(shell: HTMLElement): () => void 
     attributeFilter: ['class', 'style'],
   })
 
-  const shellResizeObserver = new ResizeObserver(scheduleFit)
+  const shellResizeObserver = new ResizeObserver(handleWindowResize)
   shellResizeObserver.observe(shell)
-  shell.addEventListener('click', scheduleFit, true)
+  shell.addEventListener('click', handleScopedClick, true)
   shell.addEventListener('click', handleBorderSubmenuOpen, true)
-  window.addEventListener('mouseover', handleBorderSubmenuOpen, true)
-  window.addEventListener('mouseout', handleBorderSubmenuMouseOut, true)
-  shell.addEventListener('pointerover', scheduleFit, true)
-  window.addEventListener('resize', scheduleFit)
-  scheduleFit()
+  shell.addEventListener('mouseover', handleBorderSubmenuOpen, true)
+  shell.addEventListener('mouseout', handleBorderSubmenuMouseOut, true)
+  shell.addEventListener('pointerover', handleScopedPointerOver, true)
+  window.addEventListener('resize', handleWindowResize)
+  scheduleFit(null)
 
   return () => {
     popupObserver.disconnect()
     shellResizeObserver.disconnect()
-    shell.removeEventListener('click', scheduleFit, true)
+    shell.removeEventListener('click', handleScopedClick, true)
     shell.removeEventListener('click', handleBorderSubmenuOpen, true)
-    window.removeEventListener('mouseover', handleBorderSubmenuOpen, true)
-    window.removeEventListener('mouseout', handleBorderSubmenuMouseOut, true)
-    shell.removeEventListener('pointerover', scheduleFit, true)
-    window.removeEventListener('resize', scheduleFit)
+    shell.removeEventListener('mouseover', handleBorderSubmenuOpen, true)
+    shell.removeEventListener('mouseout', handleBorderSubmenuMouseOut, true)
+    shell.removeEventListener('pointerover', handleScopedPointerOver, true)
+    window.removeEventListener('resize', handleWindowResize)
     if (frame !== null) cancelAnimationFrame(frame)
+    frame = null
+    pendingFullScan = false
+    pendingTargets.clear()
     activeBorderOption = null
     cancelBorderSubmenuClose()
     syncBorderPointerTracking()
