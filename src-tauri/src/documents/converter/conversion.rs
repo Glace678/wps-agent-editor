@@ -234,26 +234,6 @@ async fn convert_with_backend(
                     )
                 })?
         }
-        #[cfg(target_os = "macos")]
-        ConverterBackend::MacPowerPoint { osascript } => {
-            let args = vec![
-                OsString::from("-e"),
-                OsString::from(MAC_POWERPOINT_SCRIPT),
-                runtime_source.as_os_str().to_owned(),
-                destination.as_os_str().to_owned(),
-            ];
-            run_process(osascript, &args, timeout, Some(&destination))
-                .await
-                .map_err(|error| {
-                    attempt_error(
-                        backend.id(),
-                        "conversion-start-failed",
-                        &error.to_string(),
-                        None,
-                        None,
-                    )
-                })?
-        }
     };
 
     if result.timed_out {
@@ -347,13 +327,7 @@ pub(super) fn dependency_missing_error(
 ) -> AppError {
     #[cfg(windows)]
     let platform_dependencies = &["wps-office", "microsoft-office"][..];
-    #[cfg(target_os = "macos")]
-    let platform_dependencies = if target.kind == DocumentKind::Presentation {
-        &["microsoft-powerpoint"][..]
-    } else {
-        &[]
-    };
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(windows))]
     let platform_dependencies = &[][..];
     let dependencies = std::iter::once("libreoffice")
         .chain(platform_dependencies.iter().copied())

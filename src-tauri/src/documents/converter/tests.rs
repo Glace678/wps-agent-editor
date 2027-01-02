@@ -1587,3 +1587,43 @@ function New-Object {
     assert!(ok_dest.exists(), "accept-enum mode should write output");
     assert!(ok_quit.exists(), "accept-enum mode should call Quit");
 }
+
+#[cfg(not(windows))]
+#[test]
+fn non_windows_presentation_dependency_error_requires_libreoffice_only() {
+    let error = dependency_missing_error("ppt", PPTX_TARGET);
+    assert_eq!(error.code, codes::DEPENDENCY_MISSING);
+    let details = error.details.expect("dependency details");
+    let accepted = details["acceptedDependencies"]
+        .as_array()
+        .expect("acceptedDependencies array");
+    assert_eq!(
+        accepted,
+        &[json!("libreoffice")],
+        "non-Windows platforms (including macOS) must require headless LibreOffice instead of microsoft-powerpoint"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_presentation_backend_discovery_never_registers_microsoft_powerpoint() {
+    let backends = discover_backends_uncached(DocumentKind::Presentation);
+    assert!(
+        backends
+            .iter()
+            .all(|backend| backend.id() != "microsoft-powerpoint"),
+        "macOS presentation conversion must not auto-register Microsoft PowerPoint AppleScript backend"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_office_converter_probe_does_not_report_microsoft_powerpoint() {
+    let statuses = probe_office_converters().await;
+    assert!(
+        statuses
+            .iter()
+            .all(|status| status.id != "microsoft-powerpoint"),
+        "macOS converter probe must not report Microsoft PowerPoint as an available converter"
+    );
+}
