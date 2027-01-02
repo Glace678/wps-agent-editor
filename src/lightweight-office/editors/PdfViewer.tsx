@@ -3846,8 +3846,11 @@ export function PdfViewer({
       && previous
       && pages.length > 0
       && previous.displayWidth > 0
-      && previous.displayWidth !== displayWidth
-      && previous.rotation === rotation
+      && (
+        previous.displayWidth !== displayWidth
+        || previous.layout !== layout
+        || previous.rotation !== rotation
+      )
       && previous.pages === pages
     ) {
       const scrollTopBefore = snapshot.clientHeight > 0 ? snapshot.scrollTop : element.scrollTop
