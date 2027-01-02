@@ -10,6 +10,7 @@ import type {
   PdfDocumentBridgeAdapter,
 } from '@/types/document'
 import { formatA1Ref, parseA1Ref } from './excel-document-ops'
+import { buildNormalizedMapping } from './word-document-ops'
 import {
   applyExcelWritesToOverlay,
   applyTextRanges,
@@ -26,6 +27,7 @@ import {
   type PdfBatchStepRecord,
   type VirtualExcelSheetOverlay,
   type VirtualPdfDocument,
+  type VirtualWordBlock,
   type VirtualWordBlocks,
 } from './virtual-batch-state'
 
@@ -300,6 +302,130 @@ function previewExcelCommand(
   }
 }
 
+interface WordPreviewMatchCandidate {
+  block?: VirtualWordBlock
+  text: string
+  charStart: number
+  charEnd: number
+}
+
+function normalizeWordSearchNeedle(raw: string): string {
+  return buildNormalizedMapping(raw).normalized
+}
+
+function findWordOccurrencesInText(
+  text: string,
+  search: string,
+  mode: 'exact' | 'normalized',
+  block?: VirtualWordBlock,
+): WordPreviewMatchCandidate[] {
+  const results: WordPreviewMatchCandidate[] = []
+  if (!text || !search) return results
+
+  if (mode === 'exact') {
+    let idx = 0
+    while (idx <= text.length - search.length) {
+      const found = text.indexOf(search, idx)
+      if (found < 0) break
+      results.push({
+        block,
+        text,
+        charStart: found,
+        charEnd: found + search.length,
+      })
+      idx = found + Math.max(1, search.length)
+    }
+    return results
+  }
+
+  const normNeedle = normalizeWordSearchNeedle(search)
+  if (!normNeedle) return results
+  const map = buildNormalizedMapping(text)
+  let idx = 0
+  while (idx <= map.normalized.length - normNeedle.length) {
+    const found = map.normalized.indexOf(normNeedle, idx)
+    if (found < 0) break
+    const rawStart = map.rawStarts[found]
+    const rawEnd = map.rawEnds[found + normNeedle.length - 1]
+    if (rawStart !== undefined && rawEnd !== undefined && rawEnd >= rawStart) {
+      results.push({
+        block,
+        text,
+        charStart: rawStart,
+        charEnd: rawEnd,
+      })
+    }
+    idx = found + Math.max(1, normNeedle.length)
+  }
+  return results
+}
+
+function collectWordPreviewCandidates(
+  blocks: readonly VirtualWordBlock[],
+  search: string,
+  blockFilter?: number,
+): WordPreviewMatchCandidate[] {
+  const targetBlocks = blockFilter !== undefined
+    ? blocks.filter((b) => b.blockIndex === blockFilter)
+    : blocks
+
+  const searchInMode = (mode: 'exact' | 'normalized'): WordPreviewMatchCandidate[] => {
+    const out: WordPreviewMatchCandidate[] = []
+    for (const block of targetBlocks) {
+      out.push(...findWordOccurrencesInText(block.text, search, mode, block))
+    }
+    return out
+  }
+
+  const exact = searchInMode('exact')
+  if (exact.length > 0) return exact
+  return searchInMode('normalized')
+}
+
+function filterWordPreviewCandidatesByAnchors(
+  candidates: readonly WordPreviewMatchCandidate[],
+  before?: string,
+  after?: string,
+): WordPreviewMatchCandidate[] {
+  if (!before && !after) return [...candidates]
+  const normBefore = before ? normalizeWordSearchNeedle(before) : ''
+  const normAfter = after ? normalizeWordSearchNeedle(after) : ''
+  return candidates.filter((c) => {
+    if (before) {
+      const left = c.text.slice(Math.max(0, c.charStart - before.length - 48), c.charStart)
+      if (!left.includes(before) && !normalizeWordSearchNeedle(left).includes(normBefore)) return false
+    }
+    if (after) {
+      const right = c.text.slice(c.charEnd, Math.min(c.text.length, c.charEnd + after.length + 48))
+      if (!right.includes(after) && !normalizeWordSearchNeedle(right).includes(normAfter)) return false
+    }
+    return true
+  })
+}
+
+function selectWordPreviewCandidates(
+  anchored: readonly WordPreviewMatchCandidate[],
+  command: AgentEditCommand,
+): { ok: true; selected: WordPreviewMatchCandidate[] } | { ok: false; error: string } {
+  if (anchored.length === 0) {
+    return { ok: false, error: 'MATCH_NOT_FOUND' }
+  }
+  if (command.all) {
+    return { ok: true, selected: [...anchored] }
+  }
+  if (typeof command.occurrence === 'number' && Number.isFinite(command.occurrence)) {
+    const occ = Math.floor(command.occurrence)
+    if (occ < 1 || occ > anchored.length) {
+      return { ok: false, error: 'OCCURRENCE_OUT_OF_RANGE' }
+    }
+    return { ok: true, selected: [anchored[occ - 1]!] }
+  }
+  if (anchored.length > 1) {
+    return { ok: false, error: 'AMBIGUOUS_MATCH' }
+  }
+  return { ok: true, selected: [anchored[0]!] }
+}
+
 function previewWordCommand(
   snapshot: DocumentPreviewSnapshot,
   command: AgentEditCommand,
@@ -328,19 +454,48 @@ function previewWordCommand(
     const blockFilter = typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)
       ? Math.floor(command.blockIndex)
       : undefined
-    const matchingBlocks = blocks.filter((b) => {
-      if (blockFilter !== undefined && b.blockIndex !== blockFilter) return false
-      return b.text.includes(search)
-    })
-    if (matchingBlocks.length > 0) {
-      const selected = command.all ? matchingBlocks : [matchingBlocks[Math.max(0, (command.occurrence ?? 1) - 1)] ?? matchingBlocks[0]!]
-      const hunks: DocumentDiffHunk[] = selected.slice(0, MAX_BATCH_HUNKS).map((block) => {
-        const idx = block.text.indexOf(search)
-        const afterText = command.all
-          ? block.text.split(search).join(replace)
-          : block.text.replace(search, () => replace)
+
+    if (currentState.hasStructuredBlocks || blocks.length > 0) {
+      const rawCandidates = collectWordPreviewCandidates(blocks, search, blockFilter)
+      const anchored = filterWordPreviewCandidatesByAnchors(rawCandidates, command.before, command.after)
+      const selection = selectWordPreviewCandidates(anchored, command)
+      if (!selection.ok) {
+        return {
+          ...base,
+          canApply: false,
+          locationLabel: '',
+          summary: selection.error,
+          hunks: [],
+          error: selection.error,
+        }
+      }
+
+      const groupedByBlock = new Map<number, { block: VirtualWordBlock; matches: WordPreviewMatchCandidate[] }>()
+      for (const match of selection.selected) {
+        const block = match.block
+        if (!block) continue
+        const existing = groupedByBlock.get(block.blockIndex)
+        if (existing) {
+          existing.matches.push(match)
+        } else {
+          groupedByBlock.set(block.blockIndex, { block, matches: [match] })
+        }
+      }
+
+      const updatedTextByBlockIndex = new Map<number, string>()
+      const hunks: DocumentDiffHunk[] = []
+      for (const { block, matches } of groupedByBlock.values()) {
+        const orderedMatches = [...matches].sort((a, b) => a.charStart - b.charStart)
+        const afterText = applyTextRanges(
+          block.text,
+          orderedMatches.map((m) => ({ start: m.charStart, end: m.charEnd })),
+          replace,
+        )
+        updatedTextByBlockIndex.set(block.blockIndex, afterText)
+        if (hunks.length >= MAX_BATCH_HUNKS) continue
+        const firstMatch = orderedMatches[0]!
         const offset = typeof block.contentFrom === 'number'
-          ? (idx >= 0 ? block.contentFrom + idx : block.contentFrom)
+          ? block.contentFrom + firstMatch.charStart
           : undefined
         const target: DocumentLocateTarget = {
           filePath: snapshot.filePath ?? undefined,
@@ -359,16 +514,26 @@ function previewWordCommand(
           ...(offset !== undefined ? { position: { offset } } : {}),
           searchText: search,
         }
-        return {
+        hunks.push({
           label: `Block #${block.blockIndex}`,
           before: clipSnippet(block.text),
           after: clipSnippet(afterText),
           target,
-        }
-      })
-      if (virtualWord) {
-        virtualWord.value = step.nextState
+        })
       }
+
+      if (virtualWord) {
+        const nextBlocks = blocks.map((b) => {
+          const updated = updatedTextByBlockIndex.get(b.blockIndex)
+          return updated !== undefined ? { ...b, text: updated } : b
+        })
+        virtualWord.value = {
+          blocks: nextBlocks,
+          fallbackText: nextBlocks.map((b) => b.text).join('\n'),
+          hasStructuredBlocks: currentState.hasStructuredBlocks,
+        }
+      }
+
       return {
         ...base,
         canApply: true,
@@ -378,19 +543,56 @@ function previewWordCommand(
         target: hunks[0]?.target,
       }
     }
+
+    if (blockFilter !== undefined) {
+      return {
+        ...base,
+        canApply: false,
+        locationLabel: '',
+        summary: 'MATCH_NOT_FOUND',
+        hunks: [],
+        error: 'MATCH_NOT_FOUND',
+      }
+    }
+
+    const fallbackExact = findWordOccurrencesInText(fallbackText, search, 'exact')
+    const fallbackRaw = fallbackExact.length > 0
+      ? fallbackExact
+      : findWordOccurrencesInText(fallbackText, search, 'normalized')
+    const fallbackAnchored = filterWordPreviewCandidatesByAnchors(fallbackRaw, command.before, command.after)
+    const fallbackSelection = selectWordPreviewCandidates(fallbackAnchored, command)
+    if (!fallbackSelection.ok) {
+      return {
+        ...base,
+        canApply: false,
+        locationLabel: '',
+        summary: fallbackSelection.error,
+        hunks: [],
+        error: fallbackSelection.error,
+      }
+    }
+
     const target: DocumentLocateTarget = {
       filePath: snapshot.filePath ?? undefined,
       engine: 'superdoc',
       blockIndex: command.blockIndex,
       searchText: search,
     }
-    const canApply = fallbackText.includes(search) || blocks.length === 0
-    if (canApply && virtualWord) {
-      virtualWord.value = step.nextState
+    if (virtualWord) {
+      const nextFallback = applyTextRanges(
+        fallbackText,
+        fallbackSelection.selected.map((m) => ({ start: m.charStart, end: m.charEnd })),
+        replace,
+      )
+      virtualWord.value = {
+        blocks,
+        fallbackText: nextFallback,
+        hasStructuredBlocks: currentState.hasStructuredBlocks,
+      }
     }
     return {
       ...base,
-      canApply,
+      canApply: true,
       locationLabel: command.blockIndex ? `Block #${command.blockIndex}` : 'Document',
       summary: `Replace "${clipSnippet(search, 30)}"`,
       hunks: [{ label: command.blockIndex ? `Block #${command.blockIndex}` : undefined, before: clipSnippet(search), after: clipSnippet(replace), target }],
@@ -867,6 +1069,53 @@ async function previewPdfCommand(
   }
 }
 
+function finiteInt(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isInteger(value)) return null
+  return value
+}
+
+function codePositionsOrdered(
+  start: { lineNumber: number; column: number },
+  end: { lineNumber: number; column: number },
+): boolean {
+  return (
+    end.lineNumber > start.lineNumber
+    || (end.lineNumber === start.lineNumber && end.column >= start.column)
+  )
+}
+
+function getCodeLineBounds(
+  editor: PreviewCodeEditorLike,
+  virtualText: { value: string } | undefined,
+  source: string,
+): { lineCount: number; getLineMaxColumn: (lineNumber: number) => number } {
+  if (!virtualText) {
+    return {
+      lineCount: Math.max(1, editor.getLineCount()),
+      getLineMaxColumn: (lineNumber: number) => Math.max(1, editor.getLineMaxColumn(lineNumber)),
+    }
+  }
+  const lines = source.split('\n')
+  return {
+    lineCount: Math.max(1, lines.length),
+    getLineMaxColumn: (lineNumber: number) => Math.max(1, ((lines[lineNumber - 1] ?? '').replace(/\r$/, '').length) + 1),
+  }
+}
+
+function validateCodePreviewPosition(
+  bounds: { lineCount: number; getLineMaxColumn: (lineNumber: number) => number },
+  line: unknown,
+  column: unknown,
+): { lineNumber: number; column: number } | null {
+  const lineNumber = finiteInt(line)
+  const columnNumber = finiteInt(column)
+  if (lineNumber === null || columnNumber === null) return null
+  if (lineNumber < 1 || lineNumber > bounds.lineCount) return null
+  const maxColumn = bounds.getLineMaxColumn(lineNumber)
+  if (columnNumber < 1 || columnNumber > maxColumn) return null
+  return { lineNumber, column: columnNumber }
+}
+
 function previewTextOrCodeCommand(
   snapshot: DocumentPreviewSnapshot,
   command: AgentEditCommand,
@@ -890,11 +1139,42 @@ function previewTextOrCodeCommand(
     if (!snapshot.codeEditor) {
       return { ...base, canApply: false, locationLabel: '', summary: 'Code editor not ready', hunks: [], error: 'Code editor not ready' }
     }
-    const cursor = snapshot.codeEditor.getPosition() ?? { lineNumber: 1, column: 1 }
-    const startLine = command.line ?? (command.position === 'start' ? 1 : command.position === 'end' ? snapshot.codeEditor.getLineCount() : cursor.lineNumber)
-    const startCol = command.column ?? (command.position === 'start' ? 1 : command.position === 'end' ? snapshot.codeEditor.getLineMaxColumn(startLine) : cursor.column)
-    const endLine = command.endLine ?? startLine
-    const endCol = command.endColumn ?? startCol
+    const bounds = getCodeLineBounds(snapshot.codeEditor, virtualText, source)
+    let start: { lineNumber: number; column: number }
+    if (command.line !== undefined || command.column !== undefined) {
+      const validated = validateCodePreviewPosition(bounds, command.line, command.column)
+      if (!validated) {
+        return { ...base, canApply: false, locationLabel: '', summary: 'INVALID_RANGE', hunks: [], error: 'INVALID_RANGE' }
+      }
+      start = validated
+    } else {
+      const fallbackPos = command.position === 'start'
+        ? { lineNumber: 1, column: 1 }
+        : command.position === 'end'
+          ? { lineNumber: bounds.lineCount, column: bounds.getLineMaxColumn(bounds.lineCount) }
+          : (snapshot.codeEditor.getPosition() ?? { lineNumber: 1, column: 1 })
+      const validated = validateCodePreviewPosition(bounds, fallbackPos.lineNumber, fallbackPos.column)
+      if (!validated) {
+        return { ...base, canApply: false, locationLabel: '', summary: 'INVALID_RANGE', hunks: [], error: 'INVALID_RANGE' }
+      }
+      start = validated
+    }
+
+    let end: { lineNumber: number; column: number }
+    if (command.endLine !== undefined || command.endColumn !== undefined) {
+      const validatedEnd = validateCodePreviewPosition(bounds, command.endLine, command.endColumn)
+      if (!validatedEnd || !codePositionsOrdered(start, validatedEnd)) {
+        return { ...base, canApply: false, locationLabel: '', summary: 'INVALID_RANGE', hunks: [], error: 'INVALID_RANGE' }
+      }
+      end = validatedEnd
+    } else {
+      end = { ...start }
+    }
+
+    const startLine = start.lineNumber
+    const startCol = start.column
+    const endLine = end.lineNumber
+    const endCol = end.column
     const startOffset = lineColumnToOffset(source, startLine, startCol)
     const endOffset = lineColumnToOffset(source, endLine, endCol)
     const replacement = command.action === 'deleteCodeRange'
