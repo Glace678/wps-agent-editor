@@ -1,4 +1,5 @@
 import type { CSSProperties } from 'react'
+import { isSamePath, normalizePath } from '@/lib/path'
 import { desktopApi } from '@/platform'
 import type {
   PdfFontDescriptor,
@@ -22,9 +23,9 @@ export function clampZoom(value: number): number {
 }
 
 export function samePath(left: string, right: string): boolean {
+  if (isSamePath(left, right)) return true
   return desktopApi.app.platform === 'win32'
-    ? left.toLowerCase() === right.toLowerCase()
-    : left === right
+    && normalizePath(left).toLowerCase() === normalizePath(right).toLowerCase()
 }
 
 export function isEditableTarget(target: EventTarget | null): boolean {

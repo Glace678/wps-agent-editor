@@ -40,6 +40,20 @@ export function registerOpenTabsProvider(provider: OpenTabsProvider): () => void
 }
 
 /**
+ * Check whether `targetPath` is currently open in any registered document tab
+ * of this window, so callers releasing unused temporary grants never revoke an
+ * active tab's document grant.
+ */
+export function isPathOpenInTabs(targetPath: string): boolean {
+  for (const provider of openTabsProviders) {
+    if (provider().some((tab) => isSamePath(tab.path, targetPath))) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
  * Check whether a Save As operation may overwrite `targetPath` without
  * silently discarding unsaved edits in another open tab of the current window.
  */
