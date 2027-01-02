@@ -712,6 +712,7 @@ async function main(): Promise<void> {
     runThreeDReferenceSuite(core, label)
     runCellTextToIndexListInvalidationSuite(core, label)
     runSevenScenarioFullRecalcParitySuite(core, label)
+    runMergeCellsRegressionSuite(core, label)
   }
 
   console.log('test-excel-formula-recalc passed')
@@ -1276,6 +1277,270 @@ function runSevenScenarioFullRecalcParitySuite(core: CoreModule, label: string):
     core.updateCell(ctx, 1, 0, undefined, '50')
     assert.equal(m[0][1]?.v, 60)
     assertFullRecalcParity(core, ctx, `${label}-scenario7-defined-names`)
+  }
+}
+
+function makeBoolCell(val: boolean): Cell {
+  return { v: val, m: val ? 'TRUE' : 'FALSE', ct: { fa: 'General', t: 'b' } }
+}
+
+function makeInlineStrCell(text: string): Cell {
+  return { ct: { fa: 'General', t: 'inlineStr', s: [{ v: text }] } }
+}
+
+function runMergeCellsRegressionSuite(core: CoreModule, label: string): void {
+  // 1. merge-all: A1=10, B1=20, C1="=B1*3", D1="=SUM(B1)*3", E1="=B1+5" -> A1 保留 10，B1 被清空，下游公式重算
+  {
+    const m = makeMatrix(3, 5)
+    m[0][0] = makeNumCell(10)
+    m[0][1] = makeNumCell(20)
+    m[0][2] = makeFormulaCell('=B1*3')
+    m[0][3] = makeFormulaCell('=SUM(B1)*3')
+    m[0][4] = makeFormulaCell('=B1+5')
+    const s: Sheet = {
+      id: 'merge_s1',
+      name: 'MergeAllNum',
+      order: 0,
+      row: 3,
+      column: 5,
+      data: m,
+      calcChain: [
+        { r: 0, c: 2, id: 'merge_s1', func: [true, 60, '=B1*3'] },
+        { r: 0, c: 3, id: 'merge_s1', func: [true, 60, '=SUM(B1)*3'] },
+        { r: 0, c: 4, id: 'merge_s1', func: [true, 25, '=B1+5'] },
+      ],
+    }
+    const ctx = createCoreContext(core, [s])
+    assert.equal(m[0][2]?.v, 60, `[${label}] 合并前 C1 应为 60`)
+    assert.equal(m[0][3]?.v, 60, `[${label}] 合并前 D1 应为 60`)
+    assert.equal(m[0][4]?.v, 25, `[${label}] 合并前 E1 应为 25`)
+
+    core.mergeCells(ctx, 'merge_s1', [{ row: [0, 0], column: [0, 1] }], 'merge-all')
+    assert.equal(m[0][0]?.v, 10, `[${label}] merge-all 应保留主单元格数字 10`)
+    assert.deepEqual(m[0][0]?.mc, { r: 0, c: 0, rs: 1, cs: 2 })
+    assert.deepEqual(m[0][1], { mc: { r: 0, c: 0 } })
+    assert.notEqual(m[0][2]?.v, 60, `[${label}] merge-all 覆盖 B1 后 C1 (=B1*3) 不应停留旧值 60`)
+    assert.equal(m[0][3]?.v, 0, `[${label}] merge-all 覆盖 B1 后 D1 (=SUM(B1)*3) 应重算为 0`)
+    assert.equal(m[0][4]?.v, 5, `[${label}] merge-all 覆盖 B1 后 E1 (=B1+5) 应重算为 5`)
+    assertFullRecalcParity(core, ctx, `${label}-merge-all-num-recalc`)
+
+    // cancel 取消合并保持原行为
+    core.mergeCells(ctx, 'merge_s1', [{ row: [0, 0], column: [0, 1] }], 'merge-cancel')
+    assert.equal(m[0][0]?.v, 10, `[${label}] merge-cancel 后主单元格值应保持 10`)
+    assert.equal(m[0][0]?.mc, undefined)
+    assert.equal(s.config?.merge?.['0_0'], undefined)
+  }
+
+  // 2. 数字 0、负数、布尔值 true/false、富文本 inlineStr 与纯文本在三种合并模式下均保留
+  {
+    const m = makeMatrix(6, 4)
+    // 行 0-1 用于 merge-vertical: 第 0 列 0，第 1 列 false，第 2 列 inlineStr，第 3 列负数 -42
+    m[0][0] = makeNumCell(0)
+    m[1][0] = makeNumCell(99)
+    m[0][1] = makeBoolCell(false)
+    m[1][1] = makeBoolCell(true)
+    m[0][2] = makeInlineStrCell('富文本V')
+    m[1][2] = makeStrCell('覆盖文本')
+    m[0][3] = makeNumCell(-42)
+    m[1][3] = makeNumCell(7)
+
+    // 行 2-5 用于 merge-horizontal: 布尔 true、数字 0、布尔 false、inlineStr
+    m[2][0] = makeBoolCell(true)
+    m[2][1] = makeNumCell(123)
+    m[3][0] = makeNumCell(0)
+    m[3][1] = makeStrCell('ignored')
+    m[4][0] = makeBoolCell(false)
+    m[4][1] = makeStrCell('ignored2')
+    m[5][0] = makeInlineStrCell('富文本H')
+    m[5][1] = makeNumCell(88)
+
+    const s: Sheet = {
+      id: 'merge_s2',
+      name: 'MergeTypes',
+      order: 0,
+      row: 6,
+      column: 4,
+      data: m,
+      calcChain: [],
+    }
+    const ctx = createCoreContext(core, [s])
+
+    core.mergeCells(ctx, 'merge_s2', [{ row: [0, 1], column: [0, 3] }], 'merge-vertical')
+    assert.equal(m[0][0]?.v, 0, `[${label}] merge-vertical 应保留数字 0`)
+    assert.equal(m[0][1]?.v, false, `[${label}] merge-vertical 应保留布尔 false`)
+    assert.equal(m[0][2]?.ct?.t, 'inlineStr', `[${label}] merge-vertical 应保留富文本 inlineStr`)
+    assert.equal(m[0][2]?.ct?.s?.[0]?.v, '富文本V')
+    assert.equal(m[0][3]?.v, -42, `[${label}] merge-vertical 应保留负数 -42`)
+
+    core.mergeCells(ctx, 'merge_s2', [{ row: [2, 5], column: [0, 1] }], 'merge-horizontal')
+    assert.equal(m[2][0]?.v, true, `[${label}] merge-horizontal 应保留布尔 true`)
+    assert.equal(m[3][0]?.v, 0, `[${label}] merge-horizontal 应保留数字 0`)
+    assert.equal(m[4][0]?.v, false, `[${label}] merge-horizontal 应保留布尔 false`)
+    assert.equal(m[5][0]?.ct?.t, 'inlineStr', `[${label}] merge-horizontal 应保留富文本 inlineStr`)
+    assert.equal(m[5][0]?.ct?.s?.[0]?.v, '富文本H')
+  }
+
+  // 3. 首个非空单元格位于非左上角（A1 空、B1=20）：迁移至 A1 后，引用 A1 与 B1 的下游公式均须重算
+  {
+    const m = makeMatrix(2, 4)
+    m[0][1] = makeNumCell(20)
+    m[0][2] = makeFormulaCell('=SUM(A1)*2')
+    m[0][3] = makeFormulaCell('=SUM(B1)*3')
+    const s: Sheet = {
+      id: 'merge_s3',
+      name: 'MergeMigrateVal',
+      order: 0,
+      row: 2,
+      column: 4,
+      data: m,
+      calcChain: [
+        { r: 0, c: 2, id: 'merge_s3', func: [true, 0, '=SUM(A1)*2'] },
+        { r: 0, c: 3, id: 'merge_s3', func: [true, 60, '=SUM(B1)*3'] },
+      ],
+    }
+    const ctx = createCoreContext(core, [s])
+    assert.equal(m[0][2]?.v, 0)
+    assert.equal(m[0][3]?.v, 60)
+
+    core.mergeCells(ctx, 'merge_s3', [{ row: [0, 0], column: [0, 1] }], 'merge-all')
+    assert.equal(m[0][0]?.v, 20, `[${label}] B1 的数值 20 应迁移至主单元格 A1`)
+    assert.deepEqual(m[0][1], { mc: { r: 0, c: 0 } })
+    assert.equal(m[0][2]?.v, 40, `[${label}] 引用 A1 的下游公式 C1 应重算为 40`)
+    assert.equal(m[0][3]?.v, 0, `[${label}] 引用 B1 的下游公式 D1 应重算为 0`)
+    assertFullRecalcParity(core, ctx, `${label}-merge-migrate-value`)
+  }
+
+  // 4. 合并区域含多个公式：被覆盖非主公式必须从 calcChain 移除，后续重算不能覆盖合并子格
+  {
+    const m = makeMatrix(3, 5)
+    m[0][0] = makeFormulaCell('=D1+1')
+    m[0][1] = makeFormulaCell('=E1*2')
+    m[0][2] = makeFormulaCell('=B1+5')
+    m[0][3] = makeNumCell(10)
+    m[0][4] = makeNumCell(7)
+    const s: Sheet = {
+      id: 'merge_s4',
+      name: 'MergeMultiFormula',
+      order: 0,
+      row: 3,
+      column: 5,
+      data: m,
+      calcChain: [
+        { r: 0, c: 0, id: 'merge_s4', func: [true, 11, '=D1+1'] },
+        { r: 0, c: 1, id: 'merge_s4', func: [true, 14, '=E1*2'] },
+        { r: 0, c: 2, id: 'merge_s4', func: [true, 19, '=B1+5'] },
+      ],
+    }
+    const ctx = createCoreContext(core, [s])
+    assert.equal(m[0][0]?.v, 11)
+    assert.equal(m[0][1]?.v, 14)
+    assert.equal(m[0][2]?.v, 19)
+
+    core.mergeCells(ctx, 'merge_s4', [{ row: [0, 0], column: [0, 1] }], 'merge-all')
+    assert.equal(m[0][0]?.f, '=D1+1')
+    assert.equal(m[0][0]?.v, 11)
+    assert.deepEqual(m[0][1], { mc: { r: 0, c: 0 } })
+    assert.equal(m[0][2]?.v, 5, `[${label}] 覆盖 B1 公式后 C1 应重算为 5`)
+    assert.equal(
+      s.calcChain?.some((entry) => entry.r === 0 && entry.c === 1),
+      false,
+      `[${label}] 被覆盖的 B1 公式条目必须从 calcChain 移除`,
+    )
+    assert.equal(
+      ctx.formulaCache.formulaCellInfoMap?.['r0c1imerge_s4'],
+      undefined,
+      `[${label}] 被覆盖的 B1 公式条目必须从 formulaCellInfoMap 移除`,
+    )
+
+    // 修改 E1 后，被覆盖的 B1 不得重新计算或破坏其 mc 结构
+    core.updateCell(ctx, 0, 4, undefined, '100')
+    assert.deepEqual(m[0][1], { mc: { r: 0, c: 0 } }, `[${label}] 修改 E1 后合并子格 B1 不应被废弃公式覆写`)
+    assert.equal(m[0][2]?.v, 5)
+
+    // 修改 D1 后，主单元格 A1 的公式仍正常重算
+    core.updateCell(ctx, 0, 3, undefined, '30')
+    assert.equal(m[0][0]?.v, 31, `[${label}] 修改 D1 后主单元格 A1 应重算为 31`)
+    assertFullRecalcParity(core, ctx, `${label}-merge-multi-formula`)
+  }
+
+  // 5. 公式单元格从非左上角迁移到主单元格（A1 空、B1="=D1*2"）：旧位置清理、新位置注册并响应后续更新
+  {
+    const m = makeMatrix(2, 4)
+    m[0][1] = makeFormulaCell('=D1*2')
+    m[0][2] = makeFormulaCell('=A1+B1')
+    m[0][3] = makeNumCell(6)
+    const s: Sheet = {
+      id: 'merge_s5',
+      name: 'MergeMigrateFormula',
+      order: 0,
+      row: 2,
+      column: 4,
+      data: m,
+      calcChain: [
+        { r: 0, c: 1, id: 'merge_s5', func: [true, 12, '=D1*2'] },
+        { r: 0, c: 2, id: 'merge_s5', func: [true, 12, '=A1+B1'] },
+      ],
+    }
+    const ctx = createCoreContext(core, [s])
+    assert.equal(m[0][1]?.v, 12)
+    assert.equal(m[0][2]?.v, 12)
+
+    core.mergeCells(ctx, 'merge_s5', [{ row: [0, 0], column: [0, 1] }], 'merge-horizontal')
+    assert.equal(m[0][0]?.f, '=D1*2', `[${label}] B1 公式应迁移到主单元格 A1`)
+    assert.equal(m[0][0]?.v, 12)
+    assert.deepEqual(m[0][1], { mc: { r: 0, c: 0 } })
+    assert.equal(m[0][2]?.v, 12, `[${label}] A1+B1 在迁移后应保持 12`)
+    assert.equal(
+      s.calcChain?.some((entry) => entry.r === 0 && entry.c === 1),
+      false,
+      `[${label}] 原公式位置 B1 应从 calcChain 移除`,
+    )
+    assert.equal(
+      s.calcChain?.some((entry) => entry.r === 0 && entry.c === 0),
+      true,
+      `[${label}] 迁移后主单元格 A1 应注册到 calcChain`,
+    )
+
+    core.updateCell(ctx, 0, 3, undefined, '15')
+    assert.equal(m[0][0]?.v, 30, `[${label}] 修改 D1 后迁移到 A1 的公式应重算为 30`)
+    assert.deepEqual(m[0][1], { mc: { r: 0, c: 0 } }, `[${label}] 修改 D1 后原位置 B1 仍应保持合并子格`)
+    assert.equal(m[0][2]?.v, 30, `[${label}] 下游公式 C1 应随 A1 更新为 30`)
+    assertFullRecalcParity(core, ctx, `${label}-merge-migrate-formula`)
+  }
+
+  // 6. merge-vertical 覆盖公式与数字 0 保留 + 下游重算
+  {
+    const m = makeMatrix(3, 3)
+    m[0][0] = makeNumCell(0)
+    m[1][0] = makeFormulaCell('=C1*5')
+    m[0][1] = makeFormulaCell('=A2+10')
+    m[0][2] = makeNumCell(4)
+    const s: Sheet = {
+      id: 'merge_s6',
+      name: 'MergeVertRecalc',
+      order: 0,
+      row: 3,
+      column: 3,
+      data: m,
+      calcChain: [
+        { r: 1, c: 0, id: 'merge_s6', func: [true, 20, '=C1*5'] },
+        { r: 0, c: 1, id: 'merge_s6', func: [true, 30, '=A2+10'] },
+      ],
+    }
+    const ctx = createCoreContext(core, [s])
+    assert.equal(m[1][0]?.v, 20)
+    assert.equal(m[0][1]?.v, 30)
+
+    core.mergeCells(ctx, 'merge_s6', [{ row: [0, 1], column: [0, 0] }], 'merge-vertical')
+    assert.equal(m[0][0]?.v, 0, `[${label}] merge-vertical 应保留 A1 的 0`)
+    assert.deepEqual(m[1][0], { mc: { r: 0, c: 0 } })
+    assert.equal(m[0][1]?.v, 10, `[${label}] 覆盖 A2 后 B1 (=A2+10) 应重算为 10`)
+    assert.equal(
+      s.calcChain?.some((entry) => entry.r === 1 && entry.c === 0),
+      false,
+      `[${label}] 被覆盖的 A2 公式应从 calcChain 移除`,
+    )
+    assertFullRecalcParity(core, ctx, `${label}-merge-vertical-recalc`)
   }
 }
 
