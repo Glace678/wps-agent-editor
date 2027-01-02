@@ -3777,3 +3777,149 @@ test('PDF annotation sidebar auto-commits comments on switch, close, Ctrl+S, and
   await expect(page.getByTestId('shell-document-tab-bar')).toHaveCount(0, { timeout: e2eStepTimeout() })
   expect(pageErrors).toEqual([])
 })
+
+test('external FreeText edit, drag move, delete, and undo rerender main PDF canvas immediately', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  const { default: mupdf } = await import('mupdf')
+  const doc = new mupdf.PDFDocument()
+  let pdfBase64 = ''
+  try {
+    const font = doc.addSimpleFont(new mupdf.Font('Helvetica'))
+    const pageObj = doc.addPage(
+      [0, 0, 400, 500],
+      0,
+      { Font: { F1: font } },
+      'BT /F1 12 Tf 40 440 Td (External FreeText Canvas Rerender Regression) Tj ET',
+    )
+    doc.insertPage(-1, pageObj)
+    const pdfPage = doc.loadPage(0)
+    try {
+      const ft = pdfPage.createAnnotation('FreeText')
+      try {
+        ft.setRect([40, 140, 220, 180])
+        ft.setColor([0.1, 0.2, 0.8])
+        ft.setContents('Initial External FreeText')
+        ft.update()
+      } finally {
+        ft.destroy()
+      }
+    } finally {
+      pdfPage.destroy()
+    }
+    const buf = doc.saveToBuffer('')
+    try {
+      pdfBase64 = Buffer.from(buf.asUint8Array()).toString('base64')
+    } finally {
+      buf.destroy()
+    }
+  } finally {
+    doc.destroy()
+  }
+
+  await installPdfDesktopMock(page, pdfBase64)
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.goto('/')
+
+  const pageSurface = page.locator('[data-page-num="1"]').first()
+  await expect(pageSurface).toBeVisible({ timeout: e2eStepTimeout() })
+
+  const sampleCanvasRect = async (rect: { x: number; y: number; width: number; height: number }) => (
+    page.evaluate(({ r }) => {
+      const canvas = document.querySelector<HTMLCanvasElement>('[data-page-num="1"] canvas')
+      if (!canvas || canvas.width === 0 || canvas.height === 0) {
+        return { nonWhite: -1, hash: '' }
+      }
+      const ctx = canvas.getContext('2d')
+      if (!ctx) {
+        return { nonWhite: -1, hash: '' }
+      }
+      const x0 = Math.max(0, Math.floor(canvas.width * r.x))
+      const y0 = Math.max(0, Math.floor(canvas.height * r.y))
+      const w = Math.max(1, Math.min(canvas.width - x0, Math.ceil(canvas.width * r.width)))
+      const h = Math.max(1, Math.min(canvas.height - y0, Math.ceil(canvas.height * r.height)))
+      const data = ctx.getImageData(x0, y0, w, h).data
+      let nonWhite = 0
+      let checksum = 0
+      for (let i = 0; i < data.length; i += 4) {
+        const red = data[i]!
+        const green = data[i + 1]!
+        const blue = data[i + 2]!
+        if (red < 245 || green < 245 || blue < 245) {
+          nonWhite += 1
+          checksum = (checksum * 31 + red + green * 3 + blue * 7 + (i >>> 2)) >>> 0
+        }
+      }
+      return { nonWhite, hash: `${nonWhite}:${checksum}` }
+    }, { r: rect })
+  )
+
+  // External FreeText was placed at [40, 140, 220, 180] on a 400x500 page -> normalized y = 0.28..0.36
+  const initialRect = { x: 0.08, y: 0.26, width: 0.50, height: 0.12 }
+  await expect.poll(
+    async () => (await sampleCanvasRect(initialRect)).nonWhite,
+    { timeout: e2eStepTimeout() },
+  ).toBeGreaterThan(0)
+  const initialSample = await sampleCanvasRect(initialRect)
+
+  // Enter edit mode and open annotation sidebar
+  await page.getByTestId('pdf-edit-mode').click()
+  await page.getByTestId('pdf-toggle-annotations').click()
+  const sidebar = page.getByTestId('pdf-annotation-sidebar')
+  await expect(sidebar).toBeVisible({ timeout: e2eStepTimeout() })
+  await sidebar.locator('[data-testid^="pdf-annotation-item-"]').first().click()
+
+  // 1. Edit external FreeText contents via sidebar -> main canvas must rerender with updated pixels
+  const commentInput = page.getByTestId('pdf-annotation-comment-input')
+  await expect(commentInput).toBeVisible({ timeout: e2eStepTimeout() })
+  await commentInput.fill('WWW MMM Updated FreeText 12345')
+  await commentInput.blur()
+  await expect.poll(
+    async () => (await sampleCanvasRect(initialRect)).hash,
+    { timeout: e2eStepTimeout() },
+  ).not.toBe(initialSample.hash)
+
+  // 2. Drag move external FreeText downward -> old canvas area clears (no ghosting), new area renders text
+  const annotOverlay = page.locator('[data-page-num="1"] [data-review-annot-type="external"]').first()
+  await expect(annotOverlay).toBeVisible({ timeout: e2eStepTimeout() })
+  await annotOverlay.scrollIntoViewIfNeeded()
+  const overlayBox = await annotOverlay.boundingBox()
+  const pageBox = await pageSurface.boundingBox()
+  expect(overlayBox).not.toBeNull()
+  expect(pageBox).not.toBeNull()
+  const dragStartX = overlayBox!.x + overlayBox!.width / 2
+  const dragStartY = overlayBox!.y + overlayBox!.height / 2
+  const dragDeltaY = Math.round(pageBox!.height * 0.35)
+  await page.mouse.move(dragStartX, dragStartY)
+  await page.mouse.down()
+  await page.mouse.move(dragStartX, dragStartY + dragDeltaY, { steps: 6 })
+  await page.mouse.up()
+
+  const movedRect = { x: 0.08, y: 0.60, width: 0.50, height: 0.16 }
+  await expect.poll(
+    async () => (await sampleCanvasRect(initialRect)).nonWhite,
+    { timeout: e2eStepTimeout() },
+  ).toBe(0)
+  await expect.poll(
+    async () => (await sampleCanvasRect(movedRect)).nonWhite,
+    { timeout: e2eStepTimeout() },
+  ).toBeGreaterThan(0)
+  const movedSample = await sampleCanvasRect(movedRect)
+
+  // 3. Delete external FreeText via sidebar -> main canvas clears immediately
+  await page.getByTestId('pdf-annotation-delete').click()
+  await expect.poll(
+    async () => (await sampleCanvasRect(movedRect)).nonWhite,
+    { timeout: e2eStepTimeout() },
+  ).toBe(0)
+
+  // 4. Undo deletion -> main canvas immediately restores external FreeText pixels
+  await pageSurface.click({ position: { x: 10, y: 10 } })
+  await page.keyboard.press('ControlOrMeta+z')
+  await expect.poll(
+    async () => (await sampleCanvasRect(movedRect)).nonWhite,
+    { timeout: e2eStepTimeout() },
+  ).toBe(movedSample.nonWhite)
+
+  expect(pageErrors).toEqual([])
+})

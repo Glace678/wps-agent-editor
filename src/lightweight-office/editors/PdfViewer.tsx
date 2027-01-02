@@ -121,6 +121,12 @@ export type PdfUiAnnotation =
   | PdfNoteAnnotationRecord
   | PdfExternalAnnotationRecord
 
+export function isExternalFreeTextAnnotation(
+  annotation: (Pick<PdfUiAnnotation, 'type'> & { subtype?: string }) | null | undefined,
+): boolean {
+  return annotation?.type === 'external' && annotation.subtype === 'FreeText'
+}
+
 function isMarkupTool(tool: PdfEditTool): tool is PdfMarkupAnnotationType {
   return tool === 'highlight' || tool === 'underline' || tool === 'strikeout'
 }
@@ -1231,6 +1237,13 @@ export function PdfViewer({
     }
     setRenderDispatchTick((value) => value + 1)
   }, [clearPreviewUrls, invalidateAndRefreshTextLayer, invalidatePagesAfterStructureChange])
+
+  /** 外部 FreeText 批注由 MuPDF 光栅化到页面底图，变更后必须触发受影响页主画布重绘并记入撤销刷新集合。 */
+  const markExternalFreeTextPageDirty = useCallback((pageIndex: number) => {
+    bodyEditedPagesRef.current.add(pageIndex)
+    forcedRerenderRef.current.add(pageIndex)
+    setRenderDispatchTick((tick) => tick + 1)
+  }, [])
 
   const handleGoToPage = useCallback(({
     pageNumber,
@@ -2787,23 +2800,44 @@ export function PdfViewer({
     pageIndex: number,
   ) => {
     const client = clientRef.current
-    if (!client || !canAnnotate) return
-    queueMutation(client, () => client.updateMarkup(annotationId, patch, pageIndex), 'update annotation', false, () => {
+    if (!client || !canAnnotate) {
+      return
+    }
+    const previousAnnotation = annotationsRef.current.find((record) => record.id === annotationId)
+    const shouldRerenderMainCanvas = isExternalFreeTextAnnotation(previousAnnotation)
+    if (shouldRerenderMainCanvas) {
+      bodyEditedPagesRef.current.add(pageIndex)
+    }
+    queueMutation(client, () => client.updateMarkup(annotationId, patch, pageIndex), 'update annotation', false, (result) => {
       invalidateThumbnailPages([pageIndex])
+      const updatedAnnotation = result.annotations.find((record) => record.id === annotationId)
+      if (shouldRerenderMainCanvas || isExternalFreeTextAnnotation(updatedAnnotation)) {
+        markExternalFreeTextPageDirty(pageIndex)
+      }
     })
-  }, [canAnnotate, invalidateThumbnailPages, queueMutation])
+  }, [canAnnotate, invalidateThumbnailPages, markExternalFreeTextPageDirty, queueMutation])
 
   const handleDeleteReviewAnnotation = useCallback((annotationId: string) => {
     const client = clientRef.current
-    if (!client || !canAnnotate) return
-    const targetPageIndex = annotationsRef.current.find((record) => record.id === annotationId)?.pageIndex
+    if (!client || !canAnnotate) {
+      return
+    }
+    const targetAnnotation = annotationsRef.current.find((record) => record.id === annotationId)
+    const targetPageIndex = targetAnnotation?.pageIndex
+    const shouldRerenderMainCanvas = isExternalFreeTextAnnotation(targetAnnotation) && targetPageIndex !== undefined
+    if (shouldRerenderMainCanvas) {
+      bodyEditedPagesRef.current.add(targetPageIndex)
+    }
     if (selectedAnnotIdRef.current === annotationId) {
       setSelectedAnnotationId(null)
     }
     queueMutation(client, () => client.deleteAnnotation(annotationId), 'delete annotation', false, () => {
       invalidateThumbnailPages(targetPageIndex !== undefined ? [targetPageIndex] : undefined)
+      if (shouldRerenderMainCanvas) {
+        markExternalFreeTextPageDirty(targetPageIndex)
+      }
     })
-  }, [canAnnotate, invalidateThumbnailPages, queueMutation, setSelectedAnnotationId])
+  }, [canAnnotate, invalidateThumbnailPages, markExternalFreeTextPageDirty, queueMutation, setSelectedAnnotationId])
 
   useEffect(() => {
     if (!editMode || !isMarkupTool(currentTool)) return
@@ -2889,13 +2923,21 @@ export function PdfViewer({
     if (!client || !canAnnotateRef.current) {
       return
     }
-    const targetPageIndex = annotationsRef.current.find((record) => record.id === id)?.pageIndex
+    const targetAnnotation = annotationsRef.current.find((record) => record.id === id)
+    const targetPageIndex = targetAnnotation?.pageIndex
+    const shouldRerenderMainCanvas = isExternalFreeTextAnnotation(targetAnnotation) && targetPageIndex !== undefined
+    if (shouldRerenderMainCanvas) {
+      bodyEditedPagesRef.current.add(targetPageIndex)
+    }
     setSelectedAnnotationId(null)
     queueMutation(client, () => client.deleteAnnotation(id), 'delete annotation', false, () => {
       invalidateThumbnailPages(targetPageIndex !== undefined ? [targetPageIndex] : undefined)
+      if (shouldRerenderMainCanvas) {
+        markExternalFreeTextPageDirty(targetPageIndex)
+      }
       setSearchRevision((value) => value + 1)
     })
-  }, [invalidateAndRefreshTextLayer, invalidateThumbnailPages, queueMutation, selectPageImage, setSelectedAnnotationId])
+  }, [invalidateAndRefreshTextLayer, invalidateThumbnailPages, markExternalFreeTextPageDirty, queueMutation, selectPageImage, setSelectedAnnotationId])
 
   const undoEdit = useCallback(() => {
     discardFreshAnnotations()
@@ -3101,6 +3143,7 @@ export function PdfViewer({
     rotationRef, annotationsRef, setAnnotations, dragDetachRef, currentToolRef, clientRef,
     pendingGeometryRef, pendingGeometrySeqRef, queueMutation, upsertText,
     onAnnotationCommitted: handleDragAnnotationCommitted,
+    onExternalFreeTextCommitted: markExternalFreeTextPageDirty,
   })
 
   const findMatchesByPage = useMemo(
