@@ -122,6 +122,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-sort-regressions.mjs',
   'test-excel-style-roundtrip.ts',
   'test-excel-subtotal-hidden-rows.mjs',
+  'test-excel-toolbar-popup-boundary.ts',
   'test-excel-toolbar-selected-theme.mjs',
   'test-excel-toolbar-shortcuts.mjs',
   'test-excel-unicode-sheet-refs.ts',
