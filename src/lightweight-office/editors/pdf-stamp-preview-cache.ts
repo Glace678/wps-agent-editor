@@ -22,7 +22,10 @@ export function bumpStampPreviewVersion(
   return next
 }
 
-export function canCommitStampPreview<TClient, TStamp extends { rect: PdfNormalizedRect }>(params: {
+export function canCommitStampPreview<
+  TClient,
+  TStamp extends { rect: PdfNormalizedRect; pageIndex?: number },
+>(params: {
   activeClient: TClient | null
   requestClient: TClient
   currentEpoch: number
@@ -32,12 +35,29 @@ export function canCommitStampPreview<TClient, TStamp extends { rect: PdfNormali
   requestVersion: number
   requestDimsKey: string
   liveStamp: TStamp | undefined
+  mountedPages?: ReadonlySet<number>
 }): boolean {
-  if (params.activeClient !== params.requestClient) return false
-  if (params.currentEpoch !== params.requestEpoch) return false
-  if ((params.versions.get(params.stampId) ?? 0) !== params.requestVersion) return false
-  if (!params.liveStamp) return false
-  if (stampRectDimsKey(params.liveStamp.rect) !== params.requestDimsKey) return false
+  if (params.activeClient !== params.requestClient) {
+    return false
+  }
+  if (params.currentEpoch !== params.requestEpoch) {
+    return false
+  }
+  if ((params.versions.get(params.stampId) ?? 0) !== params.requestVersion) {
+    return false
+  }
+  if (!params.liveStamp) {
+    return false
+  }
+  if (
+    params.mountedPages !== undefined
+    && (params.liveStamp.pageIndex === undefined || !params.mountedPages.has(params.liveStamp.pageIndex))
+  ) {
+    return false
+  }
+  if (stampRectDimsKey(params.liveStamp.rect) !== params.requestDimsKey) {
+    return false
+  }
   return true
 }
 

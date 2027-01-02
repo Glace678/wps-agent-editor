@@ -537,7 +537,7 @@ export function createDeferredPdfUserEditTracker(
 export type PdfViewerEvictionClient = Partial<
   Pick<
     MuPdfWorkerClient,
-    'cancelRenders' | 'cancelTextLayers' | 'cancelPageLinks' | 'evictOffscreenCaches' | 'trimStore'
+    'cancelRenders' | 'cancelTextLayers' | 'cancelPageLinks' | 'cancelStampPreviews' | 'evictOffscreenCaches' | 'trimStore'
   >
 >
 
@@ -577,6 +577,7 @@ export function registerPdfViewerCacheEviction(
       client?.cancelRenders?.({ keepPages, scope: 'viewport' })
       client?.cancelTextLayers?.({ keepPages })
       client?.cancelPageLinks?.({ keepPages })
+      client?.cancelStampPreviews?.({ keepPages })
       for (const pageIndex of [...options.inFlightRendersRef.current.keys()]) {
         if (!protectedPages.has(pageIndex)) {
           options.inFlightRendersRef.current.delete(pageIndex)
@@ -1724,11 +1725,13 @@ export function PdfViewer({
             requestVersion,
             requestDimsKey,
             liveStamp,
+            mountedPages: mountedPagesRef.current,
           })) {
             if (
               clientRef.current === client
               && previewEpochRef.current === requestEpoch
               && liveStamp
+              && mountedPagesRef.current.has(liveStamp.pageIndex)
               && stampRectDimsKey(liveStamp.rect) !== requestDimsKey
               && !previewUrlsRef.current.has(stamp.id)
             ) {
@@ -1756,7 +1759,8 @@ export function PdfViewer({
             cause instanceof MuPdfClientError
             && (cause.code === 'stale-document'
               || cause.code === 'pdf-worker-closed'
-              || cause.code === 'annotation-not-found')
+              || cause.code === 'annotation-not-found'
+              || cause.code === 'stamp-preview-cancelled')
           ) {
             return
           }
@@ -1772,6 +1776,22 @@ export function PdfViewer({
             }
           }
         })
+    }
+    return () => {
+      if (clientRef.current !== client) {
+        return
+      }
+      const nextMounted = mountedPagesRef.current
+      let shrank = false
+      for (const pageIndex of mountedPages) {
+        if (!nextMounted.has(pageIndex)) {
+          shrank = true
+          break
+        }
+      }
+      if (shrank) {
+        client.cancelStampPreviews?.({ keepPages: [...nextMounted] })
+      }
     }
   }, [annotations, mountedPages, pages.length, previewRevision])
 
