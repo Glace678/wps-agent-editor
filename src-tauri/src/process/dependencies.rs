@@ -2,6 +2,7 @@ use serde::Serialize;
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
+    process::Stdio,
 };
 use tokio::{process::Command, time::Duration};
 
@@ -275,6 +276,8 @@ async fn command_output_with_timeout(
     mut command: Command,
     timeout: Duration,
 ) -> Option<std::process::Output> {
+    super::reaper::configure_process_group(&mut command);
+    command.stdin(Stdio::null());
     command.kill_on_drop(true);
     tokio::time::timeout(timeout, command.output())
         .await
@@ -291,6 +294,63 @@ mod tests {
     use super::*;
 
     const PROBE_CHILD_MARKER: &str = "WAE_DEPENDENCY_PROBE_CHILD_MARKER";
+    const PROBE_OUTPUT_CHILD_MARKER: &str = "WAE_DEPENDENCY_PROBE_OUTPUT_CHILD";
+
+    #[test]
+    fn emit_version_probe_child() {
+        let Some(expected) = std::env::var_os(PROBE_OUTPUT_CHILD_MARKER) else {
+            return;
+        };
+        let mut stdin_buf = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut stdin_buf)
+            .expect("read closed stdin");
+        assert!(
+            stdin_buf.is_empty(),
+            "probe child stdin should be closed (Stdio::null)"
+        );
+        #[cfg(unix)]
+        unsafe {
+            assert_eq!(
+                libc::getpgrp(),
+                libc::getpid(),
+                "probe child should run in its own process group"
+            );
+        }
+        let expected = expected.to_string_lossy();
+        println!("{expected}");
+        eprintln!("stderr:{expected}");
+    }
+
+    #[tokio::test]
+    async fn configured_version_probe_captures_output_and_closes_stdin() {
+        let mut command = Command::new(std::env::current_exe().expect("test executable"));
+        command
+            .args([
+                "--exact",
+                "process::dependencies::tests::emit_version_probe_child",
+                "--nocapture",
+            ])
+            .env(PROBE_OUTPUT_CHILD_MARKER, "mock-tool 1.2.3");
+
+        let output = command_output_with_timeout(command, Duration::from_secs(5))
+            .await
+            .expect("configured probe command should complete before timeout");
+        assert!(
+            output.status.success(),
+            "configured probe child exited with failure: {:?}",
+            output.status
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stdout.contains("mock-tool 1.2.3"),
+            "expected stdout to contain version output, got: {stdout}"
+        );
+        assert!(
+            stderr.contains("stderr:mock-tool 1.2.3"),
+            "expected stderr to contain version output, got: {stderr}"
+        );
+    }
 
     #[test]
     fn delayed_version_probe_child() {
