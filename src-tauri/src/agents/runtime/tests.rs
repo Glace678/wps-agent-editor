@@ -486,6 +486,275 @@ async fn cancel_during_completing_and_stream_buffer_drain_returns_already_finish
     assert_eq!(types, vec!["agent-start", "agent-stream", "agent-complete"]);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_after_run_terminal_emitted_returns_already_finished_without_emitting_cancel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let runtime = AgentRuntime::default();
+    let run = runtime
+        .begin_run(
+            "run-cancel-after-terminal",
+            "main",
+            Channel::new(|_| Ok(())),
+        )
+        .unwrap();
+    let run_id = run.run_id().to_owned();
+    let cancellation = run.cancellation().clone();
+
+    // Case 1: Explicitly verify `run_terminal_emitted == true` blocks cancel even
+    // when `completing` is still `false`.
+    {
+        let mut runs = runtime.active_runs.lock();
+        let active = runs.get_mut(&run_id).expect("active run should exist");
+        active.run_terminal_emitted = true;
+        assert!(!active.completing);
+    }
+
+    // Cross-window cancel must still be denied.
+    let cross_window = runtime.cancel_run_with_emitter(&run_id, "other-window", || {
+        unreachable!("cross-window cancel must not emit")
+    });
+    assert!(cross_window.is_err());
+
+    let emitted = AtomicBool::new(false);
+    let cancelled = runtime
+        .cancel_run_with_emitter(&run_id, "main", || {
+            emitted.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+    assert!(!cancelled);
+    assert!(!emitted.load(Ordering::SeqCst));
+    assert!(!cancellation.is_cancelled());
+
+    run.finish().await;
+
+    // Case 2: Emitting a per-agent `agent-complete` event must NOT mark the
+    // whole run completing or terminal, so cancellation remains allowed.
+    let multi_run = runtime
+        .begin_run(
+            "run-cancel-after-agent-complete",
+            "main",
+            Channel::new(|_| Ok(())),
+        )
+        .unwrap();
+    let agent_done = AgentCollaborationEvent::new(multi_run.run_id(), "agent-complete");
+    runtime
+        .emit_terminal_event_for_window("main", multi_run.instance_id(), &agent_done)
+        .await
+        .unwrap();
+    let emitted_multi = AtomicBool::new(false);
+    let cancelled_multi = runtime
+        .cancel_run_with_emitter(multi_run.run_id(), "main", || {
+            emitted_multi.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+    assert!(cancelled_multi);
+    assert!(emitted_multi.load(Ordering::SeqCst));
+    assert!(multi_run.cancellation().is_cancelled());
+
+    multi_run.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_during_fallback_error_async_send_is_rejected_and_emits_single_terminal_error() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let runtime = Arc::new(AgentRuntime::default());
+    let delivered = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let delivered_clone = Arc::clone(&delivered);
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let gate_clone = Arc::clone(&gate);
+    struct ReleaseGateOnDrop(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for ReleaseGateOnDrop {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+    }
+    let _release_gate = ReleaseGateOnDrop(Arc::clone(&gate));
+    let stalled_notify = Arc::new(tokio::sync::Notify::new());
+    let stalled_notify_clone = Arc::clone(&stalled_notify);
+    let first_event = Arc::new(AtomicBool::new(true));
+
+    let channel = Channel::new(move |body| {
+        if first_event.swap(false, Ordering::SeqCst) {
+            stalled_notify_clone.notify_one();
+            let (lock, cvar) = &*gate_clone;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+        }
+        delivered_clone.lock().push(decode_channel_event(body));
+        Ok(())
+    });
+
+    let run = runtime
+        .begin_run("run-fallback-cancel-race", "main", channel)
+        .unwrap();
+    let run_id = run.run_id().to_owned();
+    let instance_id = run.instance_id();
+    let cancellation = run.cancellation().clone();
+
+    // Stall the forwarder on the first event, then fill the control queue so
+    // `emit_fallback_error_for_window` suspends on `control_tx.send_timeout`.
+    let start = AgentCollaborationEvent::new(&run_id, "agent-start");
+    runtime
+        .emit_event_for_window("main", instance_id, &start)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), stalled_notify.notified())
+        .await
+        .expect("forwarder should enter stalled Channel::send");
+
+    for _ in 0..CONTROL_QUEUE_CAPACITY {
+        let doc_event = AgentCollaborationEvent::new(&run_id, "document-cursor-moved");
+        runtime
+            .emit_event_for_window("main", instance_id, &doc_event)
+            .unwrap();
+    }
+
+    let runtime_for_emit = Arc::clone(&runtime);
+    let run_id_for_emit = run_id.clone();
+    let fallback_task = tokio::spawn(async move {
+        let err = AppError::internal("provider crashed");
+        runtime_for_emit
+            .emit_fallback_error_for_window("main", &run_id_for_emit, instance_id, &err)
+            .await;
+    });
+
+    // Wait until `emit_fallback_error_for_window` has entered its async send.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !fallback_task.is_finished(),
+        "fallback error emit should still be awaiting control queue capacity"
+    );
+
+    // Concurrent cancel during fallback error emission must be rejected and
+    // must NOT emit `lw:agent-cancel` or trigger cancellation.
+    let cancel_emitted = AtomicBool::new(false);
+    let cancelled = runtime
+        .cancel_run_with_emitter(&run_id, "main", || {
+            cancel_emitted.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+    assert!(!cancelled);
+    assert!(!cancel_emitted.load(Ordering::SeqCst));
+    assert!(!cancellation.is_cancelled());
+
+    // Release the stalled channel so fallback error enqueues and drains cleanly.
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+
+    fallback_task.await.unwrap();
+    assert!(runtime.has_emitted_run_terminal_event(&run_id, instance_id));
+    run.finish().await;
+
+    let frames = delivered.lock().clone();
+    let terminal_types: Vec<&str> = frames
+        .iter()
+        .filter_map(|frame| frame.get("type").and_then(Value::as_str))
+        .filter(|event_type| matches!(*event_type, "error" | "run-cancelled" | "run-complete"))
+        .collect();
+    assert_eq!(terminal_types, vec!["error"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_during_run_complete_async_send_is_rejected() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let runtime = Arc::new(AgentRuntime::default());
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let gate_clone = Arc::clone(&gate);
+    struct ReleaseGateOnDrop(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for ReleaseGateOnDrop {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+    }
+    let _release_gate = ReleaseGateOnDrop(Arc::clone(&gate));
+    let stalled_notify = Arc::new(tokio::sync::Notify::new());
+    let stalled_notify_clone = Arc::clone(&stalled_notify);
+    let first_event = Arc::new(AtomicBool::new(true));
+
+    let channel = Channel::new(move |_| {
+        if first_event.swap(false, Ordering::SeqCst) {
+            stalled_notify_clone.notify_one();
+            let (lock, cvar) = &*gate_clone;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+        }
+        Ok(())
+    });
+
+    let run = runtime
+        .begin_run("run-complete-cancel-race", "main", channel)
+        .unwrap();
+    let run_id = run.run_id().to_owned();
+    let instance_id = run.instance_id();
+    let cancellation = run.cancellation().clone();
+
+    let start = AgentCollaborationEvent::new(&run_id, "agent-start");
+    runtime
+        .emit_event_for_window("main", instance_id, &start)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), stalled_notify.notified())
+        .await
+        .expect("forwarder should enter stalled Channel::send");
+
+    for _ in 0..CONTROL_QUEUE_CAPACITY {
+        let doc_event = AgentCollaborationEvent::new(&run_id, "document-cursor-moved");
+        runtime
+            .emit_event_for_window("main", instance_id, &doc_event)
+            .unwrap();
+    }
+
+    let runtime_for_emit = Arc::clone(&runtime);
+    let run_id_for_emit = run_id.clone();
+    let emit_task = tokio::spawn(async move {
+        let complete = AgentCollaborationEvent::new(&run_id_for_emit, "run-complete");
+        runtime_for_emit
+            .emit_terminal_event_for_window("main", instance_id, &complete)
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !emit_task.is_finished(),
+        "run-complete emit should still be awaiting control queue capacity"
+    );
+
+    let cancel_emitted = AtomicBool::new(false);
+    let cancelled = runtime
+        .cancel_run_with_emitter(&run_id, "main", || {
+            cancel_emitted.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+    assert!(!cancelled);
+    assert!(!cancel_emitted.load(Ordering::SeqCst));
+    assert!(!cancellation.is_cancelled());
+
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+
+    emit_task.await.unwrap().unwrap();
+    run.finish().await;
+}
+
 #[tokio::test]
 async fn finish_run_aborts_stalled_forwarder_and_cancel_window_cleans_up() {
     let runtime = AgentRuntime::default();
