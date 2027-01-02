@@ -6,36 +6,130 @@ export interface InstallWordAlignmentPolicyOptions {
 }
 
 const ALIGNMENT_KEYS = ['left', 'center', 'right', 'justify'] as const
-type AlignmentKey = (typeof ALIGNMENT_KEYS)[number]
+export type AlignmentKey = (typeof ALIGNMENT_KEYS)[number]
 
-function getActiveAlignment(editor: unknown): AlignmentKey {
-  if (!editor || typeof editor !== 'object') return 'left'
-  const ed = editor as {
-    isActive?: (name: string | { textAlign: string }) => boolean
-    getAttributes?: (name: string) => Record<string, unknown>
+interface AlignmentNodeLike {
+  attrs?: {
+    paragraphProperties?: {
+      justification?: unknown
+    } | null
+    textAlign?: unknown
+  } | null
+}
+
+interface SelectionPosLike {
+  depth?: number
+  node?: (depth?: number) => AlignmentNodeLike | null | undefined
+}
+
+interface AlignmentEditorLike {
+  isActive?: (name: string | { textAlign: string }) => boolean
+  getAttributes?: (name: string) => Record<string, unknown> | null | undefined
+  state?: {
+    selection?: {
+      $from?: SelectionPosLike | null
+    } | null
+  } | null
+}
+
+export function normalizeAlignmentValue(raw: unknown): AlignmentKey | null {
+  if (typeof raw !== 'string') {
+    return null
   }
+  const normalized = raw.trim().toLowerCase()
+  switch (normalized) {
+    case 'left':
+    case 'start':
+      return 'left'
+    case 'center':
+      return 'center'
+    case 'right':
+    case 'end':
+      return 'right'
+    case 'justify':
+    case 'both':
+      return 'justify'
+    default:
+      return null
+  }
+}
+
+function readJustificationFromAttrs(attrs: unknown): AlignmentKey | null {
+  if (!attrs || typeof attrs !== 'object') {
+    return null
+  }
+  const props = (attrs as { paragraphProperties?: unknown }).paragraphProperties
+  if (!props || typeof props !== 'object') {
+    return null
+  }
+  return normalizeAlignmentValue((props as { justification?: unknown }).justification)
+}
+
+export function getActiveAlignment(editor: unknown): AlignmentKey {
+  if (!editor || typeof editor !== 'object') {
+    return 'left'
+  }
+  const ed = editor as AlignmentEditorLike
 
   try {
-    if (typeof ed.isActive === 'function') {
-      if (ed.isActive({ textAlign: 'center' }) || ed.isActive('alignCenter')) return 'center'
-      if (ed.isActive({ textAlign: 'right' }) || ed.isActive('alignRight')) return 'right'
-      if (ed.isActive({ textAlign: 'justify' }) || ed.isActive('alignJustify')) return 'justify'
-      if (ed.isActive({ textAlign: 'left' }) || ed.isActive('alignLeft')) return 'left'
-    }
     if (typeof ed.getAttributes === 'function') {
       const para = ed.getAttributes('paragraph')
-      if (para && typeof para.textAlign === 'string') {
-        const align = para.textAlign.toLowerCase()
-        if (ALIGNMENT_KEYS.includes(align as AlignmentKey)) return align as AlignmentKey
+      const paraJustification = readJustificationFromAttrs(para)
+      if (paraJustification) {
+        return paraJustification
+      }
+    }
+
+    const fromPos = ed.state?.selection?.$from
+    if (
+      fromPos &&
+      typeof fromPos.depth === 'number' &&
+      Number.isInteger(fromPos.depth) &&
+      fromPos.depth >= 0 &&
+      typeof fromPos.node === 'function'
+    ) {
+      for (let depth = fromPos.depth; depth >= 0; depth -= 1) {
+        const node = fromPos.node(depth)
+        const ancestorJustification = readJustificationFromAttrs(node?.attrs)
+        if (ancestorJustification) {
+          return ancestorJustification
+        }
+      }
+    }
+
+    if (typeof ed.isActive === 'function') {
+      if (ed.isActive({ textAlign: 'center' }) || ed.isActive('alignCenter')) {
+        return 'center'
+      }
+      if (ed.isActive({ textAlign: 'right' }) || ed.isActive('alignRight')) {
+        return 'right'
+      }
+      if (ed.isActive({ textAlign: 'justify' }) || ed.isActive('alignJustify')) {
+        return 'justify'
+      }
+      if (ed.isActive({ textAlign: 'left' }) || ed.isActive('alignLeft')) {
+        return 'left'
+      }
+    }
+
+    if (typeof ed.getAttributes === 'function') {
+      const para = ed.getAttributes('paragraph')
+      if (para && typeof para === 'object') {
+        const paraAlign = normalizeAlignmentValue(para.textAlign)
+        if (paraAlign) {
+          return paraAlign
+        }
       }
       const heading = ed.getAttributes('heading')
-      if (heading && typeof heading.textAlign === 'string') {
-        const align = heading.textAlign.toLowerCase()
-        if (ALIGNMENT_KEYS.includes(align as AlignmentKey)) return align as AlignmentKey
+      if (heading && typeof heading === 'object') {
+        const headingAlign = normalizeAlignmentValue(heading.textAlign)
+        if (headingAlign) {
+          return headingAlign
+        }
       }
     }
   } catch {
-    // ignore
+    // Ignore malformed editor state and fall back to left alignment.
   }
 
   return 'left'
