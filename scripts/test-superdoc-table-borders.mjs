@@ -556,3 +556,119 @@ assert.equal(new Set(fallbackIds).size, fallbackIds.length, 'Fallback allocator 
 console.log('SuperDoc inserted-table border and row track-change regression checks passed')
 
 }
+
+{
+// Diagonal table cell borders (w:tl2br / w:tr2bl) extraction & DOCX XML round-trip checks
+const toFlowBlocks = converter.qr
+assert.equal(typeof toFlowBlocks, 'function', 'SuperConverter chunk must export toFlowBlocks')
+
+const diagonalBordersDocumentXml =
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+  + '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+  + '<w:body>'
+  + '<w:tbl>'
+  + '<w:tblPr>'
+  + '<w:tblW w:w="9000" w:type="dxa"/>'
+  + '<w:tblBorders>'
+  + '<w:top w:val="single" w:sz="4" w:space="0" w:color="000000"/>'
+  + '<w:left w:val="single" w:sz="4" w:space="0" w:color="000000"/>'
+  + '<w:bottom w:val="single" w:sz="4" w:space="0" w:color="000000"/>'
+  + '<w:right w:val="single" w:sz="4" w:space="0" w:color="000000"/>'
+  + '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="000000"/>'
+  + '<w:insideV w:val="single" w:sz="4" w:space="0" w:color="000000"/>'
+  + '</w:tblBorders>'
+  + '</w:tblPr>'
+  + '<w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid>'
+  + '<w:tr>'
+  + '<w:tc>'
+  + '<w:tcPr>'
+  + '<w:tcW w:w="4500" w:type="dxa"/>'
+  + '<w:tcBorders>'
+  + '<w:tl2br w:val="single" w:sz="8" w:space="0" w:color="FF0000"/>'
+  + '</w:tcBorders>'
+  + '</w:tcPr>'
+  + '<w:p><w:r><w:t>项目/月份</w:t></w:r></w:p>'
+  + '</w:tc>'
+  + '<w:tc>'
+  + '<w:tcPr>'
+  + '<w:tcW w:w="4500" w:type="dxa"/>'
+  + '<w:tcBorders>'
+  + '<w:tr2bl w:val="dashed" w:sz="12" w:space="0" w:color="0000FF"/>'
+  + '</w:tcBorders>'
+  + '</w:tcPr>'
+  + '<w:p><w:r><w:t>反斜线</w:t></w:r></w:p>'
+  + '</w:tc>'
+  + '</w:tr>'
+  + '<w:tr>'
+  + '<w:tc>'
+  + '<w:tcPr>'
+  + '<w:tcW w:w="4500" w:type="dxa"/>'
+  + '<w:tcBorders>'
+  + '<w:tl2br w:val="double" w:sz="6" w:space="0" w:color="008000"/>'
+  + '<w:tr2bl w:val="dotted" w:sz="6" w:space="0" w:color="800080"/>'
+  + '</w:tcBorders>'
+  + '</w:tcPr>'
+  + '<w:p><w:r><w:t>交叉双斜线</w:t></w:r></w:p>'
+  + '</w:tc>'
+  + '<w:tc>'
+  + '<w:tcPr><w:tcW w:w="4500" w:type="dxa"/></w:tcPr>'
+  + '<w:p><w:r><w:t>普通单元格</w:t></w:r></w:p>'
+  + '</w:tc>'
+  + '</w:tr>'
+  + '</w:tbl>'
+  + '<w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>'
+  + '</w:body>'
+  + '</w:document>'
+
+const diagRoundTrip = runConverterRoundTrip(diagonalBordersDocumentXml)
+const { blocks } = toFlowBlocks(diagRoundTrip.schema)
+const tableBlock = blocks.find((b) => b.kind === 'table')
+assert.ok(tableBlock, 'toFlowBlocks must produce a table block for diagonal border document')
+
+const cell1Borders = tableBlock.rows[0]?.cells[0]?.attrs?.borders
+const cell2Borders = tableBlock.rows[0]?.cells[1]?.attrs?.borders
+const cell3Borders = tableBlock.rows[1]?.cells[0]?.attrs?.borders
+const cell4Borders = tableBlock.rows[1]?.cells[1]?.attrs?.borders
+
+assert.equal(cell1Borders?.tl2br?.style, 'single', 'cell 1 must extract tl2br style')
+assert.equal(cell1Borders?.tl2br?.color?.toUpperCase(), '#FF0000', 'cell 1 must extract tl2br color')
+assert.ok(typeof cell1Borders?.tl2br?.width === 'number' && cell1Borders.tl2br.width > 0, 'cell 1 must extract positive tl2br width')
+assert.equal(cell1Borders?.tr2bl, undefined, 'cell 1 must not have tr2bl')
+
+assert.equal(cell2Borders?.tr2bl?.style, 'dashed', 'cell 2 must extract tr2bl style')
+assert.equal(cell2Borders?.tr2bl?.color?.toUpperCase(), '#0000FF', 'cell 2 must extract tr2bl color')
+assert.ok(typeof cell2Borders?.tr2bl?.width === 'number' && cell2Borders.tr2bl.width > 0, 'cell 2 must extract positive tr2bl width')
+assert.equal(cell2Borders?.tl2br, undefined, 'cell 2 must not have tl2br')
+
+assert.equal(cell3Borders?.tl2br?.style, 'double', 'cell 3 must extract tl2br double style')
+assert.equal(cell3Borders?.tl2br?.color?.toUpperCase(), '#008000', 'cell 3 must extract tl2br color')
+assert.equal(cell3Borders?.tr2bl?.style, 'dotted', 'cell 3 must extract tr2bl dotted style')
+assert.equal(cell3Borders?.tr2bl?.color?.toUpperCase(), '#800080', 'cell 3 must extract tr2bl color')
+
+assert.equal(cell4Borders?.tl2br, undefined, 'control cell 4 must not have tl2br')
+assert.equal(cell4Borders?.tr2bl, undefined, 'control cell 4 must not have tr2bl')
+
+// Verify DOCX XML export preserves original w:tl2br and w:tr2bl nodes
+assert.match(
+  diagRoundTrip.xml,
+  /<w:tl2br\b(?=[^>]*w:val="single")(?=[^>]*w:sz="8")(?=[^>]*w:color="FF0000")[^>]*\/>/,
+  'exported XML must preserve cell 1 w:tl2br definition',
+)
+assert.match(
+  diagRoundTrip.xml,
+  /<w:tr2bl\b(?=[^>]*w:val="dashed")(?=[^>]*w:sz="12")(?=[^>]*w:color="0000FF")[^>]*\/>/,
+  'exported XML must preserve cell 2 w:tr2bl definition',
+)
+assert.match(
+  diagRoundTrip.xml,
+  /<w:tl2br\b(?=[^>]*w:val="double")(?=[^>]*w:sz="6")(?=[^>]*w:color="008000")[^>]*\/>/,
+  'exported XML must preserve cell 3 w:tl2br double definition',
+)
+assert.match(
+  diagRoundTrip.xml,
+  /<w:tr2bl\b(?=[^>]*w:val="dotted")(?=[^>]*w:sz="6")(?=[^>]*w:color="800080")[^>]*\/>/,
+  'exported XML must preserve cell 3 w:tr2bl dotted definition',
+)
+
+console.log('SuperDoc table cell diagonal border extraction and round-trip checks passed')
+}
