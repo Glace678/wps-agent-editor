@@ -23,17 +23,31 @@ export function markTableRowInsertTarget(
   if (next) next.setAttribute('data-notepad-row-insert-after', 'true')
 }
 
+export interface TableRowBounds {
+  row: HTMLTableRowElement
+  top: number
+  bottom: number
+}
+
 export function markTableSelected(
   previous: HTMLTableElement | null,
   next: HTMLTableElement | null,
 ): void {
   if (previous && previous !== next) {
-    previous.removeAttribute('data-notepad-table-selected')
-    previous.removeAttribute('aria-selected')
+    if (previous.hasAttribute('data-notepad-table-selected')) {
+      previous.removeAttribute('data-notepad-table-selected')
+    }
+    if (previous.hasAttribute('aria-selected')) {
+      previous.removeAttribute('aria-selected')
+    }
   }
   if (next) {
-    next.setAttribute('data-notepad-table-selected', 'true')
-    next.setAttribute('aria-selected', 'true')
+    if (next.getAttribute('data-notepad-table-selected') !== 'true') {
+      next.setAttribute('data-notepad-table-selected', 'true')
+    }
+    if (next.getAttribute('aria-selected') !== 'true') {
+      next.setAttribute('aria-selected', 'true')
+    }
   }
 }
 
@@ -49,20 +63,50 @@ export function markTableRowRangeSelected(
   table: HTMLTableElement,
   start: HTMLTableRowElement | null,
   end: HTMLTableRowElement | null,
+  directRows?: readonly HTMLTableRowElement[],
 ): void {
-  const rows = getDirectRows(table)
+  const rows = directRows ?? getDirectRows(table)
   const startIndex = start ? rows.indexOf(start) : -1
   const endIndex = end ? rows.indexOf(end) : -1
   if (startIndex < 0 || endIndex < 0) return
 
   const first = Math.min(startIndex, endIndex)
   const last = Math.max(startIndex, endIndex)
-  clearTableRowSelection(table)
-  rows.slice(first, last + 1).forEach((row) => {
-    row.setAttribute('data-notepad-row-selected', 'true')
-  })
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]
+    const shouldSelect = i >= first && i <= last
+    const isSelected = row.getAttribute('data-notepad-row-selected') === 'true'
+    if (shouldSelect && !isSelected) {
+      row.setAttribute('data-notepad-row-selected', 'true')
+    } else if (!shouldSelect && row.hasAttribute('data-notepad-row-selected')) {
+      row.removeAttribute('data-notepad-row-selected')
+    }
+  }
   const allRowsSelected = first === 0 && last === rows.length - 1
   markTableSelected(table, allRowsSelected ? table : null)
+}
+
+export function measureTableRowBounds(
+  table: HTMLTableElement,
+  directRows?: readonly HTMLTableRowElement[],
+): TableRowBounds[] {
+  const rows = directRows ?? getDirectRows(table)
+  return rows.map((row) => {
+    const rect = row.getBoundingClientRect()
+    return { row, top: rect.top, bottom: rect.bottom }
+  })
+}
+
+export function tableRowAtPointFromBounds(
+  bounds: readonly TableRowBounds[],
+  clientY: number,
+): HTMLTableRowElement | null {
+  for (const entry of bounds) {
+    if (clientY >= entry.top && clientY <= entry.bottom) {
+      return entry.row
+    }
+  }
+  return null
 }
 
 export function tableRowAtPoint(

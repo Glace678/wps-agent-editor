@@ -1,3 +1,5 @@
+import type { TableRowBounds } from './table'
+
 export interface SelectionRange {
   start: number
   end: number
@@ -12,6 +14,8 @@ export interface TableDragCandidate {
   startX: number
   startY: number
   selected: boolean
+  directRows?: HTMLTableRowElement[]
+  rowBounds?: TableRowBounds[] | null
 }
 
 export interface PendingTableInsertion {
