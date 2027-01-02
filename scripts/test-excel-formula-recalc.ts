@@ -712,6 +712,7 @@ async function main(): Promise<void> {
     runThreeDReferenceSuite(core, label)
     runCellTextToIndexListInvalidationSuite(core, label)
     runSevenScenarioFullRecalcParitySuite(core, label)
+    runCrossSheetApiAndTopologicalRecalcSuite(core, label)
   }
 
   console.log('test-excel-formula-recalc passed')
@@ -1276,6 +1277,204 @@ function runSevenScenarioFullRecalcParitySuite(core: CoreModule, label: string):
     core.updateCell(ctx, 1, 0, undefined, '50')
     assert.equal(m[0][1]?.v, 60)
     assertFullRecalcParity(core, ctx, `${label}-scenario7-defined-names`)
+  }
+}
+
+function runCrossSheetApiAndTopologicalRecalcSuite(core: CoreModule, label: string): void {
+  // 1. Active sheet is Sheet1 (s1); api.calculateFormula(ctx, 's2') updates Sheet2!B1 without polluting Sheet1!B1 or Sheet1.calcChain.
+  {
+    const s1Data = makeMatrix(3, 3)
+    s1Data[0][0] = makeNumCell(2)
+    s1Data[0][1] = makeFormulaCell('=A1*2', 4)
+    const s2Data = makeMatrix(3, 3)
+    s2Data[0][0] = makeNumCell(5)
+    s2Data[0][1] = makeFormulaCell('=A1*10', 0)
+    const s1: Sheet = {
+      id: 's1',
+      name: 'Sheet1',
+      order: 0,
+      row: 3,
+      column: 3,
+      data: s1Data,
+      calcChain: [{ r: 0, c: 1, id: 's1', func: [true, 4, '=A1*2'] }],
+    }
+    const s2: Sheet = {
+      id: 's2',
+      name: 'Sheet2',
+      order: 1,
+      row: 3,
+      column: 3,
+      data: s2Data,
+      calcChain: [{ r: 0, c: 1, id: 's2', func: [true, 0, '=A1*10'] }],
+    }
+    const ctx = core.defaultContext({} as Parameters<CoreModule['defaultContext']>[0])
+    core.ensureSheetIndex([s1, s2], () => 'fallback')
+    ctx.luckysheetfile = [s1, s2]
+    ctx.currentSheetId = 's1'
+    core.setFormulaCellInfoMap(ctx, s1.calcChain!, s1Data)
+    core.setFormulaCellInfoMap(ctx, s2.calcChain!, s2Data)
+
+    core.api.calculateFormula(ctx, 's2')
+    assert.equal(ctx.currentSheetId, 's1', `[${label}] active sheet must remain s1`)
+    assert.equal(s2Data[0][1]?.v, 50, `[${label}] Sheet2!B1 must recalculate to 50`)
+    assert.equal(s2Data[0][1]?.f, '=A1*10', `[${label}] Sheet2!B1 formula must be preserved`)
+    assert.equal(s1Data[0][1]?.v, 4, `[${label}] Sheet1!B1 must not be overwritten`)
+    assert.equal(s1Data[0][1]?.f, '=A1*2', `[${label}] Sheet1!B1 formula must not be erased`)
+    assert.equal(s1.calcChain?.length, 1, `[${label}] Sheet1.calcChain must remain intact`)
+    assert.equal(s2.calcChain?.length, 1, `[${label}] Sheet2.calcChain must remain intact`)
+  }
+
+  // 2. Active sheet is Sheet1 (s1); api.setCellValue(ctx, 0, 1, '=A1*10', null, { id: 's2' }) writes only to Sheet2!B1 and Sheet2.calcChain.
+  {
+    const s1Data = makeMatrix(3, 3)
+    s1Data[0][0] = makeNumCell(2)
+    s1Data[0][1] = makeFormulaCell('=A1*2', 4)
+    const s2Data = makeMatrix(3, 3)
+    s2Data[0][0] = makeNumCell(7)
+    const s1: Sheet = {
+      id: 's1',
+      name: 'Sheet1',
+      order: 0,
+      row: 3,
+      column: 3,
+      data: s1Data,
+      calcChain: [{ r: 0, c: 1, id: 's1', func: [true, 4, '=A1*2'] }],
+    }
+    const s2: Sheet = {
+      id: 's2',
+      name: 'Sheet2',
+      order: 1,
+      row: 3,
+      column: 3,
+      data: s2Data,
+      calcChain: [],
+    }
+    const ctx = core.defaultContext({} as Parameters<CoreModule['defaultContext']>[0])
+    core.ensureSheetIndex([s1, s2], () => 'fallback')
+    ctx.luckysheetfile = [s1, s2]
+    ctx.currentSheetId = 's1'
+    core.setFormulaCellInfoMap(ctx, s1.calcChain!, s1Data)
+
+    core.api.setCellValue(ctx, 0, 1, '=A1*10', null, { id: 's2' })
+    assert.equal(ctx.currentSheetId, 's1', `[${label}] active sheet must remain s1 after setCellValue`)
+    assert.equal(s2Data[0][1]?.f, '=A1*10', `[${label}] Sheet2!B1 must receive formula`)
+    assert.equal(s2Data[0][1]?.v, 70, `[${label}] Sheet2!B1 must evaluate against Sheet2!A1`)
+    assert.equal(s2.calcChain?.some((entry) => entry.r === 0 && entry.c === 1 && entry.id === 's2'), true, `[${label}] Sheet2.calcChain must register B1`)
+    assert.equal(s1Data[0][1]?.f, '=A1*2', `[${label}] Sheet1!B1 formula must remain untouched`)
+    assert.equal(s1Data[0][1]?.v, 4, `[${label}] Sheet1!B1 value must remain untouched`)
+    assert.equal(s1.calcChain?.length, 1, `[${label}] Sheet1.calcChain must remain untouched`)
+  }
+
+  // 3. Upward reference chain A1=A2+1, A2=A3+1, A3=10 converges in a single api.calculateFormula(ctx, 's1') call.
+  {
+    const s1Data = makeMatrix(4, 2)
+    s1Data[0][0] = makeFormulaCell('=A2+1', 3)
+    s1Data[1][0] = makeFormulaCell('=A3+1', 2)
+    s1Data[2][0] = makeNumCell(10)
+    const s1: Sheet = {
+      id: 's1',
+      name: 'Sheet1',
+      order: 0,
+      row: 4,
+      column: 2,
+      data: s1Data,
+      calcChain: [
+        { r: 0, c: 0, id: 's1', func: [true, 3, '=A2+1'] },
+        { r: 1, c: 0, id: 's1', func: [true, 2, '=A3+1'] },
+      ],
+    }
+    const ctx = core.defaultContext({} as Parameters<CoreModule['defaultContext']>[0])
+    core.ensureSheetIndex([s1], () => 's1')
+    ctx.luckysheetfile = [s1]
+    ctx.currentSheetId = 's1'
+    core.setFormulaCellInfoMap(ctx, s1.calcChain!, s1Data)
+
+    core.api.calculateFormula(ctx, 's1')
+    assert.equal(s1Data[1][0]?.v, 11, `[${label}] A2 must converge to 11 in single recalc`)
+    assert.equal(s1Data[0][0]?.v, 12, `[${label}] A1 must converge to 12 in single recalc`)
+  }
+
+  // 4. Cross-sheet dependency Sheet1!C1=Sheet2!B1*2, Sheet2!B1=A1*10 converges in a single parameterless api.calculateFormula(ctx).
+  {
+    const s1Data = makeMatrix(3, 4)
+    s1Data[0][2] = makeFormulaCell('=Sheet2!B1*2', 100)
+    const s2Data = makeMatrix(3, 4)
+    s2Data[0][0] = makeNumCell(5)
+    s2Data[0][1] = makeFormulaCell('=A1*10', 50)
+    const s1: Sheet = {
+      id: 's1',
+      name: 'Sheet1',
+      order: 0,
+      row: 3,
+      column: 4,
+      data: s1Data,
+      calcChain: [{ r: 0, c: 2, id: 's1', func: [true, 100, '=Sheet2!B1*2'] }],
+    }
+    const s2: Sheet = {
+      id: 's2',
+      name: 'Sheet2',
+      order: 1,
+      row: 3,
+      column: 4,
+      data: s2Data,
+      calcChain: [{ r: 0, c: 1, id: 's2', func: [true, 50, '=A1*10'] }],
+    }
+    const ctx = core.defaultContext({} as Parameters<CoreModule['defaultContext']>[0])
+    core.ensureSheetIndex([s1, s2], () => 'fallback')
+    ctx.luckysheetfile = [s1, s2]
+    ctx.currentSheetId = 's1'
+    core.setFormulaCellInfoMap(ctx, s1.calcChain!, s1Data)
+    core.setFormulaCellInfoMap(ctx, s2.calcChain!, s2Data)
+
+    core.api.setCellValue(ctx, 0, 0, 9, null, { id: 's2' })
+    core.api.calculateFormula(ctx)
+    assert.equal(s2Data[0][1]?.v, 90, `[${label}] Sheet2!B1 must converge to 90`)
+    assert.equal(s1Data[0][2]?.v, 180, `[${label}] Sheet1!C1 must converge to 180`)
+  }
+
+  // 5. Explicit range topological recalc updates only formulas inside range.
+  {
+    const s1Data = makeMatrix(4, 2)
+    s1Data[0][0] = makeFormulaCell('=A2+1', 0)
+    s1Data[1][0] = makeFormulaCell('=A3+1', 0)
+    s1Data[2][0] = makeNumCell(20)
+    s1Data[0][1] = makeFormulaCell('=999', 0)
+    const s1: Sheet = {
+      id: 's1',
+      name: 'Sheet1',
+      order: 0,
+      row: 4,
+      column: 2,
+      data: s1Data,
+      calcChain: [
+        { r: 0, c: 0, id: 's1', func: [true, 0, '=A2+1'] },
+        { r: 1, c: 0, id: 's1', func: [true, 0, '=A3+1'] },
+        { r: 0, c: 1, id: 's1', func: [true, 0, '=999'] },
+      ],
+    }
+    const ctx = core.defaultContext({} as Parameters<CoreModule['defaultContext']>[0])
+    core.ensureSheetIndex([s1], () => 's1')
+    ctx.luckysheetfile = [s1]
+    ctx.currentSheetId = 's1'
+    core.setFormulaCellInfoMap(ctx, s1.calcChain!, s1Data)
+
+    core.api.calculateFormula(ctx, 's1', { row: [0, 1], column: [0, 0] })
+    assert.equal(s1Data[1][0]?.v, 21, `[${label}] in-range A2 must recalculate`)
+    assert.equal(s1Data[0][0]?.v, 22, `[${label}] in-range A1 must recalculate in topological order`)
+    assert.equal(s1Data[0][1]?.v, 0, `[${label}] out-of-range B1 must remain untouched`)
+  }
+
+  // 6. Workbook without formulas short-circuits cleanly on calculateFormula.
+  {
+    const s1Data = makeMatrix(2, 2)
+    s1Data[0][0] = makeNumCell(42)
+    const s1: Sheet = { id: 's1', name: 'Plain', order: 0, row: 2, column: 2, data: s1Data, calcChain: [] }
+    const ctx = core.defaultContext({} as Parameters<CoreModule['defaultContext']>[0])
+    core.ensureSheetIndex([s1], () => 's1')
+    ctx.luckysheetfile = [s1]
+    ctx.currentSheetId = 's1'
+    core.api.calculateFormula(ctx)
+    assert.equal(s1Data[0][0]?.v, 42, `[${label}] plain workbook must remain intact`)
   }
 }
 
