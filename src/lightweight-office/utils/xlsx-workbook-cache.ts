@@ -8,7 +8,9 @@ import { onPreparedFileCacheInvalidate } from './file-io'
 import type { FileBaselineStat } from './save-conflict'
 import type { XlsxUnmodeledPartsDetectionResult } from './xlsx-charts'
 import {
+  attachWorkbookMetadataToSheets,
   extractWorkbookMetadataFromSheets,
+  WORKBOOK_METADATA_CARRIER_KEY,
   type XlsxWorkbookMetadata,
 } from './xlsx-defined-names'
 
@@ -230,6 +232,27 @@ function clonePlainValue<T>(value: T, seen: WeakMap<object, unknown>): T {
     }
     return out as unknown as T
   }
+  if (ArrayBuffer.isView(value)) {
+    let copy: ArrayBufferView
+    if (value instanceof Uint8Array) {
+      copy = new Uint8Array(value)
+    } else {
+      const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice()
+      if (value instanceof DataView) {
+        copy = new DataView(bytes.buffer)
+      } else {
+        const TypedArrayCtor = value.constructor as new (buffer: ArrayBuffer) => ArrayBufferView
+        copy = new TypedArrayCtor(bytes.buffer)
+      }
+    }
+    seen.set(value, copy)
+    return copy as unknown as T
+  }
+  if (value instanceof ArrayBuffer) {
+    const copy = value.slice(0)
+    seen.set(value, copy)
+    return copy as unknown as T
+  }
   if (!isPlainObject(value)) return value
   const out: Record<string, unknown> = Object.getPrototypeOf(value) === null ? Object.create(null) : {}
   seen.set(value, out)
@@ -318,12 +341,13 @@ function cloneSheetConfig(
   return copy
 }
 
-function cloneSheet(sheet: Sheet): Sheet {
+function cloneSheet(sheet: Sheet, stripWorkbookMetadata = false): Sheet {
   if (!isPlainObject(sheet)) return sheet
   const seen = new WeakMap<object, unknown>()
   const copy: Record<string, unknown> = {}
   seen.set(sheet, copy)
   for (const key of Object.keys(sheet)) {
+    if (stripWorkbookMetadata && key === WORKBOOK_METADATA_CARRIER_KEY) continue
     const val = (sheet as Record<string, unknown>)[key]
     if (val === null || typeof val !== 'object') copy[key] = val
     else if (key === 'data' && Array.isArray(val)) copy[key] = cloneCellMatrix(val as (Cell | null)[][], seen)
@@ -334,10 +358,19 @@ function cloneSheet(sheet: Sheet): Sheet {
   return copy as Sheet
 }
 
-function cloneSheetsSnapshot(sheets: readonly Sheet[]): Sheet[] {
+function stripWorkbookMetadataFromSheetShallow(sheet: Sheet): Sheet {
+  if (!isPlainObject(sheet) || !(WORKBOOK_METADATA_CARRIER_KEY in sheet)) {
+    return sheet
+  }
+  const copy: Record<string, unknown> = { ...sheet }
+  delete copy[WORKBOOK_METADATA_CARRIER_KEY]
+  return copy as Sheet
+}
+
+function cloneSheetsSnapshot(sheets: readonly Sheet[], stripWorkbookMetadata = false): Sheet[] {
   const cloned = new Array<Sheet>(sheets.length)
   for (let i = 0; i < sheets.length; i += 1) {
-    cloned[i] = cloneSheet(sheets[i])
+    cloned[i] = cloneSheet(sheets[i], stripWorkbookMetadata)
   }
   return cloned
 }
@@ -349,7 +382,7 @@ function cloneWorkbookMetadata(
   if (typeof structuredClone === 'function') {
     return structuredClone(metadata) as XlsxWorkbookMetadata
   }
-  return JSON.parse(JSON.stringify(metadata)) as XlsxWorkbookMetadata
+  return clonePlainValue(metadata, new WeakMap<object, unknown>())
 }
 
 function evictOldestIfNeeded(incomingBytes: number): void {
@@ -394,15 +427,20 @@ export function getCachedWorkbookEntry(
   entry.lastAccessedAt = Date.now()
   workbookCache.delete(key)
   workbookCache.set(key, entry)
+  const clonedSheets = cloneSheetsSnapshot(entry.sheets)
+  const clonedWorkbookMetadata = cloneWorkbookMetadata(entry.workbookMetadata)
+  if (clonedWorkbookMetadata) {
+    attachWorkbookMetadataToSheets(clonedSheets, clonedWorkbookMetadata)
+  }
   return {
-    sheets: cloneSheetsSnapshot(entry.sheets),
+    sheets: clonedSheets,
     fingerprint: entry.fingerprint,
     hasUnsupportedCharts: entry.hasUnsupportedCharts,
     unsupportedChartCount: entry.unsupportedChartCount,
     unmodeledParts: entry.unmodeledParts
       ? { ...entry.unmodeledParts, counts: { ...entry.unmodeledParts.counts } }
       : undefined,
-    workbookMetadata: cloneWorkbookMetadata(entry.workbookMetadata),
+    workbookMetadata: clonedWorkbookMetadata,
   }
 }
 
@@ -449,7 +487,8 @@ export function setCachedWorkbookSheets(
   if (!stat || stat.modifiedAt == null || sheets.length === 0) {
     return
   }
-  const estimatedBytes = estimateWorkbookSheetsBytes(sheets, metadata?.workbookMetadata)
+  const effectiveMetadata = metadata?.workbookMetadata ?? extractWorkbookMetadataFromSheets(sheets)
+  const estimatedBytes = estimateWorkbookSheetsBytes(sheets, effectiveMetadata)
   const { maxSingleWorkbookBytes, maxCacheBytes } = currentWorkbookCacheBudget()
   if (estimatedBytes > maxSingleWorkbookBytes || estimatedBytes > maxCacheBytes) {
     invalidateCachedWorkbookSheets(filePath)
@@ -465,8 +504,8 @@ export function setCachedWorkbookSheets(
 
   evictOldestIfNeeded(estimatedBytes)
   const storedSheets = options?.skipClone === true
-    ? [...sheets]
-    : cloneSheetsSnapshot(sheets)
+    ? sheets.map(stripWorkbookMetadataFromSheetShallow)
+    : cloneSheetsSnapshot(sheets, true)
   workbookCache.set(key, {
     size: stat.size,
     modifiedAt: stat.modifiedAt,
@@ -477,7 +516,7 @@ export function setCachedWorkbookSheets(
     unmodeledParts: metadata?.unmodeledParts
       ? { ...metadata.unmodeledParts, counts: { ...metadata.unmodeledParts.counts } }
       : undefined,
-    workbookMetadata: cloneWorkbookMetadata(metadata?.workbookMetadata),
+    workbookMetadata: cloneWorkbookMetadata(effectiveMetadata),
     estimatedBytes,
     lastAccessedAt: Date.now(),
   })

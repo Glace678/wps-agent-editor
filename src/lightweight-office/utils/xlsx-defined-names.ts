@@ -43,7 +43,7 @@ export interface ImportedSheetIdentity {
   rawName?: string
 }
 
-const WORKBOOK_METADATA_CARRIER_KEY = '__waeWorkbookMetadata'
+export const WORKBOOK_METADATA_CARRIER_KEY = '__waeWorkbookMetadata'
 const COPIED_FROM_SHEET_ID_KEY = '__copiedFromSheetId'
 
 type SheetWithWorkbookMetadata = Sheet & {
