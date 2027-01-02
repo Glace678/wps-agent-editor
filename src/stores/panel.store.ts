@@ -24,12 +24,12 @@ export const PANEL_MAX_HEIGHT_RATIO = 0.55
 export const PANEL_FALLBACK_MAX_HEIGHT = 800
 
 export function getPanelMaxHeight(viewportHeight?: number): number {
-  const effectiveViewport =
-    viewportHeight !== undefined
-      ? viewportHeight
-      : typeof window !== 'undefined' && Number.isFinite(window.innerHeight) && window.innerHeight > 0
-        ? window.innerHeight
-        : undefined
+  let effectiveViewport: number | undefined
+  if (viewportHeight !== undefined) {
+    effectiveViewport = viewportHeight
+  } else if (typeof window !== 'undefined') {
+    effectiveViewport = window.innerHeight
+  }
   if (effectiveViewport === undefined || !Number.isFinite(effectiveViewport) || effectiveViewport <= 0) {
     return PANEL_FALLBACK_MAX_HEIGHT
   }
@@ -38,9 +38,8 @@ export function getPanelMaxHeight(viewportHeight?: number): number {
 
 export function clampHeight(height: number, viewportHeight?: number): number {
   const maxHeight = getPanelMaxHeight(viewportHeight)
-  return Number.isFinite(height)
-    ? Math.max(PANEL_MIN_HEIGHT, Math.min(maxHeight, height))
-    : Math.max(PANEL_MIN_HEIGHT, Math.min(maxHeight, 200))
+  const normalized = Number.isFinite(height) ? height : 200
+  return Math.max(PANEL_MIN_HEIGHT, Math.min(maxHeight, normalized))
 }
 
 function loadHeight(): number {
