@@ -34,6 +34,16 @@ export interface PresentationAnimationRuntime {
 const MAX_PPTX_INPUT_BYTES = 100 * 1024 * 1024
 const MAX_PPTX_ENTRIES = 10000
 const OFFICE_RELATIONSHIPS_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+const STRICT_OFFICE_RELATIONSHIPS_NS = 'http://purl.oclc.org/ooxml/officeDocument/relationships'
+const OFFICE_RELATIONSHIPS_NAMESPACES = new Set([
+  OFFICE_RELATIONSHIPS_NS,
+  STRICT_OFFICE_RELATIONSHIPS_NS,
+])
+const OFFICE_DOCUMENT_REL_TYPES = new Set([
+  `${OFFICE_RELATIONSHIPS_NS}/officeDocument`,
+  `${STRICT_OFFICE_RELATIONSHIPS_NS}/officeDocument`,
+])
+const DEFAULT_PRESENTATION_PATH = 'ppt/presentation.xml'
 const MAX_PPTX_SLIDES = 1000
 const MAX_SLIDE_XML_BYTES = 5 * 1024 * 1024
 const ZIP_EXTRACT_CONCURRENCY = 6
@@ -88,7 +98,49 @@ export interface PptxZipXmlReader {
 
 interface OpenedPptxZip {
   zip: JSZip
+  entryByLowerPath: Map<string, JSZip.JSZipObject>
   slidePaths: string[]
+}
+
+function findZipEntry(
+  zip: JSZip,
+  entryByLowerPath: ReadonlyMap<string, JSZip.JSZipObject>,
+  targetPath: string,
+): JSZip.JSZipObject | null {
+  if (!targetPath) return null
+  const exact = zip.file(targetPath)
+  if (exact && !exact.dir) return exact
+  const normalized = normalizeZipPath('', targetPath)
+  if (!normalized) return null
+  return entryByLowerPath.get(normalized.toLowerCase()) ?? null
+}
+
+function getSlideRelationshipId(
+  element: Element,
+  relationshipTargets: ReadonlyMap<string, string>,
+): string | null {
+  const direct =
+    element.getAttributeNS(OFFICE_RELATIONSHIPS_NS, 'id')
+    || element.getAttributeNS(STRICT_OFFICE_RELATIONSHIPS_NS, 'id')
+    || element.getAttribute('r:id')
+  if (direct) return direct
+
+  const attributes = Array.from(element.attributes)
+  const namespacedMatch = attributes.find(
+    (attribute) =>
+      attribute.localName === 'id'
+      && attribute.namespaceURI !== null
+      && OFFICE_RELATIONSHIPS_NAMESPACES.has(attribute.namespaceURI),
+  )
+  if (namespacedMatch?.value) return namespacedMatch.value
+
+  const prefixedFallback = attributes.find(
+    (attribute) =>
+      attribute.name.includes(':')
+      && attribute.localName === 'id'
+      && relationshipTargets.has(attribute.value),
+  )
+  return prefixedFallback?.value || null
 }
 
 export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
@@ -113,13 +165,60 @@ export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
     openPromise = (async () => {
       const zip = await JSZip.loadAsync(buffer)
       if (disposed) return null
-      if (Object.keys(zip.files).length > MAX_PPTX_ENTRIES) {
+      if (Object.keys(zip.files).length > MAX_PPTX_ENTRIES || typeof DOMParser === 'undefined') {
         sourceInput = null
         return null
       }
-      const presentationEntry = zip.file('ppt/presentation.xml')
-      const relationshipsEntry = zip.file('ppt/_rels/presentation.xml.rels')
-      if (!presentationEntry || !relationshipsEntry || typeof DOMParser === 'undefined') {
+
+      const entryByLowerPath = new Map<string, JSZip.JSZipObject>()
+      for (const [name, entry] of Object.entries(zip.files)) {
+        if (entry.dir) continue
+        const normalized = normalizeZipPath('', name).toLowerCase()
+        if (normalized && !entryByLowerPath.has(normalized)) {
+          entryByLowerPath.set(normalized, entry)
+        }
+      }
+
+      const parser = new DOMParser()
+      let presentationPath = DEFAULT_PRESENTATION_PATH
+      const rootRelsEntry = findZipEntry(zip, entryByLowerPath, '_rels/.rels')
+      if (rootRelsEntry) {
+        const rootRelsXml = await rootRelsEntry.async('string')
+        if (disposed) return null
+        const rootRelsDocument = parser.parseFromString(rootRelsXml, 'application/xml')
+        if (!rootRelsDocument.querySelector('parsererror')) {
+          for (const relationship of allElements(rootRelsDocument).filter(
+            (element) => element.localName === 'Relationship',
+          )) {
+            if ((relationship.getAttribute('TargetMode') ?? '').toLowerCase() === 'external') {
+              continue
+            }
+            const type = relationship.getAttribute('Type')
+            const target = relationship.getAttribute('Target')
+            if (type && OFFICE_DOCUMENT_REL_TYPES.has(type) && target) {
+              const resolved = normalizeZipPath('', target)
+              if (resolved) {
+                presentationPath = resolved
+                break
+              }
+            }
+          }
+        }
+      }
+
+      const normalizedPresentationPath = normalizeZipPath('', presentationPath) || DEFAULT_PRESENTATION_PATH
+      const lastSlash = normalizedPresentationPath.lastIndexOf('/')
+      const presentationDir = lastSlash >= 0 ? normalizedPresentationPath.slice(0, lastSlash) : ''
+      const presentationFileName = lastSlash >= 0
+        ? normalizedPresentationPath.slice(lastSlash + 1)
+        : normalizedPresentationPath
+      const presentationRelsPath = presentationDir
+        ? `${presentationDir}/_rels/${presentationFileName}.rels`
+        : `_rels/${presentationFileName}.rels`
+
+      const presentationEntry = findZipEntry(zip, entryByLowerPath, normalizedPresentationPath)
+      const relationshipsEntry = findZipEntry(zip, entryByLowerPath, presentationRelsPath)
+      if (!presentationEntry || !relationshipsEntry) {
         sourceInput = null
         return null
       }
@@ -130,7 +229,6 @@ export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
       ])
       if (disposed) return null
 
-      const parser = new DOMParser()
       const presentationDocument = parser.parseFromString(presentationXml, 'application/xml')
       const relationshipsDocument = parser.parseFromString(relationshipsXml, 'application/xml')
       if (presentationDocument.querySelector('parsererror') || relationshipsDocument.querySelector('parsererror')) {
@@ -142,38 +240,49 @@ export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
       for (const relationship of allElements(relationshipsDocument).filter(
         (element) => element.localName === 'Relationship',
       )) {
+        if ((relationship.getAttribute('TargetMode') ?? '').toLowerCase() === 'external') {
+          continue
+        }
         const id = relationship.getAttribute('Id')
         const target = relationship.getAttribute('Target')
-        if (id && target) relationshipTargets.set(id, target)
+        if (id && target) {
+          const normalizedTarget = normalizeZipPath(presentationDir, target)
+          if (normalizedTarget) relationshipTargets.set(id, normalizedTarget)
+        }
       }
 
-      const orderedPaths = allElements(presentationDocument)
-        .filter((element) => element.localName === 'sldId')
-        .map((element) => (
-          element.getAttributeNS(OFFICE_RELATIONSHIPS_NS, 'id')
-          || element.getAttribute('r:id')
-          || Array.from(element.attributes).find(
-            (attribute) => attribute.localName === 'id' && attribute.namespaceURI === OFFICE_RELATIONSHIPS_NS,
-          )?.value
-          || null
-        ))
-        .map((relationshipId) => relationshipId ? relationshipTargets.get(relationshipId) : undefined)
-        .filter((target): target is string => Boolean(target))
-        .map((target) => normalizeZipPath('ppt', target))
+      const presentationElements = allElements(presentationDocument)
+      const hasSlideIdList = presentationElements.some(
+        (element) => element.localName === 'sldIdLst' || element.localName === 'sldId',
+      )
 
-      const paths = orderedPaths.length > 0
-        ? orderedPaths
-        : Object.keys(zip.files)
-          .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
+      let paths: string[]
+      if (hasSlideIdList) {
+        paths = presentationElements
+          .filter((element) => element.localName === 'sldId')
+          .map((element) => {
+            const relationshipId = getSlideRelationshipId(element, relationshipTargets)
+            return relationshipId ? (relationshipTargets.get(relationshipId) ?? '') : ''
+          })
+      } else {
+        const slidesPrefix = `${presentationDir ? `${presentationDir}/` : ''}slides/`.toLowerCase()
+        paths = Array.from(entryByLowerPath.entries())
+          .filter(([lowerPath]) => {
+            if (!lowerPath.startsWith(slidesPrefix)) return false
+            return /^slide\d+\.xml$/i.test(lowerPath.slice(slidesPrefix.length))
+          })
+          .map(([, entry]) => entry.name)
           .sort((left, right) => {
             const leftNumber = Number(left.match(/slide(\d+)\.xml$/i)?.[1] ?? 0)
             const rightNumber = Number(right.match(/slide(\d+)\.xml$/i)?.[1] ?? 0)
             return leftNumber - rightNumber
           })
+      }
 
       if (disposed) return null
       openedZip = {
         zip,
+        entryByLowerPath,
         slidePaths: paths.slice(0, MAX_PPTX_SLIDES),
       }
       sourceInput = null
@@ -196,7 +305,7 @@ export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
       if (disposed || !opened) return ''
       const slidePath = opened.slidePaths[slideIndex]
       if (!slidePath) return ''
-      const entry = opened.zip.file(slidePath)
+      const entry = findZipEntry(opened.zip, opened.entryByLowerPath, slidePath)
       if (!entry) return ''
       const text = await entry.async('string')
       if (disposed) return ''
@@ -209,8 +318,8 @@ export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
       if (disposed || !opened) return []
       const requested = slideIndexes ? new Set(slideIndexes) : null
       return boundedMap(opened.slidePaths, ZIP_EXTRACT_CONCURRENCY, async (slidePath, index) => {
-        if (disposed || (requested && !requested.has(index))) return ''
-        const entry = opened.zip.file(slidePath)
+        if (disposed || !slidePath || (requested && !requested.has(index))) return ''
+        const entry = findZipEntry(opened.zip, opened.entryByLowerPath, slidePath)
         if (!entry) return ''
         const text = await entry.async('string')
         if (disposed) return ''
