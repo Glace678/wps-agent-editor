@@ -117,7 +117,7 @@ index ee16c86..ba9a0f8 100644
      }
    }
 diff --git a/node_modules/@formulajs/formulajs/lib/math-trig.js b/node_modules/@formulajs/formulajs/lib/math-trig.js
-index e73e801..86a04e5 100644
+index e73e801..87cbcf6 100644
 --- a/node_modules/@formulajs/formulajs/lib/math-trig.js
 +++ b/node_modules/@formulajs/formulajs/lib/math-trig.js
 @@ -744,7 +744,7 @@ exports.ROUND = function(number, digits) {
@@ -155,11 +155,223 @@ index e73e801..86a04e5 100644
      }
    }
  
+@@ -1174,50 +1169,69 @@ exports.SUMIF = function (range, criteria, sumRange) {
+ 
+ exports.SUMIFS = function() {
+   var args = utils.argsToArray(arguments);
+-  var range = utils.parseNumberArray(utils.flatten(args.shift()));
+-
+-  if (range instanceof Error) {
+-    return range;
++  if (args.length < 3 || (args.length - 1) % 2 !== 0) {
++    return error.value;
+   }
+-
+-  var criterias = args;
+-  var criteriaLength = criterias.length / 2;
+-
+-  for (var i = 0; i < criteriaLength; i++) {
+-    criterias[i * 2] = utils.flatten(criterias[i * 2]);
++  if (args[0] instanceof Error) {
++    return args[0];
++  }
++  var sumRange = utils.flatten(args[0]);
++  if (sumRange instanceof Error) {
++    return sumRange;
+   }
+ 
+-  var result = 0;
++  var criteriaLength = (args.length - 1) / 2;
++  var criteriaRanges = [];
++  var matchers = [];
++  var hasUnmatchable = false;
+ 
+-  for (var i = 0; i < range.length; i++) {
+-    var isMeetCondition = false;
++  for (var j = 0; j < criteriaLength; j++) {
++    var rawCriteriaRange = args[2 * j + 1];
++    if (rawCriteriaRange instanceof Error) {
++      return rawCriteriaRange;
++    }
++    var criteriaRange = utils.flatten(rawCriteriaRange);
++    if (criteriaRange instanceof Error) {
++      return criteriaRange;
++    }
++    if (criteriaRange.length !== sumRange.length) {
++      return error.value;
++    }
++    criteriaRanges.push(criteriaRange);
+ 
+-    for (var j = 0; j < criteriaLength; j++) {
+-      var valueToTest = criterias[j * 2][i];
+-      var criteria = criterias[j * 2 + 1];
+-      var isWildcard = criteria === void 0 || criteria === '*';
+-      var computedResult = false;
++    var criteria = args[2 * j + 2];
++    if (criteria === undefined || criteria === null || criteria instanceof Error) {
++      hasUnmatchable = true;
++      matchers.push(null);
++    } else {
++      matchers.push(utils.compileExcelCriteria(criteria));
++    }
++  }
+ 
+-      if (isWildcard) {
+-        computedResult = true;
+-      } else {
+-        var tokenizedCriteria = evalExpression.parse(criteria + '');
+-        var tokens = [evalExpression.createToken(valueToTest, evalExpression.TOKEN_TYPE_LITERAL)].concat(tokenizedCriteria);
++  if (hasUnmatchable) {
++    return 0;
++  }
+ 
+-        computedResult = evalExpression.compute(tokens);
+-      }
++  var result = 0;
++
++  for (var i = 0; i < sumRange.length; i++) {
++    var isMeetCondition = true;
+ 
+-      // Criterias are calculated as AND so any `false` breakes the loop as unmeet condition
+-      if (!computedResult) {
++    for (var k = 0; k < criteriaLength; k++) {
++      if (!matchers[k](criteriaRanges[k][i])) {
+         isMeetCondition = false;
+         break;
+       }
+-
+-      isMeetCondition = true;
+     }
+ 
+     if (isMeetCondition) {
+-      result += range[i];
++      var sumValue = sumRange[i];
++      if (sumValue instanceof Error) {
++        return sumValue;
++      }
++      if (typeof sumValue === 'number' && !isNaN(sumValue)) {
++        result += sumValue;
++      }
+     }
+   }
+ 
 diff --git a/node_modules/@formulajs/formulajs/lib/statistical.js b/node_modules/@formulajs/formulajs/lib/statistical.js
-index aa758d8..9694954 100644
+index aa758d8..aa040d3 100644
 --- a/node_modules/@formulajs/formulajs/lib/statistical.js
 +++ b/node_modules/@formulajs/formulajs/lib/statistical.js
-@@ -491,21 +491,18 @@ exports.COUNTBLANK = function() {
+@@ -125,54 +125,80 @@ exports.AVERAGEIF = function(range, criteria, average_range) {
+ };
+ 
+ exports.AVERAGEIFS = function() {
+-  // Does not work with multi dimensional ranges yet!
+-  // http://office.microsoft.com/en-001/excel-help/averageifs-function-HA010047493.aspx
+   var args = utils.argsToArray(arguments);
++  if (args.length < 3 || (args.length - 1) % 2 !== 0) {
++    return error.value;
++  }
++  if (args[0] instanceof Error) {
++    return args[0];
++  }
++  var averageRange = utils.flatten(args[0]);
++  if (averageRange instanceof Error) {
++    return averageRange;
++  }
++
+   var criteriaLength = (args.length - 1) / 2;
+-  var range = utils.flatten(args[0]);
+-  var count = 0;
+-  var result = 0;
++  var criteriaRanges = [];
++  var matchers = [];
++  var hasUnmatchable = false;
++
++  for (var j = 0; j < criteriaLength; j++) {
++    var rawCriteriaRange = args[2 * j + 1];
++    if (rawCriteriaRange instanceof Error) {
++      return rawCriteriaRange;
++    }
++    var criteriaRange = utils.flatten(rawCriteriaRange);
++    if (criteriaRange instanceof Error) {
++      return criteriaRange;
++    }
++    if (criteriaRange.length !== averageRange.length) {
++      return error.value;
++    }
++    criteriaRanges.push(criteriaRange);
+ 
+-  for (var i = 0; i < range.length; i++) {
+-    var isMeetCondition = false;
++    var criteria = args[2 * j + 2];
++    if (criteria === undefined || criteria === null || criteria instanceof Error) {
++      hasUnmatchable = true;
++      matchers.push(null);
++    } else {
++      matchers.push(utils.compileExcelCriteria(criteria));
++    }
++  }
+ 
+-    for (var j = 0; j < criteriaLength; j++) {
+-      var value = args[2 * j + 1][i];
+-      var criteria = args[2 * j + 2];
+-      var isWildcard = criteria === void 0 || criteria === '*';
+-      var computedResult = false;
++  if (hasUnmatchable) {
++    return error.div0;
++  }
+ 
+-      if (isWildcard) {
+-        computedResult = true;
+-      } else {
+-        var tokenizedCriteria = evalExpression.parse(criteria + '');
+-        var tokens = [evalExpression.createToken(value, evalExpression.TOKEN_TYPE_LITERAL)].concat(tokenizedCriteria);
++  var count = 0;
++  var result = 0;
+ 
+-        computedResult = evalExpression.compute(tokens);
+-      }
++  for (var i = 0; i < averageRange.length; i++) {
++    var isMeetCondition = true;
+ 
+-      // Criterias are calculated as AND so any `false` breakes the loop as unmeet condition
+-      if (!computedResult) {
++    for (var k = 0; k < criteriaLength; k++) {
++      if (!matchers[k](criteriaRanges[k][i])) {
+         isMeetCondition = false;
+         break;
+       }
+-
+-      isMeetCondition = true;
+     }
+ 
+     if (isMeetCondition) {
+-      result += range[i];
+-      count++;
++      var avgValue = averageRange[i];
++      if (avgValue instanceof Error) {
++        return avgValue;
++      }
++      if (typeof avgValue === 'number' && !isNaN(avgValue)) {
++        result += avgValue;
++        count++;
++      }
+     }
+   }
+ 
+-  var average = result / count;
+-
+-  if (isNaN(average)) {
+-    return 0;
+-  } else {
+-    return average;
++  if (count === 0) {
++    return error.div0;
+   }
++
++  return result / count;
+ };
+ 
+ exports.BETA = {};
+@@ -491,21 +517,18 @@ exports.COUNTBLANK = function() {
  
  exports.COUNTIF = function(range, criteria) {
    range = utils.flatten(range);
@@ -186,6 +398,79 @@ index aa758d8..9694954 100644
 -    if (evalExpression.compute(tokens)) {
 +    if (matcher(range[i])) {
        matches++;
+     }
+   }
+@@ -515,30 +538,55 @@ exports.COUNTIF = function(range, criteria) {
+ 
+ exports.COUNTIFS = function() {
+   var args = utils.argsToArray(arguments);
+-  var results = new Array(utils.flatten(args[0]).length);
+-
+-  for (var i = 0; i < results.length; i++) {
+-    results[i] = true;
++  if (args.length < 2 || args.length % 2 !== 0) {
++    return error.value;
+   }
+-  for (i = 0; i < args.length; i += 2) {
+-    var range = utils.flatten(args[i]);
+-    var criteria = args[i + 1];
+-    var isWildcard = criteria === void 0 || criteria === '*';
+ 
+-    if (!isWildcard) {
+-      var tokenizedCriteria = evalExpression.parse(criteria + '');
++  var criteriaLength = args.length / 2;
++  var criteriaRanges = [];
++  var matchers = [];
++  var expectedLength = -1;
++  var hasUnmatchable = false;
+ 
+-      for (var j = 0; j < range.length; j++) {
+-        var value = range[j];
+-        var tokens = [evalExpression.createToken(value, evalExpression.TOKEN_TYPE_LITERAL)].concat(tokenizedCriteria);
++  for (var j = 0; j < criteriaLength; j++) {
++    var rawRange = args[2 * j];
++    if (rawRange instanceof Error) {
++      return rawRange;
++    }
++    var range = utils.flatten(rawRange);
++    if (range instanceof Error) {
++      return range;
++    }
++    if (expectedLength === -1) {
++      expectedLength = range.length;
++    } else if (range.length !== expectedLength) {
++      return error.value;
++    }
++    criteriaRanges.push(range);
+ 
+-        results[j] = results[j] && evalExpression.compute(tokens);
+-      }
++    var criteria = args[2 * j + 1];
++    if (criteria === undefined || criteria === null || criteria instanceof Error) {
++      hasUnmatchable = true;
++      matchers.push(null);
++    } else {
++      matchers.push(utils.compileExcelCriteria(criteria));
+     }
+   }
++
++  if (hasUnmatchable) {
++    return 0;
++  }
++
+   var result = 0;
+-  for (i = 0; i < results.length; i++) {
+-    if (results[i]) {
++  for (var i = 0; i < expectedLength; i++) {
++    var isMeetCondition = true;
++    for (var k = 0; k < criteriaLength; k++) {
++      if (!matchers[k](criteriaRanges[k][i])) {
++        isMeetCondition = false;
++        break;
++      }
++    }
++    if (isMeetCondition) {
+       result++;
      }
    }
 diff --git a/node_modules/@formulajs/formulajs/lib/text.js b/node_modules/@formulajs/formulajs/lib/text.js
