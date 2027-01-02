@@ -292,7 +292,9 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && /fixTables:\s*\(\)\s*=>\s*\(\{\s*state,\s*dispatch\s*\}\)\s*=>\s*\{\s*const tr = (?:require_SuperConverter\.)?fixTables\(state\);\s*if \(!tr\) return false;\s*if \(dispatch\) dispatch\(tr\);\s*return true;\s*\}/.test(source)
+      && !/if \(dispatch\) (?:require_SuperConverter\.)?fixTables\(state\);/.test(source),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
