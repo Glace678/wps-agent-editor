@@ -688,6 +688,345 @@ async function runTests() {
       })
       console.log('PASS  CollaborationChat derives neutral/warmed/partial/high cache badge tones')
     }
+
+    // -------------------------------------------------------------------------
+    // Test 6: AgentReasoningPicker preserves valid reasoning across agent/model
+    //         switches without unmounting, and still normalizes invalid values
+    // -------------------------------------------------------------------------
+    {
+      const openAiWithO3: ProviderDefinition = {
+        ...openAiProvider,
+        models: [
+          ...openAiProvider.models,
+          {
+            id: 'o3',
+            name: 'o3',
+            reasoning: true,
+            reasoningOptions: [{ type: 'effort', values: ['low', 'medium', 'high'] }],
+          },
+        ],
+      }
+      const anthropicProvider: ProviderDefinition = {
+        id: 'anthropic',
+        name: 'Anthropic',
+        api: 'https://api.anthropic.com/v1',
+        env: ['ANTHROPIC_API_KEY'],
+        npm: '@ai-sdk/anthropic',
+        protocol: 'anthropic',
+        models: [
+          { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', reasoning: true },
+        ],
+      }
+
+      invalidateProviderCatalog()
+      providersApi.list = async () => [openAiWithO3, anthropicProvider]
+      providersApi.get = async (id: string) => {
+        if (id === 'openai') {
+          return openAiWithO3
+        }
+        if (id === 'anthropic') {
+          return anthropicProvider
+        }
+        return null
+      }
+      await loadProviderCatalog({ force: true })
+
+      const selectedCalls: Array<{ target: string; selection: AgentReasoningSelection }> = []
+      const root = createRoot(container)
+      const renderPicker = (
+        providerId: string,
+        model: string,
+        value: AgentReasoningSelection,
+        target: string,
+      ) => React.createElement(
+        TooltipProvider,
+        null,
+        React.createElement(AgentReasoningPicker, {
+          providerId,
+          model,
+          value,
+          disabled: false,
+          onSelect: async (selection: AgentReasoningSelection) => {
+            selectedCalls.push({ target, selection })
+          },
+        }),
+      )
+
+      // 6a: openai/gpt-4o (auto) -> anthropic/claude-sonnet-4-6 (effort: max)
+      await act(async () => {
+        root.render(renderPicker('openai', 'gpt-4o', { kind: 'auto' }, 'gpt-4o'))
+      })
+      assert.equal(selectedCalls.length, 0)
+
+      await act(async () => {
+        root.render(renderPicker('anthropic', 'claude-sonnet-4-6', { kind: 'effort', value: 'max' }, 'sonnet-from-gpt4o'))
+      })
+      assert.equal(
+        selectedCalls.length,
+        0,
+        'Switching from openai/gpt-4o to anthropic/claude-sonnet-4-6 (effort: max) must not trigger stale-profile normalization',
+      )
+      const sonnetTrigger = container.querySelector('[data-testid="agent-reasoning-trigger"]') as HTMLButtonElement | null
+      assert.ok(sonnetTrigger, 'Reasoning trigger should render for claude-sonnet-4-6')
+      assert.equal(sonnetTrigger.disabled, false, 'claude-sonnet-4-6 reasoning trigger must be enabled')
+
+      // 6b: openai/o3 (effort: high) -> anthropic/claude-sonnet-4-6 (effort: max)
+      await act(async () => {
+        root.render(renderPicker('openai', 'o3', { kind: 'effort', value: 'high' }, 'o3'))
+      })
+      assert.equal(selectedCalls.length, 0, 'o3 supports effort: high and must not trigger normalization')
+
+      await act(async () => {
+        root.render(renderPicker('anthropic', 'claude-sonnet-4-6', { kind: 'effort', value: 'max' }, 'sonnet-from-o3'))
+      })
+      assert.equal(
+        selectedCalls.length,
+        0,
+        'Switching from openai/o3 (no max) to anthropic/claude-sonnet-4-6 (effort: max) must not overwrite max with auto',
+      )
+
+      // 6c: Illegal selection for claude-sonnet-4-6 (effort: xhigh) must still normalize to auto once aligned
+      await act(async () => {
+        root.render(renderPicker('anthropic', 'claude-sonnet-4-6', { kind: 'effort', value: 'xhigh' }, 'sonnet-illegal-xhigh'))
+      })
+      assert.ok(
+        selectedCalls.length >= 1,
+        'Illegal effort: xhigh on anthropic/claude-sonnet-4-6 must normalize to auto',
+      )
+      assert.deepEqual(
+        selectedCalls[selectedCalls.length - 1],
+        { target: 'sonnet-illegal-xhigh', selection: { kind: 'auto' } },
+        'Illegal effort: xhigh on claude-sonnet-4-6 must normalize to { kind: "auto" }',
+      )
+
+      await act(async () => {
+        root.unmount()
+      })
+      console.log('PASS  AgentReasoningPicker preserves valid effort:max across switches and normalizes illegal effort:xhigh')
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 7: AgentReasoningPicker does not reset reasoning while uncached
+    //         provider profile is loading asynchronously, and normalizes after ready
+    // -------------------------------------------------------------------------
+    {
+      const anthropicProvider: ProviderDefinition = {
+        id: 'anthropic',
+        name: 'Anthropic',
+        api: 'https://api.anthropic.com/v1',
+        env: ['ANTHROPIC_API_KEY'],
+        npm: '@ai-sdk/anthropic',
+        protocol: 'anthropic',
+        models: [
+          { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', reasoning: true },
+        ],
+      }
+
+      invalidateProviderCatalog()
+      let resolveAnthropic!: (provider: ProviderDefinition | null) => void
+      let anthropicPendingPromise = new Promise<ProviderDefinition | null>((resolve) => {
+        resolveAnthropic = resolve
+      })
+
+      providersApi.list = async () => [openAiProvider]
+      providersApi.get = async (id: string) => {
+        if (id === 'openai') {
+          return openAiProvider
+        }
+        if (id === 'anthropic') {
+          return anthropicPendingPromise
+        }
+        return null
+      }
+      // Warm only openai; leave anthropic uncached
+      await loadProviderCatalog({ force: true })
+
+      const selectedCalls: AgentReasoningSelection[] = []
+      const root = createRoot(container)
+      const renderPicker = (
+        providerId: string,
+        model: string,
+        value: AgentReasoningSelection,
+      ) => React.createElement(
+        TooltipProvider,
+        null,
+        React.createElement(AgentReasoningPicker, {
+          providerId,
+          model,
+          value,
+          disabled: false,
+          onSelect: async (selection: AgentReasoningSelection) => {
+            selectedCalls.push(selection)
+          },
+        }),
+      )
+
+      await act(async () => {
+        root.render(renderPicker('openai', 'gpt-4o', { kind: 'auto' }))
+      })
+      assert.equal(selectedCalls.length, 0)
+
+      // Switch to uncached anthropic/claude-sonnet-4-6 with valid effort: max
+      await act(async () => {
+        root.render(renderPicker('anthropic', 'claude-sonnet-4-6', { kind: 'effort', value: 'max' }))
+      })
+      assert.equal(
+        selectedCalls.length,
+        0,
+        'Uncached provider switch must not invoke onSelect while profile is loading',
+      )
+
+      await act(async () => {
+        resolveAnthropic(anthropicProvider)
+        await anthropicPendingPromise
+      })
+      assert.equal(
+        selectedCalls.length,
+        0,
+        'Valid effort: max on anthropic/claude-sonnet-4-6 must remain preserved after async profile load',
+      )
+
+      // Now invalidate cache and switch back -> uncached anthropic with illegal effort: xhigh
+      invalidateProviderCatalog()
+      await loadProviderCatalog({ force: true })
+      anthropicPendingPromise = new Promise<ProviderDefinition | null>((resolve) => {
+        resolveAnthropic = resolve
+      })
+
+      await act(async () => {
+        root.render(renderPicker('openai', 'gpt-4o', { kind: 'auto' }))
+      })
+      await act(async () => {
+        root.render(renderPicker('anthropic', 'claude-sonnet-4-6', { kind: 'effort', value: 'xhigh' }))
+      })
+      assert.equal(
+        selectedCalls.length,
+        0,
+        'Must not normalize illegal selection before uncached target profile resolves',
+      )
+
+      await act(async () => {
+        resolveAnthropic(anthropicProvider)
+        await anthropicPendingPromise
+      })
+      assert.equal(
+        selectedCalls.length,
+        1,
+        'Illegal effort: xhigh must normalize to auto once async target profile resolves',
+      )
+      assert.deepEqual(selectedCalls[0], { kind: 'auto' })
+
+      await act(async () => {
+        root.unmount()
+      })
+      console.log('PASS  AgentReasoningPicker gates normalization while uncached provider profile is pending')
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 8: AgentSidebar switching active agent from gpt-4o to claude-sonnet-4-6
+    //         (effort: max) must not trigger handleSaveAgent / overwrite config
+    // -------------------------------------------------------------------------
+    {
+      const anthropicProvider: ProviderDefinition = {
+        id: 'anthropic',
+        name: 'Anthropic',
+        api: 'https://api.anthropic.com/v1',
+        env: ['ANTHROPIC_API_KEY'],
+        npm: '@ai-sdk/anthropic',
+        protocol: 'anthropic',
+        models: [
+          { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', reasoning: true },
+        ],
+      }
+      const gpt4oAgent: AgentConfig = {
+        id: 'agent-gpt4o',
+        name: 'GPT-4o Agent',
+        role: 'Assistant',
+        systemPrompt: 'Help',
+        providerId: 'openai',
+        model: 'gpt-4o',
+        reasoning: { kind: 'auto' },
+        color: '#6366f1',
+        enabled: true,
+      }
+      const sonnetAgent: AgentConfig = {
+        id: 'agent-sonnet',
+        name: 'Sonnet Max Agent',
+        role: 'Reviewer',
+        systemPrompt: 'Review',
+        providerId: 'anthropic',
+        model: 'claude-sonnet-4-6',
+        reasoning: { kind: 'effort', value: 'max' },
+        color: '#10b981',
+        enabled: true,
+      }
+
+      invalidateProviderCatalog()
+      const savedAgents: AgentConfig[] = []
+      providersApi.list = async () => [openAiProvider, anthropicProvider]
+      providersApi.get = async (id: string) => {
+        if (id === 'openai') {
+          return openAiProvider
+        }
+        if (id === 'anthropic') {
+          return anthropicProvider
+        }
+        return null
+      }
+      providersApi.detectOllama = async () => ({ available: false, models: [] })
+      providersApi.auth.getAll = async () => ({
+        openai: { configured: true, type: 'api' },
+        anthropic: { configured: true, type: 'api' },
+      })
+      agentsApi.list = async () => [gpt4oAgent, sonnetAgent]
+      agentsApi.save = async (agent: AgentConfig) => {
+        savedAgents.push(agent)
+        return [gpt4oAgent, sonnetAgent].map((item) => (item.id === agent.id ? agent : item))
+      }
+      agentsApi.conversations.list = async () => []
+
+      await loadProviderCatalog({ force: true })
+      useAgentStore.setState({
+        agents: [gpt4oAgent, sonnetAgent],
+        activeAgentId: gpt4oAgent.id,
+        messages: {},
+        conversationSummaries: [],
+        isRunning: false,
+      })
+
+      const root = createRoot(container)
+      await act(async () => {
+        root.render(
+          React.createElement(
+            TooltipProvider,
+            null,
+            React.createElement(AgentSidebar, {}),
+          ),
+        )
+      })
+      assert.equal(savedAgents.length, 0, 'Initial AgentSidebar mount must not save agents')
+
+      // Switch active agent to sonnetAgent (effort: max)
+      await act(async () => {
+        useAgentStore.getState().setActiveAgentId(sonnetAgent.id)
+      })
+      assert.equal(
+        savedAgents.length,
+        0,
+        'Switching active agent from gpt-4o to claude-sonnet-4-6 (effort: max) must not overwrite agent reasoning config',
+      )
+      const activeAfterSwitch = useAgentStore.getState().agents.find((item: AgentConfig) => item.id === sonnetAgent.id)
+      assert.deepEqual(
+        activeAfterSwitch?.reasoning,
+        { kind: 'effort', value: 'max' },
+        'Target agent reasoning must remain { kind: "effort", value: "max" } after switching',
+      )
+
+      await act(async () => {
+        root.unmount()
+      })
+      console.log('PASS  AgentSidebar switching from gpt-4o to claude-sonnet-4-6 preserves effort:max without saving')
+    }
   } finally {
     providersApi.list = origProvidersList
     providersApi.get = origProvidersGet
