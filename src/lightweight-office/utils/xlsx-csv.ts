@@ -246,6 +246,9 @@ export function sheetsToCsvBuffer(sheets: Sheet[]): ArrayBuffer {
           .join('')
       }
     }
+    if (text.length === 0) {
+      continue
+    }
     let rowMap = rowsByIndex.get(entry.r)
     if (!rowMap) {
       rowMap = new Map<number, string>()
