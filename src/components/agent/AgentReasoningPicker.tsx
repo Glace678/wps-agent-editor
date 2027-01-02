@@ -24,6 +24,19 @@ interface AgentReasoningPickerProps {
   onSelect: (selection: AgentReasoningSelection) => Promise<void>
 }
 
+interface KeyedReasoningProfile {
+  key: string
+  profile: AgentReasoningProfile | null
+}
+
+function getCachedAgentReasoningProfile(
+  providerId: string,
+  model: string,
+): AgentReasoningProfile | null {
+  const cached = getCachedProvider(providerId)
+  return cached ? resolveAgentReasoningProfile(cached, model) : null
+}
+
 function formatBudget(tokens: number): string {
   if (tokens < 1_024) return String(tokens)
   const value = tokens / 1_024
@@ -38,13 +51,18 @@ export const AgentReasoningPicker = memo(function AgentReasoningPicker({
   onSelect,
 }: AgentReasoningPickerProps) {
   const { language, t } = useTranslation()
-  const [profile, setProfile] = useState<AgentReasoningProfile | null>(() => {
-    const cached = getCachedProvider(providerId)
-    return cached ? resolveAgentReasoningProfile(cached, model) : null
-  })
+  const [catalogVersion, setCatalogVersion] = useState(0)
+  const profileKey = `${catalogVersion}:${providerId}:${model}`
+  const [profileState, setProfileState] = useState<KeyedReasoningProfile>(() => ({
+    key: profileKey,
+    profile: getCachedAgentReasoningProfile(providerId, model),
+  }))
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [catalogVersion, setCatalogVersion] = useState(0)
+  const isProfileAligned = profileState.key === profileKey
+  const profile = isProfileAligned
+    ? profileState.profile
+    : getCachedAgentReasoningProfile(providerId, model)
   const configuredSelectionKey = reasoningSelectionKey(normalizeAgentReasoningSelection(value))
   const configuredSelection = useMemo(
     () => parseReasoningSelectionKey(configuredSelectionKey),
@@ -61,27 +79,54 @@ export const AgentReasoningPicker = memo(function AgentReasoningPicker({
   useEffect(() => {
     let cancelled = false
     const cached = getCachedProvider(providerId)
-    setProfile(cached ? resolveAgentReasoningProfile(cached, model) : null)
     setError(null)
-    if (cached) return () => { cancelled = true }
+    if (cached) {
+      const resolved = resolveAgentReasoningProfile(cached, model)
+      setProfileState((current) => {
+        if (current.key === profileKey && current.profile !== null) {
+          return current
+        }
+        return { key: profileKey, profile: resolved }
+      })
+      return () => {
+        cancelled = true
+      }
+    }
+    setProfileState((current) => {
+      if (current.key === profileKey && current.profile === null) {
+        return current
+      }
+      return { key: profileKey, profile: null }
+    })
     void loadProviderById(providerId).then((provider) => {
-      if (!cancelled) setProfile(resolveAgentReasoningProfile(provider, model))
+      if (!cancelled) {
+        setProfileState({
+          key: profileKey,
+          profile: resolveAgentReasoningProfile(provider, model),
+        })
+      }
     }).catch((loadError) => {
       if (!cancelled) {
         console.error('[AgentReasoningPicker] Failed to load provider profile:', loadError)
       }
     })
-    return () => { cancelled = true }
-  }, [catalogVersion, model, providerId])
+    return () => {
+      cancelled = true
+    }
+  }, [model, profileKey, providerId])
 
   useEffect(() => {
-    if (!profile) return
-    const normalized = normalizeReasoningForProfile(profile, configuredSelection)
-    if (reasoningSelectionsEqual(normalized, configuredSelection)) return
+    if (profileState.key !== profileKey || !profileState.profile) {
+      return
+    }
+    const normalized = normalizeReasoningForProfile(profileState.profile, configuredSelection)
+    if (reasoningSelectionsEqual(normalized, configuredSelection)) {
+      return
+    }
     void onSelect(normalized).catch((selectionError) => {
       console.error('[AgentReasoningPicker] Failed to normalize reasoning selection:', selectionError)
     })
-  }, [configuredSelection, onSelect, profile])
+  }, [configuredSelection, onSelect, profileKey, profileState])
 
   const labelForSelection = useMemo(() => (item: AgentReasoningSelection): string => {
     if (item.kind === 'auto') return t('agentUi.reasoningAuto')
