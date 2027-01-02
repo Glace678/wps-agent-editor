@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
   type DragEvent as ReactDragEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from 'react'
 import { Check, Clock, MoreHorizontal } from 'lucide-react'
@@ -52,18 +53,22 @@ interface RecentFilesProps {
   onOpen: (path: string) => void
 }
 
+const GRID_COL_COUNT = 3
+type GridCol = 0 | 1 | 2
+type GridNavKey = 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight' | 'Home' | 'End'
+const DEFAULT_ACTIVE_CELL: { row: number; col: GridCol } = { row: 0, col: 1 }
+
 interface RecentFileRowProps {
   file: RecentFile
   index: number
   isSelected: boolean
-  isActiveTabStop: boolean
   language: TranslationLanguage
   moreActionsLabel: string
   onOpen: (path: string) => void
   onToggleSelect: (path: string) => void
   onSelectSingle: (path: string) => void
-  onFocusRow: (index: number) => void
-  onNavigateRow: (index: number, key: 'ArrowUp' | 'ArrowDown' | 'Home' | 'End') => void
+  onFocusCell: (row: number, col: GridCol) => void
+  onNavigateCell: (row: number, col: GridCol, key: GridNavKey) => void
   onContextMenu: (event: ReactMouseEvent<HTMLDivElement>, file: RecentFile) => void
   onOpenContextMenuAtElement: (element: HTMLElement, file: RecentFile) => void
   onDragStart: (event: ReactDragEvent<HTMLDivElement>, file: RecentFile) => void
@@ -73,117 +78,141 @@ const RecentFileRow = memo(function RecentFileRow({
   file,
   index,
   isSelected,
-  isActiveTabStop,
   language,
   moreActionsLabel,
   onOpen,
   onToggleSelect,
   onSelectSingle,
-  onFocusRow,
-  onNavigateRow,
+  onFocusCell,
+  onNavigateCell,
   onContextMenu,
   onOpenContextMenuAtElement,
   onDragStart,
 }: RecentFileRowProps) {
+  const handleCellKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, col: GridCol) => {
+    if (col === 1 && event.key === ' ') {
+      event.preventDefault()
+      onSelectSingle(file.path)
+      return
+    }
+    if ((event.shiftKey && event.key === 'F10') || event.key === 'ContextMenu') {
+      event.preventDefault()
+      const row = event.currentTarget.closest<HTMLElement>('[data-recent-file-index]') ?? event.currentTarget
+      onOpenContextMenuAtElement(row, file)
+      return
+    }
+    if (
+      event.key === 'ArrowDown'
+      || event.key === 'ArrowUp'
+      || event.key === 'ArrowLeft'
+      || event.key === 'ArrowRight'
+      || event.key === 'Home'
+      || event.key === 'End'
+    ) {
+      event.preventDefault()
+      onNavigateCell(index, col, event.key)
+    }
+  }
+
   return (
     <div
       data-recent-file-index={index}
       data-agent-attachment-path={file.path}
       draggable
-      role="option"
+      role="row"
       aria-selected={isSelected}
-      tabIndex={isActiveTabStop ? 0 : -1}
+      aria-rowindex={index + 1}
       className={cn(
-        'group flex w-full cursor-default items-center gap-1.5 rounded-lg px-1.5 py-1.5 text-left text-sm outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-primary',
+        'group flex w-full cursor-default items-center gap-1.5 rounded-lg px-1.5 py-1.5 text-left text-sm outline-none hover:bg-accent',
         FILE_LIST_ROW_HOVER_BORDER,
         isSelected && 'bg-accent',
       )}
-      onClick={() => onOpen(file.path)}
-      onFocus={(event) => {
-        if (event.target === event.currentTarget) onFocusRow(index)
-      }}
       onPointerEnter={() => scheduleHoverEditorPreload(file.path)}
       onPointerLeave={cancelHoverEditorPreload}
       onDragStart={(event) => onDragStart(event, file)}
-      onKeyDown={(event) => {
-        if (event.target !== event.currentTarget) return
-        if (event.key === 'Enter') {
-          event.preventDefault()
-          onOpen(file.path)
-        } else if (event.key === ' ') {
-          event.preventDefault()
-          onSelectSingle(file.path)
-        } else if ((event.shiftKey && event.key === 'F10') || event.key === 'ContextMenu') {
-          event.preventDefault()
-          onOpenContextMenuAtElement(event.currentTarget, file)
-        } else if (
-          event.key === 'ArrowDown'
-          || event.key === 'ArrowUp'
-          || event.key === 'Home'
-          || event.key === 'End'
-        ) {
-          event.preventDefault()
-          onNavigateRow(index, event.key)
-        }
-      }}
       onContextMenu={(event) => onContextMenu(event, file)}
     >
-      <button
-        type="button"
-        role="checkbox"
-        aria-checked={isSelected}
-        aria-label={file.name}
-        data-recent-file-select
-        draggable={false}
-        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md outline-none focus-visible:ring-1 focus-visible:ring-primary"
-        onPointerDown={(event) => event.stopPropagation()}
-        onMouseDown={(event) => event.stopPropagation()}
-        onClick={(event) => {
-          event.stopPropagation()
-          onToggleSelect(file.path)
-        }}
-        onDoubleClick={(event) => event.stopPropagation()}
-      >
-        <span
-          aria-hidden="true"
-          className={cn(
-            'flex h-3.5 w-3.5 items-center justify-center rounded-[2px] border transition-colors',
-            isSelected
-              ? 'border-primary bg-primary text-primary-foreground'
-              : 'border-border/90 bg-background text-transparent hover:border-foreground/80 dark:border-white/50 dark:bg-[#202020]',
-          )}
+      <div role="gridcell" aria-colindex={1} className="flex shrink-0 items-center">
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={isSelected}
+          aria-label={file.name}
+          data-recent-file-select
+          data-recent-file-col="0"
+          tabIndex={-1}
+          draggable={false}
+          className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md outline-none focus-visible:ring-1 focus-visible:ring-primary"
+          onFocus={() => onFocusCell(index, 0)}
+          onPointerDown={(event) => event.stopPropagation()}
+          onMouseDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation()
+            onToggleSelect(file.path)
+          }}
+          onDoubleClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => handleCellKeyDown(event, 0)}
         >
-          {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
-        </span>
-      </button>
-      <FileIcon filePath={file.path} />
-      <div className="min-w-0 flex-1">
-        <p className="truncate text-sm font-medium leading-snug transition-colors group-hover:text-primary">
-          {file.name}
-        </p>
-        <p className="flex items-center gap-1.5 text-xs text-muted-foreground whitespace-nowrap">
-          <Clock className="h-3.5 w-3.5 shrink-0" />
-          <span className="truncate">{formatDate(file.openedAt, language)}</span>
-        </p>
+          <span
+            aria-hidden="true"
+            className={cn(
+              'flex h-3.5 w-3.5 items-center justify-center rounded-[2px] border transition-colors',
+              isSelected
+                ? 'border-primary bg-primary text-primary-foreground'
+                : 'border-border/90 bg-background text-transparent hover:border-foreground/80 dark:border-white/50 dark:bg-[#202020]',
+            )}
+          >
+            {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
+          </span>
+        </button>
       </div>
-      <button
-        type="button"
-        data-recent-file-actions
-        draggable={false}
-        aria-label={moreActionsLabel}
-        aria-haspopup="menu"
-        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-muted hover:text-foreground group-hover:text-muted-foreground group-focus-within:text-foreground focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
-        onPointerDown={(event) => event.stopPropagation()}
-        onMouseDown={(event) => event.stopPropagation()}
-        onDoubleClick={(event) => event.stopPropagation()}
-        onClick={(event) => {
-          event.stopPropagation()
-          const row = event.currentTarget.closest<HTMLElement>('[data-recent-file-index]') ?? event.currentTarget
-          onOpenContextMenuAtElement(row, file)
-        }}
-      >
-        <MoreHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-      </button>
+      <div role="gridcell" aria-colindex={2} className="min-w-0 flex-1">
+        <button
+          type="button"
+          data-recent-file-open
+          data-recent-file-col="1"
+          tabIndex={-1}
+          className="flex w-full min-w-0 cursor-default items-center gap-1.5 rounded-md text-left outline-none focus-visible:ring-1 focus-visible:ring-primary"
+          onFocus={() => onFocusCell(index, 1)}
+          onClick={() => onOpen(file.path)}
+          onKeyDown={(event) => handleCellKeyDown(event, 1)}
+        >
+          <FileIcon filePath={file.path} />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-sm font-medium leading-snug transition-colors group-hover:text-primary">
+              {file.name}
+            </span>
+            <span className="flex items-center gap-1.5 text-xs text-muted-foreground whitespace-nowrap">
+              <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">{formatDate(file.openedAt, language)}</span>
+            </span>
+          </span>
+        </button>
+      </div>
+      <div role="gridcell" aria-colindex={3} className="flex shrink-0 items-center">
+        <button
+          type="button"
+          data-recent-file-actions
+          data-recent-file-col="2"
+          tabIndex={-1}
+          draggable={false}
+          aria-label={moreActionsLabel}
+          aria-haspopup="menu"
+          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-muted hover:text-foreground group-hover:text-muted-foreground group-focus-within:text-foreground focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+          onFocus={() => onFocusCell(index, 2)}
+          onPointerDown={(event) => event.stopPropagation()}
+          onMouseDown={(event) => event.stopPropagation()}
+          onDoubleClick={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation()
+            const row = event.currentTarget.closest<HTMLElement>('[data-recent-file-index]') ?? event.currentTarget
+            onOpenContextMenuAtElement(row, file)
+          }}
+          onKeyDown={(event) => handleCellKeyDown(event, 2)}
+        >
+          <MoreHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      </div>
     </div>
   )
 })
@@ -214,44 +243,81 @@ export const RecentFiles = memo(function RecentFiles({
   const [menu, setMenu] = useState<MenuState | null>(null)
   const [dialog, setDialog] = useState<DialogState | null>(null)
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set())
-  const [activeIndex, setActiveIndex] = useState(0)
-  const listboxRef = useRef<HTMLDivElement>(null)
+  const activeCellRef = useRef<{ row: number; col: GridCol }>({ ...DEFAULT_ACTIVE_CELL })
+  const gridRef = useRef<HTMLDivElement>(null)
   const filesRef = useRef(files)
   filesRef.current = files
   const selectedPathsRef = useRef(selectedPaths)
   selectedPathsRef.current = selectedPaths
 
-  // Keep selection valid when the recent-file list changes after an operation.
+  const syncAllTabStops = useCallback((nextRow: number, nextCol: GridCol) => {
+    activeCellRef.current = { row: nextRow, col: nextCol }
+    const grid = gridRef.current
+    if (!grid) {
+      return
+    }
+    const currentStops = grid.querySelectorAll<HTMLButtonElement>('[data-recent-file-col][tabindex="0"]')
+    for (const button of currentStops) {
+      button.tabIndex = -1
+    }
+    const nextButton = grid.querySelector<HTMLButtonElement>(
+      `[data-recent-file-index="${nextRow}"] [data-recent-file-col="${nextCol}"]`,
+    )
+    if (nextButton) {
+      nextButton.tabIndex = 0
+    }
+  }, [])
+
+  // Keep selection and active grid cell valid when the recent-file list changes after an operation.
   useEffect(() => {
     const paths = new Set(files.map((file) => file.path))
     setSelectedPaths((current) => {
-      if (current.size === 0) return current
+      if (current.size === 0) {
+        return current
+      }
       const next = new Set([...current].filter((path) => paths.has(path)))
       return next.size === current.size ? current : next
     })
-    setActiveIndex((current) => {
-      if (files.length === 0) return 0
-      return Math.min(current, files.length - 1)
-    })
-  }, [files])
+    if (files.length === 0) {
+      activeCellRef.current = { ...DEFAULT_ACTIVE_CELL }
+      return
+    }
+    const clampedRow = Math.min(activeCellRef.current.row, files.length - 1)
+    syncAllTabStops(clampedRow, activeCellRef.current.col)
+  }, [files, syncAllTabStops])
 
-  const handleFocusRow = useCallback((index: number) => {
-    setActiveIndex(index)
-  }, [])
+  const handleFocusCell = useCallback((row: number, col: GridCol) => {
+    syncAllTabStops(row, col)
+  }, [syncAllTabStops])
 
-  const handleNavigateRow = useCallback((index: number, key: 'ArrowUp' | 'ArrowDown' | 'Home' | 'End') => {
+  const handleNavigateCell = useCallback((row: number, col: GridCol, key: GridNavKey) => {
     const total = filesRef.current.length
-    if (total === 0) return
-    let nextIndex = index
-    if (key === 'ArrowDown') nextIndex = Math.min(total - 1, index + 1)
-    else if (key === 'ArrowUp') nextIndex = Math.max(0, index - 1)
-    else if (key === 'Home') nextIndex = 0
-    else if (key === 'End') nextIndex = total - 1
-    setActiveIndex(nextIndex)
-    const target = listboxRef.current?.querySelector<HTMLElement>(`[data-recent-file-index="${nextIndex}"]`)
+    if (total === 0) {
+      return
+    }
+    let nextRow = row
+    let nextCol: number = col
+    if (key === 'ArrowDown') {
+      nextRow = Math.min(total - 1, row + 1)
+    } else if (key === 'ArrowUp') {
+      nextRow = Math.max(0, row - 1)
+    } else if (key === 'ArrowLeft') {
+      nextCol = Math.max(0, col - 1)
+    } else if (key === 'ArrowRight') {
+      nextCol = Math.min(GRID_COL_COUNT - 1, col + 1)
+    } else if (key === 'Home') {
+      nextRow = 0
+    } else if (key === 'End') {
+      nextRow = total - 1
+    }
+    const targetCol = nextCol as GridCol
+    syncAllTabStops(nextRow, targetCol)
+    const target = gridRef.current?.querySelector<HTMLButtonElement>(
+      `[data-recent-file-index="${nextRow}"] [data-recent-file-col="${targetCol}"]`,
+    )
     target?.focus()
     target?.scrollIntoView({ block: 'nearest' })
-  }, [])
+  }, [syncAllTabStops])
 
   const handleToggleSelect = useCallback((path: string) => {
     setSelectedPaths((current) => {
@@ -435,14 +501,14 @@ export const RecentFiles = memo(function RecentFiles({
     return <p className="px-4 py-2 text-sm text-muted-foreground">{t('recentFiles.noRecentFiles')}</p>
   }
 
-  const clampedActiveIndex = Math.min(activeIndex, Math.max(0, files.length - 1))
-
   return (
     <div
-      ref={listboxRef}
-      role="listbox"
+      ref={gridRef}
+      role="grid"
       aria-multiselectable="true"
       aria-label={t('notepad.recentFiles')}
+      aria-rowcount={files.length}
+      aria-colcount={GRID_COL_COUNT}
       className="space-y-0.5 px-1 py-1.5 select-none"
     >
       {files.map((file, index) => (
@@ -451,14 +517,13 @@ export const RecentFiles = memo(function RecentFiles({
           file={file}
           index={index}
           isSelected={selectedPaths.has(file.path)}
-          isActiveTabStop={index === clampedActiveIndex}
           language={language}
           moreActionsLabel={`${t('notepad.moreOptions')} - ${file.name}`}
           onOpen={onOpen}
           onToggleSelect={handleToggleSelect}
           onSelectSingle={handleSelectSingle}
-          onFocusRow={handleFocusRow}
-          onNavigateRow={handleNavigateRow}
+          onFocusCell={handleFocusCell}
+          onNavigateCell={handleNavigateCell}
           onContextMenu={handleContextMenu}
           onOpenContextMenuAtElement={handleOpenContextMenuAtElement}
           onDragStart={handleDragStart}
