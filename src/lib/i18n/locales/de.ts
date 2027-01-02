@@ -80,6 +80,7 @@ export const de = {
     documentZoom: 'Dokumentzoom {percent}%',
     externalSaveConflict: 'Diese Datei wurde von einem anderen Programm geändert. Mit OK wird sie neu geladen und diese Änderungen werden verworfen; mit Abbrechen werden die Änderungen unter einem neuen Namen gespeichert.',
     saveAsDirtyTabBlocked: 'Die Zieldatei ist in diesem Fenster bereits mit ungespeicherten Änderungen geöffnet. Speichern oder schließen Sie diesen Tab zuerst oder wählen Sie einen anderen Dateinamen.',
+    saveAsUnsupportedExtension: 'Speichern mit dieser Dateierweiterung wird nicht unterstützt. Bitte als {formats} speichern.',
     externalChangeCleanNotice: 'Diese Datei wurde extern aktualisiert. Laden Sie sie neu, um die neueste Version anzuzeigen.',
     externalChangeDirtyNotice: 'Diese Datei wurde extern geändert, während ungespeicherte Änderungen vorliegen.',
     externalChangeReload: 'Neu laden',

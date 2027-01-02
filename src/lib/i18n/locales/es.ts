@@ -80,6 +80,7 @@ export const es = {
     documentZoom: 'Zoom del documento {percent}%',
     externalSaveConflict: 'Este archivo fue modificado por otro programa. Aceptar lo recarga y descarta estos cambios; Cancelar guarda los cambios con un nombre nuevo.',
     saveAsDirtyTabBlocked: 'El archivo de destino ya está abierto en esta ventana con cambios sin guardar. Guarda o cierra esa pestaña primero, o elige otro nombre de archivo.',
+    saveAsUnsupportedExtension: 'No se puede guardar con esta extensión de archivo. Guárdalo en formato {formats}.',
     externalChangeCleanNotice: 'Este archivo se actualizó externamente. Recárgalo para ver la última versión.',
     externalChangeDirtyNotice: 'Este archivo se modificó externamente mientras tienes cambios sin guardar.',
     externalChangeReload: 'Recargar',

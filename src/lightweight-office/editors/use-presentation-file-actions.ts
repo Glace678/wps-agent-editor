@@ -29,7 +29,9 @@ interface Actions {
 
 async function promptSaveAsTarget(path: string, sourcePath: string): Promise<string | null> {
   const defaultName = path.split(/[/\\]/).pop() || 'presentation.pptx'
-  return selectGuardedSaveAsPath(defaultName, sourcePath)
+  return selectGuardedSaveAsPath(defaultName, sourcePath, {
+    allowedExtensions: ['pptx'],
+  })
 }
 
 export function usePresentationFileActions({

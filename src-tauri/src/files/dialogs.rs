@@ -67,14 +67,22 @@ fn all_files_filter() -> SaveFileFilter {
     make_filter("All files", &["*"])
 }
 
+#[cfg(test)]
 fn default_text_save_filters() -> Vec<SaveFileFilter> {
-    vec![
+    default_text_save_filters_with_strict(false)
+}
+
+fn default_text_save_filters_with_strict(strict_filters: bool) -> Vec<SaveFileFilter> {
+    let mut filters = vec![
         make_filter("Text", &["txt"]),
         make_filter("Markdown", &["md", "markdown"]),
         make_filter("JSON", &["json"]),
         make_filter("Log", &["log"]),
-        all_files_filter(),
-    ]
+    ];
+    if !strict_filters {
+        filters.push(all_files_filter());
+    }
+    filters
 }
 
 fn extract_file_name(default_name: &str) -> Option<&str> {
@@ -101,7 +109,10 @@ fn extract_extension(default_name: &str) -> Option<String> {
     Some(ext.to_ascii_lowercase())
 }
 
-fn sanitize_explicit_filters(explicit_filters: &[SaveFileFilter]) -> Vec<SaveFileFilter> {
+fn sanitize_explicit_filters(
+    explicit_filters: &[SaveFileFilter],
+    allow_all_files_fallback: bool,
+) -> Vec<SaveFileFilter> {
     let mut sanitized = Vec::new();
     let mut has_all_files = false;
 
@@ -146,7 +157,7 @@ fn sanitize_explicit_filters(explicit_filters: &[SaveFileFilter]) -> Vec<SaveFil
         });
     }
 
-    if !sanitized.is_empty() && !has_all_files {
+    if allow_all_files_fallback && !sanitized.is_empty() && !has_all_files {
         sanitized.push(all_files_filter());
     }
     sanitized
@@ -156,15 +167,23 @@ pub fn resolve_save_file_filters(
     default_name: Option<&str>,
     explicit_filters: Option<&[SaveFileFilter]>,
 ) -> Vec<SaveFileFilter> {
+    resolve_save_file_filters_with_strict(default_name, explicit_filters, false)
+}
+
+pub fn resolve_save_file_filters_with_strict(
+    default_name: Option<&str>,
+    explicit_filters: Option<&[SaveFileFilter]>,
+    strict_filters: bool,
+) -> Vec<SaveFileFilter> {
     if let Some(explicit) = explicit_filters {
-        let sanitized = sanitize_explicit_filters(explicit);
+        let sanitized = sanitize_explicit_filters(explicit, !strict_filters);
         if !sanitized.is_empty() {
             return sanitized;
         }
     }
 
     let Some(ext) = default_name.and_then(extract_extension) else {
-        return default_text_save_filters();
+        return default_text_save_filters_with_strict(strict_filters);
     };
 
     let mut filters = match ext.as_str() {
@@ -194,7 +213,7 @@ pub fn resolve_save_file_filters(
             make_filter("Text", &["txt"]),
         ],
         "log" => vec![make_filter("Log", &["log"]), make_filter("Text", &["txt"])],
-        "txt" => return default_text_save_filters(),
+        "txt" => return default_text_save_filters_with_strict(strict_filters),
         "ts" => vec![make_filter("TypeScript", &["ts", "tsx"])],
         "tsx" => vec![make_filter("TypeScript", &["tsx", "ts"])],
         "js" => vec![make_filter("JavaScript", &["js", "jsx"])],
@@ -226,7 +245,9 @@ pub fn resolve_save_file_filters(
         )],
     };
 
-    filters.push(all_files_filter());
+    if !strict_filters {
+        filters.push(all_files_filter());
+    }
     filters
 }
 
@@ -234,8 +255,10 @@ pub fn select_save_file(
     app: &AppHandle,
     default_name: Option<&str>,
     filters: Option<&[SaveFileFilter]>,
+    strict_filters: bool,
 ) -> AppResult<Option<PathBuf>> {
-    let resolved_filters = resolve_save_file_filters(default_name, filters);
+    let resolved_filters =
+        resolve_save_file_filters_with_strict(default_name, filters, strict_filters);
     let mut dialog = app.dialog().file().set_title("Save file");
     for filter in &resolved_filters {
         let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
@@ -464,6 +487,38 @@ mod tests {
                 make_filter("Word Document", &["docx"]),
                 make_filter("All files", &["*"]),
             ]
+        );
+    }
+
+    #[test]
+    fn resolve_save_file_filters_strict_mode_omits_all_files_filter() {
+        assert_eq!(
+            resolve_save_file_filters_with_strict(Some("report.docx"), None, true),
+            vec![make_filter("Word Document", &["docx"])]
+        );
+        assert_eq!(
+            resolve_save_file_filters_with_strict(Some("budget.xlsx"), None, true),
+            vec![
+                make_filter("Excel Workbook", &["xlsx"]),
+                make_filter("CSV", &["csv"]),
+            ]
+        );
+        assert_eq!(
+            resolve_save_file_filters_with_strict(Some("export.csv"), None, true),
+            vec![
+                make_filter("CSV", &["csv"]),
+                make_filter("Excel Workbook", &["xlsx"]),
+            ]
+        );
+        assert_eq!(
+            resolve_save_file_filters_with_strict(Some("deck.pptx"), None, true),
+            vec![make_filter("PowerPoint Presentation", &["pptx"])]
+        );
+
+        let explicit = vec![make_filter("Excel Workbook", &[".xlsx"])];
+        assert_eq!(
+            resolve_save_file_filters_with_strict(Some("budget.xlsx"), Some(&explicit), true),
+            vec![make_filter("Excel Workbook", &["xlsx"])]
         );
     }
 }
