@@ -6,7 +6,11 @@ import {
   type DynamicPageRulesHandle,
   type PrintPageSizeTarget,
 } from './print-page-rules'
-import { bindPrintMediaLifecycle, isPrintMediaActive } from './utils/print-media-lifecycle'
+import {
+  bindPrintMediaLifecycle,
+  isPrintMediaActive,
+  scheduleAsyncPrintRestore,
+} from './utils/print-media-lifecycle'
 
 export const PDF_PRINT_ROOT_ATTR = 'data-pdf-print-root'
 export const PDF_PRINT_PAGE_ATTR = 'data-pdf-print-page'
@@ -75,6 +79,7 @@ export interface PdfPrintControllerOptions {
   maxTotalPixels?: number
   maxPages?: number
   fallbackCleanupMs?: number
+  focusGraceMs?: number
   createObjectURL?: (blob: Blob) => string
   revokeObjectURL?: (url: string) => void
   print?: () => void
@@ -165,7 +170,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
   const revokeUrl = options.revokeObjectURL ?? ((url: string) => URL.revokeObjectURL(url))
   const invokePrint = options.print ?? (() => window.print())
   const decodeImage = options.decodeImage ?? defaultDecodeImage
-  const fallbackMs = options.fallbackCleanupMs ?? DEFAULT_FALLBACK_CLEANUP_MS
+  const fallbackCleanupMs = options.fallbackCleanupMs ?? DEFAULT_FALLBACK_CLEANUP_MS
   const maxPages = typeof options.maxPages === 'number'
     && Number.isFinite(options.maxPages)
     && options.maxPages >= 1
@@ -180,8 +185,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
   let savedScroll: SavedScrollOffset | null = null
   let pendingRaf: number | null = null
   let restoreScrollRaf: number | null = null
-  let fallbackTimer: ReturnType<typeof setTimeout> | null = null
-  let recoveryAttached = false
+  let cancelAsyncRestore: (() => void) | null = null
   const activeBlobUrls: string[] = []
 
   const hasActivePrintState = () => (
@@ -202,10 +206,10 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
     }
   }
 
-  const clearFallbackTimer = () => {
-    if (fallbackTimer !== null) {
-      clearTimeout(fallbackTimer)
-      fallbackTimer = null
+  const clearAsyncRestore = () => {
+    if (cancelAsyncRestore) {
+      cancelAsyncRestore()
+      cancelAsyncRestore = null
     }
   }
 
@@ -255,38 +259,9 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
     }
   }
 
-  const onPostDialogRecovery = () => {
-    if (disposed || !hasActivePrintState() || isPrintMediaActive()) return
-    cleanupAfterPrint()
-  }
-
-  const onVisibilityRecovery = () => {
-    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
-    onPostDialogRecovery()
-  }
-
-  const detachPostDialogRecovery = () => {
-    if (!recoveryAttached) return
-    recoveryAttached = false
-    window.removeEventListener('focus', onPostDialogRecovery)
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', onVisibilityRecovery)
-    }
-  }
-
-  const attachPostDialogRecovery = () => {
-    if (recoveryAttached || disposed || !hasActivePrintState()) return
-    recoveryAttached = true
-    window.addEventListener('focus', onPostDialogRecovery)
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibilityRecovery)
-    }
-  }
-
   const cleanupAfterPrint = () => {
     clearPendingRaf()
-    clearFallbackTimer()
-    detachPostDialogRecovery()
+    clearAsyncRestore()
     activeJobId += 1
     removePageRules()
     removeContainer()
@@ -299,16 +274,6 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
   const cancelPrint = () => {
     options.getClient()?.cancelRenders?.({ scope: 'print' })
     cleanupAfterPrint()
-  }
-
-  const scheduleFallbackCleanup = () => {
-    clearFallbackTimer()
-    if (disposed) return
-    fallbackTimer = setTimeout(() => {
-      fallbackTimer = null
-      if (disposed || isPrintMediaActive()) return
-      cleanupAfterPrint()
-    }, fallbackMs)
   }
 
   const waitForNextFrame = (): Promise<void> => new Promise<void>((resolve) => {
@@ -351,8 +316,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
 
     // Clear any leftover print state before starting a fresh job.
     clearPendingRaf()
-    clearFallbackTimer()
-    detachPostDialogRecovery()
+    clearAsyncRestore()
     removePageRules()
     removeContainer()
     revokeAllBlobUrls()
@@ -499,8 +463,16 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
         throw err
       } finally {
         if (!printThrew && !disposed && jobId === activeJobId && hasActivePrintState()) {
-          attachPostDialogRecovery()
-          scheduleFallbackCleanup()
+          clearAsyncRestore()
+          cancelAsyncRestore = scheduleAsyncPrintRestore({
+            onRestore: () => {
+              if (disposed || !hasActivePrintState()) return
+              cleanupAfterPrint()
+            },
+            isPrintMediaActive,
+            fallbackMs: fallbackCleanupMs,
+            focusGraceMs: options.focusGraceMs,
+          })
         }
       }
       return true
@@ -532,6 +504,7 @@ export function createPdfPrintController(options: PdfPrintControllerOptions): Pd
     if (disposed) return
     const wasPrinting = printing
     disposed = true
+    clearAsyncRestore()
     unbindPrintMedia()
     if (wasPrinting) {
       options.getClient()?.cancelRenders?.({ scope: 'print' })
