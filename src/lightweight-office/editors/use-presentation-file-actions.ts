@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState, type MutableRefObject } from 'react'
 import { desktopApi } from '@/platform'
 import { AppError } from '@/platform/app-error'
 import { confirmDialog } from '@/platform/dialogs'
-import { useTranslation } from '@/lib/i18n/runtime'
+import { useTranslation, type TranslationApi } from '@/lib/i18n/runtime'
 import { isSamePath } from '@/lib/path'
 import { useEditorStore } from '@/stores/editor.store'
 import type { PresentationEditOperation, PresentationEditResult } from '@/types/presentation'
@@ -30,6 +30,33 @@ interface Actions {
 async function promptSaveAsTarget(path: string, sourcePath: string): Promise<string | null> {
   const defaultName = path.split(/[/\\]/).pop() || 'presentation.pptx'
   return selectGuardedSaveAsPath(defaultName, sourcePath)
+}
+
+export function describeEditError(error: unknown, t: TranslationApi['t']): string {
+  const { code, message, details } = AppError.from(error)
+  if (code === 'presentation-cannot-delete-only-slide') return t('presentationViewer.cannotDeleteOnlySlide')
+  if (code === 'dependency-missing') return t('presentationViewer.editorUnavailable')
+  if (code === 'timeout') return t('errors.timeout')
+  if (code === 'file-too-large') return t('errors.file-too-large')
+  if (code === 'conversion-failed') return t('errors.conversion-failed')
+  if (code === 'presentation-too-many-slides') return t('errors.presentation-too-many-slides')
+  if (code === 'presentation-text-too-large') return t('errors.presentation-text-too-large')
+  if (code === 'presentation-reuse-conformance-mismatch') {
+    const record = typeof details === 'object' && details !== null
+      ? (details as Record<string, unknown>)
+      : null
+    const formatConformance = (value: unknown) =>
+      value === 'strict' ? 'Strict OOXML' : value === 'transitional' ? 'Transitional OOXML' : null
+    const source = formatConformance(record?.sourceConformance)
+    const destination = formatConformance(record?.destinationConformance)
+    if (source && destination) {
+      return t('presentationViewer.reuseConformanceMismatch', { source, destination })
+    }
+    return t('errors.presentation-reuse-conformance-mismatch')
+  }
+  if (code.startsWith('presentation-reuse')) return t('presentationViewer.reuseFailed')
+  console.warn('[PresentationViewer] edit operation failed:', code, message)
+  return t('presentationViewer.editFailedGeneric')
 }
 
 export function usePresentationFileActions({
@@ -198,27 +225,7 @@ export function usePresentationFileActions({
     }
   }, [onRegisterSaveAs, saveAs])
 
-  const describeEditError = useCallback((error: unknown) => {
-    const { code, message, details } = AppError.from(error)
-    if (code === 'presentation-cannot-delete-only-slide') return t('presentationViewer.cannotDeleteOnlySlide')
-    if (code === 'dependency-missing') return t('presentationViewer.editorUnavailable')
-    if (code === 'presentation-reuse-conformance-mismatch') {
-      const record = typeof details === 'object' && details !== null
-        ? (details as Record<string, unknown>)
-        : null
-      const formatConformance = (value: unknown) =>
-        value === 'strict' ? 'Strict OOXML' : value === 'transitional' ? 'Transitional OOXML' : null
-      const source = formatConformance(record?.sourceConformance)
-      const destination = formatConformance(record?.destinationConformance)
-      if (source && destination) {
-        return t('presentationViewer.reuseConformanceMismatch', { source, destination })
-      }
-      return t('errors.presentation-reuse-conformance-mismatch')
-    }
-    if (code.startsWith('presentation-reuse')) return t('presentationViewer.reuseFailed')
-    console.warn('[PresentationViewer] edit operation failed:', code, message)
-    return t('presentationViewer.editFailedGeneric')
-  }, [t])
+  const formatEditError = useCallback((error: unknown) => describeEditError(error, t), [t])
 
   const syncDirtyState = useCallback(() => {
     if (file.isDirty) {
@@ -267,10 +274,10 @@ export function usePresentationFileActions({
       }, setEditBusy)
     } catch (error) {
       console.error('[PresentationViewer] Presentation edit failed:', error)
-      setEditError(describeEditError(error))
+      setEditError(formatEditError(error))
       return null
     }
-  }, [adoptEditedSlide, contentChanged, describeEditError, file, onDirty])
+  }, [adoptEditedSlide, contentChanged, file, formatEditError, onDirty])
 
   const inspectSlide = useCallback(async (slideIndex: number) => {
     try {

@@ -123,7 +123,7 @@ export const ja = {
     cancel: 'キャンセル',
     applying: '適用中...',
     cannotDeleteOnlySlide: 'プレゼンテーションには1枚以上のスライドが必要です。',
-    editorUnavailable: '簡易編集には Microsoft PowerPoint または WPS Presentation が必要です。',
+    editorUnavailable: 'この操作に使用できる互換 Office 変換プログラムが見つかりません。LibreOffice、Microsoft PowerPoint、または WPS Presentation をインストールして再試行するか、ファイルを .pptx に変換してください。',
     reuseFailed: '選択したプレゼンテーションのスライドを再利用できませんでした。',
     reuseConformanceMismatch: 'ソースプレゼンテーションが {source} 形式で、現在のプレゼンテーションが {destination} 形式のためスライドを再利用できません。両方を同じ OOXML 形式で保存してから再度インポートしてください。',
     editFailed: 'プレゼンテーションを編集できませんでした: {error}',

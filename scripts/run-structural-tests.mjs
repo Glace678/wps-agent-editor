@@ -225,6 +225,7 @@ export const STRUCTURAL_TESTS = [
   'test-pptx-echarts-lazy-load.mjs',
   'test-pptx-renderer-tab-indent.mjs',
   'test-presentation-animation.ts',
+  'test-presentation-edit-errors.ts',
   'test-presentation-inline-commit-lockout.mjs',
   'test-presentation-inline-field.mjs',
   'test-presentation-lazy-open-and-zip-cache.ts',

@@ -123,7 +123,7 @@ export const de = {
     cancel: 'Abbrechen',
     applying: 'Wird angewendet...',
     cannotDeleteOnlySlide: 'Die Präsentation muss mindestens eine Folie enthalten.',
-    editorUnavailable: 'Für die einfache Bearbeitung ist Microsoft PowerPoint oder WPS Presentation erforderlich.',
+    editorUnavailable: 'Es wurde kein kompatibler Office-Konverter für diesen Vorgang gefunden. Installieren Sie LibreOffice, Microsoft PowerPoint oder WPS Presentation und versuchen Sie es erneut, oder konvertieren Sie die Datei in .pptx.',
     reuseFailed: 'Die ausgewählten Folien konnten nicht wiederverwendet werden.',
     reuseConformanceMismatch: 'Folien können nicht wiederverwendet werden, da die Quelldatei das Format {source} und die aktuelle Präsentation das Format {destination} verwendet. Speichern Sie beide Dateien im selben OOXML-Format und versuchen Sie es erneut.',
     editFailed: 'Die Präsentation konnte nicht bearbeitet werden: {error}',
