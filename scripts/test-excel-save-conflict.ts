@@ -10,7 +10,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { checkSaveConflict, type FileBaselineStat } from '../src/lightweight-office/utils/save-conflict'
+import { AppError } from '../src/platform/app-error'
+import {
+  isFileConflictError,
+  registerSaveConflictDialogHandler,
+  resolveFileConflictChoice,
+  toSaveBaseline,
+  type FileBaselineStat,
+  type SaveConflictResolution,
+} from '../src/lightweight-office/utils/save-conflict'
 import {
   excelSheetsShareContentReferences,
   fingerprintExcelSheets,
@@ -92,26 +100,12 @@ async function runExcelSaveFlow(opts: {
 }): Promise<void> {
   const isCurrent = () => opts.currentFileRef.current === opts.filePath
   const statFn = opts.stat ?? (async (p) => statRealFile(p))
-  const decision = await checkSaveConflict({
-    filePath: opts.filePath,
-    baseline: opts.baselineStatRef.current,
-    stat: statFn,
-    confirm: opts.confirm ?? (() => false),
-    conflictMessage: 'external conflict',
-  })
-  if (!isCurrent()) throw new Error('cancelled')
-  if (decision === 'reload') {
-    opts.onSaveSuccess()
-    opts.onReload?.()
-    return
-  }
 
   let target = opts.savePathRef.current
   const sourceExt = path.extname(opts.filePath).slice(1).toLowerCase()
   const isLegacySource = sourceExt === 'xls' || sourceExt === 'ods'
   if (
-    decision === 'save-as'
-    || !opts.getGrantId(target)
+    !opts.getGrantId(target)
     || (isLegacySource && target === deriveInitialSavePath(opts.filePath))
   ) {
     const defaultName = target.split(/[/\\]/).pop() || 'workbook.xlsx'
@@ -123,10 +117,53 @@ async function runExcelSaveFlow(opts: {
   const snapshot = opts.sheetsRef.current
   const writtenFingerprint = fingerprintExcelSheets(snapshot as never)
   if (!isCurrent()) throw new Error('cancelled')
-  if (opts.writeFile) {
-    await opts.writeFile(target, JSON.stringify(snapshot))
-  } else {
-    fs.writeFileSync(target, JSON.stringify(snapshot), 'utf8')
+  const overwritesOriginal = target === opts.filePath
+  const expectedBaseline = overwritesOriginal ? toSaveBaseline(opts.baselineStatRef.current) : undefined
+  const writeWithBaseline = async (writeTarget: string, forceOverwrite = false) => {
+    if (!forceOverwrite && expectedBaseline && writeTarget === opts.filePath) {
+      const current = await statFn(writeTarget)
+      if (!current.exists || current.size !== expectedBaseline.size || current.modifiedAt !== expectedBaseline.modifiedAtMs) {
+        throw new AppError({
+          code: 'file-conflict',
+          message: 'File was modified externally since it was loaded',
+          details: { modifiedAt: current.modifiedAt, size: current.size, exists: current.exists },
+        })
+      }
+    }
+    if (opts.writeFile) {
+      await opts.writeFile(writeTarget, JSON.stringify(snapshot))
+    } else {
+      fs.writeFileSync(writeTarget, JSON.stringify(snapshot), 'utf8')
+    }
+  }
+  try {
+    await writeWithBaseline(target)
+  } catch (error) {
+    if (!isFileConflictError(error) || !overwritesOriginal) {
+      throw error
+    }
+    const choice = await resolveFileConflictChoice({
+      fileName: target.split(/[/\\]/).pop() || target,
+      filePath: target,
+      confirm: opts.confirm ?? (() => false),
+      conflictMessage: 'external conflict',
+    })
+    if (!isCurrent()) throw new Error('cancelled')
+    if (choice === 'overwrite') {
+      await writeWithBaseline(target, true)
+    } else if (choice === 'reload') {
+      opts.onSaveSuccess()
+      opts.onReload?.()
+      return
+    } else if (choice === 'save-as') {
+      const defaultName = target.split(/[/\\]/).pop() || 'workbook.xlsx'
+      const selected = await opts.selectSaveFile(defaultName)
+      if (!selected || !isCurrent()) throw new Error('cancelled')
+      target = selected.path
+      await writeWithBaseline(target, true)
+    } else {
+      throw new Error('cancelled')
+    }
   }
   if (!isCurrent()) throw new Error('cancelled')
 
@@ -179,24 +216,27 @@ async function main() {
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wae-excel-save-conflict-'))
 
 try {
-  await test('source contract: ExcelEditor checks conflict against filePath, clears baseline on stat error/missing, and aligns savePathRef with setCurrentFile', () => {
-    const conflictBlockMatch = excelSrc.match(/checkSaveConflict\(\{[\s\S]*?\}\)/)
-    assert.ok(conflictBlockMatch, 'expected checkSaveConflict call in ExcelEditor.tsx')
-    assert.doesNotMatch(
-      conflictBlockMatch[0],
-      /filePath:\s*savePathRef\.current/,
-      'checkSaveConflict must not stat savePathRef.current',
+  await test('source contract: ExcelEditor defers conflict detection to backend expectedBaseline, clears baseline on stat error/missing, and aligns savePathRef with setCurrentFile', () => {
+    assert.equal(
+      excelSrc.includes('checkSaveConflict('),
+      false,
+      'ExcelEditor.tsx must not call legacy checkSaveConflict',
     )
     assert.match(
-      conflictBlockMatch[0],
-      /\bfilePath\b/,
-      'checkSaveConflict must stat opened filePath',
+      excelSrc,
+      /toSaveBaseline\(baselineStatRef\.current\)/,
+      'ExcelEditor must send expectedBaseline from baselineStatRef.current',
+    )
+    assert.match(
+      excelSrc,
+      /resolveFileConflictChoice\(\{/,
+      'ExcelEditor must resolve backend file-conflict via resolveFileConflictChoice',
     )
 
     // Keep Save As picker route when derived .xlsx lacks a grant or on first legacy promotion
     assert.match(
       excelSrc,
-      /decision === 'save-as'\s*\|\|\s*!desktopApi\.files\.getGrantId\(target\)\s*\|\|\s*\(isLegacySource && target === resolveSavePathForSpreadsheet\(filePath\)\)/,
+      /mode === 'save-as'\s*\|\|\s*!desktopApi\.files\.getGrantId\(target\)\s*\|\|\s*\(isLegacySource && target === resolveSavePathForSpreadsheet\(filePath\)\)/,
       'legacy .xls/.ods first promotion must route through Save As even when a folder grant exists',
     )
     assert.match(
@@ -293,7 +333,7 @@ try {
         setCurrentFile: (target) => { switchedTo.push(target) },
       })
 
-      assert.equal(statCalls[0], sourcePath, `first stat must check opened .${ext} filePath`)
+      assert.equal(statCalls[0], pickedTarget, `post-save stat must record baseline on saved ${pickedTarget}`)
       assert.equal(confirmCalled, false, 'must not trigger false conflict confirm when derived .xlsx is absent')
       assert.equal(pickerDefaultName, path.basename(derivedTarget), 'Save As picker should suggest derived .xlsx name')
       assert.equal(fs.existsSync(pickedTarget), true, 'converted .xlsx should be written')
@@ -303,8 +343,8 @@ try {
       assert.equal(dirtyReportedRef.current, false)
     })
 
-    await test(`externally modified .${ext} file detects conflict on opened filePath`, async () => {
-      const sourcePath = path.join(tmpDir, `legacy-modified.${ext}`)
+    await test(`externally modified .xlsx file detects conflict via backend expectedBaseline`, async () => {
+      const sourcePath = path.join(tmpDir, `native-modified-${ext}.xlsx`)
       fs.writeFileSync(sourcePath, 'initial-bytes', 'utf8')
       const openStat = statRealFile(sourcePath)
 
@@ -314,7 +354,7 @@ try {
       let confirmCalls = 0
       let reloaded = false
       let saveSuccessCalls = 0
-      const savePathRef = { current: deriveInitialSavePath(sourcePath) }
+      const savePathRef = { current: sourcePath }
 
       await runExcelSaveFlow({
         filePath: sourcePath,
@@ -324,7 +364,7 @@ try {
         baselineFingerprintRef: { current: '' },
         dirtyReportedRef: { current: true },
         sheetsRef: { current: makeSheet('local') },
-        getGrantId: () => null,
+        getGrantId: () => 'granted',
         selectSaveFile: async () => { throw new Error('picker should not open on reload') },
         confirm: () => {
           confirmCalls += 1
@@ -602,6 +642,86 @@ try {
     )
     assert.equal(savePathRef2.current, initialSavePath, 'mid-save tab switch must not mutate savePathRef')
     assert.deepEqual(baselineStatRef2.current, openStat, 'mid-save tab switch must not mutate baselineStatRef')
+  })
+
+  await test('unified 3-choice conflict dialog handles overwrite, save-as, reload, and cancel with zero legacy confirm calls', async () => {
+    const xlsxPath = path.join(tmpDir, 'unified-excel.xlsx')
+    const copyPath = path.join(tmpDir, 'unified-excel-copy.xlsx')
+    fs.writeFileSync(xlsxPath, 'v1-sheet', 'utf8')
+    const initialStat = statRealFile(xlsxPath)
+    fs.writeFileSync(xlsxPath, 'v2-external-sheet-modified', 'utf8')
+
+    let nextChoice: SaveConflictResolution = 'cancel'
+    let dialogCalls = 0
+    let legacyConfirmCalls = 0
+    const unregister = registerSaveConflictDialogHandler(async () => {
+      dialogCalls += 1
+      return nextChoice
+    })
+    try {
+      const makeOpts = (overrides?: Partial<Parameters<typeof runExcelSaveFlow>[0]>) => ({
+        filePath: xlsxPath,
+        currentFileRef: { current: xlsxPath },
+        savePathRef: { current: xlsxPath },
+        baselineStatRef: { current: initialStat as FileBaselineStat | null },
+        baselineFingerprintRef: { current: '' },
+        dirtyReportedRef: { current: true },
+        sheetsRef: { current: makeSheet('local-cell') },
+        getGrantId: () => 'granted',
+        selectSaveFile: async () => ({ path: copyPath }),
+        confirm: () => {
+          legacyConfirmCalls += 1
+          return false
+        },
+        onSaveSuccess: () => {},
+        onDirty: () => {},
+        setCurrentFile: () => {},
+        ...overrides,
+      })
+
+      // Cancel: aborts without opening Save As, preserves dirty state and external disk content
+      let pickerCalls = 0
+      nextChoice = 'cancel'
+      const cancelOpts = makeOpts({
+        selectSaveFile: async () => {
+          pickerCalls += 1
+          return { path: copyPath }
+        },
+      })
+      await assert.rejects(() => runExcelSaveFlow(cancelOpts), /cancelled/)
+      assert.equal(dialogCalls, 1)
+      assert.equal(legacyConfirmCalls, 0)
+      assert.equal(pickerCalls, 0)
+      assert.equal(cancelOpts.dirtyReportedRef.current, true)
+      assert.equal(fs.readFileSync(xlsxPath, 'utf8'), 'v2-external-sheet-modified')
+
+      // Save As: writes local content to copyPath, keeps original untouched, switches currentFile
+      const switched: string[] = []
+      nextChoice = 'save-as'
+      const saveAsOpts = makeOpts({ setCurrentFile: (p) => { switched.push(p) } })
+      await runExcelSaveFlow(saveAsOpts)
+      assert.equal(legacyConfirmCalls, 0)
+      assert.equal(fs.readFileSync(xlsxPath, 'utf8'), 'v2-external-sheet-modified')
+      assert.ok(fs.readFileSync(copyPath, 'utf8').includes('local-cell'))
+      assert.deepEqual(switched, [copyPath])
+
+      // Reload: triggers onReload without writing or opening Save As
+      let reloaded = false
+      nextChoice = 'reload'
+      await runExcelSaveFlow(makeOpts({ onReload: () => { reloaded = true } }))
+      assert.equal(reloaded, true)
+      assert.equal(legacyConfirmCalls, 0)
+
+      // Overwrite: writes local content to original path and clears dirty
+      nextChoice = 'overwrite'
+      const overwriteOpts = makeOpts()
+      await runExcelSaveFlow(overwriteOpts)
+      assert.equal(legacyConfirmCalls, 0)
+      assert.ok(fs.readFileSync(xlsxPath, 'utf8').includes('local-cell'))
+      assert.equal(overwriteOpts.dirtyReportedRef.current, false)
+    } finally {
+      unregister()
+    }
   })
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true })

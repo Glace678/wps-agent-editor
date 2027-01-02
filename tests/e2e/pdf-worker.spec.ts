@@ -2735,6 +2735,20 @@ test('Save As completes setCurrentFile to the new path even when an edit occurs 
         const target = resolvePath(args, options)
         const bytes = binaryBytes(args)
         if (!bytes) throw new Error('PDF save did not use the binary desktop channel')
+        const headers = options?.headers ?? {}
+        if (headers['x-wae-force-overwrite'] !== 'true' && headers['x-wae-expected-modified-at']) {
+          const currentData = files.get(target)
+          const currentMod = modifiedAtByPath.get(target) ?? 1_788_825_600_000
+          const expectedMod = Number(headers['x-wae-expected-modified-at'])
+          const expectedSize = Number(headers['x-wae-expected-size'])
+          if (!currentData || currentMod !== expectedMod || currentData.byteLength !== expectedSize) {
+            throw {
+              code: 'file-conflict',
+              message: 'File was modified externally since it was loaded',
+              details: { modifiedAt: currentMod, size: currentData?.byteLength ?? 0, exists: Boolean(currentData) },
+            }
+          }
+        }
         if (target === '/mock/editable-edited.pdf') {
           copySaveCount += 1
           if (copySaveCount === 1) {
@@ -2857,9 +2871,13 @@ test('Save As completes setCurrentFile to the new path even when an edit occurs 
   await annotationText.press('Tab')
   await expect(annotationText).toHaveText('Initial Save As text')
 
-  // Simulate external disk change so Ctrl+S triggers Save As to /mock/editable-edited.pdf.
+  // Simulate external disk change so Ctrl+S triggers the unified SaveConfirmDialog and Save As to /mock/editable-edited.pdf.
   await page.evaluate(() => (window as unknown as { __WAE_TRIGGER_CONFLICT__: () => void }).__WAE_TRIGGER_CONFLICT__())
   await page.keyboard.press('Control+s')
+
+  const conflictDialog = page.locator('[role="dialog"]')
+  await expect(conflictDialog).toBeVisible({ timeout: 10_000 })
+  await conflictDialog.getByRole('button', { name: /Save As|另存为/i }).click()
 
   await expect.poll(() => page.evaluate(() => (
     (window as unknown as { __WAE_SAVE_IN_FLIGHT__: boolean }).__WAE_SAVE_IN_FLIGHT__

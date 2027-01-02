@@ -12,7 +12,10 @@ import {
   confirmDialog,
   desktopApi,
 } from '../src/platform'
-import { checkSaveConflict } from '../src/lightweight-office/utils/save-conflict'
+import {
+  registerSaveConflictDialogHandler,
+  resolveFileConflictChoice,
+} from '../src/lightweight-office/utils/save-conflict'
 import { handleBinaryDocSave } from '../src/lightweight-office/utils/binary-doc-save'
 import type { FileStatInfo } from '../src/types/file'
 
@@ -103,33 +106,49 @@ async function testDialogsDispatchPaths(): Promise<void> {
   }
 }
 
-async function testCheckSaveConflictAsync(): Promise<void> {
-  const baseline = makeStat({ size: 100, modifiedAt: 1000 })
-  const modified = makeStat({ size: 200, modifiedAt: 2000 })
-
-  const reload = await checkSaveConflict({
+async function testResolveFileConflictChoiceAsync(): Promise<void> {
+  const reloadFallback = await resolveFileConflictChoice({
+    fileName: 'doc.docx',
     filePath: '/tmp/doc.docx',
-    baseline,
-    stat: async () => modified,
     confirm: async () => {
       await Promise.resolve()
       return true
     },
     conflictMessage: 'conflict',
   })
-  assert.equal(reload, 'reload')
+  assert.equal(reloadFallback, 'reload')
 
-  const saveAs = await checkSaveConflict({
+  const saveAsFallback = await resolveFileConflictChoice({
+    fileName: 'doc.docx',
     filePath: '/tmp/doc.docx',
-    baseline,
-    stat: async () => modified,
     confirm: async () => {
       await Promise.resolve()
       return false
     },
     conflictMessage: 'conflict',
   })
-  assert.equal(saveAs, 'save-as')
+  assert.equal(saveAsFallback, 'save-as')
+
+  let confirmCalled = 0
+  const unregister = registerSaveConflictDialogHandler(async () => {
+    await Promise.resolve()
+    return 'overwrite'
+  })
+  try {
+    const choice = await resolveFileConflictChoice({
+      fileName: 'doc.docx',
+      filePath: '/tmp/doc.docx',
+      confirm: async () => {
+        confirmCalled += 1
+        return true
+      },
+      conflictMessage: 'conflict',
+    })
+    assert.equal(choice, 'overwrite')
+    assert.equal(confirmCalled, 0)
+  } finally {
+    unregister()
+  }
 }
 
 async function testHandleBinaryDocSaveAsync(): Promise<void> {
@@ -327,7 +346,7 @@ function testNoDirectWindowDialogsInTargetModules(): void {
 
 async function main(): Promise<void> {
   await testDialogsDispatchPaths()
-  await testCheckSaveConflictAsync()
+  await testResolveFileConflictChoiceAsync()
   await testHandleBinaryDocSaveAsync()
   await testTextEditorCloseAndExitReentrancyGuard()
   testNoDirectWindowDialogsInTargetModules()

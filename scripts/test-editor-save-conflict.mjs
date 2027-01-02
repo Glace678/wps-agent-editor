@@ -240,7 +240,8 @@ async function flushTicks(count = 6) {
 
 async function testTextEditorSaveConflict(tmpDir) {
   const env = createDomEnv()
-  const { desktopApi } = await import('../src/platform/index.ts')
+  const { AppError, desktopApi } = await import('../src/platform/index.ts')
+  const { registerSaveConflictDialogHandler } = await import('../src/lightweight-office/utils/save-conflict.ts')
   const { invalidatePreparedFileCache } = await import('../src/lightweight-office/utils/file-io.ts')
   const { useEditorStore } = await import('../src/stores/editor.store.ts')
   const { act, createElement } = await import('react')
@@ -250,7 +251,8 @@ async function testTextEditorSaveConflict(tmpDir) {
   const origFiles = { ...desktopApi.files }
   const origDocs = { ...desktopApi.documents }
 
-  let confirmResponse = false
+  let nextConflictChoice = 'save-as'
+  const conflictDialogCalls = []
   const confirmCalls = []
   let nextSaveAsPath = null
   let failReadForPath = null
@@ -258,8 +260,12 @@ async function testTextEditorSaveConflict(tmpDir) {
 
   env.window.confirm = (message) => {
     confirmCalls.push(String(message ?? ''))
-    return confirmResponse
+    return false
   }
+  const unregisterDialog = registerSaveConflictDialogHandler(async (req) => {
+    conflictDialogCalls.push(req)
+    return nextConflictChoice
+  })
 
   desktopApi.files.stat = async (p) => {
     statCallCount += 1
@@ -276,7 +282,21 @@ async function testTextEditorSaveConflict(tmpDir) {
     }
     return new Uint8Array(fs.readFileSync(p))
   }
-  desktopApi.documents.saveText = async (p, content) => {
+  desktopApi.documents.saveText = async (p, content, _encoding, options) => {
+    if (!options?.forceOverwrite && options?.expectedBaseline) {
+      const current = statRealFile(p)
+      if (
+        !current.exists
+        || current.size !== options.expectedBaseline.size
+        || current.modifiedAt !== options.expectedBaseline.modifiedAtMs
+      ) {
+        throw new AppError({
+          code: 'file-conflict',
+          message: 'File was modified externally since it was loaded',
+          details: { modifiedAt: current.modifiedAt, size: current.size, exists: current.exists },
+        })
+      }
+    }
     fs.writeFileSync(p, content, 'utf8')
     return { success: true }
   }
@@ -346,19 +366,53 @@ async function testTextEditorSaveConflict(tmpDir) {
     // Case 2: External edit + Save As -> writes to new path, leaves original untouched, passes target to onSaveSuccess.
     await editTextarea('unsaved-before-external')
     writeExternalFile(fileA, 'external-agent-change')
-    confirmResponse = false
+    nextConflictChoice = 'save-as'
     nextSaveAsPath = fileCopy
     await act(async () => { await registeredSave() })
-    assert.equal(confirmCalls.length, 1, 'External edit must trigger checkSaveConflict confirm')
+    assert.equal(conflictDialogCalls.length, 1, 'External edit must trigger unified 3-choice conflict dialog')
+    assert.equal(confirmCalls.length, 0, 'Legacy confirmDialog must never be called')
     assert.equal(fs.readFileSync(fileA, 'utf8'), 'external-agent-change', 'Original externally modified file must remain untouched')
     assert.equal(fs.readFileSync(fileCopy, 'utf8'), 'unsaved-before-external', 'Save As must write local edits to new path')
     assert.equal(lastSavedPath, fileCopy, 'TextEditor Save As must pass new path to onSaveSuccess')
+
+    // Case 2b: External edit + Cancel -> aborts save without opening Save As, keeps dirty state and local text.
+    await renderText(fileA, false)
+    await editTextarea('local-cancel-draft')
+    writeExternalFile(fileA, 'external-cancel-check', 8_000)
+    nextConflictChoice = 'cancel'
+    let saveAsPickerCalledOnCancel = false
+    const origSelectSave = desktopApi.files.selectSaveFile
+    desktopApi.files.selectSaveFile = async () => {
+      saveAsPickerCalledOnCancel = true
+      return origSelectSave()
+    }
+    const dialogCountBeforeCancel = conflictDialogCalls.length
+    await assert.rejects(
+      async () => { await act(async () => { await registeredSave() }) },
+      /已取消|cancelled/i,
+      'Cancel must reject registeredSave so close guard keeps tab open',
+    )
+    desktopApi.files.selectSaveFile = origSelectSave
+    assert.equal(conflictDialogCalls.length, dialogCountBeforeCancel + 1)
+    assert.equal(confirmCalls.length, 0)
+    assert.equal(saveAsPickerCalledOnCancel, false, 'Cancel must not trigger Save As picker')
+    assert.equal(fs.readFileSync(fileA, 'utf8'), 'external-cancel-check')
+    assert.equal(container.querySelector('textarea').value, 'local-cancel-draft')
+    assert.equal(useEditorStore.getState().isDirty, true)
+
+    // Case 2c: External edit + Overwrite -> retries with forceOverwrite: true, writes local content, clears dirty.
+    nextConflictChoice = 'overwrite'
+    await act(async () => { await registeredSave() })
+    assert.equal(conflictDialogCalls.length, dialogCountBeforeCancel + 2)
+    assert.equal(confirmCalls.length, 0)
+    assert.equal(fs.readFileSync(fileA, 'utf8'), 'local-cancel-draft')
+    assert.equal(useEditorStore.getState().isDirty, false)
 
     // Case 3: Reload failure keeps dirty state intact, then successful Reload loads disk content and clears dirty.
     await renderText(fileA, false)
     await editTextarea('local-edit-before-reload')
     writeExternalFile(fileA, 'external-v2', 10_000)
-    confirmResponse = true
+    nextConflictChoice = 'reload'
     failReadForPath = fileA
     const saveSuccessBeforeFailedReload = saveSuccessCount
     await assert.rejects(
@@ -380,7 +434,7 @@ async function testTextEditorSaveConflict(tmpDir) {
     let statCallsForPostSave = 0
     desktopApi.files.stat = async (p) => {
       statCallsForPostSave += 1
-      if (p === fileA && statCallsForPostSave === 2) {
+      if (p === fileA && statCallsForPostSave === 1) {
         throw new Error('simulated post-save stat failure')
       }
       return statRealFile(p)
@@ -389,11 +443,11 @@ async function testTextEditorSaveConflict(tmpDir) {
     assert.equal(fs.readFileSync(fileA, 'utf8'), 'saved-with-stat-error')
 
     desktopApi.files.stat = async (p) => statRealFile(p)
-    const confirmsBeforeClearedBaseline = confirmCalls.length
+    const dialogsBeforeClearedBaseline = conflictDialogCalls.length
     writeExternalFile(fileA, 'external-after-null-baseline', 15_000)
     await editTextarea('overwrite-after-null-baseline')
     await act(async () => { await registeredSave() })
-    assert.equal(confirmCalls.length, confirmsBeforeClearedBaseline, 'Cleared baseline (null) must skip conflict prompt')
+    assert.equal(conflictDialogCalls.length, dialogsBeforeClearedBaseline, 'Cleared baseline (null) must skip conflict prompt')
 
     // Case 5: Multi-tab isolation (showTabBar=true) — external edit on tab A does not affect tab B.
     await act(async () => { root.unmount() })
@@ -414,22 +468,24 @@ async function testTextEditorSaveConflict(tmpDir) {
     await renderMulti(fileA)
     await renderMulti(fileB)
     writeExternalFile(fileA, 'external-tab-a-only', 20_000)
-    const confirmsBeforeTabB = confirmCalls.length
+    const dialogsBeforeTabB = conflictDialogCalls.length
     await editTextarea('tab-b-clean-edit')
     await act(async () => { await registeredSave() })
-    assert.equal(confirmCalls.length, confirmsBeforeTabB, 'Tab B save must not conflict when only Tab A changed externally')
+    assert.equal(conflictDialogCalls.length, dialogsBeforeTabB, 'Tab B save must not conflict when only Tab A changed externally')
     assert.equal(fs.readFileSync(fileB, 'utf8'), 'tab-b-clean-edit')
 
     await renderMulti(fileA)
-    confirmResponse = true
+    nextConflictChoice = 'reload'
     await act(async () => { await registeredSave() })
-    assert.equal(confirmCalls.length, confirmsBeforeTabB + 1, 'Tab A must independently detect its own external change')
+    assert.equal(conflictDialogCalls.length, dialogsBeforeTabB + 1, 'Tab A must independently detect its own external change')
+    assert.equal(confirmCalls.length, 0, 'Legacy confirmDialog must never be called across all TextEditor cases')
     assert.equal(container.querySelector('textarea').value, 'external-tab-a-only')
 
     assert.ok(statCallCount > 0)
     assert.ok(dirtyCount > 0)
     await act(async () => { rootMulti.unmount() })
   } finally {
+    unregisterDialog()
     Object.assign(desktopApi.files, origFiles)
     Object.assign(desktopApi.documents, origDocs)
     env.cleanup()
@@ -438,7 +494,8 @@ async function testTextEditorSaveConflict(tmpDir) {
 
 async function testCodeEditorSaveConflict(tmpDir) {
   const env = createDomEnv()
-  const { desktopApi } = await import('../src/platform/index.ts')
+  const { AppError, desktopApi } = await import('../src/platform/index.ts')
+  const { registerSaveConflictDialogHandler } = await import('../src/lightweight-office/utils/save-conflict.ts')
   const { invalidatePreparedFileCache } = await import('../src/lightweight-office/utils/file-io.ts')
   const { clearCachedCodeModels } = await import('../src/lightweight-office/editors/use-monaco-document.tsx')
   const { act, createElement } = await import('react')
@@ -453,15 +510,20 @@ async function testCodeEditorSaveConflict(tmpDir) {
   const origFiles = { ...desktopApi.files }
   const origDocs = { ...desktopApi.documents }
 
-  let confirmResponse = false
+  let nextConflictChoice = 'save-as'
+  const conflictDialogCalls = []
   const confirmCalls = []
   let nextSaveAsPath = null
   let failReadForPath = null
 
   env.window.confirm = (message) => {
     confirmCalls.push(String(message ?? ''))
-    return confirmResponse
+    return false
   }
+  const unregisterDialog = registerSaveConflictDialogHandler(async (req) => {
+    conflictDialogCalls.push(req)
+    return nextConflictChoice
+  })
 
   desktopApi.files.stat = async (p) => statRealFile(p)
   desktopApi.files.selectSaveFile = async () => (
@@ -473,7 +535,21 @@ async function testCodeEditorSaveConflict(tmpDir) {
     }
     return new Uint8Array(fs.readFileSync(p))
   }
-  desktopApi.documents.saveText = async (p, content) => {
+  desktopApi.documents.saveText = async (p, content, _encoding, options) => {
+    if (!options?.forceOverwrite && options?.expectedBaseline) {
+      const current = statRealFile(p)
+      if (
+        !current.exists
+        || current.size !== options.expectedBaseline.size
+        || current.modifiedAt !== options.expectedBaseline.modifiedAtMs
+      ) {
+        throw new AppError({
+          code: 'file-conflict',
+          message: 'File was modified externally since it was loaded',
+          details: { modifiedAt: current.modifiedAt, size: current.size, exists: current.exists },
+        })
+      }
+    }
     fs.writeFileSync(p, content, 'utf8')
     return { success: true }
   }
@@ -533,20 +609,48 @@ async function testCodeEditorSaveConflict(tmpDir) {
     // Case 2: External change + Save As -> writes to new path, leaves original untouched, passes writePath to onSaveSuccess.
     model.setValue('export const v = 4 // local\n')
     writeExternalFile(codeFile, 'export const v = 99 // external\n')
-    confirmResponse = false
+    nextConflictChoice = 'save-as'
     nextSaveAsPath = codeCopy
     await act(async () => { await registeredSave() })
-    assert.equal(confirmCalls.length, 1, 'CodeEditor must call checkSaveConflict on external change')
+    assert.equal(conflictDialogCalls.length, 1, 'CodeEditor must trigger unified 3-choice conflict dialog on external change')
+    assert.equal(confirmCalls.length, 0, 'Legacy confirmDialog must never be called')
     assert.equal(fs.readFileSync(codeFile, 'utf8'), 'export const v = 99 // external\n')
     assert.equal(fs.readFileSync(codeCopy, 'utf8'), 'export const v = 4 // local\n')
     assert.equal(lastSavedPath, codeCopy, 'CodeEditor Save As must pass writePath to onSaveSuccess')
+
+    // Case 2b: External change + Cancel -> rejects with cancelled without opening Save As, preserves local edits.
+    await mountCode(codeFile)
+    const cancelModel = mockModels.get(`file://${codeFile}`)
+    cancelModel.setValue('export const v = 40 // local-cancel\n')
+    writeExternalFile(codeFile, 'export const v = 98 // external-cancel\n', 7_000)
+    nextConflictChoice = 'cancel'
+    let codeSaveAsCalledOnCancel = false
+    const origCodeSelectSave = desktopApi.files.selectSaveFile
+    desktopApi.files.selectSaveFile = async () => {
+      codeSaveAsCalledOnCancel = true
+      return origCodeSelectSave()
+    }
+    await assert.rejects(
+      async () => { await act(async () => { await registeredSave() }) },
+      new RegExp(translate('errors.cancelled')),
+    )
+    desktopApi.files.selectSaveFile = origCodeSelectSave
+    assert.equal(codeSaveAsCalledOnCancel, false, 'Cancel must not trigger Save As picker')
+    assert.equal(confirmCalls.length, 0)
+    assert.equal(cancelModel.getValue(), 'export const v = 40 // local-cancel\n')
+
+    // Case 2c: External change + Overwrite -> retries with forceOverwrite: true, writes local content.
+    nextConflictChoice = 'overwrite'
+    await act(async () => { await registeredSave() })
+    assert.equal(confirmCalls.length, 0)
+    assert.equal(fs.readFileSync(codeFile, 'utf8'), 'export const v = 40 // local-cancel\n')
 
     // Case 3: Reload failure keeps dirty state & model intact; successful reload loads disk & clears dirty without re-triggering onDirty.
     await mountCode(codeFile)
     const reloadedModel = mockModels.get(`file://${codeFile}`)
     reloadedModel.setValue('export const v = 5 // local-dirty\n')
     writeExternalFile(codeFile, 'export const v = 100 // external-v2\n', 10_000)
-    confirmResponse = true
+    nextConflictChoice = 'reload'
     failReadForPath = codeFile
     const saveSuccessBeforeFail = saveSuccessCount
     await assert.rejects(
@@ -568,7 +672,7 @@ async function testCodeEditorSaveConflict(tmpDir) {
     let codeStatCount = 0
     desktopApi.files.stat = async (p) => {
       codeStatCount += 1
-      if (p === codeFile && codeStatCount === 2) {
+      if (p === codeFile && codeStatCount === 1) {
         throw new Error('simulated post-save stat failure')
       }
       return statRealFile(p)
@@ -577,11 +681,12 @@ async function testCodeEditorSaveConflict(tmpDir) {
     assert.equal(fs.readFileSync(codeFile, 'utf8'), 'export const v = 101\n')
 
     desktopApi.files.stat = async (p) => statRealFile(p)
-    const confirmsBeforeNull = confirmCalls.length
+    const dialogsBeforeNull = conflictDialogCalls.length
     writeExternalFile(codeFile, 'export const v = 102 // external\n', 15_000)
     reloadedModel.setValue('export const v = 103\n')
     await act(async () => { await registeredSave() })
-    assert.equal(confirmCalls.length, confirmsBeforeNull, 'Cleared baseline (null) must skip conflict prompt')
+    assert.equal(conflictDialogCalls.length, dialogsBeforeNull, 'Cleared baseline (null) must skip conflict prompt')
+    assert.equal(confirmCalls.length, 0)
 
     // Case 5: Non-UTF-8 fail-closed protection stays intact.
     await mountCode(nonUtf8File)
@@ -669,14 +774,31 @@ async function testCodeEditorSaveConflict(tmpDir) {
     // Case 7: Mid-write edits during conflict Save As stay dirty, do not switch file, and preserve original baseline.
     writeExternalFile(serialFile, 'export const s = 99 // external-conflict\n', 20_000)
     serialModel.setValue('export const s = 200 // before-save-as-write\n')
-    confirmResponse = false
+    nextConflictChoice = 'save-as'
     nextSaveAsPath = midWriteCopy
     useEditorStore.getState().setCurrentFile(serialFile, path.basename(serialFile))
 
     let releaseMidWrite = null
     let midWriteStarted = null
     const midWriteStartedPromise = new Promise((resolve) => { midWriteStarted = resolve })
-    desktopApi.documents.saveText = async (p, content) => {
+    const enforceBaseline = (p, options) => {
+      if (!options?.forceOverwrite && options?.expectedBaseline) {
+        const current = statRealFile(p)
+        if (
+          !current.exists
+          || current.size !== options.expectedBaseline.size
+          || current.modifiedAt !== options.expectedBaseline.modifiedAtMs
+        ) {
+          throw new AppError({
+            code: 'file-conflict',
+            message: 'File was modified externally since it was loaded',
+            details: { modifiedAt: current.modifiedAt, size: current.size, exists: current.exists },
+          })
+        }
+      }
+    }
+    desktopApi.documents.saveText = async (p, content, _encoding, options) => {
+      enforceBaseline(p, options)
       if (p === midWriteCopy) {
         midWriteStarted()
         await new Promise((resolve) => { releaseMidWrite = resolve })
@@ -703,21 +825,23 @@ async function testCodeEditorSaveConflict(tmpDir) {
 
     // Case 8: Cancelling Save As rejects without flashing error status banner, and does not block subsequent saves.
     // Note: original baseline was preserved in Case 7, so saving again must still detect the conflict on serialFile.
-    desktopApi.documents.saveText = async (p, content) => {
+    desktopApi.documents.saveText = async (p, content, _encoding, options) => {
+      enforceBaseline(p, options)
       fs.writeFileSync(p, content, 'utf8')
       return { success: true }
     }
-    const confirmsBeforeCancel = confirmCalls.length
+    const dialogsBeforeCancel = conflictDialogCalls.length
     const errorBannerText = translate('recentFiles.errorOperationFailed')
     assert.ok(!container.textContent.includes(errorBannerText), 'Status bar should start without error banner')
-    confirmResponse = false
+    nextConflictChoice = 'save-as'
     nextSaveAsPath = null
     await assert.rejects(
       async () => { await act(async () => { await registeredSave() }) },
       new RegExp(translate('errors.cancelled').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
       'Cancelled Save As must reject so close-save guard keeps dirty tab open',
     )
-    assert.equal(confirmCalls.length, confirmsBeforeCancel + 1, 'Preserved baseline must still detect external conflict on original file')
+    assert.equal(conflictDialogCalls.length, dialogsBeforeCancel + 1, 'Preserved baseline must still detect external conflict on original file')
+    assert.equal(confirmCalls.length, 0, 'Legacy confirmDialog must never be called')
     assert.ok(!container.textContent.includes(errorBannerText), 'Cancelled Save As must not flash error status banner')
 
     // Subsequent save after cancellation must still run through saveChainRef.
@@ -914,6 +1038,7 @@ async function testCodeEditorSaveConflict(tmpDir) {
     forgetFileGrant(saveAsTargetInflight)
     forgetFileGrant(saveAsTargetClean)
   } finally {
+    unregisterDialog()
     Object.assign(desktopApi.files, origFiles)
     Object.assign(desktopApi.documents, origDocs)
     mockModels.clear()
@@ -923,7 +1048,8 @@ async function testCodeEditorSaveConflict(tmpDir) {
 
 async function testPresentationSaveConflict(tmpDir) {
   const env = createDomEnv()
-  const { desktopApi } = await import('../src/platform/index.ts')
+  const { AppError, desktopApi } = await import('../src/platform/index.ts')
+  const { registerSaveConflictDialogHandler } = await import('../src/lightweight-office/utils/save-conflict.ts')
   const { invalidatePreparedFileCache } = await import('../src/lightweight-office/utils/file-io.ts')
   const { PresentationFileSession } = await import('../src/lightweight-office/utils/presentation-file-session.ts')
   const { usePresentationFileActions } = await import('../src/lightweight-office/editors/use-presentation-file-actions.ts')
@@ -933,22 +1059,41 @@ async function testPresentationSaveConflict(tmpDir) {
   const origFiles = { ...desktopApi.files }
   const origDocs = { ...desktopApi.documents }
 
-  let confirmResponse = false
+  let nextConflictChoice = 'save-as'
+  const conflictDialogCalls = []
   const confirmCalls = []
   let nextSaveAsPath = null
   let failPrepareForPath = null
 
   env.window.confirm = (message) => {
     confirmCalls.push(String(message ?? ''))
-    return confirmResponse
+    return false
   }
+  const unregisterDialog = registerSaveConflictDialogHandler(async (req) => {
+    conflictDialogCalls.push(req)
+    return nextConflictChoice
+  })
 
   desktopApi.files.stat = async (p) => statRealFile(p)
   desktopApi.files.getGrantId = () => 'granted'
   desktopApi.files.selectSaveFile = async () => (
     nextSaveAsPath ? { path: nextSaveAsPath, name: path.basename(nextSaveAsPath), grantId: 'tmp' } : null
   )
-  desktopApi.documents.saveBinary = async (p, data) => {
+  desktopApi.documents.saveBinary = async (p, data, options) => {
+    if (!options?.forceOverwrite && options?.expectedBaseline) {
+      const current = statRealFile(p)
+      if (
+        !current.exists
+        || current.size !== options.expectedBaseline.size
+        || current.modifiedAt !== options.expectedBaseline.modifiedAtMs
+      ) {
+        throw new AppError({
+          code: 'file-conflict',
+          message: 'File was modified externally since it was loaded',
+          details: { modifiedAt: current.modifiedAt, size: current.size, exists: current.exists },
+        })
+      }
+    }
     fs.writeFileSync(p, data instanceof Uint8Array ? data : new Uint8Array(data))
     return { success: true }
   }
@@ -1013,10 +1158,11 @@ async function testPresentationSaveConflict(tmpDir) {
     // Case 2: External modification + Save As -> writes to new path, leaves original untouched.
     session.bytes = Uint8Array.from([55, 66]).buffer
     writeExternalFile(deckFile, Uint8Array.from([99, 98, 97, 96, 95]))
-    confirmResponse = false
+    nextConflictChoice = 'save-as'
     nextSaveAsPath = deckCopy
     await act(async () => { await registeredSave() })
-    assert.equal(confirmCalls.length, 1, 'Presentation save must trigger checkSaveConflict on external modification')
+    assert.equal(conflictDialogCalls.length, 1, 'Presentation save must trigger unified 3-choice conflict dialog on external modification')
+    assert.equal(confirmCalls.length, 0, 'Legacy confirmDialog must never be called')
     assert.deepEqual(new Uint8Array(fs.readFileSync(deckFile)), Uint8Array.from([99, 98, 97, 96, 95]))
     assert.deepEqual(new Uint8Array(fs.readFileSync(deckCopy)), Uint8Array.from([55, 66]))
 
@@ -1043,7 +1189,26 @@ async function testPresentationSaveConflict(tmpDir) {
     })
 
     writeExternalFile(deckFile, Uint8Array.from([42, 43, 44, 45, 46, 47]), 10_000)
-    confirmResponse = true
+
+    // Case 3a: Cancel aborts save without opening Save As, preserves local bytes.
+    nextConflictChoice = 'cancel'
+    await assert.rejects(
+      async () => { await act(async () => { await registeredSave() }) },
+      (err) => err?.code === 'cancelled',
+    )
+    assert.equal(confirmCalls.length, 0)
+    assert.deepEqual(new Uint8Array(reloadSession.bytes), Uint8Array.from([7, 8, 9]))
+
+    // Case 3b: Overwrite retries with forceOverwrite: true and writes local bytes.
+    nextConflictChoice = 'overwrite'
+    await act(async () => { await registeredSave() })
+    assert.equal(confirmCalls.length, 0)
+    assert.deepEqual(new Uint8Array(fs.readFileSync(deckFile)), Uint8Array.from([7, 8, 9]))
+
+    // Now test Reload failure & recovery
+    reloadSession.bytes = Uint8Array.from([7, 8, 9]).buffer
+    writeExternalFile(deckFile, Uint8Array.from([42, 43, 44, 45, 46, 47]), 15_000)
+    nextConflictChoice = 'reload'
     failPrepareForPath = deckFile
     const successBeforeFail = saveSuccessCount
     const changedBeforeFail = contentChangedCount
@@ -1065,7 +1230,7 @@ async function testPresentationSaveConflict(tmpDir) {
     let presStatCount = 0
     desktopApi.files.stat = async (p) => {
       presStatCount += 1
-      if (p === deckFile && presStatCount === 2) {
+      if (p === deckFile && presStatCount === 1) {
         throw new Error('simulated post-save stat failure')
       }
       return statRealFile(p)
@@ -1074,11 +1239,13 @@ async function testPresentationSaveConflict(tmpDir) {
     await act(async () => { await registeredSave() })
     assert.equal(reloadSession.baselineStat, null, 'Post-save stat failure must clear baselineStat to null')
     assert.deepEqual(new Uint8Array(fs.readFileSync(deckFile)), Uint8Array.from([1, 3, 5]))
+    assert.equal(confirmCalls.length, 0)
 
     session.close()
     reloadSession.close()
     await act(async () => { root.unmount() })
   } finally {
+    unregisterDialog()
     Object.assign(desktopApi.files, origFiles)
     Object.assign(desktopApi.documents, origDocs)
     env.cleanup()
