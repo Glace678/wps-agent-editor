@@ -6,6 +6,10 @@ const CONTENT_TYPES_NS = 'http://schemas.openxmlformats.org/package/2006/content
 const CUSTOM_XML_ITEM_PROPS_CONTENT_TYPE =
   'application/vnd.openxmlformats-officedocument.customXmlProperties+xml'
 
+export const MAX_DOCX_INPUT_BYTES = 100 * 1024 * 1024
+export const MAX_ZIP_ENTRIES = 4_096
+export const MAX_OPC_XML_BYTES = 16 * 1024 * 1024
+
 const DEFAULT_DECLARATION: Record<string, string> = {
   version: '1.0',
   encoding: 'UTF-8',
@@ -122,6 +126,14 @@ export type WordExportWorkerResponse =
   | { id: number; ok: true; buffer: ArrayBuffer }
   | { id: number; ok: false; error: string }
 
+interface JsZipInternalStream {
+  on(event: 'data', cb: (chunk: Uint8Array) => void): unknown
+  on(event: 'error', cb: (err: unknown) => void): unknown
+  on(event: 'end', cb: () => void): unknown
+  pause(): void
+  resume(): void
+}
+
 interface JsZipInternalEntry {
   dir: boolean
   options: {
@@ -129,10 +141,12 @@ interface JsZipInternalEntry {
     compressionOptions?: { level?: number } | null
   }
   _data?: {
+    uncompressedSize?: number
     compression?: {
       magic?: string
     }
   }
+  internalStream?: (type: 'uint8array') => JsZipInternalStream
 }
 
 interface ParsedTagElement {
@@ -165,14 +179,94 @@ function escapeXmlSpecialCharacters(value: unknown): string {
     .replace(/'/g, '&apos;')
 }
 
-function escapeOpcAttributeValue(value: string): string {
+export function escapeOpcAttributeValue(value: string): string {
   const placeholder = '\x01SD_OPC_QUOT\x01'
   return String(value)
     .replace(/&quot;/g, placeholder)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
     .replaceAll(placeholder, '&quot;')
+}
+
+export async function readBoundedUtf8Entry(
+  entry: JSZip.JSZipObject,
+  maxBytes = MAX_OPC_XML_BYTES,
+): Promise<string> {
+  const internal = entry as unknown as JsZipInternalEntry
+  const declaredSize = internal._data?.uncompressedSize
+  if (typeof declaredSize === 'number' && declaredSize > maxBytes) {
+    throw new Error(
+      `OPC XML entry "${entry.name}" exceeds maximum allowed size (${declaredSize} > ${maxBytes} bytes)`,
+    )
+  }
+
+  if (typeof internal.internalStream === 'function') {
+    const stream = internal.internalStream('uint8array')
+    return await new Promise<string>((resolve, reject) => {
+      let settled = false
+      let totalBytes = 0
+      const chunks: Uint8Array[] = []
+
+      const fail = (error: unknown) => {
+        if (settled) {
+          return
+        }
+        settled = true
+        try {
+          stream.pause()
+        } catch {
+          // Ignore pause errors if the underlying stream is already closed.
+        }
+        reject(error instanceof Error ? error : new Error(String(error)))
+      }
+
+      stream.on('data', (chunk: Uint8Array) => {
+        if (settled) {
+          return
+        }
+        totalBytes += chunk.byteLength
+        if (totalBytes > maxBytes) {
+          fail(
+            new Error(
+              `OPC XML entry "${entry.name}" exceeded maximum allowed size of ${maxBytes} bytes while decompressing`,
+            ),
+          )
+          return
+        }
+        chunks.push(chunk)
+      })
+
+      stream.on('error', (err: unknown) => {
+        fail(err)
+      })
+
+      stream.on('end', () => {
+        if (settled) {
+          return
+        }
+        settled = true
+        const combined = new Uint8Array(totalBytes)
+        let offset = 0
+        for (const chunk of chunks) {
+          combined.set(chunk, offset)
+          offset += chunk.byteLength
+        }
+        resolve(new TextDecoder('utf-8').decode(combined))
+      })
+
+      stream.resume()
+    })
+  }
+
+  const bytes = await entry.async('uint8array')
+  if (bytes.byteLength > maxBytes) {
+    throw new Error(
+      `OPC XML entry "${entry.name}" exceeds maximum allowed size (${bytes.byteLength} > ${maxBytes} bytes)`,
+    )
+  }
+  return new TextDecoder('utf-8').decode(bytes)
 }
 
 function appendXmlNode(
@@ -257,14 +351,14 @@ function appendXmlNode(
   }
 }
 
-function serializeXmlPart(
+export function serializeXmlPart(
   rootNode: XmlJsonNode,
   declaration: Record<string, string> | null,
 ): string {
   const attrs = declaration ?? DEFAULT_DECLARATION
   let header = '<?xml'
   for (const [key, value] of Object.entries(attrs)) {
-    header += ` ${key}="${value}"`
+    header += ` ${key}="${escapeXmlSpecialCharacters(value)}"`
   }
   header += '?>'
   const out: string[] = [header]
@@ -332,7 +426,7 @@ function parseFlatOpcElements(xml: string, allowedTagNames: Set<string>): Parsed
   return elements
 }
 
-function serializeSelfClosingElement(name: string, attributes: Record<string, string>): string {
+export function serializeSelfClosingElement(name: string, attributes: Record<string, string>): string {
   let out = `<${name}`
   for (const [key, value] of Object.entries(attributes)) {
     out += ` ${key}="${escapeOpcAttributeValue(value)}"`
@@ -397,7 +491,7 @@ function reconcileDocumentRelationships(
   return relsXml.replace(/<\/(?:\w+:)?Relationships>/, (closing) => `${additions}${closing}`)
 }
 
-async function updateContentTypesInZip(
+export async function updateContentTypesInZip(
   zip: JSZip,
   media: Record<string, ArrayBuffer>,
   updatedDocs: Record<string, string | null>,
@@ -409,7 +503,7 @@ async function updateContentTypesInZip(
   if (!ctEntry) {
     throw new Error('updateContentTypes: [Content_Types].xml is missing from package')
   }
-  const contentTypesXml = await ctEntry.async('string')
+  const contentTypesXml = await readBoundedUtf8Entry(ctEntry)
   const parsedTypes = parseFlatOpcElements(contentTypesXml, new Set(['Default', 'Override']))
 
   const defaultMediaTypes = new Set<string>()
@@ -418,7 +512,7 @@ async function updateContentTypesInZip(
     if (el.name === 'Default' && el.attributes.Extension) {
       defaultMediaTypes.add(el.attributes.Extension.toLowerCase())
     } else if (el.name === 'Override' && el.attributes.PartName) {
-      overridePartNames.add(el.attributes.PartName)
+      overridePartNames.add(escapeOpcAttributeValue(el.attributes.PartName))
     }
   }
 
@@ -432,7 +526,10 @@ async function updateContentTypesInZip(
     if (defaultMediaTypes.has(ext) || seenExts.has(ext)) {
       continue
     }
-    typesString += `<Default Extension="${ext}" ContentType="image/${MIME_TYPE_FOR_EXT[ext] ?? ext}"/>`
+    typesString += serializeSelfClosingElement('Default', {
+      Extension: ext,
+      ContentType: `image/${MIME_TYPE_FOR_EXT[ext] ?? ext}`,
+    })
     seenExts.add(ext)
   }
 
@@ -444,7 +541,10 @@ async function updateContentTypesInZip(
     if (defaultMediaTypes.has(ext) || seenExts.has(ext)) {
       continue
     }
-    typesString += `<Default Extension="${ext}" ContentType="${FONT_CONTENT_TYPES[ext]}"/>`
+    typesString += serializeSelfClosingElement('Default', {
+      Extension: ext,
+      ContentType: FONT_CONTENT_TYPES[ext],
+    })
     seenExts.add(ext)
   }
 
@@ -457,12 +557,16 @@ async function updateContentTypesInZip(
       continue
     }
     const partName = `/${mediaPath}`
-    if (overridePartNames.has(partName)) {
+    const normalizedPartName = escapeOpcAttributeValue(partName)
+    if (overridePartNames.has(normalizedPartName)) {
       continue
     }
     const contentType = `image/${MIME_TYPE_FOR_EXT[detected] ?? detected}`
-    typesString += `<Override PartName="${partName}" ContentType="${contentType}" />`
-    overridePartNames.add(partName)
+    typesString += serializeSelfClosingElement('Override', {
+      PartName: partName,
+      ContentType: contentType,
+    })
+    overridePartNames.add(normalizedPartName)
   }
 
   const hasFile = (filename: string): boolean => {
@@ -482,17 +586,25 @@ async function updateContentTypesInZip(
   ]
   for (const [zipPath, contentType] of optionalOverrides) {
     const partName = `/${zipPath}`
-    if (hasFile(zipPath) && !overridePartNames.has(partName)) {
-      typesString += `<Override PartName="${partName}" ContentType="${contentType}" />`
-      overridePartNames.add(partName)
+    const normalizedPartName = escapeOpcAttributeValue(partName)
+    if (hasFile(zipPath) && !overridePartNames.has(normalizedPartName)) {
+      typesString += serializeSelfClosingElement('Override', {
+        PartName: partName,
+        ContentType: contentType,
+      })
+      overridePartNames.add(normalizedPartName)
     }
   }
 
   for (const entry of MANAGED_DOCUMENT_PARTS) {
     const partName = `/${entry.zipPath}`
-    if (hasFile(entry.zipPath) && !overridePartNames.has(partName)) {
-      typesString += `<Override PartName="${partName}" ContentType="${entry.contentType}" />`
-      overridePartNames.add(partName)
+    const normalizedPartName = escapeOpcAttributeValue(partName)
+    if (hasFile(entry.zipPath) && !overridePartNames.has(normalizedPartName)) {
+      typesString += serializeSelfClosingElement('Override', {
+        PartName: partName,
+        ContentType: entry.contentType,
+      })
+      overridePartNames.add(normalizedPartName)
     }
   }
 
@@ -504,9 +616,13 @@ async function updateContentTypesInZip(
   for (const name of partNames) {
     if (/^customXml\/itemProps\d+\.xml$/i.test(name) && hasFile(name)) {
       const partName = `/${name}`
-      if (!overridePartNames.has(partName)) {
-        typesString += `<Override PartName="${partName}" ContentType="${CUSTOM_XML_ITEM_PROPS_CONTENT_TYPE}" />`
-        overridePartNames.add(partName)
+      const normalizedPartName = escapeOpcAttributeValue(partName)
+      if (!overridePartNames.has(normalizedPartName)) {
+        typesString += serializeSelfClosingElement('Override', {
+          PartName: partName,
+          ContentType: CUSTOM_XML_ITEM_PROPS_CONTENT_TYPE,
+        })
+        overridePartNames.add(normalizedPartName)
       }
     }
   }
@@ -519,10 +635,14 @@ async function updateContentTypesInZip(
       continue
     }
     const partName = `/${name}`
-    if (!overridePartNames.has(partName)) {
+    const normalizedPartName = escapeOpcAttributeValue(partName)
+    if (!overridePartNames.has(normalizedPartName)) {
       const kind = name.includes('header') ? 'header' : 'footer'
-      typesString += `<Override PartName="${partName}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${kind}+xml"/>`
-      overridePartNames.add(partName)
+      typesString += serializeSelfClosingElement('Override', {
+        PartName: partName,
+        ContentType: `application/vnd.openxmlformats-officedocument.wordprocessingml.${kind}+xml`,
+      })
+      overridePartNames.add(normalizedPartName)
     }
   }
 
@@ -558,13 +678,14 @@ async function updateContentTypesInZip(
     const escapedPartName = partName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     const overrideRegex = new RegExp(`\\s*<Override[^>]*PartName="${escapedPartName}"[^>]*/>`, 'g')
     updatedContentTypesXml = updatedContentTypesXml.replace(overrideRegex, '')
+    overridePartNames.delete(escapeOpcAttributeValue(partName))
   }
 
   let relationshipsXml = updatedDocs['word/_rels/document.xml.rels'] ?? undefined
   if (!relationshipsXml) {
     const relsEntry = zip.file('word/_rels/document.xml.rels')
     if (relsEntry) {
-      relationshipsXml = await relsEntry.async('string')
+      relationshipsXml = await readBoundedUtf8Entry(relsEntry)
     }
   }
 
@@ -598,13 +719,18 @@ async function updateContentTypesInZip(
     if (!name.includes('header') && !name.includes('footer')) {
       continue
     }
-    if (updatedContentTypesXml.includes(`PartName="/${name}"`)) {
+    const partName = `/${name}`
+    const normalizedPartName = escapeOpcAttributeValue(partName)
+    if (overridePartNames.has(normalizedPartName)) {
       continue
     }
     const kind = name.includes('header') ? 'header' : 'footer'
-    const extendedDef =
-      `<Override PartName="/${name}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${kind}+xml"/>`
+    const extendedDef = serializeSelfClosingElement('Override', {
+      PartName: partName,
+      ContentType: `application/vnd.openxmlformats-officedocument.wordprocessingml.${kind}+xml`,
+    })
     updatedContentTypesXml = updatedContentTypesXml.replace('</Types>', `${extendedDef}</Types>`)
+    overridePartNames.add(normalizedPartName)
   }
 
   if (relationshipsXml) {
@@ -617,7 +743,7 @@ async function updateContentTypesInZip(
   zip.file(contentTypesPath, updatedContentTypesXml, xmlFileOptions)
 }
 
-async function syncPackageMetadataInZip(
+export async function syncPackageMetadataInZip(
   zip: JSZip,
   xmlFileOptions: { compression: 'DEFLATE' | 'STORE'; compressionOptions?: { level: number } },
 ): Promise<void> {
@@ -632,7 +758,7 @@ async function syncPackageMetadataInZip(
   if (!ctEntry) {
     throw new Error('syncPackageMetadata: [Content_Types].xml is missing from the package.')
   }
-  const rawContentTypes = await ctEntry.async('string')
+  const rawContentTypes = await readBoundedUtf8Entry(ctEntry)
   if (!/<(?:\w+:)?Types\b/.test(rawContentTypes)) {
     throw new Error('syncPackageMetadata: [Content_Types].xml does not contain a <Types> root element.')
   }
@@ -692,7 +818,7 @@ async function syncPackageMetadataInZip(
   zip.file('[Content_Types].xml', serializedCt, xmlFileOptions)
 
   const relsEntry = zip.file('_rels/.rels')
-  const rawRels = relsEntry ? await relsEntry.async('string') : null
+  const rawRels = relsEntry ? await readBoundedUtf8Entry(relsEntry) : null
   const relsDecl = rawRels ? extractXmlDeclaration(rawRels) : '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
   const relElements = rawRels && /<(?:\w+:)?Relationships\b/.test(rawRels)
     ? parseFlatOpcElements(rawRels, new Set(['Relationship']))
@@ -764,7 +890,7 @@ function preserveExistingEntryCompression(zip: JSZip): void {
   })
 }
 
-async function handleExportRequest(request: WordExportWorkerRequest): Promise<ArrayBuffer> {
+export async function handleExportRequest(request: WordExportWorkerRequest): Promise<ArrayBuffer> {
   const stripSdSpaceSet = new Set(request.stripSdSpacePaths)
   const updatedDocs: Record<string, string | null> = { ...request.rawUpdatedDocs }
 
@@ -790,11 +916,27 @@ async function handleExportRequest(request: WordExportWorkerRequest): Promise<Ar
 
   let zip: JSZip
   if (request.originalDocxBuffer) {
+    if (request.originalDocxBuffer.byteLength > MAX_DOCX_INPUT_BYTES) {
+      throw new Error(
+        `DOCX input exceeds maximum allowed size (${request.originalDocxBuffer.byteLength} > ${MAX_DOCX_INPUT_BYTES} bytes)`,
+      )
+    }
     zip = await JSZip.loadAsync(request.originalDocxBuffer)
+    const entryCount = Object.keys(zip.files).length
+    if (entryCount > MAX_ZIP_ENTRIES) {
+      throw new Error(
+        `DOCX archive exceeds maximum allowed entry count (${entryCount} > ${MAX_ZIP_ENTRIES})`,
+      )
+    }
     // Keep untouched original entries in their existing compressed stream so
     // JSZip passes compressedContent through without decompressing or recompressing.
     preserveExistingEntryCompression(zip)
   } else if (Array.isArray(request.baseDocxEntries)) {
+    if (request.baseDocxEntries.length > MAX_ZIP_ENTRIES) {
+      throw new Error(
+        `DOCX base entries exceed maximum allowed entry count (${request.baseDocxEntries.length} > ${MAX_ZIP_ENTRIES})`,
+      )
+    }
     zip = new JSZip()
     for (const entry of request.baseDocxEntries) {
       const options = isPrecompressedMediaPath(entry.name)
@@ -842,20 +984,22 @@ async function handleExportRequest(request: WordExportWorkerRequest): Promise<Ar
   })
 }
 
-const workerScope = self as unknown as {
-  onmessage: ((event: MessageEvent<WordExportWorkerRequest>) => void) | null
-  postMessage: (message: WordExportWorkerResponse, transfer?: Transferable[]) => void
-}
+if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
+  const workerScope = self as unknown as {
+    onmessage: ((event: MessageEvent<WordExportWorkerRequest>) => void) | null
+    postMessage: (message: WordExportWorkerResponse, transfer?: Transferable[]) => void
+  }
 
-workerScope.onmessage = (event: MessageEvent<WordExportWorkerRequest>) => {
-  const request = event.data
-  handleExportRequest(request).then(
-    (buffer) => {
-      workerScope.postMessage({ id: request.id, ok: true, buffer }, [buffer])
-    },
-    (error: unknown) => {
-      const message = error instanceof Error ? error.message : String(error)
-      workerScope.postMessage({ id: request.id, ok: false, error: message })
-    },
-  )
+  workerScope.onmessage = (event: MessageEvent<WordExportWorkerRequest>) => {
+    const request = event.data
+    handleExportRequest(request).then(
+      (buffer) => {
+        workerScope.postMessage({ id: request.id, ok: true, buffer }, [buffer])
+      },
+      (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error)
+        workerScope.postMessage({ id: request.id, ok: false, error: message })
+      },
+    )
+  }
 }

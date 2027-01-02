@@ -82,7 +82,8 @@ pub(super) fn resolve_relationship_target(owner: &str, target: &str) -> Option<S
 
 pub(super) fn is_processed_xml_part(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower == "_rels/.rels"
+    lower == "[content_types].xml"
+        || lower == "_rels/.rels"
         || lower == "word/settings.xml"
         || is_word_content_part(&lower)
         || (lower.ends_with(".xml.rels")
@@ -114,6 +115,9 @@ pub(super) fn validate_part_name(name: &str) -> AppResult<()> {
         || name.starts_with('/')
         || name.contains('\0')
         || name.contains("//")
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '<' | '>'))
         || path_name
             .split('/')
             .any(|segment| segment.is_empty() || segment == "." || segment == "..")

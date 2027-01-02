@@ -1515,3 +1515,59 @@ fn prefixed_rels_reject_external_targets_and_malformed_namespaces() {
         "invalid-document"
     );
 }
+
+#[test]
+fn rejects_oversized_content_types_xml_part() {
+    let mut oversized_ct = String::from(
+        r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><!--"#,
+    );
+    oversized_ct.push_str(&"a".repeat(MAX_XML_BYTES + 1024));
+    oversized_ct.push_str("--></Types>");
+
+    let doc = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body/></w:document>"#);
+    for ct_name in ["[Content_Types].xml", "[CONTENT_TYPES].XML"] {
+        assert!(
+            is_processed_xml_part(ct_name),
+            "{ct_name} must be treated as a processed XML part subject to MAX_XML_BYTES"
+        );
+        let pkg = package(&[
+            (ct_name, oversized_ct.as_bytes()),
+            ("word/document.xml", doc.as_bytes()),
+        ]);
+        let error = normalize_package(pkg).unwrap_err();
+        assert_eq!(error.code, "document-processing-limit");
+        let details = error.details.expect("limit error must include details");
+        assert_eq!(details["part"], ct_name);
+        if let Some(stage) = details.get("stage").and_then(|value| value.as_str()) {
+            assert!(
+                matches!(stage, "xml-part" | "expanded-part"),
+                "unexpected limit stage for {ct_name}: {stage}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rejects_zip_part_names_with_xml_attribute_breakers_or_control_chars() {
+    let doc = format!(r#"<w:document xmlns:w="{WORD_NS}"><w:body/></w:document>"#);
+    for unsafe_name in [
+        r#"word/header" injected="1.xml"#,
+        "word/header<1>.xml",
+        "word/header>1.xml",
+        "word/header\n1.xml",
+        "word/header\r1.xml",
+        "word/header\t1.xml",
+        "word/header\x011.xml",
+    ] {
+        let pkg = package(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("word/document.xml", doc.as_bytes()),
+            (unsafe_name, b"<w:hdr/>"),
+        ]);
+        let error = normalize_package(pkg).unwrap_err();
+        assert_eq!(
+            error.code, "invalid-document",
+            "expected invalid-document for unsafe ZIP entry name: {unsafe_name:?}"
+        );
+    }
+}
