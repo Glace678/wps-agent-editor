@@ -81,7 +81,6 @@ scripts/store-github-credential.ps1 | 1195
 scripts/test-agent-config-dialog-scroll.mjs | 1786
 scripts/test-agent-document-bridge.ts | 8755
 scripts/test-agent-reasoning.ts | 12218
-scripts/test-code-file-tab-visuals.ts | 1188
 scripts/test-ctrl-w-close-tab.mjs | 2039
 scripts/test-desktop-channel-contract.ts | 8484
 scripts/test-document-tab-displacement.ts | 2153
@@ -625,7 +624,6 @@ src/lib/code-official-icons.tsx | 25575
 src/lib/collaboration-transcript.ts | 11978
 src/lib/desktop-events.ts | 724
 src/lib/file-icons.ts | 1298
-src/lib/file-tab-visuals.ts | 7263
 src/lib/i18n/agent-defaults.ts | 1263
 src/lib/i18n/index.ts | 713
 src/lib/i18n/locales/ar.ts | 55353
