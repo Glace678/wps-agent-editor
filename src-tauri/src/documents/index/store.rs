@@ -145,18 +145,7 @@ impl DiskSnapshotStore {
             let Some(victim) = oldest else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&victim) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len);
-            }
-            let victim_path = self.dir.join(&victim);
-            if let Err(error) = fs::remove_file(&victim_path) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    log::warn!(
-                        "Failed to evict stale disk document index {}: {error}",
-                        victim_path.display()
-                    );
-                }
-            }
+            self.remove_by_file_name(&victim);
         }
     }
 
@@ -196,17 +185,7 @@ impl DiskSnapshotStore {
             return false;
         }
 
-        let seq = self.take_seq();
-        if let Some(old) = self.entries.insert(
-            file_name,
-            DiskCacheEntryMeta {
-                byte_len: bytes.len(),
-                access_seq: seq,
-            },
-        ) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.byte_len);
-        }
-        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        self.record_entry(file_name, bytes.len());
         true
     }
 
@@ -252,17 +231,7 @@ impl DiskSnapshotStore {
             return None;
         }
 
-        let seq = self.take_seq();
-        if let Some(old) = self.entries.insert(
-            file_name,
-            DiskCacheEntryMeta {
-                byte_len: bytes.len(),
-                access_seq: seq,
-            },
-        ) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.byte_len);
-        }
-        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        self.record_entry(file_name, bytes.len());
         Some(parsed)
     }
 
@@ -282,6 +251,20 @@ impl DiskSnapshotStore {
                 );
             }
         }
+    }
+
+    fn record_entry(&mut self, file_name: String, byte_len: usize) {
+        let seq = self.take_seq();
+        if let Some(old) = self.entries.insert(
+            file_name,
+            DiskCacheEntryMeta {
+                byte_len,
+                access_seq: seq,
+            },
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_len);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(byte_len);
     }
 
     fn forget_entry(&mut self, file_name: &str) {
