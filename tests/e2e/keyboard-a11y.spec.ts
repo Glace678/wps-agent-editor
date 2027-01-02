@@ -137,6 +137,7 @@ async function installA11yDesktopMock(page: Page, options: BaseMockOptions = {})
         case 'app_i18n_set_language':
         case 'app_theme_set':
         case 'app_startup_healthy':
+        case 'graphics_mark_renderer_ready':
         case 'app_menu_perform':
           return { success: true }
         case 'documents_set_current_file':

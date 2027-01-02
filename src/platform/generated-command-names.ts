@@ -68,6 +68,7 @@ export const REGISTERED_DESKTOP_COMMANDS = [
   'files_session_save',
   'files_show_in_folder',
   'files_stat',
+  'graphics_mark_renderer_ready',
   'process_debug_command',
   'process_debug_evaluate',
   'process_debug_start',

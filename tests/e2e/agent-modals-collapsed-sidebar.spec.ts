@@ -170,6 +170,7 @@ async function installCollapsedSidebarMock(
             case 'app_i18n_set_language':
             case 'app_theme_set':
             case 'app_startup_healthy':
+            case 'graphics_mark_renderer_ready':
             case 'documents_set_current_file':
             case 'documents_set_open_files':
               return { success: true }

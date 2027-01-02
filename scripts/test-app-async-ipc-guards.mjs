@@ -86,6 +86,7 @@ const mockDesktopApi = {
   app: {
     platform: 'linux',
     markStartupHealthy: async () => undefined,
+    markGraphicsRendererReady: async () => undefined,
     takeRecoveryNotices: async () => [],
     takeStartupFiles: async () => [],
     listen: async (channel, cb) => {

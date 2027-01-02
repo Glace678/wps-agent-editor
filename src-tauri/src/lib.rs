@@ -314,6 +314,7 @@ pub fn run() {
             commands::app::app_update_check,
             commands::app::app_update_install,
             commands::app::app_startup_healthy,
+            commands::app::graphics_mark_renderer_ready,
             commands::app::app_dialog_confirm,
             commands::app::app_dialog_alert,
         ])
