@@ -17,7 +17,7 @@ export const IMAGE_FILE_EXTENSIONS = Object.freeze([
 ])
 
 export function isImageFile(filePath: string): boolean {
-  const ext = getExtension(filePath)
+  const ext = extensionOf(filePath)
   return IMAGE_FILE_EXTENSIONS.includes(ext)
 }
 
@@ -538,7 +538,7 @@ export async function readSpreadsheetBytes(
   filePath: string,
   options?: ReadFileOptions,
 ): Promise<Uint8Array> {
-  const extension = getExtension(filePath)
+  const extension = extensionOf(filePath)
   if (extension === 'csv') {
     return readFileBytes(filePath, options)
   }
@@ -668,13 +668,8 @@ export async function saveFileBuffer(
   invalidatePreparedFileCache(filePath)
 }
 
-/** 从完整路径安全提取扩展名（不含点、小写）；逻辑单一出处在 @/lib/path。extensionOf 对无扩展名/隐藏文件返回 ''。 */
-export function getExtension(filePath: string): string {
-  return extensionOf(filePath)
-}
-
 export function getDocKind(filePath: string): 'word' | 'excel' | 'slide' | 'pdf' | 'text' | 'code' | 'unknown' {
-  const ext = getExtension(filePath)
+  const ext = extensionOf(filePath)
   // SuperDoc 编辑 OOXML；旧格式先由 Rust 调用系统 Office 转换器生成 OOXML。
   if (WORD_FILE_EXTENSIONS.includes(ext)) return 'word'
   if (SPREADSHEET_FILE_EXTENSIONS.includes(ext)) return 'excel'

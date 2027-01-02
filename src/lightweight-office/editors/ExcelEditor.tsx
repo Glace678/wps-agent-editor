@@ -14,7 +14,6 @@ import type { DocumentEvent } from '@/types/document'
 import { documentBridge } from '../agent/document-bridge'
 import { isExcelWorkbookEditingCell, parseA1Ref } from '../agent/excel-document-ops'
 import {
-  getExtension,
   readSpreadsheetBuffer,
   readSpreadsheetTransferableBuffer,
   saveFileBuffer,
@@ -34,7 +33,7 @@ import {
 import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import { confirmDialog } from '@/platform/dialogs'
 import { configureFortuneRendering, registerExcelRenderingShell } from '../utils/fortune-rendering'
-import { isSamePath } from '@/lib/path'
+import { extensionOf, isSamePath } from '@/lib/path'
 import {
   isLoadedExcelWorkbookCurrent,
   resolveExcelWorkbookData,
@@ -169,11 +168,11 @@ function loadExcelPrint(): Promise<typeof import('../excel-print')> {
 }
 
 function isLegacySpreadsheetFile(filePath: string): boolean {
-  return LEGACY_SPREADSHEET_EXTENSIONS.has(getExtension(filePath))
+  return LEGACY_SPREADSHEET_EXTENSIONS.has(extensionOf(filePath))
 }
 
 function resolveSavePathForSpreadsheet(filePath: string): string {
-  const ext = getExtension(filePath)
+  const ext = extensionOf(filePath)
   return ext === 'xlsx' || ext === 'csv'
     ? filePath
     : filePath.replace(/\.[^./\\]+$/i, '.xlsx')
@@ -832,7 +831,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
     documentBridge.clear()
     // F4: CSV files save back to their own .csv path (CSV serializer below);
     // only formats this app cannot write (xls/ods/…) are promoted to .xlsx.
-    const sourceExtension = getExtension(filePath)
+    const sourceExtension = extensionOf(filePath)
     const abortController = new AbortController()
     savePathRef.current = resolveSavePathForSpreadsheet(filePath)
 
@@ -1205,7 +1204,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         if (!snapshot?.length) {
           throw new Error(t('excelEditor.cannotLoadGeneric'))
         }
-        const isCsvTarget = getExtension(target) === 'csv'
+        const isCsvTarget = extensionOf(target) === 'csv'
         const preservationAssessment = evaluatePreservedPartsForExport(
           snapshot,
           workbookMetadataRef.current,

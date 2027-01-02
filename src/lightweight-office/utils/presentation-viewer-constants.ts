@@ -4,8 +4,8 @@ import {
   PPT_THUMBNAIL_LRU_CAPACITY,
   resolveCacheBudget,
 } from '@/lib/memory-tier'
+import { extensionOf } from '@/lib/path'
 import { safeStorage } from '@/lib/safe-storage'
-import { getExtension } from './file-io'
 
 export const MIN_ZOOM = 50
 export const MAX_ZOOM = 250
@@ -47,7 +47,7 @@ export function clamp(value: number, min: number, max: number): number {
 }
 
 export function resolvePresentationSavePath(filePath: string): string {
-  return ['ppt', 'odp'].includes(getExtension(filePath))
+  return ['ppt', 'odp'].includes(extensionOf(filePath))
     ? filePath.replace(/\.(?:ppt|odp)$/i, '.pptx')
     : filePath
 }

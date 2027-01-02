@@ -3,9 +3,9 @@ import { PptxViewer, RECOMMENDED_ZIP_LIMITS } from '@aiden0z/pptx-renderer'
 import { desktopApi } from '@/platform'
 import { AppError } from '@/platform/app-error'
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
-import { isSamePath } from '@/lib/path'
+import { extensionOf, isSamePath } from '@/lib/path'
 import { documentBridge } from '../agent/document-bridge'
-import { getExtension, prepareCurrentPresentation } from '../utils/file-io'
+import { prepareCurrentPresentation } from '../utils/file-io'
 import { readFileBaselineStat } from '../utils/save-conflict'
 import {
   DEFAULT_ASPECT_RATIO,
@@ -44,7 +44,7 @@ function classifyPresentationLoadError(
   code: string,
 ): Exclude<PresentationLoadError, null> {
   if (
-    LEGACY_PRESENTATION_EXTENSIONS.has(getExtension(filePath))
+    LEGACY_PRESENTATION_EXTENSIONS.has(extensionOf(filePath))
     && CONVERTER_LOAD_ERRORS.has(code as Exclude<PresentationLoadError, 'document' | null>)
   ) {
     return code as Exclude<PresentationLoadError, 'document' | null>
