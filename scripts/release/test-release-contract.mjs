@@ -306,6 +306,19 @@ try {
   for (const requiredJob of ['verify-frontend-checks', 'verify-rust', 'verify-web-build-smoke', 'verify-e2e']) {
     assert.match(verifyGateJob, new RegExp(`\\b${requiredJob}\\b`), `verify gate must depend on ${requiredJob}`)
   }
+  const verifyFrontendJob = ciJobBlocks.find((job) => /^  verify-frontend-checks:\s*$/m.test(job))
+  const verifyRustJob = ciJobBlocks.find((job) => /^  verify-rust:\s*$/m.test(job))
+  assert.ok(verifyFrontendJob && verifyRustJob, 'ci.yml must define verify-frontend-checks and verify-rust jobs')
+  assert.doesNotMatch(
+    verifyFrontendJob,
+    /\bnpm run check:generated\b/,
+    'verify-frontend-checks does not install Tauri Linux system deps; check:generated must run in verify-rust',
+  )
+  assert.ok(
+    verifyRustJob.indexOf('Install Tauri system dependencies') >= 0
+      && verifyRustJob.indexOf('npm run check:generated') > verifyRustJob.indexOf('Install Tauri system dependencies'),
+    'verify-rust must run npm run check:generated after installing Tauri system dependencies',
+  )
   const packageJob = ciJobBlocks.find((job) => /^  package:\s*$/m.test(job))
   assert.ok(packageJob, 'ci.yml must define the package job')
   assert.match(packageJob, /^\s+needs:\s+verify\b/m, 'package job must still depend on verify')
