@@ -1,5 +1,11 @@
 import { create } from 'zustand'
 import { baseName, isSamePath, pathKey } from '@/lib/path'
+import {
+  createUntitledDraftPath,
+  getUntitledDraftFormat,
+  isUntitledDraftPath,
+  type TextDraftFormat,
+} from '@/lib/untitled-draft'
 import { subscribeSaveHistoryWarning } from '@/platform/desktop'
 
 interface EditorState {
@@ -10,6 +16,7 @@ interface EditorState {
   saveWarning: string | null
 
   setCurrentFile: (path: string | null, name?: string | null) => void
+  openUntitledDraft: (format: TextDraftFormat, name?: string | null) => string
   setEditorReady: (v: boolean) => void
   setIsDirty: (v: boolean) => void
   setSaveWarning: (warning: string | null) => void
@@ -52,13 +59,19 @@ export function registerDocumentNavigationGuard(guard: NavigationGuard): () => v
 
 /** Commit navigation already approved by the editor's close/save dialog. */
 export function commitDocumentNavigation(path: string | null, name?: string | null): void {
-  const nextFileName = name ?? (path ? baseName(path) || null : null)
+  let defaultDraftName: string | null = null
+  if (isUntitledDraftPath(path)) {
+    defaultDraftName = getUntitledDraftFormat(path) === 'markdown' ? 'Untitled.md' : 'Untitled'
+  }
+  const nextFileName = name ?? defaultDraftName ?? (path ? baseName(path) || null : null)
   const state = useEditorStore.getState()
-  if (state.currentFile === path && state.fileName === nextFileName) return
+  if (state.currentFile === path && state.fileName === nextFileName) {
+    return
+  }
   useEditorStore.setState({ currentFile: path, fileName: nextFileName })
 }
 
-export const useEditorStore = create<EditorState>((set) => ({
+export const useEditorStore = create<EditorState>((set, get) => ({
   currentFile: null,
   fileName: null,
   editorReady: false,
@@ -73,6 +86,11 @@ export const useEditorStore = create<EditorState>((set) => ({
     const same = current === path || (current !== null && path !== null && isSamePath(current, path))
     if (!same && navigationGuard?.(path, open)) return
     open()
+  },
+  openUntitledDraft: (format, name) => {
+    const draftPath = createUntitledDraftPath(format)
+    get().setCurrentFile(draftPath, name)
+    return draftPath
   },
   setEditorReady: (v) => set((state) => (state.editorReady === v ? state : { editorReady: v })),
   setIsDirty: (v) => set((state) => (state.isDirty === v ? state : { isDirty: v })),

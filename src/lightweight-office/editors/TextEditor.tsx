@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, ty
 import { commitDocumentNavigation, useEditorStore } from '@/stores/editor.store'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { baseName, isSamePath } from '@/lib/path'
+import { getUntitledDraftFormat, isUntitledDraftPath, type TextDraftFormat } from '@/lib/untitled-draft'
 import { isImeComposing } from '@/lib/ime'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { LiveFeedback } from '@/components/ui/live-feedback'
@@ -73,6 +74,8 @@ interface TextEditorProps {
   onSaveSuccess: (savedPath?: string) => void
   onRegisterSave: (fn: (() => Promise<void>) | null) => void
   showTabBar?: boolean
+  /** In shell-managed mode (showTabBar=false), delegate File -> New / Ctrl+N to the shell. */
+  onRequestNewDocument?: (format: TextDraftFormat) => void
   /** When embedded under the shell tab strip, tab shortcuts operate on outer document tabs. */
   onShellNextTab?: () => void
   onShellPreviousTab?: () => void
@@ -121,11 +124,19 @@ export function TextEditor({
   onSaveSuccess,
   onRegisterSave,
   showTabBar = true,
+  onRequestNewDocument,
   onShellNextTab,
   onShellPreviousTab,
   onShellCloseTab,
 }: TextEditorProps) {
   const { language, t } = useTranslation()
+  const initialDraftFormat = getUntitledDraftFormat(filePath)
+  let initialDisplayName = baseName(filePath)
+  if (initialDraftFormat === 'markdown') {
+    initialDisplayName = t('notepad.untitledMarkdown')
+  } else if (initialDraftFormat === 'plain') {
+    initialDisplayName = t('notepad.untitled')
+  }
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const previewState = useNotepadPreviewRefs()
   const { previewRef, lastPreviewShellRef, livePreviewSourceRef, pendingPlainFormatRef, keepPlainFormattedRef,
@@ -137,7 +148,7 @@ export function TextEditor({
   const savedTextRef = useRef('')
   const composingRef = useRef(false)
   const compositionBaselineRef = useRef<string | null>(null)
-  const currentPathRef = useRef<string | null>(filePath)
+  const currentPathRef = useRef<string | null>(initialDraftFormat ? null : filePath)
   const encodingRef = useRef<TextEncoding>('utf-8')
   const lineEndingRef = useRef<LineEnding>('crlf')
   const selectionRef = useRef<SelectionRange>({ start: 0, end: 0 })
@@ -145,7 +156,7 @@ export function TextEditor({
   const readyOnceRef = useRef(false)
   const editorRootRef = useRef<HTMLDivElement>(null)
   const zoomStatusRef = useRef<HTMLSpanElement>(null)
-  const displayNameRef = useRef(baseName(filePath))
+  const displayNameRef = useRef(initialDisplayName)
   const dirtyRef = useRef(false)
   const pendingDirtyPathRef = useRef<string | null>(null)
   // Serializes overlapping saves so a second save always waits for the first
@@ -164,12 +175,15 @@ export function TextEditor({
   const setIsDirty = useEditorStore((state) => state.setIsDirty)
 
   const [text, setText] = useState('')
-  const [displayName, setDisplayName] = useState(() => baseName(filePath))
+  const [displayName, setDisplayName] = useState(() => initialDisplayName)
   const [encoding, setEncoding] = useState<TextEncoding>('utf-8')
   const [lineEnding, setLineEnding] = useState<LineEnding>('crlf')
-  const [documentType, setDocumentType] = useState<'plain' | 'markdown'>(() =>
-    filePath.toLowerCase().match(/\.(?:md|markdown)$/) ? 'markdown' : 'plain',
-  )
+  const [documentType, setDocumentType] = useState<'plain' | 'markdown'>(() => {
+    if (initialDraftFormat) {
+      return initialDraftFormat
+    }
+    return filePath.toLowerCase().match(/\.(?:md|markdown)$/) ? 'markdown' : 'plain'
+  })
   const [markdownView, setMarkdownView] = useState<'formatted' | 'syntax'>(() =>
     'syntax',
   )
@@ -632,7 +646,8 @@ export function TextEditor({
         if (needsSaveAs) {
           const name = requested.name
           const defaultName = /\.[^./\\]+$/.test(name) ? name : name + '.txt'
-          target = await selectGuardedSaveAsPath(defaultName, requested.path ?? filePath)
+          const sourcePath = requested.path ?? (isUntitledDraftPath(filePath) ? null : filePath)
+          target = await selectGuardedSaveAsPath(defaultName, sourcePath)
         }
         const current = tabsRef.current.find((tab) => tab.id === tabId)
         if (!target || !current || current.path !== requested.path) return false
@@ -675,7 +690,8 @@ export function TextEditor({
           } else if (choice === 'save-as') {
             const name = requested.name
             const defaultName = /\.[^./\\]+$/.test(name) ? name : name + '.txt'
-            const selected = await selectGuardedSaveAsPath(defaultName, requested.path ?? filePath)
+            const sourcePath = requested.path ?? (isUntitledDraftPath(filePath) ? null : filePath)
+            const selected = await selectGuardedSaveAsPath(defaultName, sourcePath)
             const latestBeforeSaveAs = tabsRef.current.find((tab) => tab.id === tabId)
             if (!selected || !latestBeforeSaveAs || latestBeforeSaveAs.path !== requested.path) {
               return false
@@ -723,6 +739,7 @@ export function TextEditor({
         if (!isSamePath(target, filePath)) {
           if (dirty) {
             pendingDirtyPathRef.current = target
+            onSaveSuccess(target)
             commitDocumentNavigation(target, name)
           } else {
             pendingDirtyPathRef.current = null
@@ -838,6 +855,27 @@ export function TextEditor({
       setActiveTabId(nextId)
     }
 
+    const draftFormat = getUntitledDraftFormat(filePath)
+    if (draftFormat) {
+      const draftName = draftFormat === 'markdown'
+        ? t('notepad.untitledMarkdown')
+        : t('notepad.untitled')
+      setError(false)
+      resetDocument('', null, draftName, 'utf-8', 'crlf')
+      if (draftFormat === 'markdown') {
+        setMarkdownView('syntax')
+      }
+      setLoading(false)
+      readyOnceRef.current = true
+      onReady()
+      requestAnimationFrame(() => textareaRef.current?.focus())
+      return () => {
+        clearTableTimer()
+        documentBridge.clear()
+        onRegisterSave(null)
+      }
+    }
+
     let cancelled = false
     setLoading(true)
     setError(false)
@@ -875,7 +913,7 @@ export function TextEditor({
       documentBridge.clear()
       onRegisterSave(null)
     }
-  }, [commitCurrentTab, filePath, onReady, onRegisterSave, resetDocument, restoreTab, showTabBar])
+  }, [commitCurrentTab, filePath, onReady, onRegisterSave, resetDocument, restoreTab, showTabBar, t])
 
   useEffect(() => {
     onRegisterSave(async () => {
@@ -1024,8 +1062,12 @@ export function TextEditor({
     requestAnimationFrame(() => textareaRef.current?.focus())
   }, [commitCurrentTab, resetDocument, setFindOpen, showTabBar, t])
 
-  const startNewDocument = useCallback((kind: 'plain' | 'markdown') => {
+  const startNewDocument = useCallback((kind: TextDraftFormat) => {
     if (!showTabBar) {
+      if (onRequestNewDocument) {
+        onRequestNewDocument(kind)
+        return
+      }
       commitCurrentTab()
       const activeTab = tabsRef.current.find((tab) => tab.id === activeTabIdRef.current)
       if (activeTab?.dirty || dirtyRef.current) {
@@ -1047,7 +1089,7 @@ export function TextEditor({
       }
     }
     resetToFreshDraft(kind)
-  }, [commitCurrentTab, history, resetToFreshDraft, showTabBar])
+  }, [commitCurrentTab, history, onRequestNewDocument, resetToFreshDraft, showTabBar])
 
   const newDocument = useCallback(() => {
     startNewDocument('plain')
