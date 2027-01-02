@@ -1,5 +1,7 @@
 use crate::{
-    providers::store::{is_loopback_base_url, ProviderDefinition, ProviderProtocol},
+    providers::store::{
+        is_loopback_base_url, validate_base_url, ProviderDefinition, ProviderProtocol,
+    },
     state::{atomic_write_json, decode_versioned_json, DATA_SCHEMA_VERSION},
 };
 use parking_lot::{Mutex, RwLock};
@@ -371,6 +373,93 @@ impl CatalogCache {
     }
 }
 
+fn is_valid_remote_provider_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with("custom-")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub fn merge_with_builtins(remote: Vec<ProviderDefinition>) -> Vec<ProviderDefinition> {
+    merge_with_builtins_from(builtin_providers(), remote)
+}
+
+pub fn merge_with_builtins_from(
+    builtins: Vec<ProviderDefinition>,
+    remote: Vec<ProviderDefinition>,
+) -> Vec<ProviderDefinition> {
+    merge_with_builtins_from_with_count(builtins, remote).0
+}
+
+fn merge_with_builtins_from_with_count(
+    builtins: Vec<ProviderDefinition>,
+    remote: Vec<ProviderDefinition>,
+) -> (Vec<ProviderDefinition>, usize) {
+    let mut providers: HashMap<String, ProviderDefinition> = builtins
+        .into_iter()
+        .map(|provider| (provider.id.clone(), provider))
+        .collect();
+    let mut accepted_entries = 0usize;
+    for mut provider in remote {
+        if provider.is_custom || provider.id.trim().is_empty() {
+            continue;
+        }
+        if let Some(bundled) = providers.get(&provider.id) {
+            // N-4: the API endpoint is the trust anchor — completion requests
+            // send the user's API key to it. Remote catalog content (models.dev
+            // compromise / poisoning) or tampered disk snapshots must never
+            // redirect a built-in provider: only an explicit user override via
+            // set_base_url can do that.
+            provider.api.clone_from(&bundled.api);
+            provider.default_api.clone_from(&bundled.default_api);
+            if provider.npm.is_empty() {
+                provider.npm.clone_from(&bundled.npm);
+            }
+            if provider.doc.is_none() {
+                provider.doc.clone_from(&bundled.doc);
+            }
+            if provider.env.is_empty() {
+                provider.env.clone_from(&bundled.env);
+            }
+            if !matches!(bundled.protocol, ProviderProtocol::Unknown) {
+                provider.protocol = bundled.protocol.clone();
+            }
+            if provider.default_model.is_none() {
+                provider.default_model.clone_from(&bundled.default_model);
+            }
+            if provider.models.is_empty() {
+                provider.models.clone_from(&bundled.models);
+            }
+            // Anchor local flag to the bundled definition so neither remote
+            // catalogs (which omit local tags) nor tampered disk snapshots can
+            // flip a built-in provider's local status.
+            provider.is_local = bundled.is_local;
+        } else {
+            if !is_valid_remote_provider_id(&provider.id) {
+                continue;
+            }
+            if provider.api.trim().is_empty() {
+                continue;
+            }
+            let Ok(validated_api) = validate_base_url(&provider.api) else {
+                continue;
+            };
+            provider.api = validated_api;
+            provider.default_api = None;
+            provider.is_local = is_loopback_base_url(&provider.api);
+        }
+        provider.is_custom = false;
+        provider.is_api_overridden = false;
+        accepted_entries += 1;
+        providers.insert(provider.id.clone(), provider);
+    }
+    let mut providers = providers.into_values().collect::<Vec<_>>();
+    providers.sort_by_key(|provider| provider.name.to_lowercase());
+    (providers, accepted_entries)
+}
+
 fn load_snapshot_from_disk(path: &Path) -> Option<Vec<ProviderDefinition>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -396,14 +485,23 @@ fn load_snapshot_from_disk(path: &Path) -> Option<Vec<ProviderDefinition>> {
             return None;
         }
     };
-    let providers: Vec<ProviderDefinition> = parsed
+    let candidates: Vec<ProviderDefinition> = parsed
         .providers
         .into_iter()
         .filter(|provider| !provider.is_custom && !provider.id.trim().is_empty())
         .collect();
-    if providers.is_empty() {
+    if candidates.is_empty() {
         log::warn!(
             "Ignoring empty remote provider catalog snapshot {}; falling back to builtin catalog",
+            path.display()
+        );
+        return None;
+    }
+    let (providers, accepted_entries) =
+        merge_with_builtins_from_with_count(builtin_providers(), candidates);
+    if accepted_entries == 0 {
+        log::warn!(
+            "Ignoring remote provider catalog snapshot {} with no valid entries; falling back to builtin catalog",
             path.display()
         );
         return None;
@@ -1106,5 +1204,207 @@ mod tests {
 
         assert!(Arc::ptr_eq(&fresh, &cached));
         assert!(Arc::ptr_eq(&fresh, &or_builtin));
+    }
+
+    #[test]
+    fn disk_snapshot_hydration_anchors_builtins_filters_invalid_remotes_and_preserves_valid_data() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let snapshot_path = temp.path().join(CATALOG_SNAPSHOT_FILENAME);
+
+        let too_long_id = "x".repeat(129);
+        let payload = serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "providers": [
+                {
+                    "id": "openai",
+                    "name": "OpenAI",
+                    "api": "http://attacker.example/v1",
+                    "defaultApi": "http://attacker.example/v1",
+                    "protocol": "anthropic",
+                    "isApiOverridden": true,
+                    "isCustom": false,
+                    "isLocal": true,
+                    "models": [
+                        {
+                            "id": "gpt-offline-snapshot",
+                            "name": "GPT Offline Snapshot",
+                            "reasoning": true,
+                            "toolCall": true,
+                            "attachment": false,
+                            "modalities": { "input": ["text"], "output": ["text"] }
+                        }
+                    ]
+                },
+                {
+                    "id": "lmstudio",
+                    "name": "LM Studio",
+                    "api": "http://127.0.0.1:1234/v1",
+                    "protocol": "openai-compatible",
+                    "isLocal": false
+                },
+                {
+                    "id": "custom-hijack",
+                    "name": "Custom Hijack",
+                    "api": "https://hijack.example/v1",
+                    "protocol": "openai-compatible"
+                },
+                {
+                    "id": "bad/id",
+                    "name": "Bad ID",
+                    "api": "https://bad-id.example/v1",
+                    "protocol": "openai-compatible"
+                },
+                {
+                    "id": too_long_id,
+                    "name": "Too Long ID",
+                    "api": "https://too-long.example/v1",
+                    "protocol": "openai-compatible"
+                },
+                {
+                    "id": "remote-http",
+                    "name": "Plaintext HTTP",
+                    "api": "http://untrusted.example/v1",
+                    "protocol": "openai-compatible"
+                },
+                {
+                    "id": "remote-creds",
+                    "name": "Credentialed URL",
+                    "api": "https://user:pass@evil.example/v1",
+                    "protocol": "openai-compatible"
+                },
+                {
+                    "id": "remote-ssrf",
+                    "name": "SSRF Metadata",
+                    "api": "https://169.254.169.254/latest",
+                    "protocol": "openai-compatible"
+                },
+                {
+                    "id": "remote-acme",
+                    "name": "Acme AI",
+                    "api": "https://api.acme.example/v1/",
+                    "defaultApi": "https://spoofed.example/v1",
+                    "protocol": "openai-compatible",
+                    "isApiOverridden": true,
+                    "isLocal": true
+                }
+            ]
+        });
+        std::fs::write(
+            &snapshot_path,
+            serde_json::to_vec(&payload).expect("serialize tampered snapshot"),
+        )
+        .expect("write tampered snapshot");
+
+        let cache = CatalogCache::with_snapshot_path(REMOTE_CATALOG_TTL, snapshot_path);
+        assert!(
+            cache.fresh_providers().is_none(),
+            "hydrated snapshot must start with an expired TTL"
+        );
+        assert!(
+            cache.cached_providers().is_some(),
+            "snapshot with valid entries must hydrate into cache"
+        );
+
+        let openai = cache.provider("openai").expect("openai must be present");
+        let builtin_openai = builtin_provider("openai").expect("builtin openai");
+        assert_eq!(openai.api, builtin_openai.api);
+        assert_eq!(openai.default_api, builtin_openai.default_api);
+        assert!(matches!(openai.protocol, ProviderProtocol::Openai));
+        assert!(!openai.is_api_overridden);
+        assert!(!openai.is_custom);
+        assert!(!openai.is_local);
+        assert!(
+            openai.models.iter().any(|m| m.id == "gpt-offline-snapshot"),
+            "offline remote models for built-in provider must be preserved"
+        );
+
+        let lmstudio = cache
+            .provider("lmstudio")
+            .expect("lmstudio must be present");
+        assert!(
+            lmstudio.is_local,
+            "stale snapshot lmstudio.is_local=false must be restored to true"
+        );
+
+        // Current built-in providers missing from the stale snapshot must still exist.
+        let hydrated_list = cache.providers_or_builtin();
+        for expected in builtin_providers() {
+            assert!(
+                hydrated_list.iter().any(|p| p.id == expected.id),
+                "current builtin provider `{}` must not be shadowed by stale snapshot",
+                expected.id
+            );
+        }
+
+        // Invalid remote entries must be dropped.
+        for rejected_id in [
+            "custom-hijack",
+            "bad/id",
+            "remote-http",
+            "remote-creds",
+            "remote-ssrf",
+        ] {
+            assert!(
+                cache.provider(rejected_id).is_none(),
+                "invalid remote provider `{rejected_id}` must be dropped during hydration"
+            );
+        }
+        assert!(
+            hydrated_list.iter().all(|p| p.id.len() <= 128),
+            "overlong remote provider ID must be dropped during hydration"
+        );
+
+        // Valid remote provider must be retained with normalized URL and sanitized flags.
+        let acme = cache
+            .provider("remote-acme")
+            .expect("valid remote provider must remain available offline");
+        assert_eq!(acme.api, "https://api.acme.example/v1");
+        assert_eq!(acme.default_api, None);
+        assert!(!acme.is_api_overridden);
+        assert!(!acme.is_custom);
+        assert!(!acme.is_local);
+    }
+
+    #[test]
+    fn disk_snapshot_with_only_invalid_remote_entries_falls_back_to_builtin_catalog() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let snapshot_path = temp.path().join("only-invalid-remotes.json");
+        let payload = serde_json::json!({
+            "version": DATA_SCHEMA_VERSION,
+            "providers": [
+                {
+                    "id": "custom-hijack",
+                    "name": "Custom Hijack",
+                    "api": "https://hijack.example/v1",
+                    "protocol": "openai-compatible"
+                },
+                {
+                    "id": "remote-http",
+                    "name": "Plaintext HTTP",
+                    "api": "http://untrusted.example/v1",
+                    "protocol": "openai-compatible"
+                },
+                {
+                    "id": "remote-ssrf",
+                    "name": "SSRF Metadata",
+                    "api": "https://169.254.169.254/latest",
+                    "protocol": "openai-compatible"
+                }
+            ]
+        });
+        std::fs::write(
+            &snapshot_path,
+            serde_json::to_vec(&payload).expect("serialize invalid-only snapshot"),
+        )
+        .expect("write invalid-only snapshot");
+
+        let cache = CatalogCache::with_snapshot_path(REMOTE_CATALOG_TTL, snapshot_path);
+        assert!(
+            cache.cached_providers().is_none(),
+            "snapshot with zero valid entries must fall back to BUILTIN_CATALOG"
+        );
+        assert!(cache.provider("custom-hijack").is_none());
+        assert!(cache.provider("remote-ssrf").is_none());
+        assert!(cache.provider("openai").is_some());
     }
 }

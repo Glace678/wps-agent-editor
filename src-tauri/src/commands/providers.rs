@@ -1,7 +1,9 @@
 use crate::{
     error::{AppError, AppResult},
     providers::{
-        catalog::{builtin_provider, builtin_providers, has_unresolved_url_template, CatalogCache},
+        catalog::{
+            builtin_provider, has_unresolved_url_template, merge_with_builtins, CatalogCache,
+        },
         store::{
             is_loopback_base_url, validate_base_url, AuthStatus, CustomProviderConfig,
             ProviderDefinition, ProviderModel, ProviderProtocol, ProviderStore,
@@ -587,77 +589,6 @@ fn parse_models_dev_catalog(catalog: Value) -> AppResult<Vec<ProviderDefinition>
     Ok(providers)
 }
 
-fn is_valid_remote_provider_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && !id.starts_with("custom-")
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-fn merge_with_builtins(remote: Vec<ProviderDefinition>) -> Vec<ProviderDefinition> {
-    merge_with_builtins_from(builtin_providers(), remote)
-}
-
-fn merge_with_builtins_from(
-    builtins: Vec<ProviderDefinition>,
-    remote: Vec<ProviderDefinition>,
-) -> Vec<ProviderDefinition> {
-    let mut providers: HashMap<String, ProviderDefinition> = builtins
-        .into_iter()
-        .map(|provider| (provider.id.clone(), provider))
-        .collect();
-    for mut provider in remote {
-        if let Some(bundled) = providers.get(&provider.id) {
-            // N-4: the API endpoint is the trust anchor — completion requests
-            // send the user's API key to it. Remote catalog content (models.dev
-            // compromise / poisoning) must never redirect a built-in provider:
-            // only an explicit user override via set_base_url can do that.
-            provider.api.clone_from(&bundled.api);
-            provider.default_api.clone_from(&bundled.default_api);
-            if provider.npm.is_empty() {
-                provider.npm.clone_from(&bundled.npm);
-            }
-            if provider.doc.is_none() {
-                provider.doc.clone_from(&bundled.doc);
-            }
-            if provider.env.is_empty() {
-                provider.env.clone_from(&bundled.env);
-            }
-            if !matches!(bundled.protocol, ProviderProtocol::Unknown) {
-                provider.protocol = bundled.protocol.clone();
-            }
-            if provider.default_model.is_none() {
-                provider.default_model.clone_from(&bundled.default_model);
-            }
-            if provider.models.is_empty() {
-                provider.models.clone_from(&bundled.models);
-            }
-            // models.dev does not tag local providers; without this, refreshing the
-            // catalog would overwrite the bundled `is_local: true` (e.g. Ollama)
-            // with `false` and desync the local-provider UX. Keep the most-local flag.
-            provider.is_local |= bundled.is_local;
-        } else {
-            if !is_valid_remote_provider_id(&provider.id) {
-                continue;
-            }
-            if provider.api.trim().is_empty() {
-                continue;
-            }
-            let Ok(validated_api) = validate_base_url(&provider.api) else {
-                continue;
-            };
-            provider.api = validated_api;
-            provider.default_api = None;
-        }
-        providers.insert(provider.id.clone(), provider);
-    }
-    let mut providers = providers.into_values().collect::<Vec<_>>();
-    providers.sort_by_key(|provider| provider.name.to_lowercase());
-    providers
-}
-
 fn apply_base_url_override(provider: &mut ProviderDefinition, override_url: Option<String>) {
     if !provider.is_api_overridden
         && provider.default_api.is_none()
@@ -682,7 +613,7 @@ fn apply_base_url_override(provider: &mut ProviderDefinition, override_url: Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::catalog::builtin;
+    use crate::providers::catalog::{builtin, merge_with_builtins_from};
 
     #[test]
     fn merge_keeps_bundled_local_flag_when_remote_has_none() {
