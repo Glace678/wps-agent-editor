@@ -280,7 +280,7 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
   )
   const hasSearchQuery = search.trim().length > 0
   const matchedModelCount = useMemo(
-    () => filtered.reduce((total, result) => total + result.matchedModels.length, 0),
+    () => filtered.reduce((total, result) => total + (result.provider.models?.length ?? 0), 0),
     [filtered],
   )
 
