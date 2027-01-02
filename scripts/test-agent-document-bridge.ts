@@ -37,6 +37,7 @@ import {
 } from '../src/lightweight-office/agent/useAgentBridge'
 import {
   createReadonlyDocumentLocator,
+  formatDocVersionKey,
   readonlyDocumentLocator,
 } from '../src/lightweight-office/agent/readonly-locator'
 import { forgetFileGrant, registerFileGrant } from '../src/platform/grants'
@@ -68,7 +69,7 @@ import type {
   PdfTextParagraph,
 } from '../src/lightweight-office/pdf/mupdf-protocol'
 import type { SystemFontFace } from '../src/lightweight-office/utils/system-fonts'
-import type { DocumentEvent } from '../src/types/document'
+import type { DocVersionKey, DocumentEvent } from '../src/types/document'
 
 async function verifyVisibleWordOperations(): Promise<void> {
   const insertedContent: string[] = []
@@ -7259,7 +7260,8 @@ async function verifyPdfPageCacheBudgetOutlineAndLocate(): Promise<void> {
     totalPages: number
     nextSuggestedRange: [number, number]
     outline: Array<{ title: string; page: number | null }>
-    docVersion: string
+    docVersion: DocVersionKey
+    pdfDocVersion?: string
   }
   assert.equal(defaultRead.success, true)
   assert.equal(defaultRead.truncated, true)
@@ -7275,7 +7277,11 @@ async function verifyPdfPageCacheBudgetOutlineAndLocate(): Promise<void> {
   assert.ok(defaultRead.content.includes(`MARKER_PAGE_${returnedEnd}_END`), 'returned pages must not be sliced mid-page')
   assert.ok(utf8ByteLength(JSON.stringify(defaultRead)) <= PDF_SLICE_SAFE_BYTES, 'serialized JSON payload must stay within 160 KiB safe budget')
   assert.ok(outlineCalls >= 1)
-  const initialDocVersion = defaultRead.docVersion
+  assert.equal(typeof defaultRead.docVersion, 'object')
+  assert.equal(typeof defaultRead.docVersion.documentGeneration, 'number')
+  assert.equal(typeof defaultRead.docVersion.revision, 'number')
+  const initialDocVersion = defaultRead.pdfDocVersion ?? adapter.getDocVersion!()
+  assert.equal(initialDocVersion, adapter.getDocVersion!())
   assert.ok(initialDocVersion.length > 0)
 
   // 2. Ranged query startPage=91, endPage=100 populates page-level cache; second query hits cache
@@ -7290,7 +7296,8 @@ async function verifyPdfPageCacheBudgetOutlineAndLocate(): Promise<void> {
     content: string
     returnedPageRange: [number, number]
     truncated: boolean
-    docVersion: string
+    docVersion: DocVersionKey
+    pdfDocVersion?: string
   }
   assert.equal(rangeFirst.success, true)
   assert.deepEqual(rangeFirst.returnedPageRange, [91, 100])
@@ -7311,11 +7318,12 @@ async function verifyPdfPageCacheBudgetOutlineAndLocate(): Promise<void> {
     action: 'readDocument',
     startPage: 91,
     endPage: 100,
-  }) as { success: boolean; docVersion: string }
+  }) as { success: boolean; docVersion: DocVersionKey; pdfDocVersion?: string }
   assert.equal(rangeAfterEdit.success, true)
   assert.equal(extractCalls.length, callsBeforeRange + 2, 'incrementing editEpochRef must invalidate page-level cache')
-  assert.notEqual(rangeAfterEdit.docVersion, initialDocVersion)
-  const updatedDocVersion = rangeAfterEdit.docVersion
+  const updatedDocVersion = rangeAfterEdit.pdfDocVersion ?? adapter.getDocVersion!()
+  assert.equal(updatedDocVersion, adapter.getDocVersion!())
+  assert.notEqual(updatedDocVersion, initialDocVersion)
 
   // Out-of-bounds page and 0-hit search return structured NOT_FOUND without fabricating success.
   const outOfBoundsRead = await documentBridge.execute({
@@ -9490,6 +9498,306 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyDocVersionContractAndReadOnlyLocateGuards(): Promise<void> {
+  const pdfPath = '/tmp/wae-doc-version-contract/sample.pdf'
+  const wordPath = '/tmp/wae-doc-version-contract/sample.docx'
+  const excelPath = '/tmp/wae-doc-version-contract/sample.xlsx'
+
+  try {
+    // 1. PDF structured readDocument (slice & search) returns unified DocVersionKey
+    //    and preserves pdfDocVersion; round-tripping expectedVersion succeeds while
+    //    unmodified and returns STALE_VERSION after markUserEdit().
+    let editEpoch = 0
+    let locatedPdfPage: number | null = null
+    const pdfAdapter: PdfDocumentBridgeAdapter = {
+      readDocument: () => '--- Page 1 ---\nAlpha summary\n--- Page 2 ---\nBeta target',
+      readDocumentStructured: async (options) => {
+        const search = options?.search
+        const content = search
+          ? `--- Page 2 ---\nMatched ${search}`
+          : '--- Page 1 ---\nAlpha summary'
+        return {
+          success: true,
+          content,
+          truncated: false,
+          returnedPageRange: search ? [2, 2] : [1, 1],
+          totalPages: 2,
+          docVersion: `${pdfPath}:1:${editEpoch}`,
+        }
+      },
+      getDocVersion: () => `${pdfPath}:1:${editEpoch}`,
+      getPageCount: () => 2,
+      goToPage: (page) => {
+        locatedPdfPage = page
+      },
+    }
+    documentBridge.setPdf('--- Page 1 ---\nAlpha summary', pdfPath)
+    documentBridge.setPdfAdapter(pdfAdapter, pdfPath)
+    registerFileGrant({ path: pdfPath, grantId: 'grant-docver-pdf' }, 'document')
+    useFileSessionStore.getState().setDocuments([pdfPath], pdfPath)
+
+    const sliceRead = await documentBridge.execute({
+      action: 'readDocument',
+      mode: 'slice',
+      startPage: 1,
+      endPage: 1,
+    }) as { success: boolean; docVersion?: DocVersionKey; pdfDocVersion?: string }
+    assert.equal(sliceRead.success, true)
+    assert.equal(typeof sliceRead.docVersion, 'object')
+    assert.ok(sliceRead.docVersion !== null && sliceRead.docVersion !== undefined)
+    assert.equal(typeof sliceRead.docVersion.documentGeneration, 'number')
+    assert.equal(typeof sliceRead.docVersion.revision, 'number')
+    assert.equal(sliceRead.pdfDocVersion, `${pdfPath}:1:0`)
+
+    const searchRead = await documentBridge.execute({
+      action: 'readDocument',
+      mode: 'search',
+      search: 'Beta',
+    }) as { success: boolean; docVersion?: DocVersionKey; pdfDocVersion?: string }
+    assert.equal(searchRead.success, true)
+    assert.deepEqual(searchRead.docVersion, sliceRead.docVersion)
+    assert.equal(searchRead.pdfDocVersion, `${pdfPath}:1:0`)
+
+    const pdfDocVersion = sliceRead.docVersion
+    const sliceRoundTrip = await documentBridge.execute({
+      action: 'readDocument',
+      mode: 'slice',
+      startPage: 1,
+      endPage: 1,
+      expectedVersion: pdfDocVersion,
+    }) as { success: boolean }
+    assert.equal(sliceRoundTrip.success, true)
+
+    const searchRoundTrip = await documentBridge.execute({
+      action: 'readDocument',
+      mode: 'search',
+      search: 'Beta',
+      expectedVersion: pdfDocVersion,
+    }) as { success: boolean }
+    assert.equal(searchRoundTrip.success, true)
+
+    const locatePdfObjectVersion = await documentBridge.execute({
+      action: 'locateDocument',
+      filePath: pdfPath,
+      page: 2,
+      expectedVersion: pdfDocVersion,
+    }) as { success: boolean }
+    assert.equal(locatePdfObjectVersion.success, true)
+    assert.equal(locatedPdfPage, 2)
+
+    // 2. locateDocument passes through string expectedVersion (g<gen>:r<rev> and
+    //    formatDocVersionKey) and rejects stale or blank/empty strings as STALE_VERSION.
+    const shortVersionStr = `g${pdfDocVersion.documentGeneration}:r${pdfDocVersion.revision}`
+    const fullVersionStr = formatDocVersionKey(pdfDocVersion)
+
+    const locateByShortStr = await documentBridge.execute({
+      action: 'locateDocument',
+      filePath: pdfPath,
+      page: 1,
+      expectedVersion: shortVersionStr,
+    }) as { success: boolean }
+    assert.equal(locateByShortStr.success, true)
+    assert.equal(locatedPdfPage, 1)
+
+    const locateByFullStr = await documentBridge.execute({
+      action: 'locateDocument',
+      filePath: pdfPath,
+      page: 2,
+      expectedVersion: fullVersionStr,
+    }) as { success: boolean }
+    assert.equal(locateByFullStr.success, true)
+    assert.equal(locatedPdfPage, 2)
+
+    const locateByWhitespaceStr = await documentBridge.execute({
+      action: 'locateDocument',
+      filePath: pdfPath,
+      page: 1,
+      expectedVersion: '   ',
+    }) as { success: boolean; errorCode?: string }
+    assert.equal(locateByWhitespaceStr.success, false)
+    assert.equal(locateByWhitespaceStr.errorCode, 'STALE_VERSION')
+
+    const locateByEmptyStr = await documentBridge.execute({
+      action: 'locateDocument',
+      filePath: pdfPath,
+      page: 1,
+      expectedVersion: '',
+    }) as { success: boolean; errorCode?: string }
+    assert.equal(locateByEmptyStr.success, false)
+    assert.equal(locateByEmptyStr.errorCode, 'STALE_VERSION')
+
+    editEpoch += 1
+    documentBridge.markUserEdit()
+
+    const staleSliceRead = await documentBridge.execute({
+      action: 'readDocument',
+      mode: 'slice',
+      startPage: 1,
+      endPage: 1,
+      expectedVersion: pdfDocVersion,
+    }) as { success: boolean; errorCode?: string }
+    assert.equal(staleSliceRead.success, false)
+    assert.equal(staleSliceRead.errorCode, 'STALE_VERSION')
+
+    const staleSearchRead = await documentBridge.execute({
+      action: 'readDocument',
+      mode: 'search',
+      search: 'Beta',
+      expectedVersion: pdfDocVersion,
+    }) as { success: boolean; errorCode?: string }
+    assert.equal(staleSearchRead.success, false)
+    assert.equal(staleSearchRead.errorCode, 'STALE_VERSION')
+
+    const staleLocateObj = await documentBridge.execute({
+      action: 'locateDocument',
+      filePath: pdfPath,
+      page: 1,
+      expectedVersion: pdfDocVersion,
+    }) as { success: boolean; errorCode?: string }
+    assert.equal(staleLocateObj.success, false)
+    assert.equal(staleLocateObj.errorCode, 'STALE_VERSION')
+
+    const staleLocateStr = await documentBridge.execute({
+      action: 'locateDocument',
+      filePath: pdfPath,
+      page: 1,
+      expectedVersion: shortVersionStr,
+    }) as { success: boolean; errorCode?: string }
+    assert.equal(staleLocateStr.success, false)
+    assert.equal(staleLocateStr.errorCode, 'STALE_VERSION')
+
+    // 3. Word and Excel locateDetailed strictly map DocumentLocateOutcome to LocateResult.
+    const mkParagraph = (text: string) => {
+      const textNode = {
+        isText: true as const,
+        text,
+        marks: [] as Array<{ type: string }>,
+        nodeSize: text.length,
+      }
+      return {
+        type: { name: 'paragraph' },
+        isTextblock: true,
+        children: [textNode],
+        childCount: 1,
+        textContent: text,
+        nodeSize: text.length + 2,
+        forEach(fn: (child: typeof textNode, offset: number, idx: number) => void) {
+          fn(textNode, 0, 0)
+        },
+      }
+    }
+    const wordBlocks = [
+      mkParagraph('First contract paragraph'),
+      mkParagraph('Second contract paragraph'),
+    ]
+    const structuredWordDoc = {
+      childCount: wordBlocks.length,
+      content: { size: wordBlocks.reduce((acc, block) => acc + block.nodeSize, 0) },
+      textContent: 'First contract paragraph\nSecond contract paragraph',
+      forEach(callback: (node: (typeof wordBlocks)[number], offset: number, idx: number) => void) {
+        let pos = 0
+        for (let i = 0; i < wordBlocks.length; i += 1) {
+          const block = wordBlocks[i]!
+          callback(block, pos, i)
+          pos += block.nodeSize
+        }
+      },
+    }
+    documentBridge.setWord(
+      { activeEditor: { state: { doc: structuredWordDoc } } } as never,
+      wordPath,
+    )
+    const wordRead = await documentBridge.execute({
+      action: 'readDocument',
+      mode: 'slice',
+    }) as { success: boolean; docVersion: DocVersionKey }
+    assert.equal(wordRead.success, true)
+
+    const wordValidLocate = await documentBridge.locateDetailed({
+      filePath: wordPath,
+      blockIndex: 1,
+      docVersion: wordRead.docVersion,
+    })
+    assert.equal(wordValidLocate.ok, true)
+
+    const wordNotFoundLocate = await documentBridge.locateDetailed({
+      filePath: wordPath,
+      blockIndex: 999,
+      docVersion: wordRead.docVersion,
+    })
+    assert.equal(wordNotFoundLocate.ok, false)
+    assert.equal(wordNotFoundLocate.code, 'NOT_FOUND')
+
+    documentBridge.markUserEdit()
+    const wordStaleLocate = await documentBridge.locateDetailed({
+      filePath: wordPath,
+      blockIndex: 1,
+      docVersion: wordRead.docVersion,
+    })
+    assert.equal(wordStaleLocate.ok, false)
+    assert.equal(wordStaleLocate.code, 'STALE_VERSION')
+
+    // 4. Excel locateDetailed & execute(locateDocument) read-only guard:
+    //    no fingerprint loader invocation and no REVISION_CONFLICT on stale baseRevision.
+    let excelDirtyLoads = 0
+    setDocumentBridgeModuleLoadersForTesting({
+      excelDirty: async () => {
+        excelDirtyLoads += 1
+        return import('../src/lightweight-office/utils/excel-dirty')
+      },
+    })
+    const excelSheets = [
+      {
+        id: 'sheet-1',
+        name: 'Sheet1',
+        status: 1,
+        celldata: [{ r: 0, c: 0, v: { v: 'Revenue', m: 'Revenue' } }],
+        data: [[{ v: 'Revenue', m: 'Revenue' }]],
+      },
+    ]
+    const mockWorkbook = {
+      getAllSheets: () => excelSheets,
+      getSheet: () => excelSheets[0],
+      setSelection: () => undefined,
+      activateSheet: () => undefined,
+    }
+    documentBridge.setExcel(mockWorkbook as never, excelPath)
+    registerFileGrant({ path: excelPath, grantId: 'grant-docver-excel' }, 'document')
+    useFileSessionStore.getState().setDocuments([excelPath], excelPath)
+
+    const excelValidLocate = await documentBridge.locateDetailed({
+      filePath: excelPath,
+      position: { sheet: 'Sheet1', ref: 'A1' },
+    })
+    assert.equal(excelValidLocate.ok, true)
+
+    const excelInvalidLocate = await documentBridge.locateDetailed({
+      filePath: excelPath,
+    })
+    assert.equal(excelInvalidLocate.ok, false)
+    assert.equal(excelInvalidLocate.code, 'NOT_FOUND')
+
+    const oldRevision = documentBridge.getState().revision
+    documentBridge.markUserEdit()
+    const excelReadOnlyLocate = await documentBridge.execute({
+      action: 'locateDocument',
+      filePath: excelPath,
+      sheet: 'Sheet1',
+      range: 'A1',
+      baseRevision: oldRevision,
+    }) as { success: boolean; errorCode?: string }
+    assert.equal(excelReadOnlyLocate.success, true)
+    assert.equal(excelReadOnlyLocate.errorCode, undefined)
+    assert.equal(excelDirtyLoads, 0, 'Excel locateDocument must not load fingerprintExcelSheets')
+  } finally {
+    setDocumentBridgeModuleLoadersForTesting(null)
+    forgetFileGrant(pdfPath)
+    forgetFileGrant(excelPath)
+    useFileSessionStore.getState().setDocuments([], null)
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9834,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyDocVersionContractAndReadOnlyLocateGuards()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
