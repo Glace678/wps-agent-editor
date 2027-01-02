@@ -406,9 +406,149 @@ async function testLeadingChartsheetDoesNotOffsetAutoFilter(): Promise<void> {
   }
 }
 
+function setWorksheetRowHiddenInXml(xml: string, rowNumber1Based: number, hidden: boolean): string {
+  const rowTagRe = new RegExp(`<row\\b([^>]*\\br="${rowNumber1Based}"[^>]*)>`, 'i')
+  return xml.replace(rowTagRe, (_match, attrs: string) => {
+    const cleaned = attrs.replace(/\s+hidden="(?:1|0|true|false)"/gi, '')
+    return hidden ? `<row${cleaned} hidden="1">` : `<row${cleaned}>`
+  })
+}
+
+async function testExternalModifiedFilterIgnoresStaleExtLst(): Promise<void> {
+  const sourceSheet: Sheet = {
+    name: 'Orders',
+    id: 'sheet_0',
+    order: 0,
+    status: 1,
+    row: 84,
+    column: 60,
+    celldata: [
+      { r: 0, c: 0, v: { v: 'Item', m: 'Item' } },
+      { r: 0, c: 1, v: { v: 'Region', m: 'Region' } },
+      { r: 0, c: 2, v: { v: 'Amount', m: 'Amount' } },
+      { r: 1, c: 0, v: { v: 'Apple', m: 'Apple' } },
+      { r: 1, c: 1, v: { v: 'East', m: 'East' } },
+      { r: 1, c: 2, v: { v: 100, m: '100' } },
+      { r: 2, c: 0, v: { v: 'Banana', m: 'Banana' } },
+      { r: 2, c: 1, v: { v: 'East', m: 'East' } },
+      { r: 2, c: 2, v: { v: 200, m: '200' } },
+      { r: 3, c: 0, v: { v: 'Apple', m: 'Apple' } },
+      { r: 3, c: 1, v: { v: 'West', m: 'West' } },
+      { r: 3, c: 2, v: { v: 300, m: '300' } },
+      { r: 4, c: 0, v: { v: 'Cherry', m: 'Cherry' } },
+      { r: 4, c: 1, v: { v: 'East', m: 'East' } },
+      { r: 4, c: 2, v: { v: 400, m: '400' } },
+      { r: 5, c: 1, v: { v: 'East', m: 'East' } },
+      { r: 5, c: 2, v: { v: 500, m: '500' } },
+      // Row 7 (outside filter range A1:C6) is manually hidden.
+      { r: 7, c: 0, v: { v: 'ManualHidden', m: 'ManualHidden' } },
+    ],
+    config: {
+      rowhidden: { '2': 0, '3': 0, '4': 0, '7': 0 },
+    },
+    filter_select: {
+      row: [0, 5],
+      column: [0, 2],
+    },
+    filter: {
+      '0': {
+        caljs: {},
+        rowhidden: { '2': 0, '4': 0 },
+        optionstate: true,
+        str: 0,
+        edr: 5,
+        cindex: 0,
+        stc: 0,
+        edc: 2,
+      },
+      '1': {
+        caljs: { type: 'textinclude', value: 'East' },
+        rowhidden: { '3': 0 },
+        optionstate: true,
+        str: 0,
+        edr: 5,
+        cindex: 1,
+        stc: 0,
+        edc: 2,
+      },
+    },
+  }
+
+  const exportedBuf = await sheetsToXlsxBuffer([sourceSheet])
+  const zip = await JSZip.loadAsync(exportedBuf)
+  const originalXml = await zip.file('xl/worksheets/sheet1.xml')!.async('string')
+  assert.match(originalXml, /<wae:fortuneFilter>/)
+
+  // 1) Simulate Excel/WPS modifying colId=0 filter value from Apple+blank -> Banana only,
+  //    updating <row hidden="1"> accordingly, while preserving the unknown <extLst>.
+  let modifiedXml = originalXml.replace(
+    /<filterColumn colId="0">[\s\S]*?<\/filterColumn>/,
+    '<filterColumn colId="0"><filters><filter val="Banana"/></filters></filterColumn>',
+  )
+  // 0-based rows 1, 3, 4, 5 (1-based 2, 4, 5, 6) hidden; 0-based row 2 (1-based 3) visible; row 7 (1-based 8) stays manually hidden.
+  modifiedXml = setWorksheetRowHiddenInXml(modifiedXml, 2, true)
+  modifiedXml = setWorksheetRowHiddenInXml(modifiedXml, 3, false)
+  modifiedXml = setWorksheetRowHiddenInXml(modifiedXml, 4, true)
+  modifiedXml = setWorksheetRowHiddenInXml(modifiedXml, 5, true)
+  modifiedXml = setWorksheetRowHiddenInXml(modifiedXml, 6, true)
+
+  zip.file('xl/worksheets/sheet1.xml', modifiedXml)
+  const modifiedBuf = await zip.generateAsync({ type: 'arraybuffer' })
+  const [reopenedModified] = await xlsxBufferToSheets(modifiedBuf)
+
+  assert.deepEqual(
+    reopenedModified.config?.rowhidden,
+    { '1': 1, '3': 1, '4': 1, '5': 1, '7': 1 },
+    'stale extLst must not re-hide row 2 or drop manually hidden row 7',
+  )
+  assert.deepEqual(reopenedModified.filter?.['0']?.rowhidden, { '1': 0, '3': 0, '4': 0, '5': 0 })
+  assert.deepEqual(reopenedModified.filter?.['1']?.rowhidden, { '3': 0 })
+  assert.deepEqual(reopenedModified.filter?.['1']?.caljs, {})
+
+  // 2) Simulate Excel/WPS clearing all filters (removing <filterColumn> and unhiding filtered rows),
+  //    while preserving <extLst> and manually hidden non-filter row 7.
+  let clearedXml = originalXml.replace(/<filterColumn\b[\s\S]*?<\/filterColumn>/g, '')
+  clearedXml = setWorksheetRowHiddenInXml(clearedXml, 3, false)
+  clearedXml = setWorksheetRowHiddenInXml(clearedXml, 4, false)
+  clearedXml = setWorksheetRowHiddenInXml(clearedXml, 5, false)
+
+  const clearedZip = await JSZip.loadAsync(exportedBuf)
+  clearedZip.file('xl/worksheets/sheet1.xml', clearedXml)
+  const clearedBuf = await clearedZip.generateAsync({ type: 'arraybuffer' })
+  const [reopenedCleared] = await xlsxBufferToSheets(clearedBuf)
+
+  assert.deepEqual(reopenedCleared.filter_select, { row: [0, 5], column: [0, 2] })
+  assert.equal(
+    reopenedCleared.filter,
+    undefined,
+    'stale extLst must not resurrect cleared filters when <filterColumn> and row hidden flags are cleared',
+  )
+  assert.deepEqual(
+    reopenedCleared.config?.rowhidden,
+    { '7': 1 },
+    'cleared filter rows must remain visible while manually hidden row 7 stays hidden',
+  )
+
+  // 3) Simulate external tool changing only <autoFilter ref="A1:C6"> -> "A1:C4" while keeping <extLst>.
+  const shrunkRefXml = originalXml.replace('<autoFilter ref="A1:C6">', '<autoFilter ref="A1:C4">')
+  const shrunkZip = await JSZip.loadAsync(exportedBuf)
+  shrunkZip.file('xl/worksheets/sheet1.xml', shrunkRefXml)
+  const shrunkBuf = await shrunkZip.generateAsync({ type: 'arraybuffer' })
+  const [reopenedShrunk] = await xlsxBufferToSheets(shrunkBuf)
+
+  assert.deepEqual(reopenedShrunk.filter_select, { row: [0, 3], column: [0, 2] })
+  assert.deepEqual(
+    reopenedShrunk.filter?.['0']?.rowhidden,
+    { '2': 0 },
+    'ref change must fall back to OOXML parsing and exclude out-of-range row 4',
+  )
+  assert.deepEqual(reopenedShrunk.filter?.['1']?.caljs, {})
+}
+
 async function main(): Promise<void> {
   await testXlsxFilterCriteriaRoundtrip()
   await testExternalOoxmlFilterColumnImport()
+  await testExternalModifiedFilterIgnoresStaleExtLst()
   await testLeadingChartsheetDoesNotOffsetAutoFilter()
   testSingleCellCreateFilterExpansion()
   testGetFilterColumnValuesLinearPerformanceAndCorrectness()

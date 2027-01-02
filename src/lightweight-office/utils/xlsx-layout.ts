@@ -882,25 +882,120 @@ export function collectFortuneAutoFilterCriteria(
   const { r1, r2, c1, c2 } = range
   const maxColId = c2 - c1
 
+  const reconstructed: FortuneFilterMap = {}
+  const ooxmlHiddenRows = new Set<number>()
+  if (rawAutoFilter.filterColumns.length > 0) {
+    let maxPopulatedRow = r1
+    const cellByCoord = new Map<string, Cell>()
+    for (const entry of celldata) {
+      if (!entry?.v) continue
+      if (entry.r >= r1 + 1 && entry.r <= r2) {
+        if (entry.r > maxPopulatedRow) maxPopulatedRow = entry.r
+        if (entry.c >= c1 && entry.c <= c2) {
+          cellByCoord.set(`${entry.r}_${entry.c}`, entry.v)
+        }
+      }
+    }
+
+    for (const fc of rawAutoFilter.filterColumns) {
+      if (!fc.hasFiltersTag && !fc.customFilters) continue
+      if (fc.colId < 0 || fc.colId > maxColId) continue
+      const colIndex = c1 + fc.colId
+      const rowhidden: Record<string, number> = {}
+
+      const allowedValues = new Set(fc.values)
+      for (let r = r1 + 1; r <= maxPopulatedRow; r += 1) {
+        const cell = cellByCoord.get(`${r}_${colIndex}`)
+        const text = extractFilterCellText(cell)
+        let hidden = false
+        if (fc.customFilters) {
+          const matched = fc.customFilters.and
+            ? fc.customFilters.filters.every((rule) => evaluateCustomFilterRule(cell, text, rule))
+            : fc.customFilters.filters.some((rule) => evaluateCustomFilterRule(cell, text, rule))
+          if (!matched) hidden = true
+        } else if (text === null) {
+          if (!fc.blank) hidden = true
+        } else {
+          const rawStr = cell?.v !== undefined && cell?.v !== null ? String(cell.v) : null
+          const matched = allowedValues.has(text)
+            || (rawStr !== null && allowedValues.has(rawStr))
+            || fc.dateGroups.some((group) => matchesDateGroupItem(cell, text, group))
+          if (!matched) hidden = true
+        }
+        if (hidden) {
+          rowhidden[String(r)] = 0
+          ooxmlHiddenRows.add(r)
+        }
+      }
+
+      const caljs: Record<string, unknown> = fc.rawInnerXml
+        ? { rawFilterColumnXml: fc.rawInnerXml }
+        : {}
+      reconstructed[String(fc.colId)] = {
+        caljs,
+        rowhidden,
+        optionstate: true,
+        str: r1,
+        edr: r2,
+        cindex: colIndex,
+        stc: c1,
+        edc: c2,
+      }
+    }
+  }
+
   const extItems = rawAutoFilter.fortuneFilter
   if (extItems && extItems.length > 0) {
     const fcColIds = new Set(rawAutoFilter.filterColumns.map((fc) => fc.colId))
-    const extColIds = new Set(extItems.map((item) => item.colId))
-    const extConsistentWithOoxml = fcColIds.size === 0 || (
-      fcColIds.size === extColIds.size
-      && Array.from(extColIds).every((id) => fcColIds.has(id))
+    const extColIds = new Set<number>()
+    const extHiddenRows = new Set<number>()
+    let extWithinRange = true
+    let hasNonEmptyCaljs = false
+
+    for (const item of extItems) {
+      if (item.colId < 0 || item.colId > maxColId) {
+        extWithinRange = false
+        break
+      }
+      extColIds.add(item.colId)
+      if (Object.keys(sanitizeCaljsRecord(item.caljs)).length > 0) {
+        hasNonEmptyCaljs = true
+      }
+      for (const r of item.rowhidden) {
+        if (r < r1 + 1 || r > r2) {
+          extWithinRange = false
+          break
+        }
+        extHiddenRows.add(r)
+      }
+      if (!extWithinRange) break
+    }
+
+    const extHiddenSubsetOfSheet = Array.from(extHiddenRows).every(
+      (r) => sheetRowHidden?.[String(r)] != null,
     )
+
+    let extConsistentWithOoxml = false
+    if (extWithinRange && extHiddenSubsetOfSheet) {
+      if (fcColIds.size === 0) {
+        extConsistentWithOoxml = extHiddenRows.size > 0 && hasNonEmptyCaljs
+      } else {
+        const colIdsMatch = fcColIds.size === extColIds.size
+          && Array.from(extColIds).every((id) => fcColIds.has(id))
+        const hiddenUnionMatchesOoxml = extHiddenRows.size === ooxmlHiddenRows.size
+          && Array.from(extHiddenRows).every((r) => ooxmlHiddenRows.has(r))
+        extConsistentWithOoxml = colIdsMatch && hiddenUnionMatchesOoxml
+      }
+    }
+
     if (extConsistentWithOoxml) {
       const restored: FortuneFilterMap = {}
       for (const item of extItems) {
         if (item.colId < 0 || item.colId > maxColId) continue
         const rowhidden: Record<string, number> = {}
         for (const r of item.rowhidden) {
-          if (r >= 0 && r <= EXCEL_MAX_ROW) {
+          if (r >= r1 + 1 && r <= r2) {
             rowhidden[String(r)] = 0
-            if (sheetRowHidden && sheetRowHidden[String(r)] == null) {
-              sheetRowHidden[String(r)] = 0
-            }
           }
         }
         const caljs = sanitizeCaljsRecord(item.caljs)
@@ -922,64 +1017,11 @@ export function collectFortuneAutoFilterCriteria(
 
   if (rawAutoFilter.filterColumns.length === 0) return undefined
 
-  let maxPopulatedRow = r1
-  const cellByCoord = new Map<string, Cell>()
-  for (const entry of celldata) {
-    if (!entry?.v) continue
-    if (entry.r >= r1 + 1 && entry.r <= r2) {
-      if (entry.r > maxPopulatedRow) maxPopulatedRow = entry.r
-      if (entry.c >= c1 && entry.c <= c2) {
-        cellByCoord.set(`${entry.r}_${entry.c}`, entry.v)
+  if (sheetRowHidden) {
+    for (const r of ooxmlHiddenRows) {
+      if (sheetRowHidden[String(r)] == null) {
+        sheetRowHidden[String(r)] = 0
       }
-    }
-  }
-
-  const reconstructed: FortuneFilterMap = {}
-  for (const fc of rawAutoFilter.filterColumns) {
-    if (!fc.hasFiltersTag && !fc.customFilters) continue
-    if (fc.colId < 0 || fc.colId > maxColId) continue
-    const colIndex = c1 + fc.colId
-    const rowhidden: Record<string, number> = {}
-
-    const allowedValues = new Set(fc.values)
-    for (let r = r1 + 1; r <= maxPopulatedRow; r += 1) {
-      const cell = cellByCoord.get(`${r}_${colIndex}`)
-      const text = extractFilterCellText(cell)
-      let hidden = false
-      if (fc.customFilters) {
-        const matched = fc.customFilters.and
-          ? fc.customFilters.filters.every((rule) => evaluateCustomFilterRule(cell, text, rule))
-          : fc.customFilters.filters.some((rule) => evaluateCustomFilterRule(cell, text, rule))
-        if (!matched) hidden = true
-      } else if (text === null) {
-        if (!fc.blank) hidden = true
-      } else {
-        const rawStr = cell?.v !== undefined && cell?.v !== null ? String(cell.v) : null
-        const matched = allowedValues.has(text)
-          || (rawStr !== null && allowedValues.has(rawStr))
-          || fc.dateGroups.some((group) => matchesDateGroupItem(cell, text, group))
-        if (!matched) hidden = true
-      }
-      if (hidden) {
-        rowhidden[String(r)] = 0
-        if (sheetRowHidden && sheetRowHidden[String(r)] == null) {
-          sheetRowHidden[String(r)] = 0
-        }
-      }
-    }
-
-    const caljs: Record<string, unknown> = fc.rawInnerXml
-      ? { rawFilterColumnXml: fc.rawInnerXml }
-      : {}
-    reconstructed[String(fc.colId)] = {
-      caljs,
-      rowhidden,
-      optionstate: true,
-      str: r1,
-      edr: r2,
-      cindex: colIndex,
-      stc: c1,
-      edc: c2,
     }
   }
 
