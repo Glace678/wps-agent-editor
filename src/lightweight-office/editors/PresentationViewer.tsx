@@ -195,6 +195,8 @@ export function PresentationViewer({
     onRegisterSaveAs,
   })
 
+  const editBusyRef = useRef(editBusy)
+  editBusyRef.current = editBusy
   activeFileRef.current = file
   readyViewerRef.current = viewer
   loadedRevisionRef.current = loadedRevision
@@ -553,8 +555,11 @@ export function PresentationViewer({
   }, [inline.commit, notes.commit])
 
   useEffect(
-    () => registerDocumentDirtyProbe(filePath, () => inline.hasDraft() || notes.hasDraft()),
-    [filePath, inline.hasDraft, notes.hasDraft],
+    () => registerDocumentDirtyProbe(
+      filePath,
+      () => file.isDirty || editBusyRef.current || inline.hasDraft() || notes.hasDraft(),
+    ),
+    [file, filePath, inline.hasDraft, notes.hasDraft],
   )
 
   const canReorderSlides = !isPresenting && editDialogMode === null && !loading && !editBusy && slideCount > 1

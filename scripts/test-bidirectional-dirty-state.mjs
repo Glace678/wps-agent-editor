@@ -159,8 +159,96 @@ const mockMonacoModule = {
   },
 }
 
+const mockPptxModule = {
+  RECOMMENDED_ZIP_LIMITS: {},
+  PptxViewer: class MockPptxViewer {
+    constructor(host) {
+      this.host = host
+      this.slideCount = 1
+      this.currentSlideIndex = 0
+      this.slideWidth = 960
+      this.slideHeight = 540
+      this.presentationData = {
+        width: 960,
+        height: 540,
+        slides: [
+          {
+            index: 0,
+            nodes: [
+              {
+                id: 'shape-1',
+                nodeType: 'shape',
+                position: { x: 20, y: 20 },
+                size: { w: 240, h: 100 },
+                textBody: { paragraphs: [{ runs: [{ text: 'Initial title' }] }] },
+              },
+            ],
+          },
+        ],
+        masters: new Map(),
+        layouts: new Map(),
+        themes: new Map(),
+        slideToLayout: new Map(),
+        layoutToMaster: new Map(),
+        masterToTheme: new Map(),
+        media: new Map(),
+        charts: new Map(),
+        isWps: false,
+      }
+    }
+    async open(buffer) {
+      const bytes = new Uint8Array(buffer)
+      const count = Math.max(1, bytes[0] || 1)
+      this.slideCount = count
+      this.presentationData.slides = Array.from({ length: count }, (_, index) => ({
+        index,
+        nodes: [
+          {
+            id: `shape-${index + 1}`,
+            nodeType: 'shape',
+            position: { x: 20, y: 20 },
+            size: { w: 240, h: 100 },
+            textBody: { paragraphs: [{ runs: [{ text: `Slide ${index + 1} title` }] }] },
+          },
+        ],
+      }))
+      if (this.host) {
+        this.host.innerHTML = ''
+        const wrapper = document.createElement('div')
+        const slideEl = document.createElement('div')
+        slideEl.className = 'pptx-slide'
+        slideEl.getBoundingClientRect = () => ({
+          left: 0, top: 0, width: 960, height: 540, right: 960, bottom: 540, x: 0, y: 0, toJSON() {},
+        })
+        wrapper.appendChild(slideEl)
+        this.host.appendChild(wrapper)
+      }
+    }
+    async goToSlide(index) {
+      this.currentSlideIndex = index
+    }
+    async renderSlideToContainer(_index, container) {
+      if (container) {
+        container.innerHTML = '<div class="pptx-thumb"></div>'
+      }
+    }
+    renderThumbnailToContainer(_index, container) {
+      if (container) {
+        container.innerHTML = '<div class="pptx-thumb"></div>'
+      }
+      return { ready: Promise.resolve(), dispose() {} }
+    }
+    evictUnpinnedMedia() { return 0 }
+    destroy() {}
+  },
+}
+
 const originalLoad = Module._load
 Module._load = function patchedLoad(request, parent, isMain) {
+  if (request === '@aiden0z/pptx-renderer') {
+    const real = originalLoad.call(this, request, parent, isMain)
+    return { ...real, PptxViewer: mockPptxModule.PptxViewer }
+  }
   if (request.endsWith('?worker')) {
     return { __esModule: true, default: class MockWorker { terminate() {} } }
   }
@@ -205,12 +293,16 @@ function createDomEnv() {
     localStorage: dom.window.localStorage,
     HTMLElement: dom.window.HTMLElement,
     HTMLDivElement: dom.window.HTMLDivElement,
+    HTMLButtonElement: dom.window.HTMLButtonElement,
     HTMLTextAreaElement: dom.window.HTMLTextAreaElement,
     HTMLInputElement: dom.window.HTMLInputElement,
     Element: dom.window.Element,
     Node: dom.window.Node,
     Event: dom.window.Event,
+    MouseEvent: dom.window.MouseEvent,
+    KeyboardEvent: dom.window.KeyboardEvent,
     MutationObserver: dom.window.MutationObserver,
+    IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
     ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
     requestAnimationFrame: (cb) => {
       const id = nextRaf++
@@ -293,7 +385,17 @@ function testShellAndExcelContracts() {
     'Excel handleChange must not short-circuit when dirtyReportedRef is true',
   )
   assert.match(excelSrc, /onDirtyChangeRef\.current\(nextDirty\)/, 'Excel must report bidirectional nextDirty')
-  console.log('PASS  Shell and ExcelEditor bidirectional dirty contracts')
+
+  const presentationSrc = fs.readFileSync(
+    path.join(rootDir, 'src/lightweight-office/editors/PresentationViewer.tsx'),
+    'utf8',
+  )
+  assert.match(
+    presentationSrc,
+    /registerDocumentDirtyProbe\(\s*filePath,\s*\(\)\s*=>\s*file\.isDirty\s*\|\|\s*editBusyRef\.current\s*\|\|\s*inline\.hasDraft\(\)\s*\|\|\s*notes\.hasDraft\(\)/,
+    'PresentationViewer dirty probe must include file.isDirty, editBusyRef.current, inline.hasDraft(), and notes.hasDraft()',
+  )
+  console.log('PASS  Shell, ExcelEditor, and PresentationViewer bidirectional dirty contracts')
 }
 
 // ---------------------------------------------------------------------------
@@ -598,7 +700,235 @@ async function testCodeAndTextEditorsInDom() {
   }
 }
 
+async function testPresentationViewerDirtyProbeInDom() {
+  const env = createDomEnv()
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wae-ppt-dirty-probe-'))
+  env.window.HTMLElement.prototype.scrollIntoView = () => {}
+
+  const { act, createElement } = await import('react')
+  const { createRoot } = await import('react-dom/client')
+  const { desktopApi } = await import('../src/platform/index.ts')
+  const { invalidatePreparedFileCache } = await import('../src/lightweight-office/utils/file-io.ts')
+  const { probeDocumentDirty, useEditorStore } = await import('../src/stores/editor.store.ts')
+  const { PresentationViewer } = await import('../src/lightweight-office/editors/PresentationViewer.tsx')
+
+  const origStat = desktopApi.files.stat
+  const origGetGrantId = desktopApi.files.getGrantId
+  const origReadFile = desktopApi.documents.readFile
+  const origPreparePresentation = desktopApi.documents.preparePresentation
+  const origSaveBinary = desktopApi.documents.saveBinary
+  const origEditPresentation = desktopApi.documents.editPresentation
+
+  const pptFile = path.join(tmpDir, 'deck.pptx')
+  fs.writeFileSync(pptFile, Buffer.from([1, 2, 3, 4]))
+
+  let pendingEditResolve = null
+  desktopApi.files.stat = async (p) => statRealFile(p)
+  desktopApi.files.getGrantId = () => 'grant-ppt-test'
+  desktopApi.documents.readFile = async (p) => new Uint8Array(fs.readFileSync(p))
+  desktopApi.documents.preparePresentation = async (p) => ({
+    data: new Uint8Array(fs.readFileSync(p)),
+    convertedFromLegacy: false,
+    converter: 'powerpoint',
+    normalizedWmfCount: 0,
+  })
+  desktopApi.documents.saveBinary = async (p, data) => {
+    fs.writeFileSync(p, Buffer.from(data))
+    return { success: true }
+  }
+  desktopApi.documents.editPresentation = async (request) => {
+    if (request.operation.type === 'inspect') {
+      return {
+        slideCount: 1,
+        currentSlideIndex: 0,
+        slide: { title: 'Slide 1 title', body: '', notes: 'Initial notes' },
+        converter: 'powerpoint',
+        normalizedWmfCount: 0,
+      }
+    }
+    return new Promise((resolve) => {
+      pendingEditResolve = () => resolve({
+        data: new Uint8Array([2, 9, 9, 9]),
+        slideCount: 2,
+        currentSlideIndex: 1,
+        converter: 'powerpoint',
+        normalizedWmfCount: 0,
+      })
+    })
+  }
+
+  try {
+    invalidatePreparedFileCache()
+    const container = document.getElementById('root')
+    const root = createRoot(container)
+
+    let tabDirty = false
+    let registeredUndo = null
+    let registeredSave = null
+
+    useEditorStore.setState({ currentFile: pptFile, fileName: 'deck.pptx', isDirty: false })
+
+    // Mirrors LightweightDocumentEditor.syncActiveDirty()
+    const syncActiveDirty = () => {
+      const activePath = useEditorStore.getState().currentFile
+      if (!activePath) {
+        return
+      }
+      const probed = probeDocumentDirty(activePath)
+      if (probed === null || tabDirty === probed) {
+        return
+      }
+      tabDirty = probed
+      useEditorStore.getState().setIsDirty(probed)
+    }
+
+    await act(async () => {
+      root.render(createElement(PresentationViewer, {
+        filePath: pptFile,
+        onReady: () => {},
+        onDirty: () => {
+          tabDirty = true
+          useEditorStore.getState().setIsDirty(true)
+        },
+        onSaveSuccess: () => {
+          tabDirty = false
+          useEditorStore.getState().setIsDirty(false)
+        },
+        onRegisterUndo: (fn) => { registeredUndo = fn },
+        onRegisterSave: (fn) => { registeredSave = fn },
+      }))
+      await flushTicks(8)
+    })
+
+    // 1. Clean initial state -> probe returns false
+    assert.equal(probeDocumentDirty(pptFile), false, 'Clean PresentationViewer must probe false')
+
+    // 2. Start an async edit (addSlide): editBusy=true before file.isDirty is committed -> probe returns true
+    const newSlideBtn = container.querySelector('[data-testid="presentation-new-slide"]')
+    assert.ok(newSlideBtn, 'New slide button must be rendered')
+    await act(async () => {
+      newSlideBtn.click()
+      await flushTicks(3)
+    })
+    assert.ok(pendingEditResolve, 'Async editPresentation request must be in-flight')
+    assert.equal(probeDocumentDirty(pptFile), true, 'In-flight editBusy must cause dirty probe to return true')
+
+    // 3. Complete edit -> file.isDirty=true, editBusy=false, no inline/notes draft -> probe stays true and syncActiveDirty preserves tab.dirty
+    await act(async () => {
+      const resolveEdit = pendingEditResolve
+      pendingEditResolve = null
+      resolveEdit()
+      await flushTicks(8)
+    })
+    assert.equal(tabDirty, true, 'Committed slide edit must mark tab dirty')
+    assert.equal(probeDocumentDirty(pptFile), true, 'Committed file.isDirty must cause dirty probe to return true')
+    syncActiveDirty()
+    assert.equal(tabDirty, true, 'syncActiveDirty must preserve tab.dirty=true after committed slide edit')
+    assert.equal(useEditorStore.getState().isDirty, true, 'syncActiveDirty must preserve store.isDirty=true')
+
+    // 4. Undo back to initial clean state -> probe returns false (no false positive)
+    assert.ok(registeredUndo, 'PresentationViewer must register undo handler')
+    await act(async () => {
+      const handled = registeredUndo()
+      assert.equal(handled, true, 'Undo handler must execute when file.canUndo is true')
+      await flushTicks(8)
+    })
+    assert.equal(tabDirty, false, 'Undoing back to initial state must clear tabDirty')
+    assert.equal(probeDocumentDirty(pptFile), false, 'Undoing back to clean state must probe false without false positives')
+
+    // 5. Uncommitted notes.hasDraft() -> probe returns true; restoring notes clears it
+    const notesToggleBtn = container.querySelector('[data-testid="presentation-notes-toggle"]')
+    assert.ok(notesToggleBtn, 'Notes toggle button must be rendered')
+    await act(async () => {
+      notesToggleBtn.click()
+      await flushTicks(6)
+    })
+    const notesTextarea = container.querySelector('textarea')
+    assert.ok(notesTextarea, 'Notes textarea must mount when notes pane is opened')
+    const nativeTextareaSetter = Object.getOwnPropertyDescriptor(
+      env.window.HTMLTextAreaElement.prototype,
+      'value',
+    ).set
+    await act(async () => {
+      nativeTextareaSetter.call(notesTextarea, 'Initial notes + draft')
+      notesTextarea.dispatchEvent(new env.window.Event('input', { bubbles: true }))
+      await flushTicks(2)
+    })
+    assert.equal(probeDocumentDirty(pptFile), true, 'Uncommitted notes draft must cause dirty probe to return true')
+    await act(async () => {
+      nativeTextareaSetter.call(notesTextarea, 'Initial notes')
+      notesTextarea.dispatchEvent(new env.window.Event('input', { bubbles: true }))
+      await flushTicks(2)
+    })
+    assert.equal(probeDocumentDirty(pptFile), false, 'Reverting uncommitted notes draft must probe false')
+
+    // 6. Uncommitted inline.hasDraft() -> probe returns true; Escape cancels draft and probes false
+    const slideHost = container.querySelector('[data-testid="presentation-slide-host"]')
+    assert.ok(slideHost, 'Slide host must be rendered')
+    await act(async () => {
+      slideHost.dispatchEvent(new env.window.MouseEvent('mousedown', {
+        bubbles: true,
+        cancelable: true,
+        clientX: 60,
+        clientY: 60,
+      }))
+      await flushTicks(4)
+    })
+    const inlineTextarea = container.querySelector('[data-presentation-inline-edit] textarea')
+    assert.ok(inlineTextarea, 'Inline edit textarea must open on shape mousedown')
+    await act(async () => {
+      nativeTextareaSetter.call(inlineTextarea, 'Draft inline edit')
+      inlineTextarea.dispatchEvent(new env.window.Event('input', { bubbles: true }))
+      await flushTicks(2)
+    })
+    assert.equal(probeDocumentDirty(pptFile), true, 'Uncommitted inline draft must cause dirty probe to return true')
+    await act(async () => {
+      inlineTextarea.dispatchEvent(new env.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      await flushTicks(3)
+    })
+    assert.equal(probeDocumentDirty(pptFile), false, 'Cancelling uncommitted inline draft must probe false')
+
+    // 7. Edit and save -> probe returns false after save
+    await act(async () => {
+      newSlideBtn.click()
+      await flushTicks(3)
+    })
+    await act(async () => {
+      const resolveEdit = pendingEditResolve
+      pendingEditResolve = null
+      resolveEdit()
+      await flushTicks(8)
+    })
+    assert.equal(probeDocumentDirty(pptFile), true, 'Edited presentation before save must probe true')
+    assert.ok(registeredSave, 'PresentationViewer must register save handler')
+    await act(async () => {
+      await registeredSave()
+      await flushTicks(6)
+    })
+    assert.equal(tabDirty, false, 'Saved presentation must clear tabDirty')
+    assert.equal(probeDocumentDirty(pptFile), false, 'Saved presentation must probe false')
+
+    await act(async () => {
+      root.unmount()
+      await flushTicks(2)
+    })
+    assert.equal(probeDocumentDirty(pptFile), null, 'Unmounted PresentationViewer must unregister dirty probe')
+    console.log('PASS  PresentationViewer dirty probe covers file.isDirty, editBusy, undo, save, and inline/notes drafts')
+  } finally {
+    desktopApi.files.stat = origStat
+    desktopApi.files.getGrantId = origGetGrantId
+    desktopApi.documents.readFile = origReadFile
+    desktopApi.documents.preparePresentation = origPreparePresentation
+    desktopApi.documents.saveBinary = origSaveBinary
+    desktopApi.documents.editPresentation = origEditPresentation
+    useEditorStore.setState({ currentFile: null, fileName: null, isDirty: false })
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+    env.cleanup()
+  }
+}
+
 testShellAndExcelContracts()
 await testExcelBidirectionalDirtyBehavior()
 await testCodeAndTextEditorsInDom()
+await testPresentationViewerDirtyProbeInDom()
 console.log('PASS  All bidirectional dirty-state tests passed')
