@@ -1017,3 +1017,395 @@ async fn oversized_disk_entry_skips_disk_persistence_and_deleted_file_returns_st
         other => panic!("expected StaleVersion, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn closing_tab_evicts_unreferenced_clean_index_from_memory_and_reloads_from_disk() {
+    let temp = tempfile::tempdir().unwrap();
+    let app_data = temp.path().join("v2");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let state = AppState::for_test(app_data, home.clone()).unwrap();
+
+    let doc_a = write_test_file(&home, "a.docx", b"clean-doc-a");
+    let doc_b = write_test_file(&home, "b.docx", b"clean-doc-b");
+    let grant_a = grant_read_write(&state.files.access, "win-1", &doc_a);
+    let grant_b = grant_read_write(&state.files.access, "win-1", &doc_b);
+
+    state.set_window_open_files("win-1", vec![grant_a.clone(), grant_b.clone()]);
+
+    state
+        .document_index
+        .build_or_load(
+            &state.files.access,
+            "win-1",
+            &grant_a.path,
+            &grant_a.grant_id,
+            DocumentFormat::Word,
+            |_, version| async move {
+                Ok(DocumentIndex::new(
+                    version,
+                    DocumentFormat::Word,
+                    sample_word_nodes("clean content a"),
+                ))
+            },
+        )
+        .await
+        .expect("build clean index a");
+    state
+        .document_index
+        .build_or_load(
+            &state.files.access,
+            "win-1",
+            &grant_b.path,
+            &grant_b.grant_id,
+            DocumentFormat::Word,
+            |_, version| async move {
+                Ok(DocumentIndex::new(
+                    version,
+                    DocumentFormat::Word,
+                    sample_word_nodes("clean content b"),
+                ))
+            },
+        )
+        .await
+        .expect("build clean index b");
+
+    let key_a = path_key(dunce::simplified(&fs::canonicalize(&doc_a).unwrap()));
+    let key_b = path_key(dunce::simplified(&fs::canonicalize(&doc_b).unwrap()));
+    {
+        let store = state.document_index.store.lock();
+        assert!(store.contains_memory_path(&key_a));
+        assert!(store.contains_memory_path(&key_b));
+        assert!(store.contains_window_ref("win-1", &key_a));
+        assert!(store.contains_window_ref("win-1", &key_b));
+        assert!(store.disk_snapshot_path(&key_a).exists());
+        assert!(store.disk_snapshot_path(&key_b).exists());
+    }
+
+    // Closing a.docx must immediately evict its clean memory entry while keeping its disk snapshot.
+    state.set_window_open_files("win-1", vec![grant_b.clone()]);
+    {
+        let store = state.document_index.store.lock();
+        assert!(!store.contains_memory_path(&key_a));
+        assert!(!store.contains_window_ref("win-1", &key_a));
+        assert!(store.disk_snapshot_path(&key_a).exists());
+        assert!(store.contains_memory_path(&key_b));
+        assert!(store.contains_window_ref("win-1", &key_b));
+    }
+
+    // Reopening / reloading a.docx hits the preserved disk snapshot without re-running builder.
+    let mut builder_ran = false;
+    let reloaded_a = state
+        .document_index
+        .build_or_load(
+            &state.files.access,
+            "win-1",
+            &grant_a.path,
+            &grant_a.grant_id,
+            DocumentFormat::Word,
+            |_, _| {
+                builder_ran = true;
+                async { panic!("builder must not run on preserved disk snapshot hit") }
+            },
+        )
+        .await
+        .expect("reload clean index a from disk snapshot");
+    assert!(!builder_ran);
+    assert_eq!(reloaded_a.nodes[0].text, "clean content a");
+
+    // Re-bind a.docx as open tab, then close all tabs and confirm memory converges to zero.
+    state.set_window_open_files("win-1", vec![grant_a, grant_b]);
+    state.set_window_open_files("win-1", Vec::new());
+    let stats = state.document_index.stats();
+    assert_eq!(stats.memory_entries, 0);
+    assert_eq!(stats.memory_bytes, 0);
+    assert!(state.document_index.store.lock().window_refs_is_empty());
+}
+
+#[tokio::test]
+async fn set_window_current_file_none_protects_shared_clean_index_and_evicts_last_window() {
+    let temp = tempfile::tempdir().unwrap();
+    let app_data = temp.path().join("v2");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let state = AppState::for_test(app_data, home.clone()).unwrap();
+
+    let shared_doc = write_test_file(&home, "shared.docx", b"shared-clean-doc");
+    let grant_w1 = grant_read_write(&state.files.access, "win-1", &shared_doc);
+    let grant_w2 = grant_read_write(&state.files.access, "win-2", &shared_doc);
+
+    assert!(state.set_window_current_file_with_seq("win-1", Some(grant_w1.clone()), Some(1)));
+    assert!(state.set_window_current_file_with_seq("win-2", Some(grant_w2.clone()), Some(2)));
+
+    state
+        .document_index
+        .build_or_load(
+            &state.files.access,
+            "win-1",
+            &grant_w1.path,
+            &grant_w1.grant_id,
+            DocumentFormat::Word,
+            |_, version| async move {
+                Ok(DocumentIndex::new(
+                    version,
+                    DocumentFormat::Word,
+                    sample_word_nodes("shared clean body"),
+                ))
+            },
+        )
+        .await
+        .expect("build shared clean index");
+
+    let shared_key = path_key(dunce::simplified(&fs::canonicalize(&shared_doc).unwrap()));
+    state.document_index.store.lock().set_editor_state(
+        "win-1",
+        &shared_key,
+        EditorVersionState {
+            editor_generation: 1,
+            editor_revision: 1,
+            dirty: false,
+        },
+    );
+
+    // Clearing win-1 removes win-1's ref and editor_state while preserving memory for win-2.
+    assert!(state.set_window_current_file_with_seq("win-1", None, Some(2)));
+    {
+        let store = state.document_index.store.lock();
+        assert!(!store.contains_window_ref("win-1", &shared_key));
+        assert!(store.editor_state("win-1", &shared_key).is_none());
+        assert!(store.contains_window_ref("win-2", &shared_key));
+        assert!(store.contains_memory_path(&shared_key));
+    }
+
+    // Stale seq on win-2 must return false and leave win-2's ref and memory entry untouched.
+    assert!(!state.set_window_current_file_with_seq("win-2", None, Some(1)));
+    {
+        let store = state.document_index.store.lock();
+        assert!(store.contains_window_ref("win-2", &shared_key));
+        assert!(store.contains_memory_path(&shared_key));
+    }
+
+    // Valid seq clears win-2 and immediately evicts the now-unreferenced clean index from memory.
+    assert!(state.set_window_current_file_with_seq("win-2", None, Some(3)));
+    {
+        let store = state.document_index.store.lock();
+        assert!(!store.contains_window_ref("win-2", &shared_key));
+        assert!(!store.contains_memory_path(&shared_key));
+        assert!(store.disk_snapshot_path(&shared_key).exists());
+        assert!(store.window_refs_is_empty());
+    }
+    let stats = state.document_index.stats();
+    assert_eq!(stats.memory_entries, 0);
+    assert_eq!(stats.memory_bytes, 0);
+}
+
+#[tokio::test]
+async fn evict_path_key_and_clear_memory_clean_window_refs_and_editor_states() {
+    let temp = tempfile::tempdir().unwrap();
+    let doc_path = write_test_file(temp.path(), "doc.docx", b"evict-test");
+    let access = AccessRegistry::default();
+    let granted = grant_read_write(&access, "win-1", &doc_path);
+    let service = DocumentIndexService::new(
+        temp.path().join(DISK_CACHE_SUBDIR),
+        IndexCacheBudget::for_tier(MemoryTier::Medium),
+    );
+
+    service
+        .build_or_load(
+            &access,
+            "win-1",
+            &granted.path,
+            &granted.grant_id,
+            DocumentFormat::Word,
+            |_, version| async move {
+                Ok(DocumentIndex::new(
+                    version,
+                    DocumentFormat::Word,
+                    sample_word_nodes("indexed body"),
+                ))
+            },
+        )
+        .await
+        .expect("build index");
+
+    let key = path_key(dunce::simplified(&fs::canonicalize(&doc_path).unwrap()));
+    {
+        let mut store = service.store.lock();
+        store.set_editor_state(
+            "win-1",
+            &key,
+            EditorVersionState {
+                editor_generation: 1,
+                editor_revision: 1,
+                dirty: true,
+            },
+        );
+        store.set_editor_state(
+            "win-2",
+            &key,
+            EditorVersionState {
+                editor_generation: 1,
+                editor_revision: 2,
+                dirty: false,
+            },
+        );
+        assert!(store.contains_window_ref("win-1", &key));
+        assert!(store.contains_window_ref("win-2", &key));
+
+        store.evict_path_key(&key);
+        assert!(!store.contains_memory_path(&key));
+        assert!(!store.contains_window_ref("win-1", &key));
+        assert!(!store.contains_window_ref("win-2", &key));
+        assert!(!store.has_window_bucket("win-1"));
+        assert!(!store.has_window_bucket("win-2"));
+        assert!(store.editor_state("win-1", &key).is_none());
+        assert!(store.editor_state("win-2", &key).is_none());
+        assert!(store.window_refs_is_empty());
+        assert!(store.editor_states_is_empty());
+    }
+
+    // Re-populate and verify clear_memory wipes entries, path_epochs, window_refs, and editor_states.
+    service
+        .build_or_load(
+            &access,
+            "win-1",
+            &granted.path,
+            &granted.grant_id,
+            DocumentFormat::Word,
+            |_, version| async move {
+                Ok(DocumentIndex::new(
+                    version,
+                    DocumentFormat::Word,
+                    sample_word_nodes("rebuilt body"),
+                ))
+            },
+        )
+        .await
+        .expect("rebuild index");
+    {
+        let mut store = service.store.lock();
+        store.set_editor_state(
+            "win-1",
+            &key,
+            EditorVersionState {
+                editor_generation: 2,
+                editor_revision: 1,
+                dirty: true,
+            },
+        );
+        store.bump_path_epoch(&key);
+        store.clear_memory();
+        assert_eq!(store.stats().memory_entries, 0);
+        assert_eq!(store.stats().memory_bytes, 0);
+        assert!(store.path_epochs_is_empty());
+        assert!(store.window_refs_is_empty());
+        assert!(store.editor_states_is_empty());
+    }
+}
+
+#[tokio::test]
+async fn non_tab_readonly_index_queries_do_not_leak_window_refs() {
+    let temp = tempfile::tempdir().unwrap();
+    let app_data = temp.path().join("v2");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let state = AppState::for_test(app_data, home.clone()).unwrap();
+
+    let ref_doc = write_test_file(&home, "ref_doc.docx", b"reference-doc-body");
+    let grant_w1 = grant_read_write(&state.files.access, "win-1", &ref_doc);
+    let grant_w2 = grant_read_write(&state.files.access, "win-2", &ref_doc);
+    let ref_key = path_key(dunce::simplified(&fs::canonicalize(&ref_doc).unwrap()));
+
+    // win-1 does NOT open ref_doc as a tab; it only performs read-only index operations.
+    let built = state
+        .document_index
+        .build_or_load(
+            &state.files.access,
+            "win-1",
+            &grant_w1.path,
+            &grant_w1.grant_id,
+            DocumentFormat::Word,
+            |_, version| async move {
+                Ok(DocumentIndex::new(
+                    version,
+                    DocumentFormat::Word,
+                    sample_word_nodes("Reference architecture overview"),
+                ))
+            },
+        )
+        .await
+        .expect("readonly build_or_load");
+
+    let ctx = IndexAccessContext {
+        owner: "win-1",
+        path: &grant_w1.path,
+        grant_id: &grant_w1.grant_id,
+        expected_version: Some(&built.doc_version),
+    };
+    let hits = state
+        .document_index
+        .search(
+            &state.files.access,
+            &ctx,
+            &IndexSearchQuery {
+                query: "architecture".to_owned(),
+                limit: 5,
+            },
+        )
+        .expect("readonly search");
+    assert_eq!(hits.len(), 1);
+
+    let sliced = state
+        .document_index
+        .slice_node(
+            &state.files.access,
+            &ctx,
+            &IndexSliceRequest::bounded("w:h1:0", 0, 256),
+        )
+        .expect("readonly slice_node");
+    assert!(sliced.content.contains("Reference"));
+
+    let located = state
+        .document_index
+        .locate_node(&state.files.access, &ctx, &hits[0].stable_ref)
+        .expect("readonly locate_node");
+    assert_eq!(located.node_key, "w:h1:0");
+
+    assert!(
+        !state
+            .document_index
+            .store
+            .lock()
+            .contains_window_ref("win-1", &ref_key),
+        "non-tab readonly queries must never record persistent window_refs"
+    );
+
+    // Subsequently opening ref_doc in win-2 with a dirty index and closing win-2's tab
+    // must evict the dirty index without being blocked by win-1's earlier readonly reads.
+    state.set_window_open_files("win-2", vec![grant_w2.clone()]);
+    state
+        .document_index
+        .put_dirty_index(
+            &state.files.access,
+            &IndexAccessContext {
+                owner: "win-2",
+                path: &grant_w2.path,
+                grant_id: &grant_w2.grant_id,
+                expected_version: None,
+            },
+            EditorVersionState {
+                editor_generation: 1,
+                editor_revision: 1,
+                dirty: true,
+            },
+            DocumentFormat::Word,
+            sample_word_nodes("dirty edit in win-2"),
+        )
+        .await
+        .expect("put dirty index in win-2");
+
+    state.set_window_open_files("win-2", Vec::new());
+    let store = state.document_index.store.lock();
+    assert!(!store.contains_memory_path(&ref_key));
+    assert!(store.window_refs_is_empty());
+}
