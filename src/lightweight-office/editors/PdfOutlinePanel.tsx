@@ -8,7 +8,7 @@ interface PdfOutlinePanelProps {
   items: readonly PdfOutlineItem[]
   loading?: boolean
   currentPage: number
-  onGoToPage: (pageNumber: number) => void
+  onGoToPage: (pageNumber: number, options?: { normalizedY?: number }) => void
 }
 
 function collectDefaultExpandedKeys(
@@ -103,7 +103,10 @@ export function PdfOutlinePanel({
                 className="flex min-w-0 flex-1 items-center justify-between gap-1.5 py-1 text-left outline-none"
                 onClick={() => {
                   if (item.pageIndex !== null) {
-                    onGoToPage(item.pageIndex + 1)
+                    onGoToPage(
+                      item.pageIndex + 1,
+                      item.destY !== undefined ? { normalizedY: item.destY } : undefined,
+                    )
                   } else if (hasChildren) {
                     toggleNode(key)
                   }

@@ -279,6 +279,8 @@ export interface PdfSearchTextResult {
 export interface PdfOutlineItem {
   title: string
   pageIndex: number | null
+  /** Normalized vertical destination offset within the target page (0 = top, 1 = bottom). */
+  destY?: number
   open?: boolean
   children: PdfOutlineItem[]
 }
@@ -288,6 +290,8 @@ export type PdfPageLink =
       kind: 'internal'
       rect: PdfNormalizedRect
       pageIndex: number
+      /** Normalized vertical destination offset within the target page (0 = top, 1 = bottom). */
+      destY?: number
     }
   | {
       kind: 'external'
@@ -829,12 +833,17 @@ function validNormalizedRect(value: unknown): boolean {
 
 const MAX_OUTLINE_VALIDATION_DEPTH = 64
 
+function validDestY(value: unknown): boolean {
+  return value === undefined || (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1)
+}
+
 function validOutlineItem(value: unknown, depth = 0): boolean {
   if (depth > MAX_OUTLINE_VALIDATION_DEPTH || !record(value)) return false
   if (typeof value.title !== 'string') return false
   if (value.pageIndex !== null && (!Number.isInteger(value.pageIndex) || (value.pageIndex as number) < 0)) {
     return false
   }
+  if (!validDestY(value.destY)) return false
   if (value.open !== undefined && typeof value.open !== 'boolean') return false
   return Array.isArray(value.children) && value.children.every((child) => validOutlineItem(child, depth + 1))
 }
@@ -842,7 +851,7 @@ function validOutlineItem(value: unknown, depth = 0): boolean {
 function validPageLink(value: unknown): boolean {
   if (!record(value) || !validNormalizedRect(value.rect)) return false
   if (value.kind === 'internal') {
-    return Number.isInteger(value.pageIndex) && (value.pageIndex as number) >= 0
+    return Number.isInteger(value.pageIndex) && (value.pageIndex as number) >= 0 && validDestY(value.destY)
   }
   if (value.kind === 'external') {
     return typeof value.url === 'string' && isSafePdfExternalUrl(value.url)

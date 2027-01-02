@@ -15,11 +15,16 @@ const PDF_ZOOM_STEP = 0.1
 
 export type PdfViewportState = Pick<PdfViewStateSnapshot, 'zoom' | 'layout' | 'fitMode'>
 
+export interface PdfGoToPageOptions {
+  normalizedY?: number
+}
+
 export interface PdfGoToPageEvent {
   pageNumber: number
   previousPage: number
   fitMode: PdfFitMode
   targetScrollTop: number
+  normalizedY?: number
 }
 
 interface Viewport {
@@ -172,15 +177,29 @@ export function usePdfViewport({
     [zoomInPdf, zoomOutPdf, zoomResetPdf],
   )
 
-  const goToPage = useCallback((raw: number) => {
+  const goToPage = useCallback((raw: number, options?: PdfGoToPageOptions) => {
     if (pages.length === 0) return
     const pageNumber = Math.min(Math.max(Math.round(raw), 1), pages.length)
     const el = scrollRef.current
     if (!el) return
     const page = el.querySelector<HTMLElement>(`[data-page-num="${pageNumber}"]`)
     if (!page) return
-    const top = page.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop
-    const rawTargetScrollTop = Math.max(0, top - PAGE_GAP)
+    const rawNormalizedY = options?.normalizedY
+    const normalizedY = typeof rawNormalizedY === 'number' && Number.isFinite(rawNormalizedY)
+      ? Math.min(1, Math.max(0, rawNormalizedY))
+      : 0
+    const pageRect = page.getBoundingClientRect()
+    const top = pageRect.top - el.getBoundingClientRect().top + el.scrollTop
+    const parsedStyleHeight = Number.parseFloat(page.style.height)
+    const pageHeight = pageRect.height > 0
+      ? pageRect.height
+      : page.offsetHeight > 0
+        ? page.offsetHeight
+        : Number.isFinite(parsedStyleHeight) && parsedStyleHeight > 0
+          ? parsedStyleHeight
+          : 0
+    const yOffset = normalizedY > 0 && pageHeight > 0 ? normalizedY * pageHeight : 0
+    const rawTargetScrollTop = Math.max(0, top - PAGE_GAP + yOffset)
     const hasScrollMetrics = el.scrollHeight > 0 || el.clientHeight > 0
     const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
     const targetScrollTop = hasScrollMetrics
@@ -193,6 +212,7 @@ export function usePdfViewport({
       previousPage,
       fitMode: fitModeRef.current,
       targetScrollTop,
+      normalizedY,
     })
     el.scrollTo({ top: targetScrollTop })
     setCurrentPage(pageNumber)

@@ -30,6 +30,7 @@ import {
   pdfCanonicalToViewRect,
   pdfSelectionViewRectToCanonicalQuad,
   pdfViewSize,
+  pdfViewToCanonicalPoint,
   pdfViewToCanonicalRect,
   resolvePdfTextAngleForRect,
 } from '../pdf/pdf-coordinates'
@@ -80,7 +81,12 @@ import { documentBridge } from '../agent/document-bridge'
 import { usePdfBridgeAdapter } from './use-pdf-bridge-adapter'
 import { PdfBodyEditLayer, PdfLocateHighlightLayer, PdfMatchHighlightLayer, PdfPageImageLayer, PdfSelectableTextLayer } from './PdfPageTextLayers'
 import { PdfOutlinePanel } from './PdfOutlinePanel'
-import { PdfPageLinkLayer } from './PdfPageLinkLayer'
+import {
+  findPdfPageLinkIndexAtPoint,
+  hasNonEmptyWindowSelection,
+  PDF_LINK_CLICK_DRAG_THRESHOLD_PX,
+  PdfPageLinkLayer,
+} from './PdfPageLinkLayer'
 import { PdfPageOrganizer } from './PdfPageOrganizer'
 import {
   isReviewAnnotation,
@@ -756,6 +762,8 @@ export function PdfViewer({
     })
   }, [])
   const [, setPageLinksVersion] = useState(0)
+  const [hoveredPageLink, setHoveredPageLink] = useState<{ pageIndex: number; linkIndex: number } | null>(null)
+  const linkPointerDownRef = useRef<{ pageIndex: number; x: number; y: number } | null>(null)
   const [printProgress, setPrintProgress] = useState<PdfPrintProgress | null>(null)
 
   const [findOpen, setFindOpen] = useState(false)
@@ -1237,6 +1245,7 @@ export function PdfViewer({
     previousPage,
     fitMode: activeFitMode,
     targetScrollTop,
+    normalizedY,
   }: PdfGoToPageEvent) => {
     anchoredPageRef.current = { pageNumber, scrollTop: targetScrollTop }
     const scroller = scrollRef.current
@@ -1251,7 +1260,7 @@ export function PdfViewer({
     if (activeFitMode === 'page' && pageNumber !== previousPage) {
       pendingJumpAnchorRef.current = {
         pageIndex: pageNumber - 1,
-        offsetRatio: 0,
+        offsetRatio: typeof normalizedY === 'number' && Number.isFinite(normalizedY) ? normalizedY : 0,
         align: 'top',
       }
     } else {
@@ -4245,12 +4254,89 @@ export function PdfViewer({
                   const textEntryVisible = (entry: PdfNormalizedRect) =>
                     isSelectionPinned
                     || isPdfTextInVisibleBand(entry, rotation, pageBands[pageIndex], textViewport, TEXT_LAYER_BUFFER)
+                  const hoveredLinkIndex = !editMode && hoveredPageLink?.pageIndex === pageIndex
+                    ? hoveredPageLink.linkIndex
+                    : null
+                  const hitTestPageLink = (element: HTMLElement, clientX: number, clientY: number): number => {
+                    if (editMode || !pageLinks || pageLinks.length === 0) return -1
+                    const rect = element.getBoundingClientRect()
+                    if (rect.width <= 0 || rect.height <= 0) return -1
+                    const viewX = (clientX - rect.left) / rect.width
+                    const viewY = (clientY - rect.top) / rect.height
+                    if (viewX < 0 || viewX > 1 || viewY < 0 || viewY > 1) return -1
+                    const canonicalPoint = pdfViewToCanonicalPoint({ x: viewX, y: viewY }, rotation)
+                    return findPdfPageLinkIndexAtPoint(pageLinks, canonicalPoint)
+                  }
                   return (
                     <div
                       key={`${filePath}-${pageIndex}`}
                       data-page-num={pageIndex + 1}
                       className="relative w-full overflow-hidden bg-white shadow-md"
-                      style={{ height: pageHeight }}
+                      style={{
+                        height: pageHeight,
+                        cursor: hoveredLinkIndex !== null ? 'pointer' : undefined,
+                      }}
+                      onPointerMove={(event) => {
+                        if (editMode || !pageLinks || pageLinks.length === 0) return
+                        if (event.buttons !== 0) {
+                          if (hoveredPageLink?.pageIndex === pageIndex) {
+                            setHoveredPageLink(null)
+                          }
+                          return
+                        }
+                        const target = event.target as HTMLElement | null
+                        if (target?.closest('[data-annot-id], button, a, input, textarea, [contenteditable="true"]')) {
+                          if (hoveredPageLink?.pageIndex === pageIndex) {
+                            setHoveredPageLink(null)
+                          }
+                          return
+                        }
+                        const nextIndex = hitTestPageLink(event.currentTarget, event.clientX, event.clientY)
+                        if (nextIndex >= 0) {
+                          if (hoveredPageLink?.pageIndex !== pageIndex || hoveredPageLink.linkIndex !== nextIndex) {
+                            setHoveredPageLink({ pageIndex, linkIndex: nextIndex })
+                          }
+                        } else if (hoveredPageLink?.pageIndex === pageIndex) {
+                          setHoveredPageLink(null)
+                        }
+                      }}
+                      onPointerLeave={() => {
+                        if (hoveredPageLink?.pageIndex === pageIndex) {
+                          setHoveredPageLink(null)
+                        }
+                      }}
+                      onPointerDown={(event) => {
+                        if (editMode || event.button !== 0 || !pageLinks || pageLinks.length === 0) return
+                        linkPointerDownRef.current = { pageIndex, x: event.clientX, y: event.clientY }
+                      }}
+                      onClick={(event) => {
+                        if (editMode || !pageLinks || pageLinks.length === 0) return
+                        const start = linkPointerDownRef.current
+                        linkPointerDownRef.current = null
+                        if (event.detail > 1) return
+                        const target = event.target as HTMLElement | null
+                        if (target?.closest('[data-annot-id], button, a, input, textarea, [contenteditable="true"]')) return
+                        if (start && (
+                          start.pageIndex !== pageIndex
+                          || Math.hypot(event.clientX - start.x, event.clientY - start.y) > PDF_LINK_CLICK_DRAG_THRESHOLD_PX
+                        )) {
+                          return
+                        }
+                        if (hasNonEmptyWindowSelection()) return
+                        const hitIndex = hitTestPageLink(event.currentTarget, event.clientX, event.clientY)
+                        if (hitIndex < 0) return
+                        const link = pageLinks[hitIndex]
+                        if (!link) return
+                        event.preventDefault()
+                        if (link.kind === 'internal') {
+                          goToPage(
+                            link.pageIndex + 1,
+                            link.destY !== undefined ? { normalizedY: link.destY } : undefined,
+                          )
+                        } else {
+                          handleOpenExternalLink(link.url)
+                        }
+                      }}
                     >
                       {!isPageMounted ? (
                         <div
@@ -4353,6 +4439,18 @@ export function PdfViewer({
                           className="absolute left-0 top-0"
                           style={canonicalLayerStyle(rotation, displayWidth, pageHeight)}
                         >
+                          {/* 浏览模式：PDF 内部跳转与安全外部 URL 链接视觉与键盘聚焦层（置于文字层下方且不拦截划选拖拽） */}
+                          {!editMode && pageLinks && pageLinks.length > 0 && (
+                            <PdfPageLinkLayer
+                              pageIndex={pageIndex}
+                              links={pageLinks}
+                              editMode={editMode}
+                              hoveredLinkIndex={hoveredLinkIndex}
+                              onNavigateInternal={goToPage}
+                              onOpenExternal={handleOpenExternalLink}
+                              formatInternalTitle={(pageNumber) => t('pdfViewer.linkGoToPage', { number: pageNumber })}
+                            />
+                          )}
                           {/* 透明可选文字层：浏览模式或批注划选模式可鼠标划选 PDF 原文 */}
                           {textLayer && (
                             <PdfSelectableTextLayer
@@ -4365,17 +4463,7 @@ export function PdfViewer({
                               canonicalHeight={canonicalHeight}
                               textEntryVisible={textEntryVisible}
                               documentSelected={documentSelectAllActive}
-                            />
-                          )}
-                          {/* 浏览模式：PDF 内部跳转与安全外部 URL 链接热区叠加层 */}
-                          {!editMode && pageLinks && pageLinks.length > 0 && (
-                            <PdfPageLinkLayer
-                              pageIndex={pageIndex}
-                              links={pageLinks}
-                              editMode={editMode}
-                              onNavigateInternal={goToPage}
-                              onOpenExternal={handleOpenExternalLink}
-                              formatInternalTitle={(pageNumber) => t('pdfViewer.linkGoToPage', { number: pageNumber })}
+                              cursorOverride={hoveredLinkIndex !== null ? 'pointer' : undefined}
                             />
                           )}
                           {/* 编辑模式：可点击选中并删除或替换 PDF 原有内嵌图片（层级低于正文，不遮挡图上文字） */}

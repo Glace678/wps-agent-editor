@@ -3777,3 +3777,125 @@ test('PDF annotation sidebar auto-commits comments on switch, close, Ctrl+S, and
   await expect(page.getByTestId('shell-document-tab-bar')).toHaveCount(0, { timeout: e2eStepTimeout() })
   expect(pageErrors).toEqual([])
 })
+
+test('PDF Browse mode allows drag-selecting linked text and scrolls internal links/outlines to destY offset', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+
+  // Build a 3-page 612x792 PDF:
+  // - Page 1 has text "Section 2.2 Target Link" covered by an internal link -> Page 2 /XYZ 0 300 null (y=492pt -> destY=492/792)
+  // - Page 2 has top text and mid-lower anchor text at PDF y=300 (62.1% from top)
+  // - Page 3 provides trailing scroll height so Page 2 can scroll cleanly to destY without bottom clamping
+  // - Outline has "Section 2.2 Bookmark" -> Page 2 /XYZ 0 300 null
+  const page1Stream = 'BT /F1 18 Tf 40 700 Td (Section 2.2 Target Link) Tj ET\n'
+  const page2Stream = 'BT /F1 18 Tf 40 740 Td (Page 2 Top Heading) Tj ET\nBT /F1 18 Tf 40 300 Td (Section 2.2 Mid-Page Anchor) Tj ET\n'
+  const page3Stream = 'BT /F1 18 Tf 40 740 Td (Page 3 Appendix) Tj ET\n'
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R /Outlines 10 0 R >>',
+    '<< /Type /Pages /Kids [4 0 R 5 0 R 6 0 R] /Count 3 >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R /Annots [12 0 R] >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 8 0 R >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 9 0 R >>',
+    `<< /Length ${page1Stream.length} >>\nstream\n${page1Stream}endstream`,
+    `<< /Length ${page2Stream.length} >>\nstream\n${page2Stream}endstream`,
+    `<< /Length ${page3Stream.length} >>\nstream\n${page3Stream}endstream`,
+    '<< /Type /Outlines /First 11 0 R /Last 11 0 R /Count 1 >>',
+    '<< /Title (Section 2.2 Bookmark) /Parent 10 0 R /Dest [5 0 R /XYZ 0 300 null] >>',
+    '<< /Type /Annot /Subtype /Link /Rect [35 690 290 730] /Border [0 0 0] /Dest [5 0 R /XYZ 0 300 null] >>',
+  ]
+  let rawPdf = '%PDF-1.4\n'
+  const offsets: number[] = []
+  objects.forEach((body, idx) => {
+    offsets[idx] = rawPdf.length
+    rawPdf += `${idx + 1} 0 obj\n${body}\nendobj\n`
+  })
+  const xref = rawPdf.length
+  rawPdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (const off of offsets) rawPdf += `${String(off).padStart(10, '0')} 00000 n \n`
+  rawPdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  const fixtureBase64 = Buffer.from(rawPdf, 'latin1').toString('base64')
+
+  const pageErrors: string[] = []
+  page.on('pageerror', (err) => pageErrors.push(err.message))
+  await installPdfDesktopMock(page, fixtureBase64)
+  await page.goto('/')
+
+  const textLayer0 = page.getByTestId('pdf-text-layer-0')
+  const linkLayer0 = page.getByTestId('pdf-link-layer-0')
+  await expect(textLayer0).toBeVisible({ timeout: e2eStepTimeout() })
+  await expect(textLayer0).toContainText('Section 2.2 Target Link', { timeout: e2eStepTimeout() })
+  await expect(linkLayer0).toBeAttached({ timeout: e2eStepTimeout() })
+
+  const internalLink = linkLayer0.locator('[data-pdf-link-kind="internal"]').first()
+  const linkBox = await internalLink.boundingBox()
+  expect(linkBox).not.toBeNull()
+  const startX = linkBox!.x + 8
+  const endX = linkBox!.x + linkBox!.width - 8
+  const midY = linkBox!.y + linkBox!.height / 2
+
+  // 1. Hover over the link -> pointer cursor & hover highlight without blocking text layer.
+  await page.mouse.move(linkBox!.x + linkBox!.width / 2, midY)
+  await expect(internalLink).toHaveAttribute('data-pdf-link-hovered', 'true')
+  await expect(textLayer0).toHaveCSS('cursor', 'pointer')
+
+  // 2. Drag across the linked text -> selects text cleanly and does NOT navigate away from page 1.
+  await page.mouse.move(startX, midY)
+  await page.mouse.down()
+  await page.mouse.move(endX, midY, { steps: 10 })
+  await page.mouse.up()
+
+  const selectedText = await page.evaluate(() => window.getSelection()?.toString() ?? '')
+  expect(selectedText.trim().length).toBeGreaterThan(3)
+  await expect(page.getByTestId('pdf-page-input')).toHaveValue('1')
+  const scrollAfterDrag = await page.locator('[data-pdf-scroll-container]').evaluate((el) => el.scrollTop)
+  expect(scrollAfterDrag).toBe(0)
+
+  // Capture screenshot of selected linked text if requested via env var.
+  if (process.env.WAE_CAPTURE_LINK_SCREENSHOTS === '1') {
+    await page.screenshot({ path: '/tmp/pdf-link-text-selection.png' })
+  }
+
+  // Clear the drag selection by clicking blank page space, then perform a pure collapsed click on the link.
+  await page.mouse.click(linkBox!.x + linkBox!.width + 60, midY)
+  await expect.poll(() => page.evaluate(() => window.getSelection()?.toString().trim() ?? '')).toBe('')
+
+  // 3. Plain collapsed click on the link -> navigates to Page 2 at the normalized destY (~492/792) offset.
+  await page.mouse.click(linkBox!.x + linkBox!.width / 2, midY)
+  await expect(page.getByTestId('pdf-page-input')).toHaveValue('2', { timeout: e2eStepTimeout() })
+
+  const linkJumpMetrics = await page.locator('[data-pdf-scroll-container]').evaluate((scroller) => {
+    const page2 = scroller.querySelector<HTMLElement>('[data-page-num="2"]')!
+    const page2Top = page2.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop
+    const page2Height = page2.getBoundingClientRect().height
+    return {
+      scrollTop: scroller.scrollTop,
+      page2Top,
+      page2Height,
+      expectedTopOffset: Math.max(0, page2Top - 16 + (492 / 792) * page2Height),
+    }
+  })
+  expect(linkJumpMetrics.scrollTop).toBeGreaterThan(linkJumpMetrics.page2Top)
+  expect(Math.abs(linkJumpMetrics.scrollTop - linkJumpMetrics.expectedTopOffset)).toBeLessThan(8)
+
+  if (process.env.WAE_CAPTURE_LINK_SCREENSHOTS === '1') {
+    await page.screenshot({ path: '/tmp/pdf-link-dest-y-jump.png' })
+  }
+
+  // 4. Scroll back to Page 1, open Outline tab, click "Section 2.2 Bookmark" -> lands at same destY offset.
+  await page.locator('[data-pdf-scroll-container]').evaluate((el) => { el.scrollTop = 0 })
+  await page.getByTestId('pdf-toggle-organizer').click()
+  await page.getByTestId('pdf-sidebar-tab-outline').click()
+  const bookmarkBtn = page.getByTestId('pdf-outline-item-0')
+  await expect(bookmarkBtn).toBeVisible({ timeout: e2eStepTimeout() })
+  await bookmarkBtn.click()
+  await expect(page.getByTestId('pdf-page-input')).toHaveValue('2', { timeout: e2eStepTimeout() })
+
+  const outlineJumpScrollTop = await page.locator('[data-pdf-scroll-container]').evaluate((el) => el.scrollTop)
+  expect(Math.abs(outlineJumpScrollTop - linkJumpMetrics.expectedTopOffset)).toBeLessThan(8)
+
+  if (process.env.WAE_CAPTURE_LINK_SCREENSHOTS === '1') {
+    await page.screenshot({ path: '/tmp/pdf-outline-dest-y-jump.png' })
+  }
+
+  expect(pageErrors).toEqual([])
+})
