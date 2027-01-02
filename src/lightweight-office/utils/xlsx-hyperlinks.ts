@@ -28,6 +28,7 @@ const UNSAFE_MAILTO_CHARS = /[\u0000-\u001f\u007f]|%(?:0[0-9a-f]|1[0-9a-f]|7f)/i
 const EMAIL_ADDRESS = /^[A-Z0-9.!#$%&'*+=^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)+$/i
 const MAILTO_QUERY_KEY = /^[A-Za-z0-9._-]+$/
 const CELL_RANGE_RE = /^\$?[A-Z]{1,3}\$?[1-9]\d{0,6}(?::\$?[A-Z]{1,3}\$?[1-9]\d{0,6})?$/i
+const DEFINED_NAME_RE = /^[\p{L}_][\p{L}\p{N}_.?]{0,254}$/u
 const QUOTED_SHEET_RE = /^'(?:[^']|'')+'$/
 const ILLEGAL_SHEET_NAME_CHARS_RE = /[\[\]\\/?*:\u0000-\u001f\u007f]/
 const SAFE_UNQUOTED_SHEET_RE = /^[A-Za-z_][A-Za-z0-9_.]*$/
@@ -99,25 +100,46 @@ function isMailtoHyperlink(address: string): boolean {
   }
 }
 
-function parseInternalCellTarget(address: string): { sheetName?: string; cellRef: string } | null {
-  if (!address) return null
+function parseInternalCellTarget(
+  address: string,
+): { sheetName?: string; cellRef: string; isDefinedName: boolean } | null {
+  if (!address) {
+    return null
+  }
   const bangIndex = address.lastIndexOf('!')
   if (bangIndex === -1) {
-    return CELL_RANGE_RE.test(address) ? { cellRef: address } : null
+    if (CELL_RANGE_RE.test(address)) {
+      return { cellRef: address, isDefinedName: false }
+    }
+    if (DEFINED_NAME_RE.test(address)) {
+      return { cellRef: address, isDefinedName: true }
+    }
+    return null
   }
   const rawSheet = address.slice(0, bangIndex)
   const cellRef = address.slice(bangIndex + 1)
-  if (!rawSheet || !CELL_RANGE_RE.test(cellRef)) return null
+  if (!rawSheet) {
+    return null
+  }
+  const isCellRange = CELL_RANGE_RE.test(cellRef)
+  const isDefinedName = !isCellRange && DEFINED_NAME_RE.test(cellRef)
+  if (!isCellRange && !isDefinedName) {
+    return null
+  }
 
   let sheetName: string
   if (rawSheet.startsWith("'") && rawSheet.endsWith("'")) {
-    if (rawSheet.length < 3 || !QUOTED_SHEET_RE.test(rawSheet)) return null
+    if (rawSheet.length < 3 || !QUOTED_SHEET_RE.test(rawSheet)) {
+      return null
+    }
     sheetName = rawSheet.slice(1, -1).replaceAll("''", "'")
   } else {
     sheetName = rawSheet
   }
-  if (!sheetName || ILLEGAL_SHEET_NAME_CHARS_RE.test(sheetName)) return null
-  return { sheetName, cellRef }
+  if (!sheetName || ILLEGAL_SHEET_NAME_CHARS_RE.test(sheetName)) {
+    return null
+  }
+  return { sheetName, cellRef, isDefinedName }
 }
 
 function formatSheetNameForLocation(sheetName: string): string {
@@ -133,10 +155,33 @@ function isCellHyperlink(address: string): boolean {
 
 function normalizeInternalCellTarget(address: string, fallbackSheetName?: string): string | undefined {
   const parsed = parseInternalCellTarget(address)
-  if (!parsed) return undefined
+  if (!parsed) {
+    return undefined
+  }
+  if (parsed.isDefinedName && !parsed.sheetName) {
+    return parsed.cellRef
+  }
   const targetSheet = parsed.sheetName ?? fallbackSheetName
-  if (!targetSheet) return parsed.cellRef
+  if (!targetSheet) {
+    return parsed.cellRef
+  }
   return `${formatSheetNameForLocation(targetSheet)}!${parsed.cellRef}`
+}
+
+export function splitExternalHyperlinkFragment(address: string): { target: string; location?: string } {
+  if (!/^https?:\/\//i.test(address)) {
+    return { target: address }
+  }
+  const hashIndex = address.indexOf('#')
+  if (hashIndex === -1) {
+    return { target: address }
+  }
+  const target = address.slice(0, hashIndex)
+  const location = address.slice(hashIndex + 1)
+  if (!target || !location) {
+    return { target: address }
+  }
+  return { target, location }
 }
 
 export function importHyperlink(linkAddress: string, tooltip?: unknown): SheetLink | undefined {
@@ -449,24 +494,28 @@ export async function applyHyperlinkPatchesToZip(
     let needsRNamespace = false
 
     for (const entry of dedupedByRef.values()) {
+      if (!entry.target && !entry.location) {
+        continue
+      }
       const tooltip = normalizeHyperlinkTooltip(entry.tooltip)
-      const tooltipAttr = tooltip ? ` tooltip="${escapeXmlAttr(tooltip)}"` : ''
+      const attrs: string[] = [`ref="${escapeXmlAttr(entry.ref)}"`]
 
-      if (entry.location) {
-        newHyperlinkTags.push(
-          `<hyperlink ref="${escapeXmlAttr(entry.ref)}" location="${escapeXmlAttr(entry.location)}"${tooltipAttr}/>`,
-        )
-      } else if (entry.target) {
+      if (entry.target) {
         const rId = `rId${nextRelNum}`
         nextRelNum += 1
         newRelTags.push(
           `<Relationship Id="${rId}" Type="${HYPERLINK_REL_TYPE}" Target="${escapeXmlAttr(entry.target)}" TargetMode="External"/>`,
         )
-        newHyperlinkTags.push(
-          `<hyperlink ref="${escapeXmlAttr(entry.ref)}" r:id="${rId}"${tooltipAttr}/>`,
-        )
+        attrs.push(`r:id="${rId}"`)
         needsRNamespace = true
       }
+      if (entry.location) {
+        attrs.push(`location="${escapeXmlAttr(entry.location)}"`)
+      }
+      if (tooltip) {
+        attrs.push(`tooltip="${escapeXmlAttr(tooltip)}"`)
+      }
+      newHyperlinkTags.push(`<hyperlink ${attrs.join(' ')}/>`)
     }
 
     if (newHyperlinkTags.length === 0) continue

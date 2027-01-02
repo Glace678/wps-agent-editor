@@ -4490,6 +4490,174 @@ async function assertWorkerUtf8TransferAndDeferredCacheRoundtrip(
   clearWorkbookSheetsCache()
 }
 
+async function assertDefinedNameAndExternalFragmentHyperlinksRoundtrip(): Promise<void> {
+  // 1. Unit checks for defined-name internal hyperlinks and security rejections.
+  assert.deepEqual(
+    importHyperlink('#TotalSales', 'Jump to total'),
+    { linkType: 'cellrange', linkAddress: 'TotalSales', linkTooltip: 'Jump to total' },
+  )
+  assert.deepEqual(
+    importHyperlink("#'Sheet 1'!LocalSales", 'Jump to local'),
+    { linkType: 'cellrange', linkAddress: "'Sheet 1'!LocalSales", linkTooltip: 'Jump to local' },
+  )
+  assert.deepEqual(
+    importHyperlink('#Sheet 1!Local_Sales.1?'),
+    { linkType: 'cellrange', linkAddress: "'Sheet 1'!Local_Sales.1?" },
+  )
+  assert.equal(
+    exportHyperlink({ linkType: 'cellrange', linkAddress: 'TotalSales' }, 'Main'),
+    '#TotalSales',
+  )
+  assert.equal(
+    exportHyperlink({ linkType: 'cellrange', linkAddress: "'Sheet 1'!LocalSales" }, 'Main'),
+    "#'Sheet 1'!LocalSales",
+  )
+
+  const rejectedInternalNames = [
+    '#javascript:alert(1)',
+    "#'Sheet 1'!javascript:alert(1)",
+    '#data:text/html,test',
+    '#file:///etc/passwd',
+    '#123Invalid',
+    '#Has Space',
+    '#Total\u0007Sales',
+    `#${'a'.repeat(256)}`,
+  ]
+  for (const unsafe of rejectedInternalNames) {
+    assert.equal(importHyperlink(unsafe), undefined, `importHyperlink must reject ${unsafe}`)
+    const rawWithoutHash = unsafe.slice(1)
+    assert.equal(
+      exportHyperlink({ linkType: 'cellrange', linkAddress: rawWithoutHash }, 'Sheet1'),
+      undefined,
+      `exportHyperlink must reject ${rawWithoutHash}`,
+    )
+  }
+
+  // 2. Native OOXML import -> export -> re-import round-trip for defined names + external r:id+location.
+  const wb = new ExcelJS.Workbook()
+  const ws = wb.addWorksheet('Main')
+  wb.addWorksheet('Sheet 1')
+  ws.getCell('A1').value = 'Total Sales Link'
+  ws.getCell('A2').value = 'Local Sales Link'
+  ws.getCell('A3').value = 'Docs Section 2'
+  ws.getCell('A4').value = { formula: '1+2', result: 3 }
+  ws.getCell('A5').value = 'Already Has Fragment'
+  ws.getCell('A6').value = 'Special Fragment'
+  ws.getCell('A7').value = 'Blocked External With Location'
+
+  const baseBuf = asArrayBuffer((await wb.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+  const zip = await JSZip.loadAsync(baseBuf)
+  const sheetXml = await zip.file('xl/worksheets/sheet1.xml')?.async('string')
+  assert.ok(sheetXml)
+  const injectedHyperlinks = [
+    '<hyperlinks>',
+    '<hyperlink ref="A1" location="TotalSales" tooltip="Workbook defined name"/>',
+    '<hyperlink ref="A2" location="&apos;Sheet 1&apos;!LocalSales" tooltip="Sheet defined name"/>',
+    '<hyperlink ref="A3" r:id="rId1" location="section-2" tooltip="External fragment"/>',
+    '<hyperlink ref="A4" r:id="rId2" location="section-2" tooltip="Formula fragment"/>',
+    '<hyperlink ref="A5" r:id="rId3" location="ignored-dup"/>',
+    '<hyperlink ref="A6" r:id="rId4" location="section-2&amp;part=&quot;a&quot;"/>',
+    '<hyperlink ref="A7" r:id="rId5" location="TotalSales"/>',
+    '</hyperlinks>',
+  ].join('')
+  const withNs = /\bxmlns:r\s*=/.test(sheetXml)
+    ? sheetXml
+    : sheetXml.replace(
+      /<worksheet\b([^>]*)>/i,
+      '<worksheet$1 xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">',
+    )
+  const patchedSheetXml = withNs.replace(/<pageMargins\b/i, `${injectedHyperlinks}<pageMargins`)
+  zip.file('xl/worksheets/sheet1.xml', patchedSheetXml)
+  zip.file(
+    'xl/worksheets/_rels/sheet1.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+      + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+      + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/docs" TargetMode="External"/>'
+      + '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/calc?x=1&amp;y=2" TargetMode="External"/>'
+      + '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/docs#existing" TargetMode="External"/>'
+      + '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/guide" TargetMode="External"/>'
+      + '<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="javascript:alert(1)" TargetMode="External"/>'
+      + '</Relationships>',
+  )
+  const inputBuf = await zip.generateAsync({ type: 'arraybuffer' })
+
+  const imported = await xlsxBufferToSheets(inputBuf)
+  assert.deepEqual(imported[0].hyperlink?.['0_0'], {
+    linkType: 'cellrange',
+    linkAddress: 'TotalSales',
+    linkTooltip: 'Workbook defined name',
+  })
+  assert.deepEqual(imported[0].hyperlink?.['1_0'], {
+    linkType: 'cellrange',
+    linkAddress: "'Sheet 1'!LocalSales",
+    linkTooltip: 'Sheet defined name',
+  })
+  assert.deepEqual(imported[0].hyperlink?.['2_0'], {
+    linkType: 'webpage',
+    linkAddress: 'https://example.org/docs#section-2',
+    linkTooltip: 'External fragment',
+  })
+  assert.deepEqual(imported[0].hyperlink?.['3_0'], {
+    linkType: 'webpage',
+    linkAddress: 'https://example.org/calc?x=1&y=2#section-2',
+    linkTooltip: 'Formula fragment',
+  })
+  // External URL already containing # must not get a duplicate # fragment appended.
+  assert.deepEqual(imported[0].hyperlink?.['4_0'], {
+    linkType: 'webpage',
+    linkAddress: 'https://example.org/docs#existing',
+  })
+  assert.deepEqual(imported[0].hyperlink?.['5_0'], {
+    linkType: 'webpage',
+    linkAddress: 'https://example.org/guide#section-2&part="a"',
+  })
+  // Rejected external URL carrying a location must not fall back to an internal defined-name link.
+  assert.equal(imported[0].hyperlink?.['6_0'], undefined)
+
+  // Also add a link-only cell (no celldata entry) with an external #fragment URL before export.
+  imported[0].hyperlink = {
+    ...imported[0].hyperlink,
+    '7_0': {
+      linkType: 'webpage',
+      linkAddress: 'https://example.org/linkonly#section-2',
+      linkTooltip: 'Link-only fragment',
+    } as NonNullable<Sheet['hyperlink']>[string],
+  }
+
+  const exportedBuf = await sheetsToXlsxBuffer(imported)
+  const exportedZip = await JSZip.loadAsync(exportedBuf)
+  const exportedSheetXml = await exportedZip.file('xl/worksheets/sheet1.xml')?.async('string')
+  const exportedRelsXml = await exportedZip.file('xl/worksheets/_rels/sheet1.xml.rels')?.async('string')
+  assert.ok(exportedSheetXml && exportedRelsXml)
+
+  // Verify exported XML independently: defined names have location only (no r:id),
+  // and external fragment links emit both r:id and location with fragment stripped from Target.
+  assert.match(exportedSheetXml, /<hyperlink ref="A1" location="TotalSales" tooltip="Workbook defined name"\/>/)
+  assert.doesNotMatch(exportedSheetXml, /<hyperlink ref="A1"[^>]*r:id=/)
+  assert.match(exportedSheetXml, /<hyperlink ref="A2" location="&apos;Sheet 1&apos;!LocalSales" tooltip="Sheet defined name"\/>/)
+  assert.match(exportedSheetXml, /<hyperlink ref="A3" r:id="rId\d+" location="section-2" tooltip="External fragment"\/>/)
+  assert.match(exportedSheetXml, /<hyperlink ref="A4" r:id="rId\d+" location="section-2" tooltip="Formula fragment"\/>/)
+  assert.match(exportedSheetXml, /<c r="A4"[^>]*><f>1\+2<\/f><v>3<\/v><\/c>/)
+  assert.match(exportedSheetXml, /<hyperlink ref="A6" r:id="rId\d+" location="section-2&amp;part=&quot;a&quot;"\/>/)
+  assert.match(exportedSheetXml, /<hyperlink ref="A8" r:id="rId\d+" location="section-2" tooltip="Link-only fragment"\/>/)
+  assert.match(exportedRelsXml, /Target="https:\/\/example\.org\/docs"[^>]*TargetMode="External"/)
+  assert.match(exportedRelsXml, /Target="https:\/\/example\.org\/calc\?x=1&amp;y=2"[^>]*TargetMode="External"/)
+  assert.match(exportedRelsXml, /Target="https:\/\/example\.org\/linkonly"[^>]*TargetMode="External"/)
+  assert.doesNotMatch(exportedRelsXml, /Target="https:\/\/example\.org\/docs#section-2"/)
+
+  const reimported = await xlsxBufferToSheets(exportedBuf)
+  assert.deepEqual(reimported[0].hyperlink?.['0_0'], imported[0].hyperlink?.['0_0'])
+  assert.deepEqual(reimported[0].hyperlink?.['1_0'], imported[0].hyperlink?.['1_0'])
+  assert.deepEqual(reimported[0].hyperlink?.['2_0'], imported[0].hyperlink?.['2_0'])
+  assert.deepEqual(reimported[0].hyperlink?.['3_0'], imported[0].hyperlink?.['3_0'])
+  assert.deepEqual(reimported[0].hyperlink?.['4_0'], imported[0].hyperlink?.['4_0'])
+  assert.deepEqual(reimported[0].hyperlink?.['5_0'], imported[0].hyperlink?.['5_0'])
+  assert.deepEqual(reimported[0].hyperlink?.['7_0'], imported[0].hyperlink?.['7_0'])
+  const reimportedFormula = reimported[0].celldata?.find((cell) => cell.r === 3 && cell.c === 0)?.v
+  assert.equal(reimportedFormula?.f, '=1+2')
+  assert.equal(reimportedFormula?.v, 3)
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -4518,6 +4686,7 @@ async function main() {
   await assertDataValidationConstraintsListFormulasAndCustomTime()
   await assertImageAnchorGeometryHiddenTracksAndSheetDefaults()
   await assertHyperlinkTooltipsNativeLinksFormulasAndRichText()
+  await assertDefinedNameAndExternalFragmentHyperlinksRoundtrip()
   await assertPageSetupAndHeaderFooterRoundtrip()
   await assertUnmodeledOoxmlPartsPreservationRoundtrip()
   await assertWorkerUtf8TransferAndDeferredCacheRoundtrip(sourceBuffer)
