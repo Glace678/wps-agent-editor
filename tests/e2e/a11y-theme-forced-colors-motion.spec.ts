@@ -4,81 +4,98 @@ import { e2eTestTimeout } from './support/timeouts'
 
 async function installMinimalAppMock(
   page: Page,
-  options: { pptxBytes?: number[]; pptxPath?: string } = {},
+  options: {
+    pptxBytes?: number[]
+    pptxPath?: string
+    openFiles?: Array<{ path: string; grantId: string }>
+    activeFile?: string
+  } = {},
 ): Promise<void> {
-  await page.addInitScript((opts: { pptxBytes?: number[]; pptxPath?: string }) => {
-    let callbackId = 0
-    const encodeWae1 = (metadata: unknown, payload: Uint8Array) => {
-      const meta = new TextEncoder().encode(JSON.stringify(metadata))
-      const out = new Uint8Array(8 + meta.length + payload.length)
-      out.set([0x57, 0x41, 0x45, 0x31], 0)
-      new DataView(out.buffer).setUint32(4, meta.length, true)
-      out.set(meta, 8)
-      out.set(payload, 8 + meta.length)
-      return out
-    }
-    const pptxPath = opts.pptxPath ?? null
-    const pptxBytes = opts.pptxBytes ?? []
-    const invoke = async (command: string): Promise<unknown> => {
-      switch (command) {
-        case 'plugin:event|listen':
-          return ++callbackId
-        case 'plugin:event|unlisten':
-          return null
-        case 'files_get_home':
-          return { path: '/mock/workspace', grantId: 'home-grant' }
-        case 'files_session_load':
-          return {
-            mainDirectory: { path: '/mock/workspace', grantId: 'ws-grant' },
-            currentDirectory: { path: '/mock/workspace', grantId: 'ws-grant' },
-            recentDirectories: [{ path: '/mock/workspace', grantId: 'ws-grant' }],
-            openFiles: pptxPath ? [{ path: pptxPath, grantId: 'pptx-grant' }] : [],
-            activeFile: pptxPath,
-          }
-        case 'files_stat':
-          return {
-            exists: true,
-            size: pptxBytes.length || 128,
-            modifiedAt: 1_788_825_600_000,
-            createdAt: 1_788_825_600_000,
-            extension: pptxPath ? 'pptx' : 'txt',
-          }
-        case 'documents_prepare_presentation':
-          return encodeWae1(
-            { convertedFromLegacy: false, converter: null, normalizedWmfCount: 0 },
-            Uint8Array.from(pptxBytes),
-          )
-        case 'documents_read_file':
-          return Uint8Array.from(pptxBytes)
-        case 'providers_auth_status':
-          return {}
-        case 'agents_conversations_import_codex':
-          return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
-        case 'files_list':
-        case 'files_search':
-        case 'files_get_recent':
-        case 'agents_list':
-        case 'agents_conversations_list':
-        case 'providers_list':
-        case 'documents_list_fonts':
-        case 'app_take_startup_files':
-        case 'app_take_recovery_notices':
-          return []
-        default:
-          return { success: true }
+  await page.addInitScript(
+    (opts: {
+      pptxBytes?: number[]
+      pptxPath?: string
+      openFiles?: Array<{ path: string; grantId: string }>
+      activeFile?: string
+    }) => {
+      let callbackId = 0
+      const encodeWae1 = (metadata: unknown, payload: Uint8Array) => {
+        const meta = new TextEncoder().encode(JSON.stringify(metadata))
+        const out = new Uint8Array(8 + meta.length + payload.length)
+        out.set([0x57, 0x41, 0x45, 0x31], 0)
+        new DataView(out.buffer).setUint32(4, meta.length, true)
+        out.set(meta, 8)
+        out.set(payload, 8 + meta.length)
+        return out
       }
-    }
-    Object.assign(window, {
-      __TAURI_INTERNALS__: {
-        invoke,
-        transformCallback: () => ++callbackId,
-        unregisterCallback: () => undefined,
-      },
-      __TAURI_EVENT_PLUGIN_INTERNALS__: {
-        unregisterListener: () => undefined,
-      },
-    })
-  }, options)
+      const pptxPath = opts.pptxPath ?? null
+      const pptxBytes = opts.pptxBytes ?? []
+      const openFiles = opts.openFiles ?? (pptxPath ? [{ path: pptxPath, grantId: 'pptx-grant' }] : [])
+      const activeFile = opts.activeFile ?? pptxPath
+      const invoke = async (command: string): Promise<unknown> => {
+        switch (command) {
+          case 'plugin:event|listen':
+            return ++callbackId
+          case 'plugin:event|unlisten':
+            return null
+          case 'files_get_home':
+            return { path: '/mock/workspace', grantId: 'home-grant' }
+          case 'files_session_load':
+            return {
+              mainDirectory: { path: '/mock/workspace', grantId: 'ws-grant' },
+              currentDirectory: { path: '/mock/workspace', grantId: 'ws-grant' },
+              recentDirectories: [{ path: '/mock/workspace', grantId: 'ws-grant' }],
+              openFiles,
+              activeFile,
+            }
+          case 'files_stat':
+            return {
+              exists: true,
+              size: pptxBytes.length || 128,
+              modifiedAt: 1_788_825_600_000,
+              createdAt: 1_788_825_600_000,
+              extension: pptxPath ? 'pptx' : 'txt',
+            }
+          case 'documents_prepare_presentation':
+            return encodeWae1(
+              { convertedFromLegacy: false, converter: null, normalizedWmfCount: 0 },
+              Uint8Array.from(pptxBytes),
+            )
+          case 'documents_read_file':
+            return Uint8Array.from(pptxBytes)
+          case 'files_read_text':
+            return 'Hello forced-colors'
+          case 'providers_auth_status':
+            return {}
+          case 'agents_conversations_import_codex':
+            return { discovered: 0, imported: 0, updated: 0, skipped: 0, failed: 0, messages: 0, failures: [] }
+          case 'files_list':
+          case 'files_search':
+          case 'files_get_recent':
+          case 'agents_list':
+          case 'agents_conversations_list':
+          case 'providers_list':
+          case 'documents_list_fonts':
+          case 'app_take_startup_files':
+          case 'app_take_recovery_notices':
+            return []
+          default:
+            return { success: true }
+        }
+      }
+      Object.assign(window, {
+        __TAURI_INTERNALS__: {
+          invoke,
+          transformCallback: () => ++callbackId,
+          unregisterCallback: () => undefined,
+        },
+        __TAURI_EVENT_PLUGIN_INTERNALS__: {
+          unregisterListener: () => undefined,
+        },
+      })
+    },
+    options,
+  )
 }
 
 test('dark mode destructive text and destructive buttons exceed WCAG AA 4.5:1 contrast', async ({ page }) => {
@@ -193,6 +210,94 @@ test('forced-colors keeps open Radix dropdown menu on Canvas/CanvasText and high
   await expect(trigger).toHaveCSS('color', sys.highlightText)
   await expect(uncheckedOption).toHaveCSS('background-color', sys.highlightBg)
   await expect(uncheckedOption).toHaveCSS('color', sys.highlightText)
+})
+
+test('forced-colors applies HighlightText to descendants of selected, pressed, checked, and active controls', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(45_000))
+  await page.emulateMedia({ forcedColors: 'active' })
+  await installMinimalAppMock(page, {
+    openFiles: [
+      { path: '/mock/workspace/alpha/notes.txt', grantId: 'notes-a-grant' },
+      { path: '/mock/workspace/beta/notes.txt', grantId: 'notes-b-grant' },
+    ],
+    activeFile: '/mock/workspace/alpha/notes.txt',
+  })
+  await page.goto('/')
+
+  const activeTab = page.locator('[data-document-tab-id][role="tab"][aria-selected="true"]').first()
+  await expect(activeTab).toBeVisible({ timeout: 30_000 })
+
+  const disambiguation = activeTab.locator('[data-testid^="document-tab-disambiguation-"]')
+  await expect(disambiguation).toBeVisible()
+  const closeButton = activeTab.locator('button').first()
+  await expect(closeButton).toBeVisible()
+  const closeIcon = closeButton.locator('svg').first()
+  await expect(closeIcon).toBeVisible()
+
+  const sys = await page.evaluate(() => {
+    const probe = document.createElement('div')
+    probe.innerHTML = `
+      <div id="sys-highlight" style="forced-color-adjust: none; background-color: Highlight; color: HighlightText;"></div>
+    `
+    document.body.appendChild(probe)
+    try {
+      const highlightStyle = getComputedStyle(probe.querySelector('#sys-highlight')!)
+      return {
+        highlightBg: highlightStyle.backgroundColor,
+        highlightText: highlightStyle.color,
+      }
+    } finally {
+      probe.remove()
+    }
+  })
+
+  await expect(activeTab).toHaveCSS('background-color', sys.highlightBg)
+  await expect(activeTab).toHaveCSS('color', sys.highlightText)
+  await expect(disambiguation).toHaveCSS('color', sys.highlightText)
+  await expect(closeButton).toHaveCSS('color', sys.highlightText)
+  await expect(closeIcon).toHaveCSS('color', sys.highlightText)
+
+  const probeColors = await page.evaluate(() => {
+    const host = document.createElement('div')
+    host.innerHTML = `
+      <div id="p-selected" role="tab" aria-selected="true">
+        <span id="p-selected-muted" class="text-muted-foreground/80">Muted</span>
+        <button id="p-selected-fg" class="text-foreground">Close</button>
+      </div>
+      <button id="p-pressed" aria-pressed="true">
+        <span id="p-pressed-muted" class="text-muted-foreground">Pressed</span>
+      </button>
+      <div id="p-checked" role="checkbox" aria-checked="true">
+        <span id="p-checked-fg" class="text-foreground">Checked</span>
+      </div>
+      <button id="p-active" data-active="true">
+        <span id="p-active-muted" class="text-muted-foreground">Active</span>
+      </button>
+      <button id="p-toggle" class="notepad-settings-toggle is-checked">
+        <span id="p-toggle-fg" class="text-foreground">On</span>
+      </button>
+    `
+    document.body.appendChild(host)
+    try {
+      return {
+        selectedMuted: getComputedStyle(host.querySelector('#p-selected-muted')!).color,
+        selectedFg: getComputedStyle(host.querySelector('#p-selected-fg')!).color,
+        pressedMuted: getComputedStyle(host.querySelector('#p-pressed-muted')!).color,
+        checkedFg: getComputedStyle(host.querySelector('#p-checked-fg')!).color,
+        activeMuted: getComputedStyle(host.querySelector('#p-active-muted')!).color,
+        toggleFg: getComputedStyle(host.querySelector('#p-toggle-fg')!).color,
+      }
+    } finally {
+      host.remove()
+    }
+  })
+
+  expect(probeColors.selectedMuted).toBe(sys.highlightText)
+  expect(probeColors.selectedFg).toBe(sys.highlightText)
+  expect(probeColors.pressedMuted).toBe(sys.highlightText)
+  expect(probeColors.checkedFg).toBe(sys.highlightText)
+  expect(probeColors.activeMuted).toBe(sys.highlightText)
+  expect(probeColors.toggleFg).toBe(sys.highlightText)
 })
 
 test('prefers-reduced-motion disables Tailwind infinite animations, notepad caret blink, and presentation exit animation', async ({ page }) => {
