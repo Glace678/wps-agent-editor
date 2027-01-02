@@ -86,7 +86,7 @@ impl DiskSnapshotStore {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if is_reparse_point(&meta) || !meta.is_file() {
+            if is_reparse_point(&path, &meta) || !meta.is_file() {
                 continue;
             }
             let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -220,7 +220,7 @@ impl DiskSnapshotStore {
                 return None;
             }
         };
-        if is_reparse_point(&meta) || !meta.is_file() {
+        if is_reparse_point(&snapshot_path, &meta) || !meta.is_file() {
             self.forget_entry(&file_name);
             return None;
         }

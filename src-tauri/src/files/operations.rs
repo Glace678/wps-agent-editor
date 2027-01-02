@@ -160,7 +160,7 @@ pub fn list_directory(
         let Ok(metadata) = std::fs::symlink_metadata(&entry_path) else {
             continue;
         };
-        if is_reparse_point(&metadata) {
+        if is_reparse_point(&entry_path, &metadata) {
             continue;
         }
         if !metadata.is_dir() && !is_supported(&entry_path) {
@@ -296,7 +296,7 @@ pub fn search_files_cancellable(
             let Ok(metadata) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
-            if is_reparse_point(&metadata) {
+            if is_reparse_point(&path, &metadata) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();

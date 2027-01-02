@@ -65,23 +65,9 @@ pub(crate) fn write_atomic_from_reader<R: Read>(
     })
 }
 
-fn is_symlink_or_reparse(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        metadata.file_type().is_symlink()
-            || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
-}
-
 fn ensure_destination_not_symlink(path: &Path) -> AppResult<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if is_symlink_or_reparse(&metadata) => Err(app_error(
+        Ok(metadata) if super::is_reparse_point(path, &metadata) => Err(app_error(
             codes::ACCESS_DENIED,
             format!(
                 "Refusing to write through symbolic link destination {}",
