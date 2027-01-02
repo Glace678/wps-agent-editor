@@ -629,7 +629,7 @@ impl ProviderStore {
             let has_stored_key = self.credential_index.read().providers.contains(id)
                 || self.api_key_cache.read().contains_key(id);
             if has_stored_key {
-                self.remove_api_key(id).await?;
+                self.remove_api_key_locked(id, &provider_guard).await?;
             }
             crate::agents::provider::invalidate_unsupported_features_for_provider(id);
         }
@@ -3485,5 +3485,114 @@ mod tests {
         assert!(backup.exists());
         assert_eq!(std::fs::read(&backup).unwrap(), custom_raw);
         assert!(recorded[0].message.contains("preserved unchanged"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn custom_delete_secondary_cleanup_does_not_deadlock_when_cache_refills() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(MemoryCredentialBackend::new());
+        let store = Arc::new(
+            ProviderStore::new_with_credentials(
+                temp.path().to_path_buf(),
+                Arc::clone(&backend) as Arc<dyn CredentialBackend>,
+            )
+            .unwrap(),
+        );
+
+        let saved = store
+            .custom_save(sample_custom_provider("custom-delete-reentrant"))
+            .await
+            .unwrap();
+        store
+            .set_api_key(&saved.id, "placeholder-initial-key")
+            .await
+            .unwrap();
+
+        let (first_delete_tx, first_delete_rx) = tokio::sync::oneshot::channel();
+        let first_delete_tx = std::sync::Mutex::new(Some(first_delete_tx));
+        let expected_id = saved.id.clone();
+        backend.set_delete_hook(move |provider_id| {
+            if provider_id == expected_id {
+                if let Some(tx) = first_delete_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        });
+
+        // Hold custom_write_lock so custom_delete pauses after its initial
+        // remove_api_key_locked call while still holding provider_guard.
+        let custom_write_guard = store.custom_write_lock.lock().await;
+
+        let store_del = Arc::clone(&store);
+        let del_id = saved.id.clone();
+        let del_task = tokio::spawn(async move { store_del.custom_delete(&del_id).await });
+
+        tokio::time::timeout(Duration::from_secs(2), first_delete_rx)
+            .await
+            .expect("first delete_credential should run")
+            .unwrap();
+        backend.clear_delete_hook();
+
+        // Wait until the first remove_api_key_locked has finished clearing the
+        // index and cache, so custom_delete is suspended on custom_write_lock.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while store.credential_index.read().providers.contains(&saved.id)
+                || store.api_key_cache.read().contains_key(&saved.id)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial cleanup should clear index and cache");
+
+        // Simulate a concurrent api_key read refilling api_key_cache via
+        // reconcile_loaded before custom_delete reaches its secondary cleanup.
+        backend
+            .set_password(&saved.id, "placeholder-refilled-key")
+            .unwrap();
+        let loaded = tokio::time::timeout(Duration::from_secs(2), store.api_key(&saved.id))
+            .await
+            .expect("concurrent api_key read should not block on provider_lock")
+            .unwrap();
+        assert_eq!(loaded, "placeholder-refilled-key");
+        assert!(store.api_key_cache.read().contains_key(&saved.id));
+
+        // Release custom_write_lock so custom_delete persists the removal and
+        // enters the secondary cleanup branch while still holding provider_guard.
+        drop(custom_write_guard);
+
+        let deleted = tokio::time::timeout(Duration::from_secs(2), del_task)
+            .await
+            .expect("custom_delete secondary cleanup must not deadlock")
+            .unwrap()
+            .unwrap();
+        assert!(deleted);
+
+        assert!(store.custom_get(&saved.id).is_none());
+        assert!(!store.credential_index.read().providers.contains(&saved.id));
+        assert!(!store.api_key_cache.read().contains_key(&saved.id));
+        assert!(matches!(
+            backend.get_password(&saved.id),
+            Err(keyring::Error::NoEntry)
+        ));
+
+        // Subsequent set_api_key and remove_api_key for the same provider ID must not block.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            store.set_api_key(&saved.id, "placeholder-followup-key"),
+        )
+        .await
+        .expect("subsequent set_api_key should not block")
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), store.remove_api_key(&saved.id))
+            .await
+            .expect("subsequent remove_api_key should not block")
+            .unwrap();
+        assert!(!store.credential_index.read().providers.contains(&saved.id));
+        assert!(!store.api_key_cache.read().contains_key(&saved.id));
+        assert!(matches!(
+            backend.get_password(&saved.id),
+            Err(keyring::Error::NoEntry)
+        ));
     }
 }
