@@ -59,6 +59,87 @@ export interface PdfBodyDraftGuardEntry {
   redactionRects?: readonly PdfNormalizedRect[]
 }
 
+export interface PdfBatchMutationGate {
+  /** Enter an active Agent batch transaction. Returns an idempotent release function. */
+  enterBatch: () => () => void
+  /** Release all active batches (e.g. on document reset, worker restart, or unmount). */
+  reset: () => void
+  /** Whether an Agent batch transaction is currently active. */
+  isBatchActive: () => boolean
+  /**
+   * Schedule a user-initiated Worker mutation onto `mutationQueueRef`.
+   * While an Agent batch transaction is open, defers chaining onto `mutationQueueRef`
+   * until all active batches have exited (preserving FIFO order).
+   */
+  enqueueUserMutation: (
+    mutationQueueRef: MutableRefObject<Promise<void>>,
+    run: () => Promise<void>,
+    onError?: (cause: unknown) => void,
+  ) => Promise<void>
+}
+
+export function createPdfBatchMutationGate(): PdfBatchMutationGate {
+  let activeDepth = 0
+  let pendingUserTasks: Array<() => void> = []
+
+  const flushPendingUserTasks = (): void => {
+    if (activeDepth > 0 || pendingUserTasks.length === 0) return
+    const tasks = pendingUserTasks
+    pendingUserTasks = []
+    for (const schedule of tasks) {
+      schedule()
+    }
+  }
+
+  const enterBatch = (): (() => void) => {
+    activeDepth += 1
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      if (activeDepth > 0) activeDepth -= 1
+      flushPendingUserTasks()
+    }
+  }
+
+  const reset = (): void => {
+    activeDepth = 0
+    flushPendingUserTasks()
+  }
+
+  const enqueueUserMutation = (
+    mutationQueueRef: MutableRefObject<Promise<void>>,
+    run: () => Promise<void>,
+    onError?: (cause: unknown) => void,
+  ): Promise<void> => {
+    const chainOntoQueue = (): Promise<void> => {
+      const next = mutationQueueRef.current.then(run, run)
+      const guarded = next.catch((cause) => {
+        onError?.(cause)
+      })
+      mutationQueueRef.current = guarded
+      return guarded
+    }
+
+    if (activeDepth === 0) {
+      return chainOntoQueue()
+    }
+
+    return new Promise<void>((resolve) => {
+      pendingUserTasks.push(() => {
+        void chainOntoQueue().finally(resolve)
+      })
+    })
+  }
+
+  return {
+    enterBatch,
+    reset,
+    isBatchActive: () => activeDepth > 0,
+    enqueueUserMutation,
+  }
+}
+
 export interface UsePdfBridgeAdapterOptions {
   filePath: string
   pages: PdfPageInfo[]
@@ -73,6 +154,7 @@ export interface UsePdfBridgeAdapterOptions {
   editEpochRef: MutableRefObject<number>
   queuedEditsRef: MutableRefObject<number>
   mutationQueueRef: MutableRefObject<Promise<void>>
+  batchMutationGate?: PdfBatchMutationGate
   bodyEditedPagesRef: MutableRefObject<Set<number>>
   forcedRerenderRef: MutableRefObject<Set<number>>
   textLayersRef: MutableRefObject<Map<number, PdfTextLayer>>
@@ -789,6 +871,8 @@ export function createPdfBridgeAdapter(
   getOptions: () => UsePdfBridgeAdapterOptions,
   cachedExtractRef: MutableRefObject<PdfCachedExtractEntry | null> = { current: null },
 ): PdfDocumentBridgeAdapter {
+  const activeBatchReleases: Array<() => void> = []
+
   const refreshPage = (client: MuPdfWorkerClient, pageIndex: number) => {
     const {
       bodyEditedPagesRef,
@@ -912,23 +996,46 @@ export function createPdfBridgeAdapter(
       const ctx = getOptions()
       const client = ctx.clientRef.current
       if (!client || typeof client.beginBatch !== 'function') return
-      await enqueueAgentMutation(ctx, client, async () => {
-        await client.beginBatch()
-        return { success: true, changed: false }
-      })
+      const release = ctx.batchMutationGate?.enterBatch()
+      let entered = false
+      try {
+        const res = await enqueueAgentMutation(ctx, client, async () => {
+          await client.beginBatch()
+          entered = true
+          return { success: true, changed: false }
+        })
+        if (!entered || !res.success) {
+          release?.()
+          return
+        }
+        if (release) {
+          activeBatchReleases.push(release)
+        }
+      } catch (cause) {
+        release?.()
+        throw cause
+      }
     },
 
     async endBatch(): Promise<void> {
       const ctx = getOptions()
       const client = ctx.clientRef.current
-      if (!client || typeof client.endBatch !== 'function') return
-      await enqueueAgentMutation(ctx, client, async (applyResult) => {
-        const result = await client.endBatch()
-        if (ctx.clientRef.current === client) {
-          applyResult(result)
-        }
-        return { success: true, changed: false }
-      })
+      const release = activeBatchReleases.pop()
+      if (!client || typeof client.endBatch !== 'function') {
+        release?.()
+        return
+      }
+      try {
+        await enqueueAgentMutation(ctx, client, async (applyResult) => {
+          const result = await client.endBatch()
+          if (ctx.clientRef.current === client) {
+            applyResult(result)
+          }
+          return { success: true, changed: false }
+        })
+      } finally {
+        release?.()
+      }
     },
 
     async undoSteps(count: number, mutatedBodyPages: number[] = []): Promise<boolean> {
@@ -2200,6 +2307,7 @@ export function usePdfBridgeAdapter(options: UsePdfBridgeAdapterOptions): void {
     documentBridge.setPdfAdapter(adapter, currentPath)
 
     return () => {
+      latestRef.current.batchMutationGate?.reset()
       unregisterCache()
       cachedExtractRef.current = null
       documentBridge.setPdfAdapter(null, currentPath)
