@@ -1073,13 +1073,18 @@ export function PdfViewer({
 
   const applyMutationResult = useCallback((result: PdfMutationResult) => {
     if (result.pages) {
+      const previousPageCount = pagesRef.current.length
       pagesRef.current = result.pages
       setPages(result.pages)
       if (result.pages.length > 0 && currentPageRef.current > result.pages.length) {
         currentPageRef.current = result.pages.length
         setCurrentPage(result.pages.length)
       }
-      setSelectedOrganizerPages((prev) => prev.filter((index) => index >= 0 && index < result.pages!.length))
+      if (result.pages.length !== previousPageCount) {
+        setSelectedOrganizerPages([])
+      } else {
+        setSelectedOrganizerPages((prev) => prev.filter((index) => index >= 0 && index < result.pages!.length))
+      }
     }
     installAnnotations(result.annotations)
     canUndoEditRef.current = result.canUndo
@@ -3635,7 +3640,7 @@ export function PdfViewer({
   const runExport = useCallback((format: PdfExportFormat, pageIndices?: number[]) => {
     const targets = pageIndices && pageIndices.length > 0
       ? pageIndices
-      : selectedOrganizerPages.length > 0
+      : organizerOpen && sidebarTab === 'thumbnails' && selectedOrganizerPages.length > 0
         ? selectedOrganizerPages
         : pagesRef.current.length > 0
           ? [Math.min(Math.max(currentPageRef.current - 1, 0), pagesRef.current.length - 1)]
@@ -3645,7 +3650,7 @@ export function PdfViewer({
       if (cause instanceof MuPdfClientError && ['export-cancelled', 'save-cancelled', 'save-unavailable', 'stale-document'].includes(cause.code)) return
       console.warn('[PdfViewer] Export did not complete:', cause)
     })
-  }, [exportDocument, selectedOrganizerPages])
+  }, [exportDocument, organizerOpen, selectedOrganizerPages, sidebarTab])
 
   // Dedicated PDF print pipeline: flush active inline drafts, render all pages
   // sequentially at print DPI with active rotation and baked WAE annotations,
@@ -3973,6 +3978,7 @@ export function PdfViewer({
           onToggleOrganizer={() => {
             if (organizerOpen && sidebarTab === 'thumbnails') {
               setOrganizerOpen(false)
+              setSelectedOrganizerPages([])
             } else {
               setSidebarTab('thumbnails')
               setOrganizerOpen(true)
@@ -3985,6 +3991,7 @@ export function PdfViewer({
               setSidebarTab('outline')
               setOrganizerOpen(true)
             }
+            setSelectedOrganizerPages([])
           }}
           onToggleAnnotations={() => setAnnotationsOpen((value) => !value)}
           onToggleEditMode={() => {
@@ -4133,7 +4140,10 @@ export function PdfViewer({
                     ? 'bg-black/[0.08] text-foreground dark:bg-white/[0.12]'
                     : 'text-muted-foreground hover:bg-black/[0.04] hover:text-foreground dark:hover:bg-white/[0.06]',
                 )}
-                onClick={() => setSidebarTab('outline')}
+                onClick={() => {
+                  setSidebarTab('outline')
+                  setSelectedOrganizerPages([])
+                }}
               >
                 {t('pdfViewer.sidebarOutlineTab')}
               </button>

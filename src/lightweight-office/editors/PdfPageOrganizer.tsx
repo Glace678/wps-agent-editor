@@ -181,6 +181,12 @@ export function PdfPageOrganizer({
     setFocusedIndex((prev) => Math.min(Math.max(prev, 0), pages.length - 1))
   }, [pages.length])
 
+  useEffect(() => {
+    if (selectedPages.length === 0) {
+      selectionAnchorRef.current = null
+    }
+  }, [selectedPages.length])
+
   const cancelScheduledFlush = useCallback(() => {
     const pending = flushPendingRef.current
     if (!pending) return
