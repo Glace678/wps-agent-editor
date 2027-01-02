@@ -688,6 +688,402 @@ async function runTests() {
       })
       console.log('PASS  CollaborationChat derives neutral/warmed/partial/high cache badge tones')
     }
+
+    // Test 6: CollaborationChat resets measuredHeightsRef on truncation / run switch via head fingerprint
+    {
+      const collaborationChatPath = '../src/components/agent/CollaborationChat'
+      const {
+        CollaborationChat,
+        computeTranscriptHeadFingerprint,
+      } = await import(collaborationChatPath)
+      const { createCollaborationTranscriptBuilder } = await import('../src/lib/collaboration-transcript')
+
+      const makeSpeechEvents = (
+        runId: string,
+        count: number,
+        startIdx = 0,
+        includeRunStart = true,
+        truncatedCount?: number,
+      ) => {
+        const list: Array<{
+          runId: string
+          windowLabel: string
+          type: 'run-start' | 'events-truncated' | 'agent-message'
+          timestamp: number
+          agentId?: string
+          agentName?: string
+          content: string
+        }> = []
+        if (includeRunStart) {
+          list.push({
+            runId,
+            windowLabel: 'main',
+            type: 'run-start',
+            timestamp: 1000,
+            content: `Task for ${runId}`,
+          })
+        }
+        if (truncatedCount !== undefined) {
+          list.push({
+            runId,
+            windowLabel: 'main',
+            type: 'events-truncated',
+            timestamp: 1000,
+            content: String(truncatedCount),
+          })
+        }
+        for (let i = 0; i < count; i += 1) {
+          const seq = startIdx + i
+          list.push({
+            runId,
+            windowLabel: 'main',
+            type: 'agent-message',
+            timestamp: 2000 + seq,
+            agentId: seq % 2 === 0 ? 'a1' : 'a2',
+            agentName: seq % 2 === 0 ? 'Agent 1' : 'Agent 2',
+            content: `Message ${seq}`,
+          })
+        }
+        return list
+      }
+
+      const builder = createCollaborationTranscriptBuilder()
+      assert.equal(computeTranscriptHeadFingerprint([], []), undefined)
+
+      const run1Events = makeSpeechEvents('run-1', 30)
+      const run1Items = builder.update(run1Events, [], 'directed')
+      const fpInitial = computeTranscriptHeadFingerprint(run1Items, run1Events)
+      assert.ok(fpInitial, 'non-empty transcript must produce a head fingerprint')
+
+      const run1Appended = [
+        ...run1Events,
+        {
+          runId: 'run-1',
+          windowLabel: 'main',
+          type: 'agent-message' as const,
+          timestamp: 9999,
+          agentId: 'a1',
+          agentName: 'Agent 1',
+          content: 'Tail append',
+        },
+      ]
+      const run1AppendedItems = builder.update(run1Appended, [], 'directed')
+      assert.equal(
+        computeTranscriptHeadFingerprint(run1AppendedItems, run1Appended),
+        fpInitial,
+        'normal tail append must keep head fingerprint unchanged',
+      )
+
+      const run1Truncated = makeSpeechEvents('run-1', 30, 5, true, 5)
+      const run1TruncatedItems = builder.update(run1Truncated, [], 'directed')
+      assert.equal(run1TruncatedItems[0]?.key, 'item-0', 'truncated rebuild still starts at item-0')
+      const fpTruncated5 = computeTranscriptHeadFingerprint(run1TruncatedItems, run1Truncated)
+      assert.notEqual(
+        fpTruncated5,
+        fpInitial,
+        'truncation rebuild with preserved run-start must change head fingerprint even when items[0].key stays item-0',
+      )
+
+      const run1TruncatedAgain = makeSpeechEvents('run-1', 30, 6, true, 6)
+      const run1TruncatedAgainItems = builder.update(run1TruncatedAgain, [], 'directed')
+      assert.notEqual(
+        computeTranscriptHeadFingerprint(run1TruncatedAgainItems, run1TruncatedAgain),
+        fpTruncated5,
+        'subsequent truncation increment must change head fingerprint',
+      )
+
+      const run2Events = makeSpeechEvents('run-2', 30)
+      const run2Items = builder.update(run2Events, [], 'directed')
+      assert.equal(run2Items[0]?.key, 'item-0', 'new run rebuild still starts at item-0')
+      assert.notEqual(
+        computeTranscriptHeadFingerprint(run2Items, run2Events),
+        fpInitial,
+        'switching to a new run must change head fingerprint even when items[0].key stays item-0',
+      )
+
+      // Component-level check: verify measuredHeightsRef is reused on tail append
+      // and cleared when a truncation/new-run rebuild reuses key "item-0".
+      const origGetBoundingClientRect = jsdomWindow.HTMLElement.prototype.getBoundingClientRect
+      let mockRowHeight = 200
+      jsdomWindow.HTMLElement.prototype.getBoundingClientRect = function patchedRect() {
+        const isRow = typeof this.getAttribute === 'function' && this.hasAttribute('data-transcript-row-key')
+        const h = isRow ? mockRowHeight : 0
+        return {
+          x: 0,
+          y: 0,
+          width: 300,
+          height: h,
+          top: 0,
+          right: 300,
+          bottom: h,
+          left: 0,
+          toJSON: () => ({}),
+        } as DOMRect
+      }
+
+      const root = createRoot(container)
+      try {
+        // Render Run 1 with 30 items and mockRowHeight = 200 so measuredHeightsRef stores 200px rows.
+        await act(async () => {
+          root.render(
+            React.createElement(CollaborationChat, {
+              events: run1Events,
+              agents: [],
+              providers: [],
+              mode: 'directed',
+              isRunning: true,
+              isStopping: false,
+              onStop: () => {},
+              onClose: () => {},
+            }),
+          )
+        })
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        })
+
+        // Switch mock height to 0 so subsequent renders only reflect previously cached heights vs estimates.
+        mockRowHeight = 0
+        await act(async () => {
+          root.render(
+            React.createElement(CollaborationChat, {
+              events: run1Appended,
+              agents: [],
+              providers: [],
+              mode: 'directed',
+              isRunning: true,
+              isStopping: false,
+              onStop: () => {},
+              onClose: () => {},
+            }),
+          )
+        })
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        })
+
+        const spacerAfterAppend = container.querySelector('[data-testid="collaboration-window-top-spacer"]') as HTMLElement | null
+        assert.ok(spacerAfterAppend, 'windowed transcript must render top spacer after tail append')
+        const topHeightAfterAppend = Number.parseFloat(spacerAfterAppend.style.height || '0')
+        assert.ok(
+          topHeightAfterAppend > 1500,
+          `tail append must preserve 200px measured heights (got topSpacer=${topHeightAfterAppend})`,
+        )
+
+        // Now trigger a truncated rebuild whose first item key is still "item-0".
+        await act(async () => {
+          root.render(
+            React.createElement(CollaborationChat, {
+              events: run1Truncated,
+              agents: [],
+              providers: [],
+              mode: 'directed',
+              isRunning: true,
+              isStopping: false,
+              onStop: () => {},
+              onClose: () => {},
+            }),
+          )
+        })
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        })
+
+        const spacerAfterTruncate = container.querySelector('[data-testid="collaboration-window-top-spacer"]') as HTMLElement | null
+        assert.ok(spacerAfterTruncate, 'windowed transcript must render top spacer after truncation rebuild')
+        const topHeightAfterTruncate = Number.parseFloat(spacerAfterTruncate.style.height || '0')
+        assert.ok(
+          topHeightAfterTruncate < topHeightAfterAppend - 400,
+          `truncation rebuild must evict stale 200px heights (before=${topHeightAfterAppend}, after=${topHeightAfterTruncate})`,
+        )
+
+        // Clearing events to [] must also clear measuredHeightsRef so the next session starts clean.
+        mockRowHeight = 200
+        await act(async () => {
+          root.render(
+            React.createElement(CollaborationChat, {
+              events: run2Events,
+              agents: [],
+              providers: [],
+              mode: 'directed',
+              isRunning: true,
+              isStopping: false,
+              onStop: () => {},
+              onClose: () => {},
+            }),
+          )
+        })
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        })
+        await act(async () => {
+          root.render(
+            React.createElement(CollaborationChat, {
+              events: [],
+              agents: [],
+              providers: [],
+              mode: 'directed',
+              isRunning: false,
+              isStopping: false,
+              onStop: () => {},
+              onClose: () => {},
+            }),
+          )
+        })
+        mockRowHeight = 0
+        await act(async () => {
+          root.render(
+            React.createElement(CollaborationChat, {
+              events: run2Events,
+              agents: [],
+              providers: [],
+              mode: 'directed',
+              isRunning: true,
+              isStopping: false,
+              onStop: () => {},
+              onClose: () => {},
+            }),
+          )
+        })
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        })
+        const spacerAfterEmptyReset = container.querySelector('[data-testid="collaboration-window-top-spacer"]') as HTMLElement | null
+        assert.ok(spacerAfterEmptyReset, 'windowed transcript must render top spacer after empty reset')
+        const topHeightAfterEmptyReset = Number.parseFloat(spacerAfterEmptyReset.style.height || '0')
+        assert.ok(
+          topHeightAfterEmptyReset < topHeightAfterAppend - 400,
+          `clearing events to [] must evict measuredHeightsRef (before=${topHeightAfterAppend}, after=${topHeightAfterEmptyReset})`,
+        )
+      } finally {
+        jsdomWindow.HTMLElement.prototype.getBoundingClientRect = origGetBoundingClientRect
+        await act(async () => {
+          root.unmount()
+        })
+      }
+      console.log('PASS  CollaborationChat evicts measuredHeightsRef on truncation/run switch while preserving cache on tail append')
+    }
+
+    // Test 7: CollaborationChat falls back to store activeRunId on first frame in collaboration mode only
+    {
+      const collaborationChatPath = '../src/components/agent/CollaborationChat'
+      const {
+        CollaborationChat,
+        resolveActiveCollaborationRunId,
+      } = await import(collaborationChatPath)
+      const { useAgentStore } = await import('../src/stores/agent.store')
+
+      assert.equal(
+        resolveActiveCollaborationRunId([], 'collab-1', 'collaboration', true),
+        'collab-1',
+        'must fall back to store activeRunId when events are empty during collaboration run',
+      )
+      assert.equal(
+        resolveActiveCollaborationRunId([], 'single-1', 'single', true),
+        undefined,
+        'must not fall back to single-agent activeRunId',
+      )
+      assert.equal(
+        resolveActiveCollaborationRunId([], 'collab-1', 'collaboration', false),
+        undefined,
+        'must not fall back to store activeRunId when not running',
+      )
+      assert.equal(
+        resolveActiveCollaborationRunId(
+          [{ runId: 'collab-from-events', windowLabel: 'main', type: 'run-start', timestamp: 1, content: 'go' }],
+          'collab-store',
+          'collaboration',
+          true,
+        ),
+        'collab-from-events',
+        'must prefer latest runId from events over store activeRunId',
+      )
+
+      const root = createRoot(container)
+      const makeProposal = (operationId: string, runId: string) => ({
+        operationId,
+        runId,
+        agentId: 'a1',
+        agentName: 'Agent 1',
+        action: 'replaceText' as const,
+        policy: 'confirm' as const,
+        status: 'pending' as const,
+        preview: {
+          canApply: true,
+          action: 'replaceText' as const,
+          filePath: 'report.docx',
+          engine: 'superdoc' as const,
+          baseRevision: 1,
+          locationLabel: 'Section 1',
+          summary: 'Update heading',
+          hunks: [],
+          warnings: [],
+        },
+        createdAt: 1,
+        updatedAt: 1,
+      })
+
+      try {
+        await act(async () => {
+          useAgentStore.getState().setActiveRunId('collab-first-frame', 'collaboration')
+          useAgentStore.setState({
+            documentProposals: [makeProposal('op-collab-1', 'collab-first-frame')],
+          })
+          root.render(
+            React.createElement(CollaborationChat, {
+              events: [],
+              agents: [],
+              providers: [],
+              mode: 'directed',
+              isRunning: true,
+              isStopping: false,
+              onStop: () => {},
+              onClose: () => {},
+            }),
+          )
+        })
+
+        const collabCard = container.querySelector('[data-testid="document-proposal-card"]')
+        assert.ok(
+          collabCard,
+          'CollaborationChat must render pending proposal on first frame via store activeRunId fallback',
+        )
+
+        // Single-agent activeRunId must not leak into CollaborationChat.
+        await act(async () => {
+          useAgentStore.getState().setActiveRunId('single-run-1', 'single')
+          useAgentStore.setState({
+            documentProposals: [makeProposal('op-single-1', 'single-run-1')],
+          })
+          root.render(
+            React.createElement(CollaborationChat, {
+              events: [],
+              agents: [],
+              providers: [],
+              mode: 'directed',
+              isRunning: true,
+              isStopping: false,
+              onStop: () => {},
+              onClose: () => {},
+            }),
+          )
+        })
+
+        const leakedCard = container.querySelector('[data-testid="document-proposal-card"]')
+        assert.equal(
+          leakedCard,
+          null,
+          'CollaborationChat must not render proposals belonging to a single-agent activeRunId',
+        )
+      } finally {
+        await act(async () => {
+          useAgentStore.getState().setActiveRunId(null)
+          useAgentStore.setState({ documentProposals: [] })
+          root.unmount()
+        })
+      }
+      console.log('PASS  CollaborationChat falls back to collaboration store activeRunId on first frame without leaking single-agent runs')
+    }
   } finally {
     providersApi.list = origProvidersList
     providersApi.get = origProvidersGet
