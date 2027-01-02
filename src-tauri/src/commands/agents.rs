@@ -305,6 +305,7 @@ mod tests {
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 }],
             })
             .unwrap();
@@ -371,6 +372,7 @@ mod tests {
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 }],
             })
             .unwrap();
@@ -387,6 +389,7 @@ mod tests {
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 }],
             })
             .unwrap();
@@ -425,6 +428,7 @@ mod tests {
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 }],
             })
             .unwrap();

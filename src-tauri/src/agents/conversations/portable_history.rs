@@ -377,6 +377,7 @@ fn response_item_message(payload: &Value) -> Option<ConversationMessage> {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             })
         }
         "agent_message" => {
@@ -390,6 +391,7 @@ fn response_item_message(payload: &Value) -> Option<ConversationMessage> {
                 cache_usage: None,
                 provider_id: None,
                 model: None,
+                incomplete: None,
             })
         }
         _ => None,
@@ -412,6 +414,7 @@ fn event_message(payload: &Value) -> Option<ConversationMessage> {
         cache_usage: None,
         provider_id: None,
         model: None,
+        incomplete: None,
     })
 }
 

@@ -70,6 +70,15 @@ pub struct ConversationToolCall {
     pub action: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export))]
+#[serde(rename_all = "lowercase")]
+pub enum ConversationMessageIncomplete {
+    Error,
+    Cancelled,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export))]
@@ -95,6 +104,9 @@ pub struct ConversationMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub incomplete: Option<ConversationMessageIncomplete>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -1276,6 +1288,7 @@ mod concurrency_tests {
                         cache_usage: None,
                         provider_id: None,
                         model: None,
+                        incomplete: None,
                     }],
                 })
                 .unwrap();
@@ -1339,6 +1352,7 @@ mod concurrency_tests {
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 }],
             })
             .unwrap();
@@ -1394,6 +1408,7 @@ mod concurrency_tests {
             cache_usage: None,
             provider_id: None,
             model: None,
+            incomplete: None,
         });
 
         let import_store = store.clone();
@@ -1455,6 +1470,7 @@ mod concurrency_tests {
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 },
                 ConversationMessage {
                     role: ChatRole::Assistant,
@@ -1468,6 +1484,7 @@ mod concurrency_tests {
                     cache_usage: None,
                     provider_id: None,
                     model: None,
+                    incomplete: None,
                 },
             ],
         };

@@ -589,7 +589,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       if (reuseResult.removedCount > 0 || overrideChanged) {
         replaceAgentMessages(activeAgentId, history)
       }
-      initialPersist = overrideChanged
+      initialPersist = (overrideChanged || reuseResult.removedCount > 0)
         ? persistConversation(conversationId, history).catch((persistError) => {
           console.error('[AgentSidebar] Failed to persist updated retry turn:', persistError)
         })

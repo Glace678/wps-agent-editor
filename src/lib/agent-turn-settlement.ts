@@ -322,6 +322,9 @@ export function persistedMessages(messages: ChatMessage[]): ConversationMessage[
     if (message.model !== undefined) {
       persisted.model = message.model
     }
+    if (message.incomplete !== undefined) {
+      persisted.incomplete = message.incomplete
+    }
     return [persisted]
   })
 }
