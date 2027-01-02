@@ -625,6 +625,108 @@ function testCompressedInlineImageOverlapGuard(): void {
   }
 }
 
+// 11. 16-layer binary Form XObject DAG (F0 -> F1 x2 -> ... -> F15 x2) aborts rapidly under scan budget
+function testFormXObjectDagBudgetAbort(): void {
+  const pdfBytes = withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const imLeaf = own(addSolidImage(doc, 120))
+
+    let childForm = own(makeFormXObject(
+      doc,
+      { ImLeaf: imLeaf },
+      [0, 0, 300, 400],
+      'q 100 0 0 80 50 180 cm /ImLeaf Do Q',
+    ))
+
+    for (let level = 14; level >= 0; level -= 1) {
+      childForm = own(makeFormXObject(
+        doc,
+        { Child: childForm },
+        [0, 0, 300, 400],
+        '/Child Do\n/Child Do',
+      ))
+    }
+
+    const res = own(doc.newDictionary())
+    const xobjs = own(doc.newDictionary())
+    xobjs.put('F0', childForm)
+    res.put('XObject', xobjs)
+    doc.insertPage(-1, own(doc.addPage([0, 0, 300, 400], 0, res, '/F0 Do')))
+    return saveDocBytes(doc)
+  })
+
+  const state = createState(pdfBytes)
+  try {
+    const targetRect: PdfNormalizedRect = { x: 50 / 300, y: 140 / 400, width: 100 / 300, height: 80 / 400 }
+    const startMs = performance.now()
+    let caughtCode: string | null = null
+    try {
+      withOperation(state, 'delete-form-dag', () => {
+        deletePageImage(state, 0, targetRect)
+      })
+    } catch (err) {
+      if (err instanceof PdfWorkerError) {
+        caughtCode = err.code
+      } else {
+        throw err
+      }
+    }
+    const elapsedMs = performance.now() - startMs
+    assert.equal(caughtCode, 'image-not-isolatable', 'form-dag: 16-layer binary DAG must throw image-not-isolatable')
+    assert.ok(elapsedMs < 2000, `form-dag: scan budget abort must complete quickly, took ${elapsedMs.toFixed(1)}ms`)
+  } finally {
+    destroyState(state)
+  }
+}
+
+// 12. Excessive /Contents stream array (> MAX_PAGE_CONTENT_STREAMS) aborts rapidly under scan budget
+function testExcessivePageContentStreamsBudgetAbort(): void {
+  const pdfBytes = withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const im1 = own(addSolidImage(doc, 140))
+    const res = own(doc.newDictionary())
+    const xobjs = own(doc.newDictionary())
+    xobjs.put('Im1', im1)
+    res.put('XObject', xobjs)
+
+    const pageObj = own(doc.addPage([0, 0, 300, 400], 0, res, ''))
+    const contentsArr = own(doc.newArray())
+    contentsArr.push(own(doc.addStream('q 100 0 0 80 50 180 cm /Im1 Do Q', {})))
+    for (let i = 1; i < 260; i += 1) {
+      contentsArr.push(own(doc.addStream('q Q', {})))
+    }
+    pageObj.put('Contents', contentsArr)
+    doc.insertPage(-1, pageObj)
+    return saveDocBytes(doc)
+  })
+
+  const state = createState(pdfBytes)
+  try {
+    const before = getPageImageRects(state, 0)
+    assert.equal(before.length, 1, 'excessive-contents: expected 1 image before deletion')
+
+    const startMs = performance.now()
+    let caughtCode: string | null = null
+    try {
+      withOperation(state, 'delete-excessive-contents', () => {
+        deletePageImage(state, 0, before[0])
+      })
+    } catch (err) {
+      if (err instanceof PdfWorkerError) {
+        caughtCode = err.code
+      } else {
+        throw err
+      }
+    }
+    const elapsedMs = performance.now() - startMs
+    assert.equal(caughtCode, 'image-not-isolatable', 'excessive-contents: >256 /Contents streams must throw image-not-isolatable')
+    assert.ok(elapsedMs < 2000, `excessive-contents: budget abort must complete quickly, took ${elapsedMs.toFixed(1)}ms`)
+    assert.equal(getPageImageRects(state, 0).length, 1, 'excessive-contents: page image must remain intact after budget abort')
+  } finally {
+    destroyState(state)
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   testClippedOverlappingImages()
@@ -637,7 +739,9 @@ async function main(): Promise<void> {
   testCyclicFormXObjects()
   testReplaceClippedOverlappingImage()
   testCompressedInlineImageOverlapGuard()
-  console.log('test-pdf-image-delete-clip-and-form: all 10 regression cases passed')
+  testFormXObjectDagBudgetAbort()
+  testExcessivePageContentStreamsBudgetAbort()
+  console.log('test-pdf-image-delete-clip-and-form: all 12 regression cases passed')
 }
 
 main().catch((error) => {
