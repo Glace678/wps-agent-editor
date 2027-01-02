@@ -422,9 +422,15 @@ async fn run_pdf_worker_command(
     };
 
     let (stdout_task, stderr_task) = guard.disarm_after_exit();
-    let (stdout_bytes, stdout_truncated) =
-        join_capped_output(stdout_task, PDF_WORKER_DRAIN_TIMEOUT).await;
-    let (stderr_bytes, _) = join_capped_output(stderr_task, PDF_WORKER_DRAIN_TIMEOUT).await;
+    let stdout_drain = join_capped_output(stdout_task, PDF_WORKER_DRAIN_TIMEOUT);
+    let stderr_drain = join_capped_output(stderr_task, PDF_WORKER_DRAIN_TIMEOUT);
+    let ((stdout_bytes, stdout_truncated), (stderr_bytes, _)) = tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {
+            return Err(provider::cancelled_error());
+        }
+        drained = async { tokio::join!(stdout_drain, stderr_drain) } => drained,
+    };
 
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr_bytes);
@@ -563,6 +569,57 @@ mod tests {
                     }
                 }
                 let _ = handle.flush();
+                std::process::exit(0);
+            }
+            "drain_hold" => {
+                let mut grandchild =
+                    std::process::Command::new(std::env::current_exe().expect("test executable"));
+                grandchild
+                    .args([
+                        "--exact",
+                        "agents::runtime::pdf_worker::tests::pdf_worker_test_helper_child",
+                        "--nocapture",
+                    ])
+                    .env(TEST_WORKER_MODE_ENV, "drain_grandchild")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit());
+                if let Some(marker) = std::env::var_os(TEST_WORKER_MARKER_ENV) {
+                    grandchild.env(TEST_WORKER_MARKER_ENV, marker);
+                }
+                let spawned = grandchild.spawn().expect("spawn drain grandchild");
+                if let Some(pid_file) = std::env::var_os(TEST_WORKER_PID_FILE_ENV) {
+                    let _ = std::fs::write(
+                        &pid_file,
+                        format!("{}\n{}", std::process::id(), spawned.id()),
+                    );
+                }
+                std::process::exit(0);
+            }
+            "drain_grandchild" => {
+                let mut stdout_closed = false;
+                let mut stderr_closed = false;
+                for _ in 0..250 {
+                    if !stdout_closed {
+                        let mut stdout = std::io::stdout();
+                        if stdout.write_all(b".").is_err() || stdout.flush().is_err() {
+                            stdout_closed = true;
+                        }
+                    }
+                    if !stderr_closed {
+                        let mut stderr = std::io::stderr();
+                        if stderr.write_all(b".").is_err() || stderr.flush().is_err() {
+                            stderr_closed = true;
+                        }
+                    }
+                    if stdout_closed && stderr_closed {
+                        if let Some(marker) = std::env::var_os(TEST_WORKER_MARKER_ENV) {
+                            let _ = std::fs::write(marker, b"closed");
+                        }
+                        std::process::exit(0);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 std::process::exit(0);
             }
             other => panic!("unexpected test worker mode: {other}"),
@@ -965,5 +1022,152 @@ mod tests {
         assert!(search_text.contains("[Page 3]"));
         assert!(search_text.contains("ALPHA-99"));
         assert!(!search_text.contains("Page 1 intro"));
+    }
+
+    #[cfg(unix)]
+    struct TestPidCleanup(Option<u32>);
+
+    #[cfg(unix)]
+    impl Drop for TestPidCleanup {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                reaper::terminate_process_tree_sync(Some(pid));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_drain_phase(pid_file: &Path) -> (u32, TestPidCleanup) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pid_file.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            pid_file.exists(),
+            "drain helper did not write child/grandchild PIDs"
+        );
+        let content = std::fs::read_to_string(pid_file).unwrap();
+        let mut lines = content.lines();
+        let child_pid: u32 = lines
+            .next()
+            .expect("child pid line")
+            .trim()
+            .parse()
+            .unwrap();
+        let grandchild_pid: u32 = lines
+            .next()
+            .expect("grandchild pid line")
+            .trim()
+            .parse()
+            .unwrap();
+        let cleanup = TestPidCleanup(Some(grandchild_pid));
+
+        // Wait until child.wait() has reaped the worker process so the test
+        // deterministically exercises the post-exit pipe-drain window.
+        while process_is_alive(child_pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            !process_is_alive(child_pid),
+            "worker child {child_pid} did not exit and get reaped before drain cancellation"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        (grandchild_pid, cleanup)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pdf_worker_cancellation_token_aborts_drain_and_closes_pipes_immediately() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("drain-token.pids");
+        let marker = temp.path().join("drain-token.closed");
+
+        let mut command = helper_command("drain_hold");
+        command
+            .env(TEST_WORKER_PID_FILE_ENV, &pid_file)
+            .env(TEST_WORKER_MARKER_ENV, &marker);
+
+        let cancellation = CancellationToken::new();
+        let worker_cancel = cancellation.clone();
+        let worker_handle = tokio::spawn(async move {
+            run_pdf_worker_command(
+                command,
+                Duration::from_secs(20),
+                MAX_PDF_WORKER_STDOUT_BYTES,
+                &worker_cancel,
+            )
+            .await
+        });
+
+        let (_grandchild_pid, _cleanup) = wait_for_drain_phase(&pid_file).await;
+
+        let cancel_started = Instant::now();
+        cancellation.cancel();
+        let error = worker_handle
+            .await
+            .expect("worker task joined")
+            .unwrap_err();
+        let elapsed = cancel_started.elapsed();
+
+        assert_eq!(error.code, codes::CANCELLED);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "drain cancellation should return immediately instead of waiting for drain timeout: {elapsed:?}"
+        );
+
+        let close_deadline = Instant::now() + Duration::from_secs(1);
+        while !marker.exists() && Instant::now() < close_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&marker).ok().as_deref(),
+            Some("closed"),
+            "both stdout and stderr pipe read ends should close promptly when drain is cancelled"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropped_pdf_worker_future_during_drain_aborts_reader_tasks_and_closes_pipes() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("drain-drop.pids");
+        let marker = temp.path().join("drain-drop.closed");
+
+        let mut command = helper_command("drain_hold");
+        command
+            .env(TEST_WORKER_PID_FILE_ENV, &pid_file)
+            .env(TEST_WORKER_MARKER_ENV, &marker);
+
+        let cancellation = CancellationToken::new();
+        let worker_handle = tokio::spawn(async move {
+            run_pdf_worker_command(
+                command,
+                Duration::from_secs(20),
+                MAX_PDF_WORKER_STDOUT_BYTES,
+                &cancellation,
+            )
+            .await
+        });
+
+        let (_grandchild_pid, _cleanup) = wait_for_drain_phase(&pid_file).await;
+
+        let drop_started = Instant::now();
+        worker_handle.abort();
+        let _ = worker_handle.await;
+
+        let close_deadline = Instant::now() + Duration::from_secs(1);
+        while !marker.exists() && Instant::now() < close_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&marker).ok().as_deref(),
+            Some("closed"),
+            "both stdout and stderr pipe read ends should close promptly when worker future is dropped during drain"
+        );
+        assert!(
+            drop_started.elapsed() < Duration::from_secs(1),
+            "pipe reader cleanup after future drop took too long: {:?}",
+            drop_started.elapsed()
+        );
     }
 }
