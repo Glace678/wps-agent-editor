@@ -1517,3 +1517,58 @@ fn concurrent_debug_starts_on_same_window_retain_only_latest_generation() {
     stop_window(label);
     assert_eq!(active_session_count_for_window(label), 0);
 }
+
+#[test]
+fn revoke_window_clears_generation_without_inserting_idle_window_key() {
+    let idle_label = "dbg-revoke-idle-window";
+    assert!(!window_debug_generations().lock().contains_key(idle_label));
+    assert_eq!(revoke_window(idle_label), 0);
+    assert!(
+        !window_debug_generations().lock().contains_key(idle_label),
+        "revoking a window that never started debugging must not insert a generation entry"
+    );
+
+    let active_label = "dbg-revoke-active-window";
+    let (_, gen) = stop_window_and_advance_gen(active_label);
+    assert_eq!(gen, 1);
+    assert!(window_debug_generations().lock().contains_key(active_label));
+    insert_test_session(active_label, "dbg-active-1");
+    assert_eq!(active_session_count_for_window(active_label), 1);
+
+    assert_eq!(revoke_window(active_label), 1);
+    assert_eq!(active_session_count_for_window(active_label), 0);
+    assert!(
+        !window_debug_generations().lock().contains_key(active_label),
+        "revoking a window with prior debug generations must remove its generation entry"
+    );
+}
+
+#[test]
+fn app_state_revoke_window_removes_debugger_generation_while_reload_advances_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let state =
+        crate::state::AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf())
+            .unwrap();
+
+    let idle_label = "dbg-state-revoke-idle";
+    state.revoke_window(idle_label);
+    assert!(
+        !window_debug_generations().lock().contains_key(idle_label),
+        "AppState::revoke_window must not leak a generation key for an idle window"
+    );
+
+    let reload_then_close_label = "dbg-state-reload-then-revoke";
+    state.cleanup_window_runtime(reload_then_close_label);
+    assert_eq!(latest_debug_gen(reload_then_close_label), 1);
+    assert!(window_debug_generations()
+        .lock()
+        .contains_key(reload_then_close_label));
+
+    state.revoke_window(reload_then_close_label);
+    assert!(
+        !window_debug_generations()
+            .lock()
+            .contains_key(reload_then_close_label),
+        "AppState::revoke_window must remove the generation entry left by earlier reloads"
+    );
+}

@@ -337,6 +337,19 @@ pub fn stop(window: &WebviewWindow, session_id: &str) -> AppResult<bool> {
     Ok(true)
 }
 
+fn detach_window_sessions(
+    active: &mut HashMap<String, Arc<DebugSession>>,
+    window_label: &str,
+) -> Vec<Arc<DebugSession>> {
+    let keys = active
+        .iter()
+        .filter_map(|(key, session)| (session.window_label == window_label).then_some(key.clone()))
+        .collect::<Vec<_>>();
+    keys.into_iter()
+        .filter_map(|key| active.remove(&key))
+        .collect()
+}
+
 fn stop_window_and_advance_gen(window_label: &str) -> (usize, u64) {
     let (removed, next_gen) = {
         let mut active = sessions().lock();
@@ -346,16 +359,7 @@ fn stop_window_and_advance_gen(window_label: &str) -> (usize, u64) {
             *entry = entry.saturating_add(1);
             *entry
         };
-        let keys = active
-            .iter()
-            .filter_map(|(key, session)| {
-                (session.window_label == window_label).then_some(key.clone())
-            })
-            .collect::<Vec<_>>();
-        let removed = keys
-            .into_iter()
-            .filter_map(|key| active.remove(&key))
-            .collect::<Vec<_>>();
+        let removed = detach_window_sessions(&mut active, window_label);
         (removed, next_gen)
     };
     for session in &removed {
@@ -366,6 +370,18 @@ fn stop_window_and_advance_gen(window_label: &str) -> (usize, u64) {
 
 pub fn stop_window(window_label: &str) -> usize {
     stop_window_and_advance_gen(window_label).0
+}
+
+pub fn revoke_window(window_label: &str) -> usize {
+    let removed = {
+        let mut active = sessions().lock();
+        window_debug_generations().lock().remove(window_label);
+        detach_window_sessions(&mut active, window_label)
+    };
+    for session in &removed {
+        stop_session(session);
+    }
+    removed.len()
 }
 
 fn register_debug_session(
