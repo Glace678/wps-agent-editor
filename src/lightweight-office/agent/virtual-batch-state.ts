@@ -15,6 +15,15 @@ import {
   validateWordBatchCommand,
   type WordBlockInfo,
 } from './word-document-ops'
+import {
+  applyWordTextRanges,
+  collectWordTextCandidates,
+  filterWordCandidatesByAnchors,
+  selectWordTextCandidates,
+  type WordTextCandidate,
+  type WordTextMatchMode,
+  type WordTextRange,
+} from './word-text-match'
 
 // ============================================================================
 // Word: Lightweight Sequential Virtual Block State
@@ -367,6 +376,298 @@ function advanceVirtualWordTable(
   return blocks
 }
 
+export interface VirtualWordReplaceHunk {
+  readonly blockIndex: number
+  readonly before: string
+  readonly after: string
+  readonly charStart: number
+  readonly block?: VirtualWordBlock
+}
+
+export interface VirtualWordReplaceSuccess {
+  readonly ok: true
+  readonly nextState: VirtualWordBlocks
+  readonly hunks: readonly VirtualWordReplaceHunk[]
+  readonly replacedCount: number
+  readonly matchMode: WordTextMatchMode
+}
+
+export type VirtualWordReplaceResult =
+  | VirtualWordReplaceSuccess
+  | { readonly ok: false; readonly error: string }
+
+function formatVirtualTableText(cells: readonly VirtualWordTableCell[]): string {
+  const rowGroups = new Map<number, VirtualWordTableCell[]>()
+  for (const cell of cells) {
+    const list = rowGroups.get(cell.row) ?? []
+    list.push(cell)
+    rowGroups.set(cell.row, list)
+  }
+  return [...rowGroups.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, rowCells]) =>
+      [...rowCells]
+        .sort((a, b) => a.col - b.col)
+        .map((c) => c.text.replace(/\n/g, ' '))
+        .join(' | '),
+    )
+    .join('\n')
+}
+
+export function resolveVirtualWordReplace(
+  state: VirtualWordBlocks,
+  command: AgentEditCommand,
+): VirtualWordReplaceResult {
+  const search = command.search ?? ''
+  const replace = command.replace ?? ''
+  if (!search) {
+    return { ok: false, error: 'Empty search' }
+  }
+
+  const blockFilter = typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)
+    ? Math.floor(command.blockIndex)
+    : undefined
+
+  if (!state.hasStructuredBlocks) {
+    const syntheticBlocks = [{ blockIndex: 1, kind: 'paragraph' as const, text: state.fallbackText }]
+    const { candidates: rawCandidates, matchMode } = collectWordTextCandidates(
+      syntheticBlocks,
+      search,
+      blockFilter,
+    )
+    const anchored = filterWordCandidatesByAnchors(rawCandidates, command.before, command.after)
+    const selection = selectWordTextCandidates(anchored, {
+      all: Boolean(command.all),
+      occurrence: command.occurrence,
+    })
+    if (!selection.ok) {
+      return { ok: false, error: selection.error }
+    }
+    const ranges: WordTextRange[] = selection.selected.map((c) => ({
+      start: c.charStart,
+      end: c.charEnd,
+    }))
+    const nextFallback = applyWordTextRanges(state.fallbackText, ranges, replace)
+    const firstCharStart = Math.min(...ranges.map((r) => r.start))
+    return {
+      ok: true,
+      nextState: {
+        blocks: state.blocks,
+        fallbackText: nextFallback,
+        hasStructuredBlocks: false,
+      },
+      hunks: [
+        {
+          blockIndex: 1,
+          before: state.fallbackText,
+          after: nextFallback,
+          charStart: firstCharStart,
+        },
+      ],
+      replacedCount: selection.selected.length,
+      matchMode,
+    }
+  }
+
+  const { candidates: rawCandidates, matchMode } = collectWordTextCandidates(
+    state.blocks,
+    search,
+    blockFilter,
+  )
+  const anchored = filterWordCandidatesByAnchors(rawCandidates, command.before, command.after)
+  const selection = selectWordTextCandidates(anchored, {
+    all: Boolean(command.all),
+    occurrence: command.occurrence,
+  })
+  if (!selection.ok) {
+    return { ok: false, error: selection.error }
+  }
+
+  const crossSegmentByStartBlock = new Map<
+    number,
+    { segmentBlockIndexes: readonly number[]; candidates: WordTextCandidate[] }
+  >()
+  const blockToCrossStart = new Map<number, number>()
+  const singleBlockCandidates = new Map<number, WordTextCandidate[]>()
+  const tableCellCandidates = new Map<number, WordTextCandidate[]>()
+
+  for (const candidate of selection.selected) {
+    if (candidate.source === 'crossBlock' && candidate.segmentBlockIndexes && candidate.segmentBlockIndexes.length >= 2) {
+      const segStart = candidate.segmentBlockIndexes[0]
+      let entry = crossSegmentByStartBlock.get(segStart)
+      if (!entry) {
+        entry = { segmentBlockIndexes: candidate.segmentBlockIndexes, candidates: [] }
+        crossSegmentByStartBlock.set(segStart, entry)
+        for (const segIdx of candidate.segmentBlockIndexes) {
+          blockToCrossStart.set(segIdx, segStart)
+        }
+      }
+      entry.candidates.push(candidate)
+    } else if (candidate.source === 'cell') {
+      const list = tableCellCandidates.get(candidate.blockIndex) ?? []
+      list.push(candidate)
+      tableCellCandidates.set(candidate.blockIndex, list)
+    } else {
+      const list = singleBlockCandidates.get(candidate.blockIndex) ?? []
+      list.push(candidate)
+      singleBlockCandidates.set(candidate.blockIndex, list)
+    }
+  }
+
+  const nextBlocksList: VirtualWordBlock[] = []
+  const hunks: VirtualWordReplaceHunk[] = []
+  let needsRenumber = false
+
+  for (let i = 0; i < state.blocks.length; i += 1) {
+    const block = state.blocks[i]
+    const crossEntry = crossSegmentByStartBlock.get(block.blockIndex)
+    if (crossEntry) {
+      const segLen = crossEntry.segmentBlockIndexes.length
+      const segBlocks = state.blocks.slice(i, i + segLen)
+      let combinedText = ''
+      const boundaries: Array<{ block: VirtualWordBlock; start: number; end: number }> = []
+      for (let k = 0; k < segBlocks.length; k += 1) {
+        if (k > 0) {
+          combinedText += '\n'
+        }
+        const shift = combinedText.length
+        combinedText += segBlocks[k].text
+        boundaries.push({ block: segBlocks[k], start: shift, end: combinedText.length })
+      }
+
+      const segmentRanges: WordTextRange[] = crossEntry.candidates.map((c) => ({
+        start: c.charStart,
+        end: c.charEnd,
+      }))
+      for (const boundary of boundaries) {
+        const extraSingle = singleBlockCandidates.get(boundary.block.blockIndex)
+        if (extraSingle) {
+          for (const c of extraSingle) {
+            segmentRanges.push({
+              start: boundary.start + c.charStart,
+              end: boundary.start + c.charEnd,
+            })
+          }
+          singleBlockCandidates.delete(boundary.block.blockIndex)
+        }
+      }
+
+      const replacedCombined = applyWordTextRanges(combinedText, segmentRanges, replace)
+      const firstRangeStart = Math.min(...segmentRanges.map((r) => r.start))
+      const ownerBoundary = boundaries.find(
+        (bb) => firstRangeStart >= bb.start && firstRangeStart <= bb.end,
+      ) ?? boundaries[0]
+      const firstLocalCharStart = Math.max(0, firstRangeStart - ownerBoundary.start)
+
+      const nextLines = replacedCombined.split(/\r?\n/)
+      if (nextLines.length === segBlocks.length) {
+        for (let k = 0; k < segBlocks.length; k += 1) {
+          nextBlocksList.push({ ...segBlocks[k], text: nextLines[k] })
+        }
+      } else {
+        needsRenumber = true
+        for (let k = 0; k < nextLines.length; k += 1) {
+          if (k === 0) {
+            nextBlocksList.push({ ...segBlocks[0], text: nextLines[0] })
+          } else {
+            nextBlocksList.push({
+              blockIndex: 0,
+              kind: 'paragraph',
+              text: nextLines[k],
+              synthetic: true,
+            })
+          }
+        }
+      }
+
+      hunks.push({
+        blockIndex: ownerBoundary.block.blockIndex,
+        before: combinedText,
+        after: replacedCombined,
+        charStart: firstLocalCharStart,
+        block: ownerBoundary.block,
+      })
+      i += segLen - 1
+      continue
+    }
+
+    if (blockToCrossStart.has(block.blockIndex)) {
+      nextBlocksList.push(block)
+      continue
+    }
+
+    const cellMatches = tableCellCandidates.get(block.blockIndex)
+    if (cellMatches && block.kind === 'table' && block.cells) {
+      const rangesByCell = new Map<string, WordTextRange[]>()
+      for (const c of cellMatches) {
+        const cellKey = `${c.cellRow ?? 0}:${c.cellCol ?? 0}`
+        const list = rangesByCell.get(cellKey) ?? []
+        list.push({ start: c.charStart, end: c.charEnd })
+        rangesByCell.set(cellKey, list)
+      }
+      const nextCells = block.cells.map((cell) => {
+        const cellKey = `${cell.row}:${cell.col}`
+        const cellRanges = rangesByCell.get(cellKey)
+        if (!cellRanges) {
+          return cell
+        }
+        return {
+          ...cell,
+          text: applyWordTextRanges(cell.text, cellRanges, replace),
+        }
+      })
+      const nextTableText = formatVirtualTableText(nextCells)
+      nextBlocksList.push({
+        ...block,
+        text: nextTableText,
+        cells: nextCells,
+      })
+      hunks.push({
+        blockIndex: block.blockIndex,
+        before: block.text,
+        after: nextTableText,
+        charStart: cellMatches[0].charStart,
+        block,
+      })
+      continue
+    }
+
+    const blockMatches = singleBlockCandidates.get(block.blockIndex)
+    if (blockMatches) {
+      const ranges: WordTextRange[] = blockMatches.map((c) => ({
+        start: c.charStart,
+        end: c.charEnd,
+      }))
+      const nextText = applyWordTextRanges(block.text, ranges, replace)
+      const firstCharStart = Math.min(...ranges.map((r) => r.start))
+      nextBlocksList.push({ ...block, text: nextText })
+      hunks.push({
+        blockIndex: block.blockIndex,
+        before: block.text,
+        after: nextText,
+        charStart: firstCharStart,
+        block,
+      })
+      continue
+    }
+
+    nextBlocksList.push(block)
+  }
+
+  const finalBlocks = needsRenumber ? renumberWordBlocks(nextBlocksList) : nextBlocksList
+  return {
+    ok: true,
+    nextState: {
+      blocks: finalBlocks,
+      fallbackText: finalBlocks.map((b) => b.text).join('\n'),
+      hasStructuredBlocks: true,
+    },
+    hunks,
+    replacedCount: selection.selected.length,
+    matchMode,
+  }
+}
+
 export function advanceVirtualWordBlocks(
   state: VirtualWordBlocks,
   command: AgentEditCommand,
@@ -444,43 +745,11 @@ export function advanceVirtualWordBlocks(
   }
 
   if (command.action === 'replaceText') {
-    const search = command.search ?? ''
-    const replace = command.replace ?? ''
-    if (!search) return state
-    if (!hasStructuredBlocks) {
-      const nextFallback = command.all
-        ? fallbackText.split(search).join(replace)
-        : fallbackText.replace(search, () => replace)
-      return { blocks, fallbackText: nextFallback, hasStructuredBlocks }
+    const resolved = resolveVirtualWordReplace(state, command)
+    if (!resolved.ok) {
+      return state
     }
-    const blockFilter = typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)
-      ? Math.floor(command.blockIndex)
-      : undefined
-    const matchingIndexes: number[] = []
-    for (let i = 0; i < blocks.length; i++) {
-      const b = blocks[i]
-      if (blockFilter !== undefined && b.blockIndex !== blockFilter) continue
-      if (b.text.includes(search)) {
-        matchingIndexes.push(i)
-      }
-    }
-    if (matchingIndexes.length === 0) return state
-    const targetArrayIndexes = command.all
-      ? matchingIndexes
-      : [matchingIndexes[Math.max(0, (command.occurrence ?? 1) - 1)] ?? matchingIndexes[0]]
-    const targetSet = new Set(targetArrayIndexes)
-    const nextBlocks = blocks.map((b, i) => {
-      if (!targetSet.has(i)) return b
-      const nextText = command.all
-        ? b.text.split(search).join(replace)
-        : b.text.replace(search, () => replace)
-      return { ...b, text: nextText }
-    })
-    return {
-      blocks: nextBlocks,
-      fallbackText: nextBlocks.map((b) => b.text).join('\n'),
-      hasStructuredBlocks,
-    }
+    return resolved.nextState
   }
 
   if (command.action === 'formatText') {
@@ -513,17 +782,44 @@ export function advanceVirtualWordBlocks(
   return state
 }
 
+export interface StepVirtualWordBatchOptions {
+  readonly strictReplaceMatch?: boolean
+}
+
+export type StepVirtualWordBatchResult =
+  | {
+      readonly ok: true
+      readonly nextState: VirtualWordBlocks
+      readonly replaceResult?: VirtualWordReplaceSuccess
+    }
+  | {
+      readonly ok: false
+      readonly error: string
+    }
+
 export function stepVirtualWordBatch(
   editor: any,
   state: VirtualWordBlocks,
   command: AgentEditCommand,
-): { ok: true; nextState: VirtualWordBlocks } | { ok: false; error: string } {
+  options?: StepVirtualWordBatchOptions,
+): StepVirtualWordBatchResult {
   if (command.action === 'replaceText' && (typeof command.search !== 'string' || command.search.length === 0)) {
     return { ok: false, error: 'Empty search' }
   }
   const validationError = validateWordBatchCommand(editor, command, state.blocks)
   if (validationError) {
     return { ok: false, error: validationError }
+  }
+  if (command.action === 'replaceText' && options?.strictReplaceMatch === true) {
+    const resolved = resolveVirtualWordReplace(state, command)
+    if (!resolved.ok) {
+      return { ok: false, error: resolved.error }
+    }
+    return {
+      ok: true,
+      nextState: resolved.nextState,
+      replaceResult: resolved,
+    }
   }
   const selectionFrom = typeof editor?.state?.selection?.from === 'number'
     ? editor.state.selection.from
