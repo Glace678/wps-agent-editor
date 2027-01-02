@@ -23,8 +23,8 @@ use self::{
         lock_and_verify_disk, read_disk_fingerprint, resolve_authorized_path, verify_version_fresh,
     },
     store::{
-        DocumentIndexStore, EditorVersionState, IndexStoreStats, MAX_DISK_ENTRY_BYTES,
-        MAX_DISK_TOTAL_BYTES,
+        DocumentIndexStore, EditorVersionState, IndexStoreStats, MemorySlotKey,
+        MAX_DISK_ENTRY_BYTES, MAX_DISK_TOTAL_BYTES,
     },
 };
 
@@ -520,7 +520,7 @@ impl DocumentIndexService {
             let mut store = self.store.lock();
             let current_version =
                 compose_version_key(&store, owner, &canonical_key, file_len, modified_nanos);
-            if let Some(hit) = store.load_or_promote(&canonical_key, &current_version) {
+            if let Some(hit) = store.load_or_promote(owner, &canonical_key, &current_version) {
                 store.record_window_ref(owner, &canonical_key);
                 return Ok(hit);
             }
@@ -551,7 +551,8 @@ impl DocumentIndexService {
         }
 
         let shared = Arc::new(built);
-        store.insert_with_disk(&canonical_key, Arc::clone(&shared), !initial_version.dirty);
+        let slot_key = MemorySlotKey::for_version(owner, &canonical_key, initial_version.dirty);
+        store.insert_with_disk(slot_key, Arc::clone(&shared), !initial_version.dirty);
         store.record_window_ref(owner, &canonical_key);
         Ok(shared)
     }
@@ -590,13 +591,20 @@ impl DocumentIndexService {
             },
         );
         store.bump_path_epoch(&canonical_key);
-        store.insert_with_disk(&canonical_key, Arc::clone(&index), false);
+        store.insert_with_disk(
+            MemorySlotKey::Dirty {
+                owner: ctx.owner.to_owned(),
+                path_key: canonical_key,
+            },
+            Arc::clone(&index),
+            false,
+        );
         Ok(index)
     }
 
     /// Records an editor revision update (e.g. after `markUserEdit` or an agent
-    /// write tool), evicts any cached index that no longer matches the new
-    /// version, and bumps `path_epoch` to fence concurrent builds.
+    /// write tool), evicts this window's cached dirty index that no longer
+    /// matches the new version, and bumps `path_epoch` to fence concurrent builds.
     pub fn notify_editor_revision(
         &self,
         access: &AccessRegistry,
@@ -621,7 +629,10 @@ impl DocumentIndexService {
 
         let mut store = self.store.lock();
         store.set_editor_state(ctx.owner, &canonical_key, editor_state);
-        store.evict_memory_only(&canonical_key);
+        store.evict_memory_slot(&MemorySlotKey::Dirty {
+            owner: ctx.owner.to_owned(),
+            path_key: canonical_key.clone(),
+        });
         store.bump_path_epoch(&canonical_key);
         Ok(updated_version)
     }
@@ -851,18 +862,31 @@ impl DocumentIndexService {
         let mut store = self.store.lock();
         let current_version =
             compose_version_key(&store, ctx.owner, &canonical_key, file_len, modified_nanos);
+        let target_slot =
+            MemorySlotKey::for_version(ctx.owner, &canonical_key, current_version.dirty);
 
         if let Some(expected) = ctx.expected_version {
             if let Err(stale) = verify_version_fresh(expected, &current_version) {
-                store.evict_path_key(&canonical_key);
+                if disk_metadata_changed(expected, &current_version) {
+                    store.evict_path_key(&canonical_key);
+                } else if store
+                    .peek_memory(&target_slot)
+                    .is_some_and(|mem| !mem.doc_version.matches_version(&current_version))
+                {
+                    store.evict_memory_slot(&target_slot);
+                }
                 return Err(stale);
             }
         }
 
-        if let Some(mem) = store.get_memory(&canonical_key) {
+        if let Some(mem) = store.get_memory(&target_slot) {
             if !mem.doc_version.matches_version(&current_version) {
                 let stale_expected = mem.doc_version.clone();
-                store.evict_path_key(&canonical_key);
+                if disk_metadata_changed(&mem.doc_version, &current_version) {
+                    store.evict_path_key(&canonical_key);
+                } else {
+                    store.evict_memory_slot(&target_slot);
+                }
                 return Err(IndexError::stale_version(
                     "Cached document index does not match current file metadata or editor revision",
                     stale_expected,
@@ -873,9 +897,13 @@ impl DocumentIndexService {
             return Ok(mem);
         }
 
-        if let Some(disk_hit) = store.load_or_promote(&canonical_key, &current_version) {
-            store.record_window_ref(ctx.owner, &canonical_key);
-            return Ok(disk_hit);
+        if !current_version.dirty {
+            if let Some(disk_hit) =
+                store.load_or_promote(ctx.owner, &canonical_key, &current_version)
+            {
+                store.record_window_ref(ctx.owner, &canonical_key);
+                return Ok(disk_hit);
+            }
         }
 
         if let Some(expected) = ctx.expected_version {
@@ -891,6 +919,10 @@ impl DocumentIndexService {
             canonical.display()
         )))
     }
+}
+
+fn disk_metadata_changed(a: &DocVersionKey, b: &DocVersionKey) -> bool {
+    a.path_key != b.path_key || a.file_len != b.file_len || a.modified_nanos != b.modified_nanos
 }
 
 fn compose_version_key(
