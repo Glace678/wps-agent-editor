@@ -59,6 +59,10 @@ import {
   type PdfCachedExtractEntry,
   type UsePdfBridgeAdapterOptions,
 } from '../src/lightweight-office/editors/use-pdf-bridge-adapter'
+import {
+  createDeferredPdfUserEditTracker,
+  createPdfBatchQueueBarrier,
+} from '../src/lightweight-office/editors/PdfViewer'
 import type { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
 import type {
   PdfMutationResult,
@@ -3447,6 +3451,249 @@ async function verifyBatchPrevalidationAndPerFormatRollback(): Promise<void> {
     assert.equal(emptyUndoRes.appliedCount, 1)
     assert.deepEqual(lifecycleEvents, ['beginBatch', 'upsertText', 'undo', 'endBatch'])
     assert.equal(await lifecycleAdapter.undoSteps!(1), false, 'undoSteps must return false when worker rejects with nothing-to-undo')
+
+    // (f) Batch queue barrier isolates concurrent UI edits and UI undo until endBatch completes.
+    {
+      documentBridge.clear()
+      const barrier = createPdfBatchQueueBarrier()
+      const tracker = createDeferredPdfUserEditTracker(documentBridge)
+      const detachTracker = tracker.attach()
+      const barrierEvents: string[] = []
+      const mutationQueueRef = { current: Promise.resolve() }
+      const queuedEditsRef = { current: 0 }
+      let batchOpen = false
+      const journalOps: string[] = []
+      let annotsAfterUserEdit: string[] = []
+      let userUndoError: unknown = null
+
+      let resolveStep0Entered!: () => void
+      const step0Entered = new Promise<void>((resolveFn) => { resolveStep0Entered = resolveFn })
+      let releaseStep0!: () => void
+      const step0Gate = new Promise<void>((resolveFn) => { releaseStep0 = resolveFn })
+
+      const barrierClient = {
+        async extractText() { return '' },
+        async loadTextLayer() { return { pageIndex: 0, lines: [], paragraphs: [], images: [] } },
+        invalidateTextLayer() {},
+        async beginBatch() {
+          batchOpen = true
+          barrierEvents.push('beginBatch')
+          return { active: true }
+        },
+        async endBatch() {
+          batchOpen = false
+          barrierEvents.push('endBatch')
+          return { annotations: [], canUndo: journalOps.length > 0, canRedo: false, dirty: journalOps.length > 0 }
+        },
+        async undo(options?: { discardRedo?: boolean; rollbackActiveBatch?: boolean }) {
+          if (batchOpen && !options?.rollbackActiveBatch) {
+            throw new Error("Can't undo/redo during an operation")
+          }
+          if (options?.rollbackActiveBatch) {
+            batchOpen = false
+            barrierEvents.push('rollbackUndo')
+            journalOps.pop()
+            return { annotations: [], canUndo: journalOps.length > 0, canRedo: false, dirty: journalOps.length > 0, batchRolledBack: true }
+          }
+          barrierEvents.push('userUndo')
+          journalOps.pop()
+          return { annotations: [], canUndo: journalOps.length > 0, canRedo: true, dirty: journalOps.length > 0 }
+        },
+      } as unknown as MuPdfWorkerClient
+
+      const barrierAdapter = createPdfBridgeAdapter(() => ({
+        filePath: 'barrier-isolation.pdf',
+        pages: [{ index: 0, width: 612, height: 792 }],
+        canAnnotate: true,
+        clientRef: { current: barrierClient },
+        pagesRef: { current: [{ index: 0, width: 612, height: 792 }] },
+        currentPageRef: { current: 1 },
+        annotationsRef: { current: [] },
+        editEpochRef: { current: 1 },
+        queuedEditsRef,
+        mutationQueueRef,
+        bodyEditedPagesRef: { current: new Set() },
+        forcedRerenderRef: { current: new Set() },
+        textLayersRef: { current: new Map() },
+        setTextLayerVersion: () => {},
+        setRenderDispatchTick: () => {},
+        applyMutationResult: () => {},
+        onBatchLifecycle: (active: boolean) => {
+          if (active) {
+            barrier.acquire()
+          } else {
+            barrier.release()
+          }
+        },
+        eligibleFontFaces: [lifecycleFace],
+        selectFontFace: () => lifecycleFace,
+        upsertText: async (_client, record) => {
+          barrierEvents.push(`aiStep:${record.text}`)
+          journalOps.push(record.text)
+          resolveStep0Entered()
+          await step0Gate
+          return { annotations: [], canUndo: true, canRedo: false, dirty: true }
+        },
+        withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
+      }))
+
+      const queueUiMutation = (work: () => Promise<void>) => {
+        queuedEditsRef.current += 1
+        tracker.recordUserEdit()
+        const run = async () => {
+          try {
+            await work()
+          } finally {
+            queuedEditsRef.current -= 1
+          }
+        }
+        barrier.enqueue(() => {
+          const next = mutationQueueRef.current.then(run, run)
+          mutationQueueRef.current = next.catch(() => undefined)
+        })
+      }
+
+      documentBridge.setPdfAdapter(barrierAdapter, 'barrier-isolation.pdf')
+      const batchPromise = documentBridge.execute({
+        action: 'batchEdits',
+        edits: [
+          { tool: 'insert_text', args: { text: 'AI_STEP_0', position: 'end' } },
+          { tool: 'insert_text', args: { text: 'AI_STEP_1', position: 'end' } },
+        ],
+      }) as Promise<{ success: boolean; rolledBack?: boolean; error?: string }>
+
+      await step0Entered
+      assert.equal(barrier.isActive(), true)
+      assert.equal(documentBridge.isBatchMutating(), true)
+
+      queueUiMutation(async () => {
+        assert.equal(batchOpen, false, 'userEdit must not execute while Agent batch is open')
+        barrierEvents.push('userEdit')
+        journalOps.push('USER_MANUAL_EDIT')
+        annotsAfterUserEdit = [...journalOps]
+      })
+      queueUiMutation(async () => {
+        try {
+          await barrierClient.undo()
+        } catch (err) {
+          userUndoError = err
+        }
+      })
+
+      assert.equal(documentBridge.getState().revision, 2)
+      assert.ok(queuedEditsRef.current >= 2)
+
+      releaseStep0()
+      const barrierBatchRes = await batchPromise
+      await mutationQueueRef.current
+
+      assert.equal(barrierBatchRes.success, false)
+      assert.equal(barrierBatchRes.rolledBack, true)
+      assert.match(String(barrierBatchRes.error ?? ''), /Document revision conflict: expected 0, current 2/)
+      assert.deepEqual(barrierEvents, [
+        'beginBatch',
+        'aiStep:AI_STEP_0',
+        'rollbackUndo',
+        'endBatch',
+        'userEdit',
+        'userUndo',
+      ])
+      assert.deepEqual(annotsAfterUserEdit, ['USER_MANUAL_EDIT'])
+      assert.equal(userUndoError, null)
+      assert.equal(barrier.isActive(), false)
+      assert.equal(queuedEditsRef.current, 0)
+      detachTracker()
+      documentBridge.clear()
+    }
+
+    // (g) Batch queue barrier releases on beginBatch failure and endBatch failure without deadlock.
+    {
+      const barrier = createPdfBatchQueueBarrier()
+      const mutationQueueRef = { current: Promise.resolve() }
+      const queuedEditsRef = { current: 0 }
+      let failBegin = true
+      let failEnd = false
+
+      const failingBatchClient = {
+        async extractText() { return '' },
+        async loadTextLayer() { return { pageIndex: 0, lines: [], paragraphs: [], images: [] } },
+        invalidateTextLayer() {},
+        async beginBatch() {
+          if (failBegin) {
+            throw new Error('BEGIN_BATCH_FAILED')
+          }
+          return { active: true }
+        },
+        async endBatch() {
+          if (failEnd) {
+            throw new Error('END_BATCH_FAILED')
+          }
+          return { annotations: [], canUndo: false, canRedo: false, dirty: false }
+        },
+      } as unknown as MuPdfWorkerClient
+
+      const failingAdapter = createPdfBridgeAdapter(() => ({
+        filePath: 'barrier-release.pdf',
+        pages: [{ index: 0, width: 612, height: 792 }],
+        canAnnotate: true,
+        clientRef: { current: failingBatchClient },
+        pagesRef: { current: [{ index: 0, width: 612, height: 792 }] },
+        currentPageRef: { current: 1 },
+        annotationsRef: { current: [] },
+        editEpochRef: { current: 1 },
+        queuedEditsRef,
+        mutationQueueRef,
+        bodyEditedPagesRef: { current: new Set() },
+        forcedRerenderRef: { current: new Set() },
+        textLayersRef: { current: new Map() },
+        setTextLayerVersion: () => {},
+        setRenderDispatchTick: () => {},
+        applyMutationResult: () => {},
+        onBatchLifecycle: (active: boolean) => {
+          if (active) {
+            barrier.acquire()
+          } else {
+            barrier.release()
+          }
+        },
+        eligibleFontFaces: [lifecycleFace],
+        selectFontFace: () => lifecycleFace,
+        upsertText: async () => ({ annotations: [], canUndo: false, canRedo: false, dirty: true }),
+        withWorkerTextFonts: async (_o, _r, apply) => apply(undefined, undefined),
+      }))
+
+      // Subcase 1: beginBatch throws
+      let ranAfterBeginFailure = false
+      const beginPromise = Promise.resolve(failingAdapter.beginBatch!()).catch((err: unknown) => err)
+      barrier.enqueue(() => {
+        mutationQueueRef.current = mutationQueueRef.current.then(() => {
+          ranAfterBeginFailure = true
+        })
+      })
+      const beginErr = await beginPromise
+      await mutationQueueRef.current
+      assert.ok(beginErr instanceof Error && beginErr.message === 'BEGIN_BATCH_FAILED')
+      assert.equal(barrier.isActive(), false)
+      assert.equal(ranAfterBeginFailure, true)
+
+      // Subcase 2: endBatch throws
+      failBegin = false
+      failEnd = true
+      await failingAdapter.beginBatch!()
+      assert.equal(barrier.isActive(), true)
+      let ranAfterEndFailure = false
+      barrier.enqueue(() => {
+        mutationQueueRef.current = mutationQueueRef.current.then(() => {
+          ranAfterEndFailure = true
+        })
+      })
+      assert.equal(ranAfterEndFailure, false)
+      const endErr = await Promise.resolve(failingAdapter.endBatch!()).catch((err: unknown) => err)
+      await mutationQueueRef.current
+      assert.ok(endErr instanceof Error && endErr.message === 'END_BATCH_FAILED')
+      assert.equal(barrier.isActive(), false)
+      assert.equal(ranAfterEndFailure, true)
+    }
 
     documentBridge.clear()
   }

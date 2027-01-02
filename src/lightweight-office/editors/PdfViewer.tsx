@@ -468,6 +468,7 @@ function applyLiveDomStyleUpdate(
 
 export interface DeferredPdfUserEditBridge {
   isAgentMutating: () => boolean
+  isBatchMutating?: () => boolean
   markUserEdit: () => void
   subscribeDocumentEvents: (listener: (event: { type: string }) => void) => () => void
   subscribeIdentityReset: (listener: () => void) => () => void
@@ -508,7 +509,7 @@ export function createDeferredPdfUserEditTracker(
   }
 
   const recordUserEdit = (): void => {
-    if (!bridge.isAgentMutating()) {
+    if (!bridge.isAgentMutating() || bridge.isBatchMutating?.() === true) {
       pending = false
       bridge.markUserEdit()
       return
@@ -532,6 +533,56 @@ export function createDeferredPdfUserEditTracker(
   }
 
   return { recordUserEdit, flush, scheduleFlush, reset, hasPendingUserEdit: () => pending, attach }
+}
+
+export interface PdfBatchQueueBarrier {
+  acquire: () => void
+  release: () => void
+  reset: () => void
+  isActive: () => boolean
+  enqueue: (task: () => void) => void
+}
+
+export function createPdfBatchQueueBarrier(): PdfBatchQueueBarrier {
+  let depth = 0
+  let pendingTasks: Array<() => void> = []
+
+  const drain = (): void => {
+    while (depth === 0 && pendingTasks.length > 0) {
+      const next = pendingTasks.shift()
+      if (next) {
+        next()
+      }
+    }
+  }
+
+  return {
+    acquire(): void {
+      depth += 1
+    },
+    release(): void {
+      if (depth > 0) {
+        depth -= 1
+      }
+      if (depth === 0) {
+        drain()
+      }
+    },
+    reset(): void {
+      depth = 0
+      pendingTasks = []
+    },
+    isActive(): boolean {
+      return depth > 0
+    },
+    enqueue(task: () => void): void {
+      if (depth > 0) {
+        pendingTasks.push(task)
+        return
+      }
+      task()
+    },
+  }
 }
 
 export type PdfViewerEvictionClient = Partial<
@@ -795,6 +846,10 @@ export function PdfViewer({
   const deferredUserEditTrackerRef = useRef<DeferredPdfUserEditTracker | null>(null)
   if (deferredUserEditTrackerRef.current === null) {
     deferredUserEditTrackerRef.current = createDeferredPdfUserEditTracker()
+  }
+  const batchBarrierRef = useRef<PdfBatchQueueBarrier | null>(null)
+  if (batchBarrierRef.current === null) {
+    batchBarrierRef.current = createPdfBatchQueueBarrier()
   }
 
   const renderEpochRef = useRef(0)
@@ -1395,6 +1450,7 @@ export function PdfViewer({
     },
     reset(nextFilePath) {
       deferredUserEditTrackerRef.current?.reset()
+      batchBarrierRef.current?.reset()
       dragDetachRef.current?.()
       dragDetachRef.current = null
       pendingTextEditRef.current.clear()
@@ -1503,6 +1559,7 @@ export function PdfViewer({
     },
     release() {
       deferredUserEditTrackerRef.current?.reset()
+      batchBarrierRef.current?.reset()
       clearRenderedPages()
       clearPreviewUrls()
     },
@@ -2015,10 +2072,18 @@ export function PdfViewer({
         if (clientRef.current === client) queuedEditsRef.current--
       }
     }
-    const next = mutationQueueRef.current.then(run, run)
-    mutationQueueRef.current = next.catch(cause => {
-      if (clientRef.current === client) console.error('[PdfViewer] Mutation callback failed:', description, cause)
-    })
+    const enqueueOnMutationQueue = () => {
+      const next = mutationQueueRef.current.then(run, run)
+      mutationQueueRef.current = next.catch(cause => {
+        if (clientRef.current === client) console.error('[PdfViewer] Mutation callback failed:', description, cause)
+      })
+    }
+    const barrier = batchBarrierRef.current
+    if (barrier) {
+      barrier.enqueue(enqueueOnMutationQueue)
+    } else {
+      enqueueOnMutationQueue()
+    }
   }, [applyMutationResult, setSelectedAnnotationId, showOperationError, syncTextEditState])
 
   const upsertText = useCallback(async (
@@ -3698,12 +3763,24 @@ export function PdfViewer({
     initialFocus: 'first',
   })
 
+  const handleBatchLifecycle = useCallback((active: boolean) => {
+    const barrier = batchBarrierRef.current
+    if (!barrier) {
+      return
+    }
+    if (active) {
+      barrier.acquire()
+    } else {
+      barrier.release()
+    }
+  }, [])
+
   usePdfBridgeAdapter({
     filePath, pages, canAnnotate, canEdit, canCopy, clientRef, pagesRef, currentPageRef, annotationsRef, bodyDraftsRef, editEpochRef,
     queuedEditsRef, mutationQueueRef, bodyEditedPagesRef, forcedRerenderRef, textLayersRef,
     renderTargetsRef, refreshTextLayer: invalidateAndRefreshTextLayer,
     setTextLayerVersion, setRenderDispatchTick, applyMutationResult, setDirty,
-    onJournalState: handleSaveJournalState, eligibleFontFaces,
+    onJournalState: handleSaveJournalState, onBatchLifecycle: handleBatchLifecycle, eligibleFontFaces,
     selectFontFace, upsertText, withWorkerTextFonts, withWorkerBatchTextFonts, goToPage, locateRegion,
   })
 

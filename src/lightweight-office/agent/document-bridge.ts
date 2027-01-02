@@ -413,6 +413,7 @@ function changeIdentity(kind: DocKind, filePath: string | null): void {
     }
   }
   agentMutating = false
+  batchMutating = false
   suppressUserRevision = false
   suppressPlainTextNotifications = false
   plainTextNotificationPending = false
@@ -421,6 +422,7 @@ function changeIdentity(kind: DocKind, filePath: string | null): void {
   notifyIdentityResetListeners()
 }
 let agentMutating = false
+let batchMutating = false
 let suppressUserRevision = false
 let suppressPlainTextNotifications = false
 let plainTextNotificationPending = false
@@ -1182,6 +1184,7 @@ export const documentBridge = {
   clear() {
     const wasNone = state.kind === 'none' && state.filePath === null
     changeIdentity('none', null)
+    batchMutating = false
     if (wasNone) {
       operationQueue.clear()
       cachedWordStructureIndexCache?.clear()
@@ -1205,6 +1208,10 @@ export const documentBridge = {
 
   isAgentMutating(): boolean {
     return agentMutating
+  },
+
+  isBatchMutating(): boolean {
+    return batchMutating
   },
 
   beginRun(runId: string, filePath: string | null): void {
@@ -1952,6 +1959,8 @@ async function executeBatchEdits(
 
   const batchExpectedRevision = state.revision
 
+  batchMutating = true
+  try {
   // Pre-validate every sub-command against a pure sequential virtual state before mutating edit #1.
   const needsVirtualBatchState =
     state.kind === 'word' || state.kind === 'excel' || state.kind === 'pdf' || Boolean(state.workbook)
@@ -2457,6 +2466,11 @@ async function executeBatchEdits(
     if (bufferPlainTextNotifications && isSameGeneration()) {
       suppressPlainTextNotifications = false
       plainTextNotificationPending = false
+    }
+  }
+  } finally {
+    if (isSameGeneration()) {
+      batchMutating = false
     }
   }
 }
