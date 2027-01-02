@@ -292,7 +292,11 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('const hasDiagonalCellBorders = (cellBorders) =>')
+      && source.includes('const resolveDiagonalCellBorders = (cellBorders) =>')
+      && source.includes('const appendDiagonalBorderSvg = (element, borders, cellDimensions) =>')
+      && source.includes('svg.setAttribute("data-superdoc-diagonal-border", "true");'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -398,7 +402,10 @@ for (const chunk of converterChunks) {
       && source.includes('__superdoc_hydrated_blob_registry__')
       && source.includes('#appendXml(node, out, insideDeletion = false, isRoot = false)')
       && source.includes('this._transientExportMedia = transientMedia;')
-      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);'),
+      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);')
+      && source.includes('"left",\n\t\t"tl2br",\n\t\t"tr2bl"')
+      && source.includes('"left",\n\t\t\t"tl2br",\n\t\t\t"tr2bl"')
+      && source.includes('"end",\n\t\t\t"tl2br",\n\t\t\t"tr2bl"'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
