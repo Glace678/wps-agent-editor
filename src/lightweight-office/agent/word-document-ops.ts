@@ -2820,8 +2820,9 @@ export function formatWordTextEnhanced(
     const blockFilter = typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)
       ? Math.floor(command.blockIndex)
       : undefined
-    const { candidates } = collectCandidates(blocks, command.search, blockFilter)
-    if (candidates.length === 0) {
+    const { candidates: rawCandidates } = collectCandidates(blocks, command.search, blockFilter)
+    const anchored = filterByAnchors(rawCandidates, command.before, command.after)
+    if (anchored.length === 0) {
       return {
         success: false,
         changed: false,
@@ -2831,30 +2832,30 @@ export function formatWordTextEnhanced(
     }
     if (typeof command.occurrence === 'number' && Number.isFinite(command.occurrence)) {
       const occ = Math.floor(command.occurrence)
-      if (occ < 1 || occ > candidates.length) {
-        return { success: false, changed: false, error: 'OCCURRENCE_OUT_OF_RANGE', matchCount: candidates.length }
+      if (occ < 1 || occ > anchored.length) {
+        return { success: false, changed: false, error: 'OCCURRENCE_OUT_OF_RANGE', matchCount: anchored.length }
       }
-      from = candidates[occ - 1].from
-      to = candidates[occ - 1].to
-      targetBlockIndex = candidates[occ - 1].blockIndex
-      targetObstacles = candidates[occ - 1].obstacles
-    } else if (candidates.length > 1) {
+      from = anchored[occ - 1].from
+      to = anchored[occ - 1].to
+      targetBlockIndex = anchored[occ - 1].blockIndex
+      targetObstacles = anchored[occ - 1].obstacles
+    } else if (anchored.length > 1) {
       return {
         success: false,
         changed: false,
         error: 'AMBIGUOUS_MATCH',
-        matchCount: candidates.length,
-        candidates: candidates.slice(0, 8).map((c, idx) => ({
+        matchCount: anchored.length,
+        candidates: anchored.slice(0, 8).map((c, idx) => ({
           occurrence: idx + 1,
           blockIndex: c.blockIndex,
           snippet: c.snippet,
         })),
       }
     } else {
-      from = candidates[0].from
-      to = candidates[0].to
-      targetBlockIndex = candidates[0].blockIndex
-      targetObstacles = candidates[0].obstacles
+      from = anchored[0].from
+      to = anchored[0].to
+      targetBlockIndex = anchored[0].blockIndex
+      targetObstacles = anchored[0].obstacles
     }
   } else if (typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)) {
     const idx = Math.floor(command.blockIndex)
@@ -2950,7 +2951,14 @@ export function formatWordTextEnhanced(
         const { all, any } = isMarkActiveInRange(editor, from, to, markName)
         const alreadySatisfied = (want && all) || (!want && !any)
         if (!alreadySatisfied) {
+          // Under standard ProseMirror toggleMark semantics, a partially marked
+          // range (any && !all) clears the existing partial mark on the first
+          // toggle and applies the mark across the full [from, to] span on the
+          // second toggle.
           if (!invoke(toggleCmd)) return
+          if (want && any && !all) {
+            if (!invoke(toggleCmd)) return
+          }
         }
         applied.push(want ? markName : `unset:${markName}`)
       }

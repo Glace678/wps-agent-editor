@@ -1928,4 +1928,282 @@ const makeLeaf = (name: string, nodeSize = 1): MockBlockNode => ({
   assert.match(capped.content, /Truncated fallback Word text/)
 }
 
+// 21. formatWordTextEnhanced respects before/after context anchors identically to replaceWordTextEnhanced.
+{
+  const p1 = makeContainer('paragraph', [makeText('Alpha target beta')], {}, true)
+  const p2 = makeContainer('paragraph', [makeText('Gamma target delta')], {}, true)
+  const p3 = makeContainer('paragraph', [makeText('Gamma target epsilon')], {}, true)
+  const p4 = makeContainer('paragraph', [makeText('Unique keyword here')], {}, true)
+  const anchorDoc = makeDoc([p1, p2, p3, p4])
+
+  const appliedSelections: Array<{ from: number; to: number }> = []
+  let setBoldCalls = 0
+  const anchorEditor = {
+    state: {
+      doc: anchorDoc,
+      selection: { from: 1, to: 1 },
+    },
+    commands: {},
+    chain() {
+      let pendingSel: { from: number; to: number } | null = null
+      let pendingBold = false
+      const api = {
+        setMeta() { return api },
+        setTextSelection(sel: { from: number; to: number }) {
+          pendingSel = { from: sel.from, to: sel.to }
+          return api
+        },
+        setBold() {
+          pendingBold = true
+          return api
+        },
+        run() {
+          if (pendingSel) appliedSelections.push(pendingSel)
+          if (pendingBold) setBoldCalls += 1
+          return true
+        },
+      }
+      return api
+    },
+  }
+
+  // 21a. Unique target word with non-matching before/after returns MATCH_NOT_FOUND without mutating document.
+  const mismatchBefore = formatWordTextEnhanced(anchorEditor, {
+    action: 'formatText',
+    search: 'keyword',
+    before: 'NonExistent',
+    bold: true,
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(mismatchBefore.success, false)
+  assert.equal(mismatchBefore.changed, false)
+  assert.equal(mismatchBefore.error, 'MATCH_NOT_FOUND')
+  assert.equal(setBoldCalls, 0, 'non-matching before anchor must not invoke formatting')
+
+  const mismatchAfter = formatWordTextEnhanced(anchorEditor, {
+    action: 'formatText',
+    search: 'keyword',
+    after: 'NonExistent',
+    bold: true,
+  }) as { success: boolean; changed?: boolean; error?: string }
+  assert.equal(mismatchAfter.success, false)
+  assert.equal(mismatchAfter.changed, false)
+  assert.equal(mismatchAfter.error, 'MATCH_NOT_FOUND')
+  assert.equal(setBoldCalls, 0, 'non-matching after anchor must not invoke formatting')
+
+  // 21b. Duplicate target word disambiguated by before/after formats the exact matching paragraph.
+  const disambiguated = formatWordTextEnhanced(anchorEditor, {
+    action: 'formatText',
+    search: 'target',
+    before: 'Gamma ',
+    after: ' delta',
+    bold: true,
+  }) as { success: boolean; changed?: boolean; blockIndex?: number; applied?: string[] }
+  assert.equal(disambiguated.success, true)
+  assert.equal(disambiguated.changed, true)
+  assert.equal(disambiguated.blockIndex, 2, 'expected before/after anchors to disambiguate block 2')
+  assert.deepEqual(disambiguated.applied, ['bold'])
+  assert.equal(setBoldCalls, 1)
+
+  // 21c. Multiple matches remaining after before/after filtering apply occurrence against filtered candidates.
+  const ambiguousFiltered = formatWordTextEnhanced(anchorEditor, {
+    action: 'formatText',
+    search: 'target',
+    before: 'Gamma ',
+    bold: true,
+  }) as { success: boolean; error?: string; matchCount?: number; candidates?: Array<{ occurrence: number; blockIndex: number }> }
+  assert.equal(ambiguousFiltered.success, false)
+  assert.equal(ambiguousFiltered.error, 'AMBIGUOUS_MATCH')
+  assert.equal(ambiguousFiltered.matchCount, 2)
+  assert.deepEqual(
+    ambiguousFiltered.candidates?.map((c) => ({ occurrence: c.occurrence, blockIndex: c.blockIndex })),
+    [
+      { occurrence: 1, blockIndex: 2 },
+      { occurrence: 2, blockIndex: 3 },
+    ],
+  )
+
+  const filteredOcc2 = formatWordTextEnhanced(anchorEditor, {
+    action: 'formatText',
+    search: 'target',
+    before: 'Gamma ',
+    occurrence: 2,
+    bold: true,
+  }) as { success: boolean; blockIndex?: number }
+  assert.equal(filteredOcc2.success, true)
+  assert.equal(filteredOcc2.blockIndex, 3, 'occurrence=2 after before="Gamma " must select block 3')
+
+  const filteredOccOob = formatWordTextEnhanced(anchorEditor, {
+    action: 'formatText',
+    search: 'target',
+    before: 'Gamma ',
+    occurrence: 3,
+    bold: true,
+  }) as { success: boolean; error?: string; matchCount?: number }
+  assert.equal(filteredOccOob.success, false)
+  assert.equal(filteredOccOob.error, 'OCCURRENCE_OUT_OF_RANGE')
+  assert.equal(filteredOccOob.matchCount, 2)
+}
+
+// 22. runToggle fallback to toggleBold/toggleItalic handles partially marked ranges under standard ProseMirror toggleMark semantics.
+{
+  // Simulates standard ProseMirror toggleMark(markType):
+  // if any text node overlapping [from, to] already has the mark, remove it across [from, to];
+  // otherwise add the mark across [from, to].
+  const createProseMirrorToggleEditor = (runs: MockTextNode[]) => {
+    const para = makeContainer('paragraph', runs, {}, true)
+    const doc = makeDoc([para])
+    const toggleCalls: string[] = []
+    let activeSelection = { from: 1, to: 1 }
+
+    const applyProseMirrorToggleMark = (markName: string, range: { from: number; to: number }) => {
+      const overlapping: MockTextNode[] = []
+      let pos = 1 // inside paragraph content
+      for (const node of para.children as MockTextNode[]) {
+        const nodeEnd = pos + node.text.length
+        if (nodeEnd > range.from && pos < range.to) {
+          overlapping.push(node)
+        }
+        pos = nodeEnd
+      }
+      const anyHasMark = overlapping.some((n) => n.marks.some((m) => m.type === markName))
+      for (const node of overlapping) {
+        if (anyHasMark) {
+          node.marks = node.marks.filter((m) => m.type !== markName)
+        } else if (!node.marks.some((m) => m.type === markName)) {
+          node.marks = [...node.marks, { type: markName }]
+        }
+      }
+    }
+
+    const editor = {
+      state: {
+        doc,
+        selection: { from: 1, to: 1 },
+      },
+      commands: {},
+      chain() {
+        const queuedOps: Array<() => void> = []
+        const api = {
+          setMeta() { return api },
+          setTextSelection(sel: { from: number; to: number }) {
+            queuedOps.push(() => {
+              activeSelection = { from: sel.from, to: sel.to }
+              editor.state.selection = { from: sel.from, to: sel.to }
+            })
+            return api
+          },
+          toggleBold() {
+            toggleCalls.push('toggleBold')
+            queuedOps.push(() => applyProseMirrorToggleMark('bold', activeSelection))
+            return api
+          },
+          toggleItalic() {
+            toggleCalls.push('toggleItalic')
+            queuedOps.push(() => applyProseMirrorToggleMark('italic', activeSelection))
+            return api
+          },
+          run() {
+            for (const op of queuedOps) op()
+            return true
+          },
+        }
+        return api
+      },
+    }
+
+    return { editor, para, toggleCalls }
+  }
+
+  // 22a. Partially bold selection ("Hello" bold + " world" plain) with bold: true -> double toggle -> entire span bold.
+  {
+    const { editor, para, toggleCalls } = createProseMirrorToggleEditor([
+      makeText('Hello', [{ type: 'bold' }]),
+      makeText(' world', []),
+    ])
+    const res = formatWordTextEnhanced(editor, {
+      action: 'formatText',
+      search: 'Hello world',
+      bold: true,
+    }) as { success: boolean; applied?: string[] }
+    assert.equal(res.success, true)
+    assert.deepEqual(res.applied, ['bold'])
+    assert.deepEqual(toggleCalls, ['toggleBold', 'toggleBold'], 'expected two toggleBold calls for partially bold span when bold: true')
+    assert.ok(
+      (para.children as MockTextNode[]).every((n) => n.marks.some((m) => m.type === 'bold')),
+      'entire partially bold span must end up bold after bold: true',
+    )
+  }
+
+  // 22b. Partially bold selection with bold: false -> single toggle -> entire span unbolded.
+  {
+    const { editor, para, toggleCalls } = createProseMirrorToggleEditor([
+      makeText('Hello', [{ type: 'bold' }]),
+      makeText(' world', []),
+    ])
+    const res = formatWordTextEnhanced(editor, {
+      action: 'formatText',
+      search: 'Hello world',
+      bold: false,
+    }) as { success: boolean; applied?: string[] }
+    assert.equal(res.success, true)
+    assert.deepEqual(res.applied, ['unset:bold'])
+    assert.deepEqual(toggleCalls, ['toggleBold'], 'expected single toggleBold call for partially bold span when bold: false')
+    assert.ok(
+      (para.children as MockTextNode[]).every((n) => !n.marks.some((m) => m.type === 'bold')),
+      'entire partially bold span must have bold removed after bold: false',
+    )
+  }
+
+  // 22c. Already fully bold selection with bold: true -> 0 toggle calls (idempotent, does not clear bold).
+  {
+    const { editor, para, toggleCalls } = createProseMirrorToggleEditor([
+      makeText('Hello', [{ type: 'bold' }]),
+      makeText(' world', [{ type: 'bold' }]),
+    ])
+    const res = formatWordTextEnhanced(editor, {
+      action: 'formatText',
+      search: 'Hello world',
+      bold: true,
+    }) as { success: boolean; applied?: string[] }
+    assert.equal(res.success, true)
+    assert.deepEqual(res.applied, ['bold'])
+    assert.deepEqual(toggleCalls, [], 'already fully bold span must not invoke toggleBold when bold: true')
+    assert.ok(
+      (para.children as MockTextNode[]).every((n) => n.marks.some((m) => m.type === 'bold')),
+      'already fully bold span must retain bold mark',
+    )
+  }
+
+  // 22d. Partially italic selection in unchained direct mode where first toggleItalic returns false -> aborts immediately without second call.
+  {
+    const partialItalicPara = makeContainer('paragraph', [
+      makeText('Part1', [{ type: 'italic' }]),
+      makeText('Part2', []),
+    ], {}, true)
+    let toggleItalicCount = 0
+    const rejectingDirectEditor = {
+      state: {
+        doc: makeDoc([partialItalicPara]),
+        selection: { from: 1, to: 1 },
+      },
+      commands: {
+        setTextSelection() { return true },
+        toggleItalic() {
+          toggleItalicCount += 1
+          return false
+        },
+      },
+    }
+    const res = formatWordTextEnhanced(rejectingDirectEditor, {
+      action: 'formatText',
+      search: 'Part1Part2',
+      italic: true,
+    }) as { success: boolean; changed?: boolean; error?: string }
+    assert.equal(res.success, false)
+    assert.equal(res.changed, false)
+    assert.match(res.error ?? '', /toggleItalic/)
+    assert.equal(toggleItalicCount, 1, 'rejected first toggleItalic must abort immediately without a second invocation')
+  }
+}
+
 console.log('word agent ops atomic chain & selection restore: ok')
