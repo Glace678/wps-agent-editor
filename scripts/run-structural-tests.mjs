@@ -304,6 +304,7 @@ export const STRUCTURAL_TESTS = [
   'test-word-toolbar-overflow.mjs',
   'test-xlsx-export-fast-path.ts',
   'test-xlsx-import-bounds.ts',
+  'test-xlsx-workbook-cache.ts',
 ]
 
 const NEEDS_TSX = new Set([
