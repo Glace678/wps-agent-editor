@@ -33,7 +33,16 @@ const committedPatches = [
   'patches/superdoc+1.44.0.patch',
 ]
 for (const patchFile of committedPatches) {
-  check(existsSync(path.join(root, patchFile)), `missing committed engine patch: ${patchFile}`)
+  const fullPatchPath = path.join(root, patchFile)
+  const exists = existsSync(fullPatchPath)
+  check(exists, `missing committed engine patch: ${patchFile}`)
+  if (exists) {
+    const patchText = readText(fullPatchPath)
+    check(
+      !/^\+[^\n]*\n\\ No newline at end of file$/m.test(patchText),
+      `${patchFile} has an added line immediately followed by '\\ No newline at end of file' (patch-package@8.0.1 drops the added line on npm ci)`,
+    )
+  }
 }
 const patchesDir = path.join(root, 'patches')
 const committedPatchSet = new Set(committedPatches)
