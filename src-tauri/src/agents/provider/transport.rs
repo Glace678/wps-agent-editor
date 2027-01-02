@@ -416,7 +416,8 @@ async fn send_provider_payload_streaming_with_timeouts(
             return Err(AppError::new(
                 codes::PROVIDER_ERROR,
                 explicit_error_event_message(&value, &event.data),
-            ));
+            )
+            .with_retryable(is_transient_provider_error(&value)));
         }
         if let Some(observer) = observer {
             observer(&event.event, &value)?;
