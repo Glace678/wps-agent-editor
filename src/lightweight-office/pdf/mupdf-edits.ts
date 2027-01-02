@@ -16,7 +16,7 @@ import { detectImageMime } from './pdf-image-header'
 import { PdfWorkerError, mupdf, trimStore, type OpenDocumentState } from './mupdf-engine'
 import { denormalizeQuad, denormalizeRect, getPageRotation, normalizePdfRotation, pageBounds } from './mupdf-geometry'
 import { checkpointDocumentJournal, findAnnotationOnPage, findEditableAnnotation, getJournalStepCount, invalidateAnnotationIndex, isAnnotationIndexReady, readWaeRecord, writeMetadata } from './mupdf-annotations'
-import { applyStampAppearance, applyTextAppearance, updateStampAppearanceRect, updateTextAppearanceRect } from './mupdf-appearance'
+import { applyStampAppearance, applyTextAppearance, repositionAnnotationAppearance } from './mupdf-appearance'
 import { collectWaeAnnotationIds, graftPagesWithAnnotations } from './mupdf-graft'
 import { removeTargetedPageImage } from './mupdf-image-delete'
 
@@ -419,7 +419,7 @@ export function updateAnnotationGeometry(
         : null
       const appearanceRotation = record.appearanceRotation ?? existing?.appearanceRotation ?? pageRotation
       if (appearanceRotation !== pageRotation) {
-        updateTextAppearanceRect(state, located.page, located.annotation, {
+        repositionAnnotationAppearance(state, located.page, located.annotation, {
           ...record,
           appearanceRotation,
         })
@@ -427,7 +427,7 @@ export function updateAnnotationGeometry(
         applyTextAppearance(state, located.page, located.annotation, record)
       }
     } else if (record.type === 'image') {
-      updateStampAppearanceRect(state, located.page, located.annotation, record)
+      repositionAnnotationAppearance(state, located.page, located.annotation, record)
     } else if (located.annotation.hasRect()) {
       located.annotation.setRect(denormalizeRect(located.page, record.rect))
       located.annotation.setModificationDate(new Date())

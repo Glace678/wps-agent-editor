@@ -573,7 +573,7 @@ export function applyStampAppearance(
   })
 }
 
-function repositionAnnotationAppearance(
+export function repositionAnnotationAppearance(
   state: OpenDocumentState,
   page: InstanceType<typeof mupdf.PDFPage>,
   annotation: InstanceType<typeof mupdf.PDFAnnotation>,
@@ -630,22 +630,4 @@ function repositionAnnotationAppearance(
     }
     writeMetadata(state, annotation, storedRecord)
   })
-}
-
-export function updateStampAppearanceRect(
-  state: OpenDocumentState,
-  page: InstanceType<typeof mupdf.PDFPage>,
-  annotation: InstanceType<typeof mupdf.PDFAnnotation>,
-  record: PdfImageAnnotationRecord,
-): void {
-  repositionAnnotationAppearance(state, page, annotation, record)
-}
-
-export function updateTextAppearanceRect(
-  state: OpenDocumentState,
-  page: InstanceType<typeof mupdf.PDFPage>,
-  annotation: InstanceType<typeof mupdf.PDFAnnotation>,
-  record: PdfTextAnnotationRecord,
-): void {
-  repositionAnnotationAppearance(state, page, annotation, record)
 }
