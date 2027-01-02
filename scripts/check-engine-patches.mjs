@@ -292,7 +292,13 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('function isCellNoWrapEnabled(cell)')
+      && source.includes('function isCellTcFitTextEnabled(cell)')
+      && source.includes('function applyTableCellNoWrapAndFitTextStyles(')
+      && source.includes('if (cellNoWrap && !cellTcFitText) minContentWidthPx = maxContentWidthPx;')
+      && source.includes('const cellSingleLineBudget = cellNoWrap || cellTcFitText;')
+      && source.includes('lineEl.dataset.superdocTcFitText = "compress";'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -398,7 +404,11 @@ for (const chunk of converterChunks) {
       && source.includes('__superdoc_hydrated_blob_registry__')
       && source.includes('#appendXml(node, out, insideDeletion = false, isRoot = false)')
       && source.includes('this._transientExportMedia = transientMedia;')
-      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);'),
+      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);')
+      && source.includes('const cellNoWrap = resolvedTcProps?.noWrap !== void 0 ? resolvedTcProps.noWrap === true : inlineTcProps?.noWrap === true;')
+      && source.includes('const cellTcFitText = resolvedTcProps?.tcFitText !== void 0 ? resolvedTcProps.tcFitText === true : inlineTcProps?.tcFitText === true;')
+      && source.includes('if (cellNoWrap) cellAttrs.noWrap = true;')
+      && source.includes('if (cellTcFitText) cellAttrs.tcFitText = true;'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
