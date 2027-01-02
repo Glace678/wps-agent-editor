@@ -1142,6 +1142,7 @@ fn is_blocked_metadata_ipv6(ip: Ipv6Addr) -> bool {
         return is_blocked_metadata_ipv4(v4) || v4.is_loopback();
     }
     let segments = ip.segments();
+    let o = ip.octets();
     // IPv4-translated addresses (::ffff:0:0:0/96, RFC 2765).
     if segments[..6] == [0, 0, 0, 0, 0xffff, 0] {
         return true;
@@ -1151,7 +1152,7 @@ fn is_blocked_metadata_ipv6(ip: Ipv6Addr) -> bool {
         let v4 = Ipv4Addr::from(((segments[6] as u32) << 16) | (segments[7] as u32));
         return is_blocked_metadata_ipv4(v4) || v4.is_loopback();
     }
-    // NAT64 Local-Use Prefix (64:ff9b:1::/48, RFC 8215).
+    // NAT64 Local-Use Prefix (64:ff9b:1::/48, RFC 8215 / RFC 6052).
     if segments[..3] == [0x0064, 0xff9b, 0x0001] {
         if segments[3..] == [0, 0, 0, 0, 0] {
             return true;
@@ -1162,14 +1163,30 @@ fn is_blocked_metadata_ipv6(ip: Ipv6Addr) -> bool {
                 return true;
             }
         }
-        if (segments[3] != 0 || segments[4] != 0 || segments[5] != 0) && (segments[4] >> 8) == 0 {
-            let [b0, b1] = segments[3].to_be_bytes();
-            let b2 = (segments[4] & 0x00ff) as u8;
-            let b3 = (segments[5] >> 8) as u8;
-            let v4_48 = Ipv4Addr::new(b0, b1, b2, b3);
+        if (segments[3] != 0 || segments[4] != 0 || segments[5] != 0) && o[8] == 0 {
+            let v4_48 = Ipv4Addr::new(o[6], o[7], o[9], o[10]);
             if is_blocked_metadata_ipv4(v4_48) || v4_48.is_loopback() {
                 return true;
             }
+            if o[7] != 0 {
+                let v4_56 = Ipv4Addr::new(o[7], o[9], o[10], o[11]);
+                if is_blocked_metadata_ipv4(v4_56) || v4_56.is_loopback() {
+                    return true;
+                }
+            }
+            if o[9] != 0 {
+                let v4_64 = Ipv4Addr::new(o[9], o[10], o[11], o[12]);
+                if is_blocked_metadata_ipv4(v4_64) || v4_64.is_loopback() {
+                    return true;
+                }
+            }
+        }
+    }
+    // 6to4 (2002::/16, RFC 3056).
+    if segments[0] == 0x2002 {
+        let v4_6to4 = Ipv4Addr::new(o[2], o[3], o[4], o[5]);
+        if is_blocked_metadata_ipv4(v4_6to4) || v4_6to4.is_loopback() {
+            return true;
         }
     }
     ip == AWS_IMDS_V6
@@ -2376,7 +2393,15 @@ mod tests {
             "https://[64:ff9b:1::169.254.169.254]/latest",
             "https://[64:ff9b:1::127.0.0.1]/latest",
             "https://[64:ff9b:1:a9fe:00a9:fe00::]/latest",
+            "https://[64:ff9b:1:01a9:00fe:a9fe::]/latest",
+            "https://[64:ff9b:1:017f:0000:0001::]/latest",
+            "https://[64:ff9b:1:0102:00a9:fea9:fe00::]/latest",
+            "https://[64:ff9b:1:0102:0064:6464:c800::]/latest",
             "https://[64:ff9b:1::]/latest",
+            "https://[2002:a9fe:a9fe::1]/latest",
+            "https://[2002:6464:64c8::1]/latest",
+            "https://[2002:7f00:0001::1]/latest",
+            "https://[2002:0000:0000::1]/latest",
             "https://[::ffff:0:169.254.169.254]/latest",
             "https://[::ffff:0:100.100.100.200]/latest",
             "https://metadata.google.internal/computeMetadata/v1",
@@ -2398,13 +2423,59 @@ mod tests {
             "https://[64:ff9b::8.8.8.8]/v1",
             "https://[64:ff9b:1::8.8.8.8]/v1",
             "https://[64:ff9b:1:0808:0008:0800::]/v1",
+            "https://[64:ff9b:1:0808:0000:0800::]/v1",
+            "https://[2002:5db8:d822::1]/v1",
             "https://[fd12:3456::1]/v1",
+            "https://[::1]/v1",
+            "http://[::1]:8080/v1",
         ] {
             assert!(
                 validate_base_url(allowed).is_ok(),
                 "expected {allowed} to be accepted"
             );
         }
+    }
+
+    #[test]
+    fn validate_resolved_ips_blocks_nat64_56_64_and_6to4_and_allows_safe_ipv6() {
+        for blocked_ip in [
+            "64:ff9b:1:01a9:00fe:a9fe::",
+            "64:ff9b:1:017f:0000:0001::",
+            "64:ff9b:1:0102:00a9:fea9:fe00::",
+            "64:ff9b:1:0102:0064:6464:c800::",
+            "2002:a9fe:a9fe::1",
+            "2002:6464:64c8::1",
+            "2002:7f00:0001::1",
+            "2002:0000:0000::1",
+        ] {
+            let ip: IpAddr = blocked_ip.parse().unwrap();
+            let err = validate_resolved_ips("rebind.example", vec![SocketAddr::new(ip, 443)])
+                .expect_err(&format!("expected {blocked_ip} to be rejected"));
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+
+        for allowed_ip in [
+            "2002:5db8:d822::1",
+            "64:ff9b:1::8.8.8.8",
+            "64:ff9b:1:0808:0008:0800::",
+            "64:ff9b:1:0808:0000:0800::",
+            "fd12:3456::1",
+        ] {
+            let ip: IpAddr = allowed_ip.parse().unwrap();
+            assert!(
+                validate_resolved_ips("allowed.example", vec![SocketAddr::new(ip, 443)]).is_ok(),
+                "expected {allowed_ip} to be allowed"
+            );
+        }
+
+        assert!(
+            validate_resolved_ips(
+                "localhost",
+                vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443)]
+            )
+            .is_ok(),
+            "expected ::1 to be allowed for localhost"
+        );
     }
 
     #[tokio::test]
