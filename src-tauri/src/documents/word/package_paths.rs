@@ -53,26 +53,51 @@ pub(super) fn resolve_relationship_target(owner: &str, target: &str) -> Option<S
         || target.contains('\\')
         || target.contains(['?', '#'])
         || target.contains("://")
+        || target.starts_with("//")
+        || (!target.starts_with('/')
+            && target
+                .split('/')
+                .next()
+                .is_some_and(|segment| segment.contains(':')))
     {
         return None;
     }
-    let decoded = percent_encoding::percent_decode_str(target)
-        .decode_utf8()
-        .ok()?;
-    let mut segments = if decoded.starts_with('/') {
+    let (is_root_relative, raw_path) = match target.strip_prefix('/') {
+        Some(rest) => (true, rest),
+        None => (false, target),
+    };
+    if raw_path.is_empty() || raw_path.ends_with('/') {
+        return None;
+    }
+    let mut segments = if is_root_relative {
         Vec::new()
     } else if let Some((directory, _)) = owner.rsplit_once('/') {
         directory.split('/').map(str::to_owned).collect::<Vec<_>>()
     } else {
         Vec::new()
     };
-    for segment in decoded.trim_start_matches('/').split('/') {
-        match segment {
-            "" | "." => {}
+    for raw_segment in raw_path.split('/') {
+        match raw_segment {
+            "" => return None,
+            "." => {}
             ".." => {
                 segments.pop()?;
             }
-            value => segments.push(value.to_owned()),
+            value => {
+                let decoded = percent_encoding::percent_decode_str(value)
+                    .decode_utf8()
+                    .ok()?;
+                if decoded.is_empty()
+                    || decoded == "."
+                    || decoded == ".."
+                    || decoded
+                        .chars()
+                        .any(|ch| matches!(ch, '/' | '\\' | '?' | '#') || ch.is_ascii_control())
+                {
+                    return None;
+                }
+                segments.push(decoded.into_owned());
+            }
         }
     }
     let resolved = segments.join("/");

@@ -1515,3 +1515,87 @@ fn prefixed_rels_reject_external_targets_and_malformed_namespaces() {
         "invalid-document"
     );
 }
+
+#[test]
+fn resolve_relationship_target_rejects_uri_smuggling_and_malformed_paths() {
+    let malformed_targets = [
+        // Protocol-relative network path
+        "//evil.com/word/document.xml",
+        // Leading multi-slash and empty path segments
+        "///word//document.xml",
+        "word//document.xml",
+        "/word//document.xml",
+        "/",
+        "media/",
+        "/word/media/",
+        // Percent-encoded slash traversal
+        "media/..%2Fdocument.xml",
+        "media/..%2fdocument.xml",
+        // Percent-encoded backslash
+        "media%5Cimage1.png",
+        "media%5cimage1.png",
+        // Percent-encoded query and fragment
+        "media/img%3Fv=1%23frag.png",
+        "media/img%3fv=1.png",
+        "media/img%23frag.png",
+        // Scheme URIs without // and Windows drive paths
+        "mailto:test@example.com",
+        "javascript:alert(1)",
+        "file:/etc/passwd",
+        "C:/word/document.xml",
+        "/C%3A/word/document.xml",
+        // Percent-encoded dot segments
+        "media/%2e%2e/document.xml",
+        "media/%2E%2E/document.xml",
+        "media/.%2e/document.xml",
+        "media/%2e/image1.png",
+        // Percent-encoded NUL, ASCII control characters, and invalid UTF-8
+        "media/img%00.png",
+        "media/img%1F.png",
+        "media/img%7F.png",
+        "media/%FF.png",
+        // Escaping package root
+        "../../outside.xml",
+        "/../outside.xml",
+    ];
+    for target in malformed_targets {
+        assert_eq!(
+            resolve_relationship_target("word/document.xml", target),
+            None,
+            "expected malformed target {target:?} to be rejected"
+        );
+    }
+
+    assert_eq!(
+        resolve_relationship_target("word/document.xml", "media/image1.png"),
+        Some("word/media/image1.png".to_owned())
+    );
+    assert_eq!(
+        resolve_relationship_target("word/document.xml", "./media/image1.png"),
+        Some("word/media/image1.png".to_owned())
+    );
+    assert_eq!(
+        resolve_relationship_target("word/document.xml", "../media/image1.png"),
+        Some("media/image1.png".to_owned())
+    );
+    assert_eq!(
+        resolve_relationship_target("word/headers/header1.xml", "../media/image1.png"),
+        Some("word/media/image1.png".to_owned())
+    );
+    assert_eq!(
+        resolve_relationship_target("word/document.xml", "/word/media/image1.png"),
+        Some("word/media/image1.png".to_owned())
+    );
+    assert_eq!(
+        resolve_relationship_target("word/document.xml", "media/my%20image%20%E5%9B%BE.png"),
+        Some("word/media/my image 图.png".to_owned())
+    );
+    assert_eq!(
+        resolve_relationship_target("", "word/document.xml"),
+        Some("word/document.xml".to_owned())
+    );
+    assert_eq!(
+        resolve_relationship_target("", "/word/document.xml"),
+        Some("word/document.xml".to_owned())
+    );
+}
