@@ -197,6 +197,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-organizer-thumbnails.ts',
   'test-pdf-outline-and-links.ts',
   'test-pdf-page-organization.ts',
+  'test-pdf-page-text-cache-budget.ts',
   'test-pdf-page-visibility-perf.ts',
   'test-pdf-print-controller.ts',
   'test-pdf-quadpoints-overlay-and-selection.ts',
