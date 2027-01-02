@@ -382,7 +382,15 @@ async fn save_binary_with_grant_resolved(
         .access
         .ensure_grant_active(owner, grant_id, &path, true, Some(false))?;
     verify_save_baseline(&path, expected_baseline, force_overwrite)?;
-    let history_warning = files.history.write_with_snapshot(&path, data).await?;
+    let history_warning = if force_overwrite {
+        let (_, warning) = files
+            .history
+            .write_with_forced_snapshot_owned(&path, data.to_vec())
+            .await?;
+        warning
+    } else {
+        files.history.write_with_snapshot(&path, data).await?
+    };
     converter::seed_word_cache(&path, data).await;
     agent_runtime.evict_attachment_cache_for_path(&path);
     crate::documents::index::evict_document_index_for_path(&path);
@@ -486,10 +494,18 @@ async fn save_text_with_grant_resolved(
         .access
         .ensure_grant_active(owner, grant_id, &resolved, true, Some(false))?;
     verify_save_baseline(&resolved, expected_baseline, force_overwrite)?;
-    let history_warning = files
-        .history
-        .write_with_snapshot_owned(&resolved, data)
-        .await?;
+    let history_warning = if force_overwrite {
+        let (_, warning) = files
+            .history
+            .write_with_forced_snapshot_owned(&resolved, data)
+            .await?;
+        warning
+    } else {
+        files
+            .history
+            .write_with_snapshot_owned(&resolved, data)
+            .await?
+    };
     agent_runtime.evict_attachment_cache_for_path(&resolved);
     crate::documents::index::evict_document_index_for_path(&resolved);
     if let Err(error) = files
@@ -2447,5 +2463,159 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(std::fs::read(&canonical).unwrap(), loser_bytes);
+    }
+
+    #[tokio::test]
+    async fn force_overwrite_text_save_captures_snapshot_within_throttle_window() {
+        use crate::files::{access::GrantSource, FileServices};
+
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let runtime = crate::agents::runtime::AgentRuntime::default();
+
+        let target = temp.path().join("conflict-note.md");
+        tokio::fs::write(&target, "v0-initial-content")
+            .await
+            .unwrap();
+        let canonical = tokio::fs::canonicalize(&target).await.unwrap();
+
+        // Simulate files_open capturing the initial v0 snapshot.
+        assert!(files.history.snapshot(&canonical, false).await.unwrap());
+        let after_open = files.history.list(&canonical).await.unwrap();
+        assert_eq!(after_open.len(), 1);
+
+        let grant_a = files
+            .access
+            .grant_existing("win-a", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+        let grant_b = files
+            .access
+            .grant_existing("win-b", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+
+        // Window 1 saves E1 within the 5-minute throttle window (snapshot skipped).
+        let e1 = "E1-saved-by-window-1";
+        save_text_with_grant_resolved(
+            &files,
+            &runtime,
+            "win-a",
+            &grant_a.path,
+            &grant_a.grant_id,
+            e1.to_owned(),
+            "utf-8".to_owned(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&canonical).unwrap(), e1);
+        assert_eq!(files.history.list(&canonical).await.unwrap().len(), 1);
+
+        // Window 2 force-overwrites with E2; E1 must be snapshotted despite throttle.
+        let e2 = "E2-force-overwritten-by-window-2";
+        let (history_warning, _) = save_text_with_grant_resolved(
+            &files,
+            &runtime,
+            "win-b",
+            &grant_b.path,
+            &grant_b.grant_id,
+            e2.to_owned(),
+            "utf-8".to_owned(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(history_warning.is_none());
+        assert_eq!(std::fs::read_to_string(&canonical).unwrap(), e2);
+
+        let versions = files.history.list(&canonical).await.unwrap();
+        assert_eq!(versions.len(), 2);
+        let e1_version = &versions[0];
+        assert_eq!(e1_version.size, e1.len() as u64);
+
+        let restore_outcome = files
+            .history
+            .restore(&canonical, &e1_version.id)
+            .await
+            .unwrap();
+        assert!(restore_outcome.restored);
+        assert!(restore_outcome.history_warning.is_none());
+        assert_eq!(std::fs::read_to_string(&canonical).unwrap(), e1);
+    }
+
+    #[tokio::test]
+    async fn force_overwrite_binary_save_captures_snapshot_and_restores_losslessly() {
+        use crate::files::{access::GrantSource, FileServices};
+
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let runtime = crate::agents::runtime::AgentRuntime::default();
+
+        let target = temp.path().join("conflict-doc.bin");
+        let v0: Vec<u8> = vec![0x00, 0x01, 0x02, 0x03, 0xfe, 0xff];
+        tokio::fs::write(&target, &v0).await.unwrap();
+        let canonical = tokio::fs::canonicalize(&target).await.unwrap();
+
+        // Simulate files_open capturing the initial v0 snapshot.
+        assert!(files.history.snapshot(&canonical, false).await.unwrap());
+        assert_eq!(files.history.list(&canonical).await.unwrap().len(), 1);
+
+        let grant_a = files
+            .access
+            .grant_existing("win-a", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+        let grant_b = files
+            .access
+            .grant_existing("win-b", &canonical, true, GrantSource::Dialog)
+            .unwrap();
+
+        // Window 1 saves E1 within the 5-minute throttle window (snapshot skipped).
+        let e1: Vec<u8> = vec![0x50, 0x4b, 0x03, 0x04, 0xde, 0xad, 0xbe, 0xef, 0x00, 0x7f];
+        save_binary_with_grant_resolved(
+            &files,
+            &runtime,
+            "win-a",
+            &grant_a.grant_id,
+            &e1,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&canonical).unwrap(), e1);
+        assert_eq!(files.history.list(&canonical).await.unwrap().len(), 1);
+
+        // Window 2 force-overwrites with E2; E1 must be snapshotted despite throttle.
+        let e2: Vec<u8> = vec![0x50, 0x4b, 0x05, 0x06, 0xca, 0xfe, 0xba, 0xbe];
+        let (history_warning, _) = save_binary_with_grant_resolved(
+            &files,
+            &runtime,
+            "win-b",
+            &grant_b.grant_id,
+            &e2,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(history_warning.is_none());
+        assert_eq!(std::fs::read(&canonical).unwrap(), e2);
+
+        let versions = files.history.list(&canonical).await.unwrap();
+        assert_eq!(versions.len(), 2);
+        let e1_version = &versions[0];
+        assert_eq!(e1_version.size, e1.len() as u64);
+
+        let restore_outcome = files
+            .history
+            .restore(&canonical, &e1_version.id)
+            .await
+            .unwrap();
+        assert!(restore_outcome.restored);
+        assert!(restore_outcome.history_warning.is_none());
+        assert_eq!(std::fs::read(&canonical).unwrap(), e1);
     }
 }
