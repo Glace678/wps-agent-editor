@@ -3,7 +3,7 @@ import type { Cell, CellMatrix, Sheet } from '@fortune-sheet/core'
 /** Style fields that make an otherwise-empty cell document content. */
 const STYLE_CELL_KEYS = [
   'bg', 'ff', 'fc', 'bl', 'it', 'fs', 'cl', 'un', 'vt', 'ht',
-  'tb', 'tr', 'rt', 'mc', 'qp', 'ct', 'ps', 'bd',
+  'tb', 'tr', 'rt', 'mc', 'qp', 'ct', 'ps', 'bd', '_xlsxProtection',
 ] as const
 
 /**

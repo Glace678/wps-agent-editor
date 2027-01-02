@@ -84,6 +84,7 @@ const EXTENDED_STYLE_CELL_KEYS = [
   'xlsxUnderline',
   'xlsxVertAlign',
   'xlsxVerticalAlign',
+  '_xlsxProtection',
 ] as const
 
 const STYLE_CELL_KEYS = [

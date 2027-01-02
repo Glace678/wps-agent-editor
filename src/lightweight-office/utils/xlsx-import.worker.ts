@@ -31,6 +31,10 @@ async function handleImportRequest(request: XlsxImportWorkerRequest): Promise<vo
           ...(imported.workbookMetadata.importedSheetNames
             ? { importedSheetNames: imported.workbookMetadata.importedSheetNames }
             : {}),
+          ...(imported.workbookMetadata.sheetProtections
+            && Object.keys(imported.workbookMetadata.sheetProtections).length > 0
+            ? { sheetProtections: imported.workbookMetadata.sheetProtections }
+            : {}),
         }
       : undefined
     const payloadBuffer = encodeXlsxImportPayload({

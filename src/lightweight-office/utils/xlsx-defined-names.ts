@@ -34,6 +34,8 @@ export interface XlsxWorkbookMetadata {
   importedSheetNames?: Record<string, string>
   /** Snapshot of unmodeled OOXML parts for deterministic ZIP backfill on export. */
   preservedParts?: XlsxPreservedPartsSnapshot
+  /** Maps imported Fortune Sheet `sheet.id` -> raw `<sheetProtection .../>` XML tag. */
+  sheetProtections?: Record<string, string>
 }
 
 export interface ImportedSheetIdentity {
@@ -288,7 +290,10 @@ export function attachWorkbookMetadataToSheets(
   if (!sheets.length) {
     return
   }
-  if (!metadata?.definedNames?.length && !metadata?.preservedParts) {
+  const hasSheetProtections = Boolean(
+    metadata?.sheetProtections && Object.keys(metadata.sheetProtections).length > 0,
+  )
+  if (!metadata?.definedNames?.length && !metadata?.preservedParts && !hasSheetProtections) {
     return
   }
   for (const sheet of sheets) {
@@ -317,13 +322,16 @@ export function resolveWorkbookMetadata(
   const definedNames = explicitDefinedNames ?? carrier?.definedNames ?? explicitMetadata?.definedNames
   const importedSheetNames = carrier?.importedSheetNames ?? explicitMetadata?.importedSheetNames
   const preservedParts = carrier?.preservedParts ?? explicitMetadata?.preservedParts
-  if (!definedNames?.length && !preservedParts) {
+  const sheetProtections = carrier?.sheetProtections ?? explicitMetadata?.sheetProtections
+  const hasSheetProtections = Boolean(sheetProtections && Object.keys(sheetProtections).length > 0)
+  if (!definedNames?.length && !preservedParts && !hasSheetProtections) {
     return undefined
   }
   return {
     ...(definedNames?.length ? { definedNames } : {}),
     ...(importedSheetNames ? { importedSheetNames } : {}),
     ...(preservedParts ? { preservedParts } : {}),
+    ...(hasSheetProtections ? { sheetProtections } : {}),
   }
 }
 
