@@ -190,6 +190,49 @@ async function main(): Promise<void> {
   assert.equal(rustLoads, 2)
   assert.equal(registry.isRegistered('rust'), true)
 
+  // 8. getCodeLanguage / isCodeFile must ignore Object.prototype property names
+  //    while preserving .env.*, normal extensions, and special filenames.
+  const { getCodeLanguage, isCodeFile } = await import('../src/lib/code-languages')
+  const prototypePaths = [
+    'constructor',
+    'CONSTRUCTOR',
+    'src/file.constructor',
+    '__proto__',
+    'src/file.__proto__',
+    'toString',
+    'src/file.toString',
+    'hasOwnProperty',
+    'src/file.hasOwnProperty',
+    'valueOf',
+    '',
+    '/',
+    '\\',
+    'foo.',
+  ]
+  for (const samplePath of prototypePaths) {
+    assert.equal(
+      getCodeLanguage(samplePath),
+      null,
+      `Expected getCodeLanguage(${JSON.stringify(samplePath)}) to return null`,
+    )
+    assert.equal(
+      isCodeFile(samplePath),
+      false,
+      `Expected isCodeFile(${JSON.stringify(samplePath)}) to return false`,
+    )
+  }
+
+  assert.deepEqual(getCodeLanguage('.env'), { language: 'ini', label: 'Environment' })
+  assert.deepEqual(getCodeLanguage('.env.constructor'), { language: 'ini', label: 'Environment' })
+  assert.equal(getCodeLanguage('Dockerfile')?.language, 'dockerfile')
+  assert.equal(getCodeLanguage('Makefile')?.language, 'shell')
+  assert.equal(getCodeLanguage('CMakeLists.txt')?.language, 'plaintext')
+  assert.equal(getCodeLanguage('src/app.ts')?.language, 'typescript')
+  assert.equal(getCodeLanguage('src/App.TSX')?.language, 'typescript')
+  assert.equal(getCodeLanguage('tools/main.py')?.language, 'python')
+  assert.equal(isCodeFile('Dockerfile'), true)
+  assert.equal(isCodeFile('src/app.ts'), true)
+
   console.log('Monaco lazy language registration & fallback tests passed')
 }
 
