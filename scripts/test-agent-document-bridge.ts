@@ -9490,9 +9490,213 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyWordViewingModeWriteGuard(): Promise<void> {
+  const insertedContent: string[] = []
+  const appendedContent: Array<{ position: number; html: string }> = []
+  const replacements: Array<{ text: string; from: number; to: number }> = []
+  const commandCalls: Array<{ cmd: string; args: unknown[] }> = []
+  let dispatchCount = 0
+
+  const makeTr = () => {
+    const tr = {
+      setMeta() {
+        return tr
+      },
+      insertText(text: string, from: number, to: number) {
+        replacements.push({ text, from, to })
+        return tr
+      },
+      replaceWith() {
+        return tr
+      },
+      delete() {
+        return tr
+      },
+    }
+    return tr
+  }
+
+  const activeEditor = {
+    state: {
+      doc: {
+        content: { size: 12 },
+        textContent: 'Hello world',
+        descendants(visitor: (node: { isText: boolean; text: string }, position: number) => void) {
+          visitor({ isText: true, text: 'Hello world' }, 1)
+        },
+      },
+      get tr() {
+        return makeTr()
+      },
+    },
+    view: {
+      dispatch() {
+        dispatchCount += 1
+      },
+    },
+    commands: {
+      insertContent(text: string) {
+        insertedContent.push(text)
+        commandCalls.push({ cmd: 'insertContent', args: [text] })
+      },
+      insertContentAt(position: number, html: string) {
+        appendedContent.push({ position, html })
+        commandCalls.push({ cmd: 'insertContentAt', args: [position, html] })
+      },
+      setTextSelection(sel: unknown) {
+        commandCalls.push({ cmd: 'setTextSelection', args: [sel] })
+      },
+      setBold() {
+        commandCalls.push({ cmd: 'setBold', args: [] })
+      },
+    },
+  }
+
+  const events: DocumentEvent[] = []
+  const unsubscribe = documentBridge.subscribeDocumentEvents((event) => events.push(event))
+  const readonlyPath = 'readonly-word.docx'
+  registerFileGrant({ path: readonlyPath, grantId: 'grant-readonly-word' }, 'document')
+  useFileSessionStore.getState().setDocuments([readonlyPath], readonlyPath)
+  try {
+    documentBridge.setWord({ activeEditor } as never, readonlyPath)
+    documentBridge.setWordDocumentMode('viewing')
+    assert.equal(documentBridge.isWordViewingMode(), true)
+
+    const initialRevision = documentBridge.getState().revision
+
+    // 1. Single-step write commands must be blocked in viewing mode without dispatching or entering agentMutating.
+    const writeCommands = [
+      { action: 'replaceText' as const, search: 'Hello', replace: 'Hi', operationId: 'viewing-replace' },
+      { action: 'insertText' as const, text: 'Blocked insert', operationId: 'viewing-insert' },
+      { action: 'appendParagraph' as const, text: 'Blocked append', operationId: 'viewing-append' },
+      { action: 'formatText' as const, blockIndex: 1, bold: true, operationId: 'viewing-format' },
+      { action: 'editTable' as const, operation: 'set_cell', tableIndex: 1, row: 1, col: 1, text: 'Blocked', operationId: 'viewing-table' },
+      { action: 'deleteBlock' as const, blockIndex: 1, operationId: 'viewing-delete' },
+    ]
+    for (const cmd of writeCommands) {
+      const res = await documentBridge.execute(cmd) as {
+        success: boolean
+        changed?: boolean
+        errorCode?: string
+        error?: string
+        revision?: number
+      }
+      assert.equal(res.success, false, `${cmd.action} should fail in viewing mode`)
+      assert.equal(res.changed, false, `${cmd.action} should report changed: false in viewing mode`)
+      assert.equal(res.errorCode, 'READ_ONLY_MODE', `${cmd.action} should return READ_ONLY_MODE`)
+      assert.ok(typeof res.error === 'string' && res.error.length > 0, `${cmd.action} should include error message`)
+      assert.equal(res.revision, initialRevision)
+      assert.equal(documentBridge.isAgentMutating(), false)
+    }
+
+    // 2. batchEdits must also be blocked in viewing mode with zero dispatches.
+    const batchRes = await documentBridge.execute({
+      action: 'batchEdits',
+      operationId: 'viewing-batch',
+      edits: [
+        { tool: 'replace_text', args: { search: 'Hello', replace: 'Hi' } },
+        { tool: 'insert_text', args: { text: 'Blocked batch line', position: 'end' } },
+      ],
+    }) as {
+      success: boolean
+      changed?: boolean
+      errorCode?: string
+      error?: string
+      revision?: number
+    }
+    assert.equal(batchRes.success, false)
+    assert.equal(batchRes.changed, false)
+    assert.equal(batchRes.errorCode, 'READ_ONLY_MODE')
+    assert.ok(typeof batchRes.error === 'string' && batchRes.error.length > 0)
+    assert.equal(batchRes.revision, initialRevision)
+    assert.equal(dispatchCount, 0)
+    assert.equal(insertedContent.length, 0)
+    assert.equal(appendedContent.length, 0)
+    assert.equal(replacements.length, 0)
+    assert.equal(commandCalls.length, 0)
+    assert.equal(documentBridge.getState().revision, initialRevision)
+    assert.ok(events.some((event) => event.type === 'operation-rejected' && event.operationId === 'viewing-replace'))
+    assert.ok(events.some((event) => event.type === 'operation-rejected' && event.operationId === 'viewing-batch'))
+    assert.equal(events.some((event) => event.type === 'operation-prepared' && event.operationId === 'viewing-replace'), false)
+    assert.equal(events.some((event) => event.type === 'operation-applied' && event.operationId === 'viewing-replace'), false)
+
+    // 3. Read-only commands still succeed in viewing mode.
+    const readRes = await documentBridge.execute({ action: 'readDocument' }) as {
+      success: boolean
+      content?: string
+    }
+    assert.equal(readRes.success, true)
+    assert.equal(readRes.content, 'Hello world')
+
+    const locateRes = await documentBridge.execute({
+      action: 'locateDocument',
+      searchText: 'Hello',
+    }) as { success: boolean }
+    assert.equal(locateRes.success, true)
+
+    // 4. Queued write race condition: switching to viewing while queued must still block the queued write.
+    documentBridge.setWordDocumentMode('editing')
+    const firstOp = documentBridge.execute({ action: 'readDocument' })
+    const queuedWrite = documentBridge.execute({
+      action: 'replaceText',
+      search: 'Hello',
+      replace: 'Queued',
+      operationId: 'viewing-queued-replace',
+    })
+    documentBridge.setWordDocumentMode('viewing')
+    await firstOp
+    const queuedRes = await queuedWrite as {
+      success: boolean
+      changed?: boolean
+      errorCode?: string
+    }
+    assert.equal(queuedRes.success, false)
+    assert.equal(queuedRes.changed, false)
+    assert.equal(queuedRes.errorCode, 'READ_ONLY_MODE')
+    assert.equal(dispatchCount, 0)
+
+    // 5. Switching back to 'editing' or 'suggesting' restores normal writes.
+    documentBridge.setWordDocumentMode('editing')
+    const editingReplace = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'Hello',
+      replace: 'Hi',
+    }) as { success: boolean }
+    assert.equal(editingReplace.success, true)
+    assert.equal(dispatchCount, 1)
+
+    documentBridge.setWordDocumentMode('suggesting')
+    const suggestingInsert = await documentBridge.execute({
+      action: 'insertText',
+      text: 'Suggested edit',
+    }) as { success: boolean }
+    assert.equal(suggestingInsert.success, true)
+    assert.equal(insertedContent.length, 1)
+
+    // 6. clear() resets wordDocumentMode so a newly opened Word document is not stuck in viewing mode.
+    documentBridge.setWordDocumentMode('viewing')
+    documentBridge.clear()
+    documentBridge.setWord({ activeEditor } as never, 'fresh-word.docx')
+    assert.equal(documentBridge.isWordViewingMode(), false)
+    const freshReplace = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'Hello',
+      replace: 'Fresh',
+    }) as { success: boolean }
+    assert.equal(freshReplace.success, true)
+    assert.equal(dispatchCount, 2)
+  } finally {
+    unsubscribe()
+    forgetFileGrant(readonlyPath)
+    useFileSessionStore.getState().setDocuments([], null)
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
+  await verifyWordViewingModeWriteGuard()
   await verifyExcelAndPdfAdapters()
   await verifyExcelWorkbookCacheRangeSlicingAndByteBudget()
   await verifyReadOnlyPresentationAdapter()

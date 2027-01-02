@@ -348,6 +348,8 @@ const rollbackSnapshots = new Map<string, ActiveTabRollbackSnapshot>()
 let documentGeneration = 0
 let documentFileMeta: { fileLen?: number; modifiedNanos?: string | number } | null = null
 
+const WORD_VIEWING_READ_ONLY_ERROR = 'Word document is in viewing (read-only) mode and does not permit edits.'
+
 function isReadOnlyAction(action: AgentEditCommand['action']): boolean {
   return action === 'readDocument' || action === 'locateDocument'
 }
@@ -1495,6 +1497,23 @@ export const documentBridge = {
       { operationId, runId: command.runId },
       async () => {
         if (!stillCurrent()) return stale()
+        if (
+          !isReadOnlyAction(operation.action)
+          && state.kind === 'word'
+          && state.wordDocumentMode === 'viewing'
+        ) {
+          emitDocumentEvent('operation-rejected', operation, {
+            message: WORD_VIEWING_READ_ONLY_ERROR,
+          })
+          return {
+            success: false,
+            changed: false,
+            operationId,
+            revision: state.revision,
+            errorCode: 'READ_ONLY_MODE',
+            error: WORD_VIEWING_READ_ONLY_ERROR,
+          }
+        }
         const expectedRevision = operation.baseRevision !== undefined
           ? operation.baseRevision
           : boundTarget?.baseRevision
@@ -1796,6 +1815,13 @@ function validateBatchSubCommand(
   virtualState?: BatchValidationVirtualState,
   virtualBatchModule?: VirtualBatchStateModule,
 ): string | null {
+  if (
+    state.kind === 'word'
+    && state.wordDocumentMode === 'viewing'
+    && !isReadOnlyAction(sub.action)
+  ) {
+    return WORD_VIEWING_READ_ONLY_ERROR
+  }
   if (sub.action === 'replaceText') {
     if (typeof sub.search !== 'string' || sub.search.length === 0) {
       return 'Empty search'
