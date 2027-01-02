@@ -63,12 +63,17 @@ body .word-font-color-picker {
 }
 
 body .word-font-color-picker__palette {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+}
+
+body .word-font-color-picker__row {
   display: grid;
   grid-template-columns: repeat(8, 22px);
-  grid-auto-rows: 22px;
   gap: 4px;
   justify-content: center;
-  width: 100%;
 }
 
 body .word-font-color-picker__swatch {
@@ -95,7 +100,7 @@ body .word-font-color-picker__swatch:focus-visible {
   box-shadow: 0 0 0 2px var(--word-color-picker-bg), 0 0 0 3px #1683e8;
 }
 
-body .word-font-color-picker__swatch[aria-pressed='true'] {
+body .word-font-color-picker__swatch[aria-selected='true'] {
   box-shadow: 0 0 0 2px var(--word-color-picker-bg), 0 0 0 3px #1683e8;
 }
 
@@ -240,6 +245,12 @@ body .word-font-color-picker .excel-color-wheel-wrap {
   overflow: visible;
   cursor: crosshair;
   touch-action: none;
+  outline: none;
+}
+
+body .word-font-color-picker .excel-color-wheel-wrap:focus-visible {
+  outline: 2px solid #1683e8;
+  outline-offset: 2px;
 }
 
 body .word-font-color-picker .excel-color-wheel-disk {
@@ -300,6 +311,12 @@ body .word-font-color-picker .excel-color-slider {
   cursor: pointer;
   touch-action: none;
   box-sizing: border-box;
+  outline: none;
+}
+
+body .word-font-color-picker .excel-color-slider:focus-visible {
+  outline: 2px solid #1683e8;
+  outline-offset: 2px;
 }
 
 body .word-font-color-picker .excel-color-slider-thumb {
@@ -353,16 +370,12 @@ body .word-font-color-picker .excel-color-hex-input {
 body .word-font-color-picker .excel-color-mode-select {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   width: 100%;
   padding: 0 8px;
   color: #454545;
   font-size: 12px;
-}
-
-body .word-font-color-picker .excel-color-chevron {
-  color: #777777;
-  font-size: 10px;
+  cursor: default;
 }
 
 body .word-font-color-picker .excel-color-channel-row {
@@ -416,7 +429,7 @@ body .word-font-color-picker .excel-color-channel-input:focus {
   box-shadow: 0 0 0 2px #1e1e1e, 0 0 0 3.5px #3b82f6 !important;
 }
 
-.dark body .word-font-color-picker__swatch[aria-pressed='true'] {
+.dark body .word-font-color-picker__swatch[aria-selected='true'] {
   outline: none !important;
   box-shadow: 0 0 0 2px #1e1e1e, 0 0 0 3.5px #3b82f6 !important;
 }
@@ -455,8 +468,10 @@ body .word-font-color-picker .excel-color-channel-input:focus {
   color: #dcdcdc;
 }
 
-.dark body .word-font-color-picker .excel-color-chevron {
-  color: #999999;
+.dark body .word-font-color-picker .excel-color-wheel-wrap:focus-visible,
+.dark body .word-font-color-picker .excel-color-slider:focus-visible {
+  outline: 2px solid #3b82f6;
+  outline-offset: 2px;
 }
 
 .dark body .word-font-color-picker .excel-color-preview-bar {

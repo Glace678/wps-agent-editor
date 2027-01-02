@@ -123,6 +123,10 @@ interface ColorPickerLabels {
   confirm: string
   hexCode: string
   colorMode: string
+  colorWheel: string
+  colorWheelRoleDescription: string
+  brightnessSlider: string
+  wheelValueText: (hue: number, saturation: number, hex: string) => string
   red: string
   redAria: string
   green: string
@@ -138,6 +142,10 @@ const COLOR_PICKER_LABELS: Record<string, ColorPickerLabels> = {
     confirm: '确定',
     hexCode: 'Hex 颜色代码',
     colorMode: '颜色模式',
+    colorWheel: '色轮（色相与饱和度）',
+    colorWheelRoleDescription: '二维颜色滑块',
+    brightnessSlider: '亮度',
+    wheelValueText: (hue, saturation, hex) => `色相 ${hue}°，饱和度 ${saturation}%，${hex}`,
     red: '红色',
     redAria: '红色通道',
     green: '绿色',
@@ -151,6 +159,10 @@ const COLOR_PICKER_LABELS: Record<string, ColorPickerLabels> = {
     confirm: 'OK',
     hexCode: 'Hex color code',
     colorMode: 'Color mode',
+    colorWheel: 'Color wheel (hue and saturation)',
+    colorWheelRoleDescription: '2D color slider',
+    brightnessSlider: 'Brightness',
+    wheelValueText: (hue, saturation, hex) => `Hue ${hue}°, saturation ${saturation}%, ${hex}`,
     red: 'Red',
     redAria: 'Red channel',
     green: 'Green',
@@ -164,6 +176,10 @@ const COLOR_PICKER_LABELS: Record<string, ColorPickerLabels> = {
     confirm: '確定',
     hexCode: 'Hex カラーコード',
     colorMode: 'カラーモード',
+    colorWheel: 'カラーホイール（色相と彩度）',
+    colorWheelRoleDescription: '2D カラースライダー',
+    brightnessSlider: '明度',
+    wheelValueText: (hue, saturation, hex) => `色相 ${hue}°、彩度 ${saturation}%、${hex}`,
     red: '赤',
     redAria: '赤チャンネル',
     green: '緑',
@@ -177,6 +193,10 @@ const COLOR_PICKER_LABELS: Record<string, ColorPickerLabels> = {
     confirm: 'Aceptar',
     hexCode: 'Código de color Hex',
     colorMode: 'Modo de color',
+    colorWheel: 'Rueda de color (tono y saturación)',
+    colorWheelRoleDescription: 'Control deslizante de color 2D',
+    brightnessSlider: 'Brillo',
+    wheelValueText: (hue, saturation, hex) => `Tono ${hue}°, saturación ${saturation}%, ${hex}`,
     red: 'Rojo',
     redAria: 'Canal rojo',
     green: 'Verde',
@@ -190,6 +210,10 @@ const COLOR_PICKER_LABELS: Record<string, ColorPickerLabels> = {
     confirm: 'OK',
     hexCode: 'Código de cor Hex',
     colorMode: 'Modo de cor',
+    colorWheel: 'Roda de cores (matiz e saturação)',
+    colorWheelRoleDescription: 'Controle deslizante de cor 2D',
+    brightnessSlider: 'Brilho',
+    wheelValueText: (hue, saturation, hex) => `Matiz ${hue}°, saturação ${saturation}%, ${hex}`,
     red: 'Vermelho',
     redAria: 'Canal vermelho',
     green: 'Verde',
@@ -203,6 +227,10 @@ const COLOR_PICKER_LABELS: Record<string, ColorPickerLabels> = {
     confirm: 'OK',
     hexCode: 'Hex-Farbcode',
     colorMode: 'Farbmodus',
+    colorWheel: 'Farbrad (Farbton und Sättigung)',
+    colorWheelRoleDescription: '2D-Farbregler',
+    brightnessSlider: 'Helligkeit',
+    wheelValueText: (hue, saturation, hex) => `Farbton ${hue}°, Sättigung ${saturation} %, ${hex}`,
     red: 'Rot',
     redAria: 'Rotkanal',
     green: 'Grün',
@@ -216,6 +244,10 @@ const COLOR_PICKER_LABELS: Record<string, ColorPickerLabels> = {
     confirm: 'OK',
     hexCode: 'Code couleur Hex',
     colorMode: 'Mode de couleur',
+    colorWheel: 'Roue chromatique (teinte et saturation)',
+    colorWheelRoleDescription: 'Curseur de couleur 2D',
+    brightnessSlider: 'Luminosité',
+    wheelValueText: (hue, saturation, hex) => `Teinte ${hue}°, saturation ${saturation} %, ${hex}`,
     red: 'Rouge',
     redAria: 'Canal rouge',
     green: 'Vert',
@@ -229,6 +261,10 @@ const COLOR_PICKER_LABELS: Record<string, ColorPickerLabels> = {
     confirm: 'ОК',
     hexCode: 'Hex-код цвета',
     colorMode: 'Цветовой режим',
+    colorWheel: 'Цветовой круг (оттенок и насыщенность)',
+    colorWheelRoleDescription: '2D-ползунок цвета',
+    brightnessSlider: 'Яркость',
+    wheelValueText: (hue, saturation, hex) => `Оттенок ${hue}°, насыщенность ${saturation}%, ${hex}`,
     red: 'Красный',
     redAria: 'Красный канал',
     green: 'Зелёный',
@@ -242,6 +278,10 @@ const COLOR_PICKER_LABELS: Record<string, ColorPickerLabels> = {
     confirm: 'موافق',
     hexCode: 'رمز اللون Hex',
     colorMode: 'وضع اللون',
+    colorWheel: 'عجلة الألوان (درجة اللون والتشبع)',
+    colorWheelRoleDescription: 'شريط تمرير ألوان ثنائي الأبعاد',
+    brightnessSlider: 'السطوع',
+    wheelValueText: (hue, saturation, hex) => `درجة اللون ${hue}°، التشبع ${saturation}%، ${hex}`,
     red: 'أحمر',
     redAria: 'قناة الأحمر',
     green: 'أخضر',
@@ -262,6 +302,7 @@ function resolveColorPickerLabels(language?: string): ColorPickerLabels {
 export interface ExcelCircularColorPickerProps {
   initialColor?: string
   language?: string
+  autoFocus?: boolean
   onSelectColor?: (color: string) => void
   onConfirm?: (color: string) => void
   onReset?: () => void
@@ -271,6 +312,7 @@ export interface ExcelCircularColorPickerProps {
 export function ExcelCircularColorPicker({
   initialColor = DEFAULT_INITIAL_COLOR,
   language,
+  autoFocus = true,
   onSelectColor,
   onConfirm,
   onReset,
@@ -289,8 +331,11 @@ export function ExcelCircularColorPicker({
   const [hexInput, setHexInput] = useState<string>(() => rgbToHex(initialRgb))
   const [rgbState, setRgbState] = useState<RGB>(initialRgb)
 
+  const wheelRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const sliderRef = useRef<HTMLDivElement>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
   const isDraggingWheel = useRef(false)
   const isDraggingSlider = useRef(false)
   // Pointers attached to window during a drag; removed on pointerup and on
@@ -376,6 +421,51 @@ export function ExcelCircularColorPicker({
     sliderDetachRef.current = null
   }, [])
 
+  // Move focus into the color wheel on mount so keyboard users can immediately
+  // adjust colors or press Escape without first clicking inside the popup.
+  useEffect(() => {
+    if (!autoFocus) {
+      return
+    }
+    let rafId: number | null = null
+    if (typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        wheelRef.current?.focus({ preventScroll: true })
+      })
+    } else {
+      wheelRef.current?.focus({ preventScroll: true })
+    }
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+      }
+    }
+  }, [autoFocus])
+
+  // Capture-phase Escape fallback so dismissing still works if focus was not
+  // moved yet or landed on a non-focusable area such as the preview bar.
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return
+    }
+    const handleWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isImeComposing(event) || event.key !== 'Escape') {
+        return
+      }
+      if (hasOpenModalDialog() || !onCloseRef.current) {
+        return
+      }
+      event.preventDefault()
+      event.stopPropagation()
+      onCloseRef.current()
+    }
+    window.addEventListener('keydown', handleWindowKeyDown, true)
+    return () => {
+      window.removeEventListener('keydown', handleWindowKeyDown, true)
+    }
+  }, [])
+
   // Handle color selection on the wheel
   const handleWheelCoord = useCallback((clientX: number, clientY: number, cachedRect?: DOMRect | null) => {
     const rect = cachedRect ?? canvasRef.current?.getBoundingClientRect()
@@ -418,6 +508,7 @@ export function ExcelCircularColorPicker({
   const onWheelPointerDown = (event: React.PointerEvent<HTMLElement>) => {
     event.preventDefault()
     event.stopPropagation()
+    wheelRef.current?.focus({ preventScroll: true })
     wheelDetachRef.current?.()
     wheelDetachRef.current = null
     const rect = canvasRef.current?.getBoundingClientRect()
@@ -476,6 +567,7 @@ export function ExcelCircularColorPicker({
   const onSliderPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     event.preventDefault()
     event.stopPropagation()
+    sliderRef.current?.focus({ preventScroll: true })
     sliderDetachRef.current?.()
     sliderDetachRef.current = null
     const rect = sliderRef.current?.getBoundingClientRect()
@@ -530,6 +622,64 @@ export function ExcelCircularColorPicker({
     }
   }
 
+  const onWheelKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (isImeComposing(event)) {
+      return
+    }
+    const hueStep = event.shiftKey ? 15 : 5
+    const satStep = event.shiftKey ? 0.15 : 0.05
+    let deltaH = 0
+    let deltaS = 0
+    if (event.key === 'ArrowLeft') {
+      deltaH = -hueStep
+    } else if (event.key === 'ArrowRight') {
+      deltaH = hueStep
+    } else if (event.key === 'ArrowUp') {
+      deltaS = satStep
+    } else if (event.key === 'ArrowDown') {
+      deltaS = -satStep
+    } else {
+      return
+    }
+    event.preventDefault()
+    event.stopPropagation()
+    setHsv((prev) => ({
+      ...prev,
+      h: (((prev.h + deltaH) % 360) + 360) % 360,
+      s: Math.max(0, Math.min(1, prev.s + deltaS)),
+      v: prev.v < 0.1 ? 0.85 : prev.v,
+    }))
+  }
+
+  const onSliderKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (isImeComposing(event)) {
+      return
+    }
+    const step = event.shiftKey ? 0.1 : 0.05
+    let nextV: number | null = null
+    if (event.key === 'ArrowUp' || event.key === 'ArrowRight') {
+      nextV = Math.min(1, hsv.v + step)
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowLeft') {
+      nextV = Math.max(0, hsv.v - step)
+    } else if (event.key === 'PageUp') {
+      nextV = Math.min(1, hsv.v + 0.1)
+    } else if (event.key === 'PageDown') {
+      nextV = Math.max(0, hsv.v - 0.1)
+    } else if (event.key === 'Home') {
+      nextV = 0
+    } else if (event.key === 'End') {
+      nextV = 1
+    } else {
+      return
+    }
+    event.preventDefault()
+    event.stopPropagation()
+    setHsv((prev) => ({
+      ...prev,
+      v: nextV,
+    }))
+  }
+
   // Handle Hex input change
   const handleHexChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value
@@ -577,6 +727,10 @@ export function ExcelCircularColorPicker({
     return (1 - hsv.v) * WHEEL_SIZE
   }, [hsv.v])
 
+  const hueRounded = Math.round(((hsv.h % 360) + 360) % 360)
+  const satPercent = Math.round(hsv.s * 100)
+  const brightnessPercent = Math.round(hsv.v * 100)
+
   return (
     <div
       className="excel-circular-color-picker"
@@ -585,6 +739,9 @@ export function ExcelCircularColorPicker({
       onClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => {
         if (!isImeComposing(e) && e.key === 'Escape') {
+          if (hasOpenModalDialog()) {
+            return
+          }
           e.preventDefault()
           e.stopPropagation()
           onClose?.()
@@ -618,7 +775,20 @@ export function ExcelCircularColorPicker({
       {/* Main color picker body: Circular Wheel | Preview Bar | Brightness Slider | Values Panel */}
       <div className="excel-color-body">
         {/* 1. Circular Color Wheel */}
-        <div className="excel-color-wheel-wrap" onPointerDown={onWheelPointerDown}>
+        <div
+          ref={wheelRef}
+          className="excel-color-wheel-wrap"
+          tabIndex={0}
+          role="slider"
+          aria-roledescription={labels.colorWheelRoleDescription}
+          aria-label={labels.colorWheel}
+          aria-valuemin={0}
+          aria-valuemax={360}
+          aria-valuenow={hueRounded}
+          aria-valuetext={labels.wheelValueText(hueRounded, satPercent, currentHex)}
+          onPointerDown={onWheelPointerDown}
+          onKeyDown={onWheelKeyDown}
+        >
           <div className="excel-color-wheel-disk" />
           <canvas
             ref={canvasRef}
@@ -649,11 +819,20 @@ export function ExcelCircularColorPicker({
         <div
           ref={sliderRef}
           className="excel-color-slider"
+          tabIndex={0}
+          role="slider"
+          aria-orientation="vertical"
+          aria-label={labels.brightnessSlider}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={brightnessPercent}
+          aria-valuetext={`${brightnessPercent}%`}
           style={{
             height: WHEEL_SIZE,
             background: `linear-gradient(to bottom, rgb(${pureRgb.r}, ${pureRgb.g}, ${pureRgb.b}), #000000)`,
           }}
           onPointerDown={onSliderPointerDown}
+          onKeyDown={onSliderKeyDown}
         >
           {/* Slider Thumb */}
           <div
@@ -679,10 +858,9 @@ export function ExcelCircularColorPicker({
             />
           </div>
 
-          {/* Mode Selector */}
+          {/* Static Color Mode Label */}
           <div className="excel-color-mode-select" title={labels.colorMode}>
             <span>RGB</span>
-            <span className="excel-color-chevron">⌵</span>
           </div>
 
           {/* Red Channel */}

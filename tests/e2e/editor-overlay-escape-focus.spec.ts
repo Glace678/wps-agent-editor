@@ -224,14 +224,13 @@ test('Word toolbar overlays (font search, font size, color picker, table picker,
   await expect(fontSizeInput).toHaveValue(originalSize)
   await expectProseMirrorFocused()
 
-  // 3. Word color picker Escape -> closes menu and focuses .ProseMirror
+  // 3. Word color picker Escape -> closes menu directly without manual focus and focuses .ProseMirror
   const colorTrigger = page.locator(".word-editor-panel [data-item='btn-color']").first()
   await expect(colorTrigger).toBeVisible()
   await colorTrigger.click()
   const colorPicker = page.locator('[data-word-font-color-picker="true"]').first()
   await expect(colorPicker).toBeVisible({ timeout: 5_000 })
-  const firstSwatch = colorPicker.locator('[data-word-color-swatch]').first()
-  await firstSwatch.focus()
+  await expect(colorPicker.locator('[role="gridcell"][tabindex="0"]').first()).toBeFocused()
   await page.keyboard.press('Escape')
   await expect(colorPicker).toBeHidden({ timeout: 5_000 })
   await expectProseMirrorFocused()
@@ -312,7 +311,7 @@ test('Excel overlays (font picker, circular color picker, Find & Replace) dismis
   await expect(searchDialog).toBeHidden({ timeout: 5_000 })
   await expectOverlayFocused()
 
-  // 3. Excel circular color picker Escape -> closes and restores .fortune-sheet-overlay focus
+  // 3. Excel circular color picker Escape -> closes directly without manual focus and restores .fortune-sheet-overlay focus
   const bgColorButton = shell.locator('[data-excel-color-combo="background"] .fortune-toolbar-combo-button').first()
   await expect(bgColorButton).toBeVisible({ timeout: 5_000 })
   await bgColorButton.click()
@@ -324,8 +323,7 @@ test('Excel overlays (font picker, circular color picker, Find & Replace) dismis
     }
   }
   await expect(circularPicker).toBeVisible({ timeout: 5_000 })
-  const hexInput = circularPicker.locator('.excel-color-hex-input')
-  await hexInput.focus()
+  await expect(circularPicker.locator('.excel-color-wheel-wrap')).toBeFocused()
   await page.keyboard.press('Escape')
   await expect(circularPicker).toBeHidden({ timeout: 5_000 })
   await expectOverlayFocused()

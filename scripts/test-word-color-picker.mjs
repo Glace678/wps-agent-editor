@@ -12,7 +12,9 @@ const paletteSource = picker.match(/EXCEL_COLOR_PALETTE[^=]*= \[([\s\S]*?)\] as 
 assert.ok(paletteSource, 'Word picker must declare the Excel palette')
 const paletteColors = paletteSource[1].match(/'#[0-9a-f]{6}'/gi) ?? []
 assert.equal(paletteColors.length, 64, 'Word picker must carry all 64 Excel palette colors')
-assert.match(picker, /EXCEL_COLOR_PALETTE\.flatMap/, 'Word picker must render the shared palette')
+assert.match(picker, /EXCEL_COLOR_PALETTE\.map/, 'Word picker must render the shared palette by row')
+assert.match(picker, /role="row"/, 'Word picker must group palette swatches into ARIA rows')
+assert.match(picker, /role="gridcell"/, 'Word picker swatches must expose gridcell semantics')
 assert.match(picker, /ExcelCircularColorPicker/, 'Word picker must expose the circular custom picker')
 assert.match(picker, /toolbar\.emitCommand\(\{ item, argument: color \}\)/, 'color writes must use SuperDoc toolbar commands')
 assert.match(picker, /argument: null/, 'reset must clear the text color through the toolbar command path')
