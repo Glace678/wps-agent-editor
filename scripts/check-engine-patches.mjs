@@ -292,7 +292,12 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('function computePageLineNumbers(')
+      && source.includes('renderLineNumbers(pageEl, page, pageWidth, pageHeight)')
+      && source.includes('overlayEl.dataset.superdocLineNumbers = "true";')
+      && source.includes('if (attrs.suppressLineNumbers) parts.push("sln");')
+      && source.includes('a.suppressLineNumbers !== b$1.suppressLineNumbers'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -398,7 +403,10 @@ for (const chunk of converterChunks) {
       && source.includes('__superdoc_hydrated_blob_registry__')
       && source.includes('#appendXml(node, out, insideDeletion = false, isRoot = false)')
       && source.includes('this._transientExportMedia = transientMedia;')
-      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);'),
+      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);')
+      && source.includes('const lineNumbering = readSectPrLineNumbering({ elements: sectPrElements });')
+      && source.includes('...section.lineNumbering && { lineNumbering: section.lineNumbering },')
+      && source.includes('suppressLineNumbers: resolvedParagraphProperties.suppressLineNumbers,'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
