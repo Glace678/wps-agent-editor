@@ -9490,6 +9490,315 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyUnapplicablePreviewShortCircuitAndWordErrors(): Promise<void> {
+  // 1. Confirm mode short-circuits when preview.canApply === false:
+  //    must NOT call waitForProposalDecision, must NOT emit approval-required/run-paused,
+  //    must upsert a failed proposal with real error, and must return error without rejectedByUser.
+  {
+    const gateEvents: Array<{ type: string; phase?: string }> = []
+    const upsertedProposals: Array<{
+      operationId: string
+      policy: string
+      status: string
+      error?: string
+    }> = []
+    const statusChanges: Array<{ operationId: string; status: string; error?: string }> = []
+    const results = new Map<string, unknown>()
+    let waitCalls = 0
+    let executeCalls = 0
+
+    let nextPreview: {
+      canApply: boolean
+      action: 'replaceText'
+      filePath: string | null
+      engine: 'superdoc'
+      baseRevision: number
+      locationLabel: string
+      summary: string
+      hunks: []
+      error?: string
+    } = {
+      canApply: false,
+      action: 'replaceText',
+      filePath: '/virtual/confirm-short-circuit.docx',
+      engine: 'superdoc',
+      baseRevision: 0,
+      locationLabel: 'Document',
+      summary: 'Replace "Missing phrase"',
+      hunks: [],
+      error: 'MATCH_NOT_FOUND',
+    }
+
+    const handler = createAgentCommandHandler({
+      execute: async () => {
+        executeCalls += 1
+        return { success: true, changed: true }
+      },
+      sendDocumentResult: async (requestId, result) => {
+        results.set(requestId, result)
+      },
+      getEditPolicy: () => 'confirm',
+      preview: async () => nextPreview,
+      onProposalUpsert: (proposal) => {
+        upsertedProposals.push({
+          operationId: proposal.operationId,
+          policy: proposal.policy,
+          status: proposal.status,
+          error: proposal.error,
+        })
+      },
+      onProposalStatusChange: (operationId, status, extra) => {
+        statusChanges.push({ operationId, status, error: extra?.error })
+      },
+      waitForProposalDecision: async () => {
+        waitCalls += 1
+        return 'rejected'
+      },
+      emitDocumentEvent: (type, _cmd, extra) => {
+        gateEvents.push({ type, phase: extra?.phase })
+      },
+      getDocumentRevision: () => 0,
+      getCurrentFilePath: () => '/virtual/confirm-short-circuit.docx',
+      isTargetSelected: () => true,
+    })
+
+    await handler({
+      requestId: 'req-short-circuit-miss',
+      command: {
+        action: 'replaceText',
+        search: 'Missing phrase',
+        replace: 'Updated phrase',
+        runId: 'run-short-circuit',
+        operationId: 'op-short-circuit-miss',
+      },
+    })
+
+    assert.equal(waitCalls, 0, 'waitForProposalDecision must not be called for unapplicable preview')
+    assert.equal(executeCalls, 0, 'execute must not be called for unapplicable preview')
+    assert.equal(
+      gateEvents.some((event) => event.type === 'approval-required' || event.type === 'run-paused'),
+      false,
+      'approval-required and run-paused must not be emitted when short-circuiting',
+    )
+    assert.equal(upsertedProposals.length, 1)
+    assert.deepEqual(upsertedProposals[0], {
+      operationId: 'op-short-circuit-miss',
+      policy: 'confirm',
+      status: 'failed',
+      error: 'MATCH_NOT_FOUND',
+    })
+    assert.equal(statusChanges.length, 0)
+    const missResult = results.get('req-short-circuit-miss') as {
+      success?: boolean
+      changed?: boolean
+      operationId?: string
+      error?: string
+      rejectedByUser?: boolean
+    }
+    assert.equal(missResult.rejectedByUser, undefined)
+    assert.deepEqual(missResult, {
+      success: false,
+      changed: false,
+      operationId: 'op-short-circuit-miss',
+      error: 'MATCH_NOT_FOUND',
+    })
+
+    // Also verify AMBIGUOUS_MATCH and fallback error precedence (summary -> PREVIEW_CANNOT_APPLY).
+    nextPreview = {
+      ...nextPreview,
+      error: 'AMBIGUOUS_MATCH',
+      summary: 'Multiple matches found',
+    }
+    await handler({
+      requestId: 'req-short-circuit-ambig',
+      command: {
+        action: 'replaceText',
+        search: 'clause',
+        replace: 'section',
+        runId: 'run-short-circuit',
+        operationId: 'op-short-circuit-ambig',
+      },
+    })
+    assert.equal(waitCalls, 0)
+    assert.deepEqual(results.get('req-short-circuit-ambig'), {
+      success: false,
+      changed: false,
+      operationId: 'op-short-circuit-ambig',
+      error: 'AMBIGUOUS_MATCH',
+    })
+
+    nextPreview = {
+      ...nextPreview,
+      error: '   ',
+      summary: '   ',
+    }
+    await handler({
+      requestId: 'req-short-circuit-fallback',
+      command: {
+        action: 'replaceText',
+        search: 'clause',
+        replace: 'section',
+        runId: 'run-short-circuit',
+        operationId: 'op-short-circuit-fallback',
+      },
+    })
+    assert.equal(waitCalls, 0)
+    assert.deepEqual(results.get('req-short-circuit-fallback'), {
+      success: false,
+      changed: false,
+      operationId: 'op-short-circuit-fallback',
+      error: 'PREVIEW_CANNOT_APPLY',
+    })
+    assert.equal(upsertedProposals[2]?.status, 'failed')
+    assert.equal(upsertedProposals[2]?.error, 'PREVIEW_CANNOT_APPLY')
+  }
+
+  // 2. Normal confirm-mode reject regression: canApply === true still pauses and returns rejectedByUser: true.
+  {
+    const gateEvents: Array<{ type: string; phase?: string }> = []
+    const statuses: string[] = []
+    const results = new Map<string, unknown>()
+    const pendingDecisions: Array<(decision: 'approved' | 'rejected' | 'cancelled' | 'stale') => void> = []
+    let waitCalls = 0
+
+    const handler = createAgentCommandHandler({
+      execute: async () => ({ success: true, changed: true }),
+      sendDocumentResult: async (requestId, result) => {
+        results.set(requestId, result)
+      },
+      getEditPolicy: () => 'confirm',
+      preview: async () => ({
+        canApply: true,
+        action: 'replaceText',
+        filePath: '/virtual/confirm-reject-regression.docx',
+        engine: 'superdoc',
+        baseRevision: 0,
+        locationLabel: 'Block #1',
+        summary: 'Replace "Old"',
+        hunks: [{ label: 'Block #1', before: 'Old value', after: 'New value' }],
+      }),
+      onProposalUpsert: (proposal) => {
+        statuses.push(proposal.status)
+      },
+      onProposalStatusChange: (_operationId, status) => {
+        statuses.push(status)
+      },
+      waitForProposalDecision: () => {
+        waitCalls += 1
+        return new Promise((resolve) => {
+          pendingDecisions.push(resolve)
+        })
+      },
+      emitDocumentEvent: (type, _cmd, extra) => {
+        gateEvents.push({ type, phase: extra?.phase })
+      },
+      getDocumentRevision: () => 0,
+      getCurrentFilePath: () => '/virtual/confirm-reject-regression.docx',
+      isTargetSelected: () => true,
+    })
+
+    const pendingPromise = handler({
+      requestId: 'req-normal-reject',
+      command: {
+        action: 'replaceText',
+        search: 'Old',
+        replace: 'New',
+        runId: 'run-normal-reject',
+        operationId: 'op-normal-reject',
+      },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.equal(waitCalls, 1)
+    assert.deepEqual(statuses, ['pending'])
+    assert.ok(gateEvents.some((event) => event.type === 'approval-required'))
+    assert.ok(gateEvents.some((event) => event.type === 'run-paused' && event.phase === 'paused'))
+    assert.equal(pendingDecisions.length, 1)
+    pendingDecisions[0]!('rejected')
+    await pendingPromise
+
+    assert.deepEqual(statuses, ['pending', 'rejected'])
+    assert.ok(gateEvents.some((event) => event.type === 'run-paused' && event.phase === 'resumed'))
+    assert.deepEqual(results.get('req-normal-reject'), {
+      success: false,
+      changed: false,
+      rejectedByUser: true,
+      operationId: 'op-normal-reject',
+    })
+  }
+
+  // 3. Word preview error messages for unapplicable replaceText and deleteBlock when blocks.length > 0.
+  {
+    const makeText = (text: string) => ({
+      isText: true as const,
+      text,
+      marks: [] as Array<{ type: string }>,
+      nodeSize: text.length,
+    })
+    const makePara = (text: string) => {
+      const child = makeText(text)
+      return {
+        type: { name: 'paragraph' },
+        attrs: {},
+        isTextblock: true,
+        children: [child],
+        childCount: 1,
+        nodeSize: child.nodeSize + 2,
+        forEach(fn: (node: typeof child, offset: number, idx: number) => void) {
+          fn(child, 0, 0)
+        },
+      }
+    }
+    const para1 = makePara('First paragraph content.')
+    const para2 = makePara('Smart quote \u201Chello\u201D paragraph.')
+    const topBlocks = [para1, para2]
+    const doc = {
+      childCount: topBlocks.length,
+      content: { size: topBlocks.reduce((acc, block) => acc + block.nodeSize, 0) },
+      textContent: 'First paragraph content.\nSmart quote \u201Chello\u201D paragraph.',
+      forEach(fn: (node: typeof para1, offset: number, idx: number) => void) {
+        let offset = 0
+        for (let i = 0; i < topBlocks.length; i++) {
+          fn(topBlocks[i], offset, i)
+          offset += topBlocks[i].nodeSize
+        }
+      },
+    }
+    documentBridge.setWord(
+      { activeEditor: { state: { doc }, view: { dispatch() {} } } } as never,
+      '/virtual/word-preview-errors.docx',
+    )
+
+    const missReplacePreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'NonExistentNeedle',
+      replace: 'Replacement',
+    })
+    assert.equal(missReplacePreview.canApply, false)
+    assert.equal(typeof missReplacePreview.error, 'string')
+    assert.ok((missReplacePreview.error ?? '').length > 0, 'Word replaceText miss must include non-empty error')
+
+    // Smart-quote normalized match passes stepVirtualWordBatch but misses literal b.text.includes(search)
+    // and fallbackText.includes(search), exercising the replaceText fallback canApply=false branch.
+    const fallbackReplacePreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'Smart quote "hello"',
+      replace: 'Smart quote "hi"',
+    })
+    assert.equal(fallbackReplacePreview.canApply, false)
+    assert.equal(fallbackReplacePreview.error, 'MATCH_NOT_FOUND')
+
+    const invalidDeletePreview = await documentBridge.preview({
+      action: 'deleteBlock',
+      blockIndex: 99,
+    })
+    assert.equal(invalidDeletePreview.canApply, false)
+    assert.equal(typeof invalidDeletePreview.error, 'string')
+    assert.ok((invalidDeletePreview.error ?? '').length > 0, 'Word deleteBlock invalid index must include non-empty error')
+
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9835,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyUnapplicablePreviewShortCircuitAndWordErrors()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

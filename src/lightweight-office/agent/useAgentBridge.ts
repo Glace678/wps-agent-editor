@@ -181,6 +181,10 @@ export async function rollbackLedgerFile(
   return { success: true }
 }
 
+function resolveUnapplicablePreviewError(preview: DocumentOperationPreview): string {
+  return preview.error?.trim() || preview.summary?.trim() || 'PREVIEW_CANNOT_APPLY'
+}
+
 function buildFallbackPreview(
   command: Parameters<typeof documentBridge.execute>[0],
   filePath: string | null,
@@ -364,6 +368,31 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
       )
     const baseRevision = effectivePreview.baseRevision ?? deps.getDocumentRevision?.()
 
+    if (effectivePreview.canApply === false) {
+      const previewError = resolveUnapplicablePreviewError(effectivePreview)
+      const createdAt = Date.now()
+      deps.onProposalUpsert?.({
+        operationId,
+        runId: normalizedCommand.runId,
+        agentId: normalizedCommand.agentId,
+        agentName: normalizedCommand.agentName,
+        action: normalizedCommand.action,
+        policy: 'confirm',
+        status: 'failed',
+        preview: effectivePreview,
+        target: effectivePreview.target,
+        error: previewError,
+        createdAt,
+        updatedAt: createdAt,
+      })
+      return {
+        success: false,
+        changed: false,
+        operationId,
+        error: previewError,
+      }
+    }
+
     const decisionPromise = deps.waitForProposalDecision(operationId)
     const createdAt = Date.now()
 
@@ -377,9 +406,6 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
       status: 'pending',
       preview: effectivePreview,
       target: effectivePreview.target,
-      ...(effectivePreview.canApply === false && effectivePreview.error
-        ? { error: effectivePreview.error }
-        : {}),
       createdAt,
       updatedAt: createdAt,
     })
@@ -455,6 +481,19 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     })
 
     if (decision === 'rejected') {
+      if (effectivePreview.canApply === false) {
+        const previewError = resolveUnapplicablePreviewError(effectivePreview)
+        deps.onProposalStatusChange?.(operationId, 'failed', {
+          updatedAt: Date.now(),
+          error: previewError,
+        })
+        return {
+          success: false,
+          changed: false,
+          operationId,
+          error: previewError,
+        }
+      }
       deps.onProposalStatusChange?.(operationId, 'rejected', { updatedAt: Date.now() })
       return {
         success: false,
