@@ -309,6 +309,19 @@ try {
   const packageJob = ciJobBlocks.find((job) => /^  package:\s*$/m.test(job))
   assert.ok(packageJob, 'ci.yml must define the package job')
   assert.match(packageJob, /^\s+needs:\s+verify\b/m, 'package job must still depend on verify')
+  const frontendChecksJob = ciJobBlocks.find((job) => /^  verify-frontend-checks:\s*$/m.test(job))
+  const rustChecksJob = ciJobBlocks.find((job) => /^  verify-rust:\s*$/m.test(job))
+  assert.ok(frontendChecksJob && rustChecksJob, 'ci.yml must define verify-frontend-checks and verify-rust jobs')
+  assert.doesNotMatch(
+    frontendChecksJob,
+    /npm run check:generated\b/,
+    'verify-frontend-checks has no Tauri Linux system libraries and must not run cargo-backed check:generated',
+  )
+  assert.match(
+    rustChecksJob,
+    /npm run check:generated\b/,
+    'verify-rust must run npm run check:generated where Rust toolchain and Tauri system dependencies are installed',
+  )
 
   const unsignedConfig = await readFile(join(root, 'scripts/release/tauri-unsigned-config.mjs'), 'utf8')
   const releaseConfig = await readFile(join(root, 'scripts/release/tauri-release-config.mjs'), 'utf8')
