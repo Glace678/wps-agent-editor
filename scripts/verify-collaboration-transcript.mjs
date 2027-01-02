@@ -856,6 +856,48 @@ const unmeasuredOnlySummary = summarizeCollaborationCacheUsage([
   }),
 ])
 
+const unmeasuredReasoningSummary = summarizeCollaborationCacheUsage([
+  makeCompleteEvent({
+    measured: false,
+    requests: 1,
+    promptTokens: 1000,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    cacheMissTokens: 0,
+    completionTokens: 700,
+    reasoningTokens: 640,
+    totalTokens: 1700,
+    hitRate: 0,
+  }),
+])
+
+const mixedMeasuredAndUnmeasuredReasoning = summarizeCollaborationCacheUsage([
+  makeCompleteEvent({
+    measured: true,
+    requests: 1,
+    promptTokens: 1000,
+    cacheReadTokens: 800,
+    cacheWriteTokens: 0,
+    cacheMissTokens: 200,
+    completionTokens: 220,
+    reasoningTokens: 120,
+    totalTokens: 1220,
+    hitRate: 0.8,
+  }),
+  makeCompleteEvent({
+    measured: false,
+    requests: 1,
+    promptTokens: 900,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    cacheMissTokens: 0,
+    completionTokens: 700,
+    reasoningTokens: 640,
+    totalTokens: 1600,
+    hitRate: 0,
+  }),
+])
+
 unitAssertions.push(
   [
     writeHeavyWithMiss.measured === true
@@ -876,8 +918,27 @@ unitAssertions.push(
     'summarizeCollaborationCacheUsage returns hitRate=0 when denominator is 0',
   ],
   [
-    unmeasuredOnlySummary.measured === false && unmeasuredOnlySummary.hitRate === 0 && unmeasuredOnlySummary.requests === 0,
+    unmeasuredOnlySummary.measured === false
+      && unmeasuredOnlySummary.hitRate === 0
+      && unmeasuredOnlySummary.requests === 0
+      && unmeasuredOnlySummary.reasoningTokens === 0,
     'summarizeCollaborationCacheUsage ignores unmeasured agent-complete events',
+  ],
+  [
+    unmeasuredReasoningSummary.measured === false
+      && unmeasuredReasoningSummary.reasoningTokens === 640
+      && unmeasuredReasoningSummary.hitRate === 0
+      && unmeasuredReasoningSummary.requests === 0,
+    'summarizeCollaborationCacheUsage accumulates reasoningTokens for unmeasured-only collaboration without setting measured',
+  ],
+  [
+    mixedMeasuredAndUnmeasuredReasoning.measured === true
+      && mixedMeasuredAndUnmeasuredReasoning.reasoningTokens === 760
+      && Math.abs(mixedMeasuredAndUnmeasuredReasoning.hitRate - 0.8) < 1e-12
+      && mixedMeasuredAndUnmeasuredReasoning.requests === 1
+      && mixedMeasuredAndUnmeasuredReasoning.cacheReadTokens === 800
+      && mixedMeasuredAndUnmeasuredReasoning.cacheMissTokens === 200,
+    'summarizeCollaborationCacheUsage accumulates reasoningTokens across mixed measured/unmeasured agents without polluting hitRate',
   ],
 )
 for (const [cond, description] of unitAssertions) {

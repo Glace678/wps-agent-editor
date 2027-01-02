@@ -249,9 +249,17 @@ export function summarizeCollaborationCacheUsage(
     hitRate: 0,
   }
   for (const event of events) {
-    if (event.type !== 'agent-complete') continue
+    if (event.type !== 'agent-complete') {
+      continue
+    }
     const usage = event.cacheUsage
-    if (!usage?.measured) continue
+    if (!usage) {
+      continue
+    }
+    summary.reasoningTokens += usage.reasoningTokens ?? 0
+    if (!usage.measured) {
+      continue
+    }
     summary.measured = true
     summary.requests += usage.requests
     summary.promptTokens += usage.promptTokens
@@ -259,7 +267,6 @@ export function summarizeCollaborationCacheUsage(
     summary.cacheMissTokens += usage.cacheMissTokens
     summary.cacheWriteTokens += usage.cacheWriteTokens
     summary.completionTokens += usage.completionTokens
-    summary.reasoningTokens += usage.reasoningTokens
     summary.totalTokens += usage.totalTokens
   }
   const denominator =

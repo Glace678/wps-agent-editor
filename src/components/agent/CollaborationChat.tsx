@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, 
 import {
   AlertTriangle,
   ArrowRight,
+  Brain,
   CheckCircle2,
   CircleAlert,
   Database,
@@ -480,6 +481,9 @@ export function CollaborationChat({
     [cacheSummary],
   )
   const cacheRateLabel = cacheMetrics.tooltipRateText
+  const reasoningTokensLabel = cacheSummary.reasoningTokens > 0
+    ? t('agentUi.reasoningTokens', { count: cacheSummary.reasoningTokens })
+    : ''
   const cacheTooltip = [
     t('agentUi.cacheRate', {
       rate: cacheRateLabel,
@@ -489,9 +493,7 @@ export function CollaborationChat({
         + cacheSummary.cacheMissTokens
         + cacheSummary.cacheWriteTokens,
     }),
-    cacheSummary.reasoningTokens > 0
-      ? t('agentUi.reasoningTokens', { count: cacheSummary.reasoningTokens })
-      : '',
+    reasoningTokensLabel,
   ].filter(Boolean).join('\n')
 
   const syncScrollToBottom = useCallback(() => {
@@ -792,20 +794,32 @@ export function CollaborationChat({
               {mode === 'directed' ? t('agentUi.modeDirected') : t('agentUi.modeParallel')}
             </span>
             {isRunning && <Loader2 className="h-3 w-3 shrink-0 animate-spin text-primary" />}
-            {cacheSummary.measured && (
-              <span
-                className={cn(
-                  'flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium tabular-nums',
-                  SESSION_CACHE_TONE_CLASS[cacheMetrics.tone],
-                )}
-                title={cacheTooltip}
-                aria-label={cacheTooltip}
-                data-testid="collaboration-cache-rate"
-                data-cache-tone={cacheMetrics.tone}
-              >
-                <Database className="h-2.5 w-2.5" />
-                {cacheRateLabel}
-              </span>
+            {(cacheSummary.measured || cacheSummary.reasoningTokens > 0) && (
+              cacheSummary.measured ? (
+                <span
+                  className={cn(
+                    'flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium tabular-nums',
+                    SESSION_CACHE_TONE_CLASS[cacheMetrics.tone],
+                  )}
+                  title={cacheTooltip}
+                  aria-label={cacheTooltip}
+                  data-testid="collaboration-cache-rate"
+                  data-cache-tone={cacheMetrics.tone}
+                >
+                  <Database className="h-2.5 w-2.5" />
+                  {cacheRateLabel}
+                </span>
+              ) : (
+                <span
+                  className="flex shrink-0 items-center gap-1 rounded-full border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-violet-700 dark:text-violet-400"
+                  title={reasoningTokensLabel}
+                  aria-label={reasoningTokensLabel}
+                  data-testid="collaboration-reasoning-tokens"
+                >
+                  <Brain className="h-2.5 w-2.5 shrink-0" />
+                  {cacheSummary.reasoningTokens}
+                </span>
+              )
             )}
           </div>
           <div className="flex shrink-0 items-center gap-0.5">

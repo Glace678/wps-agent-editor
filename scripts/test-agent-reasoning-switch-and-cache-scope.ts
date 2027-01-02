@@ -688,6 +688,237 @@ async function runTests() {
       })
       console.log('PASS  CollaborationChat derives neutral/warmed/partial/high cache badge tones')
     }
+
+    // Test 6: AgentMessageList decouples reasoningTokens badge from cacheUsage.measured
+    {
+      const messageListPath = '../src/components/agent/AgentMessageList'
+      const { AgentMessageList } = await import(messageListPath)
+      const root = createRoot(container)
+
+      // 6a: unmeasured + reasoningTokens=640 renders reasoning badge only, no cache badge
+      await act(async () => {
+        root.render(
+          React.createElement(AgentMessageList, {
+            agentId: 'agent-reasoning',
+            agentName: 'Reasoner',
+            agentColor: '#6366f1',
+            messages: [
+              {
+                id: 'm-unmeasured-reasoning',
+                role: 'assistant',
+                content: 'Reasoned reply',
+                cacheUsage: makeUsage({ measured: false, reasoningTokens: 640, promptTokens: 500, requests: 1 }),
+              },
+            ],
+          }),
+        )
+      })
+      assert.equal(
+        container.querySelector('[data-testid="agent-cache-rate"]'),
+        null,
+        'Unmeasured message with reasoningTokens must not render agent-cache-rate badge',
+      )
+      const unmeasuredReasoningBadge = container.querySelector('[data-testid="agent-reasoning-tokens"]')
+      assert.ok(
+        unmeasuredReasoningBadge,
+        'Unmeasured message with reasoningTokens=640 must render agent-reasoning-tokens badge',
+      )
+      assert.equal(unmeasuredReasoningBadge.textContent?.trim(), '640')
+      assert.ok(
+        (unmeasuredReasoningBadge.getAttribute('title') ?? '').includes('640'),
+        'Reasoning badge tooltip must include reasoning token count',
+      )
+
+      // 6b: unmeasured + reasoningTokens=0 renders neither badge
+      await act(async () => {
+        root.render(
+          React.createElement(AgentMessageList, {
+            agentId: 'agent-reasoning',
+            agentName: 'Reasoner',
+            agentColor: '#6366f1',
+            messages: [
+              {
+                id: 'm-unmeasured-zero',
+                role: 'assistant',
+                content: 'Plain reply',
+                cacheUsage: makeUsage({ measured: false, reasoningTokens: 0, promptTokens: 500, requests: 1 }),
+              },
+            ],
+          }),
+        )
+      })
+      assert.equal(container.querySelector('[data-testid="agent-cache-rate"]'), null)
+      assert.equal(container.querySelector('[data-testid="agent-reasoning-tokens"]'), null)
+
+      // 6c: measured + reasoningTokens=640 renders both cache and reasoning badges
+      await act(async () => {
+        root.render(
+          React.createElement(AgentMessageList, {
+            agentId: 'agent-reasoning',
+            agentName: 'Reasoner',
+            agentColor: '#6366f1',
+            messages: [
+              {
+                id: 'm-measured-reasoning',
+                role: 'assistant',
+                content: 'Cached reasoned reply',
+                cacheUsage: makeUsage({
+                  measured: true,
+                  cacheReadTokens: 800,
+                  cacheMissTokens: 200,
+                  reasoningTokens: 640,
+                  requests: 1,
+                }),
+              },
+            ],
+          }),
+        )
+      })
+      assert.ok(container.querySelector('[data-testid="agent-cache-rate"]'))
+      const measuredReasoningBadge = container.querySelector('[data-testid="agent-reasoning-tokens"]')
+      assert.ok(measuredReasoningBadge)
+      assert.equal(measuredReasoningBadge.textContent?.trim(), '640')
+
+      await act(async () => {
+        root.unmount()
+      })
+      console.log('PASS  AgentMessageList decouples reasoningTokens badge from cacheUsage.measured')
+    }
+
+    // Test 7: CollaborationChat renders standalone reasoningTokens pill for unmeasured runs and sums mixed runs
+    {
+      const collaborationChatPath = '../src/components/agent/CollaborationChat'
+      const { CollaborationChat } = await import(collaborationChatPath)
+      const root = createRoot(container)
+
+      // 7a: pure unmeasured reasoning collaboration shows standalone reasoning pill, no cache pill or 0%
+      await act(async () => {
+        root.render(
+          React.createElement(CollaborationChat, {
+            events: [
+              {
+                runId: 'run-unmeasured-reasoning',
+                windowLabel: 'main',
+                type: 'agent-complete',
+                timestamp: 1,
+                agentId: 'a-unmeasured',
+                cacheUsage: makeUsage({ measured: false, reasoningTokens: 640, promptTokens: 900, requests: 1 }),
+              },
+            ],
+            agents: [],
+            providers: [],
+            mode: 'directed',
+            isRunning: false,
+            isStopping: false,
+            onStop: () => {},
+            onClose: () => {},
+          }),
+        )
+      })
+      assert.equal(
+        container.querySelector('[data-testid="collaboration-cache-rate"]'),
+        null,
+        'Unmeasured-only collaboration must not render collaboration-cache-rate pill',
+      )
+      const reasoningPill = container.querySelector('[data-testid="collaboration-reasoning-tokens"]')
+      assert.ok(
+        reasoningPill,
+        'Unmeasured-only collaboration with reasoningTokens=640 must render collaboration-reasoning-tokens pill',
+      )
+      assert.equal(reasoningPill.textContent?.trim(), '640')
+      const reasoningTooltip = reasoningPill.getAttribute('title') ?? ''
+      assert.ok(reasoningTooltip.includes('640'), 'Standalone reasoning pill tooltip must mention 640')
+      assert.ok(!reasoningTooltip.includes('%'), 'Standalone reasoning pill tooltip must not fabricate a cache %')
+
+      // 7b: mixed collaboration (measured 80% + unmeasured reasoning 640) keeps 80.0% cache rate and sums reasoning to 760
+      await act(async () => {
+        root.render(
+          React.createElement(CollaborationChat, {
+            events: [
+              {
+                runId: 'run-mixed-reasoning',
+                windowLabel: 'main',
+                type: 'agent-complete',
+                timestamp: 1,
+                agentId: 'a-measured',
+                cacheUsage: makeUsage({
+                  measured: true,
+                  cacheReadTokens: 800,
+                  cacheWriteTokens: 0,
+                  cacheMissTokens: 200,
+                  reasoningTokens: 120,
+                  requests: 1,
+                }),
+              },
+              {
+                runId: 'run-mixed-reasoning',
+                windowLabel: 'main',
+                type: 'agent-complete',
+                timestamp: 2,
+                agentId: 'a-unmeasured',
+                cacheUsage: makeUsage({
+                  measured: false,
+                  promptTokens: 900,
+                  reasoningTokens: 640,
+                  requests: 1,
+                }),
+              },
+            ],
+            agents: [],
+            providers: [],
+            mode: 'directed',
+            isRunning: false,
+            isStopping: false,
+            onStop: () => {},
+            onClose: () => {},
+          }),
+        )
+      })
+      const mixedCacheBadge = container.querySelector('[data-testid="collaboration-cache-rate"]')
+      assert.ok(mixedCacheBadge, 'Mixed collaboration must render collaboration-cache-rate pill')
+      assert.equal(mixedCacheBadge.textContent?.trim(), '80.0%')
+      assert.ok(
+        (mixedCacheBadge.getAttribute('title') ?? '').includes('760'),
+        'Mixed collaboration cache tooltip must include summed reasoningTokens (120 + 640 = 760)',
+      )
+      assert.equal(
+        container.querySelector('[data-testid="collaboration-reasoning-tokens"]'),
+        null,
+        'Mixed measured collaboration must not duplicate a separate standalone reasoning pill',
+      )
+
+      // 7c: unmeasured + reasoningTokens=0 renders neither pill
+      await act(async () => {
+        root.render(
+          React.createElement(CollaborationChat, {
+            events: [
+              {
+                runId: 'run-unmeasured-zero',
+                windowLabel: 'main',
+                type: 'agent-complete',
+                timestamp: 1,
+                agentId: 'a-unmeasured',
+                cacheUsage: makeUsage({ measured: false, reasoningTokens: 0, promptTokens: 900, requests: 1 }),
+              },
+            ],
+            agents: [],
+            providers: [],
+            mode: 'directed',
+            isRunning: false,
+            isStopping: false,
+            onStop: () => {},
+            onClose: () => {},
+          }),
+        )
+      })
+      assert.equal(container.querySelector('[data-testid="collaboration-cache-rate"]'), null)
+      assert.equal(container.querySelector('[data-testid="collaboration-reasoning-tokens"]'), null)
+
+      await act(async () => {
+        root.unmount()
+      })
+      console.log('PASS  CollaborationChat renders standalone reasoningTokens pill and sums mixed runs')
+    }
   } finally {
     providersApi.list = origProvidersList
     providersApi.get = origProvidersGet
