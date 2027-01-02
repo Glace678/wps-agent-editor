@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import ExcelJS from 'exceljs'
 import { JSDOM } from 'jsdom'
 import type { Sheet } from '@fortune-sheet/core'
 import {
@@ -18,6 +19,7 @@ import {
   sanitizeCssFontFamily,
   sanitizeRasterImageDataUri,
 } from '../src/lightweight-office/excel-print'
+import { xlsxBufferToSheets } from '../src/lightweight-office/utils/xlsx-convert'
 
 const PNG_1X1_DATA_URI =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
@@ -903,6 +905,238 @@ async function main() {
       portraitController.dispose()
       portraitDom.window.close()
     }
+  }
+
+  // 10. pageSetup.printArea & pageSetup.printTitlesRow cropping, repeating <thead>, fallbacks, and XLSX import E2E.
+  {
+    type SheetWithPageSetup = Sheet & {
+      pageSetup?: {
+        orientation?: 'portrait' | 'landscape'
+        printArea?: unknown
+        printTitlesRow?: unknown
+      }
+    }
+
+    // 10a. printArea="A1:B3" excludes out-of-range cells and out-of-range floating images while keeping in-range ones.
+    const croppedSheet: SheetWithPageSetup = {
+      name: 'PrintAreaCrop',
+      pageSetup: {
+        printArea: 'A1:B3',
+      },
+      data: Array.from({ length: 10 }, (_, r) =>
+        Array.from({ length: 5 }, (_, c) => ({
+          v: `R${r + 1}C${c + 1}`,
+          m: `R${r + 1}C${c + 1}`,
+        })),
+      ),
+      config: {
+        columnlen: { '0': 80, '1': 80, '2': 80, '3': 80, '4': 80 },
+        rowlen: { '0': 20, '1': 20, '2': 20, '3': 20, '4': 20 },
+      },
+      images: [
+        { id: 'img_inside', left: 10, top: 5, width: 40, height: 15, src: PNG_1X1_DATA_URI },
+        { id: 'img_outside_right', left: 260, top: 5, width: 40, height: 15, src: PNG_1X1_DATA_URI },
+        { id: 'img_outside_bottom', left: 10, top: 120, width: 40, height: 20, src: PNG_1X1_DATA_URI },
+      ],
+    }
+    const croppedResult = buildExcelPrintHtml(croppedSheet)
+    assert.equal(croppedResult.model.renderedRows, 3, 'printArea="A1:B3" must crop to 3 rows')
+    assert.equal(croppedResult.model.renderedCols, 2, 'printArea="A1:B3" must crop to 2 cols')
+    assert.equal(croppedResult.model.totalCells, 6)
+    assert.ok(croppedResult.html.includes('R1C1'))
+    assert.ok(croppedResult.html.includes('R3C2'))
+    assert.ok(!croppedResult.html.includes('R1C3'), 'cells to the right of printArea must be excluded')
+    assert.ok(!croppedResult.html.includes('R4C1'), 'cells below printArea must be excluded')
+    assert.deepEqual(
+      croppedResult.model.images.map((img) => img.id),
+      ['img_inside'],
+      'floating images outside printArea must be excluded and must not expand print bounds',
+    )
+
+    // 10b. Multi-area printArea (comma & ExcelJS `&&` delimiters, quoted sheet prefix with comma, `$` refs).
+    const multiAreaComma: SheetWithPageSetup = {
+      name: 'Q1, Q2',
+      pageSetup: {
+        printArea: "'Q1, Q2'!$A$1:$B$2,'Q1, Q2'!$D$2:$E$4",
+      },
+      data: Array.from({ length: 6 }, (_, r) =>
+        Array.from({ length: 6 }, (_, c) => ({ v: `M${r}_${c}`, m: `M${r}_${c}` })),
+      ),
+    }
+    const multiCommaModel = buildExcelPrintModel(multiAreaComma)
+    assert.equal(multiCommaModel.renderedRows, 4, 'union bounding box rows 0..3 => 4 rows')
+    assert.equal(multiCommaModel.renderedCols, 5, 'union bounding box cols 0..4 => 5 cols')
+    assert.equal(multiCommaModel.rows[0].rowIndex, 0)
+    assert.equal(multiCommaModel.rows[3].rowIndex, 3)
+
+    const multiAreaAmp: SheetWithPageSetup = {
+      name: 'AmpersandAreas',
+      pageSetup: {
+        printArea: '$B$2:$C$3&&$D$1:$E$4',
+      },
+      data: Array.from({ length: 6 }, (_, r) =>
+        Array.from({ length: 6 }, (_, c) => ({ v: `A${r}_${c}`, m: `A${r}_${c}` })),
+      ),
+    }
+    const multiAmpModel = buildExcelPrintModel(multiAreaAmp)
+    assert.equal(multiAmpModel.renderedRows, 4, 'union rows 0..3 => 4 rows')
+    assert.equal(multiAmpModel.renderedCols, 4, 'union cols 1..4 => 4 cols')
+    assert.equal(multiAmpModel.rows[0].cells[0].text, 'A0_1')
+    assert.equal(multiAmpModel.rows[3].cells[3].text, 'A3_4')
+
+    // 10c. printTitlesRow ("1:1" and "$1:$2") generates <thead> without sheet.frozen, preserving rowSpan guard.
+    const titlesOnlySheet: SheetWithPageSetup = {
+      name: 'TitlesNoFrozen',
+      pageSetup: {
+        printTitlesRow: "'Titles No Frozen'!$1:$2",
+      },
+      data: [
+        [{ v: 'Title1', m: 'Title1' }, { v: 'ColB', m: 'ColB' }],
+        [{ v: 'SubTitle', m: 'SubTitle' }, { v: 'Units', m: 'Units' }],
+        [{ v: 'Row3', m: 'Row3' }, { v: '100', m: '100' }],
+        [{ v: 'Row4', m: 'Row4' }, { v: '200', m: '200' }],
+      ],
+    }
+    const titlesOnlyResult = buildExcelPrintHtml(titlesOnlySheet)
+    assert.equal(titlesOnlyResult.model.frozenHeaderRowCount, 2, 'printTitlesRow="$1:$2" must emit 2 <thead> rows')
+    assert.ok(titlesOnlyResult.html.includes('<thead><tr><td>Title1</td><td>ColB</td></tr><tr><td>SubTitle</td><td>Units</td></tr></thead>'))
+    assert.ok(titlesOnlyResult.html.includes('<tbody><tr><td>Row3</td><td>100</td></tr><tr><td>Row4</td><td>200</td></tr></tbody>'))
+
+    // Cross-boundary rowSpan guard still protects <thead> when using printTitlesRow.
+    const titlesCrossMergeSheet: SheetWithPageSetup = {
+      name: 'TitlesCrossMerge',
+      pageSetup: {
+        printTitlesRow: '1:1',
+      },
+      celldata: [
+        { r: 0, c: 0, v: { v: 'SpanTitle', m: 'SpanTitle', mc: { r: 0, c: 0, rs: 2, cs: 1 } } },
+        { r: 0, c: 1, v: { v: 'H2', m: 'H2' } },
+        { r: 1, c: 1, v: { v: 'V2', m: 'V2' } },
+      ],
+      config: {
+        merge: { '0_0': { r: 0, c: 0, rs: 2, cs: 1 } },
+      },
+    }
+    const titlesCrossMergeModel = buildExcelPrintModel(titlesCrossMergeSheet)
+    assert.equal(titlesCrossMergeModel.frozenHeaderRowCount, 0, 'cross-boundary merge must prevent splitting printTitlesRow into <thead>')
+
+    // 10d. printTitlesRow above printArea ("1:2" + "A5:B7") prepends visible title rows into <thead> and respects rowhidden & maxCells.
+    const titlesAboveAreaSheet: SheetWithPageSetup = {
+      name: 'TitlesAboveArea',
+      pageSetup: {
+        printArea: 'A5:B7',
+        printTitlesRow: '1:2',
+      },
+      data: Array.from({ length: 10 }, (_, r) => [
+        { v: `R${r + 1}A`, m: `R${r + 1}A` },
+        { v: `R${r + 1}B`, m: `R${r + 1}B` },
+        { v: `R${r + 1}C_OUT`, m: `R${r + 1}C_OUT` },
+      ]),
+      config: {
+        rowhidden: { '1': 1 }, // Hide row 2 (index 1) inside printTitlesRow="1:2"
+      },
+    }
+    const titlesAboveResult = buildExcelPrintHtml(titlesAboveAreaSheet)
+    assert.equal(titlesAboveResult.model.frozenHeaderRowCount, 1, 'only visible title row 0 should be in <thead>')
+    assert.deepEqual(
+      titlesAboveResult.model.rows.map((row) => row.rowIndex),
+      [0, 4, 5, 6],
+      'visible title row 0 must prepend body rows 4..6 without hidden row 1 or skipped rows 2..3',
+    )
+    assert.equal(titlesAboveResult.model.renderedCols, 2)
+    assert.ok(titlesAboveResult.html.includes('<thead><tr><td>R1A</td><td>R1B</td></tr></thead>'))
+    assert.ok(titlesAboveResult.html.includes('<tbody><tr><td>R5A</td><td>R5B</td></tr>'))
+    assert.ok(!titlesAboveResult.html.includes('R2A'), 'hidden title row must be excluded')
+    assert.ok(!titlesAboveResult.html.includes('R3A'), 'rows between title and printArea must be excluded')
+    assert.ok(!titlesAboveResult.html.includes('R5C_OUT'), 'columns outside printArea must be excluded')
+
+    // Respect maxCells when prepending title rows above printArea.
+    const titlesTruncatedModel = buildExcelPrintModel(titlesAboveAreaSheet, { maxCells: 4 })
+    assert.equal(titlesTruncatedModel.truncated, true)
+    assert.equal(titlesTruncatedModel.renderedRows, 2, 'floor(4 / 2 cols) = 2 rows')
+    assert.deepEqual(titlesTruncatedModel.rows.map((row) => row.rowIndex), [0, 4])
+    assert.equal(titlesTruncatedModel.frozenHeaderRowCount, 1)
+
+    // 10e. Malformed printArea / printTitlesRow safely fall back to used range and sheet.frozen;
+    //      all-hidden printArea returns empty model; printTitlesRow after printArea does not force all rows into <thead>.
+    const invalidPageSetupSheet: SheetWithPageSetup = {
+      name: 'InvalidPageSetupFallback',
+      frozen: { type: 'row', range: { row_focus: 0, column_focus: 0 } },
+      pageSetup: {
+        printArea: 'NOT_A_RANGE:???',
+        printTitlesRow: 'A:B',
+      },
+      data: [
+        [{ v: 'Header', m: 'Header' }, { v: 'Val', m: 'Val' }],
+        [{ v: 'Body1', m: 'Body1' }, { v: '10', m: '10' }],
+        [{ v: 'Body2', m: 'Body2' }, { v: '20', m: '20' }],
+      ],
+    }
+    const fallbackModel = buildExcelPrintModel(invalidPageSetupSheet)
+    assert.equal(fallbackModel.renderedRows, 3, 'invalid printArea must fall back to full used range')
+    assert.equal(fallbackModel.renderedCols, 2)
+    assert.equal(fallbackModel.frozenHeaderRowCount, 1, 'invalid printTitlesRow must fall back to sheet.frozen')
+
+    const allHiddenPrintAreaSheet: SheetWithPageSetup = {
+      name: 'AllHiddenPrintArea',
+      pageSetup: {
+        printArea: 'A2:B3',
+        printTitlesRow: '1:1',
+      },
+      data: [
+        [{ v: 'H1', m: 'H1' }, { v: 'H2', m: 'H2' }],
+        [{ v: 'D1', m: 'D1' }, { v: 'D2', m: 'D2' }],
+        [{ v: 'D3', m: 'D3' }, { v: 'D4', m: 'D4' }],
+      ],
+      config: {
+        rowhidden: { '1': 1, '2': 1 },
+      },
+    }
+    const allHiddenModel = buildExcelPrintModel(allHiddenPrintAreaSheet)
+    assert.equal(allHiddenModel.totalCells, 0, 'all-hidden printArea must yield empty print model')
+    assert.equal(allHiddenModel.rows.length, 0)
+
+    const titlesAfterAreaSheet: SheetWithPageSetup = {
+      name: 'TitlesAfterArea',
+      pageSetup: {
+        printArea: 'A1:B2',
+        printTitlesRow: '10:10',
+      },
+      data: [
+        [{ v: 'A1', m: 'A1' }, { v: 'B1', m: 'B1' }],
+        [{ v: 'A2', m: 'A2' }, { v: 'B2', m: 'B2' }],
+      ],
+    }
+    const titlesAfterAreaModel = buildExcelPrintModel(titlesAfterAreaSheet)
+    assert.equal(titlesAfterAreaModel.frozenHeaderRowCount, 0, 'printTitlesRow after printArea must not put body rows into <thead>')
+
+    // 10f. End-to-end XLSX import via ExcelJS -> xlsxBufferToSheets -> buildExcelPrintHtml.
+    const wb = new ExcelJS.Workbook()
+    const ws = wb.addWorksheet('Sales Report', {
+      pageSetup: {
+        printArea: 'A1:B3',
+        printTitlesRow: '1:1',
+      },
+    })
+    ws.addRow(['Item', 'Amount', 'DraftNote'])
+    ws.addRow(['Widget', 120, 'Internal scratchpad'])
+    ws.addRow(['Gadget', 250, 'Do not print'])
+    ws.addRow(['ExcludedRow', 999, 'Outside print area'])
+
+    const rawBuf = await wb.xlsx.writeBuffer()
+    const bytes = new Uint8Array(rawBuf)
+    const arrayBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+    const importedSheets = await xlsxBufferToSheets(arrayBuf)
+    assert.equal(importedSheets.length, 1)
+
+    const e2eResult = buildExcelPrintHtml(importedSheets[0])
+    assert.equal(e2eResult.model.renderedRows, 3, 'imported printArea A1:B3 must limit output to 3 rows')
+    assert.equal(e2eResult.model.renderedCols, 2, 'imported printArea A1:B3 must limit output to 2 cols')
+    assert.equal(e2eResult.model.frozenHeaderRowCount, 1, 'imported printTitlesRow 1:1 must populate <thead>')
+    assert.ok(e2eResult.html.includes('<thead>'), 'E2E HTML must emit <thead> for imported printTitlesRow')
+    assert.ok(e2eResult.html.includes('Item') && e2eResult.html.includes('Gadget'))
+    assert.ok(!e2eResult.html.includes('DraftNote'), 'E2E print output must not leak columns outside printArea')
+    assert.ok(!e2eResult.html.includes('ExcludedRow'), 'E2E print output must not leak rows outside printArea')
   }
 
   console.log('excel print controller & table generator: ok')
