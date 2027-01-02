@@ -306,6 +306,27 @@ try {
   for (const requiredJob of ['verify-frontend-checks', 'verify-rust', 'verify-web-build-smoke', 'verify-e2e']) {
     assert.match(verifyGateJob, new RegExp(`\\b${requiredJob}\\b`), `verify gate must depend on ${requiredJob}`)
   }
+  const verifyFrontendJob = ciJobBlocks.find((job) => /^  verify-frontend-checks:\s*$/m.test(job))
+  const verifyRustJob = ciJobBlocks.find((job) => /^  verify-rust:\s*$/m.test(job))
+  assert.ok(verifyFrontendJob, 'ci.yml must define verify-frontend-checks')
+  assert.ok(verifyRustJob, 'ci.yml must define verify-rust')
+  assert.doesNotMatch(
+    verifyFrontendJob,
+    /npm run check:generated\b/,
+    'verify-frontend-checks must not run check:generated without Rust/Tauri system deps',
+  )
+  assert.match(
+    verifyRustJob,
+    /npm run check:generated\b/,
+    'verify-rust must run npm run check:generated where Rust and Tauri system deps are installed',
+  )
+  assert.ok(
+    verifyRustJob.indexOf('libwebkit2gtk-4.1-dev') >= 0
+      && verifyRustJob.indexOf('- run: npm ci') >= 0
+      && verifyRustJob.indexOf('npm run check:generated') > verifyRustJob.indexOf('libwebkit2gtk-4.1-dev')
+      && verifyRustJob.indexOf('npm run check:generated') > verifyRustJob.indexOf('- run: npm ci'),
+    'verify-rust must run check:generated after installing Tauri system deps and npm ci',
+  )
   const packageJob = ciJobBlocks.find((job) => /^  package:\s*$/m.test(job))
   assert.ok(packageJob, 'ci.yml must define the package job')
   assert.match(packageJob, /^\s+needs:\s+verify\b/m, 'package job must still depend on verify')
