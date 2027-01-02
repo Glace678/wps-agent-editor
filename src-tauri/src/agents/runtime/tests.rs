@@ -1754,11 +1754,11 @@ async fn pre_cancelled_agent_turn_skips_attachments_and_emits_no_agent_start() {
         "pre-cancelled turn must not emit agent-start or any other event, got: {frames:?}"
     );
     assert!(
-        runtime
+        !runtime
             .attachment_cache
             .lock()
-            .get(&(owner.to_owned(), "conv-pre-cancelled-turn".to_owned()))
-            .is_none(),
+            .sessions
+            .contains_key(&(owner.to_owned(), "conv-pre-cancelled-turn".to_owned())),
         "pre-cancelled turn must not extract or cache attachments"
     );
 }

@@ -270,6 +270,105 @@ type AttachmentSessionKey = (String, String);
 type AttachmentInFlightKey = (String, String, String);
 type AttachmentInFlightSender = Arc<watch::Sender<Option<AppResult<String>>>>;
 
+const MAX_ATTACHMENT_INVALIDATION_EPOCHS: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AttachmentCacheEpochSnapshot {
+    global_epoch: u64,
+    window_epoch: u64,
+    conversation_epoch: u64,
+    path_epochs: Vec<(String, u64)>,
+}
+
+#[derive(Default)]
+struct AttachmentCacheState {
+    sessions: HashMap<AttachmentSessionKey, AttachmentSession>,
+    global_epoch: u64,
+    window_epochs: HashMap<String, u64>,
+    conversation_epochs: HashMap<String, u64>,
+    path_epochs: HashMap<String, u64>,
+}
+
+impl AttachmentCacheState {
+    fn bump_bounded_epoch(global_epoch: &mut u64, map: &mut HashMap<String, u64>, key: &str) {
+        if !map.contains_key(key) && map.len() >= MAX_ATTACHMENT_INVALIDATION_EPOCHS {
+            *global_epoch = global_epoch.wrapping_add(1);
+            map.clear();
+        }
+        let entry = map.entry(key.to_owned()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
+    fn bump_window_epoch(&mut self, window_key: &str) {
+        Self::bump_bounded_epoch(&mut self.global_epoch, &mut self.window_epochs, window_key);
+    }
+
+    fn bump_conversation_epoch(&mut self, conversation_key: &str) {
+        Self::bump_bounded_epoch(
+            &mut self.global_epoch,
+            &mut self.conversation_epochs,
+            conversation_key,
+        );
+    }
+
+    fn bump_path_epoch(&mut self, path_key: &str) {
+        Self::bump_bounded_epoch(&mut self.global_epoch, &mut self.path_epochs, path_key);
+    }
+
+    fn epoch_snapshot(
+        &self,
+        window_label: &str,
+        conversation_id: &str,
+        path_keys: &[String],
+    ) -> AttachmentCacheEpochSnapshot {
+        let window_key = window_label.trim();
+        let conversation_key = conversation_id.trim();
+        AttachmentCacheEpochSnapshot {
+            global_epoch: self.global_epoch,
+            window_epoch: self.window_epochs.get(window_key).copied().unwrap_or(0),
+            conversation_epoch: self
+                .conversation_epochs
+                .get(conversation_key)
+                .copied()
+                .unwrap_or(0),
+            path_epochs: path_keys
+                .iter()
+                .map(|key| (key.clone(), self.path_epochs.get(key).copied().unwrap_or(0)))
+                .collect(),
+        }
+    }
+
+    fn matches_epoch(
+        &self,
+        window_label: &str,
+        conversation_id: &str,
+        snapshot: &AttachmentCacheEpochSnapshot,
+    ) -> bool {
+        let window_key = window_label.trim();
+        let conversation_key = conversation_id.trim();
+        self.global_epoch == snapshot.global_epoch
+            && self.window_epochs.get(window_key).copied().unwrap_or(0) == snapshot.window_epoch
+            && self
+                .conversation_epochs
+                .get(conversation_key)
+                .copied()
+                .unwrap_or(0)
+                == snapshot.conversation_epoch
+            && snapshot
+                .path_epochs
+                .iter()
+                .all(|(key, expected)| self.path_epochs.get(key).copied().unwrap_or(0) == *expected)
+    }
+
+    fn clear(&mut self) {
+        self.sessions.clear();
+        self.global_epoch = self.global_epoch.wrapping_add(1);
+        self.window_epochs.clear();
+        self.conversation_epochs.clear();
+        self.path_epochs.clear();
+    }
+}
+
 #[derive(Default)]
 struct AttachmentSession {
     touched_at: u64,
@@ -291,9 +390,10 @@ pub struct AgentRuntime {
     active_runs: Mutex<HashMap<String, ActiveRun>>,
     pending_documents: Mutex<HashMap<String, PendingDocumentCommand>>,
     /// Window- and conversation-scoped attachment cache keyed by
-    /// `(window_label, conversation_id)` so closing one window never leaks or
-    /// evicts another window's entries for a shared conversation.
-    attachment_cache: Mutex<HashMap<AttachmentSessionKey, AttachmentSession>>,
+    /// `(window_label, conversation_id)` with bounded multi-dimensional
+    /// invalidation epochs so in-flight extractions never resurrect evicted
+    /// entries while keeping unrelated windows/conversations/files isolated.
+    attachment_cache: Mutex<AttachmentCacheState>,
     /// Key-scoped singleflight map (`(window_label, conversation_id, signature)`)
     /// coalescing concurrent attachment extractions within the same window so
     /// only one caller parses the file and windows never share extracted text.
@@ -636,9 +736,10 @@ impl AgentRuntime {
         }
         self.reference_cache.lock().evict_for_window(key);
         let mut cache = self.attachment_cache.lock();
-        let before = cache.len();
-        cache.retain(|(owner, _), _| owner != key);
-        before.saturating_sub(cache.len())
+        let before = cache.sessions.len();
+        cache.sessions.retain(|(owner, _), _| owner != key);
+        cache.bump_window_epoch(key);
+        before.saturating_sub(cache.sessions.len())
     }
 
     /// Evicts every window's cached attachment session for `conversation_id`,
@@ -650,9 +751,10 @@ impl AgentRuntime {
             return false;
         }
         let mut cache = self.attachment_cache.lock();
-        let before = cache.len();
-        cache.retain(|(_, conv_id), _| conv_id != key);
-        cache.len() < before
+        let before = cache.sessions.len();
+        cache.sessions.retain(|(_, conv_id), _| conv_id != key);
+        cache.bump_conversation_epoch(key);
+        cache.sessions.len() < before
     }
 
     /// Evicts every cached attachment entry referencing `path` across all
@@ -666,7 +768,7 @@ impl AgentRuntime {
         self.reference_cache.lock().evict_for_path(&target_key);
         let mut cache = self.attachment_cache.lock();
         let mut removed_entries = 0usize;
-        cache.retain(|_, session| {
+        cache.sessions.retain(|_, session| {
             let mut removed_bytes = 0usize;
             let before = session.messages.len();
             session.messages.retain(|signature, entry| {
@@ -683,6 +785,7 @@ impl AgentRuntime {
             session.session_bytes = session.session_bytes.saturating_sub(removed_bytes);
             !session.messages.is_empty()
         });
+        cache.bump_path_epoch(&target_key);
         removed_entries
     }
 
@@ -699,6 +802,7 @@ impl AgentRuntime {
     pub(crate) fn attachment_cache_bytes(&self) -> usize {
         self.attachment_cache
             .lock()
+            .sessions
             .values()
             .map(|session| session.session_bytes)
             .sum()
@@ -713,6 +817,7 @@ impl AgentRuntime {
     ) {
         let mut cache = self.attachment_cache.lock();
         let session = cache
+            .sessions
             .entry(("main".to_owned(), conversation_id.to_owned()))
             .or_default();
         session.touched_at = unix_millis();
@@ -738,6 +843,7 @@ impl AgentRuntime {
     pub(crate) fn has_attachment_session(&self, conversation_id: &str) -> bool {
         self.attachment_cache
             .lock()
+            .sessions
             .keys()
             .any(|(_, conv_id)| conv_id == conversation_id)
     }
@@ -745,8 +851,12 @@ impl AgentRuntime {
     #[cfg(test)]
     pub(crate) fn attachment_cache_stats(&self) -> (usize, usize) {
         let cache = self.attachment_cache.lock();
-        let total_bytes = cache.values().map(|session| session.session_bytes).sum();
-        (cache.len(), total_bytes)
+        let total_bytes = cache
+            .sessions
+            .values()
+            .map(|session| session.session_bytes)
+            .sum();
+        (cache.sessions.len(), total_bytes)
     }
 
     pub fn forward_document_event(
