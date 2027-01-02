@@ -207,12 +207,13 @@ pub async fn run_agent_chat(
         let mut calls_iter = calls.into_iter().enumerate();
         while let Some((call_idx, call)) = calls_iter.next() {
             if cancellation.is_cancelled() {
-                if round_ledger.has_applied_writes() {
-                    round_ledger.mark_skipped_from(
-                        0,
-                        Some(coordinated_edit::ERR_CANCELLED),
-                        Some("Operation was cancelled"),
-                    );
+                if finalize_cancelled_round_ledger(
+                    &mut round_ledger,
+                    call,
+                    calls_iter.by_ref().map(|(_, c)| c),
+                    window.label(),
+                    "Operation was cancelled",
+                ) {
                     let mut ledger_event =
                         AgentCollaborationEvent::new(run_id, "document-execution-ledger")
                             .for_agent(agent);
@@ -228,13 +229,7 @@ pub async fn run_agent_chat(
             )?;
             let is_doc_tool = is_document_tool(&call.tool);
             let is_write_doc_tool = document_tools::is_document_write_tool(&call.tool);
-            let target_path_label = call
-                .args
-                .get("targetPath")
-                .or_else(|| call.args.get("path"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("active:{}", window.label()));
+            let target_path_label = resolve_tool_target_path(&call, window.label());
 
             let tool_outcome: AppResult<Value> = if call.tool == "read_document" {
                 match run_read_cache.lookup(&call.args) {
@@ -318,7 +313,13 @@ pub async fn run_agent_chat(
                 }
                 Err(error) => {
                     if error.code == codes::CANCELLED {
-                        if round_ledger.has_applied_writes() {
+                        if finalize_cancelled_round_ledger(
+                            &mut round_ledger,
+                            call,
+                            calls_iter.by_ref().map(|(_, c)| c),
+                            window.label(),
+                            &error.message,
+                        ) {
                             let mut ledger_event =
                                 AgentCollaborationEvent::new(run_id, "document-execution-ledger")
                                     .for_agent(agent);
@@ -349,32 +350,13 @@ pub async fn run_agent_chat(
                         round_ledger.mark_failed(entry_idx, error_code, error.message.clone());
                         // Mark all remaining unexecuted write calls in this round as skipped
                         // so the ledger transparently reports partialSuccess without losing prior state.
-                        for (_, remaining_call) in calls_iter.by_ref() {
-                            if document_tools::is_document_write_tool(&remaining_call.tool) {
-                                let rem_path = remaining_call
-                                    .args
-                                    .get("targetPath")
-                                    .or_else(|| remaining_call.args.get("path"))
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                                    .unwrap_or_else(|| format!("active:{}", window.label()));
-                                round_ledger.push_entry(coordinated_edit::FileExecutionEntry {
-                                    path_key: rem_path.clone(),
-                                    path: rem_path,
-                                    role: coordinated_edit::FileRole::WriteTarget,
-                                    status: coordinated_edit::FileExecutionStatus::Skipped,
-                                    base_revision: None,
-                                    new_revision: None,
-                                    rollback_token: None,
-                                    error_code: None,
-                                    error_message: Some(
-                                        "Skipped due to earlier target failure in round".to_owned(),
-                                    ),
-                                    post_commit_warnings: Vec::new(),
-                                });
-                            }
-                        }
-                        round_ledger.recompute_partial_success();
+                        append_skipped_write_calls(
+                            &mut round_ledger,
+                            calls_iter.by_ref().map(|(_, c)| c),
+                            window.label(),
+                            None,
+                            "Skipped due to earlier target failure in round",
+                        );
                         round_aborted_index = Some(call_idx);
                         json!({
                             "success": false,
@@ -563,6 +545,67 @@ fn record_doc_tool_result_in_ledger(
         error_message,
         post_commit_warnings: Vec::new(),
     });
+}
+
+fn resolve_tool_target_path(call: &ParsedToolCall, window_label: &str) -> String {
+    call.args
+        .get("targetPath")
+        .or_else(|| call.args.get("path"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("active:{window_label}"))
+}
+
+fn append_skipped_write_calls(
+    ledger: &mut coordinated_edit::ExecutionLedger,
+    calls: impl IntoIterator<Item = ParsedToolCall>,
+    window_label: &str,
+    error_code: Option<&str>,
+    error_message: &str,
+) {
+    for call in calls {
+        if document_tools::is_document_write_tool(&call.tool) {
+            let path = resolve_tool_target_path(&call, window_label);
+            ledger.push_entry(coordinated_edit::FileExecutionEntry {
+                path_key: path.clone(),
+                path,
+                role: coordinated_edit::FileRole::WriteTarget,
+                status: coordinated_edit::FileExecutionStatus::Skipped,
+                base_revision: None,
+                new_revision: None,
+                rollback_token: None,
+                error_code: error_code.map(str::to_owned),
+                error_message: Some(error_message.to_owned()),
+                post_commit_warnings: Vec::new(),
+            });
+        }
+    }
+    ledger.recompute_partial_success();
+}
+
+fn finalize_cancelled_round_ledger(
+    ledger: &mut coordinated_edit::ExecutionLedger,
+    current_call: ParsedToolCall,
+    remaining_calls: impl IntoIterator<Item = ParsedToolCall>,
+    window_label: &str,
+    cancel_message: &str,
+) -> bool {
+    if !ledger.has_applied_writes() {
+        return false;
+    }
+    let message = if cancel_message.trim().is_empty() {
+        "Operation was cancelled"
+    } else {
+        cancel_message
+    };
+    append_skipped_write_calls(
+        ledger,
+        std::iter::once(current_call).chain(remaining_calls),
+        window_label,
+        Some(coordinated_edit::ERR_CANCELLED),
+        message,
+    );
+    true
 }
 
 struct ToolContextEntry {
@@ -2139,5 +2182,233 @@ mod tests {
             cache.lookup(&outline_query),
             ReadCacheLookup::Hit(_)
         ));
+    }
+
+    fn make_tool_call(tool: &str, args: Value) -> ParsedToolCall {
+        ParsedToolCall {
+            tool: tool.to_owned(),
+            args: args.as_object().cloned().unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn resolve_tool_target_path_prefers_target_path_then_path_then_active_window() {
+        let with_both = make_tool_call(
+            "replace_text",
+            json!({ "targetPath": "/tmp/a.docx", "path": "/tmp/b.docx" }),
+        );
+        assert_eq!(resolve_tool_target_path(&with_both, "main"), "/tmp/a.docx");
+
+        let with_path = make_tool_call("replace_text", json!({ "path": "/tmp/b.docx" }));
+        assert_eq!(resolve_tool_target_path(&with_path, "main"), "/tmp/b.docx");
+
+        let without_path = make_tool_call("insert_text", json!({ "text": "hello" }));
+        assert_eq!(
+            resolve_tool_target_path(&without_path, "doc-2"),
+            "active:doc-2"
+        );
+    }
+
+    #[test]
+    fn round_ledger_pre_call_cancel_marks_current_and_remaining_writes_skipped() {
+        let mut ledger = coordinated_edit::ExecutionLedger::new("run-pre-cancel");
+        record_doc_tool_result_in_ledger(
+            &mut ledger,
+            "/tmp/file1.docx",
+            true,
+            &json!({ "success": true, "revision": 2 }),
+        );
+        assert_eq!(ledger.entries.len(), 1);
+        assert!(!ledger.partial_success);
+
+        let current_call =
+            make_tool_call("replace_text", json!({ "targetPath": "/tmp/file2.docx" }));
+        let remaining_calls = vec![make_tool_call(
+            "insert_text",
+            json!({ "path": "/tmp/file3.docx" }),
+        )];
+
+        let should_emit = finalize_cancelled_round_ledger(
+            &mut ledger,
+            current_call,
+            remaining_calls,
+            "main",
+            "Operation was cancelled",
+        );
+
+        assert!(should_emit);
+        assert!(ledger.partial_success);
+        assert_eq!(ledger.entries.len(), 3);
+        assert_eq!(
+            ledger.entries[0].status,
+            coordinated_edit::FileExecutionStatus::Applied
+        );
+        for (idx, expected_path) in [(1, "/tmp/file2.docx"), (2, "/tmp/file3.docx")] {
+            assert_eq!(ledger.entries[idx].path, expected_path);
+            assert_eq!(
+                ledger.entries[idx].role,
+                coordinated_edit::FileRole::WriteTarget
+            );
+            assert_eq!(
+                ledger.entries[idx].status,
+                coordinated_edit::FileExecutionStatus::Skipped
+            );
+            assert_eq!(
+                ledger.entries[idx].error_code.as_deref(),
+                Some(coordinated_edit::ERR_CANCELLED)
+            );
+            assert_eq!(
+                ledger.entries[idx].error_message.as_deref(),
+                Some("Operation was cancelled")
+            );
+        }
+    }
+
+    #[test]
+    fn round_ledger_mid_call_cancel_marks_current_and_remaining_writes_skipped() {
+        let mut ledger = coordinated_edit::ExecutionLedger::new("run-mid-cancel");
+        record_doc_tool_result_in_ledger(
+            &mut ledger,
+            "/tmp/file1.docx",
+            true,
+            &json!({ "success": true, "revision": 3 }),
+        );
+
+        let current_call =
+            make_tool_call("replace_text", json!({ "targetPath": "/tmp/file2.docx" }));
+        let remaining_calls = vec![make_tool_call("insert_text", json!({}))];
+
+        let should_emit = finalize_cancelled_round_ledger(
+            &mut ledger,
+            current_call,
+            remaining_calls,
+            "main",
+            "User cancelled run",
+        );
+
+        assert!(should_emit);
+        assert!(ledger.partial_success);
+        assert_eq!(ledger.entries.len(), 3);
+        assert_eq!(ledger.entries[1].path, "/tmp/file2.docx");
+        assert_eq!(ledger.entries[2].path, "active:main");
+        for idx in [1, 2] {
+            assert_eq!(
+                ledger.entries[idx].status,
+                coordinated_edit::FileExecutionStatus::Skipped
+            );
+            assert_eq!(
+                ledger.entries[idx].error_code.as_deref(),
+                Some(coordinated_edit::ERR_CANCELLED)
+            );
+            assert_eq!(
+                ledger.entries[idx].error_message.as_deref(),
+                Some("User cancelled run")
+            );
+        }
+
+        // Empty cancellation message falls back to default description.
+        let mut fallback_ledger = coordinated_edit::ExecutionLedger::new("run-mid-cancel-empty");
+        record_doc_tool_result_in_ledger(
+            &mut fallback_ledger,
+            "/tmp/file1.docx",
+            true,
+            &json!({ "success": true }),
+        );
+        let emitted = finalize_cancelled_round_ledger(
+            &mut fallback_ledger,
+            make_tool_call("replace_text", json!({ "targetPath": "/tmp/file2.docx" })),
+            std::iter::empty(),
+            "main",
+            "   ",
+        );
+        assert!(emitted);
+        assert!(fallback_ledger.partial_success);
+        assert_eq!(
+            fallback_ledger.entries[1].error_message.as_deref(),
+            Some("Operation was cancelled")
+        );
+    }
+
+    #[test]
+    fn round_ledger_cancel_skips_only_write_tools_in_mixed_remaining_calls() {
+        // Case 1: Only read_document and delegate_task remain -> no extra Skipped write entries.
+        let mut ledger_readonly = coordinated_edit::ExecutionLedger::new("run-readonly-cancel");
+        record_doc_tool_result_in_ledger(
+            &mut ledger_readonly,
+            "/tmp/file1.docx",
+            true,
+            &json!({ "success": true }),
+        );
+        let emitted = finalize_cancelled_round_ledger(
+            &mut ledger_readonly,
+            make_tool_call("read_document", json!({ "targetPath": "/tmp/file2.docx" })),
+            vec![make_tool_call(
+                "delegate_task",
+                json!({ "agentId": "peer-1" }),
+            )],
+            "main",
+            "Operation was cancelled",
+        );
+        assert!(emitted);
+        assert_eq!(ledger_readonly.entries.len(), 1);
+        assert!(!ledger_readonly.partial_success);
+
+        // Case 2: Current call is read_document, followed by a write call -> only the write call is skipped.
+        let mut ledger_mixed = coordinated_edit::ExecutionLedger::new("run-mixed-cancel");
+        record_doc_tool_result_in_ledger(
+            &mut ledger_mixed,
+            "/tmp/file1.docx",
+            true,
+            &json!({ "success": true }),
+        );
+        let emitted_mixed = finalize_cancelled_round_ledger(
+            &mut ledger_mixed,
+            make_tool_call("read_document", json!({ "targetPath": "/tmp/file2.docx" })),
+            vec![
+                make_tool_call("delegate_task", json!({ "agentId": "peer-1" })),
+                make_tool_call("replace_text", json!({ "targetPath": "/tmp/file3.docx" })),
+            ],
+            "main",
+            "Operation was cancelled",
+        );
+        assert!(emitted_mixed);
+        assert!(ledger_mixed.partial_success);
+        assert_eq!(ledger_mixed.entries.len(), 2);
+        assert_eq!(ledger_mixed.entries[1].path, "/tmp/file3.docx");
+        assert_eq!(
+            ledger_mixed.entries[1].status,
+            coordinated_edit::FileExecutionStatus::Skipped
+        );
+        assert_eq!(
+            ledger_mixed.entries[1].error_code.as_deref(),
+            Some(coordinated_edit::ERR_CANCELLED)
+        );
+    }
+
+    #[test]
+    fn round_ledger_cancel_without_applied_writes_does_not_emit_or_append() {
+        let mut ledger = coordinated_edit::ExecutionLedger::new("run-no-writes");
+        record_doc_tool_result_in_ledger(
+            &mut ledger,
+            "/tmp/file1.docx",
+            false,
+            &json!({ "success": true }),
+        );
+        assert!(!ledger.has_applied_writes());
+
+        let should_emit = finalize_cancelled_round_ledger(
+            &mut ledger,
+            make_tool_call("replace_text", json!({ "targetPath": "/tmp/file2.docx" })),
+            vec![make_tool_call(
+                "insert_text",
+                json!({ "targetPath": "/tmp/file3.docx" }),
+            )],
+            "main",
+            "Operation was cancelled",
+        );
+
+        assert!(!should_emit);
+        assert!(!ledger.partial_success);
+        assert_eq!(ledger.entries.len(), 1);
     }
 }
