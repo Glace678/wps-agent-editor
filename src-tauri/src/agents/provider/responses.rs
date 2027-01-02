@@ -442,6 +442,86 @@ pub(super) fn google_text(value: &Value) -> String {
         .join("")
 }
 
+fn is_transient_http_code(code: u64) -> bool {
+    u16::try_from(code)
+        .ok()
+        .and_then(|status| reqwest::StatusCode::from_u16(status).ok())
+        .is_some_and(is_transient_status)
+}
+
+fn is_transient_error_type(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "overloaded_error"
+            | "rate_limit_error"
+            | "api_error"
+            | "server_error"
+            | "timeout"
+            | "timeout_error"
+    )
+}
+
+fn is_transient_error_code(value: &Value) -> bool {
+    if let Some(code) = value.as_u64() {
+        return is_transient_http_code(code);
+    }
+    let Some(raw) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if let Ok(code) = raw.parse::<u64>() {
+        return is_transient_http_code(code);
+    }
+    matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "rate_limit_exceeded"
+            | "server_error"
+            | "service_unavailable"
+            | "overloaded"
+            | "timeout"
+            | "timeout_error"
+    )
+}
+
+fn is_transient_error_status(value: &Value) -> bool {
+    if let Some(code) = value.as_u64() {
+        return is_transient_http_code(code);
+    }
+    let Some(raw) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if let Ok(code) = raw.parse::<u64>() {
+        return is_transient_http_code(code);
+    }
+    matches!(
+        raw.to_ascii_uppercase().as_str(),
+        "UNAVAILABLE" | "RESOURCE_EXHAUSTED" | "DEADLINE_EXCEEDED" | "INTERNAL" | "ABORTED"
+    )
+}
+
+pub(super) fn is_transient_provider_error(value: &Value) -> bool {
+    let type_match = [value.pointer("/error/type"), value.get("type")]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(is_transient_error_type);
+    if type_match {
+        return true;
+    }
+
+    let code_match = [value.pointer("/error/code"), value.get("code")]
+        .into_iter()
+        .flatten()
+        .any(is_transient_error_code);
+    if code_match {
+        return true;
+    }
+
+    [value.pointer("/error/status"), value.get("status")]
+        .into_iter()
+        .flatten()
+        .any(is_transient_error_status)
+}
+
 pub(super) fn check_provider_error(value: &Value) -> AppResult<()> {
     if let Some(error) = value
         .get("error")
@@ -462,7 +542,8 @@ pub(super) fn check_provider_error(value: &Value) -> AppResult<()> {
         return Err(AppError::new(
             crate::error::codes::PROVIDER_ERROR,
             truncate_chars(message, 2048),
-        ));
+        )
+        .with_retryable(is_transient_provider_error(value)));
     }
     Ok(())
 }

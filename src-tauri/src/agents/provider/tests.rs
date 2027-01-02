@@ -3526,3 +3526,217 @@ fn google_effort_none_maps_to_zero_thinking_budget() {
         json!({ "thinkingBudget": 0 })
     );
 }
+
+#[test]
+fn check_provider_error_marks_transient_errors_retryable_and_permanent_errors_non_retryable() {
+    let transient_cases = [
+        // Anthropic
+        json!({
+            "type": "error",
+            "error": { "type": "overloaded_error", "message": "Overloaded" }
+        }),
+        json!({
+            "type": "error",
+            "error": { "type": "rate_limit_error", "message": "Rate limit exceeded" }
+        }),
+        json!({
+            "type": "error",
+            "error": { "type": "api_error", "message": "Internal server error" }
+        }),
+        // OpenAI-compatible
+        json!({
+            "error": { "type": "server_error", "message": "The server had an error processing your request" }
+        }),
+        json!({
+            "error": { "code": "rate_limit_exceeded", "message": "Rate limit reached for model" }
+        }),
+        json!({
+            "error": { "code": "service_unavailable", "message": "Upstream temporarily unavailable" }
+        }),
+        json!({
+            "error": { "code": "overloaded", "message": "Model overloaded" }
+        }),
+        json!({
+            "error": { "type": "timeout", "message": "Upstream request timed out" }
+        }),
+        json!({
+            "error": { "code": 529, "message": "Site is overloaded" }
+        }),
+        json!({
+            "error": { "code": "429", "message": "Too many requests" }
+        }),
+        // Google
+        json!({
+            "error": { "code": 503, "status": "UNAVAILABLE", "message": "The service is currently unavailable." }
+        }),
+        json!({
+            "error": { "code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded for quota metric" }
+        }),
+        json!({
+            "error": { "status": "DEADLINE_EXCEEDED", "message": "Deadline expired before operation could complete." }
+        }),
+        json!({
+            "error": { "status": "INTERNAL", "message": "Internal error encountered." }
+        }),
+        json!({
+            "error": { "status": "ABORTED", "message": "Operation aborted." }
+        }),
+    ];
+
+    for payload in transient_cases {
+        let err = check_provider_error(&payload)
+            .expect_err("transient provider error payload must return Err");
+        assert_eq!(err.code, codes::PROVIDER_ERROR);
+        assert!(
+            err.retryable,
+            "expected transient payload to be retryable: {payload}"
+        );
+    }
+
+    let permanent_cases = [
+        json!({
+            "type": "error",
+            "error": { "type": "invalid_request_error", "message": "max_tokens: must be positive" }
+        }),
+        json!({
+            "type": "error",
+            "error": { "type": "authentication_error", "message": "invalid x-api-key" }
+        }),
+        json!({
+            "error": { "code": 400, "status": "INVALID_ARGUMENT", "message": "Request contains an invalid argument." }
+        }),
+        json!({
+            "error": { "code": 403, "status": "PERMISSION_DENIED", "message": "API key not valid." }
+        }),
+        json!({
+            "error": { "code": "insufficient_quota", "message": "You exceeded your current quota." }
+        }),
+        json!({
+            "error": { "type": "unknown_custom_error", "code": "custom_code", "status": "CUSTOM", "message": "Opaque error" }
+        }),
+        json!({ "error": "plain string error without structured fields" }),
+    ];
+
+    for payload in permanent_cases {
+        let err = check_provider_error(&payload)
+            .expect_err("permanent provider error payload must return Err");
+        assert_eq!(err.code, codes::PROVIDER_ERROR);
+        assert!(
+            !err.retryable,
+            "expected permanent payload to be non-retryable: {payload}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sse_mid_stream_provider_errors_classify_transient_vs_permanent_retryable() {
+    let cases: &[(&str, bool, &str)] = &[
+        // Anthropic mid-stream overloaded_error
+        (
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+            true,
+            "Overloaded",
+        ),
+        // Anthropic mid-stream rate_limit_error
+        (
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Rate limit\"}}\n\n",
+            true,
+            "Rate limit",
+        ),
+        // OpenAI-compatible mid-stream server_error / rate_limit_exceeded
+        (
+            "data: {\"error\":{\"type\":\"server_error\",\"code\":\"rate_limit_exceeded\",\"message\":\"Too many requests\"}}\n\n",
+            true,
+            "Too many requests",
+        ),
+        // Google mid-stream UNAVAILABLE / RESOURCE_EXHAUSTED
+        (
+            "data: {\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"Model is overloaded\"}}\n\n",
+            true,
+            "Model is overloaded",
+        ),
+        (
+            "data: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Resource exhausted\"}}\n\n",
+            true,
+            "Resource exhausted",
+        ),
+        // Explicit event: error without nested error object but with top-level transient field
+        (
+            "event: error\ndata: {\"type\":\"overloaded_error\",\"message\":\"Gateway overloaded\"}\n\n",
+            true,
+            "Gateway overloaded",
+        ),
+        (
+            "event: error\ndata: {\"code\":\"rate_limit_exceeded\",\"message\":\"Slow down\"}\n\n",
+            true,
+            "Slow down",
+        ),
+        (
+            "event: error\ndata: {\"status\":\"UNAVAILABLE\",\"message\":\"Try again later\"}\n\n",
+            true,
+            "Try again later",
+        ),
+        // Permanent errors must remain retryable = false
+        (
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Bad prompt\"}}\n\n",
+            false,
+            "Bad prompt",
+        ),
+        (
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"Invalid API key\"}}\n\n",
+            false,
+            "Invalid API key",
+        ),
+        (
+            "data: {\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"Invalid argument\"}}\n\n",
+            false,
+            "Invalid argument",
+        ),
+        (
+            "data: {\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"Permission denied\"}}\n\n",
+            false,
+            "Permission denied",
+        ),
+        // Empty and non-JSON event: error frames must remain retryable = false
+        (
+            "event: error\ndata:\n\n",
+            false,
+            "Provider reported an error event",
+        ),
+        (
+            "event: error\ndata: upstream plain text failure\n\n",
+            false,
+            "upstream plain text failure",
+        ),
+    ];
+
+    for &(frame, expected_retryable, expected_message) in cases {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{frame}"
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let request = client.post(format!("http://{address}/v1/chat/completions"));
+        let error = send_provider_payload(request, &CancellationToken::new(), None)
+            .await
+            .err()
+            .expect("mid-stream SSE error frame must fail");
+        handle.join().unwrap();
+
+        assert_eq!(error.code, codes::PROVIDER_ERROR);
+        assert_eq!(error.message, expected_message);
+        assert_eq!(
+            error.retryable, expected_retryable,
+            "unexpected retryable flag for SSE frame: {frame:?}"
+        );
+    }
+}
