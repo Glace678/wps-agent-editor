@@ -9,6 +9,10 @@ import {
   type PdfReplaceTextOptions,
 } from '../src/lightweight-office/agent/document-bridge'
 import {
+  generateDocumentPreview,
+  type DocumentPreviewSnapshot,
+} from '../src/lightweight-office/agent/document-preview'
+import {
   classifyExcelWriteValue,
   clearExcelWorkbookIndexCache,
   EXCEL_SLICE_SAFE_BYTES,
@@ -9490,6 +9494,304 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyExcelPreviewRichTextCelldataAndMultiSheet(): Promise<void> {
+  function makeExcelSnapshot(
+    workbook: Record<string, unknown>,
+    filePath = '/mock/excel-preview-regression.xlsx',
+  ): DocumentPreviewSnapshot {
+    return {
+      kind: 'excel',
+      filePath,
+      engine: 'excel',
+      revision: 3,
+      superdoc: null,
+      workbook: workbook as unknown as DocumentPreviewSnapshot['workbook'],
+      codeEditor: null,
+      pdfAdapter: null,
+      pdfText: '',
+      plainText: '',
+    }
+  }
+
+  const noopNormalizeBatch = () => null
+  function previewExcel(
+    workbook: Record<string, unknown>,
+    command: Parameters<typeof generateDocumentPreview>[1],
+  ) {
+    return generateDocumentPreview(makeExcelSnapshot(workbook), command, noopNormalizeBatch)
+  }
+
+  // (a) Rich text (ct.s inlineStr) cell with undefined v/m -> extracts joined runs, summary has no (empty)
+  // Also verifies rich text cell with formula `f` still prioritizes normalized formula `=f`.
+  {
+    const sheets = [
+      {
+        id: 'sheet-1',
+        name: 'Sheet1',
+        status: 1,
+        data: [
+          [
+            { ct: { t: 'inlineStr', s: [{ v: 'Q1 ' }, { v: 'Revenue' }] } },
+            { f: 'SUM(A2:A5)', ct: { t: 'inlineStr', s: [{ v: 'Ignored Rich Text' }] } },
+          ],
+        ],
+      },
+    ]
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      // FortuneSheet returns undefined for inlineStr cells without v/m
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheets[0].data[r]?.[c] as Record<string, unknown> | undefined
+        if (opts?.type === 'f') return cell?.f
+        return cell?.v
+      },
+    }
+    const richPreview = await previewExcel(workbook, {
+      action: 'setCellValue',
+      sheet: 'Sheet1',
+      ref: 'A1',
+      value: 'Q2 Revenue',
+    })
+    assert.equal(richPreview.canApply, true)
+    assert.equal(richPreview.hunks[0]?.before, 'Q1 Revenue')
+    assert.equal(richPreview.hunks[0]?.after, 'Q2 Revenue')
+    assert.equal(richPreview.summary.includes('(empty)'), false)
+    assert.ok(richPreview.summary.includes('Q1 Revenue'))
+
+    const formulaRichPreview = await previewExcel(workbook, {
+      action: 'setCellValue',
+      sheet: 'Sheet1',
+      ref: 'B1',
+      value: '=SUM(A2:A6)',
+    })
+    assert.equal(formulaRichPreview.canApply, true)
+    assert.equal(formulaRichPreview.hunks[0]?.before, '=SUM(A2:A5)')
+    assert.equal(formulaRichPreview.hunks[0]?.after, '=SUM(A2:A6)')
+  }
+
+  // (b) Unhydrated sheet with only celldata (no data) when getCellValue returns undefined or null,
+  // plus negative check: hydrated sheet with cleared cell (null/{}) must NOT fall back to stale celldata.
+  {
+    const sheets = [
+      {
+        id: 'sheet-unhydrated',
+        name: 'Summary',
+        status: 0,
+        celldata: [
+          { r: 0, c: 0, v: { v: 42, m: '42' } },
+          { r: 0, c: 1, v: { ct: { t: 'inlineStr', s: [{ v: 'Total ' }, { v: 'USD' }] } } },
+        ],
+      },
+      {
+        id: 'sheet-hydrated-cleared',
+        name: 'Cleared',
+        status: 1,
+        data: [[null, {}]],
+        celldata: [
+          { r: 0, c: 0, v: { v: 999, m: '999' } },
+          { r: 0, c: 1, v: { v: 888, m: '888' } },
+        ],
+      },
+    ]
+    const makeUnhydratedWorkbook = (emptyReturn: undefined | null) => ({
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[1],
+      getCellValue: () => emptyReturn,
+    })
+
+    for (const emptyReturn of [undefined, null] as const) {
+      const preview = await previewExcel(
+        makeUnhydratedWorkbook(emptyReturn),
+        {
+          action: 'setCellValue',
+          sheet: 'Summary',
+          ref: 'A1',
+          value: '100',
+        },
+      )
+      assert.equal(preview.canApply, true)
+      assert.equal(preview.hunks[0]?.before, '42')
+      assert.equal(preview.hunks[0]?.after, '100')
+      assert.equal(preview.summary.includes('(empty)'), false)
+    }
+
+    const richCelldataPreview = await previewExcel(
+      makeUnhydratedWorkbook(null),
+      {
+        action: 'setCellValue',
+        sheet: 'Summary',
+        ref: 'B1',
+        value: 'Total EUR',
+      },
+    )
+    assert.equal(richCelldataPreview.canApply, true)
+    assert.equal(richCelldataPreview.hunks[0]?.before, 'Total USD')
+
+    const clearedNullPreview = await previewExcel(
+      makeUnhydratedWorkbook(undefined),
+      {
+        action: 'setCellValue',
+        sheet: 'Cleared',
+        ref: 'A1',
+        value: 'Fresh',
+      },
+    )
+    assert.equal(clearedNullPreview.canApply, true)
+    assert.equal(clearedNullPreview.hunks[0]?.before, '')
+    assert.ok(clearedNullPreview.summary.includes('(empty)'))
+
+    const clearedObjPreview = await previewExcel(
+      makeUnhydratedWorkbook(undefined),
+      {
+        action: 'setCellValue',
+        sheet: 'Cleared',
+        ref: 'B1',
+        value: 'Fresh2',
+      },
+    )
+    assert.equal(clearedObjPreview.canApply, true)
+    assert.equal(clearedObjPreview.hunks[0]?.before, '')
+  }
+
+  // (c) Cross-sheet setCells: locationLabel and summary include all affected sheets,
+  // interleaved writes merge bounds per sheet, >3 sheets truncates cleanly, and target stays on first sheet.
+  {
+    const sheets = ['Sheet1', 'Sheet2', 'Sheet3', 'Sheet4', 'Sheet5'].map((name, idx) => ({
+      id: `sheet-${idx + 1}`,
+      name,
+      status: idx === 0 ? 1 : 0,
+      data: [
+        [{ v: `${name}-A1`, m: `${name}-A1` }, { v: `${name}-B1`, m: `${name}-B1` }],
+        [{ v: `${name}-A2`, m: `${name}-A2` }, { v: `${name}-B2`, m: `${name}-B2` }],
+        [{ v: `${name}-A3`, m: `${name}-A3` }, { v: `${name}-B3`, m: `${name}-B3` }, { v: `${name}-C3`, m: `${name}-C3` }],
+      ],
+    }))
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { id?: string; type?: string }) => {
+        const s = sheets.find((item) => item.id === opts?.id) ?? sheets[0]
+        const cell = s.data[r]?.[c] as Record<string, unknown> | undefined
+        if (opts?.type === 'f') return cell?.f
+        return cell?.v
+      },
+    }
+
+    const crossSheetPreview = await previewExcel(workbook, {
+      action: 'setCells',
+      cells: [
+        { sheet: 'Sheet1', ref: 'B1', value: 'New-B1' },
+        { sheet: 'Sheet2', ref: 'A1', value: 'New-A1' },
+      ],
+    })
+    assert.equal(crossSheetPreview.canApply, true)
+    assert.equal(crossSheetPreview.locationLabel, 'Sheet1!B1, Sheet2!A1')
+    assert.equal(crossSheetPreview.summary, 'Sheet1!B1, Sheet2!A1 (2)')
+    assert.equal(crossSheetPreview.target?.position?.sheet, 'Sheet1')
+    assert.equal(crossSheetPreview.target?.position?.ref, 'B1')
+    assert.equal(crossSheetPreview.target?.range, undefined)
+
+    // Interleaved writes across Sheet1 and Sheet2 merge Sheet1 into A1:C3 without duplicating labels
+    const interleavedPreview = await previewExcel(workbook, {
+      action: 'setCells',
+      cells: [
+        { sheet: 'Sheet1', ref: 'A1', value: 'X1' },
+        { sheet: 'Sheet2', ref: 'A1', value: 'Y1' },
+        { sheet: 'Sheet1', ref: 'C3', value: 'X3' },
+      ],
+    })
+    assert.equal(interleavedPreview.canApply, true)
+    assert.equal(interleavedPreview.locationLabel, 'Sheet1!A1:C3, Sheet2!A1')
+    assert.equal(interleavedPreview.summary, 'Sheet1!A1:C3, Sheet2!A1 (3)')
+    assert.equal(interleavedPreview.target?.position?.sheet, 'Sheet1')
+    assert.equal(interleavedPreview.target?.range?.start?.ref, 'A1')
+    assert.equal(interleavedPreview.target?.range?.end?.ref, 'C3')
+
+    // >3 sheets truncation (5 sheets -> first 3 + ", +2 sheets")
+    const fiveSheetPreview = await previewExcel(workbook, {
+      action: 'setCells',
+      cells: [
+        { sheet: 'Sheet1', ref: 'A1', value: '1' },
+        { sheet: 'Sheet2', ref: 'A1', value: '2' },
+        { sheet: 'Sheet3', ref: 'A1', value: '3' },
+        { sheet: 'Sheet4', ref: 'A1', value: '4' },
+        { sheet: 'Sheet5', ref: 'A1', value: '5' },
+      ],
+    })
+    assert.equal(fiveSheetPreview.canApply, true)
+    assert.equal(fiveSheetPreview.locationLabel, 'Sheet1!A1, Sheet2!A1, Sheet3!A1, +2 sheets')
+    assert.equal(fiveSheetPreview.summary, 'Sheet1!A1, Sheet2!A1, Sheet3!A1, +2 sheets (5)')
+  }
+
+  // (d) Negative controls: scalar, formula, truly empty cell, and single-sheet setCells format unchanged
+  {
+    const sheets = [
+      {
+        id: 'sheet-neg',
+        name: 'Sheet1',
+        status: 1,
+        data: [
+          [{ v: 123, m: '123' }, { v: 30, m: '30', f: '=A1+10' }, null],
+          [{ v: 'hello', m: 'hello' }, { v: 0, m: '0' }, null],
+        ],
+      },
+    ]
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { type?: string }) => {
+        const cell = sheets[0].data[r]?.[c] as Record<string, unknown> | null | undefined
+        if (opts?.type === 'f') return cell?.f
+        return cell?.v
+      },
+    }
+
+    const scalarPreview = await previewExcel(workbook, {
+      action: 'setCellValue',
+      sheet: 'Sheet1',
+      ref: 'A1',
+      value: '456',
+    })
+    assert.equal(scalarPreview.canApply, true)
+    assert.equal(scalarPreview.hunks[0]?.before, '123')
+    assert.equal(scalarPreview.locationLabel, 'Sheet1!A1')
+
+    const formulaPreview = await previewExcel(workbook, {
+      action: 'setCellValue',
+      sheet: 'Sheet1',
+      ref: 'B1',
+      value: '=A1+20',
+    })
+    assert.equal(formulaPreview.canApply, true)
+    assert.equal(formulaPreview.hunks[0]?.before, '=A1+10')
+
+    const emptyPreview = await previewExcel(workbook, {
+      action: 'setCellValue',
+      sheet: 'Sheet1',
+      ref: 'C1',
+      value: 'filled',
+    })
+    assert.equal(emptyPreview.canApply, true)
+    assert.equal(emptyPreview.hunks[0]?.before, '')
+    assert.ok(emptyPreview.summary.includes('(empty)'))
+
+    const singleSheetBatchPreview = await previewExcel(workbook, {
+      action: 'setCells',
+      sheet: 'Sheet1',
+      cells: [
+        { ref: 'A1', value: '1' },
+        { ref: 'B2', value: '2' },
+      ],
+    })
+    assert.equal(singleSheetBatchPreview.canApply, true)
+    assert.equal(singleSheetBatchPreview.locationLabel, 'Sheet1!A1:B2')
+    assert.equal(singleSheetBatchPreview.summary, 'Sheet1!A1:B2 (2)')
+    assert.equal(singleSheetBatchPreview.target?.range?.start?.ref, 'A1')
+    assert.equal(singleSheetBatchPreview.target?.range?.end?.ref, 'B2')
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9828,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyExcelPreviewRichTextCelldataAndMultiSheet()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
