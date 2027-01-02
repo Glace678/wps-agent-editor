@@ -21,6 +21,7 @@ export const WEB_CANARY_NON_E2E_STEPS = [
   'npm run test:agent-reasoning',
   'npm run test:agent-model-display',
   'npm run test:xlsx-convert-loader',
+  'npm run test:excel-input-style-batching',
   'npm run test:collaboration-transcript',
   'npm run test:document-zoom-wheel',
   'npm run test:binary-doc-shortcuts',
