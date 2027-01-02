@@ -131,6 +131,7 @@ pub struct AppState {
         parking_lot::Mutex<HashMap<String, HashMap<String, crate::files::models::GrantedPath>>>,
     current_files_seq: parking_lot::Mutex<HashMap<String, u64>>,
     active_files: parking_lot::Mutex<HashMap<String, String>>,
+    document_cache_generations: parking_lot::Mutex<HashMap<String, u64>>,
     pub(crate) window_guard: parking_lot::Mutex<crate::window_guard::WindowGuard>,
     window_lifecycle: parking_lot::Mutex<WindowLifecycleFence>,
 }
@@ -192,6 +193,7 @@ impl AppState {
             current_files: parking_lot::Mutex::new(HashMap::new()),
             current_files_seq: parking_lot::Mutex::new(HashMap::new()),
             active_files: parking_lot::Mutex::new(HashMap::new()),
+            document_cache_generations: parking_lot::Mutex::new(HashMap::new()),
             window_guard: parking_lot::Mutex::new(crate::window_guard::WindowGuard::default()),
             window_lifecycle: parking_lot::Mutex::new(WindowLifecycleFence::default()),
         })
@@ -250,12 +252,13 @@ impl AppState {
             Some((map, sole_key))
         };
 
-        let (evict_paths, removed_keys) = {
+        let (evict_paths, removed_keys, active_changed) = {
             let mut current = self.current_files.lock();
             if !accept_and_commit_seq(&self.current_files_seq, window_label, seq) {
                 return false;
             }
             let mut active = self.active_files.lock();
+            let prev_active = active.get(window_label).cloned();
             let previous = match prepared {
                 Some((map, sole_key)) => {
                     if map.len() == 1 {
@@ -275,6 +278,7 @@ impl AppState {
                     current.remove(window_label)
                 }
             };
+            let active_changed = active.get(window_label).cloned() != prev_active;
             drop(active);
 
             let mut evict_paths = Vec::new();
@@ -293,8 +297,12 @@ impl AppState {
                     }
                 }
             }
-            (evict_paths, removed_keys)
+            (evict_paths, removed_keys, active_changed)
         };
+
+        if active_changed {
+            self.bump_document_cache_generation(window_label);
+        }
 
         for path in evict_paths {
             crate::documents::converter::evict_prepare_cache_path(&path);
@@ -332,20 +340,27 @@ impl AppState {
             (key, granted)
         });
 
-        let mut current = self.current_files.lock();
-        if !accept_and_commit_seq(&self.current_files_seq, window_label, seq) {
-            return false;
-        }
-        let mut active = self.active_files.lock();
-        if let Some((key, granted)) = entry {
-            active.insert(window_label.to_owned(), key.clone());
-            current
-                .entry(window_label.to_owned())
-                .or_default()
-                .insert(key, granted);
-        } else {
-            active.remove(window_label);
-            current.remove(window_label);
+        let active_changed = {
+            let mut current = self.current_files.lock();
+            if !accept_and_commit_seq(&self.current_files_seq, window_label, seq) {
+                return false;
+            }
+            let mut active = self.active_files.lock();
+            let prev_active = active.get(window_label).cloned();
+            if let Some((key, granted)) = entry {
+                active.insert(window_label.to_owned(), key.clone());
+                current
+                    .entry(window_label.to_owned())
+                    .or_default()
+                    .insert(key, granted);
+            } else {
+                active.remove(window_label);
+                current.remove(window_label);
+            }
+            active.get(window_label).cloned() != prev_active
+        };
+        if active_changed {
+            self.bump_document_cache_generation(window_label);
         }
         true
     }
@@ -368,49 +383,56 @@ impl AppState {
             (new_key, granted.clone())
         });
 
-        let mut current = self.current_files.lock();
-        let Some(open_files) = current.get_mut(window_label) else {
-            return false;
-        };
-        let matched_keys: Vec<String> = open_files
-            .iter()
-            .filter_map(|(entry_key, granted)| {
-                let entry_raw = crate::files::path_key(dunce::simplified(Path::new(&granted.path)));
-                if entry_key == &old_key
-                    || entry_key == &old_raw
-                    || entry_raw == old_key
-                    || entry_raw == old_raw
-                {
-                    Some(entry_key.clone())
-                } else {
-                    None
+        let active_matched = {
+            let mut current = self.current_files.lock();
+            let Some(open_files) = current.get_mut(window_label) else {
+                return false;
+            };
+            let matched_keys: Vec<String> = open_files
+                .iter()
+                .filter_map(|(entry_key, granted)| {
+                    let entry_raw =
+                        crate::files::path_key(dunce::simplified(Path::new(&granted.path)));
+                    if entry_key == &old_key
+                        || entry_key == &old_raw
+                        || entry_raw == old_key
+                        || entry_raw == old_raw
+                    {
+                        Some(entry_key.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if matched_keys.is_empty() {
+                return false;
+            }
+            for key in &matched_keys {
+                open_files.remove(key);
+            }
+            let mut active = self.active_files.lock();
+            let active_matched = active.get(window_label).is_some_and(|active_key| {
+                active_key == &old_key
+                    || active_key == &old_raw
+                    || matched_keys.iter().any(|key| key == active_key)
+            });
+            if let Some((new_key, granted)) = new_entry {
+                open_files.insert(new_key.clone(), granted);
+                if active_matched {
+                    active.insert(window_label.to_owned(), new_key);
                 }
-            })
-            .collect();
-        if matched_keys.is_empty() {
-            return false;
-        }
-        for key in &matched_keys {
-            open_files.remove(key);
-        }
-        let mut active = self.active_files.lock();
-        let active_matched = active.get(window_label).is_some_and(|active_key| {
-            active_key == &old_key
-                || active_key == &old_raw
-                || matched_keys.iter().any(|key| key == active_key)
-        });
-        if let Some((new_key, granted)) = new_entry {
-            open_files.insert(new_key.clone(), granted);
-            if active_matched {
-                active.insert(window_label.to_owned(), new_key);
+            } else {
+                if active_matched {
+                    active.remove(window_label);
+                }
+                if open_files.is_empty() {
+                    current.remove(window_label);
+                }
             }
-        } else {
-            if active_matched {
-                active.remove(window_label);
-            }
-            if open_files.is_empty() {
-                current.remove(window_label);
-            }
+            active_matched
+        };
+        if active_matched {
+            self.bump_document_cache_generation(window_label);
         }
         true
     }
@@ -520,6 +542,27 @@ impl AppState {
         (target_key, peers)
     }
 
+    /// Returns the monotonic document cache generation for `window_label`.
+    /// Increments whenever the window's active document changes or an external
+    /// modification signal (`document:external-change` / agent write) affects it.
+    pub fn document_cache_generation(&self, window_label: &str) -> u64 {
+        self.document_cache_generations
+            .lock()
+            .get(window_label)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Advances the monotonic document cache generation for `window_label` so
+    /// any per-run read cache observing this window invalidates before its next
+    /// lookup.
+    pub fn bump_document_cache_generation(&self, window_label: &str) -> u64 {
+        let mut generations = self.document_cache_generations.lock();
+        let entry = generations.entry(window_label.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
     /// Notifies every peer window that has `path_key` open via targeted
     /// `emit_to` so peer windows can prompt for external change reload/diff
     /// instead of silently overwriting.
@@ -531,6 +574,10 @@ impl AppState {
         action: Option<&str>,
     ) -> usize {
         let peers = self.peer_windows_with_path_key(window.label(), path_key);
+        self.bump_document_cache_generation(window.label());
+        for peer in &peers {
+            self.bump_document_cache_generation(peer);
+        }
         emit_external_change_to_peers(
             &peers,
             DocumentExternalChangePayload {
@@ -557,6 +604,10 @@ impl AppState {
         action: Option<&str>,
     ) -> usize {
         let (path_key, peers) = self.peer_windows_with_path(window.label(), path);
+        self.bump_document_cache_generation(window.label());
+        for peer in &peers {
+            self.bump_document_cache_generation(peer);
+        }
         emit_external_change_to_peers(
             &peers,
             DocumentExternalChangePayload {
@@ -686,6 +737,7 @@ impl AppState {
             let has_remaining = current.values().any(|files| !files.is_empty());
             (removed, remaining_keys, has_remaining)
         };
+        self.document_cache_generations.lock().remove(window_label);
         self.window_guard.lock().take_close_allowed(window_label);
         self.document_index.revoke_window(window_label);
 
@@ -2842,5 +2894,57 @@ mod tests {
         state.evict_idle_caches("win-a");
         assert!(!state.agent_runtime.has_attachment_session("conv-idle"));
         assert_eq!(state.agent_runtime.attachment_cache_stats(), (0, 0));
+    }
+
+    #[test]
+    fn document_cache_generation_advances_on_active_file_change_and_external_bump() {
+        let temp = tempfile::tempdir().unwrap();
+        let state =
+            AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+
+        let doc_a = temp.path().join("a.md");
+        let doc_b = temp.path().join("b.md");
+        let doc_b_renamed = temp.path().join("b-renamed.md");
+        std::fs::write(&doc_a, "a").unwrap();
+        std::fs::write(&doc_b, "b").unwrap();
+        std::fs::write(&doc_b_renamed, "b2").unwrap();
+
+        assert_eq!(state.document_cache_generation("win-1"), 0);
+
+        let grant_a = GrantedPath {
+            path: doc_a.to_string_lossy().into_owned(),
+            grant_id: "g-a".to_owned(),
+        };
+        let grant_b = GrantedPath {
+            path: doc_b.to_string_lossy().into_owned(),
+            grant_id: "g-b".to_owned(),
+        };
+        let grant_b_renamed = GrantedPath {
+            path: doc_b_renamed.to_string_lossy().into_owned(),
+            grant_id: "g-b2".to_owned(),
+        };
+
+        state.set_window_current_file("win-1", Some(grant_a.clone()));
+        let gen1 = state.document_cache_generation("win-1");
+        assert!(gen1 > 0);
+
+        // Setting the exact same active file again must not spuriously bump generation.
+        state.set_window_current_file("win-1", Some(grant_a));
+        assert_eq!(state.document_cache_generation("win-1"), gen1);
+
+        // Switching active file bumps generation.
+        state.set_window_current_file("win-1", Some(grant_b));
+        let gen2 = state.document_cache_generation("win-1");
+        assert!(gen2 > gen1);
+
+        // Renaming the active file bumps generation.
+        assert!(state.migrate_window_renamed_file("win-1", &doc_b, Some(&grant_b_renamed)));
+        let gen3 = state.document_cache_generation("win-1");
+        assert!(gen3 > gen2);
+
+        // Explicit external-change bump advances generation.
+        let gen4 = state.bump_document_cache_generation("win-1");
+        assert!(gen4 > gen3);
+        assert_eq!(state.document_cache_generation("win-1"), gen4);
     }
 }
