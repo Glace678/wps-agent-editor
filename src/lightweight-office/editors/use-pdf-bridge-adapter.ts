@@ -908,6 +908,17 @@ export function createPdfBridgeAdapter(
       return Boolean(ctx.clientRef.current && (ctx.canAnnotate || allowEdit))
     },
 
+    canAnnotate(): boolean {
+      const ctx = getOptions()
+      return Boolean(ctx.clientRef.current && ctx.canAnnotate)
+    },
+
+    canEditContent(): boolean {
+      const ctx = getOptions()
+      const allowEdit = ctx.canEdit ?? ctx.canAnnotate
+      return Boolean(ctx.clientRef.current && allowEdit)
+    },
+
     async beginBatch(): Promise<void> {
       const ctx = getOptions()
       const client = ctx.clientRef.current
@@ -1544,11 +1555,14 @@ export function createPdfBridgeAdapter(
           })
         }
       }
+      const allowEdit = ctx.canEdit ?? ctx.canAnnotate
       return {
         pageCount,
         currentPage,
         annotations,
         bodyParagraphs,
+        allowEdit,
+        allowAnnotate: ctx.canAnnotate,
       }
     },
 

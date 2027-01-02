@@ -434,6 +434,8 @@ export interface PdfVirtualSnapshot {
   readonly currentPage: number
   readonly annotations: readonly PdfVirtualAnnotationBlock[]
   readonly bodyParagraphs: readonly PdfVirtualBodyParagraphBlock[]
+  readonly allowEdit?: boolean
+  readonly allowAnnotate?: boolean
 }
 
 export interface PdfDocumentBridgeAdapter {
@@ -472,6 +474,8 @@ export interface PdfDocumentBridgeAdapter {
   captureVirtualSnapshot?: () => Promise<PdfVirtualSnapshot> | PdfVirtualSnapshot
   isReady?: () => boolean
   canEdit?: () => boolean
+  canAnnotate?: () => boolean
+  canEditContent?: () => boolean
   undoSteps?: (
     count: number,
     mutatedBodyPages?: number[],

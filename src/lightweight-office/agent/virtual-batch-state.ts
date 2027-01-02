@@ -886,6 +886,8 @@ export interface VirtualPdfDocument {
   readonly currentPage: number
   readonly annotations: readonly PdfVirtualAnnotationBlock[]
   readonly bodyParagraphs: readonly PdfVirtualBodyParagraphBlock[]
+  readonly allowEdit: boolean
+  readonly allowAnnotate: boolean
   readonly nextSyntheticId: number
 }
 
@@ -910,6 +912,28 @@ export type VirtualPdfStepResult =
       error: string
     }
 
+function sortPdfAnnotationsByPage(
+  annotations: readonly PdfVirtualAnnotationBlock[],
+): PdfVirtualAnnotationBlock[] {
+  return [...annotations].sort((a, b) => a.pageIndex - b.pageIndex)
+}
+
+function insertPdfAnnotationByPage(
+  annotations: readonly PdfVirtualAnnotationBlock[],
+  added: PdfVirtualAnnotationBlock,
+): { nextAnnotations: PdfVirtualAnnotationBlock[]; insertedIndex: number } {
+  const nextAnnotations = [...annotations]
+  let insertedIndex = nextAnnotations.length
+  for (let i = 0; i < nextAnnotations.length; i += 1) {
+    if (nextAnnotations[i].pageIndex > added.pageIndex) {
+      insertedIndex = i
+      break
+    }
+  }
+  nextAnnotations.splice(insertedIndex, 0, added)
+  return { nextAnnotations, insertedIndex }
+}
+
 export function createVirtualPdfDocument(snapshot: PdfVirtualSnapshot): VirtualPdfDocument {
   const pageCount = Math.max(0, Math.floor(snapshot.pageCount))
   const effectivePages = Math.max(1, pageCount)
@@ -918,16 +942,20 @@ export function createVirtualPdfDocument(snapshot: PdfVirtualSnapshot): VirtualP
   return {
     pageCount,
     currentPage,
-    annotations: snapshot.annotations.map((annot) => ({
-      id: annot.id,
-      pageIndex: annot.pageIndex,
-      text: annot.text,
-    })),
+    annotations: sortPdfAnnotationsByPage(
+      snapshot.annotations.map((annot) => ({
+        id: annot.id,
+        pageIndex: annot.pageIndex,
+        text: annot.text,
+      })),
+    ),
     bodyParagraphs: snapshot.bodyParagraphs.map((para) => ({
       pageIndex: para.pageIndex,
       text: para.text,
       overlapsActiveDraft: para.overlapsActiveDraft,
     })),
+    allowEdit: snapshot.allowEdit ?? true,
+    allowAnnotate: snapshot.allowAnnotate ?? true,
     nextSyntheticId: 1,
   }
 }
@@ -972,6 +1000,9 @@ export function stepVirtualPdfBatch(
   command: AgentEditCommand,
 ): VirtualPdfStepResult {
   if (command.action === 'replaceText') {
+    if (!state.allowEdit && !state.allowAnnotate) {
+      return { ok: false, error: 'This PDF is read-only and does not permit edits.' }
+    }
     const search = command.search ?? ''
     const replace = command.replace ?? ''
     if (!search) {
@@ -1056,6 +1087,22 @@ export function stepVirtualPdfBatch(
       }
     }
 
+    let touchesBody = false
+    let touchesAnnotation = false
+    for (const { sample } of grouped.values()) {
+      if (sample.kind === 'body') {
+        touchesBody = true
+      } else {
+        touchesAnnotation = true
+      }
+    }
+    if (touchesBody && !state.allowEdit) {
+      return { ok: false, error: 'This PDF does not permit content modifications.' }
+    }
+    if (touchesAnnotation && !state.allowAnnotate) {
+      return { ok: false, error: 'This PDF does not permit annotation changes.' }
+    }
+
     const updatedAnnotations = state.annotations.map((annot) => ({ ...annot }))
     const deletedAnnotationIndices = new Set<number>()
     const removedBodyIndices = new Set<number>()
@@ -1086,17 +1133,19 @@ export function stepVirtualPdfBatch(
         }
       } else {
         removedBodyIndices.add(sample.paraIdx)
-        appendedAnnotations.push({
-          id: `virtual-pdf-body-${nextSyntheticId}`,
-          pageIndex: sample.pageIndex,
-          text: nextText,
-        })
-        nextSyntheticId += 1
+        if (nextText !== '') {
+          appendedAnnotations.push({
+            id: `virtual-pdf-body-${nextSyntheticId}`,
+            pageIndex: sample.pageIndex,
+            text: nextText,
+          })
+          nextSyntheticId += 1
+        }
       }
     }
 
-    const nextAnnotations = updatedAnnotations.filter((_, idx) => !deletedAnnotationIndices.has(idx))
-    nextAnnotations.push(...appendedAnnotations)
+    const remainingAnnotations = updatedAnnotations.filter((_, idx) => !deletedAnnotationIndices.has(idx))
+    const nextAnnotations = sortPdfAnnotationsByPage([...remainingAnnotations, ...appendedAnnotations])
     const nextBodyParagraphs = state.bodyParagraphs.filter((_, idx) => !removedBodyIndices.has(idx))
 
     const firstHunk = hunks[0]
@@ -1107,6 +1156,8 @@ export function stepVirtualPdfBatch(
         currentPage: state.currentPage,
         annotations: nextAnnotations,
         bodyParagraphs: nextBodyParagraphs,
+        allowEdit: state.allowEdit,
+        allowAnnotate: state.allowAnnotate,
         nextSyntheticId,
       },
       page: firstHunk.page,
@@ -1117,6 +1168,9 @@ export function stepVirtualPdfBatch(
   }
 
   if (command.action === 'insertText' || command.action === 'appendParagraph') {
+    if (!state.allowAnnotate) {
+      return { ok: false, error: 'This PDF does not permit annotation changes.' }
+    }
     const trimmed = (command.text ?? '').trim()
     if (!trimmed) {
       return { ok: false, error: 'Empty text' }
@@ -1133,8 +1187,8 @@ export function stepVirtualPdfBatch(
       pageIndex: page - 1,
       text: trimmed,
     }
-    const nextAnnotations = [...state.annotations, newAnnotation]
-    const newBlockIndex = nextAnnotations.length
+    const { nextAnnotations, insertedIndex } = insertPdfAnnotationByPage(state.annotations, newAnnotation)
+    const newBlockIndex = insertedIndex + 1
     return {
       ok: true,
       nextState: {
@@ -1142,6 +1196,8 @@ export function stepVirtualPdfBatch(
         currentPage: state.currentPage,
         annotations: nextAnnotations,
         bodyParagraphs: state.bodyParagraphs,
+        allowEdit: state.allowEdit,
+        allowAnnotate: state.allowAnnotate,
         nextSyntheticId: state.nextSyntheticId + 1,
       },
       page,
