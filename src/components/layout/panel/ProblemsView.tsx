@@ -64,11 +64,14 @@ function areMarkerItemsEqual(prev: MarkerItem[], next: MarkerItem[]): boolean {
   return true
 }
 
-function severityName(severity: number): 'error' | 'warning' | 'info' | 'hint' {
-  if (severity === 8) return 'error'
-  if (severity === 4) return 'warning'
-  if (severity === 2) return 'info'
-  return 'hint'
+function resolveSeverityPresentation(severity: number) {
+  if (severity === 8) {
+    return { Icon: CircleAlert, color: 'text-red-600 dark:text-red-400' }
+  }
+  if (severity === 4) {
+    return { Icon: TriangleAlert, color: 'text-amber-600 dark:text-amber-400' }
+  }
+  return { Icon: Info, color: 'text-blue-600 dark:text-blue-400' }
 }
 
 const ROW_HEIGHT = 24
@@ -369,17 +372,7 @@ export function ProblemsView({
         <div style={{ height: totalHeight, position: 'relative' }}>
           <div style={{ transform: `translateY(${offsetY}px)` }}>
             {visibleItems.map((item) => {
-              const kind = severityName(item.severity)
-              const Icon = kind === 'error'
-                ? CircleAlert
-                : kind === 'warning'
-                  ? TriangleAlert
-                  : Info
-              const color = kind === 'error'
-                ? 'text-red-600 dark:text-red-400'
-                : kind === 'warning'
-                  ? 'text-amber-600 dark:text-amber-400'
-                  : 'text-blue-600 dark:text-blue-400'
+              const { Icon, color } = resolveSeverityPresentation(item.severity)
               return (
                 <button
                   type="button"
