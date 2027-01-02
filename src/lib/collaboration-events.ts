@@ -9,6 +9,14 @@ import type { AgentCollaborationEvent } from '@/types/agent'
 export const COLLABORATION_EVENT_LIMIT = 2000
 
 /**
+ * Maximum number of pending collaboration events buffered in `AgentSidebar`
+ * before forcing an immediate batch flush into `addCollaborationEventBatch`.
+ * Prevents unbounded queue growth if rAF is paused and timers are throttled
+ * while the window is hidden or occluded.
+ */
+export const COLLABORATION_PENDING_FLUSH_THRESHOLD = 200
+
+/**
  * Trim the trace to at most {@link COLLABORATION_EVENT_LIMIT} events.
  *
  * The oldest ordinary events are dropped, but each run's `run-start` boundary

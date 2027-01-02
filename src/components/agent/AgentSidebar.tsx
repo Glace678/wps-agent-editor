@@ -10,6 +10,7 @@ import { resolveMessagesForConversationSave, useAgentStore } from '@/stores/agen
 import { localizeAgentDefaults } from '@/lib/i18n/agent-defaults'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { AGENT_COLLABORATION_ENABLED } from '@/lib/agent-collaboration'
+import { COLLABORATION_PENDING_FLUSH_THRESHOLD } from '@/lib/collaboration-events'
 import {
   getCachedProvider,
   getCachedProviderCatalog,
@@ -130,6 +131,7 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
   const streamFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pendingCollaborationEventsRef = useRef<AgentCollaborationEvent[]>([])
   const collaborationFlushRafRef = useRef<number | null>(null)
+  const collaborationFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const conversationsLoadedRef = useRef(false)
   const [agentsLoaded, setAgentsLoaded] = useState(false)
   const [conversationsLoaded, setConversationsLoaded] = useState(false)
@@ -162,6 +164,10 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
       cancelAnimationFrame(collaborationFlushRafRef.current)
     }
     collaborationFlushRafRef.current = null
+    if (collaborationFlushTimerRef.current !== null) {
+      clearTimeout(collaborationFlushTimerRef.current)
+      collaborationFlushTimerRef.current = null
+    }
     if (pendingCollaborationEventsRef.current.length === 0) return
     const batch = pendingCollaborationEventsRef.current
     pendingCollaborationEventsRef.current = []
@@ -538,12 +544,21 @@ export function AgentSidebar({ onCollapse }: AgentSidebarProps) {
     if (collaborationModeRef.current === null) return
     if (routeAgentEventTarget('collaboration', event) !== 'collaboration') return
     pendingCollaborationEventsRef.current.push(event)
-    if (typeof requestAnimationFrame === 'function') {
-      if (collaborationFlushRafRef.current === null) {
-        collaborationFlushRafRef.current = requestAnimationFrame(flushPendingCollaborationEvents)
-      }
-    } else {
+    if (
+      pendingCollaborationEventsRef.current.length >= COLLABORATION_PENDING_FLUSH_THRESHOLD
+      || typeof requestAnimationFrame !== 'function'
+    ) {
       flushPendingCollaborationEvents()
+      return
+    }
+    if (!isWindowEffectivelyHidden() && collaborationFlushRafRef.current === null) {
+      collaborationFlushRafRef.current = requestAnimationFrame(flushPendingCollaborationEvents)
+    }
+    if (collaborationFlushTimerRef.current === null) {
+      collaborationFlushTimerRef.current = setTimeout(
+        flushPendingCollaborationEvents,
+        STREAM_FLUSH_FALLBACK_MS,
+      )
     }
   }, [flushPendingCollaborationEvents])
 
