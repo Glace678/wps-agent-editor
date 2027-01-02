@@ -35,6 +35,7 @@ pub(super) const MAX_REFERENCE_READ_CHARS: usize = MAX_ATTACHMENT_CHARS_PER_FILE
 const MAX_PARSED_REFERENCE_CHARS: usize = 512 * 1024;
 const MAX_REFERENCE_CACHE_ENTRIES: usize = 32;
 const MAX_REFERENCE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INVALIDATION_EPOCHS: usize = 256;
 const DEFAULT_PAGE_WINDOW: usize = 5;
 const DEFAULT_BLOCK_WINDOW: usize = 50;
 const DEFAULT_SLIDE_WINDOW: usize = 5;
@@ -101,6 +102,13 @@ struct CachedParsedDocument {
     used_seq: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReferenceCacheEpochSnapshot {
+    global_epoch: u64,
+    window_epoch: u64,
+    path_epoch: u64,
+}
+
 /// Hierarchical parsed-document cache keyed strictly by
 /// `(owner, canonical_path_key, file_size, modified_nanos)`.
 ///
@@ -113,6 +121,9 @@ pub(super) struct ReferenceParseCache {
     entries: HashMap<ReferenceCacheKey, CachedParsedDocument>,
     total_bytes: usize,
     next_seq: u64,
+    global_epoch: u64,
+    window_epochs: HashMap<String, u64>,
+    path_epochs: HashMap<String, u64>,
     #[cfg(test)]
     parse_count: usize,
 }
@@ -123,11 +134,83 @@ impl ReferenceParseCache {
         self.next_seq
     }
 
+    fn snapshot_epochs(
+        &self,
+        owner: &str,
+        canonical_path_key: &str,
+    ) -> ReferenceCacheEpochSnapshot {
+        ReferenceCacheEpochSnapshot {
+            global_epoch: self.global_epoch,
+            window_epoch: self.window_epochs.get(owner).copied().unwrap_or(0),
+            path_epoch: self
+                .path_epochs
+                .get(canonical_path_key)
+                .copied()
+                .unwrap_or(0),
+        }
+    }
+
+    fn matches_epochs(
+        &self,
+        owner: &str,
+        canonical_path_key: &str,
+        snapshot: ReferenceCacheEpochSnapshot,
+    ) -> bool {
+        self.global_epoch == snapshot.global_epoch
+            && self.window_epochs.get(owner).copied().unwrap_or(0) == snapshot.window_epoch
+            && self
+                .path_epochs
+                .get(canonical_path_key)
+                .copied()
+                .unwrap_or(0)
+                == snapshot.path_epoch
+    }
+
+    fn bump_window_epoch(&mut self, owner: &str) {
+        if !self.window_epochs.contains_key(owner)
+            && self.window_epochs.len() >= MAX_INVALIDATION_EPOCHS
+        {
+            self.global_epoch = self.global_epoch.wrapping_add(1);
+            self.window_epochs.clear();
+            self.path_epochs.clear();
+        }
+        let entry = self.window_epochs.entry(owner.to_owned()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
+    fn bump_path_epoch(&mut self, canonical_path_key: &str) {
+        if !self.path_epochs.contains_key(canonical_path_key)
+            && self.path_epochs.len() >= MAX_INVALIDATION_EPOCHS
+        {
+            self.global_epoch = self.global_epoch.wrapping_add(1);
+            self.window_epochs.clear();
+            self.path_epochs.clear();
+        }
+        let entry = self
+            .path_epochs
+            .entry(canonical_path_key.to_owned())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
     fn get(&mut self, key: &ReferenceCacheKey) -> Option<Arc<ParsedReferenceDocument>> {
         let seq = self.next_seq();
         let entry = self.entries.get_mut(key)?;
         entry.used_seq = seq;
         Some(Arc::clone(&entry.doc))
+    }
+
+    fn insert_if_epoch_matches(
+        &mut self,
+        key: ReferenceCacheKey,
+        doc: Arc<ParsedReferenceDocument>,
+        snapshot: ReferenceCacheEpochSnapshot,
+    ) -> bool {
+        if !self.matches_epochs(&key.owner, &key.canonical_path_key, snapshot) {
+            return false;
+        }
+        self.insert(key, doc);
+        true
     }
 
     fn insert(&mut self, key: ReferenceCacheKey, doc: Arc<ParsedReferenceDocument>) {
@@ -196,6 +279,7 @@ impl ReferenceParseCache {
             }
         });
         self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+        self.bump_window_epoch(owner);
         before.saturating_sub(self.entries.len())
     }
 
@@ -211,12 +295,16 @@ impl ReferenceParseCache {
             }
         });
         self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+        self.bump_path_epoch(canonical_path_key);
         before.saturating_sub(self.entries.len())
     }
 
     pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
+        self.global_epoch = self.global_epoch.wrapping_add(1);
+        self.window_epochs.clear();
+        self.path_epochs.clear();
     }
 
     #[cfg(test)]
@@ -523,6 +611,26 @@ impl<'a> LocalWhitelistReferenceProvider<'a> {
         path: &Path,
         cancellation: &CancellationToken,
     ) -> AppResult<(Arc<ParsedReferenceDocument>, bool)> {
+        self.load_or_parse_document_with(
+            owner,
+            path,
+            cancellation,
+            parse_reference_document_at_path,
+        )
+        .await
+    }
+
+    async fn load_or_parse_document_with<'p, F, Fut>(
+        &self,
+        owner: &str,
+        path: &'p Path,
+        cancellation: &'p CancellationToken,
+        parse_fn: F,
+    ) -> AppResult<(Arc<ParsedReferenceDocument>, bool)>
+    where
+        F: FnOnce(&'p Path, &'p CancellationToken) -> Fut,
+        Fut: Future<Output = AppResult<ParsedReferenceDocument>>,
+    {
         if cancellation.is_cancelled() {
             return Err(provider::cancelled_error());
         }
@@ -542,21 +650,32 @@ impl<'a> LocalWhitelistReferenceProvider<'a> {
             modified_nanos,
         };
 
-        if let Some(cached) = self.runtime.reference_cache.lock().get(&cache_key) {
-            return Ok((cached, true));
-        }
+        let epoch_snapshot = {
+            let mut cache = self.runtime.reference_cache.lock();
+            if let Some(cached) = cache.get(&cache_key) {
+                return Ok((cached, true));
+            }
+            cache.snapshot_epochs(&cache_key.owner, &cache_key.canonical_path_key)
+        };
 
-        let parsed = parse_reference_document_at_path(path, cancellation).await?;
+        let parsed = parse_fn(path, cancellation).await?;
+        if cancellation.is_cancelled() {
+            return Err(provider::cancelled_error());
+        }
         #[cfg(test)]
         self.runtime.reference_cache.lock().record_parse();
 
         let post_fingerprint = file_fingerprint(path).await.ok();
+        if cancellation.is_cancelled() {
+            return Err(provider::cancelled_error());
+        }
         let doc = Arc::new(parsed);
         if post_fingerprint == Some((file_size, modified_nanos)) {
-            self.runtime
-                .reference_cache
-                .lock()
-                .insert(cache_key, Arc::clone(&doc));
+            self.runtime.reference_cache.lock().insert_if_epoch_matches(
+                cache_key,
+                Arc::clone(&doc),
+                epoch_snapshot,
+            );
         }
         Ok((doc, false))
     }
@@ -2051,5 +2170,282 @@ mod tests {
             .agent_runtime
             .evict_attachment_cache_for_window("window-a");
         assert_eq!(state.agent_runtime.reference_cache.lock().entry_count(), 0);
+    }
+
+    #[test]
+    fn reference_cache_epoch_fence_bounds_maps_and_isolates_invalidations() {
+        let mut cache = ReferenceParseCache::default();
+        let doc = Arc::new(ParsedReferenceDocument::Blocks {
+            blocks: vec!["hello".to_owned()],
+            truncated: false,
+        });
+        let key_a = ReferenceCacheKey {
+            owner: "window-a".to_owned(),
+            canonical_path_key: "/tmp/doc-a.txt".to_owned(),
+            file_size: 5,
+            modified_nanos: 1,
+        };
+        let key_b = ReferenceCacheKey {
+            owner: "window-b".to_owned(),
+            canonical_path_key: "/tmp/doc-b.txt".to_owned(),
+            file_size: 5,
+            modified_nanos: 1,
+        };
+
+        // evict_for_path rejects stale snapshot for path-a while allowing path-b.
+        let snap_a = cache.snapshot_epochs(&key_a.owner, &key_a.canonical_path_key);
+        let snap_b = cache.snapshot_epochs(&key_b.owner, &key_b.canonical_path_key);
+        cache.evict_for_path(&key_a.canonical_path_key);
+        assert!(!cache.insert_if_epoch_matches(key_a.clone(), Arc::clone(&doc), snap_a));
+        assert!(cache.insert_if_epoch_matches(key_b.clone(), Arc::clone(&doc), snap_b));
+        assert_eq!(cache.entry_count(), 1);
+
+        // evict_for_window rejects stale snapshot for window-a while allowing window-b.
+        let snap_a2 = cache.snapshot_epochs(&key_a.owner, &key_a.canonical_path_key);
+        cache.evict_for_window(&key_a.owner);
+        assert!(!cache.insert_if_epoch_matches(key_a.clone(), Arc::clone(&doc), snap_a2));
+        assert_eq!(cache.entry_count(), 1);
+
+        // clear() bumps global_epoch and resets per-window / per-path epoch maps.
+        let snap_b2 = cache.snapshot_epochs(&key_b.owner, &key_b.canonical_path_key);
+        let before_clear = cache.global_epoch;
+        cache.clear();
+        assert_eq!(cache.global_epoch, before_clear.wrapping_add(1));
+        assert!(cache.window_epochs.is_empty());
+        assert!(cache.path_epochs.is_empty());
+        assert!(!cache.insert_if_epoch_matches(key_b.clone(), Arc::clone(&doc), snap_b2));
+        assert_eq!(cache.entry_count(), 0);
+
+        // Overflowing path_epochs and window_epochs keeps both maps bounded and bumps global_epoch.
+        let before_path_overflow = cache.global_epoch;
+        for idx in 0..(MAX_INVALIDATION_EPOCHS + 32) {
+            cache.evict_for_path(&format!("/tmp/overflow-path-{idx}.txt"));
+            assert!(cache.path_epochs.len() <= MAX_INVALIDATION_EPOCHS);
+        }
+        assert!(cache.global_epoch > before_path_overflow);
+
+        let before_window_overflow = cache.global_epoch;
+        for idx in 0..(MAX_INVALIDATION_EPOCHS + 32) {
+            cache.evict_for_window(&format!("overflow-window-{idx}"));
+            assert!(cache.window_epochs.len() <= MAX_INVALIDATION_EPOCHS);
+        }
+        assert!(cache.global_epoch > before_window_overflow);
+    }
+
+    #[tokio::test]
+    async fn inflight_parse_does_not_resurrect_stale_cache_after_equal_length_same_mtime_overwrite_and_evict_for_path(
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let app_data = temp.path().join("app-data");
+        let home_dir = temp.path().join("home");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let file_path = workspace.join("same-len.txt");
+        let v1_bytes = b"PAYLOAD_VERSION_ONE_1111";
+        let v2_bytes = b"PAYLOAD_VERSION_TWO_2222";
+        assert_eq!(v1_bytes.len(), v2_bytes.len());
+        std::fs::write(&file_path, v1_bytes).unwrap();
+        let original_mtime = std::fs::metadata(&file_path).unwrap().modified().unwrap();
+
+        let state = Arc::new(AppState::for_test(app_data, home_dir).unwrap());
+        let grant = state
+            .files
+            .access
+            .grant_existing("window-a", &file_path, false, GrantSource::CurrentDocument)
+            .unwrap();
+        state.set_window_open_files("window-a", vec![grant.clone()]);
+
+        let entered_parse = Arc::new(tokio::sync::Barrier::new(2));
+        let release_parse = Arc::new(tokio::sync::Barrier::new(2));
+
+        let state_for_reader = Arc::clone(&state);
+        let path_for_reader = file_path.clone();
+        let entered_for_reader = Arc::clone(&entered_parse);
+        let release_for_reader = Arc::clone(&release_parse);
+
+        let reader = tokio::spawn(async move {
+            let provider = LocalWhitelistReferenceProvider::new(
+                &state_for_reader.agent_runtime,
+                &state_for_reader.files,
+                Some(&state_for_reader),
+            );
+            let cancel = CancellationToken::new();
+            provider
+                .load_or_parse_document_with(
+                    "window-a",
+                    &path_for_reader,
+                    &cancel,
+                    |path, token| async move {
+                        let parsed = parse_reference_document_at_path(path, token).await?;
+                        entered_for_reader.wait().await;
+                        release_for_reader.wait().await;
+                        Ok(parsed)
+                    },
+                )
+                .await
+        });
+
+        // Wait until the in-flight parse has read V1 and is paused before writeback.
+        entered_parse.wait().await;
+
+        // Overwrite with equal-length V2 while preserving the exact original mtime,
+        // then trigger path invalidation just like an atomic save does.
+        std::fs::write(&file_path, v2_bytes).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+        state
+            .agent_runtime
+            .evict_attachment_cache_for_path(&file_path);
+
+        // Let the stale in-flight parse finish and attempt cache writeback.
+        release_parse.wait().await;
+        let (stale_doc, cache_hit) = reader.await.unwrap().unwrap();
+        assert!(!cache_hit);
+        match stale_doc.as_ref() {
+            ParsedReferenceDocument::Blocks { blocks, .. } => {
+                assert!(blocks
+                    .iter()
+                    .any(|b| b.contains("PAYLOAD_VERSION_ONE_1111")));
+            }
+            other => panic!("expected blocks document, got {other:?}"),
+        }
+
+        // Epoch fence must have blocked the stale V1 writeback even though (size, mtime) matched.
+        assert_eq!(
+            state.agent_runtime.reference_cache.lock().entry_count(),
+            0,
+            "stale in-flight parse must not resurrect cache after evict_for_path"
+        );
+
+        // Subsequent read must miss cache, parse V2, and return fresh V2 content.
+        let provider =
+            LocalWhitelistReferenceProvider::new(&state.agent_runtime, &state.files, Some(&state));
+        let cancel = CancellationToken::new();
+        let fresh = provider
+            .read_slice(
+                "window-a",
+                &ReferenceReadRequest {
+                    grant_id: Some(grant.grant_id.clone()),
+                    ..ReferenceReadRequest::default()
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fresh["cacheHit"], false);
+        assert!(fresh["content"]
+            .as_str()
+            .unwrap()
+            .contains("PAYLOAD_VERSION_TWO_2222"));
+        assert_eq!(state.agent_runtime.reference_cache.lock().entry_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn inflight_parse_does_not_leave_ghost_entry_after_cancel_window_and_evict_for_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_data = temp.path().join("app-data");
+        let home_dir = temp.path().join("home");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let file_path = workspace.join("closing-window.txt");
+        std::fs::write(&file_path, b"WINDOW_CLOSING_CONTENT").unwrap();
+
+        let state = Arc::new(AppState::for_test(app_data, home_dir).unwrap());
+        let entered_parse = Arc::new(tokio::sync::Barrier::new(2));
+        let release_parse = Arc::new(tokio::sync::Barrier::new(2));
+        let run_cancel = CancellationToken::new();
+
+        // Case 1: cancel_window (which triggers evict_for_window) + token cancellation mid-parse.
+        let state_for_reader = Arc::clone(&state);
+        let path_for_reader = file_path.clone();
+        let entered_for_reader = Arc::clone(&entered_parse);
+        let release_for_reader = Arc::clone(&release_parse);
+        let cancel_for_reader = run_cancel.clone();
+
+        let reader = tokio::spawn(async move {
+            let provider = LocalWhitelistReferenceProvider::new(
+                &state_for_reader.agent_runtime,
+                &state_for_reader.files,
+                Some(&state_for_reader),
+            );
+            provider
+                .load_or_parse_document_with(
+                    "window-a",
+                    &path_for_reader,
+                    &cancel_for_reader,
+                    |path, token| async move {
+                        let parsed = parse_reference_document_at_path(path, token).await?;
+                        entered_for_reader.wait().await;
+                        release_for_reader.wait().await;
+                        Ok(parsed)
+                    },
+                )
+                .await
+        });
+
+        entered_parse.wait().await;
+        run_cancel.cancel();
+        state.agent_runtime.cancel_window("window-a");
+        release_parse.wait().await;
+
+        let err = reader.await.unwrap().unwrap_err();
+        assert_eq!(err.code, codes::CANCELLED);
+        assert_eq!(
+            state.agent_runtime.reference_cache.lock().entry_count(),
+            0,
+            "cancelled in-flight parse must not leave a ghost cache entry"
+        );
+
+        // Case 2: evict_for_window mid-parse even if the caller's token is not cancelled.
+        let entered_parse2 = Arc::new(tokio::sync::Barrier::new(2));
+        let release_parse2 = Arc::new(tokio::sync::Barrier::new(2));
+        let state_for_reader2 = Arc::clone(&state);
+        let path_for_reader2 = file_path.clone();
+        let entered_for_reader2 = Arc::clone(&entered_parse2);
+        let release_for_reader2 = Arc::clone(&release_parse2);
+
+        let reader2 = tokio::spawn(async move {
+            let provider = LocalWhitelistReferenceProvider::new(
+                &state_for_reader2.agent_runtime,
+                &state_for_reader2.files,
+                Some(&state_for_reader2),
+            );
+            let cancel = CancellationToken::new();
+            provider
+                .load_or_parse_document_with(
+                    "window-a",
+                    &path_for_reader2,
+                    &cancel,
+                    |path, token| async move {
+                        let parsed = parse_reference_document_at_path(path, token).await?;
+                        entered_for_reader2.wait().await;
+                        release_for_reader2.wait().await;
+                        Ok(parsed)
+                    },
+                )
+                .await
+        });
+
+        entered_parse2.wait().await;
+        state
+            .agent_runtime
+            .evict_attachment_cache_for_window("window-a");
+        release_parse2.wait().await;
+
+        let (_doc, cache_hit) = reader2.await.unwrap().unwrap();
+        assert!(!cache_hit);
+        assert_eq!(
+            state.agent_runtime.reference_cache.lock().entry_count(),
+            0,
+            "evict_for_window during in-flight parse must prevent ghost cache writeback"
+        );
     }
 }
