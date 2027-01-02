@@ -63,9 +63,12 @@ export function normalizeRgb(value: string | undefined): string | undefined {
     return cssHex8[1].toUpperCase()
   }
 
+  // OOXML 8-digit hex colors (AARRGGBB, without leading '#') ignore the leading
+  // alpha byte for cell font, fill, border, conditional format, and sheet tab
+  // colors per ECMA-376 SpreadsheetML; tools like openpyxl, Apache POI, and
+  // SheetJS commonly emit `00RRGGBB`.
   const ooxmlHex8 = /^([0-9a-f]{2})([0-9a-f]{6})$/i.exec(trimmed)
   if (ooxmlHex8) {
-    if (ooxmlHex8[1] === '00') return undefined
     return ooxmlHex8[2].toUpperCase()
   }
 
