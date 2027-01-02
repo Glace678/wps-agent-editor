@@ -5,7 +5,6 @@ import { copyBinaryData, resolvePresentationSavePath } from './presentation-view
 import type { SaveDocumentOptions } from '@/types/desktop-api'
 import { isSamePath } from '@/lib/path'
 import {
-  checkSaveConflict,
   isFileConflictError,
   readFileBaselineStat,
   resolveFileConflictChoice,
@@ -262,49 +261,16 @@ export class PresentationFileSession {
       const buffer = this.bytes
       if (!buffer) return null
 
-      let forceSaveAs = false
       const isUnpromotedLegacy = !this.savedToTarget && this.target !== this.path
-      if (
-        options?.stat
-        && options.confirm
-        && options.conflictMessage
-        && this.baselineStat
-        && !isUnpromotedLegacy
-      ) {
-        const decision = await checkSaveConflict({
-          filePath: this.target,
-          baseline: this.baselineStat,
-          stat: options.stat,
-          confirm: options.confirm,
-          conflictMessage: options.conflictMessage,
-        })
-        if (!current()) return null
-        if (decision === 'reload') {
-          if (!options.reload) return null
-          const reloaded = await options.reload(this.target)
-          if (!current()) return null
-          this.bytes = reloaded.bytes
-          this.baselineStat = reloaded.baselineStat
-          this.resetHistory()
-          options.onReloaded?.(this.target)
-          return this.target
-        }
-        if (decision === 'save-as') {
-          forceSaveAs = true
-        }
-      }
-
-      let path = forceSaveAs && options?.selectSaveAsTarget
-        ? await options.selectSaveAsTarget(this.target)
-        : await selectTarget(this.target)
+      let path = await selectTarget(this.target)
       if (!path || !current()) return null
-      const expectedBaseline = !forceSaveAs && !isUnpromotedLegacy && isSamePath(path, this.target)
+      const expectedBaseline = !isUnpromotedLegacy && isSamePath(path, this.target)
         ? toSaveBaseline(this.baselineStat)
         : undefined
       try {
         await write(path, buffer, expectedBaseline ? { expectedBaseline } : undefined)
       } catch (error) {
-        if (!isFileConflictError(error) || forceSaveAs || isUnpromotedLegacy) {
+        if (!isFileConflictError(error) || !expectedBaseline) {
           throw error
         }
         const choice = await resolveFileConflictChoice({

@@ -344,26 +344,14 @@ export function usePdfSave({
       if (client.isDegraded) throw new MuPdfClientError('worker-degraded', pdfMessage(language, 'workerDegraded'))
       if (!dirtyRef.current) return
       const target = await resolvePdfSaveTarget({
-        path: filePath, signed: hasSignatures, baseline: baselineRef.current, current,
-        stat: path => desktopApi.files.stat(path),
+        path: filePath,
+        signed: hasSignatures,
+        current,
         warnSigned: () => alertDialog(pdfMessage(language, 'signed')),
-        confirmReload: () => confirmDialog(pdfMessage(language, 'conflict')),
         chooseCopy: async () => selectGuardedSaveAsPath(editedPdfName(filePath), filePath),
       })
       if (!current() || target.action === 'stale') throw staleDocument()
       if (target.action === 'cancelled') throw new MuPdfClientError('save-cancelled', pdfMessage(language, 'saveCancelled'))
-      if (target.action === 'reload') {
-        const pendingReload = pendingConflictReloadRef
-          ? beginPendingConflictReload(pendingConflictReloadRef, filePath)
-          : null
-        preserveViewForReload()
-        requestReload()
-        if (pendingReload) {
-          awaitingConflictReload = true
-          await pendingReload.promise
-        }
-        return
-      }
       let writeTargetPath = target.path
       let sameTarget = samePath(writeTargetPath, filePath)
       const outcome = await enqueuePdfSaveStep(mutationQueueRef, async () => {

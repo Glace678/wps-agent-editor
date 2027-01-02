@@ -51,7 +51,6 @@ import { prepareWordBytes, resolveSavePathForWord } from '../utils/doc-compat'
 import {
   beginPendingConflictReload,
   cancelPendingConflictReload,
-  checkSaveConflict,
   isFileConflictError,
   rejectPendingConflictReload,
   resolveFileConflictChoice,
@@ -59,7 +58,6 @@ import {
   toSaveBaseline,
   type FileBaselineStat,
   type PendingConflictReload,
-  type SaveConflictDecision,
 } from '../utils/save-conflict'
 import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
 import { confirmDialog } from '@/platform/dialogs'
@@ -2256,33 +2254,12 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       })
       if (!blob) return
 
-      let decision: SaveConflictDecision = mode === 'save-as' ? 'save-as' : 'proceed'
-      if (mode === 'save') {
-        // F5: external-modification check runs before any overwrite or save
-        // prompt. Reload discards local edits; save-as routes through the file
-        // picker below.
-        decision = await checkSaveConflict({
-          filePath,
-          baseline: baselineStatRef.current,
-          stat: (path) => desktopApi.files.stat(path),
-          confirm: (message) => confirmDialog(message),
-          conflictMessage: t('appShell.externalSaveConflict'),
-        })
-        if (instanceRef.current !== instance) return
-        if (decision === 'reload') {
-          const pendingReload = beginPendingConflictReload(pendingConflictReloadRef, filePath)
-          setReloadToken((value) => value + 1)
-          await pendingReload.promise
-          return
-        }
-      }
-
       let target = savePathRef.current
       const isLegacySource = isLegacyWordFile(filePath)
       // Legacy .doc/.odt sources route through Save As instead of probing
       // ungranted candidate paths with stat or silently overwriting an existing DOCX.
       if (
-        decision === 'save-as'
+        mode === 'save-as'
         || !desktopApi.files.getGrantId(target)
         || (isLegacySource && target === resolveSavePathForWord(filePath))
       ) {
@@ -2297,13 +2274,13 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
       }
       const bytes = await blob.arrayBuffer()
       if (instanceRef.current !== instance) return
-      const expectedBaseline = mode === 'save' && isSamePath(target, filePath)
+      const expectedBaseline = isSamePath(target, filePath)
         ? toSaveBaseline(baselineStatRef.current)
         : undefined
       try {
         await saveFileBuffer(target, bytes, expectedBaseline ? { expectedBaseline } : undefined)
       } catch (error) {
-        if (!isFileConflictError(error) || mode !== 'save' || !isSamePath(target, filePath)) {
+        if (!isFileConflictError(error) || !expectedBaseline) {
           throw error
         }
         const choice = await resolveFileConflictChoice({

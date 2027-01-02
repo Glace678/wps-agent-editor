@@ -22,7 +22,6 @@ import {
 import {
   beginPendingConflictReload,
   cancelPendingConflictReload,
-  checkSaveConflict,
   isFileConflictError,
   rejectPendingConflictReload,
   resolveFileConflictChoice,
@@ -1154,25 +1153,6 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         if (!isCurrent() || !readyRef.current || !workbookRef.current) {
           throw new Error(t('excelEditor.cannotLoadGeneric'))
         }
-        let decision: 'proceed' | 'reload' | 'save-as' = mode === 'save-as' ? 'save-as' : 'proceed'
-        if (mode === 'save' && desktopApi.files.getGrantId(filePath)) {
-          decision = await checkSaveConflict({
-            filePath,
-            baseline: baselineStatRef.current,
-            stat: (path) => desktopApi.files.stat(path),
-            confirm: (message) => confirmDialog(message),
-            conflictMessage: t('appShell.externalSaveConflict'),
-          })
-        }
-        if (!isCurrent()) throw new Error(t('errors.cancelled'))
-        if (decision === 'reload') {
-          const pendingReload = beginPendingConflictReload(pendingConflictReloadRef, filePath)
-          cancelPendingDirtyCheck()
-          setReloadToken((value) => value + 1)
-          await pendingReload.promise
-          return
-        }
-
         // Commit any active cell edit before Save As / confirmation dialogs so
         // cancelling Save As still preserves the committed cell value and dirty state.
         await commitActiveCellEdit(isCurrent)
@@ -1183,7 +1163,7 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         // Legacy .xls/.ods sources route through Save As on first promotion so a
         // folder grant never silently overwrites an existing sibling .xlsx file.
         if (
-          decision === 'save-as'
+          mode === 'save-as'
           || !desktopApi.files.getGrantId(target)
           || (isLegacySource && target === resolveSavePathForSpreadsheet(filePath))
         ) {
@@ -1253,14 +1233,14 @@ export function ExcelEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveS
         }
         let wroteTarget = target
         let overwritesOriginalTarget = overwritesOriginal
-        const expectedBaseline = mode === 'save' && overwritesOriginal
+        const expectedBaseline = overwritesOriginal
           ? toSaveBaseline(baselineStatRef.current)
           : undefined
         try {
           try {
             await saveFileBuffer(wroteTarget, buffer, expectedBaseline ? { expectedBaseline } : undefined)
           } catch (error) {
-            if (!isFileConflictError(error) || mode !== 'save' || !overwritesOriginal) {
+            if (!isFileConflictError(error) || !expectedBaseline) {
               throw error
             }
             const choice = await resolveFileConflictChoice({

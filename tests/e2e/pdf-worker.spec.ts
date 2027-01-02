@@ -2735,6 +2735,20 @@ test('Save As completes setCurrentFile to the new path even when an edit occurs 
         const target = resolvePath(args, options)
         const bytes = binaryBytes(args)
         if (!bytes) throw new Error('PDF save did not use the binary desktop channel')
+        const forceOverwrite = options?.headers?.['x-wae-force-overwrite'] === 'true'
+        const expectedModifiedAt = options?.headers?.['x-wae-expected-modified-at']
+        const expectedSize = options?.headers?.['x-wae-expected-size']
+        if (!forceOverwrite && expectedModifiedAt !== undefined && expectedSize !== undefined) {
+          const currentData = files.get(target)
+          const currentModifiedAt = modifiedAtByPath.get(target) ?? 1_788_825_600_000
+          if (!currentData || currentData.byteLength !== Number(expectedSize) || currentModifiedAt !== Number(expectedModifiedAt)) {
+            throw {
+              code: 'file-conflict',
+              message: 'File was modified externally since it was loaded',
+              details: { modifiedAt: currentModifiedAt, size: currentData?.byteLength ?? 0, exists: Boolean(currentData) },
+            }
+          }
+        }
         if (target === '/mock/editable-edited.pdf') {
           copySaveCount += 1
           if (copySaveCount === 1) {
@@ -2809,8 +2823,10 @@ test('Save As completes setCurrentFile to the new path even when an edit occurs 
       return result
     }
 
-    // Decline reload on external modification so resolvePdfSaveTarget enters the Save As (!sameTarget) branch.
-    window.confirm = () => false
+    // Legacy confirm must not be invoked for external modification conflicts.
+    window.confirm = () => {
+      throw new Error('Legacy window.confirm must not be called on external modification conflict')
+    }
 
     Object.assign(window, {
       __TAURI_INTERNALS__: {
@@ -2857,9 +2873,12 @@ test('Save As completes setCurrentFile to the new path even when an edit occurs 
   await annotationText.press('Tab')
   await expect(annotationText).toHaveText('Initial Save As text')
 
-  // Simulate external disk change so Ctrl+S triggers Save As to /mock/editable-edited.pdf.
+  // Simulate external disk change so Ctrl+S opens the 3-way conflict dialog, then choose Save As to /mock/editable-edited.pdf.
   await page.evaluate(() => (window as unknown as { __WAE_TRIGGER_CONFLICT__: () => void }).__WAE_TRIGGER_CONFLICT__())
   await page.keyboard.press('Control+s')
+  const conflictDialog = page.getByRole('dialog')
+  await expect(conflictDialog).toBeVisible()
+  await conflictDialog.locator('footer button').nth(1).click()
 
   await expect.poll(() => page.evaluate(() => (
     (window as unknown as { __WAE_SAVE_IN_FLIGHT__: boolean }).__WAE_SAVE_IN_FLIGHT__

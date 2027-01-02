@@ -14,7 +14,6 @@ import { useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortc
 import { documentBridge } from '../agent/document-bridge'
 import { invalidatePreparedFileCache, readFileBuffer } from '../utils/file-io'
 import {
-  checkSaveConflict,
   isFileConflictError,
   readFileBaselineStat,
   resolveFileConflictChoice,
@@ -574,7 +573,7 @@ export function TextEditor({
         const requested = tabsRef.current.find((tab) => tab.id === tabId)
         if (!requested) return false
         let target = requested.path
-        let needsSaveAs = saveAs || !target
+        const needsSaveAs = saveAs || !target
 
         const reloadTabFromDisk = async (reloadPath: string): Promise<boolean> => {
           invalidatePreparedFileCache(reloadPath)
@@ -611,24 +610,6 @@ export function TextEditor({
           return true
         }
 
-        if (!needsSaveAs && target) {
-          const decision = await checkSaveConflict({
-            filePath: target,
-            baseline: requested.baselineStat,
-            stat: (path) => desktopApi.files.stat(path),
-            confirm: (message) => confirmDialog(message),
-            conflictMessage: t('appShell.externalSaveConflict'),
-          })
-          const afterCheck = tabsRef.current.find((tab) => tab.id === tabId)
-          if (!afterCheck || afterCheck.path !== requested.path) return false
-          if (decision === 'reload') {
-            return reloadTabFromDisk(target)
-          }
-          if (decision === 'save-as') {
-            needsSaveAs = true
-          }
-        }
-
         if (needsSaveAs) {
           const name = requested.name
           const defaultName = /\.[^./\\]+$/.test(name) ? name : name + '.txt'
@@ -644,7 +625,7 @@ export function TextEditor({
         const targetLineEnding = options?.lineEnding ?? (active ? lineEndingRef.current : current.lineEnding)
         const targetEncoding = options?.encoding ?? (active ? encodingRef.current : current.encoding)
         const encodedText = applyLineEnding(value, targetLineEnding)
-        const expectedBaseline = !needsSaveAs && requested.path && isSamePath(target, requested.path)
+        const expectedBaseline = requested.path && isSamePath(target, requested.path)
           ? toSaveBaseline(requested.baselineStat)
           : undefined
         try {
@@ -655,7 +636,7 @@ export function TextEditor({
             expectedBaseline ? { expectedBaseline } : undefined,
           )
         } catch (error) {
-          if (!isFileConflictError(error) || needsSaveAs) {
+          if (!isFileConflictError(error) || !expectedBaseline) {
             throw error
           }
           const choice = await resolveFileConflictChoice({
