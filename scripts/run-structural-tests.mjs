@@ -283,6 +283,7 @@ export const STRUCTURAL_TESTS = [
   'test-toolbar-popover-shortcut-controls.ts',
   'test-use-popover-scroll-focus.mjs',
   'test-window-events-lifecycle.ts',
+  'test-window-occlusion-animation-pause.ts',
   'test-word-agent-ops.ts',
   'test-word-alignment-policy.ts',
   'test-word-alternate-view-sanitize.ts',
