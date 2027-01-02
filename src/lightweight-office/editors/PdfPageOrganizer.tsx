@@ -63,6 +63,22 @@ type PendingThumbnailFlush =
   | { kind: 'raf'; id: number }
   | { kind: 'microtask'; cancelled: boolean }
 
+function resolveActiveTargets(selectedPages: number[], pageCount: number, currentPage: number): number[] {
+  if (selectedPages.length > 0) return selectedPages
+  if (pageCount <= 0) return []
+  return [Math.min(Math.max(currentPage - 1, 0), pageCount - 1)]
+}
+
+function getOrganizerCardClass(isSelected: boolean, isCurrent: boolean): string {
+  if (isSelected) {
+    return 'border-[#0f6cbd] bg-[#0f6cbd]/10 dark:border-[#60a5fa] dark:bg-[#60a5fa]/15'
+  }
+  if (isCurrent) {
+    return 'border-black/25 bg-black/[0.03] dark:border-white/25 dark:bg-white/[0.04]'
+  }
+  return 'border-black/10 hover:border-black/20 dark:border-white/10 dark:hover:border-white/20'
+}
+
 function PdfOrganizerThumbnailCanvas({
   rendered,
   pageNumber,
@@ -508,11 +524,7 @@ export function PdfPageOrganizer({
   }, [cancelScheduledFlush, clientRef])
 
   const selectedSet = new Set(selectedPages)
-  const activeTargets = selectedPages.length > 0
-    ? selectedPages
-    : pages.length > 0
-      ? [Math.min(Math.max(currentPage - 1, 0), pages.length - 1)]
-      : []
+  const activeTargets = resolveActiveTargets(selectedPages, pages.length, currentPage)
   const insertAnchor = activeTargets.length > 0
     ? Math.min(Math.max(...activeTargets) + 1, pages.length)
     : pages.length
@@ -772,11 +784,7 @@ export function PdfPageOrganizer({
               onClick={(event) => handleCardClick(index, event)}
               className={cn(
                 'group relative cursor-pointer rounded-md border p-2 transition-colors',
-                isSelected
-                  ? 'border-[#0f6cbd] bg-[#0f6cbd]/10 dark:border-[#60a5fa] dark:bg-[#60a5fa]/15'
-                  : isCurrent
-                    ? 'border-black/25 bg-black/[0.03] dark:border-white/25 dark:bg-white/[0.04]'
-                    : 'border-black/10 hover:border-black/20 dark:border-white/10 dark:hover:border-white/20',
+                getOrganizerCardClass(isSelected, isCurrent),
                 dragOverIndex === index && 'ring-2 ring-[#0f6cbd] dark:ring-[#60a5fa]',
               )}
             >
