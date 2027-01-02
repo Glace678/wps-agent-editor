@@ -30,22 +30,63 @@ pub(crate) async fn read_capped_stream<R: AsyncRead + Unpin>(
     (kept, truncated)
 }
 
+/// RAII guard that aborts a spawned task if the owning future is dropped
+/// before the task completes or is explicitly disarmed.
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn handle_mut(&mut self) -> &mut tokio::task::JoinHandle<T> {
+        self.0
+            .as_mut()
+            .expect("join handle still present while armed")
+    }
+
+    fn disarm(&mut self) -> Option<tokio::task::JoinHandle<T>> {
+        self.0.take()
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Waits up to `drain_timeout` for a capped-stream reader task to finish.
 /// If a descendant still holds the pipe open past the deadline, aborts the
-/// task and flags the output as truncated.
-pub(crate) async fn join_capped_output(
+/// task and flags the output as truncated. If the returned future is dropped
+/// before completion (including before its first poll), the task is aborted
+/// automatically via `AbortOnDrop`.
+pub(crate) fn join_capped_output(
     task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
     drain_timeout: std::time::Duration,
-) -> (Vec<u8>, bool) {
-    let Some(mut task) = task else {
-        return (Vec::new(), false);
-    };
-    match tokio::time::timeout(drain_timeout, &mut task).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(_)) => (Vec::new(), false),
-        Err(_) => {
-            task.abort();
-            (Vec::new(), true)
+) -> impl std::future::Future<Output = (Vec<u8>, bool)> {
+    let task_guard = task.map(AbortOnDrop::new);
+    async move {
+        let Some(mut task_guard) = task_guard else {
+            return (Vec::new(), false);
+        };
+        match tokio::time::timeout(drain_timeout, task_guard.handle_mut()).await {
+            Ok(Ok(output)) => {
+                task_guard.disarm();
+                output
+            }
+            Ok(Err(_)) => {
+                task_guard.disarm();
+                (Vec::new(), false)
+            }
+            Err(_) => {
+                if let Some(task) = task_guard.disarm() {
+                    task.abort();
+                }
+                (Vec::new(), true)
+            }
         }
     }
 }
@@ -91,6 +132,121 @@ impl OutputUtf8 {
     fn finish(&mut self, output: &mut String) {
         output.push_str(&String::from_utf8_lossy(&self.tail));
         self.tail.clear();
+    }
+}
+
+#[cfg(test)]
+mod join_capped_output_tests {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    use tokio::{
+        io::{AsyncRead, AsyncWriteExt, ReadBuf},
+        sync::oneshot,
+    };
+
+    use super::{join_capped_output, read_capped_stream};
+
+    struct DropProbeReader<R> {
+        inner: R,
+        _dropped: oneshot::Sender<()>,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for DropProbeReader<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    #[tokio::test]
+    async fn join_capped_output_preserves_none_normal_and_truncated_behavior() {
+        assert_eq!(
+            join_capped_output(None, Duration::from_millis(50)).await,
+            (Vec::new(), false)
+        );
+
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let task = tokio::spawn(read_capped_stream(reader, 16));
+        writer.write_all(b"hello world").await.unwrap();
+        drop(writer);
+        let (bytes, truncated) = join_capped_output(Some(task), Duration::from_secs(1)).await;
+        assert_eq!(bytes, b"hello world");
+        assert!(!truncated);
+
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let task = tokio::spawn(read_capped_stream(reader, 5));
+        writer.write_all(b"hello world").await.unwrap();
+        drop(writer);
+        let (bytes, truncated) = join_capped_output(Some(task), Duration::from_secs(1)).await;
+        assert_eq!(bytes, b"hello");
+        assert!(truncated);
+    }
+
+    #[tokio::test]
+    async fn join_capped_output_aborts_reader_and_marks_truncated_on_timeout() {
+        let (_writer, reader) = tokio::io::duplex(64);
+        let (drop_tx, drop_rx) = oneshot::channel();
+        let probe_reader = DropProbeReader {
+            inner: reader,
+            _dropped: drop_tx,
+        };
+        let task = tokio::spawn(read_capped_stream(probe_reader, 1024));
+
+        let (bytes, truncated) = join_capped_output(Some(task), Duration::from_millis(50)).await;
+        assert!(bytes.is_empty());
+        assert!(truncated);
+
+        tokio::time::timeout(Duration::from_secs(1), drop_rx)
+            .await
+            .expect("reader task should be aborted and dropped on timeout")
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn join_capped_output_aborts_reader_when_future_is_dropped_while_draining() {
+        let (_writer, reader) = tokio::io::duplex(64);
+        let (drop_tx, drop_rx) = oneshot::channel();
+        let probe_reader = DropProbeReader {
+            inner: reader,
+            _dropped: drop_tx,
+        };
+        let task = tokio::spawn(read_capped_stream(probe_reader, 1024));
+
+        let outer = tokio::spawn(join_capped_output(Some(task), Duration::from_secs(30)));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        outer.abort();
+        let _ = outer.await;
+
+        tokio::time::timeout(Duration::from_secs(1), drop_rx)
+            .await
+            .expect("reader task should be aborted when join_capped_output future is dropped")
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn join_capped_output_aborts_reader_when_unpolled_future_is_dropped() {
+        let (_writer, reader) = tokio::io::duplex(64);
+        let (drop_tx, drop_rx) = oneshot::channel();
+        let probe_reader = DropProbeReader {
+            inner: reader,
+            _dropped: drop_tx,
+        };
+        let task = tokio::spawn(read_capped_stream(probe_reader, 1024));
+
+        let drain_future = join_capped_output(Some(task), Duration::from_secs(30));
+        drop(drain_future);
+
+        tokio::time::timeout(Duration::from_secs(1), drop_rx)
+            .await
+            .expect("reader task should be aborted even if join_capped_output is never polled")
+            .unwrap_err();
     }
 }
 
