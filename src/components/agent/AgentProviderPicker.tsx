@@ -48,7 +48,7 @@ export const AgentProviderPicker = memo(function AgentProviderPicker({
   const [query, setQuery] = useState('')
 
   const searchIndex = useMemo(
-    () => createProviderSearchIndex(providers, language),
+    () => createProviderSearchIndex(providers, language, { includeModels: false }),
     [language, providers],
   )
   const filteredProviders = useMemo(

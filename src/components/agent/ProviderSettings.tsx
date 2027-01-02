@@ -271,7 +271,7 @@ export function ProviderSettings({ onClose }: ProviderSettingsProps) {
   )
 
   const providerSearchIndex = useMemo(
-    () => (orderedProviders.length > 0 ? createProviderSearchIndex(orderedProviders, language) : []),
+    () => (orderedProviders.length > 0 ? createProviderSearchIndex(orderedProviders, language, { includeModels: false }) : []),
     [language, orderedProviders],
   )
   const filtered = useMemo(
