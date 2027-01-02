@@ -354,8 +354,181 @@ async function testUsePresentationSlidesLazyOpenAndZipCache() {
   }
 }
 
+async function testZipXmlReaderOpcStrictOoxmlAndReorderRegressions() {
+  const env = createDomEnv()
+  try {
+    const transNs = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    const strictNs = 'http://purl.oclc.org/ooxml/officeDocument/relationships'
+    const pkgRelsNs = 'http://schemas.openxmlformats.org/package/2006/relationships'
+    const pmlNs = 'http://schemas.openxmlformats.org/presentationml/2006/main'
+    const strictPmlNs = 'http://purl.oclc.org/ooxml/presentationml/main'
+
+    // 1. Non-default main document path resolved via OPC _rels/.rels.
+    {
+      const zip = new JSZip()
+      zip.file(
+        '_rels/.rels',
+        `<?xml version="1.0"?><Relationships xmlns="${pkgRelsNs}">`
+          + `<Relationship Id="rExt" Type="${transNs}/officeDocument" Target="https://example.invalid/doc.xml" TargetMode="External"/>`
+          + `<Relationship Id="rDoc" Type="${transNs}/officeDocument" Target="/presentation/presentation.xml"/>`
+          + '</Relationships>',
+      )
+      zip.file(
+        'presentation/presentation.xml',
+        `<?xml version="1.0"?><p:presentation xmlns:p="${pmlNs}" xmlns:r="${transNs}">`
+          + '<p:sldIdLst><p:sldId id="256" r:id="rSlide1"/></p:sldIdLst></p:presentation>',
+      )
+      zip.file(
+        'presentation/_rels/presentation.xml.rels',
+        `<?xml version="1.0"?><Relationships xmlns="${pkgRelsNs}">`
+          + `<Relationship Id="rSlide1" Type="${transNs}/slide" Target="slides/slide1.xml"/>`
+          + '</Relationships>',
+      )
+      zip.file(
+        'presentation/slides/slide1.xml',
+        `<p:sld xmlns:p="${pmlNs}"><p:cSld/><p:transition spd="fast"><p:wipe/></p:transition></p:sld>`,
+      )
+      const reader = createPptxZipXmlReader(await zip.generateAsync({ type: 'arraybuffer' }))
+      const xml0 = await reader.readSlideXml(0)
+      assert.match(xml0, /<p:wipe\/>/)
+      assert.equal(parsePresentationSlideMotion(xml0).transition.kind, 'wipe')
+      reader.dispose()
+    }
+
+    // 2. Uppercase and case-mismatched ZIP paths vs .rels targets.
+    {
+      const zip = new JSZip()
+      zip.file(
+        '_RELS/.RELS',
+        `<?xml version="1.0"?><Relationships xmlns="${pkgRelsNs}">`
+          + `<Relationship Id="rDoc" Type="${transNs}/officeDocument" Target="PPT/presentation.xml"/>`
+          + '</Relationships>',
+      )
+      zip.file(
+        'PPT/Presentation.xml',
+        `<?xml version="1.0"?><p:presentation xmlns:p="${pmlNs}" xmlns:r="${transNs}">`
+          + '<p:sldIdLst><p:sldId id="256" r:id="rSlide1"/></p:sldIdLst></p:presentation>',
+      )
+      zip.file(
+        'PPT/_RELS/Presentation.xml.rels',
+        `<?xml version="1.0"?><Relationships xmlns="${pkgRelsNs}">`
+          + `<Relationship Id="rSlide1" Type="${transNs}/slide" Target="slides/slide1.xml"/>`
+          + '</Relationships>',
+      )
+      zip.file(
+        'ppt/Slides/Slide1.xml',
+        `<p:sld xmlns:p="${pmlNs}"><p:cSld/><p:transition spd="slow"><p:split/></p:transition></p:sld>`,
+      )
+      const reader = createPptxZipXmlReader(await zip.generateAsync({ type: 'arraybuffer' }))
+      const xml0 = await reader.readSlideXml(0)
+      assert.match(xml0, /<p:split\/>/)
+      assert.equal(parsePresentationSlideMotion(xml0).transition.kind, 'split')
+      const batch = await reader.readSlideXmlBatch([0])
+      assert.equal(batch.length, 1)
+      assert.match(batch[0], /<p:split\/>/)
+      reader.dispose()
+    }
+
+    // 3. Strict OOXML namespace with rel:id prefix and reordered <p:sldIdLst> (slide2 before slide1).
+    {
+      const zip = new JSZip()
+      zip.file(
+        '_rels/.rels',
+        `<?xml version="1.0"?><Relationships xmlns="${pkgRelsNs}">`
+          + `<Relationship Id="rDoc" Type="${strictNs}/officeDocument" Target="ppt/presentation.xml"/>`
+          + '</Relationships>',
+      )
+      zip.file(
+        'ppt/presentation.xml',
+        `<?xml version="1.0"?><p:presentation xmlns:p="${strictPmlNs}" xmlns:rel="${strictNs}">`
+          + '<p:sldIdLst><p:sldId id="256" rel:id="rId2"/><p:sldId id="257" rel:id="rId1"/></p:sldIdLst></p:presentation>',
+      )
+      zip.file(
+        'ppt/_rels/presentation.xml.rels',
+        `<?xml version="1.0"?><Relationships xmlns="${pkgRelsNs}">`
+          + `<Relationship Id="256" Type="${strictNs}/slide" Target="slides/slide1.xml"/>`
+          + `<Relationship Id="rId1" Type="${strictNs}/slide" Target="slides/slide1.xml"/>`
+          + `<Relationship Id="rId2" Type="${strictNs}/slide" Target="slides/slide2.xml"/>`
+          + '</Relationships>',
+      )
+      zip.file(
+        'ppt/slides/slide1.xml',
+        `<p:sld xmlns:p="${strictPmlNs}"><p:cSld/><p:transition spd="fast"><p:push/></p:transition></p:sld>`,
+      )
+      zip.file(
+        'ppt/slides/slide2.xml',
+        `<p:sld xmlns:p="${strictPmlNs}"><p:cSld/><p:transition spd="med"><p:fade/></p:transition></p:sld>`,
+      )
+      const reader = createPptxZipXmlReader(await zip.generateAsync({ type: 'arraybuffer' }))
+      const xml0 = await reader.readSlideXml(0)
+      const xml1 = await reader.readSlideXml(1)
+      assert.match(xml0, /<p:fade\/>/)
+      assert.match(xml1, /<p:push\/>/)
+      assert.equal(parsePresentationSlideMotion(xml0).transition.kind, 'fade')
+      assert.equal(parsePresentationSlideMotion(xml1).transition.kind, 'push')
+      reader.dispose()
+    }
+
+    // 4. Present <p:sldIdLst> with missing/external relationships must return '' without numeric fallback or index shift.
+    {
+      const zip = new JSZip()
+      zip.file(
+        'ppt/presentation.xml',
+        `<?xml version="1.0"?><p:presentation xmlns:p="${pmlNs}" xmlns:r="${transNs}">`
+          + '<p:sldIdLst>'
+          + '<p:sldId id="256" r:id="rMissing"/>'
+          + '<p:sldId id="257" r:id="rExternal"/>'
+          + '<p:sldId id="258" r:id="rValid"/>'
+          + '</p:sldIdLst></p:presentation>',
+      )
+      zip.file(
+        'ppt/_rels/presentation.xml.rels',
+        `<?xml version="1.0"?><Relationships xmlns="${pkgRelsNs}">`
+          + `<Relationship Id="rExternal" Type="${transNs}/slide" Target="https://example.invalid/slide.xml" TargetMode="External"/>`
+          + `<Relationship Id="rValid" Type="${transNs}/slide" Target="slides/slide3.xml"/>`
+          + '</Relationships>',
+      )
+      zip.file('ppt/slides/slide1.xml', `<p:sld xmlns:p="${pmlNs}"><p:cSld/><p:transition><p:wipe/></p:transition></p:sld>`)
+      zip.file('ppt/slides/slide2.xml', `<p:sld xmlns:p="${pmlNs}"><p:cSld/><p:transition><p:push/></p:transition></p:sld>`)
+      zip.file('ppt/slides/slide3.xml', `<p:sld xmlns:p="${pmlNs}"><p:cSld/><p:transition><p:cover/></p:transition></p:sld>`)
+      const reader = createPptxZipXmlReader(await zip.generateAsync({ type: 'arraybuffer' }))
+      assert.equal(await reader.readSlideXml(0), '')
+      assert.equal(await reader.readSlideXml(1), '')
+      const xml2 = await reader.readSlideXml(2)
+      assert.match(xml2, /<p:cover\/>/)
+      const batch = await reader.readSlideXmlBatch()
+      assert.equal(batch.length, 3)
+      assert.equal(batch[0], '')
+      assert.equal(batch[1], '')
+      assert.match(batch[2], /<p:cover\/>/)
+      reader.dispose()
+    }
+
+    // 5. Empty <p:sldIdLst/> must return empty list rather than falling back to filename numeric order.
+    {
+      const zip = new JSZip()
+      zip.file(
+        'ppt/presentation.xml',
+        `<?xml version="1.0"?><p:presentation xmlns:p="${pmlNs}" xmlns:r="${transNs}"><p:sldIdLst/></p:presentation>`,
+      )
+      zip.file(
+        'ppt/_rels/presentation.xml.rels',
+        `<?xml version="1.0"?><Relationships xmlns="${pkgRelsNs}"/>`,
+      )
+      zip.file('ppt/slides/slide1.xml', `<p:sld xmlns:p="${pmlNs}"><p:cSld/></p:sld>`)
+      const reader = createPptxZipXmlReader(await zip.generateAsync({ type: 'arraybuffer' }))
+      assert.equal(await reader.readSlideXml(0), '')
+      assert.deepEqual(await reader.readSlideXmlBatch(), [])
+      reader.dispose()
+    }
+  } finally {
+    env.cleanup()
+  }
+}
+
 async function main() {
   await testZipXmlReaderSingleOpenAndGuards()
+  await testZipXmlReaderOpcStrictOoxmlAndReorderRegressions()
   await testUsePresentationSlidesLazyOpenAndZipCache()
   console.log('Presentation lazy open and cached ZIP XML reader regressions passed')
 }
