@@ -25,6 +25,7 @@ export type ImagePreviewSelection = boolean | ReadonlySet<string>
 
 export const INITIAL_EAGER_STAMP_PREVIEW_PAGES = 3
 export const INITIAL_EAGER_STAMP_PREVIEW_CAP = 24
+const MAX_ACROFORM_DEPTH = 64
 
 function rasterizeStampPreview(annotation: InstanceType<typeof mupdf.PDFAnnotation>): ArrayBuffer {
   const annotationRect = annotation.getRect()
@@ -512,6 +513,102 @@ function refreshDirtyPages(
   return flattened
 }
 
+function hasSignatureAcroFormField(
+  field: InstanceType<typeof mupdf.PDFObject>,
+  visited: Set<number>,
+  depth: number,
+): boolean {
+  if (depth >= MAX_ACROFORM_DEPTH || !field.isDictionary()) {
+    return false
+  }
+  const indirect = field.isIndirect() ? field.asIndirect() : null
+  if (indirect !== null) {
+    if (visited.has(indirect)) {
+      return false
+    }
+    visited.add(indirect)
+  }
+  return withPdfHandles((own) => {
+    const fieldType = own(field.get('FT'))
+    if (fieldType.isName() && fieldType.asName() === 'Sig') {
+      return true
+    }
+    const kids = own(field.get('Kids'))
+    if (!kids.isArray()) {
+      return false
+    }
+    for (let i = 0; i < kids.length; i += 1) {
+      const kid = own(kids.get(i))
+      if (hasSignatureAcroFormField(kid, visited, depth + 1)) {
+        return true
+      }
+    }
+    return false
+  })
+}
+
+/**
+ * Inspect ISO 32000-1 document-level signature signals (`/Root /Perms` DocMDP/UR3,
+ * `/Root /AcroForm /SigFlags` SignaturesExist bit, and `/Root /AcroForm /Fields`
+ * including nested `/Kids` with `/FT /Sig`) so invisible or certification
+ * signatures without page widgets are detected on open.
+ */
+function hasDocumentLevelSignatures(doc: InstanceType<typeof mupdf.PDFDocument>): boolean {
+  try {
+    return withPdfHandles((own) => {
+      const trailer = own(doc.getTrailer())
+      if (!trailer.isDictionary()) {
+        return false
+      }
+      const root = own(trailer.get('Root'))
+      if (!root.isDictionary()) {
+        return false
+      }
+
+      const perms = own(root.get('Perms'))
+      if (perms.isDictionary()) {
+        const docMdp = own(perms.get('DocMDP'))
+        if (!docMdp.isNull() && docMdp.isDictionary()) {
+          return true
+        }
+        const ur3 = own(perms.get('UR3'))
+        if (!ur3.isNull() && ur3.isDictionary()) {
+          return true
+        }
+      }
+
+      const acroForm = own(root.get('AcroForm'))
+      if (!acroForm.isDictionary()) {
+        return false
+      }
+
+      const sigFlags = own(acroForm.get('SigFlags'))
+      if (sigFlags.isNumber()) {
+        const flags = sigFlags.asNumber()
+        if (Number.isFinite(flags) && (Math.trunc(flags) & 1) !== 0) {
+          return true
+        }
+      }
+
+      const fields = own(acroForm.get('Fields'))
+      if (!fields.isArray()) {
+        return false
+      }
+      const visited = new Set<number>()
+      for (let i = 0; i < fields.length; i += 1) {
+        const field = own(fields.get(i))
+        if (hasSignatureAcroFormField(field, visited, 0)) {
+          return true
+        }
+      }
+      return false
+    })
+  } catch (error) {
+    console.warn('Could not inspect document-level PDF signatures', error)
+    return false
+  }
+}
+
 /**
  * Inspect page bounds, signature fields, and WAE annotations in a single pass
  * over the document (1×N `loadPage` WASM crossings instead of 3×N), while
@@ -528,7 +625,7 @@ function inspectDocumentPages(state: OpenDocumentState): {
 
   const pages: PdfPageInfo[] = []
   const annotations: PdfAnnotationRecord[] = []
-  let hasSignatures = false
+  let hasSignatures = hasDocumentLevelSignatures(state.document)
   let eagerStampPreviews = 0
   try {
     const count = state.document.countPages()
