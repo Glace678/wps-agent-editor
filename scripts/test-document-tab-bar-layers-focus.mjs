@@ -99,6 +99,7 @@ function createHarness() {
   const passthrough = ({ children }) => children ?? null
   const iconStub = () => null
 
+  let activeDragOptions = null
   const { DocumentTabBar } = loadModuleFromTs(tabBarSourcePath, (specifier) => {
     if (specifier === 'react') return ReactMock
     if (specifier === 'react/jsx-runtime') return jsxRuntime
@@ -122,7 +123,22 @@ function createHarness() {
     if (specifier === '@/lib/agent-attachments') {
       return {
         createAgentAttachment: (filePath, source) => ({ filePath, source }),
-        writeAgentAttachmentDragData: () => {},
+      }
+    }
+    if (specifier === '@/lib/pointer-drag') {
+      return {
+        clearAgentAttachmentDropHover: () => {},
+        commitAgentAttachmentDrop: () => false,
+        startPointerDrag: (_event, options) => {
+          activeDragOptions = options
+          return {
+            cancel: () => {
+              options.onCancel?.({ pointerId: 1, startX: 0, startY: 0, clientX: 0, clientY: 0 })
+              activeDragOptions = null
+            },
+          }
+        },
+        updateAgentAttachmentDropHover: () => false,
       }
     }
     throw new Error(`Unexpected import in DocumentTabBar.tsx: ${specifier}`)
@@ -161,6 +177,9 @@ function createHarness() {
     scrollLeft: 0,
     scrollWidth: 400,
     clientWidth: 400,
+    getBoundingClientRect() {
+      return { left: 0, right: 400, top: 0, bottom: 38, width: 400, height: 38 }
+    },
   })
 
   const tabListEl = createEventTarget({
@@ -196,6 +215,10 @@ function createHarness() {
         focusCalls,
         scrollCalls,
         closeButtonEl,
+        getBoundingClientRect() {
+          const idx = Number(tabId.replace('tab-', '')) || 0
+          return { left: idx * 124, right: idx * 124 + 120, top: 4, bottom: 34, width: 120, height: 30 }
+        },
         contains(node) {
           return node === this || node === closeButtonEl
         },
@@ -312,7 +335,14 @@ function createHarness() {
     }
   }
 
-  return { render, unmount, tabDomElements, tabListEl, stripEl }
+  return {
+    render,
+    unmount,
+    tabDomElements,
+    tabListEl,
+    stripEl,
+    getActiveDrag: () => activeDragOptions,
+  }
 }
 
 function withMockBrowserEnv(fn) {
@@ -488,15 +518,18 @@ test('active drag reordering enables will-change-transform only while dragging',
     let { tabNodes } = harness.render(props)
     assert.equal(tabNodes.filter(hasWillChangeTransform).length, 0)
 
-    tabNodes[0].props.onDragStart(createDragEvent())
+    tabNodes[0].props.onPointerDown({ button: 0, pointerId: 1, clientX: 20, clientY: 16, target: null })
+    const activeDrag = harness.getActiveDrag()
+    assert.ok(activeDrag, 'expected pointer drag session to start')
+    activeDrag.onStart({ pointerId: 1, startX: 20, startY: 16, clientX: 30, clientY: 16 })
     ;({ tabNodes } = harness.render(props))
-    tabNodes[3].props.onDragOver(createDragEvent())
+    activeDrag.onMove({ pointerId: 1, startX: 20, startY: 16, clientX: 3 * 124 + 40, clientY: 16 })
     ;({ tabNodes } = harness.render(props))
 
     const promotedDuringDrag = tabNodes.filter(hasWillChangeTransform).length
     assert.ok(promotedDuringDrag > 0, 'expected will-change-transform to be active during drag')
 
-    tabNodes[0].props.onDragEnd()
+    activeDrag.onDrop({ pointerId: 1, startX: 20, startY: 16, clientX: 3 * 124 + 40, clientY: 16 })
     ;({ tabNodes } = harness.render(props))
     assert.equal(tabNodes.filter(hasWillChangeTransform).length, 0, 'expected will-change-transform cleared after drag end')
     harness.unmount()

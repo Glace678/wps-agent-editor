@@ -52,37 +52,27 @@ export function dedupeAgentAttachments(
   return result
 }
 
-export function writeAgentAttachmentDragData(
-  dataTransfer: DataTransfer,
-  attachments: AgentAttachment[],
-): void {
-  if (attachments.length === 0) return
-  dataTransfer.effectAllowed = 'copy'
-  dataTransfer.setData(AGENT_ATTACHMENT_MIME, JSON.stringify(attachments))
-}
-
-export function hasAgentAttachmentDragData(dataTransfer: DataTransfer): boolean {
-  return Array.from(dataTransfer.types).includes(AGENT_ATTACHMENT_MIME)
-}
-
-export function readAgentAttachmentDragData(dataTransfer: DataTransfer): AgentAttachment[] {
-  const raw = dataTransfer.getData(AGENT_ATTACHMENT_MIME)
-  if (!raw) return []
-  try {
-    const parsed = JSON.parse(raw) as unknown
-    if (!Array.isArray(parsed)) return []
-    return parsed
-      .filter((item): item is AgentAttachment => {
-        if (!item || typeof item !== 'object') return false
-        const candidate = item as Partial<AgentAttachment>
-        return typeof candidate.path === 'string'
-          && typeof candidate.grantId === 'string'
-          && candidate.grantId.length > 0
-          && typeof candidate.name === 'string'
-          && ['browse', 'recent', 'tab', 'picker'].includes(candidate.source || '')
-      })
-      .slice(0, MAX_AGENT_ATTACHMENTS)
-  } catch {
-    return []
+export function sanitizeAgentAttachmentPayload(
+  attachments: readonly AgentAttachment[],
+): AgentAttachment[] {
+  const validSources: ReadonlySet<string> = new Set(['browse', 'recent', 'tab', 'picker'])
+  const valid: AgentAttachment[] = []
+  for (const candidate of attachments) {
+    if (
+      !candidate
+      || typeof candidate.path !== 'string'
+      || candidate.path.length === 0
+      || typeof candidate.grantId !== 'string'
+      || candidate.grantId.trim().length === 0
+      || typeof candidate.name !== 'string'
+      || !validSources.has(candidate.source)
+    ) {
+      continue
+    }
+    valid.push(candidate)
+    if (valid.length >= MAX_AGENT_ATTACHMENTS) {
+      break
+    }
   }
+  return valid
 }

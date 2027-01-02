@@ -1,5 +1,5 @@
 import { desktopApi } from '@/platform'
-import { lazy, memo, Suspense, useCallback, useRef, useEffect, useState, type DragEvent, type ReactNode, type RefObject } from 'react'
+import { lazy, memo, Suspense, useCallback, useRef, useEffect, useState, type ReactNode, type RefObject } from 'react'
 import {
   AlertCircle,
   ArrowUp,
@@ -20,11 +20,8 @@ import type { AgentAttachment, AgentReasoningSelection } from '@/types/agent'
 import type { CodexImportResult, ConversationSummary } from '@/types/generated'
 import { useAgentStore } from '@/stores/agent.store'
 import { FileIcon } from '@/components/file-manager/FileIcon'
-import {
-  createAgentAttachment,
-  hasAgentAttachmentDragData,
-  readAgentAttachmentDragData,
-} from '@/lib/agent-attachments'
+import { createAgentAttachment } from '@/lib/agent-attachments'
+import { registerAgentAttachmentDropZone } from '@/lib/pointer-drag'
 import { selectAgentAttachmentPaths } from '@/lib/agent-attachment-picker'
 import {
   parseSessionCacheSummary,
@@ -283,7 +280,7 @@ export function AgentChat({
   const removeDraftAttachment = useAgentStore((state) => state.removeDraftAttachment)
 
   const textareaRef = useRef<HTMLTextAreaElement>(null)
-  const dragDepthRef = useRef(0)
+  const composerRef = useRef<HTMLDivElement>(null)
   const [isDropActive, setIsDropActive] = useState(false)
   const [isPickingFiles, setIsPickingFiles] = useState(false)
   const [attachmentError, setAttachmentError] = useState<string | null>(null)
@@ -338,28 +335,20 @@ export function AgentChat({
     }
   }
 
-  const handleDragEnter = (event: DragEvent<HTMLDivElement>) => {
-    if (!hasAgentAttachmentDragData(event.dataTransfer)) return
-    event.preventDefault()
-    dragDepthRef.current += 1
-    setIsDropActive(true)
-  }
-
-  const handleDragLeave = (event: DragEvent<HTMLDivElement>) => {
-    if (!hasAgentAttachmentDragData(event.dataTransfer)) return
-    event.preventDefault()
-    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
-    if (dragDepthRef.current === 0) setIsDropActive(false)
-  }
-
-  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
-    if (!agentId || !hasAgentAttachmentDragData(event.dataTransfer)) return
-    event.preventDefault()
-    dragDepthRef.current = 0
-    setIsDropActive(false)
-    setAttachmentError(null)
-    addDraftAttachments(agentId, readAgentAttachmentDragData(event.dataTransfer))
-  }
+  useEffect(() => {
+    if (!agentId) {
+      setIsDropActive(false)
+      return
+    }
+    return registerAgentAttachmentDropZone({
+      getElement: () => composerRef.current,
+      onHoverChange: setIsDropActive,
+      onDrop: (incoming) => {
+        setAttachmentError(null)
+        addDraftAttachments(agentId, incoming)
+      },
+    })
+  }, [addDraftAttachments, agentId])
 
   if (!agentId) {
     return (
@@ -404,20 +393,13 @@ export function AgentChat({
 
         {/* Composer / Input Area */}
         <div
+          ref={composerRef}
           className={cn(
             'relative shrink-0 border-t border-border/40 bg-sidebar/40 p-2.5 transition-colors',
             isDropActive && 'bg-primary/5',
           )}
           data-testid="agent-composer"
           data-drop-active={isDropActive ? 'true' : 'false'}
-          onDragEnter={handleDragEnter}
-          onDragLeave={handleDragLeave}
-          onDragOver={(event) => {
-            if (!hasAgentAttachmentDragData(event.dataTransfer)) return
-            event.preventDefault()
-            event.dataTransfer.dropEffect = 'copy'
-          }}
-          onDrop={handleDrop}
         >
           <div
             className={cn(

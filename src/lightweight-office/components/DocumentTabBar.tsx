@@ -4,9 +4,9 @@ import {
   useEffect,
   useRef,
   useState,
-  type DragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from 'react'
 import { FileText, Plus, X } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
@@ -14,7 +14,14 @@ import { CodeOfficialIcon } from '@/lib/code-official-icons'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 import { computeTabDisambiguations, getTabTransformX, reorderTabsById } from '../document-tabs'
-import { createAgentAttachment, writeAgentAttachmentDragData } from '@/lib/agent-attachments'
+import { createAgentAttachment } from '@/lib/agent-attachments'
+import {
+  clearAgentAttachmentDropHover,
+  commitAgentAttachmentDrop,
+  startPointerDrag,
+  updateAgentAttachmentDropHover,
+  type PointerDragHandle,
+} from '@/lib/pointer-drag'
 
 export interface DocumentTabBarItem {
   id: string
@@ -151,6 +158,8 @@ export const DocumentTabBar = memo(function DocumentTabBar({
   const [dropTargetId, setDropTargetId] = useState<string | null>(null)
   const [tabWidths, setTabWidths] = useState<Record<string, number>>({})
   const dragIdRef = useRef<string | null>(null)
+  const dropTargetIdRef = useRef<string | null>(null)
+  const activeDragRef = useRef<PointerDragHandle | null>(null)
   const tabListRef = useRef<HTMLDivElement | null>(null)
   const stripRef = useRef<HTMLDivElement | null>(null)
   const tabElementsRef = useRef<Map<string, HTMLDivElement>>(new Map())
@@ -203,6 +212,10 @@ export const DocumentTabBar = memo(function DocumentTabBar({
     if (focusFrameRef.current !== null) {
       cancelAnimationFrame(focusFrameRef.current)
       focusFrameRef.current = null
+    }
+    if (activeDragRef.current) {
+      activeDragRef.current.cancel()
+      activeDragRef.current = null
     }
   }, [])
 
@@ -302,56 +315,138 @@ export const DocumentTabBar = memo(function DocumentTabBar({
     [onReorder, tabs],
   )
 
-  const onDragStart = (event: DragEvent, tabId: string) => {
-    dragIdRef.current = tabId
-    setDraggingId(tabId)
-    setDropTargetId(tabId)
-
-    // Snapshot measured widths of all tabs for fluid displacement calculations
-    const widths: Record<string, number> = {}
-    tabElementsRef.current.forEach((el, id) => {
-      if (el) widths[id] = el.offsetWidth
-    })
-    setTabWidths(widths)
-
-    event.dataTransfer.effectAllowed = 'copyMove'
-    event.dataTransfer.setData('text/plain', tabId)
-    event.dataTransfer.setData('application/x-document-tab-id', tabId)
-    const tab = tabs.find((candidate) => candidate.id === tabId)
-    if (tab?.path) {
-      writeAgentAttachmentDragData(
-        event.dataTransfer,
-        [createAgentAttachment(tab.path, 'tab')],
-      )
-      event.dataTransfer.effectAllowed = 'copyMove'
-    }
-  }
-
-  const onDragEnd = () => {
+  const clearPointerDragState = useCallback(() => {
     dragIdRef.current = null
+    dropTargetIdRef.current = null
+    activeDragRef.current = null
     setDraggingId(null)
     setDropTargetId(null)
     setTabWidths({})
-  }
+  }, [])
 
-  const onDragOver = (event: DragEvent, tabId: string) => {
-    event.preventDefault()
-    event.dataTransfer.dropEffect = 'move'
-    if (dropTargetId !== tabId) {
-      setDropTargetId(tabId)
+  const onTabPointerDown = (event: ReactPointerEvent<HTMLDivElement>, tabId: string) => {
+    if (event.button !== 0) {
+      return
     }
-  }
+    if (typeof Element !== 'undefined' && event.target instanceof Element && event.target.closest('button')) {
+      return
+    }
 
-  const onDrop = (event: DragEvent, tabId: string) => {
-    event.preventDefault()
-    const fromId =
-      dragIdRef.current
-      || event.dataTransfer.getData('application/x-document-tab-id')
-      || event.dataTransfer.getData('text/plain')
-    if (fromId && fromId !== tabId) {
-      commitReorder(fromId, tabId)
-    }
-    onDragEnd()
+    const tab = tabs.find((candidate) => candidate.id === tabId)
+    let attachments: ReturnType<typeof createAgentAttachment>[] = []
+    let tabSnapshots: Array<{ id: string; left: number; right: number }> = []
+    let initialScrollLeft = 0
+
+    const handle = startPointerDrag(event, {
+      preview: tab ? { label: tab.name } : undefined,
+      onStart: () => {
+        dragIdRef.current = tabId
+        dropTargetIdRef.current = tabId
+        setDraggingId(tabId)
+        setDropTargetId(tabId)
+
+        // Snapshot measured widths and initial horizontal bounds for fluid displacement calculations
+        const widths: Record<string, number> = {}
+        const snapshots: Array<{ id: string; left: number; right: number }> = []
+        initialScrollLeft = stripRef.current?.scrollLeft ?? 0
+        for (const candidate of tabs) {
+          const el = tabElementsRef.current.get(candidate.id)
+          if (!el) {
+            continue
+          }
+          widths[candidate.id] = el.offsetWidth
+          const rect = el.getBoundingClientRect()
+          snapshots.push({
+            id: candidate.id,
+            left: rect.left,
+            right: rect.right,
+          })
+        }
+        tabSnapshots = snapshots
+        setTabWidths(widths)
+
+        attachments = []
+        if (tab?.path) {
+          try {
+            attachments = [createAgentAttachment(tab.path, 'tab')]
+          } catch (error) {
+            console.warn('[DocumentTabBar] Tab attachment drag unavailable without file grant:', error)
+          }
+        }
+      },
+      onMove: (state) => {
+        const overChat = updateAgentAttachmentDropHover(
+          state.clientX,
+          state.clientY,
+          attachments.length > 0,
+        )
+        if (overChat) {
+          if (dropTargetIdRef.current !== null) {
+            dropTargetIdRef.current = null
+            setDropTargetId(null)
+          }
+          return
+        }
+
+        const strip = stripRef.current
+        const stripRect = strip?.getBoundingClientRect()
+        if (
+          stripRect
+          && stripRect.height > 0
+          && (state.clientY < stripRect.top - 48 || state.clientY > stripRect.bottom + 48)
+        ) {
+          if (dropTargetIdRef.current !== null) {
+            dropTargetIdRef.current = null
+            setDropTargetId(null)
+          }
+          return
+        }
+
+        const currentScrollLeft = strip?.scrollLeft ?? initialScrollLeft
+        const adjustedX = state.clientX + (currentScrollLeft - initialScrollLeft)
+        let matchedId: string | null = null
+        let nearestId: string | null = null
+        let nearestDist = Number.POSITIVE_INFINITY
+
+        for (const snap of tabSnapshots) {
+          if (snap.right <= snap.left) {
+            continue
+          }
+          if (adjustedX >= snap.left && adjustedX <= snap.right) {
+            matchedId = snap.id
+            break
+          }
+          const center = (snap.left + snap.right) / 2
+          const dist = Math.abs(adjustedX - center)
+          if (dist < nearestDist) {
+            nearestDist = dist
+            nearestId = snap.id
+          }
+        }
+
+        const nextTargetId = matchedId ?? nearestId
+        if (nextTargetId !== dropTargetIdRef.current) {
+          dropTargetIdRef.current = nextTargetId
+          setDropTargetId(nextTargetId)
+        }
+      },
+      onDrop: (state) => {
+        const fromId = dragIdRef.current
+        const targetId = dropTargetIdRef.current
+        const droppedOnChat = attachments.length > 0
+          && commitAgentAttachmentDrop(state.clientX, state.clientY, attachments)
+        clearPointerDragState()
+        if (!droppedOnChat && fromId && targetId && fromId !== targetId) {
+          commitReorder(fromId, targetId)
+        }
+      },
+      onCancel: () => {
+        clearAgentAttachmentDropHover()
+        clearPointerDragState()
+      },
+    })
+
+    activeDragRef.current = handle
   }
 
   const focusTabAt = (index: number) => {
@@ -455,7 +550,6 @@ export const DocumentTabBar = memo(function DocumentTabBar({
                     role="tab"
                     aria-selected={active}
                     tabIndex={active ? 0 : -1}
-                    draggable
                     data-document-tab-id={tab.id}
                     data-agent-attachment-path={tab.path}
                     data-testid={`document-tab-${tab.id}`}
@@ -489,16 +583,7 @@ export const DocumentTabBar = memo(function DocumentTabBar({
                       requestCloseTab(tab.id)
                     }}
                     onKeyDown={(event) => onTabKeyDown(event, tab.id)}
-                    onDragStart={(event) => onDragStart(event, tab.id)}
-                    onDragEnd={onDragEnd}
-                    onDragOver={(event) => onDragOver(event, tab.id)}
-                    onDrop={(event) => onDrop(event, tab.id)}
-                    onDragEnter={(event) => {
-                      event.preventDefault()
-                      if (dropTargetId !== tab.id) {
-                        setDropTargetId(tab.id)
-                      }
-                    }}
+                    onPointerDown={(event) => onTabPointerDown(event, tab.id)}
                   >
                     <div className="flex shrink-0 items-center justify-center">
                       {showKindIcons ? <KindIcon tab={tab} /> : null}
@@ -531,6 +616,9 @@ export const DocumentTabBar = memo(function DocumentTabBar({
                         onClick={(event) => {
                           event.stopPropagation()
                           requestCloseTab(tab.id)
+                        }}
+                        onPointerDown={(event) => {
+                          event.stopPropagation()
                         }}
                         onMouseDown={(event) => {
                           if (event.button === 1) event.preventDefault()

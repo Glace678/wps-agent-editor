@@ -220,6 +220,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-wheel-zoom-and-toolbar-popup.mjs',
   'test-pdf-worker-lifecycle.ts',
   'test-pdf-zoom-scroll-anchor.ts',
+  'test-pointer-drag-migration.mjs',
   'test-pointer-drag-raf.mjs',
   'test-popover-modal-coordination.ts',
   'test-pptx-echarts-lazy-load.mjs',

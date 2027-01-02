@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef } from 'react'
+import { memo, useEffect, useRef, type PointerEvent as ReactPointerEvent } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { Search, X } from 'lucide-react'
 import { Input } from '@/components/ui/input'
@@ -8,7 +8,8 @@ import { cn } from '@/lib/utils'
 import { desktopApi } from '@/platform'
 import { useFileStore } from '@/stores/file.store'
 import { FileIcon } from './FileIcon'
-import { createAgentAttachment, writeAgentAttachmentDragData } from '@/lib/agent-attachments'
+import { createAgentAttachment } from '@/lib/agent-attachments'
+import { startAgentAttachmentPointerDrag } from '@/lib/pointer-drag'
 
 interface FileSearchProps {
   onOpen: (path: string) => void
@@ -118,15 +119,20 @@ export const FileSearch = memo(function FileSearch({ onOpen, onSearchError }: Fi
           {searchResults.map((file) => (
             <button
               key={file.path}
-              draggable
               data-agent-attachment-path={file.path}
               className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-sm hover:bg-accent"
               onClick={() => onOpen(file.path)}
-              onDragStart={(event) => {
-                writeAgentAttachmentDragData(
-                  event.dataTransfer,
-                  [createAgentAttachment(file.path, 'browse')],
-                )
+              onPointerDown={(event: ReactPointerEvent<HTMLButtonElement>) => {
+                startAgentAttachmentPointerDrag(event, {
+                  getAttachments: () => {
+                    try {
+                      return [createAgentAttachment(file.path, 'browse')]
+                    } catch (error) {
+                      console.warn('[FileSearch] Skipping attachment drag without file grant:', error)
+                      return []
+                    }
+                  },
+                })
               }}
             >
               <FileIcon filePath={file.path} />

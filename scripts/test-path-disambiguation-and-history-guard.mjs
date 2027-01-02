@@ -294,7 +294,15 @@ test('DocumentTabBar renders disambiguation suffix and updates close button aria
       }
       if (specifier === '../document-tabs') return documentTabsMod
       if (specifier === '@/lib/agent-attachments') {
-        return { createAgentAttachment: () => ({}), writeAgentAttachmentDragData: () => {} }
+        return { createAgentAttachment: () => ({}) }
+      }
+      if (specifier === '@/lib/pointer-drag') {
+        return {
+          clearAgentAttachmentDropHover: () => {},
+          commitAgentAttachmentDrop: () => false,
+          startPointerDrag: () => null,
+          updateAgentAttachmentDropHover: () => false,
+        }
       }
       throw new Error(`Unexpected import in DocumentTabBar: ${specifier}`)
     },
