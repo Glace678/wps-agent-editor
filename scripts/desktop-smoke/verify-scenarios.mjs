@@ -259,9 +259,6 @@ function createContractHarness(overrides = {}) {
         async getWindowHandles() {
           return alive ? [...handles] : []
         },
-        async switchToWindow(handle) {
-          assert.ok(handles.includes(handle), `Unknown window handle: ${handle}`)
-        },
         async requestNativeClose() {
           if (dirty) {
             dialogOpen = true

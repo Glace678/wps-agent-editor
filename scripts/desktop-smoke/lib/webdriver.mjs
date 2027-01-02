@@ -131,9 +131,6 @@ export function createWebDriverClient(baseUrl, sessionId) {
 
   return {
     sessionId,
-    async executeScript(script, args = []) {
-      return webdriverRequest(baseUrl, 'POST', `${prefix}/execute/sync`, { script, args })
-    },
     async executeAsyncScript(script, args = []) {
       return webdriverRequest(baseUrl, 'POST', `${prefix}/execute/async`, { script, args })
     },
@@ -141,33 +138,9 @@ export function createWebDriverClient(baseUrl, sessionId) {
       const handles = await webdriverRequest(baseUrl, 'GET', `${prefix}/window/handles`)
       return Array.isArray(handles) ? handles : []
     },
-    async switchToWindow(handle) {
-      await webdriverRequest(baseUrl, 'POST', `${prefix}/window`, { handle })
-    },
-    async performActions(actions) {
-      await webdriverRequest(baseUrl, 'POST', `${prefix}/actions`, { actions })
-    },
-    async releaseActions() {
-      await webdriverRequest(baseUrl, 'DELETE', `${prefix}/actions`)
-    },
     async deleteSession() {
       await webdriverRequest(baseUrl, 'DELETE', prefix)
     },
-  }
-}
-
-export function isProcessAlive(pid) {
-  if (typeof pid !== 'number' || pid <= 0) {
-    return false
-  }
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    if (error && typeof error === 'object' && 'code' in error && error.code === 'ESRCH') {
-      return false
-    }
-    throw error
   }
 }
 
@@ -305,41 +278,8 @@ export function createLinuxTauriHarness(options = {}) {
         async getWindowHandles() {
           return client.getWindowHandles()
         },
-        async switchToWindow(handle) {
-          await client.switchToWindow(handle)
-        },
         async requestNativeClose() {
           return sendX11WindowClose({ env })
-        },
-        async sendImeComposition(selector, sequence) {
-          const composedText = String(sequence.composedText ?? '')
-          const result = await client.executeAsyncScript(
-            `const done = arguments[arguments.length - 1];
-             const targetSelector = arguments[0];
-             const text = arguments[1];
-             const target = document.querySelector(targetSelector);
-             if (!target) {
-               done({ ok: false, error: 'IME target element not found: ' + targetSelector });
-               return;
-             }
-             target.focus();
-             done({ ok: true, focused: document.activeElement === target, textLength: text.length });`,
-            [selector, composedText],
-          )
-          if (!result || result.ok !== true) {
-            throw new Error(result?.error ?? 'Failed to focus IME target element')
-          }
-          await client.performActions([
-            {
-              type: 'key',
-              id: 'keyboard',
-              actions: [
-                { type: 'keyDown', value: composedText },
-                { type: 'keyUp', value: composedText },
-              ],
-            },
-          ])
-          await client.releaseActions()
         },
         async isAlive() {
           if (exited) {
