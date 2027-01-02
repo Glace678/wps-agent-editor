@@ -1,11 +1,14 @@
-import { isSamePath } from '@/lib/path'
+import { extensionOf, isSamePath } from '@/lib/path'
 import { t } from '@/lib/i18n/translate'
 import { desktopApi } from '@/platform'
 import { alertDialog } from '@/platform/dialogs'
 import { hasUnreportedDraft, useEditorStore } from '@/stores/editor.store'
+import type { SaveFileFilter } from '@/types/desktop-api'
 import { getDocKind } from './file-io'
 
-export type SaveAsGuardErrorKey = 'appShell.saveAsDirtyTabBlocked'
+export type SaveAsGuardErrorKey =
+  | 'appShell.saveAsDirtyTabBlocked'
+  | 'appShell.saveAsUnsupportedExtension'
 
 export interface OpenDocumentTabState {
   id: string
@@ -23,10 +26,33 @@ export type SaveAsPathCheckResult =
   | {
       allowed: false
       reason: 'dirty-open-tab'
-      errorKey: SaveAsGuardErrorKey
+      errorKey: 'appShell.saveAsDirtyTabBlocked'
       tabId: string
       tabPath: string
     }
+  | {
+      allowed: false
+      reason: 'unsupported-extension'
+      errorKey: 'appShell.saveAsUnsupportedExtension'
+      actualExtension: string
+      allowedExtensions: string[]
+    }
+
+export interface CanSaveAsToPathOptions {
+  allowedExtensions?: readonly string[]
+}
+
+function normalizeAllowedExtensions(allowedExtensions?: readonly string[]): string[] {
+  if (!allowedExtensions || allowedExtensions.length === 0) return []
+  const normalized: string[] = []
+  for (const raw of allowedExtensions) {
+    const cleaned = raw.trim().replace(/^\.+/, '').trim().toLowerCase()
+    if (cleaned && !normalized.includes(cleaned)) {
+      normalized.push(cleaned)
+    }
+  }
+  return normalized
+}
 
 type OpenTabsProvider = () => readonly OpenDocumentTabState[]
 
@@ -41,12 +67,28 @@ export function registerOpenTabsProvider(provider: OpenTabsProvider): () => void
 
 /**
  * Check whether a Save As operation may overwrite `targetPath` without
- * silently discarding unsaved edits in another open tab of the current window.
+ * violating allowed output extensions or silently discarding unsaved edits
+ * in another open tab of the current window.
  */
 export function canSaveAsToPath(
   targetPath: string,
   sourcePath?: string | null,
+  options?: CanSaveAsToPathOptions,
 ): SaveAsPathCheckResult {
+  const normalizedAllowed = normalizeAllowedExtensions(options?.allowedExtensions)
+  if (normalizedAllowed.length > 0) {
+    const actualExtension = extensionOf(targetPath)
+    if (!normalizedAllowed.includes(actualExtension)) {
+      return {
+        allowed: false,
+        reason: 'unsupported-extension',
+        errorKey: 'appShell.saveAsUnsupportedExtension',
+        actualExtension,
+        allowedExtensions: normalizedAllowed,
+      }
+    }
+  }
+
   const effectiveSource = sourcePath === undefined
     ? useEditorStore.getState().currentFile
     : sourcePath
@@ -98,15 +140,23 @@ function defaultNotify(message: string): void {
 }
 
 export interface SelectGuardedSaveAsPathOptions {
-  selectSaveFile?: (defaultName?: string) => Promise<{ path: string } | null>
+  allowedExtensions?: readonly string[]
+  filters?: SaveFileFilter[]
+  strictFilters?: boolean
+  selectSaveFile?: (
+    defaultName?: string,
+    filters?: SaveFileFilter[],
+    strictFilters?: boolean,
+  ) => Promise<{ path: string } | null>
   wrapSelectPromise?: (promise: Promise<{ path: string } | null>) => Promise<{ path: string } | null>
   notify?: (message: string) => void
-  translate?: (key: SaveAsGuardErrorKey) => string
+  translate?: (key: SaveAsGuardErrorKey, params?: Record<string, string>) => string
 }
 
 /**
- * Prompt the user for a Save As target path and guard against overwriting
- * another open tab in the same window that has unsaved changes.
+ * Prompt the user for a Save As target path and guard against unsupported
+ * target extensions as well as overwriting another open tab in the same
+ * window that has unsaved changes.
  *
  * Returns `null` if the user cancelled or if the target is blocked (after
  * showing a localized error message), so callers skip any disk writes.
@@ -116,17 +166,31 @@ export async function selectGuardedSaveAsPath(
   sourcePath: string | null,
   options?: SelectGuardedSaveAsPathOptions,
 ): Promise<string | null> {
-  const selectFile = options?.selectSaveFile ?? ((name?: string) => desktopApi.files.selectSaveFile(name))
-  const selectPromise = selectFile(defaultName)
+  const normalizedAllowed = normalizeAllowedExtensions(options?.allowedExtensions)
+  const strictFilters = options?.strictFilters ?? normalizedAllowed.length > 0
+  const selectFile = options?.selectSaveFile
+    ?? ((name?: string, filters?: SaveFileFilter[], strict?: boolean) =>
+      desktopApi.files.selectSaveFile(name, filters, strict))
+  const selectPromise = selectFile(defaultName, options?.filters, strictFilters ? true : undefined)
   const selected = await (options?.wrapSelectPromise ? options.wrapSelectPromise(selectPromise) : selectPromise)
   const targetPath = selected?.path ?? null
   if (!targetPath) return null
 
-  const check = canSaveAsToPath(targetPath, sourcePath)
+  const check = canSaveAsToPath(
+    targetPath,
+    sourcePath,
+    normalizedAllowed.length > 0 ? { allowedExtensions: normalizedAllowed } : undefined,
+  )
   if (!check.allowed) {
-    const translate = options?.translate ?? ((key: SaveAsGuardErrorKey) => t(key))
+    const translate = options?.translate
+      ?? ((key: SaveAsGuardErrorKey, params?: Record<string, string>) => t(key, params))
     const notify = options?.notify ?? defaultNotify
-    notify(translate(check.errorKey))
+    if (check.reason === 'unsupported-extension') {
+      const formats = check.allowedExtensions.map((ext) => `.${ext}`).join(' / ')
+      notify(translate(check.errorKey, { formats }))
+    } else {
+      notify(translate(check.errorKey))
+    }
     return null
   }
 

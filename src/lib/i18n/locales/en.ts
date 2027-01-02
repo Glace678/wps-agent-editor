@@ -78,6 +78,7 @@ export const en = {
     documentZoom: 'Document zoom {percent}%',
     externalSaveConflict: 'This file was changed by another program. Select OK to reload it and discard these edits, or Cancel to save the edits under a new name.',
     saveAsDirtyTabBlocked: 'The target file is already open in this window with unsaved changes. Save or close that tab first, or choose a different file name.',
+    saveAsUnsupportedExtension: 'This document cannot be saved with the selected file extension. Please choose a supported format ({formats}).',
     externalChangeCleanNotice: 'This file was updated externally. Reload to view the latest version.',
     externalChangeDirtyNotice: 'This file was modified externally while you have unsaved changes.',
     externalChangeReload: 'Reload',

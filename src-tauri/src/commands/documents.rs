@@ -364,6 +364,40 @@ fn verify_save_baseline(
     }
 }
 
+const ZIP_OOXML_MAGIC: &[u8; 4] = b"PK\x03\x04";
+
+fn legacy_readonly_recommended_extension(ext: &str) -> Option<&'static str> {
+    match ext {
+        "doc" | "odt" => Some("docx"),
+        "xls" | "ods" => Some("xlsx"),
+        "ppt" | "odp" => Some("pptx"),
+        _ => None,
+    }
+}
+
+fn validate_binary_save_target(path: &std::path::Path, data: &[u8]) -> AppResult<()> {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if let Some(recommended) = legacy_readonly_recommended_extension(ext.as_str()) {
+        let ooxml_magic = data.starts_with(ZIP_OOXML_MAGIC);
+        return Err(AppError::new(
+            crate::error::codes::UNSUPPORTED,
+            format!(
+                "Cannot write binary document data directly to legacy .{ext} format; save as .{recommended} instead"
+            ),
+        )
+        .with_details(serde_json::json!({
+            "extension": ext,
+            "recommendedExtension": recommended,
+            "ooxmlMagicDetected": ooxml_magic,
+        })));
+    }
+    Ok(())
+}
+
 async fn save_binary_with_grant_resolved(
     files: &crate::files::FileServices,
     agent_runtime: &crate::agents::runtime::AgentRuntime,
@@ -381,6 +415,7 @@ async fn save_binary_with_grant_resolved(
     files
         .access
         .ensure_grant_active(owner, grant_id, &path, true, Some(false))?;
+    validate_binary_save_target(&path, data)?;
     verify_save_baseline(&path, expected_baseline, force_overwrite)?;
     let history_warning = files.history.write_with_snapshot(&path, data).await?;
     converter::seed_word_cache(&path, data).await;
@@ -2447,5 +2482,76 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(std::fs::read(&canonical).unwrap(), loser_bytes);
+    }
+
+    #[tokio::test]
+    async fn save_binary_rejects_ooxml_zip_written_to_legacy_readonly_extensions() {
+        use crate::files::{access::GrantSource, FileServices};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = Arc::new(
+            FileServices::new(dir.path().join("app-data"), dir.path().to_path_buf()).unwrap(),
+        );
+        let runtime = Arc::new(crate::agents::runtime::AgentRuntime::default());
+        let ooxml_payload = b"PK\x03\x04\x14\x00\x00\x00\x08\x00mock-ooxml-payload";
+
+        for (ext, expected_recommended) in [
+            ("doc", "docx"),
+            ("odt", "docx"),
+            ("xls", "xlsx"),
+            ("ods", "xlsx"),
+            ("ppt", "pptx"),
+            ("odp", "pptx"),
+        ] {
+            let legacy_path = dir.path().join(format!("sample.{ext}"));
+            let original_bytes = format!("original-legacy-{ext}-bytes").into_bytes();
+            std::fs::write(&legacy_path, &original_bytes).unwrap();
+            let canonical = tokio::fs::canonicalize(&legacy_path).await.unwrap();
+            let grant = files
+                .access
+                .grant_existing("main", &canonical, true, GrantSource::Dialog)
+                .unwrap();
+
+            let err = match save_binary_with_grant(
+                &files,
+                &runtime,
+                "main",
+                &grant.grant_id,
+                ooxml_payload,
+            )
+            .await
+            {
+                Ok(_) => panic!("saving OOXML bytes to .{ext} must be rejected"),
+                Err(err) => err,
+            };
+            assert_eq!(err.code, crate::error::codes::UNSUPPORTED);
+            let details = err.details.expect("structured details expected");
+            assert_eq!(details["extension"], ext);
+            assert_eq!(details["recommendedExtension"], expected_recommended);
+            assert_eq!(details["ooxmlMagicDetected"], true);
+            assert_eq!(
+                std::fs::read(&canonical).unwrap(),
+                original_bytes,
+                "original .{ext} file bytes must remain untouched"
+            );
+        }
+
+        for modern_ext in ["docx", "xlsx", "pptx"] {
+            let modern_path = dir.path().join(format!("modern.{modern_ext}"));
+            std::fs::write(&modern_path, b"old-modern-bytes").unwrap();
+            let canonical = tokio::fs::canonicalize(&modern_path).await.unwrap();
+            let grant = files
+                .access
+                .grant_existing("main", &canonical, true, GrantSource::Dialog)
+                .unwrap();
+
+            save_binary_with_grant(&files, &runtime, "main", &grant.grant_id, ooxml_payload)
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("saving OOXML bytes to .{modern_ext} must succeed: {err:?}")
+                });
+            assert_eq!(std::fs::read(&canonical).unwrap(), ooxml_payload);
+        }
     }
 }

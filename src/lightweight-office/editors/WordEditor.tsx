@@ -2287,7 +2287,9 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
         || (isLegacySource && target === resolveSavePathForWord(filePath))
       ) {
         const defaultName = target.split(/[/\\]/).pop() || 'document.docx'
-        const selected = await selectGuardedSaveAsPath(defaultName, filePath)
+        const selected = await selectGuardedSaveAsPath(defaultName, filePath, {
+          allowedExtensions: ['docx'],
+        })
         if (instanceRef.current !== instance) return
         if (!selected) {
           if (mode === 'save-as') return
@@ -2324,7 +2326,9 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
           return
         } else if (choice === 'save-as') {
           const defaultName = target.split(/[/\\]/).pop() || 'document.docx'
-          const selected = await selectGuardedSaveAsPath(defaultName, filePath)
+          const selected = await selectGuardedSaveAsPath(defaultName, filePath, {
+            allowedExtensions: ['docx'],
+          })
           if (instanceRef.current !== instance) {
             return
           }

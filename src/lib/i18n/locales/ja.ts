@@ -80,6 +80,7 @@ export const ja = {
     documentZoom: '文書のズーム {percent}%',
     externalSaveConflict: 'このファイルは別のプログラムによって変更されました。OK で再読み込みして編集を破棄、キャンセルで新しい名前で保存します。',
     saveAsDirtyTabBlocked: '保存先のファイルはこのウィンドウで開かれており、未保存の変更があります。先にそのタブを保存または閉じるか、別のファイル名を選択してください。',
+    saveAsUnsupportedExtension: 'このドキュメントは選択された拡張子では保存できません。対応形式（{formats}）を選択してください。',
     externalChangeCleanNotice: 'このファイルは外部で更新されました。最新の内容を表示するには再読み込みしてください。',
     externalChangeDirtyNotice: 'このファイルは外部で変更されましたが、現在のタブに未保存の変更があります。',
     externalChangeReload: '再読み込み',
