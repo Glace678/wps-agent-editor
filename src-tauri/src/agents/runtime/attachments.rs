@@ -217,12 +217,25 @@ fn attachment_display_name<'a>(path: &'a std::path::Path, fallback: &'a str) -> 
         .unwrap_or(fallback)
 }
 
+#[cfg(test)]
 async fn render_attachment_at_path(
     path: &std::path::Path,
     attachment: &super::super::models::AgentAttachment,
     maximum_chars: usize,
     cancellation: &CancellationToken,
 ) -> AppResult<String> {
+    let (rendered, _) =
+        render_attachment_at_path_with_status(path, attachment, maximum_chars, cancellation)
+            .await?;
+    Ok(rendered)
+}
+
+async fn render_attachment_at_path_with_status(
+    path: &std::path::Path,
+    attachment: &super::super::models::AgentAttachment,
+    maximum_chars: usize,
+    cancellation: &CancellationToken,
+) -> AppResult<(String, bool)> {
     if cancellation.is_cancelled() {
         return Err(provider::cancelled_error());
     }
@@ -230,9 +243,12 @@ async fn render_attachment_at_path(
     let name = attachment_display_name(path, &attachment.name);
     let escaped_name = escape_xml(name);
     if metadata.len() > MAX_ATTACHMENT_FILE_BYTES {
-        return Ok(format!(
-            "<attachment name=\"{escaped_name}\" size=\"{}\" status=\"metadata-only\">File exceeds the 32 MiB extraction limit.</attachment>",
-            metadata.len()
+        return Ok((
+            format!(
+                "<attachment name=\"{escaped_name}\" size=\"{}\" status=\"metadata-only\">File exceeds the 32 MiB extraction limit.</attachment>",
+                metadata.len()
+            ),
+            false,
         ));
     }
 
@@ -255,17 +271,18 @@ async fn render_attachment_at_path(
             )
         });
         let extracted = await_attachment_extraction(task, Some(cancel), cancellation).await?;
-        return Ok(format_extracted_attachment(
+        return Ok(format_attachment_body_with_budget_status(
             &escaped_name,
             metadata.len(),
             &extracted,
+            false,
             maximum_chars,
         ));
     }
     if extension == "pdf" {
         let (extracted, truncated) =
             pdf_worker::extract_pdf_text_via_worker(path, cancellation).await?;
-        return Ok(format_attachment_body(
+        return Ok(format_attachment_body_with_budget_status(
             &escaped_name,
             metadata.len(),
             &extracted,
@@ -326,18 +343,22 @@ async fn render_attachment_at_path(
                 )
             });
             let extracted = await_attachment_extraction(task, Some(cancel), cancellation).await?;
-            return Ok(format_extracted_attachment(
+            return Ok(format_attachment_body_with_budget_status(
                 &escaped_name,
                 metadata.len(),
                 &extracted,
+                false,
                 maximum_chars,
             ));
         }
     }
     if is_known_binary_extension(&extension) {
-        return Ok(format!(
-            "<attachment name=\"{escaped_name}\" size=\"{}\" status=\"metadata-only\">Binary extraction is unavailable in the Rust host.</attachment>",
-            metadata.len()
+        return Ok((
+            format!(
+                "<attachment name=\"{escaped_name}\" size=\"{}\" status=\"metadata-only\">Binary extraction is unavailable in the Rust host.</attachment>",
+                metadata.len()
+            ),
+            false,
         ));
     }
 
@@ -357,14 +378,17 @@ async fn render_attachment_at_path(
         }
     }
     if !looks_like_text(&bytes) {
-        return Ok(format!(
-            "<attachment name=\"{escaped_name}\" size=\"{}\" status=\"metadata-only\">The selected file is not recognized as text.</attachment>",
-            metadata.len()
+        return Ok((
+            format!(
+                "<attachment name=\"{escaped_name}\" size=\"{}\" status=\"metadata-only\">The selected file is not recognized as text.</attachment>",
+                metadata.len()
+            ),
+            false,
         ));
     }
     let decoded = String::from_utf8_lossy(&bytes);
     let read_truncated = metadata.len() > bytes.len() as u64;
-    Ok(format_attachment_body(
+    Ok(format_attachment_body_with_budget_status(
         &escaped_name,
         metadata.len(),
         &decoded,
@@ -1067,6 +1091,7 @@ async fn await_attachment_extraction_with_timeout<T: Send + 'static>(
     }
 }
 
+#[cfg(test)]
 pub(super) fn format_extracted_attachment(
     escaped_name: &str,
     size: u64,
@@ -1105,6 +1130,7 @@ fn truncate_escaped_xml(value: &str, max_escaped_chars: usize) -> (String, bool)
     (out, false)
 }
 
+#[cfg(test)]
 fn format_attachment_body(
     escaped_name: &str,
     size: u64,
@@ -1112,6 +1138,23 @@ fn format_attachment_body(
     already_truncated: bool,
     maximum_chars: usize,
 ) -> String {
+    format_attachment_body_with_budget_status(
+        escaped_name,
+        size,
+        body,
+        already_truncated,
+        maximum_chars,
+    )
+    .0
+}
+
+fn format_attachment_body_with_budget_status(
+    escaped_name: &str,
+    size: u64,
+    body: &str,
+    already_truncated: bool,
+    maximum_chars: usize,
+) -> (String, bool) {
     let full_open = format!("<attachment name=\"{escaped_name}\" size=\"{size}\">\n");
     let truncated_open =
         format!("<attachment name=\"{escaped_name}\" size=\"{size}\" status=\"truncated\">\n");
@@ -1124,16 +1167,22 @@ fn format_attachment_body(
                 MAX_ATTACHMENT_CHARS_PER_FILE.min(maximum_chars - full_wrapper_chars);
             let (escaped, clipped) = truncate_escaped_xml(body, max_body_chars);
             if !clipped {
-                return format!("{full_open}{escaped}{close}");
+                return (format!("{full_open}{escaped}{close}"), false);
             }
         }
     }
 
     let truncated_wrapper_chars = truncated_open.chars().count() + close.chars().count();
-    let max_body_chars =
-        MAX_ATTACHMENT_CHARS_PER_FILE.min(maximum_chars.saturating_sub(truncated_wrapper_chars));
+    let available_body_chars = maximum_chars.saturating_sub(truncated_wrapper_chars);
+    let max_body_chars = MAX_ATTACHMENT_CHARS_PER_FILE.min(available_body_chars);
     let (escaped, _) = truncate_escaped_xml(body, max_body_chars);
-    format!("{truncated_open}{escaped}{close}")
+    // Only mark as budget-truncated when `maximum_chars` constrained the output
+    // more tightly than the fixed per-file cap (`MAX_ATTACHMENT_CHARS_PER_FILE`).
+    let budget_truncated = available_body_chars < MAX_ATTACHMENT_CHARS_PER_FILE;
+    (
+        format!("{truncated_open}{escaped}{close}"),
+        budget_truncated,
+    )
 }
 
 fn format_omitted_attachments_note(names: &[String], max_chars: usize) -> String {
@@ -3301,16 +3350,10 @@ pub(super) fn attachment_signature(
     attachments: &[super::super::models::AgentAttachment],
     resolved_paths: &[PathBuf],
     display_names: &[String],
-    maximum_chars: usize,
     file_fingerprints: &[(u64, u128)],
 ) -> String {
     let mut digest = Sha256::new();
     digest.update(owner.as_bytes());
-    // The render budget affects which attachments are included and how much of
-    // each is extracted, so it is part of the cache key: a small-budget render
-    // must not be served to a later larger-budget request.
-    digest.update([0]);
-    digest.update(maximum_chars.to_le_bytes());
     for (index, attachment) in attachments.iter().enumerate() {
         digest.update([0]);
         if let Some(resolved_path) = resolved_paths.get(index) {
@@ -3335,6 +3378,197 @@ pub(super) fn attachment_signature(
     hex::encode(digest.finalize())
 }
 
+fn format_omitted_attachments_context(display_names: &[String], maximum_chars: usize) -> String {
+    let header_chars = ATTACHMENT_CONTEXT_HEADER.chars().count();
+    let budget_with_header = maximum_chars.saturating_sub(header_chars);
+    let note_with_header = format_omitted_attachments_note(display_names, budget_with_header);
+    if !note_with_header.is_empty() {
+        format!("{ATTACHMENT_CONTEXT_HEADER}{note_with_header}")
+    } else {
+        format_omitted_attachments_note(display_names, maximum_chars)
+    }
+}
+
+fn omission_reserve_for_trailing(trailing_names: &[String], available: usize) -> usize {
+    if trailing_names.is_empty() {
+        return 0;
+    }
+    let sep_chars = ATTACHMENT_BLOCK_SEPARATOR.chars().count();
+    let ideal_note = format_omitted_attachments_note(trailing_names, usize::MAX);
+    let ideal_reserve = sep_chars.saturating_add(ideal_note.chars().count());
+    if available.saturating_sub(ideal_reserve) >= MIN_ATTACHMENT_RENDER_CHARS {
+        return ideal_reserve;
+    }
+    let min_compact_note = format!(
+        "<omitted_attachments count=\"{}\">+{} more</omitted_attachments>",
+        trailing_names.len(),
+        trailing_names.len()
+    );
+    let min_reserve = sep_chars.saturating_add(min_compact_note.chars().count());
+    if available.saturating_sub(min_reserve) >= MIN_ATTACHMENT_RENDER_CHARS {
+        available.saturating_sub(MIN_ATTACHMENT_RENDER_CHARS)
+    } else {
+        ideal_reserve
+    }
+}
+
+fn slice_escaped_xml_prefix(escaped_body: &str, max_chars: usize) -> &str {
+    let slice = slice_prefix_chars(escaped_body, max_chars);
+    if let Some(last_amp) = slice.rfind('&') {
+        if !slice[last_amp..].contains(';') {
+            return &slice[..last_amp];
+        }
+    }
+    slice
+}
+
+fn extract_cached_attachment_blocks(cached_text: &str) -> Vec<&str> {
+    let Some(mut rest) = cached_text.strip_prefix(ATTACHMENT_CONTEXT_HEADER) else {
+        return Vec::new();
+    };
+    let mut blocks = Vec::new();
+    let close_tag = "</attachment>";
+    while let Some(start) = rest.find("<attachment ") {
+        let after_start = &rest[start..];
+        let Some(end) = after_start.find(close_tag) else {
+            break;
+        };
+        let block_end = end + close_tag.len();
+        blocks.push(&after_start[..block_end]);
+        rest = &after_start[block_end..];
+    }
+    blocks
+}
+
+fn trim_attachment_block_to_budget(block: &str, render_budget: usize) -> Option<String> {
+    if block.chars().count() <= render_budget {
+        return Some(block.to_owned());
+    }
+    if render_budget < MIN_ATTACHMENT_RENDER_CHARS {
+        return None;
+    }
+    let open_end = block.find(">\n")?;
+    let close = "\n</attachment>";
+    if !block.ends_with(close) || open_end + 2 > block.len() - close.len() {
+        return None;
+    }
+    let open_tag_prefix = &block[..open_end];
+    let body = &block[open_end + 2..block.len() - close.len()];
+    let truncated_open = if open_tag_prefix.contains(" status=\"truncated\"") {
+        format!("{open_tag_prefix}>\n")
+    } else {
+        format!("{open_tag_prefix} status=\"truncated\">\n")
+    };
+    let wrapper_chars = truncated_open.chars().count() + close.chars().count();
+    if render_budget < wrapper_chars {
+        return None;
+    }
+    let max_body_chars = MAX_ATTACHMENT_CHARS_PER_FILE.min(render_budget - wrapper_chars);
+    let trimmed_body = slice_escaped_xml_prefix(body, max_body_chars);
+    Some(format!("{truncated_open}{trimmed_body}{close}"))
+}
+
+fn trim_cached_attachment_context(
+    cached_text: &str,
+    display_names: &[String],
+    maximum_chars: usize,
+) -> String {
+    if cached_text.chars().count() <= maximum_chars {
+        return cached_text.to_owned();
+    }
+    let blocks = extract_cached_attachment_blocks(cached_text);
+    if blocks.is_empty() {
+        let context = format_omitted_attachments_context(display_names, maximum_chars);
+        debug_assert!(context.chars().count() <= maximum_chars);
+        return context;
+    }
+
+    let header_chars = ATTACHMENT_CONTEXT_HEADER.chars().count();
+    let sep_chars = ATTACHMENT_BLOCK_SEPARATOR.chars().count();
+    let mut rendered = Vec::new();
+    let mut used = header_chars;
+    let mut omitted_start: Option<usize> = None;
+
+    for (index, block) in blocks.iter().enumerate() {
+        let sep_for_this = if rendered.is_empty() { 0 } else { sep_chars };
+        let available = maximum_chars.saturating_sub(used.saturating_add(sep_for_this));
+        let trailing_names = display_names.get(index + 1..).unwrap_or(&[]);
+        let omission_reserve = omission_reserve_for_trailing(trailing_names, available);
+        let render_budget = available.saturating_sub(omission_reserve);
+        if render_budget < MIN_ATTACHMENT_RENDER_CHARS {
+            omitted_start = Some(index);
+            break;
+        }
+        let Some(value) = trim_attachment_block_to_budget(block, render_budget) else {
+            omitted_start = Some(index);
+            break;
+        };
+        let value_chars = value.chars().count();
+        if value_chars > render_budget {
+            omitted_start = Some(index);
+            break;
+        }
+        used = used
+            .saturating_add(sep_for_this)
+            .saturating_add(value_chars);
+        rendered.push(value);
+    }
+
+    if omitted_start.is_none() && rendered.len() < display_names.len() {
+        omitted_start = Some(rendered.len());
+    }
+
+    let context = match omitted_start {
+        None => {
+            if rendered.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "{ATTACHMENT_CONTEXT_HEADER}{}",
+                    rendered.join(ATTACHMENT_BLOCK_SEPARATOR)
+                )
+            }
+        }
+        Some(start) => {
+            let omitted_names = display_names.get(start..).unwrap_or(&[]);
+            if rendered.is_empty() {
+                format_omitted_attachments_context(omitted_names, maximum_chars)
+            } else {
+                let remaining_for_note =
+                    maximum_chars.saturating_sub(used.saturating_add(sep_chars));
+                let note = format_omitted_attachments_note(omitted_names, remaining_for_note);
+                if !note.is_empty() {
+                    rendered.push(note);
+                }
+                format!(
+                    "{ATTACHMENT_CONTEXT_HEADER}{}",
+                    rendered.join(ATTACHMENT_BLOCK_SEPARATOR)
+                )
+            }
+        }
+    };
+    debug_assert!(context.chars().count() <= maximum_chars);
+    context
+}
+
+fn resolve_cached_attachment(
+    entry: &CachedAttachment,
+    display_names: &[String],
+    maximum_chars: usize,
+) -> Option<String> {
+    if entry.was_truncated && maximum_chars > entry.rendered_budget {
+        return None;
+    }
+    if entry.text.chars().count() <= maximum_chars {
+        return Some(entry.text.clone());
+    }
+    Some(trim_cached_attachment_context(
+        &entry.text,
+        display_names,
+        maximum_chars,
+    ))
+}
+
 struct AttachmentInFlightGuard<'a> {
     runtime: &'a AgentRuntime,
     key: AttachmentInFlightKey,
@@ -3352,7 +3586,7 @@ impl AttachmentInFlightGuard<'_> {
         }
     }
 
-    fn complete(mut self, result: AppResult<String>) {
+    fn complete(mut self, result: AppResult<AttachmentInFlightPayload>) {
         self.completed = true;
         self.remove_entry();
         let _ = self.tx.send(Some(result));
@@ -3455,14 +3689,15 @@ impl AgentRuntime {
             ));
         }
 
-        // The effective render budget and file size/mtime are part of the cache
-        // key so a small-budget or pre-edit render cannot be served later.
+        // Cache key is content-based (owner, resolved paths, display names,
+        // source, and file size/mtime fingerprints) and decoupled from dynamic
+        // remaining `maximum_chars`; budget compatibility is evaluated via
+        // `CachedAttachment::{rendered_budget, was_truncated}`.
         let signature = attachment_signature(
             owner,
             attachments,
             &resolved_paths,
             &display_names,
-            maximum_chars,
             &file_fingerprints,
         );
         let session_key = (owner.to_owned(), conversation_id.to_owned());
@@ -3481,9 +3716,13 @@ impl AgentRuntime {
                 if let Some(session) = cache.get_mut(&session_key) {
                     session.touched_at = unix_millis();
                     if let Some(entry) = session.messages.get_mut(&signature) {
-                        session.next_used_seq = session.next_used_seq.wrapping_add(1);
-                        entry.used_seq = session.next_used_seq;
-                        return Ok(entry.text.clone());
+                        if let Some(resolved) =
+                            resolve_cached_attachment(entry, &display_names, maximum_chars)
+                        {
+                            session.next_used_seq = session.next_used_seq.wrapping_add(1);
+                            entry.used_seq = session.next_used_seq;
+                            return Ok(resolved);
+                        }
                     }
                 }
             }
@@ -3502,9 +3741,13 @@ impl AgentRuntime {
                     if let Some(session) = cache.get_mut(&session_key) {
                         session.touched_at = unix_millis();
                         if let Some(entry) = session.messages.get_mut(&signature) {
-                            session.next_used_seq = session.next_used_seq.wrapping_add(1);
-                            entry.used_seq = session.next_used_seq;
-                            return Ok(entry.text.clone());
+                            if let Some(resolved) =
+                                resolve_cached_attachment(entry, &display_names, maximum_chars)
+                            {
+                                session.next_used_seq = session.next_used_seq.wrapping_add(1);
+                                entry.used_seq = session.next_used_seq;
+                                return Ok(resolved);
+                            }
                         }
                     }
                     drop(cache);
@@ -3532,11 +3775,26 @@ impl AgentRuntime {
                         Err(_) => None,
                     },
                 };
-                if let Some(result) = waited {
-                    return result;
-                }
-                if let Some(result) = rx.borrow().as_ref().cloned() {
-                    return result;
+                let outcome = waited.or_else(|| rx.borrow().as_ref().cloned());
+                if let Some(result) = outcome {
+                    match result {
+                        Ok((text, rendered_budget, was_truncated)) => {
+                            if was_truncated && maximum_chars > rendered_budget {
+                                // Leader rendered under a smaller budget that truncated
+                                // content; retry to extract with our larger budget.
+                                continue;
+                            }
+                            if text.chars().count() <= maximum_chars {
+                                return Ok(text);
+                            }
+                            return Ok(trim_cached_attachment_context(
+                                &text,
+                                &display_names,
+                                maximum_chars,
+                            ));
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 // Leader was cancelled/dropped before publishing a result; retry.
                 continue;
@@ -3545,12 +3803,13 @@ impl AgentRuntime {
             let guard = leader_guard.expect("leader guard set when not a follower");
             before_read_hook();
 
-            let extraction: AppResult<(String, bool)> = async {
+            let extraction: AppResult<(String, bool, bool)> = async {
                 let header_chars = ATTACHMENT_CONTEXT_HEADER.chars().count();
                 let sep_chars = ATTACHMENT_BLOCK_SEPARATOR.chars().count();
                 let mut rendered = Vec::new();
                 let mut used = header_chars;
                 let mut omitted_start: Option<usize> = None;
+                let mut any_budget_truncated = false;
 
                 for (index, (attachment, path)) in
                     attachments.iter().zip(&resolved_paths).enumerate()
@@ -3561,42 +3820,26 @@ impl AgentRuntime {
                     let sep_for_this = if rendered.is_empty() { 0 } else { sep_chars };
                     let available = maximum_chars.saturating_sub(used.saturating_add(sep_for_this));
                     let trailing_names = &display_names[index + 1..];
-                    let omission_reserve = if trailing_names.is_empty() {
-                        0
-                    } else {
-                        let ideal_note =
-                            format_omitted_attachments_note(trailing_names, usize::MAX);
-                        let ideal_reserve = sep_chars.saturating_add(ideal_note.chars().count());
-                        if available.saturating_sub(ideal_reserve) >= MIN_ATTACHMENT_RENDER_CHARS {
-                            ideal_reserve
-                        } else {
-                            let min_compact_note = format!(
-                                "<omitted_attachments count=\"{}\">+{} more</omitted_attachments>",
-                                trailing_names.len(),
-                                trailing_names.len()
-                            );
-                            let min_reserve =
-                                sep_chars.saturating_add(min_compact_note.chars().count());
-                            if available.saturating_sub(min_reserve) >= MIN_ATTACHMENT_RENDER_CHARS
-                            {
-                                available.saturating_sub(MIN_ATTACHMENT_RENDER_CHARS)
-                            } else {
-                                ideal_reserve
-                            }
-                        }
-                    };
+                    let omission_reserve = omission_reserve_for_trailing(trailing_names, available);
                     let render_budget = available.saturating_sub(omission_reserve);
                     if render_budget < MIN_ATTACHMENT_RENDER_CHARS {
                         omitted_start = Some(index);
                         break;
                     }
-                    let value =
-                        render_attachment_at_path(path, attachment, render_budget, cancellation)
-                            .await?;
+                    let (value, budget_truncated) = render_attachment_at_path_with_status(
+                        path,
+                        attachment,
+                        render_budget,
+                        cancellation,
+                    )
+                    .await?;
                     let value_chars = value.chars().count();
                     if value_chars > render_budget {
                         omitted_start = Some(index);
                         break;
+                    }
+                    if budget_truncated {
+                        any_budget_truncated = true;
                     }
                     used = used
                         .saturating_add(sep_for_this)
@@ -3604,6 +3847,7 @@ impl AgentRuntime {
                     rendered.push(value);
                 }
 
+                let was_truncated = omitted_start.is_some() || any_budget_truncated;
                 let context = match omitted_start {
                     None => {
                         if rendered.is_empty() {
@@ -3618,14 +3862,7 @@ impl AgentRuntime {
                     Some(start) => {
                         let omitted_names = &display_names[start..];
                         if rendered.is_empty() {
-                            let budget_with_header = maximum_chars.saturating_sub(header_chars);
-                            let note_with_header =
-                                format_omitted_attachments_note(omitted_names, budget_with_header);
-                            if !note_with_header.is_empty() {
-                                format!("{ATTACHMENT_CONTEXT_HEADER}{note_with_header}")
-                            } else {
-                                format_omitted_attachments_note(omitted_names, maximum_chars)
-                            }
+                            format_omitted_attachments_context(omitted_names, maximum_chars)
                         } else {
                             let remaining_for_note =
                                 maximum_chars.saturating_sub(used.saturating_add(sep_chars));
@@ -3661,12 +3898,12 @@ impl AgentRuntime {
                     }
                 }
 
-                Ok((context, fingerprints_stable))
+                Ok((context, was_truncated, fingerprints_stable))
             }
             .await;
 
             match extraction {
-                Ok((context, fingerprints_stable)) => {
+                Ok((context, was_truncated, fingerprints_stable)) => {
                     // Cache only while this single window/conversation session stays within its
                     // per-session entry count and byte budgets, and only when fingerprints stayed
                     // stable.
@@ -3693,21 +3930,38 @@ impl AgentRuntime {
                         }
                         let session = cache.entry(session_key.clone()).or_default();
                         session.touched_at = unix_millis();
-                        if let Some(previous) = session.messages.remove(&signature) {
-                            session.session_bytes = session
-                                .session_bytes
-                                .saturating_sub(previous.text.len() + signature.len());
+                        let should_keep_existing =
+                            session.messages.get(&signature).is_some_and(|existing| {
+                                (!existing.was_truncated && was_truncated)
+                                    || (existing.was_truncated
+                                        && was_truncated
+                                        && existing.rendered_budget >= maximum_chars)
+                            });
+                        if should_keep_existing {
+                            if let Some(existing) = session.messages.get_mut(&signature) {
+                                session.next_used_seq = session.next_used_seq.wrapping_add(1);
+                                existing.used_seq = session.next_used_seq;
+                            }
+                        } else {
+                            if let Some(previous) = session.messages.remove(&signature) {
+                                session.session_bytes = session
+                                    .session_bytes
+                                    .saturating_sub(previous.text.len() + signature.len());
+                            }
+                            let used_seq = session.next_seq();
+                            session.session_bytes =
+                                session.session_bytes.saturating_add(entry_bytes);
+                            session.messages.insert(
+                                signature.clone(),
+                                CachedAttachment {
+                                    text: context.clone(),
+                                    rendered_budget: maximum_chars,
+                                    was_truncated,
+                                    used_seq,
+                                    path_keys,
+                                },
+                            );
                         }
-                        let used_seq = session.next_seq();
-                        session.session_bytes = session.session_bytes.saturating_add(entry_bytes);
-                        session.messages.insert(
-                            signature.clone(),
-                            CachedAttachment {
-                                text: context.clone(),
-                                used_seq,
-                                path_keys,
-                            },
-                        );
                         while session.messages.len() > MAX_ATTACHMENT_CACHE_ENTRIES_PER_SESSION
                             || session.session_bytes > MAX_ATTACHMENT_CACHE_SESSION_BYTES
                         {
@@ -3727,7 +3981,7 @@ impl AgentRuntime {
                             }
                         }
                     }
-                    guard.complete(Ok(context.clone()));
+                    guard.complete(Ok((context.clone(), maximum_chars, was_truncated)));
                     return Ok(context);
                 }
                 Err(error) => {
@@ -4483,7 +4737,7 @@ mod tests {
             "cross-window grant must still be rejected before cache lookup"
         );
 
-        // Changing maximum_chars must miss and re-parse.
+        // Shrinking maximum_chars while the untruncated cached text still fits must hit cache.
         let count_4 = Arc::clone(&parse_count);
         let budget_context = runtime
             .attachment_context_inner(
@@ -4499,11 +4753,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(budget_context.contains("quarterly metrics"));
+        assert_eq!(budget_context, first_context);
         assert_eq!(
             parse_count.load(Ordering::SeqCst),
-            2,
-            "changing maximum_chars must miss cache"
+            1,
+            "untruncated cached entry must hit when maximum_chars still fits content"
         );
 
         // Modifying file size/mtime must miss and return fresh content.
@@ -4526,9 +4780,336 @@ mod tests {
         assert!(updated_context.contains("updated quarterly metrics with more detail"));
         assert_eq!(
             parse_count.load(Ordering::SeqCst),
-            3,
+            2,
             "modifying file size/mtime must miss cache"
         );
+    }
+
+    #[tokio::test]
+    async fn attachment_cache_trims_in_memory_on_shrink_and_reparses_truncated_on_expand() {
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "main";
+        let body = format!("alpha & beta <gamma> {}", "Z".repeat(2000));
+        let (_, attachment) = test_attachment(&files, owner, temp.path(), "large.txt", &body);
+        let message = ChatMessage {
+            role: ChatRole::User,
+            content: "analyze".to_owned(),
+            attachments: Some(vec![attachment]),
+        };
+        let runtime = AgentRuntime::default();
+        let cancellation = CancellationToken::new();
+        let parse_count = Arc::new(AtomicUsize::new(0));
+
+        // 1) Initial request with small budget (300 chars) truncates content -> was_truncated = true.
+        let c1 = Arc::clone(&parse_count);
+        let small = runtime
+            .attachment_context_inner(
+                owner,
+                "conv-expand",
+                &message,
+                &files,
+                300,
+                &cancellation,
+                move || {
+                    c1.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(parse_count.load(Ordering::SeqCst), 1);
+        assert!(small.chars().count() <= 300);
+        assert!(small.contains("status=\"truncated\""));
+
+        // 2) Expanding budget to 4096 on a budget-truncated entry must miss and re-parse full text.
+        let c2 = Arc::clone(&parse_count);
+        let full = runtime
+            .attachment_context_inner(
+                owner,
+                "conv-expand",
+                &message,
+                &files,
+                4096,
+                &cancellation,
+                move || {
+                    c2.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(parse_count.load(Ordering::SeqCst), 2);
+        assert!(!full.contains("status=\"truncated\""));
+        assert!(full.contains("alpha &amp; beta &lt;gamma&gt;"));
+
+        // 3) Shrinking budget to 500 after full cache entry must trim in memory without re-parsing.
+        let c3 = Arc::clone(&parse_count);
+        let trimmed = runtime
+            .attachment_context_inner(
+                owner,
+                "conv-expand",
+                &message,
+                &files,
+                500,
+                &cancellation,
+                move || {
+                    c3.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            parse_count.load(Ordering::SeqCst),
+            2,
+            "shrinking budget must trim cached text in memory without re-reading disk"
+        );
+        assert!(trimmed.chars().count() <= 500);
+        assert!(trimmed.contains("status=\"truncated\""));
+        assert!(trimmed.ends_with("\n</attachment>"));
+
+        // 4) Shrinking below MIN_ATTACHMENT_RENDER_CHARS falls back to balanced <omitted_attachments>.
+        for tiny_budget in [120, 80, 35, 22, 10] {
+            let c_tiny = Arc::clone(&parse_count);
+            let omitted = runtime
+                .attachment_context_inner(
+                    owner,
+                    "conv-expand",
+                    &message,
+                    &files,
+                    tiny_budget,
+                    &cancellation,
+                    move || {
+                        c_tiny.fetch_add(1, Ordering::SeqCst);
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(
+                omitted.chars().count() <= tiny_budget,
+                "tiny budget {tiny_budget} exceeded: {}",
+                omitted.chars().count()
+            );
+            assert_eq!(
+                parse_count.load(Ordering::SeqCst),
+                2,
+                "tiny budget {tiny_budget} must not re-parse"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn multiturn_24kib_attachments_hit_cache_3_of_3_across_5_rounds() {
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "main";
+        let (_, att1) = test_attachment(
+            &files,
+            owner,
+            temp.path(),
+            "turn1.txt",
+            &"A".repeat(MAX_ATTACHMENT_CHARS_PER_FILE),
+        );
+        let (_, att2) = test_attachment(
+            &files,
+            owner,
+            temp.path(),
+            "turn2.txt",
+            &"B".repeat(MAX_ATTACHMENT_CHARS_PER_FILE),
+        );
+        let (_, att3) = test_attachment(
+            &files,
+            owner,
+            temp.path(),
+            "turn3.txt",
+            &"C".repeat(MAX_ATTACHMENT_CHARS_PER_FILE),
+        );
+
+        let msg1 = ChatMessage {
+            role: ChatRole::User,
+            content: "Turn 1".to_owned(),
+            attachments: Some(vec![att1]),
+        };
+        let msg2 = ChatMessage {
+            role: ChatRole::User,
+            content: "Turn 2".to_owned(),
+            attachments: Some(vec![att2]),
+        };
+        let msg3 = ChatMessage {
+            role: ChatRole::User,
+            content: "Turn 3".to_owned(),
+            attachments: Some(vec![att3]),
+        };
+        let cancellation = CancellationToken::new();
+
+        async fn run_turn(
+            runtime: &AgentRuntime,
+            files: &FileServices,
+            owner: &str,
+            conv_id: &str,
+            msgs: &[&ChatMessage],
+            parse_count: &Arc<AtomicUsize>,
+            cancellation: &CancellationToken,
+        ) -> Vec<String> {
+            let mut budget = MAX_ATTACHMENT_CONTEXT_CHARS;
+            let mut outputs = Vec::with_capacity(msgs.len());
+            for msg in msgs {
+                let pc = Arc::clone(parse_count);
+                let ctx = runtime
+                    .attachment_context_inner(
+                        owner,
+                        conv_id,
+                        msg,
+                        files,
+                        budget,
+                        cancellation,
+                        move || {
+                            pc.fetch_add(1, Ordering::SeqCst);
+                        },
+                    )
+                    .await
+                    .unwrap();
+                budget = budget.saturating_sub(ctx.chars().count());
+                outputs.push(ctx);
+            }
+            outputs
+        }
+
+        // 5 deterministic rounds simulating 3-turn 24 KiB conversation:
+        // - Turn 1 parses msg1 (1 parse)
+        // - Turn 2 reuses msg1 (hit 1/3) and parses msg2 (1 parse)
+        // - Turn 3 reuses msg1 (hit 2/3), reuses msg2 (hit 3/3), and parses msg3 (1 parse)
+        // Total parses per round = 3 (0 cache thrash), historical reuse hits = 3/3.
+        for round in 0..5 {
+            let runtime = AgentRuntime::default();
+            let conv_id = format!("conv-ab-hit-{round}");
+            let parse_count = Arc::new(AtomicUsize::new(0));
+
+            let out_t1 = run_turn(
+                &runtime,
+                &files,
+                owner,
+                &conv_id,
+                &[&msg1],
+                &parse_count,
+                &cancellation,
+            )
+            .await;
+            assert_eq!(parse_count.load(Ordering::SeqCst), 1);
+
+            let out_t2 = run_turn(
+                &runtime,
+                &files,
+                owner,
+                &conv_id,
+                &[&msg1, &msg2],
+                &parse_count,
+                &cancellation,
+            )
+            .await;
+            assert_eq!(
+                parse_count.load(Ordering::SeqCst),
+                2,
+                "round {round}: msg1 must hit cache on turn 2"
+            );
+            assert_eq!(
+                out_t2[0], out_t1[0],
+                "round {round}: turn 1 prefix changed on turn 2"
+            );
+
+            let out_t3 = run_turn(
+                &runtime,
+                &files,
+                owner,
+                &conv_id,
+                &[&msg1, &msg2, &msg3],
+                &parse_count,
+                &cancellation,
+            )
+            .await;
+            assert_eq!(
+                parse_count.load(Ordering::SeqCst),
+                3,
+                "round {round}: msg1 & msg2 must hit cache on turn 3"
+            );
+            assert_eq!(
+                out_t3[0], out_t1[0],
+                "round {round}: turn 1 prefix changed on turn 3"
+            );
+            assert_eq!(
+                out_t3[1], out_t2[1],
+                "round {round}: turn 2 prefix changed on turn 3"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_singleflight_respects_distinct_budgets() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = Arc::new(
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap(),
+        );
+        let owner = "main";
+        let (_, attachment) = test_attachment(
+            &files,
+            owner,
+            temp.path(),
+            "concurrent.txt",
+            &"Q".repeat(2000),
+        );
+        let runtime = Arc::new(AgentRuntime::default());
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let mut handles = Vec::new();
+        for budget in [300usize, 4096usize] {
+            let runtime = Arc::clone(&runtime);
+            let files = Arc::clone(&files);
+            let barrier = Arc::clone(&barrier);
+            let attachment = attachment.clone();
+            handles.push(tokio::spawn(async move {
+                let message = ChatMessage {
+                    role: ChatRole::User,
+                    content: format!("budget {budget}"),
+                    attachments: Some(vec![attachment]),
+                };
+                let cancellation = CancellationToken::new();
+                barrier.wait().await;
+                let ctx = runtime
+                    .attachment_context(
+                        owner,
+                        "conv-sf-budget",
+                        &message,
+                        &files,
+                        budget,
+                        &cancellation,
+                    )
+                    .await
+                    .unwrap();
+                (budget, ctx)
+            }));
+        }
+
+        for handle in handles {
+            let (budget, ctx) = handle.await.unwrap();
+            assert!(
+                ctx.chars().count() <= budget,
+                "singleflight returned {} chars for budget {budget}",
+                ctx.chars().count()
+            );
+            if budget == 4096 {
+                assert!(
+                    !ctx.contains("status=\"truncated\""),
+                    "larger-budget caller must receive untruncated content, got len {}",
+                    ctx.chars().count()
+                );
+            } else {
+                assert!(ctx.contains("status=\"truncated\""));
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
