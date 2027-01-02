@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict'
 import { JSDOM } from 'jsdom'
-import type {
-  PdfAnnotationRecord,
-  PdfMutationResult,
-  PdfOpenResult,
-  PdfPageImage,
-  PdfTextAnnotationRecord,
-  PdfTextLayer,
-  PdfTextParagraph,
-  PdfWorkerRequest,
+import {
+  PNG_SIGNATURE,
+  type PdfAnnotationRecord,
+  type PdfImageAnnotationRecord,
+  type PdfMutationResult,
+  type PdfOpenResult,
+  type PdfPageImage,
+  type PdfTextAnnotationRecord,
+  type PdfTextLayer,
+  type PdfTextParagraph,
+  type PdfWorkerRequest,
 } from '../src/lightweight-office/pdf/mupdf-protocol'
 
 const EXISTING_ANNOT_ID = '22222222-2222-4222-8222-222222222222'
+const EXISTING_IMAGE_ANNOT_ID = '33333333-3333-4333-8333-333333333333'
 const EXISTING_ANNOTATION: PdfTextAnnotationRecord = {
   id: EXISTING_ANNOT_ID,
   type: 'text',
@@ -23,6 +26,13 @@ const EXISTING_ANNOTATION: PdfTextAnnotationRecord = {
   underline: false,
   color: '#111111',
   align: 'left',
+}
+const EXISTING_IMAGE_ANNOTATION: PdfImageAnnotationRecord = {
+  id: EXISTING_IMAGE_ANNOT_ID,
+  type: 'image',
+  pageIndex: 0,
+  rect: { x: 0.6, y: 0.72, width: 0.25, height: 0.12 },
+  mimeType: 'image/png',
 }
 
 const SAMPLE_PARAGRAPH: PdfTextParagraph = {
@@ -98,6 +108,12 @@ class MockPdfWorker extends EventTarget {
             images: structuredClone(this.images),
           }
           break
+        case 'renderStampPreview':
+          result = {
+            annotationId: req.annotationId,
+            previewPng: Uint8Array.from(PNG_SIGNATURE).buffer,
+          }
+          break
         case 'loadOutline':
         case 'loadPageLinks':
           result = []
@@ -107,6 +123,12 @@ class MockPdfWorker extends EventTarget {
           const idx = current.findIndex((item) => item.id === req.annotation.id)
           if (idx >= 0) current[idx] = structuredClone(req.annotation)
           else current.push(structuredClone(req.annotation))
+          result = this.pushSnapshot(current)
+          break
+        }
+        case 'createMarkup': {
+          const current = structuredClone(this.history[this.historyIndex]!)
+          current.push(structuredClone(req.annotation))
           result = this.pushSnapshot(current)
           break
         }
@@ -353,6 +375,117 @@ async function run(): Promise<void> {
         await act(async () => { deleteBtn.click() })
         await flushUi(act, 8)
         assert.equal(worker.requests.slice(beforeDel).some((r) => r.type === 'deletePageImage'), true)
+      },
+    )
+
+    // Scenario 5: Review tools (highlight/underline/strikeout/note) must not let WAE text/image annotations intercept drag or edit
+    await mountScenario(
+      '/mock/review-over-wae.pdf',
+      {
+        annotations: [EXISTING_ANNOTATION, EXISTING_IMAGE_ANNOTATION],
+        textLayer: { lines: SAMPLE_PARAGRAPH.lines, paragraphs: [SAMPLE_PARAGRAPH], images: [] },
+      },
+      async ({ host, worker }) => {
+        const textBox = host.querySelector(`[data-annot-id="${EXISTING_ANNOT_ID}"]`) as HTMLElement
+        const imageBox = host.querySelector(`[data-annot-id="${EXISTING_IMAGE_ANNOT_ID}"]`) as HTMLElement
+        assert.ok(textBox, 'expected WAE text annotation element')
+        assert.ok(imageBox, 'expected WAE image annotation element')
+
+        // Default edit mode (select tool): both WAE annotations accept pointer events and allow drag/selection.
+        assert.equal(textBox.style.pointerEvents, 'auto')
+        assert.equal(imageBox.style.pointerEvents, 'auto')
+
+        // Markup tools (highlight / underline / strikeout):
+        // - WAE image annotation must have pointerEvents: none (never draggable)
+        // - WAE text annotation must keep pointerEvents: auto and cursor: text,
+        //   must NOT preventDefault on pointerdown (allows native text selection),
+        //   must NOT drag/select, and must NOT enter contentEditable on dblclick.
+        for (const toolTestId of ['pdf-tool-highlight', 'pdf-tool-underline', 'pdf-tool-strikeout'] as const) {
+          const toolBtn = host.querySelector(`[data-testid="${toolTestId}"]`) as HTMLButtonElement
+          assert.ok(toolBtn, `expected toolbar button ${toolTestId}`)
+          await act(async () => { toolBtn.click() })
+          await flushUi(act, 4)
+
+          assert.equal(imageBox.style.pointerEvents, 'none', `${toolTestId}: WAE image must be pointer-events: none`)
+          assert.equal(textBox.style.pointerEvents, 'auto', `${toolTestId}: WAE text must keep pointer-events: auto for text selection`)
+          assert.equal(textBox.style.cursor, 'text', `${toolTestId}: WAE text must show text cursor`)
+          assert.equal(textBox.className.includes('cursor-move'), false, `${toolTestId}: WAE text must not show move cursor`)
+
+          const beforeMarkupPointer = worker.requests.length
+          const textDown = new dom.window.MouseEvent('pointerdown', {
+            bubbles: true, cancelable: true, button: 0, clientX: 120, clientY: 630,
+          })
+          await act(async () => {
+            textBox.dispatchEvent(textDown)
+            dom.window.dispatchEvent(new dom.window.MouseEvent('pointermove', { bubbles: true, clientX: 180, clientY: 630 }))
+            dom.window.dispatchEvent(new dom.window.MouseEvent('pointerup', { bubbles: true, clientX: 180, clientY: 630 }))
+          })
+          await flushUi(act, 4)
+          assert.equal(textDown.defaultPrevented, false, `${toolTestId}: pointerdown on WAE text must not call preventDefault`)
+          assert.equal(textBox.className.includes('ring-2'), false, `${toolTestId}: WAE text must not be selected by drag handler`)
+          assert.equal(worker.requests.slice(beforeMarkupPointer).some((r) => r.type === 'upsertText'), false)
+
+          await act(async () => {
+            textBox.dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true, cancelable: true }))
+          })
+          await flushUi(act, 4)
+          const editableText = textBox.querySelector('.pdf-annot-text') as HTMLElement | null
+          assert.equal(editableText?.isContentEditable ?? false, false, `${toolTestId}: dblclick must not enter WAE text edit mode`)
+
+          const imgDown = new dom.window.MouseEvent('pointerdown', {
+            bubbles: true, cancelable: true, button: 0, clientX: 390, clientY: 630,
+          })
+          await act(async () => {
+            imageBox.dispatchEvent(imgDown)
+            dom.window.dispatchEvent(new dom.window.MouseEvent('pointermove', { bubbles: true, clientX: 430, clientY: 650 }))
+            dom.window.dispatchEvent(new dom.window.MouseEvent('pointerup', { bubbles: true, clientX: 430, clientY: 650 }))
+          })
+          await flushUi(act, 4)
+          assert.equal(imgDown.defaultPrevented, false, `${toolTestId}: pointerdown on WAE image must not call preventDefault`)
+          assert.equal(imageBox.className.includes('ring-2'), false, `${toolTestId}: WAE image must not be selected`)
+        }
+
+        // Note tool: both WAE text and image annotations must have pointerEvents: none,
+        // and clicking over either must place a sticky note without selecting/dragging the WAE annotation.
+        const noteToolBtn = host.querySelector('[data-testid="pdf-tool-note"]') as HTMLButtonElement
+        assert.ok(noteToolBtn, 'expected toolbar button pdf-tool-note')
+        await act(async () => { noteToolBtn.click() })
+        await flushUi(act, 4)
+
+        assert.equal(textBox.style.pointerEvents, 'none', 'note tool: WAE text must be pointer-events: none')
+        assert.equal(imageBox.style.pointerEvents, 'none', 'note tool: WAE image must be pointer-events: none')
+
+        for (const [label, targetBox, x, y] of [
+          ['text', textBox, 120, 630],
+          ['image', imageBox, 390, 630],
+        ] as const) {
+          const beforeNote = worker.requests.length
+          await act(async () => {
+            targetBox.dispatchEvent(new dom.window.MouseEvent('pointerdown', {
+              bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y,
+            }))
+          })
+          await flushUi(act, 6)
+          const noteReq = worker.requests.slice(beforeNote).find(
+            (r) => r.type === 'createMarkup' && r.annotation.type === 'note',
+          )
+          assert.ok(noteReq, `note tool: clicking over WAE ${label} annotation must create a note`)
+          assert.equal(targetBox.className.includes('ring-2'), false, `note tool: WAE ${label} annotation must not be selected`)
+        }
+
+        // Toggling note tool off restores WAE text & image annotation pointer events and drag/selection.
+        await act(async () => { noteToolBtn.click() })
+        await flushUi(act, 4)
+        assert.equal(textBox.style.pointerEvents, 'auto', 'select tool: WAE text pointer-events restored')
+        assert.equal(imageBox.style.pointerEvents, 'auto', 'select tool: WAE image pointer-events restored')
+        await act(async () => {
+          textBox.dispatchEvent(new dom.window.MouseEvent('pointerdown', {
+            bubbles: true, cancelable: true, button: 0, clientX: 120, clientY: 630,
+          }))
+          dom.window.dispatchEvent(new dom.window.MouseEvent('pointerup', { bubbles: true }))
+        })
+        await flushUi(act, 4)
+        assert.equal(textBox.className.includes('ring-2'), true, 'select tool: clicking WAE text selects it again')
       },
     )
     console.log('PDF text tool layer passthrough regression tests passed')

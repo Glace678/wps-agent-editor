@@ -4310,7 +4310,8 @@ export function PdfViewer({
                         onPointerDown={(event) => {
                           if (!editMode) return
                           const target = event.target as HTMLElement
-                          if (target.closest('[data-annot-id]')) return
+                          const annotTarget = target.closest('[data-annot-id]')
+                          if (annotTarget && (currentTool !== 'note' || annotTarget.hasAttribute('data-review-annot-type'))) return
                           if (currentTool !== 'text' && target.closest('[data-pdf-page-image], [data-pdf-page-image-actions]')) return
                           if (isMarkupTool(currentTool)) return
                           if (currentTool === 'note') {
@@ -4425,6 +4426,14 @@ export function PdfViewer({
                             const fontScale = canonicalWidth / page.width
                             const bodyDraft = bodyDraftsRef.current.get(annotation.id)
                             const isBodyDraft = Boolean(bodyDraft)
+                            const isMarkupActive = editMode && isMarkupTool(currentTool)
+                            const isNoteActive = editMode && currentTool === 'note'
+                            const allowWaePointer = isNoteActive
+                              ? false
+                              : isMarkupActive
+                                ? annotation.type === 'text'
+                                : editMode || annotation.type === 'text'
+                            const useTextCursor = annotation.type === 'text' && (!editMode || isMarkupActive)
                             return (
                               <div
                                 key={annotation.id}
@@ -4434,10 +4443,10 @@ export function PdfViewer({
                                   'absolute',
                                   isBodyDraft
                                     ? 'z-10 cursor-text'
-                                    : editMode
-                                      ? 'cursor-move'
-                                      : annotation.type === 'text'
-                                        ? 'cursor-text'
+                                    : useTextCursor
+                                      ? 'cursor-text'
+                                      : editMode && !isReviewToolActive
+                                        ? 'cursor-move'
                                         : undefined,
                                   selected && 'ring-2 ring-[#0f6cbd] ring-offset-1 dark:ring-[#60a5fa]',
                                 )}
@@ -4446,15 +4455,15 @@ export function PdfViewer({
                                   top: `${annotation.rect.y * 100}%`,
                                   width: `${annotation.rect.width * 100}%`,
                                   height: `${annotation.rect.height * 100}%`,
-                                  pointerEvents: editMode || annotation.type === 'text' ? 'auto' : 'none',
-                                  cursor: !editMode && annotation.type === 'text' ? 'text' : undefined,
+                                  pointerEvents: allowWaePointer ? 'auto' : 'none',
+                                  cursor: useTextCursor ? 'text' : undefined,
                                 }}
                                 onPointerDown={(event) => {
-                                  if (!editMode) return
+                                  if (!editMode || isReviewToolActive) return
                                   startAnnotationDrag(event, annotation)
                                 }}
                                 onDoubleClick={() => {
-                                  if (!editMode || annotation.type !== 'text') return
+                                  if (!editMode || isReviewToolActive || annotation.type !== 'text') return
                                   enterTextAnnotationEdit(annotation.id, true)
                                 }}
                               >
@@ -4479,7 +4488,7 @@ export function PdfViewer({
                                   <div className="h-full w-full bg-muted/40" />
                                 )}
 
-                                {selected && !isBodyDraft && (
+                                {selected && !isBodyDraft && !isReviewToolActive && (
                                   <>
                                     {annotation.type === 'image' && (
                                       <button
