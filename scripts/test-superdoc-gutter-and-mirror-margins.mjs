@@ -113,9 +113,38 @@ for (const chunkName of converterChunks) {
   ])
   assert.equal(withoutGutter.gutterPx, undefined, `${chunkName}: omitted w:gutter -> undefined`)
 
-  // Verify section range builders preserve gutter
+  // Verify section range builders preserve gutter and rtlGutter
   assert.match(source, /sectionData\.gutterPx != null \? \{ gutter: sectionData\.gutterPx \}/, `${chunkName}: buildSectionRangesFromParagraphs must pass gutter`)
   assert.match(source, /bodySectionData\.gutterPx != null \? \{ gutter: bodySectionData\.gutterPx \}/, `${chunkName}: createFinalSectionFromBodySectPr must pass gutter`)
+  assert.match(source, /rtlGutter: sectionDirection\.rtlGutter/, `${chunkName}: extractSectionData must preserve rtlGutter`)
+  assert.match(source, /rtlGutter: sectionData\.rtlGutter/, `${chunkName}: buildSectionRangesFromParagraphs must preserve rtlGutter`)
+  assert.match(source, /rtlGutter: bodySectionData\.rtlGutter/, `${chunkName}: createFinalSectionFromBodySectPr must preserve rtlGutter`)
+  assert.match(source, /\.\.\.section\.rtlGutter && \{ rtlGutter: true \}/, `${chunkName}: createSectionBreakBlock and publishSectionMetadata must propagate rtlGutter`)
+
+  // Verify resolveSectionDirection + createSectionBreakBlock handle w:rtlGutter toggle values
+  const directionSrc = extractBetween(
+    source,
+    'var DEFAULT_PAGE_DIRECTION =',
+    'const TWIPS_PER_INCH$1 =',
+    `${chunkName} resolveSectionDirection`,
+  )
+  const createBreakSrc = extractBetween(
+    source,
+    'function createSectionBreakBlock(',
+    'function createBoundarySectionBreakBlock(',
+    `${chunkName} createSectionBreakBlock`,
+  )
+  const { resolveSectionDirection, createSectionBreakBlock } = new Function(
+    `${directionSrc}\n${createBreakSrc}\nreturn { resolveSectionDirection, createSectionBreakBlock };`,
+  )()
+  assert.equal(resolveSectionDirection({ elements: [{ name: 'w:rtlGutter' }] }).rtlGutter, true, `${chunkName}: bare <w:rtlGutter/> -> true`)
+  assert.equal(resolveSectionDirection({ elements: [{ name: 'w:rtlGutter', attributes: { 'w:val': '1' } }] }).rtlGutter, true, `${chunkName}: w:val="1" -> true`)
+  assert.equal(resolveSectionDirection({ elements: [{ name: 'w:rtlGutter', attributes: { 'w:val': '0' } }] }).rtlGutter, false, `${chunkName}: w:val="0" -> false`)
+  assert.equal(resolveSectionDirection({ elements: [{ name: 'w:rtlGutter', attributes: { 'w:val': 'false' } }] }).rtlGutter, false, `${chunkName}: w:val="false" -> false`)
+  const rtlBreakBlock = createSectionBreakBlock({ sectionIndex: 0, type: 'nextPage', margins: { left: 96, right: 96, gutter: 96 }, rtlGutter: true }, (p) => `${p}-1`, { isFirstSection: true })
+  assert.equal(rtlBreakBlock.rtlGutter, true, `${chunkName}: createSectionBreakBlock keeps rtlGutter: true`)
+  const ltrBreakBlock = createSectionBreakBlock({ sectionIndex: 1, type: 'nextPage', margins: { left: 96, right: 96, gutter: 96 }, rtlGutter: false }, (p) => `${p}-2`)
+  assert.equal(ltrBreakBlock.rtlGutter, undefined, `${chunkName}: createSectionBreakBlock omits rtlGutter when false`)
 }
 
 // 2. Layout chunks: resolveEffectivePageMargins, measurement constraints, header/footer & footnote width
@@ -178,6 +207,29 @@ for (const chunkName of layoutChunks) {
   assert.equal(mirrorTopEven.left, 48, `${chunkName}: mirror+top even swaps left/right`)
   assert.equal(mirrorTopEven.right, 96)
   assert.equal(mirrorTopEven.top, 192, `${chunkName}: mirror+top keeps gutter on top`)
+
+  // 2e-bis. RTL gutter (right gutter in non-mirror mode, odd=right / even=left in mirror mode, overridden by gutterAtTop)
+  const rtlGutterOdd = resolveEffectivePageMargins({ top: 96, right: 96, bottom: 96, left: 96, gutter: 96 }, 1, { rtlGutter: true }, a4)
+  const rtlGutterEven = resolveEffectivePageMargins({ top: 96, right: 96, bottom: 96, left: 96, gutter: 96 }, 2, { rtlGutter: true }, a4)
+  assert.equal(rtlGutterOdd.left, 96, `${chunkName}: rtlGutter non-mirror page 1 keeps left=96`)
+  assert.equal(rtlGutterOdd.right, 192, `${chunkName}: rtlGutter non-mirror page 1 adds gutter to right=192`)
+  assert.equal(rtlGutterEven.left, 96, `${chunkName}: rtlGutter non-mirror page 2 keeps left=96`)
+  assert.equal(rtlGutterEven.right, 192, `${chunkName}: rtlGutter non-mirror page 2 adds gutter to right=192`)
+
+  const rtlMirrorOdd = resolveEffectivePageMargins({ top: 96, right: 96, bottom: 96, left: 96, gutter: 96 }, 1, { rtlGutter: true, mirrorMargins: true }, a4)
+  const rtlMirrorEven = resolveEffectivePageMargins({ top: 96, right: 96, bottom: 96, left: 96, gutter: 96 }, 2, { rtlGutter: true, mirrorMargins: true }, a4)
+  const rtlMirrorPage3 = resolveEffectivePageMargins({ top: 96, right: 96, bottom: 96, left: 96, gutter: 96 }, 3, { rtlGutter: true, mirrorMargins: true }, a4)
+  assert.equal(rtlMirrorOdd.left, 96, `${chunkName}: rtlGutter+mirror odd page left=96`)
+  assert.equal(rtlMirrorOdd.right, 192, `${chunkName}: rtlGutter+mirror odd page right=192`)
+  assert.equal(rtlMirrorEven.left, 192, `${chunkName}: rtlGutter+mirror even page left=192`)
+  assert.equal(rtlMirrorEven.right, 96, `${chunkName}: rtlGutter+mirror even page right=96`)
+  assert.equal(rtlMirrorPage3.left, 96, `${chunkName}: rtlGutter+mirror page 3 left=96`)
+  assert.equal(rtlMirrorPage3.right, 192, `${chunkName}: rtlGutter+mirror page 3 right=192`)
+
+  const rtlTopGutter = resolveEffectivePageMargins({ top: 96, right: 96, bottom: 96, left: 96, gutter: 96 }, 1, { rtlGutter: true, gutterAtTop: true }, a4)
+  assert.equal(rtlTopGutter.top, 192, `${chunkName}: gutterAtTop takes precedence over rtlGutter`)
+  assert.equal(rtlTopGutter.left, 96, `${chunkName}: rtlGutter+gutterAtTop keeps left=96`)
+  assert.equal(rtlTopGutter.right, 96, `${chunkName}: rtlGutter+gutterAtTop keeps right=96`)
 
   // 2f. Defensive clamping for excessively wide gutter (non-positive content area guard)
   const clampedH = resolveEffectivePageMargins({ top: 96, right: 150, bottom: 96, left: 150, gutter: 300 }, 1, {}, { w: 400, h: 600 })
@@ -305,6 +357,8 @@ for (const chunkName of layoutChunks) {
   assert.match(source, /activeSectionBaseLeftMargin/, `${chunkName}: layoutDocument must track activeSectionBaseLeftMargin`)
   assert.match(source, /activeSectionBaseRightMargin/, `${chunkName}: layoutDocument must track activeSectionBaseRightMargin`)
   assert.match(source, /activeSectionGutter/, `${chunkName}: layoutDocument must track activeSectionGutter`)
+  assert.match(source, /activeSectionRtlGutter/, `${chunkName}: layoutDocument must track activeSectionRtlGutter`)
+  assert.match(source, /pendingSectionRtlGutter/, `${chunkName}: layoutDocument must track pendingSectionRtlGutter`)
   assert.match(source, /inchesToPx\(pageMargins\.gutter\)/, `${chunkName}: #computeDefaultLayoutDefaults must convert pageMargins.gutter`)
 }
 
