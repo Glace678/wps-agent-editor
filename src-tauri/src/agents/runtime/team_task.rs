@@ -115,30 +115,29 @@ pub async fn run_multi_agent_task(
     // discards finished contributions. Failures (including peers stopped by
     // user cancellation) are recorded and the synthesis runs on whatever
     // succeeded; the shared token is cancelled only by the user's stop action.
-    let (completed, failures) = collect_parallel_outcomes(&selected, outcomes);
+    let (completed, detailed_failures) = collect_parallel_outcomes_detailed(&selected, outcomes);
+    let failures: Vec<(String, String)> = detailed_failures
+        .iter()
+        .map(|failure| (failure.agent_id.clone(), failure.message.clone()))
+        .collect();
     let user_cancelled = cancellation.is_cancelled();
 
     if user_cancelled {
-        // Deliver the contributions that finished before the stop instead of
-        // dropping them; the missing peers are listed as failures.
-        let cancelled_event =
-            build_parallel_terminal_event(run_id, "run-cancelled", &completed, &failures)?;
-        runtime
-            .emit_terminal_event(window, instance_id, &cancelled_event)
-            .await?;
-        return Ok(completed);
+        return emit_parallel_cancelled_outcome(
+            runtime,
+            window.label(),
+            run_id,
+            instance_id,
+            completed,
+            &failures,
+        )
+        .await;
     }
 
     if completed.is_empty() {
-        // Every contributor failed: hand the first real failure back.
-        let (agent_id, message) = failures
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| (String::new(), "All Agent tasks failed".to_owned()));
-        return Err(AppError::new(
-            codes::AGENT_COLLABORATION_FAILED,
-            format!("Agent {agent_id} failed: {message}"),
-        ));
+        let finalized = finalize_all_parallel_peers_failed(run_id, &detailed_failures);
+        return emit_finalized_run_outcome(runtime, window.label(), run_id, instance_id, finalized)
+            .await;
     }
 
     let results = completed;
@@ -381,12 +380,21 @@ where
     outcomes
 }
 
-fn collect_parallel_outcomes(
+const MAX_PEER_FAILURE_SUMMARY_CHARS: usize = 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParallelPeerFailure {
+    agent_id: String,
+    code: String,
+    message: String,
+}
+
+fn collect_parallel_outcomes_detailed(
     selected: &[AgentConfig],
     outcomes: Vec<(usize, AppResult<AgentTaskResult>)>,
-) -> (Vec<AgentTaskResult>, Vec<(String, String)>) {
+) -> (Vec<AgentTaskResult>, Vec<ParallelPeerFailure>) {
     let mut results: Vec<Option<AgentTaskResult>> = vec![None; selected.len()];
-    let mut failures: Vec<(String, String)> = Vec::new();
+    let mut failures: Vec<Option<ParallelPeerFailure>> = vec![None; selected.len()];
     for (index, result) in outcomes {
         match result {
             Ok(result) => results[index] = Some(result),
@@ -398,12 +406,120 @@ fn collect_parallel_outcomes(
                         error.message
                     );
                 }
-                failures.push((agent_id, error.message));
+                failures[index] = Some(ParallelPeerFailure {
+                    agent_id,
+                    code: error.code,
+                    message: error.message,
+                });
             }
         }
     }
     let completed = results.into_iter().flatten().collect();
-    (completed, failures)
+    let ordered_failures = failures.into_iter().flatten().collect();
+    (completed, ordered_failures)
+}
+
+#[cfg(test)]
+fn collect_parallel_outcomes(
+    selected: &[AgentConfig],
+    outcomes: Vec<(usize, AppResult<AgentTaskResult>)>,
+) -> (Vec<AgentTaskResult>, Vec<(String, String)>) {
+    let (completed, failures) = collect_parallel_outcomes_detailed(selected, outcomes);
+    let pairs = failures
+        .into_iter()
+        .map(|failure| (failure.agent_id, failure.message))
+        .collect();
+    (completed, pairs)
+}
+
+async fn emit_parallel_cancelled_outcome(
+    runtime: &AgentRuntime,
+    window_label: &str,
+    run_id: &str,
+    instance_id: u64,
+    completed: Vec<AgentTaskResult>,
+    failures: &[(String, String)],
+) -> AppResult<Vec<AgentTaskResult>> {
+    // Deliver the contributions that finished before the stop instead of
+    // dropping them; the missing peers are listed as failures.
+    // Do NOT reuse `emit_finalized_run_outcome` here: it converts an emit
+    // failure into `Err(emit_error)`, which would discard `completed` when
+    // cancellation races with window disconnect or send timeout.
+    match build_parallel_terminal_event(run_id, "run-cancelled", &completed, failures) {
+        Ok(cancelled_event) => {
+            if let Err(emit_error) = runtime
+                .emit_terminal_event_for_window(window_label, instance_id, &cancelled_event)
+                .await
+            {
+                log::warn!(
+                    "Failed to emit run-cancelled event for run {run_id}: {}",
+                    emit_error.message
+                );
+            }
+        }
+        Err(build_error) => {
+            log::warn!(
+                "Failed to build run-cancelled event for run {run_id}: {}",
+                build_error.message
+            );
+        }
+    }
+    Ok(completed)
+}
+
+fn finalize_all_parallel_peers_failed(
+    run_id: &str,
+    failures: &[ParallelPeerFailure],
+) -> FinalizedRunOutcome {
+    let peer_failures_json: Vec<Value> = failures
+        .iter()
+        .map(|failure| {
+            let truncated = truncate_chars(&failure.message, MAX_PEER_FAILURE_SUMMARY_CHARS);
+            json!({
+                "agentId": failure.agent_id,
+                "code": failure.code,
+                "message": truncated,
+                "error": truncated,
+            })
+        })
+        .collect();
+    let summary = failures
+        .iter()
+        .map(|failure| {
+            let truncated = truncate_chars(&failure.message, MAX_PEER_FAILURE_SUMMARY_CHARS);
+            format!("{} [{}]: {}", failure.agent_id, failure.code, truncated)
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let error_message = if summary.is_empty() {
+        "All Agent tasks failed".to_owned()
+    } else {
+        format!("All Agent tasks failed: {summary}")
+    };
+    let details = json!({
+        "peerFailures": peer_failures_json,
+    });
+    let error = AppError::new(codes::AGENT_COLLABORATION_FAILED, error_message)
+        .with_details(details.clone());
+
+    let failure_pairs: Vec<(String, String)> = failures
+        .iter()
+        .map(|failure| (failure.agent_id.clone(), failure.message.clone()))
+        .collect();
+    let mut terminal_event = AgentCollaborationEvent::new(run_id, "error");
+    terminal_event.error = Some(error.message.clone());
+    terminal_event.result = Some(json!({
+        "code": error.code,
+        "details": details,
+    }));
+    if let Ok(content) = build_run_complete_content(&[], &[], &failure_pairs) {
+        terminal_event.content = Some(content);
+    }
+
+    FinalizedRunOutcome {
+        result: Err(error),
+        terminal_event,
+    }
 }
 
 fn parallel_handoff_targets<'a>(
@@ -1126,5 +1242,196 @@ mod tests {
         .unwrap();
         assert_eq!(complete.terminal_event.event_type, "run-complete");
         assert_eq!(complete.result.unwrap().len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn all_parallel_peers_failed_aggregates_peer_failures_in_selected_order() {
+        use tauri::ipc::InvokeResponseBody;
+
+        let runtime = AgentRuntime::default();
+        let delivered = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let delivered_clone = Arc::clone(&delivered);
+        let channel = Channel::new(move |body| {
+            let parsed = match body {
+                InvokeResponseBody::Json(json) => serde_json::from_str(&json).unwrap(),
+                InvokeResponseBody::Raw(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            };
+            delivered_clone.lock().push(parsed);
+            Ok(())
+        });
+
+        let run = runtime
+            .begin_run("run-all-peers-failed", "main", channel)
+            .unwrap();
+        let selected = vec![
+            test_agent("peer-alpha", "Peer Alpha"),
+            test_agent("peer-beta", "Peer Beta"),
+            test_agent("peer-gamma", "Peer Gamma"),
+        ];
+        let oversized_beta_message = format!("BETA_PREFIX_{}", "x".repeat(2048));
+        let oversized_beta_ref = oversized_beta_message.as_str();
+
+        let outcomes = execute_parallel_peers(
+            &runtime,
+            "main",
+            run.run_id(),
+            run.instance_id(),
+            "shared task",
+            &selected,
+            run.cancellation(),
+            MAX_PARALLEL_CONCURRENCY,
+            |agent, _prompt| async move {
+                match agent.id.as_str() {
+                    // Complete intentionally out of selected order: gamma -> alpha -> beta.
+                    "peer-gamma" => Err(AppError::new(
+                        codes::PROVIDER_TIMEOUT,
+                        "gamma request timed out",
+                    )),
+                    "peer-alpha" => {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        Err(AppError::new(codes::PROVIDER_ERROR, "alpha upstream 502"))
+                    }
+                    _ => {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        Err(AppError::new(
+                            codes::PROVIDER_HTTP_ERROR,
+                            oversized_beta_ref.to_owned(),
+                        ))
+                    }
+                }
+            },
+        )
+        .await;
+
+        let (completed, detailed_failures) =
+            collect_parallel_outcomes_detailed(&selected, outcomes);
+        assert!(completed.is_empty());
+        assert_eq!(detailed_failures.len(), 3);
+
+        let finalized = finalize_all_parallel_peers_failed(run.run_id(), &detailed_failures);
+        let err = emit_finalized_run_outcome(
+            &runtime,
+            "main",
+            run.run_id(),
+            run.instance_id(),
+            finalized,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            runtime.has_emitted_run_terminal_event(run.run_id(), run.instance_id()),
+            "all-peers-failed terminal error emission must record run_terminal_emitted"
+        );
+        // Simulate agents_run_task fallback handler: must NOT emit a second run-level error.
+        runtime
+            .emit_fallback_error_for_window("main", run.run_id(), run.instance_id(), &err)
+            .await;
+
+        run.finish().await;
+
+        // Verify returned AppError carries deterministic selected-order peerFailures.
+        assert_eq!(err.code, codes::AGENT_COLLABORATION_FAILED);
+        let details = err.details.as_ref().expect("details should be populated");
+        let peer_failures = details["peerFailures"].as_array().unwrap();
+        assert_eq!(peer_failures.len(), 3);
+
+        assert_eq!(peer_failures[0]["agentId"], "peer-alpha");
+        assert_eq!(peer_failures[0]["code"], codes::PROVIDER_ERROR);
+        assert_eq!(peer_failures[0]["message"], "alpha upstream 502");
+
+        assert_eq!(peer_failures[1]["agentId"], "peer-beta");
+        assert_eq!(peer_failures[1]["code"], codes::PROVIDER_HTTP_ERROR);
+        let beta_reported = peer_failures[1]["message"].as_str().unwrap();
+        assert!(beta_reported.starts_with("BETA_PREFIX_"));
+        assert_eq!(
+            beta_reported.chars().count(),
+            MAX_PEER_FAILURE_SUMMARY_CHARS
+        );
+
+        assert_eq!(peer_failures[2]["agentId"], "peer-gamma");
+        assert_eq!(peer_failures[2]["code"], codes::PROVIDER_TIMEOUT);
+        assert_eq!(peer_failures[2]["message"], "gamma request timed out");
+
+        // Verify error summary order matches selected order.
+        let alpha_pos = err.message.find("peer-alpha").unwrap();
+        let beta_pos = err.message.find("peer-beta").unwrap();
+        let gamma_pos = err.message.find("peer-gamma").unwrap();
+        assert!(alpha_pos < beta_pos && beta_pos < gamma_pos);
+
+        // Verify emitted run-level terminal error frame carries structured details.peerFailures.
+        let frames = delivered.lock().clone();
+        let run_level_errors: Vec<&Value> = frames
+            .iter()
+            .filter(|frame| frame["type"] == "error" && frame.get("agentId").is_none())
+            .collect();
+        assert_eq!(
+            run_level_errors.len(),
+            1,
+            "expected exactly one run-level terminal error event"
+        );
+        let terminal = run_level_errors[0];
+        assert_eq!(terminal["error"], err.message);
+        let event_peer_failures = terminal["result"]["details"]["peerFailures"]
+            .as_array()
+            .unwrap();
+        assert_eq!(event_peer_failures, peer_failures);
+
+        let content: Value = serde_json::from_str(terminal["content"].as_str().unwrap()).unwrap();
+        let content_failures = content["failures"].as_array().unwrap();
+        assert_eq!(content_failures.len(), 3);
+        assert_eq!(content_failures[0]["agentId"], "peer-alpha");
+        assert_eq!(content_failures[1]["agentId"], "peer-beta");
+        assert_eq!(content_failures[2]["agentId"], "peer-gamma");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn user_cancelled_preserves_completed_contributions_when_terminal_emit_disconnects() {
+        let runtime = AgentRuntime::default();
+        let channel = Channel::new(|_body| Ok(()));
+        let run = runtime
+            .begin_run("run-cancel-disconnect", "main", channel)
+            .unwrap();
+        let run_id = run.run_id().to_owned();
+        let instance_id = run.instance_id();
+
+        let peer_done = test_agent("peer-done", "Peer Done");
+        let peer_cancelled = test_agent("peer-cancelled", "Peer Cancelled");
+        let completed = vec![test_result(&peer_done, "finished contribution before stop")];
+        let failures = vec![(
+            peer_cancelled.id.clone(),
+            provider::cancelled_error().message,
+        )];
+
+        // Simulate window disconnect / run expiration before emitting run-cancelled.
+        run.finish().await;
+
+        let preserved = emit_parallel_cancelled_outcome(
+            &runtime,
+            "main",
+            &run_id,
+            instance_id,
+            completed,
+            &failures,
+        )
+        .await
+        .expect("cancel disconnect must preserve completed contributions instead of returning AGENT_RUN_EXPIRED");
+
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(preserved[0].agent_id, "peer-done");
+        assert_eq!(preserved[0].response, "finished contribution before stop");
+
+        // Edge case: empty completed list on cancel disconnect still returns Ok(vec![]).
+        let preserved_empty = emit_parallel_cancelled_outcome(
+            &runtime,
+            "main",
+            &run_id,
+            instance_id,
+            Vec::new(),
+            &failures,
+        )
+        .await
+        .expect("cancel disconnect with empty completed list must return Ok(vec![])");
+        assert!(preserved_empty.is_empty());
     }
 }
