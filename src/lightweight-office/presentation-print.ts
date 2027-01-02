@@ -274,13 +274,17 @@ export function createPresentationPrintController(
     const runId = activeRunId
     const handles: SlideHandle[] = []
     const notesBodies = new Map<number, HTMLDivElement>()
+    const syncPopulatedSlides = new Set<number>()
     printRoot = root
     slideHandles = handles
     pendingMediaCleanup = mediaCleanup
     mountedSlideCount = totalSlides
 
+    const isNotesTargetActive = () => !disposed && runId === activeRunId && root.isConnected
+    const hasPreloadNotes = Boolean(includeNotes && options.preloadAllNotes)
+
     // Preload all speaker notes once (avoids N sequential full-PPTX IPC copies racing PRINT_READY_TIMEOUT_MS).
-    const preloadedNotesPromise = includeNotes && options.preloadAllNotes
+    const preloadedNotesPromise = hasPreloadNotes
       ? Promise.resolve().then(() => options.preloadAllNotes?.() ?? null).catch((err) => {
           console.warn('[PresentationPrint] Failed to preload speaker notes:', err)
           return null
@@ -333,12 +337,15 @@ export function createPresentationPrintController(
               const notesBody = document.createElement('div')
               notesBody.className = 'presentation-print-notes-body'
               const syncNotes = options.getSlideNotesSync?.(index)
-              if (typeof syncNotes === 'string') notesBody.textContent = syncNotes
+              if (typeof syncNotes === 'string') {
+                notesBody.textContent = syncNotes
+                syncPopulatedSlides.add(index)
+              }
               notesSection.appendChild(notesBody)
               page.appendChild(notesSection)
               notesBodies.set(index, notesBody)
 
-              if (!preloadedNotesPromise && options.getSlideNotes) {
+              if (!hasPreloadNotes && options.getSlideNotes) {
                 try {
                   const resolved = options.getSlideNotes(index)
                   if (typeof resolved === 'string') {
@@ -347,7 +354,9 @@ export function createPresentationPrintController(
                     batchReadyPromises.push(
                       Promise.resolve(resolved)
                         .then((text) => {
-                          if (!disposed && root.isConnected) notesBody.textContent = text
+                          if (isNotesTargetActive()) {
+                            notesBody.textContent = text
+                          }
                         })
                         .catch((err) => {
                           console.warn(`[PresentationPrint] Slide ${index + 1} notes failed:`, err)
@@ -370,11 +379,54 @@ export function createPresentationPrintController(
       return batchReadyPromises
     }
 
-    const applyPreloadedNotes = (notesMap: ReadonlyMap<number, string> | null) => {
-      if (!notesMap || disposed || !root.isConnected) return
+    const applyPreloadedNotes = (notesMap: ReadonlyMap<number, string> | null): number[] => {
+      if (!isNotesTargetActive()) {
+        return []
+      }
+      const missingSlides: number[] = []
       for (const [slideIndex, bodyEl] of notesBodies) {
-        const text = notesMap.get(slideIndex)
-        if (typeof text === 'string') bodyEl.textContent = text
+        const text = notesMap?.get(slideIndex)
+        if (typeof text === 'string') {
+          bodyEl.textContent = text
+        } else if (!syncPopulatedSlides.has(slideIndex)) {
+          missingSlides.push(slideIndex)
+        }
+      }
+      return missingSlides
+    }
+
+    const applyPreloadedNotesWithFallback = async (
+      notesMap: ReadonlyMap<number, string> | null,
+    ): Promise<void> => {
+      const missingSlides = applyPreloadedNotes(notesMap)
+      if (missingSlides.length === 0 || !options.getSlideNotes || !isNotesTargetActive()) {
+        return
+      }
+      const fallbackConcurrency = Math.max(1, Math.min(batchSize, missingSlides.length))
+      for (let offset = 0; offset < missingSlides.length; offset += fallbackConcurrency) {
+        if (!isNotesTargetActive()) {
+          return
+        }
+        const chunk = missingSlides.slice(offset, offset + fallbackConcurrency)
+        await Promise.all(
+          chunk.map(async (slideIndex) => {
+            if (!isNotesTargetActive()) {
+              return
+            }
+            const bodyEl = notesBodies.get(slideIndex)
+            if (!bodyEl) {
+              return
+            }
+            try {
+              const text = await options.getSlideNotes?.(slideIndex)
+              if (typeof text === 'string' && isNotesTargetActive()) {
+                bodyEl.textContent = text
+              }
+            } catch (err) {
+              console.warn(`[PresentationPrint] Slide ${slideIndex + 1} notes fallback failed:`, err)
+            }
+          }),
+        )
       }
     }
 
@@ -387,7 +439,7 @@ export function createPresentationPrintController(
         return false
       }
       const notesReady = preloadedNotesPromise
-        ? preloadedNotesPromise.then((map) => applyPreloadedNotes(map))
+        ? preloadedNotesPromise.then((map) => applyPreloadedNotesWithFallback(map))
         : Promise.resolve()
       pendingReady = Promise.all([...firstBatchReady, notesReady]).then(() => undefined)
       return true
@@ -417,8 +469,8 @@ export function createPresentationPrintController(
           )
         }
       }
-      if (preloadedNotesPromise) {
-        applyPreloadedNotes(await notesTask)
+      if (preloadedNotesPromise && isRunActive()) {
+        await applyPreloadedNotesWithFallback(await notesTask)
       }
       if (isRunActive() && handles.length === 0) {
         restoreAfterPrint()
