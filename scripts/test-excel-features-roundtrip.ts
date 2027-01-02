@@ -58,6 +58,7 @@ import {
 import {
   applyFortuneConditionalFormats,
   collectFortuneConditionalFormats,
+  injectX14ConditionalFormattingsIntoWorksheetXml,
 } from '../src/lightweight-office/utils/xlsx-conditional-format'
 import {
   setExcelCellValue,
@@ -4177,6 +4178,188 @@ async function assertHighOrderCfAndX14CrossSheetRoundtrip(): Promise<void> {
   assert.ok(soloExportedXml.includes('xmlns:xm='), 'missing xmlns:xm on standalone x14 worksheet')
   assert.ok(soloExportedXml.includes('<x14:conditionalFormattings>'), 'missing <x14:conditionalFormattings> on standalone sheet')
   assert.ok(soloExportedXml.includes('<xm:f>B2&gt;Ref!$B$2</xm:f>'), 'missing <xm:f> on standalone sheet')
+
+  // Case 5: dataBar (with rule-level nested <extLst>) coexisting with x14 cross-sheet conditional formatting.
+  // Regression guard: x14:conditionalFormattings MUST be injected into worksheet-level <extLst> right before
+  // </worksheet>, NEVER into <cfRule type="dataBar">'s nested <extLst>.
+  const assertX14InWorksheetExtLst = (sheetXml: string, label: string) => {
+    const x14Start = sheetXml.indexOf('<x14:conditionalFormattings>')
+    assert.ok(x14Start >= 0, `${label}: missing <x14:conditionalFormattings>`)
+    const lastCfClose = sheetXml.lastIndexOf('</conditionalFormatting>')
+    if (lastCfClose >= 0) {
+      assert.ok(
+        x14Start > lastCfClose,
+        `${label}: <x14:conditionalFormattings> (${x14Start}) must appear after last </conditionalFormatting> (${lastCfClose})`,
+      )
+    }
+    const cfRules = Array.from(sheetXml.matchAll(/<cfRule\b[^>]*>[\s\S]*?<\/cfRule>/g))
+    for (const cfRuleMatch of cfRules) {
+      assert.ok(
+        !cfRuleMatch[0].includes('x14:conditionalFormattings'),
+        `${label}: <x14:conditionalFormattings> must not be nested inside <cfRule>`,
+      )
+    }
+    const tailExtLstMatch = /<(?:[A-Za-z_][\w.-]*:)?extLst>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?extLst>\s*<\/(?:[A-Za-z_][\w.-]*:)?worksheet>\s*$/.exec(sheetXml)
+    assert.ok(tailExtLstMatch, `${label}: missing worksheet-level <extLst> before </worksheet>`)
+    assert.ok(
+      tailExtLstMatch[1].includes('<x14:conditionalFormattings>'),
+      `${label}: <x14:conditionalFormattings> must be inside worksheet-level <extLst>`,
+    )
+  }
+
+  // 5a: Multiple dataBar rules + x14 cross-sheet rule end-to-end round-trip.
+  const dbWb = new ExcelJS.Workbook()
+  const dbDataWs = dbWb.addWorksheet('DataBarSheet')
+  const dbRefWs = dbWb.addWorksheet('Ref')
+  dbRefWs.getCell('B2').value = 50
+  for (let row = 2; row <= 6; row += 1) {
+    dbDataWs.getCell(`A${row}`).value = row * 10
+    dbDataWs.getCell(`B${row}`).value = row * 15
+    dbDataWs.getCell(`C${row}`).value = row * 20
+  }
+  dbDataWs.addConditionalFormatting({
+    ref: 'A2:A6',
+    rules: [{
+      type: 'dataBar',
+      priority: 2,
+      minLength: 0,
+      maxLength: 100,
+      cfvo: [{ type: 'min' }, { type: 'max' }],
+    }],
+  })
+  dbDataWs.addConditionalFormatting({
+    ref: 'C2:C6',
+    rules: [{
+      type: 'dataBar',
+      priority: 3,
+      minLength: 0,
+      maxLength: 100,
+      cfvo: [{ type: 'min' }, { type: 'max' }],
+    }],
+  })
+  const dbZip = await JSZip.loadAsync((await dbWb.xlsx.writeBuffer()) as ArrayBuffer)
+  const dbRawXml = await dbZip.file('xl/worksheets/sheet1.xml')!.async('string')
+  assert.ok(
+    /<cfRule\b[^>]*type="dataBar"[\s\S]*?<extLst>[\s\S]*?<\/extLst>[\s\S]*?<\/cfRule>/.test(dbRawXml),
+    'expected ExcelJS dataBar fixture to emit rule-level <extLst> inside <cfRule>',
+  )
+  dbZip.file(
+    'xl/worksheets/sheet1.xml',
+    dbRawXml.replace('</worksheet>', () => `${soloExtLst}</worksheet>`),
+  )
+  const dbImported = await xlsxBufferToSheets(await dbZip.generateAsync({ type: 'arraybuffer' }))
+  const dbExportedBuf = await sheetsToXlsxBuffer(dbImported)
+  const dbExportedXml = await (await JSZip.loadAsync(dbExportedBuf))
+    .file('xl/worksheets/sheet1.xml')!
+    .async('string')
+  assertX14InWorksheetExtLst(dbExportedXml, 'dataBar + x14 export')
+  assert.ok(dbExportedXml.includes('<xm:f>B2&gt;Ref!$B$2</xm:f>'), 'dataBar + x14 export: missing $ formula')
+  // Confirm second round-trip preserves both dataBar rules and the x14 rule.
+  const dbReimported = await xlsxBufferToSheets(dbExportedBuf)
+  const dbReRules = (dbReimported[0].luckysheet_conditionformat_save ?? []) as Array<{
+    type?: string
+    conditionValue?: string[]
+  }>
+  assert.equal(dbReRules.filter((r) => r.type === 'dataBar').length, 2, 'expected 2 dataBar rules after round-trip')
+  assert.ok(
+    dbReRules.some((r) => r.conditionValue?.[0]?.includes('B2>Ref!$B$2')),
+    'expected x14 cross-sheet rule after dataBar + x14 round-trip',
+  )
+
+  // 5b: Legacy self-healing — a workbook whose <x14:conditionalFormattings> was previously misplaced
+  // inside <cfRule type="dataBar"><extLst> still imports and is repaired to worksheet-level <extLst> on save.
+  const brokenDbZip = await JSZip.loadAsync((await dbWb.xlsx.writeBuffer()) as ArrayBuffer)
+  const brokenRawXml = await brokenDbZip.file('xl/worksheets/sheet1.xml')!.async('string')
+  const brokenMisplacedXml = brokenRawXml.replace(
+    '</extLst>',
+    () =>
+      `<ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:conditionalFormattings>${crossSheetX14Xml}</x14:conditionalFormattings></ext></extLst>`,
+  )
+  assert.ok(
+    brokenMisplacedXml.indexOf('<x14:conditionalFormattings>') < brokenMisplacedXml.lastIndexOf('</conditionalFormatting>'),
+    'legacy broken fixture must place x14 inside cfRule',
+  )
+  brokenDbZip.file('xl/worksheets/sheet1.xml', brokenMisplacedXml)
+  const healedImported = await xlsxBufferToSheets(await brokenDbZip.generateAsync({ type: 'arraybuffer' }))
+  const healedExportedBuf = await sheetsToXlsxBuffer(healedImported)
+  const healedExportedXml = await (await JSZip.loadAsync(healedExportedBuf))
+    .file('xl/worksheets/sheet1.xml')!
+    .async('string')
+  assertX14InWorksheetExtLst(healedExportedXml, 'legacy misplaced x14 self-healing')
+  assert.ok(healedExportedXml.includes('<xm:f>B2&gt;Ref!$B$2</xm:f>'), 'legacy self-healing: missing $ formula')
+
+  // 5c: Direct boundary tests for injectX14ConditionalFormattingsIntoWorksheetXml.
+  const sampleNestedCfXml =
+    '<conditionalFormatting sqref="A2:A6"><cfRule type="dataBar" priority="2"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar><extLst><ext uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}"><x14:id>{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}</x14:id></ext></extLst></cfRule></conditionalFormatting>'
+
+  // Existing worksheet-level <extLst> with other extensions (e.g. x14:dataValidations & x14:sparklineGroups)
+  // alongside nested <cfRule><extLst>: must append into worksheet-level <extLst> without duplicating <extLst>.
+  const withOtherExtXml =
+    `<worksheet><sheetData/>${sampleNestedCfXml}`
+    + '<extLst>'
+    + '<ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}"><x14:dataValidations count="1"/></ext>'
+    + '<ext uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}"><x14:sparklineGroups/></ext>'
+    + '</extLst>\n</worksheet>\n'
+  const injectedOtherExt = injectX14ConditionalFormattingsIntoWorksheetXml(withOtherExtXml, crossSheetX14Xml)
+  assertX14InWorksheetExtLst(injectedOtherExt, 'existing worksheet extLst with other extensions')
+  assert.ok(injectedOtherExt.includes('<x14:dataValidations count="1"/>'), 'lost existing x14:dataValidations')
+  assert.ok(injectedOtherExt.includes('<x14:sparklineGroups/>'), 'lost existing x14:sparklineGroups')
+  assert.equal(
+    (injectedOtherExt.match(/<\/extLst>/g) ?? []).length,
+    2,
+    'expected exactly 2 </extLst> tags (1 rule-level + 1 worksheet-level)',
+  )
+  assert.ok(injectedOtherExt.includes('<xm:f>B2&gt;Ref!$B$2</xm:f>'), 'existing extLst: $ formula corrupted')
+
+  // Self-closing worksheet-level <extLst/> alongside nested <cfRule><extLst>: must expand into single <extLst>.
+  const withSelfClosingExtLstXml =
+    `<worksheet><sheetData/>${sampleNestedCfXml}<extLst/></worksheet>`
+  const injectedSelfClosing = injectX14ConditionalFormattingsIntoWorksheetXml(
+    withSelfClosingExtLstXml,
+    crossSheetX14Xml,
+  )
+  assertX14InWorksheetExtLst(injectedSelfClosing, 'self-closing worksheet <extLst/>')
+  assert.ok(!injectedSelfClosing.includes('<extLst/>'), 'self-closing <extLst/> was not expanded')
+  assert.equal(
+    (injectedSelfClosing.match(/<\/extLst>/g) ?? []).length,
+    2,
+    'self-closing <extLst/>: expected 1 rule-level + 1 expanded worksheet-level </extLst>',
+  )
+
+  // Prefixed self-closing <x:extLst /> with trailing whitespace alongside nested <cfRule><extLst>.
+  const withPrefixedSelfClosingXml =
+    `<x:worksheet><x:sheetData/>${sampleNestedCfXml}<x:extLst /> \n</x:worksheet>\n`
+  const injectedPrefixedSelfClosing = injectX14ConditionalFormattingsIntoWorksheetXml(
+    withPrefixedSelfClosingXml,
+    crossSheetX14Xml,
+  )
+  assertX14InWorksheetExtLst(injectedPrefixedSelfClosing, 'prefixed self-closing <x:extLst />')
+  assert.ok(
+    injectedPrefixedSelfClosing.includes('<x:extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}"')
+      && injectedPrefixedSelfClosing.endsWith('</x:extLst> \n</x:worksheet>\n'),
+    'prefixed self-closing <x:extLst /> did not preserve tag prefix or trailing whitespace',
+  )
+
+  // Nested <cfRule><extLst> only (no worksheet-level <extLst>): must create new worksheet-level <extLst> before </worksheet>.
+  const nestedOnlyXml = `<worksheet><sheetData/>${sampleNestedCfXml}</worksheet>`
+  const injectedNestedOnly = injectX14ConditionalFormattingsIntoWorksheetXml(nestedOnlyXml, crossSheetX14Xml)
+  assertX14InWorksheetExtLst(injectedNestedOnly, 'nested-only cfRule extLst')
+  assert.equal(
+    (injectedNestedOnly.match(/<\/extLst>/g) ?? []).length,
+    2,
+    'nested-only: expected 1 rule-level + 1 newly created worksheet-level </extLst>',
+  )
+
+  // No <extLst> anywhere: must create new worksheet-level <extLst> before </worksheet>.
+  const noExtLstXml = '<worksheet><sheetData/></worksheet>'
+  const injectedNoExtLst = injectX14ConditionalFormattingsIntoWorksheetXml(noExtLstXml, crossSheetX14Xml)
+  assertX14InWorksheetExtLst(injectedNoExtLst, 'no extLst at all')
+  assert.equal(
+    (injectedNoExtLst.match(/<\/extLst>/g) ?? []).length,
+    1,
+    'no extLst: expected exactly 1 worksheet-level </extLst>',
+  )
+  assert.ok(injectedNoExtLst.includes('<xm:f>B2&gt;Ref!$B$2</xm:f>'), 'no extLst: $ formula corrupted')
 }
 
 async function assertUnmodeledOoxmlPartsPreservationRoundtrip() {

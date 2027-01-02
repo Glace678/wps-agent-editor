@@ -2042,6 +2042,51 @@ function ensureWorksheetX14Namespaces(xml: string): string {
   })
 }
 
+const WORKSHEET_CLOSING_EXTLST_RE =
+  /(<\/(?:[A-Za-z_][\w.-]*:)?extLst>)(\s*<\/(?:[A-Za-z_][\w.-]*:)?worksheet>\s*$)/
+const WORKSHEET_SELF_CLOSING_EXTLST_RE =
+  /<((?:[A-Za-z_][\w.-]*:)?extLst)\s*\/>(\s*<\/(?:[A-Za-z_][\w.-]*:)?worksheet>\s*$)/
+const WORKSHEET_CLOSING_TAG_RE = /(<\/(?:[A-Za-z_][\w.-]*:)?worksheet>\s*$)/
+
+export function injectX14ConditionalFormattingsIntoWorksheetXml(
+  xml: string,
+  serializedBlocks: string,
+): string {
+  if (xml.includes('</x14:conditionalFormattings>')) {
+    return xml.replace(
+      '</x14:conditionalFormattings>',
+      () => `${serializedBlocks}</x14:conditionalFormattings>`,
+    )
+  }
+
+  const extBlock = `<ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:conditionalFormattings>${serializedBlocks}</x14:conditionalFormattings></ext>`
+
+  if (WORKSHEET_CLOSING_EXTLST_RE.test(xml)) {
+    return xml.replace(
+      WORKSHEET_CLOSING_EXTLST_RE,
+      (_match, closingExtLst: string, closingWorksheet: string) =>
+        `${extBlock}${closingExtLst}${closingWorksheet}`,
+    )
+  }
+
+  if (WORKSHEET_SELF_CLOSING_EXTLST_RE.test(xml)) {
+    return xml.replace(
+      WORKSHEET_SELF_CLOSING_EXTLST_RE,
+      (_match, extLstTag: string, closingWorksheet: string) =>
+        `<${extLstTag}>${extBlock}</${extLstTag}>${closingWorksheet}`,
+    )
+  }
+
+  if (WORKSHEET_CLOSING_TAG_RE.test(xml)) {
+    return xml.replace(
+      WORKSHEET_CLOSING_TAG_RE,
+      (_match, closingWorksheet: string) => `<extLst>${extBlock}</extLst>${closingWorksheet}`,
+    )
+  }
+
+  return xml
+}
+
 export async function applyDuplicateValuePatchesToZip(
   zip: WritableZip,
   pendingBySheetPath: Map<string, PendingCfPatch[]>,
@@ -2184,18 +2229,7 @@ export async function applyDuplicateValuePatchesToZip(
         .map((patch, idx) => serializeX14ConditionalFormattingXml(patch, idx))
         .join('')
       xml = ensureWorksheetX14Namespaces(xml)
-      if (xml.includes('</x14:conditionalFormattings>')) {
-        xml = xml.replace(
-          '</x14:conditionalFormattings>',
-          () => `${serializedBlocks}</x14:conditionalFormattings>`,
-        )
-      } else if (xml.includes('</extLst>')) {
-        const extBlock = `<ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:conditionalFormattings>${serializedBlocks}</x14:conditionalFormattings></ext>`
-        xml = xml.replace('</extLst>', () => `${extBlock}</extLst>`)
-      } else if (xml.includes('</worksheet>')) {
-        const extLstBlock = `<extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:conditionalFormattings>${serializedBlocks}</x14:conditionalFormattings></ext></extLst>`
-        xml = xml.replace('</worksheet>', () => `${extLstBlock}</worksheet>`)
-      }
+      xml = injectX14ConditionalFormattingsIntoWorksheetXml(xml, serializedBlocks)
       sheetModified = true
     }
 
