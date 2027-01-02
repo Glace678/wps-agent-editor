@@ -31,6 +31,36 @@ interface ExcelViewportLayoutOptions {
   t: ReturnType<typeof useTranslation>['t']
 }
 
+export const EXCEL_TOOLBAR_POPUP_SELECTOR = '[data-excel-toolbar-popup="true"]'
+
+function isActiveExcelToolbarPopup(element: Element | null): boolean {
+  if (!(element instanceof HTMLElement)) {
+    return false
+  }
+  return !element.hidden && element.style.display !== 'none'
+}
+
+export function shouldDeferExcelShellEscape(
+  shell: ParentNode,
+  event: Pick<KeyboardEvent, 'target'>,
+): boolean {
+  // Real modal dialogs (`.fortune-modal-container`) always take priority over
+  // any toolbar popup marker so Escape closes the modal first.
+  if (shell.querySelector('.fortune-modal-container .fortune-modal-dialog-icon-close')) {
+    return false
+  }
+  const target = event.target
+  if (target instanceof Element && isActiveExcelToolbarPopup(target.closest(EXCEL_TOOLBAR_POPUP_SELECTOR))) {
+    return true
+  }
+  for (const popup of shell.querySelectorAll(EXCEL_TOOLBAR_POPUP_SELECTOR)) {
+    if (isActiveExcelToolbarPopup(popup)) {
+      return true
+    }
+  }
+  return false
+}
+
 export function triggerFortuneZoom(shell: HTMLElement, command: DocumentZoomCommand): void {
   if (command === 'zoomIn' || command === 'zoomOut') {
     const buttons = shell.querySelectorAll<HTMLElement>(
@@ -437,9 +467,16 @@ export function useExcelViewportLayout({
         return
       }
 
-      if (event.key !== 'Escape' || isImeComposing(event)) return
+      if (event.key !== 'Escape' || event.defaultPrevented || isImeComposing(event)) {
+        return
+      }
+      if (shouldDeferExcelShellEscape(shell, event)) {
+        return
+      }
       const closeControl = findTopmostCloseControl()
-      if (!closeControl) return
+      if (!closeControl) {
+        return
+      }
 
       event.preventDefault()
       event.stopPropagation()
