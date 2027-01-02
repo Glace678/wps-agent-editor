@@ -794,6 +794,136 @@ for (const [label, core] of [
       assert.equal(data[rBase][cBase + 2].mc.rs, 2, `${label}: sibling tile (${rBase},${cBase}) mc unaffected`)
     }
   })
+
+  test(`${label}: handlePaste 10,001-row TSV expands above 10,000 rows and syncs sheet row metadata`, () => {
+    const ctx = makeContext(10, 4)
+    ctx.formulaCache = new core.FormulaCache()
+    const sheet = ctx.luckysheetfile[0]
+    const lines = []
+    for (let i = 0; i < 10001; i += 1) {
+      lines.push(`row-${i}\t${i}`)
+    }
+    const payload = lines.join('\n')
+
+    core.selectionCache.isPasteAction = true
+    core.handlePaste(ctx, makePasteEvent({ plain: payload }))
+
+    assert.ok(sheet.data.length >= 10001, `${label}: expected data.length >= 10001, got ${sheet.data.length}`)
+    assert.equal(sheet.row, sheet.data.length, `${label}: expected sheet.row to sync with expanded data.length`)
+    assert.equal(sheet.data[0][0].v, 'row-0')
+    assert.equal(sheet.data[0][1].v, 0)
+    assert.equal(sheet.data[10000][0].v, 'row-10000')
+    assert.equal(sheet.data[10000][1].v, 10000)
+  })
+
+  test(`${label}: appending paste at row 20,000 of a 20,000-row sheet expands cleanly`, () => {
+    const ctx = makeContext(20000, 3)
+    ctx.formulaCache = new core.FormulaCache()
+    const sheet = ctx.luckysheetfile[0]
+    sheet.data[19999][0] = { v: 'existing-last', m: 'existing-last' }
+
+    ctx.luckysheet_select_save = [{ row: [19999, 19999], column: [0, 0], row_focus: 19999, column_focus: 0 }]
+    core.selectionCache.isPasteAction = true
+    core.handlePaste(ctx, makePasteEvent({ plain: 'tail-0\t1\ntail-1\t2\ntail-2\t3' }))
+
+    assert.equal(sheet.data.length, 20002)
+    assert.equal(sheet.row, 20002)
+    assert.equal(sheet.data[19999][0].v, 'tail-0')
+    assert.equal(sheet.data[20001][0].v, 'tail-2')
+    assert.equal(sheet.data[20001][1].v, 3)
+  })
+
+  test(`${label}: expandRowsAndColumns supports >1,000 columns, guards empty matrix, normalizes negative deltas, and enforces 1,048,576 x 16,384 limits without mutating data`, () => {
+    const wideGrid = makeGrid(2, 5)
+    core.expandRowsAndColumns(wideGrid, 0, 1000)
+    assert.equal(wideGrid.length, 2)
+    assert.equal(wideGrid[0].length, 1005)
+    assert.equal(wideGrid[1].length, 1005)
+
+    // Empty matrix should not throw TypeError when checking column limit
+    const emptyGrid = []
+    core.expandRowsAndColumns(emptyGrid, 3, 4)
+    assert.equal(emptyGrid.length, 3)
+    assert.equal(emptyGrid[0].length, 4)
+
+    // Negative delta on one axis must not mask overflow on the other axis
+    const intactRows = makeGrid(5, 3)
+    assert.throws(
+      () => core.expandRowsAndColumns(intactRows, 1048572, -10),
+      /1048576/,
+      `${label}: row overflow should throw with 1048576 limit message`,
+    )
+    assert.equal(intactRows.length, 5, `${label}: row overflow must not mutate data.length`)
+    assert.equal(intactRows[0].length, 3, `${label}: row overflow must not mutate data[0].length`)
+
+    const intactCols = makeGrid(5, 3)
+    assert.throws(
+      () => core.expandRowsAndColumns(intactCols, -10, 16382),
+      /16384/,
+      `${label}: column overflow should throw with 16384 limit message`,
+    )
+    assert.equal(intactCols.length, 5, `${label}: column overflow must not mutate data.length`)
+    assert.equal(intactCols[0].length, 3, `${label}: column overflow must not mutate data[0].length`)
+  })
+
+  test(`${label}: HTML, internal copy-paste, and internal cut-paste sync sheet.row and sheet.column on expansion`, () => {
+    // 1. HTML paste expansion
+    const htmlCtx = makeContext(2, 2)
+    htmlCtx.formulaCache = new core.FormulaCache()
+    const htmlSheet = htmlCtx.luckysheetfile[0]
+    htmlCtx.luckysheet_select_save = [{ row: [1, 1], column: [1, 1], row_focus: 1, column_focus: 1 }]
+    const mockEle = makeMockHtmlTableEle([
+      ['H1', 'H2', 'H3'],
+      ['H4', 'H5', 'H6'],
+    ])
+    core.selectionCache.isPasteAction = true
+    core.handlePaste(htmlCtx, makePasteEvent({ html: '<table><tr><td>H1</td></tr></table>' }), mockEle)
+    assert.equal(htmlSheet.data.length, 3)
+    assert.equal(htmlSheet.data[0].length, 4)
+    assert.equal(htmlSheet.row, 3)
+    assert.equal(htmlSheet.column, 4)
+
+    // 2. Internal copy-paste expansion
+    const copyCtx = makeContext(3, 3)
+    copyCtx.formulaCache = new core.FormulaCache()
+    const copySheet = copyCtx.luckysheetfile[0]
+    copySheet.data[0][0] = { v: 'C1', m: 'C1' }
+    copySheet.data[0][1] = { v: 'C2', m: 'C2' }
+    copySheet.data[1][0] = { v: 'C3', m: 'C3' }
+    copySheet.data[1][1] = { v: 'C4', m: 'C4' }
+    const copyRange = [{ row: [0, 1], column: [0, 1] }]
+    const copyHtml = core.rangeValueToHtml(copyCtx, 'sheet-1', copyRange)
+    copyCtx.luckysheet_copy_save = { dataSheetId: 'sheet-1', copyRange, RowlChange: false, HasMC: false }
+    copyCtx.luckysheet_paste_iscut = false
+    copyCtx.luckysheet_select_save = [{ row: [2, 2], column: [2, 2], row_focus: 2, column_focus: 2 }]
+    core.selectionCache.isPasteAction = true
+    core.handlePaste(copyCtx, makePasteEvent({ html: copyHtml }))
+    assert.equal(copySheet.data.length, 4)
+    assert.equal(copySheet.data[0].length, 4)
+    assert.equal(copySheet.row, 4)
+    assert.equal(copySheet.column, 4)
+
+    // 3. Internal cut-paste expansion
+    const cutCtx = makeContext(3, 3)
+    cutCtx.formulaCache = new core.FormulaCache()
+    const cutSheet = cutCtx.luckysheetfile[0]
+    cutSheet.data[0][0] = { v: 'X1', m: 'X1' }
+    cutSheet.data[0][1] = { v: 'X2', m: 'X2' }
+    cutSheet.data[1][0] = { v: 'X3', m: 'X3' }
+    cutSheet.data[1][1] = { v: 'X4', m: 'X4' }
+    const cutRange = [{ row: [0, 1], column: [0, 1] }]
+    const cutHtml = core.rangeValueToHtml(cutCtx, 'sheet-1', cutRange)
+    cutCtx.luckysheet_copy_save = { dataSheetId: 'sheet-1', copyRange: cutRange, RowlChange: false, HasMC: false }
+    cutCtx.luckysheet_paste_iscut = true
+    cutCtx.luckysheet_select_save = [{ row: [2, 2], column: [2, 2], row_focus: 2, column_focus: 2 }]
+    core.selectionCache.isPasteAction = true
+    core.handlePaste(cutCtx, makePasteEvent({ html: cutHtml }))
+    assert.equal(cutSheet.data.length, 4)
+    assert.equal(cutSheet.data[0].length, 4)
+    assert.equal(cutSheet.row, 4)
+    assert.equal(cutSheet.column, 4)
+    assert.equal(cutSheet.data[3][3].v, 'X4')
+  })
 }
 
 if (process.exitCode) {
