@@ -474,6 +474,111 @@ async function main() {
     assert.equal(activeVisibilityListeners, 0)
   }
 
+  // 6b2. Async WebView focus grace guard: focus/visibilitychange during grace period must NOT
+  //      tear down [data-pdf-print-root] or revoke blob URLs; focus after grace period cleans up
+  //      and detaches all listeners cleanly.
+  {
+    let activeFocusListeners = 0
+    let activeVisibilityListeners = 0
+    const origWinAdd = dom.window.addEventListener.bind(dom.window)
+    const origWinRemove = dom.window.removeEventListener.bind(dom.window)
+    const origDocAdd = dom.window.document.addEventListener.bind(dom.window.document)
+    const origDocRemove = dom.window.document.removeEventListener.bind(dom.window.document)
+    const origVisibilityDesc = Object.getOwnPropertyDescriptor(dom.window.document, 'visibilityState')
+    let visibilityState: DocumentVisibilityState = 'visible'
+
+    Object.defineProperty(dom.window.document, 'visibilityState', {
+      configurable: true,
+      get: () => visibilityState,
+    })
+    dom.window.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | AddEventListenerOptions) => {
+      if (type === 'focus') activeFocusListeners += 1
+      return origWinAdd(type, listener, opts)
+    }) as typeof dom.window.addEventListener
+    dom.window.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | EventListenerOptions) => {
+      if (type === 'focus') activeFocusListeners -= 1
+      return origWinRemove(type, listener, opts)
+    }) as typeof dom.window.removeEventListener
+    dom.window.document.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | AddEventListenerOptions) => {
+      if (type === 'visibilitychange') activeVisibilityListeners += 1
+      return origDocAdd(type, listener, opts)
+    }) as typeof dom.window.document.addEventListener
+    dom.window.document.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, opts?: boolean | EventListenerOptions) => {
+      if (type === 'visibilitychange') activeVisibilityListeners -= 1
+      return origDocRemove(type, listener, opts)
+    }) as typeof dom.window.document.removeEventListener
+
+    const revokedUrls: string[] = []
+    let urlCounter = 0
+    const graceController = createPdfPrintController({
+      getClient: () => ({
+        render: async (pageIndex, targetWidth) => ({
+          pageIndex,
+          width: targetWidth,
+          height: Math.round(targetWidth * 1.3),
+          png: new Uint8Array([pageIndex]).buffer,
+        }),
+      }),
+      getPages: () => [{ index: 0, width: 612, height: 792 }],
+      getRotation: () => 0,
+      focusGraceMs: 50,
+      createObjectURL: () => `blob:grace-check-${++urlCounter}`,
+      revokeObjectURL: (url) => revokedUrls.push(url),
+      decodeImage: async () => undefined,
+      print: () => undefined,
+    })
+
+    try {
+      assert.equal(await graceController.prepareAndPrint(), true)
+      assert.ok(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`))
+      assert.equal(activeFocusListeners, 0, 'focus listener must not attach before focusGraceMs elapses')
+      assert.equal(activeVisibilityListeners, 0, 'visibilitychange listener must not attach before focusGraceMs elapses')
+
+      // Jitter during grace period must NOT tear down print root or revoke blob URLs.
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      visibilityState = 'visible'
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+      assert.ok(
+        dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`),
+        'focus/visibilitychange during focusGraceMs must not remove [data-pdf-print-root]',
+      )
+      assert.equal(revokedUrls.length, 0, 'focus/visibilitychange during focusGraceMs must not revoke blob URLs')
+      assert.equal(graceController.isPrinting(), true)
+
+      // Wait until focusGraceMs elapses; listeners should now be attached.
+      await sleep(80)
+      assert.equal(activeFocusListeners, 1, 'focus listener must attach after focusGraceMs')
+      assert.equal(activeVisibilityListeners, 1, 'visibilitychange listener must attach after focusGraceMs')
+
+      // Hidden visibilitychange must not tear down print state.
+      visibilityState = 'hidden'
+      dom.window.document.dispatchEvent(new dom.window.Event('visibilitychange'))
+      assert.ok(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`))
+      assert.equal(revokedUrls.length, 0)
+
+      // Focus after grace period cleans up print root, revokes blob URLs, and detaches listeners.
+      dom.window.dispatchEvent(new dom.window.Event('focus'))
+      assert.equal(graceController.isPrinting(), false)
+      assert.equal(dom.window.document.querySelector(`[${PDF_PRINT_ROOT_ATTR}]`), null)
+      assert.deepEqual(revokedUrls, ['blob:grace-check-1'])
+      assert.equal(activeFocusListeners, 0, 'focus listener must be detached after post-grace recovery')
+      assert.equal(activeVisibilityListeners, 0, 'visibilitychange listener must be detached after post-grace recovery')
+    } finally {
+      graceController.dispose()
+      dom.window.addEventListener = origWinAdd
+      dom.window.removeEventListener = origWinRemove
+      dom.window.document.addEventListener = origDocAdd
+      dom.window.document.removeEventListener = origDocRemove
+      if (origVisibilityDesc) {
+        Object.defineProperty(dom.window.document, 'visibilityState', origVisibilityDesc)
+      } else {
+        delete (dom.window.document as unknown as Record<string, unknown>).visibilityState
+      }
+    }
+    assert.equal(activeFocusListeners, 0)
+    assert.equal(activeVisibilityListeners, 0)
+  }
+
   // 6c. Page limit guard rejects documents exceeding maxPages without rendering or mounting DOM
   {
     assert.equal(MAX_PRINT_PAGES, 450)
