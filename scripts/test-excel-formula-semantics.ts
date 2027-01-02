@@ -155,6 +155,57 @@ function runParserSemanticsSuite(label: string, Parser: ParserCtor): void {
   assert.deepEqual(parser.parse('COUNTIF(D2:D8, "a~*b")'), { error: null, result: 1 }, `${label}: COUNTIF escaped ~*`)
   assert.deepEqual(parser.parse('COUNTIF(B2:B8, ">=50")'), { error: null, result: 3 }, `${label}: COUNTIF >=50`)
   assert.deepEqual(parser.parse('COUNTIF(A2:A8, 0)'), { error: null, result: 1 }, `${label}: COUNTIF numeric 0 excludes blanks`)
+
+  // 7. Blank cell comparison, concatenation, and arithmetic coercion (both null in A7 and undefined in D7/E7).
+  for (const blankRef of ['A7', 'D7', 'E7']) {
+    assert.deepEqual(parser.parse(`${blankRef}=""`), { error: null, result: true }, `${label}: ${blankRef}=""`)
+    assert.deepEqual(parser.parse(`${blankRef}=0`), { error: null, result: true }, `${label}: ${blankRef}=0`)
+    assert.deepEqual(parser.parse(`${blankRef}=FALSE`), { error: null, result: true }, `${label}: ${blankRef}=FALSE`)
+    assert.deepEqual(parser.parse(`${blankRef}<TRUE`), { error: null, result: true }, `${label}: ${blankRef}<TRUE`)
+    assert.deepEqual(
+      parser.parse(`IF(${blankRef}="","empty","not-empty")`),
+      { error: null, result: 'empty' },
+      `${label}: IF(${blankRef}="","empty","not-empty")`,
+    )
+    assert.deepEqual(parser.parse(`"Prefix:"&${blankRef}`), { error: null, result: 'Prefix:' }, `${label}: "Prefix:"&${blankRef}`)
+    assert.deepEqual(parser.parse(`${blankRef}*5`), { error: null, result: 0 }, `${label}: ${blankRef}*5`)
+    assert.deepEqual(parser.parse(`${blankRef}+1`), { error: null, result: 1 }, `${label}: ${blankRef}+1`)
+    assert.deepEqual(parser.parse(`10/${blankRef}`), { error: '#DIV/0!', result: null }, `${label}: 10/${blankRef}`)
+  }
+  assert.deepEqual(parser.parse('A7=D7'), { error: null, result: true }, `${label}: A7=D7`)
+  assert.deepEqual(parser.parse('"Flag:"&TRUE'), { error: null, result: 'Flag:TRUE' }, `${label}: "Flag:"&TRUE`)
+  assert.deepEqual(parser.parse('"Flag:"&FALSE'), { error: null, result: 'Flag:FALSE' }, `${label}: "Flag:"&FALSE`)
+
+  // 8. Case-insensitive text comparison and Excel cross-type ordering (number < string < boolean).
+  assert.deepEqual(parser.parse('"abc"="ABC"'), { error: null, result: true }, `${label}: "abc"="ABC"`)
+  assert.deepEqual(parser.parse('"abc"<>"ABC"'), { error: null, result: false }, `${label}: "abc"<>"ABC"`)
+  assert.deepEqual(parser.parse('"abc">="ABC"'), { error: null, result: true }, `${label}: "abc">="ABC"`)
+  assert.deepEqual(parser.parse('"abc"<="ABC"'), { error: null, result: true }, `${label}: "abc"<="ABC"`)
+  assert.deepEqual(parser.parse('"a"<"B"'), { error: null, result: true }, `${label}: "a"<"B"`)
+  assert.deepEqual(parser.parse('1<"a"'), { error: null, result: true }, `${label}: 1<"a"`)
+  assert.deepEqual(parser.parse('1>"a"'), { error: null, result: false }, `${label}: 1>"a"`)
+  assert.deepEqual(parser.parse('"z"<TRUE'), { error: null, result: true }, `${label}: "z"<TRUE`)
+  assert.deepEqual(parser.parse('TRUE>"z"'), { error: null, result: true }, `${label}: TRUE>"z"`)
+  assert.deepEqual(parser.parse('1="1"'), { error: null, result: false }, `${label}: 1="1"`)
+  assert.deepEqual(parser.parse('FALSE<TRUE'), { error: null, result: true }, `${label}: FALSE<TRUE`)
+
+  // 9. Boolean and strict numeric string coercion in arithmetic operators.
+  assert.deepEqual(parser.parse('TRUE+1'), { error: null, result: 2 }, `${label}: TRUE+1`)
+  assert.deepEqual(parser.parse('TRUE*10'), { error: null, result: 10 }, `${label}: TRUE*10`)
+  assert.deepEqual(parser.parse('FALSE+5'), { error: null, result: 5 }, `${label}: FALSE+5`)
+  assert.deepEqual(parser.parse('"1e3"+0'), { error: null, result: 1000 }, `${label}: "1e3"+0`)
+  assert.deepEqual(parser.parse('" 1.5E2 "+5'), { error: null, result: 155 }, `${label}: " 1.5E2 "+5`)
+  assert.deepEqual(parser.parse('"10abc"+5'), { error: '#VALUE!', result: null }, `${label}: "10abc"+5`)
+  assert.deepEqual(parser.parse('""+1'), { error: '#VALUE!', result: null }, `${label}: ""+1`)
+  assert.deepEqual(parser.parse('""*5'), { error: '#VALUE!', result: null }, `${label}: ""*5`)
+  assert.deepEqual(parser.parse('10/""'), { error: '#VALUE!', result: null }, `${label}: 10/""`)
+
+  // 10. Unary +/- precedence higher than exponentiation (^).
+  assert.deepEqual(parser.parse('-2^2'), { error: null, result: 4 }, `${label}: -2^2`)
+  assert.deepEqual(parser.parse('0-2^2'), { error: null, result: -4 }, `${label}: 0-2^2`)
+  assert.deepEqual(parser.parse('2^-3'), { error: null, result: 0.125 }, `${label}: 2^-3`)
+  assert.deepEqual(parser.parse('--2^2'), { error: null, result: 4 }, `${label}: --2^2`)
+  assert.deepEqual(parser.parse('-2&"x"'), { error: null, result: '-2x' }, `${label}: -2&"x"`)
 }
 
 function runCoreExecSuite(): void {
