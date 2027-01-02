@@ -198,6 +198,52 @@ function runSuite(label, core) {
       `${label}: unhiding row 1 recalculates cross-sheet SUBTOTAL(109) to 105`,
     )
   }
+
+  // 4. SUBTOTAL error propagation with visible, manually hidden, and filter-hidden rows
+  {
+    const data = makeEmptyMatrix(12, 4)
+    data[0][0] = { v: 'Item', m: 'Item' }
+    data[0][1] = { v: 'Amount', m: 'Amount' }
+    data[1][0] = { v: 'A', m: 'A' }
+    data[1][1] = { v: 100, m: '100', ct: { fa: 'General', t: 'n' } }
+    data[2][0] = { v: 'B', m: 'B' }
+    data[2][1] = { v: '#N/A', m: '#N/A', ct: { fa: 'General', t: 'e' } }
+    data[3][0] = { v: 'C', m: 'C' }
+    data[3][1] = { v: 300, m: '300', ct: { fa: 'General', t: 'n' } }
+
+    const ctx = makeSheetCtx(core, [
+      { id: 's1', name: 'Sheet1', status: 1, order: 0, data, calcChain: [], config: {} },
+    ])
+
+    // All rows visible: SUBTOTAL(9), SUBTOTAL(109), SUBTOTAL(1), SUBTOTAL(4), SUBTOTAL(5) all propagate #N/A
+    assert.equal(setFormulaCell(core, ctx, 's1', 5, 1, '=SUBTOTAL(9, B2:B4)'), '#N/A', `${label}: visible error propagates in SUBTOTAL(9)`)
+    assert.equal(setFormulaCell(core, ctx, 's1', 6, 1, '=SUBTOTAL(109, B2:B4)'), '#N/A', `${label}: visible error propagates in SUBTOTAL(109)`)
+    assert.equal(setFormulaCell(core, ctx, 's1', 7, 1, '=SUBTOTAL(1, B2:B4)'), '#N/A', `${label}: visible error propagates in SUBTOTAL(1)`)
+    assert.equal(setFormulaCell(core, ctx, 's1', 8, 1, '=SUBTOTAL(101, B2:B4)'), '#N/A', `${label}: visible error propagates in SUBTOTAL(101)`)
+    core.setFormulaCellInfoMap(ctx, ctx.luckysheetfile[0].calcChain, data)
+
+    // Manually hide row 3 (index 2, #N/A): SUBTOTAL(9/1) still propagate #N/A, SUBTOTAL(109/101) skip manually hidden error row
+    core.api.hideRowOrColumn(ctx, ['2'], 'row')
+    assert.equal(data[5][1].v, '#N/A', `${label}: manually hidden error row still propagates in SUBTOTAL(9)`)
+    assert.equal(data[6][1].v, 400, `${label}: manually hidden error row skipped in SUBTOTAL(109)`)
+    assert.equal(data[7][1].v, '#N/A', `${label}: manually hidden error row still propagates in SUBTOTAL(1)`)
+    assert.equal(data[8][1].v, 200, `${label}: manually hidden error row skipped in SUBTOTAL(101)`)
+
+    // Unhide row 3 and hide via AutoFilter: both SUBTOTAL(9) and SUBTOTAL(109) skip filter-hidden error row
+    core.api.showRowOrColumn(ctx, ['2'], 'row')
+    assert.equal(data[6][1].v, '#N/A', `${label}: unhiding error row propagates #N/A in SUBTOTAL(109) again`)
+
+    core.saveFilter(ctx, true, { 2: 0 }, {}, 0, 3, 0, 0, 1)
+    assert.equal(data[5][1].v, 400, `${label}: filter-hidden error row skipped in SUBTOTAL(9)`)
+    assert.equal(data[6][1].v, 400, `${label}: filter-hidden error row skipped in SUBTOTAL(109)`)
+    assert.equal(data[7][1].v, 200, `${label}: filter-hidden error row skipped in SUBTOTAL(1)`)
+    assert.equal(data[8][1].v, 200, `${label}: filter-hidden error row skipped in SUBTOTAL(101)`)
+
+    // Clear AutoFilter: #N/A propagates again
+    core.clearFilter(ctx)
+    assert.equal(data[5][1].v, '#N/A', `${label}: clearing filter restores #N/A in SUBTOTAL(9)`)
+    assert.equal(data[6][1].v, '#N/A', `${label}: clearing filter restores #N/A in SUBTOTAL(109)`)
+  }
 }
 
 runSuite('ESM', coreEsm)

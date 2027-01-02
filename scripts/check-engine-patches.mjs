@@ -616,7 +616,11 @@ for (const file of ['index.esm.js', 'index.js']) {
       && content.includes('this._overflowCacheFlowdata = null;')
       && content.includes('var flushGridSegments = function flushGridSegments(segments)')
       && content.includes('if (Boolean(fillStyle) || isMerge || hasBeforeRenderCell)')
-      && content.includes('var rowMap = map != null ? map[r] : undefined;'),
+      && content.includes('var rowMap = map != null ? map[r] : undefined;')
+      && content.includes('var EXCEL_STRICT_ERROR_CODES =')
+      && content.includes('function toExcelFormulaError(val)')
+      && content.includes('var rawCodeErr = toExcelFormulaError(rawCode);')
+      && content.includes('var strErr = toExcelFormulaError(val);'),
     `@fortune-sheet/core patch markers missing from dist/${file}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -717,21 +721,22 @@ for (const dir of ['es', 'lib']) {
   )
   const fnFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', 'formula-function.js')
   const fnSrc = existsSync(fnFile) ? readText(fnFile) : ''
-  const fnBaseMarkers = fnSrc.includes('var ERROR_INSPECTING_FORMULAS =')
-    && fnSrc.includes('if (ERROR_INSPECTING_FORMULAS[symbol] && arguments.length > 0)')
-    && fnSrc.includes('callArgs[0] = normalizedError;')
+  const fnBaseMarkers = fnSrc.includes('function isCriteriaArgPosition(symbol, argIndex)')
+    && fnSrc.includes('function normalizeFormulaArgErrors(arg)')
+    && fnSrc.includes('if (isCriteriaArgPosition(symbol, argIndex))')
+    && fnSrc.includes('var normalizedArg = normalizeFormulaArgErrors(rawArg);')
   if (dir === 'es') {
     check(
       fnBaseMarkers
         && fnSrc.includes('var formulajsLib = formulajs.IFERROR ? formulajs : formulajs["default"] || formulajs;')
-        && fnSrc.includes('toFormulaError(callArgs[0])')
+        && fnSrc.includes('toFormulaError(arg)')
         && fnSrc.includes('formulajsLib[symbolParts[0]].apply(formulajsLib, callArgs)'),
       `@fortune-sheet/formula-parser patch markers missing from ${dir}/evaluate-by-operator/operator/formula-function.js`,
     )
   } else {
     check(
       fnBaseMarkers
-        && fnSrc.includes('(0, _error.toFormulaError)(callArgs[0])')
+        && fnSrc.includes('(0, _error.toFormulaError)(arg)')
         && fnSrc.includes('formulajs[symbolParts[0]].apply(formulajs, callArgs)'),
       `@fortune-sheet/formula-parser patch markers missing from ${dir}/evaluate-by-operator/operator/formula-function.js`,
     )
@@ -752,7 +757,8 @@ const formulajsCommonSrc = existsSync(path.join(formulajsLib, 'utils', 'common.j
 check(
   formulajsCommonSrc.includes('exports.roundHalfAwayFromZero = function(')
     && formulajsCommonSrc.includes('exports.excelWildcardToRegExp = function(')
-    && formulajsCommonSrc.includes('exports.compileExcelCriteria = function('),
+    && formulajsCommonSrc.includes('exports.compileExcelCriteria = function(')
+    && formulajsCommonSrc.includes('var valErr = value instanceof Error'),
   '@formulajs/formulajs patch markers missing from lib/utils/common.js',
 )
 const formulajsTextSrc = existsSync(path.join(formulajsLib, 'text.js'))
@@ -769,7 +775,9 @@ const formulajsMathSrc = existsSync(path.join(formulajsLib, 'math-trig.js'))
   : ''
 check(
   formulajsMathSrc.includes('return utils.roundHalfAwayFromZero(number, digits);')
-    && formulajsMathSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
+    && formulajsMathSrc.includes('var matcher = utils.compileExcelCriteria(criteria);')
+    && formulajsMathSrc.includes('function stripAggregateErrors(value)')
+    && formulajsMathSrc.includes('if (sumValue instanceof Error)'),
   '@formulajs/formulajs patch markers missing from lib/math-trig.js',
 )
 const formulajsLookupSrc = existsSync(path.join(formulajsLib, 'lookup-reference.js'))
@@ -784,7 +792,9 @@ const formulajsStatSrc = existsSync(path.join(formulajsLib, 'statistical.js'))
   ? readText(path.join(formulajsLib, 'statistical.js'))
   : ''
 check(
-  formulajsStatSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
+  formulajsStatSrc.includes('var matcher = utils.compileExcelCriteria(criteria);')
+    && formulajsStatSrc.includes('if (v instanceof Error)')
+    && formulajsStatSrc.includes('var someError = utils.anyError.apply(undefined, flatArguments);'),
   '@formulajs/formulajs patch markers missing from lib/statistical.js',
 )
 

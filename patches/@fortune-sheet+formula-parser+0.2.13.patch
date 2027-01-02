@@ -1,5 +1,5 @@
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/error.js b/node_modules/@fortune-sheet/formula-parser/es/error.js
-index aecd95e..11d01f0 100644
+index aecd95e..43b7ea6 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/error.js
 +++ b/node_modules/@fortune-sheet/formula-parser/es/error.js
 @@ -1,3 +1,4 @@
@@ -64,7 +64,6 @@ index aecd95e..11d01f0 100644
 +
 +  return null;
 +}
-\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js
 index 8618270..e28c273 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/add.js
@@ -180,36 +179,97 @@ index 561ec3e..c5d6409 100644
  func.SYMBOL = SYMBOL;
 \ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/formula-function.js b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/formula-function.js
-index ef5b65b..0345fc2 100644
+index ef5b65b..0b81e22 100644
 --- a/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/formula-function.js
 +++ b/node_modules/@fortune-sheet/formula-parser/es/evaluate-by-operator/operator/formula-function.js
-@@ -1,23 +1,43 @@
+@@ -1,23 +1,104 @@
  import * as formulajs from "@formulajs/formulajs";
  import SUPPORTED_FORMULAS from "./../../supported-formulas";
 -import { ERROR_NAME } from "./../../error";
 +import { ERROR_NAME, toFormulaError } from "./../../error";
 +var formulajsLib = formulajs.IFERROR ? formulajs : formulajs["default"] || formulajs;
-+var ERROR_INSPECTING_FORMULAS = {
-+  IFERROR: true,
-+  IFNA: true,
-+  ISERROR: true,
-+  ISERR: true,
-+  ISNA: true,
-+  "ERROR.TYPE": true
-+};
++function isCriteriaArgPosition(symbol, argIndex) {
++  if (symbol === "COUNTIF" || symbol === "SUMIF" || symbol === "AVERAGEIF") {
++    return argIndex === 1;
++  }
++
++  if (symbol === "COUNTIFS") {
++    return argIndex >= 1 && argIndex % 2 === 1;
++  }
++
++  if (symbol === "SUMIFS" || symbol === "AVERAGEIFS" || symbol === "MAXIFS" || symbol === "MINIFS") {
++    return argIndex >= 2 && argIndex % 2 === 0;
++  }
++
++  return false;
++}
++
++function normalizeFormulaArgErrors(arg) {
++  if (arg instanceof Error) {
++    var normalizedErr = toFormulaError(arg);
++    return normalizedErr || arg;
++  }
++
++  if (typeof arg === "string") {
++    if (arg.length >= 4 && arg.charCodeAt(0) === 35) {
++      var normalizedStr = toFormulaError(arg);
++
++      if (normalizedStr) {
++        return normalizedStr;
++      }
++    }
++
++    return arg;
++  }
++
++  if (Array.isArray(arg)) {
++    var copied = null;
++
++    for (var i = 0; i < arg.length; i++) {
++      var item = arg[i];
++      var nextItem = normalizeFormulaArgErrors(item);
++
++      if (nextItem !== item) {
++        if (copied === null) {
++          copied = arg.slice();
++        }
++
++        copied[i] = nextItem;
++      }
++    }
++
++    return copied !== null ? copied : arg;
++  }
++
++  return arg;
++}
++
  export var SYMBOL = SUPPORTED_FORMULAS;
  export default function func(symbol) {
    return function __formulaFunction() {
      symbol = symbol.toUpperCase();
 +    var callArgs = arguments;
++    var copiedArgs = null;
 +
-+    if (ERROR_INSPECTING_FORMULAS[symbol] && arguments.length > 0) {
-+      callArgs = Array.prototype.slice.call(arguments);
-+      var normalizedError = toFormulaError(callArgs[0]);
-+
-+      if (normalizedError) {
-+        callArgs[0] = normalizedError;
++    for (var argIndex = 0; argIndex < arguments.length; argIndex++) {
++      if (isCriteriaArgPosition(symbol, argIndex)) {
++        continue;
 +      }
++
++      var rawArg = arguments[argIndex];
++      var normalizedArg = normalizeFormulaArgErrors(rawArg);
++
++      if (normalizedArg !== rawArg) {
++        if (copiedArgs === null) {
++          copiedArgs = Array.prototype.slice.call(arguments);
++        }
++
++        copiedArgs[argIndex] = normalizedArg;
++      }
++    }
++
++    if (copiedArgs !== null) {
++      callArgs = copiedArgs;
 +    }
 +
      var symbolParts = symbol.split(".");
@@ -231,7 +291,7 @@ index ef5b65b..0345fc2 100644
  
        while (index < length) {
          nestedFormula = nestedFormula[symbolParts[index]];
-@@ -31,7 +51,7 @@ export default function func(symbol) {
+@@ -31,7 +112,7 @@ export default function func(symbol) {
  
        if (nestedFormula) {
          foundFormula = true;
@@ -755,7 +815,7 @@ index e3f8d76..8c928aa 100644
  export default SUPPORTED_FORMULAS;
 \ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/error.js b/node_modules/@fortune-sheet/formula-parser/lib/error.js
-index 5e72dae..2603405 100644
+index 5e72dae..54566f7 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/error.js
 +++ b/node_modules/@fortune-sheet/formula-parser/lib/error.js
 @@ -6,6 +6,11 @@ Object.defineProperty(exports, "__esModule", {
@@ -827,7 +887,6 @@ index 5e72dae..2603405 100644
 +
 +  return null;
 +}
-\ No newline at end of file
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js
 index eb63c5b..7157121 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/add.js
@@ -952,21 +1011,69 @@ index 6193e1e..dfb5522 100644
  }
  
 diff --git a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/formula-function.js b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/formula-function.js
-index b90678e..0ea4a85 100644
+index b90678e..6c78dfd 100644
 --- a/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/formula-function.js
 +++ b/node_modules/@fortune-sheet/formula-parser/lib/evaluate-by-operator/operator/formula-function.js
-@@ -20,12 +20,31 @@ function _getRequireWildcardCache(nodeInterop) { if (typeof WeakMap !== "functio
+@@ -20,12 +20,92 @@ function _getRequireWildcardCache(nodeInterop) { if (typeof WeakMap !== "functio
  
  function _interopRequireWildcard(obj, nodeInterop) { if (!nodeInterop && obj && obj.__esModule) { return obj; } if (obj === null || _typeof(obj) !== "object" && typeof obj !== "function") { return { "default": obj }; } var cache = _getRequireWildcardCache(nodeInterop); if (cache && cache.has(obj)) { return cache.get(obj); } var newObj = {}; var hasPropertyDescriptor = Object.defineProperty && Object.getOwnPropertyDescriptor; for (var key in obj) { if (key !== "default" && Object.prototype.hasOwnProperty.call(obj, key)) { var desc = hasPropertyDescriptor ? Object.getOwnPropertyDescriptor(obj, key) : null; if (desc && (desc.get || desc.set)) { Object.defineProperty(newObj, key, desc); } else { newObj[key] = obj[key]; } } } newObj["default"] = obj; if (cache) { cache.set(obj, newObj); } return newObj; }
  
-+var ERROR_INSPECTING_FORMULAS = {
-+  IFERROR: true,
-+  IFNA: true,
-+  ISERROR: true,
-+  ISERR: true,
-+  ISNA: true,
-+  "ERROR.TYPE": true
-+};
++function isCriteriaArgPosition(symbol, argIndex) {
++  if (symbol === "COUNTIF" || symbol === "SUMIF" || symbol === "AVERAGEIF") {
++    return argIndex === 1;
++  }
++
++  if (symbol === "COUNTIFS") {
++    return argIndex >= 1 && argIndex % 2 === 1;
++  }
++
++  if (symbol === "SUMIFS" || symbol === "AVERAGEIFS" || symbol === "MAXIFS" || symbol === "MINIFS") {
++    return argIndex >= 2 && argIndex % 2 === 0;
++  }
++
++  return false;
++}
++
++function normalizeFormulaArgErrors(arg) {
++  if (arg instanceof Error) {
++    var normalizedErr = (0, _error.toFormulaError)(arg);
++    return normalizedErr || arg;
++  }
++
++  if (typeof arg === "string") {
++    if (arg.length >= 4 && arg.charCodeAt(0) === 35) {
++      var normalizedStr = (0, _error.toFormulaError)(arg);
++
++      if (normalizedStr) {
++        return normalizedStr;
++      }
++    }
++
++    return arg;
++  }
++
++  if (Array.isArray(arg)) {
++    var copied = null;
++
++    for (var i = 0; i < arg.length; i++) {
++      var item = arg[i];
++      var nextItem = normalizeFormulaArgErrors(item);
++
++      if (nextItem !== item) {
++        if (copied === null) {
++          copied = arg.slice();
++        }
++
++        copied[i] = nextItem;
++      }
++    }
++
++    return copied !== null ? copied : arg;
++  }
++
++  return arg;
++}
++
  var SYMBOL = _supportedFormulas["default"];
  exports.SYMBOL = SYMBOL;
  
@@ -974,20 +1081,33 @@ index b90678e..0ea4a85 100644
    return function __formulaFunction() {
      symbol = symbol.toUpperCase();
 +    var callArgs = arguments;
++    var copiedArgs = null;
 +
-+    if (ERROR_INSPECTING_FORMULAS[symbol] && arguments.length > 0) {
-+      callArgs = Array.prototype.slice.call(arguments);
-+      var normalizedError = (0, _error.toFormulaError)(callArgs[0]);
-+
-+      if (normalizedError) {
-+        callArgs[0] = normalizedError;
++    for (var argIndex = 0; argIndex < arguments.length; argIndex++) {
++      if (isCriteriaArgPosition(symbol, argIndex)) {
++        continue;
 +      }
++
++      var rawArg = arguments[argIndex];
++      var normalizedArg = normalizeFormulaArgErrors(rawArg);
++
++      if (normalizedArg !== rawArg) {
++        if (copiedArgs === null) {
++          copiedArgs = Array.prototype.slice.call(arguments);
++        }
++
++        copiedArgs[argIndex] = normalizedArg;
++      }
++    }
++
++    if (copiedArgs !== null) {
++      callArgs = copiedArgs;
 +    }
 +
      var symbolParts = symbol.split(".");
      var foundFormula = false;
      var result;
-@@ -33,7 +52,7 @@ function func(symbol) {
+@@ -33,7 +113,7 @@ function func(symbol) {
      if (symbolParts.length === 1) {
        if (formulajs[symbolParts[0]]) {
          foundFormula = true;
@@ -996,7 +1116,7 @@ index b90678e..0ea4a85 100644
        }
      } else {
        var length = symbolParts.length;
-@@ -52,7 +71,7 @@ function func(symbol) {
+@@ -52,7 +132,7 @@ function func(symbol) {
  
        if (nestedFormula) {
          foundFormula = true;
