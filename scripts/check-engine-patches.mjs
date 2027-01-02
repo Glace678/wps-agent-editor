@@ -292,7 +292,13 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('if (resolveBool(runProperties.strike) || resolveBool(runProperties.dstrike))')
+      && source.includes('const dstrikeVal = resolveBooleanLike(runProperties?.dstrike);')
+      && source.includes('if (run.strike || run.dstrike) decorations.push("line-through");')
+      && source.includes('if (run.dstrike) element.style.textDecorationStyle = "double";')
+      && source.includes('element.style.webkitTextStroke = "0.5px currentColor";')
+      && source.includes('textRun.dstrike ? 1 : 0,'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -398,7 +404,13 @@ for (const chunk of converterChunks) {
       && source.includes('__superdoc_hydrated_blob_registry__')
       && source.includes('#appendXml(node, out, insideDeletion = false, isRoot = false)')
       && source.includes('this._transientExportMedia = transientMedia;')
-      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);'),
+      && source.includes('const deferXmlSerialization = Boolean(exportOptions?.deferXmlSerialization);')
+      && source.includes('dstrike: runProps.dstrike,')
+      && source.includes('outline: runProps.outline,')
+      && source.includes('shadow: runProps.shadow,')
+      && source.includes('emboss: runProps.emboss,')
+      && source.includes('imprint: runProps.imprint,')
+      && source.includes('current.dstrike === next.dstrike && current.outline === next.outline && current.shadow === next.shadow && current.emboss === next.emboss && current.imprint === next.imprint'),
     `superdoc SuperConverter patch markers missing from ${chunk}`,
   )
 }
