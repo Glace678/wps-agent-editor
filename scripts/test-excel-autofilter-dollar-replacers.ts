@@ -7,7 +7,10 @@ import {
   xlsxBufferToSheets,
 } from '../src/lightweight-office/utils/xlsx-convert'
 import { asArrayBuffer } from '../src/lightweight-office/utils/xlsx-coordinates'
-import { patchAutoFilterCriteriaInXlsxBuffer } from '../src/lightweight-office/utils/xlsx-layout'
+import {
+  matchesExcelWildcard,
+  patchAutoFilterCriteriaInXlsxBuffer,
+} from '../src/lightweight-office/utils/xlsx-layout'
 
 function buildDollarCriteriaSheet(): Sheet {
   return {
@@ -179,9 +182,114 @@ async function testNamespacedRegexCallbackReplacer(): Promise<void> {
   )
 }
 
+function testExcelWildcardSemantics(): void {
+  // Basic * and ? wildcards and consecutive * collapsing.
+  assert.equal(matchesExcelWildcard('hello world', 'hello*'), true)
+  assert.equal(matchesExcelWildcard('hello world', '*world'), true)
+  assert.equal(matchesExcelWildcard('hello world', '*lo*wo*'), true)
+  assert.equal(matchesExcelWildcard('hello world', '****hello***world****'), true)
+  assert.equal(matchesExcelWildcard('hello', 'h?llo'), true)
+  assert.equal(matchesExcelWildcard('hllo', 'h?llo'), false)
+  assert.equal(matchesExcelWildcard('hello', 'h??lo'), true)
+  assert.equal(matchesExcelWildcard('hello', 'h?lo'), false)
+
+  // Empty string edge cases.
+  assert.equal(matchesExcelWildcard('', ''), true)
+  assert.equal(matchesExcelWildcard('', '*'), true)
+  assert.equal(matchesExcelWildcard('', '***'), true)
+  assert.equal(matchesExcelWildcard('', '?'), false)
+  assert.equal(matchesExcelWildcard('a', ''), false)
+
+  // Tilde (~) escape sequences and trailing lone ~.
+  assert.equal(matchesExcelWildcard('a*b', 'a~*b'), true)
+  assert.equal(matchesExcelWildcard('axxxb', 'a~*b'), false)
+  assert.equal(matchesExcelWildcard('a?b', 'a~?b'), true)
+  assert.equal(matchesExcelWildcard('axb', 'a~?b'), false)
+  assert.equal(matchesExcelWildcard('a~b', 'a~~b'), true)
+  assert.equal(matchesExcelWildcard('a~~b', 'a~~b'), false)
+  assert.equal(matchesExcelWildcard('~*', '~~~*'), true)
+  assert.equal(matchesExcelWildcard('~abc', '~~~*'), false)
+  assert.equal(matchesExcelWildcard('abc', '~a~b~c'), true)
+  assert.equal(matchesExcelWildcard('ABC', '~a~b~c'), true)
+  assert.equal(matchesExcelWildcard('~a', '~a'), false)
+  assert.equal(matchesExcelWildcard('trail~', 'trail~'), true)
+  assert.equal(matchesExcelWildcard('trail', 'trail~'), false)
+
+  // Case-insensitivity including multi-code-unit Unicode lowercase folding ('İ' -> 'i\u0307').
+  assert.equal(matchesExcelWildcard('Hello World', 'HELLO*WORLD'), true)
+  assert.equal(matchesExcelWildcard('İSTANBUL', 'i\u0307stan*'), true)
+  assert.equal(matchesExcelWildcard('i\u0307stanbul', 'İSTAN*'), true)
+  assert.equal(matchesExcelWildcard('İ', '~İ'), true)
+
+  // Multiline cells containing \n and \r match * and ? like Excel AutoFilter.
+  assert.equal(matchesExcelWildcard('line1\nline2', 'line1*line2'), true)
+  assert.equal(matchesExcelWildcard('line1\nline2', 'line1?line2'), true)
+  assert.equal(matchesExcelWildcard('line1\r\nline2', 'line1??line2'), true)
+  assert.equal(matchesExcelWildcard('line1\r\nline2\nline3', '*line2*'), true)
+}
+
+async function testExcelWildcardRedosProtection(): Promise<void> {
+  const adversarialText = 'a'.repeat(64)
+  const adversarialPattern = `${'*a'.repeat(30)}*b`
+
+  // Direct matcher must finish in polynomial time without exponential backtracking.
+  const directStart = performance.now()
+  const directMatched = matchesExcelWildcard(adversarialText, adversarialPattern)
+  const directElapsedMs = performance.now() - directStart
+  assert.equal(directMatched, false)
+  assert.ok(
+    directElapsedMs < 50,
+    `matchesExcelWildcard took ${directElapsedMs.toFixed(2)}ms on adversarial input (expected < 50ms)`,
+  )
+
+  // End-to-end .xlsx import with <customFilter val="..."/> must also stay fast and accurate.
+  const wb = new ExcelJS.Workbook()
+  const ws = wb.addWorksheet('WildcardRedos')
+  ws.getCell('A1').value = 'Header'
+  ws.getCell('A2').value = adversarialText
+  ws.getCell('A3').value = `${'a'.repeat(32)}b`
+  ws.autoFilter = 'A1:A3'
+
+  const rawBuf = asArrayBuffer((await wb.xlsx.writeBuffer()) as ArrayBuffer | Uint8Array)
+  const zip = await JSZip.loadAsync(rawBuf)
+  const rawXml = await zip.file('xl/worksheets/sheet1.xml')?.async('string')
+  assert.ok(rawXml, 'sheet1.xml should exist in ReDoS test workbook')
+
+  const customFilterXml = [
+    '<autoFilter ref="A1:A3">',
+    '<filterColumn colId="0">',
+    '<customFilters>',
+    `<customFilter operator="equal" val="${adversarialPattern}"/>`,
+    '</customFilters>',
+    '</filterColumn>',
+    '</autoFilter>',
+  ].join('')
+  const injectedXml = rawXml.replace('<autoFilter ref="A1:A3"/>', () => customFilterXml)
+  assert.ok(
+    injectedXml.includes(customFilterXml),
+    'ReDoS test workbook should contain injected <customFilter> XML',
+  )
+  zip.file('xl/worksheets/sheet1.xml', injectedXml)
+  const maliciousBuf = await zip.generateAsync({ type: 'arraybuffer' })
+
+  const importStart = performance.now()
+  const importedSheets = await xlsxBufferToSheets(maliciousBuf)
+  const importElapsedMs = performance.now() - importStart
+  assert.equal(importedSheets.length, 1)
+  assert.ok(
+    importElapsedMs < 500,
+    `xlsxBufferToSheets took ${importElapsedMs.toFixed(2)}ms on adversarial customFilter (expected < 500ms)`,
+  )
+  // Row 1 (A2 = 'a'.repeat(64)) does not match and should be hidden; Row 2 (A3 = 'a'.repeat(32) + 'b') matches.
+  assert.equal(importedSheets[0].config?.rowhidden?.['1'], 0)
+  assert.equal(importedSheets[0].config?.rowhidden?.['2'], undefined)
+}
+
 async function main(): Promise<void> {
   await testExactLeafCallbackReplacer()
   await testNamespacedRegexCallbackReplacer()
+  testExcelWildcardSemantics()
+  await testExcelWildcardRedosProtection()
   console.log('test-excel-autofilter-dollar-replacers: all assertions passed')
 }
 
