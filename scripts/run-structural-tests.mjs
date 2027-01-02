@@ -224,6 +224,7 @@ export const STRUCTURAL_TESTS = [
   'test-popover-modal-coordination.ts',
   'test-pptx-echarts-lazy-load.mjs',
   'test-pptx-renderer-tab-indent.mjs',
+  'test-presentation-animation-zip-bounds.ts',
   'test-presentation-animation.ts',
   'test-presentation-inline-commit-lockout.mjs',
   'test-presentation-inline-field.mjs',
