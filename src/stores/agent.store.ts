@@ -23,11 +23,16 @@ import { stripToolFencesLive } from '@/lib/tool-fence-sanitizer'
 
 export const MAX_MESSAGES_PER_AGENT = 200
 export const MAX_DOCUMENT_PROPOSALS = 50
+export const MAX_COLLABORATION_RUN_IDS = 64
 export const AGENT_EDIT_POLICY_STORAGE_KEY = 'wae:agent-edit-policy'
 
 export type DocumentProposalDecision = 'approved' | 'rejected' | 'cancelled' | 'stale'
 
 const pendingProposalResolvers = new Map<string, (decision: DocumentProposalDecision) => void>()
+
+export function getPendingProposalResolverCount(): number {
+  return pendingProposalResolvers.size
+}
 
 export function registerDocumentProposalWaiter(proposalId: string): Promise<DocumentProposalDecision> {
   return new Promise<DocumentProposalDecision>((resolve) => {
@@ -290,6 +295,27 @@ function markRunClosed(runId: string | null | undefined): void {
     if (oldest === undefined) break
     closedRunIds.delete(oldest)
   }
+}
+
+function recordCollaborationRunId(
+  current: Record<string, true>,
+  runId: string,
+  protectedRunId?: string | null,
+): Record<string, true> {
+  if (!runId || current[runId]) return current
+  const next: Record<string, true> = { ...current, [runId]: true }
+  const keys = Object.keys(next)
+  if (keys.length <= MAX_COLLABORATION_RUN_IDS) {
+    return next
+  }
+  let excess = keys.length - MAX_COLLABORATION_RUN_IDS
+  for (const key of keys) {
+    if (excess <= 0) break
+    if (key === runId || (protectedRunId && key === protectedRunId)) continue
+    delete next[key]
+    excess -= 1
+  }
+  return next
 }
 
 function markStreamKeyClosed(streamKey: string | null | undefined): void {
@@ -931,7 +957,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       closedRunIds.delete(runId)
       closedStreamKeys.delete(runId)
       if (mode === 'collaboration' && !state.collaborationRunIds[runId]) {
-        nextCollaborationRunIds = { ...state.collaborationRunIds, [runId]: true }
+        nextCollaborationRunIds = recordCollaborationRunId(state.collaborationRunIds, runId, runId)
       }
     }
     return {
@@ -1004,25 +1030,26 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       attachmentDrafts: { ...state.attachmentDrafts, [agentId]: [] },
     }
   }),
-  addCollaborationEvent: (event) => set((state) => (
-    isStaleStreamRun(state.activeRunId, event.runId)
-      ? state
-      : {
-          collaborationEvents: applyCollaborationEvents(state.collaborationEvents, [event]),
-          ...(event.runId && !state.collaborationRunIds[event.runId]
-            ? { collaborationRunIds: { ...state.collaborationRunIds, [event.runId]: true } }
-            : {}),
-        }
-  )),
+  addCollaborationEvent: (event) => set((state) => {
+    if (isStaleStreamRun(state.activeRunId, event.runId)) {
+      return state
+    }
+    const nextRunIds = event.runId
+      ? recordCollaborationRunId(state.collaborationRunIds, event.runId, state.activeRunId)
+      : state.collaborationRunIds
+    return {
+      collaborationEvents: applyCollaborationEvents(state.collaborationEvents, [event]),
+      ...(nextRunIds !== state.collaborationRunIds ? { collaborationRunIds: nextRunIds } : {}),
+    }
+  }),
   addCollaborationEventBatch: (events) => set((state) => {
     if (events.length === 0) return state
     const activeEvents = events.filter((event) => !isStaleStreamRun(state.activeRunId, event.runId))
     if (activeEvents.length === 0) return state
     let nextRunIds = state.collaborationRunIds
     for (const event of activeEvents) {
-      if (event.runId && !nextRunIds[event.runId]) {
-        if (nextRunIds === state.collaborationRunIds) nextRunIds = { ...state.collaborationRunIds }
-        nextRunIds[event.runId] = true
+      if (event.runId) {
+        nextRunIds = recordCollaborationRunId(nextRunIds, event.runId, state.activeRunId)
       }
     }
     return {
@@ -1030,27 +1057,49 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       ...(nextRunIds !== state.collaborationRunIds ? { collaborationRunIds: nextRunIds } : {}),
     }
   }),
-  markCollaborationRunId: (runId) => set((state) => (
-    !runId || state.collaborationRunIds[runId]
-      ? state
-      : { collaborationRunIds: { ...state.collaborationRunIds, [runId]: true } }
-  )),
-  clearCollaborationEvents: () => set({ collaborationEvents: [] }),
+  markCollaborationRunId: (runId) => set((state) => {
+    if (!runId || state.collaborationRunIds[runId]) return state
+    const nextRunIds = recordCollaborationRunId(state.collaborationRunIds, runId, state.activeRunId)
+    return nextRunIds === state.collaborationRunIds ? state : { collaborationRunIds: nextRunIds }
+  }),
+  clearCollaborationEvents: () => set((state) => {
+    const preserved: Record<string, true> = {}
+    if (state.activeRunMode === 'collaboration' && state.activeRunId) {
+      preserved[state.activeRunId] = true
+    }
+    for (const proposal of state.documentProposals) {
+      if (proposal.runId && state.collaborationRunIds[proposal.runId]) {
+        preserved[proposal.runId] = true
+      }
+    }
+    return {
+      collaborationEvents: [],
+      collaborationRunIds: preserved,
+    }
+  }),
   setEditPolicy: (policy) => {
     const normalized: AgentEditPolicy = policy === 'confirm' ? 'confirm' : 'auto-apply'
     persistEditPolicy(normalized)
     set({ editPolicy: normalized })
   },
-  upsertDocumentProposal: (proposal) => set((state) => {
-    const idx = state.documentProposals.findIndex((item) => item.operationId === proposal.operationId)
-    const next = idx >= 0
-      ? state.documentProposals.map((item, i) => (i === idx ? proposal : item))
-      : [...state.documentProposals, proposal]
-    const trimmed = next.length > MAX_DOCUMENT_PROPOSALS
-      ? next.slice(next.length - MAX_DOCUMENT_PROPOSALS)
-      : next
-    return { documentProposals: trimmed }
-  }),
+  upsertDocumentProposal: (proposal) => {
+    let evicted: DocumentEditProposal[] = []
+    set((state) => {
+      const idx = state.documentProposals.findIndex((item) => item.operationId === proposal.operationId)
+      const next = idx >= 0
+        ? state.documentProposals.map((item, i) => (i === idx ? proposal : item))
+        : [...state.documentProposals, proposal]
+      if (next.length > MAX_DOCUMENT_PROPOSALS) {
+        const cutoff = next.length - MAX_DOCUMENT_PROPOSALS
+        evicted = next.slice(0, cutoff)
+        return { documentProposals: next.slice(cutoff) }
+      }
+      return { documentProposals: next }
+    })
+    for (const item of evicted) {
+      settleProposalResolver(item.operationId, 'cancelled')
+    }
+  },
   updateDocumentProposalStatus: (operationId, status, extra) => set((state) => {
     const idx = state.documentProposals.findIndex((item) => item.operationId === operationId)
     if (idx < 0) return state
@@ -1091,6 +1140,10 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     const matching = get().documentProposals.filter(
       (proposal) => proposal.status === 'pending' && proposal.operationId === operationId,
     )
+    if (matching.length === 0) {
+      settleProposalResolver(operationId, 'cancelled')
+      return
+    }
     for (const proposal of matching) {
       if (!settleProposalResolver(proposal.operationId, 'cancelled')) {
         get().updateDocumentProposalStatus(proposal.operationId, 'cancelled', { updatedAt: now })
@@ -1100,7 +1153,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   invalidatePendingDocumentProposals: (reason = 'stale', keepFilePath = null) => {
     const now = Date.now()
     const keepKey = keepFilePath ? pathKey(keepFilePath) : null
-    const pending = get().documentProposals.filter((proposal) => {
+    const currentProposals = get().documentProposals
+    const pending = currentProposals.filter((proposal) => {
       if (proposal.status !== 'pending') return false
       if (!keepKey) return true
       const proposalPath = proposal.preview.filePath
@@ -1110,6 +1164,18 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     for (const proposal of pending) {
       if (!settleProposalResolver(proposal.operationId, reason)) {
         get().updateDocumentProposalStatus(proposal.operationId, reason, { updatedAt: now })
+      }
+    }
+    if (!keepKey) {
+      for (const id of [...pendingProposalResolvers.keys()]) {
+        settleProposalResolver(id, reason)
+      }
+    } else {
+      const activeOperationIds = new Set(currentProposals.map((proposal) => proposal.operationId))
+      for (const id of [...pendingProposalResolvers.keys()]) {
+        if (!activeOperationIds.has(id)) {
+          settleProposalResolver(id, reason)
+        }
       }
     }
   },

@@ -67,6 +67,7 @@ export interface AgentCommandHandler {
   evictIdle: (maxAgeMs: number, now?: number) => number
   clear: () => void
   getSettledStats: () => SettledCacheStats
+  getInFlightCount: () => number
 }
 
 interface SettledCommandEntry {
@@ -602,10 +603,13 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
     bytes: settledBytes,
   })
 
+  const getInFlightCount = (): number => inFlight.size
+
   return Object.assign(handler, {
     evictIdle,
     clear,
     getSettledStats,
+    getInFlightCount,
   })
 }
 
