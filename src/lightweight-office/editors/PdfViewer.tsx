@@ -1573,18 +1573,19 @@ export function PdfViewer({
 
   const pagesGeometryKey = useMemo(() => computePagesGeometryKey(pages), [pages])
 
-  usePdfPageVisibility({
-    scrollRef, pages, pagesGeometryKey, currentPageRef, setCurrentPage, setTextViewport, setVisiblePages, setRenderTargets, displayWidth,
-    viewportHeight, layout, rotation, anchoredPageRef,
-  })
-
-  // F10: content-relative page bands (px) for text-layer line virtualization and
-  // O(log N) zoom scroll anchoring (shared analytical geometry, no forced sync layout).
+  // F10: content-relative page bands (px) for visibility tracking, text-layer
+  // line virtualization, and O(log N) zoom scroll anchoring (shared analytical
+  // geometry, no forced sync layout).
   const pageBands = useMemo(
     () => computePdfPageBands(pages, rotation, displayWidth, layout),
     [displayWidth, layout, pages, rotation],
   )
   pageBandsRef.current = pageBands
+
+  usePdfPageVisibility({
+    scrollRef, pages, pagesGeometryKey, pageBands, currentPageRef, setCurrentPage, setTextViewport, setVisiblePages, setRenderTargets, displayWidth,
+    viewportHeight, layout, rotation, anchoredPageRef,
+  })
 
   // Extra px kept above/below the viewport when virtualizing text lines, so
   // fast scroll and drag-select do not empty the layer.

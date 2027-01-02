@@ -183,6 +183,7 @@ interface PdfPageVisibilityOptions {
   scrollRef: React.RefObject<HTMLDivElement>
   pages: PdfPageInfo[]
   pagesGeometryKey?: string
+  pageBands?: readonly PdfPageBand[]
   currentPageRef: React.MutableRefObject<number>
   setCurrentPage: React.Dispatch<React.SetStateAction<number>>
   setTextViewport: React.Dispatch<React.SetStateAction<{ top: number; bottom: number; }>>
@@ -196,7 +197,7 @@ interface PdfPageVisibilityOptions {
 }
 
 export function usePdfPageVisibility({
-    scrollRef, pages, pagesGeometryKey, currentPageRef, setCurrentPage, setTextViewport, setVisiblePages, setRenderTargets, displayWidth,
+    scrollRef, pages, pagesGeometryKey, pageBands: providedPageBands, currentPageRef, setCurrentPage, setTextViewport, setVisiblePages, setRenderTargets, displayWidth,
     viewportHeight, layout, rotation, anchoredPageRef
 }: PdfPageVisibilityOptions) {
   const geometryKey = useMemo(
@@ -207,7 +208,11 @@ export function usePdfPageVisibility({
     const element = scrollRef.current
     if (!element || pages.length === 0) return
     let frame = 0
-    let pageBands = measurePageBands(element)
+    const hasValidProvidedBands =
+      providedPageBands !== undefined && providedPageBands.length === pages.length
+    let pageBands: readonly PdfPageBand[] = hasValidProvidedBands
+      ? providedPageBands
+      : measurePageBands(element)
     let committedTextViewport: TextViewportBand | null = null
     const update = () => {
       frame = 0
@@ -258,5 +263,5 @@ export function usePdfPageVisibility({
       element.removeEventListener('scroll', schedule)
       if (frame) cancelAnimationFrame(frame)
     }
-  }, [displayWidth, geometryKey, layout, pages.length, rotation, viewportHeight])
+  }, [displayWidth, geometryKey, layout, pages.length, providedPageBands, rotation, viewportHeight])
 }
