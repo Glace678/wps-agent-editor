@@ -1,7 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import {
-  createScenarioIsolation,
   findResidualLockOrTempFiles,
   readFileSessionProof,
   sha256Buffer,
@@ -12,6 +11,7 @@ import {
   waitForCondition,
   withTimeout,
 } from '../lib/webdriver.mjs'
+import { runIsolatedScenario } from './lifecycle.mjs'
 
 export const SCENARIO_ID = 'multi-window-path-locks'
 
@@ -57,18 +57,9 @@ function buildFullPayload(windowTag, revision) {
 }
 
 export async function runScenario(harness, options = {}) {
-  const startedAt = new Date().toISOString()
-  const startedMs = Date.now()
   const lockTimeoutMs = options.lockTimeoutMs ?? 20_000
-  const isolation = createScenarioIsolation(SCENARIO_ID, {
-    baseTempDir: options.baseTempDir,
-    keepTempDir: options.keepTempDir === true,
-  })
 
-  const assertions = []
-  let session = null
-
-  try {
+  return runIsolatedScenario(SCENARIO_METADATA, options, async ({ isolation, assertions, setSession }) => {
     const initialPayload = buildFullPayload('baseline', 0)
     const targetPath = isolation.writeWorkspaceFixture('contended.txt', initialPayload)
     const renamedName = 'contended-renamed.txt'
@@ -86,12 +77,13 @@ export async function runScenario(harness, options = {}) {
     }
     validPayloads.add(secondaryPayload)
 
-    session = await harness.launch({
+    const session = await harness.launch({
       scenarioId: SCENARIO_ID,
       args: [targetPath],
       env: isolation.env,
       isolation,
     })
+    setSession(session)
 
     const initialHandles = await session.getWindowHandles()
     assertCondition(initialHandles.length >= 1, 'Main window handle must exist after launch')
@@ -197,29 +189,11 @@ export async function runScenario(harness, options = {}) {
     })
 
     return {
-      id: SCENARIO_ID,
-      prGroup: SCENARIO_METADATA.prGroup,
-      riskPriority: SCENARIO_METADATA.riskPriority,
-      status: 'passed',
-      platform: process.platform,
-      startedAt,
-      finishedAt: new Date().toISOString(),
-      durationMs: Date.now() - startedMs,
-      isolationDir: isolation.rootDir,
-      assertions,
-      backendProof: {
-        finalFilePath: finalPath,
-        finalFileSha256: sha256Buffer(finalBytes),
-        renamedExists,
-        residualLockOrTempFiles: residualFiles,
-        fileSession: sessionProof,
-      },
-      pendingRealDeviceChecks: SCENARIO_METADATA.pendingRealDeviceChecks,
+      finalFilePath: finalPath,
+      finalFileSha256: sha256Buffer(finalBytes),
+      renamedExists,
+      residualLockOrTempFiles: residualFiles,
+      fileSession: sessionProof,
     }
-  } finally {
-    if (session) {
-      await session.close()
-    }
-    isolation.cleanup()
-  }
+  })
 }
