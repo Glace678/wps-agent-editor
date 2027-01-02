@@ -512,33 +512,222 @@ export function serializeRangeToClipboardHtml(
   return sanitizeClipboardHtml(html, options).trim()
 }
 
+function getDefaultClipboard(): Pick<Clipboard, 'write' | 'writeText'> | undefined {
+  if (typeof navigator === 'undefined') {
+    return undefined
+  }
+  return navigator.clipboard
+}
+
+function getDefaultDocument(): Document | undefined {
+  if (typeof document === 'undefined') {
+    return undefined
+  }
+  return document
+}
+
+interface TextControlSelectionSnapshot {
+  element: HTMLInputElement | HTMLTextAreaElement
+  start: number | null
+  end: number | null
+  direction: 'forward' | 'backward' | 'none' | null
+}
+
+function captureTextControlSelection(activeElement: Element | null): TextControlSelectionSnapshot | null {
+  if (
+    !activeElement ||
+    !('setSelectionRange' in activeElement) ||
+    typeof activeElement.setSelectionRange !== 'function' ||
+    !('selectionStart' in activeElement) ||
+    !('selectionEnd' in activeElement)
+  ) {
+    return null
+  }
+  try {
+    const inputLike = activeElement as HTMLInputElement | HTMLTextAreaElement
+    return {
+      element: inputLike,
+      start: inputLike.selectionStart,
+      end: inputLike.selectionEnd,
+      direction: inputLike.selectionDirection ?? null,
+    }
+  } catch (error) {
+    // Non-text input types (e.g. checkbox, number) throw InvalidStateError on selectionStart/End.
+    void error
+    return null
+  }
+}
+
+function copyTextViaExecCommand(plainText: string, doc: Document | undefined, cause?: unknown): void {
+  if (!doc || !doc.body || typeof doc.execCommand !== 'function') {
+    if (cause instanceof Error) {
+      throw cause
+    }
+    throw new Error('Clipboard write failed')
+  }
+
+  const activeElement = doc.activeElement
+  const savedTextControl = captureTextControlSelection(activeElement)
+  const view = doc.defaultView ?? (typeof window !== 'undefined' ? window : null)
+  const domSelection = view && typeof view.getSelection === 'function' ? view.getSelection() : null
+  const savedRanges: Range[] = []
+  if (domSelection) {
+    for (let i = 0; i < domSelection.rangeCount; i += 1) {
+      try {
+        savedRanges.push(domSelection.getRangeAt(i).cloneRange())
+      } catch (error) {
+        void error
+      }
+    }
+  }
+
+  const textarea = doc.createElement('textarea')
+  textarea.value = plainText
+  textarea.readOnly = true
+  textarea.setAttribute('readonly', '')
+  textarea.setAttribute('aria-hidden', 'true')
+  textarea.tabIndex = -1
+  textarea.style.position = 'fixed'
+  textarea.style.top = '0'
+  textarea.style.left = '-9999px'
+  textarea.style.opacity = '0'
+  textarea.style.pointerEvents = 'none'
+  doc.body.appendChild(textarea)
+
+  try {
+    if (typeof textarea.focus === 'function') {
+      try {
+        textarea.focus({ preventScroll: true })
+      } catch (focusError) {
+        void focusError
+        textarea.focus()
+      }
+    }
+    textarea.select()
+    if (typeof textarea.setSelectionRange === 'function') {
+      textarea.setSelectionRange(0, plainText.length)
+    }
+    const copied = doc.execCommand('copy')
+    if (!copied) {
+      if (cause instanceof Error) {
+        throw cause
+      }
+      throw new Error('Clipboard write failed')
+    }
+  } finally {
+    textarea.remove()
+    if (
+      activeElement &&
+      activeElement !== doc.body &&
+      activeElement.isConnected &&
+      'focus' in activeElement &&
+      typeof activeElement.focus === 'function'
+    ) {
+      try {
+        ;(activeElement as HTMLElement).focus({ preventScroll: true })
+      } catch (focusError) {
+        void focusError
+        try {
+          ;(activeElement as HTMLElement).focus()
+        } catch (fallbackFocusError) {
+          void fallbackFocusError
+        }
+      }
+    }
+    if (savedTextControl && activeElement && activeElement.isConnected) {
+      try {
+        savedTextControl.element.setSelectionRange(
+          savedTextControl.start,
+          savedTextControl.end,
+          savedTextControl.direction ?? undefined,
+        )
+      } catch (selectionError) {
+        void selectionError
+      }
+    }
+    if (domSelection && savedRanges.length > 0) {
+      try {
+        const validRanges = savedRanges.filter(
+          (range) => doc.contains(range.startContainer) && doc.contains(range.endContainer),
+        )
+        if (validRanges.length > 0) {
+          domSelection.removeAllRanges()
+          for (const range of validRanges) {
+            domSelection.addRange(range)
+          }
+        }
+      } catch (rangeError) {
+        void rangeError
+      }
+    }
+  }
+}
+
+/**
+ * Write plain text to the clipboard using `navigator.clipboard.writeText` when available,
+ * falling back to a hidden `<textarea>` + `document.execCommand('copy')` (with focus and
+ * selection restoration) when the async Clipboard API is unavailable or rejected.
+ */
+export async function writeTextToClipboard(
+  plainText: string,
+  clipboard?: Pick<Clipboard, 'writeText'> | null,
+  doc?: Document | null,
+): Promise<void> {
+  const resolvedClipboard = arguments.length >= 2 ? (clipboard ?? undefined) : getDefaultClipboard()
+  const resolvedDoc = arguments.length >= 3 ? (doc ?? undefined) : getDefaultDocument()
+
+  let asyncError: unknown
+  if (resolvedClipboard && typeof resolvedClipboard.writeText === 'function') {
+    try {
+      await resolvedClipboard.writeText(plainText)
+      return
+    } catch (error) {
+      asyncError = error
+    }
+  }
+  copyTextViaExecCommand(plainText, resolvedDoc, asyncError)
+}
+
 /**
  * Write both `text/html` and `text/plain` using `ClipboardItem` when supported,
- * falling back to `navigator.clipboard.writeText` when `ClipboardItem` or
- * `navigator.clipboard.write` is absent or unavailable in the host WebView.
+ * falling back to `writeTextToClipboard` (async `writeText` with synchronous
+ * `document.execCommand('copy')` fallback) when `ClipboardItem` or
+ * `navigator.clipboard.write` is absent, unavailable, or rejected in the host WebView.
  */
 export async function writeFormattedClipboardPayload(
   plainText: string,
   html: string,
-  clipboard: Pick<Clipboard, 'write' | 'writeText'> | undefined = typeof navigator !== 'undefined' ? navigator.clipboard : undefined,
+  clipboard?: Pick<Clipboard, 'write' | 'writeText'> | null,
+  doc?: Document | null,
 ): Promise<void> {
-  if (!clipboard) {
-    throw new Error('Clipboard API unavailable')
-  }
+  const resolvedClipboard = arguments.length >= 3 ? (clipboard ?? undefined) : getDefaultClipboard()
+  const resolvedDoc = arguments.length >= 4 ? (doc ?? undefined) : getDefaultDocument()
+
   const hasClipboardItem = typeof ClipboardItem === 'function' && typeof Blob === 'function'
-  if (html && hasClipboardItem && typeof clipboard.write === 'function') {
+  let writeError: unknown
+  if (resolvedClipboard && html && hasClipboardItem && typeof resolvedClipboard.write === 'function') {
     try {
       const item = new ClipboardItem({
         'text/html': new Blob([html], { type: 'text/html' }),
         'text/plain': new Blob([plainText], { type: 'text/plain' }),
       })
-      await clipboard.write([item])
+      await resolvedClipboard.write([item])
       return
-    } catch {
-      // Fall back to writeText below when ClipboardItem/write is rejected or unsupported.
+    } catch (error) {
+      writeError = error
     }
   }
-  await clipboard.writeText(plainText)
+  try {
+    await writeTextToClipboard(plainText, resolvedClipboard, resolvedDoc)
+  } catch (fallbackError) {
+    if (fallbackError instanceof Error) {
+      throw fallbackError
+    }
+    if (writeError instanceof Error) {
+      throw writeError
+    }
+    throw new Error('Clipboard write failed')
+  }
 }
 
 /**

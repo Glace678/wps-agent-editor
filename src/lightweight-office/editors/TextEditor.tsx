@@ -44,6 +44,7 @@ import {
   serializeRangeToClipboardHtml,
   spliceMarkdownPaste,
   writeFormattedClipboardPayload,
+  writeTextToClipboard,
 } from './text-editor/clipboard-paste'
 import { elementForNode, rangeInsideRoot } from './text-editor/preview-dom'
 import { NOTEPAD_FONT_POINT_TO_PIXEL } from './text-editor/zoom'
@@ -1432,7 +1433,7 @@ export function TextEditor({
           const html = serializeRangeToClipboardHtml(range, previewRef.current)
           await writeFormattedClipboardPayload(selectedText, html)
         } else {
-          await navigator.clipboard.writeText(selectedText)
+          await writeTextToClipboard(selectedText)
         }
       } catch {
         setClipboardIssue(t('errors.clipboard-write-failed'))
@@ -1442,7 +1443,7 @@ export function TextEditor({
     const range = currentSelection()
     if (range.start === range.end) return
     try {
-      await navigator.clipboard.writeText(textRef.current.slice(range.start, range.end))
+      await writeTextToClipboard(textRef.current.slice(range.start, range.end))
     } catch {
       setClipboardIssue(t('errors.clipboard-write-failed'))
     }
@@ -1459,7 +1460,7 @@ export function TextEditor({
           const html = serializeRangeToClipboardHtml(range, previewRef.current)
           await writeFormattedClipboardPayload(selectedText, html)
         } else {
-          await navigator.clipboard.writeText(selectedText)
+          await writeTextToClipboard(selectedText)
         }
       } catch {
         setClipboardIssue(t('errors.clipboard-write-failed'))
@@ -1471,7 +1472,7 @@ export function TextEditor({
     const range = currentSelection()
     if (range.start === range.end) return
     try {
-      await navigator.clipboard.writeText(textRef.current.slice(range.start, range.end))
+      await writeTextToClipboard(textRef.current.slice(range.start, range.end))
     } catch {
       setClipboardIssue(t('errors.clipboard-write-failed'))
       return
