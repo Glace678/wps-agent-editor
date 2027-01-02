@@ -74,6 +74,7 @@ export type PreservedPartsDegradedReason =
   | 'capture-error'
   | 'deleted-host-sheet'
   | 'untracked-parts'
+  | 'drawing-merge-failed'
 
 export interface PreservedPartsExportAssessment {
   hasUnmodeledParts: boolean
@@ -116,6 +117,10 @@ const CORE_MODELED_PATHS = new Set([
 const WORKSHEET_POST_DRAWING_ANCHOR = /<(?:[A-Za-z_][\w.-]*:)?(?:legacyDrawing|legacyDrawingHF|drawingHF|picture|oleObjects|controls|webPublishItems|tableParts|extLst)\b|<\/(?:[A-Za-z_][\w.-]*:)?worksheet>/i
 const WORKSHEET_POST_TABLEPARTS_ANCHOR = /<(?:[A-Za-z_][\w.-]*:)?extLst\b|<\/(?:[A-Za-z_][\w.-]*:)?worksheet>/i
 const WORKBOOK_POST_PIVOTCACHES_ANCHOR = /<(?:[A-Za-z_][\w.-]*:)?(?:smartTagPr|smartTagTypes|webPublishing|fileRecoveryPr|webPublishObjects|extLst)\b|<\/(?:[A-Za-z_][\w.-]*:)?workbook>/i
+
+const DRAWING_ANCHOR_UNMODELED_PATTERN = /<(?:[A-Za-z_][\w.-]*:)?(?:graphicFrame|sp|cxnSp|grpSp|contentPart|chart)\b/i
+const DRAWING_ANCHOR_PIC_PATTERN = /<(?:[A-Za-z_][\w.-]*:)?pic\b/i
+const DRAWING_REL_ID_ATTR_PATTERN = /\b(r:(?:id|embed|link|dm|lo|qs|cs)\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi
 
 const UTF8_ENCODER = new TextEncoder()
 
@@ -196,6 +201,30 @@ function isChartsheetRelationship(rel: PreservedRelationship, resolvedTarget: st
     return true
   }
   return /^xl\/chartsheets\//i.test(resolvedTarget)
+}
+
+function isWorksheetDrawingRelationship(rel: PreservedRelationship, resolvedTarget: string): boolean {
+  const lower = resolvedTarget.toLowerCase()
+  return /^xl\/drawings\/[^/]+\.xml$/i.test(lower)
+    || (/\/drawing$/i.test(rel.type) && !lower.endsWith('.vml'))
+}
+
+function findPreservedPart(
+  parts: Record<string, PreservedZipPart>,
+  targetPath: string,
+): PreservedZipPart | undefined {
+  const normalized = normalizePath(targetPath)
+  const direct = parts[normalized]
+  if (direct) {
+    return direct
+  }
+  const lower = normalized.toLowerCase()
+  for (const part of Object.values(parts)) {
+    if (normalizePath(part.path).toLowerCase() === lower) {
+      return part
+    }
+  }
+  return undefined
 }
 
 function isWorkbookUnmodeledRelationship(rel: PreservedRelationship, resolvedTarget: string): boolean {
@@ -473,10 +502,7 @@ export async function capturePreservedXlsxParts(
           seedPartPaths.add(resolved)
           sheetCategorySet.add('pivotTables')
           sheetCategoryCounts.pivotTables += 1
-        } else if (
-          /^xl\/drawings\/[^/]+\.xml$/i.test(lower)
-          || (/\/drawing$/i.test(rel.type) && !lower.endsWith('.vml'))
-        ) {
+        } else if (isWorksheetDrawingRelationship(rel, resolved)) {
           const isUnmodeled = await isUnmodeledDrawingPart(zip, resolved)
           if (isUnmodeled) {
             capturedSheetRels.push(rel)
@@ -906,19 +932,335 @@ function injectCellMetadataAttrsIntoWorksheetXml(
   )
 }
 
-function allocateNonCollidingDrawingPath(zip: JSZip, originalPath: string): string {
-  if (!findZipEntry(zip, originalPath)) {
+function allocateNonCollidingDrawingPath(
+  zip: JSZip,
+  originalPath: string,
+  allocatedPaths: Set<string>,
+): string {
+  const lowerOriginal = normalizePath(originalPath).toLowerCase()
+  if (!findZipEntry(zip, originalPath) && !allocatedPaths.has(lowerOriginal)) {
+    allocatedPaths.add(lowerOriginal)
     return originalPath
   }
   let counter = 1
   while (counter < 10_000) {
     const candidate = `xl/drawings/drawing${counter}.xml`
-    if (!findZipEntry(zip, candidate)) {
+    const lowerCandidate = candidate.toLowerCase()
+    if (!findZipEntry(zip, candidate) && !allocatedPaths.has(lowerCandidate)) {
+      allocatedPaths.add(lowerCandidate)
       return candidate
     }
     counter += 1
   }
+  allocatedPaths.add(lowerOriginal)
   return originalPath
+}
+
+function extractWorksheetDrawingRelId(worksheetXml: string): string | undefined {
+  const match = /<(?:[A-Za-z_][\w.-]*:)?drawing\b([^>]*?)\/?>/i.exec(worksheetXml)
+  if (!match) {
+    return undefined
+  }
+  const attrs = parseXmlAttributes(match[1] ?? '')
+  const relId = (attrs['r:id'] ?? attrs.id)?.trim()
+  return relId || undefined
+}
+
+function extractDrawingRelIds(xml: string): Set<string> {
+  const ids = new Set<string>()
+  const re = new RegExp(DRAWING_REL_ID_ATTR_PATTERN.source, 'gi')
+  let match: RegExpExecArray | null
+  while ((match = re.exec(xml)) !== null) {
+    const relId = (match[2] ?? match[3] ?? '').trim()
+    if (relId) {
+      ids.add(relId)
+    }
+  }
+  return ids
+}
+
+function rewriteDrawingRelIdAttributes(xml: string, relIdMap: ReadonlyMap<string, string>): string {
+  if (relIdMap.size === 0) {
+    return xml
+  }
+  const re = new RegExp(DRAWING_REL_ID_ATTR_PATTERN.source, 'gi')
+  return xml.replace(
+    re,
+    (full, prefix: string, doubleVal?: string, singleVal?: string) => {
+      const oldId = doubleVal ?? singleVal ?? ''
+      const mapped = relIdMap.get(oldId)
+      if (!mapped) {
+        return full
+      }
+      return `${prefix}"${escapeXmlAttr(mapped)}"`
+    },
+  )
+}
+
+function extractTopLevelAnchorBlocks(innerWsDrXml: string): string[] {
+  const blocks: string[] = []
+  const openAnchorRe = /<(?:[A-Za-z_][\w.-]*:)?(twoCellAnchor|oneCellAnchor|absoluteAnchor|AlternateContent)\b/gi
+  let cursor = 0
+
+  while (cursor < innerWsDrXml.length) {
+    openAnchorRe.lastIndex = cursor
+    const openMatch = openAnchorRe.exec(innerWsDrXml)
+    if (!openMatch) {
+      break
+    }
+    const startIdx = openMatch.index
+    const localName = openMatch[1]
+    const openEndIdx = innerWsDrXml.indexOf('>', startIdx)
+    if (openEndIdx < 0) {
+      break
+    }
+    const openTagText = innerWsDrXml.slice(startIdx, openEndIdx + 1)
+    if (openTagText.endsWith('/>')) {
+      blocks.push(openTagText)
+      cursor = openEndIdx + 1
+      continue
+    }
+
+    const tokenRe = new RegExp(
+      `<(/?)(?:[A-Za-z_][\\w.-]*:)?${localName}\\b([^>]*)>`,
+      'gi',
+    )
+    tokenRe.lastIndex = openEndIdx + 1
+    let depth = 1
+    let blockEnd = -1
+    let tokenMatch: RegExpExecArray | null
+    while ((tokenMatch = tokenRe.exec(innerWsDrXml)) !== null) {
+      const isClose = tokenMatch[1] === '/'
+      const trailing = tokenMatch[2] ?? ''
+      if (isClose) {
+        depth -= 1
+        if (depth === 0) {
+          blockEnd = tokenMatch.index + tokenMatch[0].length
+          break
+        }
+      } else if (!trailing.trimEnd().endsWith('/')) {
+        depth += 1
+      }
+    }
+
+    if (blockEnd < 0) {
+      break
+    }
+    blocks.push(innerWsDrXml.slice(startIdx, blockEnd))
+    cursor = blockEnd
+  }
+
+  return blocks
+}
+
+function extractNonPictureAnchorsFromDrawingXml(drawingXml: string): string[] | null {
+  const selfClosingWsDrRe = /<(?:[A-Za-z_][\w.-]*:)?wsDr\b[^>]*\/>/i
+  if (selfClosingWsDrRe.test(drawingXml)) {
+    return []
+  }
+  const wsDrContainerRe = /<(?:[A-Za-z_][\w.-]*:)?wsDr\b[^>]*>([\s\S]*)<\/(?:[A-Za-z_][\w.-]*:)?wsDr>/i
+  const containerMatch = wsDrContainerRe.exec(drawingXml)
+  if (!containerMatch) {
+    return null
+  }
+  const blocks = extractTopLevelAnchorBlocks(containerMatch[1] ?? '')
+  const kept: string[] = []
+  for (const block of blocks) {
+    if (DRAWING_ANCHOR_UNMODELED_PATTERN.test(block)) {
+      kept.push(block)
+    } else if (!DRAWING_ANCHOR_PIC_PATTERN.test(block)) {
+      kept.push(block)
+    }
+  }
+  return kept
+}
+
+function buildMissingWsDrXmlnsSnippet(
+  targetAttrText: string,
+  sourceDrawingXml: string,
+  anchorsXml: string,
+): string {
+  const targetAttrs = parseXmlAttributes(targetAttrText)
+  const sourceOpenMatch = /<(?:[A-Za-z_][\w.-]*:)?wsDr\b([^>]*?)\/?\s*>/i.exec(sourceDrawingXml)
+  const sourceAttrs = sourceOpenMatch ? parseXmlAttributes(sourceOpenMatch[1] ?? '') : {}
+  const additions: string[] = []
+
+  for (const [attrName, attrValue] of Object.entries(sourceAttrs)) {
+    if (attrName === 'xmlns' || attrName.startsWith('xmlns:')) {
+      if (!Object.prototype.hasOwnProperty.call(targetAttrs, attrName)) {
+        targetAttrs[attrName] = attrValue
+        additions.push(` ${attrName}="${escapeXmlAttr(attrValue)}"`)
+      }
+    }
+  }
+
+  if (/\br:[A-Za-z_][\w.-]*\s*=/i.test(anchorsXml) && !Object.prototype.hasOwnProperty.call(targetAttrs, 'xmlns:r')) {
+    additions.push(` xmlns:r="${OFFICE_DOC_REL_NS}"`)
+  }
+
+  return additions.join('')
+}
+
+function mergeWsDrXmlnsAndAppendAnchors(
+  targetDrawingXml: string,
+  sourceDrawingXml: string,
+  anchorsXml: string,
+): string | null {
+  const selfClosingRe = /<((?:[A-Za-z_][\w.-]*:)?wsDr)\b([^>]*?)\/>/i
+  const selfClosingMatch = selfClosingRe.exec(targetDrawingXml)
+  if (selfClosingMatch) {
+    const tagName = selfClosingMatch[1]
+    const existingAttrs = selfClosingMatch[2] ?? ''
+    const xmlnsSnippet = buildMissingWsDrXmlnsSnippet(existingAttrs, sourceDrawingXml, anchorsXml)
+    return targetDrawingXml.replace(
+      selfClosingRe,
+      () => `<${tagName}${existingAttrs}${xmlnsSnippet}>${anchorsXml}</${tagName}>`,
+    )
+  }
+
+  const openRe = /<((?:[A-Za-z_][\w.-]*:)?wsDr)\b([^>]*?)>/i
+  const closeRe = /<\/(?:[A-Za-z_][\w.-]*:)?wsDr>/i
+  const openMatch = openRe.exec(targetDrawingXml)
+  if (!openMatch || !closeRe.test(targetDrawingXml)) {
+    return null
+  }
+
+  const existingAttrs = openMatch[2] ?? ''
+  const xmlnsSnippet = buildMissingWsDrXmlnsSnippet(existingAttrs, sourceDrawingXml, anchorsXml)
+  let updated = targetDrawingXml
+  if (xmlnsSnippet) {
+    const tagName = openMatch[1]
+    updated = updated.replace(openRe, () => `<${tagName}${existingAttrs}${xmlnsSnippet}>`)
+  }
+  return updated.replace(closeRe, (closeTag) => `${anchorsXml}${closeTag}`)
+}
+
+interface MergePreservedDrawingResult {
+  ok: boolean
+  drawingXml: string
+  relsXml: string | undefined
+  modified: boolean
+  reason?: string
+}
+
+function mergePreservedDrawingIntoExisting(
+  targetDrawingPath: string,
+  targetDrawingXml: string,
+  targetRelsXml: string | undefined,
+  sourceDrawingPath: string,
+  snapshot: XlsxPreservedPartsSnapshot,
+  remappedPaths: ReadonlyMap<string, string>,
+): MergePreservedDrawingResult {
+  const sourcePart = findPreservedPart(snapshot.parts, sourceDrawingPath)
+  if (!sourcePart || typeof sourcePart.content !== 'string') {
+    return {
+      ok: false,
+      drawingXml: targetDrawingXml,
+      relsXml: targetRelsXml,
+      modified: false,
+      reason: 'missing-source-drawing',
+    }
+  }
+
+  const nonPicAnchors = extractNonPictureAnchorsFromDrawingXml(sourcePart.content)
+  if (nonPicAnchors === null) {
+    return {
+      ok: false,
+      drawingXml: targetDrawingXml,
+      relsXml: targetRelsXml,
+      modified: false,
+      reason: 'invalid-source-wsdr',
+    }
+  }
+
+  if (nonPicAnchors.length === 0) {
+    return {
+      ok: true,
+      drawingXml: targetDrawingXml,
+      relsXml: targetRelsXml,
+      modified: false,
+    }
+  }
+
+  const rawAnchorsXml = nonPicAnchors.join('')
+  const referencedRelIds = extractDrawingRelIds(rawAnchorsXml)
+  const existingRels = targetRelsXml ? parseRelationshipsXml(targetRelsXml) : []
+  const existingRelByKey = new Map<string, string>()
+  for (const rel of existingRels) {
+    const mode = rel.targetMode?.toLowerCase() ?? ''
+    const keyTarget = mode === 'external'
+      ? rel.target.toLowerCase()
+      : resolveOpcPath(targetDrawingPath, rel.target).toLowerCase()
+    existingRelByKey.set(`${rel.type.toLowerCase()}::${mode}::${keyTarget}`, rel.id)
+  }
+
+  let nextRelNum = targetRelsXml ? getNextRelIdCounter(targetRelsXml) : 1
+  const drawingRelIdMap = new Map<string, string>()
+  const newDrawingRels: PreservedRelationship[] = []
+
+  const sourceRelsPath = getRelsPathForPart(sourceDrawingPath)
+  const sourceRelsPart = findPreservedPart(snapshot.parts, sourceRelsPath)
+  const sourceRels = sourceRelsPart && typeof sourceRelsPart.content === 'string'
+    ? parseRelationshipsXml(sourceRelsPart.content)
+    : []
+
+  for (const rel of sourceRels) {
+    if (!referencedRelIds.has(rel.id)) {
+      continue
+    }
+    const mode = rel.targetMode?.toLowerCase() ?? ''
+    let finalTarget = rel.target
+    let keyTarget = rel.target.toLowerCase()
+    if (mode !== 'external') {
+      const origResolved = resolveOpcPath(sourceDrawingPath, rel.target)
+      const finalResolved = remappedPaths.get(origResolved.toLowerCase()) ?? origResolved
+      finalTarget = computeRelativeTarget(targetDrawingPath, finalResolved)
+      keyTarget = finalResolved.toLowerCase()
+    }
+    const dedupeKey = `${rel.type.toLowerCase()}::${mode}::${keyTarget}`
+    const existingId = existingRelByKey.get(dedupeKey)
+    if (existingId) {
+      drawingRelIdMap.set(rel.id, existingId)
+      continue
+    }
+    const newId = `rId${nextRelNum}`
+    nextRelNum += 1
+    drawingRelIdMap.set(rel.id, newId)
+    existingRelByKey.set(dedupeKey, newId)
+    newDrawingRels.push({
+      id: newId,
+      type: rel.type,
+      target: finalTarget,
+      ...(rel.targetMode ? { targetMode: rel.targetMode } : {}),
+    })
+  }
+
+  const rewrittenAnchorsXml = rewriteDrawingRelIdAttributes(rawAnchorsXml, drawingRelIdMap)
+  const mergedDrawingXml = mergeWsDrXmlnsAndAppendAnchors(
+    targetDrawingXml,
+    sourcePart.content,
+    rewrittenAnchorsXml,
+  )
+  if (mergedDrawingXml === null) {
+    return {
+      ok: false,
+      drawingXml: targetDrawingXml,
+      relsXml: targetRelsXml,
+      modified: false,
+      reason: 'invalid-target-wsdr',
+    }
+  }
+
+  const nextRelsXml = newDrawingRels.length > 0
+    ? appendRelationshipsToXml(targetRelsXml, newDrawingRels)
+    : targetRelsXml
+
+  return {
+    ok: true,
+    drawingXml: mergedDrawingXml,
+    relsXml: nextRelsXml,
+    modified: true,
+  }
 }
 
 function computeRelativeTarget(fromFile: string, toFile: string): string {
@@ -942,6 +1284,7 @@ function patchContentTypesXml(
   defaults: readonly { extension: string; contentType: string }[],
   overrides: readonly { partName: string; contentType: string }[],
   remappedPaths: ReadonlyMap<string, string>,
+  skippedPartPaths?: ReadonlySet<string>,
 ): string {
   const existing = parseContentTypes(contentTypesXml)
   const insertions: string[] = []
@@ -958,6 +1301,9 @@ function patchContentTypesXml(
 
   for (const ov of overrides) {
     const normalizedOrig = normalizePath(ov.partName)
+    if (skippedPartPaths?.has(normalizedOrig.toLowerCase())) {
+      continue
+    }
     const remapped = remappedPaths.get(normalizedOrig.toLowerCase()) ?? normalizedOrig
     const partName = `/${remapped}`
     const lowerKey = remapped.toLowerCase()
@@ -1110,8 +1456,75 @@ export async function applyPreservedPartsPatchesToZip(
     }
   }
 
+  // Pre-scan surviving sheets to identify worksheets that already have an ExcelJS <drawing>
+  // so their preserved drawing anchors can be merged instead of emitting duplicate <drawing> tags
+  // or orphaned standalone drawing parts.
+  const existingDrawingPathBySheetIndex = new Map<number, string | null>()
+  const mergedCandidateDrawingPaths = new Set<string>()
+  const standaloneRequiredDrawingPaths = new Set<string>()
+
+  for (const cs of snapshot.chartsheets) {
+    const csRelsPart = findPreservedPart(snapshot.parts, getRelsPathForPart(cs.partPath))
+    if (csRelsPart && typeof csRelsPart.content === 'string') {
+      for (const rel of parseRelationshipsXml(csRelsPart.content)) {
+        if (rel.targetMode?.toLowerCase() === 'external') {
+          continue
+        }
+        const resolved = resolveOpcPath(cs.partPath, rel.target)
+        if (isWorksheetDrawingRelationship(rel, resolved)) {
+          standaloneRequiredDrawingPaths.add(resolved.toLowerCase())
+        }
+      }
+    }
+  }
+
+  for (const [sheetIndex, preservedSheet] of survivingPreservedBySheetIndex.entries()) {
+    const preservedDrawingTargets: string[] = []
+    for (const rel of preservedSheet.relationships) {
+      const origResolved = resolveOpcPath(preservedSheet.originalSheetPath, rel.target)
+      if (isWorksheetDrawingRelationship(rel, origResolved)) {
+        preservedDrawingTargets.push(origResolved.toLowerCase())
+      }
+    }
+    if (preservedDrawingTargets.length === 0) {
+      continue
+    }
+
+    const exportedWsPath = exportedWorksheetPaths[sheetIndex] ?? `xl/worksheets/sheet${sheetIndex + 1}.xml`
+    const wsEntry = findZipEntry(zip, exportedWsPath)
+    const wsXml = wsEntry ? await wsEntry.async('string') : ''
+    const existingDrawingRelId = wsXml ? extractWorksheetDrawingRelId(wsXml) : undefined
+
+    if (existingDrawingRelId) {
+      const wsRelsEntry = findZipEntry(zip, getRelsPathForPart(exportedWsPath))
+      const wsRelsXml = wsRelsEntry ? await wsRelsEntry.async('string') : ''
+      const wsRels = wsRelsXml ? parseRelationshipsXml(wsRelsXml) : []
+      const existingRel = wsRels.find((rel) => rel.id === existingDrawingRelId)
+      const resolvedExistingPath = existingRel && existingRel.targetMode?.toLowerCase() !== 'external'
+        ? resolveOpcPath(exportedWsPath, existingRel.target)
+        : null
+      existingDrawingPathBySheetIndex.set(sheetIndex, resolvedExistingPath)
+      for (const drawingTarget of preservedDrawingTargets) {
+        mergedCandidateDrawingPaths.add(drawingTarget)
+      }
+    } else {
+      for (const drawingTarget of preservedDrawingTargets) {
+        standaloneRequiredDrawingPaths.add(drawingTarget)
+      }
+    }
+  }
+
+  const skippedStandaloneDrawingPaths = new Set<string>()
+  for (const candidatePath of mergedCandidateDrawingPaths) {
+    if (!standaloneRequiredDrawingPaths.has(candidatePath)) {
+      skippedStandaloneDrawingPaths.add(candidatePath)
+      skippedStandaloneDrawingPaths.add(getRelsPathForPart(candidatePath).toLowerCase())
+    }
+  }
+
   // Step A: Write preserved package parts into the ZIP, resolving any drawing path collisions.
   const remappedPaths = new Map<string, string>()
+  const allocatedDrawingPaths = new Set<string>()
   for (const part of Object.values(snapshot.parts)) {
     const lowerPath = part.path.toLowerCase()
     if (isCoreModeledPath(part.path)) {
@@ -1120,8 +1533,11 @@ export async function applyPreservedPartsPatchesToZip(
     if (deletedSheetOwnedPaths.has(lowerPath)) {
       continue
     }
+    if (skippedStandaloneDrawingPaths.has(lowerPath)) {
+      continue
+    }
     if (/^xl\/drawings\/[^/]+\.xml$/i.test(lowerPath)) {
-      const allocated = allocateNonCollidingDrawingPath(zip, part.path)
+      const allocated = allocateNonCollidingDrawingPath(zip, part.path, allocatedDrawingPaths)
       if (allocated.toLowerCase() !== lowerPath) {
         remappedPaths.set(lowerPath, allocated)
         const origRels = getRelsPathForPart(part.path).toLowerCase()
@@ -1137,6 +1553,9 @@ export async function applyPreservedPartsPatchesToZip(
       continue
     }
     if (deletedSheetOwnedPaths.has(lowerPath)) {
+      continue
+    }
+    if (skippedStandaloneDrawingPaths.has(lowerPath)) {
       continue
     }
     const targetPath = remappedPaths.get(lowerPath) ?? part.path
@@ -1217,12 +1636,28 @@ export async function applyPreservedPartsPatchesToZip(
   }
 
   // Step D: Patch each surviving worksheet's .rels and XML.
+  const markDrawingMergeDegraded = (preservedSheet: PreservedSheetParts, reason: string): void => {
+    console.warn(
+      `[xlsx-preserved-parts] Failed to merge preserved drawing into existing worksheet drawing for "${preservedSheet.originalSheetName}": ${reason}`,
+    )
+    assessment.canPreserveLosslessly = false
+    if (!assessment.degradedReasons.includes('drawing-merge-failed')) {
+      assessment.degradedReasons.push('drawing-merge-failed')
+    }
+    assessment.atRiskCounts.drawings += preservedSheet.categoryCounts.drawings
+    assessment.atRiskCounts.embeddedCharts += preservedSheet.categoryCounts.embeddedCharts
+  }
+
   for (const [sheetIndex, preservedSheet] of survivingPreservedBySheetIndex.entries()) {
     const exportedWsPath = exportedWorksheetPaths[sheetIndex] ?? `xl/worksheets/sheet${sheetIndex + 1}.xml`
     const wsEntry = findZipEntry(zip, exportedWsPath)
     if (!wsEntry) {
       continue
     }
+
+    const hasExistingDrawing = existingDrawingPathBySheetIndex.has(sheetIndex)
+    const existingDrawingPath = existingDrawingPathBySheetIndex.get(sheetIndex) ?? null
+    const preservedDrawingPathsToMerge: string[] = []
 
     const wsRelsPath = getRelsPathForPart(exportedWsPath)
     const wsRelsEntry = findZipEntry(zip, wsRelsPath)
@@ -1233,6 +1668,10 @@ export async function applyPreservedPartsPatchesToZip(
 
     for (const rel of preservedSheet.relationships) {
       const origResolved = resolveOpcPath(preservedSheet.originalSheetPath, rel.target)
+      if (hasExistingDrawing && isWorksheetDrawingRelationship(rel, origResolved)) {
+        preservedDrawingPathsToMerge.push(origResolved)
+        continue
+      }
       const finalResolved = remappedPaths.get(origResolved.toLowerCase()) ?? origResolved
       const finalTarget = computeRelativeTarget(exportedWsPath, finalResolved)
       const newId = `rId${nextWsRelNum}`
@@ -1262,15 +1701,57 @@ export async function applyPreservedPartsPatchesToZip(
       }
     }
 
-    if (preservedSheet.drawingTagsXml && preservedSheet.drawingTagsXml.length > 0) {
-      wsXml = ensureRelationshipsXmlns(wsXml, 'worksheet')
-      for (const rawDrawingTag of preservedSheet.drawingTagsXml) {
-        const rewrittenTag = rewriteRelIdAttributes(rawDrawingTag, sheetRelIdMap)
-        const patchedDrawing = insertBeforeAnchor(wsXml, WORKSHEET_POST_DRAWING_ANCHOR, rewrittenTag)
-        if (patchedDrawing !== wsXml) {
-          wsXml = patchedDrawing
-          wsXmlChanged = true
+    if (hasExistingDrawing && preservedDrawingPathsToMerge.length > 0) {
+      const targetDrawingEntry = existingDrawingPath ? findZipEntry(zip, existingDrawingPath) : null
+      if (!existingDrawingPath || !targetDrawingEntry) {
+        markDrawingMergeDegraded(preservedSheet, 'missing-target-drawing')
+      } else {
+        let targetDrawingXml = await targetDrawingEntry.async('string')
+        const targetDrawingRelsPath = getRelsPathForPart(existingDrawingPath)
+        const targetDrawingRelsEntry = findZipEntry(zip, targetDrawingRelsPath)
+        let targetDrawingRelsXml = targetDrawingRelsEntry
+          ? await targetDrawingRelsEntry.async('string')
+          : undefined
+        let drawingModified = false
+
+        for (const sourceDrawingPath of preservedDrawingPathsToMerge) {
+          const mergeResult = mergePreservedDrawingIntoExisting(
+            existingDrawingPath,
+            targetDrawingXml,
+            targetDrawingRelsXml,
+            sourceDrawingPath,
+            snapshot,
+            remappedPaths,
+          )
+          if (!mergeResult.ok) {
+            markDrawingMergeDegraded(preservedSheet, mergeResult.reason ?? 'merge-failed')
+            break
+          }
+          if (mergeResult.modified) {
+            targetDrawingXml = mergeResult.drawingXml
+            targetDrawingRelsXml = mergeResult.relsXml
+            drawingModified = true
+          }
         }
+
+        if (drawingModified) {
+          zip.file(targetDrawingEntry.name, targetDrawingXml)
+          if (targetDrawingRelsXml !== undefined) {
+            zip.file(
+              targetDrawingRelsEntry ? targetDrawingRelsEntry.name : targetDrawingRelsPath,
+              targetDrawingRelsXml,
+            )
+          }
+        }
+      }
+    } else if (preservedSheet.drawingTagsXml && preservedSheet.drawingTagsXml.length > 0) {
+      wsXml = ensureRelationshipsXmlns(wsXml, 'worksheet')
+      const [primaryDrawingTag] = preservedSheet.drawingTagsXml
+      const rewrittenTag = rewriteRelIdAttributes(primaryDrawingTag, sheetRelIdMap)
+      const patchedDrawing = insertBeforeAnchor(wsXml, WORKSHEET_POST_DRAWING_ANCHOR, rewrittenTag)
+      if (patchedDrawing !== wsXml) {
+        wsXml = patchedDrawing
+        wsXmlChanged = true
       }
     }
 
@@ -1295,6 +1776,7 @@ export async function applyPreservedPartsPatchesToZip(
     snapshot.contentTypeDefaults,
     snapshot.contentTypeOverrides,
     remappedPaths,
+    skippedStandaloneDrawingPaths,
   )
   if (patchedContentTypes !== contentTypesXml) {
     zip.file(contentTypesEntry.name, patchedContentTypes)
