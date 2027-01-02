@@ -44,9 +44,9 @@ test('checkbox clicks toggle paths without bubbling into row open behavior', () 
 })
 
 test('clicking a row opens the file', () => {
-  assert.match(source, /data-recent-file-index=\{index\}[\s\S]*role="option"/)
+  assert.match(source, /data-recent-file-index=\{index\}[\s\S]*role="row"/)
   assert.doesNotMatch(source, /<button\s+type="button"\s+data-recent-file-index/)
-  assert.match(source, /onClick=\{\(\) => onOpen\(file\.path\)\}/)
+  assert.match(source, /data-recent-file-open[\s\S]*onClick=\{\(\) => onOpen\(file\.path\)\}/)
 })
 
 test('drag-selection listeners were removed', () => {
