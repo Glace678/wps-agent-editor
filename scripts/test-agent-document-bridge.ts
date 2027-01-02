@@ -42,6 +42,7 @@ import {
 import { forgetFileGrant, registerFileGrant } from '../src/platform/grants'
 import { useFileSessionStore } from '../src/stores/file-session.store'
 import { registerDocumentProposalWaiter, useAgentStore } from '../src/stores/agent.store'
+import { classifyProposalLocateFeedback } from '../src/components/agent/DocumentProposalCard'
 import {
   clearAllRegisteredCaches,
   evictIdleCaches,
@@ -9490,6 +9491,565 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyWordProposalLocateRefreshAfterApply(): Promise<void> {
+  interface MutableTextNode {
+    isText: true
+    text: string
+    marks: Array<{ type: string }>
+    nodeSize: number
+  }
+  interface MutableContainerNode {
+    type: { name: string }
+    attrs?: Record<string, unknown>
+    isTextblock?: boolean
+    children: Array<MutableTextNode | MutableContainerNode>
+    childCount: number
+    nodeSize: number
+    forEach: (fn: (child: MutableTextNode | MutableContainerNode, offset: number, idx: number) => void) => void
+  }
+
+  const makeText = (text: string, marks: Array<{ type: string }> = []): MutableTextNode => ({
+    isText: true,
+    text,
+    marks,
+    nodeSize: text.length,
+  })
+
+  const makeContainer = (
+    name: string,
+    children: Array<MutableTextNode | MutableContainerNode>,
+    attrs?: Record<string, unknown>,
+    isTextblock = false,
+  ): MutableContainerNode => {
+    const innerSize = children.reduce((acc, c) => acc + c.nodeSize, 0)
+    return {
+      type: { name },
+      attrs,
+      isTextblock,
+      children,
+      childCount: children.length,
+      nodeSize: innerSize + 2,
+      forEach(fn) {
+        let offset = 0
+        for (let i = 0; i < this.children.length; i++) {
+          const child = this.children[i]!
+          fn(child, offset, i)
+          offset += child.nodeSize
+        }
+      },
+    }
+  }
+
+  const makeParagraph = (text: string): MutableContainerNode =>
+    makeContainer('paragraph', text.length > 0 ? [makeText(text)] : [], {}, true)
+
+  const makeHeading = (text: string, level = 1): MutableContainerNode =>
+    makeContainer('heading', text.length > 0 ? [makeText(text)] : [], { level }, true)
+
+  const makeTable = (rows: string[][]): MutableContainerNode =>
+    makeContainer(
+      'table',
+      rows.map((row) =>
+        makeContainer(
+          'tableRow',
+          row.map((cell) => makeContainer('tableCell', [makeParagraph(cell)])),
+        ),
+      ),
+    )
+
+  const makeDoc = (topBlocks: MutableContainerNode[]) => {
+    const contentSize = topBlocks.reduce((acc, b) => acc + b.nodeSize, 0)
+    return {
+      childCount: topBlocks.length,
+      content: { size: contentSize },
+      textContent: '',
+      forEach(fn: (child: MutableContainerNode, offset: number, idx: number) => void) {
+        let offset = 0
+        for (let i = 0; i < topBlocks.length; i++) {
+          const block = topBlocks[i]!
+          fn(block, offset, i)
+          offset += block.nodeSize
+        }
+      },
+    }
+  }
+
+  const createMutableWordEditor = (initialBlocks: MutableContainerNode[]) => {
+    let blocks: MutableContainerNode[] = [...initialBlocks]
+
+    const replaceTextRangeInNode = (
+      node: MutableContainerNode,
+      nodeStart: number,
+      from: number,
+      to: number,
+      replacement: string,
+    ): MutableContainerNode => {
+      if (node.isTextblock) {
+        const contentStart = nodeStart + 1
+        const currentText = node.children
+          .map((c) => ('isText' in c ? c.text : ''))
+          .join('')
+        const relFrom = Math.max(0, Math.min(currentText.length, from - contentStart))
+        const relTo = Math.max(relFrom, Math.min(currentText.length, to - contentStart))
+        const nextText = `${currentText.slice(0, relFrom)}${replacement}${currentText.slice(relTo)}`
+        return makeContainer(
+          node.type.name,
+          nextText.length > 0 ? [makeText(nextText)] : [],
+          node.attrs,
+          true,
+        )
+      }
+      let cursor = nodeStart + 1
+      let changed = false
+      const nextChildren = node.children.map((child) => {
+        const childStart = cursor
+        const childEnd = childStart + child.nodeSize
+        cursor = childEnd
+        if (!('isText' in child) && from >= childStart && to <= childEnd) {
+          changed = true
+          return replaceTextRangeInNode(child, childStart, from, to, replacement)
+        }
+        return child
+      })
+      return changed ? makeContainer(node.type.name, nextChildren, node.attrs, false) : node
+    }
+
+    const activeEditor = {
+      state: {
+        doc: makeDoc(blocks),
+        selection: { from: 1, to: 1 },
+        schema: {
+          text(value: string, marks: unknown[]) {
+            return { text: value, marks }
+          },
+        },
+        get tr() {
+          const ops: Array<
+            | { kind: 'insertText'; text: string; from: number; to: number }
+            | { kind: 'delete'; from: number; to: number }
+          > = []
+          const tr = {
+            setMeta() {
+              return tr
+            },
+            insertText(text: string, from: number, to: number) {
+              ops.push({ kind: 'insertText', text, from, to })
+              return tr
+            },
+            delete(from: number, to: number) {
+              ops.push({ kind: 'delete', from, to })
+              return tr
+            },
+            __ops: ops,
+          }
+          return tr
+        },
+      },
+      view: {
+        dispatch(tr: {
+          __ops?: Array<
+            | { kind: 'insertText'; text: string; from: number; to: number }
+            | { kind: 'delete'; from: number; to: number }
+          >
+        }) {
+          for (const op of tr.__ops ?? []) {
+            if (op.kind === 'insertText') {
+              let cursor = 0
+              blocks = blocks.map((block) => {
+                const start = cursor
+                const end = start + block.nodeSize
+                cursor = end
+                if (op.from >= start && op.to <= end) {
+                  return replaceTextRangeInNode(block, start, op.from, op.to, op.text)
+                }
+                return block
+              })
+            } else if (op.kind === 'delete') {
+              let cursor = 0
+              const nextBlocks: MutableContainerNode[] = []
+              for (const block of blocks) {
+                const start = cursor
+                const end = start + block.nodeSize
+                cursor = end
+                if (op.from <= start && op.to >= end) {
+                  continue
+                }
+                if (op.from >= start && op.to <= end) {
+                  nextBlocks.push(replaceTextRangeInNode(block, start, op.from, op.to, ''))
+                } else {
+                  nextBlocks.push(block)
+                }
+              }
+              blocks = nextBlocks
+            }
+          }
+          activeEditor.state.doc = makeDoc(blocks)
+        },
+      },
+      commands: {
+        setTextSelection(sel: { from: number; to: number }) {
+          activeEditor.state.selection = sel
+          return true
+        },
+        setBold() {
+          return true
+        },
+        insertContentAt(pos: number, _html: string) {
+          const newTable = makeTable([
+            ['ColA', 'ColB'],
+            ['Val1', 'Val2'],
+          ])
+          let cursor = 0
+          let insertIdx = blocks.length
+          for (let i = 0; i < blocks.length; i++) {
+            const end = cursor + blocks[i]!.nodeSize
+            if (pos <= end) {
+              insertIdx = i + 1
+              break
+            }
+            cursor = end
+          }
+          blocks = [...blocks.slice(0, insertIdx), newTable, ...blocks.slice(insertIdx)]
+          activeEditor.state.doc = makeDoc(blocks)
+          return true
+        },
+        insertContent(_html: string) {
+          blocks = [
+            ...blocks,
+            makeTable([
+              ['ColA', 'ColB'],
+              ['Val1', 'Val2'],
+            ]),
+          ]
+          activeEditor.state.doc = makeDoc(blocks)
+          return true
+        },
+      },
+      setBlocks(nextBlocks: MutableContainerNode[]) {
+        blocks = [...nextBlocks]
+        activeEditor.state.doc = makeDoc(blocks)
+      },
+    }
+    return activeEditor
+  }
+
+  // Case 1: confirm mode replaceText refreshes proposal.target & hunks[].target after approval.
+  {
+    const filePath = '/mock/post-apply-confirm.docx'
+    const editor = createMutableWordEditor([
+      makeHeading('Q1 Plan', 1),
+      makeParagraph('Status: Draft Alpha for review.'),
+      makeParagraph('Closing notes.'),
+    ])
+    useAgentStore.getState().clearDocumentProposals()
+    documentBridge.clear()
+    wordStructureIndexCache.clear()
+    documentBridge.setWord(
+      { activeEditor: editor } as unknown as Parameters<typeof documentBridge.setWord>[0],
+      filePath,
+    )
+    documentBridge.beginRun('run-confirm-locate', filePath)
+
+    const locateEvents: DocumentEvent[] = []
+    const unsub = documentBridge.subscribeDocumentEvents((ev) => {
+      if (ev.type === 'cursor-moved') {
+        locateEvents.push(ev)
+      }
+    })
+
+    try {
+      let resolvePendingInserted!: () => void
+      const pendingInserted = new Promise<void>((resolve) => {
+        resolvePendingInserted = resolve
+      })
+
+      const handler = createAgentCommandHandler({
+        execute: (cmd) => documentBridge.execute(cmd),
+        sendDocumentResult: async () => {},
+        getEditPolicy: () => 'confirm',
+        preview: (cmd) => documentBridge.preview(cmd),
+        refreshAppliedPreview: (preview, cmd, result) =>
+          documentBridge.refreshAppliedWordPreview(preview, cmd, result),
+        onProposalUpsert: (proposal) => {
+          useAgentStore.getState().upsertDocumentProposal(proposal)
+          if (proposal.operationId === 'op-confirm-replace') {
+            resolvePendingInserted()
+          }
+        },
+        onProposalStatusChange: (id, status, extra) =>
+          useAgentStore.getState().updateDocumentProposalStatus(id, status, extra),
+        waitForProposalDecision: (id) => registerDocumentProposalWaiter(id),
+        emitDocumentEvent: (type, cmd, extra) => documentBridge.emitEvent(type, cmd, extra),
+        getDocumentRevision: () => documentBridge.getState().revision,
+        getDocumentGeneration: () => documentBridge.getDocumentGeneration(),
+        getCurrentFilePath: () => documentBridge.getState().filePath,
+        isTargetSelected: (targetPath) => targetPath === filePath,
+      })
+
+      const handlePromise = handler({
+        requestId: 'req-confirm-replace',
+        command: {
+          action: 'replaceText',
+          search: 'Draft Alpha',
+          replace: 'Final Beta',
+          blockIndex: 2,
+          runId: 'run-confirm-locate',
+          operationId: 'op-confirm-replace',
+        },
+      })
+
+      await pendingInserted
+      const pendingProposal = useAgentStore
+        .getState()
+        .documentProposals.find((p) => p.operationId === 'op-confirm-replace')
+      assert.ok(pendingProposal, 'pending proposal must exist')
+      assert.equal(pendingProposal.status, 'pending')
+      assert.ok(pendingProposal.target, 'pending proposal target must exist')
+      assert.equal(pendingProposal.target.searchText, 'Draft Alpha')
+      const preApplyHash = pendingProposal.target.stableRef?.contextHash
+      assert.ok(preApplyHash, 'pre-apply contextHash must be present')
+
+      // Locate before approval succeeds at revision 0.
+      assert.equal(await documentBridge.locate(pendingProposal.target), true)
+      assert.equal(locateEvents.length, 1)
+
+      // Approve and apply.
+      useAgentStore.getState().approveDocumentProposal('op-confirm-replace')
+      await handlePromise
+
+      assert.equal(documentBridge.getState().revision, 1)
+      const appliedProposal = useAgentStore
+        .getState()
+        .documentProposals.find((p) => p.operationId === 'op-confirm-replace')
+      assert.ok(appliedProposal, 'applied proposal must exist')
+      assert.equal(appliedProposal.status, 'applied')
+      assert.ok(appliedProposal.target, 'applied proposal target must exist')
+      const docVer = appliedProposal.target.docVersion
+      assert.ok(docVer && typeof docVer === 'object', 'refreshed docVersion must be an object')
+      assert.equal(docVer.revision, 1)
+      assert.equal(docVer.documentGeneration, documentBridge.getDocumentGeneration())
+      assert.equal(appliedProposal.target.searchText, 'Final Beta')
+      assert.notEqual(appliedProposal.target.stableRef?.contextHash, preApplyHash)
+
+      // Locate primary target & hunk target immediately after approval -> both return true and emit cursor-moved.
+      assert.equal(await documentBridge.locate(appliedProposal.target), true)
+      assert.equal(locateEvents.length, 2)
+      assert.equal(locateEvents[1]!.position?.blockIndex, 2)
+      assert.equal(locateEvents[1]!.text, 'Final Beta')
+      assert.ok(
+        (locateEvents[1]!.position?.endOffset ?? 0) - (locateEvents[1]!.position?.offset ?? 0) === 'Final Beta'.length,
+        'located range must match replaced text length',
+      )
+
+      const hunkTarget = appliedProposal.preview.hunks[0]?.target
+      assert.ok(hunkTarget, 'hunk target must exist')
+      assert.equal(await documentBridge.locate(hunkTarget), true)
+      assert.equal(locateEvents.length, 3)
+
+      // Case 3: Subsequent user edit bumps revision to 2 -> locating historical proposal MUST return STALE_VERSION.
+      documentBridge.markUserEdit()
+      assert.equal(documentBridge.getState().revision, 2)
+      assert.equal(await documentBridge.locate(appliedProposal.target), 'STALE_VERSION')
+      assert.equal(locateEvents.length, 3, 'STALE_VERSION locate must not emit cursor-moved')
+    } finally {
+      unsub()
+      documentBridge.endRun('run-confirm-locate')
+      documentBridge.clear()
+      useAgentStore.getState().clearDocumentProposals()
+    }
+  }
+
+  // Case 2: auto-apply mode across replaceText, formatText, editTable (set_cell & insert), deleteBlock, and batchEdits.
+  {
+    const filePath = '/mock/post-apply-auto.docx'
+    const editor = createMutableWordEditor([
+      makeHeading('Auto Apply Doc', 1),
+      makeParagraph('Replace old token here.'),
+      makeParagraph('Format this target paragraph.'),
+      makeTable([
+        ['Name', 'Score'],
+        ['Alice', '90'],
+      ]),
+      makeParagraph('Delete me soon.'),
+      makeParagraph('Surviving neighbor paragraph.'),
+    ])
+    useAgentStore.getState().clearDocumentProposals()
+    documentBridge.clear()
+    wordStructureIndexCache.clear()
+    documentBridge.setWord(
+      { activeEditor: editor } as unknown as Parameters<typeof documentBridge.setWord>[0],
+      filePath,
+    )
+    documentBridge.beginRun('run-auto-locate', filePath)
+
+    const locateEvents: DocumentEvent[] = []
+    const unsub = documentBridge.subscribeDocumentEvents((ev) => {
+      if (ev.type === 'cursor-moved') {
+        locateEvents.push(ev)
+      }
+    })
+
+    try {
+      const handler = createAgentCommandHandler({
+        execute: (cmd) => documentBridge.execute(cmd),
+        sendDocumentResult: async () => {},
+        getEditPolicy: () => 'auto-apply',
+        preview: (cmd) => documentBridge.preview(cmd),
+        refreshAppliedPreview: (preview, cmd, result) =>
+          documentBridge.refreshAppliedWordPreview(preview, cmd, result),
+        onProposalUpsert: (proposal) => useAgentStore.getState().upsertDocumentProposal(proposal),
+        onProposalStatusChange: (id, status, extra) =>
+          useAgentStore.getState().updateDocumentProposalStatus(id, status, extra),
+        getDocumentRevision: () => documentBridge.getState().revision,
+        getDocumentGeneration: () => documentBridge.getDocumentGeneration(),
+        getCurrentFilePath: () => documentBridge.getState().filePath,
+        isTargetSelected: (targetPath) => targetPath === filePath,
+      })
+
+      const runAuto = async (
+        opId: string,
+        command: Parameters<typeof documentBridge.execute>[0],
+      ) => {
+        await handler({
+          requestId: `req-${opId}`,
+          command: {
+            ...command,
+            runId: 'run-auto-locate',
+            operationId: opId,
+          },
+        })
+        const proposal = useAgentStore
+          .getState()
+          .documentProposals.find((p) => p.operationId === opId)
+        assert.ok(proposal, `proposal ${opId} must be upserted`)
+        assert.equal(proposal.status, 'applied', `proposal ${opId} must be applied`)
+        return proposal
+      }
+
+      // 2a. replaceText
+      const pReplace = await runAuto('op-auto-replace', {
+        action: 'replaceText',
+        search: 'old token',
+        replace: 'fresh token',
+        blockIndex: 2,
+      })
+      assert.equal(await documentBridge.locate(pReplace.target!), true)
+      assert.equal(locateEvents[locateEvents.length - 1]!.position?.blockIndex, 2)
+
+      // 2b. formatText
+      const pFormat = await runAuto('op-auto-format', {
+        action: 'formatText',
+        blockIndex: 3,
+        bold: true,
+      })
+      assert.equal(await documentBridge.locate(pFormat.target!), true)
+      assert.equal(locateEvents[locateEvents.length - 1]!.position?.blockIndex, 3)
+
+      // 2c. editTable set_cell
+      const pTableCell = await runAuto('op-auto-table-cell', {
+        action: 'editTable',
+        operation: 'set_cell',
+        tableIndex: 1,
+        row: 2,
+        col: 2,
+        text: '98',
+      })
+      assert.equal(await documentBridge.locate(pTableCell.target!), true)
+      assert.equal(locateEvents[locateEvents.length - 1]!.position?.blockKind, 'table')
+
+      // 2d. editTable insert
+      const pTableInsert = await runAuto('op-auto-table-insert', {
+        action: 'editTable',
+        operation: 'insert',
+        afterBlock: 4,
+        rows: 2,
+        cols: 2,
+      })
+      assert.equal(await documentBridge.locate(pTableInsert.target!), true)
+      assert.equal(locateEvents[locateEvents.length - 1]!.position?.blockKind, 'table')
+
+      // 2e. deleteBlock (deletes block 6 "Delete me soon.", clamps to surviving neighbor block 6)
+      const pDelete = await runAuto('op-auto-delete', {
+        action: 'deleteBlock',
+        blockIndex: 6,
+      })
+      assert.equal(pDelete.target?.stableRef, undefined, 'deleted block stale stableRef must be cleared')
+      assert.equal(await documentBridge.locate(pDelete.target!), true)
+      assert.equal(locateEvents[locateEvents.length - 1]!.position?.blockIndex, 6)
+
+      // 2f. batchEdits (replaceText + formatText + editTable)
+      const pBatch = await runAuto('op-auto-batch', {
+        action: 'batchEdits',
+        edits: [
+          { action: 'replaceText', search: 'fresh token', replace: 'batched token', blockIndex: 2 },
+          { action: 'formatText', blockIndex: 3, bold: true },
+          { action: 'editTable', operation: 'set_cell', tableIndex: 1, row: 2, col: 2, text: '100' },
+        ],
+      })
+      assert.equal(pBatch.preview.hunks.length, 3)
+      assert.ok(pBatch.preview.hunks[0]!.before.includes('fresh token'), 'hunk before diff text must be preserved')
+      assert.ok(pBatch.preview.hunks[0]!.after.includes('batched token'), 'hunk after diff text must be preserved')
+      assert.equal(await documentBridge.locate(pBatch.target!), true)
+      for (const hunk of pBatch.preview.hunks) {
+        assert.ok(hunk.target, 'each batch hunk must have refreshed target')
+        assert.equal(await documentBridge.locate(hunk.target), true)
+      }
+
+      // 2g. deleteBlock with clearedOnly: true & empty document returning NOT_FOUND
+      editor.setBlocks([makeParagraph('')])
+      const clearedPreview = await documentBridge.preview({ action: 'deleteBlock', blockIndex: 1 })
+      const clearedRefreshed = await documentBridge.refreshAppliedWordPreview(
+        clearedPreview,
+        { action: 'deleteBlock', blockIndex: 1 },
+        { success: true, changed: false, deletedBlock: 1, clearedOnly: true },
+      )
+      assert.ok(clearedRefreshed.target?.stableRef, 'clearedOnly block must rebind stableRef')
+      assert.equal(await documentBridge.locate(clearedRefreshed.target!), true)
+
+      editor.setBlocks([])
+      const emptyRefreshed = await documentBridge.refreshAppliedWordPreview(
+        clearedPreview,
+        { action: 'deleteBlock', blockIndex: 1 },
+        { success: true, changed: true, deletedBlock: 1 },
+      )
+      assert.equal(emptyRefreshed.target?.stableRef, undefined)
+      assert.equal(emptyRefreshed.target?.position, undefined)
+      assert.equal(await documentBridge.locate(emptyRefreshed.target!), 'NOT_FOUND')
+    } finally {
+      unsub()
+      documentBridge.endRun('run-auto-locate')
+      documentBridge.clear()
+      useAgentStore.getState().clearDocumentProposals()
+    }
+  }
+
+  // Case 4: DocumentProposalCard locate feedback classification and non-silent wiring contract.
+  {
+    assert.equal(classifyProposalLocateFeedback(true), null)
+    assert.equal(classifyProposalLocateFeedback('STALE_VERSION'), 'STALE_VERSION')
+    assert.equal(classifyProposalLocateFeedback('NOT_FOUND'), 'NOT_FOUND')
+    assert.equal(classifyProposalLocateFeedback(false), 'FAILED')
+
+    const cardSource = readFileSync(
+      resolve(process.cwd(), 'src/components/agent/DocumentProposalCard.tsx'),
+      'utf8',
+    )
+    assert.equal(
+      cardSource.includes('void documentBridge.locate('),
+      false,
+      'DocumentProposalCard must not silently discard documentBridge.locate return values',
+    )
+    assert.ok(
+      cardSource.includes('data-testid="proposal-locate-feedback"'),
+      'DocumentProposalCard must render locate feedback test id',
+    )
+    assert.ok(
+      cardSource.includes('data-locate-outcome={locateFeedback}'),
+      'DocumentProposalCard must expose locate feedback outcome attribute',
+    )
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +10086,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyWordProposalLocateRefreshAfterApply()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

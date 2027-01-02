@@ -3,6 +3,7 @@ import type { SuperDocInstance } from '@superdoc-dev/react'
 import type {
   AgentEditCommand,
   DocVersionKey,
+  DocumentDiffHunk,
   DocumentEditResult,
   DocumentEngine,
   DocumentEvent,
@@ -21,6 +22,7 @@ import type {
   PdfSearchMatch,
   StableNodeRef,
   WordDocumentVersion,
+  WordStableBlockRef,
 } from '@/types/document'
 import {
   docVersionMatches,
@@ -32,7 +34,11 @@ import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { errorMessage } from '@/platform/app-error'
 import { isSamePath, pathKey } from '@/lib/path'
 import { readFileBuffer } from '../utils/file-io'
-import type { WordBatchRollbackTracker } from './word-document-ops'
+import type {
+  WordBatchRollbackTracker,
+  WordBlockInfo,
+  WordStructureIndex,
+} from './word-document-ops'
 import type { ExcelCellRollbackEntry } from './excel-document-ops'
 import type { VirtualExcelSheetOverlay, VirtualPdfDocument, VirtualWordBlocks } from './virtual-batch-state'
 
@@ -517,6 +523,277 @@ function isWordDocVersionCurrent(docVersion: string | WordDocumentVersion | numb
   return docVersion.revision === state.revision
 }
 
+function buildWordStableRefFromBlock(block: WordBlockInfo): WordStableBlockRef {
+  if (block.kind === 'table') {
+    return {
+      ...(block.tableIndex !== undefined ? { tableIndex: block.tableIndex } : {}),
+      ...(block.headingPath ? { headingPath: [...block.headingPath] } : {}),
+      contextHash: block.contextHash,
+    }
+  }
+  return {
+    ...(block.headingPath ? { headingPath: [...block.headingPath] } : {}),
+    occurrence: block.occurrence,
+    contextHash: block.contextHash,
+  }
+}
+
+function computeWordBlockSearchOffset(block: WordBlockInfo, searchText: string | undefined): number {
+  if (searchText && searchText.length > 0) {
+    const charIdx = block.text.indexOf(searchText)
+    if (charIdx >= 0) {
+      for (const run of block.runs) {
+        if (charIdx >= run.charStart && charIdx < run.charEnd) {
+          return run.from + (charIdx - run.charStart)
+        }
+      }
+      return block.from + charIdx
+    }
+  }
+  return block.from
+}
+
+function toFiniteFloor(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.floor(value)
+  }
+  return undefined
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>
+  }
+  return null
+}
+
+function bindRefreshedWordBlockTarget(
+  target: DocumentLocateTarget,
+  block: WordBlockInfo,
+  nextDocVersion: WordDocumentVersion,
+  searchText: string | undefined,
+): DocumentLocateTarget {
+  const offset = computeWordBlockSearchOffset(block, searchText)
+  return {
+    filePath: nextDocVersion.filePath ?? target.filePath,
+    engine: 'superdoc',
+    blockIndex: block.blockIndex,
+    docVersion: nextDocVersion,
+    stableRef: buildWordStableRefFromBlock(block),
+    position: { offset },
+    ...(searchText && searchText.length > 0 ? { searchText } : {}),
+  }
+}
+
+function resolveRefreshedWordTableBlock(
+  blocks: WordBlockInfo[],
+  target: DocumentLocateTarget,
+  command: AgentEditCommand,
+  resultObj: Record<string, unknown> | null,
+): WordBlockInfo | undefined {
+  const tableBlocks = blocks.filter((b) => b.kind === 'table')
+  if (tableBlocks.length === 0) {
+    return undefined
+  }
+  const op = String(command.operation ?? '').trim().toLowerCase()
+  if (op === 'insert' || op === 'create' || op === 'insert_table') {
+    const insertedOffset = toFiniteFloor(resultObj?.offset)
+    if (insertedOffset !== undefined) {
+      const containing = tableBlocks.find(
+        (t) => insertedOffset >= t.nodePos && insertedOffset <= t.nodePos + t.nodeSize,
+      )
+      if (containing) {
+        return containing
+      }
+      const afterOffset = tableBlocks.find((t) => t.nodePos >= insertedOffset)
+      if (afterOffset) {
+        return afterOffset
+      }
+    }
+    if (command.position === 'start') {
+      return tableBlocks[0]
+    }
+    return tableBlocks[tableBlocks.length - 1]
+  }
+  const requestedTableIndex = toFiniteFloor(resultObj?.tableIndex)
+    ?? toFiniteFloor(command.tableIndex)
+    ?? toFiniteFloor(target.stableRef?.tableIndex)
+    ?? 1
+  const byTableIndex = tableBlocks.find((t) => t.tableIndex === requestedTableIndex)
+  if (byTableIndex) {
+    return byTableIndex
+  }
+  const targetBlockIndex = toFiniteFloor(target.blockIndex)
+  if (targetBlockIndex !== undefined) {
+    const byBlock = tableBlocks.find((t) => t.blockIndex === targetBlockIndex)
+    if (byBlock) {
+      return byBlock
+    }
+  }
+  return tableBlocks[Math.max(0, Math.min(requestedTableIndex - 1, tableBlocks.length - 1))]
+}
+
+function refreshSingleWordTarget(
+  target: DocumentLocateTarget,
+  command: AgentEditCommand,
+  result: unknown,
+  index: WordStructureIndex | null,
+  nextDocVersion: WordDocumentVersion,
+): DocumentLocateTarget {
+  const blocks = index?.blocks ?? []
+  const resultObj = asRecord(result)
+  const filePath = nextDocVersion.filePath ?? target.filePath
+
+  if (command.action === 'replaceText') {
+    const nextSearchText = typeof command.replace === 'string' && command.replace.length > 0
+      ? command.replace
+      : undefined
+    const requestedBlock = toFiniteFloor(target.blockIndex) ?? toFiniteFloor(command.blockIndex)
+    let block = requestedBlock !== undefined
+      ? blocks.find((b) => b.blockIndex === requestedBlock)
+      : undefined
+    if (block && nextSearchText && !block.text.includes(nextSearchText)) {
+      const shifted = blocks.find((b) => b.text.includes(nextSearchText))
+      if (shifted) {
+        block = shifted
+      }
+    }
+    if (!block && nextSearchText) {
+      block = blocks.find((b) => b.text.includes(nextSearchText))
+    }
+    if (block) {
+      return bindRefreshedWordBlockTarget(target, block, nextDocVersion, nextSearchText)
+    }
+    const { searchText: _oldSearch, ...rest } = target
+    return {
+      ...rest,
+      filePath,
+      engine: 'superdoc',
+      docVersion: nextDocVersion,
+      ...(nextSearchText ? { searchText: nextSearchText } : {}),
+    }
+  }
+
+  if (command.action === 'formatText') {
+    const nextSearchText = target.searchText ?? (command.search && command.search.length > 0 ? command.search : undefined)
+    const requestedBlock = toFiniteFloor(target.blockIndex)
+      ?? toFiniteFloor(resultObj?.blockIndex)
+      ?? toFiniteFloor(command.blockIndex)
+    let block = requestedBlock !== undefined
+      ? blocks.find((b) => b.blockIndex === requestedBlock)
+      : undefined
+    if (block && nextSearchText && !block.text.includes(nextSearchText)) {
+      const shifted = blocks.find((b) => b.text.includes(nextSearchText))
+      if (shifted) {
+        block = shifted
+      }
+    }
+    if (!block && nextSearchText) {
+      block = blocks.find((b) => b.text.includes(nextSearchText))
+    }
+    if (block) {
+      return bindRefreshedWordBlockTarget(target, block, nextDocVersion, nextSearchText)
+    }
+    return {
+      ...target,
+      filePath,
+      engine: 'superdoc',
+      docVersion: nextDocVersion,
+    }
+  }
+
+  if (command.action === 'editTable') {
+    const op = String(command.operation ?? '').trim().toLowerCase()
+    if (op === 'delete_table' || op === 'deletetable') {
+      const deletedBlock = toFiniteFloor(target.blockIndex) ?? 1
+      if (blocks.length > 0) {
+        const clamped = Math.max(1, Math.min(deletedBlock, blocks.length))
+        const neighbor = blocks.find((b) => b.blockIndex === clamped) ?? blocks[clamped - 1]!
+        return {
+          filePath,
+          engine: 'superdoc',
+          blockIndex: neighbor.blockIndex,
+          docVersion: nextDocVersion,
+          position: { offset: neighbor.from },
+        }
+      }
+      return {
+        filePath,
+        engine: 'superdoc',
+        blockIndex: deletedBlock,
+        docVersion: nextDocVersion,
+      }
+    }
+    const table = resolveRefreshedWordTableBlock(blocks, target, command, resultObj)
+    if (table) {
+      return bindRefreshedWordBlockTarget(target, table, nextDocVersion, undefined)
+    }
+    return {
+      ...target,
+      filePath,
+      engine: 'superdoc',
+      docVersion: nextDocVersion,
+    }
+  }
+
+  if (command.action === 'deleteBlock') {
+    const deletedBlock = toFiniteFloor(resultObj?.deletedBlock)
+      ?? toFiniteFloor(target.blockIndex)
+      ?? toFiniteFloor(command.blockIndex)
+      ?? 1
+    if (resultObj?.clearedOnly === true) {
+      const block = blocks.find((b) => b.blockIndex === deletedBlock)
+      if (block) {
+        return bindRefreshedWordBlockTarget(target, block, nextDocVersion, undefined)
+      }
+    }
+    if (blocks.length > 0) {
+      const clamped = Math.max(1, Math.min(deletedBlock, blocks.length))
+      const neighbor = blocks.find((b) => b.blockIndex === clamped) ?? blocks[clamped - 1]!
+      return {
+        filePath,
+        engine: 'superdoc',
+        blockIndex: neighbor.blockIndex,
+        docVersion: nextDocVersion,
+        position: { offset: neighbor.from },
+      }
+    }
+    return {
+      filePath,
+      engine: 'superdoc',
+      blockIndex: deletedBlock,
+      docVersion: nextDocVersion,
+    }
+  }
+
+  if (command.action === 'insertText' || command.action === 'appendParagraph') {
+    const insertedText = typeof command.text === 'string' && command.text.trim().length > 0
+      ? command.text.trim()
+      : undefined
+    if (insertedText) {
+      const matching = blocks.find((b) => b.text.includes(insertedText))
+      if (matching) {
+        return bindRefreshedWordBlockTarget(target, matching, nextDocVersion, insertedText)
+      }
+    }
+    const requestedBlock = toFiniteFloor(target.blockIndex)
+    if (requestedBlock !== undefined) {
+      const clamped = blocks.length > 0 ? Math.max(1, Math.min(requestedBlock, blocks.length)) : requestedBlock
+      const block = blocks.find((b) => b.blockIndex === clamped)
+      if (block) {
+        return bindRefreshedWordBlockTarget(target, block, nextDocVersion, undefined)
+      }
+    }
+  }
+
+  return {
+    ...target,
+    filePath,
+    engine: 'superdoc',
+    docVersion: nextDocVersion,
+  }
+}
+
 function engineForKind(kind: DocKind): DocumentEngine | undefined {
   if (kind === 'text' && state.codeEditor) return 'monaco'
   if (kind === 'word') return 'superdoc'
@@ -957,6 +1234,110 @@ export const documentBridge = {
       command,
       normalizeBatchSubCommand,
     )
+  },
+
+  async refreshAppliedWordPreview(
+    preview: DocumentOperationPreview,
+    command: AgentEditCommand,
+    result: unknown,
+  ): Promise<DocumentOperationPreview> {
+    if (state.kind !== 'word' || preview.engine !== 'superdoc') {
+      return preview
+    }
+    if (preview.filePath && state.filePath && !isSamePath(preview.filePath, state.filePath)) {
+      return preview
+    }
+    const expectedGeneration = documentGeneration
+    const expectedRevision = state.revision
+    const { wordStructureIndexCache } = await loadWordDocumentOps()
+    if (
+      state.kind !== 'word'
+      || documentGeneration !== expectedGeneration
+      || state.revision !== expectedRevision
+    ) {
+      return preview
+    }
+    const editor = state.superdoc?.activeEditor as { state?: { doc?: unknown } } | undefined
+    const doc = editor?.state?.doc
+    const nextDocVersion: WordDocumentVersion = {
+      ...(state.filePath ? { filePath: state.filePath } : {}),
+      documentGeneration,
+      revision: state.revision,
+    }
+    const index = doc
+      ? wordStructureIndexCache.getOrBuild(doc, {
+          filePath: state.filePath ?? '',
+          documentGeneration,
+          revision: state.revision,
+        })
+      : null
+
+    if (command.action === 'batchEdits') {
+      const items = Array.isArray(command.edits) ? command.edits : []
+      const resultObj = asRecord(result)
+      const stepResults = Array.isArray(resultObj?.results) ? resultObj.results : []
+      const refreshedHunks: DocumentDiffHunk[] = preview.hunks.map((hunk) => {
+        if (!hunk.target) {
+          return hunk
+        }
+        const match = typeof hunk.label === 'string' ? /^#(\d+)\b/.exec(hunk.label) : null
+        const stepIdx = match ? Number(match[1]) - 1 : -1
+        const rawItem = stepIdx >= 0 && stepIdx < items.length ? items[stepIdx] : undefined
+        const subCommand = rawItem && typeof rawItem === 'object' && !Array.isArray(rawItem)
+          ? normalizeBatchSubCommand(rawItem, command)
+          : null
+        const subResult = stepIdx >= 0
+          ? stepResults.find((entry) => asRecord(entry)?.index === stepIdx)
+          : undefined
+        const refreshedTarget = subCommand
+          ? refreshSingleWordTarget(hunk.target, subCommand, subResult, index, nextDocVersion)
+          : {
+              ...hunk.target,
+              filePath: nextDocVersion.filePath ?? hunk.target.filePath,
+              engine: 'superdoc' as const,
+              docVersion: nextDocVersion,
+            }
+        return {
+          ...hunk,
+          target: refreshedTarget,
+        }
+      })
+      const firstRefreshedTarget = refreshedHunks.find((hunk) => hunk.target !== undefined)?.target
+      let refreshedPrimaryTarget = firstRefreshedTarget
+      if (!refreshedPrimaryTarget && preview.target) {
+        refreshedPrimaryTarget = {
+          ...preview.target,
+          filePath: nextDocVersion.filePath ?? preview.target.filePath,
+          engine: 'superdoc',
+          docVersion: nextDocVersion,
+        }
+      }
+      return {
+        ...preview,
+        hunks: refreshedHunks,
+        target: refreshedPrimaryTarget,
+      }
+    }
+
+    const refreshedHunks: DocumentDiffHunk[] = preview.hunks.map((hunk) => {
+      if (!hunk.target) {
+        return hunk
+      }
+      return {
+        ...hunk,
+        target: refreshSingleWordTarget(hunk.target, command, result, index, nextDocVersion),
+      }
+    })
+    const firstRefreshedTarget = refreshedHunks.find((hunk) => hunk.target !== undefined)?.target
+    const refreshedPrimaryTarget = firstRefreshedTarget
+      ?? (preview.target
+        ? refreshSingleWordTarget(preview.target, command, result, index, nextDocVersion)
+        : undefined)
+    return {
+      ...preview,
+      hunks: refreshedHunks,
+      target: refreshedPrimaryTarget,
+    }
   },
 
   async locate(target: DocumentLocateTarget): Promise<DocumentLocateOutcome> {

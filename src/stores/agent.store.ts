@@ -402,7 +402,7 @@ interface AgentState {
   updateDocumentProposalStatus: (
     operationId: string,
     status: DocumentProposalStatus,
-    extra?: Partial<Pick<DocumentEditProposal, 'error' | 'updatedAt'>>,
+    extra?: Partial<Pick<DocumentEditProposal, 'error' | 'updatedAt' | 'preview' | 'target'>>,
   ) => void
   approveDocumentProposal: (id: string) => void
   rejectDocumentProposal: (id: string) => void
@@ -1061,6 +1061,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       status,
       updatedAt: extra?.updatedAt ?? Date.now(),
       ...(extra?.error !== undefined ? { error: extra.error } : {}),
+      ...(extra?.preview !== undefined ? { preview: extra.preview } : {}),
+      ...(extra && 'target' in extra ? { target: extra.target } : {}),
     }
     return { documentProposals: next }
   }),
