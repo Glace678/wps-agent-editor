@@ -568,6 +568,110 @@ async function main() {
     }
   })
 
+  await testAsync('formatPlatformPasteHint adapts Ctrl+V and Strg+V to Cmd+V on macOS only', async () => {
+    const { formatPlatformPasteHint } = await import('../src/lib/clipboard-paste')
+    assert.equal(formatPlatformPasteHint('Press Ctrl+V to paste', 'darwin'), 'Press Cmd+V to paste')
+    assert.equal(formatPlatformPasteHint('请按 Ctrl+V 粘贴', 'darwin'), '请按 Cmd+V 粘贴')
+    assert.equal(formatPlatformPasteHint('Drücken Sie Strg+V zum Einfügen', 'darwin'), 'Drücken Sie Cmd+V zum Einfügen')
+    assert.equal(formatPlatformPasteHint('Press Ctrl+V to paste', 'win32'), 'Press Ctrl+V to paste')
+    assert.equal(formatPlatformPasteHint('Press Ctrl+V to paste', 'linux'), 'Press Ctrl+V to paste')
+  })
+
+  await testAsync('readClipboardText and performClipboardPaste fall back to native clipboard and direct input insertion when WKWebView rejects navigator.clipboard and execCommand', async () => {
+    const {
+      performClipboardPaste,
+      readClipboardText,
+      __setNativeClipboardReaderForTests,
+    } = await import('../src/lib/clipboard-paste')
+    const prevTextArea = Object.getOwnPropertyDescriptor(globalThis, 'HTMLTextAreaElement')
+    const prevInput = Object.getOwnPropertyDescriptor(globalThis, 'HTMLInputElement')
+    const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const prevDataTransfer = Object.getOwnPropertyDescriptor(globalThis, 'DataTransfer')
+    const prevEvent = Object.getOwnPropertyDescriptor(globalThis, 'Event')
+    const prevExecCommand = (jsdomWindow.document as unknown as Record<string, unknown>).execCommand
+
+    const input = jsdomWindow.document.createElement('input')
+    input.type = 'text'
+    input.value = 'hello world'
+    input.setSelectionRange(6, 11)
+    jsdomWindow.document.body.appendChild(input)
+
+    let inputEvents = 0
+    input.addEventListener('input', () => {
+      inputEvents += 1
+    })
+
+    try {
+      Object.defineProperty(globalThis, 'HTMLTextAreaElement', { value: jsdomWindow.HTMLTextAreaElement, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'HTMLInputElement', { value: jsdomWindow.HTMLInputElement, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'DataTransfer', { value: undefined, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'Event', { value: jsdomWindow.Event, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'navigator', {
+        value: {
+          clipboard: {
+            read: async () => {
+              throw new Error('NotAllowedError: WKWebView clipboard read rejected')
+            },
+            readText: async () => {
+              throw new Error('NotAllowedError: WKWebView clipboard readText rejected')
+            },
+          },
+        },
+        configurable: true,
+        writable: true,
+      })
+      ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = () => false
+
+      __setNativeClipboardReaderForTests(async () => ({
+        html: null,
+        text: 'macOS',
+        imagePngBase64: null,
+      }))
+
+      const textResult = await readClipboardText()
+      assert.deepEqual(textResult, { ok: true, text: 'macOS' })
+
+      await performClipboardPaste('The clipboard is unavailable.', input)
+      assert.equal(input.value, 'hello macOS')
+      assert.equal(input.selectionStart, 11)
+      assert.equal(input.selectionEnd, 11)
+      assert.equal(inputEvents, 1, 'fallback input insertion must dispatch an input event')
+      assert.equal(
+        jsdomWindow.document.getElementById('officeagentic-paste-hint'),
+        null,
+        'successful native clipboard fallback must not show a paste hint toast',
+      )
+
+      // Empty native clipboard should stay silent (no hint).
+      __setNativeClipboardReaderForTests(async () => ({
+        html: null,
+        text: null,
+        imagePngBase64: null,
+      }))
+      await performClipboardPaste('The clipboard is unavailable.', input)
+      assert.equal(
+        jsdomWindow.document.getElementById('officeagentic-paste-hint'),
+        null,
+        'empty native clipboard must stay silent',
+      )
+    } finally {
+      __setNativeClipboardReaderForTests(null)
+      input.remove()
+      jsdomWindow.document.getElementById('officeagentic-paste-hint')?.remove()
+      ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = prevExecCommand
+      if (prevTextArea) Object.defineProperty(globalThis, 'HTMLTextAreaElement', prevTextArea)
+      else delete (globalThis as Record<string, unknown>).HTMLTextAreaElement
+      if (prevInput) Object.defineProperty(globalThis, 'HTMLInputElement', prevInput)
+      else delete (globalThis as Record<string, unknown>).HTMLInputElement
+      if (prevNavigator) Object.defineProperty(globalThis, 'navigator', prevNavigator)
+      else delete (globalThis as Record<string, unknown>).navigator
+      if (prevDataTransfer) Object.defineProperty(globalThis, 'DataTransfer', prevDataTransfer)
+      else delete (globalThis as Record<string, unknown>).DataTransfer
+      if (prevEvent) Object.defineProperty(globalThis, 'Event', prevEvent)
+      else delete (globalThis as Record<string, unknown>).Event
+    }
+  })
+
   if (process.exitCode) {
     process.exit(1)
   }

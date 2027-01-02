@@ -1,3 +1,5 @@
+import { readNativeClipboardPayload } from '@/lib/clipboard-paste'
+
 export const EXCEL_IMAGE_PASTE_UNSUPPORTED_HINT =
   '当前电子表格暂不支持直接粘贴剪贴板图片，请使用插入图片功能'
 
@@ -114,7 +116,22 @@ export async function readExcelClipboardForPaste(
       text = await clipboard.readText()
       readable = true
     } catch (error) {
-      console.debug('[ExcelEditor] clipboard.readText unavailable, checking internal copy buffer:', error)
+      console.debug('[ExcelEditor] clipboard.readText unavailable, checking native clipboard:', error)
+    }
+  }
+  if (!readable) {
+    const native = await readNativeClipboardPayload()
+    if (native) {
+      readable = true
+      if (!textOnly && native.html) {
+        html = native.html
+      }
+      if (native.text) {
+        text = native.text
+      }
+      if (native.images.length > 0) {
+        hasImage = true
+      }
     }
   }
   const internalCopy = typeof document !== 'undefined'

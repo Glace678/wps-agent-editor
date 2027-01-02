@@ -83,6 +83,7 @@ export const DESKTOP_COMMANDS = {
     setTheme: 'app_theme_set',
     performMenuAction: 'app_menu_perform',
     syncNativeMenuAccelerators: 'sync_native_menu_accelerators',
+    readClipboard: 'app_read_clipboard',
     minimize: 'app_window_minimize',
     maximize: 'app_window_toggle_maximize',
     newWindow: 'app_window_new',

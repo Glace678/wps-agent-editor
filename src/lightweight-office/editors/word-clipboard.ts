@@ -5,6 +5,7 @@
 
 import {
   readClipboardText,
+  readNativeClipboardPayload,
   showPasteHint,
   type ClipboardTextReadResult,
 } from '@/lib/clipboard-paste'
@@ -513,7 +514,81 @@ export async function executeWordMenuPasteFallback(
         }
       }
     } catch {
-      /* Fall back to plain-text clipboard read below. */
+      /* Fall back to native desktop clipboard or plain-text read below. */
+    }
+  }
+
+  // When navigator.clipboard.read() is unavailable or rejected (e.g. macOS
+  // WKWebView native menu paste), try the controlled native desktop clipboard
+  // reader so rich HTML and image paste still work.
+  if (
+    !options.readClipboardItems
+    && !clipboardHadNonTextContent
+    && typeof DataTransfer !== 'undefined'
+    && typeof ClipboardEvent !== 'undefined'
+  ) {
+    const native = await readNativeClipboardPayload()
+    if (!options.isCurrent()) return false
+    if (native) {
+      if (!native.hasAnyContent) {
+        return false
+      }
+      const { valid: validImages, rejectedReason } = validateWordClipboardImages(native.images)
+      const hasBlockedFileUriImage = validImages.length === 0 && hasBlockedFileProtocolImageInHtml(native.html)
+      if (rejectedReason !== null && validImages.length === 0 && !native.html && !native.text) {
+        notifyHint(formatWordClipboardImageRejectionHint(rejectedReason))
+        return false
+      }
+      if (native.html || validImages.length > 0) {
+        clipboardHadNonTextContent = true
+        const currentEditor = options.getEditor()
+        const dom = currentEditor?.view?.dom
+        if (currentEditor && dom) {
+          options.focusEditor(currentEditor)
+          options.armDirtyTracking()
+          const outcome = await dispatchWordRichPasteEvent({
+            editor: currentEditor,
+            dom,
+            html: native.html,
+            text: native.text,
+            images: validImages,
+            isCurrent: options.isCurrent,
+            asyncSettleMs: options.asyncSettleMs,
+            asyncPollMs: options.asyncPollMs,
+          })
+          if (outcome === 'stale' || !options.isCurrent()) {
+            return false
+          }
+          if (outcome === 'inserted') {
+            options.focusEditor(currentEditor)
+            if (rejectedReason !== null) {
+              notifyHint(formatWordClipboardImageRejectionHint(rejectedReason))
+            } else if (hasBlockedFileUriImage) {
+              notifyHint(WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT)
+            }
+            return true
+          }
+          if (outcome === 'async-unconfirmed' || !native.text) {
+            if (rejectedReason !== null) {
+              notifyHint(formatWordClipboardImageRejectionHint(rejectedReason))
+            } else if (hasBlockedFileUriImage) {
+              notifyHint(WORD_CLIPBOARD_FILE_URI_BLOCKED_HINT)
+            } else {
+              notifyHint(options.hint)
+            }
+            return false
+          }
+        }
+      }
+      if (native.text) {
+        const currentEditor = options.getEditor()
+        if (!currentEditor) return false
+        options.focusEditor(currentEditor)
+        options.armDirtyTracking()
+        const inserted = insertPlainTextWithAtomicFallback(currentEditor, native.text)
+        options.focusEditor(currentEditor)
+        return inserted
+      }
     }
   }
 
