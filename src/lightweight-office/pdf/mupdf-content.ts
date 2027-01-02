@@ -839,6 +839,7 @@ export function saveDocument(
 
 const EXPORT_GRAFT_SHRINK_INTERVAL = 10
 const MAX_ACROFORM_DEPTH = 64
+const MAX_ACROFORM_NODES = 10_000
 const MAX_OUTLINE_DEPTH = 32
 const MAX_OUTLINE_NODES = 10_000
 const MAX_PAGE_LINKS = 1_000
@@ -1072,6 +1073,11 @@ function copyExtractedDocumentStructure(
   }
 }
 
+type AcroFormPruneResult = {
+  kept: boolean
+  truncated: boolean
+}
+
 function pruneAcroFormFieldInPlace(
   doc: InstanceType<typeof mupdf.PDFDocument>,
   fieldObj: InstanceType<typeof mupdf.PDFObject>,
@@ -1079,25 +1085,57 @@ function pruneAcroFormFieldInPlace(
   keptFieldIndirects: Set<number>,
   visited: Set<number>,
   depth: number,
-): boolean {
-  if (depth >= MAX_ACROFORM_DEPTH || !fieldObj.isDictionary()) {
-    return false
+  memo: Map<number, boolean>,
+  budget: { remaining: number },
+): AcroFormPruneResult {
+  if (budget.remaining <= 0) {
+    return { kept: false, truncated: true }
+  }
+  budget.remaining -= 1
+  if (depth >= MAX_ACROFORM_DEPTH) {
+    return { kept: false, truncated: true }
+  }
+  if (!fieldObj.isDictionary()) {
+    return { kept: false, truncated: false }
   }
   const indirect = fieldObj.isIndirect() ? fieldObj.asIndirect() : null
   if (indirect !== null) {
+    const cached = memo.get(indirect)
+    if (cached !== undefined) {
+      return { kept: cached, truncated: false }
+    }
     if (visited.has(indirect)) {
-      return false
+      return { kept: false, truncated: true }
     }
     visited.add(indirect)
   }
   try {
     return withPdfHandles((own) => {
+      let kept = false
+      let truncated = false
       const kids = own(fieldObj.get('Kids'))
       if (kids.isArray()) {
         const newKids = own(doc.newArray())
         for (let i = 0; i < kids.length; i += 1) {
+          if (budget.remaining <= 0) {
+            truncated = true
+            break
+          }
           const kid = own(kids.get(i))
-          if (pruneAcroFormFieldInPlace(doc, kid, keptAnnotIndirects, keptFieldIndirects, visited, depth + 1)) {
+          const kidResult = pruneAcroFormFieldInPlace(
+            doc,
+            kid,
+            keptAnnotIndirects,
+            keptFieldIndirects,
+            visited,
+            depth + 1,
+            memo,
+            budget,
+          )
+          if (kidResult.truncated) {
+            truncated = true
+          }
+          if (kidResult.kept) {
             newKids.push(kid)
           }
         }
@@ -1106,20 +1144,20 @@ function pruneAcroFormFieldInPlace(
           if (indirect !== null) {
             keptFieldIndirects.add(indirect)
           }
-          return true
-        }
-        if (indirect !== null && keptAnnotIndirects.has(indirect)) {
+          kept = true
+        } else if (indirect !== null && keptAnnotIndirects.has(indirect)) {
           fieldObj.delete('Kids')
           keptFieldIndirects.add(indirect)
-          return true
+          kept = true
         }
-        return false
-      }
-      if (indirect !== null && keptAnnotIndirects.has(indirect)) {
+      } else if (indirect !== null && keptAnnotIndirects.has(indirect)) {
         keptFieldIndirects.add(indirect)
-        return true
+        kept = true
       }
-      return false
+      if (indirect !== null && !truncated) {
+        memo.set(indirect, kept)
+      }
+      return { kept, truncated }
     })
   } finally {
     if (indirect !== null) {
@@ -1236,11 +1274,27 @@ function rearrangeEncryptedPagesPreservingStructure(
 
       const srcFields = own(savedAcroForm.get('Fields'))
       const keptFieldIndirects = new Set<number>()
+      const fieldMemo = new Map<number, boolean>()
+      const nodeBudget = { remaining: MAX_ACROFORM_NODES }
       const newFields = own(doc.newArray())
       if (srcFields.isArray()) {
         for (let i = 0; i < srcFields.length; i += 1) {
+          if (nodeBudget.remaining <= 0) {
+            break
+          }
           const field = own(srcFields.get(i))
-          if (pruneAcroFormFieldInPlace(doc, field, keptAnnotIndirects, keptFieldIndirects, new Set(), 0)) {
+          if (
+            pruneAcroFormFieldInPlace(
+              doc,
+              field,
+              keptAnnotIndirects,
+              keptFieldIndirects,
+              new Set(),
+              0,
+              fieldMemo,
+              nodeBudget,
+            ).kept
+          ) {
             newFields.push(field)
           }
         }
