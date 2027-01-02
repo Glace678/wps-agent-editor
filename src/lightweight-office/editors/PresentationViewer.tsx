@@ -14,6 +14,7 @@ import { isWindowEffectivelyHidden, subscribeWindowOccluded } from '@/lib/window
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { cn } from '@/lib/utils'
 import { PresentationFileSession } from '../utils/presentation-file-session'
+import type { DocumentSaveHandler } from '../utils/save-conflict'
 import { invalidatePreparedFileCache } from '../utils/file-io'
 import { createPresentationPrintController } from '../presentation-print'
 import { usePresentationFileActions } from './use-presentation-file-actions'
@@ -42,7 +43,7 @@ interface PresentationViewerProps {
   onDirty?: () => void
   onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess?: (savedPath?: string) => void
-  onRegisterSave?: (fn: (() => Promise<void>) | null) => void
+  onRegisterSave?: (fn: DocumentSaveHandler | null) => void
   onRegisterSaveAs?: (fn: (() => Promise<void>) | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
   onRegisterUndo?: (fn: (() => boolean) | null) => void
