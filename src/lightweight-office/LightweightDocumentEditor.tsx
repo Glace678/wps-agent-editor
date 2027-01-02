@@ -8,6 +8,11 @@ import { isEditable } from '@/lib/clipboard-paste'
 import { useGlobalOfficeShortcutListener, useOfficeShortcuts, type ShortcutHandlerMap } from '@/lib/office-shortcuts'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { isSamePath, pathKey } from '@/lib/path'
+import {
+  getUntitledDraftFormat,
+  isUntitledDraftPath,
+  type TextDraftFormat,
+} from '@/lib/untitled-draft'
 import { WaitingText } from '@/components/ui/animated-ellipsis'
 import { MODULE_ID, MODULE_VERSION } from './config'
 import { getDocKind, invalidatePreparedFileCache, isImageFile } from './utils/file-io'
@@ -196,12 +201,19 @@ function clearMismatchedDocumentHandler<T>(
   return true
 }
 
-function createTab(path: string, id = createTabId()): TabItem {
+function createTab(path: string, id = createTabId(), displayName?: string | null): TabItem {
+  const draftFormat = getUntitledDraftFormat(path)
+  let fallbackName = path.split(/[/\\]/).pop() || path
+  if (draftFormat === 'markdown') {
+    fallbackName = 'Untitled.md'
+  } else if (draftFormat === 'plain') {
+    fallbackName = 'Untitled'
+  }
   return {
     id,
     path,
-    name: path.split(/[/\\]/).pop() || path,
-    kind: getDocKind(path),
+    name: displayName || fallbackName,
+    kind: draftFormat ? 'text' : getDocKind(path),
     dirty: false,
   }
 }
@@ -346,6 +358,7 @@ export function LightweightDocumentEditor() {
   const setEditorReady = useEditorStore((s) => s.setEditorReady)
   const setIsDirty = useEditorStore((s) => s.setIsDirty)
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
+  const openUntitledDraft = useEditorStore((s) => s.openUntitledDraft)
   const sessionHydrated = useFileSessionStore((state) => state.hydrated)
   const setSessionDocuments = useFileSessionStore((state) => state.setDocuments)
   const saveRef = useRef<(() => Promise<void>) | null>(null)
@@ -491,9 +504,15 @@ export function LightweightDocumentEditor() {
         : (remaining.find((tab) => tab.id === activeTabIdRef.current)?.path
           ?? (selected && remaining.some((tab) => sameDocumentPath(tab.path, selected)) ? selected : null))
       if (sessionReadyToPersistRef.current) {
-        setSessionDocuments(remaining.map((tab) => tab.path), nextActivePath)
+        const persistedPaths = remaining
+          .map((tab) => tab.path)
+          .filter((path) => !isUntitledDraftPath(path))
+        const persistedActive = nextActivePath && !isUntitledDraftPath(nextActivePath)
+          ? nextActivePath
+          : null
+        setSessionDocuments(persistedPaths, persistedActive)
       }
-      if (!remaining.some((tab) => sameDocumentPath(tab.path, closedPath))) {
+      if (!isUntitledDraftPath(closedPath) && !remaining.some((tab) => sameDocumentPath(tab.path, closedPath))) {
         releaseDocumentGrant(closedPath)
         invalidatePreparedFileCache(closedPath)
       }
@@ -671,7 +690,7 @@ export function LightweightDocumentEditor() {
   )
 
   useEffect(
-    () => registerOpenTabsProvider(() => tabsRef.current),
+    () => registerOpenTabsProvider(() => tabsRef.current.filter((tab) => !isUntitledDraftPath(tab.path))),
     [],
   )
 
@@ -756,6 +775,13 @@ export function LightweightDocumentEditor() {
     })
   }, [setCurrentFile])
 
+  const handleRequestNewTextDocument = useCallback((format: TextDraftFormat) => {
+    const draftName = format === 'markdown'
+      ? t('notepad.untitledMarkdown')
+      : t('notepad.untitled')
+    openUntitledDraft(format, draftName)
+  }, [openUntitledDraft, t])
+
   const updateDirty = useCallback((dirty: boolean) => {
     if (!resolvedTabId) return
     const target = tabsRef.current.find((tab) => tab.id === resolvedTabId)
@@ -779,7 +805,9 @@ export function LightweightDocumentEditor() {
     const sourceTab = tabsRef.current.find((tab) => tab.id === resolvedTabId)
     if (!sourceTab) return
     const sourcePath = sourceTab.path
-    invalidatePreparedFileCache(sourcePath)
+    if (!isUntitledDraftPath(sourcePath)) {
+      invalidatePreparedFileCache(sourcePath)
+    }
     setExternalChangeNotices((prev) => clearExternalChangeNotice(prev, resolvedTabId))
     if (savedPath && !sameDocumentPath(savedPath, sourcePath)) {
       invalidatePreparedFileCache(savedPath)
@@ -800,7 +828,7 @@ export function LightweightDocumentEditor() {
         setEditorReset((reset) => reset + 1)
       }
 
-      if (!tabsRef.current.some((tab) => sameDocumentPath(tab.path, sourcePath))) {
+      if (!isUntitledDraftPath(sourcePath) && !tabsRef.current.some((tab) => sameDocumentPath(tab.path, sourcePath))) {
         releaseDocumentGrant(sourcePath)
       }
 
@@ -905,7 +933,13 @@ export function LightweightDocumentEditor() {
           ? pendingTabRef.current.id
           : undefined
         pendingTabRef.current = null
-        const newTab = createTab(currentFile, pendingId)
+        let draftDisplayName: string | null = null
+        const draftFormat = getUntitledDraftFormat(currentFile)
+        if (draftFormat) {
+          draftDisplayName = useEditorStore.getState().fileName
+            ?? (draftFormat === 'markdown' ? t('notepad.untitledMarkdown') : t('notepad.untitled'))
+        }
+        const newTab = createTab(currentFile, pendingId, draftDisplayName)
         const nextTabs = [...tabsRef.current, newTab]
         tabsRef.current = nextTabs
         setTabs(nextTabs)
@@ -914,15 +948,21 @@ export function LightweightDocumentEditor() {
         activateTab(existing.id)
       }
     }
-  }, [activateTab, currentFile, resolvedTabId])
+  }, [activateTab, currentFile, resolvedTabId, t])
 
   useEffect(() => {
     if (!sessionReadyToPersist) return
-    const activeFile = tabs.find((tab) => tab.id === activeTabId)?.path
+    const persistedPaths = tabs
+      .map((tab) => tab.path)
+      .filter((path) => !isUntitledDraftPath(path))
+    const rawActiveFile = tabs.find((tab) => tab.id === activeTabId)?.path
       ?? (currentFile && tabs.some((tab) => sameDocumentPath(tab.path, currentFile))
         ? currentFile
         : null)
-    setSessionDocuments(tabs.map((tab) => tab.path), activeFile)
+    const activeFile = rawActiveFile && !isUntitledDraftPath(rawActiveFile)
+      ? rawActiveFile
+      : null
+    setSessionDocuments(persistedPaths, activeFile)
   }, [
     activeTabId,
     currentFile,
@@ -988,7 +1028,7 @@ export function LightweightDocumentEditor() {
     const requireGrant = isTauriAvailable()
     for (const tab of tabs) {
       const trimmed = tab.path.trim()
-      if (!trimmed) continue
+      if (!trimmed || isUntitledDraftPath(trimmed)) continue
       if (requireGrant && !desktopApi.files.getGrantId(trimmed)) continue
       const key = pathKey(trimmed)
       if (seen.has(key)) continue
@@ -1025,10 +1065,18 @@ export function LightweightDocumentEditor() {
     () => tabs.find((tab) => tab.id === activeTabId) ?? null,
     [activeTabId, tabs],
   )
+  const tabBarItems = useMemo(
+    () => tabs.map((tab) => (
+      isUntitledDraftPath(tab.path)
+        ? { ...tab, path: undefined }
+        : tab
+    )),
+    [tabs],
+  )
   const externalChangeBannerMode = getExternalChangeBannerMode(activeTab, externalChangeNotices)
 
   const handleReloadExternalChange = useCallback(() => {
-    if (!activeTab) {
+    if (!activeTab || isUntitledDraftPath(activeTab.path)) {
       return
     }
     invalidatePreparedFileCache(activeTab.path)
@@ -1196,15 +1244,17 @@ export function LightweightDocumentEditor() {
   }), [closeActiveTab, setCurrentFile, switchTabByOffset])
   useOfficeShortcuts('text', codeHandlers, kind === 'code')
 
-  // Empty-state still supports open / new window / shortcut settings
+  // Empty-state still supports open / new / new window / shortcut settings
   const emptyHandlers = useMemo<ShortcutHandlerMap>(
     () => ({
       open: newDocument,
+      new: () => handleRequestNewTextDocument('plain'),
+      newMarkdown: () => handleRequestNewTextDocument('markdown'),
       newWindow: () => {
         void desktopApi.app.newWindow()
       },
     }),
-    [newDocument],
+    [handleRequestNewTextDocument, newDocument],
   )
   useOfficeShortcuts('text', emptyHandlers, !currentFile)
 
@@ -1356,6 +1406,7 @@ export function LightweightDocumentEditor() {
           onSaveSuccess={handleSaveSuccess}
           onRegisterSave={handleRegisterSave}
           showTabBar={false}
+          onRequestNewDocument={handleRequestNewTextDocument}
           onShellNextTab={handleShellNextTab}
           onShellPreviousTab={handleShellPreviousTab}
           onShellCloseTab={closeActiveTab}
@@ -1369,7 +1420,7 @@ export function LightweightDocumentEditor() {
       <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
         {tabs.length > 0 && (
           <DocumentTabBar
-            tabs={tabs}
+            tabs={tabBarItems}
             activeTabId={activeTabId}
             onSelect={switchTab}
             onClose={closeTab}

@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import type { FileSessionState } from '@/types/desktop-api'
 import { pathKey } from '@/lib/path'
+import { isUntitledDraftPath } from '@/lib/untitled-draft'
 
 const MAX_RECENT_DIRECTORIES = 10
 const MAX_OPEN_FILES = 100
@@ -9,7 +10,7 @@ function uniquePaths(paths: string[], limit: number): string[] {
   const seen = new Set<string>()
   const result: string[] = []
   for (const path of paths) {
-    if (!path) continue
+    if (!path || isUntitledDraftPath(path)) continue
     const key = pathKey(path)
     if (seen.has(key)) continue
     seen.add(key)
