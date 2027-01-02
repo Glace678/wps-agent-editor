@@ -54,7 +54,13 @@ function buildPdfWithOutlineAndLinks(): Uint8Array {
   // 13: Outline item "Chapter 1" -> page 0, child 14, next 15, /Count 1 (open)
   // 14: Outline item "Section 1.1" -> page 1, parent 13
   // 15: Outline item "Chapter 2" -> page 2, prev 13, next 16
-  // 16: Outline item "Appendix Group" -> no Dest, prev 15
+  // 16: Outline item "Appendix Group" -> no Dest, prev 15, next 17
+  // 17: Outline item "Docs Website" -> external https://example.com/docs, prev 16, next 18
+  // 18: Outline item "Contact Docs" -> external mailto:docs@example.com, prev 17, next 19
+  // 19: Outline item "External Guide" -> external https://example.com/guide, child 20, prev 18, next 21
+  // 20: Outline item "Guide Subpage" -> page 1, parent 19
+  // 21: Outline item "Unsafe JS Bookmark" -> unsafe javascript:alert(1), prev 19, next 22
+  // 22: Outline item "Unsafe File Bookmark" -> unsafe file:///etc/passwd, prev 21
   const objects: string[] = [
     '<< /Type /Catalog /Pages 2 0 R /Outlines 12 0 R >>',
     '<< /Type /Pages /Kids [4 0 R 5 0 R 6 0 R] /Count 3 >>',
@@ -67,11 +73,17 @@ function buildPdfWithOutlineAndLinks(): Uint8Array {
     '<< /Type /Annot /Subtype /Link /Rect [30 180 180 220] /Border [0 0 0] /A << /S /URI /URI (mailto:docs@example.com) >> >>',
     '<< /Type /Annot /Subtype /Link /Rect [30 120 180 160] /Border [0 0 0] /A << /S /URI /URI (javascript:alert\\(1\\)) >> >>',
     '<< /Type /Annot /Subtype /Link /Rect [30 60 180 100] /Border [0 0 0] /A << /S /URI /URI (file:///etc/passwd) >> >>',
-    '<< /Type /Outlines /First 13 0 R /Last 16 0 R /Count 4 >>',
+    '<< /Type /Outlines /First 13 0 R /Last 22 0 R /Count 10 >>',
     '<< /Title (Chapter 1) /Parent 12 0 R /Next 15 0 R /First 14 0 R /Last 14 0 R /Count 1 /Dest [4 0 R /Fit] >>',
     '<< /Title (Section 1.1) /Parent 13 0 R /Dest [5 0 R /Fit] >>',
     '<< /Title (Chapter 2) /Parent 12 0 R /Prev 13 0 R /Next 16 0 R /Dest [6 0 R /Fit] >>',
-    '<< /Title (Appendix Group) /Parent 12 0 R /Prev 15 0 R >>',
+    '<< /Title (Appendix Group) /Parent 12 0 R /Prev 15 0 R /Next 17 0 R >>',
+    '<< /Title (Docs Website) /Parent 12 0 R /Prev 16 0 R /Next 18 0 R /A << /S /URI /URI (https://example.com/docs) >> >>',
+    '<< /Title (Contact Docs) /Parent 12 0 R /Prev 17 0 R /Next 19 0 R /A << /S /URI /URI (mailto:docs@example.com) >> >>',
+    '<< /Title (External Guide) /Parent 12 0 R /Prev 18 0 R /Next 21 0 R /First 20 0 R /Last 20 0 R /Count 1 /A << /S /URI /URI (https://example.com/guide) >> >>',
+    '<< /Title (Guide Subpage) /Parent 19 0 R /Dest [5 0 R /Fit] >>',
+    '<< /Title (Unsafe JS Bookmark) /Parent 12 0 R /Prev 19 0 R /Next 22 0 R /A << /S /URI /URI (javascript:alert\\(1\\)) >> >>',
+    '<< /Title (Unsafe File Bookmark) /Parent 12 0 R /Prev 21 0 R /A << /S /URI /URI (file:///etc/passwd) >> >>',
   ]
 
   let pdf = '%PDF-1.4\n'
@@ -124,10 +136,32 @@ function testUrlAndProtocolValidation(): void {
       children: [{ title: 'Section 1.1', pageIndex: 1, children: [] }],
     },
     { title: 'Group', pageIndex: null, children: [] },
+    { title: 'Docs', pageIndex: null, url: 'https://example.com/docs', children: [] },
+    { title: 'Email', pageIndex: null, url: 'mailto:docs@example.com', children: [] },
   ]
   assert.equal(validPdfResult('loadOutline', sampleOutline), true)
   assert.equal(validPdfResult('loadOutline', [{ title: 'Bad', pageIndex: -1, children: [] }]), false)
   assert.equal(validPdfResult('loadOutline', [{ title: 123, pageIndex: 0, children: [] }]), false)
+  assert.equal(
+    validPdfResult('loadOutline', [{ title: 'JS', pageIndex: null, url: 'javascript:alert(1)', children: [] }]),
+    false,
+    'validPdfResult must reject javascript: outline URLs',
+  )
+  assert.equal(
+    validPdfResult('loadOutline', [{ title: 'File', pageIndex: null, url: 'file:///etc/passwd', children: [] }]),
+    false,
+    'validPdfResult must reject file: outline URLs',
+  )
+  assert.equal(
+    validPdfResult('loadOutline', [{ title: 'Data', pageIndex: null, url: 'data:text/html,hi', children: [] }]),
+    false,
+    'validPdfResult must reject data: outline URLs',
+  )
+  assert.equal(
+    validPdfResult('loadOutline', [{ title: 'BadType', pageIndex: null, url: 123, children: [] }]),
+    false,
+    'validPdfResult must reject non-string outline URLs',
+  )
 
   // validPdfResult for loadPageLinks.
   const validLinks: PdfPageLink[] = [
@@ -164,9 +198,10 @@ async function testMuPdfOutlineAndLinksIntegration(): Promise<void> {
   try {
     const outline = loadOutline(state)
     assert.equal(validPdfResult('loadOutline', outline), true, 'MuPDF outline output must pass validPdfResult')
-    assert.equal(outline.length, 3, 'Expected 3 top-level outline nodes')
+    assert.equal(outline.length, 8, 'Expected 8 top-level outline nodes')
     assert.equal(outline[0]!.title, 'Chapter 1')
     assert.equal(outline[0]!.pageIndex, 0)
+    assert.equal(outline[0]!.url, undefined)
     assert.equal(outline[0]!.children.length, 1)
     assert.equal(outline[0]!.children[0]!.title, 'Section 1.1')
     assert.equal(outline[0]!.children[0]!.pageIndex, 1)
@@ -174,6 +209,26 @@ async function testMuPdfOutlineAndLinksIntegration(): Promise<void> {
     assert.equal(outline[1]!.pageIndex, 2)
     assert.equal(outline[2]!.title, 'Appendix Group')
     assert.equal(outline[2]!.pageIndex, null)
+    assert.equal(outline[2]!.url, undefined)
+    assert.equal(outline[3]!.title, 'Docs Website')
+    assert.equal(outline[3]!.pageIndex, null)
+    assert.equal(outline[3]!.url, 'https://example.com/docs')
+    assert.equal(outline[4]!.title, 'Contact Docs')
+    assert.equal(outline[4]!.pageIndex, null)
+    assert.equal(outline[4]!.url, 'mailto:docs@example.com')
+    assert.equal(outline[5]!.title, 'External Guide')
+    assert.equal(outline[5]!.pageIndex, null)
+    assert.equal(outline[5]!.url, 'https://example.com/guide')
+    assert.equal(outline[5]!.children.length, 1)
+    assert.equal(outline[5]!.children[0]!.title, 'Guide Subpage')
+    assert.equal(outline[5]!.children[0]!.pageIndex, 1)
+    assert.equal(outline[5]!.children[0]!.url, undefined)
+    assert.equal(outline[6]!.title, 'Unsafe JS Bookmark')
+    assert.equal(outline[6]!.pageIndex, null)
+    assert.equal(outline[6]!.url, undefined)
+    assert.equal(outline[7]!.title, 'Unsafe File Bookmark')
+    assert.equal(outline[7]!.pageIndex, null)
+    assert.equal(outline[7]!.url, undefined)
 
     const links = loadPageLinks(state, 0)
     assert.equal(validPdfResult('loadPageLinks', links), true, 'MuPDF page links output must pass validPdfResult')
@@ -317,6 +372,14 @@ async function testUiSidebarTabsAndLinkOverlay(): Promise<void> {
       children: [{ title: 'Section 1.1', pageIndex: 1, children: [] }],
     },
     { title: 'Chapter 4', pageIndex: 3, children: [] },
+    { title: 'External Docs', pageIndex: null, url: 'https://example.com/docs', children: [] },
+    {
+      title: 'External Guide',
+      pageIndex: null,
+      url: 'https://example.com/guide',
+      open: false,
+      children: [{ title: 'Guide Child', pageIndex: 1, children: [] }],
+    },
   ]
   const mockLinksByPage = new Map<number, PdfPageLink[]>([
     [0, [
@@ -554,6 +617,43 @@ async function testUiSidebarTabsAndLinkOverlay(): Promise<void> {
     await flushUi(act, 3)
     assert.equal(pageInput?.value, '4', 'Clicking Chapter 4 outline item should navigate to page 4')
 
+    // Click leaf external URI bookmark -> opens external URL without changing current page.
+    const externalLeafBtn = host.querySelector('[data-testid="pdf-outline-item-2"]') as (HTMLElement & { click(): void }) | null
+    assert.ok(externalLeafBtn, 'External leaf outline item should render')
+    assert.equal(externalLeafBtn.getAttribute('data-pdf-outline-url'), 'https://example.com/docs')
+    assert.equal(externalLeafBtn.getAttribute('title'), 'External Docs (https://example.com/docs)')
+    assert.equal(externalLeafBtn.getAttribute('aria-label'), 'External Docs (https://example.com/docs)')
+    assert.ok(externalLeafBtn.querySelector('svg'), 'External leaf outline item should render ExternalLink icon')
+    await act(async () => {
+      externalLeafBtn.click()
+    })
+    await flushUi(act, 2)
+    assert.deepEqual(openedExternalUrls, ['https://example.com/spec', 'https://example.com/docs'])
+    assert.equal(pageInput?.value, '4', 'Clicking external outline item must not change current page')
+
+    // External URI bookmark with children: left toggle expands children without opening external URL.
+    assert.equal(host.querySelector('[data-testid="pdf-outline-item-3.0"]'), null, 'Collapsed child of external outline item should initially be hidden')
+    const externalParentToggle = host.querySelector('[data-testid="pdf-outline-toggle-3"]') as { click(): void } | null
+    assert.ok(externalParentToggle, 'External parent outline item should render toggle button')
+    await act(async () => {
+      externalParentToggle.click()
+    })
+    await flushUi(act, 2)
+    assert.ok(host.querySelector('[data-testid="pdf-outline-item-3.0"]'), 'Clicking toggle should reveal child under external outline item')
+    assert.deepEqual(openedExternalUrls, ['https://example.com/spec', 'https://example.com/docs'], 'Clicking toggle must not open external URL')
+
+    // Clicking the external parent bookmark body opens its external URL without changing current page.
+    const externalParentBtn = host.querySelector('[data-testid="pdf-outline-item-3"]') as (HTMLElement & { click(): void }) | null
+    assert.ok(externalParentBtn, 'External parent outline item should render')
+    assert.equal(externalParentBtn.getAttribute('data-pdf-outline-url'), 'https://example.com/guide')
+    assert.ok(externalParentBtn.querySelector('svg'), 'External parent outline item should render ExternalLink icon')
+    await act(async () => {
+      externalParentBtn.click()
+    })
+    await flushUi(act, 2)
+    assert.deepEqual(openedExternalUrls, ['https://example.com/spec', 'https://example.com/docs', 'https://example.com/guide'])
+    assert.equal(pageInput?.value, '4', 'Clicking external parent outline item must not change current page')
+
     // 4. Empty state feedback in PdfOutlinePanel.
     await act(async () => {
       root.render(createElement(PdfOutlinePanel, {
@@ -593,6 +693,7 @@ function testSourceGuards(): void {
 
   const viewerSrc = readSource('src/lightweight-office/editors/PdfViewer.tsx')
   assert.ok(viewerSrc.includes('<PdfOutlinePanel'), 'PdfViewer must render PdfOutlinePanel')
+  assert.ok(viewerSrc.includes('onOpenExternalLink={handleOpenExternalLink}'), 'PdfViewer must pass handleOpenExternalLink to PdfOutlinePanel')
   assert.ok(viewerSrc.includes('<PdfPageLinkLayer'), 'PdfViewer must render PdfPageLinkLayer')
 }
 

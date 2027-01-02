@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ChevronDown, ChevronRight } from 'lucide-react'
+import { ChevronDown, ChevronRight, ExternalLink } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
 import { cn } from '@/lib/utils'
 import type { PdfOutlineItem } from '../pdf/mupdf-protocol'
@@ -9,6 +9,7 @@ interface PdfOutlinePanelProps {
   loading?: boolean
   currentPage: number
   onGoToPage: (pageNumber: number) => void
+  onOpenExternalLink?: (url: string) => void
 }
 
 function collectDefaultExpandedKeys(
@@ -33,6 +34,7 @@ export function PdfOutlinePanel({
   loading = false,
   currentPage,
   onGoToPage,
+  onOpenExternalLink,
 }: PdfOutlinePanelProps) {
   const { t } = useTranslation()
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => collectDefaultExpandedKeys(items))
@@ -57,6 +59,11 @@ export function PdfOutlinePanel({
         const hasChildren = item.children.length > 0
         const isExpanded = expandedKeys.has(key)
         const isActive = item.pageIndex !== null && item.pageIndex + 1 === currentPage
+        const externalUrl = item.pageIndex === null && item.url ? item.url : undefined
+        let buttonTitle = item.title
+        if (externalUrl) {
+          buttonTitle = item.title ? `${item.title} (${externalUrl})` : externalUrl
+        }
         const paddingLeft = 6 + Math.min(depth, 6) * 12
 
         return (
@@ -99,11 +106,15 @@ export function PdfOutlinePanel({
                 type="button"
                 data-testid={`pdf-outline-item-${key}`}
                 data-pdf-outline-page={item.pageIndex !== null ? item.pageIndex + 1 : undefined}
-                title={item.title}
+                data-pdf-outline-url={externalUrl}
+                title={buttonTitle}
+                aria-label={externalUrl ? buttonTitle : undefined}
                 className="flex min-w-0 flex-1 items-center justify-between gap-1.5 py-1 text-left outline-none"
                 onClick={() => {
                   if (item.pageIndex !== null) {
                     onGoToPage(item.pageIndex + 1)
+                  } else if (externalUrl && onOpenExternalLink) {
+                    onOpenExternalLink(externalUrl)
                   } else if (hasChildren) {
                     toggleNode(key)
                   }
@@ -114,6 +125,12 @@ export function PdfOutlinePanel({
                   <span className="shrink-0 tabular-nums text-[10px] text-muted-foreground">
                     {item.pageIndex + 1}
                   </span>
+                )}
+                {externalUrl && (
+                  <ExternalLink
+                    className="h-3 w-3 shrink-0 text-muted-foreground"
+                    aria-hidden="true"
+                  />
                 )}
               </button>
             </div>
