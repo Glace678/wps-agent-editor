@@ -35,8 +35,271 @@ const MAX_PPTX_INPUT_BYTES = 100 * 1024 * 1024
 const MAX_PPTX_ENTRIES = 10000
 const OFFICE_RELATIONSHIPS_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 const MAX_PPTX_SLIDES = 1000
+const MAX_CORE_XML_BYTES = 5 * 1024 * 1024
 const MAX_SLIDE_XML_BYTES = 5 * 1024 * 1024
+const MAX_PPTX_ENTRY_BYTES = 32 * 1024 * 1024
+const MAX_PPTX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+const MAX_PPTX_COMPRESSION_RATIO = 100
+const MIN_PPTX_RATIO_CHECK_BYTES = 1024 * 1024
 const ZIP_EXTRACT_CONCURRENCY = 6
+
+const ZIP_EOCD_SIGNATURE = 0x06054b50
+const ZIP64_EOCD_LOCATOR_SIGNATURE = 0x07064b50
+const ZIP64_EOCD_SIGNATURE = 0x06064b50
+const ZIP_CD_HEADER_SIGNATURE = 0x02014b50
+const ZIP64_EXTRA_FIELD_ID = 0x0001
+const ZIP_EOCD_MIN_SIZE = 22
+const ZIP_MAX_COMMENT_LENGTH = 0xffff
+const ZIP_CD_HEADER_MIN_SIZE = 46
+const ZIP64_EOCD_LOCATOR_SIZE = 20
+const ZIP64_EOCD_MIN_SIZE = 56
+const UINT16_MAX = 0xffff
+const UINT32_MAX = 0xffffffff
+
+const UTF8_DECODER = new TextDecoder('utf-8')
+
+type JSZipObjectWithInternalStream = JSZip.JSZipObject & {
+  internalStream?: (type: 'uint8array') => JSZip.JSZipStreamHelper<Uint8Array>
+}
+
+function readUint64(view: DataView, offset: number): number {
+  const low = view.getUint32(offset, true)
+  const high = view.getUint32(offset + 4, true)
+  const value = high * 0x100000000 + low
+  return Number.isSafeInteger(value) ? value : Number.POSITIVE_INFINITY
+}
+
+function validatePptxZipArchive(input: ArrayBuffer): boolean {
+  const byteLength = input.byteLength
+  if (byteLength > MAX_PPTX_INPUT_BYTES || byteLength < ZIP_EOCD_MIN_SIZE) {
+    return false
+  }
+
+  let view: DataView
+  try {
+    view = new DataView(input)
+  } catch {
+    return false
+  }
+
+  const minEocdOffset = Math.max(0, byteLength - ZIP_EOCD_MIN_SIZE - ZIP_MAX_COMMENT_LENGTH)
+  let eocdOffset = -1
+  for (let pos = byteLength - ZIP_EOCD_MIN_SIZE; pos >= minEocdOffset; pos--) {
+    if (view.getUint32(pos, true) !== ZIP_EOCD_SIGNATURE) {
+      continue
+    }
+    const commentLength = view.getUint16(pos + 20, true)
+    if (pos + ZIP_EOCD_MIN_SIZE + commentLength === byteLength) {
+      eocdOffset = pos
+      break
+    }
+  }
+  if (eocdOffset < 0) {
+    return false
+  }
+
+  const entriesOnDisk = view.getUint16(eocdOffset + 8, true)
+  let totalEntries = view.getUint16(eocdOffset + 10, true)
+  let cdSize = view.getUint32(eocdOffset + 12, true)
+  let cdOffset = view.getUint32(eocdOffset + 16, true)
+
+  const needsZip64 = entriesOnDisk === UINT16_MAX
+    || totalEntries === UINT16_MAX
+    || cdSize === UINT32_MAX
+    || cdOffset === UINT32_MAX
+
+  const locatorOffset = eocdOffset - ZIP64_EOCD_LOCATOR_SIZE
+  const hasZip64Locator = locatorOffset >= 0
+    && view.getUint32(locatorOffset, true) === ZIP64_EOCD_LOCATOR_SIGNATURE
+
+  if (needsZip64 || hasZip64Locator) {
+    if (!hasZip64Locator) {
+      return false
+    }
+    const zip64EocdOffset = readUint64(view, locatorOffset + 8)
+    if (
+      !Number.isSafeInteger(zip64EocdOffset)
+      || zip64EocdOffset < 0
+      || zip64EocdOffset + ZIP64_EOCD_MIN_SIZE > locatorOffset
+      || view.getUint32(zip64EocdOffset, true) !== ZIP64_EOCD_SIGNATURE
+    ) {
+      return false
+    }
+    const zip64TotalEntries = readUint64(view, zip64EocdOffset + 32)
+    const zip64CdSize = readUint64(view, zip64EocdOffset + 40)
+    const zip64CdOffset = readUint64(view, zip64EocdOffset + 48)
+    if (totalEntries === UINT16_MAX || entriesOnDisk === UINT16_MAX) {
+      totalEntries = zip64TotalEntries
+    }
+    if (cdSize === UINT32_MAX) {
+      cdSize = zip64CdSize
+    }
+    if (cdOffset === UINT32_MAX) {
+      cdOffset = zip64CdOffset
+    }
+  }
+
+  if (!Number.isSafeInteger(totalEntries) || totalEntries > MAX_PPTX_ENTRIES) {
+    return false
+  }
+  if (
+    !Number.isSafeInteger(cdOffset)
+    || !Number.isSafeInteger(cdSize)
+    || cdOffset < 0
+    || cdSize < 0
+    || cdOffset + cdSize > eocdOffset
+  ) {
+    return false
+  }
+
+  let cursor = cdOffset
+  const cdEnd = cdOffset + cdSize
+  let entryCount = 0
+  let totalUncompressedBytes = 0
+
+  while (cursor < cdEnd) {
+    if (cursor + ZIP_CD_HEADER_MIN_SIZE > cdEnd) {
+      return false
+    }
+    if (view.getUint32(cursor, true) !== ZIP_CD_HEADER_SIGNATURE) {
+      return false
+    }
+
+    entryCount += 1
+    if (entryCount > MAX_PPTX_ENTRIES) {
+      return false
+    }
+
+    let compressedSize = view.getUint32(cursor + 20, true)
+    let uncompressedSize = view.getUint32(cursor + 24, true)
+    const fileNameLength = view.getUint16(cursor + 28, true)
+    const extraFieldLength = view.getUint16(cursor + 30, true)
+    const fileCommentLength = view.getUint16(cursor + 32, true)
+    const nextCursor = cursor + ZIP_CD_HEADER_MIN_SIZE + fileNameLength + extraFieldLength + fileCommentLength
+
+    if (nextCursor > cdEnd) {
+      return false
+    }
+
+    if (uncompressedSize === UINT32_MAX || compressedSize === UINT32_MAX) {
+      let extraPos = cursor + ZIP_CD_HEADER_MIN_SIZE + fileNameLength
+      const extraEnd = extraPos + extraFieldLength
+      let resolvedUncompressed = uncompressedSize !== UINT32_MAX
+      let resolvedCompressed = compressedSize !== UINT32_MAX
+
+      while (extraPos + 4 <= extraEnd) {
+        const headerId = view.getUint16(extraPos, true)
+        const dataSize = view.getUint16(extraPos + 2, true)
+        extraPos += 4
+        if (extraPos + dataSize > extraEnd) {
+          break
+        }
+        if (headerId === ZIP64_EXTRA_FIELD_ID) {
+          let fieldPos = extraPos
+          const fieldEnd = extraPos + dataSize
+          if (!resolvedUncompressed) {
+            if (fieldPos + 8 > fieldEnd) {
+              return false
+            }
+            uncompressedSize = readUint64(view, fieldPos)
+            fieldPos += 8
+            resolvedUncompressed = true
+          }
+          if (!resolvedCompressed) {
+            if (fieldPos + 8 > fieldEnd) {
+              return false
+            }
+            compressedSize = readUint64(view, fieldPos)
+            fieldPos += 8
+            resolvedCompressed = true
+          }
+          break
+        }
+        extraPos += dataSize
+      }
+
+      if (!resolvedUncompressed || !resolvedCompressed) {
+        return false
+      }
+    }
+
+    if (!Number.isFinite(uncompressedSize) || uncompressedSize > MAX_PPTX_ENTRY_BYTES) {
+      return false
+    }
+    totalUncompressedBytes += uncompressedSize
+    if (!Number.isFinite(totalUncompressedBytes) || totalUncompressedBytes > MAX_PPTX_UNCOMPRESSED_BYTES) {
+      return false
+    }
+    if (
+      uncompressedSize > MIN_PPTX_RATIO_CHECK_BYTES
+      && (compressedSize === 0 || uncompressedSize / compressedSize > MAX_PPTX_COMPRESSION_RATIO)
+    ) {
+      return false
+    }
+
+    cursor = nextCursor
+  }
+
+  return true
+}
+
+function readZipEntryTextWithLimit(
+  entry: JSZip.JSZipObject,
+  maxBytes: number,
+): Promise<string | null> {
+  const streamEntry = entry as JSZipObjectWithInternalStream
+  if (typeof streamEntry.internalStream !== 'function') {
+    return Promise.resolve(null)
+  }
+
+  return new Promise((resolve) => {
+    const stream = streamEntry.internalStream!('uint8array')
+    const chunks: Uint8Array[] = []
+    let totalBytes = 0
+    let settled = false
+
+    const finish = (value: string | null) => {
+      if (settled) return
+      settled = true
+      chunks.length = 0
+      resolve(value)
+    }
+
+    stream
+      .on('data', (chunk) => {
+        if (settled) return
+        totalBytes += chunk.byteLength
+        if (totalBytes > maxBytes) {
+          stream.pause()
+          finish(null)
+          return
+        }
+        chunks.push(chunk)
+      })
+      .on('error', () => {
+        finish(null)
+      })
+      .on('end', () => {
+        if (settled) return
+        if (chunks.length === 0) {
+          finish('')
+          return
+        }
+        if (chunks.length === 1) {
+          finish(UTF8_DECODER.decode(chunks[0]))
+          return
+        }
+        const combined = new Uint8Array(totalBytes)
+        let offset = 0
+        for (const chunk of chunks) {
+          combined.set(chunk, offset)
+          offset += chunk.byteLength
+        }
+        finish(UTF8_DECODER.decode(combined))
+      })
+      .resume()
+  })
+}
 
 function normalizeZipPath(baseDirectory: string, target: string): string {
   let cleanTarget = normalizePath(target)
@@ -103,8 +366,8 @@ export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
     if (openPromise) return openPromise
 
     const buffer = sourceInput
-    // Fail closed on obviously oversized input to avoid zip-bomb / memory blowups.
-    if (!buffer || buffer.byteLength > MAX_PPTX_INPUT_BYTES) {
+    // Fail closed on oversized, malformed, or zip-bomb archives before JSZip parses them.
+    if (!buffer || buffer.byteLength > MAX_PPTX_INPUT_BYTES || !validatePptxZipArchive(buffer)) {
       sourceInput = null
       openPromise = Promise.resolve(null)
       return openPromise
@@ -125,10 +388,13 @@ export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
       }
 
       const [presentationXml, relationshipsXml] = await Promise.all([
-        presentationEntry.async('string'),
-        relationshipsEntry.async('string'),
+        readZipEntryTextWithLimit(presentationEntry, MAX_CORE_XML_BYTES),
+        readZipEntryTextWithLimit(relationshipsEntry, MAX_CORE_XML_BYTES),
       ])
-      if (disposed) return null
+      if (disposed || presentationXml === null || relationshipsXml === null) {
+        sourceInput = null
+        return null
+      }
 
       const parser = new DOMParser()
       const presentationDocument = parser.parseFromString(presentationXml, 'application/xml')
@@ -198,9 +464,9 @@ export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
       if (!slidePath) return ''
       const entry = opened.zip.file(slidePath)
       if (!entry) return ''
-      const text = await entry.async('string')
-      if (disposed) return ''
-      return text.length > MAX_SLIDE_XML_BYTES ? '' : text
+      const text = await readZipEntryTextWithLimit(entry, MAX_SLIDE_XML_BYTES)
+      if (disposed || text === null) return ''
+      return text
     },
 
     async readSlideXmlBatch(slideIndexes?: readonly number[]): Promise<string[]> {
@@ -212,9 +478,9 @@ export function createPptxZipXmlReader(input: ArrayBuffer): PptxZipXmlReader {
         if (disposed || (requested && !requested.has(index))) return ''
         const entry = opened.zip.file(slidePath)
         if (!entry) return ''
-        const text = await entry.async('string')
-        if (disposed) return ''
-        return text.length > MAX_SLIDE_XML_BYTES ? '' : text
+        const text = await readZipEntryTextWithLimit(entry, MAX_SLIDE_XML_BYTES)
+        if (disposed || text === null) return ''
+        return text
       })
     },
 
