@@ -939,7 +939,14 @@ export function readExcelDocument(
     }
   }
 
+  const searchNeedle = options?.search?.trim().toLowerCase()
   const effectiveEndCol = Math.min(reqEndCol, reqStartCol + colLimit - 1)
+  const upperBoundRow = targetSummary.maxRow >= 0
+    ? Math.min(reqEndRow, targetSummary.maxRow)
+    : reqEndRow
+  const upperBoundCol = targetSummary.maxCol >= 0
+    ? Math.min(reqEndCol, targetSummary.maxCol)
+    : reqEndCol
   const requestedWindowLabel = `${formatA1Ref(reqStartRow, reqStartCol)}:${formatA1Ref(reqEndRow, reqEndCol)}`
 
   if (hasExplicitSlice) {
@@ -962,7 +969,7 @@ export function readExcelDocument(
     startRow: reqStartRow,
     endRow: reqEndRow,
     startCol: reqStartCol,
-    endCol: effectiveEndCol,
+    endCol: searchNeedle ? reqEndCol : effectiveEndCol,
   }
 
   let targetCells: SheetCellEntry[]
@@ -991,29 +998,46 @@ export function readExcelDocument(
     rowMap.set(cell.c, cell.v)
   }
 
-  const sortedCols = [...usedColsSet].sort((a, b) => a - b)
+  let sortedCols = [...usedColsSet].sort((a, b) => a - b)
   let sortedRows = [...rowsMap.keys()].sort((a, b) => a - b)
 
-  const searchNeedle = options?.search?.trim().toLowerCase()
+  let displayStartCol = reqStartCol
+  let displayEndCol = effectiveEndCol
+  let firstMatchedCol = -1
+  let maxMatchedCol = -1
+
   if (searchNeedle && sortedRows.length > 0) {
     const headerRow = sortedRows[0]
     const preserveHeader = !hasExplicitSlice && headerRow === targetSummary.minRow
     sortedRows = sortedRows.filter((r, idx) => {
-      if (preserveHeader && idx === 0 && r === headerRow) {
-        return true
-      }
+      const isPreservedHeader = preserveHeader && idx === 0 && r === headerRow
       const rowMap = rowsMap.get(r)
-      if (!rowMap) {
-        return false
-      }
-      for (const cell of rowMap.values()) {
-        const formatted = formatCellValueForRead(cell).toLowerCase()
-        if (formatted.includes(searchNeedle)) {
-          return true
+      let rowMatched = false
+      if (rowMap) {
+        for (const [c, cell] of rowMap.entries()) {
+          const formatted = formatCellValueForRead(cell).toLowerCase()
+          if (formatted.includes(searchNeedle)) {
+            rowMatched = true
+            if (firstMatchedCol < 0 || c < firstMatchedCol) {
+              firstMatchedCol = c
+            }
+            if (c > maxMatchedCol) {
+              maxMatchedCol = c
+            }
+          }
         }
       }
-      return false
+      return isPreservedHeader || rowMatched
     })
+
+    if (firstMatchedCol > effectiveEndCol) {
+      const centeredStart = firstMatchedCol - Math.floor(colLimit / 2)
+      const maxStart = Math.max(reqStartCol, upperBoundCol - colLimit + 1)
+      displayStartCol = Math.max(reqStartCol, Math.min(centeredStart, maxStart))
+      displayEndCol = Math.min(upperBoundCol, displayStartCol + colLimit - 1)
+    }
+
+    sortedCols = sortedCols.filter((c) => c >= displayStartCol && c <= displayEndCol)
   }
 
   if (hasExplicitSlice && (sortedCols.length === 0 || sortedRows.length === 0)) {
@@ -1111,15 +1135,10 @@ export function readExcelDocument(
     ? `${formatA1Ref(firstVisibleRow, firstVisibleCol)}:${formatA1Ref(lastVisibleRow, lastVisibleCol)}`
     : '(empty)'
 
-  const upperBoundRow = targetSummary.maxRow >= 0
-    ? Math.min(reqEndRow, targetSummary.maxRow)
-    : reqEndRow
-  const upperBoundCol = targetSummary.maxCol >= 0
-    ? Math.min(reqEndCol, targetSummary.maxCol)
-    : reqEndCol
-
   const hasMoreRows = rowsTruncatedByLimit || byteBudgetTruncated
-  const hasMoreCols = targetSummary.maxCol >= 0 && effectiveEndCol < upperBoundCol
+  const hasMoreCols = searchNeedle
+    ? maxMatchedCol > displayEndCol
+    : targetSummary.maxCol >= 0 && displayEndCol < upperBoundCol
   const truncated = hasMoreRows || hasMoreCols
 
   let nextRowRange: string | undefined
@@ -1132,9 +1151,13 @@ export function readExcelDocument(
 
   let nextColRange: string | undefined
   if (hasMoreCols && hasPopulatedOutput) {
-    const nextColStart = effectiveEndCol + 1
-    const nextColEnd = Math.min(upperBoundCol, nextColStart + colLimit - 1)
-    nextColRange = `${formatA1Ref(firstVisibleRow, nextColStart)}:${formatA1Ref(lastVisibleRow, nextColEnd)}`
+    const nextColStart = displayEndCol + 1
+    const nextColEnd = searchNeedle
+      ? upperBoundCol
+      : Math.min(upperBoundCol, nextColStart + colLimit - 1)
+    const nextColStartRow = searchNeedle ? reqStartRow : firstVisibleRow
+    const nextColEndRow = searchNeedle ? upperBoundRow : lastVisibleRow
+    nextColRange = `${formatA1Ref(nextColStartRow, nextColStart)}:${formatA1Ref(nextColEndRow, nextColEnd)}`
   }
 
   if (truncated) {
