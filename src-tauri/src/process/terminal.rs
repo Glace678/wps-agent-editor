@@ -763,13 +763,7 @@ impl<'a> OutputCoalescer<'a> {
             .map(|deadline| deadline.saturating_duration_since(now))
     }
 
-    fn flush(&mut self, emit: &mut impl FnMut(&str) -> bool) -> bool {
-        if self.channel_closed {
-            return false;
-        }
-        if self.over_limit && !self.limit_notice_sent {
-            self.decoder.finish(&mut self.batch);
-        }
+    fn emit_pending(&mut self, emit: &mut impl FnMut(&str) -> bool) -> bool {
         if !self.batch.is_empty() {
             let sent = emit(&self.batch);
             self.batch.clear();
@@ -792,31 +786,22 @@ impl<'a> OutputCoalescer<'a> {
         true
     }
 
+    fn flush(&mut self, emit: &mut impl FnMut(&str) -> bool) -> bool {
+        if self.channel_closed {
+            return false;
+        }
+        if self.over_limit && !self.limit_notice_sent {
+            self.decoder.finish(&mut self.batch);
+        }
+        self.emit_pending(emit)
+    }
+
     fn finish(&mut self, emit: &mut impl FnMut(&str) -> bool) -> bool {
         if self.channel_closed {
             return false;
         }
         self.decoder.finish(&mut self.batch);
-        if !self.batch.is_empty() {
-            let sent = emit(&self.batch);
-            self.batch.clear();
-            if !sent {
-                self.channel_closed = true;
-                self.deadline = None;
-                return false;
-            }
-        }
-        if self.over_limit && !self.limit_notice_sent {
-            let sent = emit(OUTPUT_LIMIT_NOTICE);
-            self.limit_notice_sent = true;
-            if !sent {
-                self.channel_closed = true;
-                self.deadline = None;
-                return false;
-            }
-        }
-        self.deadline = None;
-        true
+        self.emit_pending(emit)
     }
 }
 
