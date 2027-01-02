@@ -157,6 +157,155 @@ function runParserSemanticsSuite(label: string, Parser: ParserCtor): void {
   assert.deepEqual(parser.parse('COUNTIF(A2:A8, 0)'), { error: null, result: 1 }, `${label}: COUNTIF numeric 0 excludes blanks`)
 }
 
+function runIndexUniqueBroadcastSuite(label: string, Parser: ParserCtor): void {
+  // Suite A: INDEX whole-column / whole-row slicing + MATCH
+  const indexParser = new Parser()
+  const indexGrid: Array<Array<unknown>> = [
+    ['Item', 10, 1.5],
+    ['Apple', 20, 2.5],
+    ['Banana', 30, 3.5],
+    ['Apricot', 40, 4.5],
+  ]
+  indexParser.on('callCellValue', (coord, _opts, done) => {
+    const c = coord as { row: { index: number }; column: { index: number } }
+    ;(done as (v: unknown) => void)(indexGrid[c.row.index]?.[c.column.index])
+  })
+  indexParser.on('callRangeValue', (startCell, endCell, _opts, done) => {
+    const s = startCell as { row: { index: number }; column: { index: number } }
+    const e = endCell as { row: { index: number }; column: { index: number } }
+    const frag: unknown[][] = []
+    for (let r = s.row.index; r <= e.row.index; r += 1) {
+      const row: unknown[] = []
+      for (let c = s.column.index; c <= e.column.index; c += 1) {
+        row.push(indexGrid[r]?.[c])
+      }
+      frag.push(row)
+    }
+    ;(done as (v: unknown[][]) => void)(frag)
+  })
+
+  assert.deepEqual(indexParser.parse('SUM(INDEX(B1:C4,0,1))'), { error: null, result: 100 }, `${label}: SUM(INDEX(B1:C4,0,1))`)
+  assert.deepEqual(indexParser.parse('SUM(INDEX(B1:C4,2,0))'), { error: null, result: 22.5 }, `${label}: SUM(INDEX(B1:C4,2,0))`)
+  assert.deepEqual(indexParser.parse('SUM(INDEX(B1:C4,0,0))'), { error: null, result: 112 }, `${label}: SUM(INDEX(B1:C4,0,0))`)
+  assert.deepEqual(indexParser.parse('MATCH("Apricot",INDEX(A1:C4,0,1),0)'), { error: null, result: 4 }, `${label}: MATCH with INDEX col slice`)
+  assert.deepEqual(indexParser.parse('INDEX(B1:C4,-1,1)'), { error: '#VALUE!', result: null }, `${label}: INDEX negative row`)
+  assert.deepEqual(indexParser.parse('INDEX(B1:C4,1,-1)'), { error: '#VALUE!', result: null }, `${label}: INDEX negative col`)
+  assert.deepEqual(indexParser.parse('INDEX(B1:C4,5,1)'), { error: '#REF!', result: null }, `${label}: INDEX out-of-bounds row`)
+  assert.deepEqual(indexParser.parse('INDEX(B1:C4,0,3)'), { error: '#REF!', result: null }, `${label}: INDEX out-of-bounds col slice`)
+  assert.deepEqual(indexParser.parse('INDEX(B1:C4,5,0)'), { error: '#REF!', result: null }, `${label}: INDEX out-of-bounds row slice`)
+
+  // Suite B: SUMPRODUCT array broadcasting, unary minus, UNIQUE, error propagation
+  const arrayParser = new Parser()
+  const arrayGrid: Array<Array<unknown>> = [
+    // Row 1 (index 0): headers
+    ['Item', 'Qty', 'Category', 'Divisor', 'PairCat', 'PairVal', 'FactorA', 'FactorB'],
+    // Row 2 (index 1)
+    ['Apple', 10, 'Fruit', 2, 'Fruit', 10, 10, 2],
+    // Row 3 (index 2)
+    ['Carrot', 20, 'Veg', 0, 'Veg', 20, null, null],
+    // Row 4 (index 3)
+    ['Banana', 25, 'Fruit', 5, 'fruit', 10, null, null],
+    // Row 5 (index 4)
+    ['Orange', 35, 'Fruit', 7, 'Fruit', 30, null, null],
+    // Row 6 (index 5): mixed-type values for UNIQUE
+    [1, '1', true, null, undefined, '', null, null],
+  ]
+  arrayParser.on('callCellValue', (coord, _opts, done) => {
+    const c = coord as { row: { index: number }; column: { index: number } }
+    ;(done as (v: unknown) => void)(arrayGrid[c.row.index]?.[c.column.index])
+  })
+  arrayParser.on('callRangeValue', (startCell, endCell, _opts, done) => {
+    const s = startCell as { row: { index: number }; column: { index: number } }
+    const e = endCell as { row: { index: number }; column: { index: number } }
+    const frag: unknown[][] = []
+    for (let r = s.row.index; r <= e.row.index; r += 1) {
+      const row: unknown[] = []
+      for (let c = s.column.index; c <= e.column.index; c += 1) {
+        row.push(arrayGrid[r]?.[c])
+      }
+      frag.push(row)
+    }
+    ;(done as (v: unknown[][]) => void)(frag)
+  })
+
+  assert.deepEqual(
+    arrayParser.parse('SUMPRODUCT((C2:C5="Fruit")*B2:B5)'),
+    { error: null, result: 70 },
+    `${label}: SUMPRODUCT((C2:C5="Fruit")*B2:B5)`,
+  )
+  assert.deepEqual(
+    arrayParser.parse('SUMPRODUCT(--(C2:C5="Fruit"),B2:B5)'),
+    { error: null, result: 70 },
+    `${label}: SUMPRODUCT(--(C2:C5="Fruit"),B2:B5)`,
+  )
+  assert.deepEqual(
+    arrayParser.parse('SUMPRODUCT((C2:C5="Fruit")*(B2:B5>15)*B2:B5)'),
+    { error: null, result: 60 },
+    `${label}: SUMPRODUCT multi-condition`,
+  )
+  assert.deepEqual(
+    arrayParser.parse('SUMPRODUCT((C2:C5<>"Veg")*(B2:B5>=25)*B2:B5)'),
+    { error: null, result: 60 },
+    `${label}: SUMPRODUCT <> and >= broadcast`,
+  )
+  assert.deepEqual(
+    arrayParser.parse('COUNTA(UNIQUE(C2:C5))'),
+    { error: null, result: 2 },
+    `${label}: COUNTA(UNIQUE(C2:C5))`,
+  )
+  // Multi-column UNIQUE deduplicates by full row value (case-insensitive strings)
+  assert.deepEqual(
+    arrayParser.parse('COUNTA(UNIQUE(E2:F5))'),
+    { error: null, result: 6 },
+    `${label}: multi-column UNIQUE row dedupe count`,
+  )
+  assert.deepEqual(
+    arrayParser.parse('INDEX(UNIQUE(E2:F5),3,2)'),
+    { error: null, result: 30 },
+    `${label}: multi-column UNIQUE preserves order`,
+  )
+  // UNIQUE strict type distinction (1 vs '1' vs true) and blank unification
+  assert.deepEqual(
+    arrayParser.parse('COUNTA(UNIQUE(A6:C6))'),
+    { error: null, result: 3 },
+    `${label}: UNIQUE strict type distinction`,
+  )
+  assert.deepEqual(
+    arrayParser.parse('COUNTA(UNIQUE(D6:F6))'),
+    { error: null, result: 0 },
+    `${label}: UNIQUE blank unification`,
+  )
+  // Array broadcast error propagation (#DIV/0! in element-wise division)
+  assert.deepEqual(
+    arrayParser.parse('SUMPRODUCT(B2:B5/D2:D5)'),
+    { error: '#DIV/0!', result: null },
+    `${label}: array broadcast #DIV/0! propagation`,
+  )
+  assert.deepEqual(
+    arrayParser.parse('SUM(B2:B5/D2:D5)'),
+    { error: '#DIV/0!', result: null },
+    `${label}: SUM array broadcast #DIV/0! propagation`,
+  )
+  // 1xC * Rx1 outer-product broadcast: [10, 2] * [[10], [20]] => [[100, 20], [200, 40]] => SUM = 360
+  assert.deepEqual(
+    arrayParser.parse('SUM(B2:B3*G2:H2)'),
+    { error: null, result: 360 },
+    `${label}: Rx1 * 1xC outer broadcast`,
+  )
+  // Concatenation broadcast (&)
+  assert.deepEqual(
+    arrayParser.parse('MATCH("Fruit-25",C2:C5&"-"&B2:B5,0)'),
+    { error: null, result: 3 },
+    `${label}: ampersand array broadcast`,
+  )
+  // Incompatible dimension broadcast produces #N/A at out-of-bounds cell
+  assert.deepEqual(
+    arrayParser.parse('SUM(B2:B5+B2:B4)'),
+    { error: '#N/A', result: null },
+    `${label}: mismatched dimensions produce #N/A`,
+  )
+}
+
 function runCoreExecSuite(): void {
   const makeCell = (v: string | number | boolean | null): Cell | null =>
     v === null ? null : { v, m: String(v) }
@@ -195,6 +344,11 @@ function runCoreExecSuite(): void {
     { formula: '=COUNTIF(A1:A5, "Ap*")', expected: 2 },
     { formula: '=COUNTIF(A1:A5, "")', expected: 2 },
     { formula: '=IFS(1=2, "no", TRUE, "ok")', expected: 'ok' },
+    { formula: '=SUM(INDEX(A1:B4,0,2))', expected: 100 },
+    { formula: '=MATCH("Apricot",INDEX(A1:B4,0,1),0)', expected: 3 },
+    { formula: '=SUMPRODUCT((A1:A5="Apple")*B1:B5)', expected: 10 },
+    { formula: '=SUMPRODUCT(--(A1:A5="Apricot"),B1:B5)', expected: 30 },
+    { formula: '=COUNTA(UNIQUE(A1:A5))', expected: 3 },
   ]
 
   for (let row = 0; row < cases.length; row += 1) {
@@ -214,6 +368,8 @@ async function main(): Promise<void> {
 
   runParserSemanticsSuite('cjs', cjsMod.Parser)
   runParserSemanticsSuite('esm', esmMod.Parser)
+  runIndexUniqueBroadcastSuite('cjs', cjsMod.Parser)
+  runIndexUniqueBroadcastSuite('esm', esmMod.Parser)
   runCoreExecSuite()
   console.log('excel formula semantics regression tests passed')
 }

@@ -675,6 +675,8 @@ for (const dir of ['es', 'lib']) {
   const divSrc = existsSync(divFile) ? readText(divFile) : ''
   check(
     divSrc.includes('firstError')
+      && divSrc.includes('hasArrayArgument')
+      && divSrc.includes('broadcastReduce')
       && divSrc.includes('divisor === 0')
       && divSrc.includes('ERROR_DIV_ZERO')
       && !divSrc.includes('return ERROR_DIV_ZERO')
@@ -685,10 +687,25 @@ for (const dir of ['es', 'lib']) {
     const opFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', `${op}.js`)
     const opSrc = existsSync(opFile) ? readText(opFile) : ''
     check(
-      opSrc.includes('firstError'),
-      `@fortune-sheet/formula-parser patch marker 'firstError' missing from ${dir}/evaluate-by-operator/operator/${op}.js`,
+      opSrc.includes('firstError') && opSrc.includes('hasArrayArgument'),
+      `@fortune-sheet/formula-parser patch markers ('firstError', 'hasArrayArgument') missing from ${dir}/evaluate-by-operator/operator/${op}.js`,
     )
   }
+  const arrayHelperFile = path.join(formulaParserRoot, dir, 'helper', 'array.js')
+  const arrayHelperSrc = existsSync(arrayHelperFile) ? readText(arrayHelperFile) : ''
+  check(
+    arrayHelperSrc.includes('function hasArrayArgument(')
+      && arrayHelperSrc.includes('function broadcastUnary(')
+      && arrayHelperSrc.includes('function broadcastBinary(')
+      && arrayHelperSrc.includes('function broadcastReduce('),
+    `@fortune-sheet/formula-parser array broadcast helper missing from ${dir}/helper/array.js`,
+  )
+  const numberHelperFile = path.join(formulaParserRoot, dir, 'helper', 'number.js')
+  const numberHelperSrc = existsSync(numberHelperFile) ? readText(numberHelperFile) : ''
+  check(
+    numberHelperSrc.includes('typeof number === "boolean"'),
+    `@fortune-sheet/formula-parser boolean coercion marker missing from ${dir}/helper/number.js`,
+  )
   const gpFile = path.join(formulaParserRoot, dir, 'grammar-parser', 'grammar-parser.js')
   const gpSrc = existsSync(gpFile) ? readText(gpFile) : ''
   check(
@@ -696,7 +713,8 @@ for (const dir of ['es', 'lib']) {
       && gpSrc.includes('var simpleSheetName = "[\\\\p{L}_][\\\\p{L}\\\\p{N}_.]*";')
       && gpSrc.includes('var threeDSheetName =')
       && gpSrc.includes('var BUILTIN_LITERAL = /^(?:TRUE|FALSE|NULL)$/i;')
-      && gpSrc.includes('if (BUILTIN_LITERAL.test(yy_.yytext))'),
+      && gpSrc.includes('if (BUILTIN_LITERAL.test(yy_.yytext))')
+      && gpSrc.includes('else if (Array.isArray($$[$0]))'),
     `@fortune-sheet/formula-parser patch markers missing from ${dir}/grammar-parser/grammar-parser.js`,
   )
   const parserFile = path.join(formulaParserRoot, dir, 'parser.js')
@@ -769,7 +787,8 @@ const formulajsMathSrc = existsSync(path.join(formulajsLib, 'math-trig.js'))
   : ''
 check(
   formulajsMathSrc.includes('return utils.roundHalfAwayFromZero(number, digits);')
-    && formulajsMathSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
+    && formulajsMathSrc.includes('var matcher = utils.compileExcelCriteria(criteria);')
+    && formulajsMathSrc.includes('function normalizeSumproductMatrix(arg)'),
   '@formulajs/formulajs patch markers missing from lib/math-trig.js',
 )
 const formulajsLookupSrc = existsSync(path.join(formulajsLib, 'lookup-reference.js'))
@@ -777,8 +796,17 @@ const formulajsLookupSrc = existsSync(path.join(formulajsLib, 'lookup-reference.
   : ''
 check(
   formulajsLookupSrc.includes('utils.excelWildcardToRegExp(lookupValue)')
-    && formulajsLookupSrc.includes('utils.excelWildcardToRegExp(needle)'),
+    && formulajsLookupSrc.includes('utils.excelWildcardToRegExp(needle)')
+    && formulajsLookupSrc.includes('if (parsedRow === 0 && parsedCol === 0)'),
   '@formulajs/formulajs patch markers missing from lib/lookup-reference.js',
+)
+const formulajsMiscSrc = existsSync(path.join(formulajsLib, 'miscellaneous.js'))
+  ? readText(path.join(formulajsLib, 'miscellaneous.js'))
+  : ''
+check(
+  formulajsMiscSrc.includes('function uniqueValuesEqual(a, b)')
+    && formulajsMiscSrc.includes('function uniqueRowsEqual(rowA, rowB)'),
+  '@formulajs/formulajs patch markers missing from lib/miscellaneous.js',
 )
 const formulajsStatSrc = existsSync(path.join(formulajsLib, 'statistical.js'))
   ? readText(path.join(formulajsLib, 'statistical.js'))
