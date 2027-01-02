@@ -127,6 +127,7 @@ pub struct AppState {
     pub theme: RwLock<String>,
     recovery_notices: RecoveryNotices,
     startup_files: parking_lot::Mutex<StartupFileQueue>,
+    pending_menu_actions: parking_lot::Mutex<PendingMenuActionQueue>,
     pub current_files:
         parking_lot::Mutex<HashMap<String, HashMap<String, crate::files::models::GrantedPath>>>,
     current_files_seq: parking_lot::Mutex<HashMap<String, u64>>,
@@ -189,6 +190,7 @@ impl AppState {
             theme: RwLock::new("system".to_owned()),
             recovery_notices,
             startup_files: parking_lot::Mutex::new(StartupFileQueue::default()),
+            pending_menu_actions: parking_lot::Mutex::new(PendingMenuActionQueue::default()),
             current_files: parking_lot::Mutex::new(HashMap::new()),
             current_files_seq: parking_lot::Mutex::new(HashMap::new()),
             active_files: parking_lot::Mutex::new(HashMap::new()),
@@ -608,6 +610,20 @@ impl AppState {
         self.startup_files.lock().take(window_label)
     }
 
+    pub fn enqueue_pending_menu_action(
+        &self,
+        window_label: impl Into<String>,
+        action: impl Into<String>,
+    ) {
+        self.pending_menu_actions
+            .lock()
+            .push(window_label.into(), action.into());
+    }
+
+    pub fn take_pending_menu_actions(&self, window_label: &str) -> Vec<String> {
+        self.pending_menu_actions.lock().take(window_label)
+    }
+
     pub fn take_recovery_notices(&self) -> Vec<RecoveryNotice> {
         std::mem::take(&mut *self.recovery_notices.lock())
     }
@@ -674,6 +690,7 @@ impl AppState {
             startup.discard(window_label);
             !startup.is_empty()
         };
+        self.pending_menu_actions.lock().discard(window_label);
         let (removed_current_files, remaining_current_file_keys, has_remaining_current_files) = {
             let mut current = self.current_files.lock();
             self.current_files_seq.lock().remove(window_label);
@@ -878,6 +895,31 @@ impl StartupFileQueue {
         self.by_window
             .iter()
             .any(|(label, queue)| !queue.is_empty() && predicate(label))
+    }
+}
+
+#[derive(Default)]
+struct PendingMenuActionQueue {
+    by_window: HashMap<String, VecDeque<String>>,
+}
+
+impl PendingMenuActionQueue {
+    fn push(&mut self, window_label: String, action: String) {
+        self.by_window
+            .entry(window_label)
+            .or_default()
+            .push_back(action);
+    }
+
+    fn take(&mut self, window_label: &str) -> Vec<String> {
+        self.by_window
+            .remove(window_label)
+            .map(|queue| queue.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    fn discard(&mut self, window_label: &str) {
+        self.by_window.remove(window_label);
     }
 }
 
