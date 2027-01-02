@@ -4,6 +4,11 @@ import {
   isPrintMediaActive,
   scheduleAsyncPrintRestore,
 } from './utils/print-media-lifecycle'
+import {
+  EXCEL_MAX_COLUMN,
+  EXCEL_MAX_ROW,
+  parseCellAddress,
+} from './utils/xlsx-coordinates'
 
 export interface ExcelPrintOptions {
   /** Maximum number of rendered grid cells before truncating to protect WebView responsiveness. */
@@ -264,6 +269,20 @@ function isFlagOff(value: unknown): boolean {
 
 interface SheetPageSetupLike {
   orientation?: unknown
+  printArea?: unknown
+  printTitlesRow?: unknown
+}
+
+interface PrintAreaBounds {
+  minRow: number
+  maxRow: number
+  minCol: number
+  maxCol: number
+}
+
+interface PrintTitlesRowRange {
+  startRow: number
+  endRow: number
 }
 
 type SheetWithPageSetup = Sheet & {
@@ -272,6 +291,107 @@ type SheetWithPageSetup = Sheet & {
 
 function roundPrintMetric(value: number): number {
   return Math.round(value * 100) / 100
+}
+
+function splitPrintRangeSegments(raw: string): string[] {
+  const segments: string[] = []
+  let current = ''
+  let inQuotes = false
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]
+    if (ch === '\'') {
+      current += ch
+      if (inQuotes && raw[i + 1] === '\'') {
+        current += raw[i + 1]
+        i += 1
+      } else {
+        inQuotes = !inQuotes
+      }
+      continue
+    }
+    if (!inQuotes && ch === ',') {
+      segments.push(current)
+      current = ''
+      continue
+    }
+    if (!inQuotes && ch === '&' && raw[i + 1] === '&') {
+      segments.push(current)
+      current = ''
+      i += 1
+      continue
+    }
+    current += ch
+  }
+  segments.push(current)
+  return segments
+}
+
+function stripPrintRangeSheetPrefix(segment: string): string {
+  const trimmed = segment.trim()
+  const bangIdx = trimmed.lastIndexOf('!')
+  return bangIdx >= 0 ? trimmed.slice(bangIdx + 1).trim() : trimmed
+}
+
+function resolvePrintAreaBounds(sheet: Sheet): PrintAreaBounds | undefined {
+  const raw = (sheet as SheetWithPageSetup).pageSetup?.printArea
+  if (typeof raw !== 'string') return undefined
+  const trimmedRaw = raw.trim()
+  if (!trimmedRaw) return undefined
+
+  let minRow = Number.POSITIVE_INFINITY
+  let maxRow = -1
+  let minCol = Number.POSITIVE_INFINITY
+  let maxCol = -1
+
+  for (const segment of splitPrintRangeSegments(trimmedRaw)) {
+    const ref = stripPrintRangeSheetPrefix(segment)
+    if (!ref) continue
+    if (ref.includes(':') && ref.split(':').some((part) => part.trim().length === 0)) {
+      continue
+    }
+    const parsed = parseCellAddress(ref)
+    if (!parsed) continue
+    if (
+      parsed.r1 < 0
+      || parsed.c1 < 0
+      || parsed.r2 > EXCEL_MAX_ROW
+      || parsed.c2 > EXCEL_MAX_COLUMN
+    ) {
+      continue
+    }
+    if (parsed.r1 < minRow) minRow = parsed.r1
+    if (parsed.r2 > maxRow) maxRow = parsed.r2
+    if (parsed.c1 < minCol) minCol = parsed.c1
+    if (parsed.c2 > maxCol) maxCol = parsed.c2
+  }
+
+  if (maxRow < 0 || maxCol < 0) return undefined
+  return { minRow, maxRow, minCol, maxCol }
+}
+
+function resolvePrintTitlesRowRange(sheet: Sheet): PrintTitlesRowRange | undefined {
+  const raw = (sheet as SheetWithPageSetup).pageSetup?.printTitlesRow
+  if (typeof raw !== 'string') return undefined
+  const ref = stripPrintRangeSheetPrefix(raw)
+  if (!ref) return undefined
+  const match = /^\$?(\d+)\s*:\s*\$?(\d+)$/.exec(ref)
+  if (!match) return undefined
+  const r1 = Number(match[1])
+  const r2 = Number(match[2])
+  if (
+    !Number.isSafeInteger(r1)
+    || !Number.isSafeInteger(r2)
+    || r1 < 1
+    || r2 < 1
+    || r1 - 1 > EXCEL_MAX_ROW
+    || r2 - 1 > EXCEL_MAX_ROW
+  ) {
+    return undefined
+  }
+  return {
+    startRow: Math.min(r1, r2) - 1,
+    endRow: Math.max(r1, r2) - 1,
+  }
 }
 
 function resolveExplicitSheetOrientation(sheet: Sheet): ExcelPrintOrientation | undefined {
@@ -1137,90 +1257,100 @@ export function buildExcelPrintModel(
   )
   const validImages = collectValidatedSheetImages(sheet, xAxis, yAxis)
 
+  const printAreaBounds = resolvePrintAreaBounds(sheet)
+  const printTitlesRowRange = resolvePrintTitlesRowRange(sheet)
+
   let minRow = Number.POSITIVE_INFINITY
   let maxRow = -1
   let minCol = Number.POSITIVE_INFINITY
   let maxCol = -1
 
-  const includePoint = (r: number, c: number) => {
-    if (r < minRow) minRow = r
-    if (r > maxRow) maxRow = r
-    if (c < minCol) minCol = c
-    if (c > maxCol) maxCol = c
-  }
-
-  for (const [key, cell] of cells.entries()) {
-    if (!hasVisibleCellData(cell)) continue
-    const sep = key.indexOf('_')
-    const r = Number(key.slice(0, sep))
-    const c = Number(key.slice(sep + 1))
-    includePoint(r, c)
-  }
-
-  for (const merge of merges) {
-    includePoint(merge.r, merge.c)
-    includePoint(merge.r + merge.rs - 1, merge.c + merge.cs - 1)
-  }
-
-  // Include explicit per-cell borders in the initial used range without expanding range borders.
-  const rawBorderList = sheet.config?.borderInfo as RawBorderInfoEntry[] | undefined
-  if (Array.isArray(rawBorderList)) {
-    for (const item of rawBorderList) {
-      if (!item || typeof item !== 'object') continue
-      if (item.rangeType === 'cell' && item.value) {
-        const r = Number(item.value.row_index)
-        const c = Number(item.value.col_index)
-        if (!Number.isInteger(r) || !Number.isInteger(c) || r < 0 || c < 0) continue
-        if (
-          mapBorderCodeToCss(item.value.t)
-          || mapBorderCodeToCss(item.value.r)
-          || mapBorderCodeToCss(item.value.b)
-          || mapBorderCodeToCss(item.value.l)
-        ) {
-          includePoint(r, c)
-        }
-      }
+  if (printAreaBounds) {
+    minRow = printAreaBounds.minRow
+    maxRow = printAreaBounds.maxRow
+    minCol = printAreaBounds.minCol
+    maxCol = printAreaBounds.maxCol
+  } else {
+    const includePoint = (r: number, c: number) => {
+      if (r < minRow) minRow = r
+      if (r > maxRow) maxRow = r
+      if (c < minCol) minCol = c
+      if (c > maxCol) maxCol = c
     }
 
-    // For border-only sheets (no populated cells, merges, or explicit cell borders),
-    // derive the bounding box from non-clearing range corners in O(1) per range.
-    if (maxRow < 0 || maxCol < 0) {
+    for (const [key, cell] of cells.entries()) {
+      if (!hasVisibleCellData(cell)) continue
+      const sep = key.indexOf('_')
+      const r = Number(key.slice(0, sep))
+      const c = Number(key.slice(sep + 1))
+      includePoint(r, c)
+    }
+
+    for (const merge of merges) {
+      includePoint(merge.r, merge.c)
+      includePoint(merge.r + merge.rs - 1, merge.c + merge.cs - 1)
+    }
+
+    // Include explicit per-cell borders in the initial used range without expanding range borders.
+    const rawBorderList = sheet.config?.borderInfo as RawBorderInfoEntry[] | undefined
+    if (Array.isArray(rawBorderList)) {
       for (const item of rawBorderList) {
         if (!item || typeof item !== 'object') continue
-        if (item.rangeType !== 'range' || !Array.isArray(item.range)) continue
-        if ((item.borderType ?? 'border-all') === 'border-none') continue
-        if (!mapBorderCodeToCss({ style: item.style, color: item.color })) continue
-        for (const sel of item.range) {
-          if (!Array.isArray(sel?.row) || !Array.isArray(sel?.column)) continue
-          if (sel.row.length < 2 || sel.column.length < 2) continue
-          const r1 = Math.max(0, Math.min(sel.row[0], sel.row[1]))
-          const r2 = Math.max(sel.row[0], sel.row[1])
-          const c1 = Math.max(0, Math.min(sel.column[0], sel.column[1]))
-          const c2 = Math.max(sel.column[0], sel.column[1])
-          if (!Number.isInteger(r1) || !Number.isInteger(r2) || !Number.isInteger(c1) || !Number.isInteger(c2)) {
-            continue
+        if (item.rangeType === 'cell' && item.value) {
+          const r = Number(item.value.row_index)
+          const c = Number(item.value.col_index)
+          if (!Number.isInteger(r) || !Number.isInteger(c) || r < 0 || c < 0) continue
+          if (
+            mapBorderCodeToCss(item.value.t)
+            || mapBorderCodeToCss(item.value.r)
+            || mapBorderCodeToCss(item.value.b)
+            || mapBorderCodeToCss(item.value.l)
+          ) {
+            includePoint(r, c)
           }
-          includePoint(r1, c1)
-          includePoint(r2, c2)
+        }
+      }
+
+      // For border-only sheets (no populated cells, merges, or explicit cell borders),
+      // derive the bounding box from non-clearing range corners in O(1) per range.
+      if (maxRow < 0 || maxCol < 0) {
+        for (const item of rawBorderList) {
+          if (!item || typeof item !== 'object') continue
+          if (item.rangeType !== 'range' || !Array.isArray(item.range)) continue
+          if ((item.borderType ?? 'border-all') === 'border-none') continue
+          if (!mapBorderCodeToCss({ style: item.style, color: item.color })) continue
+          for (const sel of item.range) {
+            if (!Array.isArray(sel?.row) || !Array.isArray(sel?.column)) continue
+            if (sel.row.length < 2 || sel.column.length < 2) continue
+            const r1 = Math.max(0, Math.min(sel.row[0], sel.row[1]))
+            const r2 = Math.max(sel.row[0], sel.row[1])
+            const c1 = Math.max(0, Math.min(sel.column[0], sel.column[1]))
+            const c2 = Math.max(sel.column[0], sel.column[1])
+            if (!Number.isInteger(r1) || !Number.isInteger(r2) || !Number.isInteger(c1) || !Number.isInteger(c2)) {
+              continue
+            }
+            includePoint(r1, c1)
+            includePoint(r2, c2)
+          }
         }
       }
     }
-  }
 
-  // Expand used range to cover anchored floating images only if doing so stays
-  // within maxCells so an out-of-bounds image never truncates real cell data.
-  for (const img of validImages) {
-    const nextMinRow = Math.min(minRow, img.startRow)
-    const nextMaxRow = Math.max(maxRow, img.endRow)
-    const nextMinCol = Math.min(minCol, img.startCol)
-    const nextMaxCol = Math.max(maxCol, img.endCol)
-    const spanRows = nextMaxRow - nextMinRow + 1
-    const spanCols = nextMaxCol - nextMinCol + 1
-    if (spanRows > 0 && spanCols > 0 && spanRows * spanCols <= maxCells) {
-      minRow = nextMinRow
-      maxRow = nextMaxRow
-      minCol = nextMinCol
-      maxCol = nextMaxCol
+    // Expand used range to cover anchored floating images only if doing so stays
+    // within maxCells so an out-of-bounds image never truncates real cell data.
+    for (const img of validImages) {
+      const nextMinRow = Math.min(minRow, img.startRow)
+      const nextMaxRow = Math.max(maxRow, img.endRow)
+      const nextMinCol = Math.min(minCol, img.startCol)
+      const nextMaxCol = Math.max(maxCol, img.endCol)
+      const spanRows = nextMaxRow - nextMinRow + 1
+      const spanCols = nextMaxCol - nextMinCol + 1
+      if (spanRows > 0 && spanCols > 0 && spanRows * spanCols <= maxCells) {
+        minRow = nextMinRow
+        maxRow = nextMaxRow
+        minCol = nextMinCol
+        maxCol = nextMaxCol
+      }
     }
   }
 
@@ -1249,11 +1379,10 @@ export function buildExcelPrintModel(
     }
   }
 
-  const totalVisibleRows = Math.max(0, (maxRow - minRow + 1) - countHiddenInRange(rowHidden, minRow, maxRow))
+  const bodyVisibleRows = Math.max(0, (maxRow - minRow + 1) - countHiddenInRange(rowHidden, minRow, maxRow))
   const totalVisibleCols = Math.max(0, (maxCol - minCol + 1) - countHiddenInRange(colHidden, minCol, maxCol))
-  const totalCells = totalVisibleRows * totalVisibleCols
 
-  if (totalCells === 0) {
+  if (bodyVisibleRows === 0 || totalVisibleCols === 0) {
     const emptyLayout = resolvePrintPageLayout(sheet, 0)
     return {
       sheetName,
@@ -1267,7 +1396,7 @@ export function buildExcelPrintModel(
       rows: [],
       frozenHeaderRowCount: 0,
       images: [],
-      totalVisibleRows,
+      totalVisibleRows: bodyVisibleRows,
       totalVisibleCols,
       renderedRows: 0,
       renderedCols: 0,
@@ -1277,6 +1406,19 @@ export function buildExcelPrintModel(
       maxCells,
     }
   }
+
+  const leadingTitleStart = printTitlesRowRange ? printTitlesRowRange.startRow : 1
+  const leadingTitleEnd = printTitlesRowRange ? Math.min(printTitlesRowRange.endRow, minRow - 1) : 0
+  const leadingVisibleTitleRows = leadingTitleStart <= leadingTitleEnd
+    ? Math.max(
+        0,
+        (leadingTitleEnd - leadingTitleStart + 1)
+          - countHiddenInRange(rowHidden, leadingTitleStart, leadingTitleEnd),
+      )
+    : 0
+
+  const totalVisibleRows = leadingVisibleTitleRows + bodyVisibleRows
+  const totalCells = totalVisibleRows * totalVisibleCols
 
   let renderedCols = totalVisibleCols
   let renderedRows = totalVisibleRows
@@ -1292,7 +1434,18 @@ export function buildExcelPrintModel(
     }
   }
 
-  const sliceRows = collectVisibleSlice(rowHidden, minRow, maxRow, renderedRows)
+  const leadingTitleSlice = leadingVisibleTitleRows > 0
+    ? collectVisibleSlice(rowHidden, leadingTitleStart, leadingTitleEnd, renderedRows)
+    : []
+  const bodySlice = collectVisibleSlice(
+    rowHidden,
+    minRow,
+    maxRow,
+    Math.max(0, renderedRows - leadingTitleSlice.length),
+  )
+  const sliceRows = leadingTitleSlice.length > 0
+    ? [...leadingTitleSlice, ...bodySlice]
+    : bodySlice
   const sliceCols = collectVisibleSlice(colHidden, minCol, maxCol, renderedCols)
 
   const rowPosMap = new Map<number, number>()
@@ -1494,12 +1647,20 @@ export function buildExcelPrintModel(
     })
   }
 
-  const frozenLastRow = resolveFrozenLastRow(sheet)
+  const effectivePrintTitleLastRow = printTitlesRowRange
+    && rows.some(
+      (row) => row.rowIndex >= printTitlesRowRange.startRow && row.rowIndex <= printTitlesRowRange.endRow,
+    )
+    ? printTitlesRowRange.endRow
+    : undefined
+  const headerLastRow = printTitlesRowRange
+    ? effectivePrintTitleLastRow
+    : resolveFrozenLastRow(sheet)
   let frozenHeaderRowCount = 0
-  if (frozenLastRow !== undefined) {
+  if (headerLastRow !== undefined) {
     while (
       frozenHeaderRowCount < rows.length
-      && rows[frozenHeaderRowCount].rowIndex <= frozenLastRow
+      && rows[frozenHeaderRowCount].rowIndex <= headerLastRow
     ) {
       frozenHeaderRowCount += 1
     }
