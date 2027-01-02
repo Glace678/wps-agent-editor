@@ -9,15 +9,18 @@ import {
   type PdfReplaceTextOptions,
 } from '../src/lightweight-office/agent/document-bridge'
 import {
+  captureExcelCommandRollbackEntries,
   classifyExcelWriteValue,
   clearExcelWorkbookIndexCache,
   EXCEL_SLICE_SAFE_BYTES,
   excelWorkbookIndexCache,
   isExcelWorkbookEditingCell,
   parseRangeRef,
+  rollbackExcelCellWrites,
   setExcelCellsBatch,
   setExcelCellValue,
 } from '../src/lightweight-office/agent/excel-document-ops'
+import * as fortuneCore from '@fortune-sheet/core'
 import {
   AGENT_EDIT_META_KEY,
   buildWordStructureIndex,
@@ -818,11 +821,12 @@ async function verifyExcelAndPdfAdapters(): Promise<void> {
   assert.equal(batchTransactions.length, 2)
   assert.deepEqual(
     batchTransactions[1].map((c) => c.name),
-    ['setCellValue', 'setCellValue', 'calculateFormula', 'calculateFormula'],
+    ['setCellValue', 'setCellValue', 'calculateFormula'],
   )
+  assert.deepEqual(batchTransactions[1][2].args, [])
   assert.equal(batchExcel.updated[1].sheet, 'Summary')
   assert.equal(batchExcel.updated[1].ref, 'A2')
-  assert.equal(batchedRecalcCount, 3)
+  assert.equal(batchedRecalcCount, 2)
   assert.equal(separateRecalcCount, 0)
 
   // Calling Word-only action on Excel returns helpful error (not "Word editor not ready")
@@ -4091,16 +4095,15 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
     const rollbackBatch = batchCallsLog[2]
     assert.deepEqual(
       rollbackBatch.map((c) => c.name),
-      ['setCellValue', 'clearCell', 'clearCell', 'setCellValue', 'calculateFormula', 'calculateFormula'],
-      'rollback batch must contain reverse-order restores (with clearCell before rich-text cell restore) followed by per-sheet calculateFormula calls',
+      ['setCellValue', 'clearCell', 'clearCell', 'setCellValue', 'calculateFormula'],
+      'rollback batch must contain reverse-order restores (with clearCell before rich-text cell restore) followed by full-workbook calculateFormula call',
     )
     // Verify reverse order targets: Sales!B1 (0,1), Summary!A1 (0,0), Sales!A1 clear+set (0,0)
     assert.deepEqual(rollbackBatch[0].args.slice(0, 2), [0, 1])
     assert.deepEqual(rollbackBatch[1].args, [0, 0, { id: 's2' }])
     assert.deepEqual(rollbackBatch[2].args, [0, 0, { id: 's1' }])
     assert.deepEqual(rollbackBatch[3].args.slice(0, 2), [0, 0])
-    assert.deepEqual(rollbackBatch[4].args, ['s1'])
-    assert.deepEqual(rollbackBatch[5].args, ['s2'])
+    assert.deepEqual(rollbackBatch[4].args, [])
 
     // Rich-text cell object restored intact (not flattened to plain string) and unfrozen clone
     assert.deepEqual(sheet1Data[0][0], frozenRichCell)
@@ -9490,6 +9493,107 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyCrossSheetAgentOpsAndWorkbookRecalc(): Promise<void> {
+  const s1Data: fortuneCore.CellMatrix = [
+    [
+      { v: 3, m: '3', ct: { fa: 'General', t: 'n' } },
+      { f: '=A1*2', v: 6, m: '6', ct: { fa: 'General', t: 'n' } },
+      { f: '=Sheet2!B1*2', v: 100, m: '100', ct: { fa: 'General', t: 'n' } },
+    ],
+  ]
+  const s2Data: fortuneCore.CellMatrix = [
+    [
+      { v: 5, m: '5', ct: { fa: 'General', t: 'n' } },
+      { f: '=A1*10', v: 50, m: '50', ct: { fa: 'General', t: 'n' } },
+      null,
+    ],
+  ]
+  const s1: fortuneCore.Sheet = {
+    id: 's1',
+    name: 'Sheet1',
+    status: 1,
+    order: 0,
+    row: 1,
+    column: 3,
+    data: s1Data,
+    calcChain: [
+      { r: 0, c: 1, id: 's1', func: [true, 6, '=A1*2'] },
+      { r: 0, c: 2, id: 's1', func: [true, 100, '=Sheet2!B1*2'] },
+    ],
+  }
+  const s2: fortuneCore.Sheet = {
+    id: 's2',
+    name: 'Sheet2',
+    status: 0,
+    order: 1,
+    row: 1,
+    column: 3,
+    data: s2Data,
+    calcChain: [
+      { r: 0, c: 1, id: 's2', func: [true, 50, '=A1*10'] },
+    ],
+  }
+  const ctx = fortuneCore.defaultContext({} as Parameters<typeof fortuneCore.defaultContext>[0])
+  fortuneCore.ensureSheetIndex([s1, s2], () => 'fallback')
+  ctx.luckysheetfile = [s1, s2]
+  ctx.currentSheetId = 's1'
+  fortuneCore.setFormulaCellInfoMap(ctx, s1.calcChain!, s1Data)
+  fortuneCore.setFormulaCellInfoMap(ctx, s2.calcChain!, s2Data)
+
+  const liveWorkbook = {
+    getAllSheets: () => ctx.luckysheetfile,
+    getSheet: () => ctx.luckysheetfile.find((sheet) => sheet.id === ctx.currentSheetId),
+    getCellValue: (r: number, c: number, opts?: { id?: string; type?: 'v' | 'm' | 'f' }) =>
+      fortuneCore.api.getCellValue(ctx, r, c, opts),
+    setCellValue: (r: number, c: number, v: unknown, opts?: { id?: string }) => {
+      fortuneCore.api.setCellValue(ctx, r, c, v, null, opts)
+    },
+    clearCell: (r: number, c: number, opts?: { id?: string }) => {
+      fortuneCore.api.clearCell(ctx, r, c, opts)
+    },
+    calculateFormula: (id?: string) => {
+      fortuneCore.api.calculateFormula(ctx, id)
+    },
+  }
+
+  // 1. setExcelCellValue on non-active Sheet2!B1 writes formula only to Sheet2 and refreshes Sheet1!C1.
+  const singleRes = setExcelCellValue(liveWorkbook as never, {
+    action: 'setCellValue',
+    ref: 'Sheet2!B1',
+    value: '=A1*20',
+  })
+  assert.equal(singleRes.success, true)
+  assert.equal(ctx.currentSheetId, 's1')
+  assert.equal(s2Data[0][1]?.f, '=A1*20')
+  assert.equal(s2Data[0][1]?.v, 100)
+  assert.equal(s1Data[0][1]?.f, '=A1*2')
+  assert.equal(s1Data[0][1]?.v, 6)
+  assert.equal(s1Data[0][2]?.v, 200)
+  assert.equal(s1.calcChain?.length, 2)
+
+  // 2. setExcelCellsBatch updating Sheet2!A1 refreshes both Sheet2!B1 and cross-sheet Sheet1!C1.
+  const batchCmd = {
+    action: 'setCells' as const,
+    cells: [{ ref: 'Sheet2!A1', value: 8 }],
+  }
+  const rollbackEntries = captureExcelCommandRollbackEntries(liveWorkbook as never, batchCmd)
+  assert.ok(rollbackEntries && rollbackEntries.length === 1)
+  const batchRes = setExcelCellsBatch(liveWorkbook as never, batchCmd)
+  assert.equal(batchRes.success, true)
+  assert.equal(s2Data[0][0]?.v, 8)
+  assert.equal(s2Data[0][1]?.v, 160)
+  assert.equal(s1Data[0][2]?.v, 320)
+  assert.equal(s1Data[0][1]?.v, 6)
+
+  // 3. rollbackExcelCellWrites restores Sheet2!A1 and refreshes cross-sheet Sheet1!C1 back to 200.
+  const rolledBack = rollbackExcelCellWrites(liveWorkbook as never, rollbackEntries)
+  assert.equal(rolledBack, true)
+  assert.equal(s2Data[0][0]?.v, 5)
+  assert.equal(s2Data[0][1]?.v, 100)
+  assert.equal(s1Data[0][2]?.v, 200)
+  assert.equal(s1Data[0][1]?.v, 6)
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9630,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyCrossSheetAgentOpsAndWorkbookRecalc()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
