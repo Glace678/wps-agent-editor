@@ -3471,6 +3471,12 @@ impl AgentRuntime {
             conversation_id.to_owned(),
             signature.clone(),
         );
+        let mut path_keys = resolved_paths
+            .iter()
+            .map(|path| crate::files::path_key(path))
+            .collect::<Vec<_>>();
+        path_keys.sort();
+        path_keys.dedup();
 
         loop {
             if cancellation.is_cancelled() {
@@ -3478,7 +3484,7 @@ impl AgentRuntime {
             }
             {
                 let mut cache = self.attachment_cache.lock();
-                if let Some(session) = cache.get_mut(&session_key) {
+                if let Some(session) = cache.sessions.get_mut(&session_key) {
                     session.touched_at = unix_millis();
                     if let Some(entry) = session.messages.get_mut(&signature) {
                         session.next_used_seq = session.next_used_seq.wrapping_add(1);
@@ -3493,13 +3499,14 @@ impl AgentRuntime {
             // mutex is ever held across an `.await`.
             let mut follower_rx = None;
             let mut leader_guard = None;
+            let mut epoch_snapshot = None;
             {
                 let mut in_flight = self.attachment_in_flight.lock();
                 if let Some(existing_tx) = in_flight.get(&in_flight_key) {
                     follower_rx = Some(existing_tx.subscribe());
                 } else {
                     let mut cache = self.attachment_cache.lock();
-                    if let Some(session) = cache.get_mut(&session_key) {
+                    if let Some(session) = cache.sessions.get_mut(&session_key) {
                         session.touched_at = unix_millis();
                         if let Some(entry) = session.messages.get_mut(&signature) {
                             session.next_used_seq = session.next_used_seq.wrapping_add(1);
@@ -3507,6 +3514,7 @@ impl AgentRuntime {
                             return Ok(entry.text.clone());
                         }
                     }
+                    epoch_snapshot = Some(cache.epoch_snapshot(owner, conversation_id, &path_keys));
                     drop(cache);
 
                     let (tx, _rx) = watch::channel(None);
@@ -3543,6 +3551,7 @@ impl AgentRuntime {
             }
 
             let guard = leader_guard.expect("leader guard set when not a follower");
+            let epoch_snapshot = epoch_snapshot.expect("epoch snapshot set when leader");
             before_read_hook();
 
             let extraction: AppResult<(String, bool)> = async {
@@ -3668,62 +3677,60 @@ impl AgentRuntime {
             match extraction {
                 Ok((context, fingerprints_stable)) => {
                     // Cache only while this single window/conversation session stays within its
-                    // per-session entry count and byte budgets, and only when fingerprints stayed
-                    // stable.
+                    // per-session entry count and byte budgets, fingerprints stayed stable, and
+                    // no matching invalidation epoch advanced while extraction was in flight.
                     let entry_bytes = signature.len() + context.len();
                     if fingerprints_stable && entry_bytes <= MAX_ATTACHMENT_CACHE_SESSION_BYTES {
-                        let mut path_keys = resolved_paths
-                            .iter()
-                            .map(|path| crate::files::path_key(path))
-                            .collect::<Vec<_>>();
-                        path_keys.sort();
-                        path_keys.dedup();
-
                         let mut cache = self.attachment_cache.lock();
-                        if cache.len() >= MAX_ATTACHMENT_CACHE_SESSIONS
-                            && !cache.contains_key(&session_key)
+                        if cache.matches_epoch(owner, conversation_id, &path_keys, &epoch_snapshot)
                         {
-                            if let Some(oldest) = cache
-                                .iter()
-                                .min_by_key(|(_, session)| session.touched_at)
-                                .map(|(key, _)| key.clone())
+                            if cache.sessions.len() >= MAX_ATTACHMENT_CACHE_SESSIONS
+                                && !cache.sessions.contains_key(&session_key)
                             {
-                                cache.remove(&oldest);
+                                if let Some(oldest) = cache
+                                    .sessions
+                                    .iter()
+                                    .min_by_key(|(_, session)| session.touched_at)
+                                    .map(|(key, _)| key.clone())
+                                {
+                                    cache.sessions.remove(&oldest);
+                                }
                             }
-                        }
-                        let session = cache.entry(session_key.clone()).or_default();
-                        session.touched_at = unix_millis();
-                        if let Some(previous) = session.messages.remove(&signature) {
-                            session.session_bytes = session
-                                .session_bytes
-                                .saturating_sub(previous.text.len() + signature.len());
-                        }
-                        let used_seq = session.next_seq();
-                        session.session_bytes = session.session_bytes.saturating_add(entry_bytes);
-                        session.messages.insert(
-                            signature.clone(),
-                            CachedAttachment {
-                                text: context.clone(),
-                                used_seq,
-                                path_keys,
-                            },
-                        );
-                        while session.messages.len() > MAX_ATTACHMENT_CACHE_ENTRIES_PER_SESSION
-                            || session.session_bytes > MAX_ATTACHMENT_CACHE_SESSION_BYTES
-                        {
-                            let Some(oldest_key) = session
-                                .messages
-                                .iter()
-                                .filter(|(key, _)| key.as_str() != signature.as_str())
-                                .min_by_key(|(_, entry)| entry.used_seq)
-                                .map(|(key, _)| key.clone())
-                            else {
-                                break;
-                            };
-                            if let Some(removed) = session.messages.remove(&oldest_key) {
+                            let session = cache.sessions.entry(session_key.clone()).or_default();
+                            session.touched_at = unix_millis();
+                            if let Some(previous) = session.messages.remove(&signature) {
                                 session.session_bytes = session
                                     .session_bytes
-                                    .saturating_sub(removed.text.len() + oldest_key.len());
+                                    .saturating_sub(previous.text.len() + signature.len());
+                            }
+                            let used_seq = session.next_seq();
+                            session.session_bytes =
+                                session.session_bytes.saturating_add(entry_bytes);
+                            session.messages.insert(
+                                signature.clone(),
+                                CachedAttachment {
+                                    text: context.clone(),
+                                    used_seq,
+                                    path_keys: path_keys.clone(),
+                                },
+                            );
+                            while session.messages.len() > MAX_ATTACHMENT_CACHE_ENTRIES_PER_SESSION
+                                || session.session_bytes > MAX_ATTACHMENT_CACHE_SESSION_BYTES
+                            {
+                                let Some(oldest_key) = session
+                                    .messages
+                                    .iter()
+                                    .filter(|(key, _)| key.as_str() != signature.as_str())
+                                    .min_by_key(|(_, entry)| entry.used_seq)
+                                    .map(|(key, _)| key.clone())
+                                else {
+                                    break;
+                                };
+                                if let Some(removed) = session.messages.remove(&oldest_key) {
+                                    session.session_bytes = session
+                                        .session_bytes
+                                        .saturating_sub(removed.text.len() + oldest_key.len());
+                                }
                             }
                         }
                     }
@@ -4206,9 +4213,9 @@ mod tests {
         {
             let cache = runtime.attachment_cache.lock();
             assert!(
-                cache
-                    .get(&(owner.to_owned(), "conv-toctou".to_owned()))
-                    .is_none(),
+                !cache
+                    .sessions
+                    .contains_key(&(owner.to_owned(), "conv-toctou".to_owned())),
                 "TOCTOU-mismatched read must not be inserted into attachment cache"
             );
         }
@@ -4225,6 +4232,7 @@ mod tests {
             let cache = runtime.attachment_cache.lock();
             assert_eq!(
                 cache
+                    .sessions
                     .get(&(owner.to_owned(), "conv-toctou".to_owned()))
                     .map(|session| session.messages.len()),
                 Some(1),
@@ -4274,11 +4282,11 @@ mod tests {
             "pre-cancelled extraction must not reach file reading"
         );
         assert!(
-            runtime
+            !runtime
                 .attachment_cache
                 .lock()
-                .get(&(owner.to_owned(), "conv-pre-cancelled".to_owned()))
-                .is_none(),
+                .sessions
+                .contains_key(&(owner.to_owned(), "conv-pre-cancelled".to_owned())),
             "pre-cancelled extraction must not populate attachment cache"
         );
     }
@@ -4791,9 +4799,15 @@ mod tests {
 
         {
             let cache = runtime.attachment_cache.lock();
-            assert!(!cache.contains_key(&("window-a".to_owned(), "conv-a1".to_owned())));
-            assert!(!cache.contains_key(&("window-a".to_owned(), "conv-a2".to_owned())));
-            assert!(cache.contains_key(&("window-b".to_owned(), "conv-b1".to_owned())));
+            assert!(!cache
+                .sessions
+                .contains_key(&("window-a".to_owned(), "conv-a1".to_owned())));
+            assert!(!cache
+                .sessions
+                .contains_key(&("window-a".to_owned(), "conv-a2".to_owned())));
+            assert!(cache
+                .sessions
+                .contains_key(&("window-b".to_owned(), "conv-b1".to_owned())));
         }
 
         runtime.cancel_window("window-b");
@@ -4864,8 +4878,12 @@ mod tests {
         assert_eq!(runtime.evict_attachment_cache_for_window("window-a"), 1);
         {
             let cache = runtime.attachment_cache.lock();
-            assert!(!cache.contains_key(&("window-a".to_owned(), "conv-shared".to_owned())));
-            assert!(cache.contains_key(&("window-b".to_owned(), "conv-shared".to_owned())));
+            assert!(!cache
+                .sessions
+                .contains_key(&("window-a".to_owned(), "conv-shared".to_owned())));
+            assert!(cache
+                .sessions
+                .contains_key(&("window-b".to_owned(), "conv-shared".to_owned())));
         }
 
         // Window B's entry remains a live cache hit after window A closes.
@@ -4899,7 +4917,7 @@ mod tests {
             .unwrap();
         assert!(runtime.evict_attachment_cache_for_conversation("conv-shared"));
         assert_eq!(runtime.attachment_cache_bytes(), 0);
-        assert!(runtime.attachment_cache.lock().is_empty());
+        assert!(runtime.attachment_cache.lock().sessions.is_empty());
     }
 
     #[tokio::test]
@@ -4951,6 +4969,7 @@ mod tests {
             {
                 let cache = runtime.attachment_cache.lock();
                 let session = cache
+                    .sessions
                     .get(&(owner.to_owned(), conv_id.clone()))
                     .expect("session must exist after burst inserts");
                 assert!(
@@ -5017,6 +5036,7 @@ mod tests {
             .unwrap();
         let cache = runtime.attachment_cache.lock();
         let session = cache
+            .sessions
             .get(&(owner.to_owned(), "conv-lru-hit".to_owned()))
             .unwrap();
         assert!(session
@@ -5983,5 +6003,311 @@ mod tests {
             .filter(|line| line.starts_with("- n"))
             .count();
         assert_eq!(line_count, MAX_PDF_FREETEXT_ANNOTATIONS_PER_PAGE);
+    }
+
+    #[tokio::test]
+    async fn in_flight_extraction_does_not_resurrect_after_conversation_window_path_or_global_eviction(
+    ) {
+        #[derive(Clone, Copy)]
+        enum EvictKind {
+            Conversation,
+            Window,
+            Path,
+            GlobalClear,
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "window-epoch";
+        let (file_path, attachment) = test_attachment(
+            &files,
+            owner,
+            temp.path(),
+            "in-flight.txt",
+            &"payload-".repeat(64),
+        );
+        let canonical_path = std::fs::canonicalize(&file_path).unwrap();
+        let message = ChatMessage {
+            role: ChatRole::User,
+            content: "inspect attachment".to_owned(),
+            attachments: Some(vec![attachment]),
+        };
+        let cancellation = CancellationToken::new();
+
+        for kind in [
+            EvictKind::Conversation,
+            EvictKind::Window,
+            EvictKind::Path,
+            EvictKind::GlobalClear,
+        ] {
+            for round in 0..5 {
+                let runtime = Arc::new(AgentRuntime::default());
+                let conv_id = format!("conv-inflight-{round}");
+                let entered_hook = Arc::new(std::sync::Barrier::new(2));
+                let eviction_done = Arc::new(std::sync::Barrier::new(2));
+
+                let runtime_for_thread = Arc::clone(&runtime);
+                let entered_for_thread = Arc::clone(&entered_hook);
+                let done_for_thread = Arc::clone(&eviction_done);
+                let conv_for_thread = conv_id.clone();
+                let path_for_thread = canonical_path.clone();
+                let evictor = std::thread::spawn(move || {
+                    entered_for_thread.wait();
+                    match kind {
+                        EvictKind::Conversation => {
+                            let _ = runtime_for_thread
+                                .evict_attachment_cache_for_conversation(&conv_for_thread);
+                        }
+                        EvictKind::Window => {
+                            let _ = runtime_for_thread.evict_attachment_cache_for_window(owner);
+                        }
+                        EvictKind::Path => {
+                            let _ = runtime_for_thread
+                                .evict_attachment_cache_for_path(&path_for_thread);
+                        }
+                        EvictKind::GlobalClear => {
+                            runtime_for_thread.clear_attachment_cache();
+                        }
+                    }
+                    done_for_thread.wait();
+                });
+
+                let rendered = runtime
+                    .attachment_context_inner(
+                        owner,
+                        &conv_id,
+                        &message,
+                        &files,
+                        4096,
+                        &cancellation,
+                        move || {
+                            entered_hook.wait();
+                            eviction_done.wait();
+                        },
+                    )
+                    .await
+                    .unwrap();
+                evictor.join().unwrap();
+
+                assert!(rendered.contains("payload-"));
+                assert_eq!(
+                    runtime.attachment_cache_bytes(),
+                    0,
+                    "round {round}: in-flight extraction must not resurrect evicted cache entry"
+                );
+                assert!(
+                    runtime.attachment_cache.lock().sessions.is_empty(),
+                    "round {round}: cache sessions must remain empty after in-flight invalidation"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn in_flight_equal_length_same_mtime_overwrite_with_path_eviction_skips_stale_cache_write(
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "window-path-epoch";
+        let (path_target, att_target) =
+            test_attachment(&files, owner, temp.path(), "same-meta.txt", "alpha-1111");
+        let canonical_target = std::fs::canonicalize(&path_target).unwrap();
+        let original_mtime = std::fs::metadata(&canonical_target)
+            .unwrap()
+            .modified()
+            .unwrap();
+        let message = ChatMessage {
+            role: ChatRole::User,
+            content: "read target".to_owned(),
+            attachments: Some(vec![att_target]),
+        };
+
+        let runtime = Arc::new(AgentRuntime::default());
+        let cancellation = CancellationToken::new();
+
+        // Trigger explicit path eviction while extraction is in flight; the file
+        // still has its original (len, mtime) when post-read fingerprint check
+        // runs, so only the path epoch guard blocks caching the stale result.
+        let runtime_for_hook = Arc::clone(&runtime);
+        let path_for_hook = canonical_target.clone();
+        let first = runtime
+            .attachment_context_inner(
+                owner,
+                "conv-same-meta",
+                &message,
+                &files,
+                4096,
+                &cancellation,
+                move || {
+                    runtime_for_hook.evict_attachment_cache_for_path(&path_for_hook);
+                },
+            )
+            .await
+            .unwrap();
+        assert!(first.contains("alpha-1111"));
+        assert_eq!(
+            runtime.attachment_cache_bytes(),
+            0,
+            "path-evicted in-flight extraction must not populate attachment_cache"
+        );
+
+        // Overwrite with equal byte length and restore identical mtime.
+        std::fs::write(&canonical_target, "omega-2222").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&canonical_target)
+            .unwrap()
+            .set_modified(original_mtime)
+            .unwrap();
+
+        let second = runtime
+            .attachment_context(
+                owner,
+                "conv-same-meta",
+                &message,
+                &files,
+                4096,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+        assert!(
+            second.contains("omega-2222"),
+            "subsequent turn must read updated disk content instead of stale cached text, got:\n{second}"
+        );
+        assert!(runtime.attachment_cache_bytes() > 0);
+    }
+
+    #[tokio::test]
+    async fn in_flight_unrelated_window_conversation_and_path_evictions_preserve_target_cache_write(
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let (path_a, att_a) =
+            test_attachment(&files, "window-a", temp.path(), "a.txt", "target-body-a");
+        let (path_b, _att_b) =
+            test_attachment(&files, "window-b", temp.path(), "b.txt", "other-body-b");
+        let _canonical_a = std::fs::canonicalize(&path_a).unwrap();
+        let canonical_b = std::fs::canonicalize(&path_b).unwrap();
+
+        let msg_a = ChatMessage {
+            role: ChatRole::User,
+            content: "read a".to_owned(),
+            attachments: Some(vec![att_a]),
+        };
+
+        let runtime = Arc::new(AgentRuntime::default());
+        let cancellation = CancellationToken::new();
+        let entered_hook = Arc::new(std::sync::Barrier::new(2));
+        let eviction_done = Arc::new(std::sync::Barrier::new(2));
+
+        let runtime_for_thread = Arc::clone(&runtime);
+        let entered_for_thread = Arc::clone(&entered_hook);
+        let done_for_thread = Arc::clone(&eviction_done);
+        let evictor = std::thread::spawn(move || {
+            entered_for_thread.wait();
+            let _ = runtime_for_thread.evict_attachment_cache_for_window("window-b");
+            let _ = runtime_for_thread.evict_attachment_cache_for_conversation("conv-b");
+            let _ = runtime_for_thread.evict_attachment_cache_for_path(&canonical_b);
+            done_for_thread.wait();
+        });
+
+        let first = runtime
+            .attachment_context_inner(
+                "window-a",
+                "conv-a",
+                &msg_a,
+                &files,
+                4096,
+                &cancellation,
+                move || {
+                    entered_hook.wait();
+                    eviction_done.wait();
+                },
+            )
+            .await
+            .unwrap();
+        evictor.join().unwrap();
+        assert!(first.contains("target-body-a"));
+        assert!(
+            runtime.attachment_cache_bytes() > 0,
+            "unrelated evictions must not block target in-flight cache write-back"
+        );
+
+        let mut second_reads = 0usize;
+        let second = runtime
+            .attachment_context_inner(
+                "window-a",
+                "conv-a",
+                &msg_a,
+                &files,
+                4096,
+                &cancellation,
+                || second_reads += 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            second_reads, 0,
+            "target extraction should have been cached and served on subsequent query"
+        );
+        assert!(second.contains("target-body-a"));
+    }
+
+    #[test]
+    fn attachment_cache_invalidation_epoch_maps_are_bounded_and_bump_global_epoch_on_overflow() {
+        let path_keys = vec!["/target/doc.txt".to_owned()];
+
+        // 1. Window epoch map overflow
+        let mut state = AttachmentCacheState::default();
+        let snap = state.epoch_snapshot("win-target", "conv-target", &path_keys);
+        for idx in 0..MAX_ATTACHMENT_INVALIDATION_EPOCHS {
+            state.bump_window_epoch(&format!("win-other-{idx}"));
+        }
+        assert_eq!(
+            state.window_epochs.len(),
+            MAX_ATTACHMENT_INVALIDATION_EPOCHS
+        );
+        assert_eq!(state.global_epoch, 0);
+        assert!(state.matches_epoch("win-target", "conv-target", &path_keys, &snap));
+
+        state.bump_window_epoch("win-overflow");
+        assert_eq!(state.global_epoch, 1);
+        assert_eq!(state.window_epochs.len(), 1);
+        assert!(!state.matches_epoch("win-target", "conv-target", &path_keys, &snap));
+
+        // 2. Conversation epoch map overflow
+        let snap = state.epoch_snapshot("win-target", "conv-target", &path_keys);
+        for idx in 0..MAX_ATTACHMENT_INVALIDATION_EPOCHS {
+            state.bump_conversation_epoch(&format!("conv-other-{idx}"));
+        }
+        assert_eq!(
+            state.conversation_epochs.len(),
+            MAX_ATTACHMENT_INVALIDATION_EPOCHS
+        );
+        assert_eq!(state.global_epoch, 1);
+        assert!(state.matches_epoch("win-target", "conv-target", &path_keys, &snap));
+
+        state.bump_conversation_epoch("conv-overflow");
+        assert_eq!(state.global_epoch, 2);
+        assert_eq!(state.conversation_epochs.len(), 1);
+        assert!(!state.matches_epoch("win-target", "conv-target", &path_keys, &snap));
+
+        // 3. Path epoch map overflow
+        let snap = state.epoch_snapshot("win-target", "conv-target", &path_keys);
+        for idx in 0..MAX_ATTACHMENT_INVALIDATION_EPOCHS {
+            state.bump_path_epoch(format!("/other/doc-{idx}.txt"));
+        }
+        assert_eq!(state.path_epochs.len(), MAX_ATTACHMENT_INVALIDATION_EPOCHS);
+        assert_eq!(state.global_epoch, 2);
+        assert!(state.matches_epoch("win-target", "conv-target", &path_keys, &snap));
+
+        state.bump_path_epoch("/other/overflow.txt".to_owned());
+        assert_eq!(state.global_epoch, 3);
+        assert_eq!(state.path_epochs.len(), 1);
+        assert!(!state.matches_epoch("win-target", "conv-target", &path_keys, &snap));
     }
 }
