@@ -13,7 +13,7 @@ import {
   mutationResult,
   openResult,
 } from '../src/lightweight-office/pdf/mupdf-annotations'
-import { renderPage, saveDocument } from '../src/lightweight-office/pdf/mupdf-content'
+import { renderPage, saveDocument, searchDocumentText } from '../src/lightweight-office/pdf/mupdf-content'
 import {
   createMarkupAnnotation,
   deleteAnnotation,
@@ -414,6 +414,9 @@ async function main(): Promise<void> {
   // 7. Behavioral unit tests for PdfAnnotationSidebar auto-commit, IME guard, delete skip & ref handle
   await runSidebarUnitTests()
 
+  // 8. Search regression tests for review markup, sticky notes, external annotations, and edge cases
+  await testReviewAnnotationSearch()
+
   console.log('test-pdf-review-annotations: ok')
 }
 
@@ -635,6 +638,246 @@ async function runSidebarUnitTests(): Promise<void> {
       Object.defineProperty(globalThis, 'navigator', prevNavigator)
     }
     dom.window.close()
+  }
+}
+
+async function testReviewAnnotationSearch(): Promise<void> {
+  // 8a. Multi-page PDF with external annotations on page 0 and page 1 + native WAE review annotations
+  const multiPageBytes = withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const font = own(doc.addSimpleFont(own(new mupdf.Font('Helvetica'))))
+    const page0Obj = own(
+      doc.addPage(
+        [0, 0, 400, 500],
+        0,
+        { Font: { F1: font } },
+        'BT /F1 12 Tf 40 440 Td (CalloutOverlapToken body line) Tj ET',
+      ),
+    )
+    doc.insertPage(-1, page0Obj)
+    const page1Obj = own(
+      doc.addPage(
+        [0, 0, 400, 500],
+        0,
+        { Font: { F1: font } },
+        'BT /F1 12 Tf 40 440 Td (Second page body text) Tj ET',
+      ),
+    )
+    doc.insertPage(-1, page1Obj)
+
+    const p0 = own(doc.loadPage(0))
+    const extHl = own(p0.createAnnotation('Highlight'))
+    extHl.setQuadPoints([[40, 100, 200, 100, 40, 120, 200, 120]])
+    extHl.setContents('External Highlight AlphaComment')
+    extHl.update()
+
+    // External FreeText overlapping body text "CalloutOverlapToken" (y ~= 47..64 in MuPDF top-down coords)
+    const extFtOverlap = own(p0.createAnnotation('FreeText'))
+    extFtOverlap.setRect([30, 40, 260, 80])
+    extFtOverlap.setContents('CalloutOverlapToken')
+    extFtOverlap.update()
+
+    // External FreeText at non-overlapping location
+    const extFtSeparate = own(p0.createAnnotation('FreeText'))
+    extFtSeparate.setRect([40, 220, 240, 260])
+    extFtSeparate.setContents('External FreeText DeltaNote')
+    extFtSeparate.update()
+
+    const p1 = own(doc.loadPage(1))
+    const extNote = own(p1.createAnnotation('Text'))
+    extNote.setRect([280, 150, 304, 174])
+    extNote.setContents('PageTwo Sticky GammaMemo')
+    extNote.update()
+
+    const buf = own(doc.saveToBuffer(''))
+    return Uint8Array.from(buf.asUint8Array())
+  })
+
+  const state = createState(multiPageBytes, 'review-search-test')
+  try {
+    openResult(state)
+
+    // Case-insensitive search hits external Highlight on page 0 via cached annotationsByPage
+    const extHlRes = searchDocumentText(state, 'alphacomment')
+    assert.equal(extHlRes.matches.length, 1, 'should match external highlight comment')
+    assert.equal(extHlRes.matches[0]?.pageIndex, 0)
+    const extHlRect = extHlRes.matches[0]!.rects[0]!
+    assert.ok(Math.abs(extHlRect.x - 40 / 400) < 0.02, `unexpected highlight rect.x=${extHlRect.x}`)
+    assert.ok(Math.abs(extHlRect.y - 100 / 500) < 0.02, `unexpected highlight rect.y=${extHlRect.y}`)
+
+    // External sticky note on page 1
+    const extNoteRes = searchDocumentText(state, 'GAMMAMEMO')
+    assert.equal(extNoteRes.matches.length, 1, 'should match external sticky note on page 1')
+    assert.equal(extNoteRes.matches[0]?.pageIndex, 1)
+    const extNoteRect = extNoteRes.matches[0]!.rects[0]!
+    assert.ok(Math.abs(extNoteRect.x - 280 / 400) < 0.02)
+    assert.ok(Math.abs(extNoteRect.y - 150 / 500) < 0.02)
+
+    // External non-overlapping FreeText on page 0
+    const extFtRes = searchDocumentText(state, 'deltanote')
+    assert.equal(extFtRes.matches.length, 1, 'should match external FreeText comment')
+    assert.equal(extFtRes.matches[0]?.pageIndex, 0)
+
+    // External FreeText overlapping a page.search hit must NOT double-count
+    const overlapRes = searchDocumentText(state, 'calloutoverlaptoken')
+    assert.equal(
+      overlapRes.matches.length,
+      1,
+      'external FreeText overlapping page.search hit must not produce duplicate double hit',
+    )
+
+    // Add native WAE highlight, underline, strikeout, and sticky note on page 1
+    const waeHighlight: PdfMarkupAnnotationRecord = {
+      id: crypto.randomUUID(),
+      type: 'highlight',
+      pageIndex: 1,
+      rect: { x: 0.1, y: 0.5, width: 0.4, height: 0.05 },
+      quadPoints: [[0.1, 0.5, 0.5, 0.5, 0.1, 0.55, 0.5, 0.55]],
+      color: '#ffe066',
+      opacity: 0.4,
+      contents: 'Native Highlight BetaReview and betareview',
+      origin: 'wae',
+    }
+    const waeUnderline: PdfMarkupAnnotationRecord = {
+      id: crypto.randomUUID(),
+      type: 'underline',
+      pageIndex: 1,
+      rect: { x: 0.1, y: 0.6, width: 0.35, height: 0.04 },
+      quadPoints: [[0.1, 0.6, 0.45, 0.6, 0.1, 0.64, 0.45, 0.64]],
+      color: '#74c0fc',
+      opacity: 1,
+      contents: 'Underline EpsilonRemark',
+      origin: 'wae',
+    }
+    const waeStrikeout: PdfMarkupAnnotationRecord = {
+      id: crypto.randomUUID(),
+      type: 'strikeout',
+      pageIndex: 1,
+      rect: { x: 0.1, y: 0.7, width: 0.3, height: 0.04 },
+      quadPoints: [[0.1, 0.7, 0.4, 0.7, 0.1, 0.74, 0.4, 0.74]],
+      color: '#ffa8a8',
+      opacity: 1,
+      contents: 'Strikeout ZetaDelete',
+      origin: 'wae',
+    }
+    const waeNote: PdfNoteAnnotationRecord = {
+      id: crypto.randomUUID(),
+      type: 'note',
+      pageIndex: 1,
+      rect: { x: 0.75, y: 0.65, width: 0.06, height: 0.05 },
+      color: '#8ce99a',
+      opacity: 1,
+      contents: 'Sticky EtaComment',
+      origin: 'wae',
+    }
+
+    for (const record of [waeHighlight, waeUnderline, waeStrikeout, waeNote] as const) {
+      withOperation(state, `Create ${record.type}`, () => {
+        createMarkupAnnotation(state, record)
+      })
+    }
+
+    // Verify search works immediately after mutation (even before mutationResult refreshes cache)
+    const beforeRefreshRes = searchDocumentText(state, 'BETAREVIEW')
+    assert.equal(beforeRefreshRes.matches.length, 2, 'should find both occurrences in WAE highlight comment')
+    assert.deepEqual(beforeRefreshRes.matches.map((m) => m.pageIndex), [1, 1])
+
+    // Refresh annotation index incrementally (worker path) and re-verify cached fast path
+    mutationResult(state, { dirtyPages: [1] })
+
+    const hlRes = searchDocumentText(state, 'betareview')
+    assert.equal(hlRes.matches.length, 2)
+    assert.ok(Math.abs(hlRes.matches[0]!.rects[0]!.x - 0.1) < 0.02)
+    assert.ok(Math.abs(hlRes.matches[0]!.rects[0]!.y - 0.5) < 0.02)
+
+    const ulRes = searchDocumentText(state, 'epsilonremark')
+    assert.equal(ulRes.matches.length, 1)
+    assert.equal(ulRes.matches[0]?.pageIndex, 1)
+
+    const soRes = searchDocumentText(state, 'zetadelete')
+    assert.equal(soRes.matches.length, 1)
+    assert.equal(soRes.matches[0]?.pageIndex, 1)
+
+    const noteRes = searchDocumentText(state, 'etacomment')
+    assert.equal(noteRes.matches.length, 1)
+    assert.equal(noteRes.matches[0]?.pageIndex, 1)
+    assert.ok(Math.abs(noteRes.matches[0]!.rects[0]!.x - 0.75) < 0.02)
+    assert.ok(Math.abs(noteRes.matches[0]!.rects[0]!.y - 0.65) < 0.02)
+
+    // maxHits cap on review annotation matches
+    const cappedRes = searchDocumentText(state, 'betareview', { maxHits: 1 })
+    assert.equal(cappedRes.matches.length, 1)
+    assert.equal(cappedRes.truncated, true)
+
+    // Updating review annotation comment updates search results
+    withOperation(state, 'Update highlight comment', () => {
+      updateReviewAnnotation(state, waeHighlight.id, { contents: 'Replaced ThetaComment' }, 1)
+    })
+    mutationResult(state, { dirtyPages: [1] })
+    assert.equal(searchDocumentText(state, 'betareview').matches.length, 0)
+    assert.equal(searchDocumentText(state, 'thetacomment').matches.length, 1)
+  } finally {
+    destroyState(state)
+  }
+
+  // 8b. Blank/scanned page: pure highlight with empty contents must NOT set hasSelectableText
+  const blankBytes = withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const pageObj = own(doc.addPage([0, 0, 400, 500], 0, {}, ''))
+    doc.insertPage(-1, pageObj)
+    const buf = own(doc.saveToBuffer(''))
+    return Uint8Array.from(buf.asUint8Array())
+  })
+  const blankState = createState(blankBytes, 'review-search-blank')
+  try {
+    openResult(blankState)
+
+    const emptyHighlight: PdfMarkupAnnotationRecord = {
+      id: crypto.randomUUID(),
+      type: 'highlight',
+      pageIndex: 0,
+      rect: { x: 0.1, y: 0.2, width: 0.4, height: 0.05 },
+      quadPoints: [[0.1, 0.2, 0.5, 0.2, 0.1, 0.25, 0.5, 0.25]],
+      color: '#ffe066',
+      opacity: 0.4,
+      contents: '   ',
+      origin: 'wae',
+    }
+    withOperation(blankState, 'Add empty highlight', () => {
+      createMarkupAnnotation(blankState, emptyHighlight)
+    })
+    mutationResult(blankState, { dirtyPages: [0] })
+
+    const emptyRes = searchDocumentText(blankState, 'anything')
+    assert.equal(emptyRes.matches.length, 0)
+    assert.equal(
+      emptyRes.hasSelectableText,
+      false,
+      'pure highlight with empty contents must not set hasSelectableText=true',
+    )
+
+    // Adding a sticky note with non-empty contents makes the page searchable
+    const commentNote: PdfNoteAnnotationRecord = {
+      id: crypto.randomUUID(),
+      type: 'note',
+      pageIndex: 0,
+      rect: { x: 0.6, y: 0.3, width: 0.06, height: 0.05 },
+      color: '#8ce99a',
+      opacity: 1,
+      contents: 'Scanned page reviewer memo',
+      origin: 'wae',
+    }
+    withOperation(blankState, 'Add sticky note with comment', () => {
+      createMarkupAnnotation(blankState, commentNote)
+    })
+    mutationResult(blankState, { dirtyPages: [0] })
+
+    const noteHit = searchDocumentText(blankState, 'reviewer')
+    assert.equal(noteHit.matches.length, 1)
+    assert.equal(noteHit.hasSelectableText, true)
+    assert.equal(noteHit.matches[0]?.pageIndex, 0)
+  } finally {
+    destroyState(blankState)
   }
 }
 

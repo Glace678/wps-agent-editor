@@ -385,18 +385,34 @@ function ensureAnnotationIndex(state: OpenDocumentState): {
   }
 }
 
+function currentAnnotationIndexVersion(state: OpenDocumentState): string | null {
+  if (state.journalBatchOperationOpen) return null
+  if (!state.journalEnabled || typeof state.document.getJournal !== 'function') {
+    return 'no-journal'
+  }
+  const journal = state.document.getJournal()
+  return `${state.journalEpoch ?? 0}:${journal.position}:${journal.steps.length}`
+}
+
 export function isAnnotationIndexReady(state: OpenDocumentState): boolean {
   if (!state.annotationsByPage || !state.annotationPageById) return false
   const count = state.document.countPages()
   return count > 0 && state.annotationsByPage.size === count
 }
 
+export function isAnnotationIndexFresh(state: OpenDocumentState): boolean {
+  if (!isAnnotationIndexReady(state) || state.annotationIndexVersion === undefined) return false
+  const currentVersion = currentAnnotationIndexVersion(state)
+  return currentVersion !== null && state.annotationIndexVersion === currentVersion
+}
+
 export function invalidateAnnotationIndex(state: OpenDocumentState): void {
   state.annotationsByPage?.clear()
   state.annotationPageById?.clear()
+  state.annotationIndexVersion = undefined
 }
 
-function readPageAnnotations(
+export function readPageAnnotations(
   page: InstanceType<typeof mupdf.PDFPage>,
   pageIndex: number,
   includeImagePreview: ImagePreviewSelection,
@@ -440,6 +456,7 @@ export function listAnnotations(
         destroyObject(page)
       }
     }
+    state.annotationIndexVersion = currentAnnotationIndexVersion(state) ?? undefined
     return records
   } catch (error) {
     invalidateAnnotationIndex(state)
@@ -509,6 +526,7 @@ function refreshDirtyPages(
       flattened.push(record)
     }
   }
+  state.annotationIndexVersion = currentAnnotationIndexVersion(state) ?? undefined
   return flattened
 }
 
@@ -575,6 +593,7 @@ function inspectDocumentPages(state: OpenDocumentState): {
         destroyObject(page)
       }
     }
+    state.annotationIndexVersion = currentAnnotationIndexVersion(state) ?? undefined
     return { pages, annotations, hasSignatures }
   } catch (error) {
     invalidateAnnotationIndex(state)

@@ -38,6 +38,8 @@ export interface OpenDocumentState {
   fontDescriptors: Map<string, PdfFontDescriptor>
   annotationsByPage?: Map<number, PdfAnnotationRecord[]>
   annotationPageById?: Map<string, number>
+  /** Journal version snapshot when `annotationsByPage` was last synchronized. */
+  annotationIndexVersion?: string
   /** Approximate byte length of the opened document plus merged/imported payloads. */
   documentByteLength?: number
   /** Cached document-wide selectable text probe state; invalidated on document mutations. */
