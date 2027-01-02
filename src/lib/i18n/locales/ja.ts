@@ -921,6 +921,8 @@ export const ja = {
     clearConsole: 'コンソールをクリア',
     clearReferences: '参照をクリア',
     killTerminal: 'ターミナルを強制終了',
+    newTerminal: '新しいターミナル',
+    terminalSessions: 'ターミナルセッション',
     closePanel: 'パネルを閉じる',
     noOutput: '現在のファイルを実行すると、ここに出力が表示されます。',
     noReferences: '参照が見つかりませんでした。',

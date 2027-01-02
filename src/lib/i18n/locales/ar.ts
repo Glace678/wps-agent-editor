@@ -921,6 +921,8 @@ export const ar = {
     clearConsole: 'مسح وحدة التحكم',
     clearReferences: 'مسح المراجع',
     killTerminal: 'إنهاء الطرفية',
+    newTerminal: 'طرفية جديدة',
+    terminalSessions: 'جلسات الطرفية',
     closePanel: 'إغلاق اللوحة',
     noOutput: 'شغّل الملف الحالي لرؤية المخرجات هنا.',
     noReferences: 'لم يتم العثور على مراجع.',

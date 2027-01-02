@@ -921,6 +921,8 @@ export const de = {
     clearConsole: 'Konsole löschen',
     clearReferences: 'Referenzen löschen',
     killTerminal: 'Terminal beenden',
+    newTerminal: 'Neues Terminal',
+    terminalSessions: 'Terminalsitzungen',
     closePanel: 'Bereich schließen',
     noOutput: 'Führen Sie die aktuelle Datei aus, um die Ausgabe hier zu sehen.',
     noReferences: 'Keine Referenzen gefunden.',

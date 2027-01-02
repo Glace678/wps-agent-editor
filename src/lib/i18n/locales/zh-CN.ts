@@ -921,6 +921,8 @@ export const zhCN = {
     clearConsole: '清空控制台',
     clearReferences: '清空引用',
     killTerminal: '终止终端',
+    newTerminal: '新建终端',
+    terminalSessions: '终端会话',
     closePanel: '关闭面板',
     noOutput: '运行当前文件后将在此处显示输出。',
     noReferences: '没有找到引用。',
