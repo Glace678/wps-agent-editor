@@ -5,6 +5,8 @@ import { installWordFontSizeApplyOnBlur } from '../src/lightweight-office/word-f
 
 function createHarness(initialValue = '11') {
   const dom = new JSDOM('<!doctype html><html><body></body></html>')
+  const prevRaf = globalThis.requestAnimationFrame
+  const rafQueue: FrameRequestCallback[] = []
   Object.assign(globalThis, {
     window: dom.window,
     document: dom.window.document,
@@ -12,13 +14,34 @@ function createHarness(initialValue = '11') {
     Event: dom.window.Event,
     FocusEvent: dom.window.FocusEvent,
     KeyboardEvent: dom.window.KeyboardEvent,
+    requestAnimationFrame: (cb: FrameRequestCallback) => {
+      rafQueue.push(cb)
+      return rafQueue.length
+    },
   })
+
+  const panel = dom.window.document.createElement('div')
+  panel.className = 'word-editor-panel'
+
+  const prevButton = dom.window.document.createElement('button')
+  prevButton.type = 'button'
+  prevButton.textContent = 'Prev'
 
   const input = dom.window.document.createElement('input')
   input.type = 'text'
   input.className = 'button-text-input button-text-input--font-size'
   input.value = initialValue
-  dom.window.document.body.append(input)
+
+  const nextButton = dom.window.document.createElement('button')
+  nextButton.type = 'button'
+  nextButton.textContent = 'Next'
+
+  const proseMirror = dom.window.document.createElement('div')
+  proseMirror.className = 'ProseMirror'
+  proseMirror.tabIndex = 0
+
+  panel.append(prevButton, input, nextButton, proseMirror)
+  dom.window.document.body.append(panel)
 
   const committed: string[] = []
   let modelValue = initialValue
@@ -45,13 +68,14 @@ function createHarness(initialValue = '11') {
   const blurInput = () => {
     input.dispatchEvent(new dom.window.FocusEvent('focusout', { bubbles: true }))
   }
-  const pressKey = (key: string, opts?: { isComposing?: boolean; keyCode?: number }) => {
+  const pressKey = (key: string, opts?: { isComposing?: boolean; keyCode?: number; shiftKey?: boolean }) => {
     const ev = new dom.window.KeyboardEvent('keydown', {
       key,
       code: key,
       bubbles: true,
       cancelable: true,
       isComposing: opts?.isComposing ?? false,
+      shiftKey: opts?.shiftKey ?? false,
       view: dom.window,
     })
     if (typeof opts?.keyCode === 'number') {
@@ -65,10 +89,21 @@ function createHarness(initialValue = '11') {
   const endComposition = () => {
     input.dispatchEvent(new dom.window.Event('compositionend', { bubbles: true }))
   }
+  const flushFocus = async () => {
+    await Promise.resolve()
+    while (rafQueue.length > 0) {
+      const cb = rafQueue.shift()
+      cb?.(0)
+      await Promise.resolve()
+    }
+  }
 
   return {
     dom,
     input,
+    prevButton,
+    nextButton,
+    proseMirror,
     committed,
     focusInput,
     typeValue,
@@ -76,9 +111,11 @@ function createHarness(initialValue = '11') {
     pressKey,
     startComposition,
     endComposition,
+    flushFocus,
     cleanup: () => {
       __resetImeCompositionStateForTests(dom.window.document)
       uninstall()
+      globalThis.requestAnimationFrame = prevRaf
       dom.window.close()
     },
   }
@@ -238,4 +275,111 @@ function createHarness(initialValue = '11') {
   }
 }
 
-console.log('word font size input blur commit: ok')
+async function runAsyncScenarios() {
+  // 7. Tab and Shift+Tab must not steal focus back to .ProseMirror while still
+  // committing modified values once; Enter must continue to restore focus to .ProseMirror.
+  {
+    const h = createHarness('12')
+    try {
+      // Tab with a modified value -> commits once, focus stays on next toolbar button
+      h.input.focus()
+      h.focusInput()
+      h.typeValue('18')
+      h.pressKey('Tab')
+      h.blurInput()
+      h.nextButton.focus()
+      await h.flushFocus()
+      assert.equal(
+        h.dom.window.document.activeElement,
+        h.nextButton,
+        'Tab must not steal focus back to .ProseMirror',
+      )
+      assert.deepEqual(h.committed, ['18'], 'Tab + blur must commit modified value once')
+
+      // Shift+Tab with a modified Chinese font size -> normalizes & commits once, focus stays on prev toolbar button
+      h.input.focus()
+      h.focusInput()
+      h.typeValue('小三')
+      h.pressKey('Tab', { shiftKey: true })
+      h.blurInput()
+      h.prevButton.focus()
+      await h.flushFocus()
+      assert.equal(
+        h.dom.window.document.activeElement,
+        h.prevButton,
+        'Shift+Tab must not steal focus back to .ProseMirror',
+      )
+      assert.deepEqual(h.committed, ['18', '15'], 'Shift+Tab + blur must normalize and commit once')
+
+      // Tabbing through without editing must also not jump into .ProseMirror
+      h.input.focus()
+      h.focusInput()
+      h.pressKey('Tab')
+      h.blurInput()
+      h.nextButton.focus()
+      await h.flushFocus()
+      assert.equal(
+        h.dom.window.document.activeElement,
+        h.nextButton,
+        'Tab without edit must keep focus on adjacent toolbar control',
+      )
+
+      // Positive control: Enter must still restore focus to .ProseMirror
+      h.input.focus()
+      h.focusInput()
+      h.typeValue('20')
+      h.pressKey('Enter')
+      await h.flushFocus()
+      assert.equal(
+        h.dom.window.document.activeElement,
+        h.proseMirror,
+        'Enter must still restore focus to .ProseMirror',
+      )
+    } finally {
+      h.cleanup()
+    }
+  }
+
+  // 8. Within the Safari/Chinese IME post-compositionend grace window, trailing Tab
+  // (isComposing: false, keyCode: 9) must not normalize '小四' early or set
+  // keyboardSubmitted=true, so subsequent blur still normalizes and commits.
+  {
+    const h = createHarness('11')
+    try {
+      h.focusInput()
+      h.typeValue('小四')
+      h.startComposition()
+      h.endComposition()
+
+      h.pressKey('Tab', { isComposing: false, keyCode: 9 })
+      assert.equal(
+        h.input.value,
+        '小四',
+        'trailing post-compositionend Tab must not normalize Chinese font size early',
+      )
+
+      const commitsBeforeBlur = h.committed.length
+      h.blurInput()
+      assert.equal(
+        h.input.value,
+        '12',
+        'blur after guarded post-compositionend Tab must still normalize Chinese font size to pt',
+      )
+      assert.equal(
+        h.committed.length,
+        commitsBeforeBlur + 1,
+        'blur must still commit because guarded post-compositionend Tab did not set keyboardSubmitted',
+      )
+      assert.equal(h.committed.at(-1), '12')
+    } finally {
+      h.cleanup()
+    }
+  }
+
+  console.log('word font size input blur commit: ok')
+}
+
+runAsyncScenarios().catch((err) => {
+  console.error(err)
+  process.exit(1)
+})
