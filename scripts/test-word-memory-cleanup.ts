@@ -140,13 +140,21 @@ async function main() {
   interface DocxZipperInstance {
     getDocxData: (file: Uint8Array, isNode?: boolean) => Promise<Array<{ name: string; content: string }>>
     unzip: (file: Uint8Array) => Promise<JSZip>
+    files: Array<{ name: string; content: string }>
     media: Record<string, string>
     mediaFiles: Record<string, string>
+    fonts: Record<string, Uint8Array>
+    decryptedFileData: Uint8Array | null
     destroy: () => void
   }
   const DocxZipper = Object.values(zipperMod).find(
     (entry: unknown) => typeof entry === 'function' && 'revokeMediaUrls' in entry,
-  ) as ((new () => DocxZipperInstance) & { revokeMediaUrls: (media: Record<string, string>) => void }) | undefined
+  ) as (
+    (new () => DocxZipperInstance) & {
+      revokeMediaUrls: (media: Record<string, string>) => void
+      resolveMediaDataUri: (media: Record<string, string> | null, keyOrUrl: string) => string | null
+    }
+  ) | undefined
   assert.ok(DocxZipper, 'patched DocxZipper class with static revokeMediaUrls must be exported')
 
   // 1. DocxZipper tracks every URL.createObjectURL, revokes 100% on destroy / revokeMediaUrls,
@@ -253,6 +261,155 @@ async function main() {
       assert.equal(xmlFiles.length, 8, 'expected [Content_Types].xml + document.xml + 6 headers')
       assert.equal(Object.keys(zipper.media).length, 8, 'expected all 8 embedded PNGs to produce object URLs')
       zipper.destroy()
+    } finally {
+      URL.createObjectURL = originalCreate
+      URL.revokeObjectURL = originalRevoke
+    }
+  }
+
+  // 2b. Load error rollback & concurrent residual write guard:
+  //     when a later entry fails after earlier images created blob: URLs, and another
+  //     in-flight image worker resolves after destroy(), 100% of blob: URLs must be
+  //     revoked, blobUrlToZipper must have no residual strong refs, and the original
+  //     error must propagate unchanged.
+  {
+    const docxBytes = await buildDocxWithImages(SAMPLE_PNG_BYTES, {
+      imageCount: 4,
+      xmlCount: 3,
+      compression: 'DEFLATE',
+    })
+    const originalCreate = URL.createObjectURL
+    const originalRevoke = URL.revokeObjectURL
+    const activeUrls = new Set<string>()
+    const createdUrls: string[] = []
+    const revokedUrls: string[] = []
+    let seq = 0
+
+    URL.createObjectURL = ((blob: Blob) => {
+      assert.ok(blob instanceof Blob, 'DocxZipper should pass a Blob/File to URL.createObjectURL')
+      const url = `blob:test-error-rollback/${++seq}`
+      activeUrls.add(url)
+      createdUrls.push(url)
+      return url
+    }) as typeof URL.createObjectURL
+
+    URL.revokeObjectURL = ((url: string) => {
+      revokedUrls.push(url)
+      activeUrls.delete(url)
+    }) as typeof URL.revokeObjectURL
+
+    try {
+      const zipper: DocxZipperInstance = new DocxZipper()
+      const origUnzip = zipper.unzip.bind(zipper)
+      const expectedErr = new Error('simulated corrupt xml entry during docx load')
+      let resolveImage1Started: (() => void) | null = null
+      const image1Started = new Promise<void>((resolve) => {
+        resolveImage1Started = resolve
+      })
+      let delayedImageResolved = false
+      let resolveDelayedSettled: (() => void) | null = null
+      const delayedSettled = new Promise<void>((resolve) => {
+        resolveDelayedSettled = resolve
+      })
+
+      zipper.unzip = async (input: Uint8Array) => {
+        const archive = await origUnzip(input)
+        for (const [entryName, entry] of Object.entries(archive.files)) {
+          const origAsync = entry.async.bind(entry)
+          if (entryName === 'word/media/image1.png') {
+            entry.async = (async (type: Parameters<typeof origAsync>[0], onUpdate?: Parameters<typeof origAsync>[1]) => {
+              const bytes = await origAsync(type, onUpdate)
+              if (resolveImage1Started) {
+                resolveImage1Started()
+              }
+              return bytes
+            }) as typeof entry.async
+          } else if (entryName === 'word/header2.xml') {
+            entry.async = (async () => {
+              await image1Started
+              await new Promise((resolve) => setTimeout(resolve, 15))
+              throw expectedErr
+            }) as typeof entry.async
+          } else if (entryName === 'word/media/image2.png') {
+            entry.async = (async (type: Parameters<typeof origAsync>[0], onUpdate?: Parameters<typeof origAsync>[1]) => {
+              await image1Started
+              await new Promise((resolve) => setTimeout(resolve, 45))
+              delayedImageResolved = true
+              try {
+                return await origAsync(type, onUpdate)
+              } finally {
+                if (resolveDelayedSettled) {
+                  resolveDelayedSettled()
+                }
+              }
+            }) as typeof entry.async
+          }
+        }
+        return archive
+      }
+
+      await assert.rejects(
+        () => zipper.getDocxData(docxBytes, false),
+        (err: unknown) => err === expectedErr,
+        'getDocxData must rethrow the original entry error unchanged',
+      )
+
+      // Wait for the delayed in-flight image worker to finish resuming after destroy().
+      await delayedSettled
+      await new Promise((resolve) => setTimeout(resolve, 15))
+
+      assert.equal(delayedImageResolved, true, 'delayed concurrent image worker should have resumed after error')
+      assert.ok(createdUrls.length >= 1, 'at least one image blob: URL must have been created before failure')
+      assert.equal(activeUrls.size, 0, 'all created blob: URLs must be revoked with zero post-destroy leaks')
+      assert.equal(revokedUrls.length, createdUrls.length, 'every created blob: URL must be revoked exactly once')
+
+      for (const url of createdUrls) {
+        assert.equal(
+          DocxZipper.resolveMediaDataUri(null, url),
+          null,
+          `blobUrlToZipper must not retain residual strong ref for ${url}`,
+        )
+      }
+
+      assert.equal(Object.keys(zipper.media).length, 0, 'zipper.media must be empty after error rollback')
+      assert.equal(Object.keys(zipper.mediaFiles).length, 0, 'zipper.mediaFiles must be empty after error rollback')
+      assert.equal(zipper.files.length, 0, 'zipper.files must be empty after error rollback')
+      assert.equal(Object.keys(zipper.fonts).length, 0, 'zipper.fonts must be empty after error rollback')
+      assert.equal(zipper.decryptedFileData, null, 'zipper.decryptedFileData must be null after error rollback')
+
+      // Repeated destroy / revokeMediaUrls after rollback must remain safe and idempotent.
+      zipper.destroy()
+      DocxZipper.revokeMediaUrls(zipper.media)
+      assert.equal(revokedUrls.length, createdUrls.length)
+
+      // Non-image first-entry failure (0 blob: URLs created) must also roll back cleanly.
+      const noImageDocx = await buildDocxWithImages(SAMPLE_PNG_BYTES, {
+        imageCount: 0,
+        xmlCount: 2,
+        compression: 'DEFLATE',
+      })
+      const noImageZipper: DocxZipperInstance = new DocxZipper()
+      const origNoImageUnzip = noImageZipper.unzip.bind(noImageZipper)
+      const firstEntryErr = new Error('simulated first xml entry failure')
+      noImageZipper.unzip = async (input: Uint8Array) => {
+        const archive = await origNoImageUnzip(input)
+        const ctEntry = archive.files['[Content_Types].xml']
+        if (ctEntry) {
+          ctEntry.async = (async () => {
+            throw firstEntryErr
+          }) as typeof ctEntry.async
+        }
+        return archive
+      }
+      await assert.rejects(
+        () => noImageZipper.getDocxData(noImageDocx, false),
+        (err: unknown) => err === firstEntryErr,
+        'first-entry failure must propagate original error unchanged',
+      )
+      assert.equal(noImageZipper.files.length, 0)
+      assert.equal(Object.keys(noImageZipper.media).length, 0)
+      assert.equal(Object.keys(noImageZipper.fonts).length, 0)
+      assert.equal(noImageZipper.decryptedFileData, null)
     } finally {
       URL.createObjectURL = originalCreate
       URL.revokeObjectURL = originalRevoke
@@ -400,6 +557,9 @@ async function main() {
     assert.match(zipperSrc, /var DOCX_UNZIP_CONCURRENCY = 4;/, 'DocxZipper must define DOCX_UNZIP_CONCURRENCY = 4')
     assert.match(zipperSrc, /runWithConcurrency\(files,\s*DOCX_UNZIP_CONCURRENCY/, 'DocxZipper must bound unzip concurrency via runWithConcurrency')
     assert.match(zipperSrc, /u8 = null;/, 'DocxZipper must clear u8 immediately after creating object URL')
+    assert.match(zipperSrc, /this\._destroyed = true;/, 'DocxZipper must mark _destroyed on destroy()')
+    assert.match(zipperSrc, /let loadAborted = false;/, 'DocxZipper getDocxData must track loadAborted state')
+    assert.match(zipperSrc, /loadAborted = true;\s*this\.destroy\(\);/, 'DocxZipper getDocxData must destroy() on load error')
     assert.match(zipperSrc, /readZipEntryBytesSync\(lazyEntry\)/, 'DocxZipper mediaFiles getter must read lazily from zipEntry instead of retaining u8')
     assert.doesNotMatch(
       zipperSrc,
@@ -419,6 +579,12 @@ async function main() {
       'static resolveMediaDataUri(media, keyOrUrl)',
       'var blobUrlToZipper = new Map();',
       'u8 = null;',
+      'this._destroyed = false;',
+      'this._destroyed = true;',
+      'let aborted = false;',
+      'let loadAborted = false;',
+      'if (this._destroyed || loadAborted)',
+      'this.destroy();',
     ]) {
       assert.ok(
         cjsZipperSrc.includes(marker),

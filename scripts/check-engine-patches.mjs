@@ -319,7 +319,12 @@ for (const chunk of docxZipperChunks) {
       && source.includes('this.zip = new import_jszip_min.default();')
       && source.includes('__superdoc_hydrated_blob_registry__')
       && source.includes('__sdUntouchedMediaKeys')
-      && source.includes('function isPrecompressedMediaPath('),
+      && source.includes('function isPrecompressedMediaPath(')
+      && source.includes('this._destroyed = false;')
+      && source.includes('this._destroyed = true;')
+      && source.includes('let aborted = false;')
+      && source.includes('let loadAborted = false;')
+      && source.includes('if (this._destroyed || loadAborted)'),
     `superdoc DocxZipper media-URL cleanup markers missing from ${chunk}`,
   )
 }

@@ -1,5 +1,5 @@
 diff --git a/node_modules/superdoc/dist/chunks/DocxZipper-BzS208BW.es.js b/node_modules/superdoc/dist/chunks/DocxZipper-BzS208BW.es.js
-index 7b84a76..e6bae7f 100644
+index 7b84a76..2975674 100644
 --- a/node_modules/superdoc/dist/chunks/DocxZipper-BzS208BW.es.js
 +++ b/node_modules/superdoc/dist/chunks/DocxZipper-BzS208BW.es.js
 @@ -303,6 +303,24 @@ var IMAGE_EXTS = new Set([
@@ -27,19 +27,27 @@ index 7b84a76..e6bae7f 100644
  var MIME_TYPE_FOR_EXT = {
  	tif: "tiff",
  	jpg: "jpeg",
-@@ -314,6 +332,74 @@ var FONT_CONTENT_TYPES = {
+@@ -314,6 +332,82 @@ var FONT_CONTENT_TYPES = {
  	ttf: "application/x-font-ttf",
  	otf: "application/vnd.ms-opentype"
  };
 +var DOCX_UNZIP_CONCURRENCY = 4;
 +async function runWithConcurrency(items, concurrency, worker) {
-+	if (!items.length) return;
++	if (!items.length) {
++		return;
++	}
 +	let nextIndex = 0;
++	let aborted = false;
 +	const poolSize = Math.min(Math.max(1, concurrency), items.length);
 +	await Promise.all(Array.from({ length: poolSize }, async () => {
-+		while (nextIndex < items.length) {
++		while (!aborted && nextIndex < items.length) {
 +			const idx = nextIndex++;
-+			await worker(items[idx], idx);
++			try {
++				await worker(items[idx], idx);
++			} catch (err) {
++				aborted = true;
++				throw err;
++			}
 +		}
 +	}));
 +}
@@ -102,10 +110,11 @@ index 7b84a76..e6bae7f 100644
  var DocxZipper = class {
  	constructor(params = {}) {
  		this.debug = params.debug || false;
-@@ -323,13 +409,116 @@ var DocxZipper = class {
+@@ -323,13 +417,118 @@ var DocxZipper = class {
  		this.mediaFiles = {};
  		this.fonts = {};
  		this.decryptedFileData = null;
++		this._destroyed = false;
 +		this._objectUrls = new Set();
 +		this._blobUrlToName = new Map();
 +		mediaZippers.set(this.media, this);
@@ -187,6 +196,7 @@ index 7b84a76..e6bae7f 100644
 +		}
 +	}
 +	destroy() {
++		this._destroyed = true;
 +		for (const url of this._objectUrls) {
 +			blobUrlToZipper.delete(url);
 +			if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
@@ -221,21 +231,14 @@ index 7b84a76..e6bae7f 100644
  				return new Uint8Array(buf, 0, Math.min(n, buf.byteLength));
  			}
  		} catch {}
-@@ -346,40 +535,97 @@ var DocxZipper = class {
+@@ -345,42 +544,144 @@ var DocxZipper = class {
+ 			fileData = result.data;
  			this.decryptedFileData = result.data;
  		}
- 		const extractedFiles = await this.unzip(fileData);
-+		const untouchedMediaKeys = new Set();
-+		Object.defineProperty(this.mediaFiles, "__sdUntouchedMediaKeys", {
-+			value: untouchedMediaKeys,
-+			enumerable: false,
-+			configurable: true
-+		});
- 		const files = Object.entries(extractedFiles.files);
+-		const extractedFiles = await this.unzip(fileData);
+-		const files = Object.entries(extractedFiles.files);
 -		for (const [, zipEntry] of files) {
-+		const xmlEntries = new Array(files.length);
-+		await runWithConcurrency(files, DOCX_UNZIP_CONCURRENCY, async ([, zipEntry], idx) => {
- 			const name = zipEntry.name;
+-			const name = zipEntry.name;
 -			if (isXmlLike(name)) {
 -				const content = ensureXmlString(await zipEntry.async("uint8array"));
 -				this.files.push({
@@ -247,24 +250,135 @@ index 7b84a76..e6bae7f 100644
 -				this.mediaFiles[name] = fileBase64;
 -			} else {
 -				const fileBase64 = await zipEntry.async("base64");
-+			if (isXmlLike(name)) xmlEntries[idx] = {
-+				name,
-+				content: ensureXmlString(await zipEntry.async("uint8array"))
-+			};
-+			else if (name.startsWith("word/media") && name !== "word/media/" || name.startsWith("media") && name !== "media/" || name.startsWith("word/embeddings") && name !== "word/embeddings/") if (isNode) {
-+				this.mediaFiles[name] = (await zipEntry.async("nodebuffer")).toString("base64");
-+				untouchedMediaKeys.add(name);
-+			}
-+			else {
-+				let u8 = await zipEntry.async("uint8array");
- 				let extension = this.getFileExtension(name)?.toLowerCase();
+-				let extension = this.getFileExtension(name)?.toLowerCase();
 -				let detectedType = null;
- 				if (!IMAGE_EXTS.has(extension) || extension === "tmp") {
+-				if (!IMAGE_EXTS.has(extension) || extension === "tmp") {
 -					detectedType = detectImageType(fileBase64);
-+					const detectedType = detectImageType(u8);
- 					if (detectedType) extension = detectedType;
+-					if (detectedType) extension = detectedType;
++		let loadAborted = false;
++		try {
++			const extractedFiles = await this.unzip(fileData);
++			if (this._destroyed || loadAborted) {
++				return this.files;
++			}
++			const untouchedMediaKeys = new Set();
++			Object.defineProperty(this.mediaFiles, "__sdUntouchedMediaKeys", {
++				value: untouchedMediaKeys,
++				enumerable: false,
++				configurable: true
++			});
++			const files = Object.entries(extractedFiles.files);
++			const xmlEntries = new Array(files.length);
++			await runWithConcurrency(files, DOCX_UNZIP_CONCURRENCY, async ([, zipEntry], idx) => {
++				if (this._destroyed || loadAborted) {
++					return;
++				}
++				const name = zipEntry.name;
++				try {
++					if (isXmlLike(name)) {
++						const xmlBytes = await zipEntry.async("uint8array");
++						if (this._destroyed || loadAborted) {
++							return;
++						}
++						xmlEntries[idx] = {
++							name,
++							content: ensureXmlString(xmlBytes)
++						};
++					} else if (name.startsWith("word/media") && name !== "word/media/" || name.startsWith("media") && name !== "media/" || name.startsWith("word/embeddings") && name !== "word/embeddings/") {
++						if (isNode) {
++							const nodeBuf = await zipEntry.async("nodebuffer");
++							if (this._destroyed || loadAborted) {
++								return;
++							}
++							this.mediaFiles[name] = nodeBuf.toString("base64");
++							untouchedMediaKeys.add(name);
++						} else {
++							let u8 = await zipEntry.async("uint8array");
++							if (this._destroyed || loadAborted) {
++								return;
++							}
++							let extension = this.getFileExtension(name)?.toLowerCase();
++							if (!IMAGE_EXTS.has(extension) || extension === "tmp") {
++								const detectedType = detectImageType(u8);
++								if (detectedType) {
++									extension = detectedType;
++								}
++							}
++							if (IMAGE_EXTS.has(extension)) {
++								const mimeType = `image/${MIME_TYPE_FOR_EXT[extension] || extension}`;
++								const objectUrl = URL.createObjectURL(new File([u8], name, { type: mimeType }));
++								u8 = null;
++								this._objectUrls.add(objectUrl);
++								this._blobUrlToName.set(objectUrl, name);
++								blobUrlToZipper.set(objectUrl, {
++									zipper: this,
++									name
++								});
++								this.media[name] = objectUrl;
++								let encoded = null;
++								let lazyEntry = zipEntry;
++								untouchedMediaKeys.add(name);
++								Object.defineProperty(this.mediaFiles, name, {
++									enumerable: true,
++									configurable: true,
++									get: () => {
++										if (encoded === null) {
++											const bytes = lazyEntry ? readZipEntryBytesSync(lazyEntry) : null;
++											if (bytes) {
++												encoded = `data:${mimeType};base64,${uint8ArrayToBase64(bytes)}`;
++												lazyEntry = null;
++											} else {
++												return "";
++											}
++										}
++										return encoded;
++									},
++									set: (v) => {
++										encoded = v;
++										lazyEntry = null;
++										untouchedMediaKeys.delete(name);
++									}
++								});
++							} else {
++								u8 = null;
++								let encoded = null;
++								let lazyEntry = zipEntry;
++								untouchedMediaKeys.add(name);
++								Object.defineProperty(this.mediaFiles, name, {
++									enumerable: true,
++									configurable: true,
++									get: () => {
++										if (encoded === null) {
++											const bytes = lazyEntry ? readZipEntryBytesSync(lazyEntry) : null;
++											if (bytes) {
++												encoded = uint8ArrayToBase64(bytes);
++												lazyEntry = null;
++											} else {
++												return "";
++											}
++										}
++										return encoded;
++									},
++									set: (v) => {
++										encoded = v;
++										lazyEntry = null;
++										untouchedMediaKeys.delete(name);
++									}
++								});
++							}
++						}
++					} else if (name.startsWith("word/fonts") && name !== "word/fonts/") {
++						const fontBytes = await zipEntry.async("uint8array");
++						if (this._destroyed || loadAborted) {
++							return;
++						}
++						this.fonts[name] = fontBytes;
++					}
++				} catch (err) {
++					loadAborted = true;
++					throw err;
  				}
- 				if (IMAGE_EXTS.has(extension)) {
+-				if (IMAGE_EXTS.has(extension)) {
 -					const mimeSubtype = MIME_TYPE_FOR_EXT[extension] || extension;
 -					this.mediaFiles[name] = `data:image/${mimeSubtype};base64,${fileBase64}`;
 -					const blob = await zipEntry.async("blob");
@@ -272,80 +386,29 @@ index 7b84a76..e6bae7f 100644
 -					const imageUrl = URL.createObjectURL(fileObj);
 -					this.media[name] = imageUrl;
 -				} else this.mediaFiles[name] = fileBase64;
--			}
++			});
++			if (this._destroyed || loadAborted) {
++				return this.files;
+ 			}
 -			else if (name.startsWith("word/fonts") && name !== "word/fonts/") {
 -				const uint8array = await zipEntry.async("uint8array");
 -				this.fonts[name] = uint8array;
-+					const mimeType = `image/${MIME_TYPE_FOR_EXT[extension] || extension}`;
-+					const objectUrl = URL.createObjectURL(new File([u8], name, { type: mimeType }));
-+					u8 = null;
-+					this._objectUrls.add(objectUrl);
-+					this._blobUrlToName.set(objectUrl, name);
-+					blobUrlToZipper.set(objectUrl, {
-+						zipper: this,
-+						name
-+					});
-+					this.media[name] = objectUrl;
-+					let encoded = null;
-+					let lazyEntry = zipEntry;
-+					untouchedMediaKeys.add(name);
-+					Object.defineProperty(this.mediaFiles, name, {
-+						enumerable: true,
-+						configurable: true,
-+						get: () => {
-+							if (encoded === null) {
-+								const bytes = lazyEntry ? readZipEntryBytesSync(lazyEntry) : null;
-+								if (bytes) {
-+									encoded = `data:${mimeType};base64,${uint8ArrayToBase64(bytes)}`;
-+									lazyEntry = null;
-+								} else {
-+									return "";
-+								}
-+							}
-+							return encoded;
-+						},
-+						set: (v) => {
-+							encoded = v;
-+							lazyEntry = null;
-+							untouchedMediaKeys.delete(name);
-+						}
-+					});
-+				} else {
-+					u8 = null;
-+					let encoded = null;
-+					let lazyEntry = zipEntry;
-+					untouchedMediaKeys.add(name);
-+					Object.defineProperty(this.mediaFiles, name, {
-+						enumerable: true,
-+						configurable: true,
-+						get: () => {
-+							if (encoded === null) {
-+								const bytes = lazyEntry ? readZipEntryBytesSync(lazyEntry) : null;
-+								if (bytes) {
-+									encoded = uint8ArrayToBase64(bytes);
-+									lazyEntry = null;
-+								} else {
-+									return "";
-+								}
-+							}
-+							return encoded;
-+						},
-+						set: (v) => {
-+							encoded = v;
-+							lazyEntry = null;
-+							untouchedMediaKeys.delete(name);
-+						}
-+					});
++			for (let i = 0; i < xmlEntries.length; i++) {
++				if (xmlEntries[i]) {
++					this.files.push(xmlEntries[i]);
 +				}
  			}
--		}
-+			else if (name.startsWith("word/fonts") && name !== "word/fonts/") this.fonts[name] = await zipEntry.async("uint8array");
-+		});
-+		for (let i = 0; i < xmlEntries.length; i++) if (xmlEntries[i]) this.files.push(xmlEntries[i]);
- 		return this.files;
++			return this.files;
++		} catch (err) {
++			loadAborted = true;
++			this.destroy();
++			throw err;
+ 		}
+-		return this.files;
  	}
  	getFileExtension(fileName) {
-@@ -588,22 +834,29 @@ var DocxZipper = class {
+ 		const fileSplit = fileName.split(".");
+@@ -588,22 +889,29 @@ var DocxZipper = class {
  	}
  	async exportFromOriginalFile(originalDocxFile, updatedDocs, media, fonts) {
  		const unzippedOriginalDocx = await this.unzip(originalDocxFile);
@@ -385,7 +448,7 @@ index 7b84a76..e6bae7f 100644
  		await this.#syncPackageMetadataInZip(unzippedOriginalDocx);
  		return unzippedOriginalDocx;
 diff --git a/node_modules/superdoc/dist/chunks/DocxZipper-ClmpqNO7.cjs b/node_modules/superdoc/dist/chunks/DocxZipper-ClmpqNO7.cjs
-index ec3156b..f896eb0 100644
+index ec3156b..d0c22eb 100644
 --- a/node_modules/superdoc/dist/chunks/DocxZipper-ClmpqNO7.cjs
 +++ b/node_modules/superdoc/dist/chunks/DocxZipper-ClmpqNO7.cjs
 @@ -303,6 +303,24 @@ var IMAGE_EXTS = new Set([
@@ -413,19 +476,27 @@ index ec3156b..f896eb0 100644
  var MIME_TYPE_FOR_EXT = {
  	tif: "tiff",
  	jpg: "jpeg",
-@@ -314,6 +332,74 @@ var FONT_CONTENT_TYPES = {
+@@ -314,6 +332,82 @@ var FONT_CONTENT_TYPES = {
  	ttf: "application/x-font-ttf",
  	otf: "application/vnd.ms-opentype"
  };
 +var DOCX_UNZIP_CONCURRENCY = 4;
 +async function runWithConcurrency(items, concurrency, worker) {
-+	if (!items.length) return;
++	if (!items.length) {
++		return;
++	}
 +	let nextIndex = 0;
++	let aborted = false;
 +	const poolSize = Math.min(Math.max(1, concurrency), items.length);
 +	await Promise.all(Array.from({ length: poolSize }, async () => {
-+		while (nextIndex < items.length) {
++		while (!aborted && nextIndex < items.length) {
 +			const idx = nextIndex++;
-+			await worker(items[idx], idx);
++			try {
++				await worker(items[idx], idx);
++			} catch (err) {
++				aborted = true;
++				throw err;
++			}
 +		}
 +	}));
 +}
@@ -488,10 +559,11 @@ index ec3156b..f896eb0 100644
  var DocxZipper = class {
  	constructor(params = {}) {
  		this.debug = params.debug || false;
-@@ -323,13 +409,116 @@ var DocxZipper = class {
+@@ -323,13 +417,118 @@ var DocxZipper = class {
  		this.mediaFiles = {};
  		this.fonts = {};
  		this.decryptedFileData = null;
++		this._destroyed = false;
 +		this._objectUrls = new Set();
 +		this._blobUrlToName = new Map();
 +		mediaZippers.set(this.media, this);
@@ -573,6 +645,7 @@ index ec3156b..f896eb0 100644
 +		}
 +	}
 +	destroy() {
++		this._destroyed = true;
 +		for (const url of this._objectUrls) {
 +			blobUrlToZipper.delete(url);
 +			if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
@@ -607,21 +680,14 @@ index ec3156b..f896eb0 100644
  				return new Uint8Array(buf, 0, Math.min(n, buf.byteLength));
  			}
  		} catch {}
-@@ -346,40 +535,97 @@ var DocxZipper = class {
+@@ -345,42 +544,144 @@ var DocxZipper = class {
+ 			fileData = result.data;
  			this.decryptedFileData = result.data;
  		}
- 		const extractedFiles = await this.unzip(fileData);
-+		const untouchedMediaKeys = new Set();
-+		Object.defineProperty(this.mediaFiles, "__sdUntouchedMediaKeys", {
-+			value: untouchedMediaKeys,
-+			enumerable: false,
-+			configurable: true
-+		});
- 		const files = Object.entries(extractedFiles.files);
+-		const extractedFiles = await this.unzip(fileData);
+-		const files = Object.entries(extractedFiles.files);
 -		for (const [, zipEntry] of files) {
-+		const xmlEntries = new Array(files.length);
-+		await runWithConcurrency(files, DOCX_UNZIP_CONCURRENCY, async ([, zipEntry], idx) => {
- 			const name = zipEntry.name;
+-			const name = zipEntry.name;
 -			if (isXmlLike(name)) {
 -				const content = ensureXmlString(await zipEntry.async("uint8array"));
 -				this.files.push({
@@ -633,24 +699,135 @@ index ec3156b..f896eb0 100644
 -				this.mediaFiles[name] = fileBase64;
 -			} else {
 -				const fileBase64 = await zipEntry.async("base64");
-+			if (isXmlLike(name)) xmlEntries[idx] = {
-+				name,
-+				content: ensureXmlString(await zipEntry.async("uint8array"))
-+			};
-+			else if (name.startsWith("word/media") && name !== "word/media/" || name.startsWith("media") && name !== "media/" || name.startsWith("word/embeddings") && name !== "word/embeddings/") if (isNode) {
-+				this.mediaFiles[name] = (await zipEntry.async("nodebuffer")).toString("base64");
-+				untouchedMediaKeys.add(name);
-+			}
-+			else {
-+				let u8 = await zipEntry.async("uint8array");
- 				let extension = this.getFileExtension(name)?.toLowerCase();
+-				let extension = this.getFileExtension(name)?.toLowerCase();
 -				let detectedType = null;
- 				if (!IMAGE_EXTS.has(extension) || extension === "tmp") {
+-				if (!IMAGE_EXTS.has(extension) || extension === "tmp") {
 -					detectedType = require_constants.detectImageType(fileBase64);
-+					const detectedType = require_constants.detectImageType(u8);
- 					if (detectedType) extension = detectedType;
+-					if (detectedType) extension = detectedType;
++		let loadAborted = false;
++		try {
++			const extractedFiles = await this.unzip(fileData);
++			if (this._destroyed || loadAborted) {
++				return this.files;
++			}
++			const untouchedMediaKeys = new Set();
++			Object.defineProperty(this.mediaFiles, "__sdUntouchedMediaKeys", {
++				value: untouchedMediaKeys,
++				enumerable: false,
++				configurable: true
++			});
++			const files = Object.entries(extractedFiles.files);
++			const xmlEntries = new Array(files.length);
++			await runWithConcurrency(files, DOCX_UNZIP_CONCURRENCY, async ([, zipEntry], idx) => {
++				if (this._destroyed || loadAborted) {
++					return;
++				}
++				const name = zipEntry.name;
++				try {
++					if (isXmlLike(name)) {
++						const xmlBytes = await zipEntry.async("uint8array");
++						if (this._destroyed || loadAborted) {
++							return;
++						}
++						xmlEntries[idx] = {
++							name,
++							content: ensureXmlString(xmlBytes)
++						};
++					} else if (name.startsWith("word/media") && name !== "word/media/" || name.startsWith("media") && name !== "media/" || name.startsWith("word/embeddings") && name !== "word/embeddings/") {
++						if (isNode) {
++							const nodeBuf = await zipEntry.async("nodebuffer");
++							if (this._destroyed || loadAborted) {
++								return;
++							}
++							this.mediaFiles[name] = nodeBuf.toString("base64");
++							untouchedMediaKeys.add(name);
++						} else {
++							let u8 = await zipEntry.async("uint8array");
++							if (this._destroyed || loadAborted) {
++								return;
++							}
++							let extension = this.getFileExtension(name)?.toLowerCase();
++							if (!IMAGE_EXTS.has(extension) || extension === "tmp") {
++								const detectedType = require_constants.detectImageType(u8);
++								if (detectedType) {
++									extension = detectedType;
++								}
++							}
++							if (IMAGE_EXTS.has(extension)) {
++								const mimeType = `image/${MIME_TYPE_FOR_EXT[extension] || extension}`;
++								const objectUrl = URL.createObjectURL(new File([u8], name, { type: mimeType }));
++								u8 = null;
++								this._objectUrls.add(objectUrl);
++								this._blobUrlToName.set(objectUrl, name);
++								blobUrlToZipper.set(objectUrl, {
++									zipper: this,
++									name
++								});
++								this.media[name] = objectUrl;
++								let encoded = null;
++								let lazyEntry = zipEntry;
++								untouchedMediaKeys.add(name);
++								Object.defineProperty(this.mediaFiles, name, {
++									enumerable: true,
++									configurable: true,
++									get: () => {
++										if (encoded === null) {
++											const bytes = lazyEntry ? readZipEntryBytesSync(lazyEntry) : null;
++											if (bytes) {
++												encoded = `data:${mimeType};base64,${uint8ArrayToBase64(bytes)}`;
++												lazyEntry = null;
++											} else {
++												return "";
++											}
++										}
++										return encoded;
++									},
++									set: (v) => {
++										encoded = v;
++										lazyEntry = null;
++										untouchedMediaKeys.delete(name);
++									}
++								});
++							} else {
++								u8 = null;
++								let encoded = null;
++								let lazyEntry = zipEntry;
++								untouchedMediaKeys.add(name);
++								Object.defineProperty(this.mediaFiles, name, {
++									enumerable: true,
++									configurable: true,
++									get: () => {
++										if (encoded === null) {
++											const bytes = lazyEntry ? readZipEntryBytesSync(lazyEntry) : null;
++											if (bytes) {
++												encoded = uint8ArrayToBase64(bytes);
++												lazyEntry = null;
++											} else {
++												return "";
++											}
++										}
++										return encoded;
++									},
++									set: (v) => {
++										encoded = v;
++										lazyEntry = null;
++										untouchedMediaKeys.delete(name);
++									}
++								});
++							}
++						}
++					} else if (name.startsWith("word/fonts") && name !== "word/fonts/") {
++						const fontBytes = await zipEntry.async("uint8array");
++						if (this._destroyed || loadAborted) {
++							return;
++						}
++						this.fonts[name] = fontBytes;
++					}
++				} catch (err) {
++					loadAborted = true;
++					throw err;
  				}
- 				if (IMAGE_EXTS.has(extension)) {
+-				if (IMAGE_EXTS.has(extension)) {
 -					const mimeSubtype = MIME_TYPE_FOR_EXT[extension] || extension;
 -					this.mediaFiles[name] = `data:image/${mimeSubtype};base64,${fileBase64}`;
 -					const blob = await zipEntry.async("blob");
@@ -658,80 +835,29 @@ index ec3156b..f896eb0 100644
 -					const imageUrl = URL.createObjectURL(fileObj);
 -					this.media[name] = imageUrl;
 -				} else this.mediaFiles[name] = fileBase64;
--			}
++			});
++			if (this._destroyed || loadAborted) {
++				return this.files;
+ 			}
 -			else if (name.startsWith("word/fonts") && name !== "word/fonts/") {
 -				const uint8array = await zipEntry.async("uint8array");
 -				this.fonts[name] = uint8array;
-+					const mimeType = `image/${MIME_TYPE_FOR_EXT[extension] || extension}`;
-+					const objectUrl = URL.createObjectURL(new File([u8], name, { type: mimeType }));
-+					u8 = null;
-+					this._objectUrls.add(objectUrl);
-+					this._blobUrlToName.set(objectUrl, name);
-+					blobUrlToZipper.set(objectUrl, {
-+						zipper: this,
-+						name
-+					});
-+					this.media[name] = objectUrl;
-+					let encoded = null;
-+					let lazyEntry = zipEntry;
-+					untouchedMediaKeys.add(name);
-+					Object.defineProperty(this.mediaFiles, name, {
-+						enumerable: true,
-+						configurable: true,
-+						get: () => {
-+							if (encoded === null) {
-+								const bytes = lazyEntry ? readZipEntryBytesSync(lazyEntry) : null;
-+								if (bytes) {
-+									encoded = `data:${mimeType};base64,${uint8ArrayToBase64(bytes)}`;
-+									lazyEntry = null;
-+								} else {
-+									return "";
-+								}
-+							}
-+							return encoded;
-+						},
-+						set: (v) => {
-+							encoded = v;
-+							lazyEntry = null;
-+							untouchedMediaKeys.delete(name);
-+						}
-+					});
-+				} else {
-+					u8 = null;
-+					let encoded = null;
-+					let lazyEntry = zipEntry;
-+					untouchedMediaKeys.add(name);
-+					Object.defineProperty(this.mediaFiles, name, {
-+						enumerable: true,
-+						configurable: true,
-+						get: () => {
-+							if (encoded === null) {
-+								const bytes = lazyEntry ? readZipEntryBytesSync(lazyEntry) : null;
-+								if (bytes) {
-+									encoded = uint8ArrayToBase64(bytes);
-+									lazyEntry = null;
-+								} else {
-+									return "";
-+								}
-+							}
-+							return encoded;
-+						},
-+						set: (v) => {
-+							encoded = v;
-+							lazyEntry = null;
-+							untouchedMediaKeys.delete(name);
-+						}
-+					});
++			for (let i = 0; i < xmlEntries.length; i++) {
++				if (xmlEntries[i]) {
++					this.files.push(xmlEntries[i]);
 +				}
  			}
--		}
-+			else if (name.startsWith("word/fonts") && name !== "word/fonts/") this.fonts[name] = await zipEntry.async("uint8array");
-+		});
-+		for (let i = 0; i < xmlEntries.length; i++) if (xmlEntries[i]) this.files.push(xmlEntries[i]);
- 		return this.files;
++			return this.files;
++		} catch (err) {
++			loadAborted = true;
++			this.destroy();
++			throw err;
+ 		}
+-		return this.files;
  	}
  	getFileExtension(fileName) {
-@@ -588,22 +834,29 @@ var DocxZipper = class {
+ 		const fileSplit = fileName.split(".");
+@@ -588,22 +889,29 @@ var DocxZipper = class {
  	}
  	async exportFromOriginalFile(originalDocxFile, updatedDocs, media, fonts) {
  		const unzippedOriginalDocx = await this.unzip(originalDocxFile);
