@@ -1,14 +1,70 @@
 use std::{
+    collections::HashSet,
     fs,
     io::{ErrorKind, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
+use parking_lot::Mutex;
 use uuid::Uuid;
 
 use crate::error::{codes, AppResult};
 
 use super::app_error;
+
+fn active_temp_files() -> &'static Mutex<HashSet<PathBuf>> {
+    static ACTIVE_TEMP_FILES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    ACTIVE_TEMP_FILES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn normalize_temp_file_path(path: &Path) -> PathBuf {
+    let Some(file_name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let Some(parent) = path.parent() else {
+        return path.to_path_buf();
+    };
+    match fs::canonicalize(parent) {
+        Ok(canonical_parent) => canonical_parent.join(file_name),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+pub(crate) struct ActiveTempFileGuard {
+    key: PathBuf,
+}
+
+impl ActiveTempFileGuard {
+    pub(crate) fn register(path: &Path) -> Self {
+        let key = normalize_temp_file_path(path);
+        active_temp_files().lock().insert(key.clone());
+        Self { key }
+    }
+}
+
+impl Drop for ActiveTempFileGuard {
+    fn drop(&mut self) {
+        active_temp_files().lock().remove(&self.key);
+    }
+}
+
+/// Returns `true` when `path` is currently registered as an in-flight atomic
+/// write temporary file in this process.
+pub(crate) fn is_active_temp_file(path: &Path) -> bool {
+    let registry = active_temp_files();
+    {
+        let active = registry.lock();
+        if active.is_empty() {
+            return false;
+        }
+        if active.contains(path) {
+            return true;
+        }
+    }
+    let normalized = normalize_temp_file_path(path);
+    registry.lock().contains(&normalized)
+}
 
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> AppResult<()> {
     write_atomic_with(path, |file| {
@@ -167,6 +223,12 @@ where
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         options.mode(preserved.0.mode() & 0o777);
     }
+    // Register the temporary path before creating the file on disk so a
+    // concurrent background sweep cannot unlink an in-flight write even on
+    // slow storage or when a network share's clock trails the local clock.
+    // Declared before `RemoveUncommittedFile` so the guard unregisters only
+    // after commit or uncommitted cleanup finishes.
+    let _active_temp_guard = ActiveTempFileGuard::register(&temporary_path);
     let file = {
         #[cfg(windows)]
         let open_result = if preserved.is_some() {
@@ -801,5 +863,110 @@ mod tests {
             after.dacl_protected,
             "SE_DACL_PROTECTED must survive atomic replacement on Windows"
         );
+    }
+
+    #[test]
+    fn active_temp_file_guard_registers_and_unregisters_lifecycle() {
+        use super::{is_active_temp_file, ActiveTempFileGuard};
+
+        let temp = tempfile::tempdir().unwrap();
+        let temp_file = temp
+            .path()
+            .join(format!(".wae.{}.tmp", uuid::Uuid::new_v4()));
+
+        assert!(!is_active_temp_file(&temp_file));
+        {
+            let _guard = ActiveTempFileGuard::register(&temp_file);
+            assert!(is_active_temp_file(&temp_file));
+        }
+        assert!(!is_active_temp_file(&temp_file));
+    }
+
+    #[test]
+    fn in_flight_write_atomic_with_survives_stale_temp_sweep_and_unregisters() {
+        use super::{is_active_temp_file, write_atomic_with};
+        use std::io::Write;
+        use std::time::{Duration, SystemTime};
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("large-document.docx");
+        let mut observed_temp_path = None;
+
+        write_atomic_with(&target, |file| {
+            file.write_all(b"in-flight payload").unwrap();
+            let temp_entry = std::fs::read_dir(temp.path())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with(".wae.") && name.ends_with(".tmp"))
+                })
+                .expect("in-flight .wae.<uuid>.tmp must exist during write_fn");
+
+            assert!(
+                is_active_temp_file(&temp_entry),
+                "in-flight temporary file must be registered as active"
+            );
+
+            // Simulate slow flush > grace window or SMB/NFS clock skew by
+            // backdating mtime far earlier than the sweep cutoff.
+            let stale_time = SystemTime::now() - Duration::from_secs(3600);
+            file.set_modified(stale_time).unwrap();
+
+            let future_cutoff = SystemTime::now() + Duration::from_secs(60);
+            crate::files::sweep_stale_temp_files_in_dir(temp.path(), future_cutoff);
+
+            assert!(
+                temp_entry.exists(),
+                "sweep must not unlink an active in-flight temporary file"
+            );
+            observed_temp_path = Some(temp_entry);
+            Ok(Some(()))
+        })
+        .unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"in-flight payload");
+        let observed = observed_temp_path.expect("write_fn must have run");
+        assert!(
+            !is_active_temp_file(&observed),
+            "temporary file must be unregistered after atomic write commits"
+        );
+        assert_no_temp_files(temp.path());
+    }
+
+    #[test]
+    fn failed_write_atomic_with_unregisters_active_temp_file() {
+        use super::{is_active_temp_file, write_atomic_with};
+        use crate::error::codes;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("aborted.docx");
+        let mut observed_temp_path = None;
+
+        let result: crate::error::AppResult<Option<()>> = write_atomic_with(&target, |_file| {
+            let temp_entry = std::fs::read_dir(temp.path())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with(".wae.") && name.ends_with(".tmp"))
+                })
+                .expect("in-flight .wae.<uuid>.tmp must exist during write_fn");
+            assert!(is_active_temp_file(&temp_entry));
+            observed_temp_path = Some(temp_entry);
+            Err(super::app_error(codes::IO_ERROR, "simulated write failure"))
+        });
+
+        assert!(result.is_err());
+        let observed = observed_temp_path.expect("write_fn must have run");
+        assert!(
+            !is_active_temp_file(&observed),
+            "temporary file must be unregistered after failed atomic write"
+        );
+        assert_no_temp_files(temp.path());
     }
 }
