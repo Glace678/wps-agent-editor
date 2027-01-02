@@ -526,30 +526,125 @@ function resolveDefinedNamesForExport(
   return resolved
 }
 
+function splitDefinedNameTopLevelList(formula: string): string[] {
+  const parts: string[] = []
+  let inSingleQuote = false
+  let start = 0
+  for (let i = 0; i < formula.length; i += 1) {
+    const ch = formula[i]
+    if (ch === "'") {
+      if (inSingleQuote && formula[i + 1] === "'") {
+        i += 1
+        continue
+      }
+      inSingleQuote = !inSingleQuote
+      continue
+    }
+    if (!inSingleQuote && ch === ',') {
+      parts.push(formula.slice(start, i).trim())
+      start = i + 1
+    }
+  }
+  parts.push(formula.slice(start).trim())
+  return parts
+}
+
+function segmentContainsRefError(segment: string): boolean {
+  const trimmed = segment.trim()
+  if (trimmed.length === 0) {
+    return true
+  }
+  let inSingleQuote = false
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]
+    if (ch === "'") {
+      if (inSingleQuote && trimmed[i + 1] === "'") {
+        i += 1
+        continue
+      }
+      inSingleQuote = !inSingleQuote
+      continue
+    }
+    if (!inSingleQuote && trimmed.slice(i, i + 5).toUpperCase() === '#REF!') {
+      return true
+    }
+  }
+  return false
+}
+
+function sanitizeResolvedDefinedNameForExport(entry: XlsxDefinedName): XlsxDefinedName | null {
+  const lowerName = entry.name.toLowerCase()
+  if (lowerName !== '_xlnm.print_area' && lowerName !== '_xlnm.print_titles') {
+    return entry
+  }
+  const validParts = splitDefinedNameTopLevelList(entry.formula).filter(
+    (part) => !segmentContainsRefError(part),
+  )
+  if (validParts.length === 0) {
+    return null
+  }
+  const nextFormula = validParts.join(',')
+  if (nextFormula === entry.formula) {
+    return entry
+  }
+  return {
+    ...entry,
+    formula: nextFormula,
+  }
+}
+
 function buildMergedDefinedNamesXml(
   existingInnerXml: string,
   resolved: readonly XlsxDefinedName[],
 ): string {
-  const existingKeys = new Set<string>()
-  const existingItems: string[] = []
+  const resolvedByKey = new Map<string, XlsxDefinedName | null>()
+  for (const entry of resolved) {
+    const key = `${entry.name.toLowerCase()}::${entry.localSheetId ?? -1}`
+    if (!resolvedByKey.has(key)) {
+      resolvedByKey.set(key, sanitizeResolvedDefinedNameForExport(entry))
+    }
+  }
+
+  const emittedKeys = new Set<string>()
+  const merged: string[] = []
   if (existingInnerXml) {
     const itemRe = /<(?:[A-Za-z_][\w.-]*:)?definedName\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?definedName>/gi
     let match: RegExpExecArray | null
     while ((match = itemRe.exec(existingInnerXml)) !== null) {
       const attrs = parseXmlAttributes(match[1] ?? '')
       const name = attrs.name?.trim()
-      if (!name) continue
+      if (!name) {
+        continue
+      }
       const localSheetId = parseNonNegativeInt(attrs.localSheetId)
-      existingKeys.add(`${name.toLowerCase()}::${localSheetId ?? -1}`)
-      existingItems.push(match[0])
+      const key = `${name.toLowerCase()}::${localSheetId ?? -1}`
+      if (emittedKeys.has(key)) {
+        continue
+      }
+      emittedKeys.add(key)
+      if (resolvedByKey.has(key)) {
+        const override = resolvedByKey.get(key)
+        if (override) {
+          merged.push(serializeDefinedNameXml(override))
+        }
+        continue
+      }
+      merged.push(match[0])
     }
   }
-  const merged = [...existingItems]
   for (const entry of resolved) {
     const key = `${entry.name.toLowerCase()}::${entry.localSheetId ?? -1}`
-    if (existingKeys.has(key)) continue
-    existingKeys.add(key)
-    merged.push(serializeDefinedNameXml(entry))
+    if (emittedKeys.has(key)) {
+      continue
+    }
+    emittedKeys.add(key)
+    const sanitized = resolvedByKey.get(key)
+    if (sanitized) {
+      merged.push(serializeDefinedNameXml(sanitized))
+    }
+  }
+  if (merged.length === 0) {
+    return ''
   }
   return `<definedNames>${merged.join('')}</definedNames>`
 }
@@ -571,6 +666,9 @@ function injectDefinedNamesIntoWorkbookXml(
   }
 
   const definedNamesXml = buildMergedDefinedNamesXml('', resolved)
+  if (!definedNamesXml) {
+    return workbookXml
+  }
   // Per ECMA-376 CT_Workbook element order:
   // sheets -> functionGroups -> externalReferences -> definedNames -> calcPr ...
   const afterAnchors = [
