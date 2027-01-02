@@ -1133,6 +1133,18 @@ fn python_write_failure_rolls_back_pending_eval_and_last_command() {
     let mut child = spawn_exiting_child();
     let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
     let _ = child.wait();
+    // Under parallel `cargo test`, a sibling thread's concurrent `fork()` can
+    // transiently inherit the CLOEXEC read end of `child`'s stdin pipe until
+    // that child calls `exec()`. Wait until the pipe actually reports broken
+    // before asserting write-failure rollback.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stdin.lock().write_all(b"\n").is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "exited child stdin pipe remained writable past deadline"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     let (channel, _events) = capturing_channel();
     let mut parser = PdbParser::new(Vec::new());
