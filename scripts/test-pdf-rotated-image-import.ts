@@ -1,8 +1,17 @@
 import assert from 'node:assert/strict'
 import { pdfCanonicalToViewRect, pdfViewSize } from '../src/lightweight-office/pdf/pdf-coordinates'
-import { readImageHeaderDimensions } from '../src/lightweight-office/pdf/pdf-image-header'
-import { preparePdfImage } from '../src/lightweight-office/pdf/pdf-image-import'
+import {
+  MAX_IMAGE_BYTES,
+  readImageHeaderDimensions,
+  readJpegExifOrientationFromBytes,
+} from '../src/lightweight-office/pdf/pdf-image-header'
+import { preparePdfImage, preparePdfImageBytes } from '../src/lightweight-office/pdf/pdf-image-import'
+import { initializeMuPdf, mupdf, type OpenDocumentState } from '../src/lightweight-office/pdf/mupdf-engine'
+import { createImageAnnotation, withOperation } from '../src/lightweight-office/pdf/mupdf-edits'
+import { denormalizeRect } from '../src/lightweight-office/pdf/mupdf-geometry'
 import type { PdfRotation } from '../src/lightweight-office/pdf/mupdf-protocol'
+import { PdfFontLruCache } from '../src/lightweight-office/pdf/worker/font-cache'
+import { withPdfHandles } from '../src/lightweight-office/pdf/worker/handles'
 
 const EPSILON = 1e-6
 const ROTATIONS: readonly PdfRotation[] = [0, 90, 180, 270]
@@ -205,6 +214,392 @@ async function verifyJpegExifOrientation(): Promise<void> {
   const physicalW = prepared.record.rect.width * CANONICAL_PAGE.width
   const physicalH = prepared.record.rect.height * CANONICAL_PAGE.height
   assertClose(physicalW / physicalH, 3024 / 4032, 'EXIF Orientation=6 physical aspect ratio')
+
+  // Verify readJpegExifOrientationFromBytes directly across orientations, byte orders, and edge cases.
+  for (const orientation of [1, 2, 3, 4, 5, 6, 7, 8] as const) {
+    assert.equal(
+      readJpegExifOrientationFromBytes(makeJpegBytes(200, 100, [makeApp1Segment(makeExifPayload(orientation, 'II'))])),
+      orientation,
+      `readJpegExifOrientationFromBytes(II) must return ${orientation}`,
+    )
+    assert.equal(
+      readJpegExifOrientationFromBytes(makeJpegBytes(200, 100, [makeApp1Segment(makeExifPayload(orientation, 'MM'))])),
+      orientation,
+      `readJpegExifOrientationFromBytes(MM) must return ${orientation}`,
+    )
+  }
+  assert.equal(
+    readJpegExifOrientationFromBytes(padded.subarray(7, 7 + jpegOrient6LE.length)),
+    6,
+    'readJpegExifOrientationFromBytes must handle non-zero byteOffset subarrays',
+  )
+  assert.equal(readJpegExifOrientationFromBytes(xmpOnlyJpeg), null, 'XMP-only APP1 must return null')
+  assert.equal(readJpegExifOrientationFromBytes(xmpThenExif), 6, 'XMP followed by EXIF APP1 must return EXIF orientation')
+  assert.equal(readJpegExifOrientationFromBytes(makeJpegBytes(200, 100)), null, 'JPEG without APP1 must return null')
+  assert.equal(
+    readJpegExifOrientationFromBytes(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+    null,
+    'Non-JPEG bytes must return null',
+  )
+}
+
+interface DecodedRgbBitmap {
+  width: number
+  height: number
+  pixels: Uint8Array
+  close(): void
+}
+
+function buildTopRedBottomBlueJpeg(width: number, height: number, orientation: number): Uint8Array<ArrayBuffer> {
+  const baseJpeg = withPdfHandles((own) => {
+    const pm = own(new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, width, height], false))
+    const px = pm.getPixels()
+    for (let y = 0; y < height; y += 1) {
+      const isTop = y < height / 2
+      for (let x = 0; x < width; x += 1) {
+        const i = (y * width + x) * 3
+        px[i] = isTop ? 255 : 0
+        px[i + 1] = 0
+        px[i + 2] = isTop ? 0 : 255
+      }
+    }
+    return Uint8Array.from(pm.asJPEG(95, false))
+  })
+  const app1 = makeApp1Segment(makeExifPayload(orientation, 'II'))
+  const out = new Uint8Array(baseJpeg.length + app1.length)
+  // Insert APP1 EXIF segment right after SOI (FF D8).
+  out.set(baseJpeg.subarray(0, 2), 0)
+  out.set(app1, 2)
+  out.set(baseJpeg.subarray(2), 2 + app1.length)
+  return out
+}
+
+function applyExifOrientationToRgb(
+  src: Uint8Array,
+  srcW: number,
+  srcH: number,
+  orientation: number,
+): { width: number; height: number; pixels: Uint8Array } {
+  const swapped = orientation >= 5 && orientation <= 8
+  const dstW = swapped ? srcH : srcW
+  const dstH = swapped ? srcW : srcH
+  const dst = new Uint8Array(dstW * dstH * 3)
+  for (let y = 0; y < srcH; y += 1) {
+    for (let x = 0; x < srcW; x += 1) {
+      let dx = x
+      let dy = y
+      if (orientation === 3) {
+        dx = srcW - 1 - x
+        dy = srcH - 1 - y
+      } else if (orientation === 6) {
+        // 90° clockwise: top edge moves to right edge.
+        dx = srcH - 1 - y
+        dy = x
+      } else if (orientation === 8) {
+        // 90° counter-clockwise: top edge moves to left edge.
+        dx = y
+        dy = srcW - 1 - x
+      }
+      const si = (y * srcW + x) * 3
+      const di = (dy * dstW + dx) * 3
+      dst[di] = src[si]!
+      dst[di + 1] = src[si + 1]!
+      dst[di + 2] = src[si + 2]!
+    }
+  }
+  return { width: dstW, height: dstH, pixels: dst }
+}
+
+function encodeRgbPixelsAsJpeg(pixels: Uint8Array, width: number, height: number, quality: number): Uint8Array<ArrayBuffer> {
+  return withPdfHandles((own) => {
+    const pm = own(new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, [0, 0, width, height], false))
+    pm.getPixels().set(pixels)
+    return Uint8Array.from(pm.asJPEG(Math.max(1, Math.min(100, Math.round(quality * 100))), false))
+  })
+}
+
+function sampleAnnotationPixel(
+  pixmap: InstanceType<typeof mupdf.Pixmap>,
+  rect: [number, number, number, number],
+  fx: number,
+  fy: number,
+): [number, number, number] {
+  const w = pixmap.getWidth()
+  const h = pixmap.getHeight()
+  const n = pixmap.getNumberOfComponents()
+  const data = pixmap.getPixels()
+  const x = Math.min(w - 1, Math.max(0, Math.floor(rect[0] + (rect[2] - rect[0]) * fx)))
+  const y = Math.min(h - 1, Math.max(0, Math.floor(rect[1] + (rect[3] - rect[1]) * fy)))
+  const i = (y * w + x) * n
+  return [data[i]!, data[i + 1]!, data[i + 2]!]
+}
+
+function assertRgbNear(actual: [number, number, number], expected: [number, number, number], label: string): void {
+  const tolerance = 30
+  for (let c = 0; c < 3; c += 1) {
+    assert.ok(
+      Math.abs(actual[c]! - expected[c]!) <= tolerance,
+      `${label}: channel ${c} mismatch (actual=${JSON.stringify(actual)}, expected=${JSON.stringify(expected)})`,
+    )
+  }
+}
+
+async function withMuPdfCanvasAdapter(
+  fn: (stats: {
+    bitmapCalls: number
+    bitmapCloses: number
+    canvases: Array<{ width: number; height: number }>
+    qualities: number[]
+    setOversizeFirstBlob: (enabled: boolean) => void
+  }) => Promise<void>,
+): Promise<void> {
+  const origCreateImageBitmap = Object.getOwnPropertyDescriptor(globalThis, 'createImageBitmap')
+  const origDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  let oversizeFirstBlob = false
+  const stats = {
+    bitmapCalls: 0,
+    bitmapCloses: 0,
+    canvases: [] as Array<{ width: number; height: number }>,
+    qualities: [] as number[],
+    setOversizeFirstBlob(enabled: boolean) {
+      oversizeFirstBlob = enabled
+    },
+  }
+  try {
+    Object.defineProperty(globalThis, 'createImageBitmap', {
+      configurable: true,
+      value: async (blob: Blob, options?: ImageBitmapOptions): Promise<DecodedRgbBitmap> => {
+        stats.bitmapCalls += 1
+        assert.equal(
+          options?.imageOrientation,
+          'from-image',
+          'normalizeJpegExifOrientation must decode with imageOrientation: "from-image"',
+        )
+        const bytes = new Uint8Array(await blob.arrayBuffer())
+        const orientation = readJpegExifOrientationFromBytes(bytes) ?? 1
+        const decoded = withPdfHandles((own) => {
+          const img = own(new mupdf.Image(bytes))
+          const pm = own(img.toPixmap())
+          const rgb = pm.getNumberOfComponents() === 3
+            ? Uint8Array.from(pm.getPixels())
+            : (() => {
+                const n = pm.getNumberOfComponents()
+                const src = pm.getPixels()
+                const out = new Uint8Array(pm.getWidth() * pm.getHeight() * 3)
+                for (let p = 0; p < pm.getWidth() * pm.getHeight(); p += 1) {
+                  out[p * 3] = src[p * n]!
+                  out[p * 3 + 1] = src[p * n + 1]!
+                  out[p * 3 + 2] = src[p * n + 2]!
+                }
+                return out
+              })()
+          return applyExifOrientationToRgb(rgb, pm.getWidth(), pm.getHeight(), orientation)
+        })
+        return {
+          width: decoded.width,
+          height: decoded.height,
+          pixels: decoded.pixels,
+          close() {
+            stats.bitmapCloses += 1
+          },
+        }
+      },
+    })
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        createElement(tag: string) {
+          assert.equal(tag, 'canvas')
+          let drawn: DecodedRgbBitmap | null = null
+          const canvasStub = {
+            width: 0,
+            height: 0,
+            getContext(kind: string) {
+              assert.equal(kind, '2d')
+              return {
+                drawImage(bitmap: DecodedRgbBitmap) {
+                  drawn = bitmap
+                },
+              }
+            },
+            toBlob(cb: (blob: Blob | null) => void, mimeType?: string, quality?: number) {
+              assert.equal(mimeType, 'image/jpeg')
+              const q = quality ?? 0.92
+              stats.qualities.push(q)
+              if (oversizeFirstBlob && q > 0.9) {
+                const fakeBigBlob = {
+                  size: MAX_IMAGE_BYTES + 1,
+                  async arrayBuffer() {
+                    return new ArrayBuffer(MAX_IMAGE_BYTES + 1)
+                  },
+                } as unknown as Blob
+                cb(fakeBigBlob)
+                return
+              }
+              assert.ok(drawn, 'drawImage must be called before toBlob')
+              const jpegBytes = encodeRgbPixelsAsJpeg(drawn.pixels, canvasStub.width, canvasStub.height, q)
+              cb(new Blob([jpegBytes], { type: 'image/jpeg' }))
+            },
+          }
+          stats.canvases.push(canvasStub)
+          return canvasStub
+        },
+      },
+    })
+    await fn(stats)
+  } finally {
+    if (origCreateImageBitmap) {
+      Object.defineProperty(globalThis, 'createImageBitmap', origCreateImageBitmap)
+    } else {
+      Reflect.deleteProperty(globalThis, 'createImageBitmap')
+    }
+    if (origDocument) {
+      Object.defineProperty(globalThis, 'document', origDocument)
+    } else {
+      Reflect.deleteProperty(globalThis, 'document')
+    }
+  }
+}
+
+function renderPreparedImageIntoPdfAndSample(
+  prepared: NonNullable<Awaited<ReturnType<typeof preparePdfImage>>>,
+  samples: Array<{ fx: number; fy: number; expected: [number, number, number]; label: string }>,
+): void {
+  withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const pageObj = own(doc.addPage([0, 0, CANONICAL_PAGE.width, CANONICAL_PAGE.height], 0, {}, ''))
+    doc.insertPage(-1, pageObj)
+    doc.enableJournal()
+    const state: OpenDocumentState = {
+      documentId: 'exif-orientation-test',
+      document: doc,
+      encrypted: false,
+      authenticated: true,
+      journalEnabled: true,
+      savedJournalPosition: 0,
+      fonts: new PdfFontLruCache(),
+      fontDescriptors: new Map(),
+    }
+    try {
+      withOperation(state, 'Insert EXIF-normalized JPEG', () => {
+        createImageAnnotation(state, prepared.record, prepared.data)
+      })
+      const page = own(doc.loadPage(0))
+      const rect = denormalizeRect(page, prepared.record.rect)
+      const pixmap = own(page.toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false, true))
+      for (const sample of samples) {
+        const rgb = sampleAnnotationPixel(pixmap, rect, sample.fx, sample.fy)
+        assertRgbNear(rgb, sample.expected, sample.label)
+      }
+    } finally {
+      state.fonts.clear()
+      state.fontDescriptors.clear()
+    }
+  })
+}
+
+async function verifyJpegExifBakingEndToEnd(): Promise<void> {
+  await initializeMuPdf()
+
+  await withMuPdfCanvasAdapter(async (stats) => {
+    // 1. EXIF Orientation=6 (90° CW): 200x100 top-red/bottom-blue -> 100x200 left-blue/right-red.
+    const jpeg6 = buildTopRedBottomBlueJpeg(200, 100, 6)
+    const prepared6 = await preparePdfImage(
+      new File([jpeg6], 'orient-6.jpg', { type: 'image/jpeg' }),
+      'en',
+      { pageIndex: 0, width: CANONICAL_PAGE.width, height: CANONICAL_PAGE.height, rotation: 0 },
+      () => true,
+    )
+    assert.ok(prepared6, 'Orientation=6 preparePdfImage returned null')
+    assert.equal(prepared6.record.mimeType, 'image/jpeg')
+    assert.equal(
+      readJpegExifOrientationFromBytes(new Uint8Array(prepared6.data)),
+      null,
+      'Orientation=6 output JPEG must not retain a non-1 EXIF orientation tag',
+    )
+    withPdfHandles((own) => {
+      const img = own(new mupdf.Image(new Uint8Array(prepared6.data)))
+      assert.equal(img.getWidth(), 100, 'Orientation=6 output JPEG raw width must be 100')
+      assert.equal(img.getHeight(), 200, 'Orientation=6 output JPEG raw height must be 200')
+    })
+    assertClose(
+      (prepared6.record.rect.width * CANONICAL_PAGE.width) / (prepared6.record.rect.height * CANONICAL_PAGE.height),
+      100 / 200,
+      'Orientation=6 placement box aspect ratio',
+    )
+    renderPreparedImageIntoPdfAndSample(prepared6, [
+      { fx: 0.2, fy: 0.5, expected: [0, 0, 255], label: 'Orientation=6 left-middle must be blue' },
+      { fx: 0.8, fy: 0.5, expected: [255, 0, 0], label: 'Orientation=6 right-middle must be red' },
+    ])
+    assert.equal(stats.bitmapCloses, 1, 'Orientation=6 bitmap must be closed in finally')
+    assert.equal(stats.canvases[0]!.width, 0, 'Orientation=6 canvas width must be reset to 0 in finally')
+    assert.equal(stats.canvases[0]!.height, 0, 'Orientation=6 canvas height must be reset to 0 in finally')
+
+    // 2. EXIF Orientation=8 (90° CCW): 200x100 top-red/bottom-blue -> 100x200 left-red/right-blue.
+    const jpeg8 = buildTopRedBottomBlueJpeg(200, 100, 8)
+    const prepared8 = await preparePdfImage(
+      new File([jpeg8], 'orient-8.jpg', { type: 'image/jpeg' }),
+      'en',
+      { pageIndex: 0, width: CANONICAL_PAGE.width, height: CANONICAL_PAGE.height, rotation: 0 },
+      () => true,
+    )
+    assert.ok(prepared8, 'Orientation=8 preparePdfImage returned null')
+    assert.equal(readJpegExifOrientationFromBytes(new Uint8Array(prepared8.data)), null)
+    withPdfHandles((own) => {
+      const img = own(new mupdf.Image(new Uint8Array(prepared8.data)))
+      assert.equal(img.getWidth(), 100, 'Orientation=8 output JPEG raw width must be 100')
+      assert.equal(img.getHeight(), 200, 'Orientation=8 output JPEG raw height must be 200')
+    })
+    renderPreparedImageIntoPdfAndSample(prepared8, [
+      { fx: 0.2, fy: 0.5, expected: [255, 0, 0], label: 'Orientation=8 left-middle must be red' },
+      { fx: 0.8, fy: 0.5, expected: [0, 0, 255], label: 'Orientation=8 right-middle must be blue' },
+    ])
+
+    // 3. EXIF Orientation=3 (180°): 200x100 top-red/bottom-blue -> 200x100 top-blue/bottom-red.
+    const jpeg3 = buildTopRedBottomBlueJpeg(200, 100, 3)
+    const prepared3 = await preparePdfImage(
+      new File([jpeg3], 'orient-3.jpg', { type: 'image/jpeg' }),
+      'en',
+      { pageIndex: 0, width: CANONICAL_PAGE.width, height: CANONICAL_PAGE.height, rotation: 0 },
+      () => true,
+    )
+    assert.ok(prepared3, 'Orientation=3 preparePdfImage returned null')
+    assert.equal(readJpegExifOrientationFromBytes(new Uint8Array(prepared3.data)), null)
+    withPdfHandles((own) => {
+      const img = own(new mupdf.Image(new Uint8Array(prepared3.data)))
+      assert.equal(img.getWidth(), 200, 'Orientation=3 output JPEG raw width must be 200')
+      assert.equal(img.getHeight(), 100, 'Orientation=3 output JPEG raw height must be 100')
+    })
+    renderPreparedImageIntoPdfAndSample(prepared3, [
+      { fx: 0.5, fy: 0.2, expected: [0, 0, 255], label: 'Orientation=3 top-middle must be blue' },
+      { fx: 0.5, fy: 0.8, expected: [255, 0, 0], label: 'Orientation=3 bottom-middle must be red' },
+    ])
+
+    // 4. EXIF Orientation=1: zero re-encoding pass-through (returns original ArrayBuffer reference).
+    const callsBeforeOrient1 = stats.bitmapCalls
+    const jpeg1 = buildTopRedBottomBlueJpeg(200, 100, 1)
+    const originalBuffer = jpeg1.buffer.slice(0)
+    const file1 = new File([jpeg1], 'orient-1.jpg', { type: 'image/jpeg' })
+    Object.defineProperty(file1, 'arrayBuffer', {
+      value: async () => originalBuffer,
+    })
+    const prepared1 = await preparePdfImageBytes(file1, 'en', () => true)
+    assert.ok(prepared1, 'Orientation=1 preparePdfImageBytes returned null')
+    assert.equal(stats.bitmapCalls, callsBeforeOrient1, 'Orientation=1 must not invoke createImageBitmap')
+    assert.equal(prepared1.data, originalBuffer, 'Orientation=1 must return original ArrayBuffer reference')
+
+    // 5. Quality fallback when 0.92 output exceeds MAX_IMAGE_BYTES.
+    stats.qualities.length = 0
+    stats.setOversizeFirstBlob(true)
+    const preparedFallback = await preparePdfImageBytes(
+      new File([jpeg6], 'orient-6-large.jpg', { type: 'image/jpeg' }),
+      'en',
+      () => true,
+    )
+    stats.setOversizeFirstBlob(false)
+    assert.ok(preparedFallback, 'Quality fallback preparePdfImageBytes returned null')
+    assert.deepEqual(stats.qualities, [0.92, 0.85], 'Oversized 0.92 JPEG must retry once at 0.85')
+  })
 }
 
 async function main(): Promise<void> {
@@ -214,6 +609,7 @@ async function main(): Promise<void> {
   await verifyRotationInvariance('very-tall-200x2000', 200, 2000, true)
   await verifyRotationInvariance('panoramic-2000x10', 2000, 10, false)
   await verifyJpegExifOrientation()
+  await verifyJpegExifBakingEndToEnd()
 
   for (const rotation of ROTATIONS) {
     const guarded = await preparePdfImage(

@@ -79,6 +79,47 @@ function readJpegExifOrientation(
 }
 
 /**
+ * Scan a JPEG byte stream and return the EXIF Orientation tag (1..8) from the first
+ * valid APP1 EXIF segment, or null if the buffer is not a JPEG or lacks an EXIF orientation.
+ */
+export function readJpegExifOrientationFromBytes(bytes: Uint8Array): number | null {
+  if (bytes.length < 2 || bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+    return null
+  }
+  let offset = 2
+  while (offset < bytes.length) {
+    if (bytes[offset] !== 0xff) {
+      return null
+    }
+    while (offset < bytes.length && bytes[offset] === 0xff) {
+      offset += 1
+    }
+    const marker = bytes[offset++]
+    if (marker === undefined || marker === 0xda || marker === 0xd9) {
+      return null
+    }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      continue
+    }
+    if (offset + 2 > bytes.length) {
+      return null
+    }
+    const length = (bytes[offset] << 8) | bytes[offset + 1]
+    if (length < 2 || offset + length > bytes.length) {
+      return null
+    }
+    if (marker === 0xe1) {
+      const orientation = readJpegExifOrientation(bytes, offset + 2, length - 2)
+      if (orientation !== null) {
+        return orientation
+      }
+    }
+    offset += length
+  }
+  return null
+}
+
+/**
  * Read pixel dimensions straight from the image header without decoding pixels.
  * Lets callers reject decompression-bomb-sized images before the expensive
  * createImageBitmap decode ever runs. Returns null when the header cannot be parsed.
