@@ -59,6 +59,12 @@ import {
   type PdfCachedExtractEntry,
   type UsePdfBridgeAdapterOptions,
 } from '../src/lightweight-office/editors/use-pdf-bridge-adapter'
+import {
+  applyTextRanges,
+  createVirtualPdfDocument,
+  findPdfTextMatches,
+  stepVirtualPdfBatch,
+} from '../src/lightweight-office/agent/virtual-batch-state'
 import type { MuPdfWorkerClient } from '../src/lightweight-office/pdf/mupdf-client'
 import type {
   PdfMutationResult,
@@ -66,6 +72,7 @@ import type {
   PdfTextAnnotationRecord,
   PdfTextLayer,
   PdfTextParagraph,
+  PdfTextSpan,
 } from '../src/lightweight-office/pdf/mupdf-protocol'
 import type { SystemFontFace } from '../src/lightweight-office/utils/system-fonts'
 import type { DocumentEvent } from '../src/types/document'
@@ -9490,6 +9497,391 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyPdfFuzzyMergeAndMultilineFolding(): Promise<void> {
+  // 1. Unit checks: mixed exact + fuzzy variants (em-dash, curly quotes, NBSP) in one paragraph.
+  {
+    const dashSource = 'Price - 100 and Price \u2014 100'
+    const dashMatches = findPdfTextMatches(dashSource, 'Price - 100')
+    assert.deepEqual(dashMatches, [
+      { start: 0, end: 11 },
+      { start: 16, end: 27 },
+    ])
+
+    const quoteSource = 'Compare \u201CAlpha\u201D with "Alpha"'
+    const quoteMatches = findPdfTextMatches(quoteSource, '"Alpha"')
+    assert.deepEqual(quoteMatches, [
+      { start: 8, end: 15 },
+      { start: 21, end: 28 },
+    ])
+
+    const nbspSource = 'Net total and Net\u00A0total'
+    const nbspMatches = findPdfTextMatches(nbspSource, 'Net total')
+    assert.deepEqual(nbspMatches, [
+      { start: 0, end: 9 },
+      { start: 14, end: 23 },
+    ])
+  }
+
+  // 2. Unit checks: exact matches with leading/trailing spaces preserve exact boundaries.
+  {
+    const paddedSource = '  foo  '
+    const paddedMatches = findPdfTextMatches(paddedSource, ' foo ')
+    assert.deepEqual(paddedMatches, [{ start: 1, end: 6 }])
+    assert.equal(applyTextRanges(paddedSource, paddedMatches, ' bar '), '  bar  ')
+
+    const mixedPaddedSource = '  foo  |  foo\u00A0'
+    const mixedPaddedMatches = findPdfTextMatches(mixedPaddedSource, ' foo ')
+    assert.deepEqual(mixedPaddedMatches, [
+      { start: 1, end: 6 },
+      { start: 8, end: 14 },
+    ])
+  }
+
+  const fallbackFace: SystemFontFace = {
+    fontId: 'builtin:Helvetica',
+    familyName: 'Helvetica',
+    displayName: 'Helvetica',
+    faceName: 'Regular',
+    faceIndex: 0,
+    weight: 400,
+    style: 'normal',
+    stretch: 100,
+    embedding: 'installable',
+    subsetAllowed: true,
+    outlineEmbeddingAllowed: true,
+  }
+
+  const createParagraphHarness = (
+    paragraphs: Array<{
+      text: string
+      lines?: Array<{ text: string; rect: PdfNormalizedRect }>
+      lineSpans?: PdfTextSpan[][]
+      rect?: PdfNormalizedRect
+    }>,
+  ) => {
+    let annotations: PdfTextAnnotationRecord[] = []
+    let bodyParagraphs = paragraphs.map((p, idx) => {
+      const rect = p.rect ?? { x: 0.1, y: 0.2 + idx * 0.15, width: 0.7, height: 0.08 }
+      const rawLines = p.lines ?? p.text.split('\n').map((lineText, lineIdx) => ({
+        text: lineText,
+        rect: {
+          x: rect.x,
+          y: rect.y + lineIdx * 0.025,
+          width: rect.width,
+          height: 0.02,
+        },
+      }))
+      return {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        text: p.text,
+        fontSize: 12,
+        ...(p.lineSpans ? { lineSpans: p.lineSpans.map((row) => row.map((s) => ({ ...s }))) } : {}),
+        lines: rawLines.map((l) => ({
+          x: l.rect.x,
+          y: l.rect.y,
+          width: l.rect.width,
+          height: l.rect.height,
+          text: l.text,
+          fontSize: 12,
+        })),
+      } satisfies PdfTextParagraph
+    })
+
+    let mutationCalls = 0
+    const annotationsRef = { current: annotations }
+    const pagesRef = { current: [{ index: 0, width: 612, height: 792 }] }
+    const currentPageRef = { current: 1 }
+    const editEpochRef = { current: 1 }
+    const queuedEditsRef = { current: 0 }
+    const mutationQueueRef = { current: Promise.resolve() }
+    const bodyEditedPagesRef = { current: new Set<number>() }
+    const forcedRerenderRef = { current: new Set<number>() }
+    const textLayersRef = { current: new Map<number, PdfTextLayer>() }
+
+    const buildLayer = (): PdfTextLayer => {
+      const layer: PdfTextLayer = {
+        pageIndex: 0,
+        lines: bodyParagraphs.flatMap((p) => p.lines),
+        paragraphs: bodyParagraphs,
+        images: [],
+      }
+      textLayersRef.current.set(0, layer)
+      return layer
+    }
+    buildLayer()
+
+    const client = {
+      async extractText() {
+        return `--- Page 1 / 1 ---\n${bodyParagraphs.map((p) => p.text).join('\n')}`
+      },
+      async loadTextLayer(): Promise<PdfTextLayer> {
+        return buildLayer()
+      },
+      async searchText(query: string) {
+        const joined = bodyParagraphs.flatMap((p) => p.lines.map((l) => l.text)).join(' ')
+        if (joined.toLowerCase().includes(query.toLowerCase())) {
+          return {
+            matches: [{ pageIndex: 0, rects: [{ x: 0.1, y: 0.2, width: 0.4, height: 0.04 }] }],
+          }
+        }
+        return { matches: [] }
+      },
+      invalidateTextLayer() {},
+      async replaceBodyText(_pageIndex: number, redactionRect: PdfNormalizedRect, record: PdfTextAnnotationRecord) {
+        mutationCalls += 1
+        bodyParagraphs = bodyParagraphs.filter(
+          (p) => !(Math.abs(p.x - redactionRect.x) < 1e-6 && Math.abs(p.y - redactionRect.y) < 1e-6),
+        )
+        annotations = [...annotations, record]
+        annotationsRef.current = annotations
+        return {
+          annotations: annotations.map((a) => ({ ...a })),
+          canUndo: true,
+          canRedo: false,
+          dirty: true,
+        } satisfies PdfMutationResult
+      },
+    } as unknown as MuPdfWorkerClient
+
+    const clientRef = { current: client as MuPdfWorkerClient | null }
+    const adapter = createPdfBridgeAdapter(() => ({
+      filePath: '/virtual/pdf-fuzzy-multiline.pdf',
+      pages: pagesRef.current,
+      clientRef,
+      pagesRef,
+      annotationsRef: annotationsRef as UsePdfBridgeAdapterOptions['annotationsRef'],
+      currentPageRef,
+      textLayersRef,
+      bodyEditedPagesRef,
+      forcedRerenderRef,
+      editEpochRef,
+      queuedEditsRef,
+      mutationQueueRef,
+      canAnnotate: true,
+      canEdit: true,
+      eligibleFontFaces: [fallbackFace],
+      selectFontFace: () => fallbackFace,
+      upsertText: async (_c, record) => {
+        mutationCalls += 1
+        const existingIdx = annotations.findIndex((a) => a.id === record.id)
+        if (existingIdx >= 0) {
+          annotations[existingIdx] = record
+        } else {
+          annotations = [...annotations, record]
+        }
+        annotationsRef.current = annotations
+        return {
+          annotations: annotations.map((a) => ({ ...a })),
+          canUndo: true,
+          canRedo: false,
+          dirty: true,
+        } satisfies PdfMutationResult
+      },
+      withWorkerTextFonts: async (_c, _r, apply) => apply(undefined, undefined),
+      applyMutationResult: (result: PdfMutationResult) => {
+        annotations = result.annotations.filter((a): a is PdfTextAnnotationRecord => a.type === 'text')
+        annotationsRef.current = annotations
+      },
+      setTextLayerVersion: () => {},
+      setRenderDispatchTick: () => {},
+    }))
+
+    return {
+      adapter,
+      getAnnotations: () => annotations,
+      getMutationCalls: () => mutationCalls,
+    }
+  }
+
+  // 3. E2E: same paragraph with exact + fuzzy variant (curly quotes, em-dash, NBSP):
+  //    default replace triggers AMBIGUOUS_MATCH; all: true replaces both; after anchor targets fuzzy variant.
+  {
+    const mixedText = 'Section "Alpha" - 100 (draft review note for initial release in January) vs Section \u201CAlpha\u201D \u2014\u00A0100 (final)'
+
+    // 3a. Default single replace -> AMBIGUOUS_MATCH (preview & execute)
+    const hAmbig = createParagraphHarness([{ text: mixedText }])
+    documentBridge.setPdfAdapter(hAmbig.adapter, '/virtual/mixed-ambig.pdf')
+    const ambigCmd = {
+      action: 'replaceText' as const,
+      search: '"Alpha" - 100',
+      replace: '"Beta" - 200',
+    }
+    const ambigPreview = await documentBridge.preview(ambigCmd)
+    assert.equal(ambigPreview.canApply, false)
+    assert.equal(ambigPreview.error, 'AMBIGUOUS_MATCH')
+    const ambigExec = await documentBridge.execute(ambigCmd) as {
+      success: boolean
+      error?: string
+      matchCount?: number
+    }
+    assert.equal(ambigExec.success, false)
+    assert.equal(ambigExec.error, 'AMBIGUOUS_MATCH')
+    assert.equal(ambigExec.matchCount, 2)
+    assert.equal(hAmbig.getMutationCalls(), 0)
+    documentBridge.clear()
+
+    // 3b. all: true replaces both exact and fuzzy occurrences
+    const hAll = createParagraphHarness([{ text: mixedText }])
+    documentBridge.setPdfAdapter(hAll.adapter, '/virtual/mixed-all.pdf')
+    const allCmd = {
+      action: 'replaceText' as const,
+      search: '"Alpha" - 100',
+      replace: '"Beta" - 200',
+      all: true,
+    }
+    const allPreview = await documentBridge.preview(allCmd)
+    assert.equal(allPreview.canApply, true)
+    assert.equal(
+      allPreview.hunks[0]?.after,
+      'Section "Beta" - 200 (draft review note for initial release in January) vs Section "Beta" - 200 (final)',
+    )
+    const allExec = await documentBridge.execute(allCmd) as { success: boolean; replaced?: number }
+    assert.equal(allExec.success, true)
+    assert.equal(allExec.replaced, 2)
+    assert.equal(
+      hAll.getAnnotations()[0]?.text,
+      'Section "Beta" - 200 (draft review note for initial release in January) vs Section "Beta" - 200 (final)',
+    )
+    documentBridge.clear()
+
+    // 3c. after anchor accurately hits the fuzzy variant without modifying the 1st exact match
+    const hAnchor = createParagraphHarness([{ text: mixedText }])
+    documentBridge.setPdfAdapter(hAnchor.adapter, '/virtual/mixed-anchor.pdf')
+    const anchorCmd = {
+      action: 'replaceText' as const,
+      search: '"Alpha" - 100',
+      replace: '"Beta" - 200',
+      after: ' (final)',
+    }
+    const anchorPreview = await documentBridge.preview(anchorCmd)
+    assert.equal(anchorPreview.canApply, true)
+    assert.equal(
+      anchorPreview.hunks[0]?.after,
+      'Section "Alpha" - 100 (draft review note for initial release in January) vs Section "Beta" - 200 (final)',
+    )
+    const anchorExec = await documentBridge.execute(anchorCmd) as { success: boolean; replaced?: number }
+    assert.equal(anchorExec.success, true)
+    assert.equal(anchorExec.replaced, 1)
+    assert.equal(
+      hAnchor.getAnnotations()[0]?.text,
+      'Section "Alpha" - 100 (draft review note for initial release in January) vs Section "Beta" - 200 (final)',
+    )
+    documentBridge.clear()
+  }
+
+  // 4. E2E: paragraph with visual line breaks (\n): searchMatches space-joined phrase matches replaceText
+  //    and stepVirtualPdfBatch, and remapPdfLineSpans flattened text equals record.text.
+  {
+    const multilineText = 'Quarterly revenue\nreport summary\nand forecast'
+    const lineSpans: PdfTextSpan[][] = [
+      [
+        { text: 'Quarterly ', bold: false },
+        { text: 'revenue', bold: true },
+      ],
+      [
+        { text: 'report', italic: true },
+        { text: ' summary', bold: false },
+      ],
+      [{ text: 'and forecast', bold: false }],
+    ]
+    const hMulti = createParagraphHarness([{ text: multilineText, lineSpans }])
+    documentBridge.setPdfAdapter(hMulti.adapter, '/virtual/multiline.pdf')
+
+    const searchHits = await hMulti.adapter.searchMatches!('revenue report')
+    assert.equal(searchHits.length, 1)
+    assert.match(searchHits[0].snippet, /revenue report/)
+
+    const replaceCmd = {
+      action: 'replaceText' as const,
+      search: 'revenue report',
+      replace: 'income statement',
+    }
+    const preview = await documentBridge.preview(replaceCmd)
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.hunks[0]?.after, 'Quarterly income statement summary\nand forecast')
+
+    const exec = await documentBridge.execute(replaceCmd) as { success: boolean; replaced?: number }
+    assert.equal(exec.success, true)
+    assert.equal(exec.replaced, 1)
+
+    const written = hMulti.getAnnotations()[0]
+    assert.ok(written, 'expected body replacement annotation record')
+    assert.equal(written.text, 'Quarterly income statement summary\nand forecast')
+    assert.ok(written.lineSpans, 'expected remapped lineSpans on replacement record')
+    const flattened = written.lineSpans.map((row) => row.map((s) => s.text).join('')).join('\n')
+    assert.equal(flattened, written.text)
+    const replacedSpan = written.lineSpans[0]?.find((s) => s.text.includes('income statement'))
+    assert.equal(replacedSpan?.bold, true, 'anchor span bold style should be preserved across newline replacement')
+
+    // Direct remapPdfLineSpans consistency check
+    const directRanges = findPdfTextMatches(multilineText, 'revenue report')
+    assert.deepEqual(directRanges, [{ start: 10, end: 24 }])
+    const directRemapped = remapPdfLineSpans(multilineText, lineSpans, directRanges, 'income statement')
+    assert.ok(directRemapped)
+    assert.equal(
+      directRemapped.map((row) => row.map((s) => s.text).join('')).join('\n'),
+      written.text,
+    )
+    documentBridge.clear()
+  }
+
+  // 5. stepVirtualPdfBatch: cross-line (\n and \r\n) phrase replacement and cross-line before/after anchors.
+  {
+    const virtualDoc = createVirtualPdfDocument({
+      pageCount: 1,
+      currentPage: 1,
+      annotations: [],
+      bodyParagraphs: [
+        {
+          pageIndex: 0,
+          text: 'first\nline target next\nline vs second\r\nline target tail\r\nline',
+          overlapsActiveDraft: false,
+        },
+      ],
+    })
+    const step = stepVirtualPdfBatch(virtualDoc, {
+      action: 'replaceText',
+      search: 'target',
+      replace: 'UPDATED',
+      before: 'second line',
+      after: 'tail line',
+    })
+    assert.equal(step.ok, true)
+    if (step.ok) {
+      assert.equal(step.replacedCount, 1)
+      assert.equal(
+        step.hunks[0]?.after,
+        'first\nline target next\nline vs second\r\nline UPDATED tail\r\nline',
+      )
+    }
+
+    const crlfDoc = createVirtualPdfDocument({
+      pageCount: 1,
+      currentPage: 1,
+      annotations: [],
+      bodyParagraphs: [
+        {
+          pageIndex: 0,
+          text: 'Quarterly revenue\r\nreport summary',
+          overlapsActiveDraft: false,
+        },
+      ],
+    })
+    const crlfStep = stepVirtualPdfBatch(crlfDoc, {
+      action: 'replaceText',
+      search: 'revenue report',
+      replace: 'income statement',
+    })
+    assert.equal(crlfStep.ok, true)
+    if (crlfStep.ok) {
+      assert.equal(crlfStep.hunks[0]?.after, 'Quarterly income statement summary')
+    }
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9918,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyPdfFuzzyMergeAndMultilineFolding()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

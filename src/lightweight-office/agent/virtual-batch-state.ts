@@ -701,6 +701,10 @@ export function normalizeFuzzyChar(ch: string): string {
   return ch
 }
 
+function isFuzzyWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\u00A0' || ch === '\n' || ch === '\r'
+}
+
 export function buildFuzzyIndex(value: string): PdfFuzzyIndex {
   let norm = ''
   const rawStarts: number[] = []
@@ -708,12 +712,9 @@ export function buildFuzzyIndex(value: string): PdfFuzzyIndex {
   let i = 0
   while (i < value.length) {
     const ch = value[i]
-    if (ch === ' ' || ch === '\t' || ch === '\u00A0') {
+    if (isFuzzyWhitespace(ch)) {
       const start = i
-      while (
-        i < value.length
-        && (value[i] === ' ' || value[i] === '\t' || value[i] === '\u00A0')
-      ) {
+      while (i < value.length && isFuzzyWhitespace(value[i])) {
         i += 1
       }
       norm += ' '
@@ -743,14 +744,11 @@ export function findPdfTextMatches(source: string, search: string): PdfTextMatch
     exactRanges.push({ start: found, end: found + search.length })
     exactCursor = found + search.length
   }
-  if (exactRanges.length > 0) {
-    return exactRanges
-  }
 
   const { norm: normSource, rawStarts, rawEnds } = buildFuzzyIndex(source)
   const { norm: normSearch } = buildFuzzyIndex(search)
   if (!normSearch) {
-    return []
+    return exactRanges
   }
   const fuzzyRanges: PdfTextMatchRange[] = []
   let cursor = 0
@@ -763,7 +761,16 @@ export function findPdfTextMatches(source: string, search: string): PdfTextMatch
     fuzzyRanges.push({ start: rawStarts[found], end: rawEnds[endIdx] })
     cursor = found + normSearch.length
   }
-  return fuzzyRanges
+  if (exactRanges.length === 0) {
+    return fuzzyRanges
+  }
+  const nonOverlappingFuzzy = fuzzyRanges.filter(
+    (fuzzy) => !exactRanges.some((exact) => fuzzy.start < exact.end && exact.start < fuzzy.end),
+  )
+  if (nonOverlappingFuzzy.length === 0) {
+    return exactRanges
+  }
+  return [...exactRanges, ...nonOverlappingFuzzy].sort((a, b) => a.start - b.start)
 }
 
 export function applyTextRanges(
