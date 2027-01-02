@@ -53,7 +53,21 @@ try {
 
 // Runtime type validation of the contract before we traverse it, so malformed
 // input produces a diagnostic fail() rather than a native TypeError.
-if (typeof contract.entry !== 'string' || !contract.entry) fail('contract.entry must be a non-empty string')
+if (typeof contract.entry !== 'string' || !contract.entry) {
+  fail('contract.entry must be a non-empty string')
+}
+if (contract.circularChunkWarnings !== undefined) {
+  if (
+    !Array.isArray(contract.circularChunkWarnings)
+    || !contract.circularChunkWarnings.every((item) => typeof item === 'string')
+  ) {
+    fail('contract.circularChunkWarnings must be a string array')
+  }
+  if (contract.circularChunkWarnings.length > 0) {
+    fail(`Rollup circular chunk warnings detected (${contract.circularChunkWarnings.length}): `
+      + contract.circularChunkWarnings.join(' | '))
+  }
+}
 if (typeof contract.chunks !== 'object' || contract.chunks === null || Array.isArray(contract.chunks)) {
   fail('contract.chunks must be an object')
 }
@@ -64,6 +78,12 @@ for (const [name, chunk] of Object.entries(contract.chunks)) {
   }
   if (!Array.isArray(chunk.engines) || !chunk.engines.every((i) => typeof i === 'string')) {
     fail(`contract.chunks["${name}"].engines must be a string array`)
+  }
+  if (
+    chunk.lucideIcons !== undefined
+    && (!Array.isArray(chunk.lucideIcons) || !chunk.lucideIcons.every((i) => typeof i === 'string'))
+  ) {
+    fail(`contract.chunks["${name}"].lucideIcons must be a string array`)
   }
 }
 
@@ -86,6 +106,38 @@ for (const fileName of initialChunks) {
 if (initialEngines.size > 0) {
   fail(`Heavy engines entered the initial graph: ${[...initialEngines.entries()]
     .map(([engine, files]) => `${engine} (${files.join(', ')})`).join('; ')}`)
+}
+
+const initialVendorLucideChunks = [...initialChunks]
+  .filter((fileName) => /^assets\/vendor-lucide-[^/]+\.js$/.test(fileName))
+if (initialVendorLucideChunks.length > 0) {
+  fail(`Unconditional vendor-lucide chunk entered the initial graph: ${initialVendorLucideChunks.join(', ')}`)
+}
+
+const lazyOnlyLucideIcons = [
+  'highlighter',
+  'columns-2',
+  'rotate-cw',
+  'indent-increase',
+  'remove-formatting',
+  'message-square-code',
+  'step-forward',
+  'presentation',
+  'sticky-note',
+  'zoom-in',
+  'zoom-out',
+]
+const leakedInitialLucideIcons = []
+for (const fileName of initialChunks) {
+  const icons = contract.chunks[fileName].lucideIcons ?? []
+  for (const icon of lazyOnlyLucideIcons) {
+    if (icons.includes(icon)) {
+      leakedInitialLucideIcons.push(`${icon} (${fileName})`)
+    }
+  }
+}
+if (leakedInitialLucideIcons.length > 0) {
+  fail(`Lazy-only lucide-react icons entered the initial graph: ${leakedInitialLucideIcons.join(', ')}`)
 }
 
 const requiredLazyEngines = ['xterm', 'superdoc', 'fortune-sheet', 'pptx-renderer']

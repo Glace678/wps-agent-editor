@@ -67,16 +67,35 @@ function chunkEngines(chunk: OutputChunk): string[] {
   return [...engines].sort()
 }
 
-function bundleContractPlugin(): Plugin {
+const lucideIconModulePattern = /\/node_modules\/lucide-react\/dist\/esm\/icons\/([^/]+)\.js$/
+
+function chunkLucideIcons(chunk: OutputChunk): string[] {
+  const icons = new Set<string>()
+  for (const moduleId of Object.keys(chunk.modules)) {
+    const normalized = moduleId.replaceAll('\\', '/')
+    const match = lucideIconModulePattern.exec(normalized)
+    if (match) {
+      icons.add(match[1])
+    }
+  }
+  return [...icons].sort()
+}
+
+function bundleContractPlugin(circularChunkWarnings: string[]): Plugin {
   return {
     name: 'office-agentic-bundle-contract',
     apply: 'build',
+    buildStart() {
+      circularChunkWarnings.length = 0
+    },
     generateBundle(_options, bundle) {
       const chunks = Object.values(bundle)
         .filter((output): output is OutputChunk => output.type === 'chunk')
       const entry = chunks.find((chunk) => chunk.isEntry
         && chunk.facadeModuleId?.replaceAll('\\', '/').endsWith('/src/renderer/index.html'))
-      if (!entry) return
+      if (!entry) {
+        return
+      }
 
       const chunkContract = Object.fromEntries(chunks.map((chunk) => [
         chunk.fileName,
@@ -86,20 +105,28 @@ function bundleContractPlugin(): Plugin {
           imports: chunk.imports,
           dynamicImports: chunk.dynamicImports,
           engines: chunkEngines(chunk),
+          lucideIcons: chunkLucideIcons(chunk),
         },
       ]))
       this.emitFile({
         type: 'asset',
         fileName: '.vite/bundle-contract.json',
-        source: `${JSON.stringify({ schemaVersion: 1, entry: entry.fileName, chunks: chunkContract }, null, 2)}\n`,
+        source: `${JSON.stringify({
+          schemaVersion: 1,
+          entry: entry.fileName,
+          circularChunkWarnings: [...circularChunkWarnings],
+          chunks: chunkContract,
+        }, null, 2)}\n`,
       })
     },
   }
 }
 
+const circularChunkWarnings: string[] = []
+
 export default defineConfig({
   root: resolve(__dirname, 'src/renderer'),
-  plugins: [react(), devServerIdentityPlugin(), bundleContractPlugin()],
+  plugins: [react(), devServerIdentityPlugin(), bundleContractPlugin(circularChunkWarnings)],
   resolve: {
     alias: {
       '@': resolve(__dirname, 'src'),
@@ -163,6 +190,12 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       input: resolve(__dirname, 'src/renderer/index.html'),
+      onwarn(warning, defaultHandler) {
+        if (warning.code === 'CIRCULAR_CHUNK') {
+          circularChunkWarnings.push(warning.message)
+        }
+        defaultHandler(warning)
+      },
       output: {
         chunkFileNames(chunkInfo) {
           const isSuperdocMainChunk = chunkInfo.moduleIds.some((moduleId) => {
@@ -176,7 +209,9 @@ export default defineConfig({
         },
         manualChunks(id) {
           const normalized = id.replaceAll('\\', '/')
-          if (!normalized.includes('/node_modules/')) return undefined
+          if (!normalized.includes('/node_modules/')) {
+            return undefined
+          }
           if (
             normalized.includes('/node_modules/react/')
             || normalized.includes('/node_modules/react-dom/')
@@ -186,9 +221,6 @@ export default defineConfig({
           }
           if (normalized.includes('/node_modules/@radix-ui/')) {
             return 'vendor-radix'
-          }
-          if (normalized.includes('/node_modules/lucide-react/')) {
-            return 'vendor-lucide'
           }
           return undefined
         },
