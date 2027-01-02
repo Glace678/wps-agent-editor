@@ -649,8 +649,9 @@ impl AgentRuntime {
             },
         );
         if should_notify_peer_windows_after_tool(&call.tool, &outcome) {
-            if let Some(path_key) = active_path_key.as_deref() {
-                if let Some(state) = window.try_state::<crate::state::AppState>() {
+            if let Some(state) = window.try_state::<crate::state::AppState>() {
+                state.bump_document_cache_generation(window.label());
+                if let Some(path_key) = active_path_key.as_deref() {
                     state.notify_peer_windows_by_path_key(
                         window,
                         path_key,

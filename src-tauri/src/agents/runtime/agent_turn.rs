@@ -1,4 +1,5 @@
 use super::*;
+use tauri::Manager;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_agent_turn(
@@ -237,15 +238,25 @@ pub async fn run_agent_chat(
                 .unwrap_or_else(|| format!("active:{}", window.label()));
 
             let tool_outcome: AppResult<Value> = if call.tool == "read_document" {
-                match run_read_cache.lookup(&call.args) {
-                    ReadCacheLookup::Hit(cached) => Ok(cached),
-                    ReadCacheLookup::StaleVersion { current_version } => Ok(json!({
+                let lookup_result = {
+                    let state = window.try_state::<crate::state::AppState>();
+                    preflight_and_lookup_read_cache(
+                        state.as_deref(),
+                        window.label(),
+                        &call,
+                        &mut run_read_cache,
+                    )
+                };
+                match lookup_result {
+                    Err(error) => Err(error),
+                    Ok(ReadCacheLookup::Hit(cached)) => Ok(cached),
+                    Ok(ReadCacheLookup::StaleVersion { current_version }) => Ok(json!({
                         "success": false,
                         "errorCode": "STALE_VERSION",
                         "error": "STALE_VERSION",
                         "currentVersion": current_version,
                     })),
-                    ReadCacheLookup::Miss => {
+                    Ok(ReadCacheLookup::Miss) => {
                         let outcome = runtime
                             .execute_document_tool(
                                 window,
@@ -266,7 +277,7 @@ pub async fn run_agent_chat(
                 let outcome = runtime
                     .execute_document_tool(window, run_id, instance_id, agent, &call, cancellation)
                     .await;
-                if is_write_doc_tool {
+                if should_invalidate_read_cache_after_doc_tool(&call, &outcome) {
                     run_read_cache.invalidate();
                 }
                 outcome
@@ -276,7 +287,7 @@ pub async fn run_agent_chat(
             } else if call.tool == "delegate_task" {
                 match delegation.as_ref() {
                     Some(capability) => {
-                        execute_delegation(
+                        let outcome = execute_delegation(
                             AgentExecutionContext {
                                 runtime,
                                 provider_store,
@@ -290,7 +301,12 @@ pub async fn run_agent_chat(
                             &call,
                             capability,
                         )
-                        .await
+                        .await;
+                        // A delegated child agent executes on the same window with
+                        // document write access, so invalidate the parent's read
+                        // cache unconditionally once delegation returns.
+                        run_read_cache.invalidate();
+                        outcome
                     }
                     None => Ok(json!({
                         "success": false,
@@ -823,10 +839,21 @@ fn summarize_read_result(result: &Value) -> String {
 #[derive(Default)]
 struct RunReadCache {
     current_doc_version: Option<(DocVersionKey, Value)>,
+    observed_external_generation: Option<u64>,
     entries: HashMap<(DocVersionKey, CanonicalReadQuery), ReadSummaryRef>,
 }
 
 impl RunReadCache {
+    fn sync_external_generation(&mut self, generation: u64) {
+        if self
+            .observed_external_generation
+            .is_some_and(|observed| observed != generation)
+        {
+            self.invalidate();
+        }
+        self.observed_external_generation = Some(generation);
+    }
+
     fn lookup(&self, args: &Map<String, Value>) -> ReadCacheLookup {
         let Some((current_key, current_val)) = &self.current_doc_version else {
             return ReadCacheLookup::Miss;
@@ -900,8 +927,50 @@ impl RunReadCache {
 
     fn invalidate(&mut self) {
         self.current_doc_version = None;
+        self.observed_external_generation = None;
         self.entries.clear();
     }
+}
+
+/// Runs synchronous read-access preflight and external-generation checks before
+/// consulting `RunReadCache`. Any authorization failure returns immediately
+/// without reading from the cache.
+fn preflight_and_lookup_read_cache(
+    state: Option<&crate::state::AppState>,
+    window_label: &str,
+    call: &ParsedToolCall,
+    run_read_cache: &mut RunReadCache,
+) -> AppResult<ReadCacheLookup> {
+    document_tools::preflight_document_tool_access(state, window_label, call)?;
+    if let Some(app_state) = state {
+        let external_generation = app_state.document_cache_generation(window_label);
+        run_read_cache.sync_external_generation(external_generation);
+    }
+    Ok(run_read_cache.lookup(&call.args))
+}
+
+/// Returns `true` when a read-only document tool call is configured to switch
+/// the window's active document tab.
+fn is_tab_switching_readonly_tool_call(call: &ParsedToolCall) -> bool {
+    matches!(call.tool.as_str(), "locate_document")
+        && call.args.get("activateTabIfOpen").and_then(Value::as_bool) == Some(true)
+}
+
+/// Determines whether `RunReadCache` must be invalidated after executing a
+/// non-`read_document` document tool call.
+fn should_invalidate_read_cache_after_doc_tool(
+    call: &ParsedToolCall,
+    outcome: &AppResult<Value>,
+) -> bool {
+    if document_tools::is_document_write_tool(&call.tool) {
+        return true;
+    }
+    if is_tab_switching_readonly_tool_call(call) {
+        return outcome
+            .as_ref()
+            .is_ok_and(|val| val.get("success").and_then(Value::as_bool) == Some(true));
+    }
+    false
 }
 
 const PREFERRED_RESULT_PAYLOAD_KEYS: &[&str] = &["content", "text", "blocks", "rows", "response"];
@@ -2138,6 +2207,227 @@ mod tests {
         assert!(matches!(
             cache.lookup(&outline_query),
             ReadCacheLookup::Hit(_)
+        ));
+    }
+
+    #[test]
+    fn run_read_cache_preflight_blocks_revoked_grant_before_cache_hit() {
+        use crate::files::access::GrantSource;
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_test(
+            temp.path().join("app-data"),
+            temp.path().to_path_buf(),
+        )
+        .unwrap();
+
+        let doc = temp.path().join("secret.md");
+        std::fs::write(&doc, "confidential").unwrap();
+        let grant = state
+            .files
+            .access
+            .grant_existing("main", &doc, false, GrantSource::CurrentDocument)
+            .unwrap();
+
+        let mut args = Map::new();
+        args.insert("targetPath".to_owned(), json!(doc.to_string_lossy()));
+        args.insert("grantId".to_owned(), json!(grant.grant_id));
+        args.insert("startBlock".to_owned(), json!(1));
+        args.insert("endBlock".to_owned(), json!(20));
+        let call = ParsedToolCall {
+            tool: "read_document".to_owned(),
+            args: args.clone(),
+        };
+
+        let mut cache = RunReadCache::default();
+        // Round 1: authorized miss -> populate cache.
+        assert!(matches!(
+            preflight_and_lookup_read_cache(Some(&state), "main", &call, &mut cache).unwrap(),
+            ReadCacheLookup::Miss
+        ));
+        let live_result = json!({
+            "success": true,
+            "docVersion": { "documentGeneration": 1, "revision": 1 },
+            "content": "P1: confidential",
+        });
+        cache.record_read_result(&args, &live_result, 1);
+
+        // Round 2 (grant still valid): cache hits with deduplicated: true.
+        let hit = match preflight_and_lookup_read_cache(Some(&state), "main", &call, &mut cache)
+            .unwrap()
+        {
+            ReadCacheLookup::Hit(value) => value,
+            _ => panic!("expected authorized repeat read_document to hit cache"),
+        };
+        assert_eq!(hit["deduplicated"], true);
+        assert_eq!(hit["refRound"], 1);
+
+        // Revoke read grant and verify 10 consecutive rounds fail closed with ACCESS_DENIED (0/10 auth bypass).
+        state.files.access.revoke("main", &grant.grant_id);
+        let mut auth_bypass = 0usize;
+        for _ in 0..10 {
+            match preflight_and_lookup_read_cache(Some(&state), "main", &call, &mut cache) {
+                Err(error) => assert_eq!(error.code, codes::ACCESS_DENIED),
+                Ok(_) => auth_bypass += 1,
+            }
+        }
+        assert_eq!(auth_bypass, 0);
+    }
+
+    #[test]
+    fn run_read_cache_invalidates_after_delegation_and_avoids_false_stale_version() {
+        let mut stale_hits = 0usize;
+        let mut false_stale_version = 0usize;
+
+        for iter in 0..10u64 {
+            let mut cache = RunReadCache::default();
+            let base_rev = iter * 10 + 1;
+            let child_rev = base_rev + 1;
+
+            let initial_args: Map<String, Value> =
+                serde_json::from_value(json!({ "startBlock": 1, "endBlock": 20 })).unwrap();
+            assert!(matches!(cache.lookup(&initial_args), ReadCacheLookup::Miss));
+            let initial_result = json!({
+                "success": true,
+                "docVersion": { "documentGeneration": 1, "revision": base_rev },
+                "content": format!("v{base_rev} original content"),
+            });
+            cache.record_read_result(&initial_args, &initial_result, 1);
+
+            // Simulate delegate_task returning after a child agent modified the document.
+            cache.invalidate();
+
+            // Parent re-reads with the same slice args -> must miss (no stale hit).
+            if !matches!(cache.lookup(&initial_args), ReadCacheLookup::Miss) {
+                stale_hits += 1;
+            }
+
+            // Parent re-reads passing expectedVersion from the child agent -> must miss (no false STALE_VERSION).
+            let expected_new_args: Map<String, Value> = serde_json::from_value(json!({
+                "startBlock": 1,
+                "endBlock": 20,
+                "expectedVersion": { "documentGeneration": 1, "revision": child_rev }
+            }))
+            .unwrap();
+            match cache.lookup(&expected_new_args) {
+                ReadCacheLookup::Miss => {}
+                ReadCacheLookup::StaleVersion { .. } => false_stale_version += 1,
+                ReadCacheLookup::Hit(_) => stale_hits += 1,
+            }
+        }
+
+        assert_eq!(stale_hits, 0);
+        assert_eq!(false_stale_version, 0);
+    }
+
+    #[test]
+    fn run_read_cache_invalidates_after_tab_switching_locate_document() {
+        let mut switch_args = Map::new();
+        switch_args.insert("searchText".to_owned(), json!("Budget"));
+        switch_args.insert("activateTabIfOpen".to_owned(), json!(true));
+        let switch_call = ParsedToolCall {
+            tool: "locate_document".to_owned(),
+            args: switch_args,
+        };
+
+        let mut no_switch_args = Map::new();
+        no_switch_args.insert("searchText".to_owned(), json!("Budget"));
+        no_switch_args.insert("activateTabIfOpen".to_owned(), json!(false));
+        let no_switch_call = ParsedToolCall {
+            tool: "locate_document".to_owned(),
+            args: no_switch_args,
+        };
+
+        let write_call = ParsedToolCall {
+            tool: "replace_text".to_owned(),
+            args: Map::new(),
+        };
+
+        let ok_result: AppResult<Value> = Ok(json!({ "success": true }));
+        let rejected_result: AppResult<Value> = Ok(json!({ "success": false }));
+        let err_result: AppResult<Value> = Err(AppError::new(codes::NOT_FOUND, "not open"));
+
+        assert!(should_invalidate_read_cache_after_doc_tool(
+            &switch_call,
+            &ok_result
+        ));
+        assert!(!should_invalidate_read_cache_after_doc_tool(
+            &switch_call,
+            &rejected_result
+        ));
+        assert!(!should_invalidate_read_cache_after_doc_tool(
+            &switch_call,
+            &err_result
+        ));
+        assert!(!should_invalidate_read_cache_after_doc_tool(
+            &no_switch_call,
+            &ok_result
+        ));
+        assert!(should_invalidate_read_cache_after_doc_tool(
+            &write_call,
+            &rejected_result
+        ));
+    }
+
+    #[test]
+    fn run_read_cache_invalidates_on_external_generation_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_test(
+            temp.path().join("app-data"),
+            temp.path().to_path_buf(),
+        )
+        .unwrap();
+
+        let args: Map<String, Value> =
+            serde_json::from_value(json!({ "startBlock": 1, "endBlock": 10 })).unwrap();
+        let call = ParsedToolCall {
+            tool: "read_document".to_owned(),
+            args: args.clone(),
+        };
+
+        let mut cache = RunReadCache::default();
+        assert!(matches!(
+            preflight_and_lookup_read_cache(Some(&state), "main", &call, &mut cache).unwrap(),
+            ReadCacheLookup::Miss
+        ));
+        let v1_result = json!({
+            "success": true,
+            "docVersion": { "documentGeneration": 1, "revision": 1 },
+            "content": "P1: initial",
+        });
+        cache.record_read_result(&args, &v1_result, 1);
+
+        // Unchanged generation preserves deduplication.
+        let hit = match preflight_and_lookup_read_cache(Some(&state), "main", &call, &mut cache)
+            .unwrap()
+        {
+            ReadCacheLookup::Hit(value) => value,
+            _ => panic!("expected hit when external generation is unchanged"),
+        };
+        assert_eq!(hit["deduplicated"], true);
+        assert_eq!(hit["refRound"], 1);
+
+        // External edit / active tab change bumps window generation -> next lookup must miss.
+        state.bump_document_cache_generation("main");
+        assert!(matches!(
+            preflight_and_lookup_read_cache(Some(&state), "main", &call, &mut cache).unwrap(),
+            ReadCacheLookup::Miss
+        ));
+
+        // Passing a newer expectedVersion after external change must miss, not emit false STALE_VERSION.
+        let expected_v2_call = ParsedToolCall {
+            tool: "read_document".to_owned(),
+            args: serde_json::from_value(json!({
+                "startBlock": 1,
+                "endBlock": 10,
+                "expectedVersion": { "documentGeneration": 1, "revision": 2 }
+            }))
+            .unwrap(),
+        };
+        assert!(matches!(
+            preflight_and_lookup_read_cache(Some(&state), "main", &expected_v2_call, &mut cache)
+                .unwrap(),
+            ReadCacheLookup::Miss
         ));
     }
 }
