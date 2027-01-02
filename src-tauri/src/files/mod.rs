@@ -327,7 +327,10 @@ pub(crate) fn path_key(path: &std::path::Path) -> String {
 }
 
 const MAX_SWEEP_ENTRIES: usize = 10_000;
-const TEMP_SWEEP_GRACE_WINDOW: Duration = Duration::from_secs(2);
+/// Conservative grace window for orphan temp cleanup to reduce cross-process
+/// or network-filesystem (SMB/NFS) clock-skew races; in-process atomic writes
+/// are additionally protected unconditionally by `atomic::is_active_temp_file`.
+const TEMP_SWEEP_GRACE_WINDOW: Duration = Duration::from_secs(60);
 
 fn temp_sweep_cutoff() -> SystemTime {
     SystemTime::now()
@@ -428,6 +431,9 @@ fn remove_if_stale_wae_temp_file(entry: &std::fs::DirEntry, cutoff: std::time::S
         return;
     }
     let path = entry.path();
+    if atomic::is_active_temp_file(&path) {
+        return;
+    }
     let is_stale_regular_file = std::fs::symlink_metadata(&path)
         .ok()
         .filter(|meta| meta.is_file() && !is_reparse_point(meta))
@@ -907,7 +913,7 @@ mod temp_sweep_tests {
     }
 
     fn set_stale_mtime(path: &Path) {
-        let stale_time = SystemTime::now() - Duration::from_secs(60);
+        let stale_time = SystemTime::now() - (TEMP_SWEEP_GRACE_WINDOW + Duration::from_secs(60));
         std::fs::File::options()
             .write(true)
             .open(path)
@@ -1093,6 +1099,97 @@ mod temp_sweep_tests {
         assert!(
             !should_descend_into_dir(&valid_dir, 6, 6),
             "directory at max depth must not be enqueued for recursion"
+        );
+    }
+
+    #[test]
+    fn sweep_skips_active_temp_file_even_when_mtime_is_stale_and_cleans_inactive_stale_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let active_tmp = temp
+            .path()
+            .join(format!(".wae.{}.tmp", uuid::Uuid::new_v4()));
+        let inactive_stale_tmp = temp
+            .path()
+            .join(format!(".wae.{}.tmp", uuid::Uuid::new_v4()));
+        let target_doc = temp.path().join("report.docx");
+
+        std::fs::write(&active_tmp, b"active-in-flight").unwrap();
+        std::fs::write(&inactive_stale_tmp, b"orphaned-stale").unwrap();
+        set_stale_mtime(&active_tmp);
+        set_stale_mtime(&inactive_stale_tmp);
+
+        let guard = atomic::ActiveTempFileGuard::register(&active_tmp);
+        let future_cutoff = SystemTime::now() + Duration::from_secs(60);
+
+        sweep_stale_temp_files_in_dir(temp.path(), future_cutoff);
+        assert!(
+            active_tmp.exists(),
+            "sweep_stale_temp_files_in_dir must skip active in-flight temp file even when mtime <= cutoff"
+        );
+        assert!(
+            !inactive_stale_tmp.exists(),
+            "unregistered stale .wae.<uuid>.tmp must still be removed"
+        );
+
+        // Recursive sweep must also respect the active registry.
+        sweep_stale_temp_files(temp.path(), future_cutoff);
+        assert!(
+            active_tmp.exists(),
+            "recursive sweep_stale_temp_files must skip active in-flight temp file"
+        );
+
+        // Subsequent rename of the active temporary file must succeed.
+        std::fs::rename(&active_tmp, &target_doc).unwrap();
+        drop(guard);
+        assert_eq!(std::fs::read(&target_doc).unwrap(), b"active-in-flight");
+
+        // Once unregistered, a stale temp file is eligible for cleanup again.
+        let retired_tmp = temp
+            .path()
+            .join(format!(".wae.{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&retired_tmp, b"abandoned").unwrap();
+        set_stale_mtime(&retired_tmp);
+        let retired_guard = atomic::ActiveTempFileGuard::register(&retired_tmp);
+        drop(retired_guard);
+        sweep_stale_temp_files_in_dir(temp.path(), future_cutoff);
+        assert!(
+            !retired_tmp.exists(),
+            "stale temp file must be removed once its active guard has been dropped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_skips_active_temp_file_accessed_through_symlinked_ancestor_dir() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let real_root = temp.path().join("real-root");
+        let real_sub = real_root.join("docs");
+        std::fs::create_dir_all(&real_sub).unwrap();
+
+        let link_root = temp.path().join("link-root");
+        symlink(&real_root, &link_root).unwrap();
+        let via_link_sub = link_root.join("docs");
+
+        let active_tmp = real_sub.join(format!(".wae.{}.tmp", uuid::Uuid::new_v4()));
+        let inactive_stale_tmp = real_sub.join(format!(".wae.{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&active_tmp, b"active-via-canonical").unwrap();
+        std::fs::write(&inactive_stale_tmp, b"inactive-stale").unwrap();
+        set_stale_mtime(&active_tmp);
+        set_stale_mtime(&inactive_stale_tmp);
+
+        let _guard = atomic::ActiveTempFileGuard::register(&active_tmp);
+        let future_cutoff = SystemTime::now() + Duration::from_secs(60);
+
+        sweep_stale_temp_files_in_dir(&via_link_sub, future_cutoff);
+        assert!(
+            active_tmp.exists(),
+            "active temp file must be matched and skipped even when swept via a symlinked ancestor path"
+        );
+        assert!(
+            !inactive_stale_tmp.exists(),
+            "inactive stale temp file in the same directory must still be removed"
         );
     }
 }
