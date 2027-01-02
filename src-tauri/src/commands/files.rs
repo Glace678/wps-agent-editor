@@ -24,7 +24,8 @@ use crate::{
         },
         operations, path_key, path_locks, path_string,
         session::{
-            StoredFileSession, StoredSessionPath, MAX_SESSION_DIRECTORIES, MAX_SESSION_FILES,
+            StoredFileSession, StoredSessionPath, StoredSessionSource, MAX_SESSION_DIRECTORIES,
+            MAX_SESSION_FILES,
         },
         FileServices,
     },
@@ -478,6 +479,18 @@ pub async fn files_session_save(
     .await
 }
 
+fn is_same_as_home_dir(canonical_source: &Path, home_dir: &Path) -> bool {
+    match std::fs::canonicalize(home_dir) {
+        Ok(canonical_home) => {
+            path_key(dunce::simplified(canonical_source))
+                == path_key(dunce::simplified(&canonical_home))
+        }
+        Err(_) => {
+            path_key(dunce::simplified(canonical_source)) == path_key(dunce::simplified(home_dir))
+        }
+    }
+}
+
 fn restore_session_path(
     owner: &str,
     files: &FileServices,
@@ -497,10 +510,51 @@ fn restore_session_path(
     if !expect_directory && ensure_file_can_be_opened(source).is_err() {
         return (None, None);
     }
+    let Ok(canonical_source) = std::fs::canonicalize(source) else {
+        return (None, None);
+    };
+    let (effective_writable, grant_source, restored_source) = if expect_directory {
+        match stored.source {
+            Some(StoredSessionSource::Home) => {
+                (false, GrantSource::Home, Some(StoredSessionSource::Home))
+            }
+            Some(StoredSessionSource::Child) => (
+                stored.writable,
+                GrantSource::Child,
+                Some(StoredSessionSource::Child),
+            ),
+            Some(StoredSessionSource::Session) => {
+                if is_same_as_home_dir(&canonical_source, files.home_dir()) {
+                    (false, GrantSource::Home, Some(StoredSessionSource::Home))
+                } else {
+                    (
+                        stored.writable,
+                        GrantSource::Session,
+                        Some(StoredSessionSource::Session),
+                    )
+                }
+            }
+            None => {
+                if is_same_as_home_dir(&canonical_source, files.home_dir()) {
+                    (false, GrantSource::Home, Some(StoredSessionSource::Home))
+                } else if !stored.writable {
+                    (false, GrantSource::Child, Some(StoredSessionSource::Child))
+                } else {
+                    (
+                        true,
+                        GrantSource::Session,
+                        Some(StoredSessionSource::Session),
+                    )
+                }
+            }
+        }
+    } else {
+        (stored.writable, GrantSource::Session, stored.source)
+    };
     let Ok(grant) =
         files
             .access
-            .grant_existing(owner, source, stored.writable, GrantSource::Session)
+            .grant_existing(owner, &canonical_source, effective_writable, grant_source)
     else {
         return (None, None);
     };
@@ -510,7 +564,8 @@ fn restore_session_path(
     }
     let restored = StoredSessionPath {
         path: grant.path.clone(),
-        writable: stored.writable,
+        writable: effective_writable,
+        source: restored_source,
     };
     (Some(grant), Some(restored))
 }
@@ -542,12 +597,31 @@ pub(super) fn resolve_session_path(
             "Attachment and transient startup grants cannot be persisted in the file session",
         ));
     }
-    if !expect_directory {
+    let stored_source = if expect_directory {
+        match source {
+            GrantSource::Dialog | GrantSource::Session => Some(StoredSessionSource::Session),
+            GrantSource::Home => Some(StoredSessionSource::Home),
+            GrantSource::Child => Some(StoredSessionSource::Child),
+            GrantSource::CurrentDocument
+            | GrantSource::Recent
+            | GrantSource::SaveDialog
+            | GrantSource::Attachment
+            | GrantSource::Startup
+            | GrantSource::DragDrop => {
+                return Err(AppError::new(
+                    crate::error::codes::ACCESS_DENIED,
+                    "This directory grant source cannot be persisted in the file session",
+                ));
+            }
+        }
+    } else {
         ensure_file_can_be_opened(&path)?;
-    }
+        None
+    };
     Ok(StoredSessionPath {
         path: path_string(&path)?,
         writable,
+        source: stored_source,
     })
 }
 
@@ -1593,6 +1667,7 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
             writable: true,
+            source: None,
         };
 
         let restored = restore_session_path("main", &services, Some(&missing), false);
@@ -1615,6 +1690,7 @@ mod tests {
         let stored = StoredSessionPath {
             path: executable.to_string_lossy().into_owned(),
             writable: true,
+            source: None,
         };
 
         let restored = restore_session_path("main", &services, Some(&stored), false);
@@ -2058,6 +2134,7 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
             writable: true,
+            source: None,
         };
         let offline_file = StoredSessionPath {
             path: temp
@@ -2067,6 +2144,7 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
             writable: true,
+            source: None,
         };
         let persisted = StoredFileSession {
             main_directory: Some(offline_dir.clone()),
@@ -2076,6 +2154,7 @@ mod tests {
                 StoredSessionPath {
                     path: file_grant.path.clone(),
                     writable: true,
+                    source: None,
                 },
                 offline_file.clone(),
             ],
@@ -2101,6 +2180,183 @@ mod tests {
         );
         assert_eq!(services.session.load().unwrap(), persisted);
         assert_no_leaked_tmp_files(&data);
+    }
+
+    #[test]
+    fn session_home_and_child_grants_do_not_escalate_to_workspace_on_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let home_dir = temp.path().join("home");
+        let home_sub = home_dir.join("documents");
+        std::fs::create_dir_all(&home_sub).unwrap();
+
+        let first_run = FileServices::new(data.clone(), home_dir.clone()).unwrap();
+        let home_grant = first_run
+            .access
+            .grant_existing("main", &home_dir, false, GrantSource::Home)
+            .unwrap();
+        let child_grant = first_run
+            .access
+            .grant_child("main", &home_grant.grant_id, &home_dir, &home_sub)
+            .unwrap();
+
+        save_file_session(
+            "main",
+            &first_run,
+            FileSessionSaveRequest {
+                main_directory: Some(PathAccessRequest {
+                    path: home_grant.path.clone(),
+                    grant_id: home_grant.grant_id.clone(),
+                }),
+                current_directory: Some(PathAccessRequest {
+                    path: child_grant.path.clone(),
+                    grant_id: child_grant.grant_id.clone(),
+                }),
+                recent_directories: vec![
+                    PathAccessRequest {
+                        path: home_grant.path.clone(),
+                        grant_id: home_grant.grant_id.clone(),
+                    },
+                    PathAccessRequest {
+                        path: child_grant.path.clone(),
+                        grant_id: child_grant.grant_id.clone(),
+                    },
+                ],
+                open_files: Vec::new(),
+                active_file: None,
+            },
+        )
+        .unwrap();
+
+        let persisted = first_run.session.load().unwrap();
+        assert_eq!(
+            persisted.main_directory.as_ref().and_then(|e| e.source),
+            Some(StoredSessionSource::Home)
+        );
+        assert_eq!(
+            persisted.current_directory.as_ref().and_then(|e| e.source),
+            Some(StoredSessionSource::Child)
+        );
+
+        let restarted = FileServices::new(data, home_dir).unwrap();
+        let snapshot = load_file_session("main", &restarted).unwrap();
+        let restored_home = snapshot.main_directory.expect("home directory restored");
+        let restored_child = snapshot
+            .current_directory
+            .expect("child directory restored");
+
+        assert!(restarted
+            .access
+            .list_authorized_workspace_directories("main")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            restarted
+                .access
+                .resolve_workspace_directory("main", &restored_home.grant_id)
+                .unwrap_err()
+                .code,
+            crate::error::codes::ACCESS_DENIED
+        );
+        assert_eq!(
+            restarted
+                .access
+                .resolve_workspace_directory("main", &restored_child.grant_id)
+                .unwrap_err()
+                .code,
+            crate::error::codes::ACCESS_DENIED
+        );
+        // Regular file-manager browsing access must remain functional.
+        assert!(restarted
+            .access
+            .resolve(
+                "main",
+                &restored_home.path,
+                &restored_home.grant_id,
+                false,
+                Some(true),
+            )
+            .is_ok());
+        assert!(restarted
+            .access
+            .resolve(
+                "main",
+                &restored_child.path,
+                &restored_child.grant_id,
+                false,
+                Some(true),
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn legacy_session_without_source_downgrades_home_and_readonly_but_keeps_dialog_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let home_dir = temp.path().join("home");
+        let readonly_sub = home_dir.join("downloads");
+        let dialog_workspace = temp.path().join("project-alpha");
+        std::fs::create_dir_all(&readonly_sub).unwrap();
+        std::fs::create_dir_all(&dialog_workspace).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+
+        let legacy_payload = serde_json::json!({
+            "version": 1,
+            "session": {
+                "mainDirectory": { "path": home_dir.to_string_lossy(), "writable": false },
+                "currentDirectory": { "path": readonly_sub.to_string_lossy(), "writable": false },
+                "recentDirectories": [
+                    { "path": home_dir.to_string_lossy(), "writable": true },
+                    { "path": readonly_sub.to_string_lossy(), "writable": false },
+                    { "path": dialog_workspace.to_string_lossy(), "writable": true }
+                ],
+                "openFiles": []
+            }
+        });
+        let session_path = data.join("file-session.json");
+        std::fs::write(&session_path, serde_json::to_vec(&legacy_payload).unwrap()).unwrap();
+        let raw_before = std::fs::read(&session_path).unwrap();
+
+        let services = FileServices::new(data, home_dir).unwrap();
+        let snapshot = load_file_session("main", &services).unwrap();
+
+        let restored_home = snapshot.main_directory.expect("legacy home restored");
+        let restored_readonly = snapshot
+            .current_directory
+            .expect("legacy readonly restored");
+        assert_eq!(snapshot.recent_directories.len(), 3);
+        let restored_workspace = &snapshot.recent_directories[2];
+
+        let authorized = services
+            .access
+            .list_authorized_workspace_directories("main")
+            .unwrap();
+        assert_eq!(authorized.len(), 1);
+        assert_eq!(authorized[0].grant_id, restored_workspace.grant_id);
+
+        assert_eq!(
+            services
+                .access
+                .resolve_workspace_directory("main", &restored_home.grant_id)
+                .unwrap_err()
+                .code,
+            crate::error::codes::ACCESS_DENIED
+        );
+        assert_eq!(
+            services
+                .access
+                .resolve_workspace_directory("main", &restored_readonly.grant_id)
+                .unwrap_err()
+                .code,
+            crate::error::codes::ACCESS_DENIED
+        );
+        assert!(services
+            .access
+            .resolve_workspace_directory("main", &restored_workspace.grant_id)
+            .is_ok());
+
+        // load_file_session must stay read-only and never overwrite file-session.json.
+        assert_eq!(std::fs::read(&session_path).unwrap(), raw_before);
     }
 
     #[tokio::test]

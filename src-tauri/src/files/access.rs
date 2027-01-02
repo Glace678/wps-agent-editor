@@ -302,7 +302,7 @@ impl AccessRegistry {
                     "Drag-and-drop grants only allow regular files",
                 ));
             }
-            if is_sensitive_drag_drop_path(&canonical) {
+            if is_sensitive_path(&canonical) {
                 return Err(app_error(
                     codes::ACCESS_DENIED,
                     "Sensitive system or credential paths cannot be granted via drag-and-drop",
@@ -1227,10 +1227,20 @@ fn source_expiry(source: GrantSource) -> Option<Duration> {
     }
 }
 
-/// Blocks OS system files and common user credential/key locations after
-/// canonicalization so drag-and-drop (including via symlinks) cannot mint a
-/// grant to sensitive host files.
-pub(crate) fn is_sensitive_drag_drop_path(canonical: &Path) -> bool {
+fn is_sensitive_env_component(part: &str) -> bool {
+    if part == ".env" {
+        return true;
+    }
+    if part.starts_with(".env.") {
+        return !matches!(part, ".env.example" | ".env.sample" | ".env.template");
+    }
+    false
+}
+
+/// Blocks OS system files and common user/project credential/key locations after
+/// canonicalization so drag-and-drop and agent reference tools (including via
+/// symlinks) cannot access sensitive host or secret files.
+pub(crate) fn is_sensitive_path(canonical: &Path) -> bool {
     let simplified = dunce::simplified(canonical);
     let normalized = simplified.to_string_lossy().replace('\\', "/");
     let lower = normalized.to_ascii_lowercase();
@@ -1281,7 +1291,7 @@ pub(crate) fn is_sensitive_drag_drop_path(canonical: &Path) -> bool {
         matches!(
             part.as_str(),
             ".ssh" | ".gnupg" | ".netrc" | ".npmrc" | ".pypirc"
-        )
+        ) || is_sensitive_env_component(part.as_str())
     }) {
         return true;
     }
@@ -2912,6 +2922,38 @@ mod tests {
                     codes::ACCESS_DENIED
                 );
             }
+        }
+    }
+
+    #[test]
+    fn is_sensitive_path_blocks_credentials_and_dotenv_but_allows_examples_and_docs() {
+        let temp = temp_dir();
+        for blocked in [
+            temp.path().join(".ssh").join("id_rsa"),
+            temp.path().join(".aws").join("credentials"),
+            temp.path().join(".npmrc"),
+            temp.path().join(".env"),
+            temp.path().join(".env.local"),
+            temp.path().join("nested").join(".env.production"),
+        ] {
+            assert!(
+                is_sensitive_path(&blocked),
+                "{} must be flagged as sensitive",
+                blocked.display()
+            );
+        }
+
+        for allowed in [
+            temp.path().join(".env.example"),
+            temp.path().join(".env.sample"),
+            temp.path().join(".env.template"),
+            temp.path().join("notes.md"),
+        ] {
+            assert!(
+                !is_sensitive_path(&allowed),
+                "{} must not be flagged as sensitive",
+                allowed.display()
+            );
         }
     }
 
