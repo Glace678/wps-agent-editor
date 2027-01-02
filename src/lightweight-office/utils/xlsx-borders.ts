@@ -701,7 +701,7 @@ function materializeRangeBorder(
       if (!validCellCoord(r1, c1) || !validCellCoord(r2, c2)) continue
 
       const wholeCol = isWholeColumnSelection(r1, r2, ctx)
-      const wholeRow = !wholeCol && isWholeRowSelection(c1, c2, ctx)
+      const wholeRow = isWholeRowSelection(c1, c2, ctx)
 
       if (wholeCol) {
         for (let c = c1; c <= c2; c += 1) {
