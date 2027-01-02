@@ -698,6 +698,17 @@ impl AccessRegistry {
         self.resolve_internal(owner, path, grant_id, write, expect_directory, false)
     }
 
+    pub(crate) fn resolve_with_source_allow_missing(
+        &self,
+        owner: &str,
+        path: &str,
+        grant_id: &str,
+        write: bool,
+        expect_directory: Option<bool>,
+    ) -> AppResult<(PathBuf, bool, GrantSource)> {
+        self.resolve_internal(owner, path, grant_id, write, expect_directory, true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn resolve_internal(
         &self,
@@ -805,6 +816,24 @@ impl AccessRegistry {
         write: bool,
         expect_directory: Option<bool>,
     ) -> AppResult<()> {
+        self.ensure_grant_active_with_source(
+            owner,
+            grant_id,
+            expected_path,
+            write,
+            expect_directory,
+        )
+        .map(|_| ())
+    }
+
+    pub(crate) fn ensure_grant_active_with_source(
+        &self,
+        owner: &str,
+        grant_id: &str,
+        expected_path: &Path,
+        write: bool,
+        expect_directory: Option<bool>,
+    ) -> AppResult<(bool, GrantSource)> {
         let grant = self.checked_grant(owner, grant_id, write, expect_directory)?;
         if path_key(&grant.path) != path_key(expected_path) {
             return Err(app_error(
@@ -812,7 +841,7 @@ impl AccessRegistry {
                 "The grant does not match the requested path",
             ));
         }
-        Ok(())
+        Ok((grant.writable, grant.source))
     }
 
     pub fn revoke(&self, owner: &str, grant_id: &str) {
