@@ -432,8 +432,8 @@ export function CollaborationChat({
   }, [cacheParticipantId])
 
   const items = useMemo(
-    () => transcriptBuilderRef.current!.update(events, agents, mode),
-    [events, agents, mode],
+    () => transcriptBuilderRef.current!.update(events, agents, mode, { settleActive: !isRunning }),
+    [events, agents, mode, isRunning],
   )
   itemsLengthRef.current = items.length
 

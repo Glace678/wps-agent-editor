@@ -420,6 +420,15 @@ export function isCollaborationRunAlreadyFinished(params: {
   return params.cancelAlreadyFinished || hasRunComplete
 }
 
+export function hasRunLevelCollaborationError(
+  events: readonly Pick<AgentCollaborationEvent, 'runId' | 'type' | 'agentId'>[],
+  runId: string,
+): boolean {
+  return events.some(
+    (event) => event.runId === runId && event.type === 'error' && !event.agentId,
+  )
+}
+
 export interface SingleAgentTurnSettlementParams {
   agentId: string
   conversationId: string
