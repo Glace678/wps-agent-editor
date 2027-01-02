@@ -73,7 +73,7 @@ where
     backends
 }
 
-fn discover_backends_uncached(_kind: DocumentKind) -> Vec<ConverterBackend> {
+pub(super) fn discover_backends_uncached(_kind: DocumentKind) -> Vec<ConverterBackend> {
     let mut backends = Vec::new();
     if let Some(executable) = find_libreoffice() {
         backends.push(ConverterBackend::LibreOffice { executable });
@@ -93,45 +93,11 @@ fn discover_backends_uncached(_kind: DocumentKind) -> Vec<ConverterBackend> {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    if _kind == DocumentKind::Presentation {
-        if let Some(osascript) = mac_osascript().filter(|_| mac_powerpoint_app().is_some()) {
-            backends.push(ConverterBackend::MacPowerPoint { osascript });
-        }
-    }
-
     backends
 }
 
 pub(super) fn find_libreoffice() -> Option<PathBuf> {
     resolve_executable("soffice").or_else(|| resolve_executable("libreoffice"))
-}
-
-#[cfg(target_os = "macos")]
-pub(super) fn mac_osascript() -> Option<PathBuf> {
-    let path = PathBuf::from("/usr/bin/osascript");
-    path.is_file().then_some(path)
-}
-
-#[cfg(target_os = "macos")]
-pub(super) fn mac_powerpoint_app() -> Option<PathBuf> {
-    let path = PathBuf::from("/Applications/Microsoft PowerPoint.app");
-    path.is_dir().then_some(path)
-}
-
-#[cfg(target_os = "macos")]
-pub(super) async fn mac_app_version(path: &Path) -> Option<String> {
-    let mdls = Path::new("/usr/bin/mdls");
-    command_version(
-        mdls,
-        &[
-            OsString::from("-name"),
-            OsString::from("kMDItemVersion"),
-            OsString::from("-raw"),
-            path.as_os_str().to_owned(),
-        ],
-    )
-    .await
 }
 
 #[cfg(windows)]

@@ -155,10 +155,6 @@ enum ConverterBackend {
         program_id: &'static str,
         save_format: u32,
     },
-    #[cfg(target_os = "macos")]
-    MacPowerPoint {
-        osascript: PathBuf,
-    },
 }
 
 impl ConverterBackend {
@@ -167,8 +163,6 @@ impl ConverterBackend {
             Self::LibreOffice { .. } => "libreoffice",
             #[cfg(windows)]
             Self::WindowsCom { id, .. } => id,
-            #[cfg(target_os = "macos")]
-            Self::MacPowerPoint { .. } => "microsoft-powerpoint",
         }
     }
 
@@ -986,26 +980,6 @@ pub async fn probe_office_converters() -> Vec<OfficeConverterStatus> {
         });
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        let app = mac_powerpoint_app();
-        let version = match app.as_deref() {
-            Some(path) => mac_app_version(path).await,
-            None => None,
-        };
-        statuses.push(OfficeConverterStatus {
-            id: "microsoft-powerpoint",
-            available: app.is_some() && mac_osascript().is_some(),
-            path: app.as_deref().map(path_string),
-            version,
-            capabilities: app
-                .is_some()
-                .then(|| DocumentKind::Presentation.capability())
-                .into_iter()
-                .collect(),
-        });
-    }
-
     statuses
 }
 
@@ -1153,24 +1127,6 @@ finally {
     [GC]::WaitForPendingFinalizers()
 }
 "#;
-
-#[cfg(target_os = "macos")]
-const MAC_POWERPOINT_SCRIPT: &str = r#"on run argv
-    set sourcePath to item 1 of argv
-    set destinationPath to item 2 of argv
-    tell application "Microsoft PowerPoint"
-        set presentationDocument to open (POSIX file sourcePath)
-        try
-            save presentationDocument in (POSIX file destinationPath) as save as Open XML presentation
-        on error errorMessage number errorNumber
-            try
-                close presentationDocument saving no
-            end try
-            error errorMessage number errorNumber
-        end try
-        close presentationDocument saving no
-    end tell
-end run"#;
 
 #[cfg(test)]
 mod tests;
