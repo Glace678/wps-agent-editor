@@ -66,6 +66,7 @@ export function usePdfDocumentSession(
       clientRef.current.cancelRenders?.()
       clientRef.current.cancelTextLayers?.()
       clientRef.current.cancelPageLinks?.()
+      clientRef.current.cancelStampPreviews?.()
       clientRef.current.cancelSearch?.()
       clientRef.current.dispose()
     }
@@ -119,6 +120,7 @@ export function usePdfDocumentSession(
       client.cancelRenders?.()
       client.cancelTextLayers?.()
       client.cancelPageLinks?.()
+      client.cancelStampPreviews?.()
       client.cancelSearch?.()
       client.dispose()
       latest.current.release()

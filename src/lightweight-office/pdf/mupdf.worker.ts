@@ -31,6 +31,7 @@ function isBarrierRequest(request: PdfWorkerRequest): boolean {
     && request.type !== 'cancelRenders'
     && request.type !== 'cancelTextLayers'
     && request.type !== 'cancelPageLinks'
+    && request.type !== 'cancelStampPreviews'
     && request.type !== 'cancelSearch'
     && request.type !== 'cancelExtractText'
 }
@@ -40,8 +41,8 @@ function readRequestPriority(request: PdfWorkerRequest): number {
   if (request.type === 'loadTextLayer') return request.priority === 'low' ? 3 : 1
   if (request.type === 'loadPageLinks') return request.priority === 'low' ? 4 : 2
   if (request.type === 'loadOutline') return 2
-  if (request.type === 'renderStampPreview') return 2
-  if (request.type === 'searchText') return 5
+  if (request.type === 'renderStampPreview') return 4
+  if (request.type === 'searchText') return 4
   if (request.type === 'extractText') return 6
   if (request.type === 'trimStore') return 7
   return 7
@@ -728,6 +729,28 @@ function cancelQueuedPageLinks(
   }
 }
 
+function cancelQueuedStampPreviews(
+  documentId: string,
+  annotationIds?: readonly string[],
+  keepPages?: readonly number[],
+): void {
+  const cancelSet = annotationIds !== undefined ? new Set(annotationIds) : null
+  const keepSet = keepPages !== undefined ? new Set(keepPages) : null
+  for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+    const existing = pendingQueue[i]
+    if (existing.type !== 'renderStampPreview' || existing.documentId !== documentId) {
+      continue
+    }
+    const shouldCancel = (cancelSet !== null && cancelSet.has(existing.annotationId))
+      || (keepSet !== null && (existing.pageIndex === undefined || !keepSet.has(existing.pageIndex)))
+      || (cancelSet === null && keepSet === null)
+    if (shouldCancel) {
+      pendingQueue.splice(i, 1)
+      postError(existing, 'stamp-preview-cancelled', 'Stamp preview request cancelled')
+    }
+  }
+}
+
 function isBetterReadCandidate(candidate: PdfWorkerRequest, best: PdfWorkerRequest): boolean {
   const candidatePriority = readRequestPriority(candidate)
   const bestPriority = readRequestPriority(best)
@@ -852,6 +875,10 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
     cancelQueuedPageLinks(request.documentId, request.pages, request.keepPages)
     return
   }
+  if (request.type === 'cancelStampPreviews') {
+    cancelQueuedStampPreviews(request.documentId, request.annotationIds, request.keepPages)
+    return
+  }
   if (request.type === 'cancelSearch') {
     recordLatestSearchEpoch(request.documentId, request.minEpoch)
     cancelQueuedSearches(request.documentId, request.minEpoch)
@@ -904,6 +931,18 @@ self.addEventListener('message', (event: MessageEvent<PdfWorkerRequest>) => {
       ) {
         pendingQueue.splice(i, 1)
         postError(existing, 'page-links-cancelled', 'Superseded by a newer page links request')
+      }
+    }
+  } else if (request.type === 'renderStampPreview') {
+    for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+      const existing = pendingQueue[i]
+      if (
+        existing.type === 'renderStampPreview'
+        && existing.documentId === request.documentId
+        && existing.annotationId === request.annotationId
+      ) {
+        pendingQueue.splice(i, 1)
+        postError(existing, 'stamp-preview-cancelled', 'Superseded by a newer stamp preview request')
       }
     }
   } else if (request.type === 'open') {

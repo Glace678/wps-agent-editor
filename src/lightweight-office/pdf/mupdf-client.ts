@@ -36,6 +36,7 @@ interface PendingRequest {
   mutation: boolean
   documentId: string
   pageIndex?: number
+  annotationId?: string
   epoch?: number
   includeWaeAnnotations?: boolean
   scope?: PdfRenderScope
@@ -648,6 +649,9 @@ export class MuPdfWorkerClient {
     const pageIndex = 'pageIndex' in request && typeof request.pageIndex === 'number'
       ? request.pageIndex
       : undefined
+    const annotationId = 'annotationId' in request && typeof request.annotationId === 'string'
+      ? request.annotationId
+      : undefined
     const epoch = 'epoch' in request && typeof request.epoch === 'number'
       ? request.epoch
       : undefined
@@ -675,6 +679,7 @@ export class MuPdfWorkerClient {
         mutation,
         documentId: this.documentId,
         pageIndex,
+        annotationId,
         epoch,
         includeWaeAnnotations,
         scope,
@@ -1078,6 +1083,38 @@ export class MuPdfWorkerClient {
       annotationId,
       ...(pageIndex !== undefined ? { pageIndex } : {}),
     })
+  }
+
+  cancelStampPreviews(options?: { annotationIds?: string[]; keepPages?: number[] }): void {
+    if (this.disposed || this.workerFailed || this.degraded) {
+      return
+    }
+    const cancelSet = options?.annotationIds !== undefined ? new Set(options.annotationIds) : null
+    const keepSet = options?.keepPages !== undefined ? new Set(options.keepPages) : null
+    for (const [requestId, pending] of [...this.pending.entries()]) {
+      if (pending.type !== 'renderStampPreview') {
+        continue
+      }
+      const shouldCancel = (cancelSet !== null && pending.annotationId !== undefined && cancelSet.has(pending.annotationId))
+        || (keepSet !== null && (pending.pageIndex === undefined || !keepSet.has(pending.pageIndex)))
+        || (cancelSet === null && keepSet === null)
+      if (shouldCancel) {
+        this.pending.delete(requestId)
+        this.clearTimer(requestId)
+        pending.reject(new MuPdfClientError('stamp-preview-cancelled', 'Stamp preview request cancelled'))
+      }
+    }
+    try {
+      this.worker.postMessage({
+        type: 'cancelStampPreviews',
+        requestId: crypto.randomUUID(),
+        documentId: this.documentId,
+        ...(options?.annotationIds !== undefined ? { annotationIds: options.annotationIds } : {}),
+        ...(options?.keepPages !== undefined ? { keepPages: options.keepPages } : {}),
+      } satisfies PdfWorkerRequest)
+    } catch {
+      // Ignore if the worker channel is already closing.
+    }
   }
 
   loadTextLayer(pageIndex: number, priority?: 'high' | 'low'): Promise<PdfTextLayer> {

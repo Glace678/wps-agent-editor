@@ -407,6 +407,13 @@ export type PdfWorkerRequest =
       keepPages?: number[]
     }
   | {
+      type: 'cancelStampPreviews'
+      requestId: string
+      documentId: string
+      annotationIds?: string[]
+      keepPages?: number[]
+    }
+  | {
       type: 'trimStore'
       requestId: string
       documentId: string
@@ -908,6 +915,7 @@ export function validPdfResult(type: PdfWorkerRequest['type'], value: unknown): 
     case 'cancelRenders':
     case 'cancelTextLayers':
     case 'cancelPageLinks':
+    case 'cancelStampPreviews':
     case 'cancelSearch':
     case 'cancelExtractText':
       return false

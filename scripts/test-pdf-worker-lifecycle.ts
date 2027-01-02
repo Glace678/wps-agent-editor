@@ -56,12 +56,14 @@ import type { SystemFontFace } from '../src/lightweight-office/utils/system-font
 
 class WorkerPort extends EventTarget {
   static latest: WorkerPort | undefined
+  static created = 0
   static receive: ((request: PdfWorkerRequest, port?: WorkerPort) => void) | undefined
   readonly requests: PdfWorkerRequest[] = []
   terminated = false
 
   constructor() {
     super()
+    WorkerPort.created += 1
     WorkerPort.latest = this
   }
 
@@ -1100,6 +1102,82 @@ async function productionWorkerRoundTrip(): Promise<void> {
       linkVsTextOrder[0],
       'textLayer-2',
       `expected loadTextLayer('high') ahead of backlogged loadPageLinks('high'), got ${linkVsTextOrder.join(' -> ')}`,
+    )
+
+    // 7. Stamp preview backpressure: cancelStampPreviews({ keepPages: [9] }) evicts off-screen
+    // queued requests, worker deduplicates same annotationId at enqueue time, and searchText
+    // is not starved behind off-screen stamp previews.
+    const stampIdsByPage = new Map<number, string>()
+    for (const pageIndex of [0, 1, 2, 3, 4, 5, 6, 7, 9]) {
+      const created = await deadline(client.createImage({
+        id: crypto.randomUUID(),
+        type: 'image',
+        pageIndex,
+        rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+        mimeType: 'image/png',
+      }, png1x1.buffer.slice(0)), `create stamp on page ${pageIndex}`)
+      const createdStamp = created.annotations.find(
+        (item) => item.type === 'image' && item.pageIndex === pageIndex,
+      )
+      assert.ok(createdStamp, `expected created image annotation on page ${pageIndex}`)
+      stampIdsByPage.set(pageIndex, createdStamp.id)
+    }
+    const offscreenStampRejections = []
+    for (let pageIndex = 0; pageIndex < 8; pageIndex += 1) {
+      offscreenStampRejections.push(
+        assert.rejects(
+          client.renderStampPreview(stampIdsByPage.get(pageIndex)!, pageIndex),
+          matchesCode('stamp-preview-cancelled'),
+        ),
+      )
+    }
+    const keptStampId = stampIdsByPage.get(9)!
+    const supersededKeptStampRejection = assert.rejects(
+      client.renderStampPreview(keptStampId, 9),
+      matchesCode('stamp-preview-cancelled'),
+    )
+    const latestKeptStamp = client.renderStampPreview(keptStampId, 9)
+    const searchOrder: string[] = []
+    const searchPromise = client.searchText('UniquePageMarker10', { epoch: 100 }).then((res) => {
+      searchOrder.push('searchText')
+      return res
+    })
+    const keptStampTracked = latestKeptStamp.then((res) => {
+      searchOrder.push('kept-stamp-9')
+      return res
+    })
+    client.cancelStampPreviews({ keepPages: [9] })
+    await Promise.all([...offscreenStampRejections, supersededKeptStampRejection])
+    const [keptStampRes, searchRes] = await deadline(
+      Promise.all([keptStampTracked, searchPromise]),
+      'kept stamp preview and searchText after cancelStampPreviews',
+    )
+    assert.equal(keptStampRes.annotationId, keptStampId)
+    assert.ok(keptStampRes.previewPng instanceof ArrayBuffer && keptStampRes.previewPng.byteLength > 0)
+    assert.ok(searchRes.matches.length >= 1, 'searchText must complete cleanly after cancelStampPreviews')
+    assert.equal(client.isDegraded, false, 'cancelStampPreviews must never degrade the worker')
+
+    // 7b. Worker-side deduplication by annotationId and non-preemption of searchText:
+    // Queue searchText ahead of two duplicate renderStampPreview requests for the same annotationId.
+    const stampPriorityOrder: string[] = []
+    const searchAhead = client.searchText('UniquePageMarker10', { epoch: 101 }).then((res) => {
+      stampPriorityOrder.push('searchText')
+      return res
+    })
+    const dupStamp1Rejection = assert.rejects(
+      client.renderStampPreview(keptStampId, 9),
+      matchesCode('stamp-preview-cancelled'),
+    )
+    const dupStamp2 = client.renderStampPreview(keptStampId, 9).then((res) => {
+      stampPriorityOrder.push('stamp-9')
+      return res
+    })
+    await dupStamp1Rejection
+    await deadline(Promise.all([searchAhead, dupStamp2]), 'searchText ahead of renderStampPreview')
+    assert.equal(
+      stampPriorityOrder[0],
+      'searchText',
+      `expected searchText not to be preempted by renderStampPreview, got ${stampPriorityOrder.join(' -> ')}`,
     )
   } finally {
     // The actual worker owns one WASM document; close the protocol before
@@ -2407,10 +2485,13 @@ async function warmPoolDrainsLateBitmapsAndRecoveryClearsTextLayerCache(): Promi
     const canceledReq = sharedWorker.requestAt(0)
     assert.equal(canceledReq.type, 'render')
     const canceledLinks = assert.rejects(firstClient.loadPageLinks(0, 'high'), matchesCode('page-links-cancelled'))
+    const canceledStamp = assert.rejects(firstClient.renderStampPreview('stamp-warm-1', 0), matchesCode('stamp-preview-cancelled'))
     firstClient.cancelRenders({ keepPages: [5] })
     firstClient.cancelPageLinks()
+    firstClient.cancelStampPreviews()
     await canceledRender
     await canceledLinks
+    await canceledStamp
     firstClient.dispose()
     assert.equal(sharedWorker.terminated, false, 'pooled healthy worker should enter warm pool')
     assert.equal(MuPdfWorkerClient.hasWarmWorker, true, 'warm pool should hold the recycled worker')
@@ -2420,8 +2501,11 @@ async function warmPoolDrainsLateBitmapsAndRecoveryClearsTextLayerCache(): Promi
     sharedWorker.reply(canceledReq, { pageIndex: 0, width: 16, height: 16, bitmap: lateBitmap })
     assert.equal(lateBitmap.closed, 1, 'warm pool idle listener must close late in-flight ImageBitmap once')
 
-    // Re-acquire the warm worker: idle listener must be detached so active bitmaps stay open.
+    // Re-acquire the warm worker: idle listener must be detached so active bitmaps stay open,
+    // and workersCreated must not grow.
+    const workersBeforeAcquire = WorkerPort.created
     const secondClient = MuPdfWorkerClient.acquire('warm-drain-doc-2')
+    assert.equal(WorkerPort.created, workersBeforeAcquire, 'warm pool reuse must not spawn a new Worker')
     try {
       const activeRender = secondClient.render(0, 120, 0)
       const activeReq = sharedWorker.requests[sharedWorker.requests.length - 1]
@@ -2830,6 +2914,62 @@ async function textLayerRefreshAndStampPreviewGuardsDropStaleReceipts(): Promise
       }),
       false,
     )
+
+    // Case D: Off-screen late receipt is blocked by mountedPages guard and preserves 24-slot LRU.
+    const lruCache = new Map<string, string>()
+    for (let i = 0; i < 24; i += 1) {
+      lruCache.set(`recent-${i}`, `blob:recent-${i}`)
+    }
+    const offscreenStamp: PdfImageAnnotationRecord = {
+      id: 'stamp-offscreen-0',
+      type: 'image',
+      pageIndex: 0,
+      rect: rectSmall,
+      mimeType: 'image/png',
+    }
+    const mountedPage33 = new Set<number>([33])
+    const offscreenCommitAllowed = canCommitStampPreview({
+      activeClient: client,
+      requestClient: client,
+      currentEpoch: previewEpoch,
+      requestEpoch: previewEpoch,
+      versions,
+      stampId: offscreenStamp.id,
+      requestVersion: versions.get(offscreenStamp.id) ?? 0,
+      requestDimsKey: stampRectDimsKey(rectSmall),
+      liveStamp: offscreenStamp,
+      mountedPages: mountedPage33,
+    })
+    assert.equal(offscreenCommitAllowed, false, 'off-screen stamp receipt must not commit when page is not mounted')
+    if (offscreenCommitAllowed) {
+      setStampPreviewLru(lruCache, offscreenStamp.id, 'blob:offscreen-0', new Set<string>(), 24, revokeBlobUrl)
+    }
+    assert.equal(lruCache.get('recent-0'), 'blob:recent-0', '24-slot LRU oldest entry must not be evicted by off-screen receipt')
+    assert.equal(lruCache.size, 24)
+
+    const mountedStamp33: PdfImageAnnotationRecord = {
+      id: 'stamp-mounted-33',
+      type: 'image',
+      pageIndex: 33,
+      rect: rectSmall,
+      mimeType: 'image/png',
+    }
+    assert.equal(
+      canCommitStampPreview({
+        activeClient: client,
+        requestClient: client,
+        currentEpoch: previewEpoch,
+        requestEpoch: previewEpoch,
+        versions,
+        stampId: mountedStamp33.id,
+        requestVersion: versions.get(mountedStamp33.id) ?? 0,
+        requestDimsKey: stampRectDimsKey(rectSmall),
+        liveStamp: mountedStamp33,
+        mountedPages: mountedPage33,
+      }),
+      true,
+      'mounted stamp receipt must be allowed to commit',
+    )
   }
 
   // 3. Source guard: PdfViewer.tsx wires the text-layer and stamp-preview guards.
@@ -2839,6 +2979,10 @@ async function textLayerRefreshAndStampPreviewGuardsDropStaleReceipts(): Promise
       path.join(repoRoot, 'src/lightweight-office/editors/PdfViewer.tsx'),
       'utf8',
     )
+    const sessionSrc = fs.readFileSync(
+      path.join(repoRoot, 'src/lightweight-office/editors/use-pdf-document-session.ts'),
+      'utf8',
+    )
     assert.match(viewerSrc, /textLayerRequestSeqRef\s*=\s*useRef/, 'PdfViewer.tsx must track per-page text layer request sequence')
     assert.match(viewerSrc, /structureVersionRef\s*=\s*useRef/, 'PdfViewer.tsx must track structureVersionRef for async callbacks')
     assert.match(viewerSrc, /stampPreviewVersionRef\s*=\s*useRef/, 'PdfViewer.tsx must track per-stamp preview version')
@@ -2846,6 +2990,10 @@ async function textLayerRefreshAndStampPreviewGuardsDropStaleReceipts(): Promise
     assert.match(viewerSrc, /invalidateTextLayersForStructureChange\(/, 'PdfViewer.tsx must invalidate text layer seq/structureVersion on structure change')
     assert.match(viewerSrc, /reconcileInstalledStampPreviews\(/, 'PdfViewer.tsx installAnnotations must reconcile stamp preview versions')
     assert.match(viewerSrc, /canCommitStampPreview\(/, 'PdfViewer.tsx stamp lazy loader must validate version and requestDimsKey')
+    assert.match(viewerSrc, /mountedPages:\s*mountedPagesRef\.current/, 'PdfViewer.tsx must pass mountedPagesRef.current to canCommitStampPreview')
+    assert.match(viewerSrc, /'stamp-preview-cancelled'/, 'PdfViewer.tsx must silently ignore stamp-preview-cancelled errors')
+    assert.match(viewerSrc, /cancelStampPreviews\?\.\(/, 'PdfViewer.tsx must cancel stale stamp previews on shrink and eviction')
+    assert.match(sessionSrc, /cancelStampPreviews\?\.\(\)/, 'use-pdf-document-session.ts must cancel stamp previews before dispose')
     assert.match(viewerSrc, /previewRectDimsRef\.current\.set\(stamp\.id,\s*requestDimsKey\)/, 'PdfViewer.tsx must store requestDimsKey rather than liveStamp.rect')
   }
 }

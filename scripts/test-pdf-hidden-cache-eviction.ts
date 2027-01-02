@@ -163,6 +163,7 @@ async function testWorkerClientTrimStoreAndCancelPageLinks(): Promise<void> {
   assert.equal(validPdfResult('trimStore', { trimmed: false }), true)
   assert.equal(validPdfResult('trimStore', {}), false)
   assert.equal(validPdfResult('cancelPageLinks', {}), false)
+  assert.equal(validPdfResult('cancelStampPreviews', {}), false)
 
   const port = new MockWorkerPort()
   const client = new MuPdfWorkerClient('doc-trim', { worker: port as unknown as Worker })
@@ -171,16 +172,33 @@ async function testWorkerClientTrimStoreAndCancelPageLinks(): Promise<void> {
   const keepLinksPromise = client.loadPageLinks(2, 'high')
   const offscreenLinksPromise = client.loadPageLinks(9, 'low')
   const offscreenTextPromise = client.loadTextLayer(9, 'low')
+  const keepStampPromise = client.renderStampPreview('stamp-keep-2', 2)
+  const offscreenStampPromise = client.renderStampPreview('stamp-offscreen-9', 9)
 
   client.cancelPageLinks({ keepPages: [2] })
+  client.cancelStampPreviews({ keepPages: [2] })
   await assert.rejects(
     offscreenLinksPromise,
     (error: unknown) => error instanceof MuPdfClientError && error.code === 'page-links-cancelled',
     'off-screen loadPageLinks must reject with page-links-cancelled',
   )
+  await assert.rejects(
+    offscreenStampPromise,
+    (error: unknown) => error instanceof MuPdfClientError && error.code === 'stamp-preview-cancelled',
+    'off-screen renderStampPreview must reject with stamp-preview-cancelled',
+  )
   const cancelLinksReq = port.requests.find((req) => req.type === 'cancelPageLinks')
   assert.ok(cancelLinksReq, 'client must forward cancelPageLinks to worker')
   assert.deepEqual(cancelLinksReq.keepPages, [2])
+  const cancelStampsReq = port.requests.find((req) => req.type === 'cancelStampPreviews')
+  assert.ok(cancelStampsReq, 'client must forward cancelStampPreviews to worker')
+  assert.deepEqual(cancelStampsReq.keepPages, [2])
+  client.cancelStampPreviews({ annotationIds: ['stamp-keep-2'] })
+  await assert.rejects(
+    keepStampPromise,
+    (error: unknown) => error instanceof MuPdfClientError && error.code === 'stamp-preview-cancelled',
+    'annotationId-targeted cancelStampPreviews must reject matching request',
+  )
 
   // Complete remaining page-2 links and page-9 text layer, then prune off-screen client caches.
   const page2LinksReq = port.requests.find((req) => req.type === 'loadPageLinks' && req.pageIndex === 2)
@@ -367,6 +385,7 @@ async function testPdfViewerHiddenCacheEviction(): Promise<void> {
     const cancelRendersReq = port.requests.find((req) => req.type === 'cancelRenders')
     const cancelTextReq = port.requests.find((req) => req.type === 'cancelTextLayers')
     const cancelLinksReq = port.requests.find((req) => req.type === 'cancelPageLinks')
+    const cancelStampsReq = port.requests.find((req) => req.type === 'cancelStampPreviews')
     const trimReq = port.requests.find((req) => req.type === 'trimStore')
     assert.ok(cancelRendersReq && cancelRendersReq.scope === 'viewport')
     assert.deepEqual(cancelRendersReq.keepPages, [4])
@@ -374,6 +393,8 @@ async function testPdfViewerHiddenCacheEviction(): Promise<void> {
     assert.deepEqual(cancelTextReq.keepPages, [4])
     assert.ok(cancelLinksReq)
     assert.deepEqual(cancelLinksReq.keepPages, [4])
+    assert.ok(cancelStampsReq)
+    assert.deepEqual(cancelStampsReq.keepPages, [4])
     assert.ok(trimReq, 'hidden eviction must trigger worker trimStore')
 
     port.respond({
