@@ -1171,6 +1171,7 @@ pub fn app_i18n_set_language(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MenuActionDispatch<'a> {
     Quit,
+    NewWindow,
     CloseWindow,
     ToggleFullscreen,
     Reload { force: bool },
@@ -1182,6 +1183,7 @@ enum MenuActionDispatch<'a> {
 fn route_menu_action(action: &str) -> Option<MenuActionDispatch<'_>> {
     match action {
         "quit" | "quit-app" => Some(MenuActionDispatch::Quit),
+        "new-window" => Some(MenuActionDispatch::NewWindow),
         "close-window" => Some(MenuActionDispatch::CloseWindow),
         "toggle-fullscreen" => Some(MenuActionDispatch::ToggleFullscreen),
         "reload" => Some(MenuActionDispatch::Reload { force: false }),
@@ -1204,6 +1206,18 @@ fn perform_window_menu_action(
         MenuActionDispatch::Quit => {
             if let Some(state) = state {
                 return request_quit(window.app_handle(), state);
+            }
+        }
+        MenuActionDispatch::NewWindow => {
+            if let Some(state) = state {
+                let label = format!("document-{}", Uuid::new_v4());
+                let new_window = create_document_window_with_label(
+                    window.app_handle(),
+                    state,
+                    &label,
+                    Some(window),
+                )?;
+                focus_window(&new_window);
             }
         }
         MenuActionDispatch::CloseWindow => {
@@ -1342,12 +1356,27 @@ pub async fn app_dialog_alert(
     Ok(success())
 }
 
+fn flush_pending_menu_actions(window: &WebviewWindow, state: &AppState) {
+    for action in state.take_pending_menu_actions(window.label()) {
+        if let Some(dispatch) = route_menu_action(&action) {
+            if let Err(error) = perform_window_menu_action(dispatch, window, Some(state)) {
+                log::warn!(
+                    "Failed to dispatch pending menu action '{action}' to window '{}': {error}",
+                    window.label()
+                );
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub fn app_take_startup_files(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<Vec<GrantedPath>> {
-    Ok(state.take_startup_files(window.label()))
+    let files = state.take_startup_files(window.label());
+    flush_pending_menu_actions(&window, &state);
+    Ok(files)
 }
 
 #[tauri::command]
@@ -1701,6 +1730,13 @@ const MACOS_APP_MENU_ENTRIES: &[MacosAppMenuEntry] = &[
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MACOS_FILE_MENU_PRIMARY_ITEMS: &[NativeMenuItemSpec] = &[
+    NativeMenuItemSpec {
+        id: "new-window",
+        label: "New Window",
+        // Aligns with renderer `file.newWindow` (`Ctrl+Shift+N`) without
+        // claiming `CmdOrCtrl+N`, which stays routed to renderer `file.new`.
+        accelerator: Some("CmdOrCtrl+Shift+N"),
+    },
     NativeMenuItemSpec {
         id: "open-file",
         label: "Open File…",
@@ -2078,6 +2114,33 @@ pub fn sync_native_menu_accelerators(
     Ok(success())
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowlessMenuBehavior<'a> {
+    Quit,
+    CreateWindowOnly,
+    CreateWindowAndQueue(&'a str),
+    Ignore,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn classify_windowless_menu_action(dispatch: MenuActionDispatch<'_>) -> WindowlessMenuBehavior<'_> {
+    match dispatch {
+        MenuActionDispatch::Quit => WindowlessMenuBehavior::Quit,
+        MenuActionDispatch::NewWindow => WindowlessMenuBehavior::CreateWindowOnly,
+        MenuActionDispatch::EmitMenuEvent(
+            action @ ("open-file" | "open-folder" | "new-agent" | "open-terminal"
+            | "run-multi-agent"),
+        ) => WindowlessMenuBehavior::CreateWindowAndQueue(action),
+        MenuActionDispatch::CloseWindow
+        | MenuActionDispatch::ToggleFullscreen
+        | MenuActionDispatch::Reload { .. }
+        | MenuActionDispatch::ToggleDevTools
+        | MenuActionDispatch::ShowAbout
+        | MenuActionDispatch::EmitMenuEvent(_) => WindowlessMenuBehavior::Ignore,
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn handle_native_menu(app: &tauri::AppHandle, action: &str) {
     let Some(dispatch) = route_menu_action(action) else {
@@ -2089,15 +2152,59 @@ pub(crate) fn handle_native_menu(app: &tauri::AppHandle, action: &str) {
                 let _ = request_quit(app, &state);
             }
         }
+        MenuActionDispatch::NewWindow => {
+            let Some(state) = app.try_state::<AppState>() else {
+                return;
+            };
+            let source = focused_window(app);
+            let label = format!("document-{}", Uuid::new_v4());
+            match create_document_window_with_label(app, &state, &label, source.as_ref()) {
+                Ok(window) => focus_window(&window),
+                Err(error) => {
+                    log::warn!("Cannot create window for macOS menu '{action}': {error}");
+                }
+            }
+        }
         MenuActionDispatch::CloseWindow => {
             if let Some(window) = focused_window(app) {
                 let _ = window.emit_to(window.label(), CLOSE_REQUESTED_EVENT, ());
             }
         }
         other => {
+            let state = app.try_state::<AppState>();
             if let Some(window) = focused_window(app) {
-                let state = app.try_state::<AppState>();
                 let _ = perform_window_menu_action(other, &window, state.as_deref());
+                return;
+            }
+            let Some(state) = state else {
+                return;
+            };
+            match classify_windowless_menu_action(other) {
+                WindowlessMenuBehavior::CreateWindowAndQueue(queued_action) => {
+                    let label = format!("document-{}", Uuid::new_v4());
+                    state.enqueue_pending_menu_action(&label, queued_action);
+                    match create_document_window_with_label(app, &state, &label, None) {
+                        Ok(window) => focus_window(&window),
+                        Err(error) => {
+                            state.revoke_window(&label);
+                            log::warn!(
+                                "Cannot create window for macOS windowless menu '{queued_action}': {error}"
+                            );
+                        }
+                    }
+                }
+                WindowlessMenuBehavior::CreateWindowOnly => {
+                    match create_document_window(app, &state) {
+                        Ok(window) => focus_window(&window),
+                        Err(error) => {
+                            log::warn!("Cannot create window for macOS menu '{action}': {error}");
+                        }
+                    }
+                }
+                WindowlessMenuBehavior::Quit => {
+                    let _ = request_quit(app, &state);
+                }
+                WindowlessMenuBehavior::Ignore => {}
             }
         }
     }
@@ -2973,6 +3080,10 @@ mod tests {
             Some(MenuActionDispatch::Quit)
         );
         assert_eq!(
+            route_menu_action("new-window"),
+            Some(MenuActionDispatch::NewWindow)
+        );
+        assert_eq!(
             route_menu_action("close-window"),
             Some(MenuActionDispatch::CloseWindow)
         );
@@ -3023,6 +3134,12 @@ mod tests {
         for spec in all_specs.clone() {
             assert_ne!(
                 spec.accelerator,
+                Some("CmdOrCtrl+N"),
+                "macOS menu item '{}' must not bind CmdOrCtrl+N so Cmd+N reaches renderer file.new",
+                spec.id
+            );
+            assert_ne!(
+                spec.accelerator,
                 Some("CmdOrCtrl+W"),
                 "macOS menu item '{}' must not bind CmdOrCtrl+W so Cmd+W reaches renderer tab close",
                 spec.id
@@ -3039,6 +3156,17 @@ mod tests {
                 spec.id
             );
         }
+
+        let new_window = MACOS_FILE_MENU_PRIMARY_ITEMS
+            .first()
+            .expect("File submenu must start with new-window");
+        assert_eq!(new_window.id, "new-window");
+        assert_eq!(new_window.label, "New Window");
+        assert_eq!(new_window.accelerator, Some("CmdOrCtrl+Shift+N"));
+        assert_eq!(
+            route_menu_action("new-window"),
+            Some(MenuActionDispatch::NewWindow)
+        );
 
         let save_as = MACOS_FILE_MENU_PRIMARY_ITEMS
             .iter()
@@ -3094,6 +3222,90 @@ mod tests {
         assert_eq!(
             route_menu_action("zoom-out"),
             Some(MenuActionDispatch::EmitMenuEvent("zoom-out"))
+        );
+    }
+
+    #[test]
+    fn windowless_menu_classification_creates_window_only_for_allowed_actions() {
+        assert_eq!(
+            classify_windowless_menu_action(MenuActionDispatch::Quit),
+            WindowlessMenuBehavior::Quit
+        );
+        assert_eq!(
+            classify_windowless_menu_action(MenuActionDispatch::NewWindow),
+            WindowlessMenuBehavior::CreateWindowOnly
+        );
+
+        for action in [
+            "open-file",
+            "open-folder",
+            "new-agent",
+            "open-terminal",
+            "run-multi-agent",
+        ] {
+            let dispatch = route_menu_action(action).expect("action must be routed");
+            assert_eq!(
+                classify_windowless_menu_action(dispatch),
+                WindowlessMenuBehavior::CreateWindowAndQueue(action),
+                "windowless menu action '{action}' must create a window and enqueue delivery"
+            );
+        }
+
+        for action in [
+            "close-window",
+            "save",
+            "save-as",
+            "print",
+            "undo",
+            "redo",
+            "cut",
+            "copy",
+            "paste",
+            "select-all",
+            "reload",
+            "force-reload",
+            "reset-zoom",
+            "zoom-in",
+            "zoom-out",
+            "toggle-fullscreen",
+            "toggle-dev-tools",
+            "show-about",
+        ] {
+            let dispatch = route_menu_action(action).expect("action must be routed");
+            assert_eq!(
+                classify_windowless_menu_action(dispatch),
+                WindowlessMenuBehavior::Ignore,
+                "document/window-scoped action '{action}' must be ignored when 0 windows are open"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_menu_action_queue_is_one_shot_per_window_and_cleared_on_revoke() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let app_data = directory.path().join("app-data");
+        let home = directory.path().join("home");
+        std::fs::create_dir_all(&home).expect("create home dir");
+        let state = AppState::for_test(app_data, home).expect("test app state");
+
+        state.enqueue_pending_menu_action("document-1", "open-file");
+        state.enqueue_pending_menu_action("document-1", "open-terminal");
+        state.enqueue_pending_menu_action("document-2", "open-folder");
+
+        assert!(state.take_pending_menu_actions("main").is_empty());
+        assert_eq!(
+            state.take_pending_menu_actions("document-1"),
+            vec!["open-file".to_owned(), "open-terminal".to_owned()]
+        );
+        assert!(
+            state.take_pending_menu_actions("document-1").is_empty(),
+            "pending menu actions must drain in one shot"
+        );
+
+        state.revoke_window("document-2");
+        assert!(
+            state.take_pending_menu_actions("document-2").is_empty(),
+            "revoking a window must discard any undelivered pending menu actions"
         );
     }
 

@@ -320,12 +320,22 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("failed to build Office Agentic")
         .run(|app, event| match event {
-            tauri::RunEvent::ExitRequested { api, .. } => {
+            tauri::RunEvent::ExitRequested { code, api, .. } => {
                 let Some(state) = app.try_state::<AppState>() else {
                     return;
                 };
                 let exit_approved = state.window_guard.lock().is_exit_approved();
-                if exit_approved || app.webview_windows().is_empty() {
+                let has_windows = !app.webview_windows().is_empty();
+                if should_prevent_empty_window_exit(
+                    cfg!(target_os = "macos"),
+                    exit_approved,
+                    code,
+                    has_windows,
+                ) {
+                    api.prevent_exit();
+                    return;
+                }
+                if exit_approved || !has_windows {
                     return;
                 }
                 api.prevent_exit();
@@ -347,6 +357,15 @@ pub fn run() {
             }
             _ => {}
         });
+}
+
+fn should_prevent_empty_window_exit(
+    is_macos: bool,
+    exit_approved: bool,
+    code: Option<i32>,
+    has_windows: bool,
+) -> bool {
+    is_macos && !exit_approved && code.is_none() && !has_windows
 }
 
 fn should_prevent_native_close<E: std::fmt::Display>(
@@ -655,7 +674,8 @@ mod tests {
     use super::{
         decide_reopen_action, enqueue_drag_drop_files, enqueue_opened_files,
         extract_openable_file_paths, find_second_instance_file_argument,
-        should_prevent_native_close, ReopenAction, MAX_DRAG_DROP_FILES_PER_DROP,
+        should_prevent_empty_window_exit, should_prevent_native_close, ReopenAction,
+        MAX_DRAG_DROP_FILES_PER_DROP,
     };
     use crate::{state::AppState, window_guard::WindowGuard};
     use std::fs;
@@ -893,6 +913,29 @@ mod tests {
             state.take_startup_files("main").is_empty(),
             "startup queue must drain in one shot"
         );
+    }
+
+    #[test]
+    fn empty_window_exit_is_prevented_only_on_macos_for_implicit_unapproved_exit() {
+        for is_macos in [false, true] {
+            for exit_approved in [false, true] {
+                for code in [None, Some(0), Some(1)] {
+                    for has_windows in [false, true] {
+                        let expected = is_macos && !exit_approved && code.is_none() && !has_windows;
+                        assert_eq!(
+                            should_prevent_empty_window_exit(
+                                is_macos,
+                                exit_approved,
+                                code,
+                                has_windows,
+                            ),
+                            expected,
+                            "mismatch for is_macos={is_macos}, exit_approved={exit_approved}, code={code:?}, has_windows={has_windows}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
