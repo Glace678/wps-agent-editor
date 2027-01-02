@@ -23,6 +23,7 @@ interface PdfAnnotationDragOptions {
   queueMutation: (client: MuPdfWorkerClient,operation: () => Promise<PdfMutationResult>,description: string,synchronizeSelection?: boolean,afterCommit?: (result: PdfMutationResult) => void) => void
   upsertText: (client: MuPdfWorkerClient,record: PdfTextAnnotationRecord) => Promise<PdfMutationResult>
   onAnnotationCommitted?: (pageIndex: number) => void
+  onExternalFreeTextCommitted?: (pageIndex: number) => void
 }
 
 export function computeDragCanonicalRect(
@@ -112,7 +113,7 @@ export function clearDragPreviewStyle(
 export function usePdfAnnotationDrag({
     editMode, bodyDraftsRef, selectAnnotation, enterTextAnnotationEdit, scrollRef, dragStateRef,
     rotationRef, annotationsRef, setAnnotations, dragDetachRef, currentToolRef, clientRef,
-    pendingGeometryRef, pendingGeometrySeqRef, queueMutation, upsertText, onAnnotationCommitted
+    pendingGeometryRef, pendingGeometrySeqRef, queueMutation, upsertText, onAnnotationCommitted, onExternalFreeTextCommitted
 }: PdfAnnotationDragOptions) {
   const startAnnotationDrag = useCallback((
     event: React.PointerEvent<HTMLDivElement>,
@@ -295,6 +296,9 @@ export function usePdfAnnotationDrag({
           }
         }, 'move or resize annotation', false, () => {
           onAnnotationCommitted?.(committed.pageIndex)
+          if (committed.type === 'external' && committed.subtype === 'FreeText') {
+            onExternalFreeTextCommitted?.(committed.pageIndex)
+          }
         })
       } else {
         clearDragPreviewStyle(state.element, state)
@@ -318,6 +322,6 @@ export function usePdfAnnotationDrag({
       cancelPendingFrame(state)
       clearDragPreviewStyle(state?.element, state)
     }
-  }, [editMode, enterTextAnnotationEdit, onAnnotationCommitted, queueMutation, selectAnnotation, upsertText])
+  }, [editMode, enterTextAnnotationEdit, onAnnotationCommitted, onExternalFreeTextCommitted, queueMutation, selectAnnotation, upsertText])
   return startAnnotationDrag
 }

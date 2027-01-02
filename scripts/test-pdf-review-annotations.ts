@@ -17,6 +17,7 @@ import { renderPage, saveDocument } from '../src/lightweight-office/pdf/mupdf-co
 import {
   createMarkupAnnotation,
   deleteAnnotation,
+  updateAnnotationGeometry,
   updateReviewAnnotation,
   upsertTextAnnotation,
   withOperation,
@@ -129,6 +130,29 @@ function countNonWhitePixels(rgba: ArrayBuffer): number {
   for (let i = 0; i < bytes.length; i += 4) {
     if (bytes[i]! < 245 || bytes[i + 1]! < 245 || bytes[i + 2]! < 245) {
       count += 1
+    }
+  }
+  return count
+}
+
+function countNonWhitePixelsInRect(
+  rgba: ArrayBuffer,
+  width: number,
+  height: number,
+  rect: { x: number; y: number; width: number; height: number },
+): number {
+  const bytes = new Uint8Array(rgba)
+  const x0 = Math.max(0, Math.floor(width * rect.x))
+  const x1 = Math.min(width, Math.ceil(width * (rect.x + rect.width)))
+  const y0 = Math.max(0, Math.floor(height * rect.y))
+  const y1 = Math.min(height, Math.ceil(height * (rect.y + rect.height)))
+  let count = 0
+  for (let y = y0; y < y1; y += 1) {
+    for (let x = x0; x < x1; x += 1) {
+      const idx = (y * width + x) * 4
+      if (bytes[idx]! < 245 || bytes[idx + 1]! < 245 || bytes[idx + 2]! < 245) {
+        count += 1
+      }
     }
   }
   return count
@@ -367,6 +391,9 @@ async function main(): Promise<void> {
     destroyState(state)
   }
 
+  // 5b. External FreeText viewport bitmap pixel consistency across edit, drag move, delete, and undo
+  await runExternalFreeTextPixelRegression()
+
   // 6. UI source guards for toolbar, sidebar, and read-only gating
   const toolbarSource = fs.readFileSync(
     path.join(REPO_ROOT, 'src/lightweight-office/components/PdfToolbar.tsx'),
@@ -403,6 +430,20 @@ async function main(): Promise<void> {
   assert.match(viewerSource, /annotationSidebarRef/)
   assert.match(viewerSource, /hasPendingCommentDraft/)
   assert.match(viewerSource, /flushCommentDraft/)
+  assert.match(viewerSource, /markExternalFreeTextPageDirty/)
+  assert.match(viewerSource, /isExternalFreeTextAnnotation/)
+  assert.match(viewerSource, /onExternalFreeTextCommitted:\s*markExternalFreeTextPageDirty/)
+
+  const dragSource = fs.readFileSync(
+    path.join(REPO_ROOT, 'src/lightweight-office/editors/use-pdf-annotation-drag.tsx'),
+    'utf8',
+  )
+  assert.match(
+    dragSource,
+    /committed\.type === 'external' && committed\.subtype === 'FreeText'/,
+    'usePdfAnnotationDrag must check external FreeText subtype before notifying main canvas rerender',
+  )
+  assert.match(dragSource, /onExternalFreeTextCommitted\?\.\(committed\.pageIndex\)/)
 
   const pdfSaveSource = fs.readFileSync(
     path.join(REPO_ROOT, 'src/lightweight-office/editors/use-pdf-save.ts'),
@@ -414,7 +455,292 @@ async function main(): Promise<void> {
   // 7. Behavioral unit tests for PdfAnnotationSidebar auto-commit, IME guard, delete skip & ref handle
   await runSidebarUnitTests()
 
+  // 8. Behavioral unit tests for external FreeText helper and drag main-canvas rerender callback
+  await runExternalFreeTextDragUnitTests()
+
   console.log('test-pdf-review-annotations: ok')
+}
+
+async function runExternalFreeTextPixelRegression(): Promise<void> {
+  const sampleBytes = createSamplePdfWithThirdPartyAnnotations()
+  const state = createState(sampleBytes, 'external-freetext-pixel-regression')
+  try {
+    const opened = openResult(state)
+    const extFreeText = opened.annotations.find(
+      (record): record is PdfExternalAnnotationRecord => record.type === 'external' && record.subtype === 'FreeText',
+    )
+    assert.ok(extFreeText, 'expected third-party FreeText annotation in sample PDF')
+
+    const originalRect = { ...extFreeText.rect }
+    const movedRect = { x: 0.1, y: 0.72, width: originalRect.width, height: originalRect.height }
+
+    const initialRender = await renderPage(state, 0, 300, 0, { includeWaeAnnotations: false })
+    assert.ok(initialRender.rgba)
+    const initialPixels = countNonWhitePixelsInRect(
+      initialRender.rgba,
+      initialRender.width,
+      initialRender.height,
+      originalRect,
+    )
+    assert.ok(initialPixels > 0, `expected initial external FreeText to be rasterized on main canvas, got ${initialPixels} px`)
+
+    // Edit content + color
+    withOperation(state, 'Edit external FreeText', () => {
+      updateReviewAnnotation(state, extFreeText.id, { contents: 'Updated FreeText callout', color: '#cc0000' }, 0)
+    })
+    const editedRender = await renderPage(state, 0, 300, 0, { includeWaeAnnotations: false })
+    assert.ok(editedRender.rgba)
+    const editedPixels = countNonWhitePixelsInRect(
+      editedRender.rgba,
+      editedRender.width,
+      editedRender.height,
+      originalRect,
+    )
+    assert.ok(editedPixels > 0, `expected edited external FreeText to remain rasterized, got ${editedPixels} px`)
+    assert.notEqual(
+      Buffer.compare(Buffer.from(initialRender.rgba), Buffer.from(editedRender.rgba)),
+      0,
+      'editing external FreeText must change main canvas rendered pixels',
+    )
+
+    // Move geometry (simulates drag commit)
+    const afterEditRecord = listAnnotations(state).find((r) => r.id === extFreeText.id)
+    assert.ok(afterEditRecord)
+    withOperation(state, 'Move external FreeText', () => {
+      updateAnnotationGeometry(state, { ...afterEditRecord, rect: movedRect })
+    })
+    const movedRender = await renderPage(state, 0, 300, 0, { includeWaeAnnotations: false })
+    assert.ok(movedRender.rgba)
+    const oldAreaAfterMove = countNonWhitePixelsInRect(
+      movedRender.rgba,
+      movedRender.width,
+      movedRender.height,
+      originalRect,
+    )
+    const newAreaAfterMove = countNonWhitePixelsInRect(
+      movedRender.rgba,
+      movedRender.width,
+      movedRender.height,
+      movedRect,
+    )
+    assert.equal(oldAreaAfterMove, 0, 'moving external FreeText must clear old area on main canvas rerender')
+    assert.ok(newAreaAfterMove > 0, `expected moved external FreeText at new location, got ${newAreaAfterMove} px`)
+
+    // Delete
+    withOperation(state, 'Delete external FreeText', () => {
+      deleteAnnotation(state, extFreeText.id)
+    })
+    const deletedRender = await renderPage(state, 0, 300, 0, { includeWaeAnnotations: false })
+    assert.ok(deletedRender.rgba)
+    const areaAfterDelete = countNonWhitePixelsInRect(
+      deletedRender.rgba,
+      deletedRender.width,
+      deletedRender.height,
+      movedRect,
+    )
+    assert.equal(areaAfterDelete, 0, 'deleting external FreeText must clear main canvas pixels')
+
+    // Undo delete -> pixels restored
+    state.document.undo()
+    state.annotationsByPage?.clear()
+    state.annotationPageById?.clear()
+    const undoneRender = await renderPage(state, 0, 300, 0, { includeWaeAnnotations: false })
+    assert.ok(undoneRender.rgba)
+    const areaAfterUndo = countNonWhitePixelsInRect(
+      undoneRender.rgba,
+      undoneRender.width,
+      undoneRender.height,
+      movedRect,
+    )
+    assert.equal(areaAfterUndo, newAreaAfterMove, 'undoing external FreeText deletion must restore main canvas pixels')
+  } finally {
+    destroyState(state)
+  }
+}
+
+async function runExternalFreeTextDragUnitTests(): Promise<void> {
+  const { JSDOM } = await import('jsdom')
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
+    url: 'http://localhost/',
+  })
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const prevHTMLElement = globalThis.HTMLElement
+  const prevNode = globalThis.Node
+  const prevEvent = globalThis.Event
+  const prevRAF = globalThis.requestAnimationFrame
+  const prevCAF = globalThis.cancelAnimationFrame
+  const prevActEnv = (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+
+  Object.assign(globalThis, {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Node: dom.window.Node,
+    Event: dom.window.Event,
+    requestAnimationFrame: (cb: FrameRequestCallback) => {
+      cb(0)
+      return 1
+    },
+    cancelAnimationFrame: () => undefined,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+
+  try {
+    const React = await import('react')
+    const { createRoot } = await import('react-dom/client')
+    const { isExternalFreeTextAnnotation } = await import('../src/lightweight-office/editors/PdfViewer')
+    const { usePdfAnnotationDrag } = await import('../src/lightweight-office/editors/use-pdf-annotation-drag')
+
+    // Helper predicate checks: only external FreeText returns true
+    assert.equal(isExternalFreeTextAnnotation({ type: 'external', subtype: 'FreeText' }), true)
+    assert.equal(isExternalFreeTextAnnotation({ type: 'external', subtype: 'Text' }), false)
+    assert.equal(isExternalFreeTextAnnotation({ type: 'external', subtype: 'Highlight' }), false)
+    assert.equal(isExternalFreeTextAnnotation({ type: 'text' }), false)
+    assert.equal(isExternalFreeTextAnnotation({ type: 'note' }), false)
+    assert.equal(isExternalFreeTextAnnotation({ type: 'highlight' }), false)
+    assert.equal(isExternalFreeTextAnnotation(null), false)
+    assert.equal(isExternalFreeTextAnnotation(undefined), false)
+
+    const extFreeText: PdfExternalAnnotationRecord = {
+      id: 'ext:p0:ft-1',
+      type: 'external',
+      subtype: 'FreeText',
+      pageIndex: 0,
+      rect: { x: 0.1, y: 0.2, width: 0.3, height: 0.1 },
+      color: '#3366cc',
+      opacity: 1,
+      contents: 'External FreeText',
+      origin: 'external',
+    }
+    const extNote: PdfExternalAnnotationRecord = {
+      id: 'ext:p0:note-1',
+      type: 'external',
+      subtype: 'Text',
+      pageIndex: 0,
+      rect: { x: 0.6, y: 0.2, width: 0.06, height: 0.05 },
+      color: '#ffe066',
+      opacity: 1,
+      contents: 'External Sticky Note',
+      origin: 'external',
+    }
+
+    const scrollEl = dom.window.document.createElement('div')
+    const pageEl = dom.window.document.createElement('div')
+    pageEl.setAttribute('data-page-num', '1')
+    pageEl.getBoundingClientRect = () => ({
+      x: 0, y: 0, left: 0, top: 0, right: 400, bottom: 500, width: 400, height: 500, toJSON: () => ({}),
+    })
+    scrollEl.appendChild(pageEl)
+    dom.window.document.body.appendChild(scrollEl)
+
+    const annotationsRef = { current: [extFreeText, extNote] as Array<PdfExternalAnnotationRecord> }
+    const committedThumbPages: number[] = []
+    const committedExternalFreeTextPages: number[] = []
+    let startDragFn: ((event: React.PointerEvent<HTMLDivElement>, annotation: PdfExternalAnnotationRecord) => void) | null = null
+
+    function Harness() {
+      startDragFn = usePdfAnnotationDrag({
+        editMode: true,
+        bodyDraftsRef: { current: new Map() },
+        selectAnnotation: () => undefined,
+        enterTextAnnotationEdit: () => undefined,
+        scrollRef: { current: scrollEl },
+        dragStateRef: { current: null },
+        rotationRef: { current: 0 },
+        annotationsRef: annotationsRef as unknown as Parameters<typeof usePdfAnnotationDrag>[0]['annotationsRef'],
+        setAnnotations: (() => undefined) as unknown as Parameters<typeof usePdfAnnotationDrag>[0]['setAnnotations'],
+        dragDetachRef: { current: null },
+        currentToolRef: { current: null },
+        clientRef: {
+          current: {
+            updateGeometry: async () => ({
+              pages: [],
+              annotations: annotationsRef.current,
+              canUndo: true,
+              canRedo: false,
+              dirty: true,
+            }),
+          } as unknown as Parameters<typeof usePdfAnnotationDrag>[0]['clientRef']['current'],
+        },
+        pendingGeometryRef: { current: new Map() },
+        pendingGeometrySeqRef: { current: 0 },
+        queueMutation: (_client, operation, _desc, _sync, afterCommit) => {
+          void operation().then((result) => afterCommit?.(result))
+        },
+        upsertText: async () => ({
+          pages: [],
+          annotations: annotationsRef.current,
+          canUndo: true,
+          canRedo: false,
+          dirty: true,
+        }),
+        onAnnotationCommitted: (pageIndex) => {
+          committedThumbPages.push(pageIndex)
+        },
+        onExternalFreeTextCommitted: (pageIndex) => {
+          committedExternalFreeTextPages.push(pageIndex)
+        },
+      }) as unknown as typeof startDragFn
+      return null
+    }
+
+    const container = dom.window.document.getElementById('root')!
+    const root = createRoot(container)
+    await React.act(async () => {
+      root.render(React.createElement(Harness))
+    })
+    assert.ok(startDragFn, 'drag harness must initialize startAnnotationDrag')
+
+    const triggerDrag = async (record: PdfExternalAnnotationRecord) => {
+      const targetEl = dom.window.document.createElement('div')
+      targetEl.setAttribute('data-annot-id', record.id)
+      pageEl.appendChild(targetEl)
+      const pointerDownEvent = {
+        button: 0,
+        clientX: 100,
+        clientY: 100,
+        target: targetEl,
+        currentTarget: targetEl,
+        preventDefault: () => undefined,
+        stopPropagation: () => undefined,
+      } as unknown as React.PointerEvent<HTMLDivElement>
+      startDragFn!(pointerDownEvent, record)
+      const moveEvent = new dom.window.Event('pointermove', { bubbles: true })
+      Object.defineProperty(moveEvent, 'clientX', { value: 140 })
+      Object.defineProperty(moveEvent, 'clientY', { value: 150 })
+      dom.window.document.dispatchEvent(moveEvent)
+      dom.window.document.dispatchEvent(new dom.window.Event('pointerup', { bubbles: true }))
+      await Promise.resolve()
+      await Promise.resolve()
+    }
+
+    // Dragging external Sticky Note (subtype Text) must NOT trigger external FreeText main-canvas rerender
+    await triggerDrag(extNote)
+    assert.deepEqual(committedThumbPages, [0])
+    assert.deepEqual(committedExternalFreeTextPages, [])
+
+    // Dragging external FreeText MUST trigger external FreeText main-canvas rerender
+    await triggerDrag(extFreeText)
+    assert.deepEqual(committedThumbPages, [0, 0])
+    assert.deepEqual(committedExternalFreeTextPages, [0])
+
+    await React.act(async () => {
+      root.unmount()
+    })
+  } finally {
+    Object.assign(globalThis, {
+      window: prevWindow,
+      document: prevDocument,
+      HTMLElement: prevHTMLElement,
+      Node: prevNode,
+      Event: prevEvent,
+      requestAnimationFrame: prevRAF,
+      cancelAnimationFrame: prevCAF,
+      IS_REACT_ACT_ENVIRONMENT: prevActEnv,
+    })
+    dom.window.close()
+  }
 }
 
 async function runSidebarUnitTests(): Promise<void> {
