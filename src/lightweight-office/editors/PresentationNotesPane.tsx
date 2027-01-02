@@ -1,89 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import JSZip from 'jszip'
 import { ChevronDown, StickyNote } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/runtime'
 import type { PresentationEditOperation, PresentationEditResult, PresentationSlideText } from '@/types/presentation'
 import type { PresentationFileSession } from '../utils/presentation-file-session'
-
-const OFFICE_REL_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
-const NOTES_SLIDE_REL_RE = /\/notesSlide$/i
-
-function resolveZipTarget(baseDir: string, target: string): string {
-  const cleaned = target.replace(/\\/g, '/')
-  if (cleaned.startsWith('/')) return cleaned.replace(/^\/+/, '')
-  const parts = `${baseDir}/${cleaned}`.split('/')
-  const out: string[] = []
-  for (const seg of parts) {
-    if (!seg || seg === '.') continue
-    if (seg === '..') out.pop()
-    else out.push(seg)
-  }
-  return out.join('/')
-}
-
-function extractNotesPlainTextFromXml(xml: string): string {
-  if (typeof DOMParser === 'undefined') return ''
-  const doc = new DOMParser().parseFromString(xml, 'application/xml')
-  if (doc.querySelector('parsererror')) return ''
-  const paragraphs: string[] = []
-  for (const sp of Array.from(doc.getElementsByTagName('*'))) {
-    if (sp.localName !== 'sp') continue
-    const ph = Array.from(sp.getElementsByTagName('*')).find((el) => el.localName === 'ph')
-    const phType = ph?.getAttribute('type') ?? ''
-    if (phType && phType !== 'body') continue
-    for (const p of Array.from(sp.getElementsByTagName('*'))) {
-      if (p.localName !== 'p') continue
-      const texts: string[] = []
-      for (const node of Array.from(p.getElementsByTagName('*'))) {
-        if (node.localName === 't' && node.textContent) texts.push(node.textContent)
-        else if (node.localName === 'br') texts.push('\n')
-      }
-      const line = texts.join('')
-      if (line.length > 0) paragraphs.push(line)
-    }
-  }
-  return paragraphs.join('\n')
-}
-
-async function readAllSlideNotesFromBuffer(buffer: ArrayBuffer): Promise<Map<number, string> | null> {
-  if (typeof DOMParser === 'undefined') return null
-  const zip = await JSZip.loadAsync(buffer)
-  const presXml = await zip.file('ppt/presentation.xml')?.async('string')
-  const presRelsXml = await zip.file('ppt/_rels/presentation.xml.rels')?.async('string')
-  if (!presXml || !presRelsXml) return null
-  const parser = new DOMParser()
-  const presDoc = parser.parseFromString(presXml, 'application/xml')
-  const relsDoc = parser.parseFromString(presRelsXml, 'application/xml')
-  if (presDoc.querySelector('parsererror') || relsDoc.querySelector('parsererror')) return null
-  const targets = new Map<string, string>()
-  for (const el of Array.from(relsDoc.getElementsByTagName('*'))) {
-    if (el.localName !== 'Relationship') continue
-    const id = el.getAttribute('Id')
-    const target = el.getAttribute('Target')
-    if (id && target) targets.set(id, resolveZipTarget('ppt', target))
-  }
-  const result = new Map<number, string>()
-  const sldIds = Array.from(presDoc.getElementsByTagName('*')).filter((el) => el.localName === 'sldId')
-  for (let i = 0; i < sldIds.length; i += 1) {
-    const rId = sldIds[i].getAttributeNS(OFFICE_REL_NS, 'id') || sldIds[i].getAttribute('r:id')
-    const slidePath = rId ? targets.get(rId) : undefined
-    if (!slidePath) continue
-    const slash = slidePath.lastIndexOf('/')
-    const slideDir = slash >= 0 ? slidePath.slice(0, slash) : ''
-    const slideName = slash >= 0 ? slidePath.slice(slash + 1) : slidePath
-    const slideRelsXml = await zip.file(`${slideDir}/_rels/${slideName}.rels`)?.async('string')
-    if (!slideRelsXml) { result.set(i, ''); continue }
-    const slideRelsDoc = parser.parseFromString(slideRelsXml, 'application/xml')
-    const notesRel = Array.from(slideRelsDoc.getElementsByTagName('*')).find(
-      (el) => el.localName === 'Relationship' && NOTES_SLIDE_REL_RE.test(el.getAttribute('Type') ?? ''),
-    )
-    const notesTarget = notesRel?.getAttribute('Target')
-    if (!notesTarget) { result.set(i, ''); continue }
-    const notesXml = await zip.file(resolveZipTarget(slideDir, notesTarget))?.async('string')
-    result.set(i, notesXml ? extractNotesPlainTextFromXml(notesXml) : '')
-  }
-  return result
-}
+import { readAllSlideNotesFromBuffer } from '../utils/presentation-notes-ooxml'
 
 const NOTES_COMMIT_DEBOUNCE_MS = 600
 
@@ -392,12 +312,20 @@ export function usePresentationNotes({
     if (loadedSlideRef.current === slideIndex) {
       return draftTextRef.current
     }
+    const dirtyDraft = dirtyDraftsRef.current.get(slideIndex)
+    if (dirtyDraft !== undefined) {
+      return dirtyDraft.text
+    }
     return notesCacheRef.current.get(slideIndex)
   }, [])
 
   const getNotesForPrint = useCallback(async (slideIndex: number): Promise<string> => {
     if (loadedSlideRef.current === slideIndex) {
       return draftTextRef.current
+    }
+    const dirtyDraft = dirtyDraftsRef.current.get(slideIndex)
+    if (dirtyDraft !== undefined) {
+      return dirtyDraft.text
     }
     const slide = await inspectSlide(slideIndex)
     const text = slide?.notes ?? ''

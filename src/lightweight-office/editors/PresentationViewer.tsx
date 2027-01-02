@@ -174,6 +174,7 @@ export function PresentationViewer({
   }, [])
   const beforeSaveRef = useRef<(() => Promise<void>) | null>(null)
   const inlineCommitRef = useRef<(() => Promise<boolean>) | null>(null)
+  const notesCommitRef = useRef<(() => Promise<boolean>) | null>(null)
   const readyViewerRef = useRef<PptxViewer | null>(null)
   const loadedRevisionRef = useRef(-1)
   const loadErrorRef = useRef(loadError)
@@ -284,11 +285,20 @@ export function PresentationViewer({
 
   const flushBeforePrint = useCallback(async () => {
     const commitInline = inlineCommitRef.current
-    if (commitInline) {
-      const committed = await commitInline()
-      if (!committed) throw new Error('Failed to apply inline slide edit before printing')
+    const commitNotes = notesCommitRef.current
+    const [inlineCommitted, notesCommitted] = await Promise.all([
+      commitInline ? commitInline() : Promise.resolve(true),
+      commitNotes ? commitNotes() : Promise.resolve(true),
+    ])
+    if (!inlineCommitted) {
+      throw new Error('Failed to apply inline slide edit before printing')
     }
-    if (activeFileRef.current !== file) throw new Error('Presentation changed while waiting to print')
+    if (!notesCommitted) {
+      throw new Error('Failed to apply speaker notes edit before printing')
+    }
+    if (activeFileRef.current !== file) {
+      throw new Error('Presentation changed while waiting to print')
+    }
     const targetRevision = contentRevisionRef.current
     if (activeFileRef.current === file && readyViewerRef.current && loadedRevisionRef.current >= targetRevision && !loadErrorRef.current) {
       return
@@ -538,6 +548,7 @@ export function PresentationViewer({
 
   useEffect(() => {
     inlineCommitRef.current = inline.commit
+    notesCommitRef.current = notes.commit
     beforeSaveRef.current = async () => {
       const [inlineCommitted, notesCommitted] = await Promise.all([
         inline.commit(),
@@ -548,6 +559,7 @@ export function PresentationViewer({
     }
     return () => {
       inlineCommitRef.current = null
+      notesCommitRef.current = null
       beforeSaveRef.current = null
     }
   }, [inline.commit, notes.commit])

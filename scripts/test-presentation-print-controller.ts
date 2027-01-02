@@ -828,6 +828,234 @@ async function main() {
     )
   }
 
+  // 10. Preloaded notes fallback: null / rejection / partial Map, single & multi-batch, and cancellation safety.
+  {
+    // 10a. Single-batch: preloadAllNotes returns null -> getSlideNotes fills all non-sync-cached slides.
+    {
+      const { viewer } = createFakeViewer({
+        slideCount: 3,
+        slideWidth: 1280,
+        slideHeight: 720,
+      })
+      const fallbackCalls: number[] = []
+      printCallCount = 0
+      rafQueue.length = 0
+
+      const controller = createPresentationPrintController({
+        getViewer: () => viewer,
+        getIncludeNotes: () => true,
+        getSlideNotesSync: (idx) => (idx === 0 ? 'Sync cached note 1' : undefined),
+        preloadAllNotes: async () => null,
+        getSlideNotes: async (idx) => {
+          fallbackCalls.push(idx)
+          return `Fallback note ${idx + 1}`
+        },
+      })
+
+      try {
+        controller.triggerPrint()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        rafQueue.shift()?.()
+        assert.equal(printCallCount, 1)
+        assert.deepEqual(fallbackCalls, [1, 2], 'preloadAllNotes returning null must call getSlideNotes for non-sync slides')
+
+        const bodies = (Array.from(
+          dom.window.document.querySelectorAll('.presentation-print-notes-body'),
+        ) as HTMLElement[]).map((el) => el.textContent)
+        assert.deepEqual(
+          bodies,
+          ['Sync cached note 1', 'Fallback note 2', 'Fallback note 3'],
+          'all slide notes bodies must be populated when preloadAllNotes returns null',
+        )
+      } finally {
+        controller.dispose()
+      }
+    }
+
+    // 10b. Single-batch: preloadAllNotes throws -> getSlideNotes fills all missing slides.
+    {
+      const { viewer } = createFakeViewer({
+        slideCount: 3,
+        slideWidth: 1280,
+        slideHeight: 720,
+      })
+      const fallbackCalls: number[] = []
+      printCallCount = 0
+      rafQueue.length = 0
+
+      const controller = createPresentationPrintController({
+        getViewer: () => viewer,
+        getIncludeNotes: () => true,
+        preloadAllNotes: async () => {
+          throw new Error('ZIP preload failed')
+        },
+        getSlideNotes: async (idx) => {
+          fallbackCalls.push(idx)
+          return `Recovered note ${idx + 1}`
+        },
+      })
+
+      try {
+        controller.triggerPrint()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        rafQueue.shift()?.()
+        assert.equal(printCallCount, 1)
+        assert.deepEqual(fallbackCalls, [0, 1, 2], 'preloadAllNotes rejection must trigger getSlideNotes for all slides')
+
+        const bodies = (Array.from(
+          dom.window.document.querySelectorAll('.presentation-print-notes-body'),
+        ) as HTMLElement[]).map((el) => el.textContent)
+        assert.deepEqual(bodies, ['Recovered note 1', 'Recovered note 2', 'Recovered note 3'])
+      } finally {
+        controller.dispose()
+      }
+    }
+
+    // 10c. Single-batch: preloadAllNotes returns partial Map -> getSlideNotes only fills missing slides.
+    {
+      const { viewer } = createFakeViewer({
+        slideCount: 3,
+        slideWidth: 1280,
+        slideHeight: 720,
+      })
+      const fallbackCalls: number[] = []
+      printCallCount = 0
+      rafQueue.length = 0
+
+      const controller = createPresentationPrintController({
+        getViewer: () => viewer,
+        getIncludeNotes: () => true,
+        preloadAllNotes: async () => new Map([[0, 'Preloaded note 1']]),
+        getSlideNotes: async (idx) => {
+          fallbackCalls.push(idx)
+          return `Partial fallback ${idx + 1}`
+        },
+      })
+
+      try {
+        controller.triggerPrint()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+        rafQueue.shift()?.()
+        assert.equal(printCallCount, 1)
+        assert.deepEqual(fallbackCalls, [1, 2], 'partial preload Map must only invoke getSlideNotes for missing slides')
+
+        const bodies = (Array.from(
+          dom.window.document.querySelectorAll('.presentation-print-notes-body'),
+        ) as HTMLElement[]).map((el) => el.textContent)
+        assert.deepEqual(bodies, ['Preloaded note 1', 'Partial fallback 2', 'Partial fallback 3'])
+      } finally {
+        controller.dispose()
+      }
+    }
+
+    // 10d. Multi-batch (slideCount > batchSize): partial Map triggers fallback across batches.
+    {
+      const { viewer } = createFakeViewer({
+        slideCount: 5,
+        slideWidth: 1280,
+        slideHeight: 720,
+      })
+      const fallbackCalls: number[] = []
+      printCallCount = 0
+      rafQueue.length = 0
+
+      const controller = createPresentationPrintController({
+        getViewer: () => viewer,
+        batchSize: 2,
+        getIncludeNotes: () => true,
+        preloadAllNotes: async () => new Map([
+          [0, 'Preloaded 1'],
+          [3, 'Preloaded 4'],
+        ]),
+        getSlideNotes: async (idx) => {
+          fallbackCalls.push(idx)
+          return `Multi-batch fallback ${idx + 1}`
+        },
+      })
+
+      try {
+        controller.triggerPrint()
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        rafQueue.shift()?.()
+        assert.equal(printCallCount, 1)
+        assert.deepEqual(fallbackCalls, [1, 2, 4], 'multi-batch partial preload must fallback only for missing slides')
+
+        const bodies = (Array.from(
+          dom.window.document.querySelectorAll('.presentation-print-notes-body'),
+        ) as HTMLElement[]).map((el) => el.textContent)
+        assert.deepEqual(bodies, [
+          'Preloaded 1',
+          'Multi-batch fallback 2',
+          'Multi-batch fallback 3',
+          'Preloaded 4',
+          'Multi-batch fallback 5',
+        ])
+      } finally {
+        controller.dispose()
+      }
+    }
+
+    // 10e. Race cancellation safety: restoreAfterPrint() and dispose() during in-flight fallback do not write stale DOM.
+    {
+      const { viewer } = createFakeViewer({
+        slideCount: 4,
+        slideWidth: 1280,
+        slideHeight: 720,
+      })
+      const slide0Deferred = createDeferred()
+      const slide1Deferred = createDeferred()
+      const fallbackCalls: number[] = []
+      printCallCount = 0
+      rafQueue.length = 0
+
+      const controller = createPresentationPrintController({
+        getViewer: () => viewer,
+        batchSize: 2,
+        getIncludeNotes: () => true,
+        preloadAllNotes: async () => null,
+        getSlideNotes: async (idx) => {
+          fallbackCalls.push(idx)
+          if (idx === 0) {
+            await slide0Deferred.promise
+          } else if (idx === 1) {
+            await slide1Deferred.promise
+          }
+          return `Late note ${idx + 1}`
+        },
+      })
+
+      try {
+        controller.triggerPrint()
+        await new Promise((resolve) => setTimeout(resolve, 30))
+        const mountedRoot = dom.window.document.querySelector('.presentation-print-root')
+        assert.ok(mountedRoot, 'multi-batch print root must mount before cancellation')
+        const detachedBodies = Array.from(
+          mountedRoot.querySelectorAll('.presentation-print-notes-body'),
+        ) as HTMLElement[]
+
+        // Cancel via restoreAfterPrint before fallback promises settle.
+        controller.restoreAfterPrint()
+        slide0Deferred.resolve()
+        slide1Deferred.resolve()
+        await new Promise((resolve) => setTimeout(resolve, 20))
+
+        assert.equal(dom.window.document.querySelector('.presentation-print-root'), null)
+        assert.deepEqual(
+          fallbackCalls,
+          [0, 1],
+          'cancelled run must not start subsequent fallback chunks after restoreAfterPrint',
+        )
+        assert.deepEqual(
+          detachedBodies.map((el) => el.textContent),
+          ['', '', '', ''],
+          'cancelled fallback must not mutate detached notes DOM elements',
+        )
+      } finally {
+        controller.dispose()
+      }
+    }
+  }
+
   dom.window.close()
   console.log('presentation print controller lifecycle: ok')
 }
