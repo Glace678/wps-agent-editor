@@ -90,6 +90,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-array-match.mjs',
   'test-excel-autofilter-dollar-replacers.ts',
   'test-excel-autofilter-roundtrip.ts',
+  'test-excel-canvas-offset-parent-cache.ts',
   'test-excel-canvas-transform-cache.ts',
   'test-excel-cut-paste-and-formula-shift.mjs',
   'test-excel-dark-color-preservation.mjs',

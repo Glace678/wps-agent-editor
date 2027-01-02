@@ -934,6 +934,7 @@ function withOpaqueWorksheetDraw(
 interface CachedCanvasContainerOrigin {
   dpr: number
   epoch: number
+  isOffsetParent: boolean
   left: string
   top: string
   overlay: HTMLElement | null
@@ -1028,11 +1029,13 @@ export function registerExcelRenderingShell(
       for (const node of trackedNodes) {
         containerResizeObserver?.unobserve(node)
         observedContainers.delete(node)
+        containerOriginCache.delete(node)
       }
       observedContainersByShell.delete(shell)
     } else if (observedContainers.has(shell)) {
       containerResizeObserver?.unobserve(shell)
       observedContainers.delete(shell)
+      containerOriginCache.delete(shell)
     }
 
     activeRenderingShells.delete(shell)
@@ -1043,6 +1046,7 @@ export function registerExcelRenderingShell(
         for (const node of nodes) {
           containerResizeObserver?.unobserve(node)
           observedContainers.delete(node)
+          containerOriginCache.delete(node)
         }
         observedContainersByShell.delete(trackedShell)
       }
@@ -1072,9 +1076,10 @@ function snapCanvasCssSizeToBacking(canvas: HTMLCanvasElement, sheetDpr?: number
   // Snap canvas screen origin to exact integer device pixels so fractional DPR
   // (125% / 150%) never forces compositor bilinear resampling over ClearType glyphs.
   const container = canvas.parentElement
-  if (container && canvas.offsetParent === container) {
+  let cached: CachedCanvasContainerOrigin | undefined
+  if (container) {
     ensureContainerOriginInvalidation(container)
-    let cached = containerOriginCache.get(container)
+    cached = containerOriginCache.get(container)
     if (
       !cached
       || cached.dirty
@@ -1082,29 +1087,67 @@ function snapCanvasCssSizeToBacking(canvas: HTMLCanvasElement, sheetDpr?: number
       || cached.epoch !== containerViewportEpoch
       || (cached.overlay && !cached.overlay.isConnected)
     ) {
-      const rect = container.getBoundingClientRect()
-      const originX = rect.left + container.clientLeft
-      const originY = rect.top + container.clientTop
-      const dx = (Math.round(originX * dpr) - originX * dpr) / dpr
-      const dy = (Math.round(originY * dpr) - originY * dpr) / dpr
-      const left = Math.abs(dx) < 0.0005 ? '0px' : `${Math.round(dx * 10000) / 10000}px`
-      const top = Math.abs(dy) < 0.0005 ? '0px' : `${Math.round(dy * 10000) / 10000}px`
-      const overlay = container.querySelector<HTMLElement>(':scope > .fortune-sheet-overlay')
-      cached = { dpr, epoch: containerViewportEpoch, left, top, overlay, dirty: false }
+      const isOffsetParent = canvas.offsetParent === container
+      if (isOffsetParent) {
+        const rect = container.getBoundingClientRect()
+        const originX = rect.left + container.clientLeft
+        const originY = rect.top + container.clientTop
+        const dx = (Math.round(originX * dpr) - originX * dpr) / dpr
+        const dy = (Math.round(originY * dpr) - originY * dpr) / dpr
+        const left = Math.abs(dx) < 0.0005 ? '0px' : `${Math.round(dx * 10000) / 10000}px`
+        const top = Math.abs(dy) < 0.0005 ? '0px' : `${Math.round(dy * 10000) / 10000}px`
+        const overlay = container.querySelector<HTMLElement>(':scope > .fortune-sheet-overlay')
+        cached = {
+          dpr,
+          epoch: containerViewportEpoch,
+          isOffsetParent: true,
+          left,
+          top,
+          overlay,
+          dirty: false,
+        }
+      } else {
+        cached = {
+          dpr,
+          epoch: containerViewportEpoch,
+          isOffsetParent: false,
+          left: '0px',
+          top: '0px',
+          overlay: null,
+          dirty: false,
+        }
+      }
       containerOriginCache.set(container, cached)
     }
-    if (canvas.style.left !== cached.left) canvas.style.left = cached.left
-    if (canvas.style.top !== cached.top) canvas.style.top = cached.top
+  }
+
+  if (cached?.isOffsetParent) {
+    if (canvas.style.left !== cached.left) {
+      canvas.style.left = cached.left
+    }
+    if (canvas.style.top !== cached.top) {
+      canvas.style.top = cached.top
+    }
     if (cached.overlay) {
-      if (cached.overlay.style.left !== cached.left) cached.overlay.style.left = cached.left
-      if (cached.overlay.style.top !== cached.top) cached.overlay.style.top = cached.top
+      if (cached.overlay.style.left !== cached.left) {
+        cached.overlay.style.left = cached.left
+      }
+      if (cached.overlay.style.top !== cached.top) {
+        cached.overlay.style.top = cached.top
+      }
     }
   } else {
     if (canvas.style.left && !Number.isNaN(Number.parseFloat(canvas.style.left))) {
-      canvas.style.left = `${Math.round(Number.parseFloat(canvas.style.left))}px`
+      const roundedLeft = `${Math.round(Number.parseFloat(canvas.style.left))}px`
+      if (canvas.style.left !== roundedLeft) {
+        canvas.style.left = roundedLeft
+      }
     }
     if (canvas.style.top && !Number.isNaN(Number.parseFloat(canvas.style.top))) {
-      canvas.style.top = `${Math.round(Number.parseFloat(canvas.style.top))}px`
+      const roundedTop = `${Math.round(Number.parseFloat(canvas.style.top))}px`
+      if (canvas.style.top !== roundedTop) {
+        canvas.style.top = roundedTop
+      }
     }
   }
   if (canvas.style.imageRendering !== 'auto') {
