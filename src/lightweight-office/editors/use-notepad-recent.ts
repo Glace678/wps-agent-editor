@@ -1,9 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { desktopApi } from '@/platform'
-import { releaseDocumentGrant } from '@/platform/grants'
-import { isSamePath } from '@/lib/path'
-import { useEditorStore } from '@/stores/editor.store'
-import { useFileSessionStore } from '@/stores/file-session.store'
+import { releaseUnusedDocumentGrant } from '../utils/save-as-guard'
 
 type RecentFile = { path: string; name: string }
 
@@ -37,12 +34,7 @@ export function useNotepadRecent(filePath: string, enabled: boolean) {
     const request = ++revision.current
     // Opening after a durable save still updates the backend's record as before.
     void desktopApi.files.open(path).then(opened => {
-      const activeFile = useEditorStore.getState().currentFile
-      const openFiles = useFileSessionStore.getState().openFiles
-      const stillOpen = (mountedRef.current && isSamePath(filePathRef.current, path))
-        || Boolean(activeFile && isSamePath(activeFile, path))
-        || openFiles.some((open) => isSamePath(open, path))
-      if (!stillOpen) releaseDocumentGrant(path)
+      releaseUnusedDocumentGrant(path, mountedRef.current ? filePathRef.current : null)
       if (current.current && revision.current === request) setRecentFiles(opened.recent)
     }, cause => {
       if (current.current && revision.current === request) console.warn('[TextEditor] recent-file update failed:', cause)

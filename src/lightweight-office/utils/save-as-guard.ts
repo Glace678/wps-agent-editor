@@ -2,7 +2,9 @@ import { isSamePath } from '@/lib/path'
 import { t } from '@/lib/i18n/translate'
 import { desktopApi } from '@/platform'
 import { alertDialog } from '@/platform/dialogs'
+import { releaseDocumentGrant } from '@/platform/grants'
 import { hasUnreportedDraft, useEditorStore } from '@/stores/editor.store'
+import { useFileSessionStore } from '@/stores/file-session.store'
 import { getDocKind } from './file-io'
 
 export type SaveAsGuardErrorKey = 'appShell.saveAsDirtyTabBlocked'
@@ -37,6 +39,46 @@ export function registerOpenTabsProvider(provider: OpenTabsProvider): () => void
   return () => {
     openTabsProviders.delete(provider)
   }
+}
+
+/**
+ * Return whether `targetPath` is currently open in any tab of the current window
+ * (including the active component path, editor store's active file, registered
+ * tab providers, and the file session's open file list).
+ */
+export function isPathOpenInTabs(
+  targetPath: string,
+  activeComponentPath?: string | null,
+): boolean {
+  if (!targetPath) return false
+  if (activeComponentPath && isSamePath(activeComponentPath, targetPath)) {
+    return true
+  }
+  const currentFile = useEditorStore.getState().currentFile
+  if (currentFile && isSamePath(currentFile, targetPath)) {
+    return true
+  }
+  for (const provider of openTabsProviders) {
+    if (provider().some((tab) => isSamePath(tab.path, targetPath))) {
+      return true
+    }
+  }
+  return useFileSessionStore.getState().openFiles.some((open) => isSamePath(open, targetPath))
+}
+
+/**
+ * Release a temporary document grant for `targetPath` only if no open tab in
+ * the current window is still referencing that path.
+ */
+export function releaseUnusedDocumentGrant(
+  targetPath: string,
+  activeComponentPath?: string | null,
+): boolean {
+  if (!targetPath || isPathOpenInTabs(targetPath, activeComponentPath)) {
+    return false
+  }
+  releaseDocumentGrant(targetPath)
+  return true
 }
 
 /**
