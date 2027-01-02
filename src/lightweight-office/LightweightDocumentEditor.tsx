@@ -642,7 +642,7 @@ export function LightweightDocumentEditor() {
     async (signal: AbortSignal): Promise<boolean> => {
       // Do not clear an unsaved draft in a window that ultimately stays open
       // (this or another window may cancel a multi-window quit).
-      if (savePromptTab || navigationPrompt) return false
+      if (savePromptTab || navigationPrompt || conflictPrompt || conflictResolveRef.current) return false
       const discarded = new Map<string, number>()
       guardDiscardedRef.current = discarded
       try {
@@ -662,7 +662,7 @@ export function LightweightDocumentEditor() {
         if (guardDiscardedRef.current === discarded) guardDiscardedRef.current = new Map()
       }
     },
-    [navigationPrompt, promptDirtyTab, savePromptTab, syncActiveDirty],
+    [conflictPrompt, navigationPrompt, promptDirtyTab, savePromptTab, syncActiveDirty],
   )
 
   useEffect(
@@ -780,7 +780,6 @@ export function LightweightDocumentEditor() {
     if (!sourceTab) return
     const sourcePath = sourceTab.path
     invalidatePreparedFileCache(sourcePath)
-    setExternalChangeNotices((prev) => clearExternalChangeNotice(prev, resolvedTabId))
     if (savedPath && !sameDocumentPath(savedPath, sourcePath)) {
       invalidatePreparedFileCache(savedPath)
       const transition = applySaveAsTabTransition({
@@ -791,10 +790,17 @@ export function LightweightDocumentEditor() {
         draftRevisions: draftRevisions.current,
         guardDiscarded: guardDiscardedRef.current,
       })
+      const mergedTargetTabId = transition.mergedTargetTabId
+      setExternalChangeNotices((prev) => {
+        const withoutSource = clearExternalChangeNotice(prev, resolvedTabId)
+        return mergedTargetTabId
+          ? clearExternalChangeNotice(withoutSource, mergedTargetTabId)
+          : withoutSource
+      })
       tabsRef.current = transition.tabs
       setTabs(transition.tabs)
-      if (transition.mergedTargetTabId) {
-        activateTab(transition.mergedTargetTabId)
+      if (mergedTargetTabId) {
+        activateTab(mergedTargetTabId)
       }
       if (transition.shouldResetEditor) {
         setEditorReset((reset) => reset + 1)
@@ -806,12 +812,13 @@ export function LightweightDocumentEditor() {
 
       if (
         activeTabIdRef.current === resolvedTabId
-        || (transition.mergedTargetTabId !== null && activeTabIdRef.current === transition.mergedTargetTabId)
+        || (mergedTargetTabId !== null && activeTabIdRef.current === mergedTargetTabId)
       ) {
         setIsDirty(false)
       }
       return
     }
+    setExternalChangeNotices((prev) => clearExternalChangeNotice(prev, resolvedTabId))
     updateDirty(false)
   }, [activateTab, resolvedTabId, setIsDirty, updateDirty])
 
@@ -832,7 +839,13 @@ export function LightweightDocumentEditor() {
         if (disposed || token !== pendingRequest || !latestPath || !sameDocumentPath(latestPath, path)) return
         const current = tabsRef.current.find((tab) => tab.id === active.id)
         if (!current?.dirty) open()
-        else if (!savePromptTab && !guardResolveRef.current && !navigationPromptRef.current) {
+        else if (
+          !savePromptTab
+          && !guardResolveRef.current
+          && !navigationPromptRef.current
+          && !conflictResolveRef.current
+          && !conflictPrompt
+        ) {
           const prompt = { tab: current, open }
           navigationPromptRef.current = prompt
           setNavigationPrompt(prompt)
@@ -844,7 +857,7 @@ export function LightweightDocumentEditor() {
       disposed = true
       unregister()
     }
-  }, [savePromptTab, syncActiveDirty])
+  }, [conflictPrompt, savePromptTab, syncActiveDirty])
 
   const saveBeforeNavigate = useCallback(async () => {
     if (!navigationPrompt) return
