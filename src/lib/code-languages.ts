@@ -121,13 +121,16 @@ function fileNameOf(filePath: string): string {
 export function getCodeLanguage(filePath: string): CodeLanguageDefinition | null {
   const name = fileNameOf(filePath)
   if (!name) return null
-  if (CODE_LANGUAGE_BY_FILENAME[name]) return CODE_LANGUAGE_BY_FILENAME[name]
+  if (Object.hasOwn(CODE_LANGUAGE_BY_FILENAME, name)) {
+    return CODE_LANGUAGE_BY_FILENAME[name]
+  }
   if (name === '.env' || name.startsWith('.env.')) {
     return { language: 'ini', label: 'Environment' }
   }
   const dot = name.lastIndexOf('.')
   if (dot < 0 || dot === name.length - 1) return null
-  return CODE_LANGUAGE_BY_EXTENSION[name.slice(dot + 1)] ?? null
+  const ext = name.slice(dot + 1)
+  return Object.hasOwn(CODE_LANGUAGE_BY_EXTENSION, ext) ? CODE_LANGUAGE_BY_EXTENSION[ext] : null
 }
 
 export function isCodeFile(filePath: string): boolean {
