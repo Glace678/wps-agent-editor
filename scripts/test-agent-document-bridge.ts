@@ -9,6 +9,7 @@ import {
   type PdfReplaceTextOptions,
 } from '../src/lightweight-office/agent/document-bridge'
 import {
+  captureExcelCommandRollbackEntries,
   classifyExcelWriteValue,
   clearExcelWorkbookIndexCache,
   EXCEL_SLICE_SAFE_BYTES,
@@ -9490,6 +9491,149 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyExcelRollbackLocalOverlayAndErrorNull(): Promise<void> {
+  const createFormulaWorkbook = () => {
+    const sheetData: any[][] = [
+      [{ f: '=SUM(C1:C5)', v: 15, m: '15' }, { v: 'ORIG_B1', m: 'ORIG_B1' }],
+    ]
+    const sheets = [
+      { id: 's1', name: 'Sheet1', status: 1, data: sheetData },
+    ]
+    const workbook = {
+      getAllSheets: () => sheets,
+      getSheet: () => sheets[0],
+      getCellValue: (r: number, c: number, opts?: { id?: string; type?: string }) => {
+        const cell = sheetData[r]?.[c]
+        if (!cell) return null
+        if (opts?.type === 'f') return cell.f ?? null
+        if (opts?.type === 'm') return cell.m ?? cell.v ?? null
+        return cell.v ?? null
+      },
+      setCellValue: (r: number, c: number, v: unknown) => {
+        while (sheetData.length <= r) sheetData.push([])
+        if (v === null) sheetData[r][c] = null
+        else if (typeof v === 'object') sheetData[r][c] = structuredClone(v)
+        else if (typeof v === 'string' && v.startsWith('=')) sheetData[r][c] = { f: v, v: 15, m: '15' }
+        else sheetData[r][c] = { v, m: String(v) }
+      },
+      clearCell: (r: number, c: number) => {
+        if (sheetData[r]) sheetData[r][c] = null
+      },
+      calculateFormula: () => {},
+    }
+    return { sheetData, workbook }
+  }
+
+  // 1. Direct captureExcelCommandRollbackEntries: localOverlay tracks same-cell formula overwrite
+  //    and deduplicates repeated writes (3x to A1 + 1x to B1), preserving pre-command snapshots.
+  {
+    const { workbook } = createFormulaWorkbook()
+    const entries = captureExcelCommandRollbackEntries(workbook as never, {
+      action: 'setCells',
+      cells: [
+        { ref: 'A1', value: 10, allowOverwriteFormula: true },
+        { ref: 'A1', value: 99 },
+        { ref: 'A1', value: 123 },
+        { ref: 'B1', value: 'CORRUPTED_B1' },
+      ],
+    })
+    assert.ok(Array.isArray(entries), 'chained same-cell overwrite must capture rollback entries instead of null')
+    assert.equal(entries.length, 2, 'repeated writes to A1 must be deduplicated to a single pre-command entry')
+    assert.equal(entries[0].row, 0)
+    assert.equal(entries[0].col, 0)
+    assert.deepEqual(entries[0].previousValue, { kind: 'scalar', value: '=SUM(C1:C5)' })
+    assert.equal(entries[1].row, 0)
+    assert.equal(entries[1].col, 1)
+    assert.deepEqual(entries[1].previousValue, { kind: 'scalar', value: 'ORIG_B1' })
+  }
+
+  // 2. Empty setCells returns [] (not null), while resolution errors return null (not []).
+  {
+    const { workbook } = createFormulaWorkbook()
+    const emptyEntries = captureExcelCommandRollbackEntries(workbook as never, {
+      action: 'setCells',
+      cells: [],
+    })
+    assert.deepEqual(emptyEntries, [], 'legitimately empty setCells must still return []')
+
+    const blockedSetCells = captureExcelCommandRollbackEntries(workbook as never, {
+      action: 'setCells',
+      cells: [
+        { ref: 'A1', value: 99 },
+      ],
+    })
+    assert.equal(blockedSetCells, null, 'setCells resolution failure must return null, not []')
+
+    const blockedSetCellValue = captureExcelCommandRollbackEntries(workbook as never, {
+      action: 'setCellValue',
+      ref: 'A1',
+      value: 99,
+    })
+    assert.equal(blockedSetCellValue, null, 'setCellValue resolution failure must return null, not []')
+  }
+
+  // 3. End-to-end batchEdits cancellation after same-step formula overwrite + same-cell rewrite
+  //    must restore live workbook A1 (=SUM(C1:C5)) and B1 (ORIG_B1) without false rollback.
+  {
+    const { sheetData, workbook } = createFormulaWorkbook()
+    const runId = 'excel-overlay-rollback-cancel-run'
+    let cancelledOnce = false
+    const origSetCellValue = workbook.setCellValue
+    workbook.setCellValue = (r: number, c: number, v: unknown) => {
+      origSetCellValue(r, c, v)
+      if (!cancelledOnce && r === 0 && c === 1 && v === 'CORRUPTED_B1') {
+        cancelledOnce = true
+        documentBridge.cancelRun(runId)
+      }
+    }
+
+    documentBridge.setExcel(workbook as never, 'excel-overlay-rollback.xlsx')
+    documentBridge.beginRun(runId, 'excel-overlay-rollback.xlsx')
+    try {
+      const res = await documentBridge.execute({
+        action: 'batchEdits',
+        runId,
+        edits: [
+          {
+            tool: 'set_cells',
+            args: {
+              cells: [
+                { ref: 'A1', value: 10, allowOverwriteFormula: true },
+                { ref: 'A1', value: 99 },
+                { ref: 'B1', value: 'CORRUPTED_B1' },
+              ],
+            },
+          },
+          {
+            tool: 'set_cell_value',
+            args: { ref: 'B1', value: 'SHOULD_NOT_RUN' },
+          },
+        ],
+      }) as {
+        success: boolean
+        cancelled?: boolean
+        changed?: boolean
+        rolledBack?: boolean
+        appliedCount?: number
+        failedIndex?: number
+      }
+
+      assert.equal(cancelledOnce, true)
+      assert.equal(res.success, false)
+      assert.equal(res.cancelled, true)
+      assert.equal(res.changed, false)
+      assert.equal(res.rolledBack, true)
+      assert.equal(res.appliedCount, 0)
+      assert.equal(res.failedIndex, 0)
+      assert.equal(sheetData[0][0]?.f, '=SUM(C1:C5)', 'A1 original formula must be restored on batch cancel')
+      assert.equal(sheetData[0][1]?.v, 'ORIG_B1', 'B1 original value must be restored on batch cancel')
+    } finally {
+      documentBridge.endRun(runId)
+      documentBridge.clear()
+    }
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9670,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyExcelRollbackLocalOverlayAndErrorNull()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
