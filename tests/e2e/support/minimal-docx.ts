@@ -1530,3 +1530,177 @@ export async function createCjkCircledNumberingDocx(
 
   return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
 }
+
+export async function createFootnotePositionDocx(
+  position: 'beneathText' | 'pageBottom',
+): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+      <Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>
+      <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+      <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>
+      <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('settings.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:footnotePr>
+        <w:pos w:val="${position}"/>
+        <w:footnote w:id="-1"/>
+        <w:footnote w:id="0"/>
+      </w:footnotePr>
+    </w:settings>`)
+  zip.folder('word')?.file('footnotes.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:footnote w:type="separator" w:id="-1">
+        <w:p><w:r><w:separator/></w:r></w:p>
+      </w:footnote>
+      <w:footnote w:type="continuationSeparator" w:id="0">
+        <w:p><w:r><w:continuationSeparator/></w:r></w:p>
+      </w:footnote>
+      <w:footnote w:id="1">
+        <w:p>
+          <w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r>
+          <w:r><w:t xml:space="preserve"> FN-POS-BODY-${position}: Short page footnote positioned with ${position}.</w:t></w:r>
+        </w:p>
+      </w:footnote>
+    </w:footnotes>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p>
+          <w:r><w:t>BODY-LAST-LINE-${position}: Short page body paragraph with footnote</w:t></w:r>
+          <w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="1"/></w:r>
+          <w:r><w:t>.</w:t></w:r>
+        </w:p>
+        <w:sectPr>
+          <w:pgSz w:w="11906" w:h="16838"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+      <w:style w:type="character" w:styleId="FootnoteReference">
+        <w:name w:val="footnote reference"/>
+        <w:rPr><w:vertAlign w:val="superscript"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
+export async function createSectionFootnotePositionDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+      <Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>
+      <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+      <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>
+      <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('settings.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:footnotePr>
+        <w:pos w:val="pageBottom"/>
+        <w:footnote w:id="-1"/>
+        <w:footnote w:id="0"/>
+      </w:footnotePr>
+    </w:settings>`)
+  zip.folder('word')?.file('footnotes.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:footnote w:type="separator" w:id="-1">
+        <w:p><w:r><w:separator/></w:r></w:p>
+      </w:footnote>
+      <w:footnote w:type="continuationSeparator" w:id="0">
+        <w:p><w:r><w:continuationSeparator/></w:r></w:p>
+      </w:footnote>
+      <w:footnote w:id="1">
+        <w:p>
+          <w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r>
+          <w:r><w:t xml:space="preserve"> SECT1-FN-BENEATH-TEXT</w:t></w:r>
+        </w:p>
+      </w:footnote>
+      <w:footnote w:id="2">
+        <w:p>
+          <w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r>
+          <w:r><w:t xml:space="preserve"> SECT2-FN-PAGE-BOTTOM</w:t></w:r>
+        </w:p>
+      </w:footnote>
+    </w:footnotes>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p>
+          <w:r><w:t>SECT1-BODY-LINE: Section 1 overrides doc pageBottom with beneathText</w:t></w:r>
+          <w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="1"/></w:r>
+          <w:r><w:t>.</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:pPr>
+            <w:sectPr>
+              <w:type w:val="nextPage"/>
+              <w:footnotePr>
+                <w:pos w:val="beneathText"/>
+              </w:footnotePr>
+              <w:pgSz w:w="11906" w:h="16838"/>
+              <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+            </w:sectPr>
+          </w:pPr>
+        </w:p>
+        <w:p>
+          <w:r><w:t>SECT2-BODY-LINE: Section 2 inherits doc-level pageBottom</w:t></w:r>
+          <w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="2"/></w:r>
+          <w:r><w:t>.</w:t></w:r>
+        </w:p>
+        <w:sectPr>
+          <w:type w:val="nextPage"/>
+          <w:pgSz w:w="11906" w:h="16838"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+      <w:style w:type="character" w:styleId="FootnoteReference">
+        <w:name w:val="footnote reference"/>
+        <w:rPr><w:vertAlign w:val="superscript"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}

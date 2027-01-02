@@ -2,9 +2,11 @@ import path from 'node:path'
 import { expect, test, type Page } from './support/browser-acceptance'
 import {
   createEachPageFootnoteSectEndEndnoteDocx,
+  createFootnotePositionDocx,
   createMixedSectionFootnoteDocx,
   createMultiDigitEachPageFootnoteDocx,
   createOverflowFootnoteDocx,
+  createSectionFootnotePositionDocx,
 } from './support/minimal-docx'
 import { e2eTestTimeout } from './support/timeouts'
 
@@ -372,4 +374,155 @@ test('continuous footnotes and docEnd endnotes preserve baseline numbering and d
   expect(report[1].hasEn1Body).toBe(false)
   expect(report[2].hasEn1Body).toBe(true)
   expect(report[2].hasEn2Body).toBe(true)
+})
+
+test('short-page beneathText footnote renders tightly beneath body text in edit and print views while pageBottom stays at page bottom', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+
+  const measureShortPage = async (position: 'beneathText' | 'pageBottom') => {
+    const docxBytes = await createFootnotePositionDocx(position)
+    await installWordDesktopMock(page, docxBytes, `/mock/footnote-pos-${position}.docx`)
+    await page.setViewportSize({ width: 1366, height: 1200 })
+    await page.goto('/')
+    await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+    await page.waitForFunction(
+      (needle) => {
+        const firstPage = document.querySelector('.superdoc-page')
+        return Boolean(firstPage && (firstPage.textContent ?? '').includes(needle))
+      },
+      `FN-POS-BODY-${position}`,
+      { timeout: 30_000 },
+    )
+    await page.waitForTimeout(350)
+
+    const collectMetrics = async () => page.evaluate((pos: string) => {
+      const firstPage = document.querySelector<HTMLElement>('.superdoc-page')
+      if (!firstPage) return null
+      const pageRect = firstPage.getBoundingClientRect()
+      const lines = Array.from(firstPage.querySelectorAll<HTMLElement>('.superdoc-line'))
+      const bodyLine = lines.find((el) => (el.textContent ?? '').includes(`BODY-LAST-LINE-${pos}`))
+      const fnLine = lines.find((el) => (el.textContent ?? '').includes(`FN-POS-BODY-${pos}`))
+      if (!bodyLine || !fnLine) return null
+      const bodyRect = bodyLine.getBoundingClientRect()
+      const fnRect = fnLine.getBoundingClientRect()
+      return {
+        pageHeight: Math.round(pageRect.height * 10) / 10,
+        bodyBottomRelY: Math.round((bodyRect.bottom - pageRect.top) * 10) / 10,
+        fnTopRelY: Math.round((fnRect.top - pageRect.top) * 10) / 10,
+        fnBottomRelY: Math.round((fnRect.bottom - pageRect.top) * 10) / 10,
+        gapPx: Math.round((fnRect.top - bodyRect.bottom) * 10) / 10,
+      }
+    }, position)
+
+    const editMetrics = await collectMetrics()
+    if (process.env.WAE_FOOTNOTE_SCREENSHOT_DIR) {
+      await page.locator('.superdoc-page').first().screenshot({
+        path: path.join(process.env.WAE_FOOTNOTE_SCREENSHOT_DIR, `footnote-pos-${position}.png`),
+      })
+    }
+
+    let printMetrics: Awaited<ReturnType<typeof collectMetrics>> = null
+    if (position === 'beneathText') {
+      await page.emulateMedia({ media: 'print' })
+      await page.evaluate(() => window.dispatchEvent(new Event('beforeprint')))
+      await page.waitForTimeout(300)
+      printMetrics = await collectMetrics()
+      await page.evaluate(() => window.dispatchEvent(new Event('afterprint')))
+      await page.emulateMedia({ media: 'screen' })
+    }
+
+    return { editMetrics, printMetrics }
+  }
+
+  const beneath = await measureShortPage('beneathText')
+  const bottom = await measureShortPage('pageBottom')
+
+  expect(beneath.editMetrics).not.toBeNull()
+  expect(beneath.printMetrics).not.toBeNull()
+  expect(bottom.editMetrics).not.toBeNull()
+  if (!beneath.editMetrics || !beneath.printMetrics || !bottom.editMetrics) return
+
+  // beneathText must render directly below body text with no overlap and a tight gap.
+  expect(
+    beneath.editMetrics.fnTopRelY,
+    `beneathText footnote must not overlap body text: ${JSON.stringify(beneath.editMetrics)}`,
+  ).toBeGreaterThanOrEqual(beneath.editMetrics.bodyBottomRelY)
+  expect(
+    beneath.editMetrics.gapPx,
+    `beneathText footnote should sit tightly beneath body text (<60px): ${JSON.stringify(beneath.editMetrics)}`,
+  ).toBeLessThan(60)
+
+  // Print view must preserve beneathText vertical positioning consistently with edit view.
+  expect(beneath.printMetrics.fnTopRelY).toBeGreaterThanOrEqual(beneath.printMetrics.bodyBottomRelY)
+  expect(beneath.printMetrics.gapPx).toBeLessThan(60)
+  expect(Math.abs(beneath.printMetrics.fnTopRelY - beneath.editMetrics.fnTopRelY)).toBeLessThanOrEqual(2)
+
+  // pageBottom baseline must remain anchored near the bottom of the page.
+  expect(
+    bottom.editMetrics.fnTopRelY,
+    `pageBottom footnote should stay near page bottom: ${JSON.stringify(bottom.editMetrics)}`,
+  ).toBeGreaterThan(bottom.editMetrics.pageHeight * 0.75)
+  expect(bottom.editMetrics.fnTopRelY - beneath.editMetrics.fnTopRelY).toBeGreaterThan(500)
+})
+
+test('section-level w:sectPr/w:footnotePr/w:pos overrides document-level footnote position per section', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(60_000))
+  const docxBytes = await createSectionFootnotePositionDocx()
+  await installWordDesktopMock(page, docxBytes, '/mock/section-footnote-pos.docx')
+  await page.setViewportSize({ width: 1366, height: 1200 })
+  await page.goto('/')
+  await page.locator('.superdoc-page').first().waitFor({ timeout: 30_000 })
+  await page.waitForFunction(() => document.querySelectorAll('.superdoc-page').length >= 2, { timeout: 30_000 })
+
+  const readPageMetrics = async (pageIndex: number, bodyNeedle: string, fnNeedle: string) => {
+    await page.locator('.superdoc-page').nth(pageIndex).scrollIntoViewIfNeeded()
+    await page.waitForFunction(
+      ({ idx, needle }) => {
+        const el = document.querySelectorAll<HTMLElement>('.superdoc-page')[idx]
+        return Boolean(el && (el.textContent ?? '').includes(needle))
+      },
+      { idx: pageIndex, needle: fnNeedle },
+      { timeout: 30_000 },
+    )
+    await page.waitForTimeout(300)
+
+    if (process.env.WAE_FOOTNOTE_SCREENSHOT_DIR) {
+      await page.locator('.superdoc-page').nth(pageIndex).screenshot({
+        path: path.join(process.env.WAE_FOOTNOTE_SCREENSHOT_DIR, `footnote-section-override-page-${pageIndex + 1}.png`),
+      })
+    }
+
+    return page.evaluate(({ idx, bNeedle, fNeedle }) => {
+      const pageEl = document.querySelectorAll<HTMLElement>('.superdoc-page')[idx]
+      if (!pageEl) return null
+      const pageRect = pageEl.getBoundingClientRect()
+      const lines = Array.from(pageEl.querySelectorAll<HTMLElement>('.superdoc-line'))
+      const bodyLine = lines.find((el) => (el.textContent ?? '').includes(bNeedle))
+      const fnLine = lines.find((el) => (el.textContent ?? '').includes(fNeedle))
+      if (!bodyLine || !fnLine) return null
+      const bodyRect = bodyLine.getBoundingClientRect()
+      const fnRect = fnLine.getBoundingClientRect()
+      return {
+        pageHeight: Math.round(pageRect.height * 10) / 10,
+        bodyBottomRelY: Math.round((bodyRect.bottom - pageRect.top) * 10) / 10,
+        fnTopRelY: Math.round((fnRect.top - pageRect.top) * 10) / 10,
+        gapPx: Math.round((fnRect.top - bodyRect.bottom) * 10) / 10,
+      }
+    }, { idx: pageIndex, bNeedle: bodyNeedle, fNeedle: fnNeedle })
+  }
+
+  const sect1 = await readPageMetrics(0, 'SECT1-BODY-LINE', 'SECT1-FN-BENEATH-TEXT')
+  const sect2 = await readPageMetrics(1, 'SECT2-BODY-LINE', 'SECT2-FN-PAGE-BOTTOM')
+
+  expect(sect1).not.toBeNull()
+  expect(sect2).not.toBeNull()
+  if (!sect1 || !sect2) return
+
+  // Section 1 overrides doc-level pageBottom -> beneathText.
+  expect(sect1.fnTopRelY).toBeGreaterThanOrEqual(sect1.bodyBottomRelY)
+  expect(sect1.gapPx).toBeLessThan(60)
+
+  // Section 2 inherits doc-level pageBottom.
+  expect(sect2.fnTopRelY).toBeGreaterThan(sect2.pageHeight * 0.75)
+  expect(sect2.fnTopRelY - sect1.fnTopRelY).toBeGreaterThan(500)
 })
