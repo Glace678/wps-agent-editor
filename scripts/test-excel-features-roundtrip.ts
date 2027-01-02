@@ -4490,6 +4490,184 @@ async function assertWorkerUtf8TransferAndDeferredCacheRoundtrip(
   clearWorkbookSheetsCache()
 }
 
+async function assertCellIsQuotesFormulaAndBetweenLiveRoundtrip(): Promise<void> {
+  const wb = new ExcelJS.Workbook()
+  const ws = wb.addWorksheet('CellIsLive')
+  ws.getCell('A1').value = 'Pass'
+  ws.getCell('A2').value = 'Fail'
+  ws.getCell('A3').value = '"Pass"'
+  ws.getCell('B1').value = 5
+  ws.getCell('B2').value = 20
+  ws.getCell('B3').value = 50
+  ws.getCell('B4').value = 150
+  ws.getCell('C1').value = -150
+  ws.getCell('C2').value = -50
+  ws.getCell('C3').value = -5
+  ws.getCell('D1').value = 10
+  ws.getCell('D2').value = 50
+  ws.getCell('D3').value = 120
+  ws.getCell('E1').value = 'say "hi"'
+  ws.getCell('E2').value = 'other'
+  ws.getCell('F1').value = '=literal'
+  ws.getCell('F2').value = 'literal'
+  ws.getCell('G1').value = 10
+  ws.getCell('H1').value = 'OK'
+
+  ws.addConditionalFormatting({
+    ref: 'A1:A3',
+    rules: [{
+      type: 'cellIs',
+      operator: 'equal',
+      priority: 1,
+      formulae: ['"Pass"'],
+      style: {
+        font: { color: { argb: 'FF006100' } },
+        fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFC6EFCE' } },
+      },
+    }],
+  })
+
+  const zip = await JSZip.loadAsync((await wb.xlsx.writeBuffer()) as ArrayBuffer)
+  const sheetXml = await zip.file('xl/worksheets/sheet1.xml')!.async('string')
+  zip.file(
+    'xl/worksheets/sheet1.xml',
+    sheetXml.replace(
+      /<conditionalFormatting\b[^>]*>[\s\S]*?<\/conditionalFormatting>/,
+      '<conditionalFormatting sqref="A1:A3"><cfRule type="cellIs" dxfId="0" priority="1" operator="equal"><formula>"Pass"</formula></cfRule></conditionalFormatting>'
+        + '<conditionalFormatting sqref="B1:B4"><cfRule type="cellIs" dxfId="0" priority="2" operator="between"><formula>20</formula><formula>100</formula></cfRule></conditionalFormatting>'
+        + '<conditionalFormatting sqref="C1:C3"><cfRule type="cellIs" dxfId="0" priority="3" operator="between"><formula>-100</formula><formula>-20</formula></cfRule></conditionalFormatting>'
+        + '<conditionalFormatting sqref="D1:D3"><cfRule type="cellIs" dxfId="0" priority="4" operator="between"><formula>100</formula><formula>20</formula></cfRule></conditionalFormatting>'
+        + '<conditionalFormatting sqref="E1:E2"><cfRule type="cellIs" dxfId="0" priority="5" operator="equal"><formula>"say ""hi"""</formula></cfRule></conditionalFormatting>'
+        + '<conditionalFormatting sqref="F1:F2"><cfRule type="cellIs" dxfId="0" priority="6" operator="equal"><formula>"=literal"</formula></cfRule></conditionalFormatting>'
+        + '<conditionalFormatting sqref="G1:G2"><cfRule type="cellIs" dxfId="0" priority="7" operator="greaterThan"><formula>B1</formula></cfRule></conditionalFormatting>'
+        + '<conditionalFormatting sqref="H1:H2"><cfRule type="cellIs" dxfId="0" priority="8" operator="notEqual"><formula>"Error"</formula></cfRule></conditionalFormatting>',
+    ),
+  )
+
+  const importedSheets = await xlsxBufferToSheets(await zip.generateAsync({ type: 'arraybuffer' }))
+  assert.equal(importedSheets.length, 1)
+  const importedSheet = importedSheets[0]
+  const importedRules = (importedSheet.luckysheet_conditionformat_save ?? []) as Array<{
+    conditionName?: string
+    conditionValue?: string[]
+  }>
+  assert.equal(importedRules.length, 8)
+  assert.deepEqual(importedRules[0].conditionValue, ['Pass'])
+  assert.deepEqual(importedRules[1].conditionValue, ['20', '100'])
+  assert.deepEqual(importedRules[2].conditionValue, ['-100', '-20'])
+  assert.deepEqual(importedRules[3].conditionValue, ['100', '20'])
+  assert.deepEqual(importedRules[4].conditionValue, ['say "hi"'])
+  assert.deepEqual(importedRules[5].conditionValue, ['=literal'])
+  assert.deepEqual(importedRules[6].conditionValue, ['=B1'])
+  assert.deepEqual(importedRules[7].conditionValue, ['Error'])
+
+  // Verify live @fortune-sheet/core getComputeMap evaluation for unquoted text and numeric between bounds.
+  const grid: Array<Array<Cell | null>> = Array.from({ length: 6 }, () => Array(9).fill(null))
+  for (const cd of importedSheet.celldata ?? []) {
+    if (cd.r < 6 && cd.c < 9) {
+      grid[cd.r][cd.c] = cd.v ?? null
+    }
+  }
+  const ctx = {
+    ...defaultContext(null as never),
+    currentSheetId: importedSheet.id!,
+    luckysheetfile: [{ ...importedSheet, data: grid }],
+  } as unknown as Context
+  const computeMap = getComputeMap(ctx) as Record<string, { cellColor?: string | null; textColor?: string | null }> | null
+  assert.ok(computeMap)
+  // A1 ("Pass") matches; A2 ("Fail") and A3 ('"Pass"') do not.
+  assert.equal(computeMap['0_0']?.cellColor, '#C6EFCE')
+  assert.equal(computeMap['1_0'], undefined)
+  assert.equal(computeMap['2_0'], undefined)
+  // B1:B4 between [20, 100]: B2=20 and B3=50 match; B1=5 and B4=150 do not.
+  assert.equal(computeMap['0_1'], undefined)
+  assert.equal(computeMap['1_1']?.cellColor, '#C6EFCE')
+  assert.equal(computeMap['2_1']?.cellColor, '#C6EFCE')
+  assert.equal(computeMap['3_1'], undefined)
+  // C1:C3 between [-100, -20]: C2=-50 matches; C1=-150 and C3=-5 do not.
+  assert.equal(computeMap['0_2'], undefined)
+  assert.equal(computeMap['1_2']?.cellColor, '#C6EFCE')
+  assert.equal(computeMap['2_2'], undefined)
+  // D1:D3 between reversed [100, 20]: D2=50 matches; D1=10 and D3=120 do not.
+  assert.equal(computeMap['0_3'], undefined)
+  assert.equal(computeMap['1_3']?.cellColor, '#C6EFCE')
+  assert.equal(computeMap['2_3'], undefined)
+  // E1 ('say "hi"') and F1 ('=literal') match their respective unquoted string literals.
+  assert.equal(computeMap['0_4']?.cellColor, '#C6EFCE')
+  assert.equal(computeMap['1_4'], undefined)
+  assert.equal(computeMap['0_5']?.cellColor, '#C6EFCE')
+  assert.equal(computeMap['1_5'], undefined)
+
+  // Verify XLSX export emits valid OOXML <formula> text quoting and stripped leading '='.
+  const exportedBuf = await sheetsToXlsxBuffer(importedSheets)
+  const exportedXml = (await (await JSZip.loadAsync(exportedBuf))
+    .file('xl/worksheets/sheet1.xml')!
+    .async('string')).replace(/&quot;/g, '"')
+  assert.ok(exportedXml.includes('<formula>"Pass"</formula>'), `expected quoted "Pass" formula, got: ${exportedXml}`)
+  assert.ok(!exportedXml.includes('<formula>Pass</formula>'), 'must not emit unquoted <formula>Pass</formula>')
+  assert.ok(exportedXml.includes('<formula>"say ""hi"""</formula>'), 'expected escaped internal quotes in formula')
+  assert.ok(exportedXml.includes('<formula>"=literal"</formula>'), 'expected quoted "=literal" string literal')
+  assert.ok(!exportedXml.includes('<formula>literal</formula>'), 'must not treat "=literal" string literal as formula')
+  assert.ok(exportedXml.includes('<formula>B1</formula>'), 'expected formula reference without leading "="')
+  assert.ok(!exportedXml.includes('<formula>=B1</formula>'), 'must not emit leading "=" in <formula>=B1</formula>')
+  assert.ok(exportedXml.includes('<formula>"Error"</formula>'), 'expected quoted "Error" for notEqual')
+  assert.ok(exportedXml.includes('<formula>20</formula><formula>100</formula>'), 'expected numeric [20, 100] bounds')
+  assert.ok(exportedXml.includes('<formula>-100</formula><formula>-20</formula>'), 'expected negative [-100, -20] bounds')
+
+  // Second round-trip remains idempotent.
+  const reimportedSheets = await xlsxBufferToSheets(exportedBuf)
+  const reimportedRules = (reimportedSheets[0].luckysheet_conditionformat_save ?? []) as Array<{
+    conditionValue?: string[]
+  }>
+  assert.deepEqual(
+    reimportedRules.map((rule) => rule.conditionValue),
+    importedRules.map((rule) => rule.conditionValue),
+  )
+
+  // Direct editor-authored sheet export (without import metadata) quotes plain text and strips '=' on formulas.
+  const authoredSheets: Sheet[] = [{
+    name: 'AuthoredCellIs',
+    id: 'authored-cellis',
+    order: 0,
+    status: 1,
+    row: 10,
+    column: 5,
+    celldata: [{ r: 0, c: 0, v: { v: 'Pass', m: 'Pass' } }],
+    luckysheet_conditionformat_save: [
+      {
+        type: 'default',
+        conditionName: 'equal',
+        conditionValue: ['Pass'],
+        cellrange: [{ row: [0, 3], column: [0, 0] }],
+        format: { textColor: '#006100', cellColor: '#C6EFCE' },
+      },
+      {
+        type: 'default',
+        conditionName: 'greaterThan',
+        conditionValue: ['=B1'],
+        cellrange: [{ row: [0, 3], column: [1, 1] }],
+        format: { textColor: '#9C0006', cellColor: '#FFC7CE' },
+      },
+      {
+        type: 'default',
+        conditionName: 'between',
+        conditionValue: ['20', '100'],
+        cellrange: [{ row: [0, 3], column: [2, 2] }],
+        format: { textColor: '#9C6500', cellColor: '#FFEB9C' },
+      },
+    ],
+  }]
+  const authoredBuf = await sheetsToXlsxBuffer(authoredSheets)
+  const authoredXml = (await (await JSZip.loadAsync(authoredBuf))
+    .file('xl/worksheets/sheet1.xml')!
+    .async('string')).replace(/&quot;/g, '"')
+  assert.ok(authoredXml.includes('<formula>"Pass"</formula>'))
+  assert.ok(!authoredXml.includes('<formula>Pass</formula>'))
+  assert.ok(authoredXml.includes('<formula>B1</formula>'))
+  assert.ok(!authoredXml.includes('<formula>=B1</formula>'))
+  assert.ok(authoredXml.includes('<formula>20</formula><formula>100</formula>'))
+}
+
 async function main() {
   const sourceBuffer = (await buildSourceWorkbook()) as unknown as ArrayBuffer
   await assertImported(sourceBuffer)
@@ -4521,6 +4699,7 @@ async function main() {
   await assertPageSetupAndHeaderFooterRoundtrip()
   await assertUnmodeledOoxmlPartsPreservationRoundtrip()
   await assertWorkerUtf8TransferAndDeferredCacheRoundtrip(sourceBuffer)
+  await assertCellIsQuotesFormulaAndBetweenLiveRoundtrip()
   console.log('Excel features round-trip passed')
 }
 
