@@ -1348,6 +1348,511 @@ function testMergeEncryptionAndPermissionGates(): void {
   }
 }
 
+function countRedAndBluePixelsInRect(
+  doc: InstanceType<typeof mupdf.PDFDocument>,
+  pageIndex: number,
+  rect: PdfNormalizedRect,
+): { redPx: number; bluePx: number } {
+  const page = doc.loadPage(pageIndex)
+  try {
+    const pm = page.toPixmap(mupdf.Matrix.scale(2, 2), mupdf.ColorSpace.DeviceRGB, false, true)
+    try {
+      const w = pm.getWidth()
+      const h = pm.getHeight()
+      const px = pm.getPixels()
+      const x0 = Math.max(0, Math.floor(rect.x * w))
+      const y0 = Math.max(0, Math.floor(rect.y * h))
+      const x1 = Math.min(w, Math.ceil((rect.x + rect.width) * w))
+      const y1 = Math.min(h, Math.ceil((rect.y + rect.height) * h))
+      let redPx = 0
+      let bluePx = 0
+      for (let y = y0; y < y1; y += 1) {
+        for (let x = x0; x < x1; x += 1) {
+          const idx = (y * w + x) * 3
+          const r = px[idx]!
+          const g = px[idx + 1]!
+          const b = px[idx + 2]!
+          if (r > 150 && g < 100 && b < 100) {
+            redPx += 1
+          } else if (b > 150 && r < 100 && g < 100) {
+            bluePx += 1
+          }
+        }
+      }
+      return { redPx, bluePx }
+    } finally {
+      destroyObject(pm)
+    }
+  } finally {
+    destroyObject(page)
+  }
+}
+
+interface AcroFormFixtureField {
+  name: string
+  value: string
+  rect: [number, number, number, number]
+  da?: string
+  q?: number
+  parentName?: string
+  midParentName?: string
+  midParentDa?: string
+}
+
+function buildAcroFormPdfFixture(options: {
+  pageLabel: string
+  fonts: Record<string, string>
+  defaultDa?: string
+  defaultQ?: number
+  needAppearances?: boolean
+  sigFlags?: number
+  shareDrWithPageResources?: boolean
+  fields: readonly AcroFormFixtureField[]
+}): ArrayBuffer {
+  return withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const fontObjects = new Map<string, InstanceType<typeof mupdf.PDFObject>>()
+    for (const [fontKey, fontName] of Object.entries(options.fonts)) {
+      fontObjects.set(fontKey, own(doc.addSimpleFont(own(new mupdf.Font(fontName)))))
+    }
+    const pageFont = own(doc.addSimpleFont(own(new mupdf.Font('Helvetica'))))
+    const page = own(
+      doc.addPage(
+        [0, 0, 300, 400],
+        0,
+        { Font: { PageF1: pageFont } },
+        `BT /PageF1 12 Tf 24 370 Td (${options.pageLabel}) Tj ET`,
+      ),
+    )
+    doc.insertPage(-1, page)
+
+    const pageObj = own(doc.findPage(0))
+    const annots = own(doc.newArray())
+    const topFields = own(doc.newArray())
+
+    for (const spec of options.fields) {
+      const widget = own(doc.addObject(own(doc.newDictionary())))
+      widget.put('Type', own(doc.newName('Annot')))
+      widget.put('Subtype', own(doc.newName('Widget')))
+      const rect = own(doc.newArray())
+      for (const coord of spec.rect) {
+        rect.push(own(doc.newInteger(coord)))
+      }
+      widget.put('Rect', rect)
+      widget.put('P', pageObj)
+      if (spec.da !== undefined) {
+        widget.put('DA', own(doc.newString(spec.da)))
+      }
+      if (spec.q !== undefined) {
+        widget.put('Q', own(doc.newInteger(spec.q)))
+      }
+
+      if (spec.parentName) {
+        const rootParent = own(doc.addObject(own(doc.newDictionary())))
+        rootParent.put('FT', own(doc.newName('Tx')))
+        rootParent.put('T', own(doc.newString(spec.parentName)))
+        if (!spec.midParentName) {
+          rootParent.put('V', own(doc.newString(spec.value)))
+          const kids = own(doc.newArray())
+          kids.push(widget)
+          rootParent.put('Kids', kids)
+          widget.put('Parent', rootParent)
+        } else {
+          const midParent = own(doc.addObject(own(doc.newDictionary())))
+          midParent.put('T', own(doc.newString(spec.midParentName)))
+          midParent.put('V', own(doc.newString(spec.value)))
+          if (spec.midParentDa !== undefined) {
+            midParent.put('DA', own(doc.newString(spec.midParentDa)))
+          }
+          midParent.put('Parent', rootParent)
+          const midKids = own(doc.newArray())
+          midKids.push(widget)
+          midParent.put('Kids', midKids)
+          widget.put('Parent', midParent)
+
+          const rootKids = own(doc.newArray())
+          rootKids.push(midParent)
+          rootParent.put('Kids', rootKids)
+        }
+        topFields.push(rootParent)
+      } else {
+        widget.put('FT', own(doc.newName('Tx')))
+        widget.put('T', own(doc.newString(spec.name)))
+        widget.put('V', own(doc.newString(spec.value)))
+        topFields.push(widget)
+      }
+      annots.push(widget)
+    }
+
+    pageObj.put('Annots', annots)
+
+    const drFonts = own(doc.addObject(own(doc.newDictionary())))
+    for (const [fontKey, fontObj] of fontObjects.entries()) {
+      drFonts.put(fontKey, fontObj)
+    }
+    const dr = own(doc.addObject(own(doc.newDictionary())))
+    dr.put('Font', drFonts)
+
+    if (options.shareDrWithPageResources) {
+      drFonts.put('PageF1', pageFont)
+      pageObj.put('Resources', dr)
+    }
+
+    const acroForm = own(doc.addObject(own(doc.newDictionary())))
+    acroForm.put('Fields', topFields)
+    acroForm.put('DR', dr)
+    if (options.defaultDa !== undefined) {
+      acroForm.put('DA', own(doc.newString(options.defaultDa)))
+    }
+    if (options.defaultQ !== undefined) {
+      acroForm.put('Q', own(doc.newInteger(options.defaultQ)))
+    }
+    if (options.needAppearances !== undefined) {
+      acroForm.put('NeedAppearances', own(doc.newBoolean(options.needAppearances)))
+    }
+    if (options.sigFlags !== undefined) {
+      acroForm.put('SigFlags', own(doc.newInteger(options.sigFlags)))
+    }
+
+    const root = own(doc.getTrailer().get('Root'))
+    root.put('AcroForm', acroForm)
+
+    const buf = own(doc.saveToBuffer(''))
+    return Uint8Array.from(buf.asUint8Array()).buffer
+  })
+}
+
+function collectDictKeys(dict: InstanceType<typeof mupdf.PDFObject>): string[] {
+  const keys: string[] = []
+  withPdfHandles((own) => {
+    dict.forEach((val, key) => {
+      own(val)
+      if (typeof key === 'string') {
+        keys.push(key)
+      }
+    })
+  })
+  return keys.sort()
+}
+
+function testDualAcroFormMergeResourcesFlagsAndDefaults(): void {
+  // (a) + (b): 双表单不同 /DR /Font、/NeedAppearances false+true、/SigFlags 按位或、
+  // 共享页面 /Resources 不被污染，以及继承源 /AcroForm /DA 与 /Q 固化与渲染像素验证。
+  {
+    const hostBytes = buildAcroFormPdfFixture({
+      pageLabel: 'Host Form Page',
+      fonts: { HostHelv: 'Helvetica' },
+      defaultDa: '/HostHelv 16 Tf 0 0 1 rg',
+      defaultQ: 0,
+      needAppearances: false,
+      sigFlags: 1,
+      shareDrWithPageResources: true,
+      fields: [
+        {
+          name: 'HostField',
+          value: 'HOST BLUE TEXT',
+          rect: [30, 260, 270, 310],
+        },
+      ],
+    })
+    const srcBytes = buildAcroFormPdfFixture({
+      pageLabel: 'Source Form Page',
+      fonts: { SrcCourier: 'Courier-Bold' },
+      defaultDa: '/SrcCourier 16 Tf 1 0 0 rg',
+      defaultQ: 2,
+      needAppearances: true,
+      sigFlags: 2,
+      fields: [
+        {
+          name: 'SrcStandalone',
+          value: 'SRC RED SOLO',
+          rect: [30, 260, 270, 310],
+        },
+        {
+          name: 'SrcChildWidget',
+          parentName: 'SrcRootParent',
+          value: 'SRC RED TREE',
+          rect: [30, 180, 270, 230],
+        },
+        {
+          name: 'SrcMidWidget',
+          parentName: 'SrcMidRoot',
+          midParentName: 'SrcMidExplicit',
+          midParentDa: '/SrcCourier 14 Tf 0 0.5 0 rg',
+          value: 'MID EXPLICIT',
+          rect: [30, 100, 270, 150],
+        },
+      ],
+    })
+
+    const state = openState(hostBytes, 'dual-acroform-dr-flags-da-q')
+    try {
+      withOperation(state, 'Merge second AcroForm PDF', () => {
+        mergePdf(state, srcBytes)
+      })
+      const saved = saveDocument(state)
+
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(saved.data)))
+        assert.equal(reopened.countPages(), 2, '合并后应包含 2 页')
+
+        const root = own(own(reopened.getTrailer()).get('Root'))
+        const acroForm = own(root.get('AcroForm'))
+        assert.equal(acroForm.isDictionary(), true, '合并后应存在 /AcroForm')
+
+        // 校验 /DR /Font 并集且宿主页面共享 /Resources /Font 未被污染
+        const dr = own(acroForm.get('DR'))
+        assert.equal(dr.isDictionary(), true, '/AcroForm /DR 应存在')
+        const drFonts = own(dr.get('Font'))
+        assert.equal(drFonts.isDictionary(), true, '/AcroForm /DR /Font 应存在')
+        const drFontKeys = collectDictKeys(drFonts)
+        assert.ok(drFontKeys.includes('HostHelv'), '合并后 /DR /Font 必须保留宿主字体 HostHelv')
+        assert.ok(drFontKeys.includes('SrcCourier'), '合并后 /DR /Font 必须保留源字体 SrcCourier')
+
+        const page0Resources = own(own(reopened.findPage(0)).get('Resources'))
+        const page0Fonts = own(page0Resources.get('Font'))
+        assert.equal(
+          collectDictKeys(page0Fonts).includes('SrcCourier'),
+          false,
+          '修改 /AcroForm /DR 不得污染宿主页面共享的 /Resources /Font',
+        )
+
+        // 校验 /NeedAppearances 布尔或与 /SigFlags 按位或
+        const needApp = own(acroForm.get('NeedAppearances'))
+        assert.equal(needApp.isBoolean() && needApp.asBoolean(), true, '/NeedAppearances 应合并为 true')
+        const sigFlags = own(acroForm.get('SigFlags'))
+        assert.equal(sigFlags.isNumber() ? sigFlags.asNumber() : -1, 3, '/SigFlags 应按位或合并为 3')
+
+        // 校验宿主 /AcroForm 顶层 /DA 与 /Q 未被源覆盖
+        assert.equal(own(acroForm.get('DA')).asString(), '/HostHelv 16 Tf 0 0 1 rg')
+        assert.equal(own(acroForm.get('Q')).asNumber(), 0)
+
+        // 校验各顶层字段固化的 /DA 与 /Q 以及中间父字段显式 /DA 不被覆盖
+        const fields = own(acroForm.get('Fields'))
+        assert.equal(fields.isArray(), true)
+        assert.equal(fields.length, 4, '应包含 1 个宿主字段 + 3 个合入顶层字段')
+
+        const fieldsByName = new Map<string, InstanceType<typeof mupdf.PDFObject>>()
+        for (let i = 0; i < fields.length; i += 1) {
+          const f = own(fields.get(i))
+          fieldsByName.set(own(f.get('T')).asString(), f)
+        }
+
+        const hostField = fieldsByName.get('HostField')
+        assert.ok(hostField)
+        assert.equal(own(hostField.get('DA')).isNull(), true, '宿主字段自身不应被写入源 /DA')
+
+        const srcSolo = fieldsByName.get('SrcStandalone')
+        assert.ok(srcSolo)
+        assert.equal(own(srcSolo.get('DA')).asString(), '/SrcCourier 16 Tf 1 0 0 rg', '合入独立 Widget 应固化源 /DA')
+        assert.equal(own(srcSolo.get('Q')).asNumber(), 2, '合入独立 Widget 应固化源 /Q')
+
+        const srcRoot = fieldsByName.get('SrcRootParent')
+        assert.ok(srcRoot)
+        assert.equal(own(srcRoot.get('DA')).asString(), '/SrcCourier 16 Tf 1 0 0 rg', '合入根父字段应固化源 /DA')
+        assert.equal(own(srcRoot.get('Q')).asNumber(), 2, '合入根父字段应固化源 /Q')
+
+        const srcMidRoot = fieldsByName.get('SrcMidRoot')
+        assert.ok(srcMidRoot)
+        assert.equal(own(srcMidRoot.get('DA')).asString(), '/SrcCourier 16 Tf 1 0 0 rg')
+        const midKids = own(srcMidRoot.get('Kids'))
+        const midParent = own(midKids.get(0))
+        assert.equal(
+          own(midParent.get('DA')).asString(),
+          '/SrcCourier 14 Tf 0 0.5 0 rg',
+          '中间父字段已显式声明的 /DA 不得被覆盖',
+        )
+
+        // 像素渲染校验：宿主页保持蓝字，合入页保持红字（rect [30, 260, 270, 310] 在 300x400 页的顶部坐标系为 y: 90..140）
+        const fieldBox: PdfNormalizedRect = { x: 0.08, y: 0.21, width: 0.84, height: 0.16 }
+        const hostPixels = countRedAndBluePixelsInRect(reopened, 0, fieldBox)
+        assert.ok(
+          hostPixels.bluePx > 0 && hostPixels.redPx === 0,
+          `宿主页字段应保持蓝字，实际: bluePx=${hostPixels.bluePx}, redPx=${hostPixels.redPx}`,
+        )
+
+        const mergedSoloPixels = countRedAndBluePixelsInRect(reopened, 1, fieldBox)
+        assert.ok(
+          mergedSoloPixels.redPx > 0 && mergedSoloPixels.bluePx === 0,
+          `合入页独立字段应维持红字，实际: redPx=${mergedSoloPixels.redPx}, bluePx=${mergedSoloPixels.bluePx}`,
+        )
+
+        const treeFieldBox: PdfNormalizedRect = { x: 0.08, y: 0.41, width: 0.84, height: 0.16 }
+        const mergedTreePixels = countRedAndBluePixelsInRect(reopened, 1, treeFieldBox)
+        assert.ok(
+          mergedTreePixels.redPx > 0 && mergedTreePixels.bluePx === 0,
+          `合入页父子字段应维持红字，实际: redPx=${mergedTreePixels.redPx}, bluePx=${mergedTreePixels.bluePx}`,
+        )
+      })
+    } finally {
+      destroyState(state)
+    }
+  }
+
+  // (c): 双表单 /DR /Font 同名键冲突（含 /F1 与 /F10 前缀、F1_m1 预占、小数/0字号及注释边界）
+  {
+    const hostBytes = buildAcroFormPdfFixture({
+      pageLabel: 'Host Font Collision',
+      fonts: { F1: 'Helvetica', F1_m1: 'Times-Roman' },
+      defaultDa: '/F1 14 Tf 0 0 1 rg',
+      needAppearances: true,
+      fields: [
+        {
+          name: 'HostF1Field',
+          value: 'HOST F1',
+          rect: [30, 260, 270, 310],
+          da: '/F1 12 Tf 0 0 1 rg',
+        },
+      ],
+    })
+    const srcBytes = buildAcroFormPdfFixture({
+      pageLabel: 'Src Font Collision',
+      fonts: { F1: 'Courier-Bold', F10: 'Times-Bold' },
+      defaultDa: '/F1 12.5 Tf 1 0 0 rg',
+      needAppearances: true,
+      fields: [
+        {
+          name: 'SrcInheritedF1',
+          value: 'SRC INHERITED F1',
+          rect: [30, 260, 270, 310],
+        },
+        {
+          name: 'SrcDirectF1ZeroAndComment',
+          value: 'SRC ZERO',
+          rect: [30, 190, 270, 240],
+          da: '% /F1 9 Tf\n/F1 0 Tf 1 0 0 rg',
+        },
+        {
+          name: 'SrcDirectF10',
+          value: 'SRC F10',
+          rect: [30, 120, 270, 170],
+          da: '/F10 12 Tf 0 0 0 rg',
+        },
+      ],
+    })
+
+    const state = openState(hostBytes, 'dual-acroform-font-collision')
+    try {
+      withOperation(state, 'Merge conflicting font keys PDF', () => {
+        mergePdf(state, srcBytes)
+      })
+      const saved = saveDocument(state)
+
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(saved.data)))
+        const root = own(own(reopened.getTrailer()).get('Root'))
+        const acroForm = own(root.get('AcroForm'))
+        const drFonts = own(own(acroForm.get('DR')).get('Font'))
+        const fontKeys = collectDictKeys(drFonts)
+
+        assert.ok(fontKeys.includes('F1'), '宿主 F1 必须保留')
+        assert.ok(fontKeys.includes('F1_m1'), '宿主已占用的 F1_m1 必须保留')
+        assert.ok(fontKeys.includes('F1_m2'), '冲突源字体 F1 应避开 F1_m1 生成别名 F1_m2')
+        assert.ok(fontKeys.includes('F10'), '非冲突源字体 F10 应直接保留原名')
+
+        // 校验宿主 F1 仍为 Helvetica，新别名 F1_m2 为 Courier-Bold
+        assert.equal(own(own(drFonts.get('F1')).get('BaseFont')).asName(), 'Helvetica')
+        assert.equal(own(own(drFonts.get('F1_m2')).get('BaseFont')).asName(), 'Courier-Bold')
+
+        const fields = own(acroForm.get('Fields'))
+        const fieldsByName = new Map<string, InstanceType<typeof mupdf.PDFObject>>()
+        for (let i = 0; i < fields.length; i += 1) {
+          const f = own(fields.get(i))
+          fieldsByName.set(own(f.get('T')).asString(), f)
+        }
+
+        assert.equal(
+          own(fieldsByName.get('HostF1Field')!.get('DA')).asString(),
+          '/F1 12 Tf 0 0 1 rg',
+          '宿主字段 /DA 不应被字体别名改写影响',
+        )
+        assert.equal(
+          own(fieldsByName.get('SrcInheritedF1')!.get('DA')).asString(),
+          '/F1_m2 12.5 Tf 1 0 0 rg',
+          '合入继承字段 /DA 应固化并改写为 /F1_m2',
+        )
+        assert.equal(
+          own(fieldsByName.get('SrcDirectF1ZeroAndComment')!.get('DA')).asString(),
+          '% /F1 9 Tf\n/F1_m2 0 Tf 1 0 0 rg',
+          '注释中的 /F1 不应被替换，实际 Tf 操作符中的 /F1 0 Tf 应改写为 /F1_m2',
+        )
+        assert.equal(
+          own(fieldsByName.get('SrcDirectF10')!.get('DA')).asString(),
+          '/F10 12 Tf 0 0 0 rg',
+          '/F1 别名改写不得误伤 /F10 前缀',
+        )
+      })
+    } finally {
+      destroyState(state)
+    }
+  }
+
+  // (d): 对照组 —— 无表单宿主合入含表单源文档，以及含表单宿主合入无表单源文档。
+  {
+    const plainBytes = createMultiPagePdf(['Plain Page Only'])
+    const formBytes = buildAcroFormPdfFixture({
+      pageLabel: 'Single Form Page',
+      fonts: { SoloFont: 'Courier' },
+      defaultDa: '/SoloFont 12 Tf 1 0 0 rg',
+      defaultQ: 1,
+      needAppearances: true,
+      sigFlags: 2,
+      fields: [
+        {
+          name: 'SoloField',
+          value: 'SOLO',
+          rect: [30, 260, 270, 310],
+        },
+      ],
+    })
+
+    // d1: 无表单宿主 + 含表单源
+    const plainHostState = openState(plainBytes, 'control-plain-host-form-src')
+    try {
+      withOperation(plainHostState, 'Merge form PDF into plain host', () => {
+        mergePdf(plainHostState, formBytes)
+      })
+      const saved = saveDocument(plainHostState)
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(saved.data)))
+        const acroForm = own(own(own(reopened.getTrailer()).get('Root')).get('AcroForm'))
+        assert.equal(acroForm.isDictionary(), true, '无表单宿主合入含表单源后应创建 /AcroForm')
+        assert.deepEqual(collectDictKeys(own(own(acroForm.get('DR')).get('Font'))), ['SoloFont'])
+        assert.equal(own(acroForm.get('DA')).asString(), '/SoloFont 12 Tf 1 0 0 rg')
+        assert.equal(own(acroForm.get('Q')).asNumber(), 1)
+        assert.equal(own(acroForm.get('NeedAppearances')).asBoolean(), true)
+        assert.equal(own(acroForm.get('SigFlags')).asNumber(), 2)
+        const field0 = own(own(acroForm.get('Fields')).get(0))
+        assert.equal(own(field0.get('DA')).isNull(), true, '无表单宿主新建 /AcroForm 时无需冗余固化字段 /DA')
+      })
+    } finally {
+      destroyState(plainHostState)
+    }
+
+    // d2: 含表单宿主 + 无表单源
+    const formHostState = openState(formBytes, 'control-form-host-plain-src')
+    try {
+      withOperation(formHostState, 'Merge plain PDF into form host', () => {
+        mergePdf(formHostState, plainBytes)
+      })
+      const saved = saveDocument(formHostState)
+      withPdfHandles((own) => {
+        const reopened = own(new mupdf.PDFDocument(new Uint8Array(saved.data)))
+        assert.equal(reopened.countPages(), 2)
+        const acroForm = own(own(own(reopened.getTrailer()).get('Root')).get('AcroForm'))
+        assert.equal(acroForm.isDictionary(), true, '含表单宿主合入无表单源后应保留原 /AcroForm')
+        assert.deepEqual(collectDictKeys(own(own(acroForm.get('DR')).get('Font'))), ['SoloFont'])
+        assert.equal(own(acroForm.get('DA')).asString(), '/SoloFont 12 Tf 1 0 0 rg')
+        assert.equal(own(acroForm.get('Q')).asNumber(), 1)
+        assert.equal(own(acroForm.get('NeedAppearances')).asBoolean(), true)
+        assert.equal(own(acroForm.get('SigFlags')).asNumber(), 2)
+      })
+    } finally {
+      destroyState(formHostState)
+    }
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   testMergeFidelityAndUndoRedo()
@@ -1357,6 +1862,7 @@ async function main(): Promise<void> {
   testEncryptedExtractPagesFidelity()
   testEphemeralExtractPagesFidelity()
   testCrossPageWidgetLeakAndStructurePreservation()
+  testDualAcroFormMergeResourcesFlagsAndDefaults()
   console.log('PDF merge/extract annotation & encryption fidelity tests passed.')
 }
 
