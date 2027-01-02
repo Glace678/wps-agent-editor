@@ -894,6 +894,130 @@ fn preserves_ole_objects_and_mc_fallback_vml_images() {
 }
 
 #[test]
+fn preserves_mc_fallback_vml_images_by_namespace_uri() {
+    let pict = r##"<w:pict><v:shape id="_x0000_i1029" type="#_x0000_t75" style="width:72pt;height:36pt" stroked="f"><v:imagedata r:id="rIdImage"/></v:shape></w:pict>"##;
+    let assets: &[(&str, &[u8])] = &[
+        ("word/_rels/document.xml.rels", RELS),
+        ("word/media/image1.png", b"fallback-image"),
+    ];
+
+    // Custom prefixes (mce, ns1) and default namespace bound to Markup Compatibility URI.
+    let preserved_cases = [
+        (
+            "mce prefix",
+            format!(
+                r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}" xmlns:mce="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>
+<w:p><w:r><mce:AlternateContent><mce:Choice Requires="wps"><w:t>Modern</w:t></mce:Choice><mce:Fallback>{pict}</mce:Fallback></mce:AlternateContent></w:r></w:p>
+</w:body></w:document>"##
+            ),
+        ),
+        (
+            "ns1 prefix",
+            format!(
+                r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}" xmlns:ns1="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>
+<w:p><w:r><ns1:AlternateContent><ns1:Choice Requires="wps"><w:t>Modern</w:t></ns1:Choice><ns1:Fallback>{pict}</ns1:Fallback></ns1:AlternateContent></w:r></w:p>
+</w:body></w:document>"##
+            ),
+        ),
+        (
+            "default namespace",
+            format!(
+                r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:body>
+<w:p><w:r><AlternateContent xmlns="http://schemas.openxmlformats.org/markup-compatibility/2006"><Choice Requires="wps"><w:t>Modern</w:t></Choice><Fallback>{pict}</Fallback></AlternateContent></w:r></w:p>
+</w:body></w:document>"##
+            ),
+        ),
+        (
+            "default namespace on Fallback element itself",
+            format!(
+                r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:body>
+<w:p><w:r><Fallback xmlns="http://schemas.openxmlformats.org/markup-compatibility/2006">{pict}</Fallback></w:r></w:p>
+</w:body></w:document>"##
+            ),
+        ),
+    ];
+
+    for (label, doc) in preserved_cases {
+        let source = minimal_package(&doc, assets);
+        let result = normalize_package(source.clone()).unwrap();
+        assert_eq!(
+            result.normalized_legacy_image_count, 0,
+            "expected {label} Fallback VML image to be preserved"
+        );
+        assert_eq!(
+            result.data, source,
+            "expected {label} package to remain unchanged"
+        );
+    }
+
+    // Same document with both a custom-prefix Fallback <w:pict> and a regular <w:pict>.
+    let mixed_doc = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}" xmlns:mce="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>
+<w:p><w:r><mce:AlternateContent><mce:Choice Requires="wps"><w:t>Modern</w:t></mce:Choice><mce:Fallback>{pict}</mce:Fallback></mce:AlternateContent></w:r></w:p>
+<w:p><w:r>{pict}</w:r></w:p>
+</w:body></w:document>"##
+    );
+    let mixed_result = normalize_package(minimal_package(&mixed_doc, assets)).unwrap();
+    assert_eq!(mixed_result.normalized_legacy_image_count, 1);
+    let mixed_xml = String::from_utf8(read_part(&mixed_result.data, "word/document.xml")).unwrap();
+    assert!(mixed_xml.contains("<mce:Fallback><w:pict"));
+    assert!(mixed_xml.contains("<w:drawing"));
+
+    // Explicit rebinding of xmlns:mc to an unrelated URI must NOT skip conversion.
+    let rebound_mc_doc = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}" xmlns:mc="http://example.com/other"><w:body>
+<w:p><w:r><mc:Fallback>{pict}</mc:Fallback></w:r></w:p>
+</w:body></w:document>"##
+    );
+    let rebound_mc_result = normalize_package(minimal_package(&rebound_mc_doc, assets)).unwrap();
+    assert_eq!(rebound_mc_result.normalized_legacy_image_count, 1);
+    let rebound_mc_xml =
+        String::from_utf8(read_part(&rebound_mc_result.data, "word/document.xml")).unwrap();
+    assert!(rebound_mc_xml.contains("<mc:Fallback><w:drawing"));
+    assert!(!rebound_mc_xml.contains("<w:pict"));
+
+    // Nested scope override (rebound to other URI) and unbinding (xmlns:mce="") must NOT skip.
+    let nested_override_doc = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}" xmlns:mce="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>
+<w:p><w:r xmlns:mce="http://example.com/other"><mce:Fallback>{pict}</mce:Fallback></w:r></w:p>
+<w:p><w:r xmlns:mce=""><mce:Fallback>{pict}</mce:Fallback></w:r></w:p>
+<w:p><w:r><mce:Fallback>{pict}</mce:Fallback></w:r></w:p>
+</w:body></w:document>"##
+    );
+    let nested_result = normalize_package(minimal_package(&nested_override_doc, assets)).unwrap();
+    assert_eq!(nested_result.normalized_legacy_image_count, 2);
+    let nested_xml =
+        String::from_utf8(read_part(&nested_result.data, "word/document.xml")).unwrap();
+    assert_eq!(nested_xml.matches("<w:drawing").count(), 2);
+    assert_eq!(nested_xml.matches("<w:pict").count(), 1);
+
+    // Sibling scope isolation: xmlns:ns1 declared on an earlier sibling does not leak.
+    let sibling_doc = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:body>
+<w:p><w:r><ns1:AlternateContent xmlns:ns1="http://schemas.openxmlformats.org/markup-compatibility/2006"><ns1:Fallback>{pict}</ns1:Fallback></ns1:AlternateContent></w:r></w:p>
+<w:p><w:r><ns1:Fallback xmlns:ns1="http://example.com/other">{pict}</ns1:Fallback></w:r></w:p>
+</w:body></w:document>"##
+    );
+    let sibling_result = normalize_package(minimal_package(&sibling_doc, assets)).unwrap();
+    assert_eq!(sibling_result.normalized_legacy_image_count, 1);
+    let sibling_xml =
+        String::from_utf8(read_part(&sibling_result.data, "word/document.xml")).unwrap();
+    assert_eq!(sibling_xml.matches("<w:drawing").count(), 1);
+    assert_eq!(sibling_xml.matches("<w:pict").count(), 1);
+
+    // Undeclared mc:Fallback retains backward-compatible skip behavior.
+    let undeclared_mc_doc = format!(
+        r##"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{WORD_NS}" xmlns:v="{VML_NS}" xmlns:o="{OFFICE_NS}" xmlns:r="{RELATIONSHIPS_NS}"><w:body>
+<w:p><w:r><mc:Fallback>{pict}</mc:Fallback></w:r></w:p>
+</w:body></w:document>"##
+    );
+    let undeclared_mc_source = minimal_package(&undeclared_mc_doc, assets);
+    let undeclared_mc_result = normalize_package(undeclared_mc_source.clone()).unwrap();
+    assert_eq!(undeclared_mc_result.normalized_legacy_image_count, 0);
+    assert_eq!(undeclared_mc_result.data, undeclared_mc_source);
+}
+
+#[test]
 fn skips_active_vml_strokes_and_fills_but_converts_explicitly_disabled_ones() {
     let active_cases = [
         r#"<v:stroke on="t" color="red"/>"#,

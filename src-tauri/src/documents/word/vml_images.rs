@@ -1,29 +1,100 @@
 use super::*;
 
+const MARKUP_COMPATIBILITY_NS: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+
 pub(super) fn normalize_vml_images(
     nodes: &mut [XmlNode],
     image_relationship_ids: &HashSet<String>,
     drawing_ids: &mut DrawingIds,
+) -> AppResult<usize> {
+    let mut ns_stack = Vec::new();
+    normalize_vml_images_with_namespaces(nodes, image_relationship_ids, drawing_ids, &mut ns_stack)
+}
+
+fn normalize_vml_images_with_namespaces(
+    nodes: &mut [XmlNode],
+    image_relationship_ids: &HashSet<String>,
+    drawing_ids: &mut DrawingIds,
+    ns_stack: &mut Vec<(Option<String>, String)>,
 ) -> AppResult<usize> {
     let mut count = 0_usize;
     for node in nodes {
         let XmlNode::Element(element) = node else {
             continue;
         };
-        if element.is("mc:Fallback") {
-            continue;
-        }
-        if matches!(element.name(), b"w:pict" | b"w:object") {
+        let saved_len = ns_stack.len();
+        push_namespace_bindings(element, ns_stack);
+        let result = if is_mc_fallback(element, ns_stack) {
+            Ok(0)
+        } else if matches!(element.name(), b"w:pict" | b"w:object") {
             if let Some(candidate) = simple_vml_image(element, image_relationship_ids) {
-                let replacement = drawing_element(candidate, drawing_ids.allocate()?)?;
-                *node = XmlNode::Element(replacement);
-                count += 1;
-                continue;
+                drawing_ids
+                    .allocate()
+                    .and_then(|id| drawing_element(candidate, id))
+                    .map(|replacement| {
+                        *node = XmlNode::Element(replacement);
+                        1
+                    })
+            } else {
+                normalize_vml_images_with_namespaces(
+                    &mut element.children,
+                    image_relationship_ids,
+                    drawing_ids,
+                    ns_stack,
+                )
             }
-        }
-        count += normalize_vml_images(&mut element.children, image_relationship_ids, drawing_ids)?;
+        } else {
+            normalize_vml_images_with_namespaces(
+                &mut element.children,
+                image_relationship_ids,
+                drawing_ids,
+                ns_stack,
+            )
+        };
+        ns_stack.truncate(saved_len);
+        count += result?;
     }
     Ok(count)
+}
+
+fn push_namespace_bindings(element: &XmlElement, ns_stack: &mut Vec<(Option<String>, String)>) {
+    for (name, value) in &element.attributes {
+        if name == "xmlns" {
+            ns_stack.push((None, value.clone()));
+        } else if let Some(prefix) = name.strip_prefix("xmlns:") {
+            if !prefix.is_empty() {
+                ns_stack.push((Some(prefix.to_owned()), value.clone()));
+            }
+        }
+    }
+}
+
+fn resolve_namespace<'a>(
+    prefix: Option<&str>,
+    ns_stack: &'a [(Option<String>, String)],
+) -> Option<&'a str> {
+    ns_stack
+        .iter()
+        .rev()
+        .find(|(bound_prefix, _)| bound_prefix.as_deref() == prefix)
+        .map(|(_, uri)| uri.as_str())
+}
+
+fn is_mc_fallback(element: &XmlElement, ns_stack: &[(Option<String>, String)]) -> bool {
+    let Ok(name) = std::str::from_utf8(element.name()) else {
+        return false;
+    };
+    let (prefix, local) = match name.split_once(':') {
+        Some((prefix, local)) => (Some(prefix), local),
+        None => (None, name),
+    };
+    if local != "Fallback" {
+        return false;
+    }
+    match resolve_namespace(prefix, ns_stack) {
+        Some(uri) => uri == MARKUP_COMPATIBILITY_NS,
+        None => prefix == Some("mc"),
+    }
 }
 
 fn simple_vml_image<'a>(
