@@ -809,6 +809,173 @@ async function testPermissionMatrixGating(): Promise<void> {
   }
 }
 
+function createEncryptedAcroFormDagPdf(dagDepth: number, dagLeafOnPage0: boolean, ownerSecret: string): ArrayBuffer {
+  return withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const font = own(doc.addSimpleFont(own(new mupdf.Font('Helvetica'))))
+    const page0 = own(doc.addPage([0, 0, 300, 400], 0, { Font: { F1: font } }, 'BT /F1 12 Tf 30 350 Td (Page 0) Tj ET'))
+    const page1 = own(doc.addPage([0, 0, 300, 400], 0, { Font: { F1: font } }, 'BT /F1 12 Tf 30 350 Td (Page 1) Tj ET'))
+    doc.insertPage(-1, page0)
+    doc.insertPage(-1, page1)
+
+    const pageRefs = [own(doc.findPage(0)), own(doc.findPage(1))]
+    const pageAnnots = [own(doc.newArray()), own(doc.newArray())]
+
+    const makeTextWidget = (pageIdx: number, name: string, value: string, y: number) => {
+      const widget = own(doc.addObject(own(doc.newDictionary())))
+      widget.put('Type', own(doc.newName('Annot')))
+      widget.put('Subtype', own(doc.newName('Widget')))
+      widget.put('FT', own(doc.newName('Tx')))
+      widget.put('T', own(doc.newString(name)))
+      widget.put('V', own(doc.newString(value)))
+      const rect = own(doc.newArray())
+      rect.push(own(doc.newInteger(36)))
+      rect.push(own(doc.newInteger(y)))
+      rect.push(own(doc.newInteger(220)))
+      rect.push(own(doc.newInteger(y + 24)))
+      widget.put('Rect', rect)
+      widget.put('P', pageRefs[pageIdx]!)
+      pageAnnots[pageIdx]!.push(widget)
+      return widget
+    }
+
+    // Build an acyclic binary-branching /Kids DAG of depth `dagDepth` (< MAX_ACROFORM_DEPTH=64).
+    // Without memoization/budget, traversing this DAG visits 2^dagDepth - 1 nodes.
+    let child = makeTextWidget(dagLeafOnPage0 ? 0 : 1, 'DagLeaf', 'DAG Value', 120)
+    for (let level = dagDepth - 1; level >= 0; level -= 1) {
+      const node = own(doc.addObject(own(doc.newDictionary())))
+      node.put('T', own(doc.newString(`DagNode_${level}`)))
+      const kids = own(doc.newArray())
+      kids.push(child)
+      kids.push(child)
+      node.put('Kids', kids)
+      child = node
+    }
+    const dagRoot = child
+
+    const keptField = makeTextWidget(0, 'NormalKeptField', 'Kept Value', 180)
+    const droppedField = makeTextWidget(1, 'NormalDroppedField', 'Dropped Value', 180)
+
+    pageRefs[0]!.put('Annots', pageAnnots[0]!)
+    pageRefs[1]!.put('Annots', pageAnnots[1]!)
+
+    const root = own(doc.getTrailer().get('Root'))
+    const acroForm = own(doc.addObject(own(doc.newDictionary())))
+    const fields = own(doc.newArray())
+    fields.push(dagRoot)
+    fields.push(keptField)
+    fields.push(droppedField)
+    acroForm.put('Fields', fields)
+    root.put('AcroForm', acroForm)
+
+    const out = own(doc.saveToBuffer(`encrypt=aes-256,permissions=-1,owner-password=${ownerSecret}`))
+    return Uint8Array.from(out.asUint8Array()).buffer
+  })
+}
+
+async function testEncryptedAcroFormDagPruneBudgetAndFidelity(): Promise<void> {
+  const ownerSecret = crypto.randomUUID()
+  const dagDepth = 24
+
+  // 6a. Pruned 24-level binary /Kids DAG on owner-encrypted PDF completes rapidly and preserves normal fields.
+  {
+    const pdfBytes = createEncryptedAcroFormDagPdf(dagDepth, false, ownerSecret)
+    const doc = new mupdf.PDFDocument(new Uint8Array(pdfBytes))
+    const state: OpenDocumentState = {
+      documentId: 'enc-dag-pruned',
+      document: doc,
+      encrypted: true,
+      authenticated: true,
+      journalEnabled: false,
+      savedJournalPosition: 0,
+      fonts: new PdfFontLruCache(),
+      fontDescriptors: new Map(),
+    }
+    try {
+      assert.equal(doc.needsPassword(), false, 'owner-encrypted PDF with empty user password must not need password')
+      const startMs = performance.now()
+      const extracted = extractPages(state, [0])
+      const elapsedMs = performance.now() - startMs
+      assert.ok(
+        elapsedMs < 5_000,
+        `extractPages on 24-level encrypted AcroForm DAG must finish quickly, took ${elapsedMs.toFixed(1)}ms`,
+      )
+
+      withPdfHandles((own) => {
+        const outDoc = own(new mupdf.PDFDocument(new Uint8Array(extracted.data)))
+        assert.equal(outDoc.countPages(), 1, 'extracted PDF must contain 1 page')
+        const outRoot = own(outDoc.getTrailer().get('Root'))
+        const outAcroForm = own(outRoot.get('AcroForm'))
+        assert.equal(outAcroForm.isDictionary(), true, 'extracted PDF must preserve /AcroForm')
+        const outFields = own(outAcroForm.get('Fields'))
+        assert.equal(outFields.isArray(), true, 'extracted /AcroForm /Fields must be an array')
+        const fieldNames: string[] = []
+        let keptValue = ''
+        for (let i = 0; i < outFields.length; i += 1) {
+          const f = own(outFields.get(i))
+          const name = own(f.get('T')).asString()
+          fieldNames.push(name)
+          if (name === 'NormalKeptField') {
+            keptValue = own(f.get('V')).asString()
+          }
+        }
+        assert.deepEqual(fieldNames, ['NormalKeptField'], 'pruned DAG and page-1 field must be dropped while normal page-0 field is kept')
+        assert.equal(keptValue, 'Kept Value', 'normal page-0 field value must remain intact')
+      })
+    } finally {
+      for (const font of state.fonts.values()) destroyObject(font)
+      destroyObject(state.document)
+    }
+  }
+
+  // 6b. Retained 24-level binary /Kids DAG (memoized true path) also completes rapidly without duplicating work.
+  {
+    const pdfBytes = createEncryptedAcroFormDagPdf(dagDepth, true, ownerSecret)
+    const doc = new mupdf.PDFDocument(new Uint8Array(pdfBytes))
+    const state: OpenDocumentState = {
+      documentId: 'enc-dag-retained',
+      document: doc,
+      encrypted: true,
+      authenticated: true,
+      journalEnabled: false,
+      savedJournalPosition: 0,
+      fonts: new PdfFontLruCache(),
+      fontDescriptors: new Map(),
+    }
+    try {
+      const startMs = performance.now()
+      const extracted = extractPages(state, [0])
+      const elapsedMs = performance.now() - startMs
+      assert.ok(
+        elapsedMs < 5_000,
+        `extractPages on retained 24-level encrypted AcroForm DAG must finish quickly, took ${elapsedMs.toFixed(1)}ms`,
+      )
+
+      withPdfHandles((own) => {
+        const outDoc = own(new mupdf.PDFDocument(new Uint8Array(extracted.data)))
+        assert.equal(outDoc.countPages(), 1, 'extracted PDF must contain 1 page')
+        const outRoot = own(outDoc.getTrailer().get('Root'))
+        const outAcroForm = own(outRoot.get('AcroForm'))
+        assert.equal(outAcroForm.isDictionary(), true, 'extracted PDF must preserve /AcroForm')
+        const outFields = own(outAcroForm.get('Fields'))
+        const fieldNames: string[] = []
+        for (let i = 0; i < outFields.length; i += 1) {
+          const f = own(outFields.get(i))
+          fieldNames.push(own(f.get('T')).asString())
+        }
+        assert.deepEqual(
+          fieldNames,
+          ['DagNode_0', 'NormalKeptField'],
+          'retained DAG root and normal page-0 field must both be preserved while page-1 field is dropped',
+        )
+      })
+    } finally {
+      for (const font of state.fonts.values()) destroyObject(font)
+      destroyObject(state.document)
+    }
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   const originalWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker')
@@ -819,6 +986,7 @@ async function main(): Promise<void> {
     await testMergePdfUpdatesWarmWorkerStatsAndBlocksPooling()
     await testExportDocumentPngCapStoreAndCancellation()
     await testPermissionMatrixGating()
+    await testEncryptedAcroFormDagPruneBudgetAndFidelity()
   } finally {
     MuPdfWorkerClient.clearWarmPool()
     MuPdfWorkerClient.configureWarmPoolLimits(null)
