@@ -9490,6 +9490,369 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyAutoApplyStaleTargetAndApprovedCancelRecovery(): Promise<void> {
+  // 1. Auto-apply mode: async preview() tab switch (omitted runId & multi-target run),
+  // tab bounce (generation change), and target deselection must abort before deps.execute
+  // and must never mutate Tab B or upsert Tab A proposal as applied.
+  for (const scenario of ['omitted-run-id', 'multi-target-run', 'tab-bounce', 'deselect-target'] as const) {
+    documentBridge.clear()
+    const tabA = '/workspace/tab-a.md'
+    const tabB = '/workspace/tab-b.md'
+    documentBridge.setPlainText('Tab A original', tabA, 'system')
+
+    const runId = scenario === 'multi-target-run' ? 'run-auto-apply-multi-target' : undefined
+    if (runId) {
+      documentBridge.beginRun(runId, tabA)
+      documentBridge.bindRunTarget(runId, tabB)
+    }
+
+    let resolvePreview!: () => void
+    const previewStarted = new Promise<void>((resolve) => {
+      resolvePreview = resolve
+    })
+    let releasePreview!: (preview: Awaited<ReturnType<typeof documentBridge.preview>>) => void
+    const previewPromise = new Promise<Awaited<ReturnType<typeof documentBridge.preview>>>((resolve) => {
+      releasePreview = resolve
+    })
+
+    let selectedPath = tabA
+    let executeCalls = 0
+    const upsertedProposals: Array<{ operationId: string; status: string; filePath?: string | null }> = []
+    const sentResults = new Map<string, unknown>()
+
+    const handler = createAgentCommandHandler({
+      execute: async (cmd) => {
+        executeCalls += 1
+        return documentBridge.execute(cmd, (target) => selectedPath === target)
+      },
+      sendDocumentResult: async (requestId, result) => {
+        sentResults.set(requestId, result)
+      },
+      getEditPolicy: () => 'auto-apply',
+      preview: async () => {
+        resolvePreview()
+        return previewPromise
+      },
+      onProposalUpsert: (proposal) => {
+        upsertedProposals.push({
+          operationId: proposal.operationId,
+          status: proposal.status,
+          filePath: proposal.preview.filePath,
+        })
+      },
+      getDocumentRevision: () => documentBridge.getState().revision,
+      getDocumentGeneration: () => documentBridge.getDocumentGeneration(),
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: (target) => selectedPath === target,
+    })
+
+    const requestId = `req-auto-stale-${scenario}`
+    const operationId = `op-auto-stale-${scenario}`
+    const handlePromise = handler({
+      requestId,
+      command: {
+        action: 'insertText',
+        text: 'AGENT_INJECTED_TEXT',
+        ...(runId ? { runId } : {}),
+        operationId,
+      },
+    })
+
+    await previewStarted
+    if (scenario === 'omitted-run-id' || scenario === 'multi-target-run') {
+      selectedPath = tabB
+      documentBridge.setPlainText('Tab B untouched', tabB, 'system')
+    } else if (scenario === 'tab-bounce') {
+      documentBridge.setPlainText('Tab B untouched', tabB, 'system')
+      documentBridge.setPlainText('Tab A reloaded', tabA, 'system')
+    } else {
+      selectedPath = tabB
+    }
+
+    releasePreview({
+      action: 'insertText',
+      engine: 'text',
+      filePath: tabA,
+      locationLabel: 'Line 1',
+      summary: 'Insert text into tab A',
+      hunks: [],
+      baseRevision: 0,
+      canApply: true,
+    })
+    await handlePromise
+
+    assert.equal(executeCalls, 0, `auto-apply (${scenario}) must not call deps.execute after target changed`)
+    assert.equal(upsertedProposals.length, 0, `auto-apply (${scenario}) must not upsert proposal as applied`)
+    if (scenario === 'omitted-run-id' || scenario === 'multi-target-run') {
+      assert.equal(documentBridge.getState().plainText, 'Tab B untouched')
+    } else if (scenario === 'tab-bounce') {
+      assert.equal(documentBridge.getState().plainText, 'Tab A reloaded')
+    } else {
+      assert.equal(documentBridge.getState().plainText, 'Tab A original')
+    }
+    assert.deepEqual(sentResults.get(requestId), {
+      success: false,
+      changed: false,
+      stale: true,
+      operationId,
+      errorCode: 'STALE_DOCUMENT_TARGET',
+      error: 'STALE_DOCUMENT_TARGET',
+    })
+
+    if (runId) {
+      documentBridge.endRun(runId)
+    }
+    documentBridge.clear()
+  }
+
+  // 2. Confirm mode: approved proposal enters `applying`, then hits AGENT_RUN_CANCELLED /
+  // AGENT_OPERATION_CANCELLED while queued in documentBridge (LiveOperationQueue).
+  // Proposal must exit `applying` into `cancelled` and IPC reply must retain cancelled + operationId.
+  for (const cancelKind of ['run', 'operation'] as const) {
+    useAgentStore.getState().clearDocumentProposals()
+    documentBridge.clear()
+    const filePath = `/workspace/confirm-cancel-${cancelKind}.pdf`
+    const runId = `run-confirm-cancel-${cancelKind}`
+    const operationId = `op-confirm-cancel-${cancelKind}`
+    const requestId = `req-confirm-cancel-${cancelKind}`
+
+    let holdReads = false
+    let releaseQueueHold!: () => void
+    const queueHold = new Promise<void>((resolve) => {
+      releaseQueueHold = resolve
+    })
+    let queueHoldStarted!: () => void
+    const queueHoldEntered = new Promise<void>((resolve) => {
+      queueHoldStarted = resolve
+    })
+    documentBridge.setPdfAdapter({
+      readDocument: async () => {
+        if (holdReads) {
+          queueHoldStarted()
+          await queueHold
+        }
+        return '--- Page 1 / 1 ---\nPDF body'
+      },
+      canEdit: () => true,
+      isReady: () => true,
+    }, filePath)
+    documentBridge.beginRun(runId, filePath)
+
+    let resolveApplying!: () => void
+    const applyingEntered = new Promise<void>((resolve) => {
+      resolveApplying = resolve
+    })
+    let resolvePending!: () => void
+    const pendingEntered = new Promise<void>((resolve) => {
+      resolvePending = resolve
+    })
+
+    const statusHistory: Array<{ status: string; error?: string }> = []
+    const sentResults = new Map<string, unknown>()
+    const handler = createAgentCommandHandler({
+      execute: (cmd) => documentBridge.execute(cmd),
+      sendDocumentResult: async (reqId, result) => {
+        sentResults.set(reqId, result)
+      },
+      getEditPolicy: () => 'confirm',
+      preview: (cmd) => documentBridge.preview(cmd),
+      onProposalUpsert: (proposal) => {
+        useAgentStore.getState().upsertDocumentProposal(proposal)
+        statusHistory.push({ status: proposal.status, error: proposal.error })
+        if (proposal.operationId === operationId) resolvePending()
+      },
+      onProposalStatusChange: (id, status, extra) => {
+        useAgentStore.getState().updateDocumentProposalStatus(id, status, extra)
+        if (id === operationId) {
+          statusHistory.push({ status, error: extra?.error })
+          if (status === 'applying') resolveApplying()
+        }
+      },
+      waitForProposalDecision: (id) => registerDocumentProposalWaiter(id),
+      getDocumentRevision: () => documentBridge.getState().revision,
+      getDocumentGeneration: () => documentBridge.getDocumentGeneration(),
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: () => true,
+    })
+
+    const confirmPromise = handler({
+      requestId,
+      command: {
+        action: 'replaceText',
+        search: 'PDF',
+        replace: 'Mutated',
+        runId,
+        operationId,
+      },
+    })
+
+    await pendingEntered
+    // Start a queued readDocument so LiveOperationQueue is busy when the approved proposal runs.
+    holdReads = true
+    const blockerReadPromise = documentBridge.execute({ action: 'readDocument', operationId: `op-queue-blocker-${cancelKind}` })
+    await queueHoldEntered
+
+    // Approve proposal: it enters `applying` and queues behind blockerReadPromise in LiveOperationQueue.
+    useAgentStore.getState().approveDocumentProposal(operationId)
+    await applyingEntered
+    // Allow microtasks to enqueue the approved operation into LiveOperationQueue.
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    // Cancel while queued, then release blocker so LiveOperationQueue rejects with cancellation error.
+    if (cancelKind === 'run') {
+      documentBridge.cancelRun(runId)
+    } else {
+      documentBridge.cancelOperation(operationId)
+    }
+    releaseQueueHold()
+    await blockerReadPromise
+    await confirmPromise
+
+    const expectedError = cancelKind === 'run' ? 'AGENT_RUN_CANCELLED' : 'AGENT_OPERATION_CANCELLED'
+    assert.deepEqual(
+      statusHistory.map((item) => item.status),
+      ['pending', 'applying', 'cancelled'],
+      `approved proposal (${cancelKind}) must transition pending -> applying -> cancelled`,
+    )
+    const storeProposal = useAgentStore.getState().documentProposals.find((p) => p.operationId === operationId)
+    assert.equal(storeProposal?.status, 'cancelled')
+    assert.equal(storeProposal?.error, expectedError)
+    assert.deepEqual(sentResults.get(requestId), {
+      success: false,
+      changed: false,
+      cancelled: true,
+      operationId,
+      error: expectedError,
+    })
+
+    documentBridge.endRun(runId)
+    useAgentStore.getState().clearDocumentProposals()
+    documentBridge.clear()
+  }
+
+  // 3. Confirm mode: non-cancellation exception during approved execution transitions proposal to `failed`.
+  {
+    useAgentStore.getState().clearDocumentProposals()
+    documentBridge.clear()
+    const filePath = '/workspace/confirm-fail.md'
+    const runId = 'run-confirm-fail'
+    const operationId = 'op-confirm-fail'
+    documentBridge.setPlainText('Body text', filePath, 'system')
+    documentBridge.beginRun(runId, filePath)
+
+    let resolvePending!: () => void
+    const pendingEntered = new Promise<void>((resolve) => {
+      resolvePending = resolve
+    })
+    const statusHistory: string[] = []
+    const sentResults = new Map<string, unknown>()
+
+    const handler = createAgentCommandHandler({
+      execute: async () => {
+        throw new Error('SIMULATED_APPLY_FAILURE')
+      },
+      sendDocumentResult: async (reqId, result) => {
+        sentResults.set(reqId, result)
+      },
+      getEditPolicy: () => 'confirm',
+      preview: (cmd) => documentBridge.preview(cmd),
+      onProposalUpsert: (proposal) => {
+        useAgentStore.getState().upsertDocumentProposal(proposal)
+        statusHistory.push(proposal.status)
+        if (proposal.operationId === operationId) resolvePending()
+      },
+      onProposalStatusChange: (id, status, extra) => {
+        useAgentStore.getState().updateDocumentProposalStatus(id, status, extra)
+        if (id === operationId) statusHistory.push(status)
+      },
+      waitForProposalDecision: (id) => registerDocumentProposalWaiter(id),
+      getDocumentRevision: () => documentBridge.getState().revision,
+      getDocumentGeneration: () => documentBridge.getDocumentGeneration(),
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: () => true,
+    })
+
+    const confirmPromise = handler({
+      requestId: 'req-confirm-fail',
+      command: {
+        action: 'replaceText',
+        search: 'Body',
+        replace: 'Updated',
+        runId,
+        operationId,
+      },
+    })
+    await pendingEntered
+    useAgentStore.getState().approveDocumentProposal(operationId)
+    await confirmPromise
+
+    assert.deepEqual(statusHistory, ['pending', 'applying', 'failed'])
+    const storeProposal = useAgentStore.getState().documentProposals.find((p) => p.operationId === operationId)
+    assert.equal(storeProposal?.status, 'failed')
+    assert.equal(storeProposal?.error, 'SIMULATED_APPLY_FAILURE')
+    assert.deepEqual(sentResults.get('req-confirm-fail'), {
+      success: false,
+      changed: false,
+      operationId,
+      error: 'SIMULATED_APPLY_FAILURE',
+    })
+    documentBridge.endRun(runId)
+    useAgentStore.getState().clearDocumentProposals()
+    documentBridge.clear()
+  }
+
+  // 4. Handler outer catch: cancellation rejection from auto-apply execute preserves
+  // cancelled: true and operationId in both IPC reply and settled cache replay.
+  {
+    documentBridge.clear()
+    const filePath = '/workspace/auto-cancel-outer.md'
+    const runId = 'run-auto-cancel-outer'
+    const operationId = 'op-auto-cancel-outer'
+    documentBridge.setPlainText('Auto cancel target', filePath, 'system')
+    documentBridge.beginRun(runId, filePath)
+    documentBridge.cancelRun(runId)
+
+    const sentResults: Array<{ requestId: string; result: unknown }> = []
+    const handler = createAgentCommandHandler({
+      execute: (cmd) => documentBridge.execute(cmd),
+      sendDocumentResult: async (requestId, result) => {
+        sentResults.push({ requestId, result })
+      },
+      getEditPolicy: () => 'auto-apply',
+      getCurrentFilePath: () => documentBridge.getState().filePath,
+      isTargetSelected: () => true,
+    })
+
+    const payload = {
+      requestId: 'req-auto-cancel-outer',
+      command: {
+        action: 'insertText' as const,
+        text: 'Must not apply',
+        runId,
+        operationId,
+      },
+    }
+    await handler(payload)
+    // Duplicate delivery replays from `settled` cache and must preserve cancellation metadata.
+    await handler(payload)
+
+    const expectedCancelled = {
+      success: false,
+      changed: false,
+      cancelled: true,
+      operationId,
+      error: 'AGENT_RUN_CANCELLED',
+    }
+    assert.equal(sentResults.length, 2)
+    assert.deepEqual(sentResults[0]!.result, expectedCancelled)
+    assert.deepEqual(sentResults[1]!.result, expectedCancelled)
+    assert.equal(documentBridge.getState().plainText, 'Auto cancel target')
+
+    documentBridge.endRun(runId)
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9889,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyAutoApplyStaleTargetAndApprovedCancelRecovery()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
