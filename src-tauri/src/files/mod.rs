@@ -14,12 +14,12 @@ use crate::{
 };
 use parking_lot::Mutex;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc, Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -29,6 +29,195 @@ use tokio_util::sync::CancellationToken;
 /// Caps global concurrent directory searches so rapid searches across windows
 /// cannot saturate Tokio's blocking pool or starve `files_list`/`files_get_home`.
 pub const MAX_CONCURRENT_FILE_SEARCHES: usize = 2;
+
+/// Upper bound on deduplicated directory keys tracked by `FileServices`.
+/// Oldest entries are evicted in FIFO order so long-lived sessions stay O(1) in memory.
+const MAX_SWEPT_DIRS: usize = 256;
+
+/// Caps concurrent background directory temp sweeps to match `MAX_CONCURRENT_FILE_SEARCHES`
+/// and prevent OS thread storms when expanding deep directory trees.
+const MAX_CONCURRENT_DIR_SWEEPS: usize = 2;
+
+/// Bounded queue depth for pending background directory temp sweeps.
+const MAX_PENDING_DIR_SWEEPS: usize = 128;
+
+type DirSweepJob = (PathBuf, SystemTime);
+#[cfg(test)]
+type DirSweepWorkerFn = Arc<dyn Fn(&Path, SystemTime) + Send + Sync>;
+
+struct BoundedSweptDirs {
+    entries: HashSet<String>,
+    order: VecDeque<String>,
+    max_entries: usize,
+}
+
+impl BoundedSweptDirs {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashSet::new(),
+            order: VecDeque::new(),
+            max_entries,
+        }
+    }
+
+    fn insert(&mut self, key: String) -> bool {
+        if self.entries.contains(&key) {
+            return false;
+        }
+        if self.max_entries == 0 {
+            return true;
+        }
+        while self.entries.len() >= self.max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.entries.insert(key.clone());
+        self.order.push_back(key);
+        true
+    }
+
+    fn remove(&mut self, key: &str) {
+        if self.entries.remove(key) {
+            if let Some(pos) = self.order.iter().rposition(|existing| existing == key) {
+                self.order.remove(pos);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, key: &str) -> bool {
+        self.entries.contains(key)
+    }
+}
+
+struct DirSweepPool {
+    sender: mpsc::SyncSender<DirSweepJob>,
+    receiver: Arc<Mutex<mpsc::Receiver<DirSweepJob>>>,
+    spawn_lock: Mutex<usize>,
+    spawned_workers: AtomicUsize,
+    max_workers: usize,
+    #[cfg(test)]
+    worker_fn: DirSweepWorkerFn,
+}
+
+impl DirSweepPool {
+    fn new(max_workers: usize, queue_capacity: usize) -> Self {
+        #[cfg(test)]
+        {
+            Self::with_worker_fn(
+                max_workers,
+                queue_capacity,
+                Arc::new(sweep_stale_temp_files_in_dir),
+            )
+        }
+        #[cfg(not(test))]
+        {
+            let (sender, receiver) = mpsc::sync_channel(queue_capacity);
+            Self {
+                sender,
+                receiver: Arc::new(Mutex::new(receiver)),
+                spawn_lock: Mutex::new(0),
+                spawned_workers: AtomicUsize::new(0),
+                max_workers,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn with_worker_fn(
+        max_workers: usize,
+        queue_capacity: usize,
+        worker_fn: DirSweepWorkerFn,
+    ) -> Self {
+        let (sender, receiver) = mpsc::sync_channel(queue_capacity);
+        Self {
+            sender,
+            receiver: Arc::new(Mutex::new(receiver)),
+            spawn_lock: Mutex::new(0),
+            spawned_workers: AtomicUsize::new(0),
+            max_workers,
+            worker_fn,
+        }
+    }
+
+    fn ensure_worker_spawned(&self) -> bool {
+        if self.max_workers == 0 {
+            return false;
+        }
+        if self.spawned_workers.load(Ordering::Acquire) >= self.max_workers {
+            return true;
+        }
+        let mut spawned = self.spawn_lock.lock();
+        if *spawned >= self.max_workers {
+            return true;
+        }
+        let worker_idx = *spawned;
+        let receiver = Arc::clone(&self.receiver);
+        #[cfg(test)]
+        let worker_fn = Arc::clone(&self.worker_fn);
+        match std::thread::Builder::new()
+            .name(format!("wae-dir-temp-sweep-{worker_idx}"))
+            .spawn(move || loop {
+                let job = {
+                    let rx = receiver.lock();
+                    rx.recv()
+                };
+                let Ok((dir, cutoff)) = job else {
+                    break;
+                };
+                #[cfg(test)]
+                worker_fn(&dir, cutoff);
+                #[cfg(not(test))]
+                sweep_stale_temp_files_in_dir(&dir, cutoff);
+            }) {
+            Ok(_) => {
+                *spawned += 1;
+                self.spawned_workers.store(*spawned, Ordering::Release);
+                true
+            }
+            Err(error) => {
+                log::error!("failed to spawn directory temp sweep worker {worker_idx}: {error}");
+                *spawned > 0
+            }
+        }
+    }
+
+    fn try_enqueue(&self, dir: PathBuf, cutoff: SystemTime) -> bool {
+        if !self.ensure_worker_spawned() {
+            return false;
+        }
+        match self.sender.try_send((dir, cutoff)) {
+            Ok(()) => true,
+            Err(mpsc::TrySendError::Full((dropped_dir, _))) => {
+                log::debug!(
+                    "directory temp sweep queue is full; skipping {}",
+                    dropped_dir.display()
+                );
+                false
+            }
+            Err(mpsc::TrySendError::Disconnected((dropped_dir, _))) => {
+                log::debug!(
+                    "directory temp sweep pool disconnected; skipping {}",
+                    dropped_dir.display()
+                );
+                false
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn spawned_worker_count(&self) -> usize {
+        self.spawned_workers.load(Ordering::Acquire)
+    }
+}
 
 pub struct SearchCancellationGuard {
     active_searches: Arc<Mutex<HashMap<String, (u64, CancellationToken)>>>,
@@ -57,7 +246,8 @@ pub struct FileServices {
     active_searches: Arc<Mutex<HashMap<String, (u64, CancellationToken)>>>,
     next_search_id: AtomicU64,
     search_semaphore: Arc<Semaphore>,
-    swept_dirs: Mutex<HashSet<String>>,
+    swept_dirs: Mutex<BoundedSweptDirs>,
+    dir_sweep_pool: DirSweepPool,
 }
 
 impl FileServices {
@@ -109,6 +299,7 @@ impl FileServices {
             next_search_id: AtomicU64::new(1),
             search_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_SEARCHES)),
             swept_dirs: Mutex::new(swept_dir_keys),
+            dir_sweep_pool: DirSweepPool::new(MAX_CONCURRENT_DIR_SWEEPS, MAX_PENDING_DIR_SWEEPS),
         })
     }
 
@@ -163,21 +354,34 @@ impl FileServices {
 
     /// Trigger a one-time, non-recursive background sweep of stale
     /// `.wae.<uuid>.tmp` files directly inside an already-granted directory.
-    /// Deduplicated per process by `path_key` so repeated directory listings
-    /// do not rescan the same folder.
+    /// Deduplicated per process by `path_key` (bounded FIFO) and executed on a
+    /// fixed-concurrency worker pool so repeated or burst directory listings
+    /// neither rescan hot folders nor spawn unbounded OS threads.
     pub fn sweep_granted_dir_once(&self, directory: &Path) {
         let key = path_key(dunce::simplified(directory));
         {
             let mut swept = self.swept_dirs.lock();
-            if !swept.insert(key) {
+            if !swept.insert(key.clone()) {
                 return;
             }
         }
         let dir = directory.to_path_buf();
         let cutoff = temp_sweep_cutoff();
-        let _ = std::thread::Builder::new()
-            .name("wae-dir-temp-sweep".to_owned())
-            .spawn(move || sweep_stale_temp_files_in_dir(&dir, cutoff));
+        if !self.dir_sweep_pool.try_enqueue(dir, cutoff) {
+            self.swept_dirs.lock().remove(&key);
+        }
+    }
+
+    #[cfg(test)]
+    fn with_dir_sweep_pool(mut self, dir_sweep_pool: DirSweepPool) -> Self {
+        self.dir_sweep_pool = dir_sweep_pool;
+        self
+    }
+
+    #[cfg(test)]
+    fn is_dir_swept(&self, directory: &Path) -> bool {
+        let key = path_key(dunce::simplified(directory));
+        self.swept_dirs.lock().contains(&key)
     }
 }
 
@@ -338,16 +542,18 @@ fn temp_sweep_cutoff() -> SystemTime {
 fn collect_persisted_sweep_dirs(
     session: &session::FileSessionStore,
     recent: &recent::RecentStore,
-) -> (Vec<PathBuf>, HashSet<String>) {
+) -> (Vec<PathBuf>, BoundedSweptDirs) {
     let mut dirs = Vec::new();
     let mut seen = HashSet::new();
+    let mut swept_dirs = BoundedSweptDirs::new(MAX_SWEPT_DIRS);
 
     let mut push_dir = |candidate: &Path| {
         if candidate.as_os_str().is_empty() {
             return;
         }
         let key = path_key(dunce::simplified(candidate));
-        if seen.insert(key) {
+        if seen.insert(key.clone()) {
+            swept_dirs.insert(key);
             dirs.push(candidate.to_path_buf());
         }
     };
@@ -382,7 +588,7 @@ fn collect_persisted_sweep_dirs(
         }
     }
 
-    (dirs, seen)
+    (dirs, swept_dirs)
 }
 
 /// Returns `true` only for atomic-write temporary files written by
@@ -1093,6 +1299,202 @@ mod temp_sweep_tests {
         assert!(
             !should_descend_into_dir(&valid_dir, 6, 6),
             "directory at max depth must not be enqueued for recursion"
+        );
+    }
+
+    #[test]
+    fn bounded_swept_dirs_evicts_oldest_keys_in_fifo_order() {
+        let mut swept = BoundedSweptDirs::new(MAX_SWEPT_DIRS);
+        let overflow = 44;
+        let total = MAX_SWEPT_DIRS + overflow;
+
+        for idx in 0..total {
+            assert!(
+                swept.insert(format!("dir-{idx}")),
+                "first insertion of dir-{idx} must succeed"
+            );
+            assert!(
+                swept.len() <= MAX_SWEPT_DIRS,
+                "swept_dirs length must never exceed MAX_SWEPT_DIRS"
+            );
+        }
+
+        assert_eq!(swept.len(), MAX_SWEPT_DIRS);
+
+        for idx in 0..overflow {
+            assert!(
+                !swept.contains(&format!("dir-{idx}")),
+                "oldest key dir-{idx} must be evicted in FIFO order"
+            );
+        }
+        for idx in overflow..total {
+            let key = format!("dir-{idx}");
+            assert!(
+                swept.contains(&key),
+                "recent key {key} must remain in bounded set"
+            );
+            assert!(
+                !swept.insert(key),
+                "duplicate insertion of retained key must return false"
+            );
+        }
+
+        // Re-inserting an evicted key succeeds and evicts the next oldest key (`dir-{overflow}`).
+        assert!(swept.insert("dir-0".to_owned()));
+        assert_eq!(swept.len(), MAX_SWEPT_DIRS);
+        assert!(swept.contains("dir-0"));
+        assert!(!swept.contains(&format!("dir-{overflow}")));
+
+        // Removing a key rolls it back from both the set and FIFO queue.
+        swept.remove("dir-0");
+        assert_eq!(swept.len(), MAX_SWEPT_DIRS - 1);
+        assert!(!swept.contains("dir-0"));
+        assert!(swept.insert("dir-0".to_owned()));
+        assert_eq!(swept.len(), MAX_SWEPT_DIRS);
+    }
+
+    #[test]
+    fn sweep_granted_dir_once_caps_concurrent_workers_and_sweeps_all_queued_dirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_data = temp.path().join("app-data");
+        let dir_count = 24usize;
+        let mut dirs = Vec::with_capacity(dir_count);
+        let mut stale_files = Vec::with_capacity(dir_count);
+
+        for idx in 0..dir_count {
+            let dir = temp.path().join(format!("dir-{idx:03}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let stale = dir.join(format!(".wae.{}.tmp", uuid::Uuid::new_v4()));
+            std::fs::write(&stale, b"stale").unwrap();
+            set_stale_mtime(&stale);
+            dirs.push(dir);
+            stale_files.push(stale);
+        }
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak_active = Arc::new(AtomicUsize::new(0));
+        let active_hook = Arc::clone(&active);
+        let peak_hook = Arc::clone(&peak_active);
+
+        let pool = DirSweepPool::with_worker_fn(
+            MAX_CONCURRENT_DIR_SWEEPS,
+            MAX_PENDING_DIR_SWEEPS,
+            Arc::new(move |dir, cutoff| {
+                let current = active_hook.fetch_add(1, Ordering::AcqRel) + 1;
+                peak_hook.fetch_max(current, Ordering::AcqRel);
+                std::thread::sleep(Duration::from_millis(5));
+                sweep_stale_temp_files_in_dir(dir, cutoff);
+                active_hook.fetch_sub(1, Ordering::AcqRel);
+            }),
+        );
+
+        let services = FileServices::new(app_data, temp.path().to_path_buf())
+            .unwrap()
+            .with_dir_sweep_pool(pool);
+
+        for dir in &dirs {
+            services.sweep_granted_dir_once(dir);
+        }
+
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                stale_files.iter().all(|path| !path.exists())
+            }),
+            "all queued directories must have their stale .wae.<uuid>.tmp files cleaned"
+        );
+        assert!(
+            peak_active.load(Ordering::Acquire) <= MAX_CONCURRENT_DIR_SWEEPS,
+            "concurrent active sweep workers must stay <= MAX_CONCURRENT_DIR_SWEEPS"
+        );
+        assert!(
+            services.dir_sweep_pool.spawned_worker_count() <= MAX_CONCURRENT_DIR_SWEEPS,
+            "spawned sweep worker threads must stay <= MAX_CONCURRENT_DIR_SWEEPS"
+        );
+    }
+
+    #[test]
+    fn sweep_granted_dir_once_rolls_back_dedup_key_without_blocking_when_queue_is_full() {
+        let temp = tempfile::tempdir().unwrap();
+        let app_data = temp.path().join("app-data");
+        let dir_a = temp.path().join("dir-a");
+        let dir_b = temp.path().join("dir-b");
+        let dir_overflow = temp.path().join("dir-overflow");
+        for dir in [&dir_a, &dir_b, &dir_overflow] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let stale_a = dir_a.join(format!(".wae.{}.tmp", uuid::Uuid::new_v4()));
+        let stale_b = dir_b.join(format!(".wae.{}.tmp", uuid::Uuid::new_v4()));
+        let stale_overflow = dir_overflow.join(format!(".wae.{}.tmp", uuid::Uuid::new_v4()));
+        for stale in [&stale_a, &stale_b, &stale_overflow] {
+            std::fs::write(stale, b"stale").unwrap();
+            set_stale_mtime(stale);
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let entered_tx = Mutex::new(Some(entered_tx));
+
+        // 1 worker + queue capacity 1: dir_a blocks the worker, dir_b fills the queue,
+        // and dir_overflow deterministically hits TrySendError::Full.
+        let pool = DirSweepPool::with_worker_fn(
+            1,
+            1,
+            Arc::new(move |dir, cutoff| {
+                if let Some(tx) = entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                let gate = release_rx.lock().take();
+                if let Some(rx) = gate {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                sweep_stale_temp_files_in_dir(dir, cutoff);
+            }),
+        );
+
+        let services = FileServices::new(app_data, temp.path().to_path_buf())
+            .unwrap()
+            .with_dir_sweep_pool(pool);
+
+        services.sweep_granted_dir_once(&dir_a);
+        assert!(
+            entered_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "worker must pick up first directory sweep"
+        );
+        // Queue capacity is 1, so dir_b fills the bounded queue while worker is blocked on dir_a.
+        services.sweep_granted_dir_once(&dir_b);
+
+        // Queue is now full: dir_overflow must return immediately without blocking and roll back.
+        let start = std::time::Instant::now();
+        services.sweep_granted_dir_once(&dir_overflow);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "sweep_granted_dir_once must never block callers when the sweep queue is full"
+        );
+        assert!(
+            !services.is_dir_swept(&dir_overflow),
+            "overflow directory key must be rolled back from swept_dirs when dropped"
+        );
+
+        // Unblock the worker so dir_a and dir_b complete.
+        let _ = release_tx.send(());
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                !stale_a.exists() && !stale_b.exists()
+            }),
+            "queued directories must complete once worker resumes"
+        );
+        assert!(
+            stale_overflow.exists(),
+            "dropped overflow directory should not have been swept yet"
+        );
+
+        // Subsequent call for dir_overflow must succeed and clean its stale temp file.
+        services.sweep_granted_dir_once(&dir_overflow);
+        assert!(
+            wait_until(Duration::from_secs(2), || !stale_overflow.exists()),
+            "previously dropped directory must be swept on a later visit"
         );
     }
 }
