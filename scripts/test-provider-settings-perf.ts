@@ -48,9 +48,9 @@ moduleInternals._load = function instrumentedLoad(request: string, parent: unkno
     if (typeof original === 'function') {
       const wrapped = {
         ...loaded,
-        createProviderSearchIndex(providers: unknown, language?: unknown) {
+        createProviderSearchIndex(providers: unknown, language?: unknown, options?: unknown) {
           const start = performance.now()
-          const res = original(providers, language)
+          const res = original(providers, language, options)
           const elapsed = performance.now() - start
           globalThis.__PROVIDER_SEARCH_INDEX_CALLS__ += 1
           if (Array.isArray(providers) && providers.length > 0) {
