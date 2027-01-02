@@ -193,15 +193,6 @@ function acquireSession(
   return sharedSession
 }
 
-export function disposeXlsxExportWorker(): void {
-  if (sharedSession) {
-    teardownSession(
-      sharedSession,
-      new XlsxExportWorkerError('worker-error', 'XLSX export worker was disposed'),
-    )
-  }
-}
-
 registerCacheEvictionParticipant({
   id: 'xlsxExportWorker',
   evictIdle: () => {
