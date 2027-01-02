@@ -207,6 +207,7 @@ export const STRUCTURAL_TESTS = [
   'test-pdf-rotated-text-layer.ts',
   'test-pdf-rotation-visibility-and-find.ts',
   'test-pdf-save-undo.ts',
+  'test-pdf-signature-detection.ts',
   'test-pdf-tab-restore-and-organizer.mjs',
   'test-pdf-text-alignment-batching.ts',
   'test-pdf-text-paragraphs.ts',
