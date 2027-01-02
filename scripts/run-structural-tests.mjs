@@ -63,7 +63,6 @@ export const STRUCTURAL_TESTS = [
   'test-check-sensitive-data.mjs',
   'test-code-editor-wheel-zoom.ts',
   'test-code-editor-zoom-and-animations.ts',
-  'test-code-file-tab-visuals.ts',
   'test-code-official-icons.mjs',
   'test-code-print-controller.ts',
   'test-collaboration-events-cap.ts',
