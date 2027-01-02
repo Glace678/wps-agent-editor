@@ -526,28 +526,104 @@ function resolveDefinedNamesForExport(
   return resolved
 }
 
+function buildWorksheetIndexToWorkbookOrdinalMap(
+  workbookXml: string,
+  orderedSheets: readonly Sheet[],
+  exportedSheetNames: readonly string[],
+): Map<number, number> {
+  const indexToOrdinal = new Map<number, number>()
+  const sheetsContainerMatch = /<(?:[A-Za-z_][\w.-]*:)?sheets\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?sheets>/i.exec(
+    workbookXml,
+  )
+  const searchScope = sheetsContainerMatch ? (sheetsContainerMatch[1] ?? '') : workbookXml
+  const sheetPattern = /<(?:[A-Za-z_][\w.-]*:)?sheet\b([^>]*?)\/?>/gi
+  const rawNames: Array<string | undefined> = []
+  let sheetMatch: RegExpExecArray | null
+  while ((sheetMatch = sheetPattern.exec(searchScope)) !== null) {
+    const attrs = parseXmlAttributes(sheetMatch[1] ?? '')
+    rawNames.push(attrs.name)
+  }
+  if (rawNames.length === 0) {
+    return indexToOrdinal
+  }
+
+  const claimedOrdinals = new Set<number>()
+  for (let idx = 0; idx < orderedSheets.length; idx += 1) {
+    const candidates: string[] = []
+    const exportedName = exportedSheetNames[idx]
+    if (exportedName) {
+      candidates.push(exportedName.toLowerCase())
+    }
+    const sheetName = orderedSheets[idx]?.name
+    if (sheetName && sheetName.toLowerCase() !== candidates[0]) {
+      candidates.push(sheetName.toLowerCase())
+    }
+
+    let matchedOrdinal = -1
+    for (const candidate of candidates) {
+      for (let ordinal = 0; ordinal < rawNames.length; ordinal += 1) {
+        if (claimedOrdinals.has(ordinal)) {
+          continue
+        }
+        const rawName = rawNames[ordinal]
+        if (rawName !== undefined && rawName.toLowerCase() === candidate) {
+          matchedOrdinal = ordinal
+          break
+        }
+      }
+      if (matchedOrdinal >= 0) {
+        break
+      }
+    }
+
+    if (matchedOrdinal >= 0) {
+      claimedOrdinals.add(matchedOrdinal)
+      indexToOrdinal.set(idx, matchedOrdinal)
+    }
+  }
+
+  return indexToOrdinal
+}
+
 function buildMergedDefinedNamesXml(
   existingInnerXml: string,
   resolved: readonly XlsxDefinedName[],
+  worksheetIndexToWorkbookOrdinal?: ReadonlyMap<number, number>,
 ): string {
   const existingKeys = new Set<string>()
   const existingItems: string[] = []
   if (existingInnerXml) {
-    const itemRe = /<(?:[A-Za-z_][\w.-]*:)?definedName\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?definedName>/gi
+    const itemRe = /(<(?:[A-Za-z_][\w.-]*:)?definedName\b)([^>]*)>([\s\S]*?<\/(?:[A-Za-z_][\w.-]*:)?definedName>)/gi
     let match: RegExpExecArray | null
     while ((match = itemRe.exec(existingInnerXml)) !== null) {
-      const attrs = parseXmlAttributes(match[1] ?? '')
+      const attrsText = match[2] ?? ''
+      const attrs = parseXmlAttributes(attrsText)
       const name = attrs.name?.trim()
-      if (!name) continue
-      const localSheetId = parseNonNegativeInt(attrs.localSheetId)
-      existingKeys.add(`${name.toLowerCase()}::${localSheetId ?? -1}`)
-      existingItems.push(match[0])
+      if (!name) {
+        continue
+      }
+      const rawLocalSheetId = parseNonNegativeInt(attrs.localSheetId)
+      const mappedLocalSheetId = rawLocalSheetId !== undefined
+        ? (worksheetIndexToWorkbookOrdinal?.get(rawLocalSheetId) ?? rawLocalSheetId)
+        : undefined
+      existingKeys.add(`${name.toLowerCase()}::${mappedLocalSheetId ?? -1}`)
+      if (rawLocalSheetId !== undefined && mappedLocalSheetId !== undefined && mappedLocalSheetId !== rawLocalSheetId) {
+        const rewrittenAttrs = attrsText.replace(
+          /(\blocalSheetId\s*=\s*)(?:"[^"]*"|'[^']*')/i,
+          `$1"${mappedLocalSheetId}"`,
+        )
+        existingItems.push(`${match[1]}${rewrittenAttrs}>${match[3]}`)
+      } else {
+        existingItems.push(match[0])
+      }
     }
   }
   const merged = [...existingItems]
   for (const entry of resolved) {
     const key = `${entry.name.toLowerCase()}::${entry.localSheetId ?? -1}`
-    if (existingKeys.has(key)) continue
+    if (existingKeys.has(key)) {
+      continue
+    }
     existingKeys.add(key)
     merged.push(serializeDefinedNameXml(entry))
   }
@@ -557,20 +633,25 @@ function buildMergedDefinedNamesXml(
 function injectDefinedNamesIntoWorkbookXml(
   workbookXml: string,
   resolved: readonly XlsxDefinedName[],
+  worksheetIndexToWorkbookOrdinal?: ReadonlyMap<number, number>,
 ): string {
   const existingPairRe = /<(?:[A-Za-z_][\w.-]*:)?definedNames\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?definedNames>/i
   const pairMatch = existingPairRe.exec(workbookXml)
   if (pairMatch) {
-    const definedNamesXml = buildMergedDefinedNamesXml(pairMatch[1] ?? '', resolved)
+    const definedNamesXml = buildMergedDefinedNamesXml(
+      pairMatch[1] ?? '',
+      resolved,
+      worksheetIndexToWorkbookOrdinal,
+    )
     return workbookXml.replace(existingPairRe, () => definedNamesXml)
   }
   const existingSelfClosingRe = /<(?:[A-Za-z_][\w.-]*:)?definedNames\b[^>]*\/>/i
   if (existingSelfClosingRe.test(workbookXml)) {
-    const definedNamesXml = buildMergedDefinedNamesXml('', resolved)
+    const definedNamesXml = buildMergedDefinedNamesXml('', resolved, worksheetIndexToWorkbookOrdinal)
     return workbookXml.replace(existingSelfClosingRe, () => definedNamesXml)
   }
 
-  const definedNamesXml = buildMergedDefinedNamesXml('', resolved)
+  const definedNamesXml = buildMergedDefinedNamesXml('', resolved, worksheetIndexToWorkbookOrdinal)
   // Per ECMA-376 CT_Workbook element order:
   // sheets -> functionGroups -> externalReferences -> definedNames -> calcPr ...
   const afterAnchors = [
@@ -607,14 +688,44 @@ export async function applyDefinedNamesPatchesToZip(
   metadata: XlsxWorkbookMetadata | undefined,
 ): Promise<boolean> {
   const resolved = resolveDefinedNamesForExport(orderedSheets, exportedSheetNames, metadata)
-  if (resolved.length === 0) return false
+  if (resolved.length === 0) {
+    return false
+  }
 
   const entry = findWorkbookXmlEntry(zip)
-  if (!entry) return false
+  if (!entry) {
+    return false
+  }
 
   const workbookXml = await entry.async('string')
-  const patchedXml = injectDefinedNamesIntoWorkbookXml(workbookXml, resolved)
-  if (patchedXml === workbookXml) return false
+  const worksheetIndexToWorkbookOrdinal = buildWorksheetIndexToWorkbookOrdinalMap(
+    workbookXml,
+    orderedSheets,
+    exportedSheetNames,
+  )
+  const remappedResolved = worksheetIndexToWorkbookOrdinal.size > 0
+    ? resolved.map((item) => {
+        if (item.localSheetId === undefined) {
+          return item
+        }
+        const workbookOrdinal = worksheetIndexToWorkbookOrdinal.get(item.localSheetId)
+        if (workbookOrdinal === undefined || workbookOrdinal === item.localSheetId) {
+          return item
+        }
+        return {
+          ...item,
+          localSheetId: workbookOrdinal,
+        }
+      })
+    : resolved
+  const patchedXml = injectDefinedNamesIntoWorkbookXml(
+    workbookXml,
+    remappedResolved,
+    worksheetIndexToWorkbookOrdinal,
+  )
+  if (patchedXml === workbookXml) {
+    return false
+  }
 
   zip.file(entry.name, patchedXml)
   return true

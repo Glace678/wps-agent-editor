@@ -324,13 +324,16 @@ async function testChartsheetLocalSheetIdAndPrintAreaMerge(): Promise<void> {
   assert.equal(d2?.localSheetId, 1)
   assert.equal(d2?.localSheetRefName, 'Data2')
 
-  // Update pageSetup.printArea on Data1 and export: ExcelJS's new Print_Area must win, while Data1Scoped/Data2Scoped survive.
+  // Update pageSetup.printArea on Data1 and export: Chart1 is preserved at ordinal 0,
+  // so Data1 is at ordinal 1 and Data2 is at ordinal 2; ExcelJS's new Print_Area must win
+  // while Data1Scoped/Data2Scoped survive with the final <sheets> ordinals.
   ;(imported.sheets[0] as Sheet & { pageSetup?: { printArea?: string } }).pageSetup = { printArea: 'A1:B2' }
   const exported = await sheetsToXlsxBuffer(imported.sheets, { workbookMetadata: imported.workbookMetadata })
   const exportedWbXml = await readZipEntry(exported, 'xl/workbook.xml')
-  assert.ok(exportedWbXml.includes('name="Data1Scoped" localSheetId="0"'))
-  assert.ok(exportedWbXml.includes('name="Data2Scoped" localSheetId="1"'))
-  assert.ok(exportedWbXml.includes('name="_xlnm.Print_Area" localSheetId="0">'))
+  assert.ok(exportedWbXml.includes('name="Chart1"'), 'Chart1 chartsheet must be preserved in exported <sheets>')
+  assert.ok(exportedWbXml.includes('name="Data1Scoped" localSheetId="1"'))
+  assert.ok(exportedWbXml.includes('name="Data2Scoped" localSheetId="2"'))
+  assert.ok(exportedWbXml.includes('name="_xlnm.Print_Area" localSheetId="1">'))
   assert.ok(exportedWbXml.includes('$A1:$B2</definedName>') || exportedWbXml.includes('$A$1:$B$2</definedName>'))
   assert.ok(!exportedWbXml.includes('Data1!$A$1:$A$1'), 'stale imported Print_Area must not overwrite updated pageSetup.printArea')
 }
