@@ -13,6 +13,15 @@ import {
   createNativeCloseFlowCoordinator,
   runNativeCloseFlow,
 } from '../src/lib/use-native-close-guard'
+import { DESKTOP_COMMANDS } from '../src/platform/commands'
+import { desktopApi } from '../src/platform/desktop'
+import {
+  MAX_CACHED_GRANTS,
+  forgetFileGrant,
+  getFileGrantId,
+  registerFileGrant,
+} from '../src/platform/grants'
+import { configureTauriBindings } from '../src/platform/transport'
 import {
   hasUnreportedDraft,
   registerDocumentDirtyProbe,
@@ -722,7 +731,195 @@ await flushFileSession()
   )
 }
 
-console.log('PASS  file session hydration, directory history, tab order, active file, close-time session flush, quit-abort cancelQuit coordination, deferred navigation, draft-probe identity, and startup session isolation')
+// 11. desktopApi.files.saveSession filters ungranted/evicted/forgotten paths and calibrates activeFile.
+{
+  interface CapturedSessionPayload {
+    mainDirectory: { path: string; grantId: string } | null
+    currentDirectory: { path: string; grantId: string } | null
+    recentDirectories: Array<{ path: string; grantId: string }>
+    openFiles: Array<{ path: string; grantId: string }>
+    activeFile: string | null
+  }
+
+  const capturedPayloads: CapturedSessionPayload[] = []
+  configureTauriBindings({
+    invoke: async <T>(command: string, args?: unknown): Promise<T> => {
+      if (command === DESKTOP_COMMANDS.files.saveSession) {
+        const record = args as { session: CapturedSessionPayload }
+        capturedPayloads.push(record.session)
+        return undefined as T
+      }
+      throw new Error(`Unexpected command in saveSession test: ${command}`)
+    },
+  })
+
+  try {
+    // (a) LRU eviction (> MAX_CACHED_GRANTS): evicted recentDirectory is skipped without throwing.
+    const evictedDir = '/save-session-lru/evicted-recent'
+    const activeWorkspace = '/save-session-lru/active-workspace'
+    const activeDoc = '/save-session-lru/active-workspace/doc.md'
+
+    registerFileGrant({ path: evictedDir, grantId: 'grant-evicted-dir' }, 'browse')
+    for (let i = 0; i < MAX_CACHED_GRANTS + 16; i += 1) {
+      registerFileGrant({ path: `/save-session-lru/noise/item-${i}`, grantId: `grant-noise-${i}` }, 'browse')
+    }
+    registerFileGrant({ path: activeWorkspace, grantId: 'grant-active-workspace' }, 'browse')
+    registerFileGrant({ path: activeDoc, grantId: 'grant-active-doc' }, 'document')
+    assert.equal(getFileGrantId(evictedDir), undefined, 'Oldest browse grant must be evicted past MAX_CACHED_GRANTS')
+
+    await desktopApi.files.saveSession({
+      mainDirectory: activeWorkspace,
+      currentDirectory: activeWorkspace,
+      recentDirectories: [evictedDir, activeWorkspace],
+      openFiles: [activeDoc],
+      activeFile: activeDoc,
+    })
+
+    assert.equal(capturedPayloads.length, 1, 'Evicted recentDirectory must not block saveSession IPC')
+    assert.deepEqual(capturedPayloads[0], {
+      mainDirectory: { path: activeWorkspace, grantId: 'grant-active-workspace' },
+      currentDirectory: { path: activeWorkspace, grantId: 'grant-active-workspace' },
+      recentDirectories: [{ path: activeWorkspace, grantId: 'grant-active-workspace' }],
+      openFiles: [{ path: activeDoc, grantId: 'grant-active-doc' }],
+      activeFile: activeDoc,
+    })
+
+    // (b) forgetFileGrant on activeFile (rename/delete): skips forgotten file and falls back activeFile to last surviving openFile.
+    const docOne = '/save-session-forget/one.md'
+    const docTwo = '/save-session-forget/two.md'
+    const docDir = '/save-session-forget'
+    registerFileGrant({ path: docDir, grantId: 'grant-doc-dir' }, 'browse')
+    registerFileGrant({ path: docOne, grantId: 'grant-doc-one' }, 'document')
+    registerFileGrant({ path: docTwo, grantId: 'grant-doc-two' }, 'document')
+    forgetFileGrant(docTwo)
+
+    await desktopApi.files.saveSession({
+      mainDirectory: docDir,
+      currentDirectory: docDir,
+      recentDirectories: [docDir],
+      openFiles: [docOne, docTwo],
+      activeFile: docTwo,
+    })
+
+    assert.equal(capturedPayloads.length, 2)
+    assert.deepEqual(capturedPayloads[1].openFiles, [{ path: docOne, grantId: 'grant-doc-one' }])
+    assert.equal(
+      capturedPayloads[1].activeFile,
+      docOne,
+      'activeFile must fall back to the last surviving openFile when removed by forgetFileGrant',
+    )
+
+    // (c) All openFiles ungranted while directory survives: activeFile becomes null to avoid backend INVALID_INPUT.
+    forgetFileGrant(docOne)
+    await desktopApi.files.saveSession({
+      mainDirectory: docDir,
+      currentDirectory: docDir,
+      recentDirectories: [docDir],
+      openFiles: [docOne, docTwo],
+      activeFile: docOne,
+    })
+
+    assert.equal(capturedPayloads.length, 3)
+    assert.deepEqual(capturedPayloads[2].openFiles, [])
+    assert.equal(capturedPayloads[2].activeFile, null, 'activeFile must be null when no openFiles retain grants')
+
+    // (d) Cross-platform isSamePath matching for activeFile on Win32.
+    withNavigatorPlatform('Win32', () => {
+      registerFileGrant({ path: 'C:\\SaveSessionWin\\DocA.md', grantId: 'grant-win-a' }, 'document')
+      registerFileGrant({ path: 'C:\\SaveSessionWin\\DocB.md', grantId: 'grant-win-b' }, 'document')
+    })
+    const prevNavWin = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    try {
+      Object.defineProperty(globalThis, 'navigator', { value: { platform: 'Win32' }, configurable: true })
+      await desktopApi.files.saveSession({
+        mainDirectory: null,
+        currentDirectory: null,
+        recentDirectories: [],
+        openFiles: ['C:\\SaveSessionWin\\DocA.md', 'C:\\SaveSessionWin\\DocB.md'],
+        activeFile: 'c:/savesessionwin/doca.md',
+      })
+    } finally {
+      if (prevNavWin) Object.defineProperty(globalThis, 'navigator', prevNavWin)
+      else delete (globalThis as Record<string, unknown>).navigator
+    }
+    assert.equal(capturedPayloads.length, 4)
+    assert.equal(capturedPayloads[3].activeFile, 'C:\\SaveSessionWin\\DocA.md')
+
+    // (e) Intentionally empty session still persists to disk.
+    await desktopApi.files.saveSession({
+      mainDirectory: null,
+      currentDirectory: null,
+      recentDirectories: [],
+      openFiles: [],
+      activeFile: null,
+    })
+    assert.equal(capturedPayloads.length, 5, 'Intentionally empty session must still invoke saveSession')
+    assert.deepEqual(capturedPayloads[4], {
+      mainDirectory: null,
+      currentDirectory: null,
+      recentDirectories: [],
+      openFiles: [],
+      activeFile: null,
+    })
+
+    // (f) Non-empty session where every path lost its grant skips IPC to avoid clobbering disk session.
+    await desktopApi.files.saveSession({
+      mainDirectory: '/ungranted-only/dir',
+      currentDirectory: '/ungranted-only/dir',
+      recentDirectories: ['/ungranted-only/dir'],
+      openFiles: ['/ungranted-only/file.md'],
+      activeFile: '/ungranted-only/file.md',
+    })
+    assert.equal(
+      capturedPayloads.length,
+      5,
+      'Session with paths that all lost grants must not overwrite disk session with an empty payload',
+    )
+
+    // (g) End-to-end persistence subscriber does not freeze after a grant is forgotten.
+    const liveDir = '/save-session-live'
+    const liveFileA = '/save-session-live/a.md'
+    const liveFileB = '/save-session-live/b.md'
+    registerFileGrant({ path: liveDir, grantId: 'grant-live-dir' }, 'browse')
+    registerFileGrant({ path: liveFileA, grantId: 'grant-live-a' }, 'document')
+    registerFileGrant({ path: liveFileB, grantId: 'grant-live-b' }, 'document')
+    useFileSessionStore.setState({
+      mainDirectory: liveDir,
+      currentDirectory: liveDir,
+      recentDirectories: [liveDir],
+      openFiles: [liveFileA, liveFileB],
+      activeFile: liveFileB,
+      hydrated: true,
+    })
+    const disposeLive = installFileSessionPersistence()
+    try {
+      forgetFileGrant(liveFileB)
+      useFileSessionStore.getState().visitDirectory(liveDir)
+      useFileSessionStore.getState().setDocuments([liveFileA, liveFileB], liveFileB)
+      await Promise.resolve()
+      await flushFileSession()
+      // Force a real state transition with a new granted file to verify persistence keeps flowing.
+      const liveFileC = '/save-session-live/c.md'
+      registerFileGrant({ path: liveFileC, grantId: 'grant-live-c' }, 'document')
+      useFileSessionStore.getState().setDocuments([liveFileA, liveFileB, liveFileC], liveFileC)
+      await Promise.resolve()
+      await flushFileSession()
+      const lastPayload = capturedPayloads.at(-1)
+      assert.ok(lastPayload, 'Persistence subscriber must continue saving after grant loss')
+      assert.deepEqual(lastPayload.openFiles, [
+        { path: liveFileA, grantId: 'grant-live-a' },
+        { path: liveFileC, grantId: 'grant-live-c' },
+      ])
+      assert.equal(lastPayload.activeFile, liveFileC)
+    } finally {
+      disposeLive()
+    }
+  } finally {
+    configureTauriBindings(undefined)
+  }
+}
+
+console.log('PASS  file session hydration, directory history, tab order, active file, close-time session flush, quit-abort cancelQuit coordination, deferred navigation, draft-probe identity, startup session isolation, and saveSession grant filtering')
 }
 
 runCloseFlushTests().catch((error: unknown) => {

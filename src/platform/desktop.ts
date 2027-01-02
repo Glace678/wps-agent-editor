@@ -40,6 +40,7 @@ import type {
   PresentationEditResponseMetadata,
   TerminalStartResult,
 } from '@/types/generated'
+import { isSamePath } from '@/lib/path'
 import { AppError } from './app-error'
 import { base64ToBytes, decodeWae1, encodeWae1, toUint8Array } from './binary'
 import { DESKTOP_COMMANDS } from './commands'
@@ -87,6 +88,12 @@ function accessArgs(path: string): { path: string; grantId: string } {
     })
   }
   return { path, grantId }
+}
+
+function tryAccessArgs(path: string | null | undefined): { path: string; grantId: string } | null {
+  if (!path) return null
+  const grantId = getFileGrantId(path)
+  return grantId ? { path, grantId } : null
 }
 
 function grantedPath(value: unknown, capability: string, use: GrantUse = 'browse'): GrantedPath {
@@ -340,14 +347,45 @@ const files: FilesApi = {
     return sessionState(value)
   },
   async saveSession(session) {
-    const optionalAccessArgs = (path: string | null) => path ? accessArgs(path) : null
+    const mainDirectory = tryAccessArgs(session.mainDirectory)
+    const currentDirectory = tryAccessArgs(session.currentDirectory)
+    const recentDirectories = session.recentDirectories
+      .map(tryAccessArgs)
+      .filter((entry): entry is { path: string; grantId: string } => entry !== null)
+    const openFiles = session.openFiles
+      .map(tryAccessArgs)
+      .filter((entry): entry is { path: string; grantId: string } => entry !== null)
+
+    const hadInputPaths = Boolean(
+      session.mainDirectory
+      || session.currentDirectory
+      || session.recentDirectories.length > 0
+      || session.openFiles.length > 0,
+    )
+    const hasFilteredPaths = Boolean(
+      mainDirectory
+      || currentDirectory
+      || recentDirectories.length > 0
+      || openFiles.length > 0,
+    )
+    if (hadInputPaths && !hasFilteredPaths) {
+      return
+    }
+
+    const requestedActiveFile = session.activeFile
+    const activeFile = requestedActiveFile
+      ? (openFiles.find((entry) => isSamePath(entry.path, requestedActiveFile))?.path
+        ?? openFiles.at(-1)?.path
+        ?? null)
+      : null
+
     await invokeDesktop<void>(DESKTOP_COMMANDS.files.saveSession, {
       session: {
-        mainDirectory: optionalAccessArgs(session.mainDirectory),
-        currentDirectory: optionalAccessArgs(session.currentDirectory),
-        recentDirectories: session.recentDirectories.map(accessArgs),
-        openFiles: session.openFiles.map(accessArgs),
-        activeFile: session.activeFile,
+        mainDirectory,
+        currentDirectory,
+        recentDirectories,
+        openFiles,
+        activeFile,
       },
     })
   },
