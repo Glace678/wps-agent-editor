@@ -449,6 +449,33 @@ export function WordAlternateView({ mode, snapshot, zoom, onOutlineSelect }: Wor
   )
 }
 
+function isZoomShortcutEditableTarget(target: EventTarget | null): boolean {
+  const element = target instanceof HTMLElement
+    ? target
+    : target instanceof Node
+      ? target.parentElement
+      : null
+  if (!element) return false
+  if (element.isContentEditable) return true
+  const editableAttr = element.getAttribute('contenteditable')
+  if (editableAttr === '' || editableAttr === 'true') return true
+  if (editableAttr !== 'false') {
+    const editableAncestor = element.closest?.('[contenteditable]')
+    const ancestorAttr = editableAncestor?.getAttribute('contenteditable')
+    if (ancestorAttr === '' || ancestorAttr === 'true') return true
+  }
+  if (element.tagName === 'TEXTAREA' || element.tagName === 'SELECT') return true
+  if (element.tagName === 'INPUT') {
+    const type = (element as HTMLInputElement).type.toLowerCase()
+    return type !== 'radio'
+      && type !== 'checkbox'
+      && type !== 'button'
+      && type !== 'submit'
+      && type !== 'reset'
+  }
+  return false
+}
+
 export function WordViewStatusBar({
   editorRootRef,
   eyeCare,
@@ -522,12 +549,27 @@ export function WordViewStatusBar({
 
   useEffect(() => {
     if (!menuOpen) return
+    const isInside = (target: EventTarget | null) =>
+      target instanceof Node
+      && Boolean(menuRef.current?.contains(target) || triggerRef.current?.contains(target))
     const onPointerDown = (event: PointerEvent) => {
-      if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false)
+      if (!isInside(event.target)) setMenuOpen(false)
+    }
+    const onFocusIn = (event: FocusEvent) => {
+      if (!isInside(event.target)) setMenuOpen(false)
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (isImeComposing(event)) return
+      if (event.defaultPrevented || hasOpenModalDialog()) return
+      const insideMenu = isInside(event.target)
+      const isDocumentTarget =
+        event.target === document
+        || event.target === document.body
+        || event.target === document.documentElement
       if (event.key === 'Escape') {
+        if (!insideMenu && (!isDocumentTarget || isZoomShortcutEditableTarget(document.activeElement))) {
+          return
+        }
         event.preventDefault()
         event.stopPropagation()
         setMenuOpen(false)
@@ -535,7 +577,10 @@ export function WordViewStatusBar({
         return
       }
       if (event.ctrlKey || event.metaKey || event.altKey) return
-      if (event.target instanceof HTMLInputElement && event.target.type === 'number') return
+      if (!insideMenu && (!isDocumentTarget || isZoomShortcutEditableTarget(document.activeElement))) {
+        return
+      }
+      if (isZoomShortcutEditableTarget(event.target)) return
       const key = event.key.toLowerCase()
       if (key === 'p') {
         event.preventDefault()
@@ -554,9 +599,11 @@ export function WordViewStatusBar({
       }
     }
     document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('focusin', onFocusIn, true)
     document.addEventListener('keydown', onKeyDown, true)
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('focusin', onFocusIn, true)
       document.removeEventListener('keydown', onKeyDown, true)
     }
   }, [menuOpen])
