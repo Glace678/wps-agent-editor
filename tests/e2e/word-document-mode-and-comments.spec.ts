@@ -1208,3 +1208,233 @@ test('Word Modern Comments preserve w:id, initials, paraId, durableId, zero w: n
   expect(errors).toEqual([])
 })
 
+async function createTrackedInsertionDocx(insertedText: string): Promise<Uint8Array> {
+  const zip = new JSZip()
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p>
+          <w:r><w:t xml:space="preserve">Baseline clause text. </w:t></w:r>
+          <w:ins w:id="701" w:author="ReviewerAlpha" w:date="2026-01-12T10:00:00Z">
+            <w:r><w:t>${insertedText}</w:t></w:r>
+          </w:ins>
+        </w:p>
+        <w:sectPr>
+          <w:pgSz w:w="12240" w:h="15840"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
+test('Word Viewing mode hides sidebar tracked-change actions, blocks review decision commands, and restores interaction on Editing', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(120_000))
+  const errors: Error[] = []
+  page.on('pageerror', (error) => errors.push(error))
+
+  const trackedInsertionText = 'VIEWING_GUARD_TRACKED_INS_99'
+  const initialDocx = await createTrackedInsertionDocx(trackedInsertionText)
+  await installWordSaveRoundTripMock(page, initialDocx)
+
+  await page.setViewportSize({ width: 2200, height: 900 })
+  await page.goto('/')
+  await waitForWordReady(page)
+
+  // Verify tracked insertion is rendered in body
+  await expect(page.locator('.superdoc-page').first()).toContainText(trackedInsertionText)
+
+  const switchDocumentMode = async (optionIndex: 0 | 1 | 2, expected: 'editing' | 'suggesting' | 'viewing') => {
+    const modeButton = page.locator('.superdoc-toolbar .sd-toolbar-item--doc-mode').first()
+    await modeButton.click()
+    const modeOptions = page.locator('[data-item="btn-documentMode-option"]')
+    await expect(modeOptions).toHaveCount(3)
+    await modeOptions.nth(optionIndex).click()
+    await expect(page.locator('.word-editor-panel')).toHaveAttribute('data-word-document-mode', expected)
+    await expect(modeOptions).toHaveCount(0)
+  }
+
+  // Trigger layout comment-position sync via Suggesting -> Editing if needed, then verify sidebar bubble actions
+  await switchDocumentMode(1, 'suggesting')
+  await switchDocumentMode(0, 'editing')
+  const sidebar = page.locator('.superdoc__right-sidebar').first()
+  await expect(sidebar).toBeVisible()
+  const sidebarActionIcons = sidebar.locator('.overflow-menu__icon')
+  await expect.poll(async () => sidebarActionIcons.count()).toBeGreaterThanOrEqual(2)
+
+  // Switch to Viewing mode
+  await switchDocumentMode(2, 'viewing')
+
+  // Sidebar stays visible for read-only browsing, but accept/reject/resolve buttons are hidden
+  await expect(sidebar).toBeVisible()
+  await expect(sidebarActionIcons).toHaveCount(0)
+
+  const viewingScreenshotPath = process.env.WAE_VIEWING_TC_SCREENSHOT_PATH
+  if (viewingScreenshotPath) {
+    await page.screenshot({ path: viewingScreenshotPath })
+  }
+
+  // Verify host & SuperDoc read-only state and command-level guards reject all sidebar/editor decisions
+  const guardCheck = await page.evaluate(() => {
+    const superdocEl = document.querySelector('.superdoc') as (HTMLElement & {
+      __vueParentComponent?: {
+        proxy?: {
+          $superdoc?: {
+            config?: { documentMode?: string; comments?: { readOnly?: boolean } }
+            activeEditor?: {
+              isEditable?: boolean
+              storage?: { trackChanges?: { lastDecisionFailure?: { code?: string; message?: string } | null } }
+              commands?: {
+                acceptTrackedChangeById?: (id: string) => boolean
+                rejectTrackedChangeById?: (id: string) => boolean
+              }
+              doc?: {
+                trackChanges?: {
+                  decide?: (input: { decision: string; target: { id: string } }) => {
+                    success?: boolean
+                    failure?: { code?: string; message?: string }
+                  }
+                }
+              }
+            }
+            commentsStore?: {
+              isViewingMode?: boolean
+              commentsList?: Array<{
+                commentId?: string
+                importedId?: string
+                trackedChange?: boolean
+              }>
+              decideTrackedChangeFromSidebar?: (args: {
+                superdoc: unknown
+                comment: unknown
+                decision: 'accept' | 'reject'
+              }) => { ok?: boolean; success?: boolean }
+            }
+          }
+        }
+      }
+    }) | null
+
+    const superdoc = superdocEl?.__vueParentComponent?.proxy?.$superdoc
+    const commentsStore = superdoc?.commentsStore
+    const tcComment = commentsStore?.commentsList?.find((c) => Boolean(c.trackedChange))
+    const tcId = tcComment?.commentId ?? tcComment?.importedId ?? ''
+    const activeEditor = superdoc?.activeEditor
+
+    const sidebarRejectResult = commentsStore?.decideTrackedChangeFromSidebar?.({
+      superdoc,
+      comment: tcComment,
+      decision: 'reject',
+    })
+    const sidebarAcceptResult = commentsStore?.decideTrackedChangeFromSidebar?.({
+      superdoc,
+      comment: tcComment,
+      decision: 'accept',
+    })
+    const cmdRejectResult = activeEditor?.commands?.rejectTrackedChangeById?.(String(tcId))
+    const cmdRejectFailureCode = activeEditor?.storage?.trackChanges?.lastDecisionFailure?.code ?? null
+    const cmdAcceptResult = activeEditor?.commands?.acceptTrackedChangeById?.(String(tcId))
+    const cmdAcceptFailureCode = activeEditor?.storage?.trackChanges?.lastDecisionFailure?.code ?? null
+    const docApiDecideResult = activeEditor?.doc?.trackChanges?.decide?.({
+      decision: 'reject',
+      target: { id: String(tcId) },
+    })
+
+    return {
+      documentMode: superdoc?.config?.documentMode ?? null,
+      commentsReadOnly: superdoc?.config?.comments?.readOnly ?? null,
+      storeIsViewingMode: commentsStore?.isViewingMode ?? null,
+      editorIsEditable: activeEditor?.isEditable ?? null,
+      hasTrackedChangeComment: Boolean(tcComment),
+      sidebarRejectOk: sidebarRejectResult?.ok ?? null,
+      sidebarAcceptOk: sidebarAcceptResult?.ok ?? null,
+      cmdRejectResult: cmdRejectResult ?? null,
+      cmdRejectFailureCode,
+      cmdAcceptResult: cmdAcceptResult ?? null,
+      cmdAcceptFailureCode,
+      docApiDecideSuccess: docApiDecideResult?.success ?? null,
+      docApiDecideFailureCode: docApiDecideResult?.failure?.code ?? null,
+    }
+  })
+
+  expect(guardCheck.documentMode).toBe('viewing')
+  expect(guardCheck.commentsReadOnly).toBe(true)
+  expect(guardCheck.storeIsViewingMode).toBe(true)
+  expect(guardCheck.editorIsEditable).toBe(false)
+  expect(guardCheck.hasTrackedChangeComment).toBe(true)
+  expect(guardCheck.sidebarRejectOk).toBe(false)
+  expect(guardCheck.sidebarAcceptOk).toBe(false)
+  expect(guardCheck.cmdRejectResult).toBe(false)
+  expect(guardCheck.cmdRejectFailureCode).toBe('READ_ONLY')
+  expect(guardCheck.cmdAcceptResult).toBe(false)
+  expect(guardCheck.cmdAcceptFailureCode).toBe('READ_ONLY')
+  expect(guardCheck.docApiDecideSuccess).toBe(false)
+  expect(guardCheck.docApiDecideFailureCode).toBe('READ_ONLY')
+
+  // Body content and dirty state remain untouched
+  await expect(page.locator('.superdoc-page').first()).toContainText(trackedInsertionText)
+  await expectDirtyDot(page, false)
+
+  // Switch back to Editing mode and verify sidebar actions immediately recover
+  await switchDocumentMode(0, 'editing')
+  await expect.poll(async () => sidebarActionIcons.count()).toBeGreaterThanOrEqual(2)
+
+  const editingState = await page.evaluate(() => {
+    const superdocEl = document.querySelector('.superdoc') as (HTMLElement & {
+      __vueParentComponent?: {
+        proxy?: {
+          $superdoc?: {
+            config?: { documentMode?: string; comments?: { readOnly?: boolean } }
+            activeEditor?: { isEditable?: boolean }
+            commentsStore?: { isViewingMode?: boolean }
+          }
+        }
+      }
+    }) | null
+    const superdoc = superdocEl?.__vueParentComponent?.proxy?.$superdoc
+    return {
+      documentMode: superdoc?.config?.documentMode ?? null,
+      commentsReadOnly: superdoc?.config?.comments?.readOnly ?? null,
+      storeIsViewingMode: superdoc?.commentsStore?.isViewingMode ?? null,
+      editorIsEditable: superdoc?.activeEditor?.isEditable ?? null,
+    }
+  })
+  expect(editingState).toEqual({
+    documentMode: 'editing',
+    commentsReadOnly: false,
+    storeIsViewingMode: false,
+    editorIsEditable: true,
+  })
+
+  // Activate the tracked-change card so its action menu is interactive, then click reject (2nd icon: accept = 0, reject = 1)
+  await sidebar.locator('.comment-header').first().click()
+  await sidebarActionIcons.nth(1).click()
+  await expect(page.locator('.superdoc-page').first()).not.toContainText(trackedInsertionText)
+  await expectDirtyDot(page, true)
+
+  expect(errors).toEqual([])
+})
+

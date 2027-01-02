@@ -33,7 +33,16 @@ const committedPatches = [
   'patches/superdoc+1.44.0.patch',
 ]
 for (const patchFile of committedPatches) {
-  check(existsSync(path.join(root, patchFile)), `missing committed engine patch: ${patchFile}`)
+  const patchPath = path.join(root, patchFile)
+  const exists = existsSync(patchPath)
+  check(exists, `missing committed engine patch: ${patchFile}`)
+  if (exists) {
+    const patchSource = readText(patchPath)
+    check(
+      !/^\+[^\n]*\n\\ No newline at end of file$/m.test(patchSource),
+      `committed engine patch ${patchFile} has '\\ No newline at end of file' after an added '+' line (patch-package@8.0.1 drops that added line on fresh npm ci)`,
+    )
+  }
 }
 const patchesDir = path.join(root, 'patches')
 const committedPatchSet = new Set(committedPatches)
@@ -292,7 +301,9 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('if (editor?.isEditable === false) {')
+      && source.includes('code: "READ_ONLY",'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
   )
@@ -417,6 +428,13 @@ for (const name of wordAppChunks) {
     source.includes('!e.metaKey && !e.ctrlKey && e.altKey && e.shiftKey && (e.code === "Digit8" || e.key === "8" || e.key === "*")')
       && source.includes('docxPackager: this.__wpsDocxPackager'),
     'SuperDoc formatting marks shortcut rebind (Alt+Shift+8) or docxPackager delegation missing from ' + name,
+  )
+  check(
+    source.includes('const isReadOnlyReview = () => {')
+      && source.includes('if (superdoc?.config?.documentMode === "viewing") return { ok: false };')
+      && source.includes('if (!activeEditor || !activeEditor.isEditable) return { ok: false };')
+      && source.includes('this.commentsStore?.setViewingVisibility?.({ documentMode: "viewing" });'),
+    'SuperDoc viewing read-only sidebar/decision guard markers missing from ' + name,
   )
   check(
     source.includes('isProgressive: Boolean(isProgressive)'),
@@ -668,8 +686,9 @@ for (const dir of ['es', 'lib']) {
   check(
     errSrc.includes('function firstError(')
       && errSrc.includes('function createError(')
-      && errSrc.includes('function toFormulaError('),
-    `@fortune-sheet/formula-parser patch markers missing from ${dir}/error.js`,
+      && errSrc.includes('function toFormulaError(')
+      && /return null;\n\}\s*$/.test(errSrc),
+    `@fortune-sheet/formula-parser patch markers missing or truncated in ${dir}/error.js`,
   )
   const divFile = path.join(formulaParserRoot, dir, 'evaluate-by-operator', 'operator', 'divide.js')
   const divSrc = existsSync(divFile) ? readText(divFile) : ''

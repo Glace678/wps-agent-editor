@@ -1030,12 +1030,38 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
     [isViewingMode],
   )
 
+  const syncSuperdocCommentsReadOnly = useCallback(
+    (inst: unknown, mode: DocumentMode): void => {
+      if (!inst || typeof inst !== 'object') {
+        return
+      }
+      const readOnly = mode === 'viewing'
+      const superdocLike = inst as {
+        config?: { comments?: { readOnly?: boolean } }
+        commentsStore?: {
+          setReadOnly?: (value: boolean) => void
+          getConfig?: { readOnly?: boolean }
+        } | null
+      }
+      if (superdocLike.config?.comments) {
+        superdocLike.config.comments.readOnly = readOnly
+      }
+      if (typeof superdocLike.commentsStore?.setReadOnly === 'function') {
+        superdocLike.commentsStore.setReadOnly(readOnly)
+      } else if (superdocLike.commentsStore?.getConfig) {
+        superdocLike.commentsStore.getConfig.readOnly = readOnly
+      }
+    },
+    [],
+  )
+
   useEffect(() => {
     documentBridge.setWordDocumentMode(documentMode)
+    syncSuperdocCommentsReadOnly(superdocInstance ?? instanceRef.current, documentMode)
     if (documentMode === 'viewing') {
       setInsertTableDialogOpen(false)
     }
-  }, [documentMode, editorInstance, superdocInstance])
+  }, [documentMode, editorInstance, superdocInstance, syncSuperdocCommentsReadOnly])
 
   handleAddCommentRef.current = () => {
     const inst = instanceRef.current
@@ -3041,6 +3067,7 @@ export function WordEditor({ filePath, onReady, onDirty, onDirtyChange, onSaveSu
               if (activeLoadKeyRef.current !== `${filePath}:${reloadToken}`) return
               const nextMode = resolveWordDocumentModeFromLabel(modeEvent?.documentMode)
               if (nextMode) {
+                syncSuperdocCommentsReadOnly(nextInst, nextMode)
                 setDocumentMode((current) => (current === nextMode ? current : nextMode))
               }
             }
