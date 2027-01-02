@@ -1517,3 +1517,61 @@ fn concurrent_debug_starts_on_same_window_retain_only_latest_generation() {
     stop_window(label);
     assert_eq!(active_session_count_for_window(label), 0);
 }
+
+#[test]
+fn revoke_window_removes_generation_entry_without_inserting_unused_windows() {
+    let unused_label = "dbg-revoke-unused-window";
+    assert!(!window_debug_generations().lock().contains_key(unused_label));
+    assert_eq!(revoke_window(unused_label), 0);
+    assert!(
+        !window_debug_generations().lock().contains_key(unused_label),
+        "revoke_window must not insert a generation entry for a window that never used the debugger"
+    );
+
+    let used_label = "dbg-revoke-used-window";
+    let (_, gen) = stop_window_and_advance_gen(used_label);
+    assert!(gen >= 1);
+    assert!(window_debug_generations().lock().contains_key(used_label));
+    insert_test_session(used_label, "dbg-active-1");
+    assert_eq!(active_session_count_for_window(used_label), 1);
+
+    assert_eq!(revoke_window(used_label), 1);
+    assert_eq!(active_session_count_for_window(used_label), 0);
+    assert!(
+        !window_debug_generations().lock().contains_key(used_label),
+        "revoke_window must remove the generation entry for a previously debugged window"
+    );
+}
+
+#[test]
+fn app_state_revoke_window_reclaims_debug_generation_while_reload_advances_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let state =
+        crate::state::AppState::for_test(temp.path().join("app-data"), temp.path().to_path_buf())
+            .unwrap();
+
+    let unused_label = "dbg-state-revoke-unused";
+    state.revoke_window(unused_label);
+    assert!(
+        !window_debug_generations().lock().contains_key(unused_label),
+        "AppState::revoke_window must not leak a generation key for an unused window"
+    );
+
+    let reload_then_close_label = "dbg-state-reload-then-revoke";
+    state.cleanup_window_runtime(reload_then_close_label);
+    assert!(
+        latest_debug_gen(reload_then_close_label) >= 1,
+        "AppState::cleanup_window_runtime must still advance debug generation on reload"
+    );
+    assert!(window_debug_generations()
+        .lock()
+        .contains_key(reload_then_close_label));
+
+    state.revoke_window(reload_then_close_label);
+    assert!(
+        !window_debug_generations()
+            .lock()
+            .contains_key(reload_then_close_label),
+        "AppState::revoke_window must remove the generation key on window destruction"
+    );
+}
