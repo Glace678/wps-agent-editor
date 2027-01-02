@@ -2,6 +2,7 @@ use serde::Serialize;
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
+    process::Stdio,
 };
 use tokio::{process::Command, time::Duration};
 
@@ -275,7 +276,8 @@ async fn command_output_with_timeout(
     mut command: Command,
     timeout: Duration,
 ) -> Option<std::process::Output> {
-    command.kill_on_drop(true);
+    command.stdin(Stdio::null()).kill_on_drop(true);
+    super::reaper::configure_process_group(&mut command);
     tokio::time::timeout(timeout, command.output())
         .await
         .ok()?
@@ -291,6 +293,7 @@ mod tests {
     use super::*;
 
     const PROBE_CHILD_MARKER: &str = "WAE_DEPENDENCY_PROBE_CHILD_MARKER";
+    const PROBE_OUTPUT_CHILD_ENV: &str = "WAE_DEPENDENCY_PROBE_OUTPUT_CHILD";
 
     #[test]
     fn delayed_version_probe_child() {
@@ -299,6 +302,59 @@ mod tests {
         };
         std::thread::sleep(Duration::from_millis(700));
         std::fs::write(marker, b"completed").expect("write child marker");
+    }
+
+    #[test]
+    fn output_version_probe_child() {
+        use std::io::Read;
+
+        if std::env::var_os(PROBE_OUTPUT_CHILD_ENV).is_none() {
+            return;
+        }
+        let mut stdin_bytes = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut stdin_bytes)
+            .expect("read null stdin");
+        assert!(
+            stdin_bytes.is_empty(),
+            "probe child should receive empty null stdin"
+        );
+        println!("wae-probe-stdout 1.2.3");
+        eprintln!("wae-probe-stderr 4.5.6");
+    }
+
+    #[tokio::test]
+    async fn configured_probe_command_captures_output_with_null_stdin() {
+        let exe = std::env::current_exe().expect("test executable");
+        let mut command = Command::new(&exe);
+        command
+            .args([
+                "--exact",
+                "process::dependencies::tests::output_version_probe_child",
+                "--nocapture",
+            ])
+            .env(PROBE_OUTPUT_CHILD_ENV, "1");
+
+        let output = command_output_with_timeout(command, Duration::from_secs(3))
+            .await
+            .expect("configured probe command should complete and return output");
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stdout.contains("wae-probe-stdout 1.2.3"),
+            "expected stdout token in captured output, got: {stdout}"
+        );
+        assert!(
+            stderr.contains("wae-probe-stderr 4.5.6"),
+            "expected stderr token in captured output, got: {stderr}"
+        );
+
+        let version = command_version(&exe, &["--help"]).await;
+        assert!(
+            version.as_deref().is_some_and(|line| !line.is_empty()),
+            "command_version should extract a non-empty first line"
+        );
     }
 
     #[tokio::test]
