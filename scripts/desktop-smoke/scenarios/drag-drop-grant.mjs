@@ -27,6 +27,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { buildLaunchSpec } from '../lib/container-driver.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 
@@ -134,22 +135,12 @@ async function runBinaryRuntimeSmoke(executable) {
 
   const appArgs = ['--wae-runtime-smoke', `--wae-runtime-report=${reportPath}`]
   const env = { ...process.env, WAE_RUNTIME_SMOKE: '1' }
-  const isLinux = process.platform === 'linux'
-  const command = isLinux ? 'dbus-run-session' : executable
-  const commandArgs = isLinux
-    ? [
-        '--',
-        'xvfb-run',
-        '-a',
-        '-s',
-        '-screen 0 1440x900x24',
-        'env',
-        'NO_AT_BRIDGE=1',
-        'WEBKIT_DISABLE_COMPOSITING_MODE=1',
-        executable,
-        ...appArgs,
-      ]
-    : appArgs
+  const { command, args: commandArgs } = buildLaunchSpec({
+    platform: process.platform,
+    headless: true,
+    binaryPath: executable,
+    appArgs,
+  })
 
   const startedAt = Date.now()
   try {
