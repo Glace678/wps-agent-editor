@@ -245,6 +245,15 @@ interface ExecutionGuard {
   isCancelled: () => CancellationErrorCode | null
 }
 
+function buildCancelledResult(cancelError: CancellationErrorCode): DocumentOperationResult {
+  return {
+    success: false,
+    changed: false,
+    cancelled: true,
+    error: cancelError,
+  }
+}
+
 type PlainTextListener = (text: string) => void
 type DocumentEventListener = (event: DocumentEvent) => void
 type IdentityResetListener = () => void
@@ -1516,6 +1525,27 @@ export const documentBridge = {
             error: message,
           }
         }
+        const expectedGeneration = (boundTarget ? boundTarget.generation : generation) ?? documentGeneration
+        let latchedCancelError: CancellationErrorCode | null = null
+        const executionGuard: ExecutionGuard = {
+          stillCurrent,
+          expectedGeneration,
+          isCancelled: () => {
+            if (latchedCancelError !== null) {
+              return latchedCancelError
+            }
+            if (operationQueue.isCancelled(operation.runId)) {
+              latchedCancelError = 'AGENT_RUN_CANCELLED'
+              return latchedCancelError
+            }
+            if (operationQueue.isOperationCancelled(operation.operationId)) {
+              operationQueue.clearOperation(operation.operationId)
+              latchedCancelError = 'AGENT_OPERATION_CANCELLED'
+              return latchedCancelError
+            }
+            return null
+          },
+        }
         const needsExcelOps = state.kind === 'excel'
           || operation.action === 'setCellValue'
           || operation.action === 'setCells'
@@ -1534,6 +1564,15 @@ export const documentBridge = {
           if (!stillCurrent()) {
             return stale()
           }
+          const preloadCancelError = executionGuard.isCancelled()
+          if (preloadCancelError) {
+            emitDocumentEvent('operation-rejected', operation, { message: preloadCancelError })
+            return {
+              ...buildCancelledResult(preloadCancelError),
+              operationId,
+              revision: state.revision,
+            }
+          }
           if (
             operation.action !== 'readDocument'
             && expectedRevision !== undefined
@@ -1544,7 +1583,13 @@ export const documentBridge = {
               baseRevision: expectedRevision,
               message,
             })
-            return { success: false, operationId, revision: state.revision, error: message }
+            return {
+              success: false,
+              operationId,
+              revision: state.revision,
+              errorCode: 'REVISION_CONFLICT',
+              error: message,
+            }
           }
         }
         if (
@@ -1589,23 +1634,19 @@ export const documentBridge = {
             : null
         try {
           // A listener can switch tabs synchronously while handling preparation.
-          if (!stillCurrent()) return stale()
-          const revisionBeforeExec = state.revision
-          const expectedGeneration = (boundTarget ? boundTarget.generation : generation) ?? documentGeneration
-          const executionGuard: ExecutionGuard = {
-            stillCurrent,
-            expectedGeneration,
-            isCancelled: () => {
-              if (operationQueue.isCancelled(operation.runId)) {
-                return 'AGENT_RUN_CANCELLED'
-              }
-              if (operationQueue.isOperationCancelled(operation.operationId)) {
-                operationQueue.clearOperation(operation.operationId)
-                return 'AGENT_OPERATION_CANCELLED'
-              }
-              return null
-            },
+          if (!stillCurrent()) {
+            return stale()
           }
+          const preparedCancelError = executionGuard.isCancelled()
+          if (preparedCancelError) {
+            emitDocumentEvent('operation-rejected', operation, { message: preparedCancelError })
+            return {
+              ...buildCancelledResult(preparedCancelError),
+              operationId,
+              revision: state.revision,
+            }
+          }
+          const revisionBeforeExec = state.revision
           if (isMutatingOp) {
             lastAgentWorkbookFingerprint = null
             agentMutating = true
@@ -2497,21 +2538,21 @@ async function executeVisibleCommand(
   switch (command.action) {
     case 'insertText':
     case 'appendParagraph':
-      return insertDocumentText(command)
+      return insertDocumentText(command, guard)
     case 'replaceText':
-      return replaceDocumentText(command)
+      return replaceDocumentText(command, guard)
     case 'readDocument':
       return readDocument(command)
     case 'formatText':
-      return formatDocumentText(command)
+      return formatDocumentText(command, guard)
     case 'editTable':
-      return editDocumentTable(command)
+      return editDocumentTable(command, guard)
     case 'deleteBlock':
-      return deleteDocumentBlock(command)
+      return deleteDocumentBlock(command, guard)
     case 'setCellValue':
-      return setCell(command)
+      return setCell(command, guard)
     case 'setCells':
-      return setCells(command)
+      return setCells(command, guard)
     default:
       return { success: false, error: `Unknown action: ${command.action}` }
   }
@@ -2667,7 +2708,10 @@ function executeCodeReplaceSearch(command: AgentEditCommand): DocumentOperationR
   return { success: true, changed: true, replaced: matches.length, content: editor.getValue() }
 }
 
-async function insertDocumentText(command: AgentEditCommand): Promise<unknown> {
+async function insertDocumentText(
+  command: AgentEditCommand,
+  guard?: ExecutionGuard,
+): Promise<unknown> {
   const text = command.text || ''
   const append = command.action === 'appendParagraph'
   const position = append ? 'end' : (command.position ?? 'cursor')
@@ -2689,6 +2733,10 @@ async function insertDocumentText(command: AgentEditCommand): Promise<unknown> {
     const adapter = state.pdfAdapter
     const insertText = adapter?.insertText
     if (adapter && insertText) {
+      const cancelError = guard?.isCancelled()
+      if (cancelError) {
+        return buildCancelledResult(cancelError)
+      }
       return await invokeWithSyncSuppression(() => insertText.call(adapter, text, position))
     }
     return { success: false, changed: false, error: 'PDF text insertion is not available for this document' }
@@ -2703,10 +2751,17 @@ async function insertDocumentText(command: AgentEditCommand): Promise<unknown> {
   if (documentGeneration !== expectedGeneration) {
     return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
   }
+  const cancelError = guard?.isCancelled()
+  if (cancelError) {
+    return buildCancelledResult(cancelError)
+  }
   return insertWordContentEnhanced(state.superdoc?.activeEditor, command)
 }
 
-async function replaceDocumentText(command: AgentEditCommand): Promise<unknown> {
+async function replaceDocumentText(
+  command: AgentEditCommand,
+  guard?: ExecutionGuard,
+): Promise<unknown> {
   const search = command.search || ''
   const replace = command.replace || ''
   const all = command.all
@@ -2727,6 +2782,10 @@ async function replaceDocumentText(command: AgentEditCommand): Promise<unknown> 
     const adapter = state.pdfAdapter
     const replaceText = adapter?.replaceText
     if (adapter && replaceText) {
+      const cancelError = guard?.isCancelled()
+      if (cancelError) {
+        return buildCancelledResult(cancelError)
+      }
       const options: PdfReplaceTextOptions = {
         ...(command.occurrence !== undefined ? { occurrence: command.occurrence } : {}),
         ...(command.before !== undefined ? { before: command.before } : {}),
@@ -2752,10 +2811,17 @@ async function replaceDocumentText(command: AgentEditCommand): Promise<unknown> 
   if (documentGeneration !== expectedGeneration) {
     return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
   }
+  const cancelError = guard?.isCancelled()
+  if (cancelError) {
+    return buildCancelledResult(cancelError)
+  }
   return replaceWordTextEnhanced(state.superdoc?.activeEditor, command)
 }
 
-async function formatDocumentText(command: AgentEditCommand): Promise<unknown> {
+async function formatDocumentText(
+  command: AgentEditCommand,
+  guard?: ExecutionGuard,
+): Promise<unknown> {
   if (state.kind !== 'word') {
     return { success: false, changed: false, error: 'format_text is only supported for Word documents' }
   }
@@ -2764,10 +2830,17 @@ async function formatDocumentText(command: AgentEditCommand): Promise<unknown> {
   if (documentGeneration !== expectedGeneration || state.kind !== 'word') {
     return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
   }
+  const cancelError = guard?.isCancelled()
+  if (cancelError) {
+    return buildCancelledResult(cancelError)
+  }
   return formatWordTextEnhanced(state.superdoc?.activeEditor, command)
 }
 
-async function editDocumentTable(command: AgentEditCommand): Promise<unknown> {
+async function editDocumentTable(
+  command: AgentEditCommand,
+  guard?: ExecutionGuard,
+): Promise<unknown> {
   if (state.kind !== 'word') {
     return { success: false, changed: false, error: 'edit_table is only supported for Word documents' }
   }
@@ -2776,10 +2849,17 @@ async function editDocumentTable(command: AgentEditCommand): Promise<unknown> {
   if (documentGeneration !== expectedGeneration || state.kind !== 'word') {
     return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
   }
+  const cancelError = guard?.isCancelled()
+  if (cancelError) {
+    return buildCancelledResult(cancelError)
+  }
   return editWordTableEnhanced(state.superdoc?.activeEditor, command)
 }
 
-async function deleteDocumentBlock(command: AgentEditCommand): Promise<unknown> {
+async function deleteDocumentBlock(
+  command: AgentEditCommand,
+  guard?: ExecutionGuard,
+): Promise<unknown> {
   if (state.kind !== 'word') {
     return { success: false, changed: false, error: 'delete_block is only supported for Word documents' }
   }
@@ -2787,6 +2867,10 @@ async function deleteDocumentBlock(command: AgentEditCommand): Promise<unknown> 
   const { deleteWordBlockEnhanced } = await loadWordDocumentOps()
   if (documentGeneration !== expectedGeneration || state.kind !== 'word') {
     return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
+  }
+  const cancelError = guard?.isCancelled()
+  if (cancelError) {
+    return buildCancelledResult(cancelError)
   }
   return deleteWordBlockEnhanced(state.superdoc?.activeEditor, command)
 }
@@ -3215,7 +3299,10 @@ registerReadonlyLocatorBridgeProvider({
   locateActive: async (target) => (await documentBridge.locate(target)) === true,
 })
 
-async function setCell(command: AgentEditCommand): Promise<unknown> {
+async function setCell(
+  command: AgentEditCommand,
+  guard?: ExecutionGuard,
+): Promise<unknown> {
   if (!state.workbook) {
     return { success: false, error: 'Excel editor not ready' }
   }
@@ -3224,10 +3311,17 @@ async function setCell(command: AgentEditCommand): Promise<unknown> {
   if (documentGeneration !== expectedGeneration || !state.workbook) {
     return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
   }
+  const cancelError = guard?.isCancelled()
+  if (cancelError) {
+    return buildCancelledResult(cancelError)
+  }
   return setExcelCellValue(state.workbook, command)
 }
 
-async function setCells(command: AgentEditCommand): Promise<unknown> {
+async function setCells(
+  command: AgentEditCommand,
+  guard?: ExecutionGuard,
+): Promise<unknown> {
   if (!state.workbook) {
     return { success: false, error: 'Excel editor not ready' }
   }
@@ -3235,6 +3329,10 @@ async function setCells(command: AgentEditCommand): Promise<unknown> {
   const { setExcelCellsBatch } = await excelDocumentOpsLoader.load()
   if (documentGeneration !== expectedGeneration || !state.workbook) {
     return { success: false, stale: true, error: 'STALE_DOCUMENT_TARGET' }
+  }
+  const cancelError = guard?.isCancelled()
+  if (cancelError) {
+    return buildCancelledResult(cancelError)
   }
   return setExcelCellsBatch(state.workbook, command)
 }

@@ -9490,6 +9490,499 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifySingleStepAsyncWriteCancellationAndExcelConflict(): Promise<void> {
+  const createDeferred = <T = void>() => {
+    let resolve!: (value: T | PromiseLike<T>) => void
+    const promise = new Promise<T>((res) => {
+      resolve = res
+    })
+    return { promise, resolve }
+  }
+
+  try {
+    // 1. Word 单步写（replaceText / insertText / formatText / editTable / deleteBlock）
+    //    在 wordDocumentOps 加载挂起期间触发 cancelRun / cancelOperation 均被拦截，不落盘、不递增 revision。
+    let wordWriteCallbackCalls = 0
+    const makeWordEditor = () => {
+      const tr = {
+        insertText: () => tr,
+      }
+      return {
+        activeEditor: {
+          state: {
+            doc: {
+              content: { size: 16 },
+              textContent: 'Initial Word content',
+              descendants(visitor: (node: { isText: boolean; text: string }, position: number) => void) {
+                visitor({ isText: true, text: 'Initial Word content' }, 1)
+              },
+            },
+            tr,
+          },
+          view: {
+            dispatch() {
+              wordWriteCallbackCalls += 1
+            },
+          },
+          commands: {
+            insertContent() {
+              wordWriteCallbackCalls += 1
+              return true
+            },
+            insertContentAt() {
+              wordWriteCallbackCalls += 1
+              return true
+            },
+          },
+        },
+      }
+    }
+
+    const realWordOps = await import('../src/lightweight-office/agent/word-document-ops')
+    const wordCases: Array<{
+      label: string
+      cancelMode: 'run' | 'operation'
+      command: Parameters<typeof documentBridge.execute>[0]
+    }> = [
+      {
+        label: 'replaceText + cancelRun',
+        cancelMode: 'run',
+        command: { action: 'replaceText', search: 'Initial', replace: 'Updated' },
+      },
+      {
+        label: 'insertText + cancelOperation',
+        cancelMode: 'operation',
+        command: { action: 'insertText', text: 'Appended text' },
+      },
+      {
+        label: 'formatText + cancelRun',
+        cancelMode: 'run',
+        command: { action: 'formatText', search: 'Initial', bold: true },
+      },
+      {
+        label: 'editTable + cancelOperation',
+        cancelMode: 'operation',
+        command: { action: 'editTable', operation: 'set_cell', tableIndex: 1, row: 1, col: 1, text: 'X' },
+      },
+      {
+        label: 'deleteBlock + cancelRun',
+        cancelMode: 'run',
+        command: { action: 'deleteBlock', search: 'Initial' },
+      },
+    ]
+
+    for (let idx = 0; idx < wordCases.length; idx += 1) {
+      const testCase = wordCases[idx]
+      const gate = createDeferred<void>()
+      const loaderEntered = createDeferred<void>()
+      let wrappedOpsCalls = 0
+
+      setDocumentBridgeModuleLoadersForTesting({
+        wordDocumentOps: async () => {
+          loaderEntered.resolve()
+          await gate.promise
+          return {
+            ...realWordOps,
+            insertWordContentEnhanced: (...args: Parameters<typeof realWordOps.insertWordContentEnhanced>) => {
+              wrappedOpsCalls += 1
+              return realWordOps.insertWordContentEnhanced(...args)
+            },
+            replaceWordTextEnhanced: (...args: Parameters<typeof realWordOps.replaceWordTextEnhanced>) => {
+              wrappedOpsCalls += 1
+              return realWordOps.replaceWordTextEnhanced(...args)
+            },
+            formatWordTextEnhanced: (...args: Parameters<typeof realWordOps.formatWordTextEnhanced>) => {
+              wrappedOpsCalls += 1
+              return realWordOps.formatWordTextEnhanced(...args)
+            },
+            editWordTableEnhanced: (...args: Parameters<typeof realWordOps.editWordTableEnhanced>) => {
+              wrappedOpsCalls += 1
+              return realWordOps.editWordTableEnhanced(...args)
+            },
+            deleteWordBlockEnhanced: (...args: Parameters<typeof realWordOps.deleteWordBlockEnhanced>) => {
+              wrappedOpsCalls += 1
+              return realWordOps.deleteWordBlockEnhanced(...args)
+            },
+          }
+        },
+      })
+
+      const filePath = `/tmp/wae-cancel-word-${idx}.docx`
+      const runId = `cancel-word-run-${idx}`
+      const operationId = `cancel-word-op-${idx}`
+      documentBridge.setWord(makeWordEditor() as never, filePath)
+      documentBridge.beginRun(runId, filePath)
+      const revBefore = documentBridge.getState().revision
+
+      const execPromise = documentBridge.execute({
+        ...testCase.command,
+        runId,
+        operationId,
+      })
+      await loaderEntered.promise
+      if (testCase.cancelMode === 'run') {
+        documentBridge.cancelRun(runId)
+      } else {
+        documentBridge.cancelOperation(operationId)
+      }
+      gate.resolve()
+
+      const res = await execPromise as {
+        success: boolean
+        changed?: boolean
+        cancelled?: boolean
+        error?: string
+        revision?: number
+      }
+      assert.equal(res.success, false, `${testCase.label}: expected success=false`)
+      assert.equal(res.changed, false, `${testCase.label}: expected changed=false`)
+      assert.equal(res.cancelled, true, `${testCase.label}: expected cancelled=true`)
+      assert.equal(
+        res.error,
+        testCase.cancelMode === 'run' ? 'AGENT_RUN_CANCELLED' : 'AGENT_OPERATION_CANCELLED',
+        `${testCase.label}: expected matching cancellation error`,
+      )
+      assert.equal(wrappedOpsCalls, 0, `${testCase.label}: write op must not be invoked after cancel`)
+      assert.equal(wordWriteCallbackCalls, 0, `${testCase.label}: editor must not be mutated after cancel`)
+      assert.equal(documentBridge.getState().revision, revBefore, `${testCase.label}: revision must stay unchanged`)
+
+      documentBridge.endRun(runId)
+      documentBridge.clear()
+    }
+
+    // 2. Excel 单步写（setCellValue / setCells）在 excelDocumentOps 或 excelDirty 加载挂起期间：
+    //    (a) 触发取消时不修改工作簿、不递增版本；
+    //    (b) 加载期间发生外部版本漂移（markUserEdit）时返回 errorCode: 'REVISION_CONFLICT'。
+    const createExcelFixture = () => {
+      const sheetData: Array<Array<{ v?: unknown; m?: string } | null>> = [
+        [{ v: 'A1', m: 'A1' }, { v: 10, m: '10' }],
+        [{ v: 'A2', m: 'A2' }, { v: 20, m: '20' }],
+      ]
+      let setCellCalls = 0
+      const workbook = {
+        getAllSheets() {
+          return [{ id: 'sheet-1', name: 'Sheet1', status: 1, data: sheetData }]
+        },
+        setCellValue(row: number, col: number, value: unknown) {
+          setCellCalls += 1
+          while (sheetData.length <= row) {
+            sheetData.push([])
+          }
+          sheetData[row][col] = { v: value, m: String(value ?? '') }
+        },
+        setSelection() {},
+        scroll() {},
+      }
+      return { sheetData, workbook, getSetCellCalls: () => setCellCalls }
+    }
+
+    // 2a. setCellValue 在 excelDocumentOps 加载挂起期间触发 cancelOperation
+    {
+      const fixture = createExcelFixture()
+      const gate = createDeferred<void>()
+      const loaderEntered = createDeferred<void>()
+      setDocumentBridgeModuleLoadersForTesting({
+        excelDocumentOps: async () => {
+          loaderEntered.resolve()
+          await gate.promise
+          return import('../src/lightweight-office/agent/excel-document-ops')
+        },
+      })
+      const filePath = '/tmp/wae-cancel-excel-ops.xlsx'
+      const runId = 'cancel-excel-ops-run'
+      const operationId = 'cancel-excel-ops-op'
+      documentBridge.setExcel(fixture.workbook as never, filePath)
+      documentBridge.beginRun(runId, filePath)
+
+      const execPromise = documentBridge.execute({
+        action: 'setCellValue',
+        ref: 'Sheet1!B2',
+        value: 999,
+        runId,
+        operationId,
+      })
+      await loaderEntered.promise
+      documentBridge.cancelOperation(operationId)
+      gate.resolve()
+
+      const res = await execPromise as {
+        success: boolean
+        changed?: boolean
+        cancelled?: boolean
+        error?: string
+      }
+      assert.equal(res.success, false)
+      assert.equal(res.changed, false)
+      assert.equal(res.cancelled, true)
+      assert.equal(res.error, 'AGENT_OPERATION_CANCELLED')
+      assert.equal(fixture.getSetCellCalls(), 0)
+      assert.equal(fixture.sheetData[1][1]?.v, 20)
+      assert.equal(documentBridge.getState().revision, 0)
+
+      documentBridge.endRun(runId)
+      documentBridge.clear()
+    }
+
+    // 2b. setCells 在 excelDirty 加载挂起期间触发 cancelRun
+    {
+      const fixture = createExcelFixture()
+      const gate = createDeferred<void>()
+      const loaderEntered = createDeferred<void>()
+      setDocumentBridgeModuleLoadersForTesting({
+        excelDirty: async () => {
+          loaderEntered.resolve()
+          await gate.promise
+          return import('../src/lightweight-office/utils/excel-dirty')
+        },
+      })
+      const filePath = '/tmp/wae-cancel-excel-dirty.xlsx'
+      const runId = 'cancel-excel-dirty-run'
+      const operationId = 'cancel-excel-dirty-op'
+      documentBridge.setExcel(fixture.workbook as never, filePath)
+      documentBridge.beginRun(runId, filePath)
+
+      const execPromise = documentBridge.execute({
+        action: 'setCells',
+        cells: [
+          { ref: 'Sheet1!B1', value: 111 },
+          { ref: 'Sheet1!B2', value: 222 },
+        ],
+        runId,
+        operationId,
+      })
+      await loaderEntered.promise
+      documentBridge.cancelRun(runId)
+      gate.resolve()
+
+      const res = await execPromise as {
+        success: boolean
+        changed?: boolean
+        cancelled?: boolean
+        error?: string
+      }
+      assert.equal(res.success, false)
+      assert.equal(res.changed, false)
+      assert.equal(res.cancelled, true)
+      assert.equal(res.error, 'AGENT_RUN_CANCELLED')
+      assert.equal(fixture.getSetCellCalls(), 0)
+      assert.equal(fixture.sheetData[0][1]?.v, 10)
+      assert.equal(fixture.sheetData[1][1]?.v, 20)
+      assert.equal(documentBridge.getState().revision, 0)
+
+      documentBridge.endRun(runId)
+      documentBridge.clear()
+    }
+
+    // 2c. Excel 预加载期间发生外部版本漂移返回 errorCode: 'REVISION_CONFLICT'
+    {
+      const fixture = createExcelFixture()
+      const gate = createDeferred<void>()
+      const loaderEntered = createDeferred<void>()
+      setDocumentBridgeModuleLoadersForTesting({
+        excelDocumentOps: async () => {
+          loaderEntered.resolve()
+          await gate.promise
+          return import('../src/lightweight-office/agent/excel-document-ops')
+        },
+      })
+      const filePath = '/tmp/wae-excel-preload-conflict.xlsx'
+      const runId = 'excel-preload-conflict-run'
+      documentBridge.setExcel(fixture.workbook as never, filePath)
+      documentBridge.beginRun(runId, filePath)
+
+      const execPromise = documentBridge.execute({
+        action: 'setCellValue',
+        ref: 'Sheet1!B2',
+        value: 777,
+        baseRevision: 0,
+        runId,
+        operationId: 'excel-preload-conflict-op',
+      })
+      await loaderEntered.promise
+      documentBridge.markUserEdit()
+      gate.resolve()
+
+      const res = await execPromise as {
+        success: boolean
+        errorCode?: string
+        error?: string
+        revision?: number
+      }
+      assert.equal(res.success, false)
+      assert.equal(res.errorCode, 'REVISION_CONFLICT')
+      assert.match(res.error ?? '', /Document revision conflict: expected 0, current 1/)
+      assert.equal(res.revision, 1)
+      assert.equal(fixture.getSetCellCalls(), 0)
+      assert.equal(fixture.sheetData[1][1]?.v, 20)
+
+      documentBridge.endRun(runId)
+      documentBridge.clear()
+    }
+
+    // 3. PDF 单步写（insertText / replaceText）在 operation-prepared 监听中触发取消时返回 cancelled: true 且不调用适配器写方法
+    {
+      let pdfInsertCalls = 0
+      let pdfReplaceCalls = 0
+      const pdfAdapter: PdfDocumentBridgeAdapter = {
+        readDocument: async () => 'PDF body text',
+        insertText: async () => {
+          pdfInsertCalls += 1
+          return { success: true, changed: true }
+        },
+        replaceText: async () => {
+          pdfReplaceCalls += 1
+          return { success: true, changed: true, replaced: 1 }
+        },
+      }
+      const filePath = '/tmp/wae-cancel-pdf-prepared.pdf'
+      const runId = 'cancel-pdf-prepared-run'
+      documentBridge.setPdfAdapter(pdfAdapter, filePath)
+      documentBridge.beginRun(runId, filePath)
+
+      const unsubscribe = documentBridge.subscribeDocumentEvents((event) => {
+        if (event.type === 'operation-prepared' && event.operationId === 'cancel-pdf-insert-op') {
+          documentBridge.cancelOperation('cancel-pdf-insert-op')
+        }
+        if (event.type === 'operation-prepared' && event.operationId === 'cancel-pdf-replace-op') {
+          documentBridge.cancelRun(runId)
+        }
+      })
+
+      try {
+        const insertRes = await documentBridge.execute({
+          action: 'insertText',
+          text: 'Should not insert',
+          runId,
+          operationId: 'cancel-pdf-insert-op',
+        }) as { success: boolean; changed?: boolean; cancelled?: boolean; error?: string }
+        assert.equal(insertRes.success, false)
+        assert.equal(insertRes.changed, false)
+        assert.equal(insertRes.cancelled, true)
+        assert.equal(insertRes.error, 'AGENT_OPERATION_CANCELLED')
+        assert.equal(pdfInsertCalls, 0)
+        assert.equal(documentBridge.getState().revision, 0)
+
+        const replaceRes = await documentBridge.execute({
+          action: 'replaceText',
+          search: 'PDF body',
+          replace: 'Updated',
+          runId,
+          operationId: 'cancel-pdf-replace-op',
+        }) as { success: boolean; changed?: boolean; cancelled?: boolean; error?: string }
+        assert.equal(replaceRes.success, false)
+        assert.equal(replaceRes.changed, false)
+        assert.equal(replaceRes.cancelled, true)
+        assert.equal(replaceRes.error, 'AGENT_RUN_CANCELLED')
+        assert.equal(pdfReplaceCalls, 0)
+        assert.equal(documentBridge.getState().revision, 0)
+      } finally {
+        unsubscribe()
+        documentBridge.endRun(runId)
+        documentBridge.clear()
+      }
+    }
+
+    // 4. executeBatchEdits 子步骤内（含 wordDocumentOps 异步加载期间）触发 cancelOperation 时，
+    //    executionGuard 的锁存语义确保批处理失败分支二次检查仍保留 cancelled: true。
+    {
+      let pdfStep1Calls = 0
+      let pdfStep2Calls = 0
+      let pdfUndoCalls = 0
+      const runId = 'batch-substep-cancel-op-run'
+      const operationId = 'batch-substep-cancel-op-id'
+      const pdfAdapter: PdfDocumentBridgeAdapter = {
+        readDocument: async () => 'Alpha\nBeta',
+        replaceText: async (search) => {
+          if (search === 'Alpha') {
+            pdfStep1Calls += 1
+            // 在子步骤 1 执行期间取消当前 batch operationId，验证批处理保留 cancelled: true 且回滚
+            documentBridge.cancelOperation(operationId)
+            return { success: true, changed: true, replaced: 1 }
+          }
+          pdfStep2Calls += 1
+          return { success: true, changed: true, replaced: 1 }
+        },
+        undoSteps: async () => {
+          pdfUndoCalls += 1
+          return true
+        },
+      }
+      const filePath = '/tmp/wae-batch-cancel-op.pdf'
+      documentBridge.setPdfAdapter(pdfAdapter, filePath)
+      documentBridge.beginRun(runId, filePath)
+
+      const batchRes = await documentBridge.execute({
+        action: 'batchEdits',
+        runId,
+        operationId,
+        edits: [
+          { action: 'replaceText', search: 'Alpha', replace: 'Alpha1' },
+          { action: 'replaceText', search: 'Beta', replace: 'Beta1' },
+        ],
+      }) as {
+        success: boolean
+        cancelled?: boolean
+        rolledBack?: boolean
+        error?: string
+      }
+      assert.equal(batchRes.success, false)
+      assert.equal(batchRes.cancelled, true)
+      assert.equal(batchRes.error, 'AGENT_OPERATION_CANCELLED')
+      assert.equal(pdfStep1Calls, 1)
+      assert.equal(pdfStep2Calls, 0)
+      assert.equal(pdfUndoCalls, 1)
+      assert.equal(batchRes.rolledBack, true)
+      assert.equal(documentBridge.getState().revision, 0)
+
+      documentBridge.endRun(runId)
+      documentBridge.clear()
+    }
+
+    // 4b. executeBatchEdits 子步骤在单步失败分支二次检测 cancelOperation 时，
+    //     latchedCancelError 保证即使 operationQueue 标记已被单步消费，批处理结果仍保留 cancelled: true。
+    {
+      let pdfReplaceCalls = 0
+      const runId = 'batch-fail-branch-latch-run'
+      const operationId = 'batch-fail-branch-latch-op'
+      const pdfAdapter: PdfDocumentBridgeAdapter = {
+        readDocument: async () => 'Hello PDF',
+        replaceText: async () => {
+          pdfReplaceCalls += 1
+          documentBridge.cancelOperation(operationId)
+          return { success: false, changed: false, error: 'SIMULATED_STEP_FAILURE' }
+        },
+      }
+      const filePath = '/tmp/wae-batch-latch-op.pdf'
+      documentBridge.setPdfAdapter(pdfAdapter, filePath)
+      documentBridge.beginRun(runId, filePath)
+
+      const batchRes = await documentBridge.execute({
+        action: 'batchEdits',
+        runId,
+        operationId,
+        edits: [
+          { action: 'replaceText', search: 'Hello', replace: 'World' },
+        ],
+      }) as {
+        success: boolean
+        cancelled?: boolean
+        error?: string
+      }
+      assert.equal(batchRes.success, false)
+      assert.equal(batchRes.cancelled, true)
+      assert.equal(batchRes.error, 'AGENT_OPERATION_CANCELLED')
+      assert.equal(pdfReplaceCalls, 1)
+      assert.equal(documentBridge.getState().revision, 0)
+
+      documentBridge.endRun(runId)
+      documentBridge.clear()
+    }
+  } finally {
+    setDocumentBridgeModuleLoadersForTesting(null)
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +10019,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifySingleStepAsyncWriteCancellationAndExcelConflict()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
