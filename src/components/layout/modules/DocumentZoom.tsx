@@ -66,7 +66,18 @@ interface DocumentZoomValue {
   setZoomPercent: (percent: number) => void
 }
 
-const DocumentZoomContext = createContext<DocumentZoomValue | null>(null)
+const noop = () => {}
+
+const FALLBACK_DOCUMENT_ZOOM: DocumentZoomValue = {
+  zoom: DEFAULT_ZOOM,
+  percent: 100,
+  zoomIn: noop,
+  zoomOut: noop,
+  zoomReset: noop,
+  setZoomPercent: noop,
+}
+
+const DocumentZoomContext = createContext<DocumentZoomValue>(FALLBACK_DOCUMENT_ZOOM)
 
 export {
   invokeDocumentZoomCommand,
@@ -76,18 +87,7 @@ export {
 }
 
 export function useDocumentZoom(): DocumentZoomValue {
-  const value = useContext(DocumentZoomContext)
-  if (!value) {
-    return {
-      zoom: DEFAULT_ZOOM,
-      percent: 100,
-      zoomIn: () => {},
-      zoomOut: () => {},
-      zoomReset: () => {},
-      setZoomPercent: () => {},
-    }
-  }
-  return value
+  return useContext(DocumentZoomContext)
 }
 
 /**
@@ -149,10 +149,7 @@ export function DocumentZoom({ children }: DocumentZoomProps) {
   const setZoomPercent = useCallback(
     (percent: number) => {
       if (!Number.isFinite(percent) || percent <= 0) return
-      const next = clampZoom(percent / 100)
-      // 编辑器回写同值时不重复触发（避免 setZoom ↔ zoomChange 往返）
-      if (Math.abs(next - zoomRef.current) < 0.005) return
-      applyZoom(next)
+      applyZoom(percent / 100)
     },
     [applyZoom],
   )
