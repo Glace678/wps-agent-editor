@@ -97,6 +97,7 @@ export const STRUCTURAL_TESTS = [
   'test-excel-defined-names-runtime.ts',
   'test-excel-delete-sheet-refs.ts',
   'test-excel-dirty-fingerprint.mjs',
+  'test-excel-escape-toolbar-popups.ts',
   'test-excel-features-roundtrip.ts',
   'test-excel-fill-regressions.mjs',
   'test-excel-font-picker-search-pin.mjs',

@@ -580,6 +580,7 @@ export function ExcelCircularColorPicker({
   return (
     <div
       className="excel-circular-color-picker"
+      data-excel-toolbar-popup="true"
       data-selected-color={currentHex}
       onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
@@ -747,6 +748,7 @@ function disposeActiveRoot(container: HTMLElement) {
     // FortuneSheet can remove the popup children before our decorator re-runs.
   }
   activeRoots.delete(container)
+  delete container.dataset.excelToolbarPopup
 }
 
 function getLegacyColorPickerElements(container: HTMLElement) {
@@ -789,6 +791,7 @@ export function mountExcelCircularColorPicker(
     delete container.dataset.excelCircularColorPickerMounted
   }
   container.dataset.excelCircularColorPickerMounted = 'true'
+  container.dataset.excelToolbarPopup = 'true'
 
   // Look for native input[type="color"] to get the initial color
   const { nativeInput } = getLegacyColorPickerElements(container)
@@ -925,5 +928,6 @@ export function unmountExcelCircularColorPicker(container: HTMLElement): void {
     root.unmount()
     activeRoots.delete(container)
     delete container.dataset.excelCircularColorPickerMounted
+    delete container.dataset.excelToolbarPopup
   }
 }

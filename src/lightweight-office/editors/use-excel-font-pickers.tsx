@@ -105,6 +105,7 @@ export function useExcelFontPickers({
 
       popup.dataset.excelPickerSearchReady = 'true'
       popup.dataset.excelPickerKind = kind
+      popup.dataset.excelToolbarPopup = 'true'
       const controller = new AbortController()
       const { signal } = controller
       let focusFrame: number | null = null
@@ -246,6 +247,7 @@ export function useExcelFontPickers({
           }
           delete popup.dataset.excelPickerSearchReady
           delete popup.dataset.excelPickerKind
+          delete popup.dataset.excelToolbarPopup
         })
         return
       }
@@ -501,6 +503,7 @@ export function useExcelFontPickers({
         empty.remove()
         delete popup.dataset.excelPickerSearchReady
         delete popup.dataset.excelPickerKind
+        delete popup.dataset.excelToolbarPopup
       })
     }
 
@@ -548,6 +551,7 @@ export function useExcelFontPickers({
       }
 
       input.style.display = 'inline-block'
+      input.dataset.excelToolbarPopup = 'true'
       input.value = currentText
 
       const api = workbookRef.current
@@ -588,6 +592,7 @@ export function useExcelFontPickers({
         }
         if (input) {
           input.style.display = 'none'
+          delete input.dataset.excelToolbarPopup
           input.removeEventListener('keydown', onKeyDown)
           input.removeEventListener('blur', onBlur)
           input.removeEventListener('input', onInput)
