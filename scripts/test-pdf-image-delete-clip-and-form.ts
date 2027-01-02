@@ -155,6 +155,87 @@ function saveDocBytes(doc: InstanceType<typeof mupdf.PDFDocument>): Uint8Array {
   }
 }
 
+function countNonWhitePixels(state: OpenDocumentState, pageIndex: number): number {
+  const page = state.document.loadPage(pageIndex)
+  try {
+    const pm = page.toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false, true)
+    try {
+      const pixels = pm.getPixels()
+      let count = 0
+      for (let i = 0; i < pixels.length; i += 3) {
+        if (pixels[i] < 250 || pixels[i + 1] < 250 || pixels[i + 2] < 250) {
+          count += 1
+        }
+      }
+      return count
+    } finally {
+      pm.destroy()
+    }
+  } finally {
+    destroyObject(page)
+  }
+}
+
+function readPageContentsText(state: OpenDocumentState, pageIndex: number): string {
+  const page = state.document.loadPage(pageIndex)
+  try {
+    return withPdfHandles((own) => {
+      const pageObj = own(page.getObject())
+      const contents = own(pageObj.get('Contents'))
+      const decoder = new TextDecoder('latin1')
+      const readStream = (obj: InstanceType<typeof mupdf.PDFObject>): string => {
+        const buf = obj.readStream()
+        try {
+          return decoder.decode(buf.asUint8Array())
+        } finally {
+          buf.destroy()
+        }
+      }
+      if (contents.isStream()) {
+        return readStream(contents)
+      }
+      if (contents.isArray()) {
+        const parts: string[] = []
+        for (let i = 0; i < contents.length; i += 1) {
+          const entry = own(contents.get(i))
+          if (entry.isStream()) {
+            parts.push(readStream(entry))
+          }
+        }
+        return parts.join('\n')
+      }
+      return ''
+    })
+  } finally {
+    destroyObject(page)
+  }
+}
+
+function buildSharedSingleContentsFormPdf(): Uint8Array {
+  return withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const im1 = own(addSolidImage(doc, 80))
+    const form = own(makeFormXObject(
+      doc,
+      { Im1: im1 },
+      [0, 0, 300, 400],
+      'q 100 0 0 100 60 180 cm /Im1 Do Q',
+    ))
+    const sharedContents = own(doc.addStream('/Fm1 Do', {}))
+
+    for (let p = 0; p < 2; p += 1) {
+      const res = own(doc.newDictionary())
+      const xobjs = own(doc.newDictionary())
+      xobjs.put('Fm1', form)
+      res.put('XObject', xobjs)
+      const pageObj = own(doc.addPage([0, 0, 300, 400], 0, res, ''))
+      pageObj.put('Contents', sharedContents)
+      doc.insertPage(-1, pageObj)
+    }
+    return saveDocBytes(doc)
+  })
+}
+
 // 1. Clipped overlapping images (re W n) + WAE annotation + undo/redo
 function testClippedOverlappingImages(): void {
   const pdfBytes = withPdfHandles((own) => {
@@ -625,6 +706,171 @@ function testCompressedInlineImageOverlapGuard(): void {
   }
 }
 
+// 11. Shared single indirect /Contents stream across pages with Form XObject delete + save/reopen + undo/redo
+function testSharedSingleContentsFormDelete(): void {
+  const pdfBytes = buildSharedSingleContentsFormPdf()
+  const state = createState(pdfBytes)
+  try {
+    const p0Before = getPageImageRects(state, 0)
+    const p1Before = getPageImageRects(state, 1)
+    assert.equal(p0Before.length, 1, 'shared-single-delete: page 0 expected 1 image before deletion')
+    assert.equal(p1Before.length, 1, 'shared-single-delete: page 1 expected 1 image before deletion')
+    const p1PixelsBefore = countNonWhitePixels(state, 1)
+    assert.ok(p1PixelsBefore > 0, 'shared-single-delete: page 1 must render non-white pixels before deletion')
+
+    withOperation(state, 'delete-shared-contents-form', () => {
+      deletePageImage(state, 0, p0Before[0])
+    })
+
+    const savedBytes = saveDocBytes(state.document)
+    const reopened = createState(savedBytes)
+    try {
+      const p0After = getPageImageRects(reopened, 0)
+      const p1After = getPageImageRects(reopened, 1)
+      const p1PixelsAfter = countNonWhitePixels(reopened, 1)
+      const p1Contents = readPageContentsText(reopened, 1)
+
+      assert.equal(p0After.length, 0, 'shared-single-delete: page 0 image must be deleted after reopen')
+      assert.equal(p1After.length, 1, 'shared-single-delete: page 1 image must remain intact after reopen')
+      assert.ok(rectsClose(p1After[0], p1Before[0]), 'shared-single-delete: page 1 image rect must be unchanged')
+      assert.equal(p1PixelsAfter, p1PixelsBefore, 'shared-single-delete: page 1 rendered pixels must remain unchanged')
+      assert.ok(!p1Contents.includes('WaeFm1'), 'shared-single-delete: page 1 /Contents must not reference WaeFm1')
+    } finally {
+      destroyState(reopened)
+    }
+
+    state.document.undo()
+    assert.equal(getPageImageRects(state, 0).length, 1, 'shared-single-delete: undo must restore page 0 image')
+    assert.equal(getPageImageRects(state, 1).length, 1, 'shared-single-delete: undo must keep page 1 image intact')
+
+    state.document.redo()
+    assert.equal(getPageImageRects(state, 0).length, 0, 'shared-single-delete: redo must remove page 0 image again')
+    assert.equal(getPageImageRects(state, 1).length, 1, 'shared-single-delete: redo must keep page 1 image intact')
+  } finally {
+    destroyState(state)
+  }
+}
+
+// 12. Shared single indirect /Contents stream across pages with Form XObject replace + save/reopen
+function testSharedSingleContentsFormReplace(): void {
+  const pdfBytes = buildSharedSingleContentsFormPdf()
+  const state = createState(pdfBytes)
+  try {
+    const p0Before = getPageImageRects(state, 0)
+    const p1Before = getPageImageRects(state, 1)
+    assert.equal(p0Before.length, 1, 'shared-single-replace: page 0 expected 1 image before replace')
+    assert.equal(p1Before.length, 1, 'shared-single-replace: page 1 expected 1 image before replace')
+    const p1PixelsBefore = countNonWhitePixels(state, 1)
+    assert.ok(p1PixelsBefore > 0, 'shared-single-replace: page 1 must render non-white pixels before replace')
+
+    const replacedId = crypto.randomUUID()
+    const record: PdfImageAnnotationRecord = {
+      id: replacedId,
+      type: 'image',
+      pageIndex: 0,
+      rect: p0Before[0],
+      mimeType: 'image/png',
+    }
+    const pngData = buildSolidPng(160)
+
+    withOperation(state, 'replace-shared-contents-form', () => {
+      replacePageImage(state, 0, p0Before[0], record, pngData)
+    })
+
+    const savedBytes = saveDocBytes(state.document)
+    const reopened = createState(savedBytes)
+    try {
+      const p0After = getPageImageRects(reopened, 0)
+      const p1After = getPageImageRects(reopened, 1)
+      const p1PixelsAfter = countNonWhitePixels(reopened, 1)
+      const p1Contents = readPageContentsText(reopened, 1)
+
+      assert.equal(p0After.length, 0, 'shared-single-replace: page 0 content-stream image must be removed')
+      assert.ok(
+        getWaeAnnotationIds(reopened, 0).includes(replacedId),
+        'shared-single-replace: page 0 must contain replacement Stamp annotation after reopen',
+      )
+      assert.equal(p1After.length, 1, 'shared-single-replace: page 1 image must remain intact after reopen')
+      assert.ok(rectsClose(p1After[0], p1Before[0]), 'shared-single-replace: page 1 image rect must be unchanged')
+      assert.equal(p1PixelsAfter, p1PixelsBefore, 'shared-single-replace: page 1 rendered pixels must remain unchanged')
+      assert.ok(!p1Contents.includes('WaeFm1'), 'shared-single-replace: page 1 /Contents must not reference WaeFm1')
+    } finally {
+      destroyState(reopened)
+    }
+  } finally {
+    destroyState(state)
+  }
+}
+
+// 13. Shared /Contents array element across pages with Form XObject delete + adjacent stream preserved
+function testSharedArrayContentsFormDelete(): void {
+  const pdfBytes = withPdfHandles((own) => {
+    const doc = own(new mupdf.PDFDocument())
+    const imForm = own(addSolidImage(doc, 70))
+    const imExtra = own(addSolidImage(doc, 180))
+    const form = own(makeFormXObject(
+      doc,
+      { ImForm: imForm },
+      [0, 0, 300, 400],
+      'q 80 0 0 80 40 240 cm /ImForm Do Q',
+    ))
+    const sharedFormStream = own(doc.addStream('/Fm1 Do', {}))
+    const extraStream = own(doc.addStream('q 80 0 0 80 160 80 cm /ImExtra Do Q', {}))
+    const sharedArray = own(doc.newArray())
+    sharedArray.push(sharedFormStream)
+    sharedArray.push(extraStream)
+    const sharedArrayRef = own(doc.addObject(sharedArray))
+
+    for (let p = 0; p < 2; p += 1) {
+      const res = own(doc.newDictionary())
+      const xobjs = own(doc.newDictionary())
+      xobjs.put('Fm1', form)
+      xobjs.put('ImExtra', imExtra)
+      res.put('XObject', xobjs)
+      const pageObj = own(doc.addPage([0, 0, 300, 400], 0, res, ''))
+      pageObj.put('Contents', sharedArrayRef)
+      doc.insertPage(-1, pageObj)
+    }
+    return saveDocBytes(doc)
+  })
+
+  const state = createState(pdfBytes)
+  try {
+    const p0Before = getPageImageRects(state, 0)
+    const p1Before = getPageImageRects(state, 1)
+    assert.equal(p0Before.length, 2, 'shared-array-delete: page 0 expected 2 images before deletion')
+    assert.equal(p1Before.length, 2, 'shared-array-delete: page 1 expected 2 images before deletion')
+    const [formRect, extraRect] = p0Before
+    const p1PixelsBefore = countNonWhitePixels(state, 1)
+    assert.ok(p1PixelsBefore > 0, 'shared-array-delete: page 1 must render non-white pixels before deletion')
+
+    withOperation(state, 'delete-shared-array-form', () => {
+      deletePageImage(state, 0, formRect)
+    })
+
+    const savedBytes = saveDocBytes(state.document)
+    const reopened = createState(savedBytes)
+    try {
+      const p0After = getPageImageRects(reopened, 0)
+      const p1After = getPageImageRects(reopened, 1)
+      const p1PixelsAfter = countNonWhitePixels(reopened, 1)
+      const p1Contents = readPageContentsText(reopened, 1)
+
+      assert.equal(p0After.length, 1, 'shared-array-delete: page 0 must keep adjacent array stream image')
+      assert.ok(rectsClose(p0After[0], extraRect), 'shared-array-delete: page 0 remaining image must be ImExtra')
+      assert.equal(p1After.length, 2, 'shared-array-delete: page 1 must keep both images intact after reopen')
+      assert.ok(rectsClose(p1After[0], p1Before[0]), 'shared-array-delete: page 1 Form image rect must be unchanged')
+      assert.ok(rectsClose(p1After[1], p1Before[1]), 'shared-array-delete: page 1 extra image rect must be unchanged')
+      assert.equal(p1PixelsAfter, p1PixelsBefore, 'shared-array-delete: page 1 rendered pixels must remain unchanged')
+      assert.ok(!p1Contents.includes('WaeFm1'), 'shared-array-delete: page 1 /Contents must not reference WaeFm1')
+    } finally {
+      destroyState(reopened)
+    }
+  } finally {
+    destroyState(state)
+  }
+}
+
 async function main(): Promise<void> {
   await initializeMuPdf()
   testClippedOverlappingImages()
@@ -637,7 +883,10 @@ async function main(): Promise<void> {
   testCyclicFormXObjects()
   testReplaceClippedOverlappingImage()
   testCompressedInlineImageOverlapGuard()
-  console.log('test-pdf-image-delete-clip-and-form: all 10 regression cases passed')
+  testSharedSingleContentsFormDelete()
+  testSharedSingleContentsFormReplace()
+  testSharedArrayContentsFormDelete()
+  console.log('test-pdf-image-delete-clip-and-form: all 13 regression cases passed')
 }
 
 main().catch((error) => {

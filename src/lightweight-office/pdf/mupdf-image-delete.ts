@@ -999,10 +999,40 @@ function ensureWritableXObjects(
   return xobjCopy
 }
 
+function writePageContentStreams(
+  doc: InstanceType<typeof mupdf.PDFDocument>,
+  pageObj: InstanceType<typeof mupdf.PDFObject>,
+  collected: CollectedPageStreams,
+  updatedSlices: Map<number, Uint8Array>,
+  own: <V extends { destroy(): void }>(handle: V) => V,
+): void {
+  if (updatedSlices.size === 0) return
+  if (collected.kind === 'single') {
+    const nextBytes = updatedSlices.get(0)
+    if (!nextBytes) return
+    const newStreamObj = own(doc.addStream(nextBytes, {}))
+    pageObj.put('Contents', newStreamObj)
+  } else if (collected.kind === 'array') {
+    const replacements = new Map<number, InstanceType<typeof mupdf.PDFObject>>()
+    for (const [streamIndex, nextBytes] of updatedSlices) {
+      const slice = collected.slices[streamIndex]
+      if (slice && slice.arrayIndex !== null) {
+        replacements.set(slice.arrayIndex, own(doc.addStream(nextBytes, {})))
+      }
+    }
+    if (replacements.size === 0) return
+    const newArrayObj = own(doc.newArray())
+    for (let i = 0; i < collected.arrayEntries.length; i += 1) {
+      newArrayObj.push(replacements.get(i) ?? collected.arrayEntries[i])
+    }
+    pageObj.put('Contents', newArrayObj)
+  }
+}
+
 function detachAndRemoveFormCandidate(
   doc: InstanceType<typeof mupdf.PDFDocument>,
   pageObj: InstanceType<typeof mupdf.PDFObject>,
-  pageSlices: StreamSlice[],
+  collected: CollectedPageStreams,
   matched: ImageCandidate,
   own: <V extends { destroy(): void }>(handle: V) => V,
 ): void {
@@ -1036,14 +1066,15 @@ function detachAndRemoveFormCandidate(
   const newTopName = allocateUniqueXObjectName(pageXObjects)
   pageXObjects.put(newTopName, currentRef)
 
-  const targetSlice = pageSlices[topFrame.parentNameSpan.streamIndex]
+  const targetStreamIndex = topFrame.parentNameSpan.streamIndex
+  const targetSlice = collected.slices[targetStreamIndex]
   const rewrittenPageBytes = spliceAsciiReplacement(
     targetSlice.bytes,
     topFrame.parentNameSpan.start,
     topFrame.parentNameSpan.end,
     `/${newTopName}`,
   )
-  targetSlice.streamObj.writeStream(rewrittenPageBytes)
+  writePageContentStreams(doc, pageObj, collected, new Map([[targetStreamIndex, rewrittenPageBytes]]), own)
 }
 
 function selectBestCandidate(
@@ -1173,36 +1204,17 @@ export function removeTargetedPageImage(
 
       if (matched && matched.isolatable) {
         if (matched.formChain.length === 0) {
-          const modifiedStreams = new Set<number>()
+          const updatedSlices = new Map<number, Uint8Array>()
           for (const span of matched.spans) {
             const slice = slices[span.streamIndex]
             for (let i = span.start; i < span.end; i += 1) {
               slice.bytes[i] = 0x20 // ASCII space preserves byte offsets & PDF token separation
             }
-            modifiedStreams.add(span.streamIndex)
+            updatedSlices.set(span.streamIndex, slice.bytes)
           }
-          if (modifiedStreams.size > 0) {
-            if (collected.kind === 'single') {
-              const streamIndex = modifiedStreams.values().next().value!
-              const newStreamObj = own(state.document.addStream(slices[streamIndex].bytes, {}))
-              pageObj.put('Contents', newStreamObj)
-            } else if (collected.kind === 'array') {
-              const replacements = new Map<number, InstanceType<typeof mupdf.PDFObject>>()
-              for (const streamIndex of modifiedStreams) {
-                const slice = slices[streamIndex]
-                if (slice.arrayIndex !== null) {
-                  replacements.set(slice.arrayIndex, own(state.document.addStream(slice.bytes, {})))
-                }
-              }
-              const newArrayObj = own(state.document.newArray())
-              for (let i = 0; i < collected.arrayEntries.length; i += 1) {
-                newArrayObj.push(replacements.get(i) ?? collected.arrayEntries[i])
-              }
-              pageObj.put('Contents', newArrayObj)
-            }
-          }
+          writePageContentStreams(state.document, pageObj, collected, updatedSlices, own)
         } else {
-          detachAndRemoveFormCandidate(state.document, pageObj, slices, matched, own)
+          detachAndRemoveFormCandidate(state.document, pageObj, collected, matched, own)
         }
         removedDirectly = true
       }
