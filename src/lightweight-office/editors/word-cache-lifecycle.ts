@@ -54,3 +54,50 @@ export function registerWordEditorCacheEviction(
     },
   })
 }
+
+let superdocMeasurementCacheClearer: (() => void) | null = null
+let superdocMeasurementCacheParticipantCount = 0
+let unregisterSuperdocMeasurementCache: (() => void) | null = null
+
+/**
+ * Registers the SuperDoc module-level measurement cache clearer with
+ * `cache-lifecycle.ts` under the shared `superdoc-measurement-cache` id so
+ * hidden-window eviction (after `DEFAULT_HIDDEN_EVICT_DELAY_MS`) reclaims
+ * text/font/table measurement caches even while a Word tab remains open.
+ * Reference-counted so unmounting one of several concurrent WordEditors never
+ * unregisters the shared participant prematurely.
+ */
+export function registerSuperDocMeasurementCacheEviction(
+  clearFn: () => void,
+): () => void {
+  superdocMeasurementCacheClearer = clearFn
+  superdocMeasurementCacheParticipantCount += 1
+  if (unregisterSuperdocMeasurementCache === null) {
+    unregisterSuperdocMeasurementCache = registerCacheEvictionParticipant({
+      id: 'superdoc-measurement-cache',
+      evictIdle: () => 0,
+      clear: () => {
+        superdocMeasurementCacheClearer?.()
+      },
+    })
+  }
+  let released = false
+  return () => {
+    if (released) {
+      return
+    }
+    released = true
+    superdocMeasurementCacheParticipantCount = Math.max(
+      0,
+      superdocMeasurementCacheParticipantCount - 1,
+    )
+    if (
+      superdocMeasurementCacheParticipantCount === 0
+      && unregisterSuperdocMeasurementCache !== null
+    ) {
+      const unregister = unregisterSuperdocMeasurementCache
+      unregisterSuperdocMeasurementCache = null
+      unregister()
+    }
+  }
+}

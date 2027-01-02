@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import vm from 'node:vm'
 import esbuild from 'esbuild'
 import JSZip from 'jszip'
 import {
@@ -14,7 +15,10 @@ import {
   getPreparedFileCacheStats,
   readWordBuffer,
 } from '../src/lightweight-office/utils/file-io'
-import { registerWordEditorCacheEviction } from '../src/lightweight-office/editors/word-cache-lifecycle'
+import {
+  registerSuperDocMeasurementCacheEviction,
+  registerWordEditorCacheEviction,
+} from '../src/lightweight-office/editors/word-cache-lifecycle'
 import { desktopApi } from '../src/platform'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -1293,6 +1297,260 @@ async function main() {
       false,
       'unregister must remove WordEditor cache participant',
     )
+  }
+
+  // 9. SuperDoc module-level measurement caches (cache, prevCache, fontMetricsCache,
+  //    tableCellMetricsCache, autoFitTableResultCache) clear on Editor unload/destroy
+  //    and via WordEditor hidden-window cache-lifecycle eviction.
+  {
+    const srcChunks = readdirSync(chunksDir)
+      .filter((name) => /^src-.*\.(?:es\.js|cjs)$/.test(name))
+      .sort()
+    assert.equal(srcChunks.length, 2, `Expected ESM + CJS src chunks, found ${srcChunks.length}`)
+
+    for (const chunkName of srcChunks) {
+      const source = readFileSync(path.join(chunksDir, chunkName), 'utf8')
+      for (const marker of [
+        'var activeEditorInstanceCount = 0;',
+        '#measurementCacheTracked = false;',
+        '#measurementCacheReleased = false;',
+        'Editor.clearMeasurementCache = clearMeasurementCache;',
+        'if (typeof fontMetricsCache !== "undefined" && typeof fontMetricsCache?.clear === "function")',
+        'if (typeof tableCellMetricsCache !== "undefined" && typeof tableCellMetricsCache?.clear === "function")',
+        'if (typeof autoFitTableResultCache !== "undefined" && typeof autoFitTableResultCache?.clear === "function")',
+      ]) {
+        assert.ok(
+          source.includes(marker),
+          `SuperDoc measurement cache cleanup marker missing from ${chunkName}: ${marker}`,
+        )
+      }
+
+      // Verify #unloadDocument() and destroy() both invoke clearMeasurementCache().
+      const unloadStart = source.indexOf('#unloadDocument() {')
+      const unloadEnd = source.indexOf('#initProtectionState() {', unloadStart)
+      assert.ok(unloadStart >= 0 && unloadEnd > unloadStart, `#unloadDocument() bounds not found in ${chunkName}`)
+      const unloadBody = source.slice(unloadStart, unloadEnd)
+      assert.ok(
+        unloadBody.includes('clearMeasurementCache();'),
+        `#unloadDocument() in ${chunkName} must call clearMeasurementCache()`,
+      )
+
+      const destroyStart = source.indexOf('\tdestroy() {\n\t\tif (this.#editorLifecycleState === "ready") this.close();')
+      const destroyEnd = source.indexOf('\tdestroyHeaderFooterEditors() {', destroyStart)
+      assert.ok(destroyStart >= 0 && destroyEnd > destroyStart, `Editor.destroy() bounds not found in ${chunkName}`)
+      const destroyBody = source.slice(destroyStart, destroyEnd)
+      assert.ok(
+        destroyBody.includes('this.#measurementCacheReleased = true;')
+          && destroyBody.includes('activeEditorInstanceCount = Math.max(0, activeEditorInstanceCount - 1);')
+          && destroyBody.includes('clearMeasurementCache();'),
+        `Editor.destroy() in ${chunkName} must idempotently release count and call clearMeasurementCache()`,
+      )
+
+      // Execute extracted measurement cache implementation in an isolated vm context.
+      const measStart = source.indexOf('var maxSize = 32768;')
+      const measEnd = source.indexOf('function computeFixedTableColumnWidths(', measStart)
+      assert.ok(measStart >= 0 && measEnd > measStart, `measurement cache block not found in ${chunkName}`)
+      const measSnippet = source.slice(measStart, measEnd)
+
+      const sandbox: Record<string, unknown> = {
+        tableCellMetricsCache: new Map<string, unknown>([['cell-1', { minWidthPx: 10 }]]),
+        autoFitTableResultCache: new Map<string, unknown>([['tbl-1', { columnWidths: [100] }]]),
+      }
+      vm.runInNewContext(
+        `${measSnippet}
+        maxSize = 4;
+        this.__api = {
+          getMeasuredTextWidth,
+          getFontMetrics,
+          clearMeasurementCache,
+          getSizes: () => ({
+            cache: cache.size,
+            prevCache: prevCache.size,
+            fontMetrics: fontMetricsCache.size,
+            tableCell: tableCellMetricsCache.size,
+            autoFit: autoFitTableResultCache.size,
+          }),
+        };`,
+        sandbox,
+      )
+      const api = sandbox.__api as {
+        getMeasuredTextWidth: (text: string, font: string, letterSpacing: number, ctx: unknown) => number
+        getFontMetrics: (ctx: unknown, fontInfo: unknown, mode: string, fonts: unknown) => unknown
+        clearMeasurementCache: () => void
+        getSizes: () => {
+          cache: number
+          prevCache: number
+          fontMetrics: number
+          tableCell: number
+          autoFit: number
+        }
+      }
+      const mockCtx = {
+        font: '',
+        measureText: (t: string) => ({
+          width: t.length * 8,
+          actualBoundingBoxAscent: 12,
+          actualBoundingBoxDescent: 3,
+        }),
+      }
+      for (let i = 0; i < 7; i += 1) {
+        api.getMeasuredTextWidth(`sample-text-${i}`, '14px Arial', 0, mockCtx)
+      }
+      api.getFontMetrics(
+        mockCtx,
+        { fontFamily: 'Arial', fontSize: 14, bold: false, italic: false },
+        'browser',
+        { deterministicFamily: 'Arial', fallbackStack: ['Arial'] },
+      )
+      const populated = api.getSizes()
+      assert.ok(populated.cache > 0, `[${chunkName}] cache should be populated before clear`)
+      assert.ok(populated.prevCache > 0, `[${chunkName}] prevCache should be populated after rotation`)
+      assert.equal(populated.fontMetrics, 1, `[${chunkName}] fontMetricsCache should be populated`)
+      assert.equal(populated.tableCell, 1, `[${chunkName}] tableCellMetricsCache should be populated`)
+      assert.equal(populated.autoFit, 1, `[${chunkName}] autoFitTableResultCache should be populated`)
+
+      api.clearMeasurementCache()
+      assert.deepEqual(
+        { ...api.getSizes() },
+        { cache: 0, prevCache: 0, fontMetrics: 0, tableCell: 0, autoFit: 0 },
+        `[${chunkName}] clearMeasurementCache() must empty all module-level measurement caches`,
+      )
+    }
+
+    // Verify multi-instance & child-editor counting semantics mirror patched Editor logic.
+    {
+      let clearCount = 0
+      const clearMeasurementCache = () => {
+        clearCount += 1
+      }
+      let activeEditorInstanceCount = 0
+      class SimulatedEditor {
+        #measurementCacheTracked = false
+        #measurementCacheReleased = false
+        #editorLifecycleState = 'ready'
+        options: { isHeaderOrFooter: boolean; isChildEditor: boolean }
+        constructor(options: { isHeaderOrFooter?: boolean; isChildEditor?: boolean } = {}) {
+          this.options = {
+            isHeaderOrFooter: Boolean(options.isHeaderOrFooter),
+            isChildEditor: Boolean(options.isChildEditor),
+          }
+          if (!this.options.isHeaderOrFooter && !this.options.isChildEditor) {
+            this.#measurementCacheTracked = true
+            activeEditorInstanceCount += 1
+          }
+        }
+        unloadDocument() {
+          const ownTrackedSlot = this.#measurementCacheTracked && !this.#measurementCacheReleased ? 1 : 0
+          if (activeEditorInstanceCount <= ownTrackedSlot) {
+            clearMeasurementCache()
+          }
+        }
+        destroy() {
+          if (this.#editorLifecycleState === 'ready') {
+            this.unloadDocument()
+            this.#editorLifecycleState = 'closed'
+          }
+          if (this.#editorLifecycleState === 'destroyed') {
+            return
+          }
+          if (this.#measurementCacheTracked && !this.#measurementCacheReleased) {
+            this.#measurementCacheReleased = true
+            activeEditorInstanceCount = Math.max(0, activeEditorInstanceCount - 1)
+          }
+          if (activeEditorInstanceCount === 0) {
+            clearMeasurementCache()
+          }
+          this.#editorLifecycleState = 'destroyed'
+        }
+      }
+
+      const editorA = new SimulatedEditor()
+      const editorB = new SimulatedEditor()
+      const headerEditor = new SimulatedEditor({ isHeaderOrFooter: true })
+      const childEditor = new SimulatedEditor({ isChildEditor: true })
+      assert.equal(activeEditorInstanceCount, 2)
+
+      // Destroying header/footer or child editor must not clear active editors' cache.
+      headerEditor.destroy()
+      childEditor.destroy()
+      assert.equal(clearCount, 0)
+      assert.equal(activeEditorInstanceCount, 2)
+
+      // Destroying one of two active editors must not clear the remaining active editor's cache.
+      editorA.destroy()
+      editorA.destroy()
+      assert.equal(clearCount, 0)
+      assert.equal(activeEditorInstanceCount, 1)
+
+      // Destroying the last active editor clears the cache and repeated destroy() stays at 0.
+      editorB.destroy()
+      assert.ok(clearCount >= 1)
+      assert.equal(activeEditorInstanceCount, 0)
+      const countAfterLastDestroy = clearCount
+      editorB.destroy()
+      assert.equal(activeEditorInstanceCount, 0)
+      assert.equal(clearCount, countAfterLastDestroy)
+    }
+
+    // Verify registerSuperDocMeasurementCacheEviction hidden-window & ref-count behavior.
+    {
+      let clearCalls = 0
+      const clearFn = () => {
+        clearCalls += 1
+      }
+      const unregisterA = registerSuperDocMeasurementCacheEviction(clearFn)
+      const unregisterB = registerSuperDocMeasurementCacheEviction(clearFn)
+      try {
+        assert.ok(
+          getRegisteredCacheParticipantIds().includes('superdoc-measurement-cache'),
+          'superdoc-measurement-cache participant must be registered',
+        )
+        evictIdleCaches(0, Date.now() + 60_000)
+        assert.equal(clearCalls, 0, 'idle sweep while visible must not clear SuperDoc measurement cache')
+
+        clearAllRegisteredCaches()
+        assert.equal(clearCalls, 1, 'hidden-window eviction must clear SuperDoc measurement cache')
+
+        // Unregistering one of two concurrent WordEditors keeps the shared participant active.
+        unregisterA()
+        unregisterA()
+        assert.ok(
+          getRegisteredCacheParticipantIds().includes('superdoc-measurement-cache'),
+          'participant must stay registered while another WordEditor remains mounted',
+        )
+        clearAllRegisteredCaches()
+        assert.equal(clearCalls, 2)
+      } finally {
+        unregisterA()
+        unregisterB()
+      }
+      assert.equal(
+        getRegisteredCacheParticipantIds().includes('superdoc-measurement-cache'),
+        false,
+        'participant must unregister once all WordEditors unmount',
+      )
+    }
+
+    // Verify WordEditor.tsx wires measurement cache cleanup without top-level superdoc import.
+    {
+      const wordEditorSrc = readFileSync(
+        path.join(root, 'src', 'lightweight-office', 'editors', 'WordEditor.tsx'),
+        'utf8',
+      )
+      assert.doesNotMatch(
+        wordEditorSrc,
+        /^\s*import\s+[^'"]*from\s+['"]superdoc['"]/m,
+        'WordEditor.tsx must not statically import superdoc at top level',
+      )
+      assert.ok(
+        wordEditorSrc.includes('registerSuperDocMeasurementCacheEviction'),
+        'WordEditor.tsx must register SuperDoc measurement cache eviction',
+      )
+      assert.ok(
+        wordEditorSrc.includes('resolveSuperDocMeasurementCacheClearer'),
+        'WordEditor.tsx must resolve Editor.clearMeasurementCache from mounted editor constructor',
+      )
+    }
   }
 
 
