@@ -3480,6 +3480,94 @@ fn detect_rejected_features_tightens_400_classifiers_and_blocks_validation_poiso
 }
 
 #[test]
+fn detect_rejected_google_features_tightens_400_classifier_and_blocks_validation_poisoning() {
+    let google_body = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "hello" }] }],
+        "generationConfig": {
+            "thinkingConfig": { "thinkingBudget": 4096 }
+        }
+    });
+    let google_body_without_thinking = json!({
+        "contents": [{ "role": "user", "parts": [{ "text": "hello" }] }]
+    });
+
+    let err_400 = |msg: &str| {
+        AppError::new(
+            codes::PROVIDER_HTTP_ERROR,
+            format!("Provider returned HTTP 400 Bad Request: {msg}"),
+        )
+        .with_details(json!({ "status": 400 }))
+    };
+    let err_500 = AppError::new(
+        codes::PROVIDER_HTTP_ERROR,
+        "Provider returned HTTP 500 Internal Server Error: thinkingBudget is not supported for this model",
+    )
+    .with_details(json!({ "status": 500 }));
+
+    // Genuine unsupported-feature errors (including Google Protobuf JSON unknown-field messages
+    // and both camelCase and snake_case field names) must classify as persistent FEAT_THINKING.
+    for msg in [
+        "Invalid JSON payload received. Unknown name \"thinkingConfig\" at 'generation_config': Cannot find field.",
+        "thinkingBudget is not supported for this model",
+        "Unsupported field: thinkingLevel",
+        "Unknown name \"thinking_config\" at 'generation_config': Cannot find field.",
+        "thinking_budget is not supported for this model",
+        "Unsupported parameter: thinking_level",
+    ] {
+        assert_eq!(
+            detect_rejected_google_features(&err_400(msg), &google_body, 0),
+            RejectedFeatures {
+                persistent: FEAT_THINKING,
+                transient: 0,
+            },
+            "expected persistent FEAT_THINKING for: {msg}"
+        );
+    }
+
+    // Per-request parameter constraint 400 errors and bare substring mentions must never poison cache.
+    for msg in [
+        "thinkingBudget must be between 0 and 24576",
+        "thinkingBudget must be less than maxOutputTokens",
+        "Invalid value for thinkingLevel: out of range",
+        "thinkingBudget must be between 0 and 24576; value is not supported",
+        "request validation failed while parsing thinkingConfig",
+        "Unknown name \"customThinkingConfig\" at 'generation_config': Cannot find field.",
+    ] {
+        assert_eq!(
+            detect_rejected_google_features(&err_400(msg), &google_body, 0),
+            RejectedFeatures::default(),
+            "expected no downgrade for: {msg}"
+        );
+    }
+
+    // Request body without thinkingConfig must never classify FEAT_THINKING.
+    assert_eq!(
+        detect_rejected_google_features(
+            &err_400("Unknown name \"thinkingConfig\" at 'generation_config': Cannot find field."),
+            &google_body_without_thinking,
+            0
+        ),
+        RejectedFeatures::default()
+    );
+
+    // Non-HTTP-400 errors must never trigger feature downgrades.
+    assert_eq!(
+        detect_rejected_google_features(&err_500, &google_body, 0),
+        RejectedFeatures::default()
+    );
+
+    // Already-disabled FEAT_THINKING must be masked out.
+    assert_eq!(
+        detect_rejected_google_features(
+            &err_400("thinkingBudget is not supported for this model"),
+            &google_body,
+            FEAT_THINKING
+        ),
+        RejectedFeatures::default()
+    );
+}
+
+#[test]
 fn openrouter_claude_places_system_cache_breakpoint_on_first_threshold_static_prefix() {
     let openrouter = ResolvedProvider {
         id: "openrouter".into(),
