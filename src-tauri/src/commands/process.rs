@@ -39,6 +39,29 @@ where
     run().await
 }
 
+async fn run_code_with_window_epoch<F, Fut>(
+    semaphore: &Semaphore,
+    state: &AppState,
+    window_label: &str,
+    captured_epoch: u64,
+    run: F,
+) -> AppResult<CodeRunResult>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = AppResult<CodeRunResult>>,
+{
+    run_code_with_limit(semaphore, || async move {
+        if !state.is_window_epoch_current(window_label, captured_epoch) {
+            return Err(AppError::new(
+                codes::CANCELLED,
+                "window reloaded or closed before code run started",
+            ));
+        }
+        run().await
+    })
+    .await
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DebugStartRequest {
@@ -137,11 +160,16 @@ pub async fn process_run_code(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> AppResult<CodeRunResult> {
+    let captured_epoch = state.current_window_epoch(window.label())?;
     let path = resolve_execution_target(&state.files.access, window.label(), &path, &grant_id)?;
     let window_label = window.label().to_owned();
-    run_code_with_limit(code_run_semaphore(), || {
-        crate::process::runner::run_file_for_window(&window_label, &path)
-    })
+    run_code_with_window_epoch(
+        code_run_semaphore(),
+        &state,
+        &window_label,
+        captured_epoch,
+        || crate::process::runner::run_file_for_window(&window_label, &path),
+    )
     .await
 }
 
@@ -620,5 +648,172 @@ mod tests {
             code_run_semaphore().available_permits(),
             MAX_CONCURRENT_CODE_RUNS
         );
+    }
+
+    #[tokio::test]
+    async fn queued_code_run_is_cancelled_when_window_reloads_before_permit_is_acquired() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::time::{sleep, timeout, Duration};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            AppState::for_test(temp.path().join("app"), temp.path().join("home")).unwrap(),
+        );
+        let window_label = "epoch-reload-test-window";
+        let captured_epoch = state.current_window_epoch(window_label).unwrap();
+
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = semaphore.clone().acquire_owned().await.unwrap();
+        let run_count = Arc::new(AtomicUsize::new(0));
+
+        let queued_handle = tokio::spawn({
+            let semaphore = Arc::clone(&semaphore);
+            let state = Arc::clone(&state);
+            let run_count = Arc::clone(&run_count);
+            async move {
+                run_code_with_window_epoch(&semaphore, &state, window_label, captured_epoch, || {
+                    run_count.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        Ok(CodeRunResult {
+                            success: true,
+                            exit_code: Some(0),
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            command: String::new(),
+                            duration_ms: 0,
+                            error_code: None,
+                        })
+                    }
+                })
+                .await
+            }
+        });
+
+        sleep(Duration::from_millis(20)).await;
+        assert!(!queued_handle.is_finished());
+
+        state.cleanup_window_runtime(window_label);
+        drop(permit);
+
+        let err = timeout(Duration::from_secs(5), queued_handle)
+            .await
+            .expect("queued code run should finish promptly after permit release")
+            .expect("queued task should not panic")
+            .expect_err("reloaded window's queued code run must be cancelled");
+        assert_eq!(err.code, codes::CANCELLED);
+        assert_eq!(run_count.load(Ordering::SeqCst), 0);
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn queued_code_run_is_cancelled_when_window_revoked_and_other_window_proceeds() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::time::{sleep, timeout, Duration};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            AppState::for_test(temp.path().join("app"), temp.path().join("home")).unwrap(),
+        );
+        let revoked_window = "epoch-revoke-test-window";
+        let healthy_window = "epoch-healthy-test-window";
+        let revoked_epoch = state.current_window_epoch(revoked_window).unwrap();
+        let healthy_epoch = state.current_window_epoch(healthy_window).unwrap();
+
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = semaphore.clone().acquire_owned().await.unwrap();
+        let revoked_run_count = Arc::new(AtomicUsize::new(0));
+        let healthy_run_count = Arc::new(AtomicUsize::new(0));
+
+        let revoked_handle = tokio::spawn({
+            let semaphore = Arc::clone(&semaphore);
+            let state = Arc::clone(&state);
+            let revoked_run_count = Arc::clone(&revoked_run_count);
+            async move {
+                run_code_with_window_epoch(
+                    &semaphore,
+                    &state,
+                    revoked_window,
+                    revoked_epoch,
+                    || {
+                        revoked_run_count.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            Ok(CodeRunResult {
+                                success: true,
+                                exit_code: Some(0),
+                                stdout: String::new(),
+                                stderr: String::new(),
+                                command: String::new(),
+                                duration_ms: 0,
+                                error_code: None,
+                            })
+                        }
+                    },
+                )
+                .await
+            }
+        });
+
+        let healthy_handle = tokio::spawn({
+            let semaphore = Arc::clone(&semaphore);
+            let state = Arc::clone(&state);
+            let healthy_run_count = Arc::clone(&healthy_run_count);
+            async move {
+                run_code_with_window_epoch(
+                    &semaphore,
+                    &state,
+                    healthy_window,
+                    healthy_epoch,
+                    || {
+                        healthy_run_count.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            Ok(CodeRunResult {
+                                success: true,
+                                exit_code: Some(0),
+                                stdout: String::new(),
+                                stderr: String::new(),
+                                command: String::new(),
+                                duration_ms: 0,
+                                error_code: None,
+                            })
+                        }
+                    },
+                )
+                .await
+            }
+        });
+
+        sleep(Duration::from_millis(20)).await;
+        assert!(!revoked_handle.is_finished());
+        assert!(!healthy_handle.is_finished());
+
+        state.revoke_window(revoked_window);
+        assert_eq!(
+            state.current_window_epoch(revoked_window).unwrap_err().code,
+            codes::CANCELLED
+        );
+        drop(permit);
+
+        let revoked_err = timeout(Duration::from_secs(5), revoked_handle)
+            .await
+            .expect("revoked window's queued code run should finish promptly")
+            .expect("revoked task should not panic")
+            .expect_err("revoked window's queued code run must be cancelled");
+        assert_eq!(revoked_err.code, codes::CANCELLED);
+        assert_eq!(revoked_run_count.load(Ordering::SeqCst), 0);
+
+        let healthy_result = timeout(Duration::from_secs(5), healthy_handle)
+            .await
+            .expect("healthy window's queued code run should finish promptly")
+            .expect("healthy task should not panic")
+            .expect("healthy window's queued code run should succeed");
+        assert!(healthy_result.success);
+        assert_eq!(healthy_run_count.load(Ordering::SeqCst), 1);
+        assert_eq!(semaphore.available_permits(), 1);
     }
 }
