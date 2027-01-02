@@ -521,7 +521,6 @@ impl DocumentIndexService {
             let current_version =
                 compose_version_key(&store, owner, &canonical_key, file_len, modified_nanos);
             if let Some(hit) = store.load_or_promote(&canonical_key, &current_version) {
-                store.record_window_ref(owner, &canonical_key);
                 return Ok(hit);
             }
             let epoch = store.epoch_snapshot(&canonical_key);
@@ -552,7 +551,6 @@ impl DocumentIndexService {
 
         let shared = Arc::new(built);
         store.insert_with_disk(&canonical_key, Arc::clone(&shared), !initial_version.dirty);
-        store.record_window_ref(owner, &canonical_key);
         Ok(shared)
     }
 
@@ -794,6 +792,16 @@ impl DocumentIndexService {
         }
     }
 
+    pub fn record_window_paths(&self, owner: &str, path_keys: &[String]) {
+        if path_keys.is_empty() {
+            return;
+        }
+        let mut store = self.store.lock();
+        for key in path_keys {
+            store.record_window_ref(owner, key);
+        }
+    }
+
     pub fn release_window_paths(&self, owner: &str, removed_path_keys: &[String]) {
         if removed_path_keys.is_empty() {
             return;
@@ -814,6 +822,21 @@ impl DocumentIndexService {
 
     pub fn stats(&self) -> IndexStoreStats {
         self.store.lock().stats()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_memory_path(&self, path_key: &str) -> bool {
+        self.store.lock().contains_memory_path(path_key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_window_ref(&self, owner: &str, path_key: &str) -> bool {
+        self.store.lock().contains_window_ref(owner, path_key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn editor_state(&self, owner: &str, path_key: &str) -> Option<EditorVersionState> {
+        self.store.lock().editor_state(owner, path_key)
     }
 
     fn load_fresh_index(
@@ -869,12 +892,10 @@ impl DocumentIndexService {
                     Some(current_version),
                 ));
             }
-            store.record_window_ref(ctx.owner, &canonical_key);
             return Ok(mem);
         }
 
         if let Some(disk_hit) = store.load_or_promote(&canonical_key, &current_version) {
-            store.record_window_ref(ctx.owner, &canonical_key);
             return Ok(disk_hit);
         }
 
