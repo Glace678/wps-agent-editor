@@ -789,7 +789,6 @@ impl ConversationStore {
             .map(|summary| (summary.id.clone(), Arc::clone(summary)))
             .collect::<HashMap<_, _>>();
         let mut any_changed = false;
-        let mut pending_summaries: Vec<ConversationSummary> = Vec::new();
 
         for source in sources {
             let metadata = match fs::metadata(&source.path) {
@@ -836,28 +835,12 @@ impl ConversationStore {
                         .iter()
                         .find(|summary| summary.id == record.summary.id)
                         .cloned();
-                    let pending_existing = pending_summaries
-                        .iter()
-                        .find(|summary| summary.id == record.summary.id)
-                        .cloned();
-                    let existed = existing_summary.is_some() || pending_existing.is_some();
+                    let existed = existing_summary.is_some();
                     if was_known && !existed {
                         result.skipped += 1;
                         continue;
                     }
-                    let pending_new_count = pending_summaries
-                        .iter()
-                        .filter(|pending| {
-                            pending.id != record.summary.id
-                                && !current_summaries
-                                    .iter()
-                                    .any(|existing| existing.id == pending.id)
-                        })
-                        .count();
-                    if !existed
-                        && current_summaries.len().saturating_add(pending_new_count)
-                            >= self.max_conversations
-                    {
+                    if !existed && current_summaries.len() >= self.max_conversations {
                         record_import_failure(
                             &mut result,
                             &source.path,
@@ -900,21 +883,18 @@ impl ConversationStore {
                         record_import_failure(&mut result, &source.path, &error.to_string());
                         continue;
                     }
+                    let latest_summaries = Arc::clone(&*self.summaries.read());
+                    let mut candidate: Vec<Arc<ConversationSummary>> =
+                        latest_summaries.iter().cloned().collect();
+                    upsert_summary_into(&mut candidate, Arc::new(record.summary));
+                    let _old = std::mem::replace(&mut *self.summaries.write(), Arc::new(candidate));
+                    self.write_epoch.fetch_add(1, Ordering::AcqRel);
                     result.messages = result.messages.saturating_add(record.messages.len());
                     if existed {
                         result.updated += 1;
                     } else {
                         result.imported += 1;
                     }
-                    if let Some(slot) = pending_summaries
-                        .iter_mut()
-                        .find(|summary| summary.id == record.summary.id)
-                    {
-                        *slot = record.summary;
-                    } else {
-                        pending_summaries.push(record.summary);
-                    }
-                    self.write_epoch.fetch_add(1, Ordering::AcqRel);
                     any_changed = true;
                 }
                 Err(error) => {
@@ -925,18 +905,8 @@ impl ConversationStore {
         if any_changed {
             let _gate = self.write_gate.lock();
             let current = Arc::clone(&*self.summaries.read());
-            let mut next_summaries: Vec<Arc<ConversationSummary>> =
-                current.iter().cloned().collect();
-            for summary in pending_summaries {
-                if self.record_path(&summary.id).is_file() {
-                    upsert_summary_into(&mut next_summaries, Arc::new(summary));
-                }
-            }
-            let next = Arc::new(next_summaries);
-            let _old = std::mem::replace(&mut *self.summaries.write(), Arc::clone(&next));
-            self.write_epoch.fetch_add(1, Ordering::AcqRel);
             self.persist_index_best_effort(
-                next.as_slice(),
+                current.as_slice(),
                 &format!(
                     "import_codex (imported={}, updated={})",
                     result.imported, result.updated
@@ -962,13 +932,50 @@ impl ConversationStore {
     }
 
     fn write_record(&self, record: &ConversationRecord) -> AppResult<()> {
-        atomic_write_json(
-            &self.record_path(&record.summary.id),
-            &ConversationFileRef {
-                version: DATA_SCHEMA_VERSION,
-                conversation: record,
-            },
-        )
+        #[derive(Deserialize)]
+        struct RecordVersionHeader {
+            #[serde(default)]
+            version: Option<u64>,
+        }
+
+        let mut data = serde_json::to_vec_pretty(&ConversationFileRef {
+            version: DATA_SCHEMA_VERSION,
+            conversation: record,
+        })?;
+        data.push(b'\n');
+        if data.len() > MAX_CONVERSATION_RECORD_BYTES {
+            return Err(AppError::new(
+                crate::error::codes::REQUEST_TOO_LARGE,
+                format!(
+                    "Conversation record exceeds maximum size of {MAX_CONVERSATION_RECORD_BYTES} bytes"
+                ),
+            )
+            .with_details(serde_json::json!({
+                "kind": "conversation-record",
+                "actualBytes": data.len(),
+                "limitBytes": MAX_CONVERSATION_RECORD_BYTES,
+            })));
+        }
+
+        let path = self.record_path(&record.summary.id);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                if let Ok(existing) = read_capped_file(&path, MAX_CONVERSATION_RECORD_BYTES) {
+                    if existing == data {
+                        return Ok(());
+                    }
+                    let is_current = serde_json::from_slice::<RecordVersionHeader>(&existing)
+                        .ok()
+                        .and_then(|header| header.version)
+                        == Some(u64::from(DATA_SCHEMA_VERSION));
+                    if is_current {
+                        let backup = path.with_file_name(format!("{}.json.bak", record.summary.id));
+                        crate::files::atomic::write_atomic(&backup, &existing)?;
+                    }
+                }
+            }
+        }
+        crate::files::atomic::write_atomic(&path, &data)
     }
 
     fn record_path(&self, id: &str) -> PathBuf {
@@ -1723,5 +1730,328 @@ mod concurrency_tests {
             .map(|item| item.id.as_str())
             .collect();
         assert_eq!(final_ids, expected_ids);
+    }
+
+    #[test]
+    fn import_codex_interleaved_save_and_delete_preserve_metadata_and_consistency() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let sessions = home.join(".codex/sessions/2026/08/30");
+        fs::create_dir_all(&sessions).unwrap();
+
+        let save_target_id = "01a0508c-c581-73f1-80e2-000000000000";
+        let delete_target_id = "01a0508c-c581-73f1-80e2-000000000001";
+        for index in 0..40 {
+            let id = format!("01a0508c-c581-73f1-80e2-{index:012}");
+            write_rollout_file(&sessions, &id, 25);
+        }
+
+        let store = ConversationStore::with_codex_home(
+            temp.path().join("data"),
+            home.join(".codex"),
+            new_recovery_notices(),
+        )
+        .unwrap();
+
+        let import_store = store.clone();
+        let import_handle = std::thread::spawn(move || import_store.import_codex().unwrap());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !store
+            .list()
+            .iter()
+            .any(|summary| summary.id == save_target_id)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for first imported summary to become visible"
+            );
+            std::thread::yield_now();
+        }
+
+        let mut updated_messages = store.get(save_target_id).unwrap().messages;
+        let expected_imported_count = updated_messages.len();
+        updated_messages.push(ConversationMessage {
+            role: ChatRole::User,
+            content: "Local message saved during import".into(),
+            attachments: None,
+            tool_calls: None,
+            timestamp: Some(1_700_000_009_999),
+            cache_usage: None,
+            provider_id: None,
+            model: None,
+        });
+        let saved = store
+            .save(ConversationSaveRequest {
+                id: save_target_id.into(),
+                title: Some("Updated during import".into()),
+                messages: updated_messages,
+            })
+            .unwrap();
+        assert_eq!(saved.summary.source, ConversationSource::Codex);
+        assert_eq!(
+            saved.summary.source_thread_id.as_deref(),
+            Some(save_target_id)
+        );
+        assert_eq!(
+            saved.summary.imported_message_count,
+            expected_imported_count
+        );
+
+        while !store
+            .list()
+            .iter()
+            .any(|summary| summary.id == delete_target_id)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for second imported summary to become visible"
+            );
+            std::thread::yield_now();
+        }
+        assert!(store.delete(delete_target_id).unwrap());
+
+        let import_result = import_handle.join().unwrap();
+        assert_eq!(import_result.imported, 40);
+        assert_eq!(import_result.failed, 0);
+
+        let list_snapshot = store.list();
+        assert_eq!(list_snapshot.len(), 39);
+        assert!(
+            !list_snapshot
+                .iter()
+                .any(|summary| summary.id == delete_target_id),
+            "deleted conversation must not be resurrected as a zombie summary"
+        );
+        assert!(!store.record_path(delete_target_id).exists());
+
+        let saved_summary = list_snapshot
+            .iter()
+            .find(|summary| summary.id == save_target_id)
+            .expect("saved conversation must remain indexed");
+        assert_eq!(saved_summary.source, ConversationSource::Codex);
+        assert_eq!(
+            saved_summary.source_thread_id.as_deref(),
+            Some(save_target_id)
+        );
+        assert_eq!(saved_summary.title, "Updated during import");
+        assert_eq!(saved_summary.message_count, expected_imported_count + 1);
+        assert_eq!(
+            saved_summary.imported_message_count,
+            expected_imported_count
+        );
+
+        let saved_record = store.get(save_target_id).unwrap();
+        assert_eq!(saved_record.summary.source, ConversationSource::Codex);
+        assert_eq!(saved_record.messages.len(), expected_imported_count + 1);
+        assert_eq!(
+            saved_record.messages.last().unwrap().content,
+            "Local message saved during import"
+        );
+
+        let index_bytes = fs::read(&*store.index_path).unwrap();
+        let parsed_index: ConversationIndex =
+            decode_versioned_json(&index_bytes, "conversation index").unwrap();
+        let indexed_ids: Vec<&str> = parsed_index
+            .conversations
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect();
+        let listed_ids: Vec<&str> = list_snapshot.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(indexed_ids, listed_ids);
+        for id in listed_ids {
+            assert!(store.record_path(id).is_file());
+        }
+    }
+
+    #[test]
+    fn import_codex_and_concurrent_save_strictly_respect_max_conversations() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let sessions = home.join(".codex/sessions/2026/08/30");
+        fs::create_dir_all(&sessions).unwrap();
+
+        for index in 0..15 {
+            let id = format!("01a0508c-c581-73f1-80e2-{index:012}");
+            write_rollout_file(&sessions, &id, 10);
+        }
+
+        const MAX_CONVS: usize = 10;
+        let store = ConversationStore::with_codex_home(
+            temp.path().join("data"),
+            home.join(".codex"),
+            new_recovery_notices(),
+        )
+        .unwrap()
+        .with_max_conversations(MAX_CONVS);
+
+        let import_store = store.clone();
+        let import_handle = std::thread::spawn(move || import_store.import_codex().unwrap());
+
+        for index in 0..10 {
+            let _ = store.save(ConversationSaveRequest {
+                id: format!("native-{index:02}"),
+                title: Some(format!("Native {index}")),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: format!("hello {index}"),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                }],
+            });
+            std::thread::yield_now();
+        }
+
+        let _import_result = import_handle.join().unwrap();
+
+        let listed = store.list();
+        assert_eq!(listed.len(), MAX_CONVS);
+        assert!(listed.len() <= MAX_CONVS);
+
+        let index_bytes = fs::read(&*store.index_path).unwrap();
+        let parsed_index: ConversationIndex =
+            decode_versioned_json(&index_bytes, "conversation index").unwrap();
+        assert_eq!(parsed_index.conversations.len(), MAX_CONVS);
+
+        let disk_record_count = fs::read_dir(&*store.root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.ends_with(".json") && name != "index.json"
+            })
+            .count();
+        assert_eq!(disk_record_count, MAX_CONVS);
+    }
+
+    #[test]
+    fn save_and_import_codex_reject_records_over_32_mib_without_corrupting_existing() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let sessions = home.join(".codex/sessions/2026/08/30");
+        fs::create_dir_all(&sessions).unwrap();
+
+        let store = ConversationStore::with_codex_home(
+            temp.path().join("data"),
+            home.join(".codex"),
+            new_recovery_notices(),
+        )
+        .unwrap();
+
+        // Part 1: save() with 34 x 1 MB valid messages must fail with REQUEST_TOO_LARGE
+        // without touching the existing <32 MiB record or its .bak file.
+        let save_id = "oversized-save-target";
+        store
+            .save(ConversationSaveRequest {
+                id: save_id.into(),
+                title: Some("Original v1".into()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "original v1 content".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                }],
+            })
+            .unwrap();
+        store
+            .save(ConversationSaveRequest {
+                id: save_id.into(),
+                title: Some("Original v2".into()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "original v2 content".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                }],
+            })
+            .unwrap();
+
+        let primary_path = store.record_path(save_id);
+        let backup_path = primary_path.with_file_name(format!("{save_id}.json.bak"));
+        let original_primary_bytes = fs::read(&primary_path).unwrap();
+        let original_backup_bytes = fs::read(&backup_path).unwrap();
+
+        let one_mb = "x".repeat(1_000_000);
+        let oversized_messages: Vec<ConversationMessage> = (0..34)
+            .map(|_| ConversationMessage {
+                role: ChatRole::User,
+                content: one_mb.clone(),
+                attachments: None,
+                tool_calls: None,
+                timestamp: None,
+                cache_usage: None,
+                provider_id: None,
+                model: None,
+            })
+            .collect();
+
+        let save_err = store
+            .save(ConversationSaveRequest {
+                id: save_id.into(),
+                title: Some("Too Large".into()),
+                messages: oversized_messages,
+            })
+            .unwrap_err();
+        assert_eq!(save_err.code, crate::error::codes::REQUEST_TOO_LARGE);
+        let details = save_err
+            .details
+            .as_ref()
+            .expect("REQUEST_TOO_LARGE must include details");
+        assert!(details["actualBytes"].as_u64().unwrap() > MAX_CONVERSATION_RECORD_BYTES as u64);
+        assert_eq!(
+            details["limitBytes"].as_u64(),
+            Some(MAX_CONVERSATION_RECORD_BYTES as u64)
+        );
+        assert_eq!(fs::read(&primary_path).unwrap(), original_primary_bytes);
+        assert_eq!(fs::read(&backup_path).unwrap(), original_backup_bytes);
+        let still_readable = store.get(save_id).unwrap();
+        assert_eq!(still_readable.summary.title, "Original v2");
+        assert_eq!(still_readable.messages[0].content, "original v2 content");
+
+        // Part 2: import_codex() with 34 x 1 MB valid messages must record failure,
+        // leave the existing <32 MiB record intact, and continue importing valid files.
+        let oversized_codex_id = "01a0508c-c581-73f1-80e2-000000000101";
+        let oversized_rollout = write_rollout_file(&sessions, oversized_codex_id, 1);
+        let first_import = store.import_codex().unwrap();
+        assert_eq!(first_import.imported, 1);
+
+        let codex_record_path = store.record_path(oversized_codex_id);
+        let original_codex_bytes = fs::read(&codex_record_path).unwrap();
+
+        let mut huge_rollout = format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{oversized_codex_id}\",\"cwd\":\"/work\",\"model_provider\":\"openai\"}}}}\n"
+        );
+        for index in 0..34 {
+            huge_rollout.push_str(&format!(
+                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"msg-{index:02}-{one_mb}\"}}}}\n"
+            ));
+        }
+        fs::write(&oversized_rollout, huge_rollout).unwrap();
+
+        let valid_codex_id = "01a0508c-c581-73f1-80e2-000000000102";
+        write_rollout_file(&sessions, valid_codex_id, 1);
+
+        let second_import = store.import_codex().unwrap();
+        assert_eq!(second_import.failed, 1);
+        assert_eq!(second_import.imported, 1);
+        assert_eq!(second_import.failures.len(), 1);
+        assert_eq!(fs::read(&codex_record_path).unwrap(), original_codex_bytes);
+        let existing_codex = store.get(oversized_codex_id).unwrap();
+        assert_eq!(existing_codex.messages.len(), 2);
+        let imported_valid = store.get(valid_codex_id).unwrap();
+        assert_eq!(imported_valid.messages.len(), 2);
     }
 }
