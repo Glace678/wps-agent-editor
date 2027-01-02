@@ -34,7 +34,6 @@ pub(crate) const PDF_WORKER_SEARCH_FLAG: &str = "--wae-pdf-search";
 /// payload for valid worker output while keeping host memory strictly bounded.
 const MAX_PDF_WORKER_STDOUT_BYTES: usize = (MAX_ATTACHMENT_CHARS_PER_FILE + 1) * 4;
 const MAX_PDF_WORKER_PAGES_CHARS: usize = 256 * 1024;
-#[cfg(not(test))]
 const MAX_PDF_WORKER_PAGES_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PDF_WORKER_STDERR_BYTES: usize = 16 * 1024;
 /// Grace period for draining stdout/stderr after the worker process exits.
@@ -71,9 +70,7 @@ fn run_pdf_worker_from_args<W: Write>(args: &[OsString], stdout: &mut W) -> AppR
             MAX_PDF_WORKER_PAGES_CHARS,
             &AtomicBool::new(false),
         )?;
-        let encoded = serde_json::to_vec(&parsed).map_err(|error| {
-            AppError::internal(format!("Failed to serialize PDF worker pages: {error}"))
-        })?;
+        let encoded = encode_pdf_pages_within_budget(parsed, MAX_PDF_WORKER_PAGES_STDOUT_BYTES)?;
         stdout.write_all(&encoded)?;
         stdout.flush()?;
         return Ok(true);
@@ -451,6 +448,233 @@ fn decode_capped_utf8(bytes: &[u8], truncated: bool) -> String {
         }
         Err(_) => String::from_utf8_lossy(bytes).into_owned(),
     }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ParsedPdfDocumentRef<'a> {
+    total_pages: usize,
+    pages: &'a [super::attachments::ParsedPdfPage],
+    truncated: bool,
+}
+
+struct CountingWriter {
+    bytes: usize,
+}
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self.bytes.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_serialized_len<T: serde::Serialize>(value: &T) -> AppResult<usize> {
+    let mut counter = CountingWriter { bytes: 0 };
+    serde_json::to_writer(&mut counter, value).map_err(|error| {
+        AppError::internal(format!("Failed to serialize PDF worker pages: {error}"))
+    })?;
+    Ok(counter.bytes)
+}
+
+fn floor_utf8_boundary(text: &str, mut index: usize) -> usize {
+    if index >= text.len() {
+        return text.len();
+    }
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_utf8_boundary(text: &str, mut index: usize) -> usize {
+    if index >= text.len() {
+        return text.len();
+    }
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+/// Binary-searches the largest valid UTF-8 byte prefix of `text` for which
+/// `fits(prefix)` returns `true`.
+fn max_utf8_prefix_fitting<F>(text: &str, mut fits: F) -> AppResult<usize>
+where
+    F: FnMut(&str) -> AppResult<bool>,
+{
+    if text.is_empty() || fits(text)? {
+        return Ok(text.len());
+    }
+    if !fits("")? {
+        return Ok(0);
+    }
+
+    let mut low = 0usize;
+    let mut high = text.len();
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let mut probe = floor_utf8_boundary(text, mid);
+        if probe <= low {
+            let next = ceil_utf8_boundary(text, low + 1);
+            if next >= high {
+                break;
+            }
+            probe = next;
+        }
+        if fits(&text[..probe])? {
+            low = probe;
+        } else {
+            high = probe;
+        }
+    }
+    Ok(low)
+}
+
+/// Shrinks the last page in `parsed.pages` so the serialized JSON of `parsed`
+/// fits within `max_bytes`. Returns `Ok(true)` if the page fits (possibly with
+/// truncated annotations/text), or `Ok(false)` if even the empty page skeleton
+/// exceeds `max_bytes`.
+fn shrink_last_page_to_fit_budget(
+    parsed: &mut super::attachments::ParsedPdfDocument,
+    max_bytes: usize,
+) -> AppResult<bool> {
+    if json_serialized_len(parsed)? <= max_bytes {
+        return Ok(true);
+    }
+    let Some(last_idx) = parsed.pages.len().checked_sub(1) else {
+        return Ok(false);
+    };
+
+    let orig_annotations = std::mem::take(&mut parsed.pages[last_idx].annotations);
+    if json_serialized_len(parsed)? <= max_bytes {
+        // Page text fits in full; keep as many annotations as fit in the remaining budget.
+        let mut low = 0usize;
+        let mut high = orig_annotations.len();
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            parsed.pages[last_idx].annotations = orig_annotations[..mid].to_vec();
+            if json_serialized_len(parsed)? <= max_bytes {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let mut kept = orig_annotations[..low].to_vec();
+        if let Some(next_annot) = orig_annotations.get(low) {
+            kept.push(String::new());
+            parsed.pages[last_idx].annotations = kept;
+            if json_serialized_len(parsed)? <= max_bytes {
+                let prefix_len = max_utf8_prefix_fitting(next_annot, |prefix| {
+                    if let Some(slot) = parsed.pages[last_idx].annotations.last_mut() {
+                        slot.clear();
+                        slot.push_str(prefix);
+                    }
+                    Ok(json_serialized_len(parsed)? <= max_bytes)
+                })?;
+                if prefix_len == 0 && !next_annot.is_empty() {
+                    parsed.pages[last_idx].annotations.pop();
+                } else if let Some(slot) = parsed.pages[last_idx].annotations.last_mut() {
+                    slot.clear();
+                    slot.push_str(&next_annot[..prefix_len]);
+                }
+            } else {
+                parsed.pages[last_idx].annotations.pop();
+            }
+        } else {
+            parsed.pages[last_idx].annotations = kept;
+        }
+        return Ok(true);
+    }
+
+    // Even without annotations, page text alone exceeds the budget; binary-search text.
+    let orig_text = std::mem::take(&mut parsed.pages[last_idx].text);
+    if json_serialized_len(parsed)? > max_bytes {
+        return Ok(false);
+    }
+    let prefix_len = max_utf8_prefix_fitting(&orig_text, |prefix| {
+        parsed.pages[last_idx].text.clear();
+        parsed.pages[last_idx].text.push_str(prefix);
+        Ok(json_serialized_len(parsed)? <= max_bytes)
+    })?;
+    parsed.pages[last_idx].text.clear();
+    parsed.pages[last_idx]
+        .text
+        .push_str(&orig_text[..prefix_len]);
+    Ok(true)
+}
+
+/// Serializes `ParsedPdfDocument` to JSON while enforcing `max_bytes`.
+///
+/// Payloads already within `max_bytes` are returned verbatim. Oversized
+/// payloads set `truncated = true`, drop trailing pages, and binary-search
+/// UTF-8 char boundaries on the last retained page (including single-page
+/// escape-expansion payloads) so the serialized JSON never exceeds `max_bytes`.
+fn encode_pdf_pages_within_budget(
+    mut parsed: super::attachments::ParsedPdfDocument,
+    max_bytes: usize,
+) -> AppResult<Vec<u8>> {
+    let encoded = serde_json::to_vec(&parsed).map_err(|error| {
+        AppError::internal(format!("Failed to serialize PDF worker pages: {error}"))
+    })?;
+    if encoded.len() <= max_bytes {
+        return Ok(encoded);
+    }
+
+    parsed.truncated = true;
+    let original_len = parsed.pages.len();
+
+    let mut low = 0usize;
+    let mut high = original_len;
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let probe = ParsedPdfDocumentRef {
+            total_pages: parsed.total_pages,
+            pages: &parsed.pages[..mid],
+            truncated: true,
+        };
+        if json_serialized_len(&probe)? <= max_bytes {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+
+    let fit_pages = low;
+    if fit_pages < original_len {
+        parsed.pages.truncate(fit_pages + 1);
+        let had_content = parsed
+            .pages
+            .last()
+            .map(|page| !page.text.is_empty() || !page.annotations.is_empty())
+            .unwrap_or(false);
+        let fits = shrink_last_page_to_fit_budget(&mut parsed, max_bytes)?;
+        let emptied_trailing_page = fit_pages > 0
+            && had_content
+            && parsed
+                .pages
+                .last()
+                .map(|page| page.text.is_empty() && page.annotations.is_empty())
+                .unwrap_or(false);
+        if !fits || emptied_trailing_page {
+            parsed.pages.pop();
+        }
+    }
+
+    let final_encoded = serde_json::to_vec(&parsed).map_err(|error| {
+        AppError::internal(format!("Failed to serialize PDF worker pages: {error}"))
+    })?;
+    if final_encoded.len() > max_bytes {
+        return Err(AppError::new(
+            codes::INVALID_ATTACHMENT,
+            "PDF worker structured page payload exceeded stdout limit",
+        ));
+    }
+    Ok(final_encoded)
 }
 
 #[cfg(test)]
@@ -965,5 +1189,119 @@ mod tests {
         assert!(search_text.contains("[Page 3]"));
         assert!(search_text.contains("ALPHA-99"));
         assert!(!search_text.contains("Page 1 intro"));
+    }
+
+    #[test]
+    fn encode_pdf_pages_within_budget_truncates_multipage_metadata_overflow() {
+        use super::super::attachments::{ParsedPdfDocument, ParsedPdfPage};
+
+        let page_count = 55_000usize;
+        let pages = (1..=page_count)
+            .map(|idx| ParsedPdfPage {
+                page_number: idx as u32,
+                text: String::new(),
+                annotations: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        let doc = ParsedPdfDocument {
+            total_pages: page_count,
+            pages,
+            truncated: false,
+        };
+        let raw_len = serde_json::to_vec(&doc).unwrap().len();
+        assert!(
+            raw_len > MAX_PDF_WORKER_PAGES_STDOUT_BYTES,
+            "test fixture must exceed 2 MiB host limit, got {raw_len} bytes"
+        );
+
+        let encoded =
+            encode_pdf_pages_within_budget(doc, MAX_PDF_WORKER_PAGES_STDOUT_BYTES).unwrap();
+        assert!(
+            encoded.len() <= MAX_PDF_WORKER_PAGES_STDOUT_BYTES,
+            "encoded payload {} exceeded limit {}",
+            encoded.len(),
+            MAX_PDF_WORKER_PAGES_STDOUT_BYTES
+        );
+        let decoded: ParsedPdfDocument = serde_json::from_slice(&encoded).unwrap();
+        assert!(decoded.truncated);
+        assert_eq!(decoded.total_pages, page_count);
+        assert!(!decoded.pages.is_empty());
+        assert!(decoded.pages.len() < page_count);
+        assert_eq!(decoded.pages[0].page_number, 1);
+    }
+
+    #[test]
+    fn encode_pdf_pages_within_budget_shrinks_single_page_escape_expansion_with_utf8_boundaries() {
+        use super::super::attachments::{ParsedPdfDocument, ParsedPdfPage};
+
+        // Control chars expand 6x (`\u0001`), mixed with 3-byte Chinese and 4-byte emoji
+        // to exercise UTF-8 char-boundary alignment during binary search.
+        let unit = "\u{0001}\u{0002}\\中😀";
+        let repeated = unit.repeat(180_000);
+        let doc = ParsedPdfDocument {
+            total_pages: 1,
+            pages: vec![ParsedPdfPage {
+                page_number: 1,
+                text: repeated.clone(),
+                annotations: Vec::new(),
+            }],
+            truncated: false,
+        };
+        let raw_len = serde_json::to_vec(&doc).unwrap().len();
+        assert!(
+            raw_len > MAX_PDF_WORKER_PAGES_STDOUT_BYTES,
+            "single-page escaped fixture must exceed 2 MiB host limit, got {raw_len} bytes"
+        );
+
+        let encoded =
+            encode_pdf_pages_within_budget(doc, MAX_PDF_WORKER_PAGES_STDOUT_BYTES).unwrap();
+        assert!(
+            encoded.len() <= MAX_PDF_WORKER_PAGES_STDOUT_BYTES,
+            "encoded payload {} exceeded limit {}",
+            encoded.len(),
+            MAX_PDF_WORKER_PAGES_STDOUT_BYTES
+        );
+        let json_str = std::str::from_utf8(&encoded).expect("output must be valid UTF-8");
+        let decoded: ParsedPdfDocument = serde_json::from_str(json_str).unwrap();
+        assert!(decoded.truncated);
+        assert_eq!(decoded.total_pages, 1);
+        assert_eq!(decoded.pages.len(), 1);
+        assert!(!decoded.pages[0].text.is_empty());
+        assert!(decoded.pages[0].text.len() < repeated.len());
+        assert!(repeated.starts_with(&decoded.pages[0].text));
+    }
+
+    #[test]
+    fn encode_pdf_pages_within_budget_preserves_zero_page_document_and_caps_annotations() {
+        use super::super::attachments::{ParsedPdfDocument, ParsedPdfPage};
+
+        let empty_doc = ParsedPdfDocument {
+            total_pages: 0,
+            pages: Vec::new(),
+            truncated: false,
+        };
+        let encoded_empty =
+            encode_pdf_pages_within_budget(empty_doc, MAX_PDF_WORKER_PAGES_STDOUT_BYTES).unwrap();
+        let decoded_empty: ParsedPdfDocument = serde_json::from_slice(&encoded_empty).unwrap();
+        assert!(!decoded_empty.truncated);
+        assert_eq!(decoded_empty.total_pages, 0);
+        assert!(decoded_empty.pages.is_empty());
+
+        let annot_doc = ParsedPdfDocument {
+            total_pages: 1,
+            pages: vec![ParsedPdfPage {
+                page_number: 1,
+                text: "正文内容".to_owned(),
+                annotations: vec!["\u{0001}批注😀".repeat(200), "\u{0001}尾注".repeat(200)],
+            }],
+            truncated: false,
+        };
+        let tight_budget = 512usize;
+        let encoded_annot = encode_pdf_pages_within_budget(annot_doc, tight_budget).unwrap();
+        assert!(encoded_annot.len() <= tight_budget);
+        let decoded_annot: ParsedPdfDocument = serde_json::from_slice(&encoded_annot).unwrap();
+        assert!(decoded_annot.truncated);
+        assert_eq!(decoded_annot.pages.len(), 1);
+        assert_eq!(decoded_annot.pages[0].text, "正文内容");
     }
 }
