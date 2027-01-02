@@ -59,8 +59,8 @@ pub(super) async fn build_provider_messages(
         provider_messages.push(ProviderMessage::new("system", protocol));
     }
     let mut attachment_budget = MAX_ATTACHMENT_CONTEXT_CHARS;
-    let mut resolved = Vec::with_capacity(messages.len());
-    for (index, message) in messages.into_iter().enumerate().rev() {
+    provider_messages.reserve(messages.len());
+    for (index, message) in messages.into_iter().enumerate() {
         if cancellation.is_cancelled() {
             return Err(provider::cancelled_error());
         }
@@ -87,10 +87,8 @@ pub(super) async fn build_provider_messages(
         } else {
             format!("{}\n\n{}", message.content, context)
         };
-        resolved.push(ProviderMessage::new(message.role.as_str(), content));
+        provider_messages.push(ProviderMessage::new(message.role.as_str(), content));
     }
-    resolved.reverse();
-    provider_messages.extend(resolved);
     Ok(provider_messages)
 }
 
@@ -2077,8 +2075,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_provider_messages_prioritizes_newest_attachments_and_validates_exhausted_grants()
-    {
+    async fn build_provider_messages_allocates_attachments_chronologically_and_validates_exhausted_grants(
+    ) {
         let temp = tempfile::tempdir().unwrap();
         let files =
             FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
@@ -2123,7 +2121,7 @@ mod tests {
             ChatMessage {
                 role: ChatRole::User,
                 content: "Review latest files".to_owned(),
-                attachments: Some(vec![newest_1, newest_2, newest_3]),
+                attachments: Some(vec![newest_1, newest_2, newest_3.clone()]),
             },
         ];
 
@@ -2138,7 +2136,7 @@ mod tests {
             owner,
             &agent,
             messages.clone(),
-            "conv-newest-first",
+            "conv-chronological",
             None,
             &cancellation,
         )
@@ -2152,12 +2150,12 @@ mod tests {
         assert_eq!(built[1].role, "system");
         assert_eq!(built[1].content, "Custom system prompt");
 
-        // Turn 0 (oldest, attachment-only): budget exhausted -> non-empty <omitted_attachments> note.
+        // Turn 0 (oldest, attachment-only): receives stable chronological budget first.
         assert_eq!(built[2].role, "user");
         assert!(
-            built[2].content.contains("<omitted_attachments")
-                && built[2].content.contains("oldest.txt"),
-            "older budget-exhausted turn must emit <omitted_attachments>, got:\n{}",
+            built[2].content.contains("<attachment name=\"oldest.txt\"")
+                && !built[2].content.contains("<omitted_attachments"),
+            "older turn must retain full attachment content for prefix stability, got:\n{}",
             built[2].content
         );
 
@@ -2165,33 +2163,164 @@ mod tests {
         assert_eq!(built[3].role, "assistant");
         assert_eq!(built[3].content, "Acknowledged older attachment.");
 
-        // Turn 2 (newest): receives budget priority and includes newest attachment text.
+        // Turn 2 (newest): receives remaining budget and emits <omitted_attachments> once 64 KiB is exhausted.
         assert_eq!(built[4].role, "user");
         assert!(
             built[4].content.contains("Review latest files")
-                && built[4]
-                    .content
-                    .contains("<attachment name=\"newest-1.txt\""),
-            "newest turn must receive attachment content, got:\n{}",
+                && built[4].content.contains("<omitted_attachments")
+                && built[4].content.contains("newest-3.txt"),
+            "overflowed newest turn must emit <omitted_attachments> for exhausted files, got:\n{}",
             built[4].content
         );
 
-        // Revoking the older exhausted turn's grant must still fail validation.
-        files.access.revoke(owner, &oldest.grant_id);
+        // Revoking the grant on an exhausted attachment in the newest turn must still fail validation.
+        files.access.revoke(owner, &newest_3.grant_id);
         let revoked = build_provider_messages(
             &runtime,
             &files,
             owner,
             &agent,
             messages,
-            "conv-newest-first",
+            "conv-chronological",
             None,
             &cancellation,
         )
         .await;
         assert!(
             revoked.is_err(),
-            "revoked grant on budget-exhausted older turn must still be rejected"
+            "revoked grant on budget-exhausted attachment must still be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_provider_messages_preserves_prefix_and_cache_across_three_24k_turns() {
+        let temp = tempfile::tempdir().unwrap();
+        let files =
+            FileServices::new(temp.path().join("app-data"), temp.path().to_path_buf()).unwrap();
+        let owner = "main";
+        let mut agent = test_agent();
+        agent.system_prompt = "Prefix cache stability prompt".to_owned();
+        let cancellation = CancellationToken::new();
+
+        let mut prefix_busts = 0usize;
+        for round in 0..5 {
+            let runtime = AgentRuntime::default();
+            let conv_id = format!("conv-prefix-round-{round}");
+            let make_attachment = |name: &str, ch: &str| {
+                let path = temp.path().join(format!("r{round}-{name}"));
+                std::fs::write(&path, ch.repeat(24 * 1024)).unwrap();
+                let granted = files
+                    .access
+                    .grant_existing(
+                        owner,
+                        &path,
+                        false,
+                        crate::files::access::GrantSource::Attachment,
+                    )
+                    .unwrap();
+                crate::agents::models::AgentAttachment {
+                    path: granted.path,
+                    grant_id: granted.grant_id,
+                    name: name.to_owned(),
+                    source: crate::agents::models::AttachmentSource::Picker,
+                }
+            };
+
+            let doc_1 = make_attachment("turn-1.txt", "A");
+            let doc_2 = make_attachment("turn-2.txt", "B");
+            let doc_3 = make_attachment("turn-3.txt", "C");
+
+            let turn_1_msgs = vec![ChatMessage {
+                role: ChatRole::User,
+                content: "Analyze doc 1".to_owned(),
+                attachments: Some(vec![doc_1.clone()]),
+            }];
+            let built_1 = build_provider_messages(
+                &runtime,
+                &files,
+                owner,
+                &agent,
+                turn_1_msgs.clone(),
+                &conv_id,
+                None,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+
+            let mut turn_2_msgs = turn_1_msgs;
+            turn_2_msgs.push(ChatMessage {
+                role: ChatRole::Assistant,
+                content: "Done with doc 1.".to_owned(),
+                attachments: None,
+            });
+            turn_2_msgs.push(ChatMessage {
+                role: ChatRole::User,
+                content: "Analyze doc 2".to_owned(),
+                attachments: Some(vec![doc_2.clone()]),
+            });
+            let built_2 = build_provider_messages(
+                &runtime,
+                &files,
+                owner,
+                &agent,
+                turn_2_msgs.clone(),
+                &conv_id,
+                None,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+
+            let mut turn_3_msgs = turn_2_msgs;
+            turn_3_msgs.push(ChatMessage {
+                role: ChatRole::Assistant,
+                content: "Done with doc 2.".to_owned(),
+                attachments: None,
+            });
+            turn_3_msgs.push(ChatMessage {
+                role: ChatRole::User,
+                content: "Analyze doc 3".to_owned(),
+                attachments: Some(vec![doc_3]),
+            });
+            let built_3 = build_provider_messages(
+                &runtime,
+                &files,
+                owner,
+                &agent,
+                turn_3_msgs,
+                &conv_id,
+                None,
+                &cancellation,
+            )
+            .await
+            .unwrap();
+
+            let prefix_eq = |left: &[ProviderMessage], right: &[ProviderMessage]| {
+                left.len() == right.len()
+                    && left
+                        .iter()
+                        .zip(right)
+                        .all(|(a, b)| a.role == b.role && a.content == b.content)
+            };
+            // Turn 1 prefix (system messages + turn 1 user message) must stay byte-identical across turns 2 and 3.
+            if !prefix_eq(&built_1[..3], &built_2[..3]) || !prefix_eq(&built_1[..3], &built_3[..3])
+            {
+                prefix_busts += 1;
+            }
+            // Turn 2 prefix must also stay byte-identical on turn 3.
+            assert!(prefix_eq(&built_2[..5], &built_3[..5]));
+            // Turn 3 still stays bounded by remaining 64 KiB budget.
+            assert!(built_3[6].content.contains("Analyze doc 3"));
+            assert!(
+                built_3[6].content.contains("status=\"truncated\"")
+                    || built_3[6].content.contains("<omitted_attachments")
+            );
+        }
+
+        assert_eq!(
+            prefix_busts, 0,
+            "expected 0/5 first-turn prefix busts across 3x24KiB rounds"
         );
     }
 
