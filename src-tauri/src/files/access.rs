@@ -345,6 +345,12 @@ impl AccessRegistry {
                 "The requested child escapes the granted directory",
             ));
         }
+        if is_sensitive_path(&canonical) {
+            return Err(app_error(
+                codes::ACCESS_DENIED,
+                "Sensitive system or credential paths cannot be granted",
+            ));
+        }
         let metadata = std::fs::metadata(&canonical)
             .map_err(|error| io_error("grant-child", &canonical, error))?;
         // Reuse an existing child grant for this owner and canonical path in O(1)
@@ -1228,9 +1234,9 @@ fn source_expiry(source: GrantSource) -> Option<Duration> {
 }
 
 /// Blocks OS system files and common user credential/key locations after
-/// canonicalization so drag-and-drop (including via symlinks) cannot mint a
-/// grant to sensitive host files.
-pub(crate) fn is_sensitive_drag_drop_path(canonical: &Path) -> bool {
+/// canonicalization so drag-and-drop, child grant issuance, and directory
+/// traversal cannot expose sensitive host files or directories.
+pub(crate) fn is_sensitive_path(canonical: &Path) -> bool {
     let simplified = dunce::simplified(canonical);
     let normalized = simplified.to_string_lossy().replace('\\', "/");
     let lower = normalized.to_ascii_lowercase();
@@ -1251,8 +1257,8 @@ pub(crate) fn is_sensitive_drag_drop_path(canonical: &Path) -> bool {
         "/private/etc/sudoers",
     ];
     if BLOCKED_UNIX_PREFIXES.iter().any(|prefix| {
-        if prefix.ends_with('/') {
-            lower.starts_with(prefix)
+        if let Some(dir_prefix) = prefix.strip_suffix('/') {
+            lower == dir_prefix || lower.starts_with(prefix)
         } else {
             lower == *prefix
                 || lower.starts_with(&format!("{prefix}/"))
@@ -1280,7 +1286,15 @@ pub(crate) fn is_sensitive_drag_drop_path(canonical: &Path) -> bool {
     if components.iter().any(|part| {
         matches!(
             part.as_str(),
-            ".ssh" | ".gnupg" | ".netrc" | ".npmrc" | ".pypirc"
+            ".ssh"
+                | ".gnupg"
+                | ".aws"
+                | ".kube"
+                | ".docker"
+                | ".netrc"
+                | ".npmrc"
+                | ".pypirc"
+                | ".git-credentials"
         )
     }) {
         return true;
@@ -1288,16 +1302,16 @@ pub(crate) fn is_sensitive_drag_drop_path(canonical: &Path) -> bool {
     for pair in components.windows(2) {
         if matches!(
             (pair[0].as_str(), pair[1].as_str()),
-            (".aws", "credentials")
-                | (".aws", "config")
-                | (".kube", "config")
-                | (".docker", "config.json")
-                | ("library", "keychains")
+            ("library", "keychains")
         ) {
             return true;
         }
     }
     false
+}
+
+pub(crate) fn is_sensitive_drag_drop_path(canonical: &Path) -> bool {
+    is_sensitive_path(canonical)
 }
 
 fn validate_owner(owner: &str) -> AppResult<()> {
@@ -2976,5 +2990,118 @@ mod tests {
                 .code,
             codes::ACCESS_DENIED
         );
+    }
+
+    #[test]
+    fn grant_child_blocks_sensitive_credential_directories_and_files_while_allowing_normal_paths() {
+        let home = temp_dir();
+
+        let ssh_dir = home.path().join(".ssh");
+        let gnupg_dir = home.path().join(".gnupg");
+        let docker_dir = home.path().join(".docker");
+        let aws_dir = home.path().join(".aws");
+        let kube_dir = home.path().join(".kube");
+        let keychains_dir = home.path().join("Library").join("Keychains");
+        let library_docs_dir = home.path().join("Library").join("Documents");
+        let docs_dir = home.path().join("docs");
+        let vscode_dir = home.path().join(".vscode");
+        let github_dir = home.path().join(".github");
+
+        for dir in [
+            &ssh_dir,
+            &gnupg_dir,
+            &docker_dir,
+            &aws_dir,
+            &kube_dir,
+            &keychains_dir,
+            &library_docs_dir,
+            &docs_dir,
+            &vscode_dir,
+            &github_dir,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let ssh_key = ssh_dir.join("id_rsa");
+        let docker_config = docker_dir.join("config.json");
+        let aws_credentials = aws_dir.join("credentials");
+        let kube_config = kube_dir.join("config");
+        let keychain_db = keychains_dir.join("login.keychain-db");
+        let netrc = home.path().join(".netrc");
+        let npmrc = home.path().join(".npmrc");
+        let pypirc = home.path().join(".pypirc");
+        let git_credentials = home.path().join(".git-credentials");
+
+        let docs_notes = docs_dir.join("notes.txt");
+        let vscode_settings = vscode_dir.join("settings.json");
+        let library_notes = library_docs_dir.join("notes.txt");
+
+        for file in [
+            &ssh_key,
+            &docker_config,
+            &aws_credentials,
+            &kube_config,
+            &keychain_db,
+            &netrc,
+            &npmrc,
+            &pypirc,
+            &git_credentials,
+            &docs_notes,
+            &vscode_settings,
+            &library_notes,
+        ] {
+            std::fs::write(file, b"content").unwrap();
+        }
+
+        let access = AccessRegistry::default();
+        let home_grant = access
+            .grant_existing("main", home.path(), false, GrantSource::Home)
+            .unwrap();
+
+        for blocked in [
+            &ssh_dir,
+            &ssh_key,
+            &gnupg_dir,
+            &docker_dir,
+            &docker_config,
+            &aws_dir,
+            &aws_credentials,
+            &kube_dir,
+            &kube_config,
+            &keychains_dir,
+            &keychain_db,
+            &netrc,
+            &npmrc,
+            &pypirc,
+            &git_credentials,
+        ] {
+            let error = access
+                .grant_child("main", &home_grant.grant_id, home.path(), blocked)
+                .unwrap_err();
+            assert_eq!(
+                error.code,
+                codes::ACCESS_DENIED,
+                "grant_child must reject sensitive path {}",
+                blocked.display()
+            );
+        }
+
+        for allowed in [
+            &docs_dir,
+            &docs_notes,
+            &vscode_dir,
+            &vscode_settings,
+            &github_dir,
+            &library_docs_dir,
+            &library_notes,
+        ] {
+            assert!(
+                access
+                    .grant_child("main", &home_grant.grant_id, home.path(), allowed)
+                    .is_ok(),
+                "grant_child must allow non-sensitive path {}",
+                allowed.display()
+            );
+        }
     }
 }

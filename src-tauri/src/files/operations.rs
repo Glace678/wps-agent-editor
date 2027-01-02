@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{codes, AppResult};
 
 use super::{
-    access::AccessRegistry,
+    access::{is_sensitive_path, AccessRegistry},
     app_error, is_reparse_point,
     models::{FileEntry, FileOperationResult, FileStatInfo},
     path_string,
@@ -163,6 +163,9 @@ pub fn list_directory(
         if is_reparse_point(&metadata) {
             continue;
         }
+        if is_sensitive_path(&entry_path) {
+            continue;
+        }
         if !metadata.is_dir() && !is_supported(&entry_path) {
             continue;
         }
@@ -297,6 +300,9 @@ pub fn search_files_cancellable(
                 continue;
             };
             if is_reparse_point(&metadata) {
+                continue;
+            }
+            if is_sensitive_path(&path) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -1250,5 +1256,87 @@ mod tests {
         let control_err =
             build_windows_explorer_select_arg(Path::new("C:\\dir\\a\nb.txt")).unwrap_err();
         assert_eq!(control_err.code, codes::INVALID_PATH);
+    }
+
+    #[test]
+    fn list_directory_and_search_files_filter_sensitive_credential_paths() {
+        let home = tempfile::tempdir().unwrap();
+
+        for dir in [
+            ".ssh", ".gnupg", ".docker", ".aws", ".kube", ".vscode", ".github", "docs",
+        ] {
+            std::fs::create_dir_all(home.path().join(dir)).unwrap();
+        }
+        let library_dir = home.path().join("Library");
+        let keychains_dir = library_dir.join("Keychains");
+        let library_docs_dir = library_dir.join("Documents");
+        std::fs::create_dir_all(&keychains_dir).unwrap();
+        std::fs::create_dir_all(&library_docs_dir).unwrap();
+
+        std::fs::write(home.path().join(".ssh/id_rsa"), "secret").unwrap();
+        std::fs::write(home.path().join(".docker/config.json"), "{}").unwrap();
+        std::fs::write(home.path().join(".aws/credentials"), "secret").unwrap();
+        std::fs::write(home.path().join(".kube/config"), "secret").unwrap();
+        std::fs::write(home.path().join(".netrc"), "secret").unwrap();
+        std::fs::write(home.path().join(".npmrc"), "secret").unwrap();
+        std::fs::write(home.path().join(".pypirc"), "secret").unwrap();
+        std::fs::write(home.path().join(".git-credentials"), "secret").unwrap();
+        std::fs::write(keychains_dir.join("login.json"), "{}").unwrap();
+        std::fs::write(library_docs_dir.join("login-guide.md"), "visible").unwrap();
+        std::fs::write(home.path().join("docs/notes.txt"), "ok").unwrap();
+        std::fs::write(home.path().join(".vscode/settings.json"), "{}").unwrap();
+        std::fs::write(home.path().join("readme.md"), "hello").unwrap();
+
+        let (access, home_grant_id, root) = setup_root_grant(home.path());
+
+        let listed = list_directory("main", &home_grant_id, &root, &access).unwrap();
+        let listed_names: Vec<&str> = listed.iter().map(|entry| entry.name.as_str()).collect();
+
+        for blocked_name in [
+            ".ssh",
+            ".gnupg",
+            ".docker",
+            ".aws",
+            ".kube",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+        ] {
+            assert!(
+                !listed_names.contains(&blocked_name),
+                "list_directory must omit sensitive entry {blocked_name}, got: {listed_names:?}"
+            );
+        }
+
+        for expected_name in [".github", ".vscode", "docs", "Library", "readme.md"] {
+            assert!(
+                listed_names.contains(&expected_name),
+                "list_directory must retain non-sensitive entry {expected_name}, got: {listed_names:?}"
+            );
+        }
+
+        // Listing Library/ must omit Keychains while keeping Documents.
+        let library_entry = listed
+            .iter()
+            .find(|entry| entry.name == "Library")
+            .expect("Library directory should be listed");
+        let library_listed = list_directory(
+            "main",
+            &library_entry.grant_id,
+            Path::new(&library_entry.path),
+            &access,
+        )
+        .unwrap();
+        let library_names: Vec<&str> = library_listed
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(library_names, vec!["Documents"]);
+
+        // Recursive search must skip non-dot sensitive directories like Library/Keychains.
+        let searched = search_files("main", &home_grant_id, &root, "login", &access).unwrap();
+        let searched_names: Vec<&str> = searched.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(searched_names, vec!["login-guide.md"]);
     }
 }
