@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, ChevronDown, Search } from 'lucide-react'
 import { ProviderLogo } from '@/components/agent/ProviderLogo'
@@ -76,6 +76,10 @@ export const AgentProviderPicker = memo(function AgentProviderPicker({
     blocked: () => disabled,
     contentKey: filteredProviders.length,
   })
+
+  useEffect(() => {
+    if (!open) setQuery('')
+  }, [open])
 
   const popup = open && createPortal(
     <div
