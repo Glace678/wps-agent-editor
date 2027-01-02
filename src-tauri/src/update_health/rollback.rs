@@ -260,6 +260,17 @@ pub(super) fn clean_terminal_transaction(paths: &HealthPaths) -> AppResult<()> {
     Ok(())
 }
 
+/// Best-effort cleanup for a verified terminal transaction during startup.
+/// Logs any partial removal failure (such as a locked backup or guardian file)
+/// while still attempting to remove `transaction.json` and `transaction.key`
+/// so subsequent launches cannot get trapped in a startup loop.
+pub(super) fn clean_terminal_transaction_best_effort(paths: &HealthPaths, state: &HealthState) {
+    remove_path_logged(backup_cleanup_target(&state.backup_path));
+    remove_path_logged(&state.guardian_path);
+    remove_path_logged(&paths.state);
+    remove_path_logged(&paths.secret);
+}
+
 pub(super) fn clean_orphan_storage(paths: &HealthPaths) -> AppResult<()> {
     reject_platform_parent_reparse_points(&paths.root)?;
     for directory in [&paths.backups, &paths.guardians] {

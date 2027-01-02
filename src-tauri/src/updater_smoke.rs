@@ -46,6 +46,16 @@ pub(crate) fn health_failure_injection_active() -> bool {
     saw_health_failure && saw_smoke && environment_armed
 }
 
+/// Returns true only when the current process is an armed updater-smoke launch
+/// specifically verifying rollback for `transaction_id`, so `record_startup`
+/// leaves `transaction.json` intact for `verify_rollback`.
+pub(crate) fn is_rollback_verification_for(transaction_id: &str) -> bool {
+    matches!(
+        SmokeSpec::from_process(),
+        Ok(Some(spec)) if spec.rollback_transaction_id.as_deref() == Some(transaction_id)
+    )
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct SmokeSpec {
     report_path: PathBuf,

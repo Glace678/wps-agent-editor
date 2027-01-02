@@ -4,36 +4,69 @@ pub(crate) fn record_startup(app: &tauri::AppHandle) -> AppResult<()> {
     let paths = HealthPaths::from_app(app)?;
     paths.create()?;
     let paths = HealthPaths::new(fs::canonicalize(&paths.root)?);
-    let _transaction_lock = lock_transaction(&paths)?;
-    let Some(mut state) = read_startup_state(&paths)? else {
+    let running_version = app.package_info().version.to_string();
+    record_startup_in_paths(
+        &paths,
+        &running_version,
+        crate::updater_smoke::is_rollback_verification_for,
+        ensure_running_payload_matches,
+    )
+}
+
+pub(super) fn record_startup_in_paths(
+    paths: &HealthPaths,
+    running_version: &str,
+    preserve_rolled_back_for_smoke: impl Fn(&str) -> bool,
+    verify_running_payload: impl Fn(&HealthState) -> AppResult<()>,
+) -> AppResult<()> {
+    let _transaction_lock = lock_transaction(paths)?;
+    let Some(mut state) = read_startup_state(paths)? else {
         return Ok(());
     };
-    let guardian_secret = read_guardian_secret(&paths)?;
+    let guardian_secret = read_guardian_secret(paths)?;
     verify_state_auth(&state, &guardian_secret)?;
     validate_storage_scope(&paths.state, &state)?;
-    let running_version = app.package_info().version.to_string();
     match state.stage {
         HealthStage::Finalized | HealthStage::Aborted => {
-            clean_terminal_transaction(&paths)?;
-            return Ok(());
-        }
-        HealthStage::RolledBack | HealthStage::RollbackFailed
-            if running_version == state.from_version =>
-        {
-            ensure_running_payload_matches(&state)?;
+            clean_terminal_transaction(paths)?;
             return Ok(());
         }
         HealthStage::RolledBack => {
-            return Err(AppError::new(
-                codes::UPDATE_ROLLBACK_VERIFICATION_FAILED,
-                "Rollback state does not match the running application version",
-            ));
+            if preserve_rolled_back_for_smoke(&state.transaction_id) {
+                if running_version != state.from_version {
+                    return Err(AppError::new(
+                        codes::UPDATE_ROLLBACK_VERIFICATION_FAILED,
+                        "Rollback state does not match the running application version",
+                    ));
+                }
+                verify_running_payload(&state)?;
+                return Ok(());
+            }
+            if running_version != state.from_version {
+                log::warn!(
+                    "Clearing leftover RolledBack update transaction {} because running version {} differs from rollback source version {}",
+                    state.transaction_id,
+                    running_version,
+                    state.from_version
+                );
+            } else if let Err(error) = verify_running_payload(&state) {
+                log::warn!(
+                    "Clearing leftover RolledBack update transaction {} despite payload path mismatch: {error}",
+                    state.transaction_id
+                );
+            }
+            clean_terminal_transaction_best_effort(paths, &state);
+            return Ok(());
+        }
+        HealthStage::RollbackFailed if running_version == state.from_version => {
+            verify_running_payload(&state)?;
+            return Ok(());
         }
         HealthStage::RollbackFailed if running_version != state.to_version => {
             // The user manually recovered by installing a version other than
             // the broken target version; clear the terminal rollback-failed
             // transaction so startup and future updates are not wedged.
-            clean_terminal_transaction(&paths)?;
+            clean_terminal_transaction(paths)?;
             return Ok(());
         }
         HealthStage::RollbackFailed => {
@@ -46,7 +79,7 @@ pub(crate) fn record_startup(app: &tauri::AppHandle) -> AppResult<()> {
             ));
         }
         HealthStage::RollingBack => {
-            ensure_running_payload_matches(&state)?;
+            verify_running_payload(&state)?;
             if ensure_guardian_running(&paths.state, &mut state, &guardian_secret)? {
                 commit_state(&paths.state, &mut state, &guardian_secret)?;
             }
@@ -57,7 +90,7 @@ pub(crate) fn record_startup(app: &tauri::AppHandle) -> AppResult<()> {
         }
         HealthStage::AwaitingHealth | HealthStage::Started | HealthStage::Healthy => {}
     }
-    ensure_running_payload_matches(&state)?;
+    verify_running_payload(&state)?;
     let process_identity = current_process_identity()?;
     let guardian_restarted = ensure_guardian_running(&paths.state, &mut state, &guardian_secret)?;
     if state.stage == HealthStage::Healthy {
@@ -81,7 +114,7 @@ pub(crate) fn record_startup(app: &tauri::AppHandle) -> AppResult<()> {
     }
     let transitioned = transition_to_started(
         &mut state,
-        &running_version,
+        running_version,
         process_identity,
         unix_time_ms()?,
         allow_rebind,

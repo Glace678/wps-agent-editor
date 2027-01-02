@@ -1121,3 +1121,154 @@ fn abort_logged_transitions_to_aborted_and_handles_missing_state_without_panic()
         codes::NOT_FOUND
     );
 }
+
+fn prepare_rolled_back_fixture(root: &Path) -> (HealthPaths, HealthState, PathBuf) {
+    let (paths, mut state) = test_state(root, PayloadKind::File);
+    let tx_dir = state.backup_path.parent().unwrap().to_path_buf();
+    state.stage = HealthStage::RolledBack;
+    state.rollback_reason = Some("startup-health-failed".to_owned());
+    state.rolled_back_at_unix_ms = Some(2);
+    state.authentication_tag = state_authentication_tag(&state, TEST_SECRET).unwrap();
+    fs::create_dir_all(&tx_dir).unwrap();
+    fs::write(&state.backup_path, b"old-version").unwrap();
+    fs::write(&state.guardian_path, b"guardian-payload").unwrap();
+    persist(&paths, &state);
+    (paths, state, tx_dir)
+}
+
+#[test]
+fn rolled_back_startup_cleans_terminal_transaction_and_backup_in_production() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state, tx_dir) = prepare_rolled_back_fixture(root.path());
+
+    record_startup_in_paths(&paths, "2.0.0", |_| false, |_| Ok(())).unwrap();
+
+    assert!(!paths.state.exists());
+    assert!(!paths.secret.exists());
+    assert!(!tx_dir.exists());
+    assert!(!state.guardian_path.exists());
+    assert_eq!(fs::read_dir(&paths.backups).unwrap().count(), 0);
+}
+
+#[test]
+fn rolled_back_startup_cleans_stale_state_after_manual_upgrade_to_newer_version() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state, tx_dir) = prepare_rolled_back_fixture(root.path());
+
+    record_startup_in_paths(&paths, "2.1.0", |_| false, |_| Ok(())).unwrap();
+
+    assert!(!paths.state.exists());
+    assert!(!paths.secret.exists());
+    assert!(!tx_dir.exists());
+    assert!(!state.guardian_path.exists());
+}
+
+#[test]
+fn rolled_back_startup_cleans_stale_state_when_payload_path_moved() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state, tx_dir) = prepare_rolled_back_fixture(root.path());
+
+    record_startup_in_paths(
+        &paths,
+        "2.0.0",
+        |_| false,
+        |_| Err(AppError::denied("installation directory moved")),
+    )
+    .unwrap();
+
+    assert!(!paths.state.exists());
+    assert!(!paths.secret.exists());
+    assert!(!tx_dir.exists());
+    assert!(!state.guardian_path.exists());
+}
+
+#[test]
+fn rolled_back_startup_preserves_state_during_smoke_rollback_verification() {
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state, tx_dir) = prepare_rolled_back_fixture(root.path());
+    let expected_tx = state.transaction_id.clone();
+
+    record_startup_in_paths(&paths, "2.0.0", |tx| tx == expected_tx, |_| Ok(())).unwrap();
+
+    assert!(paths.state.exists());
+    assert!(paths.secret.exists());
+    assert!(tx_dir.exists());
+    assert!(state.guardian_path.exists());
+
+    let mismatch =
+        record_startup_in_paths(&paths, "2.1.0", |tx| tx == expected_tx, |_| Ok(())).unwrap_err();
+    assert_eq!(mismatch.code, codes::UPDATE_ROLLBACK_VERIFICATION_FAILED);
+    assert!(paths.state.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn rolled_back_startup_still_clears_state_when_backup_removal_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let (paths, state, tx_dir) = prepare_rolled_back_fixture(root.path());
+
+    // Make tx_dir read-only so removing tx_dir/payload fails for non-root users.
+    fs::set_permissions(&tx_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let result = record_startup_in_paths(&paths, "2.0.0", |_| false, |_| Ok(()));
+
+    // Restore permissions before assertions so TempDir cleanup always succeeds.
+    let _ = fs::set_permissions(&tx_dir, fs::Permissions::from_mode(0o700));
+
+    result.unwrap();
+    assert!(!paths.state.exists());
+    assert!(!paths.secret.exists());
+    assert!(!state.guardian_path.exists());
+}
+
+#[test]
+fn active_rolling_back_and_started_transactions_are_not_cleaned_on_startup() {
+    // 1. RollingBack with a live guardian returns UPDATE_ROLLBACK_IN_PROGRESS and retains state/backup.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let (paths, mut state) = test_state(root.path(), PayloadKind::File);
+        let tx_dir = state.backup_path.parent().unwrap().to_path_buf();
+        let current = current_process_identity().unwrap();
+        state.stage = HealthStage::RollingBack;
+        state.rollback_reason = Some("startup-health-failed".to_owned());
+        state.guardian_pid = Some(current.pid);
+        state.guardian_process_identity = Some(current);
+        state.authentication_tag = state_authentication_tag(&state, TEST_SECRET).unwrap();
+        fs::create_dir_all(&tx_dir).unwrap();
+        fs::write(&state.backup_path, b"old-version").unwrap();
+        fs::write(&state.guardian_path, b"guardian-payload").unwrap();
+        persist(&paths, &state);
+
+        let err = record_startup_in_paths(&paths, "2.0.1", |_| false, |_| Ok(())).unwrap_err();
+        assert_eq!(err.code, codes::UPDATE_ROLLBACK_IN_PROGRESS);
+        assert!(paths.state.exists());
+        assert!(tx_dir.exists());
+    }
+
+    // 2. Started with a live startup process retains state/backup.
+    {
+        let root = tempfile::tempdir().unwrap();
+        let (paths, mut state) = test_state(root.path(), PayloadKind::File);
+        let tx_dir = state.backup_path.parent().unwrap().to_path_buf();
+        let current = current_process_identity().unwrap();
+        let now = unix_time_ms().unwrap();
+        make_started(&mut state, current.clone(), now);
+        state.guardian_pid = Some(current.pid);
+        state.guardian_process_identity = Some(current);
+        state.authentication_tag = state_authentication_tag(&state, TEST_SECRET).unwrap();
+        fs::create_dir_all(&tx_dir).unwrap();
+        fs::write(&state.backup_path, b"old-version").unwrap();
+        fs::write(&state.guardian_path, b"guardian-payload").unwrap();
+        persist(&paths, &state);
+
+        record_startup_in_paths(&paths, "2.0.1", |_| false, |_| Ok(())).unwrap();
+        assert!(paths.state.exists());
+        assert!(tx_dir.exists());
+        assert_eq!(
+            read_state(&paths.state).unwrap().stage,
+            HealthStage::Started
+        );
+    }
+}
