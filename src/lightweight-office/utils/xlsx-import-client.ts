@@ -16,6 +16,7 @@ import {
 
 /** Small workbooks (<= 64 KiB) use the main-thread fast path to avoid worker cold-start latency. */
 export const XLSX_WORKER_MIN_BYTES = 64 * 1024
+export const DEFAULT_XLSX_IMPORT_TIMEOUT_MS = 60_000
 
 const WORKER_IDLE_TTL_MS = 60_000
 
@@ -27,6 +28,7 @@ export interface ImportXlsxWorkbookOptions {
    */
   transfer?: boolean
   signal?: AbortSignal
+  timeoutMs?: number
   forceWorker?: boolean
   minWorkerBytes?: number
   createWorker?: () => Worker
@@ -48,6 +50,20 @@ function createAbortError(): Error {
   const err = new Error('XLSX import cancelled')
   err.name = 'AbortError'
   return err
+}
+
+function resolveImportTimeoutMs(timeoutMs?: number): number {
+  if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    return timeoutMs
+  }
+  return DEFAULT_XLSX_IMPORT_TIMEOUT_MS
+}
+
+function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
+  const handle = timer as { unref?: () => void }
+  if (typeof handle.unref === 'function') {
+    handle.unref()
+  }
 }
 
 function clearIdleTimer(): void {
@@ -76,10 +92,7 @@ function parkIdleWorker(worker: Worker): void {
       expired.terminate()
     }
   }, WORKER_IDLE_TTL_MS)
-  const unrefTimer = idleTimer as { unref?: () => void }
-  if (typeof unrefTimer.unref === 'function') {
-    unrefTimer.unref()
-  }
+  unrefTimer(idleTimer)
 }
 
 export function disposeXlsxImportWorker(): void {
@@ -170,12 +183,18 @@ export async function importXlsxWorkbook(
   const { worker, reusable } = acquired
   const requestId = nextRequestId
   nextRequestId += 1
+  const timeoutMs = resolveImportTimeoutMs(options?.timeoutMs)
   const transferBuffer = options?.transfer === true ? buffer : buffer.slice(0)
 
   return new Promise<XlsxWorkbookImportResult>((resolve, reject) => {
     let settled = false
+    let requestTimer: ReturnType<typeof setTimeout> | null = null
 
     const cleanup = (terminateWorker: boolean): void => {
+      if (requestTimer !== null) {
+        clearTimeout(requestTimer)
+        requestTimer = null
+      }
       worker.removeEventListener('message', handleMessage)
       worker.removeEventListener('error', handleError)
       worker.removeEventListener('messageerror', handleMessageError)
@@ -196,6 +215,18 @@ export async function importXlsxWorkbook(
       settled = true
       cleanup(true)
       reject(createAbortError())
+    }
+
+    const handleTimeout = (): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup(true)
+      reject(new AppError({
+        code: 'conversion-failed',
+        message: `XLSX import worker timed out after ${timeoutMs} ms`,
+      }))
     }
 
     const handleError = (event: ErrorEvent): void => {
@@ -275,6 +306,8 @@ export async function importXlsxWorkbook(
     if (signal) {
       signal.addEventListener('abort', handleAbort, { once: true })
     }
+    requestTimer = setTimeout(handleTimeout, timeoutMs)
+    unrefTimer(requestTimer)
 
     const request: XlsxImportWorkerRequest = {
       requestId,

@@ -108,6 +108,7 @@ import {
 } from './xlsx-preserved-parts'
 import {
   inspectAndValidateXlsxZipArchive,
+  verifyXlsxZipDecompressionBounds,
   type XlsxArchiveScanInfo,
 } from './xlsx-zip-validate'
 export { DEFAULT_SPREADSHEET_FONT } from './xlsx-cell-formats'
@@ -516,6 +517,7 @@ export async function xlsxBufferToSheetsWithMetadata(
 ): Promise<XlsxImportResult> {
   // Enforce pre-decompression ZIP bounds BEFORE ExcelJS or any JSZip scanning runs.
   const archiveInfo = inspectAndValidateXlsxZipArchive(buffer)
+  await verifyXlsxZipDecompressionBounds(buffer)
   const loaded = await loadValidatedXlsxBufferToSheets(buffer, archiveInfo, options)
   return {
     sheets: loaded.sheets,
@@ -527,6 +529,7 @@ export async function xlsxBufferToSheetsWithMetadata(
 
 export async function xlsxBufferToSheets(buffer: ArrayBuffer): Promise<Sheet[]> {
   const archiveInfo = inspectAndValidateXlsxZipArchive(buffer)
+  await verifyXlsxZipDecompressionBounds(buffer)
   const { sheets } = await loadValidatedXlsxBufferToSheets(buffer, archiveInfo)
   return sheets
 }

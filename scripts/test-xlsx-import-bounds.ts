@@ -8,8 +8,12 @@ import {
   xlsxBufferToSheets,
   xlsxBufferToSheetsWithMetadata,
 } from '../src/lightweight-office/utils/xlsx-convert'
+import { verifyXlsxZipDecompressionBounds } from '../src/lightweight-office/utils/xlsx-zip-validate'
 import { fingerprintExcelSheets } from '../src/lightweight-office/utils/excel-dirty'
-import { importXlsxWorkbook } from '../src/lightweight-office/utils/xlsx-import-client'
+import {
+  DEFAULT_XLSX_IMPORT_TIMEOUT_MS,
+  importXlsxWorkbook,
+} from '../src/lightweight-office/utils/xlsx-import-client'
 import {
   classifyXlsxImportError,
   countSheetCells,
@@ -137,6 +141,239 @@ function buildSyntheticCentralDirectoryZip(
   eocd.set(comment, 22)
 
   return concatBytes([...localParts, cdBytes, eocd]).slice().buffer
+}
+
+function buildRawZipFromEntries(
+  entries: Array<{
+    name: string
+    compressedData: Uint8Array
+    declaredCompressedSize?: number
+    declaredUncompressedSize: number
+    compressionMethod?: number
+    flags?: number
+    lfhCompressedSize?: number
+    lfhUncompressedSize?: number
+    appendDataDescriptor?: boolean
+    crc32?: number
+  }>,
+): ArrayBuffer {
+  const encoder = new TextEncoder()
+  const localParts: Uint8Array[] = []
+  const cdParts: Uint8Array[] = []
+  let localOffset = 0
+
+  for (const entry of entries) {
+    const nameBytes = encoder.encode(entry.name)
+    const method = entry.compressionMethod ?? 8
+    const flags = entry.flags ?? 0
+    const cdComp = entry.declaredCompressedSize ?? entry.compressedData.byteLength
+    const cdUncomp = entry.declaredUncompressedSize
+    const lfhComp = entry.lfhCompressedSize ?? cdComp
+    const lfhUncomp = entry.lfhUncompressedSize ?? cdUncomp
+    const crc = entry.crc32 ?? 0
+
+    const lfh = new Uint8Array(30 + nameBytes.byteLength)
+    const lfhView = new DataView(lfh.buffer)
+    lfhView.setUint32(0, 0x04034b50, true)
+    lfhView.setUint16(4, 20, true)
+    lfhView.setUint16(6, flags, true)
+    lfhView.setUint16(8, method, true)
+    lfhView.setUint32(14, entry.appendDataDescriptor ? 0 : crc, true)
+    lfhView.setUint32(18, lfhComp, true)
+    lfhView.setUint32(22, lfhUncomp, true)
+    lfhView.setUint16(26, nameBytes.byteLength, true)
+    lfh.set(nameBytes, 30)
+    localParts.push(lfh)
+    localParts.push(entry.compressedData)
+
+    let descriptorLen = 0
+    if (entry.appendDataDescriptor) {
+      const dd = new Uint8Array(16)
+      const ddView = new DataView(dd.buffer)
+      ddView.setUint32(0, 0x08074b50, true)
+      ddView.setUint32(4, crc, true)
+      ddView.setUint32(8, cdComp, true)
+      ddView.setUint32(12, cdUncomp, true)
+      localParts.push(dd)
+      descriptorLen = dd.byteLength
+    }
+
+    const cdh = new Uint8Array(46 + nameBytes.byteLength)
+    const cdView = new DataView(cdh.buffer)
+    cdView.setUint32(0, 0x02014b50, true)
+    cdView.setUint16(4, 20, true)
+    cdView.setUint16(6, 20, true)
+    cdView.setUint16(8, flags, true)
+    cdView.setUint16(10, method, true)
+    cdView.setUint32(16, crc, true)
+    cdView.setUint32(20, cdComp, true)
+    cdView.setUint32(24, cdUncomp, true)
+    cdView.setUint16(28, nameBytes.byteLength, true)
+    cdView.setUint32(42, localOffset, true)
+    cdh.set(nameBytes, 46)
+    cdParts.push(cdh)
+
+    localOffset += lfh.byteLength + entry.compressedData.byteLength + descriptorLen
+  }
+
+  const cdBytes = concatBytes(cdParts)
+  const eocd = new Uint8Array(22)
+  const eocdView = new DataView(eocd.buffer)
+  eocdView.setUint32(0, 0x06054b50, true)
+  eocdView.setUint16(8, entries.length, true)
+  eocdView.setUint16(10, entries.length, true)
+  eocdView.setUint32(12, cdBytes.byteLength, true)
+  eocdView.setUint32(16, localOffset, true)
+  return concatBytes([...localParts, cdBytes, eocd]).slice().buffer
+}
+
+function rewriteZipWithDataDescriptors(zipBuffer: ArrayBuffer): ArrayBuffer {
+  const bytes = new Uint8Array(zipBuffer)
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  let eocdOffset = -1
+  for (let pos = bytes.byteLength - 22; pos >= Math.max(0, bytes.byteLength - 22 - 65535); pos--) {
+    if (view.getUint32(pos, true) === 0x06054b50) {
+      const commentLen = view.getUint16(pos + 20, true)
+      if (pos + 22 + commentLen === bytes.byteLength) {
+        eocdOffset = pos
+        break
+      }
+    }
+  }
+  assert.ok(eocdOffset >= 0, 'Expected EOCD in source XLSX')
+  const cdSize = view.getUint32(eocdOffset + 12, true)
+  const cdOffset = view.getUint32(eocdOffset + 16, true)
+  const cdEnd = cdOffset + cdSize
+
+  const rebuiltEntries: Array<{
+    name: string
+    compressedData: Uint8Array
+    declaredCompressedSize: number
+    declaredUncompressedSize: number
+    compressionMethod: number
+    flags: number
+    lfhCompressedSize: number
+    lfhUncompressedSize: number
+    appendDataDescriptor: boolean
+    crc32: number
+  }> = []
+
+  const decoder = new TextDecoder('utf-8')
+  let cursor = cdOffset
+  while (cursor < cdEnd) {
+    assert.equal(view.getUint32(cursor, true), 0x02014b50)
+    const flags = view.getUint16(cursor + 8, true) | 0x0008
+    const method = view.getUint16(cursor + 10, true)
+    const crc32 = view.getUint32(cursor + 16, true)
+    const compSize = view.getUint32(cursor + 20, true)
+    const uncompSize = view.getUint32(cursor + 24, true)
+    const nameLen = view.getUint16(cursor + 28, true)
+    const extraLen = view.getUint16(cursor + 30, true)
+    const commentLen = view.getUint16(cursor + 32, true)
+    const lfhOffset = view.getUint32(cursor + 42, true)
+    const name = decoder.decode(bytes.subarray(cursor + 46, cursor + 46 + nameLen))
+
+    const lfhNameLen = view.getUint16(lfhOffset + 26, true)
+    const lfhExtraLen = view.getUint16(lfhOffset + 28, true)
+    const dataStart = lfhOffset + 30 + lfhNameLen + lfhExtraLen
+    const compressedData = bytes.slice(dataStart, dataStart + compSize)
+
+    rebuiltEntries.push({
+      name,
+      compressedData,
+      declaredCompressedSize: compSize,
+      declaredUncompressedSize: uncompSize,
+      compressionMethod: method,
+      flags,
+      lfhCompressedSize: 0,
+      lfhUncompressedSize: 0,
+      appendDataDescriptor: true,
+      crc32,
+    })
+
+    cursor += 46 + nameLen + extraLen + commentLen
+  }
+
+  return buildRawZipFromEntries(rebuiltEntries)
+}
+
+function buildOverlappingZip(overlapMode: 'same-offset' | 'partial'): ArrayBuffer {
+  const encoder = new TextEncoder()
+  const payloadA = deflateRawSync(new TextEncoder().encode('hello-overlap-payload-a'))
+  const payloadB = deflateRawSync(new TextEncoder().encode('hello-overlap-payload-b'))
+  const nameA = encoder.encode('xl/a.xml')
+  const nameB = encoder.encode('xl/b.xml')
+
+  const lfhA = new Uint8Array(30 + nameA.byteLength)
+  const lfhAView = new DataView(lfhA.buffer)
+  lfhAView.setUint32(0, 0x04034b50, true)
+  lfhAView.setUint16(4, 20, true)
+  lfhAView.setUint16(8, 8, true)
+  lfhAView.setUint32(18, payloadA.byteLength, true)
+  lfhAView.setUint32(22, 23, true)
+  lfhAView.setUint16(26, nameA.byteLength, true)
+  lfhA.set(nameA, 30)
+
+  const localParts: Uint8Array[] = [lfhA, payloadA]
+  let lfhBOffset = 0
+  let compSizeB = payloadA.byteLength
+
+  if (overlapMode === 'partial') {
+    // Place LFH B inside the end of payloadA so its compressed range overlaps payloadA,
+    // or extend entry A's declared compressedSize into entry B's data range.
+    const lfhB = new Uint8Array(30 + nameB.byteLength)
+    const lfhBView = new DataView(lfhB.buffer)
+    lfhBView.setUint32(0, 0x04034b50, true)
+    lfhBView.setUint16(4, 20, true)
+    lfhBView.setUint16(8, 8, true)
+    lfhBView.setUint32(18, payloadB.byteLength, true)
+    lfhBView.setUint32(22, 23, true)
+    lfhBView.setUint16(26, nameB.byteLength, true)
+    lfhB.set(nameB, 30)
+
+    lfhBOffset = lfhA.byteLength + payloadA.byteLength
+    compSizeB = payloadB.byteLength
+    // Stretch entry A's declared compressed size so [dataStartA, dataEndA) overlaps B's data.
+    const stretchedCompA = payloadA.byteLength + lfhB.byteLength + 4
+    lfhAView.setUint32(18, stretchedCompA, true)
+    localParts.push(lfhB, payloadB)
+  }
+
+  const localData = concatBytes(localParts)
+  const cdA = new Uint8Array(46 + nameA.byteLength)
+  const cdAView = new DataView(cdA.buffer)
+  cdAView.setUint32(0, 0x02014b50, true)
+  cdAView.setUint16(4, 20, true)
+  cdAView.setUint16(6, 20, true)
+  cdAView.setUint16(10, 8, true)
+  cdAView.setUint32(20, lfhAView.getUint32(18, true), true)
+  cdAView.setUint32(24, 23, true)
+  cdAView.setUint16(28, nameA.byteLength, true)
+  cdAView.setUint32(42, 0, true)
+  cdA.set(nameA, 46)
+
+  const cdB = new Uint8Array(46 + nameB.byteLength)
+  const cdBView = new DataView(cdB.buffer)
+  cdBView.setUint32(0, 0x02014b50, true)
+  cdBView.setUint16(4, 20, true)
+  cdBView.setUint16(6, 20, true)
+  cdBView.setUint16(10, 8, true)
+  cdBView.setUint32(20, compSizeB, true)
+  cdBView.setUint32(24, 23, true)
+  cdBView.setUint16(28, nameB.byteLength, true)
+  cdBView.setUint32(42, lfhBOffset, true)
+  cdB.set(nameB, 46)
+
+  const cdBytes = concatBytes([cdA, cdB])
+  const eocd = new Uint8Array(22)
+  const eocdView = new DataView(eocd.buffer)
+  eocdView.setUint32(0, 0x06054b50, true)
+  eocdView.setUint16(8, 2, true)
+  eocdView.setUint16(10, 2, true)
+  eocdView.setUint32(12, cdBytes.byteLength, true)
+  eocdView.setUint32(16, localData.byteLength, true)
+
+  return concatBytes([localData, cdBytes, eocd]).slice().buffer
 }
 
 function appendZipComment(zipBuffer: ArrayBuffer, comment: Uint8Array): ArrayBuffer {
@@ -639,6 +876,259 @@ async function run() {
     assert.equal(capturedTransfers.length, 2)
     assert.equal(capturedTransfers[1], ownedBuf)
     assert.equal(terminatedCount, 2)
+  }
+
+  // 16. Forged CD+LFH uncompressedSize DEFLATE ZIP bomb (<= 64 KiB archive expanding to 40 MiB)
+  {
+    const fortyMiBZeros = new Uint8Array(40 * 1024 * 1024)
+    const deflatedBomb = new Uint8Array(deflateRawSync(fortyMiBZeros, { level: 9 }))
+    const forgedBombZip = buildRawZipFromEntries([
+      {
+        name: 'xl/worksheets/sheet1.xml',
+        compressedData: deflatedBomb,
+        declaredUncompressedSize: 100,
+        lfhUncompressedSize: 100,
+        compressionMethod: 8,
+      },
+    ])
+    assert.ok(
+      forgedBombZip.byteLength <= 64 * 1024,
+      `Expected forged ZIP bomb to fit in <= 64 KiB main-thread threshold, got ${forgedBombZip.byteLength} bytes`,
+    )
+    // Phase 1 central-directory header check sees only declared size (100 bytes).
+    validateXlsxZipArchive(forgedBombZip)
+
+    // Phase 2 streaming decompression bounds check must reject before full allocation.
+    await assert.rejects(
+      () => verifyXlsxZipDecompressionBounds(forgedBombZip),
+      /exceeds maximum (?:compression ratio|uncompressed size|total uncompressed size)/i,
+      'Forged-header DEFLATE ZIP bomb must be rejected by streaming bounds check',
+    )
+    await assert.rejects(
+      () => xlsxBufferToSheets(forgedBombZip),
+      /exceeds maximum (?:compression ratio|uncompressed size|total uncompressed size)/i,
+    )
+    await assert.rejects(
+      () => xlsxBufferToSheetsWithMetadata(forgedBombZip),
+      /exceeds maximum (?:compression ratio|uncompressed size|total uncompressed size)/i,
+    )
+    await assert.rejects(
+      () => importXlsxWorkbook(forgedBombZip),
+      (err: unknown) => err instanceof AppError && err.code === 'file-too-large',
+      'Small (<= 64 KiB) forged-header ZIP bomb on main-thread path must map to file-too-large',
+    )
+  }
+
+  // 17. Overlapping ZIP entry data ranges and unsupported compression methods are rejected
+  {
+    const sameOffsetOverlap = buildOverlappingZip('same-offset')
+    await assert.rejects(
+      () => verifyXlsxZipDecompressionBounds(sameOffsetOverlap),
+      /overlapping/i,
+      'Duplicate localHeaderOffset entries sharing compressed data must be rejected',
+    )
+    await assert.rejects(
+      () => xlsxBufferToSheets(sameOffsetOverlap),
+      /overlapping/i,
+    )
+
+    const partialOverlap = buildOverlappingZip('partial')
+    await assert.rejects(
+      () => verifyXlsxZipDecompressionBounds(partialOverlap),
+      /overlapping/i,
+      'Partially overlapping compressed data intervals must be rejected',
+    )
+    await assert.rejects(
+      () => importXlsxWorkbook(partialOverlap),
+      (err: unknown) => err instanceof AppError && err.code === 'conversion-failed',
+    )
+
+    const unsupportedMethodZip = buildRawZipFromEntries([
+      {
+        name: 'xl/worksheets/sheet1.xml',
+        compressedData: new Uint8Array([1, 2, 3, 4]),
+        declaredUncompressedSize: 4,
+        compressionMethod: 9,
+      },
+    ])
+    await assert.rejects(
+      () => verifyXlsxZipDecompressionBounds(unsupportedMethodZip),
+      /unsupported zip compression method/i,
+      'Unsupported ZIP compression methods must be rejected to prevent bypassing streaming checks',
+    )
+  }
+
+  // 18. Legitimate streaming ZIP with General Purpose Bit 3 Data Descriptor (zeroed LFH sizes)
+  {
+    const minimalXlsx = await buildMinimalXlsxBuffer()
+    const dataDescriptorXlsx = rewriteZipWithDataDescriptors(minimalXlsx)
+    await verifyXlsxZipDecompressionBounds(dataDescriptorXlsx)
+    const sheets = await xlsxBufferToSheets(dataDescriptorXlsx)
+    assert.equal(sheets.length, 1)
+    assert.equal(sheets[0].celldata?.[0]?.v?.v, 'ok')
+  }
+
+  // 19. Worker timeout watchdog terminates hung Worker, cleans listeners, and handles AbortSignal race
+  {
+    assert.equal(DEFAULT_XLSX_IMPORT_TIMEOUT_MS, 60_000)
+    const sampleBuf = await buildMinimalXlsxBuffer()
+
+    let hungTerminatedCount = 0
+    const hungListeners = new Map<string, Set<(event: Event) => void>>()
+    const makeHungWorker = (): Worker => {
+      // Simulate a live Worker thread keeping the event loop active until terminate() is called.
+      let aliveHandle: ReturnType<typeof setInterval> | null = setInterval(() => undefined, 50)
+      const fake = {
+        addEventListener(type: string, listener: (event: Event) => void) {
+          let set = hungListeners.get(type)
+          if (!set) {
+            set = new Set()
+            hungListeners.set(type, set)
+          }
+          set.add(listener)
+        },
+        removeEventListener(type: string, listener: (event: Event) => void) {
+          hungListeners.get(type)?.delete(listener)
+        },
+        postMessage(_message: XlsxImportWorkerRequest, _transfer?: Transferable[]) {
+          // Intentionally never responds to simulate a stalled Worker.
+        },
+        terminate() {
+          hungTerminatedCount += 1
+          if (aliveHandle !== null) {
+            clearInterval(aliveHandle)
+            aliveHandle = null
+          }
+        },
+      }
+      return fake as unknown as Worker
+    }
+
+    await assert.rejects(
+      () => importXlsxWorkbook(sampleBuf, {
+        forceWorker: true,
+        timeoutMs: 35,
+        createWorker: makeHungWorker,
+      }),
+      (err: unknown) => (
+        err instanceof AppError
+        && err.code === 'conversion-failed'
+        && /timed out/i.test(err.message)
+      ),
+      'Hung Worker must reject with conversion-failed after timeoutMs',
+    )
+    assert.equal(hungTerminatedCount, 1, 'Hung Worker must be terminated on timeout')
+    for (const set of hungListeners.values()) {
+      assert.equal(set.size, 0, 'All worker event listeners must be cleaned up on timeout')
+    }
+
+    // AbortSignal firing before timeout must cancel cleanly and never double-terminate.
+    let abortTerminatedCount = 0
+    const abortListeners = new Map<string, Set<(event: Event) => void>>()
+    const makeAbortableHungWorker = (): Worker => {
+      let aliveHandle: ReturnType<typeof setInterval> | null = setInterval(() => undefined, 50)
+      const fake = {
+        addEventListener(type: string, listener: (event: Event) => void) {
+          let set = abortListeners.get(type)
+          if (!set) {
+            set = new Set()
+            abortListeners.set(type, set)
+          }
+          set.add(listener)
+        },
+        removeEventListener(type: string, listener: (event: Event) => void) {
+          abortListeners.get(type)?.delete(listener)
+        },
+        postMessage(_message: XlsxImportWorkerRequest, _transfer?: Transferable[]) {
+          // Never responds; cancelled via AbortController below.
+        },
+        terminate() {
+          abortTerminatedCount += 1
+          if (aliveHandle !== null) {
+            clearInterval(aliveHandle)
+            aliveHandle = null
+          }
+        },
+      }
+      return fake as unknown as Worker
+    }
+
+    const controller = new AbortController()
+    const abortPromise = importXlsxWorkbook(sampleBuf, {
+      forceWorker: true,
+      timeoutMs: 60,
+      signal: controller.signal,
+      createWorker: makeAbortableHungWorker,
+    })
+    controller.abort()
+    await assert.rejects(
+      () => abortPromise,
+      (err: unknown) => err instanceof Error && err.name === 'AbortError',
+    )
+    // Wait past timeoutMs to confirm the timeout timer was cleared and does not re-terminate.
+    await new Promise((resolve) => setTimeout(resolve, 90))
+    assert.equal(abortTerminatedCount, 1, 'Aborted Worker must be terminated exactly once')
+    for (const set of abortListeners.values()) {
+      assert.equal(set.size, 0, 'All worker event listeners must be cleaned up on abort')
+    }
+
+    // Non-positive or non-finite timeoutMs must fall back to DEFAULT_XLSX_IMPORT_TIMEOUT_MS.
+    let fastTerminatedCount = 0
+    const makeFastWorker = (): Worker => {
+      const listeners = new Map<string, Set<(event: Event) => void>>()
+      const fake = {
+        addEventListener(type: string, listener: (event: Event) => void) {
+          let set = listeners.get(type)
+          if (!set) {
+            set = new Set()
+            listeners.set(type, set)
+          }
+          set.add(listener)
+        },
+        removeEventListener(type: string, listener: (event: Event) => void) {
+          listeners.get(type)?.delete(listener)
+        },
+        postMessage(message: XlsxImportWorkerRequest) {
+          void xlsxBufferToSheetsWithMetadata(message.buffer).then((imported) => {
+            const payloadBuffer = encodeXlsxImportPayload({
+              sheets: imported.sheets,
+              definedNames: imported.definedNames,
+              workbookMetadata: imported.workbookMetadata,
+            })
+            const response: XlsxImportWorkerResponse = {
+              requestId: message.requestId,
+              ok: true,
+              payloadBuffer,
+              provisionalFingerprint: fingerprintExcelSheets(imported.sheets),
+              hasUnsupportedCharts: imported.hasUnsupportedCharts,
+              unsupportedChartCount: imported.unsupportedChartCount,
+              cellCount: countSheetCells(imported.sheets),
+            }
+            const handlers = listeners.get('message')
+            if (handlers) {
+              for (const handler of handlers) {
+                handler({ data: response } as MessageEvent<XlsxImportWorkerResponse>)
+              }
+            }
+          })
+        },
+        terminate() {
+          fastTerminatedCount += 1
+        },
+      }
+      return fake as unknown as Worker
+    }
+
+    for (const invalidTimeout of [0, -100, Number.NaN]) {
+      const res = await importXlsxWorkbook(sampleBuf, {
+        forceWorker: true,
+        timeoutMs: invalidTimeout,
+        createWorker: makeFastWorker,
+      })
+      assert.equal(res.usedWorker, true)
+      assert.equal(res.sheets.length, 1)
+    }
+    assert.equal(fastTerminatedCount, 3)
   }
 
   console.log('xlsx-import-bounds tests passed')
