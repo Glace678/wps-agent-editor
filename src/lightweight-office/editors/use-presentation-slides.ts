@@ -164,7 +164,10 @@ export function usePresentationSlides({
     return (hadReader ? 1 : 0) + cachedXmlCount
   }, [])
 
-  const ensureZipXmlReader = useCallback((): PptxZipXmlReader | null => {
+  const ensureZipXmlReader = useCallback((active = isPresentingRef.current): PptxZipXmlReader | null => {
+    if (!active) {
+      return null
+    }
     if (zipXmlReaderRef.current) {
       return zipXmlReaderRef.current
     }
@@ -175,7 +178,11 @@ export function usePresentationSlides({
     const reader = createPptxZipXmlReader(buffer)
     zipXmlReaderRef.current = reader
     return reader
-  }, [file])
+  }, [file, isPresentingRef])
+
+  const releasePresentationXmlReader = useCallback((): number => {
+    return disposeZipXmlReader()
+  }, [disposeZipXmlReader])
 
   useEffect(() => {
     disposeZipXmlReader()
@@ -222,8 +229,9 @@ export function usePresentationSlides({
   const loadSlideXml = useCallback((
     activeViewer: PptxViewer,
     slideIndex: number,
+    active = isPresentingRef.current,
   ): Promise<string> => {
-    if (slideIndex < 0) {
+    if (slideIndex < 0 || !active) {
       return Promise.resolve('')
     }
     lastActivityAtRef.current = Date.now()
@@ -235,7 +243,7 @@ export function usePresentationSlides({
     if (inFlight) {
       return inFlight
     }
-    const reader = ensureZipXmlReader()
+    const reader = ensureZipXmlReader(active)
     if (!reader) {
       return Promise.resolve('')
     }
@@ -259,7 +267,7 @@ export function usePresentationSlides({
 
     inFlightSlideXmlRef.current.set(slideIndex, pending)
     return pending
-  }, [ensureZipXmlReader, getCachedSlideXml, setCachedSlideXml])
+  }, [ensureZipXmlReader, getCachedSlideXml, isPresentingRef, setCachedSlideXml])
 
   useEffect(() => () => {
     documentBridge.clear()
@@ -268,26 +276,30 @@ export function usePresentationSlides({
   const ensureSlideXmlLoaded = useCallback((
     activeViewer: PptxViewer,
     slideIndex: number,
+    active = isPresentingRef.current,
   ) => {
-    if (slideIndex < 0) {
+    if (slideIndex < 0 || !active) {
       return
     }
     if (slideXmlCacheRef.current.has(slideIndex)) {
       return
     }
-    if (!ensureZipXmlReader()) {
+    const reader = ensureZipXmlReader(active)
+    if (!reader) {
       return
     }
 
-    void loadSlideXml(activeViewer, slideIndex)
+    void loadSlideXml(activeViewer, slideIndex, active)
       .then((source) => {
-        if (viewerRef.current !== activeViewer || source === undefined) return
+        if (viewerRef.current !== activeViewer || zipXmlReaderRef.current !== reader || source === undefined) {
+          return
+        }
         if (activeViewer.currentSlideIndex === slideIndex) {
           motion.prepare(
             activeViewer,
             slideIndex,
             mainSlideElement(slideHostRef.current),
-            isPresentingRef.current,
+            active,
             source,
             false,
           )
@@ -306,7 +318,7 @@ export function usePresentationSlides({
   ) => {
     const slideXml = getCachedSlideXml(slideIndex)
     if (active && !slideXmlCacheRef.current.has(slideIndex)) {
-      ensureSlideXmlLoaded(activeViewer, slideIndex)
+      ensureSlideXmlLoaded(activeViewer, slideIndex, active)
     }
     motion.prepare(
       activeViewer,
@@ -467,7 +479,6 @@ export function usePresentationSlides({
         desiredSlideIndexRef.current = desiredSlide
         lastActivityAtRef.current = Date.now()
         file.setSlideState(desiredSlide, count)
-        zipXmlReaderRef.current = createPptxZipXmlReader(buffer)
         setSlideCount(count)
         setCurrentSlide(desiredSlide)
         setAspectRatio(
@@ -566,5 +577,6 @@ export function usePresentationSlides({
   return {
     slideHostRef, viewerRef, viewer, loadedRevision, loading, loadError, slideCount, currentSlide, aspectRatio,
     goToSlide, prepareSlideRuntime, adoptEditedSlide, advancePresentation, beginPrintMediaScope,
+    releasePresentationXmlReader,
   }
 }
