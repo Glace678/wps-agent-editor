@@ -597,6 +597,31 @@ async function runSidebarUnitTests(): Promise<void> {
     assert.equal(deletes[0], 'note-b')
     assert.equal(updates.length, 0, 'deleting an annotation must not dispatch spurious onUpdate')
 
+    // 7d-keyboard. Moving focus directly from textarea to delete button (relatedTarget, no pointerdown)
+    // skips blur commit and avoids spurious onUpdate
+    updates.length = 0
+    deletes.length = 0
+    await renderSidebar({
+      annotations: [noteA, noteB],
+      selectedId: noteB.id,
+    })
+    const textareaKbDel = container.querySelector('[data-testid="pdf-annotation-comment-input"]') as HTMLTextAreaElement
+    const deleteKbBtn = container.querySelector('[data-testid="pdf-annotation-delete"]') as HTMLButtonElement
+    await React.act(async () => {
+      textareaKbDel.focus()
+      setNativeTextareaValue(textareaKbDel, 'Unsaved before keyboard delete')
+      textareaKbDel.dispatchEvent(new dom.window.FocusEvent('blur', {
+        bubbles: true,
+        relatedTarget: deleteKbBtn,
+      }))
+      deleteKbBtn.focus()
+      deleteKbBtn.click()
+    })
+    await renderSidebar({ annotations: [noteA], selectedId: null })
+    assert.equal(deletes.length, 1)
+    assert.equal(deletes[0], 'note-b')
+    assert.equal(updates.length, 0, 'keyboard focus move to delete button must not dispatch spurious onUpdate')
+
     // 7e. Read-only PDF (!canAnnotate) never commits or reports pending drafts
     updates.length = 0
     await renderSidebar({ annotations: [noteA], selectedId: noteA.id, canAnnotate: false })

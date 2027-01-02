@@ -7,6 +7,10 @@ import { act, createElement, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { PdfPageOrganizer } from '../src/lightweight-office/editors/PdfPageOrganizer.tsx'
 import { PdfPageImageLayer } from '../src/lightweight-office/editors/PdfPageTextLayers.tsx'
+import {
+  PdfAnnotationSidebar,
+  PdfReviewAnnotationOverlay,
+} from '../src/lightweight-office/editors/PdfAnnotationSidebar.tsx'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -305,11 +309,269 @@ function testPdfViewerPrintModalWiring() {
   assert.match(viewerSource, /role="progressbar"[\s\S]*?aria-valuemin=\{0\}[\s\S]*?aria-valuemax=\{100\}[\s\S]*?aria-valuenow=\{printPercent\}/, 'pdf-print-progress must expose progressbar semantics with live aria-valuenow')
 }
 
+async function testPdfAnnotationSidebarA11y() {
+  await withDom(async (dom) => {
+    const container = dom.window.document.getElementById('root')
+    const root = createRoot(container)
+    const selectedIds = []
+    const wentToPages = []
+    const annotations = [
+      {
+        id: 'annot-1',
+        type: 'highlight',
+        pageIndex: 0,
+        rect: { x: 0.1, y: 0.1, width: 0.3, height: 0.04 },
+        quadPoints: [[0.1, 0.1, 0.4, 0.1, 0.1, 0.14, 0.4, 0.14]],
+        color: '#ffe066',
+        opacity: 0.4,
+        contents: 'First review comment',
+        origin: 'wae',
+      },
+      {
+        id: 'annot-2',
+        type: 'note',
+        pageIndex: 1,
+        rect: { x: 0.2, y: 0.3, width: 0.05, height: 0.05 },
+        color: '#8ce99a',
+        opacity: 1,
+        contents: 'Second note comment',
+        icon: 'Note',
+        origin: 'wae',
+      },
+    ]
+
+    await act(async () => {
+      root.render(createElement(PdfAnnotationSidebar, {
+        annotations,
+        selectedId: 'annot-1',
+        canAnnotate: true,
+        onSelect: (record) => { selectedIds.push(record.id) },
+        onGoToPage: (pageNumber) => { wentToPages.push(pageNumber) },
+        onUpdate: () => {},
+        onDelete: () => {},
+        onClose: () => {},
+      }))
+    })
+
+    const cards = Array.from(container.querySelectorAll('[data-testid^="pdf-annotation-item-"]'))
+    assert.equal(cards.length, 2)
+
+    for (const card of cards) {
+      assert.equal(card.getAttribute('role'), 'group', 'Annotation card root must use role="group"')
+      assert.ok((card.getAttribute('aria-label') ?? '').trim().length > 0, 'Annotation card group must have non-empty aria-label')
+      const buttonsInCard = Array.from(card.querySelectorAll('button, [role="button"]'))
+      for (const interactiveEl of buttonsInCard) {
+        const nested = interactiveEl.querySelectorAll('textarea, button, [role="button"], a[href], input, select')
+        assert.equal(nested.length, 0, 'Interactive control inside annotation card must not nest other interactive controls')
+      }
+    }
+
+    const firstHeaderBtn = cards[0].querySelector(':scope > button[type="button"]')
+    const secondHeaderBtn = cards[1].querySelector(':scope > button[type="button"]')
+    assert.ok(firstHeaderBtn && secondHeaderBtn, 'Each annotation card must have a direct sibling header <button>')
+    assert.equal(firstHeaderBtn.getAttribute('aria-expanded'), 'true')
+    assert.equal(secondHeaderBtn.getAttribute('aria-expanded'), 'false')
+    assert.match(firstHeaderBtn.className, /focus-visible:ring-2/)
+    assert.match(secondHeaderBtn.className, /focus-visible:ring-2/)
+
+    // Clicking unselected card header button selects it and navigates to page
+    await act(async () => {
+      secondHeaderBtn.click()
+    })
+    assert.deepEqual(selectedIds, ['annot-2'])
+    assert.deepEqual(wentToPages, [2])
+
+    // Comment textarea has non-empty aria-label
+    const commentInput = container.querySelector('[data-testid="pdf-annotation-comment-input"]')
+    assert.ok(commentInput, 'Expected comment textarea')
+    assert.ok((commentInput.getAttribute('aria-label') ?? '').trim().length > 0, 'Comment textarea must have non-empty aria-label')
+
+    // 6 color swatches have localized non-hex aria-label, aria-pressed, and focus-visible ring
+    const swatches = Array.from(container.querySelectorAll('[data-testid^="pdf-annotation-swatch-"]'))
+    assert.equal(swatches.length, 6, 'Expected 6 markup color swatches')
+    let pressedCount = 0
+    for (const swatch of swatches) {
+      const label = (swatch.getAttribute('aria-label') ?? '').trim()
+      assert.ok(label.length > 0, 'Color swatch must have non-empty aria-label')
+      assert.equal(label.startsWith('#'), false, `Color swatch aria-label must be localized, not raw hex: ${label}`)
+      const pressed = swatch.getAttribute('aria-pressed')
+      assert.ok(pressed === 'true' || pressed === 'false', 'Color swatch must declare aria-pressed')
+      if (pressed === 'true') {
+        pressedCount += 1
+        assert.equal(swatch.getAttribute('data-testid'), 'pdf-annotation-swatch-ffe066')
+      }
+      assert.match(swatch.className, /focus-visible:ring-2/, 'Color swatch must include focus-visible ring')
+    }
+    assert.equal(pressedCount, 1, 'Exactly one color swatch should have aria-pressed="true"')
+
+    // Close, save, and delete buttons include focus-visible ring
+    for (const testId of ['pdf-annotation-sidebar-close', 'pdf-annotation-save-comment', 'pdf-annotation-delete']) {
+      const btn = container.querySelector(`[data-testid="${testId}"]`)
+      assert.ok(btn, `Expected sidebar button ${testId}`)
+      assert.match(btn.className, /focus-visible:ring-2/, `${testId} must include focus-visible ring`)
+    }
+
+    await act(async () => {
+      root.unmount()
+    })
+  })
+}
+
+async function testPdfReviewAnnotationOverlayA11y() {
+  await withDom(async (dom) => {
+    const container = dom.window.document.getElementById('root')
+    const root = createRoot(container)
+    const selectedIds = []
+
+    const multiQuadHighlight = {
+      id: 'hl-multi',
+      type: 'highlight',
+      pageIndex: 0,
+      rect: { x: 0.1, y: 0.1, width: 0.6, height: 0.1 },
+      quadPoints: [
+        [0.1, 0.1, 0.7, 0.1, 0.1, 0.14, 0.7, 0.14],
+        [0.1, 0.16, 0.5, 0.16, 0.1, 0.2, 0.5, 0.2],
+      ],
+      color: '#ffe066',
+      opacity: 0.4,
+      contents: 'Multi-line highlight note',
+      origin: 'wae',
+    }
+    const noteAnnot = {
+      id: 'note-1',
+      type: 'note',
+      pageIndex: 0,
+      rect: { x: 0.2, y: 0.3, width: 0.05, height: 0.05 },
+      color: '#8ce99a',
+      opacity: 1,
+      contents: 'Sticky note body',
+      icon: 'Note',
+      origin: 'wae',
+    }
+    const freeTextAnnot = {
+      id: 'ext-ft-1',
+      type: 'external',
+      subtype: 'FreeText',
+      pageIndex: 1,
+      rect: { x: 0.15, y: 0.4, width: 0.3, height: 0.08 },
+      color: '#74c0fc',
+      opacity: 1,
+      contents: 'External free text',
+      origin: 'external',
+    }
+
+    await act(async () => {
+      root.render(createElement('div', null, [
+        createElement(PdfReviewAnnotationOverlay, {
+          key: 'hl',
+          annotation: multiQuadHighlight,
+          selected: false,
+          pointerEnabled: true,
+          editMode: false,
+          onSelect: (annot) => { selectedIds.push(annot.id) },
+        }),
+        createElement(PdfReviewAnnotationOverlay, {
+          key: 'note',
+          annotation: noteAnnot,
+          selected: true,
+          pointerEnabled: true,
+          editMode: false,
+          onSelect: (annot) => { selectedIds.push(annot.id) },
+        }),
+        createElement(PdfReviewAnnotationOverlay, {
+          key: 'ft',
+          annotation: freeTextAnnot,
+          selected: false,
+          pointerEnabled: true,
+          editMode: false,
+          onSelect: (annot) => { selectedIds.push(annot.id) },
+        }),
+      ]))
+    })
+
+    // Multi-quad highlight exposes exactly one tabindex="0" stop and keeps pointer-events: none in browse mode
+    const hlRoot = container.querySelector('[data-annot-id="hl-multi"]')
+    assert.ok(hlRoot, 'Expected multi-quad highlight overlay')
+    const hlTabStops = Array.from(hlRoot.querySelectorAll('[tabindex="0"]'))
+    assert.equal(hlTabStops.length, 1, 'Multi-quad highlight must produce exactly 1 tabindex="0" element')
+    const hlBtn = hlTabStops[0]
+    assert.equal(hlBtn.getAttribute('role'), 'button')
+    assert.ok((hlBtn.getAttribute('aria-label') ?? '').trim().length > 0)
+    assert.equal(hlBtn.getAttribute('aria-pressed'), 'false')
+    assert.match(hlBtn.className, /focus-visible:ring-2/)
+    const hlQuads = Array.from(hlRoot.querySelectorAll(':scope > div'))
+    assert.equal(hlQuads.length, 2)
+    for (const quadEl of hlQuads) {
+      assert.equal(quadEl.style.pointerEvents, 'none', 'Browse mode highlight quads must keep pointer-events: none')
+    }
+
+    await act(async () => {
+      hlBtn.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      hlBtn.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }))
+    })
+    assert.deepEqual(selectedIds, ['hl-multi', 'hl-multi'])
+
+    // Note overlay
+    selectedIds.length = 0
+    const noteEl = container.querySelector('[data-annot-id="note-1"]')
+    assert.ok(noteEl, 'Expected note overlay')
+    assert.equal(noteEl.getAttribute('role'), 'button')
+    assert.equal(noteEl.getAttribute('tabindex'), '0')
+    assert.ok((noteEl.getAttribute('aria-label') ?? '').trim().length > 0)
+    assert.equal(noteEl.getAttribute('aria-pressed'), 'true')
+    assert.match(noteEl.className, /focus-visible:ring-2/)
+    await act(async () => {
+      noteEl.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      noteEl.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }))
+    })
+    assert.deepEqual(selectedIds, ['note-1', 'note-1'])
+
+    // External FreeText overlay
+    selectedIds.length = 0
+    const ftEl = container.querySelector('[data-annot-id="ext-ft-1"]')
+    assert.ok(ftEl, 'Expected FreeText overlay')
+    assert.equal(ftEl.getAttribute('role'), 'button')
+    assert.equal(ftEl.getAttribute('tabindex'), '0')
+    assert.ok((ftEl.getAttribute('aria-label') ?? '').trim().length > 0)
+    assert.equal(ftEl.getAttribute('aria-pressed'), 'false')
+    assert.match(ftEl.className, /focus-visible:ring-2/)
+    await act(async () => {
+      ftEl.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      ftEl.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }))
+    })
+    assert.deepEqual(selectedIds, ['ext-ft-1', 'ext-ft-1'])
+
+    // pointerEnabled=false sets tabindex="-1" and ignores keyboard activation
+    selectedIds.length = 0
+    await act(async () => {
+      root.render(createElement(PdfReviewAnnotationOverlay, {
+        annotation: noteAnnot,
+        selected: false,
+        pointerEnabled: false,
+        editMode: false,
+        onSelect: (annot) => { selectedIds.push(annot.id) },
+      }))
+    })
+    const disabledNoteEl = container.querySelector('[data-annot-id="note-1"]')
+    assert.equal(disabledNoteEl.getAttribute('tabindex'), '-1')
+    await act(async () => {
+      disabledNoteEl.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    })
+    assert.equal(selectedIds.length, 0)
+
+    await act(async () => {
+      root.unmount()
+    })
+  })
+}
+
 async function main() {
   await testPdfPageOrganizerA11y()
   await testPdfPageImageLayerA11y()
+  await testPdfAnnotationSidebarA11y()
+  await testPdfReviewAnnotationOverlayA11y()
   testPdfViewerPrintModalWiring()
-  console.log('pdf a11y listbox, print modal, and sibling image actions: ok')
+  console.log('pdf a11y listbox, print modal, sibling image actions, and annotation sidebar/overlay: ok')
 }
 
 main().catch((err) => {
