@@ -1,4 +1,4 @@
-import { memo, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Ban,
@@ -19,6 +19,24 @@ import { useTranslation } from '@/lib/i18n/runtime'
 import { documentBridge } from '@/lightweight-office/agent/document-bridge'
 import { useAgentStore } from '@/stores/agent.store'
 import type { DocumentEditProposal, DocumentProposalStatus } from '@/types/agent'
+import type { DocumentLocateOutcome, DocumentLocateTarget } from '@/types/document'
+
+export type ProposalLocateFeedback = 'STALE_VERSION' | 'NOT_FOUND' | 'FAILED'
+
+export function classifyProposalLocateFeedback(
+  outcome: DocumentLocateOutcome,
+): ProposalLocateFeedback | null {
+  if (outcome === true) {
+    return null
+  }
+  if (outcome === 'STALE_VERSION') {
+    return 'STALE_VERSION'
+  }
+  if (outcome === 'NOT_FOUND') {
+    return 'NOT_FOUND'
+  }
+  return 'FAILED'
+}
 
 function basenameOf(filePath: string | null | undefined): string {
   if (!filePath) return ''
@@ -80,6 +98,20 @@ export const DocumentProposalCard = memo(function DocumentProposalCard({
   const rejectDocumentProposal = useAgentStore((s) => s.rejectDocumentProposal)
   const isPending = proposal.status === 'pending'
   const [expanded, setExpanded] = useState(isPending)
+  const [locateFeedback, setLocateFeedback] = useState<ProposalLocateFeedback | null>(null)
+  const locateSeqRef = useRef(0)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    setLocateFeedback(null)
+  }, [proposal.operationId, proposal.updatedAt])
 
   const { preview } = proposal
   const { tone, Icon } = statusBadgeStyle(proposal.status)
@@ -108,9 +140,34 @@ export const DocumentProposalCard = memo(function DocumentProposalCard({
     }
   })()
 
+  const handleLocateTarget = useCallback(async (target: DocumentLocateTarget | undefined) => {
+    if (!target) {
+      return
+    }
+    const seq = locateSeqRef.current + 1
+    locateSeqRef.current = seq
+    let outcome: DocumentLocateOutcome = false
+    try {
+      outcome = await documentBridge.locate(target)
+    } catch (error) {
+      console.warn('[DocumentProposalCard] Locate failed:', error)
+      outcome = false
+    }
+    if (!mountedRef.current || locateSeqRef.current !== seq) {
+      return
+    }
+    setLocateFeedback(classifyProposalLocateFeedback(outcome))
+  }, [])
+
   const handleLocate = () => {
-    if (!locateTarget) return
-    void documentBridge.locate(locateTarget)
+    void handleLocateTarget(locateTarget)
+  }
+
+  let locateFeedbackLabel: string | null = null
+  if (locateFeedback === 'STALE_VERSION') {
+    locateFeedbackLabel = `${t('agentUi.proposalLocate')} · ${t('agentUi.proposalStatusStale')}`
+  } else if (locateFeedback !== null) {
+    locateFeedbackLabel = `${t('agentUi.proposalLocate')} · ${t('agentUi.proposalStatusFailed')}`
   }
 
   return (
@@ -183,7 +240,7 @@ export const DocumentProposalCard = memo(function DocumentProposalCard({
                     <button
                       type="button"
                       className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-sans text-[10px] text-primary hover:bg-accent"
-                      onClick={() => { void documentBridge.locate(hunk.target!) }}
+                      onClick={() => { void handleLocateTarget(hunk.target) }}
                     >
                       <Crosshair className="h-2.5 w-2.5" />
                       <span>{t('agentUi.proposalLocate')}</span>
@@ -231,6 +288,23 @@ export const DocumentProposalCard = memo(function DocumentProposalCard({
       {proposal.error && (
         <div className="mx-2.5 mt-1.5 rounded-md bg-destructive/10 px-2 py-1 text-[10px] text-destructive">
           {proposal.error}
+        </div>
+      )}
+
+      {/* Locate failure/stale feedback banner */}
+      {locateFeedback !== null && locateFeedbackLabel && (
+        <div
+          className={cn(
+            'mx-2.5 mt-1.5 flex items-center gap-1 rounded-md border px-2 py-1 text-[10px]',
+            locateFeedback === 'STALE_VERSION'
+              ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+              : 'border-destructive/30 bg-destructive/10 text-destructive',
+          )}
+          data-testid="proposal-locate-feedback"
+          data-locate-outcome={locateFeedback}
+        >
+          <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+          <span className="break-words">{locateFeedbackLabel}</span>
         </div>
       )}
 

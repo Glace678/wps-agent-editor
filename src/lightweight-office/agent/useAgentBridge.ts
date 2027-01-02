@@ -39,11 +39,16 @@ export interface AgentCommandHandlerDeps {
   sendDocumentResult: (requestId: string, result: unknown) => Promise<unknown>
   getEditPolicy?: () => AgentEditPolicy
   preview?: (command: Parameters<typeof documentBridge.execute>[0]) => Promise<DocumentOperationPreview>
+  refreshAppliedPreview?: (
+    preview: DocumentOperationPreview,
+    command: Parameters<typeof documentBridge.execute>[0],
+    result: unknown,
+  ) => Promise<DocumentOperationPreview>
   onProposalUpsert?: (proposal: DocumentEditProposal) => void
   onProposalStatusChange?: (
     operationId: string,
     status: DocumentProposalStatus,
-    extra?: Partial<Pick<DocumentEditProposal, 'error' | 'updatedAt'>>,
+    extra?: Partial<Pick<DocumentEditProposal, 'error' | 'updatedAt' | 'preview' | 'target'>>,
   ) => void
   waitForProposalDecision?: (proposalId: string) => Promise<DocumentProposalDecision>
   emitDocumentEvent?: (
@@ -270,6 +275,22 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
   const isRunCancelled = deps.isRunCancelled ?? ((runId?: string) => documentBridge.isRunCancelled(runId))
   const isOperationCancelled = deps.isOperationCancelled ?? ((operationId?: string) => documentBridge.isOperationCancelled(operationId))
 
+  const refreshPreviewAfterApply = async (
+    preview: DocumentOperationPreview,
+    command: Parameters<typeof documentBridge.execute>[0],
+    result: unknown,
+  ): Promise<DocumentOperationPreview> => {
+    if (!deps.refreshAppliedPreview) {
+      return preview
+    }
+    try {
+      return await deps.refreshAppliedPreview(preview, command, result)
+    } catch (error) {
+      console.warn('[AgentBridge] Failed to refresh applied proposal preview:', error)
+      return preview
+    }
+  }
+
   const executeWithPolicy = async (
     command: Parameters<typeof documentBridge.execute>[0],
   ): Promise<unknown> => {
@@ -296,6 +317,9 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
       const result = await deps.execute(normalizedCommand)
       if (preview && deps.onProposalUpsert) {
         const outcome = classifyExecutionOutcome(result)
+        const finalPreview = outcome.status === 'applied'
+          ? await refreshPreviewAfterApply(preview, normalizedCommand, result)
+          : preview
         const now = Date.now()
         deps.onProposalUpsert({
           operationId,
@@ -305,8 +329,8 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
           action: normalizedCommand.action,
           policy: 'auto-apply',
           status: outcome.status,
-          preview,
-          target: preview.target,
+          preview: finalPreview,
+          target: finalPreview.target,
           createdAt: now,
           updatedAt: now,
           ...(outcome.error ? { error: outcome.error } : {}),
@@ -390,6 +414,7 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
   const executeApprovedProposal = async (
     normalizedCommand: Parameters<typeof documentBridge.execute>[0],
     operationId: string,
+    effectivePreview: DocumentOperationPreview,
     baseRevision: number | undefined,
   ): Promise<unknown> => {
     if (baseRevision !== undefined && deps.getDocumentRevision) {
@@ -421,10 +446,19 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
       ...(baseRevision !== undefined ? { baseRevision } : {}),
     })
     const outcome = classifyExecutionOutcome(result)
-    deps.onProposalStatusChange?.(operationId, outcome.status, {
-      updatedAt: Date.now(),
-      ...(outcome.error ? { error: outcome.error } : {}),
-    })
+    if (outcome.status === 'applied') {
+      const refreshedPreview = await refreshPreviewAfterApply(effectivePreview, normalizedCommand, result)
+      deps.onProposalStatusChange?.(operationId, 'applied', {
+        updatedAt: Date.now(),
+        preview: refreshedPreview,
+        target: refreshedPreview.target,
+      })
+    } else {
+      deps.onProposalStatusChange?.(operationId, outcome.status, {
+        updatedAt: Date.now(),
+        ...(outcome.error ? { error: outcome.error } : {}),
+      })
+    }
     return result
   }
 
@@ -492,12 +526,19 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
       }
     }
 
-    return await applyApprovedProposal(normalizedCommand, operationId, targetFilePath, baseRevision)
+    return await applyApprovedProposal(
+      normalizedCommand,
+      operationId,
+      effectivePreview,
+      targetFilePath,
+      baseRevision,
+    )
   }
 
   const applyApprovedProposal = async (
     normalizedCommand: Parameters<typeof documentBridge.execute>[0],
     operationId: string,
+    effectivePreview: DocumentOperationPreview,
     targetFilePath: string | null,
     baseRevision: number | undefined,
   ): Promise<unknown> => {
@@ -521,7 +562,7 @@ export function createAgentCommandHandler(deps: AgentCommandHandlerDeps): AgentC
         error: 'STALE_DOCUMENT_TARGET',
       }
     }
-    return await executeApprovedProposal(normalizedCommand, operationId, baseRevision)
+    return await executeApprovedProposal(normalizedCommand, operationId, effectivePreview, baseRevision)
   }
 
   const handler = async (payload: AgentCommandPayload): Promise<void> => {
@@ -622,6 +663,8 @@ export function useAgentBridge() {
         desktopApi.agents.sendDocumentResult(requestId, result),
       getEditPolicy: () => useAgentStore.getState().editPolicy,
       preview: (command) => documentBridge.preview(command),
+      refreshAppliedPreview: (preview, command, result) =>
+        documentBridge.refreshAppliedWordPreview(preview, command, result),
       onProposalUpsert: (proposal) => useAgentStore.getState().upsertDocumentProposal(proposal),
       onProposalStatusChange: (id, status, extra) =>
         useAgentStore.getState().updateDocumentProposalStatus(id, status, extra),
