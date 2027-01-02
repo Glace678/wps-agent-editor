@@ -257,18 +257,21 @@ impl Drop for AbortForwarderOnDrop {
     }
 }
 
-/// One cached rendered attachment result, tracked with a strictly monotonic
-/// sequence counter for LRU eviction and normalized source path keys for
-/// write-triggered invalidation.
+/// One cached rendered attachment result, tracked with budget metadata for
+/// decoupled reuse, a strictly monotonic sequence counter for LRU eviction,
+/// and normalized source path keys for write-triggered invalidation.
 struct CachedAttachment {
     text: String,
+    rendered_budget: usize,
+    was_truncated: bool,
     used_seq: u64,
     path_keys: Vec<String>,
 }
 
 type AttachmentSessionKey = (String, String);
 type AttachmentInFlightKey = (String, String, String);
-type AttachmentInFlightSender = Arc<watch::Sender<Option<AppResult<String>>>>;
+type AttachmentInFlightPayload = (String, usize, bool);
+type AttachmentInFlightSender = Arc<watch::Sender<Option<AppResult<AttachmentInFlightPayload>>>>;
 
 #[derive(Default)]
 struct AttachmentSession {
@@ -728,6 +731,8 @@ impl AgentRuntime {
             message_key.to_owned(),
             CachedAttachment {
                 text: text.to_owned(),
+                rendered_budget: usize::MAX,
+                was_truncated: false,
                 used_seq,
                 path_keys: Vec::new(),
             },
