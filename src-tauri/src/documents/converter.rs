@@ -35,7 +35,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock},
     time::{Duration, UNIX_EPOCH},
 };
 use tokio::{io::AsyncReadExt, process::Command, time::Instant};
@@ -527,15 +527,13 @@ fn cache_or_own_payload(
     };
     let budget = PrepareCacheBudget::for_tier(current_memory_tier());
     if !budget.can_cache_entry(data.len()) {
-        if let Ok(mut guard) = prepare_cache().lock() {
-            guard.evict_path(key.kind, &key.path);
-        }
+        prepare_cache().lock().evict_path(key.kind, &key.path);
         return PreparedPayload::Owned(data);
     }
     let shared: Arc<[u8]> = Arc::from(data);
-    if let Ok(mut guard) = prepare_cache().lock() {
-        guard.insert(key, build_cached(Arc::clone(&shared)));
-    }
+    prepare_cache()
+        .lock()
+        .insert(key, build_cached(Arc::clone(&shared)));
     PreparedPayload::Shared(shared)
 }
 
@@ -589,44 +587,36 @@ async fn seed_word_cache_with<L, LFut, F, Fut>(
         evict_prepare_cache_path(path);
         return;
     }
-    let pre_snapshot = prepare_cache()
-        .lock()
-        .ok()
-        .map(|guard| guard.epoch_snapshot(path));
+    let pre_snapshot = prepare_cache().lock().epoch_snapshot(path);
     let canonical = tokio::fs::canonicalize(path)
         .await
         .unwrap_or_else(|_| path.to_path_buf());
-    let canonical_snapshot = prepare_cache()
-        .lock()
-        .ok()
-        .map(|guard| guard.epoch_snapshot(&canonical));
+    let canonical_snapshot = prepare_cache().lock().epoch_snapshot(&canonical);
     let Some(key) = lookup_key(canonical).await else {
-        if let Ok(mut guard) = prepare_cache().lock() {
-            guard.evict_path(DocumentKind::Word, path);
-        }
+        prepare_cache().lock().evict_path(DocumentKind::Word, path);
         return;
     };
     if key.len != data.len() as u64
         || !budget.can_cache_entry(data.len())
         || !looks_like_ooxml(data)
     {
-        if let Ok(mut guard) = prepare_cache().lock() {
-            guard.evict_path(DocumentKind::Word, &key.path);
-        }
+        prepare_cache()
+            .lock()
+            .evict_path(DocumentKind::Word, &key.path);
         return;
     }
     let Ok(normalized) = normalizer(data.to_vec()).await else {
-        if let Ok(mut guard) = prepare_cache().lock() {
-            guard.evict_path(DocumentKind::Word, &key.path);
-        }
+        prepare_cache()
+            .lock()
+            .evict_path(DocumentKind::Word, &key.path);
         return;
     };
     if !budget.can_cache_entry(normalized.data.len())
         || prepare_cache_key(DocumentKind::Word, path).await.as_ref() != Some(&key)
     {
-        if let Ok(mut guard) = prepare_cache().lock() {
-            guard.evict_path(DocumentKind::Word, &key.path);
-        }
+        prepare_cache()
+            .lock()
+            .evict_path(DocumentKind::Word, &key.path);
         return;
     }
     let prepared = PreparedWord {
@@ -638,12 +628,10 @@ async fn seed_word_cache_with<L, LFut, F, Fut>(
         normalized_table_count: normalized.normalized_table_count,
         removed_underline_run_count: normalized.removed_underline_run_count,
     };
-    if let (Some(pre), Some(canon)) = (pre_snapshot, canonical_snapshot) {
-        if let Ok(mut guard) = prepare_cache().lock() {
-            if guard.matches_epoch(path, pre) && guard.matches_epoch(&key.path, canon) {
-                guard.insert(key, CachedPreparedDocument::Word(prepared));
-            }
-        }
+    let mut guard = prepare_cache().lock();
+    if guard.matches_epoch(path, pre_snapshot) && guard.matches_epoch(&key.path, canonical_snapshot)
+    {
+        guard.insert(key, CachedPreparedDocument::Word(prepared));
     }
 }
 

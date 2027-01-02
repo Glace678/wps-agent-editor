@@ -492,7 +492,7 @@ async fn repeated_docx_saves_retain_at_most_one_prepare_cache_entry_per_kind_and
     let canonical = tokio::fs::canonicalize(&path).await.unwrap();
     let target_key = crate::files::path_key(&canonical);
     let (matching_count, matching_bytes) = {
-        let guard = prepare_cache().lock().unwrap();
+        let guard = prepare_cache().lock();
         let matching: Vec<usize> = guard
             .entries
             .iter()
@@ -678,7 +678,7 @@ fn cache_or_own_payload_keeps_uncacheable_buffers_owned_and_evicts_stale_entries
     assert_eq!(unkeyed_payload.as_slice().as_ptr(), unkeyed_ptr);
 
     let target_key = crate::files::path_key(&path);
-    let guard = prepare_cache().lock().unwrap();
+    let guard = prepare_cache().lock();
     assert!(
         !guard
             .entries
@@ -1140,7 +1140,7 @@ fn evict_prepare_cache_path_bumps_both_canonical_and_raw_keys() {
     assert_ne!(canonical, symlink_path);
 
     let (canonical_snap, raw_snap) = {
-        let guard = prepare_cache().lock().unwrap();
+        let guard = prepare_cache().lock();
         (
             guard.epoch_snapshot(&canonical),
             guard.epoch_snapshot(&symlink_path),
@@ -1149,7 +1149,7 @@ fn evict_prepare_cache_path_bumps_both_canonical_and_raw_keys() {
 
     evict_prepare_cache_path(&symlink_path);
 
-    let guard = prepare_cache().lock().unwrap();
+    let guard = prepare_cache().lock();
     assert!(!guard.matches_epoch(&canonical, canonical_snap));
     assert!(!guard.matches_epoch(&symlink_path, raw_snap));
 }

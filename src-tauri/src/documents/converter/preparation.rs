@@ -1,4 +1,5 @@
 use super::*;
+use parking_lot::Mutex;
 use std::{collections::HashMap, future::Future};
 use tokio::sync::watch;
 
@@ -19,18 +20,15 @@ fn in_flight_prepares() -> &'static Mutex<InFlightPrepareMap> {
 /// `DocumentKind` (`Word`, `Presentation`, `Spreadsheet`).
 pub fn evict_prepare_cache_path(path: &Path) {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if let Ok(mut guard) = prepare_cache().lock() {
-        guard.evict_path_all_kinds(&canonical);
-        if canonical != path {
-            guard.evict_path_all_kinds(path);
-        }
+    let mut guard = prepare_cache().lock();
+    guard.evict_path_all_kinds(&canonical);
+    if canonical != path {
+        guard.evict_path_all_kinds(path);
     }
 }
 
 pub fn clear_prepare_cache() {
-    if let Ok(mut guard) = prepare_cache().lock() {
-        guard.clear();
-    }
+    prepare_cache().lock().clear();
 }
 
 #[cfg(test)]
@@ -50,10 +48,8 @@ pub(crate) fn global_cache_test_lock() -> &'static tokio::sync::Mutex<()> {
 
 #[cfg(test)]
 pub(crate) fn prepare_cache_stats() -> (usize, usize) {
-    prepare_cache()
-        .lock()
-        .map(|guard| (guard.entries.len(), guard.total_bytes))
-        .unwrap_or((0, 0))
+    let guard = prepare_cache().lock();
+    (guard.entries.len(), guard.total_bytes)
 }
 
 #[cfg(test)]
@@ -61,15 +57,11 @@ pub(crate) fn prepare_cache_contains_path(path: &Path) -> bool {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let canonical_key = crate::files::path_key(&canonical);
     let raw_key = crate::files::path_key(path);
-    prepare_cache()
-        .lock()
-        .map(|guard| {
-            guard.entries.iter().any(|(key, _)| {
-                let entry_key = crate::files::path_key(&key.path);
-                entry_key == canonical_key || entry_key == raw_key
-            })
-        })
-        .unwrap_or(false)
+    let guard = prepare_cache().lock();
+    guard.entries.iter().any(|(key, _)| {
+        let entry_key = crate::files::path_key(&key.path);
+        entry_key == canonical_key || entry_key == raw_key
+    })
 }
 
 #[cfg(test)]
@@ -77,9 +69,7 @@ pub(crate) fn cached_bytes_for_path(path: &Path) -> usize {
     let raw_key = crate::files::path_key(path);
     let canonical = std::fs::canonicalize(path).ok();
     let canonical_key = canonical.as_deref().map(crate::files::path_key);
-    let Ok(guard) = prepare_cache().lock() else {
-        return 0;
-    };
+    let guard = prepare_cache().lock();
     guard
         .entries
         .iter()
@@ -139,25 +129,22 @@ impl InFlightPrepareGuard {
             Err(error) => (FinishState::Error(error), None),
         };
 
-        let mut map = in_flight_prepares()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut map = in_flight_prepares().lock();
         match &state {
             FinishState::Cacheable(shared) => {
                 if let Some(cache_key) = cache_key_for_insert {
-                    if let Ok(mut cache) = prepare_cache().lock() {
-                        if cache.matches_epoch(&cache_key.path, self.epoch_snapshot) {
-                            cache.insert(cache_key, shared.clone());
-                        }
+                    let mut cache = prepare_cache().lock();
+                    if cache.matches_epoch(&cache_key.path, self.epoch_snapshot) {
+                        cache.insert(cache_key, shared.clone());
                     }
                 }
             }
             FinishState::Uncacheable {
                 evict_stale: true, ..
             } => {
-                if let Ok(mut cache) = prepare_cache().lock() {
-                    cache.evict_path(self.key.kind, &self.key.path);
-                }
+                prepare_cache()
+                    .lock()
+                    .evict_path(self.key.kind, &self.key.path);
             }
             FinishState::Uncacheable {
                 evict_stale: false, ..
@@ -205,11 +192,14 @@ impl InFlightPrepareGuard {
 
 impl Drop for InFlightPrepareGuard {
     fn drop(&mut self) {
-        if self.tx.take().is_some() {
-            if let Ok(mut map) = in_flight_prepares().lock() {
-                map.remove(&self.key);
-            }
+        let Some(tx) = self.tx.take() else {
+            return;
+        };
+        {
+            let mut map = in_flight_prepares().lock();
+            map.remove(&self.key);
         }
+        drop(tx);
     }
 }
 
@@ -220,15 +210,14 @@ enum SingleflightSlot {
 }
 
 fn acquire_singleflight_slot(key: &PrepareCacheKey) -> SingleflightSlot {
-    if let Ok(mut guard) = prepare_cache().lock() {
+    {
+        let mut guard = prepare_cache().lock();
         if let Some(hit) = guard.get(key) {
             return SingleflightSlot::Hit(hit);
         }
     }
 
-    let mut map = in_flight_prepares()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut map = in_flight_prepares().lock();
     if let Some(rx) = map.get(key) {
         return SingleflightSlot::Follower(rx.clone());
     }
@@ -237,9 +226,7 @@ fn acquire_singleflight_slot(key: &PrepareCacheKey) -> SingleflightSlot {
     // in_flight_prepares -> prepare_cache) to close the window between a leader's
     // cache insert and in-flight removal, and snapshot the invalidation epochs.
     let epoch_snapshot = {
-        let mut guard = prepare_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = prepare_cache().lock();
         if let Some(hit) = guard.get(key) {
             return SingleflightSlot::Hit(hit);
         }
@@ -388,11 +375,11 @@ mod tests {
 
         let mut removed_before_cache_insert = false;
         {
-            let cache_guard = prepare_cache().lock().unwrap();
+            let cache_guard = prepare_cache().lock();
             barrier.wait();
             let deadline = std::time::Instant::now() + Duration::from_millis(25);
             while std::time::Instant::now() < deadline {
-                if let Ok(map) = in_flight_prepares().try_lock() {
+                if let Some(map) = in_flight_prepares().try_lock() {
                     if !map.contains_key(&key) {
                         removed_before_cache_insert = true;
                         break;
@@ -504,15 +491,10 @@ mod tests {
         evict_prepare_cache_path(&stale_key.path);
 
         // Seed a stale small entry for the same path to confirm oversized finish evicts it.
-        if let Ok(mut cache) = prepare_cache().lock() {
-            cache.insert(
-                stale_key.clone(),
-                CachedPreparedDocument::Spreadsheet(PreparedPayload::Shared(Arc::from(vec![
-                    1u8;
-                    32
-                ]))),
-            );
-        }
+        prepare_cache().lock().insert(
+            stale_key.clone(),
+            CachedPreparedDocument::Spreadsheet(PreparedPayload::Shared(Arc::from(vec![1u8; 32]))),
+        );
         assert!(prepare_cache_contains_path(&stale_key.path));
 
         let huge_len = budget.max_entry_bytes + 1;
@@ -553,7 +535,7 @@ mod tests {
             "oversized finish must evict stale cache entries for the same path"
         );
         assert!(
-            !in_flight_prepares().lock().unwrap().contains_key(&huge_key),
+            !in_flight_prepares().lock().contains_key(&huge_key),
             "in-flight entry must be removed after finish"
         );
     }
@@ -587,7 +569,7 @@ mod tests {
         assert_eq!(follower_err.code, codes::INTERNAL);
 
         assert!(
-            !in_flight_prepares().lock().unwrap().contains_key(&key),
+            !in_flight_prepares().lock().contains_key(&key),
             "in-flight entry must be removed on error"
         );
 
@@ -671,7 +653,7 @@ mod tests {
             handle.join().unwrap();
         }
 
-        let map = in_flight_prepares().lock().unwrap();
+        let map = in_flight_prepares().lock();
         for key in &keys {
             assert!(
                 !map.contains_key(key),
@@ -682,5 +664,163 @@ mod tests {
         for key in &keys {
             evict_prepare_cache_path(&key.path);
         }
+    }
+
+    #[test]
+    fn guard_drop_removes_inflight_entry_before_closing_sender() {
+        let _cache_guard = global_cache_test_lock().blocking_lock();
+        let key = test_key("drop-before-remove", 64, 1);
+        evict_prepare_cache_path(&key.path);
+
+        let guard = match acquire_singleflight_slot(&key) {
+            SingleflightSlot::Leader(guard) => guard,
+            _ => panic!("first caller must acquire Leader slot"),
+        };
+        let rx = match acquire_singleflight_slot(&key) {
+            SingleflightSlot::Follower(rx) => rx,
+            _ => panic!("second caller must join as Follower"),
+        };
+
+        let barrier = Arc::new(Barrier::new(2));
+        let barrier_drop = Arc::clone(&barrier);
+        let drop_handle = std::thread::spawn(move || {
+            barrier_drop.wait();
+            drop(guard);
+        });
+
+        let mut sender_closed_while_map_locked = false;
+        {
+            let map_guard = in_flight_prepares().lock();
+            barrier.wait();
+            let deadline = std::time::Instant::now() + Duration::from_millis(25);
+            while std::time::Instant::now() < deadline {
+                if rx.has_changed().is_err() {
+                    sender_closed_while_map_locked = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            assert!(
+                map_guard.contains_key(&key),
+                "key must remain present while in_flight_prepares lock is held"
+            );
+            drop(map_guard);
+        }
+
+        drop_handle.join().unwrap();
+        assert!(
+            !sender_closed_while_map_locked,
+            "watch::Sender must not be dropped before self.key is removed from in_flight_prepares"
+        );
+        assert!(
+            !in_flight_prepares().lock().contains_key(&key),
+            "in_flight_prepares must be cleared immediately when leader guard drops"
+        );
+        assert!(
+            rx.has_changed().is_err(),
+            "follower receiver must observe closed channel after guard drop completes"
+        );
+
+        // Next caller must immediately acquire Leader without seeing a stale Receiver.
+        match acquire_singleflight_slot(&key) {
+            SingleflightSlot::Leader(new_guard) => {
+                let completed = new_guard
+                    .finish(
+                        Ok(CachedPreparedDocument::Spreadsheet(PreparedPayload::Owned(
+                            vec![0x55; 64],
+                        ))),
+                        Some(key.clone()),
+                    )
+                    .unwrap();
+                match completed {
+                    CachedPreparedDocument::Spreadsheet(bytes) => {
+                        assert_eq!(bytes.as_ref(), &[0x55; 64]);
+                    }
+                    _ => panic!("expected spreadsheet payload"),
+                }
+            }
+            _ => panic!("follower re-entry after leader drop must acquire Leader slot"),
+        }
+        evict_prepare_cache_path(&key.path);
+    }
+
+    #[tokio::test]
+    async fn dropped_leader_allows_waiting_follower_to_take_over_and_complete() {
+        let _cache_guard = global_cache_test_lock().lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("leader-cancel-takeover.xlsx");
+        let payload = vec![0x42u8; 128];
+        tokio::fs::write(&path, &payload).await.unwrap();
+        evict_prepare_cache_path(&path);
+
+        let leader_started = Arc::new(tokio::sync::Notify::new());
+        let leader_started_tx = Arc::clone(&leader_started);
+        let leader_path = path.clone();
+        let leader_task = tokio::spawn(async move {
+            prepare_cached(
+                DocumentKind::Spreadsheet,
+                &leader_path,
+                move || async move {
+                    leader_started_tx.notify_one();
+                    std::future::pending::<AppResult<CachedPreparedDocument>>().await
+                },
+            )
+            .await
+        });
+
+        leader_started.notified().await;
+
+        let follower_work_calls = Arc::new(AtomicUsize::new(0));
+        let follower_work_calls_inner = Arc::clone(&follower_work_calls);
+        let follower_path = path.clone();
+        let expected_payload = payload.clone();
+        let follower_task = tokio::spawn(async move {
+            prepare_cached(
+                DocumentKind::Spreadsheet,
+                &follower_path,
+                move || async move {
+                    follower_work_calls_inner.fetch_add(1, Ordering::SeqCst);
+                    Ok(CachedPreparedDocument::Spreadsheet(PreparedPayload::Owned(
+                        expected_payload,
+                    )))
+                },
+            )
+            .await
+        });
+
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while in_flight_follower_count() == 0 {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "timed out waiting for follower to join in-flight leader"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // Cancel the leader task so InFlightPrepareGuard::drop runs without finish().
+        leader_task.abort();
+        let _ = leader_task.await;
+
+        let follower_result = tokio::time::timeout(Duration::from_secs(2), follower_task)
+            .await
+            .expect("follower must not livelock after leader cancellation")
+            .unwrap()
+            .unwrap();
+        match follower_result {
+            CachedPreparedDocument::Spreadsheet(bytes) => {
+                assert_eq!(bytes.as_ref(), payload.as_slice());
+            }
+            _ => panic!("expected spreadsheet payload"),
+        }
+        assert_eq!(
+            follower_work_calls.load(Ordering::SeqCst),
+            1,
+            "follower must take over as new leader and execute prepare work once"
+        );
+        assert!(
+            in_flight_prepares().lock().is_empty(),
+            "in_flight_prepares must be empty after follower completes preparation"
+        );
+        evict_prepare_cache_path(&path);
     }
 }
