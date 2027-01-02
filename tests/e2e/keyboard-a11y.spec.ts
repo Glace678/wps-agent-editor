@@ -540,9 +540,9 @@ test('BottomPanel, AppMenuBar, NotepadCommandBar, TableInsertGrid, and FindBar k
   await page.getByTestId('app-menu-action-open-terminal').click()
   const bottomPanel = page.getByTestId('bottom-panel')
   await expect(bottomPanel).toBeVisible()
-  const tablist = bottomPanel.locator('[role="tablist"]')
+  const tablist = bottomPanel.locator('[role="tablist"]').first()
   await expect(tablist).toBeVisible()
-  await expect(bottomPanel.locator('[role="tabpanel"]')).toBeVisible()
+  await expect(bottomPanel.locator('#bottom-panel-tabpanel-terminal[role="tabpanel"]')).toBeVisible()
   const terminalTab = page.getByTestId('bottom-tab-terminal')
   await expect(terminalTab).toHaveAttribute('role', 'tab')
   await expect(terminalTab).toHaveAttribute('aria-selected', 'true')
@@ -1065,5 +1065,107 @@ test('TextEditor FindBar scopes Enter to find/replace inputs, keeps textarea new
   await closeFindButton.focus()
   await page.keyboard.press('Enter')
   await expect(findInput).toBeHidden()
+})
+
+test('terminal session tabs expose WAI-ARIA tablist/tab/tabpanel semantics and support keyboard switching without xterm stealing focus', async ({ page }) => {
+  await installA11yDesktopMock(page)
+  await page.setViewportSize({ width: 1366, height: 820 })
+  await page.goto('/')
+
+  await page.getByTestId('app-menu-view').click()
+  await page.getByTestId('app-menu-action-open-terminal').click()
+
+  const terminalView = page.getByTestId('terminal-view')
+  await expect(terminalView).toBeVisible()
+
+  const sessionTablist = terminalView.locator('[role="tablist"]')
+  await expect(sessionTablist).toBeVisible()
+  await expect(sessionTablist).toHaveAttribute('aria-label', /\S+/)
+
+  const newTerminalBtn = terminalView.getByTestId('terminal-new')
+  await expect(newTerminalBtn).toBeVisible()
+  const bottomTerminalTabText = (await page.getByTestId('bottom-tab-terminal').textContent())?.trim()
+  const newTerminalLabel = await newTerminalBtn.getAttribute('aria-label')
+  expect(newTerminalLabel).toBeTruthy()
+  expect(newTerminalLabel).not.toBe(bottomTerminalTabText)
+
+  // Open two additional sessions (total 3).
+  await expect(terminalView.getByTestId('terminal-tab-1')).toBeVisible()
+  await newTerminalBtn.click()
+  await expect(terminalView.getByTestId('terminal-tab-2')).toBeVisible()
+  await newTerminalBtn.click()
+  await expect(terminalView.getByTestId('terminal-tab-3')).toBeVisible()
+
+  const tab1 = terminalView.getByTestId('terminal-tab-1').getByRole('tab')
+  const tab2 = terminalView.getByTestId('terminal-tab-2').getByRole('tab')
+  const tab3 = terminalView.getByTestId('terminal-tab-3').getByRole('tab')
+
+  // No nested buttons inside role="tab" and valid aria-controls <-> role="tabpanel" linkage.
+  for (const tab of [tab1, tab2, tab3]) {
+    await expect(tab.locator('button')).toHaveCount(0)
+    const tabId = await tab.getAttribute('id')
+    const controlsId = await tab.getAttribute('aria-controls')
+    expect(tabId).toBeTruthy()
+    expect(controlsId).toBeTruthy()
+    const panel = terminalView.locator(`#${controlsId}`)
+    await expect(panel).toHaveAttribute('role', 'tabpanel')
+    await expect(panel).toHaveAttribute('aria-labelledby', tabId!)
+  }
+
+  // Session 3 is active initially.
+  await expect(tab3).toHaveAttribute('aria-selected', 'true')
+  await expect(tab3).toHaveAttribute('tabindex', '0')
+  await expect(tab1).toHaveAttribute('aria-selected', 'false')
+  await expect(tab1).toHaveAttribute('tabindex', '-1')
+  await expect(tab2).toHaveAttribute('aria-selected', 'false')
+  await expect(tab2).toHaveAttribute('tabindex', '-1')
+
+  // ArrowRight wraps from tab 3 -> tab 1 and keeps focus on tab 1 across animation frames.
+  await tab3.focus()
+  await page.keyboard.press('ArrowRight')
+  await expect(tab1).toHaveAttribute('aria-selected', 'true')
+  await expect(tab1).toHaveAttribute('tabindex', '0')
+  await expect(tab1).toBeFocused()
+  await page.waitForTimeout(100)
+  await expect(tab1).toBeFocused()
+
+  // End jumps to tab 3; ArrowLeft moves to tab 2; Home jumps to tab 1.
+  await page.keyboard.press('End')
+  await expect(tab3).toHaveAttribute('aria-selected', 'true')
+  await expect(tab3).toBeFocused()
+
+  await page.keyboard.press('ArrowLeft')
+  await expect(tab2).toHaveAttribute('aria-selected', 'true')
+  await expect(tab2).toBeFocused()
+
+  if (process.env.WAE_TERMINAL_A11Y_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_TERMINAL_A11Y_SCREENSHOT })
+  }
+
+  await page.keyboard.press('Home')
+  await expect(tab1).toHaveAttribute('aria-selected', 'true')
+  await expect(tab1).toBeFocused()
+
+  // Keyboard closing tab 1 via its sibling close button hands focus to remaining tab 2.
+  const close1 = terminalView.getByTestId('terminal-close-1')
+  await close1.focus()
+  await page.keyboard.press('Enter')
+  await expect(terminalView.getByTestId('terminal-tab-1')).toHaveCount(0)
+  await expect(tab2).toHaveAttribute('aria-selected', 'true')
+  await expect(tab2).toBeFocused()
+  await page.waitForTimeout(100)
+  await expect(tab2).toBeFocused()
+
+  // Closing remaining tabs via keyboard moves focus to terminal-new when empty.
+  const close2 = terminalView.getByTestId('terminal-close-2')
+  await close2.focus()
+  await page.keyboard.press('Enter')
+  await expect(tab3).toBeFocused()
+
+  const close3 = terminalView.getByTestId('terminal-close-3')
+  await close3.focus()
+  await page.keyboard.press('Enter')
+  await expect(terminalView.locator('[role="tab"]')).toHaveCount(0)
+  await expect(newTerminalBtn).toBeFocused()
 })
 

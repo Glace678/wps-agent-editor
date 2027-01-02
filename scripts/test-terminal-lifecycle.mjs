@@ -34,6 +34,11 @@ function createLifecycleHarness(options = {}) {
     reducedMotion: initialReducedMotion,
     terminals: [],
     hosts: new Map(),
+    tabButtons: new Map(),
+    newTerminalButton: null,
+    focusedElement: null,
+    rafCallbacks: new Map(),
+    nextRafId: 1,
     eventHandlers: new Map(),
     windowListeners: new Map(),
     documentListeners: new Map(),
@@ -67,6 +72,7 @@ function createLifecycleHarness(options = {}) {
       this.rows = 24
       this.writes = []
       this.addons = []
+      this.focusCount = 0
       this.disposed = false
       state.terminals.push(this)
     }
@@ -94,7 +100,10 @@ function createLifecycleHarness(options = {}) {
       this.writes.push(text)
     }
 
-    focus() {}
+    focus() {
+      this.focusCount += 1
+      state.focusedElement = this
+    }
 
     dispose() {
       this.disposed = true
@@ -268,6 +277,34 @@ function createLifecycleHarness(options = {}) {
       }
       node.props.ref(host)
     }
+    if (node.props?.role === 'tab' && typeof node.props.id === 'string' && typeof node.props.ref === 'function') {
+      let tabEl = state.tabButtons.get(node.props.id)
+      if (!tabEl) {
+        tabEl = {
+          id: node.props.id,
+          focusCount: 0,
+          focus() {
+            this.focusCount += 1
+            state.focusedElement = tabEl
+          },
+        }
+        state.tabButtons.set(node.props.id, tabEl)
+      }
+      node.props.ref(tabEl)
+    }
+    if (node.props?.['data-testid'] === 'terminal-new' && node.props.ref && typeof node.props.ref === 'object') {
+      if (!state.newTerminalButton) {
+        state.newTerminalButton = {
+          id: 'terminal-new',
+          focusCount: 0,
+          focus() {
+            this.focusCount += 1
+            state.focusedElement = state.newTerminalButton
+          },
+        }
+      }
+      node.props.ref.current = state.newTerminalButton
+    }
     if (node.children) attachHostRefs(node.children)
   }
 
@@ -344,8 +381,14 @@ function createLifecycleHarness(options = {}) {
     __h: (type, props, ...children) => ({ type, props: props ?? {}, children }),
     __Frag: Symbol('Fragment'),
     ResizeObserver: MockResizeObserver,
-    requestAnimationFrame: () => 1,
-    cancelAnimationFrame: () => {},
+    requestAnimationFrame: (cb) => {
+      const id = state.nextRafId++
+      state.rafCallbacks.set(id, cb)
+      return id
+    },
+    cancelAnimationFrame: (id) => {
+      state.rafCallbacks.delete(id)
+    },
     setTimeout: () => 1,
     clearTimeout: () => {},
     document: {
@@ -428,6 +471,41 @@ function createLifecycleHarness(options = {}) {
       const button = findNodes(tab, (n) => n.type === 'button' && typeof n.props?.onClick === 'function')[0]
       assert.ok(button, `tab ${ordinal} select button should exist`)
       button.props.onClick()
+      await flushMicrotasks()
+    },
+    getTree() {
+      return lastTree
+    },
+    findNodes(predicate, root = lastTree) {
+      return findNodes(root, predicate)
+    },
+    async pressKeyOnTab(ordinal, key) {
+      const wrapper = findNodes(lastTree, (n) => n.props?.['data-testid'] === `terminal-tab-${ordinal}`)[0]
+      assert.ok(wrapper, `terminal-tab-${ordinal} should exist`)
+      const tabBtn = findNodes(wrapper, (n) => n.props?.role === 'tab')[0]
+      assert.ok(tabBtn && typeof tabBtn.props.onKeyDown === 'function', `tab ${ordinal} role="tab" button should have onKeyDown`)
+      let defaultPrevented = false
+      tabBtn.props.onKeyDown({
+        key,
+        preventDefault() {
+          defaultPrevented = true
+        },
+      })
+      await flushMicrotasks()
+      return { defaultPrevented }
+    },
+    async closeTab(ordinal, { keyboard = false } = {}) {
+      const closeBtn = findNodes(lastTree, (n) => n.props?.['data-testid'] === `terminal-close-${ordinal}`)[0]
+      assert.ok(closeBtn && typeof closeBtn.props.onClick === 'function', `terminal-close-${ordinal} should exist`)
+      closeBtn.props.onClick({ detail: keyboard ? 0 : 1 })
+      await flushMicrotasks()
+    },
+    async flushAnimationFrames() {
+      const callbacks = [...state.rafCallbacks.entries()]
+      state.rafCallbacks.clear()
+      for (const [, cb] of callbacks) {
+        cb()
+      }
       await flushMicrotasks()
     },
     async dispatchWindowEvent(type) {
@@ -804,4 +882,139 @@ test('combines document.hidden and windowOccluded overlaps and unsubscribes on u
   assert.equal(h.state.windowOccludedSubscribeCount, 1)
   assert.equal(h.state.windowOccludedUnsubscribeCount, 1)
   assert.equal(h.state.windowOccludedListeners.size, 0)
+})
+
+test('exposes WAI-ARIA tablist/tab/tabpanel semantics without nested buttons and uses bottomPanel.newTerminal label', async () => {
+  const h = createLifecycleHarness()
+  await h.mount(true)
+  await h.clickNewTerminal()
+
+  const id1 = '00000000-0000-4000-8000-000000000001'
+  const id2 = '00000000-0000-4000-8000-000000000002'
+
+  const tablists = h.findNodes((n) => n.props?.role === 'tablist')
+  assert.equal(tablists.length, 1, 'should render one role="tablist"')
+  assert.equal(tablists[0].props['aria-label'], 'bottomPanel.terminalSessions')
+
+  const newBtn = h.findNodes((n) => n.props?.['data-testid'] === 'terminal-new')[0]
+  assert.ok(newBtn, 'terminal-new button should exist')
+  assert.equal(newBtn.props['aria-label'], 'bottomPanel.newTerminal')
+
+  const wrappers = h.findNodes((n) => typeof n.props?.['data-testid'] === 'string' && n.props['data-testid'].startsWith('terminal-tab-'))
+  assert.equal(wrappers.length, 2)
+  for (const wrapper of wrappers) {
+    assert.equal(wrapper.props.role, 'presentation', 'session wrapper must use role="presentation"')
+  }
+
+  const tabs = h.findNodes((n) => n.props?.role === 'tab')
+  assert.equal(tabs.length, 2)
+  for (const tab of tabs) {
+    assert.equal(tab.type, 'button', 'role="tab" must be on the switch <button>')
+    const nestedButtons = h.findNodes((n) => n !== tab && n.type === 'button', tab)
+    assert.equal(nestedButtons.length, 0, 'role="tab" must not nest interactive buttons')
+  }
+
+  assert.equal(tabs[0].props.id, `terminal-tab-${id1}`)
+  assert.equal(tabs[0].props['aria-selected'], false)
+  assert.equal(tabs[0].props['aria-controls'], `terminal-tabpanel-${id1}`)
+  assert.equal(tabs[0].props.tabIndex, -1)
+
+  assert.equal(tabs[1].props.id, `terminal-tab-${id2}`)
+  assert.equal(tabs[1].props['aria-selected'], true)
+  assert.equal(tabs[1].props['aria-controls'], `terminal-tabpanel-${id2}`)
+  assert.equal(tabs[1].props.tabIndex, 0)
+
+  const panels = h.findNodes((n) => n.props?.role === 'tabpanel')
+  assert.equal(panels.length, 2)
+  assert.equal(panels[0].props.id, `terminal-tabpanel-${id1}`)
+  assert.equal(panels[0].props['aria-labelledby'], `terminal-tab-${id1}`)
+  assert.equal(panels[0].props.hidden, true)
+
+  assert.equal(panels[1].props.id, `terminal-tabpanel-${id2}`)
+  assert.equal(panels[1].props['aria-labelledby'], `terminal-tab-${id2}`)
+  assert.equal(panels[1].props.hidden, false)
+
+  h.unmount()
+})
+
+test('supports ArrowLeft, ArrowRight, Home, End, Enter, and Space tab navigation without xterm stealing focus and hands off focus on keyboard close', async () => {
+  const h = createLifecycleHarness()
+  await h.mount(true)
+  await h.flushAnimationFrames()
+
+  const id1 = '00000000-0000-4000-8000-000000000001'
+  const term1 = h.state.terminals[0]
+
+  // Single-session boundary: ArrowRight / Home / End keep tab 1 active and focused without throwing
+  const singleRes = await h.pressKeyOnTab(1, 'ArrowRight')
+  assert.equal(singleRes.defaultPrevented, true)
+  assert.equal(h.state.focusedElement, h.state.tabButtons.get(`terminal-tab-${id1}`))
+
+  // Add sessions 2 and 3 (session 3 becomes active)
+  await h.clickNewTerminal()
+  await h.clickNewTerminal()
+  await h.flushAnimationFrames()
+  const id2 = '00000000-0000-4000-8000-000000000002'
+  const id3 = '00000000-0000-4000-8000-000000000003'
+  const term2 = h.state.terminals[1]
+  const term3 = h.state.terminals[2]
+
+  const term1FocusBefore = term1.focusCount
+  const term2FocusBefore = term2.focusCount
+  const term3FocusBefore = term3.focusCount
+
+  // ArrowRight wraps from tab 3 -> tab 1, preserving tablist focus even after rAF runs
+  await h.pressKeyOnTab(3, 'ArrowRight')
+  await h.flushAnimationFrames()
+  assert.equal(h.state.focusedElement, h.state.tabButtons.get(`terminal-tab-${id1}`))
+  assert.equal(term1.focusCount, term1FocusBefore, 'rAF must not steal focus to xterm after ArrowRight')
+
+  // End jumps to tab 3, preserving tablist focus
+  await h.pressKeyOnTab(1, 'End')
+  await h.flushAnimationFrames()
+  assert.equal(h.state.focusedElement, h.state.tabButtons.get(`terminal-tab-${id3}`))
+  assert.equal(term3.focusCount, term3FocusBefore, 'rAF must not steal focus to xterm after End')
+
+  // ArrowLeft moves from tab 3 -> tab 2, preserving tablist focus
+  await h.pressKeyOnTab(3, 'ArrowLeft')
+  await h.flushAnimationFrames()
+  assert.equal(h.state.focusedElement, h.state.tabButtons.get(`terminal-tab-${id2}`))
+  assert.equal(term2.focusCount, term2FocusBefore, 'rAF must not steal focus to xterm after ArrowLeft')
+
+  // Home jumps to tab 1
+  await h.pressKeyOnTab(2, 'Home')
+  await h.flushAnimationFrames()
+  assert.equal(h.state.focusedElement, h.state.tabButtons.get(`terminal-tab-${id1}`))
+
+  // Enter hands focus into xterm
+  await h.pressKeyOnTab(1, 'Enter')
+  assert.equal(term1.focusCount, term1FocusBefore + 1, 'Enter on tab must focus active xterm')
+  assert.equal(h.state.focusedElement, term1)
+
+  // Space on tab 2 also focuses xterm
+  await h.pressKeyOnTab(2, ' ')
+  assert.equal(term2.focusCount, term2FocusBefore + 1, 'Space on tab must focus xterm')
+
+  // Mouse click on tab 3 still focuses xterm in rAF (existing behavior preserved)
+  await h.selectTab(3)
+  await h.flushAnimationFrames()
+  assert.equal(term3.focusCount, term3FocusBefore + 1, 'mouse click on tab must still focus xterm')
+
+  // Keyboard close of active tab 3 hands focus to adjacent tab 2 and preserves tablist focus across rAF
+  const term2FocusBeforeClose = term2.focusCount
+  await h.closeTab(3, { keyboard: true })
+  await h.flushAnimationFrames()
+  assert.equal(h.state.focusedElement, h.state.tabButtons.get(`terminal-tab-${id2}`))
+  assert.equal(term2.focusCount, term2FocusBeforeClose, 'keyboard close must not let rAF steal focus to xterm')
+
+  // Close remaining tabs via keyboard -> focus moves to terminal-new button when no sessions remain
+  await h.closeTab(2, { keyboard: true })
+  await h.flushAnimationFrames()
+  assert.equal(h.state.focusedElement, h.state.tabButtons.get(`terminal-tab-${id1}`))
+
+  await h.closeTab(1, { keyboard: true })
+  await h.flushAnimationFrames()
+  assert.equal(h.state.focusedElement, h.state.newTerminalButton)
+
+  h.unmount()
 })

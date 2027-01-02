@@ -921,6 +921,8 @@ export const pt = {
     clearConsole: 'Limpar console',
     clearReferences: 'Limpar referências',
     killTerminal: 'Finalizar terminal',
+    newTerminal: 'Novo terminal',
+    terminalSessions: 'Sessões do terminal',
     closePanel: 'Fechar painel',
     noOutput: 'Execute o arquivo atual para ver a saída aqui.',
     noReferences: 'Nenhuma referência encontrada.',

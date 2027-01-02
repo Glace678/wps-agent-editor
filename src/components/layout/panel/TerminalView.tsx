@@ -1,5 +1,5 @@
 import { desktopApi } from '@/platform'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { Plus, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useTranslation } from '@/lib/i18n/runtime'
@@ -445,6 +445,10 @@ export function TerminalView({ active }: { active: boolean }) {
   const prefersReducedMotionRef = useRef(prefersReducedMotion)
   const runtimesRef = useRef(new Map<string, TerminalRuntime>())
   const hostsRef = useRef(new Map<string, HTMLDivElement>())
+  const tabButtonRefs = useRef(new Map<string, HTMLButtonElement>())
+  const newTerminalButtonRef = useRef<HTMLButtonElement | null>(null)
+  const preserveTablistFocusRef = useRef(false)
+  const pendingFocusTargetRef = useRef<{ type: 'tab'; sessionId: string } | { type: 'new-terminal' } | null>(null)
   const initializingRef = useRef(new Set<string>())
   const closedSessionIdsRef = useRef(new Set<string>())
   const initializedRef = useRef(false)
@@ -597,7 +601,7 @@ export function TerminalView({ active }: { active: boolean }) {
     })()
   }, [])
 
-  const closeSession = useCallback((sessionId: string) => {
+  const closeSession = useCallback((sessionId: string, options?: { restoreTablistFocus?: boolean }) => {
     if (initializingRef.current.has(sessionId)) closedSessionIdsRef.current.add(sessionId)
     void desktopApi.process.terminalKill(sessionId).catch((error) => {
       console.error('[terminal] Failed to terminate PTY session', error)
@@ -606,10 +610,27 @@ export function TerminalView({ active }: { active: boolean }) {
     const current = sessionsRef.current
     const index = current.findIndex((session) => session.id === sessionId)
     const next = current.filter((session) => session.id !== sessionId)
+    const wasActive = activeSessionIdRef.current === sessionId
+    const nextActive = wasActive
+      ? (next[Math.min(Math.max(index, 0), Math.max(0, next.length - 1))]?.id ?? null)
+      : (activeSessionIdRef.current && next.some((session) => session.id === activeSessionIdRef.current)
+        ? activeSessionIdRef.current
+        : (next[0]?.id ?? null))
+    if (options?.restoreTablistFocus) {
+      if (nextActive) {
+        preserveTablistFocusRef.current = true
+        pendingFocusTargetRef.current = { type: 'tab', sessionId: nextActive }
+      } else {
+        preserveTablistFocusRef.current = false
+        pendingFocusTargetRef.current = { type: 'new-terminal' }
+      }
+    } else {
+      preserveTablistFocusRef.current = false
+      pendingFocusTargetRef.current = null
+    }
     sessionsRef.current = next
     setSessions(next)
-    if (activeSessionIdRef.current === sessionId) {
-      const nextActive = next[Math.min(Math.max(index, 0), Math.max(0, next.length - 1))]?.id ?? null
+    if (wasActive) {
       activeSessionIdRef.current = nextActive
       setActiveSessionId(nextActive)
     }
@@ -617,6 +638,8 @@ export function TerminalView({ active }: { active: boolean }) {
 
   const createSession = useCallback(() => {
     if (sessionsRef.current.length >= 4) return
+    preserveTablistFocusRef.current = false
+    pendingFocusTargetRef.current = null
     const session: TerminalSessionView = {
       id: crypto.randomUUID(),
       ordinal: nextOrdinalRef.current++,
@@ -627,6 +650,43 @@ export function TerminalView({ active }: { active: boolean }) {
     sessionsRef.current = [...sessionsRef.current, session]
     setSessions((current) => [...current, session])
     setActiveSessionId(session.id)
+  }, [])
+
+  const handleTabKeyDown = useCallback((
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    sessionId: string,
+    index: number,
+  ) => {
+    const currentSessions = sessionsRef.current
+    if (currentSessions.length === 0) return
+
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault()
+      preserveTablistFocusRef.current = false
+      pendingFocusTargetRef.current = null
+      activeSessionIdRef.current = sessionId
+      setActiveSessionId(sessionId)
+      runtimesRef.current.get(sessionId)?.terminal.focus()
+      return
+    }
+
+    let nextIndex: number | null = null
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % currentSessions.length
+    else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + currentSessions.length) % currentSessions.length
+    else if (event.key === 'Home') nextIndex = 0
+    else if (event.key === 'End') nextIndex = currentSessions.length - 1
+
+    if (nextIndex === null) return
+    event.preventDefault()
+    const nextSession = currentSessions[nextIndex]
+    if (!nextSession) return
+    pendingFocusTargetRef.current = null
+    if (nextSession.id !== activeSessionIdRef.current) {
+      preserveTablistFocusRef.current = true
+      activeSessionIdRef.current = nextSession.id
+      setActiveSessionId(nextSession.id)
+    }
+    tabButtonRefs.current.get(nextSession.id)?.focus()
   }, [])
 
   useEffect(() => {
@@ -931,7 +991,21 @@ export function TerminalView({ active }: { active: boolean }) {
   ])
 
   useEffect(() => {
+    const target = pendingFocusTargetRef.current
+    if (!target) {
+      return
+    }
+    pendingFocusTargetRef.current = null
+    if (target.type === 'tab') {
+      tabButtonRefs.current.get(target.sessionId)?.focus()
+    } else {
+      newTerminalButtonRef.current?.focus()
+    }
+  }, [sessions, activeSessionId])
+
+  useEffect(() => {
     if (!active || !activeSessionId) {
+      preserveTablistFocusRef.current = false
       return
     }
     const runtime = runtimesRef.current.get(activeSessionId)
@@ -947,7 +1021,11 @@ export function TerminalView({ active }: { active: boolean }) {
         return
       }
       fitAndSyncTerminal({ id: activeSessionId }, runtime, hostsRef.current.get(activeSessionId))
-      runtime.terminal.focus()
+      if (preserveTablistFocusRef.current) {
+        preserveTablistFocusRef.current = false
+      } else {
+        runtime.terminal.focus()
+      }
     })
     return () => cancelAnimationFrame(frame)
   }, [active, activeSessionId, sessions])
@@ -978,54 +1056,82 @@ export function TerminalView({ active }: { active: boolean }) {
     }
   }, [disposeRuntime])
 
+  const hasActiveSession = sessions.some((session) => session.id === activeSessionId)
+
   return (
     <div
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-[#1e1e1e] text-[#d4d4d4]"
       data-testid="terminal-view"
     >
       <div className="flex h-7 shrink-0 items-center border-b border-white/10 bg-[#181818] px-1">
-        <div className="flex min-w-0 flex-1 items-center overflow-x-auto">
-          {sessions.map((session) => (
-            <div
-              key={session.id}
-              className={`flex h-7 shrink-0 items-center border-r border-white/10 ${activeSessionId === session.id ? 'bg-[#1e1e1e]' : 'bg-[#181818]'}`}
-              role="tab"
-              aria-selected={activeSessionId === session.id}
-              data-testid={`terminal-tab-${session.ordinal}`}
-              data-terminal-status={session.status}
-            >
-              <button
-                type="button"
-                className="flex h-full min-w-0 items-center gap-2 px-2 text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                onClick={() => setActiveSessionId(session.id)}
-                title={session.cwd || `${t('bottomPanel.terminal')} ${session.ordinal}`}
+        <div
+          role="tablist"
+          aria-label={t('bottomPanel.terminalSessions')}
+          className="flex min-w-0 flex-1 items-center overflow-x-auto"
+        >
+          {sessions.map((session, index) => {
+            const isActive = activeSessionId === session.id
+            const tabId = `terminal-tab-${session.id}`
+            const panelId = `terminal-tabpanel-${session.id}`
+            return (
+              <div
+                key={session.id}
+                role="presentation"
+                className={`flex h-7 shrink-0 items-center border-r border-white/10 ${isActive ? 'bg-[#1e1e1e]' : 'bg-[#181818]'}`}
+                data-testid={`terminal-tab-${session.ordinal}`}
+                data-terminal-status={session.status}
               >
-                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${TERMINAL_STATUS_DOT_CLASS[session.status]}`} />
-                <span className="max-w-28 truncate">{t('bottomPanel.terminal')} {session.ordinal}</span>
-              </button>
-              <button
-                type="button"
-                className="mr-1 grid h-5 w-5 place-items-center rounded-sm text-zinc-400 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                onClick={() => closeSession(session.id)}
-                aria-label={`${t('bottomPanel.killTerminal')} ${session.ordinal}`}
-                data-testid={`terminal-close-${session.ordinal}`}
-              >
-                <X className="h-3 w-3" />
-              </button>
-            </div>
-          ))}
+                <button
+                  ref={(element) => {
+                    if (element) tabButtonRefs.current.set(session.id, element)
+                    else tabButtonRefs.current.delete(session.id)
+                  }}
+                  id={tabId}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  aria-controls={panelId}
+                  tabIndex={isActive || (!hasActiveSession && index === 0) ? 0 : -1}
+                  className="flex h-full min-w-0 items-center gap-2 px-2 text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  onClick={() => {
+                    preserveTablistFocusRef.current = false
+                    pendingFocusTargetRef.current = null
+                    setActiveSessionId(session.id)
+                  }}
+                  onKeyDown={(event) => handleTabKeyDown(event, session.id, index)}
+                  title={session.cwd || `${t('bottomPanel.terminal')} ${session.ordinal}`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${TERMINAL_STATUS_DOT_CLASS[session.status]}`}
+                  />
+                  <span className="max-w-28 truncate">{t('bottomPanel.terminal')} {session.ordinal}</span>
+                </button>
+                <button
+                  type="button"
+                  className="mr-1 grid h-5 w-5 place-items-center rounded-sm text-zinc-400 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  onClick={(event) => closeSession(session.id, { restoreTablistFocus: event?.detail === 0 })}
+                  aria-label={`${t('bottomPanel.killTerminal')} ${session.ordinal}`}
+                  data-testid={`terminal-close-${session.ordinal}`}
+                >
+                  <X aria-hidden="true" className="h-3 w-3" />
+                </button>
+              </div>
+            )
+          })}
         </div>
         <Button
+          ref={newTerminalButtonRef}
           type="button"
           variant="ghost"
           size="icon"
           className="h-6 w-6 shrink-0 text-zinc-300 hover:bg-white/10 hover:text-white"
           onClick={createSession}
           disabled={sessions.length >= 4}
-          aria-label={t('bottomPanel.terminal')}
+          aria-label={t('bottomPanel.newTerminal')}
           data-testid="terminal-new"
         >
-          <Plus className="h-3.5 w-3.5" />
+          <Plus aria-hidden="true" className="h-3.5 w-3.5" />
         </Button>
       </div>
       <div className="relative min-h-0 flex-1">
@@ -1036,6 +1142,10 @@ export function TerminalView({ active }: { active: boolean }) {
               if (element) hostsRef.current.set(session.id, element)
               else hostsRef.current.delete(session.id)
             }}
+            id={`terminal-tabpanel-${session.id}`}
+            role="tabpanel"
+            aria-labelledby={`terminal-tab-${session.id}`}
+            hidden={activeSessionId !== session.id}
             className={`absolute inset-0 px-2 py-1 ${activeSessionId === session.id ? 'block' : 'hidden'}`}
             data-terminal-session-id={session.id}
             data-terminal-ordinal={session.ordinal}

@@ -376,7 +376,7 @@ test('routes ANSI, Unicode, input, resize, exit, and four tabs by exact session 
     expect(otherState.text).not.toContain('FOURTH-ONLY')
     expect(otherState.bufferedChars).toBe(0)
   }
-  await page.getByTestId('terminal-tab-1').getByRole('button').first().click()
+  await page.getByTestId('terminal-tab-1').getByRole('tab').click()
   await expect.poll(async () => (await readTerminalState(page, ids[0])).text)
     .toContain('FIRST-ONLY')
   const flushedFirstState = await readTerminalState(page, ids[0])
@@ -385,7 +385,7 @@ test('routes ANSI, Unicode, input, resize, exit, and four tabs by exact session 
   // out (event.sessionId=fourth), so it paints only FIRST-ONLY.
   expect(flushedFirstState.text).not.toContain('WRONG-SESSION')
   expect(flushedFirstState.text).not.toContain('FOURTH-ONLY')
-  await page.getByTestId('terminal-tab-4').getByRole('button').first().click()
+  await page.getByTestId('terminal-tab-4').getByRole('tab').click()
 
   const resizeCount = (await snapshot(page)).resizes.length
   await page.setViewportSize({ width: 980, height: 700 })
@@ -590,7 +590,7 @@ test('keeps a terminal exited if its shell exits before startup is acknowledged'
   }, id)
   const tab = page.getByTestId('terminal-tab-1')
   // The working directory proves the late native acknowledgement was handled.
-  await expect(tab.getByRole('button').first()).toHaveAttribute('title', '/mock/home')
+  await expect(tab.getByRole('tab')).toHaveAttribute('title', '/mock/home')
   await expect(tab).toHaveAttribute('data-terminal-status', 'exited')
   expect((await snapshot(page)).starts).toHaveLength(1)
 })

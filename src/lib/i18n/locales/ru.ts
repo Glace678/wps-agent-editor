@@ -921,6 +921,8 @@ export const ru = {
     clearConsole: 'Очистить консоль',
     clearReferences: 'Очистить ссылки',
     killTerminal: 'Завершить терминал',
+    newTerminal: 'Новый терминал',
+    terminalSessions: 'Сеансы терминала',
     closePanel: 'Закрыть панель',
     noOutput: 'Запустите текущий файл, чтобы увидеть вывод.',
     noReferences: 'Ссылки не найдены.',

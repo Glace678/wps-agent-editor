@@ -919,6 +919,8 @@ export const en = {
     clearConsole: 'Clear console',
     clearReferences: 'Clear references',
     killTerminal: 'Kill terminal',
+    newTerminal: 'New terminal',
+    terminalSessions: 'Terminal sessions',
     closePanel: 'Close panel',
     noOutput: 'Run the current file to see output.',
     noReferences: 'No references found.',
