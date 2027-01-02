@@ -787,6 +787,19 @@ check(
   formulajsStatSrc.includes('var matcher = utils.compileExcelCriteria(criteria);'),
   '@formulajs/formulajs patch markers missing from lib/statistical.js',
 )
+const formulajsDateTimeSrc = existsSync(path.join(formulajsLib, 'date-time.js'))
+  ? readText(path.join(formulajsLib, 'date-time.js'))
+  : ''
+check(
+  formulajsDateTimeSrc.includes('function clampedDate(year, month, day)')
+    && formulajsDateTimeSrc.includes('function parseHolidays(holidays)')
+    && formulajsDateTimeSrc.includes('var anchorMd = clampedDate(prevYear, prevMonth, start_date_day);')
+    && formulajsDateTimeSrc.includes('end_date_month === start_date_month && end_date_day >= start_date_day')
+    && formulajsDateTimeSrc.includes('var step = days > 0 ? 1 : -1;')
+    && !formulajsDateTimeSrc.includes('start_date.setMonth(12);')
+    && !formulajsDateTimeSrc.includes('getTimezoneOffset() > 0'),
+  '@formulajs/formulajs patch markers missing from lib/date-time.js',
+)
 
 if (failures.length > 0) {
   console.error('Engine patch verification failed:')
