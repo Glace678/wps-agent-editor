@@ -8,7 +8,7 @@
  * This is the single source of truth for default chords and labels.
  * Editors must not hardcode alternate Office defaults for these actions.
  */
-import type { ShortcutBinding } from './types'
+import type { ShortcutBinding, ShortcutContext } from './types'
 
 export const OFFICE_SHORTCUT_CATALOG: readonly ShortcutBinding[] = [
   // ── File (Office common) ──────────────────────────────────────────
@@ -421,7 +421,7 @@ export const OFFICE_SHORTCUT_CATALOG: readonly ShortcutBinding[] = [
     contexts: ['all'],
   },
 
-  // ── App tab navigation (shared multi-doc UX for txt / Word / Excel) ─
+  // ── App tab navigation (shared multi-doc UX for txt / Word / Excel / Code) ─
   {
     id: 'nav.nextTab',
     actionId: 'nextTab',
@@ -429,7 +429,7 @@ export const OFFICE_SHORTCUT_CATALOG: readonly ShortcutBinding[] = [
     label: '下一个标签页',
     labelEn: 'Next tab',
     category: 'navigate',
-    contexts: ['text', 'word', 'excel'],
+    contexts: ['all'],
   },
   {
     id: 'nav.previousTab',
@@ -438,7 +438,7 @@ export const OFFICE_SHORTCUT_CATALOG: readonly ShortcutBinding[] = [
     label: '上一个标签页',
     labelEn: 'Previous tab',
     category: 'navigate',
-    contexts: ['text', 'word', 'excel'],
+    contexts: ['all'],
   },
 ] as const
 
@@ -450,7 +450,7 @@ export function getOfficeShortcutCatalog(): readonly ShortcutBinding[] {
 }
 
 export function getCatalogBindingsForContext(
-  context: 'word' | 'excel' | 'text',
+  context: ShortcutContext,
 ): ShortcutBinding[] {
   return OFFICE_SHORTCUT_CATALOG.filter(
     (b) => b.contexts.includes('all') || b.contexts.includes(context),

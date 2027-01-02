@@ -934,7 +934,7 @@ export function CodeEditor({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (isImeComposing(event)) return
+      if (event.defaultPrevented || isImeComposing(event)) return
       if ((!event.ctrlKey && !event.metaKey) || event.altKey) return
       const target = event.target
       if (!(target instanceof Element) || !target.closest('[data-code-editor-root]')) return

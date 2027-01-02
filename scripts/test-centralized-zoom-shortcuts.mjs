@@ -99,7 +99,7 @@ await test('routes default and custom zoom chords through invokeDocumentZoomComm
   const { dom, cleanup } = setupDomEnv(`
     <div id="host"></div>
     <button id="tab-btn" type="button">sheet.xlsx</button>
-    <div data-code-editor-root><textarea id="monaco-input"></textarea></div>
+    <div data-code-editor-root><div class="monaco-editor"><textarea id="monaco-input"></textarea></div></div>
   `)
   let root
   const calls = []
@@ -206,7 +206,7 @@ await test('blocks centrally dispatched zoom chords during IME composition, moda
   const { dom, cleanup } = setupDomEnv(`
     <div id="host"></div>
     <button id="tab-btn" type="button">doc</button>
-    <div data-code-editor-root><textarea id="monaco-input"></textarea></div>
+    <div data-code-editor-root><div class="monaco-editor"><textarea id="monaco-input"></textarea></div></div>
     <div data-shortcut-recorder><input id="rec-input" /></div>
   `)
   let root

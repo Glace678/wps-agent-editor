@@ -1194,7 +1194,7 @@ export function LightweightDocumentEditor() {
     zoomOut: () => invokeDocumentZoomCommand('zoomOut'),
     zoomReset: () => invokeDocumentZoomCommand('zoomReset'),
   }), [closeActiveTab, setCurrentFile, switchTabByOffset])
-  useOfficeShortcuts('text', codeHandlers, kind === 'code')
+  useOfficeShortcuts('code', codeHandlers, kind === 'code')
 
   // Empty-state still supports open / new window / shortcut settings
   const emptyHandlers = useMemo<ShortcutHandlerMap>(

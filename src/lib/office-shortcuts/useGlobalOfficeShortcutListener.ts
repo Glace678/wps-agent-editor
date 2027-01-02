@@ -82,6 +82,23 @@ const NATIVE_INPUT_ACTIONS = new Set<OfficeActionId>([
 
 const ZOOM_ACTIONS = new Set<OfficeActionId>(['zoomIn', 'zoomOut', 'zoomReset'])
 
+/**
+ * Document- and tab-level shell actions that should route through the global
+ * Office shortcut registry when focus is on non-Monaco surfaces inside
+ * `[data-code-editor-root]` (toolbar, inline chat `<textarea>`, status bar).
+ * Inside `.monaco-editor`, Monaco owns its own keybindings and actions.
+ */
+const CODE_EDITOR_OFFICE_ACTIONS = new Set<OfficeActionId>([
+  'open',
+  'save',
+  'saveAs',
+  'newWindow',
+  'print',
+  'close',
+  'nextTab',
+  'previousTab',
+])
+
 function isZoomAction(actionId: OfficeActionId): actionId is DocumentZoomCommand {
   return ZOOM_ACTIONS.has(actionId)
 }
@@ -177,10 +194,21 @@ export function useGlobalOfficeShortcutListener(enabled = true): void {
           getActiveShortcutContext(),
           true,
         )
-        if (!resolved || !isZoomAction(resolved.actionId)) {
+        if (!resolved) {
           return
         }
-        if (dispatchZoomAction(resolved.actionId)) {
+        if (isZoomAction(resolved.actionId)) {
+          if (dispatchZoomAction(resolved.actionId)) {
+            event.preventDefault()
+            event.stopPropagation()
+          }
+          return
+        }
+        if (
+          !target.closest('.monaco-editor')
+          && CODE_EDITOR_OFFICE_ACTIONS.has(resolved.actionId)
+          && invokeOfficeAction(resolved.actionId, { source: 'keyboard' })
+        ) {
           event.preventDefault()
           event.stopPropagation()
         }
