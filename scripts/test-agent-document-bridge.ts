@@ -40,6 +40,7 @@ import {
   readonlyDocumentLocator,
 } from '../src/lightweight-office/agent/readonly-locator'
 import { forgetFileGrant, registerFileGrant } from '../src/platform/grants'
+import { useEditorStore } from '../src/stores/editor.store'
 import { useFileSessionStore } from '../src/stores/file-session.store'
 import { registerDocumentProposalWaiter, useAgentStore } from '../src/stores/agent.store'
 import {
@@ -68,7 +69,7 @@ import type {
   PdfTextParagraph,
 } from '../src/lightweight-office/pdf/mupdf-protocol'
 import type { SystemFontFace } from '../src/lightweight-office/utils/system-fonts'
-import type { DocumentEvent } from '../src/types/document'
+import type { DocumentEvent, DocumentLocateTarget } from '../src/types/document'
 
 async function verifyVisibleWordOperations(): Promise<void> {
   const insertedContent: string[] = []
@@ -8370,6 +8371,396 @@ async function verifyReadOutlineSliceVersionAndReadonlyLocator(): Promise<void> 
   documentBridge.clear()
 }
 
+async function verifyReadonlyLocatorContractAndRollback(): Promise<void> {
+  // 1. PDF pdf-rect bbox & docVersion pass-through (with and without adapter.getDocVersion)
+  const pdfA = '/tmp/wae-locator-fix/doc-a.pdf'
+  const pdfB = '/tmp/wae-locator-fix/doc-b.pdf'
+  const rectBbox: PdfNormalizedRect = { x: 0.12, y: 0.24, width: 0.36, height: 0.18 }
+  const capturedPdfTargets: DocumentLocateTarget[] = []
+
+  const pdfWithVersionLocator = createReadonlyDocumentLocator({
+    getGrantId: () => 'grant-pdf-a',
+    getOpenFiles: () => [pdfA],
+    getActiveState: () => ({
+      kind: 'pdf',
+      filePath: pdfA,
+      superdoc: null,
+      workbook: null,
+      pdfAdapter: {
+        readDocument: () => '--- Page 2 ---\nTarget region',
+        getPageCount: () => 5,
+        getDocVersion: () => 'pdf-adapter-v42',
+      } as never,
+      pdfText: '',
+      plainText: '',
+    }),
+    getDocVersion: () => ({ documentGeneration: 4, revision: 2 }),
+    locateActive: async (target) => {
+      capturedPdfTargets.push(target)
+      return true
+    },
+  })
+
+  const pdfRectRes = await pdfWithVersionLocator.locate({
+    filePath: pdfA,
+    grantId: 'grant-pdf-a',
+    stableRef: { kind: 'pdf-rect', page: 2, bbox: rectBbox },
+  })
+  assert.equal(pdfRectRes.ok, true)
+  assert.equal(pdfRectRes.resolvedAnchor?.kind, 'pdf-rect')
+  assert.deepEqual(capturedPdfTargets[0]?.bbox, rectBbox)
+  assert.equal(capturedPdfTargets[0]?.docVersion, 'pdf-adapter-v42')
+
+  const pdfPageOnlyRes = await pdfWithVersionLocator.locate({
+    filePath: pdfA,
+    grantId: 'grant-pdf-a',
+    fallback: { page: 2 },
+  })
+  assert.equal(pdfPageOnlyRes.ok, true)
+  assert.equal(pdfPageOnlyRes.resolvedAnchor?.kind, 'pdf-page')
+  assert.equal(capturedPdfTargets[1]?.bbox, undefined)
+  assert.equal(capturedPdfTargets[1]?.docVersion, 'pdf-adapter-v42')
+
+  const capturedFallbackTargets: DocumentLocateTarget[] = []
+  const pdfFallbackVersionLocator = createReadonlyDocumentLocator({
+    getGrantId: () => 'grant-pdf-a',
+    getOpenFiles: () => [pdfA],
+    getActiveState: () => ({
+      kind: 'pdf',
+      filePath: pdfA,
+      superdoc: null,
+      workbook: null,
+      pdfAdapter: {
+        readDocument: () => '--- Page 1 ---\nFallback version',
+        getPageCount: () => 3,
+      } as never,
+      pdfText: '',
+      plainText: '',
+    }),
+    getDocVersion: () => ({ documentGeneration: 7, revision: 3 }),
+    locateActive: async (target) => {
+      capturedFallbackTargets.push(target)
+      return true
+    },
+  })
+  const pdfFallbackRes = await pdfFallbackVersionLocator.locate({
+    filePath: pdfA,
+    grantId: 'grant-pdf-a',
+    stableRef: { kind: 'pdf-rect', page: 1, bbox: rectBbox },
+  })
+  assert.equal(pdfFallbackRes.ok, true)
+  assert.deepEqual(capturedFallbackTargets[0]?.bbox, rectBbox)
+  assert.equal(capturedFallbackTargets[0]?.docVersion, `${pdfA}:7:3`)
+
+  // 2. Async PDF search race (revision bump, adapter docVersion change, tab switch) & STALE_VERSION fidelity
+  {
+    let activePdfPath = pdfA
+    let revision = 0
+    let adapterDocVersion = 'pdf-v1'
+    let locateActiveCalls = 0
+    const pendingReads: Array<(text: string) => void> = []
+
+    const raceLocator = createReadonlyDocumentLocator({
+      getGrantId: () => 'grant-pdf-race',
+      getOpenFiles: () => [pdfA, pdfB],
+      getActiveState: () => ({
+        kind: 'pdf',
+        filePath: activePdfPath,
+        superdoc: null,
+        workbook: null,
+        pdfAdapter: {
+          readDocument: async () => new Promise<string>((resolveRead) => {
+            pendingReads.push(resolveRead)
+          }),
+          getPageCount: () => 4,
+          getDocVersion: () => adapterDocVersion,
+        } as never,
+        pdfText: '',
+        plainText: '',
+      }),
+      getDocVersion: () => ({ documentGeneration: 2, revision }),
+      locateActive: async () => {
+        locateActiveCalls += 1
+        return true
+      },
+    })
+
+    // 2a. Revision changes during pending readDocument
+    const pendingRevRace = raceLocator.locate({
+      filePath: pdfA,
+      grantId: 'grant-pdf-race',
+      fallback: { searchText: 'Quarterly' },
+    })
+    const releaseRevRead = pendingReads.shift()
+    assert.ok(releaseRevRead)
+    revision = 1
+    releaseRevRead('--- Page 2 ---\nQuarterly results')
+    const revRaceRes = await pendingRevRace
+    assert.equal(revRaceRes.ok, false)
+    assert.equal(revRaceRes.errorCode, 'STALE_VERSION')
+    assert.equal(revRaceRes.resolvedVersion?.revision, 1)
+    assert.equal(locateActiveCalls, 0)
+
+    // 2b. pdfAdapter.getDocVersion() changes during pending readDocument
+    const pendingAdapterRace = raceLocator.locate({
+      filePath: pdfA,
+      grantId: 'grant-pdf-race',
+      fallback: { searchText: 'Quarterly' },
+    })
+    const releaseAdapterRead = pendingReads.shift()
+    assert.ok(releaseAdapterRead)
+    adapterDocVersion = 'pdf-v2'
+    releaseAdapterRead('--- Page 2 ---\nQuarterly results')
+    const adapterRaceRes = await pendingAdapterRace
+    assert.equal(adapterRaceRes.ok, false)
+    assert.equal(adapterRaceRes.errorCode, 'STALE_VERSION')
+    assert.equal(locateActiveCalls, 0)
+
+    // 2c. Active tab switches to another PDF during pending readDocument
+    const pendingTabRace = raceLocator.locate({
+      filePath: pdfA,
+      grantId: 'grant-pdf-race',
+      fallback: { searchText: 'Quarterly' },
+    })
+    const releaseTabRead = pendingReads.shift()
+    assert.ok(releaseTabRead)
+    activePdfPath = pdfB
+    releaseTabRead('--- Page 2 ---\nQuarterly results')
+    const tabRaceRes = await pendingTabRace
+    assert.equal(tabRaceRes.ok, false)
+    assert.equal(tabRaceRes.errorCode, 'STALE_VERSION')
+    assert.equal(locateActiveCalls, 0)
+
+    // 2d. locateActive directly returns 'STALE_VERSION'
+    let currentRev = 4
+    const staleReturnLocator = createReadonlyDocumentLocator({
+      getGrantId: () => 'grant-pdf-stale',
+      getOpenFiles: () => [pdfA],
+      getActiveState: () => ({
+        kind: 'pdf',
+        filePath: pdfA,
+        superdoc: null,
+        workbook: null,
+        pdfAdapter: {
+          readDocument: () => '--- Page 1 ---\nBody',
+          getPageCount: () => 2,
+          getDocVersion: () => 'pdf-v4',
+        } as never,
+        pdfText: '',
+        plainText: '',
+      }),
+      getDocVersion: () => ({ documentGeneration: 1, revision: currentRev }),
+      locateActive: async () => {
+        currentRev = 5
+        return 'STALE_VERSION'
+      },
+    })
+    const directStaleRes = await staleReturnLocator.locate({
+      filePath: pdfA,
+      grantId: 'grant-pdf-stale',
+      fallback: { page: 1 },
+    })
+    assert.equal(directStaleRes.ok, false)
+    assert.equal(directStaleRes.errorCode, 'STALE_VERSION')
+    assert.equal(directStaleRes.resolvedVersion?.revision, 5)
+
+    // 2e. documentBridge.locate preserves 'STALE_VERSION' for PDF
+    documentBridge.setPdf('--- Page 1 ---\nHello', pdfA)
+    documentBridge.setPdfAdapter(
+      {
+        readDocument: () => '--- Page 1 ---\nHello',
+        getPageCount: () => 1,
+        getDocVersion: () => 'live-pdf-v2',
+      } as never,
+      pdfA,
+    )
+    const bridgeStaleOutcome = await documentBridge.locate({
+      filePath: pdfA,
+      engine: 'pdf',
+      position: { page: 1 },
+      docVersion: 'stale-pdf-v1',
+    })
+    assert.equal(bridgeStaleOutcome, 'STALE_VERSION')
+    documentBridge.clear()
+  }
+
+  // 3. activateTabIfOpen bounded async wait & conditional rollback
+  {
+    const tabA = '/tmp/wae-locator-fix/tab-a.txt'
+    const tabB = '/tmp/wae-locator-fix/tab-b.txt'
+    const tabC = '/tmp/wae-locator-fix/tab-c.txt'
+
+    // 3a. Async bridge registration completes in 10ms within default timeout
+    let activeTab = tabA
+    let asyncLocateCalls = 0
+    const asyncReadyLocator = createReadonlyDocumentLocator({
+      getGrantId: () => 'grant-tab',
+      getOpenFiles: () => [tabA, tabB],
+      getActiveState: () => ({
+        kind: 'text',
+        filePath: activeTab,
+        superdoc: null,
+        workbook: null,
+        pdfAdapter: null,
+        pdfText: '',
+        plainText: 'line1\nline2',
+      }),
+      getDocVersion: () => ({ documentGeneration: 1, revision: 0 }),
+      activateOpenTab: (nextPath) => {
+        setTimeout(() => {
+          activeTab = nextPath
+        }, 10)
+      },
+      locateActive: async () => {
+        asyncLocateCalls += 1
+        return true
+      },
+    })
+    const asyncReadyRes = await asyncReadyLocator.locate({
+      filePath: tabB,
+      grantId: 'grant-tab',
+      activateTabIfOpen: true,
+      fallback: { blockIndex: 2 },
+    })
+    assert.equal(asyncReadyRes.ok, true)
+    assert.equal(asyncLocateCalls, 1)
+
+    // 3b. Bridge never becomes ready -> timeout returns NOT_READY and default restoreTab rolls back to tabA
+    useEditorStore.getState().setCurrentFile(tabA)
+    let timeoutLocateCalls = 0
+    const timeoutRollbackLocator = createReadonlyDocumentLocator({
+      getGrantId: () => 'grant-tab',
+      getOpenFiles: () => [tabA, tabB],
+      getActiveState: () => ({
+        kind: 'text',
+        filePath: tabA,
+        superdoc: null,
+        workbook: null,
+        pdfAdapter: null,
+        pdfText: '',
+        plainText: 'line1',
+      }),
+      getDocVersion: () => ({ documentGeneration: 1, revision: 0 }),
+      tabActivationTimeoutMs: 50,
+      tabActivationPollIntervalMs: 10,
+      locateActive: async () => {
+        timeoutLocateCalls += 1
+        return true
+      },
+    })
+    const timeoutRollbackRes = await timeoutRollbackLocator.locate({
+      filePath: tabB,
+      grantId: 'grant-tab',
+      activateTabIfOpen: true,
+      fallback: { blockIndex: 1 },
+    })
+    assert.equal(timeoutRollbackRes.ok, false)
+    assert.equal(timeoutRollbackRes.errorCode, 'NOT_READY')
+    assert.equal(useEditorStore.getState().currentFile, tabA)
+    assert.equal(timeoutLocateCalls, 0)
+
+    // 3c. User manually switches to tabC during wait -> timeout does NOT overwrite tabC
+    useEditorStore.getState().setCurrentFile(tabA)
+    const manualSwitchLocator = createReadonlyDocumentLocator({
+      getGrantId: () => 'grant-tab',
+      getOpenFiles: () => [tabA, tabB, tabC],
+      getActiveState: () => ({
+        kind: 'text',
+        filePath: tabA,
+        superdoc: null,
+        workbook: null,
+        pdfAdapter: null,
+        pdfText: '',
+        plainText: 'line1',
+      }),
+      getDocVersion: () => ({ documentGeneration: 1, revision: 0 }),
+      activateOpenTab: (nextPath) => {
+        useEditorStore.getState().setCurrentFile(nextPath)
+        setTimeout(() => {
+          useEditorStore.getState().setCurrentFile(tabC)
+        }, 15)
+      },
+      tabActivationTimeoutMs: 50,
+      tabActivationPollIntervalMs: 10,
+      locateActive: async () => true,
+    })
+    const manualSwitchRes = await manualSwitchLocator.locate({
+      filePath: tabB,
+      grantId: 'grant-tab',
+      activateTabIfOpen: true,
+      fallback: { blockIndex: 1 },
+    })
+    assert.equal(manualSwitchRes.ok, false)
+    assert.equal(manualSwitchRes.errorCode, 'NOT_READY')
+    assert.equal(useEditorStore.getState().currentFile, tabC)
+    useEditorStore.getState().setCurrentFile(null)
+  }
+
+  // 4. Excel row/col coordinate bounds validation
+  {
+    const excelPath = '/tmp/wae-locator-fix/grid.xlsx'
+    const workbook = {
+      getAllSheets: () => [{ name: 'Summary', id: 's1', status: 1, celldata: [] }],
+    }
+    const capturedExcelTargets: DocumentLocateTarget[] = []
+    const excelLocator = createReadonlyDocumentLocator({
+      getGrantId: () => 'grant-excel',
+      getOpenFiles: () => [excelPath],
+      getActiveState: () => ({
+        kind: 'excel',
+        filePath: excelPath,
+        superdoc: null,
+        workbook: workbook as never,
+        pdfAdapter: null,
+        pdfText: '',
+        plainText: '',
+      }),
+      getDocVersion: () => ({ documentGeneration: 3, revision: 0 }),
+      locateActive: async (target) => {
+        capturedExcelTargets.push(target)
+        return true
+      },
+    })
+
+    const invalidRefs = [
+      { kind: 'excel-cell' as const, sheet: 'Summary', row: -5, col: -2 },
+      { kind: 'excel-cell' as const, sheet: 'Summary', row: 1.5, col: 0 },
+      { kind: 'excel-cell' as const, sheet: 'Summary', row: Number.NaN, col: 0 },
+      { kind: 'excel-cell' as const, sheet: 'Summary', row: 1_048_576, col: 0 },
+      { kind: 'excel-cell' as const, sheet: 'Summary', row: 0, col: 16_384 },
+      { kind: 'excel-cell' as const, sheet: 'Summary', row: 1 },
+    ]
+    for (const stableRef of invalidRefs) {
+      const invalidRes = await excelLocator.locate({
+        filePath: excelPath,
+        grantId: 'grant-excel',
+        stableRef,
+      })
+      assert.equal(invalidRes.ok, false)
+      assert.equal(invalidRes.errorCode, 'NOT_FOUND')
+    }
+    assert.equal(capturedExcelTargets.length, 0)
+
+    const validCellRes = await excelLocator.locate({
+      filePath: excelPath,
+      grantId: 'grant-excel',
+      stableRef: { kind: 'excel-cell', sheet: 'Summary', row: 0, col: 0 },
+    })
+    assert.equal(validCellRes.ok, true)
+    assert.equal(validCellRes.resolvedAnchor?.range, 'A1')
+    assert.equal(capturedExcelTargets[0]?.position?.ref, 'A1')
+
+    const validRangeRes = await excelLocator.locate({
+      filePath: excelPath,
+      grantId: 'grant-excel',
+      fallback: { sheet: 'Summary', range: 'A2:B3' },
+    })
+    assert.equal(validRangeRes.ok, true)
+    assert.equal(validRangeRes.resolvedAnchor?.range, 'A2:B3')
+    assert.equal(capturedExcelTargets[1]?.position?.ref, 'A2')
+  }
+}
+
 async function verifyMultiTargetRunBindingsExecutionLedgerAndRollback(): Promise<void> {
   const runId = 'multi-target-ledger-run'
   const fileA = '/tmp/wae-multi/doc-a.md'
@@ -9523,6 +9914,7 @@ async function main(): Promise<void> {
   await verifyPdfPageCacheBudgetOutlineAndLocate()
   await verifyWordStructureCacheAndDuplicateParagraphLocate()
   await verifyReadOutlineSliceVersionAndReadonlyLocator()
+  await verifyReadonlyLocatorContractAndRollback()
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
