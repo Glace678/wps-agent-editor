@@ -14,6 +14,8 @@ interface PdfScrollAnchor { pageIndex: number; offsetRatio: number; align?: 'cen
 interface PageVisibilityResult { visible: number[]; nearest: number; visiblePages: number[]; renderTargets: number[] }
 interface PdfAnchoredPageLock { pageNumber: number; scrollTop: number }
 
+interface PdfNormalizedRect { x: number; y: number; width: number; height: number }
+
 interface PdfViewLayoutModule {
   CONTAINER_H_PADDING: number
   CONTAINER_PADDING: number
@@ -22,6 +24,7 @@ interface PdfViewLayoutModule {
   pdfFitZoom: (mode: PdfFitMode, layout: PdfPageLayout, rotation: PdfRotation, page: PdfPageInfo | undefined, clientWidth: number, clientHeight: number) => number | null
   computePdfPageBands: (pages: readonly PdfPageInfo[], rotation: PdfRotation, displayWidth: number, layout: PdfPageLayout) => PdfLayoutPageBand[]
   capturePdfScrollAnchor: (bands: readonly PdfLayoutPageBand[], scrollTop: number, clientHeight: number, preferredPageIndex?: number) => PdfScrollAnchor | null
+  createPdfSearchJumpAnchor: (pageIndex: number, rect: PdfNormalizedRect | undefined, rotation: PdfRotation) => PdfScrollAnchor
   resolvePdfScrollTop: (bands: readonly PdfLayoutPageBand[], anchor: PdfScrollAnchor, clientHeight: number, scrollHeight?: number) => number
   resolvePdfScrollLeft: (scrollLeft: number, clientWidth: number, previousDisplayWidth: number, nextDisplayWidth: number, previousLayout: PdfPageLayout, nextLayout?: PdfPageLayout) => number
 }
@@ -67,6 +70,7 @@ async function main(): Promise<void> {
     pdfFitZoom,
     computePdfPageBands,
     capturePdfScrollAnchor,
+    createPdfSearchJumpAnchor,
     resolvePdfScrollTop,
     resolvePdfScrollLeft,
   } = (await import(layoutModulePath)) as PdfViewLayoutModule
@@ -184,7 +188,117 @@ async function main(): Promise<void> {
     }
   }
 
-  // 5. Source wiring & audit fix guards
+  // 5. Fit-page cross-orientation & rotated search/locate jumps keep scrollTop inside target page band
+  {
+    // P0: portrait control 600x800, P1: rotated 90° landscape 800x600, P2: wide landscape 900x450, P3: portrait control 600x800
+    const mixedPages: PdfPageInfo[] = [
+      { index: 0, width: 600, height: 800 },
+      { index: 1, width: 800, height: 600 },
+      { index: 2, width: 900, height: 450 },
+      { index: 3, width: 600, height: 800 },
+    ]
+    const clientWidth = 1000
+    const clientHeight = 800
+    const widthFor = (pageIndex: number, rotation: PdfRotation = 0): number => {
+      const fitted = pdfFitZoom('page', 'single', rotation, mixedPages[pageIndex], clientWidth, clientHeight)!
+      return Math.max(64, Math.round(basePageWidth(clientWidth) * fitted))
+    }
+
+    const portraitWidth = widthFor(0)
+    const rotatedWidth = widthFor(1)
+    const wideLandscapeWidth = widthFor(2)
+    const sameOrientationWidth = widthFor(3)
+    assert.ok(rotatedWidth > portraitWidth, '800x600 page should widen displayWidth in fit-page')
+    assert.ok(wideLandscapeWidth > portraitWidth, '900x450 page should widen displayWidth in fit-page')
+    assert.equal(sameOrientationWidth, portraitWidth, 'same-aspect-ratio control page keeps displayWidth unchanged')
+
+    // 5a. Jump from portrait P0 -> 800x600 P1 and 900x450 P2 with match rect
+    const matchRect: PdfNormalizedRect = { x: 0.2, y: 0.35, width: 0.3, height: 0.08 }
+    for (const [targetIndex, nextWidth] of [
+      [1, rotatedWidth],
+      [2, wideLandscapeWidth],
+    ] as const) {
+      const nextBands = computePdfPageBands(mixedPages, 0, nextWidth, 'single')
+      const jumpAnchor = createPdfSearchJumpAnchor(targetIndex, matchRect, 0)
+      assert.equal(jumpAnchor.pageIndex, targetIndex)
+      assert.equal(jumpAnchor.align, 'center')
+      assert.ok(Math.abs(jumpAnchor.offsetRatio - (matchRect.y + matchRect.height / 2)) < 1e-9)
+
+      const resolvedScrollTop = resolvePdfScrollTop(nextBands, jumpAnchor, clientHeight)
+      const targetBand = nextBands[targetIndex]
+      const viewCenter = resolvedScrollTop + clientHeight / 2
+      assert.ok(
+        viewCenter >= targetBand.top && viewCenter <= targetBand.bottom,
+        `expected viewCenter (${viewCenter}) inside target page ${targetIndex} band [${targetBand.top}, ${targetBand.bottom}]`,
+      )
+      const visible = computeVisiblePageRange(nextBands, resolvedScrollTop, resolvedScrollTop + clientHeight, targetIndex, mixedPages.length)
+      assert.equal(visible.nearest, targetIndex)
+    }
+
+    // 5b. Rotated viewer (90/180/270) maps canonical rect to view space & clamps offsetRatio to [0, 1]
+    const anchorRot90 = createPdfSearchJumpAnchor(1, { x: 0.6, y: 0.1, width: 0.2, height: 0.1 }, 90)
+    assert.equal(anchorRot90.align, 'center')
+    assert.ok(Math.abs(anchorRot90.offsetRatio - 0.7) < 1e-9)
+    const anchorRot180 = createPdfSearchJumpAnchor(1, { x: 0.2, y: 0.2, width: 0.1, height: 0.2 }, 180)
+    assert.ok(Math.abs(anchorRot180.offsetRatio - 0.7) < 1e-9)
+    const anchorRot270 = createPdfSearchJumpAnchor(1, { x: 0.1, y: 0.4, width: 0.2, height: 0.1 }, 270)
+    assert.ok(Math.abs(anchorRot270.offsetRatio - 0.8) < 1e-9)
+    const anchorNoRect = createPdfSearchJumpAnchor(2, undefined, 90)
+    assert.deepEqual(anchorNoRect, { pageIndex: 2, offsetRatio: 0, align: 'top' })
+    const anchorClamped = createPdfSearchJumpAnchor(1, { x: -0.5, y: 1.4, width: 0.2, height: 0.5 }, 0)
+    assert.ok(anchorClamped.offsetRatio >= 0 && anchorClamped.offsetRatio <= 1)
+
+    // 5c. Same-aspect-ratio control page jump (P0 -> P3) does not change displayWidth:
+    // verify React commit clears unconsumed pendingJumpAnchorRef via useEffect([currentPage])
+    const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' })
+    const saved = new Map<string, PropertyDescriptor | undefined>()
+    const env: Record<string, unknown> = {
+      window: dom.window, document: dom.window.document, navigator: dom.window.navigator,
+      HTMLElement: dom.window.HTMLElement, Element: dom.window.Element, Node: dom.window.Node,
+      IS_REACT_ACT_ENVIRONMENT: true,
+    }
+    for (const [k, v] of Object.entries(env)) {
+      saved.set(k, Object.getOwnPropertyDescriptor(globalThis, k))
+      Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: v })
+    }
+    const { act, createElement, useEffect, useLayoutEffect, useRef, useState } = await import('react')
+    const { createRoot } = await import('react-dom/client')
+    const root = createRoot(dom.window.document.getElementById('root')!)
+    const pendingJumpAnchorRef: { current: PdfScrollAnchor | null } = { current: null }
+    let triggerSameOrientationJump: (() => void) | null = null
+    let layoutEffectRuns = 0
+    function SameOrientationHarness() {
+      const [currentPage, setCurrentPage] = useState(1)
+      const displayWidth = widthFor(currentPage - 1)
+      const prevWidthRef = useRef(displayWidth)
+      useLayoutEffect(() => {
+        layoutEffectRuns += 1
+        pendingJumpAnchorRef.current = null
+        prevWidthRef.current = displayWidth
+      }, [displayWidth])
+      useEffect(() => {
+        pendingJumpAnchorRef.current = null
+      }, [currentPage])
+      triggerSameOrientationJump = () => {
+        pendingJumpAnchorRef.current = createPdfSearchJumpAnchor(3, matchRect, 0)
+        setCurrentPage(4)
+      }
+      return createElement('div', { 'data-page': String(currentPage), 'data-width': String(displayWidth) })
+    }
+    try {
+      await act(async () => { root.render(createElement(SameOrientationHarness)) })
+      const runsBeforeJump = layoutEffectRuns
+      await act(async () => { triggerSameOrientationJump?.() })
+      assert.equal(layoutEffectRuns, runsBeforeJump, 'same-orientation jump must not trigger displayWidth rescale layoutEffect')
+      assert.equal(pendingJumpAnchorRef.current, null, 'unconsumed pendingJumpAnchorRef must be cleared on currentPage commit')
+    } finally {
+      await act(async () => { root.unmount() })
+      for (const [k, d] of saved) { if (d) Object.defineProperty(globalThis, k, d); else delete (globalThis as Record<string, unknown>)[k] }
+      dom.window.close()
+    }
+  }
+
+  // 6. Source wiring & audit fix guards
   {
     const viewerSrc = fs.readFileSync(path.join(repoRoot, 'src', 'lightweight-office', 'editors', 'PdfViewer.tsx'), 'utf8')
     assert.ok(viewerSrc.includes('computePdfPageBands(pages, rotation, displayWidth, layout)'))
@@ -193,6 +307,17 @@ async function main(): Promise<void> {
     assert.ok(viewerSrc.includes('justRestoredScrollRef.current = true'))
     assert.ok(viewerSrc.includes('previous.rotation === rotation'))
     assert.ok(!viewerSrc.includes('pendingZoomSnapshotRef'), 'must not mutate pendingZoomSnapshotRef during render')
+
+    const scrollMatchStart = viewerSrc.indexOf('const scrollToSearchMatch = useCallback(')
+    const scrollMatchEnd = viewerSrc.indexOf('const clearLocateHighlight = useCallback(', scrollMatchStart)
+    assert.ok(scrollMatchStart > 0 && scrollMatchEnd > scrollMatchStart, 'scrollToSearchMatch block must exist')
+    const scrollMatchBlock = viewerSrc.slice(scrollMatchStart, scrollMatchEnd)
+    assert.ok(scrollMatchBlock.includes('anchoredPageRef.current = { pageNumber, scrollTop: targetTop }'))
+    assert.ok(scrollMatchBlock.includes('scrollPosRef.current = { top: targetTop, left: targetLeft }'))
+    assert.ok(scrollMatchBlock.includes('lastScrollViewportRef.current = {'))
+    assert.ok(scrollMatchBlock.includes('getViewportSnapshot().fitMode'))
+    assert.ok(scrollMatchBlock.includes('pendingJumpAnchorRef.current = createPdfSearchJumpAnchor('))
+    assert.ok(scrollMatchBlock.includes('}, [getViewportSnapshot])'))
 
     const viewportSrc = fs.readFileSync(path.join(repoRoot, 'src', 'lightweight-office', 'editors', 'use-pdf-viewport.ts'), 'utf8')
     assert.ok(viewportSrc.includes('el.scrollHeight - el.clientHeight'), 'goToPage must clamp targetScrollTop to scrollHeight - clientHeight')

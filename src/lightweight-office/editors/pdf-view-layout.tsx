@@ -1,6 +1,6 @@
 
 import type { PdfNormalizedRect, PdfPageInfo, PdfRotation } from '../pdf/mupdf-protocol'
-import { pdfViewSize } from '../pdf/pdf-coordinates'
+import { pdfCanonicalToViewRect, pdfViewSize } from '../pdf/pdf-coordinates'
 import { clampZoom } from '../pdf/pdf-viewer-utils'
 import type { PdfFitMode, PdfPageLayout } from '../components/PdfToolbar'
 
@@ -156,6 +156,26 @@ export function capturePdfScrollAnchor(
   const band = pickRowPage(bands, row, viewCenter, preferredPageIndex)
   const ratio = band.height > 0 ? (viewCenter - band.top) / band.height : 0
   return { pageIndex: band.index, offsetRatio: clampUnit(ratio), align: 'center' }
+}
+
+export function createPdfSearchJumpAnchor(
+  pageIndex: number,
+  rect: PdfNormalizedRect | undefined,
+  rotation: PdfRotation,
+): PdfScrollAnchor {
+  if (!rect) {
+    return {
+      pageIndex,
+      offsetRatio: 0,
+      align: 'top',
+    }
+  }
+  const viewRect = pdfCanonicalToViewRect(rect, rotation)
+  return {
+    pageIndex,
+    offsetRatio: clampUnit(viewRect.y + viewRect.height / 2),
+    align: 'center',
+  }
 }
 
 export function resolvePdfScrollTop(
