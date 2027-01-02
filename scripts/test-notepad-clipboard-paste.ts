@@ -21,6 +21,7 @@ async function main() {
     serializeRangeToClipboardHtml,
     spliceMarkdownPaste,
     writeFormattedClipboardPayload,
+    writeTextToClipboard,
   } = await import('../src/lightweight-office/editors/text-editor/clipboard-paste')
 
   let passed = 0
@@ -366,6 +367,221 @@ async function main() {
       } as unknown as Pick<Clipboard, 'write' | 'writeText'>)
       assert.deepEqual(fallbackTexts, ['PlainFallback'])
     } finally {
+      if (prevClipboardItem === undefined) {
+        delete (globalThis as Record<string, unknown>).ClipboardItem
+      } else {
+        ;(globalThis as Record<string, unknown>).ClipboardItem = prevClipboardItem
+      }
+    }
+  })
+
+  await testAsync('writeTextToClipboard falls back to hidden textarea execCommand(copy) when clipboard is undefined and restores textarea focus/selection', async () => {
+    const prevExecCommand = (jsdomWindow.document as unknown as Record<string, unknown>).execCommand
+    const editorTextarea = jsdomWindow.document.createElement('textarea')
+    editorTextarea.value = 'Hello Notepad World'
+    jsdomWindow.document.body.appendChild(editorTextarea)
+    editorTextarea.focus()
+    editorTextarea.setSelectionRange(6, 13, 'forward')
+
+    const execCalls: Array<{ command: string; copiedValue: string; readOnly: boolean; ariaHidden: string | null }> = []
+    ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = (command: string) => {
+      const active = jsdomWindow.document.activeElement as HTMLTextAreaElement | null
+      execCalls.push({
+        command,
+        copiedValue: active ? active.value : '',
+        readOnly: Boolean(active?.readOnly),
+        ariaHidden: active ? active.getAttribute('aria-hidden') : null,
+      })
+      return true
+    }
+
+    try {
+      await writeTextToClipboard('Notepad', undefined, jsdomWindow.document)
+      assert.equal(execCalls.length, 1, 'should invoke execCommand once when clipboard is undefined')
+      assert.equal(execCalls[0].command, 'copy')
+      assert.equal(execCalls[0].copiedValue, 'Notepad')
+      assert.equal(execCalls[0].readOnly, true)
+      assert.equal(execCalls[0].ariaHidden, 'true')
+      assert.equal(
+        jsdomWindow.document.querySelectorAll('textarea').length,
+        1,
+        'temporary hidden textarea must be removed in finally',
+      )
+      assert.equal(
+        jsdomWindow.document.activeElement,
+        editorTextarea,
+        'original textarea focus should be restored',
+      )
+      assert.equal(editorTextarea.selectionStart, 6, 'original selectionStart should be restored')
+      assert.equal(editorTextarea.selectionEnd, 13, 'original selectionEnd should be restored')
+      assert.equal(editorTextarea.selectionDirection, 'forward', 'original selectionDirection should be restored')
+    } finally {
+      editorTextarea.remove()
+      ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = prevExecCommand
+    }
+  })
+
+  await testAsync('writeFormattedClipboardPayload falls back to execCommand(copy) when clipboard is undefined and restores DOM Selection', async () => {
+    const prevExecCommand = (jsdomWindow.document as unknown as Record<string, unknown>).execCommand
+    const preview = jsdomWindow.document.createElement('div')
+    preview.setAttribute('contenteditable', 'true')
+    preview.innerHTML = '<p><strong>Bold</strong> text</p>'
+    jsdomWindow.document.body.appendChild(preview)
+    preview.focus()
+
+    const strongText = preview.querySelector('strong')!.firstChild!
+    const selection = jsdomWindow.getSelection()!
+    const range = jsdomWindow.document.createRange()
+    range.setStart(strongText, 0)
+    range.setEnd(strongText, 4)
+    selection.removeAllRanges()
+    selection.addRange(range)
+
+    const execCalls: Array<{ command: string; copiedValue: string }> = []
+    ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = (command: string) => {
+      const active = jsdomWindow.document.activeElement as HTMLTextAreaElement | null
+      execCalls.push({ command, copiedValue: active ? active.value : '' })
+      return true
+    }
+
+    try {
+      await writeFormattedClipboardPayload('Bold', '<strong>Bold</strong>', undefined, jsdomWindow.document)
+      assert.equal(execCalls.length, 1, 'should fall back to execCommand(copy) when clipboard is undefined')
+      assert.equal(execCalls[0].command, 'copy')
+      assert.equal(execCalls[0].copiedValue, 'Bold')
+      assert.equal(
+        jsdomWindow.document.querySelectorAll('textarea').length,
+        0,
+        'temporary hidden textarea must be removed after formatted fallback',
+      )
+      assert.equal(selection.rangeCount, 1, 'DOM Selection range count should be restored')
+      const restored = selection.getRangeAt(0)
+      assert.equal(restored.startContainer, strongText)
+      assert.equal(restored.startOffset, 0)
+      assert.equal(restored.endContainer, strongText)
+      assert.equal(restored.endOffset, 4)
+    } finally {
+      selection.removeAllRanges()
+      preview.remove()
+      ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = prevExecCommand
+    }
+  })
+
+  await testAsync('writeTextToClipboard and writeFormattedClipboardPayload recover from NotAllowedError via execCommand(copy)', async () => {
+    const prevClipboardItem = (globalThis as Record<string, unknown>).ClipboardItem
+    const prevExecCommand = (jsdomWindow.document as unknown as Record<string, unknown>).execCommand
+    class FakeClipboardItem {
+      data: Record<string, Blob>
+      constructor(data: Record<string, Blob>) {
+        this.data = data
+      }
+    }
+    ;(globalThis as Record<string, unknown>).ClipboardItem = FakeClipboardItem
+
+    const copiedTexts: string[] = []
+    ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = (command: string) => {
+      if (command === 'copy') {
+        const active = jsdomWindow.document.activeElement as HTMLTextAreaElement | null
+        copiedTexts.push(active ? active.value : '')
+        return true
+      }
+      return false
+    }
+
+    const rejectingClipboard: Pick<Clipboard, 'write' | 'writeText'> = {
+      write: async () => {
+        const err = new Error('Document is not focused.')
+        err.name = 'NotAllowedError'
+        throw err
+      },
+      writeText: async () => {
+        const err = new Error('Document is not focused.')
+        err.name = 'NotAllowedError'
+        throw err
+      },
+    }
+
+    try {
+      await writeTextToClipboard('PlainDenied', rejectingClipboard, jsdomWindow.document)
+      await writeFormattedClipboardPayload('RichDenied', '<p>RichDenied</p>', rejectingClipboard, jsdomWindow.document)
+      assert.deepEqual(copiedTexts, ['PlainDenied', 'RichDenied'])
+      assert.equal(jsdomWindow.document.querySelectorAll('textarea').length, 0)
+    } finally {
+      ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = prevExecCommand
+      if (prevClipboardItem === undefined) {
+        delete (globalThis as Record<string, unknown>).ClipboardItem
+      } else {
+        ;(globalThis as Record<string, unknown>).ClipboardItem = prevClipboardItem
+      }
+    }
+  })
+
+  await testAsync('writeTextToClipboard rejects when both async clipboard and execCommand fallback fail', async () => {
+    const prevExecCommand = (jsdomWindow.document as unknown as Record<string, unknown>).execCommand
+    const rejectingClipboard: Pick<Clipboard, 'writeText'> = {
+      writeText: async () => {
+        const err = new Error('Write permission denied')
+        err.name = 'NotAllowedError'
+        throw err
+      },
+    }
+
+    try {
+      ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = () => false
+      await assert.rejects(
+        () => writeTextToClipboard('MustNotDeleteOnCut', rejectingClipboard, jsdomWindow.document),
+        (err: unknown) => err instanceof Error && err.name === 'NotAllowedError',
+        'should reject with original error when writeText rejects and execCommand returns false',
+      )
+      assert.equal(jsdomWindow.document.querySelectorAll('textarea').length, 0)
+
+      ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = undefined
+      await assert.rejects(
+        () => writeTextToClipboard('NoExecCommand', undefined, jsdomWindow.document),
+        /Clipboard write failed/,
+        'should reject when clipboard is undefined and execCommand is absent',
+      )
+    } finally {
+      ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = prevExecCommand
+    }
+  })
+
+  await testAsync('writeFormattedClipboardPayload does not invoke execCommand when ClipboardItem write succeeds', async () => {
+    const prevClipboardItem = (globalThis as Record<string, unknown>).ClipboardItem
+    const prevExecCommand = (jsdomWindow.document as unknown as Record<string, unknown>).execCommand
+    class FakeClipboardItem {
+      data: Record<string, Blob>
+      constructor(data: Record<string, Blob>) {
+        this.data = data
+      }
+    }
+    ;(globalThis as Record<string, unknown>).ClipboardItem = FakeClipboardItem
+
+    let execCommandCalls = 0
+    ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = () => {
+      execCommandCalls += 1
+      return true
+    }
+
+    const writtenItems: unknown[] = []
+    try {
+      await writeFormattedClipboardPayload(
+        'Formatted',
+        '<em>Formatted</em>',
+        {
+          write: async (items: unknown[]) => {
+            writtenItems.push(...items)
+          },
+          writeText: async () => {
+            throw new Error('writeText should not be called when write succeeds')
+          },
+        } as unknown as Pick<Clipboard, 'write' | 'writeText'>,
+        jsdomWindow.document,
+      )
+      assert.equal(writtenItems.length, 1)
+      assert.equal(execCommandCalls, 0, 'execCommand must not be invoked when clipboard.write succeeds')
+    } finally {
+      ;(jsdomWindow.document as unknown as Record<string, unknown>).execCommand = prevExecCommand
       if (prevClipboardItem === undefined) {
         delete (globalThis as Record<string, unknown>).ClipboardItem
       } else {
