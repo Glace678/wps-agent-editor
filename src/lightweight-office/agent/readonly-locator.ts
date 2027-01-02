@@ -6,13 +6,19 @@ import { useEditorStore } from '@/stores/editor.store'
 import { useFileSessionStore } from '@/stores/file-session.store'
 import type {
   DocVersionKey,
+  DocumentLocateOutcome,
   DocumentLocateTarget,
   LocateErrorCode,
   PdfDocumentBridgeAdapter,
   StableNodeRef,
 } from '@/types/document'
 import type { PdfNormalizedRect } from '../pdf/mupdf-protocol'
-import { formatA1Ref, parseA1Range } from './excel-document-ops'
+import {
+  formatA1Ref,
+  MAX_EXCEL_COLS,
+  MAX_EXCEL_ROWS,
+  parseA1Range,
+} from './excel-document-ops'
 import { collectWordBlocks } from './word-document-ops'
 
 export type { DocVersionKey, LocateErrorCode, StableNodeRef }
@@ -63,14 +69,20 @@ export interface ReadonlyDocumentLocatorDeps {
   getActiveState?: () => ReadonlyLocatorBridgeSnapshot
   getDocVersion?: () => DocVersionKey
   activateOpenTab?: (filePath: string) => Promise<void> | void
-  locateActive?: (target: DocumentLocateTarget) => Promise<boolean>
+  restoreTab?: (previousFilePath: string | null, attemptedTargetPath: string) => Promise<void> | void
+  tabActivationTimeoutMs?: number
+  tabActivationPollIntervalMs?: number
+  locateActive?: (target: DocumentLocateTarget) => Promise<DocumentLocateOutcome>
 }
 
 interface DefaultBridgeProvider {
   getActiveState: () => ReadonlyLocatorBridgeSnapshot
   getDocVersion: () => DocVersionKey
-  locateActive: (target: DocumentLocateTarget) => Promise<boolean>
+  locateActive: (target: DocumentLocateTarget) => Promise<DocumentLocateOutcome>
 }
+
+const DEFAULT_TAB_ACTIVATION_TIMEOUT_MS = 1500
+const DEFAULT_TAB_ACTIVATION_POLL_INTERVAL_MS = 16
 
 let defaultBridgeProvider: DefaultBridgeProvider | null = null
 
@@ -357,6 +369,32 @@ function resolveExcelTarget(
     }
   }
 
+  if (parsedRange === null && (ref?.row !== undefined || ref?.col !== undefined)) {
+    if (ref?.row === undefined || ref?.col === undefined) {
+      return {
+        ok: false,
+        errorCode: 'NOT_FOUND',
+        resolvedVersion: version,
+        message: 'Excel row/col locate requires both row and col coordinates',
+      }
+    }
+    if (
+      !Number.isInteger(ref.row)
+      || ref.row < 0
+      || ref.row >= MAX_EXCEL_ROWS
+      || !Number.isInteger(ref.col)
+      || ref.col < 0
+      || ref.col >= MAX_EXCEL_COLS
+    ) {
+      return {
+        ok: false,
+        errorCode: 'NOT_FOUND',
+        resolvedVersion: version,
+        message: `Excel row/col coordinates out of bounds: row=${String(ref.row)}, col=${String(ref.col)}`,
+      }
+    }
+  }
+
   const requestedSheet = (ref?.sheet ?? fb?.sheet ?? parsedRange?.sheet)?.trim()
   const row = parsedRange?.startRow ?? ref?.row
   const col = parsedRange?.startCol ?? ref?.col
@@ -449,10 +487,22 @@ function resolveExcelTarget(
   }
 }
 
+function resolvePdfDocVersion(
+  snapshot: ReadonlyLocatorBridgeSnapshot,
+  fallbackFilePath: string,
+  version: DocVersionKey,
+): string {
+  if (typeof snapshot.pdfAdapter?.getDocVersion === 'function') {
+    return snapshot.pdfAdapter.getDocVersion()
+  }
+  return `${snapshot.filePath ?? fallbackFilePath}:${version.documentGeneration}:${version.revision}`
+}
+
 async function resolvePdfTarget(
   snapshot: ReadonlyLocatorBridgeSnapshot,
   request: ReadonlyLocateRequest,
   version: DocVersionKey,
+  initialPdfDocVersion: string,
 ): Promise<{ ok: true; target: DocumentLocateTarget; anchor: StableNodeRef } | ReadonlyLocateResult> {
   const ref = request.stableRef
   const fb = request.fallback
@@ -537,7 +587,9 @@ async function resolvePdfTarget(
       filePath: request.filePath,
       engine: 'pdf',
       position: { page: resolvedPage },
+      ...(bbox ? { bbox } : {}),
       ...(searchText ? { searchText } : {}),
+      docVersion: initialPdfDocVersion,
     },
     anchor: {
       kind: bbox ? 'pdf-rect' : 'pdf-page',
@@ -650,6 +702,25 @@ export function createReadonlyDocumentLocator(
   const activateOpenTab = deps.activateOpenTab ?? ((filePath: string) => {
     useEditorStore.getState().setCurrentFile(filePath)
   })
+  const restoreTab = deps.restoreTab ?? ((previousFilePath: string | null, attemptedTargetPath: string) => {
+    if (previousFilePath === null) {
+      return
+    }
+    const currentFile = useEditorStore.getState().currentFile
+    if (currentFile && isSamePath(currentFile, attemptedTargetPath)) {
+      useEditorStore.getState().setCurrentFile(previousFilePath)
+    }
+  })
+  const tabActivationTimeoutMs = typeof deps.tabActivationTimeoutMs === 'number'
+    && Number.isFinite(deps.tabActivationTimeoutMs)
+    && deps.tabActivationTimeoutMs >= 0
+    ? deps.tabActivationTimeoutMs
+    : DEFAULT_TAB_ACTIVATION_TIMEOUT_MS
+  const tabActivationPollIntervalMs = typeof deps.tabActivationPollIntervalMs === 'number'
+    && Number.isFinite(deps.tabActivationPollIntervalMs)
+    && deps.tabActivationPollIntervalMs > 0
+    ? deps.tabActivationPollIntervalMs
+    : DEFAULT_TAB_ACTIVATION_POLL_INTERVAL_MS
   const locateActive = deps.locateActive ?? (async (target: DocumentLocateTarget) => {
     if (!defaultBridgeProvider) {
       return false
@@ -706,13 +777,32 @@ export function createReadonlyDocumentLocator(
             message: 'Target tab is open but not active; pass activateTabIfOpen: true to switch tabs',
           }
         }
+        const previousFilePath = initialSnapshot.filePath
         await activateOpenTab(targetPath)
-        const postSwitchSnapshot = getActiveState()
-        if (!postSwitchSnapshot.filePath || !isSamePath(postSwitchSnapshot.filePath, targetPath)) {
+        const isTargetActiveReady = (snapshot: ReadonlyLocatorBridgeSnapshot): boolean => Boolean(
+          snapshot.filePath
+          && isSamePath(snapshot.filePath, targetPath)
+          && snapshot.kind !== 'none',
+        )
+        let postSwitchSnapshot = getActiveState()
+        const deadline = Date.now() + tabActivationTimeoutMs
+        while (!isTargetActiveReady(postSwitchSnapshot)) {
+          const remainingMs = deadline - Date.now()
+          if (remainingMs <= 0) {
+            break
+          }
+          const delayMs = Math.min(tabActivationPollIntervalMs, remainingMs)
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, delayMs)
+          })
+          postSwitchSnapshot = getActiveState()
+        }
+        if (!isTargetActiveReady(postSwitchSnapshot)) {
+          await restoreTab(previousFilePath, targetPath)
           return {
             ok: false,
-            errorCode: 'UNSUPPORTED_TARGET',
-            message: 'Unable to activate the already-open target tab',
+            errorCode: 'NOT_READY',
+            message: 'Target tab did not become ready within timeout',
           }
         }
       }
@@ -735,12 +825,14 @@ export function createReadonlyDocumentLocator(
         | { ok: true; target: DocumentLocateTarget; anchor: StableNodeRef }
         | ReadonlyLocateResult
 
+      let initialPdfDocVersion: string | null = null
       if (activeSnapshot.kind === 'word') {
         resolved = resolveWordTarget(activeSnapshot, request, currentVersion)
       } else if (activeSnapshot.kind === 'excel') {
         resolved = resolveExcelTarget(activeSnapshot, request, currentVersion)
       } else if (activeSnapshot.kind === 'pdf') {
-        resolved = await resolvePdfTarget(activeSnapshot, request, currentVersion)
+        initialPdfDocVersion = resolvePdfDocVersion(activeSnapshot, request.filePath, currentVersion)
+        resolved = await resolvePdfTarget(activeSnapshot, request, currentVersion, initialPdfDocVersion)
       } else if (activeSnapshot.kind === 'text') {
         resolved = resolveTextTarget(activeSnapshot, request, currentVersion)
       } else {
@@ -756,8 +848,46 @@ export function createReadonlyDocumentLocator(
         return resolved
       }
 
+      if (activeSnapshot.kind === 'pdf' && initialPdfDocVersion !== null) {
+        const postSnapshot = getActiveState()
+        const postVersion = getDocVersion()
+        if (
+          !postSnapshot.filePath
+          || !isSamePath(postSnapshot.filePath, targetPath)
+          || postSnapshot.kind !== 'pdf'
+        ) {
+          return {
+            ok: false,
+            errorCode: 'STALE_VERSION',
+            resolvedVersion: postVersion,
+            message: 'Active document changed during async PDF locate',
+          }
+        }
+        const postPdfDocVersion = resolvePdfDocVersion(postSnapshot, request.filePath, postVersion)
+        if (
+          !docVersionMatches(postVersion, currentVersion)
+          || (request.expectedVersion !== undefined && !docVersionMatches(postVersion, request.expectedVersion))
+          || postPdfDocVersion !== initialPdfDocVersion
+        ) {
+          return {
+            ok: false,
+            errorCode: 'STALE_VERSION',
+            resolvedVersion: postVersion,
+            message: 'PDF document version changed during async locate',
+          }
+        }
+      }
+
       const located = await locateActive(resolved.target)
-      if (!located) {
+      if (located === 'STALE_VERSION') {
+        return {
+          ok: false,
+          errorCode: 'STALE_VERSION',
+          resolvedVersion: getDocVersion(),
+          message: 'Document version changed during locate',
+        }
+      }
+      if (located !== true) {
         return {
           ok: false,
           errorCode: 'NOT_FOUND',

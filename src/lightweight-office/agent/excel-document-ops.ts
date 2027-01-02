@@ -3,8 +3,8 @@ import type { AgentEditCommand, DocumentOperationResult, ReadDocumentOptions } f
 import { registerCacheEvictionParticipant } from '@/lib/cache-lifecycle'
 import { columnLettersToIndex, indexToColumnLetters } from '../utils/xlsx-coordinates'
 
-const MAX_EXCEL_ROWS = 1_048_576
-const MAX_EXCEL_COLS = 16_384
+export const MAX_EXCEL_ROWS = 1_048_576
+export const MAX_EXCEL_COLS = 16_384
 
 export const EXCEL_SLICE_SAFE_BYTES = 160 * 1024
 export const DEFAULT_EXCEL_MAX_ROWS = 200

@@ -1118,7 +1118,16 @@ export const documentBridge = {
 
     if (state.kind === 'pdf') {
       const detailed = await this.locateDetailed(target)
-      return detailed.ok
+      if (detailed.ok) {
+        return true
+      }
+      if (detailed.code === 'STALE_VERSION') {
+        return 'STALE_VERSION'
+      }
+      if (detailed.code === 'NOT_FOUND') {
+        return 'NOT_FOUND'
+      }
+      return false
     }
 
     if (state.kind === 'text' && state.codeEditor) {
@@ -3212,7 +3221,7 @@ registerReadonlyLocatorBridgeProvider({
     codeEditorLineCount: state.codeEditor ? state.codeEditor.getLineCount() : undefined,
   }),
   getDocVersion: () => getCurrentDocVersion(),
-  locateActive: async (target) => (await documentBridge.locate(target)) === true,
+  locateActive: (target) => documentBridge.locate(target),
 })
 
 async function setCell(command: AgentEditCommand): Promise<unknown> {
