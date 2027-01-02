@@ -5,6 +5,16 @@ import type {
   WordDocumentVersion,
 } from '@/types/document'
 import { escapeHtmlText } from '../utils/html-escape'
+import {
+  buildNormalizedMapping,
+  collectWordTextCandidates,
+  filterWordCandidatesByAnchors,
+  normalizeSearchNeedle,
+  selectWordTextCandidates,
+  type WordTextCandidate,
+} from './word-text-match'
+
+export { buildNormalizedMapping }
 
 export const AGENT_EDIT_META_KEY = 'waeAgentEdit'
 export const WORD_MAX_READ_CHARS = 48_000
@@ -146,99 +156,11 @@ export type WordLocateResolution =
   | { status: 'STALE_VERSION' }
   | { status: 'NOT_FOUND' }
 
-interface TextMatchCandidate {
+interface TextMatchCandidate extends WordTextCandidate {
   from: number
   to: number
-  blockIndex: number
-  charStart: number
-  charEnd: number
-  blockText: string
-  snippet: string
-  matchMode: 'exact' | 'normalized'
   runs: WordRunSpan[]
   obstacles: WordInlineObstacle[]
-  matchedText: string
-}
-
-/** Normalized text along with exact character-index mapping back to raw text. */
-interface NormalizedMapping {
-  normalized: string
-  /** For each index i in `normalized`, original start char offset (inclusive). */
-  rawStarts: number[]
-  /** For each index i in `normalized`, original end char offset (exclusive). */
-  rawEnds: number[]
-}
-
-function normalizeCharForMatch(ch: string): string | null {
-  switch (ch) {
-    case '\u201C': // “
-    case '\u201D': // ”
-    case '\u201E': // „
-    case '\u201F': // ‟
-    case '\u00AB': // «
-    case '\u00BB': // »
-      return '"'
-    case '\u2018': // ‘
-    case '\u2019': // ’
-    case '\u201A': // ‚
-    case '\u201B': // ‛
-      return "'"
-    case '\u2013': // –
-    case '\u2014': // —
-    case '\u2212': // −
-      return '-'
-    case '\u00A0': // NBSP
-    case '\u2002':
-    case '\u2003':
-    case '\u2009':
-    case '\u202F':
-    case '\u3000':
-    case '\t':
-      return ' '
-    case '\u200B': // ZWSP
-    case '\u200C':
-    case '\u200D':
-    case '\uFEFF':
-      return null // strip invisible zero-width formatting characters
-    default:
-      return ch
-  }
-}
-
-export function buildNormalizedMapping(raw: string): NormalizedMapping {
-  let normalized = ''
-  const rawStarts: number[] = []
-  const rawEnds: number[] = []
-  let i = 0
-  while (i < raw.length) {
-    const mapped = normalizeCharForMatch(raw[i])
-    if (mapped === null) {
-      i += 1
-      continue
-    }
-    if (mapped === ' ') {
-      const runStart = i
-      i += 1
-      while (i < raw.length) {
-        const next = normalizeCharForMatch(raw[i])
-        if (next === ' ' || next === null) i += 1
-        else break
-      }
-      normalized += ' '
-      rawStarts.push(runStart)
-      rawEnds.push(i)
-      continue
-    }
-    normalized += mapped
-    rawStarts.push(i)
-    rawEnds.push(i + 1)
-    i += 1
-  }
-  return { normalized, rawStarts, rawEnds }
-}
-
-function normalizeSearchNeedle(raw: string): string {
-  return buildNormalizedMapping(raw).normalized
 }
 
 function isStructuredPmDoc(doc: any): boolean {
@@ -939,27 +861,9 @@ function narrowBlockRangeBySearchText(
 ): { from: number; to: number } {
   const trimmed = searchText?.trim()
   if (trimmed && block.runs.length > 0) {
-    const exactMatches = findMatchesInSegment(
-      block.blockIndex,
-      block.text,
-      block.runs,
-      block.obstacles ?? [],
-      trimmed,
-      'exact',
-    )
-    if (exactMatches.length > 0) {
-      return { from: exactMatches[0]!.from, to: exactMatches[0]!.to }
-    }
-    const normalizedMatches = findMatchesInSegment(
-      block.blockIndex,
-      block.text,
-      block.runs,
-      block.obstacles ?? [],
-      trimmed,
-      'normalized',
-    )
-    if (normalizedMatches.length > 0) {
-      return { from: normalizedMatches[0]!.from, to: normalizedMatches[0]!.to }
+    const { candidates } = collectCandidates([block], trimmed)
+    if (candidates.length > 0) {
+      return { from: candidates[0].from, to: candidates[0].to }
     }
   }
   return { from: block.from, to: block.to }
@@ -1489,154 +1393,92 @@ function charOffsetToPmPos(runs: WordRunSpan[], charOffset: number, isEnd: boole
   return null
 }
 
-function makeSnippet(text: string, start: number, end: number): string {
-  const left = Math.max(0, start - 32)
-  const right = Math.min(text.length, end + 32)
-  const prefix = left > 0 ? '...' : ''
-  const suffix = right < text.length ? '...' : ''
-  return `${prefix}${text.slice(left, right)}${suffix}`
-}
-
-function findMatchesInSegment(
-  blockIndex: number,
-  text: string,
-  runs: WordRunSpan[],
-  obstacles: WordInlineObstacle[],
-  search: string,
-  mode: 'exact' | 'normalized',
-): TextMatchCandidate[] {
-  const results: TextMatchCandidate[] = []
-  if (!text || runs.length === 0) return results
-
-  if (mode === 'exact') {
-    let idx = 0
-    while (idx <= text.length - search.length) {
-      const found = text.indexOf(search, idx)
-      if (found < 0) break
-      const charEnd = found + search.length
-      const from = charOffsetToPmPos(runs, found, false)
-      const to = charOffsetToPmPos(runs, charEnd, true)
-      if (from !== null && to !== null && to >= from) {
-        results.push({
-          from,
-          to,
-          blockIndex,
-          charStart: found,
-          charEnd,
-          blockText: text,
-          snippet: makeSnippet(text, found, charEnd),
-          matchMode: 'exact',
-          runs,
-          obstacles,
-          matchedText: text.slice(found, charEnd),
-        })
-      }
-      idx = found + Math.max(1, search.length)
+function buildCrossBlockSegmentRuns(
+  blocksByIndex: ReadonlyMap<number, WordBlockInfo>,
+  segmentBlockIndexes: readonly number[],
+): { runs: WordRunSpan[]; obstacles: WordInlineObstacle[] } | null {
+  const runs: WordRunSpan[] = []
+  const obstacles: WordInlineObstacle[] = []
+  let combinedLength = 0
+  for (let i = 0; i < segmentBlockIndexes.length; i += 1) {
+    const block = blocksByIndex.get(segmentBlockIndexes[i])
+    if (!block || block.runs.length === 0) {
+      return null
     }
-    return results
-  }
-
-  const normNeedle = normalizeSearchNeedle(search)
-  if (!normNeedle) return results
-  const map = buildNormalizedMapping(text)
-  let idx = 0
-  while (idx <= map.normalized.length - normNeedle.length) {
-    const found = map.normalized.indexOf(normNeedle, idx)
-    if (found < 0) break
-    const rawStart = map.rawStarts[found]
-    const rawEnd = map.rawEnds[found + normNeedle.length - 1]
-    const from = charOffsetToPmPos(runs, rawStart, false)
-    const to = charOffsetToPmPos(runs, rawEnd, true)
-    if (from !== null && to !== null && to >= from) {
-      results.push({
-        from,
-        to,
-        blockIndex,
-        charStart: rawStart,
-        charEnd: rawEnd,
-        blockText: text,
-        snippet: makeSnippet(text, rawStart, rawEnd),
-        matchMode: 'normalized',
-        runs,
-        obstacles,
-        matchedText: text.slice(rawStart, rawEnd),
+    if (i > 0) {
+      combinedLength += 1
+    }
+    const shift = combinedLength
+    for (const run of block.runs) {
+      runs.push({
+        ...run,
+        charStart: run.charStart + shift,
+        charEnd: run.charEnd + shift,
       })
     }
-    idx = found + Math.max(1, normNeedle.length)
+    for (const obstacle of block.obstacles ?? []) {
+      obstacles.push({
+        ...obstacle,
+        charOffset: obstacle.charOffset + shift,
+      })
+    }
+    combinedLength += block.text.length
   }
-  return results
+  return { runs, obstacles }
 }
 
-function findCrossBlockMatches(
-  blocks: WordBlockInfo[],
-  search: string,
-  mode: 'exact' | 'normalized',
-): TextMatchCandidate[] {
-  // Only bridge contiguous non-table leaf blocks so a multi-line replace can
-  // never span across and silently delete an intervening table or empty block.
-  const segments: WordBlockInfo[][] = []
-  let current: WordBlockInfo[] = []
-  for (const b of blocks) {
-    const isLeafWithRuns = b.kind !== 'table' && b.runs.length > 0
-    if (!isLeafWithRuns) {
-      if (current.length >= 2) segments.push(current)
-      current = []
-      continue
-    }
-    const prev = current[current.length - 1]
-    if (prev && b.blockIndex !== prev.blockIndex + 1) {
-      if (current.length >= 2) segments.push(current)
-      current = [b]
-    } else {
-      current.push(b)
-    }
-  }
-  if (current.length >= 2) segments.push(current)
+function projectWordCandidateToPm(
+  candidate: WordTextCandidate,
+  blocksByIndex: ReadonlyMap<number, WordBlockInfo>,
+  crossSegmentCache: Map<string, { runs: WordRunSpan[]; obstacles: WordInlineObstacle[] } | null>,
+): TextMatchCandidate | null {
+  let runs: WordRunSpan[] = []
+  let obstacles: WordInlineObstacle[] = []
 
-  const allMatches: TextMatchCandidate[] = []
-  for (const segment of segments) {
-    const combinedRuns: WordRunSpan[] = []
-    const combinedObstacles: WordInlineObstacle[] = []
-    let combinedText = ''
-    const blockBoundaries: Array<{ blockIndex: number; start: number; end: number }> = []
-    for (let i = 0; i < segment.length; i++) {
-      const b = segment[i]
-      if (i > 0) combinedText += '\n'
-      const shift = combinedText.length
-      for (const run of b.runs) {
-        combinedRuns.push({
-          ...run,
-          charStart: run.charStart + shift,
-          charEnd: run.charEnd + shift,
-        })
-      }
-      for (const obstacle of b.obstacles ?? []) {
-        combinedObstacles.push({
-          ...obstacle,
-          charOffset: obstacle.charOffset + shift,
-        })
-      }
-      combinedText += b.text
-      blockBoundaries.push({ blockIndex: b.blockIndex, start: shift, end: combinedText.length })
+  if (candidate.source === 'crossBlock' && candidate.segmentBlockIndexes) {
+    const cacheKey = candidate.segmentBlockIndexes.join(',')
+    let segmentData = crossSegmentCache.get(cacheKey)
+    if (segmentData === undefined) {
+      segmentData = buildCrossBlockSegmentRuns(blocksByIndex, candidate.segmentBlockIndexes)
+      crossSegmentCache.set(cacheKey, segmentData)
     }
-
-    const rawMatches = findMatchesInSegment(
-      segment[0].blockIndex,
-      combinedText,
-      combinedRuns,
-      combinedObstacles,
-      search,
-      mode,
+    if (!segmentData) {
+      return null
+    }
+    runs = segmentData.runs
+    obstacles = segmentData.obstacles
+  } else if (candidate.source === 'cell') {
+    const block = blocksByIndex.get(candidate.blockIndex)
+    const cell = block?.cells?.find(
+      (c) => c.row === candidate.cellRow && c.col === candidate.cellCol,
     )
-    for (const m of rawMatches) {
-      const owner = blockBoundaries.find((bb) => m.charStart >= bb.start && m.charStart <= bb.end)
-      allMatches.push({
-        ...m,
-        blockIndex: owner?.blockIndex ?? m.blockIndex,
-      })
+    if (!cell || cell.runs.length === 0) {
+      return null
     }
+    runs = cell.runs
+    obstacles = cell.obstacles ?? []
+  } else {
+    const block = blocksByIndex.get(candidate.blockIndex)
+    if (!block || block.runs.length === 0) {
+      return null
+    }
+    runs = block.runs
+    obstacles = block.obstacles ?? []
   }
-  return allMatches
+
+  const from = charOffsetToPmPos(runs, candidate.charStart, false)
+  const to = charOffsetToPmPos(runs, candidate.charEnd, true)
+  if (from === null || to === null || to < from) {
+    return null
+  }
+
+  return {
+    ...candidate,
+    from,
+    to,
+    runs,
+    obstacles,
+  }
 }
 
 function collectCandidates(
@@ -1644,45 +1486,48 @@ function collectCandidates(
   search: string,
   blockIndexFilter?: number,
 ): { candidates: TextMatchCandidate[]; matchMode: 'exact' | 'normalized' } {
-  const targetBlocks = typeof blockIndexFilter === 'number'
-    ? blocks.filter((b) => b.blockIndex === blockIndexFilter)
-    : blocks
-
-  const searchInMode = (mode: 'exact' | 'normalized'): TextMatchCandidate[] => {
-    const out: TextMatchCandidate[] = []
-    for (const block of targetBlocks) {
-      if (block.kind === 'table' && block.cells) {
-        for (const cell of block.cells) {
-          out.push(
-            ...findMatchesInSegment(block.blockIndex, cell.text, cell.runs, cell.obstacles ?? [], search, mode),
-          )
-        }
-      } else {
-        out.push(
-          ...findMatchesInSegment(block.blockIndex, block.text, block.runs, block.obstacles ?? [], search, mode),
-        )
-      }
-    }
-    if (search.includes('\n') && targetBlocks.length >= 2) {
-      out.push(...findCrossBlockMatches(targetBlocks, search, mode))
-    }
-    if (out.length <= 1) return out
-    const seen = new Set<string>()
-    const deduped: TextMatchCandidate[] = []
-    for (const candidate of out) {
-      const key = `${candidate.from}:${candidate.to}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      deduped.push(candidate)
-    }
-    deduped.sort((a, b) => a.from - b.from || a.to - b.to)
-    return deduped
+  const { candidates: textCandidates, matchMode } = collectWordTextCandidates(
+    blocks,
+    search,
+    blockIndexFilter,
+  )
+  if (textCandidates.length === 0) {
+    return { candidates: [], matchMode }
   }
 
-  const exact = searchInMode('exact')
-  if (exact.length > 0) return { candidates: exact, matchMode: 'exact' }
-  const normalized = searchInMode('normalized')
-  return { candidates: normalized, matchMode: 'normalized' }
+  const blocksByIndex = new Map<number, WordBlockInfo>()
+  for (const block of blocks) {
+    blocksByIndex.set(block.blockIndex, block)
+  }
+  const crossSegmentCache = new Map<
+    string,
+    { runs: WordRunSpan[]; obstacles: WordInlineObstacle[] } | null
+  >()
+
+  const projected: TextMatchCandidate[] = []
+  for (const candidate of textCandidates) {
+    const pmCandidate = projectWordCandidateToPm(candidate, blocksByIndex, crossSegmentCache)
+    if (pmCandidate) {
+      projected.push(pmCandidate)
+    }
+  }
+
+  if (projected.length <= 1) {
+    return { candidates: projected, matchMode }
+  }
+
+  const seen = new Set<string>()
+  const deduped: TextMatchCandidate[] = []
+  for (const candidate of projected) {
+    const key = `${candidate.from}:${candidate.to}`
+    if (seen.has(key)) {
+      continue
+    }
+    seen.add(key)
+    deduped.push(candidate)
+  }
+  deduped.sort((a, b) => a.from - b.from || a.to - b.to)
+  return { candidates: deduped, matchMode }
 }
 
 function scoreSimilarity(needle: string, haystack: string): number {
@@ -1728,20 +1573,7 @@ function filterByAnchors(
   before?: string,
   after?: string,
 ): TextMatchCandidate[] {
-  if (!before && !after) return candidates
-  const normBefore = before ? normalizeSearchNeedle(before) : ''
-  const normAfter = after ? normalizeSearchNeedle(after) : ''
-  return candidates.filter((c) => {
-    if (before) {
-      const left = c.blockText.slice(Math.max(0, c.charStart - before.length - 48), c.charStart)
-      if (!left.includes(before) && !normalizeSearchNeedle(left).includes(normBefore)) return false
-    }
-    if (after) {
-      const right = c.blockText.slice(c.charEnd, Math.min(c.blockText.length, c.charEnd + after.length + 48))
-      if (!right.includes(after) && !normalizeSearchNeedle(right).includes(normAfter)) return false
-    }
-    return true
-  })
+  return filterWordCandidatesByAnchors(candidates, before, after)
 }
 
 function findOverlappingInlineObstacles(
@@ -1937,49 +1769,41 @@ export function replaceWordTextEnhanced(
   const { candidates: rawCandidates, matchMode } = collectCandidates(blocks, search, blockFilter)
   const anchored = filterByAnchors(rawCandidates, command.before, command.after)
 
-  if (anchored.length === 0) {
-    const nearestMatches = findNearestBlocks(blocks, search, 3)
-    return {
-      success: false,
-      changed: false,
-      replaced: 0,
-      error: 'MATCH_NOT_FOUND',
-      nearestMatches,
+  const selection = selectWordTextCandidates(anchored, {
+    all,
+    occurrence: command.occurrence,
+  })
+  if (!selection.ok) {
+    if (selection.error === 'MATCH_NOT_FOUND') {
+      const nearestMatches = findNearestBlocks(blocks, search, 3)
+      return {
+        success: false,
+        changed: false,
+        replaced: 0,
+        error: 'MATCH_NOT_FOUND',
+        nearestMatches,
+      }
     }
-  }
-
-  let selected: TextMatchCandidate[]
-  if (all) {
-    selected = anchored
-  } else if (typeof command.occurrence === 'number' && Number.isFinite(command.occurrence)) {
-    const occ = Math.floor(command.occurrence)
-    if (occ < 1 || occ > anchored.length) {
+    if (selection.error === 'OCCURRENCE_OUT_OF_RANGE') {
       return {
         success: false,
         changed: false,
         replaced: 0,
         error: 'OCCURRENCE_OUT_OF_RANGE',
-        matchCount: anchored.length,
-        requestedOccurrence: occ,
+        matchCount: selection.matchCount,
+        requestedOccurrence: selection.requestedOccurrence,
       }
     }
-    selected = [anchored[occ - 1]]
-  } else if (anchored.length > 1) {
     return {
       success: false,
       changed: false,
       replaced: 0,
       error: 'AMBIGUOUS_MATCH',
-      matchCount: anchored.length,
-      candidates: anchored.slice(0, 8).map((c, idx) => ({
-        occurrence: idx + 1,
-        blockIndex: c.blockIndex,
-        snippet: c.snippet,
-      })),
+      matchCount: selection.matchCount,
+      candidates: selection.candidates,
     }
-  } else {
-    selected = [anchored[0]]
   }
+  const selected = selection.selected
 
   // Validate all selected matches against inline obstacles before mutating the transaction.
   const plannedReplacements: PlannedReplacement[] = []

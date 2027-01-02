@@ -314,40 +314,42 @@ function previewWordCommand(
   const editor = snapshot.superdoc?.activeEditor as any
   const doc = editor?.state?.doc
   const currentState = virtualWord?.value ?? createVirtualWordBlocks(editor)
-  const step = stepVirtualWordBatch(editor, currentState, command)
+  const step = stepVirtualWordBatch(editor, currentState, command, { strictReplaceMatch: true })
   if (!step.ok) {
     return { ...base, canApply: false, locationLabel: '', summary: step.error, hunks: [], error: step.error }
   }
 
   const blocks = currentState.blocks
-  const fallbackText = currentState.fallbackText
 
   if (command.action === 'replaceText') {
     const search = command.search ?? ''
-    const replace = command.replace ?? ''
-    const blockFilter = typeof command.blockIndex === 'number' && Number.isFinite(command.blockIndex)
-      ? Math.floor(command.blockIndex)
-      : undefined
-    const matchingBlocks = blocks.filter((b) => {
-      if (blockFilter !== undefined && b.blockIndex !== blockFilter) return false
-      return b.text.includes(search)
-    })
-    if (matchingBlocks.length > 0) {
-      const selected = command.all ? matchingBlocks : [matchingBlocks[Math.max(0, (command.occurrence ?? 1) - 1)] ?? matchingBlocks[0]!]
-      const hunks: DocumentDiffHunk[] = selected.slice(0, MAX_BATCH_HUNKS).map((block) => {
-        const idx = block.text.indexOf(search)
-        const afterText = command.all
-          ? block.text.split(search).join(replace)
-          : block.text.replace(search, () => replace)
-        const offset = typeof block.contentFrom === 'number'
-          ? (idx >= 0 ? block.contentFrom + idx : block.contentFrom)
+    const replaceResult = step.replaceResult
+    if (!replaceResult || replaceResult.hunks.length === 0) {
+      return {
+        ...base,
+        canApply: false,
+        locationLabel: '',
+        summary: 'MATCH_NOT_FOUND',
+        hunks: [],
+        error: 'MATCH_NOT_FOUND',
+      }
+    }
+
+    const hunks: DocumentDiffHunk[] = replaceResult.hunks
+      .slice(0, MAX_BATCH_HUNKS)
+      .map((item) => {
+        const block = item.block
+        const offset = block && typeof block.contentFrom === 'number'
+          ? block.contentFrom + item.charStart
           : undefined
         const target: DocumentLocateTarget = {
           filePath: snapshot.filePath ?? undefined,
           engine: 'superdoc',
-          blockIndex: block.blockIndex,
-          docVersion: { filePath: snapshot.filePath ?? undefined, revision: snapshot.revision },
-          ...(block.contextHash
+          blockIndex: block ? block.blockIndex : command.blockIndex,
+          ...(block
+            ? { docVersion: { filePath: snapshot.filePath ?? undefined, revision: snapshot.revision } }
+            : {}),
+          ...(block?.contextHash
             ? {
                 stableRef: {
                   headingPath: block.headingPath ? [...block.headingPath] : undefined,
@@ -359,42 +361,30 @@ function previewWordCommand(
           ...(offset !== undefined ? { position: { offset } } : {}),
           searchText: search,
         }
+        let label: string | undefined
+        if (block) {
+          label = `Block #${block.blockIndex}`
+        } else if (command.blockIndex !== undefined) {
+          label = `Block #${command.blockIndex}`
+        }
         return {
-          label: `Block #${block.blockIndex}`,
-          before: clipSnippet(block.text),
-          after: clipSnippet(afterText),
+          label,
+          before: clipSnippet(item.before),
+          after: clipSnippet(item.after),
           target,
         }
       })
-      if (virtualWord) {
-        virtualWord.value = step.nextState
-      }
-      return {
-        ...base,
-        canApply: true,
-        locationLabel: hunks[0]?.label ?? 'Document',
-        summary: `Replace "${clipSnippet(search, 30)}"`,
-        hunks,
-        target: hunks[0]?.target,
-      }
-    }
-    const target: DocumentLocateTarget = {
-      filePath: snapshot.filePath ?? undefined,
-      engine: 'superdoc',
-      blockIndex: command.blockIndex,
-      searchText: search,
-    }
-    const canApply = fallbackText.includes(search) || blocks.length === 0
-    if (canApply && virtualWord) {
+
+    if (virtualWord) {
       virtualWord.value = step.nextState
     }
     return {
       ...base,
-      canApply,
-      locationLabel: command.blockIndex ? `Block #${command.blockIndex}` : 'Document',
+      canApply: true,
+      locationLabel: hunks[0]?.label ?? 'Document',
       summary: `Replace "${clipSnippet(search, 30)}"`,
-      hunks: [{ label: command.blockIndex ? `Block #${command.blockIndex}` : undefined, before: clipSnippet(search), after: clipSnippet(replace), target }],
-      target,
+      hunks,
+      target: hunks[0]?.target,
     }
   }
 

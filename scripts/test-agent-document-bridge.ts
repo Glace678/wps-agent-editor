@@ -9490,6 +9490,466 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyWordSharedTextMatchPreviewAndBatchParity(): Promise<void> {
+  type MockBlockSpec =
+    | { kind: 'paragraph'; text: string }
+    | { kind: 'table'; rows: string[][] }
+
+  interface PmSpanRef {
+    start: number
+    end: number
+    getText: () => string
+    setText: (next: string) => void
+  }
+
+  function createLiveWordHarness(initialSpecs: MockBlockSpec[]) {
+    const specs: MockBlockSpec[] = initialSpecs.map((spec) =>
+      spec.kind === 'paragraph'
+        ? { kind: 'paragraph', text: spec.text }
+        : { kind: 'table', rows: spec.rows.map((r) => [...r]) },
+    )
+
+    const buildDoc = () => {
+      const spans: PmSpanRef[] = []
+      const topNodes: Array<{
+        type: { name: string }
+        attrs: Record<string, unknown>
+        isTextblock?: boolean
+        nodeSize: number
+        childCount: number
+        forEach: (fn: (child: unknown, offset: number, idx: number) => void) => void
+      }> = []
+
+      let cursor = 0
+      for (const spec of specs) {
+        if (spec.kind === 'paragraph') {
+          const text = spec.text
+          const contentFrom = cursor + 1
+          const contentTo = contentFrom + text.length
+          spans.push({
+            start: contentFrom,
+            end: contentTo,
+            getText: () => spec.text,
+            setText: (next: string) => {
+              spec.text = next
+            },
+          })
+          const nodeSize = text.length + 2
+          topNodes.push({
+            type: { name: 'paragraph' },
+            attrs: {},
+            isTextblock: true,
+            nodeSize,
+            childCount: text.length > 0 ? 1 : 0,
+            forEach(fn) {
+              if (text.length > 0) {
+                fn({ isText: true, text, marks: [], nodeSize: text.length }, 0, 0)
+              }
+            },
+          })
+          cursor += nodeSize
+        } else {
+          const tableStart = cursor
+          let rowCursor = tableStart + 1
+          const rowNodes: Array<{
+            type: { name: string }
+            attrs: Record<string, unknown>
+            nodeSize: number
+            childCount: number
+            forEach: (fn: (child: unknown, offset: number, idx: number) => void) => void
+          }> = []
+
+          for (let r = 0; r < spec.rows.length; r += 1) {
+            const row = spec.rows[r]
+            let cellCursor = rowCursor + 1
+            const cellNodes: Array<{
+              type: { name: string }
+              attrs: Record<string, unknown>
+              nodeSize: number
+              childCount: number
+              forEach: (fn: (child: unknown, offset: number, idx: number) => void) => void
+            }> = []
+
+            for (let c = 0; c < row.length; c += 1) {
+              const cellText = row[c]
+              const paraPos = cellCursor + 1
+              const contentFrom = paraPos + 1
+              const contentTo = contentFrom + cellText.length
+              const rowIdx = r
+              const colIdx = c
+              spans.push({
+                start: contentFrom,
+                end: contentTo,
+                getText: () => spec.rows[rowIdx][colIdx],
+                setText: (next: string) => {
+                  spec.rows[rowIdx][colIdx] = next
+                },
+              })
+              const paraSize = cellText.length + 2
+              const paraNode = {
+                type: { name: 'paragraph' },
+                attrs: {},
+                isTextblock: true,
+                nodeSize: paraSize,
+                childCount: cellText.length > 0 ? 1 : 0,
+                forEach(fn: (child: unknown, offset: number, idx: number) => void) {
+                  if (cellText.length > 0) {
+                    fn({ isText: true, text: cellText, marks: [], nodeSize: cellText.length }, 0, 0)
+                  }
+                },
+              }
+              const cellSize = paraSize + 2
+              cellNodes.push({
+                type: { name: 'tableCell' },
+                attrs: {},
+                nodeSize: cellSize,
+                childCount: 1,
+                forEach(fn) {
+                  fn(paraNode, 0, 0)
+                },
+              })
+              cellCursor += cellSize
+            }
+
+            const rowSize = cellNodes.reduce((sum, n) => sum + n.nodeSize, 0) + 2
+            rowNodes.push({
+              type: { name: 'tableRow' },
+              attrs: {},
+              nodeSize: rowSize,
+              childCount: cellNodes.length,
+              forEach(fn) {
+                let offset = 0
+                for (let idx = 0; idx < cellNodes.length; idx += 1) {
+                  fn(cellNodes[idx], offset, idx)
+                  offset += cellNodes[idx].nodeSize
+                }
+              },
+            })
+            rowCursor += rowSize
+          }
+
+          const tableSize = rowNodes.reduce((sum, n) => sum + n.nodeSize, 0) + 2
+          topNodes.push({
+            type: { name: 'table' },
+            attrs: {},
+            nodeSize: tableSize,
+            childCount: rowNodes.length,
+            forEach(fn) {
+              let offset = 0
+              for (let idx = 0; idx < rowNodes.length; idx += 1) {
+                fn(rowNodes[idx], offset, idx)
+                offset += rowNodes[idx].nodeSize
+              }
+            },
+          })
+          cursor += tableSize
+        }
+      }
+
+      const textContent = specs
+        .map((spec) =>
+          spec.kind === 'paragraph'
+            ? spec.text
+            : spec.rows.map((r) => r.join(' | ')).join('\n'),
+        )
+        .join('\n')
+
+      return {
+        spans,
+        doc: {
+          childCount: topNodes.length,
+          content: { size: cursor },
+          textContent,
+          forEach(fn: (child: unknown, offset: number, idx: number) => void) {
+            let offset = 0
+            for (let i = 0; i < topNodes.length; i += 1) {
+              fn(topNodes[i], offset, i)
+              offset += topNodes[i].nodeSize
+            }
+          },
+        },
+      }
+    }
+
+    const editor = {
+      state: {
+        get doc() {
+          return buildDoc().doc
+        },
+        selection: { from: 1, to: 1 },
+        get tr() {
+          const ops: Array<{ text: string; from: number; to: number }> = []
+          const snapshotSpans = buildDoc().spans
+          return {
+            ops,
+            snapshotSpans,
+            setMeta() {
+              return this
+            },
+            insertText(text: string, from: number, to: number) {
+              ops.push({ text, from, to })
+              return this
+            },
+          }
+        },
+      },
+      view: {
+        dispatch(tr: { ops: Array<{ text: string; from: number; to: number }>; snapshotSpans: PmSpanRef[] }) {
+          for (const op of tr.ops) {
+            const target = tr.snapshotSpans.find((s) => op.from >= s.start && op.to <= s.end)
+            if (target) {
+              const localStart = op.from - target.start
+              const localEnd = op.to - target.start
+              const cur = target.getText()
+              target.setText(`${cur.slice(0, localStart)}${op.text}${cur.slice(localEnd)}`)
+            }
+          }
+        },
+      },
+    }
+
+    return {
+      editor,
+      getParagraphs: () =>
+        specs
+          .filter((s): s is { kind: 'paragraph'; text: string } => s.kind === 'paragraph')
+          .map((s) => s.text),
+      getTableRows: (tableSpecIndex: number) => {
+        const spec = specs[tableSpecIndex]
+        if (spec?.kind !== 'table') {
+          return []
+        }
+        return spec.rows.map((r) => [...r])
+      },
+    }
+  }
+
+  // 1. Same-block multi-match without disambiguation -> AMBIGUOUS_MATCH in both preview and execute.
+  {
+    const h = createLiveWordHarness([{ kind: 'paragraph', text: 'alpha foo beta foo gamma' }])
+    documentBridge.setWord({ activeEditor: h.editor } as never, '/virtual/word-match-ambiguous.docx')
+    const preview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'foo',
+      replace: 'BAR',
+    })
+    assert.equal(preview.canApply, false)
+    assert.equal(preview.error, 'AMBIGUOUS_MATCH')
+    const exec = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'foo',
+      replace: 'BAR',
+    }) as { success: boolean; error?: string }
+    assert.equal(exec.success, false)
+    assert.equal(exec.error, 'AMBIGUOUS_MATCH')
+    assert.deepEqual(h.getParagraphs(), ['alpha foo beta foo gamma'])
+    documentBridge.clear()
+  }
+
+  // 2. Same-block occurrence: 2 -> preview hunk & offset point to 2nd occurrence and match execute.
+  {
+    const text = 'alpha foo beta foo gamma'
+    const h = createLiveWordHarness([{ kind: 'paragraph', text }])
+    documentBridge.setWord({ activeEditor: h.editor } as never, '/virtual/word-match-occ2.docx')
+    const preview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'foo',
+      replace: 'BAR',
+      occurrence: 2,
+    })
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.hunks.length, 1)
+    assert.equal(preview.hunks[0].before, 'alpha foo beta foo gamma')
+    assert.equal(preview.hunks[0].after, 'alpha foo beta BAR gamma')
+    const secondCharIndex = text.indexOf('foo', text.indexOf('foo') + 1)
+    // Block #1 starts at nodePos 0, contentFrom = 1.
+    assert.equal(preview.target?.position?.offset, 1 + secondCharIndex)
+
+    const exec = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'foo',
+      replace: 'BAR',
+      occurrence: 2,
+    }) as { success: boolean; offset?: number }
+    assert.equal(exec.success, true)
+    assert.equal(exec.offset, preview.target?.position?.offset)
+    assert.deepEqual(h.getParagraphs(), ['alpha foo beta BAR gamma'])
+    documentBridge.clear()
+  }
+
+  // 3. Anchor before / after (including normalized punctuation/whitespace) hit and miss.
+  {
+    const text = 'Note \u201Calpha\u201D\u00A0foo beta\u2014foo gamma'
+    const h = createLiveWordHarness([{ kind: 'paragraph', text }])
+    documentBridge.setWord({ activeEditor: h.editor } as never, '/virtual/word-match-anchor.docx')
+
+    const missPreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'foo',
+      replace: 'BAR',
+      before: 'nonexistent',
+    })
+    assert.equal(missPreview.canApply, false)
+    assert.equal(missPreview.error, 'MATCH_NOT_FOUND')
+
+    const hitPreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'foo',
+      replace: 'BAR',
+      before: 'beta-',
+      after: 'gamma',
+    })
+    assert.equal(hitPreview.canApply, true)
+    assert.equal(hitPreview.hunks[0].after, 'Note \u201Calpha\u201D\u00A0foo beta\u2014BAR gamma')
+
+    const exec = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'foo',
+      replace: 'BAR',
+      before: 'beta-',
+      after: 'gamma',
+    }) as { success: boolean }
+    assert.equal(exec.success, true)
+    assert.deepEqual(h.getParagraphs(), ['Note \u201Calpha\u201D\u00A0foo beta\u2014BAR gamma'])
+    documentBridge.clear()
+  }
+
+  // 4. Out-of-range occurrence: 99 and occurrence: 0 -> OCCURRENCE_OUT_OF_RANGE.
+  {
+    const h = createLiveWordHarness([{ kind: 'paragraph', text: 'alpha foo beta foo gamma' }])
+    documentBridge.setWord({ activeEditor: h.editor } as never, '/virtual/word-match-oor.docx')
+
+    const prev99 = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'foo',
+      replace: 'BAR',
+      occurrence: 99,
+    })
+    assert.equal(prev99.canApply, false)
+    assert.equal(prev99.error, 'OCCURRENCE_OUT_OF_RANGE')
+
+    const prev0 = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'foo',
+      replace: 'BAR',
+      occurrence: 0,
+    })
+    assert.equal(prev0.canApply, false)
+    assert.equal(prev0.error, 'OCCURRENCE_OUT_OF_RANGE')
+
+    const exec99 = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'foo',
+      replace: 'BAR',
+      occurrence: 99,
+    }) as { success: boolean; error?: string }
+    assert.equal(exec99.success, false)
+    assert.equal(exec99.error, 'OCCURRENCE_OUT_OF_RANGE')
+    documentBridge.clear()
+  }
+
+  // 5. Multi-step chained batchEdits (step 1 replaces 2nd foo -> BAR, step 2 searches "beta BAR").
+  {
+    const h = createLiveWordHarness([{ kind: 'paragraph', text: 'alpha foo beta foo gamma' }])
+    documentBridge.setWord({ activeEditor: h.editor } as never, '/virtual/word-match-chain.docx')
+
+    const batchCmd = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'foo', replace: 'BAR', occurrence: 2 } },
+        { tool: 'replace_text', args: { search: 'beta BAR', replace: 'beta DONE' } },
+      ],
+    }
+
+    const preview = await documentBridge.preview(batchCmd)
+    assert.equal(preview.canApply, true)
+    assert.equal(preview.hunks.length, 2)
+    assert.equal(preview.hunks[0].after, 'alpha foo beta BAR gamma')
+    assert.equal(preview.hunks[1].before, 'alpha foo beta BAR gamma')
+    assert.equal(preview.hunks[1].after, 'alpha foo beta DONE gamma')
+
+    const exec = await documentBridge.execute(batchCmd) as { success: boolean; appliedCount?: number }
+    assert.equal(exec.success, true)
+    assert.equal(exec.appliedCount, 2)
+    assert.deepEqual(h.getParagraphs(), ['alpha foo beta DONE gamma'])
+    documentBridge.clear()
+  }
+
+  // 6. blockIndex filter miss must NOT fall back to fallbackText.includes(search).
+  {
+    const h = createLiveWordHarness([
+      { kind: 'paragraph', text: 'First block without keyword' },
+      { kind: 'paragraph', text: 'Second block has target' },
+    ])
+    documentBridge.setWord({ activeEditor: h.editor } as never, '/virtual/word-match-block-filter.docx')
+
+    const preview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'target',
+      replace: 'REPLACED',
+      blockIndex: 1,
+    })
+    assert.equal(preview.canApply, false)
+    assert.equal(preview.error, 'MATCH_NOT_FOUND')
+
+    const exec = await documentBridge.execute({
+      action: 'replaceText',
+      search: 'target',
+      replace: 'REPLACED',
+      blockIndex: 1,
+    }) as { success: boolean; error?: string }
+    assert.equal(exec.success, false)
+    assert.equal(exec.error, 'MATCH_NOT_FOUND')
+    documentBridge.clear()
+  }
+
+  // 7. Table cell matching & multi-match disambiguation parity in preview, virtual batch, and execute.
+  {
+    const h = createLiveWordHarness([
+      { kind: 'paragraph', text: 'Summary table' },
+      {
+        kind: 'table',
+        rows: [
+          ['Item', 'Status'],
+          ['RowA foo', 'RowB foo'],
+        ],
+      },
+    ])
+    documentBridge.setWord({ activeEditor: h.editor } as never, '/virtual/word-match-table.docx')
+
+    const ambigPreview = await documentBridge.preview({
+      action: 'replaceText',
+      search: 'foo',
+      replace: 'OK',
+    })
+    assert.equal(ambigPreview.canApply, false)
+    assert.equal(ambigPreview.error, 'AMBIGUOUS_MATCH')
+
+    const tableBatch = {
+      action: 'batchEdits' as const,
+      edits: [
+        { tool: 'replace_text', args: { search: 'foo', replace: 'OK', occurrence: 2 } },
+        { tool: 'replace_text', args: { search: 'RowB OK', replace: 'RowB VERIFIED' } },
+      ],
+    }
+
+    const batchPreview = await documentBridge.preview(tableBatch)
+    assert.equal(batchPreview.canApply, true)
+    assert.equal(batchPreview.hunks.length, 2)
+    assert.equal(batchPreview.hunks[0].after, 'Item | Status\nRowA foo | RowB OK')
+    assert.equal(batchPreview.hunks[1].after, 'Item | Status\nRowA foo | RowB VERIFIED')
+
+    const batchExec = await documentBridge.execute(tableBatch) as { success: boolean; appliedCount?: number }
+    assert.equal(batchExec.success, true)
+    assert.equal(batchExec.appliedCount, 2)
+    assert.deepEqual(h.getTableRows(1), [
+      ['Item', 'Status'],
+      ['RowA foo', 'RowB VERIFIED'],
+    ])
+    documentBridge.clear()
+  }
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9986,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyWordSharedTextMatchPreviewAndBatchParity()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 
