@@ -389,6 +389,7 @@ async function main(): Promise<void> {
   assert.match(sidebarSource, /isImeComposing\(event\)/)
   assert.match(sidebarSource, /flushCommentDraft/)
   assert.match(sidebarSource, /hasPendingCommentDraft/)
+  assert.match(sidebarSource, /historyRevision/)
   assert.match(sidebarSource, /onBlur=/)
   assert.match(sidebarSource, /onPointerDown=/)
 
@@ -403,6 +404,40 @@ async function main(): Promise<void> {
   assert.match(viewerSource, /annotationSidebarRef/)
   assert.match(viewerSource, /hasPendingCommentDraft/)
   assert.match(viewerSource, /flushCommentDraft/)
+  assert.match(viewerSource, /historyRevision=\{historyRevision\}/)
+  assert.match(
+    viewerSource,
+    /const undoEdit = useCallback\(\(\) => \{[\s\S]*?blurActiveTextEditor\(\)\s+flushCommentDraft\(\)\s+flushBodyDrafts\(\)[\s\S]*?setHistoryRevision/,
+    'undoEdit must flush comment draft before client.undo() and bump historyRevision',
+  )
+  assert.match(
+    viewerSource,
+    /const redoEdit = useCallback\(\(\) => \{[\s\S]*?const flushedComment = flushCommentDraft\(\)\s+flushBodyDrafts\(\)\s+if \(flushedComment\) return[\s\S]*?setHistoryRevision/,
+    'redoEdit must flush comment draft before client.redo(), return early if flushed, and bump historyRevision',
+  )
+  assert.match(
+    viewerSource,
+    /if \(editMode\) return[\s\S]*?blurActiveTextEditor\(\)\s+flushCommentDraft\(\)\s+flushBodyDrafts\(\)/,
+    'exiting edit mode must flush comment draft',
+  )
+  for (const handlerName of [
+    'rotatePagesPersistent',
+    'handleInsertBlankPage',
+    'handleDeletePages',
+    'handleReorderPages',
+    'handleMergePdfFile',
+  ]) {
+    assert.match(
+      viewerSource,
+      new RegExp(`const ${handlerName} = useCallback\\([\\s\\S]*?blurActiveTextEditor\\(\\)\\s+flushCommentDraft\\(\\)\\s+flushBodyDrafts\\(\\)`),
+      `${handlerName} must flush comment draft before mutating page structure`,
+    )
+  }
+  assert.match(
+    viewerSource,
+    /onSetTool=\{\(tool\) => \{[\s\S]*?blurActiveTextEditor\(\)\s+flushCommentDraft\(\)\s+flushBodyDrafts\(\)/,
+    'onSetTool must flush comment draft before switching tools',
+  )
 
   const pdfSaveSource = fs.readFileSync(
     path.join(REPO_ROOT, 'src/lightweight-office/editors/use-pdf-save.ts'),
@@ -491,6 +526,7 @@ async function runSidebarUnitTests(): Promise<void> {
       annotations: PdfNoteAnnotationRecord[]
       selectedId: string | null
       canAnnotate?: boolean
+      historyRevision?: number
     }) => {
       await React.act(async () => {
         root.render(
@@ -499,6 +535,7 @@ async function runSidebarUnitTests(): Promise<void> {
             annotations: props.annotations,
             selectedId: props.selectedId,
             canAnnotate: props.canAnnotate ?? true,
+            historyRevision: props.historyRevision,
             onSelect: () => undefined,
             onGoToPage: () => undefined,
             onUpdate: (id, patch, pageIndex) => {
@@ -562,16 +599,20 @@ async function runSidebarUnitTests(): Promise<void> {
     assert.equal(updates.length, 1)
     assert.deepEqual(updates[0], { id: 'note-a', contents: 'Committed on switch', pageIndex: 0 })
 
-    // 7c. Imperative flushCommentDraft commits immediately (Ctrl+S / saveDocument path)
+    // 7c. Imperative flushCommentDraft commits immediately (Ctrl+S / saveDocument / undo path) and returns boolean
     updates.length = 0
     const textareaB = container.querySelector('[data-testid="pdf-annotation-comment-input"]') as HTMLTextAreaElement
+    assert.equal(sidebarRef.current?.flushCommentDraft(), false, 'flushCommentDraft should return false when unchanged')
     await React.act(async () => {
       setNativeTextareaValue(textareaB, 'Flushed before save')
     })
     assert.equal(sidebarRef.current?.hasPendingCommentDraft(), true)
+    let flushResult: boolean | undefined
     await React.act(async () => {
-      sidebarRef.current?.flushCommentDraft()
+      flushResult = sidebarRef.current?.flushCommentDraft()
     })
+    assert.equal(flushResult, true, 'flushCommentDraft should return true when committing a pending draft')
+    assert.equal(sidebarRef.current?.flushCommentDraft(), false, 'second flushCommentDraft should return false due to dedupe')
     assert.equal(updates.length, 1)
     assert.deepEqual(updates[0], { id: 'note-b', contents: 'Flushed before save', pageIndex: 1 })
     assert.equal(sidebarRef.current?.hasPendingCommentDraft(), false)
@@ -601,17 +642,58 @@ async function runSidebarUnitTests(): Promise<void> {
     updates.length = 0
     await renderSidebar({ annotations: [noteA], selectedId: noteA.id, canAnnotate: false })
     const textareaRo = container.querySelector('[data-testid="pdf-annotation-comment-input"]') as HTMLTextAreaElement
+    let readOnlyFlushResult: boolean | undefined
     await React.act(async () => {
       setNativeTextareaValue(textareaRo, 'Attempted readonly edit')
-      sidebarRef.current?.flushCommentDraft()
+      readOnlyFlushResult = sidebarRef.current?.flushCommentDraft()
       textareaRo.blur()
     })
+    assert.equal(readOnlyFlushResult, false, 'read-only flushCommentDraft must return false')
     assert.equal(sidebarRef.current?.hasPendingCommentDraft(), false)
     assert.equal(updates.length, 0, 'read-only sidebar must never dispatch onUpdate')
 
-    // 7f. Unmount flushes pending draft
+    // 7f. historyRevision bump resets draft & lastCommittedRef even when React 18 batches updateMarkup + undo
     updates.length = 0
-    await renderSidebar({ annotations: [noteA], selectedId: noteA.id, canAnnotate: true })
+    await renderSidebar({ annotations: [noteA], selectedId: noteA.id, canAnnotate: true, historyRevision: 0 })
+    const textareaHist = container.querySelector('[data-testid="pdf-annotation-comment-input"]') as HTMLTextAreaElement
+    await React.act(async () => {
+      textareaHist.focus()
+      setNativeTextareaValue(textareaHist, 'Draft flushed right before undo')
+    })
+    // Non-content metadata update (e.g. color change) without historyRevision change must preserve uncommitted draft
+    await renderSidebar({
+      annotations: [{ ...noteA, color: '#8ce99a' }],
+      selectedId: noteA.id,
+      canAnnotate: true,
+      historyRevision: 0,
+    })
+    assert.equal(textareaHist.value, 'Draft flushed right before undo', 'color update must preserve uncommitted draft')
+    let flushedBeforeUndo: boolean | undefined
+    await React.act(async () => {
+      flushedBeforeUndo = sidebarRef.current?.flushCommentDraft()
+    })
+    assert.equal(flushedBeforeUndo, true)
+    assert.equal(updates.length, 1)
+    assert.deepEqual(updates[0], { id: 'note-a', contents: 'Draft flushed right before undo', pageIndex: 0 })
+    // Simulate React 18 batching updateMarkup + undo so selectedRecord.contents remains 'Initial A' while historyRevision increments
+    updates.length = 0
+    await renderSidebar({
+      annotations: [{ ...noteA, color: '#8ce99a', contents: 'Initial A' }],
+      selectedId: noteA.id,
+      canAnnotate: true,
+      historyRevision: 1,
+    })
+    assert.equal(textareaHist.value, 'Initial A', 'historyRevision bump must reset textarea to reverted record contents')
+    assert.equal(sidebarRef.current?.hasPendingCommentDraft(), false)
+    assert.equal(sidebarRef.current?.flushCommentDraft(), false)
+    await React.act(async () => {
+      textareaHist.blur()
+    })
+    assert.equal(updates.length, 0, 'blur after historyRevision sync must not re-commit reverted draft')
+
+    // 7g. Unmount flushes pending draft
+    updates.length = 0
+    await renderSidebar({ annotations: [noteA], selectedId: noteA.id, canAnnotate: true, historyRevision: 1 })
     const textareaUnmount = container.querySelector('[data-testid="pdf-annotation-comment-input"]') as HTMLTextAreaElement
     await React.act(async () => {
       setNativeTextareaValue(textareaUnmount, 'Committed on unmount')

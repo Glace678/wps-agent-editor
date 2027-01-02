@@ -3777,3 +3777,86 @@ test('PDF annotation sidebar auto-commits comments on switch, close, Ctrl+S, and
   await expect(page.getByTestId('shell-document-tab-bar')).toHaveCount(0, { timeout: e2eStepTimeout() })
   expect(pageErrors).toEqual([])
 })
+
+test('PDF annotation sidebar flushes comment draft before toolbar undo and redo', async ({ page }) => {
+  test.setTimeout(e2eTestTimeout(90_000))
+  await installPdfDesktopMock(page, buildTextPdfBase64('PDF Sidebar Undo Redo Flush Regression'))
+  const pageErrors: Error[] = []
+  page.on('pageerror', (error) => pageErrors.push(error))
+  await page.goto('/')
+
+  const pageSurface = page.locator('[data-page-num="1"]').first()
+  await expect(pageSurface).toBeVisible({ timeout: e2eStepTimeout() })
+
+  await page.getByTestId('pdf-edit-mode').click()
+  await page.getByTestId('pdf-tool-note').click()
+
+  const editPage = page.locator('[data-edit-page="0"]').first()
+  await expect(editPage).toBeVisible({ timeout: e2eStepTimeout() })
+
+  // Scenario 1: New sticky note + unblurred comment -> toolbar Undo reverts only the comment (note remains) -> toolbar Redo restores comment
+  await editPage.click({ position: { x: 90, y: 140 } })
+  const sidebar = page.getByTestId('pdf-annotation-sidebar')
+  await expect(sidebar).toBeVisible({ timeout: e2eStepTimeout() })
+  const items = sidebar.locator('[data-testid^="pdf-annotation-item-"]')
+  await expect(items).toHaveCount(1, { timeout: e2eStepTimeout() })
+
+  const noteTool = page.getByTestId('pdf-tool-note')
+  if (await noteTool.getAttribute('aria-pressed') === 'true') {
+    await noteTool.click()
+  }
+
+  const commentInput = page.getByTestId('pdf-annotation-comment-input')
+  const undoBtn = page.getByTestId('pdf-edit-undo')
+  const redoBtn = page.getByTestId('pdf-edit-redo')
+
+  await commentInput.click()
+  await commentInput.fill('Unblurred comment on fresh note')
+  await expect(undoBtn).toBeEnabled({ timeout: e2eStepTimeout() })
+  await undoBtn.click()
+
+  await expect(items).toHaveCount(1, { timeout: e2eStepTimeout() })
+  await expect(commentInput).toHaveValue('', { timeout: e2eStepTimeout() })
+  await expect(redoBtn).toBeEnabled({ timeout: e2eStepTimeout() })
+
+  await redoBtn.click()
+  await expect(items).toHaveCount(1, { timeout: e2eStepTimeout() })
+  await expect(commentInput).toHaveValue('Unblurred comment on fresh note', { timeout: e2eStepTimeout() })
+
+  // Scenario 2: Change color on existing annotation, type unblurred comment -> toolbar Undo reverts comment while preserving color -> blur on blank page keeps Redo enabled
+  const greenSwatch = sidebar.getByTestId('pdf-annotation-swatch-8ce99a')
+  await greenSwatch.click()
+  await expect(greenSwatch).toHaveClass(/ring-2/, { timeout: e2eStepTimeout() })
+
+  await commentInput.click()
+  await commentInput.fill('Comment after color change')
+  await undoBtn.click()
+
+  await expect(commentInput).toHaveValue('Unblurred comment on fresh note', { timeout: e2eStepTimeout() })
+  await expect(greenSwatch).toHaveClass(/ring-2/, { timeout: e2eStepTimeout() })
+  await expect(redoBtn).toBeEnabled({ timeout: e2eStepTimeout() })
+
+  // Blur textarea by clicking blank page area -> must not re-commit stale draft or clear redo stack
+  await editPage.click({ position: { x: 260, y: 260 } })
+  await expect(redoBtn).toBeEnabled({ timeout: e2eStepTimeout() })
+
+  // Scenario 3: In undone state, select note and type a new comment draft -> click toolbar Redo commits new draft and disables Redo
+  await items.nth(0).click()
+  await expect(commentInput).toBeVisible({ timeout: e2eStepTimeout() })
+  await commentInput.click()
+  await commentInput.fill('Fresh draft typed in undone state')
+  await expect(redoBtn).toBeEnabled({ timeout: e2eStepTimeout() })
+
+  await redoBtn.click()
+  await expect(redoBtn).toBeDisabled({ timeout: e2eStepTimeout() })
+  await expect(commentInput).toHaveValue('Fresh draft typed in undone state', { timeout: e2eStepTimeout() })
+
+  // Verify the committed comment persists after sidebar close & reopen
+  await page.getByTestId('pdf-annotation-sidebar-close').click()
+  await expect(sidebar).toBeHidden()
+  await page.getByTestId('pdf-toggle-annotations').click()
+  await expect(sidebar).toBeVisible()
+  await expect(commentInput).toHaveValue('Fresh draft typed in undone state', { timeout: e2eStepTimeout() })
+
+  expect(pageErrors).toEqual([])
+})
