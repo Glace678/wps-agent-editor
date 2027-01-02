@@ -292,9 +292,29 @@ for (const chunk of layoutChunks) {
       && source.includes('.revokeMediaUrls(this.options?.mediaFiles);')
       && source.includes('const useOffloadPackager =')
       && source.includes('this.__wpsDocxPackager')
-      && source.includes('this.converter._transientExportMedia = null;'),
+      && source.includes('this.converter._transientExportMedia = null;')
+      && source.includes('const replacedEnd = from$1 + (replacement ? replacement.length : 0);')
+      && source.includes('typeof range.from === "number" && typeof range.to === "number" && range.from >= 0 && range.to <= docSize && range.from < range.to'),
     `superdoc patch markers missing from ${chunk}`
       + " — was postinstall skipped (e.g. 'npm ci --ignore-scripts')?",
+  )
+}
+
+const findReplaceChunks = existsSync(chunksDir)
+  ? readdirSync(chunksDir).filter((name) => /^FindReplaceSurface-.*\.(?:es\.js|cjs)$/.test(name)).sort()
+  : []
+check(
+  findReplaceChunks.length === 2,
+  `expected one ESM and one CJS superdoc FindReplaceSurface chunk, found ${findReplaceChunks.length}`,
+)
+for (const chunk of findReplaceChunks) {
+  const source = readText(path.join(chunksDir, chunk))
+  check(
+    source.includes('replaceInputRef')
+      && source.includes('function handleReplaceCurrent()')
+      && source.includes('function focusReplaceInput()')
+      && source.includes('handleReplaceCurrent()'),
+    `superdoc FindReplaceSurface focus patch markers missing from ${chunk}`,
   )
 }
 
