@@ -1208,3 +1208,175 @@ test('Word Modern Comments preserve w:id, initials, paraId, durableId, zero w: n
   expect(errors).toEqual([])
 })
 
+async function createClearFormattingReviewDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+      <Override PartName="/word/comments.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+      <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+      <w:style w:type="character" w:styleId="CommentReference">
+        <w:name w:val="annotation reference"/>
+        <w:rPr><w:sz w:val="16"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p>
+          <w:pPr>
+            <w:sectPr>
+              <w:type w:val="nextPage"/>
+              <w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/>
+              <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+            </w:sectPr>
+          </w:pPr>
+          <w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">BoldIntro </w:t></w:r>
+          <w:ins w:id="101" w:author="ReviewerA" w:date="2026-01-10T08:00:00Z">
+            <w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">InsertedBoldText</w:t></w:r>
+          </w:ins>
+          <w:r><w:t xml:space="preserve"> </w:t></w:r>
+          <w:del w:id="102" w:author="ReviewerA" w:date="2026-01-10T08:05:00Z">
+            <w:r><w:rPr><w:b/></w:rPr><w:delText xml:space="preserve">DeletedBoldText</w:delText></w:r>
+          </w:del>
+          <w:r><w:t xml:space="preserve"> </w:t></w:r>
+          <w:commentRangeStart w:id="10"/>
+          <w:r><w:rPr><w:b/></w:rPr><w:t>CommentedBoldText</w:t></w:r>
+          <w:commentRangeEnd w:id="10"/>
+          <w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="10"/></w:r>
+        </w:p>
+        <w:p>
+          <w:r><w:rPr><w:b/></w:rPr><w:t>SecondSectionBoldBody</w:t></w:r>
+        </w:p>
+        <w:sectPr>
+          <w:pgSz w:w="12240" w:h="15840"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('comments.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:comment w:id="10" w:author="ReviewerAlpha" w:date="2026-01-10T08:00:00Z" w:initials="RA">
+        <w:p>
+          <w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:annotationRef/></w:r>
+          <w:r><w:t>Keep comment after clearFormatting.</w:t></w:r>
+        </w:p>
+      </w:comment>
+    </w:comments>`)
+
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
+for (const documentMode of ['editing', 'suggesting'] as const) {
+  test(`Word clearFormatting in ${documentMode} mode clears bold while preserving <w:ins>, <w:del>, <w:commentRangeStart>, and paragraph <w:sectPr>`, async ({ page }) => {
+    test.setTimeout(e2eTestTimeout(120_000))
+    const errors: Error[] = []
+    page.on('pageerror', (error) => errors.push(error))
+
+    const initialDocx = await createClearFormattingReviewDocx()
+    const store = await installWordSaveRoundTripMock(page, initialDocx)
+
+    await page.setViewportSize({ width: 1366, height: 800 })
+    await page.goto('/')
+    await waitForWordReady(page)
+
+    if (documentMode === 'suggesting') {
+      const modeButton = page.locator('.superdoc-toolbar .sd-toolbar-item--doc-mode').first()
+      await modeButton.click()
+      const modeOptions = page.locator('[data-item="btn-documentMode-option"]')
+      await expect(modeOptions).toHaveCount(3)
+      await modeOptions.nth(1).click()
+      await expect(page.locator('.word-editor-panel')).toHaveAttribute('data-word-document-mode', 'suggesting')
+    } else {
+      await expect(page.locator('.word-editor-panel')).toHaveAttribute('data-word-document-mode', 'editing')
+    }
+
+    await clickFirstWordParagraph(page)
+    await page.keyboard.press('Control+a')
+    await page.waitForTimeout(150)
+
+    let clearFormattingBtn = page.locator('[data-item="btn-clearFormatting"]').first()
+    if (!(await clearFormattingBtn.isVisible().catch(() => false))) {
+      const overflowBtn = page.locator('.superdoc-toolbar').getByRole('button', { name: /Overflow items/i }).first()
+      await expect(overflowBtn).toBeVisible()
+      await overflowBtn.click()
+      clearFormattingBtn = page.locator('[data-item="btn-clearFormatting"]').first()
+    }
+    await expect(clearFormattingBtn).toBeVisible()
+    await clearFormattingBtn.click()
+    await page.waitForTimeout(300)
+
+    await expectDirtyDot(page, true)
+    await page.keyboard.press('Control+s')
+    await expect.poll(() => store.saveCount).toBe(1)
+    await expectDirtyDot(page, false)
+
+    const savedZip = await JSZip.loadAsync(store.bytes)
+    const documentXml = (await savedZip.file('word/document.xml')?.async('string')) ?? ''
+    expect(documentXml).toBeTruthy()
+
+    // Live <w:b> formatting is removed from normal, <w:ins>, and commented runs
+    // (strip <w:del> and <w:rPrChange> historical snapshots which retain prior formatting by design)
+    const liveXml = documentXml
+      .replace(/<w:rPrChange\b[\s\S]*?<\/w:rPrChange>/g, '')
+      .replace(/<w:del\b[\s\S]*?<\/w:del>/g, '')
+    expect(liveXml).not.toMatch(/<w:b(?:\s*\/>|\s+w:val="(?:1|true)"\s*\/>)/)
+
+    // Semantic / review marks are preserved intact
+    expect(documentXml).toMatch(/<w:ins\b[^>]*>[\s\S]*?InsertedBoldText[\s\S]*?<\/w:ins>/)
+    expect(documentXml).toMatch(/<w:del\b[^>]*>[\s\S]*?DeletedBoldText[\s\S]*?<\/w:del>/)
+    expect(documentXml).toContain('<w:commentRangeStart w:id="10"')
+    expect(documentXml).toContain('<w:commentRangeEnd w:id="10"')
+    expect(documentXml).toContain('<w:commentReference w:id="10"')
+
+    // Paragraph-level sectPr (landscape section break) is preserved by clearNodes
+    expect(documentXml).toMatch(/<w:pPr>[\s\S]*?<w:sectPr\b[\s\S]*?landscape[\s\S]*?<\/w:sectPr>[\s\S]*?<\/w:pPr>/)
+
+    // Reload and verify tracked changes & comment remain hydrated and reviewable in sidebar
+    await page.reload()
+    await waitForWordReady(page)
+
+    await expect.poll(async () => {
+      return page.evaluate(() => {
+        const superdocEl = document.querySelector('.superdoc') as (HTMLElement & {
+          __vueParentComponent?: {
+            proxy?: {
+              $superdoc?: {
+                commentsStore?: { commentsList?: Array<{ commentText?: string; trackedChange?: boolean }> }
+              }
+            }
+          }
+        }) | null
+        const list = superdocEl?.__vueParentComponent?.proxy?.$superdoc?.commentsStore?.commentsList ?? []
+        return list.length
+      })
+    }).toBeGreaterThanOrEqual(2)
+
+    const screenshotPath = process.env.WAE_CLEAR_FORMATTING_SCREENSHOT_PATH
+    if (screenshotPath && documentMode === 'suggesting') {
+      await page.screenshot({ path: screenshotPath })
+    }
+
+    expect(errors).toEqual([])
+  })
+}
+
