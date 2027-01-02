@@ -386,6 +386,100 @@ assert.deepEqual(
   'multi-token matchedModels should rank prefix full matches ahead of contains matches and preserve tie-breaker order',
 )
 
+// Multi-token queries in provider-names-and-models scope must require a single
+// model to cover all remaining model-only terms instead of stitching partial
+// matches across unrelated models hosted by the same aggregator.
+const aggregatorProvider: ProviderDefinition = {
+  id: 'openrouter',
+  name: 'OpenRouter',
+  api: 'https://openrouter.ai/api/v1',
+  env: [],
+  npm: '@ai-sdk/openai-compatible',
+  protocol: 'openai-compatible',
+  models: [
+    { id: 'openrouter/free', name: 'OpenRouter Free' },
+    { id: 'openai/gpt-4o', name: 'OpenAI GPT-4o' },
+    { id: 'google/gemini-2.5-flash', name: 'Google Gemini 2.5 Flash' },
+    { id: 'anthropic/claude-3.5-sonnet', name: 'Anthropic Claude 3.5 Sonnet' },
+  ],
+}
+const aggregatorIndex = createProviderSearchIndex([aggregatorProvider], 'zh-CN')
+
+for (const crossModelQuery of ['gpt flash', 'claude 4o', 'gpt gemini']) {
+  assert.deepEqual(
+    searchProviderIndex(aggregatorIndex, crossModelQuery, { scope: 'provider-names-and-models' }),
+    [],
+    `${crossModelQuery} must not stitch unrelated models under the same aggregator`,
+  )
+}
+
+const aggregatorFlash = searchProviderIndex(aggregatorIndex, 'openrouter flash', { scope: 'provider-names-and-models' })
+assert.equal(aggregatorFlash.length, 1, 'openrouter flash must match the aggregator')
+assert.deepEqual(
+  aggregatorFlash[0].matchedModels.map((model) => model.id),
+  ['google/gemini-2.5-flash'],
+  'openrouter flash must return only models covering the remaining model token',
+)
+
+const aggregatorGeminiFlash = searchProviderIndex(aggregatorIndex, 'openrouter gemini flash', { scope: 'provider-names-and-models' })
+assert.equal(aggregatorGeminiFlash.length, 1, 'openrouter gemini flash must match the aggregator')
+assert.deepEqual(
+  aggregatorGeminiFlash[0].matchedModels.map((model) => model.id),
+  ['google/gemini-2.5-flash'],
+  'openrouter gemini flash must require a single model to cover both gemini and flash',
+)
+
+// Bundled catalog regression checks for cross-model conjunction.
+for (const crossModelQuery of ['gpt flash', 'claude 4o', 'gpt gemini']) {
+  const bundledCrossModel = searchProviderIndex(CATALOG_INDEX, crossModelQuery, { scope: 'provider-names-and-models' })
+  assert.equal(
+    bundledCrossModel.some(({ provider }) => provider.id === 'openrouter'),
+    false,
+    `${crossModelQuery} must not false-match openrouter in the bundled catalog`,
+  )
+}
+
+const bundledOpenRouterFlash = searchProviderIndex(CATALOG_INDEX, 'openrouter flash', { scope: 'provider-names-and-models' })
+const openRouterFlashMatch = bundledOpenRouterFlash.find(({ provider }) => provider.id === 'openrouter')
+assert.ok(openRouterFlashMatch, 'openrouter flash must match openrouter in the bundled catalog')
+assert.ok(
+  openRouterFlashMatch.matchedModels.some((model) => model.id === 'google/gemini-2.5-flash'),
+  'openrouter flash must include google/gemini-2.5-flash in matchedModels',
+)
+assert.ok(
+  openRouterFlashMatch.matchedModels.every((model) => `${model.id} ${model.name}`.toLowerCase().includes('flash')),
+  'openrouter flash must only return models matching flash',
+)
+
+const bundledOpenRouterGeminiFlash = searchProviderIndex(CATALOG_INDEX, 'openrouter gemini flash', { scope: 'provider-names-and-models' })
+const openRouterGeminiFlashMatch = bundledOpenRouterGeminiFlash.find(({ provider }) => provider.id === 'openrouter')
+assert.ok(openRouterGeminiFlashMatch, 'openrouter gemini flash must match openrouter in the bundled catalog')
+assert.ok(
+  openRouterGeminiFlashMatch.matchedModels.some((model) => model.id === 'google/gemini-2.5-flash'),
+  'openrouter gemini flash must include google/gemini-2.5-flash',
+)
+assert.ok(
+  openRouterGeminiFlashMatch.matchedModels.every((model) => {
+    const label = `${model.id} ${model.name}`.toLowerCase()
+    return label.includes('gemini') && label.includes('flash')
+  }),
+  'openrouter gemini flash must only return models matching both gemini and flash',
+)
+
+const bundledOpenAi4o = searchProviderIndex(CATALOG_INDEX, 'openai 4o', { scope: 'provider-names-and-models' })
+assert.ok(
+  bundledOpenAi4o.some(({ provider }) => provider.id === 'openai'),
+  'openai 4o must continue matching openai',
+)
+const bundledClaudeSonnet = searchProviderIndex(CATALOG_INDEX, 'claude sonnet', { scope: 'provider-names-and-models' })
+const anthropicSonnetMatch = bundledClaudeSonnet.find(({ provider }) => provider.id === 'anthropic')
+assert.ok(anthropicSonnetMatch, 'claude sonnet must continue matching anthropic')
+assert.ok(
+  anthropicSonnetMatch.matchedModels.length > 0
+    && anthropicSonnetMatch.matchedModels.every((model) => `${model.id} ${model.name}`.toLowerCase().includes('sonnet')),
+  'claude sonnet must return sonnet models under anthropic',
+)
+
 console.log(
   `PASS provider search covers ${BUNDLED_PROVIDER_CATALOG.length} providers, ${bundledModelCount} models, `
     + `${PROVIDER_SEARCH_LOCALES.length} locales, and ${qwenResults.length} Qwen hosts`,
