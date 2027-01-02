@@ -2085,3 +2085,230 @@ fn save_enforces_tool_call_count_and_name_caps() {
     assert_eq!(err.code, crate::error::codes::REQUEST_TOO_LARGE);
     assert_eq!(err.details.as_ref().unwrap()["kind"], "message-tool-action");
 }
+
+fn write_codex_rollout_with_message_count(path: &Path, id: &str, message_count: usize) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let mut file = File::create(path).unwrap();
+    writeln!(
+        file,
+        "{}",
+        serde_json::json!({
+            "type": "session_meta",
+            "payload": { "id": id, "cwd": "C:/work", "model_provider": "openai" }
+        })
+    )
+    .unwrap();
+    for idx in 0..message_count {
+        let (event_type, text) = if idx % 2 == 0 {
+            ("user_message", format!("user message {idx}"))
+        } else {
+            ("agent_message", format!("agent reply {idx}"))
+        };
+        writeln!(
+            file,
+            "{}",
+            serde_json::json!({
+                "type": "event_msg",
+                "payload": { "type": event_type, "message": text }
+            })
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn import_codex_prefers_active_copy_and_is_idempotent_across_repeated_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let codex_home = temp.path().join("codex");
+    let data_dir = temp.path().join("data");
+    let id = "019dd33c-0a04-7843-9b8e-26a7040aeb63";
+
+    let archived_path = codex_home
+        .join("archived_sessions")
+        .join(format!("rollout-2026-08-01T00-00-00-{id}.jsonl"));
+    let active_path = codex_home
+        .join("sessions/2026/08/30")
+        .join(format!("rollout-2026-08-30T01-00-00-{id}.jsonl"));
+    write_codex_rollout_with_message_count(&archived_path, id, 2);
+    write_codex_rollout_with_message_count(&active_path, id, 10);
+
+    let store =
+        ConversationStore::with_codex_home(data_dir.clone(), codex_home, new_recovery_notices())
+            .unwrap();
+
+    let first = store.import_codex().unwrap();
+    assert_eq!(first.discovered, 1);
+    assert_eq!(first.imported, 1);
+    assert_eq!(first.updated, 0);
+    assert_eq!(first.skipped, 0);
+    assert_eq!(first.failed, 0);
+    assert_eq!(first.messages, 10);
+
+    let assert_active_state = || {
+        let record = store.get(id).unwrap();
+        assert_eq!(record.messages.len(), 10);
+        assert!(!record.summary.archived);
+        let listed = store.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, id);
+        assert_eq!(listed[0].message_count, 10);
+        assert!(!listed[0].archived);
+        let persisted_index: ConversationIndex = read_versioned_json(
+            &data_dir.join("index.json"),
+            "conversation index",
+            &new_recovery_notices(),
+        )
+        .unwrap();
+        assert_eq!(persisted_index.conversations.len(), 1);
+        assert_eq!(persisted_index.conversations[0].message_count, 10);
+        assert!(!persisted_index.conversations[0].archived);
+    };
+    assert_active_state();
+
+    for _ in 0..3 {
+        let rerun = store.import_codex().unwrap();
+        assert_eq!(rerun.discovered, 1);
+        assert_eq!(rerun.imported, 0);
+        assert_eq!(rerun.updated, 0);
+        assert_eq!(rerun.skipped, 1);
+        assert_eq!(rerun.failed, 0);
+        assert_eq!(rerun.messages, 10);
+        assert_active_state();
+    }
+}
+
+#[test]
+fn import_codex_prefers_active_copy_for_non_uuid_filenames() {
+    let temp = tempfile::tempdir().unwrap();
+    let codex_home = temp.path().join("codex");
+    let data_dir = temp.path().join("data");
+    let id = "01a0508c-c581-73f1-80e2-158bf3a087f4";
+
+    let archived_path = codex_home
+        .join("archived_sessions")
+        .join("legacy-archived.jsonl");
+    let active_path = codex_home
+        .join("sessions/2026/08/30")
+        .join("legacy-active.jsonl");
+    write_codex_rollout_with_message_count(&archived_path, id, 2);
+    write_codex_rollout_with_message_count(&active_path, id, 10);
+
+    let store =
+        ConversationStore::with_codex_home(data_dir.clone(), codex_home, new_recovery_notices())
+            .unwrap();
+
+    let first = store.import_codex().unwrap();
+    assert_eq!(first.discovered, 2);
+    assert_eq!(first.imported, 1);
+    assert_eq!(first.updated, 0);
+    assert_eq!(first.skipped, 1);
+    assert_eq!(first.failed, 0);
+    assert_eq!(first.messages, 10);
+
+    let record = store.get(id).unwrap();
+    assert_eq!(record.messages.len(), 10);
+    assert!(!record.summary.archived);
+
+    let second = store.import_codex().unwrap();
+    assert_eq!(second.discovered, 2);
+    assert_eq!(second.imported, 0);
+    assert_eq!(second.updated, 0);
+    assert_eq!(second.skipped, 2);
+    assert_eq!(second.failed, 0);
+    assert_eq!(second.messages, 10);
+
+    let record_after = store.get(id).unwrap();
+    assert_eq!(record_after.messages.len(), 10);
+    assert!(!record_after.summary.archived);
+    let listed = store.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].message_count, 10);
+    assert!(!listed[0].archived);
+}
+
+#[test]
+fn import_codex_tracks_archive_transitions_and_preserves_continuations() {
+    let temp = tempfile::tempdir().unwrap();
+    let codex_home = temp.path().join("codex");
+    let data_dir = temp.path().join("data");
+    let id = "01b1609d-d692-74f2-91f3-269cf4b198e5";
+
+    let archived_path = codex_home
+        .join("archived_sessions")
+        .join(format!("rollout-2026-08-01T00-00-00-{id}.jsonl"));
+    let active_path = codex_home
+        .join("sessions/2026/08/30")
+        .join(format!("rollout-2026-08-30T01-00-00-{id}.jsonl"));
+    write_codex_rollout_with_message_count(&archived_path, id, 2);
+    write_codex_rollout_with_message_count(&active_path, id, 6);
+
+    let store =
+        ConversationStore::with_codex_home(data_dir, codex_home, new_recovery_notices()).unwrap();
+
+    let first = store.import_codex().unwrap();
+    assert_eq!(first.imported, 1);
+    assert_eq!(first.skipped, 0);
+
+    // Append a local continuation message after the imported messages.
+    let mut existing = store.get(id).unwrap();
+    existing.messages.push(ConversationMessage {
+        role: ChatRole::User,
+        content: "local continuation follow-up".into(),
+        attachments: None,
+        tool_calls: None,
+        timestamp: None,
+        cache_usage: None,
+        provider_id: None,
+        model: None,
+    });
+    store
+        .save(ConversationSaveRequest {
+            id: id.into(),
+            title: Some(existing.summary.title.clone()),
+            messages: existing.messages,
+        })
+        .unwrap();
+
+    // Re-importing with both copies present must keep the active state and local continuation.
+    let rerun = store.import_codex().unwrap();
+    assert_eq!(rerun.imported, 0);
+    assert_eq!(rerun.updated, 0);
+    assert_eq!(rerun.skipped, 1);
+    let after_rerun = store.get(id).unwrap();
+    assert!(!after_rerun.summary.archived);
+    assert_eq!(after_rerun.messages.len(), 7);
+    assert_eq!(
+        after_rerun.messages.last().unwrap().content,
+        "local continuation follow-up"
+    );
+
+    // Remove the active file so only the archived copy remains -> transitions to archived.
+    let active_bytes = fs::read(&active_path).unwrap();
+    fs::remove_file(&active_path).unwrap();
+    let archived_run = store.import_codex().unwrap();
+    assert_eq!(archived_run.discovered, 1);
+    assert_eq!(archived_run.updated, 1);
+    assert_eq!(archived_run.skipped, 0);
+    let after_archive = store.get(id).unwrap();
+    assert!(after_archive.summary.archived);
+    assert_eq!(
+        after_archive.messages.last().unwrap().content,
+        "local continuation follow-up"
+    );
+
+    // Restore the active file -> transitions back to active while preserving continuation.
+    fs::write(&active_path, active_bytes).unwrap();
+    let restored_run = store.import_codex().unwrap();
+    assert_eq!(restored_run.discovered, 1);
+    assert_eq!(restored_run.updated, 1);
+    assert_eq!(restored_run.skipped, 0);
+    let after_restore = store.get(id).unwrap();
+    assert!(!after_restore.summary.archived);
+    assert_eq!(after_restore.messages.len(), 7);
+    assert_eq!(
+        after_restore.messages.last().unwrap().content,
+        "local continuation follow-up"
+    );
+}
