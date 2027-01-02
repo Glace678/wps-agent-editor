@@ -386,6 +386,136 @@ assert.deepEqual(
   'multi-token matchedModels should rank prefix full matches ahead of contains matches and preserve tie-breaker order',
 )
 
+// includeModels: false must skip family/model index data, produce bit-identical
+// results in provider-names scope, and degrade safely in provider-names-and-models scope.
+const NAME_ONLY_CATALOG_INDEX = createProviderSearchIndex(BUNDLED_PROVIDER_CATALOG, 'zh-CN', {
+  includeModels: false,
+})
+assert.equal(
+  NAME_ONLY_CATALOG_INDEX.length,
+  BUNDLED_PROVIDER_CATALOG.length,
+  'includeModels: false must still index every provider entry',
+)
+for (const entry of NAME_ONLY_CATALOG_INDEX) {
+  assert.equal(entry.models.length, 0, `${entry.provider.id} must skip model entries when includeModels is false`)
+  assert.equal(entry.modelsBlob.norm, '', `${entry.provider.id} must leave modelsBlob.norm empty when includeModels is false`)
+  assert.equal(entry.modelsBlob.comp, '', `${entry.provider.id} must leave modelsBlob.comp empty when includeModels is false`)
+  assert.equal(entry.familyBlob.norm, '', `${entry.provider.id} must leave familyBlob.norm empty when includeModels is false`)
+  assert.equal(entry.localizedFamilyBlob.norm, '', `${entry.provider.id} must leave localizedFamilyBlob.norm empty when includeModels is false`)
+}
+
+const representativeQueries: readonly string[] = [
+  'qwen',
+  '通义千问',
+  '千問',
+  '百炼',
+  'Bailian',
+  'DashScope',
+  'Qwen Code',
+  '通义灵码',
+  'qwen coding',
+  'qwen token',
+  'claude',
+  'claude-3-5-sonnet',
+  'claude-3-5-sonnet-20',
+  'gpt-4o-mini',
+  'gpt 4o',
+  'gemini 2.5 pro',
+  'deepseek',
+  'deepseek-r1',
+  '深度求索',
+  'kimi',
+  '月之暗面',
+  '智谱',
+  'glm-4',
+  '豆包',
+  '火山方舟',
+  '百度',
+  'ollama',
+  'siliconflow',
+  'openrouter',
+  'airouter',
+  '小米',
+  'シャオミ',
+  'Сяоми',
+]
+for (const query of representativeQueries) {
+  const fullNameOnly = searchProviderIndex(CATALOG_INDEX, query, { scope: 'provider-names' })
+  const lightNameOnly = searchProviderIndex(NAME_ONLY_CATALOG_INDEX, query, { scope: 'provider-names' })
+  assert.deepEqual(
+    lightNameOnly.map(({ provider, score, matchKind, matchedModels }) => ({
+      id: provider.id,
+      score,
+      matchKind,
+      matchedModels,
+    })),
+    fullNameOnly.map(({ provider, score, matchKind, matchedModels }) => ({
+      id: provider.id,
+      score,
+      matchKind,
+      matchedModels,
+    })),
+    `includeModels: false must produce bit-identical provider-names results for "${query}"`,
+  )
+
+  // Safe degradation when a name-only index is passed to provider-names-and-models scope.
+  const degradedModelScope = searchProviderIndex(NAME_ONLY_CATALOG_INDEX, query, {
+    scope: 'provider-names-and-models',
+  })
+  for (const result of degradedModelScope) {
+    assert.deepEqual(
+      result.matchedModels,
+      [],
+      `includeModels: false index must return empty matchedModels under provider-names-and-models for "${query}" (${result.provider.id})`,
+    )
+  }
+}
+
+// Null bytes and control characters must never leak into normalized text or
+// cause cross-entry false matches across \0-delimited blobs.
+const controlCharProviders: readonly ProviderDefinition[] = [
+  {
+    id: 'boundary-test-provider',
+    name: 'Boundary Test Provider',
+    api: 'https://boundary.example.com/v1',
+    env: [],
+    npm: '@ai-sdk/openai-compatible',
+    protocol: 'openai-compatible',
+    models: [
+      { id: 'alpha-end', name: 'Alpha End' },
+      { id: 'beta-start', name: 'Beta Start' },
+      { id: 'ctrl\u0000model\u0007v1', name: 'Ctrl\u0000Model\u001fv1' },
+    ],
+  },
+]
+const controlCharIndex = createProviderSearchIndex(controlCharProviders, 'zh-CN')
+assert.equal(
+  controlCharIndex[0].models.some(({ text }) => text.normalized.includes('\0') || text.compact.includes('\0')),
+  false,
+  'normalized and compact model texts must never contain NUL characters',
+)
+assert.equal(
+  controlCharIndex[0].modelsBlob.norm.includes('end beta'),
+  false,
+  'adjacent model entries must be separated by NUL rather than space so cross-entry phrase cannot match',
+)
+assert.deepEqual(
+  searchProviderIndex(controlCharIndex, 'end\u0000beta', { scope: 'provider-names-and-models' }),
+  searchProviderIndex(controlCharIndex, 'end beta', { scope: 'provider-names-and-models' }),
+  'NUL character in query must normalize like punctuation and match identically to space-separated tokens',
+)
+assert.equal(
+  searchProviderIndex(controlCharIndex, 'endbeta', { scope: 'provider-names-and-models' }).length,
+  0,
+  'concatenated boundary tokens must not match across adjacent model entries',
+)
+assert.deepEqual(
+  searchProviderIndex(controlCharIndex, 'ctrl model v1', { scope: 'provider-names-and-models' })
+    .flatMap(({ matchedModels }) => matchedModels.map((model) => model.id)),
+  ['ctrl\u0000model\u0007v1'],
+  'model containing control characters must still be searchable after normalization',
+)
+
 console.log(
   `PASS provider search covers ${BUNDLED_PROVIDER_CATALOG.length} providers, ${bundledModelCount} models, `
     + `${PROVIDER_SEARCH_LOCALES.length} locales, and ${qwenResults.length} Qwen hosts`,

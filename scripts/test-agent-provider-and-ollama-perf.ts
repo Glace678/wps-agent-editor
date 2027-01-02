@@ -124,9 +124,13 @@ async function loadAgentProviderPickerHarness(env: ProviderPickerHarnessEnv) {
   }
 
   const providerSearchSpy = {
-    createProviderSearchIndex(providers: readonly ProviderDefinition[], language?: ProviderSearchLocale) {
+    createProviderSearchIndex(
+      providers: readonly ProviderDefinition[],
+      language?: ProviderSearchLocale,
+      options?: realProviderSearch.ProviderSearchIndexOptions,
+    ) {
       env.spyCounts.createProviderSearchIndex += 1
-      return realProviderSearch.createProviderSearchIndex(providers, language)
+      return realProviderSearch.createProviderSearchIndex(providers, language, options)
     },
     searchProviderIndex(
       index: realProviderSearch.ProviderSearchIndex,
