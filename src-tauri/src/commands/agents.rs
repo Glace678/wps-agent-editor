@@ -479,4 +479,43 @@ mod tests {
             "Chat requests cannot include system role messages"
         );
     }
+
+    #[tokio::test]
+    async fn agents_conversations_delete_evicts_attachment_cache_when_backup_removal_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("conversations");
+        let store = ConversationStore::new(root.clone(), temp.path()).unwrap();
+        let runtime = AgentRuntime::default();
+
+        let saved = store
+            .save(ConversationSaveRequest {
+                id: "conv-delete-blocked-backup".to_owned(),
+                title: Some("Delete with blocked backup".to_owned()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "hello".to_owned(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: None,
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                }],
+            })
+            .unwrap();
+        runtime.insert_attachment_session_for_test(&saved.summary.id, "sig-a", &"x".repeat(2048));
+        assert!(runtime.has_attachment_session(&saved.summary.id));
+
+        let backup_path = root.join(format!("{}.json.bak", saved.summary.id));
+        std::fs::create_dir_all(&backup_path).unwrap();
+        std::fs::write(backup_path.join("blocker.txt"), b"block remove_file").unwrap();
+
+        let deleted = delete_conversation_and_evict_cache(&store, &runtime, &saved.summary.id)
+            .await
+            .unwrap();
+        assert!(deleted);
+        assert!(!root.join(format!("{}.json", saved.summary.id)).exists());
+        assert!(store.list().is_empty());
+        assert!(!runtime.has_attachment_session(&saved.summary.id));
+    }
 }
