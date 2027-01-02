@@ -32,6 +32,7 @@ import {
   pdfViewSize,
   pdfViewToCanonicalRect,
   resolvePdfTextAngleForRect,
+  type PdfTextLineOrientationSource,
 } from '../pdf/pdf-coordinates'
 import { computeMatchScrollLeft, computeMatchScrollTop, DEFAULT_PDF_SEARCH_MAX_HITS, findInitialMatchIndex, groupPdfMatchesByPage, stepPdfSearchIndex } from '../pdf/pdf-search'
 import { openSafePdfExternalUrl } from '../pdf/pdf-links'
@@ -188,6 +189,140 @@ function resolvePdfSelectionNodePageIndex(
   const pageNum = Number(pageEl.dataset.pageNum)
   if (!Number.isFinite(pageNum) || pageNum < 1) return null
   return Math.floor(pageNum) - 1
+}
+
+export type PdfSelectionRectLike = Pick<
+  DOMRectReadOnly,
+  'left' | 'top' | 'right' | 'bottom' | 'width' | 'height'
+>
+
+export interface PdfSelectionPageCandidate {
+  pageIndex: number
+  rect: PdfSelectionRectLike
+  textLines?: readonly PdfTextLineOrientationSource[]
+}
+
+export interface PdfPartitionedPageMarkup {
+  pageIndex: number
+  rect: PdfNormalizedRect
+  quadPoints: PdfNormalizedQuad[]
+}
+
+export function partitionPdfSelectionRectsByPage(
+  clientRects: readonly PdfSelectionRectLike[],
+  candidatePages: readonly PdfSelectionPageCandidate[],
+  rotation: PdfRotation,
+): PdfPartitionedPageMarkup[] {
+  if (clientRects.length === 0 || candidatePages.length === 0) return []
+  const orderedPages = [...candidatePages].sort((a, b) => a.pageIndex - b.pageIndex)
+  const results: PdfPartitionedPageMarkup[] = []
+  for (const page of orderedPages) {
+    const pageRect = page.rect
+    if (pageRect.width <= 0 || pageRect.height <= 0) continue
+    const quadPoints: PdfNormalizedQuad[] = []
+    let minX = Number.POSITIVE_INFINITY
+    let minY = Number.POSITIVE_INFINITY
+    let maxX = Number.NEGATIVE_INFINITY
+    let maxY = Number.NEGATIVE_INFINITY
+    for (const r of clientRects) {
+      if (r.width < 1 || r.height < 1) continue
+      const left = Math.max(pageRect.left, Math.min(pageRect.right, r.left))
+      const right = Math.max(pageRect.left, Math.min(pageRect.right, r.right))
+      const top = Math.max(pageRect.top, Math.min(pageRect.bottom, r.top))
+      const bottom = Math.max(pageRect.top, Math.min(pageRect.bottom, r.bottom))
+      if (right - left < 1 || bottom - top < 1) continue
+      const viewRect = normalizePdfRect({
+        x: (left - pageRect.left) / pageRect.width,
+        y: (top - pageRect.top) / pageRect.height,
+        width: (right - left) / pageRect.width,
+        height: (bottom - top) / pageRect.height,
+      })
+      const canonical = pdfViewToCanonicalRect(viewRect, rotation)
+      const textAngle = resolvePdfTextAngleForRect(canonical, page.textLines)
+      quadPoints.push(
+        pdfSelectionViewRectToCanonicalQuad(viewRect, rotation, textAngle),
+      )
+      const x0 = canonical.x
+      const y0 = canonical.y
+      const x1 = Math.min(1, canonical.x + canonical.width)
+      const y1 = Math.min(1, canonical.y + canonical.height)
+      minX = Math.min(minX, x0)
+      minY = Math.min(minY, y0)
+      maxX = Math.max(maxX, x1)
+      maxY = Math.max(maxY, y1)
+    }
+    if (quadPoints.length === 0 || !Number.isFinite(minX)) continue
+    const bounds = normalizePdfRect({
+      x: minX,
+      y: minY,
+      width: Math.max(0.002, maxX - minX),
+      height: Math.max(0.002, maxY - minY),
+    })
+    results.push({
+      pageIndex: page.pageIndex,
+      rect: bounds,
+      quadPoints,
+    })
+  }
+  return results
+}
+
+function collectPdfSelectionCandidatePages(
+  range: Range,
+  scroller: HTMLElement,
+  textLayers: ReadonlyMap<number, PdfTextLayer>,
+): PdfSelectionPageCandidate[] {
+  const startPage = resolvePdfSelectionNodePageIndex(range.startContainer, scroller)
+  const endPage = resolvePdfSelectionNodePageIndex(range.endContainer, scroller)
+  const candidates: PdfSelectionPageCandidate[] = []
+
+  if (startPage !== null && endPage !== null) {
+    const minPage = Math.min(startPage, endPage)
+    const maxPage = Math.max(startPage, endPage)
+    for (let pageIndex = minPage; pageIndex <= maxPage; pageIndex++) {
+      const pageElement = scroller.querySelector<HTMLElement>(`[data-edit-page="${pageIndex}"]`)
+      if (!pageElement) continue
+      const rect = pageElement.getBoundingClientRect()
+      if (rect.width <= 0 || rect.height <= 0) continue
+      candidates.push({
+        pageIndex,
+        rect,
+        textLines: textLayers.get(pageIndex)?.lines,
+      })
+    }
+    return candidates
+  }
+
+  if (!scroller.contains(range.commonAncestorContainer)) {
+    return candidates
+  }
+
+  const canIntersect = typeof range.intersectsNode === 'function'
+  const editPageElements = scroller.querySelectorAll<HTMLElement>('[data-edit-page]')
+  for (const pageElement of editPageElements) {
+    const rawPage = pageElement.dataset.editPage
+    if (rawPage === undefined) continue
+    const pageIndex = Number(rawPage)
+    if (!Number.isFinite(pageIndex) || pageIndex < 0) continue
+    if (canIntersect) {
+      let intersects = false
+      try {
+        intersects = range.intersectsNode(pageElement)
+      } catch {
+        intersects = true
+      }
+      if (!intersects) continue
+    }
+    const rect = pageElement.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) continue
+    candidates.push({
+      pageIndex,
+      rect,
+      textLines: textLayers.get(pageIndex)?.lines,
+    })
+  }
+  candidates.sort((a, b) => a.pageIndex - b.pageIndex)
+  return candidates
 }
 
 export function clampPinnedSelectionSpan(
@@ -2675,73 +2810,74 @@ export function PdfViewer({
     commitText(record)
   }, [commitText, discardFreshAnnotations, editFontBold, editFontColor, editFontFamily, editFontItalic, editFontSize, editFontUnderline, flushBodyDrafts, selectFontFace, setSelectedAnnotationId, t])
 
-  const createMarkupFromSelection = useCallback((pageIndex: number, pageElement: HTMLElement) => {
+  const createMarkupFromSelection = useCallback(() => {
     const client = clientRef.current
     const tool = currentToolRef.current
-    if (!client || !canAnnotate || !isMarkupTool(tool)) return
+    const scroller = scrollRef.current
+    if (!client || !scroller || !canAnnotate || !isMarkupTool(tool)) return
     const selection = window.getSelection()
     if (!selection || selection.isCollapsed || selection.rangeCount === 0) return
     const range = selection.getRangeAt(0)
-    const pageRect = pageElement.getBoundingClientRect()
-    if (pageRect.width <= 0 || pageRect.height <= 0) return
+    const candidates = collectPdfSelectionCandidatePages(range, scroller, textLayersRef.current)
+    if (candidates.length === 0) return
     const clientRects = [...range.getClientRects()]
-    const textLines = textLayersRef.current.get(pageIndex)?.lines
-    const quadPoints: PdfNormalizedQuad[] = []
-    let minX = Number.POSITIVE_INFINITY
-    let minY = Number.POSITIVE_INFINITY
-    let maxX = Number.NEGATIVE_INFINITY
-    let maxY = Number.NEGATIVE_INFINITY
-    for (const r of clientRects) {
-      if (r.width < 1 || r.height < 1) continue
-      const left = Math.max(pageRect.left, Math.min(pageRect.right, r.left))
-      const right = Math.max(pageRect.left, Math.min(pageRect.right, r.right))
-      const top = Math.max(pageRect.top, Math.min(pageRect.bottom, r.top))
-      const bottom = Math.max(pageRect.top, Math.min(pageRect.bottom, r.bottom))
-      if (right - left < 1 || bottom - top < 1) continue
-      const viewRect = normalizePdfRect({
-        x: (left - pageRect.left) / pageRect.width,
-        y: (top - pageRect.top) / pageRect.height,
-        width: (right - left) / pageRect.width,
-        height: (bottom - top) / pageRect.height,
-      })
-      const canonical = pdfViewToCanonicalRect(viewRect, rotationRef.current)
-      const textAngle = resolvePdfTextAngleForRect(canonical, textLines)
-      quadPoints.push(
-        pdfSelectionViewRectToCanonicalQuad(viewRect, rotationRef.current, textAngle),
-      )
-      const x0 = canonical.x
-      const y0 = canonical.y
-      const x1 = Math.min(1, canonical.x + canonical.width)
-      const y1 = Math.min(1, canonical.y + canonical.height)
-      minX = Math.min(minX, x0)
-      minY = Math.min(minY, y0)
-      maxX = Math.max(maxX, x1)
-      maxY = Math.max(maxY, y1)
-    }
-    selection.removeAllRanges()
-    if (quadPoints.length === 0 || !Number.isFinite(minX)) return
-    const bounds = normalizePdfRect({
-      x: minX,
-      y: minY,
-      width: Math.max(0.002, maxX - minX),
-      height: Math.max(0.002, maxY - minY),
-    })
-    const record: PdfMarkupAnnotationRecord = {
+    const partitioned = partitionPdfSelectionRectsByPage(clientRects, candidates, rotationRef.current)
+    if (partitioned.length === 0) return
+    const records: PdfMarkupAnnotationRecord[] = partitioned.map((entry) => ({
       id: crypto.randomUUID(),
       type: tool,
-      pageIndex,
-      rect: bounds,
-      quadPoints,
+      pageIndex: entry.pageIndex,
+      rect: entry.rect,
+      quadPoints: entry.quadPoints,
       color: markupColor,
       opacity: tool === 'highlight' ? 0.4 : 1,
       contents: '',
       origin: 'wae',
-    }
-    setSelectedAnnotationId(record.id)
+    }))
+    selection.removeAllRanges()
+    setSelectedAnnotationId(records[0].id)
     setAnnotationsOpen(true)
-    queueMutation(client, () => client.createMarkup(record), `create ${tool}`, false, () => {
-      invalidateThumbnailPages([record.pageIndex])
-    })
+    if (records.length === 1) {
+      const record = records[0]
+      queueMutation(client, () => client.createMarkup(record), `create ${tool}`, false, () => {
+        invalidateThumbnailPages([record.pageIndex])
+      })
+      return
+    }
+    const affectedPages = records.map((record) => record.pageIndex)
+    queueMutation(
+      client,
+      async () => {
+        await client.beginBatch()
+        let primaryError: unknown = null
+        let hasPrimaryError = false
+        try {
+          for (const record of records) {
+            await client.createMarkup(record)
+          }
+        } catch (err) {
+          primaryError = err
+          hasPrimaryError = true
+        } finally {
+          if (hasPrimaryError) {
+            try {
+              await client.endBatch()
+            } catch {
+              // Preserve the original createMarkup error while still attempting to close the batch.
+            }
+          }
+        }
+        if (hasPrimaryError) {
+          throw primaryError
+        }
+        return await client.endBatch()
+      },
+      `create ${tool}`,
+      false,
+      () => {
+        invalidateThumbnailPages(affectedPages)
+      },
+    )
   }, [canAnnotate, invalidateThumbnailPages, markupColor, queueMutation, setSelectedAnnotationId])
 
   const addNoteAnnotation = useCallback((
@@ -2808,14 +2944,7 @@ export function PdfViewer({
   useEffect(() => {
     if (!editMode || !isMarkupTool(currentTool)) return
     const onPointerUp = () => {
-      const scroller = scrollRef.current
-      const selection = window.getSelection()
-      if (!scroller || !selection || selection.isCollapsed || selection.rangeCount === 0) return
-      const anchorPage = resolvePdfSelectionNodePageIndex(selection.anchorNode, scroller)
-      if (anchorPage === null) return
-      const pageElement = scroller.querySelector<HTMLElement>(`[data-edit-page="${anchorPage}"]`)
-      if (!pageElement) return
-      createMarkupFromSelection(anchorPage, pageElement)
+      createMarkupFromSelection()
     }
     window.addEventListener('pointerup', onPointerUp)
     return () => window.removeEventListener('pointerup', onPointerUp)
@@ -4343,10 +4472,6 @@ export function PdfViewer({
                             rect.width,
                             rect.height,
                           )
-                        }}
-                        onPointerUp={(event) => {
-                          if (!editMode || !isMarkupTool(currentTool)) return
-                          createMarkupFromSelection(pageIndex, event.currentTarget)
                         }}
                       >
                         <div
