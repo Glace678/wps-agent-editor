@@ -252,8 +252,11 @@ pub(super) fn clean_terminal_transaction(paths: &HealthPaths) -> AppResult<()> {
         let guardian_secret = read_guardian_secret(paths)?;
         verify_state_auth(&state, &guardian_secret)?;
         validate_storage_scope(&paths.state, &state)?;
-        remove_path(backup_cleanup_target(&state.backup_path))?;
-        remove_path(&state.guardian_path)?;
+        // Backup and guardian payload removal is best-effort (e.g., locked by a
+        // still-exiting guardian process or antivirus); always remove
+        // transaction.json so subsequent startups do not loop on terminal state.
+        remove_path_logged(backup_cleanup_target(&state.backup_path));
+        remove_path_logged(&state.guardian_path);
         remove_path(&paths.state)?;
         remove_path(&paths.secret)?;
     }
@@ -271,7 +274,7 @@ pub(super) fn clean_orphan_storage(paths: &HealthPaths) -> AppResult<()> {
                     "Updater orphan cleanup escaped its storage directory",
                 ));
             }
-            remove_path(&path)?;
+            remove_path_logged(&path);
         }
     }
     reject_storage_path_components(&paths.root, &paths.secret)?;
