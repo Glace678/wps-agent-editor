@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import type {
+  Cell as FortuneCell,
+  Sheet as FortuneSheet,
+  SingleRange as FortuneSingleRange,
+} from '@fortune-sheet/core'
 import {
   documentBridge,
   setDocumentBridgeModuleLoadersForTesting,
@@ -805,7 +810,7 @@ async function verifyExcelAndPdfAdapters(): Promise<void> {
   )
   assert.equal(separateRecalcCount, 0)
 
-  // Batch set_cells supports cross-sheet A1 refs and folds calculateFormula into one batchCallApis transaction
+  // Batch set_cells supports cross-sheet A1 refs and folds whole-workbook calculateFormula into one batchCallApis transaction
   const batchExcel = await documentBridge.execute({
     action: 'setCells',
     cells: [
@@ -818,11 +823,12 @@ async function verifyExcelAndPdfAdapters(): Promise<void> {
   assert.equal(batchTransactions.length, 2)
   assert.deepEqual(
     batchTransactions[1].map((c) => c.name),
-    ['setCellValue', 'setCellValue', 'calculateFormula', 'calculateFormula'],
+    ['setCellValue', 'setCellValue', 'calculateFormula'],
   )
+  assert.deepEqual(batchTransactions[1][2].args, [])
   assert.equal(batchExcel.updated[1].sheet, 'Summary')
   assert.equal(batchExcel.updated[1].ref, 'A2')
-  assert.equal(batchedRecalcCount, 3)
+  assert.equal(batchedRecalcCount, 2)
   assert.equal(separateRecalcCount, 0)
 
   // Calling Word-only action on Excel returns helpful error (not "Word editor not ready")
@@ -4091,16 +4097,15 @@ async function verifyExcelRollbackGenerationEchoAndRichText(): Promise<void> {
     const rollbackBatch = batchCallsLog[2]
     assert.deepEqual(
       rollbackBatch.map((c) => c.name),
-      ['setCellValue', 'clearCell', 'clearCell', 'setCellValue', 'calculateFormula', 'calculateFormula'],
-      'rollback batch must contain reverse-order restores (with clearCell before rich-text cell restore) followed by per-sheet calculateFormula calls',
+      ['setCellValue', 'clearCell', 'clearCell', 'setCellValue', 'calculateFormula'],
+      'rollback batch must contain reverse-order restores (with clearCell before rich-text cell restore) followed by whole-workbook calculateFormula on multi-sheet workbooks',
     )
     // Verify reverse order targets: Sales!B1 (0,1), Summary!A1 (0,0), Sales!A1 clear+set (0,0)
     assert.deepEqual(rollbackBatch[0].args.slice(0, 2), [0, 1])
     assert.deepEqual(rollbackBatch[1].args, [0, 0, { id: 's2' }])
     assert.deepEqual(rollbackBatch[2].args, [0, 0, { id: 's1' }])
     assert.deepEqual(rollbackBatch[3].args.slice(0, 2), [0, 0])
-    assert.deepEqual(rollbackBatch[4].args, ['s1'])
-    assert.deepEqual(rollbackBatch[5].args, ['s2'])
+    assert.deepEqual(rollbackBatch[4].args, [])
 
     // Rich-text cell object restored intact (not flattened to plain string) and unfrozen clone
     assert.deepEqual(sheet1Data[0][0], frozenRichCell)
@@ -9490,6 +9495,117 @@ async function verifyPdfVirtualBatchStateAndRevisionGuards(): Promise<void> {
   }
 }
 
+async function verifyCrossSheetInactiveWriteAndTopologicalRecalc(): Promise<void> {
+  const fortuneCore = await import('@fortune-sheet/core')
+  const s1Data: Array<Array<FortuneCell | null>> = [
+    [
+      { v: 10, m: '10', ct: { fa: 'General', t: 'n' } },
+      { v: 20, m: '20', f: '=A1*2', ct: { fa: 'General', t: 'n' } },
+      { v: 200, m: '200', f: '=Sheet2!B1*2', ct: { fa: 'General', t: 'n' } },
+    ],
+  ]
+  const s2Data: Array<Array<FortuneCell | null>> = [
+    [
+      { v: 10, m: '10', ct: { fa: 'General', t: 'n' } },
+      { v: 100, m: '100', f: '=A1*10', ct: { fa: 'General', t: 'n' } },
+      null,
+    ],
+  ]
+  const s1: FortuneSheet = {
+    id: 's1',
+    name: 'Sheet1',
+    order: 0,
+    status: 1,
+    row: 1,
+    column: 3,
+    data: s1Data,
+    calcChain: [
+      { r: 0, c: 1, id: 's1', func: [true, 20, '=A1*2'] },
+      { r: 0, c: 2, id: 's1', func: [true, 200, '=Sheet2!B1*2'] },
+    ],
+  }
+  const s2: FortuneSheet = {
+    id: 's2',
+    name: 'Sheet2',
+    order: 1,
+    status: 0,
+    row: 1,
+    column: 3,
+    data: s2Data,
+    calcChain: [
+      { r: 0, c: 1, id: 's2', func: [true, 100, '=A1*10'] },
+    ],
+  }
+  const ctx = fortuneCore.defaultContext({} as Parameters<typeof fortuneCore.defaultContext>[0])
+  fortuneCore.ensureSheetIndex([s1, s2], () => 'sheet_fallback')
+  ctx.luckysheetfile = [s1, s2]
+  ctx.currentSheetId = 's1'
+  ctx.allowEdit = true
+  fortuneCore.setFormulaCellInfoMap(ctx, s1.calcChain!, s1Data)
+  fortuneCore.setFormulaCellInfoMap(ctx, s2.calcChain!, s2Data)
+
+  const liveWorkbook = {
+    getAllSheets: () => ctx.luckysheetfile,
+    getSheet: (opts?: { id?: string; index?: number }) => fortuneCore.api.getSheet(ctx, opts),
+    getCellValue: (r: number, c: number, opts?: { id?: string; type?: 'v' | 'm' | 'f' }) =>
+      fortuneCore.api.getCellValue(ctx, r, c, opts),
+    setCellValue: (r: number, c: number, v: unknown, opts?: { id?: string }) => {
+      fortuneCore.api.setCellValue(ctx, r, c, v as never, null, opts)
+    },
+    clearCell: (r: number, c: number, opts?: { id?: string }) => {
+      fortuneCore.api.setCellValue(ctx, r, c, null, null, opts)
+    },
+    calculateFormula: (id?: string, range?: FortuneSingleRange) => {
+      fortuneCore.api.calculateFormula(ctx, id, range)
+    },
+  }
+
+  // 1. setExcelCellValue on inactive Sheet2!A1 updates Sheet2!B1 and cross-sheet Sheet1!C1 without polluting Sheet1!B1
+  const singleRes = setExcelCellValue(liveWorkbook as never, {
+    action: 'setCellValue',
+    ref: 'Sheet2!A1',
+    value: 25,
+  })
+  assert.equal(singleRes.success, true)
+  assert.equal(ctx.currentSheetId, 's1')
+  assert.equal(s2Data[0][1]?.v, 250, 'Sheet2!B1 must recalculate to 250')
+  assert.equal(s1Data[0][2]?.v, 500, 'cross-sheet Sheet1!C1 must refresh to 500')
+  assert.equal(s1Data[0][1]?.v, 20, 'active Sheet1!B1 must remain 20')
+  assert.equal(s1Data[0][1]?.f, '=A1*2', 'active Sheet1!B1 formula must remain intact')
+
+  // 2. setExcelCellsBatch writing a new formula on inactive Sheet2!C1 and updating Sheet2!A1
+  const batchRes = setExcelCellsBatch(liveWorkbook as never, {
+    action: 'setCells',
+    cells: [
+      { ref: 'Sheet2!A1', value: 4 },
+      { ref: 'Sheet2!C1', value: '=B1+5' },
+    ],
+  })
+  assert.equal(batchRes.success, true)
+  assert.equal(s2Data[0][1]?.v, 40, 'Sheet2!B1 must recalculate to 40')
+  assert.equal(s2Data[0][2]?.f, '=B1+5', 'formula written to inactive Sheet2!C1')
+  assert.equal(s2Data[0][2]?.v, 45, 'Sheet2!C1 must evaluate to 45')
+  assert.equal(s1Data[0][2]?.v, 80, 'cross-sheet Sheet1!C1 must refresh to 80')
+  assert.equal(s1Data[0][1]?.f, '=A1*2', 'active Sheet1!B1 formula untouched')
+
+  // 3. Rollback on inactive Sheet2 restores Sheet2!A1 and refreshes cross-sheet Sheet1!C1
+  const { captureExcelCommandRollbackEntries, rollbackExcelCellWrites } = await import(
+    '../src/lightweight-office/agent/excel-document-ops'
+  )
+  const cmd = { action: 'setCellValue' as const, ref: 'Sheet2!A1', value: 9 }
+  const rollbackEntries = captureExcelCommandRollbackEntries(liveWorkbook as never, cmd)
+  assert.ok(rollbackEntries && rollbackEntries.length === 1)
+  const mutateRes = setExcelCellValue(liveWorkbook as never, cmd)
+  assert.equal(mutateRes.success, true)
+  assert.equal(s2Data[0][1]?.v, 90)
+  assert.equal(s1Data[0][2]?.v, 180)
+  const rolledBack = rollbackExcelCellWrites(liveWorkbook as never, rollbackEntries)
+  assert.equal(rolledBack, true)
+  assert.equal(s2Data[0][0]?.v, 4, 'Sheet2!A1 restored to 4')
+  assert.equal(s2Data[0][1]?.v, 40, 'Sheet2!B1 recalculated back to 40')
+  assert.equal(s1Data[0][2]?.v, 80, 'cross-sheet Sheet1!C1 recalculated back to 80')
+}
+
 async function main(): Promise<void> {
   await verifyVisibleWordOperations()
   await verifyEnhancedWordOperations()
@@ -9526,6 +9642,7 @@ async function main(): Promise<void> {
   await verifyMultiTargetRunBindingsExecutionLedgerAndRollback()
   await verifyLazyModuleLoadingAndRetryContracts()
   await verifyPdfVirtualBatchStateAndRevisionGuards()
+  await verifyCrossSheetInactiveWriteAndTopologicalRecalc()
   console.log('PASS visible Word, Excel, PDF, presentation, and code Agent document operations')
 }
 

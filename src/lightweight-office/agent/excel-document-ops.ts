@@ -1421,11 +1421,47 @@ function restoreCellSnapshot(
   }
 }
 
+function hasMultipleSheets(workbook: WorkbookInstance): boolean {
+  if (typeof workbook.getAllSheets !== 'function') {
+    return false
+  }
+  const sheets = workbook.getAllSheets()
+  return Array.isArray(sheets) && sheets.length > 1
+}
+
+function buildRecalculateApiCalls(
+  workbook: WorkbookInstance,
+  sheetIds: Iterable<string | undefined>,
+): Array<{ name: string; args: unknown[] }> {
+  if (typeof workbook.calculateFormula !== 'function') {
+    return []
+  }
+  if (hasMultipleSheets(workbook)) {
+    return [{ name: 'calculateFormula', args: [] }]
+  }
+  const calls: Array<{ name: string; args: unknown[] }> = []
+  const uniqueSheetIds = new Set(sheetIds)
+  for (const id of uniqueSheetIds) {
+    calls.push({ name: 'calculateFormula', args: id ? [id] : [] })
+  }
+  return calls
+}
+
 function recalculateSheets(
   workbook: WorkbookInstance,
   sheetIds: Iterable<string | undefined>,
 ): void {
-  if (typeof workbook.calculateFormula !== 'function') return
+  if (typeof workbook.calculateFormula !== 'function') {
+    return
+  }
+  if (hasMultipleSheets(workbook)) {
+    try {
+      workbook.calculateFormula()
+    } catch {
+      /* ignore recalculation errors on mock instances */
+    }
+    return
+  }
   const uniqueSheetIds = new Set(sheetIds)
   for (const id of uniqueSheetIds) {
     try {
@@ -1852,11 +1888,9 @@ export function rollbackExcelCellWrites(
           : [entry.row, entry.col, valueToRestore],
       })
     }
-    if (typeof workbook.calculateFormula === 'function') {
-      const sheetIds = new Set(entries.map((e) => e.sheetId))
-      for (const id of sheetIds) {
-        apiCalls.push({ name: 'calculateFormula', args: id ? [id] : [] })
-      }
+    const recalcCalls = buildRecalculateApiCalls(workbook, entries.map((e) => e.sheetId))
+    for (const call of recalcCalls) {
+      apiCalls.push(call)
     }
     try {
       workbook.batchCallApis(apiCalls)
@@ -1904,23 +1938,12 @@ export function setExcelCellValue(
   if (typeof workbook.batchCallApis === 'function') {
     const apiCalls: Array<{ name: string; args: unknown[] }> = [
       ...buildCellWriteApiCalls(workbook, resolved),
+      ...buildRecalculateApiCalls(workbook, [resolved.sheetId]),
     ]
-    if (typeof workbook.calculateFormula === 'function') {
-      apiCalls.push({
-        name: 'calculateFormula',
-        args: resolved.sheetId ? [resolved.sheetId] : [],
-      })
-    }
     workbook.batchCallApis(apiCalls)
   } else {
     applyCellWrite(workbook, resolved.row, resolved.col, resolved.value, resolved.sheetId)
-    if (typeof workbook.calculateFormula === 'function') {
-      try {
-        workbook.calculateFormula(resolved.sheetId)
-      } catch {
-        /* ignore recalculation errors on mock instances */
-      }
-    }
+    recalculateSheets(workbook, [resolved.sheetId])
   }
 
   const receipt = readCellReceipt(workbook, resolved)
@@ -1986,15 +2009,10 @@ export function setExcelCellsBatch(
   }
 
   if (typeof workbook.batchCallApis === 'function') {
-    const apiCalls: Array<{ name: string; args: unknown[] }> = resolvedWrites.flatMap((w) =>
-      buildCellWriteApiCalls(workbook, w),
-    )
-    if (typeof workbook.calculateFormula === 'function') {
-      const sheetIds = new Set(resolvedWrites.map((w) => w.sheetId))
-      for (const id of sheetIds) {
-        apiCalls.push({ name: 'calculateFormula', args: id ? [id] : [] })
-      }
-    }
+    const apiCalls: Array<{ name: string; args: unknown[] }> = [
+      ...resolvedWrites.flatMap((w) => buildCellWriteApiCalls(workbook, w)),
+      ...buildRecalculateApiCalls(workbook, resolvedWrites.map((w) => w.sheetId)),
+    ]
     workbook.batchCallApis(apiCalls)
   } else {
     const applied: Array<{ write: ResolvedCellWrite; previousSnapshot: CellRollbackSnapshot }> = []
