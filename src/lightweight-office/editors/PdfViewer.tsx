@@ -97,6 +97,7 @@ import {
   resolvePendingConflictReload,
   type PendingConflictReload,
 } from '../pdf/pdf-conflict-reload'
+import type { DocumentSaveHandler } from '../utils/save-conflict'
 
 interface PdfViewerProps {
   filePath: string
@@ -104,7 +105,7 @@ interface PdfViewerProps {
   onDirty?: () => void
   onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess: (savedPath?: string) => void
-  onRegisterSave: (fn: (() => Promise<void>) | null) => void
+  onRegisterSave: (fn: DocumentSaveHandler | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
   onRegisterUndo?: (fn: (() => boolean) | null) => void
   onRegisterRedo?: (fn: (() => boolean) | null) => void

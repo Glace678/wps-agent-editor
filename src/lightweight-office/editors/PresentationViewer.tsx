@@ -35,6 +35,7 @@ import { usePresentationSlides } from './use-presentation-slides'
 import { usePresentationStageLayout } from './use-presentation-stage-layout'
 import { PresentationSlideNavigator, type SidebarView } from './PresentationSlideNavigator'
 import { PresentationSlideshowControls, PresentationZoomControls } from './PresentationToolbarPlayback'
+import type { DocumentSaveHandler } from '../utils/save-conflict'
 
 interface PresentationViewerProps {
   filePath: string
@@ -42,7 +43,7 @@ interface PresentationViewerProps {
   onDirty?: () => void
   onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess?: (savedPath?: string) => void
-  onRegisterSave?: (fn: (() => Promise<void>) | null) => void
+  onRegisterSave?: (fn: DocumentSaveHandler | null) => void
   onRegisterSaveAs?: (fn: (() => Promise<void>) | null) => void
   onRegisterPrint?: (fn: (() => void) | null) => void
   onRegisterUndo?: (fn: (() => boolean) | null) => void

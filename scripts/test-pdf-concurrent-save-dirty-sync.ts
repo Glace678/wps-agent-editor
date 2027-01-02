@@ -217,7 +217,7 @@ async function runTests(): Promise<void> {
       const rootEl = dom.window.document.querySelector('#host')!
       const reactRoot = createRoot(rootEl)
 
-      let registeredSave: (() => Promise<void>) | null = null
+      let registeredSave: (() => Promise<unknown>) | null = null
       let saveSuccessCalls = 0
       let dirtyCalls = 0
       let tabDirty = true

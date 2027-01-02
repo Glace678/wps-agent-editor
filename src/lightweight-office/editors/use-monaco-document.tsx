@@ -25,7 +25,7 @@ import { installFixedVerticalScrollbar } from '../utils/code-fixed-scrollbar'
 import { notifyCodeEditorMounted, notifyCodeEditorUnmounted, registerMonacoIdleTeardownHook } from '../utils/code-monaco-environment'
 import { configureMonaco } from '../utils/code-monaco-setup'
 import { ensureMonacoLanguage } from '../utils/monaco-languages'
-import type { FileBaselineStat } from '../utils/save-conflict'
+import type { DocumentSaveHandler, FileBaselineStat } from '../utils/save-conflict'
 import type { CodeCommand } from './CodeEditor'
 
 export function isValidUtf8Bytes(bytes: Uint8Array): boolean {
@@ -428,7 +428,7 @@ export function installMonacoAnimationGuards(
 }
 
 export interface MonacoDocumentActionHandlers {
-  saveCurrentRef: React.MutableRefObject<() => Promise<void>>
+  saveCurrentRef: React.MutableRefObject<DocumentSaveHandler>
   printCurrentRef?: React.MutableRefObject<(() => void) | undefined>
   onShellNextTabRef: React.MutableRefObject<(() => void) | undefined>
   onShellPreviousTabRef: React.MutableRefObject<(() => void) | undefined>

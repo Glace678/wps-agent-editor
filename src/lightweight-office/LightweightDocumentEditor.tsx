@@ -26,6 +26,8 @@ import {
 } from './utils/external-change'
 import {
   registerSaveConflictDialogHandler,
+  type DocumentSaveHandler,
+  type DocumentSaveOutcome,
   type SaveConflictDialogRequest,
   type SaveConflictResolution,
 } from './utils/save-conflict'
@@ -348,7 +350,7 @@ export function LightweightDocumentEditor() {
   const setCurrentFile = useEditorStore((s) => s.setCurrentFile)
   const sessionHydrated = useFileSessionStore((state) => state.hydrated)
   const setSessionDocuments = useFileSessionStore((state) => state.setDocuments)
-  const saveRef = useRef<(() => Promise<void>) | null>(null)
+  const saveRef = useRef<DocumentSaveHandler | null>(null)
   const saveTabIdRef = useRef<string | null>(null)
   const printRef = useRef<(() => void) | null>(null)
   const printTabIdRef = useRef<string | null>(null)
@@ -544,7 +546,7 @@ export function LightweightDocumentEditor() {
     tab: TabItem,
     isCurrent: () => boolean = () => true,
     options?: { allowSwitchFromDiscarded?: boolean },
-  ) => {
+  ): Promise<DocumentSaveOutcome> => {
     if (tab.id !== activeTabIdRef.current) {
       const activeTab = tabsRef.current.find((item) => item.id === activeTabIdRef.current)
       const activeRevision = activeTab ? (draftRevisions.current.get(activeTab.id) ?? 0) : 0
@@ -576,25 +578,35 @@ export function LightweightDocumentEditor() {
         && sameDocumentPath(activePath, tab.path)
         && activeTabIdRef.current === tab.id
       ) {
-        await save()
+        const saveResult = await save()
         syncActiveDirty()
         // Only the editor can assert that the snapshot it wrote is still its
         // latest content. A fulfilled no-op (cancelled Save As, missing
         // instance, etc.) must not close a tab that remains dirty.
         const latest = tabsRef.current.find((item) => item.id === tab.id)
-        if (latest?.dirty) throw new Error('The document did not report a completed save')
-        return
+        if (latest?.dirty) {
+          throw new Error('The document did not report a completed save')
+        }
+        return saveResult === 'reloaded' ? 'reloaded' : 'saved'
       }
       await new Promise((resolve) => window.setTimeout(resolve, SAVE_HANDLER_POLL_INTERVAL_MS))
     }
-    if (isCurrent()) throw new Error('Document save handler was not registered before the close timeout')
+    if (isCurrent()) {
+      throw new Error('Document save handler was not registered before the close timeout')
+    }
+    return 'saved'
   }, [activateTab, syncActiveDirty])
 
   const handleDialogSave = useCallback(async () => {
-    if (!savePromptTab) return
-    await saveTab(savePromptTab)
-    performCloseTab(savePromptTab.id)
+    if (!savePromptTab) {
+      return
+    }
+    const outcome = await saveTab(savePromptTab)
     setSavePromptTab(null)
+    if (outcome === 'reloaded') {
+      return
+    }
+    performCloseTab(savePromptTab.id)
   }, [performCloseTab, savePromptTab, saveTab])
 
   const handleDialogDontSave = useCallback(() => {
@@ -719,10 +731,14 @@ export function LightweightDocumentEditor() {
   const handleGuardSave = useCallback(async () => {
     const tab = guardPromptTab
     const prompt = guardResolveRef.current
-    if (!tab || !prompt) return
+    if (!tab || !prompt) {
+      return
+    }
     const isCurrent = () => guardResolveRef.current === prompt
-    await saveTab(tab, isCurrent, { allowSwitchFromDiscarded: true })
-    if (isCurrent()) prompt('save')
+    const outcome = await saveTab(tab, isCurrent, { allowSwitchFromDiscarded: true })
+    if (isCurrent()) {
+      prompt(outcome === 'reloaded' ? 'cancel' : 'save')
+    }
   }, [guardPromptTab, saveTab])
 
   const handleGuardDontSave = useCallback(() => {
@@ -847,10 +863,17 @@ export function LightweightDocumentEditor() {
   }, [savePromptTab, syncActiveDirty])
 
   const saveBeforeNavigate = useCallback(async () => {
-    if (!navigationPrompt) return
-    await saveTab(navigationPrompt.tab, () => navigationPromptRef.current === navigationPrompt)
-    if (navigationPromptRef.current !== navigationPrompt) return
+    if (!navigationPrompt) {
+      return
+    }
+    const outcome = await saveTab(navigationPrompt.tab, () => navigationPromptRef.current === navigationPrompt)
+    if (navigationPromptRef.current !== navigationPrompt) {
+      return
+    }
     clearNavigationPrompt()
+    if (outcome === 'reloaded') {
+      return
+    }
     navigationPrompt.open()
   }, [clearNavigationPrompt, navigationPrompt, saveTab])
 
@@ -931,7 +954,7 @@ export function LightweightDocumentEditor() {
     tabs,
   ])
 
-  const handleRegisterSave = useCallback((fn: (() => Promise<void>) | null) => {
+  const handleRegisterSave = useCallback((fn: DocumentSaveHandler | null) => {
     registerDocumentHandler(saveRef, saveTabIdRef, activeTabIdRef, resolvedTabId, fn)
   }, [resolvedTabId])
 

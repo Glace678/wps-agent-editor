@@ -21,6 +21,8 @@ import {
   isFileConflictError,
   resolveFileConflictChoice,
   toSaveBaseline,
+  type DocumentSaveHandler,
+  type DocumentSaveOutcome,
 } from '../utils/save-conflict'
 
 export type PdfExportFormat = 'pdf' | 'png'
@@ -102,7 +104,7 @@ interface PdfSaveInputs {
   getPageCount?: () => number
   onSaveSuccess: (savedPath?: string) => void
   onJournalState?: (state: { canUndo: boolean; canRedo: boolean }) => void
-  onRegisterSave: (save: (() => Promise<void>) | null) => void
+  onRegisterSave: (save: DocumentSaveHandler | null) => void
 }
 
 export async function buildPdfExportBytes({
@@ -325,7 +327,7 @@ export function usePdfSave({
     isCleanAtEpoch, language, mutationQueueRef, onSaveSuccess, preserveViewForReload, releaseUnusedTargetGrant,
     setCurrentFile])
 
-  const saveDocument = useCallback(async () => {
+  const saveDocument = useCallback(async (): Promise<DocumentSaveOutcome | void> => {
     const client = clientRef.current
     if (!client || savingOwner.current === client) {
       throw new MuPdfClientError('save-unavailable', 'The PDF is not ready to save or a save is already in progress')
@@ -362,7 +364,7 @@ export function usePdfSave({
           awaitingConflictReload = true
           await pendingReload.promise
         }
-        return
+        return 'reloaded'
       }
       let writeTargetPath = target.path
       let sameTarget = samePath(writeTargetPath, filePath)
@@ -484,16 +486,17 @@ export function usePdfSave({
           awaitingConflictReload = true
           await pendingReload.promise
         }
-        return
+        return 'reloaded'
       }
       if (!outcome.saved) return
       if (sameTarget) {
         if (outcome.pendingDrain) {
           await drainAndSyncSavedDirty(client, current, outcome.epoch)
         }
-        return
+        return 'saved'
       }
       await commitSaveAsTarget(writeTargetPath, client, current, outcome.epoch, outcome.needsFollowUp)
+      return 'saved'
     } catch (cause) {
       if (!awaitingConflictReload && current() && !(cause instanceof MuPdfClientError && cause.code === 'save-cancelled')) {
         void alertDialog(errorMessage(cause))

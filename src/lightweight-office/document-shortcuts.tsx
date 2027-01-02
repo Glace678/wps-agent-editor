@@ -14,6 +14,7 @@ import { documentBridge, type WordEditMenuAction } from './agent/document-bridge
 import { isImageFile } from './utils/file-io'
 import { preloadEditorForPath } from './utils/editor-preload'
 import { handleBinaryDocSave, type BinaryDocKind } from './utils/binary-doc-save'
+import type { DocumentSaveHandler } from './utils/save-conflict'
 import { useModalDialog } from '@/lib/use-modal-dialog'
 import { invokeDocumentZoomCommand } from '@/components/layout/modules/DocumentZoom'
 
@@ -215,7 +216,7 @@ const WORD_DELEGATED_ACTIONS: readonly OfficeActionId[] = [
  */
 export function useBinaryDocShortcuts(
   kind: BinaryDocKind | null,
-  saveRef: MutableRefObject<(() => Promise<void>) | null>,
+  saveRef: Readonly<{ current: DocumentSaveHandler | null }>,
   tabNav?: {
     nextTab: () => void
     previousTab: () => void

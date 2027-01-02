@@ -32,6 +32,8 @@ import {
   readFileBaselineStat,
   resolveFileConflictChoice,
   toSaveBaseline,
+  type DocumentSaveHandler,
+  type DocumentSaveOutcome,
   type FileBaselineStat,
 } from '../utils/save-conflict'
 import { selectGuardedSaveAsPath } from '../utils/save-as-guard'
@@ -76,7 +78,7 @@ interface CodeEditorProps {
   onDirty: () => void
   onDirtyChange?: (dirty: boolean) => void
   onSaveSuccess: (savedPath?: string) => void
-  onRegisterSave: (save: (() => Promise<void>) | null) => void
+  onRegisterSave: (save: DocumentSaveHandler | null) => void
   onRegisterPrint?: (print: (() => void) | null) => void
   onShellNextTab?: () => void
   onShellPreviousTab?: () => void
@@ -213,9 +215,9 @@ export function CodeEditor({
     }
   }, [])
 
-  const saveCurrent = useCallback((): Promise<void> => {
+  const saveCurrent = useCallback((): Promise<DocumentSaveOutcome | void> => {
     const requestedPath = filePathRef.current
-    const save = saveChainRef.current.then(async () => {
+    const save = saveChainRef.current.then(async (): Promise<DocumentSaveOutcome | void> => {
       if (unmountedRef.current || !isSamePath(filePathRef.current, requestedPath)) return
       const model = modelRef.current
       if (!model) return
@@ -232,7 +234,7 @@ export function CodeEditor({
 
       let writePath = targetPath
       let cancelledSaveAs = false
-      const reloadCodeFromDisk = async (): Promise<void> => {
+      const reloadCodeFromDisk = async (): Promise<DocumentSaveOutcome | void> => {
         invalidatePreparedFileCache(targetPath)
         evictCachedCodeModel(targetPath)
         const statPromise = readFileBaselineStat(targetPath, (path) => desktopApi.files.stat(path))
@@ -254,6 +256,7 @@ export function CodeEditor({
         savedAlternativeVersionIdRef.current = readMonacoAlternativeVersionId(model)
         documentBridge.setPlainText(nextText, targetPath, 'system')
         onSaveSuccess()
+        return 'reloaded'
       }
       try {
         if (targetPath) {
@@ -266,8 +269,7 @@ export function CodeEditor({
           })
           if (!isStillCurrent()) return
           if (decision === 'reload') {
-            await reloadCodeFromDisk()
-            return
+            return await reloadCodeFromDisk()
           }
           if (decision === 'save-as') {
             const defaultName = baseName(targetPath) || 'file.txt'
@@ -308,8 +310,7 @@ export function CodeEditor({
           if (choice === 'overwrite') {
             await desktopApi.documents.saveText(writePath, savedValue, 'utf-8', { forceOverwrite: true })
           } else if (choice === 'reload') {
-            await reloadCodeFromDisk()
-            return
+            return await reloadCodeFromDisk()
           } else if (choice === 'save-as') {
             const defaultName = baseName(targetPath) || 'file.txt'
             const selected = await selectGuardedSaveAsPath(defaultName, targetPath)
@@ -344,9 +345,10 @@ export function CodeEditor({
         if (isSaveAs) {
           onSaveSuccess(writePath)
           setCurrentFile(writePath, baseName(writePath))
-          return
+          return 'saved'
         }
         onSaveSuccess()
+        return 'saved'
       } catch (error) {
         if (!cancelledSaveAs && !unmountedRef.current && isSamePath(filePathRef.current, targetPath)) {
           setStatus(t('recentFiles.errorOperationFailed'))
@@ -355,7 +357,7 @@ export function CodeEditor({
       }
     })
     // Failure belongs to the individual caller and must not block the next save.
-    saveChainRef.current = save.catch(() => undefined)
+    saveChainRef.current = save.then(() => undefined, () => undefined)
     return save
   }, [onSaveSuccess, setCurrentFile, t])
 
