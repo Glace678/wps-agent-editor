@@ -729,29 +729,36 @@ impl ConversationStore {
         // files can be cleaned up through `delete`.
         let path = self.record_path(id);
         let backup = path.with_file_name(format!("{id}.json.bak"));
-        let mut removed_any_file = false;
-        for target in [&path, &backup] {
-            match fs::remove_file(target) {
-                Ok(()) => removed_any_file = true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    if removed_any_file {
-                        self.write_epoch.fetch_add(1, Ordering::AcqRel);
-                    }
+        let removed_primary = match fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        let removed_backup = match fs::remove_file(&backup) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                if removed_primary || present {
+                    log::warn!(
+                        "Could not remove conversation backup {} while deleting {id}: {error}",
+                        backup.display()
+                    );
+                    false
+                } else {
                     return Err(error.into());
                 }
             }
-        }
+        };
 
         if !present {
-            if !removed_any_file {
+            if !removed_primary && !removed_backup {
                 return Ok(false);
             }
             self.write_epoch.fetch_add(1, Ordering::AcqRel);
             return Ok(true);
         }
 
-        // The record files are already unlinked from disk (commit point);
+        // The primary record file is already unlinked from disk (commit point);
         // update in-memory summaries and advance `write_epoch` unconditionally,
         // then best-effort persist the derived `index.json` without failing the
         // delete so callers always evict caches and clean up UI state.
@@ -1723,5 +1730,90 @@ mod concurrency_tests {
             .map(|item| item.id.as_str())
             .collect();
         assert_eq!(final_ids, expected_ids);
+    }
+
+    #[test]
+    fn delete_completes_cleanup_when_backup_unlink_fails_after_primary_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConversationStore::new(temp.path().join("data"), temp.path()).unwrap();
+        let id = "conv-backup-delete-error";
+
+        store
+            .save(ConversationSaveRequest {
+                id: id.into(),
+                title: Some("Backup Error Test".into()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "hello".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: Some(1_700_000_000_000),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                }],
+            })
+            .unwrap();
+        assert!(store.record_path(id).is_file());
+
+        // Occupy `{id}.json.bak` with a non-empty directory so `fs::remove_file`
+        // deterministically returns a non-NotFound error on all platforms.
+        let backup = store
+            .record_path(id)
+            .with_file_name(format!("{id}.json.bak"));
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("blocker.txt"), b"prevent unlink").unwrap();
+
+        let deleted = store.delete(id).unwrap();
+        assert!(deleted);
+        assert!(!store.record_path(id).exists());
+        assert!(store.list().iter().all(|summary| summary.id != id));
+
+        let err = store.get(id).unwrap_err();
+        assert_eq!(err.code, crate::error::codes::NOT_FOUND);
+
+        let index_bytes = fs::read(&*store.index_path).unwrap();
+        let parsed_index: ConversationIndex =
+            decode_versioned_json(&index_bytes, "conversation index").unwrap();
+        assert!(parsed_index
+            .conversations
+            .iter()
+            .all(|summary| summary.id != id));
+
+        // Pure orphan `.bak` cleanup (`!removed_primary && !present`) still
+        // surfaces the backup deletion error explicitly.
+        assert!(store.delete(id).is_err());
+    }
+
+    #[test]
+    fn delete_returns_error_when_primary_unlink_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ConversationStore::new(temp.path().join("data"), temp.path()).unwrap();
+        let id = "conv-primary-delete-error";
+
+        store
+            .save(ConversationSaveRequest {
+                id: id.into(),
+                title: Some("Primary Error Test".into()),
+                messages: vec![ConversationMessage {
+                    role: ChatRole::User,
+                    content: "hello".into(),
+                    attachments: None,
+                    tool_calls: None,
+                    timestamp: Some(1_700_000_000_000),
+                    cache_usage: None,
+                    provider_id: None,
+                    model: None,
+                }],
+            })
+            .unwrap();
+
+        let primary = store.record_path(id);
+        fs::remove_file(&primary).unwrap();
+        fs::create_dir_all(&primary).unwrap();
+        fs::write(primary.join("blocker.txt"), b"prevent unlink").unwrap();
+
+        assert!(store.delete(id).is_err());
+        assert!(store.list().iter().any(|summary| summary.id == id));
     }
 }
