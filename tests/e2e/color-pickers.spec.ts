@@ -1,6 +1,7 @@
 import { expect, test, type Page } from './support/browser-acceptance'
 import path from 'node:path'
 import ExcelJS from 'exceljs'
+import JSZip from 'jszip'
 import { createMinimalPagedDocx } from './support/minimal-docx'
 import { selfValidateMockPayloads, validateMockResponses } from './support/mock-payloads'
 
@@ -43,14 +44,19 @@ const MODELED_COMMANDS = new Set([
   'agents_conversations_import_codex',
 ])
 
-async function installWordDesktopMock(page: Page, workbook: number[] | null = null): Promise<void> {
-  const bytes = await createMinimalPagedDocx(3)
+async function installWordDesktopMock(
+  page: Page,
+  workbook: number[] | null = null,
+  customDocxBytes?: Uint8Array,
+): Promise<void> {
+  const bytes = customDocxBytes ?? await createMinimalPagedDocx(3)
   await page.addInitScript(({ fixtureBytes, modeled, workbook }) => {
     const callbacks = new Map<number, (payload: unknown) => void>()
     let callbackId = 0
     const invocations: Array<{ command: string; args?: unknown; handled: boolean }> = []
     // D2: record every mock response for runtime contract validation.
     const mockResponses: Array<{ command: string; result: unknown }> = []
+    const savedDocxSnapshots: number[][] = []
     const encodeWae1 = (metadata: unknown, payload: Uint8Array) => {
       const meta = new TextEncoder().encode(JSON.stringify(metadata))
       const out = new Uint8Array(8 + meta.length + payload.length)
@@ -76,8 +82,17 @@ async function installWordDesktopMock(page: Page, workbook: number[] | null = nu
             openFiles: [{ path: '/mock/test.docx', grantId: 'word-grant' }, ...(workbook ? [{ path: '/mock/second.xlsx', grantId: 'sheet-grant' }] : [])],
             activeFile: '/mock/test.docx',
           }
-        case 'files_session_save':
-        case 'documents_save_binary': return null
+        case 'files_session_save': return null
+        case 'documents_save_binary': {
+          if (args instanceof Uint8Array) {
+            savedDocxSnapshots.push(Array.from(args))
+          } else if (args instanceof ArrayBuffer) {
+            savedDocxSnapshots.push(Array.from(new Uint8Array(args)))
+          } else if (Array.isArray(args)) {
+            savedDocxSnapshots.push(args.map(Number))
+          }
+          return null
+        }
         case 'files_list':
         case 'files_search':
         case 'files_get_recent': return []
@@ -126,6 +141,7 @@ async function installWordDesktopMock(page: Page, workbook: number[] | null = nu
     Object.assign(window, {
       __WAE_INVOKED_COMMANDS__: invocations,
       __WAE_MOCK_RESPONSES__: mockResponses,
+      __WAE_SAVED_DOCX_SNAPSHOTS__: savedDocxSnapshots,
       __TAURI_INTERNALS__: {
         invoke,
         transformCallback(callback: (payload: unknown) => void) {
@@ -275,12 +291,33 @@ test('Word color picker installs palette, custom wheel, and reset behavior', asy
       iconColor: { value: '#000000' },
     }
     const calls: Array<string | null> = []
+    let unsetCalls = 0
+    let unsetReturnValue = true
+    let toolbarStateUpdates = 0
+    const fieldAnnotationCalls: Array<[string | null, boolean | undefined]> = []
+    const activeEditor = {
+      isEditable: true,
+      commands: {
+        unsetColor: () => {
+          unsetCalls += 1
+          return unsetReturnValue
+        },
+        setFieldAnnotationsTextColor: (value: string | null, preserveSelection?: boolean) => {
+          fieldAnnotationCalls.push([value, preserveSelection])
+          return true
+        },
+      },
+    }
     const toolbar = {
+      activeEditor,
       toolbarContainer: owner,
       toolbarItems: [item],
       overflowItems: [],
       getToolbarItemByName: () => item,
       emitCommand: ({ argument }: { argument: string | null }) => calls.push(argument),
+      updateToolbarState: () => {
+        toolbarStateUpdates += 1
+      },
     }
     const cleanup = installWordFontColorPicker({ toolbar, root: owner, language: 'zh-CN' })
     const waitFor = async (fn: () => boolean, timeout = 2000) => {
@@ -325,20 +362,59 @@ test('Word color picker installs palette, custom wheel, and reset behavior', asy
     await waitFor(() => item.iconColor.value === '#F00F00')
     custom.remove()
 
+    // Read-only editor must not mutate toolbar icon color or close the menu.
     const reset = openMenu()
     trigger.click()
     await waitFor(() => reset.querySelector('[data-word-color-reset]') !== null)
+    activeEditor.isEditable = false
+    reset.querySelector<HTMLElement>('[data-word-color-reset]')?.click()
+    const readonlyIconColor = item.iconColor.value
+    const readonlyExpanded = item.expand.value
+    const readonlyUnsetCalls = unsetCalls
+
+    // A false return from unsetColor() must leave icon color and menu intact.
+    activeEditor.isEditable = true
+    unsetReturnValue = false
+    reset.querySelector<HTMLElement>('[data-word-color-reset]')?.click()
+    const failedIconColor = item.iconColor.value
+    const failedExpanded = item.expand.value
+
+    // Successful unsetColor() clears color, updates field annotations & toolbar state, and closes menu.
+    unsetReturnValue = true
     reset.querySelector<HTMLElement>('[data-word-color-reset]')?.click()
     await waitFor(() => item.iconColor.value === '#000000')
     cleanup()
     owner.remove()
     reset.remove()
-    return { swatchCount, calls, itemColor: item.iconColor.value, itemExpanded: item.expand.value, hasCircularPicker, seededHex }
+    return {
+      swatchCount,
+      calls,
+      unsetCalls,
+      fieldAnnotationCalls,
+      toolbarStateUpdates,
+      readonlyIconColor,
+      readonlyExpanded,
+      readonlyUnsetCalls,
+      failedIconColor,
+      failedExpanded,
+      itemColor: item.iconColor.value,
+      itemExpanded: item.expand.value,
+      hasCircularPicker,
+      seededHex,
+    }
   }, sourceUrl('src/lightweight-office/word-color-picker.tsx'))
 
   expect(result).toEqual({
     swatchCount: 64,
-    calls: ['#F00F00', '#F00F00', null],
+    calls: ['#F00F00', '#F00F00'],
+    unsetCalls: 2,
+    fieldAnnotationCalls: [[null, true]],
+    toolbarStateUpdates: 1,
+    readonlyIconColor: '#F00F00',
+    readonlyExpanded: true,
+    readonlyUnsetCalls: 0,
+    failedIconColor: '#F00F00',
+    failedExpanded: true,
     itemColor: '#000000',
     itemExpanded: false,
     hasCircularPicker: true,
@@ -431,5 +507,199 @@ test('Word color picker works inside the editor', async ({ page }, testInfo) => 
   const contractErrors = validateMockResponses(responses)
   expect(contractErrors, `mock payload contract violations:\n${contractErrors.join('\n')}`).toEqual([])
 
+  expect(errors).toEqual([])
+})
+
+async function createColorResetFixtureDocx(): Promise<Uint8Array> {
+  const zip = new JSZip()
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+      <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+    </Types>`)
+  zip.folder('_rels')?.file('.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.folder('_rels')?.file('document.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+    </Relationships>`)
+  zip.folder('word')?.file('document.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p>
+          <w:r><w:t>ColorResetTarget</w:t></w:r>
+        </w:p>
+        <w:p>
+          <w:r>
+            <w:rPr>
+              <w:rFonts w:ascii="Georgia" w:hAnsi="Georgia"/>
+              <w:sz w:val="32"/>
+              <w:szCs w:val="32"/>
+              <w:color w:val="F00F00"/>
+            </w:rPr>
+            <w:t>StyledSiblingText</w:t>
+          </w:r>
+        </w:p>
+        <w:sectPr>
+          <w:pgSz w:w="12240" w:h="15840"/>
+          <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
+        </w:sectPr>
+      </w:body>
+    </w:document>`)
+  zip.folder('word')?.file('styles.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+        <w:name w:val="Normal"/>
+        <w:rPr><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>
+      </w:style>
+    </w:styles>`)
+  return zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })
+}
+
+async function saveAndReadDocumentXml(page: Page, expectedCount: number): Promise<string> {
+  await page.keyboard.press('Control+s')
+  await expect.poll(
+    async () => page.evaluate(() => (
+      (window as unknown as { __WAE_SAVED_DOCX_SNAPSHOTS__?: number[][] }).__WAE_SAVED_DOCX_SNAPSHOTS__?.length ?? 0
+    )),
+    { timeout: 15_000, message: `Expected Ctrl+S to produce saved DOCX snapshot #${expectedCount}` },
+  ).toBeGreaterThanOrEqual(expectedCount)
+
+  const savedBytes = await page.evaluate((idx) => (
+    (window as unknown as { __WAE_SAVED_DOCX_SNAPSHOTS__: number[][] }).__WAE_SAVED_DOCX_SNAPSHOTS__[idx]
+  ), expectedCount - 1)
+  const zip = await JSZip.loadAsync(Uint8Array.from(savedBytes))
+  const xml = await zip.file('word/document.xml')?.async('string')
+  expect(xml).toBeTruthy()
+  return xml!
+}
+
+function findRunXmlForText(documentXml: string, needle: string): string {
+  const runs = documentXml.match(/<w:r\b[^>]*>[\s\S]*?<\/w:r>/g) ?? []
+  const matched = runs.find((run) => run.includes(needle))
+  expect(matched, `Expected <w:r> containing "${needle}" in word/document.xml:\n${documentXml}`).toBeTruthy()
+  return matched!
+}
+
+test('Word color picker reset clears w:color in exported DOCX, preserves sibling styles, and stops color on collapsed caret', async ({ page }) => {
+  const fixtureBytes = await createColorResetFixtureDocx()
+  await installWordDesktopMock(page, null, fixtureBytes)
+  const errors: Error[] = []
+  page.on('pageerror', (error) => errors.push(error))
+  await page.setViewportSize({ width: 1600, height: 1000 })
+  await page.goto('/?session=word', { waitUntil: 'domcontentloaded' })
+
+  const trigger = page.locator(".word-editor-panel [data-item='btn-color']").first()
+  await expect(trigger).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('.superdoc-text-run').first()).toBeVisible({ timeout: 30_000 })
+  await page.waitForTimeout(400)
+
+  const selectTextRun = async (needle: string) => {
+    const run = page.locator('.superdoc-text-run', { hasText: needle }).first()
+    await expect(run).toBeVisible()
+    await run.dblclick()
+  }
+
+  const picker = page.locator('body [data-word-font-color-picker="true"]')
+
+  // 1. Select plain paragraph text, apply #F00F00, save and verify <w:color w:val="F00F00" />
+  await selectTextRun('ColorResetTarget')
+  await trigger.click()
+  await expect(picker).toBeVisible()
+  await picker.locator('[data-word-color-swatch="#F00F00"]').click()
+  await expect(picker).toBeHidden()
+
+  if (process.env.WAE_COLOR_RESET_BEFORE_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_COLOR_RESET_BEFORE_SCREENSHOT })
+  }
+
+  const xmlAfterApply = await saveAndReadDocumentXml(page, 1)
+  const appliedRun = findRunXmlForText(xmlAfterApply, 'ColorResetTarget')
+  expect(appliedRun).toContain('<w:color w:val="F00F00"')
+
+  // 2. Re-select the colored text, click Reset color, verify menu closes and toolbar resets to #000000,
+  //    then save and verify <w:color w:val="F00F00"> is removed and no invalid w:val="inherit" is written.
+  await selectTextRun('ColorResetTarget')
+  await trigger.click()
+  await expect(picker).toBeVisible()
+  await picker.locator('[data-word-color-reset="true"]').click()
+  await expect(picker).toBeHidden()
+
+  // Verify toolbar icon color reset to #000000 by checking seeded custom wheel hex input.
+  await trigger.click()
+  await expect(picker).toBeVisible()
+  await picker.locator('[data-word-color-custom]').click()
+  await expect(picker.locator('.excel-color-hex-input')).toHaveValue('#000000')
+  await page.keyboard.press('Escape')
+  await expect(picker).toBeHidden()
+
+  const xmlAfterReset = await saveAndReadDocumentXml(page, 2)
+  const resetRun = findRunXmlForText(xmlAfterReset, 'ColorResetTarget')
+  expect(resetRun).not.toContain('w:val="F00F00"')
+  expect(resetRun).not.toContain('<w:color')
+  expect(xmlAfterReset).not.toContain('w:val="inherit"')
+
+  // 3. Reset color on text that also has explicit font family (Georgia) and font size (32 = 16pt):
+  //    color must be removed while sibling font family and font size are preserved.
+  await selectTextRun('StyledSiblingText')
+  await trigger.click()
+  await expect(picker).toBeVisible()
+  await picker.locator('[data-word-color-reset="true"]').click()
+  await expect(picker).toBeHidden()
+
+  const xmlAfterSiblingReset = await saveAndReadDocumentXml(page, 3)
+  const siblingRun = findRunXmlForText(xmlAfterSiblingReset, 'StyledSiblingText')
+  expect(siblingRun).not.toContain('<w:color')
+  expect(siblingRun).toContain('Georgia')
+  expect(siblingRun).toContain('<w:sz w:val="32"')
+  expect(xmlAfterSiblingReset).not.toContain('w:val="inherit"')
+
+  if (process.env.WAE_COLOR_RESET_AFTER_SCREENSHOT) {
+    await page.screenshot({ path: process.env.WAE_COLOR_RESET_AFTER_SCREENSHOT })
+  }
+
+  // 4. Collapsed caret at the end of colored text: reset color and type new text;
+  //    newly typed text must not inherit the previous #F00F00 color.
+  await selectTextRun('ColorResetTarget')
+  await trigger.click()
+  await expect(picker).toBeVisible()
+  await picker.locator('[data-word-color-swatch="#F00F00"]').click()
+  await expect(picker).toBeHidden()
+
+  // Collapse selection to the end of the colored word.
+  await page.keyboard.press('ArrowRight')
+  await trigger.click()
+  await expect(picker).toBeVisible()
+  await picker.locator('[data-word-color-reset="true"]').click()
+  await expect(picker).toBeHidden()
+  await page.keyboard.type('FreshPlainSuffix')
+
+  const xmlAfterCollapsedTyping = await saveAndReadDocumentXml(page, 4)
+  const typedRun = findRunXmlForText(xmlAfterCollapsedTyping, 'FreshPlainSuffix')
+  expect(typedRun).not.toContain('w:val="F00F00"')
+  expect(typedRun).not.toContain('<w:color')
+  expect(xmlAfterCollapsedTyping).not.toContain('w:val="inherit"')
+
+  // Fail-closed bridge & contract assertions.
+  const invocations = await page.evaluate(() => (
+    window as unknown as {
+      __WAE_INVOKED_COMMANDS__: Array<{ command: string; handled: boolean }>
+    }
+  ).__WAE_INVOKED_COMMANDS__)
+  const unhandled = invocations.filter((entry) => !entry.handled).map((entry) => entry.command)
+  expect(unhandled).toEqual([])
+
+  selfValidateMockPayloads()
+  const responses = await page.evaluate(() => (
+    (window as unknown as {
+      __WAE_MOCK_RESPONSES__?: Array<{ command: string; result: unknown }>
+    }).__WAE_MOCK_RESPONSES__ ?? []
+  ))
+  const contractErrors = validateMockResponses(responses)
+  expect(contractErrors, `mock payload contract violations:\n${contractErrors.join('\n')}`).toEqual([])
   expect(errors).toEqual([])
 })
