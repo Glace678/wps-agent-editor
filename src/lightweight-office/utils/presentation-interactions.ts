@@ -19,7 +19,27 @@ export function shouldDeferPresentationKeyToControl(target: EventTarget | null, 
   return false
 }
 
-export function measureThumbnailPaneScale(pane: HTMLElement, fallbackPaneWidth: number): number {
+function getResizeEntryInlineSize(entry?: ResizeObserverEntry): number {
+  if (!entry) return 0
+  const boxSize = Array.isArray(entry.contentBoxSize)
+    ? entry.contentBoxSize[0]
+    : entry.contentBoxSize
+  if (boxSize && Number.isFinite(boxSize.inlineSize) && boxSize.inlineSize > 0) {
+    return boxSize.inlineSize
+  }
+  const rectWidth = entry.contentRect?.width ?? 0
+  return Number.isFinite(rectWidth) && rectWidth > 0 ? rectWidth : 0
+}
+
+export function measureThumbnailPaneScale(
+  pane: HTMLElement,
+  fallbackPaneWidth: number,
+  entry?: ResizeObserverEntry,
+): number {
+  const entryWidth = getResizeEntryInlineSize(entry)
+  if (entryWidth > 0) {
+    return Math.max(1, entryWidth - THUMBNAIL_ROW_CHROME_WIDTH) / THUMBNAIL_RENDER_WIDTH
+  }
   const frame = pane.querySelector<HTMLElement>('.presentation-thumbnail-frame')
   const measuredFrameWidth = frame?.clientWidth ?? 0
   const measuredPaneWidth = pane.clientWidth > 0 ? pane.clientWidth : fallbackPaneWidth

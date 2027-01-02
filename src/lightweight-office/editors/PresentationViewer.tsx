@@ -335,8 +335,10 @@ export function PresentationViewer({
     root.focus({ preventScroll: true })
   }, [editDialogMode, loadError, loading, viewer])
 
-  const getThumbnailPaneMaxWidth = useCallback(() => {
-    const rootWidth = rootRef.current?.clientWidth ?? 0
+  const getThumbnailPaneMaxWidth = useCallback((measuredRootWidth?: number) => {
+    const rootWidth = measuredRootWidth && measuredRootWidth > 0
+      ? measuredRootWidth
+      : (rootRef.current?.clientWidth ?? 0)
     if (rootWidth <= 0) return MAX_THUMBNAIL_PANE_WIDTH
     return Math.max(
       MIN_THUMBNAIL_PANE_WIDTH,
@@ -367,20 +369,39 @@ export function PresentationViewer({
     const root = rootRef.current
     if (!root) return
 
-    const update = () => {
+    let animationFrame: number | null = null
+    let pendingEntry: ResizeObserverEntry | undefined
+    const applyUpdate = (entry?: ResizeObserverEntry) => {
       if (thumbnailResizeCleanupRef.current) return
+      const boxSize = Array.isArray(entry?.contentBoxSize)
+        ? entry.contentBoxSize[0]
+        : entry?.contentBoxSize
+      const observedWidth = boxSize?.inlineSize ?? entry?.contentRect?.width
       const nextWidth = clamp(
         preferredThumbnailPaneWidthRef.current,
         MIN_THUMBNAIL_PANE_WIDTH,
-        getThumbnailPaneMaxWidth(),
+        getThumbnailPaneMaxWidth(observedWidth),
       )
       thumbnailPaneWidthRef.current = nextWidth
       setThumbnailPaneWidth((current) => current === nextWidth ? current : nextWidth)
     }
-    update()
-    const observer = new ResizeObserver(update)
+    const scheduleUpdate = (entries: ResizeObserverEntry[]) => {
+      pendingEntry = entries[entries.length - 1]
+      if (animationFrame !== null) return
+      animationFrame = requestAnimationFrame(() => {
+        animationFrame = null
+        const entry = pendingEntry
+        pendingEntry = undefined
+        applyUpdate(entry)
+      })
+    }
+    applyUpdate()
+    const observer = new ResizeObserver(scheduleUpdate)
     observer.observe(root)
-    return () => observer.disconnect()
+    return () => {
+      observer.disconnect()
+      if (animationFrame !== null) cancelAnimationFrame(animationFrame)
+    }
   }, [getThumbnailPaneMaxWidth])
 
   useEffect(() => {
@@ -388,16 +409,36 @@ export function PresentationViewer({
     const pane = thumbnailPaneRef.current
     if (!pane) return
 
-    const updateScale = () => {
-      pane.style.setProperty(
-        '--presentation-thumbnail-scale',
-        String(measureThumbnailPaneScale(pane, thumbnailPaneWidth)),
-      )
+    let animationFrame: number | null = null
+    let pendingEntry: ResizeObserverEntry | undefined
+    let lastAppliedScale = Number.parseFloat(
+      pane.style.getPropertyValue('--presentation-thumbnail-scale'),
+    )
+    const applyScale = (entry?: ResizeObserverEntry) => {
+      const nextScale = measureThumbnailPaneScale(pane, thumbnailPaneWidth, entry)
+      if (Number.isFinite(lastAppliedScale) && Math.abs(nextScale - lastAppliedScale) < 0.001) {
+        return
+      }
+      lastAppliedScale = nextScale
+      pane.style.setProperty('--presentation-thumbnail-scale', String(nextScale))
     }
-    updateScale()
-    const observer = new ResizeObserver(updateScale)
+    const scheduleScaleUpdate = (entries: ResizeObserverEntry[]) => {
+      pendingEntry = entries[entries.length - 1]
+      if (animationFrame !== null) return
+      animationFrame = requestAnimationFrame(() => {
+        animationFrame = null
+        const entry = pendingEntry
+        pendingEntry = undefined
+        applyScale(entry)
+      })
+    }
+    applyScale()
+    const observer = new ResizeObserver(scheduleScaleUpdate)
     observer.observe(pane)
-    return () => observer.disconnect()
+    return () => {
+      observer.disconnect()
+      if (animationFrame !== null) cancelAnimationFrame(animationFrame)
+    }
   }, [aspectRatio, isPresenting, showThumbnails, sidebarView, thumbnailPaneWidth, viewer])
 
   useEffect(() => {
