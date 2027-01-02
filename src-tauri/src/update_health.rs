@@ -3,7 +3,7 @@ mod transaction;
 use startup::awaiting_health_deadline;
 pub(crate) use startup::{mark_startup_healthy, record_startup, verify_rollback};
 #[cfg(test)]
-use startup::{transition_to_healthy, transition_to_started};
+use startup::{record_startup_in_paths, transition_to_healthy, transition_to_started};
 #[cfg(test)]
 use transaction::PreparedTransactionGuard;
 mod storage_lock;
